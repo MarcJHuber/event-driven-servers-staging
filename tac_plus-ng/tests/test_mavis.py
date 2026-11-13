@@ -464,7 +464,6 @@ GROUP_POLICY = BACKEND + "".join("\tgroup %s { }\n" % g for g in GROUPS) + """
 """ % GROUPS[-1]
 
 
-@unittest.skipUnless("pcre2" in features(), "the script uses a PCRE")
 class ManyGroups(DaemonTestCase):
     CONFIG = Stub.module(childs=(1, 1), script=APPEND_GROUP) + GROUP_POLICY
 
@@ -796,7 +795,6 @@ class ListValues(DaemonTestCase):
                 self.assertEqual(self.login(memberof=memberof), ("PASS", motd))
 
 
-@unittest.skipUnless("pcre2" in features(), "the groups filter is a PCRE")
 class ListValuesGroupsFilter(DaemonTestCase):
     """The groups module reads and writes the list attributes with the same escapes as the daemon."""
 
@@ -843,7 +841,6 @@ class ListValuesGroupsFilter(DaemonTestCase):
                 self.wait_log("authentication", "\t%s\ttty0\t127.0.0.1\tshell login denied by ACL" % user)
 
 
-@unittest.skipUnless("pcre2" in features(), "the script uses a PCRE")
 class ScriptOnMalformedList(DaemonTestCase):
     """A "script out" of a module does not run on a malformed list: the answer fails, and the daemon refuses it too."""
 
@@ -882,7 +879,6 @@ FAIL_CLOSED_POLICY = BACKEND + r"""
 """
 
 
-@unittest.skipUnless("pcre2" in features(), "the rules use a PCRE")
 class MalformedListValues(DaemonTestCase):
     """A reply with a malformed list is a FAIL in each place that reads the reply."""
 
