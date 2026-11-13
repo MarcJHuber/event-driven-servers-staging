@@ -163,6 +163,39 @@ class ScriptEqualOperators(TacPlusTestCase):
         self.assertEqual(held, ["user-eq", "port-eq"])
 
 
+DEBUG_ACL = 1 << 9
+
+
+class AclRealmRegexLog(TacPlusTestCase):
+    """The ACL debug line of a realm regex shows that regex; it showed the token after it."""
+
+    CONFIG = None
+
+    def test_logged_pattern(self):
+        for entry in ('realm =~ "def"', 'realm regex = "def"'):
+            with self.subTest(entry=entry):
+                d = self.start_daemon("\tacl = realm-re { %s }\n" % entry + users([("u", "acl == realm-re")]),
+                                      debug=DEBUG_ACL)
+                self.assertTrue(self.connect(d).author("u", ["service=shell", "cmd="]).ok)
+                deadline = time.monotonic() + 5
+                while 'Realm "default" <=> "def"' not in d.stderr_tail(200) and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertIn('Realm "default" <=> "def"', d.stderr_tail(200))
+
+
+class AclEntryParseError(TacPlusTestCase):
+    """The parse error for an unknown ACL entry names every entry type that the parser accepts."""
+
+    CONFIG = None
+
+    def test_error_names_all_entry_types(self):
+        path = self.scratch_file("tac_plus.cfg", config.render(config.TAC_PLUS, body="\tacl = a { bogus = 1 }\n"))
+        code, out = parse_only(path, program="tac_plus")
+        self.assertEqual(code, 78, out)
+        for name in ("nac", "nas", "nac-name", "nas-name", "port", "realm", "time", "acl"):
+            self.assertIn("'%s'" % name, out)
+
+
 class PerTestDaemon(TacPlusTestCase):
     """start_daemon() starts the PROGRAM of the class with its TEMPLATE."""
 

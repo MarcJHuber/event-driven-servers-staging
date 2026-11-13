@@ -3476,7 +3476,7 @@ static void parse_tac_acl_expr(struct sym *sym, struct tac_acl_expr **e, int neg
     (*e)->negate = negate;
 
     while (1) {
-	int check_dns = 0;
+	int check_dns = 0, is_regex = 0;
 
 	switch (sym->code) {
 	case S_eof:
@@ -3618,12 +3618,8 @@ static void parse_tac_acl_expr(struct sym *sym, struct tac_acl_expr **e, int neg
 		tac_sym_get(sym);
 		if (sym->code == S_tilde) {	// "=~", "!~"
 		    tac_sym_get(sym);
-		    (*r)->type = parse_aclregex(sym, *r);
-		    break;
+		    is_regex = 1;
 		}
-		(*r)->type = T_realm;
-		(*r)->blob.m = get_realm(sym->buf);
-		tac_sym_get(sym);
 		break;
 	    case S_regex:
 		tac_sym_get(sym);
@@ -3632,12 +3628,19 @@ static void parse_tac_acl_expr(struct sym *sym, struct tac_acl_expr **e, int neg
 		    (*r)->negate = 1;
 		    tac_sym_get(sym);
 		}
-		(*r)->type = parse_aclregex(sym, *r);
+		is_regex = 1;
 		break;
 	    default:
 		parse_error_expect(sym, S_exclmark, S_equal, S_regex, S_unknown);
 	    }
 	    (*r)->string = strdup(sym->buf);
+	    if (is_regex)
+		(*r)->type = parse_aclregex(sym, *r);
+	    else {
+		(*r)->type = T_realm;
+		(*r)->blob.m = get_realm(sym->buf);
+		tac_sym_get(sym);
+	    }
 	    sym->flag_parse_pcre = 0;
 	    break;
 	case S_acl:
@@ -3704,7 +3707,7 @@ static void parse_tac_acl_expr(struct sym *sym, struct tac_acl_expr **e, int neg
 	    tac_sym_get(sym);
 	    break;
 	default:
-	    parse_error_expect(sym, S_nac, S_nas, S_port, S_time, S_acl, S_unknown);
+	    parse_error_expect(sym, S_nac, S_nas, S_nacname, S_nasname, S_port, S_realm, S_time, S_acl, S_unknown);
 	}
     }
 }
