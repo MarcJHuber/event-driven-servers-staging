@@ -10,7 +10,7 @@ import shutil
 import time
 import unittest
 
-from tactest import GROUP_DB, LINUX, DaemonTestCase, Stub, config, prefix, run_with_group_db
+from tactest import GROUP_DB, LINUX, DaemonTestCase, Stub, config, prefix, run_with_group_db, sample
 from tactest.daemon import parse_only
 from tactest.tacacs import AUTHEN_TYPE_ASCII, Packet
 
@@ -426,6 +426,19 @@ class ResolvedGroupNameInNamespace(TacPlusTestCase):
 """, name="resolve-" + option)
                 Stub(d).set(users={"bob": {"password": "pw", option: str(BACKSLASH_GID)}})
                 self.assertEqual(self.connect(d).author("bob", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+
+
+class DocScriptExample(TacPlusTestCase):
+    """The "acl script" example of tac_plus/doc/manual.xml."""
+
+    CONFIG = "\thost = SomeHostName { address = 127.0.7.0/24 }\n" + sample.manual_screen("tac_plus", "acl script = myacl123") \
+        + users([("joe", "acl == myacl123")])
+
+    def test_client_in_the_host_is_denied(self):
+        self.assertEqual(self.connect().author("joe", ["service=shell", "cmd="], rem_addr="127.0.7.1").status_name, "FAIL")
+
+    def test_other_client_is_permitted(self):
+        self.assertTrue(self.connect().author("joe", ["service=shell", "cmd="], rem_addr="127.0.8.1").ok)
 
 
 if __name__ == "__main__":
