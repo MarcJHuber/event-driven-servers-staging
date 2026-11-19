@@ -84,6 +84,9 @@ SAMPLE_EXCLUDED = {
     "sample/tac_plus-ng-eap.cfg": (
         "the democa certificates must be generated first (make -C tac_plus-ng/sample/democa)",
         'realm default: tls ca-file "' + os.path.join(COMPONENT, 'sample', 'democa', 'root.crt') + '": SSL_CTX_load_verify_locations: '),
+    "sample/tac_plus-ng-eap-ttls.cfg": (
+        "the democa certificates must be generated first (make -C tac_plus-ng/sample/democa)",
+        'realm default: tls ca-file "' + os.path.join(COMPONENT, 'sample', 'democa', 'root.crt') + '": SSL_CTX_load_verify_locations: '),
     "sample/tls-fingerprint-demo/tac_plus-ng-fingerprint.cfg": (
         "includes client.selfsigned.fingerprint, which tls-fingerprint-demo/mkcert.sh generates",
         "client.selfsigned.fingerprint"),
@@ -103,6 +106,7 @@ NEEDS_OPENSSL = {
     "sample/tls-fingerprint-demo/tac_plus-ng-fingerprint.cfg": "but got 'tls'",
     "sample/tac_plus-ng-eap.cfg": "but got 'eap'",
     "sample/tac_plus-ng-eap-md5.cfg": "but got 'eap'",
+    "sample/tac_plus-ng-eap-ttls.cfg": "but got 'eap'",
 }
 
 # These exercise the realm eap block, which only exists in OpenSSL builds.
