@@ -116,6 +116,10 @@ NEEDS_OPENSSL_CONFIGS = (
     "bad-eap-timeout.cfg", "bad-eap-max-message-low.cfg",
     "bad-eap-max-message-high.cfg", "bad-eap-max-sessions.cfg",
     "bad-eap-cert-file.cfg",
+    "good-eap-ttls.cfg", "bad-eap-ttls-inner-method.cfg",
+    "bad-eap-ttls-identity-source.cfg", "bad-eap-tls-inner-identity.cfg",
+    "bad-eap-tls-inner-method.cfg", "bad-eap-ttls-verify-client-no-ca.cfg",
+    "bad-eap-ttls-with-tls.cfg",
 )
 
 # bad config: text its error output must contain, or a tuple of texts that it must all contain
@@ -130,13 +134,19 @@ BAD_CONFIG_ERRORS = {
     "bad-cron-month-zero.cfg": "Unrecognized 'cron' style time specification '* * * 0 *'",
     "bad-eap-cert-file.cfg": ("EAP TLS configuration failed", "No such file or directory",
                               "realm default: EAP TLS initialization failed"),
-    "bad-eap-identity-source.cfg": "Expected cert-cn, cert-san, or eap-identity",
+    "bad-eap-identity-source.cfg": "Expected cert-cn, cert-san, eap-identity, or inner-identity",
     "bad-eap-identity-verify.cfg": "eap-identity-source = eap-identity requires verify-client = no",
     "bad-eap-max-message-high.cfg": "EAP max-message must be between 4 and 65535",
     "bad-eap-max-message-low.cfg": "EAP max-message must be between 4 and 65535",
     "bad-eap-max-sessions.cfg": "EAP max-sessions must be positive",
-    "bad-eap-method.cfg": "Expected ',', 'md5', 'none' or 'tls', but got 'teap'",
+    "bad-eap-method.cfg": "Expected ',', 'md5', 'none', 'tls' or 'ttls', but got 'teap'",
     "bad-eap-timeout.cfg": "EAP timeout must be at least 1 second",
+    "bad-eap-tls-inner-identity.cfg": "eap-identity-source = inner-identity is only valid for EAP-TTLS",
+    "bad-eap-tls-inner-method.cfg": "eap-inner-method is only valid for EAP-TTLS",
+    "bad-eap-ttls-identity-source.cfg": "EAP-TTLS requires eap-identity-source = inner-identity",
+    "bad-eap-ttls-inner-method.cfg": "Expected pap",
+    "bad-eap-ttls-with-tls.cfg": "eap-method = ttls cannot be combined with another method",
+    "bad-eap-ttls-verify-client-no-ca.cfg": "EAP verify-client requires ca-file",
     "bad-eap-verify-client.cfg": "EAP verify-client = no requires eap-identity-source = eap-identity",
     "bad-prefix-length-empty.cfg": "Expected an IP address or network in CIDR notation, but got '10.0.0.0/'.",
     "bad-prefix-length-text.cfg": "Expected an IP address or network in CIDR notation, but got '10.0.0.0/8 x'.",
@@ -1404,6 +1414,38 @@ class TokenAfterAnInclude(RealmBody):
     def test_glob_error(self):
         # glob() fails for the missing directory; the include reports it, and the parse goes on with "user"
         self.assert_parses("\tinclude = \"$TMP/absent/*.cfg\"\n\tuser dave { }\n")
+class EapTtlsConfigValidation(unittest.TestCase):
+    """EAP-TTLS/PAP configuration: incompatible settings are refused (OwnConfigs parses good-eap-ttls.cfg)."""
+
+    def assert_config_error(self, name, text):
+        path = os.path.join(CONFIGS, name)
+        code, out = check(path)
+        self.assertGreater(code, 0, out)
+        self.assertIn(text, out)
+
+    @unittest.skipUnless("openssl" in features(), "the realm eap block needs an OpenSSL build")
+    def test_unsupported_inner_method_is_rejected(self):
+        self.assert_config_error("bad-eap-ttls-inner-method.cfg", "Expected pap")
+
+    @unittest.skipUnless("openssl" in features(), "the realm eap block needs an OpenSSL build")
+    def test_ttls_rejects_certificate_identity_source(self):
+        self.assert_config_error("bad-eap-ttls-identity-source.cfg",
+                                 "EAP-TTLS requires eap-identity-source = inner-identity")
+
+    @unittest.skipUnless("openssl" in features(), "the realm eap block needs an OpenSSL build")
+    def test_tls_rejects_inner_identity(self):
+        self.assert_config_error("bad-eap-tls-inner-identity.cfg",
+                                 "eap-identity-source = inner-identity is only valid for EAP-TTLS")
+
+    @unittest.skipUnless("openssl" in features(), "the realm eap block needs an OpenSSL build")
+    def test_tls_rejects_inner_method(self):
+        self.assert_config_error("bad-eap-tls-inner-method.cfg",
+                                 "eap-inner-method is only valid for EAP-TTLS")
+
+    @unittest.skipUnless("openssl" in features(), "the realm eap block needs an OpenSSL build")
+    def test_ttls_verify_client_requires_ca_file(self):
+        self.assert_config_error("bad-eap-ttls-verify-client-no-ca.cfg",
+                                 "EAP verify-client requires ca-file")
 
 
 class OwnConfigs(unittest.TestCase):

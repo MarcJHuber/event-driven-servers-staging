@@ -456,8 +456,11 @@ void complete_realm(tac_realm *r)
 	RS(eap_cafile, NULL);
 	RS(eap_pass, NULL);
 	/* A realm with its own eap {} block must not inherit the lab-only
-	   identity settings of its parent; apply the method defaults instead. */
+	   identity settings or the EAP-TTLS of its parent; apply the method
+	   defaults instead. Scalar "eap = yes" takes the parent's settings
+	   over here, after parsing knows whether there is an eap block. */
 	if (!r->eap_config) {
+	    RS(eap_inner_method, S_unknown);
 	    RS(eap_identity_source, S_unknown);
 	    RS(eap_verify_client, -1);
 	}
@@ -465,6 +468,11 @@ void complete_realm(tac_realm *r)
 	RS(eap_max_message, -1);
 	RS(eap_max_sessions, -1);
 
+	if (r->eap_config && r->eap_ttls_ok == TRISTATE_DUNNO && rp->eap_ttls_ok == TRISTATE_YES) {
+	    r->eap_ttls_ok = TRISTATE_NO;
+	    r->eap_tls_ok = TRISTATE_YES;
+	}
+	RS(eap_ttls_ok, TRISTATE_DUNNO);
 	RS(eap_tls_ok, TRISTATE_DUNNO);
 	RS(eap_md5_ok, TRISTATE_DUNNO);
 	RS(eap_mab_ok, TRISTATE_DUNNO);
@@ -573,13 +581,34 @@ void complete_realm(tac_realm *r)
 	    r->tls_failed |= rp->tls_failed;
     }
     // without eap-method in this realm or a parent, EAP means EAP-TLS
-    if (r->eap == TRISTATE_YES && r->eap_tls_ok == TRISTATE_DUNNO && r->eap_md5_ok == TRISTATE_DUNNO)
+    if (r->eap == TRISTATE_YES && r->eap_tls_ok == TRISTATE_DUNNO && r->eap_md5_ok == TRISTATE_DUNNO && r->eap_ttls_ok == TRISTATE_DUNNO)
 	r->eap_tls_ok = TRISTATE_YES;
     // "eap = no" keeps the methods for the child realms, but this realm does not set up EAP
-    int eap_tls = r->eap == TRISTATE_YES && r->eap_tls_ok == TRISTATE_YES;
+    int eap_ttls = r->eap == TRISTATE_YES && r->eap_ttls_ok == TRISTATE_YES;
+    // EAP-TTLS uses the TLS server setup of EAP-TLS; the parser does not accept both in one realm
+    int eap_tls = eap_ttls || (r->eap == TRISTATE_YES && r->eap_tls_ok == TRISTATE_YES);
     if (eap_tls || (r->eap == TRISTATE_YES && r->eap_md5_ok == TRISTATE_YES)) {
+	if (eap_ttls) {
+	    if (r->eap_inner_method == S_unknown)
+		r->eap_inner_method = S_pap;
+	    if (r->eap_identity_source == S_unknown)
+		r->eap_identity_source = S_inner_identity;
+	    if (r->eap_identity_source != S_inner_identity) {
+		report_cfg_error(LOG_ERR, ~0, "%s: realm %s: EAP-TTLS requires eap-identity-source = inner-identity", common_data.conffile, r->name.txt);
+		exit(EX_CONFIG);
+	    }
+	} else {
+	    if (r->eap_inner_method != S_unknown) {
+		report_cfg_error(LOG_ERR, ~0, "%s: realm %s: eap-inner-method is only valid for EAP-TTLS", common_data.conffile, r->name.txt);
+		exit(EX_CONFIG);
+	    }
+	    if (r->eap_identity_source == S_inner_identity) {
+		report_cfg_error(LOG_ERR, ~0, "%s: realm %s: eap-identity-source = inner-identity is only valid for EAP-TTLS", common_data.conffile, r->name.txt);
+		exit(EX_CONFIG);
+	    }
+	}
 	if (r->eap_verify_client < 0)
-	    r->eap_verify_client = 1;
+	    r->eap_verify_client = eap_ttls ? 0 : 1;
 	if (r->eap_identity_source == S_unknown)
 	    r->eap_identity_source = S_cert_cn;
 	if (r->eap_timeout < 0)
@@ -620,23 +649,25 @@ void complete_realm(tac_realm *r)
 			   common_data.conffile, r->name.txt);
 	    exit(EX_CONFIG);
 	}
-	if (r->eap_verify_client && r->eap_identity_source == S_eap_identity) {
-	    report_cfg_error(LOG_ERR, ~0,
+	if (!eap_ttls) {
+	    if (r->eap_verify_client && r->eap_identity_source == S_eap_identity) {
+		report_cfg_error(LOG_ERR, ~0,
 		   "%s: realm %s: eap-identity-source = eap-identity requires verify-client = no (RFC 5216 2.2)",
 		   common_data.conffile, r->name.txt);
-	    exit(EX_CONFIG);
-	}
-	if (!r->eap_verify_client &&
-	    r->eap_identity_source != S_eap_identity) {
-	    report_cfg_error(LOG_ERR, ~0,
+		exit(EX_CONFIG);
+	    }
+	    if (!r->eap_verify_client &&
+		r->eap_identity_source != S_eap_identity) {
+		report_cfg_error(LOG_ERR, ~0,
 		   "%s: realm %s: EAP verify-client = no requires eap-identity-source = eap-identity",
 		   common_data.conffile, r->name.txt);
-	    exit(EX_CONFIG);
-	}
-	if (!r->eap_verify_client)
-	    report_cfg_error(LOG_WARNING, ~0,
+		exit(EX_CONFIG);
+	    }
+	    if (!r->eap_verify_client)
+		report_cfg_error(LOG_WARNING, ~0,
 		   "%s: realm %s: EAP identity is unauthenticated (lab use only)",
 		   common_data.conffile, r->name.txt);
+	}
 
 	/* Realms are never freed in this daemon: the configuration is read
 	   once at startup, and a reload restarts the daemon process, so the
@@ -653,7 +684,7 @@ void complete_realm(tac_realm *r)
 	    exit(EX_CONFIG);
 	}
     }
-    if (r->eap == TRISTATE_YES && r->eap_tls_ok != TRISTATE_YES && r->eap_md5_ok != TRISTATE_YES) {
+    if (r->eap == TRISTATE_YES && r->eap_tls_ok != TRISTATE_YES && r->eap_md5_ok != TRISTATE_YES && r->eap_ttls_ok != TRISTATE_YES) {
 	report_cfg_error(LOG_WARNING, ~0, "%s: realm %s: EAP enabled without any EAP method", common_data.conffile, r->name.txt);
 	r->eap = TRISTATE_NO;
     }
@@ -817,6 +848,7 @@ static tac_realm *new_realm(char *name, tac_realm *parent)
 	":TLS_AES_128_GCM_SHA256";
     r->tls_min_version = -1;	// by aaa.protocol of the listener, see tls_min_version() in main.c
     r->eap_verify_client = -1;
+    r->eap_inner_method = S_unknown;
     r->eap_timeout = -1;
     r->eap_max_message = -1;
     r->eap_max_sessions = -1;
@@ -2643,6 +2675,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		    r->eap_tls_ok = TRISTATE_NO;
 		    r->eap_first_method = S_unknown;
 		    r->eap_md5_ok = TRISTATE_NO;
+		    r->eap_ttls_ok = TRISTATE_NO;
 		    parse(sym, S_equal);
 		    do {
 			switch (sym->code) {
@@ -2658,18 +2691,28 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 			    r->eap_md5_ok = TRISTATE_YES;
 			    sym_get(sym);
 			    break;
+			case S_ttls:
+			    if (r->eap_first_method == S_unknown)
+				r->eap_first_method = S_ttls;
+			    r->eap_ttls_ok = TRISTATE_YES;
+			    sym_get(sym);
+			    break;
 			case S_none:
 			    r->eap_first_method = S_unknown;
 			    r->eap_tls_ok = TRISTATE_NO;
 			    r->eap_md5_ok = TRISTATE_NO;
+			    r->eap_ttls_ok = TRISTATE_NO;
 			    sym_get(sym);
 			    break;
 			case S_comma:
 			    break;
 			default:
-			    parse_error_expect(sym, S_tls, S_md5, S_none, S_comma, S_unknown);
+			    parse_error_expect(sym, S_tls, S_ttls, S_md5, S_none, S_comma, S_unknown);
 			}
 		    } while (parse_comma(sym));
+		    // EAP-TTLS has its own identity-source and verify-client settings
+		    if (r->eap_ttls_ok == TRISTATE_YES && (r->eap_tls_ok == TRISTATE_YES || r->eap_md5_ok == TRISTATE_YES))
+			parse_error(sym, "eap-method = ttls cannot be combined with another method");
 		    break;
 		case S_mab_eap:
 		    // Note: this requires eap_md5_ok to be set to TRISTATE_YES and doesn't enable it on purpose.
@@ -2708,6 +2751,14 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		    parse(sym, S_equal);
 		    r->eap_verify_client = parse_bool(sym);
 		    continue;
+		case S_eap_inner_method:
+		    sym_get(sym);
+		    parse(sym, S_equal);
+		    if (sym->code != S_pap)
+			parse_error(sym, "Expected pap (the only supported EAP-TTLS inner method)");
+		    r->eap_inner_method = S_pap;
+		    sym_get(sym);
+		    continue;
 		case S_eap_identity_source:
 		    sym_get(sym);
 		    parse(sym, S_equal);
@@ -2721,8 +2772,11 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		    case S_eap_identity:
 			r->eap_identity_source = S_eap_identity;
 			break;
+		    case S_inner_identity:
+			r->eap_identity_source = S_inner_identity;
+			break;
 		    default:
-			parse_error(sym, "Expected cert-cn, cert-san, or eap-identity");
+			parse_error(sym, "Expected cert-cn, cert-san, eap-identity, or inner-identity");
 		    }
 		    sym_get(sym);
 		    continue;
@@ -2769,7 +2823,8 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		    }
 		    continue;
 		default:
-		    parse_error_expect(sym, S_eap_method, S_cert_file, S_key_file,
+		    parse_error_expect(sym, S_eap_method, S_eap_inner_method,
+				       S_cert_file, S_key_file,
 				       S_cafile, S_passphrase, S_verify_client,
 				       S_eap_identity_source, S_timeout,
 				       S_max_message, S_max_sessions, S_mab_eap,
