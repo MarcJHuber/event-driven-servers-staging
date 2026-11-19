@@ -53,12 +53,20 @@
 #define EAP_TYPE_NAK        3
 #define EAP_TYPE_MD5        4
 #define EAP_TYPE_TLS        13
+#define EAP_TYPE_TTLS       21
 
 #define EAP_MD5_CHALLENGE_LEN 16
 #define EAP_TLS_FLAG_L      0x80
 #define EAP_TLS_FLAG_M      0x40
 #define EAP_TLS_FLAG_S      0x20
 #define EAP_TLS_FLAG_RESERVED 0x1f	/* Request; Response reserved is 0x3f */
+
+/* EAP-TTLS (RFC 5281 3.1): same L/M/S bit values as EAP-TLS, Version 0. */
+#define EAP_TTLS_FLAG_L     0x80
+#define EAP_TTLS_FLAG_M     0x40
+#define EAP_TTLS_FLAG_S     0x20
+#define EAP_TTLS_FLAG_RESERVED 0x1f
+#define EAP_TTLS_VERSION    0
 
 #define EAP_STATE_LEN       16
 #define EAP_INVALID_LIMIT   5
@@ -108,7 +116,7 @@ struct eap_cached_reply {
 
 /* EAP methods that are still available, in server order (eap-method). */
 struct eap_methods {
-    u_char type[2];		/* EAP_TYPE_TLS, EAP_TYPE_MD5 */
+    u_char type[2];		/* EAP_TYPE_TLS, EAP_TYPE_MD5; or only EAP_TYPE_TTLS */
     u_char count;
 };
 
@@ -126,7 +134,7 @@ struct eap_session {
     u_char success_identifier;	/* identifier for EAP-Success/Failure */
     u_char first_rad_id;	/* RADIUS identifier of the creating request */
     u_char first_rad_auth[16];	/* its Request Authenticator */
-    u_char first_type;		/* EAP_TYPE_IDENTITY, EAP_TYPE_TLS or EAP_TYPE_MD5 */
+    u_char first_type;		/* EAP_TYPE_IDENTITY, EAP_TYPE_TLS, EAP_TYPE_TTLS or EAP_TYPE_MD5 */
     u_short mtu;		/* largest EAP packet to send to the peer */
     u_short framed_mtu;	/* lowest valid Framed-MTU seen, 0 if none */
     int invalid;		/* invalid packets seen */
@@ -142,9 +150,11 @@ struct eap_session {
 #define EAP_F_NAS_80211     0x200	/* NAS-Port-Type 19: IEEE 802.11 */
 #define EAP_F_AUTHZ_PENDING 0x400
 #define EAP_F_MD5           0x800
+#define EAP_F_TTLS_STARTED  0x1000
     struct eap_methods methods;	/* methods not offered yet */
 
     enum eap_tls_state tls_state;
+    u_char ttls_version;	/* negotiated EAP-TTLS version, 0 for TTLSv0 */
     str_t identity;		/* EAP-Response/Identity, unauthenticated */
     SSL *ssl;
     BIO *rbio;
