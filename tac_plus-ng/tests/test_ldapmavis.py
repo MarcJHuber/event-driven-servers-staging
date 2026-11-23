@@ -66,6 +66,7 @@ ALICE, BOB, DAVE = (f"uid={uid},ou=people,{BASE}" for uid in ("alice", "bob", "d
 QUOTE_GROUP = 'cn=q\\"r,ou=groups,' + BASE
 COMMA_GROUP = 'cn=a\\,b,ou=groups,' + BASE
 BLOCKED_GROUP = 'cn=c\\,d,ou=groups,' + BASE
+ESCAPED_GROUP = 'cn=e\\,f,ou=groups,' + BASE
 # memberOf as in Active Directory (OpenLDAP has it only with the memberof overlay), sshPublicKey as in openssh-lpk
 EXTRA_SCHEMA = """\
 attributetype ( 1.2.840.113556.1.2.102 NAME 'memberOf' SUP distinguishedName )
@@ -321,8 +322,21 @@ cn: Pete
 sn: Pete
 userPassword: petepw
 sshPublicKey:: $pete_key
+
+dn: $escaped_group
+objectClass: organizationalRole
+cn: e,f
+
+dn: uid=kiri,ou=people,$base
+objectClass: inetOrgPerson
+objectClass: extensibleObject
+uid: kiri
+cn: Kiri
+sn: Kiri
+userPassword: kiripw
+memberOf: $escaped_group
 """).substitute(base=BASE, reader=READER, staff=STAFF, quote_group=QUOTE_GROUP, comma_group=COMMA_GROUP,
-               blocked_group=BLOCKED_GROUP, nina_key=NINA_KEY,
+               blocked_group=BLOCKED_GROUP, escaped_group=ESCAPED_GROUP, nina_key=NINA_KEY,
                pete_key=base64.b64encode(PETE_KEY.encode()).decode())
 
 # for start(ldif=...): kim is a posixAccount in the group users (1000), and in netadmins (1001) by memberUid
@@ -1087,7 +1101,7 @@ class PolicyTemplate(string.Template):
 
 
 POLICY_GROUPS = {"quote_group": slapd_arg(QUOTE_GROUP), "comma_group": slapd_arg(COMMA_GROUP),
-                 "blocked_group": slapd_arg(BLOCKED_GROUP)}
+                 "blocked_group": slapd_arg(BLOCKED_GROUP), "escaped_group": slapd_arg(ESCAPED_GROUP)}
 POLICY = PolicyTemplate("""
 $module
 	user backend = mavis
@@ -1153,6 +1167,12 @@ $module
 		}
 		rule comma {
 			script { if (memberof == $comma_group) { motd banner = "comma\\n" permit } }
+		}
+		rule escaped {
+			script { if (memberof == $escaped_group) { motd banner = "escaped\\n" permit } }
+		}
+		rule empty {
+			script { if (memberof == "") { motd banner = "empty\\n" permit } }
 		}
 		rule staff {
 			script { if (memberof == "$staff") { motd banner = "staff\\n" permit } }
@@ -3290,14 +3310,6 @@ class LdapPython(LdapTests, DaemonTestCase):
         return MODULE.substitute(module="external", url=url, base=BASE, uid="{}", extra=extra,
                                  exec=command)
 
-    @unittest.skip("the Python back-end does not quote the values of TACMEMBER, MEMBEROF and SSHKEY")
-    def test_list_values(self):
-        pass
-
-    @unittest.skip("the Python back-end does not quote the values of TACMEMBER, MEMBEROF and SSHKEY")
-    def test_memberof_with_a_quote(self):
-        pass
-
     @unittest.skip("the Python back-end does not refuse a group that the list cannot carry")
     def test_password_change_with_a_refused_group(self):
         pass
@@ -3393,6 +3405,64 @@ class LdapPython(LdapTests, DaemonTestCase):
             if text is None or text in content or time.monotonic() > deadline:
                 return content
             time.sleep(0.1)
+
+    def test_list_values(self):
+        """A quote, a comma or a line break in a directory value stays in that one value of TACMEMBER or SSHKEY.
+
+        milo is in the posixGroup x","admins, nina has a quote in the
+        comment of her SSH key, pete has a line break in his. None of them
+        is a member of admins, and all can log in. The back-end logs the
+        value it cannot send.
+        """
+        log = self.capture_stderr("list")
+        _, d = self.start()
+        # without OpenSSL the daemon has no ssh-key, so the SSH keys fail the profile
+        for user in ("milo", "nina", "pete") if "openssl" in features() else ("milo",):
+            with self.subTest(user=user), d.connect() as c:
+                r = c.ascii_login(user, user + "pw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
+        if "openssl" in features():
+            message = "user pete: SSHKEY value skipped: the list cannot carry it"
+            self.assertIn(message, self.stderr(log, message))
+
+    def test_memberof_with_an_escaped_comma(self):
+        """A group DN with an escaped comma is one MEMBEROF value, as the server sent it.
+
+        The default LDAP_MEMBEROF_REGEX gives the TACMEMBER value e\\ (up
+        to the escaped comma); the list cannot carry a value that ends with
+        a backslash, so the back-end skips it with a message. The other
+        regex gives e.
+        """
+        message = "user kiri: TACMEMBER value skipped: the list cannot carry it"
+        for i, regex in enumerate((None, "^cn=([a-z]+)")):
+            with self.subTest(regex=regex):
+                log = self.capture_stderr(f"comma-{i}")
+                _, d = self.start(**({"LDAP_MEMBEROF_REGEX": regex} if regex else {}))
+                with d.connect() as c:
+                    r = c.ascii_login("kiri", "kiripw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", "escaped\n"), r)
+                if regex is None:
+                    self.assertIn(message, self.stderr(log, message))
+                else:
+                    self.assertNotIn(message, self.stderr(log))
+
+    def test_no_memberof_without_groups(self):
+        """A memberOf that LDAP_MEMBEROF_FILTER takes away completely gives no MEMBEROF, not one empty value."""
+        _, d = self.start(LDAP_MEMBEROF_FILTER="^cn=nothing,")
+        with d.connect() as c:
+            r = c.ascii_login("kiri", "kiripw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
+
+    def test_memberof_deny_rule_with_an_escaped_comma(self):
+        """A memberof deny rule matches a group DN with an escaped comma; tess is also in staff."""
+        for regex in (None, "^cn=([a-z]+)"):
+            with self.subTest(regex=regex):
+                _, d = self.start(**({"LDAP_MEMBEROF_REGEX": regex} if regex else {}))
+                with d.connect() as c:
+                    r = c.ascii_login("tess", "tesspw")
+                self.assertEqual(r.status_name, "FAIL", r)
+                # the rule denies it, not a profile parse error
+                d.wait_log("authentication", "\ttess\ttty0\t127.0.0.1\tshell login denied by ACL")
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_starttls_default(self):
