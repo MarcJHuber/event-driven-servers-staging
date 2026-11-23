@@ -1489,6 +1489,15 @@ member: cn=xylophone,ou=groups,$base
                     r = c.ascii_login(user, user + "pw")
                     self.assertEqual((r.status_name, r.server_msg), ("PASS", motd), r)
 
+    def test_posix_gids(self):
+        """GIDS: the gidNumber of the user and of the posixGroups with the user in memberUid."""
+        log = 'log gids { destination = "$tmp/gids.log" authentication format = "$${user} gids=$${gids}" }\n'
+        _, d = self.start(ldif=POSIX_ENTRIES, settings=log + "authentication log = gids\n")
+        with d.connect() as c:
+            self.assertEqual(c.pap("kim", "kimpw").status_name, "PASS")
+        line = d.wait_log("gids", "kim gids=").splitlines()[0]
+        self.assertEqual(sorted(line.split("=", 1)[1].split(",")), ["1000", "1001"], line)
+
     def test_krb_password_expiration_format(self):
         """krbPasswordExpiration in each GeneralizedTime form of RFC 4517 3.3.13 sets the expiry.
 
