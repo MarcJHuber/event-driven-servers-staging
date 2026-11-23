@@ -315,21 +315,23 @@ def group_search(missing=False, **kwargs):
 	raise search_error(r)
 
 # A helper function for resolving nested groupOfNames groups: ################
+# Breadth first: each group comes at its shallowest depth, so the depth limit does not depend on the search order.
 def expand_groupOfNames(g):
 	H = { }
-	def expand_groupOfNames_sub(m, depth):
-		if ((not m in H) and ((m is g) or memberof_regex.match(m))):
-			if not m is g:
-				H[m] = True
-			# depth 1: the groups of the user, as in the memberOf walk
-			if ldap_nested_group_depth is not None and ldap_nested_group_depth <= depth:
-				return
+	# depth 1: the groups of the user, as in the memberOf walk
+	level, depth = [g], 0
+	while level and (ldap_nested_group_depth is None or depth < ldap_nested_group_depth):
+		depth += 1
+		found = [ ]
+		for m in level:
 			group_search(search_base = LDAP_BASE_GROUP,
 				search_filter = LDAP_FILTER_GROUP.format(escape_filter_chars(m)),
 				search_scope=LDAP_SCOPE_GROUP, attributes = ['dn'])
 			for e in conn.entries:
-				expand_groupOfNames_sub(e.entry_dn, depth + 1)
-	expand_groupOfNames_sub(g, 0)
+				if not e.entry_dn in H and memberof_regex.match(e.entry_dn):
+					H[e.entry_dn] = True
+					found.append(e.entry_dn)
+		level = found
 	return H.keys()
 
 # A helper function for resolving nested memberOf groups: ####################
