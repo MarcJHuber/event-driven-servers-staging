@@ -43,7 +43,7 @@ userPassword: verapw
         slapd.start()
         module = MODULE.substitute(module="external-mt", url=slapd.url, base=BASE, uid="%s",
                                    extra=setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw",
-                                                 "LDAP_TACMEMBER_MAP_OU": "1"}),
+                                                 "LDAP_TACMEMBER_MAP_OU": "1", "LDAP_SKIP_STARTTLS": "1"}),
                                    exec=f'"{LDAPMAVIS}" "ldapmavis-mt"')
         # slapd sends the plus sign as a hex escape in the DN.
         escaped_ou = slapd_arg(r"qa\2Blab")
