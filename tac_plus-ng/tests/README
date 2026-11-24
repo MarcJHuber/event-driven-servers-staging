@@ -35,7 +35,9 @@ Alpine: openldap-dev); without them its tests are skipped.
 The tests need the server (Debian, Ubuntu: slapd; Alpine: openldap and
 openldap-back-mdb) and, for the Perl back-end, Net::LDAP and
 IO::Socket::SSL (libnet-ldap-perl libio-socket-ssl-perl; Alpine:
-perl-ldap perl-io-socket-ssl); without them those tests are skipped.
+perl-ldap perl-io-socket-ssl) and, for the Python back-end, the ldap3
+module (python3-ldap3; Alpine: py3-ldap3); without them those tests are
+skipped.
 On Ubuntu, the AppArmor profile of slapd does not let it read the
 build tree. This unloads the profile for the whole host, not only for
 the tests, until you load it again or reboot:

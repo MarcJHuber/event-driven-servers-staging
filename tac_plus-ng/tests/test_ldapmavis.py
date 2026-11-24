@@ -1,4 +1,5 @@
-"""LDAP backends against a real OpenLDAP slapd: ldapmavis-mt, mavis_tacplus-ng_ldap.pl and mavis_tacplus_ldap.pl.
+"""LDAP backends against a real OpenLDAP slapd: ldapmavis-mt, mavis_tacplus-ng_ldap.pl, mavis_tacplus_ldap.pl and
+mavis_tacplus_ldap.py.
 
 Every test starts a slapd of its own, as a normal process on a free
 loopback port, with a database that slapadd fills before the start. The
@@ -19,6 +20,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import socket
 import ssl
 import string
@@ -44,6 +46,7 @@ LDAP_PERL_AUTHONLY = os.path.join(prefix(), "lib", "mavis", "mavis_ldap_authonly
 TACACS_SCHEMA = os.path.join(prefix(), "lib", "mavis", "extra", "tacacs.schema")
 PERL = shutil.which("perl") or "/usr/bin/perl"
 LDAP_PYTHON = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_ldap.py")
+# the interpreter of the "#!" line of the Python back-end
 PYTHON = "/usr/bin/python3" if os.access("/usr/bin/python3", os.X_OK) else shutil.which("python3") or "python3"
 START_TIMEOUT = 10.0
 LDAP_OPT_X_TLS_PACKAGE = 0x6011  # from ldap.h
@@ -58,6 +61,25 @@ WIDE = 2000                 # groups of one user, above the 1024 of the old fixe
 MEMBEROF_SCHEMA = "attributetype ( 1.2.840.113556.1.2.102 NAME 'memberOf' SUP distinguishedName )\n"
 # slapd -d 256 logs 'conn=1000 fd=12 TLS established ...' and 'conn=1000 op=1 BIND dn="..." method=128' (simple)
 CLEAR_TEXT_WARNING = "the connection to the LDAP server has no TLS: the binds send the passwords in clear text"
+# runs the back-end argv[1]; on SIGUSR1 it writes the number of its ldap3.Connection objects to argv[2]
+COUNT_CONNECTIONS = """\
+import gc, os, runpy, signal, sys
+script, out = sys.argv[1:3]
+
+def count(*_):
+    import ldap3
+    gc.collect()
+    with open(out + ".tmp", "w") as f:
+        f.write(str(sum(isinstance(o, ldap3.Connection) for o in gc.get_objects())))
+    os.replace(out + ".tmp", out)
+
+signal.signal(signal.SIGUSR1, count)
+# the daemon can start the back-end with SIGUSR1 blocked
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGUSR1})
+sys.argv = [script]
+sys.path.insert(0, os.path.dirname(script))
+runpy.run_path(script, run_name="__main__")
+"""
 TLS_OR_BIND = re.compile(r'conn=(\d+) (?:fd=\d+ (TLS) established|op=\d+ BIND dn="([^"]*)" method=128)')
 
 SLAPD_CONF = string.Template("""\
@@ -236,15 +258,21 @@ def modules():
     return ""
 
 
-def backend_fds(d):
-    """The number of open files of the ldapmavis-mt process of daemon d."""
+def backend_pid(d, program):
+    """The process ID of the back-end process of daemon d that runs program (executable or script)."""
     for pid in d.descendants():
         try:
-            if os.readlink(f"/proc/{pid}/exe").endswith("/ldapmavis-mt"):
-                return len(os.listdir(f"/proc/{pid}/fd"))
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                if program.encode() in f.read().split(b"\0"):
+                    return pid
         except OSError:
             continue
-    raise AssertionError("no ldapmavis-mt process")
+    raise AssertionError(f"no process of {program}")
+
+
+def backend_fds(d, program):
+    """The number of open files of the back-end process of daemon d that runs program (executable or script)."""
+    return len(os.listdir(f"/proc/{backend_pid(d, program)}/fd"))
 
 
 def perl_ldap():
@@ -355,7 +383,9 @@ class Slapd:
         return f"{self.scheme}://127.0.0.1:{self.port}"
 
     def start(self):
-        self.port = free_port("127.0.0.1")
+        """Start slapd; a restart keeps the port."""
+        if self.port is None:
+            self.port = free_port("127.0.0.1")
         with open(self.log, "ab") as log:
             # -d keeps slapd in the foreground; 256 logs the connections and operations
             self.proc = subprocess.Popen([SLAPD, "-d", "256", "-h", self.url + "/", "-f", self.conf],
@@ -380,13 +410,16 @@ class Slapd:
     def binds(self):
         """(DN, TLS) for each simple bind with a name, from the log; TLS: the connection had TLS before the bind."""
         with open(self.log, errors="replace") as f:
-            events = TLS_OR_BIND.findall(f.read())
-        tls, binds = set(), []
-        for conn, established, dn in events:
-            if established:
-                tls.add(conn)
-            elif dn:
-                binds.append((dn, conn in tls))
+            text = f.read()
+        binds = []
+        # a restarted slapd counts its connections from the start again
+        for run in text.split("slapd starting"):
+            tls = set()
+            for conn, established, dn in TLS_OR_BIND.findall(run):
+                if established:
+                    tls.add(conn)
+                elif dn:
+                    binds.append((dn, conn in tls))
         return binds
 
     def stop(self):
@@ -663,7 +696,7 @@ MODULE = string.Template("""
 		setenv LDAP_BASE = "$base"
 		setenv LDAP_USER = "$reader"
 		setenv LDAP_PASSWD = "readerpw"
-		setenv LDAP_FILTER = "(&(objectClass=inetOrgPerson)(uid=%s))"
+		setenv LDAP_FILTER = "(&(objectClass=inetOrgPerson)(uid=$uid))"
 $extra		exec = $exec
 	}
 """)
@@ -727,16 +760,19 @@ $module
 
 def setenv(env):
     """The setenv lines of a "mavis module" block; a value None sets nothing."""
-    return "".join(f'\t\tsetenv {name} = "{value}"\n' for name, value in env.items() if value is not None)
+    return "".join(f"\t\tsetenv {name} = {slapd_arg(value)}\n" for name, value in env.items() if value is not None)
 
 
 class LdapTests:
-    """The tests for both back-ends; a subclass sets module(url, extra) to its "mavis module" block.
+    """The tests for all back-ends; a subclass sets module(url, extra) to its "mavis module" block.
 
     TRUST and NO_CHECK are the environment variables of the back-end that
     trust a CA file and that turn the check of the server certificate off.
     STARTTLS is the environment that makes StartTLS mandatory on ldap://.
     """
+
+    # the LDAP_SCOPE values of the back-end for subtree, one level and base
+    SCOPES = ("sub", "one", "base")
 
     def ca(self):
         """A CA with a server certificate for 127.0.0.1 and a client certificate."""
@@ -779,7 +815,6 @@ class LdapTests:
         self.assertGreaterEqual(peer.hellos, 2)
         self.assertEqual(peer.after_failure, [])
 
-    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def assert_login(self, d, status):
         """alice gets status; the fallback-only user can log in only if it is the backend error (FAIL)."""
         self.assertEqual(self.login(d), status)
@@ -893,7 +928,7 @@ class LdapTests:
 
     def test_scope(self):
         """LDAP_SCOPE takes the documented values; the users are two levels below LDAP_BASE."""
-        for scope, status in (("sub", "PASS"), ("one", "FAIL"), ("base", "FAIL")):
+        for scope, status in zip(self.SCOPES, ("PASS", "FAIL", "FAIL")):
             with self.subTest(scope=scope):
                 _, d = self.start(LDAP_SCOPE=scope)
                 with d.connect() as c:
@@ -901,7 +936,8 @@ class LdapTests:
 
     def test_setenv_twice(self):
         """A variable set twice for the module: the back-end gets the last value only."""
-        for scopes, status in ((("base", "sub"), "PASS"), (("sub", "base"), "FAIL")):
+        sub, base = self.SCOPES[0], self.SCOPES[2]
+        for scopes, status in (((base, sub), "PASS"), ((sub, base), "FAIL")):
             with self.subTest(scopes=scopes):
                 first, last = scopes
                 _, d = self.start(LDAP_SCOPE=first, module_config=setenv({"LDAP_SCOPE": last}))
@@ -909,7 +945,7 @@ class LdapTests:
 
     def test_group_scope(self):
         """LDAP_SCOPE_GROUP = one below LDAP_BASE_GROUP = ou=groups finds both groups of alice."""
-        _, d = self.start(LDAP_SCOPE_GROUP="one", LDAP_BASE_GROUP="ou=groups," + BASE)
+        _, d = self.start(LDAP_SCOPE_GROUP=self.SCOPES[1], LDAP_BASE_GROUP="ou=groups," + BASE)
         with d.connect() as c:
             r = c.ascii_login("alice", "alicepw")
         self.assertEqual((r.status_name, r.server_msg), ("PASS", "netadmins in staff\n"), r)
@@ -1097,7 +1133,7 @@ class LdapMt(LdapTests, DaemonTestCase):
     exe = LDAPMAVIS
 
     def module(self, url, extra):
-        return MODULE.substitute(module="external-mt", url=url, base=BASE, reader=READER, extra=extra,
+        return MODULE.substitute(module="external-mt", url=url, base=BASE, reader=READER, uid="%s", extra=extra,
                                  exec=f'{slapd_arg(self.exe)} "ldapmavis-mt"')
 
     def capture_stderr(self, name):
@@ -1168,10 +1204,10 @@ class LdapMt(LdapTests, DaemonTestCase):
         ca = self.ca()
         _, d = self.start(tls=self.ldaps(ca), starttls=True)
         self.assertEqual(self.login(d), "FAIL")
-        before = backend_fds(d)
+        before = backend_fds(d, "ldapmavis-mt")
         for _ in range(10):
             self.assertEqual(self.login(d), "FAIL")
-        self.assertEqual(backend_fds(d), before)
+        self.assertEqual(backend_fds(d, "ldapmavis-mt"), before)
 
     def test_late_group_answer(self):
         """A group search that times out: its late answer does not take the place of the next search.
@@ -1444,8 +1480,8 @@ echo $? >status.$$ && mv status.$$ exited.$$
         slapd, _ = self.start()
         for name, base, reader in (("search", "ou=missing," + BASE, READER), ("bind", BASE, "cn=nobody," + BASE)):
             with self.subTest(name):
-                module = MODULE.substitute(module="external-mt", url=slapd.url, base=base, reader=reader, extra="",
-                                           exec=f'"{LDAPMAVIS}" "ldapmavis-mt"')
+                module = MODULE.substitute(module="external-mt", url=slapd.url, base=base, reader=reader, uid="%s",
+                                           extra="", exec=f'"{LDAPMAVIS}" "ldapmavis-mt"')
                 d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1),
                                       name=self.id().split(".")[-1] + "-" + name)
                 self.assert_connections_closed(slapd, d)
@@ -1469,8 +1505,8 @@ echo $? >status.$$ && mv status.$$ exited.$$
                 log = self.scratch_file(f"ldapmavis-mt-{i}.log", "")
                 wrapper = self.scratch_file(f"ldapmavis-mt-{i}.sh", f'#!/bin/sh\nexec "{LDAPMAVIS}" 2>>"{log}"\n')
                 os.chmod(wrapper, 0o755)
-                module = MODULE.substitute(module="external-mt", url=slapd.url, base=BASE, reader=READER, extra="",
-                                           exec=f'"{wrapper}" "ldapmavis-mt"')
+                module = MODULE.substitute(module="external-mt", url=slapd.url, base=BASE, reader=READER, uid="%s",
+                                           extra="", exec=f'"{wrapper}" "ldapmavis-mt"')
                 setenv = f'setenv {name} = "{value}"'
                 module = module.replace(good, setenv if name == "LDAP_FILTER" else good + "\n\t\t" + setenv)
                 # the worker starts the back-end when it starts; check=False: the back-end exits on purpose
@@ -1517,7 +1553,7 @@ class LdapPerl(LdapTests, DaemonTestCase):
     stderr_log = None
 
     def module(self, url, extra):
-        return MODULE.substitute(module="external", url=url, base=BASE, reader=READER, extra=extra,
+        return MODULE.substitute(module="external", url=url, base=BASE, reader=READER, uid="%s", extra=extra,
                                  exec=perl_exec(self, LDAP_PERL, self.stderr_log))
 
     def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", *, module_config="", **env):
@@ -1961,6 +1997,180 @@ class LdapPythonServerName(DaemonTestCase):
             with self.subTest(options=options):
                 result, stderr = self.result(slapd.url, options)
                 self.assertEqual(result, status, stderr)
+
+
+@unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
+@unittest.skipUnless(python_ldap3(), f"no ldap3 module for {PYTHON}")
+class LdapPython(LdapTests, DaemonTestCase):
+    """mavis_tacplus_ldap.py; slapd with "security simple_bind=1" refuses simple binds without TLS."""
+    CONFIG = None
+    NO_CHECK = (("TLS_OPTIONS", "validate=ssl.CERT_NONE"),)
+    STARTTLS = {"USE_STARTTLS": "1"}
+    exe = None
+    SCOPES = ("SUBTREE", "LEVEL", "BASE")
+
+    def module(self, url, extra):
+        command = f'"{self.exe}" "python3"' if self.exe else f'"{PYTHON}" "python3" "{LDAP_PYTHON}"'
+        return MODULE.substitute(module="external", url=url, base=BASE, reader=READER, uid="{}", extra=extra,
+                                 exec=command)
+
+    @staticmethod
+    def TRUST(cafile):
+        # ldap3 compares only the DNS names of the certificate with the host
+        return {"TLS_OPTIONS": f"ca_certs_file={cafile!r}, valid_names=['localhost']"}
+
+    def capture_stderr(self, name):
+        """The next start() runs the back-end through a script that writes its stderr to the file name.
+
+        MAVIS logs the stderr of the back-end to syslog only.
+        """
+        log = self.scratch_file(name + ".log", "")
+        self.exe = self.scratch_file(name + ".sh", f'#!/bin/sh\nexec "{PYTHON}" "{LDAP_PYTHON}" 2>>"{log}"\n')
+        os.chmod(self.exe, 0o755)
+        return log
+
+    def count_connections(self, name):
+        """The next start() runs the back-end through COUNT_CONNECTIONS; returns count(d).
+
+        count(d) is the number of ldap3.Connection objects in the back-end of daemon d.
+        """
+        out = self.scratch_file(name + ".count", "")
+        os.remove(out)
+        script = self.scratch_file(name + ".py", COUNT_CONNECTIONS)
+        self.exe = self.scratch_file(name + ".sh", f'#!/bin/sh\nexec "{PYTHON}" "{script}" "{LDAP_PYTHON}" "{out}"\n')
+        os.chmod(self.exe, 0o755)
+
+        def count(d):
+            os.kill(backend_pid(d, LDAP_PYTHON), signal.SIGUSR1)
+            deadline = time.monotonic() + 10
+            while not os.path.exists(out):
+                if time.monotonic() > deadline:
+                    raise AssertionError("the back-end did not count its connections")
+                time.sleep(0.1)
+            with open(out) as f:
+                n = int(f.read())
+            os.remove(out)
+            return n
+        return count
+
+    def stderr(self, log, text=None):
+        """The stderr of the back-end; with text, wait up to 10 s until it shows text."""
+        deadline = time.monotonic() + 10
+        while True:
+            with open(log, errors="replace") as f:
+                content = f.read()
+            if text is None or text in content or time.monotonic() > deadline:
+                return content
+            time.sleep(0.1)
+
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_starttls_offered(self):
+        """ldap:// to a server that offers StartTLS: StartTLS before all binds, a failure is a backend error.
+
+        LDAP_SKIP_STARTTLS=1 sends the binds in clear text.
+        """
+        ca = self.ca()
+        refuse_clear = self.ldaps(ca, "security simple_bind=1\n")
+        with self.subTest("CA not trusted"):
+            log = self.capture_stderr("untrusted")
+            slapd, d = self.start(tls=refuse_clear, starttls=True)
+            self.assert_login(d, "FAIL")
+            self.assertEqual(slapd.binds(), [])
+            self.assertIn("StartTLS: ", self.stderr(log))
+        with self.subTest("CA trusted"):
+            log = self.capture_stderr("trusted")
+            slapd, d = self.start(tls=refuse_clear, starttls=True, **self.TRUST(ca.cert))
+            self.assert_login(d, "PASS")
+            self.assertTrue(slapd.binds())
+            self.assertEqual([dn for dn, over_tls in slapd.binds() if not over_tls], [])
+            self.assertNotIn(CLEAR_TEXT_WARNING, self.stderr(log))
+        with self.subTest("LDAP_SKIP_STARTTLS"):
+            log = self.capture_stderr("skip")
+            slapd, d = self.start(tls=self.ldaps(ca), starttls=True, LDAP_SKIP_STARTTLS="1")
+            self.assert_login(d, "PASS")
+            self.assertIn((READER, False), slapd.binds())
+            self.assertIn(CLEAR_TEXT_WARNING, self.stderr(log))
+
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_ca_path_with_quotes(self):
+        """ca_certs_file keeps a CA path with quotes and a backslash: TLS_OPTIONS is Python source."""
+        ca = tls.CA("it's \"a\" \\t")
+        self.addCleanup(ca.remove)
+        _, d = self.start(tls=self.ldaps(ca), **self.TRUST(ca.cert))
+        self.assert_login(d, "PASS")
+
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_clear_text_warning(self):
+        """A connection without TLS gives a warning on stderr before the bind; ldaps:// gives none."""
+        log = self.capture_stderr("ldap")
+        _, d = self.start()
+        self.assert_login(d, "PASS")
+        self.assertIn(CLEAR_TEXT_WARNING, self.stderr(log, CLEAR_TEXT_WARNING))
+        ca = self.ca()
+        log = self.capture_stderr("ldaps")
+        slapd, d = self.start(tls=self.ldaps(ca), **self.TRUST(ca.cert))
+        self.assert_login(d, "PASS")
+        self.assertEqual(slapd.url[:8], "ldaps://")
+        self.assertNotIn(CLEAR_TEXT_WARNING, self.stderr(log))
+
+    @unittest.skipUnless(LINUX, "the open files of the back-end are found through /proc")
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_failed_starttls_closes_the_connection(self):
+        """Each login after a failed StartTLS tries a new connection; the back-end must close the old socket."""
+        ca = self.ca()
+        _, d = self.start(tls=self.ldaps(ca), starttls=True)
+        self.assertEqual(self.login(d), "FAIL")
+        before = backend_fds(d, LDAP_PYTHON)
+        for _ in range(10):
+            self.assertEqual(self.login(d), "FAIL")
+        self.assertEqual(backend_fds(d, LDAP_PYTHON), before)
+
+    @unittest.skipUnless(LINUX, "the back-end process is found through /proc")
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_failed_starttls_frees_the_connection(self):
+        """Each login after a failed StartTLS makes a new connection; the back-end must not keep the old ones."""
+        count = self.count_connections("count")
+        ca = self.ca()
+        _, d = self.start(tls=self.ldaps(ca), starttls=True)
+        self.assertEqual(self.login(d), "FAIL")
+        before = count(d)
+        for _ in range(10):
+            self.assertEqual(self.login(d), "FAIL")
+        self.assertEqual(count(d), before)
+
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_reconnect_starts_tls(self):
+        """After slapd restarts, the back-end opens a new connection: StartTLS comes before its bind too."""
+        ca = self.ca()
+        log = self.capture_stderr("reconnect")
+        # after a backend error, only fallback-only users can log in for this period
+        slapd, d = self.start(tls=self.ldaps(ca, "security simple_bind=1\n"), starttls=True,
+                              settings="authentication fallback period = 1\n", **self.TRUST(ca.cert))
+        self.assert_login(d, "PASS")
+        slapd.stop()
+        before = len(slapd.binds())
+        slapd.start()
+        # the old connection is closed: a backend error, then a new connection
+        self.assertEqual(self.login(d), "FAIL")
+        self.assertIn("session terminated by server", self.stderr(log))
+        select.select([], [], [], 2.5)
+        self.assertEqual(self.login(d), "PASS", self.stderr(log))
+        self.assertIn((READER, True), slapd.binds()[before:])
+        self.assertEqual([dn for dn, over_tls in slapd.binds() if not over_tls], [])
+
+    def test_starttls_settings_invalid(self):
+        """USE_STARTTLS with LDAP_SKIP_STARTTLS=1, or a LDAP_SKIP_STARTTLS that is not a number, stops the back-end."""
+        cases = (({"USE_STARTTLS": "1", "LDAP_SKIP_STARTTLS": "1"},
+                  "USE_STARTTLS and LDAP_SKIP_STARTTLS=1 contradict each other"),
+                 ({"LDAP_SKIP_STARTTLS": "yes"}, "invalid LDAP_SKIP_STARTTLS: 'yes'"),
+                 ({"LDAP_SKIP_STARTTLS": ""}, "invalid LDAP_SKIP_STARTTLS: ''"))
+        for i, (env, message) in enumerate(cases):
+            with self.subTest(env=env):
+                log = self.capture_stderr(f"invalid-{i}")
+                # check=False: the back-end exits on purpose
+                self.start(check=False, **env)
+                self.assertIn(message, self.stderr(log, message))
+
 
 if __name__ == "__main__":
     unittest.main()
