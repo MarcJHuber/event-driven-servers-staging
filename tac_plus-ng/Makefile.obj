@@ -55,7 +55,10 @@ $(INSTALLROOT)$(SBINDIR_DEST):
 $(INSTALLROOT)$(SBINDIR_DEST)/$(PROG)$(EXEC_EXT): $(PROG)$(EXEC_EXT) | $(INSTALLROOT)$(SBINDIR_DEST)
 	$(INSTALL) -m 0755 $< $@ # && ( setcap cap_net_raw,cap_net_bind_service=+ep $@ 2>/dev/null || true )
 
-$(INSTALLROOT)$(BINDIR_DEST)/$(TNGC)$(EXEC_EXT): $(TNGC)$(EXEC_EXT)
+$(INSTALLROOT)$(BINDIR_DEST):
+	@mkdir -p -m 0755 $@
+
+$(INSTALLROOT)$(BINDIR_DEST)/$(TNGC)$(EXEC_EXT): $(TNGC)$(EXEC_EXT) | $(INSTALLROOT)$(BINDIR_DEST)
 	$(INSTALL) -m 0755 $< $@
 
 $(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/:
@@ -75,7 +78,7 @@ install_extra:
 install_doc:
 	@$(MAKE) -C $(BASE)/$(PROG)/doc INSTALLROOT=$(BASE)/build/$(OS)$(GITBRANCH_EXT)/fakeroot install
 
-install_stage: $(PROG)$(EXEC_EXT)
+install_stage: $(PROG)$(EXEC_EXT) $(TNGC_BIN)
 	@$(MAKE) -f $(BASE)/$(PROG)/Makefile.obj INSTALLROOT=$(BASE)/build/$(OS)$(GITBRANCH_EXT)/fakeroot install
 
 
