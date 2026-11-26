@@ -2913,7 +2913,8 @@ class LdapPerl(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase
         """ldapi:// (a Unix socket): no StartTLS, also by default, and no clear text warning."""
         slapd = self.ldapi_slapd()
         self.stderr_log = self.scratch_file("ldapi.log", "")
-        d = self.start_daemon(POLICY.substitute(module=self.module(slapd.ldapi_url, ""), staff=STAFF, base=BASE,
+        extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw"})
+        d = self.start_daemon(POLICY.substitute(module=self.module(slapd.ldapi_url, extra), staff=STAFF, base=BASE,
                                                 last=WIDE - 1))
         self.assert_login(d, "PASS")
         with open(self.stderr_log, errors="replace") as f:
