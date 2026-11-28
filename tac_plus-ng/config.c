@@ -6536,7 +6536,7 @@ static int psk_find_session_cb(SSL *ssl, const unsigned char *identity, size_t i
 {
     struct context *ctx = SSL_get_app_data(ssl);
     if (!ctx) {
-	report(NULL, LOG_ERR, ~0, "%s:%d SSL_get_app_data", __FILE__, __LINE__);
+	report(NULL, LOG_ERR, ~0, "%s:%d SSL_get_app_data: %s", __FILE__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	return 0;
     }
     if (!identity || !identity_len) {
@@ -6571,18 +6571,18 @@ static int psk_find_session_cb(SSL *ssl, const unsigned char *identity, size_t i
 
     SSL_SESSION *nsession = SSL_SESSION_new();
     if (!nsession) {
-	report(NULL, LOG_ERR, ~0, "%s:%d SSL_SESSION_new() failed", __FILE__, __LINE__);
+	report(NULL, LOG_ERR, ~0, "%s:%d SSL_SESSION_new() failed: %s", __FILE__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	return 0;
     }
 
     if (!SSL_SESSION_set1_master_key(nsession, (u_char *) key->txt, key->len)) {
-	report(NULL, LOG_ERR, ~0, "%s:%d SSL_SESSION_set1_master_key() failed", __FILE__, __LINE__);
+	report(NULL, LOG_ERR, ~0, "%s:%d SSL_SESSION_set1_master_key() failed: %s", __FILE__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	SSL_SESSION_free(nsession);
 	return 0;
     }
 
     if (!SSL_SESSION_set_cipher(nsession, cipher)) {
-	report(NULL, LOG_ERR, ~0, "%s:%d SSL_SESSION_set_cipher() failed", __FILE__, __LINE__);
+	report(NULL, LOG_ERR, ~0, "%s:%d SSL_SESSION_set_cipher() failed: %s", __FILE__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	SSL_SESSION_free(nsession);
 	return 0;
     }
@@ -6592,7 +6592,7 @@ static int psk_find_session_cb(SSL *ssl, const unsigned char *identity, size_t i
 					  ctx->udp ? DTLS1_3_VERSION :
 #endif
 					  TLS1_3_VERSION)) {
-	report(NULL, LOG_ERR, ~0, "%s:%d SSL_SESSION_set_protocol_version() failed", __FILE__, __LINE__);
+	report(NULL, LOG_ERR, ~0, "%s:%d SSL_SESSION_set_protocol_version() failed: %s", __FILE__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	SSL_SESSION_free(nsession);
 	return 0;
     }
@@ -6771,7 +6771,7 @@ static STACK_OF(X509) *load_chain_from_token(const char *uri, UI_METHOD *ui_meth
 static EVP_PKEY *load_key_from_token(const char *pkcs11_uri, UI_METHOD *ui_method, struct realm *r) {
     OSSL_STORE_CTX *store_ctx = OSSL_STORE_open(pkcs11_uri, ui_method, r, NULL, NULL);
     if (!store_ctx) {
-	report(NULL, LOG_ERR, ~0, "%s %d: OSSL_STORE_open(): uri=%s", __func__, __LINE__, pkcs11_uri);
+	report(NULL, LOG_ERR, ~0, "%s %d: OSSL_STORE_open(): uri=%s: %s", __func__, __LINE__, pkcs11_uri, ERR_error_string(ERR_get_error(), NULL));
 	tac_exit(EX_CONFIG);
     }
 
@@ -6803,7 +6803,7 @@ static void ssl_apply_options(SSL_CTX *ctx, struct realm *r, int use_tls_psk)
     if (r->tls_cipher_suites) {
 #ifdef TLS1_3_VERSION
 	if (!SSL_CTX_set_ciphersuites(ctx, r->tls_cipher_suites)) {
-	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_set_ciphersuites", __func__, __LINE__);
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_set_ciphersuites: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	    tac_exit(EX_CONFIG);
 	}
 #else
@@ -6815,7 +6815,7 @@ static void ssl_apply_options(SSL_CTX *ctx, struct realm *r, int use_tls_psk)
     if (use_tls_psk && r->tls_psk_dhe_groups && r->tls_psk_key_exchange != S_no_dhe) {
 #ifdef SSL_CTRL_SET_GROUPS_LIST
 	if (!SSL_CTX_ctrl(ctx, SSL_CTRL_SET_GROUPS_LIST, 0, r->tls_psk_dhe_groups)) {
-	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_set1_groups_list", __func__, __LINE__);
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_set1_groups_list: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	    tac_exit(EX_CONFIG);
 	}
 #else
@@ -6900,11 +6900,11 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 {
     SSL_CTX *ctx = SSL_CTX_new(dtls ? DTLS_server_method() : TLS_server_method());
     if (!ctx) {
-	report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_new", __func__, __LINE__);
+	report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_new: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	return ctx;
     }
     if (r->tls_ciphers && !SSL_CTX_set_cipher_list(ctx, r->tls_ciphers)) {
-	report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_set_cipher_list", __func__, __LINE__);
+	report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_set_cipher_list: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
     }
     ssl_apply_options(ctx, r, use_tls_psk);
 
@@ -6923,7 +6923,7 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
     if (have_pkcs11 && !ossl_pkcs11) {
         ossl_pkcs11 = OSSL_PROVIDER_load(NULL, "pkcs11");
         if (!ossl_pkcs11) {
-            report(NULL, LOG_ERR, ~0, "%s %d: OSSL_PROVIDER_load() failed to load pkcs11", __func__, __LINE__);
+            report(NULL, LOG_ERR, ~0, "%s %d: OSSL_PROVIDER_load() failed to load pkcs11: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
             tac_exit(EX_CONFIG);
         }
     }
@@ -6995,13 +6995,13 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		tac_exit(EX_CONFIG);
 	    }
 	    if (SSL_CTX_use_PrivateKey(ctx, pkey) <= 0) {
-		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_PrivateKey", __func__, __LINE__);
+		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_PrivateKey: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 		tac_exit(EX_CONFIG);
 	    }
 	} else
 #endif
 	if ((r->tls_key || r->tls_cert) && !SSL_CTX_use_PrivateKey_file(ctx, r->tls_key ? r->tls_key : r->tls_cert, SSL_FILETYPE_PEM)) {
-	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_PrivateKey_file", __func__, __LINE__);
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_PrivateKey_file: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	    tac_exit(EX_CONFIG);
 	}
 
@@ -7036,7 +7036,7 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		    continue;
 		}
 		if (SSL_CTX_add1_chain_cert(ctx, candidate) != 1) {
-		    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert", __func__, __LINE__);
+		    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 		    // don't call tac_exit() here
 		}
 	    }
@@ -7054,7 +7054,7 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		    X509 *ca = sk_X509_value(certs, i);
 		    if (ca) {
 			if (SSL_CTX_add1_chain_cert(ctx, ca) != 1) {
-			    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert", __func__, __LINE__);
+			    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 			    // don't call tac_exit() here
 			}
 		    }
@@ -7062,8 +7062,8 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		sk_X509_pop_free(certs, X509_free);
 	    }
 
-	    if (!SSL_CTX_build_cert_chain(ctx, SSL_BUILD_CHAIN_FLAG_UNTRUSTED | SSL_BUILD_CHAIN_FLAG_NO_ROOT)) {
-		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_build_cert_chain", __func__, __LINE__);
+	    if (!SSL_CTX_build_cert_chain(ctx, SSL_BUILD_CHAIN_FLAG_UNTRUSTED | SSL_BUILD_CHAIN_FLAG_IGNORE_ERROR)) {
+		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_build_cert_chain: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 		tac_exit(EX_CONFIG);
 	    }
 	    sk_X509_pop_free(certs, X509_free);
@@ -7071,17 +7071,17 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 #endif
 	{
 	    if (r->tls_cert && !SSL_CTX_use_certificate_chain_file(ctx, r->tls_cert)) {
-		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_certificate_chain_file", __func__, __LINE__);
+		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_certificate_chain_file: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 		tac_exit(EX_CONFIG);
 	    }
 
 	    if (r->tls_cert_chain && add_intermediates_from_pem(ctx, r->tls_cert_chain)) {
-		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert", __func__, __LINE__);
+		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 		tac_exit(EX_CONFIG);
 	    }
 
 	    if (!SSL_CTX_check_private_key(ctx)) {
-		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_check_private_key", __func__, __LINE__);
+		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_check_private_key: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 		tac_exit(EX_CONFIG);
 	    }
 	}
