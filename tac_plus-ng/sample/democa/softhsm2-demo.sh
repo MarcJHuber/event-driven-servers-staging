@@ -82,7 +82,7 @@ pkcs11-tool --module "$PKCS11_MOD" --token-label $TOKEN --login --pin $PIN \
 	--write-object root.crt --type cert --label $CERT_CHAIN_LABEL --id $CERT_CHAIN_ID
 
 pkcs11-tool --module "$PKCS11_MOD" --token-label $TOKEN --login --pin $PIN \
-	--write-object root.crt --type cert --label $CA_LABEL --id $CA_ID
+	--write-object intermediate.crt --type cert --label $CA_LABEL --id $CA_ID
 
 [ -n "$DEBUG" ] && pkcs11-tool --module "$PKCS11_MOD" --token-label $TOKEN --list-objects
 
