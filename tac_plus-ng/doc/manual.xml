@@ -2059,6 +2059,13 @@ mavis user filter = __internal__username_acl__ </screen>
             <para>Specifies the public part of a TLS server certificate in PEM format.</para>
             <para>If you're using a PKCS#11 provider this is where you place the cert url (needs to start with <literal>pkcs11:</literal></para>
           </listitem>
+            <para>
+              <literal>tls cert-chain =</literal>
+              <emphasis>cert-chain</emphasis>
+            </para>
+            <para>Specifies the public part of a TLS server certificate chain in PEM format.</para>
+            <para>If you're using a PKCS#11 provider this is where you place the cert chain url (needs to start with <literal>pkcs11:</literal></para>
+          </listitem>
           <listitem>
             <para>
               <literal>tls key-file =</literal>

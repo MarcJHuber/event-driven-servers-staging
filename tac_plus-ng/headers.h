@@ -366,7 +366,6 @@ struct config {
     tac_realm *default_realm;	/* actually the one called "default" */
     uint32_t syslog_filter;
     int dscp;
-    int pkcs11;
 };
 
 struct tac_acl {
@@ -485,6 +484,7 @@ struct realm {
     SSL_CTX *tls_psk;
     SSL_CTX *dtls_psk;
     char *tls_cert;		// file or pkcs11 url
+    char *tls_cert_chain;	// file or pkcs11 url
     char *tls_key;		// file or pkcs11 url
     char *tls_pass;		// file or pkcs11 pin
     char *tls_cafile;		// file or pkcs11 url

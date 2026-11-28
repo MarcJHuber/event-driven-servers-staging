@@ -87,11 +87,16 @@
 #ifdef WITH_SSL
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
+#include <openssl/bio.h>
+#include <openssl/pem.h>
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
 #include <openssl/ui.h>
 #include <openssl/store.h>
 #include <openssl/safestack.h>
+#include <openssl/provider.h>
+OSSL_PROVIDER *ossl_pkcs11 = NULL;
 #endif
 #include "type6.h"
 #endif
@@ -2307,6 +2312,12 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		r->tls_cert = confdir_strdup(sym->buf);
 		if (!r->tls_key)
 		    r->tls_key = r->tls_cert;
+		sym_get(sym);
+		continue;
+	    case S_cert_chain:
+		sym_get(sym);
+		parse(sym, S_equal);
+		r->tls_cert_chain = confdir_strdup(sym->buf);
 		sym_get(sym);
 		continue;
 	    case S_key_file:
@@ -6712,14 +6723,14 @@ X509 *load_cert_from_token(const char *pkcs11_uri, UI_METHOD *ui_method, struct 
 }
 #endif
 
-static STACK_OF(X509) *load_chain_from_token(const char *uri)
+static STACK_OF(X509) *load_chain_from_token(const char *uri, UI_METHOD *ui_method, struct realm *r)
 {
     STACK_OF(X509) *certs = sk_X509_new_null();
     if (!certs) {
 	return NULL;
     }
 
-    OSSL_STORE_CTX *store = OSSL_STORE_open(uri, NULL, NULL, NULL, NULL);
+    OSSL_STORE_CTX *store = OSSL_STORE_open(uri, ui_method, r, NULL, NULL);
     if (!store) {
 	sk_X509_free(certs);
 	return NULL;
@@ -6731,30 +6742,30 @@ static STACK_OF(X509) *load_chain_from_token(const char *uri)
 	    break;
 	}
 
-    if (OSSL_STORE_INFO_get_type(info) == OSSL_STORE_INFO_CERT) {
-	X509 *cert = OSSL_STORE_INFO_get1_CERT(info);
-	if (cert) {
-	    if (sk_X509_push(certs, cert) <= 0) {
-		X509_free(cert);
-		OSSL_STORE_INFO_free(info);
-		sk_X509_pop_free(certs, X509_free);
-		OSSL_STORE_close(store);
-		return NULL;
-	   }
+	if (OSSL_STORE_INFO_get_type(info) == OSSL_STORE_INFO_CERT) {
+	    X509 *cert = OSSL_STORE_INFO_get1_CERT(info);
+	    if (cert) {
+		if (sk_X509_push(certs, cert) <= 0) {
+		    X509_free(cert);
+		    OSSL_STORE_INFO_free(info);
+		    sk_X509_pop_free(certs, X509_free);
+		    OSSL_STORE_close(store);
+		    return NULL;
+		}
+	    }
 	}
+
+	OSSL_STORE_INFO_free(info);
     }
 
-    OSSL_STORE_INFO_free(info);
-}
+    if (OSSL_STORE_error(store)) {
+	OSSL_STORE_close(store);
+	sk_X509_pop_free(certs, X509_free);
+	return NULL;
+    }
 
-if (OSSL_STORE_error(store)) {
-OSSL_STORE_close(store);
-sk_X509_pop_free(certs, X509_free);
-return NULL;
-}
-
-OSSL_STORE_close(store);
-return certs;
+    OSSL_STORE_close(store);
+    return certs;
 }
 
 static EVP_PKEY *load_key_from_token(const char *pkcs11_uri, UI_METHOD *ui_method, struct realm *r) {
@@ -6864,6 +6875,26 @@ static int sni_cb(SSL *ssl, int *al __attribute__((unused)), void *arg __attribu
     return SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
+static int add_intermediates_from_pem(SSL_CTX *ctx, const char *pem_path) {
+    BIO *bio = BIO_new_file(pem_path, "r");
+    if (!bio)
+	return -1;
+
+    int count = 0;
+    X509 *cert = NULL;
+
+    while ((cert = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
+	if (SSL_CTX_add1_chain_cert(ctx, cert) != 1) {
+	    X509_free(cert);
+	    BIO_free(bio);
+	    return -1;
+	}
+	X509_free(cert);
+	count++;
+    }
+    BIO_free(bio);
+    return (count > 0) ? 0 : -1;
+}
 
 static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 {
@@ -6885,9 +6916,17 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 #define PKCS11_PREFIX "pkcs11:"
 #define PKCS11_PREFIX_LEN (sizeof(PKCS11_PREFIX) - 1)
     int have_pkcs11_cert = r->tls_cert && !strncmp(r->tls_cert, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
+    int have_pkcs11_cert_chain = r->tls_cert_chain && !strncmp(r->tls_cert_chain, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
     int have_pkcs11_key = r->tls_key && !strncmp(r->tls_key, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
     int have_pkcs11_ca = r->tls_cafile && !strncmp(r->tls_cafile, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
     int have_pkcs11 = have_pkcs11_cert || have_pkcs11_key || have_pkcs11_ca;
+    if (have_pkcs11 && !ossl_pkcs11) {
+        ossl_pkcs11 = OSSL_PROVIDER_load(NULL, "pkcs11");
+        if (!ossl_pkcs11) {
+            report(NULL, LOG_ERR, ~0, "%s %d: OSSL_PROVIDER_load() failed to load pkcs11", __func__, __LINE__);
+            tac_exit(EX_CONFIG);
+        }
+    }
     if (have_pkcs11 && !r->tls_pass) {
 	report(NULL, LOG_ERR, ~0, "%s %d: PKCS#11 PIN not set.", __func__, __LINE__);
 	tac_exit(EX_CONFIG);
@@ -6913,8 +6952,10 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	// CA
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
 	if (have_pkcs11_ca) {
-	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cafile);
+	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cafile, ui_method, r);
 	    int num_certs = 0;
+	    if (certs)
+		num_certs = sk_X509_num(certs);
 	    if (!num_certs) {
 		report(NULL, LOG_ERR, ~0, "%s %d: CA Certificate not retrieved from store", __func__, __LINE__);
 		tac_exit(EX_CONFIG);
@@ -6957,11 +6998,6 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_PrivateKey", __func__, __LINE__);
 		tac_exit(EX_CONFIG);
 	    }
-
-	    if (!SSL_CTX_check_private_key(ctx)) {
-		report(NULL, LOG_ERR, ~0, "%s %d: Certificate and key don't match", __func__, __LINE__);
-		tac_exit(EX_CONFIG);
-	    }
 	} else
 #endif
 	if ((r->tls_key || r->tls_cert) && !SSL_CTX_use_PrivateKey_file(ctx, r->tls_key ? r->tls_key : r->tls_cert, SSL_FILETYPE_PEM)) {
@@ -6972,13 +7008,16 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	// Cert
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
 	if (have_pkcs11_cert) {
-	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cert);
-	    if (!certs || sk_X509_num(certs) == 0) {
+	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cert, ui_method, r);
+	    int num_certs = 0;
+	    if (certs)
+		num_certs = sk_X509_num(certs);
+	    if (!num_certs) {
 		report(NULL, LOG_ERR, ~0, "%s %d: Certificate not retrieved from store", __func__, __LINE__);
 		tac_exit(EX_CONFIG);
 	    }
 	    X509 *leaf = NULL;
-	    for (int i = 1; i < sk_X509_num(certs); i++) {
+	    for (int i = 0; i < num_certs; i++) {
 		X509 *candidate = sk_X509_value(certs, i);
 		if (X509_check_private_key(candidate, pkey) == 1) {
 		    leaf = candidate;
@@ -7002,6 +7041,27 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		}
 	    }
 
+	    if (have_pkcs11_cert_chain) {
+		STACK_OF(X509) *certs = load_chain_from_token(r->tls_cert_chain, ui_method, r);
+		int num_certs = 0;
+		if (certs)
+		    num_certs = sk_X509_num(certs);
+		if (!num_certs) {
+		    report(NULL, LOG_ERR, ~0, "%s %d: CA Certificate not retrieved from store", __func__, __LINE__);
+		    tac_exit(EX_CONFIG);
+		}
+		for (int i = 0; i < num_certs; i++) {
+		    X509 *ca = sk_X509_value(certs, i);
+		    if (ca) {
+			if (SSL_CTX_add1_chain_cert(ctx, ca) != 1) {
+			    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert", __func__, __LINE__);
+			    // don't call tac_exit() here
+			}
+		    }
+		}
+		sk_X509_pop_free(certs, X509_free);
+	    }
+
 	    if (!SSL_CTX_build_cert_chain(ctx, SSL_BUILD_CHAIN_FLAG_UNTRUSTED | SSL_BUILD_CHAIN_FLAG_NO_ROOT)) {
 		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_build_cert_chain", __func__, __LINE__);
 		tac_exit(EX_CONFIG);
@@ -7012,6 +7072,11 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	{
 	    if (r->tls_cert && !SSL_CTX_use_certificate_chain_file(ctx, r->tls_cert)) {
 		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_certificate_chain_file", __func__, __LINE__);
+		tac_exit(EX_CONFIG);
+	    }
+
+	    if (r->tls_cert_chain && add_intermediates_from_pem(ctx, r->tls_cert_chain)) {
+		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert", __func__, __LINE__);
 		tac_exit(EX_CONFIG);
 	    }
 

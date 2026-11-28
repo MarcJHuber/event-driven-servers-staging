@@ -148,6 +148,7 @@ cert				S_cert
 certfile			S_certfile
 chalresp			S_chalresp
 cert-file			S_cert_file
+cert-chain			S_cert_chain
 chap				S_chap
 check				S_check
 check-gid			S_checkgid
