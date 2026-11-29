@@ -29,3 +29,24 @@ class SniCertificateExpiry(TlsTestCase):
         """ + POLICY
         daemon = self.start_daemon(body, listen={"tls": "tls = yes"})
         self.assertTrue(self.connect_tls(daemon=daemon).pap("alice", "alicepw").ok)
+
+
+class StrictSniCertificateExpiry(TlsTestCase):
+    """A current client certificate lets both verification stages finish."""
+
+    BODY = None
+
+    def test_child_realm_enables_chain_time_checks(self):
+        body = TLS_REALM % self.paths + """
+            tls accept expired = yes
+            tls sni required = yes
+            realm child {
+                tls sni = localhost
+                tls accept expired = no
+            }
+        """ + POLICY
+        debug_net = 1 << 14
+        daemon = self.start_daemon(body, listen={"tls": "tls = yes"}, debug=debug_net)
+        self.assertTrue(self.connect_tls(daemon=daemon).pap("alice", "alicepw").ok)
+        with open(daemon.stderr_path) as log:
+            self.assertIn("certificate chain time checks enabled", log.read())

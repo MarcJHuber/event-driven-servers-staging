@@ -1523,7 +1523,15 @@ static int X509_verify_cert_post_handshake(SSL *ssl, mem_t *mem, char **reason)
     }
 
     X509_STORE_CTX_set_ex_data(ctx, SSL_get_ex_data_X509_STORE_CTX_idx(), ssl);
-    X509_VERIFY_PARAM_set1(X509_STORE_CTX_get0_param(ctx), SSL_get0_param(ssl));	// as in the handshake, not from the store
+    X509_VERIFY_PARAM *param = X509_STORE_CTX_get0_param(ctx);
+    if (!X509_VERIFY_PARAM_set1(param, SSL_get0_param(ssl))) {
+	*reason = "X509_VERIFY_PARAM_set1";
+	X509_STORE_CTX_free(ctx);
+	X509_free(cert);
+	return 0;
+    }
+    report(NULL, LOG_DEBUG, DEBUG_NET_FLAG, "certificate chain time checks %s",
+           (X509_VERIFY_PARAM_get_flags(param) & X509_V_FLAG_NO_CHECK_TIME) ? "disabled" : "enabled");
 
     int res = X509_verify_cert(ctx);
     if (res != 1) {
