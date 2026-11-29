@@ -47,6 +47,7 @@
 #   MAKE               GNU make (default: gmake if there is one, else make)
 
 set -e
+unset CDPATH
 
 TOP=$(cd "$(dirname "$0")/../.." && pwd)
 TESTS=$TOP/tac_plus-ng/tests

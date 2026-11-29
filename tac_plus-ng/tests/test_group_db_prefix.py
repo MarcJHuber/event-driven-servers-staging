@@ -2,8 +2,10 @@
 
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from tactest import GROUP_DB, LINUX, binary, prefix, run_with_group_db
@@ -34,3 +36,16 @@ class GroupNamespace(unittest.TestCase):
             self.skipTest("group namespace test skipped")
         with self.assertRaisesRegex(AssertionError, "group namespace test skipped"):
             run_with_group_db(self, "", self.id())
+
+
+class RunTestsPrefix(unittest.TestCase):
+    def test_relative_prefix_with_cdpath(self):
+        runner = Path(__file__).resolve().with_name("run-tests")
+        with tempfile.TemporaryDirectory() as caller:
+            Path(caller, "installed").symlink_to(prefix(), target_is_directory=True)
+            process = subprocess.run(
+                [runner, "--build-only"], cwd=caller,
+                env={**os.environ, "TACTEST_PREFIX": "installed", "CDPATH": "."},
+                capture_output=True, text=True, check=False,
+            )
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
