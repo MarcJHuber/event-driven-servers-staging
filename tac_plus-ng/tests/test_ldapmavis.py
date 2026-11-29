@@ -38,8 +38,9 @@ import unittest.mock
 import urllib.parse
 from typing import ClassVar
 
-from tactest import LINUX, DaemonTestCase, Stub, ipv6_available, prefix, tls
+from tactest import LINUX, DaemonTestCase, Stub, config, ipv6_available, prefix, tls
 from tactest.daemon import features, free_port, sanitizer_env, sanitizers
+from test_tac_plus import MAVIS_BACKEND, TAC_PLUS
 
 SLAPD = shutil.which("slapd") or "/usr/sbin/slapd"
 SCHEMA_DIRS = ("/etc/ldap/schema", "/etc/openldap/schema")
@@ -2239,6 +2240,23 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
         if not tls:
             env.setdefault("LDAP_SKIP_STARTTLS", "1")
         return super().start(ldif, policy, tls, starttls, **env)
+
+    @unittest.skipUnless(TAC_PLUS, "no tac_plus in the installation under test")
+    def test_legacy_password_change_with_an_expired_ldap_password(self):
+        slapd = self.slapd()
+        env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"}  # slapd without TLS, as in start()
+        body = self.module(slapd.url, setenv(env)) + MAVIS_BACKEND
+        d = self.start_daemon(body, program="tac_plus", template=config.TAC_PLUS)
+        with d.connect() as c:
+            self.assertEqual(c.pap("frank", "frankpw").status_name, "FAIL")
+        with d.connect() as c:
+            r = c.ascii_login("frank", "frankpw", data=["frankpw", "newpw", "newpw"])
+        self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"], r)
+        with d.connect() as c:
+            session = c.session()
+            r = session.dialog(session.start(user="frank", action=2),
+                               {"GETDATA": ["newpw"], "GETPASS": ["nextpw", "nextpw"]})
+        self.assertEqual(r.statuses, ["GETDATA", "GETPASS", "GETPASS", "PASS"], r)
 
     def capture_stderr(self, name):
         """The next start() runs ldapmavis-mt through a script that writes its stderr to the file name.
