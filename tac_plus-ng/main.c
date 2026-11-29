@@ -1523,6 +1523,15 @@ static int X509_verify_cert_post_handshake(SSL *ssl, mem_t *mem, char **reason)
     }
 
     X509_STORE_CTX_set_ex_data(ctx, SSL_get_ex_data_X509_STORE_CTX_idx(), ssl);
+    X509_VERIFY_PARAM *param = X509_STORE_CTX_get0_param(ctx);
+    if (!X509_VERIFY_PARAM_set1(param, SSL_get0_param(ssl))) {
+	*reason = "X509_VERIFY_PARAM_set1";
+	X509_STORE_CTX_free(ctx);
+	X509_free(cert);
+	return 0;
+    }
+    report(NULL, LOG_DEBUG, DEBUG_NET_FLAG, "certificate chain time checks %s",
+           (X509_VERIFY_PARAM_get_flags(param) & X509_V_FLAG_NO_CHECK_TIME) ? "disabled" : "enabled");
 
     int res = X509_verify_cert(ctx);
     if (res != 1) {
@@ -2138,7 +2147,7 @@ static void accept_control_check_tls(struct context *ctx, int cur __attribute__(
 // The lowest TLS version a TLS (not DTLS) connection may negotiate. "tls min version" of the realm,
 // else by the aaa.protocol of the listener: RADIUS over TLS (RFC 6614) allows TLS 1.2, TACACS+ over
 // TLS (RFC 9887) requires TLS 1.3, and so does a listener that doesn't say.
-static int tls_min_version(struct context *ctx)
+int tls_min_version(struct context *ctx)
 {
     if (ctx->realm->tls_min_version > 0)
 	return ctx->realm->tls_min_version;

@@ -209,84 +209,6 @@ static unsigned int psk_server_cb(SSL * ssl, const char *identity, unsigned char
 static SSL_CTX *ssl_init(struct realm *, int dtls, int use_tls_psk);
 #endif
 
-#if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
-static int tls13_cipher_name_matches(const SSL_CIPHER *cipher, char *name, size_t name_len)
-{
-    const char *cipher_name = SSL_CIPHER_get_name(cipher);
-
-    return cipher_name && strlen(cipher_name) == name_len && !strncmp(cipher_name, name, name_len);
-}
-
-static int tls13_cipher_version_matches(const SSL_CIPHER *cipher)
-{
-    const char *version = SSL_CIPHER_get_version(cipher);
-
-    return version && !strcmp(version, "TLSv1.3");
-}
-
-static const SSL_CIPHER *tls13_cipher_find_by_name(const STACK_OF(SSL_CIPHER) *ciphers, char *name, size_t name_len)
-{
-    if (!ciphers)
-	return NULL;
-
-    for (int i = 0; i < sk_SSL_CIPHER_num(ciphers); i++) {
-	const SSL_CIPHER *cipher = sk_SSL_CIPHER_value(ciphers, i);
-	if (cipher && tls13_cipher_version_matches(cipher) && tls13_cipher_name_matches(cipher, name, name_len))
-	    return cipher;
-    }
-
-    return NULL;
-}
-
-static const SSL_CIPHER *tls13_cipher_find_first(const STACK_OF(SSL_CIPHER) *ciphers)
-{
-    if (!ciphers)
-	return NULL;
-
-    for (int i = 0; i < sk_SSL_CIPHER_num(ciphers); i++) {
-	const SSL_CIPHER *cipher = sk_SSL_CIPHER_value(ciphers, i);
-	if (cipher && tls13_cipher_version_matches(cipher))
-	    return cipher;
-    }
-
-    return NULL;
-}
-
-static const SSL_CIPHER *tls13_psk_cipher_find(SSL *ssl, char *cipher_suites)
-{
-    const STACK_OF(SSL_CIPHER) * ciphers = SSL_get_client_ciphers(ssl);
-    if (!ciphers)
-	ciphers = SSL_get_ciphers(ssl);
-
-    if (!cipher_suites)
-	return tls13_cipher_find_first(ciphers);
-
-    char *cipher_list = cipher_suites;
-    char cipher_list_buf[strlen(cipher_list) + 1];
-    memcpy(cipher_list_buf, cipher_list, strlen(cipher_list) + 1);
-
-    for (char *candidate = cipher_list_buf; candidate;) {
-	char *next = strchr(candidate, ':');
-	if (next)
-	    *next++ = 0;
-	size_t candidate_len = strlen(candidate);
-	if (!candidate_len) {
-	    report(NULL, LOG_ERR, ~0, "%s:%d empty TLS 1.3 cipher suite entry", __FILE__, __LINE__);
-	    return NULL;
-	}
-
-	const SSL_CIPHER *cipher = tls13_cipher_find_by_name(ciphers, candidate, candidate_len);
-	if (cipher)
-	    return cipher;
-
-	report(NULL, LOG_ERR, ~0, "%s:%d TLS 1.3 cipher suite '%s' was not offered or enabled", __FILE__, __LINE__, candidate);
-	return NULL;
-	candidate = next;
-    }
-    return NULL;
-}
-#endif
-
 static char *confdir_strdup(char *in)
 {
 #define S "$CONFDIR/"
@@ -6592,7 +6514,7 @@ static int psk_find_session_cb(SSL *ssl, const unsigned char *identity, size_t i
 
     // FIXME Use PSK session file?
 
-    const SSL_CIPHER *cipher = tls13_psk_cipher_find(ssl, ctx->realm->tls_cipher_suites);
+    const SSL_CIPHER *cipher = SSL_get_pending_cipher(ssl);	// from the ClientHello and "tls cipher-suites"
 
     if (!cipher) {
 	report(NULL, LOG_ERR, ~0, "%s:%d TLS 1.3 PSK cipher suite selection failed", __FILE__, __LINE__);
@@ -6878,7 +6800,14 @@ static void ssl_apply_options(SSL_CTX *ctx, struct realm *r, int use_tls_psk)
 	}
 }
 
-static int sni_cb(SSL *ssl, int *al __attribute__((unused)), void *arg __attribute__((unused)))
+static int set_cert_time_check(X509_VERIFY_PARAM *param, const tac_realm *realm)
+{
+    if (realm->tls_accept_expired == TRISTATE_YES)
+	return X509_VERIFY_PARAM_set_flags(param, X509_V_FLAG_NO_CHECK_TIME);
+    return X509_VERIFY_PARAM_clear_flags(param, X509_V_FLAG_NO_CHECK_TIME);
+}
+
+static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 {
     struct context *ctx = SSL_get_app_data(ssl);
     const char *servername = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
@@ -6889,12 +6818,23 @@ static int sni_cb(SSL *ssl, int *al __attribute__((unused)), void *arg __attribu
 
     if (r != ctx->realm) {
 	ctx->realm = r;
+	if (!ctx->udp && SSL_version(ssl) < tls_min_version(ctx)) {	// OpenSSL selects the version before this callback
+	    ctx->hint = "TLS version";
+	    *al = SSL_AD_PROTOCOL_VERSION;
+	    return SSL_TLSEXT_ERR_ALERT_FATAL;
+	}
 	while (r && !r->tls)
 	    r = r->parent;
 	if (!r || !r->tls || !SSL_set_SSL_CTX(ssl, r->tls))
 	    goto fatal;
     }
 
+    // The selected realm can share its listener's SSL_CTX.
+    if (!set_cert_time_check(SSL_get0_param(ssl), ctx->realm)) {
+	ctx->hint = "TLS certificate time check";
+	*al = SSL_AD_INTERNAL_ERROR;
+	return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
     ctx->sni_passed = BISTATE_YES;
 
     return SSL_TLSEXT_ERR_OK;
@@ -7138,15 +7078,9 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	    SSL_CTX_set_keylog_callback(ctx, keylog_cb);
     }
 
-    unsigned long flags = 0;
-    if (r->tls_accept_expired == TRISTATE_YES)
-	flags |= X509_V_FLAG_NO_CHECK_TIME;
-    if (flags) {
-	X509_VERIFY_PARAM *verify;
-	verify = X509_VERIFY_PARAM_new();
-	X509_VERIFY_PARAM_set_flags(verify, flags);
-	SSL_CTX_set1_param(ctx, verify);
-	X509_VERIFY_PARAM_free(verify);
+    if (!set_cert_time_check(SSL_CTX_get0_param(ctx), r)) {
+	report(NULL, LOG_ERR, ~0, "%s %d: could not set certificate time check", __func__, __LINE__);
+	tac_exit(EX_CONFIG);
     }
     if (r->tls_verify_depth > -1)
 	SSL_CTX_set_verify_depth(ctx, r->tls_verify_depth);
