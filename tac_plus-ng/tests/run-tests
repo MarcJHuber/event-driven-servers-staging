@@ -47,6 +47,7 @@
 #   MAKE               GNU make (default: gmake if there is one, else make)
 
 set -e
+unset CDPATH
 
 TOP=$(cd "$(dirname "$0")/../.." && pwd)
 TESTS=$TOP/tac_plus-ng/tests
@@ -88,6 +89,8 @@ if [ -z "$TACTEST_PREFIX" ]; then
 	fi
 	echo "$FLAGS" > "$STAMP"
 	echo "run-tests: build and install took $(( $(now) - START )) s"
+else
+	TACTEST_PREFIX=$(cd "$TACTEST_PREFIX" && pwd)
 fi
 
 # detect_leaks=0: under ASan, LeakSanitizer would fail even "-v" (see tactest/daemon.py)
