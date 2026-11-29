@@ -1,0 +1,30 @@
+name: Save Commit Hash
+
+on:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: write
+
+jobs:
+  update-hash:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Write commit hash to file
+        run: |
+          echo "$GITHUB_SHA" > LAST_COMMIT
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@://github.com"
+          git add LAST_COMMIT
+          git commit -m "chore: update commit hash [skip ci]" || exit 0
+          git push
+
