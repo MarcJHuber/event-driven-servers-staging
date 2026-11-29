@@ -34,6 +34,7 @@ import threading
 import time
 import unittest
 import unittest.mock
+from typing import ClassVar
 
 from tactest import LINUX, DaemonTestCase, Stub, ipv6_available, prefix, tls
 from tactest.daemon import features, free_port, sanitizer_env, sanitizers
@@ -114,7 +115,7 @@ def ssh_ed25519_key(comment):
     def string(b):
         return struct.pack("!I", len(b)) + b
     blob = string(b"ssh-ed25519") + string(bytes(range(32)))
-    return "ssh-ed25519 %s %s" % (base64.b64encode(blob).decode(), comment)
+    return f"ssh-ed25519 {base64.b64encode(blob).decode()} {comment}"
 
 
 # values that contain the quote, the separator or a line break of the list format
@@ -523,7 +524,7 @@ def libldap():
         out = subprocess.run(["ldd", LDAPMAVIS], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False).stdout
     except OSError:  # no ldd, e.g. on macOS
         out = b""
-    m = re.search(rb"^\s*libldap\S*\s+=>\s+(/\S+)", out, re.M)
+    m = re.search(rb"^\s*libldap\S*\s+=>\s+(/\S+)", out, re.MULTILINE)
     return m.group(1).decode() if m else ctypes.util.find_library("ldap")
 
 
@@ -690,7 +691,7 @@ class StartTlsPeer:
 
     def __init__(self, offer=True):
         self.sock = socket.create_server(("127.0.0.1", 0))
-        self.url = "ldap://127.0.0.1:%d" % self.sock.getsockname()[1]
+        self.url = f"ldap://127.0.0.1:{self.sock.getsockname()[1]}"
         self.root_dse = self.ROOT_DSE if offer else ber(0x64, ber(0x04), ber(0x30))
         self.after_failure = []
         self.ops = []
@@ -771,7 +772,7 @@ class AdPeer:
 
     def __init__(self, offer=False):
         self.sock = socket.create_server(("127.0.0.1", 0))
-        self.url = "ldap://127.0.0.1:%d" % self.sock.getsockname()[1]
+        self.url = f"ldap://127.0.0.1:{self.sock.getsockname()[1]}"
         self.down = True
         self.offer = offer
         self.ops = []
@@ -2049,7 +2050,7 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
     TELLS_EXPIRY = False
     LITERAL_STAR_USER = "PASS"
     NO_CHECK = (("LDAP_OPT_X_TLS_REQUIRE_CERT", "LDAP_OPT_X_TLS_NEVER"),)
-    STARTTLS = {"USE_STARTTLS": "1"}
+    STARTTLS: ClassVar = {"USE_STARTTLS": "1"}
 
     @staticmethod
     def TRUST(cafile):
@@ -2665,7 +2666,7 @@ class LdapPerl(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase
     LITERAL_STAR_USER = "FAIL"      # the Perl back-end refuses a user name with "*" before the search
     NO_CHECK = (("TLS_OPTIONS", "verify => 'none'"),)
     # StartTLS is mandatory by default; None keeps the LDAP_SKIP_STARTTLS=1 of start() away
-    STARTTLS = {"LDAP_SKIP_STARTTLS": None}
+    STARTTLS: ClassVar = {"LDAP_SKIP_STARTTLS": None}
 
     @staticmethod
     def TRUST(cafile):
@@ -2902,7 +2903,7 @@ class LdapPerlTacacsSchema(LdapPerlOldCase):
         self.addCleanup(slapd.stop)
         slapd.start()
         env = dict(sanitizer_env(), LDAP_SERVER_TYPE="tacacs_schema", LDAP_HOSTS=slapd.url, LDAP_BASE=BASE,
-                   LDAP_USER=READER, LDAP_PASSWD="readerpw")
+                   LDAP_USER=READER, LDAP_PASSWD="readerpw", LDAP_SKIP_STARTTLS="1")
         p = subprocess.run([PERL, LDAP_PERL_OLD], input=b"0 TACPLUS\n4 gina\n8 ginapw\n49 AUTH\n=\n",
                            capture_output=True, env=env, timeout=30, check=False)
         lines = p.stdout.decode("utf-8", "replace").splitlines()
@@ -3083,7 +3084,7 @@ class LdapPerlAuthOnly(LdapHarness, DaemonTestCase):
         env = {**inherited, "LDAP_HOSTS": url, "LDAP_BASE": BASE, "LDAP_USER": READER, "LDAP_PASSWD": "readerpw",
                **env}
         p = subprocess.run([PERL, LDAP_PERL_AUTHONLY], input=b"4 alice\n8 alicepw\n49 AUTH\n=\n" * count,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60, check=False)
+                           capture_output=True, env=env, timeout=60, check=False)
         replies = p.stdout.decode().split("\n=")[:-1]
         return [dict(re.findall(r"(?m)^(\d+) (.*)$", r)).get("6") for r in replies], p.stderr.decode()
 
@@ -3188,7 +3189,7 @@ class LdapPythonServerName(LdapHarness, DaemonTestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("LDAP_", "TLS_", "FLAG_"))}
         env.update(LDAP_HOSTS=url, LDAP_BASE=BASE, LDAP_USER=READER, LDAP_PASSWD="readerpw", TLS_OPTIONS=tls_options)
         p = subprocess.run([PYTHON, LDAP_PYTHON], input=b"0 TACPLUS\n4 ivan\n8 ivanpw\n49 AUTH\n=\n",
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60, check=False)
+                           capture_output=True, env=env, timeout=60, check=False)
         return dict(re.findall(r"(?m)^(\d+) (.*)$", p.stdout.decode())).get("6"), p.stderr.decode()
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
