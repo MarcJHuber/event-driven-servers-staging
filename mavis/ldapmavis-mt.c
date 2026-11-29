@@ -1185,16 +1185,18 @@ static void *run_thread(void *arg)
 	ldap_msgfree(res);
 
 	if (ldap_tacmember_map_ou) {
-	    // the RDNs after the first one, a backslash escapes a comma
-	    for (char *d = dn; *d;) {
-		while (*d && *d != ',')
+	    // Skip the entry's RDN. Keep the LDAP spelling of each parent OU value.
+	    char *d = dn;
+	    while (*d && *d != ',')
+		d += (*d == '\\' && d[1]) ? 2 : 1;
+	    while (*d) {
+		char *attribute = ++d;
+		while (*d && *d != ',' && *d != '+')
 		    d += (*d == '\\' && d[1]) ? 2 : 1;
-		if (*d && !strncasecmp(d, ",ou=", 4)) {
-		    char *ou_start = d + 4;
-		    for (d = ou_start; *d && *d != ','; d += (*d == '\\' && d[1]) ? 2 : 1);
-		    add_list_value(ac, AV_A_TACMEMBER, ou_start, (size_t) (d - ou_start));
-		} else if (*d)
-		    d++;
+		if (!strncasecmp(attribute, "ou=", 3)) {
+		    char *value = attribute + 3;
+		    add_list_value(ac, AV_A_TACMEMBER, value, (size_t) (d - value));
+		}
 	    }
 	}
 
