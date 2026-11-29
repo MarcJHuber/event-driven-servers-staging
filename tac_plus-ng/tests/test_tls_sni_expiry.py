@@ -1,0 +1,31 @@
+"""Certificate chain time checks across SNI realm changes."""
+
+from typing import ClassVar
+
+from test_tls import POLICY, TLS_REALM, TlsTestCase
+
+
+class SniCertificateExpiry(TlsTestCase):
+    """The selected realm controls certificate chain time checks on this connection."""
+
+    BODY = None
+    CLIENTS: ClassVar[dict] = {}
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        intermediate = cls.ca.issue("intermediate", "/CN=test intermediate", ca=True, expired=True)
+        cls.certs["certnas"] = cls.ca.issue("certnas", "/CN=certnas.tactest", issuer=intermediate)
+        cls.paths["ca"] = intermediate[0]
+
+    def test_child_realm_allows_expired_intermediate(self):
+        body = TLS_REALM % self.paths + """
+            tls accept expired = no
+            tls sni required = yes
+            realm child {
+                tls sni = localhost
+                tls accept expired = yes
+            }
+        """ + POLICY
+        daemon = self.start_daemon(body, listen={"tls": "tls = yes"})
+        self.assertTrue(self.connect_tls(daemon=daemon).pap("alice", "alicepw").ok)

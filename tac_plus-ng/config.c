@@ -6800,6 +6800,13 @@ static void ssl_apply_options(SSL_CTX *ctx, struct realm *r, int use_tls_psk)
 	}
 }
 
+static int set_cert_time_check(X509_VERIFY_PARAM *param, const tac_realm *realm)
+{
+    if (realm->tls_accept_expired == TRISTATE_YES)
+	return X509_VERIFY_PARAM_set_flags(param, X509_V_FLAG_NO_CHECK_TIME);
+    return X509_VERIFY_PARAM_clear_flags(param, X509_V_FLAG_NO_CHECK_TIME);
+}
+
 static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 {
     struct context *ctx = SSL_get_app_data(ssl);
@@ -6822,6 +6829,12 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 	    goto fatal;
     }
 
+    // The selected realm can share its listener's SSL_CTX.
+    if (!set_cert_time_check(SSL_get0_param(ssl), ctx->realm)) {
+	ctx->hint = "TLS certificate time check";
+	*al = SSL_AD_INTERNAL_ERROR;
+	return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
     ctx->sni_passed = BISTATE_YES;
 
     return SSL_TLSEXT_ERR_OK;
@@ -7065,15 +7078,9 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	    SSL_CTX_set_keylog_callback(ctx, keylog_cb);
     }
 
-    unsigned long flags = 0;
-    if (r->tls_accept_expired == TRISTATE_YES)
-	flags |= X509_V_FLAG_NO_CHECK_TIME;
-    if (flags) {
-	X509_VERIFY_PARAM *verify;
-	verify = X509_VERIFY_PARAM_new();
-	X509_VERIFY_PARAM_set_flags(verify, flags);
-	SSL_CTX_set1_param(ctx, verify);
-	X509_VERIFY_PARAM_free(verify);
+    if (!set_cert_time_check(SSL_CTX_get0_param(ctx), r)) {
+	report(NULL, LOG_ERR, ~0, "%s %d: could not set certificate time check", __func__, __LINE__);
+	tac_exit(EX_CONFIG);
     }
     if (r->tls_verify_depth > -1)
 	SSL_CTX_set_verify_depth(ctx, r->tls_verify_depth);
