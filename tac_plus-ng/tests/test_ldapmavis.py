@@ -2359,7 +2359,8 @@ class LdapPerl(LdapPosixTests, LdapTests, DaemonTestCase):
             for case, slapd, options, passes, text in self.certificate_cases(starttls):
                 with self.subTest(starttls=starttls, case=case):
                     self.stderr_log = self.scratch_file(f"verify-{starttls}-{case}.log", "")
-                    module = self.module(slapd.url, setenv({"TLS_OPTIONS": options}))
+                    env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "TLS_OPTIONS": options}
+                    module = self.module(slapd.url, setenv(env))
                     d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
                     self.assert_login(d, "PASS" if passes else "FAIL")
                     with open(self.stderr_log, errors="replace") as f:
@@ -3415,7 +3416,8 @@ class PerlTlsOptionsValue(unittest.TestCase):
     def test_valid_value(self):
         """verify in any case of letters, as Net::LDAP takes it: the back-ends start (and stop at the end of input)."""
         for script in (LDAP_PERL, LDAP_PERL_OLD, LDAP_PERL_AUTHONLY):
-            for value in ("verify => 'none'", "verify => 'Optional'", "verify => 'REQUIRE', cafile => '/x'", ""):
+            for value in ("verify => 'none'", "'-verify' => 'none'", "verify => 'Optional'",
+                          "verify => 'REQUIRE', cafile => '/x'", "verify => undef, '--verify' => 'require'", ""):
                 with self.subTest(script=os.path.basename(script), value=value):
                     env = {**os.environ, "LDAP_HOSTS": "ldap://127.0.0.1:1", "TLS_OPTIONS": value}
                     p = subprocess.run([PERL, script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

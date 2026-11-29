@@ -55,9 +55,9 @@ if (exists $ENV{'TLS_OPTIONS'}) {
 	# no values in the messages (e.g. a key password), also not in a Perl warning
 	my @list = do { local $SIG{__WARN__} = sub {}; eval $ENV{'TLS_OPTIONS'} };
 	die "invalid TLS_OPTIONS: not a list of Perl key-value pairs\n" if $@ || @list % 2;
-	# Net::LDAP takes "-verify" for "verify"
+	# Remove all leading hyphens before validating options for Net::LDAP.
 	while (my ($k, $v) = splice @list, 0, 2) {
-		$k =~ s/^-//;
+		$k =~ s/^-+//;
 		$tls_options{$k} = $v;
 	}
 }
