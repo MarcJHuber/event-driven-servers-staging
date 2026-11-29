@@ -17,6 +17,7 @@ import hashlib
 import os
 import re
 import select
+import shlex
 import shutil
 import socket
 import ssl
@@ -1091,7 +1092,7 @@ class LdapMt(LdapTests, DaemonTestCase):
 
     def module(self, url, extra):
         return MODULE.substitute(module="external-mt", url=url, base=BASE, reader=READER, extra=extra,
-                                 exec=f'"{self.exe}" "ldapmavis-mt"')
+                                 exec=f'{slapd_arg(self.exe)} "ldapmavis-mt"')
 
     def capture_stderr(self, name):
         """The next start() runs ldapmavis-mt through a script that writes its stderr to the file name.
@@ -1206,13 +1207,18 @@ class LdapMt(LdapTests, DaemonTestCase):
         pipes, and the back-end exits on EOF (the script ignores the SIGTERM of the worker for it).
         """
         log = self.scratch_file("stderr.log", "")
-        lsan = os.path.join(os.path.dirname(log), "lsan")
-        done = os.path.join(os.path.dirname(log), "exited")
+        workdir = os.path.dirname(log)
+        # A relative log path keeps the scratch path outside the ASan option parser.
+        log_name = "lsan output"
+        lsan = os.path.join(workdir, log_name)
+        done = os.path.join(workdir, "exited")
         # fast_unwind_on_malloc=0: the stack of a malloc() in libpcre2 then shows its caller
+        options = f':detect_leaks=1:fast_unwind_on_malloc=0:log_path="{log_name}"'
         self.exe = self.scratch_file("ldapmavis-mt.sh", f"""#!/bin/sh
 trap '' TERM
-ASAN_OPTIONS="$ASAN_OPTIONS:detect_leaks=1:fast_unwind_on_malloc=0:log_path={lsan}" "{LDAPMAVIS}" 2>>"{log}"
-echo $? >"{done}"
+cd {shlex.quote(workdir)} || exit 1
+ASAN_OPTIONS="$ASAN_OPTIONS"{shlex.quote(options)} {shlex.quote(LDAPMAVIS)} 2>>{shlex.quote(log)}
+echo $? >{shlex.quote(done)}
 """)
         os.chmod(self.exe, 0o755)
         # check=False: the worker retires on purpose
