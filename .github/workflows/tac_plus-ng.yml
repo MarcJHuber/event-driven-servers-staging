@@ -37,6 +37,7 @@ on:
     paths:
       - "tac_plus-ng/**"
       - "tac_plus/**"
+      - "tactester/**"
       - "mavis/**"
       - "misc/**"
       - configure
@@ -48,6 +49,7 @@ on:
     paths:
       - "tac_plus-ng/**"
       - "tac_plus/**"
+      - "tactester/**"
       - "mavis/**"
       - "misc/**"
       - configure
