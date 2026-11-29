@@ -50,15 +50,25 @@ import tempfile
 import unittest
 
 from . import config, daemon, detect, dns, mavis_stub, radius, sample, tacacs, tls
-from .daemon import (LINUX, SUPPRESSIONS, Daemon, DaemonError, binary, cpu_seconds, features, ipv6_available, prefix,
-                     sanitizers)
+from .daemon import (
+    LINUX,
+    SUPPRESSIONS,
+    Daemon,
+    DaemonError,
+    binary,
+    cpu_seconds,
+    features,
+    ipv6_available,
+    prefix,
+    sanitizers,
+)
 from .mavis_stub import Stub
 from .tacacs import Closed, Connection, Packet, ProtocolError
 
-__all__ = ["DaemonTestCase", "Daemon", "DaemonError", "Connection", "Packet", "Closed", "ProtocolError", "Stub",
-           "binary", "cpu_seconds", "prefix", "sanitizers", "features", "ipv6_available", "config", "detect", "dns",
-           "mavis_stub", "radius", "sample", "tacacs", "tls", "LINUX", "SUPPRESSIONS", "SOURCE", "GROUP_DB",
-           "run_with_group_db"]
+__all__ = ["GROUP_DB", "LINUX", "SOURCE", "SUPPRESSIONS", "Closed", "Connection", "Daemon", "DaemonError",
+           "DaemonTestCase", "Packet", "ProtocolError", "Stub", "binary", "config", "cpu_seconds", "detect",
+           "dns", "features", "ipv6_available", "mavis_stub", "prefix", "radius", "run_with_group_db",
+           "sample", "sanitizers", "tacacs", "tls"]
 
 # top of the source tree: the samples, the RADIUS dictionary
 SOURCE = daemon.TOP
@@ -85,11 +95,11 @@ def run_with_group_db(test, lines, name):
     p = subprocess.run(unshare + ["sh", "-c", 'mount --bind "$0" /etc/group && exec "$@"', db,
                                   sys.executable, "-m", "unittest", "-v", name],
                        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                       env=dict(os.environ, **{GROUP_DB: "1"}), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                       stderr=subprocess.STDOUT, timeout=120, check=False)
+                       env={**os.environ, GROUP_DB: "1", "TACTEST_PREFIX": prefix()}, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, check=False)
     out = p.stdout.decode("utf-8", "replace")
     test.assertEqual(p.returncode, 0, out)
-    test.assertRegex(out, r"\nRan 1 test", out)
+    test.assertRegex(out, r"\nRan 1 test in [^\n]+\n\nOK\s*\Z", out)
 
 
 class DaemonTestCase(unittest.TestCase):
@@ -126,7 +136,7 @@ class DaemonTestCase(unittest.TestCase):
             cls.daemon.start()
         except Exception:
             cls.daemon.stop(remove=False)
-            print("\nkept %s" % cls.daemon.tmp, file=sys.stderr)
+            print(f"\nkept {cls.daemon.tmp}", file=sys.stderr)
             raise
         cls._last = detect.Baseline(cls.daemon)
 
@@ -138,7 +148,7 @@ class DaemonTestCase(unittest.TestCase):
         if cls._last is not None:
             problems += ["after the last test: " + p for p in cls._last.shutdown()]
         if cls._failed or problems:
-            print("\nkept %s" % cls.daemon.tmp, file=sys.stderr)
+            print(f"\nkept {cls.daemon.tmp}", file=sys.stderr)
         else:
             cls.daemon.remove()
         cls.daemon = None
@@ -155,12 +165,12 @@ class DaemonTestCase(unittest.TestCase):
             type(self)._failed = True
         for d in self._scratch:
             if failed:
-                print("\nkept %s" % d.tmp, file=sys.stderr)
+                print(f"\nkept {d.tmp}", file=sys.stderr)
             else:
                 d.remove()
         if self._files:
             if failed:
-                print("\nkept %s" % self._files, file=sys.stderr)
+                print(f"\nkept {self._files}", file=sys.stderr)
             elif not os.environ.get("TACTEST_KEEP"):
                 shutil.rmtree(self._files, ignore_errors=True)
         return out
