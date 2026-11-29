@@ -2024,7 +2024,7 @@ class PerlSkipStartTlsValue(unittest.TestCase):
 
 @unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
 @unittest.skipUnless(python_ldap3(), f"no ldap3 module for {PYTHON}")
-class LdapPythonServerName(DaemonTestCase):
+class LdapPythonServerName(LdapHarness, DaemonTestCase):
     """mavis_tacplus_ldap.py, through its standard input and output: the certificate check for an IP address URL."""
 
     CONFIG = None
@@ -2042,18 +2042,18 @@ class LdapPythonServerName(DaemonTestCase):
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_valid_names_for_an_ip_address_url(self):
         """An ldaps://127.0.0.1 URL: valid_names adds a DNS name of the certificate, and the CA check stays."""
-        ca = LdapTests.ca(self)
+        ca = self.ca()
         entries = string.Template(self.ENTRY).substitute(base=BASE)
         trusted = f"ca_certs_file={ca.cert!r}"
         # the default certificate has IP:127.0.0.1 and DNS:localhost
-        slapd = new_slapd(self, tls=LdapTests.ldaps(ca), entries=entries)
+        slapd = self.slapd(tls=self.ldaps(ca), ldif=entries)
         self.assertTrue(slapd.url.startswith("ldaps://127.0.0.1:"), slapd.url)
         status, stderr = self.result(slapd.url, trusted)
         self.assertEqual(status, "ACK" if ldap3_matches_ip() else "ERR", stderr)
         cert, key = ca.issue("dns-only", "/O=tactest/CN=localhost", server=True, san="DNS:localhost")
         conf = (f"TLSCACertificateFile {slapd_arg(ca.cert)}\nTLSCertificateFile {slapd_arg(cert)}\n"
                 f"TLSCertificateKeyFile {slapd_arg(key)}\n")
-        slapd = new_slapd(self, tls=conf, entries=entries)
+        slapd = self.slapd(tls=conf, ldif=entries)
         cases = ((trusted, "ERR"),
                  (f"{trusted}, valid_names=['localhost']", "ACK"),
                  (f"{trusted}, valid_names=['ldap.example.org']", "ERR"),
