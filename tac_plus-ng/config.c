@@ -7226,7 +7226,10 @@ static rsl_state_t *get_rsl_state(SSL *s)
         st = OPENSSL_zalloc(sizeof(rsl_state_t));
         if (st) {
             st->server_recv_limit = 16384; // default limit on the server side
-            SSL_set_ex_data(s, rsl_ex_idx, st);
+            if (!SSL_set_ex_data(s, rsl_ex_idx, st)) {
+		OPENSSL_free(st);
+		return NULL;
+	    }
         }
     }
     return st;
