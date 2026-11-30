@@ -284,6 +284,32 @@ class RulesetPasswordCondition(DaemonTestCase):
                 self.assertEqual(self.connect().ascii_login(user, "goodpw").status_name, "PASS")
 
 
+class IdenticalRetryThenCorrectPassword(DaemonTestCase):
+    """After the denial of an identical retry, the next password of the dialog is checked.
+
+    The denial erases the retried password and clears session->password.
+    This test runs that branch and a later attempt in the same session; it
+    passes also without the erase, which only a scan of the worker memory
+    shows.
+    """
+
+    CONFIG = """
+	device retries {
+		address = 127.0.0.66
+		key = tactest
+		password max-attempts = 3
+	}
+	user alice { password login = clear alicepw }
+	ruleset { rule { script { permit } } }
+"""
+
+    def test_identical_retry_then_correct_password(self):
+        r = self.connect(source="127.0.0.66").ascii_login("alice", ["bad", "bad", "alicepw"])
+        self.assertEqual(r.statuses, ["GETPASS", "GETPASS", "GETPASS", "PASS"], r)
+        log = self.wait_log("authentication", "shell login succeeded")
+        self.assertIn("shell login failed (retry with identical password)", log)
+
+
 @unittest.skipUnless("openssl3" in features(), "the OpenSSL configuration that removes SHA-256 needs OpenSSL 3")
 class FailedPasswordHashWithoutSha256(DaemonTestCase):
     """OpenSSL gives no SHA-256: the daemon logs it and keeps no hash of the failed password.

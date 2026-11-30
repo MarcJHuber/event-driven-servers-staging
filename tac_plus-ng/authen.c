@@ -1421,6 +1421,8 @@ static void do_ascii_login(tac_session *session)
 	res = S_deny;
 	hint = hint_failed_password_retry;
 	session->password_bad_again = 1;
+	cleanse_string(session->password);
+	session->password = NULL;
     } else {
 	res = check_access(session, pwdat, session->password, &hint, &resp);
 	session->password_bad_again = 0;
