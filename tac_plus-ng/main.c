@@ -2022,7 +2022,7 @@ static void get_tls13_hello_identifier(u_char *buf, size_t buf_len, char **ident
 		len |= *buf++;
 		if (len != (size_t) (buf_end - buf))
 		    return;
-		next_len = 1;
+		next_len = 2;	// case 5 reads 2 bytes
 		continue;
 	    }
 	case 5:		// TLS1.2
