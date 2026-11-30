@@ -6792,15 +6792,22 @@ static STACK_OF(X509) *load_chain_from_token(const char *uri, UI_METHOD *ui_meth
 static EVP_PKEY *load_key_from_token(const char *pkcs11_uri, UI_METHOD *ui_method, struct realm *r) {
     OSSL_STORE_CTX *store_ctx = OSSL_STORE_open(pkcs11_uri, ui_method, r, NULL, NULL);
     if (!store_ctx) {
-	report(NULL, LOG_ERR, ~0, "%s %d: OSSL_STORE_open(): uri=%s: %s", __func__, __LINE__, pkcs11_uri, ERR_error_string(ERR_get_error(), NULL));
+	// without the query attributes, which can hold a "pin-value" (RFC 7512)
+	report(NULL, LOG_ERR, ~0, "%s %d: OSSL_STORE_open(): uri=%.*s: %s", __func__, __LINE__, (int) strcspn(pkcs11_uri, "?"), pkcs11_uri,
+	       ERR_error_string(ERR_get_error(), NULL));
 	tac_exit(EX_CONFIG);
     }
 
     EVP_PKEY *pkey = NULL;
     while (!OSSL_STORE_eof(store_ctx)) {
 	OSSL_STORE_INFO *info = OSSL_STORE_load(store_ctx);
-	if (!info)
+	if (!info) {
+	    if (OSSL_STORE_error(store_ctx)) {	// e.g. a wrong PIN
+		report(NULL, LOG_ERR, ~0, "%s %d: OSSL_STORE_load(): %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+		break;
+	    }
 	    continue;
+	}
 
 	if (OSSL_STORE_INFO_get_type(info) == OSSL_STORE_INFO_PKEY) {
 	    pkey = OSSL_STORE_INFO_get1_PKEY(info);

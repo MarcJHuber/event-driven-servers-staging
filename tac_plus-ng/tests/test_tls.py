@@ -1382,6 +1382,20 @@ class Pkcs11(TlsTestCase):
         code, out = self.parse(self.uri(self.ca.server[0]), self.uri(self.ca.server[1]), passphrase="4321")
         self.assertEqual(code, 78, out)
 
+    def test_wrong_pin_for_the_key_is_logged(self):
+        """load_key_from_token() skipped the failed OSSL_STORE_load() and logged only "Key not found"."""
+        code, out = self.parse(self.ca.server[0], self.uri(self.ca.server[1]), passphrase="4321", options=("-d", "2", "-D"))
+        self.assertEqual(code, 78, out[-500:])
+        self.assertIn("OSSL_STORE_load()", out)
+
+    def test_key_uri_in_the_log_without_its_query(self):
+        """A "pin-value" query attribute (RFC 7512) of a key URI that does not open is not logged."""
+        uri = self.uri(self.ca.path("no-such.key")) + "?pin-value=s3cr3tpin"
+        code, out = self.parse(self.ca.server[0], uri, options=("-d", "2", "-D"))    # "-d 1" traces the configuration text
+        self.assertEqual(code, 78, out[-500:])
+        self.assertIn("OSSL_STORE_open()", out)
+        self.assertNotIn("s3cr3tpin", out)
+
     def test_key_uri_with_a_certificate_file(self):
         """The certificate from a file, the key from the URI: ssl_init() did not use the key of the URI."""
         self.assertTrue(self.handshake(self.ca.server[0], self.uri(self.ca.server[1])))
