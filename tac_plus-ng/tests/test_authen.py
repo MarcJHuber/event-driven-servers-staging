@@ -28,9 +28,12 @@
 
 """Authentication: ASCII login, PAP, CHAP, enable; transport corner cases (MS-CHAP: test_issue263.py)."""
 
+import os
 import re
 import subprocess
+import tempfile
 import unittest
+from unittest import mock
 
 from tactest import DaemonError, DaemonTestCase, config, features, tacacs
 from tactest.daemon import READY_TIMEOUT, parse_only
@@ -279,6 +282,43 @@ class RulesetPasswordCondition(DaemonTestCase):
         for user in ("clear", "sha512", "md5"):
             with self.subTest(user=user):
                 self.assertEqual(self.connect().ascii_login(user, "goodpw").status_name, "PASS")
+
+
+@unittest.skipUnless("openssl3" in features(), "the OpenSSL configuration that removes SHA-256 needs OpenSSL 3")
+class FailedPasswordHashWithoutSha256(DaemonTestCase):
+    """OpenSSL gives no SHA-256: the daemon logs it and keeps no hash of the failed password.
+
+    password_bad_digest() ignored the results of the EVP calls. check_access()
+    then marked the hash as valid although nothing had written it, and the
+    next attempt compared it with an unwritten buffer on the stack. An OpenSSL
+    configuration that asks for FIPS implementations, without a FIPS provider,
+    makes the fetch of SHA-256 fail.
+    """
+
+    CONFIG = None
+    OPENSSL_CNF = "openssl_conf = init\n[init]\nalg_section = evp\n[evp]\ndefault_properties = fips=yes\n"
+    DEBUG_AUTHEN = 1 << 2
+
+    def test_no_retry_hash_without_sha256(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".cnf") as cnf:
+            cnf.write(self.OPENSSL_CNF)
+            cnf.flush()
+            with mock.patch.dict(os.environ, {"OPENSSL_CONF": cnf.name}):
+                d = self.start_daemon("""
+	device retries {
+		address = 127.0.0.66
+		key = tactest
+		password max-attempts = 3
+	}
+	user alice { password login = clear alicepw }
+	ruleset { rule { script { permit } } }
+""", debug=self.DEBUG_AUTHEN)
+                r = self.connect(daemon=d, source="127.0.0.66").ascii_login("alice", ["bad", "bad", "alicepw"])
+        self.assertEqual(r.statuses, ["GETPASS", "GETPASS", "GETPASS", "PASS"], r)
+        log = self.wait_log("authentication", "shell login succeeded", daemon=d)
+        self.assertNotIn("retry with identical password", log)
+        with open(d.stderr_path) as f:
+            self.assertIn("no hash of the failed password", f.read())
 
 
 # "alicepw", "enablepw" and "naskey", encrypted with the type6-key "demo"

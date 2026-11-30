@@ -188,9 +188,10 @@ _features = {}
 
 
 def features():
-    """What the daemon binary was built with, from "tac_plus-ng -v": {"pcre2", "openssl", "ares"}.
+    """What the daemon binary was built with, from "tac_plus-ng -v": {"pcre2", "openssl", "openssl3", "ares"}.
 
     "openssl" also means MS-CHAP, TLS and the RADIUS Message-Authenticator;
+    "openssl3": OpenSSL 3 or later (providers and property queries);
     "ares" (c-ares) means the DNS code (WITH_DNS). "configure --minimum" leaves both out.
     """
     path = binary()
@@ -202,6 +203,9 @@ def features():
             found.add("pcre2")
         if "/OpenSSL" in out:
             found.add("openssl")
+            m = re.search(r"/OpenSSL (\d+)\.", out)
+            if m and int(m.group(1)) >= 3:
+                found.add("openssl3")
         if "/ARES" in out:
             found.add("ares")
         _features[path] = found
