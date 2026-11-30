@@ -1389,6 +1389,10 @@ void cleanup_session(tac_session *session, int may_clean_ctx)
 
     if (session->mavis_pending && mcx)
 	mavis_cancel(mcx, session);
+    if (session->password)
+	cleanse_string(session->password);
+    if (session->password_new)
+	cleanse_string(session->password_new);
     mem_destroy(session->mem);
     mem_free(ctx->mem, &session);
     if (((ctx->host->cleanup_when_idle == TRISTATE_YES) && may_clean_ctx)

@@ -189,6 +189,46 @@ class ReplyAttributes(DaemonTestCase):
             self.assertIs(r.message_authenticator, True, "Message-Authenticator missing or wrong")
 
 
+class ProfilePasswordCondition(DaemonTestCase):
+    """A "password" condition of the profile sees the password of a RADIUS PAP login.
+
+    check_access() erased the password after the local comparison, and
+    do_radius_login() evaluates the profile after check_access(): the
+    condition saw an empty password, and the permit did not match.
+    """
+
+    CONFIG = """
+	include = "%s"
+	device radius-nas {
+		address = 127.0.0.6
+		key = tactest
+		radius.key = %s
+	}
+	user alice {
+		password login = clear alicepw
+		password pap = login
+	}
+	profile admin {
+		script {
+			if (password == alicepw) permit
+			deny
+		}
+	}
+	ruleset {
+		rule { script { profile = admin permit } }
+	}
+""" % (DICTIONARY, SECRET)
+    UDP = True
+
+    def test_password_condition_of_the_profile(self):
+        r = self.radius(SECRET, source=NAS).access_request("alice", "alicepw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+    def test_wrong_password_is_rejected(self):
+        r = self.radius(SECRET, source=NAS).access_request("alice", "wrong", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Reject", r)
+
+
 @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
 class MessageAuthenticator(DaemonTestCase):
     """Message-Authenticator (RFC 3579 3.2): checked in requests, always set in replies."""

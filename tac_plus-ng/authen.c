@@ -387,7 +387,7 @@ static int verify_cisco_asa_md5(const char *username, const char *password, cons
     return strcmp(hash64, hash_in);
 }
 
-static inline void cleanse_string(char *s)
+void cleanse_string(char *s)
 {
 #ifdef WITH_SSL
     OPENSSL_cleanse(s, strlen(s));
@@ -938,8 +938,8 @@ static enum token check_access(tac_session *session, struct pwdat *pwdat, char *
     if (resp && !*resp)
 	*resp = session->user_msg.txt;
 
-    // erase only after the ruleset, as its "password" conditions read the password
-    if (compared && passwd)
+    // a permitted password stays for the profile and the MFA request; cleanup_session() erases it
+    if (compared && passwd && res != S_permit)
 	cleanse_string(passwd);
 
     return res;
@@ -2590,9 +2590,6 @@ static void do_radius_login(tac_session *session)
 	if (session->user) {
 	    res = check_access(session, pwdat, session->password, &hint, &resp);
 	    user_expiry_check(&res, session->user, &hint);
-	} else if (session->password) {
-	    cleanse_string(session->password);
-	    session->password = NULL;
 	}
     } else if (rd->type == S_chap) {
 	if (query_mavis_info_chap(session, do_radius_login))
