@@ -1491,7 +1491,7 @@ class CertificateChainFile(TlsTestCase):
         body = tls_realm(cert=self.leaf[0], key=self.leaf[1]) + "\trealm child {\n\t" + tls_realm(chain=self.sub[0]) + "\t}\n"
         code, out = parse_realm(self.ca, body, options=("-d", "1", "-D"))
         self.assertEqual(code, 78, out[-500:])
-        self.assertIn('realm child: "tls cert-chain" needs', out)
+        self.assertIn('realm child: "tls cert-chain" needs "tls cert-file" in the same realm', out)
 
 
 class CipherSecurityLevel(TlsTestCase):
