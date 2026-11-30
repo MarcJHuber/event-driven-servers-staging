@@ -732,6 +732,7 @@ void tac_read(struct context *ctx, int cur)
 	    }
 	    if (!ctx->radius_1_1 && !ctx->host->radius_key) {
 		ctx->reset_tcp = BISTATE_YES;
+		reject_conn(ctx, NULL, __func__, __LINE__);
 		cleanup(ctx, cur);
 		return;
 	    }
@@ -1167,12 +1168,7 @@ void rad_read(struct context *ctx, int cur)
     case RADIUS_CODE_STATUS_SERVER:
 	break;
     default:
-	if (
-#ifdef WITH_SSL
-	       !ctx->tls ||
-#endif
-	       ctx->udp)
-	    cleanup(ctx, cur);
+	cleanup(ctx, cur);
 	return;
     }
 
