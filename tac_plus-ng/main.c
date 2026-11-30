@@ -2003,8 +2003,9 @@ static void get_tls13_hello_identifier(u_char *buf, size_t buf_len, char **ident
 		size_t len = *buf++;
 		len <<= 8;
 		len |= *buf++;
-		if (len != (size_t) (buf_end - buf))
+		if (len > (size_t) (buf_end - buf))	// not received completely
 		    return;
+		buf_end = buf + len;	// another record can follow, e.g. a ChangeCipherSpec (RFC 8446 D.4)
 		next_len = 1;
 		continue;
 	    }
@@ -2020,8 +2021,9 @@ static void get_tls13_hello_identifier(u_char *buf, size_t buf_len, char **ident
 		len |= *buf++;
 		len <<= 8;
 		len |= *buf++;
-		if (len != (size_t) (buf_end - buf))
+		if (len > (size_t) (buf_end - buf))	// in more than one record
 		    return;
+		buf_end = buf + len;
 		next_len = 2;	// case 5 reads 2 bytes
 		continue;
 	    }

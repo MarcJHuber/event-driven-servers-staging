@@ -1797,6 +1797,14 @@ class PskIdentitySniffer(TlsTestCase):
         self.assertIsNotNone(found, "no ServerHello")
         self.assertIn(41, found, "the server did not take the PSK")
 
+    def test_psk_client_hello_followed_by_a_record(self):
+        """A ChangeCipherSpec record (RFC 8446 D.4) in the same peek as the ClientHello: the sniffer wanted the
+        peek to end with the ClientHello record."""
+        hello = psk_ke_client_hello(b"psknas", bytes.fromhex(PSK_KEY))
+        found = self.psk_server_hello(hello + b"\x14\x03\x03\x00\x01\x01")
+        self.assertIsNotNone(found, "no ServerHello")
+        self.assertIn(41, found, "the server did not take the PSK")
+
 
 class PskKeyExchange(TlsTestCase):
     """A TLS 1.3 PSK session takes an (EC)DHE exchange unless "tls psk key-exchange" says otherwise.
