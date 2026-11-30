@@ -6789,11 +6789,27 @@ static STACK_OF(X509) *load_chain_from_token(const char *uri, UI_METHOD *ui_meth
     return certs;
 }
 
+// a PKCS#11 URI for the log: the value of each "pin-value" attribute (RFC 7512, path or query) is left out
+static const char *uri_for_log(const char *uri, char *buf, size_t size)
+{
+    size_t j = 0;
+    for (const char *s = uri; *s && j + 1 < size;) {
+	if ((s == uri || strchr(":;?&", s[-1])) && !strncmp(s, "pin-value=", 10)) {
+	    for (const char *t = "pin-value=*"; *t && j + 1 < size; t++)
+		buf[j++] = *t;
+	    s += strcspn(s, ";?&");
+	} else
+	    buf[j++] = *s++;
+    }
+    buf[j] = 0;
+    return buf;
+}
+
 static EVP_PKEY *load_key_from_token(const char *pkcs11_uri, UI_METHOD *ui_method, struct realm *r) {
     OSSL_STORE_CTX *store_ctx = OSSL_STORE_open(pkcs11_uri, ui_method, r, NULL, NULL);
     if (!store_ctx) {
-	// without the query attributes, which can hold a "pin-value" (RFC 7512)
-	report(NULL, LOG_ERR, ~0, "%s %d: OSSL_STORE_open(): uri=%.*s: %s", __func__, __LINE__, (int) strcspn(pkcs11_uri, "?"), pkcs11_uri,
+	char buf[512];
+	report(NULL, LOG_ERR, ~0, "%s %d: OSSL_STORE_open(): uri=%s: %s", __func__, __LINE__, uri_for_log(pkcs11_uri, buf, sizeof(buf)),
 	       ERR_error_string(ERR_get_error(), NULL));
 	tac_exit(EX_CONFIG);
     }

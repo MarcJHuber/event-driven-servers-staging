@@ -1388,13 +1388,16 @@ class Pkcs11(TlsTestCase):
         self.assertEqual(code, 78, out[-500:])
         self.assertIn("OSSL_STORE_load()", out)
 
-    def test_key_uri_in_the_log_without_its_query(self):
-        """A "pin-value" query attribute (RFC 7512) of a key URI that does not open is not logged."""
-        uri = self.uri(self.ca.path("no-such.key")) + "?pin-value=s3cr3tpin"
-        code, out = self.parse(self.ca.server[0], uri, options=("-d", "2", "-D"))    # "-d 1" traces the configuration text
-        self.assertEqual(code, 78, out[-500:])
-        self.assertIn("OSSL_STORE_open()", out)
-        self.assertNotIn("s3cr3tpin", out)
+    def test_key_uri_in_the_log_without_its_pin(self):
+        """The "pin-value" of a key URI that does not open is not logged, as a query attribute (RFC 7512) or as a
+        path attribute (as in sample/democa/softhsm2-demo.sh)."""
+        for suffix in ("?pin-value=s3cr3tpin", ";pin-value=s3cr3tpin;type=private", "?pin-value=s3cr3tpin&module-name=x"):
+            with self.subTest(suffix=suffix):
+                uri = self.uri(self.ca.path("no-such.key")) + suffix
+                code, out = self.parse(self.ca.server[0], uri, options=("-d", "2", "-D"))    # "-d 1" traces the configuration
+                self.assertEqual(code, 78, out[-500:])
+                self.assertIn("OSSL_STORE_open()", out)
+                self.assertNotIn("s3cr3tpin", out)
 
     def test_key_uri_with_a_certificate_file(self):
         """The certificate from a file, the key from the URI: ssl_init() did not use the key of the URI."""
