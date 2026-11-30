@@ -347,6 +347,10 @@ void complete_realm(tac_realm *r)
     r->complete = 1;
 #ifdef WITH_SSL
     int has_key = r->tls_cert || r->tls_key;
+    if (!has_key && r->tls_cert_chain) {	// without a key the realm takes the SSL_CTX of its parent
+	report(NULL, LOG_ERR, ~0, "realm %s: \"tls cert-chain\" needs \"tls cert-file\" or \"tls key-file\" in the same realm", r->name.txt);
+	tac_exit(EX_CONFIG);
+    }
     if (has_key) {
 	if (!r->tls)
 	    r->tls = ssl_init(r, 0, 0);

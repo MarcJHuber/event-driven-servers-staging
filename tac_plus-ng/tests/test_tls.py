@@ -1457,6 +1457,13 @@ class CertificateChainFile(TlsTestCase):
         code, out = parse_realm(self.ca, tls_realm(cert=self.leaf[0], key=self.leaf[1], chain=chain))
         self.assertEqual(code, 78, out)
 
+    def test_chain_without_a_certificate_in_the_realm_is_a_configuration_error(self):
+        """A realm that inherits the SSL_CTX of its parent never reads its own "tls cert-chain"."""
+        body = tls_realm(cert=self.leaf[0], key=self.leaf[1]) + "\trealm child {\n\t" + tls_realm(chain=self.sub[0]) + "\t}\n"
+        code, out = parse_realm(self.ca, body, options=("-d", "1", "-D"))
+        self.assertEqual(code, 78, out[-500:])
+        self.assertIn('realm child: "tls cert-chain" needs', out)
+
 
 class CipherSecurityLevel(TlsTestCase):
     """"@SECLEVEL" in tls ciphers; the server key is EC P-256, 128 bits."""
