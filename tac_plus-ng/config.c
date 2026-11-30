@@ -6929,6 +6929,8 @@ static int add_intermediates_from_pem(SSL_CTX *ctx, const char *pem_path) {
     return (count > 0) ? 0 : -1;
 }
 
+static int enable_server_record_size_limit(SSL_CTX *);
+
 static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 {
     SSL_CTX *ctx = SSL_CTX_new(dtls ? DTLS_server_method() : TLS_server_method());
@@ -7150,10 +7152,146 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 #ifdef OPENSSL_IS_BORINGSSL
     SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
 #endif
-    // FIXME, or clarify -- ANSSI-TLS discourages max_fragment_length and recommends replacing it with record_size_limit,
-    // but the latter isn't supported by OpenSSL.
-    //
-    // SSL_CTX_set_tlsext_max_fragment_length(ctx, TLSEXT_max_fragment_length_DISABLED);
+    enable_server_record_size_limit(ctx);
+
     return ctx;
+}
+
+#ifndef TLSEXT_TYPE_record_size_limit
+#define TLSEXT_TYPE_record_size_limit 28
+#endif
+
+typedef struct {
+    uint16_t server_recv_limit; // our limit
+    uint16_t client_recv_limit; // peer limit (0 = not sent)
+} rsl_state_t;
+
+static int rsl_ex_idx = -1;
+
+static rsl_state_t *get_rsl_state(SSL *s)
+{
+    rsl_state_t *st = (rsl_state_t *)SSL_get_ex_data(s, rsl_ex_idx);
+    if (!st) {
+        st = OPENSSL_zalloc(sizeof(rsl_state_t));
+        if (st) {
+            st->server_recv_limit = 16384; // default limit on the server side
+            SSL_set_ex_data(s, rsl_ex_idx, st);
+        }
+    }
+    return st;
+}
+
+static void rsl_ex_free(void *parent __attribute__((unused)), void *ptr, CRYPTO_EX_DATA *ad __attribute__((unused)),
+                        int idx __attribute__((unused)), long argl __attribute__((unused)), void *argp __attribute__((unused)))
+{
+    OPENSSL_free(ptr);
+}
+
+static int rsl_client_hello_cb(SSL *s, int *al __attribute__((unused)), void *arg __attribute__((unused)))
+{
+    const unsigned char *ext_data = NULL;
+    size_t ext_len = 0;
+
+    // RFC 8449: ignore max_fragment_length if record_size_limit was sent by client
+    if (SSL_client_hello_get0_ext(s, TLSEXT_TYPE_record_size_limit, &ext_data, &ext_len))
+        SSL_set_tlsext_max_fragment_length(s, TLSEXT_max_fragment_length_DISABLED);
+
+    return SSL_CLIENT_HELLO_SUCCESS;
+}
+
+static int rsl_server_parse_cb(SSL *s, unsigned int ext_type __attribute__((unused)), unsigned int context __attribute__((unused)),
+                               const unsigned char *in, size_t inlen, X509 *x __attribute__((unused)),
+			       size_t chainidx __attribute__((unused)), int *al, void *parse_arg __attribute__((unused)))
+{
+    if (inlen != 2) {
+        *al = SSL_AD_DECODE_ERROR;
+        return 0;
+    }
+
+    uint16_t limit;
+    memcpy(&limit, in, sizeof(limit));
+    limit = ntohs(limit);
+
+    if (limit < 64) { // RFC 8449 minimum
+        *al = SSL_AD_ILLEGAL_PARAMETER;
+        return 0;
+    }
+
+    rsl_state_t *st = get_rsl_state(s);
+    if (!st) {
+        *al = SSL_AD_INTERNAL_ERROR;
+        return 0;
+    }
+
+    st->client_recv_limit = limit;
+    return 1;
+}
+
+// server sends own record_size_limit in ServerHello / EncryptedExtensions
+static int rsl_server_add_cb(SSL *s, unsigned int ext_type __attribute__((unused)), unsigned int context __attribute__((unused)),
+                             const unsigned char **out, size_t *outlen, X509 *x __attribute__((unused)),
+			     size_t chainidx __attribute__((unused)), int *al, void *add_arg __attribute__((unused)))
+{
+    rsl_state_t *st = get_rsl_state(s);
+    if (!st || st->client_recv_limit == 0 || st->server_recv_limit < 64)
+        return 0;
+
+    uint16_t *net_val = OPENSSL_malloc(sizeof(uint16_t));
+    if (!net_val) {
+        *al = SSL_AD_INTERNAL_ERROR;
+        return -1;
+    }
+
+    *net_val = htons(st->server_recv_limit);
+    *out = (const unsigned char *)net_val;
+    *outlen = sizeof(uint16_t);
+    return 1;
+}
+
+static void rsl_server_free_cb(SSL *s __attribute__((unused)), unsigned int ext_type __attribute__((unused)),
+			      unsigned int context __attribute__((unused)), const unsigned char *out,
+			      void *add_arg __attribute__((unused)))
+{
+    OPENSSL_free((void *)out);
+}
+
+static void rsl_info_callback(const SSL *s, int where, int ret __attribute__((unused)))
+{
+    if (where & SSL_CB_HANDSHAKE_DONE) {
+        rsl_state_t *st = (rsl_state_t *)SSL_get_ex_data(s, rsl_ex_idx);
+        if (st && st->client_recv_limit >= 64) {
+            size_t max_frag = st->client_recv_limit;
+
+            // TLS 1.3: 1 byte ContentType is part of record_size_limit
+            if (SSL_version(s) == TLS1_3_VERSION && max_frag > 64)
+                max_frag -= 1;
+            if (max_frag > 16384)
+                max_frag = 16384;
+
+            SSL_set_max_send_fragment((SSL *)s, max_frag);
+        }
+    }
+}
+
+static int enable_server_record_size_limit(SSL_CTX *ctx)
+{
+    if (SSL_extension_supported(TLSEXT_TYPE_record_size_limit) == 1) // natively supported
+	return 1;
+
+    if (rsl_ex_idx == -1) {
+        rsl_ex_idx = SSL_get_ex_new_index(0, NULL, NULL, NULL, rsl_ex_free);
+        if (rsl_ex_idx < 0)
+	    return 0;
+    }
+
+    SSL_CTX_set_client_hello_cb(ctx, rsl_client_hello_cb, NULL);
+
+    if (!SSL_CTX_add_custom_ext(ctx, TLSEXT_TYPE_record_size_limit,
+				SSL_EXT_CLIENT_HELLO | SSL_EXT_TLS1_2_SERVER_HELLO | SSL_EXT_TLS1_3_ENCRYPTED_EXTENSIONS,
+				rsl_server_add_cb, rsl_server_free_cb, NULL, rsl_server_parse_cb, NULL))
+	return 0;
+
+    SSL_CTX_set_info_callback(ctx, rsl_info_callback);
+    return 1;
 }
 #endif
