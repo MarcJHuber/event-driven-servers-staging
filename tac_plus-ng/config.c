@@ -6929,7 +6929,9 @@ static int add_intermediates_from_pem(SSL_CTX *ctx, const char *pem_path) {
     return (count > 0) ? 0 : -1;
 }
 
+#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10101000L
 static int enable_server_record_size_limit(SSL_CTX *);
+#endif
 
 static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 {
@@ -7017,7 +7019,11 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		   terr ? terr : "");
 	    tac_exit(EX_CONFIG);
 	}
-	if (r->tls_cafile && !have_pkcs11_ca)
+	if (r->tls_cafile
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+	    && !have_pkcs11_ca
+#endif
+	)
 	    SSL_CTX_set_client_CA_list(ctx, SSL_load_client_CA_file(r->tls_cafile)); // mTLS
 
 	// Key
@@ -7152,11 +7158,14 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 #ifdef OPENSSL_IS_BORINGSSL
     SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
 #endif
+#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10101000L
     enable_server_record_size_limit(ctx);
+#endif
 
     return ctx;
 }
 
+#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10101000L
 #ifndef TLSEXT_TYPE_record_size_limit
 #define TLSEXT_TYPE_record_size_limit 28
 #endif
@@ -7294,4 +7303,5 @@ static int enable_server_record_size_limit(SSL_CTX *ctx)
     SSL_CTX_set_info_callback(ctx, rsl_info_callback);
     return 1;
 }
+#endif
 #endif
