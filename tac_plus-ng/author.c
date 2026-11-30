@@ -344,9 +344,12 @@ static void do_author(tac_session *session)
     if (session->authorized)
 	res = S_permit;
     else {
-	if (session->profile && session->profile->acl)
-	    res = eval_profile_acl(session, session->profile, session->ctx->realm->script_realm_parent_first);
-	else
+	if (session->profile) {
+	    if (session->profile->acl)
+		res = eval_profile_acl(session, session->profile, session->ctx->realm->script_realm_parent_first);
+	    else
+		res = S_permit;
+	} else
 	    res = eval_ruleset(session, session->ctx->realm);
 	if (res == S_permit)
 	    res = author_eval_profile(session, session->profile, session->ctx->realm->script_profile_parent_first);
