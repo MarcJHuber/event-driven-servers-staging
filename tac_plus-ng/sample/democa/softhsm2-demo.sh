@@ -1,9 +1,8 @@
 #!/bin/sh
 #
 # Remember to
-#  sudo apt install softhsm2 opensc pkcs11-provider libssl-dev
+#  sudo apt install softhsm2 opensc pkcs11-provider openssl make python3
 #
-# (not sure about the libssl-dev package, actually)
 
 set -e
 
@@ -92,11 +91,11 @@ pkcs11-tool --module "$PKCS11_MOD" --token-label $TOKEN --login --pin $PIN \
 cat << EOF
 
 
-# Add the followig at top level (above the "spawnd" block):
+# Add the following at top level (above the "spawnd" block):
 setenv SOFTHSM2_CONF = "$SOFTHSM2_CONF"
 setenv OPENSSL_CONF = "$OPENSSL_CONF"
 
-# Add the folloing to the "tac_plus-ng" block:
+# Add the following to the "tac_plus-ng" block:
 tls key-file = "pkcs11:token=$TOKEN;object=$KEY_LABEL;id=%$CERT_ID;type=private"
 tls cert-file = "pkcs11:token=$TOKEN;object=$CERT_LABEL;id=%$CERT_ID;type=cert"
 tls cert-chain = "pkcs11:token=$TOKEN;object=$CERT_CHAIN_LABEL;id=%$CERT_CHAIN_ID;type=cert"
