@@ -7238,18 +7238,6 @@ static void rsl_ex_free(void *parent __attribute__((unused)), void *ptr, CRYPTO_
     OPENSSL_free(ptr);
 }
 
-static int rsl_client_hello_cb(SSL *s, int *al __attribute__((unused)), void *arg __attribute__((unused)))
-{
-    const unsigned char *ext_data = NULL;
-    size_t ext_len = 0;
-
-    // RFC 8449: ignore max_fragment_length if record_size_limit was sent by client
-    if (SSL_client_hello_get0_ext(s, TLSEXT_TYPE_record_size_limit, &ext_data, &ext_len))
-        SSL_set_tlsext_max_fragment_length(s, TLSEXT_max_fragment_length_DISABLED);
-
-    return SSL_CLIENT_HELLO_SUCCESS;
-}
-
 static int rsl_server_parse_cb(SSL *s, unsigned int ext_type __attribute__((unused)), unsigned int context __attribute__((unused)),
                                const unsigned char *in, size_t inlen, X509 *x __attribute__((unused)),
 			       size_t chainidx __attribute__((unused)), int *al, void *parse_arg __attribute__((unused)))
@@ -7334,8 +7322,6 @@ static int enable_server_record_size_limit(SSL_CTX *ctx)
         if (rsl_ex_idx < 0)
 	    return 0;
     }
-
-    SSL_CTX_set_client_hello_cb(ctx, rsl_client_hello_cb, NULL);
 
     if (!SSL_CTX_add_custom_ext(ctx, TLSEXT_TYPE_record_size_limit,
 				SSL_EXT_CLIENT_HELLO | SSL_EXT_TLS1_2_SERVER_HELLO | SSL_EXT_TLS1_3_ENCRYPTED_EXTENSIONS,
