@@ -7278,6 +7278,12 @@ static int rsl_server_add_cb(SSL *s, unsigned int ext_type __attribute__((unused
     uint8_t mfl = SSL_SESSION_get_max_fragment_length(SSL_get_session(s));
     if (mfl >= TLSEXT_max_fragment_length_512 && mfl <= TLSEXT_max_fragment_length_4096)
 	return 0;
+    // The limit holds from the first encrypted record on (RFC 8449 section 4). TLS 1.3 counts the content type byte.
+    size_t max_frag = st->client_recv_limit - (SSL_version(s) == TLS1_3_VERSION);
+    if (max_frag > 16384)
+	max_frag = 16384;
+    if (!SSL_set_max_send_fragment(s, max_frag))	// below 512
+	return 0;
 
     uint16_t *net_val = OPENSSL_malloc(sizeof(uint16_t));
     if (!net_val) {
@@ -7298,24 +7304,6 @@ static void rsl_server_free_cb(SSL *s __attribute__((unused)), unsigned int ext_
     OPENSSL_free((void *)out);
 }
 
-static void rsl_info_callback(const SSL *s, int where, int ret __attribute__((unused)))
-{
-    if (where & SSL_CB_HANDSHAKE_DONE) {
-        rsl_state_t *st = (rsl_state_t *)SSL_get_ex_data(s, rsl_ex_idx);
-        if (st && st->client_recv_limit >= 64) {
-            size_t max_frag = st->client_recv_limit;
-
-            // TLS 1.3: 1 byte ContentType is part of record_size_limit
-            if (SSL_version(s) == TLS1_3_VERSION && max_frag > 64)
-                max_frag -= 1;
-            if (max_frag > 16384)
-                max_frag = 16384;
-
-            SSL_set_max_send_fragment((SSL *)s, max_frag);
-        }
-    }
-}
-
 static int enable_server_record_size_limit(SSL_CTX *ctx)
 {
     if (SSL_extension_supported(TLSEXT_TYPE_record_size_limit) == 1) // natively supported
@@ -7331,8 +7319,6 @@ static int enable_server_record_size_limit(SSL_CTX *ctx)
 				SSL_EXT_CLIENT_HELLO | SSL_EXT_TLS1_2_SERVER_HELLO | SSL_EXT_TLS1_3_ENCRYPTED_EXTENSIONS,
 				rsl_server_add_cb, rsl_server_free_cb, NULL, rsl_server_parse_cb, NULL))
 	return 0;
-
-    SSL_CTX_set_info_callback(ctx, rsl_info_callback);
     return 1;
 }
 #endif

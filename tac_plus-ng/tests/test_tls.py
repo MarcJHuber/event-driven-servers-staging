@@ -1719,6 +1719,7 @@ class RecordSizeLimit(TlsTestCase):
 
     LISTEN = {"tls": "tls = yes"}
     BODY = TLS_REALM + "\ttls min version = TLSv1.2\n" + POLICY
+    AEAD_TAG = 16       # TLS 1.3: the record holds the inner plaintext and the tag
 
     @classmethod
     def setUpClass(cls):
@@ -1761,3 +1762,16 @@ class RecordSizeLimit(TlsTestCase):
         r = self.handshake(12, 1024, mfl=2)
         self.assertEqual(r["mfl"], 2, r)
         self.assertEqual(r["server_limit"], 0, r)
+
+    def test_tls13_limit_holds_for_the_encrypted_handshake(self):
+        """The limit holds from EncryptedExtensions on (RFC 8449 section 4); the Certificate record was larger than 600 bytes."""
+        r = self.handshake(13, 600)
+        self.assertGreater(r["server_limit"], 0, r)
+        self.assertLessEqual(r["max_record"] - self.AEAD_TAG, 600, r)
+
+    def test_limit_that_openssl_cannot_keep_is_not_acknowledged(self):
+        """SSL_set_max_send_fragment() takes no value below 512; in TLS 1.3 the limit includes the content type byte."""
+        for version, limit in ((13, 256), (12, 256), (13, 512)):
+            with self.subTest(version=version, limit=limit):
+                self.assertEqual(self.handshake(version, limit)["server_limit"], 0)
+        self.assertGreater(self.handshake(12, 512)["server_limit"], 0)
