@@ -1357,6 +1357,34 @@ class CertificateChainFile(TlsTestCase):
         self.assertEqual(code, 78, out)
 
 
+class CipherSecurityLevel(TlsTestCase):
+    """"@SECLEVEL" in tls ciphers; the server key is EC P-256, 128 bits."""
+
+    BODY = None
+    CLIENTS = {}
+
+    def parse(self, ciphers):
+        body = tls_realm(cert=self.ca.server[0], key=self.ca.server[1]) + '\ttls ciphers = "%s"\n' % ciphers
+        code, out = parse_realm(self.ca, body, options=("-d", "1", "-D"))
+        return code, out[-500:]
+
+    def test_higher_security_level_is_kept(self):
+        """ssl_init() set security level 2 after the cipher list, and so replaced the level of the list."""
+        code, out = self.parse("DEFAULT:@SECLEVEL=4")     # level 4 needs 192 bits
+        self.assertEqual(code, 78, out)
+        self.assertIn("ee key too small", out)
+
+    def test_rejected_cipher_list_is_a_configuration_error(self):
+        """SSL_CTX_set_cipher_list() failed after "@SECLEVEL=0" took effect, and ssl_init() went on at level 0."""
+        code, out = self.parse("NO-SUCH-CIPHER:@SECLEVEL=0")
+        self.assertEqual(code, 78, out)
+        self.assertIn("SSL_CTX_set_cipher_list", out)
+
+    def test_level_of_the_list_accepts_the_key(self):
+        code, out = self.parse("DEFAULT:@SECLEVEL=3")
+        self.assertEqual(code, 0, out)
+
+
 class PeerCertCnAddress(TlsTestCase):
     """An IP address as the CN of a client certificate selects a device only if it is the peer's address."""
 

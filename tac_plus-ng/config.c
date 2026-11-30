@@ -6945,12 +6945,12 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_new: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	return ctx;
     }
+    SSL_CTX_set_security_level(ctx, 2); // disables SHA-1; before the cipher list, which can set "@SECLEVEL"
     if (r->tls_ciphers && !SSL_CTX_set_cipher_list(ctx, r->tls_ciphers)) {
 	report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_set_cipher_list: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+	tac_exit(EX_CONFIG);
     }
     ssl_apply_options(ctx, r, use_tls_psk);
-
-    SSL_CTX_set_security_level(ctx, 2); // disables SHA-1
 
     int have_tls_pass = (r->tls_pass != NULL);
 
