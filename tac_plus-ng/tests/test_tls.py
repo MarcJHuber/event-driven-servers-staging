@@ -1719,7 +1719,7 @@ class RecordSizeLimit(TlsTestCase):
 
     LISTEN = {"tls": "tls = yes"}
     BODY = TLS_REALM + "\ttls min version = TLSv1.2\n" + POLICY
-    AEAD_TAG = 16       # TLS 1.3: the record holds the inner plaintext and the tag
+    AEAD_TAG = 16       # TLS 1.3: the record holds the inner plaintext and the tag; rslclient offers AES-GCM only
 
     @classmethod
     def setUpClass(cls):

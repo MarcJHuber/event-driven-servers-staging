@@ -71,6 +71,8 @@ int main(int argc, char **argv)
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     SSL_CTX_set_min_proto_version(ctx, version);
     SSL_CTX_set_max_proto_version(ctx, version);
+    SSL_CTX_set_ciphersuites(ctx, "TLS_AES_256_GCM_SHA384");	// a 16-byte tag; the test computes the content from the record size
+    SSL_CTX_set_cipher_list(ctx, "ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384");
     if (SSL_CTX_use_certificate_file(ctx, argv[6], SSL_FILETYPE_PEM) != 1 || SSL_CTX_use_PrivateKey_file(ctx, argv[7], SSL_FILETYPE_PEM) != 1)
 	return 2;
     SSL_CTX_add_custom_ext(ctx, RECORD_SIZE_LIMIT, SSL_EXT_CLIENT_HELLO | SSL_EXT_TLS1_2_SERVER_HELLO | SSL_EXT_TLS1_3_ENCRYPTED_EXTENSIONS,

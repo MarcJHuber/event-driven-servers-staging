@@ -999,7 +999,7 @@ class RadiusTcpWithoutKey(DaemonTestCase):
 
     def test_refused_and_the_worker_lives_on(self):
         c = self.radius(SECRET, tcp=True, source="127.0.0.7", timeout=CLOSE_TIMEOUT)
-        with self.assertRaises((TimeoutError, ConnectionError)):
+        with self.assertRaises(ConnectionError):    # closed, not only unanswered (TimeoutError)
             c.access_request("alice", "alicepw", message_authenticator=True)
         c = self.radius(SECRET, tcp=True, source=NAS, timeout=CLOSE_TIMEOUT)
         self.assertEqual(c.access_request("alice", "alicepw", message_authenticator=True).code_name, "Access-Accept")
