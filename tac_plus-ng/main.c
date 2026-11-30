@@ -2069,13 +2069,13 @@ static void get_tls13_hello_identifier(u_char *buf, size_t buf_len, char **ident
 		size_t len = (buf[2] << 8) | buf[3];
 		if (buf[0] == 0x00 && buf[1] == 41) {
 		    buf += 4;
-		    if (buf + len > buf_end)
+		    if (len < 2 || buf + len > buf_end)
 			return;
 		    // identities length
 		    len = *buf++;
 		    len <<= 8;
 		    len |= *buf++;
-		    if (buf + len > buf_end)
+		    if (len < 2 || buf + len > buf_end)
 			return;
 		    len = *buf++;
 		    // identity length
@@ -2120,11 +2120,11 @@ static void accept_control_check_tls(struct context *ctx, int cur __attribute__(
 #ifndef OPENSSL_NO_PSK
     if (ctx->realm->use_tls_psk) {
 	u_char buf[1024];
-	size_t buf_len = recv_inject(ctx, buf, sizeof(buf), MSG_PEEK, NULL);
+	ssize_t buf_len = recv_inject(ctx, buf, sizeof(buf), MSG_PEEK, NULL);
 	if (buf_len > 0) {
 	    char *identity = NULL;
 	    size_t identity_len = 0;
-	    get_tls13_hello_identifier(buf, buf_len, &identity, &identity_len);
+	    get_tls13_hello_identifier(buf, (size_t) buf_len, &identity, &identity_len);
 	    for (size_t i = 0; i < identity_len; i++)
 		if (!isprint(identity[i]))
 		    identity_len = 0;
