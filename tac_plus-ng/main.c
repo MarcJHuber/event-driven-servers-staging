@@ -1992,11 +1992,10 @@ static void get_tls13_hello_identifier(u_char *buf, size_t buf_len, char **ident
 		return;
 	    next_len = 2;
 	    continue;
-	case 1:		// TLS1.0
+	case 1:		// record version: any {03,XX} (RFC 5246 appendix E.1, RFC 8446 section 5.1)
 	    if (*buf++ != 0x03)
 		return;
-	    if (*buf++ != 0x01)
-		return;
+	    buf++;
 	    next_len = 2;
 	    continue;
 	case 2:		// length, 2 bytes

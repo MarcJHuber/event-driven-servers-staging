@@ -1770,6 +1770,21 @@ class PskKeyExchange(TlsTestCase):
     def test_psk_ke_is_refused_with_dhe(self):
         self.assertIsNone(self.server_extensions("\ttls psk key-exchange = dhe\n"))
 
+    def test_psk_identity_with_record_version_3_3(self):
+        """The PSK identity sniffer of accept_control_check_tls() took only record version 3.1; RFC 8446 5.1 allows 3.3.
+
+        On a "tls = yes" listener of a realm with a certificate and PSKs, the sniffer picks the PSK context.
+        """
+        body = TLS_REALM % self.paths + PSK.replace("\ttls psk = yes\n", "\ttls psk = yes\n\ttls psk key-exchange = auto\n")
+        d = self.start_daemon(body + PSK_POLICY, listen={"tls": "tls = yes"})
+        hello = psk_ke_client_hello(b"psknas", bytes.fromhex(PSK_KEY))
+        for v in (1, 3):
+            with self.subTest(record_version="3.%d" % v), socket.create_connection((d.address, d.ports["tls"]), timeout=10.0) as s:
+                s.sendall(hello[:2] + bytes([v]) + hello[3:])
+                found = server_hello_extensions(s)
+                self.assertIsNotNone(found, "no ServerHello")
+                self.assertIn(41, found, "the server did not take the PSK")
+
     def test_psk_ke_with_auto(self):
         """The ClientHello itself is right: with "auto" the server takes the PSK without a key share."""
         found = self.server_extensions("\ttls psk key-exchange = auto\n")
