@@ -2119,7 +2119,7 @@ static void accept_control_check_tls(struct context *ctx, int cur __attribute__(
     }
 #ifndef OPENSSL_NO_PSK
     if (ctx->realm->use_tls_psk) {
-	u_char buf[1024];
+	u_char buf[5 + 16384];	// a complete TLS record; a ClientHello with a post-quantum key share has 1500 bytes
 	ssize_t buf_len = recv_inject(ctx, buf, sizeof(buf), MSG_PEEK, NULL);
 	if (buf_len > 0) {
 	    char *identity = NULL;

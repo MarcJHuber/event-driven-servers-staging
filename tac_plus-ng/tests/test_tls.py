@@ -1750,12 +1750,13 @@ class PskIdentitySniffer(TlsTestCase):
 
     BODY = None
     LISTEN = {"tls": "tls = yes"}
+    PEEK = 5 + 16384        # the record header and the largest record (RFC 8446 5.1)
 
     def start(self):
         return self.start_daemon(TLS_REALM % self.paths + PSK + PSK_POLICY, listen=self.LISTEN)
 
     def test_psk_extension_at_the_end_of_the_peek(self):
-        """An empty pre_shared_key extension at the end of a 1024-byte ClientHello (the size of the peek).
+        """An empty pre_shared_key extension at the end of a ClientHello of the size of the peek (one TLS record).
 
         get_tls13_hello_identifier() read the identities length and the identity length behind the received
         bytes (behind its buffer under ASan). The worker must go on.
@@ -1767,15 +1768,22 @@ class PskIdentitySniffer(TlsTestCase):
 
         head = b"\x03\x03" + bytes(32) + b"\x00" + b"\x00\x02\x13\x01" + b"\x01\x00"
         fixed = 5 + 4 + len(head) + 2 + 4 + 4      # record, handshake, body, extensions length, padding and PSK headers
-        extensions = ext(21, bytes(1024 - fixed)) + ext(41, b"")
+        extensions = ext(21, bytes(self.PEEK - fixed)) + ext(41, b"")
         body = head + struct.pack("!H", len(extensions)) + extensions
         handshake = b"\x01" + len(body).to_bytes(3, "big") + body
         hello = b"\x16\x03\x03" + struct.pack("!H", len(handshake)) + handshake
-        self.assertEqual(len(hello), 1024)
+        self.assertEqual(len(hello), self.PEEK)
         with socket.create_connection((d.address, d.ports["tls"]), timeout=5.0) as s:
             s.sendall(hello)
             server_hello_extensions(s)
         self.assertTrue(self.connect_tls(daemon=d, listener="tls").pap("alice", "alicepw").ok)
+
+    def test_openssl_psk_client(self):
+        """openssl s_client 3.5 sends a TLS 1.3 PSK ClientHello of about 1500 bytes (a post-quantum key share);
+        the sniffer peeked at 1024 bytes and gave the client the certificate context."""
+        d = self.start()
+        sock = tls.PskSocket((d.address, d.ports["tls"]), "psknas", PSK_KEY, timeout=10.0)
+        self.assertTrue(self.connect(daemon=d, sock=sock, timeout=10.0).pap("alice", "alicepw").ok)
 
 
 class PskKeyExchange(TlsTestCase):
