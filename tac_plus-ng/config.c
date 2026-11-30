@@ -6793,13 +6793,17 @@ static STACK_OF(X509) *load_chain_from_token(const char *uri, UI_METHOD *ui_meth
 static const char *uri_for_log(const char *uri, char *buf, size_t size)
 {
     size_t j = 0;
+    int query = 0;		// RFC 7512: ";" can be in a query value, "&" in a path value
     for (const char *s = uri; *s && j + 1 < size;) {
-	if ((s == uri || strchr(":;?&", s[-1])) && !strncmp(s, "pin-value=", 10)) {
+	if ((s == uri || strchr(query ? "?&" : ":;", s[-1])) && !strncmp(s, "pin-value=", 10)) {
 	    for (const char *t = "pin-value=*"; *t && j + 1 < size; t++)
 		buf[j++] = *t;
-	    s += strcspn(s, ";?&");
-	} else
+	    s += strcspn(s, query ? "&" : ";?");
+	} else {
+	    if (*s == '?')
+		query = 1;
 	    buf[j++] = *s++;
+	}
     }
     buf[j] = 0;
     return buf;
