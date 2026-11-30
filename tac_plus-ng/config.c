@@ -6922,7 +6922,7 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
     return SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
-#ifndef OPENSSL_IS_BORINGSSL
+#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
 // OpenSSL selects the version before sni_cb(), so select the SNI realm and apply its minimum here.
 static int client_hello_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 {
@@ -7186,7 +7186,7 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	SSL_CTX_set_alpn_select_cb(ctx, alpn_cb, NULL);
 	if (r->tls_sni_required == TRISTATE_YES) {
 	    SSL_CTX_set_tlsext_servername_callback(ctx, sni_cb);
-#ifndef OPENSSL_IS_BORINGSSL
+#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
 	    SSL_CTX_set_client_hello_cb(ctx, client_hello_cb, NULL);
 #endif
 	}
