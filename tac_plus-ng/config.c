@@ -7269,6 +7269,16 @@ static int rsl_server_parse_cb(SSL *s, unsigned int ext_type __attribute__((unus
     return 1;
 }
 
+// TLS 1.3 and DTLS 1.3 count the content type byte in record_size_limit (RFC 8449 section 4)
+static int rsl_type_byte(const SSL *s)
+{
+#ifdef DTLS1_3_VERSION
+    if (SSL_version(s) == DTLS1_3_VERSION)
+	return 1;
+#endif
+    return SSL_version(s) == TLS1_3_VERSION;
+}
+
 // server sends own record_size_limit in ServerHello / EncryptedExtensions
 static int rsl_server_add_cb(SSL *s, unsigned int ext_type __attribute__((unused)), unsigned int context __attribute__((unused)),
                              const unsigned char **out, size_t *outlen, X509 *x __attribute__((unused)),
@@ -7281,8 +7291,8 @@ static int rsl_server_add_cb(SSL *s, unsigned int ext_type __attribute__((unused
     uint8_t mfl = SSL_SESSION_get_max_fragment_length(SSL_get_session(s));
     if (mfl >= TLSEXT_max_fragment_length_512 && mfl <= TLSEXT_max_fragment_length_4096)
 	return 0;
-    // The limit holds from the first encrypted record on (RFC 8449 section 4). TLS 1.3 counts the content type byte.
-    size_t max_frag = st->client_recv_limit - (SSL_version(s) == TLS1_3_VERSION);
+    // The limit holds from the first encrypted record on (RFC 8449 section 4).
+    size_t max_frag = st->client_recv_limit - rsl_type_byte(s);
     if (max_frag > 16384)
 	max_frag = 16384;
     if (!SSL_set_max_send_fragment(s, max_frag))	// below 512
@@ -7294,7 +7304,7 @@ static int rsl_server_add_cb(SSL *s, unsigned int ext_type __attribute__((unused
         return -1;
     }
 
-    *net_val = htons(st->server_recv_limit + (SSL_version(s) == TLS1_3_VERSION));	// TLS 1.3 counts the content type byte
+    *net_val = htons(st->server_recv_limit + rsl_type_byte(s));
     *out = (const unsigned char *)net_val;
     *outlen = sizeof(uint16_t);
     return 1;
