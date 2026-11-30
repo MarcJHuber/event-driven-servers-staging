@@ -2200,6 +2200,11 @@ static void accept_control_check_tls_final(struct context *ctx)
 
 	if (ssl_ctx)
 	    ctx->tls = SSL_new(ssl_ctx);
+	// the SSL_CTX can be the one of a parent realm, or older than the inherited "tls accept expired"
+	if (ctx->tls && !set_cert_time_check(SSL_get0_param(ctx->tls), ctx->realm)) {
+	    SSL_free(ctx->tls);
+	    ctx->tls = NULL;
+	}
 
 	if (ctx->tls) {
 	    SSL_set_app_data(ctx->tls, ctx);

@@ -6865,7 +6865,7 @@ static void ssl_apply_options(SSL_CTX *ctx, struct realm *r, int use_tls_psk)
 	}
 }
 
-static int set_cert_time_check(X509_VERIFY_PARAM *param, const tac_realm *realm)
+int set_cert_time_check(X509_VERIFY_PARAM *param, const tac_realm *realm)
 {
     if (realm->tls_accept_expired == TRISTATE_YES)
 	return X509_VERIFY_PARAM_set_flags(param, X509_V_FLAG_NO_CHECK_TIME);

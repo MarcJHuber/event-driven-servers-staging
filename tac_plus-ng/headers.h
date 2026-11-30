@@ -978,6 +978,9 @@ enum token validate_ssh_hash(tac_session *, char *, char **);
 enum token validate_ssh_key_id(tac_session *);
 
 tac_realm *lookup_sni(const char *, size_t, tac_realm *, char **, size_t *);
+#ifdef WITH_SSL
+int set_cert_time_check(X509_VERIFY_PARAM *, const tac_realm *);
+#endif
 
 void eval_args(tac_session *, u_char *, u_char *, size_t);
 
