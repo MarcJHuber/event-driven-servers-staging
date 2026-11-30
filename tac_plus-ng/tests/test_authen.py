@@ -102,6 +102,42 @@ class AsciiLogin(DaemonTestCase):
         self.assertEqual(r.status_name, "FAIL", r)
 
 
+class EnforcedEnableLogin(DaemonTestCase):
+    """anonymous-enable = deny asks for user and login password; enable = login then reuses that password.
+
+    do_enable_getuser() checks the login password, and do_enable_login()
+    checks it again. When check_access() erased a permitted password, the
+    second check compared an empty string, and the enable request failed.
+    """
+
+    CONFIG = """
+	device enforced {
+		address = 127.0.0.12
+		key = tactest
+		anonymous-enable = deny
+	}
+	user bob {
+		password login = clear bobpw
+		enable = login
+	}
+	ruleset {
+		rule { script { permit } }
+	}
+"""
+
+    def test_enable_with_the_login_password(self):
+        s = self.connect(source="127.0.0.12").session()
+        first = s.start(user="", authen_type=tacacs.AUTHEN_TYPE_ASCII, service=tacacs.AUTHEN_SVC_ENABLE, priv_lvl=15)
+        r = s.dialog(first, {"GETUSER": ["bob"], "GETPASS": ["bobpw"]})
+        self.assertEqual(r.statuses, ["GETUSER", "GETPASS", "PASS"], r)
+
+    def test_wrong_login_password_fails(self):
+        s = self.connect(source="127.0.0.12").session()
+        first = s.start(user="", authen_type=tacacs.AUTHEN_TYPE_ASCII, service=tacacs.AUTHEN_SVC_ENABLE, priv_lvl=15)
+        r = s.dialog(first, {"GETUSER": ["bob"], "GETPASS": ["wrong"]})
+        self.assertEqual(r.status_name, "FAIL", r)
+
+
 class PapChap(DaemonTestCase):
     CONFIG = USERS
 
