@@ -731,9 +731,7 @@ void tac_read(struct context *ctx, int cur)
 		ctx->aaa_protocol = S_radius_tcp;
 	    }
 	    if (!ctx->radius_1_1 && !ctx->host->radius_key) {
-		ctx->reset_tcp = BISTATE_YES;
-		reject_conn(ctx, NULL, __func__, __LINE__);
-		cleanup(ctx, cur);
+		reject_conn(ctx, NULL, __func__, __LINE__);	// also cleanup()
 		return;
 	    }
 	}

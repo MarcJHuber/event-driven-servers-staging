@@ -983,6 +983,28 @@ class ProtocolProbes:
             request(listener)
 
 
+class RadiusTcpWithoutKey(DaemonTestCase):
+    """RADIUS/TCP from a device without "radius.key": tac_read() rejects the connection.
+
+    reject_conn() already calls cleanup(), and tac_read() called cleanup()
+    again on the freed context (24f3a24e).
+    """
+
+    CONFIG = POLICY + """
+	device tacacs-only-nas {
+		address = 127.0.0.7
+		key = tactest
+	}
+"""
+
+    def test_refused_and_the_worker_lives_on(self):
+        c = self.radius(SECRET, tcp=True, source="127.0.0.7", timeout=CLOSE_TIMEOUT)
+        with self.assertRaises((TimeoutError, ConnectionError)):
+            c.access_request("alice", "alicepw", message_authenticator=True)
+        c = self.radius(SECRET, tcp=True, source=NAS, timeout=CLOSE_TIMEOUT)
+        self.assertEqual(c.access_request("alice", "alicepw", message_authenticator=True).code_name, "Access-Accept")
+
+
 class AaaProtocolAllowed(ProtocolProbes, DaemonTestCase):
     """aaa.protocol.allowed in a realm: a protocol not in the list gets no answer.
 
