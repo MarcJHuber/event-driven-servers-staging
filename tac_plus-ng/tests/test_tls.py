@@ -1768,6 +1768,7 @@ class RecordSizeLimit(TlsTestCase):
         """The limit holds from EncryptedExtensions on (RFC 8449 section 4); the Certificate record was larger than 600 bytes."""
         r = self.handshake(13, 600)
         self.assertEqual(r["server_ext"], 1, r)
+        self.assertGreater(r["max_record"], self.AEAD_TAG, r)    # the client saw encrypted records
         self.assertLessEqual(r["max_record"] - self.AEAD_TAG, 600, r)
 
     def test_limit_that_openssl_cannot_keep_is_not_acknowledged(self):
