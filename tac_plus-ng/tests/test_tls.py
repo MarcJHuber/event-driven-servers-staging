@@ -1389,11 +1389,11 @@ class Pkcs11(TlsTestCase):
         self.assertIn("OSSL_STORE_load()", out)
 
     def test_key_uri_in_the_log_without_its_pin(self):
-        """The "pin-value" of a key URI that does not open is not logged, as a query attribute (RFC 7512) or as a
-        path attribute (as in sample/democa/softhsm2-demo.sh)."""
+        """A key URI that does not open is not logged: it can hold a "pin-value", as a query attribute (RFC 7512) or as
+        a path attribute (as in sample/democa/softhsm2-demo.sh), in any case and after any separator."""
         for suffix in ("?pin-value=s3cr3tpin", ";pin-value=s3cr3tpin;type=private", "?pin-value=s3cr3tpin&module-name=x",
-                       "?pin-value=s3cr;3tpin", "?pin-value=s3cr?3tpin", ";pin-value=s3cr&3tpin"):
-                # RFC 7512: ";" and "?" in a query value, "&" in a path value
+                       "?pin-value=s3cr;3tpin", "?pin-value=s3cr?3tpin", ";pin-value=s3cr&3tpin", ";type=private&pin-value=s3cr3tpin",
+                       "?PIN-VALUE=s3cr3tpin"):
             with self.subTest(suffix=suffix):
                 uri = self.uri(self.ca.path("no-such.key")) + suffix
                 code, out = self.parse(self.ca.server[0], uri, options=("-d", "2", "-D"))    # "-d 1" traces the configuration
