@@ -6799,11 +6799,13 @@ static EVP_PKEY *load_key_from_token(const char *pkcs11_uri, UI_METHOD *ui_metho
     }
 
     EVP_PKEY *pkey = NULL;
+    int logged = 0;
     while (!OSSL_STORE_eof(store_ctx)) {
 	ERR_clear_error();
 	OSSL_STORE_INFO *info = OSSL_STORE_load(store_ctx);
 	if (!info) {
-	    if (OSSL_STORE_error(store_ctx))	// e.g. a wrong PIN, or an object that does not decode; the next one can be the key
+	    // e.g. a wrong PIN, or an object that does not decode; the next one can be the key
+	    if (OSSL_STORE_error(store_ctx) && !logged++)
 		report(NULL, LOG_ERR, ~0, "%s %d: OSSL_STORE_load(): %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	    continue;
 	}

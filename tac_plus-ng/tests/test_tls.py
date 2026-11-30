@@ -1388,14 +1388,15 @@ class Pkcs11(TlsTestCase):
         self.assertEqual(code, 78, out[-500:])
         self.assertIn("OSSL_STORE_load()", out)
 
-    def test_key_after_an_unreadable_object(self):
-        """A failed OSSL_STORE_load() is logged, and the loop reads on: the next object can be the key."""
+    def test_key_after_unreadable_objects(self):
+        """A failed OSSL_STORE_load() is logged once per key load, and the loop reads on: the next object can be the key."""
         bad_then_key = self.ca.path("bad-then-key.pem")
+        bad = "-----BEGIN CERTIFICATE-----\n" + "A" * 64 + "\n-----END CERTIFICATE-----\n"
         with open(self.ca.server[1]) as key, open(bad_then_key, "w") as out:
-            out.write("-----BEGIN CERTIFICATE-----\n" + "A" * 64 + "\n-----END CERTIFICATE-----\n" + key.read())
+            out.write(bad + bad + key.read())
         code, out = self.parse(self.ca.server[0], self.uri(bad_then_key), options=("-d", "2", "-D"))
         self.assertEqual(code, 0, out[-500:])
-        self.assertIn("OSSL_STORE_load()", out)
+        self.assertEqual(out.count("OSSL_STORE_load()"), 2, out[-800:])     # the key of the TLS and of the DTLS context
 
     def test_key_uri_in_the_log_without_its_pin(self):
         """A key URI that does not open is not logged: it can hold a "pin-value", as a query attribute (RFC 7512) or as
