@@ -6974,7 +6974,7 @@ static int add_intermediates_from_pem(SSL_CTX *ctx, const char *pem_path) {
     return -1;
 }
 
-#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10101000L
+#if !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL) && OPENSSL_VERSION_NUMBER >= 0x10101000L
 static int enable_server_record_size_limit(SSL_CTX *);
 #endif
 
@@ -7214,7 +7214,7 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 #ifdef OPENSSL_IS_BORINGSSL
     SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
 #endif
-#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10101000L
+#if !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL) && OPENSSL_VERSION_NUMBER >= 0x10101000L
     if (!dtls)			// a DTLS record is not split, so a limit would make larger answers fail
 	enable_server_record_size_limit(ctx);
 #endif
@@ -7222,7 +7222,7 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
     return ctx;
 }
 
-#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10101000L
+#if !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL) && OPENSSL_VERSION_NUMBER >= 0x10101000L
 #ifndef TLSEXT_TYPE_record_size_limit
 #define TLSEXT_TYPE_record_size_limit 28
 #endif
