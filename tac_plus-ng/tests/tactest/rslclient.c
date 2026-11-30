@@ -76,8 +76,9 @@ int main(int argc, char **argv)
     SSL_CTX_set_cipher_list(ctx, "ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384");
     if (SSL_CTX_use_certificate_file(ctx, argv[6], SSL_FILETYPE_PEM) != 1 || SSL_CTX_use_PrivateKey_file(ctx, argv[7], SSL_FILETYPE_PEM) != 1)
 	return 2;
-    SSL_CTX_add_custom_ext(ctx, RECORD_SIZE_LIMIT, SSL_EXT_CLIENT_HELLO | SSL_EXT_TLS1_2_SERVER_HELLO | SSL_EXT_TLS1_3_ENCRYPTED_EXTENSIONS,
-			   add_cb, NULL, NULL, parse_cb, NULL);
+    if (!SSL_CTX_add_custom_ext(ctx, RECORD_SIZE_LIMIT, SSL_EXT_CLIENT_HELLO | SSL_EXT_TLS1_2_SERVER_HELLO | SSL_EXT_TLS1_3_ENCRYPTED_EXTENSIONS,
+				add_cb, NULL, NULL, parse_cb, NULL))
+	return 2;
     if (mfl)
 	SSL_CTX_set_tlsext_max_fragment_length(ctx, mfl);
     SSL_CTX_set_msg_callback(ctx, msg_cb);
