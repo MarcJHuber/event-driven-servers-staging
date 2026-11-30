@@ -70,6 +70,11 @@ class ListenerRealmCertificateExpiry(TlsTestCase):
         cls.certs["certnas"] = cls.ca.issue("certnas", "/CN=certnas.tactest", issuer=intermediate)
         cls.paths["ca"] = intermediate[0]
 
+    def connect_without_sni(self, daemon):
+        tls = self.context("certnas")
+        tls.check_hostname = False      # no server_hostname, so no SNI
+        return self.connect(daemon=daemon, listener="tls", tls=tls, server_hostname=None, timeout=10.0)
+
     def test_child_with_the_context_of_its_parent_checks_the_time(self):
         body = TLS_REALM % self.paths + """
             tls accept expired = yes
@@ -78,7 +83,7 @@ class ListenerRealmCertificateExpiry(TlsTestCase):
             }
         """ + POLICY
         daemon = self.start_daemon(body, listen={"tls": "tls = yes realm = child"})
-        self.assertRefused(lambda: self.connect_tls(daemon=daemon))
+        self.assertRefused(lambda: self.connect_without_sni(daemon))
 
     def test_child_with_its_own_context_inherits_accept_expired(self):
         body = """
@@ -88,7 +93,7 @@ class ListenerRealmCertificateExpiry(TlsTestCase):
             }
         """ + POLICY
         daemon = self.start_daemon(body, listen={"tls": "tls = yes realm = child"})
-        self.assertTrue(self.connect_tls(daemon=daemon).pap("alice", "alicepw").ok)
+        self.assertTrue(self.connect_without_sni(daemon).pap("alice", "alicepw").ok)
 
     def test_parent_listener_keeps_its_setting(self):
         body = TLS_REALM % self.paths + """
@@ -98,4 +103,4 @@ class ListenerRealmCertificateExpiry(TlsTestCase):
             }
         """ + POLICY
         daemon = self.start_daemon(body, listen={"tls": "tls = yes"})
-        self.assertTrue(self.connect_tls(daemon=daemon).pap("alice", "alicepw").ok)
+        self.assertTrue(self.connect_without_sni(daemon).pap("alice", "alicepw").ok)
