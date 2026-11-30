@@ -6805,8 +6805,10 @@ static EVP_PKEY *load_key_from_token(const char *pkcs11_uri, UI_METHOD *ui_metho
 	OSSL_STORE_INFO *info = OSSL_STORE_load(store_ctx);
 	if (!info) {
 	    // e.g. a wrong PIN, or an object that does not decode; the next one can be the key
-	    if (OSSL_STORE_error(store_ctx) && !logged++)
+	    if (OSSL_STORE_error(store_ctx) && !logged) {
 		report(NULL, LOG_ERR, ~0, "%s %d: OSSL_STORE_load(): %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+		logged = 1;
+	    }
 	    continue;
 	}
 
