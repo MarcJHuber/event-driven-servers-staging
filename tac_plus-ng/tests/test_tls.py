@@ -36,15 +36,21 @@ openssl command or in a build without OpenSSL.
 import hashlib
 import hmac
 import os
+import re
+import shlex
+import shutil
 import socket
 import ssl
 import struct
+import subprocess
 import tempfile
 import time
 import unittest
 
 from tactest import LINUX, SOURCE, DaemonTestCase, cpu_seconds, features, radius, tacacs, tls
-from tactest.daemon import parse_only
+from tactest.daemon import binary, parse_only
+
+TACTEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest")
 
 TLS_REALM = """
 	tls cert-file = "%(server_crt)s"
@@ -1190,14 +1196,30 @@ class PeerCertIntermediateCa(TlsTestCase):
         self.assertTrue(self.pap("any"))
 
 
-PKCS11_PARSE = "id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n%s}\n"
+TLS_PARSE = "id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n%s}\n"
+
+
+def parse_realm(ca, body, options=()):
+    """tac_plus-ng -P of a configuration with body in its tac_plus-ng block: (exit code, output)."""
+    path = ca.path("tls.cfg")
+    with open(path, "w") as f:
+        f.write(TLS_PARSE % body)
+    return parse_only(path, options=options)
+
+
+def tls_realm(**kw):
+    """tls directives, e.g. tls_realm(cert="a.crt", key="a.key"); cert, key, chain, ca, passphrase."""
+    names = dict(cert="cert-file", key="key-file", chain="cert-chain", ca="ca-file", passphrase="passphrase")
+    return "".join('\ttls %s = "%s"\n' % (names[k], v) for k, v in kw.items())
 
 
 class Pkcs11(TlsTestCase):
-    """tls pkcs11-key-uri and pkcs11-cert-uri, with file: URIs: OpenSSL opens these without a token.
+    """"pkcs11:" URIs in the tls directives, served by the test provider tactest/p11store.c.
 
-    A realm with a PKCS#11 directive makes the daemon load the OpenSSL
-    provider "pkcs11" (pkcs11-provider); skipped without it.
+    The test provider takes the place of pkcs11-provider (OPENSSL_MODULES).
+    Its store serves "pkcs11:<path>" from a file, checks the PIN 1234, and
+    is at its end right after its last object, as a token is. Skipped for a
+    daemon without OpenSSL 3 or without a C compiler for the provider.
     """
 
     BODY = None
@@ -1205,54 +1227,74 @@ class Pkcs11(TlsTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        code, out = cls.parse_text("\ttls pkcs11-pin = 1234\n")
-        if code:
+        try:
+            cls.setup_provider()
+        except BaseException:
             cls.ca.remove()
-            if code == os.EX_CONFIG:    # OSSL_PROVIDER_load() failed; the daemon prints nothing for it
-                raise unittest.SkipTest("no OpenSSL provider pkcs11")
-            raise AssertionError("the PKCS#11 probe exited with %d:\n%s" % (code, out))
+            raise
 
     @classmethod
-    def parse_text(cls, body):
-        path = cls.ca.path("pkcs11.cfg")
-        with open(path, "w") as f:
-            f.write(PKCS11_PARSE % body)
-        return parse_only(path)
+    def setup_provider(cls):
+        out = subprocess.run([binary(), "-v"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.decode()
+        version = re.search(r"/OpenSSL (\d+)\.", out)
+        if not version or int(version.group(1)) < 3:
+            raise unittest.SkipTest("the daemon has no OpenSSL 3")
+        cc = shlex.split(os.environ.get("CC", "")) or ["cc"]
+        if not shutil.which(cc[0]):
+            raise unittest.SkipTest("no C compiler %s for the test provider" % cc[0])
+        p = subprocess.run(cc + ["-E", "-x", "c", "-"], input=b"#include <openssl/core_dispatch.h>\n",
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if p.returncode:
+            raise unittest.SkipTest("no OpenSSL 3 core headers (openssl/core_dispatch.h) for %s" % " ".join(cc))
+        p = subprocess.run(cc + ["-shared", "-fPIC", "-o", cls.ca.path("pkcs11.so"), os.path.join(TACTEST, "p11store.c")],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if p.returncode:
+            raise AssertionError("%s does not compile tactest/p11store.c:\n%s" % (" ".join(cc), p.stdout.decode()))
+        modules = os.environ.get("OPENSSL_MODULES")
+        cls.addClassCleanup(lambda: os.environ.pop("OPENSSL_MODULES") if modules is None
+                            else os.environ.update(OPENSSL_MODULES=modules))
+        os.environ["OPENSSL_MODULES"] = cls.ca.dir
+        code, out = cls.parse(cls.uri(cls.ca.server[0]), cls.uri(cls.ca.server[1]))
+        if code:
+            raise AssertionError("the PKCS#11 probe exited with %d:\n%s" % (code, out))
 
-    def token(self, key_uri, cert_uri=None, files=True, pin="1234"):
-        crt, key = self.ca.server
-        body = '\ttls cert-file = "%s"\n\ttls key-file = "%s"\n' % (crt, key) if files else ""
-        body += '\ttls pkcs11-pin = %s\n\ttls pkcs11-key-uri = "%s"\n' % (pin, key_uri)
-        if cert_uri:
-            body += '\ttls pkcs11-cert-uri = "%s"\n' % cert_uri
-        return self.parse_text(body)
+    @staticmethod
+    def uri(path):
+        return "pkcs11:" + path
+
+    @classmethod
+    def parse(cls, cert, key, options=(), **kw):
+        kw.setdefault("passphrase", "1234")
+        return parse_realm(cls.ca, tls_realm(cert=cert, key=key, **kw), options=options)
+
+    def handshake(self, cert, key, client="certnas", **kw):
+        kw.setdefault("passphrase", "1234")
+        kw.setdefault("ca", self.ca.cert)
+        d = self.start_daemon(tls_realm(cert=cert, key=key, **kw) + POLICY, listen={"tls": "tls = yes"})
+        return self.connect_tls(client, daemon=d).pap("alice", "alicepw").ok
 
     def test_certificate_uri_that_does_not_open_is_a_configuration_error(self):
-        """load_cert_from_token() went on with the NULL store of a failed OSSL_STORE_open(), and the parser crashed."""
-        code, out = self.token("file:" + self.ca.server[1], "file:" + self.ca.path("no-such.crt"))
+        """load_cert_from_token() (now load_chain_from_token()) went on with the NULL store of a failed OSSL_STORE_open()."""
+        code, out = self.parse(self.uri(self.ca.path("no-such.crt")), self.uri(self.ca.server[1]))
         self.assertEqual(code, 78, out)
 
     def test_pin_for_the_tls_and_the_dtls_context(self):
         """ssl_init() erased the PIN after the key of the TLS context, and the DTLS context got an empty PIN."""
-        key = self.ca.path("server-enc.key")
-        tls._openssl("pkey", "-in", self.ca.server[1], "-aes256", "-passout", "pass:1234", "-out", key)
-        code, out = self.token("file:" + key, "file:" + self.ca.server[0])
+        code, out = self.parse(self.uri(self.ca.server[0]), self.uri(self.ca.server[1]))
         self.assertEqual(code, 0, out)
 
-    def handshake(self, body):
-        d = self.start_daemon((body + '\ttls ca-file = "%s"\n' + POLICY) % self.ca.cert, listen={"tls": "tls = yes"})
-        return self.connect_tls(daemon=d).pap("alice", "alicepw").ok
+    def test_wrong_pin_is_a_configuration_error(self):
+        code, out = self.parse(self.uri(self.ca.server[0]), self.uri(self.ca.server[1]), passphrase="4321")
+        self.assertEqual(code, 78, out)
 
-    def test_key_uri_without_a_certificate_uri(self):
-        """The certificate from "tls cert-file", the key from the URI: ssl_init() did not use the key of the URI."""
-        self.assertTrue(self.handshake('\ttls cert-file = "%s"\n\ttls pkcs11-pin = 1234\n\ttls pkcs11-key-uri = "file:%s"\n'
-                                       % (self.ca.server[0], self.ca.server[1])))
-
+    def test_key_uri_with_a_certificate_file(self):
+        """The certificate from a file, the key from the URI: ssl_init() did not use the key of the URI."""
+        self.assertTrue(self.handshake(self.ca.server[0], self.uri(self.ca.server[1])))
 
     def test_realm_with_uris_only(self):
         """complete_realm() made the TLS contexts only for "tls cert-file" or "tls key-file"."""
-        self.assertTrue(self.handshake('\ttls pkcs11-pin = 1234\n\ttls pkcs11-key-uri = "file:%s"\n\ttls pkcs11-cert-uri = "file:%s"\n'
-                                       % (self.ca.server[1], self.ca.server[0])))
+        self.assertTrue(self.handshake(self.uri(self.ca.server[0]), self.uri(self.ca.server[1])))
+
 
 class PeerCertCnAddress(TlsTestCase):
     """An IP address as the CN of a client certificate selects a device only if it is the peer's address."""
