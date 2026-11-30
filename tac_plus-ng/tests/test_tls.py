@@ -1295,6 +1295,40 @@ class Pkcs11(TlsTestCase):
         """complete_realm() made the TLS contexts only for "tls cert-file" or "tls key-file"."""
         self.assertTrue(self.handshake(self.uri(self.ca.server[0]), self.uri(self.ca.server[1])))
 
+    def sub_ca(self):
+        """(intermediate CA, server certificate it signed); the client trusts only the root."""
+        sub = self.ca.issue("sub", "/O=tactest/CN=tactest sub", ca=True)
+        leaf = self.ca.issue("leaf", "/O=tactest/CN=localhost", server=True, issuer=sub,
+                             san="IP:127.0.0.1, IP:::1, DNS:localhost")
+        return sub, leaf
+
+    def test_certificate_uri_with_a_key_file(self):
+        """ssl_init() looked for the leaf with the key of a key URI only, and found none for a key file."""
+        self.assertTrue(self.handshake(self.uri(self.ca.server[0]), self.ca.server[1]))
+
+    def test_certificate_uri_with_a_chain_file(self):
+        """ssl_init() did not read "tls cert-chain" as a file if "tls cert-file" was a URI."""
+        sub, leaf = self.sub_ca()
+        self.assertTrue(self.handshake(self.uri(leaf[0]), self.uri(leaf[1]), chain=sub[0]))
+
+    def test_certificate_file_with_a_chain_uri(self):
+        """ssl_init() read "tls cert-chain" as a PEM file if "tls cert-file" was a file."""
+        sub, leaf = self.sub_ca()
+        der = self.ca.path("sub.der")   # a token object, not a PEM file
+        tls._openssl("x509", "-in", sub[0], "-outform", "DER", "-out", der)
+        self.assertTrue(self.handshake(leaf[0], leaf[1], chain=self.uri(der)))
+
+    def test_refused_certificate_uri_is_reported_at_the_leaf(self):
+        """ssl_init() did not check SSL_CTX_use_certificate(), and the error came from SSL_CTX_build_cert_chain()."""
+        crt, key = self.ca.issue("sha1", "/O=tactest/CN=localhost", server=True, md="sha1")
+        both = self.ca.path("root-and-sha1.crt")   # the root first: its key check fails before the leaf
+        with open(both, "w") as f:
+            f.write(open(self.ca.cert).read() + open(crt).read())
+        code, out = self.parse(self.uri(both), self.uri(key), options=("-d", "1", "-D"))
+        self.assertEqual(code, 78, out[-500:])
+        self.assertIn("SSL_CTX_use_certificate:", out[-500:])
+        self.assertIn("ca md too weak", out[-500:])
+
 
 class CertificateChainFile(TlsTestCase):
     """"tls cert-chain" with the intermediate CA of the server certificate; the client trusts only the root."""

@@ -6961,7 +6961,7 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
     int have_pkcs11_cert_chain = r->tls_cert_chain && !strncmp(r->tls_cert_chain, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
     int have_pkcs11_key = r->tls_key && !strncmp(r->tls_key, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
     int have_pkcs11_ca = r->tls_cafile && !strncmp(r->tls_cafile, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
-    int have_pkcs11 = have_pkcs11_cert || have_pkcs11_key || have_pkcs11_ca;
+    int have_pkcs11 = have_pkcs11_cert || have_pkcs11_cert_chain || have_pkcs11_key || have_pkcs11_ca;
     if (have_pkcs11 && !ossl_pkcs11) {
         ossl_pkcs11 = OSSL_PROVIDER_load(NULL, "pkcs11");
         if (!ossl_pkcs11) {
@@ -7062,10 +7062,11 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		report(NULL, LOG_ERR, ~0, "%s %d: Certificate not retrieved from store", __func__, __LINE__);
 		tac_exit(EX_CONFIG);
 	    }
+	    EVP_PKEY *key = SSL_CTX_get0_privatekey(ctx);	// from a key URI or a key file
 	    X509 *leaf = NULL;
 	    for (int i = 0; i < num_certs; i++) {
 		X509 *candidate = sk_X509_value(certs, i);
-		if (X509_check_private_key(candidate, pkey) == 1) {
+		if (X509_check_private_key(candidate, key) == 1) {
 		    leaf = candidate;
 		    break;
 		}
@@ -7074,7 +7075,11 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		report(NULL, LOG_ERR, ~0, "%s %d: Certificate leaf not retrieved from store", __func__, __LINE__);
 		tac_exit(EX_CONFIG);
 	    }
-	    SSL_CTX_use_certificate(ctx, leaf);
+	    ERR_clear_error();	// older errors, e.g. from the key checks of the other certificates
+	    if (SSL_CTX_use_certificate(ctx, leaf) != 1) {
+		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_certificate: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+		tac_exit(EX_CONFIG);
+	    }
 
 	    for (int i = 0; i < sk_X509_num(certs); i++) {
 		X509 *candidate = sk_X509_value(certs, i);
@@ -7086,55 +7091,56 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		    // don't call tac_exit() here
 		}
 	    }
+	    sk_X509_pop_free(certs, X509_free);
+	} else
+#endif
+	if (r->tls_cert && !SSL_CTX_use_certificate_chain_file(ctx, r->tls_cert)) {
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_certificate_chain_file: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+	    tac_exit(EX_CONFIG);
+	}
 
-	    if (have_pkcs11_cert_chain) {
-		STACK_OF(X509) *certs = load_chain_from_token(r->tls_cert_chain, ui_method, r);
-		int num_certs = 0;
-		if (certs)
-		    num_certs = sk_X509_num(certs);
-		if (!num_certs) {
-		    report(NULL, LOG_ERR, ~0, "%s %d: CA Certificate not retrieved from store", __func__, __LINE__);
-		    tac_exit(EX_CONFIG);
-		}
-		for (int i = 0; i < num_certs; i++) {
-		    X509 *ca = sk_X509_value(certs, i);
-		    if (ca) {
-			if (SSL_CTX_add1_chain_cert(ctx, ca) != 1) {
-			    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-			    // don't call tac_exit() here
-			}
+	// Cert chain
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+	if (have_pkcs11_cert_chain) {
+	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cert_chain, ui_method, r);
+	    int num_certs = 0;
+	    if (certs)
+		num_certs = sk_X509_num(certs);
+	    if (!num_certs) {
+		report(NULL, LOG_ERR, ~0, "%s %d: Certificate chain not retrieved from store", __func__, __LINE__);
+		tac_exit(EX_CONFIG);
+	    }
+	    for (int i = 0; i < num_certs; i++) {
+		X509 *ca = sk_X509_value(certs, i);
+		if (ca) {
+		    if (SSL_CTX_add1_chain_cert(ctx, ca) != 1) {
+			report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+			// don't call tac_exit() here
 		    }
 		}
-		sk_X509_pop_free(certs, X509_free);
-	    }
-
-	    if (!SSL_CTX_build_cert_chain(ctx, SSL_BUILD_CHAIN_FLAG_UNTRUSTED | SSL_BUILD_CHAIN_FLAG_IGNORE_ERROR)) {
-		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_build_cert_chain: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-		tac_exit(EX_CONFIG);
 	    }
 	    sk_X509_pop_free(certs, X509_free);
 	} else
 #endif
-	{
-	    if (r->tls_cert && !SSL_CTX_use_certificate_chain_file(ctx, r->tls_cert)) {
-		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_certificate_chain_file: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-		tac_exit(EX_CONFIG);
-	    }
-
-	    if (r->tls_cert_chain && add_intermediates_from_pem(ctx, r->tls_cert_chain)) {
-		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-		tac_exit(EX_CONFIG);
-	    }
-
-	    if (!SSL_CTX_check_private_key(ctx)) {
-		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_check_private_key: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-		tac_exit(EX_CONFIG);
-	    }
+	if (r->tls_cert_chain && add_intermediates_from_pem(ctx, r->tls_cert_chain)) {
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+	    tac_exit(EX_CONFIG);
 	}
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
-	if (ui_method)
-	    UI_destroy_method(ui_method);
+	if ((have_pkcs11_cert || have_pkcs11_cert_chain)
+	    && !SSL_CTX_build_cert_chain(ctx, SSL_BUILD_CHAIN_FLAG_UNTRUSTED | SSL_BUILD_CHAIN_FLAG_IGNORE_ERROR)) {
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_build_cert_chain: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+	    tac_exit(EX_CONFIG);
+	}
+#endif
+
+	if (!SSL_CTX_check_private_key(ctx)) {
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_check_private_key: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+	    tac_exit(EX_CONFIG);
+	}
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
 	if (pkey)
 	    EVP_PKEY_free(pkey);
 #endif
@@ -7144,6 +7150,10 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	if (r->tls_sni_required == TRISTATE_YES)
 	    SSL_CTX_set_tlsext_servername_callback(ctx, sni_cb);
     }
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+    if (ui_method)		// a PSK context skips the certificate branch
+	UI_destroy_method(ui_method);
+#endif
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
 
     char *sslkeylogfile = getenv("SSLKEYLOGFILE");
