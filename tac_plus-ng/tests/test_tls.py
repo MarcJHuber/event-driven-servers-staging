@@ -1132,6 +1132,60 @@ class PeerCertSanValidation(TlsTestCase):
         self.assertEqual(self.device("xr_address", "127.0.0.10"), "localhost")
 
 
+class PeerCertSanCnValidationOfRealm(TlsTestCase):
+    """tls.peer.cert.san.validation and tls.peer.cert.cn.validation at realm level, inherited by the devices and child realms.
+
+    The realm parser did not take the two keywords, so a realm-level
+    setting failed to parse, and only a device could set them.
+    """
+
+    LISTEN = {"tls": "tls = yes", "child": "tls = yes realm = child"}
+    REALM = """
+	tls.peer.cert.san.validation = yes
+	tls.peer.cert.cn.validation = yes
+	device certnas.tactest { }
+	device ipnas {
+		address = 127.0.0.9
+		key = ipkey
+	}
+	realm child {
+		device childcert.tactest { welcome banner = "childcert\\n" }
+		device childip {
+			address = 127.0.0.11
+			key = childkey
+			welcome banner = "childip\\n"
+		}
+	}
+"""
+    BODY = TLS_REALM + REALM + policy(("certnas.tactest", "ipnas", "localhost"))
+    CLIENTS = {
+        "san": ("/CN=certnas.tactest", "IP:127.0.0.9"),
+        "childsan": ("/CN=childcert.tactest", "IP:127.0.0.11"),
+        "cnaddress": "/CN=127.0.0.9",
+    }
+    DEBUG_PACKET = 1 << 5
+
+    def device(self, client, source, listener="tls"):
+        return self.device_and_transport(self.connect_tls(client, listener=listener, source=source))["tactest-device"]
+
+    def test_ip_san_of_the_peer_selects_the_device(self):
+        """The validated IP address SAN (priority 8) wins over the CN."""
+        self.assertEqual(self.device("san", "127.0.0.9"), "ipnas")
+
+    def test_child_realm_inherits_the_san_validation(self):
+        """The welcome banner names the device: the profile of the parent realm can't name a device of the child."""
+        s = self.connect_tls("childsan", listener="child", source="127.0.0.11").session()
+        r = s.start(user="", authen_type=tacacs.AUTHEN_TYPE_ASCII)
+        self.assertEqual((r.status_name, r.server_msg), ("GETUSER", "childip\nUsername: "), r)
+
+    def test_cn_address_of_the_peer_is_validated(self):
+        d = self.start_daemon(self.BODY % self.paths, listen=self.LISTEN, debug=self.DEBUG_PACKET)
+        self.assertEqual(self.device_and_transport(
+            self.connect_tls("cnaddress", daemon=d, source="127.0.0.9"))["tactest-device"], "ipnas")
+        with open(d.stderr_path) as log:
+            self.assertIn("Cert CN IP address validated.", log.read())
+
+
 class PeerCertValidationOfChildRealm(TlsTestCase):
     """tls.peer.cert.validation: a child realm without the setting takes the value of its parent realm.
 

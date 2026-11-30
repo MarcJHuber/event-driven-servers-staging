@@ -2152,6 +2152,8 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	case S_device:
 #if defined(WITH_SSL)
 	case S_tls_peer_cert_validation:
+	case S_tls_peer_cert_san_validation:
+	case S_tls_peer_cert_cn_validation:
 #if OPENSSL_VERSION_NUMBER >= 0x30200000
 	case S_tls_client_cert_type:
 	case S_tls_server_cert_type:
