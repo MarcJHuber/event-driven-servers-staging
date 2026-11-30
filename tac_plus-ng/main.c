@@ -2114,7 +2114,8 @@ static void accept_control_check_tls(struct context *ctx, int cur __attribute__(
 	    if (ctx->udp)
 		ctx->use_dtls = (dtls == 0x16) ? BISTATE_YES : BISTATE_NO;
 	    else
-		ctx->use_tls = (tmp[1] == 0x03 && (tmp[2] == 0x01 || tmp[2] == 0x03) && tmp[5] == 1) ? BISTATE_YES : BISTATE_NO;
+		// RFC 5246 appendix E.1: the record version of a ClientHello can be any {03,XX}
+		ctx->use_tls = (tmp[1] == 0x03 && tmp[5] == 1) ? BISTATE_YES : BISTATE_NO;
 	}
     }
 #ifndef OPENSSL_NO_PSK

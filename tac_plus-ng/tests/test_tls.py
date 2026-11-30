@@ -333,6 +333,45 @@ class AutoDetect(TlsTestCase):
                          {"tactest-device": "localhost", "tactest-transport": "tcp"})
 
 
+def client_hello(record_version):
+    """The ClientHello of Python's ssl module, with the record layer version 3.<record_version>.
+
+    RFC 5246 appendix E.1: a client may send any {03,XX} as the record
+    version of its first ClientHello, for example {03,00}; RFC 8446
+    section 5.1 allows 0x0301 and 0x0303.
+    """
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    obj = ctx.wrap_bio(ssl.MemoryBIO(), out := ssl.MemoryBIO())
+    try:
+        obj.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    hello = out.read()
+    return hello[:2] + bytes([record_version]) + hello[3:]
+
+
+class AutoDetectRecordVersion(TlsTestCase):
+    """Auto-detection takes a ClientHello with every record version 3.x (43a0aa99 took 3.1 and 3.3 only)."""
+
+    BODY = TLS_REALM + "\ttls auto-detect = yes\n\ttls min version = TLSv1.2\n" + POLICY
+
+    def answer(self, record_version):
+        with socket.create_connection(self.daemon.addr, timeout=5.0) as s:
+            s.sendall(client_hello(record_version))
+            try:
+                return s.recv(5)
+            except (ConnectionError, socket.timeout):
+                return b""
+
+    def test_record_versions(self):
+        for v in (0, 1, 2, 3):
+            with self.subTest(record_version="3.%d" % v):
+                self.assertEqual(self.answer(v)[:1], b"\x16", "no TLS handshake record in the answer")
+
+
 class ListenerTlsAuto(TlsTestCase):
     """#236, second part: "tls = auto" on a spawnd listener (0a1e650) auto-detects on that listener only."""
 
