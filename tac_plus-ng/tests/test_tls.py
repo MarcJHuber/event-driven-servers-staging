@@ -1388,6 +1388,15 @@ class Pkcs11(TlsTestCase):
         self.assertEqual(code, 78, out[-500:])
         self.assertIn("OSSL_STORE_load()", out)
 
+    def test_key_after_an_unreadable_object(self):
+        """A failed OSSL_STORE_load() is logged, and the loop reads on: the next object can be the key."""
+        bad_then_key = self.ca.path("bad-then-key.pem")
+        with open(self.ca.server[1]) as key, open(bad_then_key, "w") as out:
+            out.write("-----BEGIN CERTIFICATE-----\n" + "A" * 64 + "\n-----END CERTIFICATE-----\n" + key.read())
+        code, out = self.parse(self.ca.server[0], self.uri(bad_then_key), options=("-d", "2", "-D"))
+        self.assertEqual(code, 0, out[-500:])
+        self.assertIn("OSSL_STORE_load()", out)
+
     def test_key_uri_in_the_log_without_its_pin(self):
         """A key URI that does not open is not logged: it can hold a "pin-value", as a query attribute (RFC 7512) or as
         a path attribute (as in sample/democa/softhsm2-demo.sh), in any case and after any separator."""
