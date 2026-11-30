@@ -184,6 +184,7 @@ class Rewrite(DaemonTestCase):
 
     DEVICE = "127.0.8.1"
     CONFIG = r"""
+	group guests { }
 	rewrite names {
 		rewrite /^admin$$/ alice
 		rewrite /^root$$/ alice
@@ -198,6 +199,7 @@ class Rewrite(DaemonTestCase):
 		script {
 			rewrite user = names
 			if (user.original == root) deny
+			if (member == guests) deny
 		}
 	}
 	device denying {
@@ -208,6 +210,11 @@ class Rewrite(DaemonTestCase):
 	user bob {
 		password login = clear bobpw
 		password pap = login
+	}
+	user guest {
+		password login = clear guestpw
+		password pap = login
+		member = guests
 	}
 	user shared {
 		password login = clear sharedpw
@@ -266,6 +273,13 @@ class Rewrite(DaemonTestCase):
     def test_authorization_of_a_rewritten_only_user(self):
         self.assertEqual(self.author("Shared"), "PASS_ADD")
         self.assertEqual(self.author("shared"), "FAIL")
+
+    def test_group_deny_of_the_device_script(self):
+        """The device script denies a group: it needs the user, in authentication and in authorization."""
+        self.assertEqual(self.pap("guest", "guestpw"), "FAIL")
+        self.assertEqual(self.author("guest"), "FAIL")
+        self.assertEqual(self.author("ops-guest"), "FAIL")
+        self.assertEqual(self.author("guest", source="127.0.9.1"), "PASS_ADD")
 
     def test_user_original_in_authorization(self):
         self.assertEqual(self.author("root"), "FAIL")
