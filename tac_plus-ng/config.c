@@ -6952,8 +6952,6 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
     }
     ssl_apply_options(ctx, r, use_tls_psk);
 
-    int have_tls_pass = (r->tls_pass != NULL);
-
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
 #define PKCS11_PREFIX "pkcs11:"
 #define PKCS11_PREFIX_LEN (sizeof(PKCS11_PREFIX) - 1)
@@ -6975,12 +6973,11 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
     }
     UI_METHOD *ui_method = NULL;
     if (have_pkcs11) {
-	have_tls_pass = 0;
 	ui_method = UI_create_method("pkcs#11"); // name has no relevance
 	UI_method_set_reader(ui_method, ui_read_pin);
     }
 #endif
-    if (have_tls_pass) {
+    if (r->tls_pass) {	// for PEM files, also next to a "pkcs11:" URI
 	SSL_CTX_set_default_passwd_cb(ctx, ssl_pem_phrase_cb);
 	SSL_CTX_set_default_passwd_cb_userdata(ctx, r->tls_pass);
     }

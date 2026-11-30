@@ -1318,6 +1318,12 @@ class Pkcs11(TlsTestCase):
         tls._openssl("x509", "-in", sub[0], "-outform", "DER", "-out", der)
         self.assertTrue(self.handshake(leaf[0], leaf[1], chain=self.uri(der)))
 
+    def test_ca_uri_with_an_encrypted_key_file(self):
+        """A "pkcs11:" URI turned off the PEM passphrase callback, also for the key file."""
+        key = self.ca.path("server-enc.key")
+        tls._openssl("pkey", "-in", self.ca.server[1], "-aes256", "-passout", "pass:1234", "-out", key)
+        self.assertTrue(self.handshake(self.ca.server[0], key, ca=self.uri(self.ca.cert)))
+
     def test_refused_certificate_uri_is_reported_at_the_leaf(self):
         """ssl_init() did not check SSL_CTX_use_certificate(), and the error came from SSL_CTX_build_cert_chain()."""
         crt, key = self.ca.issue("sha1", "/O=tactest/CN=localhost", server=True, md="sha1")
