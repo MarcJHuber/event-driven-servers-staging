@@ -1,8 +1,9 @@
 #!/bin/sh
 #
 # Remember to
-#  sudo apt install softhsm2 opensc gnutls-bin pkcs11-provider libssl-dev
+#  sudo apt install softhsm2 opensc pkcs11-provider libssl-dev
 #
+# (not sure about the libssl-dev package, actually)
 
 make 2>/dev/null
 
@@ -89,14 +90,14 @@ pkcs11-tool --module "$PKCS11_MOD" --token-label $TOKEN --login --pin $PIN \
 cat << EOF
 
 
-# above the "spawnd" block:
+# Add the followig at top level (above the "spawnd" block):
 env SOFTHSM2_CONF = $SOFTHSM2_CONF
 env OPENSSL_CONF = $OPENSSL_CONF
 
-# in the "tac_plus-ng" block:
+# Add the folloing to the "tac_plus-ng" block:
 tls key-file = "pkcs11:token=$TOKEN;object=$KEY_LABEL;id=%$CERT_ID;type=private"
 tls cert-file = "pkcs11:token=$TOKEN;object=$CERT_LABEL;id=%$CERT_ID;type=cert"
 tls cert-chain = "pkcs11:token=$TOKEN;object=$CERT_CHAIN_LABEL;id=%$CERT_CHAIN_ID;type=cert"
 tls ca-file = "pkcs11:token=$TOKEN;object=$CA_LABEL;id=%$CA_ID;type=cert"
-tls passphrase = "$PIN"
+tls passphrase = "$PIN" # in real life, make this an environment variable
 EOF
