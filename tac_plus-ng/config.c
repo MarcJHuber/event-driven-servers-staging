@@ -6926,7 +6926,12 @@ static int add_intermediates_from_pem(SSL_CTX *ctx, const char *pem_path) {
 	count++;
     }
     BIO_free(bio);
-    return (count > 0) ? 0 : -1;
+    unsigned long e = ERR_peek_last_error();
+    if (count > 0 && ERR_GET_LIB(e) == ERR_LIB_PEM && ERR_GET_REASON(e) == PEM_R_NO_START_LINE) {	// the end of the file
+	ERR_clear_error();
+	return 0;
+    }
+    return -1;
 }
 
 #if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10101000L

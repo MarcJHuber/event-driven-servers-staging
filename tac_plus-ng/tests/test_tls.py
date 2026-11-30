@@ -1296,6 +1296,33 @@ class Pkcs11(TlsTestCase):
         self.assertTrue(self.handshake(self.uri(self.ca.server[0]), self.uri(self.ca.server[1])))
 
 
+class CertificateChainFile(TlsTestCase):
+    """"tls cert-chain" with the intermediate CA of the server certificate; the client trusts only the root."""
+
+    BODY = None
+    CLIENTS = {"certnas": "/CN=certnas.tactest"}
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.sub = cls.ca.issue("sub", "/O=tactest/CN=tactest sub", ca=True)
+        cls.leaf = cls.ca.issue("leaf", "/O=tactest/CN=localhost", server=True, issuer=cls.sub,
+                                san="IP:127.0.0.1, IP:::1, DNS:localhost")
+
+    def test_chain_file_with_the_intermediate(self):
+        d = self.start_daemon(tls_realm(cert=self.leaf[0], key=self.leaf[1], chain=self.sub[0], ca=self.ca.cert) + POLICY,
+                              listen={"tls": "tls = yes"})
+        self.assertTrue(self.connect_tls(daemon=d).pap("alice", "alicepw").ok)
+
+    def test_malformed_certificate_after_the_intermediate_is_a_configuration_error(self):
+        """add_intermediates_from_pem() took a PEM error after the first certificate as the end of the file."""
+        chain = self.ca.path("bad-chain.pem")
+        with open(self.sub[0]) as f, open(chain, "w") as out:
+            out.write(f.read() + "-----BEGIN CERTIFICATE-----\n" + "A" * 64 + "\n-----END CERTIFICATE-----\n")
+        code, out = parse_realm(self.ca, tls_realm(cert=self.leaf[0], key=self.leaf[1], chain=chain))
+        self.assertEqual(code, 78, out)
+
+
 class PeerCertCnAddress(TlsTestCase):
     """An IP address as the CN of a client certificate selects a device only if it is the peer's address."""
 
