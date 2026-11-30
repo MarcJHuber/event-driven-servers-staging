@@ -334,7 +334,8 @@ class PskMinimumLength(unittest.TestCase):
     def test_refused(self):
         for key in ("hex " + "ab" * 15, "clear " + "x" * 15, "7 " + type7("x" * 15),
                     'base64 "%s"' % base64.b64encode(b"x" * 15).decode(),
-                    "6 'ZKAb`S]hPDBAbXWZNJQ_BecWeZIMFYAAB'"):  # demoDemo
+                    "6 'ZKAb`S]hPDBAbXWZNJQ_BecWeZIMFYAAB'",   # demoDemo
+                    "6 'cNKLFPdCJgHWZSBXN[IRVdicHJfBCFZMWTCKfcP^WN'"):  # demoDemoDemoDem, 15 bytes
             with self.subTest(key=key):
                 code, out = self.parse(key)
                 self.assertGreater(code, 0, out)
