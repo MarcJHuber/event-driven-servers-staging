@@ -1684,7 +1684,7 @@ def _hkdf_expand_label(secret, label, context, length=32):
     return hmac.new(secret, info + b"\x01", hashlib.sha256).digest()[:length]
 
 
-def psk_ke_client_hello(identity, key):
+def psk_ke_client_hello(identity, key, padding=0):
     """A TLS 1.3 ClientHello with an external PSK that offers only psk_ke (no (EC)DHE) and no key share.
 
     openssl s_client always offers psk_dhe_ke, so this one is built by
@@ -1698,7 +1698,8 @@ def psk_ke_client_hello(identity, key):
     binders_len = 2 + 1 + 32
     extensions = (ext(43, b"\x02\x03\x04")                        # supported_versions: TLS 1.3
                   + ext(13, b"\x00\x04\x04\x03\x08\x04")          # signature_algorithms
-                  + ext(45, b"\x01\x00"))                         # psk_key_exchange_modes: psk_ke only
+                  + ext(45, b"\x01\x00")                          # psk_key_exchange_modes: psk_ke only
+                  + (ext(21, bytes(padding)) if padding else b""))  # padding, before pre_shared_key (the last one)
     psk_ext_len = len(identities) + binders_len
     extensions_len = len(extensions) + 4 + psk_ext_len
     body = (b"\x03\x03" + os.urandom(32) + b"\x20" + os.urandom(32)
@@ -1744,28 +1745,6 @@ def server_hello_extensions(sock):
 PSK_POLICY = policy(("psknas", "pskclear", "localhost"))
 
 
-def psk_client_hello_size():
-    """The size of the first record that tls.PskSocket (openssl s_client) sends."""
-    with socket.socket() as srv:
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(1)
-        srv.settimeout(10.0)
-        client = tls.PskSocket(srv.getsockname(), "psknas", PSK_KEY, timeout=10.0)
-        try:
-            conn, _ = srv.accept()
-            with conn:
-                conn.settimeout(10.0)
-                data = b""
-                while len(data) < 5 or len(data) < 5 + struct.unpack("!H", data[3:5])[0]:
-                    chunk = conn.recv(65536)
-                    if not chunk:
-                        break
-                    data += chunk
-        finally:
-            client.close()
-    return 5 + struct.unpack("!H", data[3:5])[0] if len(data) >= 5 else 0
-
-
 class PskIdentitySniffer(TlsTestCase):
     """accept_control_check_tls() reads the PSK identity of a ClientHello on a "tls = yes" listener of a realm with
     a certificate and PSKs, to select the PSK context."""
@@ -1774,8 +1753,15 @@ class PskIdentitySniffer(TlsTestCase):
     LISTEN = {"tls": "tls = yes"}
     PEEK = 5 + 16384        # the record header and the largest record (RFC 8446 5.1)
 
-    def start(self):
-        return self.start_daemon(TLS_REALM % self.paths + PSK + PSK_POLICY, listen=self.LISTEN)
+    def start(self, setting=""):
+        return self.start_daemon(TLS_REALM % self.paths + PSK.replace("\ttls psk = yes\n", "\ttls psk = yes\n" + setting)
+                                 + PSK_POLICY, listen=self.LISTEN)
+
+    def psk_server_hello(self, data):
+        d = self.start("\ttls psk key-exchange = auto\n")
+        with socket.create_connection((d.address, d.ports["tls"]), timeout=10.0) as s:
+            s.sendall(data)
+            return server_hello_extensions(s)
 
     def test_psk_extension_at_the_end_of_the_peek(self):
         """A pre_shared_key extension at the end of a ClientHello of the size of the peek (one TLS record).
@@ -1802,15 +1788,14 @@ class PskIdentitySniffer(TlsTestCase):
                     server_hello_extensions(s)
                 self.assertTrue(self.connect_tls(daemon=d, listener="tls").pap("alice", "alicepw").ok)
 
-    def test_openssl_psk_client(self):
-        """openssl s_client 3.5 sends a TLS 1.3 PSK ClientHello of about 1500 bytes (a post-quantum key share);
-        the sniffer peeked at 1024 bytes and gave the client the certificate context."""
-        size = psk_client_hello_size()
-        if size <= 1024:
-            self.skipTest("the PSK ClientHello of the local openssl s_client has %d bytes, not more than 1024" % size)
-        d = self.start()
-        sock = tls.PskSocket((d.address, d.ports["tls"]), "psknas", PSK_KEY, timeout=10.0)
-        self.assertTrue(self.connect(daemon=d, sock=sock, timeout=10.0).pap("alice", "alicepw").ok)
+    def test_large_psk_client_hello(self):
+        """openssl s_client 3.5 sends a PSK ClientHello of 1513 bytes (a post-quantum key share); the sniffer
+        peeked at 1024 bytes and gave such a client the certificate context."""
+        hello = psk_ke_client_hello(b"psknas", bytes.fromhex(PSK_KEY), padding=1400)
+        self.assertGreater(len(hello), 1500)
+        found = self.psk_server_hello(hello)
+        self.assertIsNotNone(found, "no ServerHello")
+        self.assertIn(41, found, "the server did not take the PSK")
 
 
 class PskKeyExchange(TlsTestCase):
