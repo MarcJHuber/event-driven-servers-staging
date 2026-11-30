@@ -1730,17 +1730,13 @@ class PskKeyExchange(TlsTestCase):
         self.assertTrue(self.connect(daemon=d, sock=sock, timeout=10.0).pap("alice", "alicepw").ok)
 
 
-class RecordSizeLimit(TlsTestCase):
+class RecordSizeLimitCase(TlsTestCase):
     """record_size_limit (RFC 8449) through the custom extension of enable_server_record_size_limit().
 
     tactest/rslclient.c sends the extension, and max_fragment_length if
     asked; it reports the limit of the server, the negotiated
     max_fragment_length and the largest encrypted record it received.
     """
-
-    LISTEN = {"tls": "tls = yes"}
-    BODY = TLS_REALM + "\ttls min version = TLSv1.2\n" + POLICY
-    AEAD_TAG = 16       # TLS 1.3: the record holds the inner plaintext and the tag; rslclient offers AES-GCM only
 
     @classmethod
     def setUpClass(cls):
@@ -1764,12 +1760,19 @@ class RecordSizeLimit(TlsTestCase):
 
     def handshake(self, version, limit, mfl=0):
         crt, key = self.certs["certnas"]
-        out = subprocess.run([self.client, self.daemon.address, str(self.daemon.ports["tls"]), str(version), str(limit), str(mfl), crt, key],
+        port = self.daemon.ports["dtls" if version == "d12" else "tls"]
+        out = subprocess.run([self.client, self.daemon.address, str(port), str(version), str(limit), str(mfl), crt, key],
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20).stdout.decode()
         fields = dict(f.split("=", 1) for f in out.split("\n", 1)[0].split() if "=" in f)
         self.assertEqual(fields.get("handshake"), "ok", out)
         self.assertIn(fields.get("server_ext"), ("0", "1"), out)     # "bad": malformed or below 64
         return {k: int(v) for k, v in fields.items() if k != "handshake"}
+
+
+class RecordSizeLimit(RecordSizeLimitCase):
+    LISTEN = {"tls": "tls = yes"}
+    BODY = TLS_REALM + "\ttls min version = TLSv1.2\n" + POLICY
+    AEAD_TAG = 16       # TLS 1.3: the record holds the inner plaintext and the tag; rslclient offers AES-GCM only
 
     def test_no_limit_without_the_extension(self):
         self.assertEqual(self.handshake(13, 0)["server_ext"], 0)
@@ -1803,3 +1806,17 @@ class RecordSizeLimit(TlsTestCase):
         """The server takes records of 2^14 bytes of content; in TLS 1.3 its limit counts the content type byte (RFC 8449 section 4)."""
         self.assertEqual(self.handshake(12, 1024)["server_limit"], 16384)
         self.assertEqual(self.handshake(13, 1024)["server_limit"], 16385)
+
+
+class RecordSizeLimitDtls(RecordSizeLimitCase):
+    """No record_size_limit on DTLS: a DTLS record is not split, so with a limit of 600 OpenSSL refuses to write
+    an 800-byte RADIUS answer. Without the extension the client takes records of the usual size (RFC 8449 section 4).
+    """
+
+    UDP = True
+    LISTEN = {"dtls": "protocol = UDP tls = yes aaa.protocol = radius.dtls"}
+    BODY = TLS_REALM + DEVICES.replace("key = ipkey", "key = ipkey\n\t\tradius.key = radsecret") + RADSEC
+
+    def test_no_limit_for_dtls(self):
+        self.assertEqual(self.handshake("d12", 0)["server_ext"], 0)
+        self.assertEqual(self.handshake("d12", 600)["server_ext"], 0)
