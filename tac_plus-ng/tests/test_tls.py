@@ -1707,3 +1707,57 @@ class PskKeyExchange(TlsTestCase):
         d = self.start_daemon(PSK + PSK_POLICY, listen=self.LISTEN)
         sock = tls.PskSocket((d.address, d.ports["psk"]), "psknas", PSK_KEY, timeout=10.0)
         self.assertTrue(self.connect(daemon=d, sock=sock, timeout=10.0).pap("alice", "alicepw").ok)
+
+
+class RecordSizeLimit(TlsTestCase):
+    """record_size_limit (RFC 8449) through the custom extension of enable_server_record_size_limit().
+
+    tactest/rslclient.c sends the extension, and max_fragment_length if
+    asked; it reports the limit of the server, the negotiated
+    max_fragment_length and the largest encrypted record it received.
+    """
+
+    LISTEN = {"tls": "tls = yes"}
+    BODY = TLS_REALM + "\ttls min version = TLSv1.2\n" + POLICY
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        try:
+            cc = shlex.split(os.environ.get("CC", "")) or ["cc"]
+            if not shutil.which(cc[0]):
+                raise unittest.SkipTest("no C compiler %s for tactest/rslclient.c" % cc[0])
+            p = subprocess.run(cc + ["-E", "-x", "c", "-"], input=b"#include <openssl/ssl.h>\n",
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if p.returncode:
+                raise unittest.SkipTest("no OpenSSL headers (openssl/ssl.h) for %s" % " ".join(cc))
+            cls.client = cls.ca.path("rslclient")
+            p = subprocess.run(cc + ["-o", cls.client, os.path.join(TACTEST, "rslclient.c"), "-lssl", "-lcrypto"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            if p.returncode:
+                raise AssertionError("%s does not compile tactest/rslclient.c:\n%s" % (" ".join(cc), p.stdout.decode()))
+        except BaseException:
+            super().tearDownClass()
+            raise
+
+    def handshake(self, version, limit, mfl=0):
+        crt, key = self.certs["certnas"]
+        out = subprocess.run([self.client, "localhost", str(self.daemon.ports["tls"]), str(version), str(limit), str(mfl), crt, key],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20).stdout.decode()
+        fields = dict(f.split("=", 1) for f in out.split("\n", 1)[0].split() if "=" in f)
+        self.assertEqual(fields.get("handshake"), "ok", out)
+        return {k: int(v) for k, v in fields.items() if k != "handshake"}
+
+    def test_no_limit_without_the_extension(self):
+        self.assertEqual(self.handshake(13, 0)["server_limit"], 0)
+
+    def test_tls12_limit(self):
+        r = self.handshake(12, 1024)
+        self.assertGreater(r["server_limit"], 0, r)
+        self.assertEqual(r["mfl"], 0, r)
+
+    def test_not_with_max_fragment_length(self):
+        """A client that gets both extensions must abort (RFC 8449 section 5), and OpenSSL always answers max_fragment_length."""
+        r = self.handshake(12, 1024, mfl=2)
+        self.assertEqual(r["mfl"], 2, r)
+        self.assertEqual(r["server_limit"], 0, r)

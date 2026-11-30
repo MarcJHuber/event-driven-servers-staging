@@ -7274,6 +7274,10 @@ static int rsl_server_add_cb(SSL *s, unsigned int ext_type __attribute__((unused
     rsl_state_t *st = get_rsl_state(s);
     if (!st || st->client_recv_limit == 0 || st->server_recv_limit < 64)
         return 0;
+    // OpenSSL always answers max_fragment_length, and a client that gets both extensions aborts (RFC 8449 section 5)
+    uint8_t mfl = SSL_SESSION_get_max_fragment_length(SSL_get_session(s));
+    if (mfl >= TLSEXT_max_fragment_length_512 && mfl <= TLSEXT_max_fragment_length_4096)
+	return 0;
 
     uint16_t *net_val = OPENSSL_malloc(sizeof(uint16_t));
     if (!net_val) {
