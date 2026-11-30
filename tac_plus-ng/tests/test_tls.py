@@ -1743,38 +1743,39 @@ class RecordSizeLimit(TlsTestCase):
 
     def handshake(self, version, limit, mfl=0):
         crt, key = self.certs["certnas"]
-        out = subprocess.run([self.client, "localhost", str(self.daemon.ports["tls"]), str(version), str(limit), str(mfl), crt, key],
+        out = subprocess.run([self.client, self.daemon.address, str(self.daemon.ports["tls"]), str(version), str(limit), str(mfl), crt, key],
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20).stdout.decode()
         fields = dict(f.split("=", 1) for f in out.split("\n", 1)[0].split() if "=" in f)
         self.assertEqual(fields.get("handshake"), "ok", out)
+        self.assertIn(fields.get("server_ext"), ("0", "1"), out)     # "bad": malformed or below 64
         return {k: int(v) for k, v in fields.items() if k != "handshake"}
 
     def test_no_limit_without_the_extension(self):
-        self.assertEqual(self.handshake(13, 0)["server_limit"], 0)
+        self.assertEqual(self.handshake(13, 0)["server_ext"], 0)
 
     def test_tls12_limit(self):
         r = self.handshake(12, 1024)
-        self.assertGreater(r["server_limit"], 0, r)
+        self.assertEqual(r["server_ext"], 1, r)
         self.assertEqual(r["mfl"], 0, r)
 
     def test_not_with_max_fragment_length(self):
         """A client that gets both extensions must abort (RFC 8449 section 5), and OpenSSL always answers max_fragment_length."""
         r = self.handshake(12, 1024, mfl=2)
         self.assertEqual(r["mfl"], 2, r)
-        self.assertEqual(r["server_limit"], 0, r)
+        self.assertEqual(r["server_ext"], 0, r)
 
     def test_tls13_limit_holds_for_the_encrypted_handshake(self):
         """The limit holds from EncryptedExtensions on (RFC 8449 section 4); the Certificate record was larger than 600 bytes."""
         r = self.handshake(13, 600)
-        self.assertGreater(r["server_limit"], 0, r)
+        self.assertEqual(r["server_ext"], 1, r)
         self.assertLessEqual(r["max_record"] - self.AEAD_TAG, 600, r)
 
     def test_limit_that_openssl_cannot_keep_is_not_acknowledged(self):
         """SSL_set_max_send_fragment() takes no value below 512; in TLS 1.3 the limit includes the content type byte."""
         for version, limit in ((13, 256), (12, 256), (13, 512)):
             with self.subTest(version=version, limit=limit):
-                self.assertEqual(self.handshake(version, limit)["server_limit"], 0)
-        self.assertGreater(self.handshake(12, 512)["server_limit"], 0)
+                self.assertEqual(self.handshake(version, limit)["server_ext"], 0)
+        self.assertEqual(self.handshake(12, 512)["server_ext"], 1)
 
     def test_limit_of_the_server(self):
         """The server takes records of 2^14 bytes of content; in TLS 1.3 its limit counts the content type byte (RFC 8449 section 4)."""

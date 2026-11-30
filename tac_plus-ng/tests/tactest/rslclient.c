@@ -1,7 +1,7 @@
 // TLS client for the record_size_limit tests (RFC 8449): it can send record_size_limit and max_fragment_length.
-// usage: rslclient host port 12|13 limit mfl-code cert key
-// limit 0 sends no record_size_limit, mfl-code 0 no max_fragment_length.
-// Output: "handshake=ok|failed server_limit=N mfl=N max_record=N", max_record of the encrypted records.
+// usage: rslclient address port 12|13 limit mfl-code cert key
+// limit 0 sends no record_size_limit, mfl-code 0 no max_fragment_length. The SNI is "localhost".
+// Output: "handshake=ok|failed server_ext=0|1|bad server_limit=N mfl=N max_record=N", max_record of the encrypted records.
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <stdio.h>
@@ -15,6 +15,7 @@
 #define RECORD_SIZE_LIMIT 28
 
 static unsigned client_limit, server_limit, max_record;
+static const char *server_ext = "0";
 
 static int add_cb(SSL *s, unsigned int type, unsigned int context, const unsigned char **out, size_t *outlen, X509 *x, size_t chainidx,
 		  int *al, void *arg)
@@ -30,8 +31,12 @@ static int add_cb(SSL *s, unsigned int type, unsigned int context, const unsigne
 static int parse_cb(SSL *s, unsigned int type, unsigned int context, const unsigned char *in, size_t inlen, X509 *x, size_t chainidx,
 		    int *al, void *arg)
 {
-    if (inlen == 2)
+    server_ext = "bad";
+    if (inlen == 2) {
 	server_limit = in[0] << 8 | in[1];
+	if (server_limit >= 64)	// RFC 8449 section 4
+	    server_ext = "1";
+    }
     return 1;
 }
 
@@ -49,14 +54,14 @@ static void msg_cb(int write_p, int version, int content_type, const void *buf, 
 int main(int argc, char **argv)
 {
     if (argc != 8) {
-	fprintf(stderr, "usage: %s host port 12|13 limit mfl-code cert key\n", argv[0]);
+	fprintf(stderr, "usage: %s address port 12|13 limit mfl-code cert key\n", argv[0]);
 	return 2;
     }
     int version = atoi(argv[3]) == 13 ? TLS1_3_VERSION : TLS1_2_VERSION;
     client_limit = atoi(argv[4]);
     int mfl = atoi(argv[5]);
 
-    struct addrinfo hints = {.ai_socktype = SOCK_STREAM }, *ai;
+    struct addrinfo hints = {.ai_socktype = SOCK_STREAM,.ai_flags = AI_NUMERICHOST }, *ai;
     if (getaddrinfo(argv[1], argv[2], &hints, &ai))
 	return 2;
     int fd = socket(ai->ai_family, SOCK_STREAM, 0);
@@ -76,10 +81,11 @@ int main(int argc, char **argv)
 
     SSL *ssl = SSL_new(ctx);
     SSL_set_fd(ssl, fd);
-    SSL_set_tlsext_host_name(ssl, argv[1]);
+    SSL_set_tlsext_host_name(ssl, "localhost");
     int ok = SSL_connect(ssl) == 1;
     int negotiated_mfl = ok ? SSL_SESSION_get_max_fragment_length(SSL_get_session(ssl)) : 0;
-    printf("handshake=%s server_limit=%u mfl=%d max_record=%u\n", ok ? "ok" : "failed", server_limit, negotiated_mfl, max_record);
+    printf("handshake=%s server_ext=%s server_limit=%u mfl=%d max_record=%u\n", ok ? "ok" : "failed", server_ext, server_limit, negotiated_mfl,
+	   max_record);
     if (!ok)
 	ERR_print_errors_fp(stdout);
     SSL_free(ssl);
