@@ -1359,7 +1359,7 @@ struct sni_list {
 tac_realm *lookup_sni(const char *name, size_t name_len, tac_realm *r, char **txt, size_t *len)
 {
     for (struct sni_list * l = r->sni_list; l; l = l->next)
-	if (name_len == l->name_len && !strcmp(name, l->name)) {
+	if (name_len == l->name_len && !memcmp(name, l->name, name_len)) {
 	    if (txt)
 		*txt = l->name;
 	    if (len)
@@ -6881,18 +6881,16 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
     if (!r)
 	goto fatal;
 
-    if (r != ctx->realm) {
-	ctx->realm = r;
-	if (!ctx->udp && SSL_version(ssl) < tls_min_version(ctx)) {	// OpenSSL selects the version before this callback
-	    ctx->hint = "TLS version";
-	    *al = SSL_AD_PROTOCOL_VERSION;
-	    return SSL_TLSEXT_ERR_ALERT_FATAL;
-	}
-	while (r && !r->tls)
-	    r = r->parent;
-	if (!r || !r->tls || !SSL_set_SSL_CTX(ssl, r->tls))
-	    goto fatal;
+    ctx->realm = r;		// client_hello_cb() can have set it already
+    if (!ctx->udp && SSL_version(ssl) < tls_min_version(ctx, r)) {	// for builds without client_hello_cb()
+	ctx->hint = "TLS version";
+	*al = SSL_AD_PROTOCOL_VERSION;
+	return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
+    while (r && !r->tls)
+	r = r->parent;
+    if (!r || !r->tls || !SSL_set_SSL_CTX(ssl, r->tls))
+	goto fatal;
 
     // The selected realm can share its listener's SSL_CTX.
     if (!set_cert_time_check(SSL_get0_param(ssl), ctx->realm)) {
@@ -6909,6 +6907,32 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
     *al = SSL_AD_UNRECOGNIZED_NAME;
     return SSL_TLSEXT_ERR_ALERT_FATAL;
 }
+
+#ifndef OPENSSL_IS_BORINGSSL
+// OpenSSL selects the version before sni_cb(), so select the SNI realm and apply its minimum here.
+static int client_hello_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
+{
+    struct context *ctx = SSL_get_app_data(ssl);
+    const unsigned char *ext;
+    size_t ext_len;
+
+    if (ctx->udp || !SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &ext, &ext_len))
+	return SSL_CLIENT_HELLO_SUCCESS;
+    // RFC 6066 section 3: one host_name entry, as OpenSSL accepts it. sni_cb() refuses the others.
+    if (ext_len < 5 || ((size_t) ext[0] << 8 | ext[1]) != ext_len - 2 || ext[2] != TLSEXT_NAMETYPE_host_name
+	|| ((size_t) ext[3] << 8 | ext[4]) != ext_len - 5)
+	return SSL_CLIENT_HELLO_SUCCESS;
+    tac_realm *r = lookup_sni((const char *) ext + 5, ext_len - 5, ctx->realm, &ctx->tls_sni.txt, &ctx->tls_sni.len);
+    if (!r)
+	return SSL_CLIENT_HELLO_SUCCESS;
+    ctx->realm = r;		// a refused version is logged in this realm
+    if (!SSL_set_min_proto_version(ssl, tls_lowest_version(ctx, r))) {
+	*al = SSL_AD_INTERNAL_ERROR;
+	return SSL_CLIENT_HELLO_ERROR;
+    }
+    return SSL_CLIENT_HELLO_SUCCESS;
+}
+#endif
 
 static int add_intermediates_from_pem(SSL_CTX *ctx, const char *pem_path) {
     BIO *bio = BIO_new_file(pem_path, "r");
@@ -7146,8 +7170,12 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
 	X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(ctx), X509_V_FLAG_PARTIAL_CHAIN);
 	SSL_CTX_set_alpn_select_cb(ctx, alpn_cb, NULL);
-	if (r->tls_sni_required == TRISTATE_YES)
+	if (r->tls_sni_required == TRISTATE_YES) {
 	    SSL_CTX_set_tlsext_servername_callback(ctx, sni_cb);
+#ifndef OPENSSL_IS_BORINGSSL
+	    SSL_CTX_set_client_hello_cb(ctx, client_hello_cb, NULL);
+#endif
+	}
     }
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
     if (ui_method)		// a PSK context skips the certificate branch

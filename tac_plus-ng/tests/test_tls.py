@@ -774,7 +774,18 @@ class TlsMinVersionBugCompatibility(TlsMinVersionCase):
         self.assertTrue(c.pap("alice", "alicepw").ok)
 
 
-class TlsMinVersionSni(TlsTestCase):
+class TlsMinVersionSniCase(TlsTestCase):
+    def radsec(self, sni, version):
+        listener, = self.LISTEN
+        ctx = self.context("certnas", minimum=version, maximum=version)
+        ctx.check_hostname = False
+        raw = socket.create_connection((self.daemon.address, self.daemon.ports[listener]), timeout=5.0)
+        self.addCleanup(raw.close)
+        sock = ctx.wrap_socket(raw, server_hostname=sni)
+        return self.radius("radsec", tcp=True, listener=listener, sock=sock).access_request("alice", "alicepw").code_name
+
+
+class TlsMinVersionSni(TlsMinVersionSniCase):
     """The realm that the SNI selects sets the lowest TLS version, not the realm of the listener."""
 
     LISTEN = {"radius-tls": "tls = yes aaa.protocol = radius.tls"}
@@ -784,16 +795,13 @@ class TlsMinVersionSni(TlsTestCase):
 	realm strict {
 		tls sni = strict.tactest
 		tls min version = TLSv1.3
+		log connection {
+			destination = "$tmp/connection.log"
+			connection format = "$${msgid}$${FS}$${realm}"
+		}
+		connection log = connection
 	}
 """ + DEVICES + RADSEC
-
-    def radsec(self, sni, maximum):
-        ctx = self.context("certnas", minimum=TLS12, maximum=maximum)
-        ctx.check_hostname = False
-        raw = socket.create_connection((self.daemon.address, self.daemon.ports["radius-tls"]), timeout=5.0)
-        self.addCleanup(raw.close)
-        sock = ctx.wrap_socket(raw, server_hostname=sni)
-        return self.radius("radsec", tcp=True, listener="radius-tls", sock=sock).access_request("alice", "alicepw").code_name
 
     def test_tls12_for_the_realm_of_the_listener(self):
         self.assertEqual(self.radsec("localhost", TLS12), "Access-Accept")
@@ -804,6 +812,39 @@ class TlsMinVersionSni(TlsTestCase):
     def test_tls12_for_the_realm_of_the_sni_is_refused(self):
         """sni_cb() changed the realm, but the minimum stayed the one of the realm of the listener."""
         self.assertProtocolVersionRefused(lambda: self.radsec("strict.tactest", TLS12))
+
+    def test_tls12_refusal_in_the_log_of_the_realm_of_the_sni(self):
+        """The connection log of the realm that the SNI selects records the refused version."""
+        self.assertProtocolVersionRefused(lambda: self.radsec("strict.tactest", TLS12))
+        self.wait_log("connection", "CONN-REJECT\tstrict\n")
+
+
+class TlsMinVersionSniLower(TlsMinVersionSniCase):
+    """A realm that the SNI selects can set a lower minimum than the realm of the listener.
+
+    OpenSSL selects the version before the servername callback, so the
+    minimum of the listener (TLS 1.3 without aaa.protocol) refused the
+    TLS 1.2 handshake before sni_cb() could change the realm.
+    """
+
+    LISTEN = {"tls": "tls = yes"}
+    BODY = TLS_REALM + """
+	tls sni required = yes
+	tls sni = localhost
+	realm lax {
+		tls sni = lax.tactest
+		tls min version = TLSv1.2
+	}
+""" + DEVICES + RADSEC
+
+    def test_tls12_for_the_realm_of_the_sni(self):
+        self.assertEqual(self.radsec("lax.tactest", TLS12), "Access-Accept")
+
+    def test_tls13_for_the_realm_of_the_sni(self):
+        self.assertEqual(self.radsec("lax.tactest", ssl.TLSVersion.TLSv1_3), "Access-Accept")
+
+    def test_tls12_for_the_realm_of_the_listener_is_refused(self):
+        self.assertProtocolVersionRefused(lambda: self.radsec("localhost", TLS12))
 
 
 class RadiusOverDtls(TlsTestCase):

@@ -829,7 +829,8 @@ struct context_logfile {
 
 void cleanup(struct context *, int);
 void reject_conn(struct context *ctx, const char *hint, const char *func, int line);
-int tls_min_version(struct context *);
+int tls_min_version(struct context *, tac_realm *);
+int tls_lowest_version(struct context *, tac_realm *);
 
 /* acct.c */
 void accounting(tac_session *, tac_pak_hdr *);

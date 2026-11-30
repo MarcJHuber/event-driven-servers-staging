@@ -2147,13 +2147,29 @@ static void accept_control_check_tls(struct context *ctx, int cur __attribute__(
 // The lowest TLS version a TLS (not DTLS) connection may negotiate. "tls min version" of the realm,
 // else by the aaa.protocol of the listener: RADIUS over TLS (RFC 6614) allows TLS 1.2, TACACS+ over
 // TLS (RFC 9887) requires TLS 1.3, and so does a listener that doesn't say.
-int tls_min_version(struct context *ctx)
+int tls_min_version(struct context *ctx, tac_realm *r)
 {
-    if (ctx->realm->tls_min_version > 0)
-	return ctx->realm->tls_min_version;
+    if (r->tls_min_version > 0)
+	return r->tls_min_version;
     if (ctx->aaa_protocol == S_radius_tls || (ctx->host->bug_compatibility & CLIENT_BUG_BAD_TLS_VERSION))
 	return TLS1_2_VERSION;
     return TLS1_3_VERSION;
+}
+
+int tls_lowest_version(struct context *ctx, tac_realm *r)
+{
+    u_int versions = ctx->tls_versions;
+    int ver = TLS1_3_VERSION & 0xff;
+    while (versions) {
+	int tmp = versions & 0xFF;
+	if (ver && tmp < ver)
+	    ver = tmp;
+	versions >>= 8;
+    }
+    ver |= 0x0300;
+    if (ver < tls_min_version(ctx, r))
+	ver = tls_min_version(ctx, r);
+    return ver;
 }
 
 static void accept_control_check_tls_final(struct context *ctx)
@@ -2187,9 +2203,9 @@ static void accept_control_check_tls_final(struct context *ctx)
 
 	if (ctx->tls) {
 	    SSL_set_app_data(ctx->tls, ctx);
-	    u_int versions = ctx->tls_versions;
 	    int ver = 0;
 	    if (ctx->udp) {
+		u_int versions = ctx->tls_versions;
 #ifdef DTLS1_3_VERSION
 		ver = DTLS1_3_VERSION & 0xff;
 #else
@@ -2202,18 +2218,8 @@ static void accept_control_check_tls_final(struct context *ctx)
 		    versions >>= 8;
 		}
 		ver |= 0xFE00;
-	    } else {
-		ver = TLS1_3_VERSION & 0xff;
-		while (versions) {
-		    int tmp = versions & 0xFF;
-		    if (ver && tmp < ver)
-			ver = tmp;
-		    versions >>= 8;
-		}
-		ver |= 0x0300;
-		if (ver < tls_min_version(ctx))
-		    ver = tls_min_version(ctx);
-	    }
+	    } else
+		ver = tls_lowest_version(ctx, ctx->realm);
 	    SSL_set_min_proto_version(ctx->tls, ver);
 	    SSL_set_fd(ctx->tls, ctx->sock);
 	    SSL_set_session_id_context(ctx->tls, (const unsigned char *) &ctx, sizeof(ctx));
