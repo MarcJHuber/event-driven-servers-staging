@@ -2066,7 +2066,7 @@ mavis user filter = __internal__username_acl__ </screen>
             </para>
             <para>Specifies the public part of a TLS server certificate chain in PEM format.</para>
             <para>If you're using a PKCS#11 provider this is where you place the cert chain url (needs to start with <literal>pkcs11:</literal></para>
-            <para>Set it in the same realm as <literal>tls cert-file</literal> or <literal>tls key-file</literal>. A realm without these uses the TLS context of its parent, so the daemon does not start when such a realm has a <literal>tls cert-chain</literal> of its own.</para>
+            <para>Set it in the same realm as <literal>tls cert-file</literal> and <literal>tls key-file</literal>. A realm without these uses the TLS context of its parent, so the daemon does not start when such a realm has a <literal>tls cert-chain</literal> of its own.</para>
           </listitem>
           <listitem>
             <para>
