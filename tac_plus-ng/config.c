@@ -7291,7 +7291,7 @@ static int rsl_server_add_cb(SSL *s, unsigned int ext_type __attribute__((unused
         return -1;
     }
 
-    *net_val = htons(st->server_recv_limit);
+    *net_val = htons(st->server_recv_limit + (SSL_version(s) == TLS1_3_VERSION));	// TLS 1.3 counts the content type byte
     *out = (const unsigned char *)net_val;
     *outlen = sizeof(uint16_t);
     return 1;

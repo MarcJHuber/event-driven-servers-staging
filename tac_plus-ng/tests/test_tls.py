@@ -1775,3 +1775,8 @@ class RecordSizeLimit(TlsTestCase):
             with self.subTest(version=version, limit=limit):
                 self.assertEqual(self.handshake(version, limit)["server_limit"], 0)
         self.assertGreater(self.handshake(12, 512)["server_limit"], 0)
+
+    def test_limit_of_the_server(self):
+        """The server takes records of 2^14 bytes of content; in TLS 1.3 its limit counts the content type byte (RFC 8449 section 4)."""
+        self.assertEqual(self.handshake(12, 1024)["server_limit"], 16384)
+        self.assertEqual(self.handshake(13, 1024)["server_limit"], 16385)
