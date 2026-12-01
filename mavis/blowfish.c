@@ -321,44 +321,33 @@ size_t blowfish_len(size_t dlen)
     return dlen & ~(size_t) 3;
 }
 
+// f on each block of 8 bytes; a last short block gets zero bytes in a copy, so f writes len bytes only
+static void blowfish_blocks(struct blowfish_ctx *ctx, char *data, size_t len, void (*f)(struct blowfish_ctx *, u_int *, u_int *, u_int, u_int))
+{
+    for (size_t i = 0; i < len; i += 8) {
+	u_int b[2] = { 0, 0 };
+	size_t k = (len - i < 8) ? len - i : 8;
+	memcpy(b, data + i, k);
+#if __BYTE_ORDER != __BIG_ENDIAN
+	b[0] = ntohl(b[0]), b[1] = ntohl(b[1]);
+#endif
+	f(ctx, &b[0], &b[1], b[0], b[1]);
+#if __BYTE_ORDER != __BIG_ENDIAN
+	b[0] = htonl(b[0]), b[1] = htonl(b[1]);
+#endif
+	memcpy(data + i, b, k);
+    }
+}
+
 size_t blowfish_enc(struct blowfish_ctx *ctx, a_char * data, size_t dlen)
 {
-    dlen = blowfish_len(dlen) >> 2;
-
-#if __BYTE_ORDER != __BIG_ENDIAN
-    for (u_int i = 0; i < dlen; i++)
-	data->n[i] = ntohl(data->n[i]);
-#endif
-
-    for (u_int i = 0; i < dlen; i += 2)
-	Blowfish_enc(ctx, &data->n[i], &data->n[i + 1], data->n[i], data->n[i + 1]);
-
-#if __BYTE_ORDER != __BIG_ENDIAN
-    for (u_int i = 0; i < dlen; i++)
-	data->n[i] = htonl(data->n[i]);
-#endif
-
-    return dlen << 2;
+    dlen = blowfish_len(dlen);
+    blowfish_blocks(ctx, data->s, dlen, Blowfish_enc);
+    return dlen;
 }
 
 size_t blowfish_dec(struct blowfish_ctx *ctx, a_char * data, size_t dlen)
 {
-    if (dlen & 0x7)
-	dlen += 8;
-    dlen >>= 2;
-
-#if __BYTE_ORDER != __BIG_ENDIAN
-    for (u_int i = 0; i < dlen; i++)
-	data->n[i] = ntohl(data->n[i]);
-#endif
-
-    for (u_int i = 0; i < dlen; i += 2)
-	Blowfish_dec(ctx, &data->n[i], &data->n[i + 1], data->n[i], data->n[i + 1]);
-
-#if __BYTE_ORDER != __BIG_ENDIAN
-    for (u_int i = 0; i < dlen; i++)
-	data->n[i] = htonl(data->n[i]);
-#endif
-
+    blowfish_blocks(ctx, data->s, dlen, Blowfish_dec);
     return dlen;
 }
