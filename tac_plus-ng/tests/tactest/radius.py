@@ -124,7 +124,9 @@ class Packet:
         if isinstance(message_authenticator, bytes):
             data = data[:-16] + message_authenticator
         elif message_authenticator:
-            mac = hmac.new(_b(secret), data, hashlib.md5).digest()
+            # an Accounting-Request signs a zero Request Authenticator, which is computed after the Message-Authenticator
+            signed = data[:4] + bytes(16) + data[20:] if self.code == ACCOUNTING_REQUEST else data
+            mac = hmac.new(_b(secret), signed, hashlib.md5).digest()
             data = data[:-16] + mac
         if length is not None:
             data = data[:2] + struct.pack("!H", length) + data[4:]
@@ -252,8 +254,12 @@ class Client:
         req.attributes += [(t, _b(v)) for t, v in attributes]
         return self.exchange(req, message_authenticator)
 
-    def accounting_request(self, attributes):
-        """Accounting-Request; RFC 2866 3: the Request Authenticator is MD5(packet with 16 zero bytes + secret)."""
+    def accounting_request(self, attributes, message_authenticator=False):
+        """Accounting-Request; RFC 2866 3: the Request Authenticator is MD5(packet with 16 zero bytes + secret).
+
+        message_authenticator may also be 16 bytes to send instead of the right value.
+        """
         req = Packet(ACCOUNTING_REQUEST, authenticator=bytes(16), attributes=attributes)
-        req.authenticator = hashlib.md5(req.encode() + self.secret).digest()
-        return self.exchange(req)
+        req.authenticator = hashlib.md5(req.encode(self.secret, message_authenticator=message_authenticator)
+                                        + self.secret).digest()
+        return self.exchange(req, message_authenticator)
