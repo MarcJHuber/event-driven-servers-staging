@@ -239,7 +239,7 @@ static void rad_attr_val_dump_helper(struct rad_dict *dict, u_int id, u_char *va
 	}
 	switch (attr->type) {
 	case S_string_keyword:
-	    if (*buf_len > val_len - 1) {
+	    if (*buf_len - 1 > val_len) {
 		if (attr->dict->id == -1 && attr->id == RADIUS_A_USER_PASSWORD) {
 		    *(*buf)++ = '*';
 		    *(*buf)++ = '*';
