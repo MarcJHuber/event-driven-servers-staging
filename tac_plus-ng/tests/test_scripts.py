@@ -185,6 +185,8 @@ class Rewrite(DaemonTestCase):
     DEVICE = "127.0.8.1"
     CONFIG = r"""
 	group guests { }
+	group sharers { }
+	rewrite sharing { rewrite /^shared$$/ alice }
 	rewrite names {
 		rewrite /^admin$$/ alice
 		rewrite /^root$$/ alice
@@ -207,6 +209,11 @@ class Rewrite(DaemonTestCase):
 		key = tactest
 		script { if (user == boss) { rewrite user = names deny } }
 	}
+	device grouprewrite {
+		address = 127.0.10.0/24
+		key = tactest
+		script { if (member == sharers) { rewrite user = sharing } }
+	}
 	user bob {
 		password login = clear bobpw
 		password pap = login
@@ -220,6 +227,7 @@ class Rewrite(DaemonTestCase):
 		password login = clear sharedpw
 		password pap = login
 		rewritten-only
+		member = sharers
 	}
 	profile shell { script { if (service == shell) permit } }
 	ruleset {
@@ -273,6 +281,11 @@ class Rewrite(DaemonTestCase):
     def test_authorization_of_a_rewritten_only_user(self):
         self.assertEqual(self.author("Shared"), "PASS_ADD")
         self.assertEqual(self.author("shared"), "FAIL")
+
+    def test_rewritten_only_user_rewritten_after_the_lookup(self):
+        """The rewrite needs the user, so it comes after the lookup: shared stays denied, as in authentication."""
+        self.assertEqual(self.pap("shared", "sharedpw", source="127.0.10.1"), "FAIL")
+        self.assertEqual(self.author("shared", source="127.0.10.1"), "FAIL")
 
     def test_group_deny_of_the_device_script(self):
         """The device script denies a group: it needs the user, in authentication and in authorization."""

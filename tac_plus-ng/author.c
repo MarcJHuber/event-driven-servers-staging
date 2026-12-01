@@ -297,6 +297,7 @@ static void do_author(tac_session *session)
 	return;
 
     if (!session->user && session->username.len) {
+	session->rewritten_before_lookup = session->username_rewritten;
 	if ((session->user = lookup_user(session))) {
 	    session->debug |= session->user->debug;
 	    if (session->profile)
@@ -339,7 +340,7 @@ static void do_author(tac_session *session)
 	return;
     }
 
-    if (session->user && session->user->rewritten_only && !session->username_rewritten) {
+    if (session->user && session->user->rewritten_only && !session->rewritten_before_lookup) {
 	report(DEBAUTHZ, "user '%s' is rewritten-only, denied", session->username.txt);
 	send_author_reply(session, TAC_PLUS_AUTHOR_STATUS_FAIL, session->message.txt, NULL, 0, NULL);
 	return;
