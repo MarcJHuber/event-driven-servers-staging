@@ -2217,7 +2217,7 @@ tls psk key = 0123456789abcdef0123456789abcdef # hex</screen>
     </section>
     <section>
       <title>Miscellaneous</title>
-      <para>In realm context:</para>
+      <para>In realm or host context:</para>
       <itemizedlist>
         <listitem>
           <para><literal>haproxy auto-detect =</literal> ( <literal>yes</literal> | <literal>no</literal> )</para>
