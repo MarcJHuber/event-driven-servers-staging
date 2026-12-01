@@ -457,6 +457,21 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
     DebugOut(DEBUG_NET);
 }
 
+// 0 and the type if descriptor 0 is a socket, -1 if it is no socket or closed; exits on any other error
+static int fd0_socktype(int *socktype)
+{
+    socklen_t socktypelen = (socklen_t) sizeof(*socktype);
+
+    if (!getsockopt(0, SOL_SOCKET, SO_TYPE, socktype, &socktypelen))
+	return 0;
+    int e = errno;
+    if (e == ENOTSOCK || e == EBADF)
+	return -1;
+    fprintf(stderr, "FATAL: getsockopt() on file descriptor 0 failed: %s\n", strerror(e));
+    logmsg("FATAL: getsockopt() on file descriptor 0 failed: %s", strerror(e));
+    exit(EX_OSERR);
+}
+
 int spawnd_main(int argc, char **argv, char **envp, char *id)
 {
     mavis_check_version(MAVIS_API_VERSION, MAVIS_TOKEN_VERSION);
@@ -467,7 +482,6 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
     int c, devnull, i;
     struct spawnd_context *ctx = NULL;
     int socktype = 0;
-    socklen_t socktypelen = sizeof(socktype);
 
     init_common_data();
     common_data.argv = dup_array(argv);
@@ -522,7 +536,7 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
     get_inherited();
 
     // a listener kept across SIGHUP may sit on descriptor 0 -- that's no inetd
-    if (!inherited_cur && !getsockopt(0, SOL_SOCKET, SO_TYPE, &socktype, &socktypelen))
+    if (!inherited_cur && !fd0_socktype(&socktype))
 	switch (socktype) {
 	case SOCK_DGRAM:
 	    logmsg("FATAL: Recursive execution prohibited.");
@@ -738,7 +752,6 @@ void scm_main(int argc, char **argv, char **envp)
     extern char *optarg;
     extern int optind;
     int socktype = 0, c;
-    socklen_t socktypelen = (socklen_t) sizeof(socktype);
 
     init_common_data();
     common_data.progname = strdup(basename(argv[0]));
@@ -774,8 +787,7 @@ void scm_main(int argc, char **argv, char **envp)
 	;
     logopen();
 
-    if (getsockopt(0, SOL_SOCKET, SO_TYPE, &socktype, &socktypelen)
-	|| socktype != SOCK_DGRAM) {
+    if (fd0_socktype(&socktype) || socktype != SOCK_DGRAM) {
 	spawnd_main(argc, argv, envp, "spawnd");
 	if (common_data.singleprocess)
 	    return;
