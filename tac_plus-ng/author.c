@@ -276,6 +276,16 @@ enum token author_eval_profile(tac_session *session, tac_profile *p, int parent_
 
 extern struct log_item *li_denied_by_acl;	// authen.c
 
+static int author_denied_by_host(tac_session *session)
+{
+    if (author_eval_host(session, session->ctx->host, session->ctx->realm->script_host_parent_first) != S_deny)
+	return 0;
+    report(DEBAUTHZ, "user %s realm %s denied by ACL", session->username.txt, session->ctx->realm->name.txt);
+    send_author_reply(session, TAC_PLUS_AUTHOR_STATUS_FAIL, session->message.txt,
+		      eval_log_format(session, session->ctx, NULL, li_denied_by_acl, io_now.tv_sec, NULL), 0, NULL);
+    return -1;
+}
+
 static void do_author(tac_session *session)
 {
     int replaced = 0, added = 0, out_cnt = 0;
@@ -283,21 +293,20 @@ static void do_author(tac_session *session)
     enum token res = S_unknown;
     struct author_data *data = session->author_data;
 
-    res = author_eval_host(session, session->ctx->host, session->ctx->realm->script_host_parent_first);
-    if (res == S_deny) {
-	report(DEBAUTHZ, "user %s realm %s denied by ACL", session->username.txt, session->ctx->realm->name.txt);
-	send_author_reply(session, TAC_PLUS_AUTHOR_STATUS_FAIL, session->message.txt,
-			  eval_log_format(session, session->ctx, NULL, li_denied_by_acl, io_now.tv_sec, NULL), 0, NULL);
+    if (author_denied_by_host(session))
 	return;
-    }
 
     if (!session->user && session->username.len) {
+	session->rewritten_before_lookup = session->username_rewritten;
 	if ((session->user = lookup_user(session))) {
 	    session->debug |= session->user->debug;
 	    if (session->profile)
 		session->debug |= session->profile->debug;
 	}
 	if (query_mavis_info(session, do_author, PW_LOGIN))
+	    return;
+	// again with the user, as check_access() does for authentication
+	if (session->user && author_denied_by_host(session))
 	    return;
     }
 
@@ -328,6 +337,12 @@ static void do_author(tac_session *session)
 
     if (session->user && session->user->passwd[PW_LOGIN] && session->user->passwd[PW_LOGIN]->type == S_error) {
 	send_author_reply(session, TAC_PLUS_AUTHOR_STATUS_ERROR, NULL, NULL, 0, NULL);
+	return;
+    }
+
+    if (session->user && session->user->rewritten_only && !session->rewritten_before_lookup) {
+	report(DEBAUTHZ, "user '%s' is rewritten-only, denied", session->username.txt);
+	send_author_reply(session, TAC_PLUS_AUTHOR_STATUS_FAIL, session->message.txt, NULL, 0, NULL);
 	return;
     }
 
