@@ -866,7 +866,6 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
 
     opkt->length = htons(t - (u_char *) opkt);
     if (!radius11) {
-#if 0
 	if (t + 18 - (u_char *) opkt >= RAD_PAK_MAX)
 	    return -1;
 	*t++ = RADIUS_A_MESSAGE_AUTHENTICATOR;
@@ -877,7 +876,7 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
 	u_int ma_len = 16;
 	opkt->length = htons(t - (u_char *) opkt);
 	HMAC(EVP_md5(), aaa->conn->key, strlen(aaa->conn->key), (u_char *) opkt, t - (u_char *) opkt, ma, &ma_len);
-#endif
+	// RFC 2866 3: the Request Authenticator is computed last, over 16 zero octets
 	struct iovec iov[2] = {
 		{.iov_base = opkt,.iov_len = t - (u_char *) opkt },
 		{.iov_base = aaa->conn->key,.iov_len = strlen(aaa->conn->key) }

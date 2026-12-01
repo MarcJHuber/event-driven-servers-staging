@@ -1081,15 +1081,22 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak)
     }
 // Packet looks sane, check message authentiator, if present
     if ((ctx->radius_1_1 == BISTATE_NO) && message_authenticator) {
+	// The Request Authenticator of an Accounting-Request is computed after the Message-Authenticator, over 16 zero octets.
+	int zero_authenticator = (pak->code == RADIUS_CODE_ACCOUNTING_REQUEST);
+	u_char authenticator_original[16];
+	memcpy(authenticator_original, pak->authenticator, 16);
 	for (; ctx->key; ctx->key = ctx->key->next) {
 	    u_char ma_original[16];
 	    u_char ma_calculated[16];
 	    memcpy(ma_original, message_authenticator, 16);
 	    memset(message_authenticator, 0, 16);
+	    if (zero_authenticator)
+		memset(pak->authenticator, 0, 16);
 	    u_int ma_calculated_len = sizeof(ma_calculated);
 	    HMAC(EVP_md5(), ctx->key->key, ctx->key->len, (const unsigned char *) &ctx->in->pak.uchar, ntohs(ctx->in->pak.rad.length),
 		 ma_calculated, &ma_calculated_len);
 	    memcpy(message_authenticator, ma_original, 16);
+	    memcpy(pak->authenticator, authenticator_original, 16);
 	    if (!memcmp(ma_original, ma_calculated, 16)) {
 		if (ctx->key->warn && (ctx->key->warn <= io_now.tv_sec))
 		    report(NULL, LOG_INFO_KEY, ~0, "%s uses deprecated radius key (line %d)", ctx->device_addr_ascii.txt, ctx->key->line);

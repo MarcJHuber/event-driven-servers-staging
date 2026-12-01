@@ -229,6 +229,9 @@ class ProfilePasswordCondition(DaemonTestCase):
         self.assertEqual(r.code_name, "Access-Reject", r)
 
 
+ACCT_START = [(radius.USER_NAME, b"alice"), (radius.ACCT_STATUS_TYPE, struct.pack("!I", 1))]
+
+
 @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
 class MessageAuthenticator(DaemonTestCase):
     """Message-Authenticator (RFC 3579 3.2): checked in requests, always set in replies."""
@@ -274,6 +277,19 @@ class MessageAuthenticator(DaemonTestCase):
         r = self.radius(SECRET, tcp=True).access_request("alice", "alicepw", message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Accept", r)
         self.assertIs(r.message_authenticator, True)
+
+    def test_accounting_request_with_a_message_authenticator(self):
+        """The Message-Authenticator of an Accounting-Request signs a zero Request Authenticator, as FreeRADIUS sends it."""
+        for tcp in (False, True):
+            with self.subTest(tcp=tcp):
+                r = self.radius(SECRET, tcp=tcp).accounting_request(ACCT_START, message_authenticator=True)
+                self.assertEqual(r.code_name, "Accounting-Response", r)
+                self.assertIs(r.message_authenticator, True)
+
+    def test_accounting_request_with_a_wrong_message_authenticator_gets_no_answer(self):
+        """The Request Authenticator is right, the Message-Authenticator is not."""
+        with self.assertRaises(TimeoutError):
+            self.radius(SECRET, timeout=2.0).accounting_request(ACCT_START, message_authenticator=bytes(range(16)))
 
 
 @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
