@@ -387,7 +387,7 @@ static int verify_cisco_asa_md5(const char *username, const char *password, cons
     return strcmp(hash64, hash_in);
 }
 
-static inline void cleanse_string(char *s)
+void cleanse_string(char *s)
 {
 #ifdef WITH_SSL
     OPENSSL_cleanse(s, strlen(s));
@@ -397,24 +397,27 @@ static inline void cleanse_string(char *s)
 #endif
 }
 
-/* A failed password is kept as a salted hash, for "retry with identical password". */
-static void password_bad_digest(const u_char *salt, size_t salt_len, const char *password, u_char *digest)
+/* A failed password is kept as a salted hash, for "retry with identical password". 0: digest is set. */
+static int password_bad_digest(tac_session *session __attribute__((unused)), const u_char *salt, size_t salt_len, const char *password, u_char *digest)
 {
 #ifdef WITH_SSL
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     unsigned int len = 0;
-    EVP_DigestInit_ex(ctx, EVP_sha256(), NULL);
-    EVP_DigestUpdate(ctx, salt, salt_len);
-    EVP_DigestUpdate(ctx, password, strlen(password));
-    EVP_DigestFinal_ex(ctx, digest, &len);
+    int ok = ctx && EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) && EVP_DigestUpdate(ctx, salt, salt_len)
+	&& EVP_DigestUpdate(ctx, password, strlen(password)) && EVP_DigestFinal_ex(ctx, digest, &len);
     EVP_MD_CTX_free(ctx);
+    if (!ok) {
+	report(session, LOG_ERR, ~0, "SHA-256 failed: no hash of the failed password, no check for a retry with identical password");
+	return -1;
+    }
+    return 0;
 #else
     struct iovec iov[2] = {
 	{.iov_base = (void *) salt,.iov_len = salt_len },
 	{.iov_base = (void *) password,.iov_len = strlen(password) },
     };
     memset(digest, 0, 32);
-    md5v(digest, 16, iov, 2);
+    return md5v(digest, 16, iov, 2);
 #endif
 }
 
@@ -423,8 +426,8 @@ static int password_is_bad(tac_session *session, const char *password)
     u_char digest[sizeof(session->password_bad_hash)];
     if (!session->password_bad)
 	return 0;
-    password_bad_digest(session->password_bad_salt, sizeof(session->password_bad_salt), password, digest);
-    return !memcmp(digest, session->password_bad_hash, sizeof(digest));
+    return !password_bad_digest(session, session->password_bad_salt, sizeof(session->password_bad_salt), password, digest)
+	&& !memcmp(digest, session->password_bad_hash, sizeof(digest));
 }
 
 static enum token compare_pwdat(struct pwdat *a, char *username, char *b, enum hint_enum *hint)
@@ -921,8 +924,8 @@ static enum token check_access(tac_session *session, struct pwdat *pwdat, char *
 	    if (passwd) {
 		for (size_t i = 0; i < sizeof(session->password_bad_salt); i++)
 		    session->password_bad_salt[i] = (u_char) arc4random_uniform(256);
-		password_bad_digest(session->password_bad_salt, sizeof(session->password_bad_salt), passwd, session->password_bad_hash);
-		session->password_bad = BISTATE_YES;
+		if (!password_bad_digest(session, session->password_bad_salt, sizeof(session->password_bad_salt), passwd, session->password_bad_hash))
+		    session->password_bad = BISTATE_YES;
 	    }
 	}
     }
@@ -935,8 +938,8 @@ static enum token check_access(tac_session *session, struct pwdat *pwdat, char *
     if (resp && !*resp)
 	*resp = session->user_msg.txt;
 
-    // erase only after the ruleset, as its "password" conditions read the password
-    if (compared && passwd)
+    // a permitted password stays for the profile and the MFA request; cleanup_session() erases it
+    if (compared && passwd && res != S_permit)
 	cleanse_string(passwd);
 
     return res;
@@ -1418,6 +1421,8 @@ static void do_ascii_login(tac_session *session)
 	res = S_deny;
 	hint = hint_failed_password_retry;
 	session->password_bad_again = 1;
+	cleanse_string(session->password);
+	session->password = NULL;
     } else {
 	res = check_access(session, pwdat, session->password, &hint, &resp);
 	session->password_bad_again = 0;
@@ -2585,9 +2590,6 @@ static void do_radius_login(tac_session *session)
 	if (session->user) {
 	    res = check_access(session, pwdat, session->password, &hint, &resp);
 	    user_expiry_check(&res, session->user, &hint);
-	} else if (session->password) {
-	    cleanse_string(session->password);
-	    session->password = NULL;
 	}
     } else if (rd->type == S_chap) {
 	if (query_mavis_info_chap(session, do_radius_login))

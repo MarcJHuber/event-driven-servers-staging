@@ -829,7 +829,8 @@ struct context_logfile {
 
 void cleanup(struct context *, int);
 void reject_conn(struct context *ctx, const char *hint, const char *func, int line);
-int tls_min_version(struct context *);
+int tls_min_version(struct context *, tac_realm *);
+int tls_lowest_version(struct context *, tac_realm *);
 
 /* acct.c */
 void accounting(tac_session *, tac_pak_hdr *);
@@ -926,6 +927,7 @@ void rad_udp_inject(struct context *);
 ssize_t recv_inject(struct context *ctx, void *buf, size_t len, int flags, enum io_status *status);
 
 void cleanup_session(tac_session *, int);
+void cleanse_string(char *);
 struct log_item *parse_log_format(struct sym *, mem_t *);
 
 void mavis_lookup(tac_session *, void (*)(tac_session *), const char *const, enum pw_ix);
@@ -976,6 +978,9 @@ enum token validate_ssh_hash(tac_session *, char *, char **);
 enum token validate_ssh_key_id(tac_session *);
 
 tac_realm *lookup_sni(const char *, size_t, tac_realm *, char **, size_t *);
+#ifdef WITH_SSL
+int set_cert_time_check(X509_VERIFY_PARAM *, const tac_realm *);
+#endif
 
 void eval_args(tac_session *, u_char *, u_char *, size_t);
 

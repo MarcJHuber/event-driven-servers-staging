@@ -347,6 +347,10 @@ void complete_realm(tac_realm *r)
     r->complete = 1;
 #ifdef WITH_SSL
     int has_key = r->tls_cert || r->tls_key;
+    if (!has_key && r->tls_cert_chain) {	// without a key the realm takes the SSL_CTX of its parent
+	report(NULL, LOG_ERR, ~0, "realm %s: \"tls cert-chain\" needs \"tls cert-file\" in the same realm", r->name.txt);
+	tac_exit(EX_CONFIG);
+    }
     if (has_key) {
 	if (!r->tls)
 	    r->tls = ssl_init(r, 0, 0);
@@ -1359,7 +1363,7 @@ struct sni_list {
 tac_realm *lookup_sni(const char *name, size_t name_len, tac_realm *r, char **txt, size_t *len)
 {
     for (struct sni_list * l = r->sni_list; l; l = l->next)
-	if (name_len == l->name_len && !strcmp(name, l->name)) {
+	if (name_len == l->name_len && !memcmp(name, l->name, name_len)) {
 	    if (txt)
 		*txt = l->name;
 	    if (len)
@@ -2152,6 +2156,8 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	case S_device:
 #if defined(WITH_SSL)
 	case S_tls_peer_cert_validation:
+	case S_tls_peer_cert_san_validation:
+	case S_tls_peer_cert_cn_validation:
 #if OPENSSL_VERSION_NUMBER >= 0x30200000
 	case S_tls_client_cert_type:
 	case S_tls_server_cert_type:
@@ -6786,15 +6792,25 @@ static STACK_OF(X509) *load_chain_from_token(const char *uri, UI_METHOD *ui_meth
 static EVP_PKEY *load_key_from_token(const char *pkcs11_uri, UI_METHOD *ui_method, struct realm *r) {
     OSSL_STORE_CTX *store_ctx = OSSL_STORE_open(pkcs11_uri, ui_method, r, NULL, NULL);
     if (!store_ctx) {
-	report(NULL, LOG_ERR, ~0, "%s %d: OSSL_STORE_open(): uri=%s: %s", __func__, __LINE__, pkcs11_uri, ERR_error_string(ERR_get_error(), NULL));
+	// no URI: it can hold a "pin-value" (RFC 7512)
+	report(NULL, LOG_ERR, ~0, "%s %d: realm %s: OSSL_STORE_open() of the key URI: %s", __func__, __LINE__, r->name.txt,
+	       ERR_error_string(ERR_get_error(), NULL));
 	tac_exit(EX_CONFIG);
     }
 
     EVP_PKEY *pkey = NULL;
+    int logged = 0;
     while (!OSSL_STORE_eof(store_ctx)) {
+	ERR_clear_error();
 	OSSL_STORE_INFO *info = OSSL_STORE_load(store_ctx);
-	if (!info)
+	if (!info) {
+	    // e.g. a wrong PIN, or an object that does not decode; the next one can be the key
+	    if (OSSL_STORE_error(store_ctx) && !logged) {
+		report(NULL, LOG_ERR, ~0, "%s %d: OSSL_STORE_load(): %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+		logged = 1;
+	    }
 	    continue;
+	}
 
 	if (OSSL_STORE_INFO_get_type(info) == OSSL_STORE_INFO_PKEY) {
 	    pkey = OSSL_STORE_INFO_get1_PKEY(info);
@@ -6863,7 +6879,7 @@ static void ssl_apply_options(SSL_CTX *ctx, struct realm *r, int use_tls_psk)
 	}
 }
 
-static int set_cert_time_check(X509_VERIFY_PARAM *param, const tac_realm *realm)
+int set_cert_time_check(X509_VERIFY_PARAM *param, const tac_realm *realm)
 {
     if (realm->tls_accept_expired == TRISTATE_YES)
 	return X509_VERIFY_PARAM_set_flags(param, X509_V_FLAG_NO_CHECK_TIME);
@@ -6879,18 +6895,16 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
     if (!r)
 	goto fatal;
 
-    if (r != ctx->realm) {
-	ctx->realm = r;
-	if (!ctx->udp && SSL_version(ssl) < tls_min_version(ctx)) {	// OpenSSL selects the version before this callback
-	    ctx->hint = "TLS version";
-	    *al = SSL_AD_PROTOCOL_VERSION;
-	    return SSL_TLSEXT_ERR_ALERT_FATAL;
-	}
-	while (r && !r->tls)
-	    r = r->parent;
-	if (!r || !r->tls || !SSL_set_SSL_CTX(ssl, r->tls))
-	    goto fatal;
+    ctx->realm = r;		// client_hello_cb() can have set it already
+    if (!ctx->udp && SSL_version(ssl) < tls_min_version(ctx, r)) {	// for builds without client_hello_cb()
+	ctx->hint = "TLS version";
+	*al = SSL_AD_PROTOCOL_VERSION;
+	return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
+    while (r && !r->tls)
+	r = r->parent;
+    if (!r || !r->tls || !SSL_set_SSL_CTX(ssl, r->tls))
+	goto fatal;
 
     // The selected realm can share its listener's SSL_CTX.
     if (!set_cert_time_check(SSL_get0_param(ssl), ctx->realm)) {
@@ -6907,6 +6921,32 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
     *al = SSL_AD_UNRECOGNIZED_NAME;
     return SSL_TLSEXT_ERR_ALERT_FATAL;
 }
+
+#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
+// OpenSSL selects the version before sni_cb(), so select the SNI realm and apply its minimum here.
+static int client_hello_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
+{
+    struct context *ctx = SSL_get_app_data(ssl);
+    const unsigned char *ext;
+    size_t ext_len;
+
+    if (ctx->udp || !SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &ext, &ext_len))
+	return SSL_CLIENT_HELLO_SUCCESS;
+    // RFC 6066 section 3: one host_name entry, as OpenSSL accepts it. sni_cb() refuses the others.
+    if (ext_len < 5 || ((size_t) ext[0] << 8 | ext[1]) != ext_len - 2 || ext[2] != TLSEXT_NAMETYPE_host_name
+	|| ((size_t) ext[3] << 8 | ext[4]) != ext_len - 5)
+	return SSL_CLIENT_HELLO_SUCCESS;
+    tac_realm *r = lookup_sni((const char *) ext + 5, ext_len - 5, ctx->realm, &ctx->tls_sni.txt, &ctx->tls_sni.len);
+    if (!r)
+	return SSL_CLIENT_HELLO_SUCCESS;
+    ctx->realm = r;		// a refused version is logged in this realm
+    if (!SSL_set_min_proto_version(ssl, tls_lowest_version(ctx, r))) {
+	*al = SSL_AD_INTERNAL_ERROR;
+	return SSL_CLIENT_HELLO_ERROR;
+    }
+    return SSL_CLIENT_HELLO_SUCCESS;
+}
+#endif
 
 static int add_intermediates_from_pem(SSL_CTX *ctx, const char *pem_path) {
     BIO *bio = BIO_new_file(pem_path, "r");
@@ -6926,10 +6966,15 @@ static int add_intermediates_from_pem(SSL_CTX *ctx, const char *pem_path) {
 	count++;
     }
     BIO_free(bio);
-    return (count > 0) ? 0 : -1;
+    unsigned long e = ERR_peek_last_error();
+    if (count > 0 && ERR_GET_LIB(e) == ERR_LIB_PEM && ERR_GET_REASON(e) == PEM_R_NO_START_LINE) {	// the end of the file
+	ERR_clear_error();
+	return 0;
+    }
+    return -1;
 }
 
-#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10101000L
+#if !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL) && OPENSSL_VERSION_NUMBER >= 0x10101000L
 static int enable_server_record_size_limit(SSL_CTX *);
 #endif
 
@@ -6940,14 +6985,12 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_new: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	return ctx;
     }
+    SSL_CTX_set_security_level(ctx, 2); // disables SHA-1; before the cipher list, which can set "@SECLEVEL"
     if (r->tls_ciphers && !SSL_CTX_set_cipher_list(ctx, r->tls_ciphers)) {
 	report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_set_cipher_list: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+	tac_exit(EX_CONFIG);
     }
     ssl_apply_options(ctx, r, use_tls_psk);
-
-    SSL_CTX_set_security_level(ctx, 2); // disables SHA-1
-
-    int have_tls_pass = (r->tls_pass != NULL);
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
 #define PKCS11_PREFIX "pkcs11:"
@@ -6956,7 +6999,7 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
     int have_pkcs11_cert_chain = r->tls_cert_chain && !strncmp(r->tls_cert_chain, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
     int have_pkcs11_key = r->tls_key && !strncmp(r->tls_key, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
     int have_pkcs11_ca = r->tls_cafile && !strncmp(r->tls_cafile, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
-    int have_pkcs11 = have_pkcs11_cert || have_pkcs11_key || have_pkcs11_ca;
+    int have_pkcs11 = have_pkcs11_cert || have_pkcs11_cert_chain || have_pkcs11_key || have_pkcs11_ca;
     if (have_pkcs11 && !ossl_pkcs11) {
         ossl_pkcs11 = OSSL_PROVIDER_load(NULL, "pkcs11");
         if (!ossl_pkcs11) {
@@ -6970,12 +7013,11 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
     }
     UI_METHOD *ui_method = NULL;
     if (have_pkcs11) {
-	have_tls_pass = 0;
 	ui_method = UI_create_method("pkcs#11"); // name has no relevance
 	UI_method_set_reader(ui_method, ui_read_pin);
     }
 #endif
-    if (have_tls_pass) {
+    if (r->tls_pass) {	// for PEM files, also next to a "pkcs11:" URI
 	SSL_CTX_set_default_passwd_cb(ctx, ssl_pem_phrase_cb);
 	SSL_CTX_set_default_passwd_cb_userdata(ctx, r->tls_pass);
     }
@@ -7057,10 +7099,11 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		report(NULL, LOG_ERR, ~0, "%s %d: Certificate not retrieved from store", __func__, __LINE__);
 		tac_exit(EX_CONFIG);
 	    }
+	    EVP_PKEY *key = SSL_CTX_get0_privatekey(ctx);	// from a key URI or a key file
 	    X509 *leaf = NULL;
 	    for (int i = 0; i < num_certs; i++) {
 		X509 *candidate = sk_X509_value(certs, i);
-		if (X509_check_private_key(candidate, pkey) == 1) {
+		if (X509_check_private_key(candidate, key) == 1) {
 		    leaf = candidate;
 		    break;
 		}
@@ -7069,7 +7112,11 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		report(NULL, LOG_ERR, ~0, "%s %d: Certificate leaf not retrieved from store", __func__, __LINE__);
 		tac_exit(EX_CONFIG);
 	    }
-	    SSL_CTX_use_certificate(ctx, leaf);
+	    ERR_clear_error();	// older errors, e.g. from the key checks of the other certificates
+	    if (SSL_CTX_use_certificate(ctx, leaf) != 1) {
+		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_certificate: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+		tac_exit(EX_CONFIG);
+	    }
 
 	    for (int i = 0; i < sk_X509_num(certs); i++) {
 		X509 *candidate = sk_X509_value(certs, i);
@@ -7081,64 +7128,73 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		    // don't call tac_exit() here
 		}
 	    }
+	    sk_X509_pop_free(certs, X509_free);
+	} else
+#endif
+	if (r->tls_cert && !SSL_CTX_use_certificate_chain_file(ctx, r->tls_cert)) {
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_certificate_chain_file: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+	    tac_exit(EX_CONFIG);
+	}
 
-	    if (have_pkcs11_cert_chain) {
-		STACK_OF(X509) *certs = load_chain_from_token(r->tls_cert_chain, ui_method, r);
-		int num_certs = 0;
-		if (certs)
-		    num_certs = sk_X509_num(certs);
-		if (!num_certs) {
-		    report(NULL, LOG_ERR, ~0, "%s %d: CA Certificate not retrieved from store", __func__, __LINE__);
-		    tac_exit(EX_CONFIG);
-		}
-		for (int i = 0; i < num_certs; i++) {
-		    X509 *ca = sk_X509_value(certs, i);
-		    if (ca) {
-			if (SSL_CTX_add1_chain_cert(ctx, ca) != 1) {
-			    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-			    // don't call tac_exit() here
-			}
+	// Cert chain
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+	if (have_pkcs11_cert_chain) {
+	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cert_chain, ui_method, r);
+	    int num_certs = 0;
+	    if (certs)
+		num_certs = sk_X509_num(certs);
+	    if (!num_certs) {
+		report(NULL, LOG_ERR, ~0, "%s %d: Certificate chain not retrieved from store", __func__, __LINE__);
+		tac_exit(EX_CONFIG);
+	    }
+	    for (int i = 0; i < num_certs; i++) {
+		X509 *ca = sk_X509_value(certs, i);
+		if (ca) {
+		    if (SSL_CTX_add1_chain_cert(ctx, ca) != 1) {
+			report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+			// don't call tac_exit() here
 		    }
 		}
-		sk_X509_pop_free(certs, X509_free);
-	    }
-
-	    if (!SSL_CTX_build_cert_chain(ctx, SSL_BUILD_CHAIN_FLAG_UNTRUSTED | SSL_BUILD_CHAIN_FLAG_IGNORE_ERROR)) {
-		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_build_cert_chain: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-		tac_exit(EX_CONFIG);
 	    }
 	    sk_X509_pop_free(certs, X509_free);
 	} else
 #endif
-	{
-	    if (r->tls_cert && !SSL_CTX_use_certificate_chain_file(ctx, r->tls_cert)) {
-		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_certificate_chain_file: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-		tac_exit(EX_CONFIG);
-	    }
-
-	    if (r->tls_cert_chain && add_intermediates_from_pem(ctx, r->tls_cert_chain)) {
-		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-		tac_exit(EX_CONFIG);
-	    }
-
-	    if (!SSL_CTX_check_private_key(ctx)) {
-		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_check_private_key: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-		tac_exit(EX_CONFIG);
-	    }
+	if (r->tls_cert_chain && add_intermediates_from_pem(ctx, r->tls_cert_chain)) {
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+	    tac_exit(EX_CONFIG);
 	}
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
-	if (ui_method)
-	    UI_destroy_method(ui_method);
+	if ((have_pkcs11_cert || have_pkcs11_cert_chain)
+	    && !SSL_CTX_build_cert_chain(ctx, SSL_BUILD_CHAIN_FLAG_UNTRUSTED | SSL_BUILD_CHAIN_FLAG_IGNORE_ERROR)) {
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_build_cert_chain: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+	    tac_exit(EX_CONFIG);
+	}
+#endif
+
+	if (!SSL_CTX_check_private_key(ctx)) {
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_check_private_key: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+	    tac_exit(EX_CONFIG);
+	}
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
 	if (pkey)
 	    EVP_PKEY_free(pkey);
 #endif
 	SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
 	X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(ctx), X509_V_FLAG_PARTIAL_CHAIN);
 	SSL_CTX_set_alpn_select_cb(ctx, alpn_cb, NULL);
-	if (r->tls_sni_required == TRISTATE_YES)
+	if (r->tls_sni_required == TRISTATE_YES) {
 	    SSL_CTX_set_tlsext_servername_callback(ctx, sni_cb);
+#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
+	    SSL_CTX_set_client_hello_cb(ctx, client_hello_cb, NULL);
+#endif
+	}
     }
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+    if (ui_method)		// a PSK context skips the certificate branch
+	UI_destroy_method(ui_method);
+#endif
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
 
     char *sslkeylogfile = getenv("SSLKEYLOGFILE");
@@ -7158,14 +7214,15 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 #ifdef OPENSSL_IS_BORINGSSL
     SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
 #endif
-#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10101000L
-    enable_server_record_size_limit(ctx);
+#if !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL) && OPENSSL_VERSION_NUMBER >= 0x10101000L
+    if (!dtls)			// a DTLS record is not split, so a limit would make larger answers fail
+	enable_server_record_size_limit(ctx);
 #endif
 
     return ctx;
 }
 
-#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10101000L
+#if !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL) && OPENSSL_VERSION_NUMBER >= 0x10101000L
 #ifndef TLSEXT_TYPE_record_size_limit
 #define TLSEXT_TYPE_record_size_limit 28
 #endif
@@ -7184,7 +7241,10 @@ static rsl_state_t *get_rsl_state(SSL *s)
         st = OPENSSL_zalloc(sizeof(rsl_state_t));
         if (st) {
             st->server_recv_limit = 16384; // default limit on the server side
-            SSL_set_ex_data(s, rsl_ex_idx, st);
+            if (!SSL_set_ex_data(s, rsl_ex_idx, st)) {
+		OPENSSL_free(st);
+		return NULL;
+	    }
         }
     }
     return st;
@@ -7194,18 +7254,6 @@ static void rsl_ex_free(void *parent __attribute__((unused)), void *ptr, CRYPTO_
                         int idx __attribute__((unused)), long argl __attribute__((unused)), void *argp __attribute__((unused)))
 {
     OPENSSL_free(ptr);
-}
-
-static int rsl_client_hello_cb(SSL *s, int *al __attribute__((unused)), void *arg __attribute__((unused)))
-{
-    const unsigned char *ext_data = NULL;
-    size_t ext_len = 0;
-
-    // RFC 8449: ignore max_fragment_length if record_size_limit was sent by client
-    if (SSL_client_hello_get0_ext(s, TLSEXT_TYPE_record_size_limit, &ext_data, &ext_len))
-        SSL_set_tlsext_max_fragment_length(s, TLSEXT_max_fragment_length_DISABLED);
-
-    return SSL_CLIENT_HELLO_SUCCESS;
 }
 
 static int rsl_server_parse_cb(SSL *s, unsigned int ext_type __attribute__((unused)), unsigned int context __attribute__((unused)),
@@ -7236,6 +7284,12 @@ static int rsl_server_parse_cb(SSL *s, unsigned int ext_type __attribute__((unus
     return 1;
 }
 
+// TLS 1.3 counts the content type byte in record_size_limit (RFC 8449 section 4)
+static int rsl_type_byte(const SSL *s)
+{
+    return SSL_version(s) == TLS1_3_VERSION;
+}
+
 // server sends own record_size_limit in ServerHello / EncryptedExtensions
 static int rsl_server_add_cb(SSL *s, unsigned int ext_type __attribute__((unused)), unsigned int context __attribute__((unused)),
                              const unsigned char **out, size_t *outlen, X509 *x __attribute__((unused)),
@@ -7244,6 +7298,16 @@ static int rsl_server_add_cb(SSL *s, unsigned int ext_type __attribute__((unused
     rsl_state_t *st = get_rsl_state(s);
     if (!st || st->client_recv_limit == 0 || st->server_recv_limit < 64)
         return 0;
+    // OpenSSL always answers max_fragment_length, and a client that gets both extensions aborts (RFC 8449 section 5)
+    uint8_t mfl = SSL_SESSION_get_max_fragment_length(SSL_get_session(s));
+    if (mfl >= TLSEXT_max_fragment_length_512 && mfl <= TLSEXT_max_fragment_length_4096)
+	return 0;
+    // The limit holds from the first encrypted record on (RFC 8449 section 4).
+    size_t max_frag = st->client_recv_limit - rsl_type_byte(s);
+    if (max_frag > 16384)
+	max_frag = 16384;
+    if (!SSL_set_max_send_fragment(s, max_frag))	// below 512
+	return 0;
 
     uint16_t *net_val = OPENSSL_malloc(sizeof(uint16_t));
     if (!net_val) {
@@ -7251,7 +7315,7 @@ static int rsl_server_add_cb(SSL *s, unsigned int ext_type __attribute__((unused
         return -1;
     }
 
-    *net_val = htons(st->server_recv_limit);
+    *net_val = htons(st->server_recv_limit + rsl_type_byte(s));
     *out = (const unsigned char *)net_val;
     *outlen = sizeof(uint16_t);
     return 1;
@@ -7262,24 +7326,6 @@ static void rsl_server_free_cb(SSL *s __attribute__((unused)), unsigned int ext_
 			      void *add_arg __attribute__((unused)))
 {
     OPENSSL_free((void *)out);
-}
-
-static void rsl_info_callback(const SSL *s, int where, int ret __attribute__((unused)))
-{
-    if (where & SSL_CB_HANDSHAKE_DONE) {
-        rsl_state_t *st = (rsl_state_t *)SSL_get_ex_data(s, rsl_ex_idx);
-        if (st && st->client_recv_limit >= 64) {
-            size_t max_frag = st->client_recv_limit;
-
-            // TLS 1.3: 1 byte ContentType is part of record_size_limit
-            if (SSL_version(s) == TLS1_3_VERSION && max_frag > 64)
-                max_frag -= 1;
-            if (max_frag > 16384)
-                max_frag = 16384;
-
-            SSL_set_max_send_fragment((SSL *)s, max_frag);
-        }
-    }
 }
 
 static int enable_server_record_size_limit(SSL_CTX *ctx)
@@ -7293,14 +7339,10 @@ static int enable_server_record_size_limit(SSL_CTX *ctx)
 	    return 0;
     }
 
-    SSL_CTX_set_client_hello_cb(ctx, rsl_client_hello_cb, NULL);
-
     if (!SSL_CTX_add_custom_ext(ctx, TLSEXT_TYPE_record_size_limit,
 				SSL_EXT_CLIENT_HELLO | SSL_EXT_TLS1_2_SERVER_HELLO | SSL_EXT_TLS1_3_ENCRYPTED_EXTENSIONS,
 				rsl_server_add_cb, rsl_server_free_cb, NULL, rsl_server_parse_cb, NULL))
 	return 0;
-
-    SSL_CTX_set_info_callback(ctx, rsl_info_callback);
     return 1;
 }
 #endif

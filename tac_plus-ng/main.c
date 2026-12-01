@@ -1992,11 +1992,10 @@ static void get_tls13_hello_identifier(u_char *buf, size_t buf_len, char **ident
 		return;
 	    next_len = 2;
 	    continue;
-	case 1:		// TLS1.0
+	case 1:		// record version: any {03,XX} (RFC 5246 appendix E.1, RFC 8446 section 5.1)
 	    if (*buf++ != 0x03)
 		return;
-	    if (*buf++ != 0x01)
-		return;
+	    buf++;
 	    next_len = 2;
 	    continue;
 	case 2:		// length, 2 bytes
@@ -2004,8 +2003,9 @@ static void get_tls13_hello_identifier(u_char *buf, size_t buf_len, char **ident
 		size_t len = *buf++;
 		len <<= 8;
 		len |= *buf++;
-		if (len != (size_t) (buf_end - buf))
+		if (len > (size_t) (buf_end - buf))	// not received completely
 		    return;
+		buf_end = buf + len;	// another record can follow, e.g. a ChangeCipherSpec (RFC 8446 D.4)
 		next_len = 1;
 		continue;
 	    }
@@ -2021,9 +2021,10 @@ static void get_tls13_hello_identifier(u_char *buf, size_t buf_len, char **ident
 		len |= *buf++;
 		len <<= 8;
 		len |= *buf++;
-		if (len != (size_t) (buf_end - buf))
+		if (len > (size_t) (buf_end - buf))	// in more than one record
 		    return;
-		next_len = 1;
+		buf_end = buf + len;
+		next_len = 2;	// case 5 reads 2 bytes
 		continue;
 	    }
 	case 5:		// TLS1.2
@@ -2070,13 +2071,13 @@ static void get_tls13_hello_identifier(u_char *buf, size_t buf_len, char **ident
 		size_t len = (buf[2] << 8) | buf[3];
 		if (buf[0] == 0x00 && buf[1] == 41) {
 		    buf += 4;
-		    if (buf + len > buf_end)
+		    if (len < 2 || buf + len > buf_end)
 			return;
 		    // identities length
 		    len = *buf++;
 		    len <<= 8;
 		    len |= *buf++;
-		    if (buf + len > buf_end)
+		    if (len < 2 || buf + len > buf_end)
 			return;
 		    len = *buf++;
 		    // identity length
@@ -2114,17 +2115,18 @@ static void accept_control_check_tls(struct context *ctx, int cur __attribute__(
 	    if (ctx->udp)
 		ctx->use_dtls = (dtls == 0x16) ? BISTATE_YES : BISTATE_NO;
 	    else
-		ctx->use_tls = (tmp[1] == 0x03 && (tmp[2] == 0x01 || tmp[2] == 0x03) && tmp[5] == 1) ? BISTATE_YES : BISTATE_NO;
+		// RFC 5246 appendix E.1: the record version of a ClientHello can be any {03,XX}
+		ctx->use_tls = (tmp[1] == 0x03 && tmp[5] == 1) ? BISTATE_YES : BISTATE_NO;
 	}
     }
 #ifndef OPENSSL_NO_PSK
     if (ctx->realm->use_tls_psk) {
-	u_char buf[1024];
-	size_t buf_len = recv_inject(ctx, buf, sizeof(buf), MSG_PEEK, NULL);
+	u_char buf[5 + 16384];	// a complete TLS record; a ClientHello with a post-quantum key share has 1500 bytes
+	ssize_t buf_len = recv_inject(ctx, buf, sizeof(buf), MSG_PEEK, NULL);
 	if (buf_len > 0) {
 	    char *identity = NULL;
 	    size_t identity_len = 0;
-	    get_tls13_hello_identifier(buf, buf_len, &identity, &identity_len);
+	    get_tls13_hello_identifier(buf, (size_t) buf_len, &identity, &identity_len);
 	    for (size_t i = 0; i < identity_len; i++)
 		if (!isprint(identity[i]))
 		    identity_len = 0;
@@ -2147,13 +2149,29 @@ static void accept_control_check_tls(struct context *ctx, int cur __attribute__(
 // The lowest TLS version a TLS (not DTLS) connection may negotiate. "tls min version" of the realm,
 // else by the aaa.protocol of the listener: RADIUS over TLS (RFC 6614) allows TLS 1.2, TACACS+ over
 // TLS (RFC 9887) requires TLS 1.3, and so does a listener that doesn't say.
-int tls_min_version(struct context *ctx)
+int tls_min_version(struct context *ctx, tac_realm *r)
 {
-    if (ctx->realm->tls_min_version > 0)
-	return ctx->realm->tls_min_version;
+    if (r->tls_min_version > 0)
+	return r->tls_min_version;
     if (ctx->aaa_protocol == S_radius_tls || (ctx->host->bug_compatibility & CLIENT_BUG_BAD_TLS_VERSION))
 	return TLS1_2_VERSION;
     return TLS1_3_VERSION;
+}
+
+int tls_lowest_version(struct context *ctx, tac_realm *r)
+{
+    u_int versions = ctx->tls_versions;
+    int ver = TLS1_3_VERSION & 0xff;
+    while (versions) {
+	int tmp = versions & 0xFF;
+	if (ver && tmp < ver)
+	    ver = tmp;
+	versions >>= 8;
+    }
+    ver |= 0x0300;
+    if (ver < tls_min_version(ctx, r))
+	ver = tls_min_version(ctx, r);
+    return ver;
 }
 
 static void accept_control_check_tls_final(struct context *ctx)
@@ -2184,12 +2202,17 @@ static void accept_control_check_tls_final(struct context *ctx)
 
 	if (ssl_ctx)
 	    ctx->tls = SSL_new(ssl_ctx);
+	// the SSL_CTX can be the one of a parent realm, or older than the inherited "tls accept expired"
+	if (ctx->tls && !set_cert_time_check(SSL_get0_param(ctx->tls), ctx->realm)) {
+	    SSL_free(ctx->tls);
+	    ctx->tls = NULL;
+	}
 
 	if (ctx->tls) {
 	    SSL_set_app_data(ctx->tls, ctx);
-	    u_int versions = ctx->tls_versions;
 	    int ver = 0;
 	    if (ctx->udp) {
+		u_int versions = ctx->tls_versions;
 #ifdef DTLS1_3_VERSION
 		ver = DTLS1_3_VERSION & 0xff;
 #else
@@ -2202,18 +2225,8 @@ static void accept_control_check_tls_final(struct context *ctx)
 		    versions >>= 8;
 		}
 		ver |= 0xFE00;
-	    } else {
-		ver = TLS1_3_VERSION & 0xff;
-		while (versions) {
-		    int tmp = versions & 0xFF;
-		    if (ver && tmp < ver)
-			ver = tmp;
-		    versions >>= 8;
-		}
-		ver |= 0x0300;
-		if (ver < tls_min_version(ctx))
-		    ver = tls_min_version(ctx);
-	    }
+	    } else
+		ver = tls_lowest_version(ctx, ctx->realm);
 	    SSL_set_min_proto_version(ctx->tls, ver);
 	    SSL_set_fd(ctx->tls, ctx->sock);
 	    SSL_set_session_id_context(ctx->tls, (const unsigned char *) &ctx, sizeof(ctx));

@@ -2059,12 +2059,14 @@ mavis user filter = __internal__username_acl__ </screen>
             <para>Specifies the public part of a TLS server certificate in PEM format.</para>
             <para>If you're using a PKCS#11 provider this is where you place the cert url (needs to start with <literal>pkcs11:</literal></para>
           </listitem>
+          <listitem>
             <para>
               <literal>tls cert-chain =</literal>
               <emphasis>cert-chain</emphasis>
             </para>
             <para>Specifies the public part of a TLS server certificate chain in PEM format.</para>
             <para>If you're using a PKCS#11 provider this is where you place the cert chain url (needs to start with <literal>pkcs11:</literal></para>
+            <para>Set it in the same realm as <literal>tls cert-file</literal>. A realm without a certificate uses the TLS context of its parent, so the daemon does not start when such a realm has a <literal>tls cert-chain</literal> of its own.</para>
           </listitem>
           <listitem>
             <para>
@@ -2130,9 +2132,11 @@ mavis user filter = __internal__username_acl__ </screen>
             <para>You can choose whether to skip certificate validation (<literal>none</literal>), to check the fingerprint only (<literal>hash</literal>), to validate the full chain (<literal>cert</literal>) or to allow both of the latter (<literal>any</literal>, that's the default).</para>
           </listitem>
           <listitem>
-            <para><literal>tls.peer.cert.cn.validation = </literal>(<literal>yes</literal>|<literal>no</literal></para>
-            <para><literal>tls.peer.cert.san.validation = </literal>(<literal>yes</literal>|<literal>no</literal></para>
-            <para>This options enable CN and SAN IP validation. Defaults to <literal>no</literal>, and enabling it will skip device object selection based on the SAN IP if the latter doesn't equal the device IP.</para>
+            <para><literal>tls.peer.cert.cn.validation = </literal>(<literal>yes</literal>|<literal>no</literal>)</para>
+            <para><literal>tls.peer.cert.san.validation = </literal>(<literal>yes</literal>|<literal>no</literal>)</para>
+            <para>These options control the device selection by an IP address in the client certificate. Both default to <literal>no</literal>. The daemon reads them from the device that the peer address selects, so set them at realm level or for that device or one of its parents.</para>
+            <para><literal>tls.peer.cert.san.validation</literal> applies to the IP address SANs. With <literal>yes</literal>, an IP address SAN selects a device only if it is equal to the peer address. With <literal>no</literal>, the daemon ignores the IP address SANs. The DNS and directory name SANs do not depend on this option.</para>
+            <para><literal>tls.peer.cert.cn.validation</literal> applies to a CN that is an IP address. The daemon examines the CN only if the SANs and the subject selected no device. With <literal>yes</literal>, the CN address selects a device only if it is equal to the peer address. With <literal>no</literal>, the daemon does not select a device by the CN address. If the CN address selects no device, the daemon uses the CN as a device name.</para>
           </listitem>
           <listitem>
             <para>

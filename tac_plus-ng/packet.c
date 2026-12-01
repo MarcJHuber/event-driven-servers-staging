@@ -731,9 +731,7 @@ void tac_read(struct context *ctx, int cur)
 		ctx->aaa_protocol = S_radius_tcp;
 	    }
 	    if (!ctx->radius_1_1 && !ctx->host->radius_key) {
-		ctx->reset_tcp = BISTATE_YES;
-		reject_conn(ctx, NULL, __func__, __LINE__);
-		cleanup(ctx, cur);
+		reject_conn(ctx, NULL, __func__, __LINE__);	// also cleanup()
 		return;
 	    }
 	}
@@ -1389,6 +1387,10 @@ void cleanup_session(tac_session *session, int may_clean_ctx)
 
     if (session->mavis_pending && mcx)
 	mavis_cancel(mcx, session);
+    if (session->password)
+	cleanse_string(session->password);
+    if (session->password_new)
+	cleanse_string(session->password_new);
     mem_destroy(session->mem);
     mem_free(ctx->mem, &session);
     if (((ctx->host->cleanup_when_idle == TRISTATE_YES) && may_clean_ctx)

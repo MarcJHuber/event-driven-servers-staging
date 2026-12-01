@@ -36,15 +36,21 @@ openssl command or in a build without OpenSSL.
 import hashlib
 import hmac
 import os
+import re
+import shlex
+import shutil
 import socket
 import ssl
 import struct
+import subprocess
 import tempfile
 import time
 import unittest
 
 from tactest import LINUX, SOURCE, DaemonTestCase, cpu_seconds, features, radius, tacacs, tls
-from tactest.daemon import parse_only
+from tactest.daemon import binary, parse_only
+
+TACTEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest")
 
 TLS_REALM = """
 	tls cert-file = "%(server_crt)s"
@@ -325,6 +331,45 @@ class AutoDetect(TlsTestCase):
                          {"tactest-device": "certnas", "tactest-transport": "tls"})
         self.assertEqual(self.device_and_transport(self.connect(listener="tls")),
                          {"tactest-device": "localhost", "tactest-transport": "tcp"})
+
+
+def client_hello(record_version):
+    """The ClientHello of Python's ssl module, with the record layer version 3.<record_version>.
+
+    RFC 5246 appendix E.1: a client may send any {03,XX} as the record
+    version of its first ClientHello, for example {03,00}; RFC 8446
+    section 5.1 allows 0x0301 and 0x0303.
+    """
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    obj = ctx.wrap_bio(ssl.MemoryBIO(), out := ssl.MemoryBIO())
+    try:
+        obj.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    hello = out.read()
+    return hello[:2] + bytes([record_version]) + hello[3:]
+
+
+class AutoDetectRecordVersion(TlsTestCase):
+    """Auto-detection takes a ClientHello with every record version 3.x (43a0aa99 took 3.1 and 3.3 only)."""
+
+    BODY = TLS_REALM + "\ttls auto-detect = yes\n\ttls min version = TLSv1.2\n" + POLICY
+
+    def answer(self, record_version):
+        with socket.create_connection(self.daemon.addr, timeout=5.0) as s:
+            s.sendall(client_hello(record_version))
+            try:
+                return s.recv(5)
+            except (ConnectionError, socket.timeout):
+                return b""
+
+    def test_record_versions(self):
+        for v in (0, 1, 2, 3):
+            with self.subTest(record_version="3.%d" % v):
+                self.assertEqual(self.answer(v)[:1], b"\x16", "no TLS handshake record in the answer")
 
 
 class ListenerTlsAuto(TlsTestCase):
@@ -768,7 +813,18 @@ class TlsMinVersionBugCompatibility(TlsMinVersionCase):
         self.assertTrue(c.pap("alice", "alicepw").ok)
 
 
-class TlsMinVersionSni(TlsTestCase):
+class TlsMinVersionSniCase(TlsTestCase):
+    def radsec(self, sni, version):
+        listener, = self.LISTEN
+        ctx = self.context("certnas", minimum=version, maximum=version)
+        ctx.check_hostname = False
+        raw = socket.create_connection((self.daemon.address, self.daemon.ports[listener]), timeout=5.0)
+        self.addCleanup(raw.close)
+        sock = ctx.wrap_socket(raw, server_hostname=sni)
+        return self.radius("radsec", tcp=True, listener=listener, sock=sock).access_request("alice", "alicepw").code_name
+
+
+class TlsMinVersionSni(TlsMinVersionSniCase):
     """The realm that the SNI selects sets the lowest TLS version, not the realm of the listener."""
 
     LISTEN = {"radius-tls": "tls = yes aaa.protocol = radius.tls"}
@@ -778,16 +834,13 @@ class TlsMinVersionSni(TlsTestCase):
 	realm strict {
 		tls sni = strict.tactest
 		tls min version = TLSv1.3
+		log connection {
+			destination = "$tmp/connection.log"
+			connection format = "$${msgid}$${FS}$${realm}"
+		}
+		connection log = connection
 	}
 """ + DEVICES + RADSEC
-
-    def radsec(self, sni, maximum):
-        ctx = self.context("certnas", minimum=TLS12, maximum=maximum)
-        ctx.check_hostname = False
-        raw = socket.create_connection((self.daemon.address, self.daemon.ports["radius-tls"]), timeout=5.0)
-        self.addCleanup(raw.close)
-        sock = ctx.wrap_socket(raw, server_hostname=sni)
-        return self.radius("radsec", tcp=True, listener="radius-tls", sock=sock).access_request("alice", "alicepw").code_name
 
     def test_tls12_for_the_realm_of_the_listener(self):
         self.assertEqual(self.radsec("localhost", TLS12), "Access-Accept")
@@ -798,6 +851,39 @@ class TlsMinVersionSni(TlsTestCase):
     def test_tls12_for_the_realm_of_the_sni_is_refused(self):
         """sni_cb() changed the realm, but the minimum stayed the one of the realm of the listener."""
         self.assertProtocolVersionRefused(lambda: self.radsec("strict.tactest", TLS12))
+
+    def test_tls12_refusal_in_the_log_of_the_realm_of_the_sni(self):
+        """The connection log of the realm that the SNI selects records the refused version."""
+        self.assertProtocolVersionRefused(lambda: self.radsec("strict.tactest", TLS12))
+        self.wait_log("connection", "CONN-REJECT\tstrict\n")
+
+
+class TlsMinVersionSniLower(TlsMinVersionSniCase):
+    """A realm that the SNI selects can set a lower minimum than the realm of the listener.
+
+    OpenSSL selects the version before the servername callback, so the
+    minimum of the listener (TLS 1.3 without aaa.protocol) refused the
+    TLS 1.2 handshake before sni_cb() could change the realm.
+    """
+
+    LISTEN = {"tls": "tls = yes"}
+    BODY = TLS_REALM + """
+	tls sni required = yes
+	tls sni = localhost
+	realm lax {
+		tls sni = lax.tactest
+		tls min version = TLSv1.2
+	}
+""" + DEVICES + RADSEC
+
+    def test_tls12_for_the_realm_of_the_sni(self):
+        self.assertEqual(self.radsec("lax.tactest", TLS12), "Access-Accept")
+
+    def test_tls13_for_the_realm_of_the_sni(self):
+        self.assertEqual(self.radsec("lax.tactest", ssl.TLSVersion.TLSv1_3), "Access-Accept")
+
+    def test_tls12_for_the_realm_of_the_listener_is_refused(self):
+        self.assertProtocolVersionRefused(lambda: self.radsec("localhost", TLS12))
 
 
 class RadiusOverDtls(TlsTestCase):
@@ -1126,6 +1212,60 @@ class PeerCertSanValidation(TlsTestCase):
         self.assertEqual(self.device("xr_address", "127.0.0.10"), "localhost")
 
 
+class PeerCertSanCnValidationOfRealm(TlsTestCase):
+    """tls.peer.cert.san.validation and tls.peer.cert.cn.validation at realm level, inherited by the devices and child realms.
+
+    The realm parser did not take the two keywords, so a realm-level
+    setting failed to parse, and only a device could set them.
+    """
+
+    LISTEN = {"tls": "tls = yes", "child": "tls = yes realm = child"}
+    REALM = """
+	tls.peer.cert.san.validation = yes
+	tls.peer.cert.cn.validation = yes
+	device certnas.tactest { }
+	device ipnas {
+		address = 127.0.0.9
+		key = ipkey
+	}
+	realm child {
+		device childcert.tactest { welcome banner = "childcert\\n" }
+		device childip {
+			address = 127.0.0.11
+			key = childkey
+			welcome banner = "childip\\n"
+		}
+	}
+"""
+    BODY = TLS_REALM + REALM + policy(("certnas.tactest", "ipnas", "localhost"))
+    CLIENTS = {
+        "san": ("/CN=certnas.tactest", "IP:127.0.0.9"),
+        "childsan": ("/CN=childcert.tactest", "IP:127.0.0.11"),
+        "cnaddress": "/CN=127.0.0.9",
+    }
+    DEBUG_PACKET = 1 << 5
+
+    def device(self, client, source, listener="tls"):
+        return self.device_and_transport(self.connect_tls(client, listener=listener, source=source))["tactest-device"]
+
+    def test_ip_san_of_the_peer_selects_the_device(self):
+        """The validated IP address SAN (priority 8) wins over the CN."""
+        self.assertEqual(self.device("san", "127.0.0.9"), "ipnas")
+
+    def test_child_realm_inherits_the_san_validation(self):
+        """The welcome banner names the device: the profile of the parent realm can't name a device of the child."""
+        s = self.connect_tls("childsan", listener="child", source="127.0.0.11").session()
+        r = s.start(user="", authen_type=tacacs.AUTHEN_TYPE_ASCII)
+        self.assertEqual((r.status_name, r.server_msg), ("GETUSER", "childip\nUsername: "), r)
+
+    def test_cn_address_of_the_peer_is_validated(self):
+        d = self.start_daemon(self.BODY % self.paths, listen=self.LISTEN, debug=self.DEBUG_PACKET)
+        self.assertEqual(self.device_and_transport(
+            self.connect_tls("cnaddress", daemon=d, source="127.0.0.9"))["tactest-device"], "ipnas")
+        with open(d.stderr_path) as log:
+            self.assertIn("Cert CN IP address validated.", log.read())
+
+
 class PeerCertValidationOfChildRealm(TlsTestCase):
     """tls.peer.cert.validation: a child realm without the setting takes the value of its parent realm.
 
@@ -1190,14 +1330,30 @@ class PeerCertIntermediateCa(TlsTestCase):
         self.assertTrue(self.pap("any"))
 
 
-PKCS11_PARSE = "id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n%s}\n"
+TLS_PARSE = "id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n%s}\n"
+
+
+def parse_realm(ca, body, options=()):
+    """tac_plus-ng -P of a configuration with body in its tac_plus-ng block: (exit code, output)."""
+    path = ca.path("tls.cfg")
+    with open(path, "w") as f:
+        f.write(TLS_PARSE % body)
+    return parse_only(path, options=options)
+
+
+def tls_realm(**kw):
+    """tls directives, e.g. tls_realm(cert="a.crt", key="a.key"); cert, key, chain, ca, passphrase."""
+    names = dict(cert="cert-file", key="key-file", chain="cert-chain", ca="ca-file", passphrase="passphrase")
+    return "".join('\ttls %s = "%s"\n' % (names[k], v) for k, v in kw.items())
 
 
 class Pkcs11(TlsTestCase):
-    """tls pkcs11-key-uri and pkcs11-cert-uri, with file: URIs: OpenSSL opens these without a token.
+    """"pkcs11:" URIs in the tls directives, served by the test provider tactest/p11store.c.
 
-    A realm with a PKCS#11 directive makes the daemon load the OpenSSL
-    provider "pkcs11" (pkcs11-provider); skipped without it.
+    The test provider takes the place of pkcs11-provider (OPENSSL_MODULES).
+    Its store serves "pkcs11:<path>" from a file, checks the PIN 1234, and
+    is at its end right after its last object, as a token is. Skipped for a
+    daemon without OpenSSL 3 or without a C compiler for the provider.
     """
 
     BODY = None
@@ -1205,54 +1361,205 @@ class Pkcs11(TlsTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        code, out = cls.parse_text("\ttls pkcs11-pin = 1234\n")
-        if code:
+        try:
+            cls.setup_provider()
+        except BaseException:
             cls.ca.remove()
-            if code == os.EX_CONFIG:    # OSSL_PROVIDER_load() failed; the daemon prints nothing for it
-                raise unittest.SkipTest("no OpenSSL provider pkcs11")
-            raise AssertionError("the PKCS#11 probe exited with %d:\n%s" % (code, out))
+            raise
 
     @classmethod
-    def parse_text(cls, body):
-        path = cls.ca.path("pkcs11.cfg")
-        with open(path, "w") as f:
-            f.write(PKCS11_PARSE % body)
-        return parse_only(path)
+    def setup_provider(cls):
+        out = subprocess.run([binary(), "-v"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.decode()
+        version = re.search(r"/OpenSSL (\d+)\.", out)
+        if not version or int(version.group(1)) < 3:
+            raise unittest.SkipTest("the daemon has no OpenSSL 3")
+        cc = shlex.split(os.environ.get("CC", "")) or ["cc"]
+        if not shutil.which(cc[0]):
+            raise unittest.SkipTest("no C compiler %s for the test provider" % cc[0])
+        p = subprocess.run(cc + ["-E", "-x", "c", "-"], input=b"#include <openssl/core_dispatch.h>\n",
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if p.returncode:
+            raise unittest.SkipTest("no OpenSSL 3 core headers (openssl/core_dispatch.h) for %s" % " ".join(cc))
+        p = subprocess.run(cc + ["-shared", "-fPIC", "-o", cls.ca.path("pkcs11.so"), os.path.join(TACTEST, "p11store.c")],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if p.returncode:
+            raise AssertionError("%s does not compile tactest/p11store.c:\n%s" % (" ".join(cc), p.stdout.decode()))
+        modules = os.environ.get("OPENSSL_MODULES")
+        cls.addClassCleanup(lambda: os.environ.pop("OPENSSL_MODULES") if modules is None
+                            else os.environ.update(OPENSSL_MODULES=modules))
+        os.environ["OPENSSL_MODULES"] = cls.ca.dir
+        code, out = cls.parse(cls.uri(cls.ca.server[0]), cls.uri(cls.ca.server[1]))
+        if code:
+            raise AssertionError("the PKCS#11 probe exited with %d:\n%s" % (code, out))
 
-    def token(self, key_uri, cert_uri=None, files=True, pin="1234"):
-        crt, key = self.ca.server
-        body = '\ttls cert-file = "%s"\n\ttls key-file = "%s"\n' % (crt, key) if files else ""
-        body += '\ttls pkcs11-pin = %s\n\ttls pkcs11-key-uri = "%s"\n' % (pin, key_uri)
-        if cert_uri:
-            body += '\ttls pkcs11-cert-uri = "%s"\n' % cert_uri
-        return self.parse_text(body)
+    @staticmethod
+    def uri(path):
+        return "pkcs11:" + path
+
+    @classmethod
+    def parse(cls, cert, key, options=(), **kw):
+        kw.setdefault("passphrase", "1234")
+        return parse_realm(cls.ca, tls_realm(cert=cert, key=key, **kw), options=options)
+
+    def handshake(self, cert, key, client="certnas", **kw):
+        kw.setdefault("passphrase", "1234")
+        kw.setdefault("ca", self.ca.cert)
+        d = self.start_daemon(tls_realm(cert=cert, key=key, **kw) + POLICY, listen={"tls": "tls = yes"})
+        return self.connect_tls(client, daemon=d).pap("alice", "alicepw").ok
 
     def test_certificate_uri_that_does_not_open_is_a_configuration_error(self):
-        """load_cert_from_token() went on with the NULL store of a failed OSSL_STORE_open(), and the parser crashed."""
-        code, out = self.token("file:" + self.ca.server[1], "file:" + self.ca.path("no-such.crt"))
+        """load_cert_from_token() (now load_chain_from_token()) went on with the NULL store of a failed OSSL_STORE_open()."""
+        code, out = self.parse(self.uri(self.ca.path("no-such.crt")), self.uri(self.ca.server[1]))
         self.assertEqual(code, 78, out)
 
     def test_pin_for_the_tls_and_the_dtls_context(self):
         """ssl_init() erased the PIN after the key of the TLS context, and the DTLS context got an empty PIN."""
-        key = self.ca.path("server-enc.key")
-        tls._openssl("pkey", "-in", self.ca.server[1], "-aes256", "-passout", "pass:1234", "-out", key)
-        code, out = self.token("file:" + key, "file:" + self.ca.server[0])
+        code, out = self.parse(self.uri(self.ca.server[0]), self.uri(self.ca.server[1]))
         self.assertEqual(code, 0, out)
 
-    def handshake(self, body):
-        d = self.start_daemon((body + '\ttls ca-file = "%s"\n' + POLICY) % self.ca.cert, listen={"tls": "tls = yes"})
-        return self.connect_tls(daemon=d).pap("alice", "alicepw").ok
+    def test_wrong_pin_is_a_configuration_error(self):
+        code, out = self.parse(self.uri(self.ca.server[0]), self.uri(self.ca.server[1]), passphrase="4321")
+        self.assertEqual(code, 78, out)
 
-    def test_key_uri_without_a_certificate_uri(self):
-        """The certificate from "tls cert-file", the key from the URI: ssl_init() did not use the key of the URI."""
-        self.assertTrue(self.handshake('\ttls cert-file = "%s"\n\ttls pkcs11-pin = 1234\n\ttls pkcs11-key-uri = "file:%s"\n'
-                                       % (self.ca.server[0], self.ca.server[1])))
+    def test_wrong_pin_for_the_key_is_logged(self):
+        """load_key_from_token() skipped the failed OSSL_STORE_load() and logged only "Key not found"."""
+        code, out = self.parse(self.ca.server[0], self.uri(self.ca.server[1]), passphrase="4321", options=("-d", "2", "-D"))
+        self.assertEqual(code, 78, out[-500:])
+        self.assertIn("OSSL_STORE_load()", out)
 
+    def test_key_after_unreadable_objects(self):
+        """A failed OSSL_STORE_load() is logged once per key load, and the loop reads on: the next object can be the key."""
+        bad_then_key = self.ca.path("bad-then-key.pem")
+        bad = "-----BEGIN CERTIFICATE-----\n" + "A" * 64 + "\n-----END CERTIFICATE-----\n"
+        with open(self.ca.server[1]) as key, open(bad_then_key, "w") as out:
+            out.write(bad + bad + key.read())
+        code, out = self.parse(self.ca.server[0], self.uri(bad_then_key), options=("-d", "2", "-D"))
+        self.assertEqual(code, 0, out[-500:])
+        self.assertEqual(out.count("OSSL_STORE_load()"), 2, out[-800:])     # the key of the TLS and of the DTLS context
+
+    def test_key_uri_in_the_log_without_its_pin(self):
+        """A key URI that does not open is not logged: it can hold a "pin-value", as a query attribute (RFC 7512) or as
+        a path attribute (as in sample/democa/softhsm2-demo.sh), in any case and after any separator."""
+        for suffix in ("?pin-value=s3cr3tpin", ";pin-value=s3cr3tpin;type=private", "?pin-value=s3cr3tpin&module-name=x",
+                       "?pin-value=s3cr;3tpin", "?pin-value=s3cr?3tpin", ";pin-value=s3cr&3tpin", ";type=private&pin-value=s3cr3tpin",
+                       "?PIN-VALUE=s3cr3tpin"):
+            with self.subTest(suffix=suffix):
+                uri = self.uri(self.ca.path("no-such.key")) + suffix
+                code, out = self.parse(self.ca.server[0], uri, options=("-d", "2", "-D"))    # "-d 1" traces the configuration
+                self.assertEqual(code, 78, out[-500:])
+                self.assertIn("OSSL_STORE_open()", out)
+                self.assertNotIn("3tpin", out)
+
+    def test_key_uri_with_a_certificate_file(self):
+        """The certificate from a file, the key from the URI: ssl_init() did not use the key of the URI."""
+        self.assertTrue(self.handshake(self.ca.server[0], self.uri(self.ca.server[1])))
 
     def test_realm_with_uris_only(self):
         """complete_realm() made the TLS contexts only for "tls cert-file" or "tls key-file"."""
-        self.assertTrue(self.handshake('\ttls pkcs11-pin = 1234\n\ttls pkcs11-key-uri = "file:%s"\n\ttls pkcs11-cert-uri = "file:%s"\n'
-                                       % (self.ca.server[1], self.ca.server[0])))
+        self.assertTrue(self.handshake(self.uri(self.ca.server[0]), self.uri(self.ca.server[1])))
+
+    def sub_ca(self):
+        """(intermediate CA, server certificate it signed); the client trusts only the root."""
+        sub = self.ca.issue("sub", "/O=tactest/CN=tactest sub", ca=True)
+        leaf = self.ca.issue("leaf", "/O=tactest/CN=localhost", server=True, issuer=sub,
+                             san="IP:127.0.0.1, IP:::1, DNS:localhost")
+        return sub, leaf
+
+    def test_certificate_uri_with_a_key_file(self):
+        """ssl_init() looked for the leaf with the key of a key URI only, and found none for a key file."""
+        self.assertTrue(self.handshake(self.uri(self.ca.server[0]), self.ca.server[1]))
+
+    def test_certificate_uri_with_a_chain_file(self):
+        """ssl_init() did not read "tls cert-chain" as a file if "tls cert-file" was a URI."""
+        sub, leaf = self.sub_ca()
+        self.assertTrue(self.handshake(self.uri(leaf[0]), self.uri(leaf[1]), chain=sub[0]))
+
+    def test_certificate_file_with_a_chain_uri(self):
+        """ssl_init() read "tls cert-chain" as a PEM file if "tls cert-file" was a file."""
+        sub, leaf = self.sub_ca()
+        der = self.ca.path("sub.der")   # a token object, not a PEM file
+        tls._openssl("x509", "-in", sub[0], "-outform", "DER", "-out", der)
+        self.assertTrue(self.handshake(leaf[0], leaf[1], chain=self.uri(der)))
+
+    def test_ca_uri_with_an_encrypted_key_file(self):
+        """A "pkcs11:" URI turned off the PEM passphrase callback, also for the key file."""
+        key = self.ca.path("server-enc.key")
+        tls._openssl("pkey", "-in", self.ca.server[1], "-aes256", "-passout", "pass:1234", "-out", key)
+        self.assertTrue(self.handshake(self.ca.server[0], key, ca=self.uri(self.ca.cert)))
+
+    def test_refused_certificate_uri_is_reported_at_the_leaf(self):
+        """ssl_init() did not check SSL_CTX_use_certificate(), and the error came from SSL_CTX_build_cert_chain()."""
+        crt, key = self.ca.issue("sha1", "/O=tactest/CN=localhost", server=True, md="sha1")
+        both = self.ca.path("root-and-sha1.crt")   # the root first: its key check fails before the leaf
+        with open(both, "w") as f:
+            f.write(open(self.ca.cert).read() + open(crt).read())
+        code, out = self.parse(self.uri(both), self.uri(key), options=("-d", "1", "-D"))
+        self.assertEqual(code, 78, out[-500:])
+        self.assertIn("SSL_CTX_use_certificate:", out[-500:])
+        self.assertIn("ca md too weak", out[-500:])
+
+
+class CertificateChainFile(TlsTestCase):
+    """"tls cert-chain" with the intermediate CA of the server certificate; the client trusts only the root."""
+
+    BODY = None
+    CLIENTS = {"certnas": "/CN=certnas.tactest"}
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.sub = cls.ca.issue("sub", "/O=tactest/CN=tactest sub", ca=True)
+        cls.leaf = cls.ca.issue("leaf", "/O=tactest/CN=localhost", server=True, issuer=cls.sub,
+                                san="IP:127.0.0.1, IP:::1, DNS:localhost")
+
+    def test_chain_file_with_the_intermediate(self):
+        d = self.start_daemon(tls_realm(cert=self.leaf[0], key=self.leaf[1], chain=self.sub[0], ca=self.ca.cert) + POLICY,
+                              listen={"tls": "tls = yes"})
+        self.assertTrue(self.connect_tls(daemon=d).pap("alice", "alicepw").ok)
+
+    def test_malformed_certificate_after_the_intermediate_is_a_configuration_error(self):
+        """add_intermediates_from_pem() took a PEM error after the first certificate as the end of the file."""
+        chain = self.ca.path("bad-chain.pem")
+        with open(self.sub[0]) as f, open(chain, "w") as out:
+            out.write(f.read() + "-----BEGIN CERTIFICATE-----\n" + "A" * 64 + "\n-----END CERTIFICATE-----\n")
+        code, out = parse_realm(self.ca, tls_realm(cert=self.leaf[0], key=self.leaf[1], chain=chain))
+        self.assertEqual(code, 78, out)
+
+    def test_chain_without_a_certificate_in_the_realm_is_a_configuration_error(self):
+        """A realm that inherits the SSL_CTX of its parent never reads its own "tls cert-chain"."""
+        body = tls_realm(cert=self.leaf[0], key=self.leaf[1]) + "\trealm child {\n\t" + tls_realm(chain=self.sub[0]) + "\t}\n"
+        code, out = parse_realm(self.ca, body, options=("-d", "1", "-D"))
+        self.assertEqual(code, 78, out[-500:])
+        self.assertIn('realm child: "tls cert-chain" needs "tls cert-file" in the same realm', out)
+
+
+class CipherSecurityLevel(TlsTestCase):
+    """"@SECLEVEL" in tls ciphers; the server key is EC P-256, 128 bits."""
+
+    BODY = None
+    CLIENTS = {}
+
+    def parse(self, ciphers):
+        body = tls_realm(cert=self.ca.server[0], key=self.ca.server[1]) + '\ttls ciphers = "%s"\n' % ciphers
+        code, out = parse_realm(self.ca, body, options=("-d", "1", "-D"))
+        return code, out[-500:]
+
+    def test_higher_security_level_is_kept(self):
+        """ssl_init() set security level 2 after the cipher list, and so replaced the level of the list."""
+        code, out = self.parse("DEFAULT:@SECLEVEL=4")     # level 4 needs 192 bits
+        self.assertEqual(code, 78, out)
+        self.assertIn("ee key too small", out)
+
+    def test_rejected_cipher_list_is_a_configuration_error(self):
+        """SSL_CTX_set_cipher_list() failed after "@SECLEVEL=0" took effect, and ssl_init() went on at level 0."""
+        code, out = self.parse("NO-SUCH-CIPHER:@SECLEVEL=0")
+        self.assertEqual(code, 78, out)
+        self.assertIn("SSL_CTX_set_cipher_list", out)
+
+    def test_level_of_the_list_accepts_the_key(self):
+        code, out = self.parse("DEFAULT:@SECLEVEL=3")
+        self.assertEqual(code, 0, out)
+
 
 class PeerCertCnAddress(TlsTestCase):
     """An IP address as the CN of a client certificate selects a device only if it is the peer's address."""
@@ -1377,7 +1684,7 @@ def _hkdf_expand_label(secret, label, context, length=32):
     return hmac.new(secret, info + b"\x01", hashlib.sha256).digest()[:length]
 
 
-def psk_ke_client_hello(identity, key):
+def psk_ke_client_hello(identity, key, padding=0):
     """A TLS 1.3 ClientHello with an external PSK that offers only psk_ke (no (EC)DHE) and no key share.
 
     openssl s_client always offers psk_dhe_ke, so this one is built by
@@ -1391,7 +1698,8 @@ def psk_ke_client_hello(identity, key):
     binders_len = 2 + 1 + 32
     extensions = (ext(43, b"\x02\x03\x04")                        # supported_versions: TLS 1.3
                   + ext(13, b"\x00\x04\x04\x03\x08\x04")          # signature_algorithms
-                  + ext(45, b"\x01\x00"))                         # psk_key_exchange_modes: psk_ke only
+                  + ext(45, b"\x01\x00")                          # psk_key_exchange_modes: psk_ke only
+                  + (ext(21, bytes(padding)) if padding else b""))  # padding, before pre_shared_key (the last one)
     psk_ext_len = len(identities) + binders_len
     extensions_len = len(extensions) + 4 + psk_ext_len
     body = (b"\x03\x03" + os.urandom(32) + b"\x20" + os.urandom(32)
@@ -1437,6 +1745,67 @@ def server_hello_extensions(sock):
 PSK_POLICY = policy(("psknas", "pskclear", "localhost"))
 
 
+class PskIdentitySniffer(TlsTestCase):
+    """accept_control_check_tls() reads the PSK identity of a ClientHello on a "tls = yes" listener of a realm with
+    a certificate and PSKs, to select the PSK context."""
+
+    BODY = None
+    LISTEN = {"tls": "tls = yes"}
+    PEEK = 5 + 16384        # the record header and the largest record (RFC 8446 5.1)
+
+    def start(self, setting=""):
+        return self.start_daemon(TLS_REALM % self.paths + PSK.replace("\ttls psk = yes\n", "\ttls psk = yes\n" + setting)
+                                 + PSK_POLICY, listen=self.LISTEN)
+
+    def psk_server_hello(self, data):
+        d = self.start("\ttls psk key-exchange = auto\n")
+        with socket.create_connection((d.address, d.ports["tls"]), timeout=10.0) as s:
+            s.sendall(data)
+            return server_hello_extensions(s)
+
+    def test_psk_extension_at_the_end_of_the_peek(self):
+        """A pre_shared_key extension at the end of a ClientHello of the size of the peek (one TLS record).
+
+        get_tls13_hello_identifier() read the identities length (empty extension) and the identity length (empty
+        identities vector) behind the received bytes, behind its buffer under ASan. The worker must go on.
+        """
+        d = self.start()
+
+        def ext(kind, data):
+            return struct.pack("!HH", kind, len(data)) + data
+
+        head = b"\x03\x03" + bytes(32) + b"\x00" + b"\x00\x02\x13\x01" + b"\x01\x00"
+        for name, psk in (("empty extension", b""), ("empty identities vector", b"\x00\x00")):
+            with self.subTest(name):
+                fixed = 5 + 4 + len(head) + 2 + 4 + 4 + len(psk)   # record, handshake, body, extensions length, 2 headers
+                extensions = ext(21, bytes(self.PEEK - fixed)) + ext(41, psk)
+                body = head + struct.pack("!H", len(extensions)) + extensions
+                handshake = b"\x01" + len(body).to_bytes(3, "big") + body
+                hello = b"\x16\x03\x03" + struct.pack("!H", len(handshake)) + handshake
+                self.assertEqual(len(hello), self.PEEK)
+                with socket.create_connection((d.address, d.ports["tls"]), timeout=5.0) as s:
+                    s.sendall(hello)
+                    server_hello_extensions(s)
+                self.assertTrue(self.connect_tls(daemon=d, listener="tls").pap("alice", "alicepw").ok)
+
+    def test_large_psk_client_hello(self):
+        """openssl s_client 3.5 sends a PSK ClientHello of 1513 bytes (a post-quantum key share); the sniffer
+        peeked at 1024 bytes and gave such a client the certificate context."""
+        hello = psk_ke_client_hello(b"psknas", bytes.fromhex(PSK_KEY), padding=1400)
+        self.assertGreater(len(hello), 1500)
+        found = self.psk_server_hello(hello)
+        self.assertIsNotNone(found, "no ServerHello")
+        self.assertIn(41, found, "the server did not take the PSK")
+
+    def test_psk_client_hello_followed_by_a_record(self):
+        """A ChangeCipherSpec record (RFC 8446 D.4) in the same peek as the ClientHello: the sniffer wanted the
+        peek to end with the ClientHello record."""
+        hello = psk_ke_client_hello(b"psknas", bytes.fromhex(PSK_KEY))
+        found = self.psk_server_hello(hello + b"\x14\x03\x03\x00\x01\x01")
+        self.assertIsNotNone(found, "no ServerHello")
+        self.assertIn(41, found, "the server did not take the PSK")
+
+
 class PskKeyExchange(TlsTestCase):
     """A TLS 1.3 PSK session takes an (EC)DHE exchange unless "tls psk key-exchange" says otherwise.
 
@@ -1463,6 +1832,21 @@ class PskKeyExchange(TlsTestCase):
     def test_psk_ke_is_refused_with_dhe(self):
         self.assertIsNone(self.server_extensions("\ttls psk key-exchange = dhe\n"))
 
+    def test_psk_identity_with_record_version_3_3(self):
+        """The PSK identity sniffer of accept_control_check_tls() took only record version 3.1; RFC 8446 5.1 allows 3.3.
+
+        On a "tls = yes" listener of a realm with a certificate and PSKs, the sniffer picks the PSK context.
+        """
+        body = TLS_REALM % self.paths + PSK.replace("\ttls psk = yes\n", "\ttls psk = yes\n\ttls psk key-exchange = auto\n")
+        d = self.start_daemon(body + PSK_POLICY, listen={"tls": "tls = yes"})
+        hello = psk_ke_client_hello(b"psknas", bytes.fromhex(PSK_KEY))
+        for v in (1, 3):
+            with self.subTest(record_version="3.%d" % v), socket.create_connection((d.address, d.ports["tls"]), timeout=10.0) as s:
+                s.sendall(hello[:2] + bytes([v]) + hello[3:])
+                found = server_hello_extensions(s)
+                self.assertIsNotNone(found, "no ServerHello")
+                self.assertIn(41, found, "the server did not take the PSK")
+
     def test_psk_ke_with_auto(self):
         """The ClientHello itself is right: with "auto" the server takes the PSK without a key share."""
         found = self.server_extensions("\ttls psk key-exchange = auto\n")
@@ -1475,3 +1859,95 @@ class PskKeyExchange(TlsTestCase):
         d = self.start_daemon(PSK + PSK_POLICY, listen=self.LISTEN)
         sock = tls.PskSocket((d.address, d.ports["psk"]), "psknas", PSK_KEY, timeout=10.0)
         self.assertTrue(self.connect(daemon=d, sock=sock, timeout=10.0).pap("alice", "alicepw").ok)
+
+
+class RecordSizeLimitCase(TlsTestCase):
+    """record_size_limit (RFC 8449) through the custom extension of enable_server_record_size_limit().
+
+    tactest/rslclient.c sends the extension, and max_fragment_length if
+    asked; it reports the limit of the server, the negotiated
+    max_fragment_length and the largest encrypted record it received.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        try:
+            cc = shlex.split(os.environ.get("CC", "")) or ["cc"]
+            if not shutil.which(cc[0]):
+                raise unittest.SkipTest("no C compiler %s for tactest/rslclient.c" % cc[0])
+            p = subprocess.run(cc + ["-E", "-x", "c", "-"], input=b"#include <openssl/ssl.h>\n",
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if p.returncode:
+                raise unittest.SkipTest("no OpenSSL headers (openssl/ssl.h) for %s" % " ".join(cc))
+            cls.client = cls.ca.path("rslclient")
+            p = subprocess.run(cc + ["-o", cls.client, os.path.join(TACTEST, "rslclient.c"), "-lssl", "-lcrypto"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            if p.returncode:
+                raise AssertionError("%s does not compile tactest/rslclient.c:\n%s" % (" ".join(cc), p.stdout.decode()))
+        except BaseException:
+            super().tearDownClass()
+            raise
+
+    def handshake(self, version, limit, mfl=0):
+        crt, key = self.certs["certnas"]
+        port = self.daemon.ports["dtls" if version == "d12" else "tls"]
+        out = subprocess.run([self.client, self.daemon.address, str(port), str(version), str(limit), str(mfl), crt, key],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20).stdout.decode()
+        fields = dict(f.split("=", 1) for f in out.split("\n", 1)[0].split() if "=" in f)
+        self.assertEqual(fields.get("handshake"), "ok", out)
+        self.assertIn(fields.get("server_ext"), ("0", "1"), out)     # "bad": malformed or below 64
+        return {k: int(v) for k, v in fields.items() if k != "handshake"}
+
+
+class RecordSizeLimit(RecordSizeLimitCase):
+    LISTEN = {"tls": "tls = yes"}
+    BODY = TLS_REALM + "\ttls min version = TLSv1.2\n" + POLICY
+    AEAD_TAG = 16       # TLS 1.3: the record holds the inner plaintext and the tag; rslclient offers AES-GCM only
+
+    def test_no_limit_without_the_extension(self):
+        self.assertEqual(self.handshake(13, 0)["server_ext"], 0)
+
+    def test_tls12_limit(self):
+        r = self.handshake(12, 1024)
+        self.assertEqual(r["server_ext"], 1, r)
+        self.assertEqual(r["mfl"], 0, r)
+
+    def test_not_with_max_fragment_length(self):
+        """A client that gets both extensions must abort (RFC 8449 section 5), and OpenSSL always answers max_fragment_length."""
+        r = self.handshake(12, 1024, mfl=2)
+        self.assertEqual(r["mfl"], 2, r)
+        self.assertEqual(r["server_ext"], 0, r)
+
+    def test_tls13_limit_holds_for_the_encrypted_handshake(self):
+        """The limit holds from EncryptedExtensions on (RFC 8449 section 4); the Certificate record was larger than 600 bytes."""
+        r = self.handshake(13, 600)
+        self.assertEqual(r["server_ext"], 1, r)
+        self.assertGreater(r["max_record"], self.AEAD_TAG, r)    # the client saw encrypted records
+        self.assertLessEqual(r["max_record"] - self.AEAD_TAG, 600, r)
+
+    def test_limit_that_openssl_cannot_keep_is_not_acknowledged(self):
+        """SSL_set_max_send_fragment() takes no value below 512; in TLS 1.3 the limit includes the content type byte."""
+        for version, limit in ((13, 256), (12, 256), (13, 512)):
+            with self.subTest(version=version, limit=limit):
+                self.assertEqual(self.handshake(version, limit)["server_ext"], 0)
+        self.assertEqual(self.handshake(12, 512)["server_ext"], 1)
+
+    def test_limit_of_the_server(self):
+        """The server takes records of 2^14 bytes of content; in TLS 1.3 its limit counts the content type byte (RFC 8449 section 4)."""
+        self.assertEqual(self.handshake(12, 1024)["server_limit"], 16384)
+        self.assertEqual(self.handshake(13, 1024)["server_limit"], 16385)
+
+
+class RecordSizeLimitDtls(RecordSizeLimitCase):
+    """No record_size_limit on DTLS: a DTLS record is not split, so with a limit of 600 OpenSSL refuses to write
+    an 800-byte RADIUS answer. Without the extension the client takes records of the usual size (RFC 8449 section 4).
+    """
+
+    UDP = True
+    LISTEN = {"dtls": "protocol = UDP tls = yes aaa.protocol = radius.dtls"}
+    BODY = TLS_REALM + DEVICES.replace("key = ipkey", "key = ipkey\n\t\tradius.key = radsecret") + RADSEC
+
+    def test_no_limit_for_dtls(self):
+        self.assertEqual(self.handshake("d12", 0)["server_ext"], 0)
+        self.assertEqual(self.handshake("d12", 600)["server_ext"], 0)
