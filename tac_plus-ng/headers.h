@@ -205,7 +205,6 @@ struct tac_host {
 	BISTATE(complete);
 	BISTATE(visited);
 	BISTATE(skip_parent_script);
-	TRISTATE(haproxy_autodetect);
 #ifdef WITH_SSL
 	TRISTATE(tls_peer_cert_san_validation);
 	TRISTATE(tls_peer_cert_cn_validation);
@@ -450,6 +449,7 @@ struct realm {
 	TRISTATE(script_profile_parent_first);
 	TRISTATE(script_host_parent_first);
 	TRISTATE(script_realm_parent_first);
+	TRISTATE(haproxy_autodetect);
 
 	TRISTATE(allowed_protocol_radius_udp);
 	TRISTATE(allowed_protocol_radius_tcp);

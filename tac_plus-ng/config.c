@@ -393,7 +393,7 @@ void complete_realm(tac_realm *r)
 	RS(enable_user_acl, NULL);
 	RS(password_acl, NULL);
 	RS(mavis_mfa_acl, NULL);
-	RS(default_host->haproxy_autodetect, TRISTATE_DUNNO);
+	RS(haproxy_autodetect, TRISTATE_DUNNO);
 	RS(default_host->authfallback, TRISTATE_DUNNO);
 	RS(allowed_protocol_radius_udp, TRISTATE_DUNNO);
 	RS(allowed_protocol_radius_tcp, TRISTATE_DUNNO);
@@ -2172,7 +2172,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    sym_get(sym);
 	    parse(sym, S_autodetect);
 	    parse(sym, S_equal);
-	    r->default_host->haproxy_autodetect = parse_tristate(sym);
+	    r->haproxy_autodetect = parse_tristate(sym);
 	    continue;
 #if defined(WITH_SSL)
 	case S_tls:
@@ -2334,7 +2334,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		sym_get(sym);
 		continue;
 	    default:
-		parse_error_expect(sym, S_cert_file, S_key_file, S_cafile, S_passphrase, S_ciphers, S_cipher_suites, S_peer, S_haproxy,
+		parse_error_expect(sym, S_cert_file, S_key_file, S_cafile, S_passphrase, S_ciphers, S_cipher_suites, S_peer,
 				   S_min, S_accept, S_verify_depth, S_alpn, S_autodetect, S_psk, S_sni, S_unknown);
 	    }
 	    continue;
@@ -4000,7 +4000,6 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	case S_script:
 	case S_message:
 	case S_mavis:
-	case S_haproxy:
 #ifdef WITH_DNS
 	case S_dns:
 #endif
@@ -4026,7 +4025,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 			       S_parent, S_authentication, S_permit, S_bug, S_pap, S_key, S_anonenable, S_augmented_enable,
 			       S_singleconnection, S_debug, S_connection, S_password, S_context, S_session, S_target_realm,
 			       S_maxrounds, S_skip, S_tag, S_devicetag, S_name, S_welcome, S_reject, S_failed, S_enable, S_motd,
-			       S_script, S_message, S_mavis, S_radius_key, S_haproxy,
+			       S_script, S_message, S_mavis, S_radius_key,
 #ifdef WITH_DNS
 			       S_dns,
 #endif
@@ -4593,12 +4592,6 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	sym_get(sym);
 	break;
 #endif
-    case S_haproxy:
-	sym_get(sym);
-	parse(sym, S_autodetect);
-	parse(sym, S_equal);
-	host->haproxy_autodetect = parse_tristate(sym);
-	break;
     default:
 	parse_error_expect(sym, S_host, S_device, S_parent, S_authentication, S_permit,
 			   S_bug, S_pap, S_address, S_key, S_motd, S_welcome, S_skip,
