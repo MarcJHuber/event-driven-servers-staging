@@ -1030,6 +1030,43 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak)
 	cleanup(ctx, -1);
 	return -1;
     }
+
+    // RFC 2866 section 3 defines the Request Authenticator of an
+    // Accounting-Request as
+    // MD5(Code + Identifier + Length + 16 zero octets + Attributes + Secret).
+    // A request that does not verify against any configured RADIUS key is not
+    // authentic and is discarded without a reply, as for a
+    // Message-Authenticator mismatch. Not applicable to RADIUS/1.1 and (D)TLS.
+    if ((ctx->radius_1_1 == BISTATE_NO) && (pak->code == RADIUS_CODE_ACCOUNTING_REQUEST)
+#ifdef WITH_SSL
+	&& !ctx->tls
+#endif
+	) {
+	static const u_char zero[16] = { 0 };
+	struct tac_key *k;
+	for (k = ctx->host->radius_key; k; k = k->next) {
+	    u_char digest[MD5_LEN];
+	    struct iovec iov[4] = {
+		{.iov_base = pak,.iov_len = 4 },
+		{.iov_base = (void *) zero,.iov_len = 16 },
+		{.iov_base = RADIUS_DATA(pak),.iov_len = RADIUS_DATA_LEN(pak) },
+		{.iov_base = k->key,.iov_len = k->len }
+	    };
+	    md5v(digest, MD5_LEN, iov, 4);
+	    if (!memcmp(digest, pak->authenticator, 16))
+		break;
+	}
+	if (!k) {
+	    report(NULL, LOG_INFO_KEY, ~0, "%s: Accounting-Request authenticator does not match any radius key", ctx->device_addr_ascii.txt);
+	    ctx->reset_tcp = BISTATE_YES;
+	    cleanup(ctx, -1);
+	    return -1;
+	}
+	if (k->warn && (k->warn <= io_now.tv_sec))
+	    report(NULL, LOG_INFO_KEY, ~0, "%s uses deprecated radius key (line %d)", ctx->device_addr_ascii.txt, k->line);
+	ctx->key = k;
+	ctx->key_fixed = BISTATE_YES;
+    }
 #ifdef WITH_SSL
 // The Message-Authenticator attribute is mandatory for RADIUS BLAST mitigation (but optional with TLS/DTLS)
     int message_authenticator_required = ctx->aaa_protocol != S_radius_dtls && ctx->aaa_protocol != S_radius_tls &&
