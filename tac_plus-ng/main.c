@@ -1014,7 +1014,8 @@ static void accept_control_tls(struct context *ctx, int cur)
 		const u_char *data = ASN1_STRING_get0_data(serial_asn1);
 		int data_len = ASN1_STRING_get_length(serial_asn1);
 #endif
-		for (int i = 0; i < data_len; i++) {
+		char *end = buf + sizeof(buf);
+		for (int i = 0; i < data_len && b < end - 3; i++) {
 		    *b++ = hex[data[i] >> 4];
 		    *b++ = hex[data[i] & 0xf];
 		}
