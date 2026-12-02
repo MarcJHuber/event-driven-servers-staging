@@ -584,8 +584,6 @@ static int aaa_authc_radius(struct aaa *aaa, char *user, char *remoteaddr, char 
 	    t += 4;
 	}
 
-	u_char *t_start = t;
-
 	if (attr->type == S_integer || attr->type == S_time || attr->type == S_enum) {
 	    u_int u;
 	    if (isdigit(*v_str)) {
@@ -630,8 +628,8 @@ static int aaa_authc_radius(struct aaa *aaa, char *user, char *remoteaddr, char 
 	    memcpy(t, ipv6, 16);
 	    t += 16;
 	}
-	if (vlenp)
-	    *vlenp = t - t_start;
+	if (vlenp)		// type, length and vendor id of the Vendor-Specific attribute, then the attribute
+	    *vlenp = t - vlenp + 1;
     }
 
     opkt->length = htons(t - (u_char *) opkt);
@@ -826,8 +824,6 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
 	    t += 4;
 	}
 
-	u_char *t_start = t;
-
 	if (attr->type == S_integer || attr->type == S_time || attr->type == S_enum) {
 	    u_int u;
 	    if (isdigit(*v_str)) {
@@ -872,8 +868,8 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
 	    memcpy(t, ipv6, 16);
 	    t += 16;
 	}
-	if (vlenp)
-	    *vlenp = t - t_start;
+	if (vlenp)		// type, length and vendor id of the Vendor-Specific attribute, then the attribute
+	    *vlenp = t - vlenp + 1;
     }
 
     opkt->length = htons(t - (u_char *) opkt);

@@ -299,8 +299,11 @@ class RequestSize(unittest.TestCase):
 
     ADDRESS = "127.0.0.1"
 
-    def send(self, mode, attributes):
-        """tactester against a server that answers one request: its output lines and the size of the request."""
+    def send(self, mode, attributes, requests=None):
+        """tactester against a server that answers one request: its output lines and the size of the request.
+
+        requests, a list, gets the request.
+        """
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.addCleanup(sock.close)
         sock.bind((self.ADDRESS, 0))
@@ -313,6 +316,8 @@ class RequestSize(unittest.TestCase):
             except socket.timeout:
                 return
             sizes.append(len(req))
+            if requests is not None:
+                requests.append(req)
             attrs = bytes([radius.MESSAGE_AUTHENTICATOR, 18]) + bytes(16)
             code = ACCESS_ACCEPT if mode == "authc" else ACCOUNTING_RESPONSE
             head = struct.pack("!BBH", code, req[1], radius.HEADER_LEN + len(attrs))
@@ -362,6 +367,21 @@ class RequestSize(unittest.TestCase):
             with self.subTest(mode=mode):
                 lines, sizes = self.send(mode, self.fill(mode, 4096 + 18 + 1))
                 self.assertEqual((lines, sizes), ([mode + " nak"], []))
+
+    def test_vendor_specific_attribute(self):
+        """The length of a Vendor-Specific attribute counts its type, length and vendor id (RFC 2865 5.26)."""
+        for mode in ("authc", "acct"):
+            with self.subTest(mode=mode):
+                requests = []
+                lines, _ = self.send(mode, ["Cisco:Cisco-AVPair=ab"], requests)
+                self.assertEqual(lines[0], mode + " ack", lines)
+                attrs, vsa = requests[0][radius.HEADER_LEN:], None
+                while len(attrs) >= 2 and attrs[1] >= 2:
+                    if attrs[0] == 26:
+                        vsa = attrs[:attrs[1]]
+                    attrs = attrs[attrs[1]:]
+                # type 26, length 10, vendor 9, then Cisco-AVPair (1), length 4, "ab"
+                self.assertEqual(vsa, bytes([26, 10]) + struct.pack("!I", 9) + bytes([1, 4]) + b"ab")
 
     def test_attributes_past_the_buffer(self):
         """The attributes alone are longer than the 4096 bytes of the packet buffer."""
