@@ -1454,6 +1454,8 @@ class Pkcs11(TlsTestCase):
         """load_cert_from_token() (now load_chain_from_token()) went on with the NULL store of a failed OSSL_STORE_open()."""
         code, out = self.parse(self.uri(self.ca.path("no-such.crt")), self.uri(self.ca.server[1]))
         self.assertEqual(code, 78, out)
+        self.assertIn("realm default: tls cert-file: OSSL_STORE_open() of the URI: ", out)    # the reason, not only "no certificate"
+        self.assertNotIn("no-such.crt", out)
 
     def test_pin_for_the_tls_and_the_dtls_context(self):
         """ssl_init() erased the PIN after the key of the TLS context, and the DTLS context got an empty PIN."""
@@ -1479,6 +1481,44 @@ class Pkcs11(TlsTestCase):
         code, out = self.parse(self.ca.server[0], self.uri(bad_then_key), options=("-d", "2", "-D"))
         self.assertEqual(code, 0, out[-500:])
         self.assertEqual(out.count("OSSL_STORE_load()"), 2, out[-800:])     # the key of the TLS and of the DTLS context
+
+    def unreadable_then(self, name, path):
+        """A token file: two objects that do not decode, then the objects of path."""
+        bad = "-----BEGIN CERTIFICATE-----\n" + "A" * 64 + "\n-----END CERTIFICATE-----\n"
+        with open(path) as f, open(self.ca.path(name), "w") as out:
+            out.write(bad + bad + f.read())
+        return self.uri(self.ca.path(name))
+
+    def test_certificate_after_unreadable_objects(self):
+        """load_chain_from_token() stopped at an object that did not load, and logged no reason."""
+        cert = self.unreadable_then("bad-then-cert.pem", self.ca.server[0])
+        code, out = self.parse(cert, self.ca.server[1], options=("-d", "2", "-D"))
+        self.assertEqual(code, 0, out[-500:])
+        self.assertEqual(out.count("tls cert-file: OSSL_STORE_load()"), 2, out[-800:])    # the TLS and the DTLS context
+
+    def test_ca_after_unreadable_objects(self):
+        ca = self.unreadable_then("bad-then-ca.pem", self.ca.cert)
+        code, out = self.parse(self.ca.server[0], self.ca.server[1], ca=ca, options=("-d", "2", "-D"))
+        self.assertEqual(code, 0, out[-500:])
+        self.assertEqual(out.count("tls ca-file: OSSL_STORE_load()"), 2, out[-800:])
+        self.assertTrue(self.handshake(self.ca.server[0], self.ca.server[1], ca=ca))
+
+    def test_error_of_an_object_after_the_ca_is_not_reported_for_the_key(self):
+        """Only the first object that did not load was read off the OpenSSL queue, so the key error showed the reason of the second."""
+        bad = "-----BEGIN CERTIFICATE-----\n" + "A" * 64 + "\n-----END CERTIFICATE-----\n"
+        ca = self.ca.path("ca-then-bad.pem")
+        with open(self.ca.cert) as f, open(ca, "w") as out:
+            out.write(f.read() + bad + bad)
+        code, out = parse_realm(self.ca, tls_realm(cert=self.ca.server[0], key="/nonexistent/server.key", ca=self.uri(ca),
+                                                   passphrase="1234"))
+        self.assertEqual(code, 78, out[-500:])
+        line = [l for l in out.splitlines() if 'tls key-file "/nonexistent/server.key"' in l]
+        self.assertEqual(len(line), 1, out[-800:])
+        self.assertIn("No such file or directory", line[0])
+
+    def test_chain_after_unreadable_objects(self):
+        sub, leaf = self.sub_ca()
+        self.assertTrue(self.handshake(leaf[0], leaf[1], chain=self.unreadable_then("bad-then-sub.pem", sub[0])))
 
     def test_key_uri_in_the_log_without_its_pin(self):
         """A key URI that does not open is not logged: it can hold a "pin-value", as a query attribute (RFC 7512) or as

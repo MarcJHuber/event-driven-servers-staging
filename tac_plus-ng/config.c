@@ -6846,7 +6846,7 @@ X509 *load_cert_from_token(const char *pkcs11_uri, UI_METHOD *ui_method, struct 
 }
 #endif
 
-static STACK_OF(X509) *load_chain_from_token(const char *uri, UI_METHOD *ui_method, struct realm *r)
+static STACK_OF(X509) *load_chain_from_token(const char *uri, const char *directive, UI_METHOD *ui_method, struct realm *r)
 {
     STACK_OF(X509) *certs = sk_X509_new_null();
     if (!certs) {
@@ -6854,15 +6854,23 @@ static STACK_OF(X509) *load_chain_from_token(const char *uri, UI_METHOD *ui_meth
     }
 
     OSSL_STORE_CTX *store = OSSL_STORE_open(uri, ui_method, r, NULL, NULL);
-    if (!store) {
+    if (!store) {		// the message has no URI: it can hold a "pin-value" (RFC 7512)
+	report(NULL, LOG_ERR, ~0, "realm %s: %s: OSSL_STORE_open() of the URI: %s", r->name.txt, directive, tls_error());
 	sk_X509_free(certs);
 	return NULL;
     }
 
-    while (!OSSL_STORE_eof(store) && !OSSL_STORE_error(store)) {
+    int logged = 0;
+    while (!OSSL_STORE_eof(store)) {
+	ERR_clear_error();
 	OSSL_STORE_INFO *info = OSSL_STORE_load(store);
 	if (!info) {
-	    break;
+	    // as in load_key_from_token(): an object that does not load, the next one can be a certificate
+	    if (OSSL_STORE_error(store) && !logged) {
+		report(NULL, LOG_ERR, ~0, "realm %s: %s: OSSL_STORE_load(): %s", r->name.txt, directive, tls_error());
+		logged = 1;
+	    }
+	    continue;
 	}
 
 	if (OSSL_STORE_INFO_get_type(info) == OSSL_STORE_INFO_CERT) {
@@ -6881,13 +6889,8 @@ static STACK_OF(X509) *load_chain_from_token(const char *uri, UI_METHOD *ui_meth
 	OSSL_STORE_INFO_free(info);
     }
 
-    if (OSSL_STORE_error(store)) {
-	OSSL_STORE_close(store);
-	sk_X509_pop_free(certs, X509_free);
-	return NULL;
-    }
-
     OSSL_STORE_close(store);
+    ERR_clear_error();		// the errors of the objects after the first one that did not load
     return certs;
 }
 
@@ -7115,7 +7118,7 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	// CA
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
 	if (have_pkcs11_ca) {
-	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cafile, ui_method, r);
+	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cafile, "tls ca-file", ui_method, r);
 	    int num_certs = 0;
 	    if (certs)
 		num_certs = sk_X509_num(certs);
@@ -7161,7 +7164,7 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	// Cert
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
 	if (have_pkcs11_cert) {
-	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cert, ui_method, r);
+	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cert, "tls cert-file", ui_method, r);
 	    int num_certs = 0;
 	    if (certs)
 		num_certs = sk_X509_num(certs);
@@ -7201,7 +7204,7 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	// Cert chain
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
 	if (have_pkcs11_cert_chain) {
-	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cert_chain, ui_method, r);
+	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cert_chain, "tls cert-chain", ui_method, r);
 	    int num_certs = 0;
 	    if (certs)
 		num_certs = sk_X509_num(certs);
