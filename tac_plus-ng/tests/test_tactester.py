@@ -26,6 +26,7 @@ DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 SECRET = "radsecret"
 NAS = "127.0.0.6"
 ACCESS_ACCEPT = 2
+ACCOUNTING_RESPONSE = 5
 
 POLICY = """
 	include = "@DICTIONARY@"
@@ -227,6 +228,91 @@ id = tactester {
         self.assertEqual(p.returncode, 255, out)
         self.assertIn("Connection setup failed", out)
         self.assertNotRegex(out, r"Sanitizer|runtime error:")
+
+
+@unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
+class RequestSize(unittest.TestCase):
+    """tactester sends a request of up to 4096 bytes (RFC 2865 3) and refuses a larger one before it writes it."""
+
+    ADDRESS = "127.0.0.1"
+
+    def send(self, mode, attributes):
+        """tactester against a server that answers one request: its output lines and the size of the request."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        sock.bind((self.ADDRESS, 0))
+        sock.settimeout(5)
+        sizes = []
+
+        def answer():
+            try:
+                req, peer = sock.recvfrom(65536)
+            except socket.timeout:
+                return
+            sizes.append(len(req))
+            attrs = bytes([radius.MESSAGE_AUTHENTICATOR, 18]) + bytes(16)
+            code = ACCESS_ACCEPT if mode == "authc" else ACCOUNTING_RESPONSE
+            head = struct.pack("!BBH", code, req[1], radius.HEADER_LEN + len(attrs))
+            mac = hmac.new(SECRET.encode(), head + req[4:20] + attrs, hashlib.md5).digest()
+            attrs = attrs[:2] + mac
+            auth = hashlib.md5(head + req[4:20] + attrs + SECRET.encode()).digest()
+            sock.sendto(head + auth + attrs, peer)
+
+        t = threading.Thread(target=answer, daemon=True)
+        t.start()
+        args = ["-m", mode, "-u", "alice"] + (["-p", "alicepw"] if mode == "authc" else []) + attributes
+        with tempfile.TemporaryDirectory() as tmp:
+            lines = run_tactester(self, tmp, self.ADDRESS, sock.getsockname()[1], *args)
+        t.join(10)
+        return lines, sizes
+
+    def fill(self, mode, size):
+        """Class attributes that make the request of mode size bytes long."""
+        _, sizes = self.send(mode, ["Class=x"])
+        self.assertEqual(len(sizes), 1)
+        room = size - sizes[0] + 3          # "Class=x" is 3 bytes
+        attributes = []
+        while room:
+            n = min(room, 255)
+            if room - n in (1, 2):          # an attribute has at least 3 bytes
+                n = room - 3
+            attributes.append("Class=" + "x" * (n - 2))
+            room -= n
+        return attributes
+
+    def test_request_of_4096_bytes(self):
+        for mode in ("authc", "acct"):
+            with self.subTest(mode=mode):
+                lines, sizes = self.send(mode, self.fill(mode, 4096))
+                self.assertEqual(sizes, [4096], lines)
+                self.assertEqual(lines[0], mode + " ack", lines)
+
+    def test_request_of_4097_bytes(self):
+        for mode in ("authc", "acct"):
+            with self.subTest(mode=mode):
+                lines, sizes = self.send(mode, self.fill(mode, 4097))
+                self.assertEqual((lines, sizes), ([mode + " nak"], []))
+
+    def test_attributes_one_byte_past_the_buffer(self):
+        """The attributes end one byte after the 4096 bytes of the packet buffer (the check of each attribute)."""
+        for mode in ("authc", "acct"):
+            with self.subTest(mode=mode):
+                lines, sizes = self.send(mode, self.fill(mode, 4096 + 18 + 1))
+                self.assertEqual((lines, sizes), ([mode + " nak"], []))
+
+    def test_attributes_past_the_buffer(self):
+        """The attributes alone are longer than the 4096 bytes of the packet buffer."""
+        for mode in ("authc", "acct"):
+            with self.subTest(mode=mode):
+                lines, sizes = self.send(mode, ["Class=" + "x" * 253] * 20)
+                self.assertEqual((lines, sizes), ([mode + " nak"], []))
+
+    def test_value_longer_than_an_attribute(self):
+        """253 bytes is the longest value: the length field of an attribute has one byte."""
+        for mode in ("authc", "acct"):
+            with self.subTest(mode=mode):
+                lines, sizes = self.send(mode, ["Class=" + "x" * 254])
+                self.assertEqual((lines, sizes), ([mode + " nak"], []))
 
 
 if __name__ == "__main__":

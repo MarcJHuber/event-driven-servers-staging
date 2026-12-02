@@ -568,6 +568,12 @@ static int aaa_authc_radius(struct aaa *aaa, char *user, char *remoteaddr, char 
 	    exit(-1);
 	}
 
+	// an attribute has a one-byte length, and the packet ends at RAD_PAK_MAX
+	size_t vlen = attr->type == S_string_keyword ? strlen(v_str) : attr->type == S_ipv6addr ? 16 : 4;
+	size_t alen = (*vid_str ? 6 : 0) + 2 * dict->type_len + vlen;
+	if (alen > 255 || alen > (size_t) ((u_char *) opkt + RAD_PAK_MAX - t))
+	    return -1;
+
 	u_char *vlenp = NULL;
 	if (*vid_str) {
 	    *t++ = RADIUS_A_VENDOR_SPECIFIC;
@@ -630,7 +636,7 @@ static int aaa_authc_radius(struct aaa *aaa, char *user, char *remoteaddr, char 
 
     opkt->length = htons(t - (u_char *) opkt);
     if (!radius11) {
-	if (t + 18 - (u_char *) opkt >= RAD_PAK_MAX)
+	if ((size_t) (t - (u_char *) opkt) + 18 > RAD_PAK_MAX)
 	    return -1;
 	*t++ = RADIUS_A_MESSAGE_AUTHENTICATOR;
 	*t++ = 18;
@@ -804,6 +810,12 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
 	    exit(-1);
 	}
 
+	// an attribute has a one-byte length, and the packet ends at RAD_PAK_MAX
+	size_t vlen = attr->type == S_string_keyword ? strlen(v_str) : attr->type == S_ipv6addr ? 16 : 4;
+	size_t alen = (*vid_str ? 6 : 0) + 2 * dict->type_len + vlen;
+	if (alen > 255 || alen > (size_t) ((u_char *) opkt + RAD_PAK_MAX - t))
+	    return -1;
+
 	u_char *vlenp = NULL;
 	if (*vid_str) {
 	    *t++ = RADIUS_A_VENDOR_SPECIFIC;
@@ -866,7 +878,7 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
 
     opkt->length = htons(t - (u_char *) opkt);
     if (!radius11) {
-	if (t + 18 - (u_char *) opkt >= RAD_PAK_MAX)
+	if ((size_t) (t - (u_char *) opkt) + 18 > RAD_PAK_MAX)
 	    return -1;
 	*t++ = RADIUS_A_MESSAGE_AUTHENTICATOR;
 	*t++ = 18;
