@@ -69,6 +69,11 @@ POLICY = CONNECTION_LOG + """
 		key = new
 		key = old
 	}
+	device legacy {
+		address = 127.0.0.32
+		key = right
+		bug compatibility = 64
+	}
 	user alice {
 		password login = clear alicepw
 		password pap = login
@@ -154,6 +159,13 @@ class ConnectionLogHint(HintMixin, DaemonTestCase):
                 hint = self.stop_hint(self.request(kind, flags=tacacs.FLAG_UNENCRYPTED))
                 self.assertEqual(hint, "unobfuscated packet")
 
+    def test_unobfuscated_packet_with_bug_compatibility(self):
+        """"bug compatibility = 64" (CLIENT_BUG_NOT_OBFUSCATED) takes the packet: served, no hint."""
+        for kind in ("authen", "author", "acct"):
+            with self.subTest(kind=kind):
+                hint = self.stop_hint(self.request(kind, source="127.0.0.32", flags=tacacs.FLAG_UNENCRYPTED))
+                self.assertEqual(hint, "")
+
     def test_key_rotation(self):
         """The second key decodes the packet: no mismatch, the request is served."""
         for key in ("new", "old"):
@@ -203,6 +215,37 @@ class ConnectionLogHintTls(HintMixin, TlsTestCase):
             with self.connect_tls() as c:
                 self.assertTrue(c.pap("alice", "alicepw").ok)
         self.assertEqual(self.stop_hint(client), "")
+
+
+class ConnectionLogHintTlsObfuscated(HintMixin, TlsTestCase):
+    """"bug compatibility = 4" (CLIENT_BUG_TLS_OBFUSCATED): obfuscation over TLS, e.g. behind a TLS proxy.
+
+    The packets are deobfuscated with the key of the device the address picked,
+    so the key decides: the right key leaves no hint, a wrong one is a key
+    mismatch.
+    """
+
+    LISTEN = {"tls": "tls = yes"}
+    BODY = TLS_REALM + CONNECTION_LOG + """
+	device certnas.tactest {
+		bug compatibility = 4
+	}
+""" + policy(devices=("certnas.tactest",))
+
+    def obfuscated(self, key):
+        def client():
+            with self.connect_tls() as c:
+                pkt = tacacs.Packet.authen_start(user="alice", data="alicepw", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                                 version=tacacs.VERSION_ONE)
+                c.send_raw(pkt.encode(key))
+                c.recv()
+        return client
+
+    def test_right_key(self):
+        self.assertEqual(self.stop_hint(self.obfuscated("tactest")), "")
+
+    def test_wrong_key(self):
+        self.assertEqual(self.stop_hint(self.obfuscated("wrong")), "key mismatch")
 
 
 if __name__ == "__main__":
