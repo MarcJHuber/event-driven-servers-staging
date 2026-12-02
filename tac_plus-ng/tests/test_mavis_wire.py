@@ -390,6 +390,71 @@ class ExternalMtRestartWithQueue(DaemonTestCase):
         self.assertLess(in_pipe, wire_bytes // 2, (in_pipe, wire_bytes))
 
 
+# answers each request with a malformed answer (a NUL) without a serial; argv[1]: a file with one line for each answer
+NO_SERIAL_BACKEND = r"""
+import os, struct, sys
+
+def exact(n):
+    buf = b""
+    while len(buf) < n:
+        part = os.read(0, n - len(buf))
+        if not part:
+            sys.exit(0)
+        buf += part
+    return buf
+
+while True:
+    magic, length, _ = struct.unpack("!III", exact(12))
+    exact(length)
+    out = b"6 ACK\n1 \"cn=blocked,dc=example\"\0\n"
+    # before the answer: the daemon can throttle before this child runs again
+    with open(sys.argv[1], "a") as f:
+        f.write("%d\n" % os.getpid())
+    os.write(1, struct.pack("!III", magic, len(out), 0) + out)
+"""
+
+@unittest.skipUnless(os.path.exists(os.path.join(prefix(), "lib", "mavis", "libmavis_external-mt.so")),
+                     "configure builds external-mt only if it finds pthread")
+class ExternalMtThrottled(DaemonTestCase):
+    """external-mt answers a request with a backend error while it cannot start a child; it does not keep it.
+
+    Each child exits at the first byte of a request, so the module starts new children until it throttles.
+    """
+
+    CONFIG = None
+
+    def test_throttled_respawn(self):
+        # check=False: the children of the backend exit on purpose
+        d = self.start_daemon(f"""
+	mavis module = external-mt {{
+		exec = "{sys.executable}" "{sys.executable}" "-c" "import os; os.read(0, 1)"
+	}}
+""" + BACKEND + PERMIT, check=False)
+        # the first request is in the queue when the respawn throttles, the second comes in after it
+        for login in ("queued", "after"):
+            with self.subTest(login=login), d.connect(timeout=20) as c:
+                r = c.pap("alice", "pw")
+                self.assertEqual((r.status_name, r.server_msg), ("ERROR", "Authentication backend failure."), r)
+
+    def test_throttled_after_answers_without_a_serial(self):
+        # each answer restarts the child; the request is a backend error when the restarts throttle
+        backend = self.scratch_file("backend.py", NO_SERIAL_BACKEND)
+        answers = self.scratch_file("answers", "")
+        # check=False: the module stops the children of the backend
+        d = self.start_daemon(f"""
+	mavis module = external-mt {{
+		exec = "{sys.executable}" "{sys.executable}" "{backend}" "{answers}"
+	}}
+""" + BACKEND + PERMIT, check=False)
+        with d.connect(timeout=20) as c:
+            r = c.pap("alice", "pw")
+            self.assertEqual((r.status_name, r.server_msg), ("ERROR", "Authentication backend failure."), r)
+        # the error comes from the throttle: 30 children in 30 seconds, each with one malformed answer
+        with open(answers) as f:
+            pids = f.read().split()
+        self.assertEqual((len(pids), len(set(pids))), (30, 30))
+
+
 LIBMAVIS = os.path.join(prefix(), "lib", "libmavis.so")
 AV_A_MEMBEROF, AV_A_RESULT, AV_A_SERIAL, AV_A_TACMEMBER, AV_A_ARRAYSIZE = 1, 6, 21, 47, 56
 

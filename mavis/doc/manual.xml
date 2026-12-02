@@ -700,6 +700,9 @@ cache expire FTP = 0</screen>
             it exits. The <emphasis>remote</emphasis> module ignores the answer, as if no answer comes.</para>
           </listitem>
         </itemizedlist>
+        <para>When the backends of the <emphasis>external-mt</emphasis> module exit 30 times in 30 seconds, the
+        module does not start a new backend for some seconds. In that time, each request gets a backend error. A
+        fallback applies if it is configured.</para>
         <section>
           <title>Configuration directives</title>
           <para>The following configuration directives are available:</para>

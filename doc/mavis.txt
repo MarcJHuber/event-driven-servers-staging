@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: bb80cbe515bf008e56366acf2ee42ca0a3f1b62d $
+   $Id: e94f9c0bd3c4829690beaea9685692875025d887 $
      __________________________________________________________
 
    Table of Contents
@@ -538,6 +538,11 @@ cache expire FTP = 0
        request. The external and external-mt modules restart the
        backend, as if it exits. The remote module ignores the
        answer, as if no answer comes.
+
+   When the backends of the external-mt module exit 30 times in 30
+   seconds, the module does not start a new backend for some
+   seconds. In that time, each request gets a backend error. A
+   fallback applies if it is configured.
      __________________________________________________________
 
 5.2.5.1. Configuration directives
