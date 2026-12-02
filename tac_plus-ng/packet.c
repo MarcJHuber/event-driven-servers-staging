@@ -684,9 +684,10 @@ void tac_read(struct context *ctx, int cur)
 		return; \
 	}
 
-    // auto-detect radius
-    if (rad_dict_initialized() && ctx->aaa_protocol != S_tacacs_tcp && ctx->aaa_protocol != S_tacacs_tls && ctx->hdroff > 0
-	&& ctx->hdr.tac.version < TAC_PLUS_MAJOR_VER) {
+    // auto-detect radius, unless an earlier packet was TACACS+. aaa_protocol can't tell: a
+    // listener "aaa.protocol = tacacs.*" sets it before the first packet, and RADIUS on that
+    // listener has to reach CHECK_PROTOCOL to be rejected as such.
+    if (rad_dict_initialized() && !ctx->tacacs_seen && ctx->hdroff > 0 && ctx->hdr.tac.version < TAC_PLUS_MAJOR_VER) {
 #ifdef WITH_SSL
 	if (ctx->tls) {
 	    int ssl_version = SSL_version(ctx->tls);
@@ -783,6 +784,7 @@ void tac_read(struct context *ctx, int cur)
 	CHECK_PROTOCOL(tacacs_tcp, "tacacs.tcp");
 	ctx->aaa_protocol = S_tacacs_tcp;
     }
+    ctx->tacacs_seen = BISTATE_YES;
 
     if ((ctx->hdr.tac.version & TAC_PLUS_MAJOR_VER_MASK) != TAC_PLUS_MAJOR_VER) {
 	report(NULL, LOG_ERR, ~0, "%s: Illegal major version specified: found %d wanted %d", ctx->device_addr_ascii.txt, ctx->hdr.tac.version,
