@@ -7,6 +7,7 @@ length wrapped, so the walk went on through the uninitialized reply
 buffer.
 """
 
+import base64
 import hashlib
 import hmac
 import os
@@ -159,12 +160,35 @@ class RadiusDtlsPskDefaultCiphers(DaemonTestCase):
 	}
 """ % PSK_KEY + POLICY
 
+    ACCEPT = ["authc ack", "Reply-Message=first", "Reply-Message=second", "Login-TCP-Port=2323",
+              "Message-Authenticator=..."]
+
+    def login(self, client):
+        return run_tactester(self, self.daemon.tmp, self.daemon.address, self.daemon.ports["dtls"], "-m", "authc",
+                             "-u", "alice", "-p", "alicepw", client=client, server="radius.dtls")
+
     def test_access_accept(self):
-        lines = run_tactester(self, self.daemon.tmp, self.daemon.address, self.daemon.ports["dtls"], "-m", "authc",
-                              "-u", "alice", "-p", "alicepw", client=DTLS_PSK_CLIENT, server="radius.dtls")
-        self.assertEqual(lines,
-                         ["authc ack", "Reply-Message=first", "Reply-Message=second", "Login-TCP-Port=2323",
-                          "Message-Authenticator=..."])
+        self.assertEqual(self.login(DTLS_PSK_CLIENT), self.ACCEPT)
+
+    def test_base64_key(self):
+        """The same key as base64: tactester uses the decoded bytes, not the base64 text."""
+        key = base64.b64encode(bytes.fromhex(PSK_KEY)).decode()
+        client = DTLS_PSK_CLIENT.replace("hex " + PSK_KEY, "base64 '%s'" % key)
+        self.assertEqual(self.login(client), self.ACCEPT)
+
+    def test_hex_key_of_another_server(self):
+        """The hex key of a server that -s does not select does not replace the key of the selected server."""
+        client = DTLS_PSK_CLIENT.replace("\n}\n", """
+	server other {
+		protocol = radius.dtls
+		destination address = @ADDRESS@
+		destination port = @PORT@
+		tls psk id = other
+		tls psk key = hex ffffffffffffffffffffffffffffffff
+	}
+}
+""")
+        self.assertEqual(self.login(client), self.ACCEPT)
 
 
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
