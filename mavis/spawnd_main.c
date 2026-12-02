@@ -352,10 +352,15 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	    unlink(ctx->sa.sun.sun_path);
 #endif				/* AF_UNIX */
 
+	// a listener that is not in its VRF takes the clients of the default VRF: it is not bound at all
+	int vrf_failed = 0;
 #ifdef VRF_BINDTODEVICE
 	if (ctx->vrf && (ctx->sa.sa.sa_family == AF_INET || ctx->sa.sa.sa_family == AF_INET6)) {
-	    if (setsockopt(cur, SOL_SOCKET, SO_BINDTODEVICE, ctx->vrf, ctx->vrf_len))
-		logerr("setsockopt failed to set the VRF to \"%s\" [%s:%d]", ctx->vrf, __FILE__, __LINE__);
+	    if (setsockopt(cur, SOL_SOCKET, SO_BINDTODEVICE, ctx->vrf, ctx->vrf_len)) {
+		vrf_failed = 1;
+		if (!ctx->logged_retry)
+		    logerr("setsockopt failed to set the VRF to \"%s\" [%s:%d]", ctx->vrf, __FILE__, __LINE__);
+	    }
 	}
 #endif
 #if defined(VRF_RTABLE) || defined(VRF_SETFIB)
@@ -369,8 +374,11 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 #ifdef VRF_SETFIB
 			   SO_SETFIB
 #endif
-			   , &opt, optlen))
-		logerr("setsockopt failed to set the VRF to \"%d\" [%s:%d]", ctx->vrf_id, __FILE__, __LINE__);
+			   , &opt, optlen)) {
+		vrf_failed = 1;
+		if (!ctx->logged_retry)
+		    logerr("setsockopt failed to set the VRF to \"%d\" [%s:%d]", ctx->vrf_id, __FILE__, __LINE__);
+	    }
 	}
 #endif
 #ifdef SOCKOPT_REUSEPORT
@@ -381,8 +389,8 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	}
 #endif
 	ctx->port = su_get_port(&ctx->sa);
-	if (su_bind(cur, &ctx->sa)) {
-	    if (!ctx->logged_retry)
+	if (vrf_failed || su_bind(cur, &ctx->sa)) {
+	    if (!ctx->logged_retry && !vrf_failed)
 		logerr("bind (%s:%d)", __FILE__, __LINE__);
 #ifdef AF_UNIX
 	    if (ctx->sa.sa.sa_family == AF_UNIX) {
