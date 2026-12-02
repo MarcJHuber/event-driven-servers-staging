@@ -427,7 +427,8 @@ static int conn_apply_tls_options(struct conn *conn)
         ":ECDHE-ECDSA-AES128-GCM-SHA256" //
         ":ECDHE-RSA-AES128-GCM-SHA256" //
         ":ECDHE-ECDSA-AES128-SHA256" //
-        ":ECDHE-RSA-AES128-SHA256";
+        ":ECDHE-RSA-AES128-SHA256" //
+        ":ECDHE-PSK-CHACHA20-POLY1305"; // for TLS 1.2 PSK without a certificate
     const char *cipher_suites = conn->tls_cipher_suites ? conn->tls_cipher_suites : // TLS1_3
         "TLS_AES_256_GCM_SHA384" //
         ":TLS_CHACHA20_POLY1305_SHA256" //

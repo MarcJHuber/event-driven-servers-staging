@@ -1011,6 +1011,41 @@ class RadiusOverDtlsPsk(TlsTestCase):
                 self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")
 
 
+class Tls12PskDefaultCiphers(TlsTestCase):
+    """TLS 1.2 and DTLS 1.2 PSK without "tls ciphers": the default list has a PSK cipher.
+
+    The default had ECDHE-ECDSA and ECDHE-RSA ciphers only, so a PSK
+    client without a certificate got "no shared cipher".
+    """
+
+    UDP = True
+    LISTEN = {"tls": "tls = yes tls psk = yes aaa.protocol = radius.tls",
+              "dtls": "protocol = UDP tls = yes tls psk = yes"}
+    BODY = PSK + DEVICES + RADSEC
+    CLIENTS = {}
+
+    @classmethod
+    def setUpClass(cls):
+        if not tls.dtls_client_available():
+            raise unittest.SkipTest("openssl s_client has no DTLS")
+        super().setUpClass()
+
+    def access_request(self, listener, version, secret, **kw):
+        sock = tls.SClientSocket((self.daemon.address, self.daemon.ports[listener]),
+                                 [version, "-psk_identity", "psknas", "-psk", PSK_KEY], timeout=10.0)
+        c = self.radius(secret, listener=listener, sock=sock, timeout=10.0, **kw)
+        try:
+            return c.access_request("alice", "alicepw").code_name
+        except (ConnectionError, radius.ProtocolError) as e:
+            self.fail("%s\n%s" % (e, sock.stderr()))
+
+    def test_radius_over_tls12(self):
+        self.assertEqual(self.access_request("tls", "-tls1_2", "radsec", tcp=True), "Access-Accept")
+
+    def test_radius_over_dtls12(self):
+        self.assertEqual(self.access_request("dtls", "-dtls1_2", "radius/dtls"), "Access-Accept")
+
+
 class DtlsAutoDetectWithoutContext(TlsTestCase):
     """"tls = auto" in a realm without a certificate or a PSK: the worker cannot take DTLS."""
 

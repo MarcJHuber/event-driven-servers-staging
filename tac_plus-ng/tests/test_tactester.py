@@ -70,16 +70,16 @@ id = tactester {
 """
 
 
-def run_tactester(test, tmp, address, port, *args):
-    """tactester as RADIUS/UDP client of address:port: its output lines."""
+def run_tactester(test, tmp, address, port, *args, client=CLIENT, server="radius.udp"):
+    """tactester as client of address:port, by default RADIUS/UDP: its output lines."""
     cfg = os.path.join(tmp, "tactester.cfg")
-    text = CLIENT
+    text = client
     for key, value in (("@DICTIONARY@", DICTIONARY), ("@ADDRESS@", address), ("@PORT@", str(port)),
                        ("@NAS@", NAS), ("@SECRET@", SECRET)):
         text = text.replace(key, value)
     with open(cfg, "w") as f:
         f.write(text)
-    p = subprocess.run([tactester.binary(), "-C", cfg, "-s", "radius.udp", *args], stdout=subprocess.PIPE,
+    p = subprocess.run([tactester.binary(), "-C", cfg, "-s", server, *args], stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=30, env=sanitizer_env(),
                        check=False)
     out = p.stdout.decode("utf-8", "replace")
@@ -126,6 +126,45 @@ class RadiusUdp(DaemonTestCase):
     def test_accounting_response_lists_no_attributes(self):
         self.assertEqual(self.client("-m", "acct", "-u", "alice", "Acct-Status-Type=Start"),
                          ["acct ack", "Message-Authenticator=..."])
+
+
+PSK_KEY = "0123456789abcdef0123456789abcdef"
+
+DTLS_PSK_CLIENT = """
+id = tactester {
+	include = "@DICTIONARY@"
+	server radius.dtls {
+		protocol = radius.dtls
+		destination address = @ADDRESS@
+		destination port = @PORT@
+		tls psk id = psknas
+		tls psk key = hex @PSK_KEY@
+		timeout = 5
+		retry = 0
+	}
+}
+""".replace("@PSK_KEY@", PSK_KEY)
+
+
+@unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
+class RadiusDtlsPskDefaultCiphers(DaemonTestCase):
+    """DTLS 1.2 PSK without "tls ciphers" on either side: the default TLS 1.2 lists share a PSK cipher."""
+
+    LISTEN = {"dtls": "protocol = UDP tls = yes tls psk = yes"}
+    CONFIG = """
+	tls psk = yes
+	device psknas {
+		tls psk id = psknas
+		tls psk key = hex %s
+	}
+""" % PSK_KEY + POLICY
+
+    def test_access_accept(self):
+        lines = run_tactester(self, self.daemon.tmp, self.daemon.address, self.daemon.ports["dtls"], "-m", "authc",
+                              "-u", "alice", "-p", "alicepw", client=DTLS_PSK_CLIENT, server="radius.dtls")
+        self.assertEqual(lines,
+                         ["authc ack", "Reply-Message=first", "Reply-Message=second", "Login-TCP-Port=2323",
+                          "Message-Authenticator=..."])
 
 
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
