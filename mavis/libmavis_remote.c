@@ -126,8 +126,13 @@ static struct remote_addr_s *av_recv(mavis_ctx * mcx, av_ctx * ac, int sock, soc
 #pragma GCC diagnostic pop
 	    if (ra->blowfish)
 		blowfish_dec(ra->blowfish, av_buffer, buflen);
-	    // with blowfish, the text ends with a NUL and the padding of the last block
-	    size_t len = ra->blowfish ? strnlen(av_buffer->s, (size_t) buflen) : (size_t) buflen;
+	    size_t len = (size_t) buflen;
+	    if (ra->blowfish) {
+		// av_send() encrypts the text and its NUL: a longer datagram has more text after a NUL, and is malformed
+		size_t t = strnlen(av_buffer->s, len);
+		if (t < len && blowfish_len(t + 1) == len)
+		    len = t;
+	    }
 	    *bad = av_wire_to_array(ac, av_buffer->s, len);
 	}
     }

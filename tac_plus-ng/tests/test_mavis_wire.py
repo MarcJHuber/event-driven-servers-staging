@@ -499,17 +499,47 @@ class WireToArray(unittest.TestCase):
         self.assertEqual((p.returncode, p.stdout), (0, b"[(6, b'ACK'), (21, b's1')]\n"), p.stderr)
 
 
+class Blowfish:
+    """The datagram encryption of av_send() (remote module, mavisd), through libmavis.so."""
+
+    def __init__(self, key):
+        lib = self.lib = ctypes.CDLL(LIBMAVIS)
+        lib.blowfish_init.restype = ctypes.c_void_p
+        lib.blowfish_init.argtypes = (ctypes.c_char_p, ctypes.c_size_t)
+        for f in (lib.blowfish_enc, lib.blowfish_dec):
+            f.restype = ctypes.c_size_t
+            f.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+        self.ctx = lib.blowfish_init(key, len(key))
+
+    def run(self, f, data):
+        # f works on whole blocks of u_int, and can go up to 16 bytes past data
+        buf = (ctypes.c_uint * (len(data) // 4 + 5))()
+        ctypes.memmove(buf, data, len(data))
+        return buf, f(self.ctx, buf, len(data))
+
+    def encrypt(self, text):
+        """The datagram of text, as av_send() makes it: text and its NUL."""
+        buf, n = self.run(self.lib.blowfish_enc, text + b"\0")
+        return ctypes.string_at(buf, n)
+
+    def decrypt(self, data):
+        buf, _ = self.run(self.lib.blowfish_dec, data)
+        return ctypes.string_at(buf, len(data)).split(b"\0")[0]
+
+
 @unittest.skipUnless(LINUX, "127.0.0.0/8 local addresses")
 class MalformedRemoteAnswer(DaemonTestCase):
     """The remote module refuses a reply datagram that is not whole attribute lines, as external and external-mt do."""
 
     CONFIG = None
 
-    def peer(self, last_line, result=b"ACK", first_line=b"", serial_line=None):
+    def peer(self, last_line, result=b"ACK", first_line=b"", serial_line=None, key=None, block_end=None):
         """A MAVIS peer on UDP that answers first_line, result (None: no RESULT), TACMEMBER admins and last_line.
 
-        serial_line: the serial line in this form (%s: the serial), after last_line.
+        serial_line: the serial line in this form (%s: the serial), after last_line. key: the blowfish key.
+        block_end: a CLASS line after last_line makes the length of the text and its NUL this value modulo 8.
         """
+        bf = Blowfish(key) if key else None
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.bind(("127.0.0.1", 0))
         sock.settimeout(0.2)
@@ -521,6 +551,8 @@ class MalformedRemoteAnswer(DaemonTestCase):
                     data, addr = sock.recvfrom(65536)
                 except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
                     continue
+                if bf:
+                    data = bf.decrypt(data)
                 av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
                 serial = av.pop(b"21") if serial_line else None
                 av[b"47"] = b"admins"
@@ -529,9 +561,12 @@ class MalformedRemoteAnswer(DaemonTestCase):
                 if result:
                     av[b"6"] = result
                 reply = first_line + b"".join(b"%s %s\n" % kv for kv in av.items()) + last_line
+                if block_end is not None:
+                    # the echoed TIMESTAMP changes the length of the text: the filler is from the real length
+                    reply += b"34 %s\n" % (b"x" * ((block_end - len(reply) - len(b"34 \n\0")) % 8))
                 if serial_line:
                     reply += serial_line % serial
-                sock.sendto(reply, addr)
+                sock.sendto(bf.encrypt(reply) if bf else reply, addr)
 
         t = threading.Thread(target=serve, daemon=True)
         t.start()
@@ -540,10 +575,11 @@ class MalformedRemoteAnswer(DaemonTestCase):
         self.addCleanup(stop.set)
         return sock.getsockname()[1]
 
-    def remote_daemon(self, port):
+    def remote_daemon(self, port, key=None):
+        blowfish = f"blowfish key = {key.decode()}" if key else ""
         return self.start_daemon(f"""
 	mavis module = remote {{
-		server {{ address = 127.0.0.1 port = {port} }}
+		server {{ address = 127.0.0.1 port = {port} {blowfish} }}
 		timeout = 5
 		tries = 1
 	}}
@@ -575,6 +611,21 @@ class MalformedRemoteAnswer(DaemonTestCase):
                                  ("byte above 0x7F", {"last_line": other + b"\xb9 x\n"}, "FAIL")):
             with self.subTest(reply=name):
                 self.assert_answer(self.remote_daemon(self.peer(**kw)), status)
+
+    @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
+    @unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
+                     "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon")
+    def test_blowfish_reply(self):
+        """With blowfish, only the padding of av_send() may follow the NUL of the text."""
+        key = b"tactest"
+        other = b'1 "cn=other,dc=example"\n'
+        for n in range(8):
+            with self.subTest(reply="whole", block_end=n):
+                port = self.peer(other, key=key, block_end=n)
+                self.assert_answer(self.remote_daemon(port, key), "PASS")
+        with self.subTest(reply="whole lines after a NUL"):
+            port = self.peer(other + b'\0\n1 "cn=blocked,dc=example"\n', key=key)
+            self.assert_answer(self.remote_daemon(port, key), "FAIL")
 
     def test_sync_reply_without_a_final_lf(self):
         """mavistest calls the remote module without an event loop: a reply with "6 ACK" and no final LF is refused."""
