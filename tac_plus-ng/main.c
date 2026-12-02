@@ -508,6 +508,18 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
 	cleanup_spawnd(ctx_spawnd, 0);
 }
 
+// Drop the connection from the event loop: the caller can still use ctx (tac_read() after a reply).
+void cleanup_later(struct context *ctx)
+{
+    if (ctx->sock > -1) {
+	io_clr_i(ctx->io, ctx->sock);
+	io_clr_o(ctx->io, ctx->sock);
+    }
+    ctx->dying = 1;
+    io_sched_del(ctx->io, ctx, (void *) cleanup);
+    io_sched_add(ctx->io, ctx, (void *) cleanup, 0, 0);
+}
+
 // Proxy structs from Willy Tarreau/HAProxy Technologies
 // https://www.haproxy.org/download/1.8/doc/proxy-protocol.txt
 

@@ -898,7 +898,7 @@ device router.example.com {
                   <entry>
                     <literal>${hint}</literal>
                   </entry>
-                  <entry><literal>added</literal>/<literal>replaced</literal> for authorization, informal text for accounting, error message for TLS failures</entry>
+                  <entry><literal>added</literal>/<literal>replaced</literal> for authorization, informal text for accounting, error message for TLS failures. In the <literal>CONN-STOP</literal> record of a TACACS+ connection: <literal>key mismatch</literal> (no key of the device decodes a packet: a wrong key, or a malformed packet), <literal>unobfuscated packet</literal> (<literal>TAC_PLUS_UNENCRYPTED_FLAG</literal> over TCP), <literal>obfuscated packet</literal> (obfuscation over TLS)</entry>
                 </row>
                 <row>
                   <entry><literal>${client.dnsname}</literal>, <literal>${nac-name}</literal> [deprecated]</entry>

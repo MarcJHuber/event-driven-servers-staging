@@ -167,7 +167,7 @@ void send_acct_reply(tac_session *session, u_char status, char *msg, char *data)
     memcpy(p, data, data_len);
 
     if (write_packet(session->ctx, pak))
-	cleanup(session->ctx, session->ctx->sock);
+	cleanup_later(session->ctx);
     else
 	cleanup_session(session, 1);
 }
@@ -273,7 +273,7 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
     log_exec(session, session->ctx, S_authorization, io_now.tv_sec);
 
     if (write_packet(session->ctx, pak))
-	cleanup(session->ctx, session->ctx->sock);
+	cleanup_later(session->ctx);
     else
 	cleanup_session(session, 1);
 }
@@ -373,12 +373,12 @@ void send_authen_reply(tac_session *session, int status, char *msg, int msg_len,
 
     if (session->authfail_delay && !(common_data.debug & DEBUG_TACTRACE_FLAG)) {
 	if (delay_packet(session->ctx, pak, session->authfail_delay)) {
-	    cleanup(session->ctx, session->ctx->sock);
+	    cleanup_later(session->ctx);
 	    return;
 	}
     } else {
 	if (write_packet(session->ctx, pak)) {
-	    cleanup(session->ctx, session->ctx->sock);
+	    cleanup_later(session->ctx);
 	    return;
 	}
     }
@@ -454,13 +454,13 @@ void rad_send_authen_reply(tac_session *session, u_char status, char *msg)
 	}
     }
     if (rad_send_reply(session, status))
-	cleanup(session->ctx, session->ctx->sock);
+	cleanup_later(session->ctx);
 }
 
 void rad_send_acct_reply(tac_session *session)
 {
     if (rad_send_reply(session, RADIUS_CODE_ACCOUNTING_RESPONSE))
-	cleanup(session->ctx, session->ctx->sock);
+	cleanup_later(session->ctx);
 }
 
 void rad_send_error(tac_session *session, uint32_t cause)
@@ -486,7 +486,7 @@ void rad_send_error(tac_session *session, uint32_t cause)
 	session->radius_data->data_len = data_len + 6;
     }
     if (rad_send_reply(session, RADIUS_CODE_PROTOCOL_ERROR))
-	cleanup(session->ctx, session->ctx->sock);
+	cleanup_later(session->ctx);
 }
 
 
@@ -886,6 +886,12 @@ void tac_read(struct context *ctx, int cur)
 	if (ctx->tls)
 	    ctx->unencrypted_flag = 1;
 #endif
+	// ${hint} of the CONN-STOP record
+	ctx->hint =
+#ifdef WITH_SSL
+	    ctx->tls ? "obfuscated packet" :
+#endif
+	    "unobfuscated packet";
 	switch (ctx->hdr.tac.type) {
 	case TAC_PLUS_AUTHEN:
 	    send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_ERROR, msg, 0, NULL, 0, 0);
@@ -947,6 +953,10 @@ void tac_read(struct context *ctx, int cur)
 
 	if (bogus && !ctx->unencrypted_flag && ((more_keys = ctx->key && !ctx->key_fixed && ctx->key->next)))
 	    continue;
+
+	// No key of the device decodes the packet. ${hint} of the CONN-STOP record.
+	if (bogus && !ctx->unencrypted_flag && ctx->key)
+	    ctx->hint = "key mismatch";
 
 	if ((common_data.debug | ctx->debug) & DEBUG_PACKET_FLAG)
 	    dump_nas_pak(session, bogus);
