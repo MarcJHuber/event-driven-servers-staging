@@ -15,6 +15,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 
 from tactest import LINUX, DaemonTestCase, dns, features, tacacs
@@ -167,6 +168,77 @@ class VrfListener(VrfTestCase):
             self.connect_vrf(49, "bluekey")
 
 
+PLAIN = """
+	device plain {
+		address = 10.10.10.0/24
+		key = plainkey
+	}
+	user alice {
+		password pap = clear plainpw
+	}
+""" + POLICY
+
+
+class VrfListenerUnknownVrf(VrfTestCase):
+    """A listener whose VRF does not exist is not bound: it does not take the clients of the default VRF."""
+
+    SPAWND = """
+	listen { address = 10.10.10.1 port = 49 vrf = vrf-none }
+	listen { address = 10.10.10.1 port = 50 vrf = vrf-blue }
+"""
+    CONFIG = REALMS + PLAIN
+
+    def test_client_in_the_default_vrf_does_not_reach_the_listener(self):
+        with self.assertRaises(ConnectionRefusedError):
+            self.connect_vrf(49, "plainkey")
+
+    def test_the_other_listeners_work(self):
+        c = self.connect_vrf(50, "bluekey", device=VRF)
+        self.assertEqual(c.pap("alice", "bluepw").status_name, "PASS")
+
+
+class VrfListenerLateVrf(VrfTestCase):
+    """With "bind retry delay", a listener whose VRF does not exist yet binds into it once it exists."""
+
+    LATE = "vrf-late"
+    SPAWND = f"\tlisten {{ address = 10.10.10.1 port = 49 vrf = {LATE} bind retry delay = 1 }}\n"
+    CONFIG = PLAIN
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            super().tearDownClass()
+        finally:
+            subprocess.run(["ip", "link", "del", cls.LATE], check=False, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+
+    def test_listener_binds_into_the_vrf_once_it_exists(self):
+        with self.assertRaises(ConnectionRefusedError):
+            self.connect_vrf(49, "plainkey")
+        late = f"""\
+link add {self.LATE} type vrf table 30
+link set {self.LATE} up
+link add late0 type dummy
+link set late0 master {self.LATE}
+addr add {ADDRESS}/24 dev late0
+link set late0 up
+"""
+        subprocess.run(["ip", "-batch", "-"], input=late.encode(), check=True)
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                c = self.connect_vrf(49, "plainkey", device=self.LATE)
+                break
+            except ConnectionRefusedError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.2)
+        self.assertEqual(c.pap("alice", "plainpw").status_name, "PASS")
+        # still not in the default VRF
+        with self.assertRaises(ConnectionRefusedError):
+            self.connect_vrf(49, "plainkey")
+
+
 class L3mdevAccept(VrfTestCase):
     """With net.ipv4.tcp_l3mdev_accept=1 a listener without "vrf" takes the clients of every VRF.
 
@@ -310,7 +382,8 @@ class DnsServersUnknownVrf(DnsTestCase):
 
 def load_tests(loader, tests, pattern):
     """The VRF tests only in the namespace; outside it, the test that runs the selected ones there."""
-    classes = [VrfListener, L3mdevAccept, DnsServersVrf, DnsServersVrfTwice, DnsServersUnknownVrf]
+    classes = [VrfListener, VrfListenerUnknownVrf, VrfListenerLateVrf, L3mdevAccept, DnsServersVrf,
+               DnsServersVrfTwice, DnsServersUnknownVrf]
     if os.environ.get(NETNS):
         return unittest.TestSuite(loader.loadTestsFromTestCase(cls) for cls in classes)
     test = Namespace("test_vrf_tests_in_a_network_namespace")

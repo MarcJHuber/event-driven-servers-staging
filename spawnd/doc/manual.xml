@@ -274,6 +274,8 @@ acl accept ::1</screen>
             </para>
             <para>Sets the VRF to <emphasis>id</emphasis> on systems that support it.
             <emphasis>id</emphasis> is the VRF name on Linux, or the numeric VRF id on OpenBSD.
+            A listener whose VRF can't be set (e.g. because it doesn't exist yet) is not bound, the same as on
+            <literal>bind</literal>(2) failure, and <literal>bind retry delay</literal> applies.
             </para>
           </listitem>
           <listitem>
