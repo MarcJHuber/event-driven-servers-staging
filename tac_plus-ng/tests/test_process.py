@@ -96,7 +96,9 @@ class ConnectionTimeouts(DaemonTestCase):
     fragment timeout to every connection without a partial packet, and a
     header without its body did not count as a partial packet. Devices
     did not inherit fragment timeout and stateless timeout (-1, so
-    expired at the first check). All connections start together, the
+    expired at the first check). A TCP connection that never sent a byte
+    had no idle time yet (last_io 0), so the first check closed it,
+    whatever the connection timeout. All connections start together, the
     test waits past the first check and looks at each of them.
     """
 
@@ -165,6 +167,8 @@ class ConnectionTimeouts(DaemonTestCase):
             "header only, fragment timeout 2": (self.partial("127.0.0.3", HEADER_LEN), True),
             "partial body, fragment timeout 2": (self.partial("127.0.0.3", HEADER_LEN + 4), True),
             "idle, fragment timeout 2": (self.complete("127.0.0.3"), False),
+            "silent, connection timeout 600": (self.connect(source="127.0.0.4"), False),
+            "silent, connection timeout 5": (self.connect(source="127.0.0.2"), True),
         }
         udp = {
             "udp, inherited stateless timeout 300": (self.udp("127.0.0.4"), False),
