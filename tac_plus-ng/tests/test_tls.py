@@ -1516,6 +1516,13 @@ class Pkcs11(TlsTestCase):
         self.assertEqual(len(line), 1, out[-800:])
         self.assertIn("No such file or directory", line[0])
 
+    def test_ca_uri_with_the_same_certificate_twice(self):
+        """X509_STORE_add_cert() returns 1 for a certificate that is already in the store."""
+        twice = self.ca.path("ca-twice.pem")
+        with open(self.ca.cert) as f, open(twice, "w") as out:
+            out.write(f.read() * 2)
+        self.assertTrue(self.handshake(self.ca.server[0], self.ca.server[1], ca=self.uri(twice)))
+
     def test_chain_after_unreadable_objects(self):
         sub, leaf = self.sub_ca()
         self.assertTrue(self.handshake(leaf[0], leaf[1], chain=self.unreadable_then("bad-then-sub.pem", sub[0])))

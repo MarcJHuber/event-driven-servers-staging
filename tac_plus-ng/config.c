@@ -7128,11 +7128,9 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	    for (int i = 0; i < num_certs; i++) {
 		X509 *ca = sk_X509_value(certs, i);
 		if (ca) {
-		    if (X509_STORE_add_cert(store, ca) == 1)
-			SSL_CTX_add_client_CA(ctx, ca);
-		    else {
-			// FIXME -- error out skip for != ERR_R_ALREADY_EXISTS ?
-		    }
+		    if (X509_STORE_add_cert(store, ca) != 1)	// a duplicate returns 1
+			tls_fatal(r, "tls ca-file: X509_STORE_add_cert: %s", tls_error());
+		    SSL_CTX_add_client_CA(ctx, ca);
 		}
 	    }
 	    sk_X509_pop_free(certs, X509_free);
