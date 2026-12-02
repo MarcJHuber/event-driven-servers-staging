@@ -644,6 +644,14 @@ class PskDefaultCipherSuites(TlsTestCase):
     def test_second_suite_of_the_list(self):
         self.assertTrue(self.pap_with_cipher("TLS_CHACHA20_POLY1305_SHA256"))
 
+    def test_sha384_suite_first(self):
+        """The SHA-256 PSK of s_client needs a SHA-256 suite; psk_server_cb() makes OpenSSL prefer one."""
+        self.assertTrue(self.pap_with_cipher("TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256"))
+
+    def test_only_sha384_suite_is_refused(self):
+        """No suite matches the SHA-256 hash of the s_client PSK (RFC 8446 4.2.11)."""
+        self.assertRefused(lambda: self.pap_with_cipher("TLS_AES_256_GCM_SHA384"))
+
 
 RADSEC = """
 	include = "%s"
