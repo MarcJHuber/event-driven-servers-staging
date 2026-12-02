@@ -983,29 +983,11 @@ static void *run_thread(void *arg)
 	if (ldap_skip_groupofnames != 1)
 	    dnhash_add_entry_groupOfNames(ldap, hash, dn, ldap_group_depth);
 
-	char *tacmember_ou = "";
-	if (ldap_tacmember_map_ou) {
-	    tacmember_ou = alloca(strlen(dn));
-	    char *d = dn;
-	    char *t = tacmember_ou;
-	    while (*d && *d != ',')
-		d++;
-	    while (*d) {
-		if (d[0] == ',' && tolower((int) d[1]) == 'o' && tolower((int) d[2]) == 'u' && d[3] == '=') {
-		    d += 4;
-		    char *ou_start = d;
-		    while (*d && *d != ',')
-			d++;
-		    av_add(ac, AV_A_TACMEMBER, ",", "\"%.*s\"", (int) (ou_start - d - 1), ou_start);
-		    if (*d)
-			d++;
-		} else
-		    do {
-			d++;
-		    } while (*d && *d != ',');
-	    }
-	    *t = 0;
-	}
+	if (ldap_tacmember_map_ou)
+	    // the OUs of the user DN after its first RDN, as in mavis_tacplus-ng_ldap.pl
+	    for (char *d = strchr(dn, ','); d; d = strchr(d + 1, ','))
+		if (tolower((int) d[1]) == 'o' && tolower((int) d[2]) == 'u' && d[3] == '=')
+		    av_add(ac, AV_A_TACMEMBER, ",", "\"%.*s\"", (int) strcspn(d + 4, ","), d + 4);
 
 	for (int i = 0; i < 256; i++)
 	    for (struct dnhash * h = hash[i]; h; h = h->next)
@@ -1282,6 +1264,7 @@ int main(int argc, char **argv __attribute__((unused)))
     ldap_dn = getenv("LDAP_USER");
     ldap_pw = getenv("LDAP_PASSWD");
     use_starttls = getenv("USE_STARTTLS") != NULL;
+    ldap_tacmember_map_ou = getenv("LDAP_TACMEMBER_MAP_OU") != NULL;
 
     tmp = getenv("LDAP_SKIP_MEMBEROF");
     if (tmp)
