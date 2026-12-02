@@ -662,6 +662,44 @@ cache expire FTP = 0</screen>
         failure, and so does a group name of <literal>resolve gids</literal> that the list cannot carry. libmavis
         makes such an answer a failure too (<literal>RESULT</literal> is <literal>NAK</literal>): a script of a module
         does not run on it, and the <emphasis>groups</emphasis> module does not filter it.</para>
+        <para>An answer has one line for each attribute: the attribute number, a blank and the value. A backend
+        writes a LF in a value as a CR.</para>
+        <para>The <emphasis>external</emphasis>, <emphasis>external-mt</emphasis> and <emphasis>remote</emphasis>
+        modules check each answer. An answer is malformed if it:</para>
+        <itemizedlist>
+          <listitem>
+            <para>contains a NUL,</para>
+          </listitem>
+          <listitem>
+            <para>has a line that is not empty and not an attribute line, or</para>
+          </listitem>
+          <listitem>
+            <para>does not end with a LF. This applies to the <emphasis>external-mt</emphasis> and
+            <emphasis>remote</emphasis> modules. The <emphasis>external</emphasis> module waits for the rest of such
+            an answer.</para>
+          </listitem>
+        </itemizedlist>
+        <para>The module uses the serial line (attribute <literal>SERIAL</literal>) of a malformed answer to find
+        the request:</para>
+        <itemizedlist>
+          <listitem>
+            <para>One serial line without a NUL, and the module waits for an answer with that serial: the answer
+            is for that request. The request fails, and tac_plus-ng refuses it. This is not a backend error, so no
+            fallback applies. The <emphasis>external</emphasis> module waits for an answer from a backend only with
+            the serial of the request that it gave to that backend.</para>
+          </listitem>
+          <listitem>
+            <para>One serial line without a NUL, but the module waits for no answer with that serial: the module
+            does the same as for a correct answer with that serial. The <emphasis>external</emphasis> module
+            restarts the backend. The <emphasis>external-mt</emphasis> and <emphasis>remote</emphasis> modules
+            ignore the answer.</para>
+          </listitem>
+          <listitem>
+            <para>No such line, or more than one: the answer is for no request. The
+            <emphasis>external</emphasis> and <emphasis>external-mt</emphasis> modules restart the backend, as if
+            it exits. The <emphasis>remote</emphasis> module ignores the answer, as if no answer comes.</para>
+          </listitem>
+        </itemizedlist>
         <section>
           <title>Configuration directives</title>
           <para>The following configuration directives are available:</para>

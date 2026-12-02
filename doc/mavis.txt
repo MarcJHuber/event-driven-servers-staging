@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 826045f67ec2d604148ff8d7e2a48d67fbe4c17b $
+   $Id: bb80cbe515bf008e56366acf2ee42ca0a3f1b62d $
      __________________________________________________________
 
    Table of Contents
@@ -506,6 +506,38 @@ cache expire FTP = 0
    the list cannot carry. libmavis makes such an answer a failure
    too (RESULT is NAK): a script of a module does not run on it,
    and the groups module does not filter it.
+
+   An answer has one line for each attribute: the attribute
+   number, a blank and the value. A backend writes a LF in a value
+   as a CR.
+
+   The external, external-mt and remote modules check each answer.
+   An answer is malformed if it:
+
+     * contains a NUL,
+     * has a line that is not empty and not an attribute line, or
+     * does not end with a LF. This applies to the external-mt and
+       remote modules. The external module waits for the rest of
+       such an answer.
+
+   The module uses the serial line (attribute SERIAL) of a
+   malformed answer to find the request:
+
+     * One serial line without a NUL, and the module waits for an
+       answer with that serial: the answer is for that request.
+       The request fails, and tac_plus-ng refuses it. This is not
+       a backend error, so no fallback applies. The external
+       module waits for an answer from a backend only with the
+       serial of the request that it gave to that backend.
+     * One serial line without a NUL, but the module waits for no
+       answer with that serial: the module does the same as for a
+       correct answer with that serial. The external module
+       restarts the backend. The external-mt and remote modules
+       ignore the answer.
+     * No such line, or more than one: the answer is for no
+       request. The external and external-mt modules restart the
+       backend, as if it exits. The remote module ignores the
+       answer, as if no answer comes.
      __________________________________________________________
 
 5.2.5.1. Configuration directives
