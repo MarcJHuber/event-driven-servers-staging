@@ -118,6 +118,51 @@ class AclAndTimeNegation(TacPlusTestCase):
         self.assertEqual(self.holds("std-time", "127.0.0.1"), ["std-time-ne", "std-time-not"])
 
 
+ACL_REGEX_CONDITIONS = [
+    ("port-re", "acl == port-re"),
+    ("port-not-re", "acl == port-not-re"),
+    ("realm-re", "acl == realm-re"),
+    ("realm-not-re", "acl == realm-not-re"),
+]
+
+
+class AclRegexOperators(TacPlusTestCase):
+    """"port =~|!~ regEx" and "realm =~|!~ regEx" of the ACLExpr diagram; the "~" was taken as the pattern."""
+
+    CONFIG = """
+	acl = port-re { port =~ "tty" }
+	acl = port-not-re { port !~ "tty" }
+	acl = realm-re { realm =~ "." }
+	acl = realm-not-re { realm !~ "." }
+""" + users(ACL_REGEX_CONDITIONS)
+
+    def test_regex_operators(self):
+        c = self.connect()
+        held = [name for name, _ in ACL_REGEX_CONDITIONS
+                if c.author(name, ["service=shell", "cmd="], port="tty0").ok]
+        self.assertEqual(held, ["port-re", "realm-re"])
+
+
+SCRIPT_EQUAL_CONDITIONS = [
+    ("user-eq", "user == user-eq"),
+    ("user-ne", "user != user-ne"),
+    ("port-eq", "port == tty0"),
+    ("port-ne", "port != tty0"),
+]
+
+
+class ScriptEqualOperators(TacPlusTestCase):
+    """"user ==" and "port ==" in a script compare the value that "=~" matches; they held never, "!=" always."""
+
+    CONFIG = users(SCRIPT_EQUAL_CONDITIONS)
+
+    def test_equal_operators(self):
+        c = self.connect()
+        held = [name for name, _ in SCRIPT_EQUAL_CONDITIONS
+                if c.author(name, ["service=shell", "cmd="], port="tty0").ok]
+        self.assertEqual(held, ["user-eq", "port-eq"])
+
+
 class PerTestDaemon(TacPlusTestCase):
     """start_daemon() starts the PROGRAM of the class with its TEMPLATE."""
 

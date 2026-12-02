@@ -3585,6 +3585,8 @@ static void parse_tac_acl_expr(struct sym *sym, struct tac_acl_expr **e, int neg
 		(*r)->negate = 1;
 	    case S_equal:
 		tac_sym_get(sym);
+		if (sym->code == S_tilde)	// "=~", "!~"
+		    tac_sym_get(sym);
 		break;
 	    case S_regex:
 		tac_sym_get(sym);
@@ -3614,6 +3616,11 @@ static void parse_tac_acl_expr(struct sym *sym, struct tac_acl_expr **e, int neg
 		(*r)->negate = 1;
 	    case S_equal:
 		tac_sym_get(sym);
+		if (sym->code == S_tilde) {	// "=~", "!~"
+		    tac_sym_get(sym);
+		    (*r)->type = parse_aclregex(sym, *r);
+		    break;
+		}
 		(*r)->type = T_realm;
 		(*r)->blob.m = get_realm(sym->buf);
 		tac_sym_get(sym);
@@ -5186,6 +5193,32 @@ static int tac_script_cond_eval(tac_session * session, char *cmd, struct mavis_c
 	case S_cmd:
 	case S_command:
 	    v = cmd;
+	    break;
+	case S_nacname:
+	    if (session->nac_dns_name && *session->nac_dns_name)
+		v = session->nac_dns_name;
+	    break;
+	case S_nasname:
+	    if (session->ctx->nas_dns_name && *session->ctx->nas_dns_name)
+		v = session->ctx->nas_dns_name;
+	    break;
+	case S_nacrealm:
+	    v = session->ctx->nac_realm->name;
+	    break;
+	case S_nasrealm:
+	    v = session->ctx->realm->name;
+	    break;
+	case S_aaarealm:
+	    v = session->ctx->aaa_realm->name;
+	    break;
+	case S_port:
+	    v = session->nas_port;
+	    break;
+	case S_user:
+	    v = session->username;
+	    break;
+	case S_password:
+	    v = session->password_new ? session->password_new : session->password;
 	    break;
 	default:;
 	}
