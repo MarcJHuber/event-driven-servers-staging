@@ -756,9 +756,30 @@ class BlowfishBuffer(unittest.TestCase):
         p = subprocess.run([sys.executable, "-I", "-c", BLOWFISH_AT_PAGE_END, LIBMAVIS],
                            capture_output=True, timeout=60, check=False)
         self.assertEqual(p.returncode, 0, p.stderr)
-        # the ciphertext of two blocks from before the change; blowfish_init() makes a key that depends on the byte order
-        if sys.byteorder == "little":
-            self.assertEqual(p.stdout, b"e5712ccdd71698789dad9dde2fe85dd0\n")
+        # the ciphertext of two blocks, as earlier versions made it on a little-endian host
+        self.assertEqual(p.stdout, b"e5712ccdd71698789dad9dde2fe85dd0\n")
+
+
+@unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
+@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
+                 "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon")
+class BlowfishKey(unittest.TestCase):
+    """blowfish_init() makes the key of earlier versions on a little-endian host, on each byte order."""
+
+    def test_vectors(self):
+        # (key, plaintext, ciphertext): earlier versions on amd64; not standard Blowfish (4ef997456198dd78 for the first)
+        for key, text, data in (("0000000000000000", "0000000000000000", "d3e6f7f19d8d151d"),
+                                ("ffffffffffffffff", "ffffffffffffffff", "fad8a121ab802d96"),
+                                ("3000000000000000", "1000000000000001", "f64a2d45a7b1cb14"),
+                                ("fedcba9876543210", "0123456789abcdef", "2af067e4e008c1a5"),
+                                (b"tactest".hex(), b"0123456789abcdef".hex(), "e5712ccdd7169878d13085ad76d19488"),
+                                (b"secret-key".hex(), b"0123456789abcdef".hex(), "fef328343013a3c31aa60002db174792")):
+            with self.subTest(key=key, text=text):
+                bf = Blowfish(bytes.fromhex(key))
+                buf, n = bf.run(bf.lib.blowfish_enc, bytes.fromhex(text))
+                self.assertEqual(ctypes.string_at(buf, n).hex(), data)
+                buf, _ = bf.run(bf.lib.blowfish_dec, bytes.fromhex(data))
+                self.assertEqual(ctypes.string_at(buf, n).hex(), text)
 
 
 @unittest.skipUnless(LINUX, "unix datagrams of 64 KiB")

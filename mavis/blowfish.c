@@ -271,11 +271,13 @@ struct blowfish_ctx *blowfish_init(char *key, size_t keylen)
 
     ctx = Xcalloc(1, sizeof(struct blowfish_ctx));
 
-    memcpy(ctx->P_array, P_array, (size_t) 18);
-    memcpy(ctx->S_box0, S_box0, (size_t) 256);
-    memcpy(ctx->S_box1, S_box1, (size_t) 256);
-    memcpy(ctx->S_box2, S_box2, (size_t) 256);
-    memcpy(ctx->S_box3, S_box3, (size_t) 256);
+    // the parts of the tables that earlier versions copied on a little-endian host (18 and 256 bytes)
+    memcpy(ctx->P_array, P_array, 4 * sizeof(u_int));
+    ctx->P_array[4] = P_array[4] & 0xffff;
+    memcpy(ctx->S_box0, S_box0, 64 * sizeof(u_int));
+    memcpy(ctx->S_box1, S_box1, 64 * sizeof(u_int));
+    memcpy(ctx->S_box2, S_box2, 64 * sizeof(u_int));
+    memcpy(ctx->S_box3, S_box3, 64 * sizeof(u_int));
 
     for (u_int i = 0, j = 0; i < 72; i++) {
 	if (j == keylen)
