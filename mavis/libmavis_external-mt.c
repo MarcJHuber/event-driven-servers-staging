@@ -92,6 +92,7 @@ struct query {
     char *serial;
     uint32_t serial_crc;
     u_int canceled:1;
+    u_int answered:1;
     int result;
 };
 
@@ -450,7 +451,9 @@ static void read_from_child(struct context *ctx, int cur __attribute__((unused))
 	    av_set(ac_in, AV_A_IDENTITY_SOURCE, ctx->mcx->identity_source_name);
     }
 
-    if (!q->canceled)
+    q->answered = 1;
+    // without an event loop (mavistest), mavis_send_in() takes the answer
+    if (!q->canceled && ctx->mcx->io_context_parent)
 	((void (*)(void *)) q->ac->app_cb) (q->ac->app_ctx);
 
 #if 0				// mavis_recv_in will do this
@@ -697,11 +700,14 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     start_query(mcx->ctx, *ac);
     *ac = NULL;
 
-    if (!mcx->io_context_parent) {	// this if for mavistest, actually.
-	while (!RB_empty(mcx->by_serial)) {
-	    fprintf(stderr, "%s %d\n", __func__, __LINE__);
+    if (!mcx->io_context_parent) {	// mavistest: no event loop and no callback
+	while (!q->answered)
 	    io_poll(mcx->io, -1);
-	}
+	RB_search_and_delete(mcx->by_serial, q);
+	RB_search_and_delete(mcx->by_app_ctx, q);
+	*ac = q->ac;
+	res = q->result;
+	free(q);
     }
     return res;
 }
