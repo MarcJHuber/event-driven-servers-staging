@@ -1271,9 +1271,16 @@ static void parse_host_dns(struct sym *sym, tac_host *host)
 	default:
 	    parse_error_expect(sym, S_equal, S_client, S_nac, S_device, S_nas, S_unknown);
 	}
-	if ((host->lookup_revmap_nas == TRISTATE_YES || host->lookup_revmap_nac == TRISTATE_YES)
-	    && !host->realm->idc)
-	    host->realm->idc = io_dns_init(common_data.io);
+	// Turning lookups on doesn't define DNS servers: lookups use the context of the nearest realm
+	// that has one (the parent's "dns servers [vrf ...]"). Only if there is none, create the
+	// default one in the top realm, where a later "dns servers" line still configures it.
+	if (host->lookup_revmap_nas == TRISTATE_YES || host->lookup_revmap_nac == TRISTATE_YES) {
+	    tac_realm *r = host->realm;
+	    while (!r->idc && r->parent)
+		r = r->parent;
+	    if (!r->idc)
+		r->idc = io_dns_init(common_data.io);
+	}
 	return;
     default:
 	;

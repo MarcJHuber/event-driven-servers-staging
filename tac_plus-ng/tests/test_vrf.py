@@ -354,6 +354,59 @@ class DnsServersVrf(DnsTestCase):
         self.assertGreater(queries["vrf"], 0)
 
 
+class DnsServersVrfChildRealm(DnsTestCase):
+    """A child realm that turns reverse lookups on itself uses the "dns servers vrf" of its parent."""
+
+    SPAWND = "\tlisten { address = 10.10.10.1 port = 49 realm = child }\n"
+    CONFIG = """
+	dns servers vrf vrf-blue = "10.10.10.1:5353"
+	realm child {
+""" + DNS_POLICY + """
+	}
+"""
+
+    def test_reverse_lookup_goes_to_the_server_in_the_vrf(self):
+        seen, queries = self.lookup()
+        self.assertEqual((seen, queries["default"]), (["tactest-dnsname=vrf.example"], 0), queries)
+        self.assertGreater(queries["vrf"], 0)
+
+
+class DnsServersVrfChildRealmDevice(DnsTestCase):
+    """The same for a device of a child realm that turns reverse lookups on."""
+
+    SPAWND = "\tlisten { address = 10.10.10.1 port = 49 realm = child }\n"
+    CONFIG = """
+	dns servers vrf vrf-blue = "10.10.10.1:5353"
+	realm child {
+		dns timeout = 5
+		device plain {
+			address = 10.10.10.0/24
+			key = plainkey
+			dns reverse-lookup = yes
+		}
+		user alice {
+			password pap = clear plainpw
+		}
+		profile shell {
+			script {
+				if (service == shell) {
+					set tactest-dnsname = "$${device.dnsname}"
+					permit
+				}
+			}
+		}
+		ruleset {
+			rule { script { profile = shell permit } }
+		}
+	}
+"""
+
+    def test_reverse_lookup_goes_to_the_server_in_the_vrf(self):
+        seen, queries = self.lookup()
+        self.assertEqual((seen, queries["default"]), (["tactest-dnsname=vrf.example"], 0), queries)
+        self.assertGreater(queries["vrf"], 0)
+
+
 class DnsServersVrfTwice(DnsTestCase):
     """A second "dns servers vrf" line replaces the VRF of the first one."""
 
@@ -383,7 +436,7 @@ class DnsServersUnknownVrf(DnsTestCase):
 def load_tests(loader, tests, pattern):
     """The VRF tests only in the namespace; outside it, the test that runs the selected ones there."""
     classes = [VrfListener, VrfListenerUnknownVrf, VrfListenerLateVrf, L3mdevAccept, DnsServersVrf,
-               DnsServersVrfTwice, DnsServersUnknownVrf]
+               DnsServersVrfChildRealm, DnsServersVrfChildRealmDevice, DnsServersVrfTwice, DnsServersUnknownVrf]
     if os.environ.get(NETNS):
         return unittest.TestSuite(loader.loadTestsFromTestCase(cls) for cls in classes)
     test = Namespace("test_vrf_tests_in_a_network_namespace")

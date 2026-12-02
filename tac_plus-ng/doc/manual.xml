@@ -575,7 +575,7 @@ device router.example.com {
                 <emphasis>string</emphasis>
                 <literal>"</literal>
               </para>
-              <para>This option specifies the servers to use. This string will be evaluated by <emphasis>ares_set_servers_ports_csv(3)</emphasis>, please see the corresponding man page for details. The option isn't available if compiled without DNS support.</para>
+              <para>This option specifies the servers to use. This string will be evaluated by <emphasis>ares_set_servers_ports_csv(3)</emphasis>, please see the corresponding man page for details. The option isn't available if compiled without DNS support. A realm without its own <literal>dns servers</literal> uses those of its parent realm, also when it turns <literal>dns reverse-lookup</literal> on itself.</para>
             </listitem>
           </itemizedlist>
           <para>The following configuration options are available at global, realm, device and net level.</para>
