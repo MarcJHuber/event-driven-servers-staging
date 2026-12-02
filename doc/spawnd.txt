@@ -242,7 +242,9 @@ acl accept ::1
           + vrf = id
             Sets the VRF to id on systems that support it. id is
             the VRF name on Linux, or the numeric VRF id on
-            OpenBSD.
+            OpenBSD. A listener whose VRF can't be set (e.g.
+            because it doesn't exist yet) is not bound, the same
+            as on bind(2) failure, and bind retry delay applies.
           + bind retry delay = Seconds
             On bind(2) failure, wait the specified number of
             Seconds, then try again. Defaults to the global bind

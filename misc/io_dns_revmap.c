@@ -146,6 +146,17 @@ static void io_ares_state_cb(void *data, ares_socket_t socket_fd, int readable, 
 #endif
 
 #ifdef WITH_ARES
+// c-ares times out a query, retries it and moves on to the next server only when it is called;
+// a server that never answers gives no socket event, so call it once a second.
+static void io_ares_tick(struct io_dns_ctx *idc, int cur __attribute__((unused)))
+{
+    io_sched_renew_proc(idc->io, idc, (void *) io_ares_tick);
+    ares_process_fd(idc->channel, ARES_SOCKET_BAD, ARES_SOCKET_BAD);
+#if ARES_VERSION < 0x011c00
+    io_ares_set(idc);
+#endif
+}
+
 static ares_socket_t asocket(int domain, int type, int protocol, void *opaque)
 {
     struct io_dns_ctx *idc = (struct io_dns_ctx *) opaque;
@@ -286,6 +297,7 @@ struct io_dns_ctx *io_dns_init(struct io_context *io)
 #if ARES_VERSION < 0x011c00
 	io_ares_set(idc);
 #endif
+	io_sched_add(io, idc, (void *) io_ares_tick, 1, 0);
     } else {
 	free(idc->channel);
 	free(idc);
@@ -314,6 +326,7 @@ void io_dns_cancel(struct io_dns_ctx *idc, void *app_ctx)
 void io_dns_destroy(struct io_dns_ctx *idc)
 {
 #ifdef WITH_ARES
+    io_sched_del(idc->io, idc, (void *) io_ares_tick);
     RB_tree_delete(idc->by_addr);
 #endif
     RB_tree_delete(idc->by_app_ctx);

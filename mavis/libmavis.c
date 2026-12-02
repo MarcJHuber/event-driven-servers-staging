@@ -347,6 +347,65 @@ void av_list_set_malformed(av_ctx *ac, int av_attribute, char *who)
     av_list_refuse(ac, av_attribute, who);
 }
 
+// Decode the line "<attribute> <value>" (it ends at its NUL) into ac, when ac and set allow; a CR of the value is a
+// LF. The attribute, or -1: not an attribute line.
+static int av_line_to_array(av_ctx *ac, char *line, fd_set *set)
+{
+    char *v = strchr(line, ' '), *end;
+    if (!v)
+	return -1;
+    *v = 0;
+    // as sscanf("%d"), but a number out of the range of int is not an attribute
+    long l = strtol(line, &end, 10);
+    *v = ' ';
+    if (end == line || l < 0 || l >= AV_A_ARRAYSIZE)
+	return -1;
+    int a = (int) l;
+    if (ac && (!set || FD_ISSET(a, set))) {
+	av_set(ac, a, v + 1);
+	for (char *t = av_get(ac, a); *t; t++)
+	    if (*t == '\r')
+		*t = '\n';
+    }
+    return a;
+}
+
+// Parse the answer of len bytes (buf has len + 1 bytes) into ac. 0: "<attribute> <value>" lines (and empty lines),
+// each with its LF; -1: a NUL, another line (as a LF in a value makes) or no final LF. Of such an answer only the
+// serial is taken, from its one whole line without a NUL that av_char_to_array() reads as SERIAL, so the module can
+// refuse the answer for its request.
+int av_wire_to_array(av_ctx *ac, char *buf, size_t len)
+{
+    int bad = memchr(buf, 0, len) || (len && buf[len - 1] != '\n');
+    buf[len] = 0;
+    for (char *l = buf; !bad && l < buf + len; l = strchr(l, '\n') + 1) {
+	char *t = l;
+	while (isdigit((unsigned char) *t))
+	    t++;
+	bad = !(t > l && *t == ' ') && *l != '\n';
+    }
+    if (!bad) {
+	av_char_to_array(ac, buf, NULL);
+	return 0;
+    }
+    char *serial = NULL;
+    int serials = 0;
+    for (char *l = buf; l < buf + len;) {
+	char *e = memchr(l, '\n', (size_t) (buf + len - l));
+	if (!e)
+	    e = buf + len;
+	*e = 0;
+	if (!memchr(l, 0, (size_t) (e - l)) && av_line_to_array(NULL, l, NULL) == AV_A_SERIAL) {
+	    serial = l;
+	    serials++;
+	}
+	l = e + 1;
+    }
+    if (serials == 1)
+	av_line_to_array(ac, serial, NULL);
+    return -1;
+}
+
 // Cut the next value off *list and decode it in place: 1 a value, 0 the end, -1 malformed
 int av_list_next(char **list, char **value, int *quoted)
 {
@@ -505,35 +564,11 @@ int av_array_to_char(av_ctx *ac, char *buffer, size_t buflen, fd_set *set)
 
 int av_char_to_array(av_ctx *ac, char *buffer, fd_set *set)
 {
-    char *av_start = buffer;
-    char *av_end = av_start;
-    int av_attribute;
-    char *av_value;
-
-    while ((av_end = strchr(av_end, '\n'))) {
-	*av_end = 0;
-	av_value = strchr(av_start, ' ');
-	if (av_value) {
-	    *av_value++ = 0;
-	    if ((1 == sscanf(av_start, "%d", &av_attribute))
-		&& av_attribute >= 0 && av_attribute < AV_A_ARRAYSIZE
-		&& (!set || FD_ISSET(av_attribute, set))) {
-		char *t;
-		av_set(ac, av_attribute, av_value);
-		t = av_get(ac, av_attribute);
-		if (t)
-		    while (*t) {
-			if (*t == '\r')
-			    *t = '\n';
-			t++;
-		    }
-	    }
-	    *(av_value - 1) = ' ';
-	}
-	*av_end++ = '\n';
-	av_start = av_end;
+    for (char *e; (e = strchr(buffer, '\n')); buffer = e + 1) {
+	*e = 0;
+	av_line_to_array(ac, buffer, set);
+	*e = '\n';
     }
-
     return 0;
 }
 

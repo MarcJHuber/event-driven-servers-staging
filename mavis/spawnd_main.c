@@ -352,10 +352,15 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	    unlink(ctx->sa.sun.sun_path);
 #endif				/* AF_UNIX */
 
+	// a listener that is not in its VRF takes the clients of the default VRF: it is not bound at all
+	int vrf_failed = 0;
 #ifdef VRF_BINDTODEVICE
 	if (ctx->vrf && (ctx->sa.sa.sa_family == AF_INET || ctx->sa.sa.sa_family == AF_INET6)) {
-	    if (setsockopt(cur, SOL_SOCKET, SO_BINDTODEVICE, ctx->vrf, ctx->vrf_len))
-		logerr("setsockopt failed to set the VRF to \"%s\" [%s:%d]", ctx->vrf, __FILE__, __LINE__);
+	    if (setsockopt(cur, SOL_SOCKET, SO_BINDTODEVICE, ctx->vrf, ctx->vrf_len)) {
+		vrf_failed = 1;
+		if (!ctx->logged_retry)
+		    logerr("setsockopt failed to set the VRF to \"%s\" [%s:%d]", ctx->vrf, __FILE__, __LINE__);
+	    }
 	}
 #endif
 #if defined(VRF_RTABLE) || defined(VRF_SETFIB)
@@ -369,8 +374,11 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 #ifdef VRF_SETFIB
 			   SO_SETFIB
 #endif
-			   , &opt, optlen))
-		logerr("setsockopt failed to set the VRF to \"%d\" [%s:%d]", ctx->vrf_id, __FILE__, __LINE__);
+			   , &opt, optlen)) {
+		vrf_failed = 1;
+		if (!ctx->logged_retry)
+		    logerr("setsockopt failed to set the VRF to \"%d\" [%s:%d]", ctx->vrf_id, __FILE__, __LINE__);
+	    }
 	}
 #endif
 #ifdef SOCKOPT_REUSEPORT
@@ -381,8 +389,8 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	}
 #endif
 	ctx->port = su_get_port(&ctx->sa);
-	if (su_bind(cur, &ctx->sa)) {
-	    if (!ctx->logged_retry)
+	if (vrf_failed || su_bind(cur, &ctx->sa)) {
+	    if (!ctx->logged_retry && !vrf_failed)
 		logerr("bind (%s:%d)", __FILE__, __LINE__);
 #ifdef AF_UNIX
 	    if (ctx->sa.sa.sa_family == AF_UNIX) {
@@ -457,6 +465,21 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
     DebugOut(DEBUG_NET);
 }
 
+// 0 and the type if descriptor 0 is a socket, -1 if it is no socket or closed; exits on any other error
+static int fd0_socktype(int *socktype)
+{
+    socklen_t socktypelen = (socklen_t) sizeof(*socktype);
+
+    if (!getsockopt(0, SOL_SOCKET, SO_TYPE, socktype, &socktypelen))
+	return 0;
+    int e = errno;
+    if (e == ENOTSOCK || e == EBADF)
+	return -1;
+    fprintf(stderr, "FATAL: getsockopt() on file descriptor 0 failed: %s\n", strerror(e));
+    logmsg("FATAL: getsockopt() on file descriptor 0 failed: %s", strerror(e));
+    exit(EX_OSERR);
+}
+
 int spawnd_main(int argc, char **argv, char **envp, char *id)
 {
     mavis_check_version(MAVIS_API_VERSION, MAVIS_TOKEN_VERSION);
@@ -467,7 +490,6 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
     int c, devnull, i;
     struct spawnd_context *ctx = NULL;
     int socktype = 0;
-    socklen_t socktypelen = sizeof(socktype);
 
     init_common_data();
     common_data.argv = dup_array(argv);
@@ -522,7 +544,7 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
     get_inherited();
 
     // a listener kept across SIGHUP may sit on descriptor 0 -- that's no inetd
-    if (!inherited_cur && !getsockopt(0, SOL_SOCKET, SO_TYPE, &socktype, &socktypelen))
+    if (!inherited_cur && !fd0_socktype(&socktype))
 	switch (socktype) {
 	case SOCK_DGRAM:
 	    logmsg("FATAL: Recursive execution prohibited.");
@@ -738,7 +760,6 @@ void scm_main(int argc, char **argv, char **envp)
     extern char *optarg;
     extern int optind;
     int socktype = 0, c;
-    socklen_t socktypelen = (socklen_t) sizeof(socktype);
 
     init_common_data();
     common_data.progname = strdup(basename(argv[0]));
@@ -774,8 +795,7 @@ void scm_main(int argc, char **argv, char **envp)
 	;
     logopen();
 
-    if (getsockopt(0, SOL_SOCKET, SO_TYPE, &socktype, &socktypelen)
-	|| socktype != SOCK_DGRAM) {
+    if (fd0_socktype(&socktype) || socktype != SOCK_DGRAM) {
 	spawnd_main(argc, argv, envp, "spawnd");
 	if (common_data.singleprocess)
 	    return;

@@ -578,7 +578,12 @@ $module
 	}
 	group netadmins { }
 	group staff { }
+	group ops { }
+	group people { }
 	ruleset {
+		rule ou {
+			script { if (member == ops && member == people) { motd banner = "ops in people\\n" permit } }
+		}
 		rule wide {
 			script { if (memberof == "cn=wide-$last,ou=groups,$base") { motd banner = "wide\\n" permit } }
 		}
@@ -902,6 +907,18 @@ member: cn=xylophone,ou=groups,$base
         with d.connect() as c:
             r = c.ascii_login("alice", "alicepw")
         self.assertEqual((r.status_name, r.server_msg), ("PASS", "netadmins only\n"), r)
+
+    def test_tacmember_map_ou(self):
+        """LDAP_TACMEMBER_MAP_OU: each OU of the user DN after the first RDN becomes a TACMEMBER, with its name only."""
+        ldif = (f"\ndn: ou=ops,ou=people,{BASE}\nobjectClass: organizationalUnit\nou: ops\n"
+                f"\ndn: uid=olga,ou=ops,ou=people,{BASE}\nobjectClass: inetOrgPerson\n"
+                "uid: olga\ncn: olga\nsn: olga\nuserPassword: olgapw\n")
+        for env, motd in (({}, ""), ({"LDAP_TACMEMBER_MAP_OU": "1"}, "ops in people\n")):
+            with self.subTest(env=env):
+                _, d = self.start(ldif=ldif, **env)
+                with d.connect() as c:
+                    r = c.ascii_login("olga", "olgapw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", motd), r)
 
     def test_password_change(self):
         """An empty password at an ASCII login starts the password change dialog ("login backend = mavis chpass")."""

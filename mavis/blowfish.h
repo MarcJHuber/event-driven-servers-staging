@@ -19,6 +19,7 @@ struct blowfish_ctx;
 
 struct blowfish_ctx *blowfish_init(char *, size_t);
 size_t blowfish_enc(struct blowfish_ctx *, a_char *, size_t);
+size_t blowfish_len(size_t);
 size_t blowfish_dec(struct blowfish_ctx *, a_char *, size_t);
 
 #endif				/* __BLOWFISH_H__ */

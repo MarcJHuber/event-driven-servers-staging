@@ -2738,6 +2738,11 @@ int parse_cron(struct mavis_tm *tm, char *t)
 			return 1;
 		    val--;
 		}
+		if (start > -1 && val < start) {	// "6-0", "11-2" wrap around, as "Sat-Sun" and "Nov-Feb" do
+		    for (i = start; i <= nmax[field] - (field == 3); i++)
+			a[field] |= 1LL << i;
+		    start = (field == 2) ? 1 : 0;
+		}
 	    } else if ((field == 4 && amax[field] > (val = dow2n(t)))
 		       || (field == 3 && amax[field] > (val = mon2n(t)))) {
 		valid = 1, t += 3;
