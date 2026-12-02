@@ -13,6 +13,7 @@ import unittest
 from test_policy import USER, PolicyTestCase, shell_profile
 
 UUCP_DAYS = ("Su", "Mo", "Tu", "We", "Th", "Fr", "Sa")
+CRON_DAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
 
 
 def utc_now_and_soon():
@@ -58,6 +59,29 @@ class TimeRanges(PolicyTestCase):
             ("zero-to-six", '"* * * * 0-6"'),
             ("mon-to-sun", '"* * * * Mon-Sun"'),
         ]), ["mon-to-sun", "one-to-seven", "zero-to-six"])
+
+    def test_cron_numeric_range_wraps_around(self):
+        """A numeric range whose end is below its start wraps around, as "Sat-Sun" and "Nov-Jan" do.
+
+        "3-0" and "11-1" set no bit and held on no day.
+        """
+        now, soon = utc_now_and_soon()
+        # day of week: a range from today to Sunday (Saturday to Monday on a Sunday) holds today and tomorrow
+        dow = sunday_first(now)
+        dow_start, dow_end = (dow, 0) if dow else (6, 1)
+        # month: from this month to January (December to February in January) holds this and the next month
+        month_start, month_end = (now.tm_mon, 1) if now.tm_mon > 1 else (12, 2)
+        # hour: from this hour to the hour before it holds every hour
+        hour_start, hour_end = (now.tm_hour, (now.tm_hour - 1) % 24) if now.tm_hour else (23, 22)
+        days = ",".join(map(str, sorted({now.tm_mday, soon.tm_mday})))
+        self.assertEqual(self.holds_at([
+            ("dow-number", f'"* * * * {dow_start}-{dow_end}"'),
+            ("dow-name", f'"* * * * {CRON_DAYS[dow_start]}-{CRON_DAYS[dow_end]}"'),
+            ("month-number", f'"* * * {month_start}-{month_end} *"'),
+            ("month-name", f'"* * * {calendar.month_abbr[month_start]}-{calendar.month_abbr[month_end]} *"'),
+            ("hour-number", f'"* {hour_start}-{hour_end} * * *"'),
+            ("day-of-month", f'"* * {days} * *"'),
+        ]), ["day-of-month", "dow-name", "dow-number", "hour-number", "month-name", "month-number"])
 
 
     def test_uucp_day_list_keeps_every_day(self):

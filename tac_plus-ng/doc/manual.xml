@@ -2979,7 +2979,11 @@ device test123 {
           profile assignments. Both <literal>cron</literal> and
           <literal>Taylor-UUCP</literal> syntax are supported; see you local
           <literal>crontab</literal><emphasis>(5)</emphasis> and/or UUCP man
-          pages for details. Syntax:</para>
+          pages for details. A <literal>cron</literal> range whose end is
+          below its start wraps around: <literal>22-5</literal> in the hour
+          field is 22:00 to 05:59, <literal>5-1</literal> and
+          <literal>Fri-Mon</literal> in the day of week field are Friday to
+          Monday. Syntax:</para>
       <para><literal>time =</literal><emphasis>time_name</emphasis><literal> {
           "</literal><emphasis>entry</emphasis><literal>"</literal> [ ... ]
           <literal>}</literal></para>
