@@ -313,11 +313,17 @@ struct blowfish_ctx *blowfish_init(char *key, size_t keylen)
     return ctx;
 }
 
-size_t blowfish_enc(struct blowfish_ctx *ctx, a_char * data, size_t dlen)
+// The length of the datagram that blowfish_enc() makes of dlen bytes
+size_t blowfish_len(size_t dlen)
 {
     if (dlen & 0x7)
 	dlen += 8;
-    dlen >>= 2;
+    return dlen & ~(size_t) 3;
+}
+
+size_t blowfish_enc(struct blowfish_ctx *ctx, a_char * data, size_t dlen)
+{
+    dlen = blowfish_len(dlen) >> 2;
 
 #if __BYTE_ORDER != __BIG_ENDIAN
     for (u_int i = 0; i < dlen; i++)
