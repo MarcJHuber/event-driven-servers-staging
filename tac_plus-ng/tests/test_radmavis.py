@@ -4,8 +4,9 @@ B is a tac_plus-ng that answers RADIUS over UDP, RADIUS/TCP or RADIUS over
 TLS. The backend sends an Access-Request with PAP to B and maps the Class
 attribute of the Access-Accept to TACMEMBER ("group_attribute=Class").
 For the answers B does not give
--- none at all, an Access-Challenge -- a RADIUS responder of the test
-takes the place of B. All tests run with radmavis (one request at a
+-- none at all, an Access-Challenge, many Class attributes, a Class
+value with a double quote or a line break -- a RADIUS responder of the
+test takes the place of B. All tests run with radmavis (one request at a
 time, module "external") as well.
 
 A backend error opens the fallback of the realm ("authentication
@@ -33,8 +34,11 @@ DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 SECRET = "radsecret"
 NAS = "127.0.0.6"
 RADCLI_DICTIONARY = "/etc/radcli/dictionary"
+ACCESS_ACCEPT = 2
 ACCESS_CHALLENGE = 11
+CLASS = 25
 STATE = 24
+AUTH_REQUEST = b"0 TACPLUS\n4 alice\n8 alicepw\n49 AUTH\n"
 
 # radcli 1.2 and 1.3 send no Message-Authenticator: B must not require it (bug compatibility 32)
 SERVER = string.Template("""
@@ -321,6 +325,42 @@ class RadiusTests(FailedLogin):
             with self.subTest(user=user), a.connect() as c:
                 r = c.ascii_login(user, password)
                 self.assertEqual((r.status_name, r.server_msg), ("PASS", motd), r)
+
+    def test_many_class_attributes(self):
+        """More Class values than 4 KB of group list hold: each one is a group, the last one too.
+
+        radmavis-mt wrote the list into a stack buffer of 4 KB and, once a
+        value did not fit, past its end.
+        """
+        r = self.responder((ACCESS_ACCEPT, [(CLASS, "x")] * 1300 + [(CLASS, "netadmins")]))
+        a = self.start_client(r.port)
+        with a.connect() as c:
+            reply = c.ascii_login("alice", "alicepw")
+            self.assertEqual((reply.status_name, reply.server_msg), ("PASS", NETADMINS_MOTD), reply)
+
+    def test_quote_in_class_value(self):
+        """A Class value with double quotes is one group: x","netadmins does not make alice a member of netadmins."""
+        r = self.responder((ACCESS_ACCEPT, [(CLASS, 'x","netadmins')]))
+        p = exchange(self.BACKEND, self.radcli_conf(r.port), AUTH_REQUEST)
+        self.assertEqual(reply_pairs(p).get("47"), r'"x\",\"netadmins"', p)
+        a = self.start_client(r.port)
+        with a.connect() as c:
+            reply = c.ascii_login("alice", "alicepw")
+            self.assertEqual((reply.status_name, reply.server_msg), ("PASS", ""), reply)
+
+    def test_line_break_in_class_value(self):
+        """The group list can't carry a line break: a failed login, not a line of its own in the answer.
+
+        radmavis printed the value as it came, so its second line was a
+        TACMEMBER pair of its own. A failed login, not a backend error: the
+        fallback stays closed.
+        """
+        r = self.responder((ACCESS_ACCEPT, [(CLASS, 'x"\n47 "netadmins')]))
+        a = self.start_client(r.port)
+        with a.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "alicepw").status_name, "FAIL")
+        with a.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
 
     def test_access_accept_without_attributes(self):
         """B adds no attribute for carol, and radcli keeps no Message-Authenticator: the back-end gets no pairs.
