@@ -824,6 +824,7 @@ struct context_logfile {
 };
 
 void cleanup(struct context *, int);
+void cleanup_later(struct context *);
 void reject_conn(struct context *ctx, const char *hint, const char *func, int line);
 
 /* acct.c */
