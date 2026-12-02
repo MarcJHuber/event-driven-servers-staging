@@ -35,6 +35,7 @@ Each condition that holds adds an AV pair "tactest-<name>=yes" to the
 shell authorization, so one request shows all of them.
 """
 
+import socket
 import time
 import unittest
 
@@ -347,6 +348,40 @@ class DeviceDnsNameFromDnsServer(PolicyTestCase):
         start = time.monotonic()
         self.assertEqual(self.holds("127.0.6.1"), ["nas-example"])
         self.assertLess(time.monotonic() - start, 4.0)
+        self.assertGreater(server.queries, 0)
+
+
+@unittest.skipUnless(LINUX, "127.0.0.0/8 local addresses")
+@unittest.skipUnless("ares" in features(), "the reverse lookup needs a build with c-ares")
+class DeviceDnsNameFromSecondDnsServer(PolicyTestCase):
+    """A first DNS server that never answers: c-ares times out, asks the second one, and the name comes from there."""
+
+    CONFIG = None
+
+    def test_reverse_name_from_the_second_server(self):
+        # bound, so no ICMP error tells c-ares that nobody is there; it never reads
+        silent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(silent.close)
+        silent.bind(("127.0.0.1", 0))
+        server = dns.Server("nas.example")
+        self.addCleanup(server.close)
+        self.daemon = self.start_daemon(USER + """
+	dns servers = "127.0.0.1:%d,127.0.0.1:%d"
+	dns reverse-lookup = yes
+	dns timeout = 1
+	device nas {
+		address = 127.0.6.0/24
+		key = tactest
+	}
+""" % (silent.getsockname()[1], server.addr[1]) + shell_profile([
+            ("nas-example", "device.dnsname == nas.example"),
+        ]))
+        # the first requests may go without the name; once c-ares has moved on, the answer is cached
+        deadline = time.monotonic() + 20
+        while self.holds("127.0.6.1") != ["nas-example"]:
+            if time.monotonic() > deadline:
+                self.fail("no name after 20 s, %d queries to the second server" % server.queries)
+            time.sleep(1)
         self.assertGreater(server.queries, 0)
 
 
