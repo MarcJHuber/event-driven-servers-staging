@@ -1264,6 +1264,21 @@ class MavisTextLiteral(DaemonTestCase):
         self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["yadmins=v"]), r)
 
 
+class ProfileParseError(DaemonTestCase):
+    """A backend profile that does not parse: a PAP client gets the default MAVIS_PARSE_ERROR message."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT
+
+    def test_whole_message(self):
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ nonsense }"}})
+        r = self.connect().pap("bob", "pw")
+        self.assertEqual(r.status_name, "FAIL", r)
+        self.assertRegex(r.server_msg, r"\A\n\nAn error occurred while parsing your user profile\. Please ask your TACACS\+\n"
+                         r"administrator to have a look at the TACACS\+ logs, providing the following\ninformation:\n\n"
+                         r"        Device: 127\.0\.0\.1\n        User:   bob\n"
+                         r"        Date:   \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\n\Z")
+
+
 class ChallengeResponse(DaemonTestCase):
     """"login backend = mavis chalresp": the backend sends a challenge, the user answers it."""
 

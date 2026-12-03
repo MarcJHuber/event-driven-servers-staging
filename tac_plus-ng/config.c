@@ -639,7 +639,7 @@ void init_host(tac_host *host, tac_host *parent, tac_realm *r, int top)
 	host->user_messages[UM_USERNAME] = "Username: ";
 	host->user_messages[UM_USER_ACCESS_VERIFICATION] = "User Access Verification";
 	host->user_messages[UM_DENIED_BY_ACL] = "Denied by ACL";
-	host->user_messages[UM_MAVIS_PARSE_ERROR] = "\n\
+	host->user_messages[UM_MAVIS_PARSE_ERROR] = "\"\n\
 \n\
 An error occurred while parsing your user profile. Please ask your TACACS+\n\
 administrator to have a look at the TACACS+ logs, providing the following\n\
