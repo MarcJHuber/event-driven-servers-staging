@@ -116,7 +116,9 @@ while ($in = <>) {
 			}
 			endgrent();
 
-			$V[AV_A_RESULT] = AV_V_RESULT_OK;
+			# this module does not check CHAP, MS-CHAP or MFA: the next module, if any, does
+			$V[AV_A_RESULT] = (grep { $_ eq $V[AV_A_TACTYPE] } (AV_V_TACTYPE_AUTH, AV_V_TACTYPE_INFO, AV_V_TACTYPE_CHAL))
+				? AV_V_RESULT_OK : AV_V_RESULT_NOTFOUND;
 			$result = MAVIS_DOWN;
 	}
 

@@ -139,6 +139,13 @@ while ($in = <>) {
 		$result = MAVIS_FINAL;
 		goto bye;
 	}
+	# TACACS+: this module checks only AUTH requests, the next module, if any, checks the others
+	if (defined $V[AV_A_TYPE] && $V[AV_A_TYPE] eq AV_V_TYPE_TACPLUS
+		&& !grep { $_ eq $V[AV_A_TACTYPE] } (AV_V_TACTYPE_AUTH, AV_V_TACTYPE_INFO, AV_V_TACTYPE_CHAL)) {
+		$V[AV_A_RESULT] = AV_V_RESULT_NOTFOUND;
+		$result = MAVIS_DOWN;
+		goto bye;
+	}
 	if (!defined $V[AV_A_PASSWORD]){
 		$result = MAVIS_DOWN;
 		goto bye;

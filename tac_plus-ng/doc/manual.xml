@@ -5190,7 +5190,7 @@ int async 1
       </section>
       <section>
         <title>Python LDAP Backend</title>
-        <para><literal>mavis_tacplus_ldap.py</literal> is an LDAP back-end for the <emphasis>external</emphasis> module. It uses the Python <literal>ldap3</literal> library. These variables control TLS:</para>
+        <para><literal>mavis_tacplus_ldap.py</literal> is an LDAP back-end for the <emphasis>external</emphasis> module. It uses the Python <literal>ldap3</literal> library. It does not check CHAP, MS-CHAP or MFA requests. It gives them to the next MAVIS module. If no module checks them, the login fails. These variables control TLS:</para>
         <informaltable frame="all">
           <tgroup cols="2">
             <colspec colname="col1" colnum="1" colwidth="30*"/>
@@ -5285,10 +5285,16 @@ id = tac_plus {
         your local password database. Alas, to use this functionality, the
         script may have to run as root, as it needs access to the encrypted
         passwords. Primary and auxiliary UNIX group memberships will be mapped
-        to TACACS+ groups.</para>
+        to TACACS+ groups. It does not check CHAP, MS-CHAP or MFA requests. It
+        gives them to the next MAVIS module. If no module checks them, the
+        login fails. With <literal>AUTHORIZE_ONLY</literal>, it gives all
+        requests except INFO for a known system user to the next MAVIS module
+        and keeps the result of an earlier module. For a user that is not a
+        system user, the result is NFD.</para>
       <para><literal>mavis_tacplus_opie.pl</literal> is based on
         <literal>mavis_tacplus_passwd.pl</literal>, but uses OPIE one-time
-        passwords for authentication.</para>
+        passwords for authentication. It also gives CHAP, MS-CHAP and MFA
+        requests to the next MAVIS module.</para>
     </section>
     <section>
       <title>Shadow Backend</title>
