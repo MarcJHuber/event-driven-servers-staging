@@ -34,22 +34,33 @@ while True:
 class MavistestExternalMt(DaemonTestCase):
     CONFIG = None
 
-    def test_answer(self):
-        backend = self.scratch_file("backend.py", MT_BACKEND)
+    def mavistest(self, exec_args, loops):
         cfg = self.scratch_file("mavistest.cfg", f"""id = test {{
 	mavis module = external-mt {{
-		exec = "{sys.executable}" "{sys.executable}" "{backend}"
+		exec = {exec_args}
 	}}
 }}
 """)
-        # three requests: each one leaves the module before the next one comes
-        p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), "-l", "3", cfg, "test", "TACPLUS", "alice", "pw"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30, env=sanitizer_env(),
+        p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), "-l", str(loops), cfg, "test", "TACPLUS", "alice",
+                            "pw"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(),
                            check=False)
         stderr = p.stderr.decode(errors="replace")
         self.assertEqual(p.returncode, 0, stderr)
         # mavistest prints each answer after "Output"
         outputs = stderr.split("\nOutput ")[1:]
-        self.assertEqual(len(outputs), 3, stderr)
+        self.assertEqual(len(outputs), loops, stderr)
+        return outputs, stderr
+
+    def test_answer(self):
+        backend = self.scratch_file("backend.py", MT_BACKEND)
+        # three requests: each one leaves the module before the next one comes
+        outputs, stderr = self.mavistest(f'"{sys.executable}" "{sys.executable}" "{backend}"', 3)
         for output in outputs:
             self.assertRegex(output, re.compile(r"^RESULT\s+ACK$", re.M), stderr)
+
+    def test_throttled_respawn(self):
+        # each child exits at the first byte of a request, so the module starts new children until it throttles
+        outputs, stderr = self.mavistest(f'"{sys.executable}" "{sys.executable}" "-c" "import os; os.read(0, 1)"', 2)
+        # the first request is in the module when the respawn throttles, the second comes in after it
+        for output in outputs:
+            self.assertRegex(output, re.compile(r"^RESULT\s+ERR$", re.M), stderr)

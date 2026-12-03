@@ -300,6 +300,17 @@ static void write_to_child(struct context *, int);
 static void start_query(struct context *, av_ctx *);
 static int mavis_send_in(mavis_ctx *, av_ctx **);
 
+static void answer_query(mavis_ctx *mcx, struct query *q)
+{
+    q->answered = 1;
+    if (mcx->io_context_parent)
+	((void (*)(void *)) q->ac->app_cb) (q->ac->app_ctx);
+    else {			// mavistest: no event loop, mavis_send_in() takes the answer
+	RB_search_and_delete(mcx->by_serial, q);
+	RB_search_and_delete(mcx->by_app_ctx, q);
+    }
+}
+
 static void child_died(struct context *ctx, int cur __attribute__((unused)))
 {
     if (ctx->fd_in > -1) {
@@ -352,7 +363,7 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 		    // no child to answer it (respawn throttled): a backend error
 		    av_set(q->ac, AV_A_RESULT, AV_V_RESULT_ERROR);
 		    q->result = MAVIS_FINAL;
-		    ((void (*)(void *)) q->ac->app_cb) (q->ac->app_ctx);
+		    answer_query(ctx->mcx, q);
 		}
 		rbn = next;
 	    }
@@ -451,10 +462,7 @@ static void read_from_child(struct context *ctx, int cur __attribute__((unused))
 	    av_set(ac_in, AV_A_IDENTITY_SOURCE, ctx->mcx->identity_source_name);
     }
 
-    q->answered = 1;
-    // without an event loop (mavistest), mavis_send_in() takes the answer
-    if (!q->canceled && ctx->mcx->io_context_parent)
-	((void (*)(void *)) q->ac->app_cb) (q->ac->app_ctx);
+    answer_query(ctx->mcx, q);
 
 #if 0				// mavis_recv_in will do this
     RB_search_and_delete(ctx->mcx->by_serial, q);
@@ -703,8 +711,6 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     if (!mcx->io_context_parent) {	// mavistest: no event loop and no callback
 	while (!q->answered)
 	    io_poll(mcx->io, -1);
-	RB_search_and_delete(mcx->by_serial, q);
-	RB_search_and_delete(mcx->by_app_ctx, q);
 	*ac = q->ac;
 	res = q->result;
 	free(q);
