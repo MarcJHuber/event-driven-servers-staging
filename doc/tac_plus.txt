@@ -2,7 +2,7 @@ TACACS+
 
 Marc Huber
 
-   $Id: 60b337fe350e3fad178a824827033342ff5f3146 $
+   $Id: f8975940aaa01f0faa3ec629086b80e1c1ff72a5 $
      __________________________________________________________
 
    Table of Contents
@@ -1658,8 +1658,9 @@ host = ... {
      * acl script = acl_name { tac_action ... }
        Example:
     acl script = myacl123 {
-        if (nas == 1.2.3.4 || nac = SomeHostName || nac-dns =~ /\\.examp
-le\\.com$/) deny
+        if (nas == 198.51.100.14 || nac == SomeHostName || nac-name =~ /
+\\.example\\.com$/) deny
+        permit
     }
      * script = { tac_action ... }
        Example:

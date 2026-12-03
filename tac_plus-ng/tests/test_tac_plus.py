@@ -10,7 +10,7 @@ import shutil
 import time
 import unittest
 
-from tactest import GROUP_DB, LINUX, DaemonTestCase, Stub, config, prefix, run_with_group_db
+from tactest import GROUP_DB, LINUX, DaemonTestCase, Stub, config, prefix, run_with_group_db, sample
 from tactest.daemon import parse_only
 from tactest.tacacs import AUTHEN_TYPE_ASCII, Packet
 
@@ -161,6 +161,39 @@ class ScriptEqualOperators(TacPlusTestCase):
         held = [name for name, _ in SCRIPT_EQUAL_CONDITIONS
                 if c.author(name, ["service=shell", "cmd="], port="tty0").ok]
         self.assertEqual(held, ["user-eq", "port-eq"])
+
+
+DEBUG_ACL = 1 << 9
+
+
+class AclRealmRegexLog(TacPlusTestCase):
+    """The ACL debug line of a realm regex shows that regex; it showed the token after it."""
+
+    CONFIG = None
+
+    def test_logged_pattern(self):
+        for entry in ('realm =~ "def"', 'realm regex = "def"'):
+            with self.subTest(entry=entry):
+                d = self.start_daemon("\tacl = realm-re { %s }\n" % entry + users([("u", "acl == realm-re")]),
+                                      debug=DEBUG_ACL)
+                self.assertTrue(self.connect(d).author("u", ["service=shell", "cmd="]).ok)
+                deadline = time.monotonic() + 5
+                while 'Realm "default" <=> "def"' not in d.stderr_tail(200) and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertIn('Realm "default" <=> "def"', d.stderr_tail(200))
+
+
+class AclEntryParseError(TacPlusTestCase):
+    """The parse error for an unknown ACL entry names every entry type that the parser accepts."""
+
+    CONFIG = None
+
+    def test_error_names_all_entry_types(self):
+        path = self.scratch_file("tac_plus.cfg", config.render(config.TAC_PLUS, body="\tacl = a { bogus = 1 }\n"))
+        code, out = parse_only(path, program="tac_plus")
+        self.assertEqual(code, 78, out)
+        for name in ("nac", "nas", "nac-name", "nas-name", "port", "realm", "time", "acl"):
+            self.assertIn("'%s'" % name, out)
 
 
 class PerTestDaemon(TacPlusTestCase):
@@ -393,6 +426,19 @@ class ResolvedGroupNameInNamespace(TacPlusTestCase):
 """, name="resolve-" + option)
                 Stub(d).set(users={"bob": {"password": "pw", option: str(BACKSLASH_GID)}})
                 self.assertEqual(self.connect(d).author("bob", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+
+
+class DocScriptExample(TacPlusTestCase):
+    """The "acl script" example of tac_plus/doc/manual.xml."""
+
+    CONFIG = "\thost = SomeHostName { address = 127.0.7.0/24 }\n" + sample.manual_screen("tac_plus", "acl script = myacl123") \
+        + users([("joe", "acl == myacl123")])
+
+    def test_client_in_the_host_is_denied(self):
+        self.assertEqual(self.connect().author("joe", ["service=shell", "cmd="], rem_addr="127.0.7.1").status_name, "FAIL")
+
+    def test_other_client_is_permitted(self):
+        self.assertTrue(self.connect().author("joe", ["service=shell", "cmd="], rem_addr="127.0.8.1").ok)
 
 
 if __name__ == "__main__":
