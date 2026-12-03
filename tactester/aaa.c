@@ -504,6 +504,21 @@ static int rad_add_attributes(struct aaa *aaa, rad_pak_hdr *opkt, u_char **tp)
 	    exit(-1);
 	}
 
+	switch (attr->type) {
+	case S_integer:
+	case S_time:
+	case S_enum:
+	case S_string_keyword:
+	case S_address:
+	case S_ipaddr:
+	case S_ipv4addr:
+	case S_ipv6addr:
+	    break;
+	default:
+	    fprintf(stderr, "RADIUS attribute '%s': type not supported\n", (char *) aaa->ov[i].iov_base);
+	    exit(-1);
+	}
+
 	// an attribute has a one-byte length, and the packet ends at RAD_PAK_MAX
 	size_t vlen = attr->type == S_string_keyword ? strlen(v_str) : attr->type == S_ipv6addr ? 16 : 4;
 	size_t alen = (*vid_str ? 6 : 0) + dict->type_len + dict->len_len + vlen;
@@ -563,9 +578,6 @@ static int rad_add_attributes(struct aaa *aaa, rad_pak_hdr *opkt, u_char **tp)
 	    }
 	    memcpy(t, ipv6, 16);
 	    t += 16;
-	} else {
-	    fprintf(stderr, "RADIUS attribute '%s': type not supported\n", (char *) aaa->ov[i].iov_base);
-	    exit(-1);
 	}
 	if (vlenp)		// type, length and vendor id of the Vendor-Specific attribute, then the attribute
 	    *vlenp = t - vlenp + 1;

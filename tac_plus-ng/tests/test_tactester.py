@@ -489,6 +489,15 @@ class RequestSize(unittest.TestCase):
                 self.assertEqual(sizes, [], lines)
                 self.assertIn("RADIUS attribute 'Microsoft:MS-CHAP-Challenge=0123': type not supported", lines)
 
+    def test_attribute_type_without_an_encoder_in_a_full_request(self):
+        """The size check came first: with 11 bytes left, the request gave "nak", not the message."""
+        for mode in ("authc", "acct"):
+            with self.subTest(mode=mode):
+                attributes = self.fill(mode, 4096 + 18 - 11) + ["Microsoft:MS-CHAP-Challenge=0123"]
+                lines, sizes = self.send(mode, attributes, returncode=255)
+                self.assertEqual(sizes, [], lines)
+                self.assertIn("RADIUS attribute 'Microsoft:MS-CHAP-Challenge=0123': type not supported", lines)
+
     def test_attributes_past_the_buffer(self):
         """The attributes alone are longer than the 4096 bytes of the packet buffer."""
         for mode in ("authc", "acct"):
