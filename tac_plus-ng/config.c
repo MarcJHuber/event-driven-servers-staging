@@ -6987,10 +6987,14 @@ static int enable_server_record_size_limit(SSL_CTX *);
 
 static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 {
+    u_int debug_old = common_data.debug;
+    if (common_data.parse_only)
+	common_data.debug |= DEBUG_PARSE_FLAG;
+
     SSL_CTX *ctx = SSL_CTX_new(dtls ? DTLS_server_method() : TLS_server_method());
     if (!ctx) {
 	report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_new: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-	return ctx;
+	tac_exit(EX_OSERR);
     }
     SSL_CTX_set_security_level(ctx, 2); // disables SHA-1; before the cipher list, which can set "@SECLEVEL"
     if (r->tls_ciphers && !SSL_CTX_set_cipher_list(ctx, r->tls_ciphers)) {
@@ -7226,6 +7230,7 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	enable_server_record_size_limit(ctx);
 #endif
 
+    common_data.parse_only = debug_old;
     return ctx;
 }
 
