@@ -503,6 +503,7 @@ struct realm {
     char *tls_psk_hint;
     enum token tls_psk_key_exchange;
     str_t crl_basedir;
+    char *tacngkey;
 #endif
     u_int debug;
     int rulecount;

@@ -328,6 +328,7 @@ transmission-mode		S_transmissionmode
 transmit			S_transmit
 tries				S_tries
 type				S_type
+tacng-key			S_tacngkey
 type6-key			S_type6key
 type7-key			S_type7key
 umask				S_umask

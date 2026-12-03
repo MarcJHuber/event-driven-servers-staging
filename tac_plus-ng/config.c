@@ -2183,6 +2183,12 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    r->default_host->haproxy_autodetect = parse_tristate(sym);
 	    continue;
 #if defined(WITH_SSL)
+	case S_tacngkey:
+	    sym_get(sym);
+	    parse(sym, S_equal);
+	    r->tacngkey = strdup(sym->buf);
+	    sym_get(sym);
+	    continue;
 	case S_tls:
 	    sym_get(sym);
 	    switch (sym->code) {
