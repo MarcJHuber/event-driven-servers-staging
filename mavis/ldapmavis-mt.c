@@ -1062,8 +1062,9 @@ static void add_posixgroups(LDAP *ldap, av_ctx *ac, char *gid, char *username_es
 				  && ldap_count_entries(ldap, res) == 1)))
 	    for (LDAPMessage * entry = ldap_first_entry(ldap, res); entry; entry = ldap_next_entry(ldap, entry)) {
 		struct berval **cn = ldap_get_values_len(ldap, entry, "cn");
-		if (cn && *cn)
-		    add_list_value(ac, AV_A_TACMEMBER, cn[0]->bv_val, cn[0]->bv_len);
+		// each name of the group
+		for (int j = 0; cn && cn[j]; j++)
+		    add_list_value(ac, AV_A_TACMEMBER, cn[j]->bv_val, cn[j]->bv_len);
 		ldap_value_free_len(cn);
 		if (i == 1) {
 		    struct berval **g = ldap_get_values_len(ldap, entry, "gidNumber");

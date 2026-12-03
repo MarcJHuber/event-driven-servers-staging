@@ -1636,6 +1636,22 @@ member: cn=xylophone,ou=groups,$base
                     r = c.ascii_login("alice", "alicepw")
                 self.assertEqual((r.status_name, r.server_msg), ("PASS", motd), r)
 
+    def test_posix_groups_by_member_uid(self):
+        """Each name of each posixGroup with the memberUid of the user is a TACMEMBER value, not only the first one."""
+        ldif = (f"\ndn: uid=paula,ou=people,{BASE}\nobjectClass: inetOrgPerson\nobjectClass: posixAccount\n"
+                "uid: paula\ncn: Paula\nsn: Paula\nuidNumber: 5002\ngidNumber: 5000\nhomeDirectory: /home/paula\n"
+                "userPassword: paulapw\n")
+        two_groups = "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\ngidNumber: {gid}\n"
+                             "memberUid: paula\n" for name, gid in (("ops", 6001), ("people", 6002)))
+        # one group with two names
+        two_names = f"\ndn: cn=ops,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: ops\ncn: people\ngidNumber: 6001\nmemberUid: paula\n"
+        for groups in (two_groups, two_names):
+            with self.subTest(groups=groups):
+                _, d = self.start(ldif=ldif + groups)
+                with d.connect() as c:
+                    r = c.ascii_login("paula", "paulapw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
+
     def test_password_change_with_a_refused_group(self):
         """A group that the list cannot carry fails a password change before the server changes the password."""
         slapd, d = self.start()
