@@ -243,7 +243,7 @@ $LDAP_SKIP_POSIXGROUP	= $ENV{'LDAP_SKIP_POSIXGROUP'} if exists $ENV{'LDAP_SKIP_P
 $LDAP_SKIP_GROUPOFNAMES	= $ENV{'LDAP_SKIP_GROUPOFNAMES'} if exists $ENV{'LDAP_SKIP_GROUPOFNAMES'};
 $LDAP_DEBUG_TIME	= $ENV{'LDAP_DEBUG_TIME'} if exists $ENV{'LDAP_DEBUG_TIME'};
 
-use Net::LDAP qw(LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION);
+use Net::LDAP qw(LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION LDAP_SIZELIMIT_EXCEEDED LDAP_NO_SUCH_OBJECT);
 use Net::LDAP::Constant qw(LDAP_EXTENSION_PASSWORD_MODIFY LDAP_CAP_ACTIVE_DIRECTORY);
 use Net::LDAP::Extension::SetPassword;
 use Net::LDAP::Extra qw(AD);
@@ -261,8 +261,31 @@ my $has_extension_password_modify;
 $/ = "\n=\n";
 
 my $ldap = undef;
+my $user_ldap = undef;
 
 my @V;
+
+# A group search without a complete result. A fault in the data of one user (a size limit, missing: a memberOf
+# value of a group that the server does not have) fails the answer: a backend error lets the fallback users log in.
+sub check_group_search($$) {
+	my ($mesg, $missing) = @_;
+	my $code = $mesg->code;
+	# a continuation reference: entries of another server, which the back-end does not follow
+	if ((!$code || $code == LDAP_SIZELIMIT_EXCEEDED) && $mesg->references) {
+		$V[AV_A_USER_RESPONSE] = "group search: continuation reference (" . (caller)[2] . ")";
+		goto fatal;
+	}
+	return unless $code;
+	$V[AV_A_USER_RESPONSE] = $mesg->error . " (" . (caller)[2] . ")";
+	goto fatal unless $code == LDAP_SIZELIMIT_EXCEEDED || ($missing && $code == LDAP_NO_SUCH_OBJECT);
+	user_group_fault();
+}
+
+sub user_group_fault() {
+	print STDERR "user $V[AV_A_USER]: the group list is not complete, the answer fails\n";
+	delete $V[AV_A_PASSWORD_MUSTCHANGE];
+	goto fail;
+}
 
 sub expand_groupOfNames($) {
 	sub expand_groupOfNames_sub($$$) {
@@ -273,10 +296,7 @@ sub expand_groupOfNames($) {
 			my ($dn, $H) = @_;
 			my @res = ( );
 			my $mesg = $ldap->search(base => $LDAP_BASE_GROUP, scope=>$LDAP_SCOPE_GROUP, filter=>sprintf($LDAP_FILTER_GROUP, escape_filter_value($dn)), attrs=>['memberOf']);
-			if ($mesg->code){
-				$V[AV_A_USER_RESPONSE] = $mesg->error . " (" . __LINE__ . ")";
-				goto fatal;
-			}
+			check_group_search($mesg, 0);
 			foreach my $entry ($mesg->entries) {
 				push @res, $entry->dn unless exists $H->{$entry->dn};
 			}
@@ -303,13 +323,11 @@ sub expand_memberof($) {
 		my $depth = $_[2];
 		sub get_memberof($) {
 			my $mesg = $ldap->search(base => $_[0], scope=>'base', filter=>'(objectclass=*)', attrs=>['memberOf']);
-			if ($mesg->code){
-				$V[AV_A_USER_RESPONSE] = $mesg->error . " (" . __LINE__ . ")";
-				goto fatal;
-			}
+			check_group_search($mesg, 1);
 			my $entry = $mesg->entry(0);
-			return $entry->get_value('memberOf', asref => 1) if $entry;
-			return [ ];
+			# the group is not visible: its parent groups are not known
+			user_group_fault() unless $entry;
+			return $entry->get_value('memberOf', asref => 1) || [ ];
 		}
 		sub expand_memberof_sub($$$);
 
@@ -319,6 +337,8 @@ sub expand_memberof($) {
 			next if defined $LDAP_MEMBEROF_FILTER && $m !~ /$LDAP_MEMBEROF_FILTER/i;
 			unless (exists $H->{$m}) {
 				$H->{$m} = 1;
+				# no search for the parents of a group at the depth limit, as ldapmavis-mt
+				next if defined($LDAP_NESTED_GROUP_DEPTH) && $LDAP_NESTED_GROUP_DEPTH <= $depth + 1;
 				my $g = get_memberof($m);
 				expand_memberof_sub($g, $H, $depth + 1);
 			}
@@ -329,6 +349,29 @@ sub expand_memberof($) {
 	expand_memberof_sub($_[0], \%H, 0);
 	my @res = sort keys %H;
 	return \@res;
+}
+
+# A new connection to $_[0] (default: LDAP_HOSTS), StartTLS on ldap:// unless LDAP_SKIP_STARTTLS; undef: USER_RESPONSE
+sub ldap_open(;$) {
+	my $conn = ldap_connect($_[0] // $LDAP_HOSTS, timeout=>$LDAP_CONNECT_TIMEOUT);
+	unless ($conn) {
+		$V[AV_A_USER_RESPONSE] = "No answer from LDAP backend.";
+		return undef;
+	}
+	setsockopt($conn->socket(), SOL_SOCKET, SO_KEEPALIVE, 1);
+	if ($conn->scheme eq 'ldap' && $skip_starttls) {
+		print STDERR "the connection to the LDAP server has no TLS: the binds send the passwords in clear text\n";
+	} elsif ($conn->scheme eq 'ldap') {
+		my $error = start_tls_error($conn);
+		if (defined $error) {
+			print STDERR "StartTLS: $error\n";
+			$V[AV_A_USER_RESPONSE] = "TLS negotiation failed.";
+			# the socket is plain TCP again: do not use it
+			$conn->disconnect;
+			return undef;
+		}
+	}
+	return $conn;
 }
 
 my $debug_timer;
@@ -418,6 +461,16 @@ while ($in = <>) {
 		$V[AV_A_USER_RESPONSE] = "Old or new password not set";
 		goto fatal;
 	}
+	# Net::LDAP refuses a bind with an empty password (an anonymous bind): a wrong password, not a backend error
+	if (($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH || $V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW) && $V[AV_A_PASSWORD] eq '') {
+		$V[AV_A_USER_RESPONSE] = "Password not set.";
+		goto fail;
+	}
+	# an empty new password: the password modify operation would let the server choose one (RFC 3062)
+	if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW && $V[AV_A_PASSWORD_NEW] eq '') {
+		$V[AV_A_USER_RESPONSE] = "New password not set.";
+		goto fail;
+	}
 
 	if ($ldap) {
 # Cached LDAP connection still available?
@@ -447,26 +500,10 @@ retry_once:
 
 	unless ($ldap) {
 		debug_timer_start("ldap init");
-		$ldap = ldap_connect($LDAP_HOSTS, timeout=>$LDAP_CONNECT_TIMEOUT);
+		$ldap = ldap_open();
 		unless ($ldap) {
-			$V[AV_A_USER_RESPONSE] = "No answer from LDAP backend.";
+			debug_timer_stop;
 			goto fatal;
-		}
-		my $sock = $ldap->socket();
-		setsockopt($sock, SOL_SOCKET, SO_KEEPALIVE, 1);
-		if ($ldap->scheme eq 'ldap' && $skip_starttls) {
-			print STDERR "the connection to the LDAP server has no TLS: the binds send the passwords in clear text\n";
-		} elsif ($ldap->scheme eq 'ldap') {
-			my $error = start_tls_error($ldap);
-			if (defined $error) {
-				print STDERR "StartTLS: $error\n";
-				$V[AV_A_USER_RESPONSE] = "TLS negotiation failed.";
-				debug_timer_stop;
-				# the socket is plain TCP again: do not use it for the next request
-				$ldap->disconnect;
-				$ldap = undef;
-				goto fatal;
-			}
 		}
 		my $mesg = $ldap->bind(@LDAP_BIND);
 		if ($mesg->code){
@@ -527,24 +564,46 @@ retry_once:
 
 		my $val = [ ];
 		$val = $entry->get_value('memberOf', asref => 1) unless defined $LDAP_SKIP_MEMBEROF && $LDAP_SKIP_MEMBEROF eq "1";
+		my $memberof = $val;
+		$LDAP_SKIP_GROUPOFNAMES = "1" if $#{$memberof} > -1 && !defined $LDAP_SKIP_GROUPOFNAMES;
 		$authdn = $entry->dn;
-		my (@M, @MO);
-		if ($#{$val} > -1) {
-			$LDAP_SKIP_GROUPOFNAMES = "1" unless defined $LDAP_SKIP_GROUPOFNAMES;
-			debug_timer_start("ldap expand memberOf");
-			$val = expand_memberof($val) unless defined $LDAP_SKIP_MEMBEROF && $LDAP_SKIP_MEMBEROF eq "1";
-			debug_timer_stop;
-		} else {
-			debug_timer_start("ldap expand groupOfNames");
-			$val = expand_groupOfNames($entry->dn) unless defined $LDAP_SKIP_GROUPOFNAMES && $LDAP_SKIP_GROUPOFNAMES eq "1";
-			debug_timer_stop;
-		}
-		foreach my $m (sort @$val) {
-			if ($m =~ /$LDAP_MEMBEROF_REGEX/i) {
-				push @M, $1;
-				push @MO, $m;
+		my @M;
+		# AUTH and CHPW read the groups only after the password check: a wrong password causes no group search
+		# The group searches run as LDAP_USER for each request type; AUTH binds as LDAP_USER again ($rebind).
+		my $read_groups = sub {
+			my $rebind = $_[0];
+			my $groups = [ ];
+			# no bind without a group search: memberOf values below the depth limit, or the groupOfNames walk
+			my $depth = $LDAP_NESTED_GROUP_DEPTH;
+			$rebind = 0 unless ($#{$memberof} > -1 && (!defined $depth || $depth > 1))
+				|| ($#{$memberof} < 0 && (!defined $LDAP_SKIP_GROUPOFNAMES || $LDAP_SKIP_GROUPOFNAMES ne "1")
+				    && (!defined $depth || $depth > 0));
+			if ($rebind) {
+				my $mesg = $ldap->bind(@LDAP_BIND);
+				if ($mesg->code) {
+					$V[AV_A_USER_RESPONSE] = $mesg->error . " (" . __LINE__ . ")";
+					goto fatal;
+				}
 			}
-		}
+			if ($#{$memberof} > -1) {
+				debug_timer_start("ldap expand memberOf");
+				$groups = expand_memberof($memberof);
+				debug_timer_stop;
+			} elsif (!defined $LDAP_SKIP_GROUPOFNAMES || $LDAP_SKIP_GROUPOFNAMES ne "1") {
+				debug_timer_start("ldap expand groupOfNames");
+				$groups = expand_groupOfNames($entry->dn);
+				debug_timer_stop;
+			}
+			my (@G, @MO);
+			foreach my $m (sort @$groups) {
+				if ($m =~ /$LDAP_MEMBEROF_REGEX/i) {
+					push @G, $1;
+					push @MO, $m;
+				}
+			}
+			$V[AV_A_TACMEMBER] = '"' . join('","', @G, @M) . '"' if @G || @M;
+			$V[AV_A_MEMBEROF] = '"' . join('","', @MO) . '"' if @MO;
+		};
 		$V[AV_A_DN] = $authdn;
 		$V[AV_A_UID] = $val if $val = $entry->get_value('uidNumber');
 		$V[AV_A_SHELL] = $val if $val = $entry->get_value('loginShell');
@@ -587,11 +646,11 @@ retry_once:
 			$V[AV_A_GIDS] = join(',', @G);
 		}
 
-		$V[AV_A_TACMEMBER] = '"' . join('","', @M) . '"' if $#M > -1;
-		$V[AV_A_MEMBEROF] = '"' . join('","', @MO) . '"' if $#MO > -1;
-
 		# Keep the LDAP attributes for the next module. Only INFO ends here.
-		goto down if $flag_authorize_only && $V[AV_A_TACTYPE] ne AV_V_TACTYPE_INFO;
+		if ($flag_authorize_only && $V[AV_A_TACTYPE] ne AV_V_TACTYPE_INFO) {
+			$read_groups->(0);
+			goto down;
+		}
 
 		if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH) {
 			my $caller_cap_chpw = exists($V[AV_A_CALLER_CAP]) && $V[AV_A_CALLER_CAP] =~ /:chpw:/;
@@ -654,10 +713,25 @@ retry_once:
 				goto fail if $mesg->code == LDAP_INVALID_CREDENTIALS || $mesg->code == LDAP_CONSTRAINT_VIOLATION;
 				goto fatal;
 			}
+			$read_groups->(1);
 			$V[AV_A_RESULT] = AV_V_RESULT_OK;
 			$V[AV_A_PASSWORD_ONESHOT] = "1";
 		} elsif ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW){
+			# the user binds on a connection of its own: the group searches stay with LDAP_USER on $ldap, and the
+			# user binds once (an OpenLDAP ppolicy grace login counts once, a ppolicy reset permits only the change)
+			# the server of $ldap: the user exists there
+			$user_ldap = ldap_open($ldap->uri);
+			goto fatal unless $user_ldap;
 			if ($LDAP_SERVER_TYPE eq 'microsoft') {
+				# the old password: a bind, or the AD error of a correct password that must change (532, 773)
+				$mesg = $user_ldap->bind($authdn, password => $V[AV_A_PASSWORD]);
+				if ($mesg->code && !($mesg->code == LDAP_INVALID_CREDENTIALS && $mesg->error =~ /DSID-.*, data (532|773)[, ]/)) {
+					$V[AV_A_USER_RESPONSE] = $mesg->error . " (" . __LINE__ . ")";
+					goto fail if ($mesg->code == LDAP_INVALID_CREDENTIALS || $mesg->code == LDAP_CONSTRAINT_VIOLATION);
+					goto fatal;
+				}
+				$read_groups->(0);
+				# as LDAP_USER, as before
 				$mesg = $ldap->change_ADpassword($authdn, $V[AV_A_PASSWORD], $V[AV_A_PASSWORD_NEW]);
 			} else {
 				unless ($has_extension_password_modify) {
@@ -665,15 +739,16 @@ retry_once:
 					goto fail;
 				}
 				debug_timer_start("bind chpw");
-				$mesg =  $ldap->bind($authdn, password => $V[AV_A_PASSWORD]);
+				$mesg =  $user_ldap->bind($authdn, password => $V[AV_A_PASSWORD]);
 				debug_timer_stop;
 				if ($mesg->code) {
 					$V[AV_A_USER_RESPONSE] = $mesg->error . " (" . __LINE__ . ")";
 					goto fail if ($mesg->code == LDAP_INVALID_CREDENTIALS || $mesg->code == LDAP_CONSTRAINT_VIOLATION);
 					goto fatal;
 				}
+				$read_groups->(0);
 
-				$mesg = $ldap->set_password(oldpasswd => $V[AV_A_PASSWORD], newpasswd => $V[AV_A_PASSWORD_NEW]);
+				$mesg = $user_ldap->set_password(oldpasswd => $V[AV_A_PASSWORD], newpasswd => $V[AV_A_PASSWORD_NEW]);
 			}
 
 			if ($mesg->code){
@@ -690,6 +765,7 @@ retry_once:
 			$V[AV_A_PASSWORD_ONESHOT] = "1";
 			$V[AV_A_RESULT] = AV_V_RESULT_OK;
 		} elsif ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_INFO){
+			$read_groups->(0);
 			$V[AV_A_RESULT] = AV_V_RESULT_OK;
 		}
 		$result = MAVIS_FINAL;
@@ -713,6 +789,11 @@ fatal:
 	$V[AV_A_RESULT] = AV_V_RESULT_ERROR;
 
 bye:
+	if ($user_ldap) {
+		$user_ldap->unbind;
+		$user_ldap->disconnect;
+		$user_ldap = undef;
+	}
 	my ($out) = "";
 	for (my $i = 0; $i <= $#V; $i++) {
 		if (defined $V[$i]) {
