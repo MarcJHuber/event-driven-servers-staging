@@ -7230,7 +7230,7 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	enable_server_record_size_limit(ctx);
 #endif
 
-    common_data.parse_only = debug_old;
+    common_data.debug = debug_old;
     return ctx;
 }
 
