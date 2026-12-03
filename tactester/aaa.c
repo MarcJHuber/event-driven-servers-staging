@@ -475,22 +475,29 @@ static int rad_add_attributes(struct aaa *aaa, rad_pak_hdr *opkt, u_char **tp)
     for (int i = 0; i < aaa->oc; i++) {
 	char *vid_str = alloca(aaa->ov[i].iov_len + 1);
 	memcpy(vid_str, aaa->ov[i].iov_base, aaa->ov[i].iov_len + 1);
-	char *v_str = strchr(vid_str, '=');
+	char *id_str = strchr(vid_str, ':');
+	if (id_str) {
+	    *id_str = 0;
+	    // an "=" before the ":": the ":" is in the value (an IPv6 address), unless a dictionary has this name
+	    if (strchr(vid_str, '=') && !rad_dict_lookup_by_name(vid_str)) {
+		*id_str = ':';
+		id_str = NULL;
+	    }
+	}
+	if (id_str)
+	    id_str++;
+	else {
+	    id_str = vid_str;
+	    vid_str = "";
+	}
+
+	char *v_str = strchr(id_str, '=');
 
 	if (!v_str) {
 	    fprintf(stderr, "RADIUS attribute '%s': missing value\n", (char *) aaa->ov[i].iov_base);
 	    exit(-1);
 	}
 	*v_str++ = 0;
-
-	char *id_str = strchr(vid_str, ':');	// in the name only: an IPv6 address has colons too
-	if (id_str) {
-	    *id_str = 0;
-	    id_str++;
-	} else {
-	    id_str = vid_str;
-	    vid_str = "";
-	}
 
 	struct rad_dict *dict = rad_dict_lookup_by_name(vid_str);
 	if (!dict) {

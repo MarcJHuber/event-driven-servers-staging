@@ -481,6 +481,17 @@ class RequestSize(unittest.TestCase):
                 attr = bytes([95, 18]) + socket.inet_pton(socket.AF_INET6, "2001:db8::1")
                 self.assertIn(attr, requests[0][radius.HEADER_LEN:])
 
+    def test_vendor_name_with_an_equals_sign(self):
+        """The name before the first "=" was taken for the attribute name, so "Acme=Lab:Role" was unknown."""
+        client = CLIENT.replace("\tserver ", '\tradius.dictionary "Acme=Lab" 64996 {\n\t\tattribute Role 1 string\n\t}\n\tserver ', 1)
+        for mode in ("authc", "acct"):
+            with self.subTest(mode=mode):
+                requests = []
+                lines, _ = self.send(mode, ["Acme=Lab:Role=ops"], requests, client=client)
+                self.assertEqual(lines[0], mode + " ack", lines)
+                self.assertIn(bytes([26, 11]) + struct.pack("!I", 64996) + bytes([1, 5]) + b"ops",
+                              requests[0][radius.HEADER_LEN:])
+
     def test_attribute_type_without_an_encoder(self):
         """An octets attribute: tactester wrote a Vendor-Specific attribute with no sub-attribute and sent it."""
         for mode in ("authc", "acct"):
