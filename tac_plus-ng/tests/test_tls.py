@@ -1523,6 +1523,35 @@ class Pkcs11(TlsTestCase):
             out.write(f.read() * 2)
         self.assertTrue(self.handshake(self.ca.server[0], self.ca.server[1], ca=self.uri(twice)))
 
+    def weak_certificate(self):
+        """A CA certificate with an RSA key of 1024 bits: the security level 2 of ssl_init() refuses it in a chain."""
+        crt, key = self.ca.path("rsa1024.crt"), self.ca.path("rsa1024.key")
+        if not os.path.exists(crt):
+            subprocess.run(["openssl", "req", "-x509", "-batch", "-newkey", "rsa:1024", "-nodes", "-keyout", key,
+                            "-subj", "/O=tactest/CN=rsa1024", "-days", "2", "-out", crt],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        return crt
+
+    def test_refused_chain_certificate_is_a_tls_setup_error(self):
+        """ssl_init() logged a refused chain certificate of a URI and went on, so the server sent an incomplete chain."""
+        with_weak = self.ca.path("server-and-rsa1024.crt")
+        with open(with_weak, "w") as f:
+            f.write(open(self.ca.server[0]).read() + open(self.weak_certificate()).read())
+        for name, kw in (("tls cert-chain", dict(cert=self.uri(self.ca.server[0]), chain=self.uri(self.weak_certificate()))),
+                         ("tls cert-file", dict(cert=self.uri(with_weak)))):
+            with self.subTest(directive=name):
+                code, out = self.parse(key=self.uri(self.ca.server[1]), **kw)
+                self.assertEqual(code, 78, out[-500:])
+                self.assertIn("%s: SSL_CTX_add1_chain_cert: " % name, out)
+                self.assertIn("ca key too small", out)
+
+    def test_refused_chain_certificate_of_a_file(self):
+        """Control: add_intermediates_from_pem() already made a refused certificate of a file a TLS setup error."""
+        code, out = self.parse(self.ca.server[0], self.ca.server[1], chain=self.weak_certificate())
+        self.assertEqual(code, 78, out[-500:])
+        self.assertIn("tls cert-chain", out)
+        self.assertIn("ca key too small", out)
+
     def test_chain_after_unreadable_objects(self):
         sub, leaf = self.sub_ca()
         self.assertTrue(self.handshake(leaf[0], leaf[1], chain=self.unreadable_then("bad-then-sub.pem", sub[0])))

@@ -7188,10 +7188,8 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		if (!candidate || candidate == leaf) {
 		    continue;
 		}
-		if (SSL_CTX_add1_chain_cert(ctx, candidate) != 1) {
-		    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-		    // don't call tac_exit() here
-		}
+		if (SSL_CTX_add1_chain_cert(ctx, candidate) != 1)
+		    tls_fatal(r, "tls cert-file: SSL_CTX_add1_chain_cert: %s", tls_error());
 	    }
 	    sk_X509_pop_free(certs, X509_free);
 	} else
@@ -7210,12 +7208,8 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		tls_fatal(r, "tls cert-chain: no certificate from the URI");
 	    for (int i = 0; i < num_certs; i++) {
 		X509 *ca = sk_X509_value(certs, i);
-		if (ca) {
-		    if (SSL_CTX_add1_chain_cert(ctx, ca) != 1) {
-			report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-			// don't call tac_exit() here
-		    }
-		}
+		if (ca && SSL_CTX_add1_chain_cert(ctx, ca) != 1)
+		    tls_fatal(r, "tls cert-chain: SSL_CTX_add1_chain_cert: %s", tls_error());
 	    }
 	    sk_X509_pop_free(certs, X509_free);
 	} else
