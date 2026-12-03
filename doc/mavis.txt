@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: e94f9c0bd3c4829690beaea9685692875025d887 $
+   $Id: 7ae8879e262b68981ea51ba8177932b93ed71f6c $
      __________________________________________________________
 
    Table of Contents
@@ -560,6 +560,8 @@ cache expire FTP = 0
        (defaults: 4, 20).
      * setenv Variable = Value
        Set environment variables.
+       If you set a variable more than once, the last value
+       applies.
        In tac_plus-ng context the value can be type6 encoded.
      * exec = Path Arguments ...
        Set path and arguments (including argv[0]) of the
@@ -600,6 +602,8 @@ ename"
 
      * setenv Variable = Value
        Set environment variables.
+       If you set a variable more than once, the last value
+       applies.
        In tac_plus-ng context the value can be type6 encoded.
      * exec = Path Arguments ...
        Set path and arguments (including argv[0]) of the

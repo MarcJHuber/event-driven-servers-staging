@@ -709,11 +709,13 @@ class LdapTests:
         slapd.start()
         return slapd
 
-    def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", **env):
-        """Start slapd (ldif, tls, starttls, root_dse: see slapd()) and the daemon; policy: more daemon lines, env: for
-        the back-end."""
+    def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", *, module_config="", **env):
+        """Start slapd (ldif, tls, starttls, root_dse: see slapd()) and the daemon.
+
+        policy adds daemon lines. env sets back-end variables. module_config adds module lines after env.
+        """
         slapd = self.slapd(ldif, tls, starttls, root_dse)
-        extra = setenv(env)
+        extra = setenv(env) + module_config
         return slapd, self.start_daemon(POLICY.substitute(module=self.module(slapd.url, extra), staff=STAFF,
                                                                             base=BASE, last=WIDE - 1) + policy)
 
@@ -791,6 +793,14 @@ class LdapTests:
                 _, d = self.start(LDAP_SCOPE=scope)
                 with d.connect() as c:
                     self.assertEqual(c.pap("alice", "alicepw").status_name, status)
+
+    def test_setenv_twice(self):
+        """A variable set twice for the module: the back-end gets the last value only."""
+        for scopes, status in ((("base", "sub"), "PASS"), (("sub", "base"), "FAIL")):
+            with self.subTest(scopes=scopes):
+                first, last = scopes
+                _, d = self.start(LDAP_SCOPE=first, module_config=setenv({"LDAP_SCOPE": last}))
+                self.assertEqual(self.login(d), status)
 
     def test_group_scope(self):
         """LDAP_SCOPE_GROUP = one below LDAP_BASE_GROUP = ou=groups finds both groups of alice."""
@@ -1262,11 +1272,11 @@ class LdapPerl(LdapTests, DaemonTestCase):
         return MODULE.substitute(module="external", url=url, base=BASE, reader=READER, extra=extra,
                                  exec=perl_exec(self, LDAP_PERL, self.stderr_log))
 
-    def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", **env):
+    def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", *, module_config="", **env):
         """LdapTests.start(); a slapd without TLS gets LDAP_SKIP_STARTTLS=1, unless env sets it (None: not set)."""
         if not tls:
             env.setdefault("LDAP_SKIP_STARTTLS", "1")
-        return super().start(ldif, policy, tls, starttls, root_dse, **env)
+        return super().start(ldif, policy, tls, starttls, root_dse, module_config=module_config, **env)
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_starttls_by_default(self):
