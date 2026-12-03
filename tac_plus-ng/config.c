@@ -5998,7 +5998,7 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
 	return;
     }
     struct rad_dict *dict = a->attr->dict;
-    int len = dict->type_len + dict->vendor_len + val_len;
+    int len = dict->type_len + dict->len_len + val_len;
     if (a->attr->dict->id > -1)
 	len += 6;
     if (data + len >= data_end || len > 255)
@@ -6012,8 +6012,8 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
     }
 
     data = set_uint(data, a->attr->id, dict->type_len);
-    data = set_uint(data, dict->type_len + dict->vendor_len + val_len, dict->vendor_len);
-    data_len += dict->type_len + dict->vendor_len;
+    data = set_uint(data, dict->type_len + dict->len_len + val_len, dict->len_len);
+    data_len += dict->type_len + dict->len_len;
     memcpy(data, val, val_len);
     data += val_len;
     data_len += val_len;

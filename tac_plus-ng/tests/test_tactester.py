@@ -129,6 +129,85 @@ class RadiusUdp(DaemonTestCase):
                          ["acct ack", "Message-Authenticator=..."])
 
 
+VENDOR_DICTIONARIES = """
+	radius.dictionary Short 64998 format = 2, 1 {
+		attribute Short-Group		301	string
+		attribute Short-Reply		302	string
+	}
+	radius.dictionary Wide 64999 format = 4, 0 {
+		attribute Wide-Role		70000	string
+		attribute Wide-Reply		70001	string
+	}
+	radius.dictionary Long 64997 format = 1, 2 {
+		attribute Long-Group		1	string
+		attribute Long-Count		2	integer
+		attribute Long-Address		3	ipv6addr
+		attribute Long-Reply		4	string
+	}
+"""
+
+
+@unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
+class RadiusVendorFormat(DaemonTestCase):
+    """tactester writes the length field of a sub-attribute with the length width of the dictionary format."""
+
+    UDP = True
+    CONFIG = POLICY.split("\tprofile admin")[0] + VENDOR_DICTIONARIES + """
+	log radargs {
+		destination = "$tmp/radargs.log"
+		radius.access format = "ARGS $${args}"
+		radius.accounting format = "ARGS $${args}"
+	}
+	radius.access log = radargs
+	radius.accounting log = radargs
+	profile vendor {
+		script {
+			set radius[Short:Short-Reply] = "s"
+			set radius[Wide:Wide-Reply] = "w"
+			set radius[Long:Long-Reply] = "l"
+			permit
+		}
+	}
+	ruleset {
+		rule { script { profile = vendor permit } }
+	}
+"""
+
+    def client(self, mode, *attributes):
+        args = ["-m", mode, "-u", "alice"] + (["-p", "alicepw"] if mode == "authc" else ["Acct-Status-Type=Start"])
+        client = CLIENT.replace("\tserver ", VENDOR_DICTIONARIES + "\tserver ", 1)
+        return run_tactester(self, self.daemon.tmp, self.daemon.address, self.daemon.udp_port, *args, *attributes,
+                             client=client)
+
+    def assert_sent(self, attribute, logged=None):
+        for mode in ("authc", "acct"):
+            with self.subTest(mode=mode):
+                offset = self.daemon.log_size("radargs")
+                lines = self.client(mode, attribute)
+                self.assertEqual(lines[0], mode + " ack", lines)
+                if mode == "authc":
+                    # the reply decoder reads the same formats
+                    self.assertEqual(lines[1:4], ["Short:Short-Reply=s", "Wide:Wide-Reply=w", "Long:Long-Reply=l"])
+                self.daemon.wait_log("radargs", " " + (logged or attribute) + " ", offset=offset)
+
+    def test_format_2_1(self):
+        self.assert_sent("Short:Short-Group=ops")
+
+    def test_format_4_0(self):
+        self.assert_sent("Wide:Wide-Role=ops")
+
+    def test_format_1_2(self):
+        self.assert_sent("Long:Long-Group=ops")
+
+    def test_format_1_2_integer_and_ipv6_address(self):
+        self.assert_sent("Long:Long-Count=7")
+        self.assert_sent("Long:Long-Address=2001:db8::1")
+
+    def test_format_4_0_longest_value(self):
+        """Vendor-Specific header 6, type 4, no length field: a value of 245 bytes fills the 255 bytes."""
+        self.assert_sent("Wide:Wide-Role=" + "x" * 245)
+
+
 PSK_KEY = "0123456789abcdef0123456789abcdef"
 
 DTLS_PSK_CLIENT = """
@@ -299,7 +378,7 @@ class RequestSize(unittest.TestCase):
 
     ADDRESS = "127.0.0.1"
 
-    def send(self, mode, attributes, requests=None):
+    def send(self, mode, attributes, requests=None, client=CLIENT):
         """tactester against a server that answers one request: its output lines and the size of the request.
 
         requests, a list, gets the request.
@@ -330,7 +409,7 @@ class RequestSize(unittest.TestCase):
         t.start()
         args = ["-m", mode, "-u", "alice"] + (["-p", "alicepw"] if mode == "authc" else []) + attributes
         with tempfile.TemporaryDirectory() as tmp:
-            lines = run_tactester(self, tmp, self.ADDRESS, sock.getsockname()[1], *args)
+            lines = run_tactester(self, tmp, self.ADDRESS, sock.getsockname()[1], *args, client=client)
         t.join(10)
         return lines, sizes
 
@@ -382,6 +461,14 @@ class RequestSize(unittest.TestCase):
                     attrs = attrs[attrs[1]:]
                 # type 26, length 10, vendor 9, then Cisco-AVPair (1), length 4, "ab"
                 self.assertEqual(vsa, bytes([26, 10]) + struct.pack("!I", 9) + bytes([1, 4]) + b"ab")
+
+    def test_vendor_specific_attribute_over_255_bytes(self):
+        """Format 1, 2: header 6, type 1, length 2 and a value of 247 bytes do not fit the length byte of attribute 26."""
+        client = CLIENT.replace("\tserver ", VENDOR_DICTIONARIES + "\tserver ", 1)
+        for mode in ("authc", "acct"):
+            with self.subTest(mode=mode):
+                lines, sizes = self.send(mode, ["Long:Long-Group=" + "x" * 247], client=client)
+                self.assertEqual((lines, sizes), ([mode + " nak"], []))
 
     def test_attributes_past_the_buffer(self):
         """The attributes alone are longer than the 4096 bytes of the packet buffer."""
