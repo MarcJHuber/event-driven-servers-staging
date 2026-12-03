@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: bf31cb348d51447002f4027a24a672a923a7af74 $
+   $Id: c0d95ccfe9b2337eaa14054dfa4558c51159562c $
      __________________________________________________________
 
    Table of Contents
@@ -643,7 +643,9 @@ device router.example.com {
        This option specifies the servers to use. This string will
        be evaluated by ares_set_servers_ports_csv(3), please see
        the corresponding man page for details. The option isn't
-       available if compiled without DNS support.
+       available if compiled without DNS support. A realm without
+       its own dns servers uses those of its parent realm, also
+       when it turns dns reverse-lookup on itself.
 
    The following configuration options are available at global,
    realm, device and net level.
@@ -1757,6 +1759,9 @@ key = ""
        passwords, to use the login password, or to permit (without
        password) or refuse any enable attempt. level defaults to
        15.
+       error rejects the enable attempt with a TACACS+ error
+       status. This will likely instruct your device to fall back
+       to its local enable password.
        Enable passwords specified at device level have a lower
        precedence as those defined at user or profile level.
 
@@ -1827,10 +1832,12 @@ aaa authentication enable default group tacacs+ enable
    device object level:
 
      * permit if-authenticated = ( yes | no )
-       This will cause authorization for users unknown to the
-       daemon to succeed (e.g. when logging in locally while the
-       daemon is down or while initially configuring TACACS+
-       support and messing up).
+       permit if-authenticated profile = profile
+       You can allow authorization for users unknown to the daemon
+       to succeed (e.g. when logging in locally while the daemon
+       is down or while initially configuring TACACS+ support and
+       messing up), and, optionally, or can enable this feature by
+       assigning a profile.
        This configuration will be accepted at realm level, too.
      __________________________________________________________
 
@@ -1991,7 +1998,10 @@ device test123 {
 
    time objects may be used for time based profile assignments.
    Both cron and Taylor-UUCP syntax are supported; see you local
-   crontab(5) and/or UUCP man pages for details. Syntax:
+   crontab(5) and/or UUCP man pages for details. A cron range
+   whose end is below its start wraps around: 22-5 in the hour
+   field is 22:00 to 05:59, 5-1 and Fri-Mon in the day of week
+   field are Friday to Monday. Syntax:
 
    time =time_name { "entry" [ ... ] }
 
@@ -2066,8 +2076,9 @@ profile A {
      * acl aclName{ tac_action ... }
        Example:
     acl myacl123 {
-        if (nas == 1.2.3.4 || nac = SomeHostName || nac-dns =~ /\\.examp
-le\\.com$/) deny
+        if (nas == 198.51.100.14 || nac == SomeNetName || nac-name =~ /\
+\.example\\.com$/) deny
+        permit
     }
      * script ( = aclName | { tacAction } )
        Example:
@@ -2396,13 +2407,17 @@ user marc {
         pap = clear myPapPassword
     }
 }
-     * enable [ level ] = ( permit | deny | login | ( clear |
-       crypt | pbkdf2 | asa | 4 | 5 | 6 | 7 | 8 | 9 ) password )
+     * enable [ level ] = ( permit | deny | error | login | (
+       clear | crypt | pbkdf2 | asa | 4 | 5 | 6 | 7 | 8 | 9 )
+       password )
        This directive may be used to set user specific enable
        passwords, to use the login password, or to permit (without
        password) or refuse any enable attempt. Enable secrets
        defined at user level have precedence over those defined at
        device level. level defaults to 15.
+       error rejects the enable attempt with a TACACS+ error
+       status. This will likely instruct your device to fall back
+       to its local enable password.
        The default privilege level for an ordinary user on the NAS
        is usually 1. When a user enables, she can reset this level
        to a value between 0 and 15 by using the NAS enable

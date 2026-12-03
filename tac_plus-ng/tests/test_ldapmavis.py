@@ -709,11 +709,13 @@ class LdapTests:
         slapd.start()
         return slapd
 
-    def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", **env):
-        """Start slapd (ldif, tls, starttls, root_dse: see slapd()) and the daemon; policy: more daemon lines, env: for
-        the back-end."""
+    def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", *, module_config="", **env):
+        """Start slapd (ldif, tls, starttls, root_dse: see slapd()) and the daemon.
+
+        policy adds daemon lines. env sets back-end variables. module_config adds module lines after env.
+        """
         slapd = self.slapd(ldif, tls, starttls, root_dse)
-        extra = setenv(env)
+        extra = setenv(env) + module_config
         return slapd, self.start_daemon(POLICY.substitute(module=self.module(slapd.url, extra), staff=STAFF,
                                                                             base=BASE, last=WIDE - 1) + policy)
 
@@ -791,6 +793,14 @@ class LdapTests:
                 _, d = self.start(LDAP_SCOPE=scope)
                 with d.connect() as c:
                     self.assertEqual(c.pap("alice", "alicepw").status_name, status)
+
+    def test_setenv_twice(self):
+        """A variable set twice for the module: the back-end gets the last value only."""
+        for scopes, status in ((("base", "sub"), "PASS"), (("sub", "base"), "FAIL")):
+            with self.subTest(scopes=scopes):
+                first, last = scopes
+                _, d = self.start(LDAP_SCOPE=first, module_config=setenv({"LDAP_SCOPE": last}))
+                self.assertEqual(self.login(d), status)
 
     def test_group_scope(self):
         """LDAP_SCOPE_GROUP = one below LDAP_BASE_GROUP = ou=groups finds both groups of alice."""
@@ -1193,6 +1203,46 @@ class LdapMt(LdapTests, DaemonTestCase):
                                       name=self.id().split(".")[-1] + "-" + name)
                 self.assert_connections_closed(slapd, d)
 
+    def test_filter_format_is_checked(self):
+        """LDAP_FILTER and LDAP_FILTER_GROUP take one %s and no other conversion, else ldapmavis-mt does not start.
+
+        %% is a percent sign.
+        """
+        slapd = Slapd(os.path.dirname(self.scratch_file("slapd.conf", "")))
+        self.addCleanup(slapd.stop)
+        slapd.start()
+        good = 'setenv LDAP_FILTER = "(&(objectClass=inetOrgPerson)(uid=%s))"'
+        cases = (("LDAP_FILTER", "(&(objectClass=inetOrgPerson)(uid=%s)(!(cn=100%%)))", True),
+                 ("LDAP_FILTER", "(&(uid=%s)(cn=%s))", False),
+                 ("LDAP_FILTER", "(uid=%d)", False),
+                 ("LDAP_FILTER_GROUP", "(member=%s)%n", False))
+        for i, (name, value, ok) in enumerate(cases):
+            with self.subTest(name=name, value=value):
+                # MAVIS logs the stderr of the back-end to syslog only
+                log = self.scratch_file(f"ldapmavis-mt-{i}.log", "")
+                wrapper = self.scratch_file(f"ldapmavis-mt-{i}.sh", f'#!/bin/sh\nexec "{LDAPMAVIS}" 2>>"{log}"\n')
+                os.chmod(wrapper, 0o755)
+                module = MODULE.substitute(module="external-mt", url=slapd.url, base=BASE, reader=READER, extra="",
+                                           exec=f'"{wrapper}" "ldapmavis-mt"')
+                setenv = f'setenv {name} = "{value}"'
+                module = module.replace(good, setenv if name == "LDAP_FILTER" else good + "\n\t\t" + setenv)
+                # the worker starts the back-end when it starts; check=False: the back-end exits on purpose
+                d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1),
+                                      check=ok, name=f"{self.id().split('.')[-1]}-{i}")
+                if ok:
+                    with d.connect() as c:
+                        self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+                    continue
+                message = f'{name} "{value}": the filter must have %s exactly once'
+                deadline = time.monotonic() + START_TIMEOUT
+                while time.monotonic() < deadline:
+                    with open(log, errors="replace") as f:
+                        text = f.read()
+                    if message in text:
+                        break
+                    select.select([], [], [], 0.05)
+                self.assertIn(message, text)
+
 
 @unittest.skipUnless(os.path.exists(LDAPMAVIS), "the build has no ldapmavis-mt (OpenLDAP or pthreads missing)")
 @unittest.skipUnless(shutil.which("ldd"), "no ldd")
@@ -1222,11 +1272,11 @@ class LdapPerl(LdapTests, DaemonTestCase):
         return MODULE.substitute(module="external", url=url, base=BASE, reader=READER, extra=extra,
                                  exec=perl_exec(self, LDAP_PERL, self.stderr_log))
 
-    def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", **env):
+    def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", *, module_config="", **env):
         """LdapTests.start(); a slapd without TLS gets LDAP_SKIP_STARTTLS=1, unless env sets it (None: not set)."""
         if not tls:
             env.setdefault("LDAP_SKIP_STARTTLS", "1")
-        return super().start(ldif, policy, tls, starttls, root_dse, **env)
+        return super().start(ldif, policy, tls, starttls, root_dse, module_config=module_config, **env)
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_starttls_by_default(self):

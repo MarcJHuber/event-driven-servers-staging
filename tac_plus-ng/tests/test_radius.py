@@ -1187,7 +1187,13 @@ class ListenerAaaProtocol(ProtocolProbes, DaemonTestCase):
         "radius-udp": "protocol = UDP aaa.protocol = radius.udp",
         "radius-tcp-on-udp": "protocol = UDP aaa.protocol = radius.tcp",
     }
-    CONFIG = POLICY
+    CONFIG = POLICY + """
+	log connection {
+		destination = "$tmp/connection.log"
+		connection format = "$${msgid}$${FS}$${hint}"
+	}
+	connection log = connection
+"""
 
     def test_tacacs_tcp(self):
         self.assertTrue(self.tacacs_answers("tacacs-tcp"))
@@ -1209,6 +1215,27 @@ class ListenerAaaProtocol(ProtocolProbes, DaemonTestCase):
         self.assertTrue(self.tacacs_answers())
         self.assertEqual(self.radius_udp(), "Access-Accept")
         self.assertEqual(self.radius_tcp(), "Access-Accept")
+
+    def test_refused_tacacs_is_in_the_connection_log(self):
+        self.assertTrue(self.tacacs_refused("radius-tcp"))
+        self.wait_log("connection", "CONN-REJECT\ttacacs.tcp is not the aaa.protocol of the listener\n")
+
+    def test_refused_radius_is_in_the_connection_log(self):
+        """RADIUS on a tacacs.tcp listener: the RADIUS auto-detection skipped it, so it was
+        refused as a TACACS+ packet with a wrong major version, a CONN-STOP without a hint."""
+        self.assert_radius_refused(self.radius_tcp, "tacacs-tcp")
+        self.wait_log("connection", "CONN-REJECT\tradius.tcp is not the aaa.protocol of the listener\n")
+
+    def test_tacacs_connection_is_not_taken_for_radius(self):
+        """A packet with a major version below TACACS+ after a TACACS+ packet on the same
+        connection is still a TACACS+ error, not RADIUS on the wrong listener."""
+        c = self.connect(listener="tacacs-tcp", timeout=CLOSE_TIMEOUT)
+        c.send(tacacs.Packet.authen_start(user="alice"))
+        c.recv()
+        c.send_raw(bytes([1, 1, 0, 12]) + bytes(8))
+        self.assertTrue(c.closed())
+        log = self.wait_log("connection", "CONN-STOP\t\n")
+        self.assertNotIn("CONN-REJECT", log)
 
 
 # no device for 127.0.0.2: the base configuration covers all of 127/8, NAS is 127.0.0.6
