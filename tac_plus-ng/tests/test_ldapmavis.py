@@ -3314,10 +3314,6 @@ class LdapPython(LdapTests, DaemonTestCase):
         return MODULE.substitute(module="external", url=url, base=BASE, uid="{}", extra=extra,
                                  exec=command)
 
-    @unittest.skip("the Python back-end does not refuse a group that the list cannot carry")
-    def test_password_change_with_a_refused_group(self):
-        pass
-
     @staticmethod
     def TRUST(cafile):
         # ldap3 compares only the DNS names of the certificate with the host
@@ -3433,22 +3429,44 @@ class LdapPython(LdapTests, DaemonTestCase):
         """A group DN with an escaped comma is one MEMBEROF value, as the server sent it.
 
         The default LDAP_MEMBEROF_REGEX gives the TACMEMBER value e\\ (up
-        to the escaped comma); the list cannot carry a value that ends with
-        a backslash, so the back-end skips it with a message. The other
-        regex gives e: the motd shows the TACMEMBER value e.
+        to the escaped comma), which the list cannot carry: the answer fails,
+        with a message. The other regex gives e, which the motd shows.
         """
-        message = "user kiri: TACMEMBER value skipped: the list cannot carry it"
-        for i, (regex, motd) in enumerate(((None, "escaped\n"), ("^cn=([a-z]+).*", "escaped, member e\n"))):
+        message = "user kiri: TACMEMBER value refused: the list cannot carry it"
+        for i, regex in enumerate((None, "^cn=([a-z]+).*")):
             with self.subTest(regex=regex):
                 log = self.capture_stderr(f"comma-{i}")
                 _, d = self.start(**({"LDAP_MEMBEROF_REGEX": regex} if regex else {}))
                 with d.connect() as c:
                     r = c.ascii_login("kiri", "kiripw")
-                self.assertEqual((r.status_name, r.server_msg), ("PASS", motd), r)
-                if regex is None:
-                    self.assertIn(message, self.stderr(log, message))
-                else:
+                if regex:
+                    self.assertEqual((r.status_name, r.server_msg), ("PASS", "escaped, member e\n"), r)
                     self.assertNotIn(message, self.stderr(log))
+                else:
+                    self.assertEqual(r.status_name, "FAIL", r)
+                    self.assertIn(message, self.stderr(log, message))
+
+    def test_list_value_refused(self):
+        """A TACMEMBER or MEMBEROF value that the list cannot carry, quoted or not, makes the answer a FAIL.
+
+        The back-end does not drop the group: a rule that denies by it
+        cannot miss it. uma is in a posixGroup with a line break in a cn,
+        una has a memberOf with a line break.
+        """
+        lines = base64.b64encode(b"two\nlines").decode()
+        dn = base64.b64encode(f"cn=two\nlines,ou=groups,{BASE}".encode()).decode()
+        ldif = (f"\ndn: uid=uma,ou=people,{BASE}\nobjectClass: inetOrgPerson\nobjectClass: posixAccount\n"
+                "uid: uma\ncn: uma\nsn: uma\nuidNumber: 5002\ngidNumber: 5000\nhomeDirectory: /home/uma\n"
+                f"userPassword: umapw\n\ndn: cn=two-lines,ou=groups,{BASE}\nobjectClass: posixGroup\n"
+                f"cn: two-lines\ncn:: {lines}\ngidNumber: 5003\nmemberUid: uma\n"
+                + person("una", f"objectClass: extensibleObject\nmemberOf:: {dn}\n"))
+        log = self.capture_stderr("refused")
+        _, d = self.start(ldif=ldif)
+        for user, attribute in (("uma", "TACMEMBER"), ("una", "MEMBEROF")):
+            with self.subTest(user=user), d.connect() as c:
+                self.assertEqual(c.ascii_login(user, user + "pw").status_name, "FAIL")
+                message = f"user {user}: {attribute} value refused: the list cannot carry it"
+                self.assertIn(message, self.stderr(log, message))
 
     def test_no_memberof_without_groups(self):
         """A memberOf that LDAP_MEMBEROF_FILTER takes away completely gives no MEMBEROF, not one empty value."""
@@ -3456,17 +3474,6 @@ class LdapPython(LdapTests, DaemonTestCase):
         with d.connect() as c:
             r = c.ascii_login("kiri", "kiripw")
         self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
-
-    def test_memberof_deny_rule_with_an_escaped_comma(self):
-        """A memberof deny rule matches a group DN with an escaped comma; tess is also in staff."""
-        for regex in (None, "^cn=([a-z]+)"):
-            with self.subTest(regex=regex):
-                _, d = self.start(**({"LDAP_MEMBEROF_REGEX": regex} if regex else {}))
-                with d.connect() as c:
-                    r = c.ascii_login("tess", "tesspw")
-                self.assertEqual(r.status_name, "FAIL", r)
-                # the rule denies it, not a profile parse error
-                d.wait_log("authentication", "\ttess\ttty0\t127.0.0.1\tshell login denied by ACL")
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_starttls_default(self):

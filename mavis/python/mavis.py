@@ -98,15 +98,19 @@ MAVIS_TIMEOUT = 3
 import sys, os, re
 
 # The list format of TACMEMBER, MEMBEROF and SSHKEY*, as av_add_quoted() of libmavis writes it: each value in
-# double quotes with a backslash before each double quote, joined by commas. A value with a CR, LF or NUL, or
-# that ends with a backslash, cannot go in the list: it is skipped, with a message on stderr. None: no value.
+# double quotes with a backslash before each double quote, joined by commas. A quoted value cannot have a CR, LF or
+# NUL, or end with a backslash. Then, as av_add_quoted() in ldapmavis-mt and quote_list() of Mavis.pm, a SSHKEY value
+# is skipped with a message on stderr, and a TACMEMBER or MEMBEROF value raises ValueError: the answer must fail.
+# None: no value.
 def quote_list(user, attribute, values):
 	quoted = []
 	for v in values:
-		if re.search('[\r\n\0]', v) or v.endswith('\\'):
+		if not re.search('[\r\n\0]', v) and not v.endswith('\\'):
+			quoted.append('"' + v.replace('"', '\\"') + '"')
+		elif attribute == "SSHKEY":
 			print("user {}: {} value skipped: the list cannot carry it".format(user, attribute), file=sys.stderr)
-			continue
-		quoted.append('"' + v.replace('"', '\\"') + '"')
+		else:
+			raise ValueError("user {}: {} value refused: the list cannot carry it".format(user, attribute))
 	return ",".join(quoted) if quoted else None
 
 class Mavis:
