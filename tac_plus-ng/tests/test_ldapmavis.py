@@ -3481,14 +3481,20 @@ class LdapPython(LdapTests, DaemonTestCase):
                     self.assertEqual(c.author(user, ["service=shell", "cmd="]).status_name, "FAIL")
 
     def test_ssh_key_not_utf8(self):
-        """A sshPublicKey that is not UTF-8 is skipped with a message; the login passes."""
-        log = self.capture_stderr("not-utf8")
+        """A sshPublicKey that is not UTF-8 is skipped with a message; as TACMEMBER (LDAP_TACMEMBER) it is refused."""
         key = base64.b64encode(b"ssh-ed25519 \xff\xfe").decode()
-        _, d = self.start(ldif=person("vic", f"objectClass: extensibleObject\nsshPublicKey:: {key}\n"))
-        with d.connect() as c:
-            self.assertEqual(c.ascii_login("vic", "vicpw").status_name, "PASS")
-        message = "user vic: SSHKEY value skipped: the list cannot carry it"
-        self.assertIn(message, self.stderr(log, message))
+        ldif = person("vic", f"objectClass: extensibleObject\nsshPublicKey:: {key}\n")
+        # LDAP_SKIP_GROUPOFNAMES=0: TACMEMBER comes from the LDAP_TACMEMBER attribute
+        for i, (env, status, message) in enumerate((
+                ({}, "PASS", "user vic: SSHKEY value skipped: the list cannot carry it"),
+                ({"LDAP_TACMEMBER": "sshPublicKey", "LDAP_SKIP_GROUPOFNAMES": "0"}, "FAIL",
+                 "user vic: TACMEMBER value refused: the list cannot carry it"))):
+            with self.subTest(env=env):
+                log = self.capture_stderr(f"not-utf8-{i}")
+                _, d = self.start(ldif=ldif, **env)
+                with d.connect() as c:
+                    self.assertEqual(c.ascii_login("vic", "vicpw").status_name, status)
+                self.assertIn(message, self.stderr(log, message))
 
     def test_no_memberof_without_groups(self):
         """A memberOf that LDAP_MEMBEROF_FILTER takes away completely gives no MEMBEROF, not one empty value."""
