@@ -71,7 +71,7 @@ id = tactester {
 """
 
 
-def run_tactester(test, tmp, address, port, *args, client=CLIENT, server="radius.udp"):
+def run_tactester(test, tmp, address, port, *args, client=CLIENT, server="radius.udp", returncode=0):
     """tactester as client of address:port, by default RADIUS/UDP: its output lines."""
     cfg = os.path.join(tmp, "tactester.cfg")
     text = client
@@ -84,7 +84,7 @@ def run_tactester(test, tmp, address, port, *args, client=CLIENT, server="radius
                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=30, env=sanitizer_env(),
                        check=False)
     out = p.stdout.decode("utf-8", "replace")
-    test.assertEqual(p.returncode, 0, out)
+    test.assertEqual(p.returncode, returncode, out)
     # the Message-Authenticator differs for each reply
     return [re.sub(r"^Message-Authenticator=.*", "Message-Authenticator=...", line) for line in out.splitlines()]
 
@@ -378,7 +378,7 @@ class RequestSize(unittest.TestCase):
 
     ADDRESS = "127.0.0.1"
 
-    def send(self, mode, attributes, requests=None, client=CLIENT):
+    def send(self, mode, attributes, requests=None, client=CLIENT, returncode=0):
         """tactester against a server that answers one request: its output lines and the size of the request.
 
         requests, a list, gets the request.
@@ -409,7 +409,8 @@ class RequestSize(unittest.TestCase):
         t.start()
         args = ["-m", mode, "-u", "alice"] + (["-p", "alicepw"] if mode == "authc" else []) + attributes
         with tempfile.TemporaryDirectory() as tmp:
-            lines = run_tactester(self, tmp, self.ADDRESS, sock.getsockname()[1], *args, client=client)
+            lines = run_tactester(self, tmp, self.ADDRESS, sock.getsockname()[1], *args, client=client,
+                                  returncode=returncode)
         t.join(10)
         return lines, sizes
 
@@ -479,6 +480,14 @@ class RequestSize(unittest.TestCase):
                 self.assertEqual(lines[0], mode + " ack", lines)
                 attr = bytes([95, 18]) + socket.inet_pton(socket.AF_INET6, "2001:db8::1")
                 self.assertIn(attr, requests[0][radius.HEADER_LEN:])
+
+    def test_attribute_type_without_an_encoder(self):
+        """An octets attribute: tactester wrote a Vendor-Specific attribute with no sub-attribute and sent it."""
+        for mode in ("authc", "acct"):
+            with self.subTest(mode=mode):
+                lines, sizes = self.send(mode, ["Microsoft:MS-CHAP-Challenge=0123"], returncode=255)
+                self.assertEqual(sizes, [], lines)
+                self.assertIn("RADIUS attribute 'Microsoft:MS-CHAP-Challenge=0123': type not supported", lines)
 
     def test_attributes_past_the_buffer(self):
         """The attributes alone are longer than the 4096 bytes of the packet buffer."""

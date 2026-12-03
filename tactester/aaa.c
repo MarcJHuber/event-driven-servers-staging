@@ -563,6 +563,9 @@ static int rad_add_attributes(struct aaa *aaa, rad_pak_hdr *opkt, u_char **tp)
 	    }
 	    memcpy(t, ipv6, 16);
 	    t += 16;
+	} else {
+	    fprintf(stderr, "RADIUS attribute '%s': type not supported\n", (char *) aaa->ov[i].iov_base);
+	    exit(-1);
 	}
 	if (vlenp)		// type, length and vendor id of the Vendor-Specific attribute, then the attribute
 	    *vlenp = t - vlenp + 1;
