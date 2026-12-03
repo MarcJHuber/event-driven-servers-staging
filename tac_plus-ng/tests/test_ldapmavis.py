@@ -3262,6 +3262,81 @@ class LdapPerlGeneric(LdapPerlOldCase):
         self.assertEqual(pairs.get("6"), "NAK", p)
 
 
+class PasswordChangeFlag(LdapHarness):
+    """mavis_tacplus_ldap.pl changes passwords only with FLAG_CHPW; without it, it refuses the change request."""
+
+    CONFIG = None
+
+    def start(self, flag_chpw):
+        chpw = '\t\tsetenv FLAG_CHPW = "1"\n' if flag_chpw else ""
+        return self.start_daemon(f"""
+	mavis module = external {{
+		setenv LDAP_SERVER_TYPE = "generic"
+		setenv LDAP_HOSTS = "{self.slapd().url}"
+		setenv LDAP_BASE = "{BASE}"
+		setenv LDAP_USER = "{READER}"
+		setenv LDAP_PASSWD = "readerpw"
+		setenv LDAP_SKIP_STARTTLS = "1"
+{chpw}		exec = "{PERL}" "perl" "{LDAP_PERL_OLD}"
+	}}
+	user backend = mavis
+	login backend = mavis chpass
+	pap backend = mavis
+{self.POLICY}""")
+
+    def change(self, d, old, action):
+        """The password change of carol from old to Newpw123: an ASCII login with an empty password, or CHPASS."""
+        with d.connect() as c:
+            if action == "login":
+                return c.ascii_login("carol", "", data=[old, "Newpw123", "Newpw123"])
+            s = c.session()
+            return s.dialog(s.start(user="carol", action=2), {"GETDATA": [old], "GETPASS": ["Newpw123", "Newpw123"]})
+
+    def assert_password(self, d, password):
+        for pw, status in ((password, "PASS"), ({"carolpw": "Newpw123"}.get(password, "carolpw"), "FAIL")):
+            with d.connect() as c:
+                self.assertEqual(c.pap("carol", pw).status_name, status, pw)
+
+    def test_without_flag_chpw(self):
+        """The change request fails with a message, also with the right old password, and the password stays."""
+        for action in ("login", "chpass"):
+            for old in ("wrongpw", "carolpw"):
+                with self.subTest(action=action, old=old):
+                    d = self.start(flag_chpw=False)
+                    r = self.change(d, old, action)
+                    self.assertEqual(r.status_name, "FAIL", r)
+                    self.assertIn("Password change is not supported.", r.server_msg)
+                    self.assert_password(d, "carolpw")
+
+    def test_with_flag_chpw(self):
+        """FLAG_CHPW = 1: a wrong old password fails, the right one changes the password."""
+        for action in ("login", "chpass"):
+            for old, status, password in (("wrongpw", "FAIL", "carolpw"), ("carolpw", "PASS", "Newpw123")):
+                with self.subTest(action=action, old=old):
+                    d = self.start(flag_chpw=True)
+                    self.assertEqual(self.change(d, old, action).status_name, status)
+                    self.assert_password(d, password)
+
+
+@unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
+@unittest.skipUnless(perl_ldap(), "no Net::LDAP or IO::Socket::SSL for Perl")
+class LdapPerlPasswordChangeFlag(PasswordChangeFlag, DaemonTestCase):
+    POLICY = "\truleset { rule { script { permit } } }\n"
+
+
+@unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
+@unittest.skipUnless(perl_ldap(), "no Net::LDAP or IO::Socket::SSL for Perl")
+@unittest.skipUnless(os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK), "no tac_plus")
+class LdapPerlPasswordChangeFlagTacPlus(PasswordChangeFlag, DaemonTestCase):
+    """The same for tac_plus, the daemon this back-end is for."""
+
+    PROGRAM = "tac_plus"
+    TEMPLATE = config.TAC_PLUS
+    # each password check asks the back-end; the banner keeps subst_magic() away from an empty format (a separate fix)
+    POLICY = ("\tmavis cache timeout = 0\n"
+              "\thost = banner {\n\t\taddress = 127.0.0.1/32\n\t\tkey = $key\n\t\twelcome banner = \"Welcome\\n\"\n\t}\n")
+
+
 def ldap_bind(url, dn, password):
     """True if a simple bind as dn with password succeeds (Net::LDAP)."""
     script = "my $l = Net::LDAP->new($ARGV[0]) or exit 2; exit($l->bind($ARGV[1], password => $ARGV[2])->code ? 1 : 0)"

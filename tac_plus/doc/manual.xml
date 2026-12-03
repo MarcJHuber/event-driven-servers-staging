@@ -3991,6 +3991,7 @@ aaa authorization commands 15 cmdlist</screen>
               <entry>
                 <para>Permit password changes via this backend.</para>
                 <para>Except for <literal>LDAP_SERVER_TYPE=microsoft</literal>, the server must offer the password modify extended operation (RFC 3062) in its root DSE. Without it, a password change gets FAIL with <literal>Password change is unsupported.</literal> If the user cannot read the root DSE, the back-end tries the extended operation.</para>
+                <para>If unset, the backend refuses a password change. The user gets the message <literal>Password change is not supported.</literal> With <literal>FLAG_AUTHORIZE_ONLY</literal>, the backend does its account checks and then gives the password change to the next module. It also does this for a user that <literal>LDAP_FILTER_CHPW</literal> does not find.</para>
                 <para>Default: unset</para>
               </entry>
             </row>
