@@ -5586,6 +5586,13 @@ radius.dictionary cisco 9 {
       </informaltable>
       <para>Some of those debugging options are not used and trigger no output
       at all.</para>
+      <note>
+        <para>The <literal>PARSE</literal> debug output shows each word of
+        the configuration. This output also shows the keys, the passwords
+        and the PIN of a PKCS#11 URI. <literal>ALL</literal> and
+        <literal>-d 1</literal> include <literal>PARSE</literal>. Do not
+        send this output to other persons.</para>
+      </note>
       <tip>
         <title>Debugging User Input</title>
         <para>The daemon will (starting with snapshot 202012051554) by default
