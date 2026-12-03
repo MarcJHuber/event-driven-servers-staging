@@ -470,6 +470,16 @@ class RequestSize(unittest.TestCase):
                 lines, sizes = self.send(mode, ["Long:Long-Group=" + "x" * 247], client=client)
                 self.assertEqual((lines, sizes), ([mode + " nak"], []))
 
+    def test_ipv6_address_without_a_vendor(self):
+        """The first colon of the value was taken for the separator of the vendor: "missing value"."""
+        for mode in ("authc", "acct"):
+            with self.subTest(mode=mode):
+                requests = []
+                lines, _ = self.send(mode, ["NAS-IPv6-Address=2001:db8::1"], requests)
+                self.assertEqual(lines[0], mode + " ack", lines)
+                attr = bytes([95, 18]) + socket.inet_pton(socket.AF_INET6, "2001:db8::1")
+                self.assertIn(attr, requests[0][radius.HEADER_LEN:])
+
     def test_attributes_past_the_buffer(self):
         """The attributes alone are longer than the 4096 bytes of the packet buffer."""
         for mode in ("authc", "acct"):
