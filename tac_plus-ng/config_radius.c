@@ -239,17 +239,18 @@ static void rad_attr_val_dump_helper(struct rad_dict *dict, u_int id, u_char *va
 	}
 	switch (attr->type) {
 	case S_string_keyword:
-	    if (*buf_len > val_len - 1) {
-		if (attr->dict->id == -1 && attr->id == RADIUS_A_USER_PASSWORD) {
+	    if (attr->dict->id == -1 && attr->id == RADIUS_A_USER_PASSWORD) {
+		if (*buf_len > 3) {
 		    *(*buf)++ = '*';
 		    *(*buf)++ = '*';
 		    *(*buf)++ = '*';
 		    *buf_len -= 3;
-		} else {
-		    memcpy(*buf, val, val_len);
-		    *buf += val_len;
-		    *buf_len -= val_len;
 		}
+	    } else {
+		// escape the value: a NUL or other control byte must not go into the text
+		size_t len = ememcpy(*buf, (char *) val, val_len, *buf_len);
+		*buf += len;
+		*buf_len -= len;
 	    }
 	    break;
 	case S_enum:

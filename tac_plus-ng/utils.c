@@ -493,34 +493,6 @@ static int log_admit(struct logfile *lf, size_t len)
     return 0;
 }
 
-static int is_print(char *text, size_t len, size_t *wlen)
-{
-    /* Returns TRUE for printable one-byte characters and valid
-     * UTF-8 multi-byte characters. An alternative would be to
-     * use iswprint(3), but I didn't get that to work correctly.
-     */
-    *wlen = 0;
-    if (len > 0 && ((*text & 0x80) == 0x00)) {
-	*wlen = 1;
-	return isprint(*text);
-    }
-    if (len > 1 && (*text & 0xE0) == 0xC0)
-	*wlen = 2;
-    else if (len > 2 && (*text & 0xF0) == 0xE0)
-	*wlen = 3;
-    else if (len > 3 && (*text & 0xF8) == 0xF0)
-	*wlen = 4;
-    else
-	return 0;
-
-    for (size_t i = 1; i < *wlen; i++) {
-	text++;
-	if ((*text & 0xC0) != 0x80)
-	    return 0;
-    }
-    return -1;
-}
-
 static void log_flush_async(struct logfile *lf __attribute__((unused)))
 {
 }
@@ -1104,36 +1076,6 @@ struct log_item *parse_log_format(struct sym *sym, mem_t *mem)
     }
 
     return start;
-}
-
-static size_t ememcpy(char *dest, char *src, size_t n, size_t remaining)
-{
-    size_t res = 0;
-    size_t wlen;
-
-    while (n && remaining - res > 10) {
-	if (*src == '\\') {
-	    *dest++ = *src;
-	    *dest++ = *src;
-	    res += 2;
-	    src++, n--;
-	} else if (is_print(src, n, &wlen)) {
-	    if (wlen > n)
-		break;
-	    while (wlen > 0) {
-		*dest = *src;
-		dest++, src++, wlen--, res++, n--;
-	    }
-	} else {
-	    *dest++ = '\\';
-	    *dest++ = '0' + (7 & ((*src & 0xff) >> 6));
-	    *dest++ = '0' + (7 & ((*src & 0xff) >> 3));
-	    *dest++ = '0' + (7 & *src);
-	    res += 4;
-	    src++, n--;
-	}
-    }
-    return res;
 }
 
 static str_t *eval_log_format_user(tac_session *session, struct context *ctx __attribute__((unused)), struct logfile *lf __attribute__((unused)))
@@ -2197,7 +2139,7 @@ char *eval_log_format(tac_session *session, struct context *ctx, struct logfile 
     *b = 0;
     if (outlen)
 	*outlen = total_len;
-    return mem_strdup(session ? session->mem : ctx->mem, buf);
+    return mem_strndup(mem, (u_char *) buf, total_len);
 }
 
 #ifdef WITH_PCRE2
