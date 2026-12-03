@@ -2950,6 +2950,22 @@ class LdapPerlTacacsSchema(LdapPerlOldCase):
         pairs = dict(line.split(" ", 1) for line in lines[:-1] if line)
         self.assertEqual(pairs.get("46"), "deny 192.0.2.0/24,10.0.0.0/8", p)
 
+    def test_authorize_only_with_a_group_the_list_cannot_carry(self):
+        """FLAG_AUTHORIZE_ONLY: a tacacsMember that the list cannot carry fails the answer, not passes it on."""
+        hugo = person("hugo", "objectClass: tacacsAccount\ntacacsMember: ops\ntacacsMember: x\\\n")
+        slapd = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))), hugo)
+        self.addCleanup(slapd.stop)
+        slapd.start()
+        env = dict(sanitizer_env(), LDAP_SERVER_TYPE="tacacs_schema", LDAP_HOSTS=slapd.url, LDAP_BASE=BASE,
+                   LDAP_USER=READER, LDAP_PASSWD="readerpw", LDAP_SKIP_STARTTLS="1", FLAG_AUTHORIZE_ONLY="1")
+        p = subprocess.run([PERL, LDAP_PERL_OLD], input=b"0 TACPLUS\n4 hugo\n8 hugopw\n49 AUTH\n=\n",
+                           capture_output=True, env=env, timeout=30, check=False)
+        lines = p.stdout.decode("utf-8", "replace").splitlines()
+        self.assertTrue(lines and lines[-1].startswith("="), p)
+        pairs = dict(line.split(" ", 1) for line in lines[:-1] if line)
+        # MAVIS_FINAL (0): the next module does not get the request
+        self.assertEqual((pairs.get("6"), lines[-1]), ("NAK", "=0"), p)
+
     def test_expired_password(self):
         """The password of frank expired (shadowExpire); alice has no tacacsAccount class."""
         d = self.start(self.slapd().url, LDAP_SKIP_STARTTLS="1")
