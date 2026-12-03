@@ -3451,7 +3451,8 @@ class LdapPython(LdapTests, DaemonTestCase):
 
         The back-end does not drop the group: a rule that denies by it
         cannot miss it. uma is in a posixGroup with a line break in a cn,
-        una has a memberOf with a line break.
+        una has a memberOf with a line break, uta is in a posixGroup with a
+        cn that has a comma and ends with a backslash.
         """
         lines = base64.b64encode(b"two\nlines").decode()
         dn = base64.b64encode(f"cn=two\nlines,ou=groups,{BASE}".encode()).decode()
@@ -3459,13 +3460,18 @@ class LdapPython(LdapTests, DaemonTestCase):
                 "uid: uma\ncn: uma\nsn: uma\nuidNumber: 5002\ngidNumber: 5000\nhomeDirectory: /home/uma\n"
                 f"userPassword: umapw\n\ndn: cn=two-lines,ou=groups,{BASE}\nobjectClass: posixGroup\n"
                 f"cn: two-lines\ncn:: {lines}\ngidNumber: 5003\nmemberUid: uma\n"
-                + person("una", f"objectClass: extensibleObject\nmemberOf:: {dn}\n"))
+                + person("una", f"objectClass: extensibleObject\nmemberOf:: {dn}\n")
+                + f"\ndn:: {dn}\nobjectClass: organizationalRole\ncn:: {lines}\n"
+                + f"\ndn: uid=uta,ou=people,{BASE}\nobjectClass: inetOrgPerson\nobjectClass: posixAccount\n"
+                "uid: uta\ncn: uta\nsn: uta\nuidNumber: 5004\ngidNumber: 5000\nhomeDirectory: /home/uta\n"
+                f"userPassword: utapw\n\ndn: cn=comma-backslash,ou=groups,{BASE}\nobjectClass: posixGroup\n"
+                "cn: comma-backslash\ncn: b,c\\\ngidNumber: 5004\nmemberUid: uta\n")
         log = self.capture_stderr("refused")
         # an unknown user gets PASS_ADD on this device, a user with a malformed list does not
         trusting = ("\tdevice trusting {\n\t\taddress = 127.0.11.5\n\t\tkey = tactest\n"
                     "\t\tpermit if-authenticated = yes\n\t}\n")
         _, d = self.start(ldif=ldif, settings=trusting if LINUX else "")
-        for user, attribute in (("uma", "TACMEMBER"), ("una", "MEMBEROF")):
+        for user, attribute in (("uma", "TACMEMBER"), ("una", "MEMBEROF"), ("uta", "TACMEMBER")):
             with self.subTest(user=user), d.connect() as c:
                 self.assertEqual(c.ascii_login(user, user + "pw").status_name, "FAIL")
                 message = f"user {user}: {attribute} value refused: the list cannot carry it"
@@ -3473,6 +3479,16 @@ class LdapPython(LdapTests, DaemonTestCase):
             if LINUX:
                 with self.subTest(user=user, request="authorization"), d.connect(source="127.0.11.5") as c:
                     self.assertEqual(c.author(user, ["service=shell", "cmd="]).status_name, "FAIL")
+
+    def test_ssh_key_not_utf8(self):
+        """A sshPublicKey that is not UTF-8 is skipped with a message; the login passes."""
+        log = self.capture_stderr("not-utf8")
+        key = base64.b64encode(b"ssh-ed25519 \xff\xfe").decode()
+        _, d = self.start(ldif=person("vic", f"objectClass: extensibleObject\nsshPublicKey:: {key}\n"))
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("vic", "vicpw").status_name, "PASS")
+        message = "user vic: SSHKEY value skipped: the list cannot carry it"
+        self.assertIn(message, self.stderr(log, message))
 
     def test_no_memberof_without_groups(self):
         """A memberOf that LDAP_MEMBEROF_FILTER takes away completely gives no MEMBEROF, not one empty value."""
