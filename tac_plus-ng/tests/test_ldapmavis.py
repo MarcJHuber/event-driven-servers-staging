@@ -3461,12 +3461,18 @@ class LdapPython(LdapTests, DaemonTestCase):
                 f"cn: two-lines\ncn:: {lines}\ngidNumber: 5003\nmemberUid: uma\n"
                 + person("una", f"objectClass: extensibleObject\nmemberOf:: {dn}\n"))
         log = self.capture_stderr("refused")
-        _, d = self.start(ldif=ldif)
+        # an unknown user gets PASS_ADD on this device, a user with a malformed list does not
+        trusting = ("\tdevice trusting {\n\t\taddress = 127.0.11.5\n\t\tkey = tactest\n"
+                    "\t\tpermit if-authenticated = yes\n\t}\n")
+        _, d = self.start(ldif=ldif, settings=trusting if LINUX else "")
         for user, attribute in (("uma", "TACMEMBER"), ("una", "MEMBEROF")):
             with self.subTest(user=user), d.connect() as c:
                 self.assertEqual(c.ascii_login(user, user + "pw").status_name, "FAIL")
                 message = f"user {user}: {attribute} value refused: the list cannot carry it"
                 self.assertIn(message, self.stderr(log, message))
+            if LINUX:
+                with self.subTest(user=user, request="authorization"), d.connect(source="127.0.11.5") as c:
+                    self.assertEqual(c.author(user, ["service=shell", "cmd="]).status_name, "FAIL")
 
     def test_no_memberof_without_groups(self):
         """A memberOf that LDAP_MEMBEROF_FILTER takes away completely gives no MEMBEROF, not one empty value."""
