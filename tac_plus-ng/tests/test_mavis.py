@@ -1206,10 +1206,12 @@ class MavisTextLiteral(DaemonTestCase):
 	group admins { }
 	group "$${TACTEST_ENV_LITERAL}" { }
 	profile configuration { script { set "y$${TACTEST_ENV_GROUP}" = "v" permit } }
+	profile logvariable { script { set "z$${user}" = "w" permit } }
 	ruleset {
 		rule admins { script { if (member == admins) { motd banner = "admins\n" permit } } }
 		rule literal { script { if (member == "$${TACTEST_ENV_LITERAL}") { motd banner = "literal\n" permit } } }
 		rule configuration { script { if (user == carol) { profile = configuration permit } } }
+		rule logvariable { script { if (user == dave) { profile = logvariable permit } } }
 		rule everyone { script { permit } }
 	}
 """
@@ -1262,6 +1264,17 @@ class MavisTextLiteral(DaemonTestCase):
         Stub(self.daemon).set(users={"carol": {"password": "pw"}})
         r = self.connect().author("carol", ["service=shell", "cmd="])
         self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["yadmins=v"]), r)
+
+    def test_profile_attribute_name_with_a_log_variable(self):
+        """All parts of an attribute name stay before the value: "x${user}" is "x" and the user name."""
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": '{ profile { script { set "x${user}" = "v" permit } } }'}})
+        r = self.connect().author("bob", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["xbob=v"]), r)
+
+    def test_configuration_attribute_name_with_a_log_variable(self):
+        Stub(self.daemon).set(users={"dave": {"password": "pw"}})
+        r = self.connect().author("dave", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["zdave=w"]), r)
 
 
 class ProfileParseError(DaemonTestCase):

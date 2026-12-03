@@ -6543,9 +6543,12 @@ static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int 
 	    if (strlen(sym->buf) + strlen(sep) >= sizeof(sym->buf))
 		parse_error(sym, "attribute name too long");
 	    strcat(sym->buf, sep);
-	    m->b.v = (char *) parse_log_format(sym, mem);
+	    struct log_item *li = parse_log_format(sym, mem);
+	    m->b.v = (char *) li;
 	    parse(sym, S_equal);
-	    ((struct log_item *) m->b.v)->next = parse_log_format(sym, mem);
+	    while (li->next)
+		li = li->next;
+	    li->next = parse_log_format(sym, mem);
 	}
 	break;
     default:
