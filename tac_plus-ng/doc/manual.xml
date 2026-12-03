@@ -4977,6 +4977,7 @@ int async 1
               </entry>
               <entry>
                 <para>Map organizational units from user DN to group membership.</para>
+                <para>Each <literal>ou</literal> attribute of each RDN after the first RDN gives one group, also in a multi-valued RDN (<literal>+</literal>). The group name is the value as the server writes it in the DN, with its escapes, for example <literal>a\,b</literal> or <literal>a\2Cb</literal>. A value that the group list cannot carry, for example a value with a backslash at the end, makes the answer FAIL.</para>
                 <para>Default: unset</para>
               </entry>
             </row>
