@@ -272,16 +272,37 @@ def user_bind(dn, password):
 	user_conn = ldap_connect(bind=False)
 	return user_conn.rebind(user=dn, password=password)
 
-# A search; noSuchObject (no such base) and a referral (not followed) have no entries, other results are errors:
+def search_error(r, description=None):
+	return ldap3.core.exceptions.LDAPOperationResult(result=r['result'], description=description or r['description'],
+		dn=r['dn'], message=r['message'], response_type=r['type'])
+
+# The user search; noSuchObject (no such base) and a referral (not followed) have no entries, other results are errors:
 SEARCH_EMPTY = (ldap3.core.results.RESULT_SUCCESS, ldap3.core.results.RESULT_NO_SUCH_OBJECT,
 	ldap3.core.results.RESULT_REFERRAL)
 
 def ldap_search(**kwargs):
 	conn.search(**kwargs)
+	if conn.result['result'] not in SEARCH_EMPTY:
+		raise search_error(conn.result)
+
+# A group list that the data of one user leaves incomplete: FAIL (a backend error lets the fallback users log in)
+class GroupListIncomplete(Exception):
+	pass
+
+# A group search; missing: noSuchObject (the base does not exist) is a fault of the user data, not of the server
+def group_search(missing=False, **kwargs):
+	conn.search(**kwargs)
 	r = conn.result
-	if r['result'] not in SEARCH_EMPTY:
-		raise ldap3.core.exceptions.LDAPOperationResult(result=r['result'], description=r['description'],
-			dn=r['dn'], message=r['message'], response_type=r['type'])
+	# a continuation reference: entries on another server, which the back-end does not follow
+	if (r['result'] in (ldap3.core.results.RESULT_SUCCESS, ldap3.core.results.RESULT_SIZE_LIMIT_EXCEEDED)
+			and any(e['type'] == 'searchResRef' for e in conn.response)):
+		raise search_error(r, "continuation reference")
+	if r['result'] == ldap3.core.results.RESULT_SUCCESS:
+		return
+	if (r['result'] == ldap3.core.results.RESULT_SIZE_LIMIT_EXCEEDED
+			or (missing and r['result'] == ldap3.core.results.RESULT_NO_SUCH_OBJECT)):
+		raise GroupListIncomplete("{}: {}".format(kwargs['search_base'], r['description']))
+	raise search_error(r)
 
 # A helper function for resolving nested groupOfNames groups: ################
 def expand_groupOfNames(g):
@@ -292,7 +313,7 @@ def expand_groupOfNames(g):
 		if ((not m in H) and ((m is g) or memberof_regex.match(m))):
 			if not m is g:
 				H[m] = True
-			ldap_search(search_base = LDAP_BASE_GROUP,
+			group_search(search_base = LDAP_BASE_GROUP,
 				search_filter = LDAP_FILTER_GROUP.format(escape_filter_chars(m)),
 				search_scope=LDAP_SCOPE_GROUP, attributes = ['dn'])
 			for e in conn.entries:
@@ -301,22 +322,26 @@ def expand_groupOfNames(g):
 	return H.keys()
 
 # A helper function for resolving nested memberOf groups: ####################
+# breadth first: each group gets its search at its lowest depth, so the order of the memberOf values does not matter
 def expand_memberof(g):
 	H = { }
-	def expand_memberof_sub(m, depth):
-		if LDAP_NESTED_GROUP_DEPTH is not None and int(LDAP_NESTED_GROUP_DEPTH) <= depth:
-			return [ ]
-		if not m in H and memberof_regex.match(m):
-			if memberof_filter.match(m):
-				H[m] = True
-				ldap_search(search_base = m, search_filter = '(objectclass=*)',
-					search_scope=ldap3.BASE, attributes = ['memberOf'])
-				for e in conn.entries:
-					for m in e.memberOf:
-						expand_memberof_sub(m, depth + 1)
-	for m in g:
-		if memberof_regex.match(m):
-			expand_memberof_sub(m, 0)
+	level, depth = dict.fromkeys(g), 0
+	while level and (LDAP_NESTED_GROUP_DEPTH is None or depth < int(LDAP_NESTED_GROUP_DEPTH)):
+		parents = { }
+		for m in level:
+			if m in H or not memberof_regex.match(m) or not memberof_filter.match(m):
+				continue
+			H[m] = True
+			# no search for the parents of a group at the depth limit, as ldapmavis-mt
+			if LDAP_NESTED_GROUP_DEPTH is not None and int(LDAP_NESTED_GROUP_DEPTH) <= depth + 1:
+				continue
+			group_search(missing=True, search_base = m, search_filter = '(objectclass=*)',
+				search_scope=ldap3.BASE, attributes = ['memberOf'])
+			if len(conn.entries) == 0:
+				raise GroupListIncomplete("{}: not visible".format(m))
+			for e in conn.entries:
+				parents.update(dict.fromkeys(e.memberOf))
+		level, depth = parents, depth + 1
 	return H.keys()
 
 
@@ -515,12 +540,12 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 		if len(entry.gidNumber) > 0:
 			D.set_gid(entry.gidNumber[0])
 		if len(entry.gidNumber) > 0 and (LDAP_SKIP_POSIXGROUP is None or LDAP_SKIP_POSIXGROUP == "0"):
-			ldap_search(search_base=LDAP_BASE, search_scope=LDAP_SCOPE_POSIXGROUP,
+			group_search(search_base=LDAP_BASE, search_scope=LDAP_SCOPE_POSIXGROUP,
 				search_filter='(&(objectclass=posixGroup)(gidNumber={}))'.format(escape_filter_chars(entry.gidNumber[0])),
 				attributes=["cn"])
 			if len(conn.entries) == 1:
 				TACMEMBER.extend(conn.entries[0].cn)
-			ldap_search(search_base=LDAP_BASE, search_scope=LDAP_SCOPE_POSIXGROUP,
+			group_search(search_base=LDAP_BASE, search_scope=LDAP_SCOPE_POSIXGROUP,
 				search_filter='(&(objectclass=posixGroup)(memberUid={}))'.format(escape_filter_chars(D.user)),
 				attributes=["cn"])
 			for e in conn.entries:
@@ -564,6 +589,11 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 			D.remember_password(False)
 
 		D.write(MAVIS_FINAL, AV_V_RESULT_OK, user_msg)
+	except GroupListIncomplete as e:
+		print(e, file=sys.stderr)
+		print("user {}: the group list is not complete, the answer fails".format(D.user), file=sys.stderr)
+		D.password_mustchange(False)
+		D.write(MAVIS_FINAL, AV_V_RESULT_FAIL, None)
 	except (ldap3.core.exceptions.LDAPException, OSError) as e:
 		backend_error(D, e)
 

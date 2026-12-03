@@ -2430,37 +2430,124 @@ class LdapPython(LdapTests, DaemonTestCase):
                 self.assertEqual(c.pap(user, password).status_name, "FAIL")
         self.assertEqual([dn for dn, _ in slapd.binds()[before:]], [READER, BOB])
 
+    def assert_answer(self, d, user, fallback):
+        """The login of user fails. fallback: the back-end answered with an error, so the fallback-only user can
+        log in; else it answered FAIL, and the fallback-only user cannot."""
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login(user, user + "pw").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS" if fallback else "FAIL")
+
+    def assert_user_fault(self, log, user):
+        """The back-end wrote the FAIL line for an incomplete group list of user to stderr."""
+        line = f"user {user}: the group list is not complete, the answer fails"
+        self.assertIn(line, self.stderr(log, line))
+
     def test_search_result_error(self):
-        """A search that the server answers with an error is a backend error, also if it sends a part of the entries."""
-        cases = (("user search", "sizelimit size.unchecked=5", {}, "adminLimitExceeded"),
-                 # both groups: a part of the answer, without staff
-                 ("group search", "sizelimit 1", {"LDAP_FILTER_GROUP": "(objectClass=groupOfNames)"},
-                  "sizeLimitExceeded"))
-        for name, limit, env, error in cases:
+        """A user search that the server answers with an error is a backend error."""
+        log = self.capture_stderr("user-search")
+        _, d = self.start(access=ACCESS + "\nsizelimit size.unchecked=5")
+        self.assert_login(d, "FAIL")
+        self.assertIn("adminLimitExceeded", self.stderr(log, "adminLimitExceeded"))
+
+    def test_group_search_size_limit(self):
+        """A group search that stops at the size limit fails the answer, not fewer groups.
+
+        The number of groups of one user is no fault of the server: the fallback-only user cannot log in.
+        """
+        ldif = person("sam") + "".join(f"\ndn: cn={g},ou=groups,{BASE}\nobjectClass: groupOfNames\ncn: {g}\n"
+                                       f"member: uid=sam,ou=people,{BASE}\n" for g in ("sz-a", "sz-b"))
+        # two posixGroups have the gidNumber of pia, two others have her memberUid
+        ldif += person("pia", "objectClass: posixAccount\nuidNumber: 2002\ngidNumber: 1000\nhomeDirectory: /home/pia\n")
+        ldif += "".join(f"\ndn: cn={g},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {g}\ngidNumber: 1000\n"
+                        for g in ("pg-a", "pg-b"))
+        ldif += person("max", "objectClass: posixAccount\nuidNumber: 2003\ngidNumber: 1100\nhomeDirectory: /home/max\n")
+        ldif += "".join(f"\ndn: cn={g},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {g}\ngidNumber: {n}\n"
+                        f"memberUid: max\n" for g, n in (("pm-a", 1101), ("pm-b", 1102)))
+        for name, user in (("groupOfNames", "sam"), ("primary posixGroup", "pia"), ("memberUid posixGroup", "max")):
             with self.subTest(name):
-                log = self.capture_stderr(name.replace(" ", "-"))
-                _, d = self.start(access=ACCESS + "\n" + limit, **env)
-                self.assert_login(d, "FAIL")
-                self.assertIn(error, self.stderr(log, error))
-        with self.subTest("primary posixGroup search"):
-            # two posixGroups have the gidNumber of pia: the one entry of a cut answer is not her primary group
-            ldif = person("pia", "objectClass: posixAccount\nuidNumber: 2002\ngidNumber: 1000\n"
-                                 "homeDirectory: /home/pia\n")
-            ldif += "".join(f"\ndn: cn={g},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {g}\ngidNumber: 1000\n"
-                            for g in ("pg-a", "pg-b"))
-            log = self.capture_stderr("posixgroup")
-            _, d = self.start(ldif=ldif, access=ACCESS + "\nsizelimit 1")
-            with d.connect() as c:
-                self.assertEqual(c.pap("pia", "piapw").status_name, "FAIL")
-            with d.connect() as c:
-                self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS")
-            self.assertIn("sizeLimitExceeded", self.stderr(log, "sizeLimitExceeded"))
-        with self.subTest("no such base"):
-            # noSuchObject has no entries: alice has no groups
-            _, d = self.start(LDAP_BASE_GROUP="ou=nothing," + BASE)
-            with d.connect() as c:
-                r = c.ascii_login("alice", "alicepw")
-            self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
+                log = self.capture_stderr(user)
+                _, d = self.start(ldif=ldif, access=ACCESS + "\nsizelimit 1")
+                self.assert_answer(d, user, fallback=False)
+                self.assert_user_fault(log, user)
+
+    def test_password_change_with_a_group_size_limit(self):
+        """A password change whose group search stops at the size limit: FAIL, and no password change."""
+        ldif = person("sam") + "".join(f"\ndn: cn={g},ou=groups,{BASE}\nobjectClass: groupOfNames\ncn: {g}\n"
+                                       f"member: uid=sam,ou=people,{BASE}\n" for g in ("sz-a", "sz-b"))
+        log = self.capture_stderr("chpw")
+        slapd, d = self.start(ldif=ldif, access=ACCESS + "\nsizelimit 1")
+        with d.connect() as c:
+            r = c.ascii_login("sam", "", data=["sampw", "newpw", "newpw"])
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        self.assert_user_fault(log, "sam")
+        with d.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+        with open(slapd.log, errors="replace") as f:
+            self.assertNotIn("oid=1.3.6.1.4.1.4203.1.11.1", f.read())
+
+    def test_group_search_base_that_does_not_exist(self):
+        """An LDAP_BASE_GROUP that the server does not have is a backend error, not an answer without groups."""
+        _, d = self.start(LDAP_BASE_GROUP=f"ou=nothing,{BASE}")
+        self.assert_answer(d, "alice", fallback=True)
+
+    def test_group_search_continuation_reference(self):
+        """A group search that gets a continuation reference (entries on another server) is a backend error."""
+        ldif = (f"\ndn: ou=remote,ou=groups,{BASE}\nobjectClass: referral\nobjectClass: extensibleObject\nou: remote\n"
+                f"ref: ldap://127.0.0.1:9/ou=remote,ou=groups,{BASE}\n")
+        sam = person("sam") + "".join(f"\ndn: cn={g},ou=groups,{BASE}\nobjectClass: groupOfNames\ncn: {g}\n"
+                                      f"member: uid=sam,ou=people,{BASE}\n" for g in ("sz-a", "sz-b"))
+        # sam: the reference comes with sizeLimitExceeded
+        for user, access in (("alice", ACCESS), ("sam", ACCESS + "\nsizelimit 1")):
+            with self.subTest(user=user):
+                log = self.capture_stderr(user)
+                _, d = self.start(ldif=ldif + sam, access=access)
+                self.assert_answer(d, user, fallback=True)
+                self.assertIn("continuation reference", self.stderr(log, "continuation reference"))
+
+    def test_memberof_of_a_group_that_does_not_exist(self):
+        """A memberOf value of a group that the server does not have fails the answer, without a backend error."""
+        ldif = person("vic", f"objectClass: extensibleObject\nmemberOf: cn=gone,ou=groups,{BASE}\nmemberOf: {STAFF}\n")
+        log = self.capture_stderr("gone")
+        _, d = self.start(ldif=ldif)
+        self.assert_answer(d, "vic", fallback=False)
+        self.assert_user_fault(log, "vic")
+        # LDAP_NESTED_GROUP_DEPTH=1: no search for the parents of the direct groups, so no error
+        _, d = self.start(ldif=ldif, LDAP_NESTED_GROUP_DEPTH="1")
+        with d.connect() as c:
+            r = c.ascii_login("vic", "vicpw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "staff\n"), r)
+
+    def test_memberof_of_a_group_that_does_not_exist_at_the_depth_limit(self):
+        """A group that is a direct group and also a parent of another direct group gets its search.
+
+        LDAP_NESTED_GROUP_DEPTH=2: gone is a direct group and the parent of mo-a.
+        LDAP_NESTED_GROUP_DEPTH=3: mo-b is a direct group and the parent of mo-a; gone is the parent of mo-b.
+        The order of the memberOf values does not change the answer: FAIL.
+        """
+        mo_a, mo_b, gone = (f"cn={g},ou=groups,{BASE}" for g in ("mo-a", "mo-b", "gone"))
+
+        def group(dn, parent):
+            return (f"\ndn: {dn}\nobjectClass: groupOfNames\nobjectClass: extensibleObject\n"
+                    f"cn: {dn[3:].split(',')[0]}\nmember: cn=nobody,{BASE}\nmemberOf: {parent}\n")
+        for depth, parent, other in (("2", gone, gone), ("3", mo_b, mo_b)):
+            ldif = group(mo_a, parent) + group(mo_b, gone)
+            ldif += person("via", f"objectClass: extensibleObject\nmemberOf: {mo_a}\nmemberOf: {other}\n")
+            ldif += person("vib", f"objectClass: extensibleObject\nmemberOf: {other}\nmemberOf: {mo_a}\n")
+            for user in ("via", "vib"):
+                with self.subTest(depth=depth, user=user):
+                    log = self.capture_stderr(f"{user}-{depth}")
+                    _, d = self.start(ldif=ldif, LDAP_NESTED_GROUP_DEPTH=depth)
+                    self.assert_answer(d, user, fallback=False)
+                    self.assert_user_fault(log, user)
+
+    def test_memberof_of_a_group_that_ldap_user_cannot_see(self):
+        """LDAP_USER cannot match the objectClass of a memberOf group: its parent groups are not known, FAIL."""
+        ldif = person("vic", f"objectClass: extensibleObject\nmemberOf: {STAFF}\n")
+        log = self.capture_stderr("hidden")
+        _, d = self.start(ldif=ldif, access=f'access to dn.exact="{STAFF}" attrs=objectClass by * none\n' + ACCESS)
+        self.assert_answer(d, "vic", fallback=False)
+        self.assert_user_fault(log, "vic")
 
     def test_password_change_after_group_walk(self):
         """The password change comes after the group walk: if a group search fails, the password does not change."""
@@ -2505,16 +2592,22 @@ class LdapPython(LdapTests, DaemonTestCase):
                 self.assertEqual([dn for dn, _ in slapd.binds()].count(f"uid=carol,ou=people,{BASE}"), 1)
 
     def test_no_referrals(self):
-        """The back-end does not follow a referral: ldap3 binds to the referral host with the credentials it has."""
+        """The back-end does not follow a referral: ldap3 binds to the referral host with the credentials it has.
+
+        A referral as the result of a group search is a backend error.
+        """
         with socket.socket() as host:
             host.bind(("127.0.0.1", 0))
             host.listen()
             # slapd answers a search base outside its suffix with this referral
             referral = f"\nreferral ldap://127.0.0.1:{host.getsockname()[1]}/"
             _, d = self.start(access=ACCESS + referral, LDAP_BASE_GROUP="dc=elsewhere,dc=org")
-            for password, status in (("wrong", "FAIL"), ("alicepw", "PASS")):
+            for password in ("wrong", "alicepw"):
                 with self.subTest(password=password), d.connect() as c:
-                    self.assertEqual(c.pap("alice", password).status_name, status)
+                    self.assertEqual(c.pap("alice", password).status_name, "FAIL")
+            # the referral of the group search is a backend error: the fallback-only user can log in
+            with d.connect() as c:
+                self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS")
             if select.select([host], [], [], 0)[0]:
                 peer, _ = host.accept()
                 with peer:
