@@ -2972,12 +2972,14 @@ class LdapPython(LdapTests, DaemonTestCase):
         """A krbPasswordExpiration that is not YYYYMMDDHHMMSSZ gives no expiry; the back-end continues."""
         schema = ("attributetype ( 2.16.840.1.113719.1.301.4.6.1 NAME 'krbPasswordExpiration' "
                   "EQUALITY generalizedTimeMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.24 SINGLE-VALUE )")
-        # a generalized time with a time zone offset
-        kurt = person("kurt", "objectClass: extensibleObject\nkrbPasswordExpiration: 20991231235959+0100\n")
-        _, d = self.start(access=ACCESS + "\n" + schema, ldif=kurt)
-        for password, status in (("kurtpw", "PASS"), ("wrong", "FAIL")):
-            with self.subTest(password=password), d.connect() as c:
-                self.assertEqual(c.pap("kurt", password).status_name, status)
+        # generalized times with a time zone offset; the one of karl is in the past, but gives no expiry too
+        ldif = "".join(person(uid, f"objectClass: extensibleObject\nkrbPasswordExpiration: {value}\n")
+                       for uid, value in (("kurt", "20991231235959+0100"), ("karl", "20000101000000+0100")))
+        _, d = self.start(access=ACCESS + "\n" + schema, ldif=ldif)
+        for user in ("kurt", "karl"):
+            for password, status in ((user + "pw", "PASS"), ("wrong", "FAIL")):
+                with self.subTest(user=user, password=password), d.connect() as c:
+                    self.assertEqual(c.pap(user, password).status_name, status)
         # no backend error: the fallback-only user cannot log in
         with d.connect() as c:
             self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
