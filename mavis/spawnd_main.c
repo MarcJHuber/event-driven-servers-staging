@@ -59,8 +59,13 @@ static void periodics(struct spawnd_context *ctx, int cur __attribute__((unused)
 
 	if (sig)
 	    logmsg("child (pid %u) terminated abnormally (signal %d)", (u_int) deadpid, sig);
-	else
+	else {
+	    if (WEXITSTATUS(status) == EX_CONFIG) {
+		logmsg("child (pid %u) terminated with to a configuration error, terminating too.", (u_int) deadpid);
+		exit(EX_CONFIG);
+	    }
 	    logmsg("child (pid %u) terminated normally", (u_int) deadpid);
+	}
 
 	if (i < common_data.servers_cur)
 	    spawnd_cleanup_internal(spawnd_data.server_arr[i], spawnd_data.server_arr[i]->fn);
