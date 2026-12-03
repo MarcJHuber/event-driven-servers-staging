@@ -215,10 +215,18 @@ static int keep[] = { AV_A_TACPROFILE, AV_A_TACCLIENT, AV_A_TACMEMBER, AV_A_UID,
     AV_A_SSHKEYHASH, AV_A_SSHKEY, AV_A_SSHKEYID, -1
 };
 
+// the attributes of a cache file
+static void keep_set(fd_set *set)
+{
+    FD_ZERO(set);
+    for (int i = 0; keep[i] > -1; i++)
+	FD_SET(keep[i], set);
+}
+
 // the last line of a complete cache file
 #define CACHE_END "end\n"
 
-// a cache file is "<attribute> <value>" lines and CACHE_END; anything else (also a short read) is a miss
+// a cache file is "<attribute> <value>" lines of keep_set() attributes and CACHE_END; anything else is a miss
 static av_ctx *read_entry(int fn, off_t size)
 {
     size_t end_len = sizeof(CACHE_END) - 1;
@@ -231,11 +239,12 @@ static av_ctx *read_entry(int fn, off_t size)
 	return NULL;
     }
     c[size - end_len] = 0;
+    fd_set set;
+    keep_set(&set);
     for (char *l = c; *l; l = strchr(l, '\n') + 1) {
 	char *v = l;
-	while (isdigit((u_char) * v))
-	    v++;
-	if (v == l || *v != ' ') {
+	long attr = isdigit((u_char) * l) ? strtol(l, &v, 10) : -1;
+	if (attr < 0 || attr >= AV_A_ARRAYSIZE || !FD_ISSET(attr, &set) || *v != ' ') {
 	    free(c);
 	    return NULL;
 	}
@@ -335,9 +344,7 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     if (fn > -1) {
 	// av_array_to_char() writes a LF of a value as CR, av_char_to_array() reads it back as LF
 	fd_set set;
-	FD_ZERO(&set);
-	for (int i = 0; keep[i] > -1; i++)
-	    FD_SET(keep[i], &set);
+	keep_set(&set);
 	size_t len = av_array_to_char_len(*ac) + sizeof(CACHE_END);
 	char *buf = Xcalloc(1, len);
 	int l = av_array_to_char(*ac, buf, len, &set);

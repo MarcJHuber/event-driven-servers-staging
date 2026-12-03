@@ -414,6 +414,22 @@ class TacinfoCache(DaemonTestCase):
         self.assertEqual(author(), "PASS_ADD")
         self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "INFO"])
 
+    def test_unknown_attribute_is_a_miss(self):
+        """A line with an attribute number the cache does not write makes the file a miss."""
+        d, stub, cache = self.start(users={"bob": {"password": "pw", "memberof": ["cn=staff,dc=example"]}})
+        def author():
+            return self.connect(d).author("bob", ["service=shell", "cmd="]).status_name
+        self.assertEqual(author(), "PASS_ADD")
+        (path,) = glob.glob(os.path.join(cache, "*", "*"))
+        # 56 is AV_A_ARRAYSIZE; 0 (AV_A_TYPE) is in range but not a cached attribute
+        for attr in (b"56", b"57", b"99999999999999999999", b"0"):
+            with self.subTest(attr=attr):
+                with open(path, "wb") as f:
+                    f.write(attr + b" bogus\nend\n")
+                before = stub.count()
+                self.assertEqual(author(), "PASS_ADD")
+                self.assertEqual([e["type"] for e in stub.requests()[before:]], ["INFO"])
+
 
 class Cache(DaemonTestCase):
     """#69: authorization after authentication takes the user from the MAVIS cache."""
