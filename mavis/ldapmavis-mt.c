@@ -481,11 +481,18 @@ static int LDAP_bind_user(LDAP *ldap, const char *ldap_dn, const char *ldap_pass
     return LDAP_INVALID_CREDENTIALS;
 }
 
-// A value that the list cannot carry (see av_add_quoted()) is skipped
+// A value that the list cannot carry (see av_add_quoted()): an SSH key is skipped, a group fails the answer
 static void add_list_value(av_ctx *ac, int attribute, char *value, size_t len)
 {
-    if (av_add_quoted(ac, attribute, value, len))
-	fprintf(stderr, "user %s: %s value skipped: the list cannot carry it\n", av_get(ac, AV_A_USER), av_char[attribute].name);
+    if (!av_add_quoted(ac, attribute, value, len))
+	return;
+    if (attribute == AV_A_SSHKEY) {
+	fprintf(stderr, "user %s: SSHKEY value skipped: the list cannot carry it\n", av_get(ac, AV_A_USER));
+	return;
+    }
+    fprintf(stderr, "user %s: a %s value cannot be quoted, the answer fails\n", av_get(ac, AV_A_USER), av_char[attribute].name);
+    // a list never has a LF: the readers refuse the answer, as with av_list_set_malformed()
+    av_set(ac, attribute, "\n");
 }
 
 struct dnhash {
@@ -1303,6 +1310,13 @@ static void *run_thread(void *arg)
 		result = MAVIS_FINAL;
 		read_groups = 0;
 	    }
+	}
+	// a group that the list cannot carry: the answer fails before a password change
+	if (av_lists_check(ac) > -1) {
+	    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+	    av_unset(ac, AV_A_PASSWORD_MUSTCHANGE);
+	    result = MAVIS_FINAL;
+	    read_groups = 0;
 	}
 	if (search && search != ldap)
 	    ldap_unbind_ext_s(search, NULL, NULL);

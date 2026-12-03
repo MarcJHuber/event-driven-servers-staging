@@ -604,6 +604,11 @@ retry_once:
 			}
 			$V[AV_A_TACMEMBER] = quote_list('TACMEMBER', $V[AV_A_USER], @G, @M) if @G || @M;
 			$V[AV_A_MEMBEROF] = quote_list('MEMBEROF', $V[AV_A_USER], @MO) if @MO;
+			# a group that the list cannot carry: the answer fails before a password change
+			if (grep { defined && $_ eq "\n" } @V[AV_A_TACMEMBER, AV_A_MEMBEROF]) {
+				delete $V[AV_A_PASSWORD_MUSTCHANGE];
+				goto fail;
+			}
 		};
 		$V[AV_A_DN] = $authdn;
 		$V[AV_A_UID] = $val if $val = $entry->get_value('uidNumber');

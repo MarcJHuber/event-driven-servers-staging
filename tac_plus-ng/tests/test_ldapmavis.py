@@ -1434,25 +1434,39 @@ class LdapTests(LdapHarness):
 
         The default LDAP_MEMBEROF_REGEX gives the TACMEMBER value a\\ (up
         to the escaped comma), which the list cannot carry: the back-end
-        skips it. The other one gives a.
+        makes the list malformed, and the daemon refuses the answer. The
+        other one gives a.
         """
         for regex in (None, "^cn=([a-z]+)"):
             with self.subTest(regex=regex):
                 _, d = self.start(**({"LDAP_MEMBEROF_REGEX": regex} if regex else {}))
                 with d.connect() as c:
                     r = c.ascii_login("kit", "kitpw")
-                self.assertEqual((r.status_name, r.server_msg), ("PASS", "comma\n"), r)
+                if regex:
+                    self.assertEqual((r.status_name, r.server_msg), ("PASS", "comma\n"), r)
+                else:
+                    self.assertEqual(r.status_name, "FAIL", r)
+                    # the profile parse error: its message starts with a LF, thus the log shows []
+                    d.wait_log("authentication", "\tkit\ttty0\t127.0.0.1\tshell login failed []\n")
 
     def test_memberof_deny_rule_with_an_escaped_comma(self):
-        """A memberof deny rule matches a group DN with an escaped comma; tess is also in staff."""
+        """A memberof deny rule matches a group DN with an escaped comma; tess is also in staff.
+
+        With the default LDAP_MEMBEROF_REGEX, the TACMEMBER value c\\ makes
+        the list malformed, and the daemon refuses the answer before the rule.
+        """
         for regex in (None, "^cn=([a-z]+)"):
             with self.subTest(regex=regex):
                 _, d = self.start(**({"LDAP_MEMBEROF_REGEX": regex} if regex else {}))
                 with d.connect() as c:
                     r = c.ascii_login("tess", "tesspw")
                 self.assertEqual(r.status_name, "FAIL", r)
-                # the rule denies it, not a profile parse error
-                d.wait_log("authentication", "\ttess\ttty0\t127.0.0.1\tshell login denied by ACL")
+                if regex:
+                    # the rule denies it, not a profile parse error
+                    d.wait_log("authentication", "\ttess\ttty0\t127.0.0.1\tshell login denied by ACL")
+                else:
+                    # the profile parse error (its message starts with a LF), not the rule
+                    d.wait_log("authentication", "\ttess\ttty0\t127.0.0.1\tshell login failed []\n")
 
     def test_scope(self):
         """LDAP_SCOPE takes the documented values; the users are two levels below LDAP_BASE."""
@@ -1621,6 +1635,15 @@ member: cn=xylophone,ou=groups,$base
                 with d.connect() as c:
                     r = c.ascii_login("alice", "alicepw")
                 self.assertEqual((r.status_name, r.server_msg), ("PASS", motd), r)
+
+    def test_password_change_with_a_refused_group(self):
+        """A group that the list cannot carry fails a password change before the server changes the password."""
+        slapd, d = self.start()
+        with d.connect() as c:
+            r = c.ascii_login("kit", "", data=["kitpw", "newpw", "newpw"])
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        with open(slapd.log, errors="replace") as f:
+            self.assertNotIn("PASSMOD", f.read())
 
     def test_password_change(self):
         """An empty password at an ASCII login starts the password change dialog ("login backend = mavis chpass")."""
@@ -2943,6 +2966,7 @@ class LdapPerlGeneric(LdapPerlOldCase):
     def test_memberof_after_the_groups_of_an_earlier_module(self):
         """USE_MEMBEROF: the groups of the request (from an earlier module) stay, the LDAP groups come after them."""
         ldif = person("quinn", f"objectClass: extensibleObject\nmemberOf: cn=tacacsops,ou=groups,{BASE}\n")
+        ldif += person("rita", f"objectClass: extensibleObject\nmemberOf: cn=tacacsx\\,y,ou=groups,{BASE}\n")
         slapd = self.slapd(ldif)
         env = dict(sanitizer_env(), LDAP_SERVER_TYPE="generic", LDAP_HOSTS=slapd.url, LDAP_BASE=BASE,
                    LDAP_USER=READER, LDAP_PASSWD="readerpw", LDAP_SKIP_STARTTLS="1", USE_MEMBEROF="1")
@@ -2958,6 +2982,9 @@ class LdapPerlGeneric(LdapPerlOldCase):
         pairs, p = answer("quinn")
         self.assertEqual((pairs.get("6"), pairs.get("47"), pairs.get("1")),
                          ("ACK", '"staff","ops"', f'"cn=staff","cn=tacacsops,ou=groups,{BASE}"'), p)
+        # the earlier groups do not hide a group that the list cannot carry
+        pairs, p = answer("rita")
+        self.assertEqual(pairs.get("6"), "NAK", p)
 
 
 class LdapPerlOldStartTls(LdapPerlOldCase):
@@ -3240,6 +3267,10 @@ class LdapPython(LdapTests, DaemonTestCase):
 
     @unittest.skip("the Python back-end does not quote the values of TACMEMBER, MEMBEROF and SSHKEY")
     def test_memberof_with_a_quote(self):
+        pass
+
+    @unittest.skip("the Python back-end does not refuse a group that the list cannot carry")
+    def test_password_change_with_a_refused_group(self):
         pass
 
     @staticmethod

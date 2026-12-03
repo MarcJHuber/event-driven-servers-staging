@@ -396,11 +396,11 @@ sub starttls() {
 	return 0;
 }
 
-# the values go after the values of an earlier module
+# the values go after the values of an earlier module; a refused value (LF) refuses the whole list
 sub add_list($$@) {
 	my ($i, $attribute, @values) = @_;
 	my $q = quote_list($attribute, $V[AV_A_USER], @values);
-	$V[$i] = (defined $V[$i] && length $V[$i]) ? "$V[$i],$q" : $q if defined $q;
+	$V[$i] = (defined $V[$i] && length $V[$i] && $q ne "\n") ? "$V[$i],$q" : $q if defined $q;
 }
 
 sub get_memberof($) {
@@ -688,6 +688,8 @@ while ($in = <>) {
 				goto fail;
 			}
 		}
+		# a group that the list cannot carry: the answer fails, also with FLAG_AUTHORIZE_ONLY
+		goto fail if grep { defined && $_ eq "\n" } @V[AV_A_TACMEMBER, AV_A_MEMBEROF];
 
 		if (defined($flag_authorize_only) && $V[AV_A_TACTYPE] ne AV_V_TACTYPE_INFO){
 			# Attributes are set, continue with next module for authentication.
