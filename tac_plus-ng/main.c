@@ -597,12 +597,33 @@ static void setup_signals()
 
 static tac_realm *set_sd_realm(int, struct scm_data_accept_ext *);
 
+static int haproxy_autodetect(int s, struct scm_data_accept_ext *sd_ext)
+{
+    radixtree_t *rxt = lookup_hosttree(sd_ext->realm);
+    if (rxt) {
+	sockaddr_union peer = { 0 };
+	socklen_t peer_len = sizeof(peer);
+	if (getpeername(s, &peer.sa, &peer_len))
+	    return 0;
+	struct in6_addr a = { 0 };
+	su_ptoh(&peer, &a);
+	check_aggregate(sd_ext->realm, &a, S_device);
+	tac_host *h = radix_lookup(rxt, &a, NULL);
+	if (h)
+	    complete_host(h);
+	else
+	    h = sd_ext->realm->default_host;
+	return (h->haproxy_autodetect == TRISTATE_YES);
+    }
+    return 1;
+}
+
 static void accept_control_singleprocess(int s, struct scm_data_accept *sd)
 {
     struct scm_data_accept_ext sd_ext = {.sd = *sd };
-    tac_realm *r = set_sd_realm(-1, &sd_ext);
+    set_sd_realm(-1, &sd_ext);
     users_inc();
-    if ((sd->flags & SCM_FLAG_HAPROXY) || r->haproxy_autodetect == TRISTATE_YES)
+    if ((sd->flags & SCM_FLAG_HAPROXY) || haproxy_autodetect(s, &sd_ext))
 	accept_control_px(s, &sd_ext);
     else
 	accept_control_raw(s, &sd_ext);
@@ -643,7 +664,7 @@ static void read_px(struct context_px *ctx, int cur)
 	|| ((uint16_t) len < (hlen = ntohs(hdr->len)) + sizeof(struct proxy_hdr_v2))
 	|| (hdr->fam == 0x11 && hlen < 12)
 	|| (hdr->fam == 0x21 && hlen < 36)) {
-	if (ctx->sd.realm->haproxy_autodetect == TRISTATE_YES)
+	if (haproxy_autodetect(cur, &ctx->sd))
 	    try_raw(ctx, cur);
 	else
 	    cleanup_px(ctx, cur);
@@ -1271,7 +1292,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 				default:
 				    continue;
 				}
-				su_convert(&su, AF_INET6);
+				su_convert(&su, AF_INET);
 				struct in6_addr addr = { };
 				su_ptoh(&su, &addr);
 				if (by_address->tls_peer_cert_san_validation == TRISTATE_YES) {
@@ -1330,7 +1351,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 		// check for cn match
 		sockaddr_union su = { 0 };
 		if (!ctx->host && ctx->tls_peer_cn.txt && !su_pton(&su, ctx->tls_peer_cn.txt)) {
-		    su_convert(&su, AF_INET6);
+		    su_convert(&su, AF_INET);
 		    struct in6_addr addr = { };
 		    su_ptoh(&su, &addr);
 		    if (by_address->tls_peer_cert_cn_validation == TRISTATE_YES) {
@@ -1412,6 +1433,7 @@ void complete_host(tac_host *h)
 	HS(authz_if_authc, TRISTATE_DUNNO);
 	HS(map_pap_to_login, TRISTATE_DUNNO);
 	HS(try_mavis, TRISTATE_DUNNO);
+	HS(haproxy_autodetect, TRISTATE_DUNNO);
 	HS(password_expiry_warning, 0);
 #ifdef WITH_DNS
 	HS(lookup_revmap_nas, TRISTATE_DUNNO);
@@ -1819,10 +1841,11 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 	    rxt = lookup_hosttree(r);
 	    if (rxt) {
 		struct in6_addr agg_addr = ctx->device_addr;
-		check_aggregate(r, &agg_addr, S_device);
-		h = radix_lookup(rxt, &agg_addr, NULL);
-		if (h)
-		    complete_host(h);
+		if (check_aggregate(r, &agg_addr, S_device)) {
+		    h = radix_lookup(rxt, &agg_addr, NULL);
+		    if (h)
+			complete_host(h);
+		}
 	    }
 	}
     }
@@ -2402,7 +2425,7 @@ static void accept_control(struct context *ctx, int cur)
 	setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (char *) &one, (socklen_t) sizeof(one));
 	setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char *) &one, (socklen_t) sizeof(one));
 	set_sd_realm(s, &sd_ext);
-	if ((sd_ext.sd.flags & SCM_FLAG_HAPROXY) || (sd_ext.realm->haproxy_autodetect == TRISTATE_YES))
+	if ((sd_ext.sd.flags & SCM_FLAG_HAPROXY) || haproxy_autodetect(s, &sd_ext))
 	    accept_control_px(s, &sd_ext);
 	else
 	    accept_control_raw(s, &sd_ext);

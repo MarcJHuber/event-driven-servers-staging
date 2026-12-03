@@ -205,6 +205,7 @@ struct tac_host {
 	BISTATE(complete);
 	BISTATE(visited);
 	BISTATE(skip_parent_script);
+	TRISTATE(haproxy_autodetect);
 #ifdef WITH_SSL
 	TRISTATE(tls_peer_cert_san_validation);
 	TRISTATE(tls_peer_cert_cn_validation);
@@ -449,7 +450,6 @@ struct realm {
 	TRISTATE(script_profile_parent_first);
 	TRISTATE(script_host_parent_first);
 	TRISTATE(script_realm_parent_first);
-	TRISTATE(haproxy_autodetect);
 
 	TRISTATE(allowed_protocol_radius_udp);
 	TRISTATE(allowed_protocol_radius_tcp);
@@ -1019,7 +1019,7 @@ extern int die_when_idle;
 
 char *check_client_bug_invalid_remote_address(tac_session *);
 
-void check_aggregate(tac_realm * r, struct in6_addr *, enum token);
+int check_aggregate(tac_realm * r, struct in6_addr *, enum token);
 
 #endif				/* __HEADERS_H_ */
 /*
