@@ -511,7 +511,10 @@ int main(int argc, char *argv[])
     argc -= optind;
 
     while (*argv) {
-	aaa_set(aaa, (u_char *) * argv, strlen(*argv));
+	if (aaa_set(aaa, (u_char *) * argv, strlen(*argv))) {
+	    fprintf(stderr, "%s: more than %d attributes\n", *argv, AAA_ATTR_MAX);
+	    exit(-1);
+	}
 	argv++;
     }
 

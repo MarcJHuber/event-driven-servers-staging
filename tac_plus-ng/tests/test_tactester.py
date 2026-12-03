@@ -492,6 +492,14 @@ class RequestSize(unittest.TestCase):
                 self.assertIn(bytes([26, 11]) + struct.pack("!I", 64996) + bytes([1, 5]) + b"ops",
                               requests[0][radius.HEADER_LEN:])
 
+    def test_more_attributes_than_tactester_takes(self):
+        """aaa_set() refused the 65th attribute, and tactester sent the request without it."""
+        for mode in ("authc", "acct"):
+            with self.subTest(mode=mode):
+                lines, sizes = self.send(mode, ["NAS-Port=1"] * 65, returncode=255)
+                self.assertEqual(sizes, [], lines)
+                self.assertIn("NAS-Port=1: more than 64 attributes", lines)
+
     def test_attribute_type_without_an_encoder(self):
         """An octets attribute: tactester wrote a Vendor-Specific attribute with no sub-attribute and sent it."""
         for mode in ("authc", "acct"):
