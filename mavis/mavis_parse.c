@@ -164,10 +164,17 @@ void parse_error(struct sym *sym, char *fmt, ...)
 	fprintf(stderr, "%.*s\n%s:%u: %s\n", sym->len - sym->tlen, sym->in, sym->filename, sym->line, msg);
     report_cfg_error(LOG_ERR, ~0, "%s:%u: %s", sym->filename, sym->line, msg);
 
-    while (sym->next)
-	sym = sym->next;
-    if (sym->env_valid)
-	longjmp(sym->env, 1);
+    for (;;) {
+	while (sym->next)
+	    sym = sym->next;
+	if (sym->env_valid)
+	    longjmp(sym->env, 1);
+	if (!sym->parent)
+	    break;
+	struct sym *child = sym;
+	sym = sym->parent;
+	sym_child_free(child);
+    }
     exit(EX_CONFIG);
 }
 
@@ -1975,7 +1982,30 @@ struct mavis_cond *mavis_cond_new(struct sym *sym, mem_t *mem, enum token type)
     return m;
 }
 
-int sym_normalize_cond_start(struct sym *sym, mem_t *mem, struct sym **mysym)
+// A parser for text that parent read: it has the restrictions of parent, and
+// parse_error() frees it and goes on with the error handling of parent.
+static struct sym *sym_child_new(struct sym *parent, char *in, size_t len)
+{
+    struct sym *sym = Xcalloc(1, sizeof(struct sym));
+    sym->filename = Xstrdup(parent->filename);
+    sym->line = parent->line;
+    sym->in = sym->tin = Xcalloc(1, len + 1);
+    memcpy(sym->in, in, len);
+    sym->len = sym->tlen = (int) len;
+    sym->flag_prohibit_envvar = parent->flag_prohibit_envvar;
+    sym->parent = parent;
+    sym_init(sym);
+    return sym;
+}
+
+void sym_child_free(struct sym *sym)
+{
+    free(sym->filename);
+    free(sym->in);
+    free(sym);
+}
+
+int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 {
     if (sym->code == S_leftbra) {
 #define SYM_COND_BUFSIZE 40960
@@ -2080,25 +2110,11 @@ int sym_normalize_cond_start(struct sym *sym, mem_t *mem, struct sym **mysym)
 	while (*b)
 	    b++;
 
-	*mysym = mem_alloc(mem, sizeof(struct sym));
-	(*mysym)->filename = mem_strdup(mem, sym->filename);
-	(*mysym)->line = sym->line;
-	(*mysym)->tlen = (*mysym)->len = (int) (b - buf);
-	(*mysym)->tin = (*mysym)->in = buf;
-	sym_init(*mysym);
+	*mysym = sym_child_new(sym, buf, b - buf);
+	free(buf);
 	return -1;
     }
     return 0;
-}
-
-void sym_normalize_cond_end(struct sym **mysym, mem_t *mem)
-{
-    if (*mysym) {
-	if ((*mysym)->filename)
-	    mem_free(mem, &((*mysym)->filename));
-	free((*mysym)->in);	// calloc() in sym_normalize_cond_start(), not in mem
-	mem_free(mem, mysym);
-    }
 }
 
 static struct mavis_cond *mavis_cond_parse_attr_lhs(struct sym *sym, mem_t *mem, enum token token)
@@ -2247,9 +2263,9 @@ void mavis_cond_optimize(struct mavis_cond **m, mem_t *mem)
 struct mavis_cond *mavis_cond_parse(struct sym *sym, mem_t *mem)
 {
     struct sym *cond_sym = NULL;
-    if (sym_normalize_cond_start(sym, mem, &cond_sym)) {
+    if (sym_normalize_cond_start(sym, &cond_sym)) {
 	struct mavis_cond *m = mavis_cond_parse_r(cond_sym, mem);
-	sym_normalize_cond_end(&cond_sym, mem);
+	sym_child_free(cond_sym);
 	mavis_cond_optimize(&m, mem);
 	return m;
     }
