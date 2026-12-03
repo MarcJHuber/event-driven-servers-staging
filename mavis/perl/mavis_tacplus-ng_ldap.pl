@@ -602,15 +602,15 @@ retry_once:
 					push @MO, $m;
 				}
 			}
-			$V[AV_A_TACMEMBER] = '"' . join('","', @G, @M) . '"' if @G || @M;
-			$V[AV_A_MEMBEROF] = '"' . join('","', @MO) . '"' if @MO;
+			$V[AV_A_TACMEMBER] = quote_list('TACMEMBER', $V[AV_A_USER], @G, @M) if @G || @M;
+			$V[AV_A_MEMBEROF] = quote_list('MEMBEROF', $V[AV_A_USER], @MO) if @MO;
 		};
 		$V[AV_A_DN] = $authdn;
 		$V[AV_A_UID] = $val if $val = $entry->get_value('uidNumber');
 		$V[AV_A_SHELL] = $val if $val = $entry->get_value('loginShell');
 		$V[AV_A_HOME] = $val if $val = $entry->get_value('homeDirectory');
 		$val = $entry->get_value('sshPublicKey', asref => 1);
-		$V[AV_A_SSHKEY] = '"' . join('","', @$val) . '"' if $val;
+		$V[AV_A_SSHKEY] = quote_list('SSHKEY', $V[AV_A_USER], @$val) if $val;
 
 		my $authdn = $mesg->entry(0)->dn;
 

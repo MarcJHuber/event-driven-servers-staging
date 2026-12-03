@@ -396,6 +396,13 @@ sub starttls() {
 	return 0;
 }
 
+# the values go after the values of an earlier module
+sub add_list($$@) {
+	my ($i, $attribute, @values) = @_;
+	my $q = quote_list($attribute, $V[AV_A_USER], @values);
+	$V[$i] = (defined $V[$i] && length $V[$i]) ? "$V[$i],$q" : $q if defined $q;
+}
+
 sub get_memberof($) {
 	my $mesg = $ldap->search(base => $_[0], scope=>'base', filter=>'(objectclass=*)', attrs=>['memberOf']);
 	if ($mesg->code){
@@ -648,10 +655,11 @@ while ($in = <>) {
 			}
 
 			$val = $entry->get_value('tacacsClient', asref => 1);
+			# no quotes: tac_plus reads a "deny" or "permit" before the address only outside quotes
 			$V[AV_A_TACCLIENT] = join(',', @$val) if $val;
 
 			$val = $entry->get_value('tacacsMember', asref => 1);
-			$V[AV_A_TACMEMBER] = join(',', @$val) if $val;
+			$V[AV_A_TACMEMBER] = quote_list('TACMEMBER', $V[AV_A_USER], @$val) if $val;
 
 			$val = $entry->get_value('tacacsProfile', asref => 1);
 			$V[AV_A_TACPROFILE] = join('_X#x_', @$val) if $val;
@@ -663,26 +671,18 @@ while ($in = <>) {
 			if ($#{$val} > -1) {
 				$val = expand_memberof($val)
 					if defined $expand_ad_group_membership;
-				my $m;
-				foreach $m (sort grep { /^CN=$tacacsGroupPrefix[^,]*,/i } @$val) {
+				my ($m, @M);
+				my @MO = sort grep { /^CN=$tacacsGroupPrefix[^,]*,/i } @$val;
+				foreach $m (@MO) {
 					my $m2 = "$m";
 					$m2 =~ s/^CN=$tacacsGroupPrefix([^,]*),.*$/$1/i;
 					if ($m2) {
-						if (exists $V[AV_A_TACMEMBER]) {
-							$V[AV_A_TACMEMBER] .= ',"' . $m2 . '"';
-						} else {
-							$V[AV_A_TACMEMBER] = '"' . $m2 . '"';
-						}
+						push @M, $m2;
 						last unless defined($unlimit_ad_group_membership);
 					}
 				}
-				foreach $m (sort grep { /^CN=$tacacsGroupPrefix[^,]*,/i } @$val) {
-					if (exists $V[AV_A_MEMBEROF]) {
-						$V[AV_A_MEMBEROF] .= ',"' . $m . '"';
-					} else {
-						$V[AV_A_MEMBEROF] = '"' . $m . '"';
-					}
-				}
+				add_list(AV_A_TACMEMBER, 'TACMEMBER', @M);
+				add_list(AV_A_MEMBEROF, 'MEMBEROF', @MO);
 			}
 			if (defined ($require_tacacsGroupPrefix) && !defined($V[AV_A_TACMEMBER])){
 				goto fail;
