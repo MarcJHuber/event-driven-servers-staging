@@ -2599,6 +2599,8 @@ static void accept_control(struct context *ctx, int cur)
 	    close(s);
 	// not users_inc(): at "last-recently-used limit" it evicts a context
 	users_done();
+	if (ctx_spawnd && die_when_idle)
+	    retire_spawnd();
 	return;
     case SCM_ACCEPT:
 	sd_ext.sd = u.sd;

@@ -1599,7 +1599,7 @@ class DoneMessagesWaitForSpawnd:
             select.select([], [], [], 0.05)
         return d.users(pid)
 
-    def fill_socket_to_spawnd(self, body):
+    def fill_socket_to_spawnd(self, body, **kw):
         """Stop spawnd and end USERS of USERS + 1 connections: their SCM_DONE messages fill the socket."""
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         # the worker raises its limit to hard and takes hard / 4 users (SCM_MAX)
@@ -1613,7 +1613,7 @@ class DoneMessagesWaitForSpawnd:
         with a, b:
             if a.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) >= 512 * self.USERS:
                 self.skipTest("the socket to spawnd holds all %d messages" % self.USERS)
-        d = self.start_daemon(body, spawnd="\tspawn { users max = %d }\n" % (2 * self.USERS))
+        d = self.start_daemon(body, spawnd="\tspawn { users max = %d }\n" % (2 * self.USERS), **kw)
         (worker,) = d.workers()
         # the limit of spawnd, which the worker gets: the select backend (IO_POLL_MECHANISM=16) sets it to FD_SETSIZE
         limit = resource.prlimit(worker, resource.RLIMIT_NOFILE)[1]
@@ -1647,10 +1647,10 @@ class DoneMessagesWaitForSpawnd:
         with open("/proc/%d/cmdline" % pid, "rb") as f:
             return b"dying when idle" in f.read()
 
-    def retire_while_spawnd_stopped(self):
+    def retire_while_spawnd_stopped(self, body="", **kw):
         """The retire timeout ends while SCM_DONE messages fill the socket: SCM_DYING has to wait."""
         start = time.monotonic()
-        d, worker, conn = self.fill_socket_to_spawnd(self.CONFIG + "\tretire timeout = %d\n" % self.RETIRE)
+        d, worker, conn = self.fill_socket_to_spawnd(body + self.CONFIG + "\tretire timeout = %d\n" % self.RETIRE, **kw)
         if time.monotonic() - start >= self.RETIRE - 1:
             self.skipTest("the socket was not full before the retire timeout")
         d.baseline.forget(worker)
@@ -1719,6 +1719,22 @@ class DoneMessagesWaitForSpawnd:
 @unittest.skipUnless(LINUX, "processes are found through /proc")
 class DoneMessages(DoneMessagesWaitForSpawnd, DaemonTestCase):
     CONFIG = POLICY
+
+    def test_retired_worker_exits_after_a_dropped_datagram(self):
+        # the last user ends while a datagram that the worker drops waits: no RADIUS dictionary here.
+        # "cleanup interval": the retire tick is at 15 s, the next one is later than the end of the test.
+        d, worker, conn = self.retire_while_spawnd_stopped("\tcleanup interval = 15\n", udp=True)
+        sigstop(worker)
+        self.addCleanup(resume, worker)
+        conn.close()
+        os.kill(d.pid, signal.SIGCONT)
+        select.select([], [], [], 2.0)  # spawnd reads the SCM_DONE messages in the socket
+        count = d.users(d.pid)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            u.sendto(b"\x01\x01\x00\x14" + bytes(16), d.udp_addr)
+            self.assertEqual(self.wait_count(d, d.pid, count + 1, 5.0), count + 1, "spawnd did not pass the datagram")
+        os.kill(worker, signal.SIGCONT)
+        self.assertFalse(self.wait_exit(worker, 3.0), "the retired worker did not exit after the dropped datagram")
 
 
 class RetiringWorkerTests:
