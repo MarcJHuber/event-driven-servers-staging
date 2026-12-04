@@ -157,7 +157,7 @@ from ldap3.utils.conv import escape_bytes, escape_filter_chars
 from mavis import (Mavis, quote_list,
 	MAVIS_DOWN, MAVIS_FINAL,
 	AV_V_RESULT_OK, AV_V_RESULT_ERROR, AV_V_RESULT_FAIL,
-	AV_V_RESULT_NOTFOUND, AV_A_TACTYPE, AV_V_TACTYPE_CHAL
+	AV_V_RESULT_NOTFOUND, AV_A_RESULT, AV_A_TACTYPE, AV_V_TACTYPE_CHAL
 )
 
 # A helper function to evaluate environment variables: #######################
@@ -510,9 +510,9 @@ while True:
 	D = Mavis()
 	if not D.is_tacplus():
 		continue
-	# this module does not check CHAP, MS-CHAP or MFA: the next module, if any, does
+	# this module does not check CHAP, MS-CHAP or MFA: the next module, if any, does; the result stays
 	if not (D.is_tacplus_authc or D.is_tacplus_authz or D.av_pairs[AV_A_TACTYPE] == AV_V_TACTYPE_CHAL):
-		D.write(MAVIS_DOWN, AV_V_RESULT_NOTFOUND, None)
+		D.write(MAVIS_DOWN, D.av_pairs.get(AV_A_RESULT), None)
 		continue
 	if not D.valid():
 		continue

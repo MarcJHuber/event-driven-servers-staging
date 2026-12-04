@@ -3,8 +3,8 @@
 mavis_tacplus_ldap.pl, mavis_tacplus_ldap.py, mavis_tacplus_passwd.pl,
 mavis_tacplus_opie.pl and mavis_ldap_authonly.pl do not check CHAP,
 MS-CHAP or MFA requests. They give them to the next MAVIS module
-(MAVIS_DOWN with the result NFD), so the login fails if no module checks
-them. The LDAP back-ends find their user in slapd (see test_ldapmavis),
+(MAVIS_DOWN) and keep the result of an earlier module, so the login fails
+if no module checks them, and an ACK of an earlier module stays. The LDAP back-ends find their user in slapd (see test_ldapmavis),
 the system password back-ends find the user that runs the tests.
 """
 
@@ -71,16 +71,16 @@ class RequestTypes:
                     self.assertEqual(c.pap(self.USER, self.PASSWORD).status_name, status)
 
     def test_mfa_after_an_ack(self):
-        """The back-end replaces the ACK of an earlier module, so the end of the chain does not answer ACK."""
+        """The back-end keeps the ACK of an earlier module, which checked the request."""
         d = self.start(self.mfa_user(), script=ACK_BEFORE)
         with d.connect() as c:
-            self.assertEqual(c.pap(self.USER, self.PASSWORD).status_name, "FAIL")
+            self.assertEqual(c.pap(self.USER, self.PASSWORD).status_name, "PASS")
 
     def test_authorization_mfa(self):
         """"mfa = yes" in the authorization script: the MFA request has no password, the result is the same."""
         body = (f"\tuser \"{self.USER}\" {{ password pap = clear {self.PASSWORD} }}\n"
                 "\tprofile mfa { script { if (service == shell) { mfa = yes permit } } }\n")
-        for stub, script, status in ((True, "", "PASS_ADD"), (False, ACK_BEFORE, "FAIL")):
+        for stub, script, status in ((True, "", "PASS_ADD"), (False, ACK_BEFORE, "PASS_ADD")):
             with self.subTest(next_module=stub, ack_before=bool(script)):
                 d = self.start(body, stub=stub, script=script, rule="profile = mfa permit")
                 if stub:

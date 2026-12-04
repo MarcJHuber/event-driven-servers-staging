@@ -175,8 +175,7 @@ while ($in = <>) {
 			$V[AV_A_RESULT] = AV_V_RESULT_OK;
 			$result = MAVIS_FINAL;
 		} else {
-			# this module does not check CHAP, MS-CHAP or MFA: the next module, if any, does
-			$V[AV_A_RESULT] = AV_V_RESULT_NOTFOUND unless $authorize_only;
+			# this module does not check CHAP, MS-CHAP or MFA: the next module, if any, does; the result stays
 			$result = MAVIS_DOWN;
 		}
 	}
