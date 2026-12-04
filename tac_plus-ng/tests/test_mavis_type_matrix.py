@@ -16,7 +16,9 @@ and the journal of the stub shows the result that the back-end gave on:
               back-end does not know (one with a comma in the name,
               unless the row has name_check), and the next module gets
               the request with the result NFD (so the end of a chain
-              is not ACK)
+              is not ACK); for MFA, an ACK of the next module passes;
+              an expired account (if the row names one) fails, and the
+              next module is not asked
   lookups     the INFO request for an unknown user fails, and a login
               with a wrong password after the CHAL request fails
   other       the next module gets the lookup with the result of the
@@ -27,9 +29,8 @@ HOST and DACL requests look up a device address or an ACL name. The C
 back-ends and mavis_tacplus-ng_ldap.pl give them on in the same branch
 as CHAL; the matrix does not send them.
 
-The rows use the fixtures of test_ldapmavis, test_mavis_request_types,
-test_pammavis, test_radmavis and test_shadowmavis. A new back-end needs
-one more row.
+The rows use the fixtures of test_ldapmavis, test_pammavis, test_radmavis
+and test_shadowmavis. A new back-end needs one more row.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ import os
 import pwd
 import re
 import shutil
+import string
 import sys
 import time
 import unittest
@@ -46,7 +48,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import test_ldapmavis
-import test_mavis_request_types as request_types
 import test_pammavis
 import test_radmavis
 import test_shadowmavis
@@ -57,6 +58,8 @@ NEW = "Newpw123"
 UNKNOWN = "nosuchuser"
 # a user that no back-end knows, with a character of the LDAP filter syntax
 UNKNOWN_ODD = "nosuch,user"
+PASSWD_PL = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_passwd.pl")
+OPIE_PL = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_opie.pl")
 PAM_SERVICE = "tactest-matrix"
 # the password check of the PAM service: pam_exec writes the password and a NUL byte to stdin
 PAM_CHECK = "#!/bin/sh\n[ \"$(tr -d '\\000')\" = {password} ]\n"
@@ -82,7 +85,8 @@ class Backend:
     password the tests do not know (password None), and denied: the message of the back-end for a wrong
     password. gives_on_nak: the checked types for which the back-end gives a failed check to the next module, with
     NAK and MAVIS_DOWN (older behavior). name_check: the back-end answers NAK for a user name with a character of the LDAP filter syntax,
-    for all request types (older behavior). problem(): why the row cannot run here, or None.
+    for all request types (older behavior). expired: a user whose account the back-end refuses before it gives a
+    request on, so the next module is not asked. problem(): why the row cannot run here, or None.
     required(): the row must run, a problem fails it (as TACTEST_REQUIRE_PAM does for test_pammavis).
     """
 
@@ -97,6 +101,7 @@ class Backend:
     gives_on_nak: frozenset[str] = frozenset()
     denied: str | None = None
     name_check: bool = False
+    expired: str | None = None
     required: Callable[[], bool] = lambda: False
 
 
@@ -114,14 +119,37 @@ def ldap_problem(*more):
 PERL_LDAP = (test_ldapmavis.perl_ldap, "no Net::LDAP or IO::Socket::SSL for Perl")
 
 
-def ldap_module(kind, exe, env=""):
+def ldap_module(kind, exe, env="", entries=""):
+    """The "mavis module" block of an LDAP back-end; entries: more LDIF for slapd (string.Template, $base)."""
     def module(case, script):
         if not hasattr(case, "ldap_url"):  # one slapd for all daemons of the test
-            case.ldap_url = test_ldapmavis.LdapHarness.slapd(case).url
+            ldif = string.Template(entries).substitute(base=test_ldapmavis.BASE)
+            case.ldap_url = test_ldapmavis.LdapHarness.slapd(case, ldif).url
         return test_ldapmavis.MODULE.substitute(module=kind, url=case.ldap_url,
                                                 base=test_ldapmavis.BASE, reader=test_ldapmavis.READER,
                                                 extra=env + script, exec=exe(case))
     return module
+
+
+def perl_module(script, env=""):
+    return ldap_module("external", lambda case: test_ldapmavis.perl_exec(case, script),
+                       '\t\tsetenv LDAP_SKIP_STARTTLS = "1"\n' + env)
+
+
+def passwd_module(case, script):
+    return (f'\tmavis module = external {{\n\t\tsetenv AUTHORIZE_ONLY = "0"\n{script}'
+            f'\t\texec = "{test_ldapmavis.PERL}" "perl" "{PASSWD_PL}"\n\t}}\n')
+
+
+def opie_module(case, script):
+    """The Authen::OPIE module is a fake: opie_verify() refuses every response, so only the system password counts."""
+    lib = os.path.join(os.path.dirname(case.scratch_file("opie-fake", "")), "perl5")
+    os.makedirs(os.path.join(lib, "Authen"), exist_ok=True)
+    with open(os.path.join(lib, "Authen", "OPIE.pm"), "w") as f:
+        f.write("package Authen::OPIE;\nuse Exporter 'import';\nour @EXPORT_OK = qw(opie_challenge opie_verify);\n"
+                "sub opie_challenge { 'otp-md5 99 fake' }\nsub opie_verify { 1 }\n1;\n")
+    return (f'\tmavis module = external {{\n\t\tsetenv PERL5LIB = "{lib}"\n'
+            f'{script}\t\texec = "{test_ldapmavis.PERL}" "perl" "{OPIE_PL}"\n\t}}\n')
 
 
 def pam_module(name, kind):
@@ -203,20 +231,21 @@ BACKENDS = (
     Backend("ldapmavis-mt", ldap_module("external-mt", lambda case: f'"{test_ldapmavis.LDAPMAVIS}" "ldapmavis-mt"'),
             AUTH_CHPW, INFO, user="carol", password="carolpw", gives_on_nak=frozenset({"AUTH"}),
             problem=ldap_problem((lambda: os.path.exists(test_ldapmavis.LDAPMAVIS), "the build has no ldapmavis-mt"))),
-    Backend("mavis_tacplus-ng_ldap.pl",
-            ldap_module("external", lambda case: test_ldapmavis.perl_exec(case, test_ldapmavis.LDAP_PERL),
-                        '\t\tsetenv LDAP_SKIP_STARTTLS = "1"\n'),
+    Backend("mavis_tacplus-ng_ldap.pl", perl_module(test_ldapmavis.LDAP_PERL),
             AUTH_CHPW, INFO, user="carol", password="carolpw", problem=ldap_problem(PERL_LDAP)),
-    Backend("mavis_tacplus_ldap.pl", request_types.PerlLdap.backend, frozenset({"AUTH"}), INFO_CHAL,
-            refuses=CHPW_REFUSED, user="carol", password="carolpw", name_check=True, problem=ldap_problem(PERL_LDAP)),
-    Backend("mavis_tacplus_ldap.py", request_types.PythonLdap.backend, AUTH_CHPW, INFO_CHAL,
-            user="ivan", password="ivanpw",
+    Backend("mavis_tacplus_ldap.pl", perl_module(test_ldapmavis.LDAP_PERL_OLD, '\t\tsetenv LDAP_SERVER_TYPE = "generic"\n'),
+            frozenset({"AUTH"}), INFO_CHAL, refuses=CHPW_REFUSED, user="carol", password="carolpw", name_check=True,
+            expired="heidi", problem=ldap_problem(PERL_LDAP)),
+    Backend("mavis_tacplus_ldap.py",
+            ldap_module("external", lambda case: f'"{test_ldapmavis.PYTHON}" "python3" "{test_ldapmavis.LDAP_PYTHON}"',
+                        entries=test_ldapmavis.LdapPythonServerName.ENTRY),
+            AUTH_CHPW, INFO_CHAL, user="ivan", password="ivanpw",
             problem=ldap_problem((test_ldapmavis.python_ldap3, f"no ldap3 module for {test_ldapmavis.PYTHON}"))),
-    Backend("mavis_ldap_authonly.pl", request_types.PerlLdapAuthOnly.backend, frozenset({"AUTH"}), NONE,
+    Backend("mavis_ldap_authonly.pl", perl_module(test_ldapmavis.LDAP_PERL_AUTHONLY), frozenset({"AUTH"}), NONE,
             user="carol", password="carolpw", name_check=True, problem=ldap_problem(PERL_LDAP)),
-    Backend("mavis_tacplus_passwd.pl", request_types.Passwd.backend, AUTH_CHPW, INFO_CHAL,
+    Backend("mavis_tacplus_passwd.pl", passwd_module, AUTH_CHPW, INFO_CHAL,
             denied="Permission denied.", problem=system_user_problem),
-    Backend("mavis_tacplus_opie.pl", request_types.Opie.backend, AUTH_CHPW, INFO_CHAL,
+    Backend("mavis_tacplus_opie.pl", opie_module, AUTH_CHPW, INFO_CHAL,
             denied="Permission denied.", problem=system_user_problem),
     Backend("mavis_tacplus_shadow.pl", shadow_module, AUTH_CHPW, NONE, user="carol", password="carolpw",
             problem=shadow_problem),
@@ -282,6 +311,7 @@ class Matrix:
         common, per_user, login = REQUESTS[name]
         d = self.start(common + "".join(per_user.format(user=u, pw=pw) for u in users), stub=stub, script=script,
                        rule=RULES.get(name, "permit"))
+        self.last_daemon = d
         results = []
         for user in users:
             before = Stub(d).count()
@@ -311,10 +341,19 @@ class Matrix:
             return
         # after an ACK of an earlier module: the back-end replaces it with NFD, so the end of a chain is not ACK
         users = [self.user, UNKNOWN] + ([] if self.row.name_check else [UNKNOWN_ODD])
-        for user, r, entries in self.send(name, users, pw, script=ACK_BEFORE.format(tactype)):
+        for user, r, entries in self.send(name, users + [self.row.expired] * bool(self.row.expired), pw,
+                                          script=ACK_BEFORE.format(tactype)):
             with self.subTest(user=user):
                 self.assertEqual(r.status_name, "FAIL", r)
-                self.assertEqual([e["in_result"] for e in entries], ["NFD"], "the next module did not get NFD")
+                # an expired account: the back-end refuses the request, the next module is not asked
+                self.assertEqual([e["in_result"] for e in entries], [] if user == self.row.expired else ["NFD"],
+                                 "not the result that the next module should get")
+        if tactype == "MFA":
+            # the next module decides: its ACK passes the second factor
+            Stub(self.last_daemon).set(result={tactype: "ACK"})
+            with self.last_daemon.connect() as c:
+                r = REQUESTS[name][2](c, self.user, pw)
+            self.assertEqual(r.status_name, "PASS_ADD" if name == "MFA authorization" else "PASS", r)
 
     def lookup(self, tactype):
         if tactype in self.row.lookups:
