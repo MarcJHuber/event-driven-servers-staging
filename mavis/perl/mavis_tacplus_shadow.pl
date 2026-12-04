@@ -213,9 +213,6 @@ while ($in = <>) {
 	if (!defined $V[AV_A_TYPE] || ($V[AV_A_TYPE] ne AV_V_TYPE_TACPLUS) ||
 		!defined $V[AV_A_TACTYPE] || (($V[AV_A_TACTYPE] ne AV_V_TACTYPE_AUTH) &&
 									  ($V[AV_A_TACTYPE] ne AV_V_TACTYPE_CHPW))) {
-		# this module does not check CHAP, MS-CHAP or MFA: the next module, if any, does
-		$V[AV_A_RESULT] = AV_V_RESULT_NOTFOUND if defined $V[AV_A_TACTYPE]
-			&& grep { $_ eq $V[AV_A_TACTYPE] } (AV_V_TACTYPE_CHAP, AV_V_TACTYPE_MSCHAP, AV_V_TACTYPE_MFA);
 		$result = MAVIS_DOWN;
 		goto bye;
 	}

@@ -454,10 +454,9 @@ while ($in = <>) {
 		goto fatal;
 	}
 	my $tactype = $V[AV_A_TACTYPE] // "";
-	# this module does not check CHAP, MS-CHAP or MFA: the next module, if any, does
-	goto down if grep { $_ eq $tactype } (AV_V_TACTYPE_CHAP, AV_V_TACTYPE_MSCHAP, AV_V_TACTYPE_MFA);
-	# nor does it answer CHAL, HOST or DACL lookups
-	unless (grep { $_ eq $tactype } (AV_V_TACTYPE_AUTH, AV_V_TACTYPE_CHPW, AV_V_TACTYPE_INFO)) {
+	# this module checks only AUTH and CHPW and answers INFO: the next module, if any, decides; the result stays
+	my $checked = grep { $_ eq $tactype } (AV_V_TACTYPE_AUTH, AV_V_TACTYPE_CHPW, AV_V_TACTYPE_INFO);
+	unless ($checked || $flag_authorize_only) {	# FLAG_AUTHORIZE_ONLY: after the LDAP lookup
 		$result = MAVIS_DOWN;
 		goto bye;
 	}
@@ -673,7 +672,9 @@ retry_once:
 		# Keep the LDAP attributes for the next module. Only INFO ends here.
 		if ($flag_authorize_only && $V[AV_A_TACTYPE] ne AV_V_TACTYPE_INFO) {
 			$read_groups->(0);
-			goto down;
+			goto down if $checked;
+			$result = MAVIS_DOWN;	# the result stays
+			goto bye;
 		}
 
 		if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH) {

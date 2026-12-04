@@ -127,8 +127,7 @@ int main(int argc, char **argv)
     int tact_auth = 0;
     int tact_info = 0;
     int tact_chpw = 0;
-    int tact_credential = 0;
-    int tact_lookup = 0;
+    int tact_other = 0;
     int caller_cap_chpw = 0;
 
     while ((c = getopt(argc, argv, "s:")) != EOF)
@@ -173,9 +172,7 @@ int main(int argc, char **argv)
 		tact_auth = !strcmp(mavis_val + 1, AV_V_TACTYPE_AUTH);
 		tact_info = !strcmp(mavis_val + 1, AV_V_TACTYPE_INFO);
 		tact_chpw = !strcmp(mavis_val + 1, AV_V_TACTYPE_CHPW);
-		tact_credential = !strcmp(mavis_val + 1, AV_V_TACTYPE_CHAP) || !strcmp(mavis_val + 1, AV_V_TACTYPE_MSCHAP)
-		    || !strcmp(mavis_val + 1, AV_V_TACTYPE_MFA);
-		tact_lookup = !tact_auth && !tact_info && !tact_chpw && !tact_credential;
+		tact_other = !tact_auth && !tact_info && !tact_chpw;
 		break;
 	    case AV_A_CALLER_CAP:
 		caller_cap_chpw = strstr(mavis_val + 1, ":chpw:") ? 1 : 0;
@@ -185,10 +182,8 @@ int main(int argc, char **argv)
 	} else if (!strcmp(buf, "=\n")) {
 	    *buf = 0;
 
-	    if (tact_credential)	// this program does not check CHAP, MS-CHAP or MFA: the next module, if any, does
-		printf("%d %s\n=%d\n", AV_A_RESULT, AV_V_RESULT_NOTFOUND, MAVIS_DOWN);
-	    else if (tact_lookup)	// nor does it answer CHAL, HOST or DACL lookups
-		printf("=%d\n", MAVIS_DOWN);
+	    if (tact_other)	// this program checks only AUTH and CHPW and answers INFO: the next module, if any, decides
+		printf("=%d\n", MAVIS_DOWN);	// the echo above keeps the result
 	    else if (!user || !getpwnam(user))	// as in pammavis-mt: the next module decides
 		printf("=%d\n", MAVIS_DOWN);
 	    else if ((tact_auth && !pass) || (tact_chpw && (!pass || !pass_new)))	// a password is missing, as in pammavis-mt
@@ -252,8 +247,7 @@ int main(int argc, char **argv)
 	    tact_auth = 0;
 	    tact_info = 0;
 	    tact_chpw = 0;
-	    tact_credential = 0;
-	    tact_lookup = 0;
+	    tact_other = 0;
 	    caller_cap_chpw = 0;
 	} else {
 	    fprintf(stderr, "%s: Protocol violation. Exiting.\n", argv[0]);

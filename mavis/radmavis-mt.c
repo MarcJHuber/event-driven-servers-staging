@@ -397,10 +397,6 @@ int main(int argc, char **argv)
 	    av_set(ac, AV_A_USER_RESPONSE, "Password change is not supported.");
 	    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
 	    av_write(ac, MAVIS_FINAL);
-	} else if (tactype && (!strcmp(tactype, AV_V_TACTYPE_CHAP) || !strcmp(tactype, AV_V_TACTYPE_MSCHAP))) {
-	    // this program does not check CHAP or MS-CHAP: the next module, if any, does
-	    av_set(ac, AV_A_RESULT, AV_V_RESULT_NOTFOUND);
-	    av_write(ac, MAVIS_DOWN);
 	} else if (!tactype || (strcmp(tactype, AV_V_TACTYPE_AUTH) && strcmp(tactype, AV_V_TACTYPE_MFA))) {
 	    av_write(ac, MAVIS_DOWN);
 	} else if (!av_get(ac, AV_A_PASSWORD) && !strcmp(tactype, AV_V_TACTYPE_AUTH)) {

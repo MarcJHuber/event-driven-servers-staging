@@ -3087,6 +3087,20 @@ class LdapPerl(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase
         self.assertEqual([entry["result"] for entry in stub.requests("CHPW", "carol")], ["ACK"])
         self.assertEqual({dn for dn, _ in slapd.binds()}, {READER})
 
+    def test_authorize_only_gives_other_requests_on_with_the_groups(self):
+        """FLAG_AUTHORIZE_ONLY: CHAP and MFA go to the next module with the LDAP groups and without a result."""
+        module = self.module(self.slapd().url, setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw",
+                                                       "LDAP_SKIP_STARTTLS": "1", "FLAG_AUTHORIZE_ONLY": "1"}))
+        d = self.start_daemon(module + Stub.module(childs=(1, 1)) + "\tuser alice {\n\t\tpassword chap = mavis\n"
+                              "\t\tpassword pap = clear alicepw\n\t\tmfa = yes\n\t}\n"
+                              "\truleset { rule { script { permit } } }\n")
+        Stub(d).set(result={"CHAP": "ACK", "MFA": "ACK"})
+        for tactype, login in (("CHAP", lambda c: c.chap("alice", "alicepw")), ("MFA", lambda c: c.pap("alice", "alicepw"))):
+            with self.subTest(tactype), d.connect() as c:
+                self.assertEqual(login(c).status_name, "PASS")
+                entries = Stub(d).requests(tactype, "alice")
+                self.assertEqual({(e["in_result"], e["in_member"]) for e in entries}, {(None, '"netadmins","staff"')})
+
     def test_authorize_only_requires_an_authenticating_backend(self):
         slapd, d = self.start(FLAG_AUTHORIZE_ONLY="1")
         self.assertEqual(self.login(d), "FAIL")

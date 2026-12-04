@@ -11,14 +11,20 @@ and the journal of the stub shows the result that the back-end gave on:
               request (gives_on_nak: only with the NAK of the back-end)
   refuses     the right credentials fail with the message of the row,
               and the next module is not asked
-  other       after an ACK that an earlier module set ("script in"),
-              the right credentials fail, also for users that the
-              back-end does not know (one with a comma in the name,
-              unless the row has name_check), and the next module gets
-              the request with the result NFD (so the end of a chain
-              is not ACK); for MFA, an ACK of the next module passes;
-              an expired account (if the row names one) fails, and the
-              next module is not asked
+  other       the back-end gives the request on and keeps the result
+              that it came with: the right credentials fail, also for
+              users that the back-end does not know (one with a comma
+              in the name, unless the row has name_check), and the next
+              module gets the request without a result (an unknown user
+              may get NFD, "user not found"); for MFA, an ACK of the
+              next module passes; with no module before or after it,
+              the login fails; an earlier module that answers ACK and
+              gives the request on (the stub before the back-end): the
+              ACK stays and the login passes; "action not-found =
+              reject" on the back-end does not stop the request after
+              an earlier ACK, the next module gets the ACK and decides;
+              an expired account (if the row names
+              one) fails, and the next module is not asked
   lookups     the INFO request for an unknown user fails, and a login
               with a wrong password after the CHAL request fails
   other       the next module gets the lookup with the result of the
@@ -86,7 +92,9 @@ class Backend:
     password. gives_on_nak: the checked types for which the back-end gives a failed check to the next module, with
     NAK and MAVIS_DOWN (older behavior). name_check: the back-end answers NAK for a user name with a character of the LDAP filter syntax,
     for all request types (older behavior). expired: a user whose account the back-end refuses before it gives a
-    request on, so the next module is not asked. problem(): why the row cannot run here, or None.
+    request on, so the next module is not asked. unknown_result: the result that the back-end gives on for a user
+    that it does not know ("NFD": user not found; None: it gives the request on before it looks for the user).
+    problem(): why the row cannot run here, or None.
     required(): the row must run, a problem fails it (as TACTEST_REQUIRE_PAM does for test_pammavis).
     """
 
@@ -102,6 +110,7 @@ class Backend:
     denied: str | None = None
     name_check: bool = False
     expired: str | None = None
+    unknown_result: str | None = None
     required: Callable[[], bool] = lambda: False
 
 
@@ -125,15 +134,15 @@ def ldap_module(kind, exe, env="", entries=""):
         if not hasattr(case, "ldap_url"):  # one slapd for all daemons of the test
             ldif = string.Template(entries).substitute(base=test_ldapmavis.BASE)
             case.ldap_url = test_ldapmavis.LdapHarness.slapd(case, ldif).url
-        return test_ldapmavis.MODULE.substitute(module=kind, url=case.ldap_url,
-                                                base=test_ldapmavis.BASE, reader=test_ldapmavis.READER,
-                                                extra=env + script, exec=exe(case))
+        ldap_env = test_ldapmavis.setenv({"LDAP_USER": test_ldapmavis.READER, "LDAP_PASSWD": "readerpw",
+                                         "LDAP_SKIP_STARTTLS": "1"})
+        return test_ldapmavis.MODULE.substitute(module=kind, url=case.ldap_url, base=test_ldapmavis.BASE,
+                                                uid="%s", extra=ldap_env + env + script, exec=exe(case))
     return module
 
 
 def perl_module(script, env=""):
-    return ldap_module("external", lambda case: test_ldapmavis.perl_exec(case, script),
-                       '\t\tsetenv LDAP_SKIP_STARTTLS = "1"\n' + env)
+    return ldap_module("external", lambda case: test_ldapmavis.perl_exec(case, script), env)
 
 
 def passwd_module(case, script):
@@ -235,7 +244,7 @@ BACKENDS = (
             AUTH_CHPW, INFO, user="carol", password="carolpw", problem=ldap_problem(PERL_LDAP)),
     Backend("mavis_tacplus_ldap.pl", perl_module(test_ldapmavis.LDAP_PERL_OLD, '\t\tsetenv LDAP_SERVER_TYPE = "generic"\n'),
             frozenset({"AUTH"}), INFO_CHAL, refuses=CHPW_REFUSED, user="carol", password="carolpw", name_check=True,
-            expired="heidi", problem=ldap_problem(PERL_LDAP)),
+            expired="heidi", unknown_result="NFD", problem=ldap_problem(PERL_LDAP)),
     Backend("mavis_tacplus_ldap.py",
             ldap_module("external", lambda case: f'"{test_ldapmavis.PYTHON}" "python3" "{test_ldapmavis.LDAP_PYTHON}"',
                         entries=test_ldapmavis.LdapPythonServerName.ENTRY),
@@ -244,9 +253,9 @@ BACKENDS = (
     Backend("mavis_ldap_authonly.pl", perl_module(test_ldapmavis.LDAP_PERL_AUTHONLY), frozenset({"AUTH"}), NONE,
             user="carol", password="carolpw", name_check=True, problem=ldap_problem(PERL_LDAP)),
     Backend("mavis_tacplus_passwd.pl", passwd_module, AUTH_CHPW, INFO_CHAL,
-            denied="Permission denied.", problem=system_user_problem),
+            denied="Permission denied.", unknown_result="NFD", problem=system_user_problem),
     Backend("mavis_tacplus_opie.pl", opie_module, AUTH_CHPW, INFO_CHAL,
-            denied="Permission denied.", problem=system_user_problem),
+            denied="Permission denied.", unknown_result="NFD", problem=system_user_problem),
     Backend("mavis_tacplus_shadow.pl", shadow_module, AUTH_CHPW, NONE, user="carol", password="carolpw",
             problem=shadow_problem),
     Backend("pammavis-mt", PAM_MT[0], AUTH_CHPW, INFO, user="root", password="pampw",
@@ -280,6 +289,8 @@ REQUESTS = {
              lambda c, user, pw: c.ascii_login(user, pw)),
 }
 RULES = {"MFA authorization": "profile = mfa permit", "INFO": "profile = shell permit"}
+# on the back-end: a result NFD that it gives on ends the chain with NAK
+NOTFOUND_REJECT = "\t\taction not-found = reject\n"
 # a script in that sets ACK and gives the request on, as an earlier module that answers ACK and MAVIS_DOWN
 ACK_BEFORE = "\t\tscript in {{\n\t\t\tif ($$TACTYPE == {}) set $$RESULT = ACK\n\t\t}}\n"
 
@@ -303,15 +314,23 @@ class Matrix:
         self.user = self.ROW.user or system_user()
 
     def start(self, body, stub=True, script="", rule="permit"):
-        return self.start_daemon(self.row.module(self, script) + (Stub.module(childs=(1, 1)) if stub else "") + body +
-                                 f"\truleset {{ rule {{ script {{ {rule} }} }} }}\n")
+        """stub: the stub back-end is the next module (True), the module before the back-end ("before"), or none."""
+        modules = self.row.module(self, script)
+        if stub:
+            modules = Stub.module(childs=(1, 1)) + modules if stub == "before" else modules + Stub.module(childs=(1, 1))
+        return self.start_daemon(modules + body + f"\truleset {{ rule {{ script {{ {rule} }} }} }}\n")
 
-    def send(self, name, users, pw, stub=True, script=""):
-        """Start the daemon, send the request for each user; the replies and the new stub entries of each."""
+    def send(self, name, users, pw, stub=True, script="", answer=None):
+        """Start the daemon, send the request for each user; the replies and the new stub entries of each.
+
+        answer: the result of the stub for this request type.
+        """
         common, per_user, login = REQUESTS[name]
         d = self.start(common + "".join(per_user.format(user=u, pw=pw) for u in users), stub=stub, script=script,
                        rule=RULES.get(name, "permit"))
         self.last_daemon = d
+        if answer:
+            Stub(d).set(result={name.split()[0]: answer})
         results = []
         for user in users:
             before = Stub(d).count()
@@ -339,21 +358,40 @@ class Matrix:
             self.assertIn(self.row.refuses[tactype], r.server_msg)
             self.assertEqual(entries, [], f"{tactype} went to the next module")
             return
-        # after an ACK of an earlier module: the back-end replaces it with NFD, so the end of a chain is not ACK
+        passed = "PASS_ADD" if name == "MFA authorization" else "PASS"
+        # the back-end gives the request on and keeps its result: here none
         users = [self.user, UNKNOWN] + ([] if self.row.name_check else [UNKNOWN_ODD])
-        for user, r, entries in self.send(name, users + [self.row.expired] * bool(self.row.expired), pw,
-                                          script=ACK_BEFORE.format(tactype)):
+        for user, r, entries in self.send(name, users + [self.row.expired] * bool(self.row.expired), pw):
             with self.subTest(user=user):
                 self.assertEqual(r.status_name, "FAIL", r)
-                # an expired account: the back-end refuses the request, the next module is not asked
-                self.assertEqual([e["in_result"] for e in entries], [] if user == self.row.expired else ["NFD"],
-                                 "not the result that the next module should get")
+                results = [e["in_result"] for e in entries]
+                if user == self.row.expired:  # the back-end refuses the request, the next module is not asked
+                    self.assertEqual(results, [], "an expired account went to the next module")
+                elif user == self.user:
+                    self.assertEqual(results, [None], "the next module did not get the request as it came")
+                else:  # "user not found", or given on before the back-end looks for the user
+                    self.assertEqual(results, [self.row.unknown_result], "not the result for an unknown user")
         if tactype == "MFA":
             # the next module decides: its ACK passes the second factor
             Stub(self.last_daemon).set(result={tactype: "ACK"})
             with self.last_daemon.connect() as c:
                 r = REQUESTS[name][2](c, self.user, pw)
-            self.assertEqual(r.status_name, "PASS_ADD" if name == "MFA authorization" else "PASS", r)
+            self.assertEqual(r.status_name, passed, r)
+        with self.subTest("no module before or after"):
+            ((_, r, _),) = self.send(name, [self.user], pw, stub=False)
+            self.assertEqual(r.status_name, "FAIL", r)
+        # an earlier ACK stays; "user not found" and an expired account replace it
+        users = [self.user, UNKNOWN] + [self.row.expired] * bool(self.row.expired)
+        for user, r, _ in self.send(name, users, pw, stub="before", answer="ACK_DOWN"):
+            with self.subTest("an earlier ACK", user=user):
+                fails = user == self.row.expired or (user == UNKNOWN and self.row.unknown_result == "NFD")
+                self.assertEqual(r.status_name, "FAIL" if fails else passed, r)
+        # "action not-found = reject" on the back-end, after an earlier ACK: the next module gets the ACK and decides
+        for answer, status in (("ACK", passed), ("NAK", "FAIL")):
+            ((_, r, entries),) = self.send(name, [self.user], pw, script=NOTFOUND_REJECT + ACK_BEFORE.format(tactype),
+                                           answer=answer)
+            with self.subTest("action not-found = reject", next_module=answer):
+                self.assertEqual((r.status_name, [e["in_result"] for e in entries]), (status, ["ACK"]), r)
 
     def lookup(self, tactype):
         if tactype in self.row.lookups:
