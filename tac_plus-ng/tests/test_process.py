@@ -409,6 +409,68 @@ class ReloadKeepsListeners(DaemonTestCase):
         self.settle(d)
 
 
+@unittest.skipUnless(LINUX, "the workers are found through /proc")
+class WorkerEndsAtTheUserLimit(DaemonTestCase):
+    """A worker that ends while spawnd has turned off its listeners at the user limit.
+
+    spawnd_accepted() stops reading the listeners when the last user slot
+    is taken ("overload = queue", the default). Only an SCM_DONE message of
+    a worker turned them on again. A worker that ended (a crash, an exit)
+    gave back its slots, but the listeners stayed off, so spawnd took no
+    new connection.
+    """
+
+    CONFIG = None
+    SPAWND = "\tspawn { instances min = 1 instances max = 1 users min = 1 users max = 1 }\n"
+
+    def test_new_connection_after_the_worker_ended(self):
+        d = self.start_daemon(POLICY, spawnd=self.SPAWND, check=False)
+        held = self.connect(daemon=d)
+        self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+        for pid in d.workers():
+            os.kill(pid, signal.SIGKILL)
+        held.close()
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                with d.connect(timeout=2.0) as c:
+                    if c.pap("alice", "alicepw").status_name == "PASS":
+                        break
+            except (OSError, Closed, ProtocolError):
+                pass
+            self.assertLess(time.monotonic(), deadline, "no new connection after the worker ended\n" + d.stderr_tail())
+            select.select([], [], [], 0.1)
+
+    def test_new_connection_after_sigusr1(self):
+        """SIGUSR1 abandons the workers, so spawnd counts no users: it must take a new connection for a new worker."""
+        d = self.start_daemon(POLICY, spawnd=self.SPAWND, check=False)
+        held = self.connect(daemon=d)
+        self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+        os.kill(d.pid, signal.SIGUSR1)
+        deadline = time.monotonic() + 15
+        while True:     # spawnd sees the signal in periodics(), within 8 s
+            try:
+                with d.connect(timeout=2.0) as c:
+                    if c.pap("alice", "alicepw").status_name == "PASS":
+                        break
+            except (OSError, Closed, ProtocolError):
+                pass
+            self.assertLess(time.monotonic(), deadline, "no new connection after SIGUSR1\n" + d.stderr_tail())
+            select.select([], [], [], 0.1)
+        held.close()
+
+    def test_retiring_worker_keeps_the_limit(self):
+        """A worker at its "retire limit" sends SCM_DYING and still serves its connection: spawnd must not take another one."""
+        d = self.start_daemon("\tretire limit = 1\n" + POLICY, spawnd=self.SPAWND, check=False)
+        held = self.connect(daemon=d)
+        self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+        select.select([], [], [], 1.5)  # spawnd reads SCM_DYING
+        with self.assertRaises((OSError, Closed, ProtocolError)):
+            with d.connect(timeout=3.0) as c:
+                c.pap("alice", "alicepw")
+        self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+
+
 @unittest.skipUnless(LINUX, "workers are found through /proc")
 class DyingWorker(DaemonTestCase):
     """A new connection when the only worker with room left was told it may die.
