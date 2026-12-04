@@ -25,11 +25,14 @@ addrs() {
 # an assignment: set -e stops the script if the pipeline fails ("for a in $(...)" would not)
 aliases=$(addrs | sort -u | grep -vx '127\.0\.0\.1')
 
-# tactest/daemon.py: LOOPBACK_NET checks that each of these addresses can be bound
-if [ "$1" = --list ]; then
+case "$*" in
+"") ;;
+--list)	# tactest/daemon.py: LOOPBACK_NET checks that each of these addresses can be bound
 	echo "$aliases"
-	exit 0
-fi
+	exit 0 ;;
+*)	echo "usage: loopback-aliases [--list]" >&2
+	exit 2 ;;
+esac
 
 have=$(ifconfig lo0)
 n=0

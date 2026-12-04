@@ -98,6 +98,13 @@ class LoopbackAliases(unittest.TestCase):
                 self.assertNotEqual(code, 0, out)
                 self.assertEqual(self.aliases(), [])
 
+    def test_other_arguments_add_nothing(self):
+        for args in (["--lis"], ["--list", "x"]):
+            with self.subTest(args=args):
+                code, out = self.run_script(args=args)
+                self.assertEqual(code, 2, out)
+                self.assertEqual(self.aliases(), [])
+
     def test_keeps_an_address_that_lo0_has(self):
         """127.0.0.2/24 on lo0 stays as it is: no "127.0.0.2/32 alias" that replaces its netmask."""
         code, out = self.run_script(LO0 + "\n\tinet 127.0.0.2 netmask 0xffffff00")
@@ -130,8 +137,8 @@ class LoopbackNet(unittest.TestCase):
         env = dict(os.environ, PYTHONPATH=os.pathsep.join([tmp, daemon.TESTS]),
                    TACTEST_NO_ADDRESS=" ".join(missing))
         p = subprocess.run([sys.executable, "-c", "from tactest import daemon; print(daemon.LOOPBACK_NET)"],
-                           env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        self.assertEqual(p.returncode, 0, p.stdout.decode())
+                           env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
         return p.stdout.decode().strip()
 
     def test_one_missing_address_turns_it_off(self):
