@@ -5,12 +5,13 @@ import glob
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
 
-from tactest import SOURCE, daemon, needs_loopback_net
+from tactest import SOURCE, daemon
 
 SCRIPT = os.path.join(SOURCE, "tac_plus-ng", "tests", "loopback-aliases")
 
@@ -88,6 +89,15 @@ class LoopbackAliases(unittest.TestCase):
         self.assertIn("127.1.2.3", listed.split())
         self.assertEqual(sorted(listed.split()), sorted(a[:-len("/32")] for a in self.aliases()))
 
+    def test_stops_when_sort_fails(self):
+        """An empty list would make LOOPBACK_NET true on a system without the addresses."""
+        self.write("bin/sort", "#!/bin/sh\nexit 1\n", 0o755)
+        for args in (["--list"], []):
+            with self.subTest(args=args):
+                code, out = self.run_script(args=args)
+                self.assertNotEqual(code, 0, out)
+                self.assertEqual(self.aliases(), [])
+
     def test_keeps_an_address_that_lo0_has(self):
         """127.0.0.2/24 on lo0 stays as it is: no "127.0.0.2/32 alias" that replaces its netmask."""
         code, out = self.run_script(LO0 + "\n\tinet 127.0.0.2 netmask 0xffffff00")
@@ -130,9 +140,16 @@ class LoopbackNet(unittest.TestCase):
             with self.subTest(missing=missing):
                 self.assertEqual(self.loopback_net([missing]), "False")
 
-    @needs_loopback_net
     def test_all_addresses(self):
-        self.assertEqual(self.loopback_net([]), "True")
+        """The expected value comes from binds in this process, not from LOOPBACK_NET."""
+        local = True
+        for a in daemon.loopback_addresses():
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.bind((a, 0))
+            except OSError:
+                local = False
+        self.assertEqual(self.loopback_net([]), str(local))
 
 
 class LoopbackSkips(unittest.TestCase):

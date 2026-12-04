@@ -10,8 +10,8 @@ set -e
 
 TESTS=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
-# grep exits 1 for no match, 2 for a file it cannot read
-named=$(grep -ohE '127\.[0-9]+\.[0-9]+\.[0-9]+' "$TESTS"/*.py "$TESTS"/tactest/*.py) || [ $? -eq 1 ] || exit 1
+# no address that ends in .0; grep exits 1 for no match, 2 for a file it cannot read
+named=$(grep -ohE '127\.[0-9]+\.[0-9]+\.[1-9][0-9]*' "$TESTS"/*.py "$TESTS"/tactest/*.py) || [ $? -eq 1 ] || exit 1
 
 addrs() {
 	i=2
@@ -19,24 +19,21 @@ addrs() {
 		echo 127.0.0.$i
 		i=$((i + 1))
 	done
-	echo "$named" | grep -v '\.0$'
+	echo "$named"
 }
 
-aliases() {
-	for a in $(addrs | sort -u); do
-		[ "$a" = 127.0.0.1 ] || echo "$a"
-	done
-}
+# an assignment: set -e stops the script if the pipeline fails ("for a in $(...)" would not)
+aliases=$(addrs | sort -u | grep -vx '127\.0\.0\.1')
 
 # tactest/daemon.py: LOOPBACK_NET checks that each of these addresses can be bound
 if [ "$1" = --list ]; then
-	aliases
+	echo "$aliases"
 	exit 0
 fi
 
 have=$(ifconfig lo0)
 n=0
-for a in $(aliases); do
+for a in $aliases; do
 	case "$have" in *"inet $a "*) continue ;; esac	# keep the netmask of an address that lo0 has
 	ifconfig lo0 inet "$a/32" alias
 	n=$((n + 1))
