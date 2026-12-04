@@ -1493,6 +1493,22 @@ class Pkcs11(TlsTestCase):
                 self.assertIn("OSSL_STORE_open()", out)
                 self.assertNotIn("3tpin", out)
 
+    def test_uri_that_does_not_load_is_not_printed(self):
+        """A "pkcs11:" URI can hold a "pin-value": no message prints it, in any case of the scheme (RFC 3986 3.1).
+
+        ssl_init() took "PKCS11:" for a file name, and the message printed the URI with the PIN.
+        """
+        for directive, name in (("key", "tls key-file"), ("cert", "tls cert-file"), ("ca", "tls ca-file"),
+                                ("chain", "tls cert-chain")):
+            for scheme, sep in (("PKCS11:", ";"), ("pkcs11:", "?"), ("Pkcs11:", "?")):
+                with self.subTest(directive=directive, scheme=scheme):
+                    kw = dict(cert=self.ca.server[0], key=self.ca.server[1])
+                    kw[directive] = scheme + self.ca.path("no-such.pem") + sep + "pin-value=SECRETPIN"
+                    code, out = self.parse(**kw)
+                    self.assertEqual(code, 78, out[-500:])
+                    self.assertIn(name, out)
+                    self.assertNotIn("SECRETPIN", out)
+
     def test_key_uri_with_a_certificate_file(self):
         """The certificate from a file, the key from the URI: ssl_init() did not use the key of the URI."""
         self.assertTrue(self.handshake(self.ca.server[0], self.uri(self.ca.server[1])))
@@ -1584,6 +1600,52 @@ class CertificateChainFile(TlsTestCase):
                 code, out = parse_realm(self.ca, body)
                 self.assertEqual(code, 78, out[-500:])
                 self.assertIn(reason, out)
+
+
+class TlsSetupError(TlsTestCase):
+    """A TLS file that does not load is a configuration error (upstream PR 436).
+
+    The message of "-P" had no realm, no directive and no file name.
+    """
+
+    BODY = None
+    CLIENTS = {}
+    MISSING = dict(cert="/nonexistent/server.crt", key="/nonexistent/server.key")
+    MISSING_KEY = 'realm default: tls key-file "/nonexistent/server.key"'
+
+    def test_parse_only_prints_a_missing_key_file(self):
+        code, out = parse_realm(self.ca, tls_realm(**self.MISSING))
+        self.assertEqual(code, 78, out)
+        self.assertIn(self.MISSING_KEY, out)
+        self.assertIn("No such file or directory", out)
+
+    def test_parse_only_prints_a_missing_certificate_file(self):
+        code, out = parse_realm(self.ca, tls_realm(cert="/nonexistent/server.crt", key=self.ca.server[1]))
+        self.assertEqual(code, 78, out)
+        self.assertIn('realm default: tls cert-file "/nonexistent/server.crt"', out)
+        self.assertIn("No such file or directory", out)
+
+    def test_parse_only_prints_a_missing_key_file_with_debug_output(self):
+        """With "-d" and no terminal, report() sent the error to syslog only."""
+        code, out = parse_realm(self.ca, tls_realm(**self.MISSING), options=("-d", "2"))
+        self.assertEqual(code, 78, out)
+        self.assertEqual(out.count(self.MISSING_KEY), 1, out)
+
+    def test_parse_only_names_the_certificate_file_that_holds_the_key(self):
+        """Without "tls key-file", the key comes from "tls cert-file"; the message named "tls key-file"."""
+        code, out = parse_realm(self.ca, tls_realm(cert="/nonexistent/server.pem"))
+        self.assertEqual(code, 78, out)
+        self.assertIn('realm default: tls cert-file "/nonexistent/server.pem"', out)
+        self.assertNotIn("tls key-file", out)
+
+    def test_parse_only_prints_a_certificate_file_that_is_not_pem(self):
+        crt = self.ca.path("not-pem.crt")
+        with open(crt, "w") as f:
+            f.write("not a certificate\n")
+        code, out = parse_realm(self.ca, tls_realm(cert=crt, key=self.ca.server[1]))
+        self.assertEqual(code, 78, out)
+        self.assertIn('realm default: tls cert-file "%s"' % crt, out)
+        self.assertIn("no start line", out)
 
 
 class CipherSecurityLevel(TlsTestCase):

@@ -139,6 +139,12 @@
       imperative that the configuration file supplied is syntactically
       correct, as the daemon won't start if there are any parsing
       errors.</para>
+      <para><literal>-P</literal> also loads the TLS files of each realm
+      (<literal>tls cert-file</literal>, <literal>tls key-file</literal>,
+      <literal>tls cert-chain</literal>, <literal>tls ca-file</literal>).
+      A file that does not load is a configuration error: <literal>-P</literal>
+      prints the realm, the directive, the file and the OpenSSL reason on
+      standard error and exits with code 78 (<literal>EX_CONFIG</literal>).</para>
       <para>The <literal>-d</literal> switch enables debugging. You most
       likely don't want to use this. Read the source if you need to.</para>
       <para>The <literal>-i</literal> option is only honoured if the build-in
@@ -5396,8 +5402,8 @@ radius.dictionary cisco 9 {
       syntax using the <literal>-P</literal> flag to
       <literal>tac_plus</literal>; e.g:</para>
       <screen xml:space="preserve">tac_plus -P <emphasis>config-file</emphasis> </screen>
-      <para>will syntax check the configuration file and print any error
-      messages on the terminal.</para>
+      <para>will syntax check the configuration file, load the TLS files of
+      each realm, and print any error messages on the terminal.</para>
     </section>
     <section>
       <title>Trace Options</title>
