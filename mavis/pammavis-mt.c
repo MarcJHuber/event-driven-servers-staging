@@ -321,9 +321,18 @@ int main(int argc, char **argv)
 	    fprintf(stderr, "User not set\n");
 	    exit(-1);
 	}
-	struct passwd *pw = getpwnam(user);
+	struct passwd *pw = NULL;
 	char *tactype = av_get(ac, AV_A_TACTYPE);
-	if (!tactype || !pw) {
+	if (!tactype) {
+	    av_write(ac, MAVIS_DOWN);
+	} else if (!strcmp(tactype, AV_V_TACTYPE_CHAP) || !strcmp(tactype, AV_V_TACTYPE_MSCHAP) || !strcmp(tactype, AV_V_TACTYPE_MFA)) {
+	    // this program does not check CHAP, MS-CHAP or MFA: the next module, if any, does
+	    av_set(ac, AV_A_RESULT, AV_V_RESULT_NOTFOUND);
+	    av_write(ac, MAVIS_DOWN);
+	} else if (strcmp(tactype, AV_V_TACTYPE_AUTH) && strcmp(tactype, AV_V_TACTYPE_CHPW) && strcmp(tactype, AV_V_TACTYPE_INFO)) {
+	    // nor does it answer CHAL, HOST or DACL lookups
+	    av_write(ac, MAVIS_DOWN);
+	} else if (!(pw = getpwnam(user))) {
 	    av_write(ac, MAVIS_DOWN);
 	} else if (!av_get(ac, AV_A_PASSWORD) && !strcmp(tactype, AV_V_TACTYPE_AUTH)) {
 	    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);

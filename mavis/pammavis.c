@@ -124,8 +124,11 @@ int main(int argc, char **argv)
     int c;
 
     char buf[4096], *user = NULL, *pass = NULL, *pass_new = NULL;
+    int tact_auth = 0;
     int tact_info = 0;
     int tact_chpw = 0;
+    int tact_credential = 0;
+    int tact_lookup = 0;
     int caller_cap_chpw = 0;
 
     while ((c = getopt(argc, argv, "s:")) != EOF)
@@ -167,8 +170,12 @@ int main(int argc, char **argv)
 		pass_new = strdup(mavis_val + 1);
 		break;
 	    case AV_A_TACTYPE:
+		tact_auth = !strcmp(mavis_val + 1, AV_V_TACTYPE_AUTH);
 		tact_info = !strcmp(mavis_val + 1, AV_V_TACTYPE_INFO);
 		tact_chpw = !strcmp(mavis_val + 1, AV_V_TACTYPE_CHPW);
+		tact_credential = !strcmp(mavis_val + 1, AV_V_TACTYPE_CHAP) || !strcmp(mavis_val + 1, AV_V_TACTYPE_MSCHAP)
+		    || !strcmp(mavis_val + 1, AV_V_TACTYPE_MFA);
+		tact_lookup = !tact_auth && !tact_info && !tact_chpw && !tact_credential;
 		break;
 	    case AV_A_CALLER_CAP:
 		caller_cap_chpw = strstr(mavis_val + 1, ":chpw:") ? 1 : 0;
@@ -178,9 +185,17 @@ int main(int argc, char **argv)
 	} else if (!strcmp(buf, "=\n")) {
 	    *buf = 0;
 
-	    if (pass) {
+	    if (tact_credential)	// this program does not check CHAP, MS-CHAP or MFA: the next module, if any, does
+		printf("%d %s\n=%d\n", AV_A_RESULT, AV_V_RESULT_NOTFOUND, MAVIS_DOWN);
+	    else if (tact_lookup)	// nor does it answer CHAL, HOST or DACL lookups
+		printf("=%d\n", MAVIS_DOWN);
+	    else if (!user || !getpwnam(user))	// as in pammavis-mt: the next module decides
+		printf("=%d\n", MAVIS_DOWN);
+	    else if ((tact_auth && !pass) || (tact_chpw && (!pass || !pass_new)))	// a password is missing, as in pammavis-mt
+		printf("%d %s\n=%d\n", AV_A_RESULT, AV_V_RESULT_FAIL, MAVIS_FINAL);
+	    else if (pass) {
 		const char *pamerr = NULL;
-		int res = getpwnam(user) ? check_auth(user, pass, 0, &pamerr) : PAM_USER_UNKNOWN;
+		int res = check_auth(user, pass, 0, &pamerr);
 		if ((res == PAM_SUCCESS || res == PAM_AUTHTOK_EXPIRED) && tact_chpw && pass_new) {
 		    free(pass);
 		    pass = pass_new;
@@ -234,8 +249,11 @@ int main(int argc, char **argv)
 		free(pass_new);
 		pass_new = NULL;
 	    }
+	    tact_auth = 0;
 	    tact_info = 0;
 	    tact_chpw = 0;
+	    tact_credential = 0;
+	    tact_lookup = 0;
 	    caller_cap_chpw = 0;
 	} else {
 	    fprintf(stderr, "%s: Protocol violation. Exiting.\n", argv[0]);

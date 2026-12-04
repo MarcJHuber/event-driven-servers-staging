@@ -80,6 +80,7 @@ int main(int argc, char **argv)
     rc_handle *rh = NULL;
     char buf[4096], *user = NULL, *pass = NULL;
     int mfa = 0;
+    enum { TACT_RADIUS, TACT_CHPW, TACT_CREDENTIAL, TACT_LOOKUP } tact = TACT_RADIUS;
     VALUE_PAIR *send = NULL, *received = NULL;
     int group_attribute = -1;
     char *group_attribute_name = NULL;
@@ -201,15 +202,37 @@ int main(int argc, char **argv)
 		break;
 	    case AV_A_TACTYPE:
 		mfa = !strcmp(mavis_val + 1, AV_V_TACTYPE_MFA);
+		if (mfa || !strcmp(mavis_val + 1, AV_V_TACTYPE_AUTH))
+		    tact = TACT_RADIUS;
+		else if (!strcmp(mavis_val + 1, AV_V_TACTYPE_CHPW))
+		    tact = TACT_CHPW;
+		else if (!strcmp(mavis_val + 1, AV_V_TACTYPE_CHAP) || !strcmp(mavis_val + 1, AV_V_TACTYPE_MSCHAP))
+		    tact = TACT_CREDENTIAL;
+		else
+		    tact = TACT_LOOKUP;
 		break;
 	    default:;
 	    }
 	} else if (!strcmp(buf, "=\n")) {
 	    uint32_t service;
 	    int result;
-	    if (user && pass) {
+	    if (tact != TACT_RADIUS) {
+		if (pass)
+		    printf("%d %s\n", AV_A_PASSWORD, pass);
+		if (tact == TACT_CHPW)	// RADIUS has no password change
+		    printf("%d %s\n%d %s\n=%d\n", AV_A_USER_RESPONSE, "Password change is not supported.", AV_A_RESULT, AV_V_RESULT_FAIL,
+			   MAVIS_FINAL);
+		else if (tact == TACT_CREDENTIAL)	// this program does not check CHAP or MS-CHAP: the next module, if any, does
+		    printf("%d %s\n=%d\n", AV_A_RESULT, AV_V_RESULT_NOTFOUND, MAVIS_DOWN);
+		else		// an INFO, CHAL, HOST or DACL lookup: the next module, if any, answers
+		    printf("=%d\n", MAVIS_DOWN);
+		goto next;
+	    }
+	    // MFA: the RADIUS server asks the user for the second factor, as with radmavis-mt
+	    char *radius_pass = mfa ? "push" : pass;
+	    if (user && radius_pass) {
 		rc_avpair_add(rh, &send, PW_USER_NAME, user, -1, 0);
-		rc_avpair_add(rh, &send, PW_USER_PASSWORD, pass, -1, 0);
+		rc_avpair_add(rh, &send, PW_USER_PASSWORD, radius_pass, -1, 0);
 		service = PW_AUTHENTICATE_ONLY;
 		rc_avpair_add(rh, &send, PW_SERVICE_TYPE, &service, -1, 0);
 #ifdef WITH_RADCLI
@@ -285,6 +308,7 @@ int main(int argc, char **argv)
 		break;
 	    }
 
+	  next:
 	    fflush(stdout);
 
 	    rc_avpair_free(send);
@@ -299,6 +323,7 @@ int main(int argc, char **argv)
 		pass = NULL;
 	    }
 	    mfa = 0;
+	    tact = TACT_RADIUS;
 	} else {
 	    fprintf(stderr, "%s: Protocol violation. Exiting.\n", argv[0]);
 	    exit(-1);

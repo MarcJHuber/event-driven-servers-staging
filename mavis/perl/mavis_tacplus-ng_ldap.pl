@@ -453,6 +453,14 @@ while ($in = <>) {
 		$V[AV_A_USER_RESPONSE] = "User not set.";
 		goto fatal;
 	}
+	my $tactype = $V[AV_A_TACTYPE] // "";
+	# this module does not check CHAP, MS-CHAP or MFA: the next module, if any, does
+	goto down if grep { $_ eq $tactype } (AV_V_TACTYPE_CHAP, AV_V_TACTYPE_MSCHAP, AV_V_TACTYPE_MFA);
+	# nor does it answer CHAL, HOST or DACL lookups
+	unless (grep { $_ eq $tactype } (AV_V_TACTYPE_AUTH, AV_V_TACTYPE_CHPW, AV_V_TACTYPE_INFO)) {
+		$result = MAVIS_DOWN;
+		goto bye;
+	}
 	if ($V[AV_A_USER] =~ /\(|\)|,|\||&|=|\*/){
 		$V[AV_A_USER_RESPONSE] = "Username not valid.";
 		goto fail;
