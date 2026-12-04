@@ -851,6 +851,18 @@ static void do_chap(tac_session *session)
     char *info = "chap login";
     enum token res = S_deny;
 
+    if (session->authen_data->data_len <= MD5_LEN) {
+	report_auth(session, info, hint_invalid_challenge_length, S_deny);
+	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL, NULL, 0, NULL, 0, 0);
+	return;
+    }
+    // mavis_lookup() sends these as AV_A_CHALLENGE, so set them before the first MAVIS query
+    session->chap.pppid = session->authen_data->data[0];
+    session->chap.challenge = session->authen_data->data + 1;
+    session->chap.challenge_len = session->authen_data->data_len - 1 - MD5_LEN;
+    session->chap.response = session->chap.challenge + session->chap.challenge_len;
+    session->chap.response_len = MD5_LEN;
+
     if (set_tac_user(session, info))
 	return;
 
@@ -866,14 +878,7 @@ static void do_chap(tac_session *session)
     enum hint_enum hint = hint_nosuchuser;
 
     char *resp = NULL;
-    if (session->authen_data->data_len > MD5_LEN) {
-	session->chap.pppid = session->authen_data->data[0];
-	session->chap.challenge = session->authen_data->data + 1;
-	session->chap.challenge_len = session->authen_data->data_len - 1 - MD5_LEN;
-	session->chap.response = session->chap.challenge + session->chap.challenge_len;
-	session->chap.response_len = MD5_LEN;
-	chap_helper(session, &res, &hint, &resp);
-    }
+    chap_helper(session, &res, &hint, &resp);
 
     authen_final(session, res, info, hint, resp, 0, NULL, 0);
 }

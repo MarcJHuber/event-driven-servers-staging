@@ -48,7 +48,7 @@ import unittest
 from unittest import mock
 
 from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, config, detect, features, needs_loopback_net,
-                     prefix, run_with_group_db)
+                     prefix, run_with_group_db, tacacs)
 from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers
 
 BACKEND = """
@@ -1228,6 +1228,33 @@ class MustChangeWithoutDialog(DaemonTestCase):
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "new").status_name, "PASS")
 
+
+
+@unittest.skipUnless(shutil.which("perl"), "the backend is a Perl script")
+class ChapBackend(DaemonTestCase):
+    """mavis_tacplus-ng-demo-chap.pl checks the CHAP response from the CHALLENGE attribute (password "demo")."""
+
+    CONFIG = """
+	mavis module = external {
+		exec = "%s" "perl" "-I%s" "%s"
+	}
+	chap backend = mavis
+	user alice { }
+""" % (shutil.which("perl"), os.path.join(SOURCE, "mavis", "perl"),
+       os.path.join(SOURCE, "mavis", "perl", "mavis_tacplus-ng-demo-chap.pl")) + PERMIT
+
+    def test_backend_checks_the_response(self):
+        for password, status in (("demo", "PASS"), ("wrong", "FAIL")):
+            with self.subTest(password=password):
+                self.assertEqual(self.connect().chap("alice", password).status_name, status)
+
+    def test_no_challenge_fails_before_the_backend(self):
+        """The START data has the id and a 15-byte response: no challenge, no MAVIS query."""
+        r = self.connect().session().start(user="alice", data=bytes(16), authen_type=tacacs.AUTHEN_TYPE_CHAP,
+                                           service=tacacs.AUTHEN_SVC_PPP, version=tacacs.VERSION_ONE)
+        self.assertEqual(r.status_name, "FAIL")
+        self.wait_log("authentication", "chap login denied (invalid challenge length)")
+        self.assertNotIn("Challenge/Response not set.", self.daemon.read_log("authentication"))
 
 
 @unittest.skipUnless(shutil.which("perl"), "the backend is a Perl script")
