@@ -1242,6 +1242,7 @@ CHAP_BACKEND = """
 		radius.key = radsecret
 	}
 	user alice { }
+	user expired { valid until = 2001-01-01 }
 """ % (shutil.which("perl"), os.path.join(SOURCE, "mavis", "perl"),
        os.path.join(SOURCE, "mavis", "perl", "mavis_tacplus-ng-demo-chap.pl"),
        os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg"))
@@ -1259,8 +1260,12 @@ class ChapBackend(DaemonTestCase):
             with self.subTest(password=password):
                 self.assertEqual(self.connect().chap("alice", password).status_name, status)
         self.wait_log("authentication", "chap login succeeded")
-        self.wait_log("authentication", "chap login failed")
+        self.wait_log("authentication", "\tchap login failed\n")
         self.assertNotIn("no such user", self.daemon.read_log("authentication"))
+
+    def test_expired_user_fails(self):
+        self.assertEqual(self.connect().chap("expired", "demo").status_name, "FAIL")
+        self.wait_log("authentication", "\texpired\ttty0\t127.0.0.1\tchap login failed (expired)")
 
     def test_radius(self):
         for password, code in (("demo", "Access-Accept"), ("wrong", "Access-Reject")):
@@ -1282,7 +1287,7 @@ class ChapBackend(DaemonTestCase):
         """START data of the id and a 15-byte or 16-byte response: no challenge, no MAVIS query."""
         for length in (16, 17):
             with self.subTest(length=length):
-                offset = os.path.getsize(os.path.join(self.daemon.tmp, "authentication.log"))
+                offset = self.daemon.log_size("authentication")
                 r = self.connect().session().start(user="alice", data=bytes(length), authen_type=tacacs.AUTHEN_TYPE_CHAP,
                                                    service=tacacs.AUTHEN_SVC_PPP, version=tacacs.VERSION_ONE)
                 self.assertEqual(r.status_name, "FAIL")
