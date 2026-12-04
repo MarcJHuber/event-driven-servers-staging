@@ -1698,11 +1698,11 @@ class DoneMessages(DoneMessagesWaitForSpawnd, DaemonTestCase):
     CONFIG = POLICY
 
 
-@unittest.skipUnless(LINUX, "processes are found through /proc")
-class RetiringWorkerAtTheUserLimit(DaemonTestCase):
-    """spawnd drops a worker and its users at SCM_DYING. When that frees the user limit, spawnd must take connections."""
+class RetiringWorkerTests:
+    """A worker at its "retire limit" sends SCM_DYING. spawnd then drops the worker and its users.
 
-    CONFIG = None
+    Mixed into a DaemonTestCase, also for tac_plus in test_tac_plus.py.
+    """
 
     def login(self, d):
         """A connection that logs in, or None when spawnd does not take it."""
@@ -1722,7 +1722,7 @@ class RetiringWorkerAtTheUserLimit(DaemonTestCase):
 
     def test_connections_after_scm_dying(self):
         # "retire limit = 2": the second user of a worker fills "users max" and makes it send SCM_DYING
-        d = self.start_daemon("\tretire limit = 2\n" + POLICY,
+        d = self.start_daemon("\tretire limit = 2\n" + self.CONFIG,
                               spawnd="\tspawn { instances min = 1 instances max = 1 users min = 1 users max = 2 }\n")
         held = [self.login(d), self.login(d)]
         self.assertNotIn(None, held)
@@ -1743,6 +1743,25 @@ class RetiringWorkerAtTheUserLimit(DaemonTestCase):
         self.assertEqual(d.users(), 1, "the users of the retired worker were taken off twice")
         new.close()
         self.assertEqual(self.wait_count(d, 0), 0)
+
+    def test_retired_worker_exits_when_idle(self):
+        # a long "cleanup interval": no keepalive finds the closed socket to spawnd during the test
+        d = self.start_daemon("\tcleanup interval = 60\n\tretire limit = 1\n" + self.CONFIG)
+        c = self.login(d)
+        self.assertIsNotNone(c)
+        (old,) = d.workers()
+        d.baseline.forget(old)
+        self.assertEqual(self.wait_count(d, 0), 0)
+        c.close()
+        deadline = time.monotonic() + 5
+        while alive(old) and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertFalse(alive(old), "the retired worker did not exit when its last user ended")
+
+
+@unittest.skipUnless(LINUX, "processes are found through /proc")
+class RetiringWorker(RetiringWorkerTests, DaemonTestCase):
+    CONFIG = POLICY
 
 
 @unittest.skipUnless(LINUX, "listeners are found through /proc")

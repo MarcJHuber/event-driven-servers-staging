@@ -157,9 +157,9 @@ int scm_send_dying(int sock)
     return send_counted(sock, 0, 1);
 }
 
-int scm_dying_waits(void)
+int scm_dying(void)
 {
-    return waiting.dying;
+    return waiting.dying || waiting.dying_sent;
 }
 
 int scm_recv_msg(int sock, struct scm_data_accept *sd, size_t sd_len, int *fd)

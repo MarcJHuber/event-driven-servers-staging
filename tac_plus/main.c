@@ -771,6 +771,8 @@ static void accept_control_common(int s, struct scm_data_accept *sd, sockaddr_un
 	if (config.retire && (++id == config.retire) && !common_data.singleprocess) {
 	    report(&session, LOG_INFO, ~0, "Retire limit reached. Told parent about this.");
 	    scm_send_dying(ctx_spawnd->sock);
+	    die_when_idle = -1;
+	    set_proctitle(ACCEPT_NEVER);
 	}
     } else {
 	close(s);

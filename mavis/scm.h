@@ -53,8 +53,8 @@ int scm_send_dying(int);
 int scm_send_keepalive(int);
 // The socket to spawnd closes: forget the messages that wait, and send no more.
 void scm_spawnd_closed(void);
-// 1 while SCM_DYING waits: spawnd still counts this worker and its users. Close the socket after it is sent.
-int scm_dying_waits(void);
+// 1 after scm_send_dying(): SCM_DYING waits or is sent.
+int scm_dying(void);
 int scm_recv_msg(int, struct scm_data_accept *, size_t, int *);
 int fakescm_send_msg(int, struct scm_data *, int);
 int fakescm_recv_msg(int, struct scm_data_accept *, size_t, int *);

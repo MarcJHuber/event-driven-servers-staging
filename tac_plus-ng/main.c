@@ -102,10 +102,10 @@ static void cleanup_spawnd(struct context *ctx __attribute__((unused)), int cur 
     set_proctitle(ACCEPT_NEVER);
 }
 
-// The worker retires. spawnd drops it and its users at SCM_DYING: keep the socket open until SCM_DYING is sent.
+// The worker retires. After SCM_DYING, keep the socket until the worker exits: spawnd can pass connections until it reads SCM_DYING.
 static void retire_spawnd(void)
 {
-    if (common_data.users_cur && scm_dying_waits()) {
+    if (common_data.users_cur && scm_dying()) {
 	die_when_idle = -1;
 	set_proctitle(ACCEPT_NEVER);
     } else
@@ -2514,6 +2514,8 @@ static void accept_control_final(struct context *ctx)
 	report(&session, LOG_INFO, ~0, "Retire limit reached. Told parent about this.");
 	if (ctx_spawnd)
 	    scm_send_dying(ctx_spawnd->sock);
+	die_when_idle = -1;
+	set_proctitle(ACCEPT_NEVER);
     }
     STATICSTR(start, "CONN-START");
     ctx->msgid = &msgid_start;
