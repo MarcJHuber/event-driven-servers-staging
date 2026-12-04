@@ -763,12 +763,23 @@ def ldap_message(sock):
     return head + length + body, int.from_bytes(body[2:2 + id_len], "big"), body[2 + id_len]
 
 
+def abandoned_id(data):
+    """The message ID that an AbandonRequest (bytes from ldap_message()) abandons."""
+    body = data[2 + (data[1] & 0x7f if data[1] & 0x80 else 0):]
+    n = 3 + body[1]     # the length of the abandoned message ID
+    return int.from_bytes(body[n + 1:n + 1 + body[n]], "big")
+
+
 class HoldingProxy:
-    """A TCP proxy to slapd that holds back the answer to a search with `hold` in its request."""
+    """A TCP proxy to slapd that holds back the answer to a search with `hold` in its request.
+
+    `abandoned` is set when the client abandons that search.
+    """
 
     def __init__(self, port, hold):
         self.upstream = ("127.0.0.1", port)
         self.hold = hold.encode()
+        self.abandoned = threading.Event()
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.url = f"ldap://127.0.0.1:{self.sock.getsockname()[1]}"
         threading.Thread(target=self.accept, daemon=True).start()
@@ -793,6 +804,8 @@ class HoldingProxy:
             with state["lock"]:
                 if op == 0x63 and self.hold in data:      # SearchRequest
                     state["ids"].add(msgid)
+                elif op == 0x50 and abandoned_id(data) in state["ids"]:     # AbandonRequest
+                    self.abandoned.set()
             server.sendall(data)
         server.close()
 
@@ -1205,156 +1218,6 @@ class LdapTests(LdapHarness):
         for password, status in (("alicepw", "PASS"), ("wrong", "FAIL")):
             with self.subTest(password=password), d.connect() as c:
                 self.assertEqual(c.pap("alice", password).status_name, status)
-
-    def assert_answer(self, d, user, fallback):
-        """The login of user fails. fallback: the back-end answered with an error, so the fallback-only user can
-        log in; else it answered FAIL, and the fallback-only user cannot."""
-        with d.connect() as c:
-            self.assertEqual(c.ascii_login(user, user + "pw").status_name, "FAIL")
-        with d.connect() as c:
-            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS" if fallback else "FAIL")
-
-    def test_group_search_size_limit(self):
-        """A groupOfNames search that stops at the size limit of the server fails the answer, not fewer groups.
-
-        The number of groups of one user is no fault of the server: the fallback-only user cannot log in.
-        """
-        ldif = person("sam") + "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: groupOfNames\ncn: {name}\n"
-                                       f"member: uid=sam,ou=people,{BASE}\n" for name in ("sz-a", "sz-b"))
-        _, d = self.start(ldif=ldif, database=f'limits dn.exact="{READER}" size=1')
-        self.assert_answer(d, "sam", fallback=False)
-
-    def test_group_search_error(self):
-        """A groupOfNames search that the library refuses (LDAP_FILTER_GROUP) is a backend error, not fewer groups."""
-        _, d = self.start(LDAP_FILTER_GROUP="(member=%s")
-        self.assert_answer(d, "alice", fallback=True)
-
-    def test_group_search_base_that_does_not_exist(self):
-        """An LDAP_BASE_GROUP that the server does not have is a backend error, not an answer without groups."""
-        _, d = self.start(LDAP_BASE_GROUP=f"ou=nothing,{BASE}")
-        self.assert_answer(d, "alice", fallback=True)
-
-    def test_memberof_of_a_group_that_does_not_exist(self):
-        """A memberOf value of a group that the server does not have fails the answer, without a backend error."""
-        ldif = person("vic", f"objectClass: extensibleObject\nmemberOf: cn=gone,ou=groups,{BASE}\nmemberOf: {STAFF}\n")
-        _, d = self.start(ldif=ldif)
-        self.assert_answer(d, "vic", fallback=False)
-        # LDAP_NESTED_GROUP_DEPTH=1: no search for the parents of the direct groups, so no error
-        _, d = self.start(ldif=ldif, LDAP_NESTED_GROUP_DEPTH="1")
-        with d.connect() as c:
-            r = c.ascii_login("vic", "vicpw")
-        self.assertEqual((r.status_name, r.server_msg), ("PASS", "staff\n"), r)
-
-    def test_group_search_continuation_reference(self):
-        """A group search that gets a continuation reference (entries on another server) is a backend error."""
-        ldif = (f"\ndn: ou=remote,ou=groups,{BASE}\nobjectClass: referral\nobjectClass: extensibleObject\nou: remote\n"
-                f"ref: ldap://127.0.0.1:9/ou=remote,ou=groups,{BASE}\n")
-        _, d = self.start(ldif=ldif)
-        self.assert_answer(d, "alice", fallback=True)
-
-    def test_memberof_of_a_group_that_ldap_user_cannot_see(self):
-        """LDAP_USER cannot match the objectClass of a memberOf group: its parent groups are not known, FAIL."""
-        ldif = person("vic", f"objectClass: extensibleObject\nmemberOf: {STAFF}\n")
-        _, d = self.start(ldif=ldif, database=f'access to dn.exact="{STAFF}" attrs=objectClass by * none\n')
-        self.assert_answer(d, "vic", fallback=False)
-
-    def test_password_change_with_a_group_size_limit(self):
-        """A password change whose group search stops at the size limit: FAIL, and no password change."""
-        ldif = person("sam") + "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: groupOfNames\ncn: {name}\n"
-                                       f"member: uid=sam,ou=people,{BASE}\n" for name in ("sz-a", "sz-b"))
-        slapd, d = self.start(ldif=ldif, database=f'limits dn.exact="{READER}" size=1\nlimits users size=1')
-        with d.connect() as c:
-            r = c.ascii_login("sam", "", data=["sampw", "newpw", "newpw"])
-        self.assertEqual(r.statuses[-1], "FAIL", r)
-        with open(slapd.log, errors="replace") as f:
-            self.assertNotIn("PASSMOD", f.read())
-
-    @unittest.skipUnless(ppolicy_module(), "no ppolicy module for slapd")
-    def test_password_change_with_a_password_policy(self):
-        """ppolicy: the password of gail expired with one grace login left (the change binds as the user once); the
-        password of rita was reset (pwdMustChange: the user connection permits only the change)."""
-        policy = (f"\ndn: ou=policies,{BASE}\nobjectClass: organizationalUnit\nou: policies\n"
-                  f"\ndn: cn=default,ou=policies,{BASE}\nobjectClass: device\nobjectClass: pwdPolicy\ncn: default\n"
-                  "pwdAttribute: userPassword\npwdAllowUserChange: TRUE\n")
-        for user, rules, extra_ldif in (("gail", "pwdMaxAge: 1\npwdGraceAuthNLimit: 1\n", "pwdChangedTime: 20000101000000Z\n"),
-                                        ("rita", "pwdMustChange: TRUE\n", "pwdReset: TRUE\n")):
-            with self.subTest(user=user):
-                slapd = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))),
-                              policy + rules + person(user, extra_ldif), modules_more=ppolicy_module(),
-                              database=f'overlay ppolicy\nppolicy_default "cn=default,ou=policies,{BASE}"')
-                self.addCleanup(slapd.stop)
-                slapd.start()
-                extra = setenv({"LDAP_SKIP_STARTTLS": "1"} if isinstance(self, LdapPerl) else {})
-                d = self.start_daemon(POLICY.substitute(module=self.module(slapd.url, extra), staff=STAFF, base=BASE,
-                                                        last=WIDE - 1))
-                with d.connect() as c:
-                    r = c.ascii_login(user, "", data=[user + "pw", "newpw", "newpw"])
-                self.assertEqual(r.statuses[-1], "PASS", r)
-                with d.connect() as c:
-                    self.assertEqual(c.pap(user, "newpw").status_name, "PASS")
-
-    def test_group_searches_run_as_ldap_user(self):
-        """Only LDAP_USER can read netadmins: AUTH, INFO and CHPW of alice give the same groups (LDAP_USER's view)."""
-        netadmins = f"cn=netadmins,ou=groups,{BASE}"
-        slapd = self.slapd(database=f'access to dn.exact="{netadmins}" by dn.exact="{READER}" read by * none\n')
-        answers = self.ask(slapd, ({"4": "alice", "8": "alicepw", "49": "AUTH"}, {"4": "alice", "49": "INFO"},
-                                   {"4": "alice", "8": "alicepw", "50": "Newpw123", "49": "CHPW"}))
-        self.assertEqual([a.get("6") for a in answers], ["ACK"] * 3, answers)
-        memberof = [a.get("1") for a in answers]
-        self.assertIn(netadmins, memberof[0], answers)
-        self.assertEqual(memberof, memberof[:1] * 3, answers)
-
-    def test_empty_password(self):
-        """An AUTH or a CHPW request with an empty password: FAIL (NAK), not a backend error."""
-        answers = self.ask(self.slapd(), ({"4": "alice", "8": "", "49": "AUTH"},
-                                          {"4": "alice", "8": "", "50": "Newpw123", "49": "CHPW"},
-                                          {"4": "alice", "8": "alicepw", "50": "", "49": "CHPW"}))
-        self.assertEqual([a.get("6") for a in answers], ["NAK", "NAK", "NAK"], answers)
-
-    def test_password_change_without_a_group_search(self):
-        """No memberOf and LDAP_SKIP_GROUPOFNAMES=1: no group search, so no LDAP_USER bind after the user bind, and
-        the change runs as the user."""
-        slapd, d = self.start(LDAP_SKIP_GROUPOFNAMES="1")
-        carol = f"uid=carol,ou=people,{BASE}"
-        with d.connect() as c:
-            r = c.ascii_login("carol", "", data=["carolpw", "newpw", "newpw"])
-        self.assertEqual(r.statuses[-1], "PASS", r)
-        self.assertEqual(slapd.binds()[-1][0], carol)
-        with d.connect() as c:
-            self.assertEqual(c.pap("carol", "newpw").status_name, "PASS")
-        self.assertEqual(slapd.binds()[-1][0], carol)
-        # LDAP_NESTED_GROUP_DEPTH=1: the direct memberOf values need no search either
-        ldif = person("walt", f"objectClass: extensibleObject\nmemberOf: {STAFF}\n")
-        slapd, d = self.start(ldif=ldif, LDAP_SKIP_GROUPOFNAMES="1", LDAP_NESTED_GROUP_DEPTH="1")
-        with d.connect() as c:
-            r = c.ascii_login("walt", "", data=["waltpw", "newpw", "newpw"])
-        self.assertEqual(r.statuses[-1], "PASS", r)
-        self.assertEqual(slapd.binds()[-1][0], f"uid=walt,ou=people,{BASE}")
-
-    def test_wrong_old_password_causes_no_group_search(self):
-        """A password change with a wrong old password causes no group search and no password change."""
-        slapd, d = self.start()
-        with d.connect() as c:
-            r = c.ascii_login("alice", "", data=["wrong", "newpw", "newpw"])
-        self.assertEqual(r.statuses[-1], "FAIL", r)
-        with open(slapd.log, errors="replace") as f:
-            log = f.read()
-        self.assertNotIn(f"(member=uid=alice,ou=people,{BASE})", log)
-        self.assertNotIn("PASSMOD", log)
-
-    def test_wrong_password_causes_no_group_search(self):
-        """The back-end reads the groups only after the password check (groupOfNames: alice, memberOf: walt)."""
-        ldif = person("walt", f"objectClass: extensibleObject\nmemberOf: {STAFF}\n")
-        searches = (f"(member=uid=alice,ou=people,{BASE})", f'base="{STAFF}"')
-        for password, found in (("wrong", False), (None, True)):
-            with self.subTest(password=password):
-                slapd, d = self.start(ldif=ldif)
-                for user in ("alice", "walt"):  # the first user with memberOf stops the groupOfNames searches
-                    with d.connect() as c:
-                        c.ascii_login(user, password or user + "pw")
-                with open(slapd.log, errors="replace") as f:
-                    log = f.read()
-                self.assertEqual([search in log for search in searches], [found, found])
 
     def test_ascii_login(self):
         _, d = self.start()
@@ -1850,9 +1713,165 @@ memberUid: pat
         self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
 
 
+class LdapCompleteGroupTests:
+    """Checks shared by the C and Perl LDAP back-ends."""
+
+    def assert_answer(self, d, user, fallback):
+        """The login of user fails. fallback: the back-end answered with an error, so the fallback-only user can
+        log in; else it answered FAIL, and the fallback-only user cannot."""
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login(user, user + "pw").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS" if fallback else "FAIL")
+
+    def test_group_search_size_limit(self):
+        """A groupOfNames search that stops at the size limit of the server fails the answer, not fewer groups.
+
+        The number of groups of one user is no fault of the server: the fallback-only user cannot log in.
+        """
+        ldif = person("sam") + "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: groupOfNames\ncn: {name}\n"
+                                       f"member: uid=sam,ou=people,{BASE}\n" for name in ("sz-a", "sz-b"))
+        _, d = self.start(ldif=ldif, database=f'limits dn.exact="{READER}" size=1')
+        self.assert_answer(d, "sam", fallback=False)
+
+    def test_group_search_error(self):
+        """A groupOfNames search that the library refuses (LDAP_FILTER_GROUP) is a backend error, not fewer groups."""
+        _, d = self.start(LDAP_FILTER_GROUP="(member=%s")
+        self.assert_answer(d, "alice", fallback=True)
+
+    def test_group_search_base_that_does_not_exist(self):
+        """An LDAP_BASE_GROUP that the server does not have is a backend error, not an answer without groups."""
+        _, d = self.start(LDAP_BASE_GROUP=f"ou=nothing,{BASE}")
+        self.assert_answer(d, "alice", fallback=True)
+
+    def test_memberof_of_a_group_that_does_not_exist(self):
+        """A memberOf value of a group that the server does not have fails the answer, without a backend error."""
+        ldif = person("vic", f"objectClass: extensibleObject\nmemberOf: cn=gone,ou=groups,{BASE}\nmemberOf: {STAFF}\n")
+        _, d = self.start(ldif=ldif)
+        self.assert_answer(d, "vic", fallback=False)
+        # LDAP_NESTED_GROUP_DEPTH=1: no search for the parents of the direct groups, so no error
+        _, d = self.start(ldif=ldif, LDAP_NESTED_GROUP_DEPTH="1")
+        with d.connect() as c:
+            r = c.ascii_login("vic", "vicpw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "staff\n"), r)
+
+    def test_group_search_continuation_reference(self):
+        """A group search that gets a continuation reference (entries on another server) is a backend error."""
+        ldif = (f"\ndn: ou=remote,ou=groups,{BASE}\nobjectClass: referral\nobjectClass: extensibleObject\nou: remote\n"
+                f"ref: ldap://127.0.0.1:9/ou=remote,ou=groups,{BASE}\n")
+        _, d = self.start(ldif=ldif)
+        self.assert_answer(d, "alice", fallback=True)
+
+    def test_memberof_of_a_group_that_ldap_user_cannot_see(self):
+        """LDAP_USER cannot match the objectClass of a memberOf group: its parent groups are not known, FAIL."""
+        ldif = person("vic", f"objectClass: extensibleObject\nmemberOf: {STAFF}\n")
+        _, d = self.start(ldif=ldif, database=f'access to dn.exact="{STAFF}" attrs=objectClass by * none\n')
+        self.assert_answer(d, "vic", fallback=False)
+
+    def test_password_change_with_a_group_size_limit(self):
+        """A password change whose group search stops at the size limit: FAIL, and no password change."""
+        ldif = person("sam") + "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: groupOfNames\ncn: {name}\n"
+                                       f"member: uid=sam,ou=people,{BASE}\n" for name in ("sz-a", "sz-b"))
+        slapd, d = self.start(ldif=ldif, database=f'limits dn.exact="{READER}" size=1\nlimits users size=1')
+        with d.connect() as c:
+            r = c.ascii_login("sam", "", data=["sampw", "newpw", "newpw"])
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        with open(slapd.log, errors="replace") as f:
+            self.assertNotIn("PASSMOD", f.read())
+
+    @unittest.skipUnless(ppolicy_module(), "no ppolicy module for slapd")
+    def test_password_change_with_a_password_policy(self):
+        """ppolicy: the password of gail expired with one grace login left (the change binds as the user once); the
+        password of rita was reset (pwdMustChange: the user connection permits only the change)."""
+        policy = (f"\ndn: ou=policies,{BASE}\nobjectClass: organizationalUnit\nou: policies\n"
+                  f"\ndn: cn=default,ou=policies,{BASE}\nobjectClass: device\nobjectClass: pwdPolicy\ncn: default\n"
+                  "pwdAttribute: userPassword\npwdAllowUserChange: TRUE\n")
+        for user, rules, extra_ldif in (("gail", "pwdMaxAge: 1\npwdGraceAuthNLimit: 1\n", "pwdChangedTime: 20000101000000Z\n"),
+                                        ("rita", "pwdMustChange: TRUE\n", "pwdReset: TRUE\n")):
+            with self.subTest(user=user):
+                slapd = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))),
+                              policy + rules + person(user, extra_ldif), modules_more=ppolicy_module(),
+                              database=f'overlay ppolicy\nppolicy_default "cn=default,ou=policies,{BASE}"')
+                self.addCleanup(slapd.stop)
+                slapd.start()
+                env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw"}
+                if isinstance(self, LdapPerl):
+                    env["LDAP_SKIP_STARTTLS"] = "1"
+                d = self.start_daemon(POLICY.substitute(module=self.module(slapd.url, setenv(env)), staff=STAFF, base=BASE,
+                                                        last=WIDE - 1))
+                with d.connect() as c:
+                    r = c.ascii_login(user, "", data=[user + "pw", "newpw", "newpw"])
+                self.assertEqual(r.statuses[-1], "PASS", r)
+                with d.connect() as c:
+                    self.assertEqual(c.pap(user, "newpw").status_name, "PASS")
+
+    def test_group_searches_run_as_ldap_user(self):
+        """Only LDAP_USER can read netadmins: AUTH, INFO and CHPW of alice give the same groups (LDAP_USER's view)."""
+        netadmins = f"cn=netadmins,ou=groups,{BASE}"
+        slapd = self.slapd(database=f'access to dn.exact="{netadmins}" by dn.exact="{READER}" read by * none\n')
+        answers = self.ask(slapd, ({"4": "alice", "8": "alicepw", "49": "AUTH"}, {"4": "alice", "49": "INFO"},
+                                   {"4": "alice", "8": "alicepw", "50": "Newpw123", "49": "CHPW"}))
+        self.assertEqual([a.get("6") for a in answers], ["ACK"] * 3, answers)
+        memberof = [a.get("1") for a in answers]
+        self.assertIn(netadmins, memberof[0], answers)
+        self.assertEqual(memberof, memberof[:1] * 3, answers)
+
+    def test_empty_password(self):
+        """An AUTH or a CHPW request with an empty password: FAIL (NAK), not a backend error."""
+        answers = self.ask(self.slapd(), ({"4": "alice", "8": "", "49": "AUTH"},
+                                          {"4": "alice", "8": "", "50": "Newpw123", "49": "CHPW"},
+                                          {"4": "alice", "8": "alicepw", "50": "", "49": "CHPW"}))
+        self.assertEqual([a.get("6") for a in answers], ["NAK", "NAK", "NAK"], answers)
+
+    def test_password_change_without_a_group_search(self):
+        """No memberOf and LDAP_SKIP_GROUPOFNAMES=1: no group search, so no LDAP_USER bind after the user bind, and
+        the change runs as the user."""
+        slapd, d = self.start(LDAP_SKIP_GROUPOFNAMES="1")
+        carol = f"uid=carol,ou=people,{BASE}"
+        with d.connect() as c:
+            r = c.ascii_login("carol", "", data=["carolpw", "newpw", "newpw"])
+        self.assertEqual(r.statuses[-1], "PASS", r)
+        self.assertEqual(slapd.binds()[-1][0], carol)
+        with d.connect() as c:
+            self.assertEqual(c.pap("carol", "newpw").status_name, "PASS")
+        self.assertEqual(slapd.binds()[-1][0], carol)
+        # LDAP_NESTED_GROUP_DEPTH=1: the direct memberOf values need no search either
+        ldif = person("walt", f"objectClass: extensibleObject\nmemberOf: {STAFF}\n")
+        slapd, d = self.start(ldif=ldif, LDAP_SKIP_GROUPOFNAMES="1", LDAP_NESTED_GROUP_DEPTH="1")
+        with d.connect() as c:
+            r = c.ascii_login("walt", "", data=["waltpw", "newpw", "newpw"])
+        self.assertEqual(r.statuses[-1], "PASS", r)
+        self.assertEqual(slapd.binds()[-1][0], f"uid=walt,ou=people,{BASE}")
+
+    def test_wrong_old_password_causes_no_group_search(self):
+        """A password change with a wrong old password causes no group search and no password change."""
+        slapd, d = self.start()
+        with d.connect() as c:
+            r = c.ascii_login("alice", "", data=["wrong", "newpw", "newpw"])
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        with open(slapd.log, errors="replace") as f:
+            log = f.read()
+        self.assertNotIn(f"(member=uid=alice,ou=people,{BASE})", log)
+        self.assertNotIn("PASSMOD", log)
+
+    def test_wrong_password_causes_no_group_search(self):
+        """The back-end reads the groups only after the password check (groupOfNames: alice, memberOf: walt)."""
+        ldif = person("walt", f"objectClass: extensibleObject\nmemberOf: {STAFF}\n")
+        searches = (f"(member=uid=alice,ou=people,{BASE})", f'base="{STAFF}"')
+        for password, found in (("wrong", False), (None, True)):
+            with self.subTest(password=password):
+                slapd, d = self.start(ldif=ldif)
+                for user in ("alice", "walt"):  # the first user with memberOf stops the groupOfNames searches
+                    with d.connect() as c:
+                        c.ascii_login(user, password or user + "pw")
+                with open(slapd.log, errors="replace") as f:
+                    log = f.read()
+                self.assertEqual([search in log for search in searches], [found, found])
+
+
 @unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
 @unittest.skipUnless(os.path.exists(LDAPMAVIS), "the build has no ldapmavis-mt (OpenLDAP or pthreads missing)")
-class LdapMt(LdapPosixTests, LdapTests, DaemonTestCase):
+class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
     CONFIG = None
     TELLS_EXPIRY = False
     LITERAL_STAR_USER = "PASS"
@@ -2058,6 +2077,7 @@ class LdapMt(LdapPosixTests, LdapTests, DaemonTestCase):
                 with d.connect(timeout=30.0) as c:
                     r = c.ascii_login("late", "latepw")
                 self.assertEqual(r.status_name, "FAIL", r)
+                self.assertTrue(proxy.abandoned.wait(10), "the walk did not abandon the search for late-slow")
                 with d.connect() as c:
                     self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS")
 
@@ -2437,13 +2457,13 @@ class Libldap(unittest.TestCase):
 
 @unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
 @unittest.skipUnless(perl_ldap(), "no Net::LDAP or IO::Socket::SSL for Perl")
-class LdapPerl(LdapPosixTests, LdapTests, DaemonTestCase):
-    def ask(self, slapd, requests):
+class LdapPerl(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
+    def ask(self, slapd, requests, **options):
         """The answers of mavis_tacplus-ng_ldap.pl (external protocol) to requests, each a dict of attribute number and
         value."""
         env = {**sanitizer_env(), "LDAP_HOSTS": slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
                "LDAP_PASSWD": "readerpw", "LDAP_FILTER": "(&(objectClass=inetOrgPerson)(uid=%s))",
-               "LDAP_SKIP_STARTTLS": "1"}
+               "LDAP_SKIP_STARTTLS": "1", **options}
         data = "".join("".join(f"{k} {v}\n" for k, v in {"0": "TACPLUS", **r}.items()) + "=\n" for r in requests)
         p = subprocess.run([PERL, LDAP_PERL], input=data.encode(), capture_output=True, env=env, timeout=60,
                            check=False)
@@ -2457,6 +2477,16 @@ class LdapPerl(LdapPosixTests, LdapTests, DaemonTestCase):
                 current[k] = v
         self.assertEqual(len(answers), len(requests), p)
         return answers
+
+    def test_authorize_only_passes_empty_credentials_to_the_next_backend(self):
+        slapd = self.slapd()
+        requests = ({"4": "alice", "8": "", "49": "AUTH"},
+                    {"4": "alice", "8": "", "50": "newpw", "49": "CHPW"},
+                    {"4": "alice", "8": "alicepw", "50": "", "49": "CHPW"})
+        for answer in self.ask(slapd, requests, FLAG_AUTHORIZE_ONLY="1"):
+            self.assertEqual(answer.get("6"), "NFD", answer)
+            self.assertIn("netadmins", answer.get("47", ""), answer)
+        self.assertEqual({dn for dn, _ in slapd.binds()}, {READER})
 
     CONFIG = None
     LITERAL_STAR_USER = "FAIL"      # the Perl back-end refuses a user name with "*" before the search

@@ -462,12 +462,13 @@ while ($in = <>) {
 		goto fatal;
 	}
 	# Net::LDAP refuses a bind with an empty password (an anonymous bind): a wrong password, not a backend error
-	if (($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH || $V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW) && $V[AV_A_PASSWORD] eq '') {
+	if (!$flag_authorize_only && ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH || $V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW)
+	    && $V[AV_A_PASSWORD] eq '') {
 		$V[AV_A_USER_RESPONSE] = "Password not set.";
 		goto fail;
 	}
 	# an empty new password: the password modify operation would let the server choose one (RFC 3062)
-	if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW && $V[AV_A_PASSWORD_NEW] eq '') {
+	if (!$flag_authorize_only && $V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW && $V[AV_A_PASSWORD_NEW] eq '') {
 		$V[AV_A_USER_RESPONSE] = "New password not set.";
 		goto fail;
 	}
