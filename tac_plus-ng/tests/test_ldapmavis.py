@@ -581,10 +581,11 @@ def ldap_message(sock):
 class HoldingProxy:
     """A TCP proxy to slapd that holds the answer to a search with `hold` in its request.
 
-    The proxy gives the held answer to the client before it sends on the first
-    search that comes `delay` seconds or more after the held search. The late
-    answer thus arrives after the client stopped its wait, and before the
-    answer to that search. `released` keeps the delay of each release.
+    The proxy gives the complete held answer to the client before it sends on
+    the first search after an AbandonRequest, or after `delay` seconds from the
+    held search for a client that does not abandon. The late answer thus
+    arrives after the client stopped its wait, and before the answer to that
+    search. `released` has one entry per release: True after an AbandonRequest.
     """
 
     def __init__(self, port, hold, delay):
@@ -606,7 +607,8 @@ class HoldingProxy:
             except OSError:
                 return
             server = socket.create_connection(self.upstream)
-            state = {"ids": set(), "held": [], "since": 0.0, "lock": threading.Lock()}
+            state = {"ids": set(), "held": [], "done": False, "abandoned": False, "since": 0.0,
+                     "lock": threading.Lock()}
             threading.Thread(target=self.to_server, args=(client, server, state), daemon=True).start()
             threading.Thread(target=self.to_client, args=(server, client, state), daemon=True).start()
 
@@ -617,19 +619,24 @@ class HoldingProxy:
                 if op == 0x63 and self.hold in data:      # SearchRequest
                     state["ids"].add(msgid)
                     state["since"] = time.monotonic()
-                elif op == 0x63 and state["held"] and time.monotonic() - state["since"] >= self.delay:
+                elif op == 0x50:                            # AbandonRequest
+                    state["abandoned"] = True
+                elif (op == 0x63 and state["done"]
+                      and (state["abandoned"] or time.monotonic() - state["since"] >= self.delay)):
                     client.sendall(b"".join(state["held"]))
                     state["held"].clear()
-                    self.released.append(time.monotonic() - state["since"])
+                    state["done"] = False
+                    self.released.append(state["abandoned"])
             server.sendall(data)
         server.close()
 
     def to_client(self, server, client, state):
         while (m := ldap_message(server)) is not None:
-            data, msgid, _ = m
+            data, msgid, op = m
             with state["lock"]:
                 if msgid in state["ids"]:
                     state["held"].append(data)
+                    state["done"] |= op == 0x65             # SearchResultDone
                 else:
                     client.sendall(data)
         client.close()
@@ -1177,8 +1184,8 @@ class LdapMt(LdapTests, DaemonTestCase):
                 with d.connect(timeout=30.0) as c:
                     r = c.ascii_login("late", "latepw")
                 self.assertEqual((r.status_name, r.server_msg), ("PASS", "l3\n"), r)
-                self.assertTrue(proxy.released)
-                self.assertGreaterEqual(proxy.released[0], timeout)
+                # one complete late answer, after the walk abandoned the search that timed out
+                self.assertEqual(proxy.released, [True])
 
     def test_request_without_a_user_name(self):
         """No or an empty user name: FAIL, and the backend answers the next request.
