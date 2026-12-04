@@ -139,7 +139,8 @@ class Mavis:
 			return False
 
 		if re.match(r'\(|\)|,|\||&|=|\*', self.av_pairs[AV_A_USER]):
-			self.write(MAVIS_FINAL, AV_V_RESULT_FAIL, "Username not valid.")
+			# a user name that this module cannot look up: the next module, if any, decides
+			self.write(MAVIS_DOWN, AV_V_RESULT_NOTFOUND, None)
 			return False
 
 		if ((self.av_pairs[AV_A_TACTYPE] == AV_V_TACTYPE_AUTH

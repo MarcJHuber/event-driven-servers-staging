@@ -461,8 +461,8 @@ while ($in = <>) {
 		goto bye;
 	}
 	if ($V[AV_A_USER] =~ /\(|\)|,|\||&|=|\*/){
-		$V[AV_A_USER_RESPONSE] = "Username not valid.";
-		goto fail;
+		# a user name that this module cannot look up: the next module, if any, decides
+		goto down;
 	}
 	if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH && !defined $V[AV_A_PASSWORD]){
 		$V[AV_A_USER_RESPONSE] = "Password not set.";

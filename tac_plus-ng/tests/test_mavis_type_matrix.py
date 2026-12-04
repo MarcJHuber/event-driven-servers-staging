@@ -13,10 +13,11 @@ and the journal of the stub shows the result that the back-end gave on:
               and the next module is not asked
   other       the back-end gives the request on and keeps the result
               that it came with: the right credentials fail, also for
-              users that the back-end does not know (one with a comma
-              in the name, unless the row has name_check), and the next
-              module gets the request without a result (an unknown user
-              may get NFD, "user not found"); for MFA, an ACK of the
+              users that the back-end does not know (also BAD_NAME), and
+              the next module gets the request without a result
+              (unknown_result and bad_name_result: NFD, "user not
+              found", for a back-end that looks at the user first); for
+              MFA, an ACK of the
               next module passes; with no module before or after it,
               the login fails; an earlier module that answers ACK and
               gives the request on (the stub before the back-end): the
@@ -28,8 +29,12 @@ and the journal of the stub shows the result that the back-end gave on:
   lookups     the INFO request for an unknown user fails, and a login
               with a wrong password after the CHAL request fails
   other       the next module gets the lookup with the result of the
-  lookups     earlier module (none, or ACK), also for a user name with a
-              comma (unless the row has name_check)
+  lookups     earlier module (none, or ACK), also for BAD_NAME (NFD if
+              the row has bad_name_lookup_result NFD)
+  bad name    BAD_NAME fails the user name check of each back-end that
+              has one: the back-end gives the AUTH request to the next
+              module, and that module decides (unless the row has
+              unknown_nak)
 
 HOST and DACL requests look up a device address or an ACL name. The C
 back-ends and mavis_tacplus-ng_ldap.pl give them on in the same branch
@@ -62,8 +67,9 @@ from tactest import LOOPBACK_NET, DaemonTestCase, Stub, features, prefix
 WRONG = "wrongpw"
 NEW = "Newpw123"
 UNKNOWN = "nosuchuser"
-# a user that no back-end knows, with a character of the LDAP filter syntax
-UNKNOWN_ODD = "nosuch,user"
+# a user that no back-end knows; it fails the user name check of each back-end (LDAP filter characters, no
+# letter or digit) and passes the user name ACL of the daemon
+BAD_NAME = ",&."
 PASSWD_PL = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_passwd.pl")
 OPIE_PL = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_opie.pl")
 PAM_SERVICE = "tactest-matrix"
@@ -90,8 +96,10 @@ class Backend:
     user, password: a user of the back-end and its password; user None: the user that runs the tests, whose
     password the tests do not know (password None), and denied: the message of the back-end for a wrong
     password. gives_on_nak: the checked types for which the back-end gives a failed check to the next module, with
-    NAK and MAVIS_DOWN (older behavior). name_check: the back-end answers NAK for a user name with a character of the LDAP filter syntax,
-    for all request types (older behavior). expired: a user whose account the back-end refuses before it gives a
+    NAK and MAVIS_DOWN (older behavior). unknown_nak: the back-end answers NAK (final) to an AUTH request for a user
+    that it does not know, so the next module is not asked. bad_name_result: as unknown_result, for BAD_NAME;
+    bad_name_lookup_result: the same for the lookups that the back-end does not answer.
+    expired: a user whose account the back-end refuses before it gives a
     request on, so the next module is not asked. unknown_result: the result that the back-end gives on for a user
     that it does not know ("NFD": user not found; None: it gives the request on before it looks for the user).
     problem(): why the row cannot run here, or None.
@@ -108,7 +116,9 @@ class Backend:
     refuses: dict[str, str] = field(default_factory=dict)
     gives_on_nak: frozenset[str] = frozenset()
     denied: str | None = None
-    name_check: bool = False
+    unknown_nak: bool = False
+    bad_name_result: str | None = None
+    bad_name_lookup_result: str | None = None
     expired: str | None = None
     unknown_result: str | None = None
     required: Callable[[], bool] = lambda: False
@@ -241,33 +251,35 @@ NONE = frozenset()
 
 BACKENDS = (
     Backend("ldapmavis-mt", ldap_module("external-mt", lambda case: f'"{test_ldapmavis.LDAPMAVIS}" "ldapmavis-mt"'),
-            AUTH_CHPW, INFO, user="carol", password="carolpw", gives_on_nak=frozenset({"AUTH"}),
+            AUTH_CHPW, INFO, user="carol", password="carolpw", gives_on_nak=frozenset({"AUTH"}), unknown_nak=True,
             problem=ldap_problem((lambda: os.path.exists(test_ldapmavis.LDAPMAVIS), "the build has no ldapmavis-mt"))),
     Backend("mavis_tacplus-ng_ldap.pl", perl_module(test_ldapmavis.LDAP_PERL),
             AUTH_CHPW, INFO, user="carol", password="carolpw", problem=ldap_problem(PERL_LDAP)),
     Backend("mavis_tacplus_ldap.pl", perl_module(test_ldapmavis.LDAP_PERL_OLD, '\t\tsetenv LDAP_SERVER_TYPE = "generic"\n'),
-            frozenset({"AUTH"}), INFO_CHAL, refuses=CHPW_REFUSED, user="carol", password="carolpw", name_check=True,
-            expired="heidi", unknown_result="NFD", problem=ldap_problem(PERL_LDAP)),
+            frozenset({"AUTH"}), INFO_CHAL, refuses=CHPW_REFUSED, user="carol", password="carolpw",
+            expired="heidi", unknown_result="NFD", bad_name_result="NFD", problem=ldap_problem(PERL_LDAP)),
     Backend("mavis_tacplus_ldap.py",
             ldap_module("external", lambda case: f'"{test_ldapmavis.PYTHON}" "python3" "{test_ldapmavis.LDAP_PYTHON}"',
                         entries=test_ldapmavis.LdapPythonServerName.ENTRY),
             AUTH_CHPW, INFO_CHAL, user="ivan", password="ivanpw",
             problem=ldap_problem((test_ldapmavis.python_ldap3, f"no ldap3 module for {test_ldapmavis.PYTHON}"))),
     Backend("mavis_ldap_authonly.pl", perl_module(test_ldapmavis.LDAP_PERL_AUTHONLY), frozenset({"AUTH"}), NONE,
-            user="carol", password="carolpw", name_check=True, problem=ldap_problem(PERL_LDAP)),
+            user="carol", password="carolpw", bad_name_lookup_result="NFD", problem=ldap_problem(PERL_LDAP)),
     Backend("mavis_tacplus_passwd.pl", passwd_module, AUTH_CHPW, INFO_CHAL,
-            denied="Permission denied.", unknown_result="NFD", problem=system_user_problem),
+            denied="Permission denied.", unknown_result="NFD", bad_name_result="NFD",
+            problem=system_user_problem),
     Backend("mavis_tacplus_opie.pl", opie_module, AUTH_CHPW, INFO_CHAL,
-            denied="Permission denied.", unknown_result="NFD", problem=system_user_problem),
+            denied="Permission denied.", unknown_result="NFD", bad_name_result="NFD",
+            problem=system_user_problem),
     Backend("mavis_tacplus_shadow.pl", shadow_module, AUTH_CHPW, NONE, user="carol", password="carolpw",
             problem=shadow_problem),
     Backend("pammavis-mt", PAM_MT[0], AUTH_CHPW, INFO, user="root", password="pampw",
             problem=PAM_MT[1], required=PAM_MT[2]),
     Backend("pammavis", PAM[0], AUTH_CHPW, INFO, user="root", password="pampw", problem=PAM[1], required=PAM[2]),
     Backend("radmavis-mt", radius_module(test_radmavis.RADMAVIS_MT, "external-mt"), frozenset({"AUTH", "MFA"}), NONE,
-            refuses=CHPW_REFUSED, user="bob", password="bobpw", problem=radius_problem(test_radmavis.RADMAVIS_MT)),
+            refuses=CHPW_REFUSED, user="bob", password="bobpw", unknown_nak=True, problem=radius_problem(test_radmavis.RADMAVIS_MT)),
     Backend("radmavis", radius_module(test_radmavis.RADMAVIS, "external"), frozenset({"AUTH", "MFA"}), NONE,
-            refuses=CHPW_REFUSED, user="bob", password="bobpw", problem=radius_problem(test_radmavis.RADMAVIS)),
+            refuses=CHPW_REFUSED, user="bob", password="bobpw", unknown_nak=True, problem=radius_problem(test_radmavis.RADMAVIS)),
 )
 
 # for each request type: the daemon lines, the lines for each user, and the client call that makes the daemon send it
@@ -370,7 +382,7 @@ class Matrix:
             return
         passed = "PASS_ADD" if name == "MFA authorization" else "PASS"
         # the back-end gives the request on and keeps its result: here none
-        users = [self.user, UNKNOWN] + ([] if self.row.name_check else [UNKNOWN_ODD])
+        users = [self.user, UNKNOWN, BAD_NAME]
         for user, r, entries in self.send(name, users + [self.row.expired] * bool(self.row.expired), pw):
             with self.subTest(user=user):
                 self.assertEqual(r.status_name, "FAIL", r)
@@ -380,7 +392,8 @@ class Matrix:
                 elif user == self.user:
                     self.assertEqual(results, [None], "the next module did not get the request as it came")
                 else:  # "user not found", or given on before the back-end looks for the user
-                    self.assertEqual(results, [self.row.unknown_result], "not the result for an unknown user")
+                    expected = self.row.bad_name_result if user == BAD_NAME else self.row.unknown_result
+                    self.assertEqual(results, [expected], "not the result for an unknown user")
         if tactype == "MFA":
             # the next module decides: its ACK passes the second factor
             Stub(self.last_daemon).set(result={tactype: "ACK"})
@@ -391,10 +404,11 @@ class Matrix:
             ((_, r, _),) = self.send(name, [self.user], pw, stub=False)
             self.assertEqual(r.status_name, "FAIL", r)
         # an earlier ACK stays; "user not found" and an expired account replace it
-        users = [self.user, UNKNOWN] + [self.row.expired] * bool(self.row.expired)
+        users = [self.user, UNKNOWN, BAD_NAME] + [self.row.expired] * bool(self.row.expired)
         for user, r, _ in self.send(name, users, pw, stub="before", answer="ACK_DOWN"):
             with self.subTest("an earlier ACK", user=user):
-                fails = user == self.row.expired or (user == UNKNOWN and self.row.unknown_result == "NFD")
+                fails = user == self.row.expired or (user == UNKNOWN and self.row.unknown_result == "NFD") or (
+                    user == BAD_NAME and self.row.bad_name_result == "NFD")
                 self.assertEqual(r.status_name, "FAIL" if fails else passed, r)
         # "action not-found = reject" on the back-end, after an earlier ACK: the next module gets the ACK and decides
         for answer, status in (("ACK", passed), ("NAK", "FAIL")):
@@ -421,12 +435,24 @@ class Matrix:
                 ((_, r, _),) = self.send(tactype, [self.user], WRONG, stub=False)
                 self.assertEqual(r.status_name, "PASS_ADD", r)
             return
-        users = [self.user] + ([] if self.row.name_check else [UNKNOWN_ODD])
         for script, earlier in (("", None), (ACK_BEFORE.format(tactype), "ACK")):
-            for user, r, entries in self.send(tactype, users, WRONG, script=script):
+            for user, r, entries in self.send(tactype, [self.user, BAD_NAME], WRONG, script=script):
                 with self.subTest(earlier=earlier, user=user):
                     self.assertEqual(r.status_name, "FAIL", r)
-                    self.assertEqual([e["in_result"] for e in entries], [earlier], "not the result of the earlier module")
+                    expected = self.row.bad_name_lookup_result or earlier if user == BAD_NAME else earlier
+                    self.assertEqual([e["in_result"] for e in entries], [expected], "not the result of the earlier module")
+
+    def test_bad_name(self):
+        """BAD_NAME: the next module decides; its ACK passes, its NAK fails."""
+        d = self.start(REQUESTS["AUTH"][0])
+        Stub(d).set(users={BAD_NAME: {"password": "stubpw"}})
+        for pw, status in (("stubpw", "PASS"), (WRONG, "FAIL")):
+            with self.subTest(password=pw):
+                before = Stub(d).count(type="AUTH")
+                with d.connect() as c:
+                    r = c.pap(BAD_NAME, pw)
+                asked = Stub(d).count(type="AUTH") - before
+                self.assertEqual((r.status_name, asked), ("FAIL", 0) if self.row.unknown_nak else (status, 1), r)
 
     def test_backend_answers(self):
         """The row works: the back-end accepts its password, or checks the password of the system user."""
