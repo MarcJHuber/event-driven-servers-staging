@@ -2244,6 +2244,23 @@ int tls_lowest_version(struct context *ctx, tac_realm *r)
     return ver;
 }
 
+// DTLS reads the datagrams that spawnd passes on from a memory BIO and writes to the socket
+static int set_dtls_bio(struct context *ctx)
+{
+    BIO *rbio = BIO_new(BIO_s_mem());
+    BIO *wbio = BIO_new_socket(ctx->sock, BIO_NOCLOSE);
+    if (!rbio || !wbio || BIO_write(rbio, ctx->inject_buf, (int) ctx->inject_len) != (int) ctx->inject_len) {
+	BIO_free(rbio);
+	BIO_free(wbio);
+	return 0;
+    }
+    // one call for both: SSL_set0_rbio() after SSL_set_fd() left LibreSSL a freed write BIO
+    SSL_set_bio(ctx->tls, rbio, wbio);
+    ctx->rbio = rbio;
+    mem_free(ctx->mem, &ctx->inject_buf);
+    return 1;
+}
+
 static void accept_control_check_tls_final(struct context *ctx)
 {
     if (ctx->host && (ctx->use_tls || ctx->use_dtls)) {
@@ -2297,7 +2314,16 @@ static void accept_control_check_tls_final(struct context *ctx)
 	    } else
 		ver = tls_lowest_version(ctx, ctx->realm);
 	    SSL_set_min_proto_version(ctx->tls, ver);
-	    SSL_set_fd(ctx->tls, ctx->sock);
+	    if (!ctx->udp)
+		SSL_set_fd(ctx->tls, ctx->sock);
+	    else if (!set_dtls_bio(ctx)) {
+		report(NULL, LOG_ERR, ~0, "%s: no DTLS BIO for the connection", __func__);
+		SSL_free(ctx->tls);	// no SSL_shutdown() in cleanup(): it would leave an error for the next connection
+		ctx->tls = NULL;
+		ERR_clear_error();
+		cleanup(ctx, ctx->sock);
+		return;
+	    }
 	    SSL_set_session_id_context(ctx->tls, (const unsigned char *) &ctx, sizeof(ctx));
 #ifndef OPENSSL_IS_BORINGSSL
 	    SSL_set_num_tickets(ctx->tls, 0);
@@ -2310,13 +2336,6 @@ static void accept_control_check_tls_final(struct context *ctx)
 		if (ctx->host->tls_server_cert_type_len)
 		    SSL_set1_server_cert_type(ctx->tls, ctx->host->tls_server_cert_type, ctx->host->tls_server_cert_type_len);
 #endif
-	    }
-
-	    if (ctx->udp) {
-		ctx->rbio = BIO_new(BIO_s_mem());
-		SSL_set0_rbio(ctx->tls, ctx->rbio);
-		BIO_write(ctx->rbio, ctx->inject_buf, ctx->inject_len);
-		mem_free(ctx->mem, &ctx->inject_buf);
 	    }
 	}
 	if (!ctx->tls) {	// "tls psk = yes" without a certificate, and no PSK in the handshake
