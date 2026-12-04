@@ -616,7 +616,7 @@ static int aaa_authc_radius(struct aaa *aaa, char *user, char *remoteaddr, char 
     else
 	opkt->identifier = aaa->conn->id++;
 
-    u_char *t = (u_char *) opkt + RADIUS_HDR_SIZE;
+    u_char *t = RADIUS_DATA(opkt);
     *t++ = (u_char) RADIUS_A_USER_NAME;
     *t++ = (u_char) user_len + 2;
     memcpy(t, user, user_len);
@@ -694,7 +694,7 @@ static int aaa_authc_radius(struct aaa *aaa, char *user, char *remoteaddr, char 
 
     if (RADIUS_HDR_SIZE + ipkt_len > RAD_PAK_MAX)
 	return -1;
-    if (conn_read(aaa->conn, (u_char *) ipkt + RADIUS_HDR_SIZE, ipkt_len - RADIUS_HDR_SIZE) != (ssize_t) (ipkt_len - RADIUS_HDR_SIZE))
+    if (conn_read(aaa->conn, RADIUS_DATA(ipkt), ipkt_len - RADIUS_HDR_SIZE) != (ssize_t) (ipkt_len - RADIUS_HDR_SIZE))
 	return -1;
 
     if (radius11) {
@@ -720,7 +720,7 @@ static int aaa_authc_radius(struct aaa *aaa, char *user, char *remoteaddr, char 
 	memcpy(ipkt->authenticator, opkt->authenticator, MD5_LEN);
 
 	u_char ima[16];
-	u_char *t = (u_char *) ipkt + RADIUS_HDR_SIZE;
+	u_char *t = RADIUS_DATA(ipkt);
 	int ma_found = 0;
 	while (t < (u_char *) ipkt + ipkt_len) {
 	    if (*t == RADIUS_A_MESSAGE_AUTHENTICATOR) {
@@ -784,7 +784,7 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
     else
 	opkt->identifier = aaa->conn->id++;
 
-    u_char *t = (u_char *) opkt + RADIUS_HDR_SIZE;
+    u_char *t = RADIUS_DATA(opkt);
     *t++ = (u_char) RADIUS_A_USER_NAME;
     *t++ = (u_char) user_len + 2;
     memcpy(t, user, user_len);
@@ -845,7 +845,7 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
 
     if (RADIUS_HDR_SIZE + ipkt_len > RAD_PAK_MAX)
 	return -1;
-    if (conn_read(aaa->conn, (u_char *) ipkt + RADIUS_HDR_SIZE, ipkt_len - RADIUS_HDR_SIZE) != (ssize_t) (ipkt_len - RADIUS_HDR_SIZE))
+    if (conn_read(aaa->conn, RADIUS_DATA(ipkt), ipkt_len - RADIUS_HDR_SIZE) != (ssize_t) (ipkt_len - RADIUS_HDR_SIZE))
 	return -1;
 
     if (radius11) {
@@ -870,7 +870,7 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
 
 	memcpy(ipkt->authenticator, opkt->authenticator, MD5_LEN);
 	u_char ima[16];
-	u_char *t = (u_char *) ipkt + RADIUS_HDR_SIZE;
+	u_char *t = RADIUS_DATA(ipkt);
 	int ma_found = 0;
 	while (t < (u_char *) ipkt + ipkt_len) {
 	    if (*t == RADIUS_A_MESSAGE_AUTHENTICATOR) {
