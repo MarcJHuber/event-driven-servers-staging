@@ -1721,6 +1721,12 @@ class TlsSetupError(TlsTestCase):
         self.assertEqual(code, 78, out)
         self.assertEqual(out.count(self.MISSING_KEY), 1, out)
 
+    def test_parse_only_prints_an_error_with_syslog_default_deny(self):
+        """report_flag_set() dropped the error before the "-P" output: no debug output and no syslog."""
+        code, out = parse_realm(self.ca, "\tsyslog default = deny\n" + tls_realm(**self.MISSING))
+        self.assertEqual(code, 78, out)
+        self.assertIn(self.MISSING_KEY, out)
+
     def test_parse_only_names_the_certificate_file_that_holds_the_key(self):
         """Without "tls key-file", the key comes from "tls cert-file"; the message named "tls key-file"."""
         code, out = parse_realm(self.ca, tls_realm(cert="/nonexistent/server.pem"))
