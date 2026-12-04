@@ -578,14 +578,22 @@ def ldap_message(sock):
     return head + length + body, int.from_bytes(body[2:2 + id_len], "big"), body[2 + id_len]
 
 
+def abandoned_id(data):
+    """The message ID that an AbandonRequest (bytes from ldap_message()) abandons."""
+    body = data[2 + (data[1] & 0x7f if data[1] & 0x80 else 0):]
+    n = 3 + body[1]     # the length of the abandoned message ID
+    return int.from_bytes(body[n + 1:n + 1 + body[n]], "big")
+
+
 class HoldingProxy:
     """A TCP proxy to slapd that holds the answer to a search with `hold` in its request.
 
     The proxy gives the complete held answer to the client before it sends on
-    the first search after an AbandonRequest, or after `delay` seconds from the
-    held search for a client that does not abandon. The late answer thus
-    arrives after the client stopped its wait, and before the answer to that
-    search. `released` has one entry per release: True after an AbandonRequest.
+    the first search after an AbandonRequest for the held search, or after
+    `delay` seconds from the held search for a client that does not abandon.
+    The late answer thus arrives after the client stopped its wait, and before
+    the answer to that search. `released` has one entry per release: True
+    after an AbandonRequest for the held search.
     """
 
     def __init__(self, port, hold, delay):
@@ -620,7 +628,7 @@ class HoldingProxy:
                     state["ids"].add(msgid)
                     state["since"] = time.monotonic()
                 elif op == 0x50:                            # AbandonRequest
-                    state["abandoned"] = True
+                    state["abandoned"] |= abandoned_id(data) in state["ids"]
                 elif (op == 0x63 and state["done"]
                       and (state["abandoned"] or time.monotonic() - state["since"] >= self.delay)):
                     client.sendall(b"".join(state["held"]))
