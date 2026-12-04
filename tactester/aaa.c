@@ -498,6 +498,7 @@ static int rad_add_attributes(struct aaa *aaa, rad_pak_hdr *opkt, u_char **tp)
 	    exit(-1);
 	}
 	*v_str++ = 0;
+	char *sep = *vid_str ? ":" : "";	// a message names the attribute without the value: it can be a secret
 
 	struct rad_dict *dict = rad_dict_lookup_by_name(vid_str);
 	if (!dict) {
@@ -507,7 +508,7 @@ static int rad_add_attributes(struct aaa *aaa, rad_pak_hdr *opkt, u_char **tp)
 
 	struct rad_dict_attr *attr = rad_dict_attr_lookup_by_name(dict, id_str);
 	if (!attr) {
-	    fprintf(stderr, "RADIUS attribute '%s' unknown\n", (char *) aaa->ov[i].iov_base);
+	    fprintf(stderr, "RADIUS attribute '%s%s%s' unknown\n", vid_str, sep, id_str);
 	    exit(-1);
 	}
 
@@ -522,7 +523,7 @@ static int rad_add_attributes(struct aaa *aaa, rad_pak_hdr *opkt, u_char **tp)
 	case S_ipv6addr:
 	    break;
 	default:
-	    fprintf(stderr, "RADIUS attribute '%s': type not supported\n", (char *) aaa->ov[i].iov_base);
+	    fprintf(stderr, "RADIUS attribute '%s%s%s': type not supported\n", vid_str, sep, id_str);
 	    exit(-1);
 	}
 

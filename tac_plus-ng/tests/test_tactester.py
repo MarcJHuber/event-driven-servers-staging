@@ -503,7 +503,7 @@ class RequestSize(unittest.TestCase):
             with self.subTest(mode=mode):
                 lines, sizes = self.send(mode, ["NAS-Port=1"] * 65, returncode=255)
                 self.assertEqual(sizes, [], lines)
-                self.assertIn("NAS-Port=1: more than 64 attributes", lines)
+                self.assertIn("more than 64 attributes", lines)
 
     def test_attribute_type_without_an_encoder(self):
         """An octets attribute: tactester wrote a Vendor-Specific attribute with no sub-attribute and sent it."""
@@ -511,7 +511,7 @@ class RequestSize(unittest.TestCase):
             with self.subTest(mode=mode):
                 lines, sizes = self.send(mode, ["Microsoft:MS-CHAP-Challenge=0123"], returncode=255)
                 self.assertEqual(sizes, [], lines)
-                self.assertIn("RADIUS attribute 'Microsoft:MS-CHAP-Challenge=0123': type not supported", lines)
+                self.assertIn("RADIUS attribute 'Microsoft:MS-CHAP-Challenge': type not supported", lines)
 
     def test_attribute_type_without_an_encoder_in_a_full_request(self):
         """The size check came first: with 11 bytes left, the request gave "nak", not the message."""
@@ -520,7 +520,18 @@ class RequestSize(unittest.TestCase):
                 attributes = self.fill(mode, 4096 + 18 - 11) + ["Microsoft:MS-CHAP-Challenge=0123"]
                 lines, sizes = self.send(mode, attributes, returncode=255)
                 self.assertEqual(sizes, [], lines)
-                self.assertIn("RADIUS attribute 'Microsoft:MS-CHAP-Challenge=0123': type not supported", lines)
+                self.assertIn("RADIUS attribute 'Microsoft:MS-CHAP-Challenge': type not supported", lines)
+
+    def test_error_message_without_the_value(self):
+        """A value can be a secret: the messages of a refused attribute printed the whole argument."""
+        for attributes, text in ((["No-Such-Attribute=SECRET"], "RADIUS attribute 'No-Such-Attribute' unknown"),
+                                 (["Microsoft:MS-CHAP-Challenge=SECRET"], "RADIUS attribute 'Microsoft:MS-CHAP-Challenge': type not supported"),
+                                 (["Reply-Message=SECRET"] * 65, "more than 64 attributes")):
+            with self.subTest(text=text):
+                lines, sizes = self.send("authc", attributes, returncode=255)
+                self.assertEqual(sizes, [], lines)
+                self.assertIn(text, lines)
+                self.assertFalse([l for l in lines if "SECRET" in l], lines)
 
     def test_attributes_past_the_buffer(self):
         """The attributes alone are longer than the 4096 bytes of the packet buffer."""

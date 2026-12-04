@@ -512,7 +512,7 @@ int main(int argc, char *argv[])
 
     while (*argv) {
 	if (aaa_set(aaa, (u_char *) * argv, strlen(*argv))) {
-	    fprintf(stderr, "%s: more than %d attributes\n", *argv, AAA_ATTR_MAX);
+	    fprintf(stderr, "more than %d attributes\n", AAA_ATTR_MAX);	// no attribute: its value can be a secret
 	    exit(-1);
 	}
 	argv++;
