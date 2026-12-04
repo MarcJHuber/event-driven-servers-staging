@@ -99,7 +99,7 @@ class LoopbackAliases(unittest.TestCase):
                 self.assertEqual(self.aliases(), [])
 
     def test_other_arguments_add_nothing(self):
-        for args in (["--lis"], ["--list", "x"]):
+        for args in (["--lis"], ["--list", "x"], [""]):
             with self.subTest(args=args):
                 code, out = self.run_script(args=args)
                 self.assertEqual(code, 2, out)
