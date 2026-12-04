@@ -412,6 +412,11 @@ class RequestSize(unittest.TestCase):
             lines = run_tactester(self, tmp, self.ADDRESS, sock.getsockname()[1], *args, client=client,
                                   returncode=returncode)
         t.join(10)
+        sock.setblocking(False)
+        try:    # a request that came after answer() stopped waiting
+            sizes.append(len(sock.recv(65536)))
+        except BlockingIOError:
+            pass
         return lines, sizes
 
     def fill(self, mode, size):
