@@ -934,6 +934,7 @@ class PeerCloses(TlsTestCase):
         c.send_raw(self.half(req.encode("radsec", message_authenticator=True)))
         self.idle_after(c.close)
 
+    @needs_loopback_net
     def test_peer_closes_radius_over_tcp(self):
         c = self.radius("radsecret", tcp=True, source="127.0.0.9")
         req = radius.Packet(radius.ACCESS_REQUEST, attributes=[(radius.USER_NAME, b"alice")])

@@ -387,6 +387,7 @@ class DroppedDatagram(DaemonTestCase):
         self.assertEqual(r.code_name, "Access-Accept", r)
 
     @unittest.skipUnless(LINUX, "sockets through /proc")
+    @needs_loopback_net
     def test_bad_datagrams_leave_no_socket_open(self):
         before = self.reply_sockets(self.daemon)
         for _ in range(10):
@@ -394,6 +395,7 @@ class DroppedDatagram(DaemonTestCase):
         self.assertReplySocketsClosed(before, self.daemon)
 
     @unittest.skipUnless(LINUX, "file descriptors through /proc")
+    @needs_loopback_net
     def test_datagrams_without_a_dictionary_leave_no_socket_open(self):
         d = self.start_daemon("", udp=True)
         with d.connect() as c:
@@ -410,15 +412,18 @@ class DroppedDatagram(DaemonTestCase):
         self.assertFdsBack(before, d)
 
     @unittest.skipUnless(LINUX, "file descriptors through /proc")
+    @needs_loopback_net
     def test_bad_datagram_keeps_the_least_recently_used_connection(self):
         c = self.assertLruConnectionKept(POLICY, radius.Packet(radius.ACCESS_REQUEST).encode(length=200))
         self.assertTrue(c.pap("alice", "alicepw").ok)
 
     @unittest.skipUnless(LINUX, "file descriptors through /proc")
+    @needs_loopback_net
     def test_datagram_without_a_dictionary_keeps_the_least_recently_used_connection(self):
         self.assertLruConnectionKept("", radius.Packet(radius.ACCESS_REQUEST).encode())
 
     @unittest.skipUnless(LINUX, "sockets through /proc")
+    @needs_loopback_net
     def test_bad_datagrams_do_not_use_up_the_user_limit(self):
         """spawnd counts each passed datagram as a user until the worker reports it done."""
         d = self.start_daemon(POLICY, udp=True, spawnd="\tspawn { users max = 4 }\n")

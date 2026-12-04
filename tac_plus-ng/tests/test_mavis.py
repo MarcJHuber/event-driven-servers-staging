@@ -1347,6 +1347,7 @@ class MavisAnswerFreed(DaemonTestCase):
         self.assertEqual([e["result"] for e in stub.requests(type="AUTH")], ["ACK", "NAK", "NOTFOUND"])
         self.assertEqual(self.leaked_answers(d, worker), [])
 
+    @needs_loopback_net
     def test_host_lookups_free_the_answer(self):
         d = self.start("""
 	device mavis6 {
@@ -1366,6 +1367,7 @@ class MavisAnswerFreed(DaemonTestCase):
         self.assertEqual([e["result"] for e in stub.requests(type="HOST")], ["ACK", "ACK", "ACK"])
         self.assertEqual(self.leaked_answers(d, worker), [])
 
+    @needs_loopback_net
     def test_dacl_downloads_free_the_answer(self):
         d = self.start("""
 	include = "%s"
