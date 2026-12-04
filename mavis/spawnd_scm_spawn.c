@@ -183,12 +183,17 @@ static void recv_childmsg(struct spawnd_context *ctx, int cur)
 	    set_proctitle(ACCEPT);
 	    break;
 	case SCM_BAD_CFG:
-	    logmsg("Child reported fatal configuration problem. Exiting.");
-	    exit(EX_CONFIG);
+	    if (!spawnd_data.config_read) {	// no worker read this configuration: the start fails
+		logmsg("Child reported fatal configuration problem. Exiting.");
+		exit(EX_CONFIG);
+	    }
+	    logmsg("Child reported fatal configuration problem.");	// as for its exit with EX_CONFIG
+	    break;
 	case SCM_DYING:
 	    spawnd_cleanup(ctx, 0);
 	    break;
-	case SCM_MAX:
+	case SCM_MAX:		// a worker sends it after it read the configuration
+	    spawnd_data.config_read = 1;
 	    max = (((struct scm_data *) &sd))->count;
 	    if (common_data.users_max > max) {
 		common_data.users_max = max;
