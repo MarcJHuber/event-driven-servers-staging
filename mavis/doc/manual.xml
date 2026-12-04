@@ -652,7 +652,9 @@ cache expire FTP = 0</screen>
         list of values in double quotes, e.g. <literal>"admins","a \"quoted\" name"</literal>. In the quotes, put a
         backslash before each double quote of the value. Any other backslash is part of the value, so a DN such as
         <literal>"cn=a\,b,dc=example"</literal> goes as it is. Such a list cannot carry a value that contains a line
-        break or a NUL, or that ends with a backslash.</para>
+        break or a NUL, or that ends with a backslash. For such a <literal>TACMEMBER</literal> value,
+        <literal>radmavis</literal> and <literal>radmavis-mt</literal> answer FAIL: without one of its groups, a user
+        could pass a rule that denies by group.</para>
         <para>tac_plus-ng and the <emphasis>groups</emphasis> module read the lists in the same way. Blanks around a
         value are allowed. A value can also be in single quotes, with a backslash before each single quote, or without
         quotes; a value without quotes does not start with a quote, cannot be empty and ends at the next comma.

@@ -14,10 +14,13 @@
 #endif
 #ifdef WITH_RADCLI
 #include <radcli/radcli.h>
+#include <radcli/version.h>
 #define RADLIB "radcli"
+#define RADLIB_VERSION RADLIB " " RADCLI_VERSION
 #else
 #include <freeradius-client.h>
 #define RADLIB "freeradius-client"
+#define RADLIB_VERSION RADLIB
 #endif
 #undef DEBUG
 #ifdef MAVISDEBUG
@@ -52,7 +55,7 @@ static void usage(void)
 	    "The RADIUS settings section in etc/radiusclient.conf.in might be a good\n"	//
 	    "starting point.\n"	//
 	    "\n"		//
-	    "Version: " VERSION "/" RADLIB "\n"	//
+	    "Version: " VERSION "/" RADLIB_VERSION "\n"	//
 	    "\n"		//
 	    "Sample usage:\n"
 #ifdef WITH_RADCLI
@@ -135,10 +138,8 @@ int main(int argc, char **argv)
 	    }
     }
 #endif
-#if defined(WITH_RADCLI) && (RADCLI_VERSION_NUMBER > 0x010209)
-    rc_apply_config(rh);
-#endif
 
+    int rc_options = 0;
     a = argv;
     a++;
     while (*a) {
@@ -148,8 +149,10 @@ int main(int argc, char **argv)
 	    if (!strcmp(*a, "group_attribute")) {
 		group_attribute_name = strdup(eq + 1);
 		group_attribute = atoi(group_attribute_name);
-	    } else		// assume this is a freeradius-client option:
+	    } else {		// assume this is a freeradius-client option:
 		set_rc(rh, *a, eq + 1);
+		rc_options = 1;
+	    }
 	    *eq = '=';
 	} else if (!strcmp(*a, "-h")) {
 	    usage();
@@ -161,6 +164,16 @@ int main(int argc, char **argv)
 	}
 	a++;
     }
+
+#if defined(WITH_RADCLI) && RADCLI_VERSION_NUMBER >= 0x01020a
+    // rc_read_config() applied the file already, so apply again for the command line options
+    if (rc_options && rc_apply_config(rh)) {
+	fprintf(stderr, "Applying the command line options failed.\n");
+	exit(-1);
+    }
+#else
+    (void) rc_options;	// freeradius-client and radcli before 1.2.10 have no rc_apply_config()
+#endif
 
     if (rc_read_dictionary(rh, rc_conf_str(rh, "dictionary"))) {
 	fprintf(stderr, "reading %s failed\n", rc_conf_str(rh, "dictionary"));
@@ -199,21 +212,22 @@ int main(int argc, char **argv)
 		if (*buf)
 		    printf("%d %s\n", AV_A_COMMENT, buf);
 		if (received && !mfa && (group_attribute_name || group_attribute > -1)) {
-		    // check for group attributes: each value quoted, with its quotes escaped, is one group
-		    av_ctx *groups = av_new(NULL, NULL);
+		    // check for group attributes
+		    av_ctx *ac = av_new(NULL, NULL);
 		    int refused = 0;
-		    for (VALUE_PAIR *r = received; r && !refused; r = r->next)
+		    for (VALUE_PAIR *r = received; r; r = r->next)
 			if ((!strcmp(r->name, group_attribute_name) || ((int) group_attribute == (int) r->attribute))
-			    && strncmp("CACS:", r->strvalue, 4))
-			    refused = av_add_quoted(groups, AV_A_TACMEMBER, r->strvalue, strlen(r->strvalue));
-		    if (refused) {
-			// a CR, LF or final backslash in a group value: the list can't carry it, the login
-			// fails, and tac_plus-ng logs the malformed TACMEMBER (a CR is a LF in the protocol)
-			printf("%d \r\n", AV_A_TACMEMBER);
+			    && strncmp("CACS:", r->strvalue, 5)
+			    && av_add_quoted(ac, AV_A_TACMEMBER, r->strvalue, r->type == PW_TYPE_STRING ? r->lvalue : strlen(r->strvalue))) {
+			    fprintf(stderr, "user %s: a TACMEMBER value cannot be quoted, the answer fails\n", user);
+			    refused = 1;
+			}
+		    // without one of its groups, a user could pass a rule that denies by group
+		    if (refused)
 			result = REJECT_RC;
-		    } else if (av_get(groups, AV_A_TACMEMBER))
-			printf("%d %s\n", AV_A_TACMEMBER, av_get(groups, AV_A_TACMEMBER));
-		    av_free(groups);
+		    else if (av_get(ac, AV_A_TACMEMBER))
+			printf("%d %s\n", AV_A_TACMEMBER, av_get(ac, AV_A_TACMEMBER));
+		    av_free(ac);
 		}
 
 	    } else

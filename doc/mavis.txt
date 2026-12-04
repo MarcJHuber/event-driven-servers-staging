@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 7ae8879e262b68981ea51ba8177932b93ed71f6c $
+   $Id: b4b9a6f7bdcd0d39a18271ea70b8eebe9b9f62db $
      __________________________________________________________
 
    Table of Contents
@@ -491,7 +491,9 @@ cache expire FTP = 0
    value. Any other backslash is part of the value, so a DN such
    as "cn=a\,b,dc=example" goes as it is. Such a list cannot carry
    a value that contains a line break or a NUL, or that ends with
-   a backslash.
+   a backslash. For such a TACMEMBER value, radmavis and
+   radmavis-mt answer FAIL: without one of its groups, a user
+   could pass a rule that denies by group.
 
    tac_plus-ng and the groups module read the lists in the same
    way. Blanks around a value are allowed. A value can also be in
