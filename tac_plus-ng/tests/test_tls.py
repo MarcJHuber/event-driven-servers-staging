@@ -2052,6 +2052,79 @@ class PskKeyExchange(TlsTestCase):
         self.assertTrue(self.connect(daemon=d, sock=sock, timeout=10.0).pap("alice", "alicepw").ok)
 
 
+class ChildRealmTlsSettings(TlsTestCase):
+    """A child realm with TLS contexts of its own takes the TLS settings of its parent into these contexts.
+
+    complete_realm() built the contexts of the child before the child took
+    the settings of its parent, so the contexts had the defaults.
+    """
+
+    BODY = None
+    CLIENTS = {"certnas": "/CN=certnas.tactest"}
+    PSK_LISTEN = {"psk": "tls = yes tls psk = yes realm = child"}
+    # the devices of the child hide the address devices of the parent
+    CHILD_PSK = PSK.replace("\ttls cipher-suites = TLS_AES_128_GCM_SHA256\n", "") + "\tdevice lo { address = 127.0.0.0/8 }\n"
+
+    def start(self, parent, child, listen):
+        return self.start_daemon(parent + "\trealm child {\n" + child + "\t}\n" + POLICY, listen=listen)
+
+    def psk_login(self, d, *options):
+        sock = tls.SClientSocket((d.address, d.ports["psk"]), ["-tls1_3", "-psk_identity", "psknas", "-psk", PSK_KEY]
+                                 + list(options), timeout=10.0)
+        return self.connect(daemon=d, sock=sock, timeout=10.0).pap("alice", "alicepw").ok
+
+    def assertPskRefused(self, d, *options):
+        with self.assertRaises((tacacs.Closed, ConnectionError)):
+            self.psk_login(d, *options)
+
+    def test_psk_dhe_supported_groups(self):
+        d = self.start("\ttls psk dhe-supported-groups = P-384\n", self.CHILD_PSK, self.PSK_LISTEN)
+        self.assertTrue(self.psk_login(d, "-groups", "P-384"))
+        self.assertPskRefused(d, "-groups", "X25519")
+
+    def test_psk_key_exchange(self):
+        d = self.start("\ttls psk key-exchange = auto\n", self.CHILD_PSK, self.PSK_LISTEN)
+        with socket.create_connection((d.address, d.ports["psk"]), timeout=10.0) as s:
+            s.sendall(psk_ke_client_hello(b"psknas", bytes.fromhex(PSK_KEY)))
+            found = server_hello_extensions(s)
+        self.assertIsNotNone(found, "no ServerHello: the child refused psk_ke")
+        self.assertIn(41, found, "the server did not take the PSK")
+
+    def test_psk_hint(self):
+        """The TLS 1.2 ServerKeyExchange carries the hint; s_client -debug prints it."""
+        d = self.start("\ttls psk hint = parenthint\n", self.CHILD_PSK,
+                       {"psk": "tls = yes tls psk = yes aaa.protocol = radius.tls realm = child"})
+        p = subprocess.run(["openssl", "s_client", "-connect", "%s:%d" % (d.address, d.ports["psk"]), "-tls1_2",
+                            "-psk_identity", "psknas", "-psk", PSK_KEY, "-debug"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+        out = p.stdout.decode("utf-8", "replace")
+        self.assertIn("Received PSK identity hint 'parenthint'", out, out[-2000:])
+
+    def test_verify_depth(self):
+        """Depth 0 allows no intermediate CA between the client certificate and the trusted root."""
+        sub = self.ca.issue("depth-sub", "/O=tactest/CN=tactest depth sub", ca=True)
+        crt, key = self.ca.issue("depth-leaf", "/CN=certnas.tactest", issuer=sub)
+        chain = self.ca.path("depth-leaf-chain.crt")
+        with open(chain, "w") as f:
+            f.write(open(crt).read() + open(sub[0]).read())
+        child = TLS_REALM % self.paths
+        for depth, ok in (("", True), ("\ttls verify-depth = 0\n", False)):
+            with self.subTest(depth=depth):
+                d = self.start(depth, child, {"tls": "tls = yes realm = child"})
+                connect = lambda: self.connect(daemon=d, listener="tls", tls=self.ca.context((chain, key)),
+                                               server_hostname="localhost", timeout=10.0)
+                if ok:
+                    self.assertTrue(connect().pap("alice", "alicepw").ok)
+                else:
+                    self.assertRefused(connect)
+
+    def test_sni_required(self):
+        """The child context had no SNI callback, so the worker refused the connection that had the SNI of the child."""
+        child = TLS_REALM % self.paths + "\t\ttls sni = localhost\n"
+        d = self.start("\ttls sni required = yes\n", child, {"tls": "tls = yes realm = child"})
+        self.assertTrue(self.connect_tls(daemon=d).pap("alice", "alicepw").ok)
+
+
 class RecordSizeLimitCase(TlsTestCase):
     """record_size_limit (RFC 8449) through the custom extension of enable_server_record_size_limit().
 

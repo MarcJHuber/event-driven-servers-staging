@@ -363,35 +363,6 @@ void complete_realm(tac_realm *r)
 	return;
 
     r->complete = 1;
-#ifdef WITH_SSL
-    int has_key = r->tls_cert || r->tls_key;
-    if (!has_key && r->tls_cert_chain) {	// without a key the realm takes the SSL_CTX of its parent
-	report(NULL, LOG_ERR, ~0, "realm %s: \"tls cert-chain\" needs \"tls cert-file\" in the same realm", r->name.txt);
-	tac_exit(EX_CONFIG);
-    }
-    if (has_key) {
-	if (!r->tls)
-	    r->tls = ssl_init(r, 0, 0);
-	if (!r->dtls)
-	    r->dtls = ssl_init(r, 1, 0);
-    }
-    if (r->tls_pass)	// after the TLS and the DTLS context, which both use it
-	OPENSSL_cleanse(r->tls_pass, strlen(r->tls_pass));
-#ifndef OPENSSL_NO_PSK
-    if (r->use_tls_psk) {
-	if (!r->tls_psk)
-	    r->tls_psk = ssl_init(r, 0, 1);
-	if (!r->dtls_psk)
-	    r->dtls_psk = ssl_init(r, 1, 1);
-#ifndef OPENSSL_IS_BORINGSSL
-	SSL_CTX_set_psk_find_session_callback(r->tls_psk, psk_find_session_cb);	// tls1.3
-	SSL_CTX_set_psk_find_session_callback(r->dtls_psk, psk_find_session_cb);	// dtls1.3, eventually
-#endif
-	SSL_CTX_set_psk_server_callback(r->tls_psk, psk_server_cb);	// tls1.2 or BoringSSL
-	SSL_CTX_set_psk_server_callback(r->dtls_psk, psk_server_cb);	// dtls1.2 or BoringSSL
-    }
-#endif
-#endif
     if (rp) {
 #define RS(A,B) if(r->A == B) r->A = rp->A
 	RS(chalresp, TRISTATE_DUNNO);
@@ -425,8 +396,6 @@ void complete_realm(tac_realm *r)
 	if (!(r->default_host->bug_compatibility & CLIENT_BUG_NO_INHERIT))
 	    r->default_host->bug_compatibility |= rp->default_host->bug_compatibility;
 #ifdef WITH_SSL
-	RS(tls, NULL);
-	RS(dtls, NULL);
 	RS(tls_sni_required, TRISTATE_DUNNO);
 	RS(tls_autodetect, TRISTATE_DUNNO);
 	RS(alpn_vec, NULL);
@@ -499,6 +468,42 @@ void complete_realm(tac_realm *r)
 		if (!r->default_host->user_messages[um])
 		    r->default_host->user_messages[um] = rp->default_host->user_messages[um];
     }
+#ifdef WITH_SSL
+    // ssl_init() reads the settings that the realm took from its parent above
+    int has_key = r->tls_cert || r->tls_key;
+    if (!has_key && r->tls_cert_chain) {	// without a key the realm takes the SSL_CTX of its parent
+	report(NULL, LOG_ERR, ~0, "realm %s: \"tls cert-chain\" needs \"tls cert-file\" in the same realm", r->name.txt);
+	tac_exit(EX_CONFIG);
+    }
+    if (has_key) {
+	if (!r->tls)
+	    r->tls = ssl_init(r, 0, 0);
+	if (!r->dtls)
+	    r->dtls = ssl_init(r, 1, 0);
+    }
+    if (r->tls_pass)	// after the TLS and the DTLS context, which both use it
+	OPENSSL_cleanse(r->tls_pass, strlen(r->tls_pass));
+#ifndef OPENSSL_NO_PSK
+    if (r->use_tls_psk) {
+	if (!r->tls_psk)
+	    r->tls_psk = ssl_init(r, 0, 1);
+	if (!r->dtls_psk)
+	    r->dtls_psk = ssl_init(r, 1, 1);
+#ifndef OPENSSL_IS_BORINGSSL
+	SSL_CTX_set_psk_find_session_callback(r->tls_psk, psk_find_session_cb);	// tls1.3
+	SSL_CTX_set_psk_find_session_callback(r->dtls_psk, psk_find_session_cb);	// dtls1.3, eventually
+#endif
+	SSL_CTX_set_psk_server_callback(r->tls_psk, psk_server_cb);	// tls1.2 or BoringSSL
+	SSL_CTX_set_psk_server_callback(r->dtls_psk, psk_server_cb);	// dtls1.2 or BoringSSL
+    }
+#endif
+    if (rp) {			// a realm without contexts of its own takes the contexts of its parent
+	if (!r->tls)
+	    r->tls = rp->tls;
+	if (!r->dtls)
+	    r->dtls = rp->dtls;
+    }
+#endif
     if (r->realms) {
 	for (rb_node_t * rbn = RB_first(r->realms); rbn; rbn = RB_next(rbn))
 	    complete_realm(RB_payload(rbn, tac_realm *));
