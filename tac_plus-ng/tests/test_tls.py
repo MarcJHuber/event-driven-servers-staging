@@ -1723,6 +1723,18 @@ class TlsSetupError(TlsTestCase):
         self.assertIn('realm default: tls cert-file "%s"' % crt, out)
         self.assertIn("no start line", out)
 
+    def test_parse_only_does_not_print_a_uri_in_a_cipher_list(self):
+        """A "pkcs11:" key URI in the wrong directive: the message printed it with its "pin-value"."""
+        uri = "PKCS11:token=a;object=b;pin-value=SECRETPIN"
+        for directive, value in (("ciphers", uri), ("cipher-suites", uri), ("ciphers", "NOSUCH:" + uri),
+                                 ("cipher-suites", "TLS_NOSUCH:" + uri)):
+            with self.subTest(directive=directive, value=value):
+                body = tls_realm(cert=self.ca.server[0], key=self.ca.server[1]) + '\ttls %s = "%s"\n' % (directive, value)
+                code, out = parse_realm(self.ca, body)
+                self.assertEqual(code, 78, out)
+                self.assertIn("tls %s" % directive, out)
+                self.assertNotIn("SECRETPIN", out)
+
     def test_parse_only_refuses_a_psk_hint_that_openssl_refuses(self):
         """ssl_init() did not check SSL_CTX_use_psk_identity_hint(): OpenSSL refuses a hint of more than 256 bytes."""
         for length, code in ((256, 0), (257, 78)):

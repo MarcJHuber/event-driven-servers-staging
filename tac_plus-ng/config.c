@@ -6803,10 +6803,13 @@ static int is_pkcs11_uri(const char *v)
     return v && !strncasecmp(v, PKCS11_PREFIX, PKCS11_PREFIX_LEN);	// a URI scheme is case-insensitive (RFC 3986 3.1)
 }
 
-// The text of a TLS location for a message: a "pkcs11:" URI can hold a "pin-value" (RFC 7512), on every build.
+// The text of a TLS value for a message: a "pkcs11:" URI can hold a "pin-value" (RFC 7512), on every build.
 static const char *tls_location(const char *v)
 {
-    return is_pkcs11_uri(v) ? PKCS11_PREFIX "..." : v;
+    for (const char *p = v; p && *p; p++)
+	if (is_pkcs11_uri(p))	// also inside a list, e.g. of "tls ciphers"
+	    return PKCS11_PREFIX "...";
+    return v;
 }
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
@@ -6940,7 +6943,7 @@ static void ssl_apply_options(SSL_CTX *ctx, struct realm *r, int use_tls_psk)
     if (r->tls_cipher_suites) {
 #ifdef TLS1_3_VERSION
 	if (!SSL_CTX_set_ciphersuites(ctx, r->tls_cipher_suites))
-	    tls_fatal(r, "tls cipher-suites \"%s\": SSL_CTX_set_ciphersuites: %s", r->tls_cipher_suites, tls_error());
+	    tls_fatal(r, "tls cipher-suites \"%s\": SSL_CTX_set_ciphersuites: %s", tls_location(r->tls_cipher_suites), tls_error());
 #else
 	tls_fatal(r, "tls cipher-suites: TLS 1.3 cipher suites are not supported by this OpenSSL build");
 #endif
@@ -6949,7 +6952,8 @@ static void ssl_apply_options(SSL_CTX *ctx, struct realm *r, int use_tls_psk)
     if (use_tls_psk && r->tls_psk_dhe_groups && r->tls_psk_key_exchange != S_no_dhe) {
 #ifdef SSL_CTRL_SET_GROUPS_LIST
 	if (!SSL_CTX_ctrl(ctx, SSL_CTRL_SET_GROUPS_LIST, 0, r->tls_psk_dhe_groups))
-	    tls_fatal(r, "tls psk dhe-supported-groups \"%s\": SSL_CTX_set1_groups_list: %s", r->tls_psk_dhe_groups, tls_error());
+	    tls_fatal(r, "tls psk dhe-supported-groups \"%s\": SSL_CTX_set1_groups_list: %s", tls_location(r->tls_psk_dhe_groups),
+		      tls_error());
 #else
 	tls_fatal(r, "tls psk dhe-supported-groups: TLS supported groups are not configurable with this OpenSSL build");
 #endif
@@ -7106,7 +7110,7 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
     }
     SSL_CTX_set_security_level(ctx, 2); // disables SHA-1; before the cipher list, which can set "@SECLEVEL"
     if (r->tls_ciphers && !SSL_CTX_set_cipher_list(ctx, r->tls_ciphers))
-	tls_fatal(r, "tls ciphers \"%s\": SSL_CTX_set_cipher_list: %s", r->tls_ciphers, tls_error());
+	tls_fatal(r, "tls ciphers \"%s\": SSL_CTX_set_cipher_list: %s", tls_location(r->tls_ciphers), tls_error());
     ssl_apply_options(ctx, r, use_tls_psk);
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
