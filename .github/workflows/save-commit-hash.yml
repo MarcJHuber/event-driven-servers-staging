@@ -8,6 +8,11 @@ on:
 permissions:
   contents: write
 
+# Run one at a time, so that two runs do not push at the same time.
+concurrency:
+  group: save-commit-hash-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   update-hash:
     runs-on: ubuntu-latest
@@ -15,6 +20,68 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Find doc source changes
+        id: docs
+        run: |
+          # LAST_COMMIT names the last commit whose manuals a bot commit pushed.
+          base=$(cat LAST_COMMIT 2>/dev/null || true)
+          # Build all manuals when that commit is not known.
+          if ! [[ "$base" =~ ^[0-9a-f]{40}$ ]] || ! git fetch --no-tags --depth=1 origin "$base"; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "$base" "$GITHUB_SHA" -- '*/doc/*' '*.gitattributes' GNUmakefile Makefile.doc scripts/bubble-generator.tcl scripts/can2svg.tcl)
+          echo "$changed"
+          if [ -n "$changed" ]; then build=true; else build=false; fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+      - name: Build the manuals
+        if: steps.docs.outputs.build == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends docbook-utils tidy lynx dblatex texlive-font-utils ghostscript tk xvfb xauth pandoc libpcre2-dev
+          set -o pipefail
+          # Use the commit time in the PDFs, so that the same source gives the same PDF.
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct "$GITHUB_SHA") FORCE_SOURCE_DATE=1
+          progs=$(ls */doc/manual.xml | cut -d/ -f1)
+          # A manual can have no railroad diagrams.
+          shopt -s nullglob
+          outputs=(doc/moduleflowchart.svg)
+          expected=()
+          for p in $progs; do
+            outputs+=(doc/$p.html doc/$p.txt doc/$p.pdf)
+            for t in $p/doc/railroad/*.tcl; do
+              t=${t##*/}
+              expected+=(doc/railroad/$p/${t%.tcl}.svg)
+            done
+          done
+          expected+=("${outputs[@]}")
+          # Remove the old outputs, so that a failed tool cannot keep them.
+          rm -f "${expected[@]}"
+          ./configure --minimum $progs
+          make build_doc 2>&1 | tee build/doc.log
+          # Makefile.doc ignores jw and dblatex errors, so look for them in the log.
+          # Skip the progress lines, because they contain diagram names.
+          if grep -vE '^(processing |epstopdf --outfile=)' build/doc.log | grep -E 'not found|Unexpected error|Error'; then
+            echo "::error::a doc tool failed, see the lines above"
+            exit 1
+          fi
+          for f in "${expected[@]}"; do
+            [ -s "$f" ] || { echo "::error::$f was not built"; exit 1; }
+          done
+          # A PDF shows its build date. Build it again with the date of the old PDF: equal bytes mean equal content, so keep the old PDF.
+          for p in $progs; do
+            git show "HEAD:doc/$p.pdf" > build/old.pdf 2>/dev/null || continue
+            old=$(grep -a -o '/CreationDate (D:[0-9]\{14\}Z)' build/old.pdf | tr -dc '0-9' | cut -c 1-14) || continue
+            cp "doc/$p.pdf" build/new.pdf
+            rm -f "build/doc/$p.pdf" "doc/$p.pdf"
+            SOURCE_DATE_EPOCH=$(date -u -d "${old:0:8} ${old:8:2}:${old:10:2}:${old:12:2}" +%s) \
+              make -r -C "$p/doc" -f "$PWD/Makefile.doc" PROG="$p" BASE="$PWD" "$PWD/doc/$p.pdf" > /dev/null 2>&1
+            [ -s "doc/$p.pdf" ] || { echo "::error::the PDF of $p with the old date was not built"; exit 1; }
+            cmp -s build/old.pdf "doc/$p.pdf" || cp build/new.pdf "doc/$p.pdf"
+          done
+          git add "${outputs[@]}"
 
       - name: Write commit hash to file
         run: |
@@ -25,6 +92,14 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@://github.com"
           git add LAST_COMMIT
-          git commit -m "chore: update commit hash [skip ci]" || exit 0
+          git add -u doc
+          # Add a new railroad diagram only when a manual shows it.
+          for f in $(git ls-files --others --exclude-standard doc/railroad); do
+            if grep -qF "${f#doc/}" doc/*.html; then git add "$f"; fi
+          done
+          if git diff --cached --quiet -- doc; then
+            git commit -m "chore: update commit hash [skip ci]" || exit 0
+          else
+            git commit -m "chore: update commit hash and manuals [skip ci]"
+          fi
           git push
-
