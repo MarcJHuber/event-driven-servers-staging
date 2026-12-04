@@ -148,6 +148,24 @@
       A file that does not load is a configuration error: <literal>-P</literal>
       prints the realm, the directive, the file and the OpenSSL reason on
       standard error and exits with code 78 (<literal>EX_CONFIG</literal>).</para>
+      <para>The running daemon does not stop for such an error. Each worker
+      process reads the configuration when it starts. If a TLS file of a
+      realm does not load, the worker logs the error with the realm, the
+      directive and the file, and turns off certificate TLS and DTLS for
+      that realm. It refuses a certificate TLS or DTLS connection that it
+      assigns to that realm, and logs the refusal. It does not use the
+      certificate of a parent realm instead. A child realm without a
+      certificate of its own uses the certificate of its parent, so it has
+      no certificate TLS either. If the worker assigns a connection to that
+      realm before the TLS handshake, it refuses the connection before the
+      handshake, so the SNI (<literal>tls sni</literal>) cannot move it to
+      a child realm with a certificate of its own. TLS-PSK
+      (<literal>tls psk = yes</literal>) has
+      contexts of its own: it keeps working if its own setup succeeds. An
+      error in the TLS-PSK setup turns off TLS-PSK for the realm only.
+      Plain TACACS+ and RADIUS keep working.
+      Use <literal>-P</literal> before a start or a reload to find such an
+      error.</para>
       <para>The <literal>-d</literal> switch enables debugging. You most
       likely don't want to use this. Read the source if you need to.</para>
       <para>The <literal>-i</literal> option is only honoured if the build-in
@@ -2075,7 +2093,7 @@ mavis user filter = __internal__username_acl__ </screen>
             </para>
             <para>Specifies the public part of a TLS server certificate chain in PEM format.</para>
             <para>If you're using a PKCS#11 provider this is where you place the cert chain url (needs to start with <literal>pkcs11:</literal></para>
-            <para>Set it in the same realm as <literal>tls cert-file</literal>. A realm without a certificate uses the TLS context of its parent, so the daemon does not start when such a realm has a <literal>tls cert-chain</literal> of its own.</para>
+            <para>Set it in the same realm as <literal>tls cert-file</literal>. A realm without a certificate uses the TLS context of its parent. A <literal>tls cert-chain</literal> in a realm without a certificate is a configuration error: <literal>-P</literal> reports it, and the running daemon has no certificate TLS for that realm.</para>
           </listitem>
           <listitem>
             <para>
