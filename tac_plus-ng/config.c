@@ -7115,8 +7115,8 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
     }
 #ifndef OPENSSL_NO_PSK
     if (use_tls_psk) {
-	if (r->tls_psk_hint)
-	    SSL_CTX_use_psk_identity_hint(ctx, r->tls_psk_hint);
+	if (r->tls_psk_hint && !SSL_CTX_use_psk_identity_hint(ctx, r->tls_psk_hint))
+	    tls_fatal(r, "tls psk hint: SSL_CTX_use_psk_identity_hint: %s", tls_error());
     } else
 #endif
     {

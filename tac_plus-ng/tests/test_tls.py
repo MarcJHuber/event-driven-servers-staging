@@ -1723,6 +1723,16 @@ class TlsSetupError(TlsTestCase):
         self.assertIn('realm default: tls cert-file "%s"' % crt, out)
         self.assertIn("no start line", out)
 
+    def test_parse_only_refuses_a_psk_hint_that_openssl_refuses(self):
+        """ssl_init() did not check SSL_CTX_use_psk_identity_hint(): OpenSSL refuses a hint of more than 256 bytes."""
+        for length, code in ((256, 0), (257, 78)):
+            with self.subTest(length=length):
+                rc, out = parse_realm(self.ca, PSK + '\ttls psk hint = "%s"\n' % ("h" * length))
+                self.assertEqual(rc, code, out[-500:])
+                if code:
+                    self.assertIn("tls psk hint: SSL_CTX_use_psk_identity_hint: ", out)
+                    self.assertIn("data length too long", out)
+
 
 class CipherSecurityLevel(TlsTestCase):
     """"@SECLEVEL" in tls ciphers; the server key is EC P-256, 128 bits."""
