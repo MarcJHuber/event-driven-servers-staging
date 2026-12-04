@@ -188,9 +188,11 @@
         </listitem>
         <listitem>
           <para>If <literal>SIGHUP</literal> is sent to a child process it
-          will stop accepting new connections from its master process. It will
-          continue to serve the existing connections and terminate when
-          idle.</para>
+          will stop accepting new connections from its master process. It
+          tells the master process that it retires, so that the master process
+          does not count its users and passes new connections to other child
+          processes. It will continue to serve the existing connections and
+          terminate when idle.</para>
         </listitem>
       </itemizedlist>
       <para>A RADIUS/UDP client without DTLS has no connection. A child process that gets no new connections from the master (after a <literal>SIGHUP</literal>, or at the <literal>retire timeout</literal>) stops reading the requests of these clients at once. A client with an unexpired EAP session is an exception: the old child process reads the EAP messages that continue its conversations until the EAP hold ends, and it drops all other requests of that client (see the EAP section). The old child process sends the replies to the requests that it already works on, and then stops serving the client. A request that the old child process did not read gets no reply, and the client sends it again. When the old child process stops serving the client, the next request goes to a new child process, with the current configuration.</para>

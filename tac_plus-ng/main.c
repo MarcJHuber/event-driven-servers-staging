@@ -616,8 +616,10 @@ static void catchhup(int i __attribute__((unused)))
     signal(SIGHUP, SIG_IGN);
     signal(SIGTERM, SIG_IGN);
 
-    if (ctx_spawnd)
-	cleanup_spawnd(ctx_spawnd, ctx_spawnd->sock);
+    if (ctx_spawnd) {
+	scm_send_dying(ctx_spawnd->sock);	// spawnd drops this worker and its users
+	retire_spawnd();
+    }
     die_when_idle = -1;
     report(NULL, LOG_INFO, ~0, "SIGHUP: No longer accepting new connections.");
 }

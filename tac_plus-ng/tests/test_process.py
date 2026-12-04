@@ -1678,6 +1678,20 @@ class DoneMessagesWaitForSpawnd:
         conn.close()
         self.assertFalse(self.wait_exit(worker, 5.0), "a waiting SCM_DYING kept the idle worker alive")
 
+    def test_sighup_tells_spawnd(self):
+        # at SIGHUP the worker sends SCM_DYING, also when it has to wait, so that spawnd drops it and its users
+        d, worker, conn = self.fill_socket_to_spawnd(self.CONFIG)
+        d.baseline.forget(worker)
+        os.kill(worker, signal.SIGHUP)
+        deadline = time.monotonic() + 10
+        while not self.retired(worker):
+            self.assertLess(time.monotonic(), deadline, "the worker did not see SIGHUP")
+            select.select([], [], [], 0.05)
+        os.kill(d.pid, signal.SIGCONT)
+        self.assertEqual(self.wait_count(d, d.pid, 0, 5.0), 0, "spawnd still counts the users of the worker after SIGHUP")
+        conn.close()
+        self.assertFalse(self.wait_exit(worker, 5.0), "the worker did not exit when idle after SIGHUP")
+
 
 @unittest.skipUnless(LINUX, "processes are found through /proc")
 class DoneMessages(DoneMessagesWaitForSpawnd, DaemonTestCase):
