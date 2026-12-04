@@ -8,7 +8,7 @@ back-end runs in tac_plus-ng with the stub back-end as the next module,
 and the journal of the stub shows the result that the back-end gave on:
 
   checks      wrong credentials fail; the next module does not get the
-              request (gives_on_nak: only with the NAK of the back-end)
+              request (gives_on: only with the result of the row)
   refuses     the right credentials fail with the message of the row,
               and the next module is not asked
   other       the back-end gives the request on and keeps the result
@@ -62,7 +62,7 @@ import test_ldapmavis
 import test_pammavis
 import test_radmavis
 import test_shadowmavis
-from tactest import LOOPBACK_NET, DaemonTestCase, Stub, features, prefix
+from tactest import LOOPBACK_NET, SOURCE, DaemonTestCase, Stub, features, prefix
 
 WRONG = "wrongpw"
 NEW = "Newpw123"
@@ -95,10 +95,11 @@ class Backend:
 
     user, password: a user of the back-end and its password; user None: the user that runs the tests, whose
     password the tests do not know (password None), and denied: the message of the back-end for a wrong
-    password. gives_on_nak: the checked types for which the back-end gives a failed check to the next module, with
-    NAK and MAVIS_DOWN (older behavior). unknown_nak: the back-end answers NAK (final) to an AUTH request for a user
-    that it does not know, so the next module is not asked. bad_name_result: as unknown_result, for BAD_NAME;
-    bad_name_lookup_result: the same for the lookups that the back-end does not answer.
+    password. gives_on: {type: result} for the checked types for which the back-end gives a failed check to the next
+    module (older behavior). any_user: the back-end knows every user name (a demo): it answers INFO for an unknown
+    user itself. unknown_nak: the back-end answers NAK (final) to an AUTH request for a user that it does not know, so the
+    next module is not asked. bad_name_result: as unknown_result, for BAD_NAME; bad_name_lookup_result: the same for
+    the lookups that the back-end does not answer.
     expired: a user whose account the back-end refuses before it gives a
     request on, so the next module is not asked. unknown_result: the result that the back-end gives on for a user
     that it does not know ("NFD": user not found; None: it gives the request on before it looks for the user).
@@ -114,7 +115,8 @@ class Backend:
     user: str | None = None
     password: str | None = None
     refuses: dict[str, str] = field(default_factory=dict)
-    gives_on_nak: frozenset[str] = frozenset()
+    gives_on: dict[str, str] = field(default_factory=dict)
+    any_user: bool = False
     denied: str | None = None
     unknown_nak: bool = False
     bad_name_result: str | None = None
@@ -215,6 +217,22 @@ def radius_problem(path):
     return problem
 
 
+def demo_perl_module(case, script):
+    """The demo database back-end, run from the source tree (it is not installed); its profiles need the dictionary."""
+    return (f'\tinclude = "{test_radmavis.DICTIONARY}"\n\tmavis module = external {{\n{script}'
+            f'\t\texec = "{test_ldapmavis.PERL}" "perl" "-I{os.path.join(SOURCE, "mavis", "perl")}" "-MMavis" '
+            f'"{os.path.join(SOURCE, "mavis", "perl", "mavis_tacplus-ng-demo-database.pl")}"\n\t}}\n')
+
+
+def demo_python_module(name):
+    """A Python demo back-end from the source tree, next to the mavis.py that it imports."""
+    def module(case, script):
+        return (f'\tinclude = "{test_radmavis.DICTIONARY}"\n\tmavis module = external {{\n'
+                f'\t\tsetenv USERNAME = "demo"\n\t\tsetenv PASSWORD = "demo"\n{script}'
+                f'\t\texec = "{test_ldapmavis.PYTHON}" "python3" "{os.path.join(SOURCE, "mavis", "python", name)}"\n\t}}\n')
+    return module
+
+
 def shadow_module(case, script):
     entry = f"carol:{test_shadowmavis.sha512('carolpw')}:{int(time.time()) // 86400}:0:99999:7:::\n"
     shadow = case.scratch_file("shadow", entry)
@@ -251,7 +269,7 @@ NONE = frozenset()
 
 BACKENDS = (
     Backend("ldapmavis-mt", ldap_module("external-mt", lambda case: f'"{test_ldapmavis.LDAPMAVIS}" "ldapmavis-mt"'),
-            AUTH_CHPW, INFO, user="carol", password="carolpw", gives_on_nak=frozenset({"AUTH"}), unknown_nak=True,
+            AUTH_CHPW, INFO, user="carol", password="carolpw", gives_on={"AUTH": "NAK"}, unknown_nak=True,
             problem=ldap_problem((lambda: os.path.exists(test_ldapmavis.LDAPMAVIS), "the build has no ldapmavis-mt"))),
     Backend("mavis_tacplus-ng_ldap.pl", perl_module(test_ldapmavis.LDAP_PERL),
             AUTH_CHPW, INFO, user="carol", password="carolpw", problem=ldap_problem(PERL_LDAP)),
@@ -276,6 +294,13 @@ BACKENDS = (
     Backend("pammavis-mt", PAM_MT[0], AUTH_CHPW, INFO, user="root", password="pampw",
             problem=PAM_MT[1], required=PAM_MT[2]),
     Backend("pammavis", PAM[0], AUTH_CHPW, INFO, user="root", password="pampw", problem=PAM[1], required=PAM[2]),
+    Backend("mavis_tacplus-ng-demo-database.pl", demo_perl_module, frozenset({"AUTH"}), INFO, refuses=CHPW_REFUSED,
+            user="demo", password="demo", any_user=True, unknown_nak=True, problem=lambda: None),
+    Backend("mavis_tacplus_demo.py", demo_python_module("mavis_tacplus_demo.py"), frozenset({"AUTH"}), INFO,
+            refuses=CHPW_REFUSED, user="demo", password="demo", gives_on={"AUTH": "NFD"}, problem=lambda: None),
+    Backend("mavis_tacplus_demo_database.py", demo_python_module("mavis_tacplus_demo_database.py"), frozenset({"AUTH"}),
+            INFO, refuses=CHPW_REFUSED, user="demo", password="demo", gives_on={"AUTH": "NFD"}, any_user=True,
+            problem=lambda: None),
     Backend("radmavis-mt", radius_module(test_radmavis.RADMAVIS_MT, "external-mt"), frozenset({"AUTH", "MFA"}), NONE,
             refuses=CHPW_REFUSED, user="bob", password="bobpw", unknown_nak=True, problem=radius_problem(test_radmavis.RADMAVIS_MT)),
     Backend("radmavis", radius_module(test_radmavis.RADMAVIS, "external"), frozenset({"AUTH", "MFA"}), NONE,
@@ -370,7 +395,7 @@ class Matrix:
             wrong = self.row.password or WRONG if tactype == "MFA" else WRONG
             ((_, r, entries),) = self.send(name, [self.user], wrong)
             self.assertEqual(r.status_name, "FAIL", r)
-            expected = ["NAK"] if tactype in self.row.gives_on_nak else []
+            expected = [self.row.gives_on[tactype]] if tactype in self.row.gives_on else []
             self.assertEqual([e["in_result"] for e in entries], expected, f"{tactype} to the next module")
             return
         pw = self.row.password or WRONG
@@ -428,6 +453,10 @@ class Matrix:
 
     def lookup(self, tactype):
         if tactype in self.row.lookups:
+            if tactype == "INFO" and self.row.any_user:  # it answers INFO for every name: the next module is not asked
+                ((_, _, entries),) = self.send(tactype, [UNKNOWN], WRONG)
+                self.assertEqual(entries, [], "the next module got INFO")
+                return
             user = UNKNOWN if tactype == "INFO" else self.user
             ((_, r, _),) = self.send(tactype, [user], WRONG)
             self.assertEqual(r.status_name, "FAIL", r)

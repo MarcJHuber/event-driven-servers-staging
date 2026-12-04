@@ -56,7 +56,7 @@ import os, sys, re, time
 from mavis import ( Mavis,
 	MAVIS_DOWN, MAVIS_FINAL,
 	AV_V_RESULT_OK, AV_V_RESULT_ERROR, AV_V_RESULT_FAIL,
-	AV_V_RESULT_NOTFOUND
+	AV_V_RESULT_NOTFOUND, AV_A_RESULT
 )
 
 # A helper function to evaluate environment variables: #######################
@@ -79,6 +79,11 @@ while True:
 	if not D.is_tacplus():
 		continue
 
+	if not (D.is_tacplus_authc or D.is_tacplus_authz):
+		# this demo checks only AUTH and CHPW and answers INFO: the next module, if any, decides; the result stays
+		D.write(MAVIS_DOWN, D.av_pairs.get(AV_A_RESULT), None)
+		continue
+
 	if not D.valid():
 		continue
 
@@ -91,6 +96,11 @@ while True:
 	if FAULT != None:
 		sys.stderr.write("Pretended application fault.\n")
 		sys.exit(-1)
+
+	if D.user == USERNAME and D.is_tacplus_chpw:
+		# the password of this demo comes from the environment, so it cannot change
+		D.write(MAVIS_FINAL, AV_V_RESULT_FAIL, "Password change is not supported.")
+		continue
 
 	if D.user == USERNAME:
 		if (D.is_tacplus_authc and D.password == PASSWORD) or D.is_tacplus_authz:
