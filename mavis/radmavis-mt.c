@@ -135,18 +135,27 @@ static void *run_thread(void *arg)
     int result = rc_auth(rh, 0, send, &received, buf);
     if (*buf)
 	av_set(ac, AV_A_COMMENT, buf);
-    if (received && !mfa && (group_attribute_name || group_attribute > -1)) {
-	// each value goes into the list quoted, with its quotes escaped: one value is one group, on the heap
-	av_unset(ac, AV_A_TACMEMBER);
-	int refused = 0;
-	for (VALUE_PAIR *r = received; r && !refused; r = r->next)
-	    if (!strcmp(r->name, group_attribute_name) || ((int) group_attribute == (int) r->attribute))
-		refused = av_add_quoted(ac, AV_A_TACMEMBER, r->strvalue, strlen(r->strvalue));
-	if (refused) {
-	    // a CR, LF or final backslash in a group value: the list can't carry it, the login fails, and
-	    // tac_plus-ng logs the malformed TACMEMBER
-	    av_set(ac, AV_A_TACMEMBER, "\n");
-	    result = REJECT_RC;
+    if (received) {
+	if (!mfa && (group_attribute_name || group_attribute > -1)) {
+	    int first = 1, refused = 0;
+	    for (VALUE_PAIR *r = received; r; r = r->next)
+		if ((!strcmp(r->name, group_attribute_name) || ((int) group_attribute == (int) r->attribute))
+		    && strncmp("CACS:", r->strvalue, 5)) {
+		    // the groups of the RADIUS answer replace the TACMEMBER of the request; "CACS:" is no group, as in radmavis
+		    if (first)
+			av_set(ac, AV_A_TACMEMBER, NULL);
+		    first = 0;
+		    // radcli keeps the length of a string in lvalue: a NUL in the value is refused, not a cut
+		    if (av_add_quoted(ac, AV_A_TACMEMBER, r->strvalue, r->type == PW_TYPE_STRING ? r->lvalue : strlen(r->strvalue))) {
+			fprintf(stderr, "user %s: a TACMEMBER value cannot be quoted, the answer fails\n", av_get(ac, AV_A_USER));
+			refused = 1;
+		    }
+		}
+	    // without one of its groups, a user could pass a rule that denies by group
+	    if (refused) {
+		av_unset(ac, AV_A_TACMEMBER);
+		result = REJECT_RC;
+	    }
 	}
     }
 
