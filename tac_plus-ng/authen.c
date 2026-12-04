@@ -856,7 +856,7 @@ static void do_chap(tac_session *session)
     char *info = "chap login";
     enum token res = S_deny;
 
-    if (session->authen_data->data_len <= MD5_LEN) {
+    if (session->authen_data->data_len < 2 + MD5_LEN) {
 	report_auth(session, info, hint_invalid_challenge_length, S_deny);
 	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL, NULL, 0, NULL, 0, 0);
 	return;

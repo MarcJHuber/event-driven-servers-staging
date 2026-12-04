@@ -1259,6 +1259,7 @@ class ChapBackend(DaemonTestCase):
             with self.subTest(password=password):
                 self.assertEqual(self.connect().chap("alice", password).status_name, status)
         self.wait_log("authentication", "chap login succeeded")
+        self.wait_log("authentication", "chap login failed")
         self.assertNotIn("no such user", self.daemon.read_log("authentication"))
 
     def test_radius(self):
@@ -1278,11 +1279,14 @@ class ChapBackend(DaemonTestCase):
             self.assertEqual(c.chap_request("alice", "demo", message_authenticator=True).code_name, "Access-Reject")
 
     def test_no_challenge_fails_before_the_backend(self):
-        """The START data has the id and a 15-byte response: no challenge, no MAVIS query."""
-        r = self.connect().session().start(user="alice", data=bytes(16), authen_type=tacacs.AUTHEN_TYPE_CHAP,
-                                           service=tacacs.AUTHEN_SVC_PPP, version=tacacs.VERSION_ONE)
-        self.assertEqual(r.status_name, "FAIL")
-        self.wait_log("authentication", "chap login denied (invalid challenge length)")
+        """START data of the id and a 15-byte or 16-byte response: no challenge, no MAVIS query."""
+        for length in (16, 17):
+            with self.subTest(length=length):
+                offset = os.path.getsize(os.path.join(self.daemon.tmp, "authentication.log"))
+                r = self.connect().session().start(user="alice", data=bytes(length), authen_type=tacacs.AUTHEN_TYPE_CHAP,
+                                                   service=tacacs.AUTHEN_SVC_PPP, version=tacacs.VERSION_ONE)
+                self.assertEqual(r.status_name, "FAIL")
+                self.daemon.wait_log("authentication", "chap login denied (invalid challenge length)", offset=offset)
         self.assertNotIn("Challenge/Response not set.", self.daemon.read_log("authentication"))
 
 
