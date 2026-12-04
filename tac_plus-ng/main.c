@@ -105,7 +105,7 @@ static void cleanup_spawnd(struct context *ctx __attribute__((unused)), int cur 
 // The worker retires. After SCM_DYING, keep the socket until the worker exits: spawnd can pass connections until it reads SCM_DYING.
 static void retire_spawnd(void)
 {
-    if (common_data.users_cur && scm_dying()) {
+    if (scm_dying() && (common_data.users_cur || scm_unread(ctx_spawnd->sock))) {
 	die_when_idle = -1;
 	set_proctitle(ACCEPT_NEVER);
     } else

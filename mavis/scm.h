@@ -55,6 +55,8 @@ int scm_send_keepalive(int);
 void scm_spawnd_closed(void);
 // 1 after scm_send_dying(): SCM_DYING waits or is sent.
 int scm_dying(void);
+// 1 when a message from spawnd waits to be read.
+int scm_unread(int);
 int scm_recv_msg(int, struct scm_data_accept *, size_t, int *);
 int fakescm_send_msg(int, struct scm_data *, int);
 int fakescm_recv_msg(int, struct scm_data_accept *, size_t, int *);

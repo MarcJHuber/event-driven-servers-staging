@@ -159,7 +159,13 @@ int scm_send_dying(int sock)
 
 int scm_dying(void)
 {
-    return waiting.dying || waiting.dying_sent;
+    return !waiting.closed && (waiting.dying || waiting.dying_sent);
+}
+
+int scm_unread(int sock)
+{
+    char c;
+    return recv(sock, &c, 1, MSG_PEEK) > 0;
 }
 
 int scm_recv_msg(int sock, struct scm_data_accept *sd, size_t sd_len, int *fd)

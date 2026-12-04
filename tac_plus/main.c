@@ -65,6 +65,12 @@ static void die(int signum)
 int die_when_idle = 0;
 static struct context *ctx_spawnd = NULL;
 
+// spawnd can pass connections until it reads SCM_DYING: read them before the exit.
+static int idle(void)
+{
+    return !common_data.users_cur && !(scm_dying() && scm_unread(ctx_spawnd->sock));
+}
+
 static void cleanup_spawnd(struct context *ctx __attribute__((unused)), int cur __attribute__((unused)))
 {
     if (ctx_spawnd) {
@@ -168,7 +174,7 @@ static void periodics(struct context *ctx, int cur __attribute__((unused)))
     if (ctx_spawnd && !die_when_idle && scm_send_keepalive(ctx_spawnd->sock))
 	die_when_idle = -1;
 
-    if (common_data.users_cur == 0 && die_when_idle)
+    if (idle() && die_when_idle)
 	cleanup_spawnd(ctx, -1 /* unused */ );
 
     expire_dynamic_users();
@@ -341,7 +347,7 @@ void cleanup(struct context *ctx, int cur)
     users_dec();
     mem_destroy(ctx->mem);
 
-    if (ctx_spawnd && common_data.users_cur == 0 && die_when_idle)
+    if (ctx_spawnd && idle() && die_when_idle)
 	cleanup(ctx_spawnd, 0);
 }
 
@@ -407,7 +413,7 @@ static void catchhup(int i __attribute__((unused)))
 
     if (ctx_spawnd) {
 	scm_send_dying(ctx_spawnd->sock);	// spawnd drops this worker and its users
-	if (!common_data.users_cur)
+	if (idle())
 	    cleanup(ctx_spawnd, 0);
     }
     die_when_idle = -1;

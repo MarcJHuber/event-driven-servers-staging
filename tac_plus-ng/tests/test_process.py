@@ -291,6 +291,14 @@ class ConnectionTimeouts(DaemonTestCase):
         self.assertEqual(got, want, "closed after %.0f s; connection log:\n%s" % (time.monotonic() - start, log))
 
 
+def resume(pid):
+    """SIGCONT pid, which can be gone already."""
+    try:
+        os.kill(pid, signal.SIGCONT)
+    except ProcessLookupError:
+        pass
+
+
 @unittest.skipUnless(LINUX, "workers are found through /proc")
 class StopAndContinue(DaemonTestCase):
     """#255: epoll_wait() interrupted (EINTR) made master and worker exit with status 70.
@@ -1230,13 +1238,6 @@ class DyingWorker(DaemonTestCase):
             self.assertLess(time.monotonic(), deadline, message)
             select.select([], [], [], 0.02)
 
-    @staticmethod
-    def resume(pid):
-        try:
-            os.kill(pid, signal.SIGCONT)
-        except ProcessLookupError:
-            pass        # the worker exited, as the test expects
-
     def test_connection_while_the_free_worker_may_die(self):
         d = self.start_daemon(POLICY, spawnd=self.SPAWND)
         (first,) = d.workers()
@@ -1250,13 +1251,13 @@ class DyingWorker(DaemonTestCase):
         # spawnd flags only a worker whose SCM_DONE it has read
         self.wait_for(lambda: connections(d.pid) == 1, 5, "spawnd did not count the closed connection")
         sigstop(idle)
-        self.addCleanup(self.resume, idle)
+        self.addCleanup(resume, idle)
 
         self.wait_for(lambda: spawnd_queue(d.pid, idle), 20, "spawnd did not send SCM_MAY_DIE to the idle worker")
 
         c = self.connect(daemon=d, timeout=5.0)
         self.wait_for(lambda: connections(d.pid) == 2, 5, "spawnd did not pass the connection")
-        self.resume(idle)
+        resume(idle)
         try:
             reply = c.pap("alice", "alicepw")
         except (Closed, ConnectionResetError):
@@ -1677,6 +1678,28 @@ class DoneMessagesWaitForSpawnd:
         _, worker, conn = self.retire_while_spawnd_stopped()
         conn.close()
         self.assertFalse(self.wait_exit(worker, 5.0), "a waiting SCM_DYING kept the idle worker alive")
+
+    def test_connection_passed_before_scm_dying_is_served(self):
+        # the last user ends while a connection that spawnd passed before it read SCM_DYING is still unread
+        d, worker, conn = self.retire_while_spawnd_stopped()
+        sigstop(worker)
+        self.addCleanup(resume, worker)
+        conn.close()
+        os.kill(d.pid, signal.SIGCONT)
+        select.select([], [], [], 2.0)  # spawnd reads the SCM_DONE messages in the socket
+        count = d.users(d.pid)
+        late = socket.create_connection(d.addr)
+        self.addCleanup(late.close)
+        self.assertEqual(self.wait_count(d, d.pid, count + 1, 5.0), count + 1, "spawnd did not pass the connection")
+        os.kill(worker, signal.SIGCONT)
+        late.settimeout(3.0)
+        late.sendall(b"x")  # a part of a header: a worker that has the connection waits for the rest
+        try:
+            self.assertNotEqual(late.recv(1), b"", "the connection was closed")
+        except ConnectionResetError:
+            self.fail("the connection was reset")
+        except socket.timeout:
+            pass
 
     def test_sighup_tells_spawnd(self):
         # at SIGHUP the worker sends SCM_DYING, also when it has to wait, so that spawnd drops it and its users
