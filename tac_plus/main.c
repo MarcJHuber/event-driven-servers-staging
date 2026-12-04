@@ -162,6 +162,7 @@ static void periodics(struct context *ctx, int cur __attribute__((unused)))
 	if (ctx_spawnd)
 	    scm_send_dying(ctx_spawnd->sock);
 	die_when_idle = -1;
+	set_proctitle(ACCEPT_NEVER);
     }
 
     if (ctx_spawnd && !die_when_idle && scm_send_keepalive(ctx_spawnd->sock))
