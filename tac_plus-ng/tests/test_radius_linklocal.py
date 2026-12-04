@@ -125,6 +125,6 @@ class LinkLocal(DaemonTestCase):
         self.assertEqual((r.code_name, r.identifier), ("Access-Accept", req.identifier))
 
     def test_link_local_destination(self):
-        port = free_udp_port("::")
+        port = free_udp_port("::1")   # a new namespace: no other socket has this port on any address
         self.start_daemon(POLICY, spawnd="\tlisten { address = :: port = %d protocol = UDP }\n" % port)
         self.access_request(self.client(DEVICES[0], 0), DEVICES[0], port)
