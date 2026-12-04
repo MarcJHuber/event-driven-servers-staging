@@ -262,7 +262,7 @@ static char *decrypt_value(struct decrypt_value *t)
 	value = ((struct tls_psk_key *) t->target)->key.txt;
     }
 
-    int is_tacng = !strncmp(value, TACNG_CRYPT_PREFIX, sizeof(TACNG_CRYPT_PREFIX) - 1);
+    int is_tacng = !strncmp(value, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN);
 
     char *master_key = NULL;
     if (is_tacng) {
@@ -710,7 +710,7 @@ static void setenv_not_decrypted_type6(struct mavis_setenv *e, int key_set)
 static void setenv_not_decrypted_tacng(struct mavis_setenv *e, int key_set)
 {
     // clear text can have the form of a tacng value too, so this is no error
-    if (!strncmp(e->raw, TACNG_CRYPT_PREFIX, sizeof(TACNG_CRYPT_PREFIX) - 1))
+    if (!strncmp(e->raw, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN))
 	report(NULL, LOG_WARNING, ~0, "%s:%u: setenv %.*s: the value has the form of a tacng-crypt value, but %s. The value is used as written.",
 	       e->file, e->line, (int) (strchr(e->parsed, '=') - e->parsed), e->parsed,
 	       key_set ? "it does not decrypt with the tacnc-key" : "no tacnc-key applies");
