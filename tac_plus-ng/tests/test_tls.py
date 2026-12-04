@@ -1532,6 +1532,16 @@ class CertificateChainFile(TlsTestCase):
         self.assertEqual(code, 78, out[-500:])
         self.assertIn('realm child: "tls cert-chain" needs "tls cert-file" in the same realm', out)
 
+    def test_configuration_errors_of_tls_are_printed_without_debug(self):
+        """"-P" printed the reason of a TLS configuration error with "-d ... -D" or on a tty only, not through a pipe."""
+        missing = self.ca.path("missing")
+        for body, reason in ((tls_realm(cert=missing + ".crt", key=missing + ".key"), "SSL_CTX_use_PrivateKey_file"),
+                             (tls_realm(chain=self.sub[0]), '"tls cert-chain" needs "tls cert-file" in the same realm')):
+            with self.subTest(reason=reason):
+                code, out = parse_realm(self.ca, body)
+                self.assertEqual(code, 78, out[-500:])
+                self.assertIn(reason, out)
+
 
 class CipherSecurityLevel(TlsTestCase):
     """"@SECLEVEL" in tls ciphers; the server key is EC P-256, 128 bits."""
