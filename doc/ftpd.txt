@@ -2,7 +2,7 @@ FTP Daemon (legacy, no longer maintained)
 
 Marc Huber
 
-   $Id: 2fbc30e6470340dde007f8b537d532a48aa18e1a $
+   $Id: d0a82768c4a845406805a72fa6285b4e25102ff0 $
      __________________________________________________________
 
    Table of Contents
