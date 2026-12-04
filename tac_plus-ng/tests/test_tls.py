@@ -1466,6 +1466,13 @@ class Pkcs11(TlsTestCase):
         code, out = self.parse(self.uri(self.ca.server[0]), self.uri(self.ca.server[1]), passphrase="4321")
         self.assertEqual(code, 78, out)
 
+    def test_key_of_a_certificate_uri_without_a_key_file(self):
+        """Without "tls key-file", the key comes from the "tls cert-file" URI; the message named "tls key-file"."""
+        code, out = parse_realm(self.ca, tls_realm(cert=self.uri(self.ca.server[0]), passphrase="1234"))
+        self.assertEqual(code, 78, out)
+        self.assertIn("realm default: tls cert-file: key not found", out)
+        self.assertNotIn("tls key-file", out)
+
     def test_wrong_pin_for_the_key_is_logged(self):
         """load_key_from_token() skipped the failed OSSL_STORE_load() and logged only "Key not found"."""
         code, out = self.parse(self.ca.server[0], self.uri(self.ca.server[1]), passphrase="4321", options=("-d", "2", "-D"))
@@ -1713,6 +1720,14 @@ class TlsSetupError(TlsTestCase):
         self.assertEqual(code, 78, out)
         self.assertIn('realm default: tls cert-file "/nonexistent/server.pem"', out)
         self.assertNotIn("tls key-file", out)
+
+    def test_parse_only_names_the_files_of_a_key_that_does_not_match(self):
+        """SSL_CTX_check_private_key(): the message named the directives, not the files."""
+        other = self.ca.issue("other-key", "/CN=other.tactest")
+        code, out = parse_realm(self.ca, tls_realm(cert=self.ca.server[0], key=other[1]))
+        self.assertEqual(code, 78, out)
+        self.assertIn('realm default: tls cert-file "%s" and tls key-file "%s": SSL_CTX_check_private_key: ' % (self.ca.server[0], other[1]),
+                      out)
 
     def test_parse_only_prints_a_certificate_file_that_is_not_pem(self):
         crt = self.ca.path("not-pem.crt")

@@ -6904,10 +6904,10 @@ static STACK_OF(X509) *load_chain_from_token(const char *uri, const char *direct
     return certs;
 }
 
-static EVP_PKEY *load_key_from_token(const char *pkcs11_uri, UI_METHOD *ui_method, struct realm *r) {
+static EVP_PKEY *load_key_from_token(const char *pkcs11_uri, const char *directive, UI_METHOD *ui_method, struct realm *r) {
     OSSL_STORE_CTX *store_ctx = OSSL_STORE_open(pkcs11_uri, ui_method, r, NULL, NULL);
     if (!store_ctx)		// the message has no URI: it can hold a "pin-value" (RFC 7512)
-	tls_fatal(r, "tls key-file: OSSL_STORE_open() of the URI: %s", tls_error());
+	tls_fatal(r, "%s: OSSL_STORE_open() of the URI: %s", directive, tls_error());
 
     EVP_PKEY *pkey = NULL;
     int logged = 0;
@@ -6917,7 +6917,7 @@ static EVP_PKEY *load_key_from_token(const char *pkcs11_uri, UI_METHOD *ui_metho
 	if (!info) {
 	    // e.g. a wrong PIN, or an object that does not decode; the next one can be the key
 	    if (OSSL_STORE_error(store_ctx) && !logged) {
-		report(NULL, LOG_ERR, ~0, "realm %s: tls key-file: OSSL_STORE_load(): %s", r->name.txt, tls_error());
+		report(NULL, LOG_ERR, ~0, "realm %s: %s: OSSL_STORE_load(): %s", r->name.txt, directive, tls_error());
 		logged = 1;
 	    }
 	    continue;
@@ -6933,7 +6933,7 @@ static EVP_PKEY *load_key_from_token(const char *pkcs11_uri, UI_METHOD *ui_metho
     OSSL_STORE_close(store_ctx);
 
     if (!pkey)
-	tls_fatal(r, "tls key-file: key not found");
+	tls_fatal(r, "%s: key not found", directive);
     return pkey;
 }
 #endif
@@ -7181,19 +7181,19 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		tls_fatal(r, "tls ca-file: the certificate of realm %s: %s", kr->name.txt, tls_error());
 	}
 
-	// Key
+	// Key; without "tls key-file", the parser copies the "tls cert-file" value to r->tls_key
+	const char *key_directive = !r->tls_key || (r->tls_cert && !strcmp(r->tls_key, r->tls_cert)) ? "tls cert-file" : "tls key-file";
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
 	EVP_PKEY *pkey = NULL;
 	if (have_pkcs11_key) {
-	    pkey = load_key_from_token(r->tls_key, ui_method, r);
+	    pkey = load_key_from_token(r->tls_key, key_directive, ui_method, r);
 	    if (SSL_CTX_use_PrivateKey(ctx, pkey) <= 0)
-		tls_fatal(r, "tls key-file: SSL_CTX_use_PrivateKey: %s", tls_error());
+		tls_fatal(r, "%s: SSL_CTX_use_PrivateKey: %s", key_directive, tls_error());
 	} else
 #endif
 	if ((r->tls_key || r->tls_cert) && !SSL_CTX_use_PrivateKey_file(ctx, r->tls_key ? r->tls_key : r->tls_cert, SSL_FILETYPE_PEM))
-	    tls_fatal(r, "%s \"%s\": SSL_CTX_use_PrivateKey_file: %s",
-		      !r->tls_key || (r->tls_cert && !strcmp(r->tls_key, r->tls_cert)) ? "tls cert-file" : "tls key-file",
-		      tls_location(r->tls_key ? r->tls_key : r->tls_cert), tls_error());
+	    tls_fatal(r, "%s \"%s\": SSL_CTX_use_PrivateKey_file: %s", key_directive, tls_location(r->tls_key ? r->tls_key : r->tls_cert),
+		      tls_error());
 
 	// Cert
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
@@ -7259,8 +7259,12 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	    tls_fatal(r, "tls cert-file: SSL_CTX_build_cert_chain: %s", tls_error());
 #endif
 
-	if (!SSL_CTX_check_private_key(ctx))
-	    tls_fatal(r, "tls cert-file and tls key-file: SSL_CTX_check_private_key: %s", tls_error());
+	if (!SSL_CTX_check_private_key(ctx)) {
+	    if (r->tls_cert && r->tls_key && strcmp(r->tls_cert, r->tls_key))
+		tls_fatal(r, "tls cert-file \"%s\" and tls key-file \"%s\": SSL_CTX_check_private_key: %s", tls_location(r->tls_cert),
+			  tls_location(r->tls_key), tls_error());
+	    tls_fatal(r, "%s \"%s\": SSL_CTX_check_private_key: %s", key_directive, r->tls_cert ? tls_location(r->tls_cert) : "", tls_error());
+	}
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
 	if (pkey)
