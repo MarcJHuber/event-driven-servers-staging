@@ -2106,7 +2106,7 @@ mavis user filter = __internal__username_acl__ </screen>
           </listitem>
           <listitem>
             <para>
-              <literal>tls cafile =</literal>
+              <literal>tls ca-file =</literal>
               <emphasis>cafile</emphasis>
             </para>
             <para>Specifies a file with the CAs to use for client verification.</para>

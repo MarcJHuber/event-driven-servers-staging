@@ -2205,6 +2205,17 @@ class ChildRealmTlsSettings(TlsTestCase):
         self.assertEqual(code, 78, out[-500:])
         self.assertIn('realm child: tls ca-file "/nonexistent/child-ca.pem": SSL_CTX_load_verify_locations: ', out)
 
+    def test_manual_names_the_ca_file_directive(self):
+        """The directive of the manual heading parses; the heading said "tls cafile"."""
+        with open(os.path.join(SOURCE, "tac_plus-ng", "doc", "manual.xml")) as f:
+            heading = re.search(r"<literal>(tls [a-z-]+) =</literal>\s*<emphasis>\w+</emphasis>\s*</para>\s*"
+                                r"<para>Specifies\s+a\s+file\s+with\s+the\s+CAs", f.read())
+        self.assertIsNotNone(heading, "manual.xml: no heading before \"Specifies a file with the CAs\"")
+        heading = heading.group(1)
+        code, out = parse_realm(self.ca, TLS_REALM % self.paths + '\trealm child {\n\t\t%s = "/nonexistent/child-ca.pem"\n\t}\n' % heading)
+        self.assertEqual(code, 78, out[-500:])
+        self.assertIn('realm child: tls ca-file "/nonexistent/child-ca.pem": SSL_CTX_load_verify_locations: ', out)
+
     def test_ca_file_of_a_child(self):
         """The child checks a client certificate with its own tls ca-file and the parent with its own; both use the certificate of the parent."""
         other = tls.CA(type(self).__name__ + "-other-ca")
