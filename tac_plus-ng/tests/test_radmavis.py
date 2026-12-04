@@ -5,8 +5,8 @@ TLS. The backend sends an Access-Request with PAP to B and maps the Class
 attribute of the Access-Accept to TACMEMBER ("group_attribute=Class").
 For the answers B does not give
 -- none at all, an Access-Challenge, many Class attributes, a Class
-value with a double quote or a line break -- a RADIUS responder of the
-test takes the place of B. All tests run with radmavis (one request at a
+value with a NUL or with "CACS:" -- a RADIUS responder of the test
+takes the place of B. All tests run with radmavis (one request at a
 time, module "external") as well.
 
 A backend error opens the fallback of the realm ("authentication
@@ -39,7 +39,6 @@ ACCESS_ACCEPT = 2
 ACCESS_CHALLENGE = 11
 CLASS = 25
 STATE = 24
-AUTH_REQUEST = b"0 TACPLUS\n4 alice\n8 alicepw\n49 AUTH\n"
 
 # radcli 1.2 and 1.3 send no Message-Authenticator: B must not require it (bug compatibility 32)
 SERVER = string.Template("""
@@ -52,12 +51,21 @@ SERVER = string.Template("""
 	user alice { password login = clear alicepw }
 	user bob { password login = clear bobpw }
 	user carol { password login = clear carolpw }
+	user dan { password login = clear danpw }
 	user erin { password login = clear push }
+	user frank { password login = clear frankpw }
+	user grace { password login = clear gracepw }
+	user hank { password login = clear hankpw }
 	profile reply {
 		script {
 			if (user == carol) permit
 			if (user == alice) set radius[Class] = "netadmins"
 			if (user == erin) set radius[Class] = "netadmins"
+			# a quote and a comma, a line break, a backslash at the end: the characters of the TACMEMBER list
+			if (user == dan) set radius[Class] = "x\\",\\"netadmins"
+			if (user == frank) set radius[Class] = "x\\nnetadmins"
+			if (user == grace) set radius[Class] = "Engineering, \\"Lab\\" East"
+			if (user == hank) set radius[Class] = "ops\\\\"
 			set radius[Reply-Message] = "welcome"
 			permit
 		}
@@ -358,29 +366,56 @@ class RadiusTests(FailedLogin):
             reply = c.ascii_login("alice", "alicepw")
             self.assertEqual((reply.status_name, reply.server_msg), ("PASS", NETADMINS_MOTD), reply)
 
-    def test_quote_in_class_value(self):
-        """A Class value with double quotes is one group: x","netadmins does not make alice a member of netadmins."""
-        r = self.responder((ACCESS_ACCEPT, [(CLASS, 'x","netadmins')]))
-        p = exchange(self.BACKEND, self.radcli_conf(r.port), AUTH_REQUEST)
-        self.assertEqual(reply_pairs(p).get("47"), r'"x\",\"netadmins"', p)
-        a = self.start_client(r.port)
-        with a.connect() as c:
-            reply = c.ascii_login("alice", "alicepw")
-            self.assertEqual((reply.status_name, reply.server_msg), ("PASS", ""), reply)
+    def test_list_values(self):
+        """A quote and a comma in a Class value stay in that one value of TACMEMBER: dan is not a member of netadmins.
 
-    def test_line_break_in_class_value(self):
-        """The group list can't carry a line break: a failed login, not a line of its own in the answer.
-
-        radmavis printed the value as it came, so its second line was a
-        TACMEMBER pair of its own. A failed login, not a backend error: the
-        fallback stays closed.
+        The list cannot carry the Class value of frank (a line break) or of
+        hank (a backslash at the end): the back-end refuses the answer.
         """
-        r = self.responder((ACCESS_ACCEPT, [(CLASS, 'x"\n47 "netadmins')]))
-        a = self.start_client(r.port)
-        with a.connect() as c:
-            self.assertEqual(c.ascii_login("alice", "alicepw").status_name, "FAIL")
-        with a.connect() as c:
-            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+        _, a = self.start_pair()
+        for user, status in (("dan", "PASS"), ("frank", "FAIL"), ("hank", "FAIL")):
+            with self.subTest(user=user), a.connect() as c:
+                r = c.ascii_login(user, user + "pw")
+                self.assertEqual(r.status_name, status, r)
+                if status == "PASS":
+                    self.assertEqual(r.server_msg, "", r)
+
+    def test_class_attribute_preserves_special_characters(self):
+        """A Class value with a comma and quotes is returned as one TACMEMBER entry."""
+        conf = self.radcli_conf(self.start_server().udp_port)
+        for user, tacmember in (("grace", r'"Engineering, \"Lab\" East"'), ("dan", r'"x\",\"netadmins"')):
+            with self.subTest(user=user):
+                p = exchange(self.BACKEND, conf, f"0 TACPLUS\n4 {user}\n8 {user}pw\n49 AUTH\n".encode())
+                pairs = reply_pairs(p) or {}
+                self.assertEqual((pairs.get("6"), pairs.get("47")), ("ACK", tacmember), p)
+
+    def test_class_value_the_list_cannot_carry(self):
+        """A Class value that the list cannot carry fails the answer: the back-end does not drop only that group."""
+        conf = self.radcli_conf(self.start_server().udp_port)
+        for user in ("frank", "hank"):
+            with self.subTest(user=user):
+                p = exchange(self.BACKEND, conf, f"0 TACPLUS\n4 {user}\n8 {user}pw\n49 AUTH\n".encode())
+                pairs = reply_pairs(p) or {}
+                self.assertEqual((pairs.get("6"), pairs.get("47")), ("NAK", None), p)
+                self.assertIn(f"user {user}: a TACMEMBER value cannot be quoted, the answer fails", p.stderr.decode(), p)
+
+    def class_reply(self, *values):
+        """The answer of the back-end to alice when the RADIUS server accepts her with these Class values."""
+        r = self.responder((ACCESS_ACCEPT, [(CLASS, v) for v in values]))
+        p = exchange(self.BACKEND, self.radcli_conf(r.port), b"0 TACPLUS\n4 alice\n8 alicepw\n49 AUTH\n")
+        return reply_pairs(p) or {}, p
+
+    def test_class_values_with_one_that_the_list_cannot_carry(self):
+        """A Class value with a NUL, or one next to a valid value: the answer fails and has no TACMEMBER."""
+        for values in ((b"admins\0x",), (b"ops", b"x\\")):
+            with self.subTest(values=values):
+                pairs, p = self.class_reply(*values)
+                self.assertEqual((pairs.get("6"), pairs.get("47")), ("NAK", None), p)
+
+    def test_cacs_prefix(self):
+        """A Class value that starts with "CACS:" is no group, also one that the list cannot carry; "CACS-ops" is one."""
+        pairs, p = self.class_reply(b"CACS:x\\", b"CACS-ops")
+        self.assertEqual((pairs.get("6"), pairs.get("47")), ("ACK", '"CACS-ops"'), p)
 
     def test_access_accept_without_attributes(self):
         """B adds no attribute for carol, and radcli keeps no Message-Authenticator: the back-end gets no pairs.
@@ -487,6 +522,15 @@ class RadiusTests(FailedLogin):
 @unittest.skipUnless(os.path.exists(RADMAVIS_MT), "the build has no radmavis-mt (radcli or pthreads missing)")
 class RadiusServer(RadiusTests, RadmavisTestCase):
     """The tests with radmavis-mt, in "mavis module = external-mt"."""
+
+    def test_class_replaces_the_tacmember_of_the_request(self):
+        """The Class values of the answer replace a TACMEMBER of the request; an answer without Class keeps it."""
+        conf = self.radcli_conf(self.start_server().udp_port)
+        for user, tacmember in (("alice", '"netadmins"'), ("carol", '"stale"')):
+            with self.subTest(user=user):
+                request = f'0 TACPLUS\n4 {user}\n8 {user}pw\n49 AUTH\n47 "stale"\n'
+                p = exchange(RADMAVIS_MT, conf, request.encode())
+                self.assertEqual((reply_pairs(p) or {}).get("47"), tacmember, p)
 
 
 @unittest.skipUnless(os.path.exists(RADMAVIS_MT), "the build has no radmavis-mt (radcli or pthreads missing)")

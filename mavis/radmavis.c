@@ -212,21 +212,22 @@ int main(int argc, char **argv)
 		if (*buf)
 		    printf("%d %s\n", AV_A_COMMENT, buf);
 		if (received && !mfa && (group_attribute_name || group_attribute > -1)) {
-		    // check for group attributes: each value quoted, with its quotes escaped, is one group
-		    av_ctx *groups = av_new(NULL, NULL);
+		    // check for group attributes
+		    av_ctx *ac = av_new(NULL, NULL);
 		    int refused = 0;
-		    for (VALUE_PAIR *r = received; r && !refused; r = r->next)
+		    for (VALUE_PAIR *r = received; r; r = r->next)
 			if ((!strcmp(r->name, group_attribute_name) || ((int) group_attribute == (int) r->attribute))
-			    && strncmp("CACS:", r->strvalue, 4))
-			    refused = av_add_quoted(groups, AV_A_TACMEMBER, r->strvalue, strlen(r->strvalue));
-		    if (refused) {
-			// a CR, LF or final backslash in a group value: the list can't carry it, the login
-			// fails, and tac_plus-ng logs the malformed TACMEMBER (a CR is a LF in the protocol)
-			printf("%d \r\n", AV_A_TACMEMBER);
+			    && strncmp("CACS:", r->strvalue, 5)
+			    && av_add_quoted(ac, AV_A_TACMEMBER, r->strvalue, r->type == PW_TYPE_STRING ? r->lvalue : strlen(r->strvalue))) {
+			    fprintf(stderr, "user %s: a TACMEMBER value cannot be quoted, the answer fails\n", user);
+			    refused = 1;
+			}
+		    // without one of its groups, a user could pass a rule that denies by group
+		    if (refused)
 			result = REJECT_RC;
-		    } else if (av_get(groups, AV_A_TACMEMBER))
-			printf("%d %s\n", AV_A_TACMEMBER, av_get(groups, AV_A_TACMEMBER));
-		    av_free(groups);
+		    else if (av_get(ac, AV_A_TACMEMBER))
+			printf("%d %s\n", AV_A_TACMEMBER, av_get(ac, AV_A_TACMEMBER));
+		    av_free(ac);
 		}
 
 	    } else
