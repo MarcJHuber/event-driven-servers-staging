@@ -598,7 +598,7 @@ static void read_from_child(struct context *ctx, int cur)
 			while ((r = RB_first(ctx->mcx->outgoing))) {
 			    struct query *qp = RB_payload(r, struct query *);
 
-			    if (q->canceled) {
+			    if (qp->canceled) {
 				RB_delete(ctx->mcx->outgoing, r);
 			    } else
 				((void (*)(void *)) qp->ac->app_cb) (qp->ac->app_ctx);
