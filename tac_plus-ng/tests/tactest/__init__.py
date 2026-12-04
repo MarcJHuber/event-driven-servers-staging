@@ -77,7 +77,7 @@ SOURCE = daemon.TOP
 
 # for a test that binds a 127.0.0.0/8 address other than 127.0.0.1
 needs_loopback_net = unittest.skipUnless(
-    LOOPBACK_NET, "no local 127.0.0.0/8 addresses other than 127.0.0.1: run tests/loopback-aliases as root")
+    LOOPBACK_NET, "not all 127.0.0.0/8 addresses of the tests are local: run tests/loopback-aliases as root")
 
 # set in the namespace of run_with_group_db()
 GROUP_DB = "TACTEST_GROUP_DB"

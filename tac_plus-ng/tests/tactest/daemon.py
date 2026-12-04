@@ -241,8 +241,15 @@ def local_address(addr):
         return False
 
 
+def loopback_addresses():
+    """The addresses that tests/loopback-aliases adds: 127.0.0.2-254 and each other 127.x address of the tests."""
+    p = subprocess.run(["sh", os.path.join(TESTS, "loopback-aliases"), "--list"], stdout=subprocess.PIPE,
+                       stdin=subprocess.DEVNULL, check=True, universal_newlines=True)
+    return p.stdout.split()
+
+
 # all of 127.0.0.0/8 is local on Linux; elsewhere only after tests/loopback-aliases
-LOOPBACK_NET = local_address("127.0.0.2")
+LOOPBACK_NET = all(local_address(a) for a in loopback_addresses())
 
 
 # --- /proc ------------------------------------------------------------------

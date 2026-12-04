@@ -6,10 +6,11 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
-from tactest import SOURCE
+from tactest import SOURCE, daemon, needs_loopback_net
 
 SCRIPT = os.path.join(SOURCE, "tac_plus-ng", "tests", "loopback-aliases")
 
@@ -23,6 +24,15 @@ FAKE_UNAME = """#!/bin/sh
 echo FreeBSD
 """
 LO0 = "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> metric 0 mtu 16384\n\tinet 127.0.0.1 netmask 0xff000000"
+# a bind to an address in $TACTEST_NO_ADDRESS fails, as on a system that does not have it
+SITECUSTOMIZE = """import errno, os, socket
+_bind = socket.socket.bind
+def bind(self, address):
+    if address[0] in os.environ["TACTEST_NO_ADDRESS"].split():
+        raise OSError(errno.EADDRNOTAVAIL, "Can't assign requested address")
+    return _bind(self, address)
+socket.socket.bind = bind
+"""
 
 
 class LoopbackAliases(unittest.TestCase):
@@ -46,9 +56,9 @@ class LoopbackAliases(unittest.TestCase):
             f.write(text)
         os.chmod(path, mode)
 
-    def run_script(self, lo0=LO0, **env):
+    def run_script(self, lo0=LO0, args=(), **env):
         env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"], CALLS=self.calls, LO0=lo0, **env)
-        p = subprocess.run(["sh", "tests/loopback-aliases"], cwd=self.tmp, env=env,
+        p = subprocess.run(["sh", "tests/loopback-aliases"] + list(args), cwd=self.tmp, env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         return p.returncode, p.stdout.decode()
 
@@ -67,6 +77,16 @@ class LoopbackAliases(unittest.TestCase):
         self.assertIn("127.0.0.254/32", added)
         self.assertIn("127.1.2.3/32", added)
         self.assertNotIn("127.0.0.1/32", added)
+
+    def test_list_prints_the_addresses_that_it_adds(self):
+        """LOOPBACK_NET checks the addresses of --list: they must be the ones that the script adds."""
+        code, listed = self.run_script(args=["--list"])
+        self.assertEqual(code, 0, listed)
+        self.assertEqual(self.aliases(), [])
+        code, out = self.run_script()
+        self.assertEqual(code, 0, out)
+        self.assertIn("127.1.2.3", listed.split())
+        self.assertEqual(sorted(listed.split()), sorted(a[:-len("/32")] for a in self.aliases()))
 
     def test_keeps_an_address_that_lo0_has(self):
         """127.0.0.2/24 on lo0 stays as it is: no "127.0.0.2/32 alias" that replaces its netmask."""
@@ -87,6 +107,32 @@ class LoopbackAliases(unittest.TestCase):
         code, out = self.run_script(CDPATH=".")
         self.assertEqual(code, 0, out)
         self.assertIn("127.1.2.3/32", self.aliases())
+
+
+class LoopbackNet(unittest.TestCase):
+    """LOOPBACK_NET is true only if each address of "tests/loopback-aliases --list" can be bound."""
+
+    def loopback_net(self, missing):
+        tmp = tempfile.mkdtemp(prefix="tactest-loopback-net-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with open(os.path.join(tmp, "sitecustomize.py"), "w") as f:
+            f.write(SITECUSTOMIZE)
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join([tmp, daemon.TESTS]),
+                   TACTEST_NO_ADDRESS=" ".join(missing))
+        p = subprocess.run([sys.executable, "-c", "from tactest import daemon; print(daemon.LOOPBACK_NET)"],
+                           env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(p.returncode, 0, p.stdout.decode())
+        return p.stdout.decode().strip()
+
+    def test_one_missing_address_turns_it_off(self):
+        """A partial setup: 127.0.0.2 is local, but test_author_fallback binds 127.0.11.5."""
+        for missing in ("127.0.0.2", "127.0.11.5"):
+            with self.subTest(missing=missing):
+                self.assertEqual(self.loopback_net([missing]), "False")
+
+    @needs_loopback_net
+    def test_all_addresses(self):
+        self.assertEqual(self.loopback_net([]), "True")
 
 
 class LoopbackSkips(unittest.TestCase):

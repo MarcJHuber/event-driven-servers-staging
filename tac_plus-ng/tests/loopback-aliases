@@ -22,10 +22,21 @@ addrs() {
 	echo "$named" | grep -v '\.0$'
 }
 
+aliases() {
+	for a in $(addrs | sort -u); do
+		[ "$a" = 127.0.0.1 ] || echo "$a"
+	done
+}
+
+# tactest/daemon.py: LOOPBACK_NET checks that each of these addresses can be bound
+if [ "$1" = --list ]; then
+	aliases
+	exit 0
+fi
+
 have=$(ifconfig lo0)
 n=0
-for a in $(addrs | sort -u); do
-	[ "$a" = 127.0.0.1 ] && continue
+for a in $(aliases); do
 	case "$have" in *"inet $a "*) continue ;; esac	# keep the netmask of an address that lo0 has
 	ifconfig lo0 inet "$a/32" alias
 	n=$((n + 1))
