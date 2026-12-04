@@ -581,13 +581,17 @@ def ldap_message(sock):
 class HoldingProxy:
     """A TCP proxy to slapd that holds the answer to a search with `hold` in its request.
 
-    The proxy gives the held answer to the client before it sends the next
-    search on, so the late answer arrives before the answer to that search.
+    The proxy gives the held answer to the client before it sends on the first
+    search that comes `delay` seconds or more after the held search. The late
+    answer thus arrives after the client stopped its wait, and before the
+    answer to that search. `released` keeps the delay of each held answer.
     """
 
-    def __init__(self, port, hold):
+    def __init__(self, port, hold, delay):
         self.upstream = ("127.0.0.1", port)
         self.hold = hold.encode()
+        self.delay = delay
+        self.released = []
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.url = f"ldap://127.0.0.1:{self.sock.getsockname()[1]}"
         threading.Thread(target=self.accept, daemon=True).start()
@@ -602,7 +606,7 @@ class HoldingProxy:
             except OSError:
                 return
             server = socket.create_connection(self.upstream)
-            state = {"ids": set(), "held": [], "lock": threading.Lock()}
+            state = {"ids": set(), "held": [], "since": 0.0, "lock": threading.Lock()}
             threading.Thread(target=self.to_server, args=(client, server, state), daemon=True).start()
             threading.Thread(target=self.to_client, args=(server, client, state), daemon=True).start()
 
@@ -612,9 +616,11 @@ class HoldingProxy:
             with state["lock"]:
                 if op == 0x63 and self.hold in data:      # SearchRequest
                     state["ids"].add(msgid)
-                elif op == 0x63 and state["held"]:
+                    state["since"] = time.monotonic()
+                elif op == 0x63 and state["held"] and time.monotonic() - state["since"] >= self.delay:
                     client.sendall(b"".join(state["held"]))
                     state["held"].clear()
+                    self.released.append(time.monotonic() - state["since"])
             server.sendall(data)
         server.close()
 
@@ -1149,6 +1155,7 @@ class LdapMt(LdapTests, DaemonTestCase):
         late-parent, late-parent in l3. The proxy holds the answer for
         late-slow longer than LDAP_TIMEOUT, so only late-slow is lost.
         """
+        timeout = 1
         def group(name, extra=""):
             return (f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: groupOfNames\nobjectClass: extensibleObject\n"
                     f"cn: {name}\nmember: cn=nobody,{BASE}\n{extra}")
@@ -1163,13 +1170,15 @@ class LdapMt(LdapTests, DaemonTestCase):
         for walk, ldif in (("memberOf", memberof), ("groupOfNames", member)):
             with self.subTest(walk=walk):
                 slapd = self.slapd(ldif)
-                proxy = HoldingProxy(slapd.port, f"cn=late-slow,ou=groups,{BASE}")
+                proxy = HoldingProxy(slapd.port, f"cn=late-slow,ou=groups,{BASE}", timeout)
                 self.addCleanup(proxy.close)
-                module = self.module(proxy.url, '\t\tsetenv LDAP_TIMEOUT = "1"\n')
+                module = self.module(proxy.url, f'\t\tsetenv LDAP_TIMEOUT = "{timeout}"\n')
                 d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
                 with d.connect(timeout=30.0) as c:
                     r = c.ascii_login("late", "latepw")
                 self.assertEqual((r.status_name, r.server_msg), ("PASS", "l3\n"), r)
+                self.assertEqual(len(proxy.released), 1, proxy.released)
+                self.assertGreaterEqual(proxy.released[0], timeout)
 
     def test_request_without_a_user_name(self):
         """No or an empty user name: FAIL, and the backend answers the next request.
