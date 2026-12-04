@@ -72,6 +72,7 @@ static struct {
     int sock;
     int done;			// users that ended, at most the users of this worker
     int dying;
+    int dying_sent;		// spawnd has dropped this worker and its users: send no more SCM_DONE
     int scheduled;		// retry_waiting() runs each RETRY_SECONDS
     int closed;			// scm_spawnd_closed(): the descriptor can be in use for something else
 } waiting = {.sock = -1 };
@@ -90,6 +91,7 @@ static int send_waiting(void)
     struct scm_data sd = {.type = waiting.dying ? SCM_DYING : SCM_DONE,.count = waiting.dying ? 0 : waiting.done };
     if ((waiting.done || waiting.dying) && common_data.scm_send_msg(waiting.sock, &sd, -1))
 	return is_full() ? 0 : -1;
+    waiting.dying_sent |= waiting.dying;
     waiting.done = waiting.dying = 0;
     return 0;
 }
@@ -121,6 +123,8 @@ static int send_counted(int sock, int done, int dying)
 {
     if (waiting.closed)
 	return -1;
+    if (waiting.dying_sent)
+	return 0;
     waiting.sock = sock;
     waiting.done += done;
     waiting.dying |= dying;
@@ -151,6 +155,11 @@ int scm_send_done(int sock)
 int scm_send_dying(int sock)
 {
     return send_counted(sock, 0, 1);
+}
+
+int scm_dying_waits(void)
+{
+    return waiting.dying;
 }
 
 int scm_recv_msg(int sock, struct scm_data_accept *sd, size_t sd_len, int *fd)

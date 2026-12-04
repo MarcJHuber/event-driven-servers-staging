@@ -102,6 +102,16 @@ static void cleanup_spawnd(struct context *ctx __attribute__((unused)), int cur 
     set_proctitle(ACCEPT_NEVER);
 }
 
+// The worker retires. spawnd drops it and its users at SCM_DYING: keep the socket open until SCM_DYING is sent.
+static void retire_spawnd(void)
+{
+    if (common_data.users_cur && scm_dying_waits()) {
+	die_when_idle = -1;
+	set_proctitle(ACCEPT_NEVER);
+    } else
+	cleanup_spawnd(ctx_spawnd, -1);
+}
+
 static int compare_session(const void *a, const void *b)
 {
     int x = ((tac_session *) a)->session_id, y = ((tac_session *) b)->session_id;
@@ -321,7 +331,7 @@ static void periodics(struct context *ctx, int cur __attribute__((unused)))
     }
 
     if (die_when_idle)
-	cleanup_spawnd(ctx, -1 /* unused */ );
+	retire_spawnd();
 
     expire_dynamic_users(config.default_realm);
     expire_dynamic_acls(config.default_realm);
@@ -533,7 +543,7 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
 	die_when_idle = 1;
 
     if (ctx_spawnd && die_when_idle)
-	cleanup_spawnd(ctx_spawnd, 0);
+	retire_spawnd();
 }
 
 // Drop the connection from the event loop: the caller can still use ctx (tac_read() after a reply).
@@ -579,7 +589,7 @@ union proxy_addr {
 
 //
 
-static void cleanup_px(struct context_px *ctx, int cur)
+static void cleanup_px(struct context_px *ctx, int cur __attribute__((unused)))
 {
     io_sched_drop(ctx->io, ctx);
     io_close(ctx->io, ctx->sock);
@@ -590,7 +600,7 @@ static void cleanup_px(struct context_px *ctx, int cur)
     free(ctx);
 
     if (ctx_spawnd && die_when_idle)
-	cleanup_spawnd(ctx_spawnd, cur);
+	retire_spawnd();
 }
 
 static void try_raw(struct context_px *ctx, int cur __attribute__((unused)))
@@ -1908,7 +1918,7 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 	users_dec();
 
 	if (ctx_spawnd && die_when_idle)
-	    cleanup_spawnd(ctx_spawnd, -1);
+	    retire_spawnd();
 	return;
     }
 

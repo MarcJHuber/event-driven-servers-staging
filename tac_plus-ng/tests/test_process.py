@@ -1581,14 +1581,16 @@ class SigtermBeforeExecv(DaemonTestCase):
 
 
 class DoneMessagesWaitForSpawnd:
-    """A worker tells spawnd with SCM_DONE that a user is gone. When the socket to spawnd was full, the message was lost.
+    """A worker tells spawnd with SCM_DONE that a user is gone, and with SCM_DYING that it retires.
 
-    The socket of the worker does not block. spawnd then counted users that were gone, for ever, and used
-    them to choose a worker and for "users max". Here USERS connections end while spawnd is stopped.
+    When the socket to spawnd was full, the message was lost. The socket of the worker does not block.
+    spawnd then counted users that were gone, and used them to choose a worker and for "users max".
+    Here USERS connections end while spawnd is stopped.
     Mixed into a DaemonTestCase, also for tac_plus in test_tac_plus.py.
     """
 
     USERS = 1000
+    RETIRE = 10  # "retire timeout": it ends while spawnd is stopped
 
     def wait_count(self, d, pid, want, timeout):
         deadline = time.monotonic() + timeout
@@ -1596,7 +1598,8 @@ class DoneMessagesWaitForSpawnd:
             select.select([], [], [], 0.05)
         return d.users(pid)
 
-    def test_done_messages_wait_for_spawnd(self):
+    def fill_socket_to_spawnd(self, body):
+        """Stop spawnd and end USERS of USERS + 1 connections: their SCM_DONE messages fill the socket."""
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         # the worker raises its limit to hard and takes hard / 4 users (SCM_MAX)
         if hard != resource.RLIM_INFINITY and hard < 4 * (self.USERS + 1):
@@ -1609,7 +1612,7 @@ class DoneMessagesWaitForSpawnd:
         with a, b:
             if a.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) >= 512 * self.USERS:
                 self.skipTest("the socket to spawnd holds all %d messages" % self.USERS)
-        d = self.start_daemon(self.CONFIG, spawnd="\tspawn { users max = %d }\n" % (2 * self.USERS))
+        d = self.start_daemon(body, spawnd="\tspawn { users max = %d }\n" % (2 * self.USERS))
         (worker,) = d.workers()
         # the limit of spawnd, which the worker gets: the select backend (IO_POLL_MECHANISM=16) sets it to FD_SETSIZE
         limit = resource.prlimit(worker, resource.RLIMIT_NOFILE)[1]
@@ -1625,6 +1628,10 @@ class DoneMessagesWaitForSpawnd:
         for c in conns[1:]:  # conns[0] stays: a count sent twice would show
             c.close()
         self.assertEqual(self.wait_count(d, worker, 1, 10.0), 1)
+        return d, worker, conns[0]
+
+    def test_done_messages_wait_for_spawnd(self):
+        d, worker, _ = self.fill_socket_to_spawnd(self.CONFIG)
         # spawnd is stopped and messages wait: the worker must not try again without a pause
         cpu = cpu_seconds(worker)
         select.select([], [], [], 2.0)
@@ -1634,6 +1641,42 @@ class DoneMessagesWaitForSpawnd:
         select.select([], [], [], 2.5)  # more than two retries
         self.assertEqual(d.users(d.pid), 1, "the worker sent the count again")
         self.assertEqual(list(d.workers()), [worker], "the worker was replaced")
+
+    def retired(self, pid):
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return b"dying when idle" in f.read()
+
+    def retire_while_spawnd_stopped(self):
+        """The retire timeout ends while SCM_DONE messages fill the socket: SCM_DYING has to wait."""
+        start = time.monotonic()
+        d, worker, conn = self.fill_socket_to_spawnd(self.CONFIG + "\tretire timeout = %d\n" % self.RETIRE)
+        if time.monotonic() - start >= self.RETIRE - 1:
+            self.skipTest("the socket was not full before the retire timeout")
+        d.baseline.forget(worker)
+        deadline = time.monotonic() + self.RETIRE + 10
+        while not self.retired(worker):
+            self.assertLess(time.monotonic(), deadline, "the worker did not retire")
+            select.select([], [], [], 0.05)
+        return d, worker, conn
+
+    def wait_exit(self, pid, timeout):
+        deadline = time.monotonic() + timeout
+        while alive(pid) and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        return alive(pid)
+
+    def test_dying_message_waits_for_spawnd(self):
+        d, worker, conn = self.retire_while_spawnd_stopped()
+        os.kill(d.pid, signal.SIGCONT)
+        # spawnd drops a worker and its users at SCM_DYING
+        self.assertEqual(self.wait_count(d, d.pid, 0, 5.0), 0, "spawnd still counts the users of the retired worker")
+        conn.close()
+        self.assertFalse(self.wait_exit(worker, 5.0), "the retired worker did not exit when idle")
+
+    def test_retired_worker_exits_while_spawnd_stopped(self):
+        _, worker, conn = self.retire_while_spawnd_stopped()
+        conn.close()
+        self.assertFalse(self.wait_exit(worker, 5.0), "a waiting SCM_DYING kept the idle worker alive")
 
 
 @unittest.skipUnless(LINUX, "processes are found through /proc")
