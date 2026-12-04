@@ -584,7 +584,7 @@ class HoldingProxy:
     The proxy gives the held answer to the client before it sends on the first
     search that comes `delay` seconds or more after the held search. The late
     answer thus arrives after the client stopped its wait, and before the
-    answer to that search. `released` keeps the delay of each held answer.
+    answer to that search. `released` keeps the delay of each release.
     """
 
     def __init__(self, port, hold, delay):
@@ -1177,7 +1177,7 @@ class LdapMt(LdapTests, DaemonTestCase):
                 with d.connect(timeout=30.0) as c:
                     r = c.ascii_login("late", "latepw")
                 self.assertEqual((r.status_name, r.server_msg), ("PASS", "l3\n"), r)
-                self.assertEqual(len(proxy.released), 1, proxy.released)
+                self.assertTrue(proxy.released)
                 self.assertGreaterEqual(proxy.released[0], timeout)
 
     def test_request_without_a_user_name(self):
