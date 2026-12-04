@@ -43,7 +43,7 @@ import tempfile
 import time
 import unittest
 
-from tactest import LINUX, SOURCE, DaemonTestCase, cpu_seconds, features, radius, tacacs, tls
+from tactest import LINUX, SOURCE, DaemonTestCase, cpu_seconds, features, needs_loopback_net, radius, tacacs, tls
 from tactest.daemon import parse_only
 
 TLS_REALM = """
@@ -187,6 +187,7 @@ class TacacsOverTls(TlsTestCase):
         self.assertEqual(self.device_and_transport(self.connect_tls()),
                          {"tactest-device": "certnas", "tactest-transport": "tls"})
 
+    @needs_loopback_net
     def test_device_by_address_without_client_certificate(self):
         """Only where the device of the address doesn't ask for one (tls.peer.cert.validation = none)."""
         self.assertEqual(self.device_and_transport(self.connect_tls(client=None, source="127.0.0.9")),
@@ -195,6 +196,7 @@ class TacacsOverTls(TlsTestCase):
     def test_no_client_certificate_is_refused_by_default(self):
         self.assertRefused(lambda: self.connect_tls(client=None))
 
+    @needs_loopback_net
     def test_unknown_certificate_name_falls_back_to_the_address(self):
         self.assertEqual(self.device_and_transport(self.connect_tls(client="nobody", source="127.0.0.9")),
                          {"tactest-device": "ipnas", "tactest-transport": "tls"})
@@ -233,6 +235,7 @@ class TacacsOverTls(TlsTestCase):
                          {"tactest-device": "localhost", "tactest-transport": "tcp"})
 
 
+@needs_loopback_net
 class PeerCertSan(TlsTestCase):
     """The subjectAltNames of a client certificate select the device; a DNS name in there crashed the worker.
 
@@ -689,6 +692,7 @@ class RadiusOverDtls(TlsTestCase):
                                             (radius.ACCT_STATUS_TYPE, struct.pack("!I", 1))])
         self.assertEqual(r.code_name, "Accounting-Response", r)
 
+    @needs_loopback_net
     def test_plain_radius_on_the_dtls_listener_gets_no_answer(self):
         """The same request that the plain UDP listener accepts."""
         plain = self.radius("radsecret", source="127.0.0.9")
@@ -706,10 +710,12 @@ class RadiusDtlsAutoDetect(RadiusOverDtls):
 
     test_plain_radius_on_the_dtls_listener_gets_no_answer = None    # the port takes plain RADIUS too
 
+    @needs_loopback_net
     def test_plain_radius_on_the_same_port(self):
         c = self.radius("radsecret", listener="dtls", source="127.0.0.9")
         self.assertEqual(c.access_request("alice", "alicepw", message_authenticator=True).code_name, "Access-Accept")
 
+    @needs_loopback_net
     def test_datagram_the_dtls_check_refuses_keeps_the_least_recently_used_connection(self):
         """Only a record that accept_control_check_tls() takes for DTLS skips the RADIUS length check."""
         self.assertDatagramsKeepTheConnection(self.CONFIG, (
@@ -764,6 +770,7 @@ class RadiusOverDtlsPsk(TlsTestCase):
                 self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")
 
 
+@needs_loopback_net
 class DtlsAutoDetectWithoutContext(TlsTestCase):
     """"tls = auto" in a realm without a certificate or a PSK: the worker cannot take DTLS."""
 
@@ -842,6 +849,7 @@ class DtlsMinimumVersionRealmAutoDetect(DtlsMinimumVersion):
             self.request("plain", "-dtls1")
 
 
+@needs_loopback_net
 class DtlsAutoDetectWithoutVersions(TlsTestCase):
     """Realm auto-detection on a plain UDP listener, "tls psk = yes" and no certificate: no DTLS versions."""
 
@@ -933,6 +941,7 @@ class PeerCloses(TlsTestCase):
         self.idle_after(c.close)
 
 
+@needs_loopback_net
 class PeerCertSanValidation(TlsTestCase):
     """tls.peer.cert.san.validation = yes: an IP address SAN selects a device only if it is the peer's address.
 
