@@ -6779,10 +6779,13 @@ static void tls_fatal(tac_realm *r, char *fmt, ...) __attribute__((noreturn, for
 // A TLS setup error ends the configuration. The message names the realm.
 static void tls_fatal(tac_realm *r, char *fmt, ...)
 {
-    char msg[PATH_MAX + 1024];	// a path and the OpenSSL reason
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(msg, sizeof(msg), fmt, ap);
+    int len = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    char *msg = alloca(len > 0 ? len + 1 : 1);	// a long value, e.g. of "tls ciphers", must not cut off the OpenSSL reason
+    va_start(ap, fmt);
+    vsnprintf(msg, len > 0 ? len + 1 : 1, fmt, ap);
     va_end(ap);
     report(NULL, LOG_ERR, ~0, "realm %s: %s", r->name.txt, msg);
     tac_exit(EX_CONFIG);
@@ -7103,6 +7106,7 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
     if (common_data.parse_only)
 	common_data.debug |= DEBUG_PARSE_FLAG;
 
+    ERR_clear_error();		// older errors, e.g. of OSSL_PROVIDER_load() of the "legacy" provider in main()
     SSL_CTX *ctx = SSL_CTX_new(dtls ? DTLS_server_method() : TLS_server_method());
     if (!ctx) {
 	report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_new: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
@@ -7214,7 +7218,7 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		}
 	    }
 	    if (!leaf)
-		tls_fatal(r, "tls cert-file: no certificate from the URI matches the key");
+		tls_fatal(r, "tls cert-file: no certificate from the URI matches the key of %s \"%s\"", key_directive, tls_location(r->tls_key));
 	    ERR_clear_error();	// older errors, e.g. from the key checks of the other certificates
 	    if (SSL_CTX_use_certificate(ctx, leaf) != 1)
 		tls_fatal(r, "tls cert-file: SSL_CTX_use_certificate: %s", tls_error());
@@ -7263,7 +7267,8 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	    if (r->tls_cert && r->tls_key && strcmp(r->tls_cert, r->tls_key))
 		tls_fatal(r, "tls cert-file \"%s\" and tls key-file \"%s\": SSL_CTX_check_private_key: %s", tls_location(r->tls_cert),
 			  tls_location(r->tls_key), tls_error());
-	    tls_fatal(r, "%s \"%s\": SSL_CTX_check_private_key: %s", key_directive, r->tls_cert ? tls_location(r->tls_cert) : "", tls_error());
+	    tls_fatal(r, "%s \"%s\": SSL_CTX_check_private_key: %s", key_directive, tls_location(r->tls_cert ? r->tls_cert : r->tls_key ? r->tls_key : ""),
+		      tls_error());
 	}
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000

@@ -1466,6 +1466,13 @@ class Pkcs11(TlsTestCase):
         code, out = self.parse(self.uri(self.ca.server[0]), self.uri(self.ca.server[1]), passphrase="4321")
         self.assertEqual(code, 78, out)
 
+    def test_certificate_uri_without_the_certificate_of_the_key_file(self):
+        """"no certificate from the URI matches the key" did not name the key file."""
+        other = self.ca.issue("other-uri-leaf", "/CN=other.tactest")
+        code, out = self.parse(self.uri(other[0]), self.ca.server[1])
+        self.assertEqual(code, 78, out)
+        self.assertIn('tls cert-file: no certificate from the URI matches the key of tls key-file "%s"' % self.ca.server[1], out)
+
     def test_key_of_a_certificate_uri_without_a_key_file(self):
         """Without "tls key-file", the key comes from the "tls cert-file" URI; the message named "tls key-file"."""
         code, out = parse_realm(self.ca, tls_realm(cert=self.uri(self.ca.server[0]), passphrase="1234"))
@@ -1728,6 +1735,37 @@ class TlsSetupError(TlsTestCase):
         self.assertEqual(code, 78, out)
         self.assertIn('realm default: tls cert-file "%s" and tls key-file "%s": SSL_CTX_check_private_key: ' % (self.ca.server[0], other[1]),
                       out)
+
+    def test_parse_only_prints_the_reason_without_the_legacy_provider(self):
+        """main() loads the "legacy" provider if it can; its error stayed in the OpenSSL queue for the first TLS message."""
+        empty = self.ca.path("no-modules")
+        os.makedirs(empty, exist_ok=True)
+        old = os.environ.get("OPENSSL_MODULES")
+        os.environ["OPENSSL_MODULES"] = empty
+        try:
+            code, out = parse_realm(self.ca, tls_realm(**self.MISSING))
+        finally:
+            if old is None:
+                del os.environ["OPENSSL_MODULES"]
+            else:
+                os.environ["OPENSSL_MODULES"] = old
+        self.assertEqual(code, 78, out)
+        line = [l for l in out.splitlines() if self.MISSING_KEY in l]
+        self.assertEqual(len(line), 1, out[-800:])
+        self.assertIn("No such file or directory", line[0])
+
+    def test_parse_only_names_a_key_file_without_a_certificate(self):
+        code, out = parse_realm(self.ca, tls_realm(key=self.ca.server[1]))
+        self.assertEqual(code, 78, out)
+        self.assertIn('realm default: tls key-file "%s": SSL_CTX_check_private_key: ' % self.ca.server[1], out)
+
+    def test_parse_only_prints_the_reason_after_a_long_cipher_list(self):
+        """The message had a buffer of PATH_MAX + 1024 bytes, so a long value cut off the OpenSSL reason."""
+        ciphers = ":".join("NOSUCH%04d" % i for i in range(600))
+        code, out = parse_realm(self.ca, tls_realm(cert=self.ca.server[0], key=self.ca.server[1]) + '\ttls ciphers = "%s"\n' % ciphers)
+        self.assertEqual(code, 78, out[-500:])
+        self.assertIn("SSL_CTX_set_cipher_list: error:", out)
+        self.assertIn("no cipher match", out)
 
     def test_parse_only_prints_a_certificate_file_that_is_not_pem(self):
         crt = self.ca.path("not-pem.crt")
