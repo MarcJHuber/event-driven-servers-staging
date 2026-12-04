@@ -1841,11 +1841,10 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 	    rxt = lookup_hosttree(r);
 	    if (rxt) {
 		struct in6_addr agg_addr = ctx->device_addr;
-		if (check_aggregate(r, &agg_addr, S_device)) {
-		    h = radix_lookup(rxt, &agg_addr, NULL);
-		    if (h)
-			complete_host(h);
-		}
+		check_aggregate(r, &agg_addr, S_device);
+		h = radix_lookup(rxt, &agg_addr, NULL);
+		if (h)
+		    complete_host(h);
 	    }
 	}
     }
