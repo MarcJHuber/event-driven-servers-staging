@@ -758,9 +758,14 @@ static int set_rad_user(tac_session *session, char *info)
 static void chap_helper(tac_session *session, enum token *res, enum hint_enum *hint, char **resp)
 {
     if (session->user) {
-	if (session->mavisauth_res != S_unknown)
+	if (session->mavisauth_res == S_permit) {
+	    // the MAVIS answer, too, goes through the ruleset
+	    *res = check_access(session, NULL, session->user->passwd[PW_CHAP]->value, hint, resp);
+	    user_expiry_check(res, session->user, hint);
+	} else if (session->mavisauth_res != S_unknown) {
 	    *res = session->mavisauth_res;
-	else if (session->user->passwd[PW_CHAP]->type != S_clear) {
+	    *hint = (*res == S_error) ? hint_backend_error : hint_failed;
+	} else if (session->user->passwd[PW_CHAP]->type != S_clear) {
 	    *hint = hint_no_cleartext;
 	} else {
 	    struct iovec iov[3] = {

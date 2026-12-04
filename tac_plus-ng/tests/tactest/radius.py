@@ -56,10 +56,12 @@ CODES = {1: "Access-Request", 2: "Access-Accept", 3: "Access-Reject", 4: "Accoun
 # attributes
 USER_NAME = 1
 USER_PASSWORD = 2
+CHAP_PASSWORD = 3
 FRAMED_IP_ADDRESS = 8
 REPLY_MESSAGE = 18
 ACCT_STATUS_TYPE = 40
 ACCT_SESSION_ID = 44
+CHAP_CHALLENGE = 60
 MESSAGE_AUTHENTICATOR = 80
 
 HEADER_LEN = 20
@@ -253,6 +255,15 @@ class Client:
         req.attributes = [(USER_NAME, _b(user)),
                           (USER_PASSWORD, encrypt_password(password, self.secret, req.authenticator))]
         req.attributes += [(t, _b(v)) for t, v in attributes]
+        return self.exchange(req, message_authenticator)
+
+    def chap_request(self, user, password, ppp_id=1, message_authenticator=False):
+        """Access-Request with CHAP (RFC 2865 5.3, 5.40): CHAP-Password is the id and MD5(id + secret + challenge)."""
+        challenge = os.urandom(16)
+        response = hashlib.md5(bytes([ppp_id]) + _b(password) + challenge).digest()
+        req = Packet(ACCESS_REQUEST)
+        req.attributes = [(USER_NAME, _b(user)), (CHAP_PASSWORD, bytes([ppp_id]) + response),
+                          (CHAP_CHALLENGE, challenge)]
         return self.exchange(req, message_authenticator)
 
     def accounting_request(self, attributes, message_authenticator=False):

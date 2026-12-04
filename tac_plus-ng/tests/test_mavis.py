@@ -1230,23 +1230,52 @@ class MustChangeWithoutDialog(DaemonTestCase):
 
 
 
-@unittest.skipUnless(shutil.which("perl"), "the backend is a Perl script")
-class ChapBackend(DaemonTestCase):
-    """mavis_tacplus-ng-demo-chap.pl checks the CHAP response from the CHALLENGE attribute (password "demo")."""
-
-    CONFIG = """
+CHAP_BACKEND = """
 	mavis module = external {
 		exec = "%s" "perl" "-I%s" "%s"
 	}
 	chap backend = mavis
+	include = "%s"
+	device radius-nas {
+		address = 127.0.0.6
+		key = tactest
+		radius.key = radsecret
+	}
 	user alice { }
 """ % (shutil.which("perl"), os.path.join(SOURCE, "mavis", "perl"),
-       os.path.join(SOURCE, "mavis", "perl", "mavis_tacplus-ng-demo-chap.pl")) + PERMIT
+       os.path.join(SOURCE, "mavis", "perl", "mavis_tacplus-ng-demo-chap.pl"),
+       os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg"))
+
+
+@unittest.skipUnless(shutil.which("perl"), "the backend is a Perl script")
+class ChapBackend(DaemonTestCase):
+    """mavis_tacplus-ng-demo-chap.pl checks the CHAP response from the CHALLENGE attribute (password "demo")."""
+
+    CONFIG = CHAP_BACKEND + PERMIT
+    UDP = True
 
     def test_backend_checks_the_response(self):
         for password, status in (("demo", "PASS"), ("wrong", "FAIL")):
             with self.subTest(password=password):
                 self.assertEqual(self.connect().chap("alice", password).status_name, status)
+        self.wait_log("authentication", "chap login succeeded")
+        self.assertNotIn("no such user", self.daemon.read_log("authentication"))
+
+    def test_radius(self):
+        for password, code in (("demo", "Access-Accept"), ("wrong", "Access-Reject")):
+            with self.subTest(password=password):
+                c = self.radius("radsecret", source="127.0.0.6")
+                r = c.chap_request("alice", password, message_authenticator=True)
+                self.assertEqual(r.code_name, code, r)
+
+    def test_ruleset_applies(self):
+        """The ruleset denies: the CHAP answer of the backend alone does not log in."""
+        d = self.start_daemon(CHAP_BACKEND + "\truleset {\n\t\trule { script { deny } }\n\t}\n", udp=True)
+        with self.subTest(protocol="tacacs"), d.connect() as c:
+            self.assertEqual(c.chap("alice", "demo").status_name, "FAIL")
+            d.wait_log("authentication", "\tchap login denied by ACL")
+        with self.subTest(protocol="radius"), d.radius("radsecret", source="127.0.0.6") as c:
+            self.assertEqual(c.chap_request("alice", "demo", message_authenticator=True).code_name, "Access-Reject")
 
     def test_no_challenge_fails_before_the_backend(self):
         """The START data has the id and a 15-byte response: no challenge, no MAVIS query."""
