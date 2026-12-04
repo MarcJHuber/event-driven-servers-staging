@@ -16,7 +16,7 @@
 
 #include "tacng_crypt.h"
 
-static char *encrypt_secret(const char *plain, const char *master, char version)
+static char *encrypt_tacng(const char *plain, const char *master, char version)
 {
     size_t n = strlen(plain), total = TACNG_CRYPT_HEADER + n + TACNG_CRYPT_TAG;
     unsigned char key[32], *buf = NULL;
@@ -66,7 +66,16 @@ int main(int argc, char **argv)
     }
 
     if (argc < 2 ||argc > 4 || (strcmp(argv[1], "-e") && strcmp(argv[1], "-d"))) {
-	fprintf(stderr, "Usage: %s [ -v ] ( -e | -d )\n", prog);
+	fprintf(stderr, "Usage: %s [ -v <n> ] ( -e | -d ) [ <masterkey> [ <secret> ] ]\n"
+		"\nOptions:\n"
+		" -v <n>    sets the number of iterations PKCS5_PBKDF2_HMAC() will use when\n"
+		"           encrypting. <n> can a number from 1 to for and defaults to 4.\n"
+		"           n=1: %d, n=2: %d, n=3: %d, n=4: %d iterations.\n"
+		"           The output will reflect this number after the \"$tacng$\" prefix.\n\n"
+		" -e        encrypts\n\n"
+		" -d        decrypts\n\n"
+		" <masterkey> and <secret> can be set interactively or via the command line.\n",
+		prog, 37500 << 1, 37500 << 2, 37500 << 3, 37500 << 4);
 	return 1;
     }
     int decrypt = !strcmp(argv[1], "-d");
@@ -100,7 +109,7 @@ int main(int argc, char **argv)
     input = p ? strdup(p) : NULL;
     if (p)
 	OPENSSL_cleanse(p, strlen(p));
-    out = input ? (decrypt ? decrypt_secret(input, master) : encrypt_secret(input, master, version)) : NULL;
+    out = input ? (decrypt ? decrypt_tacng(input, master) : encrypt_tacng(input, master, version)) : NULL;
     OPENSSL_cleanse(master, strlen(master));
     free(master);
     if (input) {

@@ -1480,6 +1480,8 @@ void complete_host(tac_host *h)
 	    h->tls_server_cert_type[1] = h->parent->tls_server_cert_type[1];
 	    h->tls_server_cert_type_len = h->parent->tls_server_cert_type_len;
 	}
+	HS(type6key, NULL);
+	HS(tacngkey, NULL);
 #endif
 
 #undef HS

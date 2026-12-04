@@ -248,6 +248,7 @@ struct tac_host {
     size_t tls_client_cert_type_len;
     size_t tls_server_cert_type_len;
     char *type6key;
+    char *tacngkey;
 #endif
 };
 
@@ -503,7 +504,6 @@ struct realm {
     char *tls_psk_hint;
     enum token tls_psk_key_exchange;
     str_t crl_basedir;
-    char *tacngkey;
 #endif
     u_int debug;
     int rulecount;

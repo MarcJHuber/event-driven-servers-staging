@@ -96,6 +96,7 @@
 #include "mavis.h"
 #include "spawnd_headers.h"
 #include "misc/strops.h"
+#include "tac_plus-ng/tacng_crypt.h"
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
@@ -3026,6 +3027,9 @@ void mavis_module_parse_action(mavis_ctx *mcx, struct sym *sym)
 static char *(*type6_decryptfun)(const char *encoded, const char *master_key) = NULL;
 static void (*type6_not_decrypted)(struct mavis_setenv *, int) = NULL;
 static char *type6_masterkey = NULL;
+static char *(*tacng_decryptfun)(const char *encoded, const char *master_key) = NULL;
+static void (*tacng_not_decrypted)(struct mavis_setenv *, int) = NULL;
+static char *tacng_masterkey = NULL;
 
 void mavis_set_type6(char *(*fun)(const char *, const char *), void (*not_decrypted)(struct mavis_setenv *, int key_set), char *master_key)
 {
@@ -3034,14 +3038,26 @@ void mavis_set_type6(char *(*fun)(const char *, const char *), void (*not_decryp
     type6_masterkey = master_key;
 }
 
-static char *mavis_decrypt_type6(char *in)
+void mavis_set_tacng(char *(*fun)(const char *, const char *), void (*not_decrypted)(struct mavis_setenv *, int key_set), char *master_key)
 {
-    return (type6_decryptfun && type6_masterkey) ? type6_decryptfun(in, type6_masterkey) : NULL;
+    tacng_decryptfun = fun;
+    tacng_not_decrypted = not_decrypted;
+    tacng_masterkey = master_key;
 }
 
-int mavis_type6_decrypts(char *in)
+static char *mavis_decrypt_type6_or_tacng(char *in)
 {
-    char *d = mavis_decrypt_type6(in);
+    if (in) {
+	if (!strncmp(in, TACNG_CRYPT_PREFIX, sizeof(TACNG_CRYPT_PREFIX) - 1))
+	    return (tacng_decryptfun && tacng_masterkey) ? tacng_decryptfun(in, tacng_masterkey) : NULL;
+	return (type6_decryptfun && type6_masterkey) ? type6_decryptfun(in, type6_masterkey) : NULL;
+    }
+    return NULL;
+}
+
+int mavis_type6_or_tacng_decrypts(char *in)
+{
+    char *d = mavis_decrypt_type6_or_tacng(in);
     if (!d)
 	return 0;
     free(d);
@@ -3083,7 +3099,7 @@ void mavis_setenv_init(char ***env, struct mavis_setenv *in, int count)
     for (int i = 0; i < count; i++) {
 	free((*env)[i]);
 	int name_len = (int) (strchr(in[i].parsed, '=') - in[i].parsed);
-	char *d = in[i].raw ? mavis_decrypt_type6(in[i].raw) : NULL;
+	char *d = in[i].raw ? mavis_decrypt_type6_or_tacng(in[i].raw) : NULL;
 	if (d) {
 	    size_t len = name_len + strlen(d) + 2;
 	    (*env)[i] = Xcalloc(1, len);
@@ -3091,8 +3107,15 @@ void mavis_setenv_init(char ***env, struct mavis_setenv *in, int count)
 	    free(d);
 	    continue;
 	}
-	if (in[i].raw && type6_not_decrypted)
-	    type6_not_decrypted(&in[i], type6_masterkey != NULL);
+	if (in[i].raw) {
+	     if (!strncmp(in[i].raw, TACNG_CRYPT_PREFIX, sizeof(TACNG_CRYPT_PREFIX) - 1)) {
+		if (tacng_not_decrypted)
+		     tacng_not_decrypted(&in[i], tacng_masterkey != NULL);
+	     } else {
+		if (type6_not_decrypted)
+		     type6_not_decrypted(&in[i], type6_masterkey != NULL);
+	     }
+	}
 	(*env)[i] = Xstrdup(in[i].parsed);
     }
 }

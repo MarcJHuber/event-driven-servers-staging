@@ -25,7 +25,7 @@ int derive(const char *master, const unsigned char *salt, unsigned char *key, ch
     return PKCS5_PBKDF2_HMAC(master, strlen(master), salt, 16, iter, EVP_sha256(), 32, key) == 1;
 }
 
-char *decrypt_secret(const char *encoded, const char *master)
+char *decrypt_tacng(const char *encoded, const char *master)
 {
     unsigned char key[32], *buf = NULL;
     char *plain = NULL, *canonical = NULL;

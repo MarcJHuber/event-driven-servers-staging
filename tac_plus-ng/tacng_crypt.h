@@ -7,6 +7,6 @@
 #define TACNG_CRYPT_HEADER 28
 #define TACNG_CRYPT_TAG 16
 
-char *decrypt_secret(const char *encoded, const char *master);
+char *decrypt_tacng(const char *encoded, const char *master);
 int derive(const char *master, const unsigned char *salt, unsigned char *key, char version);
 #endif
