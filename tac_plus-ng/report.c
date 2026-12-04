@@ -79,6 +79,15 @@ void report(tac_session *session, int priority, int level, char *fmt, ...)
     if (session && session->ctx && session->ctx->device_addr_ascii.txt)
 	device_addr = session->ctx->device_addr_ascii.txt;
 
+    if (common_data.parse_only && priority <= LOG_ERR) {
+	// "-P": an error is printed whatever stderr is (a tty, a pipe, a file), as a syntax error is
+	fprintf(stderr, "%s\n", msg);
+	fflush(stderr);
+	if (common_data.syslog_dflt)
+	    syslog(priority, "%s %s%s", device_addr, priority == LOG_ERR ? "Error: " : "", msg);
+	return;
+    }
+
     if ((common_data.debug & level) || (session && (session->debug & level))) {
 	if (common_data.debug & DEBUG_TACTRACE_FLAG) {
 	    fprintf(stderr, "%s %s\n", device_addr, msg);
