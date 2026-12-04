@@ -212,6 +212,17 @@ class ErrorLine(unittest.TestCase):
         self.assert_error_line({"main.cfg": self.HEAD + "\tprofile p { }\n\tprofile p { }\n}\n"},
                                "main.cfg", 4, "already defined at line 3")
 
+    def test_error_with_debug_output(self):
+        """With "-d" and stderr not a terminal, report_cfg_error() sent a syntax error of "-P" to syslog only."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "main.cfg")
+            with open(path, "w") as f:
+                f.write(self.HEAD + "\tbogus = 1\n}\n")
+            code, out = parse_only(path, options=("-d", "2"))
+        self.assertGreater(code, 0, out)
+        self.assertIn("main.cfg:3: ", out)
+        self.assertEqual(out.count("but got 'bogus'"), 1, out)
+
     def test_error_on_the_first_line_of_an_included_file(self):
         self.assert_error_line({"main.cfg": self.HEAD + "\tinclude = $TMP/inc.cfg\n}\n", "inc.cfg": "bogus\n"},
                                "inc.cfg", 1, "but got 'bogus'")

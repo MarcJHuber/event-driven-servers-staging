@@ -1284,7 +1284,8 @@ void report_cfg_error(int priority, int level, char *fmt, ...)
     }
 
     if ((common_data.debug & level) /*|| common_data.parse_only */ ) {
-	if (common_data.debugtty || common_data.debugstderr) {
+	// "-P" prints an error on stderr also when stderr is not a terminal
+	if (common_data.debugtty || common_data.debugstderr || (common_data.parse_only && (priority & LOG_PRIMASK) != LOG_DEBUG)) {
 	    fprintf(stderr, "%ld: %s\n", (long int) common_data.pid, msg);
 	    fflush(stderr);
 	} else
