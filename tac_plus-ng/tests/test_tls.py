@@ -2134,6 +2134,48 @@ class ChildRealmTlsSettings(TlsTestCase):
         d = self.start("\ttls sni required = yes\n", child, {"tls": "tls = yes realm = child"})
         self.assertTrue(self.connect_tls(daemon=d).pap("alice", "alicepw").ok)
 
+    def test_parse_only_loads_the_ca_file_of_a_child(self):
+        """A child without a certificate of its own took the contexts of its parent and did not load its tls ca-file."""
+        code, out = parse_realm(self.ca, TLS_REALM % self.paths + '\trealm child {\n\t\ttls ca-file = "/nonexistent/child-ca.pem"\n\t}\n')
+        self.assertEqual(code, 78, out[-500:])
+        self.assertIn('realm child: tls ca-file "/nonexistent/child-ca.pem": SSL_CTX_load_verify_locations: ', out)
+
+    def test_ca_file_of_a_child(self):
+        """The child checks a client certificate with its own tls ca-file and the parent with its own; both use the certificate of the parent."""
+        other = tls.CA(type(self).__name__ + "-other-ca")
+        self.addCleanup(other.remove)
+        other_cert = other.issue("certnas", "/CN=certnas.tactest")
+        d = self.start(TLS_REALM % self.paths, '\t\ttls ca-file = "%s"\n' % other.cert,
+                       {"tls": "tls = yes", "child": "tls = yes realm = child"})
+
+        def login(listener, cert):
+            return self.connect(daemon=d, listener=listener, tls=self.ca.context(cert), server_hostname="localhost",
+                                timeout=10.0).pap("alice", "alicepw")
+
+        self.assertTrue(login("child", other_cert).ok)
+        self.assertRefused(lambda: login("child", self.certs["certnas"]), login=lambda r: r)
+        self.assertTrue(login("tls", self.certs["certnas"]).ok)
+        self.assertRefused(lambda: login("tls", other_cert), login=lambda r: r)
+
+    def test_ca_file_of_a_child_with_the_server_chain_of_the_parent(self):
+        """The parent sends an intermediate CA that OpenSSL takes from its tls ca-file; the child sends it too."""
+        sub = self.ca.issue("server-sub", "/O=tactest/CN=tactest server sub", ca=True)
+        leaf = self.ca.issue("sub-server", "/O=tactest/CN=localhost", server=True, san="IP:127.0.0.1, IP:::1, DNS:localhost",
+                             issuer=sub)
+        bundle = self.ca.path("root-and-sub.crt")
+        with open(bundle, "w") as out, open(self.ca.cert) as root, open(sub[0]) as f:
+            out.write(root.read() + f.read())
+        other = tls.CA(type(self).__name__ + "-chain-ca")
+        self.addCleanup(other.remove)
+        other_cert = other.issue("certnas", "/CN=certnas.tactest")
+        child = '\t\ttls ca-file = "%s"\n\t\trealm grandchild {\n\t\t\ttls ca-file = "%s"\n\t\t}\n' % (other.cert, other.cert)
+        d = self.start(tls_realm(cert=leaf[0], key=leaf[1], ca=bundle), child,
+                       {"tls": "tls = yes", "child": "tls = yes realm = child", "grandchild": "tls = yes realm = grandchild"})
+        for listener, cert in (("tls", self.certs["certnas"]), ("child", other_cert), ("grandchild", other_cert)):
+            with self.subTest(listener=listener):
+                c = self.connect(daemon=d, listener=listener, tls=self.ca.context(cert), server_hostname="localhost", timeout=10.0)
+                self.assertTrue(c.pap("alice", "alicepw").ok)
+
 
 class RecordSizeLimitCase(TlsTestCase):
     """record_size_limit (RFC 8449) through the custom extension of enable_server_record_size_limit().

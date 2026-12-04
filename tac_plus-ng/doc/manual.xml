@@ -142,6 +142,9 @@
       <para><literal>-P</literal> also loads the TLS files of each realm
       (<literal>tls cert-file</literal>, <literal>tls key-file</literal>,
       <literal>tls cert-chain</literal>, <literal>tls ca-file</literal>).
+      A realm without a certificate of its own and without a certificate
+      of a parent realm does not use its <literal>tls ca-file</literal>,
+      so <literal>-P</literal> does not load it.
       A file that does not load is a configuration error: <literal>-P</literal>
       prints the realm, the directive, the file and the OpenSSL reason on
       standard error and exits with code 78 (<literal>EX_CONFIG</literal>).</para>
@@ -2108,6 +2111,7 @@ mavis user filter = __internal__username_acl__ </screen>
             </para>
             <para>Specifies a file with the CAs to use for client verification.</para>
             <para>If you're using a PKCS#11 provider this is where you place the CA url (needs to start with <literal>pkcs11:</literal></para>
+            <para>A realm without a certificate of its own uses the TLS context of its parent. If such a realm has a <literal>tls ca-file</literal> of its own, it gets TLS contexts of its own: they have the certificate, the key and the chain of the parent, and the CAs of this file. The other TLS settings of these contexts come from the realm, as for a realm with a certificate of its own. For example, <literal>tls ciphers</literal> has the default value if the realm does not set it.</para>
           </listitem>
           <listitem>
             <para>

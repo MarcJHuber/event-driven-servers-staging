@@ -475,7 +475,9 @@ void complete_realm(tac_realm *r)
 	report(NULL, LOG_ERR, ~0, "realm %s: \"tls cert-chain\" needs \"tls cert-file\" in the same realm", r->name.txt);
 	tac_exit(EX_CONFIG);
     }
-    if (has_key) {
+    // a "tls ca-file" of its own: contexts of its own, with the certificate of the parent
+    int own_ca = !has_key && r->tls_cafile && rp && rp->tls && rp->dtls;
+    if (has_key || own_ca) {
 	if (!r->tls)
 	    r->tls = ssl_init(r, 0, 0);
 	if (!r->dtls)
@@ -7074,6 +7076,23 @@ static int add_intermediates_from_pem(SSL_CTX *ctx, const char *pem_path) {
 static int enable_server_record_size_limit(SSL_CTX *);
 #endif
 
+// the certificate, the key and the chain of src, for a realm without a certificate of its own
+static int use_certificate_of(SSL_CTX *ctx, SSL_CTX *src)
+{
+    X509 *cert = SSL_CTX_get0_certificate(src);
+    EVP_PKEY *key = SSL_CTX_get0_privatekey(src);
+    STACK_OF(X509) *chain = NULL;
+    if (!cert || !key || SSL_CTX_use_certificate(ctx, cert) != 1 || SSL_CTX_use_PrivateKey(ctx, key) != 1
+	|| !SSL_CTX_get0_chain_certs(src, &chain) || (chain && !SSL_CTX_set1_chain(ctx, chain)))
+	return 0;
+#ifdef SSL_CTX_set1_chain_cert_store
+    // without a chain, OpenSSL builds it at the handshake from the store of src, not from the CAs of this realm
+    return SSL_CTX_set1_chain_cert_store(ctx, SSL_CTX_get_cert_store(src));
+#else
+    return 1;
+#endif
+}
+
 static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 {
     u_int debug_old = common_data.debug;
@@ -7149,6 +7168,14 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 #endif
 	)
 	    SSL_CTX_set_client_CA_list(ctx, SSL_load_client_CA_file(r->tls_cafile)); // mTLS
+
+	if (!r->tls_key && !r->tls_cert) {	// the realm of the certificate: its store also completes the chain
+	    tac_realm *kr = r->parent;
+	    while (!kr->tls_key && !kr->tls_cert)
+		kr = kr->parent;
+	    if (!use_certificate_of(ctx, dtls ? kr->dtls : kr->tls))
+		tls_fatal(r, "tls ca-file: the certificate of realm %s: %s", kr->name.txt, tls_error());
+	}
 
 	// Key
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
