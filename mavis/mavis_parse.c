@@ -3071,7 +3071,7 @@ static void wipe_free(char *s)
 }
 
 // type 6 only check, the result is not used; a tacng value has no backslash, so do not route this through the wrapper
-int mavis_type6_decrypts(char *in)
+static int mavis_type6_decrypts(char *in)
 {
     char *d = mavis_decrypt_type6(in);
     if (!d)
@@ -3080,7 +3080,8 @@ int mavis_type6_decrypts(char *in)
     return 1;
 }
 
-void mavis_setenv_add(struct mavis_setenv **in, int *count, struct sym *sym, char *name, struct sym *as_written)
+// as_written is NULL for a value from an alias: the alias has only the tokens as the parser read them
+static void mavis_setenv_add(struct mavis_setenv **in, int *count, struct sym *sym, char *name, struct sym *as_written)
 {
     size_t name_len = strlen(name);
     size_t len = name_len + strlen(sym->buf) + 2;
@@ -3101,9 +3102,35 @@ void mavis_setenv_add(struct mavis_setenv **in, int *count, struct sym *sym, cha
     e->parsed = Xcalloc(1, len);
     snprintf(e->parsed, len, "%s=%s", name, sym->buf);
     // mavis_setenv_init() decrypts it with the final key; a read that ends at an escaped quote is no type 6 value
-    e->raw = as_written->tin == sym->tin ? Xstrdup(as_written->buf) : NULL;
+    e->raw = !as_written ? Xstrdup(sym->buf) : as_written->tin == sym->tin ? Xstrdup(as_written->buf) : NULL;
     e->file = Xstrdup(sym->filename ? sym->filename : "");
     e->line = sym->line;
+}
+
+void mavis_setenv_parse(struct sym *sym, struct mavis_setenv **in, int *count)
+{
+    sym_get(sym);
+    size_t l = strlen(sym->buf);
+    char name[l + 1];
+    memcpy(name, sym->buf, l + 1);
+    // a copy of sym shares the token list of an alias, and its read would free that list
+    int alias = sym->token_chain != NULL;
+    struct sym as_written = *sym;
+    if (!alias) {
+	as_written.noescape = 1;
+	sym_get(&as_written);
+	if (as_written.code == S_equal)
+	    sym_get(&as_written);
+	// a type 6 value can end with a backslash, so read it without escape processing
+	if (mavis_type6_decrypts(as_written.buf))
+	    sym->noescape = 1;
+    }
+    sym_get(sym);
+    if (sym->code == S_equal)
+	sym_get(sym);
+    mavis_setenv_add(in, count, sym, name, alias ? NULL : &as_written);
+    sym->noescape = 0;
+    sym_get(sym);
 }
 
 void mavis_setenv_init(char ***env, struct mavis_setenv *in, int count)

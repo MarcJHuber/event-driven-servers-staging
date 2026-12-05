@@ -1925,6 +1925,13 @@ class SetenvType6(DaemonTestCase):
         d = self.start_daemon(self.module(TYPE6_ALICEPW) + "\ttype6-key = demo\n")
         self.assertEqual(self.child_value(d), "alicepw")
 
+    def test_directive_in_an_alias(self):
+        """The read of the value as written used the token list of the alias after the list was freed."""
+        module = self.module(TYPE6_ALICEPW).replace("\t\tsetenv TACTEST_SECRET = '%s'" % TYPE6_ALICEPW, "\t\tSECRETENV")
+        d = self.start_daemon("\talias SECRETENV { setenv TACTEST_SECRET = '%s' }\n" % TYPE6_ALICEPW + module
+                              + "\ttype6-key = demo\n")
+        self.assertEqual(self.child_value(d), "alicepw")
+
     def test_value_with_a_backslash(self):
         d = self.start_daemon("\ttype6-key = demo\n" + self.module(TYPE6_NASKEY))
         self.assertEqual(self.child_value(d), "naskey")
@@ -2012,21 +2019,22 @@ class SetenvType6Mt(DaemonTestCase):
 
     CONFIG = None
 
-    def child_env(self, value, key_first=False, key="demo"):
+    def child_env(self, value, key_first=False, key="demo", alias=False):
         key = "\ttype6-key = %s\n" % key
         profile = self.scratch_file("profile", "{ }")
         dump = profile + ".env"
         backend = self.scratch_file("backend.py", "import json, os, sys\nwith open(sys.argv[2], 'w') as f:\n"
                                     "    json.dump({k: v for k, v in os.environ.items() if k.startswith('TACTEST_')}, f)\n"
                                     + MT_BACKEND)
-        d = self.start_daemon((key if key_first else "") + """
+        setenv = "setenv TACTEST_SECRET = '%s'" % value
+        d = self.start_daemon((key if key_first else "") + ("\talias SECRETENV { %s }\n" % setenv if alias else "") + """
 	mavis module = external-mt {
 		exec = "%s" "%s" "-u" "%s" "%s" "%s"
-		setenv TACTEST_SECRET = '%s'
+		%s
 		setenv TACTEST_PLAIN = 'next'
 	}
-""" % (sys.executable, sys.executable, backend, profile, dump, value) + ("" if key_first else key) + BACKEND + PERMIT,
-                              debug=DEBUG_MAVIS)
+""" % (sys.executable, sys.executable, backend, profile, dump, "SECRETENV" if alias else setenv) + ("" if key_first else key)
+                              + BACKEND + PERMIT, debug=DEBUG_MAVIS)
         self.started = d
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
@@ -2035,6 +2043,9 @@ class SetenvType6Mt(DaemonTestCase):
 
     def test_key_after_the_module(self):
         self.assertEqual(self.child_env(TYPE6_ALICEPW), {"TACTEST_SECRET": "alicepw", "TACTEST_PLAIN": "next"})
+
+    def test_directive_in_an_alias(self):
+        self.assertEqual(self.child_env(TYPE6_ALICEPW, alias=True), {"TACTEST_SECRET": "alicepw", "TACTEST_PLAIN": "next"})
 
     def test_value_that_ends_with_a_backslash(self):
         """The parser reads the value as written only if it decrypts with the key known at that time."""
