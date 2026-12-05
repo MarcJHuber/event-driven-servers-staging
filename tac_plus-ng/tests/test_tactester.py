@@ -12,7 +12,9 @@ import hashlib
 import hmac
 import os
 import re
+import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import tempfile
@@ -20,8 +22,9 @@ import threading
 import unittest
 from unittest import mock
 
-from tactest import SOURCE, DaemonTestCase, needs_loopback_net, radius, tactester
+from tactest import SOURCE, DaemonTestCase, needs_loopback_net, radius, tactester, tls
 from tactest.daemon import sanitizer_env
+from test_tls import RADIUS_DEVICES, RADSEC, TLS_REALM, TlsTestCase
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 SECRET = "radsecret"
@@ -322,6 +325,128 @@ class MalformedReply(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             lines = run_tactester(self, tmp, self.ADDRESS, port, "-m", "authc", "-u", "alice", "-p", "alicepw")
         self.assertEqual(lines, ["authc ack", "Message-Authenticator=...", "Reply-Message="])
+
+
+@unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
+@unittest.skipUnless(tls.openssl_available(), "no openssl command for the server certificate")
+class TlsVersion(unittest.TestCase):
+    """conn_connect() set the TLS version of each protocol on the context after SSL_new(), so it had no effect."""
+
+    ADDRESS = "127.0.0.1"
+    CLIENT = """
+id = tactester {
+	server @PROTOCOL@ {
+		protocol = @PROTOCOL@
+		destination address = @ADDRESS@
+		destination port = @PORT@
+		timeout = 5
+		retry = 0@ALPN@
+	}
+}
+"""
+
+    def negotiated(self, protocol, maximum=ssl.TLSVersion.TLSv1_3, alpn=None):
+        """The TLS version of the handshake of tactester with a server that accepts TLS 1.2 up to maximum.
+
+        The reason of the server's handshake error instead, e.g. ["UNSUPPORTED_PROTOCOL"].
+        """
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.maximum_version = maximum
+        if alpn:
+            ctx.set_alpn_protocols([alpn])
+        ctx.load_cert_chain(*tls.self_signed(tmp, "server", "/CN=localhost"))
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(sock.close)
+        sock.bind((self.ADDRESS, 0))
+        sock.listen(1)
+        sock.settimeout(30)
+        versions = []
+
+        def serve():
+            conn, _ = sock.accept()
+            try:
+                with ctx.wrap_socket(conn, server_side=True) as tls_conn:
+                    versions.append(tls_conn.version())
+            except ssl.SSLError as e:
+                versions.append(e.reason)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        cfg = os.path.join(tmp, "tactester.cfg")
+        with open(cfg, "w") as f:
+            f.write(self.CLIENT.replace("@PROTOCOL@", protocol).replace("@ADDRESS@", self.ADDRESS)
+                    .replace("@PORT@", str(sock.getsockname()[1]))
+                    .replace("@ALPN@", "\n\t\ttls alpn = " + alpn if alpn else ""))
+        # the server closes after the handshake: only a refusal needs the result of tactester (self.client)
+        self.client = subprocess.run([tactester.binary(), "-C", cfg, "-s", protocol, "-m", "authc", "-u", "alice",
+                                      "-p", "alicepw"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL, timeout=30, env=sanitizer_env(), check=False)
+        t.join(30)
+        return versions
+
+    def assertSetupFailed(self):
+        out = self.client.stdout.decode("utf-8", "replace")
+        self.assertEqual(self.client.returncode, 255, out)
+        self.assertIn("Connection setup failed", out)
+
+    def test_radius_tls_is_tls12(self):
+        self.assertEqual(self.negotiated("radius.tls"), ["TLSv1.2"])
+
+    def test_tacacs_tls_is_tls13(self):
+        self.assertEqual(self.negotiated("tacacs.tls"), ["TLSv1.3"])
+        self.assertEqual(self.negotiated("tacacs.tls", maximum=ssl.TLSVersion.TLSv1_2), ["UNSUPPORTED_PROTOCOL"])
+        self.assertSetupFailed()
+
+    def test_radius_1_1_over_tls_is_tls13_or_later(self):
+        """RFC 9765 3.4: RADIUS/1.1 needs TLS 1.3 or later; the daemon refuses it over TLS 1.2."""
+        self.assertEqual(self.negotiated("radius.tls", alpn="radius/1.1"), ["TLSv1.3"])
+        self.assertEqual(self.negotiated("radius.tls", maximum=ssl.TLSVersion.TLSv1_2, alpn="radius/1.1"),
+                         ["UNSUPPORTED_PROTOCOL"])
+        self.assertSetupFailed()
+
+
+@unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
+class RadiusOverTlsWithCertificates(TlsTestCase):
+    """The radius.tls and radius.dtls servers of the sample tactester.cfg, and radius.tls with "tls alpn = radius/1.1"."""
+
+    LISTEN = {"tls": "tls = yes aaa.protocol = radius.tls", "dtls": "protocol = UDP tls = yes aaa.protocol = radius.dtls"}
+    BODY = TLS_REALM + RADIUS_DEVICES + RADSEC
+    CLIENT = """
+id = tactester {
+	include = "@DICTIONARY@"
+	server s {
+		protocol = @PROTOCOL@
+		destination address = @ADDRESS@
+		destination port = @PORT@
+		tls cert-file = "%s"
+		tls key-file = "%s"
+		tls ca-file = "%s"
+		tls sni = localhost
+		timeout = 5
+		retry = 0@ALPN@
+	}
+}
+"""
+
+    def login(self, protocol, alpn):
+        client = self.CLIENT % (self.certs["certnas"][0], self.certs["certnas"][1], self.ca.cert)
+        client = client.replace("@PROTOCOL@", protocol).replace("@ALPN@", "\n\t\ttls alpn = radius/1.1" if alpn else "")
+        port = self.daemon.ports["tls" if protocol == "radius.tls" else "dtls"]
+        return run_tactester(self, self.daemon.tmp, self.daemon.address, port, "-m", "authc", "-u", "alice",
+                             "-p", "alicepw", client=client, server="s")
+
+    def test_access_accept(self):
+        # not radius.dtls with radius/1.1: with OpenSSL 4 it gets DTLS 1.3, where the daemon misses the request
+        for protocol, alpn in (("radius.tls", False), ("radius.tls", True), ("radius.dtls", False)):
+            with self.subTest(protocol=protocol, alpn=alpn):
+                lines = self.login(protocol, alpn)
+                self.assertEqual(lines[0], "authc ack", lines)
+                self.assertIn("Reply-Message=certnas", lines)
+                # RADIUS/1.1 has no Message-Authenticator (RFC 9765 5.2): the daemon took the ALPN
+                self.assertEqual("Message-Authenticator=..." in lines, not alpn, lines)
 
 
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")

@@ -156,6 +156,11 @@ void conn_set_tls_alpn(struct conn *conn, char *alpn)
     memcpy(conn->alpn + 1, alpn, conn->alpn_len - 1);
 }
 
+int conn_is_radius11(struct conn *conn)
+{
+    return conn->alpn && conn->alpn_len == 11 && !memcmp(conn->alpn, "\012radius/1.1", 11);
+}
+
 void conn_set_tls_cert(struct conn *conn, char *cert)
 {
     if (conn->client_cert)
@@ -528,6 +533,35 @@ int conn_connect(struct conn *conn)
     SSL_CTX_set_options(conn->ctx, SSL_OP_NO_QUERY_MTU);
     X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(conn->ctx), X509_V_FLAG_PARTIAL_CHAIN);
 
+    // on the context before SSL_new(), which copies it
+    int stream = conn->socket_type == SOCK_STREAM, version = 0;
+    switch (conn->tls_version) {
+    case 0x10:
+	version = stream ? TLS1_VERSION : DTLS1_VERSION;
+	break;
+    case 0x12:
+	version = stream ? TLS1_2_VERSION : DTLS1_2_VERSION;
+	break;
+    case 0x13:
+#ifdef DTLS1_3_VERSION
+	version = stream ? TLS1_3_VERSION : DTLS1_3_VERSION;
+#else
+	if (!stream)
+	    return conn_connect_fail(conn);
+	version = TLS1_3_VERSION;
+#endif
+	break;
+    default:
+	;
+    }
+    int max_version = version;
+    if (conn_is_radius11(conn)) {	// TLS 1.3 or later as the daemon requires it, DTLS 1.2 or later as the daemon accepts it
+	version = stream ? TLS1_3_VERSION : DTLS1_2_VERSION;
+	max_version = 0;	// the highest version of OpenSSL
+    }
+    if (version && (!SSL_CTX_set_min_proto_version(conn->ctx, version) || !SSL_CTX_set_max_proto_version(conn->ctx, max_version)))
+	return conn_connect_fail(conn);
+
     if (conn_apply_tls_options(conn)) {
 	return conn_connect_fail(conn);
     }
@@ -601,42 +635,6 @@ int conn_connect(struct conn *conn)
 
     if (conn_update_timeout(conn))
 	return conn_connect_fail(conn);
-
-    if (conn->socket_type == SOCK_STREAM)
-	switch (conn->tls_version) {
-	case 0x10:
-	    SSL_CTX_set_min_proto_version(conn->ctx, TLS1_VERSION);
-	    SSL_CTX_set_max_proto_version(conn->ctx, TLS1_VERSION);
-	    break;
-	case 0x12:
-	    SSL_CTX_set_min_proto_version(conn->ctx, TLS1_2_VERSION);
-	    SSL_CTX_set_max_proto_version(conn->ctx, TLS1_2_VERSION);
-	    break;
-	case 0x13:
-	    SSL_CTX_set_min_proto_version(conn->ctx, TLS1_3_VERSION);
-	    SSL_CTX_set_max_proto_version(conn->ctx, TLS1_3_VERSION);
-	    break;
-	default:
-	    ;
-    } else
-	switch (conn->tls_version) {
-	case 0x10:
-	    SSL_CTX_set_min_proto_version(conn->ctx, DTLS1_VERSION);
-	    SSL_CTX_set_max_proto_version(conn->ctx, DTLS1_VERSION);
-	    break;
-	case 0x12:
-	    SSL_CTX_set_min_proto_version(conn->ctx, DTLS1_2_VERSION);
-	    SSL_CTX_set_max_proto_version(conn->ctx, DTLS1_2_VERSION);
-	    break;
-#ifdef DTLS1_3_VERSION
-	case 0x13:
-	    SSL_CTX_set_min_proto_version(conn->ctx, DTLS1_3_VERSION);
-	    SSL_CTX_set_max_proto_version(conn->ctx, DTLS1_3_VERSION);
-	    break;
-#endif
-	default:
-	    ;
-	}
 
     SSL_set_num_tickets(conn->ssl, 0);
     int res = SSL_connect(conn->ssl);
