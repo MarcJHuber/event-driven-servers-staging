@@ -343,6 +343,7 @@ static int get_decrypt_values(void)
 	}
     }
     decrypt_free_values();
+    tacng_crypt_forget();	// a MAVIS profile can bring a tacng-key of its own
     return res;
 }
 #else
@@ -743,6 +744,9 @@ void init_mcx(tac_realm *r)
     if (r->realms)
 	for (rb_node_t * rbn = RB_first(r->realms); rbn; rbn = RB_next(rbn))
 	    init_mcx(RB_payload(rbn, tac_realm *));
+#ifdef WITH_SSL
+    tacng_crypt_forget();
+#endif
 }
 
 void drop_mcx(tac_realm *r)

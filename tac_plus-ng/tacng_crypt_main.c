@@ -111,6 +111,7 @@ int main(int argc, char **argv)
     if (p)
 	OPENSSL_cleanse(p, strlen(p));
     out = input ? (decrypt ? decrypt_tacng(input, master) : encrypt_tacng(input, master, version)) : NULL;
+    tacng_crypt_forget();
     OPENSSL_cleanse(master, strlen(master));
     free(master);
     if (input) {

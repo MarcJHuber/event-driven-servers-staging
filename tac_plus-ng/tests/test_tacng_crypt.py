@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 
 from tactest import DaemonError, DaemonTestCase, Stub, config, features
@@ -269,3 +270,54 @@ class SetenvTacng(DaemonTestCase):
         self.assertEqual(set(self.reports(d)), {SETENV_NO_KEY})
 
 
+
+
+@unittest.skipUnless("openssl" in features(), "tacng-crypt needs a build with OpenSSL")
+class TacngUserProfile(DaemonTestCase):
+    """The tacng-key of the realm decrypts a tacng-crypt value of a MAVIS user profile, at each answer."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + "\ttacng-key = demo\n"
+
+    def setUp(self):
+        super().setUp()
+        Stub(self.daemon).set(users={"alice": {"password": "alicepw", "profile": "{ enable 15 = tacng '%s' }" % ENABLEPW_TACNG}})
+
+    def test_tacng_enable(self):
+        for _ in range(3):
+            self.assertEqual(self.connect().enable("enablepw", user="alice").status_name, "PASS")
+
+    def test_tacng_enable_with_the_encrypted_text_fails(self):
+        self.assertEqual(self.connect().enable(ENABLEPW_TACNG, user="alice").status_name, "FAIL")
+
+
+
+# "naskey" and "secret1", encrypted with the tacng-key "demo" (version 4, 600000 iterations)
+NASKEY_TACNG_4 = r"$tacng$4$UbX+U+wZzh+P91iBCl4yWFBU0h+P0XXZ5DuM9yj/khl2Rur5zNSP0UxtySQNYQWlXYE="
+SECRET1_TACNG_4 = r"$tacng$4$EgfkCI68h5p/5YSZwOCemN94eF+/72FPis3M2p4JVYYPW4LAd43wvrcEoXl9eRou8dSx"
+
+
+@unittest.skipUnless("openssl" in features(), "tacng-crypt needs a build with OpenSSL")
+class TacngSharedValue(unittest.TestCase):
+    """Copies of one tacng-crypt value have one salt: the daemon derives their key once in a parse."""
+
+    COPIES = 20
+
+    def parse_seconds(self, values):
+        devices = "".join("\tdevice nas%d {\n\t\taddress = 127.0.1.%d\n\t\tkey = tacng '%s'\n\t}\n"
+                          % (n, n + 1, value) for n, value in enumerate(values))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "tacng.cfg")
+            with open(path, "w") as f:
+                f.write(PARSE % ("\ttacng-key = demo\n" + devices))
+            start = time.monotonic()
+            code, out = parse_only(path, timeout=300)
+            seconds = time.monotonic() - start
+        self.assertEqual(code, 0, out)
+        return seconds
+
+    def test_copies_of_two_values(self):
+        two = self.parse_seconds((NASKEY_TACNG_4, SECRET1_TACNG_4))
+        # one value after the other: a list of one key would derive each copy again
+        many = self.parse_seconds((NASKEY_TACNG_4, SECRET1_TACNG_4) * self.COPIES)
+        # each copy with a key derivation of its own takes about COPIES times as long as two values
+        self.assertLess(many, 3 * two, "2 values: %.2f s, %d copies of each: %.2f s" % (two, self.COPIES, many))

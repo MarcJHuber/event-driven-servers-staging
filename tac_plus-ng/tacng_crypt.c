@@ -25,6 +25,59 @@ int derive(const char *master, const unsigned char *salt, unsigned char *key, ch
     return PKCS5_PBKDF2_HMAC(master, strlen(master), salt, 16, iter, EVP_sha256(), 32, key) == 1;
 }
 
+// the keys that decrypt_tacng() derived since the last tacng_crypt_forget(), the last used first
+#define DERIVED_KEYS 64
+static struct derived_key {
+    char *master;
+    unsigned char salt[16];
+    char version;
+    unsigned char key[32];
+} derived_keys[DERIVED_KEYS];
+static int derived_keys_count = 0;
+
+// copies of one value have the same salt: derive their key once, PBKDF2 is slow on purpose
+static int derive_cached(const char *master, const unsigned char *salt, unsigned char *key, char version)
+{
+    struct derived_key d;
+    int i = 0;
+    while (i < derived_keys_count && (derived_keys[i].version != version || memcmp(derived_keys[i].salt, salt, sizeof d.salt)
+				      || strcmp(derived_keys[i].master, master)))
+	i++;
+    if (i < derived_keys_count)
+	d = derived_keys[i];
+    else {
+	if (!derive(master, salt, key, version))
+	    return 0;
+	d.master = strdup(master);
+	if (!d.master)
+	    return 1;
+	memcpy(d.salt, salt, sizeof d.salt);
+	d.version = version;
+	memcpy(d.key, key, sizeof d.key);
+	if (i == DERIVED_KEYS) {
+	    i--;
+	    OPENSSL_cleanse(derived_keys[i].master, strlen(derived_keys[i].master));
+	    free(derived_keys[i].master);
+	} else
+	    derived_keys_count++;
+    }
+    memmove(derived_keys + 1, derived_keys, i * sizeof d);
+    derived_keys[0] = d;
+    memcpy(key, d.key, sizeof d.key);
+    OPENSSL_cleanse(&d, sizeof d);
+    return 1;
+}
+
+void tacng_crypt_forget(void)
+{
+    for (int i = 0; i < derived_keys_count; i++) {
+	OPENSSL_cleanse(derived_keys[i].master, strlen(derived_keys[i].master));
+	free(derived_keys[i].master);
+    }
+    OPENSSL_cleanse(derived_keys, sizeof derived_keys);
+    derived_keys_count = 0;
+}
+
 char *decrypt_tacng(const char *encoded, const char *master)
 {
     unsigned char key[32], *buf = NULL;
@@ -61,7 +114,7 @@ char *decrypt_tacng(const char *encoded, const char *master)
     if (strcmp(canonical, encoded))
 	goto done;
     n = (size_t) raw - TACNG_CRYPT_HEADER - TACNG_CRYPT_TAG;
-    if (n > TACNG_CRYPT_MAX_SECRET || !derive(master, buf, key, version))
+    if (n > TACNG_CRYPT_MAX_SECRET || !derive_cached(master, buf, key, version))
 	goto done;
     plain = malloc(n + 1);
     if (!plain)

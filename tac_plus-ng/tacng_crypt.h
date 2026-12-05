@@ -16,5 +16,7 @@
 #define TACNG_CRYPT_TAG 16
 
 char *decrypt_tacng(const char *encoded, const char *master);
+// wipes the derived keys that decrypt_tacng() keeps for copies of a value
+void tacng_crypt_forget(void);
 int derive(const char *master, const unsigned char *salt, unsigned char *key, char version);
 #endif
