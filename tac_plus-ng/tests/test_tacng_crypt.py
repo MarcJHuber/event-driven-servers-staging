@@ -14,7 +14,7 @@ import termios
 import time
 import unittest
 
-from tactest import LINUX, DaemonError, DaemonTestCase, Stub, config, features, sample
+from tactest import LINUX, DaemonError, DaemonTestCase, Stub, config, features, needs_loopback_net, sample
 from tactest.daemon import READY_TIMEOUT, parse_only, prefix, sanitizer_env
 from test_mavis import MT_BACKEND
 
@@ -254,6 +254,7 @@ class TacngCryptProgram(unittest.TestCase):
         self.assertEqual(tacng_crypt("-d", "demo", out.strip()), (0, "x" * 16384 + "\n", ""))
         self.assertEqual(tacng_crypt("-v", "1", "-e", "demo", "x" * 16385), (1, "", "Input too long\n"))
 
+    @unittest.skipUnless(os.path.exists("/dev/full"), "the system has no /dev/full")
     def test_output_that_cannot_be_written_fails(self):
         path = os.path.join(prefix(), "bin", "tacng_crypt")
         with open("/dev/full", "w") as full:
@@ -355,6 +356,7 @@ class Tacng(DaemonTestCase):
     def test_tacng_enable_with_the_encrypted_text_fails(self):
         self.assertEqual(self.connect().enable(ENABLEPW_TACNG, user="alice").status_name, "FAIL")
 
+    @needs_loopback_net
     def test_tacng_device_key(self):
         self.assertTrue(self.connect(source="127.0.0.6", key="naskey").pap("alice", "alicepw").ok)
 
@@ -539,6 +541,7 @@ class TacngUserProfile(DaemonTestCase):
 
 
 @unittest.skipUnless("openssl" in features(), "tacng-crypt needs a build with OpenSSL")
+@needs_loopback_net
 class TacngHostProfile(DaemonTestCase):
     """The tacng-key of a MAVIS host profile decrypts the tacng-crypt values of that profile, also the earlier ones."""
 
