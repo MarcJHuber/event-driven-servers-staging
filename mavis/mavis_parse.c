@@ -2091,8 +2091,7 @@ void sym_normalize_cond_end(struct sym **mysym, mem_t *mem)
     if (*mysym) {
 	if ((*mysym)->filename)
 	    mem_free(mem, &((*mysym)->filename));
-	if ((*mysym)->in)
-	    mem_free(mem, &((*mysym)->in));
+	free((*mysym)->in);	// calloc() in sym_normalize_cond_start(), not in mem
 	mem_free(mem, mysym);
     }
 }
@@ -2232,7 +2231,7 @@ void mavis_cond_optimize(struct mavis_cond **m, mem_t *mem)
 	   && (*m)->m.n == 1) {
 	p = *m;
 	*m = (*m)->m.e[0];
-	free(p);
+	mem_free(mem, &p);
     }
     if (*m)
 	for (int i = 0; i < (*m)->m.n; i++)

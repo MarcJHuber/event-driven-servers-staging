@@ -1373,6 +1373,21 @@ class ProfileConflict(DaemonTestCase):
                 self.assertEqual([e["result"] for e in stub.requests(type="AUTH")], ["ACK", "NAK", "NAK"])
 
 
+class UserProfileWithSubProfile(DaemonTestCase):
+    """A MAVIS user profile cannot define a profile: it would go into the profiles of the realm."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT
+
+    def test_sub_profile_is_refused(self):
+        d = self.start_daemon(self.CONFIG, debug=DEBUG_MAVIS)
+        Stub(d).set(users={"alice": {"password": "pw", "profile": "{ profile { profile sub { } } }"}})
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+        with open(d.stderr_path) as f:
+            self.assertIn("User profiles may not contain sub profiles", f.read())
+
+
 @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
 class MavisAnswerFreed(DaemonTestCase):
     """mavis_switch() and mavis_dacl_switch() freed the MAVIS answer only when a user took it, mavis_ctx_switch() never."""
@@ -1389,8 +1404,8 @@ class MavisAnswerFreed(DaemonTestCase):
         (worker,) = d.workers().items()
         return worker
 
-    def leaked_answers(self, d, worker):
-        """The LeakSanitizer reports of av_new() of the worker, after it exits."""
+    def leaked_answers(self, d, worker, function="av_new"):
+        """The LeakSanitizer reports of function (av_new()) of the worker, after it exits."""
         self.assertEqual(self.worker(d), worker)
         pid, start = worker
         os.kill(pid, signal.SIGTERM)
@@ -1405,7 +1420,7 @@ class MavisAnswerFreed(DaemonTestCase):
         # the configuration pools always leak: a complete, symbolized report has them
         for text in ("ERROR: LeakSanitizer", " in main ", "SUMMARY: AddressSanitizer"):
             self.assertIn(text, report)
-        return [b for b in re.split(r"\n(?=(?:Direct|Indirect) leak)", report) if " in av_new " in b]
+        return [b for b in re.split(r"\n(?=(?:Direct|Indirect) leak)", report) if " in %s " % function in b]
 
     def test_refused_logins_free_the_answer(self):
         d = self.start("")
@@ -1417,6 +1432,17 @@ class MavisAnswerFreed(DaemonTestCase):
                 self.assertEqual(c.pap(user, password).status_name, "FAIL")
         self.assertEqual([e["result"] for e in stub.requests(type="AUTH")], ["ACK", "NAK", "NOTFOUND"])
         self.assertEqual(self.leaked_answers(d, worker), [])
+
+    def test_user_profile_is_freed_with_the_user(self):
+        """The enable passwords and the script of a MAVIS user profile were outside the memory of the user."""
+        d = self.start("")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "profile": "{ profile { enable 15 = clear enablepw script { if (user =~ '^ali') permit } } }"}})
+        worker = self.worker(d)
+        for _ in range(3):
+            with d.connect() as c:
+                self.assertEqual(c.enable("enablepw", user="alice").status_name, "PASS")
+        self.assertEqual(self.leaked_answers(d, worker, "parse_profile_attr"), [])
 
     @needs_loopback_net
     def test_host_lookups_free_the_answer(self):

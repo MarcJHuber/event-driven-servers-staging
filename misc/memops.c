@@ -239,12 +239,13 @@ void *mem_alloc(mem_t * m, size_t size)
 void *mem_destroy(mem_t * m)
 {
     if (m) {
+	// the free functions first: their objects (a regex_t, for example) can be in the memory of m
+	for (u_int i = 0; i < m->arr_count; i++)
+	    m->arr[i].f(m->arr[i].p);
 	if (m->type == M_LIST)
 	    memlist_destroy(m->u.list);
 	else if (m->type == M_POOL)
 	    mempool_destroy(m->u.pool);
-	for (u_int i = 0; i < m->arr_count; i++)
-	    m->arr[i].f(m->arr[i].p);
 	if (m->arr)
 	    free(m->arr);
 	free(m);

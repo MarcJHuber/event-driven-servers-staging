@@ -2594,6 +2594,7 @@ tac_profile *new_profile(mem_t *mem, char *name, tac_realm *r)
     report(NULL, LOG_DEBUG, DEBUG_CONFIG_FLAG, "creating profile %s in realm %s", name, r->name.txt);
 
     profile = (tac_profile *) mem_alloc(mem, sizeof(tac_profile));
+    profile->mem = mem;
     str_set(&profile->name, mem_strdup(mem, name), 0);
     profile->realm = r;
     return profile;
@@ -2674,7 +2675,7 @@ void tac_script_parse(struct sym *sym, struct mavis_action **p, mem_t *mem, tac_
     switch (sym->code) {
     case S_openbra:
 	sym_get(sym);
-	*p = tac_script_parse_r(sym, NULL, 1, realm, user);
+	*p = tac_script_parse_r(sym, mem, 1, realm, user);
 	parse(sym, S_closebra);
 	break;
     case S_equal:
@@ -5534,12 +5535,12 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 		    m->s.rhs =
 			mypcre2_compile((PCRE2_SPTR8) sym->buf,
 				      PCRE2_ZERO_TERMINATED, PCRE2_MULTILINE | common_data.regex_pcre_flags, &errcode, &erroffset, NULL);
-		    mem_add_free(mem, pcre2_code_free, m->s.rhs);
 		    if (!m->s.rhs) {
 			PCRE2_UCHAR buffer[256];
 			pcre2_get_error_message(errcode, buffer, sizeof(buffer));
 			parse_error(sym, "In PCRE2 expression /%s/ at offset %zu: %s", sym->buf, erroffset, buffer);
 		    }
+		    mem_add_free(mem, pcre2_code_free, m->s.rhs);
 		    sym->flag_parse_pcre = 0;
 		    sym_get(sym);
 		    return p ? p : m;
@@ -5549,12 +5550,12 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 		}
 		m->s.rhs = mem_alloc(mem, sizeof(regex_t));
 		errcode = regcomp((regex_t *) m->s.rhs, sym->buf, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
-		mem_add_free(mem, regfree, m->s.rhs);
 		if (errcode) {
 		    char e[160];
 		    regerror(errcode, (regex_t *) m->s.rhs, e, sizeof(e));
 		    parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
 		}
+		mem_add_free(mem, regfree, m->s.rhs);
 		sym_get(sym);
 		return p ? p : m;
 	    }
