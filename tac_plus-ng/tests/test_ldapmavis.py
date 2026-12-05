@@ -2237,6 +2237,45 @@ class LdapPython(LdapTests, DaemonTestCase):
                 self.assertNotEqual(p.returncode, 0, p.stderr.decode())
                 self.assertIn(message, p.stderr.decode())
 
+    def test_printf_filters(self):
+        """%s filters as for the other back-ends (%% is a %, a brace is text); {} filters as before."""
+        ldif = person("pat", "description: 100%\n") + person("brace", "".join(
+            f"description: {value}\n" for value in ("{x}", "{{}}", "{}}", "{!q}")))
+        group = "(&(objectclass=groupOfNames)(member=%s))"
+        user = "(&(objectClass=inetOrgPerson)(uid=%s){})"
+        cases = (("alice", user.format(""), group, "PASS", "netadmins in staff\n"),
+                 ("pat", user.format("(description=100%%)"), group, "PASS", ""),
+                 ("alice", user.format("(description=100%%)"), group, "FAIL", None),
+                 ("alice", user.format(""), group[:-1] + "(!(cn=netadmins)))", "PASS", ""),
+                 ("brace", user.format("(description={x})"), group, "PASS", ""),
+                 ("brace", user.format("(description={{}})"), group, "PASS", ""),
+                 ("brace", user.format("(description={}})"), group, "PASS", ""),
+                 ("brace", user.format("(description={!q})"), group, "PASS", ""),
+                 ("alice", "(&(objectClass=inetOrgPerson)(|(uid={0})(mail={0})))", "(member={})", "PASS",
+                  "netadmins in staff\n"),
+                 ("alice", "(&(objectClass=inetOrgPerson)(uid={0:s}))", group, "PASS", "netadmins in staff\n"))
+        for name, user_filter, group_filter, status, motd in cases:
+            with self.subTest(user_filter=user_filter, group_filter=group_filter):
+                _, d = self.start(ldif=ldif, LDAP_FILTER=user_filter, LDAP_FILTER_GROUP=group_filter)
+                with d.connect() as c:
+                    r = c.ascii_login(name, name + "pw")
+                self.assertEqual(r.status_name, status, r)
+                if motd is not None:
+                    self.assertEqual(r.server_msg, motd, r)
+
+    def test_printf_filter_invalid(self):
+        """A filter with %s must have %s exactly once and no other % conversion, or the back-end stops."""
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("LDAP_", "TLS_", "FLAG_"))}
+        for name in ("LDAP_FILTER", "LDAP_FILTER_GROUP"):
+            for value in ("(&(uid=%s)(cn=%s))", "(&(uid=%s)(cn=%d))", "(uid=%s)(cn=100%)"):
+                with self.subTest(name=name, value=value):
+                    p = subprocess.run([PYTHON, LDAP_PYTHON], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.PIPE,
+                                       env={**clean, "LDAP_HOSTS": "ldap://127.0.0.1:1", name: value},
+                                       timeout=60, check=False)
+                    self.assertNotEqual(p.returncode, 0, p.stderr.decode())
+                    self.assertIn(f"invalid {name}: {value!r}", p.stderr.decode())
+
 
 if __name__ == "__main__":
     unittest.main()

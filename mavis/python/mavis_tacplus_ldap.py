@@ -71,14 +71,19 @@ LDAP_CONNECT_TIMEOUT
 	Timeout for initital connect to remote LDAP server. Default: 5
 
 LDAP_FILTER
-	LDAP search filter; {} is the user name
+	LDAP search filter; {} is the user name (str.format()). A filter
+	with %s is a printf format, as for the other back-ends: %s is the
+	user name, %% is a %, and a brace is a brace. Such a filter must
+	have %s exactly once and no other % conversion, or the back-end
+	stops with a message on stderr.
 	Defaults depend on LDAP_SERVER_TYPE (which is auto-detected):
 	- generic:	"(&(objectclass=posixaccount)(uid={}))"
 	- microsoft:	"(&(objectclass=user)(sAMAccountName={}))"
 
 LDAP_FILTER_GROUP
-	LDAP group search filter
-	Default: "(&(objectclass=groupOfNames)(cn={}))"
+	LDAP group search filter; {} or %s is the DN of the user, then of
+	each group for nested groups, see LDAP_FILTER
+	Default: "(&(objectclass=groupOfNames)(member={}))"
 
 LDAP_USER
 	User DN to use for LDAP bind if server doesn't permit anonymous searches.
@@ -152,13 +157,22 @@ def eval_env(var, dflt):
 	globals()[var] = os.getenv(var) or dflt
 	return globals()[var]
 
+# A filter with %s is a printf format, as for the other back-ends; other filters are for str.format():
+def filter_env(var, dflt):
+	f = eval_env(var, dflt)
+	if f is None or '%s' not in f:
+		return
+	if not re.fullmatch(r'(?:[^%]|%%)*%s(?:[^%]|%%)*', f):
+		sys.exit("invalid {}: {!r} (%s exactly once and no other % conversion; %% for a %)".format(var, f))
+	globals()[var] = re.sub(r'%%|%s', lambda m: '%' if m.group() == '%%' else '{}', f.replace('{', '{{').replace('}', '}}'))
+
 # Environment variable evaluation ############################################
 eval_env('LDAP_BASE', 'dc=example,dc=local')
 eval_env('LDAP_BASE_GROUP', LDAP_BASE)
 eval_env('LDAP_USER', None)
 eval_env('LDAP_PASSWD', None)
-eval_env('LDAP_FILTER', None)
-eval_env('LDAP_FILTER_GROUP', '(&(objectclass=groupOfNames)(member={}))')
+filter_env('LDAP_FILTER', None)
+filter_env('LDAP_FILTER_GROUP', '(&(objectclass=groupOfNames)(member={}))')
 eval_env('LDAP_SCOPE', 'SUBTREE')
 eval_env('LDAP_SCOPE_GROUP', LDAP_SCOPE)
 eval_env('LDAP_SCOPE_POSIXGROUP', LDAP_SCOPE)
