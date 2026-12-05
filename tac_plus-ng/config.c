@@ -7191,6 +7191,7 @@ static int alpn_has(const u_char *list, size_t list_len, const char *proto, size
 static int alpn_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned int inlen, void *arg __attribute__((unused)))
 {
     struct context *ctx = SSL_get_app_data(ssl);
+    ctx->alpn_offered = BISTATE_YES;
     int version = SSL_version(ssl);
     // RFC 9765 3.4: RADIUS/1.1 needs (D)TLS 1.3
     int radius_1_1_ok = (version == TLS1_3_VERSION)
@@ -7464,6 +7465,29 @@ int set_cert_time_check(X509_VERIFY_PARAM *param, const tac_realm *realm)
     return X509_VERIFY_PARAM_clear_flags(param, X509_V_FLAG_NO_CHECK_TIME);
 }
 
+// RFC 9765 3.3.2 Table 2: a server with version "1.1" only closes for a client without ALPN ("Close-S")
+int alpn_radius_1_1_only(tac_realm *r)
+{
+    if (!r->alpn_vec)
+	return 0;
+    for (size_t i = 0; i < r->alpn_vec_len && i + 1 + r->alpn_vec[i] <= r->alpn_vec_len; i += 1 + r->alpn_vec[i])
+	if (!alpn_has(r->alpn_vec + i, 1 + r->alpn_vec[i], ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1))
+	    return 0;
+    return 1;
+}
+
+#ifdef SSL_CLIENT_HELLO_SUCCESS
+static int alpn_missing(struct context *ctx, int *al)
+{
+    if (ctx->alpn_offered == BISTATE_YES || !alpn_radius_1_1_only(ctx->realm))
+	return 0;
+    ctx->hint = "ALPN radius/1.1 required";
+    *al = SSL_AD_NO_APPLICATION_PROTOCOL;
+    return -1;
+}
+
+#endif
+
 static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 {
     struct context *ctx = SSL_get_app_data(ssl);
@@ -7492,6 +7516,10 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
     }
     ctx->sni_passed = BISTATE_YES;
 
+#ifdef SSL_CLIENT_HELLO_SUCCESS
+    if (alpn_missing(ctx, al))
+	return SSL_TLSEXT_ERR_ALERT_FATAL;
+#endif
     return SSL_TLSEXT_ERR_OK;
 
   fatal:
@@ -7502,12 +7530,16 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 
 #if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
 // OpenSSL selects the version before sni_cb(), so select the SNI realm and apply its minimum here.
-static int client_hello_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
+static int client_hello_cb(SSL *ssl, int *al, void *arg)
 {
     struct context *ctx = SSL_get_app_data(ssl);
     const unsigned char *ext;
     size_t ext_len;
 
+    ctx->alpn_offered =
+	SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &ext, &ext_len) ? BISTATE_YES : BISTATE_NO;
+    if (!arg)
+	return alpn_missing(ctx, al) ? SSL_CLIENT_HELLO_ERROR : SSL_CLIENT_HELLO_SUCCESS;
     if (ctx->udp || !SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &ext, &ext_len))
 	return SSL_CLIENT_HELLO_SUCCESS;
     // RFC 6066 section 3: one host_name entry, as OpenSSL accepts it. sni_cb() refuses the others.
@@ -7760,12 +7792,11 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
 	X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(ctx), X509_V_FLAG_PARTIAL_CHAIN);
 	SSL_CTX_set_alpn_select_cb(ctx, alpn_cb, NULL);
-	if (r->tls_sni_required == TRISTATE_YES) {
-	    SSL_CTX_set_tlsext_servername_callback(ctx, sni_cb);
-#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
-	    SSL_CTX_set_client_hello_cb(ctx, client_hello_cb, NULL);
+#ifdef SSL_CLIENT_HELLO_SUCCESS
+	SSL_CTX_set_client_hello_cb(ctx, client_hello_cb, r->tls_sni_required == TRISTATE_YES ? ctx : NULL);
 #endif
-	}
+	if (r->tls_sni_required == TRISTATE_YES)
+	    SSL_CTX_set_tlsext_servername_callback(ctx, sni_cb);
     }
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
     if (ui_method)
