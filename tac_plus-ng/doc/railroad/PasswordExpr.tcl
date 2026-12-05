@@ -7,7 +7,13 @@ set all_graphs {
         'clear cleartextPassword
       }
       {line
+        '6 ciscoIOSType6Password
+      }
+      {line
         '7 ciscoIOSType7Password
+      }
+      {line
+        'tacng tacngCryptPassword
       }
       {line
         'login

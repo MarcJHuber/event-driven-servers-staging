@@ -70,7 +70,7 @@ int main(int argc, char **argv)
 	fprintf(stderr, "Usage: %s [ -v <n> ] ( -e | -d ) [ <masterkey> [ <secret> ] ]\n"
 		"\nOptions:\n"
 		" -v <n>    sets the number of iterations PKCS5_PBKDF2_HMAC() will use when\n"
-		"           encrypting. <n> can a number from 1 to for and defaults to 4.\n"
+		"           encrypting. <n> can be a number from 1 to 4 and defaults to 4.\n"
 		"           n=1: %d, n=2: %d, n=3: %d, n=4: %d iterations.\n"
 		"           The output will reflect this number after the \"$tacng$\" prefix.\n\n"
 		" -e        encrypts\n\n"

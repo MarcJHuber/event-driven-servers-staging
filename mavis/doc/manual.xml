@@ -749,7 +749,7 @@ cache expire FTP = 0</screen>
               </para>
               <para>Set environment variables.</para>
               <para>If you set a variable more than once, the last value applies.</para>
-              <para>In <emphasis>tac_plus-ng</emphasis> context the value can be type6 encoded.</para>
+              <para>In <emphasis>tac_plus-ng</emphasis> context the value can be a type 6 or a tacng-crypt value.</para>
             </listitem>
             <listitem>
               <para>
@@ -808,7 +808,7 @@ cache expire FTP = 0</screen>
               </para>
               <para>Set environment variables.</para>
               <para>If you set a variable more than once, the last value applies.</para>
-              <para>In <emphasis>tac_plus-ng</emphasis> context the value can be type6 encoded.</para>
+              <para>In <emphasis>tac_plus-ng</emphasis> context the value can be a type 6 or a tacng-crypt value.</para>
             </listitem>
             <listitem>
               <para>

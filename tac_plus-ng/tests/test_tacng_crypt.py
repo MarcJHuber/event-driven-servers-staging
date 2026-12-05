@@ -7,7 +7,7 @@ import tempfile
 import time
 import unittest
 
-from tactest import DaemonError, DaemonTestCase, Stub, config, features
+from tactest import DaemonError, DaemonTestCase, Stub, config, features, sample
 from tactest.daemon import READY_TIMEOUT, parse_only, prefix, sanitizer_env
 
 # "alicepw", encrypted with the tacng-key "demo" (version 1, the fastest key derivation)
@@ -38,6 +38,22 @@ class TacngCryptProgram(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         self.assertTrue(out.startswith("$tacng$1$"), out)
         self.assertEqual(tacng_crypt("-d", "demo", out.strip()), (0, "secret\n", ""))
+
+    def test_examples_of_the_manual(self):
+        screen = sample.manual_screen("tac_plus-ng", "tacng_crypt -e demoMaster").replace("$$", "$")
+        value, plain = re.search(r"tacng_crypt -d demoMaster '([^']*)'\n(.*)\n", screen).groups()
+        self.assertEqual(tacng_crypt("-d", "demoMaster", value), (0, plain + "\n", ""))
+        screen = sample.manual_screen("tac_plus-ng", "tls psk id = myid").replace("$$", "$")
+        value = re.search(r"tls psk key = tacng '([^']*)'", screen).group(1)
+        plain = re.search(r"tls psk key = clear (\S+)", screen).group(1)
+        self.assertEqual(tacng_crypt("-d", "demo", value), (0, plain + "\n", ""))
+
+    def test_usage_of_the_manual(self):
+        screen = sample.manual_screen("tac_plus-ng", "tacng_crypt -e demoMaster").replace("$$", "$")
+        usage = screen.split("# tacng_crypt\n", 1)[1].split("# tacng_crypt -e", 1)[0]
+        code, out, err = tacng_crypt()
+        path = os.path.join(prefix(), "bin", "tacng_crypt")
+        self.assertEqual((code, out, err.replace(path, "tacng_crypt", 1)), (1, "", usage))
 
     def test_short_value_does_not_decrypt(self):
         for value in SHORT_VALUES:

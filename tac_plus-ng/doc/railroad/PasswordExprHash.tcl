@@ -16,7 +16,13 @@ set all_graphs {
         '5 ciscoIOSType5Password
       }
       {line
+        '6 ciscoIOSType6Password
+      }
+      {line
         '7 ciscoIOSType7Password
+      }
+      {line
+        'tacng tacngCryptPassword
       }
       {line
         '8 ciscoIOSType8Password
