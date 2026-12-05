@@ -44,13 +44,14 @@ import shutil
 import signal
 import socket
 import ssl
+import string
 import struct
 import subprocess
 import tempfile
 import time
 import unittest
 
-from tactest import LINUX, SOURCE, DaemonTestCase, cpu_seconds, features, needs_loopback_net, radius, tacacs, tls
+from tactest import LINUX, SOURCE, DaemonTestCase, cpu_seconds, features, needs_loopback_net, radius, sample, tacacs, tls
 from tactest.daemon import binary, parse_only
 
 TACTEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest")
@@ -608,6 +609,11 @@ class TlsRejectReason(TlsTestCase):
 
 
 PSK_KEY = "0123456789abcdef0123456789abcdef"
+# the tacng-crypt PSK example of the manual: the value, the tacng-key and the clear text PSK
+_PSK_EXAMPLE = sample.manual_screen("tac_plus-ng", "tls psk id = myid")
+PSK_TACNG, PSK_TACNG_KEY = re.search(r"tls psk key = tacng '([^']*)' # tacng-crypt, here with \"tacng-key = (\S+)\"",
+                                     _PSK_EXAMPLE).groups()
+PSK_TACNG_CLEAR = re.search(r"tls psk key = clear (\S+)", _PSK_EXAMPLE).group(1)
 
 PSK = """
 	tls psk = yes
@@ -624,8 +630,13 @@ PSK = """
 		tls psk id = psk6
 		tls psk key = 6 '_ifbOASUKMTdIGXHEXTBPDWF[`CeFOBY^GgMVcAbMQAAB' # demoDemoDemoDemo
 	}
+	device psktacng {
+		tls psk id = psktacng
+		tls psk key = tacng '%s'
+	}
 	type6-key = demo
-""" % PSK_KEY
+	tacng-key = %s
+""" % (PSK_KEY, PSK_TACNG, PSK_TACNG_KEY)
 
 
 class Psk(TlsTestCase):
@@ -664,6 +675,12 @@ class Psk(TlsTestCase):
 
     def test_type6_psk_encrypted_text_is_refused(self):
         self.assertRefused(lambda: self.connect_psk("psk6", b"_ifbOASUKMTdIGXHEXTBPDWF[`CeFOBY^GgMVcAbMQAAB".hex()))
+
+    def test_tacng_psk_of_the_manual(self):
+        self.assertTrue(self.connect_psk("psktacng", PSK_TACNG_CLEAR.encode().hex()).pap("alice", "alicepw").ok)
+
+    def test_tacng_psk_encrypted_text_is_refused(self):
+        self.assertRefused(lambda: self.connect_psk("psktacng", PSK_TACNG.replace("$$", "$").encode().hex()))
 
     def test_wrong_psk_is_refused(self):
         self.assertRefused(lambda: self.connect_psk(key="00" * 16))
@@ -2007,7 +2024,8 @@ class TlsSetupError(TlsTestCase):
         """ssl_init() did not check SSL_CTX_use_psk_identity_hint(): OpenSSL refuses a hint of more than 256 bytes."""
         for length, code in ((256, 0), (257, 78)):
             with self.subTest(length=length):
-                rc, out = parse_realm(self.ca, PSK + '\ttls psk hint = "%s"\n' % ("h" * length))
+                # PSK is template text for start_daemon(); parse_realm() writes it as it is
+                rc, out = parse_realm(self.ca, string.Template(PSK).substitute() + '\ttls psk hint = "%s"\n' % ("h" * length))
                 self.assertEqual(rc, code, out[-500:])
                 if code:
                     self.assertIn("tls psk hint: SSL_CTX_use_psk_identity_hint: ", out)
