@@ -188,7 +188,7 @@ _features = {}
 
 
 def features():
-    """What the daemon binary was built with, from "tac_plus-ng -v": {"pcre2", "openssl", "ares"}.
+    """What the daemon binary was built with, from "tac_plus-ng -v": {"openssl", "ares"}.
 
     "openssl" also means MS-CHAP, TLS and the RADIUS Message-Authenticator;
     "ares" (c-ares) means the DNS code (WITH_DNS). "configure --minimum" leaves both out.
@@ -198,8 +198,6 @@ def features():
         out = subprocess.run([path, "-v"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              env=sanitizer_env()).stdout.decode("utf-8", "replace")
         found = set()
-        if "/PCRE2" in out:
-            found.add("pcre2")
         if "/OpenSSL" in out:
             found.add("openssl")
         if "/ARES" in out:
@@ -231,6 +229,27 @@ def ipv6_available():
         return True
     except OSError:
         return False
+
+
+def local_address(addr):
+    """True if a socket can bind addr: on the BSDs, tests/loopback-aliases adds the 127.0.0.0/8 addresses."""
+    try:
+        with socket.socket(socket.AF_INET6 if ":" in addr else socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind((addr, 0))
+        return True
+    except OSError:
+        return False
+
+
+def loopback_addresses():
+    """The addresses that tests/loopback-aliases adds: 127.0.0.2-254 and each other 127.x address of the tests."""
+    p = subprocess.run(["sh", os.path.join(TESTS, "loopback-aliases"), "--list"], stdout=subprocess.PIPE,
+                       stdin=subprocess.DEVNULL, check=True, universal_newlines=True)
+    return p.stdout.split()
+
+
+# all of 127.0.0.0/8 is local on Linux; elsewhere only after tests/loopback-aliases
+LOOPBACK_NET = all(local_address(a) for a in loopback_addresses())
 
 
 # --- /proc ------------------------------------------------------------------
