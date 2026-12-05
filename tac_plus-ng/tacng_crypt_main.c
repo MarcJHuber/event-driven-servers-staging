@@ -208,11 +208,12 @@ int main(int argc, char **argv)
     char *input = master ? get_input(argc > 3 ? argv[3] : NULL, decrypt ? "Encoded secret: " : "Cleartext secret: ",
 				     decrypt ? TACNG_CRYPT_MAX_ENCODED : TACNG_CRYPT_MAX_SECRET) : NULL;
     char *out = input ? (decrypt ? decrypt_tacng(input, master) : encrypt_tacng(input, master, version)) : NULL;
+    int failed = input && !out;	// before the free: the value of a freed pointer is indeterminate
     tacng_crypt_forget();
     wipe_free(master);
     wipe_free(input);
     if (!out) {
-	if (input)
+	if (failed)
 	    fputs("Operation failed\n", stderr);
 	return 1;
     }
