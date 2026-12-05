@@ -50,6 +50,7 @@ class TacngCryptProgram(unittest.TestCase):
         secret, encrypted, value, plain = re.search(r"# tacng_crypt -e demoMaster (\S+)\n(\S+)\n"
                                                     r"# tacng_crypt -d demoMaster '([^']*)'\n(.*)\n", screen).groups()
         self.assertEqual((value, plain), (encrypted, secret))
+        self.assertTrue(encrypted.startswith("$tacng$4$"), "the example has no -v, so its output is of version 4")
         self.assertEqual(tacng_crypt("-d", "demoMaster", value), (0, secret + "\n", ""))
         screen = sample.manual_screen("tac_plus-ng", "tls psk id = myid").replace("$$", "$")
         value = re.search(r"tls psk key = tacng '([^']*)'", screen).group(1)
