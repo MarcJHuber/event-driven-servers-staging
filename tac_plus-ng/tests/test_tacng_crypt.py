@@ -313,6 +313,45 @@ class TacngUserProfile(DaemonTestCase):
         self.assertEqual(self.connect().enable(ENABLEPW_TACNG, user="alice").status_name, "FAIL")
 
 
+@unittest.skipUnless("openssl" in features(), "tacng-crypt needs a build with OpenSSL")
+class TacngHostProfile(DaemonTestCase):
+    """The tacng-key of a MAVIS host profile decrypts the tacng-crypt values of that profile, also the earlier ones."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	device mavis6 {
+		address = 127.0.0.6
+		mavis backend = yes
+	}
+	device mavis7 {
+		address = 127.0.0.7
+		mavis backend = yes
+	}
+	user alice {
+		password pap = clear alicepw
+	}
+	tacng-key = wrong
+""" + PERMIT
+
+    def setUp(self):
+        super().setUp()
+        Stub(self.daemon).set(hosts={
+            "127.0.0.6": "{ key = tacng '%s' tacng-key = demo }" % NASKEY_TACNG,
+            "127.0.0.7": "{ key = tacng '%s' tacng-key = other }" % NASKEY_TACNG,
+        })
+
+    def test_tacng_key_after_the_value(self):
+        self.assertEqual(self.connect(source="127.0.0.6", key="naskey").pap("alice", "alicepw").status_name, "PASS")
+
+    def test_value_the_profile_key_cannot_decrypt_rejects_the_host(self):
+        # with a debug mask, the parse error of the profile goes to stderr too
+        d = self.start_daemon(self.CONFIG, debug=DEBUG_MAVIS)
+        stub = Stub(d)
+        stub.set(hosts={"127.0.0.7": "{ key = tacng '%s' tacng-key = other }" % NASKEY_TACNG})
+        self.assertRejected(daemon=d, source="127.0.0.7", msg="the daemon accepted the host")
+        self.assertEqual([e["result"] for e in stub.requests(type="HOST", user="127.0.0.7")], ["ACK"])
+        with open(d.stderr_path) as f:
+            self.assertIn("tacng-crypt value cannot be decrypted with the tacng-key", f.read())
+
 
 # "naskey" and "secret1", encrypted with the tacng-key "demo" (version 4, 600000 iterations)
 NASKEY_TACNG_4 = r"$tacng$4$UbX+U+wZzh+P91iBCl4yWFBU0h+P0XXZ5DuM9yj/khl2Rur5zNSP0UxtySQNYQWlXYE="
