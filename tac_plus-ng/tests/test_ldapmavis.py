@@ -2031,6 +2031,15 @@ class LdapPython(LdapTests, DaemonTestCase):
     def test_no_root_dse(self):
         pass
 
+    def test_filter_characters_in_the_user_name(self):
+        """As in LdapTests, with the user name "*" last: this back-end answers ERROR for it (fallback period)."""
+        _, d = self.start(ldif=person("alic*"), policy="\tacl any-user { permit }\n\tmavis user filter = any-user\n")
+        # "*" last: its ERROR starts the fallback period
+        logins = (("alic*", "alicepw", "FAIL"), ("alic*", "alic*pw", "PASS"), ("*", "alicepw", "FAIL"))
+        for user, password, status in logins:
+            with self.subTest(user=user, password=password), d.connect() as c:
+                self.assertEqual(c.pap(user, password).status_name, status)
+
     @staticmethod
     def TRUST(cafile):
         # ldap3 compares only the DNS names of the certificate with the host
