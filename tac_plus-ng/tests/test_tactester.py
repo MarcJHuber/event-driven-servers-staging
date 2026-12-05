@@ -12,7 +12,6 @@ import hashlib
 import hmac
 import os
 import re
-import select
 import shutil
 import socket
 import ssl
@@ -26,7 +25,8 @@ from unittest import mock
 
 from tactest import SOURCE, DaemonTestCase, needs_loopback_net, radius, tactester, tls
 from tactest.daemon import binary, sanitizer_env
-from test_tls import RADIUS_DEVICES, RADSEC, TLS_REALM, TlsTestCase
+from test_tls import PSK as TLS_PSK
+from test_tls import RADIUS_DEVICES, RADSEC, TLS_REALM, TlsTestCase, policy
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 SECRET = "radsecret"
@@ -426,68 +426,237 @@ def s_server_options():
 S_SERVER_OPTIONS = s_server_options()
 
 
-def openssl_major():
-    """The OpenSSL major version of tactester, from the daemon of the same build; 0 if unknown."""
+def openssl_version():
+    """(major, minor) of the OpenSSL of tactester, from the daemon of the same build; (0, 0) if unknown."""
     try:
         out = subprocess.run([binary(), "-v"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, timeout=60).stdout.decode("utf-8", "replace")
     except OSError:
-        return 0
-    m = re.search(r"/OpenSSL (\d+)\.", out)
-    return int(m.group(1)) if m else 0
+        return (0, 0)
+    m = re.search(r"/OpenSSL (\d+)\.(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
 
 
-OPENSSL_MAJOR = openssl_major()     # DTLS 1.3 needs OpenSSL 4
+OPENSSL_VERSION = openssl_version()     # DTLS 1.3 needs OpenSSL 4.1
+
+
+class SServer:
+    """ "openssl s_server -naccept 1" on a port of its own choice; output() reads what it printed.
+
+    A thread reads the output all the time, so a full pipe cannot stop
+    s_server in the middle of a handshake.
+    """
+
+    def __init__(self, test, address, options):
+        self.proc = subprocess.Popen(["openssl", "s_server", "-accept", address + ":0", "-naccept", "1"] + options,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)  # EOF ends s_server
+        self.out = b""
+        self.done = False
+        self.cond = threading.Condition()
+        reader = threading.Thread(target=self.read, daemon=True)
+        reader.start()
+        # in reverse: kill, wait, join the reader at the end of the output, close stdin
+        test.addCleanup(self.proc.stdin.close)
+        test.addCleanup(reader.join, 10)
+        test.addCleanup(self.proc.wait)
+        test.addCleanup(self.proc.kill)
+        m = self.read_until(rb"ACCEPT \S+:(\d+)\n")
+        test.assertTrue(m, "s_server did not listen:\n%s" % self.out.decode("utf-8", "replace"))
+        self.port = int(m.group(1))
+
+    def read(self):
+        with self.proc.stdout:
+            for data in iter(lambda: os.read(self.proc.stdout.fileno(), 65536), b""):
+                with self.cond:
+                    self.out += data
+                    self.cond.notify_all()
+        with self.cond:
+            self.done = True
+            self.cond.notify_all()
+
+    def read_until(self, pattern, timeout=10):
+        """The match of pattern in the output, or None after timeout or the end of the output."""
+        with self.cond:
+            self.cond.wait_for(lambda: self.done or re.search(pattern, self.out), timeout)
+            return re.search(pattern, self.out)
+
+    def output(self, pattern=rb"CIPHER is .*\n"):
+        """The output up to pattern (a whole line); s_server may print it after tactester ended."""
+        self.read_until(pattern)
+        with self.cond:
+            return self.out.decode("utf-8", "replace")
+
+
+# the DTLS 1.2 suite of the tactester default list, also with a system cipher list without PSK suites
+DTLS12_PSK_CIPHER = ("-cipher", "ECDHE-PSK-CHACHA20-POLY1305")
 
 
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
-@unittest.skipUnless({"-dtls1_2", "-psk", "-psk_identity", "-alpn", "-naccept"} <= S_SERVER_OPTIONS, "openssl s_server has no DTLS PSK")
+@unittest.skipUnless({"-dtls1_2", "-psk", "-psk_identity", "-alpn", "-cipher", "-naccept"} <= S_SERVER_OPTIONS, "openssl s_server has no DTLS PSK")
 class Radius11DtlsPsk(unittest.TestCase):
-    """radius.dtls with a PSK and radius/1.1, which offers DTLS 1.2 and later, against "openssl s_server"."""
+    """radius.dtls with a PSK against "openssl s_server": DTLS 1.2 only, DTLS 1.2 and later with radius/1.1."""
 
     ADDRESS = "127.0.0.1"
 
-    def handshake(self, version):
-        """The output of s_server (version e.g. "-dtls1_2") after one tactester request."""
-        server = subprocess.Popen(["openssl", "s_server", version, "-accept", self.ADDRESS + ":0", "-nocert",
-                                   "-psk_identity", "psknas", "-psk", PSK_KEY, "-alpn", "radius/1.1", "-naccept", "1"],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)  # EOF ends s_server
-        self.addCleanup(server.wait)
-        self.addCleanup(server.kill)
-        port = None
-        while port is None:
-            line = server.stdout.readline()
-            self.assertTrue(line, "s_server exited before ACCEPT")
-            m = re.match(rb"ACCEPT \S+:(\d+)$", line.strip())
-            port = m and int(m.group(1))
-        client = DTLS_PSK_CLIENT.replace("\t\tretry = 0\n", "\t\tretry = 0\n\t\ttls alpn = radius/1.1\n")
-        client = client.replace("timeout = 5", "timeout = 1")
+    def handshake(self, version, alpn=True, options=()):
+        """The output of s_server (version e.g. "-dtls1_2", and options) after one tactester request."""
+        server = SServer(self, self.ADDRESS, [version, "-nocert", "-psk_identity", "psknas", "-psk", PSK_KEY,
+                                              "-alpn", "radius/1.1"] + list(options))
+        client = DTLS_PSK_CLIENT.replace("timeout = 5", "timeout = 1")
+        if alpn:
+            client = client.replace("\t\tretry = 0\n", "\t\tretry = 0\n\t\ttls alpn = radius/1.1\n")
         with tempfile.TemporaryDirectory() as tmp:
             # s_server does not answer the request: the handshake is what counts
-            lines = run_tactester(self, tmp, self.ADDRESS, port, "-m", "authc", "-u", "alice", "-p", "alicepw",
+            lines = run_tactester(self, tmp, self.ADDRESS, server.port, "-m", "authc", "-u", "alice", "-p", "alicepw",
                                   client=client, server="radius.dtls")
         self.assertEqual(lines, ["authc nak"])
-        out = b""
-        deadline = time.monotonic() + 10
-        while b"CIPHER is" not in out and time.monotonic() < deadline:   # s_server may print it after tactester ended
-            r, _, _ = select.select([server.stdout], [], [], deadline - time.monotonic())
-            line = server.stdout.readline() if r else b""
-            if not line:
-                break
-            out += line
-        out = out.decode("utf-8", "replace")
-        self.assertIn("ALPN protocols selected: radius/1.1", out)
+        out = server.output()
+        if alpn:
+            self.assertIn("ALPN protocols selected: radius/1.1", out)
         return out
 
     def test_dtls12_server(self):
         """psk_use_session_cb() gave the DTLS 1.3 offer a TLS 1.3 session: OpenSSL stopped with "bad psk"."""
-        self.assertIn("CIPHER is ECDHE-PSK-CHACHA20-POLY1305", self.handshake("-dtls1_2"))
+        self.assertIn("CIPHER is ECDHE-PSK-CHACHA20-POLY1305", self.handshake("-dtls1_2", options=DTLS12_PSK_CIPHER))
 
-    @unittest.skipUnless("-dtls1_3" in S_SERVER_OPTIONS and OPENSSL_MAJOR >= 4,
-                         "openssl s_server or tactester has no DTLS 1.3 (OpenSSL 4)")
+    @unittest.skipUnless("-dtls1_3" in S_SERVER_OPTIONS and OPENSSL_VERSION >= (4, 1),
+                         "openssl s_server or tactester has no DTLS 1.3 (OpenSSL 4.1)")
     def test_dtls13_server(self):
         """The PSK took the first TLS 1.3 cipher, with SHA-384; the server takes SHA-256 (RFC 8446 4.2.11)."""
         self.assertRegex(self.handshake("-dtls"), r"CIPHER is TLS_\w+_SHA256")
+
+    @unittest.skipUnless("-dtls1_3" in S_SERVER_OPTIONS and OPENSSL_VERSION >= (4, 1),
+                         "openssl s_server or tactester has no DTLS 1.3 (OpenSSL 4.1)")
+    def test_plain_radius_dtls_is_dtls12(self):
+        """Without radius/1.1, radius.dtls stays at DTLS 1.2 against a server with DTLS 1.3."""
+        self.assertIn("CIPHER is ECDHE-PSK-CHACHA20-POLY1305",
+                      self.handshake("-dtls", alpn=False, options=DTLS12_PSK_CIPHER))
+
+
+@unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
+@unittest.skipUnless({"-tls1_3", "-groups", "-ciphersuites", "-tlsextdebug", "-psk", "-psk_identity", "-nocert",
+                      "-naccept"} <= S_SERVER_OPTIONS,
+                     "openssl s_server has no TLS 1.3 options")
+class TlsPskHelloRetryRequest(unittest.TestCase):
+    """tacacs.tls with a PSK and "tls ca-file" after a HelloRetryRequest.
+
+    The client sends a P-256 key share and the server wants P-384, so the
+    server sends a HelloRetryRequest. A server with a certificate and no
+    PSK takes a SHA-384 suite: psk_use_session_cb() then must offer no
+    PSK, as the PSK has SHA-256, else OpenSSL stops the handshake ("bad
+    psk"), and the certificate must pass "tls ca-file". A server with the
+    PSK and a SHA-256 suite gets the PSK again.
+    """
+
+    ADDRESS = "127.0.0.1"
+    CLIENT = """
+id = tactester {
+	server tacacs.tls {
+		protocol = tacacs.tls
+		destination address = @ADDRESS@
+		destination port = @PORT@
+		tls psk id = psknas
+		tls psk key = hex @PSK_KEY@
+		tls psk dhe-supported-groups = P-256:P-384
+		tls ca-file = "@CA@"
+		timeout = 1
+		retry = 0
+	}
+}
+""".replace("@PSK_KEY@", PSK_KEY)
+
+    def login(self, options, ca):
+        """(exit status of tactester, its output, the extensions of the two ClientHellos, the output of the server).
+
+        options: the s_server options in addition to TLS 1.3, P-384 and -tlsextdebug.
+        """
+        server = SServer(self, self.ADDRESS, ["-tls1_3", "-groups", "P-384", "-tlsextdebug"] + options)
+        cfg = os.path.join(self.tmp, "tactester.cfg")
+        with open(cfg, "w") as f:
+            f.write(self.CLIENT.replace("@ADDRESS@", self.ADDRESS).replace("@PORT@", str(server.port))
+                    .replace("@CA@", ca))
+        p = subprocess.run([tactester.binary(), "-C", cfg, "-s", "tacacs.tls", "-m", "authc", "-u", "alice",
+                            "-p", "alicepw"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           stdin=subprocess.DEVNULL, timeout=30, env=sanitizer_env(), check=False)
+        out = server.output(rb"(CIPHER is |ERROR).*\n")
+        # key share (51) once in each ClientHello, the PSK (41) is the last extension of a ClientHello
+        ext = re.findall(r"TLS client extension .* \(id=(\d+)\)", out)
+        shares = [i for i, e in enumerate(ext) if e == "51"]
+        self.assertEqual(len(shares), 2, "not two ClientHellos:\n" + out)
+        return p.returncode, p.stdout.decode("utf-8", "replace"), (ext[:shares[1]], ext[shares[1]:]), out
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.crt, self.key = tls.self_signed(self.tmp, "server", "/CN=localhost")
+        self.certificate = ["-cert", self.crt, "-key", self.key, "-ciphersuites", "TLS_AES_256_GCM_SHA384"]
+
+    def test_trusted_sha384_server(self):
+        code, out, hellos, server = self.login(self.certificate, self.crt)
+        # s_server does not answer the request
+        self.assertEqual((code, out), (0, "authc nak\n"))
+        self.assertEqual(("41" in hellos[0], "41" in hellos[1]), (True, False), server)
+        self.assertIn("CIPHER is TLS_AES_256_GCM_SHA384", server)
+
+    def test_untrusted_sha384_server(self):
+        other = tls.self_signed(self.tmp, "other", "/CN=localhost")[0]
+        code, out, hellos, server = self.login(self.certificate, other)
+        self.assertEqual((code, out), (255, "Connection setup failed\n"))
+        self.assertEqual(("41" in hellos[0], "41" in hellos[1]), (True, False), server)
+
+    def test_psk_sha256_server(self):
+        """The server with the PSK keeps SHA-256: the second ClientHello offers the PSK again."""
+        code, out, hellos, server = self.login(["-nocert", "-psk_identity", "psknas", "-psk", PSK_KEY,
+                                                "-ciphersuites", "TLS_AES_128_GCM_SHA256"], self.crt)
+        self.assertEqual((code, out), (0, "authc nak\n"))
+        self.assertEqual(("41" in hellos[0], "41" in hellos[1]), (True, True), server)
+        self.assertIn("CIPHER is TLS_AES_128_GCM_SHA256", server)
+
+
+@unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
+class TacacsTlsPsk(TlsTestCase):
+    """tacacs.tls with a PSK against the daemon: the PSK hash of tactester and the suite of the daemon must agree.
+
+    tactester gives the PSK SHA-256 unless "tls cipher-suites" names
+    another suite first (RFC 8446 4.2.11). The daemon gives the PSK the
+    hash of the suite that it takes.
+    """
+
+    BODY = None
+    CLIENTS = {}
+    CLIENT = """
+id = tactester {
+	server tacacs.tls {
+		protocol = tacacs.tls
+		destination address = @ADDRESS@
+		destination port = @PORT@
+		tls psk id = psknas
+		tls psk key = hex @PSK_KEY@
+		timeout = 5
+		retry = 0@SUITES@
+	}
+}
+""".replace("@PSK_KEY@", PSK_KEY)
+
+    def login(self, daemon_suites, client_suites=None):
+        body = TLS_PSK.replace("\ttls cipher-suites = TLS_AES_128_GCM_SHA256\n",
+                               "\ttls cipher-suites = %s\n" % daemon_suites if daemon_suites else "")
+        d = self.start_daemon(body + policy(("psknas", "localhost")), listen={"psk": "tls = yes tls psk = yes"})
+        client = self.CLIENT.replace("@SUITES@", "\n\t\ttls cipher-suites = " + client_suites if client_suites else "")
+        with tempfile.TemporaryDirectory() as tmp:
+            return run_tactester(self, tmp, d.address, d.ports["psk"], "-m", "authc", "-u", "alice", "-p", "alicepw",
+                                 client=client, server="tacacs.tls")
+
+    def test_daemon_default_suites(self):
+        self.assertEqual(self.login(None), ["authc ack"])
+
+    def test_daemon_sha256_suite(self):
+        self.assertEqual(self.login("TLS_AES_128_GCM_SHA256"), ["authc ack"])
+
+    def test_daemon_sha384_suite_needs_the_client_suite(self):
+        # the first suite of the client gives the PSK hash, also with a SHA-256 suite after it
+        self.assertEqual(self.login("TLS_AES_256_GCM_SHA384", "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256"),
+                         ["authc ack"])
 
 
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")

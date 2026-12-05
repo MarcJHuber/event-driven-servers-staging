@@ -372,6 +372,10 @@ static unsigned int psk_client_cb(SSL *ssl, const char *hint, char *identity, un
 {
     struct conn *conn = SSL_get_app_data(ssl);
 
+#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER) && defined(TLS1_3_VERSION)
+    if (SSL_get_state(ssl) == TLS_ST_CW_CLNT_HELLO)
+	return 0;		// a TLS 1.3 ClientHello: psk_use_session_cb() offers the PSK, or none after a HelloRetryRequest
+#endif
     if (hint)
 	fprintf(stderr, "PSK identity hint: %s\n", hint);
 
@@ -390,13 +394,18 @@ static unsigned int psk_client_cb(SSL *ssl, const char *hint, char *identity, un
 }
 
 #if !defined(OPENSSL_IS_BORINGSSL) && defined(TLS1_3_VERSION)
-static int psk_use_session_cb(SSL *ssl, const EVP_MD *md __attribute__((unused)), const unsigned char **id, size_t *idlen, SSL_SESSION **sess)
+static int psk_use_session_cb(SSL *ssl, const EVP_MD *md, const unsigned char **id, size_t *idlen, SSL_SESSION **sess)
 {
     struct conn *conn = SSL_get_app_data(ssl);
 
     const SSL_CIPHER *cipher = tls13_psk_cipher_find(ssl, conn->tls_cipher_suites);
     if (!cipher)
 	return 0;
+    const EVP_MD *cipher_md = SSL_CIPHER_get_handshake_digest(cipher);
+    if (md && (!cipher_md || EVP_MD_type(cipher_md) != EVP_MD_type(md))) {
+	*sess = NULL;		// a HelloRetryRequest for another hash: the PSK keeps its hash (RFC 8446 4.2.11), so no PSK
+	return 1;
+    }
 
     SSL_SESSION *nsession = SSL_SESSION_new();
     if (!nsession)
