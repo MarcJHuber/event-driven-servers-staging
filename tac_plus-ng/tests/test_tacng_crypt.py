@@ -1,12 +1,13 @@
 """tacng_crypt values: the tacng_crypt program and the decryption in the daemon."""
 
 import os
+import re
 import subprocess
 import tempfile
 import unittest
 
-from tactest import DaemonTestCase, features
-from tactest.daemon import parse_only, prefix, sanitizer_env
+from tactest import DaemonError, DaemonTestCase, Stub, config, features
+from tactest.daemon import READY_TIMEOUT, parse_only, prefix, sanitizer_env
 
 # "alicepw", encrypted with the tacng-key "demo" (version 1, the fastest key derivation)
 ALICEPW_TACNG = r"$tacng$1$n5gfQxJPujFjMeBHKMGVm6IQfOOU88ecl7V4g2ObwfxOL0RBU5ETcuhFo9+yZxe+7P2S"
@@ -71,3 +72,182 @@ class TacngCryptConfiguration(DaemonTestCase):
                 self.assertNotIn("Sanitizer", out)
                 self.assertEqual(code, 78, out)
                 self.assertIn("tacng-crypt value cannot be decrypted with the tacng-key", out)
+
+
+# "enablepw" (version 2) and "naskey" (version 3), encrypted with the tacng-key "demo"
+ENABLEPW_TACNG = r"$tacng$2$ZlhmcuG7JjrFmmhKtykNtQ37K6NOnoxs25AKhJUQUfhpFD8zvaa0VmXdf8j4I7IRMWQw5g=="
+NASKEY_TACNG = r"$tacng$3$6koQjYVlP+LLQJJplQM4H5hwho3XjrIiLQCOh1gIU3sn+3fycBCo4wq1Pu9TZp/d8Mo="
+# "alicepw", encrypted with the tacng-key "other"
+ALICEPW_TACNG_OTHER = r"$tacng$1$pfweH4TWYbTFuWq1BD99bQ90D0hLu5Vny9nYHHzKmfj0i1EMXNK8TuWfY8m6UGvLeOnf"
+
+
+def literal(value):
+    """value in a configuration body, which the harness renders as a string.Template."""
+    return value.replace("$", "$$")
+
+
+def tacng_alice(login="tacng '%s'" % literal(ALICEPW_TACNG), enable="tacng '%s'" % literal(ENABLEPW_TACNG)):
+    return """
+	user alice {
+		password login = %s
+		password pap = clear alicepw
+		enable 15 = %s
+	}
+""" % (login, enable)
+
+
+TACNG_NAS = """
+	device nas_tacng {
+		address = 127.0.0.6
+		key = tacng '%s'
+	}
+""" % literal(NASKEY_TACNG)
+
+PERMIT = """
+	ruleset {
+		rule { script { permit } }
+	}
+"""
+
+BACKEND = """
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+"""
+
+
+@unittest.skipUnless("openssl" in features(), "tacng-crypt needs a build with OpenSSL")
+class Tacng(DaemonTestCase):
+    """tacng-crypt passwords and keys, decrypted with the tacng-key of the realm or of a parent realm.
+
+    The tacng-key comes last: the daemon decrypts after it has read the whole configuration.
+    """
+
+    LISTEN = {"lab": "realm = lab"}
+    CONFIG = tacng_alice() + TACNG_NAS + PERMIT + """
+	realm lab {
+		user bob {
+			password login = tacng '%s'
+		}
+	}
+	tacng-key = demo
+""" % literal(ALICEPW_TACNG)
+
+    def test_tacng_login(self):
+        self.assertEqual(self.connect().ascii_login("alice", "alicepw").status_name, "PASS")
+
+    def test_tacng_login_with_the_encrypted_text_fails(self):
+        self.assertEqual(self.connect().ascii_login("alice", ALICEPW_TACNG).status_name, "FAIL")
+
+    def test_tacng_enable(self):
+        self.assertEqual(self.connect().enable("enablepw", user="alice").status_name, "PASS")
+
+    def test_tacng_enable_with_the_encrypted_text_fails(self):
+        self.assertEqual(self.connect().enable(ENABLEPW_TACNG, user="alice").status_name, "FAIL")
+
+    def test_tacng_device_key(self):
+        self.assertTrue(self.connect(source="127.0.0.6", key="naskey").pap("alice", "alicepw").ok)
+
+    def test_tacng_key_of_the_parent_realm(self):
+        self.assertEqual(self.connect(listener="lab").ascii_login("bob", "alicepw").status_name, "PASS")
+
+
+@unittest.skipUnless("openssl" in features(), "tacng-crypt needs a build with OpenSSL")
+class TacngUndecryptable(DaemonTestCase):
+    """A value that its keyword ("tacng" or "6") cannot decrypt is a configuration error, for -P and for the start."""
+
+    CONFIG = None
+    NO_KEY = "tacng-crypt value without a tacng-key"
+    WRONG_KEY = "tacng-crypt value cannot be decrypted with the tacng-key"
+
+    def assert_rejected(self, body, error):
+        code, out = parse_only(self.scratch_file("tacng.cfg", config.render(body=body)))
+        self.assertEqual(code, 78, out)
+        self.assertRegex(out, r"tacng\.cfg:\d+: " + re.escape(error))
+        try:
+            d = self.start_daemon(body, check=False)
+        except DaemonError as e:
+            self.assertIn("exited with code 78 ", str(e))
+        else:
+            # the worker reads the configuration after spawnd listens, so the exit can come later
+            try:
+                self.assertEqual(d.proc.wait(READY_TIMEOUT), 78, d.stderr_tail())
+            except subprocess.TimeoutExpired:
+                self.fail("the daemon runs; login with alicepw: %s"
+                          % self.connect(daemon=d).ascii_login("alice", "alicepw").status_name)
+
+    def test_password_without_a_tacng_key(self):
+        self.assert_rejected(tacng_alice(enable="clear enablepw") + PERMIT, self.NO_KEY)
+
+    def test_password_with_a_type6_key_only(self):
+        self.assert_rejected(tacng_alice(enable="clear enablepw") + PERMIT + "type6-key = demo\n", self.NO_KEY)
+
+    def test_password_with_a_wrong_tacng_key(self):
+        self.assert_rejected(tacng_alice(enable="clear enablepw") + PERMIT + "tacng-key = other\n", self.WRONG_KEY)
+
+    def test_device_key_without_a_tacng_key(self):
+        self.assert_rejected(TACNG_NAS + tacng_alice("clear alicepw", "clear enablepw") + PERMIT, self.NO_KEY)
+
+
+
+# the startup messages for a setenv value that has the form of a tacng-crypt value but does not decrypt
+SETENV_WRONG_KEY = ("the value has the form of a tacng-crypt value, but it does not decrypt with the tacng-key. "
+                    "The value is used as written.")
+SETENV_NO_KEY = "the value has the form of a tacng-crypt value, but no tacng-key applies. The value is used as written."
+# the messages of the start go to syslog, and with a debug mask also to stderr
+DEBUG_MAVIS = 1 << 19
+
+
+@unittest.skipUnless("openssl" in features(), "tacng-crypt needs a build with OpenSSL")
+class SetenvTacng(DaemonTestCase):
+    """"setenv" of the external module: the realm's final tacng-key decrypts a tacng-crypt value when the module starts."""
+
+    CONFIG = None
+
+    def module(self, value, plain=None):
+        setenv = {"TACTEST_SECRET": "'%s'" % value}
+        if plain is not None:
+            setenv["TACTEST_PLAIN"] = "'%s'" % plain
+        return Stub.module(childs=(1, 1), setenv=setenv) + BACKEND + PERMIT
+
+    def child_env(self, d, listener=None):
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw"}}, env=["TACTEST_SECRET", "TACTEST_PLAIN"])
+        with d.connect(listener=listener) as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        return stub.requests(type="AUTH")[-1]["env"]
+
+    def reports(self, d):
+        """The startup messages about TACTEST_SECRET, each with the file and line of its setenv."""
+        with open(d.cfg) as f:
+            line = next(n for n, text in enumerate(f, 1) if "setenv TACTEST_SECRET" in text)
+        with open(d.stderr_path) as f:
+            log = f.read()
+        prefix = "%s:%d: setenv TACTEST_SECRET: " % (d.cfg, line)
+        return [text.split(prefix, 1)[1] for text in log.splitlines() if prefix in text]
+
+    def test_key_after_the_module(self):
+        d = self.start_daemon(self.module(literal(ALICEPW_TACNG)) + "\ttacng-key = demo\n", debug=DEBUG_MAVIS)
+        self.assertEqual(self.child_env(d)["TACTEST_SECRET"], "alicepw")
+        self.assertEqual(self.reports(d), [])
+
+    def test_key_before_the_module(self):
+        d = self.start_daemon("\ttacng-key = demo\n" + self.module(literal(ALICEPW_TACNG), "next"))
+        self.assertEqual(self.child_env(d), {"TACTEST_SECRET": "alicepw", "TACTEST_PLAIN": "next"})
+
+    def test_key_of_the_parent_realm(self):
+        d = self.start_daemon("\ttacng-key = demo\n\trealm lab {\n" + self.module(literal(ALICEPW_TACNG)) + "\t}\n",
+                              listen={"lab": "realm = lab"})
+        self.assertEqual(self.child_env(d, "lab")["TACTEST_SECRET"], "alicepw")
+
+    def test_wrong_key_is_reported(self):
+        d = self.start_daemon("\ttacng-key = other\n" + self.module(literal(ALICEPW_TACNG)), debug=DEBUG_MAVIS)
+        self.assertEqual(self.child_env(d)["TACTEST_SECRET"], ALICEPW_TACNG)
+        self.assertEqual(set(self.reports(d)), {SETENV_WRONG_KEY})
+
+    def test_no_key_is_reported(self):
+        d = self.start_daemon(self.module(literal(ALICEPW_TACNG)), debug=DEBUG_MAVIS)
+        self.assertEqual(self.child_env(d)["TACTEST_SECRET"], ALICEPW_TACNG)
+        self.assertEqual(set(self.reports(d)), {SETENV_NO_KEY})
+
+

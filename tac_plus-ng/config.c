@@ -270,7 +270,7 @@ static char *decrypt_value(struct decrypt_value *t)
         for (tac_host *h = t->host; h && !master_key; h = h->parent)
 	    master_key = h->tacngkey;
 	if (!master_key)
-	    return "type 6 value without a type6-key";
+	    return "tacng-crypt value without a tacng-key";
     } else {
         for (tac_host *h = t->host; h && !master_key; h = h->parent)
 	    master_key = h->type6key;
@@ -724,7 +724,7 @@ static void setenv_not_decrypted_tacng(struct mavis_setenv *e, int key_set)
     if (!strncmp(e->raw, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN))
 	report(NULL, LOG_WARNING, ~0, "%s:%u: setenv %.*s: the value has the form of a tacng-crypt value, but %s. The value is used as written.",
 	       e->file, e->line, (int) (strchr(e->parsed, '=') - e->parsed), e->parsed,
-	       key_set ? "it does not decrypt with the tacnc-key" : "no tacnc-key applies");
+	       key_set ? "it does not decrypt with the tacng-key" : "no tacng-key applies");
 }
 #endif
 
@@ -957,7 +957,7 @@ static void parse_key(struct sym *sym, tac_host *host)
 	encrypted = 1;
     }
     else if (sym->code == S_tacng) {
-	encrypted = 1;
+	sym_get(sym);
 	encrypted = 1;
     }
 #endif
