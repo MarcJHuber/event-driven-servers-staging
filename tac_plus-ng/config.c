@@ -1521,17 +1521,18 @@ static int parse_script_order(struct sym *sym)
 static void parse_enable(struct sym *, mem_t *, struct pwdat **, tac_host *);
 
 #ifdef WITH_SSL
+// NULL for an empty protocol name (also an empty list, or a comma at the start or end) or a name of more than 255 bytes
 static u_char *str2protocollist(char *in, size_t *outlen)
 {
     *outlen = strlen(in) + 1;
     u_char *out = calloc(1, *outlen);
     u_char *outp = out;
 
-    while (*in) {
+    for (;;) {
 	char *inp = in;
 	while (*inp && *inp != ',')
 	    inp++;
-	if (inp - in > 255) {
+	if (inp == in || inp - in > 255) {
 	    free(out);
 	    *outlen = 0;
 	    return NULL;
@@ -1539,8 +1540,9 @@ static u_char *str2protocollist(char *in, size_t *outlen)
 	*outp++ = (u_char) (inp - in);
 	while (in != inp)
 	    *outp++ = *in++;
-	if (*in)
-	    in++;
+	if (!*in)
+	    break;
+	in++;
     }
     return out;
 }
@@ -7177,23 +7179,61 @@ static void keylog_cb(const SSL *ssl __attribute__((unused)), const char *line)
     }
 }
 
+#define ALPN_RADIUS_1_0 "\012radius/1.0"
+
+static int alpn_has(const u_char *list, size_t list_len, const char *proto, size_t proto_len)
+{
+    unsigned char *o, ol;
+    return SSL_select_next_proto(&o, &ol, (const u_char *) proto, proto_len, list, list_len) == OPENSSL_NPN_NEGOTIATED;
+}
+
+// OpenSSL calls it after the version negotiation, also for a resumed session.
 static int alpn_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned int inlen, void *arg __attribute__((unused)))
 {
     struct context *ctx = SSL_get_app_data(ssl);
-#define ALPN_RADIUS_1_1 "\012radius/1.1"
-    if (SSL_select_next_proto((unsigned char **) out, outlen, (const unsigned char *) ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1, in, inlen) ==
-	OPENSSL_NPN_NEGOTIATED)
-	ctx->radius_1_1 = BISTATE_YES;
+    int version = SSL_version(ssl);
+    // RFC 9765 3.4: RADIUS/1.1 needs (D)TLS 1.3
+    int radius_1_1_ok = (version == TLS1_3_VERSION)
+#ifdef DTLS1_3_VERSION
+	|| (version == DTLS1_3_VERSION)
+#endif
+	;
+    // RADIUS needs a dictionary, and a listener without "aaa.protocol" or with the RADIUS protocol of this transport
+    int radius = rad_dict_initialized() && (ctx->aaa_protocol == S_unknown || ctx->aaa_protocol == (ctx->udp ? S_radius_dtls : S_radius_tls));
+    // TACACS+ over TLS (no ALPN protocol; other names of "tls alpn" are for it): TCP without "aaa.protocol" or with tacacs.tls
+    int tacacs = !ctx->udp && (ctx->aaa_protocol == S_unknown || ctx->aaa_protocol == S_tacacs_tls);
+    int realm_list = ctx->realm->alpn_vec != NULL;
+    const u_char *server = realm_list ? ctx->realm->alpn_vec : (const u_char *) ALPN_RADIUS_1_1 ALPN_RADIUS_1_0;
+    size_t server_len = realm_list ? ctx->realm->alpn_vec_len : (radius ? sizeof(ALPN_RADIUS_1_1 ALPN_RADIUS_1_0) - 1 : 0);
 
-    if (ctx->realm->alpn_vec && ctx->realm->alpn_vec_len > 1
-	&& SSL_select_next_proto((unsigned char **) out, outlen, ctx->realm->alpn_vec, ctx->realm->alpn_vec_len, in, inlen) != OPENSSL_NPN_NEGOTIATED) {
-	ctx->hint = "ALPN verification";
-	ctx->alpn_passed = TRISTATE_NO;
-	return SSL_TLSEXT_ERR_ALERT_FATAL;
+    // the first protocol of the server list that the client offers
+    for (size_t i = 0; i < server_len && i + 1 + server[i] <= server_len; i += 1 + server[i]) {
+	int is_1_1 = alpn_has(server + i, 1 + server[i], ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1);
+	int is_1_0 = alpn_has(server + i, 1 + server[i], ALPN_RADIUS_1_0, sizeof(ALPN_RADIUS_1_0) - 1);
+	if (((is_1_1 || is_1_0) ? !radius : !tacacs) || (is_1_1 && !radius_1_1_ok)
+	    || SSL_select_next_proto((unsigned char **) out, outlen, server + i, 1 + server[i], in, inlen) != OPENSSL_NPN_NEGOTIATED)
+	    continue;
+	// RFC 9765 3.3: the highest common RADIUS version
+	if (is_1_0 && radius_1_1_ok && alpn_has(server, server_len, ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1)
+	    && alpn_has(in, inlen, ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1)) {
+	    *out = (const u_char *) ALPN_RADIUS_1_1 + 1;
+	    *outlen = sizeof(ALPN_RADIUS_1_1) - 2;
+	}
+	ctx->alpn_passed = TRISTATE_YES;
+	return SSL_TLSEXT_ERR_OK;
     }
-    ctx->alpn_passed = TRISTATE_YES;
 
-    return SSL_TLSEXT_ERR_OK;
+    // RFC 9765 3.3: no common protocol: alert no_application_protocol (120)
+    if (realm_list)
+	ctx->hint = "ALPN verification";
+    else if (radius && alpn_has(in, inlen, ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1))
+	ctx->hint = "ALPN radius/1.1 needs TLS 1.3";
+    else if (tacacs)
+	return SSL_TLSEXT_ERR_NOACK;
+    else
+	ctx->hint = "ALPN without a protocol of the listener";
+    ctx->alpn_passed = TRISTATE_NO;
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
 // A TLS setup error ends "-P". A running daemon logs it, and the caller turns off TLS for the realm.

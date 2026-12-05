@@ -2139,6 +2139,25 @@ mavis user filter = __internal__username_acl__ </screen>
             <para>Raw public keys (RFC 7250, <literal>tls.client.cert.type</literal> and <literal>tls.server.cert.type</literal>). They need OpenSSL 3.2 or later.</para>
           </listitem>
         </itemizedlist>
+        <para>RADIUS/1.1 (RFC 9765, ALPN protocol <literal>radius/1.1</literal>) needs TLS 1.3 over TCP and DTLS 1.3 over UDP. DTLS 1.3 needs OpenSSL 4.1 or later. With an older OpenSSL version, RADIUS/1.1 is not available over UDP.</para>
+        <para>The daemon selects the ALPN protocol during a handshake with a certificate. With TLS-PSK, it selects no ALPN protocol, so RADIUS/1.1 is not available. Without <literal>tls alpn</literal>, on a listener that takes RADIUS, the daemon knows the protocols <literal>radius/1.1</literal> and <literal>radius/1.0</literal>:</para>
+        <itemizedlist>
+          <listitem>
+            <para>With TLS 1.3 or DTLS 1.3, a client that offers <literal>radius/1.1</literal> gets <literal>radius/1.1</literal>.</para>
+          </listitem>
+          <listitem>
+            <para>With an older version, a client that also offers <literal>radius/1.0</literal> gets <literal>radius/1.0</literal>. A client that offers <literal>radius/1.1</literal> but not <literal>radius/1.0</literal> gets the TLS alert <literal>no_application_protocol</literal> (120), and the handshake stops. This is also true if the client offers other protocols.</para>
+          </listitem>
+          <listitem>
+            <para>A client that offers no ALPN protocol gets no ALPN protocol. It uses RADIUS over TLS (RFC 6614) or DTLS (RFC 7360), or TACACS+ over TLS.</para>
+          </listitem>
+          <listitem>
+            <para>A client that offers ALPN protocols, but no protocol that the daemon selects and not <literal>radius/1.1</literal>, gets no ALPN protocol on a TCP listener that can take TACACS+ over TLS (no <literal>aaa.protocol</literal>, or <literal>aaa.protocol = tacacs.tls</literal>). On other listeners, it gets the TLS alert <literal>no_application_protocol</literal> (120).</para>
+          </listitem>
+          <listitem>
+            <para>A listener takes RADIUS if the daemon has a RADIUS dictionary, and the listener has no <literal>aaa.protocol</literal>, or <literal>aaa.protocol = radius.tls</literal> (TCP) or <literal>aaa.protocol = radius.dtls</literal> (UDP). On other listeners, the daemon selects no RADIUS protocol, also from a <literal>tls alpn</literal> list.</para>
+          </listitem>
+        </itemizedlist>
         <para>The following configuration options are available:</para>
         <itemizedlist>
           <listitem>
@@ -2211,6 +2230,7 @@ mavis user filter = __internal__username_acl__ </screen>
             </para>
             <para>There's currently no ALPN Protocol ID registered for TACACS-over-TLS, the official list is here:
         			<ulink url="https://www.iana.org/assignments/tls-extensiontype-values/tls-extensiontype-values.xhtml#alpn-protocol-ids">TLS Application-Layer Protocol Negotiation (ALPN) Protocol IDs</ulink>.</para>
+            <para>Use a comma to separate more than one protocol, and put the list in quotes, for example <literal>tls alpn = "radius/1.1,radius/1.0"</literal>. An empty protocol name is a configuration error. Protocols other than <literal>radius/1.1</literal> and <literal>radius/1.0</literal> are for TACACS+ over TLS: the daemon selects them only on a TCP listener without <literal>aaa.protocol</literal> or with <literal>aaa.protocol = tacacs.tls</literal>. A client that offers ALPN protocols must offer one of these protocols. If it does not, the daemon sends the TLS alert <literal>no_application_protocol</literal> (120). The daemon selects the first protocol of the list that the client offers. If this is <literal>radius/1.0</literal>, the list also has <literal>radius/1.1</literal>, and the client offers it, the daemon selects <literal>radius/1.1</literal>. The daemon does not select <literal>radius/1.1</literal> with a TLS or DTLS version older than 1.3.</para>
           </listitem>
           <listitem>
             <para><literal>tls auto-detect =</literal> ( <literal>yes</literal> | <literal>no</literal> )</para>

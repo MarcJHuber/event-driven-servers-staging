@@ -166,6 +166,8 @@ struct mem;
 typedef struct mem mem_t;
 
 #ifdef WITH_SSL
+#define ALPN_RADIUS_1_1 "\012radius/1.1"	// RFC 9765, in ALPN wire format
+
 struct fingerprint {
     enum token type;
     union {
