@@ -299,6 +299,24 @@ class SetenvTacng(DaemonTestCase):
                               listen={"lab": "realm = lab"})
         self.assertEqual(self.child_env(d, "lab")["TACTEST_SECRET"], "alicepw")
 
+    def test_copies_in_sibling_realms(self):
+        """The workers derive the key of a setenv value once for all realms (seconds from connect to the first reply)."""
+        def first_reply(realms):
+            module = Stub.module(childs=(1, 1), setenv={"TACTEST_SECRET": "'%s'" % literal(NASKEY_TACNG_4)})
+            d = self.start_daemon("\ttacng-key = demo\n" + "".join("\trealm r%d {\n%s\t}\n" % (n, module) for n in range(realms))
+                                  + "\tuser alice {\n\t\tpassword pap = clear pw\n\t}\n" + PERMIT)
+            start = time.monotonic()
+            with d.connect(timeout=60) as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+            return time.monotonic() - start
+
+        start = time.monotonic()
+        self.assertEqual(tacng_crypt("-d", "demo", NASKEY_TACNG_4), (0, "naskey\n", ""))
+        derivation = time.monotonic() - start
+        one, ten = first_reply(1), first_reply(10)
+        # a derivation in each realm adds 9 derivations
+        self.assertLess(ten - one, 4 * derivation, "1 realm: %.2f s, 10 realms: %.2f s, 1 derivation: %.2f s" % (one, ten, derivation))
+
     def test_wrong_key_is_reported(self):
         d = self.start_daemon("\ttacng-key = other\n" + self.module(literal(ALICEPW_TACNG)), debug=DEBUG_MAVIS)
         self.assertEqual(self.child_env(d)["TACTEST_SECRET"], ALICEPW_TACNG)
