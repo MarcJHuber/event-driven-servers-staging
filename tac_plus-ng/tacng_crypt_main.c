@@ -123,8 +123,12 @@ int main(int argc, char **argv)
 	fputs("Operation failed\n", stderr);
 	return 1;
     }
-    puts(out);
+    int written = puts(out) != EOF && !fflush(stdout);
     OPENSSL_cleanse(out, strlen(out));
     free(out);
+    if (!written) {
+	fputs("Cannot write the result\n", stderr);
+	return 1;
+    }
     return 0;
 }

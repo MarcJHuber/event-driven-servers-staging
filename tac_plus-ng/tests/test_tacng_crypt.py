@@ -76,6 +76,13 @@ class TacngCryptProgram(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(tacng_crypt("-d", "demo", value), (1, "", "Operation failed\n"))
 
+    def test_output_that_cannot_be_written_fails(self):
+        path = os.path.join(prefix(), "bin", "tacng_crypt")
+        with open("/dev/full", "w") as full:
+            p = subprocess.run([path, "-v", "1", "-e", "demo", "secret"], stdout=full, stderr=subprocess.PIPE,
+                               stdin=subprocess.DEVNULL, timeout=60, env=sanitizer_env())
+        self.assertEqual((p.returncode, p.stderr.decode()), (1, "Cannot write the result\n"))
+
 
 @unittest.skipUnless("openssl" in features(), "tacng-crypt needs a build with OpenSSL")
 class TacngCryptConfiguration(DaemonTestCase):
