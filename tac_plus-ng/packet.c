@@ -1435,8 +1435,7 @@ void cleanup_session(tac_session *session, int may_clean_ctx)
     }
 #endif
 
-    if (session->user && session->user_is_session_specific)
-	free_user(session->user);
+    release_session_users(session);
 
     tac_session s = {.session_id = session->session_id };
     RB_search_and_delete(ctx->sessions, &s);

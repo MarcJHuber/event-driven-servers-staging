@@ -384,6 +384,71 @@ class Cache(DaemonTestCase):
         self.assertEqual([e["type"] for e in self.login_then_authorize(config.BASE)], ["INFO"])
 
 
+class EnableAfterCacheExpiry(DaemonTestCase):
+    """The cached user expires between GETPASS and the enable password, and lookup_user() frees it.
+
+    The session still pointed to its enable password and its profile; the
+    AddressSanitizer build reported the use of the freed memory.
+    """
+
+    CONFIG = None
+
+    def test_enable_password_after_the_user_expired(self):
+        # 11 s is the shortest cache period
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + PERMIT + "\tmavis cache timeout = 11\n")
+        stub = Stub(d)
+        users = {"alice": "{ enable 15 = clear enablepw }", "bob": "{ profile { enable 15 = clear enablepw } }",
+                 "carol": "{ profile { enable 15 = clear enablepw } }"}
+        stub.set(users={name: {"password": "pw", "profile": profile} for name, profile in users.items()})
+        # alice and bob: the waiting session made the user from a MAVIS answer; carol: two waiting sessions took the
+        # user from the cache, the first one ends before the second one goes on
+        for name in users:
+            with self.subTest(user=name), d.connect() as c, d.connect() as c2:
+                if name == "carol":
+                    self.assertEqual(self.connect(daemon=d).enable("enablepw", user=name).status_name, "PASS")
+                before = stub.count(type="INFO", user=name)
+                sessions = [conn.session() for conn in ((c, c2) if name == "carol" else (c,))]
+                for s in sessions:
+                    first = s.start(user=name, authen_type=tacacs.AUTHEN_TYPE_ASCII, service=tacacs.AUTHEN_SVC_ENABLE,
+                                    priv_lvl=15)
+                    self.assertEqual(first.status_name, "GETPASS")
+                self.assertEqual(stub.count(type="INFO", user=name), before + (name != "carol"))
+                before = stub.count(type="INFO", user=name)
+                time.sleep(12)
+                for s in sessions:
+                    self.assertEqual(s.cont("enablepw").status_name, "PASS")
+                # the session went on with its user, without a new request
+                self.assertEqual(stub.count(type="INFO", user=name), before)
+                # the cache period has ended: the next request asks the backend again
+                self.assertEqual(self.connect(daemon=d).enable("enablepw", user=name).status_name, "PASS")
+                self.assertEqual(stub.count(type="INFO", user=name), before + 1)
+
+class ProfileOfAReplacedUser(DaemonTestCase):
+    """The profile cache of the connection keeps the inline profile of a user that an AUTH answer replaced."""
+
+    CONFIG = None
+
+    def test_authorization_after_the_session_of_the_replaced_user(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + PERMIT + "\tmavis cache timeout = 60\n")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "profile": "{ profile { enable 15 = login "
+                                  "script { if (service == shell) { set priv-lvl = 7 permit } } } }"}})
+        with d.connect() as c:
+            s = c.session()
+            first = s.start(user="alice", authen_type=tacacs.AUTHEN_TYPE_ASCII, service=tacacs.AUTHEN_SVC_ENABLE,
+                            priv_lvl=15)
+            self.assertEqual(first.status_name, "GETPASS")
+            # the AUTH answer replaces the user of the INFO answer
+            stub.set(users={"alice": {"password": "pw"}})
+            self.assertEqual(s.cont("pw").status_name, "PASS")
+            # a new session on the connection: the cache entry still has the profile of the first user
+            r = c.author("alice", ["service=shell", "cmd="])
+            self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=7"]))
+        # the control: the cached user (of the AUTH answer) has no such profile, only the cache entry has it
+        with d.connect() as c:
+            self.assertNotEqual(c.author("alice", ["service=shell", "cmd="]).args, ["priv-lvl=7"])
+
+
 class CachedPasswordChange(DaemonTestCase):
     """With a MAVIS cache period, a password change goes to the backend, and the old password is not cached.
 
@@ -1471,6 +1536,24 @@ class MavisAnswerFreed(DaemonTestCase):
             with d.connect() as c:
                 self.assertEqual(c.enable("enablepw", user="alice").status_name, "PASS")
         self.assertEqual(self.leaked_answers(d, worker, "parse_profile_attr"), [])
+
+    def test_session_specific_users_are_freed(self):
+        """Without a cache period, the session frees the users that MAVIS answers made for it."""
+        d = self.start("")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "profile": "{ enable 15 = clear enablepw }"},
+                        "bob": {"password": "pw", "profile": "{ enable 15 = login }"}})
+        worker = self.worker(d)
+        for _ in range(3):
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+            with d.connect() as c:
+                self.assertEqual(c.enable("enablepw", user="alice").status_name, "PASS")
+            # one session with two users: the INFO answer, then the AUTH answer for the login password
+            with d.connect() as c:
+                self.assertEqual(c.enable("pw", user="bob").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests(user="bob")][:2], ["INFO", "AUTH"])
+        self.assertEqual(self.leaked_answers(d, worker, "new_user"), [])
 
     @needs_loopback_net
     def test_host_lookups_free_the_answer(self):

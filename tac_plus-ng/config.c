@@ -2558,9 +2558,36 @@ void free_user(tac_user *user)
 	RB_search_and_delete(user->realm->aliastable, user->alias);
 	user->alias = next;
     }
+    // a session or a profile cache entry still points into it: the last release frees it
+    if (user->holders) {
+	user->dropped = 1;
+	return;
+    }
     if (user->avc)
 	av_free(user->avc);
     mem_destroy(user->mem);
+}
+
+// the session keeps each MAVIS user it uses until it ends: session data (enable password, profile, MOTD format,
+// SSH key) can point into it, also after the cache period of the user ended or another answer replaced it
+void hold_session_user(tac_session *session)
+{
+    tac_user *u = session->user;
+    if (!u || !u->mem || (session->held_users && session->held_users->user == u))
+	return;
+    struct held_user *h = mem_alloc(session->mem, sizeof(struct held_user));
+    h->user = u;
+    h->next = session->held_users;
+    session->held_users = h;
+    u->holders++;
+}
+
+void release_session_users(tac_session *session)
+{
+    for (struct held_user *h = session->held_users; h; h = h->next)
+	if (!--h->user->holders && h->user->dropped)
+	    free_user(h->user);
+    session->held_users = NULL;
 }
 
 static void free_dacl(struct rad_dacl *dacl)
@@ -2590,6 +2617,7 @@ tac_user *new_user(char *name, enum token type, tac_realm *r)
     str_set(&user->name, mem_strdup(mem, name), 0);
     user->mem = mem;
     user->realm = r;
+    user->dropped = 1;	// until a user table takes it
 
     for (int i = 0; i <= PW_MAVIS; i++)
 	user->passwd[i] = &passwd_deny_dflt;
@@ -2776,12 +2804,58 @@ static uint32_t calc_user_profile_crc(tac_session *session)
     return crc32;
 }
 
+static void release_holder(tac_user **u)
+{
+    if (*u && !--(*u)->holders && (*u)->dropped)
+	free_user(*u);
+    *u = NULL;
+}
+
+static void release_cache_entry(struct user_profile_cache *e)
+{
+    release_holder(&e->profile_owner);
+    release_holder(&e->motd_owner);
+}
+
+// the MAVIS user of the session whose memory has p
+static tac_user *held_owner(tac_session *session, void *p)
+{
+    for (struct held_user *h = session->held_users; p && h; h = h->next)
+	if (mem_contains(h->user->mem, p))
+	    return h->user;
+    return NULL;
+}
+
+// the entry holds the MAVIS users that its profile and MOTD format point into; they can be other users than the
+// one of the entry (an INFO user that an AUTH answer replaced)
+static void hold_cache_entry(struct user_profile_cache *e, tac_session *session)
+{
+    release_cache_entry(e);
+    if ((e->profile_owner = held_owner(session, e->profile)))
+	e->profile_owner->holders++;
+    if ((e->motd_owner = held_owner(session, e->motd_banner)))
+	e->motd_owner->holders++;
+}
+
+void release_user_profile_cache(struct context *ctx)
+{
+    for (int i = 0; i < USER_PROFILE_CACHE_SIZE; i++)
+	release_cache_entry(&ctx->user_profile_cache[i]);
+}
+
 static enum token lookup_user_profile(tac_session *session)
 {
     if (!session->user || session->user_is_session_specific)
 	return S_unknown;
 
     uint32_t crc32 = calc_user_profile_crc(session);
+
+    // an expired entry lets its users go, and it is gone: a clock set back must not make it valid again
+    for (int i = 0; i < USER_PROFILE_CACHE_SIZE; i++)
+	if (session->ctx->user_profile_cache[i].user && session->ctx->user_profile_cache[i].valid_until < io_now.tv_sec) {
+	    release_cache_entry(&session->ctx->user_profile_cache[i]);
+	    session->ctx->user_profile_cache[i] = (struct user_profile_cache) { 0 };
+	}
 
     for (int i = 0; i < USER_PROFILE_CACHE_SIZE; i++) {
 	if (session->ctx->user_profile_cache[i].user == session->user && session->ctx->user_profile_cache[i].crc32 == crc32 &&
@@ -2790,8 +2864,19 @@ static enum token lookup_user_profile(tac_session *session)
 		session->profile = session->ctx->user_profile_cache[i].profile;
 		if (session->ctx->user_profile_cache[i].motd_banner)
 		    session->motd_banner = session->ctx->user_profile_cache[i].motd_banner;
+		// the session now points into the users of the entry, too
+		tac_user *owners[] = { session->ctx->user_profile_cache[i].profile_owner, session->ctx->user_profile_cache[i].motd_owner };
+		for (int k = 0; k < 2; k++)
+		    if (owners[k]) {
+			struct held_user *h = mem_alloc(session->mem, sizeof(struct held_user));
+			h->user = owners[k];
+			h->next = session->held_users;
+			session->held_users = h;
+			owners[k]->holders++;
+		    }
 		return session->ctx->user_profile_cache[i].res;
 	    }
+	    release_cache_entry(&session->ctx->user_profile_cache[i]);
 	    session->ctx->user_profile_cache[i].user = NULL;
 	    session->ctx->user_profile_cache[i].profile = NULL;
 	    return S_unknown;
@@ -2804,7 +2889,6 @@ static void cache_user_profile(tac_session *session, enum token res)
 {
     if (!session->user || session->user_is_session_specific)
 	return;
-
     uint32_t crc32 = calc_user_profile_crc(session);
 
     int j = 0;
@@ -2828,6 +2912,7 @@ static void cache_user_profile(tac_session *session, enum token res)
     session->ctx->user_profile_cache[j].crc32 = crc32;
     session->ctx->user_profile_cache[j].profile = session->profile;
     session->ctx->user_profile_cache[j].motd_banner = session->motd_banner;
+    hold_cache_entry(&session->ctx->user_profile_cache[j], session);
     session->ctx->user_profile_cache[j].res = res;
     session->ctx->user_profile_cache[j].valid_until = io_now.tv_sec + 120;
 }
@@ -2843,7 +2928,10 @@ static void cache_user_profile_motd(tac_session *session)
 	if (session->ctx->user_profile_cache[i].user == session->user && session->ctx->user_profile_cache[i].crc32 == crc32
 	    && session->ctx->user_profile_cache[i].serial == session->user->serial
 	    && session->ctx->user_profile_cache[i].valid_until >= io_now.tv_sec) {
-	    session->ctx->user_profile_cache[i].motd_banner = session->motd_banner;
+	    if (session->ctx->user_profile_cache[i].motd_banner != session->motd_banner) {
+		session->ctx->user_profile_cache[i].motd_banner = session->motd_banner;
+		hold_cache_entry(&session->ctx->user_profile_cache[i], session);
+	    }
 	    return;
 	}
 }

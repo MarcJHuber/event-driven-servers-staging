@@ -330,6 +330,22 @@ void *mem_attach(mem_t * m, void *p)
     return p;
 }
 
+// p is a block of m (from mem_alloc(), mem_strdup() or mem_attach())
+int mem_contains(mem_t * m, void *p)
+{
+    if (!m || !p)
+	return 0;
+    if (m->type == M_LIST) {
+	for (u_int i = 0; i < m->u.list->arr_count; i++)
+	    if (m->u.list->arr[i] == p)
+		return 1;
+	return 0;
+    }
+    if (m->type == M_POOL)
+	return RB_lookup(m->u.pool, p) != NULL;
+    return 0;
+}
+
 void *mem_detach(mem_t * m, void *p)
 {
     if (m && p) {

@@ -298,7 +298,9 @@ static void do_author(tac_session *session)
 
     if (!session->user && session->username.len) {
 	session->rewritten_before_lookup = session->username_rewritten;
-	if ((session->user = lookup_user(session))) {
+	session->user = lookup_user(session);
+	hold_session_user(session);
+	if (session->user) {
 	    session->debug |= session->user->debug;
 	    if (session->profile)
 		session->debug |= session->profile->debug;

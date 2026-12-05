@@ -523,8 +523,10 @@ static enum token lookup_and_set_user(tac_session *session)
 
     report(DEBAUTHC, "looking for user %s realm %s", session->username.txt, session->ctx->realm->name.txt);
 
-    if (!session->user_is_session_specific)
+    if (!session->user_is_session_specific) {
 	session->user = lookup_user(session);
+	hold_session_user(session);
+    }
 
     if (session->user && session->user->fallback_only) {
 	struct stat st;
@@ -540,8 +542,6 @@ static enum token lookup_and_set_user(tac_session *session)
 
     if (session->user && session->user->rewritten_only && !session->username_rewritten) {
 	report(DEBAUTHC, "Login for user %s is prohibited", session->user->name.txt);
-	if (session->user_is_session_specific)
-	    free_user(session->user);
 	session->user = NULL;
 	res = S_deny;
     }

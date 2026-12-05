@@ -362,10 +362,9 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 				      || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO)))) {
 		struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1 };
 
-		if (!r->caching_period && session->user) {
-		    free_user(session->user);
+		// a session-specific user before stays held until the end of the session
+		if (!r->caching_period)
 		    session->user = NULL;
-		}
 
 		u = new_user(session->username.txt, S_mavis, r);
 		for (tac_realm * rf = r; rf; rf = rf->parent)
@@ -401,6 +400,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		}
 
 		session->user = u;
+		hold_session_user(session);
 
 		if ((!strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_AUTH) || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_CHPW))
 		    && u->passwd[session->mavis_data->pw_ix])
@@ -429,6 +429,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		    if (!r->usertable)
 			r->usertable = RB_tree_new(compare_name, (void (*)(void *)) free_user);
 		    RB_insert(r->usertable, u);
+		    u->dropped = 0;
+		    session->user_is_session_specific = 0;
 		} else
 		    session->user_is_session_specific = 1;
 	    }

@@ -499,6 +499,7 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
 
     users_dec();
     context_lru_remove(ctx);
+    release_user_profile_cache(ctx);
     mem_destroy(ctx->mem);
 
     if (common_data.debug & DEBUG_TACTRACE_FLAG)
