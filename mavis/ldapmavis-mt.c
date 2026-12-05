@@ -555,9 +555,9 @@ static int dnhash_match(struct dnhash **h, char *dn)
 	int matched = (pcre_res > -1);
 	size_t match_start = 0;
 	size_t match_len = 0;
-	// the ovector is set only by a match
-	if (matched && pcre2_get_ovector_count(match_data) > 1) {
-	    PCRE2_SIZE *ovector = pcre2_get_ovector_pointer(match_data);
+	// the ovector is set only by a match, and group 1 only if it took part in it
+	PCRE2_SIZE *ovector = pcre2_get_ovector_pointer(match_data);
+	if (matched && pcre2_get_ovector_count(match_data) > 1 && ovector[2] != PCRE2_UNSET) {
 	    match_start = ovector[2];
 	    match_len = ovector[3] - ovector[2];
 	}

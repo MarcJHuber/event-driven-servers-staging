@@ -1257,6 +1257,19 @@ echo $? >{shlex.quote(done)}
         with open(log, errors="replace") as f:
             self.assertIn(match_error("LDAP_MEMBEROF_FILTER", NETADMINS), f.read())
 
+    def test_memberof_regex_unset_group(self):
+        """A match of LDAP_MEMBEROF_REGEX that leaves group 1 unset gives an empty name, not an offset of PCRE2_UNSET.
+
+        netadmins matches the first alternative, which has no group; UBSan reports the old pointer overflow.
+        """
+        log = self.capture_stderr("ldap")
+        _, d = self.start(LDAP_MEMBEROF_REGEX="^(?:cn=netadmins|cn=([^,]+)),.*")
+        with d.connect() as c:
+            r = c.ascii_login("alice", "alicepw")
+        self.assertEqual(r.status_name, "PASS", r)
+        with open(log, errors="replace") as f:
+            self.assertNotIn("runtime error", f.read())
+
     def test_request_without_a_user_name(self):
         """No or an empty user name: FAIL, and the backend answers the next request.
 
