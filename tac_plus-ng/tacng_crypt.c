@@ -18,7 +18,7 @@
 
 int derive(const char *master, const unsigned char *salt, unsigned char *key, char version)
 {
-    if (version < '1' || version > '4')
+    if (version < TACNG_CRYPT_VERSION_FIRST || version > TACNG_CRYPT_VERSION_LAST)
 	return 0;
     version -= '0';
     int iter = 37500 << version;
@@ -32,12 +32,13 @@ char *decrypt_tacng(const char *encoded, const char *master)
     EVP_CIPHER_CTX *ctx = NULL;
     int a = 0, b = 0, t = 0, raw = 0, ok = 0;
     size_t n = 0, m = 0, pad = 0;
-    if (!*master || strncmp(encoded, TACNG_CRYPT_PREFIX, sizeof(TACNG_CRYPT_PREFIX) - 1))
+    if (!*master || strncmp(encoded, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN))
 	goto done;
-    char version = encoded[sizeof(TACNG_CRYPT_PREFIX) - 1];
-    if (strncmp(encoded + sizeof(TACNG_CRYPT_PREFIX), TACNG_CRYPT_SUFFIX, sizeof(TACNG_CRYPT_SUFFIX) - 1))
+    char version = encoded[TACNG_CRYPT_VERSION_OFFSET];
+    // the version check stops at the NUL of "$tacng$", before the suffix is read
+    if (version < TACNG_CRYPT_VERSION_FIRST || version > TACNG_CRYPT_VERSION_LAST || strncmp(encoded + TACNG_CRYPT_SUFFIX_OFFSET, TACNG_CRYPT_SUFFIX, TACNG_CRYPT_SUFFIX_LEN))
 	goto done;
-    encoded += sizeof(TACNG_CRYPT_PREFIX) + sizeof(TACNG_CRYPT_SUFFIX) - 1;
+    encoded += TACNG_CRYPT_DATA_OFFSET;
     m = strlen(encoded);
     if (!m || m % 4 || m > 4 * ((TACNG_CRYPT_HEADER + TACNG_CRYPT_MAX_SECRET + TACNG_CRYPT_TAG + 2) / 3))
 	goto done;
@@ -68,9 +69,9 @@ char *decrypt_tacng(const char *encoded, const char *master)
     if (EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1 ||
 	EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) != 1 ||
 	EVP_DecryptInit_ex(ctx, NULL, NULL, key, buf + 16) != 1 ||
-	EVP_DecryptUpdate(ctx, NULL, &t, (const unsigned char *) TACNG_CRYPT_PREFIX, sizeof(TACNG_CRYPT_PREFIX) - 1) != 1 ||
+	EVP_DecryptUpdate(ctx, NULL, &t, (const unsigned char *) TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN) != 1 ||
 	EVP_DecryptUpdate(ctx, NULL, &t, (const unsigned char *) &version, 1) != 1 ||
-	EVP_DecryptUpdate(ctx, NULL, &t, (const unsigned char *) TACNG_CRYPT_SUFFIX, sizeof(TACNG_CRYPT_SUFFIX) - 1) != 1 ||
+	EVP_DecryptUpdate(ctx, NULL, &t, (const unsigned char *) TACNG_CRYPT_SUFFIX, TACNG_CRYPT_SUFFIX_LEN) != 1 ||
 	EVP_DecryptUpdate(ctx, (unsigned char *) plain, &a, buf + TACNG_CRYPT_HEADER, (int) n) != 1 ||
 	EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, TACNG_CRYPT_TAG, buf + TACNG_CRYPT_HEADER + n) != 1 ||
 	EVP_DecryptFinal_ex(ctx, (unsigned char *) plain + a, &b) != 1 || (size_t) (a + b) != n || memchr(plain, 0, n))

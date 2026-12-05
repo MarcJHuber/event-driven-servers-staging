@@ -1777,17 +1777,34 @@ static int tls_autodetect_on(tac_realm *r, u_int sd_flags)
     return r->tls_autodetect == TRISTATE_YES || (r->tls_autodetect == TRISTATE_DUNNO && (sd_flags & SCM_FLAG_TLSAUTO));
 }
 
-// the DTLS versions of auto-detection on a listener that names none; none without a DTLS context
-static u_int dtls_autodetect_versions(tac_realm *r)
+// the DTLS versions of auto-detection on a listener that names none
+static u_int dtls_default_versions(void)
 {
-    if (!r->dtls)
-	return 0;
     u_int versions = DTLS1_2_VERSION & 0xff;
 #ifdef DTLS1_3_VERSION
     versions <<= 8;
     versions |= DTLS1_3_VERSION & 0xff;
 #endif
     return versions;
+}
+
+// none without a DTLS context
+static u_int dtls_autodetect_versions(tac_realm *r)
+{
+    return r->dtls ? dtls_default_versions() : 0;
+}
+
+// a TLS or DTLS connection that the realm cannot take
+static void report_tls_refused_as(char *detected, tac_realm *r)
+{
+    report(NULL, LOG_ERR, ~0, "%s but realm %s %s", detected, r->name.txt,
+	   r->tls_failed ? "has no certificate TLS after a TLS setup error" : "isn't configured suitably");
+}
+
+static void report_tls_refused(struct context *ctx)
+{
+    report_tls_refused_as((ctx->tls_autodetect != TRISTATE_YES) ? "spawnd set TLS flag" : (ctx->use_dtls ? "DTLS detected" : "TLS detected"),
+			  ctx->realm);
 }
 #endif
 
@@ -2216,8 +2233,7 @@ static void accept_control_check_tls_final(struct context *ctx)
 {
     if (ctx->host && (ctx->use_tls || ctx->use_dtls)) {
 	if ((ctx->use_tls && !ctx->realm->tls && !ctx->realm->use_tls_psk) || (ctx->use_dtls && !ctx->realm->dtls && !ctx->realm->use_tls_psk)) {
-	    report(NULL, LOG_ERR, ~0, "%s but realm %s isn't configured suitably",
-		   (ctx->tls_autodetect == TRISTATE_YES) ? "TLS detected" : "spawnd set TLS flag", ctx->realm->name.txt);
+	    report_tls_refused(ctx);
 	    cleanup(ctx, ctx->sock);
 	    return;
 	}
@@ -2289,7 +2305,10 @@ static void accept_control_check_tls_final(struct context *ctx)
 	    }
 	}
 	if (!ctx->tls) {	// "tls psk = yes" without a certificate, and no PSK in the handshake
-	    report(NULL, LOG_ERR, ~0, "%s: no TLS context for realm %s", __func__, ctx->realm->name.txt);
+	    if (ctx->realm->tls_failed)
+		report_tls_refused(ctx);
+	    else
+		report(NULL, LOG_ERR, ~0, "%s: no TLS context for realm %s", __func__, ctx->realm->name.txt);
 	    cleanup(ctx, ctx->sock);
 	    return;
 	}
@@ -2364,13 +2383,22 @@ static int udp_is_dtls(struct scm_data_udp *sd __attribute__((unused)), tac_real
 #ifdef WITH_SSL
     if (!tls_autodetect_on(r, sd->flags))
 	return sd->tls_versions != 0;
-    if (!r->dtls && !r->use_tls_psk)	// accept_control_check_tls_final() refuses DTLS here
+    if (!r->dtls && !(r->use_tls_psk && r->dtls_psk))	// accept_control_check_tls_final() refuses DTLS here; PSK contexts can fail
 	return 0;
     return dtls_record_type(sd->tls_versions ? sd->tls_versions : dtls_autodetect_versions(r), sd->data, sd->data_len) != 0;
 #else
     return 0;
 #endif
 }
+
+#ifdef WITH_SSL
+// a DTLS handshake that udp_is_dtls() refuses after a TLS setup error
+static int udp_dtls_after_tls_error(struct scm_data_udp *sd, tac_realm *r)
+{
+    return r->tls_failed && tls_autodetect_on(r, sd->flags)
+	&& dtls_record_type(sd->tls_versions ? sd->tls_versions : dtls_default_versions(), sd->data, sd->data_len) == 0x16;
+}
+#endif
 
 static void accept_control(struct context *ctx, int cur)
 {
@@ -2413,6 +2441,10 @@ static void accept_control(struct context *ctx, int cur)
 		accept_control_common(s, &sd_ext, NULL, u.sd_udp.data, u.sd_udp.data_len);
 		return;
 	    }
+#ifdef WITH_SSL
+	    if (udp_dtls_after_tls_error(&u.sd_udp, sd_ext.realm))
+		report_tls_refused_as("DTLS detected", sd_ext.realm);
+#endif
 	}
 	// Dropped: later datagrams of this source must not go to a socket nobody reads.
 	if (s > -1)

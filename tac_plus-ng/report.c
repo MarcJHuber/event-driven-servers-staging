@@ -46,6 +46,7 @@ static __inline__ int report_flag_set(tac_session *session, int priority, int le
     int res = (common_data.debug & level) || (session && (session->debug & level));	// debug mode
     res &= common_data.debugtty || common_data.debug_redirected || common_data.syslog_dflt;	//  and output to tty, file or syslog
     res |= common_data.syslog_dflt && (priority != LOG_DEBUG);	// or not in debug mode
+    res |= common_data.parse_only && priority <= LOG_ERR;	// or an error for "-P", also with "syslog default = deny"
     return res;
 }
 

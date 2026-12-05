@@ -37,8 +37,10 @@ import hashlib
 import hmac
 import os
 import re
+import select
 import shlex
 import shutil
+import signal
 import socket
 import ssl
 import struct
@@ -644,6 +646,14 @@ class PskDefaultCipherSuites(TlsTestCase):
     def test_second_suite_of_the_list(self):
         self.assertTrue(self.pap_with_cipher("TLS_CHACHA20_POLY1305_SHA256"))
 
+    def test_sha384_suite_first(self):
+        """The SHA-256 PSK of s_client needs a SHA-256 suite; psk_server_cb() makes OpenSSL prefer one."""
+        self.assertTrue(self.pap_with_cipher("TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256"))
+
+    def test_only_sha384_suite_is_refused(self):
+        """No suite matches the SHA-256 hash of the s_client PSK (RFC 8446 4.2.11)."""
+        self.assertRefused(lambda: self.pap_with_cipher("TLS_AES_256_GCM_SHA384"))
+
 
 RADSEC = """
 	include = "%s"
@@ -886,12 +896,15 @@ class TlsMinVersionSniLower(TlsMinVersionSniCase):
         self.assertProtocolVersionRefused(lambda: self.radsec("localhost", TLS12))
 
 
+RADIUS_DEVICES = DEVICES.replace("key = ipkey", "key = ipkey\n\t\tradius.key = radsecret")
+
+
 class RadiusOverDtls(TlsTestCase):
     """RADIUS over DTLS (RFC 7360) on a "protocol = UDP tls = yes" listener, through "openssl s_client -dtls1_2"."""
 
     UDP = True
     LISTEN = {"dtls": "protocol = UDP tls = yes aaa.protocol = radius.dtls"}
-    BODY = TLS_REALM + DEVICES.replace("key = ipkey", "key = ipkey\n\t\tradius.key = radsecret") + RADSEC
+    BODY = TLS_REALM + RADIUS_DEVICES + RADSEC
 
     @classmethod
     def setUpClass(cls):
@@ -1001,6 +1014,41 @@ class RadiusOverDtlsPsk(TlsTestCase):
                                           "-cipher", self.CIPHER], timeout=10.0)
                 c = self.radius("radius/dtls", listener=listener, sock=sock, timeout=10.0)
                 self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")
+
+
+class Tls12PskDefaultCiphers(TlsTestCase):
+    """TLS 1.2 and DTLS 1.2 PSK without "tls ciphers": the default list has a PSK cipher.
+
+    The default had ECDHE-ECDSA and ECDHE-RSA ciphers only, so a PSK
+    client without a certificate got "no shared cipher".
+    """
+
+    UDP = True
+    LISTEN = {"tls": "tls = yes tls psk = yes aaa.protocol = radius.tls",
+              "dtls": "protocol = UDP tls = yes tls psk = yes"}
+    BODY = PSK + DEVICES + RADSEC
+    CLIENTS = {}
+
+    @classmethod
+    def setUpClass(cls):
+        if not tls.dtls_client_available():
+            raise unittest.SkipTest("openssl s_client has no DTLS")
+        super().setUpClass()
+
+    def access_request(self, listener, version, secret, **kw):
+        sock = tls.SClientSocket((self.daemon.address, self.daemon.ports[listener]),
+                                 [version, "-psk_identity", "psknas", "-psk", PSK_KEY], timeout=10.0)
+        c = self.radius(secret, listener=listener, sock=sock, timeout=10.0, **kw)
+        try:
+            return c.access_request("alice", "alicepw").code_name
+        except (ConnectionError, radius.ProtocolError) as e:
+            self.fail("%s\n%s" % (e, sock.stderr()))
+
+    def test_radius_over_tls12(self):
+        self.assertEqual(self.access_request("tls", "-tls1_2", "radsec", tcp=True), "Access-Accept")
+
+    def test_radius_over_dtls12(self):
+        self.assertEqual(self.access_request("dtls", "-dtls1_2", "radius/dtls"), "Access-Accept")
 
 
 class DtlsAutoDetectWithoutContext(TlsTestCase):
@@ -1411,15 +1459,56 @@ class Pkcs11(TlsTestCase):
         """load_cert_from_token() (now load_chain_from_token()) went on with the NULL store of a failed OSSL_STORE_open()."""
         code, out = self.parse(self.uri(self.ca.path("no-such.crt")), self.uri(self.ca.server[1]))
         self.assertEqual(code, 78, out)
+        self.assertIn("realm default: tls cert-file: OSSL_STORE_open() of the URI: ", out)    # the reason, not only "no certificate"
+        self.assertNotIn("no-such.crt", out)
 
     def test_pin_for_the_tls_and_the_dtls_context(self):
         """ssl_init() erased the PIN after the key of the TLS context, and the DTLS context got an empty PIN."""
         code, out = self.parse(self.uri(self.ca.server[0]), self.uri(self.ca.server[1]))
         self.assertEqual(code, 0, out)
 
+    def test_psk_without_the_pin_of_a_certificate_uri(self):
+        """ssl_init() also checked the PIN of a certificate URI for the PSK contexts, so the realm refused TLS-PSK too."""
+        body = tls_realm(cert=self.uri(self.ca.server[0]), key=self.uri(self.ca.server[1]), ca=self.ca.cert) + PSK
+        code, out = parse_realm(self.ca, body)
+        self.assertEqual(code, 78, out)
+        self.assertIn('needs the PIN in "tls passphrase"', out)
+        d = self.start_daemon(body + policy(("psknas", "localhost")), listen={"tls": "tls = yes", "psk": "tls = yes tls psk = yes"})
+        sock = tls.PskSocket((d.address, d.ports["psk"]), "psknas", PSK_KEY, timeout=10.0)
+        self.assertTrue(self.connect(daemon=d, sock=sock, timeout=10.0).pap("alice", "alicepw").ok)
+        self.assertRefused(lambda: self.connect_tls(daemon=d))
+
+    def test_psk_without_the_pkcs11_provider(self):
+        """ssl_init() also loaded the "pkcs11" provider for the PSK contexts, so the realm refused TLS-PSK too."""
+        empty = self.ca.path("no-modules")
+        os.makedirs(empty, exist_ok=True)
+        os.environ["OPENSSL_MODULES"] = empty      # setup_provider() restores it after the class
+        body = tls_realm(cert=self.uri(self.ca.server[0]), key=self.uri(self.ca.server[1]), ca=self.ca.cert, passphrase="1234")
+        try:
+            d = self.start_daemon(body + PSK + policy(("psknas", "localhost")), listen={"tls": "tls = yes", "psk": "tls = yes tls psk = yes"})
+        finally:
+            os.environ["OPENSSL_MODULES"] = self.ca.dir
+        sock = tls.PskSocket((d.address, d.ports["psk"]), "psknas", PSK_KEY, timeout=10.0)
+        self.assertTrue(self.connect(daemon=d, sock=sock, timeout=10.0).pap("alice", "alicepw").ok)
+        self.assertRefused(lambda: self.connect_tls(daemon=d))
+
     def test_wrong_pin_is_a_configuration_error(self):
         code, out = self.parse(self.uri(self.ca.server[0]), self.uri(self.ca.server[1]), passphrase="4321")
         self.assertEqual(code, 78, out)
+
+    def test_certificate_uri_without_the_certificate_of_the_key_file(self):
+        """"no certificate from the URI matches the key" did not name the key file."""
+        other = self.ca.issue("other-uri-leaf", "/CN=other.tactest")
+        code, out = self.parse(self.uri(other[0]), self.ca.server[1])
+        self.assertEqual(code, 78, out)
+        self.assertIn('tls cert-file: no certificate from the URI matches the key of tls key-file "%s"' % self.ca.server[1], out)
+
+    def test_key_of_a_certificate_uri_without_a_key_file(self):
+        """Without "tls key-file", the key comes from the "tls cert-file" URI; the message named "tls key-file"."""
+        code, out = parse_realm(self.ca, tls_realm(cert=self.uri(self.ca.server[0]), passphrase="1234"))
+        self.assertEqual(code, 78, out)
+        self.assertIn("realm default: tls cert-file: key not found", out)
+        self.assertNotIn("tls key-file", out)
 
     def test_wrong_pin_for_the_key_is_logged(self):
         """load_key_from_token() skipped the failed OSSL_STORE_load() and logged only "Key not found"."""
@@ -1437,6 +1526,107 @@ class Pkcs11(TlsTestCase):
         self.assertEqual(code, 0, out[-500:])
         self.assertEqual(out.count("OSSL_STORE_load()"), 2, out[-800:])     # the key of the TLS and of the DTLS context
 
+    def unreadable_then(self, name, path):
+        """A token file: two objects that do not decode, then the objects of path."""
+        bad = "-----BEGIN CERTIFICATE-----\n" + "A" * 64 + "\n-----END CERTIFICATE-----\n"
+        with open(path) as f, open(self.ca.path(name), "w") as out:
+            out.write(bad + bad + f.read())
+        return self.uri(self.ca.path(name))
+
+    def test_certificate_after_unreadable_objects(self):
+        """load_chain_from_token() stopped at an object that did not load, and logged no reason."""
+        cert = self.unreadable_then("bad-then-cert.pem", self.ca.server[0])
+        code, out = self.parse(cert, self.ca.server[1], options=("-d", "2", "-D"))
+        self.assertEqual(code, 0, out[-500:])
+        self.assertEqual(out.count("tls cert-file: OSSL_STORE_load()"), 2, out[-800:])    # the TLS and the DTLS context
+
+    def test_ca_after_unreadable_objects(self):
+        ca = self.unreadable_then("bad-then-ca.pem", self.ca.cert)
+        code, out = self.parse(self.ca.server[0], self.ca.server[1], ca=ca, options=("-d", "2", "-D"))
+        self.assertEqual(code, 0, out[-500:])
+        self.assertEqual(out.count("tls ca-file: OSSL_STORE_load()"), 2, out[-800:])
+        self.assertTrue(self.handshake(self.ca.server[0], self.ca.server[1], ca=ca))
+
+    def test_error_of_an_object_after_the_ca_is_not_reported_for_the_key(self):
+        """Only the first object that did not load was read off the OpenSSL queue, so the key error showed the reason of the second."""
+        bad = "-----BEGIN CERTIFICATE-----\n" + "A" * 64 + "\n-----END CERTIFICATE-----\n"
+        ca = self.ca.path("ca-then-bad.pem")
+        with open(self.ca.cert) as f, open(ca, "w") as out:
+            out.write(f.read() + bad + bad)
+        code, out = parse_realm(self.ca, tls_realm(cert=self.ca.server[0], key="/nonexistent/server.key", ca=self.uri(ca),
+                                                   passphrase="1234"))
+        self.assertEqual(code, 78, out[-500:])
+        line = [l for l in out.splitlines() if 'tls key-file "/nonexistent/server.key"' in l]
+        self.assertEqual(len(line), 1, out[-800:])
+        self.assertIn("No such file or directory", line[0])
+
+    def test_ca_uri_with_the_same_certificate_twice(self):
+        """X509_STORE_add_cert() returns 1 for a certificate that is already in the store."""
+        twice = self.ca.path("ca-twice.pem")
+        with open(self.ca.cert) as f, open(twice, "w") as out:
+            out.write(f.read() * 2)
+        self.assertTrue(self.handshake(self.ca.server[0], self.ca.server[1], ca=self.uri(twice)))
+
+    def weak_certificate(self):
+        """A CA certificate with an RSA key of 1024 bits: the security level 2 of ssl_init() refuses it in a chain."""
+        crt, key = self.ca.path("rsa1024.crt"), self.ca.path("rsa1024.key")
+        if not os.path.exists(crt):
+            subprocess.run(["openssl", "req", "-x509", "-batch", "-newkey", "rsa:1024", "-nodes", "-keyout", key,
+                            "-subj", "/O=tactest/CN=rsa1024", "-days", "2", "-out", crt],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        return crt
+
+    def test_refused_chain_certificate_is_a_tls_setup_error(self):
+        """ssl_init() logged a refused chain certificate of a URI and went on, so the server sent an incomplete chain."""
+        with_weak = self.ca.path("server-and-rsa1024.crt")
+        with open(with_weak, "w") as f:
+            f.write(open(self.ca.server[0]).read() + open(self.weak_certificate()).read())
+        for name, kw in (("tls cert-chain", dict(cert=self.uri(self.ca.server[0]), chain=self.uri(self.weak_certificate()))),
+                         ("tls cert-file", dict(cert=self.uri(with_weak)))):
+            with self.subTest(directive=name):
+                code, out = self.parse(key=self.uri(self.ca.server[1]), **kw)
+                self.assertEqual(code, 78, out[-500:])
+                self.assertIn("%s: SSL_CTX_add1_chain_cert: " % name, out)
+                self.assertIn("ca key too small", out)
+
+    def test_refused_chain_certificate_of_a_file(self):
+        """Control: add_intermediates_from_pem() already made a refused certificate of a file a TLS setup error."""
+        code, out = self.parse(self.ca.server[0], self.ca.server[1], chain=self.weak_certificate())
+        self.assertEqual(code, 78, out[-500:])
+        self.assertIn("tls cert-chain", out)
+        self.assertIn("ca key too small", out)
+
+    def test_worker_with_a_refused_chain_certificate_has_no_certificate_tls(self):
+        body = tls_realm(cert=self.uri(self.ca.server[0]), key=self.uri(self.ca.server[1]),
+                         chain=self.uri(self.weak_certificate()), ca=self.ca.cert, passphrase="1234")
+        d = self.start_daemon(body + POLICY, listen={"tls": "tls = yes"}, debug=TlsSetupError.DEBUG_NET)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        self.assertRefused(lambda: self.connect_tls(daemon=d))
+        with open(d.stderr_path) as f:
+            log = f.read()
+        self.assertIn("tls cert-chain: SSL_CTX_add1_chain_cert: ", log)
+        self.assertIn("realm default has no certificate TLS after a TLS setup error", log)
+
+    def test_error_of_a_certificate_uri_is_not_reported_for_the_next_realm(self):
+        """After "no certificate from the URI matches the key", the key check errors stayed in the OpenSSL queue for the next realm."""
+        other = self.ca.issue("other-leaf", "/CN=other.tactest")
+        body = (tls_realm(cert=self.uri(other[0]), key=self.uri(self.ca.server[1]), passphrase="1234")
+                + "\trealm child {\n\t" + tls_realm(cert=self.ca.server[0], key="/nonexistent/child.key") + "\t}\n" + POLICY)
+        d = self.start_daemon(body, debug=TlsSetupError.DEBUG_NET)
+        with d.connect() as c:  # a worker that answers has completed the realm setup
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        with open(d.stderr_path) as f:
+            log = f.read()
+        self.assertIn("realm default: tls cert-file: no certificate from the URI matches the key", log)
+        line = [l for l in log.splitlines() if 'realm child: tls key-file "/nonexistent/child.key"' in l]
+        self.assertEqual(len(line), 1, log[-2000:])
+        self.assertIn("No such file or directory", line[0])
+
+    def test_chain_after_unreadable_objects(self):
+        sub, leaf = self.sub_ca()
+        self.assertTrue(self.handshake(leaf[0], leaf[1], chain=self.unreadable_then("bad-then-sub.pem", sub[0])))
+
     def test_key_uri_in_the_log_without_its_pin(self):
         """A key URI that does not open is not logged: it can hold a "pin-value", as a query attribute (RFC 7512) or as
         a path attribute (as in sample/democa/softhsm2-demo.sh), in any case and after any separator."""
@@ -1449,6 +1639,22 @@ class Pkcs11(TlsTestCase):
                 self.assertEqual(code, 78, out[-500:])
                 self.assertIn("OSSL_STORE_open()", out)
                 self.assertNotIn("3tpin", out)
+
+    def test_uri_that_does_not_load_is_not_printed(self):
+        """A "pkcs11:" URI can hold a "pin-value": no message prints it, in any case of the scheme (RFC 3986 3.1).
+
+        ssl_init() took "PKCS11:" for a file name, and the message printed the URI with the PIN.
+        """
+        for directive, name in (("key", "tls key-file"), ("cert", "tls cert-file"), ("ca", "tls ca-file"),
+                                ("chain", "tls cert-chain")):
+            for scheme, sep in (("PKCS11:", ";"), ("pkcs11:", "?"), ("Pkcs11:", "?")):
+                with self.subTest(directive=directive, scheme=scheme):
+                    kw = dict(cert=self.ca.server[0], key=self.ca.server[1])
+                    kw[directive] = scheme + self.ca.path("no-such.pem") + sep + "pin-value=SECRETPIN"
+                    code, out = self.parse(**kw)
+                    self.assertEqual(code, 78, out[-500:])
+                    self.assertIn(name, out)
+                    self.assertNotIn("SECRETPIN", out)
 
     def test_key_uri_with_a_certificate_file(self):
         """The certificate from a file, the key from the URI: ssl_init() did not use the key of the URI."""
@@ -1541,6 +1747,329 @@ class CertificateChainFile(TlsTestCase):
                 code, out = parse_realm(self.ca, body)
                 self.assertEqual(code, 78, out[-500:])
                 self.assertIn(reason, out)
+
+
+class TlsSetupError(TlsTestCase):
+    """A TLS file that does not load is a configuration error (upstream PR 436).
+
+    The message of "-P" had no realm, no directive and no file name. A
+    start bound the listeners, and spawnd started a new worker each time
+    the last one exited in ssl_init(), so also plain TACACS+ failed. Now a
+    worker logs the error and has no TLS for the realm.
+    """
+
+    BODY = None
+    CLIENTS = {"certnas": "/CN=certnas.tactest"}
+    MISSING = dict(cert="/nonexistent/server.crt", key="/nonexistent/server.key")
+    MISSING_KEY = 'realm default: tls key-file "/nonexistent/server.key"'
+    LISTEN = {"tls": "tls = yes"}
+    DEBUG_NET = 1 << 14     # the messages of the start go to syslog, and with a debug mask also to stderr
+
+    def test_parse_only_prints_a_missing_key_file(self):
+        code, out = parse_realm(self.ca, tls_realm(**self.MISSING))
+        self.assertEqual(code, 78, out)
+        self.assertIn(self.MISSING_KEY, out)
+        self.assertIn("No such file or directory", out)
+
+    def test_parse_only_prints_a_missing_certificate_file(self):
+        code, out = parse_realm(self.ca, tls_realm(cert="/nonexistent/server.crt", key=self.ca.server[1]))
+        self.assertEqual(code, 78, out)
+        self.assertIn('realm default: tls cert-file "/nonexistent/server.crt"', out)
+        self.assertIn("No such file or directory", out)
+
+    def test_parse_only_prints_a_missing_key_file_with_debug_output(self):
+        """With "-d" and no terminal, report() sent the error to syslog only."""
+        code, out = parse_realm(self.ca, tls_realm(**self.MISSING), options=("-d", "2"))
+        self.assertEqual(code, 78, out)
+        self.assertEqual(out.count(self.MISSING_KEY), 1, out)
+
+    def test_parse_only_prints_an_error_with_syslog_default_deny(self):
+        """report_flag_set() dropped the error before the "-P" output: no debug output and no syslog."""
+        code, out = parse_realm(self.ca, "\tsyslog default = deny\n" + tls_realm(**self.MISSING))
+        self.assertEqual(code, 78, out)
+        self.assertIn(self.MISSING_KEY, out)
+
+    def test_parse_only_names_the_certificate_file_that_holds_the_key(self):
+        """Without "tls key-file", the key comes from "tls cert-file"; the message named "tls key-file"."""
+        code, out = parse_realm(self.ca, tls_realm(cert="/nonexistent/server.pem"))
+        self.assertEqual(code, 78, out)
+        self.assertIn('realm default: tls cert-file "/nonexistent/server.pem"', out)
+        self.assertNotIn("tls key-file", out)
+
+    def test_parse_only_names_the_files_of_a_key_that_does_not_match(self):
+        """SSL_CTX_check_private_key(): the message named the directives, not the files."""
+        other = self.ca.issue("other-key", "/CN=other.tactest")
+        code, out = parse_realm(self.ca, tls_realm(cert=self.ca.server[0], key=other[1]))
+        self.assertEqual(code, 78, out)
+        self.assertIn('realm default: tls cert-file "%s" and tls key-file "%s": SSL_CTX_check_private_key: ' % (self.ca.server[0], other[1]),
+                      out)
+
+    def test_parse_only_prints_the_reason_without_the_legacy_provider(self):
+        """main() loads the "legacy" provider if it can; its error stayed in the OpenSSL queue for the first TLS message."""
+        empty = self.ca.path("no-modules")
+        os.makedirs(empty, exist_ok=True)
+        old = os.environ.get("OPENSSL_MODULES")
+        os.environ["OPENSSL_MODULES"] = empty
+        try:
+            code, out = parse_realm(self.ca, tls_realm(**self.MISSING))
+        finally:
+            if old is None:
+                del os.environ["OPENSSL_MODULES"]
+            else:
+                os.environ["OPENSSL_MODULES"] = old
+        self.assertEqual(code, 78, out)
+        line = [l for l in out.splitlines() if self.MISSING_KEY in l]
+        self.assertEqual(len(line), 1, out[-800:])
+        self.assertIn("No such file or directory", line[0])
+
+    def test_parse_only_names_a_key_file_without_a_certificate(self):
+        code, out = parse_realm(self.ca, tls_realm(key=self.ca.server[1]))
+        self.assertEqual(code, 78, out)
+        self.assertIn('realm default: tls key-file "%s": SSL_CTX_check_private_key: ' % self.ca.server[1], out)
+
+    def test_parse_only_prints_the_reason_after_a_long_cipher_list(self):
+        """The message had a buffer of PATH_MAX + 1024 bytes, so a long value cut off the OpenSSL reason."""
+        ciphers = ":".join("NOSUCH%04d" % i for i in range(600))
+        code, out = parse_realm(self.ca, tls_realm(cert=self.ca.server[0], key=self.ca.server[1]) + '\ttls ciphers = "%s"\n' % ciphers)
+        self.assertEqual(code, 78, out[-500:])
+        self.assertIn("SSL_CTX_set_cipher_list: error:", out)
+        self.assertIn("no cipher match", out)
+
+    def test_parse_only_prints_a_certificate_file_that_is_not_pem(self):
+        crt = self.ca.path("not-pem.crt")
+        with open(crt, "w") as f:
+            f.write("not a certificate\n")
+        code, out = parse_realm(self.ca, tls_realm(cert=crt, key=self.ca.server[1]))
+        self.assertEqual(code, 78, out)
+        self.assertIn('realm default: tls cert-file "%s"' % crt, out)
+        self.assertIn("no start line", out)
+
+    def assertPlainTacacsOnly(self, d, key_file):
+        """PAP on the plain listener passes, TLS is refused, and the worker logged the error once."""
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        self.assertRefused(lambda: self.connect_tls(None, daemon=d))
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        with open(d.stderr_path) as f:
+            log = f.read()
+        self.assertEqual(log.count('realm default: tls key-file "%s"' % key_file), 1, log[-2000:])
+        self.assertIn("realm default has no certificate TLS after a TLS setup error", log)
+
+    def test_start_with_a_missing_key_file_serves_plain_tacacs(self):
+        d = self.start_daemon(tls_realm(**self.MISSING) + POLICY, listen=self.LISTEN, debug=self.DEBUG_NET)
+        workers = d.workers()
+        self.assertPlainTacacsOnly(d, self.MISSING["key"])
+        self.assertEqual(d.workers(), workers, "the worker was replaced")
+
+    @unittest.skipUnless(LINUX, "the workers are found through /proc")
+    def test_new_worker_after_the_key_file_went_away_serves_plain_tacacs(self):
+        key = self.ca.path("worker.key")
+        shutil.copy(self.ca.server[1], key)
+        d = self.start_daemon(tls_realm(cert=self.ca.server[0], key=key, ca=self.ca.cert) + POLICY, check=False,
+                              listen=self.LISTEN, debug=self.DEBUG_NET)
+        self.assertTrue(self.connect_tls(daemon=d).pap("alice", "alicepw").ok)    # the worker has read the key
+        os.unlink(key)
+        old = d.workers()
+        for pid in old:
+            os.kill(pid, signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while True:     # a connection makes spawnd start a new worker, once it saw the old one go
+            try:
+                with d.connect(timeout=2.0) as c:
+                    if c.pap("alice", "alicepw").status_name == "PASS":
+                        break
+            except (OSError, tacacs.Closed, tacacs.ProtocolError):
+                pass
+            self.assertLess(time.monotonic(), deadline, "no new worker that serves plain TACACS+\n" + d.stderr_tail())
+            select.select([], [], [], 0.1)
+        self.assertPlainTacacsOnly(d, key)
+        self.assertIsNone(d.proc.poll())
+        self.assertFalse(set(d.workers()) & set(old))
+
+    def test_parse_only_does_not_print_a_uri_in_a_cipher_list(self):
+        """A "pkcs11:" key URI in the wrong directive: the message printed it with its "pin-value"."""
+        uri = "PKCS11:token=a;object=b;pin-value=SECRETPIN"
+        for directive, value in (("ciphers", uri), ("cipher-suites", uri), ("ciphers", "NOSUCH:" + uri),
+                                 ("cipher-suites", "TLS_NOSUCH:" + uri)):
+            with self.subTest(directive=directive, value=value):
+                body = tls_realm(cert=self.ca.server[0], key=self.ca.server[1]) + '\ttls %s = "%s"\n' % (directive, value)
+                code, out = parse_realm(self.ca, body)
+                self.assertEqual(code, 78, out)
+                self.assertIn("tls %s" % directive, out)
+                self.assertNotIn("SECRETPIN", out)
+
+    def test_error_of_one_realm_is_not_reported_for_the_next(self):
+        """tls_error() left the other errors of a realm in the OpenSSL queue, and the next realm reported them."""
+        empty = self.ca.path("empty.key")
+        open(empty, "w").close()
+        body = (tls_realm(cert=self.ca.server[0], key=empty)
+                + "\trealm child {\n\t" + tls_realm(cert=self.ca.server[0], key="/nonexistent/child.key") + "\t}\n" + POLICY)
+        d = self.start_daemon(body, debug=self.DEBUG_NET)
+        with d.connect() as c:  # a worker that answers has completed the realm setup
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        with open(d.stderr_path) as f:
+            line = [l for l in f if 'realm child: tls key-file "/nonexistent/child.key"' in l]
+        self.assertEqual(len(line), 1, line)
+        self.assertIn("No such file or directory", line[0])
+
+    def test_psk_after_a_certificate_error(self):
+        """A certificate error turns off certificate TLS for the realm; TLS-PSK has a context of its own."""
+        d = self.start_daemon(tls_realm(ca=self.ca.cert, **self.MISSING) + PSK + policy(("psknas", "localhost")), debug=self.DEBUG_NET,
+                              listen={"tls": "tls = yes", "psk": "tls = yes tls psk = yes"})
+        sock = tls.PskSocket((d.address, d.ports["psk"]), "psknas", PSK_KEY, timeout=10.0)
+        self.assertTrue(self.connect(daemon=d, sock=sock, timeout=10.0).pap("alice", "alicepw").ok)
+        self.assertRefused(lambda: self.connect_tls(daemon=d))
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        with open(d.stderr_path) as f:     # the reason, not only "no TLS context"
+            self.assertIn("realm default has no certificate TLS after a TLS setup error", f.read())
+
+    def test_parse_only_refuses_a_psk_hint_that_openssl_refuses(self):
+        """ssl_init() did not check SSL_CTX_use_psk_identity_hint(): OpenSSL refuses a hint of more than 256 bytes."""
+        for length, code in ((256, 0), (257, 78)):
+            with self.subTest(length=length):
+                rc, out = parse_realm(self.ca, PSK + '\ttls psk hint = "%s"\n' % ("h" * length))
+                self.assertEqual(rc, code, out[-500:])
+                if code:
+                    self.assertIn("tls psk hint: SSL_CTX_use_psk_identity_hint: ", out)
+                    self.assertIn("data length too long", out)
+
+    def test_worker_with_a_psk_hint_that_openssl_refuses_has_no_tls_psk(self):
+        d = self.start_daemon(PSK + '\ttls psk hint = "%s"\n' % ("h" * 257) + policy(("psknas", "localhost")),
+                              debug=self.DEBUG_NET, listen={"psk": "tls = yes tls psk = yes"})
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        sock = tls.PskSocket((d.address, d.ports["psk"]), "psknas", PSK_KEY, timeout=10.0)
+        self.assertRefused(lambda: self.connect(daemon=d, sock=sock, timeout=10.0))
+        with open(d.stderr_path) as f:
+            self.assertIn("tls psk hint: SSL_CTX_use_psk_identity_hint: ", f.read())
+
+    def test_psk_listener_after_a_psk_setup_error_takes_no_certificate(self):
+        """A TLS-PSK listener of a realm whose TLS-PSK setup failed must not take a certificate client instead."""
+        child = ('\trealm child {\n' + PSK.replace("\ttls cipher-suites = TLS_AES_128_GCM_SHA256\n", "")
+                 + '\t\ttls psk hint = "%s"\n\t\tdevice lo { address = 127.0.0.0/8 }\n\t}\n' % ("h" * 257))
+        body = tls_realm(cert=self.ca.server[0], key=self.ca.server[1], ca=self.ca.cert) + child + POLICY
+        d = self.start_daemon(body, listen={"psk": "tls = yes tls psk = yes realm = child"}, debug=self.DEBUG_NET)
+        self.assertRefused(lambda: self.connect_tls(daemon=d, listener="psk"))
+        sock = tls.PskSocket((d.address, d.ports["psk"]), "psknas", PSK_KEY, timeout=10.0)
+        self.assertRefused(lambda: self.connect(daemon=d, sock=sock, timeout=10.0))
+
+    @unittest.skipUnless(LINUX, "file descriptors through /proc")
+    def test_dtls_psk_after_a_psk_setup_error_keeps_the_least_recently_used_connection(self):
+        """The worker took a DTLS-PSK datagram as a connection before the refusal, and "last-recently-used limit" closed the oldest one."""
+        if not tls.dtls_client_available():
+            self.skipTest("openssl s_client has no DTLS")
+        body = PSK + '\ttls psk hint = "%s"\n' % ("h" * 257) + RADIUS_DEVICES + RADSEC + "\tlast-recently-used limit = 1\n"
+        d = self.start_daemon(body, udp=True, listen={"auto": "protocol = UDP tls = auto tls psk = yes"}, debug=self.DEBUG_NET)
+        c = self.connect(daemon=d)
+        c.pap("alice", "alicepw")      # the worker has the connection
+        sock = tls.SClientSocket((d.address, d.ports["auto"]), ["-dtls1_2", "-timeout", "-psk_identity", "psknas", "-psk", PSK_KEY],
+                                 timeout=2.0)
+        self.addCleanup(sock.close)
+        try:
+            self.assertEqual(sock.recv(1), b"")     # the worker drops it: s_client ends, or no answer
+        except (socket.timeout, ConnectionError):
+            pass
+        self.assertFalse(c.closed(timeout=2.0), "a refused DTLS-PSK datagram evicted the TACACS+ connection")
+        self.assertTrue(c.pap("alice", "alicepw").status_name)
+
+    def test_dtls_on_an_auto_detect_listener(self):
+        """The RADIUS length check dropped the DTLS ClientHello, and the log had no refusal."""
+        if not tls.dtls_client_available():
+            self.skipTest("openssl s_client has no DTLS")
+        body = tls_realm(**self.MISSING) + RADIUS_DEVICES + RADSEC
+        d = self.start_daemon(body, udp=True, listen={"dtls": "protocol = UDP tls = auto"}, debug=self.DEBUG_NET)
+        plain = self.radius("radsecret", daemon=d, listener="dtls", source="127.0.0.9")
+        self.assertEqual(plain.access_request("alice", "alicepw", message_authenticator=True).code_name, "Access-Accept")
+        sock = tls.DtlsSocket((d.address, d.ports["dtls"]), self.ca.cert, self.certs["certnas"], timeout=2.0)
+        self.addCleanup(sock.close)
+        with self.assertRaises((socket.timeout, ConnectionError)):     # the worker still drops it
+            sock.recv(1)
+        text = "DTLS detected but realm default has no certificate TLS after a TLS setup error"
+        deadline = time.monotonic() + 10
+        while True:     # s_client sends the ClientHello when it starts
+            with open(d.stderr_path) as f:
+                if text in f.read():
+                    break
+            self.assertLess(time.monotonic(), deadline, "%r not logged\n%s" % (text, d.stderr_tail()))
+            select.select([], [], [], 0.1)
+
+    def test_sni_child_of_a_realm_with_a_certificate_error(self):
+        """The manual: the realm of the listener refuses the connection before the SNI selects the child realm."""
+        child = tls_realm(cert=self.ca.server[0], key=self.ca.server[1], ca=self.ca.cert)
+        body = (tls_realm(**self.MISSING) + "\ttls sni required = yes\n\ttls sni = localhost\n"
+                + "\trealm child {\n\t\ttls sni = child.tactest\n" + child + "\t}\n" + POLICY)
+        d = self.start_daemon(body, listen=self.LISTEN, debug=self.DEBUG_NET)
+        ctx = self.context("certnas")
+        ctx.check_hostname = False      # the server certificate has no name child.tactest
+        self.assertRefused(lambda: self.connect(daemon=d, listener="tls", tls=ctx, server_hostname="child.tactest", timeout=10.0))
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        with open(d.stderr_path) as f:
+            self.assertIn("realm default has no certificate TLS after a TLS setup error", f.read())
+
+    def test_child_realm_without_a_certificate_of_its_own(self):
+        """The manual: such a child realm takes the missing certificate context of its parent.
+
+        The child did not take the TLS setup error of its parent, and the refusal said "isn't configured suitably".
+        """
+        device = "\t\tdevice child { address = 127.0.0.0/8 }\n"
+        for realm, body in (("child", "\trealm child {\n" + device + "\t}\n"),
+                            ("grandchild", "\trealm child {\n\trealm grandchild {\n" + device + "\t}\n\t}\n")):
+            with self.subTest(realm=realm):
+                d = self.start_daemon(tls_realm(**self.MISSING) + body + POLICY,
+                                      listen={"child": "tls = yes realm = " + realm}, debug=self.DEBUG_NET)
+                self.assertRefused(lambda: self.connect_tls(daemon=d, listener="child"))
+                with open(d.stderr_path) as f:
+                    log = f.read()
+                self.assertIn("realm %s has no certificate TLS after a TLS setup error" % realm, log)
+                self.assertNotIn("isn't configured suitably", log)
+
+    def test_child_realm_with_a_ca_file_that_does_not_load(self):
+        """A child with a tls ca-file of its own does not fall back to the contexts of its parent."""
+        child = '\trealm child {\n\t\ttls ca-file = "/nonexistent/child-ca.pem"\n\t}\n'
+        d = self.start_daemon(tls_realm(cert=self.ca.server[0], key=self.ca.server[1], ca=self.ca.cert) + child + POLICY,
+                              listen={"tls": "tls = yes", "child": "tls = yes realm = child"}, debug=self.DEBUG_NET)
+        self.assertRefused(lambda: self.connect_tls(daemon=d, listener="child"))
+        self.assertTrue(self.connect_tls(daemon=d).pap("alice", "alicepw").ok)
+        with open(d.stderr_path) as f:
+            log = f.read()
+        self.assertIn('realm child: tls ca-file "/nonexistent/child-ca.pem": SSL_CTX_load_verify_locations: ', log)
+        self.assertIn("realm child has no certificate TLS after a TLS setup error", log)
+
+    def test_target_realm_of_a_device(self):
+        """The manual: a device whose target-realm has a TLS setup error has no certificate TLS on another listener."""
+        broken = "\trealm broken {\n\t" + tls_realm(**self.MISSING) + "\t\tdevice nas66 { address = 127.0.0.66 }\n\t}\n"
+        body = (tls_realm(cert=self.ca.server[0], key=self.ca.server[1], ca=self.ca.cert) + broken
+                + "\tdevice to-broken {\n\t\taddress = 127.0.0.66\n\t\ttarget-realm = broken\n\t}\n" + POLICY)
+        d = self.start_daemon(body, listen=self.LISTEN, debug=self.DEBUG_NET)
+        self.assertRefused(lambda: self.connect_tls(daemon=d, source="127.0.0.66"))
+        self.assertTrue(self.connect_tls(daemon=d).pap("alice", "alicepw").ok)
+        with open(d.stderr_path) as f:
+            self.assertIn("realm broken has no certificate TLS after a TLS setup error", f.read())
+
+    def test_device_with_a_target_realm_without_an_error(self):
+        """The manual: the worker assigns the connection to the target-realm of the device before the handshake."""
+        good = "\trealm good {\n\t" + tls_realm(cert=self.ca.server[0], key=self.ca.server[1], ca=self.ca.cert)
+        body = (tls_realm(**self.MISSING) + good + "\t\tdevice nas66 { address = 127.0.0.66 }\n\t}\n"
+                + "\tdevice to-good {\n\t\taddress = 127.0.0.66\n\t\ttarget-realm = good\n\t}\n" + POLICY)
+        d = self.start_daemon(body, listen=self.LISTEN, debug=self.DEBUG_NET)
+        self.assertTrue(self.connect_tls(daemon=d, source="127.0.0.66").pap("alice", "alicepw").ok)
+        self.assertRefused(lambda: self.connect_tls(daemon=d))
+
+    def test_sni_selects_a_child_realm_with_a_certificate_error(self):
+        """The manual: the SNI assigns the connection to the child realm during the handshake, which ends with an alert."""
+        child = "\trealm child {\n\t\ttls sni = child.tactest\n\t" + tls_realm(**self.MISSING) + "\t}\n"
+        body = (tls_realm(cert=self.ca.server[0], key=self.ca.server[1], ca=self.ca.cert)
+                + "\ttls sni required = yes\n\ttls sni = localhost\n" + child + POLICY)
+        d = self.start_daemon(body, listen=self.LISTEN, debug=self.DEBUG_NET)
+        ctx = self.context("certnas")
+        ctx.check_hostname = False      # the server certificate has no name child.tactest
+        with self.assertRaises(ssl.SSLError) as cm:
+            self.connect(daemon=d, listener="tls", tls=ctx, server_hostname="child.tactest", timeout=10.0)
+        self.assertEqual(cm.exception.reason, "TLSV1_UNRECOGNIZED_NAME", cm.exception)
+        self.assertTrue(self.connect_tls(daemon=d).pap("alice", "alicepw").ok)
 
 
 class CipherSecurityLevel(TlsTestCase):
@@ -1869,6 +2398,132 @@ class PskKeyExchange(TlsTestCase):
         d = self.start_daemon(PSK + PSK_POLICY, listen=self.LISTEN)
         sock = tls.PskSocket((d.address, d.ports["psk"]), "psknas", PSK_KEY, timeout=10.0)
         self.assertTrue(self.connect(daemon=d, sock=sock, timeout=10.0).pap("alice", "alicepw").ok)
+
+
+class ChildRealmTlsSettings(TlsTestCase):
+    """A child realm with TLS contexts of its own takes the TLS settings of its parent into these contexts.
+
+    complete_realm() built the contexts of the child before the child took
+    the settings of its parent, so the contexts had the defaults.
+    """
+
+    BODY = None
+    CLIENTS = {"certnas": "/CN=certnas.tactest"}
+    PSK_LISTEN = {"psk": "tls = yes tls psk = yes realm = child"}
+    # the devices of the child hide the address devices of the parent
+    CHILD_PSK = PSK.replace("\ttls cipher-suites = TLS_AES_128_GCM_SHA256\n", "") + "\tdevice lo { address = 127.0.0.0/8 }\n"
+
+    def start(self, parent, child, listen):
+        return self.start_daemon(parent + "\trealm child {\n" + child + "\t}\n" + POLICY, listen=listen)
+
+    def psk_login(self, d, *options):
+        sock = tls.SClientSocket((d.address, d.ports["psk"]), ["-tls1_3", "-psk_identity", "psknas", "-psk", PSK_KEY]
+                                 + list(options), timeout=10.0)
+        return self.connect(daemon=d, sock=sock, timeout=10.0).pap("alice", "alicepw").ok
+
+    def assertPskRefused(self, d, *options):
+        with self.assertRaises((tacacs.Closed, ConnectionError)):
+            self.psk_login(d, *options)
+
+    def test_psk_dhe_supported_groups(self):
+        d = self.start("\ttls psk dhe-supported-groups = P-384\n", self.CHILD_PSK, self.PSK_LISTEN)
+        self.assertTrue(self.psk_login(d, "-groups", "P-384"))
+        self.assertPskRefused(d, "-groups", "X25519")
+
+    def test_psk_key_exchange(self):
+        d = self.start("\ttls psk key-exchange = auto\n", self.CHILD_PSK, self.PSK_LISTEN)
+        with socket.create_connection((d.address, d.ports["psk"]), timeout=10.0) as s:
+            s.sendall(psk_ke_client_hello(b"psknas", bytes.fromhex(PSK_KEY)))
+            found = server_hello_extensions(s)
+        self.assertIsNotNone(found, "no ServerHello: the child refused psk_ke")
+        self.assertIn(41, found, "the server did not take the PSK")
+
+    def test_psk_hint(self):
+        """The TLS 1.2 ServerKeyExchange carries the hint; s_client -debug prints it."""
+        d = self.start("\ttls psk hint = parenthint\n", self.CHILD_PSK,
+                       {"psk": "tls = yes tls psk = yes aaa.protocol = radius.tls realm = child"})
+        p = subprocess.run(["openssl", "s_client", "-connect", "%s:%d" % (d.address, d.ports["psk"]), "-tls1_2",
+                            "-psk_identity", "psknas", "-psk", PSK_KEY, "-debug"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+        out = p.stdout.decode("utf-8", "replace")
+        self.assertIn("Received PSK identity hint 'parenthint'", out, out[-2000:])
+
+    def test_verify_depth(self):
+        """Depth 0 allows no intermediate CA between the client certificate and the trusted root."""
+        sub = self.ca.issue("depth-sub", "/O=tactest/CN=tactest depth sub", ca=True)
+        crt, key = self.ca.issue("depth-leaf", "/CN=certnas.tactest", issuer=sub)
+        chain = self.ca.path("depth-leaf-chain.crt")
+        with open(chain, "w") as f:
+            f.write(open(crt).read() + open(sub[0]).read())
+        child = TLS_REALM % self.paths
+        for depth, ok in (("", True), ("\ttls verify-depth = 0\n", False)):
+            with self.subTest(depth=depth):
+                d = self.start(depth, child, {"tls": "tls = yes realm = child"})
+                connect = lambda: self.connect(daemon=d, listener="tls", tls=self.ca.context((chain, key)),
+                                               server_hostname="localhost", timeout=10.0)
+                if ok:
+                    self.assertTrue(connect().pap("alice", "alicepw").ok)
+                else:
+                    self.assertRefused(connect)
+
+    def test_sni_required(self):
+        """The child context had no SNI callback, so the worker refused the connection that had the SNI of the child."""
+        child = TLS_REALM % self.paths + "\t\ttls sni = localhost\n"
+        d = self.start("\ttls sni required = yes\n", child, {"tls": "tls = yes realm = child"})
+        self.assertTrue(self.connect_tls(daemon=d).pap("alice", "alicepw").ok)
+
+    def test_parse_only_loads_the_ca_file_of_a_child(self):
+        """A child without a certificate of its own took the contexts of its parent and did not load its tls ca-file."""
+        code, out = parse_realm(self.ca, TLS_REALM % self.paths + '\trealm child {\n\t\ttls ca-file = "/nonexistent/child-ca.pem"\n\t}\n')
+        self.assertEqual(code, 78, out[-500:])
+        self.assertIn('realm child: tls ca-file "/nonexistent/child-ca.pem": SSL_CTX_load_verify_locations: ', out)
+
+    def test_manual_names_the_ca_file_directive(self):
+        """The directive of the manual heading parses; the heading said "tls cafile"."""
+        with open(os.path.join(SOURCE, "tac_plus-ng", "doc", "manual.xml")) as f:
+            heading = re.search(r"<literal>(tls [a-z-]+) =</literal>\s*<emphasis>\w+</emphasis>\s*</para>\s*"
+                                r"<para>Specifies\s+a\s+file\s+with\s+the\s+CAs", f.read())
+        self.assertIsNotNone(heading, "manual.xml: no heading before \"Specifies a file with the CAs\"")
+        heading = heading.group(1)
+        code, out = parse_realm(self.ca, TLS_REALM % self.paths + '\trealm child {\n\t\t%s = "/nonexistent/child-ca.pem"\n\t}\n' % heading)
+        self.assertEqual(code, 78, out[-500:])
+        self.assertIn('realm child: tls ca-file "/nonexistent/child-ca.pem": SSL_CTX_load_verify_locations: ', out)
+
+    def test_ca_file_of_a_child(self):
+        """The child checks a client certificate with its own tls ca-file and the parent with its own; both use the certificate of the parent."""
+        other = tls.CA(type(self).__name__ + "-other-ca")
+        self.addCleanup(other.remove)
+        other_cert = other.issue("certnas", "/CN=certnas.tactest")
+        d = self.start(TLS_REALM % self.paths, '\t\ttls ca-file = "%s"\n' % other.cert,
+                       {"tls": "tls = yes", "child": "tls = yes realm = child"})
+
+        def login(listener, cert):
+            return self.connect(daemon=d, listener=listener, tls=self.ca.context(cert), server_hostname="localhost",
+                                timeout=10.0).pap("alice", "alicepw")
+
+        self.assertTrue(login("child", other_cert).ok)
+        self.assertRefused(lambda: login("child", self.certs["certnas"]), login=lambda r: r)
+        self.assertTrue(login("tls", self.certs["certnas"]).ok)
+        self.assertRefused(lambda: login("tls", other_cert), login=lambda r: r)
+
+    def test_ca_file_of_a_child_with_the_server_chain_of_the_parent(self):
+        """The parent sends an intermediate CA that OpenSSL takes from its tls ca-file; the child sends it too."""
+        sub = self.ca.issue("server-sub", "/O=tactest/CN=tactest server sub", ca=True)
+        leaf = self.ca.issue("sub-server", "/O=tactest/CN=localhost", server=True, san="IP:127.0.0.1, IP:::1, DNS:localhost",
+                             issuer=sub)
+        bundle = self.ca.path("root-and-sub.crt")
+        with open(bundle, "w") as out, open(self.ca.cert) as root, open(sub[0]) as f:
+            out.write(root.read() + f.read())
+        other = tls.CA(type(self).__name__ + "-chain-ca")
+        self.addCleanup(other.remove)
+        other_cert = other.issue("certnas", "/CN=certnas.tactest")
+        child = '\t\ttls ca-file = "%s"\n\t\trealm grandchild {\n\t\t\ttls ca-file = "%s"\n\t\t}\n' % (other.cert, other.cert)
+        d = self.start(tls_realm(cert=leaf[0], key=leaf[1], ca=bundle), child,
+                       {"tls": "tls = yes", "child": "tls = yes realm = child", "grandchild": "tls = yes realm = grandchild"})
+        for listener, cert in (("tls", self.certs["certnas"]), ("child", other_cert), ("grandchild", other_cert)):
+            with self.subTest(listener=listener):
+                c = self.connect(daemon=d, listener=listener, tls=self.ca.context(cert), server_hostname="localhost", timeout=10.0)
+                self.assertTrue(c.pap("alice", "alicepw").ok)
 
 
 class RecordSizeLimitCase(TlsTestCase):

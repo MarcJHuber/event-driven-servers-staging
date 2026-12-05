@@ -466,6 +466,7 @@ struct realm {
 	TRISTATE(tls_accept_expired);
 	TRISTATE(tls_autodetect);
 	TRISTATE(tls_sni_required);
+	BISTATE(tls_failed);	// a certificate setup error: no certificate TLS and DTLS for this realm
 #endif
     } __attribute__((__packed__));
     int dns_caching_period;	/* dns caching period */

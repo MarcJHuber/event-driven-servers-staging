@@ -32,19 +32,20 @@ static char *encrypt_tacng(const char *plain, const char *master, char version)
     if (EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1 ||
 	EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) != 1 ||
 	EVP_EncryptInit_ex(ctx, NULL, NULL, key, buf + 16) != 1 ||
-	EVP_EncryptUpdate(ctx, NULL, &t, (const unsigned char *) TACNG_CRYPT_PREFIX, sizeof(TACNG_CRYPT_PREFIX) - 1) != 1 ||
+	EVP_EncryptUpdate(ctx, NULL, &t, (const unsigned char *) TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN) != 1 ||
 	EVP_EncryptUpdate(ctx, NULL, &t, (const unsigned char *) &version, 1) != 1 ||
-	EVP_EncryptUpdate(ctx, NULL, &t, (const unsigned char *) TACNG_CRYPT_SUFFIX, sizeof(TACNG_CRYPT_SUFFIX) - 1) != 1 ||
+	EVP_EncryptUpdate(ctx, NULL, &t, (const unsigned char *) TACNG_CRYPT_SUFFIX, TACNG_CRYPT_SUFFIX_LEN) != 1 ||
 	EVP_EncryptUpdate(ctx, buf + TACNG_CRYPT_HEADER, &a, (const unsigned char *) plain, (int) n) != 1 ||
 	EVP_EncryptFinal_ex(ctx, buf + TACNG_CRYPT_HEADER + a, &b) != 1 || (size_t) (a + b) != n ||
 	EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, TACNG_CRYPT_TAG, buf + TACNG_CRYPT_HEADER + n) != 1)
 	goto done;
-    result = malloc(sizeof(TACNG_CRYPT_PREFIX) + sizeof(TACNG_CRYPT_SUFFIX) + 4 * ((total + 2) / 3));
+    // EVP_EncodeBlock() writes the NUL after the base64 data
+    result = malloc(TACNG_CRYPT_DATA_OFFSET + 4 * ((total + 2) / 3) + 1);
     if (result) {
-	memcpy(result, TACNG_CRYPT_PREFIX, sizeof(TACNG_CRYPT_PREFIX) - 1);
-	result[sizeof(TACNG_CRYPT_PREFIX) - 1] = version;
-	memcpy(result + sizeof(TACNG_CRYPT_PREFIX), TACNG_CRYPT_SUFFIX, sizeof(TACNG_CRYPT_SUFFIX) - 1);
-	EVP_EncodeBlock((unsigned char *) result + sizeof(TACNG_CRYPT_PREFIX) + sizeof(TACNG_CRYPT_SUFFIX) - 1, buf, (int) total);
+	memcpy(result, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN);
+	result[TACNG_CRYPT_VERSION_OFFSET] = version;
+	memcpy(result + TACNG_CRYPT_SUFFIX_OFFSET, TACNG_CRYPT_SUFFIX, TACNG_CRYPT_SUFFIX_LEN);
+	EVP_EncodeBlock((unsigned char *) result + TACNG_CRYPT_DATA_OFFSET, buf, (int) total);
     }
   done:
     OPENSSL_cleanse(key, sizeof key);

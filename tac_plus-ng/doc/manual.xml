@@ -139,6 +139,33 @@
       imperative that the configuration file supplied is syntactically
       correct, as the daemon won't start if there are any parsing
       errors.</para>
+      <para><literal>-P</literal> also loads the TLS files of each realm
+      (<literal>tls cert-file</literal>, <literal>tls key-file</literal>,
+      <literal>tls cert-chain</literal>, <literal>tls ca-file</literal>).
+      A realm without a certificate of its own and without a certificate
+      of a parent realm does not use its <literal>tls ca-file</literal>,
+      so <literal>-P</literal> does not load it.
+      A file that does not load is a configuration error: <literal>-P</literal>
+      prints the realm, the directive, the file and the OpenSSL reason on
+      standard error and exits with code 78 (<literal>EX_CONFIG</literal>).</para>
+      <para>The running daemon does not stop for such an error. Each worker
+      process reads the configuration when it starts. If a TLS file of a
+      realm does not load, the worker logs the error with the realm, the
+      directive and the file, and turns off certificate TLS and DTLS for
+      that realm. It refuses a certificate TLS or DTLS connection that it
+      assigns to that realm, and logs the refusal. It does not use the
+      certificate of a parent realm instead. A child realm without a
+      certificate of its own uses the certificate of its parent, so it has
+      no certificate TLS either. If the worker assigns a connection to that
+      realm before the TLS handshake, it refuses the connection before the
+      handshake, so the SNI (<literal>tls sni</literal>) cannot move it to
+      a child realm with a certificate of its own. TLS-PSK
+      (<literal>tls psk = yes</literal>) has
+      contexts of its own: it keeps working if its own setup succeeds. An
+      error in the TLS-PSK setup turns off TLS-PSK for the realm only.
+      Plain TACACS+ and RADIUS keep working.
+      Use <literal>-P</literal> before a start or a reload to find such an
+      error.</para>
       <para>The <literal>-d</literal> switch enables debugging. You most
       likely don't want to use this. Read the source if you need to.</para>
       <para>The <literal>-i</literal> option is only honoured if the build-in
@@ -2066,7 +2093,7 @@ mavis user filter = __internal__username_acl__ </screen>
             </para>
             <para>Specifies the public part of a TLS server certificate chain in PEM format.</para>
             <para>If you're using a PKCS#11 provider this is where you place the cert chain url (needs to start with <literal>pkcs11:</literal></para>
-            <para>Set it in the same realm as <literal>tls cert-file</literal>. A realm without a certificate uses the TLS context of its parent, so the daemon does not start when such a realm has a <literal>tls cert-chain</literal> of its own.</para>
+            <para>Set it in the same realm as <literal>tls cert-file</literal>. A realm without a certificate uses the TLS context of its parent. A <literal>tls cert-chain</literal> in a realm without a certificate is a configuration error: <literal>-P</literal> reports it, and the running daemon has no certificate TLS for that realm.</para>
           </listitem>
           <listitem>
             <para>
@@ -2097,11 +2124,12 @@ mavis user filter = __internal__username_acl__ </screen>
           </listitem>
           <listitem>
             <para>
-              <literal>tls cafile =</literal>
+              <literal>tls ca-file =</literal>
               <emphasis>cafile</emphasis>
             </para>
             <para>Specifies a file with the CAs to use for client verification.</para>
             <para>If you're using a PKCS#11 provider this is where you place the CA url (needs to start with <literal>pkcs11:</literal></para>
+            <para>A realm without a certificate of its own uses the TLS context of its parent. If such a realm has a <literal>tls ca-file</literal> of its own, it gets TLS contexts of its own: they have the certificate, the key and the chain of the parent, and the CAs of this file. The other TLS settings of these contexts come from the realm, as for a realm with a certificate of its own. For example, <literal>tls ciphers</literal> has the default value if the realm does not set it.</para>
           </listitem>
           <listitem>
             <para>
@@ -5396,8 +5424,8 @@ radius.dictionary cisco 9 {
       syntax using the <literal>-P</literal> flag to
       <literal>tac_plus</literal>; e.g:</para>
       <screen xml:space="preserve">tac_plus -P <emphasis>config-file</emphasis> </screen>
-      <para>will syntax check the configuration file and print any error
-      messages on the terminal.</para>
+      <para>will syntax check the configuration file, load the TLS files of
+      each realm, and print any error messages on the terminal.</para>
     </section>
     <section>
       <title>Trace Options</title>
@@ -5580,6 +5608,13 @@ radius.dictionary cisco 9 {
       </informaltable>
       <para>Some of those debugging options are not used and trigger no output
       at all.</para>
+      <note>
+        <para>The <literal>PARSE</literal> debug output shows each word of
+        the configuration. This output also shows the keys, the passwords
+        and the PIN of a PKCS#11 URI. <literal>ALL</literal> and
+        <literal>-d 1</literal> include <literal>PARSE</literal>. Do not
+        send this output to other persons.</para>
+      </note>
       <tip>
         <title>Debugging User Input</title>
         <para>The daemon will (starting with snapshot 202012051554) by default

@@ -208,6 +208,7 @@ static int psk_find_session_cb(SSL * ssl, const unsigned char *identity, size_t 
 static unsigned int psk_server_cb(SSL * ssl, const char *identity, unsigned char *psk, unsigned int max_psk_len);
 #endif
 static SSL_CTX *ssl_init(struct realm *, int dtls, int use_tls_psk);
+static void tls_setup_error(tac_realm *, char *, ...) __attribute__((format(printf, 2, 3)));
 #endif
 
 static char *confdir_strdup(char *in)
@@ -262,7 +263,7 @@ static char *decrypt_value(struct decrypt_value *t)
 	value = ((struct tls_psk_key *) t->target)->key.txt;
     }
 
-    int is_tacng = !strncmp(value, TACNG_CRYPT_PREFIX, sizeof(TACNG_CRYPT_PREFIX) - 1);
+    int is_tacng = !strncmp(value, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN);
 
     char *master_key = NULL;
     if (is_tacng) {
@@ -363,35 +364,6 @@ void complete_realm(tac_realm *r)
 	return;
 
     r->complete = 1;
-#ifdef WITH_SSL
-    int has_key = r->tls_cert || r->tls_key;
-    if (!has_key && r->tls_cert_chain) {	// without a key the realm takes the SSL_CTX of its parent
-	report(NULL, LOG_ERR, ~0, "realm %s: \"tls cert-chain\" needs \"tls cert-file\" in the same realm", r->name.txt);
-	tac_exit(EX_CONFIG);
-    }
-    if (has_key) {
-	if (!r->tls)
-	    r->tls = ssl_init(r, 0, 0);
-	if (!r->dtls)
-	    r->dtls = ssl_init(r, 1, 0);
-    }
-    if (r->tls_pass)	// after the TLS and the DTLS context, which both use it
-	OPENSSL_cleanse(r->tls_pass, strlen(r->tls_pass));
-#ifndef OPENSSL_NO_PSK
-    if (r->use_tls_psk) {
-	if (!r->tls_psk)
-	    r->tls_psk = ssl_init(r, 0, 1);
-	if (!r->dtls_psk)
-	    r->dtls_psk = ssl_init(r, 1, 1);
-#ifndef OPENSSL_IS_BORINGSSL
-	SSL_CTX_set_psk_find_session_callback(r->tls_psk, psk_find_session_cb);	// tls1.3
-	SSL_CTX_set_psk_find_session_callback(r->dtls_psk, psk_find_session_cb);	// dtls1.3, eventually
-#endif
-	SSL_CTX_set_psk_server_callback(r->tls_psk, psk_server_cb);	// tls1.2 or BoringSSL
-	SSL_CTX_set_psk_server_callback(r->dtls_psk, psk_server_cb);	// dtls1.2 or BoringSSL
-    }
-#endif
-#endif
     if (rp) {
 #define RS(A,B) if(r->A == B) r->A = rp->A
 	RS(chalresp, TRISTATE_DUNNO);
@@ -425,8 +397,6 @@ void complete_realm(tac_realm *r)
 	if (!(r->default_host->bug_compatibility & CLIENT_BUG_NO_INHERIT))
 	    r->default_host->bug_compatibility |= rp->default_host->bug_compatibility;
 #ifdef WITH_SSL
-	RS(tls, NULL);
-	RS(dtls, NULL);
 	RS(tls_sni_required, TRISTATE_DUNNO);
 	RS(tls_autodetect, TRISTATE_DUNNO);
 	RS(alpn_vec, NULL);
@@ -499,6 +469,54 @@ void complete_realm(tac_realm *r)
 		if (!r->default_host->user_messages[um])
 		    r->default_host->user_messages[um] = rp->default_host->user_messages[um];
     }
+#ifdef WITH_SSL
+    // ssl_init() reads the settings that the realm took from its parent above
+    int has_key = r->tls_cert || r->tls_key;
+    if (!has_key && r->tls_cert_chain) {	// without a key the realm takes the SSL_CTX of its parent
+	tls_setup_error(r, "\"tls cert-chain\" needs \"tls cert-file\" in the same realm");
+	r->tls_failed = BISTATE_YES;
+    }
+    // a "tls ca-file" of its own: contexts of its own, with the certificate of the parent
+    int own_ca = !has_key && !r->tls_failed && r->tls_cafile && rp && rp->tls && rp->dtls;
+    if ((has_key || own_ca) && !r->tls) {	// the DTLS context only after the TLS context, so an error is logged once
+	r->tls = ssl_init(r, 0, 0);
+	r->dtls = r->tls ? ssl_init(r, 1, 0) : NULL;
+	if (!r->dtls) {
+	    SSL_CTX_free(r->tls);
+	    r->tls = NULL;
+	    r->tls_failed = BISTATE_YES;
+	}
+    }
+#ifndef OPENSSL_NO_PSK
+    if (r->use_tls_psk && !r->tls_psk) {	// without the PSK contexts the realm refuses TLS-PSK
+	r->tls_psk = ssl_init(r, 0, 1);
+	r->dtls_psk = r->tls_psk ? ssl_init(r, 1, 1) : NULL;
+	if (!r->dtls_psk) {
+	    SSL_CTX_free(r->tls_psk);
+	    r->tls_psk = NULL;
+	} else {
+#ifndef OPENSSL_IS_BORINGSSL
+	    SSL_CTX_set_psk_find_session_callback(r->tls_psk, psk_find_session_cb);	// tls1.3
+	    SSL_CTX_set_psk_find_session_callback(r->dtls_psk, psk_find_session_cb);	// dtls1.3, eventually
+#endif
+	    SSL_CTX_set_psk_server_callback(r->tls_psk, psk_server_cb);	// tls1.2 or BoringSSL
+	    SSL_CTX_set_psk_server_callback(r->dtls_psk, psk_server_cb);	// dtls1.2 or BoringSSL
+	}
+    }
+#endif
+    if (r->tls_pass)	// after the certificate and the PSK contexts, which all use it
+	OPENSSL_cleanse(r->tls_pass, strlen(r->tls_pass));
+    if (rp) {
+	if (!r->tls_failed) {	// a realm with a TLS setup error does not use the certificate of its parent
+	    if (!r->tls)
+		r->tls = rp->tls;
+	    if (!r->dtls)
+		r->dtls = rp->dtls;
+	}
+	if (!has_key)		// a child without a certificate of its own takes the TLS setup error of its parent
+	    r->tls_failed |= rp->tls_failed;
+    }
+#endif
     if (r->realms) {
 	for (rb_node_t * rbn = RB_first(r->realms); rbn; rbn = RB_next(rbn))
 	    complete_realm(RB_payload(rbn, tac_realm *));
@@ -650,7 +668,8 @@ static tac_realm *new_realm(char *name, tac_realm *parent)
 	":ECDHE-ECDSA-AES128-GCM-SHA256" //
 	":ECDHE-RSA-AES128-GCM-SHA256" //
 	":ECDHE-ECDSA-AES128-SHA256" //
-	":ECDHE-RSA-AES128-SHA256";
+	":ECDHE-RSA-AES128-SHA256" //
+	":ECDHE-PSK-CHACHA20-POLY1305"; // for TLS 1.2 PSK without a certificate
     r->tls_cipher_suites = // TLS1_3
 	"TLS_AES_256_GCM_SHA384" //
 	":TLS_CHACHA20_POLY1305_SHA256" //
@@ -702,7 +721,7 @@ static void setenv_not_decrypted_type6(struct mavis_setenv *e, int key_set)
 static void setenv_not_decrypted_tacng(struct mavis_setenv *e, int key_set)
 {
     // clear text can have the form of a tacng value too, so this is no error
-    if (!strncmp(e->raw, TACNG_CRYPT_PREFIX, sizeof(TACNG_CRYPT_PREFIX) - 1))
+    if (!strncmp(e->raw, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN))
 	report(NULL, LOG_WARNING, ~0, "%s:%u: setenv %.*s: the value has the form of a tacng-crypt value, but %s. The value is used as written.",
 	       e->file, e->line, (int) (strchr(e->parsed, '=') - e->parsed), e->parsed,
 	       key_set ? "it does not decrypt with the tacnc-key" : "no tacnc-key applies");
@@ -5992,7 +6011,7 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
 	return;
     }
     struct rad_dict *dict = a->attr->dict;
-    int len = dict->type_len + dict->vendor_len + val_len;
+    int len = dict->type_len + dict->len_len + val_len;
     if (a->attr->dict->id > -1)
 	len += 6;
     if (data + len >= data_end || len > 255)
@@ -6006,8 +6025,8 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
     }
 
     data = set_uint(data, a->attr->id, dict->type_len);
-    data = set_uint(data, dict->type_len + dict->vendor_len + val_len, dict->vendor_len);
-    data_len += dict->type_len + dict->vendor_len;
+    data = set_uint(data, dict->type_len + dict->len_len + val_len, dict->len_len);
+    data_len += dict->type_len + dict->len_len;
     memcpy(data, val, val_len);
     data += val_len;
     data_len += val_len;
@@ -6766,6 +6785,46 @@ static int alpn_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen, c
     return SSL_TLSEXT_ERR_OK;
 }
 
+// A TLS setup error ends "-P". A running daemon logs it, and the caller turns off TLS for the realm.
+static void tls_setup_error(tac_realm *r, char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int len = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    char *msg = alloca(len > 0 ? len + 1 : 1);	// a long value, e.g. of "tls ciphers", must not cut off the OpenSSL reason
+    va_start(ap, fmt);
+    vsnprintf(msg, len > 0 ? len + 1 : 1, fmt, ap);
+    va_end(ap);
+    report(NULL, LOG_ERR, ~0, "realm %s: %s", r->name.txt, msg);
+    if (common_data.parse_only)
+	tac_exit(EX_CONFIG);
+}
+
+static char *tls_error(void)
+{
+    char *e = ERR_error_string(ERR_get_error(), NULL);
+    ERR_clear_error();		// the other errors of this failure must not show up in the next message
+    return e;
+}
+
+#define PKCS11_PREFIX "pkcs11:"
+#define PKCS11_PREFIX_LEN (sizeof(PKCS11_PREFIX) - 1)
+
+static int is_pkcs11_uri(const char *v)
+{
+    return v && !strncasecmp(v, PKCS11_PREFIX, PKCS11_PREFIX_LEN);	// a URI scheme is case-insensitive (RFC 3986 3.1)
+}
+
+// The text of a TLS value for a message: a "pkcs11:" URI can hold a "pin-value" (RFC 7512), on every build.
+static const char *tls_location(const char *v)
+{
+    for (const char *p = v; p && *p; p++)
+	if (is_pkcs11_uri(p))	// also inside a list, e.g. of "tls ciphers"
+	    return PKCS11_PREFIX "...";
+    return v;
+}
+
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
 static int ui_read_pin(UI *ui, UI_STRING *uis) {
     if (UI_get_string_type(uis) == UIT_PROMPT) {
@@ -6810,7 +6869,7 @@ X509 *load_cert_from_token(const char *pkcs11_uri, UI_METHOD *ui_method, struct 
 }
 #endif
 
-static STACK_OF(X509) *load_chain_from_token(const char *uri, UI_METHOD *ui_method, struct realm *r)
+static STACK_OF(X509) *load_chain_from_token(const char *uri, const char *directive, UI_METHOD *ui_method, struct realm *r)
 {
     STACK_OF(X509) *certs = sk_X509_new_null();
     if (!certs) {
@@ -6818,15 +6877,23 @@ static STACK_OF(X509) *load_chain_from_token(const char *uri, UI_METHOD *ui_meth
     }
 
     OSSL_STORE_CTX *store = OSSL_STORE_open(uri, ui_method, r, NULL, NULL);
-    if (!store) {
+    if (!store) {		// the message has no URI: it can hold a "pin-value" (RFC 7512)
+	report(NULL, LOG_ERR, ~0, "realm %s: %s: OSSL_STORE_open() of the URI: %s", r->name.txt, directive, tls_error());
 	sk_X509_free(certs);
 	return NULL;
     }
 
-    while (!OSSL_STORE_eof(store) && !OSSL_STORE_error(store)) {
+    int logged = 0;
+    while (!OSSL_STORE_eof(store)) {
+	ERR_clear_error();
 	OSSL_STORE_INFO *info = OSSL_STORE_load(store);
 	if (!info) {
-	    break;
+	    // as in load_key_from_token(): an object that does not load, the next one can be a certificate
+	    if (OSSL_STORE_error(store) && !logged) {
+		report(NULL, LOG_ERR, ~0, "realm %s: %s: OSSL_STORE_load(): %s", r->name.txt, directive, tls_error());
+		logged = 1;
+	    }
+	    continue;
 	}
 
 	if (OSSL_STORE_INFO_get_type(info) == OSSL_STORE_INFO_CERT) {
@@ -6845,23 +6912,16 @@ static STACK_OF(X509) *load_chain_from_token(const char *uri, UI_METHOD *ui_meth
 	OSSL_STORE_INFO_free(info);
     }
 
-    if (OSSL_STORE_error(store)) {
-	OSSL_STORE_close(store);
-	sk_X509_pop_free(certs, X509_free);
-	return NULL;
-    }
-
     OSSL_STORE_close(store);
+    ERR_clear_error();		// the errors of the objects after the first one that did not load
     return certs;
 }
 
-static EVP_PKEY *load_key_from_token(const char *pkcs11_uri, UI_METHOD *ui_method, struct realm *r) {
+static EVP_PKEY *load_key_from_token(const char *pkcs11_uri, const char *directive, UI_METHOD *ui_method, struct realm *r) {
     OSSL_STORE_CTX *store_ctx = OSSL_STORE_open(pkcs11_uri, ui_method, r, NULL, NULL);
-    if (!store_ctx) {
-	// no URI: it can hold a "pin-value" (RFC 7512)
-	report(NULL, LOG_ERR, ~0, "%s %d: realm %s: OSSL_STORE_open() of the key URI: %s", __func__, __LINE__, r->name.txt,
-	       ERR_error_string(ERR_get_error(), NULL));
-	tac_exit(EX_CONFIG);
+    if (!store_ctx) {		// the message has no URI: it can hold a "pin-value" (RFC 7512)
+	tls_setup_error(r, "%s: OSSL_STORE_open() of the URI: %s", directive, tls_error());
+	return NULL;
     }
 
     EVP_PKEY *pkey = NULL;
@@ -6872,7 +6932,7 @@ static EVP_PKEY *load_key_from_token(const char *pkcs11_uri, UI_METHOD *ui_metho
 	if (!info) {
 	    // e.g. a wrong PIN, or an object that does not decode; the next one can be the key
 	    if (OSSL_STORE_error(store_ctx) && !logged) {
-		report(NULL, LOG_ERR, ~0, "%s %d: OSSL_STORE_load(): %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+		report(NULL, LOG_ERR, ~0, "realm %s: %s: OSSL_STORE_load(): %s", r->name.txt, directive, tls_error());
 		logged = 1;
 	    }
 	    continue;
@@ -6887,37 +6947,37 @@ static EVP_PKEY *load_key_from_token(const char *pkcs11_uri, UI_METHOD *ui_metho
     }
     OSSL_STORE_close(store_ctx);
 
-    if (!pkey) {
-	report(NULL, LOG_ERR, ~0, "%s %d: Key not found", __func__, __LINE__);
-	tac_exit(EX_CONFIG);
-    }
+    if (!pkey)
+	tls_setup_error(r, "%s: key not found", directive);
     return pkey;
 }
 #endif
 
-static void ssl_apply_options(SSL_CTX *ctx, struct realm *r, int use_tls_psk)
+// 0, or -1 after a TLS setup error
+static int ssl_apply_options(SSL_CTX *ctx, struct realm *r, int use_tls_psk)
 {
     if (r->tls_cipher_suites) {
 #ifdef TLS1_3_VERSION
 	if (!SSL_CTX_set_ciphersuites(ctx, r->tls_cipher_suites)) {
-	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_set_ciphersuites: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-	    tac_exit(EX_CONFIG);
+	    tls_setup_error(r, "tls cipher-suites \"%s\": SSL_CTX_set_ciphersuites: %s", tls_location(r->tls_cipher_suites), tls_error());
+	    return -1;
 	}
 #else
-	report(NULL, LOG_ERR, ~0, "%s %d: TLS 1.3 cipher suites are not supported by this OpenSSL build", __func__, __LINE__);
-	tac_exit(EX_CONFIG);
+	tls_setup_error(r, "tls cipher-suites: TLS 1.3 cipher suites are not supported by this OpenSSL build");
+	return -1;
 #endif
     }
 
     if (use_tls_psk && r->tls_psk_dhe_groups && r->tls_psk_key_exchange != S_no_dhe) {
 #ifdef SSL_CTRL_SET_GROUPS_LIST
 	if (!SSL_CTX_ctrl(ctx, SSL_CTRL_SET_GROUPS_LIST, 0, r->tls_psk_dhe_groups)) {
-	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_set1_groups_list: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-	    tac_exit(EX_CONFIG);
+	    tls_setup_error(r, "tls psk dhe-supported-groups \"%s\": SSL_CTX_set1_groups_list: %s", tls_location(r->tls_psk_dhe_groups),
+			    tls_error());
+	    return -1;
 	}
 #else
-	report(NULL, LOG_ERR, ~0, "%s %d: TLS supported groups are not configurable with this OpenSSL build", __func__, __LINE__);
-	tac_exit(EX_CONFIG);
+	tls_setup_error(r, "tls psk dhe-supported-groups: TLS supported groups are not configurable with this OpenSSL build");
+	return -1;
 #endif
     }
 
@@ -6935,14 +6995,15 @@ static void ssl_apply_options(SSL_CTX *ctx, struct realm *r, int use_tls_psk)
 #if defined(SSL_OP_ALLOW_NO_DHE_KEX) && defined(SSL_OP_PREFER_NO_DHE_KEX)
 	    SSL_CTX_set_options(ctx, SSL_OP_ALLOW_NO_DHE_KEX | SSL_OP_PREFER_NO_DHE_KEX);
 #else
-	    report(NULL, LOG_ERR, ~0, "%s %d: TLS 1.3 PSK without DHE is not supported by this OpenSSL build", __func__, __LINE__);
-	    tac_exit(EX_CONFIG);
+	    tls_setup_error(r, "tls psk key-exchange: TLS 1.3 PSK without DHE is not supported by this OpenSSL build");
+	    return -1;
 #endif
 	    break;
 	default:
-	    report(NULL, LOG_ERR, ~0, "%s %d: unsupported TLS PSK key exchange mode", __func__, __LINE__);
-	    tac_exit(EX_CONFIG);
+	    tls_setup_error(r, "tls psk key-exchange: unsupported mode");
+	    return -1;
 	}
+    return 0;
 }
 
 int set_cert_time_check(X509_VERIFY_PARAM *param, const tac_realm *realm)
@@ -6967,7 +7028,7 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 	*al = SSL_AD_PROTOCOL_VERSION;
 	return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
-    while (r && !r->tls)
+    while (r && !r->tls && !r->tls_failed)	// a realm with a TLS setup error refuses TLS
 	r = r->parent;
     if (!r || !r->tls || !SSL_set_SSL_CTX(ssl, r->tls))
 	goto fatal;
@@ -7044,44 +7105,60 @@ static int add_intermediates_from_pem(SSL_CTX *ctx, const char *pem_path) {
 static int enable_server_record_size_limit(SSL_CTX *);
 #endif
 
+// the certificate, the key and the chain of src, for a realm without a certificate of its own
+static int use_certificate_of(SSL_CTX *ctx, SSL_CTX *src)
+{
+    X509 *cert = SSL_CTX_get0_certificate(src);
+    EVP_PKEY *key = SSL_CTX_get0_privatekey(src);
+    STACK_OF(X509) *chain = NULL;
+    if (!cert || !key || SSL_CTX_use_certificate(ctx, cert) != 1 || SSL_CTX_use_PrivateKey(ctx, key) != 1
+	|| !SSL_CTX_get0_chain_certs(src, &chain) || (chain && !SSL_CTX_set1_chain(ctx, chain)))
+	return 0;
+#ifdef SSL_CTX_set1_chain_cert_store
+    // without a chain, OpenSSL builds it at the handshake from the store of src, not from the CAs of this realm
+    return SSL_CTX_set1_chain_cert_store(ctx, SSL_CTX_get_cert_store(src));
+#else
+    return 1;
+#endif
+}
+
 static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 {
+#define TLS_FAIL(...) do { tls_setup_error(r, __VA_ARGS__); goto fail; } while (0)
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+    UI_METHOD *ui_method = NULL;
+    EVP_PKEY *pkey = NULL;
+    STACK_OF(X509) *certs = NULL;
+#endif
     u_int debug_old = common_data.debug;
     if (common_data.parse_only)
 	common_data.debug |= DEBUG_PARSE_FLAG;
 
+    ERR_clear_error();		// older errors, e.g. of OSSL_PROVIDER_load() of the "legacy" provider in main()
     SSL_CTX *ctx = SSL_CTX_new(dtls ? DTLS_server_method() : TLS_server_method());
     if (!ctx) {
 	report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_new: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	tac_exit(EX_OSERR);
     }
     SSL_CTX_set_security_level(ctx, 2); // disables SHA-1; before the cipher list, which can set "@SECLEVEL"
-    if (r->tls_ciphers && !SSL_CTX_set_cipher_list(ctx, r->tls_ciphers)) {
-	report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_set_cipher_list: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-	tac_exit(EX_CONFIG);
-    }
-    ssl_apply_options(ctx, r, use_tls_psk);
+    if (r->tls_ciphers && !SSL_CTX_set_cipher_list(ctx, r->tls_ciphers))
+	TLS_FAIL("tls ciphers \"%s\": SSL_CTX_set_cipher_list: %s", tls_location(r->tls_ciphers), tls_error());
+    if (ssl_apply_options(ctx, r, use_tls_psk))
+	goto fail;
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
-#define PKCS11_PREFIX "pkcs11:"
-#define PKCS11_PREFIX_LEN (sizeof(PKCS11_PREFIX) - 1)
-    int have_pkcs11_cert = r->tls_cert && !strncmp(r->tls_cert, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
-    int have_pkcs11_cert_chain = r->tls_cert_chain && !strncmp(r->tls_cert_chain, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
-    int have_pkcs11_key = r->tls_key && !strncmp(r->tls_key, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
-    int have_pkcs11_ca = r->tls_cafile && !strncmp(r->tls_cafile, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
-    int have_pkcs11 = have_pkcs11_cert || have_pkcs11_cert_chain || have_pkcs11_key || have_pkcs11_ca;
+    int have_pkcs11_cert = is_pkcs11_uri(r->tls_cert);
+    int have_pkcs11_cert_chain = is_pkcs11_uri(r->tls_cert_chain);
+    int have_pkcs11_key = is_pkcs11_uri(r->tls_key);
+    int have_pkcs11_ca = is_pkcs11_uri(r->tls_cafile);
+    int have_pkcs11 = !use_tls_psk && (have_pkcs11_cert || have_pkcs11_cert_chain || have_pkcs11_key || have_pkcs11_ca);	// a PSK context loads no certificate
     if (have_pkcs11 && !ossl_pkcs11) {
         ossl_pkcs11 = OSSL_PROVIDER_load(NULL, "pkcs11");
-        if (!ossl_pkcs11) {
-            report(NULL, LOG_ERR, ~0, "%s %d: OSSL_PROVIDER_load() failed to load pkcs11: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-            tac_exit(EX_CONFIG);
-        }
+        if (!ossl_pkcs11)
+	    TLS_FAIL("OSSL_PROVIDER_load() failed to load pkcs11: %s", tls_error());
     }
-    if (have_pkcs11 && !r->tls_pass) {
-	report(NULL, LOG_ERR, ~0, "%s %d: PKCS#11 PIN not set.", __func__, __LINE__);
-	tac_exit(EX_CONFIG);
-    }
-    UI_METHOD *ui_method = NULL;
+    if (have_pkcs11 && !r->tls_pass)
+	TLS_FAIL("a \"pkcs11:\" URI needs the PIN in \"tls passphrase\"");
     if (have_pkcs11) {
 	ui_method = UI_create_method("pkcs#11"); // name has no relevance
 	UI_method_set_reader(ui_method, ui_read_pin);
@@ -7093,44 +7170,35 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
     }
 #ifndef OPENSSL_NO_PSK
     if (use_tls_psk) {
-	if (r->tls_psk_hint)
-	    SSL_CTX_use_psk_identity_hint(ctx, r->tls_psk_hint);
+	if (r->tls_psk_hint && !SSL_CTX_use_psk_identity_hint(ctx, r->tls_psk_hint))
+	    TLS_FAIL("tls psk hint: SSL_CTX_use_psk_identity_hint: %s", tls_error());
     } else
 #endif
     {
 	// CA
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
 	if (have_pkcs11_ca) {
-	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cafile, ui_method, r);
+	    certs = load_chain_from_token(r->tls_cafile, "tls ca-file", ui_method, r);
 	    int num_certs = 0;
 	    if (certs)
 		num_certs = sk_X509_num(certs);
-	    if (!num_certs) {
-		report(NULL, LOG_ERR, ~0, "%s %d: CA Certificate not retrieved from store", __func__, __LINE__);
-		tac_exit(EX_CONFIG);
-	    }
+	    if (!num_certs)
+		TLS_FAIL("tls ca-file: no CA certificate from the URI");
 	    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
 	    for (int i = 0; i < num_certs; i++) {
 		X509 *ca = sk_X509_value(certs, i);
 		if (ca) {
-		    if (X509_STORE_add_cert(store, ca) == 1)
-			SSL_CTX_add_client_CA(ctx, ca);
-		    else {
-			// FIXME -- error out skip for != ERR_R_ALREADY_EXISTS ?
-		    }
+		    if (X509_STORE_add_cert(store, ca) != 1)	// a duplicate returns 1
+			TLS_FAIL("tls ca-file: X509_STORE_add_cert: %s", tls_error());
+		    SSL_CTX_add_client_CA(ctx, ca);
 		}
 	    }
 	    sk_X509_pop_free(certs, X509_free);
+	    certs = NULL;
 	} else
 #endif
-	if (r->tls_cafile && !SSL_CTX_load_verify_locations(ctx, r->tls_cafile, NULL)) {
-	    char buf[256];
-	    const char *terr = ERR_error_string(ERR_get_error(), buf);
-	    report(NULL, LOG_ERR, ~0,
-		   "%s %d: realm %s: SSL_CTX_load_verify_locations(\"%s\") failed%s%s", __func__, __LINE__, r->name.txt, r->tls_cafile, terr ? ": " : "",
-		   terr ? terr : "");
-	    tac_exit(EX_CONFIG);
-	}
+	if (r->tls_cafile && !SSL_CTX_load_verify_locations(ctx, r->tls_cafile, NULL))
+	    TLS_FAIL("tls ca-file \"%s\": SSL_CTX_load_verify_locations: %s", tls_location(r->tls_cafile), tls_error());
 	if (r->tls_cafile
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
 	    && !have_pkcs11_ca
@@ -7138,37 +7206,37 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	)
 	    SSL_CTX_set_client_CA_list(ctx, SSL_load_client_CA_file(r->tls_cafile)); // mTLS
 
-	// Key
+	if (!r->tls_key && !r->tls_cert) {	// the realm of the certificate: its store also completes the chain
+	    tac_realm *kr = r->parent;
+	    while (!kr->tls_key && !kr->tls_cert)
+		kr = kr->parent;
+	    if (!use_certificate_of(ctx, dtls ? kr->dtls : kr->tls))
+		TLS_FAIL("tls ca-file: the certificate of realm %s: %s", kr->name.txt, tls_error());
+	}
+
+	// Key; without "tls key-file", the parser copies the "tls cert-file" value to r->tls_key
+	const char *key_directive = !r->tls_key || (r->tls_cert && !strcmp(r->tls_key, r->tls_cert)) ? "tls cert-file" : "tls key-file";
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
-	EVP_PKEY *pkey = NULL;
 	if (have_pkcs11_key) {
-	    pkey = load_key_from_token(r->tls_key, ui_method, r);
-	    if (!pkey) {
-		report(NULL, LOG_ERR, ~0, "%s %d: Certificate key not retrieved from store", __func__, __LINE__);
-		tac_exit(EX_CONFIG);
-	    }
-	    if (SSL_CTX_use_PrivateKey(ctx, pkey) <= 0) {
-		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_PrivateKey: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-		tac_exit(EX_CONFIG);
-	    }
+	    if (!(pkey = load_key_from_token(r->tls_key, key_directive, ui_method, r)))
+		goto fail;
+	    if (SSL_CTX_use_PrivateKey(ctx, pkey) <= 0)
+		TLS_FAIL("%s: SSL_CTX_use_PrivateKey: %s", key_directive, tls_error());
 	} else
 #endif
-	if ((r->tls_key || r->tls_cert) && !SSL_CTX_use_PrivateKey_file(ctx, r->tls_key ? r->tls_key : r->tls_cert, SSL_FILETYPE_PEM)) {
-	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_PrivateKey_file: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-	    tac_exit(EX_CONFIG);
-	}
+	if ((r->tls_key || r->tls_cert) && !SSL_CTX_use_PrivateKey_file(ctx, r->tls_key ? r->tls_key : r->tls_cert, SSL_FILETYPE_PEM))
+	    TLS_FAIL("%s \"%s\": SSL_CTX_use_PrivateKey_file: %s", key_directive, tls_location(r->tls_key ? r->tls_key : r->tls_cert),
+		      tls_error());
 
 	// Cert
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
 	if (have_pkcs11_cert) {
-	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cert, ui_method, r);
+	    certs = load_chain_from_token(r->tls_cert, "tls cert-file", ui_method, r);
 	    int num_certs = 0;
 	    if (certs)
 		num_certs = sk_X509_num(certs);
-	    if (!num_certs) {
-		report(NULL, LOG_ERR, ~0, "%s %d: Certificate not retrieved from store", __func__, __LINE__);
-		tac_exit(EX_CONFIG);
-	    }
+	    if (!num_certs)
+		TLS_FAIL("tls cert-file: no certificate from the URI");
 	    EVP_PKEY *key = SSL_CTX_get0_privatekey(ctx);	// from a key URI or a key file
 	    X509 *leaf = NULL;
 	    for (int i = 0; i < num_certs; i++) {
@@ -7178,78 +7246,65 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		    break;
 		}
 	    }
-	    if (!leaf) {
-		report(NULL, LOG_ERR, ~0, "%s %d: Certificate leaf not retrieved from store", __func__, __LINE__);
-		tac_exit(EX_CONFIG);
-	    }
+	    if (!leaf)
+		TLS_FAIL("tls cert-file: no certificate from the URI matches the key of %s \"%s\"", key_directive, tls_location(r->tls_key));
 	    ERR_clear_error();	// older errors, e.g. from the key checks of the other certificates
-	    if (SSL_CTX_use_certificate(ctx, leaf) != 1) {
-		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_certificate: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-		tac_exit(EX_CONFIG);
-	    }
+	    if (SSL_CTX_use_certificate(ctx, leaf) != 1)
+		TLS_FAIL("tls cert-file: SSL_CTX_use_certificate: %s", tls_error());
 
 	    for (int i = 0; i < sk_X509_num(certs); i++) {
 		X509 *candidate = sk_X509_value(certs, i);
 		if (!candidate || candidate == leaf) {
 		    continue;
 		}
-		if (SSL_CTX_add1_chain_cert(ctx, candidate) != 1) {
-		    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-		    // don't call tac_exit() here
-		}
+		if (SSL_CTX_add1_chain_cert(ctx, candidate) != 1)
+		    TLS_FAIL("tls cert-file: SSL_CTX_add1_chain_cert: %s", tls_error());
 	    }
 	    sk_X509_pop_free(certs, X509_free);
+	    certs = NULL;
 	} else
 #endif
-	if (r->tls_cert && !SSL_CTX_use_certificate_chain_file(ctx, r->tls_cert)) {
-	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_certificate_chain_file: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-	    tac_exit(EX_CONFIG);
-	}
+	if (r->tls_cert && !SSL_CTX_use_certificate_chain_file(ctx, r->tls_cert))
+	    TLS_FAIL("tls cert-file \"%s\": SSL_CTX_use_certificate_chain_file: %s", tls_location(r->tls_cert), tls_error());
 
 	// Cert chain
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
 	if (have_pkcs11_cert_chain) {
-	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cert_chain, ui_method, r);
+	    certs = load_chain_from_token(r->tls_cert_chain, "tls cert-chain", ui_method, r);
 	    int num_certs = 0;
 	    if (certs)
 		num_certs = sk_X509_num(certs);
-	    if (!num_certs) {
-		report(NULL, LOG_ERR, ~0, "%s %d: Certificate chain not retrieved from store", __func__, __LINE__);
-		tac_exit(EX_CONFIG);
-	    }
+	    if (!num_certs)
+		TLS_FAIL("tls cert-chain: no certificate from the URI");
 	    for (int i = 0; i < num_certs; i++) {
 		X509 *ca = sk_X509_value(certs, i);
-		if (ca) {
-		    if (SSL_CTX_add1_chain_cert(ctx, ca) != 1) {
-			report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-			// don't call tac_exit() here
-		    }
-		}
+		if (ca && SSL_CTX_add1_chain_cert(ctx, ca) != 1)
+		    TLS_FAIL("tls cert-chain: SSL_CTX_add1_chain_cert: %s", tls_error());
 	    }
 	    sk_X509_pop_free(certs, X509_free);
+	    certs = NULL;
 	} else
 #endif
-	if (r->tls_cert_chain && add_intermediates_from_pem(ctx, r->tls_cert_chain)) {
-	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-	    tac_exit(EX_CONFIG);
-	}
+	if (r->tls_cert_chain && add_intermediates_from_pem(ctx, r->tls_cert_chain))
+	    TLS_FAIL("tls cert-chain \"%s\": %s", tls_location(r->tls_cert_chain), tls_error());
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
 	if ((have_pkcs11_cert || have_pkcs11_cert_chain)
-	    && !SSL_CTX_build_cert_chain(ctx, SSL_BUILD_CHAIN_FLAG_UNTRUSTED | SSL_BUILD_CHAIN_FLAG_IGNORE_ERROR)) {
-	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_build_cert_chain: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-	    tac_exit(EX_CONFIG);
-	}
+	    && !SSL_CTX_build_cert_chain(ctx, SSL_BUILD_CHAIN_FLAG_UNTRUSTED | SSL_BUILD_CHAIN_FLAG_IGNORE_ERROR))
+	    TLS_FAIL("tls cert-file: SSL_CTX_build_cert_chain: %s", tls_error());
 #endif
 
 	if (!SSL_CTX_check_private_key(ctx)) {
-	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_check_private_key: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
-	    tac_exit(EX_CONFIG);
+	    if (r->tls_cert && r->tls_key && strcmp(r->tls_cert, r->tls_key))
+		TLS_FAIL("tls cert-file \"%s\" and tls key-file \"%s\": SSL_CTX_check_private_key: %s", tls_location(r->tls_cert),
+			 tls_location(r->tls_key), tls_error());
+	    TLS_FAIL("%s \"%s\": SSL_CTX_check_private_key: %s", key_directive, tls_location(r->tls_cert ? r->tls_cert : r->tls_key ? r->tls_key : ""),
+		     tls_error());
 	}
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
-	if (pkey)
-	    EVP_PKEY_free(pkey);
+	EVP_PKEY_free(pkey);
+	pkey = NULL;
 #endif
 	SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
 	X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(ctx), X509_V_FLAG_PARTIAL_CHAIN);
@@ -7262,8 +7317,9 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	}
     }
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
-    if (ui_method)		// a PSK context skips the certificate branch
+    if (ui_method)
 	UI_destroy_method(ui_method);
+    ui_method = NULL;
 #endif
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
 
@@ -7275,10 +7331,8 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	    SSL_CTX_set_keylog_callback(ctx, keylog_cb);
     }
 
-    if (!set_cert_time_check(SSL_CTX_get0_param(ctx), r)) {
-	report(NULL, LOG_ERR, ~0, "%s %d: could not set certificate time check", __func__, __LINE__);
-	tac_exit(EX_CONFIG);
-    }
+    if (!set_cert_time_check(SSL_CTX_get0_param(ctx), r))
+	TLS_FAIL("could not set the certificate time check");
     if (r->tls_verify_depth > -1)
 	SSL_CTX_set_verify_depth(ctx, r->tls_verify_depth);
 #ifdef OPENSSL_IS_BORINGSSL
@@ -7291,6 +7345,19 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 
     common_data.debug = debug_old;
     return ctx;
+
+  fail:
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+    sk_X509_pop_free(certs, X509_free);
+    EVP_PKEY_free(pkey);
+    if (ui_method)
+	UI_destroy_method(ui_method);
+#endif
+    SSL_CTX_free(ctx);
+    ERR_clear_error();		// e.g. of the key checks before "no certificate ... matches the key": not for the next realm
+    common_data.debug = debug_old;
+    return NULL;
+#undef TLS_FAIL
 }
 
 #if !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL) && OPENSSL_VERSION_NUMBER >= 0x10101000L

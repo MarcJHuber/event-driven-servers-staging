@@ -1284,7 +1284,8 @@ void report_cfg_error(int priority, int level, char *fmt, ...)
     }
 
     if ((common_data.debug & level) /*|| common_data.parse_only */ ) {
-	if (common_data.debugtty || common_data.debugstderr) {
+	// "-P" prints an error on stderr also when stderr is not a terminal
+	if (common_data.debugtty || common_data.debugstderr || (common_data.parse_only && (priority & LOG_PRIMASK) != LOG_DEBUG)) {
 	    fprintf(stderr, "%ld: %s\n", (long int) common_data.pid, msg);
 	    fflush(stderr);
 	} else
@@ -3048,7 +3049,7 @@ void mavis_set_tacng(char *(*fun)(const char *, const char *), void (*not_decryp
 static char *mavis_decrypt_type6_or_tacng(char *in)
 {
     if (in) {
-	if (!strncmp(in, TACNG_CRYPT_PREFIX, sizeof(TACNG_CRYPT_PREFIX) - 1))
+	if (!strncmp(in, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN))
 	    return (tacng_decryptfun && tacng_masterkey) ? tacng_decryptfun(in, tacng_masterkey) : NULL;
 	return (type6_decryptfun && type6_masterkey) ? type6_decryptfun(in, type6_masterkey) : NULL;
     }
@@ -3108,7 +3109,7 @@ void mavis_setenv_init(char ***env, struct mavis_setenv *in, int count)
 	    continue;
 	}
 	if (in[i].raw) {
-	     if (!strncmp(in[i].raw, TACNG_CRYPT_PREFIX, sizeof(TACNG_CRYPT_PREFIX) - 1)) {
+	     if (!strncmp(in[i].raw, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN)) {
 		if (tacng_not_decrypted)
 		     tacng_not_decrypted(&in[i], tacng_masterkey != NULL);
 	     } else {
