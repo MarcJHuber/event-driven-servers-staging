@@ -1398,6 +1398,7 @@ class PeerCertSanCnValidationOfRealm(TlsTestCase):
     def device(self, client, source, listener="tls"):
         return self.device_and_transport(self.connect_tls(client, listener=listener, source=source))["tactest-device"]
 
+    @needs_loopback_net
     def test_ip_san_of_the_peer_selects_the_device(self):
         """The validated IP address SAN (priority 8) wins over the CN."""
         self.assertEqual(self.device("san", "127.0.0.9"), "ipnas")
@@ -2210,6 +2211,7 @@ class CipherSecurityLevel(TlsTestCase):
         self.assertEqual(code, 0, out)
 
 
+@needs_loopback_net
 class PeerCertCnAddress(TlsTestCase):
     """An IP address as the CN of a client certificate selects a device only if it is the peer's address."""
 

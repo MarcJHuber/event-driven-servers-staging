@@ -1,6 +1,6 @@
 """RADIUS PAP requests rejected by the MAVIS backend."""
 
-from tactest import DaemonTestCase, Stub
+from tactest import DaemonTestCase, Stub, needs_loopback_net
 from test_radius import DICTIONARY, NAS, SECRET
 
 
@@ -17,6 +17,7 @@ class MavisPapRejection(DaemonTestCase):
 	}}
 """
 
+    @needs_loopback_net
     def test_rejects_uncached_backend_user(self):
         stub = Stub(self.daemon)
         stub.set(users={"backend-only": {"password": "correct-password"}})
