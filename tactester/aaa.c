@@ -529,7 +529,7 @@ static int rad_add_attributes(struct aaa *aaa, rad_pak_hdr *opkt, u_char **tp)
 
 	// an attribute has a one-byte length, and the packet ends at RAD_PAK_MAX
 	size_t vlen = attr->type == S_string_keyword ? strlen(v_str) : attr->type == S_ipv6addr ? 16 : 4;
-	size_t alen = (*vid_str ? 6 : 0) + dict->type_len + dict->len_len + vlen;
+	size_t alen = (*vid_str ? 6 : 0) + dict->type_width + dict->length_width + vlen;
 	if (alen > 255 || alen > (size_t) ((u_char *) opkt + RAD_PAK_MAX - t))
 	    return -1;
 
@@ -555,20 +555,20 @@ static int rad_add_attributes(struct aaa *aaa, rad_pak_hdr *opkt, u_char **tp)
 		}
 		u = val->id;
 	    }
-	    t = set_uint(t, attr->id, dict->type_len);
-	    t = set_uint(t, 4 + dict->type_len + dict->len_len, dict->len_len);
+	    t = set_uint(t, attr->id, dict->type_width);
+	    t = set_uint(t, 4 + dict->type_width + dict->length_width, dict->length_width);
 	    u = htonl(u);
 	    memcpy(t, &u, 4);
 	    t += 4;
 	} else if (attr->type == S_string_keyword) {
 	    size_t val_len = strlen(v_str);
-	    t = set_uint(t, attr->id, dict->type_len);
-	    t = set_uint(t, val_len + dict->type_len + dict->len_len, dict->len_len);
+	    t = set_uint(t, attr->id, dict->type_width);
+	    t = set_uint(t, val_len + dict->type_width + dict->length_width, dict->length_width);
 	    memcpy(t, v_str, val_len);
 	    t += val_len;
 	} else if (attr->type == S_address || attr->type == S_ipaddr || attr->type == S_ipv4addr) {
-	    t = set_uint(t, attr->id, dict->type_len);
-	    t = set_uint(t, 4 + dict->type_len + dict->len_len, dict->len_len);
+	    t = set_uint(t, attr->id, dict->type_width);
+	    t = set_uint(t, 4 + dict->type_width + dict->length_width, dict->length_width);
 	    u_char ipv4[4];
 	    if (!inet_pton(AF_INET, v_str, ipv4)) {
 		fprintf(stderr, "IPv4 address %s not recognized\n", v_str);
@@ -577,8 +577,8 @@ static int rad_add_attributes(struct aaa *aaa, rad_pak_hdr *opkt, u_char **tp)
 	    memcpy(t, ipv4, 4);
 	    t += 4;
 	} else if (attr->type == S_ipv6addr) {
-	    t = set_uint(t, attr->id, dict->type_len);
-	    t = set_uint(t, 16 + dict->type_len + dict->len_len, dict->len_len);
+	    t = set_uint(t, attr->id, dict->type_width);
+	    t = set_uint(t, 16 + dict->type_width + dict->length_width, dict->length_width);
 	    u_char ipv6[16];
 	    if (!inet_pton(AF_INET6, v_str, ipv6)) {
 		fprintf(stderr, "IPv6 address %s not recognized\n", v_str);
