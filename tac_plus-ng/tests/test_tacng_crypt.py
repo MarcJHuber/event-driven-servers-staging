@@ -34,11 +34,12 @@ PARSE = "id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n%s}\n"
 IUTF8 = 0o40000
 
 
-def tacng_crypt_tty(args, answers, iflag_off=0):
+def tacng_crypt_tty(args, answers, iflag_off=0, timeout=60):
     """tacng_crypt with args on a pseudo-terminal: (exit code, output, local modes of the terminal at the end).
 
     Answer n goes to the program after prompt n; an int is a signal for the program instead.
     iflag_off: input modes to clear before the program starts.
+    timeout: a program that has not ended then gets SIGKILL.
     """
     path = os.path.join(prefix(), "bin", "tacng_crypt")
     pid, fd = pty.fork()
@@ -48,7 +49,7 @@ def tacng_crypt_tty(args, answers, iflag_off=0):
         termios.tcsetattr(0, termios.TCSANOW, attrs)
         os.execve(path, [path] + list(args), sanitizer_env())
     out = b""
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + timeout
 
     def read(timeout):
         """True: data, None: no data in timeout, False: the program has ended."""
@@ -62,25 +63,34 @@ def tacng_crypt_tty(args, answers, iflag_off=0):
         out += data
         return bool(data)
 
-    for n, answer in enumerate(answers, 1):
-        while out.count(b": ") < n and time.monotonic() < deadline and read(1) is not False:
-            pass
-        if isinstance(answer, int):
-            os.kill(pid, answer)
-            break
+    ended = False
+    try:
+        for n, answer in enumerate(answers, 1):
+            while out.count(b": ") < n and time.monotonic() < deadline and read(1) is not False:
+                pass
+            if isinstance(answer, int):
+                os.kill(pid, answer)
+                break
+            try:
+                while answer and time.monotonic() < deadline:
+                    if select.select([], [fd], [], 0.1)[1]:
+                        answer = answer[os.write(fd, answer[:1024]):]
+                    read(0)
+            except OSError:
+                break
+        while not ended and time.monotonic() < deadline:
+            ended = read(5) is False
+    finally:
+        if not ended:
+            os.kill(pid, signal.SIGKILL)
+        _, status = os.waitpid(pid, 0)
         try:
-            while answer and time.monotonic() < deadline:
-                if select.select([], [fd], [], 0.1)[1]:
-                    answer = answer[os.write(fd, answer[:1024]):]
-                read(0)
-        except OSError:
-            break
-    while time.monotonic() < deadline and read(5) is not False:
-        pass
-    _, status = os.waitpid(pid, 0)
-    lflag = termios.tcgetattr(fd)[3]
-    os.close(fd)
-    return os.waitstatus_to_exitcode(status), out.decode("utf-8", "replace").replace("\r\n", "\n"), lflag
+            lflag = termios.tcgetattr(fd)[3]
+        finally:
+            os.close(fd)
+    # os.waitstatus_to_exitcode() needs Python 3.9
+    code = -os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
+    return code, out.decode("utf-8", "replace").replace("\r\n", "\n"), lflag
 
 
 def tacng_crypt(*args):
@@ -186,6 +196,11 @@ class TacngCryptProgram(unittest.TestCase):
                 os.close(fd)
         self.assertEqual(p.returncode, -signal.SIGPIPE)
         self.assertTrue(lflag & termios.ECHO and lflag & termios.ICANON, "the terminal settings are not restored")
+
+    def test_program_that_waits_at_the_deadline_is_killed(self):
+        code, out, _ = tacng_crypt_tty(("-e",), (), timeout=2)
+        self.assertEqual(code, -signal.SIGKILL, out)
+        self.assertIn("Master key: ", out)
 
     def test_empty_line_is_an_empty_secret(self):
         code, out, _ = tacng_crypt_tty(("-v", "1", "-e"), (b"demo\n", b"\n"))
