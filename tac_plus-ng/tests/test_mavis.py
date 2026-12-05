@@ -2081,6 +2081,17 @@ class SetenvType6(DaemonTestCase):
                               listen={"lab": "realm = lab"})
         self.assertEqual(self.child_env(d, "lab"), {"TACTEST_SECRET": "alicepw", "TACTEST_PLAIN": "next"})
 
+    def test_value_that_ends_with_a_backslash_with_another_key_of_the_parent_realm(self):
+        """Only the nearest type6-key before the module counts: the matching key of the realm after the module is too late."""
+        body = ("\ttype6-key = other\n\trealm lab {\n" + self.module(TYPE6_ALICEPW_BACKSLASH, "next")
+                + "\t\ttype6-key = demo\n\t}\n")
+        code, out = parse_only(self.scratch_file("type6.cfg", config.render(body=body)))
+        self.assertEqual(code, 78, out)
+        self.assertIn("but got 'next'", out)
+        moved = body.replace("\t\ttype6-key = demo\n", "").replace("\trealm lab {\n", "\trealm lab {\n\t\ttype6-key = demo\n")
+        code, out = parse_only(self.scratch_file("type6-first.cfg", config.render(body=moved)))
+        self.assertEqual(code, 0, out)
+
     def test_empty_value_with_the_key_of_the_parent_realm(self):
         d = self.start_daemon("\ttype6-key = demo\n\trealm lab {\n" + self.module("", "next") + "\t}\n",
                               listen={"lab": "realm = lab"})
