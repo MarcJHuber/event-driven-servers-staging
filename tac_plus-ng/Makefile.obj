@@ -27,9 +27,7 @@ OBJ += packet.o report.o utils.o context.o udp-spoof.o
 ifeq ($(WITH_SSL), 1)
 	OBJ += type6.o
 	OBJ += mysha1.o
-	OBJ += tacng_crypt.c
-
-CFLAGS += -DTACNG_CRYPT
+	OBJ += tacng_crypt.o
 
 $(TNGC)$(EXEC_EXT): $(TNGC).o tacng_crypt_main.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LIB_CRYPTO)
