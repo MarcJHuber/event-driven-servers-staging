@@ -2997,6 +2997,8 @@ int parse_host_profile(struct sym *sym, tac_realm *r, tac_host *host)
     while (sym->code != S_closebra)
 	parse_host_attr(sym, r, host);
     sym_get(sym);
+    if (sym->code != S_eof)
+	parse_error_expect(sym, S_eof, S_unknown);
     return get_decrypt_values();
 }
 
@@ -3010,6 +3012,8 @@ int parse_user_profile(struct sym *sym, tac_user *user)
     sym_init(sym);
     while (sym->code == S_openbra)
 	parse_user_attr(sym, user);
+    if (sym->code != S_eof)
+	parse_error_expect(sym, S_openbra, S_eof, S_unknown);
     return get_decrypt_values();
 }
 

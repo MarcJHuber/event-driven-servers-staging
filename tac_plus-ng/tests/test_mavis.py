@@ -602,6 +602,34 @@ id = tac_plus-ng {
         self.assertEqual(self.connect().pap("bob", "pw").status_name, "PASS")
 
 
+@needs_loopback_net
+class ProfileWithTrailingText(DaemonTestCase):
+    """A MAVIS profile ends after its blocks: text after them is an error, not ignored."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + """
+	device mavis6 {
+		address = 127.0.0.6
+		mavis backend = yes
+	}
+""" + PERMIT
+
+    def test_user_profile(self):
+        stub = Stub(self.daemon)
+        for profile, status in (("{ } { }", "PASS"), ("{ } unexpected { enable 15 = clear x }", "FAIL"), ("{ } x", "FAIL")):
+            stub.set(users={"alice": {"password": "pw", "profile": profile}})
+            with self.subTest(profile=profile):
+                self.assertEqual(self.connect().pap("alice", "pw").status_name, status)
+
+    def test_host_profile(self):
+        stub = Stub(self.daemon)
+        stub.set(users={"alice": {"password": "pw"}}, hosts={"127.0.0.6": "{ key = hostkey }"})
+        self.assertEqual(self.connect(source="127.0.0.6", key="hostkey").pap("alice", "pw").status_name, "PASS")
+        for profile in ("{ key = hostkey } { key = other }", "{ key = hostkey } x"):
+            stub.set(users={"alice": {"password": "pw"}}, hosts={"127.0.0.6": profile})
+            with self.subTest(profile=profile):
+                self.assertRejected(source="127.0.0.6", key="hostkey", msg="the daemon accepted the host")
+
+
 # "naskey" and "enablepw", encrypted with the type6-key "demo"
 NASKEY_6 = r"KIXTPG^HRJ]FIdaO\IN]fRbFKaTAAB"
 ENABLEPW_6 = r"JGRZhS_TGAab^`ZXC]XKadGG]ihdiNAAB"
