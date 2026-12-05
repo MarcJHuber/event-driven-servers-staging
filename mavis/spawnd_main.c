@@ -303,9 +303,17 @@ static void set_dgram_options(int fd, int family)
     if (family == AF_INET6)
 	setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof(one));
 #endif
+}
+
+// Only after bind(): before it, SO_REUSEPORT lets the listener bind a port that another SO_REUSEPORT socket holds.
+static void share_dgram_port(int fd)
+{
 #if defined(SO_REUSEPORT) && !defined(__linux__)
     // the BSDs bind the reply socket to this address and port only if both sockets have SO_REUSEPORT
+    int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#else
+    (void) fd;
 #endif
 }
 
@@ -328,8 +336,10 @@ static void adopt_listener(struct spawnd_context *ctx)
 		continue;
 	}
 #endif
-	if (type == SOCK_DGRAM)	// an older image can have made the socket without these options
+	if (type == SOCK_DGRAM) {	// an older image can have made the socket without these options
 	    set_dgram_options(fd, sa.sa.sa_family);
+	    share_dgram_port(fd);
+	}
 	fcntl(fd, F_SETFD, fcntl(fd, F_GETFD, 0) | FD_CLOEXEC);
 	inherited[i] = -1;
 	ctx->fn = fd;
@@ -398,6 +408,8 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	    int one = 1;
 	    if (setsockopt(cur, SOL_SOCKET, SOCKOPT_REUSEPORT, &one, sizeof(one)))
 		logerr("setsockopt failed to set SO_REUSEPORT option [%s:%d]", __FILE__, __LINE__);
+	    if (ctx->socktype == SOCK_DGRAM)	// a shared port: the reply sockets of another instance hold it too
+		share_dgram_port(cur);
 	}
 #endif
 	ctx->port = su_get_port(&ctx->sa);
@@ -440,6 +452,8 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	}
 
 	ctx->fn = cur;
+	if (ctx->socktype == SOCK_DGRAM)
+	    share_dgram_port(cur);
 
 #ifdef AF_UNIX
 	if (ctx->sa.sa.sa_family == AF_UNIX) {

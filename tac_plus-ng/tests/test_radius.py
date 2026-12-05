@@ -132,6 +132,42 @@ class AdoptedUdpListener(DaemonTestCase):
         self.assertEqual(r.code_name, "Access-Accept", r)
 
 
+@unittest.skipUnless(hasattr(socket, "SO_REUSEPORT"), "no SO_REUSEPORT on this system")
+class TakenUdpPort(DaemonTestCase):
+    """The UDP listener does not bind a port that another socket holds, also if that socket has SO_REUSEPORT.
+
+    On the BSDs the listener gets SO_REUSEPORT for the reply sockets of spawnd_accepted(). spawnd set it
+    before bind(), so the listener bound the port together with the other socket and took some of its datagrams.
+    """
+
+    CONFIG = None
+
+    def test_other_socket_gets_all_datagrams(self):
+        other = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(other.close)
+        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        other.bind(("127.0.0.1", 0))
+        other.settimeout(2.0)
+        port = other.getsockname()[1]
+        tcp = "\tlisten { address = $address port = $port }\n"
+        udp = "\tlisten { address = 127.0.0.1 port = %d protocol = UDP }\n" % port
+        self.assertIn(tcp, config.BASE)
+        # spawnd binds in the order of the configuration: the start waits for TCP, so the UDP bind comes first
+        self.start_daemon(POLICY, template=config.BASE.replace(tcp, udp + tcp))
+        for i in range(16):     # each from a new source port: Linux spreads the datagrams of a shared port by the source port
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as c:
+                c.sendto(b"datagram %d" % i, ("127.0.0.1", port))
+                try:
+                    data = other.recv(64)
+                except socket.timeout:
+                    self.fail("datagram %d did not come to the socket that held the port first" % i)
+                self.assertEqual(data, b"datagram %d" % i)
+        # some systems give all these datagrams to the first socket: a bind without SO_REUSEPORT fails if spawnd holds the port
+        other.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", port))
+
+
 @needs_loopback_net
 class Pap(DaemonTestCase):
     CONFIG = POLICY
