@@ -3046,19 +3046,27 @@ void mavis_set_tacng(char *(*fun)(const char *, const char *), void (*not_decryp
     tacng_masterkey = master_key;
 }
 
-static char *mavis_decrypt_type6_or_tacng(char *in)
+static int is_tacng(const char *in)
 {
-    if (in) {
-	if (!strncmp(in, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN))
-	    return (tacng_decryptfun && tacng_masterkey) ? tacng_decryptfun(in, tacng_masterkey) : NULL;
-	return (type6_decryptfun && type6_masterkey) ? type6_decryptfun(in, type6_masterkey) : NULL;
-    }
-    return NULL;
+    return !strncmp(in, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN);
 }
 
-int mavis_type6_or_tacng_decrypts(char *in)
+static char *mavis_decrypt_type6(const char *in)
 {
-    char *d = mavis_decrypt_type6_or_tacng(in);
+    return (type6_decryptfun && type6_masterkey) ? type6_decryptfun(in, type6_masterkey) : NULL;
+}
+
+static char *mavis_decrypt_type6_or_tacng(const char *in)
+{
+    if (is_tacng(in))
+	return (tacng_decryptfun && tacng_masterkey) ? tacng_decryptfun(in, tacng_masterkey) : NULL;
+    return mavis_decrypt_type6(in);
+}
+
+// a tacng value has no backslash, so only a type 6 value needs a read without escape processing
+int mavis_type6_decrypts(char *in)
+{
+    char *d = mavis_decrypt_type6(in);
     if (!d)
 	return 0;
     free(d);
@@ -3109,13 +3117,11 @@ void mavis_setenv_init(char ***env, struct mavis_setenv *in, int count)
 	    continue;
 	}
 	if (in[i].raw) {
-	     if (!strncmp(in[i].raw, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN)) {
+	    if (is_tacng(in[i].raw)) {
 		if (tacng_not_decrypted)
-		     tacng_not_decrypted(&in[i], tacng_masterkey != NULL);
-	     } else {
-		if (type6_not_decrypted)
-		     type6_not_decrypted(&in[i], type6_masterkey != NULL);
-	     }
+		    tacng_not_decrypted(&in[i], tacng_masterkey != NULL);
+	    } else if (type6_not_decrypted)
+		type6_not_decrypted(&in[i], type6_masterkey != NULL);
 	}
 	(*env)[i] = Xstrdup(in[i].parsed);
     }

@@ -1994,9 +1994,13 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    switch (sym->code) {
 	    case S_module:
 #ifdef WITH_SSL
-	        /* the key known now only selects how to read a value, mavis_init() decides the value */
-		mavis_set_type6(decrypt_type6, NULL, r->default_host->type6key);
-		mavis_set_tacng(decrypt_tacng, NULL, r->default_host->tacngkey);
+		{
+		    /* the type6-key known now only selects how to read a value, mavis_init() decides the value */
+		    char *key = NULL;
+		    for (tac_realm * p = r; p && !key; p = p->parent)
+			key = p->default_host->type6key;
+		    mavis_set_type6(decrypt_type6, NULL, key);
+		}
 #endif
 		if (parse_mavismodule(&r->mcx, common_data.io, sym))
 		    scm_fatal();
