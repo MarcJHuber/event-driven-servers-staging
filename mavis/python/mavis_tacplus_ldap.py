@@ -515,6 +515,23 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 		if LDAP_SERVER_TYPE != "microsoft" and has_extension_password_modify is None:
 			D.write(MAVIS_FINAL, AV_V_RESULT_FAIL, "Password change is unsupported.")
 			continue
+		if chpw_conn is user_conn:
+			# the server can have closed user_conn in the group walk; no new bind on a good one (ppolicy grace logins)
+			try:
+				# "Who am I?" (RFC 4532); extended() sends it also if the root DSE does not list it
+				user_conn.extended('1.3.6.1.4.1.4203.1.11.3')
+			except (ldap3.core.exceptions.LDAPException, OSError) as e:
+				print(e, file=sys.stderr)
+				user_conn.strategy.close()
+				try:
+					bound = user_bind(entry.entry_dn, D.password)
+				except (ldap3.core.exceptions.LDAPException, OSError):
+					D.write(MAVIS_FINAL, AV_V_RESULT_ERROR, "No answer from LDAP backend.")
+					continue
+				if not bound:
+					D.write(MAVIS_FINAL, AV_V_RESULT_FAIL, translate_ldap_error(user_conn))
+					continue
+				chpw_conn = user_conn
 		if ((LDAP_SERVER_TYPE == "microsoft"
 				and not chpw_conn.extend.microsoft.modify_password(
 				entry.entry_dn, D.password_new, D.password))

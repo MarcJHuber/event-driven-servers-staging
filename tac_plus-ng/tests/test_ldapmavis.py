@@ -710,6 +710,71 @@ class HoldingProxy:
         client.close()
 
 
+class DropProxy:
+    """A TCP proxy to 127.0.0.1:port; when the first client sends after a second client sent, it closes the second.
+
+    Only a client that sent data counts: the ServerPool of ldap3 opens connections without data to check the
+    server. For the Python back-end, the first client is conn and the second one user_conn: the proxy closes
+    user_conn when the group walk after the user bind starts. Set port before the first connection.
+    """
+
+    def __init__(self):
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.url = "ldap://127.0.0.1:%d" % self.sock.getsockname()[1]
+        self.port = None
+        self.conns = []
+        self.clients = []
+        self.dropped = False
+        self.lock = threading.Lock()
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                client, _ = self.sock.accept()
+            except OSError:
+                return
+            server = socket.create_connection(("127.0.0.1", self.port))
+            with self.lock:
+                self.conns.append((client, server))
+            threading.Thread(target=self.pump, args=(client, server, True), daemon=True).start()
+            threading.Thread(target=self.pump, args=(server, client, False), daemon=True).start()
+
+    @staticmethod
+    def close(*socks):
+        for s in socks:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def pump(self, src, dst, client):
+        while True:
+            try:
+                data = src.recv(65536)
+            except OSError:
+                data = b""
+            with self.lock:
+                if data and client and (src, dst) not in self.clients:
+                    self.clients.append((src, dst))
+                if data and client and self.clients[0] == (src, dst) and len(self.clients) > 1 and not self.dropped:
+                    self.dropped = True
+                    self.close(*self.clients[1])
+            if not data:
+                self.close(src, dst)
+                return
+            try:
+                dst.sendall(data)
+            except OSError:
+                pass
+
+    def stop(self):
+        # shutdown() ends the accept() of the thread; close() alone does not on Linux
+        self.close(self.sock, *(s for pair in self.conns for s in pair))
+        for s in [self.sock, *(s for pair in self.conns for s in pair)]:
+            s.close()
+
+
 MODULE = string.Template("""
 	mavis module = $module {
 		setenv LDAP_HOSTS = "$url"
@@ -2296,6 +2361,35 @@ class LdapPython(LdapTests, DaemonTestCase):
         # slapd -d 256 logs each extended operation with its OID: this one is the password modify (RFC 3062)
         with open(slapd.log, errors="replace") as f:
             self.assertNotIn("oid=1.3.6.1.4.1.4203.1.11.1", f.read())
+
+    def test_password_change_after_server_close(self):
+        """The server closes the user connection during the group walk: the password change binds on a new one."""
+        proxy = DropProxy()
+        self.addCleanup(proxy.stop)
+        slapd, d = self.start(LDAP_HOSTS=proxy.url)
+        proxy.port = slapd.port
+        with d.connect(timeout=15.0) as c:
+            r = c.ascii_login("carol", "", data=["carolpw", "newpw", "newpw"])
+        self.assertTrue(proxy.dropped)
+        self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"], r)
+        for password, status in (("newpw", "PASS"), ("carolpw", "FAIL")):
+            with self.subTest(password=password), d.connect() as c:
+                self.assertEqual(c.pap("carol", password).status_name, status)
+
+    def test_password_change_binds_the_user_once(self):
+        """A password change on a good connection binds as the user once: with ppolicy, each bind can use a grace login.
+
+        Also if the root DSE does not list the "Who am I?" extension: ldap3 then refuses its own extend method.
+        """
+        hide_whoami = ('attrs=supportedExtension val.regex="^1.3.6.1.4.1.4203.1.11.3$" by * none\n'
+                       'access to dn.base="" by * read')
+        for name, root_dse in (("Who am I? listed", "by * read"), ("Who am I? not listed", hide_whoami)):
+            with self.subTest(name):
+                slapd, d = self.start(root_dse=root_dse)
+                with d.connect() as c:
+                    r = c.ascii_login("carol", "", data=["carolpw", "newpw", "newpw"])
+                self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"], r)
+                self.assertEqual([dn for dn, _ in slapd.binds()].count(f"uid=carol,ou=people,{BASE}"), 1)
 
     def test_no_referrals(self):
         """The back-end does not follow a referral: ldap3 binds to the referral host with the credentials it has."""
