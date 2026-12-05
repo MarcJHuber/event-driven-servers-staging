@@ -745,7 +745,8 @@ void init_mcx(tac_realm *r)
 	for (rb_node_t * rbn = RB_first(r->realms); rbn; rbn = RB_next(rbn))
 	    init_mcx(RB_payload(rbn, tac_realm *));
 #ifdef WITH_SSL
-    tacng_crypt_forget();
+    if (r == config.default_realm)	// after all realms: realms can share a setenv value
+	tacng_crypt_forget();
 #endif
 }
 
