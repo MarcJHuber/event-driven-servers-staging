@@ -1932,6 +1932,22 @@ class SetenvType6(DaemonTestCase):
                               + "\ttype6-key = demo\n")
         self.assertEqual(self.child_value(d), "alicepw")
 
+    def test_value_from_an_included_file(self):
+        """The two reads of the value mapped the file at two addresses, so the value was not decrypted.
+
+        An include also lost the read without escape processing, and the flag stayed for the text after it.
+        """
+        for value, key_first, expected in ((TYPE6_ALICEPW, False, "alicepw"), (TYPE6_ALICEPW, True, "alicepw"),
+                                           (TYPE6_NASKEY, True, "naskey")):
+            with self.subTest(value=value, key_first=key_first):
+                path = self.scratch_file("secret-%s-%s.cfg" % (expected, key_first), "'%s'\n" % value)
+                module = self.module(value, r"a\tb").replace("setenv TACTEST_SECRET = '%s'" % value,
+                                                             'setenv TACTEST_SECRET = include = "%s"' % path)
+                key = "\ttype6-key = demo\n"
+                d = self.start_daemon((key if key_first else "") + module + ("" if key_first else key), debug=DEBUG_MAVIS)
+                self.assertEqual(self.child_env(d), {"TACTEST_SECRET": expected, "TACTEST_PLAIN": "a\tb"})
+                self.assertNotIn("setenv TACTEST_SECRET: ", startup_messages(d))
+
     def test_value_with_a_backslash(self):
         d = self.start_daemon("\ttype6-key = demo\n" + self.module(TYPE6_NASKEY))
         self.assertEqual(self.child_value(d), "naskey")
@@ -2019,7 +2035,7 @@ class SetenvType6Mt(DaemonTestCase):
 
     CONFIG = None
 
-    def child_env(self, value, key_first=False, key="demo", alias=False):
+    def child_env(self, value, key_first=False, key="demo", alias=False, include=False):
         key = "\ttype6-key = %s\n" % key
         profile = self.scratch_file("profile", "{ }")
         dump = profile + ".env"
@@ -2027,6 +2043,8 @@ class SetenvType6Mt(DaemonTestCase):
                                     "    json.dump({k: v for k, v in os.environ.items() if k.startswith('TACTEST_')}, f)\n"
                                     + MT_BACKEND)
         setenv = "setenv TACTEST_SECRET = '%s'" % value
+        if include:
+            setenv = 'setenv TACTEST_SECRET = include = "%s"' % self.scratch_file("secret.cfg", "'%s'\n" % value)
         d = self.start_daemon((key if key_first else "") + ("\talias SECRETENV { %s }\n" % setenv if alias else "") + """
 	mavis module = external-mt {
 		exec = "%s" "%s" "-u" "%s" "%s" "%s"
@@ -2046,6 +2064,9 @@ class SetenvType6Mt(DaemonTestCase):
 
     def test_directive_in_an_alias(self):
         self.assertEqual(self.child_env(TYPE6_ALICEPW, alias=True), {"TACTEST_SECRET": "alicepw", "TACTEST_PLAIN": "next"})
+
+    def test_value_from_an_included_file(self):
+        self.assertEqual(self.child_env(TYPE6_ALICEPW, include=True), {"TACTEST_SECRET": "alicepw", "TACTEST_PLAIN": "next"})
 
     def test_value_that_ends_with_a_backslash(self):
         """The parser reads the value as written only if it decrypts with the key known at that time."""
