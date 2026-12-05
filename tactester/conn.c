@@ -405,7 +405,12 @@ static int psk_use_session_cb(SSL *ssl, const EVP_MD *md __attribute__((unused))
 	return 0;
     }
 
-    if (!SSL_SESSION_set_protocol_version(nsession, TLS1_3_VERSION)) {
+    int version = TLS1_3_VERSION;
+#ifdef DTLS1_3_VERSION
+    if (SSL_is_dtls(ssl))
+	version = DTLS1_3_VERSION;	// OpenSSL refuses a TLS 1.3 session for DTLS 1.3 ("bad psk")
+#endif
+    if (!SSL_SESSION_set_protocol_version(nsession, version)) {
 	SSL_SESSION_free(nsession);
 	return 0;
     }

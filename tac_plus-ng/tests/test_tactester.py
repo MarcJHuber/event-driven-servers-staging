@@ -23,7 +23,7 @@ import unittest
 from unittest import mock
 
 from tactest import SOURCE, DaemonTestCase, needs_loopback_net, radius, tactester, tls
-from tactest.daemon import sanitizer_env
+from tactest.daemon import free_udp_port, sanitizer_env
 from test_tls import RADIUS_DEVICES, RADSEC, TLS_REALM, TlsTestCase
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
@@ -409,6 +409,35 @@ id = tactester {
 
 
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
+@unittest.skipUnless(tls.dtls_client_available(), "openssl has no DTLS 1.2")
+class Radius11DtlsPsk(unittest.TestCase):
+    """radius/1.1 over DTLS with a PSK: psk_use_session_cb() gave the DTLS 1.3 offer a TLS 1.3 session ("bad psk")."""
+
+    ADDRESS = "127.0.0.1"
+
+    def test_dtls12_server(self):
+        port = free_udp_port(self.ADDRESS)
+        server = subprocess.Popen(["openssl", "s_server", "-dtls1_2", "-accept", "%s:%d" % (self.ADDRESS, port), "-nocert",
+                                   "-psk", PSK_KEY, "-alpn", "radius/1.1", "-naccept", "1"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)  # EOF ends s_server
+        self.addCleanup(server.kill)
+        for _ in range(10):     # ACCEPT: s_server listens
+            if server.stdout.readline() in (b"ACCEPT\n", b""):
+                break
+        client = DTLS_PSK_CLIENT.replace("\t\tretry = 0\n", "\t\tretry = 0\n\t\ttls alpn = radius/1.1\n")
+        client = client.replace("timeout = 5", "timeout = 1")
+        with tempfile.TemporaryDirectory() as tmp:
+            # s_server does not answer the request: the handshake is what counts
+            lines = run_tactester(self, tmp, self.ADDRESS, port, "-m", "authc", "-u", "alice", "-p", "alicepw",
+                                  client=client, server="radius.dtls")
+        self.assertEqual(lines, ["authc nak"])
+        server.kill()
+        out = server.communicate(timeout=10)[0].decode("utf-8", "replace")
+        self.assertIn("ALPN protocols selected: radius/1.1", out)
+        self.assertIn("CIPHER is ECDHE-PSK-CHACHA20-POLY1305", out)
+
+
+@unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
 class RadiusOverTlsWithCertificates(TlsTestCase):
     """The radius.tls and radius.dtls servers of the sample tactester.cfg, and radius.tls with "tls alpn = radius/1.1"."""
 
@@ -442,6 +471,8 @@ id = tactester {
         # not radius.dtls with radius/1.1: with OpenSSL 4 it gets DTLS 1.3, where the daemon misses the request
         for protocol, alpn in (("radius.tls", False), ("radius.tls", True), ("radius.dtls", False)):
             with self.subTest(protocol=protocol, alpn=alpn):
+                if protocol == "radius.dtls" and not tls.dtls_client_available():
+                    self.skipTest("openssl has no DTLS 1.2")
                 lines = self.login(protocol, alpn)
                 self.assertEqual(lines[0], "authc ack", lines)
                 self.assertIn("Reply-Message=certnas", lines)
