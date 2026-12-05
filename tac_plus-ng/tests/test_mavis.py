@@ -1921,6 +1921,11 @@ class SetenvType6(DaemonTestCase):
                               listen={"lab": "realm = lab"})
         self.assertEqual(self.child_env(d, "lab"), {"TACTEST_SECRET": "alicepw", "TACTEST_PLAIN": "next"})
 
+    def test_empty_value_with_the_key_of_the_parent_realm(self):
+        d = self.start_daemon("\ttype6-key = demo\n\trealm lab {\n" + self.module("", "next") + "\t}\n",
+                              listen={"lab": "realm = lab"})
+        self.assertEqual(self.child_env(d, "lab"), {"TACTEST_SECRET": "", "TACTEST_PLAIN": "next"})
+
     def test_value_with_an_escaped_quote(self):
         d = self.start_daemon("\ttype6-key = demo\n" + self.module(r"it\'s", "next"))
         self.assertEqual(self.child_env(d), {"TACTEST_SECRET": "it's", "TACTEST_PLAIN": "next"})
