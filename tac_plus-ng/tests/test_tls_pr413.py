@@ -2,10 +2,11 @@
 
 import unittest
 
-from tactest import tacacs
+from tactest import needs_loopback_net, tacacs
 from test_tls import TLS_REALM, TlsTestCase, policy
 
 
+@needs_loopback_net
 class PeerCertWithoutCn(TlsTestCase):
     """A client certificate without a CN whose SAN and subject select no device: the address does."""
 

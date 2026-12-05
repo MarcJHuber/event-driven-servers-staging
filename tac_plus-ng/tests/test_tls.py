@@ -910,6 +910,7 @@ class TlsMinVersionBugCompatibility(TlsMinVersionCase):
 	}
 """
 
+    @needs_loopback_net
     def test_tacacs_over_tls12(self):
         c = self.connect(listener="tacacs-tls", tls=self.context(None, minimum=TLS12, maximum=TLS12), source="127.0.0.66",
                          server_hostname="localhost", timeout=10.0)
@@ -1401,12 +1402,14 @@ class PeerCertSanCnValidationOfRealm(TlsTestCase):
         """The validated IP address SAN (priority 8) wins over the CN."""
         self.assertEqual(self.device("san", "127.0.0.9"), "ipnas")
 
+    @needs_loopback_net
     def test_child_realm_inherits_the_san_validation(self):
         """The welcome banner names the device: the profile of the parent realm can't name a device of the child."""
         s = self.connect_tls("childsan", listener="child", source="127.0.0.11").session()
         r = s.start(user="", authen_type=tacacs.AUTHEN_TYPE_ASCII)
         self.assertEqual((r.status_name, r.server_msg), ("GETUSER", "childip\nUsername: "), r)
 
+    @needs_loopback_net
     def test_cn_address_of_the_peer_is_validated(self):
         d = self.start_daemon(self.BODY % self.paths, listen=self.LISTEN, debug=self.DEBUG_PACKET)
         self.assertEqual(self.device_and_transport(
@@ -1445,9 +1448,11 @@ class PeerCertValidationOfChildRealm(TlsTestCase):
 """
     CLIENTS = {"childnas": "/CN=childnas.tactest"}
 
+    @needs_loopback_net
     def test_child_realm_without_the_setting_takes_a_client_certificate(self):
         self.assertTrue(self.connect_tls("childnas", listener="child", source="127.0.0.11").pap("alice", "alicepw").ok)
 
+    @needs_loopback_net
     def test_explicit_any_in_the_child_realm_needs_a_client_certificate(self):
         self.assertRefused(lambda: self.connect_tls(client=None, listener="child-any", source="127.0.0.10"))
 
@@ -2076,6 +2081,7 @@ class TlsSetupError(TlsTestCase):
         self.assertFalse(c.closed(timeout=2.0), "a refused DTLS-PSK datagram evicted the TACACS+ connection")
         self.assertTrue(c.pap("alice", "alicepw").status_name)
 
+    @needs_loopback_net
     def test_dtls_on_an_auto_detect_listener(self):
         """The RADIUS length check dropped the DTLS ClientHello, and the log had no refusal."""
         if not tls.dtls_client_available():
@@ -2140,6 +2146,7 @@ class TlsSetupError(TlsTestCase):
         self.assertIn('realm child: tls ca-file "/nonexistent/child-ca.pem": SSL_CTX_load_verify_locations: ', log)
         self.assertIn("realm child has no certificate TLS after a TLS setup error", log)
 
+    @needs_loopback_net
     def test_target_realm_of_a_device(self):
         """The manual: a device whose target-realm has a TLS setup error has no certificate TLS on another listener."""
         broken = "\trealm broken {\n\t" + tls_realm(**self.MISSING) + "\t\tdevice nas66 { address = 127.0.0.66 }\n\t}\n"
@@ -2151,6 +2158,7 @@ class TlsSetupError(TlsTestCase):
         with open(d.stderr_path) as f:
             self.assertIn("realm broken has no certificate TLS after a TLS setup error", f.read())
 
+    @needs_loopback_net
     def test_device_with_a_target_realm_without_an_error(self):
         """The manual: the worker assigns the connection to the target-realm of the device before the handshake."""
         good = "\trealm good {\n\t" + tls_realm(cert=self.ca.server[0], key=self.ca.server[1], ca=self.ca.cert)

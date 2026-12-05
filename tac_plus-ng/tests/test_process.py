@@ -94,9 +94,11 @@ class NegatedAcl(DaemonTestCase):
     def test_address_outside_both_networks_is_permitted(self):
         self.assertEqual(self.connect().pap("alice", "alicepw").status_name, "PASS")
 
+    @needs_loopback_net
     def test_address_in_the_first_network_only_is_permitted(self):
         self.assertEqual(self.connect(source="127.0.0.2").pap("alice", "alicepw").status_name, "PASS")
 
+    @needs_loopback_net
     def test_address_in_both_networks_is_refused(self):
         self.assertTrue(self.connect(source="127.0.0.3").closed(timeout=3), "the daemon took the connection")
 
