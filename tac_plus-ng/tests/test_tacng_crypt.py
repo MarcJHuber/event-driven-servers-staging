@@ -300,15 +300,21 @@ class SetenvTacng(DaemonTestCase):
         self.assertEqual(self.child_env(d, "lab")["TACTEST_SECRET"], "alicepw")
 
     def test_copies_in_sibling_realms(self):
-        """The workers derive the key of a setenv value once for all realms (seconds from connect to the first reply)."""
+        """The workers derive the key of a setenv value once for all realms (seconds from the start to the first reply)."""
         def first_reply(realms):
-            module = Stub.module(childs=(1, 1), setenv={"TACTEST_SECRET": "'%s'" % literal(NASKEY_TACNG_4)})
-            d = self.start_daemon("\ttacng-key = demo\n" + "".join("\trealm r%d {\n%s\t}\n" % (n, module) for n in range(realms))
-                                  + "\tuser alice {\n\t\tpassword pap = clear pw\n\t}\n" + PERMIT)
+            names = ["r%d" % n for n in range(realms)]
             start = time.monotonic()
+            d = self.start_daemon("\ttacng-key = demo\n" + "".join("\trealm %s {\n%s\t}\n" % (name, self.module(literal(NASKEY_TACNG_4)))
+                                                                   for name in names)
+                                  + "\tuser carol {\n\t\tpassword pap = clear pw\n\t}\n" + PERMIT,
+                                  listen={name: "realm = %s" % name for name in (names[0], names[-1])})
             with d.connect(timeout=60) as c:
-                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
-            return time.monotonic() - start
+                self.assertEqual(c.pap("carol", "pw").status_name, "PASS")
+            seconds = time.monotonic() - start
+            for name in (names[0], names[-1]):
+                with self.subTest(realms=realms, realm=name):
+                    self.assertEqual(self.child_env(d, name)["TACTEST_SECRET"], "naskey")
+            return seconds
 
         start = time.monotonic()
         self.assertEqual(tacng_crypt("-d", "demo", NASKEY_TACNG_4), (0, "naskey\n", ""))
