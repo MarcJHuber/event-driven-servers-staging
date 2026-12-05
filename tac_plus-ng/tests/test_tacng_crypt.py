@@ -33,6 +33,12 @@ class TacngCryptProgram(unittest.TestCase):
     def test_decrypt(self):
         self.assertEqual(tacng_crypt("-d", "demo", ALICEPW_TACNG), (0, "alicepw\n", ""))
 
+    def test_default_version_is_4(self):
+        code, out, err = tacng_crypt("-e", "demo", "secret")
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(out.startswith("$tacng$4$"), out)
+        self.assertEqual(tacng_crypt("-d", "demo", out.strip()), (0, "secret\n", ""))
+
     def test_encrypt_and_decrypt(self):
         code, out, err = tacng_crypt("-v", "1", "-e", "demo", "secret")
         self.assertEqual((code, err), (0, ""))
@@ -319,6 +325,7 @@ class TacngUserProfile(DaemonTestCase):
         self.assertEqual(self.connect().enable("enablepw", user="alice").status_name, "PASS")
 
     def test_each_answer_is_decrypted(self):
+        self.assertEqual(self.connect().enable("enablepw", user="alice").status_name, "PASS")
         Stub(self.daemon).set(users={"alice": {"password": "alicepw", "profile": "{ enable 15 = tacng '%s' }" % OTHERPW_TACNG}})
         self.assertEqual(self.connect().enable("otherpw", user="alice").status_name, "PASS")
         self.assertEqual(self.connect().enable("enablepw", user="alice").status_name, "FAIL")
