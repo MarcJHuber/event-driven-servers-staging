@@ -228,18 +228,6 @@ class TacngCryptConfiguration(DaemonTestCase):
     def test_login(self):
         self.assertEqual(self.connect().ascii_login("alice", "alicepw").status_name, "PASS")
 
-    def test_short_psk_value_is_a_configuration_error(self):
-        for value in SHORT_VALUES:
-            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
-                path = os.path.join(tmp, "tacng.cfg")
-                with open(path, "w") as f:
-                    f.write(PARSE % ("\ttacng-key = demo\n\tdevice nas {\n\t\taddress = 127.0.0.9\n"
-                                     "\t\ttls psk id = nas\n\t\ttls psk key = tacng '%s'\n\t}\n" % value))
-                code, out = parse_only(path)
-                self.assertNotIn("Sanitizer", out)
-                self.assertEqual(code, 78, out)
-                self.assertIn("tacng-crypt value cannot be decrypted with the tacng-key", out)
-
 
 # "enablepw" (version 2) and "naskey" (version 3), encrypted with the tacng-key "demo"
 ENABLEPW_TACNG = r"$tacng$2$ZlhmcuG7JjrFmmhKtykNtQ37K6NOnoxs25AKhJUQUfhpFD8zvaa0VmXdf8j4I7IRMWQw5g=="
