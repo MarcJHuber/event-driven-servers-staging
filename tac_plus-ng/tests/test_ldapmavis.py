@@ -1213,19 +1213,20 @@ class LdapMt(LdapTests, DaemonTestCase):
         the worker for it). Returns the stderr log and leaks(): it waits until each back-end has exited and
         returns the LeakSanitizer reports, one block for each leak.
         """
-        log = self.scratch_file("stderr.log", "")
+        # absolute: the script changes to the directory before it opens the log
+        log = os.path.abspath(self.scratch_file("stderr.log", ""))
         workdir = os.path.dirname(log)
-        # A relative log path keeps the scratch path outside the ASan option parser.
-        log_name = "lsan output"
         # the back-end gets only the setenv variables: the sanitizer options of the harness (symbolizer) come here
         # fast_unwind_on_malloc=0: the stack of a malloc() in libpcre2 or libldap then shows its caller
-        options = sanitizer_env()["ASAN_OPTIONS"] + f':detect_leaks=1:fast_unwind_on_malloc=0:log_path="{log_name}"'
+        # a relative log_path keeps the scratch path outside the ASan option parser
+        options = sanitizer_env()["ASAN_OPTIONS"] + ":detect_leaks=1:leak_check_at_exit=1:exitcode=1:abort_on_error=0"
+        options += ":fast_unwind_on_malloc=0"
         self.exe = self.scratch_file("ldapmavis-mt.sh", f"""#!/bin/sh
 trap '' TERM
 cd {shlex.quote(workdir)} || exit 1
 : >started.$$
-ASAN_OPTIONS={shlex.quote(options)} {shlex.quote(LDAPMAVIS)} 2>>{shlex.quote(log)}
-echo $? >exited.$$
+ASAN_OPTIONS={shlex.quote(options)}:log_path=lsan.$$ {shlex.quote(LDAPMAVIS)} 2>>{shlex.quote(log)}
+echo $? >status.$$ && mv status.$$ exited.$$
 """)
         os.chmod(self.exe, 0o755)
 
@@ -1238,13 +1239,22 @@ echo $? >exited.$$
             while not exited() and time.monotonic() < deadline:
                 select.select([], [], [], 0.1)
             self.assertTrue(exited(), "a back-end did not exit after its worker retired")
+            text = ""
+            for pid in [p.rsplit(".", 1)[1] for p in glob.glob(os.path.join(glob.escape(workdir), "started.*"))]:
+                own = ""
+                # log_path=lsan.<script pid>: ASan adds the pid of the back-end
+                for name in glob.glob(os.path.join(glob.escape(workdir), f"lsan.{pid}.*")):
+                    with open(name, errors="replace") as f:
+                        own += f.read()
+                with open(os.path.join(workdir, "exited." + pid)) as f:
+                    status = f.read().strip()
+                # 255: exit(-1) at EOF; 1: the ASan exit code after a leak report; else a crash can hide reports
+                self.assertIn(status, ("255", "1") if "ERROR: LeakSanitizer" in own else ("255",), own)
+                text += own
             if "address" not in sanitizers("ldapmavis-mt"):
                 return []
-            text = ""
-            for name in glob.glob(glob.escape(os.path.join(workdir, log_name)) + ".*"):
-                with open(name, errors="replace") as f:
-                    text += f.read()
             self.assertNotIn("LeakSanitizer has encountered a fatal error", text)
+            self.assertNotIn("ERROR: AddressSanitizer", text)
             reports = [b for b in text.split("\n\n") if " leak of " in b]
             # a report without file names would let a leak through the filters of the tests
             self.assertEqual([b for b in reports if "ldapmavis-mt.c:" not in b], [])
@@ -1266,7 +1276,10 @@ echo $? >exited.$$
         self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
         reports = leaks()
         with open(log, errors="replace") as f:
-            self.assertIn(match_error("LDAP_MEMBEROF_REGEX", NETADMINS), f.read())
+            text = f.read()
+        self.assertIn(match_error("LDAP_MEMBEROF_REGEX", NETADMINS), text)
+        # the walk stops at the skipped group
+        self.assertNotIn(STAFF, text)
         self.assertEqual([b for b in reports if "pcre2_match_data_create" in b and "dnhash_match" in b], [])
 
     def test_memberof_filter_match_error(self):
@@ -1277,7 +1290,10 @@ echo $? >exited.$$
             r = c.ascii_login("alice", "alicepw")
         self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
         with open(log, errors="replace") as f:
-            self.assertIn(match_error("LDAP_MEMBEROF_FILTER", NETADMINS), f.read())
+            text = f.read()
+        self.assertIn(match_error("LDAP_MEMBEROF_FILTER", NETADMINS), text)
+        # the walk stops at the skipped group
+        self.assertNotIn(STAFF, text)
 
     def test_memberof_regex_unset_group(self):
         """A match of LDAP_MEMBEROF_REGEX that leaves group 1 unset gives an empty name, not an offset of PCRE2_UNSET.
@@ -1288,7 +1304,8 @@ echo $? >exited.$$
         _, d = self.start(LDAP_MEMBEROF_REGEX="^(?:cn=netadmins|cn=([^,]+)),.*")
         with d.connect() as c:
             r = c.ascii_login("alice", "alicepw")
-        self.assertEqual(r.status_name, "PASS", r)
+        # the walk goes on from netadmins to staff; netadmins has an empty name, so "netadmins in staff" does not apply
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "staff\n"), r)
         with open(log, errors="replace") as f:
             self.assertNotIn("runtime error", f.read())
 
