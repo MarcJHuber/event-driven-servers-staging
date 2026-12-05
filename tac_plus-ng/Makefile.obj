@@ -29,6 +29,8 @@ ifeq ($(WITH_SSL), 1)
 	OBJ += mysha1.o
 	OBJ += tacng_crypt.o
 
+config.o tacng_crypt.o tacng_crypt_main.o: tacng_crypt.h
+
 $(TNGC)$(EXEC_EXT): $(TNGC).o tacng_crypt_main.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LIB_CRYPTO)
 
