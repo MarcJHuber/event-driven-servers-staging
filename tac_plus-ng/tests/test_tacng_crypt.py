@@ -1,11 +1,14 @@
 """tacng_crypt values: the tacng_crypt program and the decryption in the daemon."""
 
+import base64
+import json
 import os
 import pty
 import re
 import select
 import signal
 import subprocess
+import sys
 import tempfile
 import termios
 import time
@@ -13,9 +16,13 @@ import unittest
 
 from tactest import LINUX, DaemonError, DaemonTestCase, Stub, config, features, sample
 from tactest.daemon import READY_TIMEOUT, parse_only, prefix, sanitizer_env
+from test_mavis import MT_BACKEND
 
 # "alicepw", encrypted with the tacng-key "demo" (version 1, the fastest key derivation)
 ALICEPW_TACNG = r"$tacng$1$n5gfQxJPujFjMeBHKMGVm6IQfOOU88ecl7V4g2ObwfxOL0RBU5ETcuhFo9+yZxe+7P2S"
+
+# "alice", a NUL byte and "pw", encrypted with the tacng-key "demo" (made with the Python cryptography package)
+NUL_TACNG = r"$tacng$1$we0mzDb9e9s1uFXK3u4hzkagMoqw8c6o9uJSWWg6cnI8k498l2Cs5eX78a7q+u9dCoV9uQ=="
 
 # shorter than a value with data; "$tacng$" has no version character
 SHORT_VALUES = ("$tacng$", "$tacng$1", "$tacng$1$")
@@ -202,6 +209,35 @@ class TacngCryptProgram(unittest.TestCase):
                 self.assertEqual(code, 0, out)
                 value = out.rstrip("\n").rsplit("\n", 1)[-1]
                 self.assertEqual(tacng_crypt("-d", "demo", value), (0, secret + "\n", ""))
+
+    def test_changed_value_does_not_decrypt(self):
+        """A change of one byte in the salt, the nonce, the encrypted text or the tag."""
+        head, data = ALICEPW_TACNG[:9], bytearray(base64.b64decode(ALICEPW_TACNG[9:]))
+        for name, offset in (("salt", 0), ("nonce", 16), ("encrypted text", 28), ("tag", len(data) - 1)):
+            with self.subTest(part=name):
+                changed = bytearray(data)
+                changed[offset] ^= 1
+                value = head + base64.b64encode(bytes(changed)).decode()
+                self.assertEqual(tacng_crypt("-d", "demo", value), (1, "", "Operation failed\n"))
+        self.assertEqual(tacng_crypt("-d", "demo", ALICEPW_TACNG.replace("$1$", "$2$")), (1, "", "Operation failed\n"))
+
+    def test_noncanonical_base64_does_not_decrypt(self):
+        """Another spelling of the same bytes: unused bits set, a line break, no padding."""
+        self.assertEqual(tacng_crypt("-d", "demo", ENABLEPW_TACNG), (0, "enablepw\n", ""))
+        for value in (ENABLEPW_TACNG.replace("5g==", "5h=="), ENABLEPW_TACNG[:40] + "\n" + ENABLEPW_TACNG[40:],
+                      ENABLEPW_TACNG.rstrip("=")):
+            with self.subTest(value=value):
+                self.assertEqual(tacng_crypt("-d", "demo", value), (1, "", "Operation failed\n"))
+
+    def test_secret_with_a_nul_byte_does_not_decrypt(self):
+        """The value decrypts and its tag is right, but a C string cannot hold the NUL byte."""
+        self.assertEqual(tacng_crypt("-d", "demo", NUL_TACNG), (1, "", "Operation failed\n"))
+
+    def test_longest_secret(self):
+        code, out, err = tacng_crypt("-v", "1", "-e", "demo", "x" * 16384)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(tacng_crypt("-d", "demo", out.strip()), (0, "x" * 16384 + "\n", ""))
+        self.assertEqual(tacng_crypt("-v", "1", "-e", "demo", "x" * 16385), (1, "", "Input too long\n"))
 
     def test_output_that_cannot_be_written_fails(self):
         path = os.path.join(prefix(), "bin", "tacng_crypt")
@@ -456,8 +492,6 @@ class SetenvTacng(DaemonTestCase):
         self.assertEqual(set(self.reports(d)), {SETENV_NO_KEY})
 
 
-
-
 @unittest.skipUnless("openssl" in features(), "tacng-crypt needs a build with OpenSSL")
 class TacngUserProfile(DaemonTestCase):
     """The tacng-key of the realm decrypts a tacng-crypt value of a MAVIS user profile, at each answer."""
@@ -479,6 +513,14 @@ class TacngUserProfile(DaemonTestCase):
 
     def test_tacng_enable_with_the_encrypted_text_fails(self):
         self.assertEqual(self.connect().enable(ENABLEPW_TACNG, user="alice").status_name, "FAIL")
+
+    def test_valid_answer_after_one_that_does_not_decrypt(self):
+        """The values of the failed parse must not stay for the next parse."""
+        Stub(self.daemon).set(users={"alice": {"password": "alicepw", "profile": "{ enable 15 = tacng '%s' }"
+                                               % ALICEPW_TACNG_OTHER}})
+        self.assertEqual(self.connect().enable("alicepw", user="alice").status_name, "FAIL")
+        Stub(self.daemon).set(users={"alice": {"password": "alicepw", "profile": "{ enable 15 = tacng '%s' }" % OTHERPW_TACNG}})
+        self.assertEqual(self.connect().enable("otherpw", user="alice").status_name, "PASS")
 
 
 @unittest.skipUnless("openssl" in features(), "tacng-crypt needs a build with OpenSSL")
@@ -551,3 +593,57 @@ class TacngSharedValue(unittest.TestCase):
         many = self.parse_seconds((NASKEY_TACNG_4, SECRET1_TACNG_4) * self.COPIES)
         # each copy with a key derivation of its own takes about COPIES times as long as two values
         self.assertLess(many, 3 * two, "2 values: %.2f s, %d copies of each: %.2f s" % (two, self.COPIES, many))
+
+    def test_more_values_than_the_list_of_derived_keys(self):
+        """66 different values (the list keeps 64 keys), then a copy of the first one, then that copy with another tacng-key."""
+        values = [ALICEPW_TACNG]
+        for n in range(65):
+            code, out, err = tacng_crypt("-v", "1", "-e", "demo", "secret%d" % n)
+            self.assertEqual((code, err), (0, ""))
+            values.append(out.strip())
+        devices = "".join("\tdevice nas%d {\n\t\taddress = 127.0.2.%d\n\t\tkey = tacng '%s'\n\t}\n" % (n, n + 1, value)
+                          for n, value in enumerate(values + [ALICEPW_TACNG]))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "tacng.cfg")
+            for other, expected in (("", 0), ("\trealm b {\n\t\ttacng-key = other\n\t\tdevice last {\n\t\t\t"
+                                               "address = 127.0.3.1\n\t\t\tkey = tacng '%s'\n\t\t}\n\t}\n" % ALICEPW_TACNG, 78)):
+                with self.subTest(other_realm=bool(other)):
+                    with open(path, "w") as f:
+                        f.write(PARSE % ("\ttacng-key = demo\n" + devices + other))
+                    code, out = parse_only(path, timeout=300)
+                    self.assertEqual(code, expected, out[-500:])
+                    if expected:
+                        self.assertIn("tacng-crypt value cannot be decrypted with the tacng-key", out)
+
+
+@unittest.skipUnless("openssl" in features(), "tacng-crypt needs a build with OpenSSL")
+@unittest.skipUnless(os.path.exists(os.path.join(prefix(), "lib", "mavis", "libmavis_external-mt.so")),
+                     "configure builds external-mt only if it finds pthread")
+class SetenvTacngMt(DaemonTestCase):
+    """"setenv" of the external-mt module: the final tacng-key of the realm decrypts a tacng-crypt value."""
+
+    CONFIG = None
+
+    def child_env(self, value, key):
+        profile = self.scratch_file("profile", "{ }")
+        dump = profile + ".env"
+        backend = self.scratch_file("backend.py", "import json, os, sys\nwith open(sys.argv[2], 'w') as f:\n"
+                                    "    json.dump({k: v for k, v in os.environ.items() if k.startswith('TACTEST_')}, f)\n"
+                                    + MT_BACKEND)
+        d = self.start_daemon("""
+	mavis module = external-mt {
+		exec = "%s" "%s" "-u" "%s" "%s" "%s"
+		setenv TACTEST_SECRET = '%s'
+		setenv TACTEST_PLAIN = 'next'
+	}
+""" % (sys.executable, sys.executable, backend, profile, dump, literal(value)) + "\ttacng-key = %s\n" % key + BACKEND + PERMIT)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        with open(dump) as f:
+            return json.load(f)
+
+    def test_key_after_the_module(self):
+        self.assertEqual(self.child_env(ALICEPW_TACNG, "demo"), {"TACTEST_SECRET": "alicepw", "TACTEST_PLAIN": "next"})
+
+    def test_wrong_key_gives_the_value_as_written(self):
+        self.assertEqual(self.child_env(ALICEPW_TACNG, "other"), {"TACTEST_SECRET": ALICEPW_TACNG, "TACTEST_PLAIN": "next"})
