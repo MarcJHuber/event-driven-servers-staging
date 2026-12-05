@@ -14,6 +14,8 @@
 #define TACNG_CRYPT_MAX_SECRET 16384
 #define TACNG_CRYPT_HEADER 28
 #define TACNG_CRYPT_TAG 16
+// the longest value of a secret of TACNG_CRYPT_MAX_SECRET bytes
+#define TACNG_CRYPT_MAX_ENCODED (TACNG_CRYPT_DATA_OFFSET + 4 * ((TACNG_CRYPT_HEADER + TACNG_CRYPT_MAX_SECRET + TACNG_CRYPT_TAG + 2) / 3))
 
 char *decrypt_tacng(const char *encoded, const char *master);
 // wipes the derived keys that decrypt_tacng() keeps for copies of a value

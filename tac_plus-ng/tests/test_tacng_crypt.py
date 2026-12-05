@@ -1,13 +1,17 @@
 """tacng_crypt values: the tacng_crypt program and the decryption in the daemon."""
 
 import os
+import pty
 import re
+import select
+import signal
 import subprocess
 import tempfile
+import termios
 import time
 import unittest
 
-from tactest import DaemonError, DaemonTestCase, Stub, config, features, sample
+from tactest import LINUX, DaemonError, DaemonTestCase, Stub, config, features, sample
 from tactest.daemon import READY_TIMEOUT, parse_only, prefix, sanitizer_env
 
 # "alicepw", encrypted with the tacng-key "demo" (version 1, the fastest key derivation)
@@ -17,6 +21,59 @@ ALICEPW_TACNG = r"$tacng$1$n5gfQxJPujFjMeBHKMGVm6IQfOOU88ecl7V4g2ObwfxOL0RBU5ETc
 SHORT_VALUES = ("$tacng$", "$tacng$1", "$tacng$1$")
 
 PARSE = "id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n%s}\n"
+
+
+# the termios module of Python has no IUTF8 (Linux value)
+IUTF8 = 0o40000
+
+
+def tacng_crypt_tty(args, answers, iflag_off=0):
+    """tacng_crypt with args on a pseudo-terminal: (exit code, output, local modes of the terminal at the end).
+
+    Answer n goes to the program after prompt n; an int is a signal for the program instead.
+    iflag_off: input modes to clear before the program starts.
+    """
+    path = os.path.join(prefix(), "bin", "tacng_crypt")
+    pid, fd = pty.fork()
+    if pid == 0:
+        attrs = termios.tcgetattr(0)
+        attrs[0] &= ~iflag_off
+        termios.tcsetattr(0, termios.TCSANOW, attrs)
+        os.execve(path, [path] + list(args), sanitizer_env())
+    out = b""
+    deadline = time.monotonic() + 60
+
+    def read(timeout):
+        """True: data, None: no data in timeout, False: the program has ended."""
+        nonlocal out
+        if not select.select([fd], [], [], timeout)[0]:
+            return None
+        try:
+            data = os.read(fd, 65536)
+        except OSError:  # EIO: the program has ended
+            return False
+        out += data
+        return bool(data)
+
+    for n, answer in enumerate(answers, 1):
+        while out.count(b": ") < n and time.monotonic() < deadline and read(1) is not False:
+            pass
+        if isinstance(answer, int):
+            os.kill(pid, answer)
+            break
+        try:
+            while answer and time.monotonic() < deadline:
+                if select.select([], [fd], [], 0.1)[1]:
+                    answer = answer[os.write(fd, answer[:1024]):]
+                read(0)
+        except OSError:
+            break
+    while time.monotonic() < deadline and read(5) is not False:
+        pass
+    _, status = os.waitpid(pid, 0)
+    lflag = termios.tcgetattr(fd)[3]
+    os.close(fd)
+    return os.waitstatus_to_exitcode(status), out.decode("utf-8", "replace").replace("\r\n", "\n"), lflag
 
 
 def tacng_crypt(*args):
@@ -75,6 +132,76 @@ class TacngCryptProgram(unittest.TestCase):
         for value in SHORT_VALUES:
             with self.subTest(value=value):
                 self.assertEqual(tacng_crypt("-d", "demo", value), (1, "", "Operation failed\n"))
+
+    def test_terminal_input_is_not_cut(self):
+        """The line limit of the terminal (4095 bytes on Linux) must not cut a pasted secret; no echo of the input."""
+        secret = "s" * 6000
+        code, out, lflag = tacng_crypt_tty(("-v", "1", "-e"), (b"masterkey\n", secret.encode() + b"\n"))
+        self.assertEqual(code, 0, out[-300:])
+        # base64 can hold "sss" by chance, not 40 times "s"
+        self.assertNotIn("masterkey", out)
+        self.assertNotIn("s" * 40, out)
+        self.assertTrue(lflag & termios.ECHO and lflag & termios.ICANON, "the terminal settings are not restored")
+        value = out.rstrip("\n").rsplit("\n", 1)[-1]
+        self.assertEqual(tacng_crypt("-d", "masterkey", value), (0, secret + "\n", ""))
+
+    def test_input_above_the_limit_fails(self):
+        code, out, _ = tacng_crypt_tty(("-v", "1", "-e"), (b"demo\n", b"s" * 16385 + b"\n"))
+        self.assertEqual(code, 1, out[-300:])
+        self.assertIn("Input too long", out)
+        self.assertNotIn("$tacng$", out)
+        # the command line has the same limit, so each value can also be typed
+        self.assertEqual(tacng_crypt("-v", "1", "-e", "m" * 16385, "secret"), (1, "", "Input too long\n"))
+
+    def test_end_of_input_at_a_prompt_fails(self):
+        for answers in ((b"\x04",), (b"demo\n", b"\x04")):
+            with self.subTest(answers=answers):
+                code, out, _ = tacng_crypt_tty(("-v", "1", "-e"), answers)
+                self.assertEqual(code, 1, out)
+                self.assertNotIn("$tacng$", out)
+
+    def test_signal_at_a_prompt_restores_the_terminal(self):
+        code, out, lflag = tacng_crypt_tty(("-v", "1", "-e"), (b"demo\n", signal.SIGTERM))
+        self.assertEqual(code, -signal.SIGTERM, out)
+        self.assertTrue(lflag & termios.ECHO and lflag & termios.ICANON, "the terminal settings are not restored")
+
+    def test_prompt_to_a_closed_stderr_restores_the_terminal(self):
+        """The write of the prompt raises SIGPIPE while the terminal has no echo."""
+        path = os.path.join(prefix(), "bin", "tacng_crypt")
+        master, slave = pty.openpty()
+        r, w = os.pipe()
+        os.close(r)
+        try:
+            p = subprocess.run([path, "-e"], stdin=slave, stdout=subprocess.PIPE, stderr=w, timeout=30, env=sanitizer_env())
+            lflag = termios.tcgetattr(slave)[3]
+        finally:
+            for fd in (w, master, slave):
+                os.close(fd)
+        self.assertEqual(p.returncode, -signal.SIGPIPE)
+        self.assertTrue(lflag & termios.ECHO and lflag & termios.ICANON, "the terminal settings are not restored")
+
+    def test_empty_line_is_an_empty_secret(self):
+        code, out, _ = tacng_crypt_tty(("-v", "1", "-e"), (b"demo\n", b"\n"))
+        self.assertEqual(code, 0, out)
+        value = out.rstrip("\n").rsplit("\n", 1)[-1]
+        self.assertEqual(tacng_crypt("-d", "demo", value), (0, "\n", ""))
+
+    def test_terminal_erase_and_decrypt(self):
+        """The erase character removes the last character, as in a normal terminal line; -d reads the value."""
+        code, out, _ = tacng_crypt_tty(("-d",), (b"demx\x7fo\n", ALICEPW_TACNG.encode() + b"\n"))
+        self.assertEqual((code, out.rstrip("\n").rsplit("\n", 1)[-1]), (0, "alicepw"), out)
+
+    def test_secret_is_typed_as_given(self):
+        """Word erase stops at a tab; erase removes one byte without IUTF8; ^Q stays in the secret."""
+        cases = [(b"alpha\tbeta\x17z", 0, "alpha\tz"), (b"a\x11b", 0, "a\x11b")]
+        if LINUX:
+            cases.append((b"a\xa3\x7fz", IUTF8, "az"))
+        for typed, iflag_off, secret in cases:
+            with self.subTest(typed=typed):
+                code, out, _ = tacng_crypt_tty(("-v", "1", "-e"), (b"demo\n", typed + b"\n"), iflag_off)
+                self.assertEqual(code, 0, out)
+                value = out.rstrip("\n").rsplit("\n", 1)[-1]
+                self.assertEqual(tacng_crypt("-d", "demo", value), (0, secret + "\n", ""))
 
     def test_output_that_cannot_be_written_fails(self):
         path = os.path.join(prefix(), "bin", "tacng_crypt")

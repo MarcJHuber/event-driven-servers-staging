@@ -93,7 +93,7 @@ char *decrypt_tacng(const char *encoded, const char *master)
 	goto done;
     encoded += TACNG_CRYPT_DATA_OFFSET;
     m = strlen(encoded);
-    if (!m || m % 4 || m > 4 * ((TACNG_CRYPT_HEADER + TACNG_CRYPT_MAX_SECRET + TACNG_CRYPT_TAG + 2) / 3))
+    if (!m || m % 4 || m > TACNG_CRYPT_MAX_ENCODED - TACNG_CRYPT_DATA_OFFSET)
 	goto done;
     buf = malloc(m / 4 * 3);
     canonical = malloc(m + 1);
