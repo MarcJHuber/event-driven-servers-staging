@@ -3071,7 +3071,7 @@ static void wipe_free(char *s)
     free(s);
 }
 
-// a tacng value has no backslash, so only a type 6 value needs a read without escape processing
+// type 6 only check, the result is not used; a tacng value has no backslash, so do not route this through the wrapper
 int mavis_type6_decrypts(char *in)
 {
     char *d = mavis_decrypt_type6(in);
