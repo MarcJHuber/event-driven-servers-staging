@@ -41,8 +41,10 @@ class TacngCryptProgram(unittest.TestCase):
 
     def test_examples_of_the_manual(self):
         screen = sample.manual_screen("tac_plus-ng", "tacng_crypt -e demoMaster").replace("$$", "$")
-        value, plain = re.search(r"tacng_crypt -d demoMaster '([^']*)'\n(.*)\n", screen).groups()
-        self.assertEqual(tacng_crypt("-d", "demoMaster", value), (0, plain + "\n", ""))
+        secret, encrypted, value, plain = re.search(r"# tacng_crypt -e demoMaster (\S+)\n(\S+)\n"
+                                                    r"# tacng_crypt -d demoMaster '([^']*)'\n(.*)\n", screen).groups()
+        self.assertEqual((value, plain), (encrypted, secret))
+        self.assertEqual(tacng_crypt("-d", "demoMaster", value), (0, secret + "\n", ""))
         screen = sample.manual_screen("tac_plus-ng", "tls psk id = myid").replace("$$", "$")
         value = re.search(r"tls psk key = tacng '([^']*)'", screen).group(1)
         plain = re.search(r"tls psk key = clear (\S+)", screen).group(1)
@@ -101,6 +103,8 @@ class TacngCryptConfiguration(DaemonTestCase):
 # "enablepw" (version 2) and "naskey" (version 3), encrypted with the tacng-key "demo"
 ENABLEPW_TACNG = r"$tacng$2$ZlhmcuG7JjrFmmhKtykNtQ37K6NOnoxs25AKhJUQUfhpFD8zvaa0VmXdf8j4I7IRMWQw5g=="
 NASKEY_TACNG = r"$tacng$3$6koQjYVlP+LLQJJplQM4H5hwho3XjrIiLQCOh1gIU3sn+3fycBCo4wq1Pu9TZp/d8Mo="
+# "otherpw", encrypted with the tacng-key "demo"
+OTHERPW_TACNG = r"$tacng$1$j3dJ82Pn0vpLRkqXD+n4GFLhBkhJrUpjXG7W5K0vCxeXzHKHFwFrNxoxjRVPsXI82Cna"
 # "alicepw", encrypted with the tacng-key "other"
 ALICEPW_TACNG_OTHER = r"$tacng$1$pfweH4TWYbTFuWq1BD99bQ90D0hLu5Vny9nYHHzKmfj0i1EMXNK8TuWfY8m6UGvLeOnf"
 # "alicepw", encrypted with the type6-key "demo"
@@ -216,6 +220,12 @@ class TacngUndecryptable(DaemonTestCase):
     def test_device_key_without_a_tacng_key(self):
         self.assert_rejected(TACNG_NAS + tacng_alice("clear alicepw", "clear enablepw") + PERMIT, self.NO_KEY)
 
+    def test_wrong_tacng_key_after_the_right_one_for_the_same_value(self):
+        """The derived key of the first copy must not decrypt the second copy under another tacng-key."""
+        users = "".join("\trealm %s {\n\t\ttacng-key = %s\n\t\tuser %s {\n\t\t\tpassword login = tacng '%s'\n\t\t}\n\t}\n"
+                        % (realm, key, user, literal(ALICEPW_TACNG)) for realm, key, user in (("a", "demo", "carol"), ("b", "other", "dave")))
+        self.assert_rejected(users + PERMIT, self.WRONG_KEY)
+
     def test_tacng_value_after_the_keyword_6(self):
         login = "6 '%s'" % literal(ALICEPW_TACNG)
         self.assert_rejected(tacng_alice(login, "clear enablepw") + PERMIT + "tacng-key = demo\ntype6-key = demo\n",
@@ -306,8 +316,12 @@ class TacngUserProfile(DaemonTestCase):
         Stub(self.daemon).set(users={"alice": {"password": "alicepw", "profile": "{ enable 15 = tacng '%s' }" % ENABLEPW_TACNG}})
 
     def test_tacng_enable(self):
-        for _ in range(3):
-            self.assertEqual(self.connect().enable("enablepw", user="alice").status_name, "PASS")
+        self.assertEqual(self.connect().enable("enablepw", user="alice").status_name, "PASS")
+
+    def test_each_answer_is_decrypted(self):
+        Stub(self.daemon).set(users={"alice": {"password": "alicepw", "profile": "{ enable 15 = tacng '%s' }" % OTHERPW_TACNG}})
+        self.assertEqual(self.connect().enable("otherpw", user="alice").status_name, "PASS")
+        self.assertEqual(self.connect().enable("enablepw", user="alice").status_name, "FAIL")
 
     def test_tacng_enable_with_the_encrypted_text_fails(self):
         self.assertEqual(self.connect().enable(ENABLEPW_TACNG, user="alice").status_name, "FAIL")
