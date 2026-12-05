@@ -42,6 +42,12 @@ def bind(self, address):
 socket.socket.bind = bind
 """
 LO = "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 state UNKNOWN qlen 1000\n    inet6 ::1/128 scope host noprefixroute"
+# a sort that fails only for the fd00:7ac:: list; SORT is the path of the real sort
+FAKE_SORT_IPV6 = """#!/bin/sh
+in=$(cat)
+case "$in" in *fd00:7ac::*) exit 1 ;; esac
+printf '%s\\n' "$in" | SORT "$@"
+"""
 
 
 class LoopbackAliases(unittest.TestCase):
@@ -109,6 +115,16 @@ class LoopbackAliases(unittest.TestCase):
                 code, out = self.run_script(args=args)
                 self.assertNotEqual(code, 0, out)
                 self.assertEqual(self.aliases(), [])
+
+    def test_stops_when_sort_of_the_ipv6_addresses_fails(self):
+        """The script stops before it adds an address: no run with a part of the list."""
+        self.write("bin/sort", FAKE_SORT_IPV6.replace("SORT", shutil.which("sort")), 0o755)
+        for uname in ("FreeBSD", "Linux"):
+            with self.subTest(uname=uname):
+                code, out = self.run_script(UNAME=uname)
+                self.assertNotEqual(code, 0, out)
+                self.assertEqual(self.aliases(), [])
+                self.assertEqual(self.calls_of("ip -6 addr add"), [])
 
     def test_other_arguments_add_nothing(self):
         for args in (["--lis"], ["--list", "x"], [""]):

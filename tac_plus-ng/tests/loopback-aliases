@@ -37,6 +37,8 @@ case "$#:$1" in
 esac
 
 named6=$(grep -ohE 'fd00:7ac::[0-9a-f]+' "$TESTS"/*.py "$TESTS"/tactest/*.py) || [ $? -eq 1 ] || exit 1
+# an assignment before the first change: set -e stops the script if sort fails
+aliases6=$(echo "$named6" | sort -u)
 
 # an address that the interface has stays as it is, also on a second run
 n=0
@@ -50,7 +52,7 @@ else
 		n=$((n + 1))
 	done
 fi
-for a in $(echo "$named6" | sort -u); do
+for a in $aliases6; do
 	if [ "$(uname -s)" = Linux ]; then
 		case "$have" in *"inet6 $a/"*) continue ;; esac
 		ip -6 addr add "$a/128" dev lo
