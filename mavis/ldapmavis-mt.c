@@ -521,6 +521,14 @@ static int dnhash_add(struct dnhash **ha, char *dn, size_t match_start, size_t m
     return 0;
 }
 
+// one stderr line, which MAVIS logs; a matching error leaves the group out
+static void dnhash_match_error(const char *name, int pcre_res, const char *dn)
+{
+    PCRE2_UCHAR buffer[256];
+    pcre2_get_error_message(pcre_res, buffer, sizeof(buffer));
+    fprintf(stderr, "%s: PCRE2 error %d (%s) for group \"%s\": group skipped\n", name, pcre_res, (char *) buffer, dn);
+}
+
 static int dnhash_match(struct dnhash **h, char *dn)
 {
     if (ldap_memberof_filter) {
@@ -531,7 +539,7 @@ static int dnhash_match(struct dnhash **h, char *dn)
 	match_data = NULL;
 
 	if (pcre_res < 0 && pcre_res != PCRE2_ERROR_NOMATCH) {
-	    fprintf(stderr, "PCRE2 matching error: %d [%d]\n", pcre_res, __LINE__);
+	    dnhash_match_error("LDAP_MEMBEROF_FILTER", pcre_res, dn);
 	    return -1;
 	}
 	if (pcre_res == PCRE2_ERROR_NOMATCH)
@@ -542,7 +550,7 @@ static int dnhash_match(struct dnhash **h, char *dn)
     int pcre_res = mypcre2_match((pcre2_code *) ldap_memberof_regex, (PCRE2_SPTR8) dn, (PCRE2_SIZE) strlen(dn), 0, 0, match_data, NULL);
     int rc = -1;
     if (pcre_res < 0 && pcre_res != PCRE2_ERROR_NOMATCH) {
-	fprintf(stderr, "PCRE2 matching error: %d [%d]\n", pcre_res, __LINE__);
+	dnhash_match_error("LDAP_MEMBEROF_REGEX", pcre_res, dn);
     } else {
 	int matched = (pcre_res > -1);
 	size_t match_start = 0;

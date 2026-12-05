@@ -52,6 +52,7 @@ CLOSE_TIMEOUT = 5.0
 BASE = "dc=example,dc=com"
 READER = "cn=reader," + BASE
 STAFF = "cn=staff,ou=groups," + BASE
+NETADMINS = "cn=netadmins,ou=groups," + BASE
 WIDE = 2000                 # groups of one user, above the 1024 of the old fixed array
 # memberOf as a plain attribute, the way Active Directory has it; no overlay needed
 MEMBEROF_SCHEMA = "attributetype ( 1.2.840.113556.1.2.102 NAME 'memberOf' SUP distinguishedName )\n"
@@ -178,6 +179,11 @@ sn: Heidi
 userPassword: heidipw
 shadowExpire: 1
 """).substitute(base=BASE, reader=READER, staff=STAFF)
+
+
+def match_error(name, dn):
+    """The stderr line of ldapmavis-mt for a PCRE2_ERROR_MATCHLIMIT of the group regex name; MAVIS logs it."""
+    return f'{name}: PCRE2 error -47 (match limit exceeded) for group "{dn}": group skipped\n'
 
 
 def slapd_arg(value):
@@ -1232,7 +1238,7 @@ echo $? >{shlex.quote(done)}
             select.select([], [], [], 0.1)
         self.assertTrue(os.path.exists(done), "the back-end did not exit after the worker retired")
         with open(log, errors="replace") as f:
-            self.assertIn("PCRE2 matching error: -47", f.read())
+            self.assertIn(match_error("LDAP_MEMBEROF_REGEX", NETADMINS), f.read())
         if "address" in sanitizers("ldapmavis-mt"):
             text = ""
             for name in glob.glob(lsan + ".*"):
@@ -1240,6 +1246,16 @@ echo $? >{shlex.quote(done)}
                     text += f.read()
             leaks = [b for b in text.split("\n\n") if "pcre2_match_data_create" in b and "dnhash_match" in b]
             self.assertEqual(leaks, [])
+
+    def test_memberof_filter_match_error(self):
+        """A PCRE2 error of LDAP_MEMBEROF_FILTER skips the group, and stderr names the group and the error."""
+        log = self.capture_stderr("ldap")
+        _, d = self.start(LDAP_MEMBEROF_FILTER="(*LIMIT_MATCH=1)^cn=([^,]+),.*")
+        with d.connect() as c:
+            r = c.ascii_login("alice", "alicepw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
+        with open(log, errors="replace") as f:
+            self.assertIn(match_error("LDAP_MEMBEROF_FILTER", NETADMINS), f.read())
 
     def test_request_without_a_user_name(self):
         """No or an empty user name: FAIL, and the backend answers the next request.
