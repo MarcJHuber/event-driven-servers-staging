@@ -2689,7 +2689,7 @@ demoSecret
 		  A value that does not decrypt, or that has no key, is a configuration error too.
 		  A <literal>setenv</literal> value of a MAVIS module has no keyword. If it starts with <literal>$tacng$</literal>, the <emphasis>tacng-key</emphasis> decrypts it, else the <emphasis>type6-key</emphasis>.
 		  A <literal>setenv</literal> value that does not decrypt goes to the module as the parser read it.
-		  A type 6 <literal>setenv</literal> value in quotes that ends with a backslash needs a <emphasis>type6-key</emphasis> before the module, in the realm or in a parent realm: else the backslash escapes the closing quote.
+		  A type 6 <literal>setenv</literal> value in quotes that ends with a backslash needs a <emphasis>type6-key</emphasis> before the module, in the realm or in a parent realm. A <literal>parent</literal> directive that names this parent realm must also come before the module. Else the backslash escapes the closing quote.
 		  If that value has the form of a tacng-crypt or type 6 value, the daemon also logs a warning when it starts.</para>
               <screen xml:space="preserve">
 type6-key = demo
