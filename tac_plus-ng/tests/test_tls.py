@@ -1705,14 +1705,14 @@ class Pkcs11(TlsTestCase):
 
     def test_refused_certificate_uri_is_reported_at_the_leaf(self):
         """ssl_init() did not check SSL_CTX_use_certificate(), and the error came from SSL_CTX_build_cert_chain()."""
-        crt, key = self.ca.issue("sha1", "/O=tactest/CN=localhost", server=True, md="sha1")
-        both = self.ca.path("root-and-sha1.crt")   # the root first: its key check fails before the leaf
+        crt, key = self.ca.issue("rsa1024-leaf", "/O=tactest/CN=localhost", server=True, rsa_bits=1024)
+        both = self.ca.path("root-and-rsa1024-leaf.crt")   # the root first: its key check fails before the leaf
         with open(both, "w") as f:
             f.write(open(self.ca.cert).read() + open(crt).read())
         code, out = self.parse(self.uri(both), self.uri(key), options=("-d", "1", "-D"))
         self.assertEqual(code, 78, out[-500:])
         self.assertIn("SSL_CTX_use_certificate:", out[-500:])
-        self.assertIn("ca md too weak", out[-500:])
+        self.assertIn("ee key too small", out[-500:])
 
 
 class CertificateChainFile(TlsTestCase):
