@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import os
 import re
+import select
 import shutil
 import socket
 import ssl
@@ -19,11 +20,12 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
 from tactest import SOURCE, DaemonTestCase, needs_loopback_net, radius, tactester, tls
-from tactest.daemon import free_udp_port, sanitizer_env
+from tactest.daemon import binary, sanitizer_env
 from test_tls import RADIUS_DEVICES, RADSEC, TLS_REALM, TlsTestCase
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
@@ -369,9 +371,13 @@ id = tactester {
             conn, _ = sock.accept()
             try:
                 with ctx.wrap_socket(conn, server_side=True) as tls_conn:
-                    versions.append(tls_conn.version())
+                    tls_conn.settimeout(10)
+                    # the first byte of the request: tactester accepted the connection
+                    versions.append(tls_conn.version() if tls_conn.recv(1) else "no request")
             except ssl.SSLError as e:
                 versions.append(e.reason)
+            except OSError:
+                versions.append("no request")
 
         t = threading.Thread(target=serve, daemon=True)
         t.start()
@@ -408,22 +414,52 @@ id = tactester {
         self.assertSetupFailed()
 
 
+def s_server_options():
+    """The options of "openssl s_server", or an empty set without the openssl command."""
+    if not tls.openssl_available():
+        return set()
+    p = subprocess.run(["openssl", "s_server", "-help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       stdin=subprocess.DEVNULL, timeout=60)
+    return set(re.findall(r"^\s*(-\w+)", p.stdout.decode("utf-8", "replace"), re.M))
+
+
+S_SERVER_OPTIONS = s_server_options()
+
+
+def openssl_major():
+    """The OpenSSL major version of tactester, from the daemon of the same build; 0 if unknown."""
+    try:
+        out = subprocess.run([binary(), "-v"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, timeout=60).stdout.decode("utf-8", "replace")
+    except OSError:
+        return 0
+    m = re.search(r"/OpenSSL (\d+)\.", out)
+    return int(m.group(1)) if m else 0
+
+
+OPENSSL_MAJOR = openssl_major()     # DTLS 1.3 needs OpenSSL 4
+
+
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
-@unittest.skipUnless(tls.dtls_client_available(), "openssl has no DTLS 1.2")
+@unittest.skipUnless({"-dtls1_2", "-psk", "-psk_identity", "-alpn", "-naccept"} <= S_SERVER_OPTIONS, "openssl s_server has no DTLS PSK")
 class Radius11DtlsPsk(unittest.TestCase):
-    """radius/1.1 over DTLS with a PSK: psk_use_session_cb() gave the DTLS 1.3 offer a TLS 1.3 session ("bad psk")."""
+    """radius.dtls with a PSK and radius/1.1, which offers DTLS 1.2 and later, against "openssl s_server"."""
 
     ADDRESS = "127.0.0.1"
 
-    def test_dtls12_server(self):
-        port = free_udp_port(self.ADDRESS)
-        server = subprocess.Popen(["openssl", "s_server", "-dtls1_2", "-accept", "%s:%d" % (self.ADDRESS, port), "-nocert",
-                                   "-psk", PSK_KEY, "-alpn", "radius/1.1", "-naccept", "1"],
+    def handshake(self, version):
+        """The output of s_server (version e.g. "-dtls1_2") after one tactester request."""
+        server = subprocess.Popen(["openssl", "s_server", version, "-accept", self.ADDRESS + ":0", "-nocert",
+                                   "-psk_identity", "psknas", "-psk", PSK_KEY, "-alpn", "radius/1.1", "-naccept", "1"],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)  # EOF ends s_server
+        self.addCleanup(server.wait)
         self.addCleanup(server.kill)
-        for _ in range(10):     # ACCEPT: s_server listens
-            if server.stdout.readline() in (b"ACCEPT\n", b""):
-                break
+        port = None
+        while port is None:
+            line = server.stdout.readline()
+            self.assertTrue(line, "s_server exited before ACCEPT")
+            m = re.match(rb"ACCEPT \S+:(\d+)$", line.strip())
+            port = m and int(m.group(1))
         client = DTLS_PSK_CLIENT.replace("\t\tretry = 0\n", "\t\tretry = 0\n\t\ttls alpn = radius/1.1\n")
         client = client.replace("timeout = 5", "timeout = 1")
         with tempfile.TemporaryDirectory() as tmp:
@@ -431,10 +467,27 @@ class Radius11DtlsPsk(unittest.TestCase):
             lines = run_tactester(self, tmp, self.ADDRESS, port, "-m", "authc", "-u", "alice", "-p", "alicepw",
                                   client=client, server="radius.dtls")
         self.assertEqual(lines, ["authc nak"])
-        server.kill()
-        out = server.communicate(timeout=10)[0].decode("utf-8", "replace")
+        out = b""
+        deadline = time.monotonic() + 10
+        while b"CIPHER is" not in out and time.monotonic() < deadline:   # s_server may print it after tactester ended
+            r, _, _ = select.select([server.stdout], [], [], deadline - time.monotonic())
+            line = server.stdout.readline() if r else b""
+            if not line:
+                break
+            out += line
+        out = out.decode("utf-8", "replace")
         self.assertIn("ALPN protocols selected: radius/1.1", out)
-        self.assertIn("CIPHER is ECDHE-PSK-CHACHA20-POLY1305", out)
+        return out
+
+    def test_dtls12_server(self):
+        """psk_use_session_cb() gave the DTLS 1.3 offer a TLS 1.3 session: OpenSSL stopped with "bad psk"."""
+        self.assertIn("CIPHER is ECDHE-PSK-CHACHA20-POLY1305", self.handshake("-dtls1_2"))
+
+    @unittest.skipUnless("-dtls1_3" in S_SERVER_OPTIONS and OPENSSL_MAJOR >= 4,
+                         "openssl s_server or tactester has no DTLS 1.3 (OpenSSL 4)")
+    def test_dtls13_server(self):
+        """The PSK took the first TLS 1.3 cipher, with SHA-384; the server takes SHA-256 (RFC 8446 4.2.11)."""
+        self.assertRegex(self.handshake("-dtls"), r"CIPHER is TLS_\w+_SHA256")
 
 
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")

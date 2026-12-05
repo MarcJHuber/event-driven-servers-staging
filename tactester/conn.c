@@ -319,18 +319,25 @@ static const SSL_CIPHER *tls13_cipher_find_by_name(const STACK_OF(SSL_CIPHER) *c
     return NULL;
 }
 
+// RFC 8446 4.2.11: an external PSK without a hash algorithm uses SHA-256
 static const SSL_CIPHER *tls13_cipher_find_first(const STACK_OF(SSL_CIPHER) *ciphers)
 {
     if (!ciphers)
 	return NULL;
 
+    const SSL_CIPHER *first = NULL;
     for (int i = 0; i < sk_SSL_CIPHER_num(ciphers); i++) {
 	const SSL_CIPHER *cipher = sk_SSL_CIPHER_value(ciphers, i);
-	if (cipher && tls13_cipher_version_matches(cipher))
-	    return cipher;
+	if (cipher && tls13_cipher_version_matches(cipher)) {
+	    const EVP_MD *md = SSL_CIPHER_get_handshake_digest(cipher);
+	    if (md && EVP_MD_type(md) == NID_sha256)
+		return cipher;
+	    if (!first)
+		first = cipher;
+	}
     }
 
-    return NULL;
+    return first;
 }
 
 static const SSL_CIPHER *tls13_psk_cipher_find(SSL *ssl, char *cipher_suites)
