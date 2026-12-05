@@ -463,6 +463,7 @@ class ExternalMtThrottled(DaemonTestCase):
 # What a backend writes to stderr before each answer. argv[1]: "mt" or "plain", argv[2]: a file that gets
 # "<pid> <result of the last stderr write>" for each answer, argv[3]: the stderr output:
 #   long: a line longer than the stderr buffer of the module and a short line in one write, then a last line
+#   nul: a line with a NUL, then a short line
 #   partial-<n>: the first child writes <n> bytes without a line end and a wrong answer, the next child a short line
 STDERR_BACKEND = r"""
 import errno, fcntl, os, select, struct, sys, termios, time
@@ -513,6 +514,8 @@ def stderr_output():
         write_err(b"x" * 8191 + b"y" * 11000 + b"\0" + b"y" * 808 + b"\nafter the long line\n")
         drained()
         record(write_err(b"last line\n"))
+    elif sys.argv[3] == "nul":
+        record(write_err(b"a\0b\nafter the NUL\n"))
     elif first:
         write_err(b"p" * int(sys.argv[3].split("-")[1]))
         drained()
@@ -678,6 +681,29 @@ class BackendStderr(DaemonTestCase):
         self.syslog()
         pid = self.long_line("external-mt", "mt")
         self.assertEqual(self.logged(6), [(pid, text) for text in self.LONG * 2])
+
+    def nul(self, module, mode):
+        self.syslog()
+        d, results = self.start(module, mode, "nul")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        ((pid, result),) = self.results(results)
+        self.assertEqual(result, "ok")
+        # the log line ends at the NUL
+        self.assertEqual(self.logged(2), [(pid, "a"), (pid, "after the NUL")])
+
+    @needs_syslog
+    def test_external_line_with_a_nul_log(self):
+        if self.outside():
+            return
+        self.nul("external", "plain")
+
+    @needs_syslog
+    @unittest.skipUnless(HAVE_EXTERNAL_MT, "configure builds external-mt only if it finds pthread")
+    def test_external_mt_line_with_a_nul_log(self):
+        if self.outside():
+            return
+        self.nul("external-mt", "mt")
 
     def partial(self, length):
         """external-mt: a first child that stops after <length> stderr bytes without a line end; the log."""

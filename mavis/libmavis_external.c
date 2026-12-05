@@ -652,7 +652,8 @@ static void read_err_from_child(struct context *ctx, int cur __attribute__((unus
 	    linestart = lineend ? lineend + 1 : linestart + ctx->b_err_len;
 	}
 
-	while ((lineend = strchr(linestart, '\n'))) {
+	// memchr(): a NUL in a line does not hide the line end
+	while ((lineend = memchr(linestart, '\n', ctx->b_err + ctx->b_err_len - linestart))) {
 	    *lineend = 0;
 	    logmsg("%s: %lu: %s", ctx->mcx->argv[0], (u_long) ctx->pid, linestart);
 	    linestart = lineend + 1;
