@@ -540,13 +540,6 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	    }
 	    if (ctx->retry_delay)
 		io_sched_add(common_data.io, ctx, (void *) spawnd_bind_listener, (time_t) ctx->retry_delay, (suseconds_t) 0);
-	    else {
-		spawnd_data.bind_failures++;
-		if (spawnd_data.bind_failures == spawnd_data.listeners_max) {
-		    logmsg("Failed to bind to any address or port. Exiting.");
-		    exit(EX_TEMPFAIL);
-		}
-	    }
 
 	    Debug((DEBUG_NET, "- %s (bind error)\n", __func__));
 	    close(cur);
@@ -591,6 +584,16 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
     io_set_i(common_data.io, ctx->fn);
 
     DebugOut(DEBUG_NET);
+}
+
+// Call after all listeners were bound: exit if none is bound and none will try again.
+void spawnd_exit_if_unbound(void)
+{
+    for (int i = 0; i < spawnd_data.listeners_max; i++)
+	if (spawnd_data.listener_arr[i]->fn > -1 || spawnd_data.listener_arr[i]->retry_delay)
+	    return;
+    logmsg("Failed to bind to any address or port. Exiting.");
+    exit(EX_TEMPFAIL);
 }
 
 // 0 and the type if descriptor 0 is a socket, -1 if it is no socket or closed; exits on any other error
@@ -861,6 +864,7 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
 	spawnd_data.listener_arr[i]->io = common_data.io;
 	spawnd_bind_listener(spawnd_data.listener_arr[i], spawnd_data.listener_arr[i]->fn);
     }
+    spawnd_exit_if_unbound();
 
 #ifdef BROKEN_FD_PASSING
     common_data.singleprocess = 1;
