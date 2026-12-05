@@ -40,7 +40,7 @@ import unittest
 
 from tactest import (LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, Syslog, detect, needs_loopback_net,
                      needs_syslog, needs_unix_diag, needs_wchan, syslog_outside, wchan)
-from tactest.daemon import STOP_TIMEOUT, DaemonError, alive, connections, free_port, proc_stat, spawnd_queue
+from tactest.daemon import STOP_TIMEOUT, DaemonError, alive, connections, free_port, proc_stat, sigstop, spawnd_queue
 from tactest.tacacs import HEADER_LEN
 
 POLICY = """
@@ -278,15 +278,6 @@ class ConnectionTimeouts(DaemonTestCase):
         self.assertEqual(got, want, "closed after %.0f s; connection log:\n%s" % (time.monotonic() - start, log))
 
 
-def stop(test, pid):
-    """SIGSTOP pid and wait until it is stopped."""
-    os.kill(pid, signal.SIGSTOP)
-    deadline = time.monotonic() + 5
-    while proc_stat(pid)[0] != "T" and time.monotonic() < deadline:
-        select.select([], [], [], 0.02)
-    test.assertEqual(proc_stat(pid)[0], "T", "process %d did not stop" % pid)
-
-
 @unittest.skipUnless(LINUX, "workers are found through /proc")
 class StopAndContinue(DaemonTestCase):
     """#255: epoll_wait() interrupted (EINTR) made master and worker exit with status 70.
@@ -302,7 +293,7 @@ class StopAndContinue(DaemonTestCase):
     STOPPED = 0.5
 
     def stop_and_continue(self, pid):
-        stop(self, pid)
+        sigstop(pid)
         select.select([], [], [], self.STOPPED)
         os.kill(pid, signal.SIGCONT)
 
@@ -583,7 +574,7 @@ class DyingWorker(DaemonTestCase):
         (idle,) = set(d.workers()) - {first}
         # spawnd flags only a worker whose SCM_DONE it has read
         self.wait_for(lambda: connections(d.pid) == 1, 5, "spawnd did not count the closed connection")
-        stop(self, idle)
+        sigstop(idle)
         self.addCleanup(self.resume, idle)
 
         self.wait_for(lambda: spawnd_queue(d.pid, idle), 20, "spawnd did not send SCM_MAY_DIE to the idle worker")
@@ -794,12 +785,12 @@ class SigtermDuringRestart(DaemonTestCase):
         wait_for(self, d.workers, "no worker")
         (worker,) = d.workers()
         # wait_for_servers() waits up to 1 s for the stopped worker
-        stop(self, worker)
+        sigstop(worker)
         os.kill(d.pid, signal.SIGHUP)
         # spawnd takes SIGHUP in a second that is a multiple of 8
         wait_for(self, lambda: self.took_sighup(d.pid), "the master did not take SIGHUP", 20)
         try:
-            stop(self, d.pid)
+            sigstop(d.pid)
             # the stop came before catchhup() blocked SIGTERM, or after execve()
             if not self.in_catchhup(d.pid):
                 return None
