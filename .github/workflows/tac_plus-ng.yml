@@ -75,7 +75,7 @@ env:
   # slapd, libnet-ldap-perl, libio-socket-ssl-perl: the LDAP server and the Perl LDAP back-end of test_ldapmavis.py
   #   the AppArmor profile of slapd confines it to /etc/ldap and /var/lib/ldap, the tests run it in the build tree
   # ldap-utils: test_ldapmavis_ad.py adds its users to the Samba AD DC with ldapadd
-  # python3-ldap3: the Python LDAP back-end (mavis_tacplus_ldap.py) of test_ldapmavis_ad.py
+  # python3-ldap3: the Python LDAP back-end (mavis_tacplus_ldap.py) of test_ldapmavis.py and test_ldapmavis_ad.py
   # limit of tac_plus-ng/tests/run-tests: the Samba AD and Python LDAP tests make the run longer than the default 600 s
   TACTEST_TIMEOUT: 1800
   UBUNTU_PACKAGES: build-essential clang llvm perl libpcre2-dev libssl-dev libcrypt-dev python3 openssl libpam0g-dev libldap-dev libradcli-dev libc-ares-dev slapd libnet-ldap-perl libio-socket-ssl-perl iproute2 ldap-utils python3-ldap3
@@ -87,14 +87,14 @@ jobs:
     container: alpine:3.20
     timeout-minutes: 45
     steps:
-      - run: apk add --no-cache gcc musl-dev make perl openssl-dev pcre2-dev linux-headers python3 openssl linux-pam-dev openldap-dev radcli-dev c-ares-dev openldap openldap-back-mdb perl-ldap perl-io-socket-ssl
+      - run: apk add --no-cache gcc musl-dev make perl openssl-dev pcre2-dev linux-headers python3 openssl linux-pam-dev openldap-dev radcli-dev c-ares-dev openldap openldap-back-mdb perl-ldap perl-io-socket-ssl py3-ldap3
       - uses: actions/checkout@v5
       # test_vrf.py skips: the container cannot make namespaces; the Ubuntu jobs run it
       # no Docker in this container: test_ldapmavis_ad.py skips (no TACTEST_SAMBA_DC)
       - run: tac_plus-ng/tests/run-tests
       # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
       - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/radmavis-mt build/*/tests-prefix/sbin/radmavis build/*/tests-prefix/sbin/tac_plus
-      - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -e 1
+      - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -e 1 && /usr/bin/python3 -c 'import ldap3'
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /ARES
       # the TLS tests skip in a build without OpenSSL, the DTLS tests also if s_client has no DTLS
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /OpenSSL
@@ -119,6 +119,8 @@ jobs:
       # test_vrf.py: a VRF device in an unprivileged user namespace; test_pammavis.py: a user namespace
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 && sudo modprobe vrf
       - uses: actions/checkout@v5
+      # the second local IPv6 address of the tests (test_radius.PapOverIpv6)
+      - run: sudo sh tac_plus-ng/tests/loopback-aliases
       # the Samba AD DC of test_ldapmavis_ad.py builds and provisions in the background; "wait for the DC" reads the result
       # timeout: the one deadline for the image build and the LDAPS probe, so the wait step has no deadline of its own
       - run: mkdir -p build && (set +e; timeout -k 10 480 tac_plus-ng/tests/samba-dc/start > build/samba-dc.env; echo $? > build/samba-dc.rc.tmp; mv build/samba-dc.rc.tmp build/samba-dc.rc) > build/samba-dc.log 2>&1 < /dev/null &

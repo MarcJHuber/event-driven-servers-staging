@@ -10,7 +10,7 @@ that look at processes through /proc (dead workers, sockets a worker
 keeps open, MAVIS children left behind) are skipped, and so are the
 self-tests of those checks; run-tests uses gmake if there is one.
 On FreeBSD and OpenBSD, lo0 has only 127.0.0.1; as root,
-"sh tac_plus-ng/tests/loopback-aliases" adds the other loopback
+"sh tac_plus-ng/tests/loopback-aliases" adds the other local
 addresses that the tests bind. If one of them is missing, those tests
 are skipped.
 
@@ -19,6 +19,11 @@ Quick start on a fresh Ubuntu:
     sudo apt-get install build-essential perl libpcre2-dev libssl-dev \
         libcrypt-dev libldap-dev python3 openssl
     tac_plus-ng/tests/run-tests
+
+The RADIUS tests over IPv6 send from a second local IPv6 address,
+fd00:7ac::6, and skip without it. To run them, add it once (as root):
+
+    sudo sh tac_plus-ng/tests/loopback-aliases
 
 The openssl command makes the certificates of the TLS tests (in their
 scratch directories; none are kept in the tree) and is the TLS-PSK and the
@@ -30,7 +35,9 @@ Alpine: openldap-dev); without them its tests are skipped.
 The tests need the server (Debian, Ubuntu: slapd; Alpine: openldap and
 openldap-back-mdb) and, for the Perl back-end, Net::LDAP and
 IO::Socket::SSL (libnet-ldap-perl libio-socket-ssl-perl; Alpine:
-perl-ldap perl-io-socket-ssl); without them those tests are skipped.
+perl-ldap perl-io-socket-ssl) and, for the Python back-end, the ldap3
+module (python3-ldap3; Alpine: py3-ldap3); without them those tests are
+skipped.
 On Ubuntu, the AppArmor profile of slapd does not let it read the
 build tree. This unloads the profile for the whole host, not only for
 the tests, until you load it again or reboot:
