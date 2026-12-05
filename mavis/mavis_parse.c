@@ -3063,13 +3063,21 @@ static char *mavis_decrypt_type6_or_tacng(const char *in)
     return mavis_decrypt_type6(in);
 }
 
+// a decrypted value: libmavis does not link the TLS library, so no OPENSSL_cleanse()
+static void wipe_free(char *s)
+{
+    for (volatile char *v = s; *v; v++)
+	*v = 0;
+    free(s);
+}
+
 // a tacng value has no backslash, so only a type 6 value needs a read without escape processing
 int mavis_type6_decrypts(char *in)
 {
     char *d = mavis_decrypt_type6(in);
     if (!d)
 	return 0;
-    free(d);
+    wipe_free(d);
     return 1;
 }
 
@@ -3113,7 +3121,7 @@ void mavis_setenv_init(char ***env, struct mavis_setenv *in, int count)
 	    size_t len = name_len + strlen(d) + 2;
 	    (*env)[i] = Xcalloc(1, len);
 	    snprintf((*env)[i], len, "%.*s=%s", name_len, in[i].parsed, d);
-	    free(d);
+	    wipe_free(d);
 	    continue;
 	}
 	if (in[i].raw) {

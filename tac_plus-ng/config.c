@@ -292,10 +292,12 @@ static char *decrypt_value(struct decrypt_value *t)
     }
     len = strlen(dec);
     if (t->kind == TYPE6_PSK && len < 16) {
+	OPENSSL_cleanse(dec, len);
 	free(dec);
 	return "PSK is too short, a minimum of 128 bit is required";
     }
     memcpy(value, dec, len + 1);	// the clear text is shorter than its encrypted form
+    OPENSSL_cleanse(dec, len);
     free(dec);
 
     switch (t->kind) {
