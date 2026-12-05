@@ -240,12 +240,13 @@ struct decrypt_value {
     struct decrypt_value *next;
     char *filename;
     u_int line;
-    tac_host *host;		// the type6-key of this host, or of one of its parents, applies
+    tac_host *host;		// the key of this host, or of one of its parents, applies
     enum decrypt_target kind;
+    enum token scheme;		// S_6 or S_tacng, the keyword of the value
     void *target;
 };
 
-// values wait until the parse that read them ends, or for complete_realm(): their type6-key can come later
+// values wait until the parse that read them ends, or for complete_realm(): their key can come later
 static struct decrypt_value *decrypt_values = NULL;
 static struct decrypt_value **decrypt_values_tail = &decrypt_values;
 
@@ -263,28 +264,28 @@ static char *decrypt_value(struct decrypt_value *t)
 	value = ((struct tls_psk_key *) t->target)->key.txt;
     }
 
-    int is_tacng = !strncmp(value, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN);
-
+    // the keyword selects the decryption; a type 6 value has no "$"
+    int has_prefix = !strncmp(value, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN);
     char *master_key = NULL;
-    if (is_tacng) {
-        for (tac_host *h = t->host; h && !master_key; h = h->parent)
+    char *dec;
+    size_t len;
+    if (t->scheme == S_tacng) {
+	if (!has_prefix)
+	    return "tacng-crypt value does not start with \"" TACNG_CRYPT_PREFIX "\"";
+	for (tac_host * h = t->host; h && !master_key; h = h->parent)
 	    master_key = h->tacngkey;
 	if (!master_key)
 	    return "tacng-crypt value without a tacng-key";
-    } else {
-        for (tac_host *h = t->host; h && !master_key; h = h->parent)
-	    master_key = h->type6key;
-	if (!master_key)
-	    return "type 6 value without a type6-key";
-    }
-
-    char *dec;
-    size_t len;
-    if (is_tacng) {
 	dec = decrypt_tacng(value, master_key);
 	if (!dec)
 	    return "tacng-crypt value cannot be decrypted with the tacng-key";
     } else {
+	if (has_prefix)
+	    return "type 6 value has the form of a tacng-crypt value, use the keyword tacng";
+	for (tac_host * h = t->host; h && !master_key; h = h->parent)
+	    master_key = h->type6key;
+	if (!master_key)
+	    return "type 6 value without a type6-key";
 	dec = (char *) decrypt_type6(value, master_key);
 	if (!dec)
 	    return "type 6 value cannot be decrypted with the type6-key";
@@ -294,7 +295,7 @@ static char *decrypt_value(struct decrypt_value *t)
 	free(dec);
 	return "PSK is too short, a minimum of 128 bit is required";
     }
-    memcpy(value, dec, len + 1);	// the clear text is shorter than its type 6 form
+    memcpy(value, dec, len + 1);	// the clear text is shorter than its encrypted form
     free(dec);
 
     switch (t->kind) {
@@ -310,11 +311,11 @@ static char *decrypt_value(struct decrypt_value *t)
     return NULL;
 }
 
-// sym holds the type 6 or tacng value
-static void decrypt_add(struct sym *sym, tac_host *host, enum decrypt_target kind, void *target)
+// sym holds the type 6 or tacng value, scheme is its keyword
+static void decrypt_add(struct sym *sym, tac_host *host, enum decrypt_target kind, enum token scheme, void *target)
 {
     struct decrypt_value *n = calloc(1, sizeof(struct decrypt_value));
-    *n = (struct decrypt_value) {.filename = strdup(sym->filename),.line = sym->line,.host = host,.kind = kind,.target = target };
+    *n = (struct decrypt_value) {.filename = strdup(sym->filename),.line = sym->line,.host = host,.kind = kind,.scheme = scheme,.target = target };
     *decrypt_values_tail = n;
     decrypt_values_tail = &n->next;
 }
@@ -732,7 +733,7 @@ void init_mcx(tac_realm *r)
 {
     if (r->mcx) {
 #ifdef WITH_SSL
-	/* the setenv values of the modules use the final type6-key of this realm */
+	/* the setenv values of the modules use the final type6-key and tacng-key of this realm */
 	mavis_set_type6(decrypt_type6, setenv_not_decrypted_type6, r->default_host->type6key);
 	mavis_set_tacng(decrypt_tacng, setenv_not_decrypted_tacng, r->default_host->tacngkey);
 #endif
@@ -941,7 +942,7 @@ static void parse_key(struct sym *sym, tac_host *host)
     parse(sym, S_equal);
 
 #ifdef WITH_SSL
-    int encrypted = 0;
+    enum token scheme = S_unknown;
 #endif
 
     if (sym->code == S_clear) {
@@ -951,14 +952,10 @@ static void parse_key(struct sym *sym, tac_host *host)
 	c7decode(sym->buf);
     }
 #ifdef WITH_SSL
-    else if (sym->code == S_6) {
-	sym->noescape = 1;
+    else if (sym->code == S_6 || sym->code == S_tacng) {
+	scheme = sym->code;
+	sym->noescape = (scheme == S_6);
 	sym_get(sym);
-	encrypted = 1;
-    }
-    else if (sym->code == S_tacng) {
-	sym_get(sym);
-	encrypted = 1;
     }
 #endif
 
@@ -970,8 +967,8 @@ static void parse_key(struct sym *sym, tac_host *host)
     (*tk)->key = ((char *) (*tk)) + sizeof(struct tac_key);
     memcpy((*tk)->key, sym->buf, len);
 #ifdef WITH_SSL
-    if (encrypted)
-	decrypt_add(sym, host, TYPE6_KEY, *tk);
+    if (scheme != S_unknown)
+	decrypt_add(sym, host, TYPE6_KEY, scheme, *tk);
 #endif
     sym->noescape = 0;
 
@@ -1211,14 +1208,14 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
 	sym->noescape = 1;
 	sym_get(sym);
 	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
-	decrypt_add(sym, host, TYPE6_PSK, host->tls_psk_key);
+	decrypt_add(sym, host, TYPE6_PSK, S_6, host->tls_psk_key);
 	sym->noescape = 0;
 	sym_get(sym);
 	return;
     case S_tacng:
 	sym_get(sym);
 	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
-	decrypt_add(sym, host, TYPE6_PSK, host->tls_psk_key);
+	decrypt_add(sym, host, TYPE6_PSK, S_tacng, host->tls_psk_key);
 	sym_get(sym);
 	return;
     case S_base64:{
@@ -3060,7 +3057,7 @@ static int c7decode(char *in)
     return 0;
 }
 
-// the type6-key of decrypt_host, or of one of its parents, decrypts a type 6 password
+// the type6-key or tacng-key of decrypt_host, or of one of its parents, decrypts a type 6 or tacng password
 static struct pwdat *parse_pw(struct sym *sym, mem_t *mem, int cry, tac_host *decrypt_host __attribute__((unused)))
 {
     int c7 = 0;
@@ -3112,7 +3109,7 @@ static struct pwdat *parse_pw(struct sym *sym, mem_t *mem, int cry, tac_host *de
     default:
 	parse_error_expect(sym, S_clear, S_permit, S_deny, S_login, S_asa, S_5, S_7,
 #ifdef WITH_SSL
-			   S_pbkdf2, S_4, S_8, S_9, S_6,
+			   S_pbkdf2, S_4, S_8, S_9, S_6, S_tacng,
 #endif
 			   cry ? S_crypt : S_unknown, S_unknown);
     }
@@ -3130,7 +3127,7 @@ static struct pwdat *parse_pw(struct sym *sym, mem_t *mem, int cry, tac_host *de
     memcpy(pp->value, sym->buf, sb_len);
 #ifdef WITH_SSL
     if (sc == S_6 || sc == S_tacng)
-	decrypt_add(sym, decrypt_host, TYPE6_PASSWORD, pp);
+	decrypt_add(sym, decrypt_host, TYPE6_PASSWORD, sc, pp);
 #endif
     sym_get(sym);
     return pp;

@@ -79,6 +79,8 @@ ENABLEPW_TACNG = r"$tacng$2$ZlhmcuG7JjrFmmhKtykNtQ37K6NOnoxs25AKhJUQUfhpFD8zvaa0
 NASKEY_TACNG = r"$tacng$3$6koQjYVlP+LLQJJplQM4H5hwho3XjrIiLQCOh1gIU3sn+3fycBCo4wq1Pu9TZp/d8Mo="
 # "alicepw", encrypted with the tacng-key "other"
 ALICEPW_TACNG_OTHER = r"$tacng$1$pfweH4TWYbTFuWq1BD99bQ90D0hLu5Vny9nYHHzKmfj0i1EMXNK8TuWfY8m6UGvLeOnf"
+# "alicepw", encrypted with the type6-key "demo"
+ALICEPW_6 = r"g^^PIBaDAZOHeG^fIU^eY_RUPZ`^]X"
 
 
 def literal(value):
@@ -159,6 +161,8 @@ class TacngUndecryptable(DaemonTestCase):
     CONFIG = None
     NO_KEY = "tacng-crypt value without a tacng-key"
     WRONG_KEY = "tacng-crypt value cannot be decrypted with the tacng-key"
+    NO_PREFIX = "tacng-crypt value does not start with \"$tacng$\""
+    TACNG_AFTER_6 = "type 6 value has the form of a tacng-crypt value, use the keyword tacng"
 
     def assert_rejected(self, body, error):
         code, out = parse_only(self.scratch_file("tacng.cfg", config.render(body=body)))
@@ -188,6 +192,20 @@ class TacngUndecryptable(DaemonTestCase):
     def test_device_key_without_a_tacng_key(self):
         self.assert_rejected(TACNG_NAS + tacng_alice("clear alicepw", "clear enablepw") + PERMIT, self.NO_KEY)
 
+    def test_tacng_value_after_the_keyword_6(self):
+        login = "6 '%s'" % literal(ALICEPW_TACNG)
+        self.assert_rejected(tacng_alice(login, "clear enablepw") + PERMIT + "tacng-key = demo\ntype6-key = demo\n",
+                             self.TACNG_AFTER_6)
+
+    def test_type6_value_after_the_keyword_tacng(self):
+        login = "tacng '%s'" % ALICEPW_6
+        self.assert_rejected(tacng_alice(login, "clear enablepw") + PERMIT + "tacng-key = demo\ntype6-key = demo\n",
+                             self.NO_PREFIX)
+
+    def test_type6_device_key_after_the_keyword_tacng(self):
+        nas = TACNG_NAS.replace(literal(NASKEY_TACNG), ALICEPW_6)
+        self.assert_rejected(nas + tacng_alice("clear alicepw", "clear enablepw") + PERMIT
+                             + "tacng-key = demo\ntype6-key = demo\n", self.NO_PREFIX)
 
 
 # the startup messages for a setenv value that has the form of a tacng-crypt value but does not decrypt
