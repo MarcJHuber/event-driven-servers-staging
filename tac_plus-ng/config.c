@@ -250,6 +250,20 @@ struct decrypt_value {
 static struct decrypt_value *decrypt_values = NULL;
 static struct decrypt_value **decrypt_values_tail = &decrypt_values;
 
+#ifndef OPENSSL_NO_PSK
+#define PSK_MAX_TEXT_(n) #n
+#define PSK_MAX_TEXT(n) PSK_MAX_TEXT_(n)
+// NULL if a TLS PSK of len bytes can work; the TLS callbacks refuse a longer one
+static char *psk_length_error(size_t len)
+{
+    if (len < 16)
+	return "PSK is too short, a minimum of 128 bit is required";
+    if (len > PSK_MAX_PSK_LEN)
+	return "PSK is too long, a maximum of " PSK_MAX_TEXT(PSK_MAX_PSK_LEN) " bytes is supported";
+    return NULL;
+}
+#endif
+
 static char *decrypt_value(struct decrypt_value *t)
 {
     char *value;
@@ -291,11 +305,14 @@ static char *decrypt_value(struct decrypt_value *t)
 	    return "type 6 value cannot be decrypted with the type6-key";
     }
     len = strlen(dec);
-    if (t->kind == TYPE6_PSK && len < 16) {
+#ifndef OPENSSL_NO_PSK
+    char *psk_error = t->kind == TYPE6_PSK ? psk_length_error(len) : NULL;
+    if (psk_error) {
 	OPENSSL_cleanse(dec, len);
 	free(dec);
-	return "PSK is too short, a minimum of 128 bit is required";
+	return psk_error;
     }
+#endif
     memcpy(value, dec, len + 1);	// the clear text is shorter than its encrypted form
     OPENSSL_cleanse(dec, len);
     free(dec);
@@ -1190,6 +1207,13 @@ static tac_realm *parse_realm(struct sym *sym, char *name, tac_realm *parent, ta
 }
 
 #if defined(WITH_SSL) && !defined(OPENSSL_NO_PSK)
+static void psk_check_length(struct sym *sym, size_t len)
+{
+    char *error = psk_length_error(len);
+    if (error)
+	parse_error(sym, "%s", error);
+}
+
 static void parse_tls_psk_key(struct sym *sym, tac_host *host)
 {
     // a new struct: a type 6 value of an earlier definition can still wait for get_decrypt_values()
@@ -1198,8 +1222,7 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
     case S_clear:
 	sym_get(sym);
 	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
-	if (host->tls_psk_key->key.len < 16)
-	    parse_error(sym, "PSK is too short, a minimum of 128 bit is required");
+	psk_check_length(sym, host->tls_psk_key->key.len);
 	sym_get(sym);
 	return;
     case S_7:
@@ -1207,8 +1230,7 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
 	if (c7decode(sym->buf))
 	    parse_error(sym, "type 7 psk is malformed");
 	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
-	if (host->tls_psk_key->key.len < 16)
-	    parse_error(sym, "PSK is too short, a minimum of 128 bit is required");
+	psk_check_length(sym, host->tls_psk_key->key.len);
 	sym_get(sym);
 	return;
     case S_6:
@@ -1232,8 +1254,7 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
 	    char buf[buflen];
 	    if (base64dec(sym->buf, len, buf, &buflen))
 		parse_error(sym, "Base64 PSK is malformed");
-	    if (buflen < 16)
-		parse_error(sym, "PSK is too short, a minimum of 128 bit is required");
+	    psk_check_length(sym, buflen);
 	    host->tls_psk_key->key.txt = mem_alloc(host->mem, buflen);
 	    host->tls_psk_key->key.len = buflen;
 	    memcpy(host->tls_psk_key->key.txt, buf, buflen);
@@ -1259,8 +1280,7 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
 	parse_error(sym, "Illegal hex sequence (odd number of characters)");
     l >>= 1;
     host->tls_psk_key->key.txt = mem_alloc(host->mem, l);
-    if (l < 16)
-	parse_error(sym, "PSK is too short, a minimum of 128 bit is required");
+    psk_check_length(sym, l);
     host->tls_psk_key->key.len = l;
     for (size_t i = 0; i < l; i++) {
 	if (!isxdigit(*t) || !isxdigit(*(t + 1)))

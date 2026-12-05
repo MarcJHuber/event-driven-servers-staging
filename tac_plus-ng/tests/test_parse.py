@@ -368,6 +368,37 @@ class PskMinimumLength(unittest.TestCase):
                 self.assertIn("tacng-crypt value cannot be decrypted with the tacng-key", out)
 
 
+class PskMaximumLength(unittest.TestCase):
+    """tls psk key: at most PSK_MAX_PSK_LEN bytes of the TLS library (512 in OpenSSL 3), in every form of the key."""
+
+    TOO_LONG = "PSK is too long, a maximum of 512 bytes is supported"
+    parse = PskMinimumLength.parse
+
+    def setUp(self):
+        if "openssl3" not in features():
+            self.skipTest("the maximum is 512 bytes in OpenSSL 3 only")
+
+    def tacng(self, length):
+        path = os.path.join(os.path.dirname(binary()), "..", "bin", "tacng_crypt")
+        return "tacng '%s'" % subprocess.run([path, "-v", "1", "-e", "demo", "x" * length], check=True, capture_output=True,
+                                             text=True, env=sanitizer_env()).stdout.strip()
+
+    def test_accepted(self):
+        for key in ("hex " + "ab" * 512, "clear " + "x" * 512, "7 " + type7("x" * 512),
+                    'base64 "%s"' % base64.b64encode(b"x" * 512).decode(), self.tacng(512)):
+            with self.subTest(key=key[:20]):
+                code, out = self.parse(key)
+                self.assertEqual(code, 0, out)
+
+    def test_refused(self):
+        for key in ("hex " + "ab" * 513, "clear " + "x" * 513, "7 " + type7("x" * 513),
+                    'base64 "%s"' % base64.b64encode(b"x" * 513).decode(), self.tacng(513)):
+            with self.subTest(key=key[:20]):
+                code, out = self.parse(key)
+                self.assertGreater(code, 0, out)
+                self.assertIn(self.TOO_LONG, out)
+
+
 class NestedInclude(DaemonTestCase):
     """What follows an "include" on the first line of an included file is in the running configuration."""
 

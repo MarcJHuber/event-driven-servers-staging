@@ -649,7 +649,9 @@ class Psk(TlsTestCase):
     """
 
     LISTEN = {"psk": "tls = yes tls psk = yes"}
-    BODY = PSK + policy(("psknas", "pskclear", "localhost"))
+    # the longest PSK that the configuration takes (PSK_MAX_PSK_LEN of OpenSSL 3)
+    BODY = PSK + ("\tdevice psklong {\n\t\ttls psk id = psklong\n\t\ttls psk key = clear %s\n\t}\n" % ("x" * 512)
+                  if "openssl3" in features() else "") + policy(("psknas", "pskclear", "localhost"))
     CLIENTS = {}
 
     def connect_psk(self, identity="psknas", key=PSK_KEY, timeout=10.0, **kw):
@@ -675,6 +677,10 @@ class Psk(TlsTestCase):
 
     def test_type6_psk_encrypted_text_is_refused(self):
         self.assertRefused(lambda: self.connect_psk("psk6", b"_ifbOASUKMTdIGXHEXTBPDWF[`CeFOBY^GgMVcAbMQAAB".hex()))
+
+    @unittest.skipUnless("openssl3" in features(), "the maximum is 512 bytes in OpenSSL 3 only")
+    def test_longest_psk(self):
+        self.assertTrue(self.connect_psk("psklong", (b"x" * 512).hex()).pap("alice", "alicepw").ok)
 
     def test_tacng_psk_of_the_manual(self):
         self.assertTrue(self.connect_psk("psktacng", PSK_TACNG_CLEAR.encode().hex()).pap("alice", "alicepw").ok)

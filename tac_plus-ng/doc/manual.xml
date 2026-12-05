@@ -2195,7 +2195,7 @@ mavis user filter = __internal__username_acl__ </screen>
           <listitem>
             <para><literal>tls psk =</literal> ( <literal>yes</literal> | <literal>no</literal> )</para>
             <para>This enables PSK support at realm level, if supported by your OpenSSL version. Please note that PSK and cert-based authentication are mutually exclusive in OpenSSL, and a dedicated listener configuration with <literal>tls psk = yes</literal> in <emphasis role="bold">spawnd</emphasis> context might be required. Exception: For TLS1.3, <emphasis role="bold">tac_plus-ng</emphasis>will permit for PSK and certificate authentication on the same port by evaluating the initial ClientHello message.</para>
-            <para>PSK identity and key can be declared at device or realm level. A PSK must have at least 128 bit (16 bytes), in every form of the key:</para>
+            <para>PSK identity and key can be declared at device or realm level. A PSK must have at least 128 bit (16 bytes) and at most the limit of the TLS library (512 bytes with OpenSSL 3), in every form of the key:</para>
             <screen xml:space="preserve">tls psk id = myid
 #tls psk key = clear demoDemoDemoDemo # plain text
 #tls psk key = 6 '_ifbOASUKMTdIGXHEXTBPDWF[`CeFOBY^GgMVcAbMQAAB' # type 6, here with "type6-key = demo"
