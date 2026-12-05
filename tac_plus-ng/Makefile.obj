@@ -32,7 +32,7 @@ ifeq ($(WITH_SSL), 1)
 config.o tacng_crypt.o tacng_crypt_main.o: tacng_crypt.h
 
 $(TNGC)$(EXEC_EXT): $(TNGC).o tacng_crypt_main.o
-	$(CC) $(LDFLAGS) -o $@ $^ $(LIB_CRYPTO)
+	$(CC) $(LDFLAGS) -o $@ $^ $(LIB_SSL) $(LIB_CRYPTO)
 
 TNGC_PATH := $(INSTALLROOT)$(BINDIR_DEST)/$(TNGC)$(EXEC_EXT)
 endif
