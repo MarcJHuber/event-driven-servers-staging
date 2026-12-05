@@ -61,12 +61,13 @@ int main(int argc, char **argv)
     char *prog = argv[0];
 
     if (argc > 3 && !strcmp(argv[1], "-v")) {
-	version = argv[2][0];
+	version = argv[2][0] && !argv[2][1] ? argv[2][0] : 0;	// one digit
 	argc -= 2;
 	argv += 2;
     }
 
-    if (argc < 2 ||argc > 4 || (strcmp(argv[1], "-e") && strcmp(argv[1], "-d"))) {
+    if (version < TACNG_CRYPT_VERSION_FIRST || version > TACNG_CRYPT_VERSION_LAST || argc < 2 || argc > 4
+	|| (strcmp(argv[1], "-e") && strcmp(argv[1], "-d"))) {
 	fprintf(stderr, "Usage: %s [ -v <n> ] ( -e | -d ) [ <masterkey> [ <secret> ] ]\n"
 		"\nOptions:\n"
 		" -v <n>    sets the number of iterations PKCS5_PBKDF2_HMAC() will use when\n"

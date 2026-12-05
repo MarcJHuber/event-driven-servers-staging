@@ -55,6 +55,13 @@ class TacngCryptProgram(unittest.TestCase):
         path = os.path.join(prefix(), "bin", "tacng_crypt")
         self.assertEqual((code, out, err.replace(path, "tacng_crypt", 1)), (1, "", usage))
 
+    def test_version_out_of_range_is_refused(self):
+        for version in ("0", "5", "10", "1x", ""):
+            with self.subTest(version=version):
+                code, out, err = tacng_crypt("-v", version, "-e", "demo", "secret")
+                self.assertEqual((code, out), (1, ""))
+                self.assertTrue(err.startswith("Usage: "), err)
+
     def test_short_value_does_not_decrypt(self):
         for value in SHORT_VALUES:
             with self.subTest(value=value):
