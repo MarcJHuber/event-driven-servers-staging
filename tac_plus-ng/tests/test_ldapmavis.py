@@ -1319,7 +1319,8 @@ class LdapMt(LdapTests, DaemonTestCase):
                 slapd = self.slapd(ldif)
                 proxy = HoldingProxy(slapd.port, f"cn=late-slow,ou=groups,{BASE}", timeout)
                 self.addCleanup(proxy.close)
-                module = self.module(proxy.url, f'\t\tsetenv LDAP_TIMEOUT = "{timeout}"\n')
+                module = self.module(proxy.url, setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw",
+                                                        "LDAP_TIMEOUT": str(timeout)}))
                 d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
                 with d.connect(timeout=30.0) as c:
                     r = c.ascii_login("late", "latepw")
