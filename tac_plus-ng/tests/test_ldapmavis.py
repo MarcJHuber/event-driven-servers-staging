@@ -1439,7 +1439,7 @@ echo $? >status.$$ && mv status.$$ exited.$$
         """
         _, leaks = self.leak_checked_backend()
         # check=False: the worker retires on purpose
-        _, d = self.start(POSIX_LDIF, settings="retire limit = 1\n", check=False, LDAP_TACMEMBER_MAP_OU=1)
+        _, d = self.start(POSIX_LDIF, settings="retire limit = 1\n", check=False, LDAP_TACMEMBER_MAP_OU="1")
         with d.connect() as c:
             r = c.ascii_login("ivan", "ivanpw")
         self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
