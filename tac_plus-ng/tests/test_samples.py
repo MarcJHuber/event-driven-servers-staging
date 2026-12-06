@@ -443,6 +443,17 @@ class MultivendorSample(DaemonTestCase):
         self.assertEqual([e["result"] for e in stub.requests("AUTH", "eng")], ["ACK", "ACK"])
 
 
+MD5_SETTING = "$1$demosalt$"
+BCRYPT_SETTING = "$2b$04$demosaltdemosaltdemosu"
+
+
+def shadow_sample_hash(*settings):
+    try:
+        return crypto.crypt("demopass", *settings)
+    except RuntimeError as err:
+        raise unittest.SkipTest(str(err)) from err
+
+
 @unittest.skipUnless(HAVE_PERL, "needs perl and the installed Mavis.pm")
 class ShadowSample(DaemonTestCase):
     """extra/tac_plus-ng.cfg-shadow: login passwords from mavis_tacplus_shadow.pl and a shadow file.
@@ -458,10 +469,10 @@ class ShadowSample(DaemonTestCase):
         ("exec = /usr/local/lib/mavis/mavis_tacplus_shadow.pl",
          'exec = "%s"' % os.path.join(MAVIS_LIB, "mavis_tacplus_shadow.pl"))]
     TEMPLATE = sample.template("extra/tac_plus-ng.cfg-shadow", TEMPLATE_EDITS)
-    HASH = crypto.crypt("demopass", "$1$demosalt$", "$2b$04$demosaltdemosaltdemosu")
 
     @classmethod
     def setUpClass(cls):
+        cls.HASH = shadow_sample_hash(MD5_SETTING, BCRYPT_SETTING)
         super().setUpClass()
         cls.write_shadow(int(time.time() // 86400))
 
@@ -673,7 +684,11 @@ class ShadowSampleWithCryptPasswdXs(ShadowSampleWithPerlFakes):
     """
 
     MODULES = {"Crypt/Passwd/XS.pm": CRYPT_PASSWD_XS_NONE}
-    HASH = crypto.crypt("demopass", "$y$j9T$demosalt$", "$2b$04$demosaltdemosaltdemosu", "$1$demosalt$")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.HASH = shadow_sample_hash("$y$j9T$demosalt$", BCRYPT_SETTING, MD5_SETTING)
+        super().setUpClass()
 
     def test_login_with_a_hash_of_crypt3(self):
         self.assertEqual(self.connect().ascii_login("demo", "demopass").status_name, "PASS")
@@ -725,7 +740,11 @@ class ShadowSampleCryptFailure(ShadowSampleWithPerlFakes):
 
     MODULES = {"libxcrypt_crypt.pm": LIBXCRYPT_CRYPT, "no_crypt_passwd_xs.pm": NO_CRYPT_PASSWD_XS}
     PERL5OPT = "-Mlibxcrypt_crypt -Mno_crypt_passwd_xs"
-    HASH = ShadowSample.HASH
+
+    @classmethod
+    def setUpClass(cls):
+        cls.HASH = shadow_sample_hash(MD5_SETTING, BCRYPT_SETTING)
+        super().setUpClass()
 
     def test_password_change_is_refused(self):
         """The script stored the "*0" failure token as the new hash, and the user could not log in."""
