@@ -95,6 +95,9 @@ class Namespace(unittest.TestCase):
 class ExpiredPassword(DaemonTestCase):
     """PAM_AUTHTOK_EXPIRED: pammavis-mt sends PASSWORD_MUSTCHANGE, so the daemon starts the password change dialog."""
 
+    # Pytest selects these cases, then runs them together inside the namespace.
+    namespace_runner = Namespace
+
     CONFIG = f"""
 	mavis module = external-mt {{
 		exec = "{PAMMAVIS}" "pammavis-mt" "-s" "{SERVICE}"

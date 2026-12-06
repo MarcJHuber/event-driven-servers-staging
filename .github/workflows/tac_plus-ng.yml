@@ -78,7 +78,7 @@ env:
   # python3-ldap3: the Python LDAP back-end (mavis_tacplus_ldap.py) of test_ldapmavis.py and test_ldapmavis_ad.py
   # limit of tac_plus-ng/tests/run-tests: the Samba AD and Python LDAP tests make the run longer than the default 600 s
   TACTEST_TIMEOUT: 1800
-  UBUNTU_PACKAGES: build-essential clang llvm perl libpcre2-dev libssl-dev libcrypt-dev python3 openssl libpam0g-dev libldap-dev libradcli-dev libc-ares-dev slapd libnet-ldap-perl libio-socket-ssl-perl iproute2 ldap-utils python3-ldap3
+  UBUNTU_PACKAGES: build-essential clang llvm perl libpcre2-dev libssl-dev libcrypt-dev python3 openssl libpam0g-dev libldap-dev libradcli-dev libc-ares-dev slapd libnet-ldap-perl libio-socket-ssl-perl iproute2 ldap-utils python3-ldap3 python3-pytest-xdist python3-pytest-subtests
 
 jobs:
   alpine-gcc:
@@ -87,7 +87,7 @@ jobs:
     container: alpine:3.20
     timeout-minutes: 45
     steps:
-      - run: apk add --no-cache gcc musl-dev make perl openssl-dev pcre2-dev linux-headers python3 openssl linux-pam-dev openldap-dev radcli-dev c-ares-dev openldap openldap-back-mdb perl-ldap perl-io-socket-ssl py3-ldap3
+      - run: apk add --no-cache gcc musl-dev make perl openssl-dev pcre2-dev linux-headers python3 openssl linux-pam-dev openldap-dev radcli-dev c-ares-dev openldap openldap-back-mdb perl-ldap perl-io-socket-ssl py3-ldap3 py3-pytest-xdist py3-pytest-subtests
       - uses: actions/checkout@v5
       # test_vrf.py skips: the container cannot make namespaces; the Ubuntu jobs run it
       # no Docker in this container: test_ldapmavis_ad.py skips (no TACTEST_SAMBA_DC)

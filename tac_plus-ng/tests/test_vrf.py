@@ -131,6 +131,9 @@ REALMS = """
 
 
 class VrfTestCase(DaemonTestCase):
+    # Pytest selects these cases, then runs them together inside the namespace.
+    namespace_runner = Namespace
+
     def connect_vrf(self, port, key, device=None):
         """A connection to ADDRESS:port from the VRF device, or from the default VRF."""
         c = tacacs.Connection((ADDRESS, port), key, timeout=5.0, device=device)

@@ -28,7 +28,7 @@
 #
 # Build tac_plus-ng, tactester and tac_plus into a private prefix and run the tests against it.
 #
-# usage: tac_plus-ng/tests/run-tests [--build-only] [unittest arguments ...]
+# usage: tac_plus-ng/tests/run-tests [--build-only] [pytest arguments ...]
 #
 #   run-tests                     build, install, run everything
 #   run-tests -k issue132         run the tests whose name contains issue132
@@ -109,7 +109,14 @@ command -v timeout >/dev/null 2>&1 && TIMEOUT="timeout ${TACTEST_TIMEOUT:-600}"
 START=$(now)
 set +e
 cd "$TESTS"
-$TIMEOUT python3 -m unittest discover -s "$TESTS" -t "$TESTS" -v "$@"
+# Treat a leading -p with a Python file pattern as the unittest file selector.
+if [ "$1" = "-p" ]; then
+	case "$2" in
+		*.py) pattern=$2; shift 2; set -- -o "python_files=$pattern" "$@" ;;
+	esac
+fi
+# Keep each test class in one worker so it can share its fixtures.
+$TIMEOUT python3 -m pytest -n auto --maxprocesses 4 --dist loadscope -p no:cacheprovider -v -ra "$@"
 RC=$?
 set -e
 echo "run-tests: tests took $(( $(now) - START )) s, exit code $RC"
