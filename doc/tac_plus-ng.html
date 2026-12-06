@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">TACACS+ NG</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: 5aa70d2b7a0812a040a1a778aa6d77f96cc41259 $<br></span>
+<span class="releaseinfo">$Id: 88f7faf9964c134d5a5aec7bd8fb12b0c9ab8bcc $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -30,161 +30,161 @@
 <dd>
 <dl>
 <dt>3.1. <a class="lk" href="#AEN99">Command line syntax</a></dt>
-<dt>3.2. <a class="lk" href="#AEN120">Signals</a></dt>
-<dt>3.3. <a class="lk" href="#AEN135">Event mechanism selection</a></dt>
+<dt>3.2. <a class="lk" href="#AEN134">Signals</a></dt>
+<dt>3.3. <a class="lk" href="#AEN149">Event mechanism selection</a></dt>
 </dl>
 </dd>
-<dt>4. <a class="lk" href="#AEN161">Configuration</a></dt>
+<dt>4. <a class="lk" href="#AEN175">Configuration</a></dt>
 <dd>
 <dl>
-<dt>4.1. <a class="lk" href="#AEN164">Sample Configuration</a></dt>
-<dt>4.2. <a class="lk" href="#AEN218">Configuration directives</a></dt>
+<dt>4.1. <a class="lk" href="#AEN178">Sample Configuration</a></dt>
+<dt>4.2. <a class="lk" href="#AEN232">Configuration directives</a></dt>
 <dd>
 <dl>
-<dt>4.2.1. <a class="lk" href="#AEN258">Global options</a></dt>
+<dt>4.2.1. <a class="lk" href="#AEN272">Global options</a></dt>
 </dl>
 </dd>
-<dt>4.3. <a class="lk" href="#AEN375">Realms</a></dt>
+<dt>4.3. <a class="lk" href="#AEN389">Realms</a></dt>
 <dd>
 <dl>
-<dt>4.3.1. <a class="lk" href="#AEN396">Railroad Diagrams</a></dt>
+<dt>4.3.1. <a class="lk" href="#AEN410">Railroad Diagrams</a></dt>
 </dl>
 </dd>
-<dt>4.4. <a class="lk" href="#AEN405">Realm attributes</a></dt>
-<dt>4.5. <a class="lk" href="#AEN411">Logging</a></dt>
+<dt>4.4. <a class="lk" href="#AEN419">Realm attributes</a></dt>
+<dt>4.5. <a class="lk" href="#AEN425">Logging</a></dt>
 <dd>
 <dl>
-<dt>4.5.1. <a class="lk" href="#AEN992">Accounting</a></dt>
-<dt>4.5.2. <a class="lk" href="#AEN1020">Spoofing Syslog Packets</a></dt>
+<dt>4.5.1. <a class="lk" href="#AEN1006">Accounting</a></dt>
+<dt>4.5.2. <a class="lk" href="#AEN1034">Spoofing Syslog Packets</a></dt>
 </dl>
 </dd>
-<dt>4.6. <a class="lk" href="#AEN1037">User Messages</a></dt>
-<dt>4.7. <a class="lk" href="#AEN1164">Limits and timeouts</a></dt>
+<dt>4.6. <a class="lk" href="#AEN1051">User Messages</a></dt>
+<dt>4.7. <a class="lk" href="#AEN1178">Limits and timeouts</a></dt>
 <dd>
 <dl>
-<dt>4.7.1. <a class="lk" href="#AEN1201">Authentication</a></dt>
-<dt>4.7.2. <a class="lk" href="#AEN1297">User back-end options</a></dt>
-<dt>4.7.3. <a class="lk" href="#AEN1432">TLS and DTLS</a></dt>
+<dt>4.7.1. <a class="lk" href="#AEN1215">Authentication</a></dt>
+<dt>4.7.2. <a class="lk" href="#AEN1311">User back-end options</a></dt>
+<dt>4.7.3. <a class="lk" href="#AEN1446">TLS and DTLS</a></dt>
 </dl>
 </dd>
-<dt>4.8. <a class="lk" href="#AEN1567">Miscellaneous</a></dt>
-<dt>4.9. <a class="lk" href="#AEN1609">Realm Inheritance</a></dt>
-<dt>4.10. <a class="lk" href="#AEN1657">Railroad Diagrams</a></dt>
-<dt>4.11. <a class="lk" href="#AEN1673">Networks</a></dt>
+<dt>4.8. <a class="lk" href="#AEN1630">Miscellaneous</a></dt>
+<dt>4.9. <a class="lk" href="#AEN1672">Realm Inheritance</a></dt>
+<dt>4.10. <a class="lk" href="#AEN1720">Railroad Diagrams</a></dt>
+<dt>4.11. <a class="lk" href="#AEN1736">Networks</a></dt>
 <dd>
 <dl>
-<dt>4.11.1. <a class="lk" href="#AEN1677">Railroad Diagrams</a></dt>
+<dt>4.11.1. <a class="lk" href="#AEN1740">Railroad Diagrams</a></dt>
 </dl>
 </dd>
-<dt>4.12. <a class="lk" href="#AEN1693">Devices (Hosts)</a></dt>
+<dt>4.12. <a class="lk" href="#AEN1756">Devices (Hosts)</a></dt>
 <dd>
 <dl>
-<dt>4.12.1. <a class="lk" href="#AEN1861">Timeouts</a></dt>
-<dt>4.12.2. <a class="lk" href="#AEN1871">Authentication</a></dt>
-<dt>4.12.3. <a class="lk" href="#AEN1982">Authorization</a></dt>
-<dt>4.12.4. <a class="lk" href="#AEN1996">Banners and Messages</a></dt>
-<dt>4.12.5. <a class="lk" href="#AEN2096">Workarounds for Client Bugs</a></dt>
-<dt>4.12.6. <a class="lk" href="#AEN2163">Inheritance and Devices</a></dt>
-<dt>4.12.7. <a class="lk" href="#AEN2167">Railroad Diagrams</a></dt>
-<dt>4.12.8. <a class="lk" href="#AEN2190">Example</a></dt>
+<dt>4.12.1. <a class="lk" href="#AEN1924">Timeouts</a></dt>
+<dt>4.12.2. <a class="lk" href="#AEN1934">Authentication</a></dt>
+<dt>4.12.3. <a class="lk" href="#AEN2050">Authorization</a></dt>
+<dt>4.12.4. <a class="lk" href="#AEN2064">Banners and Messages</a></dt>
+<dt>4.12.5. <a class="lk" href="#AEN2164">Workarounds for Client Bugs</a></dt>
+<dt>4.12.6. <a class="lk" href="#AEN2231">Inheritance and Devices</a></dt>
+<dt>4.12.7. <a class="lk" href="#AEN2235">Railroad Diagrams</a></dt>
+<dt>4.12.8. <a class="lk" href="#AEN2258">Example</a></dt>
 </dl>
 </dd>
-<dt>4.13. <a class="lk" href="#AEN2193">Time Ranges</a></dt>
+<dt>4.13. <a class="lk" href="#AEN2261">Time Ranges</a></dt>
 <dd>
 <dl>
-<dt>4.13.1. <a class="lk" href="#AEN2214">Railroad Diagrams</a></dt>
+<dt>4.13.1. <a class="lk" href="#AEN2282">Railroad Diagrams</a></dt>
 </dl>
 </dd>
-<dt>4.14. <a class="lk" href="#AEN2223">Access Control Lists</a></dt>
+<dt>4.14. <a class="lk" href="#AEN2291">Access Control Lists</a></dt>
 <dd>
 <dl>
-<dt>4.14.1. <a class="lk" href="#AEN2269">Syntax</a></dt>
+<dt>4.14.1. <a class="lk" href="#AEN2337">Syntax</a></dt>
 </dl>
 </dd>
-<dt>4.15. <a class="lk" href="#AEN2774">Rewriting User Names</a></dt>
-<dt>4.16. <a class="lk" href="#AEN2784">Users</a></dt>
+<dt>4.15. <a class="lk" href="#AEN2842">Rewriting User Names</a></dt>
+<dt>4.16. <a class="lk" href="#AEN2852">Users</a></dt>
 <dd>
 <dl>
-<dt>4.16.1. <a class="lk" href="#AEN2986">Railroad Diagrams</a></dt>
+<dt>4.16.1. <a class="lk" href="#AEN3054">Railroad Diagrams</a></dt>
 </dl>
 </dd>
-<dt>4.17. <a class="lk" href="#AEN3002">Groups</a></dt>
+<dt>4.17. <a class="lk" href="#AEN3070">Groups</a></dt>
 <dd>
 <dl>
-<dt>4.17.1. <a class="lk" href="#AEN3027">Railroad Diagrams</a></dt>
+<dt>4.17.1. <a class="lk" href="#AEN3095">Railroad Diagrams</a></dt>
 </dl>
 </dd>
-<dt>4.18. <a class="lk" href="#AEN3043">Profiles</a></dt>
-<dt>4.19. <a class="lk" href="#AEN3120">Railroad Diagrams</a></dt>
-<dt>4.20. <a class="lk" href="#AEN3241">Configuring Non-local Users via MAVIS</a></dt>
-<dt>4.21. <a class="lk" href="#AEN3254">Configuring Local Users for MAVIS authentication</a></dt>
-<dt>4.22. <a class="lk" href="#AEN3259">Configuring User Authentication</a></dt>
-<dt>4.23. <a class="lk" href="#AEN3275">Configuring Expiry Dates</a></dt>
-<dt>4.24. <a class="lk" href="#AEN3292">Configuring Authentication on the NAS</a></dt>
-<dt>4.25. <a class="lk" href="#AEN3308">Configuring Authorization</a></dt>
-<dt>4.26. <a class="lk" href="#AEN3313">Authorizing Commands</a></dt>
-<dt>4.27. <a class="lk" href="#AEN3317">The Authorization Process</a></dt>
-<dt>4.28. <a class="lk" href="#AEN3336">Authorization Relies on Authentication</a></dt>
-<dt>4.29. <a class="lk" href="#AEN3348">Configuring Service Authorization</a></dt>
+<dt>4.18. <a class="lk" href="#AEN3111">Profiles</a></dt>
+<dt>4.19. <a class="lk" href="#AEN3188">Railroad Diagrams</a></dt>
+<dt>4.20. <a class="lk" href="#AEN3309">Configuring Non-local Users via MAVIS</a></dt>
+<dt>4.21. <a class="lk" href="#AEN3322">Configuring Local Users for MAVIS authentication</a></dt>
+<dt>4.22. <a class="lk" href="#AEN3327">Configuring User Authentication</a></dt>
+<dt>4.23. <a class="lk" href="#AEN3343">Configuring Expiry Dates</a></dt>
+<dt>4.24. <a class="lk" href="#AEN3360">Configuring Authentication on the NAS</a></dt>
+<dt>4.25. <a class="lk" href="#AEN3376">Configuring Authorization</a></dt>
+<dt>4.26. <a class="lk" href="#AEN3381">Authorizing Commands</a></dt>
+<dt>4.27. <a class="lk" href="#AEN3385">The Authorization Process</a></dt>
+<dt>4.28. <a class="lk" href="#AEN3404">Authorization Relies on Authentication</a></dt>
+<dt>4.29. <a class="lk" href="#AEN3416">Configuring Service Authorization</a></dt>
 <dd>
 <dl>
-<dt>4.29.1. <a class="lk" href="#AEN3351">The Authorization Algorithm</a></dt>
+<dt>4.29.1. <a class="lk" href="#AEN3419">The Authorization Algorithm</a></dt>
 </dl>
 </dd>
 </dl>
 </dd>
-<dt>5. <a class="lk" href="#AEN3386">MAVIS Backends</a></dt>
+<dt>5. <a class="lk" href="#AEN3454">MAVIS Backends</a></dt>
 <dd>
 <dl>
-<dt>5.1. <a class="lk" href="#AEN3394">LDAP Backends</a></dt>
+<dt>5.1. <a class="lk" href="#AEN3462">LDAP Backends</a></dt>
 <dd>
 <dl>
-<dt>5.1.1. <a class="lk" href="#AEN3570">Multi-threaded LDAP Backend</a></dt>
-<dt>5.1.2. <a class="lk" href="#AEN3605">Python LDAP Backend</a></dt>
+<dt>5.1.1. <a class="lk" href="#AEN3638">Multi-threaded LDAP Backend</a></dt>
+<dt>5.1.2. <a class="lk" href="#AEN3673">Python LDAP Backend</a></dt>
 </dl>
 </dd>
-<dt>5.2. <a class="lk" href="#AEN3678">PAM back-end</a></dt>
-<dt>5.3. <a class="lk" href="#AEN3683">System Password Backends</a></dt>
-<dt>5.4. <a class="lk" href="#AEN3690">Shadow Backend</a></dt>
-<dt>5.5. <a class="lk" href="#AEN3713">RADIUS Backends</a></dt>
+<dt>5.2. <a class="lk" href="#AEN3746">PAM back-end</a></dt>
+<dt>5.3. <a class="lk" href="#AEN3751">System Password Backends</a></dt>
+<dt>5.4. <a class="lk" href="#AEN3758">Shadow Backend</a></dt>
+<dt>5.5. <a class="lk" href="#AEN3781">RADIUS Backends</a></dt>
 <dd>
 <dl>
-<dt>5.5.1. <a class="lk" href="#AEN3744">Sample Configuration</a></dt>
+<dt>5.5.1. <a class="lk" href="#AEN3812">Sample Configuration</a></dt>
 </dl>
 </dd>
-<dt>5.6. <a class="lk" href="#AEN3747">Experimental Backends</a></dt>
-<dt>5.7. <a class="lk" href="#AEN3751">Error Handling</a></dt>
+<dt>5.6. <a class="lk" href="#AEN3815">Experimental Backends</a></dt>
+<dt>5.7. <a class="lk" href="#AEN3819">Error Handling</a></dt>
 </dl>
 </dd>
-<dt>6. <a class="lk" href="#AEN3761">RADIUS</a></dt>
+<dt>6. <a class="lk" href="#AEN3829">RADIUS</a></dt>
 <dd>
 <dl>
-<dt>6.1. <a class="lk" href="#AEN3773">Accepting RADIUS Queries</a></dt>
-<dt>6.2. <a class="lk" href="#AEN3791">RADIUS DACLs</a></dt>
-<dt>6.3. <a class="lk" href="#AEN3806">RADIUS Dictionary</a></dt>
-<dt>6.4. <a class="lk" href="#AEN3821">RADIUS Rule Set</a></dt>
-<dt>6.5. <a class="lk" href="#AEN3830">RADIUS Logging</a></dt>
-<dt>6.6. <a class="lk" href="#AEN3838">RADIUS Example Configurations</a></dt>
+<dt>6.1. <a class="lk" href="#AEN3841">Accepting RADIUS Queries</a></dt>
+<dt>6.2. <a class="lk" href="#AEN3859">RADIUS DACLs</a></dt>
+<dt>6.3. <a class="lk" href="#AEN3874">RADIUS Dictionary</a></dt>
+<dt>6.4. <a class="lk" href="#AEN3889">RADIUS Rule Set</a></dt>
+<dt>6.5. <a class="lk" href="#AEN3898">RADIUS Logging</a></dt>
+<dt>6.6. <a class="lk" href="#AEN3906">RADIUS Example Configurations</a></dt>
 </dl>
 </dd>
-<dt>7. <a class="lk" href="#AEN3842">Debugging</a></dt>
+<dt>7. <a class="lk" href="#AEN3910">Debugging</a></dt>
 <dd>
 <dl>
-<dt>7.1. <a class="lk" href="#AEN3845">Debugging Configuration Files</a></dt>
-<dt>7.2. <a class="lk" href="#AEN3853">Trace Options</a></dt>
+<dt>7.1. <a class="lk" href="#AEN3913">Debugging Configuration Files</a></dt>
+<dt>7.2. <a class="lk" href="#AEN3921">Trace Options</a></dt>
 </dl>
 </dd>
-<dt>8. <a class="lk" href="#AEN4011">Frequently Asked Questions</a></dt>
-<dt>9. <a class="lk" href="#AEN4088">Multi-tenant setups</a></dt>
+<dt>8. <a class="lk" href="#AEN4085">Frequently Asked Questions</a></dt>
+<dt>9. <a class="lk" href="#AEN4162">Multi-tenant setups</a></dt>
 <dd>
 <dl>
-<dt>9.1. <a class="lk" href="#AEN4119">AD, Realms and Tenants</a></dt>
+<dt>9.1. <a class="lk" href="#AEN4193">AD, Realms and Tenants</a></dt>
 </dl>
 </dd>
-<dt>10. <a class="lk" href="#AEN4124">AAA rule tracing</a></dt>
-<dt>11. <a class="lk" href="#AEN4140">Bugs</a></dt>
-<dt>12. <a class="lk" href="#AEN4150">References</a></dt>
-<dt>13. <a class="lk" href="#AEN4160">Copyrights and Acknowledgements</a></dt>
+<dt>10. <a class="lk" href="#AEN4198">AAA rule tracing</a></dt>
+<dt>11. <a class="lk" href="#AEN4214">Bugs</a></dt>
+<dt>12. <a class="lk" href="#AEN4224">References</a></dt>
+<dt>13. <a class="lk" href="#AEN4234">Copyrights and Acknowledgements</a></dt>
 </dl>
 </div>
 <div class="section">
@@ -287,12 +287,14 @@
 <pre class="screen">tac_plus-ng [ <span class="emphasis"><i class="emphasis">-P</i></span> ] [ <span class="emphasis"><i class="emphasis">-d level</i></span> ] [ <span class="emphasis"><i class="emphasis">-i child_id</i></span> ] <span class="emphasis"><i class="emphasis">configuration-file</i></span> [ <span class="emphasis"><i class="emphasis">id</i></span> ]</pre>
 <p>If the program was compiled with CURL support, <span class="emphasis"><i class="emphasis">configuration-file</i></span> may be an URL.</p>
 <p>Keep the <tt class="literal">-P</tt> option in mind - it is imperative that the configuration file supplied is syntactically correct, as the daemon won't start if there are any parsing errors.</p>
+<p><tt class="literal">-P</tt> also loads the TLS files of each realm (<tt class="literal">tls cert-file</tt>, <tt class="literal">tls key-file</tt>, <tt class="literal">tls cert-chain</tt>, <tt class="literal">tls ca-file</tt>). A realm without a certificate of its own and without a certificate of a parent realm does not use its <tt class="literal">tls ca-file</tt>, so <tt class="literal">-P</tt> does not load it. A file that does not load is a configuration error: <tt class="literal">-P</tt> prints the realm, the directive, the file and the OpenSSL reason on standard error and exits with code 78 (<tt class="literal">EX_CONFIG</tt>).</p>
+<p>The running daemon does not stop for such an error. Each worker process reads the configuration when it starts. If a TLS file of a realm does not load, the worker logs the error with the realm, the directive and the file, and turns off certificate TLS and DTLS for that realm. It refuses a certificate TLS or DTLS connection that it assigns to that realm, and logs the refusal. It does not use the certificate of a parent realm instead. A child realm without a certificate of its own uses the certificate of its parent, so it has no certificate TLS either. If the worker assigns a connection to that realm before the TLS handshake, it refuses the connection before the handshake, so the SNI (<tt class="literal">tls sni</tt>) cannot move it to a child realm with a certificate of its own. TLS-PSK (<tt class="literal">tls psk = yes</tt>) has contexts of its own: it keeps working if its own setup succeeds. An error in the TLS-PSK setup turns off TLS-PSK for the realm only. Plain TACACS+ and RADIUS keep working. Use <tt class="literal">-P</tt> before a start or a reload to find such an error.</p>
 <p>The <tt class="literal">-d</tt> switch enables debugging. You most likely don't want to use this. Read the source if you need to.</p>
 <p>The <tt class="literal">-i</tt> option is only honoured if the build-in <span class="bold"><b class="emphasis">spawnd</b></span> functionality is used. In that case, it selects the configuration ID for <span class="bold"><b class="emphasis">tac_plus</b></span>, while the optional last argument <span class="emphasis"><i class="emphasis">id</i></span> sets the ID of the <span class="bold"><b class="emphasis">spawnd</b></span> configuration section.</p>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN120" id="AEN120">3.2. Signals</a></h3>
+<h3 class="section"><a name="AEN134" id="AEN134">3.2. Signals</a></h3>
 <p>Both the master (that's the process running the <span class="bold"><b class="emphasis">spawnd</b></span> code) and the child processes (running the <span class="bold"><b class="emphasis">tac_plus-ng</b></span> code) intercept the <tt class="literal">SIGHUP</tt> signal:</p>
 <ul>
 <li>
@@ -306,7 +308,7 @@
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN135" id="AEN135">3.3. Event mechanism selection</a></h3>
+<h3 class="section"><a name="AEN149" id="AEN149">3.3. Event mechanism selection</a></h3>
 <p>Several level-triggered event mechanisms are supported. By default, the one best suited for your operating system will be used. However, you may set the environment variable <tt class="literal">IO_POLL_MECHANISM</tt> to select a specific one.</p>
 <p>The following event mechanisms are supported (in order of preference):</p>
 <ul>
@@ -334,11 +336,11 @@
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN161" id="AEN161">4. Configuration</a></h2>
+<h2 class="section"><a name="AEN175" id="AEN175">4. Configuration</a></h2>
 <p>The daemon is configured using a text file. Let's have a look at a sample configuration first, before digging into the various configuration directives.</p>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN164" id="AEN164">4.1. Sample Configuration</a></h3>
+<h3 class="section"><a name="AEN178" id="AEN178">4.1. Sample Configuration</a></h3>
 <p>A single configuration file is sufficient for configuring quite everything: the <span class="bold"><b class="emphasis">spawnd</b></span> connection broker, <span class="bold"><b class="emphasis">tac_plus-ng</b></span> and the <span class="emphasis"><i class="emphasis">MAVIS</i></span> authentication and authorization back-end.</p>
 <p>The daemon supports <span class="emphasis"><i class="emphasis">shebang</i></span> syntax. If the configuration file is executable and starts with</p>
 <pre class="screen">#!/usr/local/sbin/tac_plus-ng</pre>
@@ -544,7 +546,7 @@
 }</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN218" id="AEN218">4.2. Configuration directives</a></h3>
+<h3 class="section"><a name="AEN232" id="AEN232">4.2. Configuration directives</a></h3>
 <p>Configuration options include</p>
 <ol type="1">
 <li>
@@ -600,11 +602,11 @@ The reasoning behind that non-random order is that parts of the configuration ma
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN258" id="AEN258">4.2.1. Global options</a></h4>
+<h4 class="section"><a name="AEN272" id="AEN272">4.2.1. Global options</a></h4>
 <p>The global configuration section may contain the following configuration directives, plus the <span class="emphasis"><i class="emphasis">realm</i></span> options detailed in the next section. <span class="emphasis"><i class="emphasis">realm</i></span> confiurations at global level are implicitely assigned to the <span class="emphasis"><i class="emphasis">default</i></span> realm and will be inherited by sub-realms.</p>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN264" id="AEN264">4.2.1.1. Limits and timeouts</a></h5>
+<h5 class="section"><a name="AEN278" id="AEN278">4.2.1.1. Limits and timeouts</a></h5>
 <p>A number of global limits and timeouts may be specified exclusively at global level:</p>
 <ul>
 <li>
@@ -640,7 +642,7 @@ The reasoning behind that non-random order is that parts of the configuration ma
 </div>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN300" id="AEN300">4.2.1.2. DNS</a></h5>
+<h5 class="section"><a name="AEN314" id="AEN314">4.2.1.2. DNS</a></h5>
 <p><span class="bold"><b class="emphasis">tac_plus-ng</b></span> can make use of both static and dynamic (via <a class="lk" href="https://c-ares.org/" target="_top">c-ares</a>) DNS entries. Configuration options at global (and realm) level are:</p>
 <ul>
 <li>
@@ -681,7 +683,7 @@ device router.example.com {
 </div>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN356" id="AEN356">4.2.1.3. Process-specific options</a></h5>
+<h5 class="section"><a name="AEN370" id="AEN370">4.2.1.3. Process-specific options</a></h5>
 <p>There are a couple of process-specific options available:</p>
 <ul>
 <li>
@@ -692,7 +694,7 @@ device router.example.com {
 </div>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN366" id="AEN366">4.2.1.4. Railroad Diagrams</a></h5>
+<h5 class="section"><a name="AEN380" id="AEN380">4.2.1.4. Railroad Diagrams</a></h5>
 <div class="mediaobject">
 <p><img alt="" src="railroad/tac_plus-ng/GlobalDecl.svg"></p>
 <div class="caption">
@@ -704,7 +706,7 @@ device router.example.com {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN375" id="AEN375">4.3. Realms</a></h3>
+<h3 class="section"><a name="AEN389" id="AEN389">4.3. Realms</a></h3>
 <p>Bascially, realms are containers to logically separate configuration sets. At top-level, there's the default realm (called <tt class="literal">default</tt> internally). Realms pass on most configurations (e.g. logging, users (if there are no users defined in that realm scope), groups, profiles) to their sub-realms.</p>
 <p>Realm selection is intially based on <span class="bold"><b class="emphasis">spawnd</b></span> configuration:</p>
 <pre class="screen">spawnd = {
@@ -721,7 +723,7 @@ device router.example.com {
 <p>at top configuration level. Realms cover devices, users, groups, profiles, rulesets, times, <span class="emphasis"><i class="emphasis">MAVIS</i></span> configurations other configuration options.</p>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN396" id="AEN396">4.3.1. Railroad Diagrams</a></h4>
+<h4 class="section"><a name="AEN410" id="AEN410">4.3.1. Railroad Diagrams</a></h4>
 <div class="mediaobject">
 <p><img alt="" src="railroad/tac_plus-ng/RealmDecl.svg"></p>
 <div class="caption">
@@ -732,12 +734,12 @@ device router.example.com {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN405" id="AEN405">4.4. Realm attributes</a></h3>
+<h3 class="section"><a name="AEN419" id="AEN419">4.4. Realm attributes</a></h3>
 <p>The following options may be specified at <span class="emphasis"><i class="emphasis">realm</i></span> level. This includes the <tt class="literal">default</tt> <span class="emphasis"><i class="emphasis">realm</i></span>:</p>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN411" id="AEN411">4.5. Logging</a></h3>
+<h3 class="section"><a name="AEN425" id="AEN425">4.5. Logging</a></h3>
 <p>Logging options defined in the top-level <tt class="literal">default</tt> realm will be shared with sub-realms unless the sub-realm has its own logging configuration. The software provides logs for</p>
 <ul>
 <li>
@@ -820,7 +822,7 @@ device router.example.com {
 <p>Logging non-session related output to <tt class="literal">syslogd</tt><span class="emphasis"><i class="emphasis">(8)</i></span> can be disabled using</p>
 <pre class="screen">syslog default = deny</pre>
 <p>Also, a log filter can be set using <tt class="literal">syslog filter =</tt> <span class="emphasis"><i class="emphasis">number</i></span>, where <span class="emphasis"><i class="emphasis">number</i></span> is a binary <tt class="literal">OR</tt> of message class values:</p>
-<div class="informaltable"><a name="AEN455" id="AEN455"></a>
+<div class="informaltable"><a name="AEN469" id="AEN469"></a>
 <table border="1" frame="border" class="CALSTABLE">
 <col width="5%" title="col1">
 <col width="5%" title="col2">
@@ -882,7 +884,7 @@ device router.example.com {
 <li>
 <p>( <tt class="literal">authentication</tt> | <tt class="literal">authorization</tt> | <tt class="literal">accounting</tt> <tt class="literal">radius.authorization</tt> | <tt class="literal">radius.accounting</tt> ) <tt class="literal">format =</tt> <span class="emphasis"><i class="emphasis">string</i></span></p>
 <p>This defines the logging format. <tt class="literal">strftime(3)</tt> conversions are recognized. The following variables are resolved:</p>
-<div class="informaltable"><a name="AEN520" id="AEN520"></a>
+<div class="informaltable"><a name="AEN534" id="AEN534"></a>
 <table border="1" class="CALSTABLE">
 <col width="35%" title="col1">
 <col width="65%" title="col2">
@@ -1174,7 +1176,7 @@ postfix = ""
 postfix = "\n"
 separator = "\t"
 </pre>
-<div class="informaltable"><a name="AEN873" id="AEN873"></a>
+<div class="informaltable"><a name="AEN887" id="AEN887"></a>
 <table border="1" class="CALSTABLE">
 <col width="50%" title="col1">
 <col width="50%" title="col2">
@@ -1296,7 +1298,7 @@ separator = "\t"
 </ul>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN992" id="AEN992">4.5.1. Accounting</a></h4>
+<h4 class="section"><a name="AEN1006" id="AEN1006">4.5.1. Accounting</a></h4>
 <p>All accounting records are written, as text, to the file (or command) specified with the <tt class="literal">accounting log</tt> directive.</p>
 <p>Accounting records are text lines containing tab-separated fields. The default for text files is:</p>
 <ul>
@@ -1336,7 +1338,7 @@ separator = "\t"
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN1020" id="AEN1020">4.5.2. Spoofing Syslog Packets</a></h4>
+<h4 class="section"><a name="AEN1034" id="AEN1034">4.5.2. Spoofing Syslog Packets</a></h4>
 <p>The script <tt class="literal">tacspooflog-ng.pl</tt> (which comes bundled with this distribution, have a look at the <tt class="literal">tac_plus-ng/extra/</tt> directory) may be used to make <tt class="literal">syslogd</tt> believe that logs come straight from your router, not from <tt class="literal">tac_plus-ng</tt>.</p>
 <p>E.g., if your <tt class="literal">syslogd</tt> is listening on <tt class="literal">127.0.0.1</tt>, you may try:</p>
 <pre class="screen">  access log = "|exec sudo /path/to/tacspooflog-ng.pl 127.0.0.1"</pre>
@@ -1347,11 +1349,11 @@ separator = "\t"
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN1037" id="AEN1037">4.6. User Messages</a></h3>
+<h3 class="section"><a name="AEN1051" id="AEN1051">4.6. User Messages</a></h3>
 <p>User messages, e.g. the <tt class="literal">Username</tt> prompt, can be customized, both at device and realm level:</p>
 <pre class="screen">message USERNAME = "Utilisateur: "</pre>
 <p>Supported messages and their defaults:</p>
-<div class="informaltable"><a name="AEN1043" id="AEN1043"></a>
+<div class="informaltable"><a name="AEN1057" id="AEN1057"></a>
 <table border="1" class="CALSTABLE">
 <col width="35%" title="col1">
 <col width="65%" title="col2">
@@ -1457,7 +1459,7 @@ separator = "\t"
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN1164" id="AEN1164">4.7. Limits and timeouts</a></h3>
+<h3 class="section"><a name="AEN1178" id="AEN1178">4.7. Limits and timeouts</a></h3>
 <p>A number of global limits and timeouts may be specified at realm and global level:</p>
 <ul>
 <li>
@@ -1488,7 +1490,7 @@ separator = "\t"
 </ul>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN1201" id="AEN1201">4.7.1. Authentication</a></h4>
+<h4 class="section"><a name="AEN1215" id="AEN1215">4.7.1. Authentication</a></h4>
 <ul>
 <li>
 <p><tt class="literal">password acl =</tt> <span class="emphasis"><i class="emphasis">acl</i></span></p>
@@ -1602,7 +1604,7 @@ enable user acl = custom_enable_acl</pre></li>
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN1297" id="AEN1297">4.7.2. User back-end options</a></h4>
+<h4 class="section"><a name="AEN1311" id="AEN1311">4.7.2. User back-end options</a></h4>
 <p>These options are relevant for configuring the MAVIS user back-end:</p>
 <ul>
 <li>
@@ -1682,21 +1684,30 @@ mavis user filter = __internal__username_acl__ </pre></li>
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN1432" id="AEN1432">4.7.3. TLS and DTLS</a></h4>
+<h4 class="section"><a name="AEN1446" id="AEN1446">4.7.3. TLS and DTLS</a></h4>
 <p>TACACS+ over TLS1.3 is supported, as is RADIUS over both TLS and DTLS. Availability of toese features may depend on your OpenSSL version.</p>
 <p>The following configuration options are availablet:</p>
 <ul>
 <li>
 <p><tt class="literal">tls cert-file =</tt> <span class="emphasis"><i class="emphasis">cert-file</i></span></p>
 <p>Specifies the public part of a TLS server certificate in PEM format.</p>
+<p>If you're using a PKCS#11 provider this is where you place the cert url (needs to start with <tt class="literal">pkcs11:</tt></p>
+</li>
+<li>
+<p><tt class="literal">tls cert-chain =</tt> <span class="emphasis"><i class="emphasis">cert-chain</i></span></p>
+<p>Specifies the public part of a TLS server certificate chain in PEM format.</p>
+<p>If you're using a PKCS#11 provider this is where you place the cert chain url (needs to start with <tt class="literal">pkcs11:</tt></p>
+<p>Set it in the same realm as <tt class="literal">tls cert-file</tt>. A realm without a certificate uses the TLS context of its parent. A <tt class="literal">tls cert-chain</tt> in a realm without a certificate is a configuration error: <tt class="literal">-P</tt> reports it, and the running daemon has no certificate TLS for that realm.</p>
 </li>
 <li>
 <p><tt class="literal">tls key-file =</tt> <span class="emphasis"><i class="emphasis">key-file</i></span></p>
 <p>Specifies the private part (the key) of a TLS server certificate in PEM format.</p>
+<p>If you're using a PKCS#11 provider this is where you place the key url (needs to start with <tt class="literal">pkcs11:</tt></p>
 </li>
 <li>
 <p><tt class="literal">tls passphrase =</tt> <span class="emphasis"><i class="emphasis">passphrase</i></span></p>
 <p>Specifies the optional passphrase to decrypt <span class="emphasis"><i class="emphasis">key-file</i></span>.</p>
+<p>If you're using a PKCS#11 provider this is where you place the PIN.</p>
 </li>
 <li>
 <p><tt class="literal">tls accept expired =</tt> ( <tt class="literal">yes</tt> | <tt class="literal">no</tt> )</p>
@@ -1707,8 +1718,10 @@ mavis user filter = __internal__username_acl__ </pre></li>
 <p>Sets TLS verification depth.</p>
 </li>
 <li>
-<p><tt class="literal">tls cafile =</tt> <span class="emphasis"><i class="emphasis">cafile</i></span></p>
-<p>Specifies a file with the CAs to use.</p>
+<p><tt class="literal">tls ca-file =</tt> <span class="emphasis"><i class="emphasis">cafile</i></span></p>
+<p>Specifies a file with the CAs to use for client verification.</p>
+<p>If you're using a PKCS#11 provider this is where you place the CA url (needs to start with <tt class="literal">pkcs11:</tt></p>
+<p>A realm without a certificate of its own uses the TLS context of its parent. If such a realm has a <tt class="literal">tls ca-file</tt> of its own, it gets TLS contexts of its own: they have the certificate, the key and the chain of the parent, and the CAs of this file. The other TLS settings of these contexts come from the realm, as for a realm with a certificate of its own. For example, <tt class="literal">tls ciphers</tt> has the default value if the realm does not set it.</p>
 </li>
 <li>
 <p><tt class="literal">tls alpn =</tt> <span class="emphasis"><i class="emphasis">ALPN-Protocol-ID</i></span></p>
@@ -1731,8 +1744,11 @@ mavis user filter = __internal__username_acl__ </pre></li>
 <p>You can choose whether to skip certificate validation (<tt class="literal">none</tt>), to check the fingerprint only (<tt class="literal">hash</tt>), to validate the full chain (<tt class="literal">cert</tt>) or to allow both of the latter (<tt class="literal">any</tt>, that's the default).</p>
 </li>
 <li>
-<p><tt class="literal">tls.peer.cert.san.validation =</tt> (<tt class="literal">yes</tt>|<tt class="literal">no</tt></p>
-<p>This option enables SAN IP validation. Defaults to <tt class="literal">no</tt>, but enabling it will skip device object selection based on the SAN IP if the latter doesn't equal the peer IP. Not sure whether there's a use case for this at all.</p>
+<p><tt class="literal">tls.peer.cert.cn.validation =</tt> (<tt class="literal">yes</tt>|<tt class="literal">no</tt>)</p>
+<p><tt class="literal">tls.peer.cert.san.validation =</tt> (<tt class="literal">yes</tt>|<tt class="literal">no</tt>)</p>
+<p>These options control the device selection by an IP address in the client certificate. Both default to <tt class="literal">no</tt>. The daemon reads them from the device that the peer address selects, so set them at realm level or for that device or one of its parents.</p>
+<p><tt class="literal">tls.peer.cert.san.validation</tt> applies to the IP address SANs. With <tt class="literal">yes</tt>, an IP address SAN selects a device only if it is equal to the peer address. With <tt class="literal">no</tt>, the daemon ignores the IP address SANs. The DNS and directory name SANs do not depend on this option.</p>
+<p><tt class="literal">tls.peer.cert.cn.validation</tt> applies to a CN that is an IP address. The daemon examines the CN only if the SANs and the subject selected no device. With <tt class="literal">yes</tt>, the CN address selects a device only if it is equal to the peer address. With <tt class="literal">no</tt>, the daemon does not select a device by the CN address. If the CN address selects no device, the daemon uses the CN as a device name.</p>
 </li>
 <li>
 <p><tt class="literal">tls cipher-suites =</tt> <span class="emphasis"><i class="emphasis">string</i></span></p>
@@ -1748,13 +1764,13 @@ mavis user filter = __internal__username_acl__ </pre></li>
 <li>
 <p><tt class="literal">tls psk =</tt> ( <tt class="literal">yes</tt> | <tt class="literal">no</tt> )</p>
 <p>This enables PSK support at realm level, if supported by your OpenSSL version. Please note that PSK and cert-based authentication are mutually exclusive in OpenSSL, and a dedicated listener configuration with <tt class="literal">tls psk = yes</tt> in <span class="bold"><b class="emphasis">spawnd</b></span> context might be required. Exception: For TLS1.3, <span class="bold"><b class="emphasis">tac_plus-ng</b></span>will permit for PSK and certificate authentication on the same port by evaluating the initial ClientHello message.</p>
-<p>PSK identity and key can be declared at device or realm level:</p>
+<p>PSK identity and key can be declared at device or realm level. A PSK must have at least 128 bit (16 bytes), in every form of the key:</p>
 <pre class="screen">tls psk id = myid
-#tls psk key = clear demoDemo # plain text
-#tls psk key = 6 'FFM^eVF\gQS^ZeW`TYeaHeD^eKPMgXAAB' # type 6, requires master key
-#tls psk key = 7 2703130E0E725C555C # type 7
-#tls psk key = base64 'ZGVtb0RlbW9EZW1vCg==' # base64
-tls psk key = 0123456789abcdef # hex</pre></li>
+#tls psk key = clear demoDemoDemoDemo # plain text
+#tls psk key = 6 '_ifbOASUKMTdIGXHEXTBPDWF[`CeFOBY^GgMVcAbMQAAB' # type 6, here with "type6-key = demo"
+#tls psk key = 7 0202015604220A2C436A0C140A33170603 # type 7
+#tls psk key = base64 'ZGVtb0RlbW9EZW1vRGVtbw==' # base64
+tls psk key = 0123456789abcdef0123456789abcdef # hex</pre></li>
 <li>
 <p><tt class="literal">tls psk key-exchange =</tt> ( <tt class="literal">dhe</tt> | <tt class="literal">auto</tt> | <tt class="literal">no-dhe</tt> )</p>
 <p>The TLS 1.3 PSK key exchange modes (RFC 8446, section 4.2.9) the realm accepts. <tt class="literal">dhe</tt>, the default, accepts only <tt class="literal">psk_dhe_ke</tt>: each session also runs an (EC)DHE exchange, so a PSK that leaks later doesn't decrypt recorded sessions. <tt class="literal">auto</tt> also accepts <tt class="literal">psk_ke</tt>, the PSK alone, for clients that offer nothing else. <tt class="literal">no-dhe</tt> accepts both and prefers <tt class="literal">psk_ke</tt> (OpenSSL 3.3 or later).</p>
@@ -1764,6 +1780,10 @@ tls psk key = 0123456789abcdef # hex</pre></li>
 <li>
 <p><tt class="literal">tls sni =</tt> <span class="emphasis"><i class="emphasis">SNI</i></span></p>
 <p>This adds <span class="emphasis"><i class="emphasis">SNI</i></span> to the server name list of the current realm. A TLS connection requesting <span class="emphasis"><i class="emphasis">SNI</i></span> will automatically be mapped to that realm.</p>
+</li>
+<li>
+<p><tt class="literal">tls min version =</tt> <span class="emphasis"><i class="emphasis">version</i></span></p>
+<p>This sets the minimum TLS version, either <tt class="literal">TLSv1.3</tt> or <tt class="literal">TLSv1.2</tt>, for every TLS connection of the realm. Without it, the minimum depends on the <tt class="literal">aaa.protocol</tt> of the <tt class="literal">spawnd</tt> listener: <tt class="literal">TLSv1.2</tt> for <tt class="literal">radius.tls</tt> (RFC 6614), <tt class="literal">TLSv1.3</tt> for <tt class="literal">tacacs.tls</tt> (RFC 9887) and for a listener without <tt class="literal">aaa.protocol</tt>. A device with <tt class="literal">bug compatibility</tt> 128 gets <tt class="literal">TLSv1.2</tt> as well. DTLS is not affected.</p>
 </li>
 </ul>
 <p>Example:</p>
@@ -1786,8 +1806,8 @@ tls psk key = 0123456789abcdef # hex</pre></li>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN1567" id="AEN1567">4.8. Miscellaneous</a></h3>
-<p>In realm context:</p>
+<h3 class="section"><a name="AEN1630" id="AEN1630">4.8. Miscellaneous</a></h3>
+<p>In realm or host context:</p>
 <ul>
 <li>
 <p><tt class="literal">haproxy auto-detect =</tt> ( <tt class="literal">yes</tt> | <tt class="literal">no</tt> )</p>
@@ -1831,9 +1851,9 @@ backend backendtacplus
 }</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN1609" id="AEN1609">4.9. Realm Inheritance</a></h3>
+<h3 class="section"><a name="AEN1672" id="AEN1672">4.9. Realm Inheritance</a></h3>
 <p>Realms inherit quite some configuration from their parent realm:</p>
-<div class="informaltable"><a name="AEN1612" id="AEN1612"></a>
+<div class="informaltable"><a name="AEN1675" id="AEN1675"></a>
 <table border="1" frame="border" class="CALSTABLE">
 <col width="20%" title="col1">
 <col width="80%" title="col2">
@@ -1898,7 +1918,7 @@ backend backendtacplus
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN1657" id="AEN1657">4.10. Railroad Diagrams</a></h3>
+<h3 class="section"><a name="AEN1720" id="AEN1720">4.10. Railroad Diagrams</a></h3>
 <div class="mediaobject">
 <p><img alt="" src="railroad/tac_plus-ng/RealmAttr.svg"></p>
 <div class="caption">
@@ -1914,7 +1934,7 @@ backend backendtacplus
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN1673" id="AEN1673">4.11. Networks</a></h3>
+<h3 class="section"><a name="AEN1736" id="AEN1736">4.11. Networks</a></h3>
 <p>Networks consist of IP addresses or other networks. They may overlap. Networks can be used in ACLs. The parent of a network may be set either implicitly (by defining it it parent context) or explicitly.</p>
 <pre class="screen">  net home {
         address = 172.16.0.0/23
@@ -1926,7 +1946,7 @@ backend backendtacplus
   }</pre>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN1677" id="AEN1677">4.11.1. Railroad Diagrams</a></h4>
+<h4 class="section"><a name="AEN1740" id="AEN1740">4.11.1. Railroad Diagrams</a></h4>
 <div class="mediaobject">
 <p><img alt="" src="railroad/tac_plus-ng/NetDecl.svg"></p>
 <div class="caption">
@@ -1943,7 +1963,7 @@ backend backendtacplus
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN1693" id="AEN1693">4.12. Devices (Hosts)</a></h3>
+<h3 class="section"><a name="AEN1756" id="AEN1756">4.12. Devices (Hosts)</a></h3>
 <p>The daemon will talk to known NAS addresses only. Connections from unknown addresses will be rejected.</p>
 <p>If you want <span class="bold"><b class="emphasis">tac_plus-ng</b></span> to encrypt its packets (and you almost certainly <span class="emphasis"><i class="emphasis">do</i></span> want this, as there can be usernames and passwords contained in there), then you'll have to specify an (non-empty) encryption key. The identical key must also be configured on any NAS which communicates with tac_plus.</p>
 <p>To specify a global key, use a statement similar to</p>
@@ -2090,7 +2110,7 @@ tacacs-server host 192.168.0.1 single-connection key your key here</pre>
 </ul>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN1861" id="AEN1861">4.12.1. Timeouts</a></h4>
+<h4 class="section"><a name="AEN1924" id="AEN1924">4.12.1. Timeouts</a></h4>
 <p>The connection timeout may be specified:</p>
 <ul>
 <li>
@@ -2101,7 +2121,7 @@ tacacs-server host 192.168.0.1 single-connection key your key here</pre>
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN1871" id="AEN1871">4.12.2. Authentication</a></h4>
+<h4 class="section"><a name="AEN1934" id="AEN1934">4.12.2. Authentication</a></h4>
 <p>The following authentication related directives are available at device object level:</p>
 <ul>
 <li>
@@ -2137,14 +2157,46 @@ tacacs-server host 192.168.0.1 single-connection key your key here</pre>
 <tr>
 <td>&nbsp;</td>
 <td align="left" valign="top">
-<p>If compiled with OpenSSL support Cisco Type-6 AES128 password encryption is available. Encrypted password strings can be copied from a IOS system or generated manually (for example with <a class="lk" href="https://github.com/MarcJHuber/cisco6" target="_top">type6</a>). Type-6 passwords used in host context require a <span class="emphasis"><i class="emphasis">type6-key</i></span> definition for the master key in host or realm context, while <span class="emphasis"><i class="emphasis">type-6</i></span> passwords in user or profile context use the master key from the realm context.</p>
+<p>If compiled with OpenSSL support both TACNG-CRYPT and Cisco Type-6 AES128 password encryption are available.</p>
+<p>TACNG-CRYPT follows a custom encryption algorithm and utilizes AES256-GCM. Encrypted secrets can be generated using the <tt class="literal">tacng_crypt</tt> program that builds with the distribution:</p>
+<pre class="screen"># tacng_crypt
+Usage: tacng_crypt [ -v &lt;n&gt; ] ( -e | -d ) [ &lt;masterkey&gt; [ &lt;secret&gt; ] ]
+
+Options:
+ -v &lt;n&gt;    sets the number of iterations PKCS5_PBKDF2_HMAC() will use when
+           encrypting. &lt;n&gt; can a number from 1 to for and defaults to 4.
+           n=1: 75000, n=2: 150000, n=3: 300000, n=4: 600000 iterations.
+           The output will reflect this number after the "$tacng$" prefix.
+
+ -e        encrypts
+
+ -d        decrypts
+
+ &lt;masterkey&gt; and &lt;secret&gt; can be set interactively or via the command line.
+# tacng_crypt -e demoMaster demoSecret
+$tacng$4$RfyIReI+p23NEHEgxijZwLz02qiflpgxxrKVClMxb2GTHTTu/H5xFwI059nM3v7GcACnGA/T
+# tacng_crypt -d demoMaster '$tacng$4$RfyIReI+p23NEHEgxijZwLz02qiflpgxxrKVClMxb2GTHTTu/H5xFwI059nM3v7GcACnGA/T'
+demoSecret
+</pre>
+<p>Encrypted Type-6 password strings can be copied from a IOS system or generated manually (for example with <a class="lk" href="https://github.com/MarcJHuber/cisco6" target="_top">type6</a>).</p>
+<p>Both TACNG-CRYPT and Type-6 passwords used in host context require a master key being set (<span class="emphasis"><i class="emphasis">tacng-key</i></span>, or respectively <span class="emphasis"><i class="emphasis">type6-key</i></span>). TACNG-CRYPT and Type-6 passwords in user or profile context use the master key from the realm context.</p>
 <pre class="screen">
-master key = demo
-# master key = "${SOME_ENVIRONMENT_VARIABLE}"
+type6-key = demo
+# type6-key = "${SOME_ENVIRONMENT_VARIABLE}"
 
 user ... {
     password login = 6 'SeIF^JbTBWUcRIhgP[FW\`L\AAB' # no need to escape characters, just copy here as-is
 }
+
+# or
+
+tacng-key = "${SOME_ENVIRONMENT_VARIABLE}"
+
+user ... {
+    password login = tacng '$tacng$4$RfyI...'
+}
+
+
 </pre></td>
 </tr>
 </table>
@@ -2180,7 +2232,7 @@ user ... {
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN1982" id="AEN1982">4.12.3. Authorization</a></h4>
+<h4 class="section"><a name="AEN2050" id="AEN2050">4.12.3. Authorization</a></h4>
 <p>The following authorization related directives are available at device object level:</p>
 <ul>
 <li>
@@ -2193,7 +2245,7 @@ user ... {
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN1996" id="AEN1996">4.12.4. Banners and Messages</a></h4>
+<h4 class="section"><a name="AEN2064" id="AEN2064">4.12.4. Banners and Messages</a></h4>
 <p>The daemon allows for various banners to be displayed to the user:</p>
 <ul>
 <li>
@@ -2216,7 +2268,7 @@ user ... {
 </li>
 </ul>
 <p>The time when those texts get displayed largely depends on the actual login method:</p>
-<div class="informaltable"><a name="AEN2029" id="AEN2029"></a>
+<div class="informaltable"><a name="AEN2097" id="AEN2097"></a>
 <table border="1" frame="border" class="CALSTABLE">
 <col>
 <col>
@@ -2287,11 +2339,11 @@ user ... {
   }</pre></div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN2096" id="AEN2096">4.12.5. Workarounds for Client Bugs</a></h4>
+<h4 class="section"><a name="AEN2164" id="AEN2164">4.12.5. Workarounds for Client Bugs</a></h4>
 <p>The directive</p>
 <p><tt class="literal">bug compatibility =</tt> <span class="emphasis"><i class="emphasis">value</i></span></p>
 <p>may improve compatibility with clients that violate the TACACS+ protocol. Currently, the following bit values (yes, you can use bitwise OR here) are recognized:</p>
-<div class="informaltable"><a name="AEN2103" id="AEN2103"></a>
+<div class="informaltable"><a name="AEN2171" id="AEN2171"></a>
 <table border="1" frame="border" class="CALSTABLE">
 <col width="5%" title="col1">
 <col width="5%" title="col2">
@@ -2363,12 +2415,12 @@ user ... {
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN2163" id="AEN2163">4.12.6. Inheritance and Devices</a></h4>
+<h4 class="section"><a name="AEN2231" id="AEN2231">4.12.6. Inheritance and Devices</a></h4>
 <p>For address based device lookups, the daemon looks for the most specific device definition. Values that aren't defined (if any) will be lookup up in the device's parent, which may be either set implicitely by defining a device in the context of it's parent device, or expliitely, using the <tt class="literal">parent</tt> statement.</p>
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN2167" id="AEN2167">4.12.7. Railroad Diagrams</a></h4>
+<h4 class="section"><a name="AEN2235" id="AEN2235">4.12.7. Railroad Diagrams</a></h4>
 <div class="mediaobject">
 <p><img alt="" src="railroad/tac_plus-ng/DeviceDecl.svg"></p>
 <div class="caption">
@@ -2390,7 +2442,7 @@ user ... {
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN2190" id="AEN2190">4.12.8. Example</a></h4>
+<h4 class="section"><a name="AEN2258" id="AEN2258">4.12.8. Example</a></h4>
 <pre class="screen">device customer1 {
     address = 10.0.0.0/8
     key = "your key here"
@@ -2410,7 +2462,7 @@ device test123 {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN2193" id="AEN2193">4.13. Time Ranges</a></h3>
+<h3 class="section"><a name="AEN2261" id="AEN2261">4.13. Time Ranges</a></h3>
 <p><tt class="literal">time</tt> objects may be used for time based profile assignments. Both <tt class="literal">cron</tt> and <tt class="literal">Taylor-UUCP</tt> syntax are supported; see you local <tt class="literal">crontab</tt><span class="emphasis"><i class="emphasis">(5)</i></span> and/or UUCP man pages for details. A <tt class="literal">cron</tt> range whose end is below its start wraps around: <tt class="literal">22-5</tt> in the hour field is 22:00 to 05:59, <tt class="literal">5-1</tt> and <tt class="literal">Fri-Mon</tt> in the day of week field are Friday to Monday. Syntax:</p>
 <p><tt class="literal">time =</tt><span class="emphasis"><i class="emphasis">time_name</i></span> <tt class="literal">{ "</tt><span class="emphasis"><i class="emphasis">entry</i></span><tt class="literal">"</tt> [ ... ] <tt class="literal">}</tt></p>
 <p>Example:</p>
@@ -2430,7 +2482,7 @@ time example {
 }</pre>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN2214" id="AEN2214">4.13.1. Railroad Diagrams</a></h4>
+<h4 class="section"><a name="AEN2282" id="AEN2282">4.13.1. Railroad Diagrams</a></h4>
 <div class="mediaobject">
 <p><img alt="" src="railroad/tac_plus-ng/TimeDecl.svg"></p>
 <div class="caption">
@@ -2441,7 +2493,7 @@ time example {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN2223" id="AEN2223">4.14. Access Control Lists</a></h3>
+<h3 class="section"><a name="AEN2291" id="AEN2291">4.14. Access Control Lists</a></h3>
 <p>Access Control Lists (or, more exactly, Access Control Scripts) are the main component of ruleset evaluation.</p>
 <p>Scripts may currently be used for ACLs, in host and profile declaration scope and in rule sets. If a script in a hierarchy doesn't return a final verdict (these are <tt class="literal">permit</tt> and <tt class="literal">deny</tt>), other scripts in the hierarchy may be evaluated. Default evaluation order is</p>
 <pre class="screen">script-order host = bottom-up
@@ -2504,7 +2556,7 @@ profile A {
 </ul>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN2269" id="AEN2269">4.14.1. Syntax</a></h4>
+<h4 class="section"><a name="AEN2337" id="AEN2337">4.14.1. Syntax</a></h4>
 <p>A script consists of a series of actions:</p>
 <div class="mediaobject">
 <p><img alt="" src="railroad/tac_plus-ng/TacAction.svg"></p>
@@ -2609,7 +2661,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</pre></td>
 </li>
 </ul>
 <p>Conditions:</p>
-<div class="informaltable"><a name="AEN2354" id="AEN2354"></a>
+<div class="informaltable"><a name="AEN2422" id="AEN2422"></a>
 <table border="1" class="CALSTABLE">
 <col width="28%" title="col1">
 <col width="10%" title="col2">
@@ -2953,7 +3005,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</pre></td>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN2774" id="AEN2774">4.15. Rewriting User Names</a></h3>
+<h3 class="section"><a name="AEN2842" id="AEN2842">4.15. Rewriting User Names</a></h3>
 <p>A script may refer to a rewrite profile defined at realm level to rewrite user names. For example, the following will map both <tt class="literal">admin</tt> and <tt class="literal">root</tt> to <tt class="literal">jane.doe</tt>, and convert all other usernames to lower-case:</p>
 <pre class="screen">rewrite rewriteRule {
     rewrite /^admin$/ jane.doe
@@ -2979,7 +3031,7 @@ device ... {
     }</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN2784" id="AEN2784">4.16. Users</a></h3>
+<h3 class="section"><a name="AEN2852" id="AEN2852">4.16. Users</a></h3>
 <p>The basic form of a user declarations is</p>
 <pre class="screen">user <span class="emphasis"><i class="emphasis">username</i></span> { <span class="emphasis"><i class="emphasis">... </i></span> }</pre>
 <p>The following declarations are valid in <span class="emphasis"><i class="emphasis">user</i></span> context:</p>
@@ -3096,7 +3148,7 @@ user marc {
 </ul>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN2986" id="AEN2986">4.16.1. Railroad Diagrams</a></h4>
+<h4 class="section"><a name="AEN3054" id="AEN3054">4.16.1. Railroad Diagrams</a></h4>
 <div class="mediaobject">
 <p><img alt="" src="railroad/tac_plus-ng/UserDecl.svg"></p>
 <div class="caption">
@@ -3113,7 +3165,7 @@ user marc {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3002" id="AEN3002">4.17. Groups</a></h3>
+<h3 class="section"><a name="AEN3070" id="AEN3070">4.17. Groups</a></h3>
 <p>A user can be a member of multiple groups. A user that is a member of a group that comes with a parent group is a member of the latter, too. Group are defined using</p>
 <pre class="screen">group <span class="emphasis"><i class="emphasis">groupname</i></span> { <span class="emphasis"><i class="emphasis"> ... </i></span> }</pre>
 <p>The following key-value pairs are valid for groups:</p>
@@ -3133,7 +3185,7 @@ user marc {
 </ul>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN3027" id="AEN3027">4.17.1. Railroad Diagrams</a></h4>
+<h4 class="section"><a name="AEN3095" id="AEN3095">4.17.1. Railroad Diagrams</a></h4>
 <div class="mediaobject">
 <p><img alt="" src="railroad/tac_plus-ng/GroupDecl.svg"></p>
 <div class="caption">
@@ -3150,7 +3202,7 @@ user marc {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3043" id="AEN3043">4.18. Profiles</a></h3>
+<h3 class="section"><a name="AEN3111" id="AEN3111">4.18. Profiles</a></h3>
 <p>Profiles are collections of services that can be assigned to users via the policy rule-set. Syntax is</p>
 <p><tt class="literal">profile</tt> <span class="emphasis"><i class="emphasis">profileName</i></span> <tt class="literal">{</tt> <span class="emphasis"><i class="emphasis">profileAttr</i></span> <tt class="literal">}</tt></p>
 <p>Also, an unnnamed profile may be configured in user context. This overrides rule evaluation and will be assigned unconditionally, e.g.:</p>
@@ -3258,7 +3310,7 @@ user marc {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3120" id="AEN3120">4.19. Railroad Diagrams</a></h3>
+<h3 class="section"><a name="AEN3188" id="AEN3188">4.19. Railroad Diagrams</a></h3>
 <div class="mediaobject">
 <p><img alt="" src="railroad/tac_plus-ng/UserMessage.svg"></p>
 <div class="caption">
@@ -3364,7 +3416,7 @@ user marc {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3241" id="AEN3241">4.20. Configuring Non-local Users via MAVIS</a></h3>
+<h3 class="section"><a name="AEN3309" id="AEN3309">4.20. Configuring Non-local Users via MAVIS</a></h3>
 <p><span class="bold"><b class="emphasis">MAVIS</b></span> configuration is optional. You don't need it if you're content with user configuration in the main configuration file.</p>
 <p><span class="bold"><b class="emphasis">MAVIS</b></span> back-ends may dynamically create user entries, based, e.g., on LDAP information.</p>
 <p>For PAP and LOGIN,</p>
@@ -3378,7 +3430,7 @@ login backend = mavis</pre>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3254" id="AEN3254">4.21. Configuring Local Users for MAVIS authentication</a></h3>
+<h3 class="section"><a name="AEN3322" id="AEN3322">4.21. Configuring Local Users for MAVIS authentication</a></h3>
 <p>Under certain circumstances you may wish to keep the user definitions in the plain text configuration file, but authenticate against some external system nevertheless, e.g. LDAP or RADIUS. To do so, just specify one of</p>
 <pre class="screen">    login = mavis
     pap = mavis
@@ -3387,7 +3439,7 @@ login backend = mavis</pre>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3259" id="AEN3259">4.22. Configuring User Authentication</a></h3>
+<h3 class="section"><a name="AEN3327" id="AEN3327">4.22. Configuring User Authentication</a></h3>
 <p>User Authentication can be specified separately for PAP, CHAP, and normal logins. CHAP and global user authentication must be given in clear text.</p>
 <p>The following assigns the user mary five different passwords for inbound and outbound CHAP, inbound PAP, outbound PAP, and normal login respectively:</p>
 <pre class="screen">user mary {
@@ -3406,7 +3458,7 @@ login backend = mavis</pre>
 <pre class="screen">user mary { login = mavis }</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3275" id="AEN3275">4.23. Configuring Expiry Dates</a></h3>
+<h3 class="section"><a name="AEN3343" id="AEN3343">4.23. Configuring Expiry Dates</a></h3>
 <p>An entry of the form:</p>
 <pre class="screen">user lol {
     valid until = <span class="emphasis"><i class="emphasis">YYYY</i></span>-<span class="emphasis"><i class="emphasis">MM</i></span>-<span class="emphasis"><i class="emphasis">DD</i></span>
@@ -3420,7 +3472,7 @@ login backend = mavis</pre>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3292" id="AEN3292">4.24. Configuring Authentication on the NAS</a></h3>
+<h3 class="section"><a name="AEN3360" id="AEN3360">4.24. Configuring Authentication on the NAS</a></h3>
 <p>On the NAS, to configure login authentication, try</p>
 <pre class="screen">aaa new-model
 aaa authentication login default group tacacs+ local</pre>
@@ -3447,20 +3499,20 @@ aaa authentication login default group tacacs+ local</pre>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3308" id="AEN3308">4.25. Configuring Authorization</a></h3>
+<h3 class="section"><a name="AEN3376" id="AEN3376">4.25. Configuring Authorization</a></h3>
 <p>Authorization must be configured on both the NAS and the daemon to operate correctly. By default, the NAS will allow everything until you configure it to make authorization requests to the daemon.</p>
 <p>On the daemon, the opposite is true: The daemon will, by default, deny authorization of anything that isn't explicitly permitted.</p>
 <p>Authorization allows the daemon to deny commands and services outright, or to modify commands and services on a per-user basis. Authorization on the daemon is divided into two separate parts: commands and services.</p>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3313" id="AEN3313">4.26. Authorizing Commands</a></h3>
+<h3 class="section"><a name="AEN3381" id="AEN3381">4.26. Authorizing Commands</a></h3>
 <p>Exec commands are those commands which are typed at a NAS exec prompt. When authorization is requested by the NAS, the entire command is sent to the tac_plus daemon for authorization.</p>
 <p>Command authorization is configured by telling the ruleset to apply a profile to the user. See the Profile section for details.</p>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3317" id="AEN3317">4.27. The Authorization Process</a></h3>
+<h3 class="section"><a name="AEN3385" id="AEN3385">4.27. The Authorization Process</a></h3>
 <p>Authorizing a single session can result in multiple requests being sent to the daemon. For example, in order to authorize a dialin PPP user for IP, the following authorization requests will be made from the NAS:</p>
 <ol type="1">
 <li>
@@ -3480,7 +3532,7 @@ aaa authentication login default group tacacs+ local</pre>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3336" id="AEN3336">4.28. Authorization Relies on Authentication</a></h3>
+<h3 class="section"><a name="AEN3404" id="AEN3404">4.28. Authorization Relies on Authentication</a></h3>
 <p>Since we pretty much rely on having a username in authorization requests to decide which addresses etc. to hand out, it is important to know where the username for a PPP user comes from. There are generally 2 possible sources:</p>
 <ol type="1">
 <li>
@@ -3497,11 +3549,11 @@ int async 1
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3348" id="AEN3348">4.29. Configuring Service Authorization</a></h3>
+<h3 class="section"><a name="AEN3416" id="AEN3416">4.29. Configuring Service Authorization</a></h3>
 <p>A list of AV pairs is placed in the daemon's configuration file in order to authorize services. The daemon compares each NAS AV pair to its configured AV pairs and either allows or denies the service. If the service is allowed, the daemon may add, change or delete AV pairs before returning them to the NAS, thereby restricting what the user is permitted to do.</p>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN3351" id="AEN3351">4.29.1. The Authorization Algorithm</a></h4>
+<h4 class="section"><a name="AEN3419" id="AEN3419">4.29.1. The Authorization Algorithm</a></h4>
 <p>The complete algorithm by which the daemon processes its configured AV pairs against the list the NAS sends, is given below.</p>
 <p>Find the user (or group) entry for this service (and protocol), then for each AV pair sent from the NAS:</p>
 <ol type="1">
@@ -3557,14 +3609,14 @@ int async 1
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN3386" id="AEN3386">5. MAVIS Backends</a></h2>
+<h2 class="section"><a name="AEN3454" id="AEN3454">5. MAVIS Backends</a></h2>
 <p>The distribution comes with various <span class="emphasis"><i class="emphasis">MAVIS</i></span> modules, of which the <span class="emphasis"><i class="emphasis">external</i></span> module is probably the most interesting, as it interacts with simple Perl scripts to authenticate and authorize requests. You'll find sample scripts in the <tt class="literal">mavis/perl</tt> directory. Have a close look at them, as you may (or will) need to perform some trivial customizations to make them match your local environment.</p>
 <p>You should really have a look at the <span class="emphasis"><i class="emphasis">MAVIS</i></span> documentation. It gives examples for RADIUS and PAM authentication, too.</p>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3394" id="AEN3394">5.1. LDAP Backends</a></h3>
+<h3 class="section"><a name="AEN3462" id="AEN3462">5.1. LDAP Backends</a></h3>
 <p><tt class="literal">mavis_tacplus-ng_ldap.pl</tt> is an authentication/authorization back-end for the <span class="emphasis"><i class="emphasis">external</i></span> module. It interfaces to various kinds of LDAP servers, e.g. OpenLDAP, Fedora DS and Active Directory. The server type is detected automatically from the root DSE. If the server does not give the root DSE to <tt class="literal">LDAP_USER</tt>, the server type is generic and the back-end does not change passwords on it. A message goes to stderr. Its behaviour is controlled by a list of environmental variables:</p>
-<div class="informaltable"><a name="AEN3400" id="AEN3400"></a>
+<div class="informaltable"><a name="AEN3468" id="AEN3468"></a>
 <table border="1" frame="border" class="CALSTABLE">
 <col width="30%" title="col1">
 <col width="70%" title="col2">
@@ -3720,7 +3772,7 @@ int async 1
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN3570" id="AEN3570">5.1.1. Multi-threaded LDAP Backend</a></h4>
+<h4 class="section"><a name="AEN3638" id="AEN3638">5.1.1. Multi-threaded LDAP Backend</a></h4>
 <p><tt class="literal">ldapmavis-mt</tt> (<span class="emphasis"><i class="emphasis">mt</i></span> stands for <span class="emphasis"><i class="emphasis">multi-threaded</i></span>) basically evaluates the same envrionment variables as <tt class="literal">mavis_tacplus-ng_ldap.pl</tt>. It needs to be be invoked via the <tt class="literal">external-mt</tt> module and is suited for long-lasting authentication session, e.g. due to multi-factor authentication.</p>
 <p><tt class="literal">ldapmavis-mt</tt> does not read <tt class="literal">TLS_OPTIONS</tt>. It sets the TLS options of libldap from environment variables of the same names, e.g. <tt class="literal">LDAP_OPT_X_TLS_CACERTFILE</tt> or <tt class="literal">LDAP_OPT_X_TLS_PROTOCOL_MIN</tt>; see the <tt class="literal">ldap_set_option</tt> manual page and <tt class="literal">ldapmavis-mt -h</tt> for the list. The back-end checks the certificate of the server: <tt class="literal">LDAP_OPT_X_TLS_REQUIRE_CERT</tt> defaults to <tt class="literal">LDAP_OPT_X_TLS_DEMAND</tt>. Set <tt class="literal">LDAP_OPT_X_TLS_CACERTFILE</tt> to the CA of the server, or set <tt class="literal">LDAP_OPT_X_TLS_REQUIRE_CERT</tt> to <tt class="literal">LDAP_OPT_X_TLS_NEVER</tt> to turn the check off.</p>
 <pre class="screen">setenv LDAP_OPT_X_TLS_CACERTFILE = "/path/to/ca.pem"</pre>
@@ -3737,9 +3789,9 @@ int async 1
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN3605" id="AEN3605">5.1.2. Python LDAP Backend</a></h4>
+<h4 class="section"><a name="AEN3673" id="AEN3673">5.1.2. Python LDAP Backend</a></h4>
 <p><tt class="literal">mavis_tacplus_ldap.py</tt> is an LDAP back-end for the <span class="emphasis"><i class="emphasis">external</i></span> module. It uses the Python <tt class="literal">ldap3</tt> library. These variables control TLS:</p>
-<div class="informaltable"><a name="AEN3611" id="AEN3611"></a>
+<div class="informaltable"><a name="AEN3679" id="AEN3679"></a>
 <table border="1" frame="border" class="CALSTABLE">
 <col width="30%" title="col1">
 <col width="70%" title="col2">
@@ -3780,7 +3832,7 @@ int async 1
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3678" id="AEN3678">5.2. PAM back-end</a></h3>
+<h3 class="section"><a name="AEN3746" id="AEN3746">5.2. PAM back-end</a></h3>
 <p>Example configuration for using <span class="emphasis"><i class="emphasis">Pluggable Authentication Modules</i></span>:</p>
 <pre class="screen">id = spawnd { listen = { port = 49 } }
 
@@ -3819,13 +3871,13 @@ id = tac_plus {
 }</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3683" id="AEN3683">5.3. System Password Backends</a></h3>
+<h3 class="section"><a name="AEN3751" id="AEN3751">5.3. System Password Backends</a></h3>
 <p><tt class="literal">mavis_tacplus_passwd.pl</tt> authenticates against your local password database. Alas, to use this functionality, the script may have to run as root, as it needs access to the encrypted passwords. Primary and auxiliary UNIX group memberships will be mapped to TACACS+ groups.</p>
 <p><tt class="literal">mavis_tacplus_opie.pl</tt> is based on <tt class="literal">mavis_tacplus_passwd.pl</tt>, but uses OPIE one-time passwords for authentication.</p>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3690" id="AEN3690">5.4. Shadow Backend</a></h3>
+<h3 class="section"><a name="AEN3758" id="AEN3758">5.4. Shadow Backend</a></h3>
 <p><tt class="literal">mavis_tacplus_shadow.pl</tt> may be used to keep user passwords out of the <span class="bold"><b class="emphasis">tac_plus</b></span>configuration file, enabling users to change their passwords via the password change dialog. Passwords are stored in an auxiliary, <tt class="literal">/etc/shadow</tt>-like ASCII file, one user per line:</p>
 <pre class="screen"><span class="emphasis"><i class="emphasis">username</i></span>:<span class="emphasis"><i class="emphasis">encryptedPassword</i></span>:<span class="emphasis"><i class="emphasis">lastChange</i></span>:<span class="emphasis"><i class="emphasis">minAge</i></span>:<span class="emphasis"><i class="emphasis">maxAge</i></span>:<span class="emphasis"><i class="emphasis">reserved</i></span></pre>
 <p><tt class="literal">lastChange</tt> is the number of days since 1970-01-01 when the password was last changed, and <tt class="literal">minAge</tt> and <tt class="literal">maxAge</tt> determine whether the password may/may not/needs to be changed. Setting <tt class="literal">lastChange</tt> to <tt class="literal">0</tt> enforces a password change upon first login.</p>
@@ -3862,7 +3914,7 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
 ...</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3713" id="AEN3713">5.5. RADIUS Backends</a></h3>
+<h3 class="section"><a name="AEN3781" id="AEN3781">5.5. RADIUS Backends</a></h3>
 <p><tt class="literal">mavis_tacplus_radius.pl</tt> authenticates against a RADIUS server. No authorization is done, unless the <tt class="literal">RADIUS_GROUP_ATTR</tt> environment variable is set (see below). This module may, for example, be useful if you have static user account definitions in the configuration file, but authentication passwords should be verified by RADIUS. Use the <tt class="literal">login = mavis</tt> or <tt class="literal">password = mavis</tt> statement in the user profile for this to work.</p>
 <p>If the <tt class="literal">Authen::Radius</tt> Perl module is installed, the value of the RADIUS attribute specified by <tt class="literal">RADIUS_GROUP_ATTR</tt> will be used to create a <tt class="literal">TAC_MEMBER</tt> definition which uses the attribute value as group membership. E.g., an attribute value of <tt class="literal">Administrator</tt> would result in a</p>
 <pre class="screen">  member = Administrator</pre>
@@ -3885,7 +3937,7 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
 <p>Alternatively to <tt class="literal">mavis_tacplus_radius.pl</tt> the <tt class="literal">pamradius</tt> program may called by the <tt class="literal">external</tt> module. Results should be roughly equivalent.</p>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN3744" id="AEN3744">5.5.1. Sample Configuration</a></h4>
+<h4 class="section"><a name="AEN3812" id="AEN3812">5.5.1. Sample Configuration</a></h4>
 <pre class="screen">## Use tacinfo_cache to cache authorization data to disk:
 mavis module tacinfo_cache {
     directory = /tmp/tacinfo
@@ -3906,12 +3958,12 @@ mavis module external {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3747" id="AEN3747">5.6. Experimental Backends</a></h3>
+<h3 class="section"><a name="AEN3815" id="AEN3815">5.6. Experimental Backends</a></h3>
 <p><tt class="literal">mavis_tacplus_sms.pl</tt> is a sample (skeleton) script to send One-Time Passwords via a SMS back-end.</p>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3751" id="AEN3751">5.7. Error Handling</a></h3>
+<h3 class="section"><a name="AEN3819" id="AEN3819">5.7. Error Handling</a></h3>
 <p>If a back-end script fails due to an external problem (e.g. LDAP server unavailability), your router may or may not fall back to local authentication (if configured). Chances are that the fallback doesn't work. If you still want to be able to authenticate via TACACS+ in that case, you can do so with a non-MAVIS user which will only be valid in case of a back-end error:</p>
 <pre class="screen">    ...
     # set the time interval you want the user to be valid if the back-end fails:
@@ -3943,7 +3995,7 @@ mavis module external {
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN3761" id="AEN3761">6. RADIUS</a></h2>
+<h2 class="section"><a name="AEN3829" id="AEN3829">6. RADIUS</a></h2>
 <p><span class="bold"><b class="emphasis">tac_plus-ng</b></span> comes with RADIUS support: PAP/CHAP/MSCHAPv1/MSCHAPv2 authentications, accounting and Downloadable ACLs are supported. This should be sufficient for handling administrative access, and it obviously provides a common configuration for both <span class="emphasis"><i class="emphasis">TACACS+</i></span> and <span class="emphasis"><i class="emphasis">RADIUS</i></span></p>
 <p>If you don't care about <span class="emphasis"><i class="emphasis">RADIUS</i></span>: That functionality will not be available unless a <span class="emphasis"><i class="emphasis">RADIUS dictionary</i></span> (see below) is configured, and TLS/DTLS/Message-Signing absolutely requires building with <span class="emphasis"><i class="emphasis">OpenSSL</i></span> support.</p>
 <p>Also, you can selectively disable the protocols you want to be supported on a per-realm basis:</p>
@@ -3953,7 +4005,7 @@ mavis module external {
 </pre>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3773" id="AEN3773">6.1. Accepting RADIUS Queries</a></h3>
+<h3 class="section"><a name="AEN3841" id="AEN3841">6.1. Accepting RADIUS Queries</a></h3>
 <p>By default, <span class="bold"><b class="emphasis">spawnd</b></span> will only care for TCP sessions. This is sufficient for <span class="emphasis"><i class="emphasis">RADIUS-over-TLS (RADSEC)</i></span>, but plain legacy RADIUS requires UDP. This can easily be enables in a <span class="bold"><b class="emphasis">spawnd</b></span> directive:</p>
 <pre class="screen">id = spawnd {
         background = no
@@ -3968,7 +4020,7 @@ mavis module external {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3791" id="AEN3791">6.2. RADIUS DACLs</a></h3>
+<h3 class="section"><a name="AEN3859" id="AEN3859">6.2. RADIUS DACLs</a></h3>
 <p>CISCO downloadable ACLs (dACLs, DACLs) are supported for RADIUS. Downloadable ACL sample definition:</p>
 <pre class="screen">    dacl demoacl {
         # prefix = "ip:inacl" # This is the default.
@@ -3987,7 +4039,7 @@ mavis module external {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3806" id="AEN3806">6.3. RADIUS Dictionary</a></h3>
+<h3 class="section"><a name="AEN3874" id="AEN3874">6.3. RADIUS Dictionary</a></h3>
 <p>There's no file format standard for RADIUS dictionaries, so <span class="bold"><b class="emphasis">tac_plus-ng</b></span> comes with its own, too. Here's an excerpt from <tt class="literal">tac_ls-ng/sample/radius-dict.cfg</tt> which demonstrates the syntax:</p>
 <pre class="screen">radius.dictionary {
         attribute User-Name             1       string
@@ -4059,7 +4111,7 @@ radius.dictionary cisco 9 {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3821" id="AEN3821">6.4. RADIUS Rule Set</a></h3>
+<h3 class="section"><a name="AEN3889" id="AEN3889">6.4. RADIUS Rule Set</a></h3>
 <p><span class="emphasis"><i class="emphasis">RADIUS</i></span> attributes are accessible via <tt class="literal">radius[</tt><span class="emphasis"><i class="emphasis">AttributeName</i></span><tt class="literal">]</tt> and can be used both in conditions and <tt class="literal">set</tt> clauses:</p>
 <pre class="screen">    if (aaa.protocol == radius) {
         if (radius[Service-Type] ==  Administrative-User)  {
@@ -4072,7 +4124,7 @@ radius.dictionary cisco 9 {
 </pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3830" id="AEN3830">6.5. RADIUS Logging</a></h3>
+<h3 class="section"><a name="AEN3898" id="AEN3898">6.5. RADIUS Logging</a></h3>
 <p><span class="emphasis"><i class="emphasis">TACACS+</i></span> and <span class="emphasis"><i class="emphasis">RADIUS</i></span> share the <tt class="literal">connection log</tt>. Dedicated <span class="emphasis"><i class="emphasis">RADIUS</i></span> logs for authentication and acounting can be enabled:</p>
 <pre class="screen">        log accesslog { destination = /tmp/tac/access.log }     # TACACS+
         log authorlog { destination = /tmp/tac/author.log }     # TACACS+
@@ -4090,23 +4142,23 @@ radius.dictionary cisco 9 {
 </pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3838" id="AEN3838">6.6. RADIUS Example Configurations</a></h3>
+<h3 class="section"><a name="AEN3906" id="AEN3906">6.6. RADIUS Example Configurations</a></h3>
 <p>Sample configurations are available in the <tt class="literal">tac_plus-ng/samples/</tt> directory.</p>
 </div>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN3842" id="AEN3842">7. Debugging</a></h2>
+<h2 class="section"><a name="AEN3910" id="AEN3910">7. Debugging</a></h2>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3845" id="AEN3845">7.1. Debugging Configuration Files</a></h3>
+<h3 class="section"><a name="AEN3913" id="AEN3913">7.1. Debugging Configuration Files</a></h3>
 <p>When creating configuration files, it is convenient to check their syntax using the <tt class="literal">-P</tt> flag to <tt class="literal">tac_plus</tt>; e.g:</p>
 <pre class="screen">tac_plus -P <span class="emphasis"><i class="emphasis">config-file</i></span> </pre>
-<p>will syntax check the configuration file and print any error messages on the terminal.</p>
+<p>will syntax check the configuration file, load the TLS files of each realm, and print any error messages on the terminal.</p>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3853" id="AEN3853">7.2. Trace Options</a></h3>
+<h3 class="section"><a name="AEN3921" id="AEN3921">7.2. Trace Options</a></h3>
 <p>Trace (or debugging) options may be specified in <span class="emphasis"><i class="emphasis">global</i></span>, <span class="emphasis"><i class="emphasis">device</i></span>, <span class="emphasis"><i class="emphasis">user</i></span> and <span class="emphasis"><i class="emphasis">group</i></span> context. The current debugging level is a combination (read: <tt class="literal">OR</tt>) of all those. Generic syntax is:</p>
 <pre class="screen">debug = <span class="emphasis"><i class="emphasis">option ...</i></span></pre>
 <p>For example, getting command authorization to work in a predictable way can be tricky - the exact attributes the NAS sends to the daemon may depend on the IOS version, and may in general not match your expectations. If your regular expressions don't work, add</p>
@@ -4117,7 +4169,7 @@ radius.dictionary cisco 9 {
 <p>Trace options may be removed by prefixing them with<tt class="literal">-</tt>. Example:</p>
 <pre class="screen">debug = ALL -PARSE</pre>
 <p>The debugging options available are summarized in the following table:</p>
-<div class="informaltable"><a name="AEN3873" id="AEN3873"></a>
+<div class="informaltable"><a name="AEN3941" id="AEN3941"></a>
 <table border="1" frame="border" class="CALSTABLE">
 <col width="5%" title="col1">
 <col width="15%" title="col2">
@@ -4274,6 +4326,16 @@ radius.dictionary cisco 9 {
 </table>
 </div>
 <p>Some of those debugging options are not used and trigger no output at all.</p>
+<div class="note">
+<table class="note" width="100%" border="0">
+<tr>
+<td width="25" align="center" valign="top"><img src="images/note.svg" hspace="5" alt="Note"></td>
+<td align="left" valign="top">
+<p>The <tt class="literal">PARSE</tt> debug output shows each word of the configuration. This output also shows the keys, the passwords and the PIN of a PKCS#11 URI. <tt class="literal">ALL</tt> and <tt class="literal">-d 1</tt> include <tt class="literal">PARSE</tt>. Do not send this output to other persons.</p>
+</td>
+</tr>
+</table>
+</div>
 <div class="tip">
 <table class="tip" width="100%" border="0">
 <tr>
@@ -4296,7 +4358,7 @@ radius.dictionary cisco 9 {
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN4011" id="AEN4011">8. Frequently Asked Questions</a></h2>
+<h2 class="section"><a name="AEN4085" id="AEN4085">8. Frequently Asked Questions</a></h2>
 <ul>
 <li>
 <p><span class="bold"><b class="emphasis">Is there a Graphical User Interface of any kind?</b></span></p>
@@ -4391,7 +4453,7 @@ Router#</pre></li>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN4088" id="AEN4088">9. Multi-tenant setups</a></h2>
+<h2 class="section"><a name="AEN4162" id="AEN4162">9. Multi-tenant setups</a></h2>
 <p>While using a dedictated tac_plus-ng installation per tenant is certainly possible it lacks some elegance. There are other ways:</p>
 <p>A single daemon can tell tenants apart by</p>
 <ul>
@@ -4445,7 +4507,7 @@ Router#</pre></li>
 <p>and the daemon will use the VRF name your clients did connect from as realm name.</p>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN4119" id="AEN4119">9.1. AD, Realms and Tenants</a></h3>
+<h3 class="section"><a name="AEN4193" id="AEN4193">9.1. AD, Realms and Tenants</a></h3>
 <p>The suggested setup for giving customers limited access to NADs is:</p>
 <pre class="screen">id = tac_plus-ng {
     mavis module external { your AD configuration goes here }
@@ -4482,7 +4544,7 @@ Router#</pre></li>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN4124" id="AEN4124">10. AAA rule tracing</a></h2>
+<h2 class="section"><a name="AEN4198" id="AEN4198">10. AAA rule tracing</a></h2>
 <p>The distribution includes the <tt class="literal">tactrace.pl</tt> Perl script. It's usually not installed automatically, due to some Perl dependencies that need to be met. It requires a couple of CPAN Perl modules, and a custom one. Your OS distribution might provide re-built packages for <tt class="literal">Net::IP</tt> and/or <tt class="literal">Net::TacacsPlus::Packet</tt>, so check for this first. For unavailable packages, you can do a manual install using cpan. Example for Ubuntu:</p>
 <pre class="screen">sudo apt install libnet-ip-perl
 sudo cpan install Net::TacacsPlus::Packet</pre>
@@ -4577,7 +4639,7 @@ supported as the password would show up as clear text in the process listing.</p
 127.0.0.1 ---&lt;end packet&gt;---</pre></div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN4140" id="AEN4140">11. Bugs</a></h2>
+<h2 class="section"><a name="AEN4214" id="AEN4214">11. Bugs</a></h2>
 <ul>
 <li>
 <p>This documentation isn't well structured.</p>
@@ -4592,7 +4654,7 @@ supported as the password would show up as clear text in the process listing.</p
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN4150" id="AEN4150">12. References</a></h2>
+<h2 class="section"><a name="AEN4224" id="AEN4224">12. References</a></h2>
 <ul>
 <li>
 <p><a class="lk" href="https://tools.ietf.org/html/draft-grant-tacacs-02" target="_top">draft-grant-tacacs-02.txt - The TACACS+ Protocol (Version 1.78)</a></p>
@@ -4604,7 +4666,7 @@ supported as the password would show up as clear text in the process listing.</p
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN4160" id="AEN4160">13. Copyrights and Acknowledgements</a></h2>
+<h2 class="section"><a name="AEN4234" id="AEN4234">13. Copyrights and Acknowledgements</a></h2>
 <p>Please see the source for copyright and licensing information of individual files.</p>
 <ul>
 <li>
@@ -4643,7 +4705,7 @@ supported as the password would show up as clear text in the process listing.</p
 </li>
 <li>
 <p>The end-user documentation included with the redistribution, if any, must include the following acknowledgment:</p>
-<a name="AEN4203" id="AEN4203"></a>
+<a name="AEN4277" id="AEN4277"></a>
 <blockquote class="BLOCKQUOTE">
 <p>This product includes software developed by Marc Huber (<code class="email">&lt;<a class="lk" href="mailto:Marc.Huber@web.de">Marc.Huber@web.de</a>&gt;</code>).</p>
 </blockquote>
