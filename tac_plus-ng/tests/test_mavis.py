@@ -1253,6 +1253,7 @@ class ChapBackend(DaemonTestCase):
     """mavis_tacplus-ng-demo-chap.pl checks the CHAP response from the CHALLENGE attribute (password "demo")."""
 
     CONFIG = CHAP_BACKEND + PERMIT
+    DENY_CONFIG = CHAP_BACKEND + "\truleset {\n\t\trule { script { deny } }\n\t}\n"
     UDP = True
 
     def test_backend_checks_the_response(self):
@@ -1267,6 +1268,7 @@ class ChapBackend(DaemonTestCase):
         self.assertEqual(self.connect().chap("expired", "demo").status_name, "FAIL")
         self.wait_log("authentication", "\texpired\ttty0\t127.0.0.1\tchap login failed (expired)")
 
+    @needs_loopback_net
     def test_radius(self):
         for password, code in (("demo", "Access-Accept"), ("wrong", "Access-Reject")):
             with self.subTest(password=password):
@@ -1276,11 +1278,15 @@ class ChapBackend(DaemonTestCase):
 
     def test_ruleset_applies(self):
         """The ruleset denies: the CHAP answer of the backend alone does not log in."""
-        d = self.start_daemon(CHAP_BACKEND + "\truleset {\n\t\trule { script { deny } }\n\t}\n", udp=True)
-        with self.subTest(protocol="tacacs"), d.connect() as c:
+        d = self.start_daemon(self.DENY_CONFIG)
+        with d.connect() as c:
             self.assertEqual(c.chap("alice", "demo").status_name, "FAIL")
-            d.wait_log("authentication", "\tchap login denied by ACL")
-        with self.subTest(protocol="radius"), d.radius("radsecret", source="127.0.0.6") as c:
+        d.wait_log("authentication", "\tchap login denied by ACL")
+
+    @needs_loopback_net
+    def test_radius_ruleset_applies(self):
+        d = self.start_daemon(self.DENY_CONFIG, udp=True)
+        with d.radius("radsecret", source="127.0.0.6") as c:
             self.assertEqual(c.chap_request("alice", "demo", message_authenticator=True).code_name, "Access-Reject")
 
     def test_no_challenge_fails_before_the_backend(self):
