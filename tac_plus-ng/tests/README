@@ -3,7 +3,7 @@ tac_plus-ng tests
 
 Functional tests for tac_plus-ng: the daemon runs under spawnd on a
 loopback port, as in production, and Python clients talk TACACS+ to it.
-Only the Python 3 standard library is needed (3.8 or newer).
+Only the Python 3 standard library is needed (3.11 or newer).
 
 The tests are written for Linux. Elsewhere they run, but the checks
 that look at processes through /proc (dead workers, sockets a worker

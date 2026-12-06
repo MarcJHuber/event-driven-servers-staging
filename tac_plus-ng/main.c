@@ -2044,6 +2044,12 @@ static int dtls_record_type(u_int versions, u_char *buf, size_t len)
 	return buf[0];
     return 0;
 }
+
+// RFC 5246 E.1: accept any {03,XX} as the record version of a ClientHello
+static int tls_hello_record_version_ok(u_char *v)
+{
+    return v[0] == 0x03;
+}
 #endif
 
 #if defined(WITH_SSL) && !defined(OPENSSL_NO_PSK)
@@ -2059,10 +2065,10 @@ static void get_tls13_hello_identifier(u_char *buf, size_t buf_len, char **ident
 		return;
 	    next_len = 2;
 	    continue;
-	case 1:		// record version: any {03,XX} (RFC 5246 appendix E.1, RFC 8446 section 5.1)
-	    if (*buf++ != 0x03)
+	case 1:		// record version
+	    if (!tls_hello_record_version_ok(buf))
 		return;
-	    buf++;
+	    buf += 2;
 	    next_len = 2;
 	    continue;
 	case 2:		// length, 2 bytes
@@ -2072,7 +2078,6 @@ static void get_tls13_hello_identifier(u_char *buf, size_t buf_len, char **ident
 		len |= *buf++;
 		if (len > (size_t) (buf_end - buf))	// not received completely
 		    return;
-		buf_end = buf + len;	// another record can follow, e.g. a ChangeCipherSpec (RFC 8446 D.4)
 		next_len = 1;
 		continue;
 	    }
@@ -2090,7 +2095,6 @@ static void get_tls13_hello_identifier(u_char *buf, size_t buf_len, char **ident
 		len |= *buf++;
 		if (len > (size_t) (buf_end - buf))	// in more than one record
 		    return;
-		buf_end = buf + len;
 		next_len = 2;	// case 5 reads 2 bytes
 		continue;
 	    }
@@ -2182,8 +2186,7 @@ static void accept_control_check_tls(struct context *ctx, int cur __attribute__(
 	    if (ctx->udp)
 		ctx->use_dtls = (dtls == 0x16) ? BISTATE_YES : BISTATE_NO;
 	    else
-		// RFC 5246 appendix E.1: the record version of a ClientHello can be any {03,XX}
-		ctx->use_tls = (tmp[1] == 0x03 && tmp[5] == 1) ? BISTATE_YES : BISTATE_NO;
+		ctx->use_tls = (tls_hello_record_version_ok(tmp + 1) && tmp[5] == 1) ? BISTATE_YES : BISTATE_NO;
 	}
     }
 #ifndef OPENSSL_NO_PSK
