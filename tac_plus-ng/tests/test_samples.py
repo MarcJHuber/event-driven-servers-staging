@@ -521,10 +521,22 @@ class ShadowSample(DaemonTestCase):
 
 MD5_HASH = "$1$demosalt$utu9PObWiZWGFDLz4hWJe0"     # MD5-crypt of "demopass" with the salt "demosalt"
 DES_HASH = "dewpGBnp4mui6"     # DES crypt(3) of "demopass" with the salt "de"
+
+
+def perl_crypt_matches(password, setting, expected):
+    result = subprocess.check_output(
+        [PERL, "-e", 'print crypt($ARGV[0], $ARGV[1]) // ""', password, setting],
+        text=True,
+    )
+    return result == expected
+
+
 # Use the same bcrypt probe as the shadow backend.
-HAVE_PERL_BCRYPT = HAVE_PERL and subprocess.check_output(
-    [PERL, "-e", 'print crypt("test", $ARGV[0]) // ""', "$2b$04$q5/vUEsRq5/vUEsRq5/vUE"],
-) == b"$2b$04$q5/vUEsRq5/vUEsRq5/vU.50sJwvHMw78uSuxnGgbsWKccYKZMs6y"
+HAVE_PERL_BCRYPT = HAVE_PERL and perl_crypt_matches(
+    "test",
+    "$2b$04$q5/vUEsRq5/vUEsRq5/vUE",
+    "$2b$04$q5/vUEsRq5/vUEsRq5/vU.50sJwvHMw78uSuxnGgbsWKccYKZMs6y",
+)
 
 
 # crypt(3) of OpenBSD: bcrypt only, NULL for other settings
@@ -706,6 +718,8 @@ class ShadowSampleWithCryptPasswdXs(ShadowSampleWithPerlFakes):
         self.assertEqual(self.connect().ascii_login("demo", "demopass").status_name, "PASS")
 
     def test_password_change_with_crypt3(self):
+        if not HAVE_PERL_BCRYPT and not perl_crypt_matches("demopass", MD5_SETTING, MD5_HASH):
+            self.skipTest("Perl crypt(3) has neither MD5 nor bcrypt for password changes")
         r = self.connect().ascii_login("demo", "", data=["demopass", "Newpass5", "Newpass5"])
         self.assertEqual((r.status_name, r.server_msg), ("PASS", "Password change was successful.\n"))
         self.assertNotRegex(self.shadow(), r"^demo:\*")
