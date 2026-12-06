@@ -29,6 +29,9 @@ SHORT_VALUES = ("$tacng$", "$tacng$1", "$tacng$1$")
 
 PARSE = "id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n%s}\n"
 
+tacng_benchmark = unittest.skipUnless(os.environ.get("TACTEST_BENCHMARKS") == "1",
+                                      "set TACTEST_BENCHMARKS=1 to run timing comparisons")
+
 
 # the termios module of Python has no IUTF8 (Linux value)
 IUTF8 = 0o40000
@@ -474,27 +477,33 @@ class SetenvTacng(DaemonTestCase):
                               listen={"lab": "realm = lab"})
         self.assertEqual(self.child_env(d, "lab")["TACTEST_SECRET"], "alicepw")
 
-    def test_copies_in_sibling_realms(self):
-        """The workers derive the key of a setenv value once for all realms (seconds from the start to the first reply)."""
-        def first_reply(realms):
-            names = ["r%d" % n for n in range(realms)]
-            start = time.monotonic()
-            d = self.start_daemon("\ttacng-key = demo\n" + "".join("\trealm %s {\n%s\t}\n" % (name, self.module(literal(NASKEY_TACNG_4)))
-                                                                   for name in names)
-                                  + "\tuser carol {\n\t\tpassword pap = clear pw\n\t}\n" + PERMIT,
-                                  listen={name: "realm = %s" % name for name in (names[0], names[-1])})
-            with d.connect(timeout=60) as c:
-                self.assertEqual(c.pap("carol", "pw").status_name, "PASS")
-            seconds = time.monotonic() - start
-            for name in (names[0], names[-1]):
-                with self.subTest(realms=realms, realm=name):
-                    self.assertEqual(self.child_env(d, name)["TACTEST_SECRET"], "naskey")
-            return seconds
+    def first_reply(self, realms):
+        """Check login and decryption. Return seconds to the first reply."""
+        names = ["r%d" % n for n in range(realms)]
+        start = time.monotonic()
+        d = self.start_daemon("\ttacng-key = demo\n" + "".join("\trealm %s {\n%s\t}\n" % (name, self.module(literal(NASKEY_TACNG_4)))
+                                                               for name in names)
+                              + "\tuser carol {\n\t\tpassword pap = clear pw\n\t}\n" + PERMIT,
+                              listen={name: "realm = %s" % name for name in (names[0], names[-1])})
+        with d.connect(timeout=60) as c:
+            self.assertEqual(c.pap("carol", "pw").status_name, "PASS")
+        seconds = time.monotonic() - start
+        for name in (names[0], names[-1]):
+            with self.subTest(realms=realms, realm=name):
+                self.assertEqual(self.child_env(d, name)["TACTEST_SECRET"], "naskey")
+        return seconds
 
+    def test_copies_in_sibling_realms(self):
+        self.assertEqual(tacng_crypt("-d", "demo", NASKEY_TACNG_4), (0, "naskey\n", ""))
+        self.first_reply(1)
+        self.first_reply(10)
+
+    @tacng_benchmark
+    def test_benchmark_copies_in_sibling_realms(self):
         start = time.monotonic()
         self.assertEqual(tacng_crypt("-d", "demo", NASKEY_TACNG_4), (0, "naskey\n", ""))
         derivation = time.monotonic() - start
-        one, ten = first_reply(1), first_reply(10)
+        one, ten = self.first_reply(1), self.first_reply(10)
         # a derivation in each realm adds 9 derivations
         self.assertLess(ten - one, 4 * derivation, "1 realm: %.2f s, 10 realms: %.2f s, 1 derivation: %.2f s" % (one, ten, derivation))
 
@@ -606,6 +615,11 @@ class TacngSharedValue(unittest.TestCase):
         return seconds
 
     def test_copies_of_two_values(self):
+        self.parse_seconds((NASKEY_TACNG_4, SECRET1_TACNG_4))
+        self.parse_seconds((NASKEY_TACNG_4, SECRET1_TACNG_4) * self.COPIES)
+
+    @tacng_benchmark
+    def test_benchmark_copies_of_two_values(self):
         two = self.parse_seconds((NASKEY_TACNG_4, SECRET1_TACNG_4))
         # one value after the other: a list of one key would derive each copy again
         many = self.parse_seconds((NASKEY_TACNG_4, SECRET1_TACNG_4) * self.COPIES)
