@@ -110,7 +110,9 @@ FLAG_FALLTHROUGH
 	Default: unset
 
 FLAG_AUTHORIZE_ONLY
-	Don't attempt to authenticate users.
+	Look up users and groups in LDAP. Complete INFO requests and pass other requests
+	with their LDAP attributes to the next MAVIS module without checking or changing passwords.
+	Default: unset
 
 TLS_OPTIONS
 	Extra options for use with LDAPS or start_tls, in Perl hash syntax.
@@ -159,6 +161,7 @@ my $LDAP_SKIP_MEMBEROF		= undef;
 my $LDAP_SKIP_POSIXGROUP	= undef;
 my $LDAP_SKIP_GROUPOFNAMES	= undef;
 my $skip_starttls		= 0;
+my $flag_authorize_only		= exists $ENV{'FLAG_AUTHORIZE_ONLY'};
 my %tls_options;
 my $LDAP_DEBUG_TIME		= undef;
 
@@ -510,6 +513,9 @@ retry_once:
 
 		$V[AV_A_TACMEMBER] = '"' . join('","', @M) . '"' if $#M > -1;
 		$V[AV_A_MEMBEROF] = '"' . join('","', @MO) . '"' if $#MO > -1;
+
+		# Keep the LDAP attributes for the next module. Only INFO ends here.
+		goto down if $flag_authorize_only && $V[AV_A_TACTYPE] ne AV_V_TACTYPE_INFO;
 
 		if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH) {
 			my $caller_cap_chpw = exists($V[AV_A_CALLER_CAP]) && $V[AV_A_CALLER_CAP] =~ /:chpw:/;
