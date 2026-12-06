@@ -47,8 +47,8 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, config, detect, features, needs_loopback_net,
-                     prefix, run_with_group_db, tacacs)
+from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, config, crypto, detect, features, 
+                     needs_loopback_net, prefix, run_with_group_db, tacacs)
 from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers
 
 BACKEND = """
@@ -1212,7 +1212,7 @@ class MustChangeWithoutDialog(DaemonTestCase):
     @unittest.skipUnless(shutil.which("perl"), "the backend is a Perl script")
     def test_expired_shadow_password(self):
         """lastchange 0 in the shadow file: the password has expired."""
-        shadow = self.scratch_file("shadow", "alice:%s:0:0:99999:7:::\n" % crypt_md5("pw"))
+        shadow = self.scratch_file("shadow", "alice:%s:0:0:99999:7:::\n" % crypt_hash("pw"))
         d = self.start_daemon("""
 	mavis module = external {
 		setenv SHADOWFILE = "%s"
@@ -1314,7 +1314,7 @@ class ShadowPasswordSalt(DaemonTestCase):
     CONFIG = None
 
     def changed_hash(self, seed_dir, name):
-        shadow = self.scratch_file(name, "alice:%s:0:0:99999:7:::\n" % crypt_md5("pw"))
+        shadow = self.scratch_file(name, "alice:%s:0:0:99999:7:::\n" % crypt_hash("pw"))
         d = self.start_daemon("""
 	mavis module = external {
 		setenv SHADOWFILE = "%s"
@@ -1331,8 +1331,9 @@ class ShadowPasswordSalt(DaemonTestCase):
     def test_salt_does_not_come_from_rand(self):
         seed_dir = os.path.dirname(self.scratch_file("FixedSeed.pm", "package FixedSeed;\nsrand(1);\n1;\n"))
         first, second = self.changed_hash(seed_dir, "shadow1"), self.changed_hash(seed_dir, "shadow2")
-        self.assertTrue(first.startswith("$1$") and second.startswith("$1$"), (first, second))
-        self.assertNotEqual(first.split("$")[2], second.split("$")[2], "the same salt twice: it comes from rand()")
+        salts = [re.match(r"\$(?:1\$([^$]+)\$|2b\$10\$(.{22}))", h) for h in (first, second)]    # MD5, or bcrypt
+        self.assertTrue(all(salts), (first, second))
+        self.assertNotEqual(salts[0].groups(), salts[1].groups(), "the same salt twice: it comes from rand()")
 
 class ProfileConflict(DaemonTestCase):
     """The backend authenticates the user, but the profile it sends sets a password that is not "mavis".
@@ -1463,10 +1464,9 @@ class MavisAnswerFreed(DaemonTestCase):
         self.assertEqual(self.leaked_answers(d, worker), [])
 
 
-def crypt_md5(password):
-    """An MD5-crypt hash from the crypt() of Perl (the crypt module of Python is gone in 3.13)."""
-    return subprocess.run(["perl", "-e", "print crypt($ARGV[0], q($1$tactest$))", password],
-                          check=True, capture_output=True, text=True).stdout
+def crypt_hash(password):
+    """MD5-crypt, or bcrypt where crypt(3) has no MD5 (OpenBSD)."""
+    return crypto.crypt(password, "$1$tactest$", "$2b$04$tactesttactesttactestu")
 
 
 def cpu_seconds(pid):

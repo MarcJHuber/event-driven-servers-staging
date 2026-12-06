@@ -36,17 +36,13 @@ tests rely on the crash detectors that run after every test
 import struct
 import unittest
 
-from tactest import DaemonTestCase, config, features, needs_loopback_net, tacacs
+from tactest import DaemonTestCase, config, crypto, features, needs_loopback_net, tacacs
 
 POLICY = """
 	user alice {
 		alias = bob
 		password login = clear alicepw
 		password pap = login
-	}
-	user crypted {
-		# crypt(3) of "secret" with the salt "aF"
-		password login = crypt aFs8iA.REo/iA
 	}
 	user badhash {
 		password login = crypt $$9$$not-a-valid-setting
@@ -172,8 +168,19 @@ class Users(DaemonTestCase):
 
     def test_crypt_password(self):
         """The crypt(3) path is in use: a valid hash works (control for #173)."""
-        self.assertTrue(self.connect().ascii_login("crypted", "secret").ok)
-        self.assertEqual(self.connect().ascii_login("crypted", "wrong").status_name, "FAIL")
+        try:
+            hashed = crypto.crypt("secret", "$6$saltsalt$", "$2b$04$saltsaltsaltsaltsaltsu")
+        except RuntimeError as err:
+            self.skipTest(str(err))
+
+        crypted = hashed.replace("$", "$$")
+        d = self.start_daemon(POLICY + f"""
+	user crypted {{
+		password login = crypt {crypted}
+	}}
+""")
+        self.assertTrue(self.connect(daemon=d).ascii_login("crypted", "secret").ok)
+        self.assertEqual(self.connect(daemon=d).ascii_login("crypted", "wrong").status_name, "FAIL")
 
     def test_invalid_crypt_setting_fails(self):
         """#173: crypt(3) returns NULL for a setting it doesn't know, and strcmp(NULL) crashed.
