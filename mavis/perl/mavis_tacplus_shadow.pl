@@ -155,6 +155,12 @@ sub get_password_hash ($$) {
 	return $hash;
 }
 
+sub password_matches ($$) {
+	my ($password, $field) = @_;
+	# Reject empty fields and locked accounts before calling a hash function.
+	return defined $field && $field =~ /^[^!*]/ && get_password_hash($password, $field) eq $field;
+}
+
 sub new_password_hash ($) {
 	if (defined $mkpasswd) {
 		my $res = run_mkpasswd($_[0]);
@@ -255,8 +261,7 @@ while ($in = <>) {
 
 	$warn = 0 if $warn !~ /^\d+$/;
 
-	# Reject empty fields and locked accounts before calling a hash function.
-	if ($passwd !~ /^[^*]/ || get_password_hash($V[AV_A_PASSWORD], $passwd) ne $passwd) {
+	if (!password_matches($V[AV_A_PASSWORD], $passwd)) {
 		$V[AV_A_USER_RESPONSE] = "Permission denied.";
 		goto fail;
 	}
@@ -313,7 +318,7 @@ while ($in = <>) {
 			goto fail;
 		}
 		# no hash, or one that this script cannot check: libxcrypt fails for 512 bytes or more, MKPASSWD can use other hashes
-		if (!defined $encpw || $encpw !~ /^[^*]/ || get_password_hash($V[AV_A_PASSWORD_NEW], $encpw) ne $encpw) {
+		if (!password_matches($V[AV_A_PASSWORD_NEW], $encpw)) {
 			$V[AV_A_USER_RESPONSE] = "Password change failed.";
 			goto fail;
 		}
