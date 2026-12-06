@@ -1548,6 +1548,27 @@ class CachedUserRealm(DaemonTestCase):
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests() if e["type"] != "INFO"],
                          [("CHAL", "ACK"), ("CHAL", "ACK"), ("AUTH", "ACK"), ("AUTH", "NOTFOUND")])
 
+    def test_pending_challenge_rejects_notfound_during_authentication_fallback(self):
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis prefetch chalresp")
+        d, stub = self.dev("\tmavis cache timeout = 120\tauthentication fallback = permit\n" + backend,
+                           "\t\tmavis cache timeout = 60\n",
+                           users={"alice": {"password": "otp", "challenge": "next response"}})
+        with d.connect(listener="dev") as c:
+            session = c.session()
+            self.assertIn("next response", session.start(user="alice").server_msg)
+            user = {"password": "reusable", "profile": "{ password login fallback = clear reusable }"}
+            stub.set(users={"alice": user})
+            with d.connect(listener="dev") as other:
+                self.assertEqual(other.ascii_login("alice", "reusable").status_name, "PASS")
+            stub.set(users={"alice": user}, result={"bob:AUTH": "ERROR"})
+            with d.connect(listener="dev") as other:
+                self.assertEqual(other.pap("bob", "unavailable").status_name, "FAIL")
+            stub.set(users={"alice": user}, result={"AUTH": "NOTFOUND"})
+            self.assertEqual(session.cont("reusable").status_name, "FAIL")
+        self.assertEqual([(e["user"], e["type"], e["result"]) for e in stub.requests() if e["type"] != "INFO"],
+                         [("alice", "CHAL", "ACK"), ("alice", "CHAL", "ACK"), ("alice", "AUTH", "ACK"),
+                          ("bob", "AUTH", "ERROR"), ("alice", "AUTH", "NOTFOUND")])
+
     def test_pending_challenge_sends_response_after_a_permit_cache_fill(self):
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis prefetch chalresp")
         d, stub = self.dev("\tmavis cache timeout = 120\n" + backend, "\t\tmavis cache timeout = 60\n",

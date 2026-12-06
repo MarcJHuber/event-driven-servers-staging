@@ -1090,7 +1090,8 @@ enum token eap_authorize(tac_session *session, char **resp, enum hint_enum *hint
 static void set_pwdat(tac_session *session, struct pwdat **pwdat, enum pw_ix *pw_ix)
 {
     if (session->user) {
-	if (!session->user->fallback_only && (session->ctx->realm->last_backend_failure + session->ctx->realm->backend_failure_period > io_now.tv_sec)
+	if (!session->challenge && !session->passwd_oneshot && !session->user->fallback_only
+	    && (session->ctx->realm->last_backend_failure + session->ctx->realm->backend_failure_period > io_now.tv_sec)
 	    && session->ctx->host->authfallback == TRISTATE_YES) {
 	    if (*pw_ix == PW_LOGIN) {
 		*pw_ix = PW_LOGIN_FALLBACK;
