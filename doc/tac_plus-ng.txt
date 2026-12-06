@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 8f6b8c3090d4b813279297df5181c897485c094a $
+   $Id: b38b5681ff7fc2e94cd2a30aaaba8bb4985fad3c $
      __________________________________________________________
 
    Table of Contents
@@ -3125,8 +3125,12 @@ int async 1
    Directory. The server type is detected automatically from the
    root DSE. If the server does not give the root DSE to
    LDAP_USER, the server type is generic and the back-end does not
-   change passwords on it. A message goes to stderr. Its behaviour
-   is controlled by a list of environmental variables:
+   change passwords on it. A message goes to stderr. Except on
+   Active Directory, the back-end changes passwords only with the
+   password modify extended operation (RFC 3062). If the root DSE
+   does not show it, a password change gets FAIL with Password
+   change is unsupported. Its behaviour is controlled by a list of
+   environmental variables:
 
            Variable        Description
    LDAP_HOSTS
