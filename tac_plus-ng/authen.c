@@ -1546,7 +1546,7 @@ static void do_ascii_login(tac_session *session)
     if (refuse_tac_session(session, info, pw_ix))
 	return;
 
-    if (!pwdat || (pwdat->type != S_permit)) {
+    if (!pwdat || (pwdat->type != S_permit) || session->challenge || session->passwd_oneshot) {
 	if (session->authen_data->msg) {
 	    session->password = session->authen_data->msg;
 	    session->authen_data->msg = NULL;
