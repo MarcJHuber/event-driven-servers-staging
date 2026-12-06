@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 88f7faf9964c134d5a5aec7bd8fb12b0c9ab8bcc $
+   $Id: 8f6b8c3090d4b813279297df5181c897485c094a $
      __________________________________________________________
 
    Table of Contents
@@ -3221,13 +3221,16 @@ int async 1
    Default: 0
    FLAG_AUTHORIZE_ONLY
 
-   Don't attempt to authenticate users.
+   When set, the back-end looks up users and groups in LDAP and
+   completes INFO requests. It passes other requests and their
+   LDAP attributes to the next MAVIS module without checking or
+   changing passwords.
 
    Default: unset
    TLS_OPTIONS
 
    Extra options for use with LDAPS or start_tls, in Perl hash
-   syntax. See the Net::LDLAP documentation for details.
+   syntax. See the Net::LDAP documentation for details.
 
    The back-end checks the certificate of the server (verify =>
    'require'), unless TLS_OPTIONS sets verify. Name the CA of the
@@ -3237,11 +3240,6 @@ int async 1
 
    Example: "sslversion => 'tlsv1_3'", "cafile =>
    '/path/to/ca.pem'"
-   FLAG_AUTHORIZE_ONLY
-
-   Don't attempt to authenticate users.
-
-   Default: unset
    LDAP_NESTED_GROUP_DEPTH
 
    Limit nested group lookups to the given value. Unlimited if
