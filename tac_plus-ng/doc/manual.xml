@@ -2052,6 +2052,12 @@ enable user acl = custom_enable_acl</screen>
                 will first retrieve the users' profile from the back-end and
                 then authenticate the user based on information eventually
                 found there.</para>
+            <para>In an <literal>MSCH</literal> reply, <literal>PASSWORD</literal>
+                can contain a hexadecimal NT password hash. Use the prefix
+                <literal>hashhash:</literal> when the value is PasswordHashHash,
+                the MD4 hash of the NT password hash. The
+                <literal>mavis_tacplus-ng_ntlmauth.pl</literal> adapter sets this
+                prefix for the session key from Samba.</para>
             <para>This directive implies <literal>user backend =
                 mavis</literal>.</para>
           </listitem>

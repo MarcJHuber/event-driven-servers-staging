@@ -562,6 +562,7 @@ static int query_mavis_auth_login(tac_session *session, void (*f)(tac_session *)
 {
     int res = !session->flag_mavis_auth
 	&& ((!session->user && (session->ctx->realm->mavis_login == TRISTATE_YES) && (session->ctx->realm->mavis_login_prefetch != TRISTATE_YES))
+	    || session->challenge || session->passwd_oneshot
 	    || (session->user && (pw_ix == PW_MAVIS || session->user->passwd[pw_ix]->type == S_mavis)));
     session->flag_mavis_auth = 1;
     if (res) {
@@ -949,7 +950,8 @@ static enum token check_access(tac_session *session, struct pwdat *pwdat, char *
 	}
 
 	session->password_bad = BISTATE_NO;
-	user_expiry_check(&res, session->user, hint);
+	if (res == S_permit)
+	    user_expiry_check(&res, session->user, hint);
 
 	if (resp && res != S_permit) {
 	    if (session->ctx->host->reject_banner)
@@ -1558,7 +1560,7 @@ static void do_ascii_login(tac_session *session)
 	    return;
 	}
 
-	if ((session->ctx->realm->chpass == TRISTATE_YES) && !session->challenge
+	if ((session->ctx->realm->chpass == TRISTATE_YES) && !session->challenge && !session->passwd_oneshot
 	    && (!session->user || ((session->user->chalresp != TRISTATE_YES) && !session->user->passwd_oneshot))
 	    && (!session->password[0] && (pw_ix == PW_MAVIS || (session->ctx->realm->mavis_userdb == TRISTATE_YES)))) {
 	    mem_free(session->mem, &session->password);
@@ -2956,11 +2958,15 @@ static void do_radius_login(tac_session *session)
 	u_char *data = session->radius_data->data + data_len;
 	u_char *data_end = session->radius_data->data + sizeof(session->radius_data->data);
 
-	myMD4_CTX md4_ctx;
-	MD4Init(&md4_ctx);
-	MD4Update(&md4_ctx, nt_hash, MSCHAP_NT_HASH_LEN);
 	u_char nt_hashhash[MSCHAP_NT_HASH_LEN];
-	MD4Final(nt_hashhash, &md4_ctx);
+	if (session->mschap.key_is_hashhash)
+	    memcpy(nt_hashhash, nt_hash, sizeof(nt_hashhash));
+	else {
+	    myMD4_CTX md4_ctx;
+	    MD4Init(&md4_ctx);
+	    MD4Update(&md4_ctx, nt_hash, MSCHAP_NT_HASH_LEN);
+	    MD4Final(nt_hashhash, &md4_ctx);
+	}
 
 
 	// MS-CHAP2-Success: 1 + 1 + 4 + 45 = 51
