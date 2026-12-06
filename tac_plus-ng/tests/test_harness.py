@@ -497,6 +497,15 @@ class NamespaceCollection(unittest.TestCase):
             return subprocess.run([runner, module, "-k", expression, "--collect-only", "-qq"],
                                   env=env, capture_output=True, text=True, timeout=30, check=False)
 
+    def test_selecting_a_namespace_runner_by_its_name(self):
+        for module, name in (("test_pammavis.py", "test_pam_tests_in_a_mount_namespace"),
+                             ("test_vrf.py", "test_vrf_tests_in_a_network_namespace")):
+            with self.subTest(module=module):
+                proc = self.collect(module, name)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                nodes = [line for line in proc.stdout.splitlines() if "::" in line]
+                self.assertEqual(nodes, [f"{module}::Namespace::{name}"])
+
     def test_selecting_an_inner_case_collects_its_namespace_runner(self):
         proc = self.collect("test_vrf.py", "test_listener_binds_into_the_vrf_once_it_exists")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

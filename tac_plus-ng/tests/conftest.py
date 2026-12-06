@@ -8,10 +8,13 @@ def pytest_collection_modifyitems(items):
     def namespace_runner(item):
         return getattr(getattr(item, "cls", None), "namespace_runner", None)
 
-    runners = {namespace_runner(item) for item in items} - {None}
+    inner_cases = [(item, runner) for item in items if (runner := namespace_runner(item)) is not None]
+    runners = {runner for _, runner in inner_cases}
     wrappers = {item.cls: item for item in items if getattr(item, "cls", None) in runners}
     if runners - wrappers.keys():
         raise pytest.UsageError("Select namespace test methods with -k, without a class or method node ID.")
+    for item, runner in inner_cases:
+        item.extra_keyword_matches.add(wrappers[runner].name)
     yield  # Let pytest apply its normal keyword selection to the inner cases.
 
     selected = {}
