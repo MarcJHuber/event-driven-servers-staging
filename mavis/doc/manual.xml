@@ -749,7 +749,8 @@ cache expire FTP = 0</screen>
               </para>
               <para>Set environment variables.</para>
               <para>If you set a variable more than once, the last value applies.</para>
-              <para>In <emphasis>tac_plus-ng</emphasis> context the value can be a type 6 or a tacng-crypt value.</para>
+              <para>A build of <emphasis>tac_plus-ng</emphasis> with OpenSSL can decrypt type 6 and tacng-crypt values.
+                See the <emphasis>tac_plus-ng</emphasis> manual for key placement and what happens when a value cannot be decrypted.</para>
             </listitem>
             <listitem>
               <para>
@@ -808,7 +809,8 @@ cache expire FTP = 0</screen>
               </para>
               <para>Set environment variables.</para>
               <para>If you set a variable more than once, the last value applies.</para>
-              <para>In <emphasis>tac_plus-ng</emphasis> context the value can be a type 6 or a tacng-crypt value.</para>
+              <para>A build of <emphasis>tac_plus-ng</emphasis> with OpenSSL can decrypt type 6 and tacng-crypt values.
+                See the <emphasis>tac_plus-ng</emphasis> manual for key placement and what happens when a value cannot be decrypted.</para>
             </listitem>
             <listitem>
               <para>
