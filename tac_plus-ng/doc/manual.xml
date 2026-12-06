@@ -4884,6 +4884,15 @@ int async 1
             </row>
             <row>
               <entry>
+                <literal>FLAG_AUTHORIZE_ONLY</literal>
+              </entry>
+              <entry>
+                <para>When set, the back-end looks up users and groups in LDAP and completes <literal>INFO</literal> requests. It passes other requests and their LDAP attributes to the next MAVIS module without checking or changing passwords.</para>
+                <para>Default: unset</para>
+              </entry>
+            </row>
+            <row>
+              <entry>
                 <literal>TLS_OPTIONS</literal>
               </entry>
               <entry>

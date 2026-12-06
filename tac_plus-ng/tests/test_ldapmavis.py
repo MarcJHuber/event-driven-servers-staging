@@ -1278,6 +1278,28 @@ class LdapPerl(LdapTests, DaemonTestCase):
             env.setdefault("LDAP_SKIP_STARTTLS", "1")
         return super().start(ldif, policy, tls, starttls, root_dse, module_config=module_config, **env)
 
+    def test_authorize_only_passes_credentials_to_the_next_backend(self):
+        slapd, d = self.start(policy=Stub.module(childs=(1, 1)), FLAG_AUTHORIZE_ONLY="1")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "otherpw"}, "carol": {"password": "otherpw", "new_password": "Newpass1"}})
+        for password, status in (("otherpw", "PASS"), ("alicepw", "FAIL"), ("wrong", "FAIL")):
+            with self.subTest(password=password), d.connect() as c:
+                r = c.pap("alice", password)
+                self.assertEqual(r.status_name, status, r)
+        with d.connect() as c:
+            r = c.ascii_login("alice", "otherpw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "netadmins in staff\n"), r)
+        with d.connect() as c:
+            r = c.ascii_login("carol", "", data=["otherpw", "Newpass1", "Newpass1"])
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual([entry["result"] for entry in stub.requests("CHPW", "carol")], ["ACK"])
+        self.assertEqual({dn for dn, _ in slapd.binds()}, {READER})
+
+    def test_authorize_only_requires_an_authenticating_backend(self):
+        slapd, d = self.start(FLAG_AUTHORIZE_ONLY="1")
+        self.assertEqual(self.login(d), "FAIL")
+        self.assertEqual({dn for dn, _ in slapd.binds()}, {READER})
+
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_starttls_by_default(self):
         """ldap://: StartTLS before all binds, also if the root DSE does not show StartTLS.
