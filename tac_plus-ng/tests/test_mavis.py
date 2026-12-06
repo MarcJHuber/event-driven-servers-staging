@@ -1430,6 +1430,25 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(c.mschap("alice", "apw").status_name, "FAIL")
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("INFO", "ACK"), ("MSCH", "ACK")])
 
+    @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
+    def test_cached_mschap_checks_account_expiry_in_the_auth_reply(self):
+        module = Stub.module(childs=(1, 1), script="""
+		script out {
+			if ($$TACTYPE == MSCH) {
+				set $$TACPROFILE = "{ valid until = 2001-01-01 }"
+			}
+		}
+""")
+        body = "\tmavis cache timeout = 120\n" + module + BACKEND + PERMIT
+        body += "\tms-chap backend = mavis prefetch\n"
+        body += "\trealm dev { mavis cache timeout = 60 ms-chap backend = mavis prefetch }\n"
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}}, result={"MSCH": "ACK"})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.mschap("alice", "apw").status_name, "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("INFO", "ACK"), ("MSCH", "ACK")])
+
     def test_password_change_cannot_replace_a_login_denial(self):
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
         d, stub = self.dev("\tmavis cache timeout = 120\n" + backend, "\t\tmavis cache timeout = 60\n")
