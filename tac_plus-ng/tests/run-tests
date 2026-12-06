@@ -109,7 +109,8 @@ command -v timeout >/dev/null 2>&1 && TIMEOUT="timeout ${TACTEST_TIMEOUT:-600}"
 START=$(now)
 set +e
 cd "$TESTS"
-$TIMEOUT python3 -m unittest discover -s "$TESTS" -t "$TESTS" -v "$@"
+#$TIMEOUT python3 -m unittest discover -s "$TESTS" -t "$TESTS" -v "$@"
+$TIMEOUT python3 "$TESTS/timing-runner.py" -v "$@"
 RC=$?
 set -e
 echo "run-tests: tests took $(( $(now) - START )) s, exit code $RC"
