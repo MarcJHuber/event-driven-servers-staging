@@ -1533,6 +1533,22 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(s.cont("otp").status_name, "PASS")
         self.assertEqual([e["type"] for e in stub.requests() if e["type"] != "INFO"], ["CHAL", "CHAL", "AUTH", "AUTH"])
 
+    def test_pending_challenge_rejects_notfound_after_a_cache_fill(self):
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis prefetch chalresp")
+        d, stub = self.dev("\tmavis cache timeout = 120\n" + backend, "\t\tmavis cache timeout = 60\n",
+                           users={"alice": {"password": "otp", "challenge": "next response"}})
+        with d.connect(listener="dev") as c:
+            session = c.session()
+            self.assertIn("next response", session.start(user="alice").server_msg)
+            stub.set(users={"alice": {"password": "reusable"}})
+            with d.connect(listener="dev") as other:
+                self.assertEqual(other.ascii_login("alice", "reusable").status_name, "PASS")
+            stub.set(users={"alice": {"password": "reusable"}}, result={"AUTH": "NOTFOUND"})
+            self.assertEqual(session.cont("reusable").status_name, "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests() if e["type"] != "INFO"],
+                         [("CHAL", "ACK"), ("CHAL", "ACK"), ("AUTH", "ACK"), ("AUTH", "NOTFOUND")])
+
+
     @needs_loopback_net
     def test_radius_chap_keeps_backend_error_for_an_expired_account(self):
         from tactest import radius
