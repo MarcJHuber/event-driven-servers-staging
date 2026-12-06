@@ -758,9 +758,14 @@ static int set_rad_user(tac_session *session, char *info)
 static void chap_helper(tac_session *session, enum token *res, enum hint_enum *hint, char **resp)
 {
     if (session->user) {
-	if (session->mavisauth_res != S_unknown)
+	if (session->mavisauth_res == S_permit) {
+	    // the MAVIS answer, too, goes through the ruleset
+	    *res = check_access(session, NULL, session->user->passwd[PW_CHAP]->value, hint, resp);
+	    user_expiry_check(res, session->user, hint);
+	} else if (session->mavisauth_res != S_unknown) {
 	    *res = session->mavisauth_res;
-	else if (session->user->passwd[PW_CHAP]->type != S_clear) {
+	    *hint = (*res == S_error) ? hint_backend_error : hint_failed;
+	} else if (session->user->passwd[PW_CHAP]->type != S_clear) {
 	    *hint = hint_no_cleartext;
 	} else {
 	    struct iovec iov[3] = {
@@ -851,6 +856,18 @@ static void do_chap(tac_session *session)
     char *info = "chap login";
     enum token res = S_deny;
 
+    if (session->authen_data->data_len < 2 + MD5_LEN) {
+	report_auth(session, info, hint_invalid_challenge_length, S_deny);
+	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL, NULL, 0, NULL, 0, 0);
+	return;
+    }
+    // mavis_lookup() sends these as AV_A_CHALLENGE, so set them before the first MAVIS query
+    session->chap.pppid = session->authen_data->data[0];
+    session->chap.challenge = session->authen_data->data + 1;
+    session->chap.challenge_len = session->authen_data->data_len - 1 - MD5_LEN;
+    session->chap.response = session->chap.challenge + session->chap.challenge_len;
+    session->chap.response_len = MD5_LEN;
+
     if (set_tac_user(session, info))
 	return;
 
@@ -866,14 +883,7 @@ static void do_chap(tac_session *session)
     enum hint_enum hint = hint_nosuchuser;
 
     char *resp = NULL;
-    if (session->authen_data->data_len > MD5_LEN) {
-	session->chap.pppid = session->authen_data->data[0];
-	session->chap.challenge = session->authen_data->data + 1;
-	session->chap.challenge_len = session->authen_data->data_len - 1 - MD5_LEN;
-	session->chap.response = session->chap.challenge + session->chap.challenge_len;
-	session->chap.response_len = MD5_LEN;
-	chap_helper(session, &res, &hint, &resp);
-    }
+    chap_helper(session, &res, &hint, &resp);
 
     authen_final(session, res, info, hint, resp, 0, NULL, 0);
 }
