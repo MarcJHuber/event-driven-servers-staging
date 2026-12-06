@@ -16,13 +16,17 @@ user under test, rescue is what tells a failed login from a backend
 error.
 """
 
+import functools
 import hashlib
 import os
 import re
 import select
+import shlex
+import shutil
 import socket
 import string
 import subprocess
+import tempfile
 import threading
 import unittest
 
@@ -107,6 +111,10 @@ tls-key-file {key}
 """
 
 NETADMINS_MOTD = "Member of netadmins.\n"
+
+# The radcli messages of a failed TLS start (lib/tls.c), through syslog with LOG_PERROR
+TLS_START_ERROR = r"error in certificate verification|error in handshake|cannot connect to"
+REQUEST = b"0 TACPLUS\n4 alice\n8 alicepw\n49 AUTH\n"
 
 # "mavis module = external-mt { exec = ... }" with radmavis-mt, or "external" with radmavis
 MODULE = string.Template("""
@@ -463,8 +471,7 @@ class RadiusTests(FailedLogin):
         """The backend exits when radcli cannot apply an option of the command line."""
         need_apply_config(self.BACKEND)
         conf = self.radcli_conf(self.start_server().udp_port)
-        request = b"0 TACPLUS\n4 alice\n8 alicepw\n49 AUTH\n"
-        p = exchange(self.BACKEND, conf, request, ["serv-type=bogus"])
+        p = exchange(self.BACKEND, conf, REQUEST, ["serv-type=bogus"])
         self.assertEqual((p.returncode, reply_pairs(p)), (255, None), p)
         self.assertIn(b"Applying the command line options failed.", p.stderr)
 
@@ -473,12 +480,25 @@ class RadiusTests(FailedLogin):
         need_apply_config(self.BACKEND)
         b = self.start_server("tls")
         conf = self.radcli_conf(b.ports.get("tls"), "tls")
-        request = b"0 TACPLUS\n4 alice\n8 alicepw\n49 AUTH\n"
-        p = exchange(self.BACKEND, conf, request, ["radius_timeout=2"])
+        p = exchange(self.BACKEND, conf, REQUEST, ["radius_timeout=2"])
         self.assertEqual(reply_pairs(p).get("6"), "ACK", p)
-        p = exchange(self.BACKEND, conf, request, ["tls-ca-file=" + self.tls_ca("other").cert])
+        p = exchange(self.BACKEND, conf, REQUEST, ["tls-ca-file=" + self.tls_ca("other").cert])
         self.assertEqual((p.returncode, reply_pairs(p)), (255, None), p)
         self.assertIn(b"Applying the command line options failed.", p.stderr)
+
+    def radcli_start_error(self, conf, reason):
+        """The backend exits at start. stderr has the radcli reason (LOG_PERROR only), then the backend line.
+
+        Returns stderr.
+        """
+        p = exchange(self.BACKEND, conf, REQUEST)
+        self.assertEqual((p.returncode, reply_pairs(p)), (255, None), p)
+        err = p.stderr.decode(errors="replace")
+        failed = err.find(f"Reading or applying {conf} failed. See the radcli log for details.\n")
+        self.assertGreater(failed, -1, err)
+        if log_perror():
+            self.assertRegex(err[:failed], r"radmavis\[\d+\]: radcli: .*(" + reason + ")")
+        return err
 
     def test_tls_server_not_trusted(self):
         """radcli does the TLS handshake when it reads its configuration: without trust in B, the backend exits.
@@ -487,14 +507,24 @@ class RadiusTests(FailedLogin):
         backend runs here without A.
         """
         b = self.start_server("tls")
-        request = b"0 TACPLUS\n4 alice\n8 alicepw\n49 AUTH\n"
         port = b.ports.get("tls")
-        p = exchange(self.BACKEND, self.radcli_conf(port, "tls"), request)
+        p = exchange(self.BACKEND, self.radcli_conf(port, "tls"), REQUEST)
         self.assertEqual(reply_pairs(p).get("6"), "ACK", p)
-        conf = self.radcli_conf(port, "tls", trust=self.tls_ca("other"))
-        p = exchange(self.BACKEND, conf, request)
-        self.assertEqual((p.returncode, reply_pairs(p)), (255, None), p)
-        self.assertIn(b"Parsing %s failed." % conf.encode(), p.stderr)
+        self.radcli_start_error(self.radcli_conf(port, "tls", trust=self.tls_ca("other")),
+                                "error in certificate verification|error in handshake")
+
+    def test_tls_server_down(self):
+        """The backend fails to start when it cannot connect to B."""
+        b = self.start_server("tls", check=False)
+        conf = self.radcli_conf(b.ports.get("tls"), "tls")
+        self.assertEqual(b.stop(remove=False), [])
+        self.radcli_start_error(conf, "cannot connect to")
+
+    def test_config_file_error(self):
+        """An unknown configuration keyword fails before TLS starts."""
+        conf = self.scratch_file("radiusclient.conf", "no-such-keyword yes\n")
+        err = self.radcli_start_error(conf, "unrecognized keyword: no-such-keyword")
+        self.assertNotRegex(err, TLS_START_ERROR)
 
     def test_server_stopped(self):
         """No answer from the RADIUS server is a backend error: the fallback-only user can log in."""
@@ -579,6 +609,84 @@ class Radmavis(RadiusTests, RadmavisTestCase):
     """The same tests with radmavis, in "mavis module = external"."""
 
     BACKEND = RADMAVIS
+
+
+def build_flags():
+    """The DEF and INC* flags of a run-tests build with matching compiler and configure settings.
+
+    The build directory is build/<OS><branch suffix> (print-builddir); run-tests installs into its tests-prefix.
+    """
+    build = os.path.dirname(prefix())
+    if os.path.basename(prefix()) != "tests-prefix" or os.path.dirname(build) != os.path.join(SOURCE, "build"):
+        return None
+    # Match the settings run-tests records when it builds and installs these binaries.
+    settings = " ".join(
+        f"{name}={os.environ.get(name, '')}" for name in ("CC", "TACTEST_CC", "TACTEST_CONFIGURE"))
+    try:
+        with open(os.path.join(build, "tests-build-flags")) as f:
+            if f.read().rstrip("\n") != settings:
+                return None
+        with open(os.path.join(SOURCE, "build", "Makefile.inc." + os.path.basename(build))) as f:
+            values = dict(line.rstrip("\n").split("=", 1) for line in f if "=" in line and not line.startswith("#"))
+    except FileNotFoundError:
+        return None
+    # as Makefile.inc: the generated headers (mavis/token.h) are in the build directory
+    return ["-I" + os.path.join(build, "mavis"), "-I" + build] + [
+        flag for key, value in values.items() if key == "DEF" or key.startswith("INC") for flag in shlex.split(value)]
+
+
+def c_compiler():
+    """The compiler command of the build (TACTEST_CC, else CC, else cc), or None if it is not there."""
+    cc = shlex.split(os.environ.get("TACTEST_CC") or os.environ.get("CC") or "cc")
+    return cc if shutil.which(cc[0]) else None
+
+
+@functools.cache
+def log_perror():
+    """True if syslog.h of the build defines LOG_PERROR, as the backends then copy the radcli messages to stderr.
+
+    None if the backend build flags or compiler are unavailable.
+    """
+    flags = build_flags()
+    if flags is None:
+        return None
+    cc = c_compiler()
+    if cc is None:
+        return None
+    with tempfile.TemporaryDirectory(prefix="tactest-logperror-") as tmp:
+        probe = os.path.join(tmp, "probe.c")
+        with open(probe, "w") as f:
+            f.write("#include <syslog.h>\n#ifndef LOG_PERROR\n#error no LOG_PERROR\n#endif\n")
+        p = subprocess.run([*cc, "-fsyntax-only", *flags, probe], capture_output=True, text=True,
+                           check=False)
+    if p.returncode and "no LOG_PERROR" not in p.stderr:
+        raise AssertionError(f"the LOG_PERROR probe did not compile: {p.stderr[-2000:]}")
+    return p.returncode == 0
+
+
+@unittest.skipUnless(os.path.exists(RADMAVIS) or os.path.exists(RADMAVIS_MT), "the build has no radmavis")
+class NoLogPerror(unittest.TestCase):
+    """LOG_PERROR is not POSIX, and some syslog.h files do not define it: the backends must compile without it."""
+
+    def test_backends_compile_without_log_perror(self):
+        flags = build_flags()
+        if flags is None:
+            self.skipTest("no build flags for TACTEST_PREFIX")
+        cc = c_compiler()
+        if cc is None:
+            self.skipTest("no C compiler")
+        with tempfile.TemporaryDirectory(prefix="tactest-logperror-") as tmp:
+            shim = os.path.join(tmp, "no_log_perror.h")
+            with open(shim, "w") as f:
+                f.write("#include <syslog.h>\n#undef LOG_PERROR\n")
+            for name, binary in (("radmavis.c", RADMAVIS), ("radmavis-mt.c", RADMAVIS_MT)):
+                if not os.path.exists(binary):
+                    continue
+                with self.subTest(source=name):
+                    source = os.path.join(SOURCE, "mavis", name)
+                    p = subprocess.run([*cc, "-fsyntax-only", "-include", shim, *flags, source],
+                                       capture_output=True, text=True, check=False)
+                    self.assertEqual(p.returncode, 0, p.stderr[-2000:])
 
 
 if __name__ == "__main__":
