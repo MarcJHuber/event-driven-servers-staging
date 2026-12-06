@@ -79,7 +79,8 @@ use Mavis;
 use Fcntl ':flock';
 
 my $hashid = ''; # DES
-my $have_crypt_passwd_xs;
+my $saltlen = 16;
+my $have_crypt_passwd_xs = eval { require Crypt::Passwd::XS; 1 };	# for the hashes that crypt(3) does not have, e.g. MD5 on OpenBSD
 
 my $flag_pwpolicy	= undef;
 my $shadow		= "/dev/null";
@@ -101,10 +102,11 @@ undef $mkpasswd unless -x $mkpasswd;
 
 if (crypt('test', '$1$q5/vUEsR$') eq '$1$q5/vUEsR$jVwHmEw8zAmgkjMShLBg/.') {
 	$hashid = '$1$'; # MD5
-} elsif (eval "require Crypt::Passwd::XS") {
-	import Crypt::Passwd::XS;
+} elsif (crypt('test', '$2b$04$q5/vUEsRq5/vUEsRq5/vUE') eq '$2b$04$q5/vUEsRq5/vUEsRq5/vU.50sJwvHMw78uSuxnGgbsWKccYKZMs6y') {
+	$hashid = '$2b$10$'; # bcrypt, the only hash of OpenBSD
+	$saltlen = 22;
+} elsif ($have_crypt_passwd_xs) {
 	$hashid = '$1$';	# MD5
-	$have_crypt_passwd_xs = 1;
 } elsif (!defined $mkpasswd) {
 	print STDERR "Your system doesn't support modern hashes. Please install the mkpasswd utility.\n";
 }
@@ -145,11 +147,12 @@ sub run_mkpasswd($) {
 }
 
 sub get_password_hash ($$) {
-	if ($have_crypt_passwd_xs) {
-			Crypt::Passwd::XS::crypt($_[0], $_[1]);
-	} else {
-			crypt($_[0], $_[1]);
-	}
+	my $hash = crypt($_[0], $_[1]);
+	my $id = $_[1] =~ /^(\$[^\$]*\$)/ ? $1 : substr($_[1], 0, 2);	# "$1$", or the salt of DES
+	# crypt(3) has no such hash: NULL (OpenBSD), a "*" failure token (libxcrypt, musl) or an other hash (musl DES, FreeBSD)
+	$hash = Crypt::Passwd::XS::crypt($_[0], $_[1])
+		if $have_crypt_passwd_xs && (!defined $hash || $hash =~ /^\*/ || index($hash, $id) != 0);
+	return $hash;
 }
 
 sub new_password_hash ($) {
@@ -162,7 +165,7 @@ sub new_password_hash ($) {
 			undef $mkpasswd;
 		}
 	}
-	my $salt = join '', map { ('.', '/', 0..9, 'A'..'Z', 'a'..'z')[ord($_) % 64] } split //, random_bytes(16);
+	my $salt = join '', map { ('.', '/', 0..9, 'A'..'Z', 'a'..'z')[ord($_) % 64] } split //, random_bytes($saltlen);
 
 	return get_password_hash($_[0], $hashid . $salt);
 }
@@ -252,7 +255,8 @@ while ($in = <>) {
 
 	$warn = 0 if $warn !~ /^\d+$/;
 
-	if (get_password_hash($V[AV_A_PASSWORD], $passwd) ne $passwd) {
+	# Reject empty fields and locked accounts before calling a hash function.
+	if ($passwd !~ /^[^*]/ || get_password_hash($V[AV_A_PASSWORD], $passwd) ne $passwd) {
 		$V[AV_A_USER_RESPONSE] = "Permission denied.";
 		goto fail;
 	}
@@ -304,6 +308,15 @@ while ($in = <>) {
 		goto fail if $#M + 1 != $#L;
 
 		my $encpw = new_password_hash ($V[AV_A_PASSWORD_NEW]);
+		if ($encpw =~ /^\$2/ && length($V[AV_A_PASSWORD_NEW]) > 72) {	# bcrypt reads only the first 72 bytes
+			$V[AV_A_USER_RESPONSE] = "Password must not be longer than 72 bytes.";
+			goto fail;
+		}
+		# no hash, or one that this script cannot check: libxcrypt fails for 512 bytes or more, MKPASSWD can use other hashes
+		if (!defined $encpw || $encpw !~ /^[^*]/ || get_password_hash($V[AV_A_PASSWORD_NEW], $encpw) ne $encpw) {
+			$V[AV_A_USER_RESPONSE] = "Password change failed.";
+			goto fail;
+		}
 
 		push @M, "$user:$encpw:$today:$minage:$maxage:$warn:$remainder";
 

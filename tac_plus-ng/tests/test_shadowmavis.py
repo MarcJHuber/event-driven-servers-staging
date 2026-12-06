@@ -1,8 +1,8 @@
 """mavis_tacplus_shadow.pl: the back-end for an /etc/shadow-like file, with the external module.
 
-The tests run the installed script with a crypt() that has no MD5 and
-without Crypt::Passwd::XS, as on a C library that does not support MD5
-hashes. The script then uses MKPASSWD for new hashes. The mkpasswd of
+The tests run the installed script with a crypt() that has neither MD5
+nor bcrypt, and without Crypt::Passwd::XS, as on a C library that
+supports neither (with bcrypt, as on OpenBSD, the script writes bcrypt). The script then uses MKPASSWD for new hashes. The mkpasswd of
 the tests makes SHA-512 hashes with a fixed salt.
 """
 
@@ -21,7 +21,7 @@ SALT = "$6$tactest$"
 # loaded with -M before the script compiles
 NO_MD5 = r"""package NoMd5;
 BEGIN {
-	*CORE::GLOBAL::crypt = sub ($$) { $_[1] =~ /^\$1\$/ ? '*0' : CORE::crypt($_[0], $_[1]) };
+	*CORE::GLOBAL::crypt = sub ($$) { $_[1] =~ /^\$(1|2[aby])\$/ ? '*0' : CORE::crypt($_[0], $_[1]) };
 	unshift @INC, sub { die "no Crypt::Passwd::XS\n" if $_[1] eq 'Crypt/Passwd/XS.pm'; return };
 }
 1;
@@ -31,7 +31,8 @@ MKPASSWD = """#!%s
 # mkpasswd --stdin
 chomp(my $p = <STDIN>);
 print crypt($p, q(%s)), "\\n";
-""" % (PERL, SALT)
+"""
+BCRYPT_SALT = "$2b$04$tactesttactesttactestu"
 
 POLICY = """
 	mavis module = external {
@@ -58,7 +59,7 @@ class NoMd5Crypt(DaemonTestCase):
     def setUp(self):
         super().setUp()
         self.lib = os.path.dirname(self.scratch_file("NoMd5.pm", NO_MD5))
-        self.mkpasswd = self.scratch_file("mkpasswd", MKPASSWD)
+        self.mkpasswd = self.scratch_file("mkpasswd", MKPASSWD % (PERL, SALT))
         os.chmod(self.mkpasswd, 0o755)
 
     def run_script(self, **env):
@@ -85,6 +86,39 @@ class NoMd5Crypt(DaemonTestCase):
         for password, status in (("newpw", "PASS"), ("oldpw", "FAIL")):
             with self.subTest(password=password), d.connect() as c:
                 self.assertEqual(c.pap("alice", password).status_name, status)
+
+    @unittest.skipUnless(sha512("x", BCRYPT_SALT).startswith(BCRYPT_SALT), "the crypt() of the C library has no bcrypt")
+    def test_password_change_to_bcrypt_longer_than_72_bytes_is_refused(self):
+        """bcrypt reads only the first 72 bytes: also an MKPASSWDMETHOD of bcrypt."""
+        today = int(time.time()) // 86400
+        old = "alice:%s:%d:0:99999:7:::\n" % (sha512("oldpw", "$6$old$"), today)
+        shadow = self.scratch_file("shadow", old)
+        mkpasswd = self.scratch_file("mkpasswd-bcrypt", MKPASSWD % (PERL, BCRYPT_SALT))
+        os.chmod(mkpasswd, 0o755)
+        d = self.start_daemon(POLICY % dict(shadow=shadow, extra='\t\tsetenv MKPASSWD = "%s"\n' % mkpasswd,
+                                            perl=PERL, lib=self.lib, script=SCRIPT))
+        new = "Newpass7" * 9 + "x"
+        with d.connect() as c:
+            r = c.ascii_login("alice", "", data=["oldpw", new, new])
+        self.assertEqual((r.status_name, r.server_msg), ("FAIL", "Password must not be longer than 72 bytes.\n"))
+        with open(shadow) as f:
+            self.assertEqual(f.read(), old)
+
+    @unittest.skipUnless(sha512("x", BCRYPT_SALT).startswith(BCRYPT_SALT), "the crypt() of the C library has no bcrypt")
+    def test_hash_of_mkpasswd_that_the_script_cannot_check_is_refused(self):
+        """MKPASSWD makes bcrypt, and the crypt() of the script (NoMd5) has no bcrypt: no one could log in."""
+        today = int(time.time()) // 86400
+        old = "alice:%s:%d:0:99999:7:::\n" % (sha512("oldpw", "$6$old$"), today)
+        shadow = self.scratch_file("shadow", old)
+        mkpasswd = self.scratch_file("mkpasswd-bcrypt", MKPASSWD % (PERL, BCRYPT_SALT))
+        os.chmod(mkpasswd, 0o755)
+        d = self.start_daemon(POLICY % dict(shadow=shadow, extra='\t\tsetenv MKPASSWD = "%s"\n' % mkpasswd,
+                                            perl=PERL, lib=self.lib, script=SCRIPT))
+        with d.connect() as c:
+            r = c.ascii_login("alice", "", data=["oldpw", "newpw", "newpw"])
+        self.assertEqual((r.status_name, r.server_msg), ("FAIL", "Password change failed.\n"))
+        with open(shadow) as f:
+            self.assertEqual(f.read(), old)
 
 
 if __name__ == "__main__":

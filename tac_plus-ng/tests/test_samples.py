@@ -17,11 +17,14 @@ import os
 import shutil
 import ssl
 import struct
+import subprocess
+import tempfile
 import time
 import unittest
+from typing import ClassVar
 
-from tactest import (SOURCE, Closed, DaemonTestCase, ProtocolError, Stub, features, needs_loopback_net, prefix, radius,
-                     sample, tacacs, tls)
+from tactest import (SOURCE, Closed, DaemonTestCase, ProtocolError, Stub, crypto, features, needs_loopback_net, prefix,
+                     radius, sample, tacacs, tls)
 
 STUB_EXEC = Stub.module().split("\n")[1:-2]     # the exec and setenv lines, without the "mavis module" block
 LISTENER = "listen { address = $address port = $port }\n$spawnd"
@@ -445,15 +448,17 @@ class ShadowSample(DaemonTestCase):
     """extra/tac_plus-ng.cfg-shadow: login passwords from mavis_tacplus_shadow.pl and a shadow file.
 
     The shadow line is the one of the comment in the sample: demo, "demopass", salt "demosalt".
+    A crypt(3) without MD5 (OpenBSD) gets a bcrypt hash of "demopass" instead.
     """
 
     KEY = "demo"
-    TEMPLATE = sample.template("extra/tac_plus-ng.cfg-shadow", [
+    TEMPLATE_EDITS = [
         ("listen = { port = 49 }", LISTENER.replace("listen {", "listen = {")),
         ('setenv SHADOWFILE = "/whereever/shadow"', 'setenv SHADOWFILE = "$tmp/shadow"'),
         ("exec = /usr/local/lib/mavis/mavis_tacplus_shadow.pl",
-         'exec = "%s"' % os.path.join(MAVIS_LIB, "mavis_tacplus_shadow.pl"))])
-    HASH = "$1$demosalt$utu9PObWiZWGFDLz4hWJe0"
+         'exec = "%s"' % os.path.join(MAVIS_LIB, "mavis_tacplus_shadow.pl"))]
+    TEMPLATE = sample.template("extra/tac_plus-ng.cfg-shadow", TEMPLATE_EDITS)
+    HASH = crypto.crypt("demopass", "$1$demosalt$", "$2b$04$demosaltdemosaltdemosu")
 
     @classmethod
     def setUpClass(cls):
@@ -501,6 +506,269 @@ class ShadowSample(DaemonTestCase):
         with open(os.path.join(self.daemon.tmp, "shadow")) as f:
             self.assertNotIn(self.HASH, f.read())
         self.assertEqual(self.connect().ascii_login("demo", "Newpass2").status_name, "PASS")
+
+
+MD5_HASH = "$1$demosalt$utu9PObWiZWGFDLz4hWJe0"     # MD5-crypt of "demopass" with the salt "demosalt"
+DES_HASH = "dewpGBnp4mui6"     # DES crypt(3) of "demopass" with the salt "de"
+# Use the same bcrypt probe as the shadow backend.
+HAVE_PERL_BCRYPT = HAVE_PERL and subprocess.check_output(
+    [PERL, "-e", 'print crypt("test", $ARGV[0]) // ""', "$2b$04$q5/vUEsRq5/vUEsRq5/vUE"],
+) == b"$2b$04$q5/vUEsRq5/vUEsRq5/vU.50sJwvHMw78uSuxnGgbsWKccYKZMs6y"
+
+
+# crypt(3) of OpenBSD: bcrypt only, NULL for other settings
+OPENBSD_CRYPT = """package openbsd_crypt;
+BEGIN { *CORE::GLOBAL::crypt = sub { $_[1] =~ /^\\$2b\\$/ ? CORE::crypt($_[0], $_[1]) : undef } }
+1;
+"""
+# crypt(3) without MD5 that returns the failure token of libxcrypt
+NOMD5_CRYPT = """package nomd5_crypt;
+BEGIN { *CORE::GLOBAL::crypt = sub { $_[1] =~ /^\\$1\\$/ ? "*0" : CORE::crypt($_[0], $_[1]) } }
+1;
+"""
+# crypt(3) of libxcrypt: "*0" for a password of 512 bytes or more
+LIBXCRYPT_CRYPT = """package libxcrypt_crypt;
+BEGIN { *CORE::GLOBAL::crypt = sub { length($_[0]) >= 512 ? "*0" : CORE::crypt($_[0], $_[1]) } }
+1;
+"""
+# crypt(3) of FreeBSD: DES gives "" for the empty setting
+FREEBSD_CRYPT = """package freebsd_crypt;
+BEGIN { *CORE::GLOBAL::crypt = sub { $_[1] eq "" ? "" : CORE::crypt($_[0], $_[1]) } }
+1;
+"""
+# crypt(3) that hashes an MD5 setting with DES, as musl does for a setting it does not know
+DES_FOR_MD5_CRYPT = """package des_for_md5_crypt;
+BEGIN { *CORE::GLOBAL::crypt = sub { $_[1] =~ /^\\$1\\$/ ? "\\$1" . "x" x 11 : CORE::crypt($_[0], $_[1]) } }
+1;
+"""
+NO_CRYPT_PASSWD_XS = """package no_crypt_passwd_xs;
+BEGIN { unshift @INC, sub { die "no Crypt::Passwd::XS\\n" if $_[1] eq "Crypt/Passwd/XS.pm"; return } }
+1;
+"""
+# Crypt::Passwd::XS (CPAN) with MD5 and DES; a table, as crypt(3) of OpenBSD cannot make these hashes
+CRYPT_PASSWD_XS_TABLE = """package Crypt::Passwd::XS;
+my %%hash = ("\\$1\\$demosalt\\$" => '%s', "de" => '%s');
+sub crypt { my ($s) = $_[1] =~ /^(\\$1\\$demosalt\\$|de)/; $_[0] eq "demopass" && $s ? $hash{$s} : "*0" }
+1;
+""" % (MD5_HASH, DES_HASH)
+# crypt(3) of FreeBSD without DES: the default hash (SHA-512) for a DES setting
+NO_DES_CRYPT = """package no_des_crypt;
+BEGIN { *CORE::GLOBAL::crypt = sub { $_[1] =~ /^\\$/ ? CORE::crypt($_[0], $_[1]) : "\\$6\\$" . "x" x 20 } }
+1;
+"""
+# Crypt::Passwd::XS without the hash of the setting, as 0.601 without yescrypt
+CRYPT_PASSWD_XS_NONE = """package Crypt::Passwd::XS;
+sub crypt { "*0" }
+1;
+"""
+
+
+class ShadowSampleWithPerlFakes(DaemonTestCase):
+    """extra/tac_plus-ng.cfg-shadow with the Perl modules of MODULES in PERL5LIB and PERL5OPT."""
+
+    KEY = "demo"
+    MODULES = {}
+    PERL5OPT = None
+    HASH = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.perl = tempfile.mkdtemp(prefix="tactest-perl-")
+        for name, text in cls.MODULES.items():
+            os.makedirs(os.path.dirname(os.path.join(cls.perl, name)), exist_ok=True)
+            with open(os.path.join(cls.perl, name), "w") as f:
+                f.write(text)
+        shadowfile = 'setenv SHADOWFILE = "/whereever/shadow"'
+        env = 'setenv SHADOWFILE = "$tmp/shadow"\n\t\tsetenv PERL5LIB = "%s"' % cls.perl
+        if cls.PERL5OPT:
+            env += '\n\t\tsetenv PERL5OPT = "%s"' % cls.PERL5OPT
+        edits = [e for e in ShadowSample.TEMPLATE_EDITS if e[0] != shadowfile]
+        cls.TEMPLATE = sample.template("extra/tac_plus-ng.cfg-shadow", edits + [(shadowfile, env)])
+        try:
+            super().setUpClass()
+        except Exception:
+            shutil.rmtree(cls.perl, True)
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            super().tearDownClass()
+        finally:
+            shutil.rmtree(cls.perl, True)
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.daemon.tmp, "shadow"), "w") as f:
+            f.write("demo:%s:%d:0:99999:7:::\n" % (self.HASH, time.time() // 86400))
+
+    def shadow(self):
+        with open(os.path.join(self.daemon.tmp, "shadow")) as f:
+            return f.read()
+
+
+@unittest.skipUnless(HAVE_PERL, "needs perl and the installed Mavis.pm")
+class ShadowSampleLockedWithCryptPasswdXs(ShadowSampleWithPerlFakes):
+    """The shadow backend must refuse a disabled entry without hashing it."""
+
+    MODULES: ClassVar = {
+        "openbsd_crypt.pm": OPENBSD_CRYPT,
+        "Crypt/Passwd/XS.pm": """package Crypt::Passwd::XS;
+sub crypt {
+    open(my $marker, ">", __FILE__ . ".called") or die $!;
+    close($marker);
+    return undef;
+}
+1;
+""",
+    }
+    PERL5OPT = "-Mopenbsd_crypt"
+    HASH = "*"
+
+    def test_locked_shadow_entry_is_not_hashed(self):
+        self.assertEqual(self.connect().ascii_login("demo", "demopass").status_name, "FAIL")
+        self.assertFalse(os.path.exists(os.path.join(self.perl, "Crypt/Passwd/XS.pm.called")))
+
+
+@unittest.skipUnless(HAVE_PERL, "needs perl and the installed Mavis.pm")
+class ShadowSampleOpenBsdWithCryptPasswdXs(ShadowSampleWithPerlFakes):
+    """extra/tac_plus-ng.cfg-shadow where crypt(3) has bcrypt only, with Crypt::Passwd::XS installed.
+
+    The script took bcrypt for new hashes, and then did not load Crypt::Passwd::XS: crypt(3) checked
+    the existing MD5 hashes, and no user with one could log in. Fakes of both stand in (PERL5OPT).
+    """
+
+    MODULES = {"openbsd_crypt.pm": OPENBSD_CRYPT, "Crypt/Passwd/XS.pm": CRYPT_PASSWD_XS_TABLE}
+    PERL5OPT = "-Mopenbsd_crypt"
+    HASH = MD5_HASH
+
+    def test_login_with_an_md5_hash(self):
+        self.assertEqual(self.connect().ascii_login("demo", "demopass").status_name, "PASS")
+        self.assertEqual(self.connect().ascii_login("demo", "wrong").status_name, "FAIL")
+
+    @unittest.skipUnless(HAVE_PERL_BCRYPT, "Perl crypt(3) has no bcrypt")
+    def test_new_hash_is_bcrypt(self):
+        r = self.connect().ascii_login("demo", "", data=["demopass", "Newpass3", "Newpass3"])
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "Password change was successful.\n"))
+        self.assertRegex(self.shadow(), r"^demo:\$2b\$10\$")
+        self.assertEqual(self.connect().ascii_login("demo", "Newpass3").status_name, "PASS")
+
+    @unittest.skipUnless(HAVE_PERL_BCRYPT, "Perl crypt(3) has no bcrypt")
+    def test_new_password_longer_than_72_bytes_is_refused(self):
+        """bcrypt reads only the first 72 bytes: any password with the same 72 bytes would match."""
+        new = "Newpass4" * 9 + "x"
+        r = self.connect().ascii_login("demo", "", data=["demopass", new, new])
+        self.assertEqual((r.status_name, r.server_msg), ("FAIL", "Password must not be longer than 72 bytes.\n"))
+        self.assertIn(MD5_HASH, self.shadow())
+        r = self.connect().ascii_login("demo", "", data=["demopass", new[:72], new[:72]])
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "Password change was successful.\n"))
+        self.assertEqual(self.connect().ascii_login("demo", new[:72]).status_name, "PASS")
+
+
+@unittest.skipUnless(HAVE_PERL, "needs perl and the installed Mavis.pm")
+class ShadowSampleWithCryptPasswdXs(ShadowSampleWithPerlFakes):
+    """extra/tac_plus-ng.cfg-shadow with Crypt::Passwd::XS installed: crypt(3) keeps the hashes it has.
+
+    The script sent every hash but bcrypt to Crypt::Passwd::XS, and that has no yescrypt (0.601).
+    """
+
+    MODULES = {"Crypt/Passwd/XS.pm": CRYPT_PASSWD_XS_NONE}
+    HASH = crypto.crypt("demopass", "$y$j9T$demosalt$", "$2b$04$demosaltdemosaltdemosu", "$1$demosalt$")
+
+    def test_login_with_a_hash_of_crypt3(self):
+        self.assertEqual(self.connect().ascii_login("demo", "demopass").status_name, "PASS")
+        self.assertEqual(self.connect().ascii_login("demo", "wrong").status_name, "FAIL")
+
+    def test_login_with_a_2x_bcrypt_hash(self):
+        try:
+            hashed = crypto.crypt("demopass", "$2x$04$demosaltdemosaltdemosu")
+        except RuntimeError:
+            hashed = ""
+        if not hashed.startswith("$2x$"):     # FreeBSD can give its default hash
+            self.skipTest("crypt(3) has no $2x$")
+        with open(os.path.join(self.daemon.tmp, "shadow"), "w") as f:
+            f.write("demo:%s:%d:0:99999:7:::\n" % (hashed, time.time() // 86400))
+        self.assertEqual(self.connect().ascii_login("demo", "demopass").status_name, "PASS")
+
+    def test_password_change_with_crypt3(self):
+        r = self.connect().ascii_login("demo", "", data=["demopass", "Newpass5", "Newpass5"])
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "Password change was successful.\n"))
+        self.assertNotRegex(self.shadow(), r"^demo:\*")
+        self.assertEqual(self.connect().ascii_login("demo", "Newpass5").status_name, "PASS")
+        self.assertEqual(self.connect().ascii_login("demo", "wrong").status_name, "FAIL")
+
+
+@unittest.skipUnless(HAVE_PERL, "needs perl and the installed Mavis.pm")
+class ShadowSampleOpenBsd(ShadowSampleWithPerlFakes):
+    """extra/tac_plus-ng.cfg-shadow where crypt(3) has bcrypt only, without Crypt::Passwd::XS."""
+
+    MODULES = {"openbsd_crypt.pm": OPENBSD_CRYPT, "no_crypt_passwd_xs.pm": NO_CRYPT_PASSWD_XS}
+    PERL5OPT = "-Mopenbsd_crypt -Mno_crypt_passwd_xs"
+    HASH = ""
+
+    def test_empty_hash_field_matches_no_password(self):
+        """crypt(3) of OpenBSD returns NULL for the empty setting, and undef was equal to the empty field."""
+        self.assertEqual(self.connect().ascii_login("demo", "demopass").status_name, "FAIL")
+
+
+@unittest.skipUnless(HAVE_PERL, "needs perl and the installed Mavis.pm")
+class ShadowSampleFreeBsd(ShadowSampleOpenBsd):
+    """extra/tac_plus-ng.cfg-shadow where crypt(3) returns "" for the empty setting (DES of FreeBSD)."""
+
+    MODULES = {"freebsd_crypt.pm": FREEBSD_CRYPT, "no_crypt_passwd_xs.pm": NO_CRYPT_PASSWD_XS}
+    PERL5OPT = "-Mfreebsd_crypt -Mno_crypt_passwd_xs"
+
+
+@unittest.skipUnless(HAVE_PERL, "needs perl and the installed Mavis.pm")
+class ShadowSampleCryptFailure(ShadowSampleWithPerlFakes):
+    """extra/tac_plus-ng.cfg-shadow where crypt(3) cannot hash the new password."""
+
+    MODULES = {"libxcrypt_crypt.pm": LIBXCRYPT_CRYPT, "no_crypt_passwd_xs.pm": NO_CRYPT_PASSWD_XS}
+    PERL5OPT = "-Mlibxcrypt_crypt -Mno_crypt_passwd_xs"
+    HASH = ShadowSample.HASH
+
+    def test_password_change_is_refused(self):
+        """The script stored the "*0" failure token as the new hash, and the user could not log in."""
+        new = "Newpass6" * 64
+        r = self.connect().ascii_login("demo", "", data=["demopass", new, new])
+        self.assertEqual((r.status_name, r.server_msg), ("FAIL", "Password change failed.\n"))
+        self.assertIn(self.HASH, self.shadow())
+        self.assertEqual(self.connect().ascii_login("demo", "demopass").status_name, "PASS")
+
+
+@unittest.skipUnless(HAVE_PERL, "needs perl and the installed Mavis.pm")
+class ShadowSampleNoMd5WithCryptPasswdXs(ShadowSampleWithPerlFakes):
+    """extra/tac_plus-ng.cfg-shadow where crypt(3) returns a failure token for MD5, with Crypt::Passwd::XS."""
+
+    MODULES = {"nomd5_crypt.pm": NOMD5_CRYPT, "Crypt/Passwd/XS.pm": CRYPT_PASSWD_XS_TABLE}
+    PERL5OPT = "-Mnomd5_crypt"
+    HASH = MD5_HASH
+
+    def test_login_with_an_md5_hash(self):
+        self.assertEqual(self.connect().ascii_login("demo", "demopass").status_name, "PASS")
+        self.assertEqual(self.connect().ascii_login("demo", "wrong").status_name, "FAIL")
+
+
+@unittest.skipUnless(HAVE_PERL, "needs perl and the installed Mavis.pm")
+class ShadowSampleDesForMd5WithCryptPasswdXs(ShadowSampleNoMd5WithCryptPasswdXs):
+    """extra/tac_plus-ng.cfg-shadow where crypt(3) gives a DES hash for an MD5 setting, with Crypt::Passwd::XS."""
+
+    MODULES = {"des_for_md5_crypt.pm": DES_FOR_MD5_CRYPT, "Crypt/Passwd/XS.pm": CRYPT_PASSWD_XS_TABLE}
+    PERL5OPT = "-Mdes_for_md5_crypt"
+
+
+
+@unittest.skipUnless(HAVE_PERL, "needs perl and the installed Mavis.pm")
+class ShadowSampleNoDesWithCryptPasswdXs(ShadowSampleWithPerlFakes):
+    """extra/tac_plus-ng.cfg-shadow where crypt(3) gives SHA-512 for a DES setting, with Crypt::Passwd::XS."""
+
+    MODULES = {"no_des_crypt.pm": NO_DES_CRYPT, "Crypt/Passwd/XS.pm": CRYPT_PASSWD_XS_TABLE}
+    PERL5OPT = "-Mno_des_crypt"
+    HASH = DES_HASH
+
+    def test_login_with_a_des_hash(self):
+        self.assertEqual(self.connect().ascii_login("demo", "demopass").status_name, "PASS")
+        self.assertEqual(self.connect().ascii_login("demo", "wrong").status_name, "FAIL")
 
 
 class TlsSampleCase(DaemonTestCase):
