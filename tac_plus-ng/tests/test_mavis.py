@@ -1694,6 +1694,37 @@ class TacauthLimitInterimSkip(DaemonTestCase):
         self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("bob", "NAK"), ("carol", "NAK")])
 
 
+class InterimReturn(DaemonTestCase):
+    """ "return" in "script interim" keeps the answer away from the module, also when it comes back later.
+
+    The external module delivers its answer through Mavis_send(), and there
+    "return" went on to mavis_recv_out(). Mavis_recv() already skips it.
+    """
+
+    CONFIG = None
+
+    def test_cache_does_not_keep_an_answer_after_return(self):
+        cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, cache)
+        d = self.start_daemon('''
+	mavis module = tacinfo_cache {
+		directory = "%s"
+		script interim { if ($$TACTYPE == AUTH) return }
+		script out { if ($$TACTYPE == AUTH) set $$RESULT = NAK }
+	}
+''' % cache + Stub.module(childs=(1, 1)) + BACKEND + SHELL_BY_GROUP)
+        stub = Stub(d)
+        for group in ("staff", "admins"):
+            stub.set(users={"alice": {"password": "pw", "member": [group]}})
+            if group == "admins":
+                with d.connect() as c:
+                    self.assertEqual(c.pap("alice", "pw").status_name, "FAIL", "no script out")
+            with d.connect() as c:
+                r = c.author("alice", ["service=shell", "cmd="])
+            self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=1"]), group)
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "AUTH"])
+
+
 SHELL_BY_GROUP = """
 	group staff { }
 	group admins { }
