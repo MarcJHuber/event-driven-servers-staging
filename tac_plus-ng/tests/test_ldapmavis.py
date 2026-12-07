@@ -2122,6 +2122,7 @@ class LdapPython(LdapTests, DaemonTestCase):
     STARTTLS = {"LDAP_SKIP_STARTTLS": None}
     exe = None
     SCOPES = ("SUBTREE", "LEVEL", "BASE")
+    LITERAL_STAR_USER = "PASS"
 
     def module(self, url, extra):
         command = f'"{self.exe}" "python3"' if self.exe else f'"{PYTHON}" "python3" "{LDAP_PYTHON}"'
@@ -2139,15 +2140,6 @@ class LdapPython(LdapTests, DaemonTestCase):
     @unittest.skip("without the root DSE the Python back-end does not use the generic server type")
     def test_no_root_dse(self):
         pass
-
-    def test_filter_characters_in_the_user_name(self):
-        """As in LdapTests, with the user name "*" last: this back-end answers ERROR for it (fallback period)."""
-        _, d = self.start(ldif=person("alic*"), policy="\tacl any-user { permit }\n\tmavis user filter = any-user\n")
-        # "*" last: its ERROR starts the fallback period
-        logins = (("alic*", "alicepw", "FAIL"), ("alic*", "alic*pw", "PASS"), ("*", "alicepw", "FAIL"))
-        for user, password, status in logins:
-            with self.subTest(user=user, password=password), d.connect() as c:
-                self.assertEqual(c.pap(user, password).status_name, status)
 
     @staticmethod
     def TRUST(cafile):
@@ -2462,6 +2454,18 @@ class LdapPython(LdapTests, DaemonTestCase):
         with d.connect() as c:
             self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
         self.assertNotIn(ALICE, [dn for dn, _ in slapd.binds()])
+
+    def test_invalid_user_name(self):
+        """A user name with a filter character: FAIL, not a back-end error, so no fallback for the next logins."""
+        _, d = self.start()
+        # the daemon refuses "(", "*" and others before MAVIS; valid() checks the first character only
+        for user in ("x,y", "x&y", ",x", "&x"):
+            with self.subTest(user=user), d.connect() as c:
+                self.assertEqual(c.pap(user, "alicepw").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
 
     def test_connect_timeout(self):
         """LDAP_CONNECT_TIMEOUT from the configuration reaches ldap3 as a number of seconds."""
