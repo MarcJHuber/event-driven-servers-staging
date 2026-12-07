@@ -51,6 +51,8 @@ State, all keys optional:
                         "new_password": str, "challenge": str,
                         "profile": the user profile (AV_A_TACPROFILE) as it is,
                         "expiry": the password expiry, seconds since the epoch}}
+  realm_users   {realm: user table as in "users"}. Select the table by AV_A_REALM.
+                Use "users" if the realm has no table.
   hosts         {address: the host profile (AV_A_TACPROFILE) as it is}
   result        {key: "ACK" | "NAK" | "NOTFOUND" | "ERROR" | "ACK_DOWN"}; the first of
                 "<user>:<TYPE>", "<user>", "<TYPE>", "*" decides, TYPE
@@ -79,7 +81,8 @@ State, all keys optional:
 Without a forced result: an unknown user is NOTFOUND; INFO is ACK with
 the user's attributes; CHAL is ACK with them and the user's "challenge"
 (AV_A_CHALLENGE); AUTH and CHPW are ACK if the password matches,
-else NAK; HOST is ACK with the profile of a known address; DACL is ACK
+else NAK; CHAP verifies the response against the user's password;
+HOST is ACK with the profile of a known address; DACL is ACK
 for a name in "dacls"; other request types are NOTFOUND. A CHPW for a
 user with "new_password" is ACK only if the new password is that one
 too, and its journal entry has "new_password": true or false (never the
@@ -93,6 +96,7 @@ that the request had from an earlier module, or null), in_member (the
 TACMEMBER that it had, or null). Never the password.
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -189,6 +193,17 @@ def _forced(state, user, tactype):
     return None
 
 
+def _chap_result(challenge_response, password):
+    try:
+        ppp_id, challenge, response = (bytes.fromhex(part) for part in (challenge_response or "").split())
+    except ValueError:
+        return "ERROR"
+    if len(ppp_id) != 1 or len(response) != 16:
+        return "ERROR"
+    digest = hashlib.md5(ppp_id + password.encode() + challenge).digest()
+    return "ACK" if digest == response else "NAK"
+
+
 def serve(libdir):
     sys.path.insert(0, libdir)
     import mavis as M
@@ -210,13 +225,16 @@ def serve(libdir):
         av = d.av_pairs
         user, tactype = av.get(M.AV_A_USER, ""), av.get(M.AV_A_TACTYPE, "")
         realm = av.get(M.AV_A_REALM, "")
-        known = state.get("users", {}).get(user)
+        users = state.get("realm_users", {}).get(realm, state.get("users", {}))
+        known = users.get(user)
         host = state.get("hosts", {}).get(user) if tactype == "HOST" else None
         result = _forced(state, user, tactype)
         dacl = state.get("dacls", {}).get(user) if tactype == "DACL" else None
         if result is None:
             if host is not None or dacl is not None:
                 result = "ACK"
+            elif known is not None and tactype == "CHAP" and "password" in known:
+                result = _chap_result(av.get(M.AV_A_CHALLENGE), known["password"])
             elif known is None or tactype not in ("INFO", "CHAL", "AUTH", "CHPW"):
                 result = "NOTFOUND"
             elif tactype in ("INFO", "CHAL") or av.get(M.AV_A_PASSWORD) == known.get("password"):
