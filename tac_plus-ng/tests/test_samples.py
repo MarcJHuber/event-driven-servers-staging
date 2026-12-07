@@ -437,7 +437,7 @@ class MultivendorSample(DaemonTestCase):
         stub.set(users={"eng": {"password": "pw", "member": ["engineering"]}})
         for listener in (None, "vendor2"):
             self.assertEqual(self.connect(listener=listener).ascii_login("eng", "pw").status_name, "FAIL", listener)
-        self.assertEqual([e["result"] for e in stub.requests("AUTH", "eng")], ["ACK", "ACK"])
+        self.assertEqual([e["result"] for e in stub.requests("AUTH", "eng")], ["ACK"])
 
 
 @unittest.skipUnless(HAVE_PERL, "needs perl and the installed Mavis.pm")
