@@ -2171,17 +2171,34 @@ class LdapPerl(LdapPosixTests, LdapTests, DaemonTestCase):
         return MODULE.substitute(module="external", url=url, base=BASE, uid="%s", extra=extra,
                                  exec=perl_exec(self, LDAP_PERL, self.stderr_log))
 
-    @unittest.skip("the back-end reads only the form YYYYMMDDHHMMSSZ of krbPasswordExpiration")
-    def test_krb_password_expiration_format(self):
-        pass
-
-    def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", acl="", *, sizelimit="unlimited",
-              module_config="", **env):
+    def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", acl="", access=ACCESS, *,
+              sizelimit="unlimited", module_config="", **env):
         """LdapTests.start(); a slapd without TLS gets LDAP_SKIP_STARTTLS=1, unless env sets it (None: not set)."""
         if not tls:
             env.setdefault("LDAP_SKIP_STARTTLS", "1")
-        return super().start(ldif, policy, tls, starttls, root_dse, acl=acl, sizelimit=sizelimit,
+        return super().start(ldif, policy, tls, starttls, root_dse, access, acl=acl, sizelimit=sizelimit,
                              module_config=module_config, **env)
+
+    def capture_stderr(self, name):
+        """The next start() writes the stderr of the back-end to the file name; returns its path."""
+        self.stderr_log = self.scratch_file(name + ".log", "")
+        return self.stderr_log
+
+    def test_krb_password_expiration_long_fraction(self):
+        """A fraction of two million digits: the back-end reads it with an address space of 200 MB."""
+        now = int(time.time())
+        t = now + DAY + (now % 3600 % 9 == 0)
+        value = long_fraction(t)[:-1] + "0" * 2000000 + "Z"
+        wrapper = self.scratch_file("limit.sh", f'#!/bin/sh\nulimit -v 200000\nexec "{PERL}" "{LDAP_PERL}"\n')
+        os.chmod(wrapper, 0o755)
+        self.module = lambda url, extra: MODULE.substitute(module="external", url=url, base=BASE, uid="%s",
+                                                           extra=extra, exec=f'"{wrapper}" "limit.sh"')
+        _, d = self.start(ldif=person("lisa", f"objectClass: extensibleObject\nkrbPasswordExpiration: {value}\n"),
+                          settings='\tpassword expiry warning = 3d\n\tmessage PASSWORD_EXPIRES = "expires %s"\n',
+                          access=ACCESS + "\n" + krb_schema())
+        with d.connect(timeout=30.0) as c:
+            r = c.ascii_login("lisa", "lisapw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", f"expires {t}\n"), r)
 
     def test_authorize_only_passes_credentials_to_the_next_backend(self):
         slapd, d = self.start(policy=Stub.module(childs=(1, 1)), FLAG_AUTHORIZE_ONLY="1")
