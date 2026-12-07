@@ -96,7 +96,9 @@ static void mavis_switch(tac_session *session, av_ctx *avc, int result)
 	    }
 	}
 	av_free_private(avc);
-	if (session->user && !malformed) {
+	// as a cached user, a session-specific user of a realm with a cache period keeps the attributes of its answer
+	int keep = session->user && session->user->avc && session->user_is_session_specific && session->user->realm->caching_period;
+	if (session->user && !malformed && !keep) {
 	    if (session->user->avc)
 		av_free(session->user->avc);
 	    session->user->avc = avc;
@@ -333,6 +335,9 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	(t = av_get(avc, AV_A_TIMESTAMP)) && (atoi(t) == session->session_id))
 	result = av_get(avc, AV_A_RESULT);
 
+    // the profile of a user who must change the password stays in the session only
+    int info_mustchange = !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO) && av_get(avc, AV_A_PASSWORD_MUSTCHANGE);
+
     // password changes are supported for ASCII login and CHPASS only
     if (result && !strcmp(result, AV_V_RESULT_OK) && av_get(avc, AV_A_PASSWORD_MUSTCHANGE) && !session->passwd_changeable) {
 	if (strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO)) {
@@ -350,7 +355,9 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	if (!strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_MFA))
 	    session->mavisauth_res = S_permit;
 
-	tac_user *u = lookup_user(session);
+	// a session-specific user of a realm with a cache period is the cached user of this session only
+	tac_user *u = (session->user_is_session_specific && session->user && session->user->realm->caching_period)
+	    ? session->user : lookup_user(session);
 
 	if (u)
 	    r = u->realm;
@@ -364,9 +371,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 				      || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO)))) {
 		struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1 };
 
-		// a session-specific user before stays held until the end of the session
-		if (!r->caching_period)
-		    session->user = NULL;
+		// mavis_switch() keeps only a session-specific user, it stays held until the end of the session
+		session->user = NULL;
 
 		u = new_user(session->username.txt, S_mavis, r);
 		if (r->usertable) {
@@ -425,7 +431,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		    default:;
 		    }
 
-		if (r->caching_period) {
+		if (r->caching_period && !info_mustchange) {
 		    if (!r->usertable)
 			r->usertable = RB_tree_new(compare_name, (void (*)(void *)) free_user);
 		    RB_insert(r->usertable, u);
