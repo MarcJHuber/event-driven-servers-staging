@@ -212,8 +212,18 @@ int main(int argc, char **argv)
 		rc_avpair_add(rh, &send, PW_USER_PASSWORD, pass, -1, 0);
 		service = PW_AUTHENTICATE_ONLY;
 		rc_avpair_add(rh, &send, PW_SERVICE_TYPE, &service, -1, 0);
+#ifdef WITH_RADCLI
 		*buf = 0;
+#else
+		strcpy(buf, "-");	// freeradius-client clears it for a reply that passes the check, and adds "\n" to each message
+#endif
 		result = rc_auth(rh, 0, send, &received, buf);
+#ifndef WITH_RADCLI
+		if (!strcmp(buf, "-"))
+		    *buf = 0;
+		else if (result != OK_RC && result != REJECT_RC)
+		    result = BADRESP_RC;	// a server sent a challenge: the TIMEOUT_RC of the next server is no backend failure
+#endif
 		if (*buf)
 		    printf("%d %s\n", AV_A_COMMENT, buf);
 		if (received && !mfa && (group_attribute_name || group_attribute > -1)) {
@@ -256,12 +266,16 @@ int main(int argc, char **argv)
 	    case REJECT_RC:
 #ifdef WITH_RADCLI		/* freeradius-client has no CHALLENGE_RC */
 	    case CHALLENGE_RC:	// radmavis can't relay a challenge
+#else
+	    case BADRESP_RC:	// freeradius-client: a challenge, or a reply that fails the check
 #endif
 		printf("%d %s\n", AV_A_RESULT, AV_V_RESULT_FAIL);
 		printf("=%d\n", MAVIS_FINAL);
 		break;
 	    case TIMEOUT_RC:
+#ifdef WITH_RADCLI
 	    case BADRESP_RC:
+#endif
 	    case ERROR_RC:
 		printf("%d %s\n", AV_A_RESULT, AV_V_RESULT_ERROR);
 		printf("=%d\n", MAVIS_FINAL);
