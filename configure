@@ -253,7 +253,7 @@ $hint = "(Called without arguments. \"--help\" will display the command line opt
 
 while ($#ARGV > -1) {
 	# --with-freeradius* is an alias of --with-freeradius-client*
-	$ARGV[0] =~ s/-freeradius(-client)?(?=-|=|$)/-freeradius_client/;
+	$ARGV[0] =~ s/^(--with(?:out)?-freeradius)(?:-client)?(?=-|=|$)/$1_client/;
 	if ($ARGV[0] =~ /^(--[^=]+)=(.*)$/) {
 		$A{$1} = $2;
 	} elsif ($ARGV[0] =~ /^--([^-]+-[^-]+|debug|asan)$/) {
