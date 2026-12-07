@@ -1661,6 +1661,32 @@ class TacauthLimitInterimSkip(DaemonTestCase):
                 self.assertEqual(c.pap(user, "wrong").status_name, "FAIL", user)
         self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("bob", "NAK"), ("carol", "NAK")])
 
+    def test_long_directory_name(self):
+        """The file name took only the first 36 characters of the directory; here that is a file next to it."""
+        top = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, top)
+        directory = os.path.join(top, "a-directory-with-a-long-name")
+        os.mkdir(directory)
+        other = (directory + "/")[:36]
+        self.assertEqual(os.path.dirname(other), top)
+        with open(other, "w") as f:
+            f.write("other file\n")
+        d = self.start_daemon('''
+	mavis module = tacauth_limit {
+		directory = "%s"
+		blacklist count = 1
+	}
+''' % directory + Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": "pw"}})
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.pap("bob", "wrong").status_name, "FAIL")
+        with open(other) as f:
+            self.assertEqual(f.read(), "other file\n")
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("bob", "NAK")])
+        self.assertTrue(glob.glob(os.path.join(directory, "*", "*")), "no file in the directory")
+
     def test_pending_failure_is_counted_after_a_refusal(self):
         """The answer for carol arrives after the refusal of bob; only the refusal is not counted."""
         directory = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
