@@ -39,13 +39,13 @@ dirs: misc/version.h
 install: misc/version.h install_doc
 	@for D in $(DIRS) ; do [ ! -d $$D ] || $(MAKE) -r -C $$D BASE=$(BASE) install || exit 1; done
 
-$(INSTALLROOT)$(DOCDIR_DEST)/railroad: $(BASE)/doc/railroad
+$(INSTALLROOT)$(DOCDIR_DEST)/railroad: $(BASE)/doc/railroad build_doc
 	@mkdir -p -m 0755 $@; for D in $(DIRS) ; do mkdir -p -m 0755 $@/$$D ; $(INSTALL) -m 0644 $</$$D/* $@/$$D ; done
 
 build_doc: $(BASE)/doc/images
 	for D in $(DIRS) ; do [ ! -d $$D/doc ] || xvfb-run $(MAKE) -r -C $$D/doc -f $(BASE)/Makefile.doc PROG=$$D BASE=$(BASE) || exit 1; done
 
-$(INSTALLROOT)$(DOCDIR_DEST): $(BASE)/doc $(INSTALLROOT)$(DOCDIR_DEST)/railroad
+$(INSTALLROOT)$(DOCDIR_DEST): $(BASE)/doc build_doc $(INSTALLROOT)$(DOCDIR_DEST)/railroad
 	@test -f $</mavis.html && mkdir -p -m 0755 $@ && $(INSTALL) -m 0644 $</*.* $@ ; exit 0
 
 ifeq ($(WITH_DOC),1)

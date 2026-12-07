@@ -2,7 +2,9 @@
 
 import glob
 import os
+import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -63,3 +65,32 @@ class Configure(BuildTree):
                                    capture_output=True, text=True, timeout=300, check=False)
                 self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertIn(f"{option}: a directory is missing.", p.stderr)
+
+
+class Makefiles(BuildTree):
+
+    FILES = ("GNUmakefile", "spawnd/extra/etc_init.d_spawnd", "tac_plus-ng/extra/GNUmakefile")
+
+    def make(self, top, *args, cwd=None, env=None):
+        return subprocess.run([MAKE, "-r", "BASE=" + top, *args], cwd=cwd or top, capture_output=True, text=True,
+                              timeout=300, env=env, check=False)
+
+    def test_documentation_is_installed_after_it_is_built(self):
+        """make -j install_doc: the copy into INSTALLROOT waits for build_doc, which writes the files it copies."""
+        top = self.tree()
+        docdir = self.configure(top, "mavis")["DOCDIR_DEST"]
+        for d in ("doc/images", "doc/railroad/mavis", "mavis/doc", "bin"):
+            os.makedirs(os.path.join(top, d))
+        with open(os.path.join(top, "doc", "railroad", "mavis", "old.svg"), "w"):
+            pass
+        # build_doc runs "xvfb-run make ..." for each directory: this one writes the output a second later
+        fake = os.path.join(top, "bin", "xvfb-run")
+        with open(fake, "w") as f:
+            f.write(f"#!/bin/sh\nsleep 1\ncd {shlex.quote(top)}/doc && echo new > mavis.html && echo new > railroad/mavis/new.svg\n")
+        os.chmod(fake, os.stat(fake).st_mode | stat.S_IXUSR)
+        root = os.path.join(top, "root")
+        env = dict(os.environ, PATH=os.path.join(top, "bin") + os.pathsep + os.environ["PATH"])
+        p = self.make(top, "-j4", "WITH_DOC=1", "DIRS=mavis", "INSTALLROOT=" + root, "install_doc", env=env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(os.path.exists(root + docdir + "/mavis.html"), p.stdout + p.stderr)
+        self.assertTrue(os.path.exists(root + docdir + "/railroad/mavis/new.svg"), p.stdout + p.stderr)
