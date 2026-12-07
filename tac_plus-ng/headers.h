@@ -582,8 +582,21 @@ struct authen_data {
     int iterations;
 };
 
-struct mavis_data;
-struct mavis_ctx_data;
+struct mavis_data {
+    const char *mavistype;
+    enum pw_ix pw_ix;
+    void (*mavisfn)(tac_session *);
+    struct timeval start;
+    mavis_ctx *mcx;
+};
+
+struct mavis_ctx_data {
+    const char *mavistype;
+    void (*mavisfn)(struct context *);
+    struct timeval start;
+    mavis_ctx *mcx;
+};
+
 struct autonumber;
 
 typedef struct tac_profile tac_profile;
@@ -966,7 +979,7 @@ enum token eval_tac_acl(tac_session *, struct tac_acl *, enum token level);
 tac_host *lookup_host(char *, tac_realm *);
 
 #define ACSACL "#ACSACL#"
-struct rad_dacl *lookup_dacl(char *, tac_realm *);
+struct rad_dacl *lookup_dacl(char *, tac_session *);
 int rad_check_dacl(tac_session *);
 int rad_attr_add_dacl(tac_session * session, struct rad_dacl *dacl, uint32_t * i);
 
