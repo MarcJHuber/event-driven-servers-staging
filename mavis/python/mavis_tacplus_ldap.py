@@ -149,7 +149,7 @@ LDAP_SKIP_GROUPOFNAMES
 	Default: unset
 """
 
-import os, sys, re, ldap3, time, calendar, socket, ssl
+import os, sys, re, ldap3, time, datetime, socket, ssl
 from ldap3.utils.conv import escape_filter_chars
 from mavis import (Mavis,
 	MAVIS_DOWN, MAVIS_FINAL,
@@ -387,6 +387,43 @@ def translate_ldap_error(conn):
 	return "Permission denied (" + message.replace("\n", "") + ")."
 
 
+# RFC 4517 3.3.13: a fraction is of the last unit; the zone is Z or +HH[MM] / -HH[MM]
+GENERALIZED_TIME = re.compile(rb"([0-9]{4})([0-9]{2})([0-9]{2})([0-9]{2})(?:([0-9]{2})([0-9]{2})?)?"
+	rb"(?:[.,]([0-9]+))?(?:Z|([+-])([0-9]{2})([0-9]{2})?)")
+EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
+def generalized_time(value):
+	"""The POSIX time (whole seconds) of an LDAP GeneralizedTime (bytes), or None for another value."""
+	m = GENERALIZED_TIME.fullmatch(value)
+	if not m:
+		return None
+	year, month, day, hour, minute, second, fraction, sign, zone_hour, zone_minute = m.groups()
+	if int(second or 0) > 60 or int(zone_hour or 0) > 23 or int(zone_minute or 0) > 59:
+		return None
+	zone = datetime.timedelta(hours=int(zone_hour or 0), minutes=int(zone_minute or 0))
+	# datetime has no year 0; the calendar repeats every 400 years (146097 days)
+	shift = 400 if year == b"0000" else 0
+	try:
+		t = datetime.datetime(int(year) + shift, int(month), int(day), int(hour), int(minute or 0),
+			tzinfo=datetime.timezone(-zone if sign == b"-" else zone))
+	except ValueError:
+		return None
+	seconds = (t - EPOCH) // datetime.timedelta(seconds=1) - 146097 * 86400 * shift // 400
+	# a leap second is the last second of a UTC day
+	if second == b"60" and seconds % 86400 != 86340:
+		return None
+	unit = 1 if second else 60 if minute else 3600
+	# the whole seconds of the fraction: a decimal carry from the last digit
+	carry = 0
+	for digit in reversed(fraction or b""):
+		carry = ((digit - 48) * unit + carry) // 10
+	return seconds + int(second or 0) + carry
+
+def printable(value):
+	"""value (str or bytes) for a log line: other bytes than printable ASCII as \\xHH."""
+	return "".join(chr(b) if 32 <= b < 127 else f"\\x{b:02x}" for b in
+		(value.encode() if isinstance(value, str) else value))
+
 # An LDAP exception in a request: ERROR, and the next request opens a new connection, with StartTLS
 def backend_error(D, e):
 	print(e, file=sys.stderr)
@@ -489,14 +526,16 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 						expiry = int(entry.shadowExpire[0]) * 86400
 				else:
 					if len (entry.krbPasswordExpiration) > 0:
-						r = re.compile(r'^(\d\d\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)Z$')
-						m = r.search(entry.krbPasswordExpiration[0])
-						# another format gives no expiry, as in the Perl back-end and ldapmavis-mt
-						if m:
-							t = (int (m.group(1)), int(m.group(2)), int(m.group(3)),
-								int(m.group(4)), int(m.group(5)), int(m.group(6)),
-								0, 0, 0)
-							expiry = int(calendar.timegm(t))
+						# the bytes: ldap3 gives a value that is not UTF-8 as bytes, others as str
+						value = entry.krbPasswordExpiration.raw_values[0]
+						expiry = generalized_time(value)
+						# a malformed value does not refuse the login; the user bind checks the password
+						if expiry is None:
+							# MAVIS reads stderr lines of up to 8191 bytes
+							dn = entry.entry_dn.encode()
+							print(f'krbPasswordExpiration "{printable(value[:64])}{"..." if len(value) > 64 else ""}" '
+								f'of {printable(dn[:1024])}{"..." if len(dn) > 1024 else ""} is not a GeneralizedTime: no expiry',
+								file=sys.stderr, flush=True)
 				if expiry is not None:
 					if expiry < time.time():
 						user_msg = "Password has expired."
