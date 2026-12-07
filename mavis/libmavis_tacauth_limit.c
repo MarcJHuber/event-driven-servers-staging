@@ -37,7 +37,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 		char *hashfile;		\
 		char *hashfile_tmp;	\
 		off_t hashfile_offset;	\
-		int skip_recv_out;	\
+		char *refusal_serial;	\
 		u_int blacklist_count;	\
 		time_t blacklist_period; \
 		uid_t uid;		\
@@ -53,7 +53,6 @@ static int mavis_init_in(mavis_ctx *mcx)
 {
     DebugIn(DEBUG_MAVIS);
 
-    mcx->skip_recv_out = 0;
     mcx->euid = geteuid();
     mcx->egid = getegid();
 
@@ -187,6 +186,7 @@ static void mavis_drop_in(mavis_ctx *mcx)
     Xfree(&mcx->hashdir);
     Xfree(&mcx->hashfile);
     Xfree(&mcx->hashfile_tmp);
+    Xfree(&mcx->refusal_serial);
 }
 
 static void get_hash(mavis_ctx *mcx, av_ctx *ac, char *buf)
@@ -215,6 +215,8 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     int fn;
 
     DebugIn(DEBUG_MAVIS);
+    // a refusal that "script interim" kept away from mavis_recv_out() ends with the next request
+    Xfree(&mcx->refusal_serial);
     if (!mcx->hashfile)
 	return MAVIS_DOWN;
     char *t = av_get(*ac, AV_A_TYPE);
@@ -247,7 +249,8 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 		av_setf(*ac, AV_A_USER_RESPONSE, "Authentication failure (banned for another %ld seconds) [id: %s]",
 			(long) (st.st_mtime + mcx->blacklist_period - io_now.tv_sec), mcx->hashfile + mcx->hashfile_offset + 3);
 		av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
-		mcx->skip_recv_out = 1;
+		// the serial, not a flag: "skip" in "script interim" can keep the refusal away from mavis_recv_out()
+		strset(&mcx->refusal_serial, av_get(*ac, AV_A_SERIAL));
 		res = MAVIS_FINAL;
 	    }
 	}
@@ -263,8 +266,9 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 #define HAVE_mavis_recv_out
 static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 {
-    if (mcx->skip_recv_out) {
-	mcx->skip_recv_out = 0;
+    char *serial = av_get(*ac, AV_A_SERIAL);
+    if (mcx->refusal_serial && serial && !strcmp(mcx->refusal_serial, serial)) {
+	Xfree(&mcx->refusal_serial);
 	return MAVIS_DOWN;
     }
 

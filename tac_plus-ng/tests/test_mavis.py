@@ -1610,6 +1610,67 @@ class TacinfoCacheInterimSkip(DaemonTestCase):
         self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "AUTH"])
 
 
+class TacauthLimitInterimSkip(DaemonTestCase):
+    """tacauth_limit counts the next failed login after a refusal that "script interim" skipped.
+
+    A refusal from the blacklist set a module flag that only
+    mavis_recv_out() cleared. With "skip" in "script interim" the refusal
+    did not reach mavis_recv_out(), so the module did not count the next
+    failed login.
+    """
+
+    CONFIG = None
+
+    def test_failure_after_a_skipped_refusal_is_counted(self):
+        directory = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory)
+        d = self.start_daemon('''
+	mavis module = tacauth_limit {
+		directory = "%s"
+		blacklist count = 1
+		script interim { if ($$USER_RESPONSE =~ /banned/) skip }
+	}
+''' % directory + Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": "pw"}, "carol": {"password": "pw"}})
+        for user in ("bob", "bob", "carol", "carol"):
+            with d.connect() as c:
+                self.assertEqual(c.pap(user, "wrong").status_name, "FAIL", user)
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("bob", "NAK"), ("carol", "NAK")])
+
+    def test_pending_failure_is_counted_after_a_refusal(self):
+        """The answer for carol arrives after the refusal of bob; only the refusal is not counted."""
+        directory = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory)
+        d = self.start_daemon('''
+	mavis module = tacauth_limit {
+		directory = "%s"
+		blacklist count = 1
+		script interim { if ($$USER_RESPONSE =~ /banned/) skip }
+	}
+''' % directory + Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
+        stub = Stub(d)
+        users = {"bob": {"password": "pw"}, "carol": {"password": "pw"}}
+        stub.set(users=users)
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", "wrong").status_name, "FAIL")
+        stub.set(users=users, hold=2)
+        with d.connect() as c:
+            s = c.session()
+            s.send(tacacs.Packet.authen_start(user="carol", data="wrong", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                              version=tacacs.VERSION_ONE))
+            deadline = time.monotonic() + 10
+            while stub.count() < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            with d.connect() as other:
+                self.assertEqual(other.pap("bob", "wrong").status_name, "FAIL")
+            stub.release(2)
+            self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("carol", "wrong").status_name, "FAIL")
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("bob", "NAK"), ("carol", "NAK")])
+
+
 SHELL_BY_GROUP = """
 	group staff { }
 	group admins { }
