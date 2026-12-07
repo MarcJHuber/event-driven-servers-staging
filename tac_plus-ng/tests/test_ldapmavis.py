@@ -2939,9 +2939,7 @@ class LdapPerlTacacsSchema(LdapPerlOldCase):
     def test_tacacs_client_without_quotes(self):
         """tacacsClient goes to TACCLIENT without quotes: tac_plus reads "deny" before an address only outside quotes."""
         gina = person("gina", "objectClass: tacacsAccount\ntacacsClient: deny 192.0.2.0/24\ntacacsClient: 10.0.0.0/8\n")
-        slapd = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))), gina)
-        self.addCleanup(slapd.stop)
-        slapd.start()
+        slapd = self.slapd(gina)
         env = dict(sanitizer_env(), LDAP_SERVER_TYPE="tacacs_schema", LDAP_HOSTS=slapd.url, LDAP_BASE=BASE,
                    LDAP_USER=READER, LDAP_PASSWD="readerpw", LDAP_SKIP_STARTTLS="1")
         p = subprocess.run([PERL, LDAP_PERL_OLD], input=b"0 TACPLUS\n4 gina\n8 ginapw\n49 AUTH\n=\n",
@@ -2954,9 +2952,7 @@ class LdapPerlTacacsSchema(LdapPerlOldCase):
     def test_authorize_only_with_a_group_the_list_cannot_carry(self):
         """FLAG_AUTHORIZE_ONLY: a tacacsMember that the list cannot carry fails the answer, not passes it on."""
         hugo = person("hugo", "objectClass: tacacsAccount\ntacacsMember: ops\ntacacsMember: x\\\n")
-        slapd = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))), hugo)
-        self.addCleanup(slapd.stop)
-        slapd.start()
+        slapd = self.slapd(hugo)
         env = dict(sanitizer_env(), LDAP_SERVER_TYPE="tacacs_schema", LDAP_HOSTS=slapd.url, LDAP_BASE=BASE,
                    LDAP_USER=READER, LDAP_PASSWD="readerpw", LDAP_SKIP_STARTTLS="1", FLAG_AUTHORIZE_ONLY="1")
         p = subprocess.run([PERL, LDAP_PERL_OLD], input=b"0 TACPLUS\n4 hugo\n8 hugopw\n49 AUTH\n=\n",
