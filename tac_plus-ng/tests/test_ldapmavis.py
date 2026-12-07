@@ -3079,6 +3079,20 @@ class LdapPython(LdapTests, DaemonTestCase):
                 self.assert_answer(d, user, fallback=True)
                 self.assertIn("continuation reference", self.stderr(log, "continuation reference"))
 
+    def test_posix_gid_number_filter_characters(self):
+        """The gidNumber of gil is "*" or "1016 " (slapadd does not check the INTEGER syntax): the filter keeps the
+        value (no presence filter, no space removed), so no group."""
+        group = f"\ndn: cn=pnet,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: pnet\ncn: netadmins\ngidNumber: 1016\n"
+        for gid in ("*", "1016 "):
+            with self.subTest(gid=gid):
+                value = base64.b64encode(gid.encode()).decode()
+                ldif = person("gil", f"objectClass: posixAccount\nuidNumber: 2005\ngidNumber:: {value}\n"
+                                     "homeDirectory: /home/gil\n")
+                _, d = self.start(ldif=ldif + group)
+                with d.connect() as c:
+                    r = c.ascii_login("gil", "gilpw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
+
     def test_memberof_of_a_group_that_does_not_exist(self):
         """A memberOf value of a group that the server does not have fails the answer, without a backend error."""
         ldif = person("vic", f"objectClass: extensibleObject\nmemberOf: cn=gone,ou=groups,{BASE}\nmemberOf: {STAFF}\n")

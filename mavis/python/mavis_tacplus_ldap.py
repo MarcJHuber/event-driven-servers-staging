@@ -150,7 +150,7 @@ LDAP_SKIP_GROUPOFNAMES
 """
 
 import os, sys, re, ldap3, time, datetime, socket, ssl
-from ldap3.utils.conv import escape_filter_chars
+from ldap3.utils.conv import escape_bytes, escape_filter_chars
 from mavis import (Mavis,
 	MAVIS_DOWN, MAVIS_FINAL,
 	AV_V_RESULT_OK, AV_V_RESULT_ERROR, AV_V_RESULT_FAIL,
@@ -597,7 +597,7 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 			D.set_gid(entry.gidNumber[0])
 		if len(entry.gidNumber) > 0 and (LDAP_SKIP_POSIXGROUP is None or LDAP_SKIP_POSIXGROUP == "0"):
 			group_search(search_base=LDAP_BASE_POSIXGROUP, search_scope=LDAP_SCOPE_POSIXGROUP,
-				search_filter='(&(objectclass=posixGroup)(gidNumber={}))'.format(escape_filter_chars(entry.gidNumber[0])),
+				search_filter='(&(objectclass=posixGroup)(gidNumber={}))'.format(escape_bytes(entry.gidNumber[0])),
 				attributes=["cn"])
 			if len(conn.entries) == 1:
 				TACMEMBER.extend(conn.entries[0].cn)
