@@ -103,6 +103,54 @@ class NegatedAcl(DaemonTestCase):
         self.assertTrue(self.connect(source="127.0.0.3").closed(timeout=3), "the daemon took the connection")
 
 
+@needs_loopback_net
+class MayCloseIdle(DaemonTestCase):
+    """The idle check closes a single-connection context only with "may-close = yes".
+
+    periodics_ctx() tested the tristate for truth, so "may-close = no"
+    (TRISTATE_NO, 2) closed the idle connection, as "yes" does.
+    """
+
+    PERIODIC = 60           # periodics_ctx() interval in main.c
+    CONFIG = """
+	device no {
+		address = 127.0.0.2
+		key = tactest
+		single-connection = yes
+		single-connection may-close = no
+	}
+	device yes {
+		address = 127.0.0.3
+		key = tactest
+		single-connection = yes
+		single-connection may-close = yes
+	}
+	device unset {
+		address = 127.0.0.4
+		key = tactest
+		single-connection = yes
+	}
+""" + POLICY
+
+    def test_idle_check_closes_only_with_may_close_yes(self):
+        conns = {}
+        # "yes" opens last: its check comes after the other two, and its early-close window starts before it opens
+        for name, source in (("no", "127.0.0.2"), ("unset", "127.0.0.4"), ("yes", "127.0.0.3")):
+            yes_opened = time.monotonic()
+            conns[name] = self.connect(source=source, single_connect=True)
+            self.assertEqual(conns[name].pap("alice", "alicepw").status_name, "PASS")
+        setup_done = time.monotonic()
+        early = conns["yes"].closed(timeout=max(0.05, yes_opened + self.PERIODIC - 5 - time.monotonic()))
+        self.assertFalse(early, "may-close = yes closed the single connection before the periodic check")
+        self.assertTrue(conns["yes"].closed(timeout=35), "may-close = yes kept the idle connection open")
+        # the margin lets late checks run
+        select.select([], [], [], max(0, setup_done + self.PERIODIC + 5 - time.monotonic()))
+        got = {name: not conns[name].closed(timeout=0.05) for name in ("no", "unset")}
+        self.assertEqual(got, {"no": True, "unset": True}, "True: the idle connection is still open")
+        for name in ("no", "unset"):
+            self.assertEqual(conns[name].pap("alice", "alicepw").status_name, "PASS", name)
+
+
 class KeepOpen(DaemonTestCase):
     """Without may-close the daemon answers further sessions on a connection, flag or not."""
 
