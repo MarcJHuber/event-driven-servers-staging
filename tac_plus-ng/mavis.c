@@ -157,7 +157,7 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
     tac_realm *r = session->ctx->realm;
 
     for (; r; r = r->parent) {
-	if ((r->mavis_userdb != TRISTATE_YES) && !session->user) {
+	if ((r->mavis_userdb == TRISTATE_NO) && !session->user) {
 	    f(session);
 	    return;
 	}
