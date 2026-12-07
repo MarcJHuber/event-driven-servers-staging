@@ -316,6 +316,11 @@ def type7(text, seed=2):
     return "%02d" % seed + "".join("%02X" % (ord(c) ^ C7[(seed + i) % len(C7)]) for i, c in enumerate(text))
 
 
+# "x" 16 and 15 times, encrypted with the tacng-key "demo"
+TACNG_16 = "$tacng$1$iqSnSqfRiTuc9sX+CKtiBHTrL7DYFgz2uJ6Gn5nRFQgGL1as8LFN9l0Y/RFfBgwj8uLs/4YcRmHiAjwv"
+TACNG_15 = "$tacng$1$NPrZIpYMMighI4i7U8dDR3k86RIoqEmpgvhGPgwgoC+MYVEsP3KB/bYr1358oIaxIDfzog+f1pga0Hw="
+
+
 class PskMinimumLength(unittest.TestCase):
     """tls psk key: at least 128 bit (16 bytes), in every form of the key."""
 
@@ -330,14 +335,15 @@ class PskMinimumLength(unittest.TestCase):
             path = os.path.join(tmp, "psk.cfg")
             with open(path, "w") as f:
                 f.write("id = spawnd { listen = { port = 4949 tls = yes tls psk = yes } }\n"
-                        "id = tac_plus-ng {\n\ttls psk = yes\n\ttype6-key = demo\n"
+                        "id = tac_plus-ng {\n\ttls psk = yes\n\ttype6-key = demo\n\ttacng-key = demo\n"
                         "\tdevice psknas {\n\t\ttls psk id = psknas\n\t\ttls psk key = %s\n\t}\n}\n" % key)
             return check(path)
 
     def test_accepted(self):
         for key in ("hex " + "ab" * 16, "clear " + "x" * 16, "7 " + type7("x" * 16),
                     'base64 "%s"' % base64.b64encode(b"x" * 16).decode(),
-                    "6 '_ifbOASUKMTdIGXHEXTBPDWF[`CeFOBY^GgMVcAbMQAAB'"):  # demoDemoDemoDemo
+                    "6 '_ifbOASUKMTdIGXHEXTBPDWF[`CeFOBY^GgMVcAbMQAAB'",  # demoDemoDemoDemo
+                    "tacng '%s'" % TACNG_16):
             with self.subTest(key=key):
                 code, out = self.parse(key)
                 self.assertEqual(code, 0, out)
@@ -346,11 +352,51 @@ class PskMinimumLength(unittest.TestCase):
         for key in ("hex " + "ab" * 15, "clear " + "x" * 15, "7 " + type7("x" * 15),
                     'base64 "%s"' % base64.b64encode(b"x" * 15).decode(),
                     "6 'ZKAb`S]hPDBAbXWZNJQ_BecWeZIMFYAAB'",   # demoDemo
-                    "6 'cNKLFPdCJgHWZSBXN[IRVdicHJfBCFZMWTCKfcP^WN'"):  # demoDemoDemoDem, 15 bytes
+                    "6 'cNKLFPdCJgHWZSBXN[IRVdicHJfBCFZMWTCKfcP^WN'",  # demoDemoDemoDem, 15 bytes
+                    "tacng '%s'" % TACNG_15):
             with self.subTest(key=key):
                 code, out = self.parse(key)
                 self.assertGreater(code, 0, out)
                 self.assertIn(self.TOO_SHORT, out)
+
+    def test_short_tacng_value_is_refused(self):
+        for value in ("$tacng$", "$tacng$1", "$tacng$1$"):
+            with self.subTest(value=value):
+                code, out = self.parse("tacng '%s'" % value)
+                self.assertNotIn("Sanitizer", out)
+                self.assertEqual(code, 78, out)
+                self.assertIn("tacng-crypt value cannot be decrypted with the tacng-key", out)
+
+
+class PskMaximumLength(unittest.TestCase):
+    """tls psk key: at most PSK_MAX_PSK_LEN bytes of the TLS library (512 in OpenSSL 3), in every form of the key."""
+
+    TOO_LONG = "PSK is too long, a maximum of 512 bytes is supported"
+    parse = PskMinimumLength.parse
+
+    def setUp(self):
+        if "openssl3" not in features():
+            self.skipTest("the maximum is 512 bytes in OpenSSL 3 only")
+
+    def tacng(self, length):
+        path = os.path.join(os.path.dirname(binary()), "..", "bin", "tacng_crypt")
+        return "tacng '%s'" % subprocess.run([path, "-v", "1", "-e", "demo", "x" * length], check=True, capture_output=True,
+                                             text=True, env=sanitizer_env()).stdout.strip()
+
+    def test_accepted(self):
+        for key in ("hex " + "ab" * 512, "clear " + "x" * 512, "7 " + type7("x" * 512),
+                    'base64 "%s"' % base64.b64encode(b"x" * 512).decode(), self.tacng(512)):
+            with self.subTest(key=key[:20]):
+                code, out = self.parse(key)
+                self.assertEqual(code, 0, out)
+
+    def test_refused(self):
+        for key in ("hex " + "ab" * 513, "clear " + "x" * 513, "7 " + type7("x" * 513),
+                    'base64 "%s"' % base64.b64encode(b"x" * 513).decode(), self.tacng(513)):
+            with self.subTest(key=key[:20]):
+                code, out = self.parse(key)
+                self.assertGreater(code, 0, out)
+                self.assertIn(self.TOO_LONG, out)
 
 
 class NestedInclude(DaemonTestCase):

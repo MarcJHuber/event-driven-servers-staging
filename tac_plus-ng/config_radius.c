@@ -69,8 +69,8 @@ static struct rad_dict *rad_dict_new(struct sym *sym, char *name, int id)
     str_set(&(*dict)->name, strdup(name), 0);
     (*dict)->line = sym->line;
     (*dict)->id = id;
-    (*dict)->type_len = 1;
-    (*dict)->len_len = 1;
+    (*dict)->type_width = 1;
+    (*dict)->length_width = 1;
     return *dict;
 }
 
@@ -85,15 +85,15 @@ struct rad_dict *rad_dict_lookup_by_id(int vendorid)
 int rad_vsa_next(struct rad_dict *dict, u_char **p, u_char *e, u_int *type, u_char **val, size_t *val_len)
 {
     // Without a dictionary, use the RFC 2865 5.26 format: 1 byte type, 1 byte length.
-    u_int type_len = dict ? dict->type_len : 1;
-    u_int len_len = dict ? dict->len_len : 1;
-    size_t hdr_len = type_len + len_len;
+    u_int type_width = dict ? dict->type_width : 1;
+    u_int length_width = dict ? dict->length_width : 1;
+    size_t hdr_len = type_width + length_width;
     if (*p >= e || (size_t) (e - *p) < hdr_len)
 	return -1;
-    size_t len = len_len ? get_uint(*p + type_len, len_len) : (size_t) (e - *p);
+    size_t len = length_width ? get_uint(*p + type_width, length_width) : (size_t) (e - *p);
     if (len < hdr_len || len > (size_t) (e - *p))
 	return -1;
-    *type = get_uint(*p, type_len);
+    *type = get_uint(*p, type_width);
     *val = *p + hdr_len;
     *val_len = len - hdr_len;
     *p += len;
@@ -305,7 +305,7 @@ static void rad_attr_val_dump_helper(struct rad_dict *dict, u_int id, u_char *va
 	    ;
 	}
     } else {
-	size_t hdr_len = dict->type_len + dict->len_len;
+	size_t hdr_len = dict->type_width + dict->length_width;
 	rad_attr_val_dump_hex(val - hdr_len, val_len + hdr_len, buf, buf_len);
     }
 }
@@ -324,7 +324,7 @@ void rad_attr_val_dump(mem_t *mem, u_char *data, size_t data_len, char **buf, si
     u_char *data_end = data + data_len;
 
     int add_separator = 0;
-    while (data < data_end - dict->type_len - dict->len_len) {
+    while (data < data_end - dict->type_width - dict->length_width) {
 	u_char *d_start = data;
 	ssize_t d_len = data[1];
 	struct rad_dict *cur_dict = dict;
@@ -464,15 +464,15 @@ void parse_radius_dictionary(struct sym *sym)
     if (sym->code == S_format) {
 	sym_get(sym);
 	parse(sym, S_equal);
-	dict->type_len = parse_uint(sym);
-	if (dict->type_len != 1 && dict->type_len != 2 && dict->type_len != 4)
-	    parse_error(sym, "RADIUS dictionary format: expected 1, 2 or 4 attribute bytes, but got '%u'", dict->type_len);
+	dict->type_width = parse_uint(sym);
+	if (dict->type_width != 1 && dict->type_width != 2 && dict->type_width != 4)
+	    parse_error(sym, "RADIUS dictionary format: expected 1, 2 or 4 attribute bytes, but got '%u'", dict->type_width);
 	parse(sym, S_comma);
-	dict->len_len = parse_uint(sym);
-	if (dict->len_len > 2)
-	    parse_error(sym, "RADIUS dictionary format: expected 0, 1 or 2 length bytes, but got '%u'", dict->len_len);
+	dict->length_width = parse_uint(sym);
+	if (dict->length_width > 2)
+	    parse_error(sym, "RADIUS dictionary format: expected 0, 1 or 2 length bytes, but got '%u'", dict->length_width);
     }
-    u_int max_id = dict->type_len < 4 ? (1U << (8 * dict->type_len)) - 1 : ~0U;
+    u_int max_id = dict->type_width < 4 ? (1U << (8 * dict->type_width)) - 1 : ~0U;
     parse(sym, S_openbra);
     while (sym->code == S_attr) {
 	sym_get(sym);

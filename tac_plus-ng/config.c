@@ -240,14 +240,29 @@ struct decrypt_value {
     struct decrypt_value *next;
     char *filename;
     u_int line;
-    tac_host *host;		// the type6-key of this host, or of one of its parents, applies
+    tac_host *host;		// the key of this host, or of one of its parents, applies
     enum decrypt_target kind;
+    enum token scheme;		// S_6 or S_tacng, the keyword of the value
     void *target;
 };
 
-// values wait until the parse that read them ends, or for complete_realm(): their type6-key can come later
+// values wait until the parse that read them ends, or for complete_realm(): their key can come later
 static struct decrypt_value *decrypt_values = NULL;
 static struct decrypt_value **decrypt_values_tail = &decrypt_values;
+
+#ifndef OPENSSL_NO_PSK
+#define PSK_MAX_TEXT_(n) #n
+#define PSK_MAX_TEXT(n) PSK_MAX_TEXT_(n)
+// NULL if a TLS PSK of len bytes can work; the TLS callbacks refuse a longer one
+static char *psk_length_error(size_t len)
+{
+    if (len < 16)
+	return "PSK is too short, a minimum of 128 bit is required";
+    if (len > PSK_MAX_PSK_LEN)
+	return "PSK is too long, a maximum of " PSK_MAX_TEXT(PSK_MAX_PSK_LEN) " bytes is supported";
+    return NULL;
+}
+#endif
 
 static char *decrypt_value(struct decrypt_value *t)
 {
@@ -263,38 +278,43 @@ static char *decrypt_value(struct decrypt_value *t)
 	value = ((struct tls_psk_key *) t->target)->key.txt;
     }
 
-    int is_tacng = !strncmp(value, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN);
-
+    // the keyword selects the decryption; a type 6 value has no "$"
+    int has_prefix = !strncmp(value, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN);
     char *master_key = NULL;
-    if (is_tacng) {
-        for (tac_host *h = t->host; h && !master_key; h = h->parent)
-	    master_key = h->tacngkey;
-	if (!master_key)
-	    return "type 6 value without a type6-key";
-    } else {
-        for (tac_host *h = t->host; h && !master_key; h = h->parent)
-	    master_key = h->type6key;
-	if (!master_key)
-	    return "type 6 value without a type6-key";
-    }
-
     char *dec;
     size_t len;
-    if (is_tacng) {
+    if (t->scheme == S_tacng) {
+	if (!has_prefix)
+	    return "tacng-crypt value does not start with \"" TACNG_CRYPT_PREFIX "\"";
+	for (tac_host * h = t->host; h && !master_key; h = h->parent)
+	    master_key = h->tacngkey;
+	if (!master_key)
+	    return "tacng-crypt value without a tacng-key";
 	dec = decrypt_tacng(value, master_key);
 	if (!dec)
 	    return "tacng-crypt value cannot be decrypted with the tacng-key";
     } else {
+	if (has_prefix)
+	    return "type 6 value has the form of a tacng-crypt value, use the keyword tacng";
+	for (tac_host * h = t->host; h && !master_key; h = h->parent)
+	    master_key = h->type6key;
+	if (!master_key)
+	    return "type 6 value without a type6-key";
 	dec = (char *) decrypt_type6(value, master_key);
 	if (!dec)
 	    return "type 6 value cannot be decrypted with the type6-key";
     }
     len = strlen(dec);
-    if (t->kind == TYPE6_PSK && len < 16) {
+#ifndef OPENSSL_NO_PSK
+    char *psk_error = t->kind == TYPE6_PSK ? psk_length_error(len) : NULL;
+    if (psk_error) {
+	OPENSSL_cleanse(dec, len);
 	free(dec);
-	return "PSK is too short, a minimum of 128 bit is required";
+	return psk_error;
     }
-    memcpy(value, dec, len + 1);	// the clear text is shorter than its type 6 form
+#endif
+    memcpy(value, dec, len + 1);	// the clear text is shorter than its encrypted form
+    OPENSSL_cleanse(dec, len);
     free(dec);
 
     switch (t->kind) {
@@ -310,11 +330,11 @@ static char *decrypt_value(struct decrypt_value *t)
     return NULL;
 }
 
-// sym holds the type 6 or tacng value
-static void decrypt_add(struct sym *sym, tac_host *host, enum decrypt_target kind, void *target)
+// sym holds the type 6 or tacng value, scheme is its keyword
+static void decrypt_add(struct sym *sym, tac_host *host, enum decrypt_target kind, enum token scheme, void *target)
 {
     struct decrypt_value *n = calloc(1, sizeof(struct decrypt_value));
-    *n = (struct decrypt_value) {.filename = strdup(sym->filename),.line = sym->line,.host = host,.kind = kind,.target = target };
+    *n = (struct decrypt_value) {.filename = strdup(sym->filename),.line = sym->line,.host = host,.kind = kind,.scheme = scheme,.target = target };
     *decrypt_values_tail = n;
     decrypt_values_tail = &n->next;
 }
@@ -342,6 +362,7 @@ static int get_decrypt_values(void)
 	}
     }
     decrypt_free_values();
+    tacng_crypt_forget();	// a MAVIS profile can bring a tacng-key of its own
     return res;
 }
 #else
@@ -724,7 +745,7 @@ static void setenv_not_decrypted_tacng(struct mavis_setenv *e, int key_set)
     if (!strncmp(e->raw, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN))
 	report(NULL, LOG_WARNING, ~0, "%s:%u: setenv %.*s: the value has the form of a tacng-crypt value, but %s. The value is used as written.",
 	       e->file, e->line, (int) (strchr(e->parsed, '=') - e->parsed), e->parsed,
-	       key_set ? "it does not decrypt with the tacnc-key" : "no tacnc-key applies");
+	       key_set ? "it does not decrypt with the tacng-key" : "no tacng-key applies");
 }
 #endif
 
@@ -732,7 +753,7 @@ void init_mcx(tac_realm *r)
 {
     if (r->mcx) {
 #ifdef WITH_SSL
-	/* the setenv values of the modules use the final type6-key of this realm */
+	/* the setenv values of the modules use the final type6-key and tacng-key of this realm */
 	mavis_set_type6(decrypt_type6, setenv_not_decrypted_type6, r->default_host->type6key);
 	mavis_set_tacng(decrypt_tacng, setenv_not_decrypted_tacng, r->default_host->tacngkey);
 #endif
@@ -742,6 +763,10 @@ void init_mcx(tac_realm *r)
     if (r->realms)
 	for (rb_node_t * rbn = RB_first(r->realms); rbn; rbn = RB_next(rbn))
 	    init_mcx(RB_payload(rbn, tac_realm *));
+#ifdef WITH_SSL
+    if (r == config.default_realm)	// after all realms: realms can share a setenv value
+	tacng_crypt_forget();
+#endif
 }
 
 void drop_mcx(tac_realm *r)
@@ -941,7 +966,7 @@ static void parse_key(struct sym *sym, tac_host *host)
     parse(sym, S_equal);
 
 #ifdef WITH_SSL
-    int encrypted = 0;
+    enum token scheme = S_unknown;
 #endif
 
     if (sym->code == S_clear) {
@@ -951,14 +976,10 @@ static void parse_key(struct sym *sym, tac_host *host)
 	c7decode(sym->buf);
     }
 #ifdef WITH_SSL
-    else if (sym->code == S_6) {
-	sym->noescape = 1;
+    else if (sym->code == S_6 || sym->code == S_tacng) {
+	scheme = sym->code;
+	sym->noescape = (scheme == S_6);
 	sym_get(sym);
-	encrypted = 1;
-    }
-    else if (sym->code == S_tacng) {
-	encrypted = 1;
-	encrypted = 1;
     }
 #endif
 
@@ -970,8 +991,8 @@ static void parse_key(struct sym *sym, tac_host *host)
     (*tk)->key = ((char *) (*tk)) + sizeof(struct tac_key);
     memcpy((*tk)->key, sym->buf, len);
 #ifdef WITH_SSL
-    if (encrypted)
-	decrypt_add(sym, host, TYPE6_KEY, *tk);
+    if (scheme != S_unknown)
+	decrypt_add(sym, host, TYPE6_KEY, scheme, *tk);
 #endif
     sym->noescape = 0;
 
@@ -1186,6 +1207,13 @@ static tac_realm *parse_realm(struct sym *sym, char *name, tac_realm *parent, ta
 }
 
 #if defined(WITH_SSL) && !defined(OPENSSL_NO_PSK)
+static void psk_check_length(struct sym *sym, size_t len)
+{
+    char *error = psk_length_error(len);
+    if (error)
+	parse_error(sym, "%s", error);
+}
+
 static void parse_tls_psk_key(struct sym *sym, tac_host *host)
 {
     // a new struct: a type 6 value of an earlier definition can still wait for get_decrypt_values()
@@ -1194,8 +1222,7 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
     case S_clear:
 	sym_get(sym);
 	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
-	if (host->tls_psk_key->key.len < 16)
-	    parse_error(sym, "PSK is too short, a minimum of 128 bit is required");
+	psk_check_length(sym, host->tls_psk_key->key.len);
 	sym_get(sym);
 	return;
     case S_7:
@@ -1203,22 +1230,21 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
 	if (c7decode(sym->buf))
 	    parse_error(sym, "type 7 psk is malformed");
 	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
-	if (host->tls_psk_key->key.len < 16)
-	    parse_error(sym, "PSK is too short, a minimum of 128 bit is required");
+	psk_check_length(sym, host->tls_psk_key->key.len);
 	sym_get(sym);
 	return;
     case S_6:
 	sym->noescape = 1;
 	sym_get(sym);
 	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
-	decrypt_add(sym, host, TYPE6_PSK, host->tls_psk_key);
+	decrypt_add(sym, host, TYPE6_PSK, S_6, host->tls_psk_key);
 	sym->noescape = 0;
 	sym_get(sym);
 	return;
     case S_tacng:
 	sym_get(sym);
 	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
-	decrypt_add(sym, host, TYPE6_PSK, host->tls_psk_key);
+	decrypt_add(sym, host, TYPE6_PSK, S_tacng, host->tls_psk_key);
 	sym_get(sym);
 	return;
     case S_base64:{
@@ -1228,8 +1254,7 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
 	    char buf[buflen];
 	    if (base64dec(sym->buf, len, buf, &buflen))
 		parse_error(sym, "Base64 PSK is malformed");
-	    if (buflen < 16)
-		parse_error(sym, "PSK is too short, a minimum of 128 bit is required");
+	    psk_check_length(sym, buflen);
 	    host->tls_psk_key->key.txt = mem_alloc(host->mem, buflen);
 	    host->tls_psk_key->key.len = buflen;
 	    memcpy(host->tls_psk_key->key.txt, buf, buflen);
@@ -1255,8 +1280,7 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
 	parse_error(sym, "Illegal hex sequence (odd number of characters)");
     l >>= 1;
     host->tls_psk_key->key.txt = mem_alloc(host->mem, l);
-    if (l < 16)
-	parse_error(sym, "PSK is too short, a minimum of 128 bit is required");
+    psk_check_length(sym, l);
     host->tls_psk_key->key.len = l;
     for (size_t i = 0; i < l; i++) {
 	if (!isxdigit(*t) || !isxdigit(*(t + 1)))
@@ -1997,9 +2021,13 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    switch (sym->code) {
 	    case S_module:
 #ifdef WITH_SSL
-	        /* the key known now only selects how to read a value, mavis_init() decides the value */
-		mavis_set_type6(decrypt_type6, NULL, r->default_host->type6key);
-		mavis_set_tacng(decrypt_tacng, NULL, r->default_host->tacngkey);
+		{
+		    /* the type6-key known now only selects how to read a value, mavis_init() decides the value */
+		    char *key = NULL;
+		    for (tac_realm * p = r; p && !key; p = p->parent)
+			key = p->default_host->type6key;
+		    mavis_set_type6(decrypt_type6, NULL, key);
+		}
 #endif
 		if (parse_mavismodule(&r->mcx, common_data.io, sym))
 		    scm_fatal();
@@ -2081,7 +2109,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		    int dummy;
 		    if (!r->default_host->enable)
 			r->default_host->enable = calloc(TAC_PLUS_PRIV_LVL_MAX + 1, sizeof(struct pwdat *));
-		    if (sym->code != S_equal || 1 != sscanf(sym->buf, "%d", &dummy))
+		    if (sym->code != S_equal && 1 != sscanf(sym->buf, "%d", &dummy))
 			parse_error(sym, "Expected '=', 'user' or a privilege level, but got '%s'", sym->buf);
 		    parse_enable(sym, NULL, r->default_host->enable, r->default_host);
 		}
@@ -2530,9 +2558,36 @@ void free_user(tac_user *user)
 	RB_search_and_delete(user->realm->aliastable, user->alias);
 	user->alias = next;
     }
+    // a session or a profile cache entry still points into it: the last release frees it
+    if (user->holders) {
+	user->dropped = 1;
+	return;
+    }
     if (user->avc)
 	av_free(user->avc);
     mem_destroy(user->mem);
+}
+
+// the session keeps each MAVIS user it uses until it ends: session data (enable password, profile, MOTD format,
+// SSH key) can point into it, also after the cache period of the user ended or another answer replaced it
+void hold_session_user(tac_session *session)
+{
+    tac_user *u = session->user;
+    if (!u || !u->mem || (session->held_users && session->held_users->user == u))
+	return;
+    struct held_user *h = mem_alloc(session->mem, sizeof(struct held_user));
+    h->user = u;
+    h->next = session->held_users;
+    session->held_users = h;
+    u->holders++;
+}
+
+void release_session_users(tac_session *session)
+{
+    for (struct held_user *h = session->held_users; h; h = h->next)
+	if (!--h->user->holders && h->user->dropped)
+	    free_user(h->user);
+    session->held_users = NULL;
 }
 
 static void free_dacl(struct rad_dacl *dacl)
@@ -2562,6 +2617,7 @@ tac_user *new_user(char *name, enum token type, tac_realm *r)
     str_set(&user->name, mem_strdup(mem, name), 0);
     user->mem = mem;
     user->realm = r;
+    user->dropped = 1;	// until a user table takes it
 
     for (int i = 0; i <= PW_MAVIS; i++)
 	user->passwd[i] = &passwd_deny_dflt;
@@ -2586,6 +2642,7 @@ tac_profile *new_profile(mem_t *mem, char *name, tac_realm *r)
     report(NULL, LOG_DEBUG, DEBUG_CONFIG_FLAG, "creating profile %s in realm %s", name, r->name.txt);
 
     profile = (tac_profile *) mem_alloc(mem, sizeof(tac_profile));
+    profile->mem = mem;
     str_set(&profile->name, mem_strdup(mem, name), 0);
     profile->realm = r;
     return profile;
@@ -2666,7 +2723,7 @@ void tac_script_parse(struct sym *sym, struct mavis_action **p, mem_t *mem, tac_
     switch (sym->code) {
     case S_openbra:
 	sym_get(sym);
-	*p = tac_script_parse_r(sym, NULL, 1, realm, user);
+	*p = tac_script_parse_r(sym, mem, 1, realm, user);
 	parse(sym, S_closebra);
 	break;
     case S_equal:
@@ -2747,12 +2804,58 @@ static uint32_t calc_user_profile_crc(tac_session *session)
     return crc32;
 }
 
+static void release_holder(tac_user **u)
+{
+    if (*u && !--(*u)->holders && (*u)->dropped)
+	free_user(*u);
+    *u = NULL;
+}
+
+static void release_cache_entry(struct user_profile_cache *e)
+{
+    release_holder(&e->profile_owner);
+    release_holder(&e->motd_owner);
+}
+
+// the MAVIS user of the session whose memory has p
+static tac_user *held_owner(tac_session *session, void *p)
+{
+    for (struct held_user *h = session->held_users; p && h; h = h->next)
+	if (mem_contains(h->user->mem, p))
+	    return h->user;
+    return NULL;
+}
+
+// the entry holds the MAVIS users that its profile and MOTD format point into; they can be other users than the
+// one of the entry (an INFO user that an AUTH answer replaced)
+static void hold_cache_entry(struct user_profile_cache *e, tac_session *session)
+{
+    release_cache_entry(e);
+    if ((e->profile_owner = held_owner(session, e->profile)))
+	e->profile_owner->holders++;
+    if ((e->motd_owner = held_owner(session, e->motd_banner)))
+	e->motd_owner->holders++;
+}
+
+void release_user_profile_cache(struct context *ctx)
+{
+    for (int i = 0; i < USER_PROFILE_CACHE_SIZE; i++)
+	release_cache_entry(&ctx->user_profile_cache[i]);
+}
+
 static enum token lookup_user_profile(tac_session *session)
 {
     if (!session->user || session->user_is_session_specific)
 	return S_unknown;
 
     uint32_t crc32 = calc_user_profile_crc(session);
+
+    // an expired entry lets its users go, and it is gone: a clock set back must not make it valid again
+    for (int i = 0; i < USER_PROFILE_CACHE_SIZE; i++)
+	if (session->ctx->user_profile_cache[i].user && session->ctx->user_profile_cache[i].valid_until < io_now.tv_sec) {
+	    release_cache_entry(&session->ctx->user_profile_cache[i]);
+	    session->ctx->user_profile_cache[i] = (struct user_profile_cache) { 0 };
+	}
 
     for (int i = 0; i < USER_PROFILE_CACHE_SIZE; i++) {
 	if (session->ctx->user_profile_cache[i].user == session->user && session->ctx->user_profile_cache[i].crc32 == crc32 &&
@@ -2761,8 +2864,19 @@ static enum token lookup_user_profile(tac_session *session)
 		session->profile = session->ctx->user_profile_cache[i].profile;
 		if (session->ctx->user_profile_cache[i].motd_banner)
 		    session->motd_banner = session->ctx->user_profile_cache[i].motd_banner;
+		// the session now points into the users of the entry, too
+		tac_user *owners[] = { session->ctx->user_profile_cache[i].profile_owner, session->ctx->user_profile_cache[i].motd_owner };
+		for (int k = 0; k < 2; k++)
+		    if (owners[k]) {
+			struct held_user *h = mem_alloc(session->mem, sizeof(struct held_user));
+			h->user = owners[k];
+			h->next = session->held_users;
+			session->held_users = h;
+			owners[k]->holders++;
+		    }
 		return session->ctx->user_profile_cache[i].res;
 	    }
+	    release_cache_entry(&session->ctx->user_profile_cache[i]);
 	    session->ctx->user_profile_cache[i].user = NULL;
 	    session->ctx->user_profile_cache[i].profile = NULL;
 	    return S_unknown;
@@ -2775,7 +2889,6 @@ static void cache_user_profile(tac_session *session, enum token res)
 {
     if (!session->user || session->user_is_session_specific)
 	return;
-
     uint32_t crc32 = calc_user_profile_crc(session);
 
     int j = 0;
@@ -2799,6 +2912,7 @@ static void cache_user_profile(tac_session *session, enum token res)
     session->ctx->user_profile_cache[j].crc32 = crc32;
     session->ctx->user_profile_cache[j].profile = session->profile;
     session->ctx->user_profile_cache[j].motd_banner = session->motd_banner;
+    hold_cache_entry(&session->ctx->user_profile_cache[j], session);
     session->ctx->user_profile_cache[j].res = res;
     session->ctx->user_profile_cache[j].valid_until = io_now.tv_sec + 120;
 }
@@ -2814,7 +2928,10 @@ static void cache_user_profile_motd(tac_session *session)
 	if (session->ctx->user_profile_cache[i].user == session->user && session->ctx->user_profile_cache[i].crc32 == crc32
 	    && session->ctx->user_profile_cache[i].serial == session->user->serial
 	    && session->ctx->user_profile_cache[i].valid_until >= io_now.tv_sec) {
-	    session->ctx->user_profile_cache[i].motd_banner = session->motd_banner;
+	    if (session->ctx->user_profile_cache[i].motd_banner != session->motd_banner) {
+		session->ctx->user_profile_cache[i].motd_banner = session->motd_banner;
+		hold_cache_entry(&session->ctx->user_profile_cache[i], session);
+	    }
 	    return;
 	}
 }
@@ -2988,6 +3105,8 @@ int parse_host_profile(struct sym *sym, tac_realm *r, tac_host *host)
     while (sym->code != S_closebra)
 	parse_host_attr(sym, r, host);
     sym_get(sym);
+    if (sym->code != S_eof)
+	parse_error_expect(sym, S_eof, S_unknown);
     return get_decrypt_values();
 }
 
@@ -3001,6 +3120,8 @@ int parse_user_profile(struct sym *sym, tac_user *user)
     sym_init(sym);
     while (sym->code == S_openbra)
 	parse_user_attr(sym, user);
+    if (sym->code != S_eof)
+	parse_error_expect(sym, S_openbra, S_eof, S_unknown);
     return get_decrypt_values();
 }
 
@@ -3060,7 +3181,7 @@ static int c7decode(char *in)
     return 0;
 }
 
-// the type6-key of decrypt_host, or of one of its parents, decrypts a type 6 password
+// the type6-key or tacng-key of decrypt_host, or of one of its parents, decrypts a type 6 or tacng password
 static struct pwdat *parse_pw(struct sym *sym, mem_t *mem, int cry, tac_host *decrypt_host __attribute__((unused)))
 {
     int c7 = 0;
@@ -3112,7 +3233,7 @@ static struct pwdat *parse_pw(struct sym *sym, mem_t *mem, int cry, tac_host *de
     default:
 	parse_error_expect(sym, S_clear, S_permit, S_deny, S_login, S_asa, S_5, S_7,
 #ifdef WITH_SSL
-			   S_pbkdf2, S_4, S_8, S_9, S_6,
+			   S_pbkdf2, S_4, S_8, S_9, S_6, S_tacng,
 #endif
 			   cry ? S_crypt : S_unknown, S_unknown);
     }
@@ -3130,7 +3251,7 @@ static struct pwdat *parse_pw(struct sym *sym, mem_t *mem, int cry, tac_host *de
     memcpy(pp->value, sym->buf, sb_len);
 #ifdef WITH_SSL
     if (sc == S_6 || sc == S_tacng)
-	decrypt_add(sym, decrypt_host, TYPE6_PASSWORD, pp);
+	decrypt_add(sym, decrypt_host, TYPE6_PASSWORD, sc, pp);
 #endif
     sym_get(sym);
     return pp;
@@ -5526,12 +5647,12 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 		    m->s.rhs =
 			mypcre2_compile((PCRE2_SPTR8) sym->buf,
 				      PCRE2_ZERO_TERMINATED, PCRE2_MULTILINE | common_data.regex_pcre_flags, &errcode, &erroffset, NULL);
-		    mem_add_free(mem, pcre2_code_free, m->s.rhs);
 		    if (!m->s.rhs) {
 			PCRE2_UCHAR buffer[256];
 			pcre2_get_error_message(errcode, buffer, sizeof(buffer));
 			parse_error(sym, "In PCRE2 expression /%s/ at offset %zu: %s", sym->buf, erroffset, buffer);
 		    }
+		    mem_add_free(mem, pcre2_code_free, m->s.rhs);
 		    sym->flag_parse_pcre = 0;
 		    sym_get(sym);
 		    return p ? p : m;
@@ -5541,12 +5662,12 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 		}
 		m->s.rhs = mem_alloc(mem, sizeof(regex_t));
 		errcode = regcomp((regex_t *) m->s.rhs, sym->buf, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
-		mem_add_free(mem, regfree, m->s.rhs);
 		if (errcode) {
 		    char e[160];
 		    regerror(errcode, (regex_t *) m->s.rhs, e, sizeof(e));
 		    parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
 		}
+		mem_add_free(mem, regfree, m->s.rhs);
 		sym_get(sym);
 		return p ? p : m;
 	    }
@@ -6011,7 +6132,7 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
 	return;
     }
     struct rad_dict *dict = a->attr->dict;
-    int len = dict->type_len + dict->len_len + val_len;
+    int len = dict->type_width + dict->length_width + val_len;
     if (a->attr->dict->id > -1)
 	len += 6;
     if (data + len >= data_end || len > 255)
@@ -6024,9 +6145,9 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
 	data_len += 6;
     }
 
-    data = set_uint(data, a->attr->id, dict->type_len);
-    data = set_uint(data, dict->type_len + dict->len_len + val_len, dict->len_len);
-    data_len += dict->type_len + dict->len_len;
+    data = set_uint(data, a->attr->id, dict->type_width);
+    data = set_uint(data, dict->type_width + dict->length_width + val_len, dict->length_width);
+    data_len += dict->type_width + dict->length_width;
     memcpy(data, val, val_len);
     data += val_len;
     data_len += val_len;

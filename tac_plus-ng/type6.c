@@ -198,6 +198,8 @@ int type6_form(const char *encoded)
 
 char *decrypt_type6(const char *encoded, const char *master_key)
 {
+    if (!*encoded)		// no array of length 0
+	return NULL;
     uint8_t decoded[strlen(encoded)];
     size_t decoded_len = 0;
 

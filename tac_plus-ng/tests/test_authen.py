@@ -125,12 +125,14 @@ class EnforcedEnableLogin(DaemonTestCase):
 	}
 """
 
+    @needs_loopback_net
     def test_enable_with_the_login_password(self):
         s = self.connect(source="127.0.0.12").session()
         first = s.start(user="", authen_type=tacacs.AUTHEN_TYPE_ASCII, service=tacacs.AUTHEN_SVC_ENABLE, priv_lvl=15)
         r = s.dialog(first, {"GETUSER": ["bob"], "GETPASS": ["bobpw"]})
         self.assertEqual(r.statuses, ["GETUSER", "GETPASS", "PASS"], r)
 
+    @needs_loopback_net
     def test_wrong_login_password_fails(self):
         s = self.connect(source="127.0.0.12").session()
         first = s.start(user="", authen_type=tacacs.AUTHEN_TYPE_ASCII, service=tacacs.AUTHEN_SVC_ENABLE, priv_lvl=15)
@@ -341,6 +343,7 @@ class IdenticalRetryThenCorrectPassword(DaemonTestCase):
 	ruleset { rule { script { permit } } }
 """
 
+    @needs_loopback_net
     def test_identical_retry_then_correct_password(self):
         r = self.connect(source="127.0.0.66").ascii_login("alice", ["bad", "bad", "alicepw"])
         self.assertEqual(r.statuses, ["GETPASS", "GETPASS", "GETPASS", "PASS"], r)
@@ -363,6 +366,7 @@ class FailedPasswordHashWithoutSha256(DaemonTestCase):
     OPENSSL_CNF = "openssl_conf = init\n[init]\nalg_section = evp\n[evp]\ndefault_properties = fips=yes\n"
     DEBUG_AUTHEN = 1 << 2
 
+    @needs_loopback_net
     def test_no_retry_hash_without_sha256(self):
         with tempfile.NamedTemporaryFile("w", suffix=".cnf") as cnf:
             cnf.write(self.OPENSSL_CNF)

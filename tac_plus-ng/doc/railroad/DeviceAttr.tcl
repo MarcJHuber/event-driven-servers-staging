@@ -32,6 +32,9 @@ set all_graphs {
             '6
           }
           {line
+            'tacng
+          }
+          {line
             '7
           }
         }

@@ -632,9 +632,10 @@ static int sym_from_file(char *url, struct sym *sym)
     return 0;
 }
 
-static void sym_prepend_file(struct sym *sym, char *url)
+// noescape: the first token of the file is read without escape processing
+static void sym_prepend_file(struct sym *sym, char *url, u_int noescape)
 {
-    struct sym nsym = { 0 };
+    struct sym nsym = {.noescape = noescape };
     if (sym_from_file(url, &nsym))
 	return;
     // sym_from_file() already read the first token of the new file. If that was an
@@ -758,6 +759,9 @@ void sym_get(struct sym *sym)
 	}
     }
     if (sym->code == S_include && !sym->flag_prohibit_include && !sym->flag_parse_pcre) {
+	// a read without escape processing applies to the token after the include, not to the include itself
+	u_int noescape = sym->noescape;
+	sym->noescape = 0;
 	sym_get(sym);
 	if (sym->code == S_equal)
 	    sym_get(sym);
@@ -781,7 +785,7 @@ void sym_get(struct sym *sym)
 	switch (glob(sb, GLOB_ERR | GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
 	case 0:
 	    for (int i = (int)globbuf.gl_pathc - 1; i > -1; i--)
-		sym_prepend_file(sym, globbuf.gl_pathv[i]);
+		sym_prepend_file(sym, globbuf.gl_pathv[i], i ? 0 : noescape);
 	    break;
 #ifdef GLOB_NOMATCH
 	case GLOB_NOMATCH:
@@ -790,7 +794,7 @@ void sym_get(struct sym *sym)
 #endif				/* GLOB_NOMATCH */
 	default:
 	    sym_get(sym);
-	    sym_prepend_file(sym, sb);
+	    sym_prepend_file(sym, sb, noescape);
 	}
 	globfree(&globbuf);
     }
@@ -2091,8 +2095,7 @@ void sym_normalize_cond_end(struct sym **mysym, mem_t *mem)
     if (*mysym) {
 	if ((*mysym)->filename)
 	    mem_free(mem, &((*mysym)->filename));
-	if ((*mysym)->in)
-	    mem_free(mem, &((*mysym)->in));
+	free((*mysym)->in);	// calloc() in sym_normalize_cond_start(), not in mem
 	mem_free(mem, mysym);
     }
 }
@@ -2232,7 +2235,7 @@ void mavis_cond_optimize(struct mavis_cond **m, mem_t *mem)
 	   && (*m)->m.n == 1) {
 	p = *m;
 	*m = (*m)->m.e[0];
-	free(p);
+	mem_free(mem, &p);
     }
     if (*m)
 	for (int i = 0; i < (*m)->m.n; i++)
@@ -3046,26 +3049,43 @@ void mavis_set_tacng(char *(*fun)(const char *, const char *), void (*not_decryp
     tacng_masterkey = master_key;
 }
 
-static char *mavis_decrypt_type6_or_tacng(char *in)
+static int is_tacng(const char *in)
 {
-    if (in) {
-	if (!strncmp(in, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN))
-	    return (tacng_decryptfun && tacng_masterkey) ? tacng_decryptfun(in, tacng_masterkey) : NULL;
-	return (type6_decryptfun && type6_masterkey) ? type6_decryptfun(in, type6_masterkey) : NULL;
-    }
-    return NULL;
+    return !strncmp(in, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN);
 }
 
-int mavis_type6_or_tacng_decrypts(char *in)
+static char *mavis_decrypt_type6(const char *in)
 {
-    char *d = mavis_decrypt_type6_or_tacng(in);
+    return (type6_decryptfun && type6_masterkey) ? type6_decryptfun(in, type6_masterkey) : NULL;
+}
+
+static char *mavis_decrypt_type6_or_tacng(const char *in)
+{
+    if (is_tacng(in))
+	return (tacng_decryptfun && tacng_masterkey) ? tacng_decryptfun(in, tacng_masterkey) : NULL;
+    return mavis_decrypt_type6(in);
+}
+
+// a decrypted value: libmavis does not link the TLS library, so no OPENSSL_cleanse()
+static void wipe_free(char *s)
+{
+    for (volatile char *v = s; *v; v++)
+	*v = 0;
+    free(s);
+}
+
+// type 6 only check, the result is not used; a tacng value has no backslash, so do not route this through the wrapper
+static int mavis_type6_decrypts(char *in)
+{
+    char *d = mavis_decrypt_type6(in);
     if (!d)
 	return 0;
-    free(d);
+    wipe_free(d);
     return 1;
 }
 
-void mavis_setenv_add(struct mavis_setenv **in, int *count, struct sym *sym, char *name, struct sym *as_written)
+// raw: the value to decrypt in mavis_setenv_init(), or NULL
+static void mavis_setenv_add(struct mavis_setenv **in, int *count, struct sym *sym, char *name, char *raw)
 {
     size_t name_len = strlen(name);
     size_t len = name_len + strlen(sym->buf) + 2;
@@ -3085,10 +3105,72 @@ void mavis_setenv_add(struct mavis_setenv **in, int *count, struct sym *sym, cha
     }
     e->parsed = Xcalloc(1, len);
     snprintf(e->parsed, len, "%s=%s", name, sym->buf);
-    // mavis_setenv_init() decrypts it with the final key; a read that ends at an escaped quote is no type 6 value
-    e->raw = as_written->tin == sym->tin ? Xstrdup(as_written->buf) : NULL;
+    e->raw = raw ? Xstrdup(raw) : NULL;
     e->file = Xstrdup(sym->filename ? sym->filename : "");
     e->line = sym->line;
+}
+
+void mavis_setenv_parse(struct sym *sym, struct mavis_setenv **in, int *count)
+{
+    sym_get(sym);
+    size_t l = strlen(sym->buf);
+    char name[l + 1];
+    memcpy(name, sym->buf, l + 1);
+    // a copy of sym shares the token list of an alias, and its read would free that list
+    int alias = sym->token_chain != NULL;
+    char *raw = NULL, *raw_file = NULL;
+    long raw_offset = 0;
+    if (!alias) {
+	struct sym as_written = *sym;
+	// the braces that this read can meet change the regex case scope; the read of sym meets them again
+	unsigned long long regex_match_case = common_data.regex_match_case;
+#ifdef WITH_PCRE2
+	int regex_pcre_flags = common_data.regex_pcre_flags;
+#endif
+	int regex_posix_flags = common_data.regex_posix_flags;
+	// an end of file in this read must not close the files of sym
+	as_written.next = NULL;
+	as_written.noescape = 1;
+	sym_get(&as_written);
+	if (as_written.code == S_equal)
+	    sym_get(&as_written);
+	raw = Xstrdup(as_written.buf);
+	raw_file = Xstrdup(as_written.filename ? as_written.filename : "");
+	raw_offset = as_written.tin - as_written.in;
+	// close the files that an include in this read opened and free its alias cursors; the read of sym opens them again
+	for (;;) {
+	    while (as_written.token_chain) {
+		struct token_chain *chain = as_written.token_chain->next;
+		free(as_written.token_chain);
+		as_written.token_chain = chain;
+	    }
+	    if (!as_written.next)
+		break;
+	    struct sym *outer = as_written.next;
+	    cfg_close(as_written.filename, as_written.in, as_written.len);
+	    free(as_written.filename);
+	    as_written = *outer;
+	    free(outer);
+	}
+	common_data.regex_match_case = regex_match_case;
+#ifdef WITH_PCRE2
+	common_data.regex_pcre_flags = regex_pcre_flags;
+#endif
+	common_data.regex_posix_flags = regex_posix_flags;
+	// a type 6 value can end with a backslash, so read it without escape processing
+	if (mavis_type6_decrypts(raw))
+	    sym->noescape = 1;
+    }
+    sym_get(sym);
+    if (sym->code == S_equal)
+	sym_get(sym);
+    // a read that ends at an escaped quote is no type 6 value; an alias has only the tokens as the parser read them
+    int same_end = raw && sym->tin - sym->in == raw_offset && !strcmp(sym->filename ? sym->filename : "", raw_file);
+    mavis_setenv_add(in, count, sym, name, alias ? sym->buf : same_end ? raw : NULL);
+    free(raw);
+    free(raw_file);
+    sym->noescape = 0;
+    sym_get(sym);
 }
 
 void mavis_setenv_init(char ***env, struct mavis_setenv *in, int count)
@@ -3105,17 +3187,15 @@ void mavis_setenv_init(char ***env, struct mavis_setenv *in, int count)
 	    size_t len = name_len + strlen(d) + 2;
 	    (*env)[i] = Xcalloc(1, len);
 	    snprintf((*env)[i], len, "%.*s=%s", name_len, in[i].parsed, d);
-	    free(d);
+	    wipe_free(d);
 	    continue;
 	}
 	if (in[i].raw) {
-	     if (!strncmp(in[i].raw, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN)) {
+	    if (is_tacng(in[i].raw)) {
 		if (tacng_not_decrypted)
-		     tacng_not_decrypted(&in[i], tacng_masterkey != NULL);
-	     } else {
-		if (type6_not_decrypted)
-		     type6_not_decrypted(&in[i], type6_masterkey != NULL);
-	     }
+		    tacng_not_decrypted(&in[i], tacng_masterkey != NULL);
+	    } else if (type6_not_decrypted)
+		type6_not_decrypted(&in[i], type6_masterkey != NULL);
 	}
 	(*env)[i] = Xstrdup(in[i].parsed);
     }

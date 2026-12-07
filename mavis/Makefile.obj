@@ -144,6 +144,7 @@ endif
 $(LIBMAVISOBJS): mavis.h
 
 mavis_parse.o: CFLAGS += -DMAVIS_DIR="\"$(LIBARCHDIR_DEST)/mavis\""
+mavis_parse.o: $(BASE)/tac_plus-ng/tacng_crypt.h
 
 ifeq ($(OSTYPE), darwin)
 	LD_SHARED_APPEND = -undefined dynamic_lookup

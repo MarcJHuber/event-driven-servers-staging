@@ -246,6 +246,7 @@ class MfaWithThePassword(DaemonTestCase):
 	ruleset {{ rule {{ script {{ permit }} }} }}
 """, udp=True)
 
+    @needs_loopback_net
     def test_radius_pap_with_the_second_factor(self):
         d = self.start()
         for user, password, ok in self.CASES:

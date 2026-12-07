@@ -283,10 +283,12 @@ class ProfilePasswordCondition(DaemonTestCase):
 """ % (DICTIONARY, SECRET)
     UDP = True
 
+    @needs_loopback_net
     def test_password_condition_of_the_profile(self):
         r = self.radius(SECRET, source=NAS).access_request("alice", "alicepw", message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Accept", r)
 
+    @needs_loopback_net
     def test_wrong_password_is_rejected(self):
         r = self.radius(SECRET, source=NAS).access_request("alice", "wrong", message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Reject", r)
@@ -1090,6 +1092,7 @@ class RadiusTcpWithoutKey(DaemonTestCase):
 	}
 """
 
+    @needs_loopback_net
     def test_refused_and_the_worker_lives_on(self):
         c = self.radius(SECRET, tcp=True, source="127.0.0.7", timeout=CLOSE_TIMEOUT)
         with self.assertRaises(ConnectionError):    # closed, not only unanswered (TimeoutError)
@@ -1413,12 +1416,15 @@ class DaclName:
         self.assertEqual(line.split("\t")[1], name, line)
         self.assertIn("dacl request succeeded", line)
 
+    @needs_loopback_net
     def test_hyphen_in_the_name(self):
         self.download("#ACSACL#acl-voice-00000000", "acl-voice")
 
+    @needs_loopback_net
     def test_no_hyphen_in_the_name(self):
         self.download("#ACSACL#demoacl-00000000", "demoacl")
 
+    @needs_loopback_net
     def test_no_version(self):
         self.download("#ACSACL#demoacl", "demoacl")
 

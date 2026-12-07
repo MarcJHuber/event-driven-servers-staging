@@ -340,7 +340,14 @@ typedef struct {
     struct tac_profile *profile;
     rb_tree_t *nettable;
     rb_tree_t *timespectable;
+    u_int holders;		/* sessions and profile cache entries that hold this MAVIS user, see hold_session_user() */
+    u_int dropped:1;		/* in no user table: free_user() frees it when nothing holds it */
 } tac_user;
+
+struct held_user {
+    tac_user *user;
+    struct held_user *next;
+};
 
 struct tac_alias {
     TAC_NAME_ATTRIBUTES;
@@ -591,6 +598,7 @@ struct tac_session {
     struct context *ctx;
     mem_t *mem;
     tac_user *user;
+    struct held_user *held_users;	/* MAVIS users that session data can point into, the last one first */
     tac_host *host;
     struct in6_addr nac_address;	/* host byte order */
     str_t username;
@@ -705,6 +713,8 @@ struct tac_session {
 };
 
 struct user_profile_cache {
+    tac_user *profile_owner;	/* the MAVIS users that profile and motd_banner point into, held */
+    tac_user *motd_owner;
     tac_user *user;
     tac_profile *profile;
     struct log_item *motd_banner;
@@ -912,6 +922,9 @@ struct log_item *parse_log_format_inline(char *, char *, int);
 tac_user *new_user(char *, enum token, tac_realm *);
 int compare_name(const void *, const void *);
 void free_user(tac_user *);
+void hold_session_user(tac_session *);
+void release_session_users(tac_session *);
+void release_user_profile_cache(struct context *);
 void cfg_init(void);
 enum token tac_keycode(char *);
 enum token eval_ruleset(tac_session *, tac_realm *);

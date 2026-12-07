@@ -375,6 +375,25 @@ ENABLE = """
 """
 
 
+class RealmEnable(DaemonTestCase):
+    """"enable" of a realm: the default of the devices of the realm, with and without a privilege level."""
+
+    CONFIG = """
+	enable = clear realmpw
+	enable 7 = clear realm7pw
+	user carol {
+		password login = clear carolpw
+	}
+	ruleset { rule { script { permit } } }
+"""
+
+    def test_enable_of_the_realm(self):
+        for password, level, status in (("realmpw", 15, "PASS"), ("realm7pw", 7, "PASS"), ("realm7pw", 15, "FAIL"),
+                                        ("wrong", 15, "FAIL")):
+            with self.subTest(password=password, level=level):
+                self.assertEqual(self.connect().enable(password, user="carol", priv_lvl=level).status_name, status)
+
+
 @needs_loopback_net
 class Enable(DaemonTestCase):
     """"enable" of a user and a device, "anonymous-enable", "augmented-enable" (doc: "enable", "Authentication")."""

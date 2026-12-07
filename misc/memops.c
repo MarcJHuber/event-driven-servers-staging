@@ -239,12 +239,13 @@ void *mem_alloc(mem_t * m, size_t size)
 void *mem_destroy(mem_t * m)
 {
     if (m) {
+	// the free functions first: their objects (a regex_t, for example) can be in the memory of m
+	for (u_int i = 0; i < m->arr_count; i++)
+	    m->arr[i].f(m->arr[i].p);
 	if (m->type == M_LIST)
 	    memlist_destroy(m->u.list);
 	else if (m->type == M_POOL)
 	    mempool_destroy(m->u.pool);
-	for (u_int i = 0; i < m->arr_count; i++)
-	    m->arr[i].f(m->arr[i].p);
 	if (m->arr)
 	    free(m->arr);
 	free(m);
@@ -327,6 +328,22 @@ void *mem_attach(mem_t * m, void *p)
 	    return mempool_attach(m->u.pool, p);
     }
     return p;
+}
+
+// p is a block of m (from mem_alloc(), mem_strdup() or mem_attach())
+int mem_contains(mem_t * m, void *p)
+{
+    if (!m || !p)
+	return 0;
+    if (m->type == M_LIST) {
+	for (u_int i = 0; i < m->u.list->arr_count; i++)
+	    if (m->u.list->arr[i] == p)
+		return 1;
+	return 0;
+    }
+    if (m->type == M_POOL)
+	return RB_lookup(m->u.pool, p) != NULL;
+    return 0;
 }
 
 void *mem_detach(mem_t * m, void *p)

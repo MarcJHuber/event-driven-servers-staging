@@ -268,28 +268,9 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
 	    default:
 		parse_error_expect(sym, S_min, S_max, S_unknown);
 	    }
-	case S_setenv:{
-		sym_get(sym);
-		size_t l = strlen(sym->buf);
-		char env_name[l + 1];
-		memcpy(env_name, sym->buf, l);
-		env_name[l] = 0;
-		struct sym mysym = *sym;
-		mysym.noescape = 1;
-		sym_get(&mysym);
-		if (mysym.code == S_equal)
-		    sym_get(&mysym);
-		/* a type 6 value can end with a backslash, so read it without escape processing */
-		if (mavis_type6_or_tacng_decrypts(mysym.buf))
-		    sym->noescape = 1;
-		sym_get(sym);
-		if (sym->code == S_equal)
-		    sym_get(sym);
-		mavis_setenv_add(&mcx->setenv, &mcx->envcount, sym, env_name, &mysym);
-		sym->noescape = 0;
-		sym_get(sym);
-		continue;
-	    }
+	case S_setenv:
+	    mavis_setenv_parse(sym, &mcx->setenv, &mcx->envcount);
+	    continue;
 	case S_exec:{
 		char buf[MAX_INPUT_LINE_LEN];
 		sym_get(sym);

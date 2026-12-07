@@ -526,8 +526,8 @@ struct mavis_setenv {
 /* not_decrypted gets each setenv value that does not decrypt; key_set tells if a key applied */
 void mavis_set_type6(char *(*fun)(const char *, const char *), void (*not_decrypted)(struct mavis_setenv *, int key_set), char *master_key);
 void mavis_set_tacng(char *(*fun)(const char *, const char *), void (*not_decrypted)(struct mavis_setenv *, int key_set), char *master_key);
-int mavis_type6_or_tacng_decrypts(char *);
-void mavis_setenv_add(struct mavis_setenv **in, int *count, struct sym *sym, char *name, struct sym *as_written);
+/* reads "<name> [=] <value>" after the "setenv" keyword into the list */
+void mavis_setenv_parse(struct sym *sym, struct mavis_setenv **in, int *count);
 void mavis_setenv_init(char ***env, struct mavis_setenv *in, int count);
 void mavis_setenv_free(struct mavis_setenv *in, int count);
 

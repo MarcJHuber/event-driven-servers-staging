@@ -384,6 +384,71 @@ class Cache(DaemonTestCase):
         self.assertEqual([e["type"] for e in self.login_then_authorize(config.BASE)], ["INFO"])
 
 
+class EnableAfterCacheExpiry(DaemonTestCase):
+    """The cached user expires between GETPASS and the enable password, and lookup_user() frees it.
+
+    The session still pointed to its enable password and its profile; the
+    AddressSanitizer build reported the use of the freed memory.
+    """
+
+    CONFIG = None
+
+    def test_enable_password_after_the_user_expired(self):
+        # 11 s is the shortest cache period
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + PERMIT + "\tmavis cache timeout = 11\n")
+        stub = Stub(d)
+        users = {"alice": "{ enable 15 = clear enablepw }", "bob": "{ profile { enable 15 = clear enablepw } }",
+                 "carol": "{ profile { enable 15 = clear enablepw } }"}
+        stub.set(users={name: {"password": "pw", "profile": profile} for name, profile in users.items()})
+        # alice and bob: the waiting session made the user from a MAVIS answer; carol: two waiting sessions took the
+        # user from the cache, the first one ends before the second one goes on
+        for name in users:
+            with self.subTest(user=name), d.connect() as c, d.connect() as c2:
+                if name == "carol":
+                    self.assertEqual(self.connect(daemon=d).enable("enablepw", user=name).status_name, "PASS")
+                before = stub.count(type="INFO", user=name)
+                sessions = [conn.session() for conn in ((c, c2) if name == "carol" else (c,))]
+                for s in sessions:
+                    first = s.start(user=name, authen_type=tacacs.AUTHEN_TYPE_ASCII, service=tacacs.AUTHEN_SVC_ENABLE,
+                                    priv_lvl=15)
+                    self.assertEqual(first.status_name, "GETPASS")
+                self.assertEqual(stub.count(type="INFO", user=name), before + (name != "carol"))
+                before = stub.count(type="INFO", user=name)
+                time.sleep(12)
+                for s in sessions:
+                    self.assertEqual(s.cont("enablepw").status_name, "PASS")
+                # the session went on with its user, without a new request
+                self.assertEqual(stub.count(type="INFO", user=name), before)
+                # the cache period has ended: the next request asks the backend again
+                self.assertEqual(self.connect(daemon=d).enable("enablepw", user=name).status_name, "PASS")
+                self.assertEqual(stub.count(type="INFO", user=name), before + 1)
+
+class ProfileOfAReplacedUser(DaemonTestCase):
+    """The profile cache of the connection keeps the inline profile of a user that an AUTH answer replaced."""
+
+    CONFIG = None
+
+    def test_authorization_after_the_session_of_the_replaced_user(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + PERMIT + "\tmavis cache timeout = 60\n")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "profile": "{ profile { enable 15 = login "
+                                  "script { if (service == shell) { set priv-lvl = 7 permit } } } }"}})
+        with d.connect() as c:
+            s = c.session()
+            first = s.start(user="alice", authen_type=tacacs.AUTHEN_TYPE_ASCII, service=tacacs.AUTHEN_SVC_ENABLE,
+                            priv_lvl=15)
+            self.assertEqual(first.status_name, "GETPASS")
+            # the AUTH answer replaces the user of the INFO answer
+            stub.set(users={"alice": {"password": "pw"}})
+            self.assertEqual(s.cont("pw").status_name, "PASS")
+            # a new session on the connection: the cache entry still has the profile of the first user
+            r = c.author("alice", ["service=shell", "cmd="])
+            self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=7"]))
+        # the control: the cached user (of the AUTH answer) has no such profile, only the cache entry has it
+        with d.connect() as c:
+            self.assertNotEqual(c.author("alice", ["service=shell", "cmd="]).args, ["priv-lvl=7"])
+
+
 class CachedPasswordChange(DaemonTestCase):
     """With a MAVIS cache period, a password change goes to the backend, and the old password is not cached.
 
@@ -600,6 +665,34 @@ id = tac_plus-ng {
                 self.assertEqual(self.connect().pap("bob", "pw").status_name, "FAIL")
         stub.set(users={"bob": {"password": "pw"}})
         self.assertEqual(self.connect().pap("bob", "pw").status_name, "PASS")
+
+
+@needs_loopback_net
+class ProfileWithTrailingText(DaemonTestCase):
+    """A MAVIS profile ends after its blocks: text after them is an error, not ignored."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + """
+	device mavis6 {
+		address = 127.0.0.6
+		mavis backend = yes
+	}
+""" + PERMIT
+
+    def test_user_profile(self):
+        stub = Stub(self.daemon)
+        for profile, status in (("{ } { }", "PASS"), ("{ } unexpected { enable 15 = clear x }", "FAIL"), ("{ } x", "FAIL")):
+            stub.set(users={"alice": {"password": "pw", "profile": profile}})
+            with self.subTest(profile=profile):
+                self.assertEqual(self.connect().pap("alice", "pw").status_name, status)
+
+    def test_host_profile(self):
+        stub = Stub(self.daemon)
+        stub.set(users={"alice": {"password": "pw"}}, hosts={"127.0.0.6": "{ key = hostkey }"})
+        self.assertEqual(self.connect(source="127.0.0.6", key="hostkey").pap("alice", "pw").status_name, "PASS")
+        for profile in ("{ key = hostkey } { key = other }", "{ key = hostkey } x"):
+            stub.set(users={"alice": {"password": "pw"}}, hosts={"127.0.0.6": profile})
+            with self.subTest(profile=profile):
+                self.assertRejected(source="127.0.0.6", key="hostkey", msg="the daemon accepted the host")
 
 
 # "naskey" and "enablepw", encrypted with the type6-key "demo"
@@ -1374,6 +1467,21 @@ class ProfileConflict(DaemonTestCase):
                 self.assertEqual([e["result"] for e in stub.requests(type="AUTH")], ["ACK", "NAK", "NAK"])
 
 
+class UserProfileWithSubProfile(DaemonTestCase):
+    """A MAVIS user profile cannot define a profile: it would go into the profiles of the realm."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT
+
+    def test_sub_profile_is_refused(self):
+        d = self.start_daemon(self.CONFIG, debug=DEBUG_MAVIS)
+        Stub(d).set(users={"alice": {"password": "pw", "profile": "{ profile { profile sub { } } }"}})
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+        with open(d.stderr_path) as f:
+            self.assertIn("User profiles may not contain sub profiles", f.read())
+
+
 @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
 class MavisAnswerFreed(DaemonTestCase):
     """mavis_switch() and mavis_dacl_switch() freed the MAVIS answer only when a user took it, mavis_ctx_switch() never."""
@@ -1390,8 +1498,8 @@ class MavisAnswerFreed(DaemonTestCase):
         (worker,) = d.workers().items()
         return worker
 
-    def leaked_answers(self, d, worker):
-        """The LeakSanitizer reports of av_new() of the worker, after it exits."""
+    def leaked_answers(self, d, worker, function="av_new"):
+        """The LeakSanitizer reports of function (av_new()) of the worker, after it exits."""
         self.assertEqual(self.worker(d), worker)
         pid, start = worker
         os.kill(pid, signal.SIGTERM)
@@ -1406,7 +1514,7 @@ class MavisAnswerFreed(DaemonTestCase):
         # the configuration pools always leak: a complete, symbolized report has them
         for text in ("ERROR: LeakSanitizer", " in main ", "SUMMARY: AddressSanitizer"):
             self.assertIn(text, report)
-        return [b for b in re.split(r"\n(?=(?:Direct|Indirect) leak)", report) if " in av_new " in b]
+        return [b for b in re.split(r"\n(?=(?:Direct|Indirect) leak)", report) if " in %s " % function in b]
 
     def test_refused_logins_free_the_answer(self):
         d = self.start("")
@@ -1418,6 +1526,35 @@ class MavisAnswerFreed(DaemonTestCase):
                 self.assertEqual(c.pap(user, password).status_name, "FAIL")
         self.assertEqual([e["result"] for e in stub.requests(type="AUTH")], ["ACK", "NAK", "NOTFOUND"])
         self.assertEqual(self.leaked_answers(d, worker), [])
+
+    def test_user_profile_is_freed_with_the_user(self):
+        """The enable passwords and the script of a MAVIS user profile were outside the memory of the user."""
+        d = self.start("")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "profile": "{ profile { enable 15 = clear enablepw script { if (user =~ '^ali') permit } } }"}})
+        worker = self.worker(d)
+        for _ in range(3):
+            with d.connect() as c:
+                self.assertEqual(c.enable("enablepw", user="alice").status_name, "PASS")
+        self.assertEqual(self.leaked_answers(d, worker, "parse_profile_attr"), [])
+
+    def test_session_specific_users_are_freed(self):
+        """Without a cache period, the session frees the users that MAVIS answers made for it."""
+        d = self.start("")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "profile": "{ enable 15 = clear enablepw }"},
+                        "bob": {"password": "pw", "profile": "{ enable 15 = login }"}})
+        worker = self.worker(d)
+        for _ in range(3):
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+            with d.connect() as c:
+                self.assertEqual(c.enable("enablepw", user="alice").status_name, "PASS")
+            # one session with two users: the INFO answer, then the AUTH answer for the login password
+            with d.connect() as c:
+                self.assertEqual(c.enable("pw", user="bob").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests(user="bob")][:2], ["INFO", "AUTH"])
+        self.assertEqual(self.leaked_answers(d, worker, "new_user"), [])
 
     @needs_loopback_net
     def test_host_lookups_free_the_answer(self):
@@ -1871,6 +2008,29 @@ class SetenvType6(DaemonTestCase):
         d = self.start_daemon(self.module(TYPE6_ALICEPW) + "\ttype6-key = demo\n")
         self.assertEqual(self.child_value(d), "alicepw")
 
+    def test_directive_in_an_alias(self):
+        """The read of the value as written used the token list of the alias after the list was freed."""
+        module = self.module(TYPE6_ALICEPW).replace("\t\tsetenv TACTEST_SECRET = '%s'" % TYPE6_ALICEPW, "\t\tSECRETENV")
+        d = self.start_daemon("\talias SECRETENV { setenv TACTEST_SECRET = '%s' }\n" % TYPE6_ALICEPW + module
+                              + "\ttype6-key = demo\n")
+        self.assertEqual(self.child_value(d), "alicepw")
+
+    def test_value_from_an_included_file(self):
+        """The two reads of the value mapped the file at two addresses, so the value was not decrypted.
+
+        An include also lost the read without escape processing, and the flag stayed for the text after it.
+        """
+        for value, key_first, expected in ((TYPE6_ALICEPW, False, "alicepw"), (TYPE6_ALICEPW, True, "alicepw"),
+                                           (TYPE6_NASKEY, True, "naskey")):
+            with self.subTest(value=value, key_first=key_first):
+                path = self.scratch_file("secret-%s-%s.cfg" % (expected, key_first), "'%s'\n" % value)
+                module = self.module(value, r"a\tb").replace("setenv TACTEST_SECRET = '%s'" % value,
+                                                             'setenv TACTEST_SECRET = include = "%s"' % path)
+                key = "\ttype6-key = demo\n"
+                d = self.start_daemon((key if key_first else "") + module + ("" if key_first else key), debug=DEBUG_MAVIS)
+                self.assertEqual(self.child_env(d), {"TACTEST_SECRET": expected, "TACTEST_PLAIN": "a\tb"})
+                self.assertNotIn("setenv TACTEST_SECRET: ", startup_messages(d))
+
     def test_value_with_a_backslash(self):
         d = self.start_daemon("\ttype6-key = demo\n" + self.module(TYPE6_NASKEY))
         self.assertEqual(self.child_value(d), "naskey")
@@ -1916,6 +2076,27 @@ class SetenvType6(DaemonTestCase):
         d = self.start_daemon("\ttype6-key = demo\n" + self.module(TYPE6_ALICEPW_BACKSLASH, "next"))
         self.assertEqual(self.child_env(d), {"TACTEST_SECRET": "alicepw", "TACTEST_PLAIN": "next"})
 
+    def test_value_that_ends_with_a_backslash_with_the_key_of_the_parent_realm(self):
+        d = self.start_daemon("\ttype6-key = demo\n\trealm lab {\n" + self.module(TYPE6_ALICEPW_BACKSLASH, "next") + "\t}\n",
+                              listen={"lab": "realm = lab"})
+        self.assertEqual(self.child_env(d, "lab"), {"TACTEST_SECRET": "alicepw", "TACTEST_PLAIN": "next"})
+
+    def test_value_that_ends_with_a_backslash_with_another_key_of_the_parent_realm(self):
+        """Only the nearest type6-key before the module counts: the matching key of the realm after the module is too late."""
+        body = ("\ttype6-key = other\n\trealm lab {\n" + self.module(TYPE6_ALICEPW_BACKSLASH, "next")
+                + "\t\ttype6-key = demo\n\t}\n")
+        code, out = parse_only(self.scratch_file("type6.cfg", config.render(body=body)))
+        self.assertEqual(code, 78, out)
+        self.assertIn("but got 'next'", out)
+        moved = body.replace("\t\ttype6-key = demo\n", "").replace("\trealm lab {\n", "\trealm lab {\n\t\ttype6-key = demo\n")
+        code, out = parse_only(self.scratch_file("type6-first.cfg", config.render(body=moved)))
+        self.assertEqual(code, 0, out)
+
+    def test_empty_value_with_the_key_of_the_parent_realm(self):
+        d = self.start_daemon("\ttype6-key = demo\n\trealm lab {\n" + self.module("", "next") + "\t}\n",
+                              listen={"lab": "realm = lab"})
+        self.assertEqual(self.child_env(d, "lab"), {"TACTEST_SECRET": "", "TACTEST_PLAIN": "next"})
+
     def test_value_with_an_escaped_quote(self):
         d = self.start_daemon("\ttype6-key = demo\n" + self.module(r"it\'s", "next"))
         self.assertEqual(self.child_env(d), {"TACTEST_SECRET": "it's", "TACTEST_PLAIN": "next"})
@@ -1948,21 +2129,24 @@ class SetenvType6Mt(DaemonTestCase):
 
     CONFIG = None
 
-    def child_env(self, value, key_first=False, key="demo"):
+    def child_env(self, value, key_first=False, key="demo", alias=False, include=False):
         key = "\ttype6-key = %s\n" % key
         profile = self.scratch_file("profile", "{ }")
         dump = profile + ".env"
         backend = self.scratch_file("backend.py", "import json, os, sys\nwith open(sys.argv[2], 'w') as f:\n"
                                     "    json.dump({k: v for k, v in os.environ.items() if k.startswith('TACTEST_')}, f)\n"
                                     + MT_BACKEND)
-        d = self.start_daemon((key if key_first else "") + """
+        setenv = "setenv TACTEST_SECRET = '%s'" % value
+        if include:
+            setenv = 'setenv TACTEST_SECRET = include = "%s"' % self.scratch_file("secret.cfg", "'%s'\n" % value)
+        d = self.start_daemon((key if key_first else "") + ("\talias SECRETENV { %s }\n" % setenv if alias else "") + """
 	mavis module = external-mt {
 		exec = "%s" "%s" "-u" "%s" "%s" "%s"
-		setenv TACTEST_SECRET = '%s'
+		%s
 		setenv TACTEST_PLAIN = 'next'
 	}
-""" % (sys.executable, sys.executable, backend, profile, dump, value) + ("" if key_first else key) + BACKEND + PERMIT,
-                              debug=DEBUG_MAVIS)
+""" % (sys.executable, sys.executable, backend, profile, dump, "SECRETENV" if alias else setenv) + ("" if key_first else key)
+                              + BACKEND + PERMIT, debug=DEBUG_MAVIS)
         self.started = d
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
@@ -1971,6 +2155,12 @@ class SetenvType6Mt(DaemonTestCase):
 
     def test_key_after_the_module(self):
         self.assertEqual(self.child_env(TYPE6_ALICEPW), {"TACTEST_SECRET": "alicepw", "TACTEST_PLAIN": "next"})
+
+    def test_directive_in_an_alias(self):
+        self.assertEqual(self.child_env(TYPE6_ALICEPW, alias=True), {"TACTEST_SECRET": "alicepw", "TACTEST_PLAIN": "next"})
+
+    def test_value_from_an_included_file(self):
+        self.assertEqual(self.child_env(TYPE6_ALICEPW, include=True), {"TACTEST_SECRET": "alicepw", "TACTEST_PLAIN": "next"})
 
     def test_value_that_ends_with_a_backslash(self):
         """The parser reads the value as written only if it decrypts with the key known at that time."""
