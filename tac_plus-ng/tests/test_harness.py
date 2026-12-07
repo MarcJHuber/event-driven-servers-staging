@@ -43,6 +43,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -451,6 +452,70 @@ class ScratchFiles(unittest.TestCase):
         self.addCleanup(shutil.rmtree, os.path.dirname(paths[0]), True)
         self.assertEqual(len(out.failures), 1)
         self.assertTrue(os.path.exists(paths[0]), "run() removed the files of a failed test")
+
+
+    def test_pytest_keeps_only_the_failed_tests_scratch_files(self):
+        cases = """\
+from tactest import DaemonTestCase
+
+class ScratchProbe(DaemonTestCase):
+    CONFIG = None
+
+    def test_fail(self):
+        self.scratch_file("failed", "failure")
+        self.fail("intentional failure")
+
+    def test_subtest(self):
+        self.scratch_file("subtest", "subtest failure")
+        with self.subTest(case="failing subtest"):
+            self.fail("intentional subtest failure")
+
+    def test_pass(self):
+        self.scratch_file("passed", "success")
+        with self.subTest(case="passing subtest"):
+            self.assertTrue(True)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            module = os.path.join(tmp, "test_scratch_probe.py")
+            with open(module, "w") as f:
+                f.write(cases)
+            env = dict(os.environ, TACTEST_WORKDIR=tmp, TACTEST_KEEP="", PYTEST_ADDOPTS="")
+            proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", module],
+                                  cwd=os.path.dirname(__file__), env=env, capture_output=True, text=True, timeout=30, check=False)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("intentional failure", proc.stdout)
+            self.assertIn("intentional subtest failure", proc.stdout)
+            self.assertEqual(sorted(os.path.basename(path) for path in glob.glob(os.path.join(tmp, "tactest-*", "*"))),
+                             ["failed", "subtest"], proc.stdout)
+
+
+class NamespaceCollection(unittest.TestCase):
+    def collect(self, module, expression):
+        runner = os.path.join(os.path.dirname(__file__), "run-tests")
+        with tempfile.TemporaryDirectory() as workdir:
+            env = dict(os.environ, TACTEST_PREFIX=daemon.prefix(), TACTEST_WORKDIR=workdir, PYTEST_ADDOPTS="")
+            return subprocess.run([runner, module, "-k", expression, "--collect-only", "-qq"],
+                                  env=env, capture_output=True, text=True, timeout=30, check=False)
+
+    def test_selecting_a_namespace_runner_by_its_name(self):
+        for module, name in (("test_pammavis.py", "test_pam_tests_in_a_mount_namespace"),
+                             ("test_vrf.py", "test_vrf_tests_in_a_network_namespace")):
+            with self.subTest(module=module):
+                proc = self.collect(module, name)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                nodes = [line for line in proc.stdout.splitlines() if "::" in line]
+                self.assertEqual(nodes, [f"{module}::Namespace::{name}"])
+
+    def test_selecting_an_inner_case_collects_its_namespace_runner(self):
+        proc = self.collect("test_vrf.py", "test_listener_binds_into_the_vrf_once_it_exists")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        nodes = [line for line in proc.stdout.splitlines() if "::" in line]
+        self.assertEqual(nodes, ["test_vrf.py::Namespace::test_vrf_tests_in_a_network_namespace"])
+
+    def test_excluding_all_inner_cases_leaves_no_namespace_runner(self):
+        proc = self.collect("test_pammavis.py", "not ascii and not pap")
+        self.assertEqual(proc.returncode, 5, proc.stdout + proc.stderr)
+        self.assertNotIn("::Namespace::", proc.stdout)
 
 
 class SambaDcStart(unittest.TestCase):

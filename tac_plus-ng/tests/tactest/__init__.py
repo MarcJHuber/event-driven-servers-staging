@@ -109,6 +109,34 @@ def run_with_group_db(test, lines, name):
     test.assertRegex(out, r"\nRan 1 test in [^\n]+\n\nOK\s*\Z", out)
 
 
+class _TrackingResult:
+    """Forward result events and remember whether they report a test failure."""
+
+    def __init__(self, result):
+        self.result = result
+        self.failed = False
+
+    def __getattr__(self, name):
+        return getattr(self.result, name)
+
+    def addError(self, test, err):
+        self.failed = True
+        self.result.addError(test, err)
+
+    def addFailure(self, test, err):
+        self.failed = True
+        self.result.addFailure(test, err)
+
+    def addUnexpectedSuccess(self, test):
+        self.failed = True
+        self.result.addUnexpectedSuccess(test)
+
+    def addSubTest(self, test, subtest, err):
+        if err is not None:
+            self.failed = True
+        self.result.addSubTest(test, subtest, err)
+
+
 class DaemonTestCase(unittest.TestCase):
     """A test class with a daemon per class (CONFIG) or per test (start_daemon).
 
@@ -165,9 +193,13 @@ class DaemonTestCase(unittest.TestCase):
     def run(self, result=None):
         self._scratch = []
         self._files = None
-        before = self._bad(result)
-        out = super().run(result)
-        failed = self._bad(out) != before    # out is result, or the result run() made
+        if result is None:
+            result = super().run()
+            failed = not result.wasSuccessful()
+        else:
+            tracked = _TrackingResult(result)
+            super().run(tracked)
+            failed = tracked.failed
         if failed:
             type(self)._failed = True
         for d in self._scratch:
@@ -180,7 +212,7 @@ class DaemonTestCase(unittest.TestCase):
                 print(f"\nkept {self._files}", file=sys.stderr)
             elif not os.environ.get("TACTEST_KEEP"):
                 shutil.rmtree(self._files, ignore_errors=True)
-        return out
+        return result
 
     def scratch_file(self, name, text):
         """Write a file for the configuration of a daemon of this test; it is removed after the daemons stopped.
@@ -193,12 +225,6 @@ class DaemonTestCase(unittest.TestCase):
         with open(path, "w") as f:
             f.write(text)
         return path
-
-    @staticmethod
-    def _bad(result):
-        if result is None:
-            return 0
-        return len(result.failures) + len(result.errors) + len(getattr(result, "unexpectedSuccesses", ()))
 
     def setUp(self):
         if self.daemon is not None:
