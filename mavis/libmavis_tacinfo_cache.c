@@ -37,7 +37,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 		char *hashfile;		\
 		char *hashfile_tmp;	\
 		off_t hashfile_offset;	\
-		int skip_recv_out;	\
+		char *hit_serial;	\
 		int device_cache_timeout;	\
 		int dacl_cache_timeout;	\
 		uid_t uid;		\
@@ -53,7 +53,6 @@ static int mavis_init_in(mavis_ctx *mcx)
 {
     DebugIn(DEBUG_MAVIS);
 
-    mcx->skip_recv_out = 0;
     mcx->euid = geteuid();
     mcx->egid = getegid();
 
@@ -185,6 +184,7 @@ static void mavis_drop_in(mavis_ctx *mcx)
     Xfree(&mcx->hashdir);
     Xfree(&mcx->hashfile);
     Xfree(&mcx->hashfile_tmp);
+    Xfree(&mcx->hit_serial);
 }
 
 static void get_hash(mavis_ctx *mcx, av_ctx *ac, char *buf)
@@ -261,6 +261,8 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     int fn;
 
     DebugIn(DEBUG_MAVIS);
+    // a hit that "script interim" kept away from mavis_recv_out() ends with the next request
+    Xfree(&mcx->hit_serial);
     if (!mcx->hashfile)
 	return MAVIS_DOWN;
     char *t = av_get(*ac, AV_A_TYPE);
@@ -294,7 +296,8 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	    av_set(*ac, keep[i], av_get(a, keep[i]));
 	av_free(a);
 	av_set(*ac, AV_A_RESULT, AV_V_RESULT_OK);
-	mcx->skip_recv_out = 1;
+	// the serial, not a flag: "skip" in "script interim" can keep the answer away from mavis_recv_out()
+	strset(&mcx->hit_serial, av_get(*ac, AV_A_SERIAL));
 	DebugOut(DEBUG_MAVIS);
 	return MAVIS_FINAL;
     }
@@ -306,8 +309,9 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 #define HAVE_mavis_recv_out
 static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 {
-    if (mcx->skip_recv_out) {
-	mcx->skip_recv_out = 0;
+    char *serial = av_get(*ac, AV_A_SERIAL);
+    if (mcx->hit_serial && serial && !strcmp(mcx->hit_serial, serial)) {
+	Xfree(&mcx->hit_serial);
 	return MAVIS_DOWN;
     }
 

@@ -1580,6 +1580,51 @@ class TacinfoCacheMustChange(DaemonTestCase):
         self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
 
 
+class TacinfoCacheInterimSkip(DaemonTestCase):
+    """tacinfo_cache writes the next answer after a cache hit that "script interim" skipped.
+
+    A cache hit set a module flag that only mavis_recv_out() cleared. With
+    "skip" in "script interim" the hit did not reach mavis_recv_out(), so
+    the module did not write the next answer of the backend.
+    """
+
+    CONFIG = None
+
+    def test_answer_after_a_skipped_cache_hit_is_kept(self):
+        cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, cache)
+        d = self.start_daemon('''
+	mavis module = tacinfo_cache {
+		directory = "%s"
+		script interim { if ($$TACTYPE == INFO) skip }
+	}
+''' % cache + Stub.module(childs=(1, 1)) + BACKEND + SHELL_BY_GROUP)
+        stub = Stub(d)
+        for group, level in (("staff", "1"), ("admins", "15")):
+            stub.set(users={"alice": {"password": "pw", "member": [group]}})
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+            with d.connect() as c:
+                r = c.author("alice", ["service=shell", "cmd="])
+            self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=" + level]), group)
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "AUTH"])
+
+
+SHELL_BY_GROUP = """
+	group staff { }
+	group admins { }
+	profile shell1 {
+		script { if (service == shell) { set priv-lvl = 1 permit } }
+	}
+	profile shell15 {
+		script { if (service == shell) { set priv-lvl = 15 permit } }
+	}
+	ruleset {
+		rule { script { if (member == admins) { profile = shell15 permit } if (member == staff) { profile = shell1 permit } } }
+	}
+"""
+
+
 class SessionUserAttributes(DaemonTestCase):
     """The attributes (av_ctx) of the MAVIS answers that a session-specific user keeps."""
 
