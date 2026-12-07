@@ -74,6 +74,28 @@ static int mavis_lists_malformed(tac_session *session, av_ctx *avc)
     return -1;
 }
 
+// the next login of the user asks the backend; the session keeps the user whose profile it can still use
+static void mavis_uncache_user(tac_session *session)
+{
+    tac_user user = {.name = session->username };
+    for (tac_realm * r = session->ctx->realm; r; r = r->parent) {
+	rb_node_t *rbn = r->usertable ? RB_search(r->usertable, &user) : NULL;
+	tac_user *u = rbn ? RB_payload(rbn, tac_user *) : NULL;
+	if (!u || !u->dynamic)
+	    continue;
+	// lookup_user() takes a MAVIS user from the session realm only
+	if (r == session->ctx->realm && !session->user_is_session_specific) {
+	    RB_delete_but_keep_data(r->usertable, rbn);
+	    // in no user table now: the release at the session end frees it
+	    u->dropped = 1;
+	    session->user = u;
+	    hold_session_user(session);
+	    session->user_is_session_specific = 1;
+	} else
+	    u->dynamic = 1;
+    }
+}
+
 static void mavis_switch(tac_session *session, av_ctx *avc, int result)
 {
     if (!session->user_is_session_specific)
@@ -110,6 +132,11 @@ static void mavis_switch(tac_session *session, av_ctx *avc, int result)
 	report(session, LOG_INFO_MAVIS, ~0, "auth_mavis: giving up (%s)", session->username.txt);
 	io_sched_pop(session->ctx->io, session);
 	session->mavis_pending = 0;
+	// the backend can have changed the password, but did not confirm the change
+	if (!strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_CHPW)) {
+	    mavis_uncache_user(session);
+	    session->mavisauth_res = S_deny;
+	}
 	av_free(avc);
 	session->mavis_data->mavisfn(session);
 	break;
@@ -124,8 +151,9 @@ static void mavis_switch(tac_session *session, av_ctx *avc, int result)
     }
 }
 
-static void mavis_callback(tac_session *session)
+static void mavis_callback(void *ctx)
 {
+    tac_session *session = ctx;
     av_ctx *avc = NULL;
     int rc = mavis_recv(session->mavis_data->mcx, &avc, session);
     mavis_switch(session, avc, rc);

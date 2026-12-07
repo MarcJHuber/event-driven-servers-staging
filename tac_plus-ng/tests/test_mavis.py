@@ -1448,6 +1448,145 @@ class SessionUserAttributes(DaemonTestCase):
         self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "CHAP"])
 
 
+class TimedOutPasswordChange(DaemonTestCase):
+    """A password change without an answer expires the cached password of the user.
+
+    The backend can do the change and the answer can get lost. The cached
+    hash of the old password then logged in until the cache period ended.
+    """
+
+    CONFIG = None
+
+    def remote_peer(self, state):
+        """A "remote" MAVIS peer that does each password change and does not answer it."""
+        import socket
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(0.1)
+        stop = threading.Event()
+        requests = []
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    data, addr = sock.recvfrom(65536)
+                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                    continue
+                av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
+                request = av[b"49"].decode()
+                requests.append(request)
+                password, new_password = av.pop(b"8", None), av.pop(b"50", None)
+                if request == "CHPW":
+                    if password == state["password"]:
+                        state["password"] = new_password
+                    continue
+                av[b"6"] = b"ACK" if password == state["password"] else b"NAK"
+                av.update(state.get("auth_reply", {}))
+                sock.sendto(b"".join(b"%s %s\n" % item for item in av.items()), addr)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(sock.close)
+        self.addCleanup(thread.join)
+        self.addCleanup(stop.set)
+        return """
+	mavis module = remote {
+		server { address = 127.0.0.1 port = %d }
+		timeout = 1
+		tries = 1
+	}
+""" % sock.getsockname()[1], requests
+
+    def test_timed_out_password_change_expires_the_cached_password(self):
+        state = {"password": b"old"}
+        module, requests = self.remote_peer(state)
+        template = config.BASE.replace("mavis cache timeout = 0", "mavis cache timeout = 60")
+        self.assertNotEqual(template, config.BASE)
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon(module + backend + PERMIT, template=template)
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        self.assertEqual(requests, ["AUTH"], "the password is not cached")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["old", "new", "new"]).status_name, "FAIL")
+        self.assertEqual(state["password"], b"new")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "old").status_name, "FAIL", "the cached old password logs in")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "new").status_name, "PASS")
+        self.assertEqual(requests, ["AUTH", "CHPW", "AUTH", "AUTH"])
+
+    def test_timed_out_mandatory_password_change_with_an_inline_profile(self):
+        """The session keeps the uncached user: the profile of the user is still in use after the timeout."""
+        state = {"password": b"old", "auth_reply": {b"53": b"1", b"48": b"{ profile { script { permit } } }"}}
+        module, requests = self.remote_peer(state)
+        template = config.BASE.replace("mavis cache timeout = 0", "mavis cache timeout = 60")
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon(module + backend + PERMIT, template=template)
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "old", data=["new", "new"]).status_name, "FAIL")
+        state.pop("auth_reply")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "new").status_name, "PASS")
+        self.assertEqual(requests, ["AUTH", "CHPW", "AUTH"])
+
+    def test_timed_out_change_to_the_cached_password_fails(self):
+        """The new password is the cached one: without the answer of the backend the change is not confirmed."""
+        state = {"password": b"old"}
+        module, requests = self.remote_peer(state)
+        template = config.BASE.replace("mavis cache timeout = 0", "mavis cache timeout = 60")
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon(module + backend + PERMIT, template=template)
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["old", "old", "old"]).status_name, "FAIL")
+        self.assertEqual(requests, ["AUTH", "CHPW"])
+
+    def test_timeout_for_an_alias_expires_the_parent_cache(self):
+        """In realm dev, alice is an alias of a static user; the change for alice can change the user alice of the parent."""
+        state = {"password": b"old"}
+        module, requests = self.remote_peer(state)
+        template = config.BASE.replace("mavis cache timeout = 0", "mavis cache timeout = 60")
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon(module + backend + PERMIT + """
+	realm dev {
+		user bob {
+			alias = alice
+			password login = mavis
+		}
+	}
+""", template=template, listen={"dev": "realm = dev"})
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["old", "new", "new"]).status_name, "FAIL")
+        self.assertEqual(state["password"], b"new")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "old").status_name, "FAIL", "the cached old password logs in")
+        self.assertEqual(requests, ["AUTH", "CHPW", "AUTH"])
+
+    def test_timeout_in_a_child_realm_takes_the_user_out_of_the_parent_cache_too(self):
+        """Realm dev and its parent both cached the old password; after the timeout dev asks the backend."""
+        state = {"password": b"old"}
+        module, requests = self.remote_peer(state)
+        template = config.BASE.replace("mavis cache timeout = 0", "mavis cache timeout = 60")
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon(module + backend + PERMIT + "\trealm dev { }\n", template=template, listen={"dev": "realm = dev"})
+        for listener in ("dev", None, "dev", None):
+            with d.connect(listener=listener) as c:
+                self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        self.assertEqual(requests, ["AUTH", "AUTH"], "dev and its parent do not cache their own logins")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["old", "new", "new"]).status_name, "FAIL")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "old").status_name, "FAIL", "the old password of the parent cache logs in")
+        self.assertEqual(requests, ["AUTH", "AUTH", "CHPW", "AUTH"])
+
+
 # a backend with a challenge for the users whose name starts with otpuser; argv[1] is the directory of mavis.py
 CHALRESP_BACKEND = """
 import sys
