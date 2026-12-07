@@ -638,6 +638,7 @@ class AdPeer:
     While down is set, the peer closes each new connection at once. The user search finds alice only with a
     sAMAccountName filter; the bind takes the passwords readerpw and alicepw. The peer refuses StartTLS;
     offer: the root DSE lists StartTLS. ops lists the tag of each request.
+    filters: the filter (BER) of each search.
     """
 
     CAPABILITIES = ber(0x30, ber(0x04, b"supportedCapabilities"), ber(0x31, ber(0x04, b"1.2.840.113556.1.4.800")))
@@ -651,6 +652,7 @@ class AdPeer:
         self.down = True
         self.offer = offer
         self.ops = []
+        self.filters = []
         threading.Thread(target=self.accept, daemon=True).start()
 
     def accept(self):
@@ -693,6 +695,7 @@ class AdPeer:
                     code = b"\0" if fields[2] in (b"readerpw", b"alicepw") else b"\x31"
                     conn.sendall(ber(0x30, msgid, ber(0x61, ber(0x0A, code), ber(0x04), ber(0x04))))
                 elif tag == 0x63:  # search: base, scope, deref, size, time, types only, filter, attributes
+                    self.filters.append(fields[6])
                     attributes, rest = [], fields[7]
                     while rest and ber_split(rest):
                         _, attribute, rest = ber_split(rest)
@@ -3078,6 +3081,175 @@ class LdapPython(LdapTests, DaemonTestCase):
                 _, d = self.start(ldif=ldif + sam, access=access)
                 self.assert_answer(d, user, fallback=True)
                 self.assertIn("continuation reference", self.stderr(log, "continuation reference"))
+
+    GIDS_LOG = 'log gids { destination = "$tmp/gids.log" authentication format = "$${user} gids=$${gids}" }\n'
+
+    def test_posix_member_uid_without_gid_number(self):
+        """nora has no gidNumber, but she is in memberUid of ops and people."""
+        # the second group has the name people only as its second cn
+        ldif = person("nora") + "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\n{more}"
+                                        f"gidNumber: {gid}\nmemberUid: nora\n"
+                                        for name, more, gid in (("ops", "", 1010), ("nora2", "cn: people\n", 1011)))
+        _, d = self.start(ldif=ldif, settings=self.GIDS_LOG + "authentication log = gids\n")
+        with d.connect() as c:
+            r = c.ascii_login("nora", "norapw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
+        self.assertRegex(d.wait_log("gids", "nora gids="), r"nora gids=(1010,1011|1011,1010)\n")
+
+    def test_posix_member_uid_of_the_entry(self):
+        """The user logs in as KAI, the entry has the uid kai: memberUid (caseExactIA5Match) holds kai."""
+        ldif = person("kai", "objectClass: posixAccount\nuidNumber: 2003\ngidNumber: 1012\nhomeDirectory: /home/kai\n")
+        ldif += "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\ngidNumber: {gid}\n"
+                        "memberUid: kai\n" for name, gid in (("ops", 1013), ("people", 1014)))
+        for env in ({}, {"LDAP_TACMEMBER": "uid"}):
+            with self.subTest(env=env):
+                _, d = self.start(ldif=ldif, settings=self.GIDS_LOG + "authentication log = gids\n", **env)
+                with d.connect() as c:
+                    r = c.ascii_login("KAI", "kaipw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
+                # the primary gid first
+                self.assertRegex(d.wait_log("gids", "KAI gids="), r"KAI gids=1012,(1013,1014|1014,1013)\n")
+
+    def test_posix_member_uid_of_the_login_only(self):
+        """eve has the uid values eve and admin: only the uid of the login counts, so no group of admin."""
+        ldif = person("eve", "uid: admin\n") + "".join(
+            f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\ngidNumber: {gid}\nmemberUid: {uid}\n"
+            for name, gid, uid in (("ops", 1021, "eve"), ("people", 1022, "eve"), ("admins", 1023, "admin")))
+        _, d = self.start(ldif=ldif, settings=self.GIDS_LOG + "authentication log = gids\n")
+        with d.connect() as c:
+            r = c.ascii_login("eve", "evepw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
+        self.assertRegex(d.wait_log("gids", "eve gids="), r"eve gids=(1021,1022|1022,1021)\n")
+        # a login through the other uid value of the entry: that value, not the uid of the RDN
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("admin", "evepw").status_name, "PASS")
+        self.assertIn("admin gids=1023\n", d.wait_log("gids", "admin gids="))
+
+    def start_by_cn(self, ldif):
+        """slapd with ldif and the daemon, LDAP_FILTER by cn and the gids log; returns (daemon, stderr log, slapd)."""
+        slapd = self.slapd(ldif)
+        log = self.capture_stderr("by-cn")
+        env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"}
+        module = self.module(slapd.url, setenv(env)).replace("(uid={})", "(cn={})")
+        return self.start_daemon(self.GIDS_LOG + "authentication log = gids\n"
+                                 + POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1)), log, slapd
+
+    def assert_gids(self, d, user, gids):
+        """The login of user (password <user>pw) passes with gids."""
+        offset = d.log_size("gids")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login(user, user + "pw").status_name, "PASS")
+        self.assertIn(f"{user} gids={gids}\n", d.wait_log("gids", f"{user} gids=", offset=offset))
+
+    def test_posix_member_uid_of_a_login_by_cn(self):
+        """LDAP_FILTER finds the user by cn. zedx has the uid values zed1 and zed2 and the RDN cn=zedx: no memberUid
+        group (none of the uid values is the login). amy has the RDN cn=amy+uid=A\\+B: the group of a+b only. quinn has
+        no uid: no memberUid group, also if a group has memberUid quinn (the uid of another entry). pat has the only
+        uid p123, which is not the login and not in the RDN: no memberUid group (an ACL could hide the real uid)."""
+        ldif = (f"\ndn: cn=zedx,ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: zedx\nsn: zedx\nuid: zed1\nuid: zed2\n"
+                "userPassword: zedxpw\n"
+                f"\ndn: cn=amy+uid=A\\+B,ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: amy\nsn: amy\nuid: a+b\n"
+                "uid: amy2\nuserPassword: amypw\n"
+                f"\ndn: cn=quinn,ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: quinn\nsn: quinn\n"
+                "userPassword: quinnpw\n"
+                f"\ndn: cn=pat,ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: pat\nsn: pat\nuid: p123\n"
+                "userPassword: patpw\n")
+        ldif += "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\ngidNumber: {gid}\n"
+                        f"memberUid: {uid}\n"
+                        for name, gid, uid in (("g1", 1041, "zed1"), ("g2", 1042, "zed2"), ("g3", 1043, "a+b"),
+                                               ("g4", 1044, "amy2"), ("g5", 1045, "quinn"), ("g6", 1046, "p123")))
+        d, log, _ = self.start_by_cn(ldif)
+        for user, gids in (("zedx", ""), ("amy", "1043"), ("quinn", ""), ("pat", "")):
+            self.assert_gids(d, user, gids)
+        stderr = self.stderr(log, "user pat: ")
+        for user in ("zedx", "pat"):
+            self.assertIn(f"user {user}: no uid value of the entry is the login or the uid of the RDN: no memberUid "
+                          "search\n", stderr)
+        self.assertNotIn("user quinn: ", stderr)
+
+    def test_posix_member_uid_of_an_rdn_with_a_hash(self):
+        """hana (found by cn) has the RDN uid=h#1: the uid of the RDN, also with "#" (no escape in RFC 4514)."""
+        ldif = (f"\ndn: uid=h#1,ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: hana\nsn: hana\nuid: h#1\n"
+                "userPassword: hanapw\n"
+                f"\ndn: cn=hgrp,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: hgrp\ngidNumber: 1048\nmemberUid: h#1\n")
+        d, _, _ = self.start_by_cn(ldif)
+        self.assert_gids(d, "hana", "1048")
+
+    def test_posix_member_uid_case_of_the_login(self):
+        """Upper and lower case of ASCII only, as the other back-ends: the login STRASSE is not the uid straße, the
+        login KELV is not the uid U+212A + "elv" (Kelvin sign). Both get the group of the uid of the RDN."""
+        ldif = ""
+        for login, rdn, other, gid in (("STRASSE", "prim", "straße", 1050), ("KELV", "kprim", "\u212aelv", 1051)):
+            uid = base64.b64encode(other.encode()).decode()
+            ldif += (f"\ndn: uid={rdn},ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: {login}\nsn: s\nuid: {rdn}\n"
+                     f"uid:: {uid}\nuserPassword: {login}pw\n"
+                     f"\ndn: cn=g{rdn},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: g{rdn}\ngidNumber: {gid}\n"
+                     f"memberUid: {rdn}\n")
+        d, _, _ = self.start_by_cn(ldif)
+        self.assert_gids(d, "STRASSE", "1050")
+        self.assert_gids(d, "KELV", "1051")
+
+    def test_posix_member_uid_with_a_unicode_space(self):
+        """The uid of the RDN of nbx ends with U+00A0: the memberUid filter keeps it, so no group of the uid nb."""
+        dn = base64.b64encode(f"uid=nb\u00a0,ou=people,{BASE}".encode()).decode()
+        uid = base64.b64encode("nb\u00a0".encode()).decode()
+        ldif = (f"\ndn:: {dn}\nobjectClass: inetOrgPerson\ncn: nbx\nsn: nbx\nuid:: {uid}\nuserPassword: nbxpw\n"
+                f"\ndn: cn=nbgrp,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: nbgrp\ngidNumber: 1049\nmemberUid: nb\n")
+        d, _, slapd = self.start_by_cn(ldif)
+        self.assert_gids(d, "nbx", "")
+        # the search was done, with the U+00A0 (UTF-8 C2 A0)
+        with open(slapd.log, errors="replace") as f:
+            self.assertRegex(f.read(), r"(?i)memberUid=nb\\c2\\a0\)")
+
+    def test_posix_member_uid_not_utf8(self):
+        """alice has a uid value that is not UTF-8 (slapd refuses it, so a peer gives it): no memberUid search, and
+        the back-end continues. Also with the RDN uid=\\FF and the uid value U+FFFD (not the same value)."""
+        for case, dn, uids in (("uid", b"cn=alice", (b"\xff",)),
+                               ("RDN", b"uid=\\FF", (b"\xff", "\ufffd".encode()))):
+            with self.subTest(case=case):
+                peer = AdPeer()
+                self.addCleanup(peer.stop)
+                peer.down = False
+                peer.ALICE = ber(0x64, ber(0x04, dn + b",cn=users," + BASE.encode()),
+                                 ber(0x30, ber(0x30, ber(0x04, b"sAMAccountName"), ber(0x31, ber(0x04, b"alice"))),
+                                     ber(0x30, ber(0x04, b"uid"), ber(0x31, *(ber(0x04, u) for u in uids)))))
+                log = self.capture_stderr("not-utf8-" + case)
+                env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1",
+                       "LDAP_SKIP_POSIXGROUP": "0"}
+                module = self.module(peer.url, setenv(env)).replace("(uid={})", "(sAMAccountName={})")
+                d = self.start_daemon(self.GIDS_LOG + "authentication log = gids\n"
+                                      + POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+                for _ in range(2):
+                    self.assert_gids(d, "alice", "")
+                self.assertIn("user alice: no uid value of the entry", self.stderr(log, "user alice: "))
+                self.assertTrue(peer.filters)
+                self.assertEqual([f for f in peer.filters if b"memberUid" in f], [])
+
+    def test_posix_primary_gid_of_two_groups(self):
+        """Two posixGroups have the primary gid of rex: both count with each name, as the system gives the gid all."""
+        ldif = person("rex", "objectClass: posixAccount\nuidNumber: 2004\ngidNumber: 1015\nhomeDirectory: /home/rex\n")
+        ldif += f"\ndn: cn=ops,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: ops\ngidNumber: 1015\n"
+        ldif += f"\ndn: cn=staff2,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: staff2\ncn: people\ngidNumber: 1015\n"
+        for env in ({}, {"LDAP_TACMEMBER": "gidNumber"}):
+            with self.subTest(env=env):
+                _, d = self.start(ldif=ldif, **env)
+                with d.connect() as c:
+                    r = c.ascii_login("rex", "rexpw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
+
+    def test_posix_member_uid_search_errors(self):
+        """nora has no gidNumber and is in memberUid of two groups: a size limit of 1 gives FAIL; a continuation
+        reference (a referral object) gives a backend error."""
+        ldif = person("nora") + "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\n"
+                                        f"gidNumber: {gid}\nmemberUid: nora\n" for name, gid in (("ops", 1010), ("people", 1011)))
+        referral = (f"\ndn: ou=remote,ou=groups,{BASE}\nobjectClass: referral\nobjectClass: extensibleObject\nou: remote\n"
+                    f"ref: ldap://127.0.0.1:9/ou=remote,ou=groups,{BASE}\n")
+        # LDAP_BASE_GROUP: the groupOfNames walk does not see the referral
+        for case, args, fallback in (("size limit", {"access": ACCESS + "\nsizelimit 1"}, False),
+                                     ("reference", {"ldif": ldif + referral}, True)):
+            with self.subTest(case=case):
+                _, d = self.start(**{"ldif": ldif, **args}, LDAP_BASE_GROUP=f"ou=people,{BASE}")
+                self.assert_answer(d, "nora", fallback)
 
     def test_posix_gid_number_filter_characters(self):
         """The gidNumber of gil is "*" or "1016 " (slapadd does not check the INTEGER syntax): the filter keeps the

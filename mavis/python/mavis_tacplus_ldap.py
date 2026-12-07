@@ -360,6 +360,32 @@ def expand_memberof(g):
 	return H.keys()
 
 
+# An RFC 4514 attribute value without its escapes; a hex pair is one byte of UTF-8. None: not UTF-8
+def dn_unescape(value):
+	try:
+		return re.sub(rb'\\([0-9A-Fa-f]{2}|.)', lambda m: bytes.fromhex(m.group(1).decode()) if len(m.group(1)) == 2
+			else m.group(1), value.encode(), flags=re.S).decode()
+	except UnicodeDecodeError:
+		return None
+
+# The memberUid value of the login: the uid value equal to the user name, else the uid value of the RDN (ignoring case)
+def login_uid(uids, user, dn):
+	# ldap3 gives a value that is not UTF-8 as bytes: it is not a login
+	uids = [u for u in uids if isinstance(u, str)]
+	# ASCII case only (bytes.lower()), as the other back-ends: "ß" is not "ss", U+212A is not "k"
+	for u in uids:
+		if u.encode().lower() == user.encode().lower():
+			return u
+	# the uid of the first RDN, also of a multi-valued one; not ldap3 parse_dn(), which refuses "#" in a value
+	rdn = re.match(r'(?:\\.|[^\\,])*', dn, re.S).group()
+	for ava in re.findall(r'(?:\\.|[^\\+])+', rdn, re.S):
+		m = re.match(r'(?i)uid=(.*)', ava, re.S)
+		if m:
+			value = dn_unescape(m.group(1))
+			return None if value is None else next((u for u in uids if u.encode().lower() == value.encode().lower()), None)
+	return None
+
+
 # A helper function to improve human readability of LDAP responses: ##########
 data_regex = re.compile(r',\s+data\s+([^,]+),')
 
@@ -510,7 +536,7 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 			search_filter=LDAP_FILTER.format(escape_filter_chars(D.user)),
 			attributes=["memberOf", "shadowExpire", "uidNumber", "gidNumber",
 				"loginShell", "homeDirectory", "sshPublicKey", "krbPasswordExpiration",
-				LDAP_TACMEMBER])
+				"uid", LDAP_TACMEMBER])
 		if len(conn.entries) == 0:
 			D.write(MAVIS_DOWN, AV_V_RESULT_NOTFOUND, None)
 			continue
@@ -595,19 +621,30 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 
 		if len(entry.gidNumber) > 0:
 			D.set_gid(entry.gidNumber[0])
-		if len(entry.gidNumber) > 0 and (LDAP_SKIP_POSIXGROUP is None or LDAP_SKIP_POSIXGROUP == "0"):
-			group_search(search_base=LDAP_BASE_POSIXGROUP, search_scope=LDAP_SCOPE_POSIXGROUP,
-				search_filter='(&(objectclass=posixGroup)(gidNumber={}))'.format(escape_bytes(entry.gidNumber[0])),
-				attributes=["cn"])
-			if len(conn.entries) == 1:
-				TACMEMBER.extend(conn.entries[0].cn)
-			group_search(search_base=LDAP_BASE_POSIXGROUP, search_scope=LDAP_SCOPE_POSIXGROUP,
-				search_filter='(&(objectclass=posixGroup)(memberUid={}))'.format(escape_filter_chars(D.user)),
-				attributes=["cn", "gidNumber"])
-			GIDS = [entry.gidNumber[0]]
-			for e in conn.entries:
-				TACMEMBER.extend(e.cn)
-				GIDS.extend(e.gidNumber)
+		# also without a gidNumber: memberUid makes a user a member of a posixGroup
+		if LDAP_SKIP_POSIXGROUP is None or LDAP_SKIP_POSIXGROUP == "0":
+			GIDS = []
+			if len(entry.gidNumber) > 0:
+				GIDS.append(entry.gidNumber[0])
+				group_search(search_base=LDAP_BASE_POSIXGROUP, search_scope=LDAP_SCOPE_POSIXGROUP,
+					search_filter='(&(objectclass=posixGroup)(gidNumber={}))'.format(escape_bytes(entry.gidNumber[0])),
+					attributes=["cn"])
+				# each posixGroup with the primary gid, with each name
+				for e in conn.entries:
+					TACMEMBER.extend(e.cn)
+			# memberUid holds the uid of the login (caseExactIA5Match): not the user name, not another uid value
+			uid = login_uid(entry.uid, D.user, entry.entry_dn)
+			if uid is not None:
+				group_search(search_base=LDAP_BASE_POSIXGROUP, search_scope=LDAP_SCOPE_POSIXGROUP,
+					search_filter='(&(objectclass=posixGroup)(memberUid={}))'.format(escape_bytes(uid)),
+					attributes=["cn", "gidNumber"])
+				for e in conn.entries:
+					TACMEMBER.extend(e.cn)
+					GIDS.extend(e.gidNumber)
+			elif len(entry.uid) > 0:
+				print("user {}: no uid value of the entry is the login or the uid of the RDN: no memberUid search"
+					.format(D.user), file=sys.stderr)
+			# GIDS comes from this lookup only; Mavis.write() does not send an empty value
 			D.set_gids(",".join(GIDS))
 
 		if len(TACMEMBER) > 0:
