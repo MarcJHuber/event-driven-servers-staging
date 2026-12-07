@@ -2069,6 +2069,39 @@ class MavisAnswerFreed(DaemonTestCase):
         self.assertEqual([e["type"] for e in stub.requests(user="bob")][:2], ["INFO", "AUTH"])
         self.assertEqual(self.leaked_answers(d, worker, "new_user"), [])
 
+    def test_refused_fallback_only_user_is_freed(self):
+        """A session-specific user with "fallback-only" outside the fallback period; the login drops it."""
+        d = self.start("")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "profile": "{ fallback-only }"}})
+        worker = self.worker(d)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+        self.assertEqual([e["result"] for e in stub.requests()], ["ACK"])
+        self.assertEqual(self.leaked_answers(d, worker, "mavis_lookup_final"), [])
+
+    def test_fallback_only_user_after_the_end_of_the_fallback_period(self):
+        """The fallback period ends in the password change dialog; the denial report reads the inline profile of the user."""
+        d = self.start('\tauthentication fallback = permit\n\tauthentication fallback file = "$tmp/backend-failure"\n')
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "mustchange": True,
+                                  "profile": "{ fallback-only profile { script { permit } } }"}},
+                 result={"bob:AUTH": "ERROR"})
+        worker = self.worker(d)
+        with d.connect() as c:
+            c.pap("bob", "pw")
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+            self.assertEqual(s.cont("pw").status_name, "GETDATA", "no password change dialog")
+            self.assertEqual(s.cont("new").status_name, "GETDATA")
+            # the fallback period (60 s) ends: the daemon reads the time of the last backend error from the file
+            past = time.time() - 120
+            os.utime(os.path.join(d.tmp, "backend-failure"), (past, past))
+            self.assertEqual(s.cont("new").status_name, "FAIL")
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("bob", "ERROR"), ("alice", "ACK")])
+        self.assertEqual(self.leaked_answers(d, worker, "new_user"), [])
+
     @needs_loopback_net
     def test_host_lookups_free_the_answer(self):
         d = self.start("""
