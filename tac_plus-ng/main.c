@@ -80,6 +80,7 @@ static void die(int signum)
 
 int die_when_idle = 0;
 static struct context *ctx_spawnd = NULL;
+static void end_plain_udp_contexts(void);
 
 static void cleanup_spawnd(struct context *ctx __attribute__((unused)), int cur __attribute__((unused)))
 {
@@ -88,6 +89,7 @@ static void cleanup_spawnd(struct context *ctx __attribute__((unused)), int cur 
 	io_close(ctx->io, ctx_spawnd->sock);
 	ctx_spawnd = NULL;
     }
+    end_plain_udp_contexts();
 
     if (common_data.users_cur == 0 /*&& logs_flushed(config.default_realm) FIXME */ ) {
 	drop_mcx(config.default_realm);
@@ -139,6 +141,19 @@ void context_lru_append(struct context *ctx)
 	ctx_lru_first = ctx;
     ctx_lru_last = ctx;
     ctx->lru_next = NULL;
+}
+
+// The kernel gives the connected socket of a UDP client its datagrams while the context lives: end it, so the next one goes to spawnd.
+static void end_plain_udp_contexts(void)
+{
+    for (struct context * ctx = ctx_lru_first; ctx; ctx = ctx->lru_next) {
+#ifdef WITH_SSL
+	if (ctx->tls || ctx->use_dtls)	// a session, as TCP
+	    continue;
+#endif
+	if (ctx->udp == BISTATE_YES && !ctx->dying)
+	    cleanup_later(ctx);
+    }
 }
 
 struct scm_data_accept_ext {

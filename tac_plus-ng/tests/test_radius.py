@@ -40,7 +40,7 @@ import unittest
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, config, features, ipv6_available, local_address,
                      needs_loopback_net, needs_udp_diag, radius, tacacs, udp_diag_missing)
 from tactest.crypto import challenge_response, mschapv2_challenge_hash, nt_hash
-from tactest.daemon import bind_shared, binary, parse_only, sanitizer_env, udp_sockets
+from tactest.daemon import alive, bind_shared, binary, parse_only, sanitizer_env, udp_sockets
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 SECRET = "radsecret"
@@ -150,6 +150,49 @@ class TakenUdpPort(DaemonTestCase):
         other.close()
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.bind(("127.0.0.1", port))
+
+
+@needs_loopback_net
+class UdpClientOfAnOldWorker(DaemonTestCase):
+    """A RADIUS/UDP client of a worker that gets no new clients from spawnd goes on with a new worker.
+
+    spawnd gives the first datagram of a client to a worker, with a socket that is connected to the
+    client. The kernel gives the later datagrams of the client to that socket. After SIGHUP, or at
+    the "retire timeout", the old worker kept a client that sent again within "udp timeout", with the
+    policy before the reload, and did not exit.
+    """
+
+    CONFIG = None
+
+    def welcome(self, c):
+        r = c.access_request("alice", "alicepw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        return r.get(radius.REPLY_MESSAGE)
+
+    def test_client_gets_the_new_policy_after_sighup(self):
+        """The reload changes the reply message and removes bob."""
+        bob = "\tuser bob {\n\t\tpassword login = clear bobpw\n\t\tpassword pap = login\n\t}\n"
+        policy = POLICY.replace("\tuser alice {", bob + "\tuser alice {")
+        d = self.start_daemon(policy, udp=True)
+        c = self.radius(SECRET, daemon=d, source=NAS)
+        self.assertEqual(self.welcome(c), [b"welcome"])
+        self.assertEqual(c.access_request("bob", "bobpw", message_authenticator=True).code_name, "Access-Accept")
+        d.reload(POLICY.replace('"welcome"', '"welcome back"'))
+        self.assertEqual(self.welcome(c), [b"welcome back"], "the client stayed with the old worker")
+        self.assertEqual(c.access_request("bob", "bobpw", message_authenticator=True).code_name, "Access-Reject")
+
+    @unittest.skipUnless(LINUX, "workers through /proc")
+    def test_worker_exits_at_the_retire_timeout(self):
+        d = self.start_daemon("\tretire timeout = 2\n" + POLICY, udp=True)
+        (old,) = d.workers()
+        d.baseline.forget(old)
+        c = self.radius(SECRET, daemon=d, source=NAS)
+        deadline = time.monotonic() + 10.0
+        while alive(old) and time.monotonic() < deadline:
+            self.assertEqual(self.welcome(c), [b"welcome"])
+            select.select([], [], [], 0.2)
+        self.assertFalse(alive(old), "the retired worker still serves the client")
+        self.assertEqual(self.welcome(c), [b"welcome"])
 
 
 @needs_loopback_net

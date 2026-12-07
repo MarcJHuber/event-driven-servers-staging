@@ -193,6 +193,7 @@
           idle.</para>
         </listitem>
       </itemizedlist>
+      <para>A RADIUS/UDP client without DTLS has no connection. A child process that gets no new connections from the master (after a <literal>SIGHUP</literal>, or at the <literal>retire timeout</literal>) stops serving these clients at once. The next request of such a client goes to a new child process, with the current configuration. A request that the old child process did not answer gets no reply, and the client sends it again.</para>
       <para>Sending <literal>SIGUSR1</literal> to the master process will
       cause it to abandon existing child processes (these will continue to
       serve the existing connections only) and start new child
