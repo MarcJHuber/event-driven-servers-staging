@@ -181,6 +181,7 @@ static int LDAP_eval_rootdse(LDAP *ldap, LDAPMessage *res)
 		    ldap_value_free_len(v);
 		}
 	    }
+	    ldap_memfree(attribute);
 	}
 	if (be)
 	    ber_free(be, 0);
@@ -957,6 +958,7 @@ static void *run_thread(void *arg)
 					}
 					if (v)
 					    ldap_value_free_len(v);
+					ldap_memfree(attribute);
 				    }
 				    if (ber)
 					ber_free(ber, 0);
@@ -986,6 +988,7 @@ static void *run_thread(void *arg)
 		}
 		ldap_value_free_len(v);
 	    }
+	    ldap_memfree(attribute);
 	}
 	if (be)
 	    ber_free(be, 0);

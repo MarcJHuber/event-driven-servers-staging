@@ -217,6 +217,27 @@ shadowExpire: 1
 """).substitute(base=BASE, reader=READER, staff=STAFF)
 
 
+# a posixAccount and its posixGroup, for the posixGroup lookup of ldapmavis-mt
+POSIX_LDIF = string.Template("""
+dn: uid=ivan,ou=people,$base
+objectClass: inetOrgPerson
+objectClass: posixAccount
+uid: ivan
+cn: Ivan
+sn: Ivan
+uidNumber: 1005
+gidNumber: 1005
+homeDirectory: /home/ivan
+userPassword: ivanpw
+
+dn: cn=ops,ou=groups,$base
+objectClass: posixGroup
+cn: ops
+gidNumber: 1005
+memberUid: ivan
+""").substitute(base=BASE)
+
+
 def match_error(name, dn):
     """The stderr line of ldapmavis-mt for a PCRE2_ERROR_MATCHLIMIT of the group regex name; MAVIS logs it."""
     return f'{name}: PCRE2 error -47 (match limit exceeded) for group "{dn}": group skipped\n'
@@ -1409,6 +1430,23 @@ echo $? >status.$$ && mv status.$$ exited.$$
         # the walk stops at the skipped group
         self.assertNotIn(STAFF, text)
         self.assertEqual([b for b in reports if "pcre2_match_data_create" in b and "dnhash_match" in b], [])
+
+    def test_attribute_names_freed(self):
+        """Each loop over the attributes of an entry frees the attribute names: root DSE, user, posixGroup.
+
+        ivan is a posixAccount in ou=people, and the posixGroup ops has the gidNumber of ivan and ivan as
+        memberUid. The banner shows that the posixGroup lookup found ops. The login must leave no leak.
+        """
+        _, leaks = self.leak_checked_backend()
+        # check=False: the worker retires on purpose
+        _, d = self.start(POSIX_LDIF, settings="retire limit = 1\n", check=False, LDAP_TACMEMBER_MAP_OU="1")
+        with d.connect() as c:
+            r = c.ascii_login("ivan", "ivanpw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
+        # function:line in ldapmavis-mt.c of each leak, else the whole report
+        found = [(m and ":".join(m.groups())) or b
+                 for b in leaks() for m in [re.search(r" in (\w+) .*ldapmavis-mt\.c:(\d+)", b)]]
+        self.assertEqual(found, [])
 
     def test_memberof_filter_match_error(self):
         """A PCRE2 error of LDAP_MEMBEROF_FILTER skips the group, and stderr names the group and the error."""
