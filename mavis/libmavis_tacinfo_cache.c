@@ -343,7 +343,8 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 
     if (av_get(*ac, AV_A_PASSWORD_MUSTCHANGE)) {
 	// the next INFO asks the backend
-	unlink(mcx->hashfile);
+	if (unlink(mcx->hashfile) && errno != ENOENT)
+	    logerr("module %s: can't remove %s", MAVIS_name, mcx->hashfile);
     } else {
 	mkdir(mcx->hashfile_tmp, 0700);
 	mcx->hashfile_tmp[mcx->hashfile_offset + 3] = '/';
