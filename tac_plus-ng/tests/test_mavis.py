@@ -575,6 +575,14 @@ class CachedPasswordChange(DaemonTestCase):
         self.assertEqual(self.login("old"), "FAIL")
         self.assertEqual(self.login("new"), "PASS")
 
+    def test_change_that_the_backend_does_not_know(self):
+        """A CHPW request without an answer of the backend (NOTFOUND) does not confirm a change to the cached password."""
+        self.stub.set(users={"alice": {"password": "old"}})
+        self.assertEqual(self.login("old"), "PASS")
+        self.stub.set(users={"alice": {"password": "old"}}, result={"CHPW": "NOTFOUND"})
+        self.assertEqual(self.change("old", "old")[0], "FAIL")
+        self.assertEqual(self.requests(), [("AUTH", "ACK"), ("CHPW", "NOTFOUND")])
+
     def test_second_change(self):
         self.stub.set(users={"alice": {"password": "old", "new_password": "new"}})
         self.assertEqual(self.change("old", "new"), ("PASS", "Password change succeeded."))
@@ -1482,6 +1490,8 @@ class TimedOutPasswordChange(DaemonTestCase):
                         state["password"] = new_password
                     continue
                 av[b"6"] = b"ACK" if password == state["password"] else b"NAK"
+                if av.get(b"4") in state.get("error_users", ()):
+                    av[b"6"] = b"ERR"
                 av.update(state.get("auth_reply", {}))
                 sock.sendto(b"".join(b"%s %s\n" % item for item in av.items()), addr)
 
@@ -1544,6 +1554,29 @@ class TimedOutPasswordChange(DaemonTestCase):
         with d.connect() as c:
             self.assertEqual(c.ascii_login("alice", "", data=["old", "old", "old"]).status_name, "FAIL")
         self.assertEqual(requests, ["AUTH", "CHPW"])
+
+    def test_timed_out_change_in_the_fallback_period_fails(self):
+        """In the authentication fallback period the fallback password is the cached one; the change still needs the backend."""
+        state = {"password": b"old", "error_users": (b"bob",), "auth_reply": {b"48": b"{ password login fallback = login }"}}
+        module, requests = self.remote_peer(state)
+        template = config.BASE.replace("mavis cache timeout = 0", "mavis cache timeout = 60")
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon(module + backend + PERMIT + """
+	authentication fallback = permit
+	user carol {
+		fallback-only
+		password login = clear cpw
+	}
+""", template=template)
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", "pw").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("carol", "cpw").status_name, "PASS", "no fallback period")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["old", "old", "old"]).status_name, "FAIL")
+        self.assertEqual(requests, ["AUTH", "AUTH", "CHPW"])
 
     def test_timeout_for_an_alias_expires_the_parent_cache(self):
         """In realm dev, alice is an alias of a static user; the change for alice can change the user alice of the parent."""
