@@ -1440,6 +1440,17 @@ member: cn=xylophone,ou=groups,$base
                 self.assertEqual((r.status_name, r.server_msg), ("FAIL", "Password has expired.\n"), r)
         self.assertNotIn(f"uid=gwen,ou=people,{BASE}", [dn for dn, _ in slapd.binds()])
 
+    def test_shadow_expire_as_tacmember(self):
+        """LDAP_TACMEMBER=shadowExpire: shadowExpire still comes before krbPasswordExpiration."""
+        ldif = "".join(person(uid, "objectClass: shadowAccount\nobjectClass: extensibleObject\n"
+                              f"shadowExpire: {days}\nkrbPasswordExpiration: 20000101000000+0100\n")
+                       for uid, days in (("sina", "-1"), ("gwen", "1")))
+        _, d = self.start(ldif=ldif, access=ACCESS + "\n" + krb_schema(), LDAP_TACMEMBER="shadowExpire")
+        for uid, result in (("sina", ("PASS", "")), ("gwen", ("FAIL", "Password has expired.\n"))):
+            with self.subTest(uid=uid), d.connect() as c:
+                r = c.pap(uid, uid + "pw")
+                self.assertEqual((r.status_name, r.server_msg), result, r)
+
     def test_tacmember_with_groups(self):
         """The LDAP_TACMEMBER values are groups of the user also if the user has other groups.
 
@@ -1662,10 +1673,6 @@ class LdapMt(LdapPosixTests, LdapTests, DaemonTestCase):
         return MODULE.substitute(module="external-mt", url=url, base=BASE, uid="%s", extra=extra,
                                  exec=f'{slapd_arg(self.exe)} "ldapmavis-mt"')
 
-    @unittest.skip("the back-end reads only the form YYYYMMDDHHMMSSZ of krbPasswordExpiration")
-    def test_krb_password_expiration_format(self):
-        pass
-
     def capture_stderr(self, name):
         """The next start() runs ldapmavis-mt through a script that writes its stderr to the file name.
 
@@ -1680,6 +1687,28 @@ class LdapMt(LdapPosixTests, LdapTests, DaemonTestCase):
         with open(log, errors="replace") as f:
             text = f.read()
         (self.assertIn if expected else self.assertNotIn)(CLEAR_TEXT_WARNING, text)
+
+    def test_krb_password_expiration_long_fraction(self):
+        """All digits of a fraction count: a login in the second of the expiry passes.
+
+        ldapmavis-mt does not tell the expiry, so only a login in that second shows the second.
+        """
+        first = int(time.time()) + 5
+        seconds = [t for t in range(first, first + 60) if t % 3600 % 9]
+        ldif = "".join(person(f"lf{i}", f"objectClass: extensibleObject\nkrbPasswordExpiration: {long_fraction(t)}\n")
+                       for i, t in enumerate(seconds))
+        _, d = self.start(ldif=ldif, access=ACCESS + "\n" + krb_schema())
+        results = []
+        for i, t in enumerate(seconds):
+            if time.time() >= t + 0.5 or "PASS" in results:
+                continue
+            # time(NULL) of glibc can lag some milliseconds behind time.time()
+            while time.time() < t + 0.05:
+                time.sleep(max(0.0, t + 0.05 - time.time()))
+            with d.connect() as c:
+                results.append(c.pap(f"lf{i}", f"lf{i}pw").status_name)
+        # one second early, the expiry fails each login from the start of its second; a slow login also fails
+        self.assertIn("PASS", results)
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_starttls_offered(self):
