@@ -69,11 +69,43 @@ class Configure(BuildTree):
 
 class Makefiles(BuildTree):
 
-    FILES = ("GNUmakefile", "spawnd/extra/etc_init.d_spawnd", "tac_plus-ng/extra/GNUmakefile")
+    FILES = ("GNUmakefile", "mavis/Makefile.obj", "spawnd/extra/etc_init.d_spawnd", "tac_plus-ng/extra/GNUmakefile")
 
     def make(self, top, *args, cwd=None, env=None):
         return subprocess.run([MAKE, "-r", "BASE=" + top, *args], cwd=cwd or top, capture_output=True, text=True,
                               timeout=300, env=env, check=False)
+
+    def test_failed_recipe_leaves_no_target(self):
+        """With a sed command that fails (the init script rule had one), the next make must not take the empty file."""
+        top = self.tree()
+        self.configure(top, "tac_plus-ng")
+        extra = os.path.join(top, "tac_plus-ng", "extra")
+        with open(os.path.join(extra, "GNUmakefile")) as f:
+            text = f.read()
+        with open(os.path.join(extra, "GNUmakefile"), "w") as f:
+            f.write(text.replace("s/spawnd/tac_plus-ng/g", "s/spawnd/tac_plus-ng/-ngg"))
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                p = self.make(top, cwd=extra)
+                self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertFalse(os.path.exists(os.path.join(extra, "etc_init.d_tac_plus-ng")))
+
+    def test_failed_link_update_keeps_the_library(self):
+        """make install_lib: a failed update of the libmavis links must not remove the library it installed."""
+        top = self.tree()
+        v = self.configure(top, "mavis")
+        (inc,) = (f for f in glob.glob(os.path.join(top, "build", "Makefile.inc.*")) if not f.endswith(".bak"))
+        od = os.path.join(top, "build", os.path.basename(inc).removeprefix("Makefile.inc."), "mavis")
+        os.makedirs(od)
+        with open(os.path.join(od, "libmavis.so"), "w") as f:
+            f.write("new\n")
+        lib = os.path.join(top, "root") + v["LIBARCHDIR_DEST"]
+        # "mv libmavis.so.new libmavis.so" fails: it cannot replace the directory libmavis.so/libmavis.so.new
+        os.makedirs(os.path.join(lib, "libmavis.so", "libmavis.so.new", "x"))
+        p = self.make(top, "-f", os.path.join(top, "mavis", "Makefile.obj"), "-C", od, "-o", "libmavis.so",
+                      "INSTALLROOT=" + os.path.join(top, "root"), "install_lib")
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(lib, "libmavis.so.0.1")), p.stdout + p.stderr)
 
     def test_documentation_is_installed_after_it_is_built(self):
         """make -j install_doc: the copy into INSTALLROOT waits for build_doc, which writes the files it copies."""
