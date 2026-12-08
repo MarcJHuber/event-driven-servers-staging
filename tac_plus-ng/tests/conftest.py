@@ -1,6 +1,31 @@
-"""Send the selected PAM and VRF cases to their namespace runners."""
+"""Send the selected PAM and VRF cases to their namespace runners, and give each xdist worker its port block."""
+
+import os
 
 import pytest
+
+_port_blocks = {}   # on the xdist controller: the port block of each live worker
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node):
+    """Give the worker a port block that no live worker has, for example the block of a crashed worker."""
+    free = set(range(node.workerinput["workercount"])) - set(_port_blocks.values())
+    _port_blocks[node] = min(free)
+    node.workerinput["tactest_port_block"] = _port_blocks[node]
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node):
+    _port_blocks.pop(node, None)    # xdist reports a worker that a keyboard interrupt stopped down twice
+
+
+def pytest_configure(config):
+    if hasattr(config, "workerinput"):
+        if "tactest_port_block" not in config.workerinput:
+            raise pytest.UsageError("the xdist controller did not load %s: run pytest in %s or name that directory"
+                                    % (__file__, os.path.dirname(__file__)))
+        os.environ["TACTEST_PORT_BLOCK"] = str(config.workerinput["tactest_port_block"])
 
 
 @pytest.hookimpl(hookwrapper=True)

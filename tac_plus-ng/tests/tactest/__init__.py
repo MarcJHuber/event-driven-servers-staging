@@ -42,8 +42,10 @@ Environment:
   TACTEST_DEBUG    debug mask, passed as "-d <mask> -D"
 """
 
+import functools
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -70,7 +72,8 @@ from .tacacs import Closed, Connection, Packet, ProtocolError
 __all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "SOURCE", "SUPPRESSIONS", "Closed", "Connection", "Daemon",
            "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "binary", "config", "cpu_seconds",
            "detect", "dns", "features", "ipv6_available", "local_address", "mavis_stub", "needs_loopback_net",
-           "prefix", "radius", "run_with_group_db", "sample", "sanitizers", "tacacs", "tls"]
+           "needs_udp_diag", "prefix", "radius", "run_with_group_db", "sample", "sanitizers", "tacacs", "tls",
+           "udp_diag_missing"]
 
 # top of the source tree: the samples, the RADIUS dictionary
 SOURCE = daemon.TOP
@@ -79,6 +82,39 @@ SOURCE = daemon.TOP
 needs_loopback_net = unittest.skipUnless(
     LOOPBACK_NET, "not all 127.0.0.0/8 addresses of the tests are local: on FreeBSD and OpenBSD,"
     " run tests/loopback-aliases as root")
+
+
+def udp_diag_missing():
+    """Why daemon.udp_sockets() gets no sockets here (CONFIG_INET_UDP_DIAG is optional on Linux), or None."""
+    if sys.platform.startswith("freebsd"):
+        return None
+    if not LINUX:
+        return "no way to list the UDP sockets of a port on %s" % sys.platform
+    missing = daemon.sock_diag_missing(socket.IPPROTO_UDP)
+    return missing and "%s: the kernel needs CONFIG_INET_UDP_DIAG" % missing
+
+
+def needs_udp_diag(test):
+    """Skip a test method or a test class where udp_diag_missing(); the probe runs when the test starts."""
+    def check(case):
+        missing = udp_diag_missing()
+        if missing:
+            case.skipTest(missing)
+    if isinstance(test, type):
+        set_up = test.setUp
+
+        def setUp(case):
+            check(case)
+            set_up(case)
+        test.setUp = setUp
+        return test
+
+    @functools.wraps(test)
+    def run(case, *args, **kw):
+        check(case)
+        return test(case, *args, **kw)
+    return run
+
 
 # set in the namespace of run_with_group_db()
 GROUP_DB = "TACTEST_GROUP_DB"
