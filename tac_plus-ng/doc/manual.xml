@@ -2071,6 +2071,15 @@ mavis user filter = __internal__username_acl__ </screen>
             </para>
             <para>Authenticate users via MAVIS MFA. These directives work in user context, too. Also, you may use them in scripts (for authorizing shell access, for example.)</para>
           </listitem>
+          <listitem>
+            <para>
+              <literal>mavis backend acl =</literal>
+              <emphasis>acl</emphasis>
+            </para>
+            <para>An ACL in a realm without a module now controls the module of the parent realm.</para>
+            <para>A deny gives no backend at all. There is no fallback to the module of a parent realm, also when the realm has its own module.</para>
+            <para>A permit in a child realm stops the check of the ACL of the parent realm.</para>
+          </listitem>
         </itemizedlist>
       </section>
       <section>

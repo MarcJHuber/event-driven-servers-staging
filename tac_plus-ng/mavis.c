@@ -43,19 +43,6 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
-struct mavis_data {
-    const char *mavistype;
-    enum pw_ix pw_ix;
-    void (*mavisfn)(tac_session *);
-    struct timeval start;
-};
-
-struct mavis_ctx_data {
-    const char *mavistype;
-    void (*mavisfn)(struct context *);
-    struct timeval start;
-};
-
 static void mavis_lookup_final(tac_session *, av_ctx *);
 static void dump_av_pairs(tac_session * session, av_ctx * avc, char *what);
 
@@ -138,7 +125,7 @@ static void mavis_switch(tac_session *session, av_ctx *avc, int result)
 static void mavis_callback(tac_session *session)
 {
     av_ctx *avc = NULL;
-    int rc = mavis_recv(lookup_mcx(session->ctx->realm), &avc, session);
+    int rc = mavis_recv(session->mavis_data->mcx, &avc, session);
     mavis_switch(session, avc, rc);
 }
 
@@ -153,8 +140,11 @@ void dump_hex_mschap(u_char *data, size_t data_len, char **buf)
 
 void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *const type, enum pw_ix pw_ix)
 {
-    tac_realm *r = session->ctx->realm;
-    mavis_ctx *mcx = lookup_mcx(r);
+    mavis_ctx *mcx = NULL;
+    if (session->mavis_data)
+	mcx = session->mavis_data->mcx;
+    else
+	mcx = lookup_mcx(session);
 
     if (!mcx) {
 	f(session);
@@ -163,6 +153,22 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 
     if (session->mavis_pending)
 	return;
+
+    tac_realm *r = session->ctx->realm;
+
+    for (; r; r = r->parent) {
+	if ((r->mavis_userdb == TRISTATE_NO) && !session->user) {
+	    f(session);
+	    return;
+	}
+	if (r->mcx == mcx)
+	    break;
+    }
+
+    if (!r) {
+	f(session);
+	return;
+    }
 
     if (r->mavis_user_acl) {
 	enum token token = eval_tac_acl(session, r->mavis_user_acl, S_realm);
@@ -173,15 +179,12 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 	}
     }
 
-    if ((r->mavis_userdb != TRISTATE_YES) && !session->user) {
-	f(session);
-	return;
-    }
-
     report(session, LOG_INFO_MAVIS, ~0, "looking for user %s in MAVIS backend", session->username.txt);
 
-    if (!session->mavis_data)
+    if (!session->mavis_data) {
 	session->mavis_data = mem_alloc(session->mem, sizeof(struct mavis_data));
+	session->mavis_data->mcx = mcx;
+    }
 
     session->mavis_data->mavisfn = f;
     session->mavis_data->mavistype = type;
@@ -207,7 +210,6 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 	if (session->password_new)
 	    av_set(avc, AV_A_PASSWORD_NEW, session->password_new);
     }
-
 
     if (!strcmp(type, AV_V_TACTYPE_CHAP)) {
 	if (session->chap.challenge_len && session->chap.response_len) {
@@ -367,21 +369,19 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		    session->user = NULL;
 
 		u = new_user(session->username.txt, S_mavis, r);
-		for (tac_realm * rf = r; rf; rf = rf->parent)
-		    if (rf->usertable) {
-			rb_node_t *rbn = RB_search(rf->usertable, u);
-			if (rbn) {
-			    tac_user *uf = RB_payload(rbn, tac_user *);
-			    if (uf->fallback_only) {
-				free_user(u);
-				report(session, LOG_DEBUG, DEBUG_AUTHEN_FLAG, "Not in emergency mode, ignoring user %s", uf->name.txt);
-				return;
-			    } else {
-				RB_delete(rf->usertable, rbn);
-				break;
-			    }
+		if (r->usertable) {
+		    rb_node_t *rbn = RB_search(r->usertable, u);
+		    if (rbn) {
+		        tac_user *uf = RB_payload(rbn, tac_user *);
+			if (uf->fallback_only) {
+			    free_user(u);
+			    report(session, LOG_DEBUG, DEBUG_AUTHEN_FLAG, "Not in emergency mode, ignoring user %s", uf->name.txt);
+			    return;
+			} else {
+			    RB_delete(r->usertable, rbn);
 			}
 		    }
+		}
 
 		u->dynamic = io_now.tv_sec + r->caching_period;
 
@@ -571,7 +571,7 @@ static void mavis_ctx_switch(struct context *ctx, av_ctx *avc, int result)
 static void mavis_ctx_callback(struct context *ctx)
 {
     av_ctx *avc = NULL;
-    int rc = mavis_recv(lookup_mcx(ctx->realm), &avc, ctx);
+    int rc = mavis_recv(ctx->mavis_data->mcx, &avc, ctx);
     mavis_ctx_switch(ctx, avc, rc);
 }
 
@@ -589,7 +589,13 @@ void dump_hex(u_char *data, size_t data_len, char **buf)
 
 void mavis_ctx_lookup(struct context *ctx, void (*f)(struct context *), const char *const type)
 {
-    mavis_ctx *mcx = lookup_mcx(ctx->realm);
+    tac_session session = {.ctx = ctx };
+    mavis_ctx *mcx = NULL;
+    if (ctx->mavis_data)
+	mcx = ctx->mavis_data->mcx;
+    else
+	mcx = lookup_mcx(&session);
+
     if (!mcx) {
 	f(ctx);
 	return;
@@ -597,11 +603,12 @@ void mavis_ctx_lookup(struct context *ctx, void (*f)(struct context *), const ch
     if (ctx->mavis_pending)
 	return;
 
-    tac_session session = {.ctx = ctx };
     report(&session, LOG_INFO_MAVIS, ~0, "looking for host %s in MAVIS backend", ctx->device_addr_ascii.txt);
 
-    if (!ctx->mavis_data)
+    if (!ctx->mavis_data) {
 	ctx->mavis_data = mem_alloc(ctx->mem, sizeof(struct mavis_data));
+	ctx->mavis_data->mcx = mcx;
+    }
 
     ctx->mavis_data->mavisfn = f;
     ctx->mavis_data->mavistype = type;
@@ -834,14 +841,17 @@ static void mavis_dacl_switch(tac_session *session, av_ctx *avc, int result)
 static void mavis_dacl_callback(tac_session *session)
 {
     av_ctx *avc = NULL;
-    int rc = mavis_recv(lookup_mcx(session->ctx->realm), &avc, session);
+    int rc = mavis_recv(session->mavis_data->mcx, &avc, session);
     mavis_dacl_switch(session, avc, rc);
 }
 
 void mavis_dacl_lookup(tac_session *session, void (*f)(tac_session *), const char *const type)
 {
-    tac_realm *r = session->ctx->realm;
-    mavis_ctx *mcx = lookup_mcx(r);
+    mavis_ctx *mcx = NULL;
+    if (session->mavis_data)
+	mcx = session->mavis_data->mcx;
+    else
+	mcx = lookup_mcx(session);
 
     if (!mcx) {
 	f(session);
@@ -851,15 +861,28 @@ void mavis_dacl_lookup(tac_session *session, void (*f)(tac_session *), const cha
     if (session->mavis_pending)
 	return;
 
-    if ((r->mavis_userdb != TRISTATE_YES) && !session->user) {
+    tac_realm *r = session->ctx->realm;
+
+    for (; r; r = r->parent) {
+	if ((r->mavis_userdb == TRISTATE_NO) && !session->user) {
+	    f(session);
+	    return;
+	}
+	if (r->mcx == mcx)
+	    break;
+    }
+
+    if (!r) {
 	f(session);
 	return;
     }
 
     report(session, LOG_INFO_MAVIS, ~0, "looking for dacl %s in MAVIS backend", session->username.txt);
 
-    if (!session->mavis_data)
+    if (!session->mavis_data) {
 	session->mavis_data = mem_alloc(session->mem, sizeof(struct mavis_data));
+	session->mavis_data->mcx = mcx;
+    }
 
     session->mavis_data->mavisfn = f;
     session->mavis_data->mavistype = type;
@@ -900,7 +923,7 @@ static void mavis_dacl_lookup_final(tac_session *session, av_ctx *avc)
 	(t = av_get(avc, AV_A_TIMESTAMP)) && (atoi(t) == session->session_id) &&	//
 	(result = av_get(avc, AV_A_RESULT)) && !strcmp(result, AV_V_RESULT_OK)) {
 
-	struct rad_dacl *dacl = lookup_dacl(session->username.txt, r);
+	struct rad_dacl *dacl = lookup_dacl(session->username.txt, session);
 	if (dacl) {
 	    r = dacl->realm;
 	    RB_search_and_delete(r->dacls, dacl);

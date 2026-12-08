@@ -2830,7 +2830,7 @@ static void do_radius_dacl(tac_session *session)
 	}
 	if (query_mavis_dacl(session, do_radius_dacl))
 	    return;
-	rd->dacl = lookup_dacl(u, session->ctx->realm);
+	rd->dacl = lookup_dacl(u, session);
 	if (!rd->dacl)
 	    goto fail;
     }

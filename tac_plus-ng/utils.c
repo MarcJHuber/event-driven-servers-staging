@@ -2009,8 +2009,7 @@ char *eval_log_format(tac_session *session, struct context *ctx, struct logfile 
 	size_t len = 0;
 	str_t *s = NULL;
 	if (session && li->token == S_dacl) {
-	    tac_realm *r = session->ctx->realm;
-	    struct rad_dacl *dacl = lookup_dacl(li->text, r);
+	    struct rad_dacl *dacl = lookup_dacl(li->text, session);
 	    if (sizeof(buf) - total_len > 40 + strlen(li->text)) {
 		len += snprintf(b, sizeof(buf) - total_len, ACSACL "%s-%.8x", li->text, dacl ? dacl->version : (uint32_t) io_now.tv_sec);
 		b += len;
