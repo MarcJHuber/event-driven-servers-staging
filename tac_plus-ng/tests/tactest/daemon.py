@@ -33,8 +33,10 @@ master's process group with setsid(), so killpg() can't reach them.
 """
 
 import errno
+import functools
 import glob
 import os
+import random
 import re
 import select
 import shutil
@@ -171,18 +173,103 @@ def scratch_dir(name):
     return tempfile.mkdtemp(prefix="tactest-%s-" % name, dir=base or None)
 
 
-def free_port(address):
-    family = socket.AF_INET6 if ":" in address else socket.AF_INET
-    with socket.socket(family, socket.SOCK_STREAM) as s:
-        s.bind((address, 0))
-        return s.getsockname()[1]
+# --- ports -------------------------------------------------------------------
+
+EPHEMERAL = "/proc/sys/net/ipv4/ip_local_port_range"
+UNPRIVILEGED = "/proc/sys/net/ipv4/ip_unprivileged_port_start"
+EPHEMERAL_SYSCTL = {"freebsd": ("net.inet.ip.portrange.first", "net.inet.ip.portrange.last"),
+                    "darwin": ("net.inet.ip.portrange.first", "net.inet.ip.portrange.last"),
+                    "openbsd": ("net.inet.ip.portfirst", "net.inet.ip.portlast")}
+FALLBACK_PORTS = range(2000, 10000)     # only when sysctl fails: below the ephemeral ranges of FreeBSD and macOS
 
 
-def free_udp_port(address):
-    family = socket.AF_INET6 if ":" in address else socket.AF_INET
-    with socket.socket(family, socket.SOCK_DGRAM) as s:
-        s.bind((address, 0))
-        return s.getsockname()[1]
+def ephemeral_range():
+    """(first, last) of the ports that bind(0) and connect() take, or None if the kernel does not tell."""
+    try:
+        with open(EPHEMERAL) as f:
+            return tuple(map(int, f.read().split()))
+    except FileNotFoundError:
+        pass
+    names = EPHEMERAL_SYSCTL.get(re.sub(r"\d+$", "", sys.platform))
+    if names is None:
+        return None
+    try:
+        out = subprocess.run(["sysctl", "-n", *names], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             check=True, text=True).stdout
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return None
+    return tuple(map(int, out.split()))
+
+
+def port_block():
+    """The test ports of this process: its xdist worker's share of the ports outside the ephemeral range.
+
+    The clients and daemons of all workers get their bind(0) and connect() ports from the ephemeral
+    range, so a port from there can be taken between the pick and the bind of spawnd.
+    """
+    ephemeral = ephemeral_range()
+    if ephemeral is None:
+        ports = list(FALLBACK_PORTS)
+    else:
+        first, last = sorted(ephemeral)     # FreeBSD keeps first > last as written
+        try:
+            with open(UNPRIVILEGED) as f:
+                low = max(1024, int(f.read()))
+        except FileNotFoundError:   # Linux before 4.11, and the BSDs (1024 by default)
+            low = 1024
+        ports = [*range(low, first), *range(max(low, last + 1), 65536)]
+        if not ports:
+            raise DaemonError("no ports for the tests outside the ephemeral range %d-%d" % (first, last))
+    block = os.environ.get("TACTEST_PORT_BLOCK")     # conftest.py sets it from the xdist controller
+    if block is None:
+        if "PYTEST_XDIST_WORKER" in os.environ:
+            raise DaemonError("xdist worker without TACTEST_PORT_BLOCK: conftest.py of %s did not run" % TESTS)
+        return ports
+    index, count = int(block), int(os.environ["PYTEST_XDIST_WORKER_COUNT"])
+    if not 0 <= index < count:
+        raise DaemonError("port block %d of %d" % (index, count))
+    size = len(ports) // count
+    if not size:
+        raise DaemonError("%d ports for the tests do not give %d port blocks" % (len(ports), count))
+    return ports[index * size:(index + 1) * size]
+
+
+class PortAllocator:
+    """Gives the ports of a block in turn, from a random start, and skips a port that a trial bind finds in use."""
+
+    def __init__(self, ports):
+        self.ports = ports
+        self.next = random.randrange(len(ports))   # other test runs on the host start elsewhere
+
+    def take(self, address, kind, exclude=()):
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        for _ in range(len(self.ports)):
+            port = self.ports[self.next]
+            self.next = (self.next + 1) % len(self.ports)
+            if port in exclude:
+                continue
+            with socket.socket(family, kind) as s:
+                try:
+                    s.bind((address, port))
+                except OSError as e:
+                    if e.errno not in (errno.EADDRINUSE, errno.EACCES):
+                        raise
+                    continue
+            return port
+        raise DaemonError("all %d ports of the port block are in use on %s" % (len(self.ports), address))
+
+
+@functools.cache
+def _allocator():
+    return PortAllocator(port_block())
+
+
+def free_port(address, exclude=()):
+    return _allocator().take(address, socket.SOCK_STREAM, exclude)
+
+
+def free_udp_port(address, exclude=()):
+    return _allocator().take(address, socket.SOCK_DGRAM, exclude)
 
 
 _features = {}
@@ -448,14 +535,15 @@ class Daemon:
         """
         ports = list(ports)
         for _ in range(START_ATTEMPTS):
-            taken = set()
-            self.port = ports.pop(0) if ports else self._new_port(free_port, taken)
-            taken.add(self.port)
+            self.port = ports.pop(0) if ports else free_port(self.address)
+            taken = {self.port}     # the allocator can come back to a port of this start before spawnd binds it
             if self.udp:
-                self.udp_port = self.inherit.getsockname()[1] if self.inherit else self._new_port(free_udp_port, taken)
+                self.udp_port = self.inherit.getsockname()[1] if self.inherit else free_udp_port(self.address, taken)
+                taken.add(self.udp_port)
             for name, options in self.listen.items():
                 udp = re.search(r"protocol\s*=\s*udp", options, re.I)
-                self.ports[name] = self._new_port(free_udp_port if udp else free_port, taken)
+                self.ports[name] = (free_udp_port if udp else free_port)(self.address, taken)
+                taken.add(self.ports[name])
             self.write_config()
             stderr = open(self.stderr_path, "ab")
             argv = [binary(self.program)]
@@ -478,15 +566,6 @@ class Daemon:
                 break
         raise DaemonError("%s exited with code %s during startup (attempts: %s)\n%s"
                           % (self.program, self.exit_codes[-1], self.exit_codes, self.stderr_tail()))
-
-    def _new_port(self, probe, taken):
-        """A port of probe that is not in taken; the kernel can give a closed probe port again."""
-        for _ in range(100):
-            port = probe(self.address)
-            if port not in taken:
-                taken.add(port)
-                return port
-        raise DaemonError("no new port after 100 probes, taken: %s" % sorted(taken))
 
     def _wait_ready(self):
         deadline = time.monotonic() + READY_TIMEOUT

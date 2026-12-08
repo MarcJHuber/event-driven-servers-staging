@@ -324,33 +324,211 @@ def quoted_source_values(source, name="TLS_OPTIONS"):
     return sorted(found)
 
 
-def repeating(probe):
-    """A port probe that gives each port twice, as the kernel can for two probes in a row."""
-    first = []
-
-    def again(address):
-        if len(first) == 1:
-            return first.pop()
-        port = probe(address)
-        first.append(port)
-        return port
-    return again
-
-
 class ListenerPorts(DaemonTestCase):
-    """Each listener of a daemon start gets its own port, also when the kernel gives a port twice."""
+    """Each listener of a daemon start gets its own port."""
 
     CONFIG = None
     LISTEN = {"a": "", "b": "", "c": "", "u1": "protocol = UDP", "u2": "protocol = UDP"}
 
     def test_distinct_ports(self):
-        with mock.patch.object(daemon, "free_port", repeating(daemon.free_port)), \
-                mock.patch.object(daemon, "free_udp_port", repeating(daemon.free_udp_port)):
-            d = self.start_daemon(POLICY, udp=True, listen=self.LISTEN)
+        d = self.start_daemon(POLICY, udp=True, listen=self.LISTEN)
         tcp = [d.port] + [d.ports[n] for n in ("a", "b", "c")]
         udp = [d.udp_port] + [d.ports[n] for n in ("u1", "u2")]
         self.assertEqual(len(set(tcp)), len(tcp), tcp)
         self.assertEqual(len(set(udp)), len(udp), udp)
+
+    def test_distinct_ports_when_the_block_wraps(self):
+        """UDP is held on the first 4 ports of the block and TCP on the last 3, so the allocator comes back to the first port."""
+        both = set()
+        for _ in range(20):     # the test holds UDP on some of these ports, so they must be free for UDP too
+            port = daemon.free_port("127.0.0.1")
+            with contextlib.suppress(daemon.DaemonError):
+                both.add(daemon.PortAllocator([port]).take("127.0.0.1", socket.SOCK_DGRAM))
+        block = sorted(both)[:7]
+        self.assertEqual(len(block), 7, block)
+        allocator = daemon.PortAllocator(block)
+        allocator.next = 0
+        with contextlib.ExitStack() as held:
+            for kind, ports in ((socket.SOCK_DGRAM, block[:4]), (socket.SOCK_STREAM, block[4:])):
+                for port in ports:
+                    s = held.enter_context(socket.socket(socket.AF_INET, kind))
+                    s.bind(("127.0.0.1", port))
+            with mock.patch.object(daemon, "_allocator", lambda: allocator):
+                d = self.start_daemon(POLICY, udp=True, listen={"a": ""})
+        self.assertEqual((d.port, d.udp_port, d.ports["a"], d.exit_codes), (block[0], block[4], block[1], []))
+
+
+class TestPorts(unittest.TestCase):
+    """free_port() and free_udp_port() give ports that the kernel does not give to bind(0) or connect().
+
+    Each pytest-xdist worker has a block of its own, so the workers cannot take each other's ports either.
+    """
+
+    WORKERS = 4
+    COUNT = 50
+
+    def ports_of(self, worker, ephemeral=None, unprivileged=None):
+        """COUNT TCP and COUNT UDP ports, in the order that the xdist worker with port block <worker> gets them.
+
+        worker None is a run without xdist.
+
+        A small block gives fewer ports, at least 1: they fill at most half of it, so held ports do not make them repeat.
+        ephemeral replaces the ephemeral range of the kernel, for example "1024 60999", and unprivileged
+        the first port that a process without privileges can bind.
+        """
+        env = dict(os.environ, TACTEST_PORT_BLOCK=str(worker), PYTEST_XDIST_WORKER_COUNT=str(self.WORKERS))
+        if worker is None:
+            for name in ("TACTEST_PORT_BLOCK", "PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT"):
+                env.pop(name, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            code = "from tactest import daemon\n"
+            for name, value in (("EPHEMERAL", ephemeral), ("UNPRIVILEGED", unprivileged)):
+                if value:
+                    with open(os.path.join(tmp, name), "w") as f:
+                        f.write(value + "\n")
+                    code += "daemon.%s = %r\n" % (name, f.name)
+            code += ("count = min(%d, max(1, len(daemon.port_block()) // 4))\n"
+                     "print(*[get('127.0.0.1') for get in (daemon.free_port, daemon.free_udp_port) for _ in range(count)])"
+                     % self.COUNT)
+            out = subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(os.path.abspath(__file__)), env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True,
+                                 timeout=60).stdout
+        ports = [int(port) for port in out.split()]
+        self.assertTrue(ports, "port block %s gave no ports" % worker)
+        return ports
+
+    def assert_outside(self, ephemeral):
+        first, last = sorted(map(int, ephemeral.split()))
+        for worker in (*range(self.WORKERS), None):     # None: a run without xdist
+            inside = [port for port in self.ports_of(worker, ephemeral) if first <= port <= last]
+            self.assertEqual(inside, [], "block %s: ports in the ephemeral range %d-%d" % (worker, first, last))
+
+    @unittest.skipUnless(daemon.ephemeral_range(), "the kernel does not tell its ephemeral range")
+    def test_outside_the_ephemeral_range(self):
+        self.assert_outside("%d %d" % daemon.ephemeral_range())
+
+    SYSCTL = """#!/bin/sh
+printf "%s " "$@" > "$0.args"
+[ "$2" = net.inet.ip.portrange.first ] || [ "$2" = net.inet.ip.portfirst ] || exit 1
+printf '%s\\n%s\\n' 10000 65535
+"""
+
+    def sysctl_range(self, platform, script=SYSCTL):
+        """ephemeral_range() and the arguments of sysctl, with no EPHEMERAL file and a fake sysctl."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sysctl = os.path.join(tmp, "sysctl")
+            with open(sysctl, "w") as f:
+                f.write(script)
+            os.chmod(sysctl, 0o755)
+            with mock.patch.object(daemon, "EPHEMERAL", os.path.join(tmp, "none")), \
+                    mock.patch.object(sys, "platform", platform), \
+                    mock.patch.dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]):
+                found = daemon.ephemeral_range()
+            with contextlib.suppress(FileNotFoundError), open(sysctl + ".args") as f:
+                return found, f.read().split()
+            return found, None
+
+    def test_ephemeral_range_from_sysctl(self):
+        """Off Linux, the range comes from sysctl: net.inet.ip.portrange on FreeBSD and macOS, portfirst on OpenBSD."""
+        for platform, names in (("freebsd14", ["net.inet.ip.portrange.first", "net.inet.ip.portrange.last"]),
+                                ("darwin", ["net.inet.ip.portrange.first", "net.inet.ip.portrange.last"]),
+                                ("openbsd7", ["net.inet.ip.portfirst", "net.inet.ip.portlast"])):
+            with self.subTest(platform=platform):
+                self.assertEqual(self.sysctl_range(platform), ((10000, 65535), ["-n"] + names))
+
+    def test_ephemeral_range_without_sysctl(self):
+        """When sysctl fails, or the system has no known sysctl names, port_block() uses FALLBACK_PORTS."""
+        self.assertEqual(self.sysctl_range("freebsd14", "#!/bin/sh\nexit 1\n")[0], None)
+        self.assertEqual(self.sysctl_range("sunos5"), (None, None))
+
+    def test_ephemeral_range_from_1024(self):
+        """With no ports below the ephemeral range, the tests take the ports above it."""
+        self.assert_outside("1024 60999")
+
+    def test_reversed_ephemeral_range(self):
+        """FreeBSD keeps a first port above the last port, and takes the ports between the two."""
+        self.assert_outside("60000 10000")
+
+    def test_no_privileged_ports(self):
+        """The tests run without privileges too, so they take no port that only a privileged process can bind."""
+        for worker in range(self.WORKERS):
+            low = [port for port in self.ports_of(worker, "32768 60999", "32768") if port < 32768]
+            self.assertEqual(low, [], "gw%d: privileged ports" % worker)
+
+    def test_no_ports_outside_the_ephemeral_range(self):
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            self.ports_of(None, "1024 65535")
+        self.assertIn("DaemonError", raised.exception.stderr)
+
+    def test_workers_get_disjoint_ports(self):
+        self.assert_disjoint()
+
+    def test_workers_get_disjoint_ports_of_a_small_range(self):
+        """176 ports above the ephemeral range give each of the 4 workers 44 ports."""
+        self.assert_disjoint("1024 65359")
+
+    def test_workers_get_disjoint_ports_of_a_tiny_range(self):
+        """8 ports above the ephemeral range give each of the 4 workers 2 ports, and each worker samples both."""
+        self.assert_disjoint("1024 65527")
+
+    def assert_disjoint(self, ephemeral=None):
+        seen = {}
+        for worker in range(self.WORKERS):
+            ports = self.ports_of(worker, ephemeral)
+            for sample in (ports[:len(ports) // 2], ports[len(ports) // 2:]):    # TCP, UDP
+                self.assertEqual(len(set(sample)), len(sample), "gw%d gave a port twice: %s" % (worker, sample))
+            for port in ports:
+                self.assertEqual(seen.setdefault(port, worker), worker, "gw%d and gw%d got port %d"
+                                 % (seen[port], worker, port))
+
+    CRASH = """import os
+import time
+
+from tactest.daemon import free_port
+
+open("collected-" + os.environ["PYTEST_XDIST_WORKER"], "w").close()
+
+
+def test_crash():
+    worker = os.environ["PYTEST_XDIST_WORKER"]
+    if worker == "gw1":
+        os._exit(1)
+    deadline = time.monotonic() + 60
+    while worker == "gw0" and not os.path.exists("collected-gw2") and time.monotonic() < deadline:
+        time.sleep(0.1)     # gw0 lives until the replacement of gw1 has its port block
+
+
+def test_port():
+    free_port("127.0.0.1")
+    with open(os.environ["PYTEST_XDIST_WORKER"], "w") as f:
+        f.write(os.environ["TACTEST_PORT_BLOCK"])
+"""
+
+    def test_replacement_worker_gets_ports(self):
+        """xdist replaces crashed gw1 with gw2: gw2 gets the port block of gw1, not the block of gw0, which still runs."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "test_crash.py"), "w") as f:
+                f.write(self.CRASH)
+            env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, (here, os.environ.get("PYTHONPATH")))))
+            for name in ("PYTEST_ADDOPTS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD"):    # -k deselects, no autoload drops xdist
+                env.pop(name, None)
+            subprocess.run([sys.executable, "-m", "pytest", "-n", "2", "--dist", "each", "-p", "conftest",
+                            "-p", "no:cacheprovider", "test_crash.py"], cwd=tmp, env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+            blocks = {}
+            for worker in ("gw0", "gw1", "gw2"):
+                with contextlib.suppress(FileNotFoundError), open(os.path.join(tmp, worker)) as f:
+                    blocks[worker] = f.read()
+        self.assertEqual(blocks, {"gw0": "0", "gw2": "1"})
+
+    def test_held_port_is_skipped(self):
+        for kind, get in ((socket.SOCK_STREAM, daemon.free_port), (socket.SOCK_DGRAM, daemon.free_udp_port)):
+            with self.subTest(kind=kind.name), socket.socket(socket.AF_INET, kind) as held:
+                held.bind(("127.0.0.1", get("127.0.0.1")))
+                free = get("127.0.0.1")
+                ports = daemon.PortAllocator([held.getsockname()[1], free])
+                self.assertEqual([ports.take("127.0.0.1", kind) for _ in range(3)], [free] * 3)
 
 
 class Sanitizers(unittest.TestCase):
