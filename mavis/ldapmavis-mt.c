@@ -90,7 +90,7 @@ Leaving the ones below as-is is likely safe:\n\
  LDAP_SKIP_MEMBEROF            unset (0: don't skip memberOf lookups, 1: skip)\n\
  LDAP_SKIP_POSIXGROUP          unset (0: don't skip posixGroup lookups, 1: skip)\n\
  LDAP_SKIP_GROUPOFNAMES        unset (0: don't skip groupOfNames lookups, 1: skip)\n\
- LDAP_SKIP_STARTTLS            unset (0: StartTLS if the server offers it, 1: skip, clear text)\n"
+ LDAP_SKIP_STARTTLS            unset (0: StartTLS, clear text if refused and not offered, 1: skip, clear text)\n"
 #ifdef LDAP_OPT_X_TLS_PROTOCOL_TLS1_3
 	    " LDAP_TLS_PROTOCOL_MIN         TLS1_2 (TLS1_0, TLS1_1, TLS1_2, TLS1_3)\n"
 #else
@@ -191,7 +191,7 @@ static int LDAP_eval_rootdse(LDAP *ldap, LDAPMessage *res)
 
 static int LDAP_bind(LDAP *, const char *, const char *);
 
-// Reads the root DSE without a bind; this also opens the connection.
+// Reads the root DSE without a bind.
 static int LDAP_offers_starttls(LDAP *ldap, int *offers)
 {
     char *attrs[] = { "supportedExtension", NULL };
@@ -209,30 +209,40 @@ static int LDAP_offers_starttls(LDAP *ldap, int *offers)
     return rc;
 }
 
+// StartTLS is the first request: slapd refuses it while an earlier request is outstanding.
 static int LDAP_starttls(LDAP *ldap)
 {
-    int offers = 0;
-    int rc = LDAP_offers_starttls(ldap, &offers);
-    // ldaps://: a server can refuse the root DSE before a bind
-    if (ldap_tls_inplace(ldap))
-	return LDAP_SUCCESS;
-    if (rc != LDAP_SUCCESS && !use_starttls && !ldap_skip_starttls) {
-	fprintf(stderr, "%d: root DSE: %s (set USE_STARTTLS=1 or LDAP_SKIP_STARTTLS=1)\n", __LINE__, ldap_err2string(rc));
+    // opens the connection without a request; on ldaps:// this includes the TLS handshake
+    int rc = ldap_connect(ldap);
+    if (rc != LDAP_SUCCESS) {
+	fprintf(stderr, "%d: %s\n", __LINE__, ldap_err2string(rc));
 	return rc;
     }
-    if (ldap_skip_starttls || !(offers || use_starttls)) {
-	fprintf(stderr, "%d: the connection to the LDAP server has no TLS: the binds send the passwords in clear text\n", __LINE__);
+    if (ldap_tls_inplace(ldap))
 	return LDAP_SUCCESS;
-    }
-    rc = ldap_start_tls_s(ldap, NULL, NULL);
-    if (rc != LDAP_SUCCESS) {
+    if (!ldap_skip_starttls) {
+	rc = ldap_start_tls_s(ldap, NULL, NULL);
+	if (rc == LDAP_SUCCESS)
+	    return rc;
 	char *diag = NULL;
 	ldap_get_option(ldap, LDAP_OPT_DIAGNOSTIC_MESSAGE, (void *) &diag);
 	fprintf(stderr, "%d: StartTLS: %s%s%s\n", __LINE__, ldap_err2string(rc), diag ? ": " : "", diag ? diag : "");
 	if (diag)
 	    ldap_memfree(diag);
+	if (use_starttls || LDAP_API_ERROR(rc))
+	    return rc;
+	// the server refused without a TLS handshake, so the connection stays usable; an offered StartTLS must work
+	int offers = 0;
+	int rc_dse = LDAP_offers_starttls(ldap, &offers);
+	if (rc_dse != LDAP_SUCCESS) {
+	    fprintf(stderr, "%d: root DSE: %s (set USE_STARTTLS=1 or LDAP_SKIP_STARTTLS=1)\n", __LINE__, ldap_err2string(rc_dse));
+	    return rc_dse;
+	}
+	if (offers)
+	    return rc;
     }
-    return rc;
+    fprintf(stderr, "%d: the connection to the LDAP server has no TLS: the binds send the passwords in clear text\n", __LINE__);
+    return LDAP_SUCCESS;
 }
 
 static int LDAP_init(LDAP **ldap, int *capabilities)

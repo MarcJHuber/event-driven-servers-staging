@@ -562,6 +562,11 @@ class StartTlsPeer:
                     conn.sendall(ber(0x30, msgid, ber(0x78, self.SUCCESS, ber(0x8A, b"1.3.6.1.4.1.1466.20037"))))
 
     def stop(self):
+        # shutdown() ends the accept() of the thread; close() alone does not on Linux
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.sock.close()
 
 
@@ -569,19 +574,21 @@ class AdPeer:
     """An LDAP peer on ldap:// with the root DSE of Active Directory and a user alice without a uid attribute.
 
     While down is set, the peer closes each new connection at once. The user search finds alice only with a
-    sAMAccountName filter; the bind takes the passwords readerpw and alicepw.
+    sAMAccountName filter; the bind takes the passwords readerpw and alicepw. The peer refuses StartTLS;
+    offer: the root DSE lists StartTLS. ops lists the tag of each request.
     """
 
-    ROOT_DSE = ber(0x64, ber(0x04), ber(0x30, ber(0x30, ber(0x04, b"supportedCapabilities"),
-                                                  ber(0x31, ber(0x04, b"1.2.840.113556.1.4.800")))))
-    NO_ROOT_DSE_ATTRIBUTES = ber(0x64, ber(0x04), ber(0x30))
+    CAPABILITIES = ber(0x30, ber(0x04, b"supportedCapabilities"), ber(0x31, ber(0x04, b"1.2.840.113556.1.4.800")))
+    OFFER = ber(0x30, ber(0x04, b"supportedExtension"), ber(0x31, ber(0x04, b"1.3.6.1.4.1.1466.20037")))
     ALICE = ber(0x64, ber(0x04, b"cn=alice,cn=users," + BASE.encode()),
                 ber(0x30, ber(0x30, ber(0x04, b"sAMAccountName"), ber(0x31, ber(0x04, b"alice")))))
 
-    def __init__(self):
+    def __init__(self, offer=False):
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.url = "ldap://127.0.0.1:%d" % self.sock.getsockname()[1]
         self.down = True
+        self.offer = offer
+        self.ops = []
         threading.Thread(target=self.accept, daemon=True).start()
 
     def accept(self):
@@ -613,6 +620,7 @@ class AdPeer:
                 _, msgid, op = ber_split(message)
                 msgid = ber(0x02, msgid)
                 tag, value, _ = ber_split(op)
+                self.ops.append(tag)
                 fields = []
                 while value and ber_split(value):
                     _, field, value = ber_split(value)
@@ -628,13 +636,23 @@ class AdPeer:
                         _, attribute, rest = ber_split(rest)
                         attributes.append(attribute.lower())
                     # as AD: supportedCapabilities only for all attributes, "+" or the name itself
-                    root_dse = (self.ROOT_DSE if not attributes or {b"+", b"supportedcapabilities"} & set(attributes)
-                                else self.NO_ROOT_DSE_ATTRIBUTES)
+                    found = [self.CAPABILITIES] if not attributes or {b"+", b"supportedcapabilities"} & set(attributes) else []
+                    if self.offer and (not attributes or b"supportedextension" in attributes):
+                        found.append(self.OFFER)
+                    root_dse = ber(0x64, ber(0x04), ber(0x30, *found))
                     entry = root_dse if not fields[0] else self.ALICE if b"sAMAccountName" in fields[6] else b""
                     conn.sendall((ber(0x30, msgid, entry) if entry else b"") +
                                  ber(0x30, msgid, ber(0x65, StartTlsPeer.SUCCESS)))
+                elif tag == 0x77:  # extended: StartTLS, refused as by a DC without a certificate (unavailable)
+                    conn.sendall(ber(0x30, msgid, ber(0x78, ber(0x0A, b"\x34"), ber(0x04),
+                                                      ber(0x04, b"Error initializing SSL/TLS"))))
 
     def stop(self):
+        # shutdown() ends the accept() of the thread; close() alone does not on Linux
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.sock.close()
 
 
@@ -730,6 +748,87 @@ class HoldingProxy:
                 else:
                     client.sendall(data)
         client.close()
+
+
+class StartTlsProxy:
+    """A TCP proxy to slapd on 127.0.0.1:port that answers some StartTLS requests itself.
+
+    By default the proxy refuses StartTLS after any other request on the
+    connection (operationsError), as slapd does while an earlier operation is
+    still outstanding. unsupported: the proxy refuses each StartTLS
+    (protocolError), as a server without StartTLS. After a StartTLS that it
+    sends on, the proxy copies the bytes (TLS) without a check.
+    ops has one list per connection: the tag of each request, STARTTLS_OID for StartTLS.
+    """
+
+    STARTTLS_OID = "1.3.6.1.4.1.1466.20037"
+
+    def __init__(self, port, unsupported=False):
+        self.upstream = ("127.0.0.1", port)
+        self.unsupported = unsupported
+        self.ops = []
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.url = f"ldap://127.0.0.1:{self.sock.getsockname()[1]}"
+        self.thread = threading.Thread(target=self.accept, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        # shutdown() ends the accept() of the thread; close() alone does not on Linux
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+        self.thread.join(5)
+
+    def accept(self):
+        while True:
+            try:
+                client, _ = self.sock.accept()
+            except OSError:
+                return
+            server = socket.create_connection(self.upstream)
+            state = {"ops": [], "starttls": None, "lock": threading.Lock()}
+            self.ops.append(state["ops"])
+            threading.Thread(target=self.to_server, args=(client, server, state), daemon=True).start()
+            threading.Thread(target=self.to_client, args=(server, client, state), daemon=True).start()
+
+    @staticmethod
+    def copy(source, destination):
+        try:
+            while chunk := source.recv(65536):
+                destination.sendall(chunk)
+            destination.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def to_server(self, client, server, state):
+        while (m := ldap_message(client)) is not None:
+            data, msgid, op = m
+            starttls = op == 0x77 and self.STARTTLS_OID.encode() in data
+            state["ops"].append(self.STARTTLS_OID if starttls else op)
+            if starttls and (self.unsupported or len(state["ops"]) > 1):
+                code, text = ((2, b"unsupported extended operation") if self.unsupported
+                              else (1, b"cannot start TLS when operations are outstanding"))
+                msgid = ber(0x02, msgid.to_bytes(msgid.bit_length() // 8 + 1, "big"))
+                with state["lock"]:
+                    client.sendall(ber(0x30, msgid, ber(0x78, ber(0x0A, bytes([code])), ber(0x04), ber(0x04, text))))
+                continue
+            if starttls:
+                state["starttls"] = msgid
+            server.sendall(data)
+            if starttls:
+                break
+        self.copy(client, server)
+
+    def to_client(self, server, client, state):
+        while (m := ldap_message(server)) is not None:
+            data, msgid, _ = m
+            with state["lock"]:
+                client.sendall(data)
+            if msgid == state["starttls"]:
+                break
+        self.copy(server, client)
 
 
 class DropProxy:
@@ -926,19 +1025,24 @@ class LdapTests(LdapHarness):
                     self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS" if status == "FAIL" else "FAIL")
 
     def test_failed_starttls_stops_the_connection(self):
-        """After a failed StartTLS the back-end does not use the connection again, also if the peer keeps it open."""
-        peer = StartTlsPeer()
-        self.addCleanup(peer.stop)
-        extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", **self.STARTTLS})
-        d = self.start_daemon(POLICY.substitute(module=self.module(peer.url, extra), staff=STAFF, base=BASE,
-                                                last=WIDE - 1))
-        for _ in range(2):
-            self.assertEqual(self.login(d), "FAIL")
-            with d.connect() as c:
-                self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS")
-        # a new connection and handshake in each round: the logins failed in the handshake, not before it
-        self.assertGreaterEqual(peer.hellos, 2)
-        self.assertEqual(peer.after_failure, [])
+        """After a failed StartTLS the back-end does not use the connection again, also if the peer keeps it open.
+
+        This also applies without STARTTLS: a failed handshake is never a reason for clear text.
+        """
+        for name, env in (("STARTTLS", self.STARTTLS), ("default", {})):
+            with self.subTest(name):
+                peer = StartTlsPeer()
+                self.addCleanup(peer.stop)
+                extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", **env})
+                d = self.start_daemon(POLICY.substitute(module=self.module(peer.url, extra), staff=STAFF, base=BASE,
+                                                        last=WIDE - 1))
+                for _ in range(2):
+                    self.assertEqual(self.login(d), "FAIL")
+                    with d.connect() as c:
+                        self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS")
+                # a new connection and handshake in each round: the logins failed in the handshake, not before it
+                self.assertGreaterEqual(peer.hellos, 2)
+                self.assertEqual(peer.after_failure, [])
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_starttls_required(self):
@@ -955,6 +1059,34 @@ class LdapTests(LdapHarness):
             slapd, d = self.start(**self.STARTTLS)
             self.assert_login(d, "FAIL")
             self.assertEqual(slapd.binds(), [])
+
+    def start_starttls_proxy(self, ca, unsupported=False, more="", **env):
+        """slapd behind a StartTlsProxy and the daemon; slapd has StartTLS unless unsupported, more: slapd.conf lines.
+
+        env: of the back-end.
+        """
+        slapd = self.slapd(tls=more if unsupported else self.ldaps(ca, "security simple_bind=1\n" + more), starttls=True)
+        proxy = StartTlsProxy(slapd.port, unsupported)
+        self.addCleanup(proxy.close)
+        extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", **self.TRUST(ca.cert), **env})
+        d = self.start_daemon(POLICY.substitute(module=self.module(proxy.url, extra), staff=STAFF, base=BASE,
+                                                last=WIDE - 1))
+        return slapd, proxy, d
+
+    def assert_starttls_first(self, proxy):
+        """StartTLS is the first request on each connection that sent a request."""
+        first = [ops[0] for ops in proxy.ops if ops]
+        self.assertTrue(first)
+        self.assertEqual(first, [StartTlsProxy.STARTTLS_OID] * len(first))
+
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_starttls_first(self):
+        """STARTTLS: StartTLS is the first request, as slapd refuses it while an earlier request is outstanding."""
+        slapd, proxy, d = self.start_starttls_proxy(self.ca(), **self.STARTTLS)
+        self.assert_login(d, "PASS")
+        self.assert_starttls_first(proxy)
+        self.assertTrue(slapd.binds())
+        self.assertEqual([dn for dn, over_tls in slapd.binds() if not over_tls], [])
 
     def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", access=ACCESS, settings="",
               check=True, *, acl="", module_config="", **env):
@@ -1313,6 +1445,71 @@ class LdapMt(LdapTests, DaemonTestCase):
             self.assert_login(d, "PASS")
             self.assertIn((READER, False), slapd.binds())
             self.assert_clear_text_warning(log, True)
+
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_starttls_first_offered(self):
+        """Without USE_STARTTLS: StartTLS is also the first request, before the root DSE."""
+        log = self.capture_stderr("offered")
+        slapd, proxy, d = self.start_starttls_proxy(self.ca())
+        self.assert_login(d, "PASS")
+        self.assert_starttls_first(proxy)
+        self.assertTrue(slapd.binds())
+        self.assertEqual([dn for dn, over_tls in slapd.binds() if not over_tls], [])
+        self.assert_clear_text_warning(log, False)
+
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_starttls_unsupported(self):
+        """A server that refuses StartTLS: clear text with a warning; with USE_STARTTLS a backend error."""
+        ca = self.ca()
+        with self.subTest("offered"):
+            log = self.capture_stderr("unsupported")
+            slapd, proxy, d = self.start_starttls_proxy(ca, unsupported=True)
+            self.assert_login(d, "PASS")
+            self.assert_starttls_first(proxy)
+            self.assertIn((READER, False), slapd.binds())
+            self.assert_clear_text_warning(log, True)
+            self.assert_refusal_logged(log)
+        with self.subTest("USE_STARTTLS"):
+            log = self.capture_stderr("unsupported-required")
+            slapd, proxy, d = self.start_starttls_proxy(ca, unsupported=True, **self.STARTTLS)
+            self.assert_login(d, "FAIL")
+            self.assert_starttls_first(proxy)
+            self.assertEqual(slapd.binds(), [])
+            self.assert_clear_text_warning(log, False)
+            self.assert_refusal_logged(log)
+
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_starttls_refused_root_dse_error(self):
+        """A refused StartTLS and a root DSE that the server refuses before a bind: a backend error with a hint."""
+        log = self.capture_stderr("root-dse")
+        slapd, proxy, d = self.start_starttls_proxy(self.ca(), unsupported=True, more="require authc\n")
+        self.assert_login(d, "FAIL")
+        self.assertEqual(slapd.binds(), [])
+        with open(log, errors="replace") as f:
+            self.assertIn("(set USE_STARTTLS=1 or LDAP_SKIP_STARTTLS=1)", f.read())
+        self.assert_clear_text_warning(log, False)
+
+    def test_starttls_offered_and_refused(self):
+        """A root DSE that offers StartTLS and a refused StartTLS (as AD without a certificate): a backend error."""
+        log = self.capture_stderr("offered-refused")
+        peer = AdPeer(offer=True)
+        peer.down = False
+        self.addCleanup(peer.stop)
+        extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw"})
+        d = self.start_daemon(POLICY.substitute(module=self.module(peer.url, extra), staff=STAFF, base=BASE,
+                                                last=WIDE - 1))
+        self.assert_login(d, "FAIL")
+        # StartTLS first, then the root DSE; no bind
+        self.assertEqual(peer.ops[0], 0x77)
+        self.assertIn(0x63, peer.ops)
+        self.assertNotIn(0x60, peer.ops)
+        with open(log, errors="replace") as f:
+            self.assertIn("StartTLS: Server is unavailable: Error initializing SSL/TLS", f.read())
+        self.assert_clear_text_warning(log, False)
+
+    def assert_refusal_logged(self, log):
+        with open(log, errors="replace") as f:
+            self.assertIn("StartTLS: Protocol error: unsupported extended operation", f.read())
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_ldaps_root_dse_after_bind(self):
