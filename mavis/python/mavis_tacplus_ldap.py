@@ -360,8 +360,37 @@ def expand_memberof(g):
 	return H.keys()
 
 
-# An RFC 4514 attribute value without its escapes; a hex pair is one byte of UTF-8. None: not UTF-8
+# The universal character string types of BER that ldapmavis-mt and the Perl back-end decode: the codec of each tag
+BER_STRING = {0x0c: 'utf-8', 0x1e: 'utf-16-be', 0x1c: 'utf-32-be',
+	**dict.fromkeys((0x12, 0x13, 0x16, 0x17, 0x18, 0x1a), 'ascii'),
+	**dict.fromkeys((0x07, 0x14, 0x15, 0x19, 0x1b), 'latin-1')}
+
+
+# One primitive BER element of a character string type (bytes) as a string. None: not valid BER, another type, or more
+# bytes after the element
+def ber_string(ber):
+	if len(ber) < 2 or ber[0] not in BER_STRING:
+		return None
+	n, offset = ber[1], 2
+	if n & 0x80:
+		# as ldapmavis-mt: no indefinite length, a length field of at most 4 bytes
+		offset += n & 0x7f
+		if not 2 < offset <= min(6, len(ber)):
+			return None
+		n = int.from_bytes(ber[2:offset], 'big')
+	if n != len(ber) - offset:
+		return None
+	try:
+		return ber[offset:].decode(BER_STRING[ber[0]])
+	except UnicodeDecodeError:
+		return None
+
+
+# An RFC 4514 attribute value without its escapes; a hex pair is one byte of UTF-8; "#": a BER character string.
+# None: not UTF-8, or not a character string
 def dn_unescape(value):
+	if value.startswith('#'):
+		return ber_string(bytes.fromhex(value[1:])) if re.fullmatch(r'#(?:[0-9A-Fa-f]{2})+', value) else None
 	try:
 		return re.sub(rb'\\([0-9A-Fa-f]{2}|.)', lambda m: bytes.fromhex(m.group(1).decode()) if len(m.group(1)) == 2
 			else m.group(1), value.encode(), flags=re.S).decode()
@@ -376,10 +405,10 @@ def login_uid(uids, user, dn):
 	for u in uids:
 		if u.encode().lower() == user.encode().lower():
 			return u
-	# the uid of the first RDN, also of a multi-valued one; not ldap3 parse_dn(), which refuses "#" in a value
+	# the uid of the first RDN, also of a multi-valued one; not ldap3 parse_dn(), which refuses "#" in a value and an OID
 	rdn = re.match(r'(?:\\.|[^\\,])*', dn, re.S).group()
 	for ava in re.findall(r'(?:\\.|[^\\+])+', rdn, re.S):
-		m = re.match(r'(?i)uid=(.*)', ava, re.S)
+		m = re.match(r'(?i)(?:uid|userid|0\.9\.2342\.19200300\.100\.1\.1)=(.*)', ava, re.S | re.A)
 		if m:
 			value = dn_unescape(m.group(1))
 			return None if value is None else next((u for u in uids if u.encode().lower() == value.encode().lower()), None)

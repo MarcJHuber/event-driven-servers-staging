@@ -3201,29 +3201,87 @@ class LdapPython(LdapTests, DaemonTestCase):
         with open(slapd.log, errors="replace") as f:
             self.assertRegex(f.read(), r"(?i)memberUid=nb\\c2\\a0\)")
 
+    def start_peer(self, name, rdn, uids):
+        """An AdPeer with alice at rdn (bytes; the whole DN if it ends with a backslash), with the uid values uids, and the
+        daemon; returns (peer, daemon, log)."""
+        peer = AdPeer()
+        self.addCleanup(peer.stop)
+        peer.down = False
+        dn = rdn if rdn.endswith(b"\\") else rdn + b",cn=users," + BASE.encode()
+        peer.ALICE = ber(0x64, ber(0x04, dn),
+                         ber(0x30, ber(0x30, ber(0x04, b"sAMAccountName"), ber(0x31, ber(0x04, b"alice"))),
+                             ber(0x30, ber(0x04, b"uid"), ber(0x31, *(ber(0x04, u) for u in uids)))))
+        log = self.capture_stderr(name)
+        env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1", "LDAP_SKIP_POSIXGROUP": "0"}
+        module = self.module(peer.url, setenv(env)).replace("(uid={})", "(sAMAccountName={})")
+        return peer, self.start_daemon(self.GIDS_LOG + "authentication log = gids\n"
+                                       + POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1)), log
+
     def test_posix_member_uid_not_utf8(self):
         """alice has a uid value that is not UTF-8 (slapd refuses it, so a peer gives it): no memberUid search, and
         the back-end continues. Also with the RDN uid=\\FF and the uid value U+FFFD (not the same value)."""
         for case, dn, uids in (("uid", b"cn=alice", (b"\xff",)),
                                ("RDN", b"uid=\\FF", (b"\xff", "\ufffd".encode()))):
             with self.subTest(case=case):
-                peer = AdPeer()
-                self.addCleanup(peer.stop)
-                peer.down = False
-                peer.ALICE = ber(0x64, ber(0x04, dn + b",cn=users," + BASE.encode()),
-                                 ber(0x30, ber(0x30, ber(0x04, b"sAMAccountName"), ber(0x31, ber(0x04, b"alice"))),
-                                     ber(0x30, ber(0x04, b"uid"), ber(0x31, *(ber(0x04, u) for u in uids)))))
-                log = self.capture_stderr("not-utf8-" + case)
-                env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1",
-                       "LDAP_SKIP_POSIXGROUP": "0"}
-                module = self.module(peer.url, setenv(env)).replace("(uid={})", "(sAMAccountName={})")
-                d = self.start_daemon(self.GIDS_LOG + "authentication log = gids\n"
-                                      + POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+                peer, d, log = self.start_peer("not-utf8-" + case, dn, uids)
                 for _ in range(2):
                     self.assert_gids(d, "alice", "")
                 self.assertIn("user alice: no uid value of the entry", self.stderr(log, "user alice: "))
                 self.assertTrue(peer.filters)
                 self.assertEqual([f for f in peer.filters if b"memberUid" in f], [])
+
+    def test_posix_member_uid_of_an_rdn_by_oid_or_ber(self):
+        """The RDN of alice (found by sAMAccountName) gives her uid by the OID or the name userid of uid (ASCII case
+        only), or as a BER hexstring of a character string (RFC 4514), as ldapmavis-mt and the Perl back-end read it.
+        A leading "\\#" stays a "#". A BER value that is not a primitive character string with a one-byte tag, not
+        valid in its type, cut short, too long, with an indefinite length, a length field of more than 4 bytes or
+        bytes after it is no uid: no memberUid search, and the back-end continues. A NUL in the value counts. A
+        backslash at the end of the DN is not part of the value. Each case: the RDN, the uid values of alice, the
+        memberUid value (None: no search)."""
+        for case, rdn, uids, value in (
+                ("OID", b"0.9.2342.19200300.100.1.1=a1", (b"a1",), b"a1"),
+                ("userid", b"UserID=a1", (b"a1",), b"a1"),
+                ("dotless i", "u\u0131d=a1".encode(), (b"a1",), None),
+                ("UTF8String", b"uid=#0C026131", (b"a1",), b"a1"),
+                ("BMPString", b"uid=#1e0400610031", (b"a1",), b"a1"),
+                ("escaped #", b"uid=\\#a1", (b"#a1",), b"#a1"),
+                ("INTEGER", b"uid=#020105", (b"5", b"\x05"), None),
+                ("cut short", b"uid=#0c0561", (b"a",), None),
+                ("tag only", b"uid=#0c", (b"",), None),
+                ("odd number of hex digits", b"uid=#0c0", (b"",), None),
+                ("length above sys.maxsize", b"uid=#0c88ffffffffffffffff61", (b"a",), None),
+                ("long length", b"uid=#0c81026131", (b"a1",), b"a1"),
+                ("IA5String, length field of 4 bytes", b"uid=#1684000000026131", (b"a1",), b"a1"),
+                ("length field of 5 bytes", b"uid=#0c8500000000026131", (b"a1",), None),
+                ("not hex", b"uid=#0c01 61", (b"a", b"#0c01 61"), None),
+                ("long-form tag", b"uid=#1f0c026131", (b"a1",), None),
+                ("TeletexString", b"uid=#1402e931", ("\xe91".encode(),), "\xe91".encode()),
+                ("UniversalString", b"uid=#1c080000006100000031", (b"a1",), b"a1"),
+                ("BMPString surrogate pair", b"uid=#1e04d83dde00", ("\U0001f600".encode(),), "\U0001f600".encode()),
+                ("PrintableString 8 bit", b"uid=#1302e931", (b"\xe91", "\xe91".encode()), None),
+                ("BMPString lone surrogate", b"uid=#1e02d800", ("\ufffd".encode(), b"\xed\xa0\x80"), None),
+                ("UTF8String overlong", b"uid=#0c02c080", (b"\0", b"\xc0\x80"), None),
+                ("UTF8String not UTF-8", b"uid=#0c0261ff", (b"a", "a\ufffd".encode()), None),
+                ("bytes after it", b"uid=#0c0261310000", (b"a1",), None),
+                ("indefinite length", b"uid=#0c80", (b"",), None),
+                ("NUL", b"uid=#0c03610062", (b"a\0b",), b"a\0b"),
+                ("NUL, differs after it", b"uid=#0c03610062", (b"a\0c",), None),
+                ("constructed", b"uid=#2c030c0161", (b"a", b"\x0c\x01a"), None),
+                ("constructed, indefinite length", b"uid=#2c800c01610000", (b"a",), None),
+                ("empty, indefinite length", b"uid=#0c800000", (b"",), None),
+                ("SET, length field of 5 bytes", b"uid=#31850000000006310011000080", (b"a",), None),
+                ("constructed BIT STRING", b"uid=#2330e90000d8", (b"a",), None),
+                ("backslash at the end of the DN", b"uid=#0c0161\\", (b"a",), b"a")):
+            with self.subTest(case=case):
+                peer, d, log = self.start_peer("rdn-" + re.sub(r"\W+", "-", case), rdn, uids)
+                self.assert_gids(d, "alice", "")
+                searched = [f for f in peer.filters if b"memberUid" in f]
+                if value is None:
+                    self.assertEqual(searched, [])
+                    self.assertIn("user alice: no uid value of the entry", self.stderr(log, "user alice: "))
+                else:
+                    self.assertEqual(len(searched), 1, peer.filters)
+                    self.assertIn(ber(0xA3, ber(0x04, b"memberUid"), ber(0x04, value)), searched[0])
 
     def test_posix_primary_gid_of_two_groups(self):
         """Two posixGroups have the primary gid of rex: both count with each name, as the system gives the gid all."""
