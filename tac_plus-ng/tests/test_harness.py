@@ -34,9 +34,11 @@ show that a crash had been looked for.
 
 import ast
 import contextlib
+import errno
 import glob
 import io
 import os
+import resource
 import select
 import shlex
 import shutil
@@ -49,7 +51,8 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError, detect, needs_loopback_net, sanitizers
+from tactest import (LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError, detect, needs_loopback_net,
+                     needs_udp_diag, sanitizers)
 from tactest import daemon
 from tactest.daemon import endpoint, fstat_bound, proc_stat, sockstat_listening
 
@@ -531,6 +534,168 @@ def test_port():
                 self.assertEqual([ports.take("127.0.0.1", kind) for _ in range(3)], [free] * 3)
 
 
+@needs_udp_diag
+class UdpSockets(unittest.TestCase):
+    """daemon.udp_sockets() shows the UDP sockets of one port, also while other UDP sockets of the host close."""
+
+    CHURN = """import socket, time
+end = time.monotonic() + %f
+while time.monotonic() < end:
+    socks = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(200)]
+    for s in socks:
+        s.bind(("127.0.0.1", 0))
+    for s in socks:
+        s.close()
+"""
+
+    @staticmethod
+    def share_port(s):
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if not LINUX:   # the BSDs share a UDP port only between SO_REUSEPORT sockets, as spawnd sets them
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+
+    def test_remote_and_receive_queue(self):
+        for address in ("127.0.0.1", "::1") if daemon.ipv6_available() else ("127.0.0.1",):
+            family = socket.AF_INET6 if ":" in address else socket.AF_INET
+            with self.subTest(address=address), socket.socket(family, socket.SOCK_DGRAM) as listener, \
+                    socket.socket(family, socket.SOCK_DGRAM) as client:
+                self.share_port(listener)
+                listener.bind((address, 0))
+                port = listener.getsockname()[1]
+                client.bind((address, 0))
+                client.sendto(b"x", (address, port))
+                with socket.socket(family, socket.SOCK_DGRAM) as reply:
+                    self.share_port(reply)
+                    reply.bind((address, port))
+                    reply.connect(client.getsockname()[:2])
+                    found = sorted(daemon.udp_sockets(address, port), key=lambda s: s[0] is not None)
+                self.assertEqual([remote for remote, _ in found], [None, client.getsockname()[:2]])
+                self.assertGreater(found[0][1], 0, "the datagram waits on the listener")
+                self.assertEqual(found[1][1], 0)
+
+    def test_each_spelling_of_the_address(self):
+        if not daemon.ipv6_available():
+            self.skipTest("no IPv6")
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as listener:
+            listener.bind(("::1", 0))
+            self.assertEqual(daemon.udp_sockets("0:0:0:0:0:0:0:1", listener.getsockname()[1]), [(None, 0)])
+
+    @unittest.skipUnless(LINUX, "sock_diag")
+    def test_error_of_the_dump(self):
+        """The kernel reports a protocol without sock_diag in NLMSG_DONE, as for UDP without CONFIG_INET_UDP_DIAG."""
+        with self.assertRaises(OSError) as e:
+            daemon.sock_diag("127.0.0.1", 1, 253)    # 253: RFC 3692 experiment, no sock_diag handler
+        self.assertEqual(e.exception.errno, errno.ENOENT)
+
+    @unittest.skipUnless(LINUX, "sock_diag")
+    def test_missing_protocol(self):
+        self.assertIsNone(daemon.sock_diag_missing(socket.IPPROTO_UDP))
+        self.assertIn("protocol 253", daemon.sock_diag_missing(253))
+
+    def test_port_with_many_sockets(self):
+        """The sockets of one port fill more than one sock_diag message on Linux."""
+        count = 200
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft < count + 100:
+            if hard != resource.RLIM_INFINITY and hard < count + 100:
+                self.skipTest("open file limit %d" % hard)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (count + 100, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        port = None
+        for _ in range(count):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.addCleanup(s.close)
+            self.share_port(s)
+            s.bind(("127.0.0.1", port or 0))
+            port = s.getsockname()[1]
+        self.assertEqual(daemon.udp_sockets("127.0.0.1", port), [(None, 0)] * count)
+
+    def test_each_listener_while_other_sockets_close(self):
+        """/proc/net/udp comes in parts: a socket that closes before the read position moves the rest, and a row is lost."""
+        seconds = 1.5
+        churn = [subprocess.Popen([sys.executable, "-c", self.CHURN % seconds]) for _ in range(4)]
+        for p in churn:
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+        listeners = []
+        for _ in range(8):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.addCleanup(s.close)
+            s.bind(("127.0.0.1", 0))
+            listeners.append(s.getsockname()[1])
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            for port in listeners:
+                self.assertEqual(daemon.udp_sockets("127.0.0.1", port), [(None, 0)], "port %d" % port)
+
+
+@unittest.skipUnless(LINUX, "sock_diag")
+class UdpDiagProbe(unittest.TestCase):
+    """The probe for UDP sock_diag runs for the tests that list UDP sockets, and only for them."""
+
+    DENIED = """import errno, socket, sys
+class Denied(socket.socket):
+    def __init__(self, family=-1, *args, **kw):
+        if family == socket.AF_NETLINK:     # as in a sandbox without netlink
+            raise PermissionError(errno.EPERM, "netlink denied")
+        super().__init__(family, *args, **kw)
+socket.socket = Denied
+sys.path.insert(0, %r)
+import tactest
+"""
+
+    FULL_PORT = """import socket, sys
+socks = []
+for _ in range(100):     # more than one sock_diag message
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("0.0.0.0", 1))  # no local address: in a new namespace, lo is down
+    socks.append(s)
+sys.path.insert(0, %r)
+from tactest import daemon
+print(daemon.sock_diag_missing(socket.IPPROTO_UDP))
+"""
+
+    def test_import_without_netlink(self):
+        p = subprocess.run([sys.executable, "-c", self.DENIED % daemon.TESTS], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=60, check=False)
+        self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
+
+    def test_skip_without_udp_diag(self):
+        """needs_udp_diag skips a test method and a test class where the kernel has no UDP sock_diag."""
+        ran = []
+
+        class Method(unittest.TestCase):
+            @needs_udp_diag
+            def test(self):
+                ran.append(self)
+
+        @needs_udp_diag
+        class Class(unittest.TestCase):
+            def test(self):
+                ran.append(self)
+
+        no_handler = daemon.sock_diag_missing(253)  # the answer of the kernel for a protocol without a handler
+        result = unittest.TestResult()
+        with mock.patch.object(daemon, "sock_diag_missing", lambda protocol: no_handler):
+            unittest.TestSuite([Method("test"), Class("test")]).run(result)
+        self.assertEqual(ran, [])
+        self.assertEqual([reason for _, reason in result.skipped],
+                         ["%s: the kernel needs CONFIG_INET_UDP_DIAG" % no_handler] * 2)
+
+    @unittest.skipUnless(shutil.which("unshare"), "no unshare(1)")
+    def test_probe_of_a_full_port(self):
+        """The sockets of the probed port can fill more than one sock_diag message."""
+        unshare = ["unshare", "--user", "--net", "--map-root-user"]
+        if subprocess.run(unshare + ["true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+                          check=False).returncode:
+            self.skipTest("no user and network namespace here")
+        p = subprocess.run(unshare + [sys.executable, "-c", self.FULL_PORT % daemon.TESTS], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=60, check=False)
+        self.assertEqual(p.stdout.decode("utf-8", "replace"), "%s\n" % daemon.sock_diag_missing(socket.IPPROTO_UDP),
+                         p.stderr.decode("utf-8", "replace"))
+
+
 class Sanitizers(unittest.TestCase):
     """sanitizers(program) reads the binary of that program: a back-end can have other sanitizers than the daemon."""
 
@@ -593,6 +758,19 @@ root     tac_plus-ng  1234    8* internet dgram udp 127.0.0.1:1812
 """
 
 
+# the format of FreeBSD netstat(1) "-an -W -p udp" (inet.c protopr()), written from the source, not captured
+NETSTAT = """Active Internet connections (including servers)
+Proto Recv-Q Send-Q Local Address                                 Foreign Address                               (state)
+udp4       0      0 127.0.0.1.1812                                127.0.0.6.51234
+udp4     300      0 127.0.0.1.1812                                *.*
+udp4       0      0 127.0.0.2.1812                                *.*
+udp4       0      0 127.0.0.1.18120                               *.*
+udp6       0      0 ::1.1812                                      *.*
+udp6       0      0 fe80::1%lo0.1812                              *.*
+udp46      0      0 *.1812                                        *.*
+"""
+
+
 class BsdListeners(unittest.TestCase):
     """Off Linux, Daemon._listening() reads the TCP sockets of spawnd from sockstat (FreeBSD) or fstat (OpenBSD)."""
 
@@ -610,6 +788,14 @@ class BsdListeners(unittest.TestCase):
 
     def test_fstat_without_connected_sockets(self):
         self.assertEqual(fstat_bound(self.rows(FSTAT)), {("127.0.0.1", 49000), ("::1", 49000)})
+
+    def test_netstat_udp(self):
+        """FreeBSD udp_sockets(): only the sockets bound to this address and port, any spelling of the address."""
+        rows = self.rows(NETSTAT)
+        self.assertEqual(daemon.netstat_udp(rows, "127.0.0.1", 1812), [(("127.0.0.6", 51234), 0), (None, 300)])
+        self.assertEqual(daemon.netstat_udp(rows, "0:0:0:0:0:0:0:1", 1812), [(None, 0)])
+        self.assertEqual(daemon.netstat_udp(rows, "fe80::1", 1812), [(None, 0)])
+        self.assertEqual(daemon.netstat_udp(rows, "127.0.0.3", 1812), [])
 
 
 class ScratchFiles(unittest.TestCase):

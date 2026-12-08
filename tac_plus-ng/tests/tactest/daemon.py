@@ -42,6 +42,7 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -402,6 +403,104 @@ def tcp_fds(pid):
 
 
 TCP_LISTEN = "0A"
+
+
+NETLINK_SOCK_DIAG, SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST, NLM_F_DUMP, NLMSG_ERROR, NLMSG_DONE = 4, 20, 1, 0x300, 2, 3
+
+
+def udp_sockets(address, port):
+    """[(remote (address, port) or None if not connected, receive queue)] of the UDP sockets on address and port.
+
+    Linux: sock_diag lists the sockets of one port under one lock; /proc/net/udp can lose a row (see
+    test_harness.UdpSockets). FreeBSD: netstat gets all sockets in one sysctl.
+    """
+    if LINUX:
+        return sock_diag(address, port, socket.IPPROTO_UDP)
+    if sys.platform.startswith("freebsd"):
+        return netstat_udp(command_rows(["netstat", "-an", "-W", "-p", "udp"]), address, port)
+    raise DaemonError("no way to list the UDP sockets of a port on %s" % sys.platform)
+
+
+def netstat_udp(rows, address, port):
+    """udp_sockets() from FreeBSD "netstat -an -W -p udp": Proto Recv-Q Send-Q Local Foreign, port after the last dot."""
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    packed = socket.inet_pton(family, address)
+
+    def same(host):
+        try:
+            return socket.inet_pton(family, host.split("%")[0]) == packed
+        except OSError:     # "*" or the other family
+            return False
+    found = []
+    for f in rows:
+        if len(f) < 5 or not f[0].startswith("udp"):
+            continue
+        local, _, local_port = f[3].rpartition(".")
+        if local_port == str(port) and same(local):
+            remote, _, remote_port = f[4].rpartition(".")
+            found.append((None if f[4] == "*.*" else (remote, int(remote_port)), int(f[1])))
+    return found
+
+
+def sock_diag(address, port, protocol):
+    """udp_sockets() for the IP protocol number protocol."""
+    found, parts = _sock_diag_dump(address, port, protocol)
+    if parts == 1:
+        return found
+    for _ in range(10):     # the kernel let go of the lock between two parts: dump until two dumps agree
+        again, _ = _sock_diag_dump(address, port, protocol)
+        if sorted(again, key=repr) == sorted(found, key=repr):
+            return again
+        found = again
+    raise DaemonError("the sockets of port %d changed in each of 10 sock_diag dumps" % port)
+
+
+def _sock_diag_dump(address, port, protocol):
+    """(sock_diag() list, number of recv() parts) of one dump."""
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    size = 4 if family == socket.AF_INET else 16
+    packed = socket.inet_pton(family, address)     # inet_ntop() gives one spelling of an IPv6 address only
+    # inet_diag_req_v2: all states, inet_diag_sockid with only the local port, no cookie
+    req = struct.pack("=BBBBI", family, protocol, 0, 0, 0xFFFFFFFF) \
+        + struct.pack("!HH16s16s", port, 0, b"", b"") + struct.pack("=III", 0, 0xFFFFFFFF, 0xFFFFFFFF)
+    found, parts = [], 0
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG) as nl:
+        nl.send(struct.pack("=IHHII", 16 + len(req), SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, 1, 0) + req)
+        while True:
+            data, offset = nl.recv(65536), 0
+            while offset < len(data):
+                length, kind = struct.unpack_from("=IH", data, offset)
+                if kind == NLMSG_DONE:
+                    error = -struct.unpack_from("=i", data, offset + 16)[0]
+                    if error:   # for example no sock_diag handler for protocol
+                        raise OSError(error, "sock_diag: %s" % os.strerror(error))
+                    return found, parts + 1
+                if kind == NLMSG_ERROR:
+                    error = -struct.unpack_from("=i", data, offset + 16)[0]
+                    raise OSError(error, "sock_diag: %s" % os.strerror(error))
+                # inet_diag_msg: family, state, timer, retrans, sockid, expires, rqueue
+                src, dst = struct.unpack_from("16s16s", data, offset + 24)
+                remote_port, = struct.unpack_from("!H", data, offset + 22)
+                rqueue, = struct.unpack_from("=I", data, offset + 72)
+                if src[:size] == packed:
+                    remote = (socket.inet_ntop(family, dst[:size]), remote_port) if remote_port else None
+                    found.append((remote, rqueue))
+                offset += (length + 3) & ~3
+            parts += 1
+
+
+@functools.cache
+def sock_diag_missing(protocol):
+    """Why sock_diag cannot list the sockets of the IP protocol number protocol here, or None if it can."""
+    if not LINUX:
+        return "sock_diag is Linux only"
+    try:
+        _sock_diag_dump("127.0.0.1", 1, protocol)
+    except OSError as e:
+        if e.errno not in (errno.ENOENT, errno.EPROTONOSUPPORT):
+            raise
+        return "the kernel has no sock_diag for IP protocol %d (%s)" % (protocol, e)
+    return None
 
 
 def command_rows(argv):
