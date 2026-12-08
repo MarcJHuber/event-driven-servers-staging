@@ -211,7 +211,6 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 	    av_set(avc, AV_A_PASSWORD_NEW, session->password_new);
     }
 
-
     if (!strcmp(type, AV_V_TACTYPE_CHAP)) {
 	if (session->chap.challenge_len && session->chap.response_len) {
 	    char buf[((session->chap.challenge_len + session->chap.response_len) << 1) + 5];
@@ -324,8 +323,6 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 {
     char *t, *result = NULL;
     tac_realm *r = session->ctx->realm;
-    while (r && (r->mcx != session->mavis_data->mcx))
-	r = r->parent;
 
     session->mavisauth_res = S_unknown;
 

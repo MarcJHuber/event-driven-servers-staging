@@ -791,15 +791,9 @@ tac_user *lookup_user(tac_session *session)
     if (!session->username.len)
 	return NULL;
     tac_user user = {.name = session->username };
-    if (!session->mavis_data) {
-	session->mavis_data = mem_alloc(session->mem, sizeof(struct mavis_data));
-	session->mavis_data->mcx = lookup_mcx(session);
-    }
     for (tac_realm * r = session->ctx->realm; r && !res; r = r->parent) {
 	if (r->usertable)
 	    res = RB_lookup(r->usertable, &user);
-	if (res && res->dynamic && (r->mcx != session->mavis_data->mcx))
-	    res = NULL;
 	if (!res && r->aliastable) {
 	    tac_alias *a = RB_lookup(r->aliastable, &user);
 	    if (a)
@@ -870,21 +864,16 @@ struct rad_dacl *lookup_dacl(char *name, tac_session *session)
 {
     struct rad_dacl *res = NULL;
     struct rad_dacl dacl = {.name.txt = name,.name.len = strlen(name) };
-    if (!session->mavis_data) {
-	session->mavis_data = mem_alloc(session->mem, sizeof(struct mavis_data));
-	session->mavis_data->mcx = lookup_mcx(session);
-    }
     for (tac_realm *r = session->ctx->realm; r; r = r->parent) {
 	if (r->dacls)
 	    res = RB_lookup(r->dacls, &dacl);
-	if (res && res->dynamic && (r->mcx != session->mavis_data->mcx))
-	    res = NULL;
 	if (res && res->dynamic && res->dynamic < io_now.tv_sec) {
 	    RB_search_and_delete(r->dacls, res);
-	    res = NULL;
+	    return NULL;
 	}
+	return res;
     }
-    return res;
+    return NULL;
 }
 
 static struct mavis_timespec *lookup_timespec(char *name, tac_realm *r, tac_user *user)
@@ -6498,12 +6487,16 @@ static tac_group *lookup_group(char *name, tac_realm *r)
 
 mavis_ctx *lookup_mcx(tac_session *session)
 {
+    enum token verdict = S_unknown;
     tac_realm *r = session->ctx->realm;
-    for (; r; r = r->parent)
-	if (r->mcx) {
-	    if (!r->mavis_backend_acl || (S_permit == eval_tac_acl(session, r->mavis_backend_acl, S_realm)))
-		return r->mcx;
-	}
+    for (; r; r = r->parent) {
+	if (verdict != S_permit && r->mavis_backend_acl)
+	    verdict = eval_tac_acl(session, r->mavis_backend_acl, S_realm);
+	if (verdict == S_deny)
+	    return NULL;
+	if (r->mcx && (verdict == S_permit || !r->mavis_backend_acl))
+	    return r->mcx;
+    }
     return NULL;
 }
 
