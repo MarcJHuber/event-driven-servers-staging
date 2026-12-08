@@ -105,7 +105,7 @@ include $nis
 include $tacacs
 include $memberof
 $modules
-sizelimit unlimited
+sizelimit $sizelimit
 $tls
 pidfile $pidfile
 argsfile $argsfile
@@ -410,11 +410,12 @@ def libldap_tls_package():
 class Slapd:
     """slapd on 127.0.0.1, configuration and database in directory/"slapd data" (the blank tests the quoting)."""
 
-    def __init__(self, directory, entries="", tls="", starttls=False, root_dse="by * read", access=ACCESS, *, acl=""):
+    def __init__(self, directory, entries="", tls="", starttls=False, root_dse="by * read", access=ACCESS, *, acl="",
+                 sizelimit="unlimited"):
         """entries: more LDIF entries; tls: TLS lines for slapd.conf, with them slapd listens on ldaps:// only, or on
         ldap:// for StartTLS; root_dse: the "by" clauses of the root DSE.
 
-        access: the global access lines of slapd.conf; acl: see slapd.conf.
+        access: the global access lines of slapd.conf; acl, sizelimit: see slapd.conf.
         """
         self.scheme = "ldaps" if tls and not starttls else "ldap"
         directory = os.path.join(directory, "slapd data")
@@ -433,7 +434,7 @@ class Slapd:
                      db=os.path.join(directory, "db"), memberof=os.path.join(directory, "memberof.schema"))
         with open(self.conf, "w") as f:
             f.write(SLAPD_CONF.substitute({k: slapd_arg(v) for k, v in paths.items()}, modules=modules(), tls=tls,
-                                          root_dse=root_dse, access=access, base=BASE, acl=acl))
+                                          root_dse=root_dse, access=access, base=BASE, acl=acl, sizelimit=sizelimit))
         with open(paths["memberof"], "w") as f:
             f.write(MEMBEROF_SCHEMA)
         os.mkdir(os.path.join(directory, "db"))
@@ -849,9 +850,13 @@ $module
 	group staff { }
 	group ops { }
 	group people { }
+	group dev { }
 	ruleset {
 		rule ou {
 			script { if (member == ops && member == people) { motd banner = "ops in people\\n" permit } }
+		}
+		rule posix {
+			script { if (member == ops && member == dev) { motd banner = "ops and dev\\n" permit } }
 		}
 		rule wide {
 			script { if (memberof == "cn=wide-$last,ou=groups,$base") { motd banner = "wide\\n" permit } }
@@ -915,11 +920,12 @@ class LdapHarness:
         return (f"TLSCACertificateFile {slapd_arg(ca.cert)}\nTLSCertificateFile {slapd_arg(ca.server[0])}\n"
                 f"TLSCertificateKeyFile {slapd_arg(ca.server[1])}\n{more}")
 
-    def slapd(self, ldif="", tls="", starttls=False, root_dse="by * read", access=ACCESS, *, acl=""):
-        """A running slapd; ldif: more entries, tls, starttls, root_dse, access, acl: see Slapd."""
+    def slapd(self, ldif="", tls="", starttls=False, root_dse="by * read", access=ACCESS, *, acl="",
+              sizelimit="unlimited"):
+        """A running slapd; ldif: more entries, tls, starttls, root_dse, access, acl, sizelimit: see Slapd."""
         # a directory of its own for every slapd: a test may start more than one
         slapd = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))), ldif,
-                      tls, starttls, root_dse, access, acl=acl)
+                      tls, starttls, root_dse, access, acl=acl, sizelimit=sizelimit)
         self.addCleanup(slapd.stop)
         slapd.start()
         return slapd
@@ -986,14 +992,14 @@ class LdapTests(LdapHarness):
             self.assertEqual(slapd.binds(), [])
 
     def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", access=ACCESS, settings="",
-              check=True, *, acl="", module_config="", **env):
-        """Start slapd (ldif, tls, starttls, root_dse, access, acl: see slapd()) and the daemon; settings, policy:
-        tac_plus-ng lines before and after the policy.
+              check=True, *, acl="", sizelimit="unlimited", module_config="", **env):
+        """Start slapd (ldif, tls, starttls, root_dse, access, acl, sizelimit: see slapd()) and the daemon; settings,
+        policy: tac_plus-ng lines before and after the policy.
 
         env: of the back-end; None unsets a variable (LDAP_USER=None: no bind as LDAP_USER). module_config adds
         module lines after env.
         """
-        slapd = self.slapd(ldif, tls, starttls, root_dse, access, acl=acl)
+        slapd = self.slapd(ldif, tls, starttls, root_dse, access, acl=acl, sizelimit=sizelimit)
         env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", **env}
         extra = setenv(env) + module_config
         body = settings + POLICY.substitute(module=self.module(slapd.url, extra), staff=STAFF,
@@ -1298,9 +1304,58 @@ member: cn=xylophone,ou=groups,$base
                     self.assertEqual((r.status_name, r.server_msg), ("PASS", motd), r)
 
 
+class LdapPosixTests:
+    """Checks shared by the C and Perl LDAP back-ends."""
+
+    def test_posix_groups(self):
+        """kim: primary gid 1000, memberUid in ops (1002) and dev (1001); GIDS: 1000, then the server order."""
+        ldif = person("kim", "objectClass: posixAccount\nuidNumber: 2000\ngidNumber: 1000\nhomeDirectory: /home/kim\n")
+        for name, gid in (("ops", 1002), ("dev", 1001)):
+            ldif += (f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\ngidNumber: {gid}\n"
+                     "memberUid: kim\n")
+        log = 'log gids { destination = "$tmp/gids.log" authentication format = "$${user} gids=$${gids}" }\n'
+        _, d = self.start(ldif=ldif, policy="\t" + log + "\tauthentication log = gids\n")
+        with d.connect() as c:
+            r = c.ascii_login("kim", "kimpw")
+        self.assertIn("kim gids=1000,1002,1001\n", d.wait_log("gids", "kim gids="))
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops and dev\n"), r)
+
+    def test_posix_unique_primary_group(self):
+        """The unique primary group contributes its name without a memberUid attribute."""
+        ldif = person("pat", "objectClass: posixAccount\nuidNumber: 2002\ngidNumber: 1004\nhomeDirectory: /home/pat\n")
+        ldif += f"""
+dn: cn=ops,ou=groups,{BASE}
+objectClass: posixGroup
+cn: ops
+gidNumber: 1004
+
+dn: cn=dev,ou=groups,{BASE}
+objectClass: posixGroup
+cn: dev
+gidNumber: 1001
+memberUid: pat
+"""
+        _, d = self.start(ldif=ldif)
+        with d.connect() as c:
+            r = c.ascii_login("pat", "patpw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops and dev\n"), r)
+
+    def test_posix_primary_group_of_a_truncated_search(self):
+        """lee: two groups ops have the primary gid 1003, slapd returns one with sizeLimitExceeded: no group ops."""
+        ldif = person("lee", "objectClass: posixAccount\nuidNumber: 2001\ngidNumber: 1003\nhomeDirectory: /home/lee\n")
+        ldif += f"\ndn: ou=other,{BASE}\nobjectClass: organizationalUnit\nou: other\n"
+        for ou in ("groups", "other"):
+            ldif += f"\ndn: cn=ops,ou={ou},{BASE}\nobjectClass: posixGroup\ncn: ops\ngidNumber: 1003\n"
+        ldif += f"\ndn: cn=dev,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: dev\ngidNumber: 1001\nmemberUid: lee\n"
+        _, d = self.start(ldif=ldif, sizelimit=1)
+        with d.connect() as c:
+            r = c.ascii_login("lee", "leepw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
+
+
 @unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
 @unittest.skipUnless(os.path.exists(LDAPMAVIS), "the build has no ldapmavis-mt (OpenLDAP or pthreads missing)")
-class LdapMt(LdapTests, DaemonTestCase):
+class LdapMt(LdapPosixTests, LdapTests, DaemonTestCase):
     CONFIG = None
     LITERAL_STAR_USER = "PASS"
     NO_CHECK = (("LDAP_OPT_X_TLS_REQUIRE_CERT", "LDAP_OPT_X_TLS_NEVER"),)
@@ -1738,7 +1793,7 @@ class Libldap(unittest.TestCase):
 
 @unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
 @unittest.skipUnless(perl_ldap(), "no Net::LDAP or IO::Socket::SSL for Perl")
-class LdapPerl(LdapTests, DaemonTestCase):
+class LdapPerl(LdapPosixTests, LdapTests, DaemonTestCase):
     CONFIG = None
     LITERAL_STAR_USER = "FAIL"      # the Perl back-end refuses a user name with "*" before the search
     NO_CHECK = (("TLS_OPTIONS", "verify => 'none'"),)
@@ -1756,12 +1811,13 @@ class LdapPerl(LdapTests, DaemonTestCase):
         return MODULE.substitute(module="external", url=url, base=BASE, uid="%s", extra=extra,
                                  exec=perl_exec(self, LDAP_PERL, self.stderr_log))
 
-    def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", acl="", *, module_config="",
-              **env):
+    def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", acl="", *, sizelimit="unlimited",
+              module_config="", **env):
         """LdapTests.start(); a slapd without TLS gets LDAP_SKIP_STARTTLS=1, unless env sets it (None: not set)."""
         if not tls:
             env.setdefault("LDAP_SKIP_STARTTLS", "1")
-        return super().start(ldif, policy, tls, starttls, root_dse, acl=acl, module_config=module_config, **env)
+        return super().start(ldif, policy, tls, starttls, root_dse, acl=acl, sizelimit=sizelimit,
+                             module_config=module_config, **env)
 
     def test_authorize_only_passes_credentials_to_the_next_backend(self):
         slapd, d = self.start(policy=Stub.module(childs=(1, 1)), FLAG_AUTHORIZE_ONLY="1")
