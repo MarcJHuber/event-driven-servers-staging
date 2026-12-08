@@ -803,6 +803,9 @@ tac_user *lookup_user(tac_session *session)
 	    RB_search_and_delete(r->usertable, res);
 	    res = NULL;
 	}
+	// MAVIS answers are cached in the session realm
+	if (res && res->dynamic && r != session->ctx->realm)
+	    res = NULL;
     }
     return res;
 }
@@ -865,15 +868,14 @@ struct rad_dacl *lookup_dacl(char *name, tac_session *session)
     struct rad_dacl *res = NULL;
     struct rad_dacl dacl = {.name.txt = name,.name.len = strlen(name) };
     for (tac_realm *r = session->ctx->realm; r; r = r->parent) {
-	if (r->dacls)
-	    res = RB_lookup(r->dacls, &dacl);
-	if (res && res->dynamic && res->dynamic < io_now.tv_sec) {
+	if (!r->dacls || !(res = RB_lookup(r->dacls, &dacl)))
+	    continue;
+	if (res->dynamic && res->dynamic < io_now.tv_sec) {
 	    RB_search_and_delete(r->dacls, res);
-	    return NULL;
+	    res = NULL;
 	}
-	return res;
     }
-    return NULL;
+    return res;
 }
 
 static struct mavis_timespec *lookup_timespec(char *name, tac_realm *r, tac_user *user)

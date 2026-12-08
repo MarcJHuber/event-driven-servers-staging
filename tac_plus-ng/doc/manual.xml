@@ -2076,7 +2076,9 @@ mavis user filter = __internal__username_acl__ </screen>
               <literal>mavis backend acl =</literal>
               <emphasis>acl</emphasis>
             </para>
-            <para>A MAVIS backend configured at the current realm will be skipped unless the ACL specified returns <literal>permit</literal>.</para>
+            <para>An ACL in a realm without a module now controls the module of the parent realm.</para>
+            <para>A deny gives no backend at all. There is no fallback to the module of a parent realm, also when the realm has its own module.</para>
+            <para>A permit in a child realm stops the check of the ACL of the parent realm.</para>
           </listitem>
         </itemizedlist>
       </section>
