@@ -873,9 +873,11 @@ struct rad_dacl *lookup_dacl(char *name, tac_session *session)
 	if (res->dynamic && res->dynamic < io_now.tv_sec) {
 	    RB_search_and_delete(r->dacls, res);
 	    res = NULL;
+	    continue;
 	}
+	return NULL,
     }
-    return res;
+    return NULL;
 }
 
 static struct mavis_timespec *lookup_timespec(char *name, tac_realm *r, tac_user *user)
