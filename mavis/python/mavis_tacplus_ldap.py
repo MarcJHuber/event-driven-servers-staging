@@ -137,6 +137,8 @@ LDAP_SKIP_STARTTLS
 
 LDAP_NESTED_GROUP_DEPTH
 	Limit nested group lookups to the given value. Unlimited if unset.
+	A value that is not a non-negative integer stops the back-end with
+	a message on stderr.
 	Example: 2
 
 LDAP_SKIP_MEMBEROF
@@ -193,7 +195,15 @@ memberof_filter = re.compile('(?i)' + eval_env('LDAP_MEMBEROF_FILTER', '.'))
 eval_env('LDAP_TACMEMBER', 'tacMember')
 ou_regex = re.compile('(?i)^ou=(.+)$')
 eval_env('LDAP_TACMEMBER_MAP_OU', None)
-eval_env('LDAP_NESTED_GROUP_DEPTH', None)
+# an empty value is invalid, not unset
+LDAP_NESTED_GROUP_DEPTH = ldap_nested_group_depth = os.getenv('LDAP_NESTED_GROUP_DEPTH')
+if ldap_nested_group_depth is not None:
+	try:
+		ldap_nested_group_depth = int(ldap_nested_group_depth)
+	except ValueError:
+		ldap_nested_group_depth = -1
+	if ldap_nested_group_depth < 0:
+		sys.exit("invalid LDAP_NESTED_GROUP_DEPTH: {!r} (a non-negative integer)".format(LDAP_NESTED_GROUP_DEPTH))
 eval_env('LDAP_SKIP_MEMBEROF', None)
 eval_env('LDAP_SKIP_POSIXGROUP', None)
 eval_env('LDAP_SKIP_GROUPOFNAMES', None)
@@ -310,7 +320,7 @@ def group_search(missing=False, **kwargs):
 def expand_groupOfNames(g):
 	H = { }
 	def expand_groupOfNames_sub(m, depth):
-		if LDAP_NESTED_GROUP_DEPTH is not None and int(LDAP_NESTED_GROUP_DEPTH) <= depth:
+		if ldap_nested_group_depth is not None and ldap_nested_group_depth <= depth:
 			return [ ]
 		if ((not m in H) and ((m is g) or memberof_regex.match(m))):
 			if not m is g:
@@ -328,14 +338,14 @@ def expand_groupOfNames(g):
 def expand_memberof(g):
 	H = { }
 	level, depth = dict.fromkeys(g), 0
-	while level and (LDAP_NESTED_GROUP_DEPTH is None or depth < int(LDAP_NESTED_GROUP_DEPTH)):
+	while level and (ldap_nested_group_depth is None or depth < ldap_nested_group_depth):
 		parents = { }
 		for m in level:
 			if m in H or not memberof_regex.match(m) or not memberof_filter.match(m):
 				continue
 			H[m] = True
 			# no search for the parents of a group at the depth limit, as ldapmavis-mt
-			if LDAP_NESTED_GROUP_DEPTH is not None and int(LDAP_NESTED_GROUP_DEPTH) <= depth + 1:
+			if ldap_nested_group_depth is not None and ldap_nested_group_depth <= depth + 1:
 				continue
 			group_search(missing=True, search_base = m, search_filter = '(objectclass=*)',
 				search_scope=ldap3.BASE, attributes = ['memberOf'])
