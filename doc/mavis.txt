@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: b4b9a6f7bdcd0d39a18271ea70b8eebe9b9f62db $
+   $Id: 3ec232a4733546c508d0355d05b1908245f198c3 $
      __________________________________________________________
 
    Table of Contents
@@ -564,7 +564,10 @@ cache expire FTP = 0
        Set environment variables.
        If you set a variable more than once, the last value
        applies.
-       In tac_plus-ng context the value can be type6 encoded.
+       A build of tac_plus-ng with OpenSSL can decrypt type 6 and
+       tacng-crypt values. See the tac_plus-ng manual for key
+       placement and what happens when a value cannot be
+       decrypted.
      * exec = Path Arguments ...
        Set path and arguments (including argv[0]) of the
        authentication program. It's recommended to enclose the
@@ -606,7 +609,10 @@ ename"
        Set environment variables.
        If you set a variable more than once, the last value
        applies.
-       In tac_plus-ng context the value can be type6 encoded.
+       A build of tac_plus-ng with OpenSSL can decrypt type 6 and
+       tacng-crypt values. See the tac_plus-ng manual for key
+       placement and what happens when a value cannot be
+       decrypted.
      * exec = Path Arguments ...
        Set path and arguments (including argv[0]) of the
        authentication program. It's recommended to enclose the
