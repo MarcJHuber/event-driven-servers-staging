@@ -875,7 +875,7 @@ struct rad_dacl *lookup_dacl(char *name, tac_session *session)
 	    res = NULL;
 	    continue;
 	}
-	return NULL;
+	return res;
     }
     return NULL;
 }
