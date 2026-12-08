@@ -33,13 +33,16 @@ master's process group with setsid(), so killpg() can't reach them.
 """
 
 import errno
+import functools
 import glob
 import os
+import random
 import re
 import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -171,18 +174,103 @@ def scratch_dir(name):
     return tempfile.mkdtemp(prefix="tactest-%s-" % name, dir=base or None)
 
 
-def free_port(address):
-    family = socket.AF_INET6 if ":" in address else socket.AF_INET
-    with socket.socket(family, socket.SOCK_STREAM) as s:
-        s.bind((address, 0))
-        return s.getsockname()[1]
+# --- ports -------------------------------------------------------------------
+
+EPHEMERAL = "/proc/sys/net/ipv4/ip_local_port_range"
+UNPRIVILEGED = "/proc/sys/net/ipv4/ip_unprivileged_port_start"
+EPHEMERAL_SYSCTL = {"freebsd": ("net.inet.ip.portrange.first", "net.inet.ip.portrange.last"),
+                    "darwin": ("net.inet.ip.portrange.first", "net.inet.ip.portrange.last"),
+                    "openbsd": ("net.inet.ip.portfirst", "net.inet.ip.portlast")}
+FALLBACK_PORTS = range(2000, 10000)     # only when sysctl fails: below the ephemeral ranges of FreeBSD and macOS
 
 
-def free_udp_port(address):
-    family = socket.AF_INET6 if ":" in address else socket.AF_INET
-    with socket.socket(family, socket.SOCK_DGRAM) as s:
-        s.bind((address, 0))
-        return s.getsockname()[1]
+def ephemeral_range():
+    """(first, last) of the ports that bind(0) and connect() take, or None if the kernel does not tell."""
+    try:
+        with open(EPHEMERAL) as f:
+            return tuple(map(int, f.read().split()))
+    except FileNotFoundError:
+        pass
+    names = EPHEMERAL_SYSCTL.get(re.sub(r"\d+$", "", sys.platform))
+    if names is None:
+        return None
+    try:
+        out = subprocess.run(["sysctl", "-n", *names], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             check=True, text=True).stdout
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return None
+    return tuple(map(int, out.split()))
+
+
+def port_block():
+    """The test ports of this process: its xdist worker's share of the ports outside the ephemeral range.
+
+    The clients and daemons of all workers get their bind(0) and connect() ports from the ephemeral
+    range, so a port from there can be taken between the pick and the bind of spawnd.
+    """
+    ephemeral = ephemeral_range()
+    if ephemeral is None:
+        ports = list(FALLBACK_PORTS)
+    else:
+        first, last = sorted(ephemeral)     # FreeBSD keeps first > last as written
+        try:
+            with open(UNPRIVILEGED) as f:
+                low = max(1024, int(f.read()))
+        except FileNotFoundError:   # Linux before 4.11, and the BSDs (1024 by default)
+            low = 1024
+        ports = [*range(low, first), *range(max(low, last + 1), 65536)]
+        if not ports:
+            raise DaemonError("no ports for the tests outside the ephemeral range %d-%d" % (first, last))
+    block = os.environ.get("TACTEST_PORT_BLOCK")     # conftest.py sets it from the xdist controller
+    if block is None:
+        if "PYTEST_XDIST_WORKER" in os.environ:
+            raise DaemonError("xdist worker without TACTEST_PORT_BLOCK: conftest.py of %s did not run" % TESTS)
+        return ports
+    index, count = int(block), int(os.environ["PYTEST_XDIST_WORKER_COUNT"])
+    if not 0 <= index < count:
+        raise DaemonError("port block %d of %d" % (index, count))
+    size = len(ports) // count
+    if not size:
+        raise DaemonError("%d ports for the tests do not give %d port blocks" % (len(ports), count))
+    return ports[index * size:(index + 1) * size]
+
+
+class PortAllocator:
+    """Gives the ports of a block in turn, from a random start, and skips a port that a trial bind finds in use."""
+
+    def __init__(self, ports):
+        self.ports = ports
+        self.next = random.randrange(len(ports))   # other test runs on the host start elsewhere
+
+    def take(self, address, kind, exclude=()):
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        for _ in range(len(self.ports)):
+            port = self.ports[self.next]
+            self.next = (self.next + 1) % len(self.ports)
+            if port in exclude:
+                continue
+            with socket.socket(family, kind) as s:
+                try:
+                    s.bind((address, port))
+                except OSError as e:
+                    if e.errno not in (errno.EADDRINUSE, errno.EACCES):
+                        raise
+                    continue
+            return port
+        raise DaemonError("all %d ports of the port block are in use on %s" % (len(self.ports), address))
+
+
+@functools.cache
+def _allocator():
+    return PortAllocator(port_block())
+
+
+def free_port(address, exclude=()):
+    return _allocator().take(address, socket.SOCK_STREAM, exclude)
+
+
+def free_udp_port(address, exclude=()):
+    return _allocator().take(address, socket.SOCK_DGRAM, exclude)
 
 
 _features = {}
@@ -317,6 +405,104 @@ def tcp_fds(pid):
 TCP_LISTEN = "0A"
 
 
+NETLINK_SOCK_DIAG, SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST, NLM_F_DUMP, NLMSG_ERROR, NLMSG_DONE = 4, 20, 1, 0x300, 2, 3
+
+
+def udp_sockets(address, port):
+    """[(remote (address, port) or None if not connected, receive queue)] of the UDP sockets on address and port.
+
+    Linux: sock_diag lists the sockets of one port under one lock; /proc/net/udp can lose a row (see
+    test_harness.UdpSockets). FreeBSD: netstat gets all sockets in one sysctl.
+    """
+    if LINUX:
+        return sock_diag(address, port, socket.IPPROTO_UDP)
+    if sys.platform.startswith("freebsd"):
+        return netstat_udp(command_rows(["netstat", "-an", "-W", "-p", "udp"]), address, port)
+    raise DaemonError("no way to list the UDP sockets of a port on %s" % sys.platform)
+
+
+def netstat_udp(rows, address, port):
+    """udp_sockets() from FreeBSD "netstat -an -W -p udp": Proto Recv-Q Send-Q Local Foreign, port after the last dot."""
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    packed = socket.inet_pton(family, address)
+
+    def same(host):
+        try:
+            return socket.inet_pton(family, host.split("%")[0]) == packed
+        except OSError:     # "*" or the other family
+            return False
+    found = []
+    for f in rows:
+        if len(f) < 5 or not f[0].startswith("udp"):
+            continue
+        local, _, local_port = f[3].rpartition(".")
+        if local_port == str(port) and same(local):
+            remote, _, remote_port = f[4].rpartition(".")
+            found.append((None if f[4] == "*.*" else (remote, int(remote_port)), int(f[1])))
+    return found
+
+
+def sock_diag(address, port, protocol):
+    """udp_sockets() for the IP protocol number protocol."""
+    found, parts = _sock_diag_dump(address, port, protocol)
+    if parts == 1:
+        return found
+    for _ in range(10):     # the kernel let go of the lock between two parts: dump until two dumps agree
+        again, _ = _sock_diag_dump(address, port, protocol)
+        if sorted(again, key=repr) == sorted(found, key=repr):
+            return again
+        found = again
+    raise DaemonError("the sockets of port %d changed in each of 10 sock_diag dumps" % port)
+
+
+def _sock_diag_dump(address, port, protocol):
+    """(sock_diag() list, number of recv() parts) of one dump."""
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    size = 4 if family == socket.AF_INET else 16
+    packed = socket.inet_pton(family, address)     # inet_ntop() gives one spelling of an IPv6 address only
+    # inet_diag_req_v2: all states, inet_diag_sockid with only the local port, no cookie
+    req = struct.pack("=BBBBI", family, protocol, 0, 0, 0xFFFFFFFF) \
+        + struct.pack("!HH16s16s", port, 0, b"", b"") + struct.pack("=III", 0, 0xFFFFFFFF, 0xFFFFFFFF)
+    found, parts = [], 0
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG) as nl:
+        nl.send(struct.pack("=IHHII", 16 + len(req), SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, 1, 0) + req)
+        while True:
+            data, offset = nl.recv(65536), 0
+            while offset < len(data):
+                length, kind = struct.unpack_from("=IH", data, offset)
+                if kind == NLMSG_DONE:
+                    error = -struct.unpack_from("=i", data, offset + 16)[0]
+                    if error:   # for example no sock_diag handler for protocol
+                        raise OSError(error, "sock_diag: %s" % os.strerror(error))
+                    return found, parts + 1
+                if kind == NLMSG_ERROR:
+                    error = -struct.unpack_from("=i", data, offset + 16)[0]
+                    raise OSError(error, "sock_diag: %s" % os.strerror(error))
+                # inet_diag_msg: family, state, timer, retrans, sockid, expires, rqueue
+                src, dst = struct.unpack_from("16s16s", data, offset + 24)
+                remote_port, = struct.unpack_from("!H", data, offset + 22)
+                rqueue, = struct.unpack_from("=I", data, offset + 72)
+                if src[:size] == packed:
+                    remote = (socket.inet_ntop(family, dst[:size]), remote_port) if remote_port else None
+                    found.append((remote, rqueue))
+                offset += (length + 3) & ~3
+            parts += 1
+
+
+@functools.cache
+def sock_diag_missing(protocol):
+    """Why sock_diag cannot list the sockets of the IP protocol number protocol here, or None if it can."""
+    if not LINUX:
+        return "sock_diag is Linux only"
+    try:
+        _sock_diag_dump("127.0.0.1", 1, protocol)
+    except OSError as e:
+        if e.errno not in (errno.ENOENT, errno.EPROTONOSUPPORT):
+            raise
+        return "the kernel has no sock_diag for IP protocol %d (%s)" % (protocol, e)
+    return None
+
+
 def command_rows(argv):
     """The output lines of a command, split into fields."""
     out = subprocess.run(argv, stdout=subprocess.PIPE, check=True).stdout.decode("utf-8", "replace")
@@ -448,14 +634,15 @@ class Daemon:
         """
         ports = list(ports)
         for _ in range(START_ATTEMPTS):
-            taken = set()
-            self.port = ports.pop(0) if ports else self._new_port(free_port, taken)
-            taken.add(self.port)
+            self.port = ports.pop(0) if ports else free_port(self.address)
+            taken = {self.port}     # the allocator can come back to a port of this start before spawnd binds it
             if self.udp:
-                self.udp_port = self.inherit.getsockname()[1] if self.inherit else self._new_port(free_udp_port, taken)
+                self.udp_port = self.inherit.getsockname()[1] if self.inherit else free_udp_port(self.address, taken)
+                taken.add(self.udp_port)
             for name, options in self.listen.items():
                 udp = re.search(r"protocol\s*=\s*udp", options, re.I)
-                self.ports[name] = self._new_port(free_udp_port if udp else free_port, taken)
+                self.ports[name] = (free_udp_port if udp else free_port)(self.address, taken)
+                taken.add(self.ports[name])
             self.write_config()
             stderr = open(self.stderr_path, "ab")
             argv = [binary(self.program)]
@@ -478,15 +665,6 @@ class Daemon:
                 break
         raise DaemonError("%s exited with code %s during startup (attempts: %s)\n%s"
                           % (self.program, self.exit_codes[-1], self.exit_codes, self.stderr_tail()))
-
-    def _new_port(self, probe, taken):
-        """A port of probe that is not in taken; the kernel can give a closed probe port again."""
-        for _ in range(100):
-            port = probe(self.address)
-            if port not in taken:
-                taken.add(port)
-                return port
-        raise DaemonError("no new port after 100 probes, taken: %s" % sorted(taken))
 
     def _wait_ready(self):
         deadline = time.monotonic() + READY_TIMEOUT

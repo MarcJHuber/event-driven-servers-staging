@@ -491,11 +491,8 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
 	    io_dns_cancel(r->idc, ctx);
     }
 #endif
-    if (ctx->mavis_pending) {
-	mavis_ctx *mcx = lookup_mcx(ctx->realm);
-	if (mcx)
-	    mavis_cancel(mcx, ctx);
-    }
+    if (ctx->mavis_pending && ctx->mavis_data && ctx->mavis_data->mcx)
+	mavis_cancel(ctx->mavis_data->mcx, ctx);
 
     users_dec();
     context_lru_remove(ctx);

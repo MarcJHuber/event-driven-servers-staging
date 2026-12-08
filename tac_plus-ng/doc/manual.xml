@@ -2071,6 +2071,15 @@ mavis user filter = __internal__username_acl__ </screen>
             </para>
             <para>Authenticate users via MAVIS MFA. These directives work in user context, too. Also, you may use them in scripts (for authorizing shell access, for example.)</para>
           </listitem>
+          <listitem>
+            <para>
+              <literal>mavis backend acl =</literal>
+              <emphasis>acl</emphasis>
+            </para>
+            <para>An ACL in a realm without a module now controls the module of the parent realm.</para>
+            <para>A deny gives no backend at all. There is no fallback to the module of a parent realm, also when the realm has its own module.</para>
+            <para>A permit in a child realm stops the check of the ACL of the parent realm.</para>
+          </listitem>
         </itemizedlist>
       </section>
       <section>
@@ -5017,18 +5026,19 @@ int async 1
       <section>
         <title>Multi-threaded LDAP Backend</title>
         <para><literal>ldapmavis-mt</literal> (<emphasis>mt</emphasis> stands for <emphasis>multi-threaded</emphasis>) basically evaluates the same envrionment variables as <literal>mavis_tacplus-ng_ldap.pl</literal>. It needs to be be invoked via the <literal>external-mt</literal> module and is suited for long-lasting authentication session, e.g. due to multi-factor authentication.</para>
+        <para>The build of <literal>ldapmavis-mt</literal> needs the libraries of OpenLDAP 2.5 or later.</para>
         <para><literal>ldapmavis-mt</literal> does not read <literal>TLS_OPTIONS</literal>. It sets the TLS options of libldap from environment variables of the same names, e.g. <literal>LDAP_OPT_X_TLS_CACERTFILE</literal> or <literal>LDAP_OPT_X_TLS_PROTOCOL_MIN</literal>; see the <literal>ldap_set_option</literal> manual page and <literal>ldapmavis-mt -h</literal> for the list. The back-end checks the certificate of the server: <literal>LDAP_OPT_X_TLS_REQUIRE_CERT</literal> defaults to <literal>LDAP_OPT_X_TLS_DEMAND</literal>. Set <literal>LDAP_OPT_X_TLS_CACERTFILE</literal> to the CA of the server, or set <literal>LDAP_OPT_X_TLS_REQUIRE_CERT</literal> to <literal>LDAP_OPT_X_TLS_NEVER</literal> to turn the check off.</para>
         <screen xml:space="preserve">setenv LDAP_OPT_X_TLS_CACERTFILE = "/path/to/ca.pem"</screen>
-        <para>StartTLS: on an <literal>ldap://</literal> URL, <literal>ldapmavis-mt</literal> reads the root DSE without a bind. If the server offers StartTLS there, the back-end starts TLS before the first bind. A failed StartTLS is a backend error. Two variables change this:</para>
+        <para>StartTLS: on an <literal>ldap://</literal> URL, <literal>ldapmavis-mt</literal> sends StartTLS as the first request on each connection, before the binds. If the server refuses StartTLS with an LDAP result code, the back-end reads the root DSE without a bind. If the root DSE offers StartTLS, the refusal is a backend error. If the root DSE does not offer StartTLS, the back-end continues without TLS. A failed TLS handshake is a backend error. Two variables change this:</para>
         <itemizedlist>
           <listitem>
-            <para><literal>USE_STARTTLS</literal> (any value): StartTLS is mandatory, also if the server does not offer it. A server without StartTLS then gives a backend error. This also prevents a system in the path to the server from removing the StartTLS offer from the root DSE, which has no authentication.</para>
+            <para><literal>USE_STARTTLS</literal> (any value): StartTLS is mandatory, also if the server does not offer it. A server that refuses StartTLS then gives a backend error. A refusal and the root DSE have no authentication, so a system in the path to the server can send them. With <literal>USE_STARTTLS</literal>, such a refusal stops the login, and the back-end does not send the passwords in clear text.</para>
           </listitem>
           <listitem>
             <para><literal>LDAP_SKIP_STARTTLS = 1</literal>: no StartTLS. The binds send the passwords in clear text.</para>
           </listitem>
         </itemizedlist>
-        <para><literal>ldapmavis-mt</literal> does not start if both are set. If the server does not let the back-end read the root DSE without a bind, set one of them. When a connection has no TLS before the bind, the back-end logs <literal>the connection to the LDAP server has no TLS: the binds send the passwords in clear text</literal>. <literal>ldaps://</literal> URLs do not use StartTLS.</para>
+        <para><literal>ldapmavis-mt</literal> does not start if both are set. If the server refuses StartTLS and does not let the back-end read the root DSE without a bind, set one of them. When a connection has no TLS before the bind, the back-end logs <literal>the connection to the LDAP server has no TLS: the binds send the passwords in clear text</literal>. <literal>ldaps://</literal> URLs do not use StartTLS.</para>
       </section>
       <section>
         <title>Python LDAP Backend</title>
@@ -5075,6 +5085,7 @@ int async 1
         <para><literal>USE_STARTTLS</literal> is not necessary, because StartTLS is the default. The back-end ignores it. Older versions started TLS only if the root DSE offered StartTLS. A site that uses an <literal>ldap://</literal> URL or an entry without a URL scheme (e.g. <literal>"ldap01 ldap02"</literal>) with a server without StartTLS must set <literal>LDAP_SKIP_STARTTLS=1</literal> or use an <literal>ldaps://</literal> URL.</para>
         <para>The back-end keeps two connections to the server. It does the searches on one connection, bound as <literal>LDAP_USER</literal>. It checks the password of the user on the other connection, and a password change after a good user bind also runs there. After AD data code 532 or 773 (password expired, password must change), the AD password change runs on the <literal>LDAP_USER</literal> connection. The back-end does not follow referrals.</para>
         <para><literal>LDAP_CONNECT_TIMEOUT</literal> is the timeout in seconds for the connect and for each answer of the server. The default is <literal>5</literal>. A value that is not a positive integer stops the back-end with a message on stderr.</para>
+        <para>An <literal>LDAP_NESTED_GROUP_DEPTH</literal> that is not a non-negative integer stops the back-end with a message on stderr.</para>
       </section>
     </section>
     <section>
