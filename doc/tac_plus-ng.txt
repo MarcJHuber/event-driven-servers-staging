@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 9393776f9be1b8155f256cb237e62b070a2eeaf6 $
+   $Id: 344827ba529323420f8a2a04309cdb45a2286fb3 $
      __________________________________________________________
 
    Table of Contents
@@ -1397,6 +1397,14 @@ mavis format custom_0 = "${server.address} ${server.port}"
        Authenticate users via MAVIS MFA. These directives work in
        user context, too. Also, you may use them in scripts (for
        authorizing shell access, for example.)
+     * mavis backend acl = acl
+       An ACL in a realm without a module now controls the module
+       of the parent realm.
+       A deny gives no backend at all. There is no fallback to the
+       module of a parent realm, also when the realm has its own
+       module.
+       A permit in a child realm stops the check of the ACL of the
+       parent realm.
      __________________________________________________________
 
 4.7.3. TLS and DTLS
