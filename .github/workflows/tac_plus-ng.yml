@@ -88,7 +88,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - run: apk add --no-cache gcc musl-dev make perl openssl-dev pcre2-dev linux-headers python3 openssl linux-pam-dev openldap-dev radcli-dev c-ares-dev openldap openldap-back-mdb perl-ldap perl-io-socket-ssl py3-ldap3 py3-pytest-xdist py3-pytest-subtests
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # test_vrf.py skips: the container cannot make namespaces; the Ubuntu jobs run it
       # no Docker in this container: test_ldapmavis_ad.py skips (no TACTEST_SAMBA_DC)
       - run: tac_plus-ng/tests/run-tests
@@ -101,7 +101,7 @@ jobs:
       - run: test -x build/*/tests-prefix/sbin/tactester
       - run: openssl s_client -help 2>&1 | grep -- -dtls1_2
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tests-work-alpine-gcc
           path: build/tests-work
@@ -118,7 +118,7 @@ jobs:
     steps:
       # test_vrf.py: a VRF device in an unprivileged user namespace; test_pammavis.py: a user namespace
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 && sudo modprobe vrf
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # the second local IPv6 address of the tests (test_radius.PapOverIpv6)
       - run: sudo sh tac_plus-ng/tests/loopback-aliases
       # the Samba AD DC of test_ldapmavis_ad.py builds and provisions in the background; "wait for the DC" reads the result
@@ -143,7 +143,7 @@ jobs:
       - if: failure()
         run: mkdir -p build/tests-work && sudo journalctl --no-pager -t tac_plus-ng > build/tests-work/journal.txt || true
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tests-work-ubuntu-gcc
           path: build/tests-work
@@ -164,7 +164,7 @@ jobs:
     steps:
       # test_vrf.py: a VRF device in an unprivileged user namespace; test_pammavis.py: a user namespace
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 && sudo modprobe vrf
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # the Samba AD DC of test_ldapmavis_ad.py builds and provisions in the background; "wait for the DC" reads the result
       # timeout: the one deadline for the image build and the LDAPS probe, so the wait step has no deadline of its own
       - run: mkdir -p build && (set +e; timeout -k 10 480 tac_plus-ng/tests/samba-dc/start > build/samba-dc.env; echo $? > build/samba-dc.rc.tmp; mv build/samba-dc.rc.tmp build/samba-dc.rc) > build/samba-dc.log 2>&1 < /dev/null &
@@ -172,7 +172,7 @@ jobs:
       # the rpath of the cached binaries holds this path, so it must not change between runs
       - run: echo "OPENSSL_PREFIX=$RUNNER_TEMP/openssl-$OPENSSL_VERSION" >> "$GITHUB_ENV"
       - id: openssl-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ env.OPENSSL_PREFIX }}
           key: openssl-${{ runner.os }}-ubuntu-24.04-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}
@@ -189,7 +189,7 @@ jobs:
           make install_sw install_ssldirs
       # save at once: a failed test run must not lose the build
       - if: steps.openssl-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ env.OPENSSL_PREFIX }}
           key: ${{ steps.openssl-cache.outputs.cache-primary-key }}
@@ -229,7 +229,7 @@ jobs:
       - if: failure()
         run: mkdir -p build/tests-work && sudo journalctl --no-pager -t tac_plus-ng > build/tests-work/journal.txt || true
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tests-work-ubuntu-openssl-4
           path: build/tests-work
@@ -253,7 +253,7 @@ jobs:
         clang -g -fno-omit-frame-pointer -fsanitize=address,undefined
         -fsanitize-ignorelist=${{ github.workspace }}/tac_plus-ng/tests/sanitizer-ignorelist.txt
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # the Samba AD DC of test_ldapmavis_ad.py builds and provisions in the background; "wait for the DC" reads the result
       # timeout: the one deadline for the image build and the LDAPS probe, so the wait step has no deadline of its own
       - run: mkdir -p build && (set +e; timeout -k 10 480 tac_plus-ng/tests/samba-dc/start > build/samba-dc.env; echo $? > build/samba-dc.rc.tmp; mv build/samba-dc.rc.tmp build/samba-dc.rc) > build/samba-dc.log 2>&1 < /dev/null &
@@ -277,7 +277,7 @@ jobs:
       - if: failure()
         run: mkdir -p build/tests-work && sudo journalctl --no-pager -t tac_plus-ng > build/tests-work/journal.txt || true
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tests-work-ubuntu-clang-asan
           path: build/tests-work
@@ -301,7 +301,7 @@ jobs:
     steps:
       # test_vrf.py: a VRF device in an unprivileged user namespace; test_pammavis.py: a user namespace
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 && sudo modprobe vrf
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # the Samba AD DC of test_ldapmavis_ad.py builds and provisions in the background; "wait for the DC" reads the result
       # timeout: the one deadline for the image build and the LDAPS probe, so the wait step has no deadline of its own
       - run: mkdir -p build && (set +e; timeout -k 10 480 tac_plus-ng/tests/samba-dc/start > build/samba-dc.env; echo $? > build/samba-dc.rc.tmp; mv build/samba-dc.rc.tmp build/samba-dc.rc) > build/samba-dc.log 2>&1 < /dev/null &
@@ -318,7 +318,7 @@ jobs:
           CC: ${{ matrix.cc }}
           TACTEST_CONFIGURE: --debug --minimum
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tests-work-ubuntu-debug-minimum-${{ matrix.cc }}
           path: build/tests-work
