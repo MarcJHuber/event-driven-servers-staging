@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 344827ba529323420f8a2a04309cdb45a2286fb3 $
+   $Id: 7a0bcb95bf2701000002add052bc00ffe5ab619a $
      __________________________________________________________
 
    Table of Contents
@@ -3269,9 +3269,22 @@ int async 1
    Extra options for use with LDAPS or start_tls, in Perl hash
    syntax. See the Net::LDAP documentation for details.
 
-   The back-end checks the certificate of the server (verify =>
-   'require'), unless TLS_OPTIONS sets verify. Name the CA of the
-   server with cafile. verify => 'none' turns the check off.
+   The back-end checks the certificate of the server on ldaps://
+   URLs and after StartTLS (verify => 'require'), unless
+   TLS_OPTIONS sets verify. The certificate must chain to a CA of
+   the system, and it must match the host name or IP address of
+   the URL, or the name that sslserver => 'name' sets. cafile =>
+   '/path/to/ca.pem' (a file) or capath => '/path/to/dir' (a
+   directory with hashed names, see openssl rehash) uses these CAs
+   instead of the CAs of the system. A failed check is a backend
+   error, and the back-end writes the reason to stderr, e.g.
+   certificate verify failed or hostname verification failed.
+
+   verify => 'none' turns the check off.
+
+   A value that is not a list of Perl key-value pairs, or a verify
+   other than none, optional or require, stops the back-end with a
+   message on stderr. The message does not show the values.
 
    Default: unset (the certificate of the server is checked)
 
@@ -3283,6 +3296,18 @@ int async 1
    unset.
 
    Example: 1
+
+   mavis_ldap_authonly.pl only authenticates users. It reads
+   LDAP_HOSTS, LDAP_BASE, LDAP_SCOPE, LDAP_FILTER, LDAP_USER,
+   LDAP_PASSWD, FLAG_CACHE_CONNECTION, LDAP_SKIP_STARTTLS and
+   TLS_OPTIONS as above, but its default LDAP_FILTER is
+   "(uid=%s)". It also checks the certificate of the server by
+   default. This changes the behavior: older versions of
+   mavis_ldap_authonly.pl did not check the certificate and had no
+   TLS_OPTIONS. A site with a server certificate that the back-end
+   cannot check must name its CA, e.g. setenv TLS_OPTIONS =
+   "cafile => '/path/to/ca.pem'", or keep the old behavior with
+   setenv TLS_OPTIONS = "verify => 'none'".
      __________________________________________________________
 
 5.1.1. Multi-threaded LDAP Backend
@@ -3406,6 +3431,13 @@ setenv LDAP_OPT_X_TLS_CACERTFILE = "/path/to/ca.pem"
    an entry without a URL scheme (e.g. "ldap01 ldap02") with a
    server without StartTLS must set LDAP_SKIP_STARTTLS=1 or use an
    ldaps:// URL.
+
+   After the first bind as LDAP_USER, the back-end reads the root
+   DSE to find the server type (Active Directory or generic) and
+   the password modify extension. If the server does not give the
+   root DSE to LDAP_USER, the server type is generic and the
+   back-end does not change passwords on it. A message goes to
+   stderr.
 
    The back-end keeps two connections to the server. It does the
    searches on one connection, bound as LDAP_USER. It checks the

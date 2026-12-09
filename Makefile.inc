@@ -39,6 +39,9 @@ endif
 
 include $(MF_OBJ)
 
+# a failed recipe removes its target, so the next make does not take a partial file
+.DELETE_ON_ERROR:
+
 %:: %,v
 
 %:: RCS/%,v

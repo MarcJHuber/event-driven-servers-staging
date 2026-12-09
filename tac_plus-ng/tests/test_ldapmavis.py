@@ -13,6 +13,7 @@ The password of grace does not expire (shadowExpire -1), that of heidi expired.
 import base64
 import ctypes
 import ctypes.util
+import datetime
 import glob
 import hashlib
 import os
@@ -32,7 +33,7 @@ import time
 import unittest
 import unittest.mock
 
-from tactest import LINUX, DaemonTestCase, Stub, prefix, tls
+from tactest import LINUX, DaemonTestCase, Stub, ipv6_available, prefix, tls
 from tactest.daemon import free_port, sanitizer_env, sanitizers
 
 SLAPD = shutil.which("slapd") or "/usr/sbin/slapd"
@@ -51,6 +52,7 @@ PYTHON = "/usr/bin/python3" if os.access("/usr/bin/python3", os.X_OK) else shuti
 START_TIMEOUT = 10.0
 LDAP_OPT_X_TLS_PACKAGE = 0x6011  # from ldap.h
 CLOSE_TIMEOUT = 5.0
+DAY = 86400
 
 BASE = "dc=example,dc=com"
 READER = "cn=reader," + BASE
@@ -284,6 +286,36 @@ def person(uid, extra=""):
             f"uid: {uid}\ncn: {uid}\nsn: {uid}\nuserPassword: {uid}pw\n")
 
 
+def krb_schema(syntax="1.3.6.1.4.1.1466.115.121.1.24 EQUALITY generalizedTimeMatch"):
+    """The slapd.conf line of krbPasswordExpiration; syntax: its SYNTAX and rules (default: GeneralizedTime)."""
+    return f"attributetype ( 2.16.840.1.113719.1.301.4.6.1 NAME 'krbPasswordExpiration' SYNTAX {syntax} SINGLE-VALUE )"
+
+
+def generalized_time(t, fmt="%Y%m%d%H%M%S", zone="Z", offset=0):
+    """POSIX time t as an LDAP GeneralizedTime: fmt (strftime) of the clock offset seconds east of UTC, then zone."""
+    # datetime, not gmtime(): POSIX time has no leap seconds, also with TZ=right/UTC
+    return (datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=t + offset)).strftime(fmt) + zone
+
+
+def long_fraction(t):
+    """POSIX time t as a GeneralizedTime with a fraction of the hour of 20 digits; t % 3600 % 9 is not 0.
+
+    Its first nine digits give a time before t.
+    """
+    digits = -(-(t % 3600) * 10 ** 20 // 3600)  # rounded up
+    return generalized_time(t - t % 3600, f"%Y%m%d%H.{digits:020d}")
+
+
+def printable(value):
+    """The bytes value as a back-end writes it to stderr: other bytes than printable ASCII as \\xHH."""
+    return "".join(chr(b) if 32 <= b < 127 else f"\\x{b:02x}" for b in value)
+
+
+def not_a_generalized_time(value, dn):
+    """The stderr line of a back-end for a krbPasswordExpiration that is not a GeneralizedTime."""
+    return f'krbPasswordExpiration "{value}" of {dn} is not a GeneralizedTime: no expiry'
+
+
 def perl_string(value):
     """value as a Perl string literal: TLS_OPTIONS of the Perl back-end is Perl source."""
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
@@ -411,13 +443,14 @@ class Slapd:
     """slapd on 127.0.0.1, configuration and database in directory/"slapd data" (the blank tests the quoting)."""
 
     def __init__(self, directory, entries="", tls="", starttls=False, root_dse="by * read", access=ACCESS, *, acl="",
-                 sizelimit="unlimited"):
+                 sizelimit="unlimited", addr="127.0.0.1"):
         """entries: more LDIF entries; tls: TLS lines for slapd.conf, with them slapd listens on ldaps:// only, or on
         ldap:// for StartTLS; root_dse: the "by" clauses of the root DSE.
 
-        access: the global access lines of slapd.conf; acl, sizelimit: see slapd.conf.
+        access: the global access lines of slapd.conf; acl, sizelimit: see slapd.conf. addr: the server address.
         """
         self.scheme = "ldaps" if tls and not starttls else "ldap"
+        self.addr = addr
         directory = os.path.join(directory, "slapd data")
         os.mkdir(directory)
         self.dir = directory
@@ -448,12 +481,13 @@ class Slapd:
 
     @property
     def url(self):
-        return f"{self.scheme}://127.0.0.1:{self.port}"
+        host = f"[{self.addr}]" if ":" in self.addr else self.addr
+        return f"{self.scheme}://{host}:{self.port}"
 
     def start(self):
         """Start slapd; a restart keeps the port."""
         if self.port is None:
-            self.port = free_port("127.0.0.1")
+            self.port = free_port(self.addr)
         with open(self.log, "ab") as log:
             # -d keeps slapd in the foreground; 256 logs the connections and operations
             self.proc = subprocess.Popen([SLAPD, "-d", "256", "-h", self.url + "/", "-f", self.conf],
@@ -462,8 +496,8 @@ class Slapd:
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 break
-            with socket.socket() as s:
-                if s.connect_ex(("127.0.0.1", self.port)) == 0:
+            with socket.socket(socket.AF_INET6 if ":" in self.addr else socket.AF_INET) as s:
+                if s.connect_ex((self.addr, self.port)) == 0:
                     return
             select.select([], [], [], 0.05)
         self.stop()
@@ -606,6 +640,7 @@ class AdPeer:
     While down is set, the peer closes each new connection at once. The user search finds alice only with a
     sAMAccountName filter; the bind takes the passwords readerpw and alicepw. The peer refuses StartTLS;
     offer: the root DSE lists StartTLS. ops lists the tag of each request.
+    filters: the filter (BER) of each search.
     """
 
     CAPABILITIES = ber(0x30, ber(0x04, b"supportedCapabilities"), ber(0x31, ber(0x04, b"1.2.840.113556.1.4.800")))
@@ -619,6 +654,7 @@ class AdPeer:
         self.down = True
         self.offer = offer
         self.ops = []
+        self.filters = []
         threading.Thread(target=self.accept, daemon=True).start()
 
     def accept(self):
@@ -661,6 +697,7 @@ class AdPeer:
                     code = b"\0" if fields[2] in (b"readerpw", b"alicepw") else b"\x31"
                     conn.sendall(ber(0x30, msgid, ber(0x61, ber(0x0A, code), ber(0x04), ber(0x04))))
                 elif tag == 0x63:  # search: base, scope, deref, size, time, types only, filter, attributes
+                    self.filters.append(fields[6])
                     attributes, rest = [], fields[7]
                     while rest and ber_split(rest):
                         _, attribute, rest = ber_split(rest)
@@ -1006,6 +1043,8 @@ class LdapHarness:
 
     # the LDAP_SCOPE values of the back-end for subtree, one level and base
     SCOPES = ("sub", "one", "base")
+    # the back-end gives the daemon the expiry of the password (PASSWORD_EXPIRY)
+    TELLS_EXPIRY = True
 
     def ca(self):
         """A CA with a server certificate for 127.0.0.1 and a client certificate."""
@@ -1015,16 +1054,50 @@ class LdapHarness:
         return ca
 
     @staticmethod
-    def ldaps(ca, more=""):
-        return (f"TLSCACertificateFile {slapd_arg(ca.cert)}\nTLSCertificateFile {slapd_arg(ca.server[0])}\n"
-                f"TLSCertificateKeyFile {slapd_arg(ca.server[1])}\n{more}")
+    def ldaps(ca, more="", server=None):
+        """The TLS lines of slapd; server: (certificate, key), default the server certificate of ca."""
+        cert, key = server or ca.server
+        return (f"TLSCACertificateFile {slapd_arg(ca.cert)}\nTLSCertificateFile {slapd_arg(cert)}\n"
+                f"TLSCertificateKeyFile {slapd_arg(key)}\n{more}")
+
+    def certificate_cases(self, starttls):
+        """(case, slapd, TLS_OPTIONS, passes, log) for the check of the server certificate by a Perl back-end.
+
+        slapd listens on ldaps:// or (starttls) on ldap:// with StartTLS.
+        TLS_OPTIONS None sets nothing. log: a text in the stderr of the
+        back-end for a failed login.
+        """
+        ca = self.ca()
+        capath = os.path.join(ca.dir, "capath")
+        os.mkdir(capath)
+        name = subprocess.run(["openssl", "x509", "-noout", "-hash", "-in", ca.cert], stdout=subprocess.PIPE,
+                              check=True, timeout=60).stdout.decode().strip()
+        shutil.copy(ca.cert, os.path.join(capath, name + ".0"))
+        # a certificate of the trusted CA for another name than 127.0.0.1 of the URL
+        other = ca.issue("other", "/O=tactest/CN=ldap.invalid", server=True, san="DNS:ldap.invalid")
+        slapd = self.slapd(tls=self.ldaps(ca), starttls=starttls)
+        other_name = self.slapd(tls=self.ldaps(ca, server=other), starttls=starttls)
+        cafile = f"cafile => {perl_string(ca.cert)}"
+        missing = f"cafile => {perl_string(os.path.join(ca.dir, 'no such ca.pem'))}"
+        cases = [("CA not trusted", slapd, None, False, "certificate verify failed"),
+                 ("cafile", slapd, cafile, True, None),
+                 ("capath", slapd, f"capath => {perl_string(capath)}", True, None),
+                 ("other name", other_name, cafile, False, "hostname verification failed"),
+                 ("sslserver", other_name, f"{cafile}, sslserver => 'ldap.invalid'", True, None),
+                 ("cafile missing", slapd, missing, False, "no such ca.pem"),
+                 ("verify none", slapd, "verify => 'none'", True, None),
+                 ("-verify none", slapd, "-verify => 'none'", True, None),
+                 ("verify none, other name", other_name, "verify => 'none'", True, None)]
+        if ipv6_available():  # the URL has the address in brackets, the certificate names ::1
+            cases.append(("IPv6", self.slapd(tls=self.ldaps(ca), starttls=starttls, addr="::1"), cafile, True, None))
+        return cases
 
     def slapd(self, ldif="", tls="", starttls=False, root_dse="by * read", access=ACCESS, *, acl="",
-              sizelimit="unlimited"):
-        """A running slapd; ldif: more entries, tls, starttls, root_dse, access, acl, sizelimit: see Slapd."""
+              sizelimit="unlimited", addr="127.0.0.1"):
+        """A running slapd; ldif: more entries, tls, starttls, root_dse, access, acl, sizelimit, addr: see Slapd."""
         # a directory of its own for every slapd: a test may start more than one
         slapd = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))), ldif,
-                      tls, starttls, root_dse, access, acl=acl, sizelimit=sizelimit)
+                      tls, starttls, root_dse, access, acl=acl, sizelimit=sizelimit, addr=addr)
         self.addCleanup(slapd.stop)
         slapd.start()
         return slapd
@@ -1364,6 +1437,15 @@ member: cn=xylophone,ou=groups,$base
             r = c.ascii_login("wide", "widepw")
         self.assertEqual((r.status_name, r.server_msg), ("PASS", "wide\n"), r)
 
+    def test_nested_group_depth(self):
+        """LDAP_NESTED_GROUP_DEPTH=1 gives the groups of the user, 2 also the groups of these groups."""
+        for depth, motd in (("0", ""), ("1", "netadmins only\n"), ("2", "netadmins in staff\n")):
+            with self.subTest(depth=depth):
+                _, d = self.start(LDAP_NESTED_GROUP_DEPTH=depth)
+                with d.connect() as c:
+                    r = c.ascii_login("alice", "alicepw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", motd), r)
+
     def test_password_change(self):
         """An empty password at an ASCII login starts the password change dialog ("login backend = mavis chpass")."""
         _, d = self.start()
@@ -1406,6 +1488,17 @@ member: cn=xylophone,ou=groups,$base
                 self.assertEqual((r.status_name, r.server_msg), ("FAIL", "Password has expired.\n"), r)
         self.assertNotIn(f"uid=gwen,ou=people,{BASE}", [dn for dn, _ in slapd.binds()])
 
+    def test_shadow_expire_as_tacmember(self):
+        """LDAP_TACMEMBER=shadowExpire: shadowExpire still comes before krbPasswordExpiration."""
+        ldif = "".join(person(uid, "objectClass: shadowAccount\nobjectClass: extensibleObject\n"
+                              f"shadowExpire: {days}\nkrbPasswordExpiration: 20000101000000+0100\n")
+                       for uid, days in (("sina", "-1"), ("gwen", "1")))
+        _, d = self.start(ldif=ldif, access=ACCESS + "\n" + krb_schema(), LDAP_TACMEMBER="shadowExpire")
+        for uid, result in (("sina", ("PASS", "")), ("gwen", ("FAIL", "Password has expired.\n"))):
+            with self.subTest(uid=uid), d.connect() as c:
+                r = c.pap(uid, uid + "pw")
+                self.assertEqual((r.status_name, r.server_msg), result, r)
+
     def test_tacmember_with_groups(self):
         """The LDAP_TACMEMBER values are groups of the user also if the user has other groups.
 
@@ -1434,6 +1527,139 @@ member: cn=xylophone,ou=groups,$base
                 with self.subTest(base=base, user=user), d.connect() as c:
                     r = c.ascii_login(user, user + "pw")
                     self.assertEqual((r.status_name, r.server_msg), ("PASS", motd), r)
+
+    def test_posix_gids(self):
+        """GIDS: the gidNumber of the user and of the posixGroups with the user in memberUid."""
+        log = 'log gids { destination = "$tmp/gids.log" authentication format = "$${user} gids=$${gids}" }\n'
+        _, d = self.start(ldif=POSIX_ENTRIES, settings=log + "authentication log = gids\n")
+        with d.connect() as c:
+            self.assertEqual(c.pap("kim", "kimpw").status_name, "PASS")
+        line = d.wait_log("gids", "kim gids=").splitlines()[0]
+        self.assertEqual(sorted(line.split("=", 1)[1].split(",")), ["1000", "1001"], line)
+
+    def test_krb_password_expiration_format(self):
+        """krbPasswordExpiration in each GeneralizedTime form of RFC 4517 3.3.13 sets the expiry.
+
+        Another value gives no expiry and a line on stderr; the back-end continues.
+        """
+        now = int(time.time())
+        # an hour, at :00 or :30 UTC, that started 15 to 45 minutes ago: HH.999 is in 15 to 45 minutes, HH is past
+        hour_offset = next(o for o in (0, 1800) if 900 <= (now + o) % 3600 < 2700)
+        hour = now - (now + hour_offset) % 3600
+        hour_zone = "Z" if hour_offset == 0 else "+0030"
+        past, future = now - DAY - (now - DAY) % 60, now + DAY - (now + DAY) % 60  # at :00 seconds
+        midnight = now - now % DAY + 2 * DAY  # UTC
+        lisa = now + DAY + (now % 3600 % 9 == 0)
+        valid = (  # uid, value, its POSIX time
+            ("zed", generalized_time(now - DAY), now - DAY),
+            ("zara", generalized_time(now + DAY), now + DAY),
+            ("ida", "19700102000000Z", DAY),
+            ("ines", "19600101000000Z", -315619200),
+            ("vera", "0900010100Z", -33765897600),  # the calendar repeats every 400 years
+            ("nora", "00000229000000Z", -62162121600),
+            ("kurt", "20991231235959+0100", 4102444799 - 3600),
+            ("karl", "20000101000000+0100", 946684800 - 3600),
+            # read as UTC, these values are on the other side of now
+            ("olga", generalized_time(now - 1800, zone="+0100", offset=3600), now - 1800),
+            ("otto", generalized_time(now + 1800, zone="-0130", offset=-5400), now + 1800),
+            ("hans", generalized_time(now + 1800, zone="-02", offset=-7200), now + 1800),
+            ("hilde", generalized_time(now - 1800, zone="+02", offset=7200), now - 1800),
+            ("hedda", generalized_time(now - 1800, zone="-02", offset=-7200), now - 1800),
+            ("mina", generalized_time(past, "%Y%m%d%H%M"), past),
+            ("mike", generalized_time(future, "%Y%m%d%H%M"), future),
+            ("hugo", generalized_time(past, "%Y%m%d%H"), past - past % 3600),
+            ("hera", generalized_time(future, "%Y%m%d%H"), future - future % 3600),
+            ("fred", generalized_time(now - DAY, "%Y%m%d%H%M%S.5"), now - DAY),
+            ("fritz", generalized_time(now + DAY, "%Y%m%d%H%M%S,923456"), now + DAY),  # cut, not rounded
+            ("moritz", generalized_time(past, "%Y%m%d%H%M,5", "-0800", -28800), past + 30),
+            ("mona", generalized_time(future, "%Y%m%d%H%M,5", "-0800", -28800), future + 30),
+            # the fraction is of the hour: without it, or as a fraction of a second, the value is past
+            ("fiona", generalized_time(hour, "%Y%m%d%H.999", hour_zone, hour_offset), hour + 3596),
+            ("fabian", generalized_time(past, "%Y%m%d%H.5"), past - past % 3600 + 1800),
+            # a leap second is the last second of a UTC day
+            ("leo", "20161231235960Z", 1483228800),
+            ("lena", generalized_time(midnight - 60, "%Y%m%d%H%M60", "+0100", 3600), midnight),
+            # all digits of the fraction count
+            ("lisa", long_fraction(lisa), lisa),
+        )
+        # shadowExpire (days) comes first, krbPasswordExpiration counts only without it
+        shadow = (("sven", "1", generalized_time(now + DAY, zone="+0100", offset=3600), True),
+                  ("sina", "-1", "20000101000000Z", False),
+                  ("sam", "30000", None, 30000 * DAY < now),  # 2052: more seconds than a 32-bit int
+                  ("saul", "50000", None, False),  # 2106: as a 32-bit int, a time in 1970
+                  ("sid", "4294967296", None, False))  # as a 32-bit int, 0
+        log = self.capture_stderr("krb")
+        ldif = "".join(person(uid, f"objectClass: extensibleObject\nkrbPasswordExpiration: {value}\n")
+                       for uid, value, _ in valid)
+        ldif += "".join(person(uid, "objectClass: shadowAccount\nobjectClass: extensibleObject\n"
+                               f"shadowExpire: {days}\n" + (f"krbPasswordExpiration: {value}\n" if value else ""))
+                        for uid, days, value, _ in shadow)
+        # the daemon tells the expiry that it gets from the back-end
+        settings = '\tpassword expiry warning = 3d\n\tmessage PASSWORD_EXPIRES = "expires %s"\n'
+        _, d = self.start(ldif=ldif, settings=settings, access=ACCESS + "\n" + krb_schema())
+        with d.connect() as c:
+            expired = c.pap("zed", "zedpw")
+        # the result of an expired password; it does not depend on the format
+        self.assertEqual((expired.status_name, expired.server_msg), ("FAIL", "Password has expired.\n"), expired)
+        for uid, value, t in valid:
+            with self.subTest(uid=uid, value=value), d.connect() as c:
+                if t < now:
+                    r = c.pap(uid, uid + "pw")
+                    self.assertEqual((r.status_name, r.server_msg), (expired.status_name, expired.server_msg), r)
+                else:
+                    # the expiry message comes only with an ASCII login
+                    r = c.ascii_login(uid, uid + "pw")
+                    told = self.TELLS_EXPIRY and t < now + 3 * DAY
+                    self.assertEqual((r.status_name, r.server_msg), ("PASS", f"expires {t}\n" if told else ""), r)
+        for uid, _, _, is_expired in shadow:
+            with self.subTest(uid=uid), d.connect() as c:
+                r = c.pap(uid, uid + "pw")
+                self.assertEqual((r.status_name, r.server_msg),
+                                 (expired.status_name, expired.server_msg) if is_expired else ("PASS", ""), r)
+        with d.connect() as c:
+            self.assertEqual(c.pap("kurt", "wrong").status_name, "FAIL")
+        with open(log, errors="replace") as f:
+            self.assertNotIn("is not a GeneralizedTime", f.read())
+
+        # values that slapd keeps only with another syntax (OCTET STRING); each one would be in the past
+        malformed = (b"20000101000000", b"20000230000000Z", b"19000229000000Z", b"200001012400Z", b"2000010100.Z",
+                     b"20000101000000+2400", b"20000101000000+0160", b"20000101000000Z0", b"2000-01-01T00:00:00Z",
+                     b"not a time",
+                     b"20000101000000Z\n", b"\xff", "2000010100Z\u00e9".encode(), b"20000101120060Z", b"2" * 10000,
+                     b"20000101000000Z\x00x", "\u06620000101000000Z".encode())
+        # a DN with a line feed in a value (RFC 4514 does not escape it), and a DN longer than a stderr line
+        # in 12 OUs: slapd keeps an RDN of up to about 500 bytes
+        ous = [f"ou=a\nb,{BASE}"] + [",".join(["ou=" + "\u00e9" * 100] * n + [BASE]) for n in range(1, 13)]
+        ldif = "".join(f"\ndn:: {base64.b64encode(ou.encode()).decode()}\nobjectClass: organizationalUnit\n"
+                       f"ou:: {base64.b64encode(ou[3:ou.index(',')].encode()).decode()}\n" for ou in ous)
+        dns = []
+        for i, value in enumerate(malformed):
+            entry = person(f"bad{i}", "objectClass: extensibleObject\nkrbPasswordExpiration:: "
+                                      f"{base64.b64encode(value).decode()}\n")
+            dn = f"uid=bad{i},{(ous[0], ous[-1])[i] if i < 2 else 'ou=people,' + BASE}"
+            ldif += entry.replace(f"dn: uid=bad{i},ou=people,{BASE}", f"dn:: {base64.b64encode(dn.encode()).decode()}")
+            dns.append(dn)
+        # with prefetch, a PAP login is an INFO and an AUTH request: one line for the AUTH request
+        _, d = self.start(ldif=ldif, policy="\tpap backend = mavis prefetch\n",
+                          access=ACCESS + "\n" + krb_schema("1.3.6.1.4.1.1466.115.121.1.40"))
+        for i, value in enumerate(malformed):
+            with self.subTest(value=value), d.connect() as c:
+                r = c.pap(f"bad{i}", f"bad{i}pw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
+        with open(log, errors="replace") as f:
+            lines = [re.sub(r"^[0-9]+: ", "", line) for line in f.read().splitlines()]  # ldapmavis-mt: "line: "
+        # the back-end writes a byte that is not printable ASCII as \xHH, and only the first 64 bytes of the value
+        # and 1024 bytes of the DN: MAVIS reads stderr lines of up to 8191 bytes
+        expected = [not_a_generalized_time(printable(value[:64]) + "..." * (len(value) > 64),
+                                           printable(dn.encode()[:1024]) + "..." * (len(dn.encode()) > 1024))
+                    for value, dn in zip(malformed, dns)]
+        self.assertEqual(sorted(line for line in lines if line.startswith("krbPasswordExpiration ")), sorted(expected))
+        for i, value in enumerate(malformed):
+            with self.subTest(value=value, password="wrong"), d.connect() as c:
+                self.assertEqual(c.pap(f"bad{i}", "wrong").status_name, "FAIL")
+        # no backend error: the fallback-only user cannot log in
+        with d.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
 
 
 class LdapPosixTests:
@@ -1489,6 +1715,7 @@ memberUid: pat
 @unittest.skipUnless(os.path.exists(LDAPMAVIS), "the build has no ldapmavis-mt (OpenLDAP or pthreads missing)")
 class LdapMt(LdapPosixTests, LdapTests, DaemonTestCase):
     CONFIG = None
+    TELLS_EXPIRY = False
     LITERAL_STAR_USER = "PASS"
     NO_CHECK = (("LDAP_OPT_X_TLS_REQUIRE_CERT", "LDAP_OPT_X_TLS_NEVER"),)
     STARTTLS = {"USE_STARTTLS": "1"}
@@ -1517,6 +1744,28 @@ class LdapMt(LdapPosixTests, LdapTests, DaemonTestCase):
         with open(log, errors="replace") as f:
             text = f.read()
         (self.assertIn if expected else self.assertNotIn)(CLEAR_TEXT_WARNING, text)
+
+    def test_krb_password_expiration_long_fraction(self):
+        """All digits of a fraction count: a login in the second of the expiry passes.
+
+        ldapmavis-mt does not tell the expiry, so only a login in that second shows the second.
+        """
+        first = int(time.time()) + 5
+        seconds = [t for t in range(first, first + 60) if t % 3600 % 9]
+        ldif = "".join(person(f"lf{i}", f"objectClass: extensibleObject\nkrbPasswordExpiration: {long_fraction(t)}\n")
+                       for i, t in enumerate(seconds))
+        _, d = self.start(ldif=ldif, access=ACCESS + "\n" + krb_schema())
+        results = []
+        for i, t in enumerate(seconds):
+            if time.time() >= t + 0.5 or "PASS" in results:
+                continue
+            # time(NULL) of glibc can lag some milliseconds behind time.time()
+            while time.time() < t + 0.05:
+                time.sleep(max(0.0, t + 0.05 - time.time()))
+            with d.connect() as c:
+                results.append(c.pap(f"lf{i}", f"lf{i}pw").status_name)
+        # one second early, the expiry fails each login from the start of its second; a slow login also fails
+        self.assertIn("PASS", results)
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_starttls_offered(self):
@@ -2008,13 +2257,34 @@ class LdapPerl(LdapPosixTests, LdapTests, DaemonTestCase):
         return MODULE.substitute(module="external", url=url, base=BASE, uid="%s", extra=extra,
                                  exec=perl_exec(self, LDAP_PERL, self.stderr_log))
 
-    def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", acl="", *, sizelimit="unlimited",
-              module_config="", **env):
+    def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", acl="", access=ACCESS, *,
+              sizelimit="unlimited", module_config="", **env):
         """LdapTests.start(); a slapd without TLS gets LDAP_SKIP_STARTTLS=1, unless env sets it (None: not set)."""
         if not tls:
             env.setdefault("LDAP_SKIP_STARTTLS", "1")
-        return super().start(ldif, policy, tls, starttls, root_dse, acl=acl, sizelimit=sizelimit,
+        return super().start(ldif, policy, tls, starttls, root_dse, access, acl=acl, sizelimit=sizelimit,
                              module_config=module_config, **env)
+
+    def capture_stderr(self, name):
+        """The next start() writes the stderr of the back-end to the file name; returns its path."""
+        self.stderr_log = self.scratch_file(name + ".log", "")
+        return self.stderr_log
+
+    def test_krb_password_expiration_long_fraction(self):
+        """A fraction of two million digits: the back-end reads it with an address space of 200 MB."""
+        now = int(time.time())
+        t = now + DAY + (now % 3600 % 9 == 0)
+        value = long_fraction(t)[:-1] + "0" * 2000000 + "Z"
+        wrapper = self.scratch_file("limit.sh", f'#!/bin/sh\nulimit -v 200000\nexec "{PERL}" "{LDAP_PERL}"\n')
+        os.chmod(wrapper, 0o755)
+        self.module = lambda url, extra: MODULE.substitute(module="external", url=url, base=BASE, uid="%s",
+                                                           extra=extra, exec=f'"{wrapper}" "limit.sh"')
+        _, d = self.start(ldif=person("lisa", f"objectClass: extensibleObject\nkrbPasswordExpiration: {value}\n"),
+                          settings='\tpassword expiry warning = 3d\n\tmessage PASSWORD_EXPIRES = "expires %s"\n',
+                          access=ACCESS + "\n" + krb_schema())
+        with d.connect(timeout=30.0) as c:
+            r = c.ascii_login("lisa", "lisapw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", f"expires {t}\n"), r)
 
     def test_authorize_only_passes_credentials_to_the_next_backend(self):
         slapd, d = self.start(policy=Stub.module(childs=(1, 1)), FLAG_AUTHORIZE_ONLY="1")
@@ -2092,6 +2362,22 @@ class LdapPerl(LdapPosixTests, LdapTests, DaemonTestCase):
         with open(self.stderr_log, errors="replace") as f:  # one of the two reconnect paths
             self.assertRegex(f.read(), "ldap connection detected dead|ldap retry, due to bind failure")
         self.assertEqual([dn for dn, over_tls in slapd.binds() if not over_tls], [])
+
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_server_certificate_name_is_checked(self):
+        """ldaps:// and StartTLS: the back-end checks the CA and the name of the server certificate, with a line on
+        stderr for a failed check; cafile and capath name the CA."""
+        for starttls in (False, True):
+            for case, slapd, options, passes, text in self.certificate_cases(starttls):
+                with self.subTest(starttls=starttls, case=case):
+                    self.stderr_log = self.scratch_file(f"verify-{starttls}-{case}.log", "")
+                    env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "TLS_OPTIONS": options}
+                    module = self.module(slapd.url, setenv(env))
+                    d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+                    self.assert_login(d, "PASS" if passes else "FAIL")
+                    with open(self.stderr_log, errors="replace") as f:
+                        if text:
+                            self.assertIn(text, f.read())
 
     def test_ad_root_dse(self):
         """The root DSE of AD: the server type is microsoft, and its default filter (sAMAccountName) finds alice."""
@@ -2227,7 +2513,7 @@ class LdapPerlOldStartTls(LdapPerlOldCase):
         ca = self.ca()
         with self.subTest("StartTLS"):
             slapd = self.slapd(tls=self.ldaps(ca, "security simple_bind=1\n"), starttls=True)
-            d = self.start(slapd.url)
+            d = self.start(slapd.url, TLS_OPTIONS=f"cafile => {perl_string(ca.cert)}")
             self.assert_login(d, "PASS")
             with d.connect() as c:
                 r = c.ascii_login("carol", "", data=["carolpw", "newpw", "newpw"])
@@ -2246,7 +2532,7 @@ class LdapPerlOldStartTls(LdapPerlOldCase):
         """FLAG_CACHE_CONNECTION, slapd closes the idle connection: the new connection starts TLS before its bind."""
         ca = self.ca()
         slapd = self.slapd(tls=self.ldaps(ca, "security simple_bind=1\nidletimeout 1\n"), starttls=True)
-        d = self.start(slapd.url, FLAG_CACHE_CONNECTION="1")
+        d = self.start(slapd.url, FLAG_CACHE_CONNECTION="1", TLS_OPTIONS=f"cafile => {perl_string(ca.cert)}")
         self.assert_login(d, "PASS")
         wait_for_idle_close(slapd)
         self.assert_login(d, "PASS")
@@ -2270,6 +2556,40 @@ class LdapPerlOldStartTls(LdapPerlOldCase):
             self.assert_login(d, "FAIL")
         self.assertGreaterEqual(peer.hellos, 2)
         self.assertEqual(peer.after_failure, [])
+
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_server_certificate_is_checked(self):
+        """ldaps:// and StartTLS: by default the back-end checks the CA and the name of the server certificate.
+
+        A failed check is a backend error with a line on stderr; "verify => 'none'" in TLS_OPTIONS turns it off.
+        """
+        for starttls in (False, True):
+            for case, slapd, options, passes, text in self.certificate_cases(starttls):
+                with self.subTest(starttls=starttls, case=case):
+                    log = self.scratch_file(f"verify-{starttls}-{case}.log", "")
+                    d = self.start(slapd.url, log, TLS_OPTIONS=options)
+                    self.assert_login(d, "PASS" if passes else "FAIL")
+                    with open(log, errors="replace") as f:
+                        if text:
+                            self.assertIn(text, f.read())
+
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_password_change_server_certificate(self):
+        """A password change connects to the first server of LDAP_HOSTS: the back-end checks its certificate too.
+
+        The login gets the second server, because the back-end does not trust the CA of the first one.
+        """
+        trusted, untrusted = self.ca(), self.ca()
+        first, second = self.slapd(tls=self.ldaps(untrusted)), self.slapd(tls=self.ldaps(trusted))
+        log = self.scratch_file("chpw-verify.log", "")
+        d = self.start(f"{first.url} {second.url}", log, TLS_OPTIONS=f"cafile => {perl_string(trusted.cert)}")
+        self.assert_login(d, "PASS")
+        with d.connect() as c:
+            r = c.ascii_login("carol", "", data=["carolpw", "newpw", "newpw"])
+        self.assertNotEqual(r.statuses[-1], "PASS", r)
+        self.assertEqual(first.binds(), [])
+        with open(log, errors="replace") as f:
+            self.assertIn("no connection to the LDAP server: SSL connect attempt failed", f.read())
 
 
 class LdapPerlOldPasswordChange(LdapPerlOldCase):
@@ -2303,7 +2623,9 @@ class LdapPerlAuthOnly(LdapHarness, DaemonTestCase):
 
     def results(self, url, count=1, **env):
         """The AV_A_RESULT of count logins of alice in one back-end process, and its stderr; env: for the back-end."""
-        env = {**os.environ, "LDAP_HOSTS": url, "LDAP_BASE": BASE, "LDAP_USER": READER, "LDAP_PASSWD": "readerpw",
+        # not from the caller: the TLS settings of the tests
+        inherited = {k: v for k, v in os.environ.items() if k not in ("TLS_OPTIONS", "LDAP_SKIP_STARTTLS")}
+        env = {**inherited, "LDAP_HOSTS": url, "LDAP_BASE": BASE, "LDAP_USER": READER, "LDAP_PASSWD": "readerpw",
                **env}
         p = subprocess.run([PERL, LDAP_PERL_AUTHONLY], input=b"4 alice\n8 alicepw\n49 AUTH\n=\n" * count,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60, check=False)
@@ -2315,7 +2637,7 @@ class LdapPerlAuthOnly(LdapHarness, DaemonTestCase):
         """StartTLS before all binds; a server without StartTLS is a backend error, and no bind follows."""
         ca = self.ca()
         slapd = self.slapd(tls=self.ldaps(ca, "security simple_bind=1\n"), starttls=True)
-        self.assertEqual(self.results(slapd.url)[0], ["ACK"])
+        self.assertEqual(self.results(slapd.url, TLS_OPTIONS=f"cafile => {perl_string(ca.cert)}")[0], ["ACK"])
         self.assertTrue(slapd.binds())
         self.assertEqual([dn for dn, over_tls in slapd.binds() if not over_tls], [])
         slapd = self.slapd()
@@ -2328,7 +2650,8 @@ class LdapPerlAuthOnly(LdapHarness, DaemonTestCase):
         ca = self.ca()
         slapd = self.slapd(tls=self.ldaps(ca, "security simple_bind=1\nidletimeout 1\n"), starttls=True)
         env = {**os.environ, "LDAP_HOSTS": slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
-               "LDAP_PASSWD": "readerpw", "FLAG_CACHE_CONNECTION": "1"}
+               "LDAP_PASSWD": "readerpw", "FLAG_CACHE_CONNECTION": "1",
+               "TLS_OPTIONS": f"cafile => {perl_string(ca.cert)}"}
         with subprocess.Popen([PERL, LDAP_PERL_AUTHONLY], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, env=env) as p:
             watchdog = threading.Timer(60, p.kill)
@@ -2365,6 +2688,21 @@ class LdapPerlAuthOnly(LdapHarness, DaemonTestCase):
         self.assertEqual(self.results(peer.url, 2, FLAG_CACHE_CONNECTION="1")[0], ["ERR", "ERR"])
         self.assertGreaterEqual(peer.hellos, 2)
         self.assertEqual(peer.after_failure, [])
+
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_server_certificate_is_checked(self):
+        """ldaps:// and StartTLS: by default the back-end checks the CA and the name of the server certificate.
+
+        A failed check is a backend error (ERR) with a line on stderr; "verify => 'none'" in TLS_OPTIONS turns it off.
+        """
+        for starttls in (False, True):
+            for case, slapd, options, passes, text in self.certificate_cases(starttls):
+                with self.subTest(starttls=starttls, case=case):
+                    env = {} if options is None else {"TLS_OPTIONS": options}
+                    results, stderr = self.results(slapd.url, **env)
+                    self.assertEqual(results, ["ACK" if passes else "ERR"], stderr)
+                    if text:
+                        self.assertIn(text, stderr)
 
 
 @unittest.skipUnless(perl_ldap(), "no Net::LDAP or IO::Socket::SSL for Perl")
@@ -2440,14 +2778,6 @@ class LdapPython(LdapTests, DaemonTestCase):
         return MODULE.substitute(module="external", url=url, base=BASE, uid="{}", extra=extra,
                                  exec=command)
 
-    @unittest.skip("the groupOfNames walk of the Python back-end gives no groups for LDAP_NESTED_GROUP_DEPTH=1")
-    def test_group_depth(self):
-        pass
-
-    @unittest.skip("without the root DSE the Python back-end does not use the generic server type")
-    def test_no_root_dse(self):
-        pass
-
     @staticmethod
     def TRUST(cafile):
         # ldap3 compares only the DNS names of the certificate with the host
@@ -2458,6 +2788,43 @@ class LdapPython(LdapTests, DaemonTestCase):
         if not tls and not starttls_default:
             kwargs.setdefault("LDAP_SKIP_STARTTLS", "1")
         return super().start(ldif, policy, tls, **kwargs)
+
+    # the memberOf walk of the Python back-end reaches each group at its shallowest depth too
+    test_memberof_depth_order = LdapMt.test_memberof_depth_order
+
+    def test_memberof_depth_limit_searches(self):
+        """memberOf: the walk gives the groups of the last level it may give, but does not search their parents.
+
+        Depth 1: nora is in l3, l3 is in zz. Depth 2: nora is in cyc-a, cyc-a in cyc-b, cyc-b in zz.
+        """
+        for depth, chain, motd in (("1", ("l3", "zz"), "l3\n"), ("2", ("cyc-a", "cyc-b", "zz"), "cycle\n")):
+            ldif = person("nora", f"objectClass: extensibleObject\nmemberOf: cn={chain[0]},ou=groups,{BASE}\n")
+            for name, parent in zip(chain, chain[1:] + (None,)):
+                ldif += f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: groupOfNames\nobjectClass: extensibleObject\n"
+                ldif += f"cn: {name}\nmember: cn=nobody,{BASE}\n"
+                ldif += f"memberOf: cn={parent},ou=groups,{BASE}\n" if parent else ""
+            with self.subTest(depth=depth):
+                slapd, d = self.start(ldif=ldif, LDAP_NESTED_GROUP_DEPTH=depth)
+                with d.connect() as c:
+                    r = c.ascii_login("nora", "norapw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", motd), r)
+                with open(slapd.log, errors="replace") as f:
+                    log = f.read()
+                bases = [n for n in chain if re.search(rf'SRCH base="cn={n},ou=groups,{BASE}" scope=0 ', log, re.I)]
+                self.assertEqual(bases, list(chain[:int(depth) - 1]))
+
+    def test_group_depth_overlapping_paths(self):
+        """Depth 2, una is in ga and gb, ga is in gb, gb is in l3: l3 is two levels from una, in both search orders."""
+        groups = {"ga": "uid=una,ou=people,{base}", "gb": "uid=una,ou=people,{base}\nmember: cn=ga,ou=groups,{base}",
+                  "l3": "cn=gb,ou=groups,{base}"}
+        for order in (("ga", "gb", "l3"), ("gb", "ga", "l3")):
+            ldif = person("una") + "".join(f"\ndn: cn={g},ou=groups,{BASE}\nobjectClass: groupOfNames\ncn: {g}\n"
+                                           f"member: {groups[g].format(base=BASE)}\n" for g in order)
+            with self.subTest(order=order):
+                _, d = self.start(ldif=ldif, LDAP_NESTED_GROUP_DEPTH="2")
+                with d.connect() as c:
+                    r = c.ascii_login("una", "unapw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", "l3\n"), r)
 
     def capture_stderr(self, name):
         """The next start() runs the back-end through a script that writes its stderr to the file name.
@@ -2620,16 +2987,16 @@ class LdapPython(LdapTests, DaemonTestCase):
 
     @unittest.skipUnless(LINUX, "the open files of the back-end are found through /proc")
     def test_failed_server_detection_closes_the_connection(self):
-        """A failure after the first connect (no root DSE after the bind) is a backend error; the connection closes."""
+        """A failure after the first connect (the server closes it at the root DSE search) is a backend error."""
         log = self.capture_stderr("detection")
-        # the bind passes, the root DSE search of ldap3 after it does not; no StartTLS: it reads the root DSE before
-        _, d = self.start(access=ACCESS + "\nrestrict search", LDAP_SKIP_STARTTLS="1")
+        # slapd closes a bound connection at a larger request: the bind passes, the root DSE search does not
+        _, d = self.start(access=ACCESS + "\nsockbuf_max_incoming_auth 100", LDAP_SKIP_STARTTLS="1")
         self.assert_login(d, "FAIL")
         before = backend_fds(d, LDAP_PYTHON)
         for _ in range(10):
             self.assertEqual(self.login(d), "FAIL")
         self.assertEqual(backend_fds(d, LDAP_PYTHON), before)
-        self.assertIn("supported_features", self.stderr(log, "supported_features"))
+        self.assertIn("session terminated by server", self.stderr(log, "session terminated by server"))
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_reconnect_starts_tls(self):
@@ -2670,6 +3037,31 @@ class LdapPython(LdapTests, DaemonTestCase):
             with self.subTest(user=user), d.connect() as c:
                 self.assertEqual(c.pap(user, password).status_name, status)
         self.assertEqual([dn for dn, _ in slapd.binds()], [READER, ALICE, READER, BOB, READER, DAVE])
+
+    def test_no_root_dse(self):
+        """A server that does not give the root DSE to LDAP_USER: the generic server type, not a backend error."""
+        # the first rule denies only LDAP_USER: the back-end must not read the root DSE anonymously instead
+        cases = (("LDAP_USER denied", f'by dn.exact="{READER}" none by * read', False),
+                 ("no client, StartTLS", "by * none", True))
+        for i, (name, root_dse, starttls) in enumerate(cases):
+            with self.subTest(name):
+                if starttls and not tls.openssl_available():
+                    self.skipTest("the certificates need the openssl command")
+                log = self.capture_stderr(f"no-root-dse-{i}")
+                if starttls:
+                    ca = self.ca()
+                    slapd, d = self.start(tls=self.ldaps(ca, "security simple_bind=1\n"), starttls=True,
+                                          root_dse=root_dse, **self.TRUST(ca.cert))
+                else:
+                    slapd, d = self.start(root_dse=root_dse)
+                with d.connect() as c:
+                    r = c.ascii_login("alice", "alicepw")
+                    self.assertEqual((r.status_name, r.server_msg), ("PASS", "netadmins in staff\n"), r)
+                with d.connect() as c:
+                    self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+                self.assertIn("no root DSE: the LDAP server type is generic", self.stderr(log))
+                if starttls:
+                    self.assertEqual([dn for dn, over_tls in slapd.binds() if not over_tls], [])
 
     def test_root_dse_per_connection(self):
         """The back-end reads the root DSE on a new connection only, not after each bind."""
@@ -2814,6 +3206,247 @@ class LdapPython(LdapTests, DaemonTestCase):
                 _, d = self.start(ldif=ldif + sam, access=access)
                 self.assert_answer(d, user, fallback=True)
                 self.assertIn("continuation reference", self.stderr(log, "continuation reference"))
+
+    GIDS_LOG = 'log gids { destination = "$tmp/gids.log" authentication format = "$${user} gids=$${gids}" }\n'
+
+    def test_posix_member_uid_without_gid_number(self):
+        """nora has no gidNumber, but she is in memberUid of ops and people."""
+        # the second group has the name people only as its second cn
+        ldif = person("nora") + "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\n{more}"
+                                        f"gidNumber: {gid}\nmemberUid: nora\n"
+                                        for name, more, gid in (("ops", "", 1010), ("nora2", "cn: people\n", 1011)))
+        _, d = self.start(ldif=ldif, settings=self.GIDS_LOG + "authentication log = gids\n")
+        with d.connect() as c:
+            r = c.ascii_login("nora", "norapw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
+        self.assertRegex(d.wait_log("gids", "nora gids="), r"nora gids=(1010,1011|1011,1010)\n")
+
+    def test_posix_member_uid_of_the_entry(self):
+        """The user logs in as KAI, the entry has the uid kai: memberUid (caseExactIA5Match) holds kai."""
+        ldif = person("kai", "objectClass: posixAccount\nuidNumber: 2003\ngidNumber: 1012\nhomeDirectory: /home/kai\n")
+        ldif += "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\ngidNumber: {gid}\n"
+                        "memberUid: kai\n" for name, gid in (("ops", 1013), ("people", 1014)))
+        for env in ({}, {"LDAP_TACMEMBER": "uid"}):
+            with self.subTest(env=env):
+                _, d = self.start(ldif=ldif, settings=self.GIDS_LOG + "authentication log = gids\n", **env)
+                with d.connect() as c:
+                    r = c.ascii_login("KAI", "kaipw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
+                # the primary gid first
+                self.assertRegex(d.wait_log("gids", "KAI gids="), r"KAI gids=1012,(1013,1014|1014,1013)\n")
+
+    def test_posix_member_uid_of_the_login_only(self):
+        """eve has the uid values eve and admin: only the uid of the login counts, so no group of admin."""
+        ldif = person("eve", "uid: admin\n") + "".join(
+            f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\ngidNumber: {gid}\nmemberUid: {uid}\n"
+            for name, gid, uid in (("ops", 1021, "eve"), ("people", 1022, "eve"), ("admins", 1023, "admin")))
+        _, d = self.start(ldif=ldif, settings=self.GIDS_LOG + "authentication log = gids\n")
+        with d.connect() as c:
+            r = c.ascii_login("eve", "evepw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
+        self.assertRegex(d.wait_log("gids", "eve gids="), r"eve gids=(1021,1022|1022,1021)\n")
+        # a login through the other uid value of the entry: that value, not the uid of the RDN
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("admin", "evepw").status_name, "PASS")
+        self.assertIn("admin gids=1023\n", d.wait_log("gids", "admin gids="))
+
+    def start_by_cn(self, ldif):
+        """slapd with ldif and the daemon, LDAP_FILTER by cn and the gids log; returns (daemon, stderr log, slapd)."""
+        slapd = self.slapd(ldif)
+        log = self.capture_stderr("by-cn")
+        env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"}
+        module = self.module(slapd.url, setenv(env)).replace("(uid={})", "(cn={})")
+        return self.start_daemon(self.GIDS_LOG + "authentication log = gids\n"
+                                 + POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1)), log, slapd
+
+    def assert_gids(self, d, user, gids):
+        """The login of user (password <user>pw) passes with gids."""
+        offset = d.log_size("gids")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login(user, user + "pw").status_name, "PASS")
+        self.assertIn(f"{user} gids={gids}\n", d.wait_log("gids", f"{user} gids=", offset=offset))
+
+    def test_posix_member_uid_of_a_login_by_cn(self):
+        """LDAP_FILTER finds the user by cn. zedx has the uid values zed1 and zed2 and the RDN cn=zedx: no memberUid
+        group (none of the uid values is the login). amy has the RDN cn=amy+uid=A\\+B: the group of a+b only. quinn has
+        no uid: no memberUid group, also if a group has memberUid quinn (the uid of another entry). pat has the only
+        uid p123, which is not the login and not in the RDN: no memberUid group (an ACL could hide the real uid)."""
+        ldif = (f"\ndn: cn=zedx,ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: zedx\nsn: zedx\nuid: zed1\nuid: zed2\n"
+                "userPassword: zedxpw\n"
+                f"\ndn: cn=amy+uid=A\\+B,ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: amy\nsn: amy\nuid: a+b\n"
+                "uid: amy2\nuserPassword: amypw\n"
+                f"\ndn: cn=quinn,ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: quinn\nsn: quinn\n"
+                "userPassword: quinnpw\n"
+                f"\ndn: cn=pat,ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: pat\nsn: pat\nuid: p123\n"
+                "userPassword: patpw\n")
+        ldif += "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\ngidNumber: {gid}\n"
+                        f"memberUid: {uid}\n"
+                        for name, gid, uid in (("g1", 1041, "zed1"), ("g2", 1042, "zed2"), ("g3", 1043, "a+b"),
+                                               ("g4", 1044, "amy2"), ("g5", 1045, "quinn"), ("g6", 1046, "p123")))
+        d, log, _ = self.start_by_cn(ldif)
+        for user, gids in (("zedx", ""), ("amy", "1043"), ("quinn", ""), ("pat", "")):
+            self.assert_gids(d, user, gids)
+        stderr = self.stderr(log, "user pat: ")
+        for user in ("zedx", "pat"):
+            self.assertIn(f"user {user}: no uid value of the entry is the login or the uid of the RDN: no memberUid "
+                          "search\n", stderr)
+        self.assertNotIn("user quinn: ", stderr)
+
+    def test_posix_member_uid_of_an_rdn_with_a_hash(self):
+        """hana (found by cn) has the RDN uid=h#1: the uid of the RDN, also with "#" (no escape in RFC 4514)."""
+        ldif = (f"\ndn: uid=h#1,ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: hana\nsn: hana\nuid: h#1\n"
+                "userPassword: hanapw\n"
+                f"\ndn: cn=hgrp,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: hgrp\ngidNumber: 1048\nmemberUid: h#1\n")
+        d, _, _ = self.start_by_cn(ldif)
+        self.assert_gids(d, "hana", "1048")
+
+    def test_posix_member_uid_case_of_the_login(self):
+        """Upper and lower case of ASCII only, as the other back-ends: the login STRASSE is not the uid straße, the
+        login KELV is not the uid U+212A + "elv" (Kelvin sign). Both get the group of the uid of the RDN."""
+        ldif = ""
+        for login, rdn, other, gid in (("STRASSE", "prim", "straße", 1050), ("KELV", "kprim", "\u212aelv", 1051)):
+            uid = base64.b64encode(other.encode()).decode()
+            ldif += (f"\ndn: uid={rdn},ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: {login}\nsn: s\nuid: {rdn}\n"
+                     f"uid:: {uid}\nuserPassword: {login}pw\n"
+                     f"\ndn: cn=g{rdn},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: g{rdn}\ngidNumber: {gid}\n"
+                     f"memberUid: {rdn}\n")
+        d, _, _ = self.start_by_cn(ldif)
+        self.assert_gids(d, "STRASSE", "1050")
+        self.assert_gids(d, "KELV", "1051")
+
+    def test_posix_member_uid_with_a_unicode_space(self):
+        """The uid of the RDN of nbx ends with U+00A0: the memberUid filter keeps it, so no group of the uid nb."""
+        dn = base64.b64encode(f"uid=nb\u00a0,ou=people,{BASE}".encode()).decode()
+        uid = base64.b64encode("nb\u00a0".encode()).decode()
+        ldif = (f"\ndn:: {dn}\nobjectClass: inetOrgPerson\ncn: nbx\nsn: nbx\nuid:: {uid}\nuserPassword: nbxpw\n"
+                f"\ndn: cn=nbgrp,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: nbgrp\ngidNumber: 1049\nmemberUid: nb\n")
+        d, _, slapd = self.start_by_cn(ldif)
+        self.assert_gids(d, "nbx", "")
+        # the search was done, with the U+00A0 (UTF-8 C2 A0)
+        with open(slapd.log, errors="replace") as f:
+            self.assertRegex(f.read(), r"(?i)memberUid=nb\\c2\\a0\)")
+
+    def start_peer(self, name, rdn, uids):
+        """An AdPeer with alice at rdn (bytes; the whole DN if it ends with a backslash), with the uid values uids, and the
+        daemon; returns (peer, daemon, log)."""
+        peer = AdPeer()
+        self.addCleanup(peer.stop)
+        peer.down = False
+        dn = rdn if rdn.endswith(b"\\") else rdn + b",cn=users," + BASE.encode()
+        peer.ALICE = ber(0x64, ber(0x04, dn),
+                         ber(0x30, ber(0x30, ber(0x04, b"sAMAccountName"), ber(0x31, ber(0x04, b"alice"))),
+                             ber(0x30, ber(0x04, b"uid"), ber(0x31, *(ber(0x04, u) for u in uids)))))
+        log = self.capture_stderr(name)
+        env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1", "LDAP_SKIP_POSIXGROUP": "0"}
+        module = self.module(peer.url, setenv(env)).replace("(uid={})", "(sAMAccountName={})")
+        return peer, self.start_daemon(self.GIDS_LOG + "authentication log = gids\n"
+                                       + POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1)), log
+
+    def test_posix_member_uid_not_utf8(self):
+        """alice has a uid value that is not UTF-8 (slapd refuses it, so a peer gives it): no memberUid search, and
+        the back-end continues. Also with the RDN uid=\\FF and the uid value U+FFFD (not the same value)."""
+        for case, dn, uids in (("uid", b"cn=alice", (b"\xff",)),
+                               ("RDN", b"uid=\\FF", (b"\xff", "\ufffd".encode()))):
+            with self.subTest(case=case):
+                peer, d, log = self.start_peer("not-utf8-" + case, dn, uids)
+                for _ in range(2):
+                    self.assert_gids(d, "alice", "")
+                self.assertIn("user alice: no uid value of the entry", self.stderr(log, "user alice: "))
+                self.assertTrue(peer.filters)
+                self.assertEqual([f for f in peer.filters if b"memberUid" in f], [])
+
+    def test_posix_member_uid_of_an_rdn_by_oid_or_ber(self):
+        """The RDN of alice (found by sAMAccountName) gives her uid by the OID or the name userid of uid (ASCII case
+        only), or as a BER hexstring of a character string (RFC 4514), as ldapmavis-mt and the Perl back-end read it.
+        A leading "\\#" stays a "#". A BER value that is not a primitive character string with a one-byte tag, not
+        valid in its type, cut short, too long, with an indefinite length, a length field of more than 4 bytes or
+        bytes after it is no uid: no memberUid search, and the back-end continues. A NUL in the value counts. A
+        backslash at the end of the DN is not part of the value. Each case: the RDN, the uid values of alice, the
+        memberUid value (None: no search)."""
+        for case, rdn, uids, value in (
+                ("OID", b"0.9.2342.19200300.100.1.1=a1", (b"a1",), b"a1"),
+                ("userid", b"UserID=a1", (b"a1",), b"a1"),
+                ("dotless i", "u\u0131d=a1".encode(), (b"a1",), None),
+                ("UTF8String", b"uid=#0C026131", (b"a1",), b"a1"),
+                ("BMPString", b"uid=#1e0400610031", (b"a1",), b"a1"),
+                ("escaped #", b"uid=\\#a1", (b"#a1",), b"#a1"),
+                ("INTEGER", b"uid=#020105", (b"5", b"\x05"), None),
+                ("cut short", b"uid=#0c0561", (b"a",), None),
+                ("tag only", b"uid=#0c", (b"",), None),
+                ("odd number of hex digits", b"uid=#0c0", (b"",), None),
+                ("length above sys.maxsize", b"uid=#0c88ffffffffffffffff61", (b"a",), None),
+                ("long length", b"uid=#0c81026131", (b"a1",), b"a1"),
+                ("IA5String, length field of 4 bytes", b"uid=#1684000000026131", (b"a1",), b"a1"),
+                ("length field of 5 bytes", b"uid=#0c8500000000026131", (b"a1",), None),
+                ("not hex", b"uid=#0c01 61", (b"a", b"#0c01 61"), None),
+                ("long-form tag", b"uid=#1f0c026131", (b"a1",), None),
+                ("TeletexString", b"uid=#1402e931", ("\xe91".encode(),), "\xe91".encode()),
+                ("UniversalString", b"uid=#1c080000006100000031", (b"a1",), b"a1"),
+                ("BMPString surrogate pair", b"uid=#1e04d83dde00", ("\U0001f600".encode(),), "\U0001f600".encode()),
+                ("PrintableString 8 bit", b"uid=#1302e931", (b"\xe91", "\xe91".encode()), None),
+                ("BMPString lone surrogate", b"uid=#1e02d800", ("\ufffd".encode(), b"\xed\xa0\x80"), None),
+                ("UTF8String overlong", b"uid=#0c02c080", (b"\0", b"\xc0\x80"), None),
+                ("UTF8String not UTF-8", b"uid=#0c0261ff", (b"a", "a\ufffd".encode()), None),
+                ("bytes after it", b"uid=#0c0261310000", (b"a1",), None),
+                ("indefinite length", b"uid=#0c80", (b"",), None),
+                ("NUL", b"uid=#0c03610062", (b"a\0b",), b"a\0b"),
+                ("NUL, differs after it", b"uid=#0c03610062", (b"a\0c",), None),
+                ("constructed", b"uid=#2c030c0161", (b"a", b"\x0c\x01a"), None),
+                ("constructed, indefinite length", b"uid=#2c800c01610000", (b"a",), None),
+                ("empty, indefinite length", b"uid=#0c800000", (b"",), None),
+                ("SET, length field of 5 bytes", b"uid=#31850000000006310011000080", (b"a",), None),
+                ("constructed BIT STRING", b"uid=#2330e90000d8", (b"a",), None),
+                ("backslash at the end of the DN", b"uid=#0c0161\\", (b"a",), b"a")):
+            with self.subTest(case=case):
+                peer, d, log = self.start_peer("rdn-" + re.sub(r"\W+", "-", case), rdn, uids)
+                self.assert_gids(d, "alice", "")
+                searched = [f for f in peer.filters if b"memberUid" in f]
+                if value is None:
+                    self.assertEqual(searched, [])
+                    self.assertIn("user alice: no uid value of the entry", self.stderr(log, "user alice: "))
+                else:
+                    self.assertEqual(len(searched), 1, peer.filters)
+                    self.assertIn(ber(0xA3, ber(0x04, b"memberUid"), ber(0x04, value)), searched[0])
+
+    def test_posix_primary_gid_of_two_groups(self):
+        """Two posixGroups have the primary gid of rex: both count with each name, as the system gives the gid all."""
+        ldif = person("rex", "objectClass: posixAccount\nuidNumber: 2004\ngidNumber: 1015\nhomeDirectory: /home/rex\n")
+        ldif += f"\ndn: cn=ops,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: ops\ngidNumber: 1015\n"
+        ldif += f"\ndn: cn=staff2,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: staff2\ncn: people\ngidNumber: 1015\n"
+        for env in ({}, {"LDAP_TACMEMBER": "gidNumber"}):
+            with self.subTest(env=env):
+                _, d = self.start(ldif=ldif, **env)
+                with d.connect() as c:
+                    r = c.ascii_login("rex", "rexpw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
+
+    def test_posix_member_uid_search_errors(self):
+        """nora has no gidNumber and is in memberUid of two groups: a size limit of 1 gives FAIL; a continuation
+        reference (a referral object) gives a backend error."""
+        ldif = person("nora") + "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\n"
+                                        f"gidNumber: {gid}\nmemberUid: nora\n" for name, gid in (("ops", 1010), ("people", 1011)))
+        referral = (f"\ndn: ou=remote,ou=groups,{BASE}\nobjectClass: referral\nobjectClass: extensibleObject\nou: remote\n"
+                    f"ref: ldap://127.0.0.1:9/ou=remote,ou=groups,{BASE}\n")
+        # LDAP_BASE_GROUP: the groupOfNames walk does not see the referral
+        for case, args, fallback in (("size limit", {"access": ACCESS + "\nsizelimit 1"}, False),
+                                     ("reference", {"ldif": ldif + referral}, True)):
+            with self.subTest(case=case):
+                _, d = self.start(**{"ldif": ldif, **args}, LDAP_BASE_GROUP=f"ou=people,{BASE}")
+                self.assert_answer(d, "nora", fallback)
+
+    def test_posix_gid_number_filter_characters(self):
+        """The gidNumber of gil is "*" or "1016 " (slapadd does not check the INTEGER syntax): the filter keeps the
+        value (no presence filter, no space removed), so no group."""
+        group = f"\ndn: cn=pnet,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: pnet\ncn: netadmins\ngidNumber: 1016\n"
+        for gid in ("*", "1016 "):
+            with self.subTest(gid=gid):
+                value = base64.b64encode(gid.encode()).decode()
+                ldif = person("gil", f"objectClass: posixAccount\nuidNumber: 2005\ngidNumber:: {value}\n"
+                                     "homeDirectory: /home/gil\n")
+                _, d = self.start(ldif=ldif + group)
+                with d.connect() as c:
+                    r = c.ascii_login("gil", "gilpw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
 
     def test_memberof_of_a_group_that_does_not_exist(self):
         """A memberOf value of a group that the server does not have fails the answer, without a backend error."""
@@ -3033,6 +3666,37 @@ class LdapPython(LdapTests, DaemonTestCase):
                                        timeout=60, check=False)
                     self.assertNotEqual(p.returncode, 0, p.stderr.decode())
                     self.assertIn(f"invalid {name}: {value!r}", p.stderr.decode())
+
+
+@unittest.skipUnless(perl_ldap(), "no Net::LDAP or IO::Socket::SSL for Perl")
+class PerlTlsOptionsValue(unittest.TestCase):
+    def test_invalid_value(self):
+        """A TLS_OPTIONS that is not a list of pairs, or a verify that Net::LDAP does not know: the Perl back-ends do
+        not start. Net::LDAP takes an unknown verify value as "none"."""
+        for script in (LDAP_PERL, LDAP_PERL_OLD, LDAP_PERL_AUTHONLY):
+            verify = "invalid TLS_OPTIONS: verify is not none, optional or require"
+            pairs = "invalid TLS_OPTIONS: not a list of Perl key-value pairs"
+            for value, message in (("verify => 'never'", verify), ("verify => undef", verify), ("cafile => ", pairs),
+                                   ("-verify => 'never'", verify), ("verify => 'none', -verify => 'x'", verify),
+                                   ("cafile => 'x', verify", pairs), ("cafile => 'secret'xyz'", pairs)):
+                with self.subTest(script=os.path.basename(script), value=value):
+                    env = {**os.environ, "LDAP_HOSTS": "ldap://127.0.0.1:1", "TLS_OPTIONS": value}
+                    p = subprocess.run([PERL, script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.PIPE, env=env, timeout=60, check=False)
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertIn(message, p.stderr.decode())
+                    self.assertNotIn("secret", p.stderr.decode())  # no values in the messages, also no Perl warning
+
+    def test_valid_value(self):
+        """verify in any case of letters, as Net::LDAP takes it: the back-ends start (and stop at the end of input)."""
+        for script in (LDAP_PERL, LDAP_PERL_OLD, LDAP_PERL_AUTHONLY):
+            for value in ("verify => 'none'", "'-verify' => 'none'", "verify => 'Optional'",
+                          "verify => 'REQUIRE', cafile => '/x'", "verify => undef, '--verify' => 'require'", ""):
+                with self.subTest(script=os.path.basename(script), value=value):
+                    env = {**os.environ, "LDAP_HOSTS": "ldap://127.0.0.1:1", "TLS_OPTIONS": value}
+                    p = subprocess.run([PERL, script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.PIPE, env=env, timeout=60, check=False)
+                    self.assertEqual(p.returncode, 0, p.stderr.decode())
 
 
 if __name__ == "__main__":

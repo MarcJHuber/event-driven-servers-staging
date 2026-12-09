@@ -17,14 +17,13 @@
 #include <time.h>
 #include <ldap.h>
 #include <ctype.h>
+#include <limits.h>
 #include <sys/resource.h>
 #ifdef WITH_PCRE2
 #include "misc/mypcre2.h"
 #endif
 #include "misc/utf.h"
 #include "misc/version.h"
-
-#include "misc/mytimegm.h"
 
 #define TRISTATE_DUNNO  0
 #define TRISTATE_YES    1
@@ -826,6 +825,125 @@ static int ad_password_must_change(const char *diag)
 
 static pthread_mutex_t mutex_lock;
 
+// the n ASCII digits at *s as a number, -1 for another character; *s moves past the digits
+static int gt_digits(const char **s, const char *end, int n)
+{
+    int v = 0;
+    for (int i = 0; i < n; i++, (*s)++) {
+	if (*s == end || **s < '0' || **s > '9')
+	    return -1;
+	v = 10 * v + **s - '0';
+    }
+    return v;
+}
+
+// seconds as time_t; a 32-bit time_t gets the nearest time that it can hold
+static time_t to_time_t(long long seconds)
+{
+    if (sizeof(time_t) < sizeof(long long))
+	return seconds > INT32_MAX ? INT32_MAX : (seconds < INT32_MIN ? INT32_MIN : (time_t) seconds);
+    return (time_t) seconds;
+}
+
+// the days from 1970-01-01 to a date of the proleptic Gregorian calendar
+static long long days_from_civil(long long y, int m, int d)
+{
+    y -= m < 3;
+    long long era = (y >= 0 ? y : y - 399) / 400;
+    long long yoe = y - era * 400;
+    long long doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+
+// the POSIX time (whole seconds) of an LDAP GeneralizedTime (RFC 4517 3.3.13); -1 for another value
+static int generalized_time(const struct berval *bv, time_t *t)
+{
+    static const int mdays[] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    const char *s = bv->bv_val, *end = bv->bv_val + bv->bv_len;
+    int year = gt_digits(&s, end, 4);
+    int month = gt_digits(&s, end, 2);
+    int day = gt_digits(&s, end, 2);
+    int hour = gt_digits(&s, end, 2);
+    if (year < 0 || month < 1 || month > 12 || day < 1 || day > mdays[month - 1] || hour < 0 || hour > 23)
+	return -1;
+    if (month == 2 && day == 29 && (year % 4 || (year % 100 == 0 && year % 400)))
+	return -1;
+    int minute = 0, second = 0, unit = 3600;
+    if (s < end && *s >= '0' && *s <= '9') {
+	minute = gt_digits(&s, end, 2);
+	unit = 60;
+	if (minute < 0 || minute > 59)
+	    return -1;
+	if (s < end && *s >= '0' && *s <= '9') {
+	    second = gt_digits(&s, end, 2);
+	    unit = 1;
+	    if (second < 0 || second > 60)
+		return -1;
+	}
+    }
+    // the whole seconds of the fraction: a decimal carry from the last digit
+    int fraction = 0;
+    if (s < end && (*s == '.' || *s == ',')) {
+	const char *first = ++s;
+	if (s == end || *s < '0' || *s > '9')
+	    return -1;
+	while (s < end && *s >= '0' && *s <= '9')
+	    s++;
+	for (const char *d = s; d > first; d--)
+	    fraction = ((d[-1] - '0') * unit + fraction) / 10;
+    }
+    int zone = 0;
+    if (s < end && *s == 'Z')
+	s++;
+    else if (s < end && (*s == '+' || *s == '-')) {
+	int sign = (*s++ == '-') ? -1 : 1;
+	int zone_hour = gt_digits(&s, end, 2), zone_minute = 0;
+	if (zone_hour < 0 || zone_hour > 23)
+	    return -1;
+	if (s < end) {
+	    zone_minute = gt_digits(&s, end, 2);
+	    if (zone_minute < 0 || zone_minute > 59)
+		return -1;
+	}
+	zone = sign * (3600 * zone_hour + 60 * zone_minute);
+    } else
+	return -1;
+    if (s != end)
+	return -1;
+    // POSIX time has no leap seconds: timegm() can count them (TZ=right/UTC)
+    long long minute_start = 86400 * days_from_civil(year, month, day) + 3600 * hour + 60 * minute - zone;
+    // a leap second is the last second of a UTC day
+    if (second == 60 && (minute_start % 86400 + 86400) % 86400 != 86340)
+	return -1;
+    *t = to_time_t(minute_start + second + fraction);
+    return 0;
+}
+
+// len bytes of s on stderr, bytes other than printable ASCII as \xHH; the caller locks stderr
+static void print_printable(const char *s, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+	unsigned char c = (unsigned char) s[i];
+	if (c < 0x20 || c > 0x7e)
+	    fprintf(stderr, "\\x%02x", c);
+	else
+	    fputc(c, stderr);
+    }
+}
+
+// a krbPasswordExpiration that is not a GeneralizedTime; MAVIS reads stderr lines of up to 8191 bytes
+static void not_a_generalized_time(const struct berval *bv, const char *dn)
+{
+    size_t dn_len = strlen(dn);
+    flockfile(stderr);
+    fprintf(stderr, "%d: krbPasswordExpiration \"", __LINE__);
+    print_printable(bv->bv_val, bv->bv_len > 64 ? 64 : bv->bv_len);
+    fputs(bv->bv_len > 64 ? "...\" of " : "\" of ", stderr);
+    print_printable(dn, dn_len > 1024 ? 1024 : dn_len);
+    fputs(dn_len > 1024 ? "... is not a GeneralizedTime: no expiry\n" : " is not a GeneralizedTime: no expiry\n", stderr);
+    funlockfile(stderr);
+}
+
 static void av_write(av_ctx *ac, uint32_t result)
 {
     size_t len = av_array_to_char_len(ac);
@@ -950,7 +1068,9 @@ static void *run_thread(void *arg)
 	char *dn = ldap_get_dn(ldap, entry);
 	av_set(ac, AV_A_DN, dn);
 
-	time_t expiry = -1;
+	time_t expiry = 0;
+	int has_expiry = 0;	// a GeneralizedTime can be before 1970
+	int has_shadow_expire = 0;
 
 	char *tactype = av_get(ac, AV_A_TACTYPE);
 	int is_auth = !strcmp(tactype, AV_V_TACTYPE_AUTH) || !strcmp(tactype, AV_V_TACTYPE_CHPW);
@@ -982,19 +1102,6 @@ static void *run_thread(void *arg)
 			av_set(ac, AV_A_SHELL, v[0]->bv_val);
 		    } else if (!strcasecmp(attribute, "homeDirectory")) {
 			av_set(ac, AV_A_HOME, v[0]->bv_val);
-		    } else if (!strcasecmp(attribute, "shadowExpire")) {
-			int i = atoi(v[0]->bv_val);
-			if (i > -1)
-			    expiry = i * 86400;
-		    } else if (!strcasecmp(attribute, "krbPasswordExpiration")) {
-			struct tm tm = { 0 };
-			char z;
-			if (7 == sscanf(v[0]->bv_val, "%4d%2d%2d%2d%2d%2d%c", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec, &z)
-			    && z == 'Z') {
-			    tm.tm_year -= 1900;
-			    tm.tm_mon -= 1;
-			    expiry = mytimegm(&tm);
-			}
 		    }
 		}
 		ldap_value_free_len(v);
@@ -1003,6 +1110,29 @@ static void *run_thread(void *arg)
 	}
 	if (be)
 	    ber_free(be, 0);
+	// not in the loop: LDAP_TACMEMBER can name shadowExpire
+	struct berval **shadow = ldap_get_values_len(ldap, entry, "shadowExpire");
+	if (shadow && *shadow) {
+	    has_shadow_expire = 1;
+	    long long days = strtoll(shadow[0]->bv_val, NULL, 10);
+	    if (days > -1) {
+		expiry = to_time_t(days > LLONG_MAX / 86400 ? LLONG_MAX : 86400 * days);
+		has_expiry = 1;
+	    }
+	}
+	if (shadow)
+	    ldap_value_free_len(shadow);
+	// as in the Perl and Python back-ends: krbPasswordExpiration only without shadowExpire, and only to log in
+	struct berval **krb = (has_shadow_expire || !is_auth) ? NULL : ldap_get_values_len(ldap, entry, "krbPasswordExpiration");
+	if (krb && *krb) {
+	    // a malformed value does not refuse the login; the user bind checks the password
+	    if (generalized_time(*krb, &expiry))
+		not_a_generalized_time(*krb, dn);
+	    else
+		has_expiry = 1;
+	}
+	if (krb)
+	    ldap_value_free_len(krb);
 	ldap_msgfree(res);
 
 	if (ldap_skip_groupofnames != 1)
@@ -1028,7 +1158,7 @@ static void *run_thread(void *arg)
 	    char *cap = av_get(ac, AV_A_CALLER_CAP);
 	    int caller_cap_chpw = (cap && strstr(cap, ":chpw:"));
 
-	    if (expiry > -1 && expiry < time(NULL)) {
+	    if (has_expiry && expiry < time(NULL)) {
 		av_set(ac, AV_A_USER_RESPONSE, "Password has expired.");
 		if (caller_cap_chpw && (capabilities & (CAP_PWMODIFY | CAP_AD)))
 		    av_set(ac, AV_A_PASSWORD_MUSTCHANGE, "1");

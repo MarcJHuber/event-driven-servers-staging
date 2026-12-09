@@ -864,6 +864,106 @@ class RegexOnOtherAttributes(DaemonTestCase):
 
 
 @needs_loopback_net
+class ArgsWithLongSeparator(DaemonTestCase):
+    """"${args,separator}" in a script condition: a separator longer than the free space makes the dump grow, too."""
+
+    NAS_IDENTIFIER = 32
+    SEPARATOR = "S" * 2000
+    CONFIG = """
+	include = "%s"
+	device radius-nas {
+		address = 127.0.0.6
+		key = tactest
+		radius.key = %s
+	}
+	user alice {
+		password login = clear alicepw
+		password pap = login
+	}
+	profile admin {
+		script {
+			if ("$${args,%s}" =~ /SNAS-Identifier=n5/) set radius[Reply-Message] = "separated"
+			permit
+		}
+	}
+	ruleset {
+		rule { script { profile = admin permit } }
+	}
+""" % (DICTIONARY, SECRET, SEPARATOR)
+    UDP = True
+
+    def test_each_attribute_has_its_separator(self):
+        attributes = [(self.NAS_IDENTIFIER, b"n%d" % i) for i in range(1, 6)]
+        r = self.radius(SECRET, source=NAS).access_request("alice", "alicepw", attributes=attributes,
+                                                           message_authenticator=True)
+        self.assertEqual((r.code_name, r.get(radius.REPLY_MESSAGE)), ("Access-Accept", [b"separated"]), r)
+
+
+@needs_loopback_net
+class ArgsWithLongAttributeName(DaemonTestCase):
+    """"${args}" in a script condition: a name longer than the free space makes the dump grow, too."""
+
+    NAS_IDENTIFIER = 32
+    LONG_ATTRIBUTE = 200
+    LONG_NAME = "L" * 2000
+    LONG_ENUM = 201
+    VENDOR_SPECIFIC = 26
+    LONG_VENDOR = 99999
+    CONFIG = """
+	include = "%s"
+	radius.dictionary {
+		attribute %s	%d	string
+		attribute Long-Enum	%d	integer
+		{
+			%s	7
+		}
+	}
+	radius.dictionary %s %d {
+		attribute Short	1	string
+	}
+	device radius-nas {
+		address = 127.0.0.6
+		key = tactest
+		radius.key = %s
+	}
+	user alice {
+		password login = clear alicepw
+		password pap = login
+	}
+	profile admin {
+		script {
+			if ("$${args}" =~ /L{2000}=x/) set radius[Reply-Message] = "named"
+			if ("$${args}" =~ /Long-Enum=V{2000}/) set radius[Reply-Message] = "enum"
+			if ("$${args}" =~ /W{2000}:Short=x/) set radius[Reply-Message] = "vendor"
+			permit
+		}
+	}
+	ruleset {
+		rule { script { profile = admin permit } }
+	}
+""" % (DICTIONARY, LONG_NAME, LONG_ATTRIBUTE, LONG_ENUM, "V" * 2000, "W" * 2000, LONG_VENDOR, SECRET)
+    UDP = True
+    # six escaped values fill more than 6000 bytes: a 2000-byte name does not fit into the rest
+    FILL = [(NAS_IDENTIFIER, b"\x01" * 253)] * 6
+
+    def access_request(self, attribute):
+        return self.radius(SECRET, source=NAS).access_request("alice", "alicepw", attributes=self.FILL + [attribute],
+                                                              message_authenticator=True)
+
+    def test_the_attribute_has_its_name(self):
+        r = self.access_request((self.LONG_ATTRIBUTE, b"x"))
+        self.assertEqual((r.code_name, r.get(radius.REPLY_MESSAGE)), ("Access-Accept", [b"named"]), r)
+
+    def test_the_value_has_its_name(self):
+        r = self.access_request((self.LONG_ENUM, (7).to_bytes(4, "big")))
+        self.assertEqual((r.code_name, r.get(radius.REPLY_MESSAGE)), ("Access-Accept", [b"enum"]), r)
+
+    def test_the_vendor_has_its_name(self):
+        r = self.access_request((self.VENDOR_SPECIFIC, self.LONG_VENDOR.to_bytes(4, "big") + bytes([1, 3]) + b"x"))
+        self.assertEqual((r.code_name, r.get(radius.REPLY_MESSAGE)), ("Access-Accept", [b"vendor"]), r)
+
+
+@needs_loopback_net
 class EqualOnOtherAttributes(DaemonTestCase):
     """"==" and "!=" on a string or address attribute compare its text."""
 

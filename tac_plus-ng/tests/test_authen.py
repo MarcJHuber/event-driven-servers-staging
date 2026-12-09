@@ -566,5 +566,43 @@ class Type6Undecryptable(DaemonTestCase):
         self.assert_rejected(nas + USERS + "type6-key = wrong\n", self.WRONG_KEY, None)
 
 
+@needs_loopback_net
+class ProfileAclCache(DaemonTestCase):
+    """The profile ACL decides also on a later request of the same connection, which gets its result from the cache."""
+
+    CONFIG = """
+	device single {
+		address = 127.0.0.3
+		key = tactest
+		single-connection = yes
+	}
+	user alice {
+		password pap = clear alicepw
+	}
+	profile locked {
+		acl { deny }
+	}
+	ruleset {
+		rule { script { profile = locked permit } }
+	}
+"""
+
+    def test_second_request(self):
+        c = self.connect(source="127.0.0.3", single_connect=True)
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                self.assertEqual(c.pap("alice", "alicepw").status_name, "FAIL")
+
+    def test_acl_sees_each_request(self):
+        """The cache key has no authen-type, so a PAP deny of the profile ACL must not deny an ASCII login."""
+        d = self.start_daemon(self.CONFIG.replace("password pap = clear alicepw",
+                                                  "password pap = clear alicepw\n\t\tpassword login = clear alicepw")
+                              .replace("acl { deny }", "acl { if (authen-type == pap) deny permit }"))
+        c = self.connect(d, source="127.0.0.3", single_connect=True)
+        self.assertEqual(c.pap("alice", "alicepw").status_name, "FAIL")
+        self.assertEqual(c.ascii_login("alice", "alicepw").status_name, "PASS")
+        self.assertEqual(c.pap("alice", "alicepw").status_name, "FAIL")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,8 @@ For the answers B does not give
 -- none at all, an Access-Challenge, many Class attributes, a Class
 value with a NUL or with "CACS:" -- a RADIUS responder of the test
 takes the place of B. All tests run with radmavis (one request at a
-time, module "external") as well.
+time, module "external") as well. A backend built with freeradius-client
+runs only the tests of FreeradiusClient.
 
 A backend error opens the fallback of the realm ("authentication
 fallback period"): the fallback-only user rescue can log in. As
@@ -110,6 +111,38 @@ tls-cert-file {cert}
 tls-key-file {key}
 """
 
+# freeradius-client refuses the radcli keywords and the radcli dictionary, and requires these keywords
+FREERADIUS_CLIENT_CONF = """\
+authserver 127.0.0.1:{port}:{secret}
+acctserver 127.0.0.1:{port}:{secret}
+servers /dev/null
+bindaddr {nas}
+dictionary {dictionary}
+mapfile /dev/null
+auth_order radius
+login_tries 1
+login_timeout 5
+radius_timeout 1
+radius_retries 1
+radius_deadtime 0
+nologin /dev/null
+issue /dev/null
+login_radius /bin/false
+login_local /bin/false
+"""
+
+FREERADIUS_CLIENT_DICTIONARY = """\
+ATTRIBUTE User-Name 1 string
+ATTRIBUTE User-Password 2 string
+ATTRIBUTE NAS-IP-Address 4 ipaddr
+ATTRIBUTE NAS-Port 5 integer
+ATTRIBUTE Service-Type 6 integer
+ATTRIBUTE Reply-Message 18 string
+ATTRIBUTE State 24 string
+ATTRIBUTE Class 25 string
+VALUE Service-Type Authenticate-Only 8
+"""
+
 NETADMINS_MOTD = "Member of netadmins.\n"
 
 # The radcli messages of a failed TLS start (lib/tls.c), through syslog with LOG_PERROR
@@ -188,6 +221,16 @@ def need_apply_config(backend):
         raise unittest.SkipTest(f"{os.path.basename(backend)} is built without rc_apply_config(): {m[0].decode()}")
 
 
+@functools.cache
+def library(backend):
+    """The RADIUS client library of the backend, from the Version line of its usage: radcli or freeradius-client."""
+    usage = subprocess.run([backend], capture_output=True, timeout=30, env=sanitizer_env(), check=False).stderr
+    m = re.search(rb"^Version: \S+/(radcli|freeradius-client)\b", usage, re.MULTILINE)
+    if m is None:
+        raise AssertionError(f"no library in the usage of {backend}: {usage!r}")
+    return m[1].decode()
+
+
 def exchange(backend, conf, body, options=()):
     """One request to the backend in the legacy protocol, without tac_plus-ng."""
     return subprocess.run([backend, "-c", conf, "group_attribute=Class", *options], input=body + b"=\n",
@@ -206,11 +249,11 @@ def reply_pairs(p):
 class Responder:
     """A RADIUS server on a free UDP port that answers every request with reply = (code, attributes).
 
-    reply None: it never answers. requests counts what it got.
+    reply None: it never answers. requests counts what it got. secret signs the replies.
     """
 
-    def __init__(self, reply=None):
-        self.reply, self.requests = reply, 0
+    def __init__(self, reply=None, secret=SECRET):
+        self.reply, self.requests, self.secret = reply, 0, secret
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
@@ -228,7 +271,7 @@ class Responder:
                     code, attributes = self.reply
                     raw = radius.Packet(code, request.identifier, request.authenticator, attributes).encode()
                     # Response Authenticator, RFC 2865 3
-                    raw = raw[:4] + hashlib.md5(raw + SECRET.encode()).digest() + raw[20:]
+                    raw = raw[:4] + hashlib.md5(raw + self.secret.encode()).digest() + raw[20:]
                     self.sock.sendto(raw, peer)
 
     def close(self):
@@ -244,6 +287,12 @@ class RadmavisTestCase(DaemonTestCase):
 
     CONFIG = None
     BACKEND = RADMAVIS_MT
+    LIBRARY = "radcli"
+
+    def setUp(self):
+        if library(self.BACKEND) != self.LIBRARY:
+            self.skipTest(f"{os.path.basename(self.BACKEND)} is built with {library(self.BACKEND)}")
+        super().setUp()
 
     def tls_ca(self, name="ca"):
         need_tls()
@@ -296,8 +345,8 @@ class RadmavisTestCase(DaemonTestCase):
         return server, self.start_client(port, template=template, dictionary=dictionary, transport=transport,
                                          serv_type=serv_type, options=options)
 
-    def responder(self, reply=None):
-        r = Responder(reply)
+    def responder(self, reply=None, secret=SECRET):
+        r = Responder(reply, secret)
         self.addCleanup(r.close)
         return r
 
@@ -607,6 +656,61 @@ class RadiusMfa(RadmavisTestCase):
 @unittest.skipUnless(os.path.exists(RADMAVIS), "the build has no radmavis (radcli missing)")
 class Radmavis(RadiusTests, RadmavisTestCase):
     """The same tests with radmavis, in "mavis module = external"."""
+
+    BACKEND = RADMAVIS
+
+
+class FreeradiusClient(FailedLogin):
+    """freeradius-client has no CHALLENGE_RC: rc_auth() gives BADRESP_RC for an Access-Challenge."""
+
+    LIBRARY = "freeradius-client"
+
+    def radcli_conf(self, port, transport="udp", dictionary=None, trust=None, serv_type=None):
+        """port: one port, or a tuple of ports: freeradius-client takes one server from each authserver line."""
+        ports = port if isinstance(port, tuple) else (port,)
+        dictionary = self.scratch_file("dictionary", FREERADIUS_CLIENT_DICTIONARY)
+        text = FREERADIUS_CLIENT_CONF.format(port=ports[0], secret=SECRET, nas=NAS, dictionary=dictionary)
+        return self.scratch_file("radiusclient.conf", text + "".join(f"authserver 127.0.0.1:{p}:{SECRET}\n"
+                                                                     for p in ports[1:]))
+
+    def test_access_accept(self):
+        r = self.responder((ACCESS_ACCEPT, [(CLASS, "netadmins")]))
+        a = self.start_client(r.port)
+        with a.connect() as c:
+            reply = c.ascii_login("alice", "alicepw")
+            self.assertEqual((reply.status_name, reply.server_msg), ("PASS", NETADMINS_MOTD), reply)
+
+    def test_reply_with_a_bad_authenticator_is_a_failed_login(self):
+        """rc_auth() gives the BADRESP_RC of a challenge for it too: the backend cannot tell them apart."""
+        r = self.responder((ACCESS_ACCEPT, []), secret="othersecret")
+        a = self.start_client(r.port)
+        with a.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "FAIL")
+        self.assertGreater(r.requests, 0)
+        with a.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+
+    def test_challenge_then_no_answer_is_a_failed_login(self):
+        """rc_auth() asks the next server after a challenge: its TIMEOUT_RC must not open the fallback."""
+        challenge = self.responder((ACCESS_CHALLENGE, [(STATE, "otp")]))
+        silent = self.responder()
+        a = self.start_client((challenge.port, silent.port))
+        with a.connect(timeout=10.0) as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "FAIL")
+        self.assertGreater(challenge.requests, 0)
+        self.assertGreater(silent.requests, 0)
+        with a.connect(timeout=10.0) as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+
+
+@unittest.skipUnless(os.path.exists(RADMAVIS_MT), "the build has no radmavis-mt")
+class FreeradiusClientMt(FreeradiusClient, RadmavisTestCase):
+    """radmavis-mt built with freeradius-client."""
+
+
+@unittest.skipUnless(os.path.exists(RADMAVIS), "the build has no radmavis")
+class FreeradiusClientRadmavis(FreeradiusClient, RadmavisTestCase):
+    """radmavis built with freeradius-client."""
 
     BACKEND = RADMAVIS
 
