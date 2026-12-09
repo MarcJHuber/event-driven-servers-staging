@@ -623,8 +623,9 @@ static void read_from_child(struct context *ctx, int cur)
 			    ctx->ac = qp->ac;
 			    RB_delete_but_keep_data(ctx->mcx->backlog_fifo, rbn);
 #ifdef DEBUG_RB
-			    fprintf(stderr, "EXT remove backlog_fifo %p\n", RB_payload(rbn, void *));
+			    fprintf(stderr, "EXT remove backlog_fifo %p\n", qp);
 #endif
+			    free(qp);
 			    ctx->mcx->backlog_cur--;
 			    ctx->mcx->usage++;
 			    ctx->mcx->cx_stat[ctx->index].counter++;
@@ -962,6 +963,7 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 		q->ac = NULL;
 		res = q->result;
 		RB_delete_but_keep_data(mcx->outgoing, r);
+		free(q);
 #ifdef DEBUG_RB
 		fprintf(stderr, "EXT delete outgoing %p\n", r);
 #endif
@@ -984,17 +986,12 @@ static int mavis_cancel_in(mavis_ctx *mcx, void *app_ctx)
 
     if ((r = RB_search(mcx->backlog_app_ctx, &q))) {
 	struct query *qp = RB_payload(r, struct query *);
-	io_sched_pop(mcx->io, qp);
 	mcx->backlog_cur--;
-	RB_search_and_delete(mcx->backlog_app_ctx, qp);
+	RB_delete(mcx->backlog_app_ctx, r);
+	RB_search_and_delete(mcx->backlog_serial, qp);
+	// backlog_fifo frees the query, so it goes last
 	RB_search_and_delete(mcx->backlog_fifo, qp);
-	RB_delete(mcx->backlog_serial, r);
-#ifdef DEBUG_RB
-	fprintf(stderr, "EXT delete backlog_serial %p\n", r);
-#endif
     } else if ((r = RB_search(mcx->outgoing, &q))) {
-	struct query *qp = RB_payload(r, struct query *);
-	io_sched_pop(mcx->io, qp);
 	RB_delete(mcx->outgoing, r);
 #ifdef DEBUG_RB
 	fprintf(stderr, "EXT delete outgoing %p\n", r);
@@ -1003,7 +1000,8 @@ static int mavis_cancel_in(mavis_ctx *mcx, void *app_ctx)
     }
 
     for (i = 0; i < mcx->child_max; i++)
-	if (mcx->cx[i] && mcx->cx[i]->ac && mcx->cx[i]->ac->app_ctx == app_ctx) {
+	// a child with the canceled flag works for an older session at the same address
+	if (mcx->cx[i] && mcx->cx[i]->ac && !mcx->cx[i]->canceled && mcx->cx[i]->ac->app_ctx == app_ctx) {
 	    mcx->cx[i]->canceled = 1;
 	    break;
 	}
@@ -1035,6 +1033,7 @@ static int mavis_recv_in(mavis_ctx *mcx, av_ctx **ac, void *app_ctx)
 	fprintf(stderr, "EXT delete outgoing %p\n", r);
 #endif
 	RB_delete_but_keep_data(mcx->outgoing, r);
+	free(qp);
 	res = mavis_send(mcx->top, ac);
 	if (res == MAVIS_FINAL)
 	    res = MAVIS_FINAL_DEFERRED;

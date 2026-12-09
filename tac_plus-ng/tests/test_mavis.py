@@ -2742,6 +2742,24 @@ def dacl_downloads(case, d, name, n):
         c.close()
 
 
+def worker_leaks(test, d, worker):
+    """The LeakSanitizer reports of a worker, (pid, starttime), of a daemon started with detect_leaks=1, after it exits."""
+    pid, start = worker
+    os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + 30
+    while daemon_alive(pid, start) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    test.assertFalse(daemon_alive(pid, start), "worker %d did not exit" % pid)
+    report = ""
+    for path in glob.glob(os.path.join(d.tmp, "*san.%d" % pid)):
+        with open(path) as f:
+            report += f.read()
+    # the configuration pools always leak: a complete, symbolized report has them
+    for text in ("ERROR: LeakSanitizer", " in main ", "SUMMARY: AddressSanitizer"):
+        test.assertIn(text, report)
+    return re.split(r"\n(?=(?:Direct|Indirect) leak)", report)
+
+
 @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
 class MavisAnswerFreed(DaemonTestCase):
     """mavis_switch() and mavis_dacl_switch() freed the MAVIS answer only when a user took it, mavis_ctx_switch() never."""
@@ -2761,20 +2779,7 @@ class MavisAnswerFreed(DaemonTestCase):
     def leak_reports(self, d, worker):
         """All LeakSanitizer reports of the worker, after the worker exits."""
         self.assertEqual(self.worker(d), worker)
-        pid, start = worker
-        os.kill(pid, signal.SIGTERM)
-        deadline = time.monotonic() + 30
-        while daemon_alive(pid, start) and time.monotonic() < deadline:
-            time.sleep(0.1)
-        self.assertFalse(daemon_alive(pid, start), "worker %d did not exit" % pid)
-        report = ""
-        for path in glob.glob(os.path.join(d.tmp, "*san.%d" % pid)):
-            with open(path) as f:
-                report += f.read()
-        # the configuration pools always leak: a complete, symbolized report has them
-        for text in ("ERROR: LeakSanitizer", " in main ", "SUMMARY: AddressSanitizer"):
-            self.assertIn(text, report)
-        return re.split(r"\n(?=(?:Direct|Indirect) leak)", report)
+        return worker_leaks(self, d, worker)
 
     def leaked_answers(self, d, worker, function="av_new"):
         """The LeakSanitizer reports of function (av_new()) of the worker, after it exits."""
