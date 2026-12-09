@@ -1409,6 +1409,87 @@ class MustChangeNotCached(DaemonTestCase):
         self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "AUTH", "MFA"])
 
 
+class TacinfoCacheMustChange(DaemonTestCase):
+    """tacinfo_cache does not keep an answer that tells that the password must change.
+
+    tacinfo_cache answers INFO from its files. It wrote the answer without
+    AV_A_PASSWORD_MUSTCHANGE, so the next prefetch got the local login
+    password of the profile without the requirement.
+    """
+
+    CONFIG = None
+
+    def start(self, user, cache=None):
+        if not cache:
+            cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+            self.addCleanup(shutil.rmtree, cache)
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis prefetch")
+        d = self.start_daemon('\tmavis module = tacinfo_cache { directory = "%s" }\n' % cache
+                              + Stub.module(childs=(1, 1)) + backend + PERMIT_ADMIN)
+        stub = Stub(d)
+        stub.set(users={"alice": user})
+        return d, stub
+
+    def test_must_change_answer_is_not_kept(self):
+        d, stub = self.start({"profile": "{ password login = clear old }", "mustchange": True})
+        for _ in range(2):
+            with d.connect() as c:
+                s = c.session()
+                self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+                self.assertEqual(s.cont("old").status_name, "GETDATA", "no password change dialog")
+                s.cont(abort=True)
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "INFO"])
+
+    def test_must_change_answer_removes_the_kept_answer(self):
+        """An AUTH answer that tells that the password must change removes the answer that INFO got before."""
+        d, stub = self.start({"password": "old", "profile": "{ password login = mavis }"})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        stub.set(users={"alice": {"password": "old", "mustchange": True, "profile": "{ password login = mavis }"}})
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+            self.assertEqual(s.cont("old").status_name, "GETDATA", "no password change dialog")
+            s.cont(abort=True)
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "AUTH", "AUTH", "INFO"])
+
+    def test_long_directory_name(self):
+        """A must-change answer removes only its file in the cache directory, not a file next to the directory."""
+        top = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, top)
+        cache = os.path.join(top, "a-directory-with-a-long-name")
+        os.mkdir(cache)
+        other = (cache + "/")[:36]
+        self.assertEqual(os.path.dirname(other), top)
+        with open(other, "w") as f:
+            f.write("other file\n")
+        d, stub = self.start({"profile": "{ password login = clear old }", "mustchange": True}, cache)
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+            self.assertEqual(s.cont("old").status_name, "GETDATA")
+            s.cont(abort=True)
+        stub.set(users={"alice": {"profile": "{ password login = clear old }"}})
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        with open(other) as f:
+            self.assertEqual(f.read(), "other file\n")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "INFO"])
+        self.assertTrue(glob.glob(os.path.join(cache, "*", "*")), "no file in the cache directory")
+
+    def test_answer_without_must_change_is_kept(self):
+        """The control: the second prefetch gets the INFO answer from the file."""
+        d, stub = self.start({"profile": "{ password login = clear old }"})
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
+
+
 class SessionUserAttributes(DaemonTestCase):
     """The attributes (av_ctx) of the MAVIS answers that a session-specific user keeps."""
 
