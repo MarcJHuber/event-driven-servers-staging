@@ -173,6 +173,7 @@ struct io_context {
     struct io_handler *handler;
     rb_tree_t *events_by_data;
     rb_tree_t *events_by_time;
+    rb_node_t *exec_next;	/* the next timer of io_sched_exec() */
     void *io_invalid_i;
     void *io_invalid_o;
     void *io_invalid_h;
@@ -1590,6 +1591,17 @@ static void port_io_destroy(struct io_context *io)
 }
 #endif
 
+// a timer callback can remove the next timer of io_sched_exec(): io_sched_exec() then continues after it
+static void delete_by_time(struct io_context *io, struct io_sched *isc)
+{
+    rb_node_t *rbn = RB_search(io->events_by_time, isc);
+    if (rbn) {
+	if (rbn == io->exec_next)
+	    io->exec_next = RB_next(rbn);
+	RB_delete(io->events_by_time, rbn);
+    }
+}
+
 static void insert_isc(rb_tree_t *t, struct io_sched *isc)
 {
     while (!RB_insert(t, isc)) {
@@ -1621,7 +1633,7 @@ void io_sched_add(struct io_context *io, void *data, void *proc, time_t tv_sec, 
     if (rbn) {
 	isc = RB_payload(rbn, struct io_sched *);
 	ioe->next = isc->event;
-	RB_search_and_delete(io->events_by_time, isc);
+	delete_by_time(io, isc);
     } else {
 	isc = Xcalloc(1, sizeof(struct io_sched));
 	isc->data = data;
@@ -1691,7 +1703,7 @@ void *io_sched_pop(struct io_context *io, void *data)
 
 	isc->event = i->next;
 	free(i);
-	RB_search_and_delete(io->events_by_time, isc);
+	delete_by_time(io, isc);
 	if (isc->event) {
 	    isc->time_when.tv_sec = io_now.tv_sec + isc->event->time_wait.tv_sec;
 	    isc->time_when.tv_usec = io_now.tv_usec + isc->event->time_wait.tv_usec;
@@ -1725,7 +1737,7 @@ void io_sched_drop(struct io_context *io, void *data)
 
 	isc->event = i->next;
 	free(i);
-	RB_search_and_delete(io->events_by_time, isc);
+	delete_by_time(io, isc);
 	while (isc->event) {
 	    i = isc->event;
 	    isc->event = i->next;
@@ -1846,24 +1858,29 @@ int io_sched_exec(struct io_context *io)
 
     io_reschedule(io);
 
-    for (rb_node_t * rbnext, *rbn = RB_first(io->events_by_time);
+    for (rb_node_t * rbn = RB_first(io->events_by_time);
 	 rbn && (ios = RB_payload(rbn, struct io_sched *)) && (ios->time_when.tv_sec < io_now.tv_sec
 							       || (ios->time_when.tv_sec == io_now.tv_sec && ios->time_when.tv_usec <= io_now.tv_usec));
-	 rbn = rbnext) {
-	rbnext = RB_next(rbn);
+	 rbn = io->exec_next) {
+	io->exec_next = RB_next(rbn);
 	Debug((DEBUG_PROC, " executing ...\n"));
 	if (ios->event->proc)
 	    ((void (*)(void *, int)) (ios->event->proc)) (ios->data, -1);
 	Debug((DEBUG_PROC, "... done.\n"));
     }
+    io->exec_next = NULL;
 
     io_reschedule(io);
 
     rb_node_t *rbn = RB_first(io->events_by_time);
     if (rbn) {
 	ios = RB_payload(rbn, struct io_sched *);
-	if (ios)
+	if (ios) {
 	    poll_timeout = 1 + (int) ((ios->time_when.tv_sec - io_now.tv_sec) * 1000) + (int) ((ios->time_when.tv_usec - io_now.tv_usec) / 1000);
+	    // a callback can add a due timer that this pass does not reach: a negative timeout would wait without end
+	    if (poll_timeout < 0)
+		poll_timeout = 0;
+	}
 
 	Debug((DEBUG_PROC, "poll_timeout = %dms\n", poll_timeout));
     }

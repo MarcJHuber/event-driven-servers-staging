@@ -1152,6 +1152,72 @@ print([(i, lib.av_get(ac, i)) for i in range(int(sys.argv[2])) if lib.av_get(ac,
 """
 
 
+# argv[2] "pop": three timers that are due, in the order 1, 2, 3; the callback of timer 1 removes timer 2.
+# "again": timers 1 and 2; the callback of timer 1 sets timer 2 again to now, then adds timer 5 10 ms later.
+# Each callback removes its own timer. Prints the timers that ran and the poll timeout of two io_sched_exec() calls.
+NEXT_TIMER = r"""
+import ctypes, sys, time
+lib = ctypes.CDLL(sys.argv[1])
+lib.io_init.restype = ctypes.c_void_p
+lib.io_sched_add.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long, ctypes.c_long)
+lib.io_sched_pop.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+lib.io_sched_pop.restype = ctypes.c_void_p
+lib.io_sched_drop.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+lib.io_sched_exec.argtypes = (ctypes.c_void_p,)
+io = lib.io_init()
+ran = []
+
+@ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int)
+def timer(data, cur):
+    ran.append(data)
+    lib.io_sched_drop(io, data)
+    if data == 1 and sys.argv[2] == "pop":
+        lib.io_sched_pop(io, 2)
+    elif data == 1:
+        lib.io_sched_add(io, 2, timer, 0, 0)
+        time.sleep(0.01)
+        lib.io_sched_add(io, 5, timer, 100, 0)
+
+for data, usec in ((1, 0), (2, 1000), (3, 2000))[:3 if sys.argv[2] == "pop" else 2]:
+    lib.io_sched_add(io, data, timer, 0, usec)
+time.sleep(0.05)
+# io_sched_add() sets io_now, which io_sched_exec() compares the timers with
+lib.io_sched_add(io, 4, timer, 100, 0)
+first = lib.io_sched_exec(io)
+print(ran, first, lib.io_sched_exec(io))
+"""
+
+
+@unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
+@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
+                 "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; the daemon tests use it")
+@unittest.skipUnless(ctypes.sizeof(ctypes.c_long) == 8, "io_sched_add() takes a time_t, which is a long only on LP64")
+class TimerCallbacks(unittest.TestCase):
+    """io_sched_exec() of the installed libmavis.so, which runs the timers of the daemon and of its MAVIS modules."""
+
+    def next_timer(self, mode):
+        """The timers that ran, and the poll timeouts of the two passes."""
+        p = subprocess.run([sys.executable, "-c", NEXT_TIMER, LIBMAVIS, mode], stdout=subprocess.PIPE, timeout=30,
+                           check=True)
+        ran, first, second = p.stdout.decode().rsplit(" ", 2)
+        return ran, int(first), int(second)
+
+    def test_callback_removes_the_next_timer(self):
+        """A timer callback that removes the next timer does not stop the timers after it."""
+        ran, first, _ = self.next_timer("pop")
+        self.assertEqual(ran, "[1, 3]")
+        # no timer that is due is left: the next one is timer 4, in 100 s
+        self.assertGreater(first, 90000)
+
+    def test_callback_sets_the_next_timer_again(self):
+        """A due timer that a callback sets again and the pass leaves behind gives a poll timeout of at least 0,
+        not a negative one, which makes poll() wait without end."""
+        ran, first, second = self.next_timer("again")
+        self.assertGreaterEqual(first, 0)
+        self.assertEqual(ran, "[1, 2]")
+        self.assertGreater(second, 90000)
+
+
 @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
 @unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
                  "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; the daemon tests use it")
