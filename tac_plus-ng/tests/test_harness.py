@@ -463,16 +463,32 @@ printf '%s\\n%s\\n' 10000 65535
             self.ports_of(None, "1024 65535")
         self.assertIn("DaemonError", raised.exception.stderr)
 
+    def test_no_port_65535(self):
+        """No block has port 65535: ldap3 refuses it, so a slapd there fails each login through the Python back-end."""
+        with tempfile.NamedTemporaryFile("w") as ephemeral, tempfile.NamedTemporaryFile("w") as unprivileged:
+            ephemeral.write("32768 60999\n")
+            unprivileged.write("1024\n")
+            ephemeral.flush()
+            unprivileged.flush()
+            for worker in (*range(self.WORKERS), None):
+                env = {"TACTEST_PORT_BLOCK": str(worker), "PYTEST_XDIST_WORKER_COUNT": str(self.WORKERS)}
+                with self.subTest(worker=worker), mock.patch.object(daemon, "EPHEMERAL", ephemeral.name), \
+                        mock.patch.object(daemon, "UNPRIVILEGED", unprivileged.name), mock.patch.dict(os.environ, env):
+                    if worker is None:
+                        os.environ.pop("TACTEST_PORT_BLOCK")
+                        os.environ.pop("PYTEST_XDIST_WORKER", None)
+                    self.assertNotIn(65535, daemon.port_block())
+
     def test_workers_get_disjoint_ports(self):
         self.assert_disjoint()
 
     def test_workers_get_disjoint_ports_of_a_small_range(self):
         """176 ports above the ephemeral range give each of the 4 workers 44 ports."""
-        self.assert_disjoint("1024 65359")
+        self.assert_disjoint("1024 65358")
 
     def test_workers_get_disjoint_ports_of_a_tiny_range(self):
         """8 ports above the ephemeral range give each of the 4 workers 2 ports, and each worker samples both."""
-        self.assert_disjoint("1024 65527")
+        self.assert_disjoint("1024 65526")
 
     def assert_disjoint(self, ephemeral=None):
         seen = {}
