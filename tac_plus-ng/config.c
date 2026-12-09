@@ -852,21 +852,6 @@ tac_user *lookup_user(tac_session *session)
     return res;
 }
 
-tac_user *lookup_endpoint(tac_session *session)
-{
-    tac_user *res = NULL;
-    tac_user user = {.name = session->nac_addr_ascii };
-    for (tac_realm * r = session->ctx->realm; r && !res; r = r->parent) {
-	if (r->endpointtable)
-	    res = RB_lookup(r->endpointtable, &user);
-	if (res && res->dynamic && (res->dynamic < io_now.tv_sec)) {
-	    RB_search_and_delete(r->endpointtable, res);
-	    res = NULL;
-	}
-    }
-    return res;
-}
-
 static tac_profile *lookup_profile(char *name, tac_realm *r)
 {
     tac_profile profile = {.name.txt = name,.name.len = strlen(name) };
@@ -1624,10 +1609,6 @@ struct tac_aggregate_endpoint {
     struct tac_aggregate_endpoint *next;
 };
 
-// aggregate device = <ip>/<mask>
-// aggregate net = <ip>/<mask>
-// aggregate endpoint = <mac>/<mask>
-
 static void mac_to_binary(char *in, u_char *out)
 {
     for (int i = 0; i < 6; i++) {
@@ -1636,13 +1617,27 @@ static void mac_to_binary(char *in, u_char *out)
     }
 }
 
+static void binary_to_mac(u_char *in, char *out)
+{
+    char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 6; i++) {
+	*out++ = hex[in[i] >> 4];
+	*out++ = hex[in[i] & 15];
+    }
+    *out = 0;
+}
+
+// aggregate device = <ip>/<mask>
+// aggregate net = <ip>/<mask>
+// aggregate endpoint = <mac>/<mask>
+
 static int parse_mac_prefix(struct sym *sym, struct tac_aggregate_endpoint *e)
 {
     char *p = sym->buf;
     size_t len = strlen(p);
     char b[len + 1];
     memcpy(b, p, len + 1);
-    char *mask = strchr(p, '/');
+    char *mask = strchr(b, '/');
     if (!mask)
 	return 0;
     *mask++ = 0;
@@ -1666,12 +1661,12 @@ static void parse_aggregate(struct sym *sym, tac_realm *r)
 	a = &(r->aggregate_dev);
 	break;
     case S_endpoint: {
-	    struct tac_aggregate_endpoint **e = &(r->aggregate_endpoint);
-	    sym_get(sym);
-	    parse(sym, S_equal);
-	    while (*e)
-		e = &(*e)->next;
-	    *e = calloc(1, sizeof(struct tac_aggregate_endpoint));
+	struct tac_aggregate_endpoint **e = &(r->aggregate_endpoint);
+	sym_get(sym);
+	parse(sym, S_equal);
+	while (*e)
+	    e = &(*e)->next;
+	*e = calloc(1, sizeof(struct tac_aggregate_endpoint));
 	if (!parse_mac_prefix(sym, *e))
 	    parse_error(sym, "Expected a mac address prefix but got '%s'.", sym->buf);
 	sym_get(sym);
@@ -1713,11 +1708,11 @@ int check_aggregate(tac_realm *r, struct in6_addr *addr, enum token token)
     return 0;
 }
 
-void check_endpoint_aggregate(tac_realm *r, char *ascii_mac)
+static int check_endpoint_aggregate(tac_realm *r, char *in, char *out)
 {
     struct tac_aggregate_endpoint *agg = r->aggregate_endpoint;
     u_char mac[6];
-    mac_to_binary(ascii_mac, mac);
+    mac_to_binary(in, mac);
 
     for (; r; r = r->parent) {
 	for (; agg; agg = agg->next) {
@@ -1728,11 +1723,12 @@ void check_endpoint_aggregate(tac_realm *r, char *ascii_mac)
 	    for (; i < 6 && (aa[i] & am[i]) == (a[i] & am[i]); i++);
 	    if (i != 6)
 		continue;
-	    for (int j = 0; j < 6; j++)
-		a[j] = aa[j];
-	    return;
+	    if (out)
+		binary_to_mac(aa, out);
+	    return -1;
 	}
     }
+    return 0;
 }
 
 void parse_decls_real(struct sym *sym, tac_realm *r)
@@ -1985,8 +1981,8 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 #endif				/* GLOB_NOMATCH */
 			default:
 			    parse_etc_hosts(sym->buf, r);
-			    globfree(&globbuf);
 			}
+			globfree(&globbuf);
 			sym_get(sym);
 			continue;
 		    }
@@ -2755,6 +2751,144 @@ tac_profile *new_profile(mem_t *mem, char *name, tac_realm *r)
     return profile;
 }
 
+struct endpoint {
+   u_char mac[6];
+   tac_groups *groups;
+};
+
+tac_user *lookup_endpoint(tac_session *session)
+{
+    char ascii_mac[13];
+    if (!check_endpoint_aggregate(session->ctx->realm, session->nac_addr_ascii.txt, ascii_mac))
+	memcpy(ascii_mac, session->nac_addr_ascii.txt, 13);
+    tac_user *res = NULL;
+    tac_user user = {.name.txt = ascii_mac, .name.len = 12 };
+    u_char mac[6];
+    mac_to_binary(ascii_mac, mac);
+    for (tac_realm * r = session->ctx->realm; r && !res; r = r->parent) {
+	if (r->mactable) {
+	    struct endpoint *e = RB_lookup(r->mactable, mac);
+	    if (e) {
+		res = mem_alloc(session->mem, sizeof(tac_user));
+		res->name = session->nac_addr_ascii;
+		res->mem = session->mem;
+		res->realm = session->ctx->realm;
+		res->groups = e->groups;
+		for (int i = 0; i <= PW_MAVIS; i++)
+		    res->passwd[i] = &passwd_deny_dflt;
+		return res;
+	    }
+	}
+	if (r->endpointtable)
+	    res = RB_lookup(r->endpointtable, &user);
+	if (res && res->dynamic && (res->dynamic < io_now.tv_sec)) {
+	    RB_search_and_delete(r->endpointtable, res);
+	    res = NULL;
+	}
+    }
+    return res;
+}
+
+int compare_mac(const void *a, const void *b)
+{
+    return memcmp(((struct endpoint *) a)->mac, ((struct endpoint *) b)->mac, 6);
+}
+
+static void add_mac(struct sym *sym, tac_group *g, tac_realm *r)
+{
+    char normalized_mac[13];
+    if (!normalize_mac(sym->buf, normalized_mac))
+	parse_error(sym, "Expected a mac address but got '%s'.", sym->buf);
+    u_char mac[6];
+    mac_to_binary(normalized_mac, mac);
+
+    struct endpoint *e = NULL;
+
+    if (r->mactable) {
+	struct endpoint e_tmp = { 0  };
+	memcpy(&e_tmp.mac, mac, 6);
+	e = RB_lookup(r->mactable, &e_tmp);
+    } else
+	r->mactable = RB_tree_new(compare_mac, NULL);
+
+    if (!e) {
+	e = Xcalloc(1, sizeof(struct endpoint));
+	memcpy(e->mac, mac, 6);
+	RB_insert(r->mactable, e);
+    }
+
+    if (!e->groups)
+	e->groups = mem_alloc(NULL, sizeof(tac_groups));
+    tac_group_add(g, e->groups, NULL);
+    sym_get(sym);
+}
+
+static void add_mac_from_file(char *url, tac_group *g, tac_realm *r)
+{
+    struct sym sym = { .filename = url, .line = 1 };
+
+    char *buf;
+    int bufsize;
+
+    char *filename = confdir_strdup(url);
+    if (cfg_open_and_read(filename, &buf, &bufsize)) {
+	report_cfg_error(LOG_ERR, ~0, "Couldn't open %s: %s", url, strerror(errno));
+	tac_exit(EX_CONFIG);
+    }
+    free(filename);
+
+    sym.tlen = sym.len = bufsize;
+    sym.tin = sym.in = buf;
+
+    sym_init(&sym);
+
+    while (sym.code != S_eof)
+	add_mac(&sym, g, r);
+
+    cfg_close(url, buf, bufsize);
+}
+
+// group ... { endpoint = xxx,yyy,zzz endpoint file = filename }
+static void parse_endpoint_group(struct sym *sym, tac_group *g, tac_realm *r)
+{
+    sym_get(sym);
+    switch (sym->code) {
+	case S_equal:
+	    do {
+		sym_get(sym);
+		add_mac(sym, g, r);
+	    } while (sym->code == S_comma);
+
+	    break;
+	case S_file: {
+	    sym_get(sym);
+	    parse(sym, S_equal);
+
+	    glob_t globbuf = { 0 };
+	    globerror_sym = sym;
+
+	    switch (glob(sym->buf, GLOB_ERR | GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
+	    case 0:
+		for (int i = 0; i < (int) globbuf.gl_pathc; i++)
+		    add_mac_from_file(globbuf.gl_pathv[i], g, r);
+		break;
+#ifdef GLOB_NOMATCH
+	    case GLOB_NOMATCH:
+		globerror(sym->buf, ENOENT);
+		break;
+#endif				/* GLOB_NOMATCH */
+	    default:
+		add_mac_from_file(sym->buf, g, r);
+	    }
+	    sym_get(sym);
+	    globfree(&globbuf);
+	    break;
+	}
+	default:
+	    parse_error_expect(sym, S_file, S_equal, S_unknown);
+    }
+}
+
 static void parse_group(struct sym *sym, tac_realm *r, tac_group *parent)
 {
     sym_get(sym);
@@ -2789,6 +2923,9 @@ static void parse_group(struct sym *sym, tac_realm *r, tac_group *parent)
 		continue;
 	    case S_member:
 		parse_member(sym, &g->groups, NULL, r);
+		continue;
+	    case S_endpoint:
+		parse_endpoint_group(sym, g, r);
 		continue;
 	    default:
 		parse_error_expect(sym, S_group, S_parent, S_closebra, S_unknown);
@@ -3206,8 +3343,10 @@ int normalize_mac(char *in, char *out)
     char *p = in;
     size_t i;
     for (i = 0; i < 12 && *p; p++)
-        if (isxdigit(*p))
-            *m++ = *p, i++;
+        if (isxdigit(*p)) {
+            *m++ = tolower(*p);
+	    i++;
+	}
     if (*p || (i != 12))
         return 0;
     *m = 0;
@@ -3216,8 +3355,6 @@ int normalize_mac(char *in, char *out)
 
 static void parse_endpoint(struct sym *sym, tac_realm *r)
 {
-    enum token type = sym->code;
-
     if (!r->endpointtable)
 	r->endpointtable = RB_tree_new(compare_name, (void (*)(void *)) free_user);
 
@@ -3247,7 +3384,7 @@ static void parse_endpoint(struct sym *sym, tac_realm *r)
     if (!normalize_mac(sym->buf, mac))
         parse_error(sym, "Endpoint '%s' is not a valid MAC address", sym->buf);
 
-    tac_user *user = new_user(mac, type, r);
+    tac_user *user = new_user(mac, S_host, r);
     user->line = sym->line;
 
     tac_user *n = (tac_user *) RB_lookup(r->endpointtable, (void *) user);
@@ -4621,8 +4758,8 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 #endif				/* GLOB_NOMATCH */
 	    default:
 		parse_file(sym->buf, r->hosttree, host, NULL);
-		globfree(&globbuf);
 	    }
+	    globfree(&globbuf);
 	    sym_get(sym);
 	} else {
 	    parse(sym, S_equal);

@@ -716,7 +716,7 @@ static int refuse_tac_session(tac_session *session, char *info, enum pw_ix pw_ix
 
 static int refuse_rad_session(tac_session *session, char *info, enum pw_ix pw_ix)
 {
-    if (session->user && session->user->passwd[pw_ix]->type == S_error) {
+    if (session->user && session->user->passwd[pw_ix] && session->user->passwd[pw_ix]->type == S_error) {
 	report_auth(session, info, hint_error, S_deny);
 	rad_send_error(session, RADIUS_V_ERROR_CAUSE_ADMINISTRATIVELY_PROHIBITED);
 	return -1;
@@ -2921,8 +2921,6 @@ static void do_radius_callcheck(tac_session *session)
 
     if (query_mavis_mab(session, do_radius_callcheck, PW_LOGIN))
 	return;
-    if (refuse_rad_session(session, info, PW_LOGIN))
-	return;
     if (session->user) {
 	session->mavisauth_res = S_permit;
 	res = check_access(session, NULL, NULL, &hint, &resp);
@@ -2941,7 +2939,7 @@ static void do_radius_callcheck(tac_session *session)
 	res = author_eval_profile(session, session->profile, session->ctx->realm->script_profile_parent_first);
 
 	if (res != S_permit) {
-	    report(session, LOG_DEBUG, DEBUG_AUTHOR_FLAG, "user %s realm %s denied by ACL", session->username.txt, session->ctx->realm->name.txt);
+	    report(session, LOG_DEBUG, DEBUG_AUTHOR_FLAG, "endpoint %s realm %s denied by ACL", session->nac_addr_ascii.txt, session->ctx->realm->name.txt);
 	    res = S_deny;
 	    resp = eval_log_format(session, session->ctx, NULL, li_denied_by_acl, io_now.tv_sec, NULL);
 	}

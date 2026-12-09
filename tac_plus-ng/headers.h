@@ -423,6 +423,7 @@ struct realm {
     rb_tree_t *rad_acctlog;
     rb_tree_t *usertable;
     rb_tree_t *endpointtable;
+    rb_tree_t *mactable;
     rb_tree_t *aliastable;
     rb_tree_t *profiletable;
     rb_tree_t *acltable;
