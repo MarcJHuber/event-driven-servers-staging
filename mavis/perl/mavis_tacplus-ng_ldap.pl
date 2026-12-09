@@ -304,8 +304,39 @@ sub debug_timer_stop()
 	print STDERR $debug_title , " ($line): " , tv_interval($debug_timer, [gettimeofday]), "\n";
 }
 
-use Time::Local;
-my @now = localtime(time);
+# the POSIX time (whole seconds) of an LDAP GeneralizedTime (RFC 4517 3.3.13), undef for another value
+sub generalized_time($)
+{
+	my ($y, $mo, $d, $h, $mi, $s, $fraction, $sign, $zh, $zm) = $_[0] =~
+		/^([0-9]{4})([0-9]{2})([0-9]{2})([0-9]{2})(?:([0-9]{2})([0-9]{2})?)?(?:[.,]([0-9]+))?(?:Z|([-+])([0-9]{2})([0-9]{2})?)\z/
+		or return undef;
+	return undef if ($s // 0) > 60 || ($zh // 0) > 23 || ($zm // 0) > 59;
+	# timegm() reads a year below 1000 as an offset from 1900; the calendar repeats every 400 years
+	my $cycles = $y < 1000 ? 5 : 0;
+	my $t = eval { timegm(0, $mi // 0, $h, $d, $mo - 1, $y + 400 * $cycles) };
+	return undef unless defined $t;
+	my $unit = defined $s ? 1 : defined $mi ? 60 : 3600;
+	my $zone = (($zh // 0) * 60 + ($zm // 0)) * 60;
+	$zone = -$zone if defined $sign && $sign eq '-';
+	$t -= $cycles * 146097 * 86400 + $zone;
+	# a leap second is the last second of a UTC day
+	return undef if ($s // 0) == 60 && $t % 86400 != 86340;
+	# the whole seconds of the fraction: a decimal carry from the last digit
+	my $carry = 0;
+	$fraction //= '';
+	# substr(), not split(): a long fraction needs no list
+	for (my $i = length($fraction) - 1; $i >= 0; $i--) {
+		$carry = int((substr($fraction, $i, 1) * $unit + $carry) / 10);
+	}
+	return $t + ($s // 0) + $carry;
+}
+
+# a value for a log line: other bytes than printable ASCII as \xHH
+sub printable($)
+{
+	(my $p = $_[0]) =~ s/([^\x20-\x7e])/sprintf("\\x%02x", ord $1)/ge;
+	return $p;
+}
 
 my %gidHash; # cache gidNumber-to-cn mapping
 
@@ -526,10 +557,12 @@ retry_once:
 			} else {
 				$val = $entry->get_value('krbPasswordExpiration');
 				if (defined $val) {
-					if ($val =~ /^(\d\d\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)Z$/) {
-						my $gmt_offset = timelocal(@now) - timegm(@now);
-						$expiry = timegm($6, $5, $4, $3, $2 - 1, $1 - 1900);
-					}
+					$expiry = generalized_time($val);
+					# a malformed value does not refuse the login; the user bind checks the password
+					# MAVIS reads stderr lines of up to 8191 bytes
+					print STDERR "krbPasswordExpiration \"", printable(substr($val, 0, 64)), length $val > 64 ? "..." : "",
+						"\" of ", printable(substr($authdn, 0, 1024)), length $authdn > 1024 ? "..." : "",
+						" is not a GeneralizedTime: no expiry\n" unless defined $expiry;
 				}
 			}
 			if (defined $expiry) {

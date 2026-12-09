@@ -13,6 +13,7 @@ The password of grace does not expire (shadowExpire -1), that of heidi expired.
 import base64
 import ctypes
 import ctypes.util
+import datetime
 import glob
 import hashlib
 import os
@@ -51,6 +52,7 @@ PYTHON = "/usr/bin/python3" if os.access("/usr/bin/python3", os.X_OK) else shuti
 START_TIMEOUT = 10.0
 LDAP_OPT_X_TLS_PACKAGE = 0x6011  # from ldap.h
 CLOSE_TIMEOUT = 5.0
+DAY = 86400
 
 BASE = "dc=example,dc=com"
 READER = "cn=reader," + BASE
@@ -282,6 +284,36 @@ def person(uid, extra=""):
     """An LDIF entry for a user of one test, password <uid>pw; extra: more lines."""
     return (f"\ndn: uid={uid},ou=people,{BASE}\nobjectClass: inetOrgPerson\n{extra}"
             f"uid: {uid}\ncn: {uid}\nsn: {uid}\nuserPassword: {uid}pw\n")
+
+
+def krb_schema(syntax="1.3.6.1.4.1.1466.115.121.1.24 EQUALITY generalizedTimeMatch"):
+    """The slapd.conf line of krbPasswordExpiration; syntax: its SYNTAX and rules (default: GeneralizedTime)."""
+    return f"attributetype ( 2.16.840.1.113719.1.301.4.6.1 NAME 'krbPasswordExpiration' SYNTAX {syntax} SINGLE-VALUE )"
+
+
+def generalized_time(t, fmt="%Y%m%d%H%M%S", zone="Z", offset=0):
+    """POSIX time t as an LDAP GeneralizedTime: fmt (strftime) of the clock offset seconds east of UTC, then zone."""
+    # datetime, not gmtime(): POSIX time has no leap seconds, also with TZ=right/UTC
+    return (datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=t + offset)).strftime(fmt) + zone
+
+
+def long_fraction(t):
+    """POSIX time t as a GeneralizedTime with a fraction of the hour of 20 digits; t % 3600 % 9 is not 0.
+
+    Its first nine digits give a time before t.
+    """
+    digits = -(-(t % 3600) * 10 ** 20 // 3600)  # rounded up
+    return generalized_time(t - t % 3600, f"%Y%m%d%H.{digits:020d}")
+
+
+def printable(value):
+    """The bytes value as a back-end writes it to stderr: other bytes than printable ASCII as \\xHH."""
+    return "".join(chr(b) if 32 <= b < 127 else f"\\x{b:02x}" for b in value)
+
+
+def not_a_generalized_time(value, dn):
+    """The stderr line of a back-end for a krbPasswordExpiration that is not a GeneralizedTime."""
+    return f'krbPasswordExpiration "{value}" of {dn} is not a GeneralizedTime: no expiry'
 
 
 def perl_string(value):
@@ -1006,6 +1038,8 @@ class LdapHarness:
 
     # the LDAP_SCOPE values of the back-end for subtree, one level and base
     SCOPES = ("sub", "one", "base")
+    # the back-end gives the daemon the expiry of the password (PASSWORD_EXPIRY)
+    TELLS_EXPIRY = True
 
     def ca(self):
         """A CA with a server certificate for 127.0.0.1 and a client certificate."""
@@ -1406,6 +1440,17 @@ member: cn=xylophone,ou=groups,$base
                 self.assertEqual((r.status_name, r.server_msg), ("FAIL", "Password has expired.\n"), r)
         self.assertNotIn(f"uid=gwen,ou=people,{BASE}", [dn for dn, _ in slapd.binds()])
 
+    def test_shadow_expire_as_tacmember(self):
+        """LDAP_TACMEMBER=shadowExpire: shadowExpire still comes before krbPasswordExpiration."""
+        ldif = "".join(person(uid, "objectClass: shadowAccount\nobjectClass: extensibleObject\n"
+                              f"shadowExpire: {days}\nkrbPasswordExpiration: 20000101000000+0100\n")
+                       for uid, days in (("sina", "-1"), ("gwen", "1")))
+        _, d = self.start(ldif=ldif, access=ACCESS + "\n" + krb_schema(), LDAP_TACMEMBER="shadowExpire")
+        for uid, result in (("sina", ("PASS", "")), ("gwen", ("FAIL", "Password has expired.\n"))):
+            with self.subTest(uid=uid), d.connect() as c:
+                r = c.pap(uid, uid + "pw")
+                self.assertEqual((r.status_name, r.server_msg), result, r)
+
     def test_tacmember_with_groups(self):
         """The LDAP_TACMEMBER values are groups of the user also if the user has other groups.
 
@@ -1434,6 +1479,130 @@ member: cn=xylophone,ou=groups,$base
                 with self.subTest(base=base, user=user), d.connect() as c:
                     r = c.ascii_login(user, user + "pw")
                     self.assertEqual((r.status_name, r.server_msg), ("PASS", motd), r)
+
+    def test_krb_password_expiration_format(self):
+        """krbPasswordExpiration in each GeneralizedTime form of RFC 4517 3.3.13 sets the expiry.
+
+        Another value gives no expiry and a line on stderr; the back-end continues.
+        """
+        now = int(time.time())
+        # an hour, at :00 or :30 UTC, that started 15 to 45 minutes ago: HH.999 is in 15 to 45 minutes, HH is past
+        hour_offset = next(o for o in (0, 1800) if 900 <= (now + o) % 3600 < 2700)
+        hour = now - (now + hour_offset) % 3600
+        hour_zone = "Z" if hour_offset == 0 else "+0030"
+        past, future = now - DAY - (now - DAY) % 60, now + DAY - (now + DAY) % 60  # at :00 seconds
+        midnight = now - now % DAY + 2 * DAY  # UTC
+        lisa = now + DAY + (now % 3600 % 9 == 0)
+        valid = (  # uid, value, its POSIX time
+            ("zed", generalized_time(now - DAY), now - DAY),
+            ("zara", generalized_time(now + DAY), now + DAY),
+            ("ida", "19700102000000Z", DAY),
+            ("ines", "19600101000000Z", -315619200),
+            ("vera", "0900010100Z", -33765897600),  # the calendar repeats every 400 years
+            ("nora", "00000229000000Z", -62162121600),
+            ("kurt", "20991231235959+0100", 4102444799 - 3600),
+            ("karl", "20000101000000+0100", 946684800 - 3600),
+            # read as UTC, these values are on the other side of now
+            ("olga", generalized_time(now - 1800, zone="+0100", offset=3600), now - 1800),
+            ("otto", generalized_time(now + 1800, zone="-0130", offset=-5400), now + 1800),
+            ("hans", generalized_time(now + 1800, zone="-02", offset=-7200), now + 1800),
+            ("hilde", generalized_time(now - 1800, zone="+02", offset=7200), now - 1800),
+            ("hedda", generalized_time(now - 1800, zone="-02", offset=-7200), now - 1800),
+            ("mina", generalized_time(past, "%Y%m%d%H%M"), past),
+            ("mike", generalized_time(future, "%Y%m%d%H%M"), future),
+            ("hugo", generalized_time(past, "%Y%m%d%H"), past - past % 3600),
+            ("hera", generalized_time(future, "%Y%m%d%H"), future - future % 3600),
+            ("fred", generalized_time(now - DAY, "%Y%m%d%H%M%S.5"), now - DAY),
+            ("fritz", generalized_time(now + DAY, "%Y%m%d%H%M%S,923456"), now + DAY),  # cut, not rounded
+            ("moritz", generalized_time(past, "%Y%m%d%H%M,5", "-0800", -28800), past + 30),
+            ("mona", generalized_time(future, "%Y%m%d%H%M,5", "-0800", -28800), future + 30),
+            # the fraction is of the hour: without it, or as a fraction of a second, the value is past
+            ("fiona", generalized_time(hour, "%Y%m%d%H.999", hour_zone, hour_offset), hour + 3596),
+            ("fabian", generalized_time(past, "%Y%m%d%H.5"), past - past % 3600 + 1800),
+            # a leap second is the last second of a UTC day
+            ("leo", "20161231235960Z", 1483228800),
+            ("lena", generalized_time(midnight - 60, "%Y%m%d%H%M60", "+0100", 3600), midnight),
+            # all digits of the fraction count
+            ("lisa", long_fraction(lisa), lisa),
+        )
+        # shadowExpire (days) comes first, krbPasswordExpiration counts only without it
+        shadow = (("sven", "1", generalized_time(now + DAY, zone="+0100", offset=3600), True),
+                  ("sina", "-1", "20000101000000Z", False),
+                  ("sam", "30000", None, 30000 * DAY < now),  # 2052: more seconds than a 32-bit int
+                  ("saul", "50000", None, False),  # 2106: as a 32-bit int, a time in 1970
+                  ("sid", "4294967296", None, False))  # as a 32-bit int, 0
+        log = self.capture_stderr("krb")
+        ldif = "".join(person(uid, f"objectClass: extensibleObject\nkrbPasswordExpiration: {value}\n")
+                       for uid, value, _ in valid)
+        ldif += "".join(person(uid, "objectClass: shadowAccount\nobjectClass: extensibleObject\n"
+                               f"shadowExpire: {days}\n" + (f"krbPasswordExpiration: {value}\n" if value else ""))
+                        for uid, days, value, _ in shadow)
+        # the daemon tells the expiry that it gets from the back-end
+        settings = '\tpassword expiry warning = 3d\n\tmessage PASSWORD_EXPIRES = "expires %s"\n'
+        _, d = self.start(ldif=ldif, settings=settings, access=ACCESS + "\n" + krb_schema())
+        with d.connect() as c:
+            expired = c.pap("zed", "zedpw")
+        # the result of an expired password; it does not depend on the format
+        self.assertEqual((expired.status_name, expired.server_msg), ("FAIL", "Password has expired.\n"), expired)
+        for uid, value, t in valid:
+            with self.subTest(uid=uid, value=value), d.connect() as c:
+                if t < now:
+                    r = c.pap(uid, uid + "pw")
+                    self.assertEqual((r.status_name, r.server_msg), (expired.status_name, expired.server_msg), r)
+                else:
+                    # the expiry message comes only with an ASCII login
+                    r = c.ascii_login(uid, uid + "pw")
+                    told = self.TELLS_EXPIRY and t < now + 3 * DAY
+                    self.assertEqual((r.status_name, r.server_msg), ("PASS", f"expires {t}\n" if told else ""), r)
+        for uid, _, _, is_expired in shadow:
+            with self.subTest(uid=uid), d.connect() as c:
+                r = c.pap(uid, uid + "pw")
+                self.assertEqual((r.status_name, r.server_msg),
+                                 (expired.status_name, expired.server_msg) if is_expired else ("PASS", ""), r)
+        with d.connect() as c:
+            self.assertEqual(c.pap("kurt", "wrong").status_name, "FAIL")
+        with open(log, errors="replace") as f:
+            self.assertNotIn("is not a GeneralizedTime", f.read())
+
+        # values that slapd keeps only with another syntax (OCTET STRING); each one would be in the past
+        malformed = (b"20000101000000", b"20000230000000Z", b"19000229000000Z", b"200001012400Z", b"2000010100.Z",
+                     b"20000101000000+2400", b"20000101000000+0160", b"20000101000000Z0", b"2000-01-01T00:00:00Z",
+                     b"not a time",
+                     b"20000101000000Z\n", b"\xff", "2000010100Z\u00e9".encode(), b"20000101120060Z", b"2" * 10000,
+                     b"20000101000000Z\x00x", "\u06620000101000000Z".encode())
+        # a DN with a line feed in a value (RFC 4514 does not escape it), and a DN longer than a stderr line
+        # in 12 OUs: slapd keeps an RDN of up to about 500 bytes
+        ous = [f"ou=a\nb,{BASE}"] + [",".join(["ou=" + "\u00e9" * 100] * n + [BASE]) for n in range(1, 13)]
+        ldif = "".join(f"\ndn:: {base64.b64encode(ou.encode()).decode()}\nobjectClass: organizationalUnit\n"
+                       f"ou:: {base64.b64encode(ou[3:ou.index(',')].encode()).decode()}\n" for ou in ous)
+        dns = []
+        for i, value in enumerate(malformed):
+            entry = person(f"bad{i}", "objectClass: extensibleObject\nkrbPasswordExpiration:: "
+                                      f"{base64.b64encode(value).decode()}\n")
+            dn = f"uid=bad{i},{(ous[0], ous[-1])[i] if i < 2 else 'ou=people,' + BASE}"
+            ldif += entry.replace(f"dn: uid=bad{i},ou=people,{BASE}", f"dn:: {base64.b64encode(dn.encode()).decode()}")
+            dns.append(dn)
+        # with prefetch, a PAP login is an INFO and an AUTH request: one line for the AUTH request
+        _, d = self.start(ldif=ldif, policy="\tpap backend = mavis prefetch\n",
+                          access=ACCESS + "\n" + krb_schema("1.3.6.1.4.1.1466.115.121.1.40"))
+        for i, value in enumerate(malformed):
+            with self.subTest(value=value), d.connect() as c:
+                r = c.pap(f"bad{i}", f"bad{i}pw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
+        with open(log, errors="replace") as f:
+            lines = [re.sub(r"^[0-9]+: ", "", line) for line in f.read().splitlines()]  # ldapmavis-mt: "line: "
+        # the back-end writes a byte that is not printable ASCII as \xHH, and only the first 64 bytes of the value
+        # and 1024 bytes of the DN: MAVIS reads stderr lines of up to 8191 bytes
+        expected = [not_a_generalized_time(printable(value[:64]) + "..." * (len(value) > 64),
+                                           printable(dn.encode()[:1024]) + "..." * (len(dn.encode()) > 1024))
+                    for value, dn in zip(malformed, dns)]
+        self.assertEqual(sorted(line for line in lines if line.startswith("krbPasswordExpiration ")), sorted(expected))
+        for i, value in enumerate(malformed):
+            with self.subTest(value=value, password="wrong"), d.connect() as c:
+                self.assertEqual(c.pap(f"bad{i}", "wrong").status_name, "FAIL")
+        # no backend error: the fallback-only user cannot log in
+        with d.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
 
 
 class LdapPosixTests:
@@ -1489,6 +1658,7 @@ memberUid: pat
 @unittest.skipUnless(os.path.exists(LDAPMAVIS), "the build has no ldapmavis-mt (OpenLDAP or pthreads missing)")
 class LdapMt(LdapPosixTests, LdapTests, DaemonTestCase):
     CONFIG = None
+    TELLS_EXPIRY = False
     LITERAL_STAR_USER = "PASS"
     NO_CHECK = (("LDAP_OPT_X_TLS_REQUIRE_CERT", "LDAP_OPT_X_TLS_NEVER"),)
     STARTTLS = {"USE_STARTTLS": "1"}
@@ -1517,6 +1687,28 @@ class LdapMt(LdapPosixTests, LdapTests, DaemonTestCase):
         with open(log, errors="replace") as f:
             text = f.read()
         (self.assertIn if expected else self.assertNotIn)(CLEAR_TEXT_WARNING, text)
+
+    def test_krb_password_expiration_long_fraction(self):
+        """All digits of a fraction count: a login in the second of the expiry passes.
+
+        ldapmavis-mt does not tell the expiry, so only a login in that second shows the second.
+        """
+        first = int(time.time()) + 5
+        seconds = [t for t in range(first, first + 60) if t % 3600 % 9]
+        ldif = "".join(person(f"lf{i}", f"objectClass: extensibleObject\nkrbPasswordExpiration: {long_fraction(t)}\n")
+                       for i, t in enumerate(seconds))
+        _, d = self.start(ldif=ldif, access=ACCESS + "\n" + krb_schema())
+        results = []
+        for i, t in enumerate(seconds):
+            if time.time() >= t + 0.5 or "PASS" in results:
+                continue
+            # time(NULL) of glibc can lag some milliseconds behind time.time()
+            while time.time() < t + 0.05:
+                time.sleep(max(0.0, t + 0.05 - time.time()))
+            with d.connect() as c:
+                results.append(c.pap(f"lf{i}", f"lf{i}pw").status_name)
+        # one second early, the expiry fails each login from the start of its second; a slow login also fails
+        self.assertIn("PASS", results)
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_starttls_offered(self):
@@ -2008,13 +2200,34 @@ class LdapPerl(LdapPosixTests, LdapTests, DaemonTestCase):
         return MODULE.substitute(module="external", url=url, base=BASE, uid="%s", extra=extra,
                                  exec=perl_exec(self, LDAP_PERL, self.stderr_log))
 
-    def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", acl="", *, sizelimit="unlimited",
-              module_config="", **env):
+    def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", acl="", access=ACCESS, *,
+              sizelimit="unlimited", module_config="", **env):
         """LdapTests.start(); a slapd without TLS gets LDAP_SKIP_STARTTLS=1, unless env sets it (None: not set)."""
         if not tls:
             env.setdefault("LDAP_SKIP_STARTTLS", "1")
-        return super().start(ldif, policy, tls, starttls, root_dse, acl=acl, sizelimit=sizelimit,
+        return super().start(ldif, policy, tls, starttls, root_dse, access, acl=acl, sizelimit=sizelimit,
                              module_config=module_config, **env)
+
+    def capture_stderr(self, name):
+        """The next start() writes the stderr of the back-end to the file name; returns its path."""
+        self.stderr_log = self.scratch_file(name + ".log", "")
+        return self.stderr_log
+
+    def test_krb_password_expiration_long_fraction(self):
+        """A fraction of two million digits: the back-end reads it with an address space of 200 MB."""
+        now = int(time.time())
+        t = now + DAY + (now % 3600 % 9 == 0)
+        value = long_fraction(t)[:-1] + "0" * 2000000 + "Z"
+        wrapper = self.scratch_file("limit.sh", f'#!/bin/sh\nulimit -v 200000\nexec "{PERL}" "{LDAP_PERL}"\n')
+        os.chmod(wrapper, 0o755)
+        self.module = lambda url, extra: MODULE.substitute(module="external", url=url, base=BASE, uid="%s",
+                                                           extra=extra, exec=f'"{wrapper}" "limit.sh"')
+        _, d = self.start(ldif=person("lisa", f"objectClass: extensibleObject\nkrbPasswordExpiration: {value}\n"),
+                          settings='\tpassword expiry warning = 3d\n\tmessage PASSWORD_EXPIRES = "expires %s"\n',
+                          access=ACCESS + "\n" + krb_schema())
+        with d.connect(timeout=30.0) as c:
+            r = c.ascii_login("lisa", "lisapw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", f"expires {t}\n"), r)
 
     def test_authorize_only_passes_credentials_to_the_next_backend(self):
         slapd, d = self.start(policy=Stub.module(childs=(1, 1)), FLAG_AUTHORIZE_ONLY="1")
