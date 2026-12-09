@@ -50,7 +50,7 @@ from unittest import mock
 
 from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, config, crypto, detect, features, 
                      needs_loopback_net, prefix, run_with_group_db, tacacs)
-from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers
+from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers, scratch_dir
 
 BACKEND = """
 	user backend = mavis
@@ -261,6 +261,16 @@ CISCO_VENDOR = 9
 VENDOR_SPECIFIC = 26
 
 
+def download_dacl(case, d):
+    """A Cisco DACL download of demoacl, which must give DACL_ACE."""
+    event = b"aaa:event=acl-download"
+    r = case.radius(DACL_SECRET, daemon=d, source=DACL_NAS).access_request(
+        "#ACSACL#demoacl-00000000", "", message_authenticator=True,
+        attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", CISCO_VENDOR, 1, len(event) + 2) + event)])
+    case.assertEqual(r.code_name, "Access-Accept", r)
+    case.assertIn(b"ip:inacl#1=" + DACL_ACE.encode(), b"".join(r.get(VENDOR_SPECIFIC)), r)
+
+
 @needs_loopback_net
 class DaclAnsweredAtOnce(DaemonTestCase):
     """A DACL from a MAVIS module that answers at once, without a back-end round trip (tacinfo_cache).
@@ -282,20 +292,14 @@ class DaclAnsweredAtOnce(DaemonTestCase):
 """ % (DACL_NAS, DACL_SECRET) + PERMIT
 
     def test_dacl_from_the_cache_is_applied(self):
-        # a short path: tacinfo_cache keeps only 36 characters of the cache file path (libmavis_tacinfo_cache.c)
-        cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        cache = scratch_dir("tacinfo-cache")
         self.addCleanup(shutil.rmtree, cache)
         d = self.start_daemon(self.POLICY.replace("@CACHE@", cache), udp=True)
         stub = Stub(d)
         stub.set(dacls={"demoacl": '{ data = "%s" }' % DACL_ACE})
-        event = b"aaa:event=acl-download"
         for source in ("backend", "cache"):
             with self.subTest(source=source):
-                r = self.radius(DACL_SECRET, daemon=d, source=DACL_NAS).access_request(
-                    "#ACSACL#demoacl-00000000", "", message_authenticator=True,
-                    attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", CISCO_VENDOR, 1, len(event) + 2) + event)])
-                self.assertEqual(r.code_name, "Access-Accept", r)
-                self.assertIn(b"ip:inacl#1=" + DACL_ACE.encode(), b"".join(r.get(VENDOR_SPECIFIC)), r)
+                download_dacl(self, d)
         # the second answer came from tacinfo_cache
         self.assertEqual([e["type"] for e in stub.requests()], ["DACL"])
 
@@ -330,24 +334,102 @@ class DaclCacheExpired(DaemonTestCase):
 
     def test_expired_cache_file_is_closed(self):
         self.assertIn("dacl cache timeout = 1", self.POLICY)
-        cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        cache = scratch_dir("tacinfo-cache")
         self.addCleanup(shutil.rmtree, cache)
         d = self.start_daemon(self.POLICY.replace("@CACHE@", cache), udp=True)
         stub = Stub(d)
         stub.set(dacls={"demoacl": '{ data = "%s" }' % DACL_ACE})
-        event = b"aaa:event=acl-download"
         for i in range(self.ROUNDS):
             if i:
                 time.sleep(2.1)     # mtime + 1 < now: the entry of the last round has expired
-            r = self.radius(DACL_SECRET, daemon=d, source=DACL_NAS).access_request(
-                "#ACSACL#demoacl-00000000", "", message_authenticator=True,
-                attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", CISCO_VENDOR, 1, len(event) + 2) + event)])
-            self.assertEqual(r.code_name, "Access-Accept", r)
+            download_dacl(self, d)
             self.assertTrue(d.workers(), "no worker found")
             with self.subTest(round=i):
                 self.assertEqual(open_files_under(d, cache), [])
         # every round after the first found an expired entry and asked the backend again
         self.assertEqual([e["type"] for e in stub.requests()], ["DACL"] * self.ROUNDS)
+
+
+@needs_loopback_net
+class TacinfoCache(DaemonTestCase):
+    """tacinfo_cache gives an answer from its cache only as the backend gave it."""
+
+    CONFIG = None
+    POLICY = """
+	include = "%s"
+	mavis module = tacinfo_cache { directory = "@CACHE@" }
+""" % os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg") + Stub.module(childs=(1, 1)) + BACKEND + """
+	device radius-nas {
+		address = %s
+		radius.key = %s
+	}
+	profile admin {
+		script { if (service == shell) { set priv-lvl = 15 permit } }
+	}
+	ruleset {
+		rule staff { script { if (memberof == "cn=staff,dc=example") { profile = admin permit } } }
+	}
+""" % (DACL_NAS, DACL_SECRET)
+
+    def start(self, **state):
+        top = scratch_dir("tacinfo-cache")
+        self.addCleanup(shutil.rmtree, top)
+        cache = os.path.join(top, "a-directory-with-a-long-name")
+        os.mkdir(cache)
+        d = self.start_daemon(self.POLICY.replace("@CACHE@", cache), udp=True)
+        stub = Stub(d)
+        stub.set(**state)
+        return d, stub, cache
+
+    def test_line_break_in_a_value(self):
+        """A LF in a value is in the cache file as CR, so the cached answer has the whole value."""
+        d, stub, _ = self.start(dacls={"demoacl": '{\n\tdata = "%s"\n}' % DACL_ACE})
+        for source in ("backend", "cache"):
+            with self.subTest(source=source):
+                download_dacl(self, d)
+        self.assertEqual([e["type"] for e in stub.requests()], ["DACL"])
+
+    def test_long_directory(self):
+        """The cache works in a directory with a path longer than 36 characters."""
+        d, stub, cache = self.start(users={"bob": {"password": "pw", "memberof": ["cn=staff,dc=example"]}})
+        self.assertGreater(len(cache), 36)
+        for source in ("backend", "cache"):
+            with self.subTest(source=source):
+                self.assertEqual(self.connect(d).author("bob", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
+        self.assertEqual(len(glob.glob(os.path.join(cache, "*", "*"))), 1)
+
+    def test_truncated_entry_is_a_miss(self):
+        """A cache file cut after a complete line is not an answer: the request goes to the backend."""
+        d, stub, cache = self.start(users={"bob": {"password": "pw", "member": ["admins"],
+                                                   "memberof": ["cn=staff,dc=example"]}})
+        def author():
+            return self.connect(d).author("bob", ["service=shell", "cmd="]).status_name
+        self.assertEqual(author(), "PASS_ADD")
+        (path,) = glob.glob(os.path.join(cache, "*", "*"))
+        with open(path, "rb") as f:
+            data = f.read()
+        self.assertGreater(data.count(b"\n"), 1, data)
+        with open(path, "r+b") as f:
+            f.truncate(data.index(b"\n") + 1)
+        self.assertEqual(author(), "PASS_ADD")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "INFO"])
+
+    def test_unknown_attribute_is_a_miss(self):
+        """A line with an attribute number the cache does not write makes the file a miss."""
+        d, stub, cache = self.start(users={"bob": {"password": "pw", "memberof": ["cn=staff,dc=example"]}})
+        def author():
+            return self.connect(d).author("bob", ["service=shell", "cmd="]).status_name
+        self.assertEqual(author(), "PASS_ADD")
+        (path,) = glob.glob(os.path.join(cache, "*", "*"))
+        # 56 is AV_A_ARRAYSIZE; 0 (AV_A_TYPE) is in range but not a cached attribute
+        for attr in (b"56", b"57", b"99999999999999999999", b"0"):
+            with self.subTest(attr=attr):
+                with open(path, "wb") as f:
+                    f.write(attr + b" bogus\nend\n")
+                before = stub.count()
+                self.assertEqual(author(), "PASS_ADD")
+                self.assertEqual([e["type"] for e in stub.requests()[before:]], ["INFO"])
 
 
 class Cache(DaemonTestCase):
