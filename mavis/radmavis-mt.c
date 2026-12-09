@@ -121,7 +121,11 @@ static char *group_attribute_name = NULL;
 static void *run_thread(void *arg)
 {
     char buf[4096];
+#ifdef WITH_RADCLI
     *buf = 0;
+#else
+    strcpy(buf, "-");		/* freeradius-client clears it for a reply that passes the check, and adds "\n" to each message */
+#endif
     av_ctx *ac = (av_ctx *) arg;
 
     int service = PW_AUTHENTICATE_ONLY;
@@ -136,6 +140,12 @@ static void *run_thread(void *arg)
 	mfa = -1;
 
     int result = rc_auth(rh, 0, send, &received, buf);
+#ifndef WITH_RADCLI
+    if (!strcmp(buf, "-"))
+	*buf = 0;
+    else if (result != OK_RC && result != REJECT_RC)
+	result = BADRESP_RC;	/* a server sent a challenge: the TIMEOUT_RC of the next server is no backend failure */
+#endif
     if (*buf)
 	av_set(ac, AV_A_COMMENT, buf);
     if (received) {
@@ -177,7 +187,11 @@ static void *run_thread(void *arg)
 	break;
     }
     case REJECT_RC:
+#ifdef WITH_RADCLI		/* freeradius-client has no CHALLENGE_RC */
     case CHALLENGE_RC:		/* radmavis-mt can't relay a challenge: a failed login, not a backend failure */
+#else
+    case BADRESP_RC:		/* freeradius-client: a challenge, or a reply that fails the check */
+#endif
 	av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
 	break;
     default:

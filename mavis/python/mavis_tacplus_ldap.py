@@ -149,8 +149,8 @@ LDAP_SKIP_GROUPOFNAMES
 	Default: unset
 """
 
-import os, sys, re, ldap3, time, calendar, socket, ssl
-from ldap3.utils.conv import escape_filter_chars
+import os, sys, re, ldap3, time, datetime, socket, ssl
+from ldap3.utils.conv import escape_bytes, escape_filter_chars
 from mavis import (Mavis,
 	MAVIS_DOWN, MAVIS_FINAL,
 	AV_V_RESULT_OK, AV_V_RESULT_ERROR, AV_V_RESULT_FAIL,
@@ -317,20 +317,23 @@ def group_search(missing=False, **kwargs):
 	raise search_error(r)
 
 # A helper function for resolving nested groupOfNames groups: ################
+# Breadth first: each group comes at its shallowest depth, so the depth limit does not depend on the search order.
 def expand_groupOfNames(g):
 	H = { }
-	def expand_groupOfNames_sub(m, depth):
-		if ldap_nested_group_depth is not None and ldap_nested_group_depth <= depth:
-			return [ ]
-		if ((not m in H) and ((m is g) or memberof_regex.match(m))):
-			if not m is g:
-				H[m] = True
+	# depth 1: the groups of the user, as in the memberOf walk
+	level, depth = [g], 0
+	while level and (ldap_nested_group_depth is None or depth < ldap_nested_group_depth):
+		depth += 1
+		found = [ ]
+		for m in level:
 			group_search(search_base = LDAP_BASE_GROUP,
 				search_filter = LDAP_FILTER_GROUP.format(escape_filter_chars(m)),
 				search_scope=LDAP_SCOPE_GROUP, attributes = ['dn'])
 			for e in conn.entries:
-				expand_groupOfNames_sub(e.entry_dn, depth + 1)
-	expand_groupOfNames_sub(g, 0)
+				if not e.entry_dn in H and memberof_regex.match(e.entry_dn):
+					H[e.entry_dn] = True
+					found.append(e.entry_dn)
+		level = found
 	return H.keys()
 
 # A helper function for resolving nested memberOf groups: ####################
@@ -355,6 +358,61 @@ def expand_memberof(g):
 				parents.update(dict.fromkeys(e.memberOf))
 		level, depth = parents, depth + 1
 	return H.keys()
+
+
+# The universal character string types of BER that ldapmavis-mt and the Perl back-end decode: the codec of each tag
+BER_STRING = {0x0c: 'utf-8', 0x1e: 'utf-16-be', 0x1c: 'utf-32-be',
+	**dict.fromkeys((0x12, 0x13, 0x16, 0x17, 0x18, 0x1a), 'ascii'),
+	**dict.fromkeys((0x07, 0x14, 0x15, 0x19, 0x1b), 'latin-1')}
+
+
+# One primitive BER element of a character string type (bytes) as a string. None: not valid BER, another type, or more
+# bytes after the element
+def ber_string(ber):
+	if len(ber) < 2 or ber[0] not in BER_STRING:
+		return None
+	n, offset = ber[1], 2
+	if n & 0x80:
+		# as ldapmavis-mt: no indefinite length, a length field of at most 4 bytes
+		offset += n & 0x7f
+		if not 2 < offset <= min(6, len(ber)):
+			return None
+		n = int.from_bytes(ber[2:offset], 'big')
+	if n != len(ber) - offset:
+		return None
+	try:
+		return ber[offset:].decode(BER_STRING[ber[0]])
+	except UnicodeDecodeError:
+		return None
+
+
+# An RFC 4514 attribute value without its escapes; a hex pair is one byte of UTF-8; "#": a BER character string.
+# None: not UTF-8, or not a character string
+def dn_unescape(value):
+	if value.startswith('#'):
+		return ber_string(bytes.fromhex(value[1:])) if re.fullmatch(r'#(?:[0-9A-Fa-f]{2})+', value) else None
+	try:
+		return re.sub(rb'\\([0-9A-Fa-f]{2}|.)', lambda m: bytes.fromhex(m.group(1).decode()) if len(m.group(1)) == 2
+			else m.group(1), value.encode(), flags=re.S).decode()
+	except UnicodeDecodeError:
+		return None
+
+# The memberUid value of the login: the uid value equal to the user name, else the uid value of the RDN (ignoring case)
+def login_uid(uids, user, dn):
+	# ldap3 gives a value that is not UTF-8 as bytes: it is not a login
+	uids = [u for u in uids if isinstance(u, str)]
+	# ASCII case only (bytes.lower()), as the other back-ends: "ß" is not "ss", U+212A is not "k"
+	for u in uids:
+		if u.encode().lower() == user.encode().lower():
+			return u
+	# the uid of the first RDN, also of a multi-valued one; not ldap3 parse_dn(), which refuses "#" in a value and an OID
+	rdn = re.match(r'(?:\\.|[^\\,])*', dn, re.S).group()
+	for ava in re.findall(r'(?:\\.|[^\\+])+', rdn, re.S):
+		m = re.match(r'(?i)(?:uid|userid|0\.9\.2342\.19200300\.100\.1\.1)=(.*)', ava, re.S | re.A)
+		if m:
+			value = dn_unescape(m.group(1))
+			return None if value is None else next((u for u in uids if u.encode().lower() == value.encode().lower()), None)
+	return None
 
 
 # A helper function to improve human readability of LDAP responses: ##########
@@ -387,6 +445,43 @@ def translate_ldap_error(conn):
 	return "Permission denied (" + message.replace("\n", "") + ")."
 
 
+# RFC 4517 3.3.13: a fraction is of the last unit; the zone is Z or +HH[MM] / -HH[MM]
+GENERALIZED_TIME = re.compile(rb"([0-9]{4})([0-9]{2})([0-9]{2})([0-9]{2})(?:([0-9]{2})([0-9]{2})?)?"
+	rb"(?:[.,]([0-9]+))?(?:Z|([+-])([0-9]{2})([0-9]{2})?)")
+EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
+def generalized_time(value):
+	"""The POSIX time (whole seconds) of an LDAP GeneralizedTime (bytes), or None for another value."""
+	m = GENERALIZED_TIME.fullmatch(value)
+	if not m:
+		return None
+	year, month, day, hour, minute, second, fraction, sign, zone_hour, zone_minute = m.groups()
+	if int(second or 0) > 60 or int(zone_hour or 0) > 23 or int(zone_minute or 0) > 59:
+		return None
+	zone = datetime.timedelta(hours=int(zone_hour or 0), minutes=int(zone_minute or 0))
+	# datetime has no year 0; the calendar repeats every 400 years (146097 days)
+	shift = 400 if year == b"0000" else 0
+	try:
+		t = datetime.datetime(int(year) + shift, int(month), int(day), int(hour), int(minute or 0),
+			tzinfo=datetime.timezone(-zone if sign == b"-" else zone))
+	except ValueError:
+		return None
+	seconds = (t - EPOCH) // datetime.timedelta(seconds=1) - 146097 * 86400 * shift // 400
+	# a leap second is the last second of a UTC day
+	if second == b"60" and seconds % 86400 != 86340:
+		return None
+	unit = 1 if second else 60 if minute else 3600
+	# the whole seconds of the fraction: a decimal carry from the last digit
+	carry = 0
+	for digit in reversed(fraction or b""):
+		carry = ((digit - 48) * unit + carry) // 10
+	return seconds + int(second or 0) + carry
+
+def printable(value):
+	"""value (str or bytes) for a log line: other bytes than printable ASCII as \\xHH."""
+	return "".join(chr(b) if 32 <= b < 127 else f"\\x{b:02x}" for b in
+		(value.encode() if isinstance(value, str) else value))
+
 # An LDAP exception in a request: ERROR, and the next request opens a new connection, with StartTLS
 def backend_error(D, e):
 	print(e, file=sys.stderr)
@@ -413,9 +508,12 @@ while True:
 			continue
 		try:
 			conn.refresh_server_info()
+			info = conn.server.info
+			if info is None:
+				# the server can refuse the root DSE to LDAP_USER: the generic type, as in ldapmavis-mt
+				print("no root DSE: the LDAP server type is generic", file=sys.stderr)
 			# Check for MS AD LDAP
-			if '1.2.840.113556.1.4.800' in map(
-				lambda x: x[0], conn.server.info.supported_features):
+			elif '1.2.840.113556.1.4.800' in map(lambda x: x[0], info.supported_features):
 				LDAP_SERVER_TYPE = "microsoft"
 				if LDAP_FILTER == None:
 					LDAP_FILTER = '(&(objectclass=user)(sAMAccountName={}))'
@@ -425,14 +523,14 @@ while True:
 				if LDAP_SKIP_GROUPOFNAMES is None:
 					LDAP_SKIP_GROUPOFNAMES = 1
 
-			if conn.server.info.vendor_name != None:
-				if (LDAP_USER == None or LDAP_PASSWD == None) and '389 Project' in conn.server.info.vendor_name:
+			if info is not None and info.vendor_name != None:
+				if (LDAP_USER == None or LDAP_PASSWD == None) and '389 Project' in info.vendor_name:
 					print('\
 The 389 directory server will not return the memberOf attribute for anonymous binds. \
 Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stderr)
 
 			has_extension_password_modify = None
-			if '1.3.6.1.4.1.4203.1.11.1' in map (lambda x: x[0], conn.server.info.supported_extensions):
+			if info is not None and '1.3.6.1.4.1.4203.1.11.1' in map(lambda x: x[0], info.supported_extensions):
 				has_extension_password_modify = 1
 
 			if LDAP_SERVER_TYPE == None:
@@ -441,7 +539,7 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 					LDAP_FILTER = '(&(objectclass=posixaccount)(uid={}))'
 			try_once = False
 		except Exception as e:
-			# for example no root DSE (conn.server.info is None): the next request opens a new connection
+			# the next request opens a new connection
 			backend_error(D, e)
 			continue
 
@@ -470,7 +568,7 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 			search_filter=LDAP_FILTER.format(escape_filter_chars(D.user)),
 			attributes=["memberOf", "shadowExpire", "uidNumber", "gidNumber",
 				"loginShell", "homeDirectory", "sshPublicKey", "krbPasswordExpiration",
-				LDAP_TACMEMBER])
+				"uid", LDAP_TACMEMBER])
 		if len(conn.entries) == 0:
 			D.write(MAVIS_DOWN, AV_V_RESULT_NOTFOUND, None)
 			continue
@@ -489,13 +587,16 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 						expiry = int(entry.shadowExpire[0]) * 86400
 				else:
 					if len (entry.krbPasswordExpiration) > 0:
-						r = re.compile(r'^(\d\d\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)Z$')
-						m = r.search(entry.krbPasswordExpiration[0])
-						if len(m.groups()) == 6:
-							t = (int (m.group(1)), int(m.group(2)), int(m.group(3)),
-								int(m.group(4)), int(m.group(5)), int(m.group(6)),
-								0, 0, 0)
-							expiry = int(calendar.timegm(t))
+						# the bytes: ldap3 gives a value that is not UTF-8 as bytes, others as str
+						value = entry.krbPasswordExpiration.raw_values[0]
+						expiry = generalized_time(value)
+						# a malformed value does not refuse the login; the user bind checks the password
+						if expiry is None:
+							# MAVIS reads stderr lines of up to 8191 bytes
+							dn = entry.entry_dn.encode()
+							print(f'krbPasswordExpiration "{printable(value[:64])}{"..." if len(value) > 64 else ""}" '
+								f'of {printable(dn[:1024])}{"..." if len(dn) > 1024 else ""} is not a GeneralizedTime: no expiry',
+								file=sys.stderr, flush=True)
 				if expiry is not None:
 					if expiry < time.time():
 						user_msg = "Password has expired."
@@ -552,17 +653,31 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 
 		if len(entry.gidNumber) > 0:
 			D.set_gid(entry.gidNumber[0])
-		if len(entry.gidNumber) > 0 and (LDAP_SKIP_POSIXGROUP is None or LDAP_SKIP_POSIXGROUP == "0"):
-			group_search(search_base=LDAP_BASE_POSIXGROUP, search_scope=LDAP_SCOPE_POSIXGROUP,
-				search_filter='(&(objectclass=posixGroup)(gidNumber={}))'.format(escape_filter_chars(entry.gidNumber[0])),
-				attributes=["cn"])
-			if len(conn.entries) == 1:
-				TACMEMBER.extend(conn.entries[0].cn)
-			group_search(search_base=LDAP_BASE_POSIXGROUP, search_scope=LDAP_SCOPE_POSIXGROUP,
-				search_filter='(&(objectclass=posixGroup)(memberUid={}))'.format(escape_filter_chars(D.user)),
-				attributes=["cn"])
-			for e in conn.entries:
-				TACMEMBER.extend(e.cn)
+		# also without a gidNumber: memberUid makes a user a member of a posixGroup
+		if LDAP_SKIP_POSIXGROUP is None or LDAP_SKIP_POSIXGROUP == "0":
+			GIDS = []
+			if len(entry.gidNumber) > 0:
+				GIDS.append(entry.gidNumber[0])
+				group_search(search_base=LDAP_BASE_POSIXGROUP, search_scope=LDAP_SCOPE_POSIXGROUP,
+					search_filter='(&(objectclass=posixGroup)(gidNumber={}))'.format(escape_bytes(entry.gidNumber[0])),
+					attributes=["cn"])
+				# each posixGroup with the primary gid, with each name
+				for e in conn.entries:
+					TACMEMBER.extend(e.cn)
+			# memberUid holds the uid of the login (caseExactIA5Match): not the user name, not another uid value
+			uid = login_uid(entry.uid, D.user, entry.entry_dn)
+			if uid is not None:
+				group_search(search_base=LDAP_BASE_POSIXGROUP, search_scope=LDAP_SCOPE_POSIXGROUP,
+					search_filter='(&(objectclass=posixGroup)(memberUid={}))'.format(escape_bytes(uid)),
+					attributes=["cn", "gidNumber"])
+				for e in conn.entries:
+					TACMEMBER.extend(e.cn)
+					GIDS.extend(e.gidNumber)
+			elif len(entry.uid) > 0:
+				print("user {}: no uid value of the entry is the login or the uid of the RDN: no memberUid search"
+					.format(D.user), file=sys.stderr)
+			# GIDS comes from this lookup only; Mavis.write() does not send an empty value
+			D.set_gids(",".join(GIDS))
 
 		if len(TACMEMBER) > 0:
 			D.set_tacmember("\"" + "\",\"".join(TACMEMBER) + "\"")

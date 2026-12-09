@@ -643,7 +643,7 @@ void init_host(tac_host *host, tac_host *parent, tac_realm *r, int top)
 	host->user_messages[UM_USERNAME] = "Username: ";
 	host->user_messages[UM_USER_ACCESS_VERIFICATION] = "User Access Verification";
 	host->user_messages[UM_DENIED_BY_ACL] = "Denied by ACL";
-	host->user_messages[UM_MAVIS_PARSE_ERROR] = "\n\
+	host->user_messages[UM_MAVIS_PARSE_ERROR] = "\"\n\
 \n\
 An error occurred while parsing your user profile. Please ask your TACACS+\n\
 administrator to have a look at the TACACS+ logs, providing the following\n\
@@ -3175,25 +3175,6 @@ static void cache_user_profile(tac_session *session, enum token res)
     session->ctx->user_profile_cache[j].valid_until = io_now.tv_sec + 120;
 }
 
-// A cache hit skips the profile acl, too. Keep the motd banner it may have set.
-static void cache_user_profile_motd(tac_session *session)
-{
-    if (!session->user || session->user_is_session_specific)
-	return;
-
-    uint32_t crc32 = calc_user_profile_crc(session);
-    for (int i = 0; i < USER_PROFILE_CACHE_SIZE; i++)
-	if (session->ctx->user_profile_cache[i].user == session->user && session->ctx->user_profile_cache[i].crc32 == crc32
-	    && session->ctx->user_profile_cache[i].serial == session->user->serial
-	    && session->ctx->user_profile_cache[i].valid_until >= io_now.tv_sec) {
-	    if (session->ctx->user_profile_cache[i].motd_banner != session->motd_banner) {
-		session->ctx->user_profile_cache[i].motd_banner = session->motd_banner;
-		hold_cache_entry(&session->ctx->user_profile_cache[i], session);
-	    }
-	    return;
-	}
-}
-
 enum token eval_ruleset_r(tac_session *session, tac_realm *realm, int parent_first)
 {
     enum token res = S_unknown;
@@ -3251,17 +3232,15 @@ enum token eval_profile_acl(tac_session *session, tac_profile *p, int parent_fir
 enum token eval_ruleset(tac_session *session, tac_realm *realm)
 {
     enum token res = lookup_user_profile(session);
-    if (res != S_unknown) {
+    if (res != S_unknown)
 	report(DEBACL | DEBUG_REGEX_FLAG,
 	       "%s@%s: cached: %s (profile: %s)", session->username.txt,
 	       session->nac_addr_ascii.txt, codestring[res].txt, session->profile ? session->profile->name.txt : "n/a");
-	return res;
-    }
-    res = eval_ruleset_r(session, realm, session->ctx->realm->script_realm_parent_first);
-    if (res == S_permit && session->profile && session->profile->acl) {
+    else
+	res = eval_ruleset_r(session, realm, session->ctx->realm->script_realm_parent_first);
+    // the cache key does not hold all the fields the profile acl can test, so the acl runs for each request
+    if (res == S_permit && session->profile && session->profile->acl)
 	res = eval_profile_acl(session, session->profile, session->ctx->realm->script_realm_parent_first);
-	cache_user_profile_motd(session);
-    }
     if (res == S_permit)
 	return res;
     return S_deny;
@@ -6138,10 +6117,10 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 static struct mavis_cond *tac_script_cond_parse(struct sym *sym, mem_t *mem, tac_realm *realm, tac_user *user)
 {
     struct sym *cond_sym = NULL;
-    if (sym_normalize_cond_start(sym, mem, &cond_sym)) {
+    if (sym_normalize_cond_start(sym, &cond_sym)) {
 	struct mavis_cond *m = tac_script_cond_parse_r(cond_sym, mem, realm, user);
 	report(NULL, LOG_DEBUG, DEBUG_PARSE_FLAG, "normalized condition: %s", cond_sym->in);
-	sym_normalize_cond_end(&cond_sym, mem);
+	sym_child_free(cond_sym);
 	mavis_cond_optimize(&m, mem);	//FIXME
 	return m;
     }
@@ -6430,7 +6409,9 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 	    v = &session->ctx->server_addr_ascii;
 	    break;
 	case S_string:
+	    session->eval_log_full = 1;
 	    v->txt = eval_log_format(session, session->ctx, NULL, (struct log_item *) m->s.lhs, io_now.tv_sec, &v->len);
+	    session->eval_log_full = 0;
 	    break;
 	case S_member:
 	    if (session->user)
@@ -7018,13 +6999,16 @@ static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int 
 	    if (!m->b.v)
 		m->b.v = (void *) new_rad_action(mem, attr, tag, &u, parse_log_format(sym, mem));
 	} else {
-	    size_t buf_len = 3 + strlen(sym->buf) + strlen(sep);
-	    char buf[buf_len];
-	    snprintf(buf, buf_len, "\"%s%s\"", sym->buf, sep);
-	    m->b.v = (char *) parse_log_format_inline(buf, sym->filename, sym->line);
-	    sym_get(sym);
+	    // no new parser for the name: it would replace ${VAR} in text from a backend
+	    if (strlen(sym->buf) + strlen(sep) >= sizeof(sym->buf))
+		parse_error(sym, "attribute name too long");
+	    strcat(sym->buf, sep);
+	    struct log_item *li = parse_log_format(sym, mem);
+	    m->b.v = (char *) li;
 	    parse(sym, S_equal);
-	    ((struct log_item *) m->b.v)->next = parse_log_format(sym, mem);
+	    while (li->next)
+		li = li->next;
+	    li->next = parse_log_format(sym, mem);
 	}
 	break;
     default:

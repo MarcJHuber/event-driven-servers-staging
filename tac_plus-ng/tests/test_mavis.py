@@ -29,6 +29,7 @@
 """MAVIS: the external module with the stub backend (tactest/mavis_stub.py)."""
 
 import base64
+import ctypes
 import glob
 import grp
 import json
@@ -49,7 +50,7 @@ from unittest import mock
 
 from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, config, crypto, detect, features, 
                      needs_loopback_net, prefix, run_with_group_db, tacacs)
-from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers
+from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers, scratch_dir
 
 BACKEND = """
 	user backend = mavis
@@ -260,6 +261,16 @@ CISCO_VENDOR = 9
 VENDOR_SPECIFIC = 26
 
 
+def download_dacl(case, d):
+    """A Cisco DACL download of demoacl, which must give DACL_ACE."""
+    event = b"aaa:event=acl-download"
+    r = case.radius(DACL_SECRET, daemon=d, source=DACL_NAS).access_request(
+        "#ACSACL#demoacl-00000000", "", message_authenticator=True,
+        attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", CISCO_VENDOR, 1, len(event) + 2) + event)])
+    case.assertEqual(r.code_name, "Access-Accept", r)
+    case.assertIn(b"ip:inacl#1=" + DACL_ACE.encode(), b"".join(r.get(VENDOR_SPECIFIC)), r)
+
+
 @needs_loopback_net
 class DaclAnsweredAtOnce(DaemonTestCase):
     """A DACL from a MAVIS module that answers at once, without a back-end round trip (tacinfo_cache).
@@ -281,20 +292,14 @@ class DaclAnsweredAtOnce(DaemonTestCase):
 """ % (DACL_NAS, DACL_SECRET) + PERMIT
 
     def test_dacl_from_the_cache_is_applied(self):
-        # a short path: tacinfo_cache keeps only 36 characters of the cache file path (libmavis_tacinfo_cache.c)
-        cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        cache = scratch_dir("tacinfo-cache")
         self.addCleanup(shutil.rmtree, cache)
         d = self.start_daemon(self.POLICY.replace("@CACHE@", cache), udp=True)
         stub = Stub(d)
         stub.set(dacls={"demoacl": '{ data = "%s" }' % DACL_ACE})
-        event = b"aaa:event=acl-download"
         for source in ("backend", "cache"):
             with self.subTest(source=source):
-                r = self.radius(DACL_SECRET, daemon=d, source=DACL_NAS).access_request(
-                    "#ACSACL#demoacl-00000000", "", message_authenticator=True,
-                    attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", CISCO_VENDOR, 1, len(event) + 2) + event)])
-                self.assertEqual(r.code_name, "Access-Accept", r)
-                self.assertIn(b"ip:inacl#1=" + DACL_ACE.encode(), b"".join(r.get(VENDOR_SPECIFIC)), r)
+                download_dacl(self, d)
         # the second answer came from tacinfo_cache
         self.assertEqual([e["type"] for e in stub.requests()], ["DACL"])
 
@@ -329,24 +334,102 @@ class DaclCacheExpired(DaemonTestCase):
 
     def test_expired_cache_file_is_closed(self):
         self.assertIn("dacl cache timeout = 1", self.POLICY)
-        cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        cache = scratch_dir("tacinfo-cache")
         self.addCleanup(shutil.rmtree, cache)
         d = self.start_daemon(self.POLICY.replace("@CACHE@", cache), udp=True)
         stub = Stub(d)
         stub.set(dacls={"demoacl": '{ data = "%s" }' % DACL_ACE})
-        event = b"aaa:event=acl-download"
         for i in range(self.ROUNDS):
             if i:
                 time.sleep(2.1)     # mtime + 1 < now: the entry of the last round has expired
-            r = self.radius(DACL_SECRET, daemon=d, source=DACL_NAS).access_request(
-                "#ACSACL#demoacl-00000000", "", message_authenticator=True,
-                attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", CISCO_VENDOR, 1, len(event) + 2) + event)])
-            self.assertEqual(r.code_name, "Access-Accept", r)
+            download_dacl(self, d)
             self.assertTrue(d.workers(), "no worker found")
             with self.subTest(round=i):
                 self.assertEqual(open_files_under(d, cache), [])
         # every round after the first found an expired entry and asked the backend again
         self.assertEqual([e["type"] for e in stub.requests()], ["DACL"] * self.ROUNDS)
+
+
+@needs_loopback_net
+class TacinfoCache(DaemonTestCase):
+    """tacinfo_cache gives an answer from its cache only as the backend gave it."""
+
+    CONFIG = None
+    POLICY = """
+	include = "%s"
+	mavis module = tacinfo_cache { directory = "@CACHE@" }
+""" % os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg") + Stub.module(childs=(1, 1)) + BACKEND + """
+	device radius-nas {
+		address = %s
+		radius.key = %s
+	}
+	profile admin {
+		script { if (service == shell) { set priv-lvl = 15 permit } }
+	}
+	ruleset {
+		rule staff { script { if (memberof == "cn=staff,dc=example") { profile = admin permit } } }
+	}
+""" % (DACL_NAS, DACL_SECRET)
+
+    def start(self, **state):
+        top = scratch_dir("tacinfo-cache")
+        self.addCleanup(shutil.rmtree, top)
+        cache = os.path.join(top, "a-directory-with-a-long-name")
+        os.mkdir(cache)
+        d = self.start_daemon(self.POLICY.replace("@CACHE@", cache), udp=True)
+        stub = Stub(d)
+        stub.set(**state)
+        return d, stub, cache
+
+    def test_line_break_in_a_value(self):
+        """A LF in a value is in the cache file as CR, so the cached answer has the whole value."""
+        d, stub, _ = self.start(dacls={"demoacl": '{\n\tdata = "%s"\n}' % DACL_ACE})
+        for source in ("backend", "cache"):
+            with self.subTest(source=source):
+                download_dacl(self, d)
+        self.assertEqual([e["type"] for e in stub.requests()], ["DACL"])
+
+    def test_long_directory(self):
+        """The cache works in a directory with a path longer than 36 characters."""
+        d, stub, cache = self.start(users={"bob": {"password": "pw", "memberof": ["cn=staff,dc=example"]}})
+        self.assertGreater(len(cache), 36)
+        for source in ("backend", "cache"):
+            with self.subTest(source=source):
+                self.assertEqual(self.connect(d).author("bob", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
+        self.assertEqual(len(glob.glob(os.path.join(cache, "*", "*"))), 1)
+
+    def test_truncated_entry_is_a_miss(self):
+        """A cache file cut after a complete line is not an answer: the request goes to the backend."""
+        d, stub, cache = self.start(users={"bob": {"password": "pw", "member": ["admins"],
+                                                   "memberof": ["cn=staff,dc=example"]}})
+        def author():
+            return self.connect(d).author("bob", ["service=shell", "cmd="]).status_name
+        self.assertEqual(author(), "PASS_ADD")
+        (path,) = glob.glob(os.path.join(cache, "*", "*"))
+        with open(path, "rb") as f:
+            data = f.read()
+        self.assertGreater(data.count(b"\n"), 1, data)
+        with open(path, "r+b") as f:
+            f.truncate(data.index(b"\n") + 1)
+        self.assertEqual(author(), "PASS_ADD")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "INFO"])
+
+    def test_unknown_attribute_is_a_miss(self):
+        """A line with an attribute number the cache does not write makes the file a miss."""
+        d, stub, cache = self.start(users={"bob": {"password": "pw", "memberof": ["cn=staff,dc=example"]}})
+        def author():
+            return self.connect(d).author("bob", ["service=shell", "cmd="]).status_name
+        self.assertEqual(author(), "PASS_ADD")
+        (path,) = glob.glob(os.path.join(cache, "*", "*"))
+        # 56 is AV_A_ARRAYSIZE; 0 (AV_A_TYPE) is in range but not a cached attribute
+        for attr in (b"56", b"57", b"99999999999999999999", b"0"):
+            with self.subTest(attr=attr):
+                with open(path, "wb") as f:
+                    f.write(attr + b" bogus\nend\n")
+                before = stub.count()
+                self.assertEqual(author(), "PASS_ADD")
+                self.assertEqual([e["type"] for e in stub.requests()[before:]], ["INFO"])
 
 
 class Cache(DaemonTestCase):
@@ -540,6 +623,39 @@ class ManyGroups(DaemonTestCase):
         self.assertEqual(self.connect().pap("alice", "pw").status_name, "PASS")
         r = self.connect().author("alice", ["service=shell", "cmd="])
         self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]))
+
+
+MEMBEROF = ["CN=group-with-a-rather-long-name-%03d,OU=groups,DC=example" % i for i in range(200)] + ["CN=last,OU=groups,DC=example"]
+
+
+class LongMemberofString(DaemonTestCase):
+    """A "${memberof}" string in a script condition has the whole MEMBEROF list, not the first 8000 bytes."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + """
+	ruleset {
+		rule last-dn {
+			script { if ("$${memberof}" =~ /CN=last,OU=groups,DC=example/) { motd banner = "last dn\\n" permit } }
+		}
+		rule tail {
+			script { if ("$${memberof}tail" =~ /002.tail$$/) { motd banner = "tail\\n" permit } }
+		}
+	}
+"""
+
+    def test_match_at_the_end_of_a_long_memberof(self):
+        Stub(self.daemon).set(users={"alice": {"password": "pw", "memberof": MEMBEROF}})
+        self.assertGreater(len(",".join('"%s"' % m for m in MEMBEROF)), 8000)
+        r = self.connect().ascii_login("alice", "pw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "last dn\n"))
+
+    def test_item_after_a_value_that_fills_the_buffer(self):
+        """The escaped value fills the first 8000 bytes nearly to the end; the item after it is still there."""
+        # MEMBEROF takes only quoted values; the escaped string is 7982 bytes and ends with \002"
+        memberof = '"' + "\x01" * 1994 + '\x02"'
+        self.assertEqual(4 * len(memberof) + 11, 7999)     # the space it reserves: the buffer does not grow
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "memberof": memberof}})
+        r = self.connect().ascii_login("bob", "pw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "tail\n"))
 
 
 @unittest.skipUnless("openssl" in features(), "SSH keys need a build with OpenSSL")
@@ -1194,6 +1310,104 @@ while True:
 """
 
 
+class MavisTextLiteral(DaemonTestCase):
+    """Text from a backend (TACMEMBER, TACPROFILE) keeps a ${VAR}: the daemon does not put its environment there.
+
+    The configuration file replaces ${VAR}: "${TACTEST_ENV_LITERAL}" there is
+    the group named with the literal text ${TACTEST_ENV_GROUP} ($$ is the $ of
+    the test configuration template).
+    """
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + r"""
+	group admins { }
+	group "$${TACTEST_ENV_LITERAL}" { }
+	profile configuration { script { set "y$${TACTEST_ENV_GROUP}" = "v" permit } }
+	profile logvariable { script { set "z$${user}" = "w" permit } }
+	ruleset {
+		rule admins { script { if (member == admins) { motd banner = "admins\n" permit } } }
+		rule literal { script { if (member == "$${TACTEST_ENV_LITERAL}") { motd banner = "literal\n" permit } } }
+		rule configuration { script { if (user == carol) { profile = configuration permit } } }
+		rule logvariable { script { if (user == dave) { profile = logvariable permit } } }
+		rule everyone { script { permit } }
+	}
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        # the daemon gets the environment of the tests
+        for name, value in (("TACTEST_ENV_GROUP", "admins"), ("TACTEST_ENV_LITERAL", "${TACTEST_ENV_GROUP}"),
+                            ("TACTEST_ENV_ADMINS", "admins")):
+            os.environ[name] = value
+            cls.addClassCleanup(os.environ.pop, name)
+        super().setUpClass()
+
+    def test_no_environment_variables(self):
+        stub = Stub(self.daemon)
+        for attributes in ({"member": '"${TACTEST_ENV_GROUP}"'}, {"profile": '{ member = "${TACTEST_ENV_GROUP}" }'}):
+            with self.subTest(attributes=attributes):
+                stub.set(users={"bob": dict(password="pw", **attributes)})
+                r = self.connect().ascii_login("bob", "pw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", "literal\n"), r)
+
+    def test_profile_script_condition(self):
+        """The parser reads a condition again from its text: ${VAR} stays literal there too."""
+        script = 'if (member == "${TACTEST_ENV_GROUP}") { set priv-lvl = 15 permit } set priv-lvl = 1 permit'
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ member = admins profile { script { %s } } }" % script}})
+        r = self.connect().author("bob", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=1"]), r)
+
+    def test_profile_script_condition_unknown_group(self):
+        """No group has the literal name: the profile is invalid, and the worker keeps its connections."""
+        workers = self.daemon.workers()
+        script = 'if (member == "${TACTEST_ENV_ADMINS}") { set priv-lvl = 15 permit } set priv-lvl = 1 permit'
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ member = admins profile { script { %s } } }" % script},
+                                     "alice": {"password": "pw"}})
+        with self.connect() as other:
+            r = self.connect().author("bob", ["service=shell", "cmd="])
+            self.assertEqual((r.status_name, r.args), ("FAIL", []), r)
+            self.assertEqual(other.pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(self.daemon.workers(), workers)
+
+    def test_profile_script_attribute_name(self):
+        """In the name of a "set" attribute, ${VAR} is a log variable: an unknown one makes the profile invalid."""
+        script = 'set "x${TACTEST_ENV_GROUP}" = "v" permit'
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ profile { script { %s } } }" % script}})
+        r = self.connect().author("bob", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, r.args), ("FAIL", []), r)
+
+    def test_configuration_attribute_name(self):
+        """The configuration file replaces ${VAR} in the name of a "set" attribute."""
+        Stub(self.daemon).set(users={"carol": {"password": "pw"}})
+        r = self.connect().author("carol", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["yadmins=v"]), r)
+
+    def test_profile_attribute_name_with_a_log_variable(self):
+        """All parts of an attribute name stay before the value: "x${user}" is "x" and the user name."""
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": '{ profile { script { set "x${user}" = "v" permit } } }'}})
+        r = self.connect().author("bob", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["xbob=v"]), r)
+
+    def test_configuration_attribute_name_with_a_log_variable(self):
+        Stub(self.daemon).set(users={"dave": {"password": "pw"}})
+        r = self.connect().author("dave", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["zdave=w"]), r)
+
+
+class ProfileParseError(DaemonTestCase):
+    """A backend profile that does not parse: a PAP client gets the default MAVIS_PARSE_ERROR message."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT
+
+    def test_whole_message(self):
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ nonsense }"}})
+        r = self.connect().pap("bob", "pw")
+        self.assertEqual(r.status_name, "FAIL", r)
+        self.assertRegex(r.server_msg, r"\A\n\nAn error occurred while parsing your user profile\. Please ask your TACACS\+\n"
+                         r"administrator to have a look at the TACACS\+ logs, providing the following\ninformation:\n\n"
+                         r"        Device: 127\.0\.0\.1\n        User:   bob\n"
+                         r"        Date:   \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\n\Z")
+
+
 class ChallengeResponse(DaemonTestCase):
     """"login backend = mavis chalresp": the backend sends a challenge, the user answers it."""
 
@@ -1604,6 +1818,68 @@ class MavisAnswerFreed(DaemonTestCase):
 def crypt_hash(password):
     """MD5-crypt, or bcrypt where crypt(3) has no MD5 (OpenBSD)."""
     return crypto.crypt(password, "$1$tactest$", "$2b$04$tactesttactesttactestu")
+
+
+# answers each request with OK, and also with attribute 56 (AV_A_ARRAYSIZE, one past the last attribute)
+PAST_LAST_BACKEND = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import mavis as M
+
+while True:
+	d = M.Mavis()
+	d.av_pairs[56] = "x"
+	d.write(M.MAVIS_FINAL, M.AV_V_RESULT_OK, None)
+"""
+
+
+class AttributePastLast(DaemonTestCase):
+    """An answer line with the attribute number 56: libmavis drops it and reads no attribute past the last."""
+
+    CONFIG = None
+
+    def test_login_passes(self):
+        script = self.scratch_file("backend.py", PAST_LAST_BACKEND)
+        d = self.start_daemon("""
+	mavis module = external {
+		exec = "%s" "%s" "-u" "%s" "%s"
+		childs min = 1
+		childs max = 1
+	}
+""" % (sys.executable, sys.executable, script, os.path.join(prefix(), "lib", "mavis")) + BACKEND + PERMIT)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+
+
+@unittest.skipUnless(os.path.exists(os.path.join(prefix(), "lib", "libmavis.so")), "no installed libmavis.so")
+@unittest.skipIf(os.path.exists(os.path.join(prefix(), "lib", "libmavis.so")) and sanitizers(),
+                 "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; AttributePastLast runs there")
+class AttributePastLastInLibrary(unittest.TestCase):
+    """av_get() and av_char_to_array() of the installed libmavis.so with the attribute number 56.
+
+    The app_cb pointer of struct av_ctx follows the attribute array, so an
+    unchecked av_get(ac, 56) returns it.
+    """
+
+    def setUp(self):
+        lib = self.lib = ctypes.CDLL(os.path.join(prefix(), "lib", "libmavis.so"))
+        lib.av_new.restype = ctypes.c_void_p
+        lib.av_new.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+        lib.av_get.restype = ctypes.c_char_p
+        lib.av_get.argtypes = (ctypes.c_void_p, ctypes.c_int)
+        lib.av_char_to_array.argtypes = (ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p)
+        lib.av_free.argtypes = (ctypes.c_void_p,)
+        self.cb = ctypes.create_string_buffer(b"a\rb")
+        self.ac = lib.av_new(ctypes.addressof(self.cb), None)
+        self.addCleanup(lib.av_free, self.ac)
+
+    def test_av_get(self):
+        self.assertIsNone(self.lib.av_get(self.ac, 56))
+
+    def test_av_char_to_array(self):
+        self.lib.av_char_to_array(self.ac, ctypes.create_string_buffer(b"56 x\n"), None)
+        self.assertEqual(self.cb.value, b"a\rb")
+        self.assertIsNone(self.lib.av_get(self.ac, 56))
 
 
 def cpu_seconds(pid):
