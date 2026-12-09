@@ -10,7 +10,7 @@ TNGC=tacng_crypt
 
 LIB	+= $(LIB_MAVIS) $(LIB_SSL) $(LIB_CRYPTO) $(LIB_CRYPT) $(LIB_NET) $(LIB_PCRE) $(LIB_TLS)
 
-CFLAGS	+= $(DEF) $(INC) $(INC_SSL) $(INC_PCRE)
+CFLAGS	+= $(DEF) $(INC) $(INC_SSL) $(INC_CRYPTO) $(INC_PCRE)
 VPATH	= $(BASE)/$(PROG):$(BASE)/misc
 
 ifeq ($(WITH_SSL), 1)
@@ -52,19 +52,22 @@ clean:
 $(INSTALLROOT)$(SBINDIR_DEST):
 	@mkdir -p -m 0755 $@
 
-$(INSTALLROOT)$(SBINDIR_DEST)/$(PROG)$(EXEC_EXT): $(PROG)$(EXEC_EXT)
+$(INSTALLROOT)$(SBINDIR_DEST)/$(PROG)$(EXEC_EXT): $(PROG)$(EXEC_EXT) | $(INSTALLROOT)$(SBINDIR_DEST)
 	$(INSTALL) -m 0755 $< $@ # && ( setcap cap_net_raw,cap_net_bind_service=+ep $@ 2>/dev/null || true )
 
-$(INSTALLROOT)$(BINDIR_DEST)/$(TNGC)$(EXEC_EXT): $(TNGC)$(EXEC_EXT)
+$(INSTALLROOT)$(BINDIR_DEST):
+	@mkdir -p -m 0755 $@
+
+$(INSTALLROOT)$(BINDIR_DEST)/$(TNGC)$(EXEC_EXT): $(TNGC)$(EXEC_EXT) | $(INSTALLROOT)$(BINDIR_DEST)
 	$(INSTALL) -m 0755 $< $@
 
 $(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/:
 	@mkdir -p $@
 
-$(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/$(PROG).cfg: sample/$(PROG).cfg
+$(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/$(PROG).cfg: sample/$(PROG).cfg | $(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/
 	$(INSTALL) -m 0755 $< $@
 
-$(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/$(PROG)-simple.cfg: sample/$(PROG)-simple.cfg
+$(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/$(PROG)-simple.cfg: sample/$(PROG)-simple.cfg | $(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/
 	$(INSTALL) -m 0755 $< $@
 
 install:  $(INSTALLROOT)$(SBINDIR_DEST) $(INSTALLROOT)$(SBINDIR_DEST)/$(PROG)$(EXEC_EXT) $(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/ $(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/$(PROG).cfg $(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/$(PROG)-simple.cfg install_extra $(TNGC_PATH)
@@ -75,7 +78,7 @@ install_extra:
 install_doc:
 	@$(MAKE) -C $(BASE)/$(PROG)/doc INSTALLROOT=$(BASE)/build/$(OS)$(GITBRANCH_EXT)/fakeroot install
 
-install_stage:
+install_stage: $(PROG)$(EXEC_EXT) $(TNGC_BIN)
 	@$(MAKE) -f $(BASE)/$(PROG)/Makefile.obj INSTALLROOT=$(BASE)/build/$(OS)$(GITBRANCH_EXT)/fakeroot install
 
 
