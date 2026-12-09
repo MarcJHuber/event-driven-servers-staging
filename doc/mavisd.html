@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">MAVIS Daemon</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: 950b95fbeb8bcfbc6309b932f7a00b44cd012823 $<br></span>
+<span class="releaseinfo">$Id: b4ca6d5bdb5916c4a54264400bc02cf1854420c6 $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -30,11 +30,11 @@
 <dt>4. <a class="lk" href="#AEN58">Configuration file syntax</a></dt>
 <dd>
 <dl>
-<dt>4.1. <a class="lk" href="#AEN269">Railroad Diagrams</a></dt>
+<dt>4.1. <a class="lk" href="#AEN270">Railroad Diagrams</a></dt>
 </dl>
 </dd>
-<dt>5. <a class="lk" href="#AEN293">Sample configuration</a></dt>
-<dt>6. <a class="lk" href="#AEN297">Copyrights and Acknowledgements</a></dt>
+<dt>5. <a class="lk" href="#AEN294">Sample configuration</a></dt>
+<dt>6. <a class="lk" href="#AEN298">Copyrights and Acknowledgements</a></dt>
 </dl>
 </div>
 <div class="section">
@@ -146,6 +146,7 @@ permit 192.168.0.5/32</pre></li>
 <p>Specifies a file to read the a key from (optional).</p>
 </li>
 </ul>
+<p>The encryption makes the same key on each byte order. Earlier versions made a different key on a big-endian host, so a big-endian peer of an earlier version cannot talk to a peer of this version. Little-endian peers do not change. The key setup is not standard Blowfish, so a standard Blowfish library cannot read the datagrams.</p>
 <p>The <tt class="literal">listen</tt> directive may be used multiple times and is mandatory.</p>
 </li>
 <li>
@@ -251,7 +252,7 @@ syslog level = INFO</pre></li>
 </ul>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN269" id="AEN269">4.1. Railroad Diagrams</a></h3>
+<h3 class="section"><a name="AEN270" id="AEN270">4.1. Railroad Diagrams</a></h3>
 <div class="mediaobject">
 <p><img alt="" src="railroad/mavisd/Config.svg"></p>
 <div class="caption">
@@ -274,7 +275,7 @@ syslog level = INFO</pre></li>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN293" id="AEN293">5. Sample configuration</a></h2>
+<h2 class="section"><a name="AEN294" id="AEN294">5. Sample configuration</a></h2>
 <pre class="screen">module-path /some/where/lib/mavis
 
 module-add log
@@ -294,7 +295,7 @@ module-conf ext1 program /where/ever/script.pl
 bind address 127.0.0.1 port 9001</pre></div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN297" id="AEN297">6. Copyrights and Acknowledgements</a></h2>
+<h2 class="section"><a name="AEN298" id="AEN298">6. Copyrights and Acknowledgements</a></h2>
 <p>Please see the source for copyright and licensing information of individual files.</p>
 <ul>
 <li>
@@ -320,7 +321,7 @@ bind address 127.0.0.1 port 9001</pre></div>
 </li>
 <li>
 <p>The end-user documentation included with the redistribution, if any, must include the following acknowledgment:</p>
-<a name="AEN324" id="AEN324"></a>
+<a name="AEN325" id="AEN325"></a>
 <blockquote class="BLOCKQUOTE">
 <p>This product includes software developed by Marc Huber (<code class="email">&lt;<a class="lk" href="mailto:Marc.Huber@web.de">Marc.Huber@web.de</a>&gt;</code>).</p>
 </blockquote>
