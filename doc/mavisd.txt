@@ -2,7 +2,7 @@ MAVIS Daemon
 
 Marc Huber
 
-   $Id: 950b95fbeb8bcfbc6309b932f7a00b44cd012823 $
+   $Id: b4ca6d5bdb5916c4a54264400bc02cf1854420c6 $
      __________________________________________________________
 
    Table of Contents
@@ -126,6 +126,12 @@ permit 192.168.0.5/32
             (optional).
           + blowfish keyfile = KeyFile
             Specifies a file to read the a key from (optional).
+       The encryption makes the same key on each byte order.
+       Earlier versions made a different key on a big-endian host,
+       so a big-endian peer of an earlier version cannot talk to a
+       peer of this version. Little-endian peers do not change.
+       The key setup is not standard Blowfish, so a standard
+       Blowfish library cannot read the datagrams.
        The listen directive may be used multiple times and is
        mandatory.
      * mavis module =module { ... }

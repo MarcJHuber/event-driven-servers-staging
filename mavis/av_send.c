@@ -34,8 +34,12 @@ int av_send(av_ctx * ac, int sock, sockaddr_union * sa, struct blowfish_ctx *blo
 	return MAVIS_IGNORE;
     av_buffer->s[buflen] = 0;
 
-    if (blowfish)
+    if (blowfish) {
+	// the padded datagram of the text and its NUL must fit av_buffer
+	if (blowfish_len((size_t) buflen + 1) > sizeof(av_buffer))
+	    return MAVIS_IGNORE;
 	buflen = blowfish_enc(blowfish, av_buffer, buflen + 1);
+    }
 
     ssize_t result = Sendto(sock, av_buffer->s, buflen, 0, &sa->sa, su_len(sa));
 

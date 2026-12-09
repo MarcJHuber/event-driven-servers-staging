@@ -3,11 +3,13 @@
 import ctypes
 import os
 import select
+import shutil
 import signal
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -577,8 +579,8 @@ class Blowfish:
         self.ctx = lib.blowfish_init(key, len(key))
 
     def run(self, f, data):
-        # f works on whole blocks of u_int, and can go up to 16 bytes past data
-        buf = (ctypes.c_uint * (len(data) // 4 + 5))()
+        # blowfish_enc() writes up to 8 bytes past data (blowfish_len())
+        buf = (ctypes.c_uint * (len(data) // 4 + 3))()
         ctypes.memmove(buf, data, len(data))
         return buf, f(self.ctx, buf, len(data))
 
@@ -707,3 +709,188 @@ class MalformedRemoteAnswer(DaemonTestCase):
                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30, env=sanitizer_env(), check=False)
         # the answer is the request with RESULT NAK, not a timeout (which mavistest does not print)
         self.assertRegex(p.stderr.decode(), r"\nOutput attribute-value-pairs:\n(.*\n)*RESULT +NAK\n")
+
+
+# blowfish_enc() and blowfish_dec() of each length, with the data at the end of a page that a page without access follows
+BLOWFISH_AT_PAGE_END = r"""
+import ctypes, mmap, sys
+lib = ctypes.CDLL(sys.argv[1])
+libc = ctypes.CDLL(None, use_errno=True)
+lib.blowfish_init.restype = ctypes.c_void_p
+lib.blowfish_init.argtypes = (ctypes.c_char_p, ctypes.c_size_t)
+lib.blowfish_len.restype = ctypes.c_size_t
+lib.blowfish_len.argtypes = (ctypes.c_size_t,)
+for f in (lib.blowfish_enc, lib.blowfish_dec):
+    f.restype = ctypes.c_size_t
+    f.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+libc.mprotect.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+size = (0x10000 // mmap.PAGESIZE + 1) * mmap.PAGESIZE
+m = mmap.mmap(-1, size + mmap.PAGESIZE)
+end = ctypes.addressof(ctypes.c_char.from_buffer(m)) + size
+if libc.mprotect(end, mmap.PAGESIZE, 0):
+    raise OSError(ctypes.get_errno(), "mprotect")
+ctx = lib.blowfish_init(b"tactest", 7)
+for n in (*range(41), *range(0xffff - 16, 0xffff)):
+    text = bytes(i % 255 + 1 for i in range(n))
+    k = lib.blowfish_len(n)
+    ctypes.memmove(end - k, text, n)
+    assert lib.blowfish_enc(ctx, end - k, n) == k, n
+    data = ctypes.string_at(end - k, k)
+    lib.blowfish_dec(ctx, end - k, k)
+    assert ctypes.string_at(end - k, n) == text, n
+    ctypes.memmove(end - n, data, n)
+    lib.blowfish_dec(ctx, end - n, n)
+ctypes.memmove(end - 16, b"0123456789abcde\0", 16)
+lib.blowfish_enc(ctx, end - 16, 16)
+print(ctypes.string_at(end - 16, 16).hex())
+"""
+
+
+@unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
+@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
+                 "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; BlowfishSizeLimit tests it")
+class BlowfishBuffer(unittest.TestCase):
+    """blowfish_enc() writes blowfish_len() bytes, and blowfish_dec() the length of the datagram, not more."""
+
+    def test_data_at_page_end(self):
+        p = subprocess.run([sys.executable, "-I", "-c", BLOWFISH_AT_PAGE_END, LIBMAVIS],
+                           capture_output=True, timeout=60, check=False)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        # the ciphertext of two blocks, as earlier versions made it on a little-endian host
+        self.assertEqual(p.stdout, b"e5712ccdd71698789dad9dde2fe85dd0\n")
+
+
+@unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
+@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
+                 "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon")
+class BlowfishKey(unittest.TestCase):
+    """blowfish_init() makes the key of earlier versions on a little-endian host, on each byte order."""
+
+    def test_vectors(self):
+        # (key, plaintext, ciphertext): earlier versions on amd64; not standard Blowfish (4ef997456198dd78 for the first)
+        for key, text, data in (("0000000000000000", "0000000000000000", "d3e6f7f19d8d151d"),
+                                ("ffffffffffffffff", "ffffffffffffffff", "fad8a121ab802d96"),
+                                ("3000000000000000", "1000000000000001", "f64a2d45a7b1cb14"),
+                                ("fedcba9876543210", "0123456789abcdef", "2af067e4e008c1a5"),
+                                (b"tactest".hex(), b"0123456789abcdef".hex(), "e5712ccdd7169878d13085ad76d19488"),
+                                (b"secret-key".hex(), b"0123456789abcdef".hex(), "fef328343013a3c31aa60002db174792")):
+            with self.subTest(key=key, text=text):
+                bf = Blowfish(bytes.fromhex(key))
+                buf, n = bf.run(bf.lib.blowfish_enc, bytes.fromhex(text))
+                self.assertEqual(ctypes.string_at(buf, n).hex(), data)
+                buf, _ = bf.run(bf.lib.blowfish_dec, bytes.fromhex(data))
+                self.assertEqual(ctypes.string_at(buf, n).hex(), text)
+
+
+@unittest.skipUnless(LINUX, "unix datagrams of 64 KiB")
+class BlowfishSizeLimit(DaemonTestCase):
+    """mavistest through the remote module with blowfish: a request or a reply at the size limit stays in the buffers."""
+
+    CONFIG = None
+
+    def setUp(self):
+        super().setUp()
+        # not in the work directory or TMPDIR: a unix socket path has at most 107 bytes
+        self.tmp = tempfile.mkdtemp(prefix="tactest-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(self.sock.close)
+        self.sock.bind(os.path.join(self.tmp, "s"))
+        self.sock.settimeout(10)
+
+    def mavistest(self, name, options="", password=b"pw", timeout=1, tries=1):
+        # each client has its own local address: without one, all bind the same abstract address
+        cfg = self.scratch_file(name + ".cfg", f"""id = test {{
+	mavis module = remote {{
+		local address = "{self.tmp}/{name}"
+		server {{ path = "{self.tmp}/s" {options} }}
+		timeout = {timeout}
+		tries = {tries}
+	}}
+}}
+""")
+        return subprocess.run([os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice", password],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(), check=False)
+
+    def assert_clean_exit(self, p, what):
+        err = p.stderr.decode(errors="replace")
+        report = [line for line in err.splitlines() if "Sanitizer" in line or "runtime error" in line]
+        self.assertEqual((p.returncode, report), (0, []), f"{what}: {err[-2000:]}")
+
+    def test_request_at_the_size_limit(self):
+        """av_send() of a request text up to BUFSIZE_MAVIS - 2 bytes (65533), which blowfish_enc() pads."""
+        sizes = []
+        stop = threading.Event()
+
+        # no reply: each mavistest run waits for its timeout of 1 s
+        def serve():
+            while not stop.is_set():
+                try:
+                    sizes.append(len(self.sock.recv(0x20000)))
+                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                    continue
+
+        self.sock.settimeout(0.2)
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(stop.set)
+        self.assert_clean_exit(self.mavistest("plain", password=b"x"), "plain request")
+        overhead = sizes.pop() - 1
+        # the TIMESTAMP holds the process ID, so the length of the text can change a little from run to run
+        lengths = range(65520, 65540)
+        with ThreadPoolExecutor(8) as pool:
+            runs = list(pool.map(lambda n: self.mavistest(f"bf{n}", "blowfish key = tactest", b"x" * (n - overhead)),
+                                 lengths))
+        for n, p in zip(lengths, runs):
+            with self.subTest(text=n):
+                self.assert_clean_exit(p, f"text of about {n} bytes")
+        # a text of 65528 to 65530 bytes fills the buffer of av_send() (65536 bytes); a longer one is not sent
+        self.assertEqual(max(sizes), 0x10000)
+
+    def test_request_that_is_not_sent_ends_at_once(self):
+        """A request that av_send() cannot send ends at once: mavistest does not wait for a reply to it."""
+        senders = {}
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    data, addr = self.sock.recvfrom(0x20000)
+                    senders[addr] = len(data)
+                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                    continue
+
+        self.sock.settimeout(0.2)
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(stop.set)
+        self.assert_clean_exit(self.mavistest("plain", password=b"x"), "plain request")
+        overhead = senders.pop(f"{self.tmp}/plain") - 1
+
+        def run(n):
+            start = time.monotonic()
+            p = self.mavistest(f"bf{n}", "blowfish key = tactest", b"x" * (n - overhead), timeout=2, tries=2)
+            return p, time.monotonic() - start
+
+        # 65531 to 65533 bytes: the padded datagram does not fit; a longer text does not fit av_array_to_char()
+        lengths = range(65531, 65541)
+        with ThreadPoolExecutor(8) as pool:
+            runs = dict(zip(lengths, pool.map(run, lengths)))
+        unsent = [n for n in lengths if f"{self.tmp}/bf{n}" not in senders]
+        self.assertGreaterEqual(len(unsent), 8, senders)
+        for n in unsent:
+            with self.subTest(text=n):
+                p, seconds = runs[n]
+                self.assert_clean_exit(p, f"text of about {n} bytes")
+                self.assertLess(seconds, 2, f"text of about {n} bytes")
+
+    def test_reply_at_the_size_limit(self):
+        """av_recv() of a reply up to BUFSIZE_MAVIS - 1 bytes (65534), which blowfish_dec() decrypts."""
+        for n in range(65520, 65541):
+            with self.subTest(reply=n), ThreadPoolExecutor(1) as pool:
+                run = pool.submit(self.mavistest, f"r{n}", "blowfish key = tactest")
+                _, addr = self.sock.recvfrom(0x20000)
+                self.sock.sendto(bytes(i % 255 + 1 for i in range(n)), addr)
+                self.assert_clean_exit(run.result(), f"reply of {n} bytes")

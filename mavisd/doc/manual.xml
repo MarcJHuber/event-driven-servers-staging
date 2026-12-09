@@ -151,6 +151,12 @@ permit 192.168.0.5/32</screen>
             <para>Specifies a file to read the a key from (optional).</para>
           </listitem>
         </itemizedlist>
+        <para>The encryption makes the same key on each byte order. Earlier
+        versions made a different key on a big-endian host, so a big-endian
+        peer of an earlier version cannot talk to a peer of this version.
+        Little-endian peers do not change. The key setup is not standard
+        Blowfish, so a standard Blowfish library cannot read the
+        datagrams.</para>
         <para>The <literal>listen</literal> directive may be used multiple
         times and is mandatory.</para>
       </listitem>

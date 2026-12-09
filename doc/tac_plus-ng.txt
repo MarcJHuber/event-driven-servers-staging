@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 7a0bcb95bf2701000002add052bc00ffe5ab619a $
+   $Id: a0e1bea3e7aa2b5a192b0e0568eb4aa770abbfa8 $
      __________________________________________________________
 
    Table of Contents
@@ -3297,6 +3297,27 @@ int async 1
 
    Example: 1
 
+   Group searches: the back-end searches for the memberOf groups
+   and the groupOfNames groups of the user as LDAP_USER, for each
+   request type. For a login or a password change, it does these
+   searches only after the check of the password (an INFO request,
+   also the one of login backend = mavis prefetch, has no password
+   check). For a password change, the back-end binds as the user
+   only once. The back-end does not send an answer with fewer
+   groups than LDAP_USER can see:
+
+     * A search that stops at a size limit, a memberOf value of a
+       group that the server does not have, and a memberOf group
+       that LDAP_USER cannot see give FAIL and a message on
+       stderr. The back-end searches for a memberOf group only
+       below LDAP_NESTED_GROUP_DEPTH. These faults come from the
+       data of one user, so they do not let the fallback users log
+       in.
+     * Each other error of a group search is a backend error, for
+       example a time limit, a lost connection, a continuation
+       reference (also with a size limit) or an LDAP_BASE_GROUP
+       that the server does not have.
+
    mavis_ldap_authonly.pl only authenticates users. It reads
    LDAP_HOSTS, LDAP_BASE, LDAP_SCOPE, LDAP_FILTER, LDAP_USER,
    LDAP_PASSWD, FLAG_CACHE_CONNECTION, LDAP_SKIP_STARTTLS and
@@ -3331,6 +3352,11 @@ int async 1
    LDAP_OPT_X_TLS_REQUIRE_CERT to LDAP_OPT_X_TLS_NEVER to turn the
    check off.
 setenv LDAP_OPT_X_TLS_CACERTFILE = "/path/to/ca.pem"
+
+   ldapmavis-mt stops each search at LDAP_SIZELIMIT entries
+   (default: 100). It waits up to LDAP_TIMEOUT seconds (default:
+   30) for each result of a group search. Set LDAP_SIZELIMIT above
+   the number of groups that one search can find.
 
    StartTLS: on an ldap:// URL, ldapmavis-mt sends StartTLS as the
    first request on each connection, before the binds. If the
