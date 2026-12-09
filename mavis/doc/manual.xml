@@ -1121,6 +1121,12 @@ session  required       pam_opendirectory.so</screen>
               <para>These set remote connection endpoint and blowfish key.
               This directive may be used multiple times. Communication will be
               Blowfish encrypted if a key is specified.</para>
+              <para>The encryption makes the same key on each byte order.
+              Earlier versions made a different key on a big-endian host, so a
+              big-endian peer of an earlier version cannot talk to a peer of
+              this version. Little-endian peers do not change. The key setup is
+              not standard Blowfish, so a standard Blowfish library cannot read
+              the datagrams.</para>
               <para>Communication via PF_UNIX sockets may only work if the
               host system supports anonymous binds for that protocol family.
               This works on Linux, which supports an abstract namespace which
