@@ -2123,6 +2123,7 @@ mavis user filter = __internal__username_acl__ </screen>
             <para>An ACL in a realm without a module now controls the module of the parent realm.</para>
             <para>A deny gives no backend at all. There is no fallback to the module of a parent realm, also when the realm has its own module.</para>
             <para>A permit in a child realm stops the check of the ACL of the parent realm.</para>
+            <para>The ACL selects the module for user and dACL lookups only. A MAVIS host (device) lookup does not evaluate it and uses the module of the realm, or of the nearest parent realm that has one.</para>
           </listitem>
         </itemizedlist>
       </section>

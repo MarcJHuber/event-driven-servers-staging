@@ -616,8 +616,9 @@ void mavis_ctx_lookup(struct context *ctx, void (*f)(struct context *), const ch
     mavis_ctx *mcx = NULL;
     if (ctx->mavis_data)
 	mcx = ctx->mavis_data->mcx;
-    else
-	mcx = lookup_mcx(&session);
+    else			// no mavis backend acl: a host lookup has no user data to evaluate
+	for (tac_realm * r = ctx->realm; r && !mcx; r = r->parent)
+	    mcx = r->mcx;
 
     if (!mcx) {
 	f(ctx);

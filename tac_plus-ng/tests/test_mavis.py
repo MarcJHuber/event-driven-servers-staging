@@ -677,6 +677,30 @@ class UserBackendOfTheSessionRealm(DaemonTestCase):
             self.assertEqual(c.author("bob", ["service=shell", "cmd="]).status_name, "FAIL")
         self.assertEqual(stub.requests(), [])
 
+
+@needs_loopback_net
+class HostLookupWithoutBackendAcl(DaemonTestCase):
+    """A MAVIS host lookup uses the module of the realm; "mavis backend acl" does not apply to it."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + PERMIT + """
+	device mavis6 {
+		address = 127.0.0.6
+		mavis backend = yes
+	}
+	user alice {
+		password pap = clear alicepw
+	}
+	acl byuser { if (user == alice) permit deny }
+	mavis backend acl = byuser
+"""
+
+    def test_host_lookup_with_a_user_acl(self):
+        stub = Stub(self.daemon)
+        stub.set(hosts={"127.0.0.6": "{ key = hostkey }"})
+        with self.daemon.connect(source="127.0.0.6", key="hostkey") as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        self.assertEqual([e["result"] for e in stub.requests(type="HOST")], ["ACK"])
+
 @needs_loopback_net
 class MavisDaclInTheSessionRealm(DaemonTestCase):
     """A MAVIS dACL goes to the session realm and leaves a static dACL of a parent realm alone."""
