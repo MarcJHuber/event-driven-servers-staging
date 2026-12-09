@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">MAVIS - Modular Attribute-Value Interchange System</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: a3a6ea61064f5f9b9541dc7ccc21ee7bf96726ed $<br></span>
+<span class="releaseinfo">$Id: c28c620cd4b83b9ca43e15e6c4417225032f0e47 $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -40,27 +40,27 @@
 <dt>5.2.3. <a class="lk" href="#AEN347">The <span class="emphasis"><i class="emphasis">auth</i></span> module</a></dt>
 <dt>5.2.4. <a class="lk" href="#AEN378">The <span class="emphasis"><i class="emphasis">cache</i></span> module</a></dt>
 <dt>5.2.5. <a class="lk" href="#AEN418">The <span class="emphasis"><i class="emphasis">external</i></span> module</a></dt>
-<dt>5.2.6. <a class="lk" href="#AEN544">The <span class="emphasis"><i class="emphasis">external-mt</i></span> module</a></dt>
-<dt>5.2.7. <a class="lk" href="#AEN590">The <span class="emphasis"><i class="emphasis">groups</i></span> module</a></dt>
-<dt>5.2.8. <a class="lk" href="#AEN693">The <span class="emphasis"><i class="emphasis">limit</i></span> module</a></dt>
-<dt>5.2.9. <a class="lk" href="#AEN727">The <span class="emphasis"><i class="emphasis">log</i></span> module</a></dt>
-<dt>5.2.10. <a class="lk" href="#AEN732">The <span class="emphasis"><i class="emphasis">PAM</i></span> module</a></dt>
-<dt>5.2.11. <a class="lk" href="#AEN780">The <span class="emphasis"><i class="emphasis">remote</i></span> module</a></dt>
-<dt>5.2.12. <a class="lk" href="#AEN853">The <span class="emphasis"><i class="emphasis">tacauth_limit</i></span> module</a></dt>
-<dt>5.2.13. <a class="lk" href="#AEN884">The <span class="emphasis"><i class="emphasis">tacinfo_cache</i></span> module</a></dt>
-<dt>5.2.14. <a class="lk" href="#AEN930">The <span class="emphasis"><i class="emphasis">system</i></span> module</a></dt>
-<dt>5.2.15. <a class="lk" href="#AEN1004">The <span class="emphasis"><i class="emphasis">userdb</i></span> module</a></dt>
-<dt>5.2.16. <a class="lk" href="#AEN1074">The <span class="emphasis"><i class="emphasis">tee</i></span> module</a></dt>
-<dt>5.2.17. <a class="lk" href="#AEN1111">The <span class="emphasis"><i class="emphasis">error</i></span> module</a></dt>
-<dt>5.2.18. <a class="lk" href="#AEN1118">The <span class="emphasis"><i class="emphasis">null</i></span> module</a></dt>
+<dt>5.2.6. <a class="lk" href="#AEN547">The <span class="emphasis"><i class="emphasis">external-mt</i></span> module</a></dt>
+<dt>5.2.7. <a class="lk" href="#AEN593">The <span class="emphasis"><i class="emphasis">groups</i></span> module</a></dt>
+<dt>5.2.8. <a class="lk" href="#AEN696">The <span class="emphasis"><i class="emphasis">limit</i></span> module</a></dt>
+<dt>5.2.9. <a class="lk" href="#AEN730">The <span class="emphasis"><i class="emphasis">log</i></span> module</a></dt>
+<dt>5.2.10. <a class="lk" href="#AEN735">The <span class="emphasis"><i class="emphasis">PAM</i></span> module</a></dt>
+<dt>5.2.11. <a class="lk" href="#AEN783">The <span class="emphasis"><i class="emphasis">remote</i></span> module</a></dt>
+<dt>5.2.12. <a class="lk" href="#AEN856">The <span class="emphasis"><i class="emphasis">tacauth_limit</i></span> module</a></dt>
+<dt>5.2.13. <a class="lk" href="#AEN887">The <span class="emphasis"><i class="emphasis">tacinfo_cache</i></span> module</a></dt>
+<dt>5.2.14. <a class="lk" href="#AEN933">The <span class="emphasis"><i class="emphasis">system</i></span> module</a></dt>
+<dt>5.2.15. <a class="lk" href="#AEN1007">The <span class="emphasis"><i class="emphasis">userdb</i></span> module</a></dt>
+<dt>5.2.16. <a class="lk" href="#AEN1077">The <span class="emphasis"><i class="emphasis">tee</i></span> module</a></dt>
+<dt>5.2.17. <a class="lk" href="#AEN1114">The <span class="emphasis"><i class="emphasis">error</i></span> module</a></dt>
+<dt>5.2.18. <a class="lk" href="#AEN1121">The <span class="emphasis"><i class="emphasis">null</i></span> module</a></dt>
 </dl>
 </dd>
-<dt>5.3. <a class="lk" href="#AEN1122">MAVIS Scripting Language</a></dt>
+<dt>5.3. <a class="lk" href="#AEN1125">MAVIS Scripting Language</a></dt>
 </dl>
 </dd>
-<dt>6. <a class="lk" href="#AEN1317">Testing your MAVIS configuration</a></dt>
-<dt>7. <a class="lk" href="#AEN1326">Environmental Variables</a></dt>
-<dt>8. <a class="lk" href="#AEN1331">Copyrights and Acknowledgements</a></dt>
+<dt>6. <a class="lk" href="#AEN1320">Testing your MAVIS configuration</a></dt>
+<dt>7. <a class="lk" href="#AEN1329">Environmental Variables</a></dt>
+<dt>8. <a class="lk" href="#AEN1334">Copyrights and Acknowledgements</a></dt>
 </dl>
 </div>
 <div class="section">
@@ -510,7 +510,7 @@ cache expire FTP = 0</pre></li>
 <p>This module implements an interface to external authentication programs. An authentication program is expected to read a list of attribute-value pairs on <tt class="literal">stdin</tt>, and write the processed list (plus a result code) to <tt class="literal">stdout</tt>. The programs <tt class="literal">stderr</tt> output will be logged to <tt class="literal">syslogd</tt>.</p>
 <p>Sample authentication backends for the <tt class="literal">external</tt> module include various Perl scripts, e.g. for RADIUS and LDAP authentication (see the <tt class="literal">mavis/perl/</tt> directory), plus C backends. The latter are <tt class="literal">radmavis</tt> (for RADIUS authentication) and <tt class="literal">pammavis</tt> (for PAM authentication, as an alternative to the <span class="emphasis"><i class="emphasis">PAM</i></span> module). While those may not be as flexible and easily to modify as the Perl scripts, they carry far fewer dependencies, and quite a lot of the usual attribute modifications can be performed using scripts; see the Scripting section below.</p>
 <p>Using the <span class="emphasis"><i class="emphasis">external</i></span> module to interface to external authenticators is probably in most cases favourable to writing custom modules, as external authentication programs may be implemented as easy-to-deploy Perl programs. Plus, you're likely to get get parallelism for free.</p>
-<p>A program writes the list attributes (<tt class="literal">TACMEMBER</tt>, <tt class="literal">MEMBEROF</tt>, <tt class="literal">SSHKEY</tt>, <tt class="literal">SSHKEYHASH</tt> and <tt class="literal">SSHKEYID</tt>) as a comma separated list of values in double quotes, e.g. <tt class="literal">"admins","a \"quoted\" name"</tt>. In the quotes, put a backslash before each double quote of the value. Any other backslash is part of the value, so a DN such as <tt class="literal">"cn=a\,b,dc=example"</tt> goes as it is. Such a list cannot carry a value that contains a line break or a NUL, or that ends with a backslash. For such a <tt class="literal">TACMEMBER</tt> value, <tt class="literal">radmavis</tt> and <tt class="literal">radmavis-mt</tt> answer FAIL: without one of its groups, a user could pass a rule that denies by group.</p>
+<p>A program writes the list attributes (<tt class="literal">TACMEMBER</tt>, <tt class="literal">MEMBEROF</tt>, <tt class="literal">SSHKEY</tt>, <tt class="literal">SSHKEYHASH</tt> and <tt class="literal">SSHKEYID</tt>) as a comma separated list of values in double quotes, e.g. <tt class="literal">"admins","a \"quoted\" name"</tt>. In the quotes, put a backslash before each double quote of the value. Any other backslash is part of the value, so a DN such as <tt class="literal">"cn=a\,b,dc=example"</tt> goes as it is. Such a list cannot carry a value that contains a line break or a NUL, or that ends with a backslash. <tt class="literal">ldapmavis-mt</tt> and the Perl LDAP back-ends skip such an SSH key. For such a <tt class="literal">TACMEMBER</tt> or <tt class="literal">MEMBEROF</tt> value, they answer FAIL. For such a <tt class="literal">TACMEMBER</tt> value, <tt class="literal">radmavis</tt> and <tt class="literal">radmavis-mt</tt> answer FAIL. Without one of its groups, a user could pass a rule that denies by group.</p>
 <p>tac_plus-ng and the <span class="emphasis"><i class="emphasis">groups</i></span> module read the lists in the same way. Blanks around a value are allowed. A value can also be in single quotes, with a backslash before each single quote, or without quotes; a value without quotes does not start with a quote, cannot be empty and ends at the next comma. <tt class="literal">MEMBEROF</tt> values must have quotes. tac_plus-ng takes each value literally (no <tt class="literal">${VAR}</tt> and no alias), as a value of that one attribute. A malformed list (for example an empty value without quotes, text after the closing quote, or a line break) makes the whole answer a failure, and so does a group name of <tt class="literal">resolve gids</tt> that the list cannot carry. libmavis makes such an answer a failure too (<tt class="literal">RESULT</tt> is <tt class="literal">NAK</tt>): a script of a module does not run on it, and the <span class="emphasis"><i class="emphasis">groups</i></span> module does not filter it.</p>
 <p>An answer has one line for each attribute: the attribute number, a blank and the value. A backend writes a LF in a value as a CR.</p>
 <p>The <span class="emphasis"><i class="emphasis">external</i></span>, <span class="emphasis"><i class="emphasis">external-mt</i></span> and <span class="emphasis"><i class="emphasis">remote</i></span> modules check each answer. An answer is malformed if it:</p>
@@ -540,7 +540,7 @@ cache expire FTP = 0</pre></li>
 <p>When the backends of the <span class="emphasis"><i class="emphasis">external-mt</i></span> module exit 30 times in 30 seconds, the module does not start a new backend for some seconds. In that time, each request gets a backend error. A fallback applies if it is configured.</p>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN486" id="AEN486">5.2.5.1. Configuration directives</a></h5>
+<h5 class="section"><a name="AEN489" id="AEN489">5.2.5.1. Configuration directives</a></h5>
 <p>The following configuration directives are available:</p>
 <ul>
 <li>
@@ -573,7 +573,7 @@ cache expire FTP = 0</pre></li>
 </div>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN534" id="AEN534">5.2.5.2. Railroad Diagram</a></h5>
+<h5 class="section"><a name="AEN537" id="AEN537">5.2.5.2. Railroad Diagram</a></h5>
 <div class="mediaobject">
 <p><img alt="" src="railroad/mavis/ExternalConf.svg"></p>
 <div class="caption">
@@ -584,7 +584,7 @@ cache expire FTP = 0</pre></li>
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN544" id="AEN544">5.2.6. The <span class="emphasis"><i class="emphasis">external-mt</i></span> module</a></h4>
+<h4 class="section"><a name="AEN547" id="AEN547">5.2.6. The <span class="emphasis"><i class="emphasis">external-mt</i></span> module</a></h4>
 <p>Just like the <span class="emphasis"><i class="emphasis">external</i></span> module the <span class="emphasis"><i class="emphasis">external-mt</i></span> module implements an interface to external authentication backends. However, <span class="emphasis"><i class="emphasis">external-mt</i></span> expects a multi-threaded backend which is capable of processing concurrent authentications. Backends for <tt class="literal">radmavis-mt</tt> are <tt class="literal">pammavis-mt</tt> (PAM), <tt class="literal">radmavis-mt</tt> (RADIUS) and <tt class="literal">ldapmavis-mt</tt> (LDAP).</p>
 <p>Using <tt class="literal">external-mt</tt> primarily makes sense for blocking backends, in particular if the latter would wait for interaction on a secondary channel, e.g. for a push notification validation.</p>
 <pre class="screen">    mavis module = external-mt {
@@ -593,7 +593,7 @@ cache expire FTP = 0</pre></li>
     }</pre>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN558" id="AEN558">5.2.6.1. Configuration directives</a></h5>
+<h5 class="section"><a name="AEN561" id="AEN561">5.2.6.1. Configuration directives</a></h5>
 <p>The following configuration directives are available:</p>
 <ul>
 <li>
@@ -610,7 +610,7 @@ cache expire FTP = 0</pre></li>
 </div>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN580" id="AEN580">5.2.6.2. Railroad Diagram</a></h5>
+<h5 class="section"><a name="AEN583" id="AEN583">5.2.6.2. Railroad Diagram</a></h5>
 <div class="mediaobject">
 <p><img alt="" src="railroad/mavis/ExternalMTConf.svg"></p>
 <div class="caption">
@@ -621,12 +621,12 @@ cache expire FTP = 0</pre></li>
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN590" id="AEN590">5.2.7. The <span class="emphasis"><i class="emphasis">groups</i></span> module</a></h4>
+<h4 class="section"><a name="AEN593" id="AEN593">5.2.7. The <span class="emphasis"><i class="emphasis">groups</i></span> module</a></h4>
 <p>This module resolves numerical group IDs returned by a downstream backend to their corresponding ASCII names.</p>
 <p>In addition, it allows for filtering group and <span class="emphasis"><i class="emphasis">memberOf</i></span> attributes.</p>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN596" id="AEN596">5.2.7.1. Configuration directives</a></h5>
+<h5 class="section"><a name="AEN599" id="AEN599">5.2.7.1. Configuration directives</a></h5>
 <p>The following configuration directives are available:</p>
 <ul>
 <li>
@@ -673,11 +673,11 @@ cache expire FTP = 0</pre></li>
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN693" id="AEN693">5.2.8. The <span class="emphasis"><i class="emphasis">limit</i></span> module</a></h4>
+<h4 class="section"><a name="AEN696" id="AEN696">5.2.8. The <span class="emphasis"><i class="emphasis">limit</i></span> module</a></h4>
 <p>This module implements limitations on the number of failed authentications per IP address.</p>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN697" id="AEN697">5.2.8.1. Configuration directives</a></h5>
+<h5 class="section"><a name="AEN700" id="AEN700">5.2.8.1. Configuration directives</a></h5>
 <p>Available configuration directives are:</p>
 <ul>
 <li>
@@ -693,7 +693,7 @@ cache expire FTP = 0</pre></li>
 </div>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN717" id="AEN717">5.2.8.2. Railroad Diagram</a></h5>
+<h5 class="section"><a name="AEN720" id="AEN720">5.2.8.2. Railroad Diagram</a></h5>
 <div class="mediaobject">
 <p><img alt="" src="railroad/mavis/LimitConf.svg"></p>
 <div class="caption">
@@ -704,12 +704,12 @@ cache expire FTP = 0</pre></li>
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN727" id="AEN727">5.2.9. The <span class="emphasis"><i class="emphasis">log</i></span> module</a></h4>
+<h4 class="section"><a name="AEN730" id="AEN730">5.2.9. The <span class="emphasis"><i class="emphasis">log</i></span> module</a></h4>
 <p>This module performs query logging to <span class="bold"><b class="emphasis">syslogd</b></span>. There are no configuration options.</p>
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN732" id="AEN732">5.2.10. The <span class="emphasis"><i class="emphasis">PAM</i></span> module</a></h4>
+<h4 class="section"><a name="AEN735" id="AEN735">5.2.10. The <span class="emphasis"><i class="emphasis">PAM</i></span> module</a></h4>
 <p>This module implements an interface for FTP authentication via pluggable authentication modules (PAM). The <span class="emphasis"><i class="emphasis">PAM</i></span> module doesn't support asynchronous operation; you might be better off using the <span class="emphasis"><i class="emphasis">external</i></span> module in conjunction with the <tt class="literal">pammavis</tt> program, giving you parallelism and a lot more flexibility for free.</p>
 <p>PAMs that perform queries other than the standard username/password aren't supported.</p>
 <p>Please take care not to use PAM modules with login delays enabled. E.g., for the <tt class="literal">pam_unix</tt> module, configure your PAM subsystem to use the <tt class="literal">nodelay</tt> (or whatever it's called in your setup) option, e.g. in /etc/pam.conf:</p>
@@ -741,7 +741,7 @@ session  required       pam_opendirectory.so</pre>
 <p>Programs utilizing this module may have to run under the user id of root if access to the shadow password file is required.</p>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN752" id="AEN752">5.2.10.1. Configuration directives</a></h5>
+<h5 class="section"><a name="AEN755" id="AEN755">5.2.10.1. Configuration directives</a></h5>
 <p>Available configuration options are:</p>
 <ul>
 <li>
@@ -756,7 +756,7 @@ session  required       pam_opendirectory.so</pre>
 </div>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN770" id="AEN770">5.2.10.2. Railroad Diagram</a></h5>
+<h5 class="section"><a name="AEN773" id="AEN773">5.2.10.2. Railroad Diagram</a></h5>
 <div class="mediaobject">
 <p><img alt="" src="railroad/mavis/PAMConf.svg"></p>
 <div class="caption">
@@ -767,11 +767,11 @@ session  required       pam_opendirectory.so</pre>
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN780" id="AEN780">5.2.11. The <span class="emphasis"><i class="emphasis">remote</i></span> module</a></h4>
+<h4 class="section"><a name="AEN783" id="AEN783">5.2.11. The <span class="emphasis"><i class="emphasis">remote</i></span> module</a></h4>
 <p>This module implements communication with mavisd.</p>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN784" id="AEN784">5.2.11.1. Configuration directives</a></h5>
+<h5 class="section"><a name="AEN787" id="AEN787">5.2.11.1. Configuration directives</a></h5>
 <p>Available configuration options are:</p>
 <ul>
 <li>
@@ -819,7 +819,7 @@ session  required       pam_opendirectory.so</pre>
 </div>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN840" id="AEN840">5.2.11.2. Railroad Diagram</a></h5>
+<h5 class="section"><a name="AEN843" id="AEN843">5.2.11.2. Railroad Diagram</a></h5>
 <div class="mediaobject">
 <p><img alt="" src="railroad/mavis/RemoteConf.svg"></p>
 <div class="caption">
@@ -829,17 +829,17 @@ session  required       pam_opendirectory.so</pre>
 </div>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN850" id="AEN850">5.2.11.3. Possible legal restrictions</a></h5>
+<h5 class="section"><a name="AEN853" id="AEN853">5.2.11.3. Possible legal restrictions</a></h5>
 <p>This module utilizes Bruce Schneier's Blowfish algorithm. Your government may have choosen to implement ridiculous legal restrictions regarding use or export of cryptographic software. Take care.</p>
 </div>
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN853" id="AEN853">5.2.12. The <span class="emphasis"><i class="emphasis">tacauth_limit</i></span> module</a></h4>
+<h4 class="section"><a name="AEN856" id="AEN856">5.2.12. The <span class="emphasis"><i class="emphasis">tacauth_limit</i></span> module</a></h4>
 <p>This module implements limitations on the number of failed authentications per IP address. That information is kept on disk and is shared between worker instances.</p>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN857" id="AEN857">5.2.12.1. Configuration directives</a></h5>
+<h5 class="section"><a name="AEN860" id="AEN860">5.2.12.1. Configuration directives</a></h5>
 <p>Available configuration directives are:</p>
 <ul>
 <li>
@@ -860,11 +860,11 @@ session  required       pam_opendirectory.so</pre>
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN884" id="AEN884">5.2.13. The <span class="emphasis"><i class="emphasis">tacinfo_cache</i></span> module</a></h4>
+<h4 class="section"><a name="AEN887" id="AEN887">5.2.13. The <span class="emphasis"><i class="emphasis">tacinfo_cache</i></span> module</a></h4>
 <p>This module implements on-disk caching of authorization attributes for later authorization, both for users and device (hosts). It may be useful to reduce load from the backend, or just to share RADIUS authorization data between tac_plus worker processes.</p>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN888" id="AEN888">5.2.13.1. Configuration directives</a></h5>
+<h5 class="section"><a name="AEN891" id="AEN891">5.2.13.1. Configuration directives</a></h5>
 <ul>
 <li>
 <p><tt class="literal">userid =</tt> <span class="emphasis"><i class="emphasis">UserID</i></span></p>
@@ -894,7 +894,7 @@ session  required       pam_opendirectory.so</pre>
 </div>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN926" id="AEN926">5.2.13.2. Example</a></h5>
+<h5 class="section"><a name="AEN929" id="AEN929">5.2.13.2. Example</a></h5>
 <pre class="screen">mavis module = tacinfo_cache {
   directory = /tmp/tacinfo
 }
@@ -904,12 +904,12 @@ mavis module = external {
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN930" id="AEN930">5.2.14. The <span class="emphasis"><i class="emphasis">system</i></span> module</a></h4>
+<h4 class="section"><a name="AEN933" id="AEN933">5.2.14. The <span class="emphasis"><i class="emphasis">system</i></span> module</a></h4>
 <p>This module implements FTP authentication via UNIX system accounts or accounts defined in UNIX password-style files. Optionally, certificate based authentication is available. Please note that the <tt class="literal">pam</tt> module may be a better choice for most installations.</p>
 <p>Programs utilizing this module will most likely have to run under the user id of root if access to the shadow password file is required.</p>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN936" id="AEN936">5.2.14.1. Configuration directives</a></h5>
+<h5 class="section"><a name="AEN939" id="AEN939">5.2.14.1. Configuration directives</a></h5>
 <ul>
 <li>
 <p><tt class="literal">chroot =</tt> ( <tt class="literal">yes</tt> | <tt class="literal">no</tt> )</p>
@@ -943,7 +943,7 @@ mavis module = external {
 </div>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN994" id="AEN994">5.2.14.2. Railroad Diagram</a></h5>
+<h5 class="section"><a name="AEN997" id="AEN997">5.2.14.2. Railroad Diagram</a></h5>
 <div class="mediaobject">
 <p><img alt="" src="railroad/mavis/SystemConf.svg"></p>
 <div class="caption">
@@ -954,11 +954,11 @@ mavis module = external {
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN1004" id="AEN1004">5.2.15. The <span class="emphasis"><i class="emphasis">userdb</i></span> module</a></h4>
+<h4 class="section"><a name="AEN1007" id="AEN1007">5.2.15. The <span class="emphasis"><i class="emphasis">userdb</i></span> module</a></h4>
 <p>This module can be used to define static users, e.g. for FTP. It requires the <tt class="literal">auth</tt> module for user authentication.</p>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN1009" id="AEN1009">5.2.15.1. Configuration directives</a></h5>
+<h5 class="section"><a name="AEN1012" id="AEN1012">5.2.15.1. Configuration directives</a></h5>
 <p>Syntax for defining users is <tt class="literal">user =</tt> <span class="emphasis"><i class="emphasis">UserName</i></span> <tt class="literal">{</tt> ... <tt class="literal">}</tt>. The following configuration directives inside the curly brackets are mandatory for FTP, but not enforced:</p>
 <ul>
 <li>
@@ -993,7 +993,7 @@ mavis module = external {
 </div>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN1059" id="AEN1059">5.2.15.2. Railroad Diagram</a></h5>
+<h5 class="section"><a name="AEN1062" id="AEN1062">5.2.15.2. Railroad Diagram</a></h5>
 <div class="mediaobject">
 <p><img alt="" src="railroad/mavis/UserDBConf.svg"></p>
 <div class="caption">
@@ -1003,7 +1003,7 @@ mavis module = external {
 </div>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN1069" id="AEN1069">5.2.15.3. Example</a></h5>
+<h5 class="section"><a name="AEN1072" id="AEN1072">5.2.15.3. Example</a></h5>
 <p>The following is a valid configuration for <span class="bold"><b class="emphasis">ftpd</b></span> which utilizes various MAVIS backends:</p>
 <pre class="screen">id = spawnd {
     listen = { port = 21 }
@@ -1041,11 +1041,11 @@ id = ftpd {
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN1074" id="AEN1074">5.2.16. The <span class="emphasis"><i class="emphasis">tee</i></span> module</a></h4>
+<h4 class="section"><a name="AEN1077" id="AEN1077">5.2.16. The <span class="emphasis"><i class="emphasis">tee</i></span> module</a></h4>
 <p>This module is used for development only. It writes sent and received attribute-value pairs to disk in a format which may, for example, be used to test external authenticators (see the description of the <span class="emphasis"><i class="emphasis">external</i></span> module).</p>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN1079" id="AEN1079">5.2.16.1. Configuration directives</a></h5>
+<h5 class="section"><a name="AEN1082" id="AEN1082">5.2.16.1. Configuration directives</a></h5>
 <p>Available configuration options are:</p>
 <ul>
 <li>
@@ -1064,7 +1064,7 @@ id = ftpd {
 </div>
 <div class="section">
 <hr>
-<h5 class="section"><a name="AEN1101" id="AEN1101">5.2.16.2. Railroad Diagram</a></h5>
+<h5 class="section"><a name="AEN1104" id="AEN1104">5.2.16.2. Railroad Diagram</a></h5>
 <div class="mediaobject">
 <p><img alt="" src="railroad/mavis/TeeConf.svg"></p>
 <div class="caption">
@@ -1075,7 +1075,7 @@ id = ftpd {
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN1111" id="AEN1111">5.2.17. The <span class="emphasis"><i class="emphasis">error</i></span> module</a></h4>
+<h4 class="section"><a name="AEN1114" id="AEN1114">5.2.17. The <span class="emphasis"><i class="emphasis">error</i></span> module</a></h4>
 <p>This one can be used to convert a limited number of <tt class="literal">ERROR</tt> backend responses to <tt class="literal">FAIL</tt> status. The error status is kept in an on on-disk file, and both the file name and the threshold are configurable. Example:</p>
 <pre class="screen">
     mavis module = error {
@@ -1085,13 +1085,13 @@ id = ftpd {
         </pre></div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN1118" id="AEN1118">5.2.18. The <span class="emphasis"><i class="emphasis">null</i></span> module</a></h4>
+<h4 class="section"><a name="AEN1121" id="AEN1121">5.2.18. The <span class="emphasis"><i class="emphasis">null</i></span> module</a></h4>
 <p>This module comes without any functionality on its own. It may however be used in conjunction with the scripting feature described below.</p>
 </div>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN1122" id="AEN1122">5.3. MAVIS Scripting Language</a></h3>
+<h3 class="section"><a name="AEN1125" id="AEN1125">5.3. MAVIS Scripting Language</a></h3>
 <p>All MAVIS modules in the distribution come with some basic scripting language support for modifying AV pair and/or module behavior. Scripts can be called when entering or leaving a module and are defined using the <tt class="literal">script</tt> keyword.</p>
 <p>Generic syntax for the scripting feature is:</p>
 <p><tt class="literal">script</tt> ( <tt class="literal">in</tt> | <tt class="literal">out</tt> | <tt class="literal">interim</tt>) <tt class="literal">= {</tt> <span class="emphasis"><i class="emphasis">action</i></span>+ <tt class="literal">}</tt></p>
@@ -1334,7 +1334,7 @@ id = tac_plus {
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1317" id="AEN1317">6. Testing your MAVIS configuration</a></h2>
+<h2 class="section"><a name="AEN1320" id="AEN1320">6. Testing your MAVIS configuration</a></h2>
 <p>You'll almost certainly want to validate that your backend configuration behaves as expected. You can do so using the <tt class="literal">mavistest</tt> binary. Syntax is:</p>
 <pre class="screen">mavistest [options] &lt;config&gt; &lt;id&gt; &lt;type&gt; &lt;user&gt; [&lt;password&gt;]
 
@@ -1359,14 +1359,14 @@ Sample usage: mavistest -d -1  /usr/local/etc/tac_plus.cfg tac_plus TACPLUS joe 
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1326" id="AEN1326">7. Environmental Variables</a></h2>
+<h2 class="section"><a name="AEN1329" id="AEN1329">7. Environmental Variables</a></h2>
 <p>Text enclosed in double quotes may make use of environment variables, e.g.:</p>
 <pre class="screen">filename = "${HOME}/log.txt"</pre>
 <p>The braces are required. This applies to the configuration file only: tac_plus-ng does not replace environment variables in a user profile or other text from a backend.</p>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1331" id="AEN1331">8. Copyrights and Acknowledgements</a></h2>
+<h2 class="section"><a name="AEN1334" id="AEN1334">8. Copyrights and Acknowledgements</a></h2>
 <p>Please see the source for copyright and licensing information of individual files.</p>
 <ul>
 <li>
@@ -1414,7 +1414,7 @@ this stuff is worth it, you can buy me a beer in return.   Poul-Henning Kamp
 </li>
 <li>
 <p>The end-user documentation included with the redistribution, if any, must include the following acknowledgment:</p>
-<a name="AEN1380" id="AEN1380"></a>
+<a name="AEN1383" id="AEN1383"></a>
 <blockquote class="BLOCKQUOTE">
 <p>This product includes software developed by Marc Huber (<code class="email">&lt;<a class="lk" href="mailto:Marc.Huber@web.de">Marc.Huber@web.de</a>&gt;</code>).</p>
 </blockquote>
