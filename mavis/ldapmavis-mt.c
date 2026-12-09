@@ -481,6 +481,20 @@ static int LDAP_bind_user(LDAP *ldap, const char *ldap_dn, const char *ldap_pass
     return LDAP_INVALID_CREDENTIALS;
 }
 
+// A value that the list cannot carry (see av_add_quoted()): an SSH key is skipped, a group fails the answer
+static void add_list_value(av_ctx *ac, int attribute, char *value, size_t len)
+{
+    if (!av_add_quoted(ac, attribute, value, len))
+	return;
+    if (attribute == AV_A_SSHKEY) {
+	fprintf(stderr, "user %s: SSHKEY value skipped: the list cannot carry it\n", av_get(ac, AV_A_USER));
+	return;
+    }
+    fprintf(stderr, "user %s: a %s value cannot be quoted, the answer fails\n", av_get(ac, AV_A_USER), av_char[attribute].name);
+    // a list never has a LF: the readers refuse the answer, as with av_list_set_malformed()
+    av_set(ac, attribute, "\n");
+}
+
 struct dnhash {
     struct dnhash *next;
     size_t len;
@@ -1048,8 +1062,9 @@ static void add_posixgroups(LDAP *ldap, av_ctx *ac, char *gid, char *username_es
 				  && ldap_count_entries(ldap, res) == 1)))
 	    for (LDAPMessage * entry = ldap_first_entry(ldap, res); entry; entry = ldap_next_entry(ldap, entry)) {
 		struct berval **cn = ldap_get_values_len(ldap, entry, "cn");
-		if (cn && *cn)
-		    av_add(ac, AV_A_TACMEMBER, ",", "\"%s\"", cn[0]->bv_val);
+		// each name of the group
+		for (int j = 0; cn && cn[j]; j++)
+		    add_list_value(ac, AV_A_TACMEMBER, cn[j]->bv_val, cn[j]->bv_len);
 		ldap_value_free_len(cn);
 		if (i == 1) {
 		    struct berval **g = ldap_get_values_len(ldap, entry, "gidNumber");
@@ -1128,10 +1143,10 @@ static void *run_thread(void *arg)
 			ldap_skip_groupofnames = 1;
 		} else if (ldap_tacmember_attr && !strcasecmp(attribute, ldap_tacmember_attr)) {
 		    for (int i = 0; v[i]; i++)
-			av_add(ac, AV_A_TACMEMBER, ",", "\"%s\"", v[i]->bv_val);
+			add_list_value(ac, AV_A_TACMEMBER, v[i]->bv_val, v[i]->bv_len);
 		} else if (!strcasecmp(attribute, "sshPublicKey")) {
 		    for (int i = 0; v[i]; i++)
-			av_add(ac, AV_A_SSHKEY, ",", "\"%s\"", v[i]->bv_val);
+			add_list_value(ac, AV_A_SSHKEY, v[i]->bv_val, v[i]->bv_len);
 		} else if (*v) {
 		    if (!strcasecmp(attribute, "uidNumber")) {
 			av_set(ac, AV_A_UID, v[0]->bv_val);
@@ -1177,11 +1192,21 @@ static void *run_thread(void *arg)
 	    ldap_value_free_len(krb);
 	ldap_msgfree(res);
 
-	if (ldap_tacmember_map_ou)
-	    // the OUs of the user DN after its first RDN, as in mavis_tacplus-ng_ldap.pl
-	    for (char *d = strchr(dn, ','); d; d = strchr(d + 1, ','))
-		if (tolower((int) d[1]) == 'o' && tolower((int) d[2]) == 'u' && d[3] == '=')
-		    av_add(ac, AV_A_TACMEMBER, ",", "\"%.*s\"", (int) strcspn(d + 4, ","), d + 4);
+	if (ldap_tacmember_map_ou) {
+	    // Skip the entry's RDN. Keep the LDAP spelling of each parent OU value.
+	    char *d = dn;
+	    while (*d && *d != ',')
+		d += (*d == '\\' && d[1]) ? 2 : 1;
+	    while (*d) {
+		char *attribute = ++d;
+		while (*d && *d != ',' && *d != '+')
+		    d += (*d == '\\' && d[1]) ? 2 : 1;
+		if (!strncasecmp(attribute, "ou=", 3)) {
+		    char *value = attribute + 3;
+		    add_list_value(ac, AV_A_TACMEMBER, value, (size_t) (d - value));
+		}
+	    }
+	}
 
 	// AUTH and CHPW read the groups only after the password check: a wrong password causes no group search
 	int read_groups = 0;
@@ -1274,8 +1299,8 @@ static void *run_thread(void *arg)
 		for (int i = 0; i < 256; i++)
 		    for (struct dnhash * h = hash[i]; h; h = h->next)
 			if (h->add) {
-			    av_add(ac, AV_A_MEMBEROF, ",", "\"%.*s\"", (int) h->len, h->name);
-			    av_add(ac, AV_A_TACMEMBER, ",", "\"%.*s\"", (int) h->match_len, h->name + h->match_start);
+			    add_list_value(ac, AV_A_MEMBEROF, h->name, h->len);
+			    add_list_value(ac, AV_A_TACMEMBER, h->name + h->match_start, h->match_len);
 			}
 	    } else {
 		// a backend error lets the fallback users of the realm log in: not for a fault in the data of one user
@@ -1286,6 +1311,13 @@ static void *run_thread(void *arg)
 		result = MAVIS_FINAL;
 		read_groups = 0;
 	    }
+	}
+	// a group that the list cannot carry: the answer fails before a password change
+	if (av_lists_check(ac) > -1) {
+	    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+	    av_unset(ac, AV_A_PASSWORD_MUSTCHANGE);
+	    result = MAVIS_FINAL;
+	    read_groups = 0;
 	}
 	if (search && search != ldap)
 	    ldap_unbind_ext_s(search, NULL, NULL);

@@ -101,6 +101,7 @@ BEGIN {
 		MAVIS_INIT_OK
 		MAVIS_TIMEOUT
 
+		quote_list
 	);
 };
 
@@ -194,6 +195,28 @@ use constant MAVIS_INIT_ERR => 1;
 use constant MAVIS_INIT_OK => 0;
 use constant MAVIS_TIMEOUT => 3;
 
+
+# The list format of TACMEMBER, MEMBEROF and SSHKEY*, as av_add_quoted() of libmavis writes it: each value in
+# double quotes with a backslash before each double quote, joined by commas. A value with a CR, LF or NUL, or
+# that ends with a backslash, cannot go in the list. Such an SSH key is skipped. Any other such value gives a LF
+# (a malformed list, as av_list_set_malformed() of libmavis sets): the readers refuse the answer.
+sub quote_list($$@) {
+	my ($attribute, $user, @values) = @_;
+	my @quoted;
+	foreach my $v (@values) {
+		if ($v =~ /[\r\n\0]|\\$/) {
+			if ($attribute =~ /^SSHKEY/) {
+				print STDERR "user $user: $attribute value skipped: the list cannot carry it\n";
+				next;
+			}
+			print STDERR "user $user: a $attribute value cannot be quoted, the answer fails\n";
+			return "\n";
+		}
+		(my $q = $v) =~ s/"/\\"/g;
+		push @quoted, '"' . $q . '"';
+	}
+	return @quoted ? join(',', @quoted) : undef;
+}
 
 END { }
 

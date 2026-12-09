@@ -8,12 +8,16 @@ same encoder rule.
 
 import ctypes
 import os
+import shutil
+import subprocess
 import unittest
 
 from tactest import prefix
 from tactest.daemon import sanitizers
 
 LIBMAVIS = os.path.join(prefix(), "lib", "libmavis.so")
+MAVIS_PM = os.path.join(prefix(), "lib", "mavis", "Mavis.pm")
+PERL = shutil.which("perl")
 AV_A_TACMEMBER = 47
 
 # input, the values; an input with a None value list is malformed
@@ -143,6 +147,38 @@ class ListCodec(unittest.TestCase):
         ac = self.lib.av_new(None, None)
         self.assertEqual(self.lib.av_add_quoted(ac, AV_A_TACMEMBER, b, len(b)), -1)
         self.lib.av_free(ac)
+
+
+@unittest.skipUnless(PERL and os.path.isfile(MAVIS_PM), "no perl or no installed Mavis.pm")
+class PerlQuoteList(unittest.TestCase):
+    """quote_list() of Mavis.pm, the encoder of the Perl back-ends."""
+
+    def quote(self, attribute, values):
+        """The list of quote_list() (None for undef), and its stderr."""
+        script = 'my $l = quote_list(shift @ARGV, "u", @ARGV); print defined $l ? "=$l" : "undef"'
+        p = subprocess.run([PERL, "-MMavis", "-e", script, attribute, *values], capture_output=True, timeout=30,
+                           env=dict(os.environ, PERL5LIB=os.path.dirname(MAVIS_PM)), check=True)
+        out = p.stdout.decode()
+        return (None if out == "undef" else out[1:]), p.stderr.decode()
+
+    def test_encoder(self):
+        self.assertEqual(self.quote("TACMEMBER", ['a"b', "c\\d", "x,y"])[0], r'"a\"b","c\d","x,y"')
+        self.assertEqual(self.quote("TACMEMBER", [])[0], None)
+
+    def test_group_value_the_list_cannot_carry(self):
+        """A group value that cannot be quoted makes the whole list malformed (a LF), not a list without it."""
+        for attribute in ("TACMEMBER", "MEMBEROF"):
+            for value in REFUSED:
+                with self.subTest(attribute=attribute, value=value):
+                    text, err = self.quote(attribute, ["ops", value, "admins"])
+                    self.assertEqual(text, "\n", err)
+                    self.assertIn(f"user u: a {attribute} value cannot be quoted, the answer fails", err)
+
+    def test_ssh_key_the_list_cannot_carry(self):
+        """An SSH key that cannot be quoted is skipped: without it, a user has less access, not more."""
+        text, err = self.quote("SSHKEY", ["k1", "a\nb", "k2"])
+        self.assertEqual(text, '"k1","k2"')
+        self.assertIn("user u: SSHKEY value skipped: the list cannot carry it", err)
 
 
 if __name__ == "__main__":
