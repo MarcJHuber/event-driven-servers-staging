@@ -5381,6 +5381,9 @@ mavis module external {
         }
     }</screen>
       <para>Any string that contains exactly 12 hex characters will be accepted as a valid MAC address.</para>
+      <para>Other endpoint related configuration options:</para>
+      <screen xml:space="preserve">    endpoint backend = mavis # or local, for no MAVIS, which is the default</screen>
+      <para>Keywords accepted inside an <literal>endpoint</literal> block, mostly for testing: <literal>member</literal>, <literal>valid</literal>, <literal>debug</literal>, <literal>tag</literal>, <literal>profile</literal>, <literal>net</literal>, <literal>time</literal>. These keywords are handled similiar to the ones in <literal>user</literal> context.</para>
       <para>MAC addresses can also be aggregated:</para>
       <screen xml:space="preserve">    aggregate endpoint = 00:68:EB:00:00:00/24</screen>
       <para>at realm level will map <literal>device</literal> related MAB lookups in that range to <literal>00:68:EB:00:00:00</literal>.</para>
