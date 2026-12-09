@@ -150,7 +150,7 @@ LDAP_SKIP_GROUPOFNAMES
 """
 
 import os, sys, re, ldap3, time, datetime, socket, ssl
-from ldap3.utils.conv import escape_filter_chars
+from ldap3.utils.conv import escape_bytes, escape_filter_chars
 from mavis import (Mavis,
 	MAVIS_DOWN, MAVIS_FINAL,
 	AV_V_RESULT_OK, AV_V_RESULT_ERROR, AV_V_RESULT_FAIL,
@@ -360,6 +360,61 @@ def expand_memberof(g):
 	return H.keys()
 
 
+# The universal character string types of BER that ldapmavis-mt and the Perl back-end decode: the codec of each tag
+BER_STRING = {0x0c: 'utf-8', 0x1e: 'utf-16-be', 0x1c: 'utf-32-be',
+	**dict.fromkeys((0x12, 0x13, 0x16, 0x17, 0x18, 0x1a), 'ascii'),
+	**dict.fromkeys((0x07, 0x14, 0x15, 0x19, 0x1b), 'latin-1')}
+
+
+# One primitive BER element of a character string type (bytes) as a string. None: not valid BER, another type, or more
+# bytes after the element
+def ber_string(ber):
+	if len(ber) < 2 or ber[0] not in BER_STRING:
+		return None
+	n, offset = ber[1], 2
+	if n & 0x80:
+		# as ldapmavis-mt: no indefinite length, a length field of at most 4 bytes
+		offset += n & 0x7f
+		if not 2 < offset <= min(6, len(ber)):
+			return None
+		n = int.from_bytes(ber[2:offset], 'big')
+	if n != len(ber) - offset:
+		return None
+	try:
+		return ber[offset:].decode(BER_STRING[ber[0]])
+	except UnicodeDecodeError:
+		return None
+
+
+# An RFC 4514 attribute value without its escapes; a hex pair is one byte of UTF-8; "#": a BER character string.
+# None: not UTF-8, or not a character string
+def dn_unescape(value):
+	if value.startswith('#'):
+		return ber_string(bytes.fromhex(value[1:])) if re.fullmatch(r'#(?:[0-9A-Fa-f]{2})+', value) else None
+	try:
+		return re.sub(rb'\\([0-9A-Fa-f]{2}|.)', lambda m: bytes.fromhex(m.group(1).decode()) if len(m.group(1)) == 2
+			else m.group(1), value.encode(), flags=re.S).decode()
+	except UnicodeDecodeError:
+		return None
+
+# The memberUid value of the login: the uid value equal to the user name, else the uid value of the RDN (ignoring case)
+def login_uid(uids, user, dn):
+	# ldap3 gives a value that is not UTF-8 as bytes: it is not a login
+	uids = [u for u in uids if isinstance(u, str)]
+	# ASCII case only (bytes.lower()), as the other back-ends: "ß" is not "ss", U+212A is not "k"
+	for u in uids:
+		if u.encode().lower() == user.encode().lower():
+			return u
+	# the uid of the first RDN, also of a multi-valued one; not ldap3 parse_dn(), which refuses "#" in a value and an OID
+	rdn = re.match(r'(?:\\.|[^\\,])*', dn, re.S).group()
+	for ava in re.findall(r'(?:\\.|[^\\+])+', rdn, re.S):
+		m = re.match(r'(?i)(?:uid|userid|0\.9\.2342\.19200300\.100\.1\.1)=(.*)', ava, re.S | re.A)
+		if m:
+			value = dn_unescape(m.group(1))
+			return None if value is None else next((u for u in uids if u.encode().lower() == value.encode().lower()), None)
+	return None
+
+
 # A helper function to improve human readability of LDAP responses: ##########
 data_regex = re.compile(r',\s+data\s+([^,]+),')
 
@@ -510,7 +565,7 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 			search_filter=LDAP_FILTER.format(escape_filter_chars(D.user)),
 			attributes=["memberOf", "shadowExpire", "uidNumber", "gidNumber",
 				"loginShell", "homeDirectory", "sshPublicKey", "krbPasswordExpiration",
-				LDAP_TACMEMBER])
+				"uid", LDAP_TACMEMBER])
 		if len(conn.entries) == 0:
 			D.write(MAVIS_DOWN, AV_V_RESULT_NOTFOUND, None)
 			continue
@@ -595,17 +650,31 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 
 		if len(entry.gidNumber) > 0:
 			D.set_gid(entry.gidNumber[0])
-		if len(entry.gidNumber) > 0 and (LDAP_SKIP_POSIXGROUP is None or LDAP_SKIP_POSIXGROUP == "0"):
-			group_search(search_base=LDAP_BASE_POSIXGROUP, search_scope=LDAP_SCOPE_POSIXGROUP,
-				search_filter='(&(objectclass=posixGroup)(gidNumber={}))'.format(escape_filter_chars(entry.gidNumber[0])),
-				attributes=["cn"])
-			if len(conn.entries) == 1:
-				TACMEMBER.extend(conn.entries[0].cn)
-			group_search(search_base=LDAP_BASE_POSIXGROUP, search_scope=LDAP_SCOPE_POSIXGROUP,
-				search_filter='(&(objectclass=posixGroup)(memberUid={}))'.format(escape_filter_chars(D.user)),
-				attributes=["cn"])
-			for e in conn.entries:
-				TACMEMBER.extend(e.cn)
+		# also without a gidNumber: memberUid makes a user a member of a posixGroup
+		if LDAP_SKIP_POSIXGROUP is None or LDAP_SKIP_POSIXGROUP == "0":
+			GIDS = []
+			if len(entry.gidNumber) > 0:
+				GIDS.append(entry.gidNumber[0])
+				group_search(search_base=LDAP_BASE_POSIXGROUP, search_scope=LDAP_SCOPE_POSIXGROUP,
+					search_filter='(&(objectclass=posixGroup)(gidNumber={}))'.format(escape_bytes(entry.gidNumber[0])),
+					attributes=["cn"])
+				# each posixGroup with the primary gid, with each name
+				for e in conn.entries:
+					TACMEMBER.extend(e.cn)
+			# memberUid holds the uid of the login (caseExactIA5Match): not the user name, not another uid value
+			uid = login_uid(entry.uid, D.user, entry.entry_dn)
+			if uid is not None:
+				group_search(search_base=LDAP_BASE_POSIXGROUP, search_scope=LDAP_SCOPE_POSIXGROUP,
+					search_filter='(&(objectclass=posixGroup)(memberUid={}))'.format(escape_bytes(uid)),
+					attributes=["cn", "gidNumber"])
+				for e in conn.entries:
+					TACMEMBER.extend(e.cn)
+					GIDS.extend(e.gidNumber)
+			elif len(entry.uid) > 0:
+				print("user {}: no uid value of the entry is the login or the uid of the RDN: no memberUid search"
+					.format(D.user), file=sys.stderr)
+			# GIDS comes from this lookup only; Mavis.write() does not send an empty value
+			D.set_gids(",".join(GIDS))
 
 		if len(TACMEMBER) > 0:
 			D.set_tacmember("\"" + "\",\"".join(TACMEMBER) + "\"")
