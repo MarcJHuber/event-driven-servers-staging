@@ -2409,7 +2409,7 @@ backend backendtacplus
             </row>
             <row>
               <entry>mavis module</entry>
-              <entry>if not set and no users defined in current realm</entry>
+              <entry>if not set in current realm</entry>
             </row>
             <row>
               <entry>network</entry>
@@ -2434,6 +2434,9 @@ backend backendtacplus
           </tbody>
         </tgroup>
       </informaltable>
+      <para>A realm without a <literal>mavis module</literal> uses the module of the nearest parent realm that has one.
+        <literal>mavis backend acl</literal> can change this choice.
+        The <literal>REALM</literal> attribute of a query is the name of the session realm, also when the module is in a parent realm.</para>
     </section>
     <section>
       <title>Railroad Diagrams</title>

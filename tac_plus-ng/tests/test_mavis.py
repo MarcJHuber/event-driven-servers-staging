@@ -583,6 +583,47 @@ class Cache(DaemonTestCase):
         self.assertEqual([e["type"] for e in self.login_then_authorize(config.BASE)], ["INFO"])
 
 
+RADIUS_NAS = """
+	include = "%s"
+	device radius-nas {
+		address = %s
+		radius.key = %s
+	}
+""" % (os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg"), DACL_NAS, DACL_SECRET)
+
+
+def download_dacl_at(test, listener):
+    """A dACL download of demoacl from DACL_NAS; the code and the Cisco AV pairs of the answer."""
+    event = b"aaa:event=acl-download"
+    r = test.radius(DACL_SECRET, listener=listener, source=DACL_NAS).access_request(
+        "#ACSACL#demoacl-00000000", "", message_authenticator=True,
+        attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", CISCO_VENDOR, 1, len(event) + 2) + event)])
+    return r.code_name, b"".join(r.get(VENDOR_SPECIFIC) or [])
+
+
+@needs_loopback_net
+class RealmAttributeOfTheSession(DaemonTestCase):
+    """The REALM attribute names the session realm, also when a parent realm has the module."""
+
+    UDP = True
+    LISTEN = {"lab": "realm = lab", "labudp": "protocol = UDP realm = lab"}
+    CONFIG = RADIUS_NAS + Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	realm lab { }
+"""
+
+    def test_user_query(self):
+        stub = Stub(self.daemon)
+        stub.set(users={"alice": {"password": "pw"}})
+        self.assertEqual(self.connect(listener="lab").ascii_login("alice", "pw").status_name, "PASS")
+        self.assertEqual([e["realm"] for e in stub.requests("AUTH")], ["lab"])
+
+    def test_dacl_query(self):
+        stub = Stub(self.daemon)
+        stub.set(dacls={"demoacl": '{ data = "%s" }' % DACL_ACE})
+        self.assertEqual(download_dacl_at(self, "labudp")[0], "Access-Accept")
+        self.assertEqual([e["realm"] for e in stub.requests("DACL")], ["lab"])
+
+
 class EnableAfterCacheExpiry(DaemonTestCase):
     """The cached user expires between GETPASS and the enable password, and lookup_user() frees it.
 

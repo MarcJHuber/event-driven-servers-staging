@@ -231,8 +231,8 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 	av_set(avc, AV_A_CALLER_CAP, ":chpw:");
     if (session->nac_addr_valid)
 	av_set(avc, AV_A_IPADDR, session->nac_addr_ascii.txt);
-    if (r->name.txt)
-	av_set(avc, AV_A_REALM, r->name.txt);
+    if (session->ctx->realm->name.txt)
+	av_set(avc, AV_A_REALM, session->ctx->realm->name.txt);
 
     if (strcmp(type, AV_V_TACTYPE_INFO)) {
 	if (session->password)
@@ -927,8 +927,8 @@ void mavis_dacl_lookup(tac_session *session, void (*f)(tac_session *), const cha
     av_set(avc, AV_A_USER, session->username.txt);
     av_setf(avc, AV_A_TIMESTAMP, "%d", session->session_id);
     av_set(avc, AV_A_TACTYPE, (char *) type);
-    if (r->name.txt)
-	av_set(avc, AV_A_REALM, r->name.txt);
+    if (session->ctx->realm->name.txt)
+	av_set(avc, AV_A_REALM, session->ctx->realm->name.txt);
 
     dump_av_pairs(session, avc, ">>> sent dacl");
     int result = mavis_send(mcx, &avc);
