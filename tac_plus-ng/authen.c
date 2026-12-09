@@ -186,6 +186,7 @@ static void report_auth(tac_session *session, char *what, enum hint_enum hint, e
     }
 
     char *hint_augmented = get_hint(session, hint);
+    char *from = session->is_callcheck ? session->ctx->device_addr_ascii.txt : session->nac_addr_ascii.txt;
 
 #define IS_SET(A) (A && A[0])
     report(session, LOG_INFO_AUTH, ~0,
@@ -193,8 +194,8 @@ static void report_auth(tac_session *session, char *what, enum hint_enum hint, e
 	   what,
 	   IS_SET(session->username.txt) ? " for '" : "", session->username.txt,
 	   IS_SET(session->username.txt) ? "'" : "", realm,
-	   IS_SET(session->nac_addr_ascii.txt) ? " from " : "",
-	   IS_SET(session->nac_addr_ascii.txt) ? session->nac_addr_ascii.txt : "",
+	   IS_SET(from) ? " from " : "",
+	   IS_SET(from) ? from : "",
 	   IS_SET(session->port.txt) ? " on " : "",
 	   IS_SET(session->port.txt) ? session->port.txt : "",
 	   hint_augmented ? " " : "", hint_augmented,
@@ -2872,7 +2873,7 @@ static enum token lookup_and_set_endpoint(tac_session *session)
 	    res = tac_script_eval_r(session, h->action, S_host);
 	    switch (res) {
 	    case S_deny:
-		report(DEBAUTHC, "endpoint %s realm %s denied by ACL", session->nac_addr_ascii.txt, session->ctx->realm->name.txt);
+		report(DEBAUTHC, "endpoint %s@%s realm %s denied by ACL", session->nac_addr_ascii.txt, session->ctx->device_addr_ascii.txt, session->ctx->realm->name.txt);
 		report_auth(session, "session", hint_denied_by_acl, S_deny);
 		return S_deny;
 	    default:
@@ -2882,7 +2883,7 @@ static enum token lookup_and_set_endpoint(tac_session *session)
 	h = h->parent;
     }
 
-    report(DEBAUTHC, "looking for endpoint %s realm %s", session->nac_addr_ascii.txt, session->ctx->realm->name.txt);
+    report(DEBAUTHC, "looking for endpoint %s@%s realm %s", session->nac_addr_ascii.txt, session->ctx->device_addr_ascii.txt, session->ctx->realm->name.txt);
 
     session->user = lookup_endpoint(session);
 
@@ -2939,7 +2940,7 @@ static void do_radius_callcheck(tac_session *session)
 	res = author_eval_profile(session, session->profile, session->ctx->realm->script_profile_parent_first);
 
 	if (res != S_permit) {
-	    report(session, LOG_DEBUG, DEBUG_AUTHOR_FLAG, "endpoint %s realm %s denied by ACL", session->nac_addr_ascii.txt, session->ctx->realm->name.txt);
+	    report(session, LOG_DEBUG, DEBUG_AUTHOR_FLAG, "endpoint %s@%s realm %s denied by ACL", session->nac_addr_ascii.txt, session->ctx->device_addr_ascii.txt, session->ctx->realm->name.txt);
 	    res = S_deny;
 	    resp = eval_log_format(session, session->ctx, NULL, li_denied_by_acl, io_now.tv_sec, NULL);
 	}
@@ -2957,6 +2958,7 @@ void rad_authen(tac_session *session)
 {
     if (rd->pak_in->code == RADIUS_CODE_ACCESS_REQUEST) {
 	if (session->service_type == RADIUS_V_SERVICE_TYPE_CALL_CHECK) {
+	    session->is_callcheck = BISTATE_YES;
 	    char *mac = mem_alloc(session->mem, 13);
 	    if (normalize_mac(session->nac_addr_ascii.txt, mac)) {
 		mem_free(session->mem, &session->nac_addr_ascii.txt);

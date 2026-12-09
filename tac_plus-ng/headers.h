@@ -719,6 +719,7 @@ struct tac_session {
 	BISTATE(want_mfa);
 	BISTATE(eval_prompt_only);
 	BISTATE(flag_rule_prompt);
+	BISTATE(is_callcheck);
     } __attribute__((__packed__));
     enum token mavisauth_res;
     u_int authfail_delay;

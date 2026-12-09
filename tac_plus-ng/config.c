@@ -3198,7 +3198,7 @@ enum token eval_ruleset_r(tac_session *session, tac_realm *realm, int parent_fir
 	    res = eval_tac_acl(session, &rule->acl, S_ruleset);
 #define DEBACL session, LOG_DEBUG, DEBUG_ACL_FLAG
 	    report(DEBACL | DEBUG_REGEX_FLAG,
-		   "%s@%s: ACL %s: %s (profile: %s)", session->username.txt, session->nac_addr_valid ? session->nac_addr_ascii.txt : "<unknown>",
+		   "%s@%s: ACL %s: %s (profile: %s)", session->username.txt, session->is_callcheck ? session->ctx->device_addr_ascii.txt : (session->nac_addr_valid ? session->nac_addr_ascii.txt : "<unknown>"),
 		   rule->acl.name.txt, codestring[res].txt, session->profile ? session->profile->name.txt : "n/a");
 	    switch (res) {
 	    case S_permit:
@@ -3263,7 +3263,7 @@ static enum token eval_ruleset_prompt_r(tac_session *session, tac_realm *realm, 
 	if (rule->enabled) {
 	    res = eval_tac_acl(session, &rule->acl, S_ruleset);
 	    report(DEBACL | DEBUG_REGEX_FLAG,
-		   "%s@%s: ACL %s: %s (prompt pass)", session->username.txt, session->nac_addr_valid ? session->nac_addr_ascii.txt : "<unknown>",
+		   "%s@%s: ACL %s: %s (prompt pass)", session->username.txt, session->is_callcheck ? session->ctx->device_addr_ascii.txt : (session->nac_addr_valid ? session->nac_addr_ascii.txt : "<unknown>"),
 		   rule->acl.name.txt, codestring[res].txt);
 	}
 
