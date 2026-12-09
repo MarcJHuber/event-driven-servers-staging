@@ -201,10 +201,12 @@ struct rad_dict_attr *rad_dict_attr_lookup(struct sym *sym)
     return attr;
 }
 
-static void rad_attr_val_dump_hex(u_char *data, size_t data_len, char **buf, size_t *buf_len)
+// The dump functions return 1 if they skipped or cut output that does not fit.
+static int rad_attr_val_dump_hex(u_char *data, size_t data_len, char **buf, size_t *buf_len)
 {
     char hex[16] = "0123456789abcdef";
-    for (size_t i = 0; i < data_len && *buf_len > 10; i++) {
+    size_t i;
+    for (i = 0; i < data_len && *buf_len > 10; i++) {
 	if (i) {
 	    *(*buf)++ = ' ';
 	    (*buf_len)--;
@@ -214,18 +216,23 @@ static void rad_attr_val_dump_hex(u_char *data, size_t data_len, char **buf, siz
 	*(*buf)++ = hex[data[i] & 15];
 	*buf_len -= 2;
     }
+    return i < data_len;
 }
 
-static void rad_attr_val_dump_helper(struct rad_dict *dict, u_int id, u_char *val, size_t val_len, char **buf, size_t *buf_len)
+static int rad_attr_val_dump_helper(struct rad_dict *dict, u_int id, u_char *val, size_t val_len, char **buf, size_t *buf_len)
 {
     // dump exactly one av pair, type is attr->type, prefixed with attr->dict->name (vendor name)
+    int cut = 0;
 
-    if (dict->id > -1 && *buf_len > dict->name.len + 2) {
-	memcpy(*buf, dict->name.txt, dict->name.len);
-	*buf += dict->name.len;
-	*buf_len -= dict->name.len;
-	*(*buf)++ = ':';
-	*buf_len -= 1;
+    if (dict->id > -1) {
+	if (*buf_len > dict->name.len + 2) {
+	    memcpy(*buf, dict->name.txt, dict->name.len);
+	    *buf += dict->name.len;
+	    *buf_len -= dict->name.len;
+	    *(*buf)++ = ':';
+	    *buf_len -= 1;
+	} else
+	    cut = 1;
     }
     struct rad_dict_attr *attr = rad_dict_attr_lookup_by_id(dict, id);
 
@@ -236,7 +243,8 @@ static void rad_attr_val_dump_helper(struct rad_dict *dict, u_int id, u_char *va
 	    *buf_len -= attr->name.len;
 	    *(*buf)++ = '=';
 	    *buf_len -= 1;
-	}
+	} else
+	    cut = 1;
 	switch (attr->type) {
 	case S_string_keyword:
 	    if (attr->dict->id == -1 && attr->id == RADIUS_A_USER_PASSWORD) {
@@ -245,12 +253,16 @@ static void rad_attr_val_dump_helper(struct rad_dict *dict, u_int id, u_char *va
 		    *(*buf)++ = '*';
 		    *(*buf)++ = '*';
 		    *buf_len -= 3;
-		}
+		} else
+		    cut = 1;
 	    } else {
 		// escape the value: a NUL or other control byte must not go into the text
 		size_t len = ememcpy(*buf, (char *) val, val_len, *buf_len);
 		*buf += len;
 		*buf_len -= len;
+		// ememcpy() stops when 10 bytes or less are left
+		if (*buf_len <= 10)
+		    cut = 1;
 	    }
 	    break;
 	case S_enum:
@@ -264,17 +276,20 @@ static void rad_attr_val_dump_helper(struct rad_dict *dict, u_int id, u_char *va
 		    *buf += val->name.len;
 		    *buf_len -= val->name.len;
 		} else {
+		    // a value name that does not fit gives the number instead
+		    if (val)
+			cut = 1;
 		    int len = snprintf(*buf, *buf_len, "%u", i);
 		    if (len < (int) *buf_len) {
 			*buf += len;
 			*buf_len -= len;
-		    }
+		    } else
+			cut = 1;
 		}
 	    }
 	    break;
 	case S_octets:
-	    rad_attr_val_dump_hex(val, val_len, buf, buf_len);
-	    return;
+	    return cut | rad_attr_val_dump_hex(val, val_len, buf, buf_len);
 	case S_address:
 	case S_ipaddr:
 	case S_ipv4addr:
@@ -286,7 +301,8 @@ static void rad_attr_val_dump_helper(struct rad_dict *dict, u_int id, u_char *va
 		    int len = strlen(*buf);
 		    *buf += len;
 		    *buf_len -= len;
-		}
+		} else
+		    cut = 1;
 	    }
 	    break;
 	case S_ipv6addr:
@@ -298,7 +314,8 @@ static void rad_attr_val_dump_helper(struct rad_dict *dict, u_int id, u_char *va
 		    int len = strlen(*buf);
 		    *buf += len;
 		    *buf_len -= len;
-		}
+		} else
+		    cut = 1;
 	    }
 	    break;
 	default:
@@ -306,11 +323,12 @@ static void rad_attr_val_dump_helper(struct rad_dict *dict, u_int id, u_char *va
 	}
     } else {
 	size_t hdr_len = dict->type_width + dict->length_width;
-	rad_attr_val_dump_hex(val - hdr_len, val_len + hdr_len, buf, buf_len);
+	cut |= rad_attr_val_dump_hex(val - hdr_len, val_len + hdr_len, buf, buf_len);
     }
+    return cut;
 }
 
-void rad_attr_val_dump(mem_t *mem, u_char *data, size_t data_len, char **buf, size_t *buf_len, struct rad_dict *dict, char *separator, size_t separator_len)
+int rad_attr_val_dump(mem_t *mem, u_char *data, size_t data_len, char **buf, size_t *buf_len, struct rad_dict *dict, char *separator, size_t separator_len)
 {
     char *buf_start = NULL;
     if (!dict)
@@ -324,6 +342,7 @@ void rad_attr_val_dump(mem_t *mem, u_char *data, size_t data_len, char **buf, si
     u_char *data_end = data + data_len;
 
     int add_separator = 0;
+    int cut = 0;
     while (data < data_end - dict->type_width - dict->length_width) {
 	u_char *d_start = data;
 	ssize_t d_len = data[1];
@@ -349,9 +368,10 @@ void rad_attr_val_dump(mem_t *mem, u_char *data, size_t data_len, char **buf, si
 			    memcpy(*buf, separator, separator_len);
 			    *buf += separator_len;
 			    *buf_len -= separator_len;
-			}
+			} else
+			    cut = 1;
 		    }
-		    rad_attr_val_dump_helper(cur_dict, id, val, val_len, buf, buf_len);
+		    cut |= rad_attr_val_dump_helper(cur_dict, id, val, val_len, buf, buf_len);
 		    add_separator = 1;
 		}
 	    } else {
@@ -360,9 +380,10 @@ void rad_attr_val_dump(mem_t *mem, u_char *data, size_t data_len, char **buf, si
 			memcpy(*buf, separator, separator_len);
 			*buf += separator_len;
 			*buf_len -= separator_len;
-		    }
+		    } else
+			cut = 1;
 		}
-		rad_attr_val_dump_hex(d_start, d_len, buf, buf_len);
+		cut |= rad_attr_val_dump_hex(d_start, d_len, buf, buf_len);
 		add_separator = 1;
 	    }
 	}
@@ -377,6 +398,7 @@ void rad_attr_val_dump(mem_t *mem, u_char *data, size_t data_len, char **buf, si
 	*buf = buf_start;
 	// assert (*buf_len == strlen(buf_start));
     }
+    return cut;
 }
 
 char *rad_attr_val_dump1(mem_t *mem, u_char **data, size_t *data_len)
