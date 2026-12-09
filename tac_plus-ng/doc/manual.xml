@@ -5025,6 +5025,15 @@ int async 1
           </tbody>
         </tgroup>
       </informaltable>
+      <para>Group searches: the back-end searches for the <literal>memberOf</literal> groups and the <literal>groupOfNames</literal> groups of the user as <literal>LDAP_USER</literal>, for each request type. For a login or a password change, it does these searches only after the check of the password (an INFO request, also the one of <literal>login backend = mavis prefetch</literal>, has no password check). For a password change, the back-end binds as the user only once. The back-end does not send an answer with fewer groups than <literal>LDAP_USER</literal> can see:</para>
+      <itemizedlist>
+        <listitem>
+          <para>A search that stops at a size limit, a <literal>memberOf</literal> value of a group that the server does not have, and a <literal>memberOf</literal> group that <literal>LDAP_USER</literal> cannot see give FAIL and a message on stderr. The back-end searches for a <literal>memberOf</literal> group only below <literal>LDAP_NESTED_GROUP_DEPTH</literal>. These faults come from the data of one user, so they do not let the fallback users log in.</para>
+        </listitem>
+        <listitem>
+          <para>Each other error of a group search is a backend error, for example a time limit, a lost connection, a continuation reference (also with a size limit) or an <literal>LDAP_BASE_GROUP</literal> that the server does not have.</para>
+        </listitem>
+      </itemizedlist>
       <para><literal>mavis_ldap_authonly.pl</literal> only authenticates users. It reads <literal>LDAP_HOSTS</literal>, <literal>LDAP_BASE</literal>, <literal>LDAP_SCOPE</literal>, <literal>LDAP_FILTER</literal>, <literal>LDAP_USER</literal>, <literal>LDAP_PASSWD</literal>, <literal>FLAG_CACHE_CONNECTION</literal>, <literal>LDAP_SKIP_STARTTLS</literal> and <literal>TLS_OPTIONS</literal> as above, but its default <literal>LDAP_FILTER</literal> is <literal>"(uid=%s)"</literal>. It also checks the certificate of the server by default. This changes the behavior: older versions of <literal>mavis_ldap_authonly.pl</literal> did not check the certificate and had no <literal>TLS_OPTIONS</literal>. A site with a server certificate that the back-end cannot check must name its CA, e.g. <literal>setenv TLS_OPTIONS = "cafile =&gt; '/path/to/ca.pem'"</literal>, or keep the old behavior with <literal>setenv TLS_OPTIONS = "verify =&gt; 'none'"</literal>.</para>
       <section>
         <title>Multi-threaded LDAP Backend</title>
@@ -5032,6 +5041,7 @@ int async 1
         <para>The build of <literal>ldapmavis-mt</literal> needs the libraries of OpenLDAP 2.5 or later.</para>
         <para><literal>ldapmavis-mt</literal> does not read <literal>TLS_OPTIONS</literal>. It sets the TLS options of libldap from environment variables of the same names, e.g. <literal>LDAP_OPT_X_TLS_CACERTFILE</literal> or <literal>LDAP_OPT_X_TLS_PROTOCOL_MIN</literal>; see the <literal>ldap_set_option</literal> manual page and <literal>ldapmavis-mt -h</literal> for the list. The back-end checks the certificate of the server: <literal>LDAP_OPT_X_TLS_REQUIRE_CERT</literal> defaults to <literal>LDAP_OPT_X_TLS_DEMAND</literal>. Set <literal>LDAP_OPT_X_TLS_CACERTFILE</literal> to the CA of the server, or set <literal>LDAP_OPT_X_TLS_REQUIRE_CERT</literal> to <literal>LDAP_OPT_X_TLS_NEVER</literal> to turn the check off.</para>
         <screen xml:space="preserve">setenv LDAP_OPT_X_TLS_CACERTFILE = "/path/to/ca.pem"</screen>
+        <para><literal>ldapmavis-mt</literal> stops each search at <literal>LDAP_SIZELIMIT</literal> entries (default: <literal>100</literal>). It waits up to <literal>LDAP_TIMEOUT</literal> seconds (default: <literal>30</literal>) for each result of a group search. Set <literal>LDAP_SIZELIMIT</literal> above the number of groups that one search can find.</para>
         <para>StartTLS: on an <literal>ldap://</literal> URL, <literal>ldapmavis-mt</literal> sends StartTLS as the first request on each connection, before the binds. If the server refuses StartTLS with an LDAP result code, the back-end reads the root DSE without a bind. If the root DSE offers StartTLS, the refusal is a backend error. If the root DSE does not offer StartTLS, the back-end continues without TLS. A failed TLS handshake is a backend error. Two variables change this:</para>
         <itemizedlist>
           <listitem>
