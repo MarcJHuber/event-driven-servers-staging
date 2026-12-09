@@ -52,9 +52,10 @@ import unittest
 from unittest import mock
 
 from tactest import (LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError, detect, needs_loopback_net,
-                     needs_udp_diag, sanitizers)
+                     needs_udp_diag, needs_unix_diag, sanitizers)
 from tactest import daemon
 from tactest.daemon import endpoint, fstat_bound, proc_stat, sockstat_listening
+import test_process
 
 POLICY = """
 	device single {
@@ -710,6 +711,46 @@ print(daemon.sock_diag_missing(socket.IPPROTO_UDP))
                            stderr=subprocess.PIPE, timeout=60, check=False)
         self.assertEqual(p.stdout.decode("utf-8", "replace"), "%s\n" % daemon.sock_diag_missing(socket.IPPROTO_UDP),
                          p.stderr.decode("utf-8", "replace"))
+
+
+@needs_unix_diag
+class UnixSockets(unittest.TestCase):
+    """daemon.unix_socket() gives the peer and the receive queue of a Unix socket, as spawnd_queue() reads them."""
+
+    def test_peer_and_receive_queue(self):
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        with a, b:
+            ia, ib = os.fstat(a.fileno()).st_ino, os.fstat(b.fileno()).st_ino
+            self.assertEqual(daemon.unix_socket(ib), (ia, 0))
+            a.send(b"12345")
+            self.assertEqual(daemon.unix_socket(ib), (ia, 5))
+            self.assertEqual(daemon.unix_socket(ia), (ib, 0))
+
+    def test_no_unix_socket(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            self.assertIsNone(daemon.unix_socket(os.fstat(s.fileno()).st_ino))
+
+
+@unittest.skipUnless(LINUX, "sock_diag")
+class UnixDiagProbe(unittest.TestCase):
+    """The tests that read Unix sockets through sock_diag skip where the kernel has no CONFIG_UNIX_DIAG."""
+
+    def test_probe(self):
+        """The probe gives a reason exactly where unix_socket() cannot find a live Unix socket."""
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        with a, b:
+            found = daemon.unix_socket(os.fstat(a.fileno()).st_ino) is not None
+        self.assertEqual(daemon.unix_diag_missing() is None, found)
+
+    def test_skip_without_unix_diag(self):
+        result = unittest.TestResult()
+        # without a unix_diag handler the kernel answers ENOENT for each inode: unix_socket() gives None
+        with mock.patch.object(daemon, "unix_socket", lambda inode: None):
+            unittest.TestSuite([UnixDiagProbe("test_probe"), UnixSockets("test_peer_and_receive_queue"),
+                                test_process.DyingWorker("test_connection_while_the_free_worker_may_die")]).run(result)
+        self.assertEqual(result.failures + result.errors, [])
+        self.assertEqual([reason for _, reason in result.skipped],
+                         ["the kernel has no sock_diag for Unix sockets: it needs CONFIG_UNIX_DIAG"] * 2)
 
 
 class Sanitizers(unittest.TestCase):
