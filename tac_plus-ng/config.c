@@ -639,7 +639,7 @@ void init_host(tac_host *host, tac_host *parent, tac_realm *r, int top)
 	host->user_messages[UM_USERNAME] = "Username: ";
 	host->user_messages[UM_USER_ACCESS_VERIFICATION] = "User Access Verification";
 	host->user_messages[UM_DENIED_BY_ACL] = "Denied by ACL";
-	host->user_messages[UM_MAVIS_PARSE_ERROR] = "\n\
+	host->user_messages[UM_MAVIS_PARSE_ERROR] = "\"\n\
 \n\
 An error occurred while parsing your user profile. Please ask your TACACS+\n\
 administrator to have a look at the TACACS+ logs, providing the following\n\
@@ -5710,10 +5710,10 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 static struct mavis_cond *tac_script_cond_parse(struct sym *sym, mem_t *mem, tac_realm *realm, tac_user *user)
 {
     struct sym *cond_sym = NULL;
-    if (sym_normalize_cond_start(sym, mem, &cond_sym)) {
+    if (sym_normalize_cond_start(sym, &cond_sym)) {
 	struct mavis_cond *m = tac_script_cond_parse_r(cond_sym, mem, realm, user);
 	report(NULL, LOG_DEBUG, DEBUG_PARSE_FLAG, "normalized condition: %s", cond_sym->in);
-	sym_normalize_cond_end(&cond_sym, mem);
+	sym_child_free(cond_sym);
 	mavis_cond_optimize(&m, mem);	//FIXME
 	return m;
     }
@@ -6553,13 +6553,16 @@ static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int 
 	    if (!m->b.v)
 		m->b.v = (void *) new_rad_action(mem, attr, &u, parse_log_format(sym, mem));
 	} else {
-	    size_t buf_len = 3 + strlen(sym->buf) + strlen(sep);
-	    char buf[buf_len];
-	    snprintf(buf, buf_len, "\"%s%s\"", sym->buf, sep);
-	    m->b.v = (char *) parse_log_format_inline(buf, sym->filename, sym->line);
-	    sym_get(sym);
+	    // no new parser for the name: it would replace ${VAR} in text from a backend
+	    if (strlen(sym->buf) + strlen(sep) >= sizeof(sym->buf))
+		parse_error(sym, "attribute name too long");
+	    strcat(sym->buf, sep);
+	    struct log_item *li = parse_log_format(sym, mem);
+	    m->b.v = (char *) li;
 	    parse(sym, S_equal);
-	    ((struct log_item *) m->b.v)->next = parse_log_format(sym, mem);
+	    while (li->next)
+		li = li->next;
+	    li->next = parse_log_format(sym, mem);
 	}
 	break;
     default:

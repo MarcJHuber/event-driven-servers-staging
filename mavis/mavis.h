@@ -327,6 +327,7 @@ struct sym {
     u_int line:29;		/* current line number for parsing */
     u_int flag_parse_pcre:1;
     u_int flag_prohibit_include:1;
+    u_int flag_prohibit_envvar:1;	/* no ${VAR} in a string, for text from a backend */
     u_int quoted:1;
     u_int noescape:1;
     u_int nowarn:1;
@@ -341,6 +342,7 @@ struct sym {
     int env_valid;
     struct token_chain *token_chain;
     struct sym *next;
+    struct sym *parent;		/* a parser for text that parent read: parse errors go to parent */
 };
 
 void parse_error(struct sym *, char *, ...)
@@ -473,8 +475,8 @@ rb_tree_t *init_timespec(void);
 char *escape_string(char *, size_t, char *, size_t *);
 size_t ememcpy(char *, char *, size_t, size_t);
 
-int sym_normalize_cond_start(struct sym *, mem_t *, struct sym **);
-void sym_normalize_cond_end(struct sym **, mem_t *);
+int sym_normalize_cond_start(struct sym *, struct sym **);
+void sym_child_free(struct sym *);
 
 struct mavis_cond_multi {
     int n;

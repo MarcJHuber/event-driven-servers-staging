@@ -1195,6 +1195,104 @@ while True:
 """
 
 
+class MavisTextLiteral(DaemonTestCase):
+    """Text from a backend (TACMEMBER, TACPROFILE) keeps a ${VAR}: the daemon does not put its environment there.
+
+    The configuration file replaces ${VAR}: "${TACTEST_ENV_LITERAL}" there is
+    the group named with the literal text ${TACTEST_ENV_GROUP} ($$ is the $ of
+    the test configuration template).
+    """
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + r"""
+	group admins { }
+	group "$${TACTEST_ENV_LITERAL}" { }
+	profile configuration { script { set "y$${TACTEST_ENV_GROUP}" = "v" permit } }
+	profile logvariable { script { set "z$${user}" = "w" permit } }
+	ruleset {
+		rule admins { script { if (member == admins) { motd banner = "admins\n" permit } } }
+		rule literal { script { if (member == "$${TACTEST_ENV_LITERAL}") { motd banner = "literal\n" permit } } }
+		rule configuration { script { if (user == carol) { profile = configuration permit } } }
+		rule logvariable { script { if (user == dave) { profile = logvariable permit } } }
+		rule everyone { script { permit } }
+	}
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        # the daemon gets the environment of the tests
+        for name, value in (("TACTEST_ENV_GROUP", "admins"), ("TACTEST_ENV_LITERAL", "${TACTEST_ENV_GROUP}"),
+                            ("TACTEST_ENV_ADMINS", "admins")):
+            os.environ[name] = value
+            cls.addClassCleanup(os.environ.pop, name)
+        super().setUpClass()
+
+    def test_no_environment_variables(self):
+        stub = Stub(self.daemon)
+        for attributes in ({"member": '"${TACTEST_ENV_GROUP}"'}, {"profile": '{ member = "${TACTEST_ENV_GROUP}" }'}):
+            with self.subTest(attributes=attributes):
+                stub.set(users={"bob": dict(password="pw", **attributes)})
+                r = self.connect().ascii_login("bob", "pw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", "literal\n"), r)
+
+    def test_profile_script_condition(self):
+        """The parser reads a condition again from its text: ${VAR} stays literal there too."""
+        script = 'if (member == "${TACTEST_ENV_GROUP}") { set priv-lvl = 15 permit } set priv-lvl = 1 permit'
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ member = admins profile { script { %s } } }" % script}})
+        r = self.connect().author("bob", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=1"]), r)
+
+    def test_profile_script_condition_unknown_group(self):
+        """No group has the literal name: the profile is invalid, and the worker keeps its connections."""
+        workers = self.daemon.workers()
+        script = 'if (member == "${TACTEST_ENV_ADMINS}") { set priv-lvl = 15 permit } set priv-lvl = 1 permit'
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ member = admins profile { script { %s } } }" % script},
+                                     "alice": {"password": "pw"}})
+        with self.connect() as other:
+            r = self.connect().author("bob", ["service=shell", "cmd="])
+            self.assertEqual((r.status_name, r.args), ("FAIL", []), r)
+            self.assertEqual(other.pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(self.daemon.workers(), workers)
+
+    def test_profile_script_attribute_name(self):
+        """In the name of a "set" attribute, ${VAR} is a log variable: an unknown one makes the profile invalid."""
+        script = 'set "x${TACTEST_ENV_GROUP}" = "v" permit'
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ profile { script { %s } } }" % script}})
+        r = self.connect().author("bob", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, r.args), ("FAIL", []), r)
+
+    def test_configuration_attribute_name(self):
+        """The configuration file replaces ${VAR} in the name of a "set" attribute."""
+        Stub(self.daemon).set(users={"carol": {"password": "pw"}})
+        r = self.connect().author("carol", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["yadmins=v"]), r)
+
+    def test_profile_attribute_name_with_a_log_variable(self):
+        """All parts of an attribute name stay before the value: "x${user}" is "x" and the user name."""
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": '{ profile { script { set "x${user}" = "v" permit } } }'}})
+        r = self.connect().author("bob", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["xbob=v"]), r)
+
+    def test_configuration_attribute_name_with_a_log_variable(self):
+        Stub(self.daemon).set(users={"dave": {"password": "pw"}})
+        r = self.connect().author("dave", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["zdave=w"]), r)
+
+
+class ProfileParseError(DaemonTestCase):
+    """A backend profile that does not parse: a PAP client gets the default MAVIS_PARSE_ERROR message."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT
+
+    def test_whole_message(self):
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ nonsense }"}})
+        r = self.connect().pap("bob", "pw")
+        self.assertEqual(r.status_name, "FAIL", r)
+        self.assertRegex(r.server_msg, r"\A\n\nAn error occurred while parsing your user profile\. Please ask your TACACS\+\n"
+                         r"administrator to have a look at the TACACS\+ logs, providing the following\ninformation:\n\n"
+                         r"        Device: 127\.0\.0\.1\n        User:   bob\n"
+                         r"        Date:   \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\n\Z")
+
+
 class ChallengeResponse(DaemonTestCase):
     """"login backend = mavis chalresp": the backend sends a challenge, the user answers it."""
 

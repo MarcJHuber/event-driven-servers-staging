@@ -5221,9 +5221,9 @@ static void tac_script_cond_optimize(tac_user * u, struct mavis_cond **m)
 static struct mavis_cond *tac_script_cond_parse(tac_user * u, struct sym *sym)
 {
     struct sym *cond_sym = NULL;
-    if (sym_normalize_cond_start(sym, NULL, &cond_sym)) {
+    if (sym_normalize_cond_start(sym, &cond_sym)) {
 	struct mavis_cond *m = tac_script_cond_parse_r(u, cond_sym);
-	sym_normalize_cond_end(&cond_sym, NULL);
+	sym_child_free(cond_sym);
 	tac_script_cond_optimize(u, &m);
 	return m;
     }
