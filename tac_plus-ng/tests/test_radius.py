@@ -33,14 +33,13 @@ import select
 import socket
 import struct
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
 
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, config, features, ipv6_available, local_address,
-                     needs_loopback_net, radius, tacacs)
-from tactest.daemon import binary, parse_only, sanitizer_env
+                     needs_loopback_net, needs_udp_diag, radius, tacacs, udp_diag_missing)
+from tactest.daemon import binary, parse_only, sanitizer_env, udp_sockets
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 SECRET = "radsecret"
@@ -71,21 +70,6 @@ POLICY = """
 		rule { script { profile = admin permit } }
 	}
 """ % (DICTIONARY, SECRET)
-
-
-def udp_sockets(address, port):
-    """The UDP sockets of this host bound to address and port, from /proc/net/udp or udp6 (Linux)."""
-    family = socket.AF_INET6 if ":" in address else socket.AF_INET
-    n = 0
-    with open("/proc/net/udp" + ("6" if family == socket.AF_INET6 else "")) as f:
-        for line in f.readlines()[1:]:
-            local, local_port = line.split()[1].rsplit(":", 1)
-            words = bytes.fromhex(local)     # 32-bit words in host byte order
-            raw = b"".join(words[i:i + 4][::-1] if sys.byteorder == "little" else words[i:i + 4]
-                           for i in range(0, len(words), 4))
-            if int(local_port, 16) == port and socket.inet_ntop(family, raw) == address:
-                n += 1
-    return n
 
 
 # a second local IPv6 address: tests/loopback-aliases adds it
@@ -125,8 +109,8 @@ class AdoptedUdpListener(DaemonTestCase):
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("::1", 0))
         d = self.start_daemon(PapOverIpv6.CONFIG, address="::1", udp=True, inherit=listener)
-        if LINUX:   # spawnd took the socket over and made none of its own (it could, with SO_REUSEADDR)
-            self.assertEqual(udp_sockets("::1", d.udp_port), 1)
+        if not udp_diag_missing():  # spawnd took the socket over and made none of its own (it could, with SO_REUSEADDR)
+            self.assertEqual(len(udp_sockets("::1", d.udp_port)), 1)
         r = self.radius(SECRET, daemon=d, source=NAS6, timeout=2.0).access_request("alice", "alicepw",
                                                                                    message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Accept", r)
@@ -490,15 +474,8 @@ class DroppedDatagram(DaemonTestCase):
         self.assertGreater(self.fds(daemon), before, "the worker did not get the TACACS+ connection")
 
     def udp_sockets(self, daemon):
-        """(remote address, receive queue) of each socket on the UDP port; the remote address of the listener is None."""
-        port = ":%04X" % daemon.udp_port
-        found = []
-        for name in ("/proc/net/udp", "/proc/net/udp6"):
-            if os.path.exists(name):
-                with open(name) as f:
-                    rows = [line.split() for line in f.readlines()[1:]]
-                # a reply socket of spawnd is connected to its client, the listener is not (remote port 0)
-                found += [(None if r[2].endswith(":0000") else r[2], int(r[4].split(":")[1], 16)) for r in rows if r[1].endswith(port)]
+        """(remote, receive queue) of each socket on the UDP port; the remote of the listener is None."""
+        found = udp_sockets(daemon.address, daemon.udp_port)
         self.assertIn(None, [remote for remote, _ in found], "no UDP listener on port %d" % daemon.udp_port)
         return found
 
@@ -541,7 +518,7 @@ class DroppedDatagram(DaemonTestCase):
         r = c.access_request("alice", "alicepw", message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Accept", r)
 
-    @unittest.skipUnless(LINUX, "sockets through /proc")
+    @needs_udp_diag
     @needs_loopback_net
     def test_bad_datagrams_leave_no_socket_open(self):
         before = self.reply_sockets(self.daemon)
@@ -550,6 +527,7 @@ class DroppedDatagram(DaemonTestCase):
         self.assertReplySocketsClosed(before, self.daemon)
 
     @unittest.skipUnless(LINUX, "file descriptors through /proc")
+    @needs_udp_diag
     @needs_loopback_net
     def test_datagrams_without_a_dictionary_leave_no_socket_open(self):
         d = self.start_daemon("", udp=True)
@@ -577,7 +555,7 @@ class DroppedDatagram(DaemonTestCase):
     def test_datagram_without_a_dictionary_keeps_the_least_recently_used_connection(self):
         self.assertLruConnectionKept("", radius.Packet(radius.ACCESS_REQUEST).encode())
 
-    @unittest.skipUnless(LINUX, "sockets through /proc")
+    @needs_udp_diag
     @needs_loopback_net
     def test_bad_datagrams_do_not_use_up_the_user_limit(self):
         """spawnd counts each passed datagram as a user until the worker reports it done."""

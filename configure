@@ -715,7 +715,17 @@ unless (exists $DEFS{"WITH_PTHREAD"}) {
 		check_for("PTHREAD", "pthread", "pthread.h", "pthread", undef);
 	}
 }
+my $ldap_requested = exists $DEFS{"WITH_LDAP"} && $DEFS{"WITH_LDAP"};
 check_for("LDAP", "ldap", "ldap.h", "ldap", undef);
+# ldapmavis-mt calls ldap_connect(), new in OpenLDAP 2.5
+if (exists $FOUND{"LIB-LDAP"} && !links("#include <ldap.h>\nint main(void) { int (*f)(LDAP *) = ldap_connect; return f(0); }\n",
+		join(" ", grep { defined } $DEFS{"INC_LDAP"}, $DEFS{"LIB_LDAP"}))) {
+	die "ldapmavis-mt needs OpenLDAP 2.5 or later (ldap_connect)\n" if $ldap_requested;
+	delete $FOUND{"LIB-LDAP"};
+	$DEFS{"WITH_LDAP"} = 0;
+	$DEFS{'DEF'} =~ s/ -DWITH_LDAP\b//;
+	$NOT_FOUND{"LIB-LDAP (OpenLDAP 2.5 or later)"} = 1;
+}
 check_for("LBER", "lber", "lber.h", "lber", undef);
 
 $DEFS{"LIB_DL"} = "-ldl" if $sysname eq "linux";

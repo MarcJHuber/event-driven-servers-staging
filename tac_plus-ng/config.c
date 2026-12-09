@@ -848,6 +848,9 @@ tac_user *lookup_user(tac_session *session)
 	    RB_search_and_delete(r->usertable, res);
 	    res = NULL;
 	}
+	// MAVIS answers are cached in the session realm
+	if (res && res->dynamic && r != session->ctx->realm)
+	    res = NULL;
     }
     return res;
 }
@@ -905,18 +908,20 @@ static tac_net *lookup_net(char *name, tac_realm *r, tac_user *user)
     return NULL;
 }
 
-struct rad_dacl *lookup_dacl(char *name, tac_realm *r)
+struct rad_dacl *lookup_dacl(char *name, tac_session *session)
 {
+    struct rad_dacl *res = NULL;
     struct rad_dacl dacl = {.name.txt = name,.name.len = strlen(name) };
-    for (; r; r = r->parent)
-	if (r->dacls) {
-	    struct rad_dacl *res = RB_lookup(r->dacls, &dacl);
-	    if (res && res->dynamic && res->dynamic < io_now.tv_sec) {
-		RB_search_and_delete(r->dacls, res);
-		res = 0;
-	    }
-	    return res;
+    for (tac_realm *r = session->ctx->realm; r; r = r->parent) {
+	if (!r->dacls || !(res = RB_lookup(r->dacls, &dacl)))
+	    continue;
+	if (res->dynamic && res->dynamic < io_now.tv_sec) {
+	    RB_search_and_delete(r->dacls, res);
+	    res = NULL;
+	    continue;
 	}
+	return res;
+    }
     return NULL;
 }
 
@@ -2192,8 +2197,17 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		parse(sym, S_equal);
 		r->mavis_custom_attr[i] = parse_log_format(sym, NULL);
 		continue;
+	    case S_backend:
+		sym_get(sym);
+		parse(sym, S_acl);
+		parse(sym, S_equal);
+		r->mavis_backend_acl = tac_acl_lookup(sym->buf, r);
+		if (!r->mavis_backend_acl)
+		    parse_error(sym, "ACL '%s' not found", sym->buf);
+		sym_get(sym);
+		continue;
 	    default:
-		parse_error_expect(sym, S_module, S_path, S_cache, S_noauthcache, S_user, S_mfa, S_format, S_unknown);
+		parse_error_expect(sym, S_module, S_path, S_cache, S_noauthcache, S_user, S_mfa, S_backend, S_format, S_unknown);
 	    }
 	case S_enable:
 	    sym_get(sym);
@@ -7061,11 +7075,18 @@ static tac_group *lookup_group(char *name, tac_realm *r)
     return res;
 }
 
-mavis_ctx *lookup_mcx(tac_realm *r)
+mavis_ctx *lookup_mcx(tac_session *session)
 {
-    for (; r; r = r->parent)
-	if (r->mcx)
+    enum token verdict = S_unknown;
+    tac_realm *r = session->ctx->realm;
+    for (; r; r = r->parent) {
+	if (verdict != S_permit && r->mavis_backend_acl)
+	    verdict = eval_tac_acl(session, r->mavis_backend_acl, S_realm);
+	if (verdict == S_deny)
+	    return NULL;
+	if (r->mcx && (verdict == S_permit || !r->mavis_backend_acl))
 	    return r->mcx;
+    }
     return NULL;
 }
 

@@ -90,7 +90,7 @@ Leaving the ones below as-is is likely safe:\n\
  LDAP_SKIP_MEMBEROF            unset (0: don't skip memberOf lookups, 1: skip)\n\
  LDAP_SKIP_POSIXGROUP          unset (0: don't skip posixGroup lookups, 1: skip)\n\
  LDAP_SKIP_GROUPOFNAMES        unset (0: don't skip groupOfNames lookups, 1: skip)\n\
- LDAP_SKIP_STARTTLS            unset (0: StartTLS if the server offers it, 1: skip, clear text)\n"
+ LDAP_SKIP_STARTTLS            unset (0: StartTLS, clear text if refused and not offered, 1: skip, clear text)\n"
 #ifdef LDAP_OPT_X_TLS_PROTOCOL_TLS1_3
 	    " LDAP_TLS_PROTOCOL_MIN         TLS1_2 (TLS1_0, TLS1_1, TLS1_2, TLS1_3)\n"
 #else
@@ -191,7 +191,7 @@ static int LDAP_eval_rootdse(LDAP *ldap, LDAPMessage *res)
 
 static int LDAP_bind(LDAP *, const char *, const char *);
 
-// Reads the root DSE without a bind; this also opens the connection.
+// Reads the root DSE without a bind.
 static int LDAP_offers_starttls(LDAP *ldap, int *offers)
 {
     char *attrs[] = { "supportedExtension", NULL };
@@ -209,30 +209,40 @@ static int LDAP_offers_starttls(LDAP *ldap, int *offers)
     return rc;
 }
 
+// StartTLS is the first request: slapd refuses it while an earlier request is outstanding.
 static int LDAP_starttls(LDAP *ldap)
 {
-    int offers = 0;
-    int rc = LDAP_offers_starttls(ldap, &offers);
-    // ldaps://: a server can refuse the root DSE before a bind
-    if (ldap_tls_inplace(ldap))
-	return LDAP_SUCCESS;
-    if (rc != LDAP_SUCCESS && !use_starttls && !ldap_skip_starttls) {
-	fprintf(stderr, "%d: root DSE: %s (set USE_STARTTLS=1 or LDAP_SKIP_STARTTLS=1)\n", __LINE__, ldap_err2string(rc));
+    // opens the connection without a request; on ldaps:// this includes the TLS handshake
+    int rc = ldap_connect(ldap);
+    if (rc != LDAP_SUCCESS) {
+	fprintf(stderr, "%d: %s\n", __LINE__, ldap_err2string(rc));
 	return rc;
     }
-    if (ldap_skip_starttls || !(offers || use_starttls)) {
-	fprintf(stderr, "%d: the connection to the LDAP server has no TLS: the binds send the passwords in clear text\n", __LINE__);
+    if (ldap_tls_inplace(ldap))
 	return LDAP_SUCCESS;
-    }
-    rc = ldap_start_tls_s(ldap, NULL, NULL);
-    if (rc != LDAP_SUCCESS) {
+    if (!ldap_skip_starttls) {
+	rc = ldap_start_tls_s(ldap, NULL, NULL);
+	if (rc == LDAP_SUCCESS)
+	    return rc;
 	char *diag = NULL;
 	ldap_get_option(ldap, LDAP_OPT_DIAGNOSTIC_MESSAGE, (void *) &diag);
 	fprintf(stderr, "%d: StartTLS: %s%s%s\n", __LINE__, ldap_err2string(rc), diag ? ": " : "", diag ? diag : "");
 	if (diag)
 	    ldap_memfree(diag);
+	if (use_starttls || LDAP_API_ERROR(rc))
+	    return rc;
+	// the server refused without a TLS handshake, so the connection stays usable; an offered StartTLS must work
+	int offers = 0;
+	int rc_dse = LDAP_offers_starttls(ldap, &offers);
+	if (rc_dse != LDAP_SUCCESS) {
+	    fprintf(stderr, "%d: root DSE: %s (set USE_STARTTLS=1 or LDAP_SKIP_STARTTLS=1)\n", __LINE__, ldap_err2string(rc_dse));
+	    return rc_dse;
+	}
+	if (offers)
+	    return rc;
     }
-    return rc;
+    fprintf(stderr, "%d: the connection to the LDAP server has no TLS: the binds send the passwords in clear text\n", __LINE__);
+    return LDAP_SUCCESS;
 }
 
 static int LDAP_init(LDAP **ldap, int *capabilities)
@@ -841,6 +851,60 @@ static void av_write(av_ctx *ac, uint32_t result)
     av_free(ac);
 }
 
+// as mavis_tacplus-ng_ldap.pl: GIDS is the primary gid, then the gidNumber of each memberUid group
+static void add_posixgroups(LDAP *ldap, av_ctx *ac, char *gid, char *username_escaped)
+{
+    char gid_escaped[FILTER_ESCAPED_LEN(gid)];
+    filter_escape(gid, gid_escaped);
+#define FILTER_GID "(&(objectclass=posixGroup)(gidNumber=%s))"
+#define FILTER_UID "(&(objectclass=posixGroup)(memberUid=%s))"
+    size_t len = sizeof(FILTER_GID) + strlen(gid_escaped);
+    char filter_gid[len];
+    snprintf(filter_gid, len, FILTER_GID, gid_escaped);
+    len = sizeof(FILTER_UID) + strlen(username_escaped);
+    char filter_uid[len];
+    snprintf(filter_uid, len, FILTER_UID, username_escaped);
+#undef FILTER_GID
+#undef FILTER_UID
+    char *filter[2] = { filter_gid, filter_uid };
+    char *attrs[] = { "cn", "gidNumber", NULL };
+    int msgid[2];
+
+    // both searches in flight, the results read in this order
+    for (int i = 0; i < 2; i++)
+	if (ldap_search_ext(ldap, base_dn_posixgroup, scope_posixgroup, filter[i], attrs, 0, NULL, NULL, NULL, ldap_sizelimit, &msgid[i]) != LDAP_SUCCESS)
+	    msgid[i] = -1;
+
+    av_set(ac, AV_A_GIDS, gid);
+    for (int i = 0; i < 2; i++) {
+	if (msgid[i] < 0)
+	    continue;
+	struct timeval tv = {.tv_sec = ldap_timeout };
+	LDAPMessage *res = NULL;
+	int rc = ldap_result(ldap, msgid[i], LDAP_MSG_ALL, &tv, &res);
+	if (rc == 0)
+	    ldap_abandon_ext(ldap, msgid[i], NULL, NULL);
+	int err = LDAP_OTHER;
+	// a chain read before has the type of its first message; the group of the primary gid counts only if a complete search finds it alone
+	if (rc > 0 && (i == 1 || (ldap_parse_result(ldap, res, &err, NULL, NULL, NULL, NULL, 0) == LDAP_SUCCESS && err == LDAP_SUCCESS
+				  && ldap_count_entries(ldap, res) == 1)))
+	    for (LDAPMessage * entry = ldap_first_entry(ldap, res); entry; entry = ldap_next_entry(ldap, entry)) {
+		struct berval **cn = ldap_get_values_len(ldap, entry, "cn");
+		if (cn && *cn)
+		    av_add(ac, AV_A_TACMEMBER, ",", "\"%s\"", cn[0]->bv_val);
+		ldap_value_free_len(cn);
+		if (i == 1) {
+		    struct berval **g = ldap_get_values_len(ldap, entry, "gidNumber");
+		    if (g && *g)
+			av_add(ac, AV_A_GIDS, ",", "%s", g[0]->bv_val);
+		    ldap_value_free_len(g);
+		}
+	    }
+	if (res)
+	    ldap_msgfree(res);
+    }
+}
+
 static void *run_thread(void *arg)
 {
     av_ctx *ac = (av_ctx *) arg;
@@ -912,61 +976,8 @@ static void *run_thread(void *arg)
 			av_set(ac, AV_A_UID, v[0]->bv_val);
 		    } else if (!strcasecmp(attribute, "gidNumber")) {
 			av_set(ac, AV_A_GID, v[0]->bv_val);
-			if (ldap_skip_posixgroup != 1) {
-			    int msgid_dummy;
-#define FILTER "(&(objectclass=posixGroup)(gidNumber=%s))"
-			    size_t len = sizeof(FILTER) + strlen(v[0]->bv_val);
-			    char filter1[len];
-			    snprintf(filter1, len, FILTER, v[0]->bv_val);
-#undef FILTER
-#define FILTER "(&(objectclass=posixGroup)(memberUid=%s))"
-			    len = sizeof(FILTER) + strlen(username_escaped);
-			    char filter2[len];
-			    snprintf(filter2, len, FILTER, username_escaped);
-#undef FILTER
-			    int success = 0;
-
-			    char *attrs[] = { "cn", "gidNumber", NULL };
-
-			    int rc = ldap_search_ext(ldap, base_dn_posixgroup, scope_posixgroup, filter1, attrs, 0, NULL, NULL, NULL, ldap_sizelimit,
-						     &msgid_dummy);
-			    if (rc == LDAP_SUCCESS)
-				success++;
-			    rc = ldap_search_ext(ldap, base_dn_posixgroup, scope_posixgroup, filter2, attrs, 0, NULL, NULL, NULL, ldap_sizelimit,
-						 &msgid_dummy);
-			    if (rc == LDAP_SUCCESS)
-				success++;
-
-			    for (int i = 0; i < success; i++) {
-				struct timeval tv = {.tv_sec = ldap_timeout };
-				LDAPMessage *res = NULL;
-
-				int rc = ldap_result(ldap, LDAP_RES_ANY, 1, &tv, &res);
-
-				if (rc == LDAP_RES_SEARCH_RESULT && ldap_count_entries(ldap, res) > 0) {
-				    LDAPMessage *entry = ldap_first_entry(ldap, res);
-				    BerElement *ber = NULL;
-				    for (char *attribute = ldap_first_attribute(ldap, entry, &ber); attribute;
-					 attribute = ldap_next_attribute(ldap, entry, ber)) {
-					struct berval **v = ldap_get_values_len(ldap, entry, attribute);
-					if (v && *v) {
-					    if (!strcasecmp(attribute, "cn")) {
-						av_add(ac, AV_A_TACMEMBER, ",", "\"%s\"", v[0]->bv_val);
-					    } else if (!strcasecmp(attribute, "gidNumber")) {
-						av_add(ac, AV_A_GIDS, ",", "%s", v[0]->bv_val);
-					    }
-					}
-					if (v)
-					    ldap_value_free_len(v);
-					ldap_memfree(attribute);
-				    }
-				    if (ber)
-					ber_free(ber, 0);
-				}
-				if (res)
-				    ldap_msgfree(res);
-			    }
-			}
+			if (ldap_skip_posixgroup != 1)
+			    add_posixgroups(ldap, ac, v[0]->bv_val, username_escaped);
 		    } else if (!strcasecmp(attribute, "loginShell")) {
 			av_set(ac, AV_A_SHELL, v[0]->bv_val);
 		    } else if (!strcasecmp(attribute, "homeDirectory")) {

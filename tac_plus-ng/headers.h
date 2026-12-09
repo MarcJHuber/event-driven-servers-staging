@@ -488,6 +488,7 @@ struct realm {
     char *backend_failure_file;
     struct tac_acl *mavis_user_acl;
     struct tac_acl *mavis_mfa_acl;
+    struct tac_acl *mavis_backend_acl;
     struct tac_acl *enable_user_acl;
     struct tac_acl *password_acl;
     time_t last_backend_failure;
@@ -593,8 +594,21 @@ struct authen_data {
     int iterations;
 };
 
-struct mavis_data;
-struct mavis_ctx_data;
+struct mavis_data {
+    const char *mavistype;
+    enum pw_ix pw_ix;
+    void (*mavisfn)(tac_session *);
+    struct timeval start;
+    mavis_ctx *mcx;
+};
+
+struct mavis_ctx_data {
+    const char *mavistype;
+    void (*mavisfn)(struct context *);
+    struct timeval start;
+    mavis_ctx *mcx;
+};
+
 struct autonumber;
 
 typedef struct tac_profile tac_profile;
@@ -960,7 +974,7 @@ void mavis_dacl_lookup(tac_session *, void (*)(tac_session *), const char *const
 void mavis_ctx_lookup(struct context *, void (*)(struct context *), const char *const);
 tac_user *lookup_user(tac_session *);
 tac_user *lookup_endpoint(tac_session *);
-mavis_ctx *lookup_mcx(tac_realm *);
+mavis_ctx *lookup_mcx(tac_session *);
 tac_realm *lookup_realm(char *, tac_realm *);
 radixtree_t *lookup_hosttree(tac_realm *);
 tac_rewrite *lookup_rewrite(char *name, tac_realm *r);
@@ -986,7 +1000,7 @@ enum token eval_tac_acl(tac_session *, struct tac_acl *, enum token level);
 tac_host *lookup_host(char *, tac_realm *);
 
 #define ACSACL "#ACSACL#"
-struct rad_dacl *lookup_dacl(char *, tac_realm *);
+struct rad_dacl *lookup_dacl(char *, tac_session *);
 int rad_check_dacl(tac_session *);
 int rad_attr_add_dacl(tac_session * session, struct rad_dacl *dacl, uint32_t * i);
 

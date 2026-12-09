@@ -34,9 +34,11 @@ show that a crash had been looked for.
 
 import ast
 import contextlib
+import errno
 import glob
 import io
 import os
+import resource
 import select
 import shlex
 import shutil
@@ -49,7 +51,8 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError, detect, needs_loopback_net, sanitizers
+from tactest import (LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError, detect, needs_loopback_net,
+                     needs_udp_diag, sanitizers)
 from tactest import daemon
 from tactest.daemon import endpoint, fstat_bound, proc_stat, sockstat_listening
 
@@ -324,33 +327,373 @@ def quoted_source_values(source, name="TLS_OPTIONS"):
     return sorted(found)
 
 
-def repeating(probe):
-    """A port probe that gives each port twice, as the kernel can for two probes in a row."""
-    first = []
-
-    def again(address):
-        if len(first) == 1:
-            return first.pop()
-        port = probe(address)
-        first.append(port)
-        return port
-    return again
-
-
 class ListenerPorts(DaemonTestCase):
-    """Each listener of a daemon start gets its own port, also when the kernel gives a port twice."""
+    """Each listener of a daemon start gets its own port."""
 
     CONFIG = None
     LISTEN = {"a": "", "b": "", "c": "", "u1": "protocol = UDP", "u2": "protocol = UDP"}
 
     def test_distinct_ports(self):
-        with mock.patch.object(daemon, "free_port", repeating(daemon.free_port)), \
-                mock.patch.object(daemon, "free_udp_port", repeating(daemon.free_udp_port)):
-            d = self.start_daemon(POLICY, udp=True, listen=self.LISTEN)
+        d = self.start_daemon(POLICY, udp=True, listen=self.LISTEN)
         tcp = [d.port] + [d.ports[n] for n in ("a", "b", "c")]
         udp = [d.udp_port] + [d.ports[n] for n in ("u1", "u2")]
         self.assertEqual(len(set(tcp)), len(tcp), tcp)
         self.assertEqual(len(set(udp)), len(udp), udp)
+
+    def test_distinct_ports_when_the_block_wraps(self):
+        """UDP is held on the first 4 ports of the block and TCP on the last 3, so the allocator comes back to the first port."""
+        both = set()
+        for _ in range(20):     # the test holds UDP on some of these ports, so they must be free for UDP too
+            port = daemon.free_port("127.0.0.1")
+            with contextlib.suppress(daemon.DaemonError):
+                both.add(daemon.PortAllocator([port]).take("127.0.0.1", socket.SOCK_DGRAM))
+        block = sorted(both)[:7]
+        self.assertEqual(len(block), 7, block)
+        allocator = daemon.PortAllocator(block)
+        allocator.next = 0
+        with contextlib.ExitStack() as held:
+            for kind, ports in ((socket.SOCK_DGRAM, block[:4]), (socket.SOCK_STREAM, block[4:])):
+                for port in ports:
+                    s = held.enter_context(socket.socket(socket.AF_INET, kind))
+                    s.bind(("127.0.0.1", port))
+            with mock.patch.object(daemon, "_allocator", lambda: allocator):
+                d = self.start_daemon(POLICY, udp=True, listen={"a": ""})
+        self.assertEqual((d.port, d.udp_port, d.ports["a"], d.exit_codes), (block[0], block[4], block[1], []))
+
+
+class TestPorts(unittest.TestCase):
+    """free_port() and free_udp_port() give ports that the kernel does not give to bind(0) or connect().
+
+    Each pytest-xdist worker has a block of its own, so the workers cannot take each other's ports either.
+    """
+
+    WORKERS = 4
+    COUNT = 50
+
+    def ports_of(self, worker, ephemeral=None, unprivileged=None):
+        """COUNT TCP and COUNT UDP ports, in the order that the xdist worker with port block <worker> gets them.
+
+        worker None is a run without xdist.
+
+        A small block gives fewer ports, at least 1: they fill at most half of it, so held ports do not make them repeat.
+        ephemeral replaces the ephemeral range of the kernel, for example "1024 60999", and unprivileged
+        the first port that a process without privileges can bind.
+        """
+        env = dict(os.environ, TACTEST_PORT_BLOCK=str(worker), PYTEST_XDIST_WORKER_COUNT=str(self.WORKERS))
+        if worker is None:
+            for name in ("TACTEST_PORT_BLOCK", "PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT"):
+                env.pop(name, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            code = "from tactest import daemon\n"
+            for name, value in (("EPHEMERAL", ephemeral), ("UNPRIVILEGED", unprivileged)):
+                if value:
+                    with open(os.path.join(tmp, name), "w") as f:
+                        f.write(value + "\n")
+                    code += "daemon.%s = %r\n" % (name, f.name)
+            code += ("count = min(%d, max(1, len(daemon.port_block()) // 4))\n"
+                     "print(*[get('127.0.0.1') for get in (daemon.free_port, daemon.free_udp_port) for _ in range(count)])"
+                     % self.COUNT)
+            out = subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(os.path.abspath(__file__)), env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True,
+                                 timeout=60).stdout
+        ports = [int(port) for port in out.split()]
+        self.assertTrue(ports, "port block %s gave no ports" % worker)
+        return ports
+
+    def assert_outside(self, ephemeral):
+        first, last = sorted(map(int, ephemeral.split()))
+        for worker in (*range(self.WORKERS), None):     # None: a run without xdist
+            inside = [port for port in self.ports_of(worker, ephemeral) if first <= port <= last]
+            self.assertEqual(inside, [], "block %s: ports in the ephemeral range %d-%d" % (worker, first, last))
+
+    @unittest.skipUnless(daemon.ephemeral_range(), "the kernel does not tell its ephemeral range")
+    def test_outside_the_ephemeral_range(self):
+        self.assert_outside("%d %d" % daemon.ephemeral_range())
+
+    SYSCTL = """#!/bin/sh
+printf "%s " "$@" > "$0.args"
+[ "$2" = net.inet.ip.portrange.first ] || [ "$2" = net.inet.ip.portfirst ] || exit 1
+printf '%s\\n%s\\n' 10000 65535
+"""
+
+    def sysctl_range(self, platform, script=SYSCTL):
+        """ephemeral_range() and the arguments of sysctl, with no EPHEMERAL file and a fake sysctl."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sysctl = os.path.join(tmp, "sysctl")
+            with open(sysctl, "w") as f:
+                f.write(script)
+            os.chmod(sysctl, 0o755)
+            with mock.patch.object(daemon, "EPHEMERAL", os.path.join(tmp, "none")), \
+                    mock.patch.object(sys, "platform", platform), \
+                    mock.patch.dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]):
+                found = daemon.ephemeral_range()
+            with contextlib.suppress(FileNotFoundError), open(sysctl + ".args") as f:
+                return found, f.read().split()
+            return found, None
+
+    def test_ephemeral_range_from_sysctl(self):
+        """Off Linux, the range comes from sysctl: net.inet.ip.portrange on FreeBSD and macOS, portfirst on OpenBSD."""
+        for platform, names in (("freebsd14", ["net.inet.ip.portrange.first", "net.inet.ip.portrange.last"]),
+                                ("darwin", ["net.inet.ip.portrange.first", "net.inet.ip.portrange.last"]),
+                                ("openbsd7", ["net.inet.ip.portfirst", "net.inet.ip.portlast"])):
+            with self.subTest(platform=platform):
+                self.assertEqual(self.sysctl_range(platform), ((10000, 65535), ["-n"] + names))
+
+    def test_ephemeral_range_without_sysctl(self):
+        """When sysctl fails, or the system has no known sysctl names, port_block() uses FALLBACK_PORTS."""
+        self.assertEqual(self.sysctl_range("freebsd14", "#!/bin/sh\nexit 1\n")[0], None)
+        self.assertEqual(self.sysctl_range("sunos5"), (None, None))
+
+    def test_ephemeral_range_from_1024(self):
+        """With no ports below the ephemeral range, the tests take the ports above it."""
+        self.assert_outside("1024 60999")
+
+    def test_reversed_ephemeral_range(self):
+        """FreeBSD keeps a first port above the last port, and takes the ports between the two."""
+        self.assert_outside("60000 10000")
+
+    def test_no_privileged_ports(self):
+        """The tests run without privileges too, so they take no port that only a privileged process can bind."""
+        for worker in range(self.WORKERS):
+            low = [port for port in self.ports_of(worker, "32768 60999", "32768") if port < 32768]
+            self.assertEqual(low, [], "gw%d: privileged ports" % worker)
+
+    def test_no_ports_outside_the_ephemeral_range(self):
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            self.ports_of(None, "1024 65535")
+        self.assertIn("DaemonError", raised.exception.stderr)
+
+    def test_workers_get_disjoint_ports(self):
+        self.assert_disjoint()
+
+    def test_workers_get_disjoint_ports_of_a_small_range(self):
+        """176 ports above the ephemeral range give each of the 4 workers 44 ports."""
+        self.assert_disjoint("1024 65359")
+
+    def test_workers_get_disjoint_ports_of_a_tiny_range(self):
+        """8 ports above the ephemeral range give each of the 4 workers 2 ports, and each worker samples both."""
+        self.assert_disjoint("1024 65527")
+
+    def assert_disjoint(self, ephemeral=None):
+        seen = {}
+        for worker in range(self.WORKERS):
+            ports = self.ports_of(worker, ephemeral)
+            for sample in (ports[:len(ports) // 2], ports[len(ports) // 2:]):    # TCP, UDP
+                self.assertEqual(len(set(sample)), len(sample), "gw%d gave a port twice: %s" % (worker, sample))
+            for port in ports:
+                self.assertEqual(seen.setdefault(port, worker), worker, "gw%d and gw%d got port %d"
+                                 % (seen[port], worker, port))
+
+    CRASH = """import os
+import time
+
+from tactest.daemon import free_port
+
+open("collected-" + os.environ["PYTEST_XDIST_WORKER"], "w").close()
+
+
+def test_crash():
+    worker = os.environ["PYTEST_XDIST_WORKER"]
+    if worker == "gw1":
+        os._exit(1)
+    deadline = time.monotonic() + 60
+    while worker == "gw0" and not os.path.exists("collected-gw2") and time.monotonic() < deadline:
+        time.sleep(0.1)     # gw0 lives until the replacement of gw1 has its port block
+
+
+def test_port():
+    free_port("127.0.0.1")
+    with open(os.environ["PYTEST_XDIST_WORKER"], "w") as f:
+        f.write(os.environ["TACTEST_PORT_BLOCK"])
+"""
+
+    def test_replacement_worker_gets_ports(self):
+        """xdist replaces crashed gw1 with gw2: gw2 gets the port block of gw1, not the block of gw0, which still runs."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "test_crash.py"), "w") as f:
+                f.write(self.CRASH)
+            env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, (here, os.environ.get("PYTHONPATH")))))
+            for name in ("PYTEST_ADDOPTS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD"):    # -k deselects, no autoload drops xdist
+                env.pop(name, None)
+            subprocess.run([sys.executable, "-m", "pytest", "-n", "2", "--dist", "each", "-p", "conftest",
+                            "-p", "no:cacheprovider", "test_crash.py"], cwd=tmp, env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+            blocks = {}
+            for worker in ("gw0", "gw1", "gw2"):
+                with contextlib.suppress(FileNotFoundError), open(os.path.join(tmp, worker)) as f:
+                    blocks[worker] = f.read()
+        self.assertEqual(blocks, {"gw0": "0", "gw2": "1"})
+
+    def test_held_port_is_skipped(self):
+        for kind, get in ((socket.SOCK_STREAM, daemon.free_port), (socket.SOCK_DGRAM, daemon.free_udp_port)):
+            with self.subTest(kind=kind.name), socket.socket(socket.AF_INET, kind) as held:
+                held.bind(("127.0.0.1", get("127.0.0.1")))
+                free = get("127.0.0.1")
+                ports = daemon.PortAllocator([held.getsockname()[1], free])
+                self.assertEqual([ports.take("127.0.0.1", kind) for _ in range(3)], [free] * 3)
+
+
+@needs_udp_diag
+class UdpSockets(unittest.TestCase):
+    """daemon.udp_sockets() shows the UDP sockets of one port, also while other UDP sockets of the host close."""
+
+    CHURN = """import socket, time
+end = time.monotonic() + %f
+while time.monotonic() < end:
+    socks = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(200)]
+    for s in socks:
+        s.bind(("127.0.0.1", 0))
+    for s in socks:
+        s.close()
+"""
+
+    @staticmethod
+    def share_port(s):
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if not LINUX:   # the BSDs share a UDP port only between SO_REUSEPORT sockets, as spawnd sets them
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+
+    def test_remote_and_receive_queue(self):
+        for address in ("127.0.0.1", "::1") if daemon.ipv6_available() else ("127.0.0.1",):
+            family = socket.AF_INET6 if ":" in address else socket.AF_INET
+            with self.subTest(address=address), socket.socket(family, socket.SOCK_DGRAM) as listener, \
+                    socket.socket(family, socket.SOCK_DGRAM) as client:
+                self.share_port(listener)
+                listener.bind((address, 0))
+                port = listener.getsockname()[1]
+                client.bind((address, 0))
+                client.sendto(b"x", (address, port))
+                with socket.socket(family, socket.SOCK_DGRAM) as reply:
+                    self.share_port(reply)
+                    reply.bind((address, port))
+                    reply.connect(client.getsockname()[:2])
+                    found = sorted(daemon.udp_sockets(address, port), key=lambda s: s[0] is not None)
+                self.assertEqual([remote for remote, _ in found], [None, client.getsockname()[:2]])
+                self.assertGreater(found[0][1], 0, "the datagram waits on the listener")
+                self.assertEqual(found[1][1], 0)
+
+    def test_each_spelling_of_the_address(self):
+        if not daemon.ipv6_available():
+            self.skipTest("no IPv6")
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as listener:
+            listener.bind(("::1", 0))
+            self.assertEqual(daemon.udp_sockets("0:0:0:0:0:0:0:1", listener.getsockname()[1]), [(None, 0)])
+
+    @unittest.skipUnless(LINUX, "sock_diag")
+    def test_error_of_the_dump(self):
+        """The kernel reports a protocol without sock_diag in NLMSG_DONE, as for UDP without CONFIG_INET_UDP_DIAG."""
+        with self.assertRaises(OSError) as e:
+            daemon.sock_diag("127.0.0.1", 1, 253)    # 253: RFC 3692 experiment, no sock_diag handler
+        self.assertEqual(e.exception.errno, errno.ENOENT)
+
+    @unittest.skipUnless(LINUX, "sock_diag")
+    def test_missing_protocol(self):
+        self.assertIsNone(daemon.sock_diag_missing(socket.IPPROTO_UDP))
+        self.assertIn("protocol 253", daemon.sock_diag_missing(253))
+
+    def test_port_with_many_sockets(self):
+        """The sockets of one port fill more than one sock_diag message on Linux."""
+        count = 200
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft < count + 100:
+            if hard != resource.RLIM_INFINITY and hard < count + 100:
+                self.skipTest("open file limit %d" % hard)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (count + 100, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        port = None
+        for _ in range(count):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.addCleanup(s.close)
+            self.share_port(s)
+            s.bind(("127.0.0.1", port or 0))
+            port = s.getsockname()[1]
+        self.assertEqual(daemon.udp_sockets("127.0.0.1", port), [(None, 0)] * count)
+
+    def test_each_listener_while_other_sockets_close(self):
+        """/proc/net/udp comes in parts: a socket that closes before the read position moves the rest, and a row is lost."""
+        seconds = 1.5
+        churn = [subprocess.Popen([sys.executable, "-c", self.CHURN % seconds]) for _ in range(4)]
+        for p in churn:
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+        listeners = []
+        for _ in range(8):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.addCleanup(s.close)
+            s.bind(("127.0.0.1", 0))
+            listeners.append(s.getsockname()[1])
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            for port in listeners:
+                self.assertEqual(daemon.udp_sockets("127.0.0.1", port), [(None, 0)], "port %d" % port)
+
+
+@unittest.skipUnless(LINUX, "sock_diag")
+class UdpDiagProbe(unittest.TestCase):
+    """The probe for UDP sock_diag runs for the tests that list UDP sockets, and only for them."""
+
+    DENIED = """import errno, socket, sys
+class Denied(socket.socket):
+    def __init__(self, family=-1, *args, **kw):
+        if family == socket.AF_NETLINK:     # as in a sandbox without netlink
+            raise PermissionError(errno.EPERM, "netlink denied")
+        super().__init__(family, *args, **kw)
+socket.socket = Denied
+sys.path.insert(0, %r)
+import tactest
+"""
+
+    FULL_PORT = """import socket, sys
+socks = []
+for _ in range(100):     # more than one sock_diag message
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("0.0.0.0", 1))  # no local address: in a new namespace, lo is down
+    socks.append(s)
+sys.path.insert(0, %r)
+from tactest import daemon
+print(daemon.sock_diag_missing(socket.IPPROTO_UDP))
+"""
+
+    def test_import_without_netlink(self):
+        p = subprocess.run([sys.executable, "-c", self.DENIED % daemon.TESTS], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=60, check=False)
+        self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
+
+    def test_skip_without_udp_diag(self):
+        """needs_udp_diag skips a test method and a test class where the kernel has no UDP sock_diag."""
+        ran = []
+
+        class Method(unittest.TestCase):
+            @needs_udp_diag
+            def test(self):
+                ran.append(self)
+
+        @needs_udp_diag
+        class Class(unittest.TestCase):
+            def test(self):
+                ran.append(self)
+
+        no_handler = daemon.sock_diag_missing(253)  # the answer of the kernel for a protocol without a handler
+        result = unittest.TestResult()
+        with mock.patch.object(daemon, "sock_diag_missing", lambda protocol: no_handler):
+            unittest.TestSuite([Method("test"), Class("test")]).run(result)
+        self.assertEqual(ran, [])
+        self.assertEqual([reason for _, reason in result.skipped],
+                         ["%s: the kernel needs CONFIG_INET_UDP_DIAG" % no_handler] * 2)
+
+    @unittest.skipUnless(shutil.which("unshare"), "no unshare(1)")
+    def test_probe_of_a_full_port(self):
+        """The sockets of the probed port can fill more than one sock_diag message."""
+        unshare = ["unshare", "--user", "--net", "--map-root-user"]
+        if subprocess.run(unshare + ["true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+                          check=False).returncode:
+            self.skipTest("no user and network namespace here")
+        p = subprocess.run(unshare + [sys.executable, "-c", self.FULL_PORT % daemon.TESTS], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=60, check=False)
+        self.assertEqual(p.stdout.decode("utf-8", "replace"), "%s\n" % daemon.sock_diag_missing(socket.IPPROTO_UDP),
+                         p.stderr.decode("utf-8", "replace"))
 
 
 class Sanitizers(unittest.TestCase):
@@ -415,6 +758,19 @@ root     tac_plus-ng  1234    8* internet dgram udp 127.0.0.1:1812
 """
 
 
+# the format of FreeBSD netstat(1) "-an -W -p udp" (inet.c protopr()), written from the source, not captured
+NETSTAT = """Active Internet connections (including servers)
+Proto Recv-Q Send-Q Local Address                                 Foreign Address                               (state)
+udp4       0      0 127.0.0.1.1812                                127.0.0.6.51234
+udp4     300      0 127.0.0.1.1812                                *.*
+udp4       0      0 127.0.0.2.1812                                *.*
+udp4       0      0 127.0.0.1.18120                               *.*
+udp6       0      0 ::1.1812                                      *.*
+udp6       0      0 fe80::1%lo0.1812                              *.*
+udp46      0      0 *.1812                                        *.*
+"""
+
+
 class BsdListeners(unittest.TestCase):
     """Off Linux, Daemon._listening() reads the TCP sockets of spawnd from sockstat (FreeBSD) or fstat (OpenBSD)."""
 
@@ -432,6 +788,14 @@ class BsdListeners(unittest.TestCase):
 
     def test_fstat_without_connected_sockets(self):
         self.assertEqual(fstat_bound(self.rows(FSTAT)), {("127.0.0.1", 49000), ("::1", 49000)})
+
+    def test_netstat_udp(self):
+        """FreeBSD udp_sockets(): only the sockets bound to this address and port, any spelling of the address."""
+        rows = self.rows(NETSTAT)
+        self.assertEqual(daemon.netstat_udp(rows, "127.0.0.1", 1812), [(("127.0.0.6", 51234), 0), (None, 300)])
+        self.assertEqual(daemon.netstat_udp(rows, "0:0:0:0:0:0:0:1", 1812), [(None, 0)])
+        self.assertEqual(daemon.netstat_udp(rows, "fe80::1", 1812), [(None, 0)])
+        self.assertEqual(daemon.netstat_udp(rows, "127.0.0.3", 1812), [])
 
 
 class ScratchFiles(unittest.TestCase):
