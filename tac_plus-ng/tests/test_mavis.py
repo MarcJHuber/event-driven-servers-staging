@@ -644,6 +644,37 @@ class UserFilterOfTheSessionRealm(DaemonTestCase):
         self.assertEqual([e["realm"] for e in stub.requests("AUTH")], ["default"])
 
 
+@needs_loopback_net
+class MavisDaclInTheSessionRealm(DaemonTestCase):
+    """A MAVIS dACL goes to the session realm and leaves a static dACL of a parent realm alone."""
+
+    UDP = True
+    LISTEN = {"child": "protocol = UDP realm = child"}
+    CONFIG = RADIUS_NAS + Stub.module(childs=(1, 1)) + """
+	mavis cache timeout = 120
+	dacl demoacl { data = "permit ip any any" }
+	realm child {
+		user backend = mavis
+		dacl childacl { data = "permit tcp any any" }
+	}
+"""
+
+    def test_parent_keeps_its_static_dacl(self):
+        stub = Stub(self.daemon)
+        stub.set(dacls={"demoacl": '{ data = "deny ip any any" }'})
+        code, vsa = download_dacl_at(self, "child")
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"deny ip any any", vsa)
+        code, vsa = download_dacl_at(self, None)
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"permit ip any any", vsa)
+        self.assertNotIn(b"deny ip any any", vsa)
+        # the child keeps its cached answer
+        code, vsa = download_dacl_at(self, "child")
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"deny ip any any", vsa)
+
+
 class EnableAfterCacheExpiry(DaemonTestCase):
     """The cached user expires between GETPASS and the enable password, and lookup_user() frees it.
 

@@ -957,15 +957,17 @@ static void mavis_dacl_lookup_final(tac_session *session, av_ctx *avc)
 	(t = av_get(avc, AV_A_TIMESTAMP)) && (atoi(t) == session->session_id) &&	//
 	(result = av_get(avc, AV_A_RESULT)) && !strcmp(result, AV_V_RESULT_OK)) {
 
-	struct rad_dacl *dacl = lookup_dacl(session->username.txt, session);
-	if (dacl) {
-	    r = dacl->realm;
+	// the answer belongs to the session realm and replaces only a dynamic dACL there
+	struct rad_dacl key = {.name = session->username };
+	struct rad_dacl *dacl = r->dacls ? RB_lookup(r->dacls, &key) : NULL;
+	if (dacl && dacl->dynamic) {
 	    RB_search_and_delete(r->dacls, dacl);
+	    dacl = NULL;
 	}
 
 	struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1 };
 	char *profile = av_get(avc, AV_A_TACPROFILE);
-	if (!profile || parse_dacl_fmt(&sym, session, r, profile))
+	if (dacl || !profile || parse_dacl_fmt(&sym, session, r, profile))
 	    session->radius_data->dacl = NULL;
 	else
 	    session->mavisauth_res = S_permit;
