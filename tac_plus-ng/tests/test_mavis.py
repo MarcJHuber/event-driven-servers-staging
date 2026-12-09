@@ -624,6 +624,26 @@ class RealmAttributeOfTheSession(DaemonTestCase):
         self.assertEqual([e["realm"] for e in stub.requests("DACL")], ["lab"])
 
 
+class UserFilterOfTheSessionRealm(DaemonTestCase):
+    """A child realm without a module uses its own "mavis user filter"."""
+
+    LISTEN = {"lab": "realm = lab"}
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	acl nobob { if (user == bob) deny permit }
+	realm lab {
+		mavis user filter = nobob
+	}
+"""
+
+    def test_child_filter_stops_the_query(self):
+        stub = Stub(self.daemon)
+        stub.set(users={"bob": {"password": "pw"}})
+        self.assertEqual(self.connect(listener="lab").ascii_login("bob", "pw").status_name, "FAIL")
+        self.assertEqual(stub.requests("AUTH"), [])
+        self.assertEqual(self.connect().ascii_login("bob", "pw").status_name, "PASS")
+        self.assertEqual([e["realm"] for e in stub.requests("AUTH")], ["default"])
+
+
 class EnableAfterCacheExpiry(DaemonTestCase):
     """The cached user expires between GETPASS and the enable password, and lookup_user() frees it.
 

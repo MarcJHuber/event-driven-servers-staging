@@ -2089,7 +2089,9 @@ enable user acl = custom_enable_acl</screen>
               <emphasis>acl</emphasis>
             </para>
             <para>Query MAVIS user back-end only if
-                <emphasis>acl</emphasis> matches. Defaults to:</para>
+                <emphasis>acl</emphasis> matches.
+                The daemon uses the filter of the session realm, also when the module is in a parent realm.
+                A realm without a filter uses the filter of its parent realm. Defaults to:</para>
             <screen xml:space="preserve">acl __internal__username_acl__ { if (user =~ "[]&lt;&gt;/()|=[]+") deny permit }
 mavis user filter = __internal__username_acl__ </screen>
           </listitem>
