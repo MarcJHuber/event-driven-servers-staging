@@ -218,7 +218,8 @@ def port_block():
                 low = max(1024, int(f.read()))
         except FileNotFoundError:   # Linux before 4.11, and the BSDs (1024 by default)
             low = 1024
-        ports = [*range(low, first), *range(max(low, last + 1), 65536)]
+        # not 65535: ldap3 2.9 refuses it (check_port() takes range(0, 65535))
+        ports = [*range(low, first), *range(max(low, last + 1), 65535)]
         if not ports:
             raise DaemonError("no ports for the tests outside the ephemeral range %d-%d" % (first, last))
     block = os.environ.get("TACTEST_PORT_BLOCK")     # conftest.py sets it from the xdist controller
