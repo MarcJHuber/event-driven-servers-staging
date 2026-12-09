@@ -644,6 +644,39 @@ class UserFilterOfTheSessionRealm(DaemonTestCase):
         self.assertEqual([e["realm"] for e in stub.requests("AUTH")], ["default"])
 
 
+
+class UserBackendOfTheSessionRealm(DaemonTestCase):
+    """The "user backend" setting of the session realm decides if an unknown user goes to the backend."""
+
+    CONFIG = None
+    LISTEN = {"lab": "realm = lab"}
+
+    def test_child_with_mavis_under_a_local_parent(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + PERMIT + """
+	user backend = local
+	realm lab {
+		user backend = mavis
+		login backend = mavis
+	}
+""", listen=self.LISTEN)
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": "pw"}})
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.ascii_login("bob", "pw").status_name, "PASS")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()], [("AUTH", "lab")])
+
+    def test_no_user_backend_setting_sends_no_query(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": "pw"}})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("bob", "pw").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", "pw").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.author("bob", ["service=shell", "cmd="]).status_name, "FAIL")
+        self.assertEqual(stub.requests(), [])
+
 @needs_loopback_net
 class MavisDaclInTheSessionRealm(DaemonTestCase):
     """A MAVIS dACL goes to the session realm and leaves a static dACL of a parent realm alone."""
