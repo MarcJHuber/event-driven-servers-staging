@@ -563,8 +563,11 @@ static int query_mavis_auth_login(tac_session *session, void (*f)(tac_session *)
 	&& ((!session->user && (session->ctx->realm->mavis_login == TRISTATE_YES) && (session->ctx->realm->mavis_login_prefetch != TRISTATE_YES))
 	    || (session->user && (pw_ix == PW_MAVIS || session->user->passwd[pw_ix]->type == S_mavis)));
     session->flag_mavis_auth = 1;
-    if (res)
+    if (res) {
+	// f() can run and end the session before mavis_lookup() returns
 	mavis_lookup(session, f, AV_V_TACTYPE_AUTH, PW_LOGIN);
+	return 1;
+    }
     if (session->password_expiry > -1) {
 	char *m = NULL;
 	size_t m_len = 0;
@@ -582,7 +585,7 @@ static int query_mavis_auth_login(tac_session *session, void (*f)(tac_session *)
 	if (m)
 	    str_set(&session->user_msg, m, 0);
     }
-    return res;
+    return 0;
 }
 
 static int query_mavis_info_login(tac_session *session, void (*f)(tac_session *))

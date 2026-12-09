@@ -199,6 +199,96 @@ class BackendFailedNotAscii(DaemonTestCase):
         self.assertEqual(self.answer(r), self.BACKEND_FAILED, r)
 
 
+@needs_loopback_net
+class UserFilterDenies(DaemonTestCase):
+    """A login that "mavis user filter" refuses fails without a MAVIS query.
+
+    mavis_lookup() calls the login function again before it returns. Its
+    reply can end the session, and the worker must not read the session after that.
+    """
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + f"""
+	include = "{os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")}"
+	acl nobody {{ deny }}
+	mavis user filter = nobody
+	user bob {{
+		password login = mavis
+	}}
+	device paplogin {{
+		address = 127.0.0.91
+		key = tactest
+		pap password mapping = login
+	}}
+	device enablelogin {{
+		address = 127.0.0.92
+		key = tactest
+		enable 15 = login
+		augmented-enable = permit
+	}}
+	device enablegetuser {{
+		address = 127.0.0.93
+		key = tactest
+		anonymous-enable = deny
+	}}
+	device radius-nas {{
+		address = 127.0.0.6
+		radius.key = radsecret
+	}}
+""" + PERMIT
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+        self.stub.set(users={"alice": {"password": "pw"}, "bob": {"password": "pw"}})
+
+    def tearDown(self):
+        super().tearDown()
+        self.assertEqual(self.stub.requests(), [])
+
+    def test_ascii_login(self):
+        self.assertEqual(self.connect().ascii_login("alice", "pw").status_name, "FAIL")
+
+    def test_pap_mapped_to_login(self):
+        self.assertEqual(self.connect(source="127.0.0.91").pap("alice", "pw").status_name, "FAIL")
+
+    def test_enable_with_the_login_password(self):
+        r = self.connect(source="127.0.0.92").enable("pw", user="bob")
+        self.assertEqual(r.statuses, ["GETPASS", "FAIL"], r)
+
+    def test_augmented_enable(self):
+        # the refused lookup asks for the user again, as a MAVIS answer does (BackendFailedNotAscii)
+        r = self.connect(source="127.0.0.92").enable(["alice pw", "alice pw"], user="$enable$")
+        self.assertEqual(r.statuses, ["GETPASS", "GETPASS", "FAIL"], r)
+
+    def test_enable_that_asks_for_the_user(self):
+        s = self.connect(source="127.0.0.93").session()
+        r = s.dialog(s.start(user="", service=tacacs.AUTHEN_SVC_ENABLE, priv_lvl=15), {"GETUSER": ["alice"], "GETPASS": ["pw"]})
+        self.assertEqual(r.statuses, ["GETUSER", "GETPASS", "FAIL"], r)
+
+    def test_radius_pap(self):
+        r = self.radius("radsecret", source="127.0.0.6", tcp=True).access_request("alice", "pw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Reject", r)
+
+
+class NoMavisQueryForTheLogin(DaemonTestCase):
+    """A MAVIS login that mavis_lookup() answers without a query fails, as UserFilterDenies."""
+
+    CONFIG = None
+
+    def test_local_user_backend(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + "\tuser backend = local\n" + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw"}})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "pw").status_name, "FAIL")
+        self.assertEqual(stub.requests(), [])
+
+    def test_no_mavis_module(self):
+        d = self.start_daemon(BACKEND + PERMIT)
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "pw").status_name, "FAIL")
+
+
 class BackendFailedWithFallback(DaemonTestCase):
     """With "authentication fallback = permit" an ERROR from the backend stays a FAIL for the client."""
 
