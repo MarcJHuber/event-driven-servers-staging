@@ -724,6 +724,19 @@ class ExternalRequests(DaemonTestCase):
             r = c.pap(name, "pw")
             return r.status_name, r.server_msg
 
+    LONG_USER = "u" * 65000
+
+    def forget_children(self):
+        """The children of the backend exit on purpose."""
+        self.d.baseline.forget_mavis_children()
+
+    def long_login(self):
+        """A login with a request too long for the buffer of a child: the user of the GETUSER answer and the
+        password of the GETPASS answer each fill a packet."""
+        with self.d.connect(timeout=20) as c:
+            r = c.ascii_login(self.LONG_USER, "p" * 65000, user_in_start=False)
+            return r.status_name, r.server_msg
+
     def wait_requests(self, *users):
         """Wait until the requests of these users reached the module."""
         deadline = time.monotonic() + 10
@@ -733,6 +746,24 @@ class ExternalRequests(DaemonTestCase):
             if seen == list(users):
                 return
             self.assertLess(time.monotonic(), deadline, f"requests of {seen}, expected {users}")
+            time.sleep(0.01)
+
+    def wait_read(self, c):
+        """Wait until the daemon read all that was sent on connection c: the request of a packet that the tee
+        module cannot record is then in the module (Linux, IPv4; /proc/net/tcp prints the address in host order)."""
+        def end(addr):
+            return "%08X:%04X" % (struct.unpack("=I", socket.inet_aton(addr[0]))[0], addr[1])
+
+        mine, peer = end(c.sock.getsockname()), end(c.sock.getpeername())
+        deadline = time.monotonic() + 10
+        while True:
+            with open("/proc/net/tcp") as f:
+                queues = {tuple(fields[1:3]): fields[4] for fields in (line.split() for line in f.readlines()[1:])}
+            # tx_queue:rx_queue; the client: nothing to acknowledge; the daemon: nothing to read
+            sent, unread = queues.get((mine, peer), ""), queues.get((peer, mine), "")
+            if sent.startswith("00000000:") and unread.endswith(":00000000"):
+                return
+            self.assertLess(time.monotonic(), deadline, "the daemon did not read the packet")
             time.sleep(0.01)
 
     def leave(self, user, *seen):
@@ -780,10 +811,6 @@ class ExternalThrottled(ExternalRequests):
     def release_children(self):
         open(self.release, "w").close()
 
-    def forget_children(self):
-        """The children of the backend exit on purpose."""
-        self.d.baseline.forget_mavis_children()
-
     def started(self):
         """The number of children the module started."""
         with open(self.starts) as f:
@@ -806,6 +833,16 @@ class ExternalThrottled(ExternalRequests):
             with self.subTest(login=i):
                 self.assertEqual(self.login(f"user{i}")[0], "PASS")
         self.assertGreater(self.started(), self.RESPAWN_LIMIT)
+        self.forget_children()
+
+    def test_too_long_request(self):
+        """A too long request that the child did not get does not count as a request of the child: when the child
+        exits at its next request, the respawn throttle counts that exit."""
+        self.start()
+        self.release_children()
+        self.assertEqual(self.long_login(), self.ERROR)
+        self.assertEqual(self.login("first"), self.ERROR)
+        self.assertEqual(self.started(), self.RESPAWN_LIMIT)
         self.forget_children()
 
     def test_queued_request(self):
@@ -865,7 +902,8 @@ class ExternalThrottled(ExternalRequests):
 
 
 # a child of the external module that answers ACK to the request of user U when the file release-U or
-# release-all is in the directory argv[1]; it copies the memory map of the module's process to argv[1]/maps
+# release-all is in the directory argv[1]; it copies the memory map of the module's process to argv[1]/maps.
+# The first child that reads a request of a user "exit..." exits without an answer.
 HELD_BACKEND = r"""
 import os, sys, time
 parent = os.getppid()
@@ -879,7 +917,11 @@ for line in sys.stdin.buffer:
             dst.write(src.read())
     av = dict(l.split(b" ", 1) for l in lines)
     lines = []
-    release = [os.path.join(sys.argv[1], "release-" + n) for n in (av[b"4"].decode(), "all")]
+    user = av[b"4"].decode()
+    if user.startswith("exit") and not os.path.exists(os.path.join(sys.argv[1], "exited-" + user)):
+        open(os.path.join(sys.argv[1], "exited-" + user), "w").close()
+        sys.exit(0)
+    release = [os.path.join(sys.argv[1], "release-" + n) for n in (user, "all")]
     while not any(map(os.path.exists, release)):
         if os.getppid() != parent:
             sys.exit(0)
@@ -964,6 +1006,30 @@ class ExternalHeld(ExternalRequests):
         self.release("second", "after")
         self.assertEqual(self.login("after"), self.PASS)
 
+    def test_exit_at_a_request_from_the_backlog(self):
+        """A child that exits at a request it took from the backlog after it answered one does not count as a child
+        that exited at its first request: 30 such exits in 30 seconds do not throttle the respawn."""
+        self.start(1)
+        seen = []
+        start = time.monotonic()
+        with ThreadPoolExecutor(2) as pool:
+            for k in range(30):
+                self.release(f"exit{k}")
+                first = pool.submit(self.login, f"first{k}")
+                seen.append(f"first{k}")
+                self.wait_requests(*seen)
+                # the child holds the first request: this one goes to the backlog, and the child exits at it
+                queued = pool.submit(self.login, f"exit{k}")
+                seen.append(f"exit{k}")
+                self.wait_requests(*seen)
+                self.release(f"first{k}")
+                self.assertEqual(first.result(), self.PASS)
+                # a new child answers it
+                self.assertEqual(queued.result(), self.PASS, f"exit {k + 1}")
+        self.forget_children()
+        if time.monotonic() - start >= 30:
+            self.skipTest("the 30 exits took longer than the 30 seconds of the throttle")
+
     @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
     def test_answers_free_their_query(self):
         """The answers of a child and of the backlog free the struct query that carried them to the application."""
@@ -980,6 +1046,33 @@ class ExternalHeld(ExternalRequests):
             self.assertEqual(queued.result(), self.PASS)
         self.assertEqual(leaked_xcallocs(worker_leaks(self, self.d, worker), self.read("maps")), [])
 
+    def test_too_long_request(self):
+        """A request too long for the buffer of a child gets a backend error, and the child stays free."""
+        self.start(1)
+        self.assertEqual(self.long_login(), ("ERROR", "Authentication backend failure."))
+        self.release("after")
+        self.assertEqual(self.login("after"), self.PASS)
+
+    @unittest.skipUnless(LINUX, "TCP queues from /proc")
+    def test_too_long_queued_request(self):
+        """The child takes the request after a too long one from the backlog."""
+        self.start(1)
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.login, "first")
+            self.wait_requests("first")
+            with self.d.connect(timeout=20) as c:
+                s = c.session()
+                self.assertEqual(s.start(user="", authen_type=tacacs.AUTHEN_TYPE_ASCII).status_name, "GETUSER")
+                self.assertEqual(s.cont(self.LONG_USER).status_name, "GETPASS")
+                s.send(tacacs.Packet.authen_continue("p" * 65000))
+                self.wait_read(c)
+                queued = pool.submit(self.login, "queued")
+                self.wait_requests("first", "queued")
+                self.release("first", "queued")
+                r = tacacs.AuthenReply(s.recv())
+            self.assertEqual((r.status_name, r.server_msg), ("ERROR", "Authentication backend failure."))
+            self.assertEqual(first.result(), self.PASS)
+            self.assertEqual(queued.result(), self.PASS)
 
 
 @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "bin", "mavistest")), "no installed mavistest")
@@ -1015,6 +1108,10 @@ class ExternalWithoutEventLoop(unittest.TestCase):
 
     def test_answer(self):
         self.assert_result("pw", "ACK")
+
+    def test_too_long_request(self):
+        """A request too long for the buffer of the child is a backend error, not a wait without end."""
+        self.assert_result("p" * 70000, "ERR")
 
     @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
     def test_answer_frees_its_query(self):
