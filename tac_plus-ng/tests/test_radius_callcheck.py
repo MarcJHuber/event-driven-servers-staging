@@ -4,11 +4,16 @@ A NAS sends Call-Check for MAC authentication bypass (MAB) and for
 caller ID checks. The daemon handles these requests as other PAP
 requests: it checks User-Name and User-Password against the user, and it
 does not need a Calling-Station-Id.
+
+In a realm with endpoints, a Call-Check request with a MAC address in
+Calling-Station-Id is a MAB request: the daemon looks for the endpoint
+of that MAC address, locally or in the MAVIS backend.
 """
 
 import struct
 
 from tactest import DaemonTestCase, Stub, needs_loopback_net, radius
+from tactest.daemon import parse_only
 from test_radius import DICTIONARY, NAS, SECRET
 
 SERVICE_TYPE = 6
@@ -48,8 +53,55 @@ def call_check(client, user, password, calling_station_id=None):
     return client.access_request(user, password, attributes=attributes, message_authenticator=True)
 
 
+class CallCheckCase(DaemonTestCase):
+    """RADIUS/TCP from the NAS address."""
+
+    CONFIG = None
+
+    def radius(self, secret, **kw):
+        kw.setdefault("source", NAS)
+        kw.setdefault("tcp", True)
+        return super().radius(secret, **kw)
+
+
+MAC = "11:22:33:44:55:66"
+TUNNEL_TYPE = 64
+TUNNEL_MEDIUM_TYPE = 65
+TUNNEL_PRIVATE_GROUP_ID = 81
+
+BACKEND = """
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+"""
+
+PERMIT = """
+	ruleset {
+		rule { script { permit } }
+	}
+"""
+
+
+def vlan_profile(vlan):
+    return """profile {
+		script {
+			set radius[Tunnel-Type] = VLAN
+			set radius[Tunnel-Medium-Type] = IEEE-802
+			set radius[Tunnel-Private-Group-ID] = "%s"
+			permit
+		}
+	}""" % vlan
+
+
+def mab(client, mac=MAC, user=None):
+    """MAB as a NAS sends it: User-Name = User-Password = the MAC without separators."""
+    if user is None:
+        user = mac.replace(":", "")
+    return call_check(client, user, user, mac)
+
+
 @needs_loopback_net
-class LocalUsers(DaemonTestCase):
+class LocalUsers(CallCheckCase):
     CONFIG = DEVICE + f"""
 	user alice {{
 		password login = clear alicepw
@@ -60,11 +112,6 @@ class LocalUsers(DaemonTestCase):
 		password pap = login
 	}}
 """ + POLICY
-
-    def radius(self, secret, **kw):
-        kw.setdefault("source", NAS)
-        kw.setdefault("tcp", True)
-        return super().radius(secret, **kw)
 
     def test_call_check_without_calling_station_id(self):
         """A Call-Check request without a Calling-Station-Id gets the reply of the PAP check.
@@ -96,18 +143,13 @@ class LocalUsers(DaemonTestCase):
 
 
 @needs_loopback_net
-class MavisUsers(DaemonTestCase):
+class MavisUsers(CallCheckCase):
     CONFIG = Stub.module() + DEVICE + """
 	user backend = mavis
 	login backend = mavis
 	pap backend = mavis
 	mavis cache timeout = 60
 """ + POLICY
-
-    def radius(self, secret, **kw):
-        kw.setdefault("source", NAS)
-        kw.setdefault("tcp", True)
-        return super().radius(secret, **kw)
 
     def test_mab_user_in_the_backend(self):
         """MAB for a MAC that the backend knows as a user gets Access-Accept after a backend AUTH request."""
@@ -132,3 +174,212 @@ class MavisUsers(DaemonTestCase):
         a = self.connect().author("alice", ["service=shell", "cmd="])
         self.assertEqual(a.status_name, "FAIL", a)
         self.assertEqual(stub.count(type="INFO", user="alice"), before + 1)
+
+
+@needs_loopback_net
+class MabWithTheDefaultEndpointBackend(CallCheckCase):
+    """A realm with "user backend = mavis" and an endpoint, but no "endpoint backend": the manual gives local."""
+
+    CONFIG = Stub.module() + DEVICE + """
+	user backend = mavis
+	endpoint 00:00:00:00:00:09 { }
+""" + PERMIT
+
+    def test_mab_for_an_unknown_mac_asks_no_backend(self):
+        """MAB for an unknown MAC gets Access-Reject without a backend request, and the worker stays alive."""
+        stub = Stub(self.daemon)
+        stub.set(result={"MAB": "ACK"})
+        r = mab(self.radius(SECRET))
+        self.assertEqual(r.code_name, "Access-Reject", r)
+        self.assertEqual(stub.requests(type="MAB"), [])
+
+
+@needs_loopback_net
+class EndpointAndGroupList(CallCheckCase):
+    """The same MAC in an endpoint block without "member" and in the endpoint list of a group."""
+
+    CONFIG = DEVICE + f"""
+	endpoint {MAC} {{
+		{vlan_profile(1234)}
+	}}
+	group g {{ endpoint = {MAC} }}
+	profile group-profile {{ script {{ set radius[Tunnel-Private-Group-ID] = "999" permit }} }}
+	ruleset {{
+		rule {{ script {{ if (group == g) {{ profile = group-profile permit }} }} }}
+	}}
+"""
+
+    def test_endpoint_without_member_in_a_group_list(self):
+        """Each Call-Check for the MAC gets Access-Accept with the VLAN of the endpoint block."""
+        for i in range(2):
+            with self.subTest(request=i):
+                r = mab(self.radius(SECRET))
+                self.assertEqual(r.code_name, "Access-Accept", r)
+                self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
+
+
+@needs_loopback_net
+class MavisUsersWithLocalEndpoints(CallCheckCase):
+    """MAVIS users in a realm with local endpoints."""
+
+    CONFIG = Stub.module() + DEVICE + BACKEND + """
+	endpoint backend = local
+	endpoint 00:00:00:00:00:09 { }
+""" + POLICY
+
+    def test_call_check_without_a_mac_gets_the_pap_check(self):
+        """A Call-Check request without a MAC in Calling-Station-Id gets the reply of the PAP check of the backend."""
+        stub = Stub(self.daemon)
+        stub.set(users={"alice": {"password": "alicepw"}})
+        for csid in (None, "+1 555 0100"):
+            with self.subTest(calling_station_id=csid):
+                r = call_check(self.radius(SECRET), "alice", "alicepw", csid)
+                self.assertEqual(r.code_name, "Access-Accept", r)
+                self.assertEqual(r.get(radius.REPLY_MESSAGE), [b"welcome"])
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK")] * 2)
+
+
+@needs_loopback_net
+class GroupEndpointListOnly(CallCheckCase):
+    """Endpoints only in the endpoint list of a group, the second way of the manual."""
+
+    CONFIG = DEVICE + f"""
+	group g {{ endpoint = {MAC} }}
+	profile group-profile {{ script {{ set radius[Tunnel-Private-Group-ID] = "77" permit }} }}
+	ruleset {{
+		rule {{ script {{ if (group == g) {{ profile = group-profile permit }} }} }}
+	}}
+"""
+
+    def test_mab_for_a_mac_in_a_group_list(self):
+        """MAB for a MAC in the endpoint list of a group gets Access-Accept with the profile of the group rule."""
+        r = mab(self.radius(SECRET))
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"77"])
+
+
+@needs_loopback_net
+class TaggedAttributes(CallCheckCase):
+    """RADIUS attributes with a tag suffix (RFC 2868) in an endpoint profile."""
+
+    CONFIG = DEVICE + f"""
+	endpoint {MAC} {{
+		profile {{
+			script {{
+				set radius[Tunnel-Type:1] = VLAN
+				set radius[Tunnel-Medium-Type:1] = IEEE-802
+				set radius[Tunnel-Private-Group-ID:1] = "1234"
+				permit
+			}}
+		}}
+	}}
+""" + PERMIT
+
+    def test_tag_is_sent(self):
+        """The tag is the first byte of a string attribute and the high byte of an integer attribute."""
+        r = mab(self.radius(SECRET))
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(TUNNEL_TYPE), [b"\x01\x00\x00\x0d"])
+        self.assertEqual(r.get(TUNNEL_MEDIUM_TYPE), [b"\x01\x00\x00\x06"])
+        self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"\x01" + b"1234"])
+
+
+class TagRange(DaemonTestCase):
+    """Parse checks of the tag suffix."""
+
+    CONFIG = None
+
+    def parse(self, tag):
+        path = self.scratch_file("tag-%s.cfg" % tag, f"""id = spawnd {{ listen = {{ port = 4949 }} }}
+id = tac_plus-ng {{
+	include = "{DICTIONARY}"
+	profile p {{ script {{ set radius[Tunnel-Private-Group-ID:{tag}] = "1234" permit }} }}
+}}
+""")
+        return parse_only(path)
+
+    def test_tag_out_of_range_is_a_parse_error(self):
+        """A tag above 31 is a parse error; a tag from 1 to 31 is accepted."""
+        code, out = self.parse(1)
+        self.assertEqual(code, 0, out)
+        for tag in (32, 40):
+            with self.subTest(tag=tag):
+                code, out = self.parse(tag)
+                self.assertGreater(code, 0, out)
+
+
+@needs_loopback_net
+class MabAnswerAndStaticEndpoint(CallCheckCase):
+    """A MAB answer of the backend and a static endpoint whose name is the User-Name of the request."""
+
+    CONFIG = Stub.module() + DEVICE + """
+	user backend = mavis
+	endpoint backend = mavis
+	endpoint 00:00:00:00:00:09 {
+		%s
+	}
+""" % vlan_profile(9) + PERMIT
+
+    def test_mab_answer_keeps_the_static_endpoint(self):
+        """A MAB answer for User-Name 000000000009 from another MAC does not replace the static endpoint 00:00:00:00:00:09."""
+        stub = Stub(self.daemon)
+        stub.set(result={"MAB": "ACK"})
+        r = mab(self.radius(SECRET), "00:00:00:00:00:09")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"9"])
+        mab(self.radius(SECRET), "00:00:00:00:00:01", user="000000000009")
+        r = mab(self.radius(SECRET), "00:00:00:00:00:09")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"9"])
+
+
+@needs_loopback_net
+class NulInAttributes(CallCheckCase):
+    """A NUL in a string attribute: RFC 2865 section 5 gives strings no terminator."""
+
+    CONFIG = DEVICE + f"""
+	user alice {{
+		password login = clear alicepw
+		password pap = login
+	}}
+	endpoint {MAC} {{
+		{vlan_profile(1234)}
+	}}
+""" + POLICY
+
+    def test_user_name_with_a_nul_is_not_the_user(self):
+        """User-Name "alice\\0junk" with the password of alice gets Access-Reject."""
+        r = self.radius(SECRET).access_request("alice", "alicepw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        for user in (b"alice\x00junk", b"alice\x00"):
+            with self.subTest(user=user):
+                r = self.radius(SECRET).access_request(user, "alicepw", message_authenticator=True)
+                self.assertEqual(r.code_name, "Access-Reject", r)
+
+    def test_calling_station_id_with_a_nul_is_not_a_mac(self):
+        """A Calling-Station-Id with a NUL after the 12 hex digits of an endpoint gets Access-Reject."""
+        r = mab(self.radius(SECRET))
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        user = MAC.replace(":", "")
+        r = call_check(self.radius(SECRET), user, user, (user + "\0trailing").encode())
+        self.assertEqual(r.code_name, "Access-Reject", r)
+
+
+@needs_loopback_net
+class MabWithoutUserName(CallCheckCase):
+    """Call-Check without User-Name, with MAVIS for endpoints."""
+
+    CONFIG = Stub.module() + DEVICE + """
+	user backend = mavis
+	endpoint backend = mavis
+	endpoint 00:00:00:00:00:09 { }
+""" + PERMIT
+
+    def test_call_check_without_user_name_gets_a_reply(self):
+        """A Call-Check request without User-Name for a MAC that is not local gets a reply."""
+        stub = Stub(self.daemon)
+        stub.set(result={"MAB": "ACK"})
+        req = radius.Packet(radius.ACCESS_REQUEST)
+        req.attributes = [(SERVICE_TYPE, CALL_CHECK), (CALLING_STATION_ID, MAC.encode())]
+        r = self.radius(SECRET, timeout=3.0).exchange(req, message_authenticator=True)
+        self.assertIn(r.code_name, ("Access-Accept", "Access-Reject"), r)

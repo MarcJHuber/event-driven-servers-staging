@@ -512,6 +512,14 @@ class TacinfoCache(DaemonTestCase):
         self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
         self.assertEqual(len(glob.glob(os.path.join(cache, "*", "*"))), 1)
 
+    def test_auth_answer_serves_a_later_info(self):
+        """The cached AUTH answer of a backend without INFO answers a later INFO request for the same user."""
+        d, stub, _ = self.start(users={"bob": {"password": "pw", "memberof": ["cn=staff,dc=example"]}},
+                                result={"bob:INFO": "NOTFOUND"})
+        self.assertEqual(self.connect(d).pap("bob", "pw").status_name, "PASS")
+        self.assertEqual(self.connect(d).author("bob", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"])
+
     def test_truncated_entry_is_a_miss(self):
         """A cache file cut after a complete line is not an answer: the request goes to the backend."""
         d, stub, cache = self.start(users={"bob": {"password": "pw", "member": ["admins"],
