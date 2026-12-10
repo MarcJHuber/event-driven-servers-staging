@@ -29,11 +29,13 @@ import ssl
 import string
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 import unittest.mock
+import urllib.parse
 from typing import ClassVar
 
 from tactest import LINUX, DaemonTestCase, Stub, ipv6_available, prefix, tls
@@ -96,6 +98,8 @@ runpy.run_path(script, run_name="__main__")
 TLS_OR_BIND = re.compile(r'conn=(\d+) (?:fd=\d+ (TLS) established|op=\d+ BIND dn="([^"]*)" method=128)')
 # an acl for Slapd: the root DSE without supportedExtension, so the server does not offer password modify (RFC 3062)
 NO_PASSWORD_MODIFY = 'access to dn.base="" attrs=supportedExtension by * none\n'
+# slapd -d 256 logs 'conn=1000 op=0 EXT oid=1.3.6.1.4.1.1466.20037' for a StartTLS request
+START_TLS_OID = "1.3.6.1.4.1.1466.20037"
 
 ACCESS = """\
 access to attrs=userPassword by self write by anonymous auth by * none
@@ -561,15 +565,18 @@ class Slapd:
     """slapd on 127.0.0.1, configuration and database in directory/"slapd data" (the blank tests the quoting)."""
 
     def __init__(self, directory, entries="", tls="", starttls=False, root_dse="by * read", access=ACCESS, *, acl="",
-                 sizelimit="unlimited", addr="127.0.0.1", database="", modules_more=""):
+                 sizelimit="unlimited", addr="127.0.0.1", database="", modules_more="", ldapi=False):
         """entries: more LDIF entries; tls: TLS lines for slapd.conf, with them slapd listens on ldaps:// only, or on
         ldap:// for StartTLS; root_dse: the "by" clauses of the root DSE.
 
         access: the global access lines of slapd.conf; acl, sizelimit: see slapd.conf. addr: the server address.
         database: more lines for the database section, for example limits; modules_more: more module lines.
+        ldapi: also listen on a Unix socket.
         """
         self.scheme = "ldaps" if tls and not starttls else "ldap"
         self.addr = addr
+        # a short directory: the path of a Unix socket has a limit of about 100 bytes
+        self.ldapi_dir = tempfile.mkdtemp(prefix="ldapi-") if ldapi else None
         directory = os.path.join(directory, "slapd data")
         os.mkdir(directory)
         self.dir = directory
@@ -605,25 +612,39 @@ class Slapd:
         host = f"[{self.addr}]" if ":" in self.addr else self.addr
         return f"{self.scheme}://{host}:{self.port}"
 
+    @property
+    def ldapi_url(self):
+        return "ldapi://" + urllib.parse.quote(os.path.join(self.ldapi_dir, "s"), safe="")
+
     def start(self):
         """Start slapd; a restart keeps the port."""
         if self.port is None:
             self.port = free_port(self.addr)
         with open(self.log, "ab") as log:
             # -d keeps slapd in the foreground; 256 logs the connections and operations
-            self.proc = subprocess.Popen([SLAPD, "-d", "256", "-h", self.url + "/", "-f", self.conf],
+            urls = self.url + "/" + (" " + self.ldapi_url if self.ldapi_dir else "")
+            self.proc = subprocess.Popen([SLAPD, "-d", "256", "-h", urls, "-f", self.conf],
                                          stdout=log, stderr=log, stdin=subprocess.DEVNULL)
         deadline = time.monotonic() + START_TIMEOUT
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 break
-            with socket.socket(socket.AF_INET6 if ":" in self.addr else socket.AF_INET) as s:
-                if s.connect_ex((self.addr, self.port)) == 0:
-                    return
+            if self.accepts():
+                return
             select.select([], [], [], 0.05)
         self.stop()
         with open(self.log, errors="replace") as f:
             raise AssertionError(f"slapd did not start on {self.url}:\n{f.read()[-3000:]}")
+
+    def accepts(self):
+        """The TCP listener and, with ldapi, the Unix socket accept a connection."""
+        with socket.socket(socket.AF_INET6 if ":" in self.addr else socket.AF_INET) as s:
+            if s.connect_ex((self.addr, self.port)):
+                return False
+        if not self.ldapi_dir:
+            return True
+        with socket.socket(socket.AF_UNIX) as s:
+            return s.connect_ex(os.path.join(self.ldapi_dir, "s")) == 0
 
     def open_connections(self):
         """The IDs of the client connections that slapd accepted and did not close, from its log."""
@@ -653,6 +674,8 @@ class Slapd:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
+        if self.ldapi_dir:
+            shutil.rmtree(self.ldapi_dir, ignore_errors=True)
 
 
 def ber(tag, *parts):
@@ -1189,6 +1212,17 @@ class LdapHarness:
         return (f"TLSCACertificateFile {slapd_arg(ca.cert)}\nTLSCertificateFile {slapd_arg(cert)}\n"
                 f"TLSCertificateKeyFile {slapd_arg(key)}\n{more}")
 
+    def ldapi_slapd(self):
+        """slapd without TLS on ldap:// and ldapi://; it refuses simple binds without TLS, except on ldapi://."""
+        return self.slapd(tls="security simple_bind=1\n", starttls=True, ldapi=True)
+
+    def assert_ldapi_binds(self, slapd, stderr):
+        """The binds had no TLS and no StartTLS was tried; stderr of the back-end has no clear text warning."""
+        self.assertIn((READER, False), slapd.binds())
+        with open(slapd.log, errors="replace") as f:
+            self.assertNotIn(START_TLS_OID, f.read())
+        self.assertNotIn(CLEAR_TEXT_WARNING, stderr)
+
     def certificate_cases(self, starttls):
         """(case, slapd, TLS_OPTIONS, passes, log) for the check of the server certificate by a Perl back-end.
 
@@ -1222,12 +1256,13 @@ class LdapHarness:
         return cases
 
     def slapd(self, ldif="", tls="", starttls=False, root_dse="by * read", access=ACCESS, *, acl="",
-              sizelimit="unlimited", addr="127.0.0.1", database=""):
-        """A running slapd; ldif: more entries, tls, starttls, root_dse, access, acl, sizelimit, addr, database: see
-        Slapd."""
+              sizelimit="unlimited", addr="127.0.0.1", database="", ldapi=False):
+        """A running slapd; ldif: more entries, tls, starttls, root_dse, access, acl, sizelimit, addr, database, ldapi:
+        see Slapd."""
         # a directory of its own for every slapd: a test may start more than one
         slapd = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))), ldif,
-                      tls, starttls, root_dse, access, acl=acl, sizelimit=sizelimit, addr=addr, database=database)
+                      tls, starttls, root_dse, access, acl=acl, sizelimit=sizelimit, addr=addr, database=database,
+                      ldapi=ldapi)
         self.addCleanup(slapd.stop)
         slapd.start()
         return slapd
@@ -2669,6 +2704,39 @@ class Libldap(unittest.TestCase):
             self.assertTrue(libldap_tls_package())
 
 
+# slapd for Slapd.start(): the TCP listener at once, the Unix socket 1 s later; slapadd (-T) is the real one
+LATE_LDAPI_SLAPD = """\
+import os, socket, sys, time, urllib.parse
+if "-T" in sys.argv:
+    os.execv(REAL, [REAL] + sys.argv[1:])
+tcp, ldapi = (urllib.parse.urlsplit(u) for u in sys.argv[sys.argv.index("-h") + 1].split())
+listener = socket.create_server((tcp.hostname, tcp.port))
+time.sleep(1)
+unix = socket.socket(socket.AF_UNIX)
+unix.bind(urllib.parse.unquote(ldapi.netloc))
+unix.listen()
+time.sleep(60)
+"""
+
+
+@unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
+class SlapdStart(unittest.TestCase):
+    def test_start_waits_for_the_ldapi_socket(self):
+        """start() returns only when the ldapi:// socket accepts a connection, also if slapd opens it last."""
+        directory = tempfile.mkdtemp(prefix="slapd-start-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        fake = os.path.join(directory, "slapd")
+        with open(fake, "w") as f:
+            f.write(f"#!{sys.executable}\nREAL = {SLAPD!r}\n" + LATE_LDAPI_SLAPD)
+        os.chmod(fake, 0o755)
+        with unittest.mock.patch.object(sys.modules[__name__], "SLAPD", fake):
+            slapd = Slapd(directory, ldapi=True)
+            self.addCleanup(slapd.stop)
+            slapd.start()
+            with socket.socket(socket.AF_UNIX) as s:
+                self.assertEqual(s.connect_ex(os.path.join(slapd.ldapi_dir, "s")), 0)
+
+
 @unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
 @unittest.skipUnless(perl_ldap(), "no Net::LDAP or IO::Socket::SSL for Perl")
 class LdapPerl(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
@@ -2840,6 +2908,17 @@ class LdapPerl(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase
                     with open(self.stderr_log, errors="replace") as f:
                         if text:
                             self.assertIn(text, f.read())
+
+    def test_ldapi_without_tls(self):
+        """ldapi:// (a Unix socket): no StartTLS, also by default, and no clear text warning."""
+        slapd = self.ldapi_slapd()
+        self.stderr_log = self.scratch_file("ldapi.log", "")
+        extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw"})
+        d = self.start_daemon(POLICY.substitute(module=self.module(slapd.ldapi_url, extra), staff=STAFF, base=BASE,
+                                                last=WIDE - 1))
+        self.assert_login(d, "PASS")
+        with open(self.stderr_log, errors="replace") as f:
+            self.assert_ldapi_binds(slapd, f.read())
 
     def test_ad_root_dse(self):
         """The root DSE of AD: the server type is microsoft, and its default filter (sAMAccountName) finds alice."""
@@ -3069,6 +3148,21 @@ class LdapPerlOldStartTls(LdapPerlOldCase):
         self.assertGreaterEqual(peer.hellos, 2)
         self.assertEqual(peer.after_failure, [])
 
+    def test_ldapi_without_tls(self):
+        """ldapi:// (a Unix socket): no StartTLS, also by default and for a password change, and no clear text
+        warning."""
+        slapd = self.ldapi_slapd()
+        log = self.scratch_file("ldapi.log", "")
+        d = self.start(slapd.ldapi_url, log)
+        self.assert_login(d, "PASS")
+        with d.connect() as c:
+            r = c.ascii_login("carol", "", data=["carolpw", "newpw", "newpw"])
+        self.assertEqual(r.statuses[-1], "PASS", r)
+        with d.connect() as c:
+            self.assertEqual(c.pap("carol", "newpw").status_name, "PASS")
+        with open(log, errors="replace") as f:
+            self.assert_ldapi_binds(slapd, f.read())
+
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_server_certificate_is_checked(self):
         """ldaps:// and StartTLS: by default the back-end checks the CA and the name of the server certificate.
@@ -3200,6 +3294,13 @@ class LdapPerlAuthOnly(LdapHarness, DaemonTestCase):
         self.assertEqual(self.results(peer.url, 2, FLAG_CACHE_CONNECTION="1")[0], ["ERR", "ERR"])
         self.assertGreaterEqual(peer.hellos, 2)
         self.assertEqual(peer.after_failure, [])
+
+    def test_ldapi_without_tls(self):
+        """ldapi:// (a Unix socket): no StartTLS, also by default, and no clear text warning."""
+        slapd = self.ldapi_slapd()
+        results, stderr = self.results(slapd.ldapi_url)
+        self.assertEqual(results, ["ACK"], stderr)
+        self.assert_ldapi_binds(slapd, stderr)
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_server_certificate_is_checked(self):
