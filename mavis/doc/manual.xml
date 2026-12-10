@@ -1219,6 +1219,7 @@ session  required       pam_opendirectory.so</screen>
       <section>
         <title>The <emphasis>tacinfo_cache</emphasis> module</title>
         <para>This module implements on-disk caching of authorization attributes for later authorization, both for users and device (hosts). It may be useful to reduce load from the backend, or just to share RADIUS authorization data between tac_plus worker processes.</para>
+        <para>The module does not keep an answer that tells that the user must change the password. Such an answer also removes the kept answer with the same cache file name. Thus the next INFO request goes to the backend. A later answer without this flag is kept again.</para>
         <section>
           <title>Configuration directives</title>
           <para/>

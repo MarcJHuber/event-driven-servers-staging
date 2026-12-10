@@ -1108,7 +1108,11 @@ static void do_chpass(tac_session *session)
 
     enum pw_ix pw_ix = PW_LOGIN;
     struct pwdat *pwdat = NULL;
+    // a change that went to the backend needs its answer: set_pwdat() drops the result in the fallback period
+    enum token chpw_res = session->mavisauth_res == S_unknown ? S_deny : session->mavisauth_res;
     set_pwdat(session, &pwdat, &pw_ix);
+    if (session->flag_mavis_auth)
+	session->mavisauth_res = chpw_res;
 
     if (refuse_tac_session(session, info, pw_ix))
 	return;
@@ -1118,6 +1122,8 @@ static void do_chpass(tac_session *session)
     if (!session->flag_mavis_auth
 	&& (((session->ctx->realm->mavis_login_prefetch != TRISTATE_YES) && !session->user) || (session->user && pw_ix == PW_MAVIS) || mavis_cached)) {
 	session->flag_mavis_auth = 1;
+	// only the answer to this request counts, see the S_deny after set_pwdat()
+	session->mavisauth_res = S_unknown;
 	mavis_lookup(session, do_chpass, AV_V_TACTYPE_CHPW, PW_LOGIN);
 	return;
     }
