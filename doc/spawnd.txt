@@ -2,7 +2,7 @@ spawnd
 
 Marc Huber
 
-   $Id: 47b453b2242c805172e4654f6ac4413f4b2ec982 $
+   $Id: fccd071f0a4b9c852c9946c3da25e84a08de18c2 $
      __________________________________________________________
 
    Table of Contents
@@ -168,6 +168,9 @@ acl accept ::1
           + address = IPAddress
             This is optional; by default the daemon listens on all
             available IP addresses, both v4 and v6.
+            Set the address of the management network of the host,
+            so that the daemon does not take connections on its
+            other addresses.
           + protocol = ( TCP | UDP | SCTP )
             Default protocol is TCP.
           + bind retry delay = Seconds
@@ -208,9 +211,22 @@ acl accept ::1
     tls = TLSv1.3          # TLSv1.3 only
     tls = DTLSv1.2,DTLSv1.3 # DTLSv1.2 and 1.3 only
 
+            tac_plus-ng also has a minimum TLS version: by
+            default, it refuses TLS 1.2 except on a listener with
+            aaa.protocol = radius.tls and for a device with bug
+            compatibility 128. Thus with tls = yes, a TACACS+
+            listener takes only TLS 1.3. See tls min version in
+            the tac_plus-ng documentation.
             Regardless of this setting tac_plus-ng will accept
             TLS/DTLS connections if tls auto-detect = yes is
             enabled and TLS/DTLS support is activated.
+            tls = auto and tls auto-detect = yes also take plain
+            (obfuscated) TACACS+ connections, also on a listener
+            with tls = yes, unless aaa.protocol refuses them. A
+            realm with tls auto-detect = no turns off tls = auto.
+            The first bytes of a connection select TLS or plain
+            TACACS+. For a listener that takes only TLS, use tls =
+            yes and no auto-detection.
             DTLSv1.3 support will only be available if your
             OpenSSL library supports it.
           + tls psk = ( yes | no )
@@ -222,6 +238,11 @@ acl accept ::1
             protocol, Protocol can be set to exactly one of
             tacacs.tcp, tacacs.tls, radius.udp, radius.tcp,
             radius.dtls or radius.tls.
+            Without aaa.protocol, a listener takes each protocol
+            that tac_plus-ng detects: a TACACS+ listener then can
+            also take RADIUS (if tac_plus-ng has a RADIUS
+            dictionary, and the realm and the device permit it).
+            Set aaa.protocol for each listener.
           + haproxy = ( yes | no )
             This directive tells a child process whether the
             connection is permitted to use the haproxy protocol
@@ -339,6 +360,15 @@ exec = /some/where/linux-2.3.35-i686/ftpd
             suitable value.
           + userid = UserID
             Change UID to UserID for spawned processes.
+            With userid, spawnd also removes the supplementary
+            groups of the spawned processes. If a change of the
+            user or the group fails, spawnd logs an error and
+            starts the process anyway: check the user and the
+            groups of the processes after a start. They read the
+            configuration file as this user. Use userid and
+            groupid, so that the workers do not run as root. The
+            tac_plus-ng documentation ("Running with fewer
+            privileges") has more information.
           + groupid = GroupID
             Change GID to GroupID for spawned processes.
           + working directory = Directory

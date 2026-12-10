@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: adfde5da753183a0238da0d6f5965fdba51526bc $
+   $Id: bda03796831074feb86e38d4f8cedcdae9d4490a $
      __________________________________________________________
 
    Table of Contents
@@ -15,7 +15,8 @@ Marc Huber
 
         3.1. Command line syntax
         3.2. Signals
-        3.3. Event mechanism selection
+        3.3. Running with fewer privileges
+        3.4. Event mechanism selection
 
    4. Configuration
 
@@ -283,7 +284,73 @@ tac_plus-ng [ -P ] [ -d level ] [ -i child_id ] configuration-file [ id
    existing connections only) and start new child processes.
      __________________________________________________________
 
-3.3. Event mechanism selection
+3.3. Running with fewer privileges
+
+   The master process needs root privileges only to bind ports
+   below 1024 and to change the user of the workers. The workers
+   do not need root privileges for TACACS+ and RADIUS. Set a user
+   and a group for the workers in the spawn section of spawnd:
+id = spawnd {
+    listen { address = 192.0.2.10 port = 49 aaa.protocol = tacacs.tcp }
+    spawn {
+        userid = tacacs
+        groupid = tacacs
+    }
+}
+
+   spawnd then changes the user and the group of each worker, and
+   removes the supplementary groups. If a change fails, it logs an
+   error and starts the worker anyway. A worker reads the
+   configuration file, writes the log files and starts the MAVIS
+   back-ends as that user. Thus that user must be able to read the
+   configuration file and the files that it includes, and to write
+   to the log directories. The configuration file holds keys and
+   passwords: give it the owner root, the group of the workers and
+   mode 0640. The master process also reads the file. Without
+   CAP_DAC_OVERRIDE (see the systemd example below), it cannot
+   read a file that only the user of the workers can read. After a
+   start, make sure that the workers run with that user and group
+   and without supplementary groups (for example with ps -o
+   user,group,supgrp).
+
+   Some functions need more privileges in the worker: source
+   spoofing of syslog packets needs root privileges or
+   CAP_NET_RAW, and a PAM back-end that checks local passwords can
+   need root privileges.
+
+   Bind each listener to the address of the management network
+   (address in listen), and set aaa.protocol for each listener
+   (see "RADIUS"). Without address, a listener takes connections
+   on all addresses of the host.
+
+   With systemd, more options of the unit limit the master
+   process. An example, to add to the [Service] section of the
+   unit:
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/log/tac_plus-ng /run
+LimitCORE=0
+
+   Adapt this example to the site. CapabilityBoundingSet= keeps
+   only the capabilities that the master process needs for the
+   ports and for userid and groupid. A listener with vrf can also
+   need CAP_NET_RAW. With NoNewPrivileges=, set-user-ID and
+   set-group-ID programs run without their extra privileges. For
+   example, sudo in a log pipe and the password helper of pam_unix
+   do not work. ProtectSystem=strict makes the file system
+   read-only for the daemon: ReadWritePaths= must name the log
+   directories, the directory of the PID file and the other
+   directories that the daemon writes to. Make these directories
+   before the start, and give the worker user write access to the
+   log directories. LimitCORE=0 stops the core files that the
+   kernel writes to a file. Core files can hold keys and
+   passwords. A kernel.core_pattern that sends cores to a program
+   (for example systemd-coredump) has its own settings. Do not use
+   it together with coredump directory.
+     __________________________________________________________
+
+3.4. Event mechanism selection
 
    Several level-triggered event mechanisms are supported. By
    default, the one best suited for your operating system will be
@@ -635,6 +702,14 @@ s too.
        somewhat lower than the users max parameter in the spawnd
        section to have any impact.
        Default: unset
+     * cleanup interval = s
+       Each worker process does its periodic tasks every s
+       seconds. The worker handles the signals that it got. It
+       tells spawnd that it is alive. It checks the retire
+       timeout. It removes old entries of the caches (dynamic
+       users and ACLs, DNS).
+       Give s in seconds, without a time unit.
+       Default: 2
 
    Note Time units
 
@@ -679,6 +754,14 @@ device router.example.com {
      * dns reverse-lookup [ nac | nas ] = ( yes | no )
        This will perform a DNS reverse lookup on the NAC address,
        the NAS address or (if unspecified) both.
+       The names in client.dnsname and device.dnsname come from
+       the PTR record of the address, or from dns preload. The
+       daemon does not look up the address of the name to confirm
+       the PTR record. The owner of the reverse DNS zone of an
+       address can set any name for it. Thus a condition on these
+       names alone does not identify a client or a device. Use the
+       address conditions for access decisions: device, and client
+       if you trust the device to report the client address.
      * dns timeout = seconds
        This option specifies the maximum amount of time to wait
        for a DNS response.
@@ -690,6 +773,14 @@ device router.example.com {
 
      * coredump directory = directory
        Dump cores to directory. You really shouldn't need this.
+       The daemon does not change the core file size limit
+       (RLIMIT_CORE). The kernel writes a core file to the
+       directory only if the soft limit of the worker process is
+       above 0. Set the limit before the start of the daemon, for
+       example with ulimit -c unlimited in the start script or
+       with LimitCORE=infinity in a systemd unit. The kernel
+       settings for core files also apply (for example
+       kernel.core_pattern on Linux).
      __________________________________________________________
 
 4.2.1.4. Railroad Diagrams
@@ -858,6 +949,23 @@ syslog filter = 46 # 2 + 4 + 8 + 32
    can switch to a different one by using the time zone option
    (see below).
 
+   Log rotation and retention: the daemon has no size limit for
+   log files, and it does not remove old files. Plan the retention
+   of the logs:
+
+     * With a time-based path, the daemon opens a new file when
+       the path of the next record changes, and makes the missing
+       directories. Remove the old files with a cron job, for
+       example find /var/log/tac_plus -type f -mtime +90 -delete.
+     * With a fixed path, each worker process keeps the file open.
+       It does not open the file again after a rename, so it
+       continues to write to the renamed file. For logrotate, use
+       copytruncate: records that the daemon writes between the
+       copy and the truncation are lost. Or send SIGHUP to the
+       master process after the rename: the new worker processes
+       open the file again, but the old ones write to the renamed
+       file until they end (see "Signals").
+
    A couple of other configuration options that may be useful in
    log context include:
 
@@ -887,10 +995,13 @@ syslog filter = 46 # 2 + 4 + 8 + 32
    ${result} typically permit or deny
    ${hint} added/replaced for authorization, informal text for
    accounting, error message for TLS failures. In the CONN-STOP
-   record of a TACACS+ connection: key mismatch (no key of the
-   device decodes a packet: a wrong key, or a malformed packet),
-   unobfuscated packet (TAC_PLUS_UNENCRYPTED_FLAG over TCP),
-   obfuscated packet (obfuscation over TLS)
+   record of a TACACS+ connection: key mismatch (a packet does not
+   decode with a key of the device. A wrong key or a malformed
+   packet can cause this hint. For the first packet of a
+   connection, the daemon tries each key of the device. For the
+   later packets of that connection, it uses only the key of the
+   first packet.), unobfuscated packet (TAC_PLUS_UNENCRYPTED_FLAG
+   over TCP), obfuscated packet (obfuscation over TLS)
    ${client.dnsname}, ${nac-name} [deprecated] Client DNS reverse
    mapping
    ${msgid} A message ID, perhaps suitable for RFC5424 logs. These
@@ -1035,7 +1146,18 @@ separator = "\t"
        option sets the TZ environment variable to the time-zone
        argument. See your local tzset man page for details.
      * umask = mode
-       This sets the file creation mode mask. Example:
+       This sets the file mode of new log files. It is a mode, not
+       a mask: umask = 0640 gives files with mode 0640. The
+       process umask of 022 also applies: it removes write access
+       for the group and the other users. A directory that the
+       daemon makes for a log file gets the same mode, plus search
+       access where the mode gives read access. The mode applies
+       only to new files: the daemon does not change the mode of a
+       file that exists.
+       Default: 0644. With this mode each local user that can get
+       to the log directory can read the logs. The logs can hold
+       user names, device addresses and commands, so set a
+       stricter mode, for example:
 umask = 0640
      __________________________________________________________
 
@@ -1410,10 +1532,22 @@ mavis format custom_0 = "${server.address} ${server.port}"
 4.7.3. TLS and DTLS
 
    TACACS+ over TLS1.3 is supported, as is RADIUS over both TLS
-   and DTLS. Availability of toese features may depend on your
+   and DTLS. Availability of these features may depend on your
    OpenSSL version.
 
-   The following configuration options are availablet:
+   A build with LibreSSL does not have all features. These
+   features need OpenSSL:
+
+     * TLS PSK (tls psk). With LibreSSL, tls psk is not a keyword
+       in the tac_plus-ng section, and a configuration that uses
+       it does not load.
+     * Type 9 (scrypt) password hashes. With LibreSSL, the daemon
+       logs doesn't support Type 9 (scrypt) passwords and the
+       check of such a password fails.
+     * Raw public keys (RFC 7250, tls.client.cert.type and
+       tls.server.cert.type). They need OpenSSL 3.2 or later.
+
+   The following configuration options are available:
 
      * tls cert-file = cert-file
        Specifies the public part of a TLS server certificate in
@@ -1446,6 +1580,16 @@ mavis format custom_0 = "${server.address} ${server.port}"
      * tls ca-file = cafile
        Specifies a file with the CAs to use for client
        verification.
+       Each CA in this file is a trust anchor, also an
+       intermediate CA: the daemon accepts a client certificate
+       chain that ends at any of these CAs
+       (X509_V_FLAG_PARTIAL_CHAIN). The daemon does not need the
+       root CA above an intermediate CA. To accept only the chains
+       that end at one CA, put only that CA in the file. If the
+       file also holds the root CA, the daemon accepts each
+       certificate that chains to that root, also from other
+       intermediate CAs. To accept only the certificates that this
+       CA signed itself, also set tls verify-depth = 0.
        If you're using a PKCS#11 provider this is where you place
        the CA url (needs to start with pkcs11:
        A realm without a certificate of its own uses the TLS
@@ -1456,12 +1600,44 @@ mavis format custom_0 = "${server.address} ${server.port}"
        come from the realm, as for a realm with a certificate of
        its own. For example, tls ciphers has the default value if
        the realm does not set it.
+     * tls crl-dir = directory
+       Turns on a revocation check of client certificates. The
+       daemon does not read CRL files. It looks for a file with
+       the name directory/aki/serial. aki is the authority key
+       identifier of the certificate, serial is its serial number,
+       both in lower-case hex digits. For a certificate without an
+       authority key identifier, aki is the MD5 hash of the issuer
+       name. If the file exists, the daemon refuses the connection
+       and logs peer cert revoked. The worker processes must have
+       search access to the directories. The daemon also does this
+       check for each CA certificate that the client sends with
+       its certificate (ca cert revoked), but not for the CAs from
+       tls ca-file.
+       mavis_tacplus-ng_crl.pl --update --basedir=directory
+       crl-url gets a CRL (DER format) and makes these files. Run
+       it regularly, for example from cron. It makes only the
+       directories of the authority key identifiers in the CRL,
+       not the MD5 directories. It does not remove the files of an
+       older CRL. Make sure that the update made the files.
+       The check applies only with tls.peer.cert.validation cert
+       or any (the default). A child realm without its own tls
+       crl-dir uses the directory of its parent realm.
      * tls alpn = ALPN-Protocol-ID
        There's currently no ALPN Protocol ID registered for
        TACACS-over-TLS, the official list is here: TLS
        Application-Layer Protocol Negotiation (ALPN) Protocol IDs.
      * tls auto-detect = ( yes | no )
        Enable TLS auto-detection. Defaults to no.
+       With auto-detection, the first bytes of a connection select
+       TLS or plain TACACS+. This applies to every listener of the
+       realm, also to a listener with tls = yes: such a listener
+       then also takes plain (obfuscated) TACACS+ connections,
+       unless aaa.protocol or aaa.protocol.allowed refuses them. A
+       spawnd listener with tls = auto does the same for that
+       listener only, if the realm does not set tls auto-detect =
+       no. The daemon does not log a warning for this. For a
+       listener that takes only TLS, use tls = yes and no
+       auto-detection in the realm of the listener.
      * tls.peer.cert.sha1 = SHA1-certificate-fingerprint
        tls.peer.cert.sha256 = SHA256 certificate fingerprint
        Certificate fingerprints can be used for certificate-based
@@ -1871,6 +2047,17 @@ key = ""
 
    If compiled with OpenSSL support both TACNG-CRYPT and Cisco
    Type-6 AES128 password encryption are available.
+   Type 6 is for compatibility with IOS. Its key derivation uses
+   one MD5 hash of the master key, with no iterations, and its MAC
+   has only 32 bits. TACNG-CRYPT is the stronger format (PBKDF2
+   key derivation, AES256-GCM). Use TACNG-CRYPT for values that do
+   not come from IOS.
+   Both formats protect a value only as well as the master key. If
+   the master key is in the same file, or in an environment
+   variable that the same users can read, encryption only hides
+   the values from a casual reader. Make the configuration files
+   readable only by the users that run the daemon (see "Running
+   with fewer privileges").
    TACNG-CRYPT follows a custom encryption algorithm and utilizes
    AES256-GCM. Encrypted secrets can be generated using the
    tacng_crypt program that builds with the distribution:
@@ -2025,7 +2212,7 @@ aaa authentication enable default group tacacs+ enable
    displayed not displayed
    device motd banner displayed after successful login not
    displayed displayed after successful login
-   user or group message
+   user message
 
    displayed after
 
@@ -2451,8 +2638,20 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"
    tls.psk.identity == != =~ !~ String or REGEX TLS specific data
    type == != =~ !~ String or REGEX authen, author, acct
    user == != =~ !~ String or REGEX session user
+   user.original == != =~ !~ String or REGEX The user name before
+   a rewrite user action of a script (see "Rewriting User Names").
+   Before such an action, the value is not set.
    user.tag == != =~ !~ tagName
    user.tag == != device.tag False if no match, true else.
+   vrf == != =~ !~ String or REGEX The VRF of the connection
+   socket, as ${vrf}: the VRF name on Linux, the routing table
+   number on OpenBSD. On Linux, a connection without a VRF has no
+   value.
+
+   If the left-hand side of a string or REGEX condition has no
+   value (for example user.original before a rewrite, or vrf on
+   Linux without a VRF), a condition with == is false, and a
+   condition with != is true.
 
    Railroad diagrams for conditions:
 
@@ -3309,14 +3508,17 @@ int async 1
 
    Example: 1
 
-   Group searches: the back-end searches for the memberOf groups
-   and the groupOfNames groups of the user as LDAP_USER, for each
-   request type. For a login or a password change, it does these
-   searches only after the check of the password (an INFO request,
-   also the one of login backend = mavis prefetch, has no password
-   check). For a password change, the back-end binds as the user
-   only once. The back-end does not send an answer with fewer
-   groups than LDAP_USER can see:
+   Group searches: these rules apply to mavis_tacplus-ng_ldap.pl,
+   ldapmavis-mt and the Python back-end mavis_tacplus_ldap.py. The
+   back-end searches for the groups of the user (memberOf,
+   groupOfNames) as LDAP_USER, for each request type. For a login
+   or a password change, it does these searches only after the
+   check of the password (an INFO request, also the one of login
+   backend = mavis prefetch, has no password check). For a
+   password change, the back-end binds as the user only once. (The
+   Python back-end binds again if the server closed the connection
+   during the group searches.) The back-end does not send an
+   answer with fewer groups than LDAP_USER can see:
 
      * A search that stops at a size limit, a memberOf value of a
        group that the server does not have, and a memberOf group
@@ -3772,6 +3974,18 @@ id = spawnd {
     radius.key = mysecretkey
 
    RADSEC doesn't need this key definition.
+
+   Because the daemon detects the protocol, by default each
+   listener takes each protocol: a listener for TACACS+ can also
+   take RADIUS if a RADIUS dictionary is configured (the realm and
+   the device settings still apply). Set aaa.protocol for each
+   spawnd listener, for example:
+id = spawnd {
+        listen { port = 49 aaa.protocol = tacacs.tcp }
+        listen { port = 1812 protocol = UDP aaa.protocol = radius.udp }
+        listen { port = 1813 protocol = UDP aaa.protocol = radius.udp fl
+ag = accounting }
+}
      __________________________________________________________
 
 6.2. RADIUS DACLs
