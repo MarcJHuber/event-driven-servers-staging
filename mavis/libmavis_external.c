@@ -83,9 +83,9 @@ struct context {
     size_t b_in_len;
     size_t b_out_len;
     size_t b_err_len;
+    int b_err_skip;
     size_t b_in_off;
     size_t b_out_off;
-    size_t b_err_off;
     int fd_in;
     int fd_out;
     int fd_err;
@@ -376,6 +376,7 @@ static void child_closed_stderr(struct context *ctx, int cur __attribute__((unus
 	logmsg("%s: %lu: %s", ctx->mcx->argv[0], (u_long) ctx->pid, ctx->b_err);
 	ctx->b_err_len = 0;
     }
+    ctx->b_err_skip = 0;
     if (ctx->fd_err > -1)
 	io_close(ctx->mcx->io, ctx->fd_err);
     ctx->fd_err = -1;
@@ -639,21 +640,36 @@ static void read_err_from_child(struct context *ctx, int cur __attribute__((unus
     if (len > 0) {
 	char *linestart = ctx->b_err;
 	char *lineend;
+	size_t off;
 
 	ctx->b_err_len += len;
 	ctx->b_err[ctx->b_err_len] = 0;
 
-	while ((lineend = strchr(linestart, '\n'))) {
+	// drop the rest of a line that was logged truncated
+	if (ctx->b_err_skip) {
+	    lineend = memchr(linestart, '\n', ctx->b_err_len);
+	    ctx->b_err_skip = !lineend;
+	    linestart = lineend ? lineend + 1 : linestart + ctx->b_err_len;
+	}
+
+	// memchr(): a NUL in a line does not hide the line end
+	while ((lineend = memchr(linestart, '\n', ctx->b_err + ctx->b_err_len - linestart))) {
 	    *lineend = 0;
 	    logmsg("%s: %lu: %s", ctx->mcx->argv[0], (u_long) ctx->pid, linestart);
 	    linestart = lineend + 1;
 	}
 
-	ctx->b_err_off = linestart - ctx->b_err;
-	if (ctx->b_err_off)
-	    memmove(ctx->b_err, linestart, ctx->b_err_len - ctx->b_err_off + 1);
-	ctx->b_err_len -= ctx->b_err_off;
-	ctx->b_err_off = 0;
+	off = linestart - ctx->b_err;
+	if (off)
+	    memmove(ctx->b_err, linestart, ctx->b_err_len - off + 1);
+	ctx->b_err_len -= off;
+
+	// a full buffer without a line end: a read of 0 bytes would look like EOF
+	if (ctx->b_err_len == sizeof(ctx->b_err) - 1) {
+	    logmsg("%s: %lu: [truncated] %s", ctx->mcx->argv[0], (u_long) ctx->pid, ctx->b_err);
+	    ctx->b_err_len = 0;
+	    ctx->b_err_skip = 1;
+	}
     } else			//if (errno != EAGAIN)
 	child_closed_stderr(ctx, cur);
 

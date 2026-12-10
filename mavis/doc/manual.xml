@@ -630,7 +630,10 @@ cache expire FTP = 0</screen>
         attribute-value pairs on <literal>stdin</literal>, and write the
         processed list (plus a result code) to <literal>stdout</literal>. The
         programs <literal>stderr</literal> output will be logged to
-        <literal>syslogd</literal>.</para>
+        <literal>syslogd</literal>, one message for each line. Of a line of
+        8191 bytes or more, only the first 8191 bytes go to syslog, after
+        <literal>[truncated]</literal>; syslog can cut the message more. A NUL byte ends the logged text of
+        its line.</para>
         <para>Sample authentication backends for the
         <literal>external</literal> module include various Perl scripts, e.g.
         for RADIUS and LDAP authentication (see the
