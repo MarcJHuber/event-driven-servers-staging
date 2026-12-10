@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: a0e1bea3e7aa2b5a192b0e0568eb4aa770abbfa8 $
+   $Id: 9d28edd168098c35dda16929c3e83efc5991b959 $
      __________________________________________________________
 
    Table of Contents
@@ -3249,6 +3249,11 @@ int async 1
    clear text, and the back-end logs the connection to the LDAP
    server has no TLS: the binds send the passwords in clear text.
    ldaps:// URLs still use TLS and give no warning.
+
+   ldapi:// URLs (a local Unix socket, e.g.
+   ldapi://%2Fvar%2Frun%2Fldapi) do not use TLS, with both values.
+   The back-end does not start TLS on them, and it gives no
+   warning: the binds do not go through the network.
 
    This changes the behavior: older versions used StartTLS only
    with USE_STARTTLS. USE_STARTTLS is no longer needed, because
