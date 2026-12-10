@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 0357b12a575b4165782736038aea730cfa6bc061 $
+   $Id: adfde5da753183a0238da0d6f5965fdba51526bc $
      __________________________________________________________
 
    Table of Contents
@@ -3237,6 +3237,13 @@ int async 1
    LDAP_TACMEMBER_MAP_OU
 
    Map organizational units from user DN to group membership.
+
+   Each ou attribute of each RDN after the first RDN gives one
+   group, also in a multi-valued RDN (+). The group name is the
+   value as the server writes it in the DN, with its escapes, for
+   example a\,b or a\2Cb. A value that the group list cannot
+   carry, for example a value with a backslash at the end, makes
+   the answer FAIL.
 
    Default: unset
    LDAP_SKIP_STARTTLS
