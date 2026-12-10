@@ -47,6 +47,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -608,23 +609,58 @@ while time.monotonic() < end:
         self.assertIsNone(daemon.sock_diag_missing(socket.IPPROTO_UDP))
         self.assertIn("protocol 253", daemon.sock_diag_missing(253))
 
-    def test_port_with_many_sockets(self):
-        """The sockets of one port fill more than one sock_diag message on Linux."""
-        count = 200
+    def bind_one_port(self, count):
+        """count sockets on one port of 127.0.0.1, closed at cleanup."""
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         if soft < count + 100:
             if hard != resource.RLIM_INFINITY and hard < count + 100:
                 self.skipTest("open file limit %d" % hard)
             resource.setrlimit(resource.RLIMIT_NOFILE, (count + 100, hard))
             self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
-        port = None
+        socks, port = [], 0
         for _ in range(count):
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.addCleanup(s.close)
             self.share_port(s)
-            s.bind(("127.0.0.1", port or 0))
+            s.bind(("127.0.0.1", port))
             port = s.getsockname()[1]
+            socks.append(s)
+        return socks
+
+    def test_port_with_many_sockets(self):
+        """The sockets of one port fill more than one sock_diag message on Linux."""
+        count = 200
+        port = self.bind_one_port(count)[0].getsockname()[1]
         self.assertEqual(daemon.udp_sockets("127.0.0.1", port), [(None, 0)] * count)
+
+    def test_receive_queue_that_changes(self):
+        """Datagrams that arrive and are read between two dumps change only the receive queue, not the sockets."""
+        for count in (1, 200):
+            with self.subTest(count=count), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+                socks = self.bind_one_port(count)
+                port = socks[0].getsockname()[1]
+                client.sendto(b"x", ("127.0.0.1", port))
+                receiver = next(s for s in socks if s in select.select(socks, [], [], 5.0)[0])
+                receiver.setblocking(False)
+                stop = threading.Event()
+
+                def flow():
+                    while not stop.is_set():
+                        for _ in range(8):
+                            client.sendto(b"x", ("127.0.0.1", port))
+                        with contextlib.suppress(BlockingIOError):
+                            while True:
+                                receiver.recv(1)
+                thread = threading.Thread(target=flow)
+                thread.start()
+                try:
+                    deadline = time.monotonic() + 0.5
+                    while time.monotonic() < deadline:
+                        found = daemon.udp_sockets("127.0.0.1", port)
+                        self.assertEqual([remote for remote, _ in found], [None] * count)
+                finally:
+                    stop.set()
+                    thread.join()
 
     def test_each_listener_while_other_sockets_close(self):
         """/proc/net/udp comes in parts: a socket that closes before the read position moves the rest, and a row is lost."""
