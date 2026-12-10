@@ -940,7 +940,7 @@ static const char *tls_error_hint(struct context *ctx, int r, int sys_errno)
 }
 
 // After the ServerHello, a DTLS 1.3 client waits for a lost part of the flight (RFC 9147 5.8): send it again.
-// Only once for each datagram of the peer: its address is not verified.
+// Only once for each datagram of the peer while its address is not verified (dtls_peer_verified).
 static void dtls_timer(struct context *ctx, int cur __attribute__((unused)))
 {
     io_sched_del(ctx->io, ctx, (void *) dtls_timer);
@@ -958,7 +958,8 @@ static void dtls_timer_set(struct context *ctx)
     struct timeval tv;
     io_sched_del(ctx->io, ctx, (void *) dtls_timer);
     // not above another event, e.g. a cleanup() of users_inc()
-    if (ctx->udp && !ctx->dtls_retransmitted && io_sched_peek(ctx->io, ctx) == (void *) periodics_ctx && DTLSv1_get_timeout(ctx->tls, &tv))
+    if (ctx->udp && (ctx->dtls_peer_verified || !ctx->dtls_retransmitted) && io_sched_peek(ctx->io, ctx) == (void *) periodics_ctx
+	&& DTLSv1_get_timeout(ctx->tls, &tv))
 	io_sched_add(ctx->io, ctx, (void *) dtls_timer, tv.tv_sec, tv.tv_usec);
 }
 
