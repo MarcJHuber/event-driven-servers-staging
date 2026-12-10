@@ -3983,6 +3983,11 @@ static void parse_sshkey(struct sym *sym, tac_user *user)
 }
 #endif				// WITH_SSL
 
+static void free_config_tree(void *payload)
+{
+    RB_tree_delete(payload);
+}
+
 static void parse_user_attr(struct sym *sym, tac_user *user)
 {
     tac_realm *r = user->realm;
@@ -4155,7 +4160,7 @@ static void parse_user_attr(struct sym *sym, tac_user *user)
 	    if (!user->timespectable)
 		user->timespectable = init_timespec();
 	    parse_timespec(user->timespectable, sym);
-	    mem_add_free(user->mem, RB_tree_delete, user->timespectable);
+	    mem_add_free(user->mem, free_config_tree, user->timespectable);
 	    continue;
 	default:
 	    parse_error_expect(sym, S_member, S_valid, S_debug, S_message, S_password, S_enable, S_fallback_only, S_hushlogin, S_ssh_key_id,
@@ -5214,8 +5219,9 @@ static void parse_dacl(struct sym *sym, tac_realm *r)
     RB_insert(r->dacls, add_dacl(name, name_len, sym, r, mem_create(M_LIST)));
 }
 
-static void radix_drop1(radixtree_t *t)
+static void radix_drop1(void *payload)
 {
+    radixtree_t *t = payload;
     radix_drop(&t, NULL);
 }
 
@@ -5236,7 +5242,7 @@ static void parse_net(struct sym *sym, tac_realm *r, tac_user *user, tac_net *pa
 
     if (!*nettable) {
 	*nettable = RB_tree_new(compare_name, NULL);
-	mem_add_free(mem, RB_tree_delete, *nettable);
+	mem_add_free(mem, free_config_tree, *nettable);
     }
 
     net->line = sym->line;
@@ -5508,6 +5514,19 @@ int cfg_get_enable(tac_session *session, struct pwdat **p)
 	    }
     }
     return -1;
+}
+
+// free functions of mem_add_free(), which calls them as void (*)(void *)
+#ifdef WITH_PCRE2
+static void free_pcre2_code(void *p)
+{
+    pcre2_code_free(p);
+}
+#endif
+
+static void free_regex(void *p)
+{
+    regfree(p);
 }
 
 static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, tac_realm *realm, tac_user *user)
@@ -5867,7 +5886,7 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 			pcre2_get_error_message(errcode, buffer, sizeof(buffer));
 			parse_error(sym, "In PCRE2 expression /%s/ at offset %zu: %s", sym->buf, erroffset, buffer);
 		    }
-		    mem_add_free(mem, pcre2_code_free, m->s.rhs);
+		    mem_add_free(mem, free_pcre2_code, m->s.rhs);
 		    sym->flag_parse_pcre = 0;
 		    sym_get(sym);
 		    return p ? p : m;
@@ -5882,7 +5901,7 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 		    regerror(errcode, (regex_t *) m->s.rhs, e, sizeof(e));
 		    parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
 		}
-		mem_add_free(mem, regfree, m->s.rhs);
+		mem_add_free(mem, free_regex, m->s.rhs);
 		sym_get(sym);
 		return p ? p : m;
 	    }
