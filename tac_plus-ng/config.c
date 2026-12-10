@@ -4137,11 +4137,15 @@ static void parse_rewrite(struct sym *sym, tac_realm *r)
     parse(sym, S_closebra);
 }
 
-static void fixup_banner(struct log_item **li, char *file, int line)
+// "${message}${umessage}" at the end of each banner: one static list, so no host or user memory owns it
+static struct log_item banner_umessage = {.token = S_umessage };
+static struct log_item banner_end = {.token = S_message,.next = &banner_umessage };
+
+static void fixup_banner(struct log_item **li)
 {
     while (*li)
 	li = &(*li)->next;
-    *li = parse_log_format_inline("\"${message}${umessage}\"", file, line);
+    *li = &banner_end;
 }
 
 static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
@@ -4344,7 +4348,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	parse(sym, S_banner);
 	parse(sym, S_equal);
 	host->motd = parse_log_format(sym, mem);
-	fixup_banner(&host->motd, __FILE__, __LINE__);
+	fixup_banner(&host->motd);
 	return;
     case S_welcome:
 	sym_get(sym);
@@ -4353,11 +4357,11 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	    sym_get(sym);
 	    parse(sym, S_equal);
 	    host->welcome_banner_fallback = parse_log_format(sym, mem);
-	    fixup_banner(&host->welcome_banner_fallback, __FILE__, __LINE__);
+	    fixup_banner(&host->welcome_banner_fallback);
 	} else {
 	    parse(sym, S_equal);
 	    host->welcome_banner = parse_log_format(sym, mem);
-	    fixup_banner(&host->welcome_banner, __FILE__, __LINE__);
+	    fixup_banner(&host->welcome_banner);
 	}
 	return;
     case S_reject:
@@ -4365,7 +4369,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	parse(sym, S_banner);
 	parse(sym, S_equal);
 	host->reject_banner = parse_log_format(sym, mem);
-	fixup_banner(&host->reject_banner, __FILE__, __LINE__);
+	fixup_banner(&host->reject_banner);
 	return;
     case S_failed:
 	sym_get(sym);
@@ -4373,7 +4377,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	parse(sym, S_banner);
 	parse(sym, S_equal);
 	host->authfail_banner = parse_log_format(sym, mem);
-	fixup_banner(&host->authfail_banner, __FILE__, __LINE__);
+	fixup_banner(&host->authfail_banner);
 	return;
     case S_enable:
 	sym_get(sym);
@@ -6424,7 +6428,7 @@ static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int 
 	parse(sym, S_banner);
 	parse(sym, S_equal);
 	m->b.v = (char *) parse_log_format(sym, mem);
-	fixup_banner((struct log_item **) &m->b.v, __FILE__, __LINE__);
+	fixup_banner((struct log_item **) &m->b.v);
 	break;
 #ifdef WITH_PCRE2
     case S_rewrite:

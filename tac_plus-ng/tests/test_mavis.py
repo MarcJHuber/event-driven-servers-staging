@@ -1696,6 +1696,28 @@ class UserProfileWithSubProfile(DaemonTestCase):
             self.assertIn("User profiles may not contain sub profiles", f.read())
 
 
+BANNER_HOST = "127.0.0.6"
+BANNER_POLICY = """
+	device mavis6 {
+		address = %s
+		mavis backend = yes
+	}
+	user alice {
+		password pap = clear alicepw
+	}
+""" % BANNER_HOST
+# each banner line of a host profile gets "${message}${umessage}" at its end
+BANNER_PROFILE = "{ key = hostkey %s }" % " ".join(
+    '%s banner = "%s"' % (kind, kind) for kind in ("welcome", "motd", "reject", "failed authentication") for _ in range(25))
+
+
+def banner_host_logins(case, d, n):
+    """n logins from BANNER_HOST: each one is a new context and a new MAVIS host answer."""
+    for _ in range(n):
+        with d.connect(source=BANNER_HOST, key="hostkey") as c:
+            case.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+
+
 @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
 class MavisAnswerFreed(DaemonTestCase):
     """mavis_switch() and mavis_dacl_switch() freed the MAVIS answer only when a user took it, mavis_ctx_switch() never."""
@@ -1813,6 +1835,59 @@ class MavisAnswerFreed(DaemonTestCase):
         c.close()
         self.assertEqual([e["result"] for e in stub.requests(type="DACL")], ["ACK", "ACK", "NOTFOUND"])
         self.assertEqual(self.leaked_answers(d, worker), [])
+
+    @needs_loopback_net
+    def test_host_banners_are_freed_with_the_host(self):
+        d = self.start(BANNER_POLICY)
+        Stub(d).set(hosts={BANNER_HOST: BANNER_PROFILE})
+        worker = self.worker(d)
+        banner_host_logins(self, d, 3)
+        self.assertEqual(self.leaked_answers(d, worker, "fixup_banner"), [])
+
+
+def resident_bytes(pid):
+    """VmRSS of a process (Linux)."""
+    with open("/proc/%d/status" % pid) as f:
+        for line in f:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    raise AssertionError("no VmRSS for process %d" % pid)
+
+
+@needs_loopback_net
+@unittest.skipUnless(LINUX, "the memory of the worker is read from /proc")
+class BackendAnswerMemory(DaemonTestCase):
+    """The worker does not grow with each MAVIS host answer with banners.
+
+    The appended banner end had memory that nothing freed.
+    The growth is measured after a warm-up, so the caches of the allocator are full.
+    """
+
+    CONFIG = None
+    WARMUP = 1000
+    ROUNDS = 1000
+    LIMIT = 512 * 1024      # each answer kept 13 KB (BANNER_PROFILE): 12 MB in ROUNDS answers
+
+    def start(self, policy):
+        # without the quarantine of AddressSanitizer, freed memory is used again at once
+        with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "quarantine_size_mb=0"}):
+            return self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + policy + PERMIT)
+
+    def assertBounded(self, d, tactype, answers, *args):
+        """answers(self, d, *args, n) gives n MAVIS answers of tactype to the one worker of d."""
+        (worker,) = d.workers().items()
+        answers(self, d, *args, self.WARMUP)
+        before = resident_bytes(worker[0])
+        answers(self, d, *args, self.ROUNDS)
+        growth = resident_bytes(worker[0]) - before
+        self.assertEqual(d.workers(), dict([worker]))
+        self.assertEqual([e["result"] for e in Stub(d).requests(type=tactype)], ["ACK"] * (self.WARMUP + self.ROUNDS))
+        self.assertLess(growth, self.LIMIT, "the worker grew by %d bytes in %d answers" % (growth, self.ROUNDS))
+
+    def test_host_answers_with_banners(self):
+        d = self.start(BANNER_POLICY)
+        Stub(d).set(hosts={BANNER_HOST: BANNER_PROFILE})
+        self.assertBounded(d, "HOST", banner_host_logins)
 
 
 def crypt_hash(password):
