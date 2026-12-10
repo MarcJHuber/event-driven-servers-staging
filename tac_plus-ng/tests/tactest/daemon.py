@@ -446,18 +446,21 @@ def netstat_udp(rows, address, port):
 def sock_diag(address, port, protocol):
     """udp_sockets() for the IP protocol number protocol."""
     found, parts = _sock_diag_dump(address, port, protocol)
-    if parts == 1:
+    if parts <= 1:
         return found
+
+    def remotes(dump):     # the receive queue can change between two dumps, the sockets must not
+        return sorted((remote for remote, _ in dump), key=repr)
     for _ in range(10):     # the kernel let go of the lock between two parts: dump until two dumps agree
         again, _ = _sock_diag_dump(address, port, protocol)
-        if sorted(again, key=repr) == sorted(found, key=repr):
+        if remotes(again) == remotes(found):
             return again
         found = again
     raise DaemonError("the sockets of port %d changed in each of 10 sock_diag dumps" % port)
 
 
 def _sock_diag_dump(address, port, protocol):
-    """(sock_diag() list, number of recv() parts) of one dump."""
+    """(sock_diag() list, number of recv() parts with sockets of the port) of one dump."""
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
     size = 4 if family == socket.AF_INET else 16
     packed = socket.inet_pton(family, address)     # inet_ntop() gives one spelling of an IPv6 address only
@@ -468,14 +471,14 @@ def _sock_diag_dump(address, port, protocol):
     with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG) as nl:
         nl.send(struct.pack("=IHHII", 16 + len(req), SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, 1, 0) + req)
         while True:
-            data, offset = nl.recv(65536), 0
+            data, offset, listed = nl.recv(65536), 0, False
             while offset < len(data):
                 length, kind = struct.unpack_from("=IH", data, offset)
                 if kind == NLMSG_DONE:
                     error = -struct.unpack_from("=i", data, offset + 16)[0]
                     if error:   # for example no sock_diag handler for protocol
                         raise OSError(error, "sock_diag: %s" % os.strerror(error))
-                    return found, parts + 1
+                    return found, parts + listed
                 if kind == NLMSG_ERROR:
                     error = -struct.unpack_from("=i", data, offset + 16)[0]
                     raise OSError(error, "sock_diag: %s" % os.strerror(error))
@@ -483,11 +486,12 @@ def _sock_diag_dump(address, port, protocol):
                 src, dst = struct.unpack_from("16s16s", data, offset + 24)
                 remote_port, = struct.unpack_from("!H", data, offset + 22)
                 rqueue, = struct.unpack_from("=I", data, offset + 72)
+                listed = True
                 if src[:size] == packed:
                     remote = (socket.inet_ntop(family, dst[:size]), remote_port) if remote_port else None
                     found.append((remote, rqueue))
                 offset += (length + 3) & ~3
-            parts += 1
+            parts += listed
 
 
 @functools.cache
@@ -502,6 +506,79 @@ def sock_diag_missing(protocol):
             raise
         return "the kernel has no sock_diag for IP protocol %d (%s)" % (protocol, e)
     return None
+
+
+UNIX_DIAG_PEER, UNIX_DIAG_RQLEN, UDIAG_SHOW_PEER, UDIAG_SHOW_RQLEN = 2, 4, 0x04, 0x10
+
+
+def unix_socket(inode):
+    """(peer inode, receive queue) of the Unix socket inode, or None if there is none (Linux sock_diag)."""
+    # unix_diag_req: all states, this inode, no cookie
+    req = struct.pack("=BBHIIIII", socket.AF_UNIX, 0, 0, 0xFFFFFFFF, inode, UDIAG_SHOW_PEER | UDIAG_SHOW_RQLEN,
+                      0xFFFFFFFF, 0xFFFFFFFF)
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG) as nl:
+        nl.send(struct.pack("=IHHII", 16 + len(req), SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST, 1, 0) + req)
+        data = nl.recv(65536)
+    length, kind = struct.unpack_from("=IH", data)
+    if kind == NLMSG_ERROR:
+        error = -struct.unpack_from("=i", data, 16)[0]
+        if error == errno.ENOENT:
+            return None
+        raise OSError(error, "sock_diag: %s" % os.strerror(error))
+    attrs, offset = {}, 32      # after nlmsghdr and unix_diag_msg
+    while offset + 8 <= length:
+        size, attr = struct.unpack_from("=HH", data, offset)
+        attrs[attr] = struct.unpack_from("=I", data, offset + 4)[0]
+        offset += (size + 3) & ~3
+    return attrs.get(UNIX_DIAG_PEER, 0), attrs[UNIX_DIAG_RQLEN]
+
+
+def unix_diag_missing():
+    """Why unix_socket() cannot find a live Unix socket here, or None if it can."""
+    if not LINUX:
+        return "sock_diag is Linux only"
+    a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    with a, b:
+        if unix_socket(os.fstat(a.fileno()).st_ino) is None:
+            return "the kernel has no sock_diag for Unix sockets: it needs CONFIG_UNIX_DIAG"
+    return None
+
+
+def socket_inodes(pid):
+    """Inodes of the sockets among the open fds of pid."""
+    out = set()
+    for fd in os.listdir("/proc/%d/fd" % pid):
+        try:
+            target = os.readlink("/proc/%d/fd/%s" % (pid, fd))
+        except OSError:
+            continue
+        if target.startswith("socket:["):
+            out.add(int(target[8:-1]))
+    return out
+
+
+def spawnd_queue(master, worker):
+    """Bytes that spawnd (the master) sent to worker and the worker did not read yet (Linux)."""
+    peers = socket_inodes(master)
+    for inode in socket_inodes(worker):
+        found = unix_socket(inode)
+        if found and found[0] in peers:
+            return found[1]
+    raise DaemonError("worker %d has no Unix socket to spawnd %d" % (worker, master))
+
+
+def connections(pid):
+    """The connection count in the process title of spawnd or a worker."""
+    deadline = time.monotonic() + 1
+    while True:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            title = f.read()
+        m = re.search(rb": (\d+) connections?\b", title)
+        if m:
+            return int(m.group(1))
+        if time.monotonic() > deadline:
+            raise DaemonError("no connection count in the process title of %d: %r" % (pid, title.rstrip(b"\0")))
+        select.select([], [], [], 0.001)   # a read while setproctitle() writes can get a NUL for the count
 
 
 def command_rows(argv):

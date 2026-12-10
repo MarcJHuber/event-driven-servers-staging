@@ -42,6 +42,8 @@ Environment variables:
 LDAP_HOSTS
 	Space-separated list of LDAP URLs or IP addresses or hostnames
 	Examples: "ldap01 ldap02", "ldaps://ads01:636 ldaps://ads02:636"
+	Each new connection tries the servers in this order, each one time.
+	If no server accepts the connection, the request gets a backend error.
 
 LDAP_SCOPE
 	LDAP search scope (BASE, LEVEL, SUBTREE)
@@ -152,7 +154,7 @@ LDAP_SKIP_GROUPOFNAMES
 
 import os, sys, re, ldap3, time, datetime, socket, ssl
 from ldap3.utils.conv import escape_bytes, escape_filter_chars
-from mavis import (Mavis,
+from mavis import (Mavis, quote_list,
 	MAVIS_DOWN, MAVIS_FINAL,
 	AV_V_RESULT_OK, AV_V_RESULT_ERROR, AV_V_RESULT_FAIL,
 	AV_V_RESULT_NOTFOUND
@@ -228,6 +230,8 @@ servers = []
 for server in LDAP_HOSTS.split():
 	server_object = ldap3.Server(server, get_info=ldap3.DSA, tls=tls, connect_timeout=ldap_connect_timeout)
 	servers.append(server_object)
+# ldap3 waits POOLING_LOOP_TIMEOUT also after the last cycle of a ServerPool
+ldap3.set_config_parameter('POOLING_LOOP_TIMEOUT', 0)
 
 # Default to OpenLDAP: #######################################################
 conn = None
@@ -256,7 +260,8 @@ def ldap_bind(c):
 def ldap_connect(bind=True):
 	# no referrals: ldap3 binds to the referral host with the credentials of this connection, as ldapmavis-mt
 	# a pool for each connection: a ServerPool keeps a reference to each connection that used it
-	c = ldap3.Connection(ldap3.ServerPool(servers, ldap3.FIRST, active=True), receive_timeout=ldap_connect_timeout, auto_referrals=False)
+	# active=1: one try for each server, then a backend error (active=True waits until a server answers)
+	c = ldap3.Connection(ldap3.ServerPool(servers, ldap3.FIRST, active=1), receive_timeout=ldap_connect_timeout, auto_referrals=False)
 	try:
 		c.open(read_server_info=False)
 		if not c.server.ssl:
@@ -431,6 +436,13 @@ ad_error_codes = {
 	"773": "User must reset password.",
 	"775": "User account locked.",
 }
+
+# as av_list_set_malformed() of libmavis: a malformed list (a LF) and a FAIL; the daemon then permits nothing
+def list_refused(D, set_list, error):
+	print(error, file=sys.stderr)
+	set_list("\n")
+	D.password_mustchange(False)
+	D.write(MAVIS_FINAL, AV_V_RESULT_FAIL, None)
 
 def translate_ldap_error(conn):
 	m = data_regex.search(conn.result["message"])
@@ -643,7 +655,13 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 		TACMEMBER = [];
 
 		if L is not None:
-			D.set_memberof("\"" + "\",\"".join(L) + "\"")
+			try:
+				value = quote_list(D.user, "MEMBEROF", L)
+			except ValueError as e:
+				list_refused(D, D.set_memberof, e)
+				continue
+			if value:
+				D.set_memberof(value)
 			TACMEMBER.extend([memberof_regex.sub(r'\1', l) for l in L])
 		TACMEMBER.extend(entry[LDAP_TACMEMBER])
 
@@ -681,11 +699,17 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 			# GIDS comes from this lookup only; Mavis.write() does not send an empty value
 			D.set_gids(",".join(GIDS))
 
-		if len(TACMEMBER) > 0:
-			D.set_tacmember("\"" + "\",\"".join(TACMEMBER) + "\"")
+		try:
+			value = quote_list(D.user, "TACMEMBER", TACMEMBER)
+		except ValueError as e:
+			list_refused(D, D.set_tacmember, e)
+			continue
+		if value:
+			D.set_tacmember(value)
 
-		if len(entry.sshPublicKey) > 0:
-			D.set_sshpubkey("\"" + "\",\"".join(entry.sshPublicKey) + "\"")
+		value = quote_list(D.user, "SSHKEY", entry.sshPublicKey)
+		if value:
+			D.set_sshpubkey(value)
 
 		# the password change comes last: a failed group search leaves the old password
 		if D.is_tacplus_chpw:

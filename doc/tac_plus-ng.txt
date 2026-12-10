@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: a0e1bea3e7aa2b5a192b0e0568eb4aa770abbfa8 $
+   $Id: adfde5da753183a0238da0d6f5965fdba51526bc $
      __________________________________________________________
 
    Table of Contents
@@ -1985,8 +1985,8 @@ aaa authentication enable default group tacacs+ enable
        You can allow authorization for users unknown to the daemon
        to succeed (e.g. when logging in locally while the daemon
        is down or while initially configuring TACACS+ support and
-       messing up), and, optionally, or can enable this feature by
-       assigning a profile.
+       messing up). You can also assign a profile to these users.
+       This also enables the feature.
        This configuration will be accepted at realm level, too.
      __________________________________________________________
 
@@ -3238,6 +3238,13 @@ int async 1
 
    Map organizational units from user DN to group membership.
 
+   Each ou attribute of each RDN after the first RDN gives one
+   group, also in a multi-valued RDN (+). The group name is the
+   value as the server writes it in the DN, with its escapes, for
+   example a\,b or a\2Cb. A value that the group list cannot
+   carry, for example a value with a backslash at the end, makes
+   the answer FAIL.
+
    Default: unset
    LDAP_SKIP_STARTTLS
 
@@ -3249,6 +3256,11 @@ int async 1
    clear text, and the back-end logs the connection to the LDAP
    server has no TLS: the binds send the passwords in clear text.
    ldaps:// URLs still use TLS and give no warning.
+
+   ldapi:// URLs (a local Unix socket, e.g.
+   ldapi://%2Fvar%2Frun%2Fldapi) do not use TLS, with both values.
+   The back-end does not start TLS on them, and it gives no
+   warning: the binds do not go through the network.
 
    This changes the behavior: older versions used StartTLS only
    with USE_STARTTLS. USE_STARTTLS is no longer needed, because
@@ -3358,31 +3370,24 @@ setenv LDAP_OPT_X_TLS_CACERTFILE = "/path/to/ca.pem"
    30) for each result of a group search. Set LDAP_SIZELIMIT above
    the number of groups that one search can find.
 
-   StartTLS: on an ldap:// URL, ldapmavis-mt sends StartTLS as the
-   first request on each connection, before the binds. If the
-   server refuses StartTLS with an LDAP result code, the back-end
-   reads the root DSE without a bind. If the root DSE offers
-   StartTLS, the refusal is a backend error. If the root DSE does
-   not offer StartTLS, the back-end continues without TLS. A
-   failed TLS handshake is a backend error. Two variables change
-   this:
+   StartTLS: on an ldap:// URL, StartTLS is mandatory.
+   ldapmavis-mt sends StartTLS as the first request on each
+   connection, before the binds. A server that does not offer
+   StartTLS, a refused StartTLS and a failed TLS handshake are
+   backend errors, and the back-end closes that connection.
+   ldaps:// URLs do not use StartTLS.
 
-     * USE_STARTTLS (any value): StartTLS is mandatory, also if
-       the server does not offer it. A server that refuses
-       StartTLS then gives a backend error. A refusal and the root
-       DSE have no authentication, so a system in the path to the
-       server can send them. With USE_STARTTLS, such a refusal
-       stops the login, and the back-end does not send the
-       passwords in clear text.
-     * LDAP_SKIP_STARTTLS = 1: no StartTLS. The binds send the
-       passwords in clear text.
+   This changes the behavior of older versions. They continued
+   without TLS when the server refused StartTLS and its root DSE
+   did not offer StartTLS. A site that uses an ldap:// URL to a
+   server without StartTLS must set LDAP_SKIP_STARTTLS = 1 or
+   change to an ldaps:// URL. USE_STARTTLS is no longer necessary
+   for ldapmavis-mt, because StartTLS is the default.
 
-   ldapmavis-mt does not start if both are set. If the server
-   refuses StartTLS and does not let the back-end read the root
-   DSE without a bind, set one of them. When a connection has no
-   TLS before the bind, the back-end logs the connection to the
-   LDAP server has no TLS: the binds send the passwords in clear
-   text. ldaps:// URLs do not use StartTLS.
+   LDAP_SKIP_STARTTLS = 1: no StartTLS. For ldap:// URLs, the
+   binds send the passwords in clear text, and the back-end logs
+   the connection to the LDAP server has no TLS: the binds send
+   the passwords in clear text for each such connection.
      __________________________________________________________
 
 5.1.2. Python LDAP Backend
@@ -3478,8 +3483,29 @@ setenv LDAP_OPT_X_TLS_CACERTFILE = "/path/to/ca.pem"
    that is not a positive integer stops the back-end with a
    message on stderr.
 
+   For each new connection, the back-end tries the servers of
+   LDAP_HOSTS in their order, each one time. The try of a server
+   waits up to LDAP_CONNECT_TIMEOUT seconds for each address of
+   that server. Thus a server name with two addresses can wait two
+   times this value. If no server accepts the connection, the
+   request gets a back-end error. The next request tries all
+   servers again.
+
    An LDAP_NESTED_GROUP_DEPTH that is not a non-negative integer
    stops the back-end with a message on stderr.
+
+   The back-end writes TACMEMBER, MEMBEROF and SSHKEY as lists of
+   values in double quotes. A quoted value cannot contain a CR, LF
+   or NUL, or end with a backslash. A TACMEMBER or MEMBEROF value
+   that the list cannot carry makes the answer a failure with a
+   malformed list, and a message on stderr, as in ldapmavis-mt and
+   the Perl LDAP back-ends. The default LDAP_MEMBEROF_REGEX gives
+   such a value for a group DN with an escaped comma, for example
+   a\ for cn=a\,b. The back-end does not drop the group, and
+   tac_plus-ng permits nothing on such an answer, also not with
+   permit if-authenticated. A password change does not occur. A
+   SSHKEY value that the list cannot carry is skipped, with a
+   message on stderr.
      __________________________________________________________
 
 5.2. PAM back-end

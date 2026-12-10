@@ -337,29 +337,34 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     UNUSED_RESULT(setegid(mcx->gid));
     UNUSED_RESULT(seteuid(mcx->uid));
 
-    mkdir(mcx->hashfile_tmp, 0700);
-    mcx->hashfile_tmp[mcx->hashfile_offset + 3] = '/';
+    if (av_get(*ac, AV_A_PASSWORD_MUSTCHANGE)) {
+	// the next INFO asks the backend
+	unlink(mcx->hashfile);
+    } else {
+	mkdir(mcx->hashfile_tmp, 0700);
+	mcx->hashfile_tmp[mcx->hashfile_offset + 3] = '/';
 
-    int fn = open(mcx->hashfile_tmp, O_CREAT | O_WRONLY | O_TRUNC, 0600);
-    if (fn > -1) {
-	// av_array_to_char() writes a LF of a value as CR, av_char_to_array() reads it back as LF
-	fd_set set;
-	keep_set(&set);
-	size_t len = av_array_to_char_len(*ac) + sizeof(CACHE_END);
-	char *buf = Xcalloc(1, len);
-	int l = av_array_to_char(*ac, buf, len, &set);
-	int res = (l < 0);
-	if (!res) {
-	    memcpy(buf + l, CACHE_END, sizeof(CACHE_END) - 1);
-	    l += sizeof(CACHE_END) - 1;
-	    res = (l != Write(fn, buf, (size_t) l));
+	int fn = open(mcx->hashfile_tmp, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+	if (fn > -1) {
+	    // av_array_to_char() writes a LF of a value as CR, av_char_to_array() reads it back as LF
+	    fd_set set;
+	    keep_set(&set);
+	    size_t len = av_array_to_char_len(*ac) + sizeof(CACHE_END);
+	    char *buf = Xcalloc(1, len);
+	    int l = av_array_to_char(*ac, buf, len, &set);
+	    int res = (l < 0);
+	    if (!res) {
+		memcpy(buf + l, CACHE_END, sizeof(CACHE_END) - 1);
+		l += sizeof(CACHE_END) - 1;
+		res = (l != Write(fn, buf, (size_t) l));
+	    }
+	    free(buf);
+	    res |= (-1 == close(fn));
+	    if (res)
+		unlink(mcx->hashfile_tmp);
+	    else
+		rename(mcx->hashfile_tmp, mcx->hashfile);
 	}
-	free(buf);
-	res |= (-1 == close(fn));
-	if (res)
-	    unlink(mcx->hashfile_tmp);
-	else
-	    rename(mcx->hashfile_tmp, mcx->hashfile);
     }
 
     UNUSED_RESULT(seteuid(mcx->euid));

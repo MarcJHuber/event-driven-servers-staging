@@ -72,8 +72,8 @@ from .tacacs import Closed, Connection, Packet, ProtocolError
 __all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "SOURCE", "SUPPRESSIONS", "Closed", "Connection", "Daemon",
            "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "binary", "config", "cpu_seconds",
            "detect", "dns", "features", "ipv6_available", "local_address", "mavis_stub", "needs_loopback_net",
-           "needs_udp_diag", "prefix", "radius", "run_with_group_db", "sample", "sanitizers", "tacacs", "tls",
-           "udp_diag_missing"]
+           "needs_udp_diag", "needs_unix_diag", "prefix", "radius", "run_in_namespace", "run_with_group_db", "sample",
+           "sanitizers", "skip_without_namespace", "tacacs", "tls", "udp_diag_missing"]
 
 # top of the source tree: the samples, the RADIUS dictionary
 SOURCE = daemon.TOP
@@ -94,30 +94,66 @@ def udp_diag_missing():
     return missing and "%s: the kernel needs CONFIG_INET_UDP_DIAG" % missing
 
 
-def needs_udp_diag(test):
-    """Skip a test method or a test class where udp_diag_missing(); the probe runs when the test starts."""
-    def check(case):
-        missing = udp_diag_missing()
-        if missing:
-            case.skipTest(missing)
-    if isinstance(test, type):
-        set_up = test.setUp
+def _skip_where(missing):
+    """A decorator that skips a test method or a test class where missing() gives a reason.
 
-        def setUp(case):
+    The probe runs when the test starts.
+    """
+    def decorate(test):
+        def check(case):
+            reason = missing()
+            if reason:
+                case.skipTest(reason)
+        if isinstance(test, type):
+            set_up = test.setUp
+
+            def setUp(case):
+                check(case)
+                set_up(case)
+            test.setUp = setUp
+            return test
+
+        @functools.wraps(test)
+        def run(case, *args, **kw):
             check(case)
-            set_up(case)
-        test.setUp = setUp
-        return test
+            return test(case, *args, **kw)
+        return run
+    return decorate
 
-    @functools.wraps(test)
-    def run(case, *args, **kw):
-        check(case)
-        return test(case, *args, **kw)
-    return run
+
+needs_udp_diag = _skip_where(udp_diag_missing)
+# for a test that reads Unix sockets through daemon.unix_socket()
+needs_unix_diag = _skip_where(daemon.unix_diag_missing)
 
 
 # set in the namespace of run_with_group_db()
 GROUP_DB = "TACTEST_GROUP_DB"
+UNSHARE = ["unshare", "--user", "--mount", "--map-root-user"]
+
+
+def skip_without_namespace(test):
+    """test skips where no user and mount namespace can be made."""
+    probe = subprocess.run(UNSHARE + ["true"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           stdin=subprocess.DEVNULL, timeout=30, check=False)
+    if probe.returncode:
+        test.skipTest("no user and mount namespace here: " + probe.stdout.decode("utf-8", "replace").strip())
+
+
+def run_in_namespace(test, name, env, mount, pass_fds=()):
+    """Run the test name ("module.Class" or "module.Class.test") in a user and mount namespace, with env set.
+
+    mount: (source, target) of a bind mount in the namespace. The run must have one test, and that test must pass:
+    a skip fails. test skips where no such namespace can be made.
+    """
+    skip_without_namespace(test)
+    p = subprocess.run(UNSHARE + ["sh", "-c", 'mount --bind "$0" "$1" && shift && exec "$@"', *mount,
+                                  sys.executable, "-m", "unittest", "-v", name],
+                       cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                       env={**os.environ, **env, "TACTEST_PREFIX": prefix()}, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, check=False, pass_fds=pass_fds)
+    out = p.stdout.decode("utf-8", "replace")
+    test.assertEqual(p.returncode, 0, out)
+    test.assertRegex(out, r"\nRan 1 test in [^\n]+\n\nOK\s*\Z", out)
 
 
 def run_with_group_db(test, lines, name):
@@ -125,24 +161,13 @@ def run_with_group_db(test, lines, name):
 
     That class skips unless GROUP_DB is set. test skips where no such namespace can be made.
     """
-    unshare = ["unshare", "--user", "--mount", "--map-root-user"]
-    probe = subprocess.run(unshare + ["true"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           stdin=subprocess.DEVNULL, timeout=30, check=False)
-    if probe.returncode:
-        test.skipTest("no user and mount namespace here: " + probe.stdout.decode("utf-8", "replace").strip())
+    skip_without_namespace(test)
     tmp = tempfile.mkdtemp(prefix="tactest-group-")
     test.addCleanup(shutil.rmtree, tmp)
     db = os.path.join(tmp, "group")
     with open("/etc/group") as f, open(db, "w") as g:
         g.write(f.read() + lines)
-    p = subprocess.run(unshare + ["sh", "-c", 'mount --bind "$0" /etc/group && exec "$@"', db,
-                                  sys.executable, "-m", "unittest", "-v", name],
-                       cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                       env={**os.environ, GROUP_DB: "1", "TACTEST_PREFIX": prefix()}, stdin=subprocess.DEVNULL,
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, check=False)
-    out = p.stdout.decode("utf-8", "replace")
-    test.assertEqual(p.returncode, 0, out)
-    test.assertRegex(out, r"\nRan 1 test in [^\n]+\n\nOK\s*\Z", out)
+    run_in_namespace(test, name, {GROUP_DB: "1"}, (db, "/etc/group"))
 
 
 class _TrackingResult:

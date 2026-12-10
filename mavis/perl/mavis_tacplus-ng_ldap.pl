@@ -103,6 +103,8 @@ LDAP_SKIP_STARTTLS
 	   clear text, and a warning goes to stderr.
 	ldaps:// URLs do not use StartTLS. USE_STARTTLS is no longer
 	needed, because StartTLS is the default.
+	ldapi:// URLs (a local Unix socket) use no TLS and give no
+	warning, also with LDAP_SKIP_STARTTLS=0.
 	Default: 0
 
 FLAG_FALLTHROUGH
@@ -623,8 +625,13 @@ retry_once:
 		push @M, @$val if $val;
 
 		if (defined $LDAP_TACMEMBER_MAP_OU) {
-			for my $ou (split(/,/, $authdn)) {
-				push @M, $1 if $ou =~ /^ou=(.+)$/i;
+			# as ldapmavis-mt: skip the RDN of the entry, then each attribute of each RDN, in the LDAP spelling
+			my $parent = 0;
+			while ($authdn =~ /\G((?:\\.|\\\z|[^\\,+])*)([,+]|\z)/gcs) {
+				my ($ava, $separator) = ($1, $2);
+				push @M, $1 if $parent && $ava =~ /^ou=(.*)\z/is;
+				last if $separator eq '';
+				$parent = 1 if $separator eq ',';
 			}
 		}
 

@@ -29,15 +29,18 @@ import ssl
 import string
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 import unittest.mock
+import urllib.parse
 from typing import ClassVar
 
-from tactest import LINUX, DaemonTestCase, Stub, ipv6_available, prefix, tls
+from tactest import LINUX, DaemonTestCase, Stub, config, ipv6_available, prefix, tls
 from tactest.daemon import features, free_port, sanitizer_env, sanitizers
+from test_tac_plus import MAVIS_BACKEND, TAC_PLUS
 
 SLAPD = shutil.which("slapd") or "/usr/sbin/slapd"
 SCHEMA_DIRS = ("/etc/ldap/schema", "/etc/openldap/schema")
@@ -66,6 +69,7 @@ ALICE, BOB, DAVE = (f"uid={uid},ou=people,{BASE}" for uid in ("alice", "bob", "d
 QUOTE_GROUP = 'cn=q\\"r,ou=groups,' + BASE
 COMMA_GROUP = 'cn=a\\,b,ou=groups,' + BASE
 BLOCKED_GROUP = 'cn=c\\,d,ou=groups,' + BASE
+ESCAPED_GROUP = 'cn=e\\,f,ou=groups,' + BASE
 # memberOf as in Active Directory (OpenLDAP has it only with the memberof overlay), sshPublicKey as in openssh-lpk
 EXTRA_SCHEMA = """\
 attributetype ( 1.2.840.113556.1.2.102 NAME 'memberOf' SUP distinguishedName )
@@ -96,6 +100,8 @@ runpy.run_path(script, run_name="__main__")
 TLS_OR_BIND = re.compile(r'conn=(\d+) (?:fd=\d+ (TLS) established|op=\d+ BIND dn="([^"]*)" method=128)')
 # an acl for Slapd: the root DSE without supportedExtension, so the server does not offer password modify (RFC 3062)
 NO_PASSWORD_MODIFY = 'access to dn.base="" attrs=supportedExtension by * none\n'
+# slapd -d 256 logs 'conn=1000 op=0 EXT oid=1.3.6.1.4.1.1466.20037' for a StartTLS request
+START_TLS_OID = "1.3.6.1.4.1.1466.20037"
 
 ACCESS = """\
 access to attrs=userPassword by self write by anonymous auth by * none
@@ -321,8 +327,21 @@ cn: Pete
 sn: Pete
 userPassword: petepw
 sshPublicKey:: $pete_key
+
+dn: $escaped_group
+objectClass: organizationalRole
+cn: e,f
+
+dn: uid=kiri,ou=people,$base
+objectClass: inetOrgPerson
+objectClass: extensibleObject
+uid: kiri
+cn: Kiri
+sn: Kiri
+userPassword: kiripw
+memberOf: $escaped_group
 """).substitute(base=BASE, reader=READER, staff=STAFF, quote_group=QUOTE_GROUP, comma_group=COMMA_GROUP,
-               blocked_group=BLOCKED_GROUP, nina_key=NINA_KEY,
+               blocked_group=BLOCKED_GROUP, escaped_group=ESCAPED_GROUP, nina_key=NINA_KEY,
                pete_key=base64.b64encode(PETE_KEY.encode()).decode())
 
 # for start(ldif=...): kim is a posixAccount in the group users (1000), and in netadmins (1001) by memberUid
@@ -561,15 +580,18 @@ class Slapd:
     """slapd on 127.0.0.1, configuration and database in directory/"slapd data" (the blank tests the quoting)."""
 
     def __init__(self, directory, entries="", tls="", starttls=False, root_dse="by * read", access=ACCESS, *, acl="",
-                 sizelimit="unlimited", addr="127.0.0.1", database="", modules_more=""):
+                 sizelimit="unlimited", addr="127.0.0.1", database="", modules_more="", ldapi=False):
         """entries: more LDIF entries; tls: TLS lines for slapd.conf, with them slapd listens on ldaps:// only, or on
         ldap:// for StartTLS; root_dse: the "by" clauses of the root DSE.
 
         access: the global access lines of slapd.conf; acl, sizelimit: see slapd.conf. addr: the server address.
         database: more lines for the database section, for example limits; modules_more: more module lines.
+        ldapi: also listen on a Unix socket.
         """
         self.scheme = "ldaps" if tls and not starttls else "ldap"
         self.addr = addr
+        # a short directory: the path of a Unix socket has a limit of about 100 bytes
+        self.ldapi_dir = tempfile.mkdtemp(prefix="ldapi-") if ldapi else None
         directory = os.path.join(directory, "slapd data")
         os.mkdir(directory)
         self.dir = directory
@@ -605,25 +627,44 @@ class Slapd:
         host = f"[{self.addr}]" if ":" in self.addr else self.addr
         return f"{self.scheme}://{host}:{self.port}"
 
-    def start(self):
-        """Start slapd; a restart keeps the port."""
-        if self.port is None:
+    @property
+    def ldapi_url(self):
+        return "ldapi://" + urllib.parse.quote(os.path.join(self.ldapi_dir, "s"), safe="")
+
+    def start(self, port=None):
+        """Start slapd; a restart keeps the port.
+
+        port: a port that free_port() gave before, for a slapd that starts after its clients know the URL.
+        """
+        if port:
+            self.port = port
+        elif self.port is None:
             self.port = free_port(self.addr)
         with open(self.log, "ab") as log:
             # -d keeps slapd in the foreground; 256 logs the connections and operations
-            self.proc = subprocess.Popen([SLAPD, "-d", "256", "-h", self.url + "/", "-f", self.conf],
+            urls = self.url + "/" + (" " + self.ldapi_url if self.ldapi_dir else "")
+            self.proc = subprocess.Popen([SLAPD, "-d", "256", "-h", urls, "-f", self.conf],
                                          stdout=log, stderr=log, stdin=subprocess.DEVNULL)
         deadline = time.monotonic() + START_TIMEOUT
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 break
-            with socket.socket(socket.AF_INET6 if ":" in self.addr else socket.AF_INET) as s:
-                if s.connect_ex((self.addr, self.port)) == 0:
-                    return
+            if self.accepts():
+                return
             select.select([], [], [], 0.05)
         self.stop()
         with open(self.log, errors="replace") as f:
             raise AssertionError(f"slapd did not start on {self.url}:\n{f.read()[-3000:]}")
+
+    def accepts(self):
+        """The TCP listener and, with ldapi, the Unix socket accept a connection."""
+        with socket.socket(socket.AF_INET6 if ":" in self.addr else socket.AF_INET) as s:
+            if s.connect_ex((self.addr, self.port)):
+                return False
+        if not self.ldapi_dir:
+            return True
+        with socket.socket(socket.AF_UNIX) as s:
+            return s.connect_ex(os.path.join(self.ldapi_dir, "s")) == 0
 
     def open_connections(self):
         """The IDs of the client connections that slapd accepted and did not close, from its log."""
@@ -653,6 +694,8 @@ class Slapd:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
+        if self.ldapi_dir:
+            shutil.rmtree(self.ldapi_dir, ignore_errors=True)
 
 
 def ber(tag, *parts):
@@ -752,6 +795,75 @@ class StartTlsPeer:
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+        self.sock.close()
+
+
+class DropPeer:
+    """An LDAP peer on ldap:// that accepts StartTLS and closes the connection after it found alice.
+
+    binds lists (DN, password, TLS) of each bind. A search with base "" gets an empty root DSE, a search for
+    inetOrgPerson gets alice, any other search gets no entry.
+    """
+
+    ALICE = ber(0x64, ber(0x04, f"uid=alice,ou=people,{BASE}".encode()), ber(0x30))
+
+    def __init__(self, ca):
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(*ca.server)
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.url = f"ldap://127.0.0.1:{self.sock.getsockname()[1]}"
+        self.binds = []
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
+
+    def serve(self, conn):
+        data, over_tls = b"", False
+        try:
+            while True:
+                element = ber_split(data)
+                if element is None:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        return
+                    data += chunk
+                    continue
+                _, message, data = element
+                _, msgid, op = ber_split(message)
+                msgid = ber(0x02, msgid)
+                tag, value, _ = ber_split(op)
+                fields = []
+                while value and ber_split(value):
+                    _, field, value = ber_split(value)
+                    fields.append(field)
+                if tag == 0x42:  # unbind
+                    return
+                if tag == 0x60:  # bind: version, name, simple password
+                    self.binds.append((fields[1].decode(), fields[2].decode(), over_tls))
+                    conn.sendall(ber(0x30, msgid, ber(0x61, StartTlsPeer.SUCCESS)))
+                elif tag == 0x63:  # search: base, scope, deref, size, time, types only, filter, attributes
+                    entry = ber(0x64, ber(0x04), ber(0x30)) if not fields[0] else \
+                        self.ALICE if b"inetOrgPerson" in fields[6] else b""
+                    conn.sendall((ber(0x30, msgid, entry) if entry else b"") +
+                                 ber(0x30, msgid, ber(0x65, StartTlsPeer.SUCCESS)))
+                    if entry == self.ALICE:
+                        return
+                elif tag == 0x77:  # extended: StartTLS
+                    conn.sendall(ber(0x30, msgid, ber(0x78, StartTlsPeer.SUCCESS, ber(0x8A, b"1.3.6.1.4.1.1466.20037"))))
+                    conn = self.context.wrap_socket(conn, server_side=True)
+                    over_tls = True
+        except (OSError, ssl.SSLError):
+            return
+        finally:
+            conn.close()
+
+    def stop(self):
         self.sock.close()
 
 
@@ -1087,7 +1199,7 @@ class PolicyTemplate(string.Template):
 
 
 POLICY_GROUPS = {"quote_group": slapd_arg(QUOTE_GROUP), "comma_group": slapd_arg(COMMA_GROUP),
-                 "blocked_group": slapd_arg(BLOCKED_GROUP)}
+                 "blocked_group": slapd_arg(BLOCKED_GROUP), "escaped_group": slapd_arg(ESCAPED_GROUP)}
 POLICY = PolicyTemplate("""
 $module
 	user backend = mavis
@@ -1104,6 +1216,7 @@ $module
 	group ops { }
 	group people { }
 	group dev { }
+	group e { }
 	ruleset {
 		rule ou {
 			script { if (member == ops && member == people) { motd banner = "ops in people\\n" permit } }
@@ -1154,6 +1267,15 @@ $module
 		rule comma {
 			script { if (memberof == $comma_group) { motd banner = "comma\\n" permit } }
 		}
+		rule escaped_e {
+			script { if (memberof == $escaped_group && member == e) { motd banner = "escaped, member e\\n" permit } }
+		}
+		rule escaped {
+			script { if (memberof == $escaped_group) { motd banner = "escaped\\n" permit } }
+		}
+		rule empty {
+			script { if (memberof == "") { motd banner = "empty\\n" permit } }
+		}
 		rule staff {
 			script { if (memberof == "$staff") { motd banner = "staff\\n" permit } }
 		}
@@ -1189,6 +1311,17 @@ class LdapHarness:
         return (f"TLSCACertificateFile {slapd_arg(ca.cert)}\nTLSCertificateFile {slapd_arg(cert)}\n"
                 f"TLSCertificateKeyFile {slapd_arg(key)}\n{more}")
 
+    def ldapi_slapd(self):
+        """slapd without TLS on ldap:// and ldapi://; it refuses simple binds without TLS, except on ldapi://."""
+        return self.slapd(tls="security simple_bind=1\n", starttls=True, ldapi=True)
+
+    def assert_ldapi_binds(self, slapd, stderr):
+        """The binds had no TLS and no StartTLS was tried; stderr of the back-end has no clear text warning."""
+        self.assertIn((READER, False), slapd.binds())
+        with open(slapd.log, errors="replace") as f:
+            self.assertNotIn(START_TLS_OID, f.read())
+        self.assertNotIn(CLEAR_TEXT_WARNING, stderr)
+
     def certificate_cases(self, starttls):
         """(case, slapd, TLS_OPTIONS, passes, log) for the check of the server certificate by a Perl back-end.
 
@@ -1222,12 +1355,13 @@ class LdapHarness:
         return cases
 
     def slapd(self, ldif="", tls="", starttls=False, root_dse="by * read", access=ACCESS, *, acl="",
-              sizelimit="unlimited", addr="127.0.0.1", database=""):
-        """A running slapd; ldif: more entries, tls, starttls, root_dse, access, acl, sizelimit, addr, database: see
-        Slapd."""
+              sizelimit="unlimited", addr="127.0.0.1", database="", ldapi=False):
+        """A running slapd; ldif: more entries, tls, starttls, root_dse, access, acl, sizelimit, addr, database, ldapi:
+        see Slapd."""
         # a directory of its own for every slapd: a test may start more than one
         slapd = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))), ldif,
-                      tls, starttls, root_dse, access, acl=acl, sizelimit=sizelimit, addr=addr, database=database)
+                      tls, starttls, root_dse, access, acl=acl, sizelimit=sizelimit, addr=addr, database=database,
+                      ldapi=ldapi)
         self.addCleanup(slapd.stop)
         slapd.start()
         return slapd
@@ -1269,7 +1403,7 @@ class LdapTests(LdapHarness):
         """
         for name, env in (("STARTTLS", self.STARTTLS), ("default", {})):
             with self.subTest(name):
-                peer = StartTlsPeer()
+                peer = StartTlsPeer(offer=False)
                 self.addCleanup(peer.stop)
                 extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", **env})
                 d = self.start_daemon(POLICY.substitute(module=self.module(peer.url, extra), staff=STAFF, base=BASE,
@@ -2008,9 +2142,7 @@ class LdapCompleteGroupTests:
                               database=f'overlay ppolicy\nppolicy_default "cn=default,ou=policies,{BASE}"')
                 self.addCleanup(slapd.stop)
                 slapd.start()
-                env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw"}
-                if isinstance(self, LdapPerl):
-                    env["LDAP_SKIP_STARTTLS"] = "1"
+                env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"}
                 d = self.start_daemon(POLICY.substitute(module=self.module(slapd.url, setenv(env)), staff=STAFF, base=BASE,
                                                         last=WIDE - 1))
                 with d.connect() as c:
@@ -2090,7 +2222,8 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
     TELLS_EXPIRY = False
     LITERAL_STAR_USER = "PASS"
     NO_CHECK = (("LDAP_OPT_X_TLS_REQUIRE_CERT", "LDAP_OPT_X_TLS_NEVER"),)
-    STARTTLS: ClassVar = {"USE_STARTTLS": "1"}
+    # StartTLS is mandatory by default; None keeps the LDAP_SKIP_STARTTLS=1 of start() away
+    STARTTLS: ClassVar = {"LDAP_SKIP_STARTTLS": None}
 
     @staticmethod
     def TRUST(cafile):
@@ -2101,6 +2234,29 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
     def module(self, url, extra):
         return MODULE.substitute(module="external-mt", url=url, base=BASE, uid="%s", extra=extra,
                                  exec=f'{slapd_arg(self.exe)} "ldapmavis-mt"')
+
+    def start(self, ldif="", policy="", tls="", starttls=False, **env):
+        """As LdapTests.start; for a slapd without TLS the back-end gets LDAP_SKIP_STARTTLS=1, unless env sets it."""
+        if not tls:
+            env.setdefault("LDAP_SKIP_STARTTLS", "1")
+        return super().start(ldif, policy, tls, starttls, **env)
+
+    @unittest.skipUnless(TAC_PLUS, "no tac_plus in the installation under test")
+    def test_legacy_password_change_with_an_expired_ldap_password(self):
+        slapd = self.slapd()
+        env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"}  # slapd without TLS, as in start()
+        body = self.module(slapd.url, setenv(env)) + MAVIS_BACKEND
+        d = self.start_daemon(body, program="tac_plus", template=config.TAC_PLUS)
+        with d.connect() as c:
+            self.assertEqual(c.pap("frank", "frankpw").status_name, "FAIL")
+        with d.connect() as c:
+            r = c.ascii_login("frank", "frankpw", data=["frankpw", "newpw", "newpw"])
+        self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"], r)
+        with d.connect() as c:
+            session = c.session()
+            r = session.dialog(session.start(user="frank", action=2),
+                               {"GETDATA": ["newpw"], "GETPASS": ["nextpw", "nextpw"]})
+        self.assertEqual(r.statuses, ["GETDATA", "GETPASS", "GETPASS", "PASS"], r)
 
     def capture_stderr(self, name):
         """The next start() runs ldapmavis-mt through a script that writes its stderr to the file name.
@@ -2166,65 +2322,36 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
             self.assert_clear_text_warning(log, True)
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
-    def test_starttls_first_offered(self):
-        """Without USE_STARTTLS: StartTLS is also the first request, before the root DSE."""
-        log = self.capture_stderr("offered")
-        slapd, proxy, d = self.start_starttls_proxy(self.ca())
-        self.assert_login(d, "PASS")
-        self.assert_starttls_first(proxy)
-        self.assertTrue(slapd.binds())
-        self.assertEqual([dn for dn, over_tls in slapd.binds() if not over_tls], [])
-        self.assert_clear_text_warning(log, False)
-
-    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_starttls_unsupported(self):
-        """A server that refuses StartTLS: clear text with a warning; with USE_STARTTLS a backend error."""
-        ca = self.ca()
-        with self.subTest("offered"):
-            log = self.capture_stderr("unsupported")
-            slapd, proxy, d = self.start_starttls_proxy(ca, unsupported=True)
-            self.assert_login(d, "PASS")
-            self.assert_starttls_first(proxy)
-            self.assertIn((READER, False), slapd.binds())
-            self.assert_clear_text_warning(log, True)
-            self.assert_refusal_logged(log)
-        with self.subTest("USE_STARTTLS"):
-            log = self.capture_stderr("unsupported-required")
-            slapd, proxy, d = self.start_starttls_proxy(ca, unsupported=True, **self.STARTTLS)
-            self.assert_login(d, "FAIL")
-            self.assert_starttls_first(proxy)
-            self.assertEqual(slapd.binds(), [])
-            self.assert_clear_text_warning(log, False)
-            self.assert_refusal_logged(log)
-
-    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
-    def test_starttls_refused_root_dse_error(self):
-        """A refused StartTLS and a root DSE that the server refuses before a bind: a backend error with a hint."""
-        log = self.capture_stderr("root-dse")
-        slapd, proxy, d = self.start_starttls_proxy(self.ca(), unsupported=True, more="require authc\n")
+        """A server that refuses StartTLS: a backend error, no bind; the back-end does not read the root DSE."""
+        log = self.capture_stderr("unsupported")
+        slapd, proxy, d = self.start_starttls_proxy(self.ca(), unsupported=True)
         self.assert_login(d, "FAIL")
+        self.assert_starttls_first(proxy)
+        self.assertNotIn(0x63, [op for ops in proxy.ops for op in ops])
         self.assertEqual(slapd.binds(), [])
-        with open(log, errors="replace") as f:
-            self.assertIn("(set USE_STARTTLS=1 or LDAP_SKIP_STARTTLS=1)", f.read())
         self.assert_clear_text_warning(log, False)
+        self.assert_refusal_logged(log)
 
-    def test_starttls_offered_and_refused(self):
-        """A root DSE that offers StartTLS and a refused StartTLS (as AD without a certificate): a backend error."""
-        log = self.capture_stderr("offered-refused")
-        peer = AdPeer(offer=True)
-        peer.down = False
-        self.addCleanup(peer.stop)
-        extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw"})
-        d = self.start_daemon(POLICY.substitute(module=self.module(peer.url, extra), staff=STAFF, base=BASE,
-                                                last=WIDE - 1))
-        self.assert_login(d, "FAIL")
-        # StartTLS first, then the root DSE; no bind
-        self.assertEqual(peer.ops[0], 0x77)
-        self.assertIn(0x63, peer.ops)
-        self.assertNotIn(0x60, peer.ops)
-        with open(log, errors="replace") as f:
-            self.assertIn("StartTLS: Server is unavailable: Error initializing SSL/TLS", f.read())
-        self.assert_clear_text_warning(log, False)
+    def test_starttls_refused(self):
+        """A refused StartTLS (as AD without a certificate): a backend error, also if the root DSE offers StartTLS."""
+        for offer in (False, True):
+            with self.subTest(offer=offer):
+                log = self.capture_stderr(f"refused-{offer}")
+                peer = AdPeer(offer=offer)
+                peer.down = False
+                self.addCleanup(peer.stop)
+                extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw"})
+                d = self.start_daemon(POLICY.substitute(module=self.module(peer.url, extra), staff=STAFF, base=BASE,
+                                                        last=WIDE - 1))
+                self.assert_login(d, "FAIL")
+                # StartTLS first; no root DSE and no bind
+                self.assertEqual(peer.ops[0], 0x77)
+                self.assertNotIn(0x63, peer.ops)
+                self.assertNotIn(0x60, peer.ops)
+                with open(log, errors="replace") as f:
+                    self.assertIn("StartTLS: Server is unavailable: Error initializing SSL/TLS", f.read())
+                self.assert_clear_text_warning(log, False)
 
     def assert_refusal_logged(self, log):
         with open(log, errors="replace") as f:
@@ -2238,16 +2365,88 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
         self.assert_login(d, "PASS")
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
-    def test_clear_text_warning(self):
-        """A connection without TLS gives a warning on stderr before the bind; ldaps:// gives none."""
-        log = self.capture_stderr("ldap")
-        _, d = self.start()
+    def test_starttls_without_root_dse(self):
+        """StartTLS also when the server refuses the root DSE before a bind: the back-end does not read it first."""
+        ca = self.ca()
+        slapd, d = self.start(tls=self.ldaps(ca, "require authc\nsecurity simple_bind=1\n"), starttls=True,
+                              LDAP_OPT_X_TLS_CACERTFILE=ca.cert)
         self.assert_login(d, "PASS")
+        self.assertTrue(slapd.binds())
+        self.assertEqual([dn for dn, over_tls in slapd.binds() if not over_tls], [])
+
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_lost_tls_connection(self):
+        """The server closes the TLS connection before the bind of the user: that bind does not go in clear text."""
+        ca = self.ca()
+        peer = DropPeer(ca)
+        self.addCleanup(peer.stop)
+        module = self.module(peer.url, setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", **self.TRUST(ca.cert)}))
+        d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+        self.assertEqual(self.login(d), "FAIL")
+        # the first bind of LDAP_USER is the one at the start of ldapmavis-mt
+        self.assertEqual(peer.binds, [(READER, "readerpw", True)] * 2)
+
+    def test_failed_service_bind(self):
+        """A failed bind of LDAP_USER is a backend error, also in the request that reads the root DSE first.
+
+        The peer is down at the start, so the first request after it reads the root DSE. The peer allows
+        anonymous searches and finds alice. The test speaks the external-mt protocol to ldapmavis-mt itself.
+        """
+        peer = AdPeer()
+        self.addCleanup(peer.stop)
+        env = {**sanitizer_env(), "LDAP_HOSTS": peer.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
+               "LDAP_PASSWD": "wrong", "LDAP_SKIP_STARTTLS": "1"}
+        with subprocess.Popen([LDAPMAVIS], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              env=env) as p:
+            watchdog = threading.Timer(60, p.kill)
+            watchdog.start()
+            try:
+                for down in (True, False, False):
+                    peer.down = down
+                    body = b"4 alice\n8 alicepw\n21 serial\n49 AUTH\n\n"
+                    p.stdin.write(struct.pack("!III", 0x4d610001, len(body), 0) + body)
+                    p.stdin.flush()
+                    header = p.stdout.read(12)
+                    self.assertEqual(len(header), 12, "no reply, the backend exited")
+                    reply = p.stdout.read(struct.unpack("!III", header)[1])
+                    self.assertRegex(reply, rb"(?m)^6 ERR$", f"down={down}")
+            finally:
+                watchdog.cancel()
+                p.kill()
+
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_url_list(self):
+        """LDAP_HOSTS with ldaps:// and ldap://: the URL that answers decides if StartTLS runs."""
+        ca = self.ca()
+        closed = free_port("127.0.0.1")
+        for scheme, starttls in (("ldaps", True), ("ldap", False)):
+            with self.subTest(first=scheme):
+                slapd = self.slapd(tls=self.ldaps(ca, "security simple_bind=1\n"), starttls=starttls)
+                module = self.module(f"{scheme}://127.0.0.1:{closed} {slapd.url}", setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", **self.TRUST(ca.cert)}))
+                d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+                self.assert_login(d, "PASS")
+                self.assertTrue(slapd.binds())
+                self.assertEqual([dn for dn, over_tls in slapd.binds() if not over_tls], [])
+
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_clear_text_warning(self):
+        """LDAP_SKIP_STARTTLS=1 binds in clear text and gives a warning on stderr before the bind; ldaps:// gives none."""
+        log = self.capture_stderr("ldap")
+        slapd, d = self.start(LDAP_SKIP_STARTTLS="1")
+        self.assert_login(d, "PASS")
+        self.assertIn((READER, False), slapd.binds())
         self.assert_clear_text_warning(log, True)
         ca = self.ca()
         log = self.capture_stderr("ldaps")
         _, d = self.start(tls=self.ldaps(ca), LDAP_OPT_X_TLS_CACERTFILE=ca.cert)
         self.assert_login(d, "PASS")
+        self.assert_clear_text_warning(log, False)
+        # LDAP_SKIP_STARTTLS=1 does not change ldaps://
+        log = self.capture_stderr("ldaps-skip")
+        slapd, d = self.start(tls=self.ldaps(ca), LDAP_OPT_X_TLS_CACERTFILE=ca.cert, LDAP_SKIP_STARTTLS="1")
+        self.assert_login(d, "PASS")
+        self.assertTrue(slapd.binds())
+        self.assertEqual([dn for dn, over_tls in slapd.binds() if not over_tls], [])
         self.assert_clear_text_warning(log, False)
 
     @unittest.skipUnless(LINUX, "the open files of the back-end are found through /proc")
@@ -2286,7 +2485,7 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
                 proxy = HoldingProxy(slapd.port, f"cn=late-slow,ou=groups,{BASE}")
                 self.addCleanup(proxy.close)
                 module = self.module(proxy.url, setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw",
-                                                        "LDAP_TIMEOUT": "1"}))
+                                                        "LDAP_TIMEOUT": "1", "LDAP_SKIP_STARTTLS": "1"}))
                 d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
                 with d.connect(timeout=30.0) as c:
                     r = c.ascii_login("late", "latepw")
@@ -2297,9 +2496,10 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
 
     def ask(self, slapd, requests, url=None, **more):
         """The answers of ldapmavis-mt (external-mt protocol) to requests, each a dict of attribute number and value;
-        url: instead of slapd; more: environment (None: not set)."""
+        url: instead of slapd; more: environment (None: not set). The peers have no TLS: LDAP_SKIP_STARTTLS=1."""
         env = {**sanitizer_env(), "LDAP_HOSTS": url or slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
-               "LDAP_PASSWD": "readerpw", "LDAP_FILTER": "(&(objectClass=inetOrgPerson)(uid=%s))", **more}
+               "LDAP_PASSWD": "readerpw", "LDAP_FILTER": "(&(objectClass=inetOrgPerson)(uid=%s))",
+               "LDAP_SKIP_STARTTLS": "1", **more}
         env = {k: v for k, v in env.items() if v is not None}
         answers = []
         with subprocess.Popen([LDAPMAVIS], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -2334,7 +2534,7 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
         """A password change with a wrong old password: NAK and MAVIS_FINAL, so no next module gets the request."""
         slapd = self.slapd()
         env = {**sanitizer_env(), "LDAP_HOSTS": slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
-               "LDAP_PASSWD": "readerpw"}
+               "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"}
         with subprocess.Popen([LDAPMAVIS], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               env=env) as p:
             watchdog = threading.Timer(60, p.kill)
@@ -2482,7 +2682,7 @@ echo $? >status.$$ && mv status.$$ exited.$$
         """
         slapd = self.slapd()
         env = {**sanitizer_env(), "LDAP_HOSTS": slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
-               "LDAP_PASSWD": "readerpw"}
+               "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"}
         with subprocess.Popen([LDAPMAVIS], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               env=env) as p:
             watchdog = threading.Timer(60, p.kill)
@@ -2547,7 +2747,8 @@ echo $? >status.$$ && mv status.$$ exited.$$
                 self.addCleanup(peer.stop)
                 module = (f'\tmavis module = external-mt {{\n\t\tsetenv LDAP_HOSTS = "{peer.url}"\n'
                           f'\t\tsetenv LDAP_BASE = "{BASE}"\n\t\tsetenv LDAP_USER = "{READER}"\n'
-                          f'\t\tsetenv LDAP_PASSWD = "readerpw"\n{env}\t\texec = "{LDAPMAVIS}" "ldapmavis-mt"\n\t}}\n')
+                          f'\t\tsetenv LDAP_PASSWD = "readerpw"\n\t\tsetenv LDAP_SKIP_STARTTLS = "1"\n'
+                          f'{env}\t\texec = "{LDAPMAVIS}" "ldapmavis-mt"\n\t}}\n')
                 # no authentication fallback: the backend error is an ERROR, and the next login asks the backend again
                 d = self.start_daemon(module + "\tuser backend = mavis\n\tpap backend = mavis\n"
                                                "\truleset { rule everyone { script { permit } } }\n")
@@ -2612,7 +2813,7 @@ echo $? >status.$$ && mv status.$$ exited.$$
         for name, base, reader in (("search", "ou=missing," + BASE, READER), ("bind", BASE, "cn=nobody," + BASE)):
             with self.subTest(name):
                 module = MODULE.substitute(module="external-mt", url=slapd.url, base=base, uid="%s",
-                                           extra=setenv({"LDAP_USER": reader, "LDAP_PASSWD": "readerpw"}),
+                                           extra=setenv({"LDAP_USER": reader, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"}),
                                            exec=f'"{LDAPMAVIS}" "ldapmavis-mt"')
                 d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1),
                                       name=self.id().split(".")[-1] + "-" + name)
@@ -2638,7 +2839,8 @@ echo $? >status.$$ && mv status.$$ exited.$$
                 wrapper = self.scratch_file(f"ldapmavis-mt-{i}.sh", f'#!/bin/sh\nexec "{LDAPMAVIS}" 2>>"{log}"\n')
                 os.chmod(wrapper, 0o755)
                 module = MODULE.substitute(module="external-mt", url=slapd.url, base=BASE, uid="%s",
-                                           extra=setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw"}),
+                                           extra=setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw",
+                                                     "LDAP_SKIP_STARTTLS": "1"}),
                                            exec=f'"{wrapper}" "ldapmavis-mt"')
                 line = f'setenv {name} = "{value}"'
                 module = module.replace(good, line if name == "LDAP_FILTER" else good + "\n\t\t" + line)
@@ -2667,6 +2869,39 @@ class Libldap(unittest.TestCase):
         """Without the development files of libldap, ctypes.util.find_library finds no libldap."""
         with unittest.mock.patch("ctypes.util.find_library", return_value=None):
             self.assertTrue(libldap_tls_package())
+
+
+# slapd for Slapd.start(): the TCP listener at once, the Unix socket 1 s later; slapadd (-T) is the real one
+LATE_LDAPI_SLAPD = """\
+import os, socket, sys, time, urllib.parse
+if "-T" in sys.argv:
+    os.execv(REAL, [REAL] + sys.argv[1:])
+tcp, ldapi = (urllib.parse.urlsplit(u) for u in sys.argv[sys.argv.index("-h") + 1].split())
+listener = socket.create_server((tcp.hostname, tcp.port))
+time.sleep(1)
+unix = socket.socket(socket.AF_UNIX)
+unix.bind(urllib.parse.unquote(ldapi.netloc))
+unix.listen()
+time.sleep(60)
+"""
+
+
+@unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
+class SlapdStart(unittest.TestCase):
+    def test_start_waits_for_the_ldapi_socket(self):
+        """start() returns only when the ldapi:// socket accepts a connection, also if slapd opens it last."""
+        directory = tempfile.mkdtemp(prefix="slapd-start-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        fake = os.path.join(directory, "slapd")
+        with open(fake, "w") as f:
+            f.write(f"#!{sys.executable}\nREAL = {SLAPD!r}\n" + LATE_LDAPI_SLAPD)
+        os.chmod(fake, 0o755)
+        with unittest.mock.patch.object(sys.modules[__name__], "SLAPD", fake):
+            slapd = Slapd(directory, ldapi=True)
+            self.addCleanup(slapd.stop)
+            slapd.start()
+            with socket.socket(socket.AF_UNIX) as s:
+                self.assertEqual(s.connect_ex(os.path.join(slapd.ldapi_dir, "s")), 0)
 
 
 @unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
@@ -2840,6 +3075,17 @@ class LdapPerl(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase
                     with open(self.stderr_log, errors="replace") as f:
                         if text:
                             self.assertIn(text, f.read())
+
+    def test_ldapi_without_tls(self):
+        """ldapi:// (a Unix socket): no StartTLS, also by default, and no clear text warning."""
+        slapd = self.ldapi_slapd()
+        self.stderr_log = self.scratch_file("ldapi.log", "")
+        extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw"})
+        d = self.start_daemon(POLICY.substitute(module=self.module(slapd.ldapi_url, extra), staff=STAFF, base=BASE,
+                                                last=WIDE - 1))
+        self.assert_login(d, "PASS")
+        with open(self.stderr_log, errors="replace") as f:
+            self.assert_ldapi_binds(slapd, f.read())
 
     def test_ad_root_dse(self):
         """The root DSE of AD: the server type is microsoft, and its default filter (sAMAccountName) finds alice."""
@@ -3016,6 +3262,168 @@ class LdapPerlGeneric(LdapPerlOldCase):
         self.assertEqual(pairs.get("6"), "NAK", p)
 
 
+def ldap_bind(url, dn, password):
+    """True if a simple bind as dn with password succeeds (Net::LDAP)."""
+    script = "my $l = Net::LDAP->new($ARGV[0]) or exit 2; exit($l->bind($ARGV[1], password => $ARGV[2])->code ? 1 : 0)"
+    rc = subprocess.run([PERL, "-MNet::LDAP", "-e", script, url, dn, password], timeout=30, check=False).returncode
+    if rc not in (0, 1):
+        raise AssertionError(f"no connection to {url}")
+    return rc == 0
+
+
+@unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
+@unittest.skipUnless(perl_ldap(), "no Net::LDAP or IO::Socket::SSL for Perl")
+class LdapPerlOldChangeOrder(LdapHarness, DaemonTestCase):
+    """mavis_tacplus_ldap.pl with FLAG_CHPW: the checks of the answer come before the password change."""
+
+    CONFIG = None
+
+    def start(self, slapd, hosts=None, stub=False, **env):
+        """The daemon with mavis_tacplus_ldap.pl and FLAG_CHPW on slapd (hosts: LDAP_HOSTS); stub: the stub back-end
+        is the next MAVIS module; env: for the back-end."""
+        return self.start_daemon(f"""
+	mavis module = external {{
+		setenv LDAP_HOSTS = "{hosts or slapd.url}"
+		setenv LDAP_BASE = "{BASE}"
+		setenv LDAP_USER = "{READER}"
+		setenv LDAP_PASSWD = "readerpw"
+		setenv LDAP_SKIP_STARTTLS = "1"
+		setenv FLAG_CHPW = "1"
+{setenv(env)}		childs min = 1
+		childs max = 1
+		exec = "{PERL}" "perl" "{LDAP_PERL_OLD}"
+	}}
+{Stub.module(childs=(1, 1)) if stub else ""}
+	user backend = mavis
+	login backend = mavis chpass
+	pap backend = mavis
+	ruleset {{ rule {{ script {{ permit }} }} }}
+""")
+
+    @unittest.skipUnless(ppolicy_module(), "no ppolicy module for slapd")
+    def test_password_change_after_a_reset(self):
+        """ppolicy with pwdMustChange: after a reset the user can change the password, but not search.
+
+        The back-end cannot read the attributes for the checks as the user. The answer is FAIL (not a backend error),
+        and the password does not change.
+        """
+        policy = (f"\ndn: ou=policies,{BASE}\nobjectClass: organizationalUnit\nou: policies\n"
+                  f"\ndn: cn=default,ou=policies,{BASE}\nobjectClass: device\nobjectClass: pwdPolicy\ncn: default\n"
+                  "pwdAttribute: userPassword\npwdMustChange: TRUE\npwdAllowUserChange: TRUE\n")
+        slapd = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))),
+                      policy + person("rita", "pwdReset: TRUE\n"), modules_more=ppolicy_module(),
+                      database=f'overlay ppolicy\nppolicy_default "cn=default,ou=policies,{BASE}"')
+        self.addCleanup(slapd.stop)
+        slapd.start()
+        d = self.start(slapd, LDAP_SERVER_TYPE="generic")
+        with d.connect() as c:
+            r = c.ascii_login("rita", "", data=["ritapw", "Newpw123", "Newpw123"])
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        dn = f"uid=rita,ou=people,{BASE}"
+        self.assertEqual((ldap_bind(slapd.url, dn, "ritapw"), ldap_bind(slapd.url, dn, "Newpw123")), (True, False))
+
+    def test_entry_that_the_user_cannot_read(self):
+        """A password change finds no entry in the attribute search: a backend error, no change, and the back-end
+        answers again."""
+        dn = f"uid=heidi,ou=people,{BASE}"
+        slapd = self.slapd(acl=f'access to dn.exact="{dn}" attrs=objectClass by * none\n')
+        d = self.start(slapd, LDAP_SERVER_TYPE="generic")
+        for _ in range(2):
+            with d.connect() as c:
+                r = c.ascii_login("heidi", "", data=["heidipw", "Newpw123", "Newpw123"])
+            self.assertEqual(r.statuses[-1], "ERROR", r)
+        self.assertEqual((ldap_bind(slapd.url, dn, "heidipw"), ldap_bind(slapd.url, dn, "Newpw123")), (True, False))
+        # FLAG_AUTHORIZE_ONLY: a login (no password change) still goes to the next module
+        d = self.start(slapd, stub=True, LDAP_SERVER_TYPE="generic", FLAG_AUTHORIZE_ONLY="1")
+        Stub(d).set(users={"heidi": {"password": "stubpw"}})
+        with d.connect() as c:
+            self.assertEqual(c.pap("heidi", "stubpw").status_name, "PASS")
+
+    def test_wrong_old_password_of_an_expired_account(self):
+        """A wrong old password gets FAIL before the back-end tells that the account expired."""
+        for server_type, user in (("tacacs_schema", "frank"), ("generic", "heidi")):
+            with self.subTest(user=user):
+                d = self.start(self.slapd(), LDAP_SERVER_TYPE=server_type)
+                with d.connect() as c:
+                    r = c.ascii_login(user, "", data=["wrong", "Newpw123", "Newpw123"])
+                self.assertEqual(r.statuses[-1], "FAIL", r)
+                self.assertNotIn("expired", r.server_msg, r)
+
+    def test_shadow_expire_that_only_the_user_reads(self):
+        """The back-end reads the attributes as the user, as for a login: LDAP_USER cannot read shadowExpire."""
+        slapd = self.slapd(acl="access to attrs=shadowExpire by self read by * none\n")
+        d = self.start(slapd, LDAP_SERVER_TYPE="generic")
+        with d.connect() as c:
+            r = c.ascii_login("heidi", "", data=["heidipw", "Newpw123", "Newpw123"])
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        dn = f"uid=heidi,ou=people,{BASE}"
+        self.assertEqual((ldap_bind(slapd.url, dn, "heidipw"), ldap_bind(slapd.url, dn, "Newpw123")), (True, False))
+
+    def test_groups_of_the_server_that_changes_the_password(self):
+        """FLAG_CACHE_CONNECTION keeps a connection to a second server; the groups come from the first one.
+
+        The first server of LDAP_HOSTS changes the password. It is down at the first login, so the back-end keeps
+        a connection to the second one. On the second server lou is in tacacsops, on the first one he is not.
+        """
+        def lou(group):
+            return person("lou", f"objectClass: extensibleObject\nmemberOf: cn={group},ou=groups,{BASE}\n")
+        second = self.slapd(lou("tacacsops"))
+        first = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))),
+                      lou("staff"))
+        self.addCleanup(first.stop)
+        # a bound socket without listen() refuses connections and keeps the port from the daemon
+        holder = socket.socket()
+        self.addCleanup(holder.close)
+        holder.bind(("127.0.0.1", 0))
+        port = holder.getsockname()[1]
+        d = self.start(second, f"ldap://127.0.0.1:{port} {second.url}", LDAP_SERVER_TYPE="generic", USE_MEMBEROF="1",
+                       REQUIRE_AD_GROUP_PREFIX="1", FLAG_CACHE_CONNECTION="1")
+        with d.connect() as c:
+            self.assertEqual(c.pap("lou", "loupw").status_name, "PASS")
+        holder.close()
+        first.start(port)
+        with d.connect() as c:
+            r = c.ascii_login("lou", "", data=["loupw", "Newpw123", "Newpw123"])
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        dn = f"uid=lou,ou=people,{BASE}"
+        self.assertEqual((ldap_bind(first.url, dn, "loupw"), ldap_bind(first.url, dn, "Newpw123")), (True, False))
+
+    def test_refused_password_change_microsoft(self):
+        """LDAP_SERVER_TYPE microsoft: a refused answer sends no modify of unicodePwd (slapd would refuse it)."""
+        slapd = self.slapd()
+        d = self.start(slapd, LDAP_SERVER_TYPE="microsoft", LDAP_FILTER="(uid=%s)", LDAP_FILTER_CHPW="(uid=%s)",
+                       REQUIRE_AD_GROUP_PREFIX="1")
+        with d.connect() as c:
+            r = c.ascii_login("tess", "", data=["tesspw", "Newpw123", "Newpw123"])
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        with open(slapd.log, errors="replace") as f:
+            self.assertNotIn(" MOD ", f.read())
+
+    def test_refused_password_change(self):
+        """hugo has a tacacsMember that the list cannot carry, frank and heidi expired, tess has no tacacs group.
+
+        ivan is in tacacsx\\,y: the group name before the escaped comma ends with a backslash, and the list cannot
+        carry it.
+        """
+        hugo = person("hugo", "objectClass: tacacsAccount\ntacacsMember: ops\ntacacsMember: x\\\n")
+        hugo += person("ivan", f"objectClass: extensibleObject\nmemberOf: cn=tacacsx\\,y,ou=groups,{BASE}\n")
+        cases = (("tacacs_schema", "hugo", {}), ("tacacs_schema", "frank", {}), ("generic", "heidi", {}),
+                 ("generic", "tess", {"USE_MEMBEROF": "1", "REQUIRE_AD_GROUP_PREFIX": "1"}),
+                 ("generic", "ivan", {"USE_MEMBEROF": "1"}))
+        # without the password modify extension in the root DSE the back-end refuses the change
+        no_extension = NO_PASSWORD_MODIFY
+        for (server_type, user, env), acl in [(case, "") for case in cases] + [(cases[2], no_extension)]:
+            with self.subTest(user=user, acl=acl):
+                slapd = self.slapd(hugo, acl=acl)
+                d = self.start(slapd, LDAP_SERVER_TYPE=server_type, **env)
+                with d.connect() as c:
+                    r = c.ascii_login(user, "", data=[f"{user}pw", "Newpw123", "Newpw123"])
+                self.assertEqual(r.statuses[-1], "FAIL", r)
+                dn = f"uid={user},ou=people,{BASE}"
+                self.assertEqual((ldap_bind(slapd.url, dn, f"{user}pw"), ldap_bind(slapd.url, dn, "Newpw123")),
+                                 (True, False))
+
+
 class LdapPerlOldStartTls(LdapPerlOldCase):
     """mavis_tacplus_ldap.pl with LDAP_SERVER_TYPE = generic: StartTLS on ldap:// URLs."""
 
@@ -3068,6 +3476,21 @@ class LdapPerlOldStartTls(LdapPerlOldCase):
             self.assert_login(d, "FAIL")
         self.assertGreaterEqual(peer.hellos, 2)
         self.assertEqual(peer.after_failure, [])
+
+    def test_ldapi_without_tls(self):
+        """ldapi:// (a Unix socket): no StartTLS, also by default and for a password change, and no clear text
+        warning."""
+        slapd = self.ldapi_slapd()
+        log = self.scratch_file("ldapi.log", "")
+        d = self.start(slapd.ldapi_url, log)
+        self.assert_login(d, "PASS")
+        with d.connect() as c:
+            r = c.ascii_login("carol", "", data=["carolpw", "newpw", "newpw"])
+        self.assertEqual(r.statuses[-1], "PASS", r)
+        with d.connect() as c:
+            self.assertEqual(c.pap("carol", "newpw").status_name, "PASS")
+        with open(log, errors="replace") as f:
+            self.assert_ldapi_binds(slapd, f.read())
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_server_certificate_is_checked(self):
@@ -3201,6 +3624,13 @@ class LdapPerlAuthOnly(LdapHarness, DaemonTestCase):
         self.assertGreaterEqual(peer.hellos, 2)
         self.assertEqual(peer.after_failure, [])
 
+    def test_ldapi_without_tls(self):
+        """ldapi:// (a Unix socket): no StartTLS, also by default, and no clear text warning."""
+        slapd = self.ldapi_slapd()
+        results, stderr = self.results(slapd.ldapi_url)
+        self.assertEqual(results, ["ACK"], stderr)
+        self.assert_ldapi_binds(slapd, stderr)
+
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_server_certificate_is_checked(self):
         """ldaps:// and StartTLS: by default the back-end checks the CA and the name of the server certificate.
@@ -3289,18 +3719,6 @@ class LdapPython(LdapTests, DaemonTestCase):
         command = f'"{self.exe}" "python3"' if self.exe else f'"{PYTHON}" "python3" "{LDAP_PYTHON}"'
         return MODULE.substitute(module="external", url=url, base=BASE, uid="{}", extra=extra,
                                  exec=command)
-
-    @unittest.skip("the Python back-end does not quote the values of TACMEMBER, MEMBEROF and SSHKEY")
-    def test_list_values(self):
-        pass
-
-    @unittest.skip("the Python back-end does not quote the values of TACMEMBER, MEMBEROF and SSHKEY")
-    def test_memberof_with_a_quote(self):
-        pass
-
-    @unittest.skip("the Python back-end does not refuse a group that the list cannot carry")
-    def test_password_change_with_a_refused_group(self):
-        pass
 
     @staticmethod
     def TRUST(cafile):
@@ -3393,6 +3811,103 @@ class LdapPython(LdapTests, DaemonTestCase):
             if text is None or text in content or time.monotonic() > deadline:
                 return content
             time.sleep(0.1)
+
+    def test_list_values(self):
+        """A quote, a comma or a line break in a directory value stays in that one value of TACMEMBER or SSHKEY.
+
+        milo is in the posixGroup x","admins, nina has a quote in the
+        comment of her SSH key, pete has a line break in his. None of them
+        is a member of admins, and all can log in. The back-end logs the
+        value it cannot send.
+        """
+        log = self.capture_stderr("list")
+        _, d = self.start()
+        # without OpenSSL the daemon has no ssh-key, so the SSH keys fail the profile
+        for user in ("milo", "nina", "pete") if "openssl" in features() else ("milo",):
+            with self.subTest(user=user), d.connect() as c:
+                r = c.ascii_login(user, user + "pw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
+        if "openssl" in features():
+            message = "user pete: SSHKEY value skipped: the list cannot carry it"
+            self.assertIn(message, self.stderr(log, message))
+
+    def test_memberof_with_an_escaped_comma(self):
+        """A group DN with an escaped comma is one MEMBEROF value, as the server sent it.
+
+        The default LDAP_MEMBEROF_REGEX gives the TACMEMBER value e\\ (up
+        to the escaped comma), which the list cannot carry: the answer fails,
+        with a message. The other regex gives e, which the motd shows.
+        """
+        message = "user kiri: TACMEMBER value refused: the list cannot carry it"
+        for i, regex in enumerate((None, "^cn=([a-z]+).*")):
+            with self.subTest(regex=regex):
+                log = self.capture_stderr(f"comma-{i}")
+                _, d = self.start(**({"LDAP_MEMBEROF_REGEX": regex} if regex else {}))
+                with d.connect() as c:
+                    r = c.ascii_login("kiri", "kiripw")
+                if regex:
+                    self.assertEqual((r.status_name, r.server_msg), ("PASS", "escaped, member e\n"), r)
+                    self.assertNotIn(message, self.stderr(log))
+                else:
+                    self.assertEqual(r.status_name, "FAIL", r)
+                    self.assertIn(message, self.stderr(log, message))
+
+    def test_list_value_refused(self):
+        """A TACMEMBER or MEMBEROF value that the list cannot carry, quoted or not, makes the answer a FAIL.
+
+        The back-end does not drop the group: a rule that denies by it
+        cannot miss it. uma is in a posixGroup with a line break in a cn,
+        una has a memberOf with a line break, uta is in a posixGroup with a
+        cn that has a comma and ends with a backslash.
+        """
+        lines = base64.b64encode(b"two\nlines").decode()
+        dn = base64.b64encode(f"cn=two\nlines,ou=groups,{BASE}".encode()).decode()
+        ldif = (f"\ndn: uid=uma,ou=people,{BASE}\nobjectClass: inetOrgPerson\nobjectClass: posixAccount\n"
+                "uid: uma\ncn: uma\nsn: uma\nuidNumber: 5002\ngidNumber: 5000\nhomeDirectory: /home/uma\n"
+                f"userPassword: umapw\n\ndn: cn=two-lines,ou=groups,{BASE}\nobjectClass: posixGroup\n"
+                f"cn: two-lines\ncn:: {lines}\ngidNumber: 5003\nmemberUid: uma\n"
+                + person("una", f"objectClass: extensibleObject\nmemberOf:: {dn}\n")
+                + f"\ndn:: {dn}\nobjectClass: organizationalRole\ncn:: {lines}\n"
+                + f"\ndn: uid=uta,ou=people,{BASE}\nobjectClass: inetOrgPerson\nobjectClass: posixAccount\n"
+                "uid: uta\ncn: uta\nsn: uta\nuidNumber: 5004\ngidNumber: 5000\nhomeDirectory: /home/uta\n"
+                f"userPassword: utapw\n\ndn: cn=comma-backslash,ou=groups,{BASE}\nobjectClass: posixGroup\n"
+                "cn: comma-backslash\ncn: b,c\\\ngidNumber: 5004\nmemberUid: uta\n")
+        log = self.capture_stderr("refused")
+        # an unknown user gets PASS_ADD on this device, a user with a malformed list does not
+        trusting = ("\tdevice trusting {\n\t\taddress = 127.0.11.5\n\t\tkey = tactest\n"
+                    "\t\tpermit if-authenticated = yes\n\t}\n")
+        _, d = self.start(ldif=ldif, settings=trusting if LINUX else "")
+        for user, attribute in (("uma", "TACMEMBER"), ("una", "MEMBEROF"), ("uta", "TACMEMBER")):
+            with self.subTest(user=user), d.connect() as c:
+                self.assertEqual(c.ascii_login(user, user + "pw").status_name, "FAIL")
+                message = f"user {user}: {attribute} value refused: the list cannot carry it"
+                self.assertIn(message, self.stderr(log, message))
+            if LINUX:
+                with self.subTest(user=user, request="authorization"), d.connect(source="127.0.11.5") as c:
+                    self.assertEqual(c.author(user, ["service=shell", "cmd="]).status_name, "FAIL")
+
+    def test_ssh_key_not_utf8(self):
+        """A sshPublicKey that is not UTF-8 is skipped with a message; as TACMEMBER (LDAP_TACMEMBER) it is refused."""
+        key = base64.b64encode(b"ssh-ed25519 \xff\xfe").decode()
+        ldif = person("vic", f"objectClass: extensibleObject\nsshPublicKey:: {key}\n")
+        # LDAP_SKIP_GROUPOFNAMES=0: TACMEMBER comes from the LDAP_TACMEMBER attribute
+        for i, (env, status, message) in enumerate((
+                ({}, "PASS", "user vic: SSHKEY value skipped: the list cannot carry it"),
+                ({"LDAP_TACMEMBER": "sshPublicKey", "LDAP_SKIP_GROUPOFNAMES": "0"}, "FAIL",
+                 "user vic: TACMEMBER value refused: the list cannot carry it"))):
+            with self.subTest(env=env):
+                log = self.capture_stderr(f"not-utf8-{i}")
+                _, d = self.start(ldif=ldif, **env)
+                with d.connect() as c:
+                    self.assertEqual(c.ascii_login("vic", "vicpw").status_name, status)
+                self.assertIn(message, self.stderr(log, message))
+
+    def test_no_memberof_without_groups(self):
+        """A memberOf that LDAP_MEMBEROF_FILTER takes away completely gives no MEMBEROF, not one empty value."""
+        _, d = self.start(LDAP_MEMBEROF_FILTER="^cn=nothing,")
+        with d.connect() as c:
+            r = c.ascii_login("kiri", "kiripw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_starttls_default(self):
@@ -4141,6 +4656,26 @@ class LdapPython(LdapTests, DaemonTestCase):
     def test_connect_timeout(self):
         """LDAP_CONNECT_TIMEOUT from the configuration reaches ldap3 as a number of seconds."""
         _, d = self.start(LDAP_CONNECT_TIMEOUT="5")
+        self.assert_login(d, "PASS")
+
+    def test_servers_down(self):
+        """All servers of LDAP_HOSTS down: a backend error at once; a later request finds the second server up."""
+        down = free_port("127.0.0.1")
+        # slapd starts later on this port
+        slapd = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))))
+        self.addCleanup(slapd.stop)
+        slapd.port = free_port("127.0.0.1")
+        extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"})
+        hosts = f"ldap://127.0.0.1:{down} {slapd.url}"
+        d = self.start_daemon("authentication fallback period = 3\n" +
+                              POLICY.substitute(module=self.module(hosts, extra), staff=STAFF, base=BASE, last=WIDE - 1))
+        start = time.monotonic()
+        # a backend error: the fallback-only user can log in
+        self.assert_login(d, "FAIL")
+        self.assertLess(time.monotonic() - start, 5)
+        slapd.start()
+        # just after the fallback period: each new pool tries a failed address again at once
+        select.select([], [], [], 4)
         self.assert_login(d, "PASS")
 
     def test_settings_invalid(self):
