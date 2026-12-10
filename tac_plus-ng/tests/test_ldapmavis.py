@@ -4531,6 +4531,26 @@ class LdapPython(LdapTests, DaemonTestCase):
         _, d = self.start(LDAP_CONNECT_TIMEOUT="5")
         self.assert_login(d, "PASS")
 
+    def test_servers_down(self):
+        """All servers of LDAP_HOSTS down: a backend error at once; a later request finds the second server up."""
+        down = free_port("127.0.0.1")
+        # slapd starts later on this port
+        slapd = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))))
+        self.addCleanup(slapd.stop)
+        slapd.port = free_port("127.0.0.1")
+        extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"})
+        hosts = f"ldap://127.0.0.1:{down} {slapd.url}"
+        d = self.start_daemon("authentication fallback period = 3\n" +
+                              POLICY.substitute(module=self.module(hosts, extra), staff=STAFF, base=BASE, last=WIDE - 1))
+        start = time.monotonic()
+        # a backend error: the fallback-only user can log in
+        self.assert_login(d, "FAIL")
+        self.assertLess(time.monotonic() - start, 5)
+        slapd.start()
+        # just after the fallback period: each new pool tries a failed address again at once
+        select.select([], [], [], 4)
+        self.assert_login(d, "PASS")
+
     def test_settings_invalid(self):
         """An invalid setting stops the back-end with a message on stderr."""
         cases = tuple(({"LDAP_SKIP_STARTTLS": value}, f"invalid LDAP_SKIP_STARTTLS: {value!r}")

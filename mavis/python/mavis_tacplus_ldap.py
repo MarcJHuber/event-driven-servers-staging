@@ -42,6 +42,8 @@ Environment variables:
 LDAP_HOSTS
 	Space-separated list of LDAP URLs or IP addresses or hostnames
 	Examples: "ldap01 ldap02", "ldaps://ads01:636 ldaps://ads02:636"
+	Each new connection tries the servers in this order, each one time.
+	If no server accepts the connection, the request gets a backend error.
 
 LDAP_SCOPE
 	LDAP search scope (BASE, LEVEL, SUBTREE)
@@ -228,6 +230,8 @@ servers = []
 for server in LDAP_HOSTS.split():
 	server_object = ldap3.Server(server, get_info=ldap3.DSA, tls=tls, connect_timeout=ldap_connect_timeout)
 	servers.append(server_object)
+# ldap3 waits POOLING_LOOP_TIMEOUT also after the last cycle of a ServerPool
+ldap3.set_config_parameter('POOLING_LOOP_TIMEOUT', 0)
 
 # Default to OpenLDAP: #######################################################
 conn = None
@@ -256,7 +260,8 @@ def ldap_bind(c):
 def ldap_connect(bind=True):
 	# no referrals: ldap3 binds to the referral host with the credentials of this connection, as ldapmavis-mt
 	# a pool for each connection: a ServerPool keeps a reference to each connection that used it
-	c = ldap3.Connection(ldap3.ServerPool(servers, ldap3.FIRST, active=True), receive_timeout=ldap_connect_timeout, auto_referrals=False)
+	# active=1: one try for each server, then a backend error (active=True waits until a server answers)
+	c = ldap3.Connection(ldap3.ServerPool(servers, ldap3.FIRST, active=1), receive_timeout=ldap_connect_timeout, auto_referrals=False)
 	try:
 		c.open(read_server_info=False)
 		if not c.server.ssl:
