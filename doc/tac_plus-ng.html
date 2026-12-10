@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">TACACS+ NG</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: 9d28edd168098c35dda16929c3e83efc5991b959 $<br></span>
+<span class="releaseinfo">$Id: 0357b12a575b4165782736038aea730cfa6bc061 $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -140,51 +140,51 @@
 <dd>
 <dl>
 <dt>5.1.1. <a class="lk" href="#AEN3718">Multi-threaded LDAP Backend</a></dt>
-<dt>5.1.2. <a class="lk" href="#AEN3763">Python LDAP Backend</a></dt>
+<dt>5.1.2. <a class="lk" href="#AEN3762">Python LDAP Backend</a></dt>
 </dl>
 </dd>
-<dt>5.2. <a class="lk" href="#AEN3844">PAM back-end</a></dt>
-<dt>5.3. <a class="lk" href="#AEN3849">System Password Backends</a></dt>
-<dt>5.4. <a class="lk" href="#AEN3856">Shadow Backend</a></dt>
-<dt>5.5. <a class="lk" href="#AEN3879">RADIUS Backends</a></dt>
+<dt>5.2. <a class="lk" href="#AEN3858">PAM back-end</a></dt>
+<dt>5.3. <a class="lk" href="#AEN3863">System Password Backends</a></dt>
+<dt>5.4. <a class="lk" href="#AEN3870">Shadow Backend</a></dt>
+<dt>5.5. <a class="lk" href="#AEN3893">RADIUS Backends</a></dt>
 <dd>
 <dl>
-<dt>5.5.1. <a class="lk" href="#AEN3910">Sample Configuration</a></dt>
+<dt>5.5.1. <a class="lk" href="#AEN3924">Sample Configuration</a></dt>
 </dl>
 </dd>
-<dt>5.6. <a class="lk" href="#AEN3913">Experimental Backends</a></dt>
-<dt>5.7. <a class="lk" href="#AEN3917">Error Handling</a></dt>
+<dt>5.6. <a class="lk" href="#AEN3927">Experimental Backends</a></dt>
+<dt>5.7. <a class="lk" href="#AEN3931">Error Handling</a></dt>
 </dl>
 </dd>
-<dt>6. <a class="lk" href="#AEN3927">RADIUS</a></dt>
+<dt>6. <a class="lk" href="#AEN3941">RADIUS</a></dt>
 <dd>
 <dl>
-<dt>6.1. <a class="lk" href="#AEN3939">Accepting RADIUS Queries</a></dt>
-<dt>6.2. <a class="lk" href="#AEN3957">RADIUS DACLs</a></dt>
-<dt>6.3. <a class="lk" href="#AEN3972">RADIUS Dictionary</a></dt>
-<dt>6.4. <a class="lk" href="#AEN3987">RADIUS Rule Set</a></dt>
-<dt>6.5. <a class="lk" href="#AEN3996">RADIUS Logging</a></dt>
-<dt>6.6. <a class="lk" href="#AEN4004">RADIUS Example Configurations</a></dt>
+<dt>6.1. <a class="lk" href="#AEN3953">Accepting RADIUS Queries</a></dt>
+<dt>6.2. <a class="lk" href="#AEN3971">RADIUS DACLs</a></dt>
+<dt>6.3. <a class="lk" href="#AEN3986">RADIUS Dictionary</a></dt>
+<dt>6.4. <a class="lk" href="#AEN4001">RADIUS Rule Set</a></dt>
+<dt>6.5. <a class="lk" href="#AEN4010">RADIUS Logging</a></dt>
+<dt>6.6. <a class="lk" href="#AEN4018">RADIUS Example Configurations</a></dt>
 </dl>
 </dd>
-<dt>7. <a class="lk" href="#AEN4008">Debugging</a></dt>
+<dt>7. <a class="lk" href="#AEN4022">Debugging</a></dt>
 <dd>
 <dl>
-<dt>7.1. <a class="lk" href="#AEN4011">Debugging Configuration Files</a></dt>
-<dt>7.2. <a class="lk" href="#AEN4019">Trace Options</a></dt>
+<dt>7.1. <a class="lk" href="#AEN4025">Debugging Configuration Files</a></dt>
+<dt>7.2. <a class="lk" href="#AEN4033">Trace Options</a></dt>
 </dl>
 </dd>
-<dt>8. <a class="lk" href="#AEN4183">Frequently Asked Questions</a></dt>
-<dt>9. <a class="lk" href="#AEN4260">Multi-tenant setups</a></dt>
+<dt>8. <a class="lk" href="#AEN4197">Frequently Asked Questions</a></dt>
+<dt>9. <a class="lk" href="#AEN4274">Multi-tenant setups</a></dt>
 <dd>
 <dl>
-<dt>9.1. <a class="lk" href="#AEN4291">AD, Realms and Tenants</a></dt>
+<dt>9.1. <a class="lk" href="#AEN4305">AD, Realms and Tenants</a></dt>
 </dl>
 </dd>
-<dt>10. <a class="lk" href="#AEN4296">AAA rule tracing</a></dt>
-<dt>11. <a class="lk" href="#AEN4312">Bugs</a></dt>
-<dt>12. <a class="lk" href="#AEN4322">References</a></dt>
-<dt>13. <a class="lk" href="#AEN4332">Copyrights and Acknowledgements</a></dt>
+<dt>10. <a class="lk" href="#AEN4310">AAA rule tracing</a></dt>
+<dt>11. <a class="lk" href="#AEN4326">Bugs</a></dt>
+<dt>12. <a class="lk" href="#AEN4336">References</a></dt>
+<dt>13. <a class="lk" href="#AEN4346">Copyrights and Acknowledgements</a></dt>
 </dl>
 </div>
 <div class="section">
@@ -2246,7 +2246,7 @@ user ... {
 <li>
 <p><tt class="literal">permit if-authenticated =</tt> ( <tt class="literal">yes</tt> | <tt class="literal">no</tt> )</p>
 <p><tt class="literal">permit if-authenticated profile =</tt> <span class="emphasis"><i class="emphasis">profile</i></span></p>
-<p>You can allow authorization for users unknown to the daemon to succeed (e.g. when logging in locally while the daemon is down or while initially configuring TACACS+ support and messing up), and, optionally, or can enable this feature by assigning a profile.</p>
+<p>You can allow authorization for users unknown to the daemon to succeed (e.g. when logging in locally while the daemon is down or while initially configuring TACACS+ support and messing up). You can also assign a profile to these users. This also enables the feature.</p>
 <p>This configuration will be accepted at realm level, too.</p>
 </li>
 </ul>
@@ -3792,22 +3792,15 @@ int async 1
 <p><tt class="literal">ldapmavis-mt</tt> does not read <tt class="literal">TLS_OPTIONS</tt>. It sets the TLS options of libldap from environment variables of the same names, e.g. <tt class="literal">LDAP_OPT_X_TLS_CACERTFILE</tt> or <tt class="literal">LDAP_OPT_X_TLS_PROTOCOL_MIN</tt>; see the <tt class="literal">ldap_set_option</tt> manual page and <tt class="literal">ldapmavis-mt -h</tt> for the list. The back-end checks the certificate of the server: <tt class="literal">LDAP_OPT_X_TLS_REQUIRE_CERT</tt> defaults to <tt class="literal">LDAP_OPT_X_TLS_DEMAND</tt>. Set <tt class="literal">LDAP_OPT_X_TLS_CACERTFILE</tt> to the CA of the server, or set <tt class="literal">LDAP_OPT_X_TLS_REQUIRE_CERT</tt> to <tt class="literal">LDAP_OPT_X_TLS_NEVER</tt> to turn the check off.</p>
 <pre class="screen">setenv LDAP_OPT_X_TLS_CACERTFILE = "/path/to/ca.pem"</pre>
 <p><tt class="literal">ldapmavis-mt</tt> stops each search at <tt class="literal">LDAP_SIZELIMIT</tt> entries (default: <tt class="literal">100</tt>). It waits up to <tt class="literal">LDAP_TIMEOUT</tt> seconds (default: <tt class="literal">30</tt>) for each result of a group search. Set <tt class="literal">LDAP_SIZELIMIT</tt> above the number of groups that one search can find.</p>
-<p>StartTLS: on an <tt class="literal">ldap://</tt> URL, <tt class="literal">ldapmavis-mt</tt> sends StartTLS as the first request on each connection, before the binds. If the server refuses StartTLS with an LDAP result code, the back-end reads the root DSE without a bind. If the root DSE offers StartTLS, the refusal is a backend error. If the root DSE does not offer StartTLS, the back-end continues without TLS. A failed TLS handshake is a backend error. Two variables change this:</p>
-<ul>
-<li>
-<p><tt class="literal">USE_STARTTLS</tt> (any value): StartTLS is mandatory, also if the server does not offer it. A server that refuses StartTLS then gives a backend error. A refusal and the root DSE have no authentication, so a system in the path to the server can send them. With <tt class="literal">USE_STARTTLS</tt>, such a refusal stops the login, and the back-end does not send the passwords in clear text.</p>
-</li>
-<li>
-<p><tt class="literal">LDAP_SKIP_STARTTLS = 1</tt>: no StartTLS. The binds send the passwords in clear text.</p>
-</li>
-</ul>
-<p><tt class="literal">ldapmavis-mt</tt> does not start if both are set. If the server refuses StartTLS and does not let the back-end read the root DSE without a bind, set one of them. When a connection has no TLS before the bind, the back-end logs <tt class="literal">the connection to the LDAP server has no TLS: the binds send the passwords in clear text</tt>. <tt class="literal">ldaps://</tt> URLs do not use StartTLS.</p>
+<p>StartTLS: on an <tt class="literal">ldap://</tt> URL, StartTLS is mandatory. <tt class="literal">ldapmavis-mt</tt> sends StartTLS as the first request on each connection, before the binds. A server that does not offer StartTLS, a refused StartTLS and a failed TLS handshake are backend errors, and the back-end closes that connection. <tt class="literal">ldaps://</tt> URLs do not use StartTLS.</p>
+<p>This changes the behavior of older versions. They continued without TLS when the server refused StartTLS and its root DSE did not offer StartTLS. A site that uses an <tt class="literal">ldap://</tt> URL to a server without StartTLS must set <tt class="literal">LDAP_SKIP_STARTTLS = 1</tt> or change to an <tt class="literal">ldaps://</tt> URL. <tt class="literal">USE_STARTTLS</tt> is no longer necessary for <tt class="literal">ldapmavis-mt</tt>, because StartTLS is the default.</p>
+<p><tt class="literal">LDAP_SKIP_STARTTLS = 1</tt>: no StartTLS. For <tt class="literal">ldap://</tt> URLs, the binds send the passwords in clear text, and the back-end logs <tt class="literal">the connection to the LDAP server has no TLS: the binds send the passwords in clear text</tt> for each such connection.</p>
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN3763" id="AEN3763">5.1.2. Python LDAP Backend</a></h4>
+<h4 class="section"><a name="AEN3762" id="AEN3762">5.1.2. Python LDAP Backend</a></h4>
 <p><tt class="literal">mavis_tacplus_ldap.py</tt> is an LDAP back-end for the <span class="emphasis"><i class="emphasis">external</i></span> module. It uses the Python <tt class="literal">ldap3</tt> library. These variables control TLS:</p>
-<div class="informaltable"><a name="AEN3769" id="AEN3769"></a>
+<div class="informaltable"><a name="AEN3768" id="AEN3768"></a>
 <table border="1" frame="border" class="CALSTABLE">
 <col width="30%" title="col1">
 <col width="70%" title="col2">
@@ -3846,12 +3839,14 @@ int async 1
 <p>After the first bind as <tt class="literal">LDAP_USER</tt>, the back-end reads the root DSE to find the server type (Active Directory or generic) and the password modify extension. If the server does not give the root DSE to <tt class="literal">LDAP_USER</tt>, the server type is generic and the back-end does not change passwords on it. A message goes to stderr.</p>
 <p>The back-end keeps two connections to the server. It does the searches on one connection, bound as <tt class="literal">LDAP_USER</tt>. It checks the password of the user on the other connection, and a password change after a good user bind also runs there. After AD data code 532 or 773 (password expired, password must change), the AD password change runs on the <tt class="literal">LDAP_USER</tt> connection. The back-end does not follow referrals.</p>
 <p><tt class="literal">LDAP_CONNECT_TIMEOUT</tt> is the timeout in seconds for the connect and for each answer of the server. The default is <tt class="literal">5</tt>. A value that is not a positive integer stops the back-end with a message on stderr.</p>
+<p>For each new connection, the back-end tries the servers of <tt class="literal">LDAP_HOSTS</tt> in their order, each one time. The try of a server waits up to <tt class="literal">LDAP_CONNECT_TIMEOUT</tt> seconds for each address of that server. Thus a server name with two addresses can wait two times this value. If no server accepts the connection, the request gets a back-end error. The next request tries all servers again.</p>
 <p>An <tt class="literal">LDAP_NESTED_GROUP_DEPTH</tt> that is not a non-negative integer stops the back-end with a message on stderr.</p>
+<p>The back-end writes <tt class="literal">TACMEMBER</tt>, <tt class="literal">MEMBEROF</tt> and <tt class="literal">SSHKEY</tt> as lists of values in double quotes. A quoted value cannot contain a CR, LF or NUL, or end with a backslash. A <tt class="literal">TACMEMBER</tt> or <tt class="literal">MEMBEROF</tt> value that the list cannot carry makes the answer a failure with a malformed list, and a message on stderr, as in <tt class="literal">ldapmavis-mt</tt> and the Perl LDAP back-ends. The default <tt class="literal">LDAP_MEMBEROF_REGEX</tt> gives such a value for a group DN with an escaped comma, for example <tt class="literal">a\</tt> for <tt class="literal">cn=a\,b</tt>. The back-end does not drop the group, and tac_plus-ng permits nothing on such an answer, also not with <tt class="literal">permit if-authenticated</tt>. A password change does not occur. A <tt class="literal">SSHKEY</tt> value that the list cannot carry is skipped, with a message on stderr.</p>
 </div>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3844" id="AEN3844">5.2. PAM back-end</a></h3>
+<h3 class="section"><a name="AEN3858" id="AEN3858">5.2. PAM back-end</a></h3>
 <p>Example configuration for using <span class="emphasis"><i class="emphasis">Pluggable Authentication Modules</i></span>:</p>
 <pre class="screen">id = spawnd { listen = { port = 49 } }
 
@@ -3890,13 +3885,13 @@ id = tac_plus {
 }</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3849" id="AEN3849">5.3. System Password Backends</a></h3>
+<h3 class="section"><a name="AEN3863" id="AEN3863">5.3. System Password Backends</a></h3>
 <p><tt class="literal">mavis_tacplus_passwd.pl</tt> authenticates against your local password database. Alas, to use this functionality, the script may have to run as root, as it needs access to the encrypted passwords. Primary and auxiliary UNIX group memberships will be mapped to TACACS+ groups.</p>
 <p><tt class="literal">mavis_tacplus_opie.pl</tt> is based on <tt class="literal">mavis_tacplus_passwd.pl</tt>, but uses OPIE one-time passwords for authentication.</p>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3856" id="AEN3856">5.4. Shadow Backend</a></h3>
+<h3 class="section"><a name="AEN3870" id="AEN3870">5.4. Shadow Backend</a></h3>
 <p><tt class="literal">mavis_tacplus_shadow.pl</tt> may be used to keep user passwords out of the <span class="bold"><b class="emphasis">tac_plus</b></span>configuration file, enabling users to change their passwords via the password change dialog. Passwords are stored in an auxiliary, <tt class="literal">/etc/shadow</tt>-like ASCII file, one user per line:</p>
 <pre class="screen"><span class="emphasis"><i class="emphasis">username</i></span>:<span class="emphasis"><i class="emphasis">encryptedPassword</i></span>:<span class="emphasis"><i class="emphasis">lastChange</i></span>:<span class="emphasis"><i class="emphasis">minAge</i></span>:<span class="emphasis"><i class="emphasis">maxAge</i></span>:<span class="emphasis"><i class="emphasis">reserved</i></span></pre>
 <p><tt class="literal">lastChange</tt> is the number of days since 1970-01-01 when the password was last changed, and <tt class="literal">minAge</tt> and <tt class="literal">maxAge</tt> determine whether the password may/may not/needs to be changed. Setting <tt class="literal">lastChange</tt> to <tt class="literal">0</tt> enforces a password change upon first login.</p>
@@ -3933,7 +3928,7 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
 ...</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3879" id="AEN3879">5.5. RADIUS Backends</a></h3>
+<h3 class="section"><a name="AEN3893" id="AEN3893">5.5. RADIUS Backends</a></h3>
 <p><tt class="literal">mavis_tacplus_radius.pl</tt> authenticates against a RADIUS server. No authorization is done, unless the <tt class="literal">RADIUS_GROUP_ATTR</tt> environment variable is set (see below). This module may, for example, be useful if you have static user account definitions in the configuration file, but authentication passwords should be verified by RADIUS. Use the <tt class="literal">login = mavis</tt> or <tt class="literal">password = mavis</tt> statement in the user profile for this to work.</p>
 <p>If the <tt class="literal">Authen::Radius</tt> Perl module is installed, the value of the RADIUS attribute specified by <tt class="literal">RADIUS_GROUP_ATTR</tt> will be used to create a <tt class="literal">TAC_MEMBER</tt> definition which uses the attribute value as group membership. E.g., an attribute value of <tt class="literal">Administrator</tt> would result in a</p>
 <pre class="screen">  member = Administrator</pre>
@@ -3956,7 +3951,7 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
 <p>Alternatively to <tt class="literal">mavis_tacplus_radius.pl</tt> the <tt class="literal">pamradius</tt> program may called by the <tt class="literal">external</tt> module. Results should be roughly equivalent.</p>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN3910" id="AEN3910">5.5.1. Sample Configuration</a></h4>
+<h4 class="section"><a name="AEN3924" id="AEN3924">5.5.1. Sample Configuration</a></h4>
 <pre class="screen">## Use tacinfo_cache to cache authorization data to disk:
 mavis module tacinfo_cache {
     directory = /tmp/tacinfo
@@ -3977,12 +3972,12 @@ mavis module external {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3913" id="AEN3913">5.6. Experimental Backends</a></h3>
+<h3 class="section"><a name="AEN3927" id="AEN3927">5.6. Experimental Backends</a></h3>
 <p><tt class="literal">mavis_tacplus_sms.pl</tt> is a sample (skeleton) script to send One-Time Passwords via a SMS back-end.</p>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3917" id="AEN3917">5.7. Error Handling</a></h3>
+<h3 class="section"><a name="AEN3931" id="AEN3931">5.7. Error Handling</a></h3>
 <p>If a back-end script fails due to an external problem (e.g. LDAP server unavailability), your router may or may not fall back to local authentication (if configured). Chances are that the fallback doesn't work. If you still want to be able to authenticate via TACACS+ in that case, you can do so with a non-MAVIS user which will only be valid in case of a back-end error:</p>
 <pre class="screen">    ...
     # set the time interval you want the user to be valid if the back-end fails:
@@ -4014,7 +4009,7 @@ mavis module external {
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN3927" id="AEN3927">6. RADIUS</a></h2>
+<h2 class="section"><a name="AEN3941" id="AEN3941">6. RADIUS</a></h2>
 <p><span class="bold"><b class="emphasis">tac_plus-ng</b></span> comes with RADIUS support: PAP/CHAP/MSCHAPv1/MSCHAPv2 authentications, accounting and Downloadable ACLs are supported. This should be sufficient for handling administrative access, and it obviously provides a common configuration for both <span class="emphasis"><i class="emphasis">TACACS+</i></span> and <span class="emphasis"><i class="emphasis">RADIUS</i></span></p>
 <p>If you don't care about <span class="emphasis"><i class="emphasis">RADIUS</i></span>: That functionality will not be available unless a <span class="emphasis"><i class="emphasis">RADIUS dictionary</i></span> (see below) is configured, and TLS/DTLS/Message-Signing absolutely requires building with <span class="emphasis"><i class="emphasis">OpenSSL</i></span> support.</p>
 <p>Also, you can selectively disable the protocols you want to be supported on a per-realm basis:</p>
@@ -4024,7 +4019,7 @@ mavis module external {
 </pre>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3939" id="AEN3939">6.1. Accepting RADIUS Queries</a></h3>
+<h3 class="section"><a name="AEN3953" id="AEN3953">6.1. Accepting RADIUS Queries</a></h3>
 <p>By default, <span class="bold"><b class="emphasis">spawnd</b></span> will only care for TCP sessions. This is sufficient for <span class="emphasis"><i class="emphasis">RADIUS-over-TLS (RADSEC)</i></span>, but plain legacy RADIUS requires UDP. This can easily be enables in a <span class="bold"><b class="emphasis">spawnd</b></span> directive:</p>
 <pre class="screen">id = spawnd {
         background = no
@@ -4039,7 +4034,7 @@ mavis module external {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3957" id="AEN3957">6.2. RADIUS DACLs</a></h3>
+<h3 class="section"><a name="AEN3971" id="AEN3971">6.2. RADIUS DACLs</a></h3>
 <p>CISCO downloadable ACLs (dACLs, DACLs) are supported for RADIUS. Downloadable ACL sample definition:</p>
 <pre class="screen">    dacl demoacl {
         # prefix = "ip:inacl" # This is the default.
@@ -4058,7 +4053,7 @@ mavis module external {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3972" id="AEN3972">6.3. RADIUS Dictionary</a></h3>
+<h3 class="section"><a name="AEN3986" id="AEN3986">6.3. RADIUS Dictionary</a></h3>
 <p>There's no file format standard for RADIUS dictionaries, so <span class="bold"><b class="emphasis">tac_plus-ng</b></span> comes with its own, too. Here's an excerpt from <tt class="literal">tac_ls-ng/sample/radius-dict.cfg</tt> which demonstrates the syntax:</p>
 <pre class="screen">radius.dictionary {
         attribute User-Name             1       string
@@ -4130,7 +4125,7 @@ radius.dictionary cisco 9 {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3987" id="AEN3987">6.4. RADIUS Rule Set</a></h3>
+<h3 class="section"><a name="AEN4001" id="AEN4001">6.4. RADIUS Rule Set</a></h3>
 <p><span class="emphasis"><i class="emphasis">RADIUS</i></span> attributes are accessible via <tt class="literal">radius[</tt><span class="emphasis"><i class="emphasis">AttributeName</i></span><tt class="literal">]</tt> and can be used both in conditions and <tt class="literal">set</tt> clauses:</p>
 <pre class="screen">    if (aaa.protocol == radius) {
         if (radius[Service-Type] ==  Administrative-User)  {
@@ -4143,7 +4138,7 @@ radius.dictionary cisco 9 {
 </pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3996" id="AEN3996">6.5. RADIUS Logging</a></h3>
+<h3 class="section"><a name="AEN4010" id="AEN4010">6.5. RADIUS Logging</a></h3>
 <p><span class="emphasis"><i class="emphasis">TACACS+</i></span> and <span class="emphasis"><i class="emphasis">RADIUS</i></span> share the <tt class="literal">connection log</tt>. Dedicated <span class="emphasis"><i class="emphasis">RADIUS</i></span> logs for authentication and acounting can be enabled:</p>
 <pre class="screen">        log accesslog { destination = /tmp/tac/access.log }     # TACACS+
         log authorlog { destination = /tmp/tac/author.log }     # TACACS+
@@ -4161,23 +4156,23 @@ radius.dictionary cisco 9 {
 </pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN4004" id="AEN4004">6.6. RADIUS Example Configurations</a></h3>
+<h3 class="section"><a name="AEN4018" id="AEN4018">6.6. RADIUS Example Configurations</a></h3>
 <p>Sample configurations are available in the <tt class="literal">tac_plus-ng/samples/</tt> directory.</p>
 </div>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN4008" id="AEN4008">7. Debugging</a></h2>
+<h2 class="section"><a name="AEN4022" id="AEN4022">7. Debugging</a></h2>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN4011" id="AEN4011">7.1. Debugging Configuration Files</a></h3>
+<h3 class="section"><a name="AEN4025" id="AEN4025">7.1. Debugging Configuration Files</a></h3>
 <p>When creating configuration files, it is convenient to check their syntax using the <tt class="literal">-P</tt> flag to <tt class="literal">tac_plus</tt>; e.g:</p>
 <pre class="screen">tac_plus -P <span class="emphasis"><i class="emphasis">config-file</i></span> </pre>
 <p>will syntax check the configuration file, load the TLS files of each realm, and print any error messages on the terminal.</p>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN4019" id="AEN4019">7.2. Trace Options</a></h3>
+<h3 class="section"><a name="AEN4033" id="AEN4033">7.2. Trace Options</a></h3>
 <p>Trace (or debugging) options may be specified in <span class="emphasis"><i class="emphasis">global</i></span>, <span class="emphasis"><i class="emphasis">device</i></span>, <span class="emphasis"><i class="emphasis">user</i></span> and <span class="emphasis"><i class="emphasis">group</i></span> context. The current debugging level is a combination (read: <tt class="literal">OR</tt>) of all those. Generic syntax is:</p>
 <pre class="screen">debug = <span class="emphasis"><i class="emphasis">option ...</i></span></pre>
 <p>For example, getting command authorization to work in a predictable way can be tricky - the exact attributes the NAS sends to the daemon may depend on the IOS version, and may in general not match your expectations. If your regular expressions don't work, add</p>
@@ -4188,7 +4183,7 @@ radius.dictionary cisco 9 {
 <p>Trace options may be removed by prefixing them with<tt class="literal">-</tt>. Example:</p>
 <pre class="screen">debug = ALL -PARSE</pre>
 <p>The debugging options available are summarized in the following table:</p>
-<div class="informaltable"><a name="AEN4039" id="AEN4039"></a>
+<div class="informaltable"><a name="AEN4053" id="AEN4053"></a>
 <table border="1" frame="border" class="CALSTABLE">
 <col width="5%" title="col1">
 <col width="15%" title="col2">
@@ -4377,7 +4372,7 @@ radius.dictionary cisco 9 {
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN4183" id="AEN4183">8. Frequently Asked Questions</a></h2>
+<h2 class="section"><a name="AEN4197" id="AEN4197">8. Frequently Asked Questions</a></h2>
 <ul>
 <li>
 <p><span class="bold"><b class="emphasis">Is there a Graphical User Interface of any kind?</b></span></p>
@@ -4472,7 +4467,7 @@ Router#</pre></li>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN4260" id="AEN4260">9. Multi-tenant setups</a></h2>
+<h2 class="section"><a name="AEN4274" id="AEN4274">9. Multi-tenant setups</a></h2>
 <p>While using a dedictated tac_plus-ng installation per tenant is certainly possible it lacks some elegance. There are other ways:</p>
 <p>A single daemon can tell tenants apart by</p>
 <ul>
@@ -4526,7 +4521,7 @@ Router#</pre></li>
 <p>and the daemon will use the VRF name your clients did connect from as realm name.</p>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN4291" id="AEN4291">9.1. AD, Realms and Tenants</a></h3>
+<h3 class="section"><a name="AEN4305" id="AEN4305">9.1. AD, Realms and Tenants</a></h3>
 <p>The suggested setup for giving customers limited access to NADs is:</p>
 <pre class="screen">id = tac_plus-ng {
     mavis module external { your AD configuration goes here }
@@ -4563,7 +4558,7 @@ Router#</pre></li>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN4296" id="AEN4296">10. AAA rule tracing</a></h2>
+<h2 class="section"><a name="AEN4310" id="AEN4310">10. AAA rule tracing</a></h2>
 <p>The distribution includes the <tt class="literal">tactrace.pl</tt> Perl script. It's usually not installed automatically, due to some Perl dependencies that need to be met. It requires a couple of CPAN Perl modules, and a custom one. Your OS distribution might provide re-built packages for <tt class="literal">Net::IP</tt> and/or <tt class="literal">Net::TacacsPlus::Packet</tt>, so check for this first. For unavailable packages, you can do a manual install using cpan. Example for Ubuntu:</p>
 <pre class="screen">sudo apt install libnet-ip-perl
 sudo cpan install Net::TacacsPlus::Packet</pre>
@@ -4658,7 +4653,7 @@ supported as the password would show up as clear text in the process listing.</p
 127.0.0.1 ---&lt;end packet&gt;---</pre></div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN4312" id="AEN4312">11. Bugs</a></h2>
+<h2 class="section"><a name="AEN4326" id="AEN4326">11. Bugs</a></h2>
 <ul>
 <li>
 <p>This documentation isn't well structured.</p>
@@ -4673,7 +4668,7 @@ supported as the password would show up as clear text in the process listing.</p
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN4322" id="AEN4322">12. References</a></h2>
+<h2 class="section"><a name="AEN4336" id="AEN4336">12. References</a></h2>
 <ul>
 <li>
 <p><a class="lk" href="https://tools.ietf.org/html/draft-grant-tacacs-02" target="_top">draft-grant-tacacs-02.txt - The TACACS+ Protocol (Version 1.78)</a></p>
@@ -4685,7 +4680,7 @@ supported as the password would show up as clear text in the process listing.</p
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN4332" id="AEN4332">13. Copyrights and Acknowledgements</a></h2>
+<h2 class="section"><a name="AEN4346" id="AEN4346">13. Copyrights and Acknowledgements</a></h2>
 <p>Please see the source for copyright and licensing information of individual files.</p>
 <ul>
 <li>
@@ -4724,7 +4719,7 @@ supported as the password would show up as clear text in the process listing.</p
 </li>
 <li>
 <p>The end-user documentation included with the redistribution, if any, must include the following acknowledgment:</p>
-<a name="AEN4375" id="AEN4375"></a>
+<a name="AEN4389" id="AEN4389"></a>
 <blockquote class="BLOCKQUOTE">
 <p>This product includes software developed by Marc Huber (<code class="email">&lt;<a class="lk" href="mailto:Marc.Huber@web.de">Marc.Huber@web.de</a>&gt;</code>).</p>
 </blockquote>
