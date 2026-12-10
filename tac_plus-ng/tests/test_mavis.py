@@ -3678,6 +3678,20 @@ class ProfileParserInput(DaemonTestCase):
         stub.set(users={"alice": {"password": "pw"}}, hosts={"127.0.0.6": "{ key = hostkey }"})
         self.assertEqual(self.connect(source="127.0.0.6", key="hostkey").pap("alice", "pw").status_name, "PASS")
 
+    def test_empty_block_in_a_script(self):
+        """An empty block is a statement that does nothing; before, the statement after it was written through NULL."""
+        stub = Stub(self.daemon)
+        for script, args in (("{} set priv-lvl = 15 permit", ["priv-lvl=15"]),
+                             ("{ { } {} } set priv-lvl = 15 permit", ["priv-lvl=15"]),
+                             # the statement after a block went to the first statement of the block, and replaced the others
+                             ("{ set priv-lvl = 15 set idletime = 5 } permit", ["priv-lvl=15", "idletime=5"])):
+            with self.subTest(script=script):
+                stub.set(users={"alice": {"password": "pw", "profile": "{ profile { script { %s } } }" % script}})
+                r = self.connect().author("alice", ["service=shell", "cmd="])
+                self.assertEqual((r.status_name, sorted(r.args)), ("PASS_ADD", sorted(args)), r)
+        stub.set(users={"alice": {"password": "pw"}}, hosts={"127.0.0.6": "{ key = hostkey script { {} permit } }"})
+        self.assertEqual(self.connect(source="127.0.0.6", key="hostkey").pap("alice", "pw").status_name, "PASS")
+
 
 class ProfileParseError(DaemonTestCase):
     """A backend profile that does not parse: a PAP client gets the default MAVIS_PARSE_ERROR message."""

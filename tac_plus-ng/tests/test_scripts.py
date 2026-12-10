@@ -483,6 +483,30 @@ def time_policy(now):
     return "\ttime zone = UTC\n" + decls + USER + shell_profile(conditions)
 
 
+class Blocks(FlagTestCase):
+    """A block in a statement list: an empty one does nothing, the statements after it run after all of its own."""
+
+    CONFIG = USER + """
+	profile shell {
+		script {
+			if (service == shell) {
+				{}
+				{ { } {} }
+				{ set tactest-a = yes set tactest-b = yes }
+				set tactest-c = yes
+				permit
+			}
+		}
+	}
+	ruleset {
+		rule { script { profile = shell permit } }
+	}
+"""
+
+    def test_all_statements_run(self):
+        self.assertEqual(self.holds(), ["a", "b", "c"])
+
+
 class TimeRanges(FlagTestCase):
     """time (and its other name timespec) in cron and Taylor UUCP syntax, and "time ==" in a script.
 
