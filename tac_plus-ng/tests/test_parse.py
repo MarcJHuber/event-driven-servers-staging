@@ -352,6 +352,29 @@ class ErrorLine(unittest.TestCase):
                 self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { \"%s\" }\n}\n" % entry},
                                        "main.cfg", 4, "Unrecognized 'cron' style time specification")
 
+    def test_radius_attribute_without_a_dictionary(self):
+        """The lookup of a radius[] attribute read through a NULL dictionary when no RADIUS dictionary was loaded."""
+        for script in ("if (radius[User-Name] == x) permit", "set radius[User-Name] = x permit",
+                       "add radius[User-Name] = x permit", "optional radius[User-Name] = x permit"):
+            with self.subTest(script=script):
+                self.assert_error_line({"main.cfg": self.HEAD + "\tuser u {\n\t\tprofile { script { %s } }\n\t}\n}\n" % script},
+                                       "main.cfg", 4, "RADIUS attribute 'User-Name' unknown, no RADIUS dictionary is defined")
+        self.assert_error_line({"main.cfg": self.HEAD + "\tdevice d {\n\t\taddress = 10.0.0.1\n"
+                                "\t\tscript { if (radius[x] == y) permit }\n\t}\n}\n"},
+                               "main.cfg", 5, "RADIUS attribute 'x' unknown, no RADIUS dictionary is defined")
+
+    def test_radius_attribute_with_only_a_vendor_dictionary(self):
+        """Without a vendor name, the lookup read through a NULL default dictionary when only a vendor one was loaded."""
+        head = self.HEAD + "\tradius.dictionary Cisco 9 { attribute cisco-avpair 1 string }\n"
+        self.assert_error_line({"main.cfg": head + "\tprofile p { script { if (radius[User-Name] == x) permit } }\n}\n"},
+                               "main.cfg", 4, "RADIUS attribute 'User-Name' unknown")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "main.cfg")
+            with open(path, "w") as f:
+                f.write(head + "\tprofile p { script { if (radius[cisco-avpair] == x) permit } }\n}\n")
+            code, out = check(path)
+        self.assertEqual(code, 0, out)
+
 
 class IntegerValues(unittest.TestCase):
     """parse_int(): negative values are taken without a binary prefix; before, every one but -1 was "too large"."""

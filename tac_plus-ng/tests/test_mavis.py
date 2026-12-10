@@ -3641,10 +3641,16 @@ class MavisTextLiteral(DaemonTestCase):
         self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["zdave=w"]), r)
 
 
+@needs_loopback_net
 class ProfileParserInput(DaemonTestCase):
     """Profile text of the backend goes through the parser of the configuration: bad text fails the login, the worker stays."""
 
-    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + """
+	device mavis6 {
+		address = 127.0.0.6
+		mavis backend = yes
+	}
+""" + PERMIT
 
     def assert_refused(self, profiles):
         stub = Stub(self.daemon)
@@ -3661,6 +3667,16 @@ class ProfileParserInput(DaemonTestCase):
         """A value and then "*" in the last field wrote a sixth field into the stack; text after five fields was ignored."""
         self.assert_refused(['{ time t { " *0 2**" } }', '{ time t { "* * * * 1*" } }', '{ time t { "* * * * * 1" } }',
                              '{ time t { "0 0 1 1 1 1" } }'])
+
+    def test_radius_attribute_without_a_dictionary(self):
+        """No RADIUS dictionary is loaded: the lookup of a radius[] attribute read through a NULL dictionary."""
+        self.assert_refused(["{ profile { script { if (radius[User-Name] == x) permit } } }",
+                             "{ profile { script { set radius[User-Name] = x permit } } }"])
+        stub = Stub(self.daemon)
+        stub.set(users={"alice": {"password": "pw"}}, hosts={"127.0.0.6": "{ key = hostkey script { if (radius[x] == y) permit } }"})
+        self.assertRejected(source="127.0.0.6", key="hostkey", msg="the daemon accepted the host")
+        stub.set(users={"alice": {"password": "pw"}}, hosts={"127.0.0.6": "{ key = hostkey }"})
+        self.assertEqual(self.connect(source="127.0.0.6", key="hostkey").pap("alice", "pw").status_name, "PASS")
 
 
 class ProfileParseError(DaemonTestCase):
