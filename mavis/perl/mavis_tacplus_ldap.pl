@@ -352,7 +352,7 @@ unless (defined $flag_use_memberof) {
 
 die "LDAP_HOSTS not defined" unless exists $ENV{'LDAP_HOSTS'};
 
-use Net::LDAP qw(LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION);
+use Net::LDAP qw(LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION LDAP_INSUFFICIENT_ACCESS);
 use Net::LDAP::Constant qw(LDAP_EXTENSION_PASSWORD_MODIFY);
 use Net::LDAP::Extension::SetPassword;
 
@@ -506,6 +506,7 @@ while ($in = <>) {
 		}
 	}
 	my $authdn = undef;
+	my $chpw;
 	my $mesg = $ldap->bind(@LDAP_BIND);
 	if ($mesg->code && defined($retry)) {
 		$retry = undef;
@@ -560,9 +561,6 @@ while ($in = <>) {
 				#  http://www.letu.edu/people/markroedel/netcccu/activedirectorypasswordchanges.htm
 				#  http://search.cpan.org/~gbarr/perl-ldap/lib/Net/LDAP/FAQ.pod#..._in_MS_Active_Directory_?
 
-				my $opass = Encode::encode("UTF-16LE", '"' . $V[AV_A_PASSWORD] . '"');
-				my $npass = Encode::encode("UTF-16LE", '"' . $V[AV_A_PASSWORD_NEW] . '"');
-
 				$mesg =  $ldap->bind($authdn, password => $V[AV_A_PASSWORD]);
 
 				# from robert.dahlem@gmail.com:
@@ -585,9 +583,6 @@ while ($in = <>) {
 					goto fail if ($mesg->code == LDAP_INVALID_CREDENTIALS || $mesg->code == LDAP_CONSTRAINT_VIOLATION);
 					goto fatal;
 				}
-
-				$mesg = $ldap->modify($authdn, changes => [ delete => [ unicodePwd => $opass ], add => [ unicodePwd => $npass ] ]);
-
 			} else {
 				if (defined $ldap) {
 					$ldap->unbind;
@@ -621,30 +616,30 @@ while ($in = <>) {
 					$V[AV_A_USER_RESPONSE] = "Password change is unsupported.";
 					goto fail;
 				}
-				$mesg = $ldap->set_password(oldpasswd => $V[AV_A_PASSWORD], newpasswd => $V[AV_A_PASSWORD_NEW]);
 			}
-
-			if ($mesg->code){
-				if ($mesg->error =~ /CONSTRAINT_ATT_TYPE/s) {
-					$V[AV_A_USER_RESPONSE] = "Password change rejected by policy.";
-				} else {
-					$V[AV_A_USER_RESPONSE] = $mesg->error;
-				}
-				print STDERR "chpw for ", $authdn, ": ", $mesg->error, " (" , __LINE__ , ")", "\n";
-				goto fatal;
-			}
-			$V[AV_A_USER_RESPONSE] = "Password change was successful.";
+			# the old password is correct; the change waits for the checks below
+			$chpw = 1;
 		}
 
 		$V[AV_A_DN] = $authdn;
 
 		$mesg = $ldap->search(base => $authdn, scope=>'base', filter=>'(objectclass=*)', attrs=>['shadowExpire','tacacsClient','tacacsMember','tacacsProfile','memberOf']);
+		# for example after an OpenLDAP ppolicy reset: the user can change the password, but not read the checks
+		if ($chpw && $mesg->code == LDAP_INSUFFICIENT_ACCESS) {
+			$V[AV_A_USER_RESPONSE] = "Password change is not possible: the server does not let the user read the account.";
+			goto fail;
+		}
 		if ($mesg->code){
 			$V[AV_A_USER_RESPONSE] = $mesg->error . " (" . __LINE__ . ")";
 			goto fatal;
 		}
 
 		my $entry = $mesg->entry(0);
+		# a password change needs the checks below
+		if ($chpw && !$entry) {
+			$V[AV_A_USER_RESPONSE] = "No attributes for $authdn (" . __LINE__ . ")";
+			goto fatal;
+		}
 
 		if ($LDAP_SERVER_TYPE eq 'tacacs_schema') {
 			my $val;
@@ -701,6 +696,25 @@ while ($in = <>) {
 			if ($val && $val > -1 && $val * 86400 < time){
 				$V[AV_A_USER_RESPONSE] = "Password has expired.";
 				goto fail;
+			}
+			if ($chpw) {
+				if ($LDAP_SERVER_TYPE eq 'microsoft') {
+					my $opass = Encode::encode("UTF-16LE", '"' . $V[AV_A_PASSWORD] . '"');
+					my $npass = Encode::encode("UTF-16LE", '"' . $V[AV_A_PASSWORD_NEW] . '"');
+					$mesg = $ldap->modify($authdn, changes => [ delete => [ unicodePwd => $opass ], add => [ unicodePwd => $npass ] ]);
+				} else {
+					$mesg = $ldap->set_password(oldpasswd => $V[AV_A_PASSWORD], newpasswd => $V[AV_A_PASSWORD_NEW]);
+				}
+				if ($mesg->code){
+					if ($mesg->error =~ /CONSTRAINT_ATT_TYPE/s) {
+						$V[AV_A_USER_RESPONSE] = "Password change rejected by policy.";
+					} else {
+						$V[AV_A_USER_RESPONSE] = $mesg->error;
+					}
+					print STDERR "chpw for ", $authdn, ": ", $mesg->error, " (" , __LINE__ , ")", "\n";
+					goto fatal;
+				}
+				$V[AV_A_USER_RESPONSE] = "Password change was successful.";
 			}
 			$V[AV_A_RESULT] = AV_V_RESULT_OK;
 		}
