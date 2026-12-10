@@ -1012,6 +1012,17 @@ class Daemon:
             select.select([], [], [], 0.01)
         raise DaemonError("no user count in the process title of %d" % (pid or self.pid))
 
+    def worker_peak_kb(self):
+        """The largest peak resident memory (VmHWM, in kB) of the live workers (Linux)."""
+        peak = 0
+        for pid in self.workers():
+            try:
+                with open("/proc/%d/status" % pid) as f:
+                    peak = max([peak] + [int(line.split()[1]) for line in f if line.startswith("VmHWM:")])
+            except OSError:
+                pass
+        return peak
+
     def snapshot(self):
         found = self.descendants()
         self.seen.update(found)

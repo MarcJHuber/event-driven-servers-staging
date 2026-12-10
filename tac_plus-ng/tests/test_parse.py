@@ -550,6 +550,64 @@ class EapConfigValidation(unittest.TestCase):
         self.assert_value_error("\t\tmax-sessions = 0", "EAP max-sessions must be positive")
 
 
+def nested(inner, levels, ops):
+    for i in range(levels):
+        inner = "(%s)%s" % (inner, ops[i % len(ops)])
+    return inner
+
+
+class PosixRegexSize(unittest.TestCase):
+    """A POSIX regex over the size limit of parse_regcomp() is a parse error at its line.
+
+    glibc regcomp() copies the item before each repetition. On origin/main the parser
+    accepted them (the largest took about 130 MB), but the deep nesting used up the stack.
+    """
+
+    HEAD = ErrorLine.HEAD
+    TOO_LARGE = {
+        "stacked repetitions": "a" + "+" * 17,
+        "nested repeated groups": nested("a", 17, "+"),
+        "optional in a loop": nested("a", 12, "?+"),
+        "one large count": "a{0,4000}",
+        "many alternatives": "|".join(["a"] * 1001),
+        "size 1001": "^ali(.{0,249}){0,4}$",
+        "deep nesting": "(" * 16000 + "a" + ")" * 16000,
+    }
+    ACCEPTED = {
+        "at the limit": "^al(.{0,249}){0,4}$",
+        "count": ".{0,255}",
+        "nested counts": "([0-9]{1,3}[.]){3}[0-9]{1,3}",
+        "manual": "[]<>/()|=[]+",
+        "optional group": "^(no[[:space:]])?shutdown[[:space:]]",
+        "100 names": "^(%s)$" % "|".join("user%02d" % i for i in range(100)),
+    }
+
+    def script(self, regexes):
+        return self.HEAD + "\tprofile p {\n\t\tscript {\n%s\t\t}\n\t}\n}\n" % "".join(
+            '\t\t\tif (user =~ "%s") permit\n' % r for r in regexes)
+
+    def test_too_large(self):
+        for name, regex in self.TOO_LARGE.items():
+            with self.subTest(name):
+                ErrorLine.assert_error_line(self, {"main.cfg": self.script([regex])}, "main.cfg", 5, "too large")
+
+    def test_mavis_modules(self):
+        for name, body in (("groups filter", '\tmavis module = groups {\n\t\tgroups filter = "%s"\n\t}\n'),
+                           ("module script", '\tmavis module = groups {\n\t\tscript in { if ($USER =~ "%s") { set $RESULT = NAK } }\n\t}\n')):
+            with self.subTest(name):
+                ErrorLine.assert_error_line(self, {"main.cfg": self.HEAD + body % self.TOO_LARGE["stacked repetitions"] + "}\n"},
+                                            "main.cfg", 4, "too large")
+
+    def test_accepted(self):
+        for name, regexes in [(n, [r]) for n, r in self.ACCEPTED.items()] + [("no budget", ["(a{0,250}){0,4}"] * 8)]:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "main.cfg")
+                with open(path, "w") as f:
+                    f.write(self.script(regexes))
+                code, out = check(path)
+                self.assertEqual(code, 0, out[-2000:])
+
+
 class OwnConfigs(unittest.TestCase):
     def test_good_configs_parse(self):
         good = sorted(glob.glob(os.path.join(CONFIGS, "good-*.cfg")))

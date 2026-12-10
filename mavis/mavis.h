@@ -22,6 +22,7 @@
 #include <sys/types.h>
 #include <stdarg.h>
 #include <setjmp.h>
+#include <regex.h>
 
 #include "misc/sysconf.h"
 #include "misc/io.h"
@@ -352,6 +353,8 @@ struct sym {
     struct token_chain *token_chain;
     struct sym *next;
     struct sym *parent;		/* a parser for text that parent read: parse errors go to parent */
+    size_t regex_budget;	/* for the POSIX regexes of a backend answer; 0: no limit */
+    size_t regex_used;
 };
 
 void parse_error(struct sym *, char *, ...)
@@ -486,6 +489,10 @@ size_t ememcpy(char *, char *, size_t, size_t);
 
 int sym_normalize_cond_start(struct sym *, struct sym **);
 void sym_child_free(struct sym *);
+
+#define REGEX_POSIX_SIZE_MAX 1000
+#define REGEX_POSIX_BUDGET (4 * REGEX_POSIX_SIZE_MAX * REGEX_POSIX_SIZE_MAX)
+void parse_regcomp(struct sym *, regex_t *, int);
 
 struct mavis_cond_multi {
     int n;

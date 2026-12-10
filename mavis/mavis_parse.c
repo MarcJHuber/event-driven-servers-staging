@@ -2011,6 +2011,127 @@ void sym_child_free(struct sym *sym)
     free(sym);
 }
 
+#define REGEX_POSIX_DEPTH_MAX 100
+
+static unsigned long regex_posix_count(const char **s)
+{
+    unsigned long c = 0;
+    for (; isdigit((unsigned char) **s); (*s)++)
+	if (c <= REGEX_POSIX_SIZE_MAX)
+	    c = 10 * c + (unsigned long) (**s - '0');
+    return c;
+}
+
+// The ']' that ends the bracket expression at s, or the end of the string.
+static const char *regex_posix_bracket_end(const char *s)
+{
+    s++;
+    if (*s == '^')
+	s++;
+    if (*s == ']')
+	s++;
+    for (; *s && *s != ']'; s++)
+	if (*s == '[' && (s[1] == ':' || s[1] == '=' || s[1] == '.')) {
+	    const char *e = s + 2;
+	    while (*e && !(e[0] == s[1] && e[1] == ']'))
+		e++;
+	    if (!*e)
+		return e;
+	    s = e + 1;
+	}
+    return s;
+}
+
+// An estimate of the automaton of glibc regcomp(), which copies the item before a repetition; its memory grows with
+// the square of this size. Each item and '|' count 1, and a repetition multiplies the item before it.
+static size_t regex_posix_size(const char *s)
+{
+    size_t total[REGEX_POSIX_DEPTH_MAX + 1] = { 0 }, last[REGEX_POSIX_DEPTH_MAX + 1] = { 0 }, n = 0;
+    int depth = 0;
+
+    for (; *s && n <= REGEX_POSIX_SIZE_MAX; s++) {
+	unsigned long w = 0;
+	switch (*s) {
+	case '(':
+	    if (depth == REGEX_POSIX_DEPTH_MAX)
+		return REGEX_POSIX_SIZE_MAX + 1;
+	    depth++;
+	    total[depth] = last[depth] = 0;
+	    continue;
+	case ')':
+	    if (!depth)
+		break;
+	    depth--;
+	    last[depth] = total[depth + 1] ? total[depth + 1] : 1;
+	    total[depth] += last[depth];
+	    continue;
+	case '|':
+	    total[depth]++, n++;
+	    last[depth] = 0;
+	    continue;
+	case '{':
+	    {
+		const char *e = s + 1;
+		unsigned long lo = regex_posix_count(&e), hi = lo;
+		if (*e == ',') {
+		    e++;
+		    hi = isdigit((unsigned char) *e) ? regex_posix_count(&e) : lo + 1;
+		}
+		if (*e != '}')
+		    break;
+		s = e;
+		w = hi;
+	    }
+	    /* FALLTHROUGH */
+	case '*':
+	case '?':
+	case '+':
+	    w = w < 2 ? 2 : (w > REGEX_POSIX_SIZE_MAX ? REGEX_POSIX_SIZE_MAX + 1 : w);
+	    n += last[depth] * (w - 1);
+	    total[depth] += last[depth] * (w - 1);
+	    last[depth] *= w;
+	    continue;
+	case '\\':
+	    if (s[1])
+		s++;
+	    break;
+	case '[':
+	    s = regex_posix_bracket_end(s);
+	    if (!*s)
+		return n;	// regcomp() reports it
+	    break;
+	}
+	total[depth]++, n++;
+	last[depth] = 1;
+    }
+    return n;
+}
+
+// regcomp() for the parser: a parse error for a regex that is wrong, too large, or past the budget of the text
+void parse_regcomp(struct sym *sym, regex_t *r, int cflags)
+{
+    struct sym *top = sym;
+    while (top->parent)
+	top = top->parent;
+
+    size_t size = regex_posix_size(sym->buf);
+    if (size > REGEX_POSIX_SIZE_MAX)
+	parse_error(sym, "In regular expression '%s': too large (more than %d items or %d levels of groups)", sym->buf,
+		    REGEX_POSIX_SIZE_MAX, REGEX_POSIX_DEPTH_MAX);
+    if (top->regex_budget) {
+	if (size * size > top->regex_budget - top->regex_used)
+	    parse_error(sym, "In regular expression '%s': the regular expressions of the backend answer are too large in total", sym->buf);
+	top->regex_used += size * size;
+    }
+
+    int errcode = regcomp(r, sym->buf, cflags);
+    if (errcode) {
+	char e[160];
+	regerror(errcode, r, e, sizeof(e));
+	parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
+    }
+}
+
 int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 {
     if (sym->code == S_leftbra) {
@@ -2255,12 +2376,7 @@ static struct mavis_cond *mavis_cond_parse_r(struct sym *sym, mem_t *mem)
 #endif
 	    }
 	    m->s.rhs = calloc(1, sizeof(regex_t));
-	    errcode = regcomp((regex_t *) m->s.rhs, sym->buf, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
-	    if (errcode) {
-		char e[160];
-		regerror(errcode, (regex_t *) m->s.rhs, e, sizeof(e));
-		parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
-	    }
+	    parse_regcomp(sym, (regex_t *) m->s.rhs, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
 	    m->s.rhs_txt = strdup(sym->buf);
 	    sym_get(sym);
 	    return p ? p : m;

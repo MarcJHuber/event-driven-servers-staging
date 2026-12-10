@@ -1711,6 +1711,16 @@ id = ftpd {
           </para>
           <para>Exact match. Enclose <emphasis>regex</emphasis> in
           <literal>/</literal> for PCRE.</para>
+          <para>A POSIX <emphasis>regex</emphasis> has a size limit of 1000
+          and at most 100 levels of groups. Each character, bracket expression
+          and <literal>|</literal> has the size 1. A repetition multiplies the
+          size of the item before it: <literal>?</literal>,
+          <literal>*</literal> and <literal>+</literal> by 2,
+          <literal>{</literal><emphasis>n</emphasis><literal>,</literal><emphasis>m</emphasis><literal>}</literal>
+          by <emphasis>m</emphasis>, but by 2 at least. A larger
+          <emphasis>regex</emphasis> causes a parse error. The same limit
+          applies to the POSIX regular expressions of the
+          <literal>groups</literal> module.</para>
         </listitem>
         <listitem>
           <para>

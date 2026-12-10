@@ -397,7 +397,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
 	    if (!u || (u->dynamic && (!strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_AUTH) || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_CHPW)
 				      || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO)))) {
-		struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1 };
+		struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1,
+		    .regex_budget = REGEX_POSIX_BUDGET };
 
 		// mavis_switch() keeps only a session-specific user, it stays held until the end of the session
 		session->user = NULL;
@@ -813,7 +814,8 @@ static void mavis_ctx_lookup_final(struct context *ctx, av_ctx *avc)
 	    h->mem = ctx->mem;
 	    init_host(h, ctx->host, ctx->realm, 0);
 
-	    struct sym sym = {.filename = ctx->device_addr_ascii.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1 };
+	    struct sym sym = {.filename = ctx->device_addr_ascii.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1,
+		.regex_budget = REGEX_POSIX_BUDGET };
 	    sym.in = sym.tin = profile;
 	    sym.len = sym.tlen = strlen(profile);
 	    if (!parse_host_profile(&sym, ctx->realm, h)) {

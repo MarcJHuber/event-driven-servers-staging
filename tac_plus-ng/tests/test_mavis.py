@@ -3702,5 +3702,77 @@ class SetenvType6Mt(DaemonTestCase):
         self.assertIn("setenv TACTEST_SECRET: " + WRONG_KEY, startup_messages(self.started))
 
 
+def regex_script(regexes):
+    return "script { %s }" % " ".join('if (user =~ "%s") permit' % r for r in regexes)
+
+
+# counts stay at most 255: musl regcomp() refuses larger ones (RE_DUP_MAX)
+# each has the size 1000 (the limit of one regex), and 4 * 1000^2 is the budget of one answer
+REGEXES_AT_THE_LIMITS = ["^al(.{0,249}){0,4}$"] + ["(a{0,250}){0,4}"] * 3
+# size 1000 each, as costly as a{0,999}: glibc regcomp() uses 8 MB for each; the first 4 are in the budget
+REGEXES_OVER_THE_BUDGET = ["((a?){0,250}){0,2}"] * 24
+
+
+@needs_loopback_net
+@unittest.skipUnless(LINUX, "the memory of the worker is read from /proc")
+class PosixRegexSize(DaemonTestCase):
+    """glibc regcomp() copies the item before each repetition and keeps its tables while the regex lives.
+
+    A POSIX regex of a MAVIS profile went to regcomp() without a limit: each
+    stacked repetition operator doubled the memory of the worker, each regex of
+    the answer added its own tables, and deeply nested groups used up the stack.
+    """
+
+    CONFIG = None
+    STACKED = ["a" + "+" * 17]                  # origin/main, gcc: the worker grows by 84 MB
+    MANY = REGEXES_OVER_THE_BUDGET
+    NESTED = ["(" * 16000 + "a" + ")" * 16000]  # origin/main: the worker stops
+
+    def start(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + """
+	device mavis6 {
+		address = 127.0.0.6
+		mavis backend = yes
+	}
+""" + PERMIT)
+        return d, Stub(d)
+
+    def pap(self, d, stub, body):
+        stub.set(users={"alice": {"password": "pw", "profile": "{ profile { %s } }" % body}})
+        return self.connect(d).pap("alice", "pw").status_name
+
+    def assert_refused(self, regexes, growth_kb=16 * 1024):
+        d, stub = self.start()
+        parse_error = self.pap(d, stub, "bogus")
+        self.assertEqual(self.pap(d, stub, regex_script(["^ali"])), "PASS")
+        before = d.worker_peak_kb()
+        status = self.pap(d, stub, regex_script(regexes))
+        grown = d.worker_peak_kb() - before
+        self.assertLess(grown, growth_kb, "the worker grew by %d kB" % grown)
+        self.assertEqual(status, parse_error)
+        self.assertEqual(self.pap(d, stub, regex_script(["^ali"])), "PASS")
+
+    def test_stacked_repetitions(self):
+        self.assert_refused(self.STACKED)
+
+    def test_many_regexes_in_one_answer(self):
+        self.assert_refused(self.MANY, growth_kb=96 * 1024)
+
+    def test_deeply_nested_groups(self):
+        self.assert_refused(self.NESTED)
+
+    def test_regexes_at_the_limits(self):
+        d, stub = self.start()
+        self.assertEqual(self.pap(d, stub, regex_script(REGEXES_AT_THE_LIMITS)), "PASS")
+
+    def test_host_profile(self):
+        d, stub = self.start()
+        stub.set(users={"alice": {"password": "pw"}},
+                 hosts={"127.0.0.6": "{ key = hostkey %s }" % regex_script(REGEXES_AT_THE_LIMITS)})
+        self.assertEqual(self.connect(d, source="127.0.0.6", key="hostkey").pap("alice", "pw").status_name, "PASS")
+        stub.set(users={"alice": {"password": "pw"}}, hosts={"127.0.0.6": "{ key = hostkey %s }" % regex_script(self.MANY)})
+        self.assertRejected(d, source="127.0.0.6", key="hostkey", msg="the daemon accepted the host")
+
+
 if __name__ == "__main__":
     unittest.main()
