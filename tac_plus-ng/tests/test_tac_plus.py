@@ -597,7 +597,8 @@ class MustChangeWithoutDialog(TacPlusTestCase):
             with d.connect() as c:
                 r = c.pap("alice", "pw")
             self.assertEqual((r.status_name, r.server_msg.strip()), ("FAIL", self.MESSAGE), r)
-        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("AUTH", "ACK")])
+        self.assertEqual([(e["type"], e["result"], e["caller_cap"]) for e in stub.requests()],
+                         [("AUTH", "ACK", None)] * 2)
 
     def test_ascii_login_with_the_password_in_start_fails(self):
         """The PAP-like ASCII login of IOS-XR (user and password in START) has no dialog either."""
@@ -605,14 +606,16 @@ class MustChangeWithoutDialog(TacPlusTestCase):
         with d.connect() as c:
             r = c.session().start(user="alice", data="pw", authen_type=AUTHEN_TYPE_ASCII)
         self.assertEqual(r.status_name, "FAIL", r)
-        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK")])
+        self.assertEqual([(e["type"], e["result"], e["caller_cap"]) for e in stub.requests()],
+                         [("AUTH", "ACK", None)])
 
     def test_ascii_login_still_changes_the_password(self):
         d, stub = self.daemon_and_stub()
         with d.connect() as c:
             r = c.ascii_login("alice", "pw", data=["pw", "new", "new"])
         self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"], r)
-        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "CHPW"])
+        self.assertEqual([(e["type"], e["caller_cap"]) for e in stub.requests()],
+                         [("AUTH", ":chpw:"), ("CHPW", ":chpw:")])
 
     def test_refused_answer_updates_the_cached_profile(self):
         """The profile of the refused answer replaces the cached profile and its cached PAP password."""
@@ -650,6 +653,18 @@ class MustChangeWithoutDialog(TacPlusTestCase):
             r = c.pap("alice", "pw")
         self.assertEqual((r.status_name, r.server_msg.strip()), ("FAIL", self.MESSAGE), r)
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK")] * 3)
+
+    def test_enable_refuses_a_mavis_password_that_must_change(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        profile = {"password": "pw", "profile": "{ enable = login }"}
+        stub.set(users={"alice": profile, "bob": {**profile, "mustchange": True}})
+        for user, status in (("alice", "PASS"), ("bob", "FAIL")):
+            with self.subTest(user=user), d.connect() as c:
+                r = c.enable("pw", user=user)
+                self.assertEqual(r.statuses, ["GETPASS", status], r)
+                self.assertEqual([(e["type"], e["result"], e["caller_cap"]) for e in stub.requests(user=user)],
+                                 [("INFO", "ACK", None), ("AUTH", "ACK", None)])
 
     def test_enable_gets_the_challenge_of_a_must_change_answer(self):
         """The refusal is for AUTH answers: a CHAL answer with PASSWORD_MUSTCHANGE still gives its challenge."""
