@@ -625,8 +625,13 @@ retry_once:
 		push @M, @$val if $val;
 
 		if (defined $LDAP_TACMEMBER_MAP_OU) {
-			for my $ou (split(/,/, $authdn)) {
-				push @M, $1 if $ou =~ /^ou=(.+)$/i;
+			# as ldapmavis-mt: skip the RDN of the entry, then each attribute of each RDN, in the LDAP spelling
+			my $parent = 0;
+			while ($authdn =~ /\G((?:\\.|\\\z|[^\\,+])*)([,+]|\z)/gcs) {
+				my ($ava, $separator) = ($1, $2);
+				push @M, $1 if $parent && $ava =~ /^ou=(.*)\z/is;
+				last if $separator eq '';
+				$parent = 1 if $separator eq ',';
 			}
 		}
 
