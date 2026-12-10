@@ -446,18 +446,21 @@ def netstat_udp(rows, address, port):
 def sock_diag(address, port, protocol):
     """udp_sockets() for the IP protocol number protocol."""
     found, parts = _sock_diag_dump(address, port, protocol)
-    if parts == 1:
+    if parts <= 1:
         return found
+
+    def remotes(dump):     # the receive queue can change between two dumps, the sockets must not
+        return sorted((remote for remote, _ in dump), key=repr)
     for _ in range(10):     # the kernel let go of the lock between two parts: dump until two dumps agree
         again, _ = _sock_diag_dump(address, port, protocol)
-        if sorted(again, key=repr) == sorted(found, key=repr):
+        if remotes(again) == remotes(found):
             return again
         found = again
     raise DaemonError("the sockets of port %d changed in each of 10 sock_diag dumps" % port)
 
 
 def _sock_diag_dump(address, port, protocol):
-    """(sock_diag() list, number of recv() parts) of one dump."""
+    """(sock_diag() list, number of recv() parts with sockets of the port) of one dump."""
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
     size = 4 if family == socket.AF_INET else 16
     packed = socket.inet_pton(family, address)     # inet_ntop() gives one spelling of an IPv6 address only
@@ -468,14 +471,14 @@ def _sock_diag_dump(address, port, protocol):
     with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG) as nl:
         nl.send(struct.pack("=IHHII", 16 + len(req), SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, 1, 0) + req)
         while True:
-            data, offset = nl.recv(65536), 0
+            data, offset, listed = nl.recv(65536), 0, False
             while offset < len(data):
                 length, kind = struct.unpack_from("=IH", data, offset)
                 if kind == NLMSG_DONE:
                     error = -struct.unpack_from("=i", data, offset + 16)[0]
                     if error:   # for example no sock_diag handler for protocol
                         raise OSError(error, "sock_diag: %s" % os.strerror(error))
-                    return found, parts + 1
+                    return found, parts + listed
                 if kind == NLMSG_ERROR:
                     error = -struct.unpack_from("=i", data, offset + 16)[0]
                     raise OSError(error, "sock_diag: %s" % os.strerror(error))
@@ -483,11 +486,12 @@ def _sock_diag_dump(address, port, protocol):
                 src, dst = struct.unpack_from("16s16s", data, offset + 24)
                 remote_port, = struct.unpack_from("!H", data, offset + 22)
                 rqueue, = struct.unpack_from("=I", data, offset + 72)
+                listed = True
                 if src[:size] == packed:
                     remote = (socket.inet_ntop(family, dst[:size]), remote_port) if remote_port else None
                     found.append((remote, rqueue))
                 offset += (length + 3) & ~3
-            parts += 1
+            parts += listed
 
 
 @functools.cache
