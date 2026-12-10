@@ -249,6 +249,8 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	sd_udp->aaa_protocol = ctx->aaa_protocol;
 	memcpy(sd_udp->realm, ctx->tag, SCM_REALM_SIZE);
 	s = socket(sa.sa.sa_family, SOCK_DGRAM, 0);
+	// As for accepted TCP sockets: must not be inherited by a server spawned before it is handed over.
+	fcntl(s, F_SETFD, fcntl(s, F_GETFD, 0) | FD_CLOEXEC);
 	int one = 1;
 	setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *) &one, (socklen_t) sizeof(one));
 #if defined(SO_REUSEPORT) && !defined(__linux__)
