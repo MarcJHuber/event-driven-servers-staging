@@ -934,7 +934,7 @@ device router.example.com {
                   <entry>
                     <literal>${hint}</literal>
                   </entry>
-                  <entry><literal>added</literal>/<literal>replaced</literal> for authorization, informal text for accounting, error message for TLS failures. In the <literal>CONN-STOP</literal> record of a TACACS+ connection: <literal>key mismatch</literal> (no key of the device decodes a packet: a wrong key, or a malformed packet), <literal>unobfuscated packet</literal> (<literal>TAC_PLUS_UNENCRYPTED_FLAG</literal> over TCP), <literal>obfuscated packet</literal> (obfuscation over TLS)</entry>
+                  <entry><literal>added</literal>/<literal>replaced</literal> for authorization, informal text for accounting, error message for TLS failures. In the <literal>CONN-STOP</literal> record of a TACACS+ connection: <literal>key mismatch</literal> (a packet does not decode with the key of the device: a wrong key, or a malformed packet; the daemon tries each key of the device for the first packet of a connection, and only the key of the first packet for the later packets of that connection), <literal>unobfuscated packet</literal> (<literal>TAC_PLUS_UNENCRYPTED_FLAG</literal> over TCP), <literal>obfuscated packet</literal> (obfuscation over TLS)</entry>
                 </row>
                 <row>
                   <entry><literal>${client.dnsname}</literal>, <literal>${nac-name}</literal> [deprecated]</entry>
@@ -2093,8 +2093,20 @@ mavis user filter = __internal__username_acl__ </screen>
       </section>
       <section>
         <title>TLS and DTLS</title>
-        <para>TACACS+ over TLS1.3 is supported, as is RADIUS over both TLS and DTLS. Availability of toese features may depend on your OpenSSL version.</para>
-        <para>The following configuration options are availablet:</para>
+        <para>TACACS+ over TLS1.3 is supported, as is RADIUS over both TLS and DTLS. Availability of these features may depend on your OpenSSL version.</para>
+        <para>A build with LibreSSL does not have all features. These features need OpenSSL:</para>
+        <itemizedlist>
+          <listitem>
+            <para>TLS PSK (<literal>tls psk</literal>). With LibreSSL, <literal>tls psk</literal> is not a keyword, and a configuration that uses it does not load.</para>
+          </listitem>
+          <listitem>
+            <para>Type 9 (scrypt) password hashes. With LibreSSL, the daemon logs <literal>doesn't support Type 9 (scrypt) passwords</literal> and the check of such a password fails.</para>
+          </listitem>
+          <listitem>
+            <para>Raw public keys (RFC 7250, <literal>tls.client.cert.type</literal> and <literal>tls.server.cert.type</literal>). They need OpenSSL 3.2 or later.</para>
+          </listitem>
+        </itemizedlist>
+        <para>The following configuration options are available:</para>
         <itemizedlist>
           <listitem>
             <para>
@@ -2911,8 +2923,9 @@ user ... {
                 <entry>displayed after successful login</entry>
               </row>
               <row>
-                <entry><literal>user</literal> or
-                    <literal>group</literal></entry>
+                <entry>
+                  <literal>user</literal>
+                </entry>
                 <entry>
                   <literal>message</literal>
                 </entry>
@@ -5065,7 +5078,7 @@ int async 1
           </tbody>
         </tgroup>
       </informaltable>
-      <para>Group searches: the back-end searches for the <literal>memberOf</literal> groups and the <literal>groupOfNames</literal> groups of the user as <literal>LDAP_USER</literal>, for each request type. For a login or a password change, it does these searches only after the check of the password (an INFO request, also the one of <literal>login backend = mavis prefetch</literal>, has no password check). For a password change, the back-end binds as the user only once. The back-end does not send an answer with fewer groups than <literal>LDAP_USER</literal> can see:</para>
+      <para>Group searches: these rules apply to <literal>mavis_tacplus-ng_ldap.pl</literal>, <literal>ldapmavis-mt</literal> and the Python back-end <literal>mavis_tacplus_ldap.py</literal>. The back-end searches for the <literal>memberOf</literal> groups and the <literal>groupOfNames</literal> groups of the user as <literal>LDAP_USER</literal>, for each request type. For a login or a password change, it does these searches only after the check of the password (an INFO request, also the one of <literal>login backend = mavis prefetch</literal>, has no password check). For a password change, the back-end binds as the user only once. (The Python back-end binds again if the server closed the connection during the group searches.) The back-end does not send an answer with fewer groups than <literal>LDAP_USER</literal> can see:</para>
       <itemizedlist>
         <listitem>
           <para>A search that stops at a size limit, a <literal>memberOf</literal> value of a group that the server does not have, and a <literal>memberOf</literal> group that <literal>LDAP_USER</literal> cannot see give FAIL and a message on stderr. The back-end searches for a <literal>memberOf</literal> group only below <literal>LDAP_NESTED_GROUP_DEPTH</literal>. These faults come from the data of one user, so they do not let the fallback users log in.</para>
