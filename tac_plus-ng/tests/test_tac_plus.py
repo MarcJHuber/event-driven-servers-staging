@@ -10,10 +10,12 @@ import shutil
 import subprocess
 import time
 import unittest
+from unittest import mock
 
-from tactest import GROUP_DB, LINUX, DaemonTestCase, Stub, config, prefix, run_with_group_db, sample
+from tactest import GROUP_DB, LINUX, DaemonTestCase, Stub, config, crypto, features, prefix, run_with_group_db, sample
 from tactest.daemon import parse_only
-from tactest.tacacs import AUTHEN_SVC_ENABLE, AUTHEN_TYPE_ASCII, Packet
+from tactest.tacacs import (AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
+                            VERSION_ONE, Packet)
 
 TAC_PLUS = os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK)
 
@@ -826,6 +828,82 @@ class MavisListValues(TacPlusTestCase):
         for member in ('"guest" member = admin', '"guest" }', '"guest",'):
             with self.subTest(member=member):
                 self.assertNotIn(self.author(member=member)[0], ("PASS_ADD", "PASS_REPL"))
+
+
+def mschap_v1(conn, user, challenge, response, lm=False):
+    """MS-CHAPv1 START (RFC 8907 5.4.2.4) with the NT response, or with lm=True the LM response."""
+    zeros = bytes(24)
+    data = b"\x01" + challenge + (response + zeros + b"\x00" if lm else zeros + response + b"\x01")
+    return conn.session().start(user=user, data=data, authen_type=AUTHEN_TYPE_MSCHAP, service=AUTHEN_SVC_PPP,
+                                version=VERSION_ONE).status_name
+
+
+def mschap_v2(conn, user, challenge, peer, nt):
+    """MS-CHAPv2 START (RFC 8907 5.4.2.5)."""
+    data = b"\x01" + challenge + peer + bytes(8) + nt + b"\x00"
+    return conn.session().start(user=user, data=data, authen_type=AUTHEN_TYPE_MSCHAPV2, service=AUTHEN_SVC_PPP,
+                                version=VERSION_ONE).status_name
+
+
+MSCHAP_USERS = """
+	user = alice {
+		ms-chap = clear alicepw
+		pap = clear alicepw
+	}
+"""
+
+DES_FAILED = "DES failed: no MS-CHAP response"
+DEBUG_AUTHEN = 1 << 2       # report() writes the LOG_ERR line to stderr only with debug output
+
+
+@unittest.skipUnless(TAC_PLUS and "crypto" in features("tac_plus"), "MS-CHAP needs a build with WITH_CRYPTO")
+class MsChap(TacPlusTestCase):
+    """MS-CHAPv1 (RFC 2433) and MS-CHAPv2 (RFC 2759) compute the response with DES.
+
+    OpenSSL 3 has DES only in the legacy provider. tac_plus did not load it,
+    and it did not examine the results of the DES calls.
+    """
+
+    CONFIG = MSCHAP_USERS
+
+    def test_a_response_that_does_not_come_from_the_password_fails(self):
+        challenge = os.urandom(8)
+        self.assertEqual(mschap_v1(self.connect(), "alice", challenge, challenge * 3), "FAIL")
+        challenge, peer = os.urandom(16), os.urandom(16)
+        hashed = crypto.mschapv2_challenge_hash(peer, challenge, b"alice")
+        self.assertEqual(mschap_v2(self.connect(), "alice", challenge, peer, hashed * 3), "FAIL")
+
+
+@unittest.skipUnless(TAC_PLUS and {"openssl3", "crypto"} <= features("tac_plus"),
+                     "MS-CHAP needs WITH_CRYPTO, and only OpenSSL 3 keeps DES in a separate provider")
+class MsChapWithoutDes(TacPlusTestCase):
+    """With an empty OPENSSL_MODULES directory the legacy provider does not load, and DES is not available."""
+
+    def start_without_des(self):
+        modules = os.path.dirname(self.scratch_file("no-legacy-module", ""))
+        with mock.patch.dict(os.environ, {"OPENSSL_MODULES": modules}):
+            return self.start_daemon(MSCHAP_USERS, debug=DEBUG_AUTHEN)
+
+    def check(self, d, logins):
+        with open(d.stderr_path) as f:
+            self.assertEqual(f.read().count(DES_FAILED), logins)
+        # only MS-CHAP fails: PAP needs no DES
+        self.assertEqual(self.connect(daemon=d).pap("alice", "alicepw").status_name, "PASS")
+
+    def test_v1_fails(self):
+        d = self.start_without_des()
+        self.assertEqual(self.connect(daemon=d).mschap("alice", "alicepw", version=1).status_name, "FAIL")
+        challenge = os.urandom(8)
+        self.assertEqual(mschap_v1(self.connect(daemon=d), "alice", challenge, challenge * 3), "FAIL")
+        self.check(d, 2)
+
+    def test_v2_fails(self):
+        d = self.start_without_des()
+        self.assertEqual(self.connect(daemon=d).mschap("alice", "alicepw", version=2).status_name, "FAIL")
+        challenge, peer = os.urandom(16), os.urandom(16)
+        hashed = crypto.mschapv2_challenge_hash(peer, challenge, b"alice")
+        self.assertEqual(mschap_v2(self.connect(daemon=d), "alice", challenge, peer, hashed * 3), "FAIL")
+        self.check(d, 2)
 
 
 if __name__ == "__main__":
