@@ -122,7 +122,7 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
     mcx->dacl_cache_timeout = 60;
     mcx->mab_cache_timeout = 60;
     mcx->hashbits =
-	(1ULL << AV_A_USER) | (1ULL << AV_A_IPADDR) | (1ULL << AV_A_REALM) | (1ULL << AV_A_SERVERIP) | (1ULL << AV_A_CERTSUBJ) | (1ULL << AV_A_CERTDATA);
+	(1ULL << AV_A_USER) | (1ULL << AV_A_IPADDR) | (1ULL << AV_A_REALM) | (1ULL << AV_A_SERVERIP) | (1ULL << AV_A_CERTSUBJ) | (1ULL << AV_A_CERTDATA) | (1ULL << AV_A_TACTYPE);
 
     while (1) {
 	switch (sym->code) {

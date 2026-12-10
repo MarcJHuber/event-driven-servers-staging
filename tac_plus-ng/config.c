@@ -126,7 +126,7 @@ static void parse_dacl(struct sym *, tac_realm *);
 
 static tac_group *lookup_group(char *, tac_realm *);	/* get id from tree */
 static tac_group *tac_group_new(struct sym *, char *, tac_realm *);	/* add name to tree, return id (globally unique) */
-static int tac_group_add(tac_group *, tac_groups *, mem_t *);	/* add id to groups struct */
+static int tac_group_add(tac_group *, tac_groups *, mem_t *, enum token);	/* add id to groups struct */
 static int tac_group_check(tac_group *, tac_groups *, tac_group *);	/* check for id in groups struct */
 static int tac_group_regex_check(tac_session *, struct mavis_cond *, tac_groups *, tac_group *);
 static int tac_tag_list_check(tac_session *, tac_host *, tac_user *);
@@ -419,6 +419,7 @@ void complete_realm(tac_realm *r)
 	RS(aggregate_dev, NULL);
 	RS(aggregate_net, NULL);
 	RS(aggregate_endpoint, NULL);
+	RS(do_callcheck, BISTATE_NO);
 	if (!(r->default_host->bug_compatibility & CLIENT_BUG_NO_INHERIT))
 	    r->default_host->bug_compatibility |= rp->default_host->bug_compatibility;
 #ifdef WITH_SSL
@@ -811,7 +812,7 @@ void expire_dynamic_endpoints(tac_realm *r)
     }
     if (r->realms)
 	for (rb_node_t * rbn = RB_first(r->realms); rbn; rbn = RB_next(rbn))
-	    expire_dynamic_users(RB_payload(rbn, tac_realm *));
+	    expire_dynamic_endpoints(RB_payload(rbn, tac_realm *));
 }
 
 void expire_dynamic_acls(tac_realm *r)
@@ -1678,7 +1679,7 @@ static void parse_aggregate(struct sym *sym, tac_realm *r)
 	return;
 	}
     default:
-	parse_error_expect(sym, S_device, S_host, S_net, S_unknown);
+	parse_error_expect(sym, S_device, S_host, S_net, S_endpoint, S_unknown);
     }
     sym_get(sym);
     parse(sym, S_equal);
@@ -2626,7 +2627,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    parse_error_expect(sym, S_password, S_pap, S_login, S_accounting, S_authentication, S_access, S_authorization, S_warning,
 			       S_connection, S_dns, S_cache, S_log, S_umask, S_retire, S_user, S_group, S_profile, S_acl, S_mavis,
 			       S_enable, S_net, S_parent, S_ruleset, S_time, S_realm, S_trace, S_debug, S_dacl,
-			       S_anonenable, S_mschap, S_chap,
+			       S_anonenable, S_mschap, S_chap, S_endpoint,
 			       S_key, S_motd, S_welcome, S_reject, S_permit, S_bug, S_augmented_enable, S_singleconnection, S_context,
 			       S_script, S_message, S_session, S_maxrounds, S_host, S_device, S_syslog, S_proctitle, S_coredump, S_alias,
 			       S_script_order, S_skip, S_aaa_protocol_allowed, S_dscp, S_aggregate,
@@ -2767,7 +2768,7 @@ tac_profile *new_profile(mem_t *mem, char *name, tac_realm *r)
 
 struct endpoint {
    u_char mac[6];
-   tac_groups *groups;
+   tac_groups groups;
 };
 
 tac_user *lookup_endpoint(tac_session *session)
@@ -2780,24 +2781,27 @@ tac_user *lookup_endpoint(tac_session *session)
     u_char mac[6];
     mac_to_binary(ascii_mac, mac);
     for (tac_realm * r = session->ctx->realm; r && !res; r = r->parent) {
-	if (r->mactable) {
-	    struct endpoint *e = RB_lookup(r->mactable, mac);
-	    if (e) {
-		res = mem_alloc(session->mem, sizeof(tac_user));
-		res->name = session->nac_addr_ascii;
-		res->mem = session->mem;
-		res->realm = session->ctx->realm;
-		res->groups = e->groups;
-		for (int i = 0; i <= PW_MAVIS; i++)
-		    res->passwd[i] = &passwd_deny_dflt;
-		return res;
-	    }
-	}
 	if (r->endpointtable)
 	    res = RB_lookup(r->endpointtable, &user);
-	if (res && res->dynamic && (res->dynamic < io_now.tv_sec)) {
-	    RB_search_and_delete(r->endpointtable, res);
-	    res = NULL;
+	if (r->mactable && (!res || (res->merged_with_mactable == BISTATE_NO))) {
+	    struct endpoint *e = RB_lookup(r->mactable, mac);
+	    if (e) {
+		if (res) {
+		    res->merged_with_mactable = BISTATE_YES;
+		    for (u_int i = 0; i < e->groups.count; i++)
+			tac_group_add(e->groups.groups[i], res->groups, res->mem, S_endpoint);
+		} else {
+		    res = mem_alloc(session->mem, sizeof(tac_user));
+		    res->name = session->nac_addr_ascii;
+		    res->mem = session->mem;
+		    res->realm = session->ctx->realm;
+		    res->groups = &e->groups;
+		    for (int i = 0; i <= PW_MAVIS; i++)
+			res->passwd[i] = &passwd_deny_dflt;
+		}
+	    }
+	    if (res)
+		return res;
 	}
     }
     return res;
@@ -2831,9 +2835,8 @@ static void add_mac(struct sym *sym, tac_group *g, tac_realm *r)
 	RB_insert(r->mactable, e);
     }
 
-    if (!e->groups)
-	e->groups = mem_alloc(NULL, sizeof(tac_groups));
-    tac_group_add(g, e->groups, NULL);
+    if (!tac_group_check(g, &e->groups, NULL))
+	tac_group_add(g, &e->groups, NULL, S_endpoint);
     sym_get(sym);
 }
 
@@ -2942,7 +2945,7 @@ static void parse_group(struct sym *sym, tac_realm *r, tac_group *parent)
 		parse_endpoint_group(sym, g, r);
 		continue;
 	    default:
-		parse_error_expect(sym, S_group, S_parent, S_closebra, S_unknown);
+		parse_error_expect(sym, S_group, S_parent, S_closebra, S_endpoint, S_unknown);
 	    }
 	sym_get(sym);
     }
@@ -3332,6 +3335,8 @@ static void parse_user(struct sym *sym, tac_realm *r)
 
 int normalize_mac(char *in, char *out)
 {
+    if (!in)
+	return 0;
     char *m = out;
     char *p = in;
     size_t i;
@@ -3348,6 +3353,8 @@ int normalize_mac(char *in, char *out)
 
 static void parse_endpoint(struct sym *sym, tac_realm *r)
 {
+    r->do_callcheck = BISTATE_YES;
+
     if (!r->endpointtable)
 	r->endpointtable = RB_tree_new(compare_name, (void (*)(void *)) free_user);
 
@@ -3379,6 +3386,7 @@ static void parse_endpoint(struct sym *sym, tac_realm *r)
 
     tac_user *user = new_user(mac, S_host, r);
     user->line = sym->line;
+    user->is_endpoint = BISTATE_YES;
 
     tac_user *n = (tac_user *) RB_lookup(r->endpointtable, (void *) user);
     if (n)
@@ -3415,8 +3423,14 @@ int parse_user_profile(struct sym *sym, tac_user *user)
 	return -1;
     }
     sym_init(sym);
-    while (sym->code == S_openbra)
-	parse_user_attr(sym, user);
+
+    if (user->is_endpoint)
+	while (sym->code == S_openbra)
+	    parse_endpoint_attr(sym, user);
+    else
+	while (sym->code == S_openbra)
+	    parse_user_attr(sym, user);
+
     if (sym->code != S_eof)
 	parse_error_expect(sym, S_openbra, S_eof, S_unknown);
     return get_decrypt_values();
@@ -3441,42 +3455,6 @@ int parse_user_profile_fmt(struct sym *sym, tac_user *user, char *fmt, ...)
     sym->in = sym->tin = s;
     sym->len = sym->tlen = l;
     int res = parse_user_profile(sym, user);
-    free(s);
-    return res;
-}
-
-int parse_endpoint_profile(struct sym *sym, tac_user *user)
-{
-    sym->env_valid = 1;
-    if (setjmp(sym->env)) {
-	decrypt_free_values();
-	return -1;
-    }
-    sym_init(sym);
-    while (sym->code == S_openbra)
-	parse_endpoint_attr(sym, user);
-    return get_decrypt_values();
-}
-
-int parse_endpoint_profile_fmt(struct sym *sym, tac_user *user, char *fmt, ...)
-{
-    va_list ap;
-
-    va_start(ap, fmt);
-    int n = vsnprintf(NULL, 0, fmt, ap);
-    va_end(ap);
-    if (n < 0 || n == INT_MAX)
-	return -1;
-
-    int l = n + 1;
-    char *s = Xcalloc(1, l);
-    va_start(ap, fmt);
-    vsnprintf(s, l, fmt, ap);
-    va_end(ap);
-
-    sym->in = sym->tin = s;
-    sym->len = sym->tlen = l;
-    int res = parse_endpoint_profile(sym, user);
     free(s);
     return res;
 }
@@ -3685,7 +3663,7 @@ static void parse_member_list(struct sym *sym, tac_groups **groups, mem_t *mem, 
     do {
 	tac_group *g = lookup_group(sym->buf, r);
 	if (g)
-	    tac_group_add(g, *groups, mem);
+	    tac_group_add(g, *groups, mem, S_user);
 	else if (!setjmp(sym->env)) {
 	    tac_group_new(sym, sym->buf, r);
 	    parse_error(sym, "Group '%s' not found.", sym->buf);
@@ -5823,6 +5801,7 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
     case S_server_port:
     case S_server_address:
     case S_radius:
+    case S_endpoint:
 #if defined(WITH_SSL)
     case S_tls_conn_version:
     case S_tls_conn_cipher:
@@ -6101,7 +6080,7 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 			   S_cmd, S_context, S_conn_protocol, S_conn_transport, S_nac, S_device, S_nas, S_nasname,
 			   S_nacname, S_host, S_port, S_user, S_user_original, S_group, S_member, S_memberof,
 			   S_devicename, S_deviceaddress, S_devicedns, S_devicetag, S_deviceport,
-			   S_client, S_clientname, S_clientdns, S_clientaddress,
+			   S_client, S_clientname, S_clientdns, S_clientaddress, S_endpoint,
 			   S_password, S_service, S_protocol, S_authen_action,
 			   S_authen_type, S_authen_service, S_authen_method, S_privlvl, S_vrf, S_dn, S_type, S_identity_source,
 			   S_server_name, S_server_address, S_server_port, S_usertag, S_aaa_protocol,
@@ -6373,11 +6352,13 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 	case S_type:
 	    v = session->type;
 	    break;
-	case S_user:
-	    v = &session->username;
-	    break;
 	case S_endpoint:
 	    v = &session->nac_addr_ascii;
+	    if (v)
+		break;
+	    // fallthrough to S_user
+	case S_user:
+	    v = &session->username;
 	    break;
 	case S_user_original:
 	    v = &session->username_orig;
@@ -6581,7 +6562,7 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
 
     if (dict->id > -1) {
 	*data++ = RADIUS_A_VENDOR_SPECIFIC;
-	*data++ = len;
+	*data++ = len + tag_len;
 	data = set_uint(data, a->attr->dict->id, 4);
 	data_len += 6;
     }
@@ -6812,16 +6793,12 @@ enum token tac_script_eval_r(tac_session *session, struct mavis_action *m, enum 
     return m->n ? tac_script_eval_r(session, m->n, level) : S_unknown;
 }
 
-struct rad_action *new_rad_action(mem_t *mem, struct rad_dict_attr *attr, char *tag, union rad_action_union *u, struct log_item *li)
+struct rad_action *new_rad_action(mem_t *mem, struct rad_dict_attr *attr, u_char tag, union rad_action_union *u, struct log_item *li)
 {
     struct rad_action *a = mem_alloc(mem, sizeof(struct rad_action));
     a->attr = attr;
     a->li = li;
-    if (tag) {
-	int t = atoi(tag);
-	if ((t & 0xff) == t)
-	    a->tag = (u_char) (t & 0xff);
-    }
+    a->tag = tag;
     memcpy(&a->u, u, sizeof(a->u));
     return a;
 }
@@ -6955,19 +6932,23 @@ static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int 
 	    m->code = sym->code;
 	    sym_get(sym);
 	    parse(sym, S_leftsquarebra);
-	    char *tag = strrchr(sym->buf, ':');
-	    if (tag) {
-		char *t = tag + 1;
+	    char *tag_tmp = strrchr(sym->buf, ':');
+	    if (tag_tmp) {
+		char *t = tag_tmp + 1;
 		while (*t && isdigit(*t))
 		    t++;
 		if (*t)
-		    tag = NULL;
+		    tag_tmp = NULL;
 		else
-		    *tag = 0;
+		    *tag_tmp = 0;
 	    }
 	    struct rad_dict_attr *attr = rad_dict_attr_lookup(sym);
-	    if (tag)
-		*tag++ = ':';
+	    u_char tag = 0;
+	    if (tag_tmp) {
+		int i = atoi(tag_tmp);
+		if (i > 0 && i < 32)
+		    tag = (u_char) i;
+	    }
 	    if (!attr)
 		parse_error(sym, "RADIUS attribute %s not recognized", sym->buf);
 	    sym_get(sym);
@@ -7094,10 +7075,10 @@ static tac_group *tac_group_new(struct sym *sym, char *name, tac_realm *r)
 }
 
 /* add id to groups struct */
-static int tac_group_add(tac_group *add, tac_groups *g, mem_t *mem)
+static int tac_group_add(tac_group *add, tac_groups *g, mem_t *mem, enum token token)
 {
     if (g->count == g->allocated) {
-	g->allocated += 32;
+	g->allocated += (token == S_endpoint) ? 1 : 16;
 	g->groups = (tac_group **) mem_realloc(mem, g->groups, g->allocated * sizeof(tac_group));
     }
     g->groups[g->count] = add;

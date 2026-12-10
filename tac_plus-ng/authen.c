@@ -2915,24 +2915,25 @@ static void do_radius_callcheck(tac_session *session)
     char *info = "radius call check";
 #define rd session->radius_data
 
-    if (set_rad_endpoint(session, info))
+    if (session->mavisauth_res == S_error) {
+	// Backend failure.
+	report_auth(session, info, hint, res);
+	rad_send_error(session, RADIUS_V_ERROR_CAUSE_RESOURCES_UNAVAILABLE);
+	return;
+    }
+
+    if (!session->user && set_rad_endpoint(session, info))
 	return;
 
     char *resp = NULL;
 
     if (query_mavis_mab(session, do_radius_callcheck, PW_LOGIN))
 	return;
+
     if (session->user) {
 	session->mavisauth_res = S_permit;
 	res = check_access(session, NULL, NULL, &hint, &resp);
 	user_expiry_check(&res, session->user, &hint);
-    }
-
-    if (res == S_error) {
-	// Backend failure.
-	report_auth(session, info, hint, res);
-	rad_send_error(session, RADIUS_V_ERROR_CAUSE_RESOURCES_UNAVAILABLE);
-	return;
     }
 
     if (res == S_permit && session->profile) {
@@ -2957,8 +2958,9 @@ static void do_radius_callcheck(tac_session *session)
 void rad_authen(tac_session *session)
 {
     if (rd->pak_in->code == RADIUS_CODE_ACCESS_REQUEST) {
-	if (session->service_type == RADIUS_V_SERVICE_TYPE_CALL_CHECK) {
+	if (session->ctx->realm->do_callcheck == BISTATE_YES && session->service_type == RADIUS_V_SERVICE_TYPE_CALL_CHECK) {
 	    session->is_callcheck = BISTATE_YES;
+	    session->flag_mavis_info = (session->ctx->realm->mavis_userdb == TRISTATE_YES) ? 0 : 1;
 	    char *mac = mem_alloc(session->mem, 13);
 	    if (normalize_mac(session->nac_addr_ascii.txt, mac)) {
 		mem_free(session->mem, &session->nac_addr_ascii.txt);
@@ -2966,8 +2968,7 @@ void rad_authen(tac_session *session)
 		do_radius_callcheck(session);
 		return;
 	    }
-	    cleanup_session(session, 0); // request is malformed, don't bother sending a reply
-	    return;
+	    // MAB check failed, just fall through.
 	}
 	if (rad_check_dacl(session)) {
 	    do_radius_dacl(session);

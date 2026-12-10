@@ -335,6 +335,8 @@ typedef struct {
 	BISTATE(passwd_oneshot);
 	BISTATE(fallback_only);
 	BISTATE(rewritten_only);
+	BISTATE(is_endpoint);
+	BISTATE(merged_with_mactable);
     } __attribute__((__packed__));
     av_ctx *avc;
     struct tac_profile *profile;
@@ -473,6 +475,7 @@ struct realm {
 	BISTATE(use_tls_psk);
 	BISTATE(visited);
 	BISTATE(skip_parent_script);
+	BISTATE(do_callcheck);
 #ifdef WITH_SSL
 	TRISTATE(tls_accept_expired);
 	TRISTATE(tls_autodetect);
