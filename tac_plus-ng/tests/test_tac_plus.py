@@ -892,6 +892,7 @@ class MsChap(TacPlusTestCase):
         challenge, peer = os.urandom(16), os.urandom(16)
         hashed = crypto.mschapv2_challenge_hash(peer, challenge, b"alice")
         self.assertEqual(mschap_v2(self.connect(), "alice", challenge, peer, hashed * 3), "FAIL")
+        self.assertNotIn("no such user", self.wait_log("authentication", "mschapv2 login failed"))
 
 
 @unittest.skipUnless(TAC_PLUS and {"openssl3", "crypto"} <= features("tac_plus"),
@@ -907,6 +908,7 @@ class MsChapWithoutDes(TacPlusTestCase):
     def check(self, d, logins):
         with open(d.stderr_path) as f:
             self.assertEqual(f.read().count(DES_FAILED), logins)
+        self.assertNotIn("no such user", self.wait_log("authentication", "login failed", daemon=d))
         # only MS-CHAP fails: PAP needs no DES
         self.assertEqual(self.connect(daemon=d).pap("alice", "alicepw").status_name, "PASS")
 

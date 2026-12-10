@@ -1342,7 +1342,9 @@ static void do_mschap(tac_session *session)
 	    else if (!memcmp(response, resp[48] ? resp + 24 : resp, 24))
 		res = TAC_PLUS_AUTHEN_STATUS_PASS;
 
-	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
+	    if (res != TAC_PLUS_AUTHEN_STATUS_PASS)
+		hint = hint_failed;
+	    else
 		res = user_invalid(session->user, &hint);
 	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
 		res = cfg_get_access_nas(session, &hint);
@@ -1420,7 +1422,9 @@ static void do_mschapv2(tac_session *session)
 		    res = TAC_PLUS_AUTHEN_STATUS_PASS;
 	    }
 
-	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
+	    if (res != TAC_PLUS_AUTHEN_STATUS_PASS)
+		hint = hint_failed;
+	    else
 		res = user_invalid(session->user, &hint);
 	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
 		res = cfg_get_access_nas(session, &hint);
