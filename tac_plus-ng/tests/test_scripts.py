@@ -694,6 +694,19 @@ class PermitIfAuthenticated(DaemonTestCase):
 		key = tactest
 		permit if-authenticated = yes
 	}
+	profile unknown {
+		script {
+			if (service == shell) {
+				set priv-lvl = 7
+				permit
+			}
+		}
+	}
+	device profiled {
+		address = 127.0.10.2
+		key = tactest
+		permit if-authenticated profile = unknown
+	}
 	ruleset {
 		rule { script { permit } }
 	}
@@ -713,6 +726,11 @@ class PermitIfAuthenticated(DaemonTestCase):
 
     def test_device_without_it(self):
         self.assertEqual(self.unknown_user("127.0.0.1", self.AUTHEN_METH_LOCAL), "FAIL")
+
+    def test_profile_enables_it(self):
+        """permit if-authenticated profile = <profile> alone: the unknown user gets that profile."""
+        r = self.connect(source="127.0.10.2").author("nobody", ["service=shell", "cmd="], authen_method=self.AUTHEN_METH_LOCAL)
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=7"]), r)
 
 
 class MavisAttributes(FlagTestCase):

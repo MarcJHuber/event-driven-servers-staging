@@ -58,7 +58,6 @@ static int ldap_sizelimit = 100;
 static int ldap_skip_memberof = -1;
 static int ldap_skip_posixgroup = -1;
 static int ldap_skip_groupofnames = -1;
-static int use_starttls = 0;
 static int ldap_skip_starttls = 0;
 
 static void usage(void)
@@ -70,7 +69,6 @@ Important environment variables and ther defaults:\n\
  LDAP_USER                     unset (LDAP bind user DN)\n\
  LDAP_PASSWD                   unset (LDAP bind user password)\n\
  LDAP_BASE                     unset (LDAP search base)\n\
- USE_STARTTLS                  unset (set: StartTLS is mandatory, also if not offered)\n\
  LDAP_SIZELIMIT                100 (maximum number of LDAP search results; more groups: FAIL)\n\
  LDAP_MEMBEROF_FILTER          unset (regex, please adjust if needed)\n\
  LDAP_MEMBEROF_REGEX           ^cn=([^,]+),.* (please adjust this)\n\
@@ -89,7 +87,7 @@ Leaving the ones below as-is is likely safe:\n\
  LDAP_SKIP_MEMBEROF            unset (0: don't skip memberOf lookups, 1: skip)\n\
  LDAP_SKIP_POSIXGROUP          unset (0: don't skip posixGroup lookups, 1: skip)\n\
  LDAP_SKIP_GROUPOFNAMES        unset (0: don't skip groupOfNames lookups, 1: skip)\n\
- LDAP_SKIP_STARTTLS            unset (0: StartTLS, clear text if refused and not offered, 1: skip, clear text)\n"
+ LDAP_SKIP_STARTTLS            unset (0: StartTLS is mandatory on ldap://, 1: skip, clear text)\n"
 #ifdef LDAP_OPT_X_TLS_PROTOCOL_TLS1_3
 	    " LDAP_TLS_PROTOCOL_MIN         TLS1_2 (TLS1_0, TLS1_1, TLS1_2, TLS1_3)\n"
 #else
@@ -190,25 +188,8 @@ static int LDAP_eval_rootdse(LDAP *ldap, LDAPMessage *res)
 
 static int LDAP_bind(LDAP *, const char *, const char *);
 
-// Reads the root DSE without a bind.
-static int LDAP_offers_starttls(LDAP *ldap, int *offers)
-{
-    char *attrs[] = { "supportedExtension", NULL };
-    LDAPMessage *res = NULL;
-    *offers = 0;
-    int rc = ldap_search_ext_s(ldap, "", LDAP_SCOPE_BASE, "(objectClass=*)", attrs, 0, NULL, NULL, NULL, 1, &res);
-    LDAPMessage *entry = (rc == LDAP_SUCCESS) ? ldap_first_entry(ldap, res) : NULL;
-    struct berval **v = entry ? ldap_get_values_len(ldap, entry, "supportedExtension") : NULL;
-    for (int i = 0; v && v[i]; i++)
-	if (!strcmp(v[i]->bv_val, LDAP_SERVER_START_TLS_OID))
-	    *offers = 1;
-    if (v)
-	ldap_value_free_len(v);
-    ldap_msgfree(res);
-    return rc;
-}
-
-// StartTLS is the first request: slapd refuses it while an earlier request is outstanding.
+// StartTLS is mandatory on ldap:// unless LDAP_SKIP_STARTTLS=1.
+// It is the first request: slapd refuses it while an earlier request is outstanding.
 static int LDAP_starttls(LDAP *ldap)
 {
     // opens the connection without a request; on ldaps:// this includes the TLS handshake
@@ -219,29 +200,19 @@ static int LDAP_starttls(LDAP *ldap)
     }
     if (ldap_tls_inplace(ldap))
 	return LDAP_SUCCESS;
-    if (!ldap_skip_starttls) {
-	rc = ldap_start_tls_s(ldap, NULL, NULL);
-	if (rc == LDAP_SUCCESS)
-	    return rc;
+    if (ldap_skip_starttls) {
+	fprintf(stderr, "%d: the connection to the LDAP server has no TLS: the binds send the passwords in clear text\n", __LINE__);
+	return LDAP_SUCCESS;
+    }
+    rc = ldap_start_tls_s(ldap, NULL, NULL);
+    if (rc != LDAP_SUCCESS) {
 	char *diag = NULL;
 	ldap_get_option(ldap, LDAP_OPT_DIAGNOSTIC_MESSAGE, (void *) &diag);
 	fprintf(stderr, "%d: StartTLS: %s%s%s\n", __LINE__, ldap_err2string(rc), diag ? ": " : "", diag ? diag : "");
 	if (diag)
 	    ldap_memfree(diag);
-	if (use_starttls || LDAP_API_ERROR(rc))
-	    return rc;
-	// the server refused without a TLS handshake, so the connection stays usable; an offered StartTLS must work
-	int offers = 0;
-	int rc_dse = LDAP_offers_starttls(ldap, &offers);
-	if (rc_dse != LDAP_SUCCESS) {
-	    fprintf(stderr, "%d: root DSE: %s (set USE_STARTTLS=1 or LDAP_SKIP_STARTTLS=1)\n", __LINE__, ldap_err2string(rc_dse));
-	    return rc_dse;
-	}
-	if (offers)
-	    return rc;
     }
-    fprintf(stderr, "%d: the connection to the LDAP server has no TLS: the binds send the passwords in clear text\n", __LINE__);
-    return LDAP_SUCCESS;
+    return rc;
 }
 
 static int LDAP_init(LDAP **ldap, int *capabilities)
@@ -431,8 +402,13 @@ static int LDAP_init(LDAP **ldap, int *capabilities)
     }
 
     rc = LDAP_bind(*ldap, ldap_dn, ldap_pw);
-    if (rc != LDAP_SUCCESS)
+    if (rc != LDAP_SUCCESS) {
+	// the root DSE searches below must not hide a failed bind
 	fprintf(stderr, "%d: %s: %s\n", __LINE__, ldap_dn, ldap_err2string(rc));
+	ldap_unbind_ext_s(*ldap, NULL, NULL);
+	*ldap = NULL;
+	return rc;
+    }
 
     if (!capabilities_set) {
 	char *attrs[] = { "+", NULL };	// OpenLDAP
@@ -1558,7 +1534,6 @@ int main(int argc, char **argv __attribute__((unused)))
 	check_filter("LDAP_FILTER_GROUP", ldap_filter_group);
     ldap_dn = getenv("LDAP_USER");
     ldap_pw = getenv("LDAP_PASSWD");
-    use_starttls = getenv("USE_STARTTLS") != NULL;
     ldap_tacmember_map_ou = getenv("LDAP_TACMEMBER_MAP_OU") != NULL;
 
     tmp = getenv("LDAP_SKIP_MEMBEROF");
@@ -1573,10 +1548,6 @@ int main(int argc, char **argv __attribute__((unused)))
     tmp = getenv("LDAP_SKIP_STARTTLS");
     if (tmp)
 	ldap_skip_starttls = atoi(tmp);
-    if (use_starttls && ldap_skip_starttls) {
-	fprintf(stderr, "USE_STARTTLS and LDAP_SKIP_STARTTLS=1 contradict each other, aborting.\n");
-	exit(EXIT_FAILURE);
-    }
 
     errcode = 0;
     ad_result_regex = mypcre2_compile((PCRE2_SPTR8) ",\\s+data\\s+([^,]+),", PCRE2_ZERO_TERMINATED, 0, &errcode, &erroffset, NULL);
