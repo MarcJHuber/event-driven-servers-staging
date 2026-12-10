@@ -4157,10 +4157,11 @@ static void parse_user_attr(struct sym *sym, tac_user *user)
 	case S_timespec:
 	    sym->code = S_time;
 	case S_time:
-	    if (!user->timespectable)
+	    if (!user->timespectable) {
 		user->timespectable = init_timespec();
+		mem_add_free(user->mem, free_config_tree, user->timespectable);
+	    }
 	    parse_timespec(user->timespectable, sym);
-	    mem_add_free(user->mem, free_config_tree, user->timespectable);
 	    continue;
 	default:
 	    parse_error_expect(sym, S_member, S_valid, S_debug, S_message, S_password, S_enable, S_fallback_only, S_hushlogin, S_ssh_key_id,
