@@ -11,8 +11,11 @@ keeps open, MAVIS children left behind) are skipped, and so are the
 self-tests of those checks; run-tests uses gmake if there is one.
 On Linux, the checks of UDP sockets get them from the kernel through
 sock_diag. A Linux kernel without CONFIG_INET_UDP_DIAG does not give
-them, and those checks are skipped. On FreeBSD, the checks get the UDP
-sockets from netstat. On other systems, they are skipped.
+them, and those checks are skipped. The checks of the spawnd queue of a
+worker read Unix sockets through sock_diag. A Linux kernel without
+CONFIG_UNIX_DIAG does not give them, and those checks are skipped too.
+On FreeBSD, the checks get the UDP sockets from netstat. On other
+systems, they are skipped.
 On FreeBSD and OpenBSD, lo0 has only 127.0.0.1; as root,
 "sh tac_plus-ng/tests/loopback-aliases" adds the other local
 addresses that the tests bind. If one of them is missing, those tests

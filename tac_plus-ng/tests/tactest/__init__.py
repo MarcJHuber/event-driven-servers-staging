@@ -72,8 +72,8 @@ from .tacacs import Closed, Connection, Packet, ProtocolError
 __all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "SOURCE", "SUPPRESSIONS", "Closed", "Connection", "Daemon",
            "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "binary", "config", "cpu_seconds",
            "detect", "dns", "features", "ipv6_available", "local_address", "mavis_stub", "needs_loopback_net",
-           "needs_udp_diag", "prefix", "radius", "run_with_group_db", "sample", "sanitizers", "tacacs", "tls",
-           "udp_diag_missing"]
+           "needs_udp_diag", "needs_unix_diag", "prefix", "radius", "run_with_group_db", "sample", "sanitizers",
+           "tacacs", "tls", "udp_diag_missing"]
 
 # top of the source tree: the samples, the RADIUS dictionary
 SOURCE = daemon.TOP
@@ -94,26 +94,36 @@ def udp_diag_missing():
     return missing and "%s: the kernel needs CONFIG_INET_UDP_DIAG" % missing
 
 
-def needs_udp_diag(test):
-    """Skip a test method or a test class where udp_diag_missing(); the probe runs when the test starts."""
-    def check(case):
-        missing = udp_diag_missing()
-        if missing:
-            case.skipTest(missing)
-    if isinstance(test, type):
-        set_up = test.setUp
+def _skip_where(missing):
+    """A decorator that skips a test method or a test class where missing() gives a reason.
 
-        def setUp(case):
+    The probe runs when the test starts.
+    """
+    def decorate(test):
+        def check(case):
+            reason = missing()
+            if reason:
+                case.skipTest(reason)
+        if isinstance(test, type):
+            set_up = test.setUp
+
+            def setUp(case):
+                check(case)
+                set_up(case)
+            test.setUp = setUp
+            return test
+
+        @functools.wraps(test)
+        def run(case, *args, **kw):
             check(case)
-            set_up(case)
-        test.setUp = setUp
-        return test
+            return test(case, *args, **kw)
+        return run
+    return decorate
 
-    @functools.wraps(test)
-    def run(case, *args, **kw):
-        check(case)
-        return test(case, *args, **kw)
-    return run
+
+needs_udp_diag = _skip_where(udp_diag_missing)
+# for a test that reads Unix sockets through daemon.unix_socket()
+needs_unix_diag = _skip_where(daemon.unix_diag_missing)
 
 
 # set in the namespace of run_with_group_db()

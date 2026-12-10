@@ -37,8 +37,9 @@ import threading
 import time
 import unittest
 
-from tactest import LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, detect, needs_loopback_net
-from tactest.daemon import DaemonError, alive, free_port, proc_stat
+from tactest import (LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, detect, needs_loopback_net,
+                     needs_unix_diag)
+from tactest.daemon import DaemonError, alive, connections, free_port, proc_stat, spawnd_queue
 from tactest.tacacs import HEADER_LEN
 
 POLICY = """
@@ -525,6 +526,7 @@ class WorkerEndsAtTheUserLimit(DaemonTestCase):
 
 
 @unittest.skipUnless(LINUX, "workers are found through /proc")
+@needs_unix_diag
 class DyingWorker(DaemonTestCase):
     """A new connection when the only worker with room left was told it may die.
 
@@ -549,9 +551,17 @@ class DyingWorker(DaemonTestCase):
 
         periodics() in mavis/spawnd_main.c runs once a second and flags them only in a
         second that is a multiple of 8, so the flag comes up to 1 s after that boundary.
+        Each run starts 1 s after the start of the last run, so a late run can skip that
+        second: then the flag comes 8 s later.
         """
         now = time.time()
         select.select([], [], [], (int(now) // 8 + 1) * 8 + margin - now)
+
+    def wait_for(self, condition, timeout, message):
+        deadline = time.monotonic() + timeout
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, message)
+            select.select([], [], [], 0.02)
 
     @staticmethod
     def resume(pid):
@@ -570,15 +580,15 @@ class DyingWorker(DaemonTestCase):
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
         (idle,) = set(d.workers()) - {first}
-        # let spawnd count the closed connection before the worker stops
-        select.select([], [], [], 0.5)
+        # spawnd flags only a worker whose SCM_DONE it has read
+        self.wait_for(lambda: connections(d.pid) == 1, 5, "spawnd did not count the closed connection")
         stop(self, idle)
         self.addCleanup(self.resume, idle)
 
-        self.after_next_tick()
+        self.wait_for(lambda: spawnd_queue(d.pid, idle), 20, "spawnd did not send SCM_MAY_DIE to the idle worker")
 
         c = self.connect(daemon=d, timeout=5.0)
-        select.select([], [], [], 0.5)
+        self.wait_for(lambda: connections(d.pid) == 2, 5, "spawnd did not pass the connection")
         self.resume(idle)
         try:
             reply = c.pap("alice", "alicepw")
