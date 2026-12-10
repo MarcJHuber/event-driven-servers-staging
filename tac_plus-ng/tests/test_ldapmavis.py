@@ -68,6 +68,7 @@ ALICE, BOB, DAVE = (f"uid={uid},ou=people,{BASE}" for uid in ("alice", "bob", "d
 QUOTE_GROUP = 'cn=q\\"r,ou=groups,' + BASE
 COMMA_GROUP = 'cn=a\\,b,ou=groups,' + BASE
 BLOCKED_GROUP = 'cn=c\\,d,ou=groups,' + BASE
+ESCAPED_GROUP = 'cn=e\\,f,ou=groups,' + BASE
 # memberOf as in Active Directory (OpenLDAP has it only with the memberof overlay), sshPublicKey as in openssh-lpk
 EXTRA_SCHEMA = """\
 attributetype ( 1.2.840.113556.1.2.102 NAME 'memberOf' SUP distinguishedName )
@@ -325,8 +326,21 @@ cn: Pete
 sn: Pete
 userPassword: petepw
 sshPublicKey:: $pete_key
+
+dn: $escaped_group
+objectClass: organizationalRole
+cn: e,f
+
+dn: uid=kiri,ou=people,$base
+objectClass: inetOrgPerson
+objectClass: extensibleObject
+uid: kiri
+cn: Kiri
+sn: Kiri
+userPassword: kiripw
+memberOf: $escaped_group
 """).substitute(base=BASE, reader=READER, staff=STAFF, quote_group=QUOTE_GROUP, comma_group=COMMA_GROUP,
-               blocked_group=BLOCKED_GROUP, nina_key=NINA_KEY,
+               blocked_group=BLOCKED_GROUP, escaped_group=ESCAPED_GROUP, nina_key=NINA_KEY,
                pete_key=base64.b64encode(PETE_KEY.encode()).decode())
 
 # for start(ldif=...): kim is a posixAccount in the group users (1000), and in netadmins (1001) by memberUid
@@ -1184,7 +1198,7 @@ class PolicyTemplate(string.Template):
 
 
 POLICY_GROUPS = {"quote_group": slapd_arg(QUOTE_GROUP), "comma_group": slapd_arg(COMMA_GROUP),
-                 "blocked_group": slapd_arg(BLOCKED_GROUP)}
+                 "blocked_group": slapd_arg(BLOCKED_GROUP), "escaped_group": slapd_arg(ESCAPED_GROUP)}
 POLICY = PolicyTemplate("""
 $module
 	user backend = mavis
@@ -1201,6 +1215,7 @@ $module
 	group ops { }
 	group people { }
 	group dev { }
+	group e { }
 	ruleset {
 		rule ou {
 			script { if (member == ops && member == people) { motd banner = "ops in people\\n" permit } }
@@ -1250,6 +1265,15 @@ $module
 		}
 		rule comma {
 			script { if (memberof == $comma_group) { motd banner = "comma\\n" permit } }
+		}
+		rule escaped_e {
+			script { if (memberof == $escaped_group && member == e) { motd banner = "escaped, member e\\n" permit } }
+		}
+		rule escaped {
+			script { if (memberof == $escaped_group) { motd banner = "escaped\\n" permit } }
+		}
+		rule empty {
+			script { if (memberof == "") { motd banner = "empty\\n" permit } }
 		}
 		rule staff {
 			script { if (memberof == "$staff") { motd banner = "staff\\n" permit } }
@@ -3678,18 +3702,6 @@ class LdapPython(LdapTests, DaemonTestCase):
         return MODULE.substitute(module="external", url=url, base=BASE, uid="{}", extra=extra,
                                  exec=command)
 
-    @unittest.skip("the Python back-end does not quote the values of TACMEMBER, MEMBEROF and SSHKEY")
-    def test_list_values(self):
-        pass
-
-    @unittest.skip("the Python back-end does not quote the values of TACMEMBER, MEMBEROF and SSHKEY")
-    def test_memberof_with_a_quote(self):
-        pass
-
-    @unittest.skip("the Python back-end does not refuse a group that the list cannot carry")
-    def test_password_change_with_a_refused_group(self):
-        pass
-
     @staticmethod
     def TRUST(cafile):
         # ldap3 compares only the DNS names of the certificate with the host
@@ -3781,6 +3793,103 @@ class LdapPython(LdapTests, DaemonTestCase):
             if text is None or text in content or time.monotonic() > deadline:
                 return content
             time.sleep(0.1)
+
+    def test_list_values(self):
+        """A quote, a comma or a line break in a directory value stays in that one value of TACMEMBER or SSHKEY.
+
+        milo is in the posixGroup x","admins, nina has a quote in the
+        comment of her SSH key, pete has a line break in his. None of them
+        is a member of admins, and all can log in. The back-end logs the
+        value it cannot send.
+        """
+        log = self.capture_stderr("list")
+        _, d = self.start()
+        # without OpenSSL the daemon has no ssh-key, so the SSH keys fail the profile
+        for user in ("milo", "nina", "pete") if "openssl" in features() else ("milo",):
+            with self.subTest(user=user), d.connect() as c:
+                r = c.ascii_login(user, user + "pw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
+        if "openssl" in features():
+            message = "user pete: SSHKEY value skipped: the list cannot carry it"
+            self.assertIn(message, self.stderr(log, message))
+
+    def test_memberof_with_an_escaped_comma(self):
+        """A group DN with an escaped comma is one MEMBEROF value, as the server sent it.
+
+        The default LDAP_MEMBEROF_REGEX gives the TACMEMBER value e\\ (up
+        to the escaped comma), which the list cannot carry: the answer fails,
+        with a message. The other regex gives e, which the motd shows.
+        """
+        message = "user kiri: TACMEMBER value refused: the list cannot carry it"
+        for i, regex in enumerate((None, "^cn=([a-z]+).*")):
+            with self.subTest(regex=regex):
+                log = self.capture_stderr(f"comma-{i}")
+                _, d = self.start(**({"LDAP_MEMBEROF_REGEX": regex} if regex else {}))
+                with d.connect() as c:
+                    r = c.ascii_login("kiri", "kiripw")
+                if regex:
+                    self.assertEqual((r.status_name, r.server_msg), ("PASS", "escaped, member e\n"), r)
+                    self.assertNotIn(message, self.stderr(log))
+                else:
+                    self.assertEqual(r.status_name, "FAIL", r)
+                    self.assertIn(message, self.stderr(log, message))
+
+    def test_list_value_refused(self):
+        """A TACMEMBER or MEMBEROF value that the list cannot carry, quoted or not, makes the answer a FAIL.
+
+        The back-end does not drop the group: a rule that denies by it
+        cannot miss it. uma is in a posixGroup with a line break in a cn,
+        una has a memberOf with a line break, uta is in a posixGroup with a
+        cn that has a comma and ends with a backslash.
+        """
+        lines = base64.b64encode(b"two\nlines").decode()
+        dn = base64.b64encode(f"cn=two\nlines,ou=groups,{BASE}".encode()).decode()
+        ldif = (f"\ndn: uid=uma,ou=people,{BASE}\nobjectClass: inetOrgPerson\nobjectClass: posixAccount\n"
+                "uid: uma\ncn: uma\nsn: uma\nuidNumber: 5002\ngidNumber: 5000\nhomeDirectory: /home/uma\n"
+                f"userPassword: umapw\n\ndn: cn=two-lines,ou=groups,{BASE}\nobjectClass: posixGroup\n"
+                f"cn: two-lines\ncn:: {lines}\ngidNumber: 5003\nmemberUid: uma\n"
+                + person("una", f"objectClass: extensibleObject\nmemberOf:: {dn}\n")
+                + f"\ndn:: {dn}\nobjectClass: organizationalRole\ncn:: {lines}\n"
+                + f"\ndn: uid=uta,ou=people,{BASE}\nobjectClass: inetOrgPerson\nobjectClass: posixAccount\n"
+                "uid: uta\ncn: uta\nsn: uta\nuidNumber: 5004\ngidNumber: 5000\nhomeDirectory: /home/uta\n"
+                f"userPassword: utapw\n\ndn: cn=comma-backslash,ou=groups,{BASE}\nobjectClass: posixGroup\n"
+                "cn: comma-backslash\ncn: b,c\\\ngidNumber: 5004\nmemberUid: uta\n")
+        log = self.capture_stderr("refused")
+        # an unknown user gets PASS_ADD on this device, a user with a malformed list does not
+        trusting = ("\tdevice trusting {\n\t\taddress = 127.0.11.5\n\t\tkey = tactest\n"
+                    "\t\tpermit if-authenticated = yes\n\t}\n")
+        _, d = self.start(ldif=ldif, settings=trusting if LINUX else "")
+        for user, attribute in (("uma", "TACMEMBER"), ("una", "MEMBEROF"), ("uta", "TACMEMBER")):
+            with self.subTest(user=user), d.connect() as c:
+                self.assertEqual(c.ascii_login(user, user + "pw").status_name, "FAIL")
+                message = f"user {user}: {attribute} value refused: the list cannot carry it"
+                self.assertIn(message, self.stderr(log, message))
+            if LINUX:
+                with self.subTest(user=user, request="authorization"), d.connect(source="127.0.11.5") as c:
+                    self.assertEqual(c.author(user, ["service=shell", "cmd="]).status_name, "FAIL")
+
+    def test_ssh_key_not_utf8(self):
+        """A sshPublicKey that is not UTF-8 is skipped with a message; as TACMEMBER (LDAP_TACMEMBER) it is refused."""
+        key = base64.b64encode(b"ssh-ed25519 \xff\xfe").decode()
+        ldif = person("vic", f"objectClass: extensibleObject\nsshPublicKey:: {key}\n")
+        # LDAP_SKIP_GROUPOFNAMES=0: TACMEMBER comes from the LDAP_TACMEMBER attribute
+        for i, (env, status, message) in enumerate((
+                ({}, "PASS", "user vic: SSHKEY value skipped: the list cannot carry it"),
+                ({"LDAP_TACMEMBER": "sshPublicKey", "LDAP_SKIP_GROUPOFNAMES": "0"}, "FAIL",
+                 "user vic: TACMEMBER value refused: the list cannot carry it"))):
+            with self.subTest(env=env):
+                log = self.capture_stderr(f"not-utf8-{i}")
+                _, d = self.start(ldif=ldif, **env)
+                with d.connect() as c:
+                    self.assertEqual(c.ascii_login("vic", "vicpw").status_name, status)
+                self.assertIn(message, self.stderr(log, message))
+
+    def test_no_memberof_without_groups(self):
+        """A memberOf that LDAP_MEMBEROF_FILTER takes away completely gives no MEMBEROF, not one empty value."""
+        _, d = self.start(LDAP_MEMBEROF_FILTER="^cn=nothing,")
+        with d.connect() as c:
+            r = c.ascii_login("kiri", "kiripw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_starttls_default(self):
