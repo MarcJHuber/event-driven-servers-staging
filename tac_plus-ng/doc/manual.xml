@@ -566,6 +566,14 @@
                 <emphasis>address</emphasis>
                 <literal>=</literal>
                 <emphasis>hostname</emphasis>
+            <listitem>
+              <para>
+                <literal>cleanup interval =</literal>
+                <emphasis>s</emphasis>
+              </para>
+              <para>Each worker process does its periodic tasks every <emphasis>s</emphasis> seconds. These tasks handle the signals that the worker got, tell <emphasis role="bold">spawnd</emphasis> that the worker is alive, check the <literal>retire timeout</literal>, and remove old entries of the caches (dynamic users and ACLs, DNS). <emphasis>s</emphasis> is a number of seconds without a time unit.</para>
+              <para>Default: 2</para>
+            </listitem>
               </para>
               <para>Preload DNS cache with
               <emphasis>address</emphasis>-to-<emphasis>hostname</emphasis>
@@ -655,6 +663,7 @@ device router.example.com {
     <section>
       <title>Realms</title>
       <para>Bascially, realms are containers to logically separate
+              <para>The daemon does not change the core file size limit (<literal>RLIMIT_CORE</literal>). The kernel writes a core file only if the soft limit of the worker process is above 0. Set the limit before the start of the daemon, for example with <literal>ulimit -c unlimited</literal> in the start script or with <literal>LimitCORE=infinity</literal> in a systemd unit. The kernel settings for core files also apply (for example <literal>kernel.core_pattern</literal> on Linux).</para>
         configuration sets. At top-level, there's the default realm (called
         <literal>default</literal> internally). Realms pass on most 
         configurations (e.g. logging, users (if there are no users defined in that realm scope), groups, profiles) to their sub-realms.</para>
@@ -2185,6 +2194,15 @@ mavis user filter = __internal__username_acl__ </screen>
               <emphasis>string</emphasis>
             </para>
             <para>
+          <listitem>
+            <para>
+              <literal>tls crl-dir =</literal>
+              <emphasis>directory</emphasis>
+            </para>
+            <para>Turns on a revocation check of client certificates. The daemon does not read CRL files. It looks for a file with the name <emphasis>directory</emphasis><literal>/</literal><emphasis>aki</emphasis><literal>/</literal><emphasis>serial</emphasis>. <emphasis>aki</emphasis> is the authority key identifier of the certificate, <emphasis>serial</emphasis> is its serial number, both in lower-case hex digits. For a certificate without an authority key identifier, <emphasis>aki</emphasis> is the MD5 hash of the issuer name. If the file exists, the daemon refuses the connection and logs <literal>peer cert revoked</literal>. The daemon also does this check for each CA certificate that the client sends with its certificate (<literal>ca cert revoked</literal>), but not for the CAs from <literal>tls ca-file</literal>.</para>
+            <para><literal>mavis_tacplus-ng_crl.pl --update --basedir=</literal><emphasis>directory</emphasis> <emphasis>crl-url</emphasis> gets a CRL (DER format) and makes these files. Run it regularly, for example from cron. It does not remove the files of an older CRL.</para>
+            <para>The check applies only with <literal>tls.peer.cert.validation</literal> <literal>cert</literal> or <literal>any</literal> (the default). A child realm without its own <literal>tls crl-dir</literal> uses the directory of its parent realm.</para>
+          </listitem>
               <literal>tls dhe = </literal>
               <emphasis>string</emphasis>
             </para>
@@ -3901,6 +3919,16 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
           <literal>jane.doe</literal>, and convert all other usernames to
           lower-case:</para>
       <screen xml:space="preserve">rewrite rewriteRule {
+              <row>
+                <entry>
+                  <literal>user.original</literal>
+                </entry>
+                <entry>
+                  <literal>== != =~ !~</literal>
+                </entry>
+                <entry>String or REGEX</entry>
+                <entry>The user name before a <literal>rewrite user</literal> action of a script (see "Rewriting User Names"). Before such an action, the value is not set.</entry>
+              </row>
     rewrite /^admin$/ jane.doe
     rewrite /^root$/ jane.doe
     rewrite /^.*$/ \L$0
@@ -3923,6 +3951,16 @@ device ... {
         rewritten-only
     }</screen>
     </section>
+              <row>
+                <entry>
+                  <literal>vrf</literal>
+                </entry>
+                <entry>
+                  <literal>== != =~ !~</literal>
+                </entry>
+                <entry>String or REGEX</entry>
+                <entry>The VRF of the listener that took the connection, as <literal>${vrf}</literal>. Without a VRF, the value is not set.</entry>
+              </row>
     <section>
       <title>Users</title>
       <para>The basic form of a user declarations is</para>
@@ -3946,6 +3984,7 @@ device ... {
               <literal>shell</literal> log-ins to the server.</para>
           <screen xml:space="preserve">password login = crypt aFtFBT4e5muQE
 password login = clear Ci5c0</screen>
+        <para>If the left-hand side of a string or REGEX condition has no value (for example <literal>user.original</literal> before a rewrite, or <literal>vrf</literal> without a VRF), a condition with <literal>==</literal> is false, and a condition with <literal>!=</literal> is true.</para>
           <para>For the argument after <literal>crypt</literal> you may
               use whatever hashes your <emphasis>crypt(3)</emphasis>
               implementation supports.</para>
