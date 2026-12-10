@@ -1709,6 +1709,17 @@ BANNER_POLICY = """
 # each banner line of a host profile gets "${message}${umessage}" at its end
 BANNER_PROFILE = "{ key = hostkey %s }" % " ".join(
     '%s banner = "%s"' % (kind, kind) for kind in ("welcome", "motd", "reject", "failed authentication") for _ in range(25))
+DACL_POLICY = """
+	include = "%s"
+	device radius-nas {
+		address = %s
+		radius.key = %s
+	}
+""" % (os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg"), DACL_NAS, DACL_SECRET)
+DACL_DATA = "\n".join("permit ip host 10.0.0.%d any" % i for i in range(1, 65))
+# name: (profile from the backend, RADIUS answer)
+DACL_ANSWERS = {"dacl": ('{ prefix = "ip:inacl" data = "%s" }' % DACL_DATA, "Access-Accept"),
+                "dacl-with-a-parse-error": ('{ prefix = "ip:inacl" data = "%s" bogus }' % DACL_DATA, "Access-Reject")}
 
 
 def banner_host_logins(case, d, n):
@@ -1716,6 +1727,19 @@ def banner_host_logins(case, d, n):
     for _ in range(n):
         with d.connect(source=BANNER_HOST, key="hostkey") as c:
             case.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+
+
+def dacl_downloads(case, d, name, n):
+    """n downloads of the DACL name over one RADIUS/TCP connection: each one is a MAVIS DACL answer."""
+    event = b"aaa:event=acl-download"
+    c = case.radius(DACL_SECRET, daemon=d, source=DACL_NAS, tcp=True)
+    try:
+        for _ in range(n):
+            r = c.access_request("#ACSACL#%s-00000000" % name, "", message_authenticator=True,
+                                 attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", CISCO_VENDOR, 1, len(event) + 2) + event)])
+            case.assertEqual(r.code_name, DACL_ANSWERS[name][1], r)
+    finally:
+        c.close()
 
 
 @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
@@ -1814,13 +1838,7 @@ class MavisAnswerFreed(DaemonTestCase):
 
     @needs_loopback_net
     def test_dacl_downloads_free_the_answer(self):
-        d = self.start("""
-	include = "%s"
-	device radius-nas {
-		address = %s
-		radius.key = %s
-	}
-""" % (os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg"), DACL_NAS, DACL_SECRET))
+        d = self.start(DACL_POLICY)
         stub = Stub(d)
         stub.set(dacls={"demoacl": '{ data = "%s" }' % DACL_ACE})
         worker = self.worker(d)
@@ -1844,6 +1862,18 @@ class MavisAnswerFreed(DaemonTestCase):
         banner_host_logins(self, d, 3)
         self.assertEqual(self.leaked_answers(d, worker, "fixup_banner"), [])
 
+    @needs_loopback_net
+    def test_dynamic_dacls_are_freed(self):
+        """Without a cache period the session frees the DACL, with one the next answer for the name frees it."""
+        for cache in (0, 60):
+            for name in DACL_ANSWERS:
+                with self.subTest(cache=cache, name=name):
+                    d = self.start(DACL_POLICY + "\tmavis cache timeout = %d\n" % cache)
+                    Stub(d).set(dacls={name: DACL_ANSWERS[name][0]})
+                    worker = self.worker(d)
+                    dacl_downloads(self, d, name, 3)
+                    self.assertEqual(self.leaked_answers(d, worker, "add_dacl"), [])
+
 
 def resident_bytes(pid):
     """VmRSS of a process (Linux)."""
@@ -1857,16 +1887,16 @@ def resident_bytes(pid):
 @needs_loopback_net
 @unittest.skipUnless(LINUX, "the memory of the worker is read from /proc")
 class BackendAnswerMemory(DaemonTestCase):
-    """The worker does not grow with each MAVIS host answer with banners.
+    """The worker does not grow with each MAVIS host answer with banners and each MAVIS DACL answer.
 
-    The appended banner end had memory that nothing freed.
+    The appended banner end and each dynamic DACL had memory that nothing freed.
     The growth is measured after a warm-up, so the caches of the allocator are full.
     """
 
     CONFIG = None
     WARMUP = 1000
     ROUNDS = 1000
-    LIMIT = 512 * 1024      # each answer kept 13 KB (BANNER_PROFILE): 12 MB in ROUNDS answers
+    LIMIT = 512 * 1024      # each answer kept 2 KB (DACL) to 13 KB (BANNER_PROFILE): 2 MB or more in ROUNDS answers
 
     def start(self, policy):
         # without the quarantine of AddressSanitizer, freed memory is used again at once
@@ -1888,6 +1918,14 @@ class BackendAnswerMemory(DaemonTestCase):
         d = self.start(BANNER_POLICY)
         Stub(d).set(hosts={BANNER_HOST: BANNER_PROFILE})
         self.assertBounded(d, "HOST", banner_host_logins)
+
+    def test_dacl_answers(self):
+        for cache in (0, 60):
+            for name in DACL_ANSWERS:
+                with self.subTest(cache=cache, name=name):
+                    d = self.start(DACL_POLICY + "\tmavis cache timeout = %d\n" % cache)
+                    Stub(d).set(dacls={name: DACL_ANSWERS[name][0]})
+                    self.assertBounded(d, "DACL", dacl_downloads, name)
 
 
 def crypt_hash(password):

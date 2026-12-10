@@ -2604,9 +2604,9 @@ void release_session_users(tac_session *session)
     session->held_users = NULL;
 }
 
-static void free_dacl(struct rad_dacl *dacl)
+static void free_dacl(void *payload)
 {
-    mem_destroy(dacl->mem);
+    mem_destroy(((struct rad_dacl *) payload)->mem);
 }
 
 static struct pwdat passwd_deny = {.type = S_deny };
@@ -4866,17 +4866,17 @@ dacl test {
 "
 */
 
-static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, tac_realm *r, int dynamic)
+// mem owns the new DACL; the caller puts it in r->dacls or gives it an owner
+static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, tac_realm *r, mem_t *mem)
 {
     struct rad_dacl key = { 0 };
     str_set(&key.name, name, name_len);
     char *prefix = "ip:inacl";
     char *data = NULL;
     uint32_t version = 0;
-    mem_t *mem = NULL;		// for now
 
     if (!r->dacls)
-	r->dacls = RB_tree_new(compare_name, (void (*)(void *)) free_dacl);
+	r->dacls = RB_tree_new(compare_name, free_dacl);
 
     struct rad_dacl *n = (struct rad_dacl *) RB_lookup(r->dacls, (void *) &key);
     if (n)
@@ -4918,6 +4918,7 @@ static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, t
 	if (*s == '\n' || *s == '\r')
 	    count++;
     struct rad_dacl *dacl = mem_alloc(mem, sizeof(struct rad_dacl) + count * sizeof(struct iovec));
+    dacl->mem = mem;
     str_set(&dacl->name, mem_strdup(mem, name), name_len);
     dacl->data = data;
     str_set(&dacl->prefix, prefix, 0);
@@ -4960,32 +4961,34 @@ static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, t
 	memcpy(&dacl->version, digest, sizeof(dacl->version));
     }
 
-    if (dynamic)
-	dacl->dynamic = io_now.tv_sec + r->caching_period;
-
-    // A static dACL (from the configuration) must stay in the tree so that
-    // lookup_dacl() finds it; only a dynamic (MAVIS) dACL depends on caching.
-    if (!dynamic || r->caching_period)
-	RB_insert(r->dacls, dacl);
     return dacl;
 }
 
 int parse_dacl_fmt(struct sym *sym, tac_session *session, tac_realm *r, char *s)
 {
+    mem_t *mem = mem_create(M_LIST);
     sym->env_valid = 1;
-    if (setjmp(sym->env))
+    if (setjmp(sym->env)) {
+	mem_destroy(mem);
 	return -1;
+    }
     sym->in = sym->tin = s;
     sym->len = sym->tlen = strlen(s);
     sym_init(sym);
-    session->radius_data->dacl = add_dacl(session->username.txt, session->username.len, sym, r, 1);
+    struct rad_dacl *dacl = add_dacl(session->username.txt, session->username.len, sym, r, mem);
+    if (r->caching_period) {
+	dacl->dynamic = io_now.tv_sec + r->caching_period;
+	RB_insert(r->dacls, dacl);
+    } else
+	mem_add_free(session->mem, free_dacl, dacl);
+    session->radius_data->dacl = dacl;
     return 0;
 }
 
 static void parse_dacl(struct sym *sym, tac_realm *r)
 {
     if (!r->dacls)
-	r->dacls = RB_tree_new(compare_name, (void (*)(void *)) free_dacl);
+	r->dacls = RB_tree_new(compare_name, free_dacl);
 
     sym_get(sym);
 
@@ -4993,7 +4996,7 @@ static void parse_dacl(struct sym *sym, tac_realm *r)
     char name[name_len + 1];
     memcpy(name, sym->buf, name_len + 1);
     sym_get(sym);
-    add_dacl(name, name_len, sym, r, 0);
+    RB_insert(r->dacls, add_dacl(name, name_len, sym, r, mem_create(M_LIST)));
 }
 
 static void radix_drop1(radixtree_t *t)
