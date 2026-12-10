@@ -3641,6 +3641,28 @@ class MavisTextLiteral(DaemonTestCase):
         self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["zdave=w"]), r)
 
 
+class ProfileParserInput(DaemonTestCase):
+    """Profile text of the backend goes through the parser of the configuration: bad text fails the login, the worker stays."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT
+
+    def assert_refused(self, profiles):
+        stub = Stub(self.daemon)
+        workers = self.daemon.workers()
+        for profile in profiles:
+            with self.subTest(profile=profile):
+                stub.set(users={"alice": {"password": "pw", "profile": profile}})
+                self.assertEqual(self.connect().pap("alice", "pw").status_name, "FAIL")
+        stub.set(users={"alice": {"password": "pw"}})
+        self.assertEqual(self.connect().pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(self.daemon.workers(), workers)
+
+    def test_time_with_more_than_five_fields(self):
+        """A value and then "*" in the last field wrote a sixth field into the stack; text after five fields was ignored."""
+        self.assert_refused(['{ time t { " *0 2**" } }', '{ time t { "* * * * 1*" } }', '{ time t { "* * * * * 1" } }',
+                             '{ time t { "0 0 1 1 1 1" } }'])
+
+
 class ProfileParseError(DaemonTestCase):
     """A backend profile that does not parse: a PAP client gets the default MAVIS_PARSE_ERROR message."""
 

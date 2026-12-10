@@ -345,6 +345,13 @@ class ErrorLine(unittest.TestCase):
         self.assert_error_line({"main.cfg": (self.HEAD + "\n\tbogus = 1\n}\n").replace("\n", "\r\n")},
                                "main.cfg", 4, "but got 'bogus'")
 
+    def test_time_with_more_than_five_fields(self):
+        """A value and then "*" in the last field wrote a sixth field into the stack; text after five fields was ignored."""
+        for entry in (" *0 2**", "* * * * 1*", "* * * * * 1", "0 0 1 1 1 1"):
+            with self.subTest(entry=entry):
+                self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { \"%s\" }\n}\n" % entry},
+                                       "main.cfg", 4, "Unrecognized 'cron' style time specification")
+
 
 class IntegerValues(unittest.TestCase):
     """parse_int(): negative values are taken without a binary prefix; before, every one but -1 was "too large"."""
