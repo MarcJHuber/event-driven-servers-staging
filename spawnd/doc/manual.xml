@@ -143,6 +143,7 @@ acl accept ::1</screen>
             </para>
             <para>This is optional; by default the daemon listens on all
             available IP addresses, both v4 and v6.</para>
+            <para>Set the address of the management network of the host, so that the daemon does not take connections on its other addresses.</para>
           </listitem>
           <listitem>
             <para><literal>protocol =</literal> ( <literal>TCP</literal> | <literal>UDP</literal> |
@@ -218,7 +219,9 @@ acl accept ::1</screen>
     tls = TLSv1.3          # TLSv1.3 only
     tls = DTLSv1.2,DTLSv1.3 # DTLSv1.2 and 1.3 only
 </screen>
+            <para><emphasis role="bold">tac_plus-ng</emphasis> also has a minimum TLS version: by default, it refuses TLS 1.2 except on a listener with <literal>aaa.protocol = radius.tls</literal> and for a device with <literal>bug compatibility</literal> 128. Thus with <literal>tls = yes</literal>, a TACACS+ listener takes only TLS 1.3. See <literal>tls min version</literal> in the <emphasis role="bold">tac_plus-ng</emphasis> documentation.</para>
             <para>Regardless of this setting <emphasis role="bold">tac_plus-ng</emphasis> will accept TLS/DTLS connections if <literal>tls auto-detect = yes</literal> is enabled and TLS/DTLS support is activated.</para>
+            <para><literal>tls = auto</literal> and <literal>tls auto-detect = yes</literal> also take plain (obfuscated) TACACS+ connections, also on a listener with <literal>tls = yes</literal>, unless <literal>aaa.protocol</literal> refuses them. A realm with <literal>tls auto-detect = no</literal> turns off <literal>tls = auto</literal>. The first bytes of a connection select TLS or plain TACACS+. For a listener that takes only TLS, use <literal>tls = yes</literal> and no auto-detection.</para>
             <para>DTLSv1.3 support will only be available if your <emphasis>OpenSSL</emphasis> library supports it.</para>
           </listitem>
           <listitem>
@@ -232,6 +235,7 @@ acl accept ::1</screen>
               <emphasis>Protocol</emphasis>
             </para>
             <para>To keep <emphasis role="bold">tac_plus-ng</emphasis> from auto-detecting the AAA protocol, <emphasis>Protocol</emphasis> can be set to exactly one of <literal>tacacs.tcp</literal>, <literal>tacacs.tls</literal>, <literal>radius.udp</literal>, <literal>radius.tcp</literal>, <literal>radius.dtls</literal> or <literal>radius.tls</literal>.</para>
+            <para>Without <literal>aaa.protocol</literal>, a listener takes each protocol that <emphasis role="bold">tac_plus-ng</emphasis> detects: a TACACS+ listener then can also take RADIUS (if <emphasis role="bold">tac_plus-ng</emphasis> has a RADIUS dictionary, and the realm and the device permit it). Set <literal>aaa.protocol</literal> for each listener.</para>
           </listitem>
           <listitem>
             <para><literal>haproxy =</literal> ( <literal>yes</literal> |
@@ -435,6 +439,7 @@ acl accept ::1</screen>
             <para><literal>userid =</literal> UserID</para>
             <para>Change UID to <emphasis>UserID</emphasis> for spawned
             processes.</para>
+            <para>With <literal>userid</literal>, <emphasis role="bold">spawnd</emphasis> also removes the supplementary groups of the spawned processes. If a change of the user or the group fails, <emphasis role="bold">spawnd</emphasis> logs an error and starts the process anyway: check the user and the groups of the processes after a start. They read the configuration file as this user. Use <literal>userid</literal> and <literal>groupid</literal>, so that the workers do not run as root. The <emphasis role="bold">tac_plus-ng</emphasis> documentation ("Running with fewer privileges") has more information.</para>
           </listitem>
           <listitem>
             <para><literal>groupid =</literal> GroupID</para>
