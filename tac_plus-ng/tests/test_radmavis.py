@@ -44,6 +44,8 @@ ACCESS_ACCEPT = 2
 ACCESS_CHALLENGE = 11
 CLASS = 25
 STATE = 24
+PERL = shutil.which("perl")
+MAVIS_LIB = os.path.join(prefix(), "lib", "mavis")
 
 # radcli 1.2 and 1.3 send no Message-Authenticator: B must not require it (bug compatibility 32)
 SERVER = string.Template("""
@@ -791,6 +793,53 @@ class NoLogPerror(unittest.TestCase):
                     p = subprocess.run([*cc, "-fsyntax-only", "-include", shim, *flags, source],
                                        capture_output=True, text=True, check=False)
                     self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+
+
+# a stand-in for the RADIUS client of mavis_tacplus_radius.pl: it accepts each request, with the Class values of
+# TACTEST_CLASS (separated by RS)
+# the result codes of mavis.h: the answer is final, or the next module gets the request
+MAVIS_FINAL, MAVIS_DOWN = "0", "16"
+FAKE_AUTHEN_RADIUS = """package Authen::Radius;
+sub new { return bless {}, shift }
+sub load_dictionary { }
+sub clear_attributes { }
+sub add_attributes { }
+sub send_packet { }
+sub recv_packet { return 2 }
+sub get_attributes { return map { { Name => 'Class', Value => $_ } } split /\\x1e/, $ENV{TACTEST_CLASS} }
+1;
+"""
+
+
+@unittest.skipUnless(PERL and os.path.isfile(os.path.join(MAVIS_LIB, "mavis_tacplus_radius.pl")),
+                     "no perl or no installed mavis_tacplus_radius.pl")
+class PerlRadius(unittest.TestCase):
+    """mavis_tacplus_radius.pl with a stand-in Authen::Radius, through its standard input and output."""
+
+    def answer(self, values):
+        """The attributes of the answer to alice, and the stderr of the back-end."""
+        lib = tempfile.mkdtemp(prefix="perl-")
+        self.addCleanup(shutil.rmtree, lib)
+        os.mkdir(os.path.join(lib, "Authen"))
+        with open(os.path.join(lib, "Authen", "Radius.pm"), "w") as f:
+            f.write(FAKE_AUTHEN_RADIUS)
+        env = dict(os.environ, PERL5LIB=os.pathsep.join((lib, MAVIS_LIB)),
+                   RADIUS_GROUP_ATTR="Class", TACTEST_CLASS="\x1e".join(values))
+        p = subprocess.run([PERL, os.path.join(MAVIS_LIB, "mavis_tacplus_radius.pl")],
+                           input=b"0 TACPLUS\n4 alice\n8 alicepw\n49 AUTH\n=\n", capture_output=True, env=env,
+                           timeout=30, check=False)
+        lines = p.stdout.decode().splitlines()
+        av = dict(line.split(" ", 1) for line in lines if " " in line and not line.startswith("="))
+        return av, next((line[1:] for line in lines if line.startswith("=")), None), p.stderr.decode()
+
+    def test_class_values(self):
+        """A group that the list cannot carry fails the answer as the final one (MAVIS_FINAL), with no TACMEMBER."""
+        for values, result, tacmember, final in ((['x","netadmins', "ops"], "ACK", r'"x\",\"netadmins","ops"', MAVIS_DOWN),
+                                                 (["ops", "x\\"], "NAK", None, MAVIS_FINAL),
+                                                 (["ops", "a\nb"], "NAK", None, MAVIS_FINAL)):
+            with self.subTest(values=values):
+                av, code, err = self.answer(values)
+                self.assertEqual((av.get("6"), av.get("47"), code), (result, tacmember, final), (av, err))
 
 
 if __name__ == "__main__":

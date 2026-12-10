@@ -657,8 +657,8 @@ cache expire FTP = 0</screen>
         <literal>"cn=a\,b,dc=example"</literal> goes as it is. Such a list cannot carry a value that contains a line
         break or a NUL, or that ends with a backslash. <literal>ldapmavis-mt</literal> and the Perl LDAP back-ends
         skip such an SSH key. For such a <literal>TACMEMBER</literal> or <literal>MEMBEROF</literal> value, they
-        answer FAIL. For such a <literal>TACMEMBER</literal> value, <literal>radmavis</literal> and
-        <literal>radmavis-mt</literal> answer FAIL. Without one of its groups, a user could pass a rule that denies
+        answer FAIL. For such a <literal>TACMEMBER</literal> value, <literal>radmavis</literal>,
+        <literal>radmavis-mt</literal> and <literal>mavis_tacplus_radius.pl</literal> answer FAIL. Without one of its groups, a user could pass a rule that denies
         by group.</para>
         <para>tac_plus-ng and the <emphasis>groups</emphasis> module read the lists in the same way. Blanks around a
         value are allowed. A value can also be in single quotes, with a backslash before each single quote, or without
