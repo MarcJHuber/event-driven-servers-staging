@@ -3330,6 +3330,29 @@ aaa authentication login default group tacacs+ local</screen>
           (<literal>/</literal><emphasis>pattern</emphasis><literal>/</literal>).
           Both POSIX and PCRE syntax may be used in the same configuration
           file.</para>
+          <para>A POSIX pattern has a size limit. This applies to command
+          arguments, ACLs and scripts. The C library makes a copy of the item
+          before each repetition, and its memory use increases with the
+          square of the size. Each character, bracket expression and
+          <literal>|</literal> has the size 1. A repetition multiplies the
+          size of the item before it: <literal>?</literal>,
+          <literal>*</literal> and <literal>+</literal> multiply by 2,
+          <literal>{</literal><emphasis>n</emphasis><literal>}</literal> by
+          <emphasis>n</emphasis>,
+          <literal>{</literal><emphasis>n</emphasis><literal>,</literal><emphasis>m</emphasis><literal>}</literal>
+          by <emphasis>m</emphasis> and
+          <literal>{</literal><emphasis>n</emphasis><literal>,}</literal> by
+          <emphasis>n</emphasis>+1, but each repetition multiplies by 2 at
+          least. A repetition of a group multiplies the size of all items in
+          the group. The size of a pattern must not be more than 1000, and its
+          groups must not have more than 100 levels. For example,
+          <literal>.{0,255}</literal> has the size 255, and
+          <literal>a++++++++++</literal> (10 repetitions) has the size 1024
+          and causes a parse error. A profile from a MAVIS back-end has one
+          more limit: the sum of the squares of the sizes of its POSIX
+          patterns must not be more than 4000000 (for example, 4 patterns of
+          the size 1000). A larger profile causes a parse error. PCRE
+          patterns do not have these limits.</para>
           <para>The following configuration example permits user Fred to run
           the following commands:</para>
           <screen xml:space="preserve">telnet 131.108.13.<emphasis>any_number</emphasis>

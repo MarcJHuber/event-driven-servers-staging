@@ -214,6 +214,7 @@ static void mavis_lookup_final(tac_session * session, av_ctx * avc)
 		sym.filename = session->username;
 		sym.line = 1;
 		sym.flag_prohibit_include = 1;
+		sym.regex_budget = REGEX_POSIX_BUDGET;
 
 		if (!ar->caching_period && session->user) {
 		    free_user(session->user);
