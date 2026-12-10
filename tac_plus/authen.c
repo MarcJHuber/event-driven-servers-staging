@@ -1256,7 +1256,7 @@ static int mschap_lmhash(char *password, u_char *hash)
     int i = 0;
 
     memset(upassword, 0, sizeof(upassword));
-    for (; password[i]; i++)
+    for (; password[i] && i < 14; i++)	/* LM uses the first 14 characters */
 	upassword[i] = (u_char) toupper((int) (password[i]));
 
     if (mschap_deshash(upassword, hash) || mschap_deshash(upassword + 7, hash + 8))

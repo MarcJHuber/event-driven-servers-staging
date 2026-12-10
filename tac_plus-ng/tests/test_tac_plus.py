@@ -850,6 +850,9 @@ MSCHAP_USERS = """
 		ms-chap = clear alicepw
 		pap = clear alicepw
 	}
+	user = bob {
+		ms-chap = clear bob-has-a-long-pw
+	}
 """
 
 DES_FAILED = "DES failed: no MS-CHAP response"
@@ -876,6 +879,12 @@ class MsChap(TacPlusTestCase):
         challenge = os.urandom(8)
         lm = crypto.challenge_response(challenge, crypto.lm_hash("alicepw"))
         self.assertEqual(mschap_v1(self.connect(), "alice", challenge, lm, lm=True), "PASS")
+
+    def test_v1_lm_response_of_a_password_longer_than_14_characters(self):
+        """The LM hash uses the first 14 characters; mschap_lmhash() wrote all of them to a buffer of 15 bytes."""
+        challenge = os.urandom(8)
+        lm = crypto.challenge_response(challenge, crypto.lm_hash("bob-has-a-long-pw"))
+        self.assertEqual(mschap_v1(self.connect(), "bob", challenge, lm, lm=True), "PASS")
 
     def test_a_response_that_does_not_come_from_the_password_fails(self):
         challenge = os.urandom(8)
