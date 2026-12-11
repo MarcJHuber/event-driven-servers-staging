@@ -1130,19 +1130,20 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak)
     return 0;
 }
 
-static void rad_set_fields(tac_session *session)
+static int rad_set_fields(tac_session *session)
 {
     session->radius_data->device_dns_name = session->ctx->device_dns_name;
     session->radius_data->device_addr_ascii = session->ctx->device_addr_ascii;
     rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_USER_NAME, S_string_keyword, &session->username.txt, &session->username.len);
-    if (session->username.txt)
-	session->username.len = strlen(session->username.txt);
+    if (session->username.txt && (session->username.len != strlen(session->username.txt)))
+	return -1;
 
     if (!rad_get
 	(session->radius_data->pak_in, session->mem, -1, RADIUS_A_CALLING_STATION_ID, S_string_keyword, &session->nac_addr_ascii.txt,
 	 &session->nac_addr_ascii.len)) {
 	session->nac_addr_valid = v6_ptoh(&session->nac_address, NULL, session->nac_addr_ascii.txt) ? 0 : 1;
-	session->nac_addr_ascii.len = strlen(session->nac_addr_ascii.txt);
+	if (session->nac_addr_ascii.len != strlen(session->nac_addr_ascii.txt))
+	    return -1;
     }
 
     if (rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_NAS_PORT_ID, S_string_keyword, &session->port.txt, &session->port.len)) {
@@ -1153,8 +1154,8 @@ static void rad_set_fields(tac_session *session)
 	    str_set(&session->port, mem_strdup(session->mem, port), 0);
 	}
     }
-    if (session->port.txt)
-	session->port.len = strlen(session->port.txt);
+    if (session->port.txt && (session->port.len != strlen(session->port.txt)))
+	return -1;
 
     session->service_type = -1;
     size_t service_type_len = sizeof(session->service_type);
@@ -1194,6 +1195,7 @@ static void rad_set_fields(tac_session *session)
 	    str_set(&session->radius_data->device_addr_ascii, mem_strdup(session->mem, su_ntoa(&su, buf, sizeof(buf)) ? buf : NULL), 0);
 	}
     }
+    return 0;
 }
 
 void rad_read(struct context *ctx, int cur)
@@ -1286,7 +1288,11 @@ void rad_read(struct context *ctx, int cur)
     if (!session->radius_data) {
 	session->radius_data = mem_alloc(session->mem, sizeof(struct radius_data));
 	session->radius_data->pak_in = pak;
-	rad_set_fields(session);
+	if (rad_set_fields(session)) {
+	    // failed due to malformed string values
+	    cleanup_session (session, 0);
+	    goto fatal;
+	}
     }
 
     switch (pak->code) {
@@ -1314,6 +1320,7 @@ void rad_read(struct context *ctx, int cur)
 	    cleanup_session(session, 0);
     }
 
+fatal:
     if (detached)
 	ctx->in = NULL;
     else

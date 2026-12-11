@@ -122,7 +122,7 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
     mcx->dacl_cache_timeout = 60;
     mcx->mab_cache_timeout = 60;
     mcx->hashbits =
-	(1ULL << AV_A_USER) | (1ULL << AV_A_IPADDR) | (1ULL << AV_A_REALM) | (1ULL << AV_A_SERVERIP) | (1ULL << AV_A_CERTSUBJ) | (1ULL << AV_A_CERTDATA) | (1ULL << AV_A_TACTYPE);
+	(1ULL << AV_A_USER) | (1ULL << AV_A_IPADDR) | (1ULL << AV_A_REALM) | (1ULL << AV_A_SERVERIP) | (1ULL << AV_A_CERTSUBJ) | (1ULL << AV_A_CERTDATA);
 
     while (1) {
 	switch (sym->code) {
@@ -214,6 +214,9 @@ static void get_hash(mavis_ctx *mcx, av_ctx *ac, char *buf)
 	}
 	hashbits >>= 1;
     }
+    char *tactype = av_get(ac, AV_A_TACTYPE);
+    if (tactype && !strcmp(tactype, AV_V_TACTYPE_MAB))
+	myMD5Update(&m, AV_V_TACTYPE_MAB, sizeof(AV_V_TACTYPE_MAB) - 1);
     myMD5Final(u, &m);
     tohex(u, 16, buf);
     DebugOut(DEBUG_MAVIS);
@@ -330,7 +333,7 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     if (!t || strcmp(t, AV_V_TYPE_TACPLUS))
 	return MAVIS_DOWN;
     t = av_get(*ac, AV_A_TACTYPE);
-    if (!t || (strcmp(t, AV_V_TACTYPE_AUTH) && strcmp(t, AV_V_TACTYPE_INFO) && strcmp(t, AV_V_TACTYPE_HOST) && strcmp(t, AV_V_TACTYPE_DACL)))
+    if (!t || (strcmp(t, AV_V_TACTYPE_AUTH) && strcmp(t, AV_V_TACTYPE_INFO) && strcmp(t, AV_V_TACTYPE_HOST) && strcmp(t, AV_V_TACTYPE_DACL) && strcmp(t, AV_V_TACTYPE_MAB)))
 	return MAVIS_DOWN;
     t = av_get(*ac, AV_A_RESULT);
     if (!t || strcmp(t, AV_V_RESULT_OK))

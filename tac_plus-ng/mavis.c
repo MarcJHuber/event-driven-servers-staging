@@ -158,7 +158,7 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 
     if (session->is_callcheck) {
 	for (; r; r = r->parent) {
-	    if ((r->mavis_endpointdb == TRISTATE_NO) && !session->user) {
+	    if ((r->mavis_endpointdb != TRISTATE_YES) && !session->user) {
 		f(session);
 		return;
 	    }
@@ -167,7 +167,7 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 	    }
     } else {
 	for (; r; r = r->parent) {
-	    if ((r->mavis_userdb == TRISTATE_NO) && !session->user) {
+	    if ((r->mavis_userdb != TRISTATE_YES) && !session->user) {
 		f(session);
 		return;
 	    }
@@ -334,6 +334,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 {
     char *t, *result = NULL;
     tac_realm *r = session->ctx->realm;
+    rb_tree_t **usertable = session->is_callcheck ? &r->endpointtable : &r->usertable;
 
     session->mavisauth_res = S_unknown;
 
@@ -361,7 +362,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	if (!strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_MFA) || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_MAB))
 	    session->mavisauth_res = S_permit;
 
-	tac_user *u = lookup_user(session);
+	tac_user *u = session->is_callcheck ? lookup_endpoint(session) : lookup_user(session);
 
 	if (u)
 	    r = u->realm;
@@ -382,9 +383,9 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		    session->user = NULL;
 
 		u = new_user(session->username.txt, S_mavis, r);
-		rb_tree_t *table = session->is_callcheck ? r->endpointtable : r->usertable;
-		if (table) {
-		    rb_node_t *rbn = RB_search(table, u);
+
+		if (*usertable) {
+		    rb_node_t *rbn = RB_search(*usertable, u);
 		    if (rbn) {
 			tac_user *uf = RB_payload(rbn, tac_user *);
 			if (uf->fallback_only) {
@@ -392,7 +393,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 			    report(session, LOG_DEBUG, DEBUG_AUTHEN_FLAG, "Not in emergency mode, ignoring user %s", uf->name.txt);
 			    return;
 			} else {
-			    RB_delete(table, rbn);
+			    RB_delete(*usertable, rbn);
 			}
 		    }
 		}
@@ -442,10 +443,9 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		    }
 
 		if (r->caching_period) {
-		    rb_tree_t **tp = session->is_callcheck ? &r->endpointtable : &r->usertable;
-		    if (!*tp)
-			*tp = RB_tree_new(compare_name, (void (*)(void *)) free_user);
-		    RB_insert(*tp, u);
+		    if (!*usertable)
+			*usertable = RB_tree_new(compare_name, (void (*)(void *)) free_user);
+		    RB_insert(*usertable, u);
 		    u->dropped = 0;
 		    session->user_is_session_specific = 0;
 		} else

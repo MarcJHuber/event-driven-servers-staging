@@ -2873,7 +2873,7 @@ static enum token lookup_and_set_endpoint(tac_session *session)
 	    res = tac_script_eval_r(session, h->action, S_host);
 	    switch (res) {
 	    case S_deny:
-		report(DEBAUTHC, "endpoint %s@%s realm %s denied by ACL", session->nac_addr_ascii.txt, session->ctx->device_addr_ascii.txt, session->ctx->realm->name.txt);
+		report(DEBAUTHC, "endpoint %s@%s realm %s denied by ACL", session->username.txt, session->ctx->device_addr_ascii.txt, session->ctx->realm->name.txt);
 		report_auth(session, "session", hint_denied_by_acl, S_deny);
 		return S_deny;
 	    default:
@@ -2883,7 +2883,7 @@ static enum token lookup_and_set_endpoint(tac_session *session)
 	h = h->parent;
     }
 
-    report(DEBAUTHC, "looking for endpoint %s@%s realm %s", session->nac_addr_ascii.txt, session->ctx->device_addr_ascii.txt, session->ctx->realm->name.txt);
+    report(DEBAUTHC, "looking for endpoint %s@%s realm %s", session->username.txt, session->ctx->device_addr_ascii.txt, session->ctx->realm->name.txt);
 
     session->user = lookup_endpoint(session);
 
@@ -2960,15 +2960,17 @@ void rad_authen(tac_session *session)
     if (rd->pak_in->code == RADIUS_CODE_ACCESS_REQUEST) {
 	if (session->ctx->realm->do_callcheck == BISTATE_YES && session->service_type == RADIUS_V_SERVICE_TYPE_CALL_CHECK) {
 	    session->is_callcheck = BISTATE_YES;
-	    session->flag_mavis_info = (session->ctx->realm->mavis_userdb == TRISTATE_YES) ? 0 : 1;
+	    session->flag_mavis_info = (session->ctx->realm->mavis_endpointdb == TRISTATE_YES) ? 0 : 1;
 	    char *mac = mem_alloc(session->mem, 13);
 	    if (normalize_mac(session->nac_addr_ascii.txt, mac)) {
-		mem_free(session->mem, &session->nac_addr_ascii.txt);
-		str_set(&session->nac_addr_ascii, mac, 13);
+		session->username_orig = session->username;
+		str_set(&session->username, mac, 12);
 		do_radius_callcheck(session);
 		return;
 	    }
 	    // MAB check failed, just fall through.
+	    session->is_callcheck = BISTATE_NO;
+	    session->flag_mavis_info = (session->ctx->realm->mavis_userdb == TRISTATE_YES) ? 0 : 1;
 	}
 	if (rad_check_dacl(session)) {
 	    do_radius_dacl(session);
