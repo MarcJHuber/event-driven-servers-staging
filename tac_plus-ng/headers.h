@@ -1104,7 +1104,7 @@ extern int die_when_idle;
 char *check_client_bug_invalid_remote_address(tac_session *);
 
 int check_aggregate(tac_realm * r, struct in6_addr *, enum token);
-int normalize_mac(char *, char *);
+int normalize_mac(char *, size_t, char *);
 
 #endif				/* __HEADERS_H_ */
 /*

@@ -1533,15 +1533,13 @@ static int rad_set_fields(tac_session *session)
     session->radius_data->device_dns_name = session->ctx->device_dns_name;
     session->radius_data->device_addr_ascii = session->ctx->device_addr_ascii;
     rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_USER_NAME, S_string_keyword, &session->username.txt, &session->username.len);
-    if (session->username.txt && (session->username.len != strlen(session->username.txt)))
-	res = -1;
 
     if (!rad_get
 	(session->radius_data->pak_in, session->mem, -1, RADIUS_A_CALLING_STATION_ID, S_string_keyword, &session->nac_addr_ascii.txt,
 	 &session->nac_addr_ascii.len)) {
 	session->nac_addr_valid = v6_ptoh(&session->nac_address, NULL, session->nac_addr_ascii.txt) ? 0 : 1;
-	if (session->nac_addr_ascii.len != strlen(session->nac_addr_ascii.txt))
-	    res = -1;
+//	if (session->nac_addr_ascii.len != strlen(session->nac_addr_ascii.txt))
+//	    res = -1;
     }
 
     if (rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_NAS_PORT_ID, S_string_keyword, &session->port.txt, &session->port.len)) {
@@ -1552,8 +1550,6 @@ static int rad_set_fields(tac_session *session)
 	    str_set(&session->port, mem_strdup(session->mem, port), 0);
 	}
     }
-    if (session->port.txt && (session->port.len != strlen(session->port.txt)))
-	res = -1;
 
     session->service_type = -1;
     size_t service_type_len = sizeof(session->service_type);

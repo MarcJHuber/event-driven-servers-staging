@@ -1743,7 +1743,7 @@ static int parse_mac_prefix(struct sym *sym, struct tac_aggregate_endpoint *e)
 	return 0;
     *mask++ = 0;
     char mac[13], macmask[13];
-    if (!normalize_mac(b, mac) || !normalize_mac(mask, macmask))
+    if (!normalize_mac(b, strlen(b), mac) || !normalize_mac(mask, strlen(mask), macmask))
 	return 0;
     mac_to_binary(mac, e->mac);
     mac_to_binary(macmask, e->mask);
@@ -3034,7 +3034,7 @@ int compare_mac(const void *a, const void *b)
 static void add_mac(struct sym *sym, tac_group *g, tac_realm *r)
 {
     char normalized_mac[13];
-    if (!normalize_mac(sym->buf, normalized_mac))
+    if (!normalize_mac(sym->buf, strlen(sym->buf), normalized_mac))
 	parse_error(sym, "Expected a mac address but got '%s'.", sym->buf);
     u_char mac[6];
     mac_to_binary(normalized_mac, mac);
@@ -3552,14 +3552,14 @@ static void parse_user(struct sym *sym, tac_realm *r)
     //report(NULL, LOG_INFO, ~0, "user %s added to realm %s", user->name, r->name);
 }
 
-int normalize_mac(char *in, char *out)
+int normalize_mac(char *in, size_t in_len, char *out)
 {
     if (!in)
 	return 0;
     char *m = out;
     char *p = in;
     size_t i;
-    for (i = 0; i < 12 && *p; p++) {
+    for (i = 0; i < 12 && p - in < in_len; p++) {
         if (isxdigit(*p)) {
             *m++ = tolower(*p);
 	    i++;
@@ -3569,7 +3569,7 @@ int normalize_mac(char *in, char *out)
 	    continue;
 	return 0;
     }
-    if (*p || (i != 12))
+    if ((i != 12) || (in + in_len != p))
         return 0;
     *m = 0;
     return -1;
@@ -3605,7 +3605,7 @@ static void parse_endpoint(struct sym *sym, tac_realm *r)
 	sym_get(sym);
 
     char mac[13];
-    if (!normalize_mac(sym->buf, mac))
+    if (!normalize_mac(sym->buf, strlen(sym->buf), mac))
         parse_error(sym, "Endpoint '%s' is not a valid MAC address", sym->buf);
 
     tac_user *user = new_user(mac, S_host, r);

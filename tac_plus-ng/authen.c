@@ -3224,7 +3224,7 @@ void rad_authen(tac_session *session)
 	    session->is_callcheck = BISTATE_YES;
 	    session->flag_mavis_info = (session->ctx->realm->mavis_endpointdb == TRISTATE_YES) ? 0 : 1;
 	    char *mac = mem_alloc(session->mem, 13);
-	    if (normalize_mac(session->nac_addr_ascii.txt, mac)) {
+	    if (normalize_mac(session->nac_addr_ascii.txt, session->nac_addr_ascii.len, mac)) {
 		session->username_orig = session->username;
 		str_set(&session->username, mac, 12);
 		do_radius_callcheck(session);
