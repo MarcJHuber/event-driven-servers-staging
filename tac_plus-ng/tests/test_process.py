@@ -37,9 +37,9 @@ import threading
 import time
 import unittest
 
-from tactest import (LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, detect, needs_loopback_net,
-                     needs_unix_diag)
-from tactest.daemon import DaemonError, alive, connections, free_port, proc_stat, spawnd_queue
+from tactest import (LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, Syslog, detect, needs_loopback_net,
+                     needs_syslog, needs_unix_diag, syslog_outside)
+from tactest.daemon import STOP_TIMEOUT, DaemonError, alive, connections, free_port, proc_stat, spawnd_queue
 from tactest.tacacs import HEADER_LEN
 
 POLICY = """
@@ -686,3 +686,76 @@ class WorkerConfigurationError(DaemonTestCase):
         d = self.start_daemon(POLICY, check=False)
         good = d.config_text()
         self.break_and_fix(d, d.cfg, good.replace("ruleset {", "no such directive\n\truleset {", 1), good)
+
+
+def pending(pid):
+    """The signals that wait for pid (a kill() of the process), as a bit mask."""
+    with open("/proc/%d/status" % pid) as f:
+        return next(int(line.split()[1], 16) for line in f if line.startswith("ShdPnd:"))
+
+
+def wait_for(test, condition, message, timeout=10):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        test.assertLess(time.monotonic(), deadline, message)
+        select.select([], [], [], 0.02)
+
+
+class SignalWhileLogging(DaemonTestCase):
+    """SIGTERM while the master waits in syslog(): the master logs "SIGTERM: exiting" and exits.
+
+    The test runs again in a user and mount namespace where /dev/log is a socket of the test. When the test stops
+    reading that socket, the next syslog() call of the master waits, with the lock of syslog() held.
+    """
+
+    CONFIG = None
+
+    @staticmethod
+    def wchan(pid):
+        with open("/proc/%d/wchan" % pid) as f:
+            return f.read()
+
+    @needs_syslog
+    def test_sigterm_while_the_master_logs(self):
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        d = self.start_daemon(POLICY, check=False)
+        wait_for(self, d.workers, "no worker")
+        (worker,) = d.workers()
+        log.pause()
+        # the master logs the end of the worker
+        os.kill(worker, signal.SIGKILL)
+        wait_for(self, lambda: self.wchan(d.pid) == "unix_wait_for_peer", "the master did not wait in syslog()")
+        os.kill(d.pid, signal.SIGTERM)
+        wait_for(self, lambda: not pending(d.pid) & (1 << (signal.SIGTERM - 1)), "the master did not take SIGTERM")
+        log.resume()
+        try:
+            self.assertEqual(d.proc.wait(STOP_TIMEOUT), 0)
+        except subprocess.TimeoutExpired:
+            self.fail("the master did not exit after SIGTERM (wchan %s)" % self.wchan(d.pid))
+        wait_for(self, lambda: any(b"SIGTERM: exiting" in m for m in log.messages), "no log line of the exit")
+
+
+@unittest.skipUnless(LINUX, "the signals that wait are read from /proc")
+class SigtermDuringRestart(DaemonTestCase):
+    """SIGTERM while catchhup() waits for a worker to read SCM_MAY_DIE, before execve(): the master exits."""
+
+    CONFIG = None
+
+    def test_sigterm_before_the_new_image(self):
+        d = self.start_daemon(POLICY, check=False)
+        wait_for(self, d.workers, "no worker")
+        (worker,) = d.workers()
+        # wait_for_servers() waits up to 1 s for the stopped worker
+        stop(self, worker)
+        os.kill(d.pid, signal.SIGHUP)
+        # spawnd takes SIGHUP in a second that is a multiple of 8
+        wait_for(self, lambda: not pending(d.pid) & (1 << (signal.SIGHUP - 1)), "the master did not take SIGHUP", 20)
+        os.kill(d.pid, signal.SIGTERM)
+        self.assertTrue(pending(d.pid) & (1 << (signal.SIGTERM - 1)), "SIGTERM came after catchhup()")
+        try:
+            # spawnd_main() of the new image unblocks SIGTERM first: the default action ends it
+            self.assertEqual(d.proc.wait(STOP_TIMEOUT), -signal.SIGTERM)
+        except subprocess.TimeoutExpired:
+            self.fail("the master did not exit after SIGTERM")

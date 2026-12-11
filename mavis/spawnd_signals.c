@@ -39,20 +39,7 @@ static void wait_for_servers(void)
 #endif
 }
 
-static void catchhup(int i __attribute__((unused)))
-{
-    struct scm_data sd = {.type = SCM_MAY_DIE };
-    for (int j = 0; j < common_data.servers_cur; j++)
-	common_data.scm_send_msg(spawnd_data.server_arr[j]->fn, &sd, -1);
-    wait_for_servers();
-
-    logmsg("SIGHUP: restarting");
-    pid_unlink(&common_data.pidfile);
-    execve(common_data.progpath, common_data.argv, spawnd_keep_listeners());
-    exit(EX_OSERR);
-}
-
-static void catchterm(int i __attribute__((unused)))
+static void terminate(struct spawnd_context *ctx __attribute__((unused)), int cur __attribute__((unused)))
 {
     struct scm_data sd = {.type = SCM_MAY_DIE };
     for (int j = 0; j < common_data.servers_cur; j++)
@@ -64,6 +51,54 @@ static void catchterm(int i __attribute__((unused)))
     exit(EX_OK);
 }
 
+// written by catchterm(), read by io_main(): terminate() runs outside the signal handler
+static int term_pipe[2] = { -1, -1 };
+
+// The signal can come while spawnd is in syslog() or malloc(): only write(2) is safe here.
+static void catchterm(int i __attribute__((unused)))
+{
+    int e = errno;
+    // EAGAIN: the pipe is full, and terminate() runs anyway
+    while (write(term_pipe[1], "", 1) < 0 && errno == EINTR);
+    errno = e;
+}
+
+static void term_signals(sigset_t *set)
+{
+    sigemptyset(set);
+    sigaddset(set, SIGTERM);
+    sigaddset(set, SIGINT);
+}
+
+// catchhup() blocks SIGTERM and SIGINT for execve(): one that came since ends the new image here, as by default
+void spawnd_unblock_term(void)
+{
+    sigset_t term;
+    term_signals(&term);
+    sigprocmask(SIG_UNBLOCK, &term, NULL);
+}
+
+static void catchhup(int i __attribute__((unused)))
+{
+    // A SIGTERM from now on is for the new image. A SIGTERM that came before stops spawnd here.
+    sigset_t term;
+    term_signals(&term);
+    sigprocmask(SIG_BLOCK, &term, NULL);
+    char c;
+    if (read(term_pipe[0], &c, 1) == 1)
+	terminate(NULL, term_pipe[0]);
+
+    struct scm_data sd = {.type = SCM_MAY_DIE };
+    for (int j = 0; j < common_data.servers_cur; j++)
+	common_data.scm_send_msg(spawnd_data.server_arr[j]->fn, &sd, -1);
+    wait_for_servers();
+
+    logmsg("SIGHUP: restarting");
+    pid_unlink(&common_data.pidfile);
+    execve(common_data.progpath, common_data.argv, spawnd_keep_listeners());
+    exit(EX_OSERR);
+}
+
 static void catchusr1(int sig __attribute__((unused)))
 {
     spawnd_data.abandon = 1;
@@ -73,14 +108,32 @@ void spawnd_setup_signals()
 {
     struct sigaction sa;
 
+    if (pipe(term_pipe)) {
+	logerr("pipe (%s:%d)", __FILE__, __LINE__);
+	exit(EX_OSERR);
+    }
+    for (int i = 0; i < 2; i++) {
+	fcntl(term_pipe[i], F_SETFD, fcntl(term_pipe[i], F_GETFD, 0) | FD_CLOEXEC);
+	fcntl(term_pipe[i], F_SETFL, fcntl(term_pipe[i], F_GETFL, 0) | O_NONBLOCK);
+    }
+    struct spawnd_context *ctx = spawnd_new_context(common_data.io);
+    ctx->fn = term_pipe[0];
+    io_register(common_data.io, ctx->fn, ctx);
+    io_set_cb_i(common_data.io, ctx->fn, (void *) terminate);
+    io_set_i(common_data.io, ctx->fn);
+
     signal(SIGPIPE, SIG_IGN);
 //    signal(SIGCHLD, SIG_IGN);
+    // no catchhup() before the write: execve() would lose the byte
+    sigfillset(&sa.sa_mask);
+    sa.sa_handler = catchterm;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
     if (spawnd_data.inetd)
-	signal(SIGHUP, catchterm);
+	sigaction(SIGHUP, &sa, NULL);
     else
 	signal(SIGHUP, catchhup);
-    signal(SIGINT, catchterm);
-    signal(SIGTERM, catchterm);
     sigemptyset(&sa.sa_mask);
     sa.sa_handler = catchusr1;
     sa.sa_flags = SA_RESTART;
