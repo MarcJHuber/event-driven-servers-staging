@@ -33,6 +33,7 @@ import os
 import select
 import signal
 import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -748,11 +749,38 @@ class SigtermDuringRestart(DaemonTestCase):
     CONFIG = None
     HUP = 1 << (signal.SIGHUP - 1)
     TERM = 1 << (signal.SIGTERM - 1)
+    USR1 = 1 << (signal.SIGUSR1 - 1)
 
     def in_catchhup(self, pid):
         masks = signal_masks(pid)
-        # the new image has the default action for SIGTERM until spawnd_setup_signals()
-        return masks["SigBlk"] & masks["SigCgt"] & self.TERM
+        # execve() resets the SIGTERM handler; catchhup() leaves SIGUSR1 unblocked, a fork() of the new image does not
+        return masks["SigBlk"] & masks["SigCgt"] & self.TERM and not masks["SigBlk"] & self.USR1
+
+    def stopped(self, code):
+        """A python process that runs code and then stops itself; killed when the test ends."""
+        p = subprocess.Popen([sys.executable, "-c", "import os, signal, sys\n%s\nos.kill(os.getpid(), signal.SIGSTOP)"
+                              % code])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        wait_for(self, lambda: proc_stat(p.pid)[0] == "T", "the process did not stop")
+        return p.pid
+
+    def test_in_catchhup(self):
+        """in_catchhup() is true only for SIGTERM caught and blocked, with SIGUSR1 not blocked."""
+        catch = "signal.signal(signal.SIGTERM, lambda *a: None)\n"
+        block = "signal.pthread_sigmask(signal.SIG_BLOCK, {%s})\n"
+        # the mask stays across execve(), the handler does not
+        after_execve = "os.execv(sys.executable, [sys.executable, '-c', %r])" % (
+            "import os, signal\nos.kill(os.getpid(), signal.SIGSTOP)")
+        cases = {
+            "catchhup()": (catch + block % "signal.SIGTERM", True),
+            "after execve()": (catch + block % "signal.SIGTERM" + after_execve, False),
+            "all signals blocked": (catch + block % "*signal.valid_signals()", False),
+            "SIGTERM not blocked": (catch, False),
+        }
+        for name, (code, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(bool(self.in_catchhup(self.stopped(code))), expected)
 
     def took_sighup(self, pid):
         masks = signal_masks(pid)
