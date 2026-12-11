@@ -46,7 +46,7 @@ class RequestTypes:
         """CHAP and MS-CHAP: the back-end cannot check the response, so the login fails, and the next module gets it."""
         user = f"\tuser \"{self.USER}\" {{\n\t\tpassword chap = mavis\n\t\tpassword ms-chap = mavis\n\t}}\n"
         logins = {"CHAP": lambda c: c.chap(self.USER, "anypw")}
-        if "openssl" in features():
+        if "crypto" in features():
             logins.update({f"MSCH v{v}": lambda c, v=v: c.mschap(self.USER, "anypw", version=v) for v in (1, 2)})
         for stub in (False, True):
             d = self.start(user, stub=stub)
