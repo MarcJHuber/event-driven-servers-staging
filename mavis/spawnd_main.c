@@ -18,6 +18,10 @@
 #include <grp.h>
 #include <sys/types.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/ioctl.h>
+#include <linux/sockios.h>
+#endif
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -39,6 +43,8 @@
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
 struct spawnd_data spawnd_data = { 0 };	/* configuration data */
+
+static void check_retired(void);
 
 static void periodics(struct spawnd_context *ctx, int cur __attribute__((unused)))
 {
@@ -73,6 +79,8 @@ static void periodics(struct spawnd_context *ctx, int cur __attribute__((unused)
 	if (i < common_data.servers_cur)
 	    spawnd_cleanup_internal(spawnd_data.server_arr[i], spawnd_data.server_arr[i]->fn);
     }
+
+    check_retired();
 
     if (spawnd_data.abandon) {
 	spawnd_data.abandon = 0;
@@ -214,56 +222,142 @@ int spawnd_note_listener(sockaddr_union *sa __attribute__((unused)), void *data)
 /*
  * SIGHUP re-executes spawnd. The listening sockets survive the execve() and
  * the new image takes them over, so the ports stay open during a reload.
+ * The sockets to the workers survive too, see check_retired().
  * Their descriptors are passed in the environment.
  */
 #define LISTEN_FDS "SPAWND_LISTEN_FDS"
+#define SERVER_FDS "SPAWND_SERVER_FDS"
 
 static int *inherited = NULL;
 static int inherited_cur = 0;
 
-char **spawnd_keep_listeners(void)
-{
-    size_t len = sizeof(LISTEN_FDS "=") + 12 * spawnd_data.listeners_max;
-    char *e = Xcalloc(1, len);
-    char *p = e + snprintf(e, len, "%s=", LISTEN_FDS);
-    int n = 0;
+// the sockets to the workers of earlier images
+static int *retired = NULL;
+static int retired_cur = 0;
 
-    for (int i = 0; i < spawnd_data.listeners_max; i++) {
-	int fd = spawnd_data.listener_arr[i]->fn;
-	if (fd > -1 && !fcntl(fd, F_SETFD, fcntl(fd, F_GETFD, 0) & ~FD_CLOEXEC))
+// Not on descriptor 0: scm_main() takes a datagram socket there (also one of openlog()) for the socket of a worker.
+static int keep_fd(int fd)
+{
+    if (fd == 0) {
+	int null = open("/dev/null", O_RDWR);
+	int moved = (null > -1) ? fcntl(0, F_DUPFD, 3) : -1;
+	if (moved > -1 && !dup2(null, 0))
+	    fd = moved;
+	else if (moved > -1)
+	    close(moved);
+	if (null > -1)
+	    close(null);
+    }
+    return (fd > -1 && !fcntl(fd, F_SETFD, fcntl(fd, F_GETFD, 0) & ~FD_CLOEXEC)) ? fd : -1;
+}
+
+static char *fd_list(const char *name, int *fds, int count)
+{
+    size_t len = strlen(name) + 2 + 12 * count;
+    char *e = Xcalloc(1, len);
+    char *p = e + snprintf(e, len, "%s=", name);
+    for (int i = 0; i < count; i++) {
+	int fd = keep_fd(fds[i]);
+	if (fd > -1)
 	    p += snprintf(p, len - (p - e), "%s%d", (p[-1] == '=') ? "" : ",", fd);
     }
+    return e;
+}
 
+char **spawnd_keep_sockets(void)
+{
+    int *fds = Xcalloc(spawnd_data.listeners_max + common_data.servers_cur + retired_cur + 1, sizeof(int));
+    int n = 0;
+
+    for (int i = 0; i < spawnd_data.listeners_max; i++)
+	fds[n++] = spawnd_data.listener_arr[i]->fn;
+    char *e = fd_list(LISTEN_FDS, fds, n);
+
+    n = 0;
+#ifdef SIOCOUTQ
+    for (int i = 0; i < common_data.servers_cur; i++)
+	fds[n++] = spawnd_data.server_arr[i]->fn;
+    for (int i = 0; i < retired_cur; i++)
+	fds[n++] = retired[i];
+#endif
+    char *s = fd_list(SERVER_FDS, fds, n);
+
+    n = 0;
     while (common_data.envp[n])
 	n++;
-    char **envp = Xcalloc(n + 2, sizeof(char *));
+    char **envp = Xcalloc(n + 3, sizeof(char *));
     n = 0;
     for (char **v = common_data.envp; *v; v++)
-	if (strncmp(*v, LISTEN_FDS "=", sizeof(LISTEN_FDS)))
+	if (strncmp(*v, LISTEN_FDS "=", sizeof(LISTEN_FDS)) && strncmp(*v, SERVER_FDS "=", sizeof(SERVER_FDS)))
 	    envp[n++] = *v;
-    envp[n] = e;
+    envp[n++] = e;
+    envp[n] = s;
     return envp;
 }
 
-static void get_inherited(void)
+// the descriptors in the environment variable name that getsockopt() accepts and that have the socket type type, if not 0
+static int get_fds(const char *name, int type, int **fds)
 {
-    char *e = getenv(LISTEN_FDS);
+    int count = 0;
+    char *e = getenv(name);
     if (!e)
-	return;
+	return 0;
     while (*e) {
 	char *t;
 	long fd = strtol(e, &t, 10);
-	sockaddr_union sa;
-	socklen_t sa_len = (socklen_t) sizeof(sa);
+	int fd_type = -1;
+	socklen_t fd_type_len = (socklen_t) sizeof(fd_type);
 	if (t == e)
 	    break;
-	if (fd > -1 && fd < INT_MAX && !getsockname((int) fd, &sa.sa, &sa_len)) {
-	    inherited = Xrealloc(inherited, (inherited_cur + 1) * sizeof(int));
-	    inherited[inherited_cur++] = (int) fd;
+	if (fd > -1 && fd < INT_MAX && !getsockopt((int) fd, SOL_SOCKET, SO_TYPE, &fd_type, &fd_type_len) && (!type || fd_type == type)) {
+	    *fds = Xrealloc(*fds, (count + 1) * sizeof(int));
+	    (*fds)[count++] = (int) fd;
 	}
 	e = (*t == ',') ? t + 1 : t;
     }
-    unsetenv(LISTEN_FDS);
+    unsetenv(name);
+    return count;
+}
+
+#ifdef SIOCOUTQ
+// What the worker did not read yet. 0: it read everything, SCM_MAY_DIE last, or it closed its socket.
+static int unread(int fd)
+{
+    int queued = 0;
+    return ioctl(fd, SIOCOUTQ, &queued) ? 0 : queued;
+}
+#endif
+
+/*
+ * A worker that writes to its spawnd socket after spawnd closed it makes the
+ * kernel discard what the worker did not read yet, connections passed with
+ * SCM_ACCEPT included. So the socket to a worker of an earlier image stays
+ * open until the worker has read its queue. What the worker sends is dropped.
+ */
+static void check_retired(void)
+{
+#ifdef SIOCOUTQ
+    for (int i = 0; i < retired_cur;) {
+	struct scm_data sd;
+	while (recv(retired[i], &sd, sizeof(sd), MSG_DONTWAIT) > -1);
+	if (unread(retired[i]))
+	    i++;
+	else {
+	    close(retired[i]);
+	    retired[i] = retired[--retired_cur];
+	}
+    }
+#endif
+}
+
+int spawnd_retired_unread(void)
+{
+#ifdef SIOCOUTQ
+    for (int i = 0; i < retired_cur; i++)
+	if (unread(retired[i]))
+	    return -1;
+#endif
+    return 0;
 }
 
 static int same_vrf(struct spawnd_context *ctx, int fd)
@@ -579,7 +673,11 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
     spawnd_data.abandon = 0;
     spawnd_data.track_data.tracking_size = 1024;
 
-    get_inherited();
+    inherited_cur = get_fds(LISTEN_FDS, 0, &inherited);
+    retired_cur = get_fds(SERVER_FDS, SOCK_DGRAM, &retired);
+    for (i = 0; i < retired_cur; i++)
+	fcntl(retired[i], F_SETFD, fcntl(retired[i], F_GETFD, 0) | FD_CLOEXEC);
+    check_retired();
 
     // a listener kept across SIGHUP may sit on descriptor 0 -- that's no inetd
     if (!inherited_cur && !fd0_socktype(&socktype))
@@ -770,6 +868,10 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
 
     if (common_data.singleprocess) {
 	logmsg("Warning: Running in degraded mode. This is unsuitable for real-life usage.");
+	// no periodics() here to wait for the old workers
+	for (i = 0; i < retired_cur; i++)
+	    close(retired[i]);
+	retired_cur = 0;
 	common_data.servers_min = 1;
 	common_data.servers_max = 1;
 	common_data.scm_send_msg = fakescm_send_msg;

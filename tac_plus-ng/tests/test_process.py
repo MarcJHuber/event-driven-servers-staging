@@ -458,6 +458,46 @@ class ReloadKeepsListeners(DaemonTestCase):
             d.connect(timeout=2.0, listener="old").close()
         self.settle(d)
 
+    @needs_unix_diag
+    def test_sighup_keeps_the_connections_queued_for_a_slow_worker(self):
+        """The old worker reads its spawnd socket only after the new image started.
+
+        The worker sees the closed connection first and sends SCM_DONE. The
+        spawnd socket of the old image was closed, so the kernel discarded the
+        queued SCM_ACCEPT messages, and the clients lost their connections.
+        """
+        d = self.start_daemon(POLICY)
+        wait_for(self, d.workers, "no worker")
+        ((old, started),) = d.workers().items()
+        closed = d.connect()
+        self.assertEqual(closed.pap("alice", "alicepw").status_name, "PASS")
+        wait_for(self, lambda: connections(d.pid) == 1 and not spawnd_queue(d.pid, old),
+                 "the worker did not take the connection")
+        fds = len(os.listdir("/proc/%d/fd" % d.pid))
+        sigstop(old)
+        try:
+            closed.close()
+            queued = [d.connect() for _ in range(3)]
+            wait_for(self, lambda: connections(d.pid) == 4, "spawnd did not pass the connections")
+            # the new image starts while the old worker is stopped
+            d.reload()
+        finally:
+            os.kill(old, signal.SIGCONT)
+        lost = []
+        for c in queued:
+            try:
+                self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+            except (OSError, Closed) as e:
+                lost.append(repr(e))
+            c.close()
+        self.assertEqual(lost, [], "connections lost in the reload")
+        wait_for(self, lambda: not alive(old, started), "the old worker did not exit")
+        self.settle(d)
+        self.assertEqual(len(d.workers()), 1)
+        # the new image closes the socket to the old worker
+        wait_for(self, lambda: len(os.listdir("/proc/%d/fd" % d.pid)) == fds,
+                 "spawnd keeps descriptors of the old image")
+
 
 @unittest.skipUnless(LINUX, "the workers are found through /proc")
 class WorkerEndsAtTheUserLimit(DaemonTestCase):
