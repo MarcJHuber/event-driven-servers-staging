@@ -688,10 +688,14 @@ class WorkerConfigurationError(DaemonTestCase):
         self.break_and_fix(d, d.cfg, good.replace("ruleset {", "no such directive\n\truleset {", 1), good)
 
 
-def pending(pid):
-    """The signals that wait for pid (a kill() of the process), as a bit mask."""
+def signal_mask(pid, field):
+    """A signal mask of pid from /proc: ShdPnd (the signals that wait, from a kill() of the process), SigBlk."""
     with open("/proc/%d/status" % pid) as f:
-        return next(int(line.split()[1], 16) for line in f if line.startswith("ShdPnd:"))
+        return next(int(line.split()[1], 16) for line in f if line.startswith(field + ":"))
+
+
+def pending(pid):
+    return signal_mask(pid, "ShdPnd")
 
 
 def wait_for(test, condition, message, timeout=10):
@@ -737,13 +741,18 @@ class SignalWhileLogging(DaemonTestCase):
         wait_for(self, lambda: any(b"SIGTERM: exiting" in m for m in log.messages), "no log line of the exit")
 
 
-@unittest.skipUnless(LINUX, "the signals that wait are read from /proc")
+@unittest.skipUnless(LINUX, "the signal masks are read from /proc")
 class SigtermDuringRestart(DaemonTestCase):
-    """SIGTERM while catchhup() waits for a worker to read SCM_MAY_DIE, before execve(): the master exits."""
+    """SIGTERM while SIGHUP restarts the master and SIGTERM is blocked: the new image ends on it.
+
+    The test stops the master while it blocks SIGTERM, then sends SIGTERM: the signal waits for the new image.
+    """
 
     CONFIG = None
+    TERM = 1 << (signal.SIGTERM - 1)
 
-    def test_sigterm_before_the_new_image(self):
+    def sigterm_while_blocked(self):
+        """Start a daemon, restart it and send SIGTERM while the master blocks it; the daemon, or None if too late."""
         d = self.start_daemon(POLICY, check=False)
         wait_for(self, d.workers, "no worker")
         (worker,) = d.workers()
@@ -751,9 +760,24 @@ class SigtermDuringRestart(DaemonTestCase):
         stop(self, worker)
         os.kill(d.pid, signal.SIGHUP)
         # spawnd takes SIGHUP in a second that is a multiple of 8
-        wait_for(self, lambda: not pending(d.pid) & (1 << (signal.SIGHUP - 1)), "the master did not take SIGHUP", 20)
-        os.kill(d.pid, signal.SIGTERM)
-        self.assertTrue(pending(d.pid) & (1 << (signal.SIGTERM - 1)), "SIGTERM came after catchhup()")
+        wait_for(self, lambda: signal_mask(d.pid, "SigBlk") & self.TERM, "catchhup() did not block SIGTERM", 20)
+        try:
+            stop(self, d.pid)
+            # the new image unblocked SIGTERM before the stop
+            if not signal_mask(d.pid, "SigBlk") & self.TERM:
+                return None
+            os.kill(d.pid, signal.SIGTERM)
+        finally:
+            os.kill(d.pid, signal.SIGCONT)
+        return d
+
+    def test_sigterm_before_the_new_image(self):
+        for _ in range(3):
+            d = self.sigterm_while_blocked()
+            if d:
+                break
+        else:
+            self.fail("the master unblocked SIGTERM 3 times before the test stopped it")
         try:
             # spawnd_main() of the new image unblocks SIGTERM first: the default action ends it
             self.assertEqual(d.proc.wait(STOP_TIMEOUT), -signal.SIGTERM)
