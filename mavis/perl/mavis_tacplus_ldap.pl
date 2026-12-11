@@ -108,8 +108,9 @@ FLAG_CHPW
 	LDAP_SERVER_TYPE=microsoft, the server must offer the password
 	modify extended operation (RFC 3062) in its root DSE. Without it,
 	a password change gets FAIL: "Password change is unsupported."
-	If unset, the backend refuses a password change for a user that
-	LDAP_FILTER_CHPW finds, with "Password change is not supported.".
+	If unset, and FLAG_AUTHORIZE_ONLY is also unset, the backend refuses
+	a password change for a user that LDAP_FILTER_CHPW finds, with
+	"Password change is not supported.".
 	If LDAP_FILTER_CHPW does not find the user, the next module gets
 	the password change, also without FLAG_CHPW and FLAG_AUTHORIZE_ONLY.
 	With FLAG_AUTHORIZE_ONLY, the next module gets the password change,
