@@ -144,9 +144,8 @@ def wchan_missing():
         try:
             deadline = time.monotonic() + 5
             # "0" also while the process runs
-            while wchan(p.pid) == "0" and time.monotonic() < deadline:
+            while (name := wchan(p.pid)) == "0" and time.monotonic() < deadline:
                 select.select([], [], [], 0.02)
-            name = wchan(p.pid)
         except FileNotFoundError:
             return "no /proc/<pid>/wchan: the kernel needs CONFIG_KALLSYMS"
         finally:

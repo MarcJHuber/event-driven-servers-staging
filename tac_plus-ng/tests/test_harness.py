@@ -852,6 +852,23 @@ class WchanProbe(unittest.TestCase):
                          ["no /proc/<pid>/wchan: the kernel needs CONFIG_KALLSYMS",
                           "/proc/<pid>/wchan gives no function names: the kernel needs CONFIG_KALLSYMS"])
 
+    @unittest.skipUnless(LINUX, "wchan() reads /proc")
+    def test_one_function_name_is_enough(self):
+        """The probe child gives a name once and then runs again ("0"): the test runs."""
+        ran = []
+
+        class Method(unittest.TestCase):
+            @needs_wchan
+            def test(self):
+                ran.append(self)
+
+        names = iter(["0", "do_wait", "0"])
+        result = unittest.TestResult()
+        with mock.patch.object(tactest, "wchan", lambda pid: next(names, "0")):
+            Method("test").run(result)
+        self.assertEqual(result.skipped, [])
+        self.assertEqual(len(ran), 1)
+
 
 class Sanitizers(unittest.TestCase):
     """sanitizers(program) reads the binary of that program: a back-end can have other sanitizers than the daemon."""
