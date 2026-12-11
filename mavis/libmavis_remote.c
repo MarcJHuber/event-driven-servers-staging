@@ -530,8 +530,9 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	    for (ra = rat = mcx->remote_addr; rat; rat = rat->next)
 		if (ra->backlog > rat->backlog)
 		    ra = rat;
+	    // av_send() gives MAVIS_DEFERRED for a sent request: a request it did not send gets no reply
 	    if ((!tries && mcx->tries)
-		|| (ra->backlog++, MAVIS_FINAL == av_send(*ac, mcx->sock, &ra->sa, ra->blowfish))) {
+		|| (ra->backlog++, MAVIS_DEFERRED != av_send(*ac, mcx->sock, &ra->sa, ra->blowfish))) {
 		av_set(*ac, AV_A_RESULT, AV_V_RESULT_ERROR);
 		av_set(*ac, AV_A_COMMENT, "timed out");
 		Debug((DEBUG_MAVIS, "- %s = 0 (sync)\n", __func__));

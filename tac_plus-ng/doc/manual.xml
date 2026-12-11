@@ -199,6 +199,27 @@
       processes.</para>
     </section>
     <section>
+      <title>Running with fewer privileges</title>
+      <para>The master process needs root privileges only to bind ports below 1024 and to change the user of the workers. The workers do not need root privileges for TACACS+ and RADIUS. Set a user and a group for the workers in the <literal>spawn</literal> section of <emphasis role="bold">spawnd</emphasis>:</para>
+      <screen xml:space="preserve">id = spawnd {
+    listen { address = 192.0.2.10 port = 49 aaa.protocol = tacacs.tcp }
+    spawn {
+        userid = tacacs
+        groupid = tacacs
+    }
+}</screen>
+      <para><emphasis role="bold">spawnd</emphasis> then changes the user and the group of each worker, and removes the supplementary groups. If a change fails, it logs an error and starts the worker anyway. A worker reads the configuration file, writes the log files and starts the MAVIS back-ends as that user. Thus that user must be able to read the configuration file and the files that it includes, and to write to the log directories. The configuration file holds keys and passwords: give it the owner root, the group of the workers and mode 0640. The master process also reads the file. Without <literal>CAP_DAC_OVERRIDE</literal> (see the systemd example below), it cannot read a file that only the user of the workers can read. After a start, make sure that the workers run with that user and group and without supplementary groups (for example with <literal>ps -o user,group,supgrp</literal>).</para>
+      <para>Some functions need more privileges in the worker: <literal>source spoofing</literal> of syslog packets needs root privileges or <literal>CAP_NET_RAW</literal>, and a PAM back-end that checks local passwords can need root privileges.</para>
+      <para>Bind each listener to the address of the management network (<literal>address</literal> in <literal>listen</literal>), and set <literal>aaa.protocol</literal> for each listener (see "RADIUS"). Without <literal>address</literal>, a listener takes connections on all addresses of the host.</para>
+      <para>With systemd, more options of the unit limit the master process. An example, to add to the <literal>[Service]</literal> section of the unit:</para>
+      <screen xml:space="preserve">CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/log/tac_plus-ng /run
+LimitCORE=0</screen>
+      <para>Adapt this example to the site. <literal>CapabilityBoundingSet=</literal> keeps only the capabilities that the master process needs for the ports and for <literal>userid</literal> and <literal>groupid</literal>. A listener with <literal>vrf</literal> can also need <literal>CAP_NET_RAW</literal>. With <literal>NoNewPrivileges=</literal>, set-user-ID and set-group-ID programs run without their extra privileges. For example, <literal>sudo</literal> in a log pipe and the password helper of <literal>pam_unix</literal> do not work. <literal>ProtectSystem=strict</literal> makes the file system read-only for the daemon: <literal>ReadWritePaths=</literal> must name the log directories, the directory of the PID file and the other directories that the daemon writes to. Make these directories before the start, and give the worker user write access to the log directories. <literal>LimitCORE=0</literal> stops the core files that the kernel writes to a file. Core files can hold keys and passwords. A <literal>kernel.core_pattern</literal> that sends cores to a program (for example systemd-coredump) has its own settings. Do not use it together with <literal>coredump directory</literal>.</para>
+    </section>
+    <section>
       <title>Event mechanism selection</title>
       <para>Several level-triggered event mechanisms are supported. By
       default, the one best suited for your operating system will be used.
@@ -545,6 +566,15 @@
               <para>A LRU limit can be set to prioritize new connections. If adding a connection exceeds a total of <emphasis>n</emphasis> connections then the least recently used connection will be closed. Set this somewhat lower than the <literal>users max</literal> parameter in the <emphasis>spawnd</emphasis> section to have any impact.</para>
               <para>Default: unset</para>
             </listitem>
+            <listitem>
+              <para>
+                <literal>cleanup interval =</literal>
+                <emphasis>s</emphasis>
+              </para>
+              <para>Each worker process does its periodic tasks every <emphasis>s</emphasis> seconds. The worker handles the signals that it got. It tells <emphasis role="bold">spawnd</emphasis> that it is alive. It checks the <literal>retire timeout</literal>. It removes old entries of the caches (dynamic users and ACLs, DNS).</para>
+              <para>Give <emphasis>s</emphasis> in seconds, without a time unit.</para>
+              <para>Default: 2</para>
+            </listitem>
           </itemizedlist>
           <note>
             <title>Time units</title>
@@ -610,6 +640,7 @@ device router.example.com {
             <listitem>
               <para><literal>dns reverse-lookup</literal> [ <literal>nac</literal> | <literal>nas</literal> ] <literal> = </literal> ( <literal>yes</literal> | <literal>no</literal> )</para>
               <para>This will perform a DNS reverse lookup on the NAC address, the NAS address or (if unspecified) both.</para>
+              <para>The names in <literal>client.dnsname</literal> and <literal>device.dnsname</literal> come from the PTR record of the address, or from <literal>dns preload</literal>. The daemon does not look up the address of the name to confirm the PTR record. The owner of the reverse DNS zone of an address can set any name for it. Thus a condition on these names alone does not identify a client or a device. Use the address conditions for access decisions: <literal>device</literal>, and <literal>client</literal> if you trust the device to report the client address.</para>
             </listitem>
             <listitem>
               <para>
@@ -633,6 +664,7 @@ device router.example.com {
               </para>
               <para>Dump cores to <emphasis>directory</emphasis>. You really
               shouldn't need this.</para>
+              <para>The daemon does not change the core file size limit (<literal>RLIMIT_CORE</literal>). The kernel writes a core file to the directory only if the soft limit of the worker process is above 0. Set the limit before the start of the daemon, for example with <literal>ulimit -c unlimited</literal> in the start script or with <literal>LimitCORE=infinity</literal> in a systemd unit. The kernel settings for core files also apply (for example <literal>kernel.core_pattern</literal> on Linux).</para>
             </listitem>
           </itemizedlist>
         </section>
@@ -841,6 +873,15 @@ device router.example.com {
           daemon will use your local time zone for time conversion. You can
           switch to a different one by using the <literal>time zone</literal>
           option (see below).</para>
+      <para>Log rotation and retention: the daemon has no size limit for log files, and it does not remove old files. Plan the retention of the logs:</para>
+      <itemizedlist>
+        <listitem>
+          <para>With a time-based path, the daemon opens a new file when the path of the next record changes, and makes the missing directories. Remove the old files with a cron job, for example <literal>find /var/log/tac_plus -type f -mtime +90 -delete</literal>.</para>
+        </listitem>
+        <listitem>
+          <para>With a fixed path, each worker process keeps the file open. It does not open the file again after a rename, so it continues to write to the renamed file. For <literal>logrotate</literal>, use <literal>copytruncate</literal>: records that the daemon writes between the copy and the truncation are lost. Or send <literal>SIGHUP</literal> to the master process after the rename: the new worker processes open the file again, but the old ones write to the renamed file until they end (see "Signals").</para>
+        </listitem>
+      </itemizedlist>
       <para>A couple of other configuration options that may be useful in
           <literal>log</literal> context include:</para>
       <itemizedlist>
@@ -925,7 +966,7 @@ device router.example.com {
                   <entry>
                     <literal>${hint}</literal>
                   </entry>
-                  <entry><literal>added</literal>/<literal>replaced</literal> for authorization, informal text for accounting, error message for TLS failures. In the <literal>CONN-STOP</literal> record of a TACACS+ connection: <literal>key mismatch</literal> (no key of the device decodes a packet: a wrong key, or a malformed packet), <literal>unobfuscated packet</literal> (<literal>TAC_PLUS_UNENCRYPTED_FLAG</literal> over TCP), <literal>obfuscated packet</literal> (obfuscation over TLS)</entry>
+                  <entry><literal>added</literal>/<literal>replaced</literal> for authorization, informal text for accounting, error message for TLS failures. In the <literal>CONN-STOP</literal> record of a TACACS+ connection: <literal>key mismatch</literal> (a packet does not decode with a key of the device. A wrong key or a malformed packet can cause this hint. For the first packet of a connection, the daemon tries each key of the device. For the later packets of that connection, it uses only the key of the first packet.), <literal>unobfuscated packet</literal> (<literal>TAC_PLUS_UNENCRYPTED_FLAG</literal> over TCP), <literal>obfuscated packet</literal> (obfuscation over TLS)</entry>
                 </row>
                 <row>
                   <entry><literal>${client.dnsname}</literal>, <literal>${nac-name}</literal> [deprecated]</entry>
@@ -1431,7 +1472,8 @@ separator = "\t"
             <literal>umask =</literal>
             <emphasis>mode</emphasis>
           </para>
-          <para>This sets the file creation mode mask. Example:</para>
+          <para>This sets the file mode of new log files. It is a mode, not a mask: <literal>umask = 0640</literal> gives files with mode 0640. The process umask of 022 also applies: it removes write access for the group and the other users. A directory that the daemon makes for a log file gets the same mode, plus search access where the mode gives read access. The mode applies only to new files: the daemon does not change the mode of a file that exists.</para>
+          <para>Default: <literal>0644</literal>. With this mode each local user that can get to the log directory can read the logs. The logs can hold user names, device addresses and commands, so set a stricter mode, for example:</para>
           <screen xml:space="preserve">umask = 0640</screen>
         </listitem>
       </itemizedlist>
@@ -2084,8 +2126,20 @@ mavis user filter = __internal__username_acl__ </screen>
       </section>
       <section>
         <title>TLS and DTLS</title>
-        <para>TACACS+ over TLS1.3 is supported, as is RADIUS over both TLS and DTLS. Availability of toese features may depend on your OpenSSL version.</para>
-        <para>The following configuration options are availablet:</para>
+        <para>TACACS+ over TLS1.3 is supported, as is RADIUS over both TLS and DTLS. Availability of these features may depend on your OpenSSL version.</para>
+        <para>A build with LibreSSL does not have all features. These features need OpenSSL:</para>
+        <itemizedlist>
+          <listitem>
+            <para>TLS PSK (<literal>tls psk</literal>). With LibreSSL, <literal>tls psk</literal> is not a keyword in the <emphasis role="bold">tac_plus-ng</emphasis> section, and a configuration that uses it does not load.</para>
+          </listitem>
+          <listitem>
+            <para>Type 9 (scrypt) password hashes. With LibreSSL, the daemon logs <literal>doesn't support Type 9 (scrypt) passwords</literal> and the check of such a password fails.</para>
+          </listitem>
+          <listitem>
+            <para>Raw public keys (RFC 7250, <literal>tls.client.cert.type</literal> and <literal>tls.server.cert.type</literal>). They need OpenSSL 3.2 or later.</para>
+          </listitem>
+        </itemizedlist>
+        <para>The following configuration options are available:</para>
         <itemizedlist>
           <listitem>
             <para>
@@ -2137,8 +2191,18 @@ mavis user filter = __internal__username_acl__ </screen>
               <emphasis>cafile</emphasis>
             </para>
             <para>Specifies a file with the CAs to use for client verification.</para>
+            <para>Each CA in this file is a trust anchor, also an intermediate CA: the daemon accepts a client certificate chain that ends at any of these CAs (<literal>X509_V_FLAG_PARTIAL_CHAIN</literal>). The daemon does not need the root CA above an intermediate CA. To accept only the chains that end at one CA, put only that CA in the file. If the file also holds the root CA, the daemon accepts each certificate that chains to that root, also from other intermediate CAs. To accept only the certificates that this CA signed itself, also set <literal>tls verify-depth = 0</literal>.</para>
             <para>If you're using a PKCS#11 provider this is where you place the CA url (needs to start with <literal>pkcs11:</literal></para>
             <para>A realm without a certificate of its own uses the TLS context of its parent. If such a realm has a <literal>tls ca-file</literal> of its own, it gets TLS contexts of its own: they have the certificate, the key and the chain of the parent, and the CAs of this file. The other TLS settings of these contexts come from the realm, as for a realm with a certificate of its own. For example, <literal>tls ciphers</literal> has the default value if the realm does not set it.</para>
+          </listitem>
+          <listitem>
+            <para>
+              <literal>tls crl-dir =</literal>
+              <emphasis>directory</emphasis>
+            </para>
+            <para>Turns on a revocation check of client certificates. The daemon does not read CRL files. It looks for a file with the name <emphasis>directory</emphasis><literal>/</literal><emphasis>aki</emphasis><literal>/</literal><emphasis>serial</emphasis>. <emphasis>aki</emphasis> is the authority key identifier of the certificate, <emphasis>serial</emphasis> is its serial number, both in lower-case hex digits. For a certificate without an authority key identifier, <emphasis>aki</emphasis> is the MD5 hash of the issuer name. If the file exists, the daemon refuses the connection and logs <literal>peer cert revoked</literal>. The worker processes must have search access to the directories. The daemon also does this check for each CA certificate that the client sends with its certificate (<literal>ca cert revoked</literal>), but not for the CAs from <literal>tls ca-file</literal>.</para>
+            <para><literal>mavis_tacplus-ng_crl.pl --update --basedir=</literal><emphasis>directory</emphasis> <emphasis>crl-url</emphasis> gets a CRL (DER format) and makes these files. Run it regularly, for example from cron. It makes only the directories of the authority key identifiers in the CRL, not the MD5 directories. It does not remove the files of an older CRL. Make sure that the update made the files.</para>
+            <para>The check applies only with <literal>tls.peer.cert.validation</literal> <literal>cert</literal> or <literal>any</literal> (the default). A child realm without its own <literal>tls crl-dir</literal> uses the directory of its parent realm.</para>
           </listitem>
           <listitem>
             <para>
@@ -2151,6 +2215,7 @@ mavis user filter = __internal__username_acl__ </screen>
           <listitem>
             <para><literal>tls auto-detect =</literal> ( <literal>yes</literal> | <literal>no</literal> )</para>
             <para>Enable TLS auto-detection. Defaults to <literal>no</literal>.</para>
+            <para>With auto-detection, the first bytes of a connection select TLS or plain TACACS+. This applies to every listener of the realm, also to a listener with <literal>tls = yes</literal>: such a listener then also takes plain (obfuscated) TACACS+ connections, unless <literal>aaa.protocol</literal> or <literal>aaa.protocol.allowed</literal> refuses them. A spawnd listener with <literal>tls = auto</literal> does the same for that listener only, if the realm does not set <literal>tls auto-detect = no</literal>. The daemon does not log a warning for this. For a listener that takes only TLS, use <literal>tls = yes</literal> and no auto-detection in the realm of the listener.</para>
           </listitem>
           <listitem>
             <para>
@@ -2669,6 +2734,8 @@ tacacs-server host 192.168.0.1 single-connection key your key here</screen>
             <note>
               <title>Password Encryption</title>
               <para>If compiled with OpenSSL support both TACNG-CRYPT and Cisco Type-6 AES128 password encryption are available.</para>
+              <para>Type 6 is for compatibility with IOS. Its key derivation uses one MD5 hash of the master key, with no iterations, and its MAC has only 32 bits. TACNG-CRYPT is the stronger format (PBKDF2 key derivation, AES256-GCM). Use TACNG-CRYPT for values that do not come from IOS.</para>
+              <para>Both formats protect a value only as well as the master key. If the master key is in the same file, or in an environment variable that the same users can read, encryption only hides the values from a casual reader. Make the configuration files readable only by the users that run the daemon (see "Running with fewer privileges").</para>
               <para>TACNG-CRYPT follows a custom encryption algorithm and utilizes AES256-GCM. Encrypted secrets can be generated using the <literal>tacng_crypt</literal> program that builds with the distribution:</para>
               <screen># tacng_crypt
 Usage: tacng_crypt [ -v &lt;n&gt; ] ( -e | -d ) [ &lt;masterkey&gt; [ &lt;secret&gt; ] ]
@@ -2787,7 +2854,7 @@ user ... {
             <para>You can allow authorization for users unknown to the
                 daemon to succeed (e.g. when logging in locally while the
                 daemon is down or while initially configuring TACACS+ support
-                and messing up), and, optionally, or can enable this feature by assigning a profile.</para>
+                and messing up). You can also assign a profile to these users. This also enables the feature.</para>
             <para>This configuration will be accepted at realm level, too.</para>
           </listitem>
         </itemizedlist>
@@ -2893,8 +2960,9 @@ user ... {
                 <entry>displayed after successful login</entry>
               </row>
               <row>
-                <entry><literal>user</literal> or
-                    <literal>group</literal></entry>
+                <entry>
+                  <literal>user</literal>
+                </entry>
                 <entry>
                   <literal>message</literal>
                 </entry>
@@ -3854,6 +3922,16 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
               </row>
               <row>
                 <entry>
+                  <literal>user.original</literal>
+                </entry>
+                <entry>
+                  <literal>== != =~ !~</literal>
+                </entry>
+                <entry>String or REGEX</entry>
+                <entry>The user name before a <literal>rewrite user</literal> action of a script (see "Rewriting User Names"). Before such an action, the value is not set.</entry>
+              </row>
+              <row>
+                <entry>
                   <literal>user.tag</literal>
                 </entry>
                 <entry>
@@ -3874,9 +3952,20 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                 </entry>
                 <entry>False if no match, true else.</entry>
               </row>
+              <row>
+                <entry>
+                  <literal>vrf</literal>
+                </entry>
+                <entry>
+                  <literal>== != =~ !~</literal>
+                </entry>
+                <entry>String or REGEX</entry>
+                <entry>The VRF of the connection socket, as <literal>${vrf}</literal>: the VRF name on Linux, the routing table number on OpenBSD. On Linux, a connection without a VRF has no value.</entry>
+              </row>
             </tbody>
           </tgroup>
         </informaltable>
+        <para>If the left-hand side of a string or REGEX condition has no value (for example <literal>user.original</literal> before a rewrite, or <literal>vrf</literal> on Linux without a VRF), a condition with <literal>==</literal> is false, and a condition with <literal>!=</literal> is true.</para>
         <para>Railroad diagrams for conditions:</para>
         <mediaobject>
           <imageobject>
@@ -4977,6 +5066,7 @@ int async 1
               </entry>
               <entry>
                 <para>Map organizational units from user DN to group membership.</para>
+                <para>Each <literal>ou</literal> attribute of each RDN after the first RDN gives one group, also in a multi-valued RDN (<literal>+</literal>). The group name is the value as the server writes it in the DN, with its escapes, for example <literal>a\,b</literal> or <literal>a\2Cb</literal>. A value that the group list cannot carry, for example a value with a backslash at the end, makes the answer FAIL.</para>
                 <para>Default: unset</para>
               </entry>
             </row>
@@ -4987,6 +5077,7 @@ int async 1
               <entry>
                 <para><literal>0</literal>: on <literal>ldap://</literal> URLs, the back-end starts TLS (StartTLS) before any bind. A server without StartTLS or a failed StartTLS is a backend error. <literal>ldaps://</literal> URLs do not use StartTLS.</para>
                 <para><literal>1</literal>: no StartTLS on <literal>ldap://</literal> URLs. The binds send the passwords in clear text, and the back-end logs <literal>the connection to the LDAP server has no TLS: the binds send the passwords in clear text</literal>. <literal>ldaps://</literal> URLs still use TLS and give no warning.</para>
+                <para><literal>ldapi://</literal> URLs (a local Unix socket, e.g. <literal>ldapi://%2Fvar%2Frun%2Fldapi</literal>) do not use TLS, with both values. The back-end does not start TLS on them, and it gives no warning: the binds do not go through the network.</para>
                 <para>This changes the behavior: older versions used StartTLS only with <literal>USE_STARTTLS</literal>. <literal>USE_STARTTLS</literal> is no longer needed, because StartTLS is the default. For <literal>ldap://</literal> URLs to a server without StartTLS, set <literal>LDAP_SKIP_STARTTLS = 1</literal> or use <literal>ldaps://</literal>.</para>
                 <para>Default: <literal>0</literal></para>
               </entry>
@@ -5025,6 +5116,15 @@ int async 1
           </tbody>
         </tgroup>
       </informaltable>
+      <para>Group searches: these rules apply to <literal>mavis_tacplus-ng_ldap.pl</literal>, <literal>ldapmavis-mt</literal> and the Python back-end <literal>mavis_tacplus_ldap.py</literal>. The back-end searches for the groups of the user (<literal>memberOf</literal>, <literal>groupOfNames</literal>) as <literal>LDAP_USER</literal>, for each request type. For a login or a password change, it does these searches only after the check of the password (an INFO request, also the one of <literal>login backend = mavis prefetch</literal>, has no password check). For a password change, the back-end binds as the user only once. (The Python back-end binds again if the server closed the connection during the group searches.) The back-end does not send an answer with fewer groups than <literal>LDAP_USER</literal> can see:</para>
+      <itemizedlist>
+        <listitem>
+          <para>A search that stops at a size limit, a <literal>memberOf</literal> value of a group that the server does not have, and a <literal>memberOf</literal> group that <literal>LDAP_USER</literal> cannot see give FAIL and a message on stderr. The back-end searches for a <literal>memberOf</literal> group only below <literal>LDAP_NESTED_GROUP_DEPTH</literal>. These faults come from the data of one user, so they do not let the fallback users log in.</para>
+        </listitem>
+        <listitem>
+          <para>Each other error of a group search is a backend error, for example a time limit, a lost connection, a continuation reference (also with a size limit) or an <literal>LDAP_BASE_GROUP</literal> that the server does not have.</para>
+        </listitem>
+      </itemizedlist>
       <para><literal>mavis_ldap_authonly.pl</literal> only authenticates users. It reads <literal>LDAP_HOSTS</literal>, <literal>LDAP_BASE</literal>, <literal>LDAP_SCOPE</literal>, <literal>LDAP_FILTER</literal>, <literal>LDAP_USER</literal>, <literal>LDAP_PASSWD</literal>, <literal>FLAG_CACHE_CONNECTION</literal>, <literal>LDAP_SKIP_STARTTLS</literal> and <literal>TLS_OPTIONS</literal> as above, but its default <literal>LDAP_FILTER</literal> is <literal>"(uid=%s)"</literal>. It also checks the certificate of the server by default. This changes the behavior: older versions of <literal>mavis_ldap_authonly.pl</literal> did not check the certificate and had no <literal>TLS_OPTIONS</literal>. A site with a server certificate that the back-end cannot check must name its CA, e.g. <literal>setenv TLS_OPTIONS = "cafile =&gt; '/path/to/ca.pem'"</literal>, or keep the old behavior with <literal>setenv TLS_OPTIONS = "verify =&gt; 'none'"</literal>.</para>
       <section>
         <title>Multi-threaded LDAP Backend</title>
@@ -5032,16 +5132,10 @@ int async 1
         <para>The build of <literal>ldapmavis-mt</literal> needs the libraries of OpenLDAP 2.5 or later.</para>
         <para><literal>ldapmavis-mt</literal> does not read <literal>TLS_OPTIONS</literal>. It sets the TLS options of libldap from environment variables of the same names, e.g. <literal>LDAP_OPT_X_TLS_CACERTFILE</literal> or <literal>LDAP_OPT_X_TLS_PROTOCOL_MIN</literal>; see the <literal>ldap_set_option</literal> manual page and <literal>ldapmavis-mt -h</literal> for the list. The back-end checks the certificate of the server: <literal>LDAP_OPT_X_TLS_REQUIRE_CERT</literal> defaults to <literal>LDAP_OPT_X_TLS_DEMAND</literal>. Set <literal>LDAP_OPT_X_TLS_CACERTFILE</literal> to the CA of the server, or set <literal>LDAP_OPT_X_TLS_REQUIRE_CERT</literal> to <literal>LDAP_OPT_X_TLS_NEVER</literal> to turn the check off.</para>
         <screen xml:space="preserve">setenv LDAP_OPT_X_TLS_CACERTFILE = "/path/to/ca.pem"</screen>
-        <para>StartTLS: on an <literal>ldap://</literal> URL, <literal>ldapmavis-mt</literal> sends StartTLS as the first request on each connection, before the binds. If the server refuses StartTLS with an LDAP result code, the back-end reads the root DSE without a bind. If the root DSE offers StartTLS, the refusal is a backend error. If the root DSE does not offer StartTLS, the back-end continues without TLS. A failed TLS handshake is a backend error. Two variables change this:</para>
-        <itemizedlist>
-          <listitem>
-            <para><literal>USE_STARTTLS</literal> (any value): StartTLS is mandatory, also if the server does not offer it. A server that refuses StartTLS then gives a backend error. A refusal and the root DSE have no authentication, so a system in the path to the server can send them. With <literal>USE_STARTTLS</literal>, such a refusal stops the login, and the back-end does not send the passwords in clear text.</para>
-          </listitem>
-          <listitem>
-            <para><literal>LDAP_SKIP_STARTTLS = 1</literal>: no StartTLS. The binds send the passwords in clear text.</para>
-          </listitem>
-        </itemizedlist>
-        <para><literal>ldapmavis-mt</literal> does not start if both are set. If the server refuses StartTLS and does not let the back-end read the root DSE without a bind, set one of them. When a connection has no TLS before the bind, the back-end logs <literal>the connection to the LDAP server has no TLS: the binds send the passwords in clear text</literal>. <literal>ldaps://</literal> URLs do not use StartTLS.</para>
+        <para><literal>ldapmavis-mt</literal> stops each search at <literal>LDAP_SIZELIMIT</literal> entries (default: <literal>100</literal>). It waits up to <literal>LDAP_TIMEOUT</literal> seconds (default: <literal>30</literal>) for each result of a group search. Set <literal>LDAP_SIZELIMIT</literal> above the number of groups that one search can find.</para>
+        <para>StartTLS: on an <literal>ldap://</literal> URL, StartTLS is mandatory. <literal>ldapmavis-mt</literal> sends StartTLS as the first request on each connection, before the binds. A server that does not offer StartTLS, a refused StartTLS and a failed TLS handshake are backend errors, and the back-end closes that connection. <literal>ldaps://</literal> URLs do not use StartTLS.</para>
+        <para>This changes the behavior of older versions. They continued without TLS when the server refused StartTLS and its root DSE did not offer StartTLS. A site that uses an <literal>ldap://</literal> URL to a server without StartTLS must set <literal>LDAP_SKIP_STARTTLS = 1</literal> or change to an <literal>ldaps://</literal> URL. <literal>USE_STARTTLS</literal> is no longer necessary for <literal>ldapmavis-mt</literal>, because StartTLS is the default.</para>
+        <para><literal>LDAP_SKIP_STARTTLS = 1</literal>: no StartTLS. For <literal>ldap://</literal> URLs, the binds send the passwords in clear text, and the back-end logs <literal>the connection to the LDAP server has no TLS: the binds send the passwords in clear text</literal> for each such connection.</para>
       </section>
       <section>
         <title>Python LDAP Backend</title>
@@ -5089,7 +5183,9 @@ int async 1
         <para>After the first bind as <literal>LDAP_USER</literal>, the back-end reads the root DSE to find the server type (Active Directory or generic) and the password modify extension. If the server does not give the root DSE to <literal>LDAP_USER</literal>, the server type is generic and the back-end does not change passwords on it. A message goes to stderr.</para>
         <para>The back-end keeps two connections to the server. It does the searches on one connection, bound as <literal>LDAP_USER</literal>. It checks the password of the user on the other connection, and a password change after a good user bind also runs there. After AD data code 532 or 773 (password expired, password must change), the AD password change runs on the <literal>LDAP_USER</literal> connection. The back-end does not follow referrals.</para>
         <para><literal>LDAP_CONNECT_TIMEOUT</literal> is the timeout in seconds for the connect and for each answer of the server. The default is <literal>5</literal>. A value that is not a positive integer stops the back-end with a message on stderr.</para>
+        <para>For each new connection, the back-end tries the servers of <literal>LDAP_HOSTS</literal> in their order, each one time. The try of a server waits up to <literal>LDAP_CONNECT_TIMEOUT</literal> seconds for each address of that server. Thus a server name with two addresses can wait two times this value. If no server accepts the connection, the request gets a back-end error. The next request tries all servers again.</para>
         <para>An <literal>LDAP_NESTED_GROUP_DEPTH</literal> that is not a non-negative integer stops the back-end with a message on stderr.</para>
+        <para>The back-end writes <literal>TACMEMBER</literal>, <literal>MEMBEROF</literal> and <literal>SSHKEY</literal> as lists of values in double quotes. A quoted value cannot contain a CR, LF or NUL, or end with a backslash. A <literal>TACMEMBER</literal> or <literal>MEMBEROF</literal> value that the list cannot carry makes the answer a failure with a malformed list, and a message on stderr, as in <literal>ldapmavis-mt</literal> and the Perl LDAP back-ends. The default <literal>LDAP_MEMBEROF_REGEX</literal> gives such a value for a group DN with an escaped comma, for example <literal>a\</literal> for <literal>cn=a\,b</literal>. The back-end does not drop the group, and tac_plus-ng permits nothing on such an answer, also not with <literal>permit if-authenticated</literal>. A password change does not occur. A <literal>SSHKEY</literal> value that the list cannot carry is skipped, with a message on stderr.</para>
       </section>
     </section>
     <section>
@@ -5321,6 +5417,12 @@ mavis module external {
       <para>UDP RADIUS sessions will be accepted only if a matching key (shared secret) exits. You can define that in <literal>host</literal> context:</para>
       <screen xml:space="preserve">    radius.key = mysecretkey</screen>
       <para><emphasis>RADSEC</emphasis> doesn't need this key definition.</para>
+      <para>Because the daemon detects the protocol, by default each listener takes each protocol: a listener for TACACS+ can also take RADIUS if a RADIUS dictionary is configured (the realm and the device settings still apply). Set <literal>aaa.protocol</literal> for each <emphasis role="bold">spawnd</emphasis> listener, for example:</para>
+      <screen xml:space="preserve">id = spawnd {
+        listen { port = 49 aaa.protocol = tacacs.tcp }
+        listen { port = 1812 protocol = UDP aaa.protocol = radius.udp }
+        listen { port = 1813 protocol = UDP aaa.protocol = radius.udp flag = accounting }
+}</screen>
     </section>
     <section>
       <title>RADIUS DACLs</title>

@@ -1,19 +1,24 @@
 """MAVIS wire replies and external-mt child recovery."""
 
 import ctypes
+import fcntl
 import os
+import platform
+import re
 import select
+import shutil
 import signal
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from tactest import LINUX, DaemonTestCase, needs_loopback_net, prefix
+from tactest import LINUX, DaemonTestCase, needs_loopback_net, prefix, run_in_namespace, skip_without_namespace
 from tactest.daemon import sanitizer_env, sanitizers
 from test_mavis import BACKEND, PERMIT
 
@@ -455,6 +460,282 @@ class ExternalMtThrottled(DaemonTestCase):
         self.assertEqual((len(pids), len(set(pids))), (30, 30))
 
 
+# What a backend writes to stderr before each answer. argv[1]: "mt" or "plain", argv[2]: a file that gets
+# "<pid> <result of the last stderr write>" for each answer, argv[3]: the stderr output:
+#   long: a line longer than the stderr buffer of the module and a short line in one write, then a last line
+#   nul: a line with a NUL, then a short line
+#   partial-<n>: the first child writes <n> bytes without a line end and a wrong answer, the next child a short line
+STDERR_BACKEND = r"""
+import errno, fcntl, os, select, struct, sys, termios, time
+
+def exact(n):
+    buf = b""
+    while len(buf) < n:
+        part = os.read(0, n - len(buf))
+        if not part:
+            sys.exit(0)
+        buf += part
+    return buf
+
+def write_err(data):
+    try:
+        while data:
+            data = data[os.write(2, data):]
+        return "ok"
+    except OSError as e:
+        return errno.errorcode[e.errno]
+
+def drained():
+    # until the daemon has read all of stderr, or has closed its end of the pipe
+    poll = select.poll()
+    poll.register(2, select.POLLOUT)
+    deadline = time.monotonic() + 10
+    while struct.unpack("i", fcntl.ioctl(2, termios.FIONREAD, b"\0" * 4))[0]:
+        if any(ev & select.POLLERR for _, ev in poll.poll(0)) or time.monotonic() >= deadline:
+            return
+        time.sleep(0.01)
+
+def record(result):
+    with open(sys.argv[2], "a") as f:
+        f.write("%d %s\n" % (os.getpid(), result))
+
+first = False
+if sys.argv[3].startswith("partial-"):
+    try:
+        os.close(os.open(sys.argv[2] + ".first", os.O_CREAT | os.O_EXCL))
+        first = True
+    except FileExistsError:
+        pass
+
+def stderr_output():
+    if sys.argv[3] == "long":
+        # more than two buffers: the module reads a part of the rest of the line without the line end;
+        # only the first 8191 bytes are "x", and a NUL in the rest does not hide its line end
+        write_err(b"x" * 8191 + b"y" * 11000 + b"\0" + b"y" * 808 + b"\nafter the long line\n")
+        drained()
+        record(write_err(b"last line\n"))
+    elif sys.argv[3] == "nul":
+        record(write_err(b"a\0b\nafter the NUL\n"))
+    elif first:
+        write_err(b"p" * int(sys.argv[3].split("-")[1]))
+        drained()
+        record("first")
+        # a header with a wrong magic stops this child, and the module gives the request to the next child
+        os.write(1, struct.pack("!III", 0, 0, 0))
+        while os.read(0, 4096):
+            pass
+        sys.exit(0)
+    else:
+        record(write_err(b"next child\n"))
+
+def answer(lines):
+    stderr_output()
+    av = dict(line.split(b" ", 1) for line in lines if line)
+    av[b"6"] = b"ACK"
+    return b"".join(b"%s %s\n" % kv for kv in av.items())
+
+if sys.argv[1] == "mt":
+    while True:
+        magic, length, _ = struct.unpack("!III", exact(12))
+        out = answer(exact(length).split(b"\n"))
+        out = struct.pack("!III", magic, len(out), 0) + out
+        while out:
+            out = out[os.write(1, out):]
+else:
+    lines = []
+    for line in sys.stdin.buffer:
+        if line == b"=\n":
+            sys.stdout.buffer.write(answer(lines) + b"=0\n")
+            sys.stdout.buffer.flush()
+            lines = []
+        else:
+            lines.append(line.rstrip(b"\n"))
+"""
+
+HAVE_EXTERNAL_MT = os.path.exists(os.path.join(prefix(), "lib", "mavis", "libmavis_external-mt.so"))
+# set in the namespace where /dev/log is a socket of the test
+SYSLOG = "TACTEST_SYSLOG"
+# musl cuts a syslog message to 1024 bytes
+needs_syslog = unittest.skipUnless(LINUX and platform.libc_ver()[0] == "glibc" and shutil.which("unshare")
+                                   and os.path.exists("/dev/log"),
+                                   "a user and mount namespace (Linux, unshare) with a /dev/log to mount on, glibc")
+
+
+class BackendStderr(DaemonTestCase):
+    """The module reads all stderr output of a backend and logs each line; of a line longer than its buffer, the start.
+
+    The *_log tests run again in a user and mount namespace where /dev/log is a socket of the test.
+    """
+
+    CONFIG = None
+    LONG = ["[truncated] " + "x" * 8191, "after the long line", "last line"]
+
+    def start(self, module, mode, output, check=True):
+        """A daemon with STDERR_BACKEND; the file of its results."""
+        backend = self.scratch_file("backend.py", STDERR_BACKEND)
+        results = self.scratch_file("results", "")
+        options = "\n\t\tchilds min = 1\n\t\tchilds max = 1" if module == "external" else ""
+        d = self.start_daemon(f"""
+	mavis module = {module} {{
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" "{mode}" "{results}" "{output}"{options}
+	}}
+""" + BACKEND + PERMIT, check=check)
+        return d, results
+
+    @staticmethod
+    def results(path):
+        with open(path) as f:
+            return [tuple(line.split()) for line in f]
+
+    def long_line(self, module, mode):
+        """Two logins; the pid of the child."""
+        d, results = self.start(module, mode, "long")
+        for user in ("alice", "bob"):
+            with d.connect() as c:
+                self.assertEqual(c.pap(user, "pw").status_name, "PASS")
+        results = self.results(results)
+        # the same child answers both requests, and its stderr writes do not fail
+        self.assertEqual((len({pid for pid, _ in results}), [r for _, r in results]), (1, ["ok", "ok"]), results)
+        return results[0][0]
+
+    def outside(self):
+        """Outside the namespace: run this test in one where /dev/log is a socket of the test, and give True.
+
+        The namespace gets the socket as the descriptor in SYSLOG, and the bind mount on /dev/log.
+        """
+        if os.environ.get(SYSLOG):
+            return False
+        skip_without_namespace(self)
+        # /tmp: the path of an AF_UNIX socket has at most 107 bytes
+        tmp = tempfile.mkdtemp(prefix="tactest-syslog-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, "log")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as log:
+            log.bind(path)
+            # not 0, 1 or 2: the namespace command sets those again
+            fd = fcntl.fcntl(log.fileno(), fcntl.F_DUPFD, 3)
+            try:
+                run_in_namespace(self, self.id(), {SYSLOG: str(fd)}, (path, "/dev/log"), (fd,))
+            finally:
+                os.close(fd)
+        return True
+
+    def syslog(self):
+        """In the namespace, before the daemon starts: read the messages to /dev/log from now on."""
+        log = socket.socket(fileno=int(os.environ[SYSLOG]))
+        self.messages = []
+        stop = threading.Event()
+
+        poll = select.poll()
+        poll.register(log, select.POLLIN)
+
+        def read():
+            # all the time: a full queue of the socket would stop the daemon in syslog()
+            while not stop.is_set():
+                if poll.poll(50):
+                    self.messages.append(log.recv(1 << 16))
+
+        reader = threading.Thread(target=read)
+        reader.start()
+        self.addCleanup(log.close)
+        self.addCleanup(reader.join)
+        self.addCleanup(stop.set)
+
+    def logged(self, count):
+        """The stderr lines of the backend that the module logs, as (pid, text), when there are count of them,
+        and 0.5 s later."""
+        pattern = re.compile(rb": %s: (\d+): (.*)\Z" % re.escape(sys.executable.encode()), re.S)
+
+        def lines():
+            found = [pattern.search(message) for message in list(self.messages)]
+            # the module also logs the end of a child with the name and pid of the child
+            return [(m.group(1).decode(), m.group(2).decode()) for m in found
+                    if m and not m.group(2).startswith((b"terminated ", b"read error. "))]
+
+        deadline = time.monotonic() + 10
+        while len(lines()) < count and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.5)
+        return lines()
+
+    def test_external_long_line(self):
+        self.long_line("external", "plain")
+
+    @unittest.skipUnless(HAVE_EXTERNAL_MT, "configure builds external-mt only if it finds pthread")
+    def test_external_mt_long_line(self):
+        self.long_line("external-mt", "mt")
+
+    @needs_syslog
+    def test_external_long_line_log(self):
+        if self.outside():
+            return
+        self.syslog()
+        pid = self.long_line("external", "plain")
+        self.assertEqual(self.logged(6), [(pid, text) for text in self.LONG * 2])
+
+    @needs_syslog
+    @unittest.skipUnless(HAVE_EXTERNAL_MT, "configure builds external-mt only if it finds pthread")
+    def test_external_mt_long_line_log(self):
+        if self.outside():
+            return
+        self.syslog()
+        pid = self.long_line("external-mt", "mt")
+        self.assertEqual(self.logged(6), [(pid, text) for text in self.LONG * 2])
+
+    def nul(self, module, mode):
+        self.syslog()
+        d, results = self.start(module, mode, "nul")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        ((pid, result),) = self.results(results)
+        self.assertEqual(result, "ok")
+        # the log line ends at the NUL
+        self.assertEqual(self.logged(2), [(pid, "a"), (pid, "after the NUL")])
+
+    @needs_syslog
+    def test_external_line_with_a_nul_log(self):
+        if self.outside():
+            return
+        self.nul("external", "plain")
+
+    @needs_syslog
+    @unittest.skipUnless(HAVE_EXTERNAL_MT, "configure builds external-mt only if it finds pthread")
+    def test_external_mt_line_with_a_nul_log(self):
+        if self.outside():
+            return
+        self.nul("external-mt", "mt")
+
+    def partial(self, length):
+        """external-mt: a first child that stops after <length> stderr bytes without a line end; the log."""
+        self.syslog()
+        d, results = self.start("external-mt", "mt", "partial-%d" % length)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        results = self.results(results)
+        self.assertEqual([r for _, r in results], ["first", "ok"], results)
+        # the first child stops on purpose
+        d.baseline.forget(int(results[0][0]))
+        return [pid for pid, _ in results], self.logged(2)
+
+    @needs_syslog
+    @unittest.skipUnless(HAVE_EXTERNAL_MT, "configure builds external-mt only if it finds pthread")
+    def test_external_mt_partial_line_of_a_stopped_child(self):
+        # the bytes go to the log with the pid of the child that wrote them, not before the next line of the next child
+        if self.outside():
+            return
+        (first, second), log = self.partial(7)
+        self.assertEqual(log, [(first, "p" * 7), (second, "next child")])
+
+    @needs_syslog
+    @unittest.skipUnless(HAVE_EXTERNAL_MT, "configure builds external-mt only if it finds pthread")
+    def test_external_mt_long_line_of_a_stopped_child(self):
+        # the next child does not continue the long line of the first child: its first line is logged
+        if self.outside():
+            return
+        (first, second), log = self.partial(9000)
+        self.assertEqual(log, [(first, "[truncated] " + "p" * 8191), (second, "next child")])
+
+
 LIBMAVIS = os.path.join(prefix(), "lib", "libmavis.so")
 AV_A_MEMBEROF, AV_A_RESULT, AV_A_SERIAL, AV_A_TACMEMBER, AV_A_ARRAYSIZE = 1, 6, 21, 47, 56
 
@@ -577,8 +858,8 @@ class Blowfish:
         self.ctx = lib.blowfish_init(key, len(key))
 
     def run(self, f, data):
-        # f works on whole blocks of u_int, and can go up to 16 bytes past data
-        buf = (ctypes.c_uint * (len(data) // 4 + 5))()
+        # blowfish_enc() writes up to 8 bytes past data (blowfish_len())
+        buf = (ctypes.c_uint * (len(data) // 4 + 3))()
         ctypes.memmove(buf, data, len(data))
         return buf, f(self.ctx, buf, len(data))
 
@@ -707,3 +988,188 @@ class MalformedRemoteAnswer(DaemonTestCase):
                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30, env=sanitizer_env(), check=False)
         # the answer is the request with RESULT NAK, not a timeout (which mavistest does not print)
         self.assertRegex(p.stderr.decode(), r"\nOutput attribute-value-pairs:\n(.*\n)*RESULT +NAK\n")
+
+
+# blowfish_enc() and blowfish_dec() of each length, with the data at the end of a page that a page without access follows
+BLOWFISH_AT_PAGE_END = r"""
+import ctypes, mmap, sys
+lib = ctypes.CDLL(sys.argv[1])
+libc = ctypes.CDLL(None, use_errno=True)
+lib.blowfish_init.restype = ctypes.c_void_p
+lib.blowfish_init.argtypes = (ctypes.c_char_p, ctypes.c_size_t)
+lib.blowfish_len.restype = ctypes.c_size_t
+lib.blowfish_len.argtypes = (ctypes.c_size_t,)
+for f in (lib.blowfish_enc, lib.blowfish_dec):
+    f.restype = ctypes.c_size_t
+    f.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+libc.mprotect.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+size = (0x10000 // mmap.PAGESIZE + 1) * mmap.PAGESIZE
+m = mmap.mmap(-1, size + mmap.PAGESIZE)
+end = ctypes.addressof(ctypes.c_char.from_buffer(m)) + size
+if libc.mprotect(end, mmap.PAGESIZE, 0):
+    raise OSError(ctypes.get_errno(), "mprotect")
+ctx = lib.blowfish_init(b"tactest", 7)
+for n in (*range(41), *range(0xffff - 16, 0xffff)):
+    text = bytes(i % 255 + 1 for i in range(n))
+    k = lib.blowfish_len(n)
+    ctypes.memmove(end - k, text, n)
+    assert lib.blowfish_enc(ctx, end - k, n) == k, n
+    data = ctypes.string_at(end - k, k)
+    lib.blowfish_dec(ctx, end - k, k)
+    assert ctypes.string_at(end - k, n) == text, n
+    ctypes.memmove(end - n, data, n)
+    lib.blowfish_dec(ctx, end - n, n)
+ctypes.memmove(end - 16, b"0123456789abcde\0", 16)
+lib.blowfish_enc(ctx, end - 16, 16)
+print(ctypes.string_at(end - 16, 16).hex())
+"""
+
+
+@unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
+@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
+                 "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; BlowfishSizeLimit tests it")
+class BlowfishBuffer(unittest.TestCase):
+    """blowfish_enc() writes blowfish_len() bytes, and blowfish_dec() the length of the datagram, not more."""
+
+    def test_data_at_page_end(self):
+        p = subprocess.run([sys.executable, "-I", "-c", BLOWFISH_AT_PAGE_END, LIBMAVIS],
+                           capture_output=True, timeout=60, check=False)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        # the ciphertext of two blocks, as earlier versions made it on a little-endian host
+        self.assertEqual(p.stdout, b"e5712ccdd71698789dad9dde2fe85dd0\n")
+
+
+@unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
+@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
+                 "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon")
+class BlowfishKey(unittest.TestCase):
+    """blowfish_init() makes the key of earlier versions on a little-endian host, on each byte order."""
+
+    def test_vectors(self):
+        # (key, plaintext, ciphertext): earlier versions on amd64; not standard Blowfish (4ef997456198dd78 for the first)
+        for key, text, data in (("0000000000000000", "0000000000000000", "d3e6f7f19d8d151d"),
+                                ("ffffffffffffffff", "ffffffffffffffff", "fad8a121ab802d96"),
+                                ("3000000000000000", "1000000000000001", "f64a2d45a7b1cb14"),
+                                ("fedcba9876543210", "0123456789abcdef", "2af067e4e008c1a5"),
+                                (b"tactest".hex(), b"0123456789abcdef".hex(), "e5712ccdd7169878d13085ad76d19488"),
+                                (b"secret-key".hex(), b"0123456789abcdef".hex(), "fef328343013a3c31aa60002db174792")):
+            with self.subTest(key=key, text=text):
+                bf = Blowfish(bytes.fromhex(key))
+                buf, n = bf.run(bf.lib.blowfish_enc, bytes.fromhex(text))
+                self.assertEqual(ctypes.string_at(buf, n).hex(), data)
+                buf, _ = bf.run(bf.lib.blowfish_dec, bytes.fromhex(data))
+                self.assertEqual(ctypes.string_at(buf, n).hex(), text)
+
+
+@unittest.skipUnless(LINUX, "unix datagrams of 64 KiB")
+class BlowfishSizeLimit(DaemonTestCase):
+    """mavistest through the remote module with blowfish: a request or a reply at the size limit stays in the buffers."""
+
+    CONFIG = None
+
+    def setUp(self):
+        super().setUp()
+        # not in the work directory or TMPDIR: a unix socket path has at most 107 bytes
+        self.tmp = tempfile.mkdtemp(prefix="tactest-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(self.sock.close)
+        self.sock.bind(os.path.join(self.tmp, "s"))
+        self.sock.settimeout(10)
+
+    def mavistest(self, name, options="", password=b"pw", timeout=1, tries=1):
+        # each client has its own local address: without one, all bind the same abstract address
+        cfg = self.scratch_file(name + ".cfg", f"""id = test {{
+	mavis module = remote {{
+		local address = "{self.tmp}/{name}"
+		server {{ path = "{self.tmp}/s" {options} }}
+		timeout = {timeout}
+		tries = {tries}
+	}}
+}}
+""")
+        return subprocess.run([os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice", password],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(), check=False)
+
+    def assert_clean_exit(self, p, what):
+        err = p.stderr.decode(errors="replace")
+        report = [line for line in err.splitlines() if "Sanitizer" in line or "runtime error" in line]
+        self.assertEqual((p.returncode, report), (0, []), f"{what}: {err[-2000:]}")
+
+    def test_request_at_the_size_limit(self):
+        """av_send() of a request text up to BUFSIZE_MAVIS - 2 bytes (65533), which blowfish_enc() pads."""
+        sizes = []
+        stop = threading.Event()
+
+        # no reply: each mavistest run waits for its timeout of 1 s
+        def serve():
+            while not stop.is_set():
+                try:
+                    sizes.append(len(self.sock.recv(0x20000)))
+                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                    continue
+
+        self.sock.settimeout(0.2)
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(stop.set)
+        self.assert_clean_exit(self.mavistest("plain", password=b"x"), "plain request")
+        overhead = sizes.pop() - 1
+        # the TIMESTAMP holds the process ID, so the length of the text can change a little from run to run
+        lengths = range(65520, 65540)
+        with ThreadPoolExecutor(8) as pool:
+            runs = list(pool.map(lambda n: self.mavistest(f"bf{n}", "blowfish key = tactest", b"x" * (n - overhead)),
+                                 lengths))
+        for n, p in zip(lengths, runs):
+            with self.subTest(text=n):
+                self.assert_clean_exit(p, f"text of about {n} bytes")
+        # a text of 65528 to 65530 bytes fills the buffer of av_send() (65536 bytes); a longer one is not sent
+        self.assertEqual(max(sizes), 0x10000)
+
+    def test_request_that_is_not_sent_ends_at_once(self):
+        """A request that av_send() cannot send ends at once: mavistest does not wait for a reply to it."""
+        senders = {}
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    data, addr = self.sock.recvfrom(0x20000)
+                    senders[addr] = len(data)
+                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                    continue
+
+        self.sock.settimeout(0.2)
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(stop.set)
+        self.assert_clean_exit(self.mavistest("plain", password=b"x"), "plain request")
+        overhead = senders.pop(f"{self.tmp}/plain") - 1
+
+        def run(n):
+            start = time.monotonic()
+            p = self.mavistest(f"bf{n}", "blowfish key = tactest", b"x" * (n - overhead), timeout=2, tries=2)
+            return p, time.monotonic() - start
+
+        # 65531 to 65533 bytes: the padded datagram does not fit; a longer text does not fit av_array_to_char()
+        lengths = range(65531, 65541)
+        with ThreadPoolExecutor(8) as pool:
+            runs = dict(zip(lengths, pool.map(run, lengths)))
+        unsent = [n for n in lengths if f"{self.tmp}/bf{n}" not in senders]
+        self.assertGreaterEqual(len(unsent), 8, senders)
+        for n in unsent:
+            with self.subTest(text=n):
+                p, seconds = runs[n]
+                self.assert_clean_exit(p, f"text of about {n} bytes")
+                self.assertLess(seconds, 2, f"text of about {n} bytes")
+
+    def test_reply_at_the_size_limit(self):
+        """av_recv() of a reply up to BUFSIZE_MAVIS - 1 bytes (65534), which blowfish_dec() decrypts."""
+        for n in range(65520, 65541):
+            with self.subTest(reply=n), ThreadPoolExecutor(1) as pool:
+                run = pool.submit(self.mavistest, f"r{n}", "blowfish key = tactest")
+                _, addr = self.sock.recvfrom(0x20000)
+                self.sock.sendto(bytes(i % 255 + 1 for i in range(n)), addr)
+                self.assert_clean_exit(run.result(), f"reply of {n} bytes")

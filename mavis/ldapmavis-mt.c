@@ -58,7 +58,6 @@ static int ldap_sizelimit = 100;
 static int ldap_skip_memberof = -1;
 static int ldap_skip_posixgroup = -1;
 static int ldap_skip_groupofnames = -1;
-static int use_starttls = 0;
 static int ldap_skip_starttls = 0;
 
 static void usage(void)
@@ -70,8 +69,7 @@ Important environment variables and ther defaults:\n\
  LDAP_USER                     unset (LDAP bind user DN)\n\
  LDAP_PASSWD                   unset (LDAP bind user password)\n\
  LDAP_BASE                     unset (LDAP search base)\n\
- USE_STARTTLS                  unset (set: StartTLS is mandatory, also if not offered)\n\
- LDAP_SIZELIMIT                100 (maximum number of LDAP search results)\n\
+ LDAP_SIZELIMIT                100 (maximum number of LDAP search results; more groups: FAIL)\n\
  LDAP_MEMBEROF_FILTER          unset (regex, please adjust if needed)\n\
  LDAP_MEMBEROF_REGEX           ^cn=([^,]+),.* (please adjust this)\n\
 \n\
@@ -81,7 +79,7 @@ Leaving the ones below as-is is likely safe:\n\
  LDAP_SCOPE                    sub (base, one, sub)\n\
  LDAP_SCOPE_GROUP              sub (base, one, sub)\n\
  LDAP_SCOPE_POSIXGROUP         sub (base, one, sub)\n\
- LDAP_TIMEOUT                  5 [seconds]\n\
+ LDAP_TIMEOUT                  30 [seconds]\n\
  LDAP_NETWORK_TIMEOUT          5 [seconds]\n\
  LDAP_TACMEMBER                tacMember\n\
  LDAP_TACMEMBER_MAP_OU         unset (set to map OUs to TACMEMBER)\n\
@@ -89,7 +87,7 @@ Leaving the ones below as-is is likely safe:\n\
  LDAP_SKIP_MEMBEROF            unset (0: don't skip memberOf lookups, 1: skip)\n\
  LDAP_SKIP_POSIXGROUP          unset (0: don't skip posixGroup lookups, 1: skip)\n\
  LDAP_SKIP_GROUPOFNAMES        unset (0: don't skip groupOfNames lookups, 1: skip)\n\
- LDAP_SKIP_STARTTLS            unset (0: StartTLS, clear text if refused and not offered, 1: skip, clear text)\n"
+ LDAP_SKIP_STARTTLS            unset (0: StartTLS is mandatory on ldap://, 1: skip, clear text)\n"
 #ifdef LDAP_OPT_X_TLS_PROTOCOL_TLS1_3
 	    " LDAP_TLS_PROTOCOL_MIN         TLS1_2 (TLS1_0, TLS1_1, TLS1_2, TLS1_3)\n"
 #else
@@ -190,25 +188,8 @@ static int LDAP_eval_rootdse(LDAP *ldap, LDAPMessage *res)
 
 static int LDAP_bind(LDAP *, const char *, const char *);
 
-// Reads the root DSE without a bind.
-static int LDAP_offers_starttls(LDAP *ldap, int *offers)
-{
-    char *attrs[] = { "supportedExtension", NULL };
-    LDAPMessage *res = NULL;
-    *offers = 0;
-    int rc = ldap_search_ext_s(ldap, "", LDAP_SCOPE_BASE, "(objectClass=*)", attrs, 0, NULL, NULL, NULL, 1, &res);
-    LDAPMessage *entry = (rc == LDAP_SUCCESS) ? ldap_first_entry(ldap, res) : NULL;
-    struct berval **v = entry ? ldap_get_values_len(ldap, entry, "supportedExtension") : NULL;
-    for (int i = 0; v && v[i]; i++)
-	if (!strcmp(v[i]->bv_val, LDAP_SERVER_START_TLS_OID))
-	    *offers = 1;
-    if (v)
-	ldap_value_free_len(v);
-    ldap_msgfree(res);
-    return rc;
-}
-
-// StartTLS is the first request: slapd refuses it while an earlier request is outstanding.
+// StartTLS is mandatory on ldap:// unless LDAP_SKIP_STARTTLS=1.
+// It is the first request: slapd refuses it while an earlier request is outstanding.
 static int LDAP_starttls(LDAP *ldap)
 {
     // opens the connection without a request; on ldaps:// this includes the TLS handshake
@@ -219,29 +200,19 @@ static int LDAP_starttls(LDAP *ldap)
     }
     if (ldap_tls_inplace(ldap))
 	return LDAP_SUCCESS;
-    if (!ldap_skip_starttls) {
-	rc = ldap_start_tls_s(ldap, NULL, NULL);
-	if (rc == LDAP_SUCCESS)
-	    return rc;
+    if (ldap_skip_starttls) {
+	fprintf(stderr, "%d: the connection to the LDAP server has no TLS: the binds send the passwords in clear text\n", __LINE__);
+	return LDAP_SUCCESS;
+    }
+    rc = ldap_start_tls_s(ldap, NULL, NULL);
+    if (rc != LDAP_SUCCESS) {
 	char *diag = NULL;
 	ldap_get_option(ldap, LDAP_OPT_DIAGNOSTIC_MESSAGE, (void *) &diag);
 	fprintf(stderr, "%d: StartTLS: %s%s%s\n", __LINE__, ldap_err2string(rc), diag ? ": " : "", diag ? diag : "");
 	if (diag)
 	    ldap_memfree(diag);
-	if (use_starttls || LDAP_API_ERROR(rc))
-	    return rc;
-	// the server refused without a TLS handshake, so the connection stays usable; an offered StartTLS must work
-	int offers = 0;
-	int rc_dse = LDAP_offers_starttls(ldap, &offers);
-	if (rc_dse != LDAP_SUCCESS) {
-	    fprintf(stderr, "%d: root DSE: %s (set USE_STARTTLS=1 or LDAP_SKIP_STARTTLS=1)\n", __LINE__, ldap_err2string(rc_dse));
-	    return rc_dse;
-	}
-	if (offers)
-	    return rc;
     }
-    fprintf(stderr, "%d: the connection to the LDAP server has no TLS: the binds send the passwords in clear text\n", __LINE__);
-    return LDAP_SUCCESS;
+    return rc;
 }
 
 static int LDAP_init(LDAP **ldap, int *capabilities)
@@ -431,8 +402,13 @@ static int LDAP_init(LDAP **ldap, int *capabilities)
     }
 
     rc = LDAP_bind(*ldap, ldap_dn, ldap_pw);
-    if (rc != LDAP_SUCCESS)
+    if (rc != LDAP_SUCCESS) {
+	// the root DSE searches below must not hide a failed bind
 	fprintf(stderr, "%d: %s: %s\n", __LINE__, ldap_dn, ldap_err2string(rc));
+	ldap_unbind_ext_s(*ldap, NULL, NULL);
+	*ldap = NULL;
+	return rc;
+    }
 
     if (!capabilities_set) {
 	char *attrs[] = { "+", NULL };	// OpenLDAP
@@ -479,6 +455,20 @@ static int LDAP_bind_user(LDAP *ldap, const char *ldap_dn, const char *ldap_pass
 	return ldap_sasl_bind_s(ldap, ldap_dn, LDAP_SASL_SIMPLE, &ber, NULL, NULL, NULL);
     }
     return LDAP_INVALID_CREDENTIALS;
+}
+
+// A value that the list cannot carry (see av_add_quoted()): an SSH key is skipped, a group fails the answer
+static void add_list_value(av_ctx *ac, int attribute, char *value, size_t len)
+{
+    if (!av_add_quoted(ac, attribute, value, len))
+	return;
+    if (attribute == AV_A_SSHKEY) {
+	fprintf(stderr, "user %s: SSHKEY value skipped: the list cannot carry it\n", av_get(ac, AV_A_USER));
+	return;
+    }
+    fprintf(stderr, "user %s: a %s value cannot be quoted, the answer fails\n", av_get(ac, AV_A_USER), av_char[attribute].name);
+    // a list never has a LF: the readers refuse the answer, as with av_list_set_malformed()
+    av_set(ac, attribute, "\n");
 }
 
 struct dnhash {
@@ -626,11 +616,45 @@ static char *filter_escape(const char *in, char *out)
 // searches of the group walk in flight at a time: slapd limits them per connection (conn_max_pending)
 #define GROUP_SEARCHES_PENDING 64
 
-// one walk from all direct groups: each group is found first at its lowest level, whatever the order
-static void dnhash_add_entry(LDAP *ldap, struct dnhash **h, struct berval **direct, int level)
+// results of the group walks: the group list is complete, or not because of the server or of the data of the user
+#define GROUPS_COMPLETE 0
+#define GROUPS_SERVER_ERROR -1
+#define GROUPS_USER_ERROR -2
+
+// Wait for the result of one group search. missing: what noSuchObject is (the search base does not exist).
+static int group_search_result(LDAP *ldap, int msgid, LDAPMessage **res, int missing)
+{
+    struct timeval tv = {.tv_sec = ldap_timeout };
+    int rc = ldap_result(ldap, msgid, LDAP_MSG_ALL, &tv, res);
+    if (rc == 0) {
+	ldap_abandon_ext(ldap, msgid, NULL, NULL);
+	fprintf(stderr, "%d: group search: %s\n", __LINE__, ldap_err2string(LDAP_TIMEOUT));
+	return GROUPS_SERVER_ERROR;
+    }
+    int err = LDAP_OTHER;
+    if (rc < 0 || (rc = ldap_parse_result(ldap, *res, &err, NULL, NULL, NULL, NULL, 0)) != LDAP_SUCCESS) {
+	if (rc < 0)
+	    ldap_get_option(ldap, LDAP_OPT_RESULT_CODE, &rc);
+	fprintf(stderr, "%d: group search: %s\n", __LINE__, ldap_err2string(rc));
+	return GROUPS_SERVER_ERROR;
+    }
+    // a continuation reference: entries of another server, which the back-end does not follow
+    if ((err == LDAP_SUCCESS || err == LDAP_SIZELIMIT_EXCEEDED) && ldap_count_references(ldap, *res) > 0)
+	err = LDAP_REFERRAL;
+    if (err == LDAP_SUCCESS)
+	return GROUPS_COMPLETE;
+    fprintf(stderr, "%d: group search: %s\n", __LINE__, ldap_err2string(err));
+    // the number of groups of one user is no fault of the server
+    if (err == LDAP_SIZELIMIT_EXCEEDED)
+	return GROUPS_USER_ERROR;
+    return err == LDAP_NO_SUCH_OBJECT ? missing : GROUPS_SERVER_ERROR;
+}
+
+// one walk from all direct groups: each group is found first at its lowest level, whatever the order; GROUPS_*
+static int dnhash_add_entry(LDAP *ldap, struct dnhash **h, struct berval **direct, int level)
 {
     if (level < 1 && ldap_group_depth != -2)
-	return;
+	return 0;
 
     struct dnlist list[2] = { 0 };
     int cur = 0;
@@ -639,7 +663,8 @@ static void dnhash_add_entry(LDAP *ldap, struct dnhash **h, struct berval **dire
 	    dnlist_add(&list[cur], direct[i]->bv_val);
     level--;
 
-    while (list[cur].count && (level > 0 || ldap_group_depth == -2)) {
+    int error = 0;
+    while (!error && list[cur].count && (level > 0 || ldap_group_depth == -2)) {
 	char *attrs[] = { "memberOf", NULL };
 	int next = cur ^ 1;
 
@@ -651,20 +676,21 @@ static void dnhash_add_entry(LDAP *ldap, struct dnhash **h, struct berval **dire
 					 &msgid[success]);
 		if (rc == LDAP_SUCCESS)
 		    success++;
-		else
+		else {
 		    fprintf(stderr, "%d: %s\n", __LINE__, ldap_err2string(rc));
+		    error = GROUPS_SERVER_ERROR;
+		    break;
+		}
 	    }
-	    for (int i = 0; i < success; i++) {
-		struct timeval tv = {.tv_sec = ldap_timeout };
+	    for (int i = 0; !error && i < success; i++) {
 		LDAPMessage *res = NULL;
-
-		// a late result of a search that timed out must not take the place of the next one
-		int rc = ldap_result(ldap, msgid[i], LDAP_MSG_ALL, &tv, &res);
-		if (rc == 0)
-		    ldap_abandon_ext(ldap, msgid[i], NULL, NULL);
-
-		// a result read while waiting for another search has the type of its first message
-		if (rc > 0 && ldap_count_entries(ldap, res) == 1) {
+		// a memberOf value of a group that the server does not have; a result can have the type of its first message
+		if ((error = group_search_result(ldap, msgid[i], &res, GROUPS_USER_ERROR)) == GROUPS_COMPLETE
+		    && ldap_count_entries(ldap, res) != 1) {
+		    // the group is not visible: its parent groups are not known
+		    fprintf(stderr, "%d: group search: no entry for %s\n", __LINE__, list[cur].dn[first + i]);
+		    error = GROUPS_USER_ERROR;
+		} else if (error == GROUPS_COMPLETE) {
 		    LDAPMessage *entry = ldap_first_entry(ldap, res);
 
 		    BerElement *be = NULL;
@@ -683,6 +709,8 @@ static void dnhash_add_entry(LDAP *ldap, struct dnhash **h, struct berval **dire
 		if (res)
 		    ldap_msgfree(res);
 	    }
+	    if (error)
+		break;
 	}
 	dnlist_clear(&list[cur]);
 	cur = next;
@@ -691,17 +719,20 @@ static void dnhash_add_entry(LDAP *ldap, struct dnhash **h, struct berval **dire
 
     dnlist_free(&list[0]);
     dnlist_free(&list[1]);
+    return error;
 }
 
+// GROUPS_*
 static int dnhash_add_entry_groupOfNames(LDAP *ldap, struct dnhash **h, char *dn, int level)
 {
     if (level < 1 && ldap_group_depth != -2)
-	return -1;
+	return 0;
 
     struct dnlist list[2] = { 0 };
     int cur = 0;
     dnlist_add(&list[cur], dn);
 
+    int error = 0;
     do {
 	char *attrs[] = { "member", NULL };
 	int next = cur ^ 1;
@@ -718,20 +749,17 @@ static int dnhash_add_entry_groupOfNames(LDAP *ldap, struct dnhash **h, char *dn
 		int rc = ldap_search_ext(ldap, base_dn_group, scope_group, filter, attrs, 0, NULL, NULL, NULL, ldap_sizelimit, &msgid[success]);
 		if (rc == LDAP_SUCCESS)
 		    success++;
-		else
+		else {
 		    fprintf(stderr, "%d: %s\n", __LINE__, ldap_err2string(rc));
+		    error = GROUPS_SERVER_ERROR;
+		    break;
+		}
 	    }
-	    for (int i = 0; i < success; i++) {
-		struct timeval tv = {.tv_sec = ldap_timeout };
+	    for (int i = 0; !error && i < success; i++) {
 		LDAPMessage *res = NULL;
-
-		// a late result of a search that timed out must not take the place of the next one
-		int rc = ldap_result(ldap, msgid[i], LDAP_MSG_ALL, &tv, &res);
-		if (rc == 0)
-		    ldap_abandon_ext(ldap, msgid[i], NULL, NULL);
-
-		// a result read while waiting for another search has the type of its first message
-		if (rc > 0 && ldap_count_entries(ldap, res) > 0) {
+		// noSuchObject: LDAP_BASE_GROUP does not exist
+		if ((error = group_search_result(ldap, msgid[i], &res, GROUPS_SERVER_ERROR)) == GROUPS_COMPLETE
+		    && ldap_count_entries(ldap, res) > 0) {
 		    for (LDAPMessage * entry = ldap_first_entry(ldap, res); entry; entry = ldap_next_entry(ldap, entry)) {
 			char *gdn = ldap_get_dn(ldap, entry);
 			if (!dnhash_match(h, gdn))
@@ -742,15 +770,17 @@ static int dnhash_add_entry_groupOfNames(LDAP *ldap, struct dnhash **h, char *dn
 		if (res)
 		    ldap_msgfree(res);
 	    }
+	    if (error)
+		break;
 	}
 	dnlist_clear(&list[cur]);
 	cur = next;
 	level--;
-    } while (list[cur].count && (level > 0 || ldap_group_depth == -2));
+    } while (!error && list[cur].count && (level > 0 || ldap_group_depth == -2));
 
     dnlist_free(&list[0]);
     dnlist_free(&list[1]);
-    return 0;
+    return error;
 }
 
 struct ad_error_codes {
@@ -1008,8 +1038,9 @@ static void add_posixgroups(LDAP *ldap, av_ctx *ac, char *gid, char *username_es
 				  && ldap_count_entries(ldap, res) == 1)))
 	    for (LDAPMessage * entry = ldap_first_entry(ldap, res); entry; entry = ldap_next_entry(ldap, entry)) {
 		struct berval **cn = ldap_get_values_len(ldap, entry, "cn");
-		if (cn && *cn)
-		    av_add(ac, AV_A_TACMEMBER, ",", "\"%s\"", cn[0]->bv_val);
+		// each name of the group
+		for (int j = 0; cn && cn[j]; j++)
+		    add_list_value(ac, AV_A_TACMEMBER, cn[j]->bv_val, cn[j]->bv_len);
 		ldap_value_free_len(cn);
 		if (i == 1) {
 		    struct berval **g = ldap_get_values_len(ldap, entry, "gidNumber");
@@ -1077,20 +1108,21 @@ static void *run_thread(void *arg)
 
 	BerElement *be = NULL;
 	struct dnhash **hash = dnhash_new();
+	struct berval **memberof = NULL;
 
 	for (char *attribute = ldap_first_attribute(ldap, entry, &be); attribute; attribute = ldap_next_attribute(ldap, entry, be)) {
 	    struct berval **v = ldap_get_values_len(ldap, entry, attribute);
 	    if (v) {
 		if (!strcasecmp(attribute, "memberOf") && ldap_skip_memberof != 1) {
-		    dnhash_add_entry(ldap, hash, v, ldap_group_depth);
+		    memberof = v;
 		    if (ldap_skip_groupofnames < 0)
 			ldap_skip_groupofnames = 1;
 		} else if (ldap_tacmember_attr && !strcasecmp(attribute, ldap_tacmember_attr)) {
 		    for (int i = 0; v[i]; i++)
-			av_add(ac, AV_A_TACMEMBER, ",", "\"%s\"", v[i]->bv_val);
+			add_list_value(ac, AV_A_TACMEMBER, v[i]->bv_val, v[i]->bv_len);
 		} else if (!strcasecmp(attribute, "sshPublicKey")) {
 		    for (int i = 0; v[i]; i++)
-			av_add(ac, AV_A_SSHKEY, ",", "\"%s\"", v[i]->bv_val);
+			add_list_value(ac, AV_A_SSHKEY, v[i]->bv_val, v[i]->bv_len);
 		} else if (*v) {
 		    if (!strcasecmp(attribute, "uidNumber")) {
 			av_set(ac, AV_A_UID, v[0]->bv_val);
@@ -1104,7 +1136,8 @@ static void *run_thread(void *arg)
 			av_set(ac, AV_A_HOME, v[0]->bv_val);
 		    }
 		}
-		ldap_value_free_len(v);
+		if (v != memberof)
+		    ldap_value_free_len(v);
 	    }
 	    ldap_memfree(attribute);
 	}
@@ -1135,25 +1168,25 @@ static void *run_thread(void *arg)
 	    ldap_value_free_len(krb);
 	ldap_msgfree(res);
 
-	if (ldap_skip_groupofnames != 1)
-	    dnhash_add_entry_groupOfNames(ldap, hash, dn, ldap_group_depth);
-
-	if (ldap_tacmember_map_ou)
-	    // the OUs of the user DN after its first RDN, as in mavis_tacplus-ng_ldap.pl
-	    for (char *d = strchr(dn, ','); d; d = strchr(d + 1, ','))
-		if (tolower((int) d[1]) == 'o' && tolower((int) d[2]) == 'u' && d[3] == '=')
-		    av_add(ac, AV_A_TACMEMBER, ",", "\"%.*s\"", (int) strcspn(d + 4, ","), d + 4);
-
-	for (int i = 0; i < 256; i++)
-	    for (struct dnhash * h = hash[i]; h; h = h->next)
-		if (h->add) {
-		    av_add(ac, AV_A_MEMBEROF, ",", "\"%.*s\"", (int) h->len, h->name);
-		    av_add(ac, AV_A_TACMEMBER, ",", "\"%.*s\"", (int) h->match_len, h->name + h->match_start);
+	if (ldap_tacmember_map_ou) {
+	    // Skip the entry's RDN. Keep the LDAP spelling of each parent OU value.
+	    char *d = dn;
+	    while (*d && *d != ',')
+		d += (*d == '\\' && d[1]) ? 2 : 1;
+	    while (*d) {
+		char *attribute = ++d;
+		while (*d && *d != ',' && *d != '+')
+		    d += (*d == '\\' && d[1]) ? 2 : 1;
+		if (!strncasecmp(attribute, "ou=", 3)) {
+		    char *value = attribute + 3;
+		    add_list_value(ac, AV_A_TACMEMBER, value, (size_t) (d - value));
 		}
+	    }
+	}
 
-	dnhash_drop(hash);
-
-	int rebind_failed = 0;
+	// AUTH and CHPW read the groups only after the password check: a wrong password causes no group search
+	int read_groups = 0;
+	int as_user = 0;	// the connection is bound as the user
 	if (is_auth) {
 	    char *cap = av_get(ac, AV_A_CALLER_CAP);
 	    int caller_cap_chpw = (cap && strstr(cap, ":chpw:"));
@@ -1165,6 +1198,9 @@ static void *run_thread(void *arg)
 		else {
 		    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
 		    av_write(ac, MAVIS_FINAL);
+		    dnhash_drop(hash);
+		    if (memberof)
+			ldap_value_free_len(memberof);
 		    ldap_memfree(dn);
 		    if (ldap)
 			ldap_unbind_ext_s(ldap, NULL, NULL);
@@ -1175,6 +1211,7 @@ static void *run_thread(void *arg)
 	    if (rc == LDAP_SUCCESS) {
 		av_set(ac, AV_A_RESULT, AV_V_RESULT_OK);
 		result = MAVIS_FINAL;
+		read_groups = as_user = 1;
 	    } else {
 		char *diag = NULL;
 		char *out = NULL;
@@ -1186,15 +1223,15 @@ static void *run_thread(void *arg)
 			av_set(ac, AV_A_RESULT, AV_V_RESULT_OK);
 			av_set(ac, AV_A_PASSWORD_MUSTCHANGE, "1");
 			result = MAVIS_FINAL;
-		    } else if ((rc = LDAP_bind(ldap, ldap_dn, ldap_pw)) != LDAP_SUCCESS) {	// the failed bind left the connection anonymous (RFC 4511 4.2.1), and AD refuses the change then
-			fprintf(stderr, "%d: %s: %s\n", __LINE__, ldap_dn, ldap_err2string(rc));
-			av_set(ac, AV_A_RESULT, AV_V_RESULT_ERROR);
-			result = MAVIS_FINAL;
-			rebind_failed = 1;
 		    }
+		    // the failed bind left the connection anonymous (RFC 4511 4.2.1): the bind of LDAP_USER below
+		    read_groups = 1;
 		} else {
 		    av_set(ac, AV_A_USER_RESPONSE, translate_ldap_error(err, diag, &out));
 		    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+		    // a refused password change ends here, as before: no other module may change the password
+		    if (!strcmp(tactype, AV_V_TACTYPE_CHPW))
+			result = MAVIS_FINAL;
 		}
 		if (out)
 		    free(out);
@@ -1204,11 +1241,68 @@ static void *run_thread(void *arg)
 	} else if (!strcmp(tactype, AV_V_TACTYPE_INFO)) {
 	    result = MAVIS_FINAL;
 	    av_set(ac, AV_A_RESULT, AV_V_RESULT_OK);
+	    read_groups = 1;
 	} else {
 	    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
 	    result = MAVIS_FINAL;
 	}
-	if (!rebind_failed && !strcmp(tactype, AV_V_TACTYPE_CHPW)) {
+
+	// The group searches run as LDAP_USER for each request type, as for INFO. AUTH binds as LDAP_USER again; after an
+	// AD "must change" bind failure the connection is anonymous and needs that bind too. CHPW keeps the user on this
+	// connection (one user bind, so an OpenLDAP ppolicy grace login counts once, and a ppolicy reset permits only the
+	// change there) and searches on a connection of its own.
+	int is_chpw = !strcmp(tactype, AV_V_TACTYPE_CHPW);
+	LDAP *search = ldap;
+	// a group search runs only for memberOf values below the depth limit or for the groupOfNames walk
+	int walk = (memberof && (ldap_group_depth == -2 || ldap_group_depth > 1))
+	    || (ldap_skip_groupofnames != 1 && (ldap_group_depth == -2 || ldap_group_depth > 0));
+	int search_rc = LDAP_SUCCESS;	// not rc: that one holds the result of the user bind
+	if (read_groups && is_chpw && as_user && walk)
+	    search_rc = LDAP_init(&search, &capabilities);
+	else if (read_groups && is_auth && !(is_chpw && as_user) && (walk || is_chpw))	// the AD change after "must change" too
+	    search_rc = LDAP_bind(ldap, ldap_dn, ldap_pw);
+	if (search_rc != LDAP_SUCCESS) {
+	    fprintf(stderr, "%d: %s: %s\n", __LINE__, ldap_dn ? ldap_dn : "(anonymous)", ldap_err2string(search_rc));
+	    av_set(ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+	    result = MAVIS_FINAL;
+	    read_groups = 0;
+	}
+	if (read_groups) {
+	    int groups = memberof ? dnhash_add_entry(search, hash, memberof, ldap_group_depth) : GROUPS_COMPLETE;
+	    if (groups == GROUPS_COMPLETE && ldap_skip_groupofnames != 1)
+		groups = dnhash_add_entry_groupOfNames(search, hash, dn, ldap_group_depth);
+	    if (groups == GROUPS_COMPLETE) {
+		for (int i = 0; i < 256; i++)
+		    for (struct dnhash * h = hash[i]; h; h = h->next)
+			if (h->add) {
+			    add_list_value(ac, AV_A_MEMBEROF, h->name, h->len);
+			    add_list_value(ac, AV_A_TACMEMBER, h->name + h->match_start, h->match_len);
+			}
+	    } else {
+		// a backend error lets the fallback users of the realm log in: not for a fault in the data of one user
+		if (groups == GROUPS_USER_ERROR)
+		    fprintf(stderr, "user %s: the group list is not complete, the answer fails\n", av_get(ac, AV_A_USER));
+		av_set(ac, AV_A_RESULT, groups == GROUPS_USER_ERROR ? AV_V_RESULT_FAIL : AV_V_RESULT_ERROR);
+		av_unset(ac, AV_A_PASSWORD_MUSTCHANGE);
+		result = MAVIS_FINAL;
+		read_groups = 0;
+	    }
+	}
+	// a group that the list cannot carry: the answer fails before a password change
+	if (av_lists_check(ac) > -1) {
+	    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+	    av_unset(ac, AV_A_PASSWORD_MUSTCHANGE);
+	    result = MAVIS_FINAL;
+	    read_groups = 0;
+	}
+	if (search && search != ldap)
+	    ldap_unbind_ext_s(search, NULL, NULL);
+	dnhash_drop(hash);
+	if (memberof)
+	    ldap_value_free_len(memberof);
+
+	// the change runs as the user, or as LDAP_USER after an AD "must change" bind failure
+	if (read_groups && is_chpw) {
 	    if (capabilities & CAP_AD) {
 		char *oldpw = av_get(ac, AV_A_PASSWORD);
 		size_t oldpw_len = strlen(oldpw);
@@ -1440,7 +1534,6 @@ int main(int argc, char **argv __attribute__((unused)))
 	check_filter("LDAP_FILTER_GROUP", ldap_filter_group);
     ldap_dn = getenv("LDAP_USER");
     ldap_pw = getenv("LDAP_PASSWD");
-    use_starttls = getenv("USE_STARTTLS") != NULL;
     ldap_tacmember_map_ou = getenv("LDAP_TACMEMBER_MAP_OU") != NULL;
 
     tmp = getenv("LDAP_SKIP_MEMBEROF");
@@ -1455,10 +1548,6 @@ int main(int argc, char **argv __attribute__((unused)))
     tmp = getenv("LDAP_SKIP_STARTTLS");
     if (tmp)
 	ldap_skip_starttls = atoi(tmp);
-    if (use_starttls && ldap_skip_starttls) {
-	fprintf(stderr, "USE_STARTTLS and LDAP_SKIP_STARTTLS=1 contradict each other, aborting.\n");
-	exit(EXIT_FAILURE);
-    }
 
     errcode = 0;
     ad_result_regex = mypcre2_compile((PCRE2_SPTR8) ",\\s+data\\s+([^,]+),", PCRE2_ZERO_TERMINATED, 0, &errcode, &erroffset, NULL);

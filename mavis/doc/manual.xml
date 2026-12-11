@@ -630,7 +630,10 @@ cache expire FTP = 0</screen>
         attribute-value pairs on <literal>stdin</literal>, and write the
         processed list (plus a result code) to <literal>stdout</literal>. The
         programs <literal>stderr</literal> output will be logged to
-        <literal>syslogd</literal>.</para>
+        <literal>syslogd</literal>, one message for each line. Of a line of
+        8191 bytes or more, only the first 8191 bytes go to syslog, after
+        <literal>[truncated]</literal>; syslog can cut the message more. A NUL byte ends the logged text of
+        its line.</para>
         <para>Sample authentication backends for the
         <literal>external</literal> module include various Perl scripts, e.g.
         for RADIUS and LDAP authentication (see the
@@ -652,9 +655,11 @@ cache expire FTP = 0</screen>
         list of values in double quotes, e.g. <literal>"admins","a \"quoted\" name"</literal>. In the quotes, put a
         backslash before each double quote of the value. Any other backslash is part of the value, so a DN such as
         <literal>"cn=a\,b,dc=example"</literal> goes as it is. Such a list cannot carry a value that contains a line
-        break or a NUL, or that ends with a backslash. For such a <literal>TACMEMBER</literal> value,
-        <literal>radmavis</literal> and <literal>radmavis-mt</literal> answer FAIL: without one of its groups, a user
-        could pass a rule that denies by group.</para>
+        break or a NUL, or that ends with a backslash. <literal>ldapmavis-mt</literal> and the Perl LDAP back-ends
+        skip such an SSH key. For such a <literal>TACMEMBER</literal> or <literal>MEMBEROF</literal> value, they
+        answer FAIL. For such a <literal>TACMEMBER</literal> value, <literal>radmavis</literal>,
+        <literal>radmavis-mt</literal> and <literal>mavis_tacplus_radius.pl</literal> answer FAIL. Without one of its groups, a user could pass a rule that denies
+        by group.</para>
         <para>tac_plus-ng and the <emphasis>groups</emphasis> module read the lists in the same way. Blanks around a
         value are allowed. A value can also be in single quotes, with a backslash before each single quote, or without
         quotes; a value without quotes does not start with a quote, cannot be empty and ends at the next comma.
@@ -1121,6 +1126,12 @@ session  required       pam_opendirectory.so</screen>
               <para>These set remote connection endpoint and blowfish key.
               This directive may be used multiple times. Communication will be
               Blowfish encrypted if a key is specified.</para>
+              <para>The encryption makes the same key on each byte order.
+              Earlier versions made a different key on a big-endian host, so a
+              big-endian peer of an earlier version cannot talk to a peer of
+              this version. Little-endian peers do not change. The key setup is
+              not standard Blowfish, so a standard Blowfish library cannot read
+              the datagrams.</para>
               <para>Communication via PF_UNIX sockets may only work if the
               host system supports anonymous binds for that protocol family.
               This works on Linux, which supports an abstract namespace which
@@ -1211,6 +1222,7 @@ session  required       pam_opendirectory.so</screen>
       <section>
         <title>The <emphasis>tacinfo_cache</emphasis> module</title>
         <para>This module implements on-disk caching of authorization attributes for later authorization, both for users and device (hosts). It may be useful to reduce load from the backend, or just to share RADIUS authorization data between tac_plus worker processes.</para>
+        <para>The module does not keep an answer that tells that the user must change the password. Such an answer also removes the kept answer with the same cache file name. Thus the next INFO request goes to the backend. A later answer without this flag is kept again.</para>
         <section>
           <title>Configuration directives</title>
           <para/>

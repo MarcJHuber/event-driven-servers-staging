@@ -99,6 +99,8 @@ LDAP_SKIP_STARTTLS
 	   clear text, and a warning goes to stderr.
 	ldaps:// URLs do not use StartTLS. USE_TLS is no longer needed,
 	because StartTLS is the default.
+	ldapi:// URLs (a local Unix socket) use no TLS and give no
+	warning, also with LDAP_SKIP_STARTTLS=0.
 	Default: 0
 
 FLAG_CHPW
@@ -350,7 +352,7 @@ unless (defined $flag_use_memberof) {
 
 die "LDAP_HOSTS not defined" unless exists $ENV{'LDAP_HOSTS'};
 
-use Net::LDAP qw(LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION);
+use Net::LDAP qw(LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION LDAP_INSUFFICIENT_ACCESS);
 use Net::LDAP::Constant qw(LDAP_EXTENSION_PASSWORD_MODIFY);
 use Net::LDAP::Extension::SetPassword;
 
@@ -394,6 +396,13 @@ sub starttls() {
 	return 1 unless defined $error;
 	print STDERR "StartTLS: $error\n";
 	return 0;
+}
+
+# the values go after the values of an earlier module; a refused value (LF) refuses the whole list
+sub add_list($$@) {
+	my ($i, $attribute, @values) = @_;
+	my $q = quote_list($attribute, $V[AV_A_USER], @values);
+	$V[$i] = (defined $V[$i] && length $V[$i] && $q ne "\n") ? "$V[$i],$q" : $q if defined $q;
 }
 
 sub get_memberof($) {
@@ -497,6 +506,7 @@ while ($in = <>) {
 		}
 	}
 	my $authdn = undef;
+	my $chpw;
 	my $mesg = $ldap->bind(@LDAP_BIND);
 	if ($mesg->code && defined($retry)) {
 		$retry = undef;
@@ -551,9 +561,6 @@ while ($in = <>) {
 				#  http://www.letu.edu/people/markroedel/netcccu/activedirectorypasswordchanges.htm
 				#  http://search.cpan.org/~gbarr/perl-ldap/lib/Net/LDAP/FAQ.pod#..._in_MS_Active_Directory_?
 
-				my $opass = Encode::encode("UTF-16LE", '"' . $V[AV_A_PASSWORD] . '"');
-				my $npass = Encode::encode("UTF-16LE", '"' . $V[AV_A_PASSWORD_NEW] . '"');
-
 				$mesg =  $ldap->bind($authdn, password => $V[AV_A_PASSWORD]);
 
 				# from robert.dahlem@gmail.com:
@@ -576,9 +583,6 @@ while ($in = <>) {
 					goto fail if ($mesg->code == LDAP_INVALID_CREDENTIALS || $mesg->code == LDAP_CONSTRAINT_VIOLATION);
 					goto fatal;
 				}
-
-				$mesg = $ldap->modify($authdn, changes => [ delete => [ unicodePwd => $opass ], add => [ unicodePwd => $npass ] ]);
-
 			} else {
 				if (defined $ldap) {
 					$ldap->unbind;
@@ -612,30 +616,30 @@ while ($in = <>) {
 					$V[AV_A_USER_RESPONSE] = "Password change is unsupported.";
 					goto fail;
 				}
-				$mesg = $ldap->set_password(oldpasswd => $V[AV_A_PASSWORD], newpasswd => $V[AV_A_PASSWORD_NEW]);
 			}
-
-			if ($mesg->code){
-				if ($mesg->error =~ /CONSTRAINT_ATT_TYPE/s) {
-					$V[AV_A_USER_RESPONSE] = "Password change rejected by policy.";
-				} else {
-					$V[AV_A_USER_RESPONSE] = $mesg->error;
-				}
-				print STDERR "chpw for ", $authdn, ": ", $mesg->error, " (" , __LINE__ , ")", "\n";
-				goto fatal;
-			}
-			$V[AV_A_USER_RESPONSE] = "Password change was successful.";
+			# the old password is correct; the change waits for the checks below
+			$chpw = 1;
 		}
 
 		$V[AV_A_DN] = $authdn;
 
 		$mesg = $ldap->search(base => $authdn, scope=>'base', filter=>'(objectclass=*)', attrs=>['shadowExpire','tacacsClient','tacacsMember','tacacsProfile','memberOf']);
+		# for example after an OpenLDAP ppolicy reset: the user can change the password, but not read the checks
+		if ($chpw && $mesg->code == LDAP_INSUFFICIENT_ACCESS) {
+			$V[AV_A_USER_RESPONSE] = "Password change is not possible: the server does not let the user read the account.";
+			goto fail;
+		}
 		if ($mesg->code){
 			$V[AV_A_USER_RESPONSE] = $mesg->error . " (" . __LINE__ . ")";
 			goto fatal;
 		}
 
 		my $entry = $mesg->entry(0);
+		# a password change needs the checks below
+		if ($chpw && !$entry) {
+			$V[AV_A_USER_RESPONSE] = "No attributes for $authdn (" . __LINE__ . ")";
+			goto fatal;
+		}
 
 		if ($LDAP_SERVER_TYPE eq 'tacacs_schema') {
 			my $val;
@@ -648,10 +652,11 @@ while ($in = <>) {
 			}
 
 			$val = $entry->get_value('tacacsClient', asref => 1);
+			# no quotes: tac_plus reads a "deny" or "permit" before the address only outside quotes
 			$V[AV_A_TACCLIENT] = join(',', @$val) if $val;
 
 			$val = $entry->get_value('tacacsMember', asref => 1);
-			$V[AV_A_TACMEMBER] = join(',', @$val) if $val;
+			$V[AV_A_TACMEMBER] = quote_list('TACMEMBER', $V[AV_A_USER], @$val) if $val;
 
 			$val = $entry->get_value('tacacsProfile', asref => 1);
 			$V[AV_A_TACPROFILE] = join('_X#x_', @$val) if $val;
@@ -663,31 +668,25 @@ while ($in = <>) {
 			if ($#{$val} > -1) {
 				$val = expand_memberof($val)
 					if defined $expand_ad_group_membership;
-				my $m;
-				foreach $m (sort grep { /^CN=$tacacsGroupPrefix[^,]*,/i } @$val) {
+				my ($m, @M);
+				my @MO = sort grep { /^CN=$tacacsGroupPrefix[^,]*,/i } @$val;
+				foreach $m (@MO) {
 					my $m2 = "$m";
 					$m2 =~ s/^CN=$tacacsGroupPrefix([^,]*),.*$/$1/i;
 					if ($m2) {
-						if (exists $V[AV_A_TACMEMBER]) {
-							$V[AV_A_TACMEMBER] .= ',"' . $m2 . '"';
-						} else {
-							$V[AV_A_TACMEMBER] = '"' . $m2 . '"';
-						}
+						push @M, $m2;
 						last unless defined($unlimit_ad_group_membership);
 					}
 				}
-				foreach $m (sort grep { /^CN=$tacacsGroupPrefix[^,]*,/i } @$val) {
-					if (exists $V[AV_A_MEMBEROF]) {
-						$V[AV_A_MEMBEROF] .= ',"' . $m . '"';
-					} else {
-						$V[AV_A_MEMBEROF] = '"' . $m . '"';
-					}
-				}
+				add_list(AV_A_TACMEMBER, 'TACMEMBER', @M);
+				add_list(AV_A_MEMBEROF, 'MEMBEROF', @MO);
 			}
 			if (defined ($require_tacacsGroupPrefix) && !defined($V[AV_A_TACMEMBER])){
 				goto fail;
 			}
 		}
+		# a group that the list cannot carry: the answer fails, also with FLAG_AUTHORIZE_ONLY
+		goto fail if grep { defined && $_ eq "\n" } @V[AV_A_TACMEMBER, AV_A_MEMBEROF];
 
 		if (defined($flag_authorize_only) && $V[AV_A_TACTYPE] ne AV_V_TACTYPE_INFO){
 			# Attributes are set, continue with next module for authentication.
@@ -697,6 +696,25 @@ while ($in = <>) {
 			if ($val && $val > -1 && $val * 86400 < time){
 				$V[AV_A_USER_RESPONSE] = "Password has expired.";
 				goto fail;
+			}
+			if ($chpw) {
+				if ($LDAP_SERVER_TYPE eq 'microsoft') {
+					my $opass = Encode::encode("UTF-16LE", '"' . $V[AV_A_PASSWORD] . '"');
+					my $npass = Encode::encode("UTF-16LE", '"' . $V[AV_A_PASSWORD_NEW] . '"');
+					$mesg = $ldap->modify($authdn, changes => [ delete => [ unicodePwd => $opass ], add => [ unicodePwd => $npass ] ]);
+				} else {
+					$mesg = $ldap->set_password(oldpasswd => $V[AV_A_PASSWORD], newpasswd => $V[AV_A_PASSWORD_NEW]);
+				}
+				if ($mesg->code){
+					if ($mesg->error =~ /CONSTRAINT_ATT_TYPE/s) {
+						$V[AV_A_USER_RESPONSE] = "Password change rejected by policy.";
+					} else {
+						$V[AV_A_USER_RESPONSE] = $mesg->error;
+					}
+					print STDERR "chpw for ", $authdn, ": ", $mesg->error, " (" , __LINE__ , ")", "\n";
+					goto fatal;
+				}
+				$V[AV_A_USER_RESPONSE] = "Password change was successful.";
 			}
 			$V[AV_A_RESULT] = AV_V_RESULT_OK;
 		}

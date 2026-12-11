@@ -199,6 +199,96 @@ class BackendFailedNotAscii(DaemonTestCase):
         self.assertEqual(self.answer(r), self.BACKEND_FAILED, r)
 
 
+@needs_loopback_net
+class UserFilterDenies(DaemonTestCase):
+    """A login that "mavis user filter" refuses fails without a MAVIS query.
+
+    mavis_lookup() calls the login function again before it returns. Its
+    reply can end the session, and the worker must not read the session after that.
+    """
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + f"""
+	include = "{os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")}"
+	acl nobody {{ deny }}
+	mavis user filter = nobody
+	user bob {{
+		password login = mavis
+	}}
+	device paplogin {{
+		address = 127.0.0.91
+		key = tactest
+		pap password mapping = login
+	}}
+	device enablelogin {{
+		address = 127.0.0.92
+		key = tactest
+		enable 15 = login
+		augmented-enable = permit
+	}}
+	device enablegetuser {{
+		address = 127.0.0.93
+		key = tactest
+		anonymous-enable = deny
+	}}
+	device radius-nas {{
+		address = 127.0.0.6
+		radius.key = radsecret
+	}}
+""" + PERMIT
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+        self.stub.set(users={"alice": {"password": "pw"}, "bob": {"password": "pw"}})
+
+    def tearDown(self):
+        super().tearDown()
+        self.assertEqual(self.stub.requests(), [])
+
+    def test_ascii_login(self):
+        self.assertEqual(self.connect().ascii_login("alice", "pw").status_name, "FAIL")
+
+    def test_pap_mapped_to_login(self):
+        self.assertEqual(self.connect(source="127.0.0.91").pap("alice", "pw").status_name, "FAIL")
+
+    def test_enable_with_the_login_password(self):
+        r = self.connect(source="127.0.0.92").enable("pw", user="bob")
+        self.assertEqual(r.statuses, ["GETPASS", "FAIL"], r)
+
+    def test_augmented_enable(self):
+        # the refused lookup asks for the user again, as a MAVIS answer does (BackendFailedNotAscii)
+        r = self.connect(source="127.0.0.92").enable(["alice pw", "alice pw"], user="$enable$")
+        self.assertEqual(r.statuses, ["GETPASS", "GETPASS", "FAIL"], r)
+
+    def test_enable_that_asks_for_the_user(self):
+        s = self.connect(source="127.0.0.93").session()
+        r = s.dialog(s.start(user="", service=tacacs.AUTHEN_SVC_ENABLE, priv_lvl=15), {"GETUSER": ["alice"], "GETPASS": ["pw"]})
+        self.assertEqual(r.statuses, ["GETUSER", "GETPASS", "FAIL"], r)
+
+    def test_radius_pap(self):
+        r = self.radius("radsecret", source="127.0.0.6", tcp=True).access_request("alice", "pw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Reject", r)
+
+
+class NoMavisQueryForTheLogin(DaemonTestCase):
+    """A MAVIS login that mavis_lookup() answers without a query fails, as UserFilterDenies."""
+
+    CONFIG = None
+
+    def test_local_user_backend(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + "\tuser backend = local\n" + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw"}})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "pw").status_name, "FAIL")
+        self.assertEqual(stub.requests(), [])
+
+    def test_no_mavis_module(self):
+        d = self.start_daemon(BACKEND + PERMIT)
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "pw").status_name, "FAIL")
+
+
 class BackendFailedWithFallback(DaemonTestCase):
     """With "authentication fallback = permit" an ERROR from the backend stays a FAIL for the client."""
 
@@ -432,11 +522,7 @@ class TacinfoCache(DaemonTestCase):
                 self.assertEqual([e["type"] for e in stub.requests()[before:]], ["INFO"])
 
 
-class Cache(DaemonTestCase):
-    """#69: authorization after authentication takes the user from the MAVIS cache."""
-
-    CONFIG = None
-    POLICY = Stub.module(childs=(1, 1)) + BACKEND + """
+PERMIT_ADMIN = """
 	profile admin {
 		script { if (service == shell) { set priv-lvl = 15 permit } }
 	}
@@ -444,6 +530,13 @@ class Cache(DaemonTestCase):
 		rule { script { profile = admin permit } }
 	}
 """
+
+
+class Cache(DaemonTestCase):
+    """#69: authorization after authentication takes the user from the MAVIS cache."""
+
+    CONFIG = None
+    POLICY = Stub.module(childs=(1, 1)) + BACKEND + PERMIT_ADMIN
 
     def login_then_authorize(self, template):
         d = self.start_daemon(self.POLICY, template=template)
@@ -571,6 +664,14 @@ class CachedPasswordChange(DaemonTestCase):
         self.stub.set(users={"alice": {"password": "new"}})
         self.assertEqual(self.login("old"), "FAIL")
         self.assertEqual(self.login("new"), "PASS")
+
+    def test_change_that_the_backend_does_not_know(self):
+        """A CHPW request without an answer of the backend (NOTFOUND) does not confirm a change to the cached password."""
+        self.stub.set(users={"alice": {"password": "old"}})
+        self.assertEqual(self.login("old"), "PASS")
+        self.stub.set(users={"alice": {"password": "old"}}, result={"CHPW": "NOTFOUND"})
+        self.assertEqual(self.change("old", "old")[0], "FAIL")
+        self.assertEqual(self.requests(), [("AUTH", "ACK"), ("CHPW", "NOTFOUND")])
 
     def test_second_change(self):
         self.stub.set(users={"alice": {"password": "old", "new_password": "new"}})
@@ -1288,6 +1389,408 @@ class PasswordChange(DaemonTestCase):
         self.assertEqual(r.server_msg, "Passwords do not match.\n", r)
 
 
+class MustChangeNotCached(DaemonTestCase):
+    """An INFO answer that tells that the password must change does not go into the MAVIS cache.
+
+    With "login backend = mavis prefetch" the INFO answer gives the login
+    password of the profile. The cached user then logged in with that
+    password and without the change during the cache period.
+    """
+
+    CONFIG = None
+
+    def start(self, module=Stub.module(childs=(1, 1)), user=None, extra=""):
+        template = config.BASE.replace("mavis cache timeout = 0", "mavis cache timeout = 60")
+        self.assertNotEqual(template, config.BASE)
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis prefetch")
+        d = self.start_daemon(module + backend + extra + PERMIT_ADMIN, template=template)
+        stub = Stub(d)
+        stub.set(users={"alice": user or {"profile": "{ password login = clear old }", "mustchange": True}})
+        return d, stub
+
+    def login_then_abort(self, d):
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+            self.assertEqual(s.cont("old").status_name, "GETDATA", "no password change dialog")
+            s.cont(abort=True)
+
+    def test_prefetched_user_without_a_password_change_is_cached(self):
+        """The control: without "must change" the second login takes the user from the cache."""
+        d, stub = self.start(user={"profile": "{ password login = clear old }"})
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
+
+    def test_prefetch_asks_for_the_password_change_again_after_abort(self):
+        d, stub = self.start()
+        self.login_then_abort(d)
+        self.login_then_abort(d)
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "INFO"])
+
+    def test_authorization_answer_does_not_skip_the_password_change(self):
+        """The INFO answer of an authorization request has no password change dialog, but a later login has."""
+        d, stub = self.start()
+        with d.connect() as c:
+            self.assertEqual(c.author("alice", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        self.login_then_abort(d)
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "INFO"])
+
+    def test_password_change_after_the_info_answer_is_cached(self):
+        """The AUTH and CHPW answers of the session replace its INFO answer and go into the cache."""
+        module = Stub.module(childs=(1, 1), script="""
+		script out {
+			if ($$TACTYPE == CHPW) { unset $$PASSWORD_MUSTCHANGE }
+		}
+""")
+        d, stub = self.start(module, {"password": "old", "new_password": "new", "mustchange": True,
+                                      "profile": "{ password login = mavis }"})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "old", data=["new", "new"]).status_name, "PASS")
+        stub.set(users={})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "new").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "old").status_name, "FAIL")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "AUTH", "CHPW"])
+
+    MFA_USER = {"mustchange": True, "profile": "{ password pap = clear old mfa = yes profile { script { permit } } }"}
+    MFA_SCRIPT = """
+		script out {
+			if ($$TACTYPE == MFA) { unset $$PASSWORD_MUSTCHANGE }
+		}
+"""
+
+    def test_second_factor_keeps_the_profile_of_the_info_answer(self):
+        """The MFA answer does not replace the session-specific user whose profile the session uses."""
+        module = Stub.module(childs=(1, 1), script=self.MFA_SCRIPT)
+        user = self.MFA_USER
+        d, stub = self.start(module, user, extra="\tpap backend = mavis prefetch\n")
+        stub.set(users={"alice": user}, result={"MFA": "ACK"})
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "old").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "MFA"])
+
+    def test_second_factor_in_a_child_realm_without_a_cache(self):
+        """The INFO answer of realm dev (no cache) replaces a user that the parent realm cached during the request."""
+        template = config.BASE.replace("mavis cache timeout = 0", "mavis cache timeout = 60")
+        d = self.start_daemon(Stub.module(childs=(2, 2), script=self.MFA_SCRIPT) + BACKEND + PERMIT_ADMIN + """
+	realm dev {
+		mavis cache timeout = 0
+		pap backend = mavis prefetch
+	}
+""", template=template, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users={"alice": self.MFA_USER}, result={"MFA": "ACK"}, hold=1)
+        with d.connect(listener="dev") as c:
+            s = c.session()
+            s.send(tacacs.Packet.authen_start(user="alice", data="old", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                              version=tacacs.VERSION_ONE))
+            deadline = time.monotonic() + 10
+            while stub.count() < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            stub.set(users={"alice": {"password": "old"}})
+            with d.connect() as other:
+                self.assertEqual(other.pap("alice", "old").status_name, "PASS")
+            stub.set(users={"alice": self.MFA_USER}, result={"MFA": "ACK"})
+            stub.release(1)
+            self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "AUTH", "MFA"])
+
+
+class TacinfoCacheMustChange(DaemonTestCase):
+    """tacinfo_cache does not keep an answer that tells that the password must change.
+
+    tacinfo_cache answers INFO from its files. It wrote the answer without
+    AV_A_PASSWORD_MUSTCHANGE, so the next prefetch got the local login
+    password of the profile without the requirement.
+    """
+
+    CONFIG = None
+
+    def start(self, user, cache=None):
+        if not cache:
+            cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+            self.addCleanup(shutil.rmtree, cache)
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis prefetch")
+        d = self.start_daemon('\tmavis module = tacinfo_cache { directory = "%s" }\n' % cache
+                              + Stub.module(childs=(1, 1)) + backend + PERMIT_ADMIN)
+        stub = Stub(d)
+        stub.set(users={"alice": user})
+        return d, stub
+
+    def test_must_change_answer_is_not_kept(self):
+        d, stub = self.start({"profile": "{ password login = clear old }", "mustchange": True})
+        for _ in range(2):
+            with d.connect() as c:
+                s = c.session()
+                self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+                self.assertEqual(s.cont("old").status_name, "GETDATA", "no password change dialog")
+                s.cont(abort=True)
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "INFO"])
+
+    def test_must_change_answer_removes_the_kept_answer(self):
+        """An AUTH answer that tells that the password must change removes the answer that INFO got before."""
+        d, stub = self.start({"password": "old", "profile": "{ password login = mavis }"})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        stub.set(users={"alice": {"password": "old", "mustchange": True, "profile": "{ password login = mavis }"}})
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+            self.assertEqual(s.cont("old").status_name, "GETDATA", "no password change dialog")
+            s.cont(abort=True)
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "AUTH", "AUTH", "INFO"])
+
+    def test_long_directory_name(self):
+        """A must-change answer removes only its file in the cache directory, not a file next to the directory."""
+        top = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, top)
+        cache = os.path.join(top, "a-directory-with-a-long-name")
+        os.mkdir(cache)
+        other = (cache + "/")[:36]
+        self.assertEqual(os.path.dirname(other), top)
+        with open(other, "w") as f:
+            f.write("other file\n")
+        d, stub = self.start({"profile": "{ password login = clear old }", "mustchange": True}, cache)
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+            self.assertEqual(s.cont("old").status_name, "GETDATA")
+            s.cont(abort=True)
+        stub.set(users={"alice": {"profile": "{ password login = clear old }"}})
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        with open(other) as f:
+            self.assertEqual(f.read(), "other file\n")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "INFO"])
+        self.assertTrue(glob.glob(os.path.join(cache, "*", "*")), "no file in the cache directory")
+
+    def test_answer_without_must_change_is_kept(self):
+        """The control: the second prefetch gets the INFO answer from the file."""
+        d, stub = self.start({"profile": "{ password login = clear old }"})
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
+
+
+class SessionUserAttributes(DaemonTestCase):
+    """The attributes (av_ctx) of the MAVIS answers that a session-specific user keeps."""
+
+    CONFIG = None
+
+    def test_failed_answer_without_a_cache(self):
+        """Without a cache the attributes of the last answer stay with the user, also for a failed one."""
+        module = Stub.module(childs=(1, 1), script="""
+		script out {
+			if ($$TACTYPE == INFO) { set $$DN = "cn=info" }
+			if ($$TACTYPE == AUTH) { set $$DN = "cn=auth" }
+		}
+""")
+        d = self.start_daemon(module + BACKEND.replace("login backend = mavis", "login backend = mavis prefetch") + """
+	log dn {
+		destination = "$tmp/dn.log"
+		prefix = ""
+		authentication format = "DN $${user} $${dn}"
+	}
+	authentication log = dn
+""" + PERMIT)
+        Stub(d).set(users={"alice": {"password": "pw", "profile": "{ password login = mavis }"}})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "wrong").status_name, "FAIL")
+        self.assertEqual(d.wait_log("dn", "DN alice"), "DN alice cn=auth\n")
+
+    def test_chap_answer_keeps_the_groups_of_the_info_answer(self):
+        template = config.BASE.replace("mavis cache timeout = 0", "mavis cache timeout = 60")
+        module = Stub.module(childs=(1, 1), script="""
+		script out {
+			if ($$TACTYPE == CHAP) { unset $$PASSWORD_MUSTCHANGE unset $$MEMBEROF }
+		}
+""")
+        d = self.start_daemon(module + BACKEND + """
+	chap backend = mavis
+	ruleset {
+		rule { script { if (memberof == "cn=staff,dc=example") permit deny } }
+	}
+""", template=template)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "mustchange": True, "memberof": ["cn=staff,dc=example"]}},
+                 result={"CHAP": "ACK"})
+        with d.connect() as c:
+            self.assertEqual(c.chap("alice", "pw").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "CHAP"])
+
+
+class TimedOutPasswordChange(DaemonTestCase):
+    """A password change without an answer expires the cached password of the user.
+
+    The backend can do the change and the answer can get lost. The cached
+    hash of the old password then logged in until the cache period ended.
+    """
+
+    CONFIG = None
+
+    def remote_peer(self, state):
+        """A "remote" MAVIS peer that does each password change and does not answer it."""
+        import socket
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(0.1)
+        stop = threading.Event()
+        requests = []
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    data, addr = sock.recvfrom(65536)
+                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                    continue
+                av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
+                request = av[b"49"].decode()
+                requests.append(request)
+                password, new_password = av.pop(b"8", None), av.pop(b"50", None)
+                if request == "CHPW":
+                    if password == state["password"]:
+                        state["password"] = new_password
+                    continue
+                av[b"6"] = b"ACK" if password == state["password"] else b"NAK"
+                if av.get(b"4") in state.get("error_users", ()):
+                    av[b"6"] = b"ERR"
+                av.update(state.get("auth_reply", {}))
+                sock.sendto(b"".join(b"%s %s\n" % item for item in av.items()), addr)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(sock.close)
+        self.addCleanup(thread.join)
+        self.addCleanup(stop.set)
+        return """
+	mavis module = remote {
+		server { address = 127.0.0.1 port = %d }
+		timeout = 1
+		tries = 1
+	}
+""" % sock.getsockname()[1], requests
+
+    def test_timed_out_password_change_expires_the_cached_password(self):
+        state = {"password": b"old"}
+        module, requests = self.remote_peer(state)
+        template = config.BASE.replace("mavis cache timeout = 0", "mavis cache timeout = 60")
+        self.assertNotEqual(template, config.BASE)
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon(module + backend + PERMIT, template=template)
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        self.assertEqual(requests, ["AUTH"], "the password is not cached")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["old", "new", "new"]).status_name, "FAIL")
+        self.assertEqual(state["password"], b"new")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "old").status_name, "FAIL", "the cached old password logs in")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "new").status_name, "PASS")
+        self.assertEqual(requests, ["AUTH", "CHPW", "AUTH", "AUTH"])
+
+    def test_timed_out_mandatory_password_change_with_an_inline_profile(self):
+        """The session keeps the uncached user: the profile of the user is still in use after the timeout."""
+        state = {"password": b"old", "auth_reply": {b"53": b"1", b"48": b"{ profile { script { permit } } }"}}
+        module, requests = self.remote_peer(state)
+        template = config.BASE.replace("mavis cache timeout = 0", "mavis cache timeout = 60")
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon(module + backend + PERMIT, template=template)
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "old", data=["new", "new"]).status_name, "FAIL")
+        state.pop("auth_reply")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "new").status_name, "PASS")
+        self.assertEqual(requests, ["AUTH", "CHPW", "AUTH"])
+
+    def test_timed_out_change_to_the_cached_password_fails(self):
+        """The new password is the cached one: without the answer of the backend the change is not confirmed."""
+        state = {"password": b"old"}
+        module, requests = self.remote_peer(state)
+        template = config.BASE.replace("mavis cache timeout = 0", "mavis cache timeout = 60")
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon(module + backend + PERMIT, template=template)
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["old", "old", "old"]).status_name, "FAIL")
+        self.assertEqual(requests, ["AUTH", "CHPW"])
+
+    def test_timed_out_change_in_the_fallback_period_fails(self):
+        """In the authentication fallback period the fallback password is the cached one; the change still needs the backend."""
+        state = {"password": b"old", "error_users": (b"bob",), "auth_reply": {b"48": b"{ password login fallback = login }"}}
+        module, requests = self.remote_peer(state)
+        template = config.BASE.replace("mavis cache timeout = 0", "mavis cache timeout = 60")
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon(module + backend + PERMIT + """
+	authentication fallback = permit
+	user carol {
+		fallback-only
+		password login = clear cpw
+	}
+""", template=template)
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", "pw").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("carol", "cpw").status_name, "PASS", "no fallback period")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["old", "old", "old"]).status_name, "FAIL")
+        self.assertEqual(requests, ["AUTH", "AUTH", "CHPW"])
+
+    def test_timeout_for_an_alias_expires_the_parent_cache(self):
+        """In realm dev, alice is an alias of a static user; the change for alice can change the user alice of the parent."""
+        state = {"password": b"old"}
+        module, requests = self.remote_peer(state)
+        template = config.BASE.replace("mavis cache timeout = 0", "mavis cache timeout = 60")
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon(module + backend + PERMIT + """
+	realm dev {
+		user bob {
+			alias = alice
+			password login = mavis
+		}
+	}
+""", template=template, listen={"dev": "realm = dev"})
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["old", "new", "new"]).status_name, "FAIL")
+        self.assertEqual(state["password"], b"new")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "old").status_name, "FAIL", "the cached old password logs in")
+        self.assertEqual(requests, ["AUTH", "CHPW", "AUTH"])
+
+    def test_timeout_in_a_child_realm_takes_the_user_out_of_the_parent_cache_too(self):
+        """Realm dev and its parent both cached the old password; after the timeout dev asks the backend."""
+        state = {"password": b"old"}
+        module, requests = self.remote_peer(state)
+        template = config.BASE.replace("mavis cache timeout = 0", "mavis cache timeout = 60")
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon(module + backend + PERMIT + "\trealm dev { }\n", template=template, listen={"dev": "realm = dev"})
+        for listener in ("dev", None, "dev", None):
+            with d.connect(listener=listener) as c:
+                self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        self.assertEqual(requests, ["AUTH", "AUTH"], "dev and its parent do not cache their own logins")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["old", "new", "new"]).status_name, "FAIL")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "old").status_name, "FAIL", "the old password of the parent cache logs in")
+        self.assertEqual(requests, ["AUTH", "AUTH", "CHPW", "AUTH"])
+
+
 # a backend with a challenge for the users whose name starts with otpuser; argv[1] is the directory of mavis.py
 CHALRESP_BACKEND = """
 import sys
@@ -1696,6 +2199,52 @@ class UserProfileWithSubProfile(DaemonTestCase):
             self.assertIn("User profiles may not contain sub profiles", f.read())
 
 
+BANNER_HOST = "127.0.0.6"
+BANNER_POLICY = """
+	device mavis6 {
+		address = %s
+		mavis backend = yes
+	}
+	user alice {
+		password pap = clear alicepw
+	}
+""" % BANNER_HOST
+# each banner line of a host profile gets "${message}${umessage}" at its end
+BANNER_PROFILE = "{ key = hostkey %s }" % " ".join(
+    '%s banner = "%s"' % (kind, kind) for kind in ("welcome", "motd", "reject", "failed authentication") for _ in range(25))
+DACL_POLICY = """
+	include = "%s"
+	device radius-nas {
+		address = %s
+		radius.key = %s
+	}
+""" % (os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg"), DACL_NAS, DACL_SECRET)
+DACL_DATA = "\n".join("permit ip host 10.0.0.%d any" % i for i in range(1, 65))
+# name: (profile from the backend, RADIUS answer)
+DACL_ANSWERS = {"dacl": ('{ prefix = "ip:inacl" data = "%s" }' % DACL_DATA, "Access-Accept"),
+                "dacl-with-a-parse-error": ('{ prefix = "ip:inacl" data = "%s" bogus }' % DACL_DATA, "Access-Reject")}
+
+
+def banner_host_logins(case, d, n):
+    """n logins from BANNER_HOST: each one is a new context and a new MAVIS host answer."""
+    for _ in range(n):
+        with d.connect(source=BANNER_HOST, key="hostkey") as c:
+            case.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+
+
+def dacl_downloads(case, d, name, n):
+    """n downloads of the DACL name over one RADIUS/TCP connection: each one is a MAVIS DACL answer."""
+    event = b"aaa:event=acl-download"
+    c = case.radius(DACL_SECRET, daemon=d, source=DACL_NAS, tcp=True)
+    try:
+        for _ in range(n):
+            r = c.access_request("#ACSACL#%s-00000000" % name, "", message_authenticator=True,
+                                 attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", CISCO_VENDOR, 1, len(event) + 2) + event)])
+            case.assertEqual(r.code_name, DACL_ANSWERS[name][1], r)
+    finally:
+        c.close()
+
+
 @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
 class MavisAnswerFreed(DaemonTestCase):
     """mavis_switch() and mavis_dacl_switch() freed the MAVIS answer only when a user took it, mavis_ctx_switch() never."""
@@ -1770,6 +2319,39 @@ class MavisAnswerFreed(DaemonTestCase):
         self.assertEqual([e["type"] for e in stub.requests(user="bob")][:2], ["INFO", "AUTH"])
         self.assertEqual(self.leaked_answers(d, worker, "new_user"), [])
 
+    def test_refused_fallback_only_user_is_freed(self):
+        """A session-specific user with "fallback-only" outside the fallback period; the login drops it."""
+        d = self.start("")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "profile": "{ fallback-only }"}})
+        worker = self.worker(d)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+        self.assertEqual([e["result"] for e in stub.requests()], ["ACK"])
+        self.assertEqual(self.leaked_answers(d, worker, "mavis_lookup_final"), [])
+
+    def test_fallback_only_user_after_the_end_of_the_fallback_period(self):
+        """The fallback period ends in the password change dialog; the denial report reads the inline profile of the user."""
+        d = self.start('\tauthentication fallback = permit\n\tauthentication fallback file = "$tmp/backend-failure"\n')
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "mustchange": True,
+                                  "profile": "{ fallback-only profile { script { permit } } }"}},
+                 result={"bob:AUTH": "ERROR"})
+        worker = self.worker(d)
+        with d.connect() as c:
+            c.pap("bob", "pw")
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+            self.assertEqual(s.cont("pw").status_name, "GETDATA", "no password change dialog")
+            self.assertEqual(s.cont("new").status_name, "GETDATA")
+            # the fallback period (60 s) ends: the daemon reads the time of the last backend error from the file
+            past = time.time() - 120
+            os.utime(os.path.join(d.tmp, "backend-failure"), (past, past))
+            self.assertEqual(s.cont("new").status_name, "FAIL")
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("bob", "ERROR"), ("alice", "ACK")])
+        self.assertEqual(self.leaked_answers(d, worker, "new_user"), [])
+
     @needs_loopback_net
     def test_host_lookups_free_the_answer(self):
         d = self.start("""
@@ -1792,13 +2374,7 @@ class MavisAnswerFreed(DaemonTestCase):
 
     @needs_loopback_net
     def test_dacl_downloads_free_the_answer(self):
-        d = self.start("""
-	include = "%s"
-	device radius-nas {
-		address = %s
-		radius.key = %s
-	}
-""" % (os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg"), DACL_NAS, DACL_SECRET))
+        d = self.start(DACL_POLICY)
         stub = Stub(d)
         stub.set(dacls={"demoacl": '{ data = "%s" }' % DACL_ACE})
         worker = self.worker(d)
@@ -1813,6 +2389,79 @@ class MavisAnswerFreed(DaemonTestCase):
         c.close()
         self.assertEqual([e["result"] for e in stub.requests(type="DACL")], ["ACK", "ACK", "NOTFOUND"])
         self.assertEqual(self.leaked_answers(d, worker), [])
+
+    @needs_loopback_net
+    def test_host_banners_are_freed_with_the_host(self):
+        d = self.start(BANNER_POLICY)
+        Stub(d).set(hosts={BANNER_HOST: BANNER_PROFILE})
+        worker = self.worker(d)
+        banner_host_logins(self, d, 3)
+        self.assertEqual(self.leaked_answers(d, worker, "fixup_banner"), [])
+
+    @needs_loopback_net
+    def test_dynamic_dacls_are_freed(self):
+        """Without a cache period the session frees the DACL, with one the next answer for the name frees it."""
+        for cache in (0, 60):
+            for name in DACL_ANSWERS:
+                with self.subTest(cache=cache, name=name):
+                    d = self.start(DACL_POLICY + "\tmavis cache timeout = %d\n" % cache)
+                    Stub(d).set(dacls={name: DACL_ANSWERS[name][0]})
+                    worker = self.worker(d)
+                    dacl_downloads(self, d, name, 3)
+                    self.assertEqual(self.leaked_answers(d, worker, "add_dacl"), [])
+
+
+def resident_bytes(pid):
+    """VmRSS of a process (Linux)."""
+    with open("/proc/%d/status" % pid) as f:
+        for line in f:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    raise AssertionError("no VmRSS for process %d" % pid)
+
+
+@needs_loopback_net
+@unittest.skipUnless(LINUX, "the memory of the worker is read from /proc")
+class BackendAnswerMemory(DaemonTestCase):
+    """The worker does not grow with each MAVIS host answer with banners and each MAVIS DACL answer.
+
+    The appended banner end and each dynamic DACL had memory that nothing freed.
+    The growth is measured after a warm-up, so the caches of the allocator are full.
+    """
+
+    CONFIG = None
+    WARMUP = 1000
+    ROUNDS = 1000
+    LIMIT = 512 * 1024      # each answer kept 2 KB (DACL) to 13 KB (BANNER_PROFILE): 2 MB or more in ROUNDS answers
+
+    def start(self, policy):
+        # without the quarantine of AddressSanitizer, freed memory is used again at once
+        with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "quarantine_size_mb=0"}):
+            return self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + policy + PERMIT)
+
+    def assertBounded(self, d, tactype, answers, *args):
+        """answers(self, d, *args, n) gives n MAVIS answers of tactype to the one worker of d."""
+        (worker,) = d.workers().items()
+        answers(self, d, *args, self.WARMUP)
+        before = resident_bytes(worker[0])
+        answers(self, d, *args, self.ROUNDS)
+        growth = resident_bytes(worker[0]) - before
+        self.assertEqual(d.workers(), dict([worker]))
+        self.assertEqual([e["result"] for e in Stub(d).requests(type=tactype)], ["ACK"] * (self.WARMUP + self.ROUNDS))
+        self.assertLess(growth, self.LIMIT, "the worker grew by %d bytes in %d answers" % (growth, self.ROUNDS))
+
+    def test_host_answers_with_banners(self):
+        d = self.start(BANNER_POLICY)
+        Stub(d).set(hosts={BANNER_HOST: BANNER_PROFILE})
+        self.assertBounded(d, "HOST", banner_host_logins)
+
+    def test_dacl_answers(self):
+        for cache in (0, 60):
+            for name in DACL_ANSWERS:
+                with self.subTest(cache=cache, name=name):
+                    d = self.start(DACL_POLICY + "\tmavis cache timeout = %d\n" % cache)
+                    Stub(d).set(dacls={name: DACL_ANSWERS[name][0]})
+                    self.assertBounded(d, "DACL", dacl_downloads, name)
 
 
 def crypt_hash(password):

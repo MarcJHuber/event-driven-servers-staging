@@ -73,7 +73,7 @@ struct context {
     size_t b_in_want;
     size_t b_in_got;
     size_t b_err_len;
-    size_t b_err_off;
+    int b_err_skip;
     struct iobuf *b_in;
     struct iobuf *b_out;
     struct iobuf *b_out_last;
@@ -272,6 +272,7 @@ static void ctx_closed_stderr(struct context *ctx, int cur __attribute__((unused
 	logmsg("%s: %lu: %s", ctx->mcx->argv[0], (u_long) ctx->pid, ctx->b_err);
 	ctx->b_err_len = 0;
     }
+    ctx->b_err_skip = 0;
     if (ctx->fd_err > -1)
 	io_close(ctx->mcx->io, ctx->fd_err);
     ctx->fd_err = -1;
@@ -319,10 +320,8 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 	    ctx->fd_out = -1;
 	}
 
-	if (ctx->fd_err > -1) {
-	    io_close(ctx->mcx->io, ctx->fd_err);
-	    ctx->fd_err = -1;
-	}
+	// the next child reuses ctx: no stderr bytes or state of this child go to it
+	ctx_closed_stderr(ctx, -1);
 
 	// the new child gets all live requests again, from the start of an empty queue
 	free_iobufs(ctx);
@@ -503,21 +502,36 @@ static void read_err_from_child(struct context *ctx, int cur __attribute__((unus
     if (len > 0) {
 	char *linestart = ctx->b_err;
 	char *lineend;
+	size_t off;
 
 	ctx->b_err_len += len;
 	ctx->b_err[ctx->b_err_len] = 0;
 
-	while ((lineend = strchr(linestart, '\n'))) {
+	// drop the rest of a line that was logged truncated
+	if (ctx->b_err_skip) {
+	    lineend = memchr(linestart, '\n', ctx->b_err_len);
+	    ctx->b_err_skip = !lineend;
+	    linestart = lineend ? lineend + 1 : linestart + ctx->b_err_len;
+	}
+
+	// memchr(): a NUL in a line does not hide the line end
+	while ((lineend = memchr(linestart, '\n', ctx->b_err + ctx->b_err_len - linestart))) {
 	    *lineend = 0;
 	    logmsg("%s: %lu: %s", ctx->mcx->argv[0], (u_long) ctx->pid, linestart);
 	    linestart = lineend + 1;
 	}
 
-	ctx->b_err_off = linestart - ctx->b_err;
-	if (ctx->b_err_off)
-	    memmove(ctx->b_err, linestart, ctx->b_err_len - ctx->b_err_off + 1);
-	ctx->b_err_len -= ctx->b_err_off;
-	ctx->b_err_off = 0;
+	off = linestart - ctx->b_err;
+	if (off)
+	    memmove(ctx->b_err, linestart, ctx->b_err_len - off + 1);
+	ctx->b_err_len -= off;
+
+	// a full buffer without a line end: a read of 0 bytes would look like EOF
+	if (ctx->b_err_len == sizeof(ctx->b_err) - 1) {
+	    logmsg("%s: %lu: [truncated] %s", ctx->mcx->argv[0], (u_long) ctx->pid, ctx->b_err);
+	    ctx->b_err_len = 0;
+	    ctx->b_err_skip = 1;
+	}
     } else			//if (errno != EAGAIN)
 	ctx_closed_stderr(ctx, cur);
 

@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 9d595391a5d1ecbda9735e9302494fd2781cc897 $
+   $Id: 3ad1580b9dd82e38374e9c7587ce6818c4e49035 $
      __________________________________________________________
 
    Table of Contents
@@ -466,7 +466,10 @@ cache expire FTP = 0
    programs. An authentication program is expected to read a list
    of attribute-value pairs on stdin, and write the processed list
    (plus a result code) to stdout. The programs stderr output will
-   be logged to syslogd.
+   be logged to syslogd, one message for each line. Of a line of
+   8191 bytes or more, only the first 8191 bytes go to syslog,
+   after [truncated]; syslog can cut the message more. A NUL byte
+   ends the logged text of its line.
 
    Sample authentication backends for the external module include
    various Perl scripts, e.g. for RADIUS and LDAP authentication
@@ -491,9 +494,11 @@ cache expire FTP = 0
    value. Any other backslash is part of the value, so a DN such
    as "cn=a\,b,dc=example" goes as it is. Such a list cannot carry
    a value that contains a line break or a NUL, or that ends with
-   a backslash. For such a TACMEMBER value, radmavis and
-   radmavis-mt answer FAIL: without one of its groups, a user
-   could pass a rule that denies by group.
+   a backslash. ldapmavis-mt and the Perl LDAP back-ends skip such
+   an SSH key. For such a TACMEMBER or MEMBEROF value, they answer
+   FAIL. For such a TACMEMBER value, radmavis, radmavis-mt and
+   mavis_tacplus_radius.pl answer FAIL. Without one of its groups,
+   a user could pass a rule that denies by group.
 
    tac_plus-ng and the groups module read the lists in the same
    way. Blanks around a value are allowed. A value can also be in
@@ -805,6 +810,12 @@ session  required       pam_opendirectory.so
        These set remote connection endpoint and blowfish key. This
        directive may be used multiple times. Communication will be
        Blowfish encrypted if a key is specified.
+       The encryption makes the same key on each byte order.
+       Earlier versions made a different key on a big-endian host,
+       so a big-endian peer of an earlier version cannot talk to a
+       peer of this version. Little-endian peers do not change.
+       The key setup is not standard Blowfish, so a standard
+       Blowfish library cannot read the datagrams.
        Communication via PF_UNIX sockets may only work if the host
        system supports anonymous binds for that protocol family.
        This works on Linux, which supports an abstract namespace
@@ -867,6 +878,12 @@ session  required       pam_opendirectory.so
    (hosts). It may be useful to reduce load from the backend, or
    just to share RADIUS authorization data between tac_plus worker
    processes.
+
+   The module does not keep an answer that tells that the user
+   must change the password. Such an answer also removes the kept
+   answer with the same cache file name. Thus the next INFO
+   request goes to the backend. A later answer without this flag
+   is kept again.
      __________________________________________________________
 
 5.2.13.1. Configuration directives

@@ -2705,9 +2705,9 @@ void release_session_users(tac_session *session)
     session->held_users = NULL;
 }
 
-static void free_dacl(struct rad_dacl *dacl)
+static void free_dacl(void *payload)
 {
-    mem_destroy(dacl->mem);
+    mem_destroy(((struct rad_dacl *) payload)->mem);
 }
 
 static struct pwdat passwd_deny = {.type = S_deny };
@@ -4554,11 +4554,15 @@ static void parse_rewrite(struct sym *sym, tac_realm *r)
     parse(sym, S_closebra);
 }
 
-static void fixup_banner(struct log_item **li, char *file, int line)
+// "${message}${umessage}" at the end of each banner: one static list, so no host or user memory owns it
+static struct log_item banner_umessage = {.token = S_umessage };
+static struct log_item banner_end = {.token = S_message,.next = &banner_umessage };
+
+static void fixup_banner(struct log_item **li)
 {
     while (*li)
 	li = &(*li)->next;
-    *li = parse_log_format_inline("\"${message}${umessage}\"", file, line);
+    *li = &banner_end;
 }
 
 static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
@@ -4761,7 +4765,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	parse(sym, S_banner);
 	parse(sym, S_equal);
 	host->motd = parse_log_format(sym, mem);
-	fixup_banner(&host->motd, __FILE__, __LINE__);
+	fixup_banner(&host->motd);
 	return;
     case S_welcome:
 	sym_get(sym);
@@ -4770,11 +4774,11 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	    sym_get(sym);
 	    parse(sym, S_equal);
 	    host->welcome_banner_fallback = parse_log_format(sym, mem);
-	    fixup_banner(&host->welcome_banner_fallback, __FILE__, __LINE__);
+	    fixup_banner(&host->welcome_banner_fallback);
 	} else {
 	    parse(sym, S_equal);
 	    host->welcome_banner = parse_log_format(sym, mem);
-	    fixup_banner(&host->welcome_banner, __FILE__, __LINE__);
+	    fixup_banner(&host->welcome_banner);
 	}
 	return;
     case S_reject:
@@ -4782,7 +4786,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	parse(sym, S_banner);
 	parse(sym, S_equal);
 	host->reject_banner = parse_log_format(sym, mem);
-	fixup_banner(&host->reject_banner, __FILE__, __LINE__);
+	fixup_banner(&host->reject_banner);
 	return;
     case S_failed:
 	sym_get(sym);
@@ -4790,7 +4794,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	parse(sym, S_banner);
 	parse(sym, S_equal);
 	host->authfail_banner = parse_log_format(sym, mem);
-	fixup_banner(&host->authfail_banner, __FILE__, __LINE__);
+	fixup_banner(&host->authfail_banner);
 	return;
     case S_enable:
 	sym_get(sym);
@@ -5279,17 +5283,17 @@ dacl test {
 "
 */
 
-static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, tac_realm *r, int dynamic)
+// mem owns the new DACL; the caller puts it in r->dacls or gives it an owner
+static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, tac_realm *r, mem_t *mem)
 {
     struct rad_dacl key = { 0 };
     str_set(&key.name, name, name_len);
     char *prefix = "ip:inacl";
     char *data = NULL;
     uint32_t version = 0;
-    mem_t *mem = NULL;		// for now
 
     if (!r->dacls)
-	r->dacls = RB_tree_new(compare_name, (void (*)(void *)) free_dacl);
+	r->dacls = RB_tree_new(compare_name, free_dacl);
 
     struct rad_dacl *n = (struct rad_dacl *) RB_lookup(r->dacls, (void *) &key);
     if (n)
@@ -5331,6 +5335,7 @@ static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, t
 	if (*s == '\n' || *s == '\r')
 	    count++;
     struct rad_dacl *dacl = mem_alloc(mem, sizeof(struct rad_dacl) + count * sizeof(struct iovec));
+    dacl->mem = mem;
     str_set(&dacl->name, mem_strdup(mem, name), name_len);
     dacl->data = data;
     str_set(&dacl->prefix, prefix, 0);
@@ -5373,32 +5378,34 @@ static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, t
 	memcpy(&dacl->version, digest, sizeof(dacl->version));
     }
 
-    if (dynamic)
-	dacl->dynamic = io_now.tv_sec + r->caching_period;
-
-    // A static dACL (from the configuration) must stay in the tree so that
-    // lookup_dacl() finds it; only a dynamic (MAVIS) dACL depends on caching.
-    if (!dynamic || r->caching_period)
-	RB_insert(r->dacls, dacl);
     return dacl;
 }
 
 int parse_dacl_fmt(struct sym *sym, tac_session *session, tac_realm *r, char *s)
 {
+    mem_t *mem = mem_create(M_LIST);
     sym->env_valid = 1;
-    if (setjmp(sym->env))
+    if (setjmp(sym->env)) {
+	mem_destroy(mem);
 	return -1;
+    }
     sym->in = sym->tin = s;
     sym->len = sym->tlen = strlen(s);
     sym_init(sym);
-    session->radius_data->dacl = add_dacl(session->username.txt, session->username.len, sym, r, 1);
+    struct rad_dacl *dacl = add_dacl(session->username.txt, session->username.len, sym, r, mem);
+    if (r->caching_period) {
+	dacl->dynamic = io_now.tv_sec + r->caching_period;
+	RB_insert(r->dacls, dacl);
+    } else
+	mem_add_free(session->mem, free_dacl, dacl);
+    session->radius_data->dacl = dacl;
     return 0;
 }
 
 static void parse_dacl(struct sym *sym, tac_realm *r)
 {
     if (!r->dacls)
-	r->dacls = RB_tree_new(compare_name, (void (*)(void *)) free_dacl);
+	r->dacls = RB_tree_new(compare_name, free_dacl);
 
     sym_get(sym);
 
@@ -5406,7 +5413,7 @@ static void parse_dacl(struct sym *sym, tac_realm *r)
     char name[name_len + 1];
     memcpy(name, sym->buf, name_len + 1);
     sym_get(sym);
-    add_dacl(name, name_len, sym, r, 0);
+    RB_insert(r->dacls, add_dacl(name, name_len, sym, r, mem_create(M_LIST)));
 }
 
 static void radix_drop1(radixtree_t *t)
@@ -6861,7 +6868,7 @@ static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int 
 	parse(sym, S_banner);
 	parse(sym, S_equal);
 	m->b.v = (char *) parse_log_format(sym, mem);
-	fixup_banner((struct log_item **) &m->b.v, __FILE__, __LINE__);
+	fixup_banner((struct log_item **) &m->b.v);
 	break;
 #ifdef WITH_PCRE2
     case S_rewrite:
