@@ -52,8 +52,8 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import (LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError, config, detect,
-                     needs_loopback_net, needs_udp_diag, needs_unix_diag, sanitizers, tls)
+from tactest import (LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError, Syslog, config, detect,
+                     needs_loopback_net, needs_syslog, needs_udp_diag, needs_unix_diag, sanitizers, syslog_outside, tls)
 from tactest import daemon
 from tactest.daemon import Daemon, endpoint, features_from_output, fstat_bound, proc_stat, sockstat_listening
 import test_process
@@ -303,6 +303,41 @@ class Harness(DaemonTestCase):
                               "drop %s:%s from ubsan.supp, it no longer fires" % (check, function))
                 if "#0 " in reports:        # some reports come without a stack trace
                     self.assertIn(" in %s " % function, reports)
+
+
+class SyslogPause(DaemonTestCase):
+    CONFIG = None
+
+    @needs_syslog
+    def test_failure_while_paused(self):
+        """A test fails while Syslog is paused: its cleanups resume the reading, and its daemon stops on SIGTERM."""
+        if syslog_outside(self):
+            return
+        daemons = []
+
+        class Paused(DaemonTestCase):
+            CONFIG = None
+
+            def runTest(test):
+                log = Syslog(test)
+                d = test.start_daemon(test_process.POLICY, check=False)
+                daemons.append(d)
+                test_process.wait_for(test, d.workers, "no worker")
+                (worker,) = d.workers()
+                log.pause()
+                # the master logs the end of the worker
+                os.kill(worker, signal.SIGKILL)
+                wchan = test_process.SignalWhileLogging.wchan
+                test_process.wait_for(test, lambda: wchan(d.pid) == "unix_wait_for_peer",
+                                      "the master did not wait in syslog()")
+                test.fail("failed on purpose")
+
+        result = unittest.TestResult()
+        Paused().run(result)
+        for d in daemons:
+            self.addCleanup(d.remove)
+        self.assertEqual(result.errors, [])
+        self.assertEqual([err.splitlines()[-1] for _, err in result.failures], ["AssertionError: failed on purpose"])
 
 
 def quoted_source_values(source, name="TLS_OPTIONS"):

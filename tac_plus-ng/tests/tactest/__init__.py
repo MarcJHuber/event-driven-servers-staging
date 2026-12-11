@@ -213,6 +213,7 @@ class Syslog:
     """
 
     def __init__(self, test):
+        self.test = test
         self.sock = socket.socket(fileno=int(os.environ[SYSLOG]))
         self.messages = []
         self.reading = threading.Event()
@@ -224,7 +225,6 @@ class Syslog:
         test.addCleanup(self.sock.close)
         test.addCleanup(reader.join)
         test.addCleanup(stop.set)
-        test.addCleanup(self.resume)
 
     def _read(self, stop):
         poll = select.poll()
@@ -237,7 +237,11 @@ class Syslog:
                 self.messages.append(self.sock.recv(1 << 16))
 
     def pause(self):
-        """Stop the reading; then fill the queue of the socket, so that the next syslog() call waits."""
+        """Stop the reading; then fill the queue of the socket, so that the next syslog() call waits.
+
+        The reading resumes before the cleanups registered until now, for example the stop of a daemon.
+        """
+        self.test.addCleanup(self.resume)
         self.paused.clear()
         self.reading.clear()
         self.paused.wait()
