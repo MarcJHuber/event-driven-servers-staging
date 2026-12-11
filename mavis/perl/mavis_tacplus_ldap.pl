@@ -115,9 +115,13 @@ FLAG_CHPW
 	the password change, also without FLAG_CHPW and FLAG_AUTHORIZE_ONLY.
 	With FLAG_AUTHORIZE_ONLY, the next module gets the password change,
 	also with FLAG_CHPW. Before that, the backend reads the group and
-	profile attributes. If a group check refuses the user, the change
-	fails. It does not check shadowExpire and does not give it to the
-	next module.
+	profile attributes and adds them to the request for the next
+	module: with tacacs_schema, tacacsClient, tacacsMember and
+	tacacsProfile (not memberOf); with another server type, only the
+	memberOf groups, if the backend uses memberOf (FLAG_USE_MEMBEROF,
+	the default for microsoft); else none. If a group check refuses
+	the user, the change fails. It does not check shadowExpire and does
+	not give it to the next module.
 	Default: unset
 
 FLAG_PWPOLICY

@@ -3261,6 +3261,35 @@ class LdapPerlGeneric(LdapPerlOldCase):
         pairs, p = answer("rita")
         self.assertEqual(pairs.get("6"), "NAK", p)
 
+    def test_authorize_only_password_change_attributes(self):
+        """FLAG_AUTHORIZE_ONLY: the password change goes to the next module with the attributes of the server type.
+        tacacs_schema: tacacsClient, tacacsMember and tacacsProfile, also with FLAG_USE_MEMBEROF; another type with
+        memberOf (FLAG_USE_MEMBEROF or USE_MEMBEROF, implied by microsoft): the memberOf groups only; generic without
+        memberOf: no groups and no profile. The DN shows that the back-end found tess in each case."""
+        tess = person("tess", "objectClass: tacacsAccount\nobjectClass: extensibleObject\ntacacsClient: 10.0.0.0/8\n"
+                      f"tacacsMember: ops\ntacacsProfile: {{ x = y }}\nmemberOf: cn=tacacsnet,ou=groups,{BASE}\n")
+        slapd = self.slapd(tess)
+        base = dict(sanitizer_env(), LDAP_SERVER_TYPE="generic", LDAP_HOSTS=slapd.url, LDAP_BASE=BASE, LDAP_USER=READER,
+                    LDAP_PASSWD="readerpw", LDAP_SKIP_STARTTLS="1", FLAG_AUTHORIZE_ONLY="1")
+        tacacs = {"46": "10.0.0.0/8", "47": '"ops"', "48": "{ x = y }"}
+        memberof = {"47": '"net"', "1": f'"cn=tacacsnet,ou=groups,{BASE}"'}
+        microsoft = {"LDAP_SERVER_TYPE": "microsoft", "LDAP_FILTER": "(uid=%s)", "LDAP_FILTER_CHPW": "(uid=%s)"}
+        request = b"0 TACPLUS\n4 tess\n8 tesspw\n49 CHPW\n50 Newpw123\n=\n"
+        for env, expected in (({"LDAP_SERVER_TYPE": "tacacs_schema"}, tacacs),
+                              ({"LDAP_SERVER_TYPE": "tacacs_schema", "FLAG_USE_MEMBEROF": "1"}, tacacs),
+                              ({"FLAG_USE_MEMBEROF": "1"}, memberof), ({"USE_MEMBEROF": "1"}, memberof),
+                              (microsoft, memberof), ({}, {})):
+            with self.subTest(**env):
+                p = subprocess.run([PERL, LDAP_PERL_OLD], input=request, capture_output=True, env={**base, **env},
+                                   timeout=30, check=False)
+                lines = p.stdout.decode("utf-8", "replace").splitlines()
+                self.assertTrue(lines and lines[-1].startswith("="), p)
+                pairs = dict(line.split(" ", 1) for line in lines[:-1] if " " in line)
+                # MAVIS_DOWN (16): the next module gets the request
+                self.assertEqual((pairs.get("6"), lines[-1]), ("NFD", "=16"), p)
+                self.assertEqual(pairs.get("5"), f"uid=tess,ou=people,{BASE}", p)
+                self.assertEqual({k: pairs[k] for k in ("46", "47", "48", "1") if k in pairs}, expected, p)
+
 
 class PasswordChangeFlag(LdapHarness):
     """mavis_tacplus_ldap.pl changes passwords only with FLAG_CHPW; without it, it refuses the change request."""
