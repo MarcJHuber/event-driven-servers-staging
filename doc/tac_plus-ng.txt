@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: d587ecf88bda025ffb421a5e0c4550268c36d801 $
+   $Id: 10f3d502f36e2983bc04c3da9c555cced1c6ca1b $
      __________________________________________________________
 
    Table of Contents
@@ -3561,17 +3561,14 @@ int async 1
    For a user with a gidNumber, the back-end searches below
    LDAP_BASE_POSIXGROUP for posixGroup groups: the group with this
    gidNumber (only if exactly one group has it), and the groups
-   that have the user name in memberUid. The first cn value of the
-   gidNumber group and the cn values of the memberUid groups
-   become group memberships (TACMEMBER). GIDS gets the gidNumber
-   of the user, then the gidNumber values of the memberUid groups.
+   that have the user name in memberUid. All cn values of these
+   groups become group memberships (TACMEMBER). GIDS gets the
+   gidNumber of the user, then the gidNumber values of the
+   memberUid groups.
 
-   This is how mavis_tacplus-ng_ldap.pl works. It keeps the name
-   of the group of a gidNumber until it restarts. ldapmavis-mt
-   uses only the first group of each of the two searches, also
-   when more groups match. Of a memberUid group with more than one
-   cn value, it adds only the first. Its GIDS gets the gidNumber
-   values of these groups, not the gidNumber of the user.
+   Both back-ends work in this way. mavis_tacplus-ng_ldap.pl keeps
+   the names of the group of a gidNumber until it restarts;
+   ldapmavis-mt searches again for each user.
 
    1: do not search. 0: search.
 
