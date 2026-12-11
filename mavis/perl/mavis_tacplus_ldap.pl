@@ -114,9 +114,11 @@ FLAG_CHPW
 	the password change, also without FLAG_CHPW and FLAG_AUTHORIZE_ONLY.
 	With FLAG_AUTHORIZE_ONLY, the next module gets the password change,
 	also with FLAG_CHPW. Before that, the backend reads the group and
-	profile attributes. With FLAG_USE_MEMBEROF and a LDAP_SERVER_TYPE
-	other than tacacs_schema, it applies REQUIRE_AD_GROUP_PREFIX. It
-	does not check shadowExpire and does not give it to the next module.
+	profile attributes. It refuses the change for a user that is not in
+	a group that REQUIRE_AD_GROUP_PREFIX requires (only memberOf groups:
+	FLAG_USE_MEMBEROF or microsoft, not tacacs_schema), or for a group
+	name that cannot go into the group list. It does not check
+	shadowExpire and does not give it to the next module.
 	Default: unset
 
 FLAG_PWPOLICY

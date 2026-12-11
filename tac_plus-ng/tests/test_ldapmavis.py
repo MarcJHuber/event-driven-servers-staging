@@ -3267,9 +3267,10 @@ class PasswordChangeFlag(LdapHarness):
 
     CONFIG = None
 
-    def start(self, flag_chpw, stub=False, **env):
-        """stub: the stub back-end is the next MAVIS module; env: for the back-end. self.ldap is the slapd."""
-        self.ldap = self.slapd()
+    def start(self, flag_chpw, stub=False, ldif="", **env):
+        """stub: the stub back-end is the next MAVIS module; ldif: more entries; env: for the back-end. self.ldap is
+        the slapd."""
+        self.ldap = self.slapd(ldif)
         return self.start_daemon(f"""
 	mavis module = external {{
 		setenv LDAP_HOSTS = "{self.ldap.url}"
@@ -3337,8 +3338,9 @@ class PasswordChangeFlag(LdapHarness):
 
     def test_authorize_only(self):
         """FLAG_AUTHORIZE_ONLY: the next module gets the password change, also with FLAG_CHPW, and also for heidi and
-        frank, whose password expired in LDAP (shadowExpire). REQUIRE_AD_GROUP_PREFIX checks only with
-        FLAG_USE_MEMBEROF and not for tacacs_schema; carol is in no group."""
+        frank, whose password expired in LDAP (shadowExpire). REQUIRE_AD_GROUP_PREFIX checks only the memberOf groups
+        (FLAG_USE_MEMBEROF, implied by microsoft) and not for tacacs_schema; carol is in no group. A group that the list
+        cannot carry (hugo) refuses the change."""
         prefix = {"FLAG_USE_MEMBEROF": "1", "REQUIRE_AD_GROUP_PREFIX": "1"}
         for flag_chpw, env, users in ((False, {}, ("carol", "heidi")), (True, {}, ("carol", "heidi")),
                                       (False, {"REQUIRE_AD_GROUP_PREFIX": "1"}, ("carol",)),
@@ -3347,10 +3349,14 @@ class PasswordChangeFlag(LdapHarness):
             for user in users:
                 with self.subTest(flag_chpw=flag_chpw, user=user, **env):
                     self.next_module(d, user, "chpass")
-        with self.subTest("FLAG_USE_MEMBEROF and REQUIRE_AD_GROUP_PREFIX"):
-            d = self.start(flag_chpw=False, stub=True, FLAG_AUTHORIZE_ONLY="1", **prefix)
-            self.assertEqual(self.change(d, "carolpw", "chpass").status_name, "FAIL")
-            self.assertEqual(Stub(d).count(type="CHPW"), 0)
+        hugo = person("hugo", "objectClass: tacacsAccount\ntacacsMember: ops\ntacacsMember: x\\\n")
+        microsoft = {"LDAP_SERVER_TYPE": "microsoft", "LDAP_FILTER": "(uid=%s)", "LDAP_FILTER_CHPW": "(uid=%s)",
+                     "REQUIRE_AD_GROUP_PREFIX": "1"}
+        for user, env in (("carol", prefix), ("carol", microsoft), ("hugo", {"LDAP_SERVER_TYPE": "tacacs_schema"})):
+            with self.subTest("refused", user=user, **env):
+                d = self.start(flag_chpw=False, stub=True, ldif=hugo, FLAG_AUTHORIZE_ONLY="1", **env)
+                self.assertEqual(self.change(d, f"{user}pw", "chpass", user=user).status_name, "FAIL")
+                self.assertEqual(Stub(d).count(type="CHPW"), 0)
         with self.subTest("without FLAG_AUTHORIZE_ONLY"):
             d = self.start(flag_chpw=True, stub=True)
             r = self.change(d, "heidipw", "chpass", user="heidi")
