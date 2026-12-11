@@ -3559,7 +3559,7 @@ int normalize_mac(char *in, size_t in_len, char *out)
     char *m = out;
     char *p = in;
     size_t i;
-    for (i = 0; i < 12 && p - in < in_len; p++) {
+    for (i = 0; i < 12 && (size_t) (p - in) < in_len; p++) {
         if (isxdigit(*p)) {
             *m++ = tolower(*p);
 	    i++;
