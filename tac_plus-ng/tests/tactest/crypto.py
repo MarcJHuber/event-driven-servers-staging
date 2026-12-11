@@ -155,6 +155,12 @@ def nt_hash(password):
     return md4(password.encode("utf-16-le"))
 
 
+def lm_hash(password):
+    """LAN Manager hash (RFC 2433 section A.2): the upper case password, at most 14 characters."""
+    p = password.upper().encode("ascii")[:14].ljust(14, b"\x00")
+    return b"".join(des_encrypt(_des_key(p[i:i + 7]), b"KGS!@#$%") for i in (0, 7))
+
+
 def challenge_response(challenge, password_hash):
     """RFC 2433 ChallengeResponse(): three DES blocks over the zero-padded hash."""
     z = password_hash + b"\x00" * (21 - len(password_hash))

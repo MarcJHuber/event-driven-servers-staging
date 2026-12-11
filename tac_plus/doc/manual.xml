@@ -5083,6 +5083,10 @@ vpdn outgoing example.com ip NAS</screen>
         <para>Like ARAP, MSCHAP requires DES support. Use the
         <literal>--with-ssl</literal> flag when configuring the
         package.</para>
+        <para>With OpenSSL 3, DES is in the legacy provider. The daemon
+        loads the legacy provider when it starts. If the legacy provider is
+        not available, MS-CHAP logins fail and the daemon logs an
+        error.</para>
       </listitem>
     </itemizedlist>
   </section>
