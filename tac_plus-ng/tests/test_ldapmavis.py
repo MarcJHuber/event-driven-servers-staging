@@ -3272,13 +3272,12 @@ class PasswordChangeFlag(LdapHarness):
         self.ldap = self.slapd()
         return self.start_daemon(f"""
 	mavis module = external {{
-		setenv LDAP_SERVER_TYPE = "generic"
 		setenv LDAP_HOSTS = "{self.ldap.url}"
 		setenv LDAP_BASE = "{BASE}"
 		setenv LDAP_USER = "{READER}"
 		setenv LDAP_PASSWD = "readerpw"
 		setenv LDAP_SKIP_STARTTLS = "1"
-{setenv(dict(env, FLAG_CHPW="1" if flag_chpw else None))}		exec = "{PERL}" "perl" "{LDAP_PERL_OLD}"
+{setenv({"LDAP_SERVER_TYPE": "generic", **env, "FLAG_CHPW": "1" if flag_chpw else None})}		exec = "{PERL}" "perl" "{LDAP_PERL_OLD}"
 	}}
 {Stub.module(childs=(1, 1)) if stub else ""}
 	user backend = mavis
@@ -3337,13 +3336,21 @@ class PasswordChangeFlag(LdapHarness):
                 self.next_module(d, "carol", action)
 
     def test_authorize_only(self):
-        """FLAG_AUTHORIZE_ONLY: the next module gets the password change, also with FLAG_CHPW, and also for heidi, whose
-        password expired in LDAP (shadowExpire). REQUIRE_AD_GROUP_PREFIX without FLAG_USE_MEMBEROF checks nothing."""
-        for flag_chpw, env in ((False, {}), (True, {}), (False, {"REQUIRE_AD_GROUP_PREFIX": "1"})):
+        """FLAG_AUTHORIZE_ONLY: the next module gets the password change, also with FLAG_CHPW, and also for heidi and
+        frank, whose password expired in LDAP (shadowExpire). REQUIRE_AD_GROUP_PREFIX checks only with
+        FLAG_USE_MEMBEROF and not for tacacs_schema; carol is in no group."""
+        prefix = {"FLAG_USE_MEMBEROF": "1", "REQUIRE_AD_GROUP_PREFIX": "1"}
+        for flag_chpw, env, users in ((False, {}, ("carol", "heidi")), (True, {}, ("carol", "heidi")),
+                                      (False, {"REQUIRE_AD_GROUP_PREFIX": "1"}, ("carol",)),
+                                      (False, dict(prefix, LDAP_SERVER_TYPE="tacacs_schema"), ("frank",))):
             d = self.start(flag_chpw=flag_chpw, stub=True, FLAG_AUTHORIZE_ONLY="1", **env)
-            for user in ("carol", "heidi"):
+            for user in users:
                 with self.subTest(flag_chpw=flag_chpw, user=user, **env):
                     self.next_module(d, user, "chpass")
+        with self.subTest("FLAG_USE_MEMBEROF and REQUIRE_AD_GROUP_PREFIX"):
+            d = self.start(flag_chpw=False, stub=True, FLAG_AUTHORIZE_ONLY="1", **prefix)
+            self.assertEqual(self.change(d, "carolpw", "chpass").status_name, "FAIL")
+            self.assertEqual(Stub(d).count(type="CHPW"), 0)
         with self.subTest("without FLAG_AUTHORIZE_ONLY"):
             d = self.start(flag_chpw=True, stub=True)
             r = self.change(d, "heidipw", "chpass", user="heidi")
