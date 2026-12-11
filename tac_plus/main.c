@@ -48,6 +48,9 @@
 #include "misc/buffer.h"
 #include "misc/strops.h"
 #include "mavis/log.h"
+#if defined(WITH_CRYPTO) && OPENSSL_VERSION_NUMBER >= 0x30000000
+#include <openssl/provider.h>
+#endif
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
@@ -228,6 +231,10 @@ int main(int argc, char **argv, char **envp)
     cfg_init();
 
     buffer_setsize(0x8000, 0x10);
+#if defined(WITH_CRYPTO) && OPENSSL_VERSION_NUMBER >= 0x30000000
+    OSSL_PROVIDER_load(NULL, "legacy");
+    OSSL_PROVIDER_load(NULL, "default");
+#endif
 
     dns_tree_ptr_static = radix_new(NULL /* never freed */ , NULL);
 

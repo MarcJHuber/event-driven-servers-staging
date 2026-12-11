@@ -2,7 +2,7 @@ TACACS+
 
 Marc Huber
 
-   $Id: 9b8e80aa53eaceb34f863c4a0ea13a93bc684d5c $
+   $Id: 9e78255c128fd790113f3698cdbb20efe1e1abb6 $
      __________________________________________________________
 
    Table of Contents
@@ -3975,6 +3975,10 @@ user = lol { service = ppp { protocol = ip { set addr-pool = foo } } }
        place of the chap keyword.
        Like ARAP, MSCHAP requires DES support. Use the --with-ssl
        flag when configuring the package.
+       With OpenSSL 3, DES is in the legacy provider. The daemon
+       loads the legacy provider when it starts. If the legacy
+       provider is not available, MS-CHAP logins fail and the
+       daemon logs an error.
      __________________________________________________________
 
 8. Canned Configurations

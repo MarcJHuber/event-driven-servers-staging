@@ -300,15 +300,15 @@ def features_from_output(out):
     return found
 
 
-def features():
-    """What the daemon binary was built with, from "tac_plus-ng -v": {"openssl", "openssl3", "ares", "crypto"}.
+def features(program="tac_plus-ng"):
+    """What the daemon binary was built with, from "<program> -v": {"openssl", "openssl3", "ares", "crypto"}.
 
     "openssl" also means TLS and the RADIUS Message-Authenticator;
     "openssl3": OpenSSL 3 or later (providers and property queries);
     "ares" (c-ares) means the DNS code (WITH_DNS); "crypto" means MS-CHAP and
     MS-MPPE keys (WITH_CRYPTO). "configure --minimum" leaves all three out.
     """
-    path = binary()
+    path = binary(program)
     if path not in _features:
         out = subprocess.run([path, "-v"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              env=sanitizer_env()).stdout.decode("utf-8", "replace")
