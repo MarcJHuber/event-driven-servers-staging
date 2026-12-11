@@ -1,9 +1,7 @@
 """MAVIS wire replies and external-mt child recovery."""
 
 import ctypes
-import fcntl
 import os
-import platform
 import re
 import select
 import shutil
@@ -18,7 +16,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from tactest import LINUX, DaemonTestCase, needs_loopback_net, prefix, run_in_namespace, skip_without_namespace
+from tactest import LINUX, DaemonTestCase, Syslog, needs_loopback_net, needs_syslog, prefix, syslog_outside
 from tactest.daemon import sanitizer_env, sanitizers
 from test_mavis import BACKEND, PERMIT
 
@@ -553,12 +551,6 @@ else:
 """
 
 HAVE_EXTERNAL_MT = os.path.exists(os.path.join(prefix(), "lib", "mavis", "libmavis_external-mt.so"))
-# set in the namespace where /dev/log is a socket of the test
-SYSLOG = "TACTEST_SYSLOG"
-# musl cuts a syslog message to 1024 bytes
-needs_syslog = unittest.skipUnless(LINUX and platform.libc_ver()[0] == "glibc" and shutil.which("unshare")
-                                   and os.path.exists("/dev/log"),
-                                   "a user and mount namespace (Linux, unshare) with a /dev/log to mount on, glibc")
 
 
 class BackendStderr(DaemonTestCase):
@@ -598,56 +590,13 @@ class BackendStderr(DaemonTestCase):
         self.assertEqual((len({pid for pid, _ in results}), [r for _, r in results]), (1, ["ok", "ok"]), results)
         return results[0][0]
 
-    def outside(self):
-        """Outside the namespace: run this test in one where /dev/log is a socket of the test, and give True.
-
-        The namespace gets the socket as the descriptor in SYSLOG, and the bind mount on /dev/log.
-        """
-        if os.environ.get(SYSLOG):
-            return False
-        skip_without_namespace(self)
-        # /tmp: the path of an AF_UNIX socket has at most 107 bytes
-        tmp = tempfile.mkdtemp(prefix="tactest-syslog-", dir="/tmp")
-        self.addCleanup(shutil.rmtree, tmp)
-        path = os.path.join(tmp, "log")
-        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as log:
-            log.bind(path)
-            # not 0, 1 or 2: the namespace command sets those again
-            fd = fcntl.fcntl(log.fileno(), fcntl.F_DUPFD, 3)
-            try:
-                run_in_namespace(self, self.id(), {SYSLOG: str(fd)}, (path, "/dev/log"), (fd,))
-            finally:
-                os.close(fd)
-        return True
-
-    def syslog(self):
-        """In the namespace, before the daemon starts: read the messages to /dev/log from now on."""
-        log = socket.socket(fileno=int(os.environ[SYSLOG]))
-        self.messages = []
-        stop = threading.Event()
-
-        poll = select.poll()
-        poll.register(log, select.POLLIN)
-
-        def read():
-            # all the time: a full queue of the socket would stop the daemon in syslog()
-            while not stop.is_set():
-                if poll.poll(50):
-                    self.messages.append(log.recv(1 << 16))
-
-        reader = threading.Thread(target=read)
-        reader.start()
-        self.addCleanup(log.close)
-        self.addCleanup(reader.join)
-        self.addCleanup(stop.set)
-
     def logged(self, count):
         """The stderr lines of the backend that the module logs, as (pid, text), when there are count of them,
         and 0.5 s later."""
         pattern = re.compile(rb": %s: (\d+): (.*)\Z" % re.escape(sys.executable.encode()), re.S)
 
         def lines():
-            found = [pattern.search(message) for message in list(self.messages)]
+            found = [pattern.search(message) for message in list(self.log.messages)]
             # the module also logs the end of a child with the name and pid of the child
             return [(m.group(1).decode(), m.group(2).decode()) for m in found
                     if m and not m.group(2).startswith((b"terminated ", b"read error. "))]
@@ -667,23 +616,23 @@ class BackendStderr(DaemonTestCase):
 
     @needs_syslog
     def test_external_long_line_log(self):
-        if self.outside():
+        if syslog_outside(self):
             return
-        self.syslog()
+        self.log = Syslog(self)
         pid = self.long_line("external", "plain")
         self.assertEqual(self.logged(6), [(pid, text) for text in self.LONG * 2])
 
     @needs_syslog
     @unittest.skipUnless(HAVE_EXTERNAL_MT, "configure builds external-mt only if it finds pthread")
     def test_external_mt_long_line_log(self):
-        if self.outside():
+        if syslog_outside(self):
             return
-        self.syslog()
+        self.log = Syslog(self)
         pid = self.long_line("external-mt", "mt")
         self.assertEqual(self.logged(6), [(pid, text) for text in self.LONG * 2])
 
     def nul(self, module, mode):
-        self.syslog()
+        self.log = Syslog(self)
         d, results = self.start(module, mode, "nul")
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
@@ -694,20 +643,20 @@ class BackendStderr(DaemonTestCase):
 
     @needs_syslog
     def test_external_line_with_a_nul_log(self):
-        if self.outside():
+        if syslog_outside(self):
             return
         self.nul("external", "plain")
 
     @needs_syslog
     @unittest.skipUnless(HAVE_EXTERNAL_MT, "configure builds external-mt only if it finds pthread")
     def test_external_mt_line_with_a_nul_log(self):
-        if self.outside():
+        if syslog_outside(self):
             return
         self.nul("external-mt", "mt")
 
     def partial(self, length):
         """external-mt: a first child that stops after <length> stderr bytes without a line end; the log."""
-        self.syslog()
+        self.log = Syslog(self)
         d, results = self.start("external-mt", "mt", "partial-%d" % length)
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
@@ -721,7 +670,7 @@ class BackendStderr(DaemonTestCase):
     @unittest.skipUnless(HAVE_EXTERNAL_MT, "configure builds external-mt only if it finds pthread")
     def test_external_mt_partial_line_of_a_stopped_child(self):
         # the bytes go to the log with the pid of the child that wrote them, not before the next line of the next child
-        if self.outside():
+        if syslog_outside(self):
             return
         (first, second), log = self.partial(7)
         self.assertEqual(log, [(first, "p" * 7), (second, "next child")])
@@ -730,7 +679,7 @@ class BackendStderr(DaemonTestCase):
     @unittest.skipUnless(HAVE_EXTERNAL_MT, "configure builds external-mt only if it finds pthread")
     def test_external_mt_long_line_of_a_stopped_child(self):
         # the next child does not continue the long line of the first child: its first line is logged
-        if self.outside():
+        if syslog_outside(self):
             return
         (first, second), log = self.partial(9000)
         self.assertEqual(log, [(first, "[truncated] " + "p" * 8191), (second, "next child")])
