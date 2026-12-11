@@ -858,6 +858,9 @@ class SigtermBeforeExecv(DaemonTestCase):
         os.kill(new, signal.SIGTERM)
         wait_for(self, lambda: not alive(new), "the new worker did not end on SIGTERM before execv()")
         log.resume()
+        end = b"child (pid %d) terminated abnormally (signal %d)" % (new, signal.SIGTERM)
+        wait_for(self, lambda: any(end in m for m in log.messages),
+                 "the master did not log the SIGTERM end of the worker")
         deadline = time.monotonic() + 10
         while True:     # spawnd forks a new worker for this connection
             self.assertIsNone(d.proc.poll(), "the master exited after SIGTERM to a worker:\n" + d.stderr_tail())
