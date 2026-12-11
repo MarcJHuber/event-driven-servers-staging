@@ -3268,11 +3268,12 @@ class PasswordChangeFlag(LdapHarness):
     CONFIG = None
 
     def start(self, flag_chpw, stub=False, **env):
-        """stub: the stub back-end is the next MAVIS module; env: for the back-end."""
+        """stub: the stub back-end is the next MAVIS module; env: for the back-end. self.ldap is the slapd."""
+        self.ldap = self.slapd()
         return self.start_daemon(f"""
 	mavis module = external {{
 		setenv LDAP_SERVER_TYPE = "generic"
-		setenv LDAP_HOSTS = "{self.slapd().url}"
+		setenv LDAP_HOSTS = "{self.ldap.url}"
 		setenv LDAP_BASE = "{BASE}"
 		setenv LDAP_USER = "{READER}"
 		setenv LDAP_PASSWD = "readerpw"
@@ -3325,7 +3326,7 @@ class PasswordChangeFlag(LdapHarness):
         r = self.change(d, f"{user}pw", action, user=user)
         self.assertEqual(r.status_name, "PASS", r)
         self.assertEqual(Stub(d).count(type="CHPW", user=user) - before, 1)
-        self.assertTrue(ldap_bind(self.slapd().url, f"uid={user},ou=people,{BASE}", f"{user}pw"))
+        self.assertTrue(ldap_bind(self.ldap.url, f"uid={user},ou=people,{BASE}", f"{user}pw"))
 
     def test_user_that_the_filter_does_not_find(self):
         """FLAG_CHPW and FLAG_AUTHORIZE_ONLY unset: LDAP_FILTER_CHPW does not find carol, so the next module gets the
@@ -3337,11 +3338,11 @@ class PasswordChangeFlag(LdapHarness):
 
     def test_authorize_only(self):
         """FLAG_AUTHORIZE_ONLY: the next module gets the password change, also with FLAG_CHPW, and also for heidi, whose
-        password expired in LDAP (shadowExpire)."""
-        for flag_chpw in (False, True):
-            d = self.start(flag_chpw=flag_chpw, stub=True, FLAG_AUTHORIZE_ONLY="1")
+        password expired in LDAP (shadowExpire). REQUIRE_AD_GROUP_PREFIX without FLAG_USE_MEMBEROF checks nothing."""
+        for flag_chpw, env in ((False, {}), (True, {}), (False, {"REQUIRE_AD_GROUP_PREFIX": "1"})):
+            d = self.start(flag_chpw=flag_chpw, stub=True, FLAG_AUTHORIZE_ONLY="1", **env)
             for user in ("carol", "heidi"):
-                with self.subTest(flag_chpw=flag_chpw, user=user):
+                with self.subTest(flag_chpw=flag_chpw, user=user, **env):
                     self.next_module(d, user, "chpass")
         with self.subTest("without FLAG_AUTHORIZE_ONLY"):
             d = self.start(flag_chpw=True, stub=True)

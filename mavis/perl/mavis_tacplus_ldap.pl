@@ -114,8 +114,9 @@ FLAG_CHPW
 	the password change, also without FLAG_CHPW and FLAG_AUTHORIZE_ONLY.
 	With FLAG_AUTHORIZE_ONLY, the next module gets the password change,
 	also with FLAG_CHPW. Before that, the backend reads the group and
-	profile attributes and applies REQUIRE_TACACS_GROUP_PREFIX. It does
-	not check shadowExpire and does not give it to the next module.
+	profile attributes, and with FLAG_USE_MEMBEROF it applies
+	REQUIRE_AD_GROUP_PREFIX. It does not check shadowExpire and does
+	not give it to the next module.
 	Default: unset
 
 FLAG_PWPOLICY
