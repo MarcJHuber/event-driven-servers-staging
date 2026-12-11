@@ -2854,7 +2854,6 @@ static void add_mac_from_file(struct sym *parent_sym, char *url, tac_group *g, t
     char *filename = confdir_strdup(url);
     if (cfg_open_and_read(filename, &buf, &bufsize)) {
 	parse_error(parent_sym, "Couldn't open %s: %s", url, strerror(errno));
-	tac_exit(EX_CONFIG);
     }
     free(filename);
 
