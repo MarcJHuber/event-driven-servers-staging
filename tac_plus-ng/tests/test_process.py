@@ -38,7 +38,7 @@ import time
 import unittest
 
 from tactest import (LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, Syslog, detect, needs_loopback_net,
-                     needs_syslog, needs_unix_diag, syslog_outside)
+                     needs_syslog, needs_unix_diag, needs_wchan, syslog_outside, wchan)
 from tactest.daemon import STOP_TIMEOUT, DaemonError, alive, connections, free_port, proc_stat, spawnd_queue
 from tactest.tacacs import HEADER_LEN
 
@@ -715,12 +715,8 @@ class SignalWhileLogging(DaemonTestCase):
 
     CONFIG = None
 
-    @staticmethod
-    def wchan(pid):
-        with open("/proc/%d/wchan" % pid) as f:
-            return f.read()
-
     @needs_syslog
+    @needs_wchan
     def test_sigterm_while_the_master_logs(self):
         if syslog_outside(self):
             return
@@ -731,14 +727,14 @@ class SignalWhileLogging(DaemonTestCase):
         log.pause()
         # the master logs the end of the worker
         os.kill(worker, signal.SIGKILL)
-        wait_for(self, lambda: self.wchan(d.pid) == "unix_wait_for_peer", "the master did not wait in syslog()")
+        wait_for(self, lambda: wchan(d.pid) == "unix_wait_for_peer", "the master did not wait in syslog()")
         os.kill(d.pid, signal.SIGTERM)
         wait_for(self, lambda: not pending(d.pid) & (1 << (signal.SIGTERM - 1)), "the master did not take SIGTERM")
         log.resume()
         try:
             self.assertEqual(d.proc.wait(STOP_TIMEOUT), 0)
         except subprocess.TimeoutExpired:
-            self.fail("the master did not exit after SIGTERM (wchan %s)" % self.wchan(d.pid))
+            self.fail("the master did not exit after SIGTERM (wchan %s)" % wchan(d.pid))
         wait_for(self, lambda: any(b"SIGTERM: exiting" in m for m in log.messages), "no log line of the exit")
 
 

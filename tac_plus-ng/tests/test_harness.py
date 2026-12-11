@@ -52,8 +52,10 @@ import time
 import unittest
 from unittest import mock
 
+import tactest
 from tactest import (LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError, Syslog, config, detect,
-                     needs_loopback_net, needs_syslog, needs_udp_diag, needs_unix_diag, sanitizers, syslog_outside, tls)
+                     needs_loopback_net, needs_syslog, needs_udp_diag, needs_unix_diag, needs_wchan, sanitizers,
+                     syslog_outside, tls, wchan)
 from tactest import daemon
 from tactest.daemon import Daemon, endpoint, features_from_output, fstat_bound, proc_stat, sockstat_listening
 import test_process
@@ -309,6 +311,7 @@ class SyslogPause(DaemonTestCase):
     CONFIG = None
 
     @needs_syslog
+    @needs_wchan
     def test_failure_while_paused(self):
         """A test fails while Syslog is paused: its cleanups resume the reading, and its daemon stops on SIGTERM."""
         if syslog_outside(self):
@@ -327,7 +330,6 @@ class SyslogPause(DaemonTestCase):
                 log.pause()
                 # the master logs the end of the worker
                 os.kill(worker, signal.SIGKILL)
-                wchan = test_process.SignalWhileLogging.wchan
                 test_process.wait_for(test, lambda: wchan(d.pid) == "unix_wait_for_peer",
                                       "the master did not wait in syslog()")
                 test.fail("failed on purpose")
@@ -822,6 +824,27 @@ class UnixDiagProbe(unittest.TestCase):
         self.assertEqual(result.failures + result.errors, [])
         self.assertEqual([reason for _, reason in result.skipped],
                          ["the kernel has no sock_diag for Unix sockets: it needs CONFIG_UNIX_DIAG"] * 2)
+
+
+class WchanProbe(unittest.TestCase):
+    """The tests that read where a process waits skip where the kernel gives no function names."""
+
+    @unittest.skipUnless(LINUX, "wchan() reads /proc")
+    def test_skip_without_wchan(self):
+        ran = []
+
+        class Method(unittest.TestCase):
+            @needs_wchan
+            def test(self):
+                ran.append(self)
+
+        result = unittest.TestResult()
+        # what the kernel gives without CONFIG_KALLSYMS
+        with mock.patch.object(tactest, "wchan", lambda pid: "0"):
+            Method("test").run(result)
+        self.assertEqual(ran, [])
+        self.assertEqual([reason for _, reason in result.skipped],
+                         ["/proc/<pid>/wchan gives no function names: the kernel needs CONFIG_KALLSYMS"])
 
 
 class Sanitizers(unittest.TestCase):
