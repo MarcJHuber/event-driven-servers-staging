@@ -840,6 +840,7 @@ class SigtermBeforeExecv(DaemonTestCase):
             return False
 
     @needs_syslog
+    @needs_unix_diag
     @needs_wchan
     def test_sigterm_to_a_worker_before_execv(self):
         if syslog_outside(self):
@@ -855,6 +856,8 @@ class SigtermBeforeExecv(DaemonTestCase):
         wait_for(self, lambda: [p for p in d.workers() if p != first and self.in_syslog(p)],
                  "the new worker did not wait in syslog() before execv()")
         (new,) = set(d.workers()) - {first}
+        # a failed handoff would go to a replacement worker, which then holds the last slot
+        wait_for(self, lambda: spawnd_queue(d.pid, new), "spawnd did not pass the connection to the new worker")
         os.kill(new, signal.SIGTERM)
         wait_for(self, lambda: not alive(new), "the new worker did not end on SIGTERM before execv()")
         log.resume()
