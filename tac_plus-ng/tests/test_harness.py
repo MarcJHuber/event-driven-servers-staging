@@ -338,6 +338,8 @@ class SyslogPause(DaemonTestCase):
         Paused().run(result)
         self.assertEqual(result.errors, [])
         self.assertEqual([err.splitlines()[-1] for _, err in result.failures], ["AssertionError: failed on purpose"])
+        # SIGTERM: terminate() exits with 0
+        self.assertEqual([d.proc.returncode for d in daemons], [0])
         # kept for an unexpected failure
         for d in daemons:
             d.remove()
