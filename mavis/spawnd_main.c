@@ -559,6 +559,9 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
 	"/SSL"
 #endif
 #endif
+#ifdef WITH_CRYPTO
+	"/CRYPTO"
+#endif
 #ifdef DEBUG
 	"/DEBUG"
 #endif
@@ -822,6 +825,9 @@ void scm_main(int argc, char **argv, char **envp)
 #else
 	"/SSL"
 #endif
+#endif
+#ifdef WITH_CRYPTO
+	"/CRYPTO"
 #endif
 #ifdef DEBUG
 	"/DEBUG"

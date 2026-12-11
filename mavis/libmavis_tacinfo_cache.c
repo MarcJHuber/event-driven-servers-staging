@@ -14,6 +14,9 @@
 
 #include <stdio.h>
 #include <ctype.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <sysexits.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -29,6 +32,7 @@
 #include "misc/strops.h"
 #include "misc/tohex.h"
 #include "misc/mymd5.h"
+#include "misc/rb.h"
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
@@ -37,7 +41,10 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 		char *hashfile;		\
 		char *hashfile_tmp;	\
 		off_t hashfile_offset;	\
-		int skip_recv_out;	\
+		rb_tree_t *pending;	\
+		struct pending *pending_first;	\
+		struct pending *pending_last;	\
+		u_int pending_count;	\
 		int device_cache_timeout;	\
 		int dacl_cache_timeout;	\
 		int mab_cache_timeout;	\
@@ -49,14 +56,117 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 
 #include "mavis.h"
 
+// the request of an app_ctx that went down the chain, with its file name; an app_ctx has one request at a time
+// the attributes that make an answer the answer of this request; tac_plus-ng refuses an answer that differs in them
+static const int identity[] = { AV_A_TYPE, AV_A_USER, AV_A_TACTYPE, AV_A_TIMESTAMP, AV_A_SERIAL };
+#define IDENTITY_COUNT (sizeof(identity) / sizeof(identity[0]))
+
+struct pending {
+    uintptr_t app_ctx;		// an integer: the app_ctx can be gone
+    char *identity[IDENTITY_COUNT];
+    char hash[33];
+    struct pending *prev;
+    struct pending *next;
+};
+
+// answers that never reach mavis_recv_out() (NOTFOUND, a timeout, "skip" in "script interim") leave entries
+#define PENDING_MAX 16384
+
+static int pending_cmp(const void *a, const void *b)
+{
+    uintptr_t x = ((struct pending *) a)->app_ctx, y = ((struct pending *) b)->app_ctx;
+    return (x > y) - (x < y);
+}
+
+static void pending_free(void *payload)
+{
+    struct pending *p = payload;
+    for (size_t i = 0; i < IDENTITY_COUNT; i++)
+	free(p->identity[i]);
+    free(p);
+}
+
+static void pending_remove(mavis_ctx *mcx, struct pending *p)
+{
+    if (p->prev)
+	p->prev->next = p->next;
+    else
+	mcx->pending_first = p->next;
+    if (p->next)
+	p->next->prev = p->prev;
+    else
+	mcx->pending_last = p->prev;
+    mcx->pending_count--;
+    RB_search_and_delete(mcx->pending, p);
+}
+
+static struct pending *pending_lookup(mavis_ctx *mcx, void *app_ctx)
+{
+    struct pending key = {.app_ctx = (uintptr_t) app_ctx };
+    return RB_lookup(mcx->pending, &key);
+}
+
+static void pending_add(mavis_ctx *mcx, av_ctx *ac, char *hash)
+{
+    if (mcx->pending_count >= PENDING_MAX)
+	pending_remove(mcx, mcx->pending_first);
+    struct pending *p = Xcalloc(1, sizeof(struct pending));
+    p->app_ctx = (uintptr_t) ac->app_ctx;
+    for (size_t i = 0; i < IDENTITY_COUNT; i++)
+	if (av_get(ac, identity[i]))
+	    p->identity[i] = Xstrdup(av_get(ac, identity[i]));
+    memcpy(p->hash, hash, 32);
+    p->prev = mcx->pending_last;
+    if (mcx->pending_last)
+	mcx->pending_last->next = p;
+    else
+	mcx->pending_first = p;
+    mcx->pending_last = p;
+    mcx->pending_count++;
+    RB_insert(mcx->pending, p);
+}
+
+enum pending_match { PENDING_NONE, PENDING_OTHER, PENDING_SAME };
+
+// the file name of the request of this app_ctx, into hash; PENDING_OTHER if the answer differs in its identity
+static enum pending_match pending_take(mavis_ctx *mcx, av_ctx *ac, char *hash)
+{
+    struct pending *p = pending_lookup(mcx, ac->app_ctx);
+    if (!p)
+	return PENDING_NONE;
+    enum pending_match match = PENDING_SAME;
+    for (size_t i = 0; i < IDENTITY_COUNT; i++) {
+	char *a = av_get(ac, identity[i]);
+	if ((a || p->identity[i]) && (!a || !p->identity[i] || strcmp(a, p->identity[i])))
+	    match = PENDING_OTHER;
+    }
+    memcpy(hash, p->hash, 32);
+    pending_remove(mcx, p);
+    return match;
+}
+
+#define HAVE_mavis_cancel_in
+static int mavis_cancel_in(mavis_ctx *mcx, void *app_ctx)
+{
+    struct pending *p = pending_lookup(mcx, app_ctx);
+    if (p)
+	pending_remove(mcx, p);
+    return MAVIS_DOWN;
+}
+
 #define HAVE_mavis_init_in
 static int mavis_init_in(mavis_ctx *mcx)
 {
     DebugIn(DEBUG_MAVIS);
 
-    mcx->skip_recv_out = 0;
     mcx->euid = geteuid();
     mcx->egid = getegid();
+    if (!mcx->pending)
+	mcx->pending = RB_tree_new(pending_cmp, pending_free);
+    if (!mcx->pending) {
+	logerr("module %s: RB_tree_new", MAVIS_name);
+	exit(EX_OSERR);
+    }
 
     if (!mcx->hashdir)
 	logmsg("Warning: %s module lacks directory definition", MAVIS_name);
@@ -194,6 +304,11 @@ static void mavis_drop_in(mavis_ctx *mcx)
     Xfree(&mcx->hashdir);
     Xfree(&mcx->hashfile);
     Xfree(&mcx->hashfile_tmp);
+    if (mcx->pending)
+	RB_tree_delete(mcx->pending);
+    mcx->pending = NULL;
+    mcx->pending_first = mcx->pending_last = NULL;
+    mcx->pending_count = 0;
 }
 
 static void get_hash(mavis_ctx *mcx, av_ctx *ac, char *buf)
@@ -273,16 +388,26 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     int fn;
 
     DebugIn(DEBUG_MAVIS);
+    // the earlier request of this app_ctx has ended
+    struct pending *p = pending_lookup(mcx, (*ac)->app_ctx);
+    if (p)
+	pending_remove(mcx, p);
     if (!mcx->hashfile)
 	return MAVIS_DOWN;
     char *t = av_get(*ac, AV_A_TYPE);
     if (!t || strcmp(t, AV_V_TYPE_TACPLUS))
 	return MAVIS_DOWN;
     t = av_get(*ac, AV_A_TACTYPE);
-    if (!t || (strcmp(t, AV_V_TACTYPE_INFO) && strcmp(t, AV_V_TACTYPE_HOST) && strcmp(t, AV_V_TACTYPE_DACL) && strcmp(t, AV_V_TACTYPE_MAB)))
+    if (!t || (strcmp(t, AV_V_TACTYPE_AUTH) && strcmp(t, AV_V_TACTYPE_INFO) && strcmp(t, AV_V_TACTYPE_HOST) && strcmp(t, AV_V_TACTYPE_DACL) && strcmp(t, AV_V_TACTYPE_MAB)))
 	return MAVIS_DOWN;
 
     get_hash(mcx, *ac, mcx->hashfile + mcx->hashfile_offset + 3);
+    if (!strcmp(t, AV_V_TACTYPE_AUTH)) {
+	// AUTH reads no file, but mavis_recv_out() writes its answer
+	pending_add(mcx, *ac, mcx->hashfile + mcx->hashfile_offset + 3);
+	DebugOut(DEBUG_MAVIS);
+	return MAVIS_DOWN;
+    }
     mcx->hashfile[mcx->hashfile_offset] = mcx->hashfile[mcx->hashfile_offset + 3];
     mcx->hashfile[mcx->hashfile_offset + 1] = mcx->hashfile[mcx->hashfile_offset + 4];
     UNUSED_RESULT(setegid(mcx->gid));
@@ -300,6 +425,7 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	    a = read_entry(fn, st.st_size);
 	close(fn);
 	if (!a) {
+	    pending_add(mcx, *ac, mcx->hashfile + mcx->hashfile_offset + 3);
 	    DebugOut(DEBUG_MAVIS);
 	    return MAVIS_DOWN;
 	}
@@ -307,11 +433,12 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	    av_set(*ac, keep[i], av_get(a, keep[i]));
 	av_free(a);
 	av_set(*ac, AV_A_RESULT, AV_V_RESULT_OK);
-	mcx->skip_recv_out = 1;
+	// a hit has no entry: mavis_recv_out() does not write it again
 	DebugOut(DEBUG_MAVIS);
 	return MAVIS_FINAL;
     }
 
+    pending_add(mcx, *ac, mcx->hashfile + mcx->hashfile_offset + 3);
     DebugOut(DEBUG_MAVIS);
     return MAVIS_DOWN;
 }
@@ -319,27 +446,21 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 #define HAVE_mavis_recv_out
 static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 {
-    if (mcx->skip_recv_out) {
-	mcx->skip_recv_out = 0;
-	return MAVIS_DOWN;
-    }
-
     if (!mcx->hashdir)
 	return MAVIS_DOWN;
 
     DebugIn(DEBUG_MAVIS);
 
-    char *t = av_get(*ac, AV_A_TYPE);
-    if (!t || strcmp(t, AV_V_TYPE_TACPLUS))
-	return MAVIS_DOWN;
-    t = av_get(*ac, AV_A_TACTYPE);
-    if (!t || (strcmp(t, AV_V_TACTYPE_AUTH) && strcmp(t, AV_V_TACTYPE_INFO) && strcmp(t, AV_V_TACTYPE_HOST) && strcmp(t, AV_V_TACTYPE_DACL) && strcmp(t, AV_V_TACTYPE_MAB)))
-	return MAVIS_DOWN;
-    t = av_get(*ac, AV_A_RESULT);
+    // the file name comes from the request: the answer can lack or change a hash attribute, but not its app_ctx
+    // after NOTFOUND or ERROR the request can go on to the next module: keep its entry for that answer
+    char *t = av_get(*ac, AV_A_RESULT);
     if (!t || strcmp(t, AV_V_RESULT_OK))
 	return MAVIS_DOWN;
+    // the entry stands for a TACPLUS request of a type that the module caches
+    enum pending_match match = pending_take(mcx, *ac, mcx->hashfile + mcx->hashfile_offset + 3);
+    if (match == PENDING_NONE)
+	return MAVIS_DOWN;
 
-    get_hash(mcx, *ac, mcx->hashfile + mcx->hashfile_offset + 3);
     mcx->hashfile[mcx->hashfile_offset] = mcx->hashfile[mcx->hashfile_offset + 3];
     mcx->hashfile[mcx->hashfile_offset + 1] = mcx->hashfile[mcx->hashfile_offset + 4];
     mcx->hashfile_tmp[mcx->hashfile_offset] = mcx->hashfile[mcx->hashfile_offset + 3];
@@ -350,10 +471,12 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     UNUSED_RESULT(setegid(mcx->gid));
     UNUSED_RESULT(seteuid(mcx->uid));
 
-    if (av_get(*ac, AV_A_PASSWORD_MUSTCHANGE)) {
+    // a removal only costs a backend request, so it does not need the identity of the request
+    if (av_get(*ac, AV_A_PASSWORD_MUSTCHANGE) || match == PENDING_OTHER) {
 	// the next INFO asks the backend
-	unlink(mcx->hashfile);
-    } else {
+	if (unlink(mcx->hashfile) && errno != ENOENT)
+	    logerr("module %s: can't remove %s", MAVIS_name, mcx->hashfile);
+    } else if (match == PENDING_SAME) {
 	mkdir(mcx->hashfile_tmp, 0700);
 	mcx->hashfile_tmp[mcx->hashfile_offset + 3] = '/';
 

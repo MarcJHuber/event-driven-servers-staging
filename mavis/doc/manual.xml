@@ -1267,7 +1267,7 @@ session  required       pam_opendirectory.so</screen>
                 <literal>hash =</literal>
                 <emphasis>MAVIS_Attributes</emphasis>
               </para>
-              <para>Specifies the MAVIS attributes used for calculating the cache file names. Default: <literal>hash = USER,IPADDR,REALM,SERVERIP,CERTSUBJ,CERTDATA</literal></para>
+              <para>Specifies the MAVIS attributes used for calculating the cache file names. The module takes them from the request, also for the file of the answer. Default: <literal>hash = USER,IPADDR,REALM,SERVERIP,CERTSUBJ,CERTDATA</literal></para>
             </listitem>
           </itemizedlist>
         </section>

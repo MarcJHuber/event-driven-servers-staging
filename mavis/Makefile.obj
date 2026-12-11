@@ -200,11 +200,17 @@ libmavis_userdb.o: libmavis_userdb.c mavis_glue.c
 libmavis_userdb.so: libmavis_userdb.o $(MAVIS_LIB)
 	$(LD_SHARED) -o $@ $^ $(LIB_CRYPT) $(LD_SHARED_APPEND)
 
+libmavis_tee.o: libmavis_tee.c mavis_glue.c
+
 libmavis_tee.so: libmavis_tee.o $(MAVIS_LIB)
 	$(LD_SHARED) -o $@ $^ $(LD_SHARED_APPEND)
 
+libmavis_tacinfo_cache.o: libmavis_tacinfo_cache.c mavis_glue.c
+
 libmavis_tacinfo_cache.so: libmavis_tacinfo_cache.o tohex.o $(MAVIS_LIB)
 	$(LD_SHARED) -o $@ $^ $(LD_SHARED_APPEND)
+
+libmavis_tacauth_limit.o: libmavis_tacauth_limit.c mavis_glue.c
 
 libmavis_tacauth_limit.so: libmavis_tacauth_limit.o tohex.o $(MAVIS_LIB)
 	$(LD_SHARED) -o $@ $^ $(LD_SHARED_APPEND)
