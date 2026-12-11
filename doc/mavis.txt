@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 3ad1580b9dd82e38374e9c7587ce6818c4e49035 $
+   $Id: 207ebe0b990dc4f62b8eaa6c5055f99b1da9623e $
      __________________________________________________________
 
    Table of Contents
@@ -905,7 +905,8 @@ session  required       pam_opendirectory.so
        Default: 60s.
      * hash = MAVIS_Attributes
        Specifies the MAVIS attributes used for calculating the
-       cache file names. Default: hash =
+       cache file names. The module takes them from the request,
+       also for the file of the answer. Default: hash =
        USER,IPADDR,REALM,SERVERIP,CERTSUBJ,CERTDATA
      __________________________________________________________
 
