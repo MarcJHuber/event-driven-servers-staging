@@ -1651,7 +1651,17 @@ class PeerCertValidationOfChildRealm(TlsTestCase):
 
 
 class PeerCertIntermediateCa(TlsTestCase):
-    """"tls ca-file" with only the intermediate CA that signed the client certificate, not the root."""
+    """"tls ca-file": each CA in the file is a trust anchor, also an intermediate CA (the manual, "tls ca-file").
+
+    The CAs: root -> a, root -> b (a sibling of a), a -> a2. Clients "a",
+    "b" and "a2" have a certificate signed by that CA and send it with
+    the CAs above it, but not the root; "certnas" sends only its
+    certificate, signed by a. The handshake checks the chain
+    (SSL_VERIFY_PEER), so the daemon refuses with a TLS alert; with TLS
+    1.3 the client gets it at its first read. For validation cert and
+    any, X509_verify_cert_post_handshake() checks an accepted chain
+    again; it did not take X509_V_FLAG_PARTIAL_CHAIN of the handshake.
+    """
 
     LISTEN = {"tls": "tls = yes"}
     BODY = None
@@ -1660,21 +1670,87 @@ class PeerCertIntermediateCa(TlsTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        sub = cls.ca.issue("sub", "/O=tactest/CN=tactest sub", ca=True)
-        cls.certs["certnas"] = cls.ca.issue("certnas", "/CN=certnas.tactest", issuer=sub)
-        cls.sub = sub[0]
+        a = cls.ca.issue("sub", "/O=tactest/CN=tactest sub", ca=True)
+        b = cls.ca.issue("sibling", "/O=tactest/CN=tactest sibling", ca=True)
+        a2 = cls.ca.issue("sub-sub", "/O=tactest/CN=tactest sub sub", ca=True, issuer=a)
+        cls.certs["certnas"] = cls.ca.issue("certnas", "/CN=certnas.tactest", issuer=a)
+        for name, cas in (("a", (a,)), ("b", (b,)), ("a2", (a2, a))):
+            crt, key = cls.ca.issue(name, "/CN=certnas.tactest", issuer=cas[0])
+            cls.certs[name] = (cls.bundle(name + "-chain.crt", [crt] + [ca[0] for ca in cas]), key)
+        cls.ca_files = {"a": a[0], "root": cls.ca.cert, "root+a": cls.bundle("root-and-a.crt", [cls.ca.cert, a[0]])}
 
-    def pap(self, validation):
-        body = '\ttls cert-file = "%s"\n\ttls key-file = "%s"\n\ttls ca-file = "%s"\n' % (self.ca.server + (self.sub,))
-        body += "\ttls.peer.cert.validation = %s\n" % validation + POLICY
-        return self.connect_tls(daemon=self.start_daemon(body, listen=self.LISTEN)).pap("alice", "alicepw").ok
+    @classmethod
+    def bundle(cls, name, files):
+        path = cls.ca.path(name)
+        with open(path, "w") as out:
+            for f in files:
+                with open(f) as pem:
+                    out.write(pem.read())
+        return path
 
-    def test_validation_cert(self):
-        """X509_verify_cert_post_handshake() did not take X509_V_FLAG_PARTIAL_CHAIN of the handshake."""
-        self.assertTrue(self.pap("cert"))
+    def start(self, ca_file, validation, extra=""):
+        body = tls_realm(cert=self.ca.server[0], key=self.ca.server[1], ca=self.ca_files[ca_file])
+        body += "\ttls.peer.cert.validation = %s\n" % validation + extra + REJECT_LOG + POLICY
+        return self.start_daemon(body, listen=self.LISTEN)
 
-    def test_validation_any(self):
-        self.assertTrue(self.pap("any"))
+    def outcome(self, d, client):
+        """"PASS", or (where the client saw the refusal, the TLS alert, ${tls.peer.cert.verify.code} of the CONN-REJECT)."""
+        offset = len(d.read_log("connection").encode())
+        try:
+            c = self.connect(daemon=d, listener="tls", tls=self.context(client), server_hostname="localhost",
+                             timeout=10.0)
+        except ssl.SSLError as e:
+            stage, alert = "handshake", e.reason
+        else:
+            try:
+                return c.pap("alice", "alicepw").status_name
+            except tacacs.Closed as e:
+                stage, alert = "first read", getattr(e.__context__, "reason", None)
+        record = d.wait_log("connection", "CONN-REJECT\t", offset=offset).split("CONN-REJECT\t", 1)[1]
+        return stage, alert, dict(zip(REJECT_LOG_FIELDS, record.splitlines()[0].split("\t")))["verify_code"]
+
+    def assertOutcomes(self, ca_file, expected, extra=""):
+        for validation in ("cert", "any"):
+            d = self.start(ca_file, validation, extra)
+            for client, want in expected.items():
+                with self.subTest(validation=validation, client=client):
+                    self.assertEqual(self.outcome(d, client), want)
+
+    def test_only_the_intermediate_ca(self):
+        """Only a in the file: the daemon accepts the chains that end at a, not the chain from its sibling b."""
+        self.assertOutcomes("a", {"certnas": "PASS", "a": "PASS", "a2": "PASS", "b": REFUSED_UNKNOWN_ISSUER})
+
+    def test_root_ca(self):
+        """The root in the file: the daemon accepts each chain to the root, from a and from b."""
+        self.assertOutcomes("root", {"a": "PASS", "a2": "PASS", "b": "PASS"})
+
+    def test_root_and_intermediate_ca(self):
+        """The root next to a: the root accepts the chain from b too."""
+        self.assertOutcomes("root+a", {"a": "PASS", "a2": "PASS", "b": "PASS"})
+
+    def test_verify_depth_0_with_the_intermediate_ca(self):
+        """Only a and "tls verify-depth = 0": a certificate that a signed, not one that a2 under a signed."""
+        # b: OpenSSL stops at the depth limit before it looks for the issuer of b
+        self.assertOutcomes("a", {"certnas": "PASS", "a": "PASS", "a2": REFUSED_CHAIN_TOO_LONG, "b": REFUSED_CHAIN_TOO_LONG},
+                            "\ttls verify-depth = 0\n")
+
+    def test_radius_tls12_refusal_is_a_handshake_failure(self):
+        """RADIUS over TLS 1.2 with only a in the file: the client gets the alert during its handshake."""
+        body = tls_realm(cert=self.ca.server[0], key=self.ca.server[1], ca=self.ca_files["a"]) + DEVICES + RADSEC
+        d = self.start_daemon(body, listen={"tls": "tls = yes aaa.protocol = radius.tls"})
+
+        def radsec12(client):
+            return self.radius("radsec", daemon=d, listener="tls", tls=self.context(client, minimum=TLS12, maximum=TLS12))
+
+        self.assertEqual(radsec12("a").access_request("alice", "alicepw").code_name, "Access-Accept")
+        with self.assertRaises(ssl.SSLError) as cm:
+            radsec12("b")   # the handshake, before a request
+        self.assertEqual(cm.exception.reason, REFUSED_UNKNOWN_ISSUER[1], cm.exception)
+
+
+# the refusals of PeerCertIntermediateCa: X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY and X509_V_ERR_CERT_CHAIN_TOO_LONG
+REFUSED_UNKNOWN_ISSUER = ("first read", "TLSV1_ALERT_UNKNOWN_CA", "20")
+REFUSED_CHAIN_TOO_LONG = ("first read", "TLSV1_ALERT_UNKNOWN_CA", "22")
 
 
 TLS_PARSE = "id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n%s}\n"
