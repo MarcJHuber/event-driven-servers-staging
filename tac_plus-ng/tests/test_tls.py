@@ -51,8 +51,9 @@ import tempfile
 import time
 import unittest
 
-from tactest import LINUX, SOURCE, DaemonTestCase, cpu_seconds, features, needs_loopback_net, radius, sample, tacacs, tls
-from tactest.daemon import binary, parse_only
+from tactest import (LINUX, SOURCE, DaemonTestCase, cpu_seconds, features, needs_loopback_net, needs_udp_diag, radius,
+                     sample, tacacs, tls)
+from tactest.daemon import binary, parse_only, port_block, udp_sockets
 
 TACTEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest")
 
@@ -1196,13 +1197,33 @@ class RadiusOverDtls(TlsTestCase):
     @classmethod
     def setUpClass(cls):
         if not tls.dtls_client_available():
-            raise unittest.SkipTest("openssl s_client has no DTLS")
+            raise unittest.SkipTest("openssl s_client has no DTLS or no -bind")
         super().setUpClass()
 
-    def dtls(self, client="certnas"):
+    def dtls(self, client="certnas", source_port=None, timeout=10.0):
         sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports["dtls"]), self.ca.cert, self.certs[client],
-                              timeout=10.0)
-        return self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0)
+                              timeout=timeout, source_port=source_port)
+        return self.radius("radius/dtls", listener="dtls", sock=sock, timeout=timeout)
+
+    def test_new_handshake_from_the_port_of_an_open_session_gets_no_answer(self):
+        """RFC 7360 5.1.1: the server ignores a new session on the address and port of a session that it still has."""
+        old = self.dtls()
+        self.assertEqual(old.access_request("alice", "alicepw").code_name, "Access-Accept")
+        old.close()     # s_client ends without a close_notify
+        with self.assertRaises(TimeoutError):
+            self.dtls(source_port=old.sock.source_port, timeout=2.0).access_request("alice", "alicepw")
+
+    @needs_udp_diag
+    def test_each_session_has_a_test_port(self):
+        """Not a port of the ephemeral range: the kernel can give one again while the daemon still has its session."""
+        def sessions():
+            return {r[1] for r, _ in udp_sockets(self.daemon.address, self.daemon.ports["dtls"]) if r}
+        before = sessions()
+        for _ in range(2):
+            self.assertEqual(self.dtls().access_request("alice", "alicepw").code_name, "Access-Accept")
+        ports = sessions() - before
+        self.assertEqual(len(ports), 2, ports)
+        self.assertEqual(ports - set(port_block()), set(), "ports outside the test ports")
 
     def test_access_accept(self):
         r = self.dtls().access_request("alice", "alicepw")
@@ -1293,7 +1314,7 @@ class RadiusOverDtlsPsk(TlsTestCase):
     @classmethod
     def setUpClass(cls):
         if not tls.dtls_client_available():
-            raise unittest.SkipTest("openssl s_client has no DTLS")
+            raise unittest.SkipTest("openssl s_client has no DTLS or no -bind")
         super().setUpClass()
 
     def test_access_accept(self):
@@ -1322,7 +1343,7 @@ class Tls12PskDefaultCiphers(TlsTestCase):
     @classmethod
     def setUpClass(cls):
         if not tls.dtls_client_available():
-            raise unittest.SkipTest("openssl s_client has no DTLS")
+            raise unittest.SkipTest("openssl s_client has no DTLS or no -bind")
         super().setUpClass()
 
     def access_request(self, listener, version, secret, **kw):
@@ -1387,7 +1408,7 @@ class DtlsMinimumVersion(TlsTestCase):
     @classmethod
     def setUpClass(cls):
         if not tls.dtls_client_available("-dtls1"):
-            raise unittest.SkipTest("openssl s_client has no -dtls1 (DTLS 1.0)")
+            raise unittest.SkipTest("openssl s_client has no -dtls1 (DTLS 1.0) or no -bind")
         super().setUpClass()
 
     def request(self, listener, version):
@@ -2259,7 +2280,7 @@ class TlsSetupError(TlsTestCase):
     def test_dtls_psk_after_a_psk_setup_error_keeps_the_least_recently_used_connection(self):
         """The worker took a DTLS-PSK datagram as a connection before the refusal, and "last-recently-used limit" closed the oldest one."""
         if not tls.dtls_client_available():
-            self.skipTest("openssl s_client has no DTLS")
+            self.skipTest("openssl s_client has no DTLS or no -bind")
         body = PSK + '\ttls psk hint = "%s"\n' % ("h" * 257) + RADIUS_DEVICES + RADSEC + "\tlast-recently-used limit = 1\n"
         d = self.start_daemon(body, udp=True, listen={"auto": "protocol = UDP tls = auto tls psk = yes"}, debug=self.DEBUG_NET)
         c = self.connect(daemon=d)
@@ -2278,7 +2299,7 @@ class TlsSetupError(TlsTestCase):
     def test_dtls_on_an_auto_detect_listener(self):
         """The RADIUS length check dropped the DTLS ClientHello, and the log had no refusal."""
         if not tls.dtls_client_available():
-            self.skipTest("openssl s_client has no DTLS")
+            self.skipTest("openssl s_client has no DTLS or no -bind")
         body = tls_realm(**self.MISSING) + RADIUS_DEVICES + RADSEC
         d = self.start_daemon(body, udp=True, listen={"dtls": "protocol = UDP tls = auto"}, debug=self.DEBUG_NET)
         plain = self.radius("radsecret", daemon=d, listener="dtls", source="127.0.0.9")
