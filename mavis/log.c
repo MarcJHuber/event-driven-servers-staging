@@ -62,11 +62,13 @@ void logerr(char *format, ...)
 
     va_start(ap, format);
     nlen = vsnprintf(tmpbuf, len, format, ap);
+    va_end(ap);
     if (len <= nlen) {
 	tmpbuf = alloca(++nlen);
+	va_start(ap, format);
 	vsnprintf(tmpbuf, nlen, format, ap);
+	va_end(ap);
     }
-    va_end(ap);
     syslog(common_data.syslog_level | common_data.syslog_facility, "%s: %s", tmpbuf, strerror(e));
     errno = e;
 }
