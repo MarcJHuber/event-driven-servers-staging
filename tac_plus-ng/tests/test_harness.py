@@ -848,14 +848,14 @@ class WchanProbe(unittest.TestCase):
             raise PermissionError(errno.EACCES, "Permission denied", "/proc/%d/wchan" % pid)
 
         result = unittest.TestResult()
-        # without CONFIG_KALLSYMS there is no wchan file; with it but without function names, it gives "0"
+        # without CONFIG_KALLSYMS there is no wchan file; without access to the symbols, it gives "0"
         for fake in (no_file, lambda pid: "0", denied):
             with mock.patch.object(tactest, "wchan", fake):
                 Method("test").run(result)
         self.assertEqual(ran, [])
         self.assertEqual([reason for _, reason in result.skipped],
                          ["no /proc/<pid>/wchan: the kernel needs CONFIG_KALLSYMS",
-                          "/proc/<pid>/wchan gives no function names: the kernel needs CONFIG_KALLSYMS",
+                          "/proc/<pid>/wchan gives no function names: no access to the kernel symbols",
                           "cannot read /proc/<pid>/wchan: Permission denied"])
 
     @unittest.skipUnless(LINUX, "wchan() reads /proc")

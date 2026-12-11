@@ -137,7 +137,7 @@ def wchan(pid):
 
 
 def wchan_missing():
-    """Why wchan() gives no function names here (CONFIG_KALLSYMS is optional on Linux), or None."""
+    """Why wchan() gives no function names here (no CONFIG_KALLSYMS, or no access to the symbols), or None."""
     if not LINUX:
         return "no /proc/<pid>/wchan on %s" % sys.platform
     with subprocess.Popen(["sleep", "60"]) as p:
@@ -152,7 +152,7 @@ def wchan_missing():
             return "cannot read /proc/<pid>/wchan: %s" % e.strerror
         finally:
             p.kill()
-    return None if name != "0" else "/proc/<pid>/wchan gives no function names: the kernel needs CONFIG_KALLSYMS"
+    return None if name != "0" else "/proc/<pid>/wchan gives no function names: no access to the kernel symbols"
 
 
 # for a test that reads where a process waits through wchan()
