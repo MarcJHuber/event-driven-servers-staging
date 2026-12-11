@@ -76,9 +76,10 @@ env:
   #   the AppArmor profile of slapd confines it to /etc/ldap and /var/lib/ldap, the tests run it in the build tree
   # ldap-utils: test_ldapmavis_ad.py adds its users to the Samba AD DC with ldapadd
   # python3-ldap3: the Python LDAP back-end (mavis_tacplus_ldap.py) of test_ldapmavis.py and test_ldapmavis_ad.py
+  # libauthen-radius-perl: the RADIUS client of mavis_tacplus_radius.pl (test_perl_user_check.py)
   # limit of tac_plus-ng/tests/run-tests: the Samba AD and Python LDAP tests make the run longer than the default 600 s
   TACTEST_TIMEOUT: 1800
-  UBUNTU_PACKAGES: build-essential clang llvm perl libpcre2-dev libssl-dev libcrypt-dev python3 openssl libpam0g-dev libldap-dev libradcli-dev libc-ares-dev slapd libnet-ldap-perl libio-socket-ssl-perl iproute2 ldap-utils python3-ldap3 python3-pytest-xdist python3-pytest-subtests
+  UBUNTU_PACKAGES: build-essential clang llvm perl libpcre2-dev libssl-dev libcrypt-dev python3 openssl libpam0g-dev libldap-dev libradcli-dev libc-ares-dev slapd libnet-ldap-perl libio-socket-ssl-perl libauthen-radius-perl iproute2 ldap-utils python3-ldap3 python3-pytest-xdist python3-pytest-subtests
 
 jobs:
   alpine-gcc:
@@ -87,14 +88,14 @@ jobs:
     container: alpine:3.20
     timeout-minutes: 45
     steps:
-      - run: apk add --no-cache gcc musl-dev make perl openssl-dev pcre2-dev linux-headers python3 openssl linux-pam-dev openldap-dev radcli-dev c-ares-dev openldap openldap-back-mdb perl-ldap perl-io-socket-ssl py3-ldap3 py3-pytest-xdist py3-pytest-subtests
+      - run: apk add --no-cache gcc musl-dev make perl openssl-dev pcre2-dev linux-headers python3 openssl linux-pam-dev openldap-dev radcli-dev c-ares-dev openldap openldap-back-mdb perl-ldap perl-io-socket-ssl perl-authen-radius py3-ldap3 py3-pytest-xdist py3-pytest-subtests
       - uses: actions/checkout@v7
       # test_vrf.py skips: the container cannot make namespaces; the Ubuntu jobs run it
       # no Docker in this container: test_ldapmavis_ad.py skips (no TACTEST_SAMBA_DC)
       - run: tac_plus-ng/tests/run-tests
       # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
       - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/radmavis-mt build/*/tests-prefix/sbin/radmavis build/*/tests-prefix/sbin/tac_plus
-      - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -e 1 && /usr/bin/python3 -c 'import ldap3'
+      - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -MAuthen::Radius -e 1 && /usr/bin/python3 -c 'import ldap3'
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /ARES
       # the TLS tests skip in a build without OpenSSL, the DTLS tests also if s_client has no DTLS
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /OpenSSL
@@ -134,7 +135,7 @@ jobs:
       - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests
       # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
       - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/radmavis-mt build/*/tests-prefix/sbin/radmavis build/*/tests-prefix/sbin/tac_plus
-      - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -e 1 && /usr/bin/python3 -c 'import ldap3'
+      - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -MAuthen::Radius -e 1 && /usr/bin/python3 -c 'import ldap3'
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /ARES
       # the TLS tests skip in a build without OpenSSL, the DTLS tests also if s_client has no DTLS
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /OpenSSL
@@ -224,7 +225,7 @@ jobs:
       - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests
       # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
       - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/radmavis-mt build/*/tests-prefix/sbin/radmavis build/*/tests-prefix/sbin/tac_plus
-      - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -e 1 && /usr/bin/python3 -c 'import ldap3'
+      - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -MAuthen::Radius -e 1 && /usr/bin/python3 -c 'import ldap3'
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /ARES
       - if: failure()
         run: mkdir -p build/tests-work && sudo journalctl --no-pager -t tac_plus-ng > build/tests-work/journal.txt || true
