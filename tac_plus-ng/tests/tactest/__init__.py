@@ -148,6 +148,8 @@ def wchan_missing():
                 select.select([], [], [], 0.02)
         except FileNotFoundError:
             return "no /proc/<pid>/wchan: the kernel needs CONFIG_KALLSYMS"
+        except PermissionError as e:
+            return "cannot read /proc/<pid>/wchan: %s" % e.strerror
         finally:
             p.kill()
     return None if name != "0" else "/proc/<pid>/wchan gives no function names: the kernel needs CONFIG_KALLSYMS"
