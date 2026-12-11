@@ -1529,18 +1529,19 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak)
 
 static int rad_set_fields(tac_session *session)
 {
+    int res = 0;
     session->radius_data->device_dns_name = session->ctx->device_dns_name;
     session->radius_data->device_addr_ascii = session->ctx->device_addr_ascii;
     rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_USER_NAME, S_string_keyword, &session->username.txt, &session->username.len);
     if (session->username.txt && (session->username.len != strlen(session->username.txt)))
-	return -1;
+	res = -1;
 
     if (!rad_get
 	(session->radius_data->pak_in, session->mem, -1, RADIUS_A_CALLING_STATION_ID, S_string_keyword, &session->nac_addr_ascii.txt,
 	 &session->nac_addr_ascii.len)) {
 	session->nac_addr_valid = v6_ptoh(&session->nac_address, NULL, session->nac_addr_ascii.txt) ? 0 : 1;
 	if (session->nac_addr_ascii.len != strlen(session->nac_addr_ascii.txt))
-	    return -1;
+	    res = -1;
     }
 
     if (rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_NAS_PORT_ID, S_string_keyword, &session->port.txt, &session->port.len)) {
@@ -1552,7 +1553,7 @@ static int rad_set_fields(tac_session *session)
 	}
     }
     if (session->port.txt && (session->port.len != strlen(session->port.txt)))
-	return -1;
+	res = -1;
 
     session->service_type = -1;
     size_t service_type_len = sizeof(session->service_type);
@@ -1592,7 +1593,7 @@ static int rad_set_fields(tac_session *session)
 	    str_set(&session->radius_data->device_addr_ascii, mem_strdup(session->mem, su_ntoa(&su, buf, sizeof(buf)) ? buf : NULL), 0);
 	}
     }
-    return 0;
+    return res;
 }
 
 #ifdef WITH_SSL
@@ -1736,9 +1737,8 @@ void rad_read(struct context *ctx, int cur)
     if (!session->radius_data) {
 	session->radius_data = mem_alloc(session->mem, sizeof(struct radius_data));
 	session->radius_data->pak_in = pak;
-	if (rad_set_fields(session)) {
-	    u_char status = pak->code == RADIUS_CODE_ACCESS_REQUEST ? RADIUS_CODE_ACCESS_REJECT : RADIUS_CODE_PROTOCOL_ERROR;
-	    if (rad_send_reply(session, status))
+	if (rad_set_fields(session) && (pak->code == RADIUS_CODE_ACCESS_REQUEST)) {
+	    if (rad_send_reply(session, RADIUS_CODE_ACCESS_REJECT))
 		cleanup_later(session->ctx);
 	    return;
 	}
