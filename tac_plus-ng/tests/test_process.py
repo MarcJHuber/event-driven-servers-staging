@@ -768,7 +768,8 @@ class SigtermDuringRestart(DaemonTestCase):
     def test_in_catchhup(self):
         """in_catchhup() is true only for SIGTERM caught and blocked, with SIGUSR1 not blocked."""
         catch = "signal.signal(signal.SIGTERM, lambda *a: None)\n"
-        block = "signal.pthread_sigmask(signal.SIG_BLOCK, {%s})\n"
+        # not SIG_BLOCK: the test runner can block signals
+        block = "signal.pthread_sigmask(signal.SIG_SETMASK, [%s])\n"
         # the mask stays across execve(), the handler does not
         after_execve = "os.execv(sys.executable, [sys.executable, '-c', %r])" % (
             "import os, signal\nos.kill(os.getpid(), signal.SIGSTOP)")
@@ -776,7 +777,7 @@ class SigtermDuringRestart(DaemonTestCase):
             "catchhup()": (catch + block % "signal.SIGTERM", True),
             "after execve()": (catch + block % "signal.SIGTERM" + after_execve, False),
             "all signals blocked": (catch + block % "*signal.valid_signals()", False),
-            "SIGTERM not blocked": (catch, False),
+            "SIGTERM not blocked": (catch + block % "", False),
         }
         for name, (code, expected) in cases.items():
             with self.subTest(name):
