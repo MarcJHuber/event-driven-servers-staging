@@ -3267,8 +3267,8 @@ class PasswordChangeFlag(LdapHarness):
 
     CONFIG = None
 
-    def start(self, flag_chpw):
-        chpw = '\t\tsetenv FLAG_CHPW = "1"\n' if flag_chpw else ""
+    def start(self, flag_chpw, stub=False, **env):
+        """stub: the stub back-end is the next MAVIS module; env: for the back-end."""
         return self.start_daemon(f"""
 	mavis module = external {{
 		setenv LDAP_SERVER_TYPE = "generic"
@@ -3277,20 +3277,21 @@ class PasswordChangeFlag(LdapHarness):
 		setenv LDAP_USER = "{READER}"
 		setenv LDAP_PASSWD = "readerpw"
 		setenv LDAP_SKIP_STARTTLS = "1"
-{chpw}		exec = "{PERL}" "perl" "{LDAP_PERL_OLD}"
+{setenv(dict(env, FLAG_CHPW="1" if flag_chpw else None))}		exec = "{PERL}" "perl" "{LDAP_PERL_OLD}"
 	}}
+{Stub.module(childs=(1, 1)) if stub else ""}
 	user backend = mavis
 	login backend = mavis chpass
 	pap backend = mavis
 {self.POLICY}""")
 
-    def change(self, d, old, action):
-        """The password change of carol from old to Newpw123: an ASCII login with an empty password, or CHPASS."""
+    def change(self, d, old, action, user="carol"):
+        """The password change of user from old to Newpw123: an ASCII login with an empty password, or CHPASS."""
         with d.connect() as c:
             if action == "login":
-                return c.ascii_login("carol", "", data=[old, "Newpw123", "Newpw123"])
+                return c.ascii_login(user, "", data=[old, "Newpw123", "Newpw123"])
             s = c.session()
-            return s.dialog(s.start(user="carol", action=2), {"GETDATA": [old], "GETPASS": ["Newpw123", "Newpw123"]})
+            return s.dialog(s.start(user=user, action=2), {"GETDATA": [old], "GETPASS": ["Newpw123", "Newpw123"]})
 
     def assert_password(self, d, password):
         for pw, status in ((password, "PASS"), ({"carolpw": "Newpw123"}.get(password, "carolpw"), "FAIL")):
@@ -3316,6 +3317,38 @@ class PasswordChangeFlag(LdapHarness):
                     d = self.start(flag_chpw=True)
                     self.assertEqual(self.change(d, old, action).status_name, status)
                     self.assert_password(d, password)
+
+    def next_module(self, d, user, action):
+        """The stub changes the password of user: the change request goes to the stub and the LDAP password stays."""
+        Stub(d).set(users={user: {"password": f"{user}pw", "new_password": "Newpw123"}})
+        before = Stub(d).count(type="CHPW", user=user)
+        r = self.change(d, f"{user}pw", action, user=user)
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual(Stub(d).count(type="CHPW", user=user) - before, 1)
+        self.assertTrue(ldap_bind(self.slapd().url, f"uid={user},ou=people,{BASE}", f"{user}pw"))
+
+    def test_user_that_the_filter_does_not_find(self):
+        """FLAG_CHPW and FLAG_AUTHORIZE_ONLY unset: LDAP_FILTER_CHPW does not find carol, so the next module gets the
+        password change."""
+        d = self.start(flag_chpw=False, stub=True, LDAP_FILTER_CHPW="(&(uid=%s)(description=nochpw))")
+        for action in ("login", "chpass"):
+            with self.subTest(action=action):
+                self.next_module(d, "carol", action)
+
+    def test_authorize_only(self):
+        """FLAG_AUTHORIZE_ONLY: the next module gets the password change, also with FLAG_CHPW, and also for heidi, whose
+        password expired in LDAP (shadowExpire)."""
+        for flag_chpw in (False, True):
+            d = self.start(flag_chpw=flag_chpw, stub=True, FLAG_AUTHORIZE_ONLY="1")
+            for user in ("carol", "heidi"):
+                with self.subTest(flag_chpw=flag_chpw, user=user):
+                    self.next_module(d, user, "chpass")
+        with self.subTest("without FLAG_AUTHORIZE_ONLY"):
+            d = self.start(flag_chpw=True, stub=True)
+            r = self.change(d, "heidipw", "chpass", user="heidi")
+            self.assertEqual(r.status_name, "FAIL", r)
+            self.assertIn("Password has expired.", r.server_msg)
+            self.assertEqual(Stub(d).count(type="CHPW"), 0)
 
 
 @unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
