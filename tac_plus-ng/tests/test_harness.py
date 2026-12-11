@@ -839,13 +839,18 @@ class WchanProbe(unittest.TestCase):
             def test(self):
                 ran.append(self)
 
+        def no_file(pid):
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", "/proc/%d/wchan" % pid)
+
         result = unittest.TestResult()
-        # what the kernel gives without CONFIG_KALLSYMS
-        with mock.patch.object(tactest, "wchan", lambda pid: "0"):
-            Method("test").run(result)
+        # without CONFIG_KALLSYMS there is no wchan file; with it but without function names, it gives "0"
+        for fake in (no_file, lambda pid: "0"):
+            with mock.patch.object(tactest, "wchan", fake):
+                Method("test").run(result)
         self.assertEqual(ran, [])
         self.assertEqual([reason for _, reason in result.skipped],
-                         ["/proc/<pid>/wchan gives no function names: the kernel needs CONFIG_KALLSYMS"])
+                         ["no /proc/<pid>/wchan: the kernel needs CONFIG_KALLSYMS",
+                          "/proc/<pid>/wchan gives no function names: the kernel needs CONFIG_KALLSYMS"])
 
 
 class Sanitizers(unittest.TestCase):
