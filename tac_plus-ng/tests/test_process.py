@@ -820,3 +820,52 @@ class SigtermDuringRestart(DaemonTestCase):
             self.assertEqual(d.proc.wait(STOP_TIMEOUT), -signal.SIGTERM)
         except subprocess.TimeoutExpired:
             self.fail("the master did not exit after SIGTERM")
+
+
+class SigtermBeforeExecv(DaemonTestCase):
+    """SIGTERM to a new worker before execv(): the worker ends, and the master keeps running.
+
+    The new worker has the SIGTERM handler of the master until execv(). The namespace maps no group 54321, so setgid()
+    fails: the worker logs before execv() and waits in syslog() while the test does not read /dev/log.
+    """
+
+    CONFIG = None
+    SPAWND = "\tspawn { instances min = 1 instances max = 2 users min = 1 users max = 1 groupid = 54321 }\n"
+
+    @staticmethod
+    def in_syslog(pid):
+        try:
+            return wchan(pid) == "unix_wait_for_peer"
+        except FileNotFoundError:
+            return False
+
+    @needs_syslog
+    @needs_wchan
+    def test_sigterm_to_a_worker_before_execv(self):
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        d = self.start_daemon(POLICY, spawnd=self.SPAWND, check=False)
+        held = self.connect(daemon=d)
+        self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+        (first,) = d.workers()
+        log.pause()
+        # the first worker is full: spawnd forks a second one for this connection
+        self.connect(daemon=d)
+        wait_for(self, lambda: [p for p in d.workers() if p != first and self.in_syslog(p)],
+                 "the new worker did not wait in syslog() before execv()")
+        (new,) = set(d.workers()) - {first}
+        os.kill(new, signal.SIGTERM)
+        wait_for(self, lambda: not alive(new), "the new worker did not end on SIGTERM before execv()")
+        log.resume()
+        deadline = time.monotonic() + 10
+        while True:     # spawnd forks a new worker for this connection
+            self.assertIsNone(d.proc.poll(), "the master exited after SIGTERM to a worker:\n" + d.stderr_tail())
+            try:
+                with d.connect(timeout=2.0) as c:
+                    if c.pap("alice", "alicepw").status_name == "PASS":
+                        break
+            except (OSError, Closed, ProtocolError):
+                pass
+            self.assertLess(time.monotonic(), deadline, "no login after SIGTERM to a worker\n" + d.stderr_tail())
+            select.select([], [], [], 0.1)

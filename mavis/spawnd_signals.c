@@ -53,10 +53,17 @@ static void terminate(struct spawnd_context *ctx __attribute__((unused)), int cu
 
 // written by catchterm(), read by io_main(): terminate() runs outside the signal handler
 static int term_pipe[2] = { -1, -1 };
+static pid_t master_pid;
 
-// The signal can come while spawnd is in syslog() or malloc(): only write(2) is safe here.
-static void catchterm(int i __attribute__((unused)))
+// The signal can come while spawnd is in syslog() or malloc(): only async-signal-safe calls here.
+static void catchterm(int i)
 {
+    if (getpid() != master_pid) {
+	// a worker before execv(): the signal ends it, as without this handler
+	signal(i, SIG_DFL);
+	raise(i);
+	return;
+    }
     int e = errno;
     // EAGAIN: the pipe is full, and terminate() runs anyway
     while (write(term_pipe[1], "", 1) < 0 && errno == EINTR);
@@ -108,6 +115,7 @@ void spawnd_setup_signals()
 {
     struct sigaction sa;
 
+    master_pid = getpid();
     if (pipe(term_pipe)) {
 	logerr("pipe (%s:%d)", __FILE__, __LINE__);
 	exit(EX_OSERR);
