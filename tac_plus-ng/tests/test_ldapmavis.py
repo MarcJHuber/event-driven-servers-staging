@@ -3320,10 +3320,11 @@ class PasswordChangeFlag(LdapHarness):
                     self.assert_password(d, password)
 
     def next_module(self, d, user, action):
-        """The stub changes the password of user: the change request goes to the stub and the LDAP password stays."""
-        Stub(d).set(users={user: {"password": f"{user}pw", "new_password": "Newpw123"}})
+        """The stub changes the password of user: the change request goes to the stub and the LDAP password stays.
+        The old password is that of the stub, not that of LDAP."""
+        Stub(d).set(users={user: {"password": "stubpw", "new_password": "Newpw123"}})
         before = Stub(d).count(type="CHPW", user=user)
-        r = self.change(d, f"{user}pw", action, user=user)
+        r = self.change(d, "stubpw", action, user=user)
         self.assertEqual(r.status_name, "PASS", r)
         self.assertEqual(Stub(d).count(type="CHPW", user=user) - before, 1)
         self.assertTrue(ldap_bind(self.ldap.url, f"uid={user},ou=people,{BASE}", f"{user}pw"))
