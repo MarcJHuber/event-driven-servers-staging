@@ -689,9 +689,9 @@ class WorkerConfigurationError(DaemonTestCase):
 
 
 def signal_masks(pid):
-    """ShdPnd (the signals that wait for the process) and SigBlk (the blocked signals) of pid, as bit masks."""
+    """ShdPnd (the signals that wait for the process), SigBlk (blocked) and SigCgt (caught) of pid, as bit masks."""
     with open("/proc/%d/status" % pid) as f:
-        fields = (line.split() for line in f if line.startswith(("ShdPnd:", "SigBlk:")))
+        fields = (line.split() for line in f if line.startswith(("ShdPnd:", "SigBlk:", "SigCgt:")))
         return {name.rstrip(":"): int(mask, 16) for name, mask in fields}
 
 
@@ -742,15 +742,17 @@ class SignalWhileLogging(DaemonTestCase):
 class SigtermDuringRestart(DaemonTestCase):
     """SIGTERM while SIGHUP restarts the master and SIGTERM is blocked: the new image ends on it.
 
-    The test stops the master while it blocks SIGTERM, then sends SIGTERM: the signal waits for the new image.
+    The test stops the master while catchhup() blocks SIGTERM, then sends SIGTERM: the signal waits for the new image.
     """
 
     CONFIG = None
     HUP = 1 << (signal.SIGHUP - 1)
     TERM = 1 << (signal.SIGTERM - 1)
 
-    def blocks_term(self, pid):
-        return signal_masks(pid)["SigBlk"] & self.TERM
+    def in_catchhup(self, pid):
+        masks = signal_masks(pid)
+        # the new image has the default action for SIGTERM until spawnd_setup_signals()
+        return masks["SigBlk"] & masks["SigCgt"] & self.TERM
 
     def took_sighup(self, pid):
         masks = signal_masks(pid)
@@ -769,8 +771,8 @@ class SigtermDuringRestart(DaemonTestCase):
         wait_for(self, lambda: self.took_sighup(d.pid), "the master did not take SIGHUP", 20)
         try:
             stop(self, d.pid)
-            # the stop came before catchhup() blocked SIGTERM, or after the new image unblocked it
-            if not self.blocks_term(d.pid):
+            # the stop came before catchhup() blocked SIGTERM, or after execve()
+            if not self.in_catchhup(d.pid):
                 return None
             os.kill(d.pid, signal.SIGTERM)
         finally:
@@ -783,7 +785,7 @@ class SigtermDuringRestart(DaemonTestCase):
             if d:
                 break
         else:
-            self.fail("the master did not block SIGTERM when the test stopped it, 3 times")
+            self.fail("the master was not in catchhup() with SIGTERM blocked when the test stopped it, 3 times")
         try:
             # spawnd_main() of the new image unblocks SIGTERM first: the default action ends it
             self.assertEqual(d.proc.wait(STOP_TIMEOUT), -signal.SIGTERM)
