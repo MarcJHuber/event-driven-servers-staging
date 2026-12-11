@@ -291,6 +291,10 @@ class Client:
         reply.message_authenticator: None (none in the reply), True or False (wrong).
         """
         self.send_raw(request.encode(self.secret, message_authenticator=message_authenticator))
+        return self.receive(request)
+
+    def receive(self, request):
+        """The reply to request, sent before with send_raw(), with the checks of exchange()."""
         reply = Packet.decode(self.recv_raw())
         if reply.identifier != request.identifier:
             raise ProtocolError("reply identifier %d, request %d" % (reply.identifier, request.identifier))

@@ -10,7 +10,9 @@ Calling-Station-Id is a MAB request: the daemon looks for the endpoint
 of that MAC address, locally or in the MAVIS backend.
 """
 
+import select
 import struct
+import time
 
 from tactest import DaemonTestCase, Stub, needs_loopback_net, radius
 from tactest.daemon import parse_only
@@ -383,3 +385,57 @@ class MabWithoutUserName(CallCheckCase):
         req.attributes = [(SERVICE_TYPE, CALL_CHECK), (CALLING_STATION_ID, MAC.encode())]
         r = self.radius(SECRET, timeout=3.0).exchange(req, message_authenticator=True)
         self.assertIn(r.code_name, ("Access-Accept", "Access-Reject"), r)
+
+
+def wait_until(fn, timeout=10.0):
+    """fn() once it is true, else None after timeout: a wait for an event, not a pause."""
+    deadline = time.monotonic() + timeout
+    while not (value := fn()) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return value
+
+
+@needs_loopback_net
+class MabFailAndTheAckOfAnotherSession(CallCheckCase):
+    """Two Call-Check sessions for the same MAC wait for MAB answers; the first one gets FAIL after the second got ACK."""
+
+    # two children: the held answer of session A does not stop the answer of session B
+    CONFIG = Stub.module(childs=(2, 2)) + DEVICE + """
+	user backend = mavis
+	endpoint backend = mavis
+	mavis cache timeout = 60
+	endpoint 00:00:00:00:00:09 { }
+""" + PERMIT
+
+    def test_mab_fail_is_not_replaced_by_the_cached_ack(self):
+        """Session A gets Access-Reject for its FAIL, also when the ACK of session B put the MAC in the cache before."""
+        stub = Stub(self.daemon)
+        user = MAC.replace(":", "")
+        profile = {user: {"profile": "{ %s }" % vlan_profile(1234)}}
+        stub.set(users=profile, result={"MAB": "NAK"}, hold=1)
+        a = self.radius(SECRET)
+        request_a = radius.Packet(radius.ACCESS_REQUEST)
+        request_a.attributes = [(radius.USER_NAME, user.encode()),
+                                (radius.USER_PASSWORD, radius.encrypt_password(user, a.secret, request_a.authenticator)),
+                                (SERVICE_TYPE, CALL_CHECK), (CALLING_STATION_ID, MAC.encode())]
+        a.send_raw(request_a.encode(a.secret, message_authenticator=True))
+        self.assertTrue(wait_until(lambda: stub.requests()), "the backend did not get the MAB request of A")
+        # the answer of B: ACK, not held; the child of A keeps the FAIL until the release
+        stub.set(users=profile, result={"MAB": "ACK"})
+        b = mab(self.radius(SECRET))
+        self.assertEqual(b.code_name, "Access-Accept", b)
+        self.assertEqual(b.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
+        self.assertEqual(select.select([a.sock], [], [], 0)[0], [], "A got a reply before the backend answered A")
+        stub.release(1)
+        r = a.receive(request_a)
+        journal = stub.requests()
+        self.assertEqual([(e["type"], e["result"]) for e in journal], [("MAB", "NAK"), ("MAB", "ACK")])
+        self.assertNotEqual(journal[0]["pid"], journal[1]["pid"])
+        self.assertEqual(r.code_name, "Access-Reject",
+                         "A got %s with the profile of B (Tunnel-Private-Group-ID %r) after the backend answered FAIL"
+                         % (r.code_name, r.get(TUNNEL_PRIVATE_GROUP_ID)))
+        # the endpoint of B was in the cache while A went on: a new Call-Check gets it without a backend request
+        r = mab(self.radius(SECRET))
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
+        self.assertEqual(stub.count(), 2)
