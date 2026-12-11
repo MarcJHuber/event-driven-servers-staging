@@ -1290,7 +1290,7 @@ void rad_read(struct context *ctx, int cur)
 	session->radius_data->pak_in = pak;
 	if (rad_set_fields(session)) {
 	    // failed due to malformed string values
-	    cleanup_session (session, 0);
+	    rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
 	    goto fatal;
 	}
     }
