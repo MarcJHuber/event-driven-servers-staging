@@ -336,10 +336,11 @@ class SyslogPause(DaemonTestCase):
 
         result = unittest.TestResult()
         Paused().run(result)
-        for d in daemons:
-            self.addCleanup(d.remove)
         self.assertEqual(result.errors, [])
         self.assertEqual([err.splitlines()[-1] for _, err in result.failures], ["AssertionError: failed on purpose"])
+        # kept for an unexpected failure
+        for d in daemons:
+            d.remove()
 
 
 def quoted_source_values(source, name="TLS_OPTIONS"):
