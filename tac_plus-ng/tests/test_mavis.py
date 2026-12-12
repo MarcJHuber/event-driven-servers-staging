@@ -1688,6 +1688,8 @@ class CachedUserRealm(DaemonTestCase):
                                   "profile": "{ password login = clear apw }"}})
         with d.connect(listener="dev") as c:
             c.ascii_login("alice", "apw", data=["new", "new"])
+        # the backend changed the password; the login result is not checked, the daemon can refuse the profile
+        self.assertEqual([(e["result"], e["new_password"]) for e in stub.requests(type="CHPW")], [("ACK", True)])
         stub.set(users={"alice": {"password": "new"}})
         with d.connect(listener="dev") as c:
             self.assertEqual(c.ascii_login("alice", "apw").status_name, "FAIL")
