@@ -170,10 +170,12 @@ while ($in = <>) {
 			endgrent();
 		}
 
-		if (!$authorize_only || $V[AV_A_TACTYPE] eq AV_V_TACTYPE_INFO) {
+		if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_INFO || (!$authorize_only && ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH
+			|| $V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW || $V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHAL))) {
 			$V[AV_A_RESULT] = AV_V_RESULT_OK;
 			$result = MAVIS_FINAL;
 		} else {
+			# this module does not check CHAP, MS-CHAP or MFA: the next module, if any, does; the result stays
 			$result = MAVIS_DOWN;
 		}
 	}

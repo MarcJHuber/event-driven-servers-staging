@@ -851,6 +851,8 @@ struct context {
 	BISTATE(reset_tcp);
 	BISTATE(udp);
 	BISTATE(radius_1_1);
+	BISTATE(dtls_retransmitted);	/* the DTLS timer sent the flight again, no datagram of the peer since */
+	BISTATE(dtls_peer_verified);	/* the address of the DTLS peer is verified: no limit for the flights again */
 	BISTATE(use_tls_psk);
 	BISTATE(tacacs_seen);	/* an earlier packet was TACACS+ */
 	TRISTATE(tls_autodetect);
@@ -1070,7 +1072,7 @@ void context_lru_append(struct context *);
 
 void users_dec(void);
 
-void update_bio(struct context *);
+ssize_t update_bio(struct context *);
 
 ssize_t sendto_spoof(sockaddr_union * from_addr, sockaddr_union * dest_addr, void *buf, size_t len);
 void dump_hex(u_char * data, size_t data_len, char **buf);
