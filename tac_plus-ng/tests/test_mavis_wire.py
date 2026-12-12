@@ -15,11 +15,12 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
 from tactest import (LINUX, DaemonTestCase, Syslog, detect, needs_loopback_net, needs_syslog, prefix,
                      syslog_outside, tacacs)
 from tactest.daemon import sanitizer_env, sanitizers
-from test_mavis import BACKEND, PERMIT
+from test_mavis import BACKEND, PERMIT, worker_leaks
 
 # answers ACK with TACMEMBER admins and a MEMBEROF that a deny rule matches, in a form the wire format cannot
 # carry; argv[1]: "mt" for the framing of external-mt, argv[2]: the form
@@ -713,14 +714,82 @@ os.read(0, 1)
 """
 
 
-class ExternalThrottled(DaemonTestCase):
+class ExternalRequests(DaemonTestCase):
+    """Logins through a tee module, which records each request in self.requests, ahead of external."""
+
+    CONFIG = None
+
+    def login(self, name):
+        with self.d.connect(timeout=20) as c:
+            r = c.pap(name, "pw")
+            return r.status_name, r.server_msg
+
+    LONG_USER = "u" * 65000
+
+    def forget_children(self):
+        """The children of the backend exit on purpose."""
+        self.d.baseline.forget_mavis_children()
+
+    def long_login(self):
+        """A login with a request too long for the buffer of a child: the user of the GETUSER answer and the
+        password of the GETPASS answer each fill a packet."""
+        with self.d.connect(timeout=20) as c:
+            r = c.ascii_login(self.LONG_USER, "p" * 65000, user_in_start=False)
+            return r.status_name, r.server_msg
+
+    def wait_requests(self, *users):
+        """Wait until the requests of these users reached the module."""
+        deadline = time.monotonic() + 10
+        while True:
+            with open(self.requests, "rb") as f:
+                seen = [line[2:].decode() for line in f.read().splitlines() if line.startswith(b"4 ")]
+            if seen == list(users):
+                return
+            self.assertLess(time.monotonic(), deadline, f"requests of {seen}, expected {users}")
+            time.sleep(0.01)
+
+    def wait_read(self, c):
+        """Wait until the daemon read all that was sent on connection c: the request of a packet that the tee
+        module cannot record is then in the module (Linux, IPv4; /proc/net/tcp prints the address in host order)."""
+        def end(addr):
+            return "%08X:%04X" % (struct.unpack("=I", socket.inet_aton(addr[0]))[0], addr[1])
+
+        mine, peer = end(c.sock.getsockname()), end(c.sock.getpeername())
+        deadline = time.monotonic() + 10
+        while True:
+            with open("/proc/net/tcp") as f:
+                queues = {tuple(fields[1:3]): fields[4] for fields in (line.split() for line in f.readlines()[1:])}
+            # tx_queue:rx_queue; the client: nothing to acknowledge; the daemon: nothing to read
+            sent, unread = queues.get((mine, peer), ""), queues.get((peer, mine), "")
+            if sent.startswith("00000000:") and unread.endswith(":00000000"):
+                return
+            self.assertLess(time.monotonic(), deadline, "the daemon did not read the packet")
+            time.sleep(0.01)
+
+    def leave(self, user, *seen):
+        """Send a login of user, close the connection when its request reached the module (after the requests of
+        seen), and wait until the worker closed its end, which cancels the request."""
+        def sockets():
+            return sum(detect.tcp_sockets(pid) for pid in self.d.workers())
+
+        before = sockets()
+        with self.d.connect(timeout=20) as c:
+            c.session().send(tacacs.Packet.authen_start(user=user, data="pw", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                                        version=tacacs.VERSION_ONE))
+            self.wait_requests(*seen, user)
+        deadline = time.monotonic() + 10
+        while sockets() > before:
+            self.assertLess(time.monotonic(), deadline, "the worker did not close the connection")
+            time.sleep(0.01)
+
+
+class ExternalThrottled(ExternalRequests):
     """external answers a request with a backend error while it cannot start a child; it does not keep it.
 
     One child at most, and each child exits at the first byte of a request, so the module starts new children
     until 30 early exits in 30 seconds throttle the respawn.
     """
 
-    CONFIG = None
     ERROR = ("ERROR", "Authentication backend failure.")
     RESPAWN_LIMIT = 30
 
@@ -742,30 +811,10 @@ class ExternalThrottled(DaemonTestCase):
     def release_children(self):
         open(self.release, "w").close()
 
-    def forget_children(self):
-        """The children of the backend exit on purpose."""
-        self.d.baseline.forget_mavis_children()
-
-    def login(self, name):
-        with self.d.connect(timeout=20) as c:
-            r = c.pap(name, "pw")
-            return r.status_name, r.server_msg
-
     def started(self):
         """The number of children the module started."""
         with open(self.starts) as f:
             return len(f.read())
-
-    def wait_requests(self, *users):
-        """Wait until the requests of these users reached the module."""
-        deadline = time.monotonic() + 10
-        while True:
-            with open(self.requests, "rb") as f:
-                seen = [line[2:].decode() for line in f.read().splitlines() if line.startswith(b"4 ")]
-            if seen == list(users):
-                return
-            self.assertLess(time.monotonic(), deadline, f"requests of {seen}, expected {users}")
-            time.sleep(0.01)
 
     def test_throttled_respawn(self):
         self.start()
@@ -784,6 +833,16 @@ class ExternalThrottled(DaemonTestCase):
             with self.subTest(login=i):
                 self.assertEqual(self.login(f"user{i}")[0], "PASS")
         self.assertGreater(self.started(), self.RESPAWN_LIMIT)
+        self.forget_children()
+
+    def test_too_long_request(self):
+        """A too long request that the child did not get does not count as a request of the child: when the child
+        exits at its next request, the respawn throttle counts that exit."""
+        self.start()
+        self.release_children()
+        self.assertEqual(self.long_login(), self.ERROR)
+        self.assertEqual(self.login("first"), self.ERROR)
+        self.assertEqual(self.started(), self.RESPAWN_LIMIT)
         self.forget_children()
 
     def test_queued_request(self):
@@ -805,20 +864,7 @@ class ExternalThrottled(DaemonTestCase):
     def test_canceled_request(self):
         """The request of a client that left gets no answer, also after a respawn moved it to a new child."""
         self.start()
-
-        def sockets():
-            return sum(detect.tcp_sockets(pid) for pid in self.d.workers())
-
-        before = sockets()
-        with self.d.connect(timeout=20) as c:
-            c.session().send(tacacs.Packet.authen_start(user="gone", data="pw", authen_type=tacacs.AUTHEN_TYPE_PAP,
-                                                        version=tacacs.VERSION_ONE))
-            self.wait_requests("gone")
-        # the worker cancels the request when it closes the connection
-        deadline = time.monotonic() + 10
-        while sockets() > before:
-            self.assertLess(time.monotonic(), deadline, "the worker did not close the connection")
-            time.sleep(0.01)
+        self.leave("gone")
         self.release_children()
         deadline = time.monotonic() + 20
         while self.started() < self.RESPAWN_LIMIT:
@@ -855,6 +901,307 @@ class ExternalThrottled(DaemonTestCase):
         self.d.baseline.forget(worker)
 
 
+# a child of the external module that answers ACK to the request of user U when the file release-U or
+# release-all is in the directory argv[1]; it copies the memory map of the module's process to argv[1]/maps.
+# The first child that reads a request of a user "exit..." exits without an answer.
+HELD_BACKEND = r"""
+import os, sys, time
+parent = os.getppid()
+lines = []
+for line in sys.stdin.buffer:
+    if line != b"=\n":
+        lines.append(line.rstrip(b"\n"))
+        continue
+    if os.path.exists("/proc/%d/maps" % parent):
+        with open("/proc/%d/maps" % parent) as src, open(os.path.join(sys.argv[1], "maps"), "w") as dst:
+            dst.write(src.read())
+    av = dict(l.split(b" ", 1) for l in lines)
+    lines = []
+    user = av[b"4"].decode()
+    if user.startswith("exit") and not os.path.exists(os.path.join(sys.argv[1], "exited-" + user)):
+        open(os.path.join(sys.argv[1], "exited-" + user), "w").close()
+        sys.exit(0)
+    release = [os.path.join(sys.argv[1], "release-" + n) for n in (user, "all")]
+    while not any(map(os.path.exists, release)):
+        if os.getppid() != parent:
+            sys.exit(0)
+        time.sleep(0.01)
+    av[b"6"] = b"ACK"
+    sys.stdout.buffer.write(b"".join(b"%s %s\n" % kv for kv in av.items()) + b"=0\n")
+    sys.stdout.buffer.flush()
+"""
+
+
+def leaked_xcallocs(blocks, maps, module="libmavis_external.so"):
+    """The LeakSanitizer reports of an Xcalloc() of module (libmavis_external.so); mavis_drop_in() frees the rest.
+
+    The module is unloaded when the report is made, so its frames have no symbols: maps, the memory map of the
+    process, gives its addresses.
+    """
+    ranges = [tuple(int(a, 16) for a in line.split()[0].split("-")) for line in maps.splitlines()
+              if line.endswith("/" + module)]
+    if not ranges:
+        raise AssertionError(module + " is not in the memory map")
+
+    def from_module(block):
+        m = re.search(r" in XXcalloc .*\n +#\d+ 0x([0-9a-f]+) ", block)
+        return m and any(lo <= int(m.group(1), 16) < hi for lo, hi in ranges)
+    return [b for b in blocks if from_module(b)]
+
+
+class ExternalHeld(ExternalRequests):
+    """external with children that hold each request until the test releases it."""
+
+    PASS = ("PASS", "")
+
+    def start(self, childs, **kw):
+        backend = self.scratch_file("held.py", HELD_BACKEND)
+        self.dir = os.path.dirname(backend)
+        self.requests = self.scratch_file("requests.log", "")
+        self.d = self.start_daemon(f"""
+	mavis module = tee {{ path in = "{self.requests}" }}
+	mavis module = external {{
+		childs min = {childs}
+		childs max = {childs}
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" "{self.dir}"
+	}}
+""" + BACKEND + PERMIT, **kw)
+        self.addCleanup(self.release, "all")
+
+    def release(self, *users):
+        for user in users:
+            open(os.path.join(self.dir, "release-" + user), "w").close()
+
+    def read(self, name):
+        with open(os.path.join(self.dir, name)) as f:
+            return f.read()
+
+    @unittest.skipUnless(LINUX, "TCP sockets of the worker from /proc")
+    def test_canceled_queued_request(self):
+        """A client leaves while its request waits in the backlog: the requests before and after it get answers."""
+        self.start(1)
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.login, "first")
+            self.wait_requests("first")
+            # the only child holds the first request: this one goes to the backlog
+            self.leave("gone", "first")
+            queued = pool.submit(self.login, "queued")
+            self.wait_requests("first", "gone", "queued")
+            self.release("first", "queued")
+            self.assertEqual(first.result(), self.PASS)
+            self.assertEqual(queued.result(), self.PASS)
+
+    @unittest.skipUnless(LINUX, "TCP sockets of the worker from /proc")
+    def test_canceled_twice_at_one_address(self):
+        """Two clients leave one after the other while a child holds the request of each.
+
+        The second session can take the address of the first, so the module finds two children for one address
+        (quarantine_size_mb=0 lets AddressSanitizer reuse it, as the C library does). The answer of the second
+        child must go to no session.
+        """
+        with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "quarantine_size_mb=0"}):
+            self.start(2)
+        self.leave("first")
+        self.leave("second", "first")
+        self.release("second", "after")
+        self.assertEqual(self.login("after"), self.PASS)
+
+    def test_exit_at_a_request_from_the_backlog(self):
+        """A child that exits at a request it took from the backlog after it answered one does not count as a child
+        that exited at its first request: 30 such exits in 30 seconds do not throttle the respawn."""
+        self.start(1)
+        seen = []
+        start = time.monotonic()
+        with ThreadPoolExecutor(2) as pool:
+            for k in range(30):
+                self.release(f"exit{k}")
+                first = pool.submit(self.login, f"first{k}")
+                seen.append(f"first{k}")
+                self.wait_requests(*seen)
+                # the child holds the first request: this one goes to the backlog, and the child exits at it
+                queued = pool.submit(self.login, f"exit{k}")
+                seen.append(f"exit{k}")
+                self.wait_requests(*seen)
+                self.release(f"first{k}")
+                self.assertEqual(first.result(), self.PASS)
+                # a new child answers it
+                self.assertEqual(queued.result(), self.PASS, f"exit {k + 1}")
+        self.forget_children()
+        if time.monotonic() - start >= 30:
+            self.skipTest("the 30 exits took longer than the 30 seconds of the throttle")
+
+    @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
+    def test_answers_free_their_query(self):
+        """The answers of a child and of the backlog free the struct query that carried them to the application."""
+        with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "detect_leaks=1:fast_unwind_on_malloc=0"}):
+            self.start(1, check=False)
+        (worker,) = self.d.workers().items()
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.login, "first")
+            self.wait_requests("first")
+            queued = pool.submit(self.login, "queued")
+            self.wait_requests("first", "queued")
+            self.release("first", "queued")
+            self.assertEqual(first.result(), self.PASS)
+            self.assertEqual(queued.result(), self.PASS)
+        self.assertEqual(leaked_xcallocs(worker_leaks(self, self.d, worker), self.read("maps")), [])
+
+    def test_too_long_request(self):
+        """A request too long for the buffer of a child gets a backend error, and the child stays free."""
+        self.start(1)
+        self.assertEqual(self.long_login(), ("ERROR", "Authentication backend failure."))
+        self.release("after")
+        self.assertEqual(self.login("after"), self.PASS)
+
+    @unittest.skipUnless(LINUX, "TCP queues from /proc")
+    def test_too_long_queued_request(self):
+        """The child takes the request after a too long one from the backlog."""
+        self.start(1)
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.login, "first")
+            self.wait_requests("first")
+            with self.d.connect(timeout=20) as c:
+                s = c.session()
+                self.assertEqual(s.start(user="", authen_type=tacacs.AUTHEN_TYPE_ASCII).status_name, "GETUSER")
+                self.assertEqual(s.cont(self.LONG_USER).status_name, "GETPASS")
+                s.send(tacacs.Packet.authen_continue("p" * 65000))
+                self.wait_read(c)
+                queued = pool.submit(self.login, "queued")
+                self.wait_requests("first", "queued")
+                self.release("first", "queued")
+                r = tacacs.AuthenReply(s.recv())
+            self.assertEqual((r.status_name, r.server_msg), ("ERROR", "Authentication backend failure."))
+            self.assertEqual(first.result(), self.PASS)
+            self.assertEqual(queued.result(), self.PASS)
+
+
+@unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
+class RemoteCanceled(ExternalRequests):
+    """remote with a peer that answers each request; the answer for user "gone" waits until the test releases it."""
+
+    def peer(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(0.1)
+        stop, release, self.gone_answered = threading.Event(), threading.Event(), threading.Event()
+        self.peer_users, held = [], []
+
+        def answer(av, addr):
+            av[b"6"] = b"ACK"
+            sock.sendto(b"".join(b"%s %s\n" % kv for kv in av.items()), addr)
+
+        def serve():
+            while not stop.is_set():
+                if release.is_set() and held:
+                    answer(*held.pop())
+                    self.gone_answered.set()
+                try:
+                    data, addr = sock.recvfrom(65536)
+                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                    continue
+                av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
+                self.peer_users.append(av.get(b"4", b"").decode())
+                if av.get(b"4") == b"gone":
+                    held.append((av, addr))
+                else:
+                    answer(av, addr)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(sock.close)
+        self.addCleanup(t.join)
+        self.addCleanup(stop.set)
+        self.release_gone = release.set
+        return sock.getsockname()[1]
+
+    @unittest.skipUnless(LINUX, "TCP sockets of the worker from /proc")
+    def test_canceled_request_frees_its_query(self):
+        """A client leaves while its request waits for the peer: the cancel frees the struct query, as an answer does.
+
+        The late answer for the canceled request must find no query.
+        """
+        port = self.peer()
+        self.requests = self.scratch_file("requests.log", "")
+        with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "detect_leaks=1:fast_unwind_on_malloc=0"}):
+            self.d = self.start_daemon(f"""
+	mavis module = tee {{ path in = "{self.requests}" }}
+	mavis module = remote {{
+		server {{ address = 127.0.0.1 port = {port} }}
+		timeout = 30
+		tries = 1
+	}}
+""" + BACKEND + PERMIT, check=False)
+        (worker,) = self.d.workers().items()
+        self.leave("gone")
+        # the request was in the module: the peer got it
+        deadline = time.monotonic() + 10
+        while not self.peer_users:
+            self.assertLess(time.monotonic(), deadline, "the peer got no request")
+            time.sleep(0.01)
+        self.assertEqual(self.peer_users, ["gone"])
+        # leave() compares with a count taken before; the worker holds no TCP socket once it closed the connection
+        while detect.tcp_sockets(worker[0]):
+            self.assertLess(time.monotonic(), deadline, "the worker did not close the connection")
+            time.sleep(0.01)
+        # the late answer reaches the worker before the next request
+        self.release_gone()
+        self.assertTrue(self.gone_answered.wait(10), "the peer did not answer gone")
+        self.assertEqual(self.login("after")[0], "PASS")
+        self.assertEqual(self.peer_users, ["gone", "after"])
+        with open("/proc/%d/maps" % worker[0]) as f:
+            maps = f.read()
+        self.assertEqual(leaked_xcallocs(worker_leaks(self, self.d, worker), maps, "libmavis_remote.so"), [])
+
+
+@unittest.skipUnless(os.path.exists(os.path.join(prefix(), "bin", "mavistest")), "no installed mavistest")
+class ExternalWithoutEventLoop(unittest.TestCase):
+    """mavistest calls the external module without an event loop."""
+
+    def mavistest(self, password, env=None):
+        """The exit code and the standard error of mavistest, and the memory map that the child copied."""
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = os.path.join(tmp, "held.py")
+            with open(backend, "w") as f:
+                f.write(HELD_BACKEND)
+            cfg = os.path.join(tmp, "mavistest.cfg")
+            with open(cfg, "w") as f:
+                f.write(f"""id = test {{
+	mavis module = external {{
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" "{tmp}"
+	}}
+}}
+""")
+            open(os.path.join(tmp, "release-alice"), "w").close()
+            p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice", password],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30, check=False,
+                               env=sanitizer_env() if env is None else env)
+            maps = os.path.join(tmp, "maps")
+            with open(maps) if os.path.exists(maps) else open(os.devnull) as f:
+                return p.returncode, p.stderr.decode(), f.read()
+
+    def assert_result(self, password, result):
+        code, out, _ = self.mavistest(password)
+        self.assertRegex(out, r"\nOutput attribute-value-pairs:\n(.*\n)*RESULT +%s\n" % result)
+        self.assertEqual(code, 0, out)
+
+    def test_answer(self):
+        self.assert_result("pw", "ACK")
+
+    def test_too_long_request(self):
+        """A request too long for the buffer of the child is a backend error, not a wait without end."""
+        self.assert_result("p" * 70000, "ERR")
+
+    @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
+    def test_answer_frees_its_query(self):
+        env = sanitizer_env()
+        env["ASAN_OPTIONS"] += ":detect_leaks=1:fast_unwind_on_malloc=0"
+        _, report, maps = self.mavistest("pw", env=env)
+        # a complete, symbolized report has the leaks of the configuration
+        for text in ("ERROR: LeakSanitizer", " in main ", "SUMMARY: AddressSanitizer"):
+            self.assertIn(text, report)
+        self.assertEqual(leaked_xcallocs(re.split(r"\n(?=(?:Direct|Indirect) leak)", report), maps), [])
+
+
 LIBMAVIS = os.path.join(prefix(), "lib", "libmavis.so")
 AV_A_MEMBEROF, AV_A_RESULT, AV_A_SERIAL, AV_A_TACMEMBER, AV_A_ARRAYSIZE = 1, 6, 21, 47, 56
 
@@ -881,6 +1228,92 @@ text = b"6 ACK\n%d x\n100 x\n2000 x\n21 s1\n" % int(sys.argv[2])
 lib.av_char_to_array(ac, ctypes.create_string_buffer(text), fds)
 print([(i, lib.av_get(ac, i)) for i in range(int(sys.argv[2])) if lib.av_get(ac, i) is not None])
 """
+
+
+# argv[2] "pop": three timers that are due, in the order 1, 2, 3; the callback of timer 1 removes timer 2.
+# "again": timers 1 and 2; the callback of timer 1 sets timer 2 again to now, then adds timer 5 10 ms later.
+# "far": no due timer. Then timer 4 follows, in 100 s ("far": in argv[3] s and argv[4] us, added in the second half
+# of a second, so that a sum of the microseconds above 1 s moves to the seconds). Each callback removes its own timer.
+# Prints the timers that ran and the poll timeout of two io_sched_exec() calls.
+NEXT_TIMER = r"""
+import ctypes, sys, time
+lib = ctypes.CDLL(sys.argv[1])
+lib.io_init.restype = ctypes.c_void_p
+lib.io_sched_add.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long, ctypes.c_long)
+lib.io_sched_pop.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+lib.io_sched_pop.restype = ctypes.c_void_p
+lib.io_sched_drop.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+lib.io_sched_exec.argtypes = (ctypes.c_void_p,)
+io = lib.io_init()
+ran = []
+
+@ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int)
+def timer(data, cur):
+    ran.append(data)
+    lib.io_sched_drop(io, data)
+    if data == 1 and sys.argv[2] == "pop":
+        lib.io_sched_pop(io, 2)
+    elif data == 1:
+        lib.io_sched_add(io, 2, timer, 0, 0)
+        time.sleep(0.01)
+        lib.io_sched_add(io, 5, timer, 100, 0)
+
+for data, usec in {"pop": ((1, 0), (2, 1000), (3, 2000)), "again": ((1, 0), (2, 1000)), "far": ()}[sys.argv[2]]:
+    lib.io_sched_add(io, data, timer, 0, usec)
+time.sleep(0.05)
+if sys.argv[2] == "far":
+    while not 0.6 < time.time() % 1 < 0.9:
+        time.sleep(0.01)
+# io_sched_add() sets io_now, which io_sched_exec() compares the timers with
+lib.io_sched_add(io, 4, timer, *(map(int, sys.argv[3:5]) if sys.argv[2] == "far" else (100, 0)))
+first = lib.io_sched_exec(io)
+print(ran, first, lib.io_sched_exec(io))
+"""
+
+
+@unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
+@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
+                 "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; the daemon tests use it")
+@unittest.skipUnless(ctypes.sizeof(ctypes.c_long) == 8, "io_sched_add() takes a time_t, which is a long only on LP64")
+class TimerCallbacks(unittest.TestCase):
+    """io_sched_exec() of the installed libmavis.so, which runs the timers of the daemon and of its MAVIS modules."""
+
+    def next_timer(self, mode, *args):
+        """The timers that ran, and the poll timeouts of the two passes."""
+        p = subprocess.run([sys.executable, "-c", NEXT_TIMER, LIBMAVIS, mode, *map(str, args)], stdout=subprocess.PIPE,
+                           timeout=30, check=True)
+        ran, first, second = p.stdout.decode().rsplit(" ", 2)
+        return ran, int(first), int(second)
+
+    def test_callback_removes_the_next_timer(self):
+        """A timer callback that removes the next timer does not stop the timers after it."""
+        ran, first, _ = self.next_timer("pop")
+        self.assertEqual(ran, "[1, 3]")
+        # no timer that is due is left: the next one is timer 4, in 100 s
+        self.assertGreater(first, 90000)
+
+    def test_callback_sets_the_next_timer_again(self):
+        """A due timer that a callback sets again and the pass leaves behind gives a poll timeout of at least 0,
+        not a negative one, which makes poll() wait without end."""
+        ran, first, second = self.next_timer("again")
+        self.assertGreaterEqual(first, 0)
+        self.assertEqual(ran, "[1, 2]")
+        self.assertGreater(second, 90000)
+
+    def test_far_timer(self):
+        """A timer more than INT_MAX ms ahead gives the longest poll timeout, not 0 (a poll without wait)."""
+        for seconds in (30 * 86400, 10**16):
+            with self.subTest(seconds=seconds):
+                ran, first, _ = self.next_timer("far", seconds, 0)
+                self.assertEqual(ran, "[]")
+                self.assertEqual(first, 2**31 - 1)
+
+    def test_timer_below_int_max(self):
+        """A timer whose timeout fits in an int gets it in full, also with more than INT_MAX / 1000 seconds and a
+        negative difference of the microseconds."""
+        for seconds, usec in ((2147482, 0), (2147483, 500000)):
+            with self.subTest(seconds=seconds, usec=usec):
+                self.assertEqual(self.next_timer("far", seconds, usec)[1], 1 + seconds * 1000 + usec // 1000)
 
 
 @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
