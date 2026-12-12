@@ -43,8 +43,8 @@ import unittest
 
 from tactest import (LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, Syslog, detect, needs_loopback_net,
                      needs_syslog, needs_unix_diag, needs_wchan, syslog_outside, wchan)
-from tactest.daemon import (STOP_TIMEOUT, DaemonError, alive, connections, cpu_seconds, free_port, proc_stat, sigstop,
-                            spawnd_queue)
+from tactest.daemon import (STOP_TIMEOUT, DaemonError, alive, connections, cpu_seconds, free_port, proc_stat,
+                            signal_masks, sigstop, spawnd_queue)
 from tactest.tacacs import HEADER_LEN
 
 POLICY = """
@@ -722,13 +722,6 @@ class WorkerConfigurationError(DaemonTestCase):
         d = self.start_daemon(POLICY, check=False)
         good = d.config_text()
         self.break_and_fix(d, d.cfg, good.replace("ruleset {", "no such directive\n\truleset {", 1), good)
-
-
-def signal_masks(pid):
-    """ShdPnd (the signals that wait for the process), SigBlk (blocked) and SigCgt (caught) of pid, as bit masks."""
-    with open("/proc/%d/status" % pid) as f:
-        fields = (line.split() for line in f if line.startswith(("ShdPnd:", "SigBlk:", "SigCgt:")))
-        return {name.rstrip(":"): int(mask, 16) for name, mask in fields}
 
 
 def pending(pid):
