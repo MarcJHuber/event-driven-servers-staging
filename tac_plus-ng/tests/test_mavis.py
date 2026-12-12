@@ -726,10 +726,19 @@ class MavisDaclInTheSessionRealm(DaemonTestCase):
         self.assertEqual(code, "Access-Accept")
         self.assertIn(b"permit ip any any", vsa)
         self.assertNotIn(b"deny ip any any", vsa)
-        # the child keeps its cached answer
+        # a NOTFOUND answer: the child uses its cached answer, not the static dACL of the parent
+        stub.set(dacls={})
         code, vsa = download_dacl_at(self, "child")
         self.assertEqual(code, "Access-Accept")
         self.assertIn(b"deny ip any any", vsa)
+        self.assertEqual([(e["realm"], e["result"]) for e in stub.requests(type="DACL")],
+                         [("child", "ACK"), ("child", "NOTFOUND")])
+        # a new ACK answer replaces the cached answer
+        stub.set(dacls={"demoacl": '{ data = "permit udp any any" }'})
+        code, vsa = download_dacl_at(self, "child")
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"permit udp any any", vsa)
+        self.assertNotIn(b"deny ip any any", vsa)
 
 
 class EnableAfterCacheExpiry(DaemonTestCase):

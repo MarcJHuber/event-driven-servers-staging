@@ -5505,7 +5505,9 @@ mavis module external {
       <para>which will instruct the device to query for that ACL via RADIUS.</para>
       <para>The device will see the  <literal>demoacl</literal> portion as something like <literal>#ACSACL#demoacl-00bc614e</literal>, where the suffix is, in hexadecimal, either the manually set version number (<literal>version = 12345678</literal>, that is 0x00bc614e) or the first 4 bytes of the ACL MD5 checksum. The version is always printed as 8 hex digits, never in decimal.</para>
       <para>MAVIS support is there, too. One of the demo scripts (<literal>mavis_tacplus-ng-demo-database.pl</literal>) shows how to handle that.
-        The daemon caches a dACL from MAVIS in the session realm, for the <literal>mavis cache timeout</literal> of that realm.
+        The daemon caches a dACL from MAVIS in the session realm. The <literal>mavis cache timeout</literal> of that realm is the lifetime of the cached entry.
+        When the session realm uses MAVIS, each dACL download asks MAVIS first, also when a cached entry is still valid.
+        An ACK answer replaces the cached entry immediately. When MAVIS does not answer with ACK, the daemon uses the cached entry until it expires.
         A dACL of the configuration with the same name in the session realm takes precedence over the MAVIS answer.
         The MAVIS answer does not change the dACLs of a parent realm.</para>
       <para>No syntax checking is done for the <literal>data</literal> argument. If you mess up on that then the device will likely reject the connection.</para>
