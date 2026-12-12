@@ -440,6 +440,8 @@ void update_bio(struct context *ctx)
 }
 #endif
 
+static rb_tree_t *conn_id_to_ctx = NULL;
+
 void cleanup(struct context *ctx, int cur __attribute__((unused)))
 {
 #ifdef WITH_SSL
@@ -462,6 +464,8 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
     }
 
     log_exec(NULL, ctx, S_connection, io_now.tv_sec);
+
+    RB_search_and_delete(conn_id_to_ctx, ctx);
 
     io_sched_drop(ctx->io, ctx);
     if (ctx->reset_tcp) {
@@ -1818,6 +1822,15 @@ static void report_tls_refused(struct context *ctx)
 }
 #endif
 
+static int compare_ctx_conn_id(const void *a, const void *b)
+{
+    if (((struct context *) a)->conn_id < ((struct context *) b)->conn_id)
+	return -1;
+    if (((struct context *) a)->conn_id > ((struct context *) b)->conn_id)
+	return +1;
+    return 0;
+}
+
 static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, sockaddr_union *device_addr, u_char *inject_buf, size_t inject_len)
 {
     fcntl(s, F_SETFD, FD_CLOEXEC);
@@ -1840,6 +1853,13 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 
     tac_realm *r = set_sd_realm(s, sd_ext);
     struct context *ctx = new_context(common_data.io, r);
+    if (sd_ext->sd.type == SCM_UDPDATA) {
+	ctx->conn_id = sd_ext->sd_udp.conn_id;
+	if (!conn_id_to_ctx) {
+	    conn_id_to_ctx = RB_tree_new(compare_ctx_conn_id, NULL);
+	    RB_insert(conn_id_to_ctx, ctx);
+	}
+    }
 
     char *proxy_addr_ascii = NULL;
     size_t proxy_addr_ascii_len = 0;
@@ -1904,9 +1924,9 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 #endif
     if (inject_buf) {
 	ctx->udp = BISTATE_YES;
-	ctx->inject_buf = mem_alloc(ctx->mem, INJECT_BUF_SIZE);
-	memcpy(ctx->inject_buf, inject_buf, inject_len);
-	ctx->inject_len = inject_len;
+	ctx->inject_buf = mem_alloc(ctx->mem, sizeof(struct inject_buffer));
+	memcpy(ctx->inject_buf->data, inject_buf, inject_len);
+	ctx->inject_buf->len = inject_len;
     }
 
     if (ctx->use_tls == BISTATE_NO && h && !h->key)
@@ -1986,22 +2006,27 @@ ssize_t recv_inject(struct context *ctx, void *buf, size_t len, int flags, enum 
     errno = 0;
 
     if (ctx->inject_buf) {
-	if (!ctx->inject_len) {
-	    res = Recv(ctx->sock, ctx->inject_buf, INJECT_BUF_SIZE, 0);
+	if (!ctx->inject_buf->len) {
+	    res = Recv(ctx->sock, ctx->inject_buf->data, INJECT_BUF_SIZE, 0);
 	    if (res > -1)
-		ctx->inject_len = res;
+		ctx->inject_buf->len = res;
 	}
-	if (ctx->inject_len == ctx->inject_off)
+	if (ctx->inject_buf->len == ctx->inject_buf->off)
 	    res = 0;
-	else if (ctx->inject_len > ctx->inject_off) {
-	    if (ctx->inject_len - ctx->inject_off < len)
-		len = ctx->inject_len - ctx->inject_off;
-	    memcpy(buf, ctx->inject_buf + ctx->inject_off, len);
+	else if (ctx->inject_buf->len > ctx->inject_buf->off) {
+	    if (ctx->inject_buf->len - ctx->inject_buf->off < len)
+		len = ctx->inject_buf->len - ctx->inject_buf->off;
+	    memcpy(buf, ctx->inject_buf->data + ctx->inject_buf->off, len);
 	    res = len;
 	    if (!(flags & MSG_PEEK))
-		ctx->inject_off += len;
-	    if (ctx->inject_off == ctx->inject_len)
-		ctx->inject_off = ctx->inject_len = 0;
+		ctx->inject_buf->off += len;
+	    if (ctx->inject_buf->off == ctx->inject_buf->len)
+		ctx->inject_buf->off = ctx->inject_buf->len = 0;
+	    if (!ctx->inject_buf->len && ctx->inject_buf->next) {
+		struct inject_buffer *next = ctx->inject_buf->next;
+		mem_free(ctx->mem, &ctx->inject_buf);
+		ctx->inject_buf = next;
+	    }
 	}
     } else
 	res = Recv(ctx->sock, buf, len, flags);
@@ -2277,7 +2302,7 @@ static int set_dtls_bio(struct context *ctx)
 {
     BIO *rbio = BIO_new(BIO_s_mem());
     BIO *wbio = BIO_new_socket(ctx->sock, BIO_NOCLOSE);
-    if (!rbio || !wbio || BIO_write(rbio, ctx->inject_buf, (int) ctx->inject_len) != (int) ctx->inject_len) {
+    if (!rbio || !wbio || BIO_write(rbio, ctx->inject_buf, (int) ctx->inject_buf->len) != (int) ctx->inject_buf->len) {
 	BIO_free(rbio);
 	BIO_free(wbio);
 	return 0;
@@ -2462,6 +2487,21 @@ static int udp_dtls_after_tls_error(struct scm_data_udp *sd, tac_realm *r)
 }
 #endif
 
+static void inject_data(struct context *ctx, u_char *inject_buf, size_t inject_len)
+{
+    struct inject_buffer **b = &ctx->inject_buf;
+    int count = 0;
+    while (*b) {
+	b = &((*b)->next);
+	count++;
+    }
+    if (count > 10)
+	return;
+    *b = mem_alloc(ctx->mem, sizeof(struct inject_buffer));
+    memcpy(ctx->inject_buf->data, inject_buf, inject_len);
+    (*b)->len = inject_len;
+}
+
 static void accept_control(struct context *ctx, int cur)
 {
     int s = -1;
@@ -2476,6 +2516,8 @@ static void accept_control(struct context *ctx, int cur)
 	cleanup_spawnd(ctx, cur);
 	return;
     }
+
+    ctx->conn_id = u.sd_udp.conn_id;
 
     if (config.dscp && (s > -1)) {
 	// One of those will fail, but never mind ...
@@ -2492,6 +2534,23 @@ static void accept_control(struct context *ctx, int cur)
     switch (u.sd.type) {
     case SCM_MAY_DIE:
 	cleanup_spawnd(ctx, cur);
+	return;
+    case SCM_LATE_UDPDATA:
+	if (rad_dict_initialized()) {
+	    rad_pak_hdr *hdr = (rad_pak_hdr *) (&u.sd_udp.data);
+	    sd_ext.sd_udp = u.sd_udp;
+	    set_sd_realm(s, &sd_ext);
+	    if (u.sd_udp.data_len == ntohs(hdr->length)) {
+		if (u.sd_udp.data_len == ntohs(hdr->length) || udp_is_dtls(&u.sd_udp, sd_ext.realm)) {
+		    struct context tmp_ctx = { .conn_id = sd_ext.sd_udp.conn_id };
+		    rb_node_t *rbn = RB_search(conn_id_to_ctx, &tmp_ctx);
+		    if (rbn) {
+			struct context *found_ctx = RB_payload(rbn, struct context *);
+			inject_data(found_ctx, u.sd_udp.data, u.sd_udp.data_len);
+		    }
+		}
+	    }
+	}
 	return;
     case SCM_UDPDATA:
 	if (rad_dict_initialized()) {

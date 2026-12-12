@@ -21,6 +21,7 @@ struct track {
 #define MD5_DIGEST_SIZE 16
     u_char digest[MD5_DIGEST_SIZE];
     int i;
+    int conn_id;
     time_t expires;
     struct track *lru_prev;
     struct track *lru_next;
@@ -103,13 +104,15 @@ static struct track *alloc_track(struct track_data *data)
     return track;
 }
 
-static int tracking_lookup(struct track_data *data, u_char *digest)
+static int tracking_lookup(struct track_data *data, u_char *digest, int *conn_id)
 {
     if (data->db) {
 	struct track t, *tp;
 	memcpy(&t.digest, digest, MD5_DIGEST_SIZE);
 	if ((tp = RB_lookup(data->db, &t))) {
 	    track_lru_append(data, tp);
+	    if (conn_id)
+		*conn_id = tp->conn_id;
 	    return tp->i;
 	}
     }
@@ -147,7 +150,7 @@ void spawnd_adjust_tracking(int old, int new)
 	spawnd_adjust_tracking_one(&spawnd_data.track_data, old, new);
 }
 
-static void tracking_register(struct track_data *data, u_char *digest, int i)
+static void tracking_register(struct track_data *data, u_char *digest, int i, int conn_id)
 {
     if (data->tracking_period < 1)
 	return;
@@ -164,6 +167,52 @@ static void tracking_register(struct track_data *data, u_char *digest, int i)
 	RB_insert(data->db, tp);
     }
     tp->i = i;
+    tp->conn_id = conn_id;
+}
+
+static void calc_hash(u_char *digest, sockaddr_union *src, sockaddr_union *local, enum token token)
+{
+    struct iovec iov[5];
+    size_t iov_len = 0;
+    u_char u = (token == S_udp) ? IPPROTO_UDP : IPPROTO_TCP;
+    // cover source address
+    switch (src->sa.sa_family) {
+#ifdef AF_INET
+    case AF_INET:
+	iov[iov_len].iov_base = &src->sin.sin_addr;
+	iov[iov_len++].iov_len = 4;
+	if (token == S_udp) { // cover source port for UDP only
+	    iov[iov_len].iov_base = &src->sin.sin_port;
+	    iov[iov_len++].iov_len = 2;
+	}
+	iov[iov_len].iov_base = &local->sin.sin_addr;
+	iov[iov_len++].iov_len = 4;
+	iov[iov_len].iov_base = &local->sin.sin_port;
+	iov[iov_len++].iov_len = 2;
+	iov[iov_len].iov_base = &u;
+	iov[iov_len++].iov_len = 1;
+	break;
+#endif
+#ifdef AF_INET6
+    case AF_INET6:
+	iov[iov_len].iov_base = &src->sin6.sin6_addr;
+	iov[iov_len++].iov_len = 16;
+	if (token == S_udp) { // cover source port for UDP only
+	    iov[iov_len].iov_base = &src->sin6.sin6_port;
+	    iov[iov_len++].iov_len = 2;
+	}
+	iov[iov_len].iov_base = &local->sin6.sin6_addr;
+	iov[iov_len++].iov_len = 4;
+	iov[iov_len].iov_base = &local->sin6.sin6_port;
+	iov[iov_len++].iov_len = 2;
+	iov[iov_len].iov_base = &u;
+	iov[iov_len++].iov_len = 1;
+	break;
+#endif
+    default:
+	;
+    }
+    md5v(digest, sizeof(digest), iov, iov_len);
 }
 
 void spawnd_accepted(struct spawnd_context *ctx, int cur)
@@ -176,8 +225,11 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
     struct in6_addr addr;
     struct scm_data_accept *sd = NULL;
     struct scm_data_udp *sd_udp = NULL;
+    int udp_worker = -1;
 
     DebugIn(DEBUG_NET);
+
+    sockaddr_union local_su = {.sa.sa_family = sa.sa.sa_family };
 
     if (ctx->socktype == SOCK_DGRAM) {
 
@@ -204,8 +256,6 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	    DebugOut(DEBUG_NET);
 	    return;
 	}
-
-	sockaddr_union local_su = {.sa.sa_family = sa.sa.sa_family };
 
 	for (struct cmsghdr * cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
 #ifdef IP_PKTINFO
@@ -248,6 +298,18 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	sd_udp->tls_versions = ctx->dtls_versions;
 	sd_udp->aaa_protocol = ctx->aaa_protocol;
 	memcpy(sd_udp->realm, ctx->tag, SCM_REALM_SIZE);
+
+	u_char digest[MD5_DIGEST_SIZE];
+	calc_hash(digest, &local_su, &sa, S_udp);
+	udp_worker = tracking_lookup(&ctx->udp_track_data, digest, &sd_udp->conn_id);
+	if ((udp_worker > -1)) {
+	    sd_udp->type = SCM_LATE_UDPDATA;
+	    res = common_data.scm_send_msg(spawnd_data.server_arr[udp_worker]->fn, (struct scm_data *) sd_udp, s);
+	    DebugOut(DEBUG_NET);
+	    return;
+	}
+	static int conn_id = 0;
+	sd_udp->conn_id = conn_id++;
 	s = socket(sa.sa.sa_family, SOCK_DGRAM, 0);
 	// As for accepted TCP sockets: must not be inherited by a server spawned before it is handed over.
 	fcntl(s, F_SETFD, fcntl(s, F_GETFD, 0) | FD_CLOEXEC);
@@ -272,6 +334,7 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	    DebugOut(DEBUG_NET);
 	    return;
 	}
+
 	if (su_bind(s, &local_su) || su_connect(s, &sa)) {
 	    char buf[INET6_ADDRSTRLEN];
 	    logerr("UDP reply socket for %s (%s:%d)", su_ntoa(&sa, buf, (socklen_t) sizeof(buf)), __FILE__, __LINE__);
@@ -293,6 +356,9 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	    DebugOut(DEBUG_NET);
 	    return;
 	}
+
+	socklen_t local_su_len = sizeof(local_su);
+	getpeername(s, &local_su.sa, &local_su_len);
 
 	if (!spawnd_acl_check(&sa)) {
 	    char buf[INET6_ADDRSTRLEN];
@@ -364,63 +430,16 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
     if (common_data.singleprocess)
 	common_data.scm_send_msg(-1, sd ? (struct scm_data *) sd : (struct scm_data *) sd_udp, s);
     else {
+	if (udp_worker > -1 && udp_worker < common_data.users_max) {
+	    common_data.scm_send_msg(spawnd_data.server_arr[udp_worker]->fn, (struct scm_data *) sd_udp, -1);
+	    return;
+	}
 	struct track_data *track_data = (ctx->track_data.tracking_period > 0) ? &ctx->track_data : &spawnd_data.track_data;
-	struct iovec iov[5];
-	size_t iov_len = 0;
-	// cover source address
-	switch (sa.sa.sa_family) {
-#ifdef AF_INET
-	case AF_INET:
-	    iov[iov_len].iov_base = &sa.sin.sin_addr;
-	    iov[iov_len++].iov_len = 4;
-	    break;
-#endif
-#ifdef AF_INET6
-	case AF_INET6:
-	    iov[iov_len].iov_base = &sa.sin6.sin6_addr;
-	    iov[iov_len++].iov_len = 16;
-	    break;
-#endif
-	default:
-	    ;
-	}
-	// cover destination port
-	iov[iov_len].iov_base = &ctx->port;
-	iov[iov_len++].iov_len = sizeof(ctx->port);
-	// u is hashed by md5v() below, so it has to outlive the if/else
-	u_char u;
-	if (sd) {
-	    // TCP: cover protocol
-	    u = IPPROTO_TCP;
-	    iov[iov_len].iov_base = &u;
-	    iov[iov_len++].iov_len = 1;
-	} else {
-	    // UDP: cover protocol and source port
-	    u = IPPROTO_UDP;
-	    iov[iov_len].iov_base = &u;
-	    iov[iov_len++].iov_len = 1;
-	    switch (sa.sa.sa_family) {
-#ifdef AF_INET
-	    case AF_INET:
-		iov[iov_len].iov_base = &sa.sin.sin_port;
-		iov[iov_len++].iov_len = sizeof(sa.sin.sin_port);
-		break;
-#endif
-#ifdef AF_INET6
-	    case AF_INET6:
-		iov[iov_len].iov_base = &sa.sin6.sin6_port;
-		iov[iov_len++].iov_len = sizeof(sa.sin6.sin6_port);;
-		break;
-#endif
-	    default:
-		;
-	    }
-	}
-
+	struct track_data *udp_track_data = &ctx->udp_track_data;
 	u_char digest[MD5_DIGEST_SIZE];
-	md5v(digest, sizeof(digest), iov, iov_len);
+	calc_hash(digest, &local_su, &sa, sd ? S_tcp : S_udp);
 
-	min_i = tracking_lookup(track_data, digest);
+	min_i = tracking_lookup(track_data, digest, NULL);
 	do {
 	    min = common_data.users_max;
 	    // A server told it may die (SCM_MAY_DIE) exits as soon as it is idle,
@@ -479,7 +498,9 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 		}
 		min_i = -1;
 	    } else if (track_data->tracking_period > 0)
-		tracking_register(track_data, digest, min_i);
+		tracking_register(track_data, digest, min_i, 0);
+	    if (sd_udp)
+		tracking_register(udp_track_data, digest, min_i, sd_udp->conn_id);
 	}
 	while (res);
 

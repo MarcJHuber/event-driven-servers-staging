@@ -200,6 +200,7 @@ struct spawnd_context *spawnd_new_context(struct io_context *io)
     c->keepintvl = -1;
     c->keepcnt = -1;
     c->keepidle = -1;
+    c->udp_track_data.tracking_period = 1;
     return c;
 }
 
