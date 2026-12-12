@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 207ebe0b990dc4f62b8eaa6c5055f99b1da9623e $
+   $Id: ee85c38dc5097e1fe93a2ad44887e80cf88875cb $
      __________________________________________________________
 
    Table of Contents
@@ -517,6 +517,20 @@ cache expire FTP = 0
    An answer has one line for each attribute: the attribute
    number, a blank and the value. A backend writes a LF in a value
    as a CR.
+
+   tac_plus-ng uses the user data of an answer only if RESULT is
+   ACK. The user data is TACPROFILE, TACMEMBER, SSHKEY,
+   SSHKEYHASH, SSHKEYID, VERDICT, PASSWORD_MUSTCHANGE,
+   PASSWORD_EXPIRY, PASSWORD_ONESHOT, CHALLENGE and the MS-CHAP
+   key in PASSWORD. For a host or a DACL, it uses TACPROFILE only
+   from an ACK answer. From a user answer with NAK, ERR or NFD, it
+   uses none of the user data, and it uses USER_RESPONSE as the
+   message to the user. For a fallback-only user, it does not use
+   the USER_RESPONSE of an ERR answer. The list check above
+   applies to each answer. Thus, in an answer that is not ACK, a
+   backend sends only RESULT and, if necessary, USER_RESPONSE. It
+   does not send groups or a profile from a lookup that did not
+   complete.
 
    The external, external-mt and remote modules check each answer.
    An answer is malformed if it:
