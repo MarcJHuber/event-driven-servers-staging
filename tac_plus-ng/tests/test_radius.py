@@ -384,6 +384,7 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tcleanup interval = 30\n\tretire timeout = 15\n"
                               + backend + policy, udp=True, debug=1 << 20)
         (old,) = d.workers()    # periodics() at 30 s (retire timeout), 60 s and 90 s
+        time.sleep(10)  # the check of the context at 70 s: 10 s from each periodics()
         for pid in d.descendants():     # the old worker and its MAVIS child exit
             d.baseline.forget(pid)
         stub = Stub(d)
