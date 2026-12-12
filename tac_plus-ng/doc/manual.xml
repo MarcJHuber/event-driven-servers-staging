@@ -5511,7 +5511,7 @@ mavis module external {
         <literal>user backend = mavis</literal> and the daemon selects a MAVIS module for the lookup
         (the module of the session realm or of a parent realm, subject to <literal>mavis backend acl</literal>).
         An ACK answer removes the cached entry immediately. A valid dACL in the ACK answer becomes the new cached entry.
-        When MAVIS does not answer with ACK, the daemon uses the cached entry until it expires. A malformed answer rejects the request.
+        When MAVIS does not answer with ACK, the daemon uses the cached entry until it expires. An answer with a malformed list attribute (for example <literal>TACMEMBER</literal>) rejects the request.
         A dACL of the configuration with the same name in the session realm takes precedence over the MAVIS answer.
         The MAVIS answer does not change the dACLs of a parent realm.</para>
       <para>No syntax checking is done for the <literal>data</literal> argument. If you mess up on that then the device will likely reject the connection.</para>
