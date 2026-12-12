@@ -1766,6 +1766,49 @@ SHELL_BY_GROUP = """
 """
 
 
+class NonAckAnswerAttributes(DaemonTestCase):
+    """A NAK or ERR answer with TACMEMBER and TACPROFILE: the daemon uses them only from an ACK (doc: external module)."""
+
+    CONFIG = Stub.module(childs=(1, 1), script="""
+		script out {
+			if ($$USER =~ /nak/) set $$RESULT = NAK
+			if ($$USER =~ /err/) set $$RESULT = ERR
+		}
+""") + BACKEND + """
+	group admins { }
+	profile shell15 {
+		script { if (service == shell) { set priv-lvl = 15 permit } }
+	}
+	ruleset {
+		rule { script { if (member == admins) { profile = shell15 permit } } }
+		rule { script { permit } }
+	}
+"""
+
+    PROFILE = "{ profile { script { if (service == shell) { set priv-lvl = 7 permit } } } }"
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+        users = {}
+        for result in ("ack", "nak", "err"):
+            users["grp-" + result] = {"password": "pw", "member": ["admins"]}
+            users["prof-" + result] = {"password": "pw", "profile": self.PROFILE}
+        self.stub.set(users=users)
+
+    def test_profile_attributes_of_a_non_ack_answer_do_not_apply(self):
+        for user, login, author in (("grp-ack", "PASS", ("PASS_ADD", ["priv-lvl=15"])),
+                                    ("prof-ack", "PASS", ("PASS_ADD", ["priv-lvl=7"])),
+                                    ("grp-nak", "FAIL", ("FAIL", [])), ("prof-nak", "FAIL", ("FAIL", [])),
+                                    ("grp-err", "ERROR", ("ERROR", [])), ("prof-err", "ERROR", ("ERROR", []))):
+            with self.subTest(user=user):
+                self.assertEqual(self.connect().pap(user, "pw").status_name, login)
+                r = self.connect().author(user, ["service=shell", "cmd="])
+                self.assertEqual((r.status_name, r.args), author)
+        self.assertEqual({(e["user"], e["result"]) for e in self.stub.requests()},
+                         {(u, "ACK") for r in ("ack", "nak", "err") for u in ("grp-" + r, "prof-" + r)})
+
+
 # external-mt: ACK to each request; AUTH without IPADDR, and with PASSWORD_MUSTCHANGE once argv[1] exists
 MT_NAME_BACKEND = r"""
 import os, struct, sys
