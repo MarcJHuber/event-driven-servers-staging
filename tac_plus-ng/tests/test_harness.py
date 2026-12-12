@@ -1168,6 +1168,24 @@ class BsdListeners(unittest.TestCase):
         self.assertEqual(daemon.netstat_udp(rows, "127.0.0.3", 1812), [])
 
 
+@unittest.skipUnless(LINUX, "process state from /proc")
+class Sigstop(unittest.TestCase):
+    """sigstop() returns only when the process is stopped, and fails for a process that is gone."""
+
+    def test_returns_when_stopped(self):
+        p = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        daemon.sigstop(p.pid)
+        self.assertEqual(proc_stat(p.pid)[0], "T")
+
+    def test_process_gone(self):
+        p = subprocess.Popen(["true"])
+        p.wait()
+        with self.assertRaises(ProcessLookupError):
+            daemon.sigstop(p.pid)
+
+
 class ScratchFiles(unittest.TestCase):
     """A failed test keeps its scratch files, also when run() makes its own result."""
 
