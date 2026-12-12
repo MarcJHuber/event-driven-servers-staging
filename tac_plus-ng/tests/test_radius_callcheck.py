@@ -498,3 +498,56 @@ class EndpointBackendInAChildRealm(CallCheckCase):
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("MAB", "ACK")])
         self.assertEqual(r.code_name, "Access-Accept", r)
         self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
+
+
+# the shortest MAVIS cache period of a realm: a shorter value turns the cache off
+CACHE_PERIOD = 11
+
+
+def wait_until_expired(answered):
+    """Wait until an endpoint that the daemon cached before time.time() == answered is expired.
+
+    The daemon uses the entry while its clock in whole seconds is not later
+    than the second of the answer plus CACHE_PERIOD. The cache period has a
+    minimum of 11 s, and the daemon gives no signal for the expiry. Thus
+    the test waits on the clock.
+    """
+    deadline = int(answered) + CACHE_PERIOD + 1 + 0.1
+    time.sleep(max(0.0, deadline - time.time()))
+
+
+@needs_loopback_net
+class ExpiredEndpointInARealmWithoutUsers(CallCheckCase):
+    """A cached MAB endpoint expires before the cleanup run, in a child realm without users.
+
+    The harness adds a user to the top realm, so the device is in a child
+    realm. "cleanup interval" is long, so only the request finds the
+    expired entry.
+    """
+
+    CONFIG = Stub.module() + f"""
+	cleanup interval = 600
+	endpoint backend = mavis
+	mavis cache timeout = {CACHE_PERIOD}
+""" + child_realm("""
+		ruleset {
+			rule { script { permit } }
+		}
+""") + PERMIT
+
+    def test_expired_endpoint_asks_the_backend_again(self):
+        """MAB after the expiry gets Access-Accept from a new backend request, and the worker stays alive."""
+        stub = Stub(self.daemon)
+        user = MAC.replace(":", "")
+        stub.set(users={user: {"profile": "{ %s }" % vlan_profile(1234)}}, result={"MAB": "ACK"})
+        r = mab(self.radius(SECRET))
+        answered = time.time()
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        r = mab(self.radius(SECRET))
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(stub.count(), 1, "the second MAB did not use the cached endpoint")
+        wait_until_expired(answered)
+        r = mab(self.radius(SECRET))
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
+        self.assertEqual(stub.count(), 2)
