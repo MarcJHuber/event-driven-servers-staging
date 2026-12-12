@@ -3160,6 +3160,16 @@ static enum token lookup_and_set_endpoint(tac_session *session)
     return res;
 }
 
+static int set_rad_endpoint(tac_session *session, char *info)
+{
+    if (S_deny == lookup_and_set_endpoint(session)) {
+	report_auth(session, info, hint_denied_by_acl, S_deny);
+	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
+	return -1;
+    }
+    return 0;
+}
+
 static void do_radius_callcheck(tac_session *session)
 {
     enum token res = S_deny;
@@ -3180,10 +3190,8 @@ static void do_radius_callcheck(tac_session *session)
 	return;
     }
 
-    if (!session->user && (S_deny == lookup_and_set_endpoint(session))) {
-	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
+    if (!session->user && set_rad_endpoint(session, info))
 	return;
-    }
 
     char *resp = NULL;
 

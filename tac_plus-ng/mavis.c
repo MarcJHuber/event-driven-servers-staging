@@ -189,7 +189,7 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 
     if (session->is_callcheck) {
 	for (; r; r = r->parent) {
-	    if (((r == session->ctx->realm) ? (r->mavis_endpointdb != TRISTATE_YES) : (r->mavis_endpointdb == TRISTATE_NO)) && !session->user) {
+	    if ((r->mavis_endpointdb != TRISTATE_YES) && !session->user) {
 		f(session);
 		return;
 	    }
@@ -198,7 +198,7 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 	    }
     } else {
 	for (; r; r = r->parent) {
-	    if ((r->mavis_userdb == TRISTATE_NO) && !session->user) {
+	    if ((r->mavis_userdb != TRISTATE_YES) && !session->user) {
 		f(session);
 		return;
 	    }
@@ -369,18 +369,10 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
     session->mavisauth_res = S_unknown;
 
-    char aggregate[13];
-    str_t username;
-    if (session->is_callcheck && !check_endpoint_aggregate(session->ctx->realm, username.txt, aggregate)) {
-	username.txt = aggregate;
-	username.len = sizeof(aggregate) - 1;;
-    } else
-	username = session->username;
-
     dump_av_pairs(session, avc, "<<< received user");
     if ((t = av_get(avc, AV_A_TYPE)) && !strcmp(t, AV_V_TYPE_TACPLUS) &&	//
 	(t = av_get(avc, AV_A_TACTYPE)) && !strcmp(t, session->mavis_data->mavistype) &&	//
-	(t = av_get(avc, AV_A_USER)) && !strcmp(t, username.txt) &&	//
+	(t = av_get(avc, AV_A_USER)) && !strcmp(t, session->username.txt) &&	//
 	(t = av_get(avc, AV_A_TIMESTAMP)) && (atoi(t) == session->session_id))
 	result = av_get(avc, AV_A_RESULT);
 
@@ -414,9 +406,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	if (u)
 	    r = u->realm;
 
-	int use_db = session->is_callcheck ? r->mavis_endpointdb : r->mavis_userdb;
-
-	if ((!u || u->dynamic) && (use_db == TRISTATE_YES)) {
+	if ((!session->is_callcheck && (r->mavis_userdb == TRISTATE_YES) && (!u || u->dynamic))
+	 || (session->is_callcheck && (r->mavis_endpointdb == TRISTATE_YES) && !u)) {
 	    char *verdict = av_get(avc, AV_A_VERDICT);
 	    if (verdict && !session->ctx->realm->caching_period && !strcmp(verdict, AV_V_BOOL_TRUE))
 		session->authorized = 1;
@@ -424,12 +415,12 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	    if (!u || (u->dynamic && (!strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_AUTH) || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_CHPW)
 				      || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO)
 				      || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_MAB)))) {
-		struct sym sym = {.filename = username.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1 };
+		struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1 };
 
 		// mavis_switch() keeps only a session-specific user, it stays held until the end of the session
 		session->user = NULL;
 
-		u = new_user(username.txt, S_mavis, r);
+		u = new_user(session->username.txt, S_mavis, r);
 
 		if (*usertable) {
 		    rb_node_t *rbn = RB_search(*usertable, u);
@@ -475,7 +466,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		    case PW_LOGIN:
 			if (u->passwd[session->mavis_data->pw_ix]->type != S_mavis) {
 			    /* Authenticated via backend, but the profile tells otherwise */
-			    report(session, LOG_ERR, ~0, "profile for user %s conflicts with MAVIS authentication", username.txt);
+			    report(session, LOG_ERR, ~0, "profile for user %s conflicts with MAVIS authentication", session->username.txt);
 			    report(session, LOG_ERR, ~0,
 				   "('%s backend = mavis' at realm or global level or "
 				   "'password %s = mavis' in the user profile may be required)",
@@ -580,7 +571,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	if (!session->is_callcheck) {
 	    for (; r && session->mavisauth_res; r = r->parent)
 		if (r->usertable) {
-		    tac_user u = {.name = username };
+		    tac_user u = {.name = session->username };
 		    rb_node_t *rbn = RB_search(r->usertable, &u);
 		if (rbn) {
 		    tac_user *uf = RB_payload(rbn, tac_user *);
@@ -597,7 +588,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     }
     if (result) {
 	session->mavis_latency = timediff(&session->mavis_data->start);
-	report(session, LOG_INFO_MAVIS, ~0, "result for user %s is %s [%lu ms]", username.txt, result, session->mavis_latency);
+	report(session, LOG_INFO_MAVIS, ~0, "result for user %s is %s [%lu ms]", session->username.txt, result, session->mavis_latency);
     }
 }
 

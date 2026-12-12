@@ -1806,7 +1806,7 @@ int check_aggregate(tac_realm *r, struct in6_addr *addr, enum token token)
     return 0;
 }
 
-int check_endpoint_aggregate(tac_realm *r, char *in, char *out)
+static int check_endpoint_aggregate(tac_realm *r, char *in, char *out)
 {
     u_char mac[6];
     mac_to_binary(in, mac);
@@ -2074,6 +2074,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 			    break;
 #ifdef GLOB_NOMATCH
 			case GLOB_NOMATCH:
+			    globerror(sym->buf, ENOENT);
 			    break;
 #endif				/* GLOB_NOMATCH */
 			default:
@@ -2984,8 +2985,6 @@ struct endpoint {
 
 tac_user *lookup_endpoint(tac_session *session)
 {
-    if (session->username.len != 12)
-	return NULL;
     char ascii_mac[13];
     if (!check_endpoint_aggregate(session->ctx->realm, session->username.txt, ascii_mac))
 	memcpy(ascii_mac, session->username.txt, 13);
@@ -3017,7 +3016,7 @@ tac_user *lookup_endpoint(tac_session *session)
 	    }
 	}
 	if (res && res->dynamic && (res->dynamic < io_now.tv_sec)) {
-	    RB_search_and_delete(r->endpointtable, res);
+	    RB_search_and_delete(r->usertable, res);
 	    res = NULL;
 	}
 	// MAVIS answers are cached in the session realm
@@ -3068,8 +3067,9 @@ static void add_mac_from_file(struct sym *parent_sym, char *url, tac_group *g, t
     int bufsize;
 
     char *filename = confdir_strdup(url);
-    if (cfg_open_and_read(filename, &buf, &bufsize))
+    if (cfg_open_and_read(filename, &buf, &bufsize)) {
 	parse_error(parent_sym, "Couldn't open %s: %s", url, strerror(errno));
+    }
     free(filename);
 
     sym.tlen = sym.len = bufsize;
@@ -3110,6 +3110,7 @@ static void parse_endpoint_group(struct sym *sym, tac_group *g, tac_realm *r)
 		break;
 #ifdef GLOB_NOMATCH
 	    case GLOB_NOMATCH:
+		globerror(sym->buf, ENOENT);
 		break;
 #endif				/* GLOB_NOMATCH */
 	    default:
@@ -3559,8 +3560,8 @@ int normalize_mac(char *in, size_t in_len, char *out)
     char *p = in;
     size_t i;
     for (i = 0; i < 12 && (size_t) (p - in) < in_len; p++) {
-        if (isxdigit((int) *p)) {
-            *m++ = tolower((int) *p);
+        if (isxdigit(*p)) {
+            *m++ = tolower(*p);
 	    i++;
 	    continue;
 	}
@@ -4958,6 +4959,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 		break;
 #ifdef GLOB_NOMATCH
 	    case GLOB_NOMATCH:
+		globerror(sym->buf, ENOENT);
 		break;
 #endif				/* GLOB_NOMATCH */
 	    default:
@@ -5703,6 +5705,7 @@ static void parse_net(struct sym *sym, tac_realm *r, tac_user *user, tac_net *pa
 		    break;
 #ifdef GLOB_NOMATCH
 		case GLOB_NOMATCH:
+		    globerror(sym->buf, ENOENT);
 		    break;
 #endif				/* GLOB_NOMATCH */
 		default:
@@ -6134,16 +6137,6 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 		sym_get(sym);
 		return p ? p : m;
 	    }
-	    if (m->s.token == S_endpoint) {
-		m->type = S_endpoint;
-		char mac[13];
-		if (normalize_mac(sym->buf, strlen(sym->buf), mac))
-		    m->s.rhs = mem_strdup(mem, mac);
-		else
-		    m->s.rhs = mem_strdup(mem, sym->buf);
-		sym_get(sym);
-		return p ? p : m;
-	    }
 	    if (m->s.token == S_device || m->s.token == S_devicename || m->s.token == S_deviceaddress) {
 		tac_host *hp = NULL;
 		tac_net *np = NULL;
@@ -6386,11 +6379,6 @@ static int tac_script_cond_eval_res(tac_session *session, struct mavis_cond *m, 
 
 static int tac_mavis_cond_compare(tac_session *session, struct mavis_cond *m, char *name, size_t name_len)
 {
-    char mac[13];
-    if ((m->s.token == S_endpoint) && normalize_mac(name, name_len, mac)) {
-	    name = mac;
-	    name_len = 12;
-    }
     char *hint = "regex";
     int res = 0;
     if (m->type == S_equal) {
@@ -6617,8 +6605,6 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 	    v = session->type;
 	    break;
 	case S_endpoint:
-	    v = &session->username;
-	    break;
 	case S_user:
 	    v = &session->username;
 	    break;
@@ -6852,7 +6838,7 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
 	return;
     }
     struct rad_dict *dict = a->attr->dict;
-    int len = dict->type_width + dict->length_width + val_len + tag_len;
+    int len = dict->type_width + dict->length_width + val_len;
     if (a->attr->dict->id > -1)
 	len += 6;
     if (data + len > data_end || len > 255) {
