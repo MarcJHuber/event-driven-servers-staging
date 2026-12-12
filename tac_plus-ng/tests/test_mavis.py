@@ -733,12 +733,48 @@ class MavisDaclInTheSessionRealm(DaemonTestCase):
         self.assertIn(b"deny ip any any", vsa)
         self.assertEqual([(e["realm"], e["result"]) for e in stub.requests(type="DACL")],
                          [("child", "ACK"), ("child", "NOTFOUND")])
-        # a new ACK answer replaces the cached answer
-        stub.set(dacls={"demoacl": '{ data = "permit udp any any" }'})
+        # a new ACK answer replaces the cached answer, also for the next NOTFOUND answer
+        for dacls in ({"demoacl": '{ data = "permit udp any any" }'}, {}):
+            stub.set(dacls=dacls)
+            code, vsa = download_dacl_at(self, "child")
+            self.assertEqual(code, "Access-Accept")
+            self.assertIn(b"permit udp any any", vsa)
+            self.assertNotIn(b"deny ip any any", vsa)
+        # an ACK answer without a dACL removes the cached answer: the child gets the static dACL of the parent
+        stub.set(dacls={}, result={"DACL": "ACK"})
         code, vsa = download_dacl_at(self, "child")
         self.assertEqual(code, "Access-Accept")
-        self.assertIn(b"permit udp any any", vsa)
+        self.assertIn(b"permit ip any any", vsa)
+        self.assertNotIn(b"permit udp any any", vsa)
+
+
+@needs_loopback_net
+class MavisDaclWithoutCache(DaemonTestCase):
+    """Without caching in the session realm, a MAVIS dACL applies only to its own download."""
+
+    UDP = True
+    LISTEN = {"child": "protocol = UDP realm = child"}
+    CONFIG = RADIUS_NAS + Stub.module(childs=(1, 1)) + """
+	mavis cache timeout = 120
+	dacl demoacl { data = "permit ip any any" }
+	realm child {
+		user backend = mavis
+		mavis cache timeout = 5
+	}
+"""
+
+    def test_notfound_gets_the_static_dacl_of_the_parent(self):
+        stub = Stub(self.daemon)
+        stub.set(dacls={"demoacl": '{ data = "deny ip any any" }'})
+        code, vsa = download_dacl_at(self, "child")
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"deny ip any any", vsa)
+        stub.set(dacls={})
+        code, vsa = download_dacl_at(self, "child")
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"permit ip any any", vsa)
         self.assertNotIn(b"deny ip any any", vsa)
+        self.assertEqual([e["result"] for e in stub.requests(type="DACL")], ["ACK", "NOTFOUND"])
 
 
 class EnableAfterCacheExpiry(DaemonTestCase):
