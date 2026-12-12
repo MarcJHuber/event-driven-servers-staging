@@ -932,16 +932,16 @@ for line in sys.stdin.buffer:
 """
 
 
-def leaked_xcallocs(blocks, maps):
-    """The LeakSanitizer reports of an Xcalloc() of libmavis_external.so; mavis_drop_in() frees the rest.
+def leaked_xcallocs(blocks, maps, module="libmavis_external.so"):
+    """The LeakSanitizer reports of an Xcalloc() of module (libmavis_external.so); mavis_drop_in() frees the rest.
 
     The module is unloaded when the report is made, so its frames have no symbols: maps, the memory map of the
     process, gives its addresses.
     """
     ranges = [tuple(int(a, 16) for a in line.split()[0].split("-")) for line in maps.splitlines()
-              if line.endswith("/libmavis_external.so")]
+              if line.endswith("/" + module)]
     if not ranges:
-        raise AssertionError("libmavis_external.so is not in the memory map")
+        raise AssertionError(module + " is not in the memory map")
 
     def from_module(block):
         m = re.search(r" in XXcalloc .*\n +#\d+ 0x([0-9a-f]+) ", block)
@@ -1073,6 +1073,84 @@ class ExternalHeld(ExternalRequests):
             self.assertEqual((r.status_name, r.server_msg), ("ERROR", "Authentication backend failure."))
             self.assertEqual(first.result(), self.PASS)
             self.assertEqual(queued.result(), self.PASS)
+
+
+@unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
+class RemoteCanceled(ExternalRequests):
+    """remote with a peer that answers each request; the answer for user "gone" waits until the test releases it."""
+
+    def peer(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(0.1)
+        stop, release, self.gone_answered = threading.Event(), threading.Event(), threading.Event()
+        self.peer_users, held = [], []
+
+        def answer(av, addr):
+            av[b"6"] = b"ACK"
+            sock.sendto(b"".join(b"%s %s\n" % kv for kv in av.items()), addr)
+
+        def serve():
+            while not stop.is_set():
+                if release.is_set() and held:
+                    answer(*held.pop())
+                    self.gone_answered.set()
+                try:
+                    data, addr = sock.recvfrom(65536)
+                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                    continue
+                av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
+                self.peer_users.append(av.get(b"4", b"").decode())
+                if av.get(b"4") == b"gone":
+                    held.append((av, addr))
+                else:
+                    answer(av, addr)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(sock.close)
+        self.addCleanup(t.join)
+        self.addCleanup(stop.set)
+        self.release_gone = release.set
+        return sock.getsockname()[1]
+
+    @unittest.skipUnless(LINUX, "TCP sockets of the worker from /proc")
+    def test_canceled_request_frees_its_query(self):
+        """A client leaves while its request waits for the peer: the cancel frees the struct query, as an answer does.
+
+        The late answer for the canceled request must find no query.
+        """
+        port = self.peer()
+        self.requests = self.scratch_file("requests.log", "")
+        with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "detect_leaks=1:fast_unwind_on_malloc=0"}):
+            self.d = self.start_daemon(f"""
+	mavis module = tee {{ path in = "{self.requests}" }}
+	mavis module = remote {{
+		server {{ address = 127.0.0.1 port = {port} }}
+		timeout = 30
+		tries = 1
+	}}
+""" + BACKEND + PERMIT, check=False)
+        (worker,) = self.d.workers().items()
+        self.leave("gone")
+        # the request was in the module: the peer got it
+        deadline = time.monotonic() + 10
+        while not self.peer_users:
+            self.assertLess(time.monotonic(), deadline, "the peer got no request")
+            time.sleep(0.01)
+        self.assertEqual(self.peer_users, ["gone"])
+        # leave() compares with a count taken before; the worker holds no TCP socket once it closed the connection
+        while detect.tcp_sockets(worker[0]):
+            self.assertLess(time.monotonic(), deadline, "the worker did not close the connection")
+            time.sleep(0.01)
+        # the late answer reaches the worker before the next request
+        self.release_gone()
+        self.assertTrue(self.gone_answered.wait(10), "the peer did not answer gone")
+        self.assertEqual(self.login("after")[0], "PASS")
+        self.assertEqual(self.peer_users, ["gone", "after"])
+        with open("/proc/%d/maps" % worker[0]) as f:
+            maps = f.read()
+        self.assertEqual(leaked_xcallocs(worker_leaks(self, self.d, worker), maps, "libmavis_remote.so"), [])
 
 
 @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "bin", "mavistest")), "no installed mavistest")
