@@ -230,7 +230,7 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
             d.baseline.forget(pid)
         stub = Stub(d)
         users = ("carol", "dave")
-        stub.set(users={u: {"password": u + "pw"} for u in users}, hold=[1, 2])
+        stub.set(users={u: {"password": u + "pw"} for u in users + ("eve",)}, hold=[1, 2])
         c = self.radius(SECRET, daemon=d, source=NAS, timeout=CLOSE_TIMEOUT)
         self.assertEqual(self.welcome(c), [b"welcome"])   # alice is local: the context of the client is there
         sent = {}
@@ -243,15 +243,24 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         for user in users:  # the old worker has both requests
             self.wait_debug(d, r"^%d: .* looking for user %s in MAVIS backend" % (old, user))
         self.wait_debug(d, r"^%d: .* Retire timeout is up\." % old)
+        late = radius.Packet(radius.ACCESS_REQUEST, identifier=len(users))     # the old worker does not read it
+        late.attributes = [(radius.USER_NAME, b"eve"),
+                           (radius.USER_PASSWORD, radius.encrypt_password("evepw", SECRET, late.authenticator))]
+        c.send_raw(late.encode(SECRET, message_authenticator=True))
         for n, user in enumerate(users, 1):     # dave waits for MAVIS while the reply for carol goes out
             stub.release(n)
             r = radius.Packet.decode(c.recv_raw())
-            self.assertEqual((sent[r.identifier], r.code_name, r.get(radius.REPLY_MESSAGE)),
+            self.assertEqual((sent.get(r.identifier), r.code_name, r.get(radius.REPLY_MESSAGE)),
                              (user, "Access-Accept", [b"welcome"]))
         deadline = time.monotonic() + 10.0
         while alive(old) and time.monotonic() < deadline:
             select.select([], [], [], 0.05)
         self.assertFalse(alive(old), "the retired worker did not exit after the replies")
+        with open(d.stderr_path) as f:
+            log = f.read()
+        self.assertRegex(log, r"(?m)^%d: .* Exiting\.$" % old, "the retired worker did not exit normally")
+        self.assertNotRegex(log, r"(?m)^%d: .* user eve" % old, "the retired worker read a new request")
+        self.assertEqual(stub.count(user="eve"), 0)
         self.assertEqual(c.access_request("carol", "carolpw", message_authenticator=True).code_name, "Access-Accept")
 
 

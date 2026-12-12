@@ -563,6 +563,11 @@ static void mavis_ctx_lookup_final(struct context *, av_ctx *);
 
 static void mavis_ctx_switch(struct context *ctx, av_ctx *avc, int result)
 {
+    if (ctx->dying && result != MAVIS_DEFERRED && result != MAVIS_IGNORE) {	// cleanup_later() ran: do not read from the socket again
+	ctx->mavis_pending = 0;
+	av_free(avc);
+	return;
+    }
     switch (result) {
     case MAVIS_FINAL:
 	ctx->mavis_pending = 0;
