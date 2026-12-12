@@ -5507,7 +5507,7 @@ mavis module external {
       <para>MAVIS support is there, too. One of the demo scripts (<literal>mavis_tacplus-ng-demo-database.pl</literal>) shows how to handle that.
         When MAVIS caching is enabled in the session realm, the daemon caches a dACL from MAVIS in that realm. The <literal>mavis cache timeout</literal> of that realm is the lifetime of the cached entry.
         Without caching, the dACL from MAVIS applies only to the download that received it.
-        When the session realm uses MAVIS, each dACL download asks MAVIS first, also when a cached entry is still valid.
+        When the session realm has <literal>user backend = mavis</literal> and <literal>mavis backend acl</literal> permits the lookup, each dACL download asks MAVIS first, also when a cached entry is still valid.
         An ACK answer removes the cached entry immediately. A valid dACL in the ACK answer becomes the new cached entry.
         When MAVIS does not answer with ACK, the daemon uses the cached entry until it expires.
         A dACL of the configuration with the same name in the session realm takes precedence over the MAVIS answer.
