@@ -439,3 +439,62 @@ class MabFailAndTheAckOfAnotherSession(CallCheckCase):
         self.assertEqual(r.code_name, "Access-Accept", r)
         self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
         self.assertEqual(stub.count(), 2)
+
+
+def child_realm(statements):
+    """A child realm "lab" with the RADIUS device and statements; the MAVIS module stays in the top realm."""
+    return f"""
+	include = "{DICTIONARY}"
+	realm lab {{
+{statements}
+		device radius-nas {{
+			address = {NAS}
+			key = tactest
+			radius.key = {SECRET}
+		}}
+	}}
+	device radius-lab {{
+		address = {NAS}
+		key = tactest
+		radius.key = {SECRET}
+		target-realm = lab
+	}}
+"""
+
+
+@needs_loopback_net
+class UserBackendInAChildRealm(CallCheckCase):
+    """The top realm has the MAVIS module and no backend statement; the child realm has "user backend = mavis"."""
+
+    CONFIG = Stub.module() + child_realm("""
+		user backend = mavis
+		login backend = mavis
+""") + POLICY
+
+    def test_pap_asks_the_backend(self):
+        """PAP for a user of the backend sends the AUTH request and gets Access-Accept."""
+        stub = Stub(self.daemon)
+        stub.set(users={"backend-only": {"password": "backendpw"}})
+        r = self.radius(SECRET).access_request("backend-only", "backendpw", message_authenticator=True)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK")])
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(radius.REPLY_MESSAGE), [b"welcome"])
+
+
+@needs_loopback_net
+class EndpointBackendInAChildRealm(CallCheckCase):
+    """The top realm has the MAVIS module and no backend statement; the child realm has "endpoint backend = mavis"."""
+
+    CONFIG = Stub.module() + child_realm("""
+		endpoint backend = mavis
+""") + PERMIT
+
+    def test_mab_asks_the_backend(self):
+        """MAB for an unknown MAC sends the MAB request and gets Access-Accept with the profile of the backend."""
+        stub = Stub(self.daemon)
+        user = MAC.replace(":", "")
+        stub.set(users={user: {"profile": "{ %s }" % vlan_profile(1234)}}, result={"MAB": "ACK"})
+        r = mab(self.radius(SECRET))
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("MAB", "ACK")])
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
