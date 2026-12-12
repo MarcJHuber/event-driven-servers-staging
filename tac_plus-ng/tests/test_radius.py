@@ -191,6 +191,23 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
                 self.fail("no line %r in the debug output after %.0f s" % (pattern, timeout))
             select.select([], [], [], 0.05)
 
+    def poll_with_select(self):
+        """Daemons of this test use select(), which gives the ready descriptors in the order of their numbers."""
+        previous = os.environ.get("IO_POLL_MECHANISM")
+        os.environ["IO_POLL_MECHANISM"] = "16"
+        if previous is None:
+            self.addCleanup(os.environ.pop, "IO_POLL_MECHANISM")
+        else:
+            self.addCleanup(os.environ.__setitem__, "IO_POLL_MECHANISM", previous)
+
+    def wait_stub(self, stub, user, timeout=10.0):
+        """Wait until the MAVIS stub has the request for user (journal entry before the hold)."""
+        deadline = time.monotonic() + timeout
+        while not stub.count(user=user):
+            if time.monotonic() >= deadline:
+                self.fail("the MAVIS stub got no request for %s after %.0f s" % (user, timeout))
+            select.select([], [], [], 0.05)
+
     def test_client_gets_the_new_policy_after_sighup(self):
         """The reload changes the reply message and removes bob."""
         bob = "\tuser bob {\n\t\tpassword login = clear bobpw\n\t\tpassword pap = login\n\t}\n"
@@ -272,8 +289,7 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         after SIGCONT (epoll_wait() can fail with EINTR) and gives the answer first. periodics() runs next,
         before the poll that writes the reply.
         """
-        os.environ["IO_POLL_MECHANISM"] = "16"     # select()
-        self.addCleanup(os.environ.pop, "IO_POLL_MECHANISM")
+        self.poll_with_select()
         backend = "\tuser backend = mavis\n\tlogin backend = mavis\n\tpap backend = mavis\n"
         d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tretire timeout = 3\n" + backend + POLICY,
                               udp=True, debug=1 << 20)
@@ -287,7 +303,7 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         req.attributes = [(radius.USER_NAME, b"carol"),
                           (radius.USER_PASSWORD, radius.encrypt_password("carolpw", SECRET, req.authenticator))]
         c.send_raw(req.encode(SECRET, message_authenticator=True))
-        self.wait_debug(d, r"^%d: .* looking for user carol in MAVIS backend" % old)
+        self.wait_stub(stub, "carol")   # the log line comes before mavis_send()
         os.kill(old, signal.SIGSTOP)
         self.addCleanup(lambda: alive(old) and os.kill(old, signal.SIGCONT))
         stub.release(1)
@@ -385,8 +401,7 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         reload. The worker is stopped while the answer and SCM_MAY_DIE come; select() gives the socket to
         spawnd (dup(0) at the start) before the MAVIS child.
         """
-        os.environ["IO_POLL_MECHANISM"] = "16"     # select()
-        self.addCleanup(os.environ.pop, "IO_POLL_MECHANISM")
+        self.poll_with_select()
         policy = Stub.module(childs=(1, 1)) + POLICY.replace("\t\tradius.key = %s\n" % SECRET,
                                                              "\t\tradius.key = %s\n\t\tmavis backend = yes\n" % SECRET)
         d = self.start_daemon(policy, udp=True, debug=1 << 20)
@@ -400,7 +415,7 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         req.attributes = [(radius.USER_NAME, b"alice"),
                           (radius.USER_PASSWORD, radius.encrypt_password("alicepw", SECRET, req.authenticator))]
         c.send_raw(req.encode(SECRET, message_authenticator=True))
-        self.wait_debug(d, r"^%d: .* looking for host %s in MAVIS backend" % (old, NAS))
+        self.wait_stub(stub, NAS)   # the log line comes before mavis_send()
         os.kill(old, signal.SIGSTOP)
         self.addCleanup(lambda: alive(old) and os.kill(old, signal.SIGCONT))
         stub.release(1)
