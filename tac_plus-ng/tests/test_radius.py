@@ -169,6 +169,15 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         self.assertEqual(r.code_name, "Access-Accept", r)
         return r.get(radius.REPLY_MESSAGE)
 
+    def welcome_sent_again(self, c, tries=3):
+        """welcome(), but a request without a reply goes again: the old worker can end the context before its reply."""
+        for _ in range(tries - 1):
+            try:
+                return self.welcome(c)
+            except TimeoutError:
+                pass
+        return self.welcome(c)
+
     def test_client_gets_the_new_policy_after_sighup(self):
         """The reload changes the reply message and removes bob."""
         bob = "\tuser bob {\n\t\tpassword login = clear bobpw\n\t\tpassword pap = login\n\t}\n"
@@ -189,7 +198,7 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         c = self.radius(SECRET, daemon=d, source=NAS)
         deadline = time.monotonic() + 10.0
         while alive(old) and time.monotonic() < deadline:
-            self.assertEqual(self.welcome(c), [b"welcome"])
+            self.assertEqual(self.welcome_sent_again(c), [b"welcome"])
             select.select([], [], [], 0.2)
         self.assertFalse(alive(old), "the retired worker still serves the client")
         self.assertEqual(self.welcome(c), [b"welcome"])
