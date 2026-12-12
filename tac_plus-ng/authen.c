@@ -3184,6 +3184,12 @@ static void do_radius_callcheck(tac_session *session)
 	return;
     }
 
+    if (session->mavisauth_res == S_deny) {
+	report_auth(session, info, hint, res);
+	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
+	return;
+    }
+
     if (!session->user && set_rad_endpoint(session, info))
 	return;
 
