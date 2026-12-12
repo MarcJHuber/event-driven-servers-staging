@@ -1494,8 +1494,7 @@ static void do_ascii_login(tac_session *session)
     enum token res = S_deny;
 
     if (!session->username.txt[0] && session->authen_data->msg) {
-	session->username.txt = session->authen_data->msg;
-	session->username.len = session->authen_data->msg_len;
+	str_set(&session->username, session->authen_data->msg, session->authen_data->msg_len);
 	session->authen_data->msg = NULL;
     }
 
@@ -1612,8 +1611,7 @@ static void do_enable_getuser(tac_session *session)
     enum token res = S_deny;
 
     if (!session->username.txt[0] && session->authen_data->msg) {
-	session->username.txt = session->authen_data->msg;
-	session->username.len = session->authen_data->msg_len;
+	str_set(&session->username, session->authen_data->msg, session->authen_data->msg_len);
 	session->authen_data->msg = NULL;
     }
 
