@@ -263,6 +263,43 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         self.assertEqual(stub.count(user="eve"), 0)
         self.assertEqual(c.access_request("carol", "carolpw", message_authenticator=True).code_name, "Access-Accept")
 
+    @unittest.skipUnless(LINUX, "workers through /proc")
+    @unittest.skipUnless(os.environ.get("TACTEST_SLOW"),
+                         "slow test: set TACTEST_SLOW=1; holds a request past a 60 s periodics_ctx() tick")
+    def test_reply_of_a_request_in_progress_past_the_context_check(self):
+        """periodics_ctx() of the retired context runs while a request waits for MAVIS: the reply still goes out.
+
+        The request comes 10 s after the start of the context, so at the check 60 s after that start the
+        context is longer idle than "udp timeout" (30 s).
+        """
+        backend = "\tuser backend = mavis\n\tlogin backend = mavis\n\tpap backend = mavis\n"
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tretire timeout = 15\n" + backend + POLICY,
+                              udp=True, debug=1 << 20)
+        (old,) = d.workers()
+        for pid in d.descendants():     # the old worker and its MAVIS child exit
+            d.baseline.forget(pid)
+        stub = Stub(d)
+        stub.set(users={"carol": {"password": "carolpw"}}, hold=1)
+        c = self.radius(SECRET, daemon=d, source=NAS, timeout=CLOSE_TIMEOUT)
+        self.assertEqual(self.welcome(c), [b"welcome"])   # the context starts: periodics_ctx() runs 60 s later
+        start = time.monotonic()
+        time.sleep(10)
+        req = radius.Packet(radius.ACCESS_REQUEST)
+        req.attributes = [(radius.USER_NAME, b"carol"),
+                          (radius.USER_PASSWORD, radius.encrypt_password("carolpw", SECRET, req.authenticator))]
+        c.send_raw(req.encode(SECRET, message_authenticator=True))
+        self.wait_debug(d, r"^%d: .* looking for user carol in MAVIS backend" % old)
+        self.wait_debug(d, r"^%d: .* Retire timeout is up\." % old, timeout=20.0)
+        time.sleep(max(0.0, start + 65 - time.monotonic()))
+        stub.release(1)
+        r = radius.Packet.decode(c.recv_raw())
+        self.assertEqual((r.identifier, r.code_name), (req.identifier, "Access-Accept"), r)
+        deadline = time.monotonic() + 10.0
+        while alive(old) and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        with open(d.stderr_path) as f:
+            self.assertRegex(f.read(), r"(?m)^%d: .* Exiting\.$" % old, "the retired worker did not exit normally")
+
 
 @needs_loopback_net
 class Pap(DaemonTestCase):
