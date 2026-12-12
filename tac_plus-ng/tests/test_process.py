@@ -642,6 +642,15 @@ class DyingWorker(DaemonTestCase):
             d.baseline.forget(pid)
 
 
+def ptrace_allowed():
+    """False with Yama "ptrace_scope = 3": it refuses each attach, also in a user namespace."""
+    try:
+        with open("/proc/sys/kernel/yama/ptrace_scope") as f:
+            return f.read().strip() != "3"
+    except FileNotFoundError:
+        return True
+
+
 @unittest.skipUnless(LINUX, "the workers are found through /proc")
 class WorkerConfigurationError(DaemonTestCase):
     """A worker that exits with EX_CONFIG (78) does not stop spawnd.
@@ -702,11 +711,12 @@ class WorkerConfigurationError(DaemonTestCase):
         self.break_and_fix(d, addresses, "no-address\n", "127.0.0.3\n")
 
     @needs_syslog
-    @unittest.skipUnless(shutil.which("strace"), "strace")
+    @unittest.skipUnless(shutil.which("strace") and ptrace_allowed(), "strace, and ptrace that Yama allows")
     def test_new_workers_that_exit_before_the_hand_over_do_not_stop_the_service(self):
         """spawnd exited with EX_TEMPFAIL (75) when no new worker took the connection: "Giving up".
 
         strace delays each sendmsg() of the master, so that each new worker reads the bad file and exits first.
+        spawnd logs each such exit (exit code 78) to syslog.
         """
         if syslog_outside(self):
             return
@@ -724,13 +734,14 @@ class WorkerConfigurationError(DaemonTestCase):
         self.addCleanup(tracer.wait)
         self.addCleanup(tracer.terminate)
         self.assertIn(b"attached", tracer.stderr.readline())
-        with self.assertRaises((OSError, Closed, ProtocolError)), d.connect(timeout=15.0) as c:
-            c.pap("alice", "alicepw")
+        self.assertRejected(daemon=d, timeout=15.0)
         wait_for(self, lambda: any(b"Giving up" in m for m in log.messages), "no new worker exited first")
         tracer.terminate()
         tracer.wait()
         select.select([], [], [], 0.5)  # the master exited at once after "Giving up"
         self.assertIsNone(d.proc.poll(), "the master exited:\n" + b"\n".join(log.messages).decode("utf-8", "replace"))
+        wait_for(self, lambda: any(b"terminated with a configuration error (exit code 78)" in m for m in log.messages),
+                 "spawnd did not log the exit of a new worker")
         self.write(addresses, "127.0.0.3\n")
         self.login_within(d, 10, "no login after the file was fixed")
 
