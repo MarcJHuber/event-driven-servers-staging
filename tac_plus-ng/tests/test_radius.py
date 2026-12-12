@@ -196,6 +196,7 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         (old,) = d.workers()
         d.baseline.forget(old)
         c = self.radius(SECRET, daemon=d, source=NAS)
+        self.assertEqual(self.welcome(c), [b"welcome"])   # the client of the old worker: not sent again
         deadline = time.monotonic() + 10.0
         while alive(old) and time.monotonic() < deadline:
             self.assertEqual(self.welcome_sent_again(c, deadline), [b"welcome"])
