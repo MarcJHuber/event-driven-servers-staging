@@ -277,27 +277,73 @@ def free_udp_port(address, exclude=()):
 _features = {}
 
 
-def features():
-    """What the daemon binary was built with, from "tac_plus-ng -v": {"openssl", "openssl3", "ares"}.
+def features_from_output(out):
+    """The feature set of a "tac_plus-ng -v" line: {"openssl", "openssl3", "ares", "crypto"}.
 
-    "openssl" also means MS-CHAP, TLS and the RADIUS Message-Authenticator;
-    "openssl3": OpenSSL 3 or later (providers and property queries);
-    "ares" (c-ares) means the DNS code (WITH_DNS). "configure --minimum" leaves both out.
+    "openssl" also covers LibreSSL builds: both print /OpenSSL or /LibreSSL
+    after the version, and the EAP/TLS code is built against either.
+    "openssl3": OpenSSL 3 or later (providers and property queries).
+    "crypto": WITH_CRYPTO (MS-CHAP, MS-MPPE keys); a build with SSL can omit it.
     """
-    path = binary()
+    found = set()
+    if "/PCRE2" in out:
+        found.add("pcre2")
+    if "/OpenSSL" in out or "/LibreSSL" in out:
+        found.add("openssl")
+        m = re.search(r"/OpenSSL (\d+)\.", out)
+        if m and int(m.group(1)) >= 3:
+            found.add("openssl3")
+    if "/ARES" in out:
+        found.add("ares")
+    if "/CRYPTO" in out:
+        found.add("crypto")
+    return found
+
+
+def features(program="tac_plus-ng"):
+    """What the daemon binary was built with, from "<program> -v": {"openssl", "openssl3", "ares", "crypto"}.
+
+    "openssl" also means TLS and the RADIUS Message-Authenticator;
+    "openssl3": OpenSSL 3 or later (providers and property queries);
+    "ares" (c-ares) means the DNS code (WITH_DNS); "crypto" means MS-CHAP and
+    MS-MPPE keys (WITH_CRYPTO). "configure --minimum" leaves all three out.
+    """
+    path = binary(program)
     if path not in _features:
         out = subprocess.run([path, "-v"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              env=sanitizer_env()).stdout.decode("utf-8", "replace")
-        found = set()
-        if "/OpenSSL" in out:
-            found.add("openssl")
-            m = re.search(r"/OpenSSL (\d+)\.", out)
-            if m and int(m.group(1)) >= 3:
-                found.add("openssl3")
-        if "/ARES" in out:
-            found.add("ares")
-        _features[path] = found
+        _features[path] = features_from_output(out)
     return _features[path]
+
+
+def without_comments(text):
+    """Configuration text with '#' comments removed, for scanning directives.
+
+    The parser has its own comment handling; this is only for the harness's
+    checks, so a commented-out directive cannot look active. A '#' inside a
+    quoted value is stripped too, which is harmless for a directive scan.
+    """
+    return re.sub(r"(?m)#.*$", "", text)
+
+
+def single_process_in(text):
+    """True if the last "single process =" assignment enables it.
+
+    spawnd uses the last assignment. parse_bool() accepts yes, permit and
+    true (also as a quoted keyword); no, deny and false disable it. The
+    parser treats braces as separate tokens, so "single process = yes}"
+    is the same assignment as "single process = yes". Only an assignment
+    counts: a bare "single process" is a parse error.
+    """
+    tokens = re.findall(r'"[^"]*"|[{}]|=|[^\s{}=]+', without_comments(text))
+    value = None
+    for i in range(len(tokens) - 3):
+        if tokens[i] == "single" and tokens[i + 1] == "process" and tokens[i + 2] == "=":
+            value = tokens[i + 3]
+    if value is None:
+        return False
+    value = value.strip().strip('"').lower()
+    return value in ("yes", "permit", "true")
 
 
 def parse_only(path, cwd=None, timeout=30, program="tac_plus-ng", options=()):
@@ -689,6 +735,19 @@ class Daemon:
             f.write(self.config_text())
         os.replace(tmp, self.cfg)
 
+    @property
+    def single_process(self):
+        """True if the configuration written for the daemon enables single process mode.
+
+        Before start() assigns the ports only the caller's spawnd string
+        can be scanned. Afterwards the fully rendered configuration is
+        scanned, so a custom template that sets the directive is seen too.
+        """
+        if self.port is None or (self.udp and self.udp_port is None) \
+                or any(name not in self.ports for name in self.listen):
+            return single_process_in(self.spawnd)
+        return single_process_in(self.config_text())
+
     # lifecycle
 
     @property
@@ -750,8 +809,10 @@ class Daemon:
             code = self.proc.poll()
             if code is not None:
                 return code
-            # spawnd binds before it forks the first worker
-            if self._listening() and (not LINUX or self.workers()):
+            # spawnd binds before it forks the first worker; with
+            # "single process = yes" it serves the daemon itself, so there
+            # is no worker child to wait for.
+            if self._listening() and (not LINUX or self.workers() or self.single_process):
                 self.snapshot()
                 return None
             select.select([], [], [], 0.02)
@@ -927,7 +988,12 @@ class Daemon:
                 try:
                     self.proc.wait(STOP_TIMEOUT)
                 except subprocess.TimeoutExpired:
-                    problems.append("master %d ignored SIGTERM for %.0f s" % (self.pid, STOP_TIMEOUT))
+                    # Single process mode has a SIGTERM handler, but a
+                    # context held for an EAP session can keep it alive
+                    # past STOP_TIMEOUT; SIGKILL is the documented
+                    # fallback there, not a failure.
+                    if not self.single_process:
+                        problems.append("master %d ignored SIGTERM for %.0f s" % (self.pid, STOP_TIMEOUT))
                     self.proc.kill()
                     self.proc.wait()
             self._sweep_sessions()

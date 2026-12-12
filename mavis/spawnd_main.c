@@ -526,6 +526,7 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
     struct spawnd_context *ctx = NULL;
     int socktype = 0;
 
+    spawnd_unblock_term();
     init_common_data();
     common_data.argv = dup_array(argv);
     common_data.envp = dup_array(envp);
@@ -559,6 +560,9 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
 #else
 	"/SSL"
 #endif
+#endif
+#ifdef WITH_CRYPTO
+	"/CRYPTO"
 #endif
 #ifdef DEBUG
 	"/DEBUG"
@@ -823,6 +827,9 @@ void scm_main(int argc, char **argv, char **envp)
 #else
 	"/SSL"
 #endif
+#endif
+#ifdef WITH_CRYPTO
+	"/CRYPTO"
 #endif
 #ifdef DEBUG
 	"/DEBUG"

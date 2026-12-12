@@ -33,13 +33,14 @@ import os
 import select
 import signal
 import subprocess
+import sys
 import threading
 import time
 import unittest
 
-from tactest import (LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, detect, needs_loopback_net,
-                     needs_unix_diag)
-from tactest.daemon import DaemonError, alive, connections, free_port, proc_stat, spawnd_queue
+from tactest import (LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, Syslog, detect, needs_loopback_net,
+                     needs_syslog, needs_unix_diag, needs_wchan, syslog_outside, wchan)
+from tactest.daemon import STOP_TIMEOUT, DaemonError, alive, connections, free_port, proc_stat, spawnd_queue
 from tactest.tacacs import HEADER_LEN
 
 POLICY = """
@@ -686,3 +687,191 @@ class WorkerConfigurationError(DaemonTestCase):
         d = self.start_daemon(POLICY, check=False)
         good = d.config_text()
         self.break_and_fix(d, d.cfg, good.replace("ruleset {", "no such directive\n\truleset {", 1), good)
+
+
+def signal_masks(pid):
+    """ShdPnd (the signals that wait for the process), SigBlk (blocked) and SigCgt (caught) of pid, as bit masks."""
+    with open("/proc/%d/status" % pid) as f:
+        fields = (line.split() for line in f if line.startswith(("ShdPnd:", "SigBlk:", "SigCgt:")))
+        return {name.rstrip(":"): int(mask, 16) for name, mask in fields}
+
+
+def pending(pid):
+    return signal_masks(pid)["ShdPnd"]
+
+
+def wait_for(test, condition, message, timeout=10):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        test.assertLess(time.monotonic(), deadline, message)
+        select.select([], [], [], 0.02)
+
+
+class SignalWhileLogging(DaemonTestCase):
+    """SIGTERM while the master waits in syslog(): the master logs "SIGTERM: exiting" and exits.
+
+    The test runs again in a user and mount namespace where /dev/log is a socket of the test. When the test stops
+    reading that socket, the next syslog() call of the master waits, with the lock of syslog() held.
+    """
+
+    CONFIG = None
+
+    @needs_syslog
+    @needs_wchan
+    def test_sigterm_while_the_master_logs(self):
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        d = self.start_daemon(POLICY, check=False)
+        wait_for(self, d.workers, "no worker")
+        (worker,) = d.workers()
+        log.pause()
+        # the master logs the end of the worker
+        os.kill(worker, signal.SIGKILL)
+        wait_for(self, lambda: wchan(d.pid) == "unix_wait_for_peer", "the master did not wait in syslog()")
+        os.kill(d.pid, signal.SIGTERM)
+        wait_for(self, lambda: not pending(d.pid) & (1 << (signal.SIGTERM - 1)), "the master did not take SIGTERM")
+        log.resume()
+        try:
+            self.assertEqual(d.proc.wait(STOP_TIMEOUT), 0)
+        except subprocess.TimeoutExpired:
+            self.fail("the master did not exit after SIGTERM (wchan %s)" % wchan(d.pid))
+        wait_for(self, lambda: any(b"SIGTERM: exiting" in m for m in log.messages), "no log line of the exit")
+
+
+@unittest.skipUnless(LINUX, "the signal masks are read from /proc")
+class SigtermDuringRestart(DaemonTestCase):
+    """SIGTERM while SIGHUP restarts the master and SIGTERM is blocked: the new image ends on it.
+
+    The test stops the master while catchhup() blocks SIGTERM, then sends SIGTERM: the signal waits for the new image.
+    """
+
+    CONFIG = None
+    HUP = 1 << (signal.SIGHUP - 1)
+    TERM = 1 << (signal.SIGTERM - 1)
+    USR1 = 1 << (signal.SIGUSR1 - 1)
+
+    def in_catchhup(self, pid):
+        masks = signal_masks(pid)
+        # execve() resets the SIGTERM handler; catchhup() leaves SIGUSR1 unblocked, a fork() of the new image does not
+        return masks["SigBlk"] & masks["SigCgt"] & self.TERM and not masks["SigBlk"] & self.USR1
+
+    def stopped(self, code):
+        """A python process that runs code and then stops itself; killed when the test ends."""
+        p = subprocess.Popen([sys.executable, "-c", "import os, signal, sys\n%s\nos.kill(os.getpid(), signal.SIGSTOP)"
+                              % code])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        wait_for(self, lambda: proc_stat(p.pid)[0] == "T", "the process did not stop")
+        return p.pid
+
+    def test_in_catchhup(self):
+        """in_catchhup() is true only for SIGTERM caught and blocked, with SIGUSR1 not blocked."""
+        catch = "signal.signal(signal.SIGTERM, lambda *a: None)\n"
+        # not SIG_BLOCK: the test runner can block signals
+        block = "signal.pthread_sigmask(signal.SIG_SETMASK, [%s])\n"
+        # the mask stays across execve(), the handler does not
+        after_execve = "os.execv(sys.executable, [sys.executable, '-c', %r])" % (
+            "import os, signal\nos.kill(os.getpid(), signal.SIGSTOP)")
+        cases = {
+            "catchhup()": (catch + block % "signal.SIGTERM", True),
+            "after execve()": (catch + block % "signal.SIGTERM" + after_execve, False),
+            "all signals blocked": (catch + block % "*signal.valid_signals()", False),
+            "SIGTERM not blocked": (catch + block % "", False),
+        }
+        for name, (code, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(bool(self.in_catchhup(self.stopped(code))), expected)
+
+    def took_sighup(self, pid):
+        masks = signal_masks(pid)
+        # SIGTERM blocked: in catchhup(), or in the new image before spawnd_main() unblocks it
+        return masks["SigBlk"] & self.TERM or not masks["ShdPnd"] & self.HUP
+
+    def sigterm_while_blocked(self):
+        """Start a daemon, restart it and send SIGTERM while the master blocks it; the daemon, or None if too late."""
+        d = self.start_daemon(POLICY, check=False)
+        wait_for(self, d.workers, "no worker")
+        (worker,) = d.workers()
+        # wait_for_servers() waits up to 1 s for the stopped worker
+        stop(self, worker)
+        os.kill(d.pid, signal.SIGHUP)
+        # spawnd takes SIGHUP in a second that is a multiple of 8
+        wait_for(self, lambda: self.took_sighup(d.pid), "the master did not take SIGHUP", 20)
+        try:
+            stop(self, d.pid)
+            # the stop came before catchhup() blocked SIGTERM, or after execve()
+            if not self.in_catchhup(d.pid):
+                return None
+            os.kill(d.pid, signal.SIGTERM)
+        finally:
+            os.kill(d.pid, signal.SIGCONT)
+        return d
+
+    def test_sigterm_before_the_new_image(self):
+        for _ in range(3):
+            d = self.sigterm_while_blocked()
+            if d:
+                break
+        else:
+            self.fail("the master was not in catchhup() with SIGTERM blocked when the test stopped it, 3 times")
+        try:
+            # spawnd_main() of the new image unblocks SIGTERM first: the default action ends it
+            self.assertEqual(d.proc.wait(STOP_TIMEOUT), -signal.SIGTERM)
+        except subprocess.TimeoutExpired:
+            self.fail("the master did not exit after SIGTERM")
+
+
+class SigtermBeforeExecv(DaemonTestCase):
+    """SIGTERM to a new worker before execv(): the worker ends, and the master keeps running.
+
+    The new worker has the SIGTERM handler of the master until execv(). The namespace maps no group 54321, so setgid()
+    fails: the worker logs before execv() and waits in syslog() while the test does not read /dev/log.
+    """
+
+    CONFIG = None
+    SPAWND = "\tspawn { instances min = 1 instances max = 2 users min = 1 users max = 1 groupid = 54321 }\n"
+
+    @staticmethod
+    def in_syslog(pid):
+        try:
+            return wchan(pid) == "unix_wait_for_peer"
+        except FileNotFoundError:
+            return False
+
+    @needs_syslog
+    @needs_unix_diag
+    @needs_wchan
+    def test_sigterm_to_a_worker_before_execv(self):
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        d = self.start_daemon(POLICY, spawnd=self.SPAWND, check=False)
+        held = self.connect(daemon=d)
+        self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+        (first,) = d.workers()
+        log.pause()
+        # the first worker is full: spawnd forks a second one for this connection
+        self.connect(daemon=d)
+        wait_for(self, lambda: [p for p in d.workers() if p != first and self.in_syslog(p)],
+                 "the new worker did not wait in syslog() before execv()")
+        (new,) = set(d.workers()) - {first}
+        # a failed handoff would go to a replacement worker, which then holds the last slot
+        wait_for(self, lambda: spawnd_queue(d.pid, new), "spawnd did not pass the connection to the new worker")
+        os.kill(new, signal.SIGTERM)
+        wait_for(self, lambda: not alive(new), "the new worker did not end on SIGTERM before execv()")
+        log.resume()
+        end = b"child (pid %d) terminated abnormally (signal %d)" % (new, signal.SIGTERM)
+        wait_for(self, lambda: any(end in m for m in log.messages),
+                 "the master did not log the SIGTERM end of the worker")
+        deadline = time.monotonic() + 10
+        while True:     # spawnd forks a new worker for this connection
+            self.assertIsNone(d.proc.poll(), "the master exited after SIGTERM to a worker:\n" + d.stderr_tail())
+            try:
+                with d.connect(timeout=2.0) as c:
+                    if c.pap("alice", "alicepw").status_name == "PASS":
+                        break
+            except (OSError, Closed, ProtocolError):
+                pass
+            self.assertLess(time.monotonic(), deadline, "no login after SIGTERM to a worker\n" + d.stderr_tail())
+            select.select([], [], [], 0.1)

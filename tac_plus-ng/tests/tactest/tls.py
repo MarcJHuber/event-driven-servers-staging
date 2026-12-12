@@ -59,7 +59,12 @@ import tempfile
 import threading
 import time
 
-from .daemon import scratch_dir
+from .daemon import free_udp_port, scratch_dir
+
+
+# CA.issue() default for eku: tells "no eku argument" from an explicit
+# "clientAuth", which a server fixture may ask for.
+_EKU_DEFAULT = object()
 
 
 def openssl_available():
@@ -67,12 +72,15 @@ def openssl_available():
 
 
 def dtls_client_available(option="-dtls1_2"):
-    """An OpenSSL built with "no-dtls" (or "no-dtls1" for option "-dtls1") has no such option in s_client."""
+    """An OpenSSL built with "no-dtls" (or "no-dtls1" for option "-dtls1") has no such option in s_client.
+
+    SClientSocket also needs -bind for DTLS (OpenSSL 3.0 and later).
+    """
     if not openssl_available():
         return False
     p = subprocess.run(["openssl", "s_client", "-help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        stdin=subprocess.DEVNULL, timeout=60)
-    return re.search(rb"^\s*%s\s" % re.escape(option.encode()), p.stdout, re.M) is not None
+    return all(re.search(rb"^\s*%s\s" % re.escape(o.encode()), p.stdout, re.M) for o in (option, "-bind"))
 
 
 def _openssl(*args, cwd=None):
@@ -124,8 +132,8 @@ class CA:
                                     "keyUsage = critical, keyCertSign, cRLSign\n"
                                     "subjectKeyIdentifier = hash\n")
 
-    def issue(self, name, subject, server=False, san=None, days=2, expired=False, aki="keyid", issuer=None, ca=False,
-              rsa_bits=None):
+    def issue(self, name, subject, server=False, san=None, days=2, expired=False, aki="keyid",
+              issuer=None, ca=False, rsa_bits=None, eku=_EKU_DEFAULT, string_mask=None):
         """(certificate, key) for subject, e.g. "/CN=nas1"; san e.g. "DNS:nas1, IP:127.0.0.5".
 
         expired: valid for one day in 2020. "openssl x509 -req" takes no
@@ -140,16 +148,35 @@ class CA:
         issuer: (certificate, key) of an intermediate CA to sign with
         instead of the root. ca: make an intermediate CA certificate.
         rsa_bits: an RSA key of this size instead of EC P-256, e.g. 1024.
+
+        eku is the extendedKeyUsage value. When it is not given, it is
+        "clientAuth" for a client certificate and "serverAuth" for
+        server=True; an explicit value is used unchanged, so a server
+        fixture can have "clientAuth" only. None omits the extension,
+        producing a certificate with no EKU at all.
+
+        string_mask is the openssl "string_mask" for the subject, read as
+        UTF-8: "MASK:0x800", for example, encodes every subject attribute
+        as a BMPString. None keeps openssl's default.
         """
         key, csr, crt = self.path(name + ".key"), self.path(name + ".csr"), self.path(name + ".crt")
         self._newkey(key, rsa_bits)
-        _openssl("req", "-batch", "-new", "-key", key, "-subj", subject, "-config", self._config(), "-out", csr)
+        req = ["req", "-batch", "-new", "-key", key, "-subj", subject]
+        cnf = self._config()
+        if string_mask:
+            req.append("-utf8")
+            cnf = self._ext(name + ".req.cnf", "[req]\ndistinguished_name = dn\nstring_mask = %s\n[dn]\n"
+                                               % string_mask)
+        _openssl(*req, "-config", cnf, "-out", csr)
+        if eku is _EKU_DEFAULT:
+            eku = "serverAuth" if server else "clientAuth"
         if ca:
             ext = "basicConstraints = critical, CA:true\nkeyUsage = critical, keyCertSign, cRLSign\n"
             ext += "subjectKeyIdentifier = hash\n"
         else:
             ext = "basicConstraints = CA:false\nkeyUsage = critical, digitalSignature\n"
-            ext += "extendedKeyUsage = %s\n" % ("serverAuth" if server else "clientAuth")
+            if eku is not None:
+                ext += "extendedKeyUsage = %s\n" % eku
         ext += "authorityKeyIdentifier = %s\n" % (aki if aki else "none")
         if san:
             ext += "subjectAltName = %s\n" % san
@@ -265,15 +292,26 @@ class SClientSocket:
     -nocommands: no command letters in what we send. If the handshake fails,
     s_client exits and the reader sees EOF. MSG_PEEK is emulated with a
     buffer.
+
+    DTLS: s_client binds source_port, by default the next one of the test
+    ports. close() ends s_client without a close_notify, and the daemon
+    ignores a new handshake from the address and port of a session it still
+    has (RFC 7360 5.1.1): a port of the ephemeral range can come again.
     """
 
-    def __init__(self, addr, options, timeout=5.0):
+    def __init__(self, addr, options, timeout=5.0, source_port=None):
         host, port = addr[0], addr[1]
-        target = "[%s]:%d" % (host, port) if ":" in host else "%s:%d" % (host, port)
+
+        def address(port):
+            return "[%s]:%d" % (host, port) if ":" in host else "%s:%d" % (host, port)
+        options = list(options)
+        if any(o.startswith("-dtls") for o in options):
+            self.source_port = source_port or free_udp_port(host)
+            options += ["-bind", address(self.source_port)]
         self.timeout = timeout
         self.peeked = b""
         self.err = tempfile.TemporaryFile()
-        self.proc = subprocess.Popen(["openssl", "s_client", "-connect", target] + list(options)
+        self.proc = subprocess.Popen(["openssl", "s_client", "-connect", address(port)] + options
                                      + ["-quiet", "-nocommands"],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err,
                                      start_new_session=True)
@@ -339,9 +377,10 @@ class DtlsSocket(SClientSocket):
     -timeout lets s_client send a lost handshake message again.
     """
 
-    def __init__(self, addr, ca, cert, timeout=5.0, version="-dtls1_2", cipher=None):
+    def __init__(self, addr, ca, cert, timeout=5.0, version="-dtls1_2", cipher=None, source_port=None):
         super().__init__(addr, [version, "-timeout", "-CAfile", ca, "-verify_return_error",
-                                "-cert", cert[0], "-key", cert[1]] + (["-cipher", cipher] if cipher else []), timeout)
+                                "-cert", cert[0], "-key", cert[1]] + (["-cipher", cipher] if cipher else []), timeout,
+                         source_port)
 
     def recv(self, n, flags=0):
         data = super().recv(n, flags)

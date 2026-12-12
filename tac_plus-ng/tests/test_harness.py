@@ -52,10 +52,12 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import (LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError, detect, needs_loopback_net,
-                     needs_udp_diag, needs_unix_diag, sanitizers)
+import tactest
+from tactest import (LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError, Syslog, config, detect,
+                     needs_loopback_net, needs_syslog, needs_udp_diag, needs_unix_diag, needs_wchan, sanitizers,
+                     syslog_outside, tls, wchan)
 from tactest import daemon
-from tactest.daemon import endpoint, fstat_bound, proc_stat, sockstat_listening
+from tactest.daemon import Daemon, endpoint, features_from_output, fstat_bound, proc_stat, sockstat_listening
 import test_process
 
 POLICY = """
@@ -303,6 +305,44 @@ class Harness(DaemonTestCase):
                               "drop %s:%s from ubsan.supp, it no longer fires" % (check, function))
                 if "#0 " in reports:        # some reports come without a stack trace
                     self.assertIn(" in %s " % function, reports)
+
+
+class SyslogPause(DaemonTestCase):
+    CONFIG = None
+
+    @needs_syslog
+    @needs_wchan
+    def test_failure_while_paused(self):
+        """A test fails while Syslog is paused: its cleanups resume the reading, and its daemon stops on SIGTERM."""
+        if syslog_outside(self):
+            return
+        daemons = []
+
+        class Paused(DaemonTestCase):
+            CONFIG = None
+
+            def runTest(test):
+                log = Syslog(test)
+                d = test.start_daemon(test_process.POLICY, check=False)
+                daemons.append(d)
+                test_process.wait_for(test, d.workers, "no worker")
+                (worker,) = d.workers()
+                log.pause()
+                # the master logs the end of the worker
+                os.kill(worker, signal.SIGKILL)
+                test_process.wait_for(test, lambda: wchan(d.pid) == "unix_wait_for_peer",
+                                      "the master did not wait in syslog()")
+                test.fail("failed on purpose")
+
+        result = unittest.TestResult()
+        Paused().run(result)
+        self.assertEqual(result.errors, [])
+        self.assertEqual([err.splitlines()[-1] for _, err in result.failures], ["AssertionError: failed on purpose"])
+        # SIGTERM: terminate() exits with 0
+        self.assertEqual([d.proc.returncode for d in daemons], [0])
+        # kept for an unexpected failure
+        for d in daemons:
+            d.remove()
 
 
 def quoted_source_values(source, name="TLS_OPTIONS"):
@@ -789,6 +829,53 @@ class UnixDiagProbe(unittest.TestCase):
                          ["the kernel has no sock_diag for Unix sockets: it needs CONFIG_UNIX_DIAG"] * 2)
 
 
+class WchanProbe(unittest.TestCase):
+    """The tests that read where a process waits skip where the kernel gives no function names."""
+
+    @unittest.skipUnless(LINUX, "wchan() reads /proc")
+    def test_skip_without_wchan(self):
+        ran = []
+
+        class Method(unittest.TestCase):
+            @needs_wchan
+            def test(self):
+                ran.append(self)
+
+        def no_file(pid):
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", "/proc/%d/wchan" % pid)
+
+        def denied(pid):
+            raise PermissionError(errno.EACCES, "Permission denied", "/proc/%d/wchan" % pid)
+
+        result = unittest.TestResult()
+        # without CONFIG_KALLSYMS there is no wchan file; without access to the symbols, it gives "0"
+        for fake in (no_file, lambda pid: "0", denied):
+            with mock.patch.object(tactest, "wchan", fake):
+                Method("test").run(result)
+        self.assertEqual(ran, [])
+        self.assertEqual([reason for _, reason in result.skipped],
+                         ["no /proc/<pid>/wchan: the kernel needs CONFIG_KALLSYMS",
+                          "/proc/<pid>/wchan gives no function names: no access to the kernel symbols",
+                          "cannot read /proc/<pid>/wchan: Permission denied"])
+
+    @unittest.skipUnless(LINUX, "wchan() reads /proc")
+    def test_one_function_name_is_enough(self):
+        """The probe child gives a name once and then runs again ("0"): the test runs."""
+        ran = []
+
+        class Method(unittest.TestCase):
+            @needs_wchan
+            def test(self):
+                ran.append(self)
+
+        names = iter(["0", "do_wait", "0"])
+        result = unittest.TestResult()
+        with mock.patch.object(tactest, "wchan", lambda pid: next(names, "0")):
+            Method("test").run(result)
+        self.assertEqual(result.skipped, [])
+        self.assertEqual(len(ran), 1)
+
+
 class Sanitizers(unittest.TestCase):
     """sanitizers(program) reads the binary of that program: a back-end can have other sanitizers than the daemon."""
 
@@ -804,6 +891,177 @@ class Sanitizers(unittest.TestCase):
         with mock.patch.dict(os.environ, TACTEST_PREFIX=tmp):
             self.assertEqual(sanitizers(), set())
             self.assertEqual(sanitizers("ldapmavis-mt"), {"address"})
+class HarnessScans(unittest.TestCase):
+    """The harness reads directives and features from text, not from comments."""
+
+    def test_commented_out_single_process_is_ignored(self):
+        cases = [
+            ("# single process = yes", False),
+            ("\t#single process = yes", False),
+            ("\t# single process = yes\n\tlisten { port = 49 }", False),
+            ("\t# single process = yes\n\t# single process = yes", False),
+            ("\tsingle process = yes", True),
+            ("single process=yes", True),
+            ("\t# single process = yes\n\tsingle process = yes", True),
+        ]
+        for spawnd, expected in cases:
+            with self.subTest(spawnd=spawnd):
+                d = Daemon(spawnd=spawnd)
+                self.addCleanup(d.remove)
+                self.assertIs(d.single_process, expected)
+
+    def test_single_process_parse_bool_forms_and_last_assignment(self):
+        cases = [
+            ("single process = true", True),
+            ("single process = permit", True),
+            ('single process = "yes"', True),
+            ("single process = deny", False),
+            ("single process = false", False),
+            ("single process = yes\n\tsingle process = no", False),
+            ("single process = no\n\tsingle process = true", True),
+            ("single process = yes}", True),
+            ("single process = yes\n\tlisten { port = 49 }", True),
+        ]
+        for spawnd, expected in cases:
+            with self.subTest(spawnd=spawnd):
+                d = Daemon(spawnd=spawnd)
+                self.addCleanup(d.remove)
+                self.assertIs(d.single_process, expected)
+
+    def test_single_process_in_custom_template(self):
+        """The flag is scanned from the rendered config, so a template counts too."""
+        cases = [
+            (config.BASE.replace("$spawnd", "$spawnd\n\tsingle process = yes"), True),
+            (config.BASE.replace("$spawnd", "$spawnd\n\t# single process = yes"), False),
+            (config.BASE, False),
+        ]
+        for template, expected in cases:
+            with self.subTest(expected=expected):
+                d = Daemon(template=template)
+                self.addCleanup(d.remove)
+                d.port = daemon.free_port(d.address)  # start() assigns the ports before write_config()
+                self.assertIs(d.single_process, expected)
+
+    def test_single_process_stop_uses_sigterm(self):
+        """A single-process daemon exits through its SIGTERM handler, not SIGKILL."""
+        d = Daemon(spawnd="single process = yes")
+        self.addCleanup(d.remove)
+        d.start()
+        problems = d.stop(remove=False)
+        self.assertEqual(problems, [])
+        proc = d.proc
+        assert proc is not None
+        self.assertEqual(proc.returncode, 0,
+                         "single process daemon was killed instead of exiting on SIGTERM")
+
+    def test_libressl_counts_as_openssl(self):
+        for out, expected in (
+                ("tac_plus-ng version x/PCRE2/ARES 1.27.0/OpenSSL 3.0.13/CRYPTO",
+                 {"pcre2", "openssl", "openssl3", "ares", "crypto"}),
+                ("tac_plus-ng version x/PCRE2/LibreSSL 3.3.6/CRYPTO", {"pcre2", "openssl", "crypto"}),
+                ("tac_plus-ng version x", set())):
+            with self.subTest(out=out):
+                self.assertEqual(features_from_output(out), expected)
+
+
+def eku_from_x509_text(text):
+    """The value of the "X509v3 Extended Key Usage" section of "openssl x509 -text", or "".
+
+    OpenSSL and LibreSSL print an extension as a header line followed by
+    its value on more-indented lines, so the section ends at the next
+    header or at a line indented no deeper. The value text can also occur
+    in another extension: read the section, not the whole dump.
+    """
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip().startswith("X509v3 Extended Key Usage:"):
+            indent = len(line) - len(line.lstrip())
+            values = []
+            for value in lines[i + 1:]:
+                if not value.strip():
+                    continue
+                if len(value) - len(value.lstrip()) <= indent:
+                    break
+                values.append(value.strip())
+            # OpenSSL puts several values on one line; LibreSSL puts each on its own line.
+            return ", ".join(values)
+    return ""
+
+
+class EkuSection(unittest.TestCase):
+    """eku_from_x509_text() reads the section of the -text output of OpenSSL and LibreSSL."""
+
+    def test_eku_sections(self):
+        cases = [
+            # OpenSSL 3.0: one value, then the next extension
+            ("OpenSSL", "        X509v3 extensions:\n"
+                        "            X509v3 Basic Constraints: \n"
+                        "                CA:FALSE\n"
+                        "            X509v3 Extended Key Usage: \n"
+                        "                TLS Web Client Authentication\n"
+                        "            X509v3 Authority Key Identifier: \n"
+                        "                AA:BB:CC\n",
+             "TLS Web Client Authentication"),
+            # LibreSSL: no trailing space after the colon, the same indented value
+            ("LibreSSL", "        X509v3 extensions:\n"
+                         "            X509v3 Key Usage: \n"
+                         "                Digital Signature\n"
+                         "            X509v3 Extended Key Usage:\n"
+                         "                TLS Web Server Authentication\n",
+             "TLS Web Server Authentication"),
+            # LibreSSL prints several values on separate lines
+            ("LibreSSL two values", "            X509v3 Extended Key Usage:\n"
+                                    "                TLS Web Server Authentication\n"
+                                    "                TLS Web Client Authentication\n",
+             "TLS Web Server Authentication, TLS Web Client Authentication"),
+            # two values on one line, as both print them
+            ("two values", "            X509v3 Extended Key Usage: \n"
+                           "                TLS Web Server Authentication, TLS Web Client Authentication\n",
+             "TLS Web Server Authentication, TLS Web Client Authentication"),
+            # the value in another extension must not count
+            ("decoy elsewhere", "            X509v3 Subject Alternative Name: \n"
+                                "                DNS:TLS Web Server Authentication.example\n"
+                                "            X509v3 Extended Key Usage: \n"
+                                "                TLS Web Client Authentication\n",
+             "TLS Web Client Authentication"),
+            # no section: an empty result, also with the value elsewhere
+            ("no section", "            X509v3 Basic Constraints: \n"
+                           "                CA:FALSE\n"
+                           "            1.2.3.4: \n"
+                           "                TLS Web Server Authentication\n",
+             ""),
+        ]
+        for name, text, expected in cases:
+            with self.subTest(name=name):
+                self.assertEqual(eku_from_x509_text(text), expected)
+
+
+class CaEku(unittest.TestCase):
+    """CA.issue() tells an omitted eku from an explicit one, also on a server fixture."""
+
+    def setUp(self):
+        if not tls.openssl_available():
+            self.skipTest("no openssl command to make certificates")
+        self.ca = tls.CA("ca-eku")
+        self.addCleanup(self.ca.remove)
+
+    def eku(self, name, **kw):
+        """The extendedKeyUsage of an issued certificate, from the \"X509v3 Extended Key Usage\" section of -text."""
+        crt, _ = self.ca.issue(name, "/CN=" + name, **kw)
+        p = subprocess.run(["openssl", "x509", "-noout", "-text", "-in", crt],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
+        return eku_from_x509_text(p.stdout.decode("utf-8", "replace"))
+
+    def test_explicit_client_auth_eku_on_a_server_fixture(self):
+        self.assertEqual(self.eku("server-client-eku", server=True, eku="clientAuth"),
+                         "TLS Web Client Authentication")
+
+    def test_omitted_eku_on_a_server_fixture_is_server_auth(self):
+        self.assertEqual(self.eku("server-default-eku", server=True), "TLS Web Server Authentication")
+
+    def test_none_eku_omits_the_extension(self):
+        self.assertEqual(self.eku("server-no-eku", server=True, eku=None), "")
 
 
 class TestFiles(unittest.TestCase):

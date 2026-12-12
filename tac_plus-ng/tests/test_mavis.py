@@ -409,7 +409,6 @@ def open_files_under(daemon, directory):
 
 
 @needs_loopback_net
-@unittest.skipUnless(LINUX, "open files are found through /proc")
 class DaclCacheExpired(DaemonTestCase):
     """tacinfo_cache closes a cache file that is older than "dacl cache timeout".
 
@@ -422,6 +421,7 @@ class DaclCacheExpired(DaemonTestCase):
                                                'directory = "@CACHE@" dacl cache timeout = 1 }')
     ROUNDS = 4
 
+    @unittest.skipUnless(LINUX, "open files are found through /proc")
     def test_expired_cache_file_is_closed(self):
         self.assertIn("dacl cache timeout = 1", self.POLICY)
         cache = scratch_dir("tacinfo-cache")
@@ -438,6 +438,29 @@ class DaclCacheExpired(DaemonTestCase):
                 self.assertEqual(open_files_under(d, cache), [])
         # every round after the first found an expired entry and asked the backend again
         self.assertEqual([e["type"] for e in stub.requests()], ["DACL"] * self.ROUNDS)
+
+    def test_refreshed_entry_is_kept(self):
+        """The answer after an expired entry goes into the cache again; the file of the first answer is made old."""
+        cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, cache)
+        d = self.start_daemon(DaclAnsweredAtOnce.POLICY.replace("@CACHE@", cache), udp=True)
+        stub = Stub(d)
+        stub.set(dacls={"demoacl": '{ data = "%s" }' % DACL_ACE})
+        event = b"aaa:event=acl-download"
+        new_ace = "permit ip host 192.0.2.8 any"
+        for i, ace in enumerate((DACL_ACE, new_ace, new_ace)):
+            if i == 1:
+                (path,) = glob.glob(os.path.join(cache, "*", "*"))
+                past = time.time() - 3600
+                os.utime(path, (past, past))
+                stub.set(dacls={"demoacl": '{ data = "%s" }' % new_ace})
+            r = self.radius(DACL_SECRET, daemon=d, source=DACL_NAS).access_request(
+                "#ACSACL#demoacl-00000000", "", message_authenticator=True,
+                attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", CISCO_VENDOR, 1, len(event) + 2) + event)])
+            self.assertEqual(r.code_name, "Access-Accept", r)
+            self.assertIn(b"ip:inacl#1=" + ace.encode(), b"".join(r.get(VENDOR_SPECIFIC)), i)
+        self.assertEqual([e["type"] for e in stub.requests()], ["DACL", "DACL"])
+        self.assertGreater(os.stat(path).st_mtime, past + 60, "the refreshed answer is not in the file")
 
 
 @needs_loopback_net
@@ -623,6 +646,49 @@ class ProfileOfAReplacedUser(DaemonTestCase):
         # the control: the cached user (of the AUTH answer) has no such profile, only the cache entry has it
         with d.connect() as c:
             self.assertNotEqual(c.author("alice", ["service=shell", "cmd="]).args, ["priv-lvl=7"])
+
+
+class SessionUserWithTimeRanges(DaemonTestCase):
+    """A user of a MAVIS answer whose profile has two "time" entries, a net and regular expressions.
+
+    Without a cache period, the user is freed when its session ends. Each "time"
+    entry registered the free of the one time table again, so the table was
+    freed twice and the worker stopped.
+    """
+
+    CONFIG = None
+
+    def test_logins_after_the_user_was_freed(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + PERMIT + "\tmavis cache timeout = 0\n")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "profile": """{
+            time always { "* * * * *" }
+            time every-day { "Any" }
+            net local { address = 127.0.0.1 }
+            profile { script {
+                if (service == shell) {
+                    if (cmd =~ /^reload/) deny
+                    if (cmd =~ "^configure") deny
+                    if (time == always) set tactest-always = yes
+                    if (time == every-day) set tactest-every-day = yes
+                    if (nas == local) set tactest-local = yes
+                    permit
+                }
+            } }
+        }"""}})
+        self.assertEqual(self.connect(daemon=d).pap("nobody", "pw").status_name, "FAIL")
+        workers = d.workers()
+        self.assertEqual(self.connect(daemon=d).pap("alice", "pw").status_name, "PASS")
+        r = self.connect(daemon=d).author("alice", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, sorted(r.args)),
+                         ("PASS_ADD", ["tactest-always=yes", "tactest-every-day=yes", "tactest-local=yes"]))
+        for cmd, status in (("show", "PASS_ADD"), ("reload", "FAIL"), ("configure", "FAIL")):
+            with self.subTest(cmd=cmd):
+                r = self.connect(daemon=d).author("alice", ["service=shell", "cmd=" + cmd, "cmd-arg=<cr>"])
+                self.assertEqual(r.status_name, status)
+        self.assertEqual(self.connect(daemon=d).pap("alice", "pw").status_name, "PASS")
+        self.assertEqual((stub.count(type="AUTH", user="alice"), stub.count(type="INFO", user="alice")), (2, 4))
+        self.assertEqual(d.workers(), workers)
 
 
 class CachedPasswordChange(DaemonTestCase):
@@ -1580,6 +1646,410 @@ class TacinfoCacheMustChange(DaemonTestCase):
         self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
 
 
+class TacinfoCacheInterimSkip(DaemonTestCase):
+    """tacinfo_cache writes the next answer after a cache hit that "script interim" skipped.
+
+    A cache hit set a module flag that only mavis_recv_out() cleared. With
+    "skip" in "script interim" the hit did not reach mavis_recv_out(), so
+    the module did not write the next answer of the backend.
+    """
+
+    CONFIG = None
+
+    def test_answer_after_a_skipped_cache_hit_is_kept(self):
+        cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, cache)
+        d = self.start_daemon('''
+	mavis module = tacinfo_cache {
+		directory = "%s"
+		script interim { if ($$TACTYPE == INFO) skip }
+	}
+''' % cache + Stub.module(childs=(1, 1)) + BACKEND + SHELL_BY_GROUP)
+        stub = Stub(d)
+        for group, level in (("staff", "1"), ("admins", "15")):
+            stub.set(users={"alice": {"password": "pw", "member": [group]}})
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+            with d.connect() as c:
+                r = c.author("alice", ["service=shell", "cmd="])
+            self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=" + level]), group)
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "AUTH"])
+
+
+class TacauthLimitInterimSkip(DaemonTestCase):
+    """tacauth_limit counts the next failed login after a refusal that "script interim" skipped.
+
+    A refusal from the blacklist set a module flag that only
+    mavis_recv_out() cleared. With "skip" in "script interim" the refusal
+    did not reach mavis_recv_out(), so the module did not count the next
+    failed login.
+    """
+
+    CONFIG = None
+
+    def test_failure_after_a_skipped_refusal_is_counted(self):
+        directory = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory)
+        d = self.start_daemon('''
+	mavis module = tacauth_limit {
+		directory = "%s"
+		blacklist count = 1
+		script interim { if ($$USER_RESPONSE =~ /banned/) skip }
+	}
+''' % directory + Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": "pw"}, "carol": {"password": "pw"}})
+        for user in ("bob", "bob", "carol", "carol"):
+            with d.connect() as c:
+                self.assertEqual(c.pap(user, "wrong").status_name, "FAIL", user)
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("bob", "NAK"), ("carol", "NAK")])
+
+    def test_long_directory_name(self):
+        """The file name took only the first 36 characters of the directory; here that is a file next to it."""
+        top = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, top)
+        directory = os.path.join(top, "a-directory-with-a-long-name")
+        os.mkdir(directory)
+        other = (directory + "/")[:36]
+        self.assertEqual(os.path.dirname(other), top)
+        with open(other, "w") as f:
+            f.write("other file\n")
+        d = self.start_daemon('''
+	mavis module = tacauth_limit {
+		directory = "%s"
+		blacklist count = 1
+	}
+''' % directory + Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": "pw"}})
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.pap("bob", "wrong").status_name, "FAIL")
+        with open(other) as f:
+            self.assertEqual(f.read(), "other file\n")
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("bob", "NAK")])
+        self.assertTrue(glob.glob(os.path.join(directory, "*", "*")), "no file in the directory")
+
+    def test_pending_failure_is_counted_after_a_refusal(self):
+        """The answer for carol arrives after the refusal of bob; only the refusal is not counted."""
+        directory = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory)
+        d = self.start_daemon('''
+	mavis module = tacauth_limit {
+		directory = "%s"
+		blacklist count = 1
+		script interim { if ($$USER_RESPONSE =~ /banned/) skip }
+	}
+''' % directory + Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
+        stub = Stub(d)
+        users = {"bob": {"password": "pw"}, "carol": {"password": "pw"}}
+        stub.set(users=users)
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", "wrong").status_name, "FAIL")
+        stub.set(users=users, hold=2)
+        with d.connect() as c:
+            s = c.session()
+            s.send(tacacs.Packet.authen_start(user="carol", data="wrong", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                              version=tacacs.VERSION_ONE))
+            deadline = time.monotonic() + 10
+            while stub.count() < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            with d.connect() as other:
+                self.assertEqual(other.pap("bob", "wrong").status_name, "FAIL")
+            stub.release(2)
+            self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("carol", "wrong").status_name, "FAIL")
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("bob", "NAK"), ("carol", "NAK")])
+
+
+class InterimReturn(DaemonTestCase):
+    """ "return" in "script interim" keeps the answer away from the module, also when it comes back later.
+
+    The external module delivers its answer through Mavis_send(), and there
+    "return" went on to mavis_recv_out(). Mavis_recv() already skips it.
+    """
+
+    CONFIG = None
+
+    def test_cache_does_not_keep_an_answer_after_return(self):
+        cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, cache)
+        d = self.start_daemon('''
+	mavis module = tacinfo_cache {
+		directory = "%s"
+		script interim { if ($$TACTYPE == AUTH) return }
+		script out { if ($$TACTYPE == AUTH) set $$RESULT = NAK }
+	}
+''' % cache + Stub.module(childs=(1, 1)) + BACKEND + SHELL_BY_GROUP)
+        stub = Stub(d)
+        for group in ("staff", "admins"):
+            stub.set(users={"alice": {"password": "pw", "member": [group]}})
+            if group == "admins":
+                with d.connect() as c:
+                    self.assertEqual(c.pap("alice", "pw").status_name, "FAIL", "no script out")
+            with d.connect() as c:
+                r = c.author("alice", ["service=shell", "cmd="])
+            self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=1"]), group)
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "AUTH"])
+
+
+SHELL_BY_GROUP = """
+	group staff { }
+	group admins { }
+	profile shell1 {
+		script { if (service == shell) { set priv-lvl = 1 permit } }
+	}
+	profile shell15 {
+		script { if (service == shell) { set priv-lvl = 15 permit } }
+	}
+	ruleset {
+		rule { script { if (member == admins) { profile = shell15 permit } if (member == staff) { profile = shell1 permit } } }
+	}
+"""
+
+
+class NonAckAnswerAttributes(DaemonTestCase):
+    """A NAK or ERR answer with TACMEMBER and TACPROFILE: the daemon uses them only from an ACK (doc: external module)."""
+
+    CONFIG = Stub.module(childs=(1, 1), script="""
+		script out {
+			if ($$USER =~ /nak/) set $$RESULT = NAK
+			if ($$USER =~ /err/) set $$RESULT = ERR
+		}
+""") + BACKEND + """
+	group admins { }
+	profile shell15 {
+		script { if (service == shell) { set priv-lvl = 15 permit } }
+	}
+	ruleset {
+		rule { script { if (member == admins) { profile = shell15 permit } } }
+		rule { script { permit } }
+	}
+"""
+
+    PROFILE = "{ profile { script { if (service == shell) { set priv-lvl = 7 permit } } } }"
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+        users = {}
+        for result in ("ack", "nak", "err"):
+            users["grp-" + result] = {"password": "pw", "member": ["admins"]}
+            users["prof-" + result] = {"password": "pw", "profile": self.PROFILE}
+        self.stub.set(users=users)
+
+    def test_profile_attributes_of_a_non_ack_answer_do_not_apply(self):
+        for user, login, author in (("grp-ack", "PASS", ("PASS_ADD", ["priv-lvl=15"])),
+                                    ("prof-ack", "PASS", ("PASS_ADD", ["priv-lvl=7"])),
+                                    ("grp-nak", "FAIL", ("FAIL", [])), ("prof-nak", "FAIL", ("FAIL", [])),
+                                    ("grp-err", "ERROR", ("ERROR", [])), ("prof-err", "ERROR", ("ERROR", []))):
+            with self.subTest(user=user):
+                self.assertEqual(self.connect().pap(user, "pw").status_name, login)
+                r = self.connect().author(user, ["service=shell", "cmd="])
+                self.assertEqual((r.status_name, r.args), author)
+        self.assertEqual({(e["user"], e["result"]) for e in self.stub.requests()},
+                         {(u, "ACK") for r in ("ack", "nak", "err") for u in ("grp-" + r, "prof-" + r)})
+
+
+# external-mt: ACK to each request; AUTH without IPADDR, and with PASSWORD_MUSTCHANGE once argv[1] exists
+MT_NAME_BACKEND = r"""
+import os, struct, sys
+
+def exact(n):
+    buf = b""
+    while len(buf) < n:
+        part = os.read(0, n - len(buf))
+        if not part:
+            sys.exit(0)
+        buf += part
+    return buf
+
+while True:
+    magic, length, _ = struct.unpack("!III", exact(12))
+    av = dict(line.split(" ", 1) for line in exact(length).decode().split("\n") if line)
+    with open(sys.argv[2], "a") as f:
+        f.write(av.get("49", "") + "\n")
+    av.pop("8", None)
+    av["6"] = "ACK"
+    if av.get("49") == "AUTH":
+        av.pop("14", None)
+        if os.path.exists(sys.argv[1]):
+            av["53"] = "1"
+    out = ("".join("%s %s\n" % kv for kv in av.items()) + "\n").encode()
+    out = struct.pack("!III", magic, len(out), 0) + out
+    while out:
+        out = out[os.write(1, out):]
+"""
+
+
+class TacinfoCacheRequestName(DaemonTestCase):
+    """tacinfo_cache names the file of an answer after the request, not after the answer.
+
+    The answer of a backend (or its "script out") can lack a hash
+    attribute of the request, here IPADDR. The file name then differed
+    from the one that INFO reads, and the removal for a must-change
+    answer missed the file that INFO reads.
+    """
+
+    CONFIG = None
+
+    def start(self, module, policy=PERMIT_ADMIN):
+        cache = self.cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, cache)
+        return self.start_daemon('\tmavis module = tacinfo_cache { directory = "%s" }\n' % cache
+                                 + module + BACKEND + policy)
+
+    def scenario(self, d, must_change):
+        """Two authorizations (the second from the file), a must-change login, one more authorization."""
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.author("alice", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        must_change()
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+        with d.connect() as c:
+            c.author("alice", ["service=shell", "cmd="])
+
+    def test_answer_without_a_hash_attribute_is_kept_for_the_request(self):
+        """A successful AUTH answer without IPADDR replaces the file that INFO reads."""
+        d = self.start(Stub.module(childs=(1, 1), script="""
+		script out { if ($$TACTYPE == AUTH) { unset $$IPADDR } }
+"""), policy=SHELL_BY_GROUP)
+        stub = Stub(d)
+        for group, level in (("staff", "1"), ("admins", "15")):
+            stub.set(users={"alice": {"password": "pw", "member": [group]}})
+            if group == "admins":
+                with d.connect() as c:
+                    self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+            with d.connect() as c:
+                r = c.author("alice", ["service=shell", "cmd="])
+            self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=" + level]), group)
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "AUTH"])
+
+    def test_answer_for_another_user_is_not_kept(self):
+        """The answer names another user: the daemon refuses it, and the module does not keep it for the request."""
+        d = self.start(Stub.module(childs=(1, 1), script="""
+		script out { if ($$USER == alice) { set $$USER = bob } }
+"""))
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw"}})
+        for _ in range(2):
+            with d.connect() as c:
+                c.author("alice", ["service=shell", "cmd="])
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "INFO"])
+        self.assertEqual(glob.glob(os.path.join(self.cache, "*", "*")), [])
+
+    def test_answer_without_the_timestamp_is_not_kept(self):
+        """The daemon refuses an answer without its TIMESTAMP; the module does not keep it for the request."""
+        d = self.start(Stub.module(childs=(1, 1), script="""
+		script out { if ($$TACTYPE == INFO) { unset $$TIMESTAMP } }
+"""))
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw"}})
+        for _ in range(2):
+            with d.connect() as c:
+                c.author("alice", ["service=shell", "cmd="])
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "INFO"])
+        self.assertEqual(glob.glob(os.path.join(self.cache, "*", "*")), [])
+
+    def test_answer_without_its_serial_removes_the_file(self):
+        """A successful AUTH answer without SERIAL is not kept, and the next INFO asks the backend."""
+        d = self.start(Stub.module(childs=(1, 1), script="""
+		script out { if ($$TACTYPE == AUTH) { unset $$SERIAL } }
+"""), policy=SHELL_BY_GROUP)
+        stub = Stub(d)
+        for group, level in (("admins", "15"), ("staff", "1")):
+            stub.set(users={"alice": {"password": "pw", "member": [group]}})
+            if group == "staff":
+                self.assertEqual(len(glob.glob(os.path.join(self.cache, "*", "*"))), 1)
+                with d.connect() as c:
+                    self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+                self.assertEqual(glob.glob(os.path.join(self.cache, "*", "*")), [])
+            with d.connect() as c:
+                r = c.author("alice", ["service=shell", "cmd="])
+            self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=" + level]), group)
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "AUTH", "INFO"])
+
+    def test_must_change_answer_without_its_serial(self):
+        """The serial does not decide a removal: a must-change answer without it removes the file of the request."""
+        d = self.start(Stub.module(childs=(1, 1), script="""
+		script out { if ($$TACTYPE == AUTH) { unset $$SERIAL } }
+"""))
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw"}})
+        self.scenario(d, lambda: stub.set(users={"alice": {"password": "pw", "mustchange": True}}))
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "AUTH", "INFO"])
+
+    def test_answer_of_the_next_module_after_notfound(self):
+        """The remote module answers NOTFOUND to AUTH, the external module below it answers: its answer still has the entry."""
+        state = {"password": b"pw", "notfound": ("AUTH",)}
+        module, requests = TimedOutPasswordChange.remote_peer(self, state)
+        d = self.start(module + Stub.module(childs=(1, 1)))
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw"}})
+        self.scenario(d, lambda: stub.set(users={"alice": {"password": "pw", "mustchange": True}}))
+        self.assertEqual((requests, [e["type"] for e in stub.requests()]), (["INFO", "AUTH", "INFO"], ["AUTH"]))
+
+    def test_answers_of_two_sessions_in_flight(self):
+        """The answer for alice arrives after the one for bob: each goes into the file of its own request."""
+        d = self.start(Stub.module(childs=(2, 2), script="""
+		script out { if ($$TACTYPE == AUTH) { unset $$IPADDR } }
+"""), policy=SHELL_BY_GROUP)
+        stub = Stub(d)
+        users = {"alice": {"password": "pw", "member": ["admins"]}, "bob": {"password": "pw", "member": ["staff"]}}
+        stub.set(users=users, hold=1)
+        with d.connect() as c:
+            s = c.session()
+            s.send(tacacs.Packet.authen_start(user="alice", data="pw", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                              version=tacacs.VERSION_ONE))
+            deadline = time.monotonic() + 10
+            while stub.count() < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual([(e["user"], e["type"]) for e in stub.requests()], [("alice", "AUTH")])
+            stub.set(users=users)
+            with d.connect() as other:
+                self.assertEqual(other.pap("bob", "pw").status_name, "PASS")
+            stub.release(1)
+            self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "PASS")
+        for user, level in (("alice", "15"), ("bob", "1")):
+            with d.connect() as c:
+                r = c.author(user, ["service=shell", "cmd="])
+            self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=" + level]), user)
+        self.assertEqual(sorted((e["user"], e["type"]) for e in stub.requests()), [("alice", "AUTH"), ("bob", "AUTH")])
+
+    def test_external(self):
+        d = self.start(Stub.module(childs=(1, 1), script="""
+		script out { if ($$TACTYPE == AUTH) { unset $$IPADDR } }
+"""))
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw"}})
+        self.scenario(d, lambda: stub.set(users={"alice": {"password": "pw", "mustchange": True}}))
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "AUTH", "INFO"])
+
+    def test_remote(self):
+        state = {"password": b"pw", "unset": {"AUTH": (b"14",)}}
+        module, requests = TimedOutPasswordChange.remote_peer(self, state)
+        d = self.start(module)
+        self.scenario(d, lambda: state.update(auth_reply={b"53": b"1"}))
+        self.assertEqual(requests, ["INFO", "AUTH", "INFO"])
+
+    @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "lib", "mavis", "libmavis_external-mt.so")),
+                         "configure builds external-mt only if it finds pthread")
+    def test_external_mt(self):
+        backend = self.scratch_file("backend.py", MT_NAME_BACKEND)
+        flag, log = self.scratch_file("flag", ""), self.scratch_file("requests", "")
+        os.unlink(flag)
+        d = self.start("""
+	mavis module = external-mt {
+		exec = "%s" "%s" "-u" "%s" "%s" "%s"
+	}
+""" % (sys.executable, sys.executable, backend, flag, log))
+        self.scenario(d, lambda: open(flag, "w").close())
+        with open(log) as f:
+            self.assertEqual(f.read().split(), ["INFO", "AUTH", "INFO"])
+
+
 class SessionUserAttributes(DaemonTestCase):
     """The attributes (av_ctx) of the MAVIS answers that a session-specific user keeps."""
 
@@ -1660,10 +2130,17 @@ class TimedOutPasswordChange(DaemonTestCase):
                     if password == state["password"]:
                         state["password"] = new_password
                     continue
-                av[b"6"] = b"ACK" if password == state["password"] else b"NAK"
+                av[b"6"] = b"ACK" if request == "INFO" or password == state["password"] else b"NAK"
                 if av.get(b"4") in state.get("error_users", ()):
                     av[b"6"] = b"ERR"
+                if request in state.get("notfound", ()):
+                    # the next module checks the password: NOTFOUND keeps the request
+                    av[b"6"] = b"NFD"
+                    if password is not None:
+                        av[b"8"] = password
                 av.update(state.get("auth_reply", {}))
+                for attribute in state.get("unset", {}).get(request, ()):
+                    av.pop(attribute, None)
                 sock.sendto(b"".join(b"%s %s\n" % item for item in av.items()), addr)
 
         thread = threading.Thread(target=serve, daemon=True)
@@ -1909,6 +2386,69 @@ class ProfileParseError(DaemonTestCase):
                          r"administrator to have a look at the TACACS\+ logs, providing the following\ninformation:\n\n"
                          r"        Device: 127\.0\.0\.1\n        User:   bob\n"
                          r"        Date:   \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\n\Z")
+
+
+class ScriptConditionParser(DaemonTestCase):
+    """The parser of a script condition has the restrictions and the parse error handling of the profile parser."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT
+
+    def author(self, user):
+        return self.connect().author(user, ["service=shell", "cmd="])
+
+    def test_no_include_in_a_backend_condition(self):
+        """The condition does not read the file: "include" is not a condition, the profile is invalid."""
+        path = self.scratch_file("condition", "user == bob\n")
+        script = 'if (include = "%s") { set priv-lvl = 15 permit } set priv-lvl = 1 permit' % path
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ profile { script { %s } } }" % script}})
+        r = self.author("bob")
+        self.assertEqual((r.status_name, r.args), ("FAIL", []), r)
+
+    def test_parse_error_in_a_backend_condition(self):
+        """The profile is invalid; the worker keeps its connections and answers the next request."""
+        workers = self.daemon.workers()
+        for condition in ("nonsense", "acl == missing", 'include = "/nonexistent"', 'user == "%s"' % ("x" * 41000)):
+            with self.subTest(condition=condition[:30]):
+                script = "if (%s) { permit } permit" % condition
+                Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ profile { script { %s } } }" % script},
+                                             "alice": {"password": "pw"}})
+                with self.connect() as other:
+                    self.assertEqual(self.author("bob").status_name, "FAIL")
+                    self.assertEqual(other.pap("alice", "pw").status_name, "PASS")
+                self.assertEqual(self.daemon.workers(), workers)
+
+    def test_deep_backend_condition(self):
+        """Up to 1024 levels of brackets and negations work; a deeper condition makes the profile invalid."""
+        workers = self.daemon.workers()
+        for condition, expected in (("(" * 1000 + "user == bob" + ")" * 1000, ("PASS_ADD", ["priv-lvl=15"])),
+                                    ("!" * 1000 + "(user == bob)", ("PASS_ADD", ["priv-lvl=15"])),
+                                    ("(" * 9000 + "user == bob" + ")" * 9000, ("FAIL", [])),
+                                    ("!" * 10000 + "(user == bob)", ("FAIL", []))):
+            with self.subTest(condition=condition[:12], length=len(condition)):
+                script = "if (%s) { set priv-lvl = 15 permit } permit" % condition
+                Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ profile { script { %s } } }" % script}})
+                r = self.author("bob")
+                self.assertEqual((r.status_name, r.args), expected, r)
+                self.assertEqual(self.daemon.workers(), workers)
+
+    def test_configuration_condition(self):
+        """In the configuration file, a condition can include a file and replaces ${VAR}."""
+        path = self.scratch_file("condition", "user == carol\n")
+        script = 'if (include = "%s") { profile = p15 permit } if (user == "$${TACTEST_COND_USER}") { profile = p7 permit }' % path
+        with mock.patch.dict(os.environ, {"TACTEST_COND_USER": "dave"}):
+            d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + """
+	profile p15 { script { set priv-lvl = 15 permit } }
+	profile p7 { script { set priv-lvl = 7 permit } }
+	profile p1 { script { set priv-lvl = 1 permit } }
+	ruleset {
+		rule { script { %s profile = p1 permit } }
+	}
+""" % script)
+        Stub(d).set(users={user: {"password": "pw"} for user in ("carol", "dave", "erin")})
+        for user, level in (("carol", 15), ("dave", 7), ("erin", 1)):
+            with self.subTest(user=user):
+                r = self.connect(daemon=d).author(user, ["service=shell", "cmd="])
+                self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=%d" % level]), r)
 
 
 class ChallengeResponse(DaemonTestCase):
@@ -2257,12 +2797,12 @@ class MavisAnswerFreed(DaemonTestCase):
             return self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + policy + PERMIT, check=False, **kw)
 
     def worker(self, d):
-        """The one worker, as (pid, starttime): leaked_answers() checks that the same process ends."""
+        """The one worker, as (pid, starttime): leak_reports() checks that the same process ends."""
         (worker,) = d.workers().items()
         return worker
 
-    def leaked_answers(self, d, worker, function="av_new"):
-        """The LeakSanitizer reports of function (av_new()) of the worker, after it exits."""
+    def leak_reports(self, d, worker):
+        """All LeakSanitizer reports of the worker, after the worker exits."""
         self.assertEqual(self.worker(d), worker)
         pid, start = worker
         os.kill(pid, signal.SIGTERM)
@@ -2277,7 +2817,11 @@ class MavisAnswerFreed(DaemonTestCase):
         # the configuration pools always leak: a complete, symbolized report has them
         for text in ("ERROR: LeakSanitizer", " in main ", "SUMMARY: AddressSanitizer"):
             self.assertIn(text, report)
-        return [b for b in re.split(r"\n(?=(?:Direct|Indirect) leak)", report) if " in %s " % function in b]
+        return re.split(r"\n(?=(?:Direct|Indirect) leak)", report)
+
+    def leaked_answers(self, d, worker, function="av_new"):
+        """The LeakSanitizer reports of function (av_new()) of the worker, after it exits."""
+        return [b for b in self.leak_reports(d, worker) if " in %s " % function in b]
 
     def test_refused_logins_free_the_answer(self):
         d = self.start("")
@@ -2389,6 +2933,21 @@ class MavisAnswerFreed(DaemonTestCase):
         c.close()
         self.assertEqual([e["result"] for e in stub.requests(type="DACL")], ["ACK", "ACK", "NOTFOUND"])
         self.assertEqual(self.leaked_answers(d, worker), [])
+
+    def test_invalid_script_conditions_free_their_parser(self):
+        """A parse error in a backend condition frees the condition parser before the profile is refused."""
+        # at the parse error, the expansion of the alias in the condition parser has a token left
+        d = self.start("\talias badcond { nonsense more }\n")
+        stub = Stub(d)
+        worker = self.worker(d)
+        # the long string fails before the condition parser exists
+        for condition in ("nonsense", 'include = "/nonexistent"', "badcond", 'user == "%s"' % ("x" * 41000)):
+            stub.set(users={"bob": {"password": "pw", "profile": "{ profile { script { if (%s) { permit } permit } } }" % condition}})
+            with self.subTest(condition=condition[:20]), d.connect() as c:
+                self.assertEqual(c.author("bob", ["service=shell", "cmd="]).status_name, "FAIL")
+        blocks = self.leak_reports(d, worker)
+        self.assertEqual([b for b in blocks if " in sym_normalize_cond_start " in b], [])
+        self.assertEqual([b for b in blocks if " in sym_get " in b and " in tac_script_cond_parse_r " in b], [])
 
     @needs_loopback_net
     def test_host_banners_are_freed_with_the_host(self):

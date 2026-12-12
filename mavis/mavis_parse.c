@@ -1992,6 +1992,7 @@ static struct sym *sym_child_new(struct sym *parent, char *in, size_t len)
     sym->in = sym->tin = Xcalloc(1, len + 1);
     memcpy(sym->in, in, len);
     sym->len = sym->tlen = (int) len;
+    sym->flag_prohibit_include = parent->flag_prohibit_include;
     sym->flag_prohibit_envvar = parent->flag_prohibit_envvar;
     sym->parent = parent;
     sym_init(sym);
@@ -2000,6 +2001,11 @@ static struct sym *sym_child_new(struct sym *parent, char *in, size_t len)
 
 void sym_child_free(struct sym *sym)
 {
+    while (sym->token_chain) {
+	struct token_chain *chain = sym->token_chain->next;
+	free(sym->token_chain);
+	sym->token_chain = chain;
+    }
     free(sym->filename);
     free(sym->in);
     free(sym);
@@ -2008,13 +2014,17 @@ void sym_child_free(struct sym *sym)
 int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 {
     if (sym->code == S_leftbra) {
-#define SYM_COND_BUFSIZE 40960
-	char *buf = calloc(1, SYM_COND_BUFSIZE);
-	char *b = buf, *p;
+	// on the stack: a parse error in the loop leaves nothing behind
+#define COND_BUF_MAX 40960
+	char buf[COND_BUF_MAX];
+	char *b = buf, *be = buf + COND_BUF_MAX - 100;
 	int bc = 1;
 	enum token prev = S_unknown;
 #define EC_MAX 1024
 	int e[EC_MAX], ec = 0;
+	// nesting of brackets and negations: the condition parsers recurse for each level
+#define COND_DEPTH_MAX 1024
+	int depth = 0, db[COND_DEPTH_MAX + 2] = { 0 };
 
 	sym_get(sym);		// S_leftbra
 
@@ -2024,7 +2034,9 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 	*b++ = '(';
 	*b++ = '(';
 
-	while (bc && (b < buf + SYM_COND_BUFSIZE - 100)) {
+	while (bc) {
+	    if (b > be)
+		parse_error(sym, "Condition too long.");
 	    switch (sym->code) {
 	    case S_and:
 		*b++ = ')';
@@ -2033,6 +2045,7 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		*b++ = '&';
 		*b++ = ' ';
 		*b++ = '(';
+		depth = db[bc];
 		prev = sym->code;
 		sym_get(sym);
 		continue;
@@ -2045,10 +2058,13 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		*b++ = ' ';
 		*b++ = '(';
 		*b++ = '(';
+		depth = db[bc];
 		prev = sym->code;
 		sym_get(sym);
 		continue;
 	    case S_leftbra:
+		if (++depth > COND_DEPTH_MAX)
+		    parse_error(sym, "Condition nested too deeply.");
 		if (prev == S_exclmark) {
 		    *b++ = '(';
 		    *b++ = '(';
@@ -2061,6 +2077,7 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		*b++ = '(';
 		*b++ = '(';
 		bc++;
+		db[bc] = depth;
 		prev = sym->code;
 		sym_get(sym);
 		continue;
@@ -2082,6 +2099,7 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		    bc = 0;
 		    continue;
 		}
+		depth = db[bc];
 		prev = sym->code;
 		sym_get(sym);
 		continue;
@@ -2094,6 +2112,10 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 	    case S_tilde:
 		sym->flag_parse_pcre = 1;
 		break;
+	    case S_exclmark:
+		if (++depth > COND_DEPTH_MAX)
+		    parse_error(sym, "Condition nested too deeply.");
+		break;
 	    case S_eof:
 		parse_error(sym, "EOF unexpected");
 	    default:;
@@ -2101,17 +2123,18 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 	    prev = sym->code;
 	    *b++ = ' ';
 
-	    for (p = sym->raw; p < sym->tin - 1; p++)
-		*b++ = *p;
-	    *b = 0;
+	    ptrdiff_t raw_len = sym->tin - 1 - sym->raw;
+	    if (raw_len > be - b)
+		parse_error(sym, "Condition too long.");
+	    if (raw_len > 0) {
+		memcpy(b, sym->raw, raw_len);
+		b += raw_len;
+	    }
 	    sym_get(sym);
 	    sym->flag_parse_pcre = 0;
 	}
-	while (*b)
-	    b++;
 
 	*mysym = sym_child_new(sym, buf, b - buf);
-	free(buf);
 	return -1;
     }
     return 0;

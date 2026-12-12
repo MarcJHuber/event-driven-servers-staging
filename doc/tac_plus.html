@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">TACACS+</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: 9b8e80aa53eaceb34f863c4a0ea13a93bc684d5c $<br></span>
+<span class="releaseinfo">$Id: 9e78255c128fd790113f3698cdbb20efe1e1abb6 $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -106,21 +106,21 @@
 </dl>
 </dd>
 <dt>7. <a class="lk" href="#AEN2894">Frequently Asked Questions</a></dt>
-<dt>8. <a class="lk" href="#AEN3140">Canned Configurations</a></dt>
+<dt>8. <a class="lk" href="#AEN3141">Canned Configurations</a></dt>
 <dd>
 <dl>
-<dt>8.1. <a class="lk" href="#AEN3143">Login Authentication</a></dt>
-<dt>8.2. <a class="lk" href="#AEN3154">Command Authorization</a></dt>
-<dt>8.3. <a class="lk" href="#AEN3168">Network Access Authorization</a></dt>
-<dt>8.4. <a class="lk" href="#AEN3181">ARAP</a></dt>
-<dt>8.5. <a class="lk" href="#AEN3189">Callback</a></dt>
+<dt>8.1. <a class="lk" href="#AEN3144">Login Authentication</a></dt>
+<dt>8.2. <a class="lk" href="#AEN3155">Command Authorization</a></dt>
+<dt>8.3. <a class="lk" href="#AEN3169">Network Access Authorization</a></dt>
+<dt>8.4. <a class="lk" href="#AEN3182">ARAP</a></dt>
+<dt>8.5. <a class="lk" href="#AEN3190">Callback</a></dt>
 </dl>
 </dd>
-<dt>9. <a class="lk" href="#AEN3203">Authorization AV pairs</a></dt>
-<dt>10. <a class="lk" href="#AEN3618">Upgrading from Previous Releases</a></dt>
-<dt>11. <a class="lk" href="#AEN3634">Bugs</a></dt>
-<dt>12. <a class="lk" href="#AEN3648">References</a></dt>
-<dt>13. <a class="lk" href="#AEN3658">Copyrights and Acknowledgements</a></dt>
+<dt>9. <a class="lk" href="#AEN3204">Authorization AV pairs</a></dt>
+<dt>10. <a class="lk" href="#AEN3619">Upgrading from Previous Releases</a></dt>
+<dt>11. <a class="lk" href="#AEN3635">Bugs</a></dt>
+<dt>12. <a class="lk" href="#AEN3649">References</a></dt>
+<dt>13. <a class="lk" href="#AEN3659">Copyrights and Acknowledgements</a></dt>
 </dl>
 </div>
 <div class="section">
@@ -3671,16 +3671,17 @@ vpdn outgoing example.com ip NAS</pre></li>
 <p><span class="bold"><b class="emphasis">What about MSCHAP?</b></span></p>
 <p>The daemon contains mschap support. Mschap is configured the same way as chap, only using the <tt class="literal">mschap</tt> keyword in place of the <tt class="literal">chap</tt> keyword.</p>
 <p>Like ARAP, MSCHAP requires DES support. Use the <tt class="literal">--with-ssl</tt> flag when configuring the package.</p>
+<p>With OpenSSL 3, DES is in the legacy provider. The daemon loads the legacy provider when it starts. If the legacy provider is not available, MS-CHAP logins fail and the daemon logs an error.</p>
 </li>
 </ul>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN3140" id="AEN3140">8. Canned Configurations</a></h2>
+<h2 class="section"><a name="AEN3141" id="AEN3141">8. Canned Configurations</a></h2>
 <p>Here are some canned configurations for getting demos started:</p>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3143" id="AEN3143">8.1. Login Authentication</a></h3>
+<h3 class="section"><a name="AEN3144" id="AEN3144">8.1. Login Authentication</a></h3>
 <p>A canned configuration for login authentication only. This allows user <tt class="literal">fred</tt> to login with password <tt class="literal">abcdef</tt>. If the TACACS+ server dies, the enable secret will be accepted as a login password instead.</p>
 <p><span class="bold"><b class="emphasis">Daemon:</b></span></p>
 <pre class="screen">id = spawnd {
@@ -3701,7 +3702,7 @@ tacacs-server host ...
 tacacs-server key some key</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3154" id="AEN3154">8.2. Command Authorization</a></h3>
+<h3 class="section"><a name="AEN3155" id="AEN3155">8.2. Command Authorization</a></h3>
 <p>This will allow user <tt class="literal">fred</tt> to login with password <tt class="literal">abcdef</tt> and to run the privileged (level 15) commands <tt class="literal">write terminal</tt> and <tt class="literal">configure</tt>. All other privileged commands will be denied.</p>
 <p>The "none" keyword in the NAS configuration line means that if the TACACS+ server dies, any command will be allowed.</p>
 <p><span class="bold"><b class="emphasis">Daemon:</b></span></p>
@@ -3728,7 +3729,7 @@ tacacs-server host 10.1.1.1
 tacacs-server key some key</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3168" id="AEN3168">8.3. Network Access Authorization</a></h3>
+<h3 class="section"><a name="AEN3169" id="AEN3169">8.3. Network Access Authorization</a></h3>
 <p>This config allows <tt class="literal">fred</tt> to login to <tt class="literal">line 1</tt> with password <tt class="literal">abcdef</tt> (or to and to run ppp using chap authentication. The chap password is <tt class="literal">lab</tt>.</p>
 <p><span class="bold"><b class="emphasis">Daemon:</b></span></p>
 <pre class="screen">id = spawnd {
@@ -3766,7 +3767,7 @@ line 1
 ! need "modem inout" here and flow control if using a modem</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3181" id="AEN3181">8.4. ARAP</a></h3>
+<h3 class="section"><a name="AEN3182" id="AEN3182">8.4. ARAP</a></h3>
 <p><span class="bold"><b class="emphasis">Daemon:</b></span></p>
 <pre class="screen">id = spawnd {
     listen = { port = 49 }
@@ -3806,7 +3807,7 @@ line 1
   flowcontrol hardware</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3189" id="AEN3189">8.5. Callback</a></h3>
+<h3 class="section"><a name="AEN3190" id="AEN3190">8.5. Callback</a></h3>
 <div class="note">
 <table class="note" width="100%" border="0">
 <tr>
@@ -3887,7 +3888,7 @@ int async 6
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN3203" id="AEN3203">9. Authorization AV pairs</a></h2>
+<h2 class="section"><a name="AEN3204" id="AEN3204">9. Authorization AV pairs</a></h2>
 <p>The following authorization AV pairs specify which service is being authorized and are typically accompanied by protocol AV pairs and other, additional pairs from the lists below. (For a complete and current list of supported AV pairs and required IOS releases search <a class="lk" href="http://www.cisco.com/" target="_top">http://www.cisco.com/</a> for "TACACS+ Attribute-Value Pairs".)</p>
 <ul>
 <li>
@@ -4309,7 +4310,7 @@ debug multilink
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN3618" id="AEN3618">10. Upgrading from Previous Releases</a></h2>
+<h2 class="section"><a name="AEN3619" id="AEN3619">10. Upgrading from Previous Releases</a></h2>
 <p>There may be some caveats to consider if you're using a previous version of the software:</p>
 <ul>
 <li>
@@ -4322,7 +4323,7 @@ debug multilink
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN3634" id="AEN3634">11. Bugs</a></h2>
+<h2 class="section"><a name="AEN3635" id="AEN3635">11. Bugs</a></h2>
 <ul>
 <li>
 <p>There may still be some nasty bugs lurking in the code. Please contact the author via the "Event-Driven Servers" Google Group at <code class="email">&lt;<a class="lk" href="mailto:event-driven-servers@googlegroups.com">event-driven-servers@googlegroups.com</a>&gt;</code> or <a class="lk" href="http://groups.google.com/group/event-driven-servers" target="_top">http://groups.google.com/group/event-driven-servers</a> if you think you've found one.</p>
@@ -4340,7 +4341,7 @@ debug multilink
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN3648" id="AEN3648">12. References</a></h2>
+<h2 class="section"><a name="AEN3649" id="AEN3649">12. References</a></h2>
 <ul>
 <li>
 <p><a class="lk" href="https://tools.ietf.org/html/draft-grant-tacacs-02" target="_top">draft-grant-tacacs-02.txt - The TACACS+ Protocol (Version 1.78)</a></p>
@@ -4352,7 +4353,7 @@ debug multilink
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN3658" id="AEN3658">13. Copyrights and Acknowledgements</a></h2>
+<h2 class="section"><a name="AEN3659" id="AEN3659">13. Copyrights and Acknowledgements</a></h2>
 <p>Please see the source for copyright and licensing information of individual files.</p>
 <ul>
 <li>
@@ -4391,7 +4392,7 @@ debug multilink
 </li>
 <li>
 <p>The end-user documentation included with the redistribution, if any, must include the following acknowledgment:</p>
-<a name="AEN3701" id="AEN3701"></a>
+<a name="AEN3702" id="AEN3702"></a>
 <blockquote class="BLOCKQUOTE">
 <p>This product includes software developed by Marc Huber (<code class="email">&lt;<a class="lk" href="mailto:Marc.Huber@web.de">Marc.Huber@web.de</a>&gt;</code>).</p>
 </blockquote>

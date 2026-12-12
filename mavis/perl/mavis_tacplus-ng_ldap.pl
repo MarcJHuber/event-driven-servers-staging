@@ -60,7 +60,7 @@ LDAP_BASE_GROUP
 	Example: "dc=example,dc=com"
 
 LDAP_CONNECT_TIMEOUT
-	Timeout for initital connect to remote LDAP server. Default: 1 (second)
+	Timeout for initial connect to remote LDAP server. Default: 1 (second)
 
 LDAP_FILTER
 	LDAP search filter
@@ -245,6 +245,8 @@ $LDAP_SKIP_POSIXGROUP	= $ENV{'LDAP_SKIP_POSIXGROUP'} if exists $ENV{'LDAP_SKIP_P
 $LDAP_SKIP_GROUPOFNAMES	= $ENV{'LDAP_SKIP_GROUPOFNAMES'} if exists $ENV{'LDAP_SKIP_GROUPOFNAMES'};
 $LDAP_DEBUG_TIME	= $ENV{'LDAP_DEBUG_TIME'} if exists $ENV{'LDAP_DEBUG_TIME'};
 
+# IO::Socket::SSL counts the handshake timeout in whole seconds; this must come before it loads
+{ package IO::Socket::SSL; use Time::HiRes qw(time); }
 use Net::LDAP qw(LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION LDAP_SIZELIMIT_EXCEEDED LDAP_NO_SUCH_OBJECT);
 use Net::LDAP::Constant qw(LDAP_EXTENSION_PASSWORD_MODIFY LDAP_CAP_ACTIVE_DIRECTORY);
 use Net::LDAP::Extension::SetPassword;

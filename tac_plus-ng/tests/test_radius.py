@@ -39,6 +39,7 @@ import unittest
 
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, config, features, ipv6_available, local_address,
                      needs_loopback_net, needs_udp_diag, radius, tacacs, udp_diag_missing)
+from tactest.crypto import challenge_response, mschapv2_challenge_hash, nt_hash
 from tactest.daemon import binary, parse_only, sanitizer_env, udp_sockets
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
@@ -315,6 +316,217 @@ class ProfilePasswordCondition(DaemonTestCase):
 
 
 ACCT_START = [(radius.USER_NAME, b"alice"), (radius.ACCT_STATUS_TYPE, struct.pack("!I", 1))]
+# A Cisco-AVPair is an 8-byte vendor header plus its value. Fifteen pairs
+# with a 247-byte value are 15 * 255 bytes. With the 18-byte
+# Message-Authenticator (a TLS build), a 16th value of 225 bytes ends the
+# attributes exactly at the 4058-byte boundary: 20 + 4058 + 18 = 4096. One
+# more value byte does not fit. Without the Message-Authenticator
+# (--minimum build), the boundary is 4076 attribute bytes, so a 16th value
+# of 243 bytes ends exactly there and one more value byte does not fit.
+REPLY_BOUNDARY_VALUES = [247] * 15 + [225]
+REPLY_OVERFLOW_VALUES = [247] * 15 + [226]
+REPLY_BOUNDARY_NOMA_VALUES = [247] * 15 + [243]
+REPLY_OVERFLOW_NOMA_VALUES = [247] * 15 + [244]
+
+VENDOR_SPECIFIC = 26
+VID_CISCO = 9
+CISCO_AVPAIR = 1
+
+MICROSOFT = 311
+MS_CHAP_CHALLENGE = 11
+MS_CHAP2_RESPONSE = 25
+MS_CHAP2_SUCCESS = 26
+MS_MPPE_SEND_KEY = 16
+MS_MPPE_RECV_KEY = 17
+
+
+def cisco_avpairs(packet):
+    """Cisco-AVPair values (vendor 9, sub-type 1) in a RADIUS reply."""
+    values = []
+    for value in packet.get(VENDOR_SPECIFIC):
+        if len(value) < 8 or struct.unpack("!I", value[:4])[0] != VID_CISCO:
+            continue
+        p = 4
+        while p + 2 <= len(value):
+            sub_type, sub_len = value[p], value[p + 1]
+            if sub_len < 2 or p + sub_len > len(value):
+                break
+            if sub_type == CISCO_AVPAIR:
+                values.append(value[p + 2:p + sub_len])
+            p += sub_len
+    return values
+
+
+def reply_capacity_policy():
+    """Profiles whose attributes end at, and one byte past, both boundaries."""
+    def profile(name, values):
+        return ("\tprofile %s {\n\t\tscript {\n" % name
+                + "".join('\t\t\tset radius[Cisco:Cisco-AVPair] = "%s"\n' % ("y" * n)
+                          for n in values)
+                + "\t\t\tpermit\n\t\t}\n\t}\n")
+
+    return ("\tinclude = \"%s\"\n" % DICTIONARY
+            + "\tdevice radius-nas {\n\t\taddress = 127.0.0.6\n\t\tkey = tactest\n"
+              "\t\tradius.key = %s\n\t}\n" % SECRET
+            + profile("boundary", REPLY_BOUNDARY_VALUES)
+            + profile("overflow", REPLY_OVERFLOW_VALUES)
+            + profile("boundary-noma", REPLY_BOUNDARY_NOMA_VALUES)
+            + profile("overflow-noma", REPLY_OVERFLOW_NOMA_VALUES)
+            + "\tuser boundary-user {\n\t\tpassword login = clear boundarypw\n"
+              "\t\tpassword pap = login\n\t\tprofile = boundary\n\t}\n"
+            + "\tuser overflow-user {\n\t\tpassword login = clear overflowpw\n"
+              "\t\tpassword pap = login\n\t\tprofile = overflow\n\t}\n"
+            + "\tuser boundary-noma-user {\n\t\tpassword login = clear boundarypw\n"
+              "\t\tpassword pap = login\n\t\tprofile = boundary-noma\n\t}\n"
+            + "\tuser overflow-noma-user {\n\t\tpassword login = clear overflowpw\n"
+              "\t\tpassword pap = login\n\t\tprofile = overflow-noma\n\t}\n")
+
+
+REPLY_CAPACITY_POLICY = reply_capacity_policy()
+
+
+@needs_loopback_net
+class ReplyCapacity(DaemonTestCase):
+    """rad_attr_add() must keep an attribute ending exactly at the usable boundary.
+
+    The reply reserves the 20-byte header and, in a TLS build, the 18-byte
+    Message-Authenticator, leaving 4058 attribute bytes; without the
+    Message-Authenticator (--minimum), 4076 attribute bytes are usable. A
+    profile whose attributes end exactly at the boundary makes a legal
+    4096-byte packet; the ">=" guard dropped its final attribute (EAP review
+    finding 1). One byte past the boundary must still be dropped.
+    """
+
+    CONFIG = REPLY_CAPACITY_POLICY
+    UDP = True
+
+    def radius(self, secret, **kw):
+        kw.setdefault("source", NAS)
+        return super().radius(secret, **kw)
+
+    def boundary_case(self):
+        if "openssl" in features():
+            return "boundary-user", REPLY_BOUNDARY_VALUES, 4058
+        return "boundary-noma-user", REPLY_BOUNDARY_NOMA_VALUES, 4076
+
+    def overflow_case(self):
+        if "openssl" in features():
+            return "overflow-user", REPLY_OVERFLOW_VALUES, 4058
+        return "overflow-noma-user", REPLY_OVERFLOW_NOMA_VALUES, 4076
+
+    def test_attribute_ending_at_the_boundary_is_sent(self):
+        user, values, boundary = self.boundary_case()
+        r = self.radius(SECRET).access_request(user, "boundarypw",
+                                               message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual([len(v) for v in cisco_avpairs(r)], values,
+                         "the attribute ending at the %d-byte boundary was dropped" % boundary)
+        self.assertEqual(len(r.raw), 4096, "the boundary reply is not exactly 4096 bytes")
+        if "openssl" in features():
+            self.assertIs(r.message_authenticator, True)
+
+    def test_attribute_past_the_boundary_is_dropped(self):
+        user, values, boundary = self.overflow_case()
+        r = self.radius(SECRET).access_request(user, "overflowpw",
+                                               message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual([len(v) for v in cisco_avpairs(r)], values[:-1],
+                         "an attribute past the %d-byte boundary was sent" % boundary)
+        expected_len = 20 + sum(8 + n for n in values[:-1])
+        if "openssl" in features():
+            expected_len += 18
+            self.assertIs(r.message_authenticator, True)
+        self.assertEqual(len(r.raw), expected_len)
+
+
+# MS-CHAPv2 appends MS-CHAP2-Success (51 bytes) after the profile attributes.
+# Fifteen pairs with a 247-byte value are 3825 bytes; a 16th with a 174-byte
+# value is 182 bytes. The profile ends at 4007 bytes, leaving exactly 89:
+# 4007 + 51 + 20 (header) + 18 (Message-Authenticator) = 4096. The success
+# attribute ends at the last usable byte, so it must be sent.
+MSCHAP_BOUNDARY_VALUES = [247] * 15 + [174]
+
+
+def mschap_boundary_policy():
+    def profile(name, values):
+        return ("\tprofile %s {\n\t\tscript {\n" % name
+                + "".join('\t\t\tset radius[Cisco:Cisco-AVPair] = "%s"\n' % ("y" * n)
+                          for n in values)
+                + "\t\t\tpermit\n\t\t}\n\t}\n")
+
+    return ("\tinclude = \"%s\"\n" % DICTIONARY
+            + "\tdevice radius-nas {\n\t\taddress = 127.0.0.6\n\t\tkey = tactest\n"
+              "\t\tradius.key = %s\n\t}\n" % SECRET
+            + profile("mschap-boundary", MSCHAP_BOUNDARY_VALUES)
+            + "\tuser mschap-boundary-user {\n\t\tpassword ms-chap = clear boundarypw\n"
+              "\t\tprofile = mschap-boundary\n\t}\n")
+
+
+MSCHAP_BOUNDARY_POLICY = mschap_boundary_policy()
+
+
+def mschapv2_request(user, password):
+    authenticator_challenge, peer_challenge = os.urandom(16), os.urandom(16)
+    challenge = mschapv2_challenge_hash(peer_challenge, authenticator_challenge, user.encode())
+    response = bytes([1, 0]) + peer_challenge + bytes(8) + challenge_response(challenge, nt_hash(password))
+    req = radius.Packet(radius.ACCESS_REQUEST)
+    req.attributes = [
+        (radius.USER_NAME, user.encode()),
+        (VENDOR_SPECIFIC, struct.pack("!I", MICROSOFT) + bytes([MS_CHAP_CHALLENGE, 18])
+         + authenticator_challenge),
+        (VENDOR_SPECIFIC, struct.pack("!I", MICROSOFT) + bytes([MS_CHAP2_RESPONSE, len(response) + 2])
+         + response),
+    ]
+    return req
+
+
+def microsoft_values(packet, attribute):
+    """Values of one Microsoft vendor sub-attribute in a RADIUS reply."""
+    values = []
+    for value in packet.get(VENDOR_SPECIFIC):
+        if len(value) < 6 or struct.unpack("!I", value[:4])[0] != MICROSOFT:
+            continue
+        rest = value[4:]
+        while len(rest) >= 2:
+            if rest[1] < 2:
+                break
+            if rest[1] > len(rest):
+                raise AssertionError("sub-attribute %d claims %d bytes, %d left"
+                                     % (rest[0], rest[1], len(rest)))
+            if rest[0] == attribute:
+                values.append(rest[2:rest[1]])
+            rest = rest[rest[1]:]
+    return values
+
+
+@unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
+@needs_loopback_net
+class MschapReplyCapacity(DaemonTestCase):
+    """The MS-CHAPv2 reply checks must let an attribute end exactly at the boundary."""
+
+    CONFIG = MSCHAP_BOUNDARY_POLICY
+    UDP = True
+
+    def radius(self, secret, **kw):
+        kw.setdefault("source", NAS)
+        return super().radius(secret, **kw)
+
+    def test_mschap2_success_ending_at_the_boundary_is_sent(self):
+        r = self.radius(SECRET).exchange(mschapv2_request("mschap-boundary-user", "boundarypw"),
+                                         message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual([len(v) for v in cisco_avpairs(r)], MSCHAP_BOUNDARY_VALUES,
+                         "a profile attribute was dropped")
+        self.assertEqual(len(r.raw), 4096, "the boundary reply is not exactly 4096 bytes")
+        self.assertIs(r.message_authenticator, True)
+        success = microsoft_values(r, MS_CHAP2_SUCCESS)
+        self.assertEqual(len(success), 1, r)
+        self.assertEqual(len(success[0]), 43, r)     # ident + "S=" + 40 hex digits
+        self.assertEqual(success[0][1:3], b"S=", r)
+        self.assertEqual(microsoft_values(r, MS_MPPE_SEND_KEY), [],
+                         "the MS-MPPE keys must not fit after the success attribute")
+        self.assertEqual(microsoft_values(r, MS_MPPE_RECV_KEY), [],
+                         "the MS-MPPE keys must not fit after the success attribute")
 
 
 @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
@@ -1546,6 +1758,53 @@ class DaclName:
 @needs_loopback_net
 class DaclNameStatic(DaclName, DaemonTestCase):
     CONFIG = POLICY + DACLS
+
+
+# 18 ACEs of 200 bytes and one tail ACE sized for the build's page budget:
+# the Message-Authenticator reservation is 18 bytes in an SSL build and 0 in
+# a --minimum build. With the old page budget (which omitted the 20-byte
+# RADIUS header) the tail ACE would be added and the Access-Challenge would
+# exceed 4096 bytes; with the fix the tail ACE is moved to the continuation
+# page and the first reply stays within 4096 bytes.
+_BIG_ACE = "permit ip any any" + "x" * (200 - len("permit ip any any"))
+_MA_RESERVE = 18 if "openssl" in features() else 0
+_BIG_TAIL = "permit ip any any" + "x" * (79 + 18 - _MA_RESERVE - len("permit ip any any"))
+BIG_DACL = "\tdacl bigacl {\n\t\tdata = \"\n" + "\n".join(
+    [_BIG_ACE] * 18 + [_BIG_TAIL]) + "\n\"\n\t}\n"
+
+
+@needs_loopback_net
+class DaclPageBudget(DaemonTestCase):
+    """A DACL page must stay within 4096 bytes and continue with State."""
+
+    CONFIG = POLICY + BIG_DACL
+    UDP = True
+
+    def download(self, state=None):
+        marker = struct.pack("!IBB", CISCO_VENDOR, 1,
+                             len(ACL_DOWNLOAD) + 2) + ACL_DOWNLOAD
+        attrs = [(VENDOR_SPECIFIC, marker)]
+        if state is not None:
+            attrs.append((radius.STATE, state))
+        return self.radius(SECRET, source=NAS).access_request(
+            "#ACSACL#bigacl-00000000", "", message_authenticator=True,
+            attributes=attrs)
+
+    def test_page_budget_stays_within_4096_and_continues(self):
+        r = self.download()
+        self.assertEqual(r.code_name, "Access-Challenge", r)
+        self.assertLessEqual(len(r.raw), 4096, "the DACL page exceeds the RADIUS limit")
+        self.assertEqual(b"".join(r.get(VENDOR_SPECIFIC)).count(b"ip:inacl#"), 18,
+                         "the 19th ACE was sent instead of a continuation State")
+        state = (r.get(radius.STATE) or [None])[0]
+        assert state is not None
+        self.assertEqual(struct.unpack("!I", state)[0], 18)
+
+        r2 = self.download(state=state)
+        self.assertEqual(r2.code_name, "Access-Accept", r2)
+        self.assertLessEqual(len(r2.raw), 4096)
+        self.assertEqual(b"".join(r2.get(VENDOR_SPECIFIC)).count(b"ip:inacl#"), 1,
+                         "the continuation page did not carry the last ACE")
 
 
 @needs_loopback_net
