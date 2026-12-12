@@ -31,6 +31,7 @@
 import os
 import re
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -264,6 +265,46 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         self.assertEqual(c.access_request("carol", "carolpw", message_authenticator=True).code_name, "Access-Accept")
 
     @unittest.skipUnless(LINUX, "workers through /proc")
+    def test_reply_queued_at_the_retire_timeout(self):
+        """The reply is in the output queue and the session is gone when the retire timeout comes: it goes out.
+
+        The worker is stopped while the MAVIS answer comes and the retire timeout passes. select() restarts
+        after SIGCONT (epoll_wait() can fail with EINTR) and gives the answer first. periodics() runs next,
+        before the poll that writes the reply.
+        """
+        os.environ["IO_POLL_MECHANISM"] = "16"     # select()
+        self.addCleanup(os.environ.pop, "IO_POLL_MECHANISM")
+        backend = "\tuser backend = mavis\n\tlogin backend = mavis\n\tpap backend = mavis\n"
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tretire timeout = 3\n" + backend + POLICY,
+                              udp=True, debug=1 << 20)
+        (old,) = d.workers()
+        for pid in d.descendants():     # the old worker and its MAVIS child exit
+            d.baseline.forget(pid)
+        stub = Stub(d)
+        stub.set(users={"carol": {"password": "carolpw"}}, hold=1)
+        c = self.radius(SECRET, daemon=d, source=NAS, timeout=CLOSE_TIMEOUT)
+        req = radius.Packet(radius.ACCESS_REQUEST)
+        req.attributes = [(radius.USER_NAME, b"carol"),
+                          (radius.USER_PASSWORD, radius.encrypt_password("carolpw", SECRET, req.authenticator))]
+        c.send_raw(req.encode(SECRET, message_authenticator=True))
+        self.wait_debug(d, r"^%d: .* looking for user carol in MAVIS backend" % old)
+        os.kill(old, signal.SIGSTOP)
+        self.addCleanup(lambda: alive(old) and os.kill(old, signal.SIGCONT))
+        stub.release(1)
+        time.sleep(5)   # past the retire timeout and the next periodics() tick
+        os.kill(old, signal.SIGCONT)
+        r = radius.Packet.decode(c.recv_raw())
+        self.assertEqual((r.identifier, r.code_name), (req.identifier, "Access-Accept"), r)
+        deadline = time.monotonic() + 10.0
+        while alive(old) and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertFalse(alive(old), "the retired worker did not exit after the reply")
+        with open(d.stderr_path) as f:
+            log = f.read()
+        self.assertRegex(log, r"(?ms)^%d: .* result for user carol .*^%d: .* Retire timeout is up\..*^%d: .* Exiting\.$"
+                         % (old, old, old), "not the order answer, retire timeout, exit")
+
+    @unittest.skipUnless(LINUX, "workers through /proc")
     @unittest.skipUnless(os.environ.get("TACTEST_SLOW"),
                          "slow test: set TACTEST_SLOW=1; holds a request past a 60 s periodics_ctx() tick")
     def test_reply_of_a_request_in_progress_past_the_context_check(self):
@@ -299,6 +340,77 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
             select.select([], [], [], 0.05)
         with open(d.stderr_path) as f:
             self.assertRegex(f.read(), r"(?m)^%d: .* Exiting\.$" % old, "the retired worker did not exit normally")
+
+    @unittest.skipUnless(LINUX, "workers through /proc")
+    @unittest.skipUnless(os.environ.get("TACTEST_SLOW"),
+                         "slow test: set TACTEST_SLOW=1; waits for a 60 s periodics_ctx() tick")
+    def test_retired_context_ends_after_its_last_session_expires(self):
+        """The request of the retired context gets no MAVIS answer: the context ends after its session expires.
+
+        "single-connection may-close = no" keeps the context after its last session. The MAVIS stub holds
+        the request for 60 s, longer than the test waits.
+        """
+        backend = "\tuser backend = mavis\n\tlogin backend = mavis\n\tpap backend = mavis\n"
+        policy = POLICY.replace("\t\tradius.key = %s\n" % SECRET, "\t\tradius.key = %s\n"
+                                "\t\tsingle-connection may-close = no\n\t\tsession timeout = 5\n" % SECRET)
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tretire timeout = 15\n" + backend + policy,
+                              udp=True, debug=1 << 20)
+        (old,) = d.workers()
+        for pid in d.descendants():     # the old worker and its MAVIS child exit
+            d.baseline.forget(pid)
+        stub = Stub(d)
+        stub.set(users={"carol": {"password": "carolpw"}}, hold=1)
+        self.addCleanup(stub.release, 1)
+        c = self.radius(SECRET, daemon=d, source=NAS, timeout=CLOSE_TIMEOUT)
+        self.assertEqual(self.welcome(c), [b"welcome"])   # the context starts: periodics_ctx() runs 60 s later
+        start = time.monotonic()
+        time.sleep(10)
+        req = radius.Packet(radius.ACCESS_REQUEST)
+        req.attributes = [(radius.USER_NAME, b"carol"),
+                          (radius.USER_PASSWORD, radius.encrypt_password("carolpw", SECRET, req.authenticator))]
+        c.send_raw(req.encode(SECRET, message_authenticator=True))
+        self.wait_debug(d, r"^%d: .* looking for user carol in MAVIS backend" % old)
+        self.wait_debug(d, r"^%d: .* Retire timeout is up\." % old, timeout=20.0)
+        while alive(old) and time.monotonic() < start + 67:     # the stub answers at start + 70
+            select.select([], [], [], 0.05)
+        self.assertFalse(alive(old), "the retired context stayed after its last session expired")
+        with open(d.stderr_path) as f:
+            self.assertRegex(f.read(), r"(?m)^%d: .* Exiting\.$" % old, "the retired worker did not exit normally")
+
+    @unittest.skipUnless(LINUX, "workers through /proc")
+    def test_no_reply_from_the_old_worker_after_the_answer_of_its_host_lookup(self):
+        """The old worker gets the MAVIS answer of the host lookup of a new client after the end of its contexts.
+
+        The answer set the input of the context again, so the old worker answered with the policy before the
+        reload. The worker is stopped while the answer and SCM_MAY_DIE come; select() gives the socket to
+        spawnd (dup(0) at the start) before the MAVIS child.
+        """
+        os.environ["IO_POLL_MECHANISM"] = "16"     # select()
+        self.addCleanup(os.environ.pop, "IO_POLL_MECHANISM")
+        policy = Stub.module(childs=(1, 1)) + POLICY.replace("\t\tradius.key = %s\n" % SECRET,
+                                                             "\t\tradius.key = %s\n\t\tmavis backend = yes\n" % SECRET)
+        d = self.start_daemon(policy, udp=True, debug=1 << 20)
+        (old,) = d.workers()
+        for pid in d.descendants():     # the old worker and its MAVIS child exit
+            d.baseline.forget(pid)
+        stub = Stub(d)
+        stub.set(hosts={NAS: "{ }"}, hold=1)
+        c = self.radius(SECRET, daemon=d, source=NAS, timeout=3.0)
+        req = radius.Packet(radius.ACCESS_REQUEST)
+        req.attributes = [(radius.USER_NAME, b"alice"),
+                          (radius.USER_PASSWORD, radius.encrypt_password("alicepw", SECRET, req.authenticator))]
+        c.send_raw(req.encode(SECRET, message_authenticator=True))
+        self.wait_debug(d, r"^%d: .* looking for host %s in MAVIS backend" % (old, NAS))
+        os.kill(old, signal.SIGSTOP)
+        self.addCleanup(lambda: alive(old) and os.kill(old, signal.SIGCONT))
+        stub.release(1)
+        time.sleep(1)   # the MAVIS child writes its answer
+        # a probe through spawnd would queue a connection for the old worker before SCM_MAY_DIE
+        d.reload(policy.replace('"welcome"', '"welcome back"'), probe=lambda: set(d.workers()) - {old})
+        os.kill(old, signal.SIGCONT)
+        with self.assertRaises(TimeoutError, msg="the old worker answered after the end of its contexts"):
+            c.recv_raw()
+        self.assertEqual(self.welcome(c), [b"welcome back"])
 
 
 @needs_loopback_net

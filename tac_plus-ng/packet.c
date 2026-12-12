@@ -1790,7 +1790,7 @@ void tac_write(struct context *ctx, int cur)
     }
     io_clr_o(ctx->io, cur);
 
-    if (ctx->dying && !ctx->delayed && !(ctx->udp == BISTATE_YES && RB_first(ctx->sessions)))	// a UDP request still waits for its reply
+    if (ctx->dying && !ctx->delayed && !(ctx->udp_drain && RB_first(ctx->sessions)))	// a request still waits for its reply
 	cleanup(ctx, cur);
 }
 

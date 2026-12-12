@@ -156,6 +156,7 @@ static void end_plain_udp_contexts(void)
 	if (ctx->out || ctx->delayed || RB_first(ctx->sessions)) {
 	    io_clr_i(ctx->io, ctx->sock);	// tac_write() ends it after the last reply
 	    ctx->dying = 1;
+	    ctx->udp_drain = 1;
 	} else
 	    cleanup_later(ctx);
     }
@@ -332,7 +333,7 @@ static void periodics(struct context *ctx, int cur __attribute__((unused)))
 
 static void periodics_ctx(struct context *ctx, int cur __attribute__((unused)))
 {
-    if (!ctx->out && !ctx->delayed && !(ctx->dying && ctx->udp == BISTATE_YES && RB_first(ctx->sessions))) {	// replies still to send
+    if (!ctx->out && !ctx->delayed && !(ctx->udp_drain && RB_first(ctx->sessions))) {	// replies still to send
 	if ((ctx->udp == BISTATE_NO) && (ctx->host->tcp_timeout || ctx->dying) && (ctx->last_io + ctx->host->tcp_timeout < io_now.tv_sec)) {
 	    cleanup(ctx, ctx->sock);
 	    return;
@@ -359,11 +360,9 @@ static void periodics_ctx(struct context *ctx, int cur __attribute__((unused)))
 
     tac_script_expire_exec_context(ctx);
 
-    if (ctx->dying && ctx->udp == BISTATE_YES && !ctx->out && !ctx->delayed && !RB_first(ctx->sessions))	// nothing more to send
-	cleanup(ctx, ctx->sock);
-    else if ((ctx->host->cleanup_when_idle == TRISTATE_YES) && !ctx->out && !ctx->delayed &&
-	     !RB_first(ctx->sessions) && !RB_first(ctx->shellctxcache) &&
-	     ctx->eap_hold_until < io_now.tv_sec)
+    if ((ctx->host->cleanup_when_idle == TRISTATE_YES) && !ctx->out && !ctx->delayed &&
+	!RB_first(ctx->sessions) && !RB_first(ctx->shellctxcache) &&
+	ctx->eap_hold_until < io_now.tv_sec)
 	cleanup(ctx, ctx->sock);
     else
 	io_sched_renew_proc(ctx->io, ctx, (void *) periodics_ctx);

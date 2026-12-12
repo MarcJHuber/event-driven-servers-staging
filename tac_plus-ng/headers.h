@@ -834,6 +834,7 @@ struct context {
 	BISTATE(single_connection_test);	/* single-connection capable, but not telling? */
 	BISTATE(single_connection_did_warn);
 	BISTATE(dying);
+	BISTATE(udp_drain);	/* end_plain_udp_contexts(): reads stopped, ends after the replies of its sessions */
 	BISTATE(key_fixed);
 	BISTATE(revmap_pending);
 	BISTATE(revmap_timedout);
