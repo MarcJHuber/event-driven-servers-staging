@@ -682,15 +682,19 @@ static int dnhash_add_entry(LDAP *ldap, struct dnhash **h, struct berval **direc
 		    break;
 		}
 	    }
-	    for (int i = 0; !error && i < success; i++) {
+	    // a fault in the data of the user must not hide a server error of a search in flight
+	    for (int i = 0; error != GROUPS_SERVER_ERROR && i < success; i++) {
 		LDAPMessage *res = NULL;
 		// a memberOf value of a group that the server does not have; a result can have the type of its first message
-		if ((error = group_search_result(ldap, msgid[i], &res, GROUPS_USER_ERROR)) == GROUPS_COMPLETE
-		    && ldap_count_entries(ldap, res) != 1) {
+		int rc = group_search_result(ldap, msgid[i], &res, GROUPS_USER_ERROR);
+		if (rc == GROUPS_COMPLETE && ldap_count_entries(ldap, res) != 1) {
 		    // the group is not visible: its parent groups are not known
 		    fprintf(stderr, "%d: group search: no entry for %s\n", __LINE__, list[cur].dn[first + i]);
-		    error = GROUPS_USER_ERROR;
-		} else if (error == GROUPS_COMPLETE) {
+		    rc = GROUPS_USER_ERROR;
+		}
+		if (rc != GROUPS_COMPLETE)
+		    error = rc;
+		else if (!error) {
 		    LDAPMessage *entry = ldap_first_entry(ldap, res);
 
 		    BerElement *be = NULL;
@@ -755,11 +759,14 @@ static int dnhash_add_entry_groupOfNames(LDAP *ldap, struct dnhash **h, char *dn
 		    break;
 		}
 	    }
-	    for (int i = 0; !error && i < success; i++) {
+	    // a size limit must not hide a server error of a search in flight
+	    for (int i = 0; error != GROUPS_SERVER_ERROR && i < success; i++) {
 		LDAPMessage *res = NULL;
 		// noSuchObject: LDAP_BASE_GROUP does not exist
-		if ((error = group_search_result(ldap, msgid[i], &res, GROUPS_SERVER_ERROR)) == GROUPS_COMPLETE
-		    && ldap_count_entries(ldap, res) > 0) {
+		int rc = group_search_result(ldap, msgid[i], &res, GROUPS_SERVER_ERROR);
+		if (rc != GROUPS_COMPLETE)
+		    error = rc;
+		else if (!error) {
 		    for (LDAPMessage * entry = ldap_first_entry(ldap, res); entry; entry = ldap_next_entry(ldap, entry)) {
 			char *gdn = ldap_get_dn(ldap, entry);
 			if (!dnhash_match(h, gdn))
