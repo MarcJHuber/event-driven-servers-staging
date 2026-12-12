@@ -648,6 +648,49 @@ class ProfileOfAReplacedUser(DaemonTestCase):
             self.assertNotEqual(c.author("alice", ["service=shell", "cmd="]).args, ["priv-lvl=7"])
 
 
+class SessionUserWithTimeRanges(DaemonTestCase):
+    """A user of a MAVIS answer whose profile has two "time" entries, a net and regular expressions.
+
+    Without a cache period, the user is freed when its session ends. Each "time"
+    entry registered the free of the one time table again, so the table was
+    freed twice and the worker stopped.
+    """
+
+    CONFIG = None
+
+    def test_logins_after_the_user_was_freed(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + PERMIT + "\tmavis cache timeout = 0\n")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "profile": """{
+            time always { "* * * * *" }
+            time every-day { "Any" }
+            net local { address = 127.0.0.1 }
+            profile { script {
+                if (service == shell) {
+                    if (cmd =~ /^reload/) deny
+                    if (cmd =~ "^configure") deny
+                    if (time == always) set tactest-always = yes
+                    if (time == every-day) set tactest-every-day = yes
+                    if (nas == local) set tactest-local = yes
+                    permit
+                }
+            } }
+        }"""}})
+        self.assertEqual(self.connect(daemon=d).pap("nobody", "pw").status_name, "FAIL")
+        workers = d.workers()
+        self.assertEqual(self.connect(daemon=d).pap("alice", "pw").status_name, "PASS")
+        r = self.connect(daemon=d).author("alice", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, sorted(r.args)),
+                         ("PASS_ADD", ["tactest-always=yes", "tactest-every-day=yes", "tactest-local=yes"]))
+        for cmd, status in (("show", "PASS_ADD"), ("reload", "FAIL"), ("configure", "FAIL")):
+            with self.subTest(cmd=cmd):
+                r = self.connect(daemon=d).author("alice", ["service=shell", "cmd=" + cmd, "cmd-arg=<cr>"])
+                self.assertEqual(r.status_name, status)
+        self.assertEqual(self.connect(daemon=d).pap("alice", "pw").status_name, "PASS")
+        self.assertEqual((stub.count(type="AUTH", user="alice"), stub.count(type="INFO", user="alice")), (2, 4))
+        self.assertEqual(d.workers(), workers)
+
+
 class CachedPasswordChange(DaemonTestCase):
     """With a MAVIS cache period, a password change goes to the backend, and the old password is not cached.
 

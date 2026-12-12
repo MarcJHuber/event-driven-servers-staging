@@ -52,6 +52,6 @@ void *(mem_free)(mem_t * m, void *p);
 void *mem_attach(mem_t *, void *);
 void *mem_detach(mem_t * m, void *p);
 int mem_contains(mem_t * m, void *p);
-void mem_add_free(mem_t * m, void *, void *);
+void mem_add_free(mem_t * m, void (*)(void *), void *);
 
 #endif				/* __MEMOPS_H__ */
