@@ -269,7 +269,8 @@ jobs:
       # the FreeradiusClient tests skip if a backend is built with radcli
       - run: |
           for b in radmavis radmavis-mt; do build/*/tests-prefix/sbin/$b 2>&1 | grep "^Version: .*/freeradius-client$" || exit 1; done
-      - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests -k test_radmavis
+      # Matrix_radmavis: the RADIUS rows of test_mavis_type_matrix.py with the freeradius-client configuration
+      - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests -k "test_radmavis or Matrix_radmavis"
       - if: failure()
         uses: actions/upload-artifact@v7
         with:

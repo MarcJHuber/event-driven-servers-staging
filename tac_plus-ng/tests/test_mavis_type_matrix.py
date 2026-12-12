@@ -186,7 +186,10 @@ def radius_module(path, kind):
     def module(case, script):
         if not hasattr(case, "radius_conf"):  # one server B for all daemons of the test
             server = test_radmavis.RadmavisTestCase.start_server(case)
-            case.radius_conf = test_radmavis.RadmavisTestCase.radcli_conf(case, server.udp_port)
+            # freeradius-client refuses the radcli configuration file and dictionary
+            fixture = (test_radmavis.FreeradiusClient if test_radmavis.library(path) == "freeradius-client"
+                       else test_radmavis.RadmavisTestCase)
+            case.radius_conf = fixture.radcli_conf(case, server.udp_port)
         name = os.path.basename(path)
         return f'\tmavis module = {kind} {{\n{script}\t\texec = "{path}" "{name}" "-c" "{case.radius_conf}"\n\t}}\n'
 
