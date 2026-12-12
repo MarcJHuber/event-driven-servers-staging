@@ -2,7 +2,7 @@ spawnd
 
 Marc Huber
 
-   $Id: fccd071f0a4b9c852c9946c3da25e84a08de18c2 $
+   $Id: d363e56ec48ad0aac4eb3e0534515b465f2b4d90 $
      __________________________________________________________
 
    Table of Contents
@@ -461,6 +461,13 @@ syslog severity = INFO
    the server process with less than users_max users, which serves
    the lowest number of connections. Otherwise, the connection
    will stall until an existing connection terminates.
+
+   A server process that retires (for example at its retire limit,
+   at its retire timeout, or at SIGHUP) tells spawnd. spawnd then
+   removes it from the distribution and does not count its
+   connections. The process continues to serve these connections.
+   When this takes the number of users below the limit, the
+   stalled connections continue.
 
    If the sticky feature is enabled, spawnd will try to assign
    connections to server processes based on the remote IP address
