@@ -29,6 +29,7 @@
 """RADIUS: Access-Request with PAP over UDP and RADIUS/TCP."""
 
 import os
+import re
 import select
 import socket
 import struct
@@ -178,6 +179,17 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
                 if time.monotonic() >= deadline:
                     raise
 
+    def wait_debug(self, d, pattern, timeout=10.0):
+        """Wait until a line of the debug output (stderr_path) matches pattern."""
+        deadline = time.monotonic() + timeout
+        while True:
+            with open(d.stderr_path) as f:
+                if re.search(pattern, f.read(), re.M):
+                    return
+            if time.monotonic() >= deadline:
+                self.fail("no line %r in the debug output after %.0f s" % (pattern, timeout))
+            select.select([], [], [], 0.05)
+
     def test_client_gets_the_new_policy_after_sighup(self):
         """The reload changes the reply message and removes bob."""
         bob = "\tuser bob {\n\t\tpassword login = clear bobpw\n\t\tpassword pap = login\n\t}\n"
@@ -206,6 +218,39 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         with open(d.stderr_path) as f:  # not a crash that a request sent again hides
             self.assertRegex(f.read(), r"(?m)^%d: .* Exiting\.$" % old, "the retired worker did not exit normally")
         self.assertEqual(self.welcome(c), [b"welcome"])
+
+    @unittest.skipUnless(LINUX, "workers through /proc")
+    def test_replies_of_requests_in_progress_at_the_retire_timeout(self):
+        """The MAVIS answers for two requests of a client come after the retire timeout: both replies go out."""
+        backend = "\tuser backend = mavis\n\tlogin backend = mavis\n\tpap backend = mavis\n"
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tretire timeout = 2\n" + backend + POLICY,
+                              udp=True, debug=1 << 20)
+        (old,) = d.workers()
+        for pid in d.descendants():     # the old worker and its MAVIS child exit
+            d.baseline.forget(pid)
+        stub = Stub(d)
+        users = ("carol", "dave")
+        stub.set(users={u: {"password": u + "pw"} for u in users}, hold=[1, 2])
+        c = self.radius(SECRET, daemon=d, source=NAS, timeout=CLOSE_TIMEOUT)
+        self.assertEqual(self.welcome(c), [b"welcome"])   # alice is local: the context of the client is there
+        sent = {}
+        for identifier, user in enumerate(users):
+            req = radius.Packet(radius.ACCESS_REQUEST, identifier=identifier)
+            req.attributes = [(radius.USER_NAME, user.encode()),
+                              (radius.USER_PASSWORD, radius.encrypt_password(user + "pw", SECRET, req.authenticator))]
+            c.send_raw(req.encode(SECRET, message_authenticator=True))     # once: not sent again
+            sent[identifier] = user
+        self.wait_debug(d, r"^%d: .* Retire timeout is up\." % old)
+        for n, user in enumerate(users, 1):     # dave waits for MAVIS while the reply for carol goes out
+            stub.release(n)
+            r = radius.Packet.decode(c.recv_raw())
+            self.assertEqual((sent[r.identifier], r.code_name, r.get(radius.REPLY_MESSAGE)),
+                             (user, "Access-Accept", [b"welcome"]))
+        deadline = time.monotonic() + 10.0
+        while alive(old) and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertFalse(alive(old), "the retired worker did not exit after the replies")
+        self.assertEqual(c.access_request("carol", "carolpw", message_authenticator=True).code_name, "Access-Accept")
 
 
 @needs_loopback_net

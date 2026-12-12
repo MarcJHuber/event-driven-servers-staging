@@ -151,7 +151,12 @@ static void end_plain_udp_contexts(void)
 	if (ctx->tls || ctx->use_dtls)	// a session, as TCP
 	    continue;
 #endif
-	if (ctx->udp == BISTATE_YES && !ctx->dying)
+	if (ctx->udp != BISTATE_YES || ctx->dying)
+	    continue;
+	if (ctx->out || ctx->delayed || RB_first(ctx->sessions) || ctx->mavis_pending || ctx->revmap_pending) {
+	    io_clr_i(ctx->io, ctx->sock);	// tac_write() ends it after the last reply
+	    ctx->dying = 1;
+	} else
 	    cleanup_later(ctx);
     }
 }
