@@ -59,13 +59,13 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <openssl/err.h>
-#if OPENSSL_VERSION_NUMBER >= 0x30000000
+#endif
+#if (defined(WITH_SSL) || defined(WITH_CRYPTO)) && OPENSSL_VERSION_NUMBER >= 0x30000000
 #include <openssl/types.h>
 #include <openssl/evp.h>
 #include <openssl/provider.h>
 OSSL_PROVIDER *ossl_legacy = NULL;
 OSSL_PROVIDER *ossl_default = NULL;
-#endif
 #endif
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
@@ -374,7 +374,7 @@ int main(int argc, char **argv, char **envp)
     cfg_init();
 
     buffer_setsize(0x8000, 0x10);
-#if OPENSSL_VERSION_NUMBER >= 0x30000000
+#if (defined(WITH_SSL) || defined(WITH_CRYPTO)) && OPENSSL_VERSION_NUMBER >= 0x30000000
     ossl_legacy = OSSL_PROVIDER_load(NULL, "legacy");
     ossl_default = OSSL_PROVIDER_load(NULL, "default");
 #endif
@@ -435,14 +435,16 @@ int main(int argc, char **argv, char **envp)
 }
 
 #ifdef WITH_SSL
-void update_bio(struct context *ctx)
+ssize_t update_bio(struct context *ctx)
 {
+    ssize_t len = 0;
     if (ctx->rbio) {
 	char buf[8192];
-	ssize_t len = Read(ctx->sock, buf, sizeof(buf));
+	len = Read(ctx->sock, buf, sizeof(buf));
 	if (len > 0)
 	    BIO_write(ctx->rbio, buf, len);
     }
+    return len;
 }
 #endif
 
@@ -937,6 +939,30 @@ static const char *tls_error_hint(struct context *ctx, int r, int sys_errno)
     return "unexpected eof while reading";
 }
 
+// After the ServerHello, a DTLS 1.3 client waits for a lost part of the flight (RFC 9147 5.8): send it again.
+// Only once for each datagram of the peer while its address is not verified (dtls_peer_verified).
+static void dtls_timer(struct context *ctx, int cur __attribute__((unused)))
+{
+    io_sched_del(ctx->io, ctx, (void *) dtls_timer);
+    ctx->dtls_retransmitted = BISTATE_YES;
+    ERR_clear_error();
+    // a write that must wait is a lost datagram
+    if (DTLSv1_handle_timeout(ctx->tls) < 0 && SSL_get_error(ctx->tls, -1) != SSL_ERROR_WANT_WRITE) {
+	set_tls_error(ctx);
+	reject_conn(ctx, "DTLS handshake timeout", __func__, __LINE__);
+    }
+}
+
+static void dtls_timer_set(struct context *ctx)
+{
+    struct timeval tv;
+    io_sched_del(ctx->io, ctx, (void *) dtls_timer);
+    // not above another event, e.g. a cleanup() of users_inc()
+    if (ctx->udp && (ctx->dtls_peer_verified || !ctx->dtls_retransmitted) && io_sched_peek(ctx->io, ctx) == (void *) periodics_ctx
+	&& DTLSv1_get_timeout(ctx->tls, &tv))
+	io_sched_add(ctx->io, ctx, (void *) dtls_timer, tv.tv_sec, tv.tv_usec);
+}
+
 static void accept_control_tls(struct context *ctx, int cur)
 {
     const char *hint = "";
@@ -945,16 +971,25 @@ static void accept_control_tls(struct context *ctx, int cur)
 
     ctx->last_io = io_now.tv_sec;
 
-    update_bio(ctx);
+    struct timeval tv;
+    // a write that waited goes on, it is no retransmission
+    int expired = ctx->udp && !SSL_want_write(ctx->tls) && DTLSv1_get_timeout(ctx->tls, &tv) && !tv.tv_sec && !tv.tv_usec;
+    ssize_t len = update_bio(ctx);
+    if (expired)		// SSL_accept() sends the flight again itself
+	ctx->dtls_retransmitted = BISTATE_YES;
+    else if (len > 0)
+	ctx->dtls_retransmitted = BISTATE_NO;
     int r = SSL_accept(ctx->tls);
     int sys_errno = errno;
     switch (r) {
     default:
 	switch (SSL_get_error(ctx->tls, r)) {
 	case SSL_ERROR_WANT_READ:
+	    dtls_timer_set(ctx);
 	    io_set_i(ctx->io, cur);
 	    return;
-	case SSL_ERROR_WANT_WRITE:
+	case SSL_ERROR_WANT_WRITE:	// OpenSSL 3 must not send a flight again in the middle of a write
+	    io_sched_del(ctx->io, ctx, (void *) dtls_timer);
 	    io_set_o(ctx->io, cur);
 	    return;
 	default:
@@ -969,6 +1004,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 	reject_conn(ctx, hint, __func__, __LINE__);
 	return;
     case 1:
+	io_sched_del(ctx->io, ctx, (void *) dtls_timer);
 	break;
     }
 

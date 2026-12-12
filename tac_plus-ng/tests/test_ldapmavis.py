@@ -3377,6 +3377,158 @@ class LdapPerlGeneric(LdapPerlOldCase):
         pairs, p = answer("rita")
         self.assertEqual(pairs.get("6"), "NAK", p)
 
+    def test_authorize_only_password_change_attributes(self):
+        """FLAG_AUTHORIZE_ONLY: the password change goes to the next module with the attributes of the server type.
+        tacacs_schema: tacacsClient, tacacsMember and tacacsProfile, also with FLAG_USE_MEMBEROF; another type with
+        memberOf (FLAG_USE_MEMBEROF or USE_MEMBEROF, implied by microsoft): the memberOf groups only; generic without
+        memberOf: no groups and no profile. The DN shows that the back-end found tina in each case."""
+        tina = person("tina", "objectClass: tacacsAccount\nobjectClass: extensibleObject\ntacacsClient: 10.0.0.0/8\n"
+                      f"tacacsMember: ops\ntacacsProfile: {{ x = y }}\nmemberOf: cn=tacacsnet,ou=groups,{BASE}\n")
+        slapd = self.slapd(tina)
+        base = dict(sanitizer_env(), LDAP_SERVER_TYPE="generic", LDAP_HOSTS=slapd.url, LDAP_BASE=BASE, LDAP_USER=READER,
+                    LDAP_PASSWD="readerpw", LDAP_SKIP_STARTTLS="1", FLAG_AUTHORIZE_ONLY="1")
+        tacacs = {"46": "10.0.0.0/8", "47": '"ops"', "48": "{ x = y }"}
+        memberof = {"47": '"net"', "1": f'"cn=tacacsnet,ou=groups,{BASE}"'}
+        microsoft = {"LDAP_SERVER_TYPE": "microsoft", "LDAP_FILTER": "(uid=%s)", "LDAP_FILTER_CHPW": "(uid=%s)"}
+        request = b"0 TACPLUS\n4 tina\n8 tinapw\n49 CHPW\n50 Newpw123\n=\n"
+        for env, expected in (({"LDAP_SERVER_TYPE": "tacacs_schema"}, tacacs),
+                              ({"LDAP_SERVER_TYPE": "tacacs_schema", "FLAG_USE_MEMBEROF": "1"}, tacacs),
+                              ({"FLAG_USE_MEMBEROF": "1"}, memberof), ({"USE_MEMBEROF": "1"}, memberof),
+                              (microsoft, memberof), ({}, {})):
+            with self.subTest(**env):
+                p = subprocess.run([PERL, LDAP_PERL_OLD], input=request, capture_output=True, env={**base, **env},
+                                   timeout=30, check=False)
+                lines = p.stdout.decode("utf-8", "replace").splitlines()
+                self.assertTrue(lines and lines[-1].startswith("="), p)
+                pairs = dict(line.split(" ", 1) for line in lines[:-1] if " " in line)
+                # MAVIS_DOWN (16): the next module gets the request
+                self.assertEqual((pairs.get("6"), lines[-1]), ("NFD", "=16"), p)
+                self.assertEqual(pairs.get("5"), f"uid=tina,ou=people,{BASE}", p)
+                self.assertEqual({k: pairs[k] for k in ("46", "47", "48", "1") if k in pairs}, expected, p)
+
+
+class PasswordChangeFlag(LdapHarness):
+    """mavis_tacplus_ldap.pl changes passwords only with FLAG_CHPW; without it, it refuses the change request."""
+
+    CONFIG = None
+
+    def start(self, flag_chpw, stub=False, ldif="", **env):
+        """stub: the stub back-end is the next MAVIS module; ldif: more entries; env: for the back-end. self.ldap is
+        the slapd."""
+        self.ldap = self.slapd(ldif)
+        return self.start_daemon(f"""
+	mavis module = external {{
+		setenv LDAP_HOSTS = "{self.ldap.url}"
+		setenv LDAP_BASE = "{BASE}"
+		setenv LDAP_USER = "{READER}"
+		setenv LDAP_PASSWD = "readerpw"
+		setenv LDAP_SKIP_STARTTLS = "1"
+{setenv({"LDAP_SERVER_TYPE": "generic", **env, "FLAG_CHPW": "1" if flag_chpw else None})}		exec = "{PERL}" "perl" "{LDAP_PERL_OLD}"
+	}}
+{Stub.module(childs=(1, 1)) if stub else ""}
+	user backend = mavis
+	login backend = mavis chpass
+	pap backend = mavis
+{self.POLICY}""")
+
+    def change(self, d, old, action, user="carol"):
+        """The password change of user from old to Newpw123: an ASCII login with an empty password, or CHPASS."""
+        with d.connect() as c:
+            if action == "login":
+                return c.ascii_login(user, "", data=[old, "Newpw123", "Newpw123"])
+            s = c.session()
+            return s.dialog(s.start(user=user, action=2), {"GETDATA": [old], "GETPASS": ["Newpw123", "Newpw123"]})
+
+    def assert_password(self, d, password):
+        for pw, status in ((password, "PASS"), ({"carolpw": "Newpw123"}.get(password, "carolpw"), "FAIL")):
+            with d.connect() as c:
+                self.assertEqual(c.pap("carol", pw).status_name, status, pw)
+
+    def test_without_flag_chpw(self):
+        """The change request fails with a message, also with the right old password, and the password stays."""
+        for action in ("login", "chpass"):
+            for old in ("wrongpw", "carolpw"):
+                with self.subTest(action=action, old=old):
+                    d = self.start(flag_chpw=False)
+                    r = self.change(d, old, action)
+                    self.assertEqual(r.status_name, "FAIL", r)
+                    self.assertIn("Password change is not supported.", r.server_msg)
+                    self.assert_password(d, "carolpw")
+
+    def test_with_flag_chpw(self):
+        """FLAG_CHPW = 1: a wrong old password fails, the right one changes the password."""
+        for action in ("login", "chpass"):
+            for old, status, password in (("wrongpw", "FAIL", "carolpw"), ("carolpw", "PASS", "Newpw123")):
+                with self.subTest(action=action, old=old):
+                    d = self.start(flag_chpw=True)
+                    self.assertEqual(self.change(d, old, action).status_name, status)
+                    self.assert_password(d, password)
+
+    def next_module(self, d, user, action):
+        """The stub changes the password of user: the change request goes to the stub and the LDAP password stays.
+        The old password is that of the stub, not that of LDAP."""
+        Stub(d).set(users={user: {"password": "stubpw", "new_password": "Newpw123"}})
+        before = Stub(d).count(type="CHPW", user=user)
+        r = self.change(d, "stubpw", action, user=user)
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual(Stub(d).count(type="CHPW", user=user) - before, 1)
+        self.assertTrue(ldap_bind(self.ldap.url, f"uid={user},ou=people,{BASE}", f"{user}pw"))
+
+    def test_user_that_the_filter_does_not_find(self):
+        """FLAG_CHPW and FLAG_AUTHORIZE_ONLY unset: LDAP_FILTER_CHPW does not find carol, so the next module gets the
+        password change."""
+        d = self.start(flag_chpw=False, stub=True, LDAP_FILTER_CHPW="(&(uid=%s)(description=nochpw))")
+        for action in ("login", "chpass"):
+            with self.subTest(action=action):
+                self.next_module(d, "carol", action)
+
+    def test_authorize_only(self):
+        """FLAG_AUTHORIZE_ONLY: the next module gets the password change, also with FLAG_CHPW, and also for heidi and
+        frank, whose password expired in LDAP (shadowExpire). REQUIRE_AD_GROUP_PREFIX checks only the memberOf groups
+        (FLAG_USE_MEMBEROF, implied by microsoft) and not for tacacs_schema; carol is in no group. A group that the list
+        cannot carry (hugo) refuses the change."""
+        prefix = {"FLAG_USE_MEMBEROF": "1", "REQUIRE_AD_GROUP_PREFIX": "1"}
+        for flag_chpw, env, users in ((False, {}, ("carol", "heidi")), (True, {}, ("carol", "heidi")),
+                                      (False, {"REQUIRE_AD_GROUP_PREFIX": "1"}, ("carol",)),
+                                      (False, dict(prefix, LDAP_SERVER_TYPE="tacacs_schema"), ("frank",))):
+            d = self.start(flag_chpw=flag_chpw, stub=True, FLAG_AUTHORIZE_ONLY="1", **env)
+            for user in users:
+                with self.subTest(flag_chpw=flag_chpw, user=user, **env):
+                    self.next_module(d, user, "chpass")
+        hugo = person("hugo", "objectClass: tacacsAccount\ntacacsMember: ops\ntacacsMember: x\\\n")
+        microsoft = {"LDAP_SERVER_TYPE": "microsoft", "LDAP_FILTER": "(uid=%s)", "LDAP_FILTER_CHPW": "(uid=%s)",
+                     "REQUIRE_AD_GROUP_PREFIX": "1"}
+        for user, env in (("carol", prefix), ("carol", microsoft), ("hugo", {"LDAP_SERVER_TYPE": "tacacs_schema"})):
+            with self.subTest("refused", user=user, **env):
+                d = self.start(flag_chpw=False, stub=True, ldif=hugo, FLAG_AUTHORIZE_ONLY="1", **env)
+                self.assertEqual(self.change(d, f"{user}pw", "chpass", user=user).status_name, "FAIL")
+                self.assertEqual(Stub(d).count(type="CHPW"), 0)
+        with self.subTest("without FLAG_AUTHORIZE_ONLY"):
+            d = self.start(flag_chpw=True, stub=True)
+            r = self.change(d, "heidipw", "chpass", user="heidi")
+            self.assertEqual(r.status_name, "FAIL", r)
+            self.assertIn("Password has expired.", r.server_msg)
+            self.assertEqual(Stub(d).count(type="CHPW"), 0)
+
+
+@unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
+@unittest.skipUnless(perl_ldap(), "no Net::LDAP or IO::Socket::SSL for Perl")
+class LdapPerlPasswordChangeFlag(PasswordChangeFlag, DaemonTestCase):
+    POLICY = "\truleset { rule { script { permit } } }\n"
+
+
+@unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
+@unittest.skipUnless(perl_ldap(), "no Net::LDAP or IO::Socket::SSL for Perl")
+@unittest.skipUnless(os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK), "no tac_plus")
+class LdapPerlPasswordChangeFlagTacPlus(PasswordChangeFlag, DaemonTestCase):
+    """The same for tac_plus, the daemon this back-end is for."""
+
+    PROGRAM = "tac_plus"
+    TEMPLATE = config.TAC_PLUS
+    # each password check asks the back-end; the banner keeps subst_magic() away from an empty format (a separate fix)
+    POLICY = ("\tmavis cache timeout = 0\n"
+              "\thost = banner {\n\t\taddress = 127.0.0.1/32\n\t\tkey = $key\n\t\twelcome banner = \"Welcome\\n\"\n\t}\n")
+
 
 def ldap_bind(url, dn, password):
     """True if a simple bind as dn with password succeeds (Net::LDAP)."""

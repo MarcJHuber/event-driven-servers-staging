@@ -181,6 +181,25 @@ class Harness(DaemonTestCase):
         os.kill(self.only_worker(d), signal.SIGABRT)
         self.assertTrue(poll(base.census, 15), "SIGABRT of a worker went unnoticed")
 
+    def test_harness_forget_mavis_children_keeps_a_worker_gone_between_the_scans(self):
+        """A worker that exits after snapshot() and before workers() stays in the census."""
+        d = self.start()
+        worker = self.only_worker(d)
+        snapshot = d.snapshot
+
+        def snapshot_then_kill():
+            found = snapshot()
+            os.kill(worker, signal.SIGKILL)
+            self.assertTrue(poll(lambda: worker not in d.workers(), 10), "the worker did not exit")
+            return found
+
+        d.snapshot = snapshot_then_kill
+        base = detect.Baseline(d)
+        del d.snapshot
+        self.assertIn(worker, base.processes)
+        base.forget_mavis_children()
+        self.assertEqual(base.census(), ["process %d below the master died during the test" % worker])
+
     def test_harness_detects_hang(self):
         d = self.start()
         base = detect.Baseline(d)
@@ -1147,6 +1166,24 @@ class BsdListeners(unittest.TestCase):
         self.assertEqual(daemon.netstat_udp(rows, "0:0:0:0:0:0:0:1", 1812), [(None, 0)])
         self.assertEqual(daemon.netstat_udp(rows, "fe80::1", 1812), [(None, 0)])
         self.assertEqual(daemon.netstat_udp(rows, "127.0.0.3", 1812), [])
+
+
+@unittest.skipUnless(LINUX, "process state from /proc")
+class Sigstop(unittest.TestCase):
+    """sigstop() returns only when the process is stopped, and fails for a process that is gone."""
+
+    def test_returns_when_stopped(self):
+        p = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        daemon.sigstop(p.pid)
+        self.assertEqual(proc_stat(p.pid)[0], "T")
+
+    def test_process_gone(self):
+        p = subprocess.Popen(["true"])
+        p.wait()
+        with self.assertRaises(ProcessLookupError):
+            daemon.sigstop(p.pid)
 
 
 class ScratchFiles(unittest.TestCase):

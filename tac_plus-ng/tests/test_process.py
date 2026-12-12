@@ -31,6 +31,7 @@
 import collections
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -40,7 +41,7 @@ import unittest
 
 from tactest import (LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, Syslog, detect, needs_loopback_net,
                      needs_syslog, needs_unix_diag, needs_wchan, syslog_outside, wchan)
-from tactest.daemon import STOP_TIMEOUT, DaemonError, alive, connections, free_port, proc_stat, spawnd_queue
+from tactest.daemon import STOP_TIMEOUT, DaemonError, alive, connections, free_port, proc_stat, sigstop, spawnd_queue
 from tactest.tacacs import HEADER_LEN
 
 POLICY = """
@@ -278,15 +279,6 @@ class ConnectionTimeouts(DaemonTestCase):
         self.assertEqual(got, want, "closed after %.0f s; connection log:\n%s" % (time.monotonic() - start, log))
 
 
-def stop(test, pid):
-    """SIGSTOP pid and wait until it is stopped."""
-    os.kill(pid, signal.SIGSTOP)
-    deadline = time.monotonic() + 5
-    while proc_stat(pid)[0] != "T" and time.monotonic() < deadline:
-        select.select([], [], [], 0.02)
-    test.assertEqual(proc_stat(pid)[0], "T", "process %d did not stop" % pid)
-
-
 @unittest.skipUnless(LINUX, "workers are found through /proc")
 class StopAndContinue(DaemonTestCase):
     """#255: epoll_wait() interrupted (EINTR) made master and worker exit with status 70.
@@ -302,7 +294,7 @@ class StopAndContinue(DaemonTestCase):
     STOPPED = 0.5
 
     def stop_and_continue(self, pid):
-        stop(self, pid)
+        sigstop(pid)
         select.select([], [], [], self.STOPPED)
         os.kill(pid, signal.SIGCONT)
 
@@ -526,6 +518,47 @@ class WorkerEndsAtTheUserLimit(DaemonTestCase):
         self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
 
 
+@unittest.skipUnless(LINUX and shutil.which("ss"), "the backlog of a listener from ss (Linux)")
+class OverloadBacklog(DaemonTestCase):
+    """At the user limit, spawnd sets "overload backlog" on each listener, in each overload mode.
+
+    The normal backlog came back only for "overload = queue". With "overload = close",
+    the listener kept the small backlog after the limit.
+    """
+
+    CONFIG = None
+    SPAWND = "\tspawn { instances min = 1 instances max = 1 users min = 1 users max = 1 }\n"
+
+    def backlog(self, d):
+        out = subprocess.run(["ss", "-ltnH", "sport = :%d" % d.ports["small"]], stdout=subprocess.PIPE,
+                             check=True).stdout.split()
+        return int(out[2]) if out else None
+
+    def check_backlog_after_the_limit(self, overload):
+        d = self.start_daemon(POLICY, spawnd="\toverload = %s\n" % overload + self.SPAWND,
+                              listen={"small": "overload backlog = 8"})
+        normal = self.backlog(d)     # Linux takes at most net.core.somaxconn
+        if normal <= 8:
+            self.skipTest("backlog %d: not above the overload backlog of 8" % normal)
+        held = self.connect(daemon=d)
+        self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+        deadline = time.monotonic() + 5
+        while self.backlog(d) != 8 and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertEqual(self.backlog(d), 8, "the backlog at the user limit")
+        held.close()
+        deadline = time.monotonic() + 5
+        while self.backlog(d) != normal and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertEqual(self.backlog(d), normal, "the backlog after the user limit")
+
+    def test_overload_close(self):
+        self.check_backlog_after_the_limit("close")
+
+    def test_overload_queue(self):
+        self.check_backlog_after_the_limit("queue")
+
+
 @unittest.skipUnless(LINUX, "workers are found through /proc")
 @needs_unix_diag
 class DyingWorker(DaemonTestCase):
@@ -583,7 +616,7 @@ class DyingWorker(DaemonTestCase):
         (idle,) = set(d.workers()) - {first}
         # spawnd flags only a worker whose SCM_DONE it has read
         self.wait_for(lambda: connections(d.pid) == 1, 5, "spawnd did not count the closed connection")
-        stop(self, idle)
+        sigstop(idle)
         self.addCleanup(self.resume, idle)
 
         self.wait_for(lambda: spawnd_queue(d.pid, idle), 20, "spawnd did not send SCM_MAY_DIE to the idle worker")
@@ -794,12 +827,12 @@ class SigtermDuringRestart(DaemonTestCase):
         wait_for(self, d.workers, "no worker")
         (worker,) = d.workers()
         # wait_for_servers() waits up to 1 s for the stopped worker
-        stop(self, worker)
+        sigstop(worker)
         os.kill(d.pid, signal.SIGHUP)
         # spawnd takes SIGHUP in a second that is a multiple of 8
         wait_for(self, lambda: self.took_sighup(d.pid), "the master did not take SIGHUP", 20)
         try:
-            stop(self, d.pid)
+            sigstop(d.pid)
             # the stop came before catchhup() blocked SIGTERM, or after execve()
             if not self.in_catchhup(d.pid):
                 return None
