@@ -701,6 +701,39 @@ class WorkerConfigurationError(DaemonTestCase):
                               check=False)
         self.break_and_fix(d, addresses, "no-address\n", "127.0.0.3\n")
 
+    @needs_syslog
+    @unittest.skipUnless(shutil.which("strace"), "strace")
+    def test_new_workers_that_exit_before_the_hand_over_do_not_stop_the_service(self):
+        """spawnd exited with EX_TEMPFAIL (75) when no new worker took the connection: "Giving up".
+
+        strace delays each sendmsg() of the master, so that each new worker reads the bad file and exits first.
+        """
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        addresses = self.scratch_file("addresses", "127.0.0.3\n")
+        d = self.start_daemon(POLICY + '\tdevice filenas {\n\t\taddress file = "%s"\n\t\tkey = filekey\n\t}\n' % addresses,
+                              check=False)
+        self.login_within(d, 10, "no login before the change")
+        self.write(addresses, "no-address\n")
+        for pid in d.workers():
+            os.kill(pid, signal.SIGKILL)
+        tracer = subprocess.Popen(["strace", "-o", os.devnull, "-e", "trace=sendmsg", "-e",
+                                   "inject=sendmsg:delay_enter=3s", "-p", str(d.pid)],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(tracer.wait)
+        self.addCleanup(tracer.terminate)
+        self.assertIn(b"attached", tracer.stderr.readline())
+        with self.assertRaises((OSError, Closed, ProtocolError)), d.connect(timeout=15.0) as c:
+            c.pap("alice", "alicepw")
+        wait_for(self, lambda: any(b"Giving up" in m for m in log.messages), "no new worker exited first")
+        tracer.terminate()
+        tracer.wait()
+        select.select([], [], [], 0.5)  # the master exited at once after "Giving up"
+        self.assertIsNone(d.proc.poll(), "the master exited:\n" + b"\n".join(log.messages).decode("utf-8", "replace"))
+        self.write(addresses, "127.0.0.3\n")
+        self.login_within(d, 10, "no login after the file was fixed")
+
     def test_configuration_error_at_the_start_stops_the_daemon(self):
         """Before a worker has read the configuration, a configuration error still stops spawnd."""
         addresses = self.scratch_file("bad-addresses", "no-address\n")
