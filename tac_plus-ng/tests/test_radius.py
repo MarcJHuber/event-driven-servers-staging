@@ -240,6 +240,8 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
                               (radius.USER_PASSWORD, radius.encrypt_password(user + "pw", SECRET, req.authenticator))]
             c.send_raw(req.encode(SECRET, message_authenticator=True))     # once: not sent again
             sent[identifier] = user
+        for user in users:  # the old worker has both requests
+            self.wait_debug(d, r"^%d: .* looking for user %s in MAVIS backend" % (old, user))
         self.wait_debug(d, r"^%d: .* Retire timeout is up\." % old)
         for n, user in enumerate(users, 1):     # dave waits for MAVIS while the reply for carol goes out
             stub.release(n)

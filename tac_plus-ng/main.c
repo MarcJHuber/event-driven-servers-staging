@@ -151,9 +151,9 @@ static void end_plain_udp_contexts(void)
 	if (ctx->tls || ctx->use_dtls)	// a session, as TCP
 	    continue;
 #endif
-	if (ctx->udp != BISTATE_YES || ctx->dying)
+	if (ctx->udp != BISTATE_YES)
 	    continue;
-	if (ctx->out || ctx->delayed || RB_first(ctx->sessions) || ctx->mavis_pending || ctx->revmap_pending) {
+	if (ctx->out || ctx->delayed || RB_first(ctx->sessions)) {
 	    io_clr_i(ctx->io, ctx->sock);	// tac_write() ends it after the last reply
 	    ctx->dying = 1;
 	} else
@@ -338,7 +338,8 @@ static void periodics_ctx(struct context *ctx, int cur __attribute__((unused)))
 	    return;
 	}
 
-	if ((ctx->udp == BISTATE_YES) && (ctx->host->udp_timeout || ctx->dying) && (ctx->last_io + ctx->host->udp_timeout < io_now.tv_sec) && (ctx->eap_hold_until < io_now.tv_sec)) {
+	if ((ctx->udp == BISTATE_YES) && (ctx->host->udp_timeout || ctx->dying) && (ctx->last_io + ctx->host->udp_timeout < io_now.tv_sec) && (ctx->eap_hold_until < io_now.tv_sec)
+	    && !(ctx->dying && RB_first(ctx->sessions))) {	// a dying context still sends the replies of its sessions
 	    cleanup(ctx, ctx->sock);
 	    return;
 	}
