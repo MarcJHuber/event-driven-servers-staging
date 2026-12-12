@@ -344,8 +344,8 @@ class Matrix:
 
     def credentials(self, name):
         tactype = name.split()[0]
-        if tactype == "MSCH" and "openssl" not in features():
-            self.skipTest("tac_plus-ng built without OpenSSL: no MS-CHAP")
+        if tactype == "MSCH" and "crypto" not in features():
+            self.skipTest("MS-CHAP needs a build with WITH_CRYPTO")
         if tactype in self.row.checks:
             # the client cannot send a second factor: the MFA request has the right first password
             wrong = self.row.password or WRONG if tactype == "MFA" else WRONG
