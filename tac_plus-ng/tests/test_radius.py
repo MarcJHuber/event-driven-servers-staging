@@ -192,16 +192,19 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
 
     @unittest.skipUnless(LINUX, "workers through /proc")
     def test_worker_exits_at_the_retire_timeout(self):
-        d = self.start_daemon("\tretire timeout = 2\n" + POLICY, udp=True)
+        # a debug mask (DNS: no output here) makes cleanup_spawnd() write "Exiting." to stderr_path
+        d = self.start_daemon("\tretire timeout = 2\n" + POLICY, udp=True, debug=1 << 20)
         (old,) = d.workers()
         d.baseline.forget(old)
         c = self.radius(SECRET, daemon=d, source=NAS)
-        self.assertEqual(self.welcome(c), [b"welcome"])   # the client of the old worker: not sent again
         deadline = time.monotonic() + 10.0
+        self.assertEqual(self.welcome(c), [b"welcome"])   # the client of the old worker: not sent again
         while alive(old) and time.monotonic() < deadline:
             self.assertEqual(self.welcome_sent_again(c, deadline), [b"welcome"])
             select.select([], [], [], 0.2)
         self.assertFalse(alive(old), "the retired worker still serves the client")
+        with open(d.stderr_path) as f:  # not a crash that a request sent again hides
+            self.assertRegex(f.read(), r"(?m)^%d: .* Exiting\.$" % old, "the retired worker did not exit normally")
         self.assertEqual(self.welcome(c), [b"welcome"])
 
 
