@@ -52,8 +52,10 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import (LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError, config, detect,
-                     needs_loopback_net, needs_udp_diag, needs_unix_diag, sanitizers, tls)
+import tactest
+from tactest import (LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError, Syslog, config, detect,
+                     needs_loopback_net, needs_syslog, needs_udp_diag, needs_unix_diag, needs_wchan, sanitizers,
+                     syslog_outside, tls, wchan)
 from tactest import daemon
 from tactest.daemon import Daemon, endpoint, features_from_output, fstat_bound, proc_stat, sockstat_listening
 import test_process
@@ -303,6 +305,44 @@ class Harness(DaemonTestCase):
                               "drop %s:%s from ubsan.supp, it no longer fires" % (check, function))
                 if "#0 " in reports:        # some reports come without a stack trace
                     self.assertIn(" in %s " % function, reports)
+
+
+class SyslogPause(DaemonTestCase):
+    CONFIG = None
+
+    @needs_syslog
+    @needs_wchan
+    def test_failure_while_paused(self):
+        """A test fails while Syslog is paused: its cleanups resume the reading, and its daemon stops on SIGTERM."""
+        if syslog_outside(self):
+            return
+        daemons = []
+
+        class Paused(DaemonTestCase):
+            CONFIG = None
+
+            def runTest(test):
+                log = Syslog(test)
+                d = test.start_daemon(test_process.POLICY, check=False)
+                daemons.append(d)
+                test_process.wait_for(test, d.workers, "no worker")
+                (worker,) = d.workers()
+                log.pause()
+                # the master logs the end of the worker
+                os.kill(worker, signal.SIGKILL)
+                test_process.wait_for(test, lambda: wchan(d.pid) == "unix_wait_for_peer",
+                                      "the master did not wait in syslog()")
+                test.fail("failed on purpose")
+
+        result = unittest.TestResult()
+        Paused().run(result)
+        self.assertEqual(result.errors, [])
+        self.assertEqual([err.splitlines()[-1] for _, err in result.failures], ["AssertionError: failed on purpose"])
+        # SIGTERM: terminate() exits with 0
+        self.assertEqual([d.proc.returncode for d in daemons], [0])
+        # kept for an unexpected failure
+        for d in daemons:
+            d.remove()
 
 
 def quoted_source_values(source, name="TLS_OPTIONS"):
@@ -787,6 +827,53 @@ class UnixDiagProbe(unittest.TestCase):
         self.assertEqual(result.failures + result.errors, [])
         self.assertEqual([reason for _, reason in result.skipped],
                          ["the kernel has no sock_diag for Unix sockets: it needs CONFIG_UNIX_DIAG"] * 2)
+
+
+class WchanProbe(unittest.TestCase):
+    """The tests that read where a process waits skip where the kernel gives no function names."""
+
+    @unittest.skipUnless(LINUX, "wchan() reads /proc")
+    def test_skip_without_wchan(self):
+        ran = []
+
+        class Method(unittest.TestCase):
+            @needs_wchan
+            def test(self):
+                ran.append(self)
+
+        def no_file(pid):
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", "/proc/%d/wchan" % pid)
+
+        def denied(pid):
+            raise PermissionError(errno.EACCES, "Permission denied", "/proc/%d/wchan" % pid)
+
+        result = unittest.TestResult()
+        # without CONFIG_KALLSYMS there is no wchan file; without access to the symbols, it gives "0"
+        for fake in (no_file, lambda pid: "0", denied):
+            with mock.patch.object(tactest, "wchan", fake):
+                Method("test").run(result)
+        self.assertEqual(ran, [])
+        self.assertEqual([reason for _, reason in result.skipped],
+                         ["no /proc/<pid>/wchan: the kernel needs CONFIG_KALLSYMS",
+                          "/proc/<pid>/wchan gives no function names: no access to the kernel symbols",
+                          "cannot read /proc/<pid>/wchan: Permission denied"])
+
+    @unittest.skipUnless(LINUX, "wchan() reads /proc")
+    def test_one_function_name_is_enough(self):
+        """The probe child gives a name once and then runs again ("0"): the test runs."""
+        ran = []
+
+        class Method(unittest.TestCase):
+            @needs_wchan
+            def test(self):
+                ran.append(self)
+
+        names = iter(["0", "do_wait", "0"])
+        result = unittest.TestResult()
+        with mock.patch.object(tactest, "wchan", lambda pid: next(names, "0")):
+            Method("test").run(result)
+        self.assertEqual(result.skipped, [])
+        self.assertEqual(len(ran), 1)
 
 
 class Sanitizers(unittest.TestCase):

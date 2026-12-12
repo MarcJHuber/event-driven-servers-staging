@@ -1679,7 +1679,9 @@ class PeerCertIntermediateCa(TlsTestCase):
     the CAs above it, but not the root; "certnas" sends only its
     certificate, signed by a. The handshake checks the chain
     (SSL_VERIFY_PEER), so the daemon refuses with a TLS alert; with TLS
-    1.3 the client gets it at its first read. For validation cert and
+    1.3 the client gets it at its first read. The client sends a request
+    only after the CONN-START record of its connection: a write after the
+    alert and the reset of the daemon fails. For validation cert and
     any, X509_verify_cert_post_handshake() checks an accepted chain
     again; it did not take X509_V_FLAG_PARTIAL_CHAIN of the handshake.
     """
@@ -1687,6 +1689,13 @@ class PeerCertIntermediateCa(TlsTestCase):
     LISTEN = {"tls": "tls = yes"}
     BODY = None
     CLIENTS = {}
+    CONNECTION_LOG = """
+	log connection {
+		destination = "$tmp/connection.log"
+		connection format = "$${msgid}$${FS}$${peer.port}$${FS}$${tls.peer.cert.verify.code}"
+	}
+	connection log = connection
+"""
 
     @classmethod
     def setUpClass(cls):
@@ -1711,24 +1720,41 @@ class PeerCertIntermediateCa(TlsTestCase):
 
     def start(self, ca_file, validation, extra=""):
         body = tls_realm(cert=self.ca.server[0], key=self.ca.server[1], ca=self.ca_files[ca_file])
-        body += "\ttls.peer.cert.validation = %s\n" % validation + extra + REJECT_LOG + POLICY
+        body += "\ttls.peer.cert.validation = %s\n" % validation + extra + self.CONNECTION_LOG + POLICY
         return self.start_daemon(body, listen=self.LISTEN)
 
     def outcome(self, d, client):
         """"PASS", or (where the client saw the refusal, the TLS alert, ${tls.peer.cert.verify.code} of the CONN-REJECT)."""
         offset = len(d.read_log("connection").encode())
+        sock = socket.create_connection((d.address, d.ports["tls"]), timeout=10.0)
+        self.addCleanup(sock.close)
+        port = sock.getsockname()[1]    # before the handshake: after a reset, OpenBSD has no local address
         try:
-            c = self.connect(daemon=d, listener="tls", tls=self.context(client), server_hostname="localhost",
+            c = self.connect(daemon=d, sock=self.context(client).wrap_socket(sock, server_hostname="localhost"),
                              timeout=10.0)
         except ssl.SSLError as e:
             stage, alert = "handshake", e.reason
         else:
-            try:
+            if self.record(d, offset, port)[0] == "CONN-START":
                 return c.pap("alice", "alicepw").status_name
-            except tacacs.Closed as e:
-                stage, alert = "first read", getattr(e.__context__, "reason", None)
-        record = d.wait_log("connection", "CONN-REJECT\t", offset=offset).split("CONN-REJECT\t", 1)[1]
-        return stage, alert, dict(zip(REJECT_LOG_FIELDS, record.splitlines()[0].split("\t")))["verify_code"]
+            with self.assertRaises(tacacs.Closed) as cm:
+                c.recv()
+            stage, alert = "first read", getattr(cm.exception.__context__, "reason", None)
+        msgid, verify_code = self.record(d, offset, port)
+        self.assertEqual(msgid, "CONN-REJECT")
+        return stage, alert, verify_code
+
+    def record(self, d, offset, port):
+        """(msgid, verify code) of the CONN-START or CONN-REJECT of the client port, from offset on."""
+        deadline = time.monotonic() + 10.0
+        while True:
+            for line in d.read_log("connection", offset).split("\n")[:-1]:     # the last line can be incomplete
+                head, peer_port, verify_code = line.split("\t")
+                msgid = head.rsplit(" ", 1)[1]
+                if msgid in ("CONN-START", "CONN-REJECT") and int(peer_port) == port:
+                    return msgid, verify_code
+            self.assertLess(time.monotonic(), deadline, "no CONN-START or CONN-REJECT of port %s" % port)
+            select.select([], [], [], 0.02)
 
     def assertOutcomes(self, ca_file, expected, extra=""):
         for validation in ("cert", "any"):

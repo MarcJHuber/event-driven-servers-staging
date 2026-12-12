@@ -671,6 +671,19 @@ cache expire FTP = 0</screen>
         does not run on it, and the <emphasis>groups</emphasis> module does not filter it.</para>
         <para>An answer has one line for each attribute: the attribute number, a blank and the value. A backend
         writes a LF in a value as a CR.</para>
+        <para>tac_plus-ng uses the user data of an answer only if <literal>RESULT</literal> is
+        <literal>ACK</literal>. The user data is <literal>TACPROFILE</literal>, <literal>TACMEMBER</literal>,
+        <literal>SSHKEY</literal>, <literal>SSHKEYHASH</literal>, <literal>SSHKEYID</literal>,
+        <literal>VERDICT</literal>, <literal>PASSWORD_MUSTCHANGE</literal>, <literal>PASSWORD_EXPIRY</literal>,
+        <literal>PASSWORD_ONESHOT</literal>, <literal>CHALLENGE</literal> and the MS-CHAP key in
+        <literal>PASSWORD</literal>. For a host or a DACL, it uses <literal>TACPROFILE</literal> only from an
+        <literal>ACK</literal> answer. From a user answer with <literal>NAK</literal>, <literal>ERR</literal> or
+        <literal>NFD</literal>, it uses none of the user data, and it uses <literal>USER_RESPONSE</literal> as the
+        message to the user. For a <literal>fallback-only</literal> user, it does not use the
+        <literal>USER_RESPONSE</literal> of an <literal>ERR</literal> answer.
+        The list check above applies to each answer. Thus, in an answer that is not <literal>ACK</literal>, a
+        backend sends only <literal>RESULT</literal> and, if necessary, <literal>USER_RESPONSE</literal>. It does
+        not send groups or a profile from a lookup that did not complete.</para>
         <para>The <emphasis>external</emphasis>, <emphasis>external-mt</emphasis> and <emphasis>remote</emphasis>
         modules check each answer. An answer is malformed if it:</para>
         <itemizedlist>

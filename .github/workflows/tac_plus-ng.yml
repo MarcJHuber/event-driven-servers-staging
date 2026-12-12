@@ -76,9 +76,10 @@ env:
   #   the AppArmor profile of slapd confines it to /etc/ldap and /var/lib/ldap, the tests run it in the build tree
   # ldap-utils: test_ldapmavis_ad.py adds its users to the Samba AD DC with ldapadd
   # python3-ldap3: the Python LDAP back-end (mavis_tacplus_ldap.py) of test_ldapmavis.py and test_ldapmavis_ad.py
+  # libauthen-radius-perl: the RADIUS client of mavis_tacplus_radius.pl (test_perl_user_check.py)
   # limit of tac_plus-ng/tests/run-tests: the Samba AD and Python LDAP tests make the run longer than the default 600 s
   TACTEST_TIMEOUT: 1800
-  UBUNTU_PACKAGES: build-essential clang llvm perl libpcre2-dev libssl-dev libcrypt-dev python3 openssl libpam0g-dev libldap-dev libradcli-dev libc-ares-dev slapd libnet-ldap-perl libio-socket-ssl-perl iproute2 ldap-utils python3-ldap3 python3-pytest-xdist python3-pytest-subtests
+  UBUNTU_PACKAGES: build-essential clang llvm perl libpcre2-dev libssl-dev libcrypt-dev python3 openssl libpam0g-dev libldap-dev libradcli-dev libc-ares-dev slapd libnet-ldap-perl libio-socket-ssl-perl libauthen-radius-perl iproute2 ldap-utils python3-ldap3 python3-pytest-xdist python3-pytest-subtests
 
 jobs:
   alpine-gcc:
@@ -87,14 +88,15 @@ jobs:
     container: alpine:3.20
     timeout-minutes: 45
     steps:
-      - run: apk add --no-cache gcc musl-dev make perl openssl-dev pcre2-dev linux-headers python3 openssl linux-pam-dev openldap-dev radcli-dev c-ares-dev openldap openldap-back-mdb perl-ldap perl-io-socket-ssl py3-ldap3 py3-pytest-xdist py3-pytest-subtests
+      # apk has no retry option: try 3 times, 10 s apart
+      - run: for i in 1 2 3; do apk add --no-cache gcc musl-dev make perl openssl-dev pcre2-dev linux-headers python3 openssl linux-pam-dev openldap-dev radcli-dev c-ares-dev openldap openldap-back-mdb perl-ldap perl-io-socket-ssl perl-authen-radius py3-ldap3 py3-pytest-xdist py3-pytest-subtests && break; [ $i = 3 ] && exit 1; sleep 10; done
       - uses: actions/checkout@v7
       # test_vrf.py skips: the container cannot make namespaces; the Ubuntu jobs run it
       # no Docker in this container: test_ldapmavis_ad.py skips (no TACTEST_SAMBA_DC)
       - run: tac_plus-ng/tests/run-tests
       # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
       - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/radmavis-mt build/*/tests-prefix/sbin/radmavis build/*/tests-prefix/sbin/tac_plus
-      - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -e 1 && /usr/bin/python3 -c 'import ldap3'
+      - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -MAuthen::Radius -e 1 && /usr/bin/python3 -c 'import ldap3'
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /ARES
       # the TLS tests skip in a build without OpenSSL, the DTLS tests also if s_client has no DTLS
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /OpenSSL
@@ -124,7 +126,7 @@ jobs:
       # the Samba AD DC of test_ldapmavis_ad.py builds and provisions in the background; "wait for the DC" reads the result
       # timeout: the one deadline for the image build and the LDAPS probe, so the wait step has no deadline of its own
       - run: mkdir -p build && (set +e; timeout -k 10 480 tac_plus-ng/tests/samba-dc/start > build/samba-dc.env; echo $? > build/samba-dc.rc.tmp; mv build/samba-dc.rc.tmp build/samba-dc.rc) > build/samba-dc.log 2>&1 < /dev/null &
-      - run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $UBUNTU_PACKAGES && sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.slapd
+      - run: sudo apt-get -o Acquire::Retries=5 update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y -qq $UBUNTU_PACKAGES && sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.slapd
       - run: tac_plus-ng/tests/run-tests --build-only
         env:
           CC: gcc
@@ -134,7 +136,7 @@ jobs:
       - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests
       # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
       - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/radmavis-mt build/*/tests-prefix/sbin/radmavis build/*/tests-prefix/sbin/tac_plus
-      - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -e 1 && /usr/bin/python3 -c 'import ldap3'
+      - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -MAuthen::Radius -e 1 && /usr/bin/python3 -c 'import ldap3'
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /ARES
       # the TLS tests skip in a build without OpenSSL, the DTLS tests also if s_client has no DTLS
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /OpenSSL
@@ -168,7 +170,7 @@ jobs:
       # the Samba AD DC of test_ldapmavis_ad.py builds and provisions in the background; "wait for the DC" reads the result
       # timeout: the one deadline for the image build and the LDAPS probe, so the wait step has no deadline of its own
       - run: mkdir -p build && (set +e; timeout -k 10 480 tac_plus-ng/tests/samba-dc/start > build/samba-dc.env; echo $? > build/samba-dc.rc.tmp; mv build/samba-dc.rc.tmp build/samba-dc.rc) > build/samba-dc.log 2>&1 < /dev/null &
-      - run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $UBUNTU_PACKAGES && sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.slapd
+      - run: sudo apt-get -o Acquire::Retries=5 update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y -qq $UBUNTU_PACKAGES && sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.slapd
       # the rpath of the cached binaries holds this path, so it must not change between runs
       - run: echo "OPENSSL_PREFIX=$RUNNER_TEMP/openssl-$OPENSSL_VERSION" >> "$GITHUB_ENV"
       - id: openssl-cache
@@ -179,7 +181,7 @@ jobs:
       - if: steps.openssl-cache.outputs.cache-hit != 'true'
         working-directory: ${{ runner.temp }}
         run: |
-          curl -fsSLO "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
+          curl -fsSLO --retry 3 --retry-all-errors "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
           echo "$OPENSSL_SHA256  openssl-$OPENSSL_VERSION.tar.gz" | sha256sum -c
           tar -xzf "openssl-$OPENSSL_VERSION.tar.gz"
           cd "openssl-$OPENSSL_VERSION"
@@ -224,7 +226,7 @@ jobs:
       - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests
       # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
       - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/radmavis-mt build/*/tests-prefix/sbin/radmavis build/*/tests-prefix/sbin/tac_plus
-      - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -e 1 && /usr/bin/python3 -c 'import ldap3'
+      - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -MAuthen::Radius -e 1 && /usr/bin/python3 -c 'import ldap3'
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /ARES
       - if: failure()
         run: mkdir -p build/tests-work && sudo journalctl --no-pager -t tac_plus-ng > build/tests-work/journal.txt || true
@@ -257,7 +259,7 @@ jobs:
       # the Samba AD DC of test_ldapmavis_ad.py builds and provisions in the background; "wait for the DC" reads the result
       # timeout: the one deadline for the image build and the LDAPS probe, so the wait step has no deadline of its own
       - run: mkdir -p build && (set +e; timeout -k 10 480 tac_plus-ng/tests/samba-dc/start > build/samba-dc.env; echo $? > build/samba-dc.rc.tmp; mv build/samba-dc.rc.tmp build/samba-dc.rc) > build/samba-dc.log 2>&1 < /dev/null &
-      - run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $UBUNTU_PACKAGES && sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.slapd
+      - run: sudo apt-get -o Acquire::Retries=5 update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y -qq $UBUNTU_PACKAGES && sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.slapd
       # high mmap randomization on recent kernels breaks the ASan runtime
       - run: sudo sysctl -w vm.mmap_rnd_bits=28
       # test_vrf.py: a VRF device in an unprivileged user namespace; test_pammavis.py: a user namespace
@@ -305,7 +307,7 @@ jobs:
       # the Samba AD DC of test_ldapmavis_ad.py builds and provisions in the background; "wait for the DC" reads the result
       # timeout: the one deadline for the image build and the LDAPS probe, so the wait step has no deadline of its own
       - run: mkdir -p build && (set +e; timeout -k 10 480 tac_plus-ng/tests/samba-dc/start > build/samba-dc.env; echo $? > build/samba-dc.rc.tmp; mv build/samba-dc.rc.tmp build/samba-dc.rc) > build/samba-dc.log 2>&1 < /dev/null &
-      - run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $UBUNTU_PACKAGES && sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.slapd
+      - run: sudo apt-get -o Acquire::Retries=5 update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y -qq $UBUNTU_PACKAGES && sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.slapd
       - run: tac_plus-ng/tests/run-tests --build-only
         env:
           CC: ${{ matrix.cc }}
