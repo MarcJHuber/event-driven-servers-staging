@@ -2268,6 +2268,40 @@ class TimedOutPasswordChange(DaemonTestCase):
         self.assertEqual(requests, ["AUTH", "AUTH", "CHPW", "AUTH"])
 
 
+@needs_loopback_net
+class UserNameWithNul(DaemonTestCase):
+    """MAVIS and the cache use a GETUSER name up to its first NUL, so the session must use that name too."""
+
+    CONFIG = None   # a daemon per test: a password change changes the cached user and the journal
+    POLICY = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) \
+        + BACKEND.replace("login backend = mavis", "login backend = mavis chpass") + """
+	device enforced {
+		address = 127.0.0.93
+		key = tactest
+		anonymous-enable = deny
+	}
+""" + PERMIT
+
+    def setUp(self):
+        super().setUp()
+        self.d = self.start_daemon(self.POLICY)
+        self.stub = Stub(self.d)
+        self.stub.set(users={"alice": {"password": "apw", "new_password": "new", "profile": "{ enable = login }"}})
+        self.assertEqual(self.connect(daemon=self.d).ascii_login("alice", "apw").status_name, "PASS")
+
+    def test_password_change_of_a_cached_user(self):
+        r = self.connect(daemon=self.d).ascii_login("alice\x00x", "", data=["apw", "new", "new"], user_in_start=False)
+        self.assertEqual(r.statuses, ["GETUSER", "GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"], r)
+        self.assertEqual([(e["type"], e["user"]) for e in self.stub.requests()], [("AUTH", "alice"), ("CHPW", "alice")])
+
+    def test_enforced_enable_of_a_cached_user(self):
+        s = self.connect(daemon=self.d, source="127.0.0.93").session()
+        first = s.start(user="", authen_type=tacacs.AUTHEN_TYPE_ASCII, service=tacacs.AUTHEN_SVC_ENABLE, priv_lvl=15)
+        r = s.dialog(first, {"GETUSER": ["alice\x00x"], "GETPASS": ["apw"]})
+        self.assertEqual(r.statuses, ["GETUSER", "GETPASS", "PASS"], r)
+        self.assertEqual([(e["type"], e["user"]) for e in self.stub.requests()], [("AUTH", "alice")])
+
+
 # a backend with a challenge for the users whose name starts with otpuser; argv[1] is the directory of mavis.py
 CHALRESP_BACKEND = """
 import sys

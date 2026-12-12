@@ -48,12 +48,14 @@ import string
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 
 from tactest import (LINUX, SOURCE, DaemonTestCase, cpu_seconds, features, needs_loopback_net, needs_udp_diag, radius,
                      sample, tacacs, tls)
-from tactest.daemon import binary, parse_only, port_block, udp_sockets
+from tactest.daemon import binary, parse_only, port_block, sigstop, udp_sockets
 
 TACTEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest")
 
@@ -1453,6 +1455,291 @@ class DtlsAutoDetectWithoutVersions(TlsTestCase):
         """The record version DTLS 1.0 of a ClientHello counts only next to DTLS versions."""
         self.assertDatagramsKeepTheConnection(PSK + DEVICES + RADSEC + "\ttls auto-detect = yes\n",
                                               (("ClientHello record of DTLS 1.0", b"\x16\xfe\xff" + bytes(17)),))
+
+
+def dtls_handshake(d):
+    """(type, message_seq, fragment_offset) of each plaintext DTLS handshake record in datagram d (RFC 6347 4.1, 4.2.2)."""
+    p = 0
+    while p + 13 <= len(d):
+        body = d[p + 13:p + 13 + int.from_bytes(d[p + 11:p + 13], "big")]
+        if d[p] == 22 and len(body) >= 12:
+            yield body[0], int.from_bytes(body[4:6], "big"), int.from_bytes(body[6:9], "big")
+        p += 13 + len(body)
+
+
+def server_hellos(datagrams):
+    """The number of ServerHello messages (also HelloRetryRequest): the number of server flights that started."""
+    return sum(1 for d in datagrams for t, _, offset in dtls_handshake(d) if t == 2 and offset == 0)
+
+
+def unix_receive_queue(pid):
+    """The bytes in the receive queues of the unix sockets of process pid, from ss (iproute2)."""
+    out = subprocess.run(["ss", "-xpnH"], stdout=subprocess.PIPE, text=True, check=True).stdout
+    return sum(int(line.split()[2]) for line in out.splitlines() if "pid=%d," % pid in line)
+
+
+class LossyRelay:
+    """A UDP relay to server for one client; drop(datagram, from_server) is true for a datagram to drop."""
+
+    def __init__(self, server, drop):
+        self.front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.front.bind(("127.0.0.1", 0))
+        self.port = self.front.getsockname()[1]
+        self.back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.back.connect(server)
+        self.drop = drop
+        self.running = True
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self):
+        client = None
+        while self.running:
+            for s in select.select([self.front, self.back], [], [], 0.1)[0]:
+                try:
+                    if s is self.front:
+                        data, client = self.front.recvfrom(65536)
+                        if not self.drop(data, False):
+                            self.back.send(data)
+                    else:
+                        data = self.back.recv(65536)
+                        if not self.drop(data, True) and client:
+                            self.front.sendto(data, client)
+                except OSError:     # ICMP port unreachable after the daemon closed its socket
+                    continue
+
+    def close(self):
+        self.running = False
+        self.thread.join()
+        self.front.close()
+        self.back.close()
+
+
+class DtlsLostDatagram(TlsTestCase):
+    """DTLS 1.3 (RFC 9147 5.8): the server sends a lost part of its handshake flight again when its timer expires.
+
+    After the ServerHello, the client waits for the rest of the flight and
+    sends nothing. The daemon did not run the DTLS timer of OpenSSL
+    (DTLSv1_handle_timeout()), so a lost datagram stopped the handshake.
+    In DTLS 1.2 the client sends its flight again and OpenSSL answers it.
+    """
+
+    UDP = True
+    LISTEN = RadiusOverDtls.LISTEN
+    BODY = RadiusOverDtls.BODY
+
+    @classmethod
+    def setUpClass(cls):
+        if "dtls1.3" not in features():
+            raise unittest.SkipTest("tac_plus-ng built without DTLS 1.3 (OpenSSL 4.1 or later)")
+        if not tls.dtls_client_available("-dtls1_3"):
+            raise unittest.SkipTest("openssl s_client has no -dtls1_3")
+        super().setUpClass()
+
+    def exchange(self, options=(), hold_second_hello=False):
+        """Access-Request through a relay that drops the first DTLS 1.3 ciphertext datagram from the daemon.
+
+        The relay also drops each ClientHello datagram that the client sends
+        again: OpenSSL would answer it with its flight. hold_second_hello:
+        the relay keeps the ClientHello after a HelloRetryRequest until the
+        daemon sends the HelloRetryRequest again.
+        """
+        seen = {"dropped": 0, "hellos": set(), "fragments": set(), "held": [], "retry_requests": 0}
+
+        def drop(d, from_server):
+            if from_server:
+                if any(t == 2 and seq == 0 and offset == 0 for t, seq, offset in dtls_handshake(d)):
+                    seen["retry_requests"] += 1
+                    if seen["held"] is not None and seen["retry_requests"] == 2:
+                        for h in seen["held"]:
+                            relay.back.send(h)
+                        seen["held"] = None
+                # unified header 001xxxxx (RFC 9147 4): EncryptedExtensions and on
+                if seen["dropped"] or d[0] & 0xe0 != 0x20:
+                    return False
+                seen["dropped"] += 1
+                return True
+            hello = [seq for t, seq, _ in dtls_handshake(d) if t == 1]
+            if not hello:
+                return False
+            if d[13:] in seen["fragments"]:     # the same fragment, with another record sequence number
+                return True
+            seen["fragments"].add(d[13:])
+            seen["hellos"].update(hello)
+            if hold_second_hello and hello[0] == 1 and seen["held"] is not None:
+                seen["held"].append(d)
+                return True
+            return False
+
+        relay = LossyRelay((self.daemon.address, self.daemon.ports["dtls"]), drop)
+        self.addCleanup(relay.close)
+        sock = tls.DtlsSocket(("127.0.0.1", relay.port), self.ca.cert, self.certs["certnas"], timeout=10.0,
+                              version="-dtls1_3", options=options)
+        r = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(seen["dropped"], 1)
+        return seen
+
+    def test_lost_datagram_of_the_encrypted_server_flight(self):
+        self.exchange()
+
+    def test_lost_datagram_after_a_hello_retry_request(self):
+        """The timer sends the HelloRetryRequest again before the second ClientHello: the next flight gets its own retry."""
+        seen = self.exchange(["-groups", "secp384r1:secp256r1"], hold_second_hello=True)
+        if seen["hellos"] == {0}:
+            self.skipTest("no HelloRetryRequest: the server groups of the OpenSSL configuration take P-384 first")
+        self.assertEqual(seen["hellos"], {0, 1})
+        self.assertIsNone(seen["held"], "the HelloRetryRequest did not come again")
+
+
+class DtlsHandshakeTimer(TlsTestCase):
+    """The DTLS timer of the worker during the handshake."""
+
+    UDP = True
+    LISTEN = RadiusOverDtls.LISTEN
+    BODY = None
+
+    @classmethod
+    def setUpClass(cls):
+        if not tls.dtls_client_available():
+            raise unittest.SkipTest("openssl s_client has no DTLS")
+        super().setUpClass()
+
+    def silent_peer(self, d):
+        """A connected socket that sent one ClientHello of s_client to the daemon d."""
+        capture = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(capture.close)
+        capture.bind(("127.0.0.1", 0))
+        capture.settimeout(10)
+        # -mtu: one datagram also where OpenSSL cannot get the MTU of the loopback interface
+        client = tls.DtlsSocket(capture.getsockname(), self.ca.cert, self.certs["certnas"], options=["-mtu", "1500"])
+        self.addCleanup(client.close)
+        hello = capture.recv(65536)
+        client.close()
+        self.assertEqual(hello[14:17], hello[22:25], "ClientHello in fragments")
+        silent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(silent.close)
+        silent.connect((d.address, d.ports["dtls"]))
+        silent.send(hello)
+        return silent
+
+    def receive(self, sock, seconds, datagrams, until=None):
+        """Add the datagrams of sock to datagrams for seconds, or until until(datagrams) is true."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and not (until and until(datagrams)):
+            if select.select([sock], [], [], max(0, end - time.monotonic()))[0]:
+                datagrams.append(sock.recv(65536))
+
+    def test_peer_that_never_answers_gets_the_flight_twice(self):
+        """The address of the peer is not verified yet: one flight again when the timer expires, not more.
+
+        Without the limit, OpenSSL sent its flight again after 1, 3, 7 and
+        15 s, until the UDP idle time ended the context.
+        """
+        d = self.start_daemon(RadiusOverDtls.BODY % self.paths, udp=True, listen=self.LISTEN)
+        silent = self.silent_peer(d)
+        datagrams = []
+        self.receive(silent, 10, datagrams, until=server_hellos)
+        self.assertTrue(datagrams, "no server flight")
+        self.receive(silent, 5, datagrams)      # 1 s and 3 s after the first flight without the limit
+        self.assertEqual(server_hellos(datagrams), 2, "flights")
+
+    def test_datagram_after_the_timer_gets_one_flight(self):
+        """After its timer, OpenSSL sends the flight again for the datagram itself: the worker timer adds none."""
+        d = self.start_daemon(RadiusOverDtls.BODY % self.paths, udp=True, listen=self.LISTEN)
+        silent = self.silent_peer(d)
+        datagrams = []
+        # the first flight, and the one of the worker timer after 1 s
+        self.receive(silent, 10, datagrams, until=lambda d: server_hellos(d) >= 2)
+        self.assertEqual(server_hellos(datagrams), 2, "flights")
+        time.sleep(2.5)     # the OpenSSL timer expired 2 s after the second flight
+        silent.send(b"\x16\xfe\xfd" + bytes(20))
+        self.receive(silent, 6, datagrams)      # the worker timer would expire 4 s later
+        self.assertEqual(server_hellos(datagrams), 3, "flights")
+
+    @unittest.skipUnless(LINUX, "the worker from /proc")
+    def test_datagram_at_the_timer_gets_one_flight(self):
+        """A datagram and the first worker timer at the same time: OpenSSL sends the flight for the datagram, the timer adds none.
+
+        The worker is stopped over the first timer of 1 s, so that it reads
+        the datagram after the OpenSSL timer expired, and before its own
+        timer event runs. Also for a datagram of 0 bytes.
+        """
+        for payload in (b"\x16\xfe\xfd" + bytes(20), b""):
+            with self.subTest(length=len(payload)):
+                d = self.start_daemon(RadiusOverDtls.BODY % self.paths, udp=True, listen=self.LISTEN)
+                (worker,) = d.workers()
+                silent = self.silent_peer(d)
+                datagrams = []
+                self.receive(silent, 10, datagrams, until=server_hellos)
+                time.sleep(0.2)     # SSL_accept() starts the OpenSSL timer after it sent the flight
+                sigstop(worker)
+                try:
+                    self.receive(silent, 0.1, datagrams)
+                    if server_hellos(datagrams) != 1:
+                        self.skipTest("the worker timer ran before the worker stopped")
+                    time.sleep(1.0)
+                    silent.send(payload)
+                    time.sleep(0.05)
+                finally:
+                    os.kill(worker, signal.SIGCONT)
+                self.receive(silent, 5, datagrams)      # the worker timer would expire 2 s later
+                self.assertEqual(server_hellos(datagrams), 2, "flights")
+
+    @unittest.skipUnless(LINUX, "the worker from /proc")
+    def test_evicted_context_in_the_handshake_ends(self):
+        """users_inc() queues cleanup() of the least recently used context: the DTLS timer must not go above it.
+
+        The worker is stopped while a new connection and a datagram for the
+        context in the DTLS handshake come in, so that it handles both in one
+        batch: first the eviction, then the datagram. epoll reports the
+        sockets in the order their data came in; poll() reports the socket of
+        the context first, so the datagram would come before the eviction.
+        """
+        if not shutil.which("ss"):
+            self.skipTest("no ss (iproute2) to see the queue of the worker")
+        with mock.patch.dict(os.environ, IO_POLL_MECHANISM="4"):
+            d = self.start_daemon(RadiusOverDtls.BODY % self.paths + "\tlast-recently-used limit = 1\n", udp=True,
+                                  listen=self.LISTEN)
+        from_server = []
+        hellos = []
+
+        def drop(data, server):
+            if server:
+                from_server.append(data)
+                return False
+            hellos.append(data)
+            return len(hellos) > 1      # the handshake waits for the client flight
+
+        relay = LossyRelay((d.address, d.ports["dtls"]), drop)
+        self.addCleanup(relay.close)
+        (worker,) = d.workers()
+        start = time.monotonic()    # the server flight and its DTLS timer come later
+        self.addCleanup(tls.DtlsSocket(("127.0.0.1", relay.port), self.ca.cert, self.certs["certnas"]).close)
+        deadline = time.monotonic() + 10
+        while not server_hellos(from_server) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(server_hellos(from_server), "no server flight")
+        time.sleep(0.1)     # SSL_accept() starts the OpenSSL timer after it sent the flight
+        sigstop(worker)
+        try:
+            c = self.connect(daemon=d)
+            deadline = time.monotonic() + 5
+            while not unix_receive_queue(worker) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(unix_receive_queue(worker), "spawnd did not pass the connection to the worker")
+            relay.back.send(b"\x16\xfe\xfd" + bytes(20))
+            time.sleep(0.05)
+            count = server_hellos(from_server)
+        finally:
+            os.kill(worker, signal.SIGCONT)
+        self.assertTrue(c.pap("alice", "alicepw").ok)    # the worker handled the batch
+        if time.monotonic() - start > 0.9:
+            # OpenSSL itself sends the flight again when the datagram comes in after its timer
+            self.skipTest("the worker handled the datagram after the DTLS timer")
+        self.assertEqual(count, 1, "flights before the eviction")
+        time.sleep(2.5)     # the DTLS timer expires 1 s after the server flight
+        self.assertEqual(server_hellos(from_server), 1, "the evicted context sends its flight again")
 
 
 class DtlsVersionKeywords(unittest.TestCase):

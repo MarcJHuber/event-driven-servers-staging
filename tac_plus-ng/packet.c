@@ -1532,6 +1532,8 @@ static void rad_set_fields(tac_session *session)
     session->radius_data->device_dns_name = session->ctx->device_dns_name;
     session->radius_data->device_addr_ascii = session->ctx->device_addr_ascii;
     rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_USER_NAME, S_string_keyword, &session->username.txt, &session->username.len);
+    // MAVIS and the cache use the name before a NUL
+    str_set(&session->username, session->username.txt, session->username.len);
 
     if (!rad_get
 	(session->radius_data->pak_in, session->mem, -1, RADIUS_A_CALLING_STATION_ID, S_string_keyword, &session->nac_addr_ascii.txt,

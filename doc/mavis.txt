@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: ee85c38dc5097e1fe93a2ad44887e80cf88875cb $
+   $Id: 622cf15af25980bc7f8f99fa68647524179fc369 $
      __________________________________________________________
 
    Table of Contents
@@ -564,6 +564,11 @@ cache expire FTP = 0
    seconds, the module does not start a new backend for some
    seconds. In that time, each request gets a backend error. A
    fallback applies if it is configured.
+
+   The external module does the same when 30 of its backends exit
+   in 30 seconds before they finish their first request. Its other
+   backends continue to answer requests: only a request that needs
+   a new backend gets a backend error.
      __________________________________________________________
 
 5.2.5.1. Configuration directives

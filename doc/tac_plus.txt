@@ -2,7 +2,7 @@ TACACS+
 
 Marc Huber
 
-   $Id: 9e78255c128fd790113f3698cdbb20efe1e1abb6 $
+   $Id: 9b7f45a799213350d026b3c7c35d18aafd439b96 $
      __________________________________________________________
 
    Table of Contents
@@ -3134,6 +3134,31 @@ user = admin {
    DSE. Without it, a password change gets FAIL with Password
    change is unsupported. If the user cannot read the root DSE,
    the back-end tries the extended operation.
+
+   If unset, and FLAG_AUTHORIZE_ONLY is also unset, the backend
+   refuses a password change for a user that LDAP_FILTER_CHPW
+   finds. The user gets the message Password change is not
+   supported.
+
+   If LDAP_FILTER_CHPW does not find the user, the backend gives
+   the password change to the next module, also when FLAG_CHPW and
+   FLAG_AUTHORIZE_ONLY are both unset. A later module can then
+   change the password.
+
+   With FLAG_AUTHORIZE_ONLY, the backend does not change the
+   password, also when FLAG_CHPW is set. It reads the group and
+   profile attributes of the user, and it adds them to the request
+   for the next module. These attributes depend on
+   LDAP_SERVER_TYPE. With tacacs_schema, they are tacacsClient,
+   tacacsMember and tacacsProfile, and the backend does not use
+   memberOf. With another server type, they are only the memberOf
+   groups, if the backend uses memberOf (FLAG_USE_MEMBEROF, the
+   default for microsoft). Otherwise the backend adds no group or
+   profile attributes. If a group check refuses the user, the
+   password change fails. Otherwise the backend gives the password
+   change to the next module. It does not check shadowExpire, and
+   it does not give shadowExpire to the next module. If the
+   account expiry is necessary, a later module must check it.
 
    Default: unset
    FLAG_PWPOLICY

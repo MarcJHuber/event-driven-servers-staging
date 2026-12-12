@@ -371,16 +371,18 @@ class PskSocket(SClientSocket):
 class DtlsSocket(SClientSocket):
     """DTLS 1.2 (or version, an s_client option) with a client certificate, for radius.Client(sock=...).
 
+    options: more s_client options.
+
     s_client sends what one read of its stdin returns as one DTLS record,
     and writes each record it receives to stdout: one RADIUS packet per
     record (RFC 7360 2.2), as long as the test sends one packet at a time.
     -timeout lets s_client send a lost handshake message again.
     """
 
-    def __init__(self, addr, ca, cert, timeout=5.0, version="-dtls1_2", cipher=None, source_port=None):
+    def __init__(self, addr, ca, cert, timeout=5.0, version="-dtls1_2", cipher=None, options=(), source_port=None):
         super().__init__(addr, [version, "-timeout", "-CAfile", ca, "-verify_return_error",
-                                "-cert", cert[0], "-key", cert[1]] + (["-cipher", cipher] if cipher else []), timeout,
-                         source_port)
+                                "-cert", cert[0], "-key", cert[1]] + (["-cipher", cipher] if cipher else [])
+                         + list(options), timeout, source_port)
 
     def recv(self, n, flags=0):
         data = super().recv(n, flags)
