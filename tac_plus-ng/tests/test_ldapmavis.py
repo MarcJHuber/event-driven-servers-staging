@@ -1296,6 +1296,8 @@ class LdapHarness:
     SCOPES = ("sub", "one", "base")
     # the back-end gives the daemon the expiry of the password (PASSWORD_EXPIRY)
     TELLS_EXPIRY = True
+    # with a file name, the back-end writes its stderr there (see perl_exec())
+    stderr_log = None
 
     def ca(self):
         """A CA with a server certificate for 127.0.0.1 and a client certificate."""
@@ -1370,11 +1372,19 @@ class LdapHarness:
         with d.connect(timeout=15.0) as c:
             return c.pap("alice", "alicepw").status_name
 
+    def backend_stderr(self):
+        """The stderr of the back-end for an assertion message, None if stderr_log is not set."""
+        if not self.stderr_log:
+            return None
+        with open(self.stderr_log, errors="replace") as f:
+            return "stderr of the back-end:\n" + f.read()
+
     def assert_login(self, d, status):
         """alice gets status; the fallback-only user can log in only if it is the backend error (FAIL)."""
-        self.assertEqual(self.login(d), status)
+        self.assertEqual(self.login(d), status, self.backend_stderr())
         with d.connect() as c:
-            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS" if status == "FAIL" else "FAIL")
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS" if status == "FAIL" else "FAIL",
+                             self.backend_stderr())
 
 
 class LdapTests(LdapHarness):
@@ -2946,9 +2956,6 @@ class LdapPerl(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase
     @staticmethod
     def TRUST(cafile):
         return {"TLS_OPTIONS": f"cafile => {perl_string(cafile)}"}
-
-    # with a file name, the back-end writes its stderr there (see perl_exec())
-    stderr_log = None
 
     def module(self, url, extra):
         return MODULE.substitute(module="external", url=url, base=BASE, uid="%s", extra=extra,
