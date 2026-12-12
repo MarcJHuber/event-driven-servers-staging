@@ -1002,6 +1002,11 @@ class HoldingProxy:
         threading.Thread(target=self.accept, daemon=True).start()
 
     def close(self):
+        # shutdown() ends the accept() of the thread; close() alone does not on Linux
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.sock.close()
 
     def accept(self):
