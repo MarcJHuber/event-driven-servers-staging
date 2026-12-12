@@ -893,7 +893,9 @@ class ExternalThrottled(ExternalRequests):
         (worker,) = self.d.workers()
         os.kill(worker, signal.SIGKILL)
         deadline = time.monotonic() + 10
-        while worker in self.d.workers():
+        # until the process is gone or a zombie: /proc/<pid>/exe goes before that, and the exit of a
+        # sanitizer build with its large mappings is long enough for census() to see it alive
+        while detect.alive(worker):
             self.assertLess(time.monotonic(), deadline, "the worker did not exit")
             time.sleep(0.05)
         self.forget_children()
