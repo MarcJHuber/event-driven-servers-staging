@@ -490,6 +490,11 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         with self.assertRaises(TimeoutError, msg="the old worker answered after the end of its contexts"):
             c.recv_raw()
         self.assertEqual(self.welcome(c), [b"welcome back"])
+        deadline = time.monotonic() + 10.0
+        while alive(old) and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        with open(d.stderr_path) as f:
+            self.assertRegex(f.read(), r"(?m)^%d: .* Exiting\.$" % old, "the old worker did not exit normally")
 
 
 @needs_loopback_net
