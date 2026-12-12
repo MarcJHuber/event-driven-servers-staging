@@ -42,7 +42,7 @@ import unittest
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, config, features, ipv6_available, local_address,
                      needs_loopback_net, needs_udp_diag, radius, tacacs, udp_diag_missing)
 from tactest.crypto import challenge_response, mschapv2_challenge_hash, nt_hash
-from tactest.daemon import alive, bind_shared, binary, parse_only, sanitizer_env, udp_sockets
+from tactest.daemon import alive, binary, bind_shared, parse_only, proc_stat, sanitizer_env, udp_sockets
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 SECRET = "radsecret"
@@ -204,9 +204,8 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         """Wait until the worker sleeps in select(): the timers that are due ran before it."""
         deadline = time.monotonic() + timeout
         while True:
-            with open("/proc/%d/wchan" % pid) as f:
-                if f.read() == "do_select":
-                    return
+            if proc_stat(pid)[0] == "S":    # after mavis_send(), the worker sleeps only in select()
+                return
             if time.monotonic() >= deadline:
                 self.fail("worker %d not in select() after %.0f s" % (pid, timeout))
             select.select([], [], [], 0.01)
@@ -408,6 +407,53 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         self.assertFalse(alive(old), "the retired worker did not exit")
         with open(d.stderr_path) as f:
             self.assertRegex(f.read(), r"(?m)^%d: .* Exiting\.$" % old, "the retired worker did not exit normally")
+
+    @unittest.skipUnless(LINUX, "workers through /proc")
+    def test_reply_of_a_request_in_progress_on_a_context_that_closes_after_a_reply(self):
+        """The context closes after its queued reply (may-close) when the retire timeout comes: the held request gets its reply.
+
+        The worker is stopped in select() while the second request comes and the retire timeout passes.
+        After SIGCONT it answers that request first, and the reply waits in the output queue when periodics() runs.
+        """
+        self.poll_with_select()
+        backend = "\tuser backend = mavis\n\tlogin backend = mavis\n\tpap backend = mavis\n"
+        policy = POLICY.replace("\t\tradius.key = %s\n" % SECRET,
+                                "\t\tradius.key = %s\n\t\tsingle-connection may-close = yes\n" % SECRET)
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tretire timeout = 4\n" + backend + policy,
+                              udp=True, debug=1 << 20)
+        (old,) = d.workers()
+        for pid in d.descendants():     # the old worker and its MAVIS child exit
+            d.baseline.forget(pid)
+        stub = Stub(d)
+        stub.set(users={"carol": {"password": "carolpw"}}, hold=1)
+        c = self.radius(SECRET, daemon=d, source=NAS, timeout=CLOSE_TIMEOUT)
+        held = radius.Packet(radius.ACCESS_REQUEST, identifier=1)
+        held.attributes = [(radius.USER_NAME, b"carol"),
+                           (radius.USER_PASSWORD, radius.encrypt_password("carolpw", SECRET, held.authenticator))]
+        c.send_raw(held.encode(SECRET, message_authenticator=True))
+        self.wait_stub(stub, "carol")
+        self.wait_in_select(old)
+        os.kill(old, signal.SIGSTOP)
+        self.addCleanup(lambda: alive(old) and os.kill(old, signal.SIGCONT))
+        local = radius.Packet(radius.ACCESS_REQUEST, identifier=2)
+        local.attributes = [(radius.USER_NAME, b"alice"),
+                            (radius.USER_PASSWORD, radius.encrypt_password("alicepw", SECRET, local.authenticator))]
+        c.send_raw(local.encode(SECRET, message_authenticator=True))
+        time.sleep(6)   # past the retire timeout and the next periodics() tick
+        os.kill(old, signal.SIGCONT)
+        r = radius.Packet.decode(c.recv_raw())
+        self.assertEqual((r.identifier, r.code_name), (local.identifier, "Access-Accept"), r)
+        stub.release(1)
+        r = radius.Packet.decode(c.recv_raw())
+        self.assertEqual((r.identifier, r.code_name), (held.identifier, "Access-Accept"), r)
+        deadline = time.monotonic() + 10.0
+        while alive(old) and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertFalse(alive(old), "the retired worker did not exit after the replies")
+        with open(d.stderr_path) as f:
+            log = f.read()
+        self.assertRegex(log, r"(?ms)^%d: .* login for 'alice' .*^%d: .* Retire timeout is up\..*^%d: .* Exiting\.$"
+                         % (old, old, old), "not the order reply, retire timeout, exit")
 
     @unittest.skipUnless(LINUX, "workers through /proc")
     def test_no_reply_from_the_old_worker_after_the_answer_of_its_host_lookup(self):
