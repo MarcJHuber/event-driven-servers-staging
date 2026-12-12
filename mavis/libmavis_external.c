@@ -53,7 +53,6 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
   int usage;					\
   u_int counter;				\
   rb_tree_t *backlog_fifo;			\
-  rb_tree_t *backlog_serial;			\
   rb_tree_t *backlog_app_ctx;			\
   rb_tree_t *outgoing;				\
   rb_tree_t *junkcontexts;			\
@@ -135,15 +134,6 @@ static int compare_fifo(const void *v1, const void *v2)
     return 0;
 }
 
-static int compare_serial(const void *v1, const void *v2)
-{
-    if (((struct query *) v1)->serial_crc < ((struct query *) v2)->serial_crc)
-	return -1;
-    if (((struct query *) v1)->serial_crc > ((struct query *) v2)->serial_crc)
-	return +1;
-    return strcmp(((struct query *) v1)->ac->arr[AV_A_SERIAL], ((struct query *) v2)->ac->arr[AV_A_SERIAL]);
-}
-
 static int compare_app_ctx(const void *v1, const void *v2)
 {
     if (((struct query *) v1)->ac->app_ctx < ((struct query *) v2)->ac->app_ctx)
@@ -210,7 +200,6 @@ static int mavis_init_in(mavis_ctx *mcx)
     for (int i = 0; i < mcx->child_min; i++)
 	fork_child(mcx, i);
 
-    mcx->backlog_serial = RB_tree_new(compare_serial, NULL);
     mcx->backlog_app_ctx = RB_tree_new(compare_app_ctx, NULL);
     mcx->backlog_fifo = RB_tree_new(compare_fifo, free_payload);
     mcx->outgoing = RB_tree_new(compare_app_ctx, free_payload);
@@ -352,7 +341,6 @@ static void mavis_drop_in(mavis_ctx *mcx)
     RB_tree_delete(mcx->junkcontexts);
 
     RB_tree_delete(mcx->backlog_app_ctx);
-    RB_tree_delete(mcx->backlog_serial);
     RB_tree_delete(mcx->backlog_fifo);
     io_sched_drop(mcx->io, mcx);
     RB_tree_delete(mcx->outgoing);
@@ -477,7 +465,6 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 		rb_node_t *rbn = RB_first(mcx->backlog_fifo);
 		struct query *q = RB_payload(rbn, struct query *);
 		RB_search_and_delete(mcx->backlog_app_ctx, q);
-		RB_search_and_delete(mcx->backlog_serial, q);
 		RB_delete_but_keep_data(mcx->backlog_fifo, rbn);
 		mcx->backlog_cur--;
 		answer_error(mcx, q);
@@ -620,7 +607,6 @@ static void read_from_child(struct context *ctx, int cur)
 			    struct query *qp = RB_payload(rbn, struct query *);
 			    Debug((DEBUG_PROC, "%s:%d\n", __FILE__, __LINE__));
 			    RB_search_and_delete(mcx->backlog_app_ctx, qp);
-			    RB_search_and_delete(mcx->backlog_serial, qp);
 			    ctx->ac = qp->ac;
 			    RB_delete_but_keep_data(mcx->backlog_fifo, rbn);
 #ifdef DEBUG_RB
@@ -926,10 +912,6 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 #ifdef DEBUG_RB
 	fprintf(stderr, "EXT insert backlog_app_ctx %p\n", q);
 #endif
-	RB_insert(mcx->backlog_serial, q);
-#ifdef DEBUG_RB
-	fprintf(stderr, "EXT insert backlog_serial %p\n", q);
-#endif
 
 	mcx->backlog_cur++;
 	if (mcx->backlog_cur > mcx->backlog_max)
@@ -995,7 +977,6 @@ static int mavis_cancel_in(mavis_ctx *mcx, void *app_ctx)
 	struct query *qp = RB_payload(r, struct query *);
 	mcx->backlog_cur--;
 	RB_delete(mcx->backlog_app_ctx, r);
-	RB_search_and_delete(mcx->backlog_serial, qp);
 	// backlog_fifo frees the query, so it goes last
 	RB_search_and_delete(mcx->backlog_fifo, qp);
     } else if ((r = RB_search(mcx->outgoing, &q))) {
