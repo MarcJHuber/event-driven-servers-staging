@@ -84,6 +84,7 @@ static struct context *ctx_spawnd = NULL;
 static void cleanup_spawnd(struct context *ctx __attribute__((unused)), int cur __attribute__((unused)))
 {
     if (ctx_spawnd) {
+	scm_spawnd_closed();
 	io_close(ctx->io, ctx_spawnd->sock);
 	ctx_spawnd = NULL;
     }
@@ -221,14 +222,8 @@ static void users_inc(void)
 // Tell spawnd that a passed connection or datagram is done.
 static void users_done(void)
 {
-    static int pending = 0;
-    pending++;
-    struct scm_data d = {.type = SCM_DONE,.count = pending };
-    if (ctx_spawnd && (common_data.scm_send_msg(ctx_spawnd->sock, &d, -1) < 0)) {
-	if (errno != EAGAIN && errno != EWOULDBLOCK)
-	    die_when_idle = 1;
-    } else
-	pending = 0;
+    if (ctx_spawnd && scm_send_done(ctx_spawnd->sock))
+	die_when_idle = 1;
     set_proctitle(die_when_idle ? ACCEPT_NEVER : ACCEPT_YES);
 }
 
@@ -291,13 +286,11 @@ static void periodics(struct context *ctx, int cur __attribute__((unused)))
     if (!die_when_idle) {
 	if (config.suicide && (config.suicide < io_now.tv_sec)) {
 	    report(NULL, LOG_INFO, ~0, "Retire timeout is up. Told parent about this.");
-	    struct scm_data sd = {.type = SCM_DYING };
 	    if (ctx_spawnd)
-		common_data.scm_send_msg(ctx_spawnd->sock, &sd, -1);
+		scm_send_dying(ctx_spawnd->sock);
 	    die_when_idle = -1;
 	} else {
-	    struct scm_data sd = {.type = SCM_KEEPALIVE };
-	    if (ctx_spawnd && common_data.scm_send_msg(ctx_spawnd->sock, &sd, -1) && errno != EAGAIN && errno != EWOULDBLOCK)
+	    if (ctx_spawnd && scm_send_keepalive(ctx_spawnd->sock))
 		die_when_idle = -1;
 	}
     }
@@ -2468,10 +2461,8 @@ static void accept_control_final(struct context *ctx)
     io_sched_add(ctx->io, ctx, (void *) periodics_ctx, 60, 0);
     if (config.retire && (++count == config.retire) && !common_data.singleprocess) {
 	report(&session, LOG_INFO, ~0, "Retire limit reached. Told parent about this.");
-	if (ctx_spawnd) {
-	    struct scm_data d = {.type = SCM_DYING };
-	    common_data.scm_send_msg(ctx_spawnd->sock, &d, -1);
-	}
+	if (ctx_spawnd)
+	    scm_send_dying(ctx_spawnd->sock);
     }
     STATICSTR(start, "CONN-START");
     ctx->msgid = &msgid_start;

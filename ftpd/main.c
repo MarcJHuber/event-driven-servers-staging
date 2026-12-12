@@ -31,8 +31,7 @@ static void periodics(struct context *ctx, int cur __attribute__((unused)))
     process_signals();
     io_child_reap();
 
-    struct scm_data sd = {.type = SCM_KEEPALIVE };
-    if (!die_when_idle && common_data.scm_send_msg(0, &sd, -1))
+    if (!die_when_idle && scm_send_keepalive(0))
 	die_when_idle = -1;
 
     if (common_data.users_cur == 0 && die_when_idle) {
