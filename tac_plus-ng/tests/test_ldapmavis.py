@@ -1182,6 +1182,89 @@ class DropProxy:
             s.close()
 
 
+class SecondBoundaryProxy:
+    """A TCP proxy to 127.0.0.1:port that holds the first TLS handshake answer of the server over a full second.
+
+    After a ClientHello (client data that starts with a TLS handshake record), the proxy holds the answer of the
+    server until 20 ms after the next full second of time.time(). With TLS 1.2 the client must then wait again,
+    for the last server flight: the server sends it only after the next client flight, and the proxy holds it
+    for 0.2 s more. The proxy does not hold an answer if the next full second is more than `limit` seconds after
+    the ClientHello. forced counts the held answers. drop() closes all connections.
+    """
+
+    def __init__(self, port, limit):
+        self.upstream = ("127.0.0.1", port)
+        self.limit = limit
+        self.forced = 0
+        self.conns = []
+        self.lock = threading.Lock()
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                client, _ = self.sock.accept()
+            except OSError:
+                return
+            server = socket.create_connection(self.upstream)
+            with self.lock:
+                self.conns.append((client, server))
+            state = {"hello": None, "answered": False, "flight": False, "held": False}
+            threading.Thread(target=self.to_server, args=(client, server, state), daemon=True).start()
+            threading.Thread(target=self.to_client, args=(server, client, state), daemon=True).start()
+
+    @staticmethod
+    def to_server(client, server, state):
+        try:
+            while data := client.recv(65536):
+                if state["hello"] is None and data[:2] == b"\x16\x03":
+                    state["hello"] = time.time()
+                elif state["answered"]:
+                    state["flight"] = True
+                server.sendall(data)
+        except OSError:
+            pass
+        DropProxy.close(client, server)
+
+    def to_client(self, server, client, state):
+        try:
+            while data := server.recv(65536):
+                if state["hello"] is not None and not state["answered"]:
+                    state["answered"] = self.hold(state["hello"])
+                elif state["flight"] and not state["held"]:
+                    state["held"] = True
+                    time.sleep(0.2)
+                client.sendall(data)
+        except OSError:
+            pass
+        DropProxy.close(client, server)
+
+    def hold(self, hello):
+        """Wait until after the next full second, if it is not too far; True if the proxy held the answer."""
+        boundary = int(hello) + 1
+        if boundary - hello > self.limit:
+            return False
+        with self.lock:
+            self.forced += 1
+        time.sleep(max(0.0, boundary + 0.02 - time.time()))
+        return True
+
+    def drop(self):
+        with self.lock:
+            conns, self.conns = self.conns, []
+        for pair in conns:
+            DropProxy.close(*pair)
+            for s in pair:
+                s.close()
+
+    def stop(self):
+        DropProxy.close(self.sock)
+        self.sock.close()
+        self.drop()
+
+
 MODULE = string.Template("""
 	mavis module = $module {
 		setenv LDAP_HOSTS = "$url"
@@ -3082,6 +3165,32 @@ class LdapPerl(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase
                     with open(self.stderr_log, errors="replace") as f:
                         if text:
                             self.assertIn(text, f.read())
+
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_tls_handshake_over_a_second_boundary(self):
+        """ldaps:// and StartTLS: a TLS handshake that takes less than 0.6 s but has a full second in it passes with the
+        default LDAP_CONNECT_TIMEOUT of 1 s (IO::Socket::SSL counts the handshake time in whole seconds)."""
+        ca = self.ca()
+        for starttls in (False, True):
+            with self.subTest(starttls=starttls):
+                slapd = self.slapd(tls=self.ldaps(ca), starttls=starttls)
+                proxy = SecondBoundaryProxy(slapd.port, limit=0.45)
+                self.addCleanup(proxy.stop)
+                self.stderr_log = self.scratch_file(f"boundary-{starttls}.log", "")
+                url = f"{slapd.scheme}://127.0.0.1:{proxy.port}"
+                options = f"cafile => {perl_string(ca.cert)}, sslversion => 'tlsv1_2'"
+                extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "TLS_OPTIONS": options})
+                d = self.start_daemon(POLICY.substitute(module=self.module(url, extra + "\t\tchilds min = 1\n"
+                                                                           "\t\tchilds max = 1\n"),
+                                                        staff=STAFF, base=BASE, last=WIDE - 1))
+                for _ in range(5):
+                    # a new connection of the back-end; its ClientHello comes about 0.3 s before a full second
+                    proxy.drop()
+                    select.select([], [], [], (0.7 - time.time()) % 1)
+                    self.assert_login(d, "PASS")
+                    if proxy.forced:
+                        break
+                self.assertTrue(proxy.forced, "the proxy held no TLS handshake answer")
 
     def test_ldapi_without_tls(self):
         """ldapi:// (a Unix socket): no StartTLS, also by default, and no clear text warning."""
