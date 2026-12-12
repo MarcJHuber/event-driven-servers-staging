@@ -42,13 +42,18 @@ Environment:
   TACTEST_DEBUG    debug mask, passed as "-d <mask> -D"
 """
 
+import fcntl
 import functools
 import os
+import platform
+import select
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 from . import config, daemon, detect, dns, mavis_stub, radius, sample, tacacs, tls
@@ -70,10 +75,11 @@ from .mavis_stub import Stub
 from .tacacs import Closed, Connection, Packet, ProtocolError
 
 __all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "SOURCE", "SUPPRESSIONS", "Closed", "Connection", "Daemon",
-           "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "binary", "config", "cpu_seconds",
-           "detect", "dns", "features", "ipv6_available", "local_address", "mavis_stub", "needs_loopback_net",
-           "needs_udp_diag", "needs_unix_diag", "prefix", "radius", "run_in_namespace", "run_with_group_db", "sample",
-           "sanitizers", "skip_without_namespace", "tacacs", "tls", "udp_diag_missing"]
+           "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "Syslog", "binary", "config",
+           "cpu_seconds", "detect", "dns", "features", "ipv6_available", "local_address", "mavis_stub",
+           "needs_loopback_net", "needs_syslog", "needs_udp_diag", "needs_unix_diag", "needs_wchan", "prefix",
+           "radius", "run_in_namespace", "run_with_group_db", "sample", "sanitizers", "skip_without_namespace",
+           "syslog_outside", "tacacs", "tls", "udp_diag_missing", "wchan", "wchan_missing"]
 
 # top of the source tree: the samples, the RADIUS dictionary
 SOURCE = daemon.TOP
@@ -122,6 +128,35 @@ def _skip_where(missing):
 
 
 needs_udp_diag = _skip_where(udp_diag_missing)
+
+
+def wchan(pid):
+    """The kernel function where pid waits, or "0"."""
+    with open("/proc/%d/wchan" % pid) as f:
+        return f.read()
+
+
+def wchan_missing():
+    """Why wchan() gives no function names here (no CONFIG_KALLSYMS, or no access to the symbols), or None."""
+    if not LINUX:
+        return "no /proc/<pid>/wchan on %s" % sys.platform
+    with subprocess.Popen(["sleep", "60"]) as p:
+        try:
+            deadline = time.monotonic() + 5
+            # "0" also while the process runs
+            while (name := wchan(p.pid)) == "0" and time.monotonic() < deadline:
+                select.select([], [], [], 0.02)
+        except FileNotFoundError:
+            return "no /proc/<pid>/wchan: the kernel needs CONFIG_KALLSYMS"
+        except PermissionError as e:
+            return "cannot read /proc/<pid>/wchan: %s" % e.strerror
+        finally:
+            p.kill()
+    return None if name != "0" else "/proc/<pid>/wchan gives no function names: no access to the kernel symbols"
+
+
+# for a test that reads where a process waits through wchan()
+needs_wchan = _skip_where(wchan_missing)
 # for a test that reads Unix sockets through daemon.unix_socket()
 needs_unix_diag = _skip_where(daemon.unix_diag_missing)
 
@@ -168,6 +203,100 @@ def run_with_group_db(test, lines, name):
     with open("/etc/group") as f, open(db, "w") as g:
         g.write(f.read() + lines)
     run_in_namespace(test, name, {GROUP_DB: "1"}, (db, "/etc/group"))
+
+
+# set in the namespace where /dev/log is a socket of the test
+SYSLOG = "TACTEST_SYSLOG"
+# musl cuts a syslog message to 1024 bytes
+needs_syslog = unittest.skipUnless(LINUX and platform.libc_ver()[0] == "glibc" and shutil.which("unshare")
+                                   and os.path.exists("/dev/log"),
+                                   "a user and mount namespace (Linux, unshare) with a /dev/log to mount on, glibc")
+
+
+def syslog_outside(test):
+    """Outside the namespace: run test again in one where /dev/log is a socket of the test, and give True.
+
+    The namespace gets the socket as the descriptor in SYSLOG, and the bind mount on /dev/log.
+    """
+    if os.environ.get(SYSLOG):
+        return False
+    skip_without_namespace(test)
+    # /tmp: the path of an AF_UNIX socket has at most 107 bytes
+    tmp = tempfile.mkdtemp(prefix="tactest-syslog-", dir="/tmp")
+    test.addCleanup(shutil.rmtree, tmp)
+    path = os.path.join(tmp, "log")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as log:
+        log.bind(path)
+        # not 0, 1 or 2: the namespace command sets those again
+        fd = fcntl.fcntl(log.fileno(), fcntl.F_DUPFD, 3)
+        try:
+            run_in_namespace(test, test.id(), {SYSLOG: str(fd)}, (path, "/dev/log"), (fd,))
+        finally:
+            os.close(fd)
+    return True
+
+
+class Syslog:
+    """In the namespace of syslog_outside(), before the daemon starts: the messages to /dev/log from now on.
+
+    A thread reads them all the time into messages, except between pause() and resume().
+    """
+
+    def __init__(self, test):
+        self.test = test
+        self.sock = socket.socket(fileno=int(os.environ[SYSLOG]))
+        self.messages = []
+        self.reading = threading.Event()
+        self.reading.set()
+        self.paused = threading.Event()
+        stop = threading.Event()
+        reader = threading.Thread(target=self._read, args=(stop,))
+        reader.start()
+        test.addCleanup(self.sock.close)
+        test.addCleanup(reader.join)
+        test.addCleanup(stop.set)
+
+    def _read(self, stop):
+        poll = select.poll()
+        poll.register(self.sock, select.POLLIN)
+        while not stop.is_set():
+            if not self.reading.is_set():
+                self.paused.set()
+                self.reading.wait(0.05)
+            elif poll.poll(50):
+                self.messages.append(self.sock.recv(1 << 16))
+
+    def pause(self):
+        """Stop the reading; then fill the queue of the socket, so that the next syslog() call waits.
+
+        The reading resumes before the cleanups registered until now, for example the stop of a daemon.
+        """
+        self.test.addCleanup(self.resume)
+        self.paused.clear()
+        self.reading.clear()
+        self.paused.wait()
+        path = self.sock.getsockname()
+        senders = []
+        try:
+            # a sender can queue only its send buffer: add senders until a new one cannot queue a message
+            while True:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                senders.append(s)
+                s.setblocking(False)
+                sent = 0
+                try:
+                    while True:
+                        s.sendto(b"-", path)
+                        sent += 1
+                except BlockingIOError:
+                    if not sent:
+                        return
+        finally:
+            for s in senders:
+                s.close()
+
+    def resume(self):
+        self.reading.set()
 
 
 class _TrackingResult:

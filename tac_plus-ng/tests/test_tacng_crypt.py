@@ -45,12 +45,17 @@ def tacng_crypt_tty(args, answers, iflag_off=0, timeout=60):
     timeout: a program that has not ended then gets SIGKILL.
     """
     path = os.path.join(prefix(), "bin", "tacng_crypt")
-    pid, fd = pty.fork()
-    if pid == 0:
-        attrs = termios.tcgetattr(0)
+    fd, slave = pty.openpty()
+    try:
+        attrs = termios.tcgetattr(slave)
         attrs[0] &= ~iflag_off
-        termios.tcsetattr(0, termios.TCSANOW, attrs)
-        os.execve(path, [path] + list(args), sanitizer_env())
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+        p = subprocess.Popen([path] + list(args), stdin=slave, stdout=slave, stderr=slave, env=sanitizer_env())
+    except BaseException:
+        os.close(fd)
+        raise
+    finally:
+        os.close(slave)  # the master reads EIO only when no copy of the slave is open
     out = b""
     deadline = time.monotonic() + timeout
 
@@ -72,7 +77,7 @@ def tacng_crypt_tty(args, answers, iflag_off=0, timeout=60):
             while out.count(b": ") < n and time.monotonic() < deadline and read(1) is not False:
                 pass
             if isinstance(answer, int):
-                os.kill(pid, answer)
+                p.send_signal(answer)
                 break
             try:
                 while answer and time.monotonic() < deadline:
@@ -85,15 +90,13 @@ def tacng_crypt_tty(args, answers, iflag_off=0, timeout=60):
             ended = read(5) is False
     finally:
         if not ended:
-            os.kill(pid, signal.SIGKILL)
-        _, status = os.waitpid(pid, 0)
+            p.kill()
+        p.wait()
         try:
             lflag = termios.tcgetattr(fd)[3]
         finally:
             os.close(fd)
-    # os.waitstatus_to_exitcode() needs Python 3.9
-    code = -os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
-    return code, out.decode("utf-8", "replace").replace("\r\n", "\n"), lflag
+    return p.returncode, out.decode("utf-8", "replace").replace("\r\n", "\n"), lflag
 
 
 def tacng_crypt(*args):

@@ -39,8 +39,8 @@ jobs:
       - name: Build the manuals
         if: steps.docs.outputs.build == 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends docbook-utils tidy lynx dblatex texlive-font-utils ghostscript tk xvfb xauth pandoc libpcre2-dev
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends docbook-utils tidy lynx dblatex texlive-font-utils ghostscript tk xvfb xauth pandoc libpcre2-dev
           set -o pipefail
           # Use the commit time in the PDFs, so that the same source gives the same PDF.
           export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct "$GITHUB_SHA") FORCE_SOURCE_DATE=1
