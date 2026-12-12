@@ -200,14 +200,22 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         else:
             self.addCleanup(os.environ.__setitem__, "IO_POLL_MECHANISM", previous)
 
-    def wait_in_select(self, pid, timeout=10.0):
-        """Wait until the worker sleeps in select(): the timers that are due ran before it."""
+    def stop_in_select(self, pid, timeout=10.0):
+        """SIGSTOP the worker while it sleeps in select(), and wait until it is stopped.
+
+        After mavis_send(), the worker sleeps only in select(), so the timers that are due ran before.
+        A datagram that comes before the stop can end select() with a result, and the worker reads it then.
+        """
         deadline = time.monotonic() + timeout
-        while True:
-            if proc_stat(pid)[0] == "S":    # after mavis_send(), the worker sleeps only in select()
-                return
+        while proc_stat(pid)[0] != "S":
             if time.monotonic() >= deadline:
                 self.fail("worker %d not in select() after %.0f s" % (pid, timeout))
+            select.select([], [], [], 0.01)
+        os.kill(pid, signal.SIGSTOP)
+        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGCONT))
+        while proc_stat(pid)[0] != "T":
+            if time.monotonic() >= deadline:
+                self.fail("worker %d did not stop after %.0f s" % (pid, timeout))
             select.select([], [], [], 0.01)
 
     def wait_stub(self, stub, user, timeout=10.0):
@@ -314,9 +322,7 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
                           (radius.USER_PASSWORD, radius.encrypt_password("carolpw", SECRET, req.authenticator))]
         c.send_raw(req.encode(SECRET, message_authenticator=True))
         self.wait_stub(stub, "carol")   # the log line comes before mavis_send()
-        self.wait_in_select(old)
-        os.kill(old, signal.SIGSTOP)
-        self.addCleanup(lambda: alive(old) and os.kill(old, signal.SIGCONT))
+        self.stop_in_select(old)
         stub.release(1)
         time.sleep(5)   # past the retire timeout and the next periodics() tick
         os.kill(old, signal.SIGCONT)
@@ -433,9 +439,7 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
                            (radius.USER_PASSWORD, radius.encrypt_password("carolpw", SECRET, held.authenticator))]
         c.send_raw(held.encode(SECRET, message_authenticator=True))
         self.wait_stub(stub, "carol")
-        self.wait_in_select(old)
-        os.kill(old, signal.SIGSTOP)
-        self.addCleanup(lambda: alive(old) and os.kill(old, signal.SIGCONT))
+        self.stop_in_select(old)
         local = radius.Packet(radius.ACCESS_REQUEST, identifier=2)
         local.attributes = [(radius.USER_NAME, b"alice"),
                             (radius.USER_PASSWORD, radius.encrypt_password("alicepw", SECRET, local.authenticator))]
@@ -479,9 +483,7 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
                           (radius.USER_PASSWORD, radius.encrypt_password("alicepw", SECRET, req.authenticator))]
         c.send_raw(req.encode(SECRET, message_authenticator=True))
         self.wait_stub(stub, NAS)   # the log line comes before mavis_send()
-        self.wait_in_select(old)
-        os.kill(old, signal.SIGSTOP)
-        self.addCleanup(lambda: alive(old) and os.kill(old, signal.SIGCONT))
+        self.stop_in_select(old)
         stub.release(1)
         time.sleep(1)   # the MAVIS child writes its answer
         # a probe through spawnd would queue a connection for the old worker before SCM_MAY_DIE
@@ -521,9 +523,7 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
             packets[user] = req.encode(SECRET, message_authenticator=True)
         c.send_raw(packets["carol"])
         self.wait_stub(stub, "carol")
-        self.wait_in_select(old)
-        os.kill(old, signal.SIGSTOP)
-        self.addCleanup(lambda: alive(old) and os.kill(old, signal.SIGCONT))
+        self.stop_in_select(old)
         c.send_raw(packets["dave"])     # the old worker does not read it
         d.reload(policy.replace('"welcome"', '"welcome back"'), probe=lambda: set(d.workers()) - {old})
         os.kill(old, signal.SIGCONT)
