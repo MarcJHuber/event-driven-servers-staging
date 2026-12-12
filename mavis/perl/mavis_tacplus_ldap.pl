@@ -108,6 +108,20 @@ FLAG_CHPW
 	LDAP_SERVER_TYPE=microsoft, the server must offer the password
 	modify extended operation (RFC 3062) in its root DSE. Without it,
 	a password change gets FAIL: "Password change is unsupported."
+	If unset, and FLAG_AUTHORIZE_ONLY is also unset, the backend refuses
+	a password change for a user that LDAP_FILTER_CHPW finds, with
+	"Password change is not supported.".
+	If LDAP_FILTER_CHPW does not find the user, the next module gets
+	the password change, also without FLAG_CHPW and FLAG_AUTHORIZE_ONLY.
+	With FLAG_AUTHORIZE_ONLY, the next module gets the password change,
+	also with FLAG_CHPW. Before that, the backend reads the group and
+	profile attributes and adds them to the request for the next
+	module: with tacacs_schema, tacacsClient, tacacsMember and
+	tacacsProfile (not memberOf); with another server type, only the
+	memberOf groups, if the backend uses memberOf (FLAG_USE_MEMBEROF,
+	the default for microsoft); else none. If a group check refuses
+	the user, the change fails. It does not check shadowExpire and does
+	not give it to the next module.
 	Default: unset
 
 FLAG_PWPOLICY
@@ -543,7 +557,11 @@ while ($in = <>) {
 				goto fail if ($mesg->code == LDAP_INVALID_CREDENTIALS || $mesg->code == LDAP_CONSTRAINT_VIOLATION);
 				goto fatal;
 			}
-		} elsif (defined ($flag_chpass) && ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW)){
+		} elsif ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW){
+			unless (defined($flag_chpass)) {
+				$V[AV_A_USER_RESPONSE] = "Password change is not supported.";
+				goto fail;
+			}
 			if (defined($flag_pwpolicy)) {
 				# Reject passwords that are obviously too weak:
 				if ($V[AV_A_PASSWORD_NEW] =~ /^.?.?.?.?.?.?.?$/ || $V[AV_A_PASSWORD_NEW] !~ /\d/
@@ -716,6 +734,9 @@ while ($in = <>) {
 				}
 				$V[AV_A_USER_RESPONSE] = "Password change was successful.";
 			}
+			# this module does not check CHAP, MS-CHAP or MFA: the next module, if any, does; the result stays
+			goto pass unless grep { $_ eq $V[AV_A_TACTYPE] }
+				(AV_V_TACTYPE_AUTH, AV_V_TACTYPE_CHPW, AV_V_TACTYPE_INFO, AV_V_TACTYPE_CHAL);
 			$V[AV_A_RESULT] = AV_V_RESULT_OK;
 		}
 	} else {
@@ -731,6 +752,7 @@ fail:
 
 down:
 	$V[AV_A_RESULT] = AV_V_RESULT_NOTFOUND;
+pass:
 	$result = MAVIS_DOWN;
 	goto bye;
 
