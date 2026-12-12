@@ -190,7 +190,9 @@ class Harness(DaemonTestCase):
         def snapshot_then_kill():
             found = snapshot()
             os.kill(worker, signal.SIGKILL)
-            self.assertTrue(poll(lambda: worker not in d.workers(), 10), "the worker did not exit")
+            # not "worker not in d.workers()": /proc/<pid>/exe goes before the process ends, and the
+            # exit of a sanitizer build with its large mappings is long enough for census() to see it alive
+            self.assertTrue(poll(lambda: not detect.alive(worker), 10), "the worker did not exit")
             return found
 
         d.snapshot = snapshot_then_kill
