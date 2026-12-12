@@ -496,6 +496,49 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         with open(d.stderr_path) as f:
             self.assertRegex(f.read(), r"(?m)^%d: .* Exiting\.$" % old, "the old worker did not exit normally")
 
+    @unittest.skipUnless(LINUX, "workers through /proc")
+    def test_reply_after_sighup_with_a_request_in_the_same_loop_turn(self):
+        """SCM_MAY_DIE and a new request of a busy client come in one loop turn: the held request still gets its reply.
+
+        SCM_MAY_DIE stops the input of the client socket before io_poll() looks at its event, so no event
+        of the socket is left. The worker is stopped while both come; select() gives the socket to spawnd first.
+        """
+        self.poll_with_select()
+        backend = "\tuser backend = mavis\n\tlogin backend = mavis\n\tpap backend = mavis\n"
+        policy = Stub.module(childs=(1, 1)) + backend + POLICY
+        d = self.start_daemon(policy, udp=True, debug=1 << 20)
+        (old,) = d.workers()
+        for pid in d.descendants():     # the old worker and its MAVIS child exit
+            d.baseline.forget(pid)
+        stub = Stub(d)
+        stub.set(users={u: {"password": u + "pw"} for u in ("carol", "dave")}, hold=1)
+        c = self.radius(SECRET, daemon=d, source=NAS, timeout=CLOSE_TIMEOUT)
+        packets = {}
+        for identifier, user in enumerate(("carol", "dave"), 1):
+            req = radius.Packet(radius.ACCESS_REQUEST, identifier=identifier)
+            req.attributes = [(radius.USER_NAME, user.encode()),
+                              (radius.USER_PASSWORD, radius.encrypt_password(user + "pw", SECRET, req.authenticator))]
+            packets[user] = req.encode(SECRET, message_authenticator=True)
+        c.send_raw(packets["carol"])
+        self.wait_stub(stub, "carol")
+        self.wait_in_select(old)
+        os.kill(old, signal.SIGSTOP)
+        self.addCleanup(lambda: alive(old) and os.kill(old, signal.SIGCONT))
+        c.send_raw(packets["dave"])     # the old worker does not read it
+        d.reload(policy.replace('"welcome"', '"welcome back"'), probe=lambda: set(d.workers()) - {old})
+        os.kill(old, signal.SIGCONT)
+        stub.release(1)
+        r = radius.Packet.decode(c.recv_raw())
+        self.assertEqual((r.identifier, r.code_name, r.get(radius.REPLY_MESSAGE)), (1, "Access-Accept", [b"welcome"]))
+        deadline = time.monotonic() + 10.0
+        while alive(old) and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        with open(d.stderr_path) as f:
+            log = f.read()
+        self.assertRegex(log, r"(?m)^%d: .* Exiting\.$" % old, "the old worker did not exit normally")
+        self.assertNotRegex(log, r"(?m)^%d: .* user dave" % old, "the old worker read the new request")
+        self.assertEqual(self.welcome(c), [b"welcome back"])
+
 
 @needs_loopback_net
 class Pap(DaemonTestCase):
