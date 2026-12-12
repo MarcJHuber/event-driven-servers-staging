@@ -200,6 +200,17 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         else:
             self.addCleanup(os.environ.__setitem__, "IO_POLL_MECHANISM", previous)
 
+    def wait_in_select(self, pid, timeout=10.0):
+        """Wait until the worker sleeps in select(): the timers that are due ran before it."""
+        deadline = time.monotonic() + timeout
+        while True:
+            with open("/proc/%d/wchan" % pid) as f:
+                if f.read() == "do_select":
+                    return
+            if time.monotonic() >= deadline:
+                self.fail("worker %d not in select() after %.0f s" % (pid, timeout))
+            select.select([], [], [], 0.01)
+
     def wait_stub(self, stub, user, timeout=10.0):
         """Wait until the MAVIS stub has the request for user (journal entry before the hold)."""
         deadline = time.monotonic() + timeout
@@ -304,6 +315,7 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
                           (radius.USER_PASSWORD, radius.encrypt_password("carolpw", SECRET, req.authenticator))]
         c.send_raw(req.encode(SECRET, message_authenticator=True))
         self.wait_stub(stub, "carol")   # the log line comes before mavis_send()
+        self.wait_in_select(old)
         os.kill(old, signal.SIGSTOP)
         self.addCleanup(lambda: alive(old) and os.kill(old, signal.SIGCONT))
         stub.release(1)
@@ -360,24 +372,25 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
     @unittest.skipUnless(LINUX, "workers through /proc")
     @unittest.skipUnless(os.environ.get("TACTEST_SLOW"),
                          "slow test: set TACTEST_SLOW=1; waits for a 60 s periodics_ctx() tick")
-    def test_retired_context_ends_after_its_last_session_expires(self):
-        """The request of the retired context gets no MAVIS answer: the context ends after its session expires.
+    def test_retired_context_ends_at_the_check_that_expires_its_last_session(self):
+        """The request of the retired context gets no MAVIS answer: the context ends when its session expires.
 
-        "single-connection may-close = no" keeps the context after its last session. The MAVIS stub holds
-        the request for 60 s, longer than the test waits.
+        "single-connection may-close = no" keeps the context after its last session, and "cleanup interval = 30"
+        puts the next periodics() 30 s after that check. Until the context ends, the old worker does not read
+        the datagrams of the client.
         """
         backend = "\tuser backend = mavis\n\tlogin backend = mavis\n\tpap backend = mavis\n"
         policy = POLICY.replace("\t\tradius.key = %s\n" % SECRET, "\t\tradius.key = %s\n"
                                 "\t\tsingle-connection may-close = no\n\t\tsession timeout = 5\n" % SECRET)
-        d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tretire timeout = 15\n" + backend + policy,
-                              udp=True, debug=1 << 20)
-        (old,) = d.workers()
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tcleanup interval = 30\n\tretire timeout = 15\n"
+                              + backend + policy, udp=True, debug=1 << 20)
+        (old,) = d.workers()    # periodics() at 30 s (retire timeout), 60 s and 90 s
         for pid in d.descendants():     # the old worker and its MAVIS child exit
             d.baseline.forget(pid)
         stub = Stub(d)
         stub.set(users={"carol": {"password": "carolpw"}}, hold=1)
         self.addCleanup(stub.release, 1)
-        c = self.radius(SECRET, daemon=d, source=NAS, timeout=CLOSE_TIMEOUT)
+        c = self.radius(SECRET, daemon=d, source=NAS, timeout=5.0)
         self.assertEqual(self.welcome(c), [b"welcome"])   # the context starts: periodics_ctx() runs 60 s later
         start = time.monotonic()
         time.sleep(10)
@@ -385,11 +398,14 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         req.attributes = [(radius.USER_NAME, b"carol"),
                           (radius.USER_PASSWORD, radius.encrypt_password("carolpw", SECRET, req.authenticator))]
         c.send_raw(req.encode(SECRET, message_authenticator=True))
-        self.wait_debug(d, r"^%d: .* looking for user carol in MAVIS backend" % old)
-        self.wait_debug(d, r"^%d: .* Retire timeout is up\." % old, timeout=20.0)
-        while alive(old) and time.monotonic() < start + 67:     # the stub answers at start + 70
+        self.wait_stub(stub, "carol")
+        self.wait_debug(d, r"^%d: .* Retire timeout is up\." % old, timeout=30.0)
+        time.sleep(max(0.0, start + 63 - time.monotonic()))     # the session expired at start + 60
+        self.assertEqual(self.welcome(c), [b"welcome"], "the old worker kept the client after its last session")
+        deadline = start + 100
+        while alive(old) and time.monotonic() < deadline:
             select.select([], [], [], 0.05)
-        self.assertFalse(alive(old), "the retired context stayed after its last session expired")
+        self.assertFalse(alive(old), "the retired worker did not exit")
         with open(d.stderr_path) as f:
             self.assertRegex(f.read(), r"(?m)^%d: .* Exiting\.$" % old, "the retired worker did not exit normally")
 
@@ -416,6 +432,7 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
                           (radius.USER_PASSWORD, radius.encrypt_password("alicepw", SECRET, req.authenticator))]
         c.send_raw(req.encode(SECRET, message_authenticator=True))
         self.wait_stub(stub, NAS)   # the log line comes before mavis_send()
+        self.wait_in_select(old)
         os.kill(old, signal.SIGSTOP)
         self.addCleanup(lambda: alive(old) and os.kill(old, signal.SIGCONT))
         stub.release(1)
