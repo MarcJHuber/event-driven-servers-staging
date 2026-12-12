@@ -153,6 +153,10 @@ static void end_plain_udp_contexts(void)
 #endif
 	if (ctx->udp != BISTATE_YES)
 	    continue;
+	if (ctx->eap_hold_until >= io_now.tv_sec) {	// only its EAP conversations go on, up to the current hold; a later call ends it
+	    ctx->udp_drain = 1;
+	    continue;
+	}
 	if (ctx->out || ctx->delayed || RB_first(ctx->sessions)) {
 	    io_clr_i(ctx->io, ctx->sock);	// tac_write() ends it after the last reply
 	    ctx->dying = 1;
@@ -360,7 +364,7 @@ static void periodics_ctx(struct context *ctx, int cur __attribute__((unused)))
 
     tac_script_expire_exec_context(ctx);
 
-    if (ctx->udp_drain && !ctx->out && !ctx->delayed && !RB_first(ctx->sessions))	// the last session expired
+    if (ctx->udp_drain && !ctx->out && !ctx->delayed && !RB_first(ctx->sessions) && ctx->eap_hold_until < io_now.tv_sec)	// the last session expired
 	cleanup(ctx, ctx->sock);
     else if ((ctx->host->cleanup_when_idle == TRISTATE_YES) && !ctx->out && !ctx->delayed &&
 	!RB_first(ctx->sessions) && !RB_first(ctx->shellctxcache) &&

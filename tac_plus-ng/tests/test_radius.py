@@ -42,7 +42,7 @@ import unittest
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, config, features, ipv6_available, local_address,
                      needs_loopback_net, needs_udp_diag, radius, tacacs, udp_diag_missing)
 from tactest.crypto import challenge_response, mschapv2_challenge_hash, nt_hash
-from tactest.daemon import alive, binary, bind_shared, parse_only, proc_stat, sanitizer_env, udp_sockets
+from tactest.daemon import alive, binary, bind_shared, parse_only, sanitizer_env, udp_sockets
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 SECRET = "radsecret"
@@ -190,33 +190,6 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
             if time.monotonic() >= deadline:
                 self.fail("no line %r in the debug output after %.0f s" % (pattern, timeout))
             select.select([], [], [], 0.05)
-
-    def poll_with_select(self):
-        """Daemons of this test use select(), which gives the ready descriptors in the order of their numbers."""
-        previous = os.environ.get("IO_POLL_MECHANISM")
-        os.environ["IO_POLL_MECHANISM"] = "16"
-        if previous is None:
-            self.addCleanup(os.environ.pop, "IO_POLL_MECHANISM")
-        else:
-            self.addCleanup(os.environ.__setitem__, "IO_POLL_MECHANISM", previous)
-
-    def stop_in_select(self, pid, timeout=10.0):
-        """SIGSTOP the worker while it sleeps in select(), and wait until it is stopped.
-
-        After mavis_send(), the worker sleeps only in select(), so the timers that are due ran before.
-        A datagram that comes before the stop can end select() with a result, and the worker reads it then.
-        """
-        deadline = time.monotonic() + timeout
-        while proc_stat(pid)[0] != "S":
-            if time.monotonic() >= deadline:
-                self.fail("worker %d not in select() after %.0f s" % (pid, timeout))
-            select.select([], [], [], 0.01)
-        os.kill(pid, signal.SIGSTOP)
-        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGCONT))
-        while proc_stat(pid)[0] != "T":
-            if time.monotonic() >= deadline:
-                self.fail("worker %d did not stop after %.0f s" % (pid, timeout))
-            select.select([], [], [], 0.01)
 
     def wait_stub(self, stub, user, timeout=10.0):
         """Wait until the MAVIS stub has the request for user (journal entry before the hold)."""
