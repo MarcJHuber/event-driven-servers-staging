@@ -86,7 +86,7 @@ password).
 Every request becomes one JSON line in the journal, written before the
 answer with a single write() to a file opened with O_APPEND (all
 children share it): pid, n (number of the request in this child), type,
-user, result, and caller_cap (null when absent). Never the password.
+user, realm, result, and caller_cap (null when absent). Never the password.
 """
 
 import json
@@ -204,6 +204,7 @@ def serve(libdir):
         state = _load(state_path)
         av = d.av_pairs
         user, tactype = av.get(M.AV_A_USER, ""), av.get(M.AV_A_TACTYPE, "")
+        realm = av.get(M.AV_A_REALM, "")
         known = state.get("users", {}).get(user)
         host = state.get("hosts", {}).get(user) if tactype == "HOST" else None
         result = _forced(state, user, tactype)
@@ -223,7 +224,7 @@ def serve(libdir):
             if result == "ACK" and not new_ok:
                 result = "NAK"
         dying = state.get("exit") == n
-        entry = {"pid": os.getpid(), "n": n, "type": tactype, "user": user, "result": "exit" if dying else result,
+        entry = {"pid": os.getpid(), "n": n, "type": tactype, "user": user, "realm": realm, "result": "exit" if dying else result,
                  "caller_cap": av.get(M.AV_A_CALLER_CAP)}
         if new_ok is not None:
             entry["new_password"] = new_ok
