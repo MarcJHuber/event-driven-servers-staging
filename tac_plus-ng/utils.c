@@ -375,6 +375,8 @@ static void log_start(struct logfile *lf, struct context_logfile *deadctx)
 		tac_exit(EX_OSERR);
 	    case -1:
 		report(NULL, LOG_DEBUG, ~0, "fork (%s:%d): %s", __FILE__, __LINE__, strerror(errno));
+		close(fds[0]);
+		close(fds[1]);
 		break;
 	    default:
 		close(fds[0]);
