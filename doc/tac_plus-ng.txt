@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: c5db53e7c0c9a2a215a7bcf534f285a46b09e4a1 $
+   $Id: 3525fa2ad115cae777eba80a38511e6bc5e9cb74 $
      __________________________________________________________
 
    Table of Contents
@@ -1561,6 +1561,40 @@ mavis format custom_0 = "${server.address} ${server.port}"
      * Raw public keys (RFC 7250, tls.client.cert.type and
        tls.server.cert.type). They need OpenSSL 3.2 or later.
 
+   RADIUS/1.1 (RFC 9765, ALPN protocol radius/1.1) needs TLS 1.3
+   over TCP and DTLS 1.3 over UDP. DTLS 1.3 needs OpenSSL 4.1 or
+   later. With an older OpenSSL version, RADIUS/1.1 is not
+   available over UDP.
+
+   The daemon selects the ALPN protocol during a handshake with a
+   certificate. With TLS-PSK, it selects no ALPN protocol, so
+   RADIUS/1.1 is not available. Without tls alpn, on a listener
+   that takes RADIUS, the daemon knows the protocols radius/1.1
+   and radius/1.0:
+
+     * With TLS 1.3 or DTLS 1.3, a client that offers radius/1.1
+       gets radius/1.1.
+     * With an older version, a client that also offers radius/1.0
+       gets radius/1.0. A client that offers radius/1.1 but not
+       radius/1.0 gets the TLS alert no_application_protocol
+       (120), and the handshake stops. This is also true if the
+       client offers other protocols.
+     * A client that offers no ALPN protocol gets no ALPN
+       protocol. It uses RADIUS over TLS (RFC 6614) or DTLS (RFC
+       7360), or TACACS+ over TLS. Only a realm with tls alpn =
+       "radius/1.1" refuses it (see tls alpn).
+     * A client that offers ALPN protocols, but no protocol that
+       the daemon selects and not radius/1.1, gets no ALPN
+       protocol on a TCP listener that can take TACACS+ over TLS
+       (no aaa.protocol, or aaa.protocol = tacacs.tls). On other
+       listeners, it gets the TLS alert no_application_protocol
+       (120).
+     * A listener takes RADIUS if the daemon has a RADIUS
+       dictionary, and the listener has no aaa.protocol, or
+       aaa.protocol = radius.tls (TCP) or aaa.protocol =
+       radius.dtls (UDP). On other listeners, the daemon selects
+       no RADIUS protocol, also from a tls alpn list.
+
    The following configuration options are available:
 
      * tls cert-file = cert-file
@@ -1640,6 +1674,29 @@ mavis format custom_0 = "${server.address} ${server.port}"
        There's currently no ALPN Protocol ID registered for
        TACACS-over-TLS, the official list is here: TLS
        Application-Layer Protocol Negotiation (ALPN) Protocol IDs.
+       Use a comma to separate more than one protocol, and put the
+       list in quotes, for example tls alpn =
+       "radius/1.1,radius/1.0". An empty protocol name is a
+       configuration error. If radius/1.1 is the only protocol of
+       the list, a client that offers no ALPN protocol in a
+       handshake with a certificate gets the TLS alert
+       no_application_protocol (120), and the handshake stops (RFC
+       9765 section 3.3.2, Table 2: "Close-S"). With TLS-PSK, the
+       daemon selects no ALPN protocol and does not refuse such a
+       client. With LibreSSL or BoringSSL (no
+       SSL_CTX_set_client_hello_cb()), the daemon closes the
+       connection after the handshake instead. Protocols other
+       than radius/1.1 and radius/1.0 are for TACACS+ over TLS:
+       the daemon selects them only on a TCP listener without
+       aaa.protocol or with aaa.protocol = tacacs.tls. A client
+       that offers ALPN protocols must offer one of these
+       protocols. If it does not, the daemon sends the TLS alert
+       no_application_protocol (120). The daemon selects the first
+       protocol of the list that the client offers. If this is
+       radius/1.0, the list also has radius/1.1, and the client
+       offers it, the daemon selects radius/1.1. The daemon does
+       not select radius/1.1 with a TLS or DTLS version older than
+       1.3.
      * tls auto-detect = ( yes | no )
        Enable TLS auto-detection. Defaults to no.
        With auto-detection, the first bytes of a connection select
@@ -1898,6 +1955,11 @@ key = "quo\\te me\"."
 
    translates to the ASCII sequence
 quo\te me".
+
+   The configuration cannot contain a NUL byte. A NUL byte in the
+   text that the daemon reads, also in a string, or an escape
+   sequence that gives a NUL byte (for example \0 or \000) is a
+   configuration error.
 
    Any CIDR range within a device definition needs to to be
    unique, and the most specific definition will match. The
