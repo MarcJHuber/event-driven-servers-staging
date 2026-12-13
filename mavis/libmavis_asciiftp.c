@@ -120,7 +120,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 
     t = av_get(*ac, AV_A_TYPE);
 
-    if (strcmp(t, AV_V_TYPE_FTP))
+    if (!t || strcmp(t, AV_V_TYPE_FTP))
 	return MAVIS_DOWN;
 
     u = av_get(*ac, AV_A_USER);

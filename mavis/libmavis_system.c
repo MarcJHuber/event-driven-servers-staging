@@ -277,7 +277,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
     u = av_get(*ac, AV_A_USER);
     p = av_get(*ac, AV_A_PASSWORD);
 
-    if (strcmp(t, AV_V_TYPE_FTP))
+    if (!t || strcmp(t, AV_V_TYPE_FTP))
 	return MAVIS_DOWN;
 
     /* no VHOST support yet */
