@@ -301,7 +301,7 @@ static void sym_getchar(struct sym *sym)
 	if (!(*sym->tin & 0x80)) {
 	    sym->ch[0] = *sym->tin++;
 	    sym->tlen--;
-	    if (!sym->ch[0] && sym->tlen > 0)	// a NUL as the last byte ends a text from memory
+	    if (!sym->ch[0])
 		parse_error(sym, NUL_IN_TEXT);
 	    return;
 	}

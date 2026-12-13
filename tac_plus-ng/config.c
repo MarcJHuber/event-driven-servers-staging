@@ -3352,7 +3352,7 @@ int parse_user_profile_fmt(struct sym *sym, tac_user *user, char *fmt, ...)
     va_end(ap);
 
     sym->in = sym->tin = s;
-    sym->len = sym->tlen = l;
+    sym->len = sym->tlen = n;	// without the terminating NUL: sym_getchar() refuses a NUL
     int res = parse_user_profile(sym, user);
     free(s);
     return res;
@@ -4200,7 +4200,7 @@ int parse_user_profile_list(struct sym *sym, tac_user *user, enum token attribut
     memcpy(s, list, len);
     // the parser reads only the end of s: its tokenizer never sees the value
     sym->in = sym->tin = s + len;
-    sym->len = sym->tlen = 1;
+    sym->len = sym->tlen = 0;
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
 	free(s);

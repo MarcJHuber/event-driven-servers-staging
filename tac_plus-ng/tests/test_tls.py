@@ -1750,7 +1750,7 @@ class Radius11OverDtls(TlsTestCase):
             _, c, datagrams = self.dtls([], version=version, daemon=daemon)
             with self.assertRaises((TimeoutError, ConnectionError)):
                 c.access_request("alice", "alicepw")
-            self.assertEqual(server_hellos(datagrams), 1)
+            self.assertGreaterEqual(server_hellos(datagrams), 1)    # the DTLS timer can send the flight again
         daemon.wait_log("connection", "CONN-REJECT\tdefault\tALPN radius/1.1 required\n", offset=offset)
 
     def test_radius11_only_realm_refuses_a_client_without_alpn(self):

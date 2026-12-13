@@ -364,6 +364,16 @@ class NulEscape(unittest.TestCase):
                 self.assertGreater(code, 0, out)
                 self.assertIn("The configuration cannot contain a NUL byte", out)
 
+    def test_nul_as_the_last_byte_is_refused(self):
+        """Before, a NUL byte at the end of the file ended the text without a message."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "nul.cfg")
+            with open(path, "wb") as f:
+                f.write(b"id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n}\n\x00")
+            code, out = check(path)
+        self.assertGreater(code, 0, out)
+        self.assertIn("The configuration cannot contain a NUL byte", out)
+
     def test_other_octal_escapes_are_accepted(self):
         code, out = self.parse(r'device nas { address = 127.0.0.1 key = "a\001\0101\177" }')
         self.assertEqual(code, 0, out)
