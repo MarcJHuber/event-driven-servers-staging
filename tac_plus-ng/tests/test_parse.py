@@ -345,7 +345,7 @@ class IntegerValues(unittest.TestCase):
 
 
 class NulEscape(unittest.TestCase):
-    """A NUL byte in a quoted string (an escape or the byte itself) is a parse error: options used only the text before it."""
+    """A NUL byte in the configuration (also from an escape) is a parse error: options used only the text before it."""
 
     def parse(self, text):
         with tempfile.TemporaryDirectory() as tmp:
@@ -356,11 +356,13 @@ class NulEscape(unittest.TestCase):
 
     def test_refused(self):
         for text in (r'device nas { address = 127.0.0.1 key = "abc\000def" }', r'user alice { password login = clear "a\0b" }',
-                     r'device nas { address = 127.0.0.1 key = "abc\00" }', 'device nas { address = 127.0.0.1 key = "abc\x00def" }'):
+                     r'device nas { address = 127.0.0.1 key = "abc\00" }', 'device nas { address = 127.0.0.1 key = "abc\x00def" }',
+                     'device nas { address = 127.0.0.1 key = "abc\\\x00def" }', 'device nas { address = 127.0.0.1 key = abc\x00def }',
+                     'device nas { address = 127.0.0.1 }\x00 unknown-keyword'):
             with self.subTest(text=text):
                 code, out = self.parse(text)
                 self.assertGreater(code, 0, out)
-                self.assertIn("A string cannot contain a NUL byte", out)
+                self.assertIn("The configuration cannot contain a NUL byte", out)
 
     def test_other_octal_escapes_are_accepted(self):
         code, out = self.parse(r'device nas { address = 127.0.0.1 key = "a\001\0101\177" }')

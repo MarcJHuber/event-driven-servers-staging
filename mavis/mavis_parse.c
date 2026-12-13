@@ -282,6 +282,9 @@ void parse(struct sym *sym, enum token sc)
     sym_get(sym);
 }
 
+// each user of sym->buf sees it as a C string, so a NUL would silently cut the value
+#define NUL_IN_TEXT "The configuration cannot contain a NUL byte."
+
 static void sym_getchar(struct sym *sym)
 {
     if (sym->tlen < 1) {
@@ -298,6 +301,8 @@ static void sym_getchar(struct sym *sym)
 	if (!(*sym->tin & 0x80)) {
 	    sym->ch[0] = *sym->tin++;
 	    sym->tlen--;
+	    if (!sym->ch[0] && sym->tlen > 0)	// a NUL as the last byte ends a text from memory
+		parse_error(sym, NUL_IN_TEXT);
 	    return;
 	}
 	if (sym->tlen > 1 && ((*sym->tin & 0xE0) == 0xC0) && (*(sym->tin + 1) & 0xC0) == 0x80)
@@ -373,8 +378,6 @@ static void substitute_envvar(struct sym *sym)
 }
 
 static void buf_add(struct sym *, char);
-
-#define NUL_IN_STRING "A string cannot contain a NUL byte."
 
 static void getsym(struct sym *sym)
 {
@@ -467,9 +470,6 @@ static void getsym(struct sym *sym)
 	    while (*sym->ch != quote) {
 		if (*sym->ch == (char) EOF)
 		    parse_error(sym, "EOF unexpected");
-		// each user of sym->buf sees it as a C string, so a NUL would silently cut the value
-		if (!*sym->ch)
-		    parse_error(sym, NUL_IN_STRING);
 		if (*sym->ch == '\n')
 		    sym->line++;
 		if (!sym->noescape && *sym->ch == '\\') {
@@ -535,7 +535,7 @@ static void getsym(struct sym *sym)
 			continue;
 		    }
 		    if (!sc)
-			parse_error(sym, NUL_IN_STRING);
+			parse_error(sym, NUL_IN_TEXT);
 		    buf_add(sym, sc);
 		    continue;
 		}

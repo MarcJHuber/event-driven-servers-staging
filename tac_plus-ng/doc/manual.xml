@@ -2552,7 +2552,7 @@ backend backendtacplus
         <screen xml:space="preserve">key = "quo\\te me\"."</screen>
         <para>translates to the ASCII sequence</para>
         <screen xml:space="preserve">quo\te me".</screen>
-        <para>A quoted string cannot contain a NUL byte. A NUL byte in the file or an escape sequence that gives a NUL byte (for example <literal>\0</literal> or <literal>\000</literal>) is a configuration error.</para>
+        <para>The configuration cannot contain a NUL byte. A NUL byte in the file, also in a string, or an escape sequence that gives a NUL byte (for example <literal>\0</literal> or <literal>\000</literal>) is a configuration error.</para>
       </tip>
       <para>Any CIDR range within a device definition needs to to be unique,
           and the most specific definition will match. The requirement for
