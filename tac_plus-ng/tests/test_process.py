@@ -29,6 +29,7 @@
 """spawnd and the workers: signals, connection life time."""
 
 import collections
+import errno
 import os
 import resource
 import select
@@ -43,8 +44,8 @@ import unittest
 
 from tactest import (LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, Syslog, detect, needs_loopback_net,
                      needs_syslog, needs_unix_diag, needs_wchan, syslog_outside, wchan)
-from tactest.daemon import (STOP_TIMEOUT, DaemonError, alive, connections, cpu_seconds, free_port, proc_stat,
-                            signal_masks, sigstop, spawnd_queue)
+from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, connections, cpu_seconds,
+                            free_port, proc_stat, signal_masks, sigstop, spawnd_queue, tcp_fds)
 from tactest.tacacs import HEADER_LEN
 
 POLICY = """
@@ -1095,3 +1096,103 @@ class RetiringWorkerAtTheUserLimit(DaemonTestCase):
         self.assertEqual(d.users(), 1, "the users of the retired worker were taken off twice")
         new.close()
         self.assertEqual(self.wait_count(d, 0), 0)
+
+
+@unittest.skipUnless(LINUX, "listeners are found through /proc")
+class OverloadReset(DaemonTestCase):
+    """"overload = reset" closes the listeners at "users max" and binds them again when a user leaves.
+
+    spawnd counted a failed bind again at each re-bind, and exited when the
+    count reached the number of listeners. A listener whose port was in use
+    stopped spawnd at the first re-bind, although the other listener worked.
+    """
+
+    CONFIG = None
+    SPAWND = "\toverload = reset\n\tspawn { users max = 1 }\n"
+    CYCLES = 3
+
+    def held(self, protocol="TCP"):
+        """A port that this test keeps in use."""
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if protocol == "UDP" else socket.SOCK_STREAM)
+        self.addCleanup(s.close)
+        s.bind(("127.0.0.1", 0))
+        if protocol == "TCP":
+            s.listen(1)
+        return s.getsockname()[1]
+
+    def wait_listening(self, d, listening, port=None):
+        deadline = time.monotonic() + 5
+        while ((port or d.port, TCP_LISTEN) in tcp_fds(d.pid)) != listening:
+            self.assertIsNone(d.proc.poll(), "spawnd exited with code %s" % d.proc.returncode)
+            self.assertLess(time.monotonic(), deadline, "spawnd did not %s listening" % ("start" if listening else "stop"))
+            select.select([], [], [], 0.02)
+
+    def overload(self, d):
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+            self.wait_listening(d, False)
+        self.wait_listening(d, True)
+
+    def test_a_listener_in_use_does_not_stop_spawnd(self):
+        for protocol in ("TCP", "UDP"):
+            with self.subTest(held=protocol):
+                extra = "\tlisten { address = 127.0.0.1 port = %d protocol = %s }\n" % (self.held(protocol), protocol)
+                d = self.start_daemon(POLICY, spawnd=self.SPAWND + extra, name="held-" + protocol)
+                for _ in range(self.CYCLES):
+                    self.overload(d)
+
+    def test_spawnd_exits_at_the_start_only_if_no_listener_binds(self):
+        """The first start has both ports in use: exit code 75. The second has a free port for the first listener."""
+        extra = "\tlisten { address = 127.0.0.1 port = %d }\n" % self.held()
+        d = self.start_daemon(POLICY, ports=[self.held()], spawnd=extra)
+        # a later attempt can also find its new port taken
+        self.assertEqual(d.exit_codes[:1], [EX_TEMPFAIL])
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+
+    def take_ports(self, d, ports):
+        """Overload d, then let other sockets take ports before the user leaves."""
+        others = []
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+            for port in ports:
+                self.wait_listening(d, False, port)
+                other = socket.socket()
+                self.addCleanup(other.close)
+                # the connection of c still uses the port of the first listener
+                other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        other.bind((d.address, port))
+                        break
+                    except OSError as e:
+                        # close() removes the descriptor before it releases the socket
+                        if e.errno != errno.EADDRINUSE or time.monotonic() > deadline:
+                            raise
+                        select.select([], [], [], 0.02)
+                other.listen(1)
+                others.append(other)
+        return others
+
+    def test_spawnd_exits_if_no_listener_binds_again(self):
+        """Another socket takes the port while spawnd is at "users max": spawnd has no listener left and exits."""
+        d = self.start_daemon(POLICY, check=False, spawnd=self.SPAWND)
+        self.take_ports(d, [d.port])
+        self.assertEqual(d.proc.wait(10), EX_TEMPFAIL)
+
+    def test_a_listener_with_bind_retry_delay_keeps_spawnd(self):
+        """Both ports are taken, but one listener has "bind retry delay": spawnd stays and binds it when it is free again."""
+        # check=False: the crash detectors probe the first listener, which has no retry
+        d = self.start_daemon(POLICY, check=False, spawnd=self.SPAWND, listen={"retry": "bind retry delay = 1"})
+        _, other = self.take_ports(d, [d.port, d.ports["retry"]])
+        # spawnd sets this process title after the re-bind and the exit check
+        deadline = time.monotonic() + 5
+        while b"accepting" not in open("/proc/%d/cmdline" % d.pid, "rb").read():
+            self.assertIsNone(d.proc.poll(), "spawnd exited with code %s" % d.proc.returncode)
+            self.assertLess(time.monotonic(), deadline, "spawnd did not bind again after the user left")
+            select.select([], [], [], 0.02)
+        other.close()
+        self.wait_listening(d, True, d.ports["retry"])
+        with d.connect(listener="retry") as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
