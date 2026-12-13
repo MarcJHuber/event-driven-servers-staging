@@ -3549,30 +3549,18 @@ static void parse_member_list(struct sym *sym, tac_groups **groups, mem_t *mem, 
     if (!*groups)
 	*groups = mem_alloc(mem, sizeof(tac_groups));
 
-    // We install our own setjmp() below to turn a "Group not found" parse
-    // error into a warning and carry on. That overwrites sym->env, the
-    // jmp_buf the caller (e.g. parse_user_profile()) set for its own parse
-    // errors. Save it and put it back before returning: once this frame is
-    // gone, a longjmp() into our setjmp() target -- which the next parse
-    // error would do -- lands in a dead stack frame (crash, or a silent
-    // "success" that admits the user).
-    jmp_buf env;
-    memcpy(env, sym->env, sizeof(jmp_buf));
-
     do {
 	tac_group *g = lookup_group(sym->buf, r);
 	if (g)
 	    tac_group_add(g, *groups, mem);
-	else if (!setjmp(sym->env)) {
+	else {
 	    tac_group_new(sym, sym->buf, r);
-	    parse_error(sym, "Group '%s' not found.", sym->buf);
+	    parse_error_continue(sym, "Group '%s' not found.", sym->buf);
 	}
 
 	sym_get(sym);
     }
     while (parse_comma(sym));
-
-    memcpy(sym->env, env, sizeof(jmp_buf));
 }
 
 static void parse_member(struct sym *sym, tac_groups **groups, mem_t *mem, tac_realm *r)
@@ -4277,9 +4265,6 @@ static void add_net(struct sym *sym, radixtree_t *ht, tac_net *net)
 static void parse_file(char *url, radixtree_t *ht, tac_host *host, tac_net *net)
 {
     struct sym sym = {.filename = url,.line = 1 };
-
-    if (setjmp(sym.env))
-	tac_exit(EX_CONFIG);
 
     char *buf;
     int bufsize;

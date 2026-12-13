@@ -151,18 +151,33 @@ void init_common_data(void)
     logopen();
 }
 
-void parse_error(struct sym *sym, char *fmt, ...)
+static void parse_error_report(struct sym *sym, char *fmt, va_list ap)
 {
     char msg[2 * MAX_INPUT_LINE_LEN];
-    va_list ap;
 
-    va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);
-    va_end(ap);
 
     if (common_data.debugtty || common_data.debugstderr)
 	fprintf(stderr, "%.*s\n%s:%u: %s\n", sym->len - sym->tlen, sym->in, sym->filename, sym->line, msg);
     report_cfg_error(LOG_ERR, ~0, "%s:%u: %s", sym->filename, sym->line, msg);
+}
+
+void parse_error_continue(struct sym *sym, char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    parse_error_report(sym, fmt, ap);
+    va_end(ap);
+}
+
+void parse_error(struct sym *sym, char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    parse_error_report(sym, fmt, ap);
+    va_end(ap);
 
     for (;;) {
 	while (sym->next)

@@ -978,6 +978,33 @@ class ProfileWithTrailingText(DaemonTestCase):
                 self.assertRejected(source="127.0.0.6", key="hostkey", msg="the daemon accepted the host")
 
 
+class ProfileMemberListAfterUnknownGroup(DaemonTestCase):
+    """An unknown group in a member list of a MAVIS profile is reported and the parse goes on.
+
+    A parse error after it, in the same list, must still make the profile invalid. Backend
+    text cannot include a file, so the include after an unknown group is a parse error too.
+    """
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT
+
+    def test_parse_error_after_an_unknown_group(self):
+        workers = self.daemon.workers()
+        stub = Stub(self.daemon)
+        # each case has its own group: the parser adds an unknown group to the realm
+        for attributes, parse_error in (({"member": '"nosuchgroup1"'}, False),
+                                        ({"profile": "{ member = nosuchgroup2 }"}, False),
+                                        ({"profile": "{ member = nosuchgroup3, regex-match-case = bogus }"}, True),
+                                        ({"profile": '{ member = nosuchgroup4 include = "/dev/null" }'}, True)):
+            with self.subTest(attributes=attributes):
+                stub.set(users={"alice": dict(password="pw", **attributes), "bob": {"password": "pw"}})
+                with self.connect() as other:
+                    r = self.connect().pap("alice", "pw")
+                    self.assertEqual((r.status_name, "error occurred while parsing your user profile" in r.server_msg),
+                                     ("FAIL" if parse_error else "PASS", parse_error), r)
+                    self.assertEqual(other.pap("bob", "pw").status_name, "PASS")
+        self.assertEqual(self.daemon.workers(), workers)
+
+
 # "naskey" and "enablepw", encrypted with the type6-key "demo"
 NASKEY_6 = r"KIXTPG^HRJ]FIdaO\IN]fRbFKaTAAB"
 ENABLEPW_6 = r"JGRZhS_TGAab^`ZXC]XKadGG]ihdiNAAB"

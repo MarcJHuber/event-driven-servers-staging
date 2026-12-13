@@ -347,7 +347,7 @@ struct sym {
     int len;			/* input buffer length */
     char *tin;			/* pointer to remaining input buffer */
     int tlen;			/* length of remaining input buffer */
-    jmp_buf env;		/* saved stack context for parse errors */
+    jmp_buf env;		/* jump target of parse errors: only the function that starts the parse sets it */
     int env_valid;
     struct token_chain *token_chain;
     struct sym *next;
@@ -355,6 +355,9 @@ struct sym {
 };
 
 void parse_error(struct sym *, char *, ...)
+    __attribute__((format(printf, 2, 3)));
+/* reports as parse_error() does, and the parse goes on */
+void parse_error_continue(struct sym *, char *, ...)
     __attribute__((format(printf, 2, 3)));
 void parse_error_expect(struct sym *, ...);
 enum token parse_permission(struct sym *);
