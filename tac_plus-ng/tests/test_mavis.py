@@ -1571,6 +1571,68 @@ id = tac_plus-ng {
         self.assertIn("Empty SSH key", out)
 
 
+class MalformedListOfANonAckAnswer(DaemonTestCase):
+    """An ERR answer with a malformed list stays a backend error; the session does not keep its attributes."""
+
+    CONFIG = None
+    MALFORMED = ({"sshkey": '"%s"' % ("A" * 0xffff)}, {"member": '"ops",'},
+                 {"memberof": '"cn=staff,dc=example" "cn=x,dc=example"'})
+
+    def test_backend_error_stays_an_error(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
+        stub = Stub(d)
+        for attributes in self.MALFORMED:
+            with self.subTest(attributes=attributes):
+                stub.set(users={"alice": {"password": "pw", "non_ack": attributes}}, result={"alice": "ERROR"},
+                         message="from the answer")
+                with d.connect() as c:
+                    self.assertEqual(c.ascii_login("alice", "pw").status_name, "ERROR")
+                # only the result of the answer applies: an authorization reply starts with the user response
+                r = d.connect().author("alice", ["service=shell", "cmd="])
+                self.assertEqual(r.status_name, "ERROR", r)
+                self.assertNotIn("from the answer", r.server_msg)
+
+    def test_backend_error_lets_the_fallback_user_in(self):
+        # the realm keeps the backend failure for 60 s: a daemon for each answer
+        for attributes in self.MALFORMED:
+            with self.subTest(attributes=attributes):
+                d = self.start_daemon(Fallback.POLICY)
+                stub = Stub(d)
+                stub.set(users={"alice": {"password": "pw", "non_ack": attributes}}, result={"*": "ERROR"})
+                with d.connect() as c:
+                    self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+                    self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS")
+                self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("alice", "ERROR")])
+
+    @needs_loopback_net
+    def test_error_answer_to_another_request_fails(self):
+        """An ERR answer without the TIMESTAMP of the request, with a long SSHKEY, fails "permit if-authenticated".
+
+        The SSHKEY only: the script does not run on an answer with a malformed TACMEMBER or MEMBEROF.
+        """
+        module = Stub.module(childs=(1, 1), script="\t\tscript out { unset $$TIMESTAMP }")
+        d = self.start_daemon(module + FAIL_CLOSED_POLICY)
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": "pw", "non_ack": self.MALFORMED[0]}}, result={"bob": "ERROR"})
+        r = d.connect(source="127.0.10.1").author("bob", ["service=shell", "cmd="], authen_method=5)
+        self.assertEqual(r.status_name, "FAIL")
+        self.assertEqual([e["result"] for e in stub.requests()], ["ERROR"])
+
+    def test_session_user_does_not_get_the_list(self):
+        """The ERR answer with a malformed MEMBEROF does not replace the INFO answer of the session-specific user."""
+        log = 'log memberof { destination = "$tmp/memberof.log" authentication format = "$${user} memberof=[$${memberof}]" }\n'
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis prefetch")
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + backend + log + "\tauthentication log = memberof\n" + PERMIT)
+        Stub(d).set(users={"alice": {"password": "pw", "profile": "{ password login = mavis }",
+                                     "memberof": '"cn=staff,dc=example"',
+                                     "non_ack": {"memberof": '"cn=staff,dc=example" "cn=x,dc=example"'}}},
+                    result={"alice:AUTH": "ERROR"})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "pw").status_name, "ERROR")
+        line = d.wait_log("memberof", "alice memberof=").splitlines()[-1]
+        self.assertTrue(line.endswith(' alice memberof=["cn=staff,dc=example"]'), line)
+
+
 class MalformedMemberofMfa(DaemonTestCase):
     """The "mavis mfa acl" on a malformed MEMBEROF: the login fails, it does not go on without MFA."""
 

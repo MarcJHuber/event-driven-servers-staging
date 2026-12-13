@@ -670,6 +670,11 @@ cache expire FTP = 0</screen>
         failure, and so does a group name of <literal>resolve gids</literal> that the list cannot carry. libmavis
         makes such an answer a failure too (<literal>RESULT</literal> is <literal>NAK</literal>): a script of a module
         does not run on it, and the <emphasis>groups</emphasis> module does not filter it.</para>
+        <para>A <literal>TACMEMBER</literal>, <literal>SSHKEY</literal>, <literal>SSHKEYHASH</literal> or
+        <literal>SSHKEYID</literal> value of 65535 bytes or more makes the answer a failure in tac_plus-ng too. An
+        <literal>ERR</literal> user answer that tac_plus-ng gets with a malformed list or such a value stays a
+        backend error. The session does not keep the attributes of that answer, and tac_plus-ng does not use its
+        <literal>USER_RESPONSE</literal>.</para>
         <para>An answer has one line for each attribute: the attribute number, a blank and the value. A backend
         writes a LF in a value as a CR.</para>
         <para>tac_plus-ng uses the user data of an answer only if <literal>RESULT</literal> is
