@@ -59,8 +59,7 @@ class NoMd5Crypt(DaemonTestCase):
     def setUp(self):
         super().setUp()
         self.lib = os.path.dirname(self.scratch_file("NoMd5.pm", NO_MD5))
-        self.mkpasswd = self.scratch_file("mkpasswd", MKPASSWD % (PERL, SALT))
-        os.chmod(self.mkpasswd, 0o755)
+        self.mkpasswd = self.scratch_file("mkpasswd", MKPASSWD % (PERL, SALT), mode=0o755)
 
     def run_script(self, **env):
         """Start the script without requests; returns its standard error."""
@@ -93,8 +92,7 @@ class NoMd5Crypt(DaemonTestCase):
         today = int(time.time()) // 86400
         old = "alice:%s:%d:0:99999:7:::\n" % (sha512("oldpw", "$6$old$"), today)
         shadow = self.scratch_file("shadow", old)
-        mkpasswd = self.scratch_file("mkpasswd-bcrypt", MKPASSWD % (PERL, BCRYPT_SALT))
-        os.chmod(mkpasswd, 0o755)
+        mkpasswd = self.scratch_file("mkpasswd-bcrypt", MKPASSWD % (PERL, BCRYPT_SALT), mode=0o755)
         d = self.start_daemon(POLICY % dict(shadow=shadow, extra='\t\tsetenv MKPASSWD = "%s"\n' % mkpasswd,
                                             perl=PERL, lib=self.lib, crypt_module="NoMd5", script=SCRIPT))
         new = "Newpass7" * 9 + "x"
@@ -110,8 +108,7 @@ class NoMd5Crypt(DaemonTestCase):
         today = int(time.time()) // 86400
         old = "alice:%s:%d:0:99999:7:::\n" % (sha512("oldpw", "$6$old$"), today)
         shadow = self.scratch_file("shadow", old)
-        mkpasswd = self.scratch_file("mkpasswd-bcrypt", MKPASSWD % (PERL, BCRYPT_SALT))
-        os.chmod(mkpasswd, 0o755)
+        mkpasswd = self.scratch_file("mkpasswd-bcrypt", MKPASSWD % (PERL, BCRYPT_SALT), mode=0o755)
         d = self.start_daemon(POLICY % dict(shadow=shadow, extra='\t\tsetenv MKPASSWD = "%s"\n' % mkpasswd,
                                             perl=PERL, lib=self.lib, crypt_module="NoMd5", script=SCRIPT))
         with d.connect() as c:
@@ -146,8 +143,7 @@ class ShadowLockedFields(DaemonTestCase):
         crypt_log = self.scratch_file("crypt.log", "")
         extra = f'\t\tsetenv LOCKED_CRYPT_LOG = "{crypt_log}"\n'
         if generator:
-            mkpasswd = self.scratch_file("mkpasswd", generator)
-            os.chmod(mkpasswd, 0o755)
+            mkpasswd = self.scratch_file("mkpasswd", generator, mode=0o755)
             extra += f'\t\tsetenv MKPASSWD = "{mkpasswd}"\n'
         daemon = self.start_daemon(POLICY % {"shadow": shadow, "extra": extra, "perl": PERL, "lib": lib,
                                              "crypt_module": "ObserveLockedCrypt", "script": SCRIPT})

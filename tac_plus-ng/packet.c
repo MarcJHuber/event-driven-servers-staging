@@ -1090,20 +1090,6 @@ void tac_read(struct context *ctx, int cur)
 		reject_conn(ctx, NULL, __func__, __LINE__);
 		return;
 	    }
-	    if (ctx->radius_1_1 == BISTATE_YES) {
-		switch (ssl_version) {
-		case TLS1_3_VERSION:
-		case DTLS1_2_VERSION:	// FIXME, is that fine for radius/1.1?
-#ifdef DTLS1_3_VERSION
-		case DTLS1_3_VERSION:
-#endif
-		    break;
-		default:
-		    ctx->reset_tcp = BISTATE_YES;
-		    reject_conn(ctx, NULL, __func__, __LINE__);
-		    return;
-		}
-	    }
 	    if (ctx->udp) {
 		CHECK_PROTOCOL(radius_dtls, "radius.dtls");
 		ctx->aaa_protocol = S_radius_dtls;

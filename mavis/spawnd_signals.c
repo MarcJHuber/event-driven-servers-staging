@@ -28,7 +28,7 @@ static void wait_for_servers(void)
 {
 #ifdef SIOCOUTQ
     for (int k = 0; k < 100; k++) {
-	int queued = 0;
+	int queued = spawnd_retired_unread();
 	for (int j = 0; j < common_data.servers_cur && !queued; j++)
 	    if (ioctl(spawnd_data.server_arr[j]->fn, SIOCOUTQ, &queued))
 		queued = 0;
@@ -98,11 +98,12 @@ static void catchhup(int i __attribute__((unused)))
     struct scm_data sd = {.type = SCM_MAY_DIE };
     for (int j = 0; j < common_data.servers_cur; j++)
 	common_data.scm_send_msg(spawnd_data.server_arr[j]->fn, &sd, -1);
+    // for a SIGTERM that ends the new image at once; a slower worker reads its kept socket later
     wait_for_servers();
 
     logmsg("SIGHUP: restarting");
     pid_unlink(&common_data.pidfile);
-    execve(common_data.progpath, common_data.argv, spawnd_keep_listeners());
+    execve(common_data.progpath, common_data.argv, spawnd_keep_sockets());
     exit(EX_OSERR);
 }
 

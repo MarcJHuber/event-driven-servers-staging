@@ -39,6 +39,7 @@ static void spawnd_resume_listeners(void)
     case S_reset:
 	for (int i = 0; i < spawnd_data.listeners_max; i++)
 	    spawnd_bind_listener(spawnd_data.listener_arr[i], spawnd_data.listener_arr[i]->fn);
+	spawnd_exit_if_unbound();
 	break;
     default:;
     }

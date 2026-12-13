@@ -151,18 +151,33 @@ void init_common_data(void)
     logopen();
 }
 
-void parse_error(struct sym *sym, char *fmt, ...)
+static void parse_error_report(struct sym *sym, char *fmt, va_list ap)
 {
     char msg[2 * MAX_INPUT_LINE_LEN];
-    va_list ap;
 
-    va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);
-    va_end(ap);
 
     if (common_data.debugtty || common_data.debugstderr)
 	fprintf(stderr, "%.*s\n%s:%u: %s\n", sym->len - sym->tlen, sym->in, sym->filename, sym->line, msg);
     report_cfg_error(LOG_ERR, ~0, "%s:%u: %s", sym->filename, sym->line, msg);
+}
+
+void parse_error_continue(struct sym *sym, char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    parse_error_report(sym, fmt, ap);
+    va_end(ap);
+}
+
+void parse_error(struct sym *sym, char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    parse_error_report(sym, fmt, ap);
+    va_end(ap);
 
     for (;;) {
 	while (sym->next)
@@ -282,6 +297,9 @@ void parse(struct sym *sym, enum token sc)
     sym_get(sym);
 }
 
+// each user of sym->buf sees it as a C string, so a NUL would silently cut the value
+#define NUL_IN_TEXT "The configuration cannot contain a NUL byte."
+
 static void sym_getchar(struct sym *sym)
 {
     if (sym->tlen < 1) {
@@ -298,6 +316,8 @@ static void sym_getchar(struct sym *sym)
 	if (!(*sym->tin & 0x80)) {
 	    sym->ch[0] = *sym->tin++;
 	    sym->tlen--;
+	    if (!sym->ch[0])
+		parse_error(sym, NUL_IN_TEXT);
 	    return;
 	}
 	if (sym->tlen > 1 && ((*sym->tin & 0xE0) == 0xC0) && (*(sym->tin + 1) & 0xC0) == 0x80)
@@ -529,6 +549,8 @@ static void getsym(struct sym *sym)
 			    report_cfg_error(LOG_INFO, ~0, "Unknown escape sequence '\\%c'", scc);
 			continue;
 		    }
+		    if (!sc)
+			parse_error(sym, NUL_IN_TEXT);
 		    buf_add(sym, sc);
 		    continue;
 		}
