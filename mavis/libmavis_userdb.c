@@ -203,7 +203,9 @@ static int mavis_recv_out(mavis_ctx * mcx, av_ctx ** ac)
     if (m && !strcmp(m, AV_V_BOOL_TRUE))
 	return MAVIS_DOWN;
 
-    u->name = av_get(*ac, AV_A_USER);
+    // a script or a lower module can remove USER from the answer: keep the answer
+    if (!(u->name = av_get(*ac, AV_A_USER)))
+	return MAVIS_FINAL;
 
     u = (struct user *) RB_lookup(mcx->usertable, (void *) u);
     if (!u || u->passwd_type != S_mavis)

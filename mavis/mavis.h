@@ -273,6 +273,8 @@ int mavis_parse(mavis_ctx *, struct sym *, char *);
 // the attributes that mavis_send() needs in a request, and in an answer that a module gives back
 int mavis_av_valid(av_ctx *);
 int mavis_send_answer(mavis_ctx *, av_ctx **);
+// -1: an FTP or TACPLUS request without an attribute of its type gets RESULT ERROR
+int mavis_av_refuse_incomplete(av_ctx *);
 
 int get_syslog_level(char *);
 int get_syslog_facility(char *);

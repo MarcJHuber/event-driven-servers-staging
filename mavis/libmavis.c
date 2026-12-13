@@ -100,12 +100,33 @@ int mavis_parse(mavis_ctx *mcx, struct sym *sym, char *id)
     return result;
 }
 
+// 1: TYPE is FTP or TACPLUS, and an attribute of that type is missing
+static int av_incomplete(av_ctx *ac)
+{
+    char *t = ac->arr[AV_A_TYPE];
+    if (!t)
+	return 0;
+    if (!strcmp(t, AV_V_TYPE_FTP))
+	return !ac->arr[AV_A_USER] || !ac->arr[AV_A_PASSWORD] || !ac->arr[AV_A_IPADDR];
+    if (!strcmp(t, AV_V_TYPE_TACPLUS))
+	return !ac->arr[AV_A_USER] || !ac->arr[AV_A_TACTYPE];
+    return 0;
+}
+
 int mavis_av_valid(av_ctx *ac)
 {
     char *t = ac->arr[AV_A_TYPE];
-    return t && ((!strcmp(t, AV_V_TYPE_FTP) && ac->arr[AV_A_USER] && ac->arr[AV_A_PASSWORD] && ac->arr[AV_A_IPADDR])
-		 || (!strcmp(t, AV_V_TYPE_TACPLUS) && ac->arr[AV_A_USER] && ac->arr[AV_A_TACTYPE])
-		 || !strcmp(t, AV_V_TYPE_LOGSTATS));
+    return t && (!strcmp(t, AV_V_TYPE_LOGSTATS)
+		 || ((!strcmp(t, AV_V_TYPE_FTP) || !strcmp(t, AV_V_TYPE_TACPLUS)) && !av_incomplete(ac)));
+}
+
+int mavis_av_refuse_incomplete(av_ctx *ac)
+{
+    if (!av_incomplete(ac))
+	return 0;
+    av_set(ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+    av_set(ac, AV_A_COMMENT, "invalid request");
+    return -1;
 }
 
 static int mavis_sanitycheck(mavis_ctx *mcx, av_ctx *ac)

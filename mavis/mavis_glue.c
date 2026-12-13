@@ -155,25 +155,22 @@ static int Mavis_send(mavis_ctx * mcx, av_ctx ** ac)
 	int hidden = hide_earlier_notfound(mcx, *ac);	// before "script in", so that an NFD of the script stays
 	if (mcx->script_in) {
 	    script_verdict = mavis_script_eval(mcx, *ac, mcx->script_in);
-	    switch (script_verdict) {
-	    case S_skip:
+	    if (script_verdict == S_skip || script_verdict == S_return)
 		restore_earlier_notfound(hidden, *ac);
-		break;
-	    case S_return:
-		restore_earlier_notfound(hidden, *ac);
+	    if (script_verdict == S_return) {
 		if (mcx->script_out)
 		    mavis_script_eval(mcx, *ac, mcx->script_out);
 		DebugOut(DEBUG_MAVIS);
 		return MAVIS_FINAL;
-	    default:;
-#ifdef HAVE_mavis_send_in
-		result = mavis_send_in(mcx, ac);
-		result = fixup_result(mcx, ac, result);
-#endif
 	    }
 	}
 #ifdef HAVE_mavis_send_in
-	else {
+	if (script_verdict != S_skip) {
+	    // a script or an earlier module can remove an attribute that the module reads: no module gets the request
+	    if (mavis_av_refuse_incomplete(*ac)) {
+		DebugOut(DEBUG_MAVIS);
+		return MAVIS_FINAL;
+	    }
 	    result = mavis_send_in(mcx, ac);
 	    result = fixup_result(mcx, ac, result);
 	}
