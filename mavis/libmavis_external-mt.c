@@ -424,9 +424,16 @@ static void read_from_child(struct context *ctx, int cur __attribute__((unused))
 	free(q);
 	goto bye;
     }
+    int invalid = !bad && ctx->mcx->io_context_parent && !mavis_av_valid(ac_in);
     if (bad) {
 	av_copy(ac_in, q->ac);
 	av_list_set_malformed(ac_in, AV_A_MEMBEROF, ctx->mcx->identifier);
+	q_tmp.serial = av_get(ac_in, AV_A_SERIAL);
+    } else if (invalid) {
+	// mavis_send_answer() would refuse the answer: the request gets a backend error
+	logmsg("%s: %lu: invalid answer", ctx->mcx->argv[0], (u_long) ctx->pid);
+	av_copy(ac_in, q->ac);
+	av_set(ac_in, AV_A_RESULT, AV_V_RESULT_ERROR);
 	q_tmp.serial = av_get(ac_in, AV_A_SERIAL);
     }
     ac_in->app_ctx = q->ac->app_ctx;
@@ -434,7 +441,7 @@ static void read_from_child(struct context *ctx, int cur __attribute__((unused))
     av_free(q->ac);
     q->ac = ac_in;
     q->serial = q_tmp.serial;
-    q->result = bad ? MAVIS_FINAL : ntohl(ctx->hdr.result);
+    q->result = (bad || invalid) ? MAVIS_FINAL : ntohl(ctx->hdr.result);
 
     if (q->result == MAVIS_FINAL) {
 	char *r = av_get(ac_in, AV_A_RESULT);
@@ -759,7 +766,7 @@ static int mavis_recv_in(mavis_ctx *mcx, av_ctx **ac, void *app_ctx)
 	RB_delete(mcx->by_app_ctx, ra);
 	if (rs)
 	    RB_delete(mcx->by_serial, rs);
-	res = mavis_send(mcx->top, ac);
+	res = mavis_send_answer(mcx, ac);
 	if (res == MAVIS_FINAL)
 	    res = MAVIS_FINAL_DEFERRED;
 	free(qp);

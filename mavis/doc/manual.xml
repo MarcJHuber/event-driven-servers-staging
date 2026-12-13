@@ -721,6 +721,19 @@ cache expire FTP = 0</screen>
             it exits. The <emphasis>remote</emphasis> module ignores the answer, as if no answer comes.</para>
           </listitem>
         </itemizedlist>
+        <para>An answer must also have the attributes that libmavis checks in a request: <literal>TYPE</literal>,
+        and for the type <literal>TACPLUS</literal> also <literal>USER</literal> and <literal>TACTYPE</literal>.
+        For the type <literal>FTP</literal>, the attributes are <literal>USER</literal>,
+        <literal>PASSWORD</literal> and <literal>IPADDR</literal>. If one of them is missing, the module uses the
+        request as the answer, with <literal>RESULT</literal> <literal>ERR</literal>. This is a backend error, so a
+        fallback applies if it is configured. This applies when the module runs in an event loop, as in tac_plus-ng.
+        <literal>mavistest</literal> shows the answer of the backend as it is.</para>
+        <para>A script can remove these attributes from the request too (for example
+        <literal>script in { unset $TYPE }</literal>). If the backend then answers without them, or the module
+        gives a backend error (for example, the <emphasis>remote</emphasis> module gets no answer in time), the
+        application gets the request as the answer, with <literal>RESULT</literal>
+        <literal>ERR</literal>. tac_plus-ng does not accept it as the answer to its request, and the login fails
+        without a fallback.</para>
         <para>When the backends of the <emphasis>external-mt</emphasis> module exit 30 times in 30 seconds, the
         module does not start a new backend for some seconds. In that time, each request gets a backend error. A
         fallback applies if it is configured.</para>

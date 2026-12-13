@@ -574,6 +574,14 @@ static void read_from_child(struct context *ctx, int cur)
 			return;
 		    }
 
+		    if (!bad && ctx->mcx->io_context_parent && !mavis_av_valid(ans)) {
+			// mavis_send_answer() would refuse the answer: the request gets a backend error
+			logmsg("%s: %lu: invalid answer", ctx->mcx->argv[0], (u_long) ctx->pid);
+			av_copy(ans, ctx->ac);
+			av_set(ans, AV_A_RESULT, AV_V_RESULT_ERROR);
+			result = MAVIS_FINAL;
+		    }
+
 		    av_free(ctx->ac);
 		    ctx->ac = ans;
 		    ctx->in_use = 0;
@@ -1024,7 +1032,7 @@ static int mavis_recv_in(mavis_ctx *mcx, av_ctx **ac, void *app_ctx)
 #endif
 	RB_delete_but_keep_data(mcx->outgoing, r);
 	free(qp);
-	res = mavis_send(mcx->top, ac);
+	res = mavis_send_answer(mcx, ac);
 	if (res == MAVIS_FINAL)
 	    res = MAVIS_FINAL_DEFERRED;
     }

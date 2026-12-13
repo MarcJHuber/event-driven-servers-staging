@@ -100,6 +100,14 @@ int mavis_parse(mavis_ctx *mcx, struct sym *sym, char *id)
     return result;
 }
 
+int mavis_av_valid(av_ctx *ac)
+{
+    char *t = ac->arr[AV_A_TYPE];
+    return t && ((!strcmp(t, AV_V_TYPE_FTP) && ac->arr[AV_A_USER] && ac->arr[AV_A_PASSWORD] && ac->arr[AV_A_IPADDR])
+		 || (!strcmp(t, AV_V_TYPE_TACPLUS) && ac->arr[AV_A_USER] && ac->arr[AV_A_TACTYPE])
+		 || !strcmp(t, AV_V_TYPE_LOGSTATS));
+}
+
 static int mavis_sanitycheck(mavis_ctx *mcx, av_ctx *ac)
 {
     if (!mcx) {
@@ -107,11 +115,7 @@ static int mavis_sanitycheck(mavis_ctx *mcx, av_ctx *ac)
 	av_set(ac, AV_A_COMMENT, "no modules installed");
 	return -1;
     }
-    if (ac->arr[AV_A_TYPE] && ((!strcmp(ac->arr[AV_A_TYPE], AV_V_TYPE_FTP) && ac->arr[AV_A_USER]
-				&& ac->arr[AV_A_PASSWORD] && ac->arr[AV_A_IPADDR])
-			       || (!strcmp(ac->arr[AV_A_TYPE], AV_V_TYPE_TACPLUS)
-				   && ac->arr[AV_A_USER] && ac->arr[AV_A_TACTYPE])
-			       || !strcmp(ac->arr[AV_A_TYPE], AV_V_TYPE_LOGSTATS)))
+    if (mavis_av_valid(ac))
 	return 0;
     av_set(ac, AV_A_RESULT, AV_V_RESULT_ERROR);
     av_set(ac, AV_A_COMMENT, "invalid request");
@@ -163,6 +167,17 @@ int mavis_send(mavis_ctx *mcx, av_ctx **ac)
     }
     Debug((DEBUG_MAVIS, "- %s (%d)\n", __func__, result));
     return result;
+}
+
+// a module gives back the answer to a pending request: the application waits for it, so a refused answer is an error
+int mavis_send_answer(mavis_ctx *mcx, av_ctx **ac)
+{
+    if (mavis_av_valid(*ac))
+	return mavis_send(mcx->top, ac);
+    av_unset(*ac, AV_A_CURRENT_MODULE);
+    av_set(*ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+    av_set(*ac, AV_A_COMMENT, "invalid answer");
+    return MAVIS_FINAL;
 }
 
 int mavis_cancel(mavis_ctx *mcx, void *app_ctx)
