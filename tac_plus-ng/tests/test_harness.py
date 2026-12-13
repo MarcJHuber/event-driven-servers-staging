@@ -56,7 +56,7 @@ import tactest
 from tactest import (LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError, Syslog, config, detect,
                      needs_loopback_net, needs_syslog, needs_udp_diag, needs_unix_diag, needs_wchan, sanitizers,
                      syslog_outside, tls, wchan)
-from tactest import daemon
+from tactest import daemon, mavis_stub
 from tactest.daemon import Daemon, endpoint, features_from_output, fstat_bound, proc_stat, sockstat_listening
 import test_process
 
@@ -1264,6 +1264,62 @@ class ScratchProbe(DaemonTestCase):
             self.assertIn("intentional subtest failure", proc.stdout)
             self.assertEqual(sorted(os.path.basename(path) for path in glob.glob(os.path.join(tmp, "tactest-*", "*"))),
                              ["failed", "subtest"], proc.stdout)
+
+
+# argv: script, "opened" marker, "release" FIFO, python, directory of mavis.py; only shell builtins, so no
+# process of the wrapper dies during the test
+SLOW_START = """\
+#!/bin/sh
+exec 3<"$1"
+: >"$2"
+read -r _ <"$3"
+exec "$4" -u /dev/fd/3 "$5"
+"""
+
+
+class ScratchFileRewrite(DaemonTestCase):
+    """A later daemon of a test writes a scratch file again; a back-end of an earlier daemon still reads it."""
+
+    CONFIG = None
+
+    def test_backend_reads_the_whole_script_it_opened(self):
+        """The back-end opened its script, then the test writes it again: empty, as after a truncate."""
+        with open(mavis_stub.HERE) as f:
+            script = self.scratch_file("backend.py", f.read())
+        start = self.scratch_file("start.sh", SLOW_START, mode=0o755)
+        opened, release = (os.path.join(os.path.dirname(script), name) for name in ("opened", "release"))
+        os.mkfifo(release)
+        argv = " ".join('"%s"' % a for a in (start, "start.sh", script, opened, release, sys.executable,
+                                              os.path.join(daemon.prefix(), "lib", "mavis")))
+        d = self.start_daemon("""
+	mavis module = external {
+		exec = %s
+		setenv TACTEST_STUB_STATE = "$tmp/stub.json"
+		setenv TACTEST_STUB_LOG = "$tmp/stub.log"
+		childs min = 1
+		childs max = 1
+	}
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	ruleset { rule { script { permit } } }
+""" % argv)
+        mavis_stub.Stub(d).set(users={"alice": {"password": "pw"}})
+        deadline = time.monotonic() + 10
+        while not os.path.exists(opened):
+            self.assertLess(time.monotonic(), deadline, "the back-end did not open its script")
+            time.sleep(0.02)
+        self.scratch_file("backend.py", "")
+        while True:
+            try:
+                os.close(os.open(release, os.O_WRONLY | os.O_NONBLOCK))
+                break
+            except OSError as e:
+                if e.errno != errno.ENXIO:
+                    raise
+            self.assertLess(time.monotonic(), deadline, "the back-end did not wait for the release")
+            time.sleep(0.02)
+        self.assertEqual(self.connect(d).pap("alice", "pw").status_name, "PASS")
 
 
 class NamespaceCollection(unittest.TestCase):
