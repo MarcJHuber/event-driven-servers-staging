@@ -4170,6 +4170,17 @@ class MavisAnswerFreed(DaemonTestCase):
                 self.assertEqual(c.enable("enablepw", user="alice").status_name, "PASS")
         self.assertEqual(self.leaked_answers(d, worker, "parse_profile_attr"), [])
 
+    def test_refused_time_entries_free_their_table(self):
+        """A "time" entry that does not parse refuses the profile; the time table of the user goes with the user."""
+        d = self.start("")
+        stub = Stub(d)
+        worker = self.worker(d)
+        for profile in ('{ time t { "* * * * * 1" } }', '{ time ok { "* * * * *" } time t { "* * * * *,1" } }'):
+            stub.set(users={"alice": {"password": "pw", "profile": profile}})
+            with self.subTest(profile=profile), d.connect() as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+        self.assertEqual(self.leaked_answers(d, worker, "parse_user_attr"), [])
+
     def test_session_specific_users_are_freed(self):
         """Without a cache period, the session frees the users that MAVIS answers made for it."""
         d = self.start("")
