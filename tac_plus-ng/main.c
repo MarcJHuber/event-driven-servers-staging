@@ -106,6 +106,7 @@ static void cleanup_spawnd(struct context *ctx __attribute__((unused)), int cur 
 static void retire_spawnd(void)
 {
     if (scm_dying() && (common_data.users_cur || scm_unread(ctx_spawnd->sock))) {
+	end_plain_udp_contexts();	// as cleanup_spawnd(): their next datagrams go to spawnd
 	die_when_idle = -1;
 	set_proctitle(ACCEPT_NEVER);
     } else
