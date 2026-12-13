@@ -207,10 +207,10 @@ sub ldap_connect {
 	return undef;
 }
 
-# StartTLS on $ldap: the error, or undef
-sub start_tls_error($) {
-	my ($ldap) = @_;
-	my $mesg = eval { $ldap->start_tls(tls_name($ldap->host), %tls_options) };
+# StartTLS on $ldap: the error, or undef; @name: sslserver for the certificate check (default: the host of $ldap)
+sub start_tls_error($@) {
+	my ($ldap, @name) = @_;
+	my $mesg = eval { $ldap->start_tls(@name ? @name : tls_name($ldap->host), %tls_options) };
 	return $@ =~ s/\n\z//r unless $mesg;
 	return $mesg->code ? $mesg->error : undef;
 }
@@ -361,9 +361,21 @@ sub expand_memberof($) {
 	return \@res;
 }
 
-# A new connection to $_[0] (default: LDAP_HOSTS), StartTLS on ldap:// unless LDAP_SKIP_STARTTLS; undef: USER_RESPONSE
+# A new connection to LDAP_HOSTS, or to the address of the connection $_[0]; StartTLS on ldap:// unless
+# LDAP_SKIP_STARTTLS; undef: USER_RESPONSE
 sub ldap_open(;$) {
-	my $conn = ldap_connect($_[0] // $LDAP_HOSTS, timeout=>$LDAP_CONNECT_TIMEOUT);
+	my ($peer) = @_;
+	my @to = ($LDAP_HOSTS);
+	my @name;
+	if ($peer && $peer->scheme eq 'ldapi') {
+		@to = ($peer->uri);
+	} elsif ($peer) {
+		# the address, not the name, which can resolve to another one; the certificate check keeps the name
+		@name = (sslserver => $peer->host =~ s/^\[(.*)\]\z/$1/r);
+		# Net::LDAP->new() decodes %XX in the host, e.g. in the zone ID of an IPv6 address
+		@to = ($peer->socket->peerhost =~ s/%/%25/gr, scheme => $peer->scheme, port => $peer->socket->peerport, @name);
+	}
+	my $conn = ldap_connect(@to, timeout=>$LDAP_CONNECT_TIMEOUT);
 	unless ($conn) {
 		$V[AV_A_USER_RESPONSE] = "No answer from LDAP backend.";
 		return undef;
@@ -372,7 +384,7 @@ sub ldap_open(;$) {
 	if ($conn->scheme eq 'ldap' && $skip_starttls) {
 		print STDERR "the connection to the LDAP server has no TLS: the binds send the passwords in clear text\n";
 	} elsif ($conn->scheme eq 'ldap') {
-		my $error = start_tls_error($conn);
+		my $error = start_tls_error($conn, @name);
 		if (defined $error) {
 			print STDERR "StartTLS: $error\n";
 			$V[AV_A_USER_RESPONSE] = "TLS negotiation failed.";
@@ -862,8 +874,8 @@ retry_once:
 		} elsif ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW){
 			# the user binds on a connection of its own: the group searches stay with LDAP_USER on $ldap, and the
 			# user binds once (an OpenLDAP ppolicy grace login counts once, a ppolicy reset permits only the change)
-			# the server of $ldap: the user exists there
-			$user_ldap = ldap_open($ldap->uri);
+			# the server and the address of $ldap: the user exists there, and the group searches run there
+			$user_ldap = ldap_open($ldap);
 			goto fatal unless $user_ldap;
 			if ($LDAP_SERVER_TYPE eq 'microsoft') {
 				# the old password: a bind, or the AD error of a correct password that must change (532, 773)
