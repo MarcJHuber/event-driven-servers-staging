@@ -40,7 +40,7 @@ import unittest
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, config, features, ipv6_available, local_address,
                      needs_loopback_net, needs_udp_diag, radius, tacacs, udp_diag_missing)
 from tactest.crypto import challenge_response, mschapv2_challenge_hash, nt_hash
-from tactest.daemon import binary, parse_only, sanitizer_env, udp_sockets
+from tactest.daemon import bind_shared, binary, parse_only, sanitizer_env, udp_sockets
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 SECRET = "radsecret"
@@ -107,8 +107,7 @@ class AdoptedUdpListener(DaemonTestCase):
     def test_reply_from_the_address_of_the_listener(self):
         listener = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)   # as su_bind() made it, no IPV6_RECVPKTINFO
         self.addCleanup(listener.close)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("::1", 0))
+        bind_shared(listener, "::1")
         d = self.start_daemon(PapOverIpv6.CONFIG, address="::1", udp=True, inherit=listener)
         if not udp_diag_missing():  # spawnd took the socket over and made none of its own (it could, with SO_REUSEADDR)
             self.assertEqual(len(udp_sockets("::1", d.udp_port)), 1)
