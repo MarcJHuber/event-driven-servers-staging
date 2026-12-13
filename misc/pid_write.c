@@ -36,7 +36,7 @@ struct pidfile *pid_write(char *path)
 	memcpy(p->path, path, l);
 	p->path[l] = 0;
 
-	p->fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW, S_IROTH | S_IRGRP | S_IWUSR | S_IRUSR);
+	p->fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, S_IROTH | S_IRGRP | S_IWUSR | S_IRUSR);
 
 	if (p->fd > -1) {
 	    char s[20];
