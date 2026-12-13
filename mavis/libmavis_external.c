@@ -756,15 +756,10 @@ static int fork_child(mavis_ctx *mcx, int i)
 	dup2(fi[0], 0);
 	dup2(fo[1], 1);
 	dup2(fe[1], 2);
-	// the back-end needs only the copies on 0, 1 and 2
-	if (fi[0] > 2)
-	    close(fi[0]);
-	if (fo[1] > 2)
-	    close(fo[1]);
-	if (fe[1] > 2)
-	    close(fe[1]);
+	// the back-end gets only 0, 1 and 2, also fds without close-on-exec that the worker inherited
+	io_child_closefrom(3);
 	if (mcx->home && chdir(mcx->home)) {
-	    logerr("chdir(%s) (%s:%d)", mcx->home, __FILE__, __LINE__);
+	    dprintf(2, "chdir (%s): %s\n", mcx->home, strerror(errno));
 	    //FIXME
 	}
 	if (mcx->gid)
@@ -777,7 +772,8 @@ static int fork_child(mavis_ctx *mcx, int i)
 	else
 	    execv(mcx->path, mcx->argv);
 
-	logerr("exec (%s) (%s:%d)", mcx->path, __FILE__, __LINE__);
+	// the worker logs each stderr line of the child; syslog() of the worker is not safe here
+	dprintf(2, "exec (%s): %s\n", mcx->path, strerror(errno));
 	exit(0);
     case -1:
 	logerr("fork (%s:%d)", __FILE__, __LINE__);

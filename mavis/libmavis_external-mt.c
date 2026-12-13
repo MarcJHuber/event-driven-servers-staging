@@ -280,6 +280,7 @@ static void ctx_closed_stderr(struct context *ctx, int cur __attribute__((unused
 
 static void write_to_child(struct context *, int);
 static void start_query(struct context *, av_ctx *);
+static void read_err_from_child(struct context *, int);
 static int mavis_send_in(mavis_ctx *, av_ctx **);
 
 static void answer_query(mavis_ctx *mcx, struct query *q)
@@ -320,6 +321,10 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 	    ctx->fd_out = -1;
 	}
 
+	// log what the child wrote to stderr before it ended (as an exec error); fd_err is non-blocking.
+	// 256 reads cover 1 MiB, the default largest pipe of an unprivileged process (Linux).
+	for (int i = 0; i < 256 && ctx->fd_err > -1; i++)
+	    read_err_from_child(ctx, ctx->fd_err);
 	// the next child reuses ctx: no stderr bytes or state of this child go to it
 	ctx_closed_stderr(ctx, -1);
 
@@ -590,19 +595,15 @@ static int fork_ctx(mavis_ctx *mcx)
 	dup2(fi[0], 0);
 	dup2(fo[1], 1);
 	dup2(fe[1], 2);
-	// the back-end needs only the copies on 0, 1 and 2
-	if (fi[0] > 2)
-	    close(fi[0]);
-	if (fo[1] > 2)
-	    close(fo[1]);
-	if (fe[1] > 2)
-	    close(fe[1]);
+	// the back-end gets only 0, 1 and 2, also fds without close-on-exec that the worker inherited
+	io_child_closefrom(3);
 	if (mcx->env)
 	    execve(mcx->path, mcx->argv, mcx->env);
 	else
 	    execv(mcx->path, mcx->argv);
 
-	logerr("exec (%s) (%s:%d)", mcx->path, __FILE__, __LINE__);
+	// the worker logs each stderr line of the child; syslog() of the worker is not safe here
+	dprintf(2, "exec (%s): %s\n", mcx->path, strerror(errno));
 	exit(0);
     case -1:
 	logerr("fork (%s:%d)", __FILE__, __LINE__);

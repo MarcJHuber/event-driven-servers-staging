@@ -17,5 +17,6 @@ pid_t io_child_fork(void (*)(pid_t, void *, int), void *);
 void io_child_set(pid_t, void (*)(pid_t, void *, int), void *);
 void io_child_reap(void);
 void io_child_ign(pid_t);
+void io_child_closefrom(int);
 
 #endif
