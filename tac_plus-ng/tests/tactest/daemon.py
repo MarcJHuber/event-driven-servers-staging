@@ -420,6 +420,21 @@ def sigstop(pid, timeout=5):
         select.select([], [], [], 0.02)
 
 
+def signal_masks(pid):
+    """ShdPnd (the signals that wait for the process), SigBlk (blocked) and SigCgt (caught) of pid, as bit masks."""
+    with open("/proc/%d/status" % pid) as f:
+        fields = (line.split() for line in f if line.startswith(("ShdPnd:", "SigBlk:", "SigCgt:")))
+        return {name.rstrip(":"): int(mask, 16) for name, mask in fields}
+
+
+def catches_sigterm(pid):
+    """True once pid has a SIGTERM handler; False also when pid is gone."""
+    try:
+        return bool(signal_masks(pid)["SigCgt"] & (1 << (signal.SIGTERM - 1)))
+    except OSError:
+        return False
+
+
 def all_processes():
     out = {}
     for name in os.listdir("/proc"):
@@ -825,8 +840,11 @@ class Daemon:
                 return code
             # spawnd binds before it forks the first worker; with
             # "single process = yes" it serves the daemon itself, so there
-            # is no worker child to wait for.
-            if self._listening() and (not LINUX or self.workers() or self.single_process):
+            # is no worker child to wait for. That process listens before it
+            # reads the configuration and sets its SIGTERM handler: a stop()
+            # in between ends it by the default action, so wait for the handler.
+            if self._listening() and (not LINUX or self.workers()
+                                      or (self.single_process and catches_sigterm(self.pid))):
                 self.snapshot()
                 return None
             select.select([], [], [], 0.02)
@@ -980,6 +998,19 @@ class Daemon:
                 except OSError:
                     pass
         return out
+
+    def users(self, pid=None):
+        """The users that spawnd, or the worker pid, counts: "N connections" of the process title (Linux).
+
+        setproctitle() writes the title in place, so a read can see it half written: read it again.
+        """
+        for _ in range(100):
+            with open("/proc/%d/cmdline" % (pid or self.pid), "rb") as f:
+                m = re.search(rb": (-?\d+) connection", f.read())
+            if m:
+                return int(m.group(1))
+            select.select([], [], [], 0.01)
+        raise DaemonError("no user count in the process title of %d" % (pid or self.pid))
 
     def snapshot(self):
         found = self.descendants()
