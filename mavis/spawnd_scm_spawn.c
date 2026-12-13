@@ -44,7 +44,7 @@ static void spawnd_resume_listeners(void)
     }
 }
 
-// resume = 0 for a worker that sent SCM_DYING: it still serves its users
+// SCM_DYING retires a worker and releases the slots of its users.
 static void spawnd_cleanup(struct spawnd_context *ctx, int resume)
 {
     DebugIn(DEBUG_PROC);
@@ -60,6 +60,8 @@ static void spawnd_cleanup(struct spawnd_context *ctx, int resume)
 	for (i = 0; i < common_data.servers_cur && ctx != spawnd_data.server_arr[i]; i++);
 	if (i < common_data.servers_cur) {
 	    common_data.users_cur -= ctx->use;
+	    if (ctx->use)
+		resume = 1;
 	    ctx->use = 0;
 	    spawnd_adjust_tracking(i, -1);
 	    common_data.servers_cur--;

@@ -256,8 +256,7 @@ static void cleanup_context(struct context *ctx, int cur __attribute__((unused))
     }
 
     if (ctx->is_client) {
-	struct scm_data sd = {.type = SCM_DONE, .count = 1 }; //FIXME
-	if (common_data.scm_send_msg(0, &sd, -1))
+	if (scm_send_done(0))
 	    die_when_idle = -1;
 
 	common_data.users_cur--;
@@ -335,6 +334,9 @@ void cleanup(struct context *ctx, int cur __attribute__((unused)))
     int ffn = ctx->ffn;
 
     Debug((DEBUG_PROC, "+ %s(%d)\n", __func__, cur));
+
+    if (ctx == ctx_spawnd)	// it closes descriptor 0
+	scm_spawnd_closed();
 
     while (io_sched_pop(ctx->io, ctx));
 

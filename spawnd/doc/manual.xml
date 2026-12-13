@@ -614,6 +614,12 @@ syslog severity = INFO</screen>
     <emphasis>users_max</emphasis> users, which serves the lowest number of
     connections. Otherwise, the connection will stall until an existing
     connection terminates.</para>
+    <para>A server process that retires (for example at its retire limit,
+    at its retire timeout, or at <literal>SIGHUP</literal>) tells
+    <emphasis role="bold">spawnd</emphasis>. <emphasis role="bold">spawnd</emphasis>
+    then removes it from the distribution and does not count its connections.
+    The process continues to serve these connections. When this takes the
+    number of users below the limit, the stalled connections continue.</para>
     <para>If the <emphasis>sticky</emphasis> feature is enabled, <emphasis role="bold">spawnd</emphasis> will try to assign connections to server
     processes based on the remote IP address of the peer. Please not that this will not work in combination with HAProxy.</para>
   </section>

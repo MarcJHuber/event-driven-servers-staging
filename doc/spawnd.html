@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">spawnd</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: fccd071f0a4b9c852c9946c3da25e84a08de18c2 $<br></span>
+<span class="releaseinfo">$Id: d363e56ec48ad0aac4eb3e0534515b465f2b4d90 $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -39,31 +39,31 @@
 </dd>
 <dt>4. <a class="lk" href="#AEN528">Signals</a></dt>
 <dt>5. <a class="lk" href="#AEN534">Load balancing algorithm</a></dt>
-<dt>6. <a class="lk" href="#AEN545">Event mechanism selection</a></dt>
-<dt>7. <a class="lk" href="#AEN571">Sample configuration</a></dt>
-<dt>8. <a class="lk" href="#AEN575">Startup examples</a></dt>
+<dt>6. <a class="lk" href="#AEN549">Event mechanism selection</a></dt>
+<dt>7. <a class="lk" href="#AEN575">Sample configuration</a></dt>
+<dt>8. <a class="lk" href="#AEN579">Startup examples</a></dt>
 <dd>
 <dl>
-<dt>8.1. <a class="lk" href="#AEN587">Manual startup</a></dt>
-<dt>8.2. <a class="lk" href="#AEN600">Startup on demand</a></dt>
+<dt>8.1. <a class="lk" href="#AEN591">Manual startup</a></dt>
+<dt>8.2. <a class="lk" href="#AEN604">Startup on demand</a></dt>
 <dd>
 <dl>
-<dt>8.2.1. <a class="lk" href="#AEN607">inetd</a></dt>
-<dt>8.2.2. <a class="lk" href="#AEN615">xinetd</a></dt>
-<dt>8.2.3. <a class="lk" href="#AEN623">launchd</a></dt>
+<dt>8.2.1. <a class="lk" href="#AEN611">inetd</a></dt>
+<dt>8.2.2. <a class="lk" href="#AEN619">xinetd</a></dt>
+<dt>8.2.3. <a class="lk" href="#AEN627">launchd</a></dt>
 </dl>
 </dd>
-<dt>8.3. <a class="lk" href="#AEN635">Startup at system boot</a></dt>
+<dt>8.3. <a class="lk" href="#AEN639">Startup at system boot</a></dt>
 <dd>
 <dl>
-<dt>8.3.1. <a class="lk" href="#AEN638">Init scripts</a></dt>
-<dt>8.3.2. <a class="lk" href="#AEN643">launchd</a></dt>
-<dt>8.3.3. <a class="lk" href="#AEN654">systemd</a></dt>
+<dt>8.3.1. <a class="lk" href="#AEN642">Init scripts</a></dt>
+<dt>8.3.2. <a class="lk" href="#AEN647">launchd</a></dt>
+<dt>8.3.3. <a class="lk" href="#AEN658">systemd</a></dt>
 </dl>
 </dd>
 </dl>
 </dd>
-<dt>9. <a class="lk" href="#AEN663">Copyrights and Acknowledgements</a></dt>
+<dt>9. <a class="lk" href="#AEN667">Copyrights and Acknowledgements</a></dt>
 </dl>
 </div>
 <div class="section">
@@ -430,11 +430,12 @@ syslog severity = INFO</pre></li>
 <hr>
 <h2 class="section"><a name="AEN534" id="AEN534">5. Load balancing algorithm</a></h2>
 <p><span class="bold"><b class="emphasis">spawnd</b></span> allows configuration of upper and lower limits for users and processes. The distribution algorithm will try to assign new connections to one of the running servers with less than <span class="emphasis"><i class="emphasis">users_min</i></span> connections. If all servers already have at least <span class="emphasis"><i class="emphasis">users_min</i></span> active connections and the total number of servers doesn't exceed <span class="emphasis"><i class="emphasis">servers_max</i></span>, an additional server process is started, and the connection is assigned to that process. If no more processes may be started, the connection is assigned to the server process with less than <span class="emphasis"><i class="emphasis">users_max</i></span> users, which serves the lowest number of connections. Otherwise, the connection will stall until an existing connection terminates.</p>
+<p>A server process that retires (for example at its retire limit, at its retire timeout, or at <tt class="literal">SIGHUP</tt>) tells <span class="bold"><b class="emphasis">spawnd</b></span>. <span class="bold"><b class="emphasis">spawnd</b></span> then removes it from the distribution and does not count its connections. The process continues to serve these connections. When this takes the number of users below the limit, the stalled connections continue.</p>
 <p>If the <span class="emphasis"><i class="emphasis">sticky</i></span> feature is enabled, <span class="bold"><b class="emphasis">spawnd</b></span> will try to assign connections to server processes based on the remote IP address of the peer. Please not that this will not work in combination with HAProxy.</p>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN545" id="AEN545">6. Event mechanism selection</a></h2>
+<h2 class="section"><a name="AEN549" id="AEN549">6. Event mechanism selection</a></h2>
 <p>Several level-triggered event mechanisms are supported. By default, the one best suited for your operating system will be used. However, you may use the environment variable <tt class="literal">IO_POLL_MECHANISM</tt> to select a specific one.</p>
 <p>The following event mechanisms are supported (in order of preference):</p>
 <ul>
@@ -461,7 +462,7 @@ syslog severity = INFO</pre></li>
 <pre class="screen">setenv IO_POLL_MECHANISM = 4</pre></div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN571" id="AEN571">7. Sample configuration</a></h2>
+<h2 class="section"><a name="AEN575" id="AEN575">7. Sample configuration</a></h2>
 <pre class="screen">id = spawnd {
     listen { port 21 }
     listen { address = ::0 port = 2121 tls }
@@ -478,12 +479,12 @@ syslog severity = INFO</pre></li>
 }</pre></div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN575" id="AEN575">8. Startup examples</a></h2>
+<h2 class="section"><a name="AEN579" id="AEN579">8. Startup examples</a></h2>
 <p><span class="bold"><b class="emphasis">spawnd</b></span> (either standalone, or utilized via the <tt class="literal">MAVIS</tt> library, which is what <span class="bold"><b class="emphasis">ftpd</b></span>, <span class="bold"><b class="emphasis">tac_plus</b></span> and <span class="bold"><b class="emphasis">tcprelay</b></span> do) is a long-running process. It may be started either manually, on demand, or at system boot time.</p>
 <p>The examples in this section focus on <span class="bold"><b class="emphasis">tac_plus</b></span>, but are easily adaptable to the <span class="bold"><b class="emphasis">ftpd</b></span> and <span class="bold"><b class="emphasis">tcprelay</b></span> daemons.</p>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN587" id="AEN587">8.1. Manual startup</a></h3>
+<h3 class="section"><a name="AEN591" id="AEN591">8.1. Manual startup</a></h3>
 <p>Starting a daemon manually is fine for testing, but, generally, undesireable for production. A configuration file that specifies at least a port the daemon should listen to is required:</p>
 <pre class="screen">id = spawnd {
     listen {
@@ -501,7 +502,7 @@ id = tac_plus {
 <pre class="screen"># /usr/local/sbin/tac/plus -b /usr/local/etc/tac_plus.cfg</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN600" id="AEN600">8.2. Startup on demand</a></h3>
+<h3 class="section"><a name="AEN604" id="AEN604">8.2. Startup on demand</a></h3>
 <p>The daemon may be started on demand by <tt class="literal">inetd</tt>(8) or compatible applications. The configuration file should <span class="bold"><b class="emphasis">not</b></span> specify a port to bind to, as <tt class="literal">inetd</tt> will pass an already bound socket to the daemon:</p>
 <pre class="screen">id = spawnd {
     listen {
@@ -512,12 +513,12 @@ id = tac_plus {
 }</pre>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN607" id="AEN607">8.2.1. inetd</a></h4>
+<h4 class="section"><a name="AEN611" id="AEN611">8.2.1. inetd</a></h4>
 <p>For stock <tt class="literal">inetd</tt>, adding the following line to <tt class="literal">/etc/inetd.conf</tt> and sending a <tt class="literal">HUP</tt> to <tt class="literal">inetd</tt> will activate the daemon:</p>
 <pre class="screen">tacacs  stream  tcp  wait root /usr/local/sbin/tac_plus /usr/local/sbin/tac_plus /usr/local/etc/tac_plus.cfg</pre></div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN615" id="AEN615">8.2.2. xinetd</a></h4>
+<h4 class="section"><a name="AEN619" id="AEN619">8.2.2. xinetd</a></h4>
 <p>The equivalent <tt class="literal">xinetd</tt>(8) configuration:</p>
 <pre class="screen">service tacacs
 {
@@ -534,7 +535,7 @@ id = tac_plus {
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN623" id="AEN623">8.2.3. launchd</a></h4>
+<h4 class="section"><a name="AEN627" id="AEN627">8.2.3. launchd</a></h4>
 <p>Mac OS X comes with <tt class="literal">launchd</tt>(8), and here's a suitable <tt class="literal">/Library/LaunchDaemons/de.pro-bono-publico.tac_plus.plist</tt>:</p>
 <pre class="screen">&lt;xml version="1.0" encoding="UTF-8"?&gt;
 &lt;DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"&gt;
@@ -570,16 +571,16 @@ id = tac_plus {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN635" id="AEN635">8.3. Startup at system boot</a></h3>
+<h3 class="section"><a name="AEN639" id="AEN639">8.3. Startup at system boot</a></h3>
 <p>The daemons may be started at system boot time. Alas, that's very specific to your system. You should definitely know what you're doing, or you may render your system unbootable.</p>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN638" id="AEN638">8.3.1. Init scripts</a></h4>
+<h4 class="section"><a name="AEN642" id="AEN642">8.3.1. Init scripts</a></h4>
 <p>The distribution comes with a couple of System V style init scripts, e.g. <tt class="literal">tac_plus/doc/etc_init.d_tac_plus</tt>. Copy this script to a location appropriate to your system (e.g. <tt class="literal">/etc/init.d/tac_plus</tt> and create the relevant symbolic or hardlinks. See your systems documentation for details.</p>
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN643" id="AEN643">8.3.2. launchd</a></h4>
+<h4 class="section"><a name="AEN647" id="AEN647">8.3.2. launchd</a></h4>
 <p>On MacOS, create a file <tt class="literal">/Library/LaunchDaemons/de.pro-bono-publico.tac_plus.plist</tt> that consists of:</p>
 <pre class="screen">&lt;?xml version="1.0" encoding="UTF-8"?&gt;
 &lt;!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"&gt;
@@ -605,7 +606,7 @@ id = tac_plus {
 <pre class="screen"># sudo kill -HUP `cat /var/run/tac_plus.pid`</pre></div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN654" id="AEN654">8.3.3. systemd</a></h4>
+<h4 class="section"><a name="AEN658" id="AEN658">8.3.3. systemd</a></h4>
 <p>For <tt class="literal">systemd</tt> you'll have to create an appropriate <span class="emphasis"><i class="emphasis">configuration unit</i></span>. Copy</p>
 <pre class="screen">[Unit]
 Description=TACACS+ Service
@@ -626,7 +627,7 @@ WantedBy=multi-user.target</pre>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN663" id="AEN663">9. Copyrights and Acknowledgements</a></h2>
+<h2 class="section"><a name="AEN667" id="AEN667">9. Copyrights and Acknowledgements</a></h2>
 <p>Please see the source for copyright and licensing information of individual files.</p>
 <ul>
 <li>
@@ -648,7 +649,7 @@ WantedBy=multi-user.target</pre>
 </li>
 <li>
 <p>The end-user documentation included with the redistribution, if any, must include the following acknowledgment:</p>
-<a name="AEN686" id="AEN686"></a>
+<a name="AEN690" id="AEN690"></a>
 <blockquote class="BLOCKQUOTE">
 <p>This product includes software developed by Marc Huber (<code class="email">&lt;<a class="lk" href="mailto:Marc.Huber@web.de">Marc.Huber@web.de</a>&gt;</code>).</p>
 </blockquote>
