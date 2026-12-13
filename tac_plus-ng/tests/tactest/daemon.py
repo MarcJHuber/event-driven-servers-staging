@@ -754,7 +754,7 @@ def alive(pid, starttime=None):
 class Daemon:
     def __init__(self, body="", name="daemon", key=config.KEY, address="127.0.0.1",
                  spawnd="", top="", template=config.BASE, suppressions=SUPPRESSIONS, udp=False, listen=None,
-                 program="tac_plus-ng", debug=None, inherit=None):
+                 program="tac_plus-ng", debug=None, inherit=None, pass_fds=()):
         """program: the daemon in sbin, tac_plus-ng or tac_plus (with template=config.TAC_PLUS).
 
         udp: also listen for RADIUS on a UDP port (udp_port) of the same address.
@@ -768,12 +768,15 @@ class Daemon:
 
         debug: a debug mask for this daemon, as TACTEST_DEBUG gives one for all;
         the debug output, and the messages of the start, go to stderr_path.
+
+        pass_fds: more fds that spawnd gets open, as from a shell redirect or a service manager.
         """
         self.body, self.key, self.address = body, key, address
         self.debug = debug
         self.udp = udp
         self.udp_port = None
         self.inherit = inherit
+        self.pass_fds = tuple(pass_fds)
         self.listen = dict(listen or {})
         self.ports = {}
         self.suppressions = suppressions
@@ -857,10 +860,10 @@ class Daemon:
             if debug:
                 argv += ["-d", str(debug), "-D"]
             env = sanitizer_env(self.tmp, self.suppressions)
-            fds = ()
+            fds = self.pass_fds
             if self.inherit:
-                fds = (self.inherit.fileno(),)
-                env["SPAWND_LISTEN_FDS"] = str(fds[0])
+                fds += (self.inherit.fileno(),)
+                env["SPAWND_LISTEN_FDS"] = str(self.inherit.fileno())
             self.proc = subprocess.Popen(argv + ["-f", self.cfg], stderr=stderr, stdout=stderr,
                                          stdin=subprocess.DEVNULL, pass_fds=fds, env=env)
             stderr.close()

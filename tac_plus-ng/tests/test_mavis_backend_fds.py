@@ -114,11 +114,12 @@ def udp_fds(pid):
 
 @unittest.skipUnless(LINUX, "the fds come from /proc")
 class BackendFds(DaemonTestCase):
-    """The worker's socket to spawnd, the original pipe fds and the log files and sockets stay out of a back-end process."""
+    """The worker's socket to spawnd, the original pipe fds, the log files and sockets and an fd that spawnd inherited
+    stay out of a back-end process."""
 
     CONFIG = None
 
-    def start(self, module, mode, childs="", body=""):
+    def start(self, module, mode, childs="", body="", pass_fds=()):
         self.dir = os.path.dirname(self.scratch_file("backend.py", FD_BACKEND))
         backend = os.path.join(self.dir, "backend.py")
         # spawnd keeps its pid file open, and a worker is a child of spawnd
@@ -126,7 +127,7 @@ class BackendFds(DaemonTestCase):
 	mavis module = {module} {{
 		exec = "{sys.executable}" "{sys.executable}" "-I" "-u" "{backend}" "{mode}" "{self.dir}"{childs}
 	}}
-""" + self.BACKEND + self.POLICY + body, listen={"proxy": "haproxy = yes"},
+""" + self.BACKEND + self.POLICY + body, listen={"proxy": "haproxy = yes"}, pass_fds=pass_fds,
                                  spawnd='\tpidfile = "%s"\n' % os.path.join(self.dir, "spawnd.pid"))
 
     BACKEND = BACKEND
@@ -160,7 +161,13 @@ class BackendFds(DaemonTestCase):
             time.sleep(0.05)
 
     def check(self, module, mode, childs=""):
-        d = self.start(module, mode, childs)
+        # an fd that spawnd got from its parent without close-on-exec: the worker has it too, only exec closes it
+        path = os.path.realpath(self.scratch_file("inherited", ""))
+        inherited = os.open(path, os.O_WRONLY)
+        self.addCleanup(os.close, inherited)
+        d = self.start(module, mode, childs, pass_fds=(inherited,))
+        (worker,) = d.workers()
+        self.assertIn(path, fds_without_cloexec(worker).values(), "the worker did not inherit the fd")
         # the first back-end process starts with the worker, before a log file or a client connection is open
         self.login(d)
         first = self.listings()
