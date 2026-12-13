@@ -8,12 +8,16 @@ import os
 import re
 import signal
 import socket
+import subprocess
 import sys
 import time
 import unittest
 
-from tactest import LINUX, DaemonTestCase, config, features, needs_loopback_net, prefix, tacacs
+from tactest import (LINUX, DaemonTestCase, Syslog, config, features, needs_loopback_net, needs_syslog, prefix,
+                     syslog_outside, tacacs)
+from tactest.daemon import proc_stat, sanitizer_env, sigstop
 from test_mavis import BACKEND, PERMIT
+from test_mavistest import MT_BACKEND
 from test_tac_plus import TAC_PLUS
 
 # writes its open fds to <argv[2]>/fds.<pid> as {fd: readlink target}, then answers ACK; argv[1]: "mt" or "plain"
@@ -280,3 +284,144 @@ class WorkerDnsSocket(DaemonTestCase):
             leaked = fds_without_cloexec(worker)
             self.assertLess(time.monotonic() - start, 4.5, "the check came after the query timed out")
         self.assertEqual(leaked, {})
+
+
+# the first child: writes its pid to <argv[1]>/pid, waits for <argv[1]>/go, closes stdout, writes a stderr line, exits;
+# a later child waits for the end of stdin
+STDERR_AT_END_BACKEND = r"""
+import os, sys, time
+d = sys.argv[1]
+if os.path.exists(os.path.join(d, "done")):
+    while os.read(0, 4096):
+        pass
+    sys.exit(0)
+with open(os.path.join(d, "pid.new"), "w") as f:
+    f.write(str(os.getpid()))
+os.rename(os.path.join(d, "pid.new"), os.path.join(d, "pid"))
+while not os.path.exists(os.path.join(d, "go")):
+    time.sleep(0.01)
+open(os.path.join(d, "done"), "w").close()
+os.close(1)
+os.write(2, b"last line\n")
+"""
+
+
+class BackendStartLog(DaemonTestCase):
+    """The syslog socket of the process that starts a back-end stays usable for the process and for the back-end."""
+
+    CONFIG = None
+
+    @needs_syslog
+    @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
+    def test_stdin_of_a_back_end_when_syslog_has_fd_0(self):
+        # mavistest starts with fd 0 closed, so its syslog socket gets fd 0; the back-end pipe replaces it
+        if syslog_outside(self):
+            return
+        Syslog(self)
+        backend = self.scratch_file("backend.py", MT_BACKEND)
+        cfg = self.scratch_file("mavistest.cfg", f"""id = test {{
+	mavis module = external-mt {{
+		exec = "{sys.executable}" "{sys.executable}" "{backend}"
+	}}
+}}
+""")
+        p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice", "pw"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(),
+                           preexec_fn=lambda: os.close(0), check=False)
+        stderr = p.stderr.decode(errors="replace")
+        self.assertEqual(p.returncode, 0, stderr)
+        self.assertRegex(stderr, re.compile(r"^RESULT\s+ACK$", re.M))
+
+    def exec_error(self, module):
+        """A back-end path without execute permission: the worker logs the exec error of the child."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        path = self.scratch_file("not-executable", "")
+        argv0 = "backend-" + module
+        # one child at a time: the module throttles after a few children and starts no more for 30 seconds
+        options = "\n\t\tchilds min = 1\n\t\tchilds max = 1" if module == "external" else ""
+        d = self.start_daemon(f"""
+	mavis module = {module} {{
+		exec = "{path}" "{argv0}"{options}
+	}}
+""" + BACKEND + PERMIT)
+        with d.connect() as c:
+            c.pap("alice", "pw")
+        name = re.escape(argv0.encode())
+        # the module logs each stderr line of a child as "<argv[0]>: <pid>: <line>"
+        error = re.compile(rb": %s: (\d+): exec \(%s\): Permission denied\Z" % (name, re.escape(path.encode())))
+        ended = re.compile(rb": %s: (\d+): terminated before finishing first request\Z" % name)
+        throttled = re.compile(rb": %s respawning too fast; throttling" % re.escape(path.encode()))
+
+        def pids(pattern):
+            return {m.group(1) for m in map(pattern.search, list(log.messages)) if m}
+
+        # after the throttle no child ends any more; each child that ended has its exec error in the log
+        deadline = time.monotonic() + 10
+        while not any(map(throttled.search, list(log.messages))) or not pids(ended) <= pids(error):
+            self.assertLess(time.monotonic(), deadline, (sorted(pids(ended)), sorted(pids(error))))
+            time.sleep(0.05)
+        # the children fail on purpose
+        for pid in pids(ended):
+            d.baseline.forget(int(pid))
+
+    @needs_syslog
+    def test_external_exec_error(self):
+        self.exec_error("external")
+
+    @needs_syslog
+    @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
+    def test_external_mt_exec_error(self):
+        self.exec_error("external-mt")
+
+    def stderr_at_end(self, module):
+        """The worker sees the end of stdout of a child before its last stderr line; the line goes to the log."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        backend = self.scratch_file("backend.py", STDERR_AT_END_BACKEND)
+        work = os.path.dirname(backend)
+        # Python needs its path in argv[0] to find its library
+        argv0 = sys.executable
+        # one child: each child that starts before "done" exists does the same
+        options = "\n\t\tchilds min = 1\n\t\tchilds max = 1" if module == "external" else ""
+        d = self.start_daemon(f"""
+	mavis module = {module} {{
+		exec = "{sys.executable}" "{argv0}" "-I" "{backend}" "{work}"{options}
+	}}
+""" + BACKEND + PERMIT)
+        # spawnd starts the worker, and the worker its module, at the first connection
+        conn = d.connect()
+        self.addCleanup(conn.close)
+        deadline = time.monotonic() + 10
+        while not os.path.exists(os.path.join(work, "pid")):
+            self.assertLess(time.monotonic(), deadline, "the back-end did not start")
+            time.sleep(0.01)
+        with open(os.path.join(work, "pid")) as f:
+            child = int(f.read())
+        (worker,) = d.workers()
+        # epoll gives the worker both events in one poll, the end of stdout first (poll(2) gives stderr first)
+        sigstop(worker)
+        try:
+            open(os.path.join(work, "go"), "w").close()
+            # a zombie, or gone if nobody waits for it
+            while (proc_stat(child) or ("Z",))[0] != "Z":
+                self.assertLess(time.monotonic(), deadline, "the back-end did not end")
+                time.sleep(0.01)
+        finally:
+            os.kill(worker, signal.SIGCONT)
+        d.baseline.forget(child)
+        line = re.compile(rb": %s: %d: last line\Z" % (re.escape(argv0.encode()), child))
+        while not any(line.search(m) for m in list(log.messages)):
+            self.assertLess(time.monotonic(), deadline, [m for m in log.messages if argv0.encode() in m])
+            time.sleep(0.05)
+
+    @needs_syslog
+    def test_external_stderr_at_end(self):
+        self.stderr_at_end("external")
+
+    @needs_syslog
+    @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
+    def test_external_mt_stderr_at_end(self):
+        self.stderr_at_end("external-mt")
