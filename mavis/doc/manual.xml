@@ -669,7 +669,11 @@ cache expire FTP = 0</screen>
         empty value without quotes, text after the closing quote, or a line break) makes the whole answer a
         failure, and so does a group name of <literal>resolve gids</literal> that the list cannot carry. libmavis
         makes such an answer a failure too (<literal>RESULT</literal> is <literal>NAK</literal>): a script of a module
-        does not run on it, and the <emphasis>groups</emphasis> module does not filter it.</para>
+        does not run on it, and the <emphasis>groups</emphasis> module does not filter it. For a malformed list,
+        libmavis keeps an <literal>ERR</literal> answer as <literal>ERR</literal> and replaces each malformed list
+        with a LF. The module of the script handles it as any other backend error (for example, the
+        <emphasis>error</emphasis> module counts it, and can make it a <literal>NAK</literal>). tac_plus-ng handles
+        such an answer as the next paragraph tells.</para>
         <para>A <literal>TACMEMBER</literal>, <literal>SSHKEY</literal>, <literal>SSHKEYHASH</literal> or
         <literal>SSHKEYID</literal> value of 65535 bytes or more makes the answer a failure in tac_plus-ng too. An
         <literal>ERR</literal> user answer that tac_plus-ng gets with a malformed list or such a value stays a
