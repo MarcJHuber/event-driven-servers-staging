@@ -4021,6 +4021,15 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
             The size of an expression must not be more than 1000, and its groups must not have more than 100 levels.
             For example, <literal>.{0,255}</literal> has the size 255,
             and <literal>a++++++++++</literal> (10 repetitions) has the size 1024 and causes a parse error.
+            Assertions (<literal>^</literal>, <literal>$</literal>, <literal>\b</literal>, <literal>\B</literal>, <literal>\&lt;</literal>, <literal>\&gt;</literal>, <literal>\`</literal> and <literal>\'</literal>) have one more limit.
+            After an assertion, the C library makes a copy of the next items for each path and each condition with no character between them.
+            For each assertion, the parser counts the assertion itself and the assertions and empty choices that it can reach with no character between them.
+            <literal>\b</literal> and <literal>\B</literal> count 2, and the other assertions count 1.
+            An empty choice is a choice of two ways that can both match the empty string, for example each optional copy of <literal>(a?){0,</literal><emphasis>m</emphasis><literal>}</literal>. It counts 1.
+            The count goes through optional items and groups that can match the empty string, and into all alternatives of a group.
+            The count must not be more than 16.
+            For example, <literal>^.*$</literal> has the count 2, and 17 <literal>^</literal> in a sequence or <literal>^(a?){0,16}</literal> cause a parse error.
+            A repetition with no upper limit (<literal>*</literal>, <literal>+</literal> or <literal>{</literal><emphasis>n</emphasis><literal>,}</literal>) of a group that has an assertion and can match the empty string also causes a parse error, for example <literal>(\b)*</literal>.
             A profile from a MAVIS back-end has one more limit:
             the sum of the squares of the sizes of its POSIX regular expressions must not be more than 4000000
             (for example, 4 expressions of the size 1000).

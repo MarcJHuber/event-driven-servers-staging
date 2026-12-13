@@ -1718,7 +1718,18 @@ id = ftpd {
           size of the item before it: <literal>?</literal>,
           <literal>*</literal> and <literal>+</literal> by 2,
           <literal>{</literal><emphasis>n</emphasis><literal>,</literal><emphasis>m</emphasis><literal>}</literal>
-          by <emphasis>m</emphasis>, but by 2 at least. A larger
+          by <emphasis>m</emphasis>, but by 2 at least. Assertions
+          (<literal>^</literal>, <literal>$</literal>, <literal>\b</literal>,
+          <literal>\B</literal>, <literal>\&lt;</literal>,
+          <literal>\&gt;</literal>, <literal>\`</literal> and
+          <literal>\'</literal>) have one more limit. For each assertion, the
+          parser counts the assertion itself and the assertions and empty
+          choices (choices of two ways that can both match the empty string)
+          that it can reach with no character between them.
+          <literal>\b</literal> and <literal>\B</literal> count 2, the others
+          count 1, and the count must not be more than 16. A repetition with
+          no upper limit of a group that has an assertion and can match the
+          empty string is not permitted. A larger
           <emphasis>regex</emphasis> causes a parse error. The same limit
           applies to the POSIX regular expressions of the
           <literal>groups</literal> module.</para>
