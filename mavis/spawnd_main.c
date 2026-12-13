@@ -387,9 +387,52 @@ static int same_vrf(struct spawnd_context *ctx, int fd)
     if (ctx->vrf_id < 0)
 	return opt == getrtable();
 #endif
+#ifdef VRF_SETFIB
+    if (ctx->vrf_id < 0) {
+	int fib = -1;
+	size_t fib_len = sizeof(fib);
+	if (sysctlbyname("net.my_fibnum", &fib, &fib_len, NULL, 0))
+	    return 0;
+	return opt == fib;
+    }
+#endif
     return opt == ctx->vrf_id;
 #endif
     return -1;
+}
+
+// Put fd into the VRF of the listener ctx. Returns 0 on success or when ctx has no VRF.
+int spawnd_set_vrf(struct spawnd_context *ctx, int fd, int log)
+{
+    if (ctx->sa.sa.sa_family != AF_INET && ctx->sa.sa.sa_family != AF_INET6)
+	return 0;
+#ifdef VRF_BINDTODEVICE
+    if (ctx->vrf && setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, ctx->vrf, ctx->vrf_len)) {
+	if (log)
+	    logerr("setsockopt failed to set the VRF to \"%s\" [%s:%d]", ctx->vrf, __FILE__, __LINE__);
+	return -1;
+    }
+#endif
+#if defined(VRF_RTABLE) || defined(VRF_SETFIB)
+    if (ctx->vrf_id > -1) {
+	unsigned int opt = (unsigned int) ctx->vrf_id;
+	if (setsockopt(fd, SOL_SOCKET,
+#ifdef VRF_RTABLE
+		       SO_RTABLE
+#endif
+#ifdef VRF_SETFIB
+		       SO_SETFIB
+#endif
+		       , &opt, (socklen_t) sizeof(opt))) {
+	    if (log)
+		logerr("setsockopt failed to set the VRF to \"%d\" [%s:%d]", ctx->vrf_id, __FILE__, __LINE__);
+	    return -1;
+	}
+    }
+#endif
+    (void) fd;
+    (void) log;
+    return 0;
 }
 
 // spawnd_accepted() binds the reply socket to the destination address of each datagram
@@ -477,34 +520,7 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 #endif				/* AF_UNIX */
 
 	// a listener that is not in its VRF takes the clients of the default VRF: it is not bound at all
-	int vrf_failed = 0;
-#ifdef VRF_BINDTODEVICE
-	if (ctx->vrf && (ctx->sa.sa.sa_family == AF_INET || ctx->sa.sa.sa_family == AF_INET6)) {
-	    if (setsockopt(cur, SOL_SOCKET, SO_BINDTODEVICE, ctx->vrf, ctx->vrf_len)) {
-		vrf_failed = 1;
-		if (!ctx->logged_retry)
-		    logerr("setsockopt failed to set the VRF to \"%s\" [%s:%d]", ctx->vrf, __FILE__, __LINE__);
-	    }
-	}
-#endif
-#if defined(VRF_RTABLE) || defined(VRF_SETFIB)
-	if (ctx->vrf_id > -1 && (ctx->sa.sa.sa_family == AF_INET || ctx->sa.sa.sa_family == AF_INET6)) {
-	    unsigned int opt = (unsigned int) ctx->vrf_id;
-	    socklen_t optlen = sizeof(opt);
-	    if (setsockopt(cur, SOL_SOCKET,
-#ifdef VRF_RTABLE
-			   SO_RTABLE
-#endif
-#ifdef VRF_SETFIB
-			   SO_SETFIB
-#endif
-			   , &opt, optlen)) {
-		vrf_failed = 1;
-		if (!ctx->logged_retry)
-		    logerr("setsockopt failed to set the VRF to \"%d\" [%s:%d]", ctx->vrf_id, __FILE__, __LINE__);
-	    }
-	}
-#endif
+	int vrf_failed = spawnd_set_vrf(ctx, cur, !ctx->logged_retry);
 #ifdef SOCKOPT_REUSEPORT
 	if (spawnd_data.reuse_port && (ctx->protocol == IPPROTO_UDP || ctx->protocol == IPPROTO_TCP)) {
 	    int one = 1;
