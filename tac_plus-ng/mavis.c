@@ -371,7 +371,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
     char aggregate[13];
     str_t username;
-    if (session->is_callcheck && !check_endpoint_aggregate(session->ctx->realm, session->username.txt, aggregate)) {
+    if (session->is_callcheck && check_endpoint_aggregate(session->ctx->realm, session->username.txt, aggregate)) {
 	username.txt = aggregate;
 	username.len = sizeof(aggregate) - 1;;
     } else
