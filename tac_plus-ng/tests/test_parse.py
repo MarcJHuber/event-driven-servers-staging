@@ -345,7 +345,7 @@ class IntegerValues(unittest.TestCase):
 
 
 class NulEscape(unittest.TestCase):
-    """A NUL escape in a quoted string is a parse error: each option used only the text before the NUL."""
+    """A NUL byte in a quoted string (an escape or the byte itself) is a parse error: options used only the text before it."""
 
     def parse(self, text):
         with tempfile.TemporaryDirectory() as tmp:
@@ -356,7 +356,7 @@ class NulEscape(unittest.TestCase):
 
     def test_refused(self):
         for text in (r'device nas { address = 127.0.0.1 key = "abc\000def" }', r'user alice { password login = clear "a\0b" }',
-                     r'device nas { address = 127.0.0.1 key = "abc\00" }'):
+                     r'device nas { address = 127.0.0.1 key = "abc\00" }', 'device nas { address = 127.0.0.1 key = "abc\x00def" }'):
             with self.subTest(text=text):
                 code, out = self.parse(text)
                 self.assertGreater(code, 0, out)

@@ -2070,7 +2070,7 @@ class TlsAlpnKeyword(unittest.TestCase):
 
     def test_nul_escape_is_a_parse_error(self):
         """Before, the list ended at the NUL: "radius/1.1\\000,," was a valid radius/1.1-only list."""
-        for alpn in (r"radius/1.1\000,,", r"radius/1.1\0,radius/1.0", r"radius/1.1\00"):
+        for alpn in (r"radius/1.1\000,,", r"radius/1.1\0,radius/1.0", r"radius/1.1\00", "radius/1.1\x00,,"):
             with self.subTest(alpn=alpn):
                 code, out = self.parse(alpn)
                 self.assertGreater(code, 0, out)

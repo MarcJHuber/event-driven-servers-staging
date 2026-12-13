@@ -374,6 +374,8 @@ static void substitute_envvar(struct sym *sym)
 
 static void buf_add(struct sym *, char);
 
+#define NUL_IN_STRING "A string cannot contain a NUL byte."
+
 static void getsym(struct sym *sym)
 {
     char quote;
@@ -465,6 +467,9 @@ static void getsym(struct sym *sym)
 	    while (*sym->ch != quote) {
 		if (*sym->ch == (char) EOF)
 		    parse_error(sym, "EOF unexpected");
+		// each user of sym->buf sees it as a C string, so a NUL would silently cut the value
+		if (!*sym->ch)
+		    parse_error(sym, NUL_IN_STRING);
 		if (*sym->ch == '\n')
 		    sym->line++;
 		if (!sym->noescape && *sym->ch == '\\') {
@@ -529,9 +534,8 @@ static void getsym(struct sym *sym)
 			    report_cfg_error(LOG_INFO, ~0, "Unknown escape sequence '\\%c'", scc);
 			continue;
 		    }
-		    // each user of sym->buf sees it as a C string, so a NUL would silently cut the value
 		    if (!sc)
-			parse_error(sym, "A string cannot contain a NUL byte (\\0).");
+			parse_error(sym, NUL_IN_STRING);
 		    buf_add(sym, sc);
 		    continue;
 		}
