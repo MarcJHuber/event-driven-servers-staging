@@ -931,8 +931,8 @@ class AdPeer:
     """An LDAP peer on ldap:// with the root DSE of Active Directory and a user alice without a uid attribute.
 
     While down is set, the peer closes each new connection at once. The user search finds alice only with a
-    sAMAccountName filter; the bind takes the passwords readerpw and alicepw. The peer refuses StartTLS;
-    offer: the root DSE lists StartTLS. ops lists the tag of each request.
+    sAMAccountName filter; the bind takes the passwords readerpw and alicepw, and is busy for busypw. The peer
+    refuses StartTLS; offer: the root DSE lists StartTLS. ops lists the tag of each request.
     filters: the filter (BER) of each search. answers: for a search whose filter contains a key, the entries and the
     result code of the value. reader_binds: the number of binds as the reader that succeed, then busy (None: all).
     """
@@ -991,7 +991,7 @@ class AdPeer:
                 if tag == 0x42:  # unbind
                     return
                 if tag == 0x60:  # bind: version, name, simple password
-                    code = b"\0" if fields[2] in (b"readerpw", b"alicepw") else b"\x31"
+                    code = {b"readerpw": b"\0", b"alicepw": b"\0", b"busypw": b"\x33"}.get(fields[2], b"\x31")
                     if fields[2] == b"readerpw" and self.reader_binds is not None:
                         code = b"\0" if self.reader_binds > 0 else b"\x33"
                         self.reader_binds -= 1
@@ -2629,6 +2629,44 @@ class LdapCompleteGroupTests:
         with d.connect() as c:
             self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS" if fallback else "FAIL")
 
+    def test_group_error_answer_without_the_password_state(self):
+        """AD: the password of alice is correct and must change (data 773), and the caller can change passwords; or the
+        password is correct and expires in 30 days (shadowExpire). Then the bind as LDAP_USER or the memberUid search
+        fails (busy): the ERROR answer has no PASSWORD_MUSTCHANGE and no PASSWORD_EXPIRY. With "action error =
+        continue", a next module gets the attributes of the answer."""
+        days = str(int(time.time() // 86400) + 30).encode()
+        for case, password, attributes, answers, reader_binds in (
+                ("must change, bind as LDAP_USER busy", "mustchange", (), {}, 2),
+                ("must change, memberUid search busy", "mustchange", (), {b"memberUid": ((), b"\x33")}, None),
+                ("expiry, memberUid search busy", "alicepw", ((b"shadowExpire", days),),
+                 {b"memberUid": ((), b"\x33")}, None)):
+            with self.subTest(case=case):
+                peer = AdPeer()
+                self.addCleanup(peer.stop)
+                peer.down = False
+                peer.ALICE = ber(0x64, ber(0x04, b"uid=alice,cn=users," + BASE.encode()),
+                                 ber(0x30, *(ber(0x30, ber(0x04, name), ber(0x31, ber(0x04, value)))
+                                             for name, value in ((b"sAMAccountName", b"alice"), (b"uid", b"alice"))
+                                             + attributes)))
+                peer.answers = answers
+                # the two binds as LDAP_USER before the user bind succeed (connection, request)
+                peer.reader_binds = reader_binds
+                request = {"4": "alice", "8": password, "42": ":chpw:", "49": "AUTH"}
+                (answer,) = self.ask(types.SimpleNamespace(url=peer.url), (request,),
+                                     LDAP_FILTER="(sAMAccountName=%s)", LDAP_SKIP_POSIXGROUP="0")
+                self.assertEqual((answer.get("6"), answer.get("53"), answer.get("35")), ("ERR", None, None), answer)
+                # the busy bind comes before the memberUid search
+                self.assertEqual(any(b"memberUid" in f for f in peer.filters), reader_binds is None, peer.filters)
+                # the expiry case reaches the group searches: an answer without them proves nothing
+                if password == "alicepw":
+                    with self.subTest(check="expiry without a group error"):
+                        peer.answers = {}
+                        (ok,) = self.ask(types.SimpleNamespace(url=peer.url), (request,),
+                                         LDAP_FILTER="(sAMAccountName=%s)", LDAP_SKIP_POSIXGROUP="0")
+                        # ldapmavis-mt sends no PASSWORD_EXPIRY
+                        expiry = str(int(days) * 86400) if isinstance(self, LdapPerl) else None
+                        self.assertEqual((ok.get("6"), ok.get("35")), ("ACK", expiry), ok)
+
     def test_group_search_size_limit(self):
         """A groupOfNames search that stops at the size limit of the server fails the answer, not fewer groups.
 
@@ -3765,6 +3803,20 @@ class LdapPerl(LdapPasswordStateTests, LdapCompleteGroupTests, LdapPosixTests, L
         self.assertEqual((answer.get("6"), answer.get("24"), answer.get("47"), answer.get("1")),
                          ("ERR", None, None, None), answer)
         self.assertEqual(peer.ops.count(0x60), 4, peer.ops)
+
+    def test_user_bind_error_answer_without_the_password_expiry(self):
+        """The password of alice expires in 30 days (shadowExpire), and the user bind is busy: the ERROR answer has no
+        PASSWORD_EXPIRY for a next module ("action error = continue"). ldapmavis-mt answers FAIL there."""
+        days = str(int(time.time() // 86400) + 30).encode()
+        peer = AdPeer()
+        self.addCleanup(peer.stop)
+        peer.down = False
+        peer.ALICE = ber(0x64, ber(0x04, b"uid=alice,cn=users," + BASE.encode()),
+                         ber(0x30, *(ber(0x30, ber(0x04, name), ber(0x31, ber(0x04, value)))
+                                     for name, value in ((b"sAMAccountName", b"alice"), (b"shadowExpire", days)))))
+        request = {"4": "alice", "8": "busypw", "42": ":chpw:", "49": "AUTH"}
+        (answer,) = self.ask(types.SimpleNamespace(url=peer.url), (request,), LDAP_FILTER="(sAMAccountName=%s)")
+        self.assertEqual((answer.get("6"), answer.get("35")), ("ERR", None), answer)
 
     def test_primary_gid_size_limit_does_not_hide_a_member_uid_error(self):
         """As the C cases of test_group_error_answer_without_group_data: a size limit of the primary gid search and a
