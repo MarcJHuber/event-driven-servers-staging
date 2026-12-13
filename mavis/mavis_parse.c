@@ -529,6 +529,9 @@ static void getsym(struct sym *sym)
 			    report_cfg_error(LOG_INFO, ~0, "Unknown escape sequence '\\%c'", scc);
 			continue;
 		    }
+		    // each user of sym->buf sees it as a C string, so a NUL would silently cut the value
+		    if (!sc)
+			parse_error(sym, "A string cannot contain a NUL byte (\\0).");
 		    buf_add(sym, sc);
 		    continue;
 		}

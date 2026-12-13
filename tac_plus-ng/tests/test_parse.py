@@ -344,6 +344,29 @@ class IntegerValues(unittest.TestCase):
                 self.assertIn(text, out)
 
 
+class NulEscape(unittest.TestCase):
+    """A NUL escape in a quoted string is a parse error: each option used only the text before the NUL."""
+
+    def parse(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "nul.cfg")
+            with open(path, "w") as f:
+                f.write("id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n%s\n}\n" % text)
+            return check(path)
+
+    def test_refused(self):
+        for text in (r'device nas { address = 127.0.0.1 key = "abc\000def" }', r'user alice { password login = clear "a\0b" }',
+                     r'device nas { address = 127.0.0.1 key = "abc\00" }'):
+            with self.subTest(text=text):
+                code, out = self.parse(text)
+                self.assertGreater(code, 0, out)
+                self.assertIn("A string cannot contain a NUL byte", out)
+
+    def test_other_octal_escapes_are_accepted(self):
+        code, out = self.parse(r'device nas { address = 127.0.0.1 key = "a\001\0101\177" }')
+        self.assertEqual(code, 0, out)
+
+
 C7 = b"dsfd;kfoA,.iyewrkldJKDHSUBsgvca69834ncxv9873254k;fg87"
 
 

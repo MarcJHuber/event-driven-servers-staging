@@ -2045,6 +2045,14 @@ class TlsAlpnKeyword(unittest.TestCase):
         code, out = self.parse("radius/1.1,radius/1.0")
         self.assertEqual(code, 0, out)
 
+    def test_nul_escape_is_a_parse_error(self):
+        """Before, the list ended at the NUL: "radius/1.1\\000,," was a valid radius/1.1-only list."""
+        for alpn in (r"radius/1.1\000,,", r"radius/1.1\0,radius/1.0", r"radius/1.1\00"):
+            with self.subTest(alpn=alpn):
+                code, out = self.parse(alpn)
+                self.assertGreater(code, 0, out)
+                self.assertIn("A string cannot contain a NUL byte", out)
+
 
 class DtlsVersionKeywords(unittest.TestCase):
     """spawnd "tls = DTLSv1.0" is a parse error; DTLSv1.2 is the oldest DTLS version."""
