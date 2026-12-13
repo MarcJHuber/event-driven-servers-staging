@@ -274,6 +274,21 @@ def free_udp_port(address, exclude=()):
     return _allocator().take(address, socket.SOCK_DGRAM, exclude)
 
 
+def bind_shared(sock, address, port=0, options=(socket.SO_REUSEADDR,)):
+    """Bind sock to (address, port) with the SOL_SOCKET options that let more sockets bind the port.
+
+    Port 0 gets the options after bind(): with them set, Linux can give the port of another such socket.
+    """
+    def share():
+        for option in options:
+            sock.setsockopt(socket.SOL_SOCKET, option, 1)
+    if port:
+        share()
+    sock.bind((address, port))
+    if not port:
+        share()
+
+
 _features = {}
 
 

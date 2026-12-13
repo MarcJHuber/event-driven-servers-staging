@@ -655,8 +655,7 @@ class AdPython(AdTests, DaemonTestCase):
                 status = self.scratch_file(f"python-{i}.status", "")
                 # MAVIS logs the stderr of the back-end to syslog only; the exit status follows the complete stderr
                 script = f'#!/bin/sh\n"{PYTHON}" "{LDAP_PYTHON}" 2>>"{log}"\necho $? >>"{status}"\n'
-                wrapper = self.scratch_file(f"python-{i}.sh", script)
-                os.chmod(wrapper, 0o755)
+                wrapper = self.scratch_file(f"python-{i}.sh", script, mode=0o755)
                 # the worker starts the back-end when it starts; check=False: the back-end exits on purpose
                 self.start(command=f'"{wrapper}" "python3"', check=False, TLS_OPTIONS=options)
                 deadline = time.monotonic() + 10

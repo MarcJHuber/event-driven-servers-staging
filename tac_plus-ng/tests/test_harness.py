@@ -56,7 +56,7 @@ import tactest
 from tactest import (LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError, Syslog, config, detect,
                      needs_loopback_net, needs_syslog, needs_udp_diag, needs_unix_diag, needs_wchan, sanitizers,
                      syslog_outside, tls, wchan)
-from tactest import daemon
+from tactest import daemon, mavis_stub
 from tactest.daemon import Daemon, endpoint, features_from_output, fstat_bound, proc_stat, sockstat_listening
 import test_process
 
@@ -627,25 +627,20 @@ while time.monotonic() < end:
         s.close()
 """
 
-    @staticmethod
-    def share_port(s):
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        if not LINUX:   # the BSDs share a UDP port only between SO_REUSEPORT sockets, as spawnd sets them
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    # the BSDs share a UDP port only between SO_REUSEPORT sockets, as spawnd sets them
+    SHARE = (socket.SO_REUSEADDR,) if LINUX else (socket.SO_REUSEADDR, socket.SO_REUSEPORT)
 
     def test_remote_and_receive_queue(self):
         for address in ("127.0.0.1", "::1") if daemon.ipv6_available() else ("127.0.0.1",):
             family = socket.AF_INET6 if ":" in address else socket.AF_INET
             with self.subTest(address=address), socket.socket(family, socket.SOCK_DGRAM) as listener, \
                     socket.socket(family, socket.SOCK_DGRAM) as client:
-                self.share_port(listener)
-                listener.bind((address, 0))
+                daemon.bind_shared(listener, address, options=self.SHARE)
                 port = listener.getsockname()[1]
                 client.bind((address, 0))
                 client.sendto(b"x", (address, port))
                 with socket.socket(family, socket.SOCK_DGRAM) as reply:
-                    self.share_port(reply)
-                    reply.bind((address, port))
+                    daemon.bind_shared(reply, address, port, self.SHARE)
                     reply.connect(client.getsockname()[:2])
                     found = sorted(daemon.udp_sockets(address, port), key=lambda s: s[0] is not None)
                 self.assertEqual([remote for remote, _ in found], [None, client.getsockname()[:2]])
@@ -683,8 +678,7 @@ while time.monotonic() < end:
         for _ in range(count):
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.addCleanup(s.close)
-            self.share_port(s)
-            s.bind(("127.0.0.1", port))
+            daemon.bind_shared(s, "127.0.0.1", port, self.SHARE)
             port = s.getsockname()[1]
             socks.append(s)
         return socks
@@ -694,6 +688,35 @@ while time.monotonic() < end:
         count = 200
         port = self.bind_one_port(count)[0].getsockname()[1]
         self.assertEqual(daemon.udp_sockets("127.0.0.1", port), [(None, 0)] * count)
+
+    # two ports to bind, one with a socket that shares its port: the sockets of bind_one_port() must get the other
+    SHARED_PORT = """import socket, subprocess, sys
+sys.path.insert(0, %r)
+import test_harness
+from tactest import daemon
+subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+with open("/proc/sys/net/ipv4/ip_local_port_range", "w") as f:
+    f.write("40000 40001")
+other = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+other.bind(("127.0.0.1", 40000))
+case = test_harness.UdpSockets("test_port_with_many_sockets")
+for _ in range(20):
+    port = case.bind_one_port(3)[0].getsockname()[1]
+    print(port, len(daemon.udp_sockets("127.0.0.1", port)))
+    case.doCleanups()
+"""
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare") and shutil.which("ip"), "Linux, unshare(1) and ip(8)")
+    def test_port_that_another_socket_shares(self):
+        """Port 0 with SO_REUSEADDR can give the port of another such socket: bind_one_port() takes a free port."""
+        unshare = ["unshare", "--user", "--net", "--map-root-user"]
+        if subprocess.run(unshare + ["true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+                          check=False).returncode:
+            self.skipTest("no user and network namespace here")
+        p = subprocess.run(unshare + [sys.executable, "-c", self.SHARED_PORT % daemon.TESTS], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=60, check=False)
+        self.assertEqual(p.stdout.decode("utf-8", "replace"), "40001 3\n" * 20, p.stderr.decode("utf-8", "replace"))
 
     def test_receive_queue_that_changes(self):
         """Datagrams that arrive and are read between two dumps change only the receive queue, not the sockets."""
@@ -1241,6 +1264,62 @@ class ScratchProbe(DaemonTestCase):
             self.assertIn("intentional subtest failure", proc.stdout)
             self.assertEqual(sorted(os.path.basename(path) for path in glob.glob(os.path.join(tmp, "tactest-*", "*"))),
                              ["failed", "subtest"], proc.stdout)
+
+
+# argv: script, "opened" marker, "release" FIFO, python, directory of mavis.py; only shell builtins, so no
+# process of the wrapper dies during the test
+SLOW_START = """\
+#!/bin/sh
+exec 3<"$1"
+: >"$2"
+read -r _ <"$3"
+exec "$4" -u /dev/fd/3 "$5"
+"""
+
+
+class ScratchFileRewrite(DaemonTestCase):
+    """A later daemon of a test writes a scratch file again; a back-end of an earlier daemon still reads it."""
+
+    CONFIG = None
+
+    def test_backend_reads_the_whole_script_it_opened(self):
+        """The back-end opened its script, then the test writes it again: empty, as after a truncate."""
+        with open(mavis_stub.HERE) as f:
+            script = self.scratch_file("backend.py", f.read())
+        start = self.scratch_file("start.sh", SLOW_START, mode=0o755)
+        opened, release = (os.path.join(os.path.dirname(script), name) for name in ("opened", "release"))
+        os.mkfifo(release)
+        argv = " ".join('"%s"' % a for a in (start, "start.sh", script, opened, release, sys.executable,
+                                              os.path.join(daemon.prefix(), "lib", "mavis")))
+        d = self.start_daemon("""
+	mavis module = external {
+		exec = %s
+		setenv TACTEST_STUB_STATE = "$tmp/stub.json"
+		setenv TACTEST_STUB_LOG = "$tmp/stub.log"
+		childs min = 1
+		childs max = 1
+	}
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	ruleset { rule { script { permit } } }
+""" % argv)
+        mavis_stub.Stub(d).set(users={"alice": {"password": "pw"}})
+        deadline = time.monotonic() + 10
+        while not os.path.exists(opened):
+            self.assertLess(time.monotonic(), deadline, "the back-end did not open its script")
+            time.sleep(0.02)
+        self.scratch_file("backend.py", "")
+        while True:
+            try:
+                os.close(os.open(release, os.O_WRONLY | os.O_NONBLOCK))
+                break
+            except OSError as e:
+                if e.errno != errno.ENXIO:
+                    raise
+            self.assertLess(time.monotonic(), deadline, "the back-end did not wait for the release")
+            time.sleep(0.02)
+        self.assertEqual(self.connect(d).pap("alice", "pw").status_name, "PASS")
 
 
 class NamespaceCollection(unittest.TestCase):

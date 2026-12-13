@@ -452,8 +452,7 @@ def perl_exec(case, script, stderr_log=None):
     if not stderr_log:
         return f'"{PERL}" "perl" "{script}"'
     name = os.path.basename(stderr_log) + ".sh"
-    wrapper = case.scratch_file(name, f'#!/bin/sh\nexec "{PERL}" "{script}" 2>>"{stderr_log}"\n')
-    os.chmod(wrapper, 0o755)
+    wrapper = case.scratch_file(name, f'#!/bin/sh\nexec "{PERL}" "{script}" 2>>"{stderr_log}"\n', mode=0o755)
     return f'"{wrapper}" "{name}"'
 
 
@@ -2357,8 +2356,7 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
         MAVIS logs the stderr of the back-end to syslog only.
         """
         log = self.scratch_file(name + ".log", "")
-        self.exe = self.scratch_file(name + ".sh", f'#!/bin/sh\nexec "{LDAPMAVIS}" 2>>"{log}"\n')
-        os.chmod(self.exe, 0o755)
+        self.exe = self.scratch_file(name + ".sh", f'#!/bin/sh\nexec "{LDAPMAVIS}" 2>>"{log}"\n', mode=0o755)
         return log
 
     def assert_clear_text_warning(self, log, expected):
@@ -2668,8 +2666,7 @@ cd {shlex.quote(workdir)} || exit 1
 : >started.$$
 ASAN_OPTIONS={shlex.quote(options)}:log_path=lsan.$$ {shlex.quote(LDAPMAVIS)} 2>>{shlex.quote(log)}
 echo $? >status.$$ && mv status.$$ exited.$$
-""")
-        os.chmod(self.exe, 0o755)
+""", mode=0o755)
 
         def exited():
             pids = [p.rsplit(".", 1)[1] for p in glob.glob(os.path.join(glob.escape(workdir), "started.*"))]
@@ -2929,8 +2926,8 @@ echo $? >status.$$ && mv status.$$ exited.$$
             with self.subTest(name=name, value=value):
                 # MAVIS logs the stderr of the back-end to syslog only
                 log = self.scratch_file(f"ldapmavis-mt-{i}.log", "")
-                wrapper = self.scratch_file(f"ldapmavis-mt-{i}.sh", f'#!/bin/sh\nexec "{LDAPMAVIS}" 2>>"{log}"\n')
-                os.chmod(wrapper, 0o755)
+                wrapper = self.scratch_file(f"ldapmavis-mt-{i}.sh",
+                                            f'#!/bin/sh\nexec "{LDAPMAVIS}" 2>>"{log}"\n', mode=0o755)
                 module = MODULE.substitute(module="external-mt", url=slapd.url, base=BASE, uid="%s",
                                            extra=setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw",
                                                      "LDAP_SKIP_STARTTLS": "1"}),
@@ -3062,8 +3059,8 @@ class LdapPerl(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase
         now = int(time.time())
         t = now + DAY + (now % 3600 % 9 == 0)
         value = long_fraction(t)[:-1] + "0" * 2000000 + "Z"
-        wrapper = self.scratch_file("limit.sh", f'#!/bin/sh\nulimit -v 200000\nexec "{PERL}" "{LDAP_PERL}"\n')
-        os.chmod(wrapper, 0o755)
+        wrapper = self.scratch_file("limit.sh",
+                                    f'#!/bin/sh\nulimit -v 200000\nexec "{PERL}" "{LDAP_PERL}"\n', mode=0o755)
         self.module = lambda url, extra: MODULE.substitute(module="external", url=url, base=BASE, uid="%s",
                                                            extra=extra, exec=f'"{wrapper}" "limit.sh"')
         _, d = self.start(ldif=person("lisa", f"objectClass: extensibleObject\nkrbPasswordExpiration: {value}\n"),
@@ -4042,8 +4039,8 @@ class LdapPython(LdapTests, DaemonTestCase):
         MAVIS logs the stderr of the back-end to syslog only.
         """
         log = self.scratch_file(name + ".log", "")
-        self.exe = self.scratch_file(name + ".sh", f'#!/bin/sh\nexec "{PYTHON}" "{LDAP_PYTHON}" 2>>"{log}"\n')
-        os.chmod(self.exe, 0o755)
+        self.exe = self.scratch_file(name + ".sh",
+                                     f'#!/bin/sh\nexec "{PYTHON}" "{LDAP_PYTHON}" 2>>"{log}"\n', mode=0o755)
         return log
 
     def count_connections(self, name):
@@ -4054,8 +4051,8 @@ class LdapPython(LdapTests, DaemonTestCase):
         out = self.scratch_file(name + ".count", "")
         os.remove(out)
         script = self.scratch_file(name + ".py", COUNT_CONNECTIONS)
-        self.exe = self.scratch_file(name + ".sh", f'#!/bin/sh\nexec "{PYTHON}" "{script}" "{LDAP_PYTHON}" "{out}"\n')
-        os.chmod(self.exe, 0o755)
+        self.exe = self.scratch_file(name + ".sh",
+                                     f'#!/bin/sh\nexec "{PYTHON}" "{script}" "{LDAP_PYTHON}" "{out}"\n', mode=0o755)
 
         def count(d):
             os.kill(backend_pid(d, LDAP_PYTHON), signal.SIGUSR1)

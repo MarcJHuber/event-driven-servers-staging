@@ -404,16 +404,21 @@ class DaemonTestCase(unittest.TestCase):
                 shutil.rmtree(self._files, ignore_errors=True)
         return result
 
-    def scratch_file(self, name, text):
+    def scratch_file(self, name, text, mode=None):
         """Write a file for the configuration of a daemon of this test; it is removed after the daemons stopped.
 
         A worker reads the configuration when it starts, which can be long after start_daemon() returned.
+        A new file with its mode replaces the old one, so a reader of the old file never sees it truncated,
+        half written or without its mode.
         """
         if self._files is None:
             self._files = daemon.scratch_dir(self.id().split(".")[-1] + "-files")
         path = os.path.join(self._files, name)
-        with open(path, "w") as f:
+        with open(path + ".new", "w") as f:
             f.write(text)
+        if mode is not None:
+            os.chmod(path + ".new", mode)
+        os.replace(path + ".new", path)
         return path
 
     def setUp(self):

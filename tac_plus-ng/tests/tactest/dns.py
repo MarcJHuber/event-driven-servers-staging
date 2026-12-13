@@ -5,6 +5,8 @@ import socket
 import struct
 import threading
 
+from .daemon import bind_shared
+
 
 def ptr_reply(query, name):
     """A DNS reply to query with one PTR record for name."""
@@ -27,10 +29,9 @@ class Server:
     def __init__(self, name, address="127.0.0.1", port=0, device=None):
         self.name, self.queries = name, 0
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         if device:
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode())
-        self.sock.bind((address, port))
+        bind_shared(self.sock, address, port)
         self.addr = self.sock.getsockname()
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.serve, daemon=True)
