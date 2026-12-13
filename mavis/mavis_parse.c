@@ -2043,7 +2043,7 @@ static const char *regex_posix_bracket_end(const char *s)
 }
 
 // An estimate of the automaton of glibc regcomp(), which copies the item before a repetition; its memory grows with
-// the square of this size. Each item and '|' count 1, and a repetition multiplies the item before it.
+// the square of this size. Each item and '|' count 1, an empty group 2, and a repetition multiplies the item before it.
 static size_t regex_posix_size(const char *s)
 {
     size_t total[REGEX_POSIX_DEPTH_MAX + 1] = { 0 }, last[REGEX_POSIX_DEPTH_MAX + 1] = { 0 }, n = 0;
@@ -2062,7 +2062,9 @@ static size_t regex_posix_size(const char *s)
 	    if (!depth)
 		break;
 	    depth--;
-	    last[depth] = total[depth + 1] ? total[depth + 1] : 1;
+	    if (!total[depth + 1])	// with REG_NOSUB, glibc keeps the open and close nodes of an empty group only
+		total[depth + 1] = 2, n += 2;
+	    last[depth] = total[depth + 1];
 	    total[depth] += last[depth];
 	    continue;
 	case '|':

@@ -3983,6 +3983,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
         <para>A POSIX regular expression (in double quotes, not in slashes) has a size limit.
             The C library makes a copy of the item before each repetition, and its memory use increases with the square of the size.
             Each character, bracket expression and <literal>|</literal> has the size 1.
+            An empty group (<literal>()</literal>) has the size 2.
             A repetition multiplies the size of the item before it:
             <literal>?</literal>, <literal>*</literal> and <literal>+</literal> multiply by 2,
             <literal>{</literal><emphasis>n</emphasis><literal>}</literal> by <emphasis>n</emphasis>,

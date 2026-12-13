@@ -572,6 +572,8 @@ class PosixRegexSize(unittest.TestCase):
         "many alternatives": "|".join(["a"] * 1001),
         "size 1001": "^ali(.{0,249}){0,4}$",
         "deep nesting": "(" * 16000 + "a" + ")" * 16000,
+        "empty groups": "()" * 501,
+        "repeated empty group": "((()){0,250}){0,4}",
     }
     ACCEPTED = {
         "at the limit": "^al(.{0,249}){0,4}$",
@@ -580,6 +582,7 @@ class PosixRegexSize(unittest.TestCase):
         "manual": "[]<>/()|=[]+",
         "optional group": "^(no[[:space:]])?shutdown[[:space:]]",
         "100 names": "^(%s)$" % "|".join("user%02d" % i for i in range(100)),
+        "empty groups at the limit": "()" * 500,
     }
 
     def script(self, regexes):

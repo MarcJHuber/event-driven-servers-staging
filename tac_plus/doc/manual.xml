@@ -3334,7 +3334,8 @@ aaa authentication login default group tacacs+ local</screen>
           arguments, ACLs and scripts. The C library makes a copy of the item
           before each repetition, and its memory use increases with the
           square of the size. Each character, bracket expression and
-          <literal>|</literal> has the size 1. A repetition multiplies the
+          <literal>|</literal> has the size 1. An empty group
+          (<literal>()</literal>) has the size 2. A repetition multiplies the
           size of the item before it: <literal>?</literal>,
           <literal>*</literal> and <literal>+</literal> multiply by 2,
           <literal>{</literal><emphasis>n</emphasis><literal>}</literal> by

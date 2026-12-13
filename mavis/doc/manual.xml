@@ -1713,7 +1713,8 @@ id = ftpd {
           <literal>/</literal> for PCRE.</para>
           <para>A POSIX <emphasis>regex</emphasis> has a size limit of 1000
           and at most 100 levels of groups. Each character, bracket expression
-          and <literal>|</literal> has the size 1. A repetition multiplies the
+          and <literal>|</literal> has the size 1. An empty group
+          (<literal>()</literal>) has the size 2. A repetition multiplies the
           size of the item before it: <literal>?</literal>,
           <literal>*</literal> and <literal>+</literal> by 2,
           <literal>{</literal><emphasis>n</emphasis><literal>,</literal><emphasis>m</emphasis><literal>}</literal>

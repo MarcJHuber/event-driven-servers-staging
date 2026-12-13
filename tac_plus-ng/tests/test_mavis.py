@@ -3727,6 +3727,7 @@ class PosixRegexSize(DaemonTestCase):
     STACKED = ["a" + "+" * 17]                  # origin/main, gcc: the worker grows by 84 MB
     MANY = REGEXES_OVER_THE_BUDGET
     NESTED = ["(" * 16000 + "a" + ")" * 16000]  # origin/main: the worker stops
+    EMPTY_GROUPS = ["()" * 2000]                # size 0 before the fix: the worker grows by 63 MB
 
     def start(self):
         d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + """
@@ -3760,6 +3761,9 @@ class PosixRegexSize(DaemonTestCase):
 
     def test_deeply_nested_groups(self):
         self.assert_refused(self.NESTED)
+
+    def test_empty_groups(self):
+        self.assert_refused(self.EMPTY_GROUPS)
 
     def test_regexes_at_the_limits(self):
         d, stub = self.start()
