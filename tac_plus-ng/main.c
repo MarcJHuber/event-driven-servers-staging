@@ -405,6 +405,8 @@ int main(int argc, char **argv, char **envp)
 	ctx_spawnd->sock = dup(0);
 	dup2(2, 0);
 	fcntl(ctx_spawnd->sock, F_SETFL, O_NONBLOCK);
+	// a log or MAVIS process with this socket keeps the queue of a worker that died: spawnd would keep its end
+	fcntl(ctx_spawnd->sock, F_SETFD, FD_CLOEXEC);
 	io_register(common_data.io, ctx_spawnd->sock, ctx_spawnd);
 	io_set_cb_i(common_data.io, ctx_spawnd->sock, (void *) accept_control);
 	io_clr_cb_o(common_data.io, ctx_spawnd->sock);
