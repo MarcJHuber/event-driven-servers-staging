@@ -118,6 +118,10 @@ def quote_list(user, attribute, values):
 class Mavis:
 	def write(self, verdict, result, user_response):
 		self.av_pairs[AV_A_RESULT] = result
+		# only an ACK answer has the password state: a next module gets the attributes of the answer
+		if result != AV_V_RESULT_OK:
+			self.av_pairs.pop(AV_A_PASSWORD_MUSTCHANGE, None)
+			self.av_pairs.pop(AV_A_PASSWORD_EXPIRY, None)
 		if user_response is not None:
 			self.av_pairs[AV_A_USER_RESPONSE] = user_response
 		for key in sorted(self.av_pairs):

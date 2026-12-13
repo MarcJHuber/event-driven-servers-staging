@@ -1048,6 +1048,12 @@ static void not_a_generalized_time(const struct berval *bv, const char *dn)
 
 static void av_write(av_ctx *ac, uint32_t result)
 {
+    // only an ACK answer has the password state: a FAIL after a wrong password goes to the next module too
+    char *answer = av_get(ac, AV_A_RESULT);
+    if (!answer || strcmp(answer, AV_V_RESULT_OK)) {
+	av_unset(ac, AV_A_PASSWORD_MUSTCHANGE);
+	av_unset(ac, AV_A_PASSWORD_EXPIRY);
+    }
     size_t len = av_array_to_char_len(ac);
     char *buf = Xcalloc(1, len + sizeof(struct mavis_ext_hdr_v1));
     if (is_mt == TRISTATE_YES) {
@@ -1607,7 +1613,6 @@ static void *run_thread(void *arg)
 		if (groups == GROUPS_USER_ERROR)
 		    fprintf(stderr, "user %s: the group list is not complete, the answer fails\n", av_get(ac, AV_A_USER));
 		av_set(ac, AV_A_RESULT, groups == GROUPS_USER_ERROR ? AV_V_RESULT_FAIL : AV_V_RESULT_ERROR);
-		av_unset(ac, AV_A_PASSWORD_MUSTCHANGE);
 		result = MAVIS_FINAL;
 		read_groups = 0;
 		backend_error = groups != GROUPS_USER_ERROR;
@@ -1623,7 +1628,6 @@ static void *run_thread(void *arg)
 	// a group that the list cannot carry: the answer fails before a password change
 	if (av_lists_check(ac) > -1) {
 	    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
-	    av_unset(ac, AV_A_PASSWORD_MUSTCHANGE);
 	    result = MAVIS_FINAL;
 	    read_groups = 0;
 	}

@@ -2773,9 +2773,121 @@ class LdapCompleteGroupTests:
                 self.assertEqual([search in log for search in searches], [found, found])
 
 
+def backend_env():
+    """sanitizer_env() without the back-end settings of the test environment: a back-end gets only those of its test."""
+    return {k: v for k, v in sanitizer_env().items() if not k.startswith(("LDAP_", "TLS_", "FLAG_"))}
+
+
+def ask_external(case, command, slapd, requests, options):
+    """The answers of a back-end of the external protocol (command) to requests, each a dict of attribute number and
+    value; options: environment."""
+    env = {**backend_env(), "LDAP_HOSTS": slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
+           "LDAP_PASSWD": "readerpw", "LDAP_FILTER": "(&(objectClass=inetOrgPerson)(uid=%s))",
+           "LDAP_SKIP_STARTTLS": "1", **options}
+    data = "".join("".join(f"{k} {v}\n" for k, v in {"0": "TACPLUS", **r}.items()) + "=\n" for r in requests)
+    p = subprocess.run(command, input=data.encode(), capture_output=True, env=env, timeout=60, check=False)
+    answers, current = [], {}
+    for line in p.stdout.decode("utf-8", "replace").splitlines():
+        if line.startswith("="):
+            answers.append(current)
+            current = {}
+        elif " " in line:
+            k, v = line.split(" ", 1)
+            current[k] = v
+    case.assertEqual(len(answers), len(requests), p)
+    return answers
+
+
+class LdapPasswordStateTests:
+    """The password state (PASSWORD_MUSTCHANGE, PASSWORD_EXPIRY) in the answers of a back-end with ask(slapd, requests,
+    **env). The password of heidi expired, that of ivy expires in 30 days; both are in memberUid of two posixGroups. The
+    caller can change passwords, and slapd offers password modify. A non-ACK answer has no password state: tac_plus-ng
+    uses the user data of an ACK answer only (MAVIS manual), and a next module gets the attributes of the answer."""
+
+    def password_state_slapd(self, **kwargs):
+        """slapd with ivy; kwargs: see slapd()."""
+        self.ivy_expiry = str((int(time.time() // 86400) + 30) * 86400)
+        ivy = person("ivy", f"objectClass: shadowAccount\nshadowExpire: {int(self.ivy_expiry) // 86400}\n")
+        groups = "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\n"
+                         f"gidNumber: {gid}\nmemberUid: heidi\nmemberUid: ivy\n"
+                         for name, gid in (("ops", 1010), ("people", 1011)))
+        return self.slapd(ivy + groups, **kwargs)
+
+    def assert_answers(self, slapd, cases, **env):
+        """cases: (case, request, RESULT, PASSWORD_MUSTCHANGE, PASSWORD_EXPIRY) of an answer; env: of the back-end."""
+        for case, request, result, mustchange, expiry in cases:
+            with self.subTest(case=case):
+                (answer,) = self.ask(slapd, ({"42": ":chpw:", **request},), **env)
+                self.assertEqual((answer.get("6"), answer.get("53"), answer.get("35")), (result, mustchange, expiry),
+                                 answer)
+
+    def test_expired_password_answer_keeps_the_password_state(self):
+        """A correct password: ACK with PASSWORD_MUSTCHANGE for heidi, and the expiry of ivy (not from ldapmavis-mt)."""
+        slapd = self.password_state_slapd()
+        self.assert_answers(slapd, (
+            ("expired", {"4": "heidi", "8": "heidipw", "49": "AUTH"}, "ACK", "1", None),
+            ("expires later", {"4": "ivy", "8": "ivypw", "49": "AUTH"}, "ACK", None,
+             self.ivy_expiry if self.TELLS_EXPIRY else None)), LDAP_SKIP_GROUPOFNAMES="1")
+
+    def test_failed_user_bind_answer_without_the_password_state(self):
+        """A wrong password, also the old password of a password change: FAIL without the password state."""
+        slapd = self.password_state_slapd()
+        self.assert_answers(slapd, (
+            ("expired", {"4": "heidi", "8": "wrong", "49": "AUTH"}, "NAK", None, None),
+            ("expires later", {"4": "ivy", "8": "wrong", "49": "AUTH"}, "NAK", None, None),
+            ("expired, password change", {"4": "heidi", "8": "wrong", "50": "Newpw123", "49": "CHPW"}, "NAK", None,
+             None)), LDAP_SKIP_GROUPOFNAMES="1")
+
+    def test_refused_password_change_answer_without_the_password_state(self):
+        """slapd refuses the new password of heidi (heidi has no write access): FAIL without the password state, also
+        without the state of the request (the Perl back-end sets none for CHPW). The old password stays."""
+        dn = f"uid=heidi,ou=people,{BASE}"
+        slapd = self.password_state_slapd(acl=f'access to dn.exact="{dn}" attrs=userPassword by self =x '
+                                              'by anonymous auth by * none\n')
+        self.assert_answers(slapd, (
+            ("expired", {"4": "heidi", "8": "heidipw", "50": "Newpw123", "49": "CHPW", "53": "1", "35": "86400"}, "NAK",
+             None, None),
+            ("old password", {"4": "heidi", "8": "heidipw", "49": "AUTH"}, "ACK", "1", None)),
+            LDAP_SKIP_GROUPOFNAMES="1")
+
+    def test_group_fault_answer_without_the_password_state(self):
+        """The memberUid search stops at the size limit of the server, a fault in the data of one user: FAIL without
+        the password state, also without a PASSWORD_EXPIRY of the request (ldapmavis-mt sets none)."""
+        slapd = self.password_state_slapd(sizelimit=1)
+        self.assert_answers(slapd, (
+            ("expired", {"4": "heidi", "8": "heidipw", "49": "AUTH", "35": "86400"}, "NAK", None, None),
+            ("expires later", {"4": "ivy", "8": "ivypw", "49": "AUTH"}, "NAK", None, None)),
+            LDAP_SKIP_GROUPOFNAMES="1")
+
+    def test_answer_without_the_password_state_of_the_request(self):
+        """A module before the back-end sent the password state: a non-ACK answer does not send it back (no password,
+        an unknown user, a wrong password, a posixGroup base that does not exist)."""
+        slapd = self.password_state_slapd()
+        state = {"53": "1", "35": "86400"}
+        self.assert_answers(slapd, (
+            ("no password", {"4": "alice", "49": "AUTH", **state}, "ERR" if isinstance(self, LdapPerl) else "NAK", None,
+             None),
+            ("unknown user", {"4": "nobody", "8": "nobodypw", "49": "AUTH", **state},
+             "NAK" if isinstance(self, LdapMt) else "NFD", None, None),
+            ("wrong password", {"4": "alice", "8": "wrong", "49": "AUTH", **state}, "NAK", None, None),
+            ("wrong old password", {"4": "alice", "8": "wrong", "50": "Newpw123", "49": "CHPW", **state}, "NAK", None,
+             None)), LDAP_SKIP_GROUPOFNAMES="1")
+        self.assert_answers(slapd, (
+            ("posixGroup base missing", {"4": "alice", "8": "alicepw", "49": "AUTH", **state}, "ERR", None, None),),
+            LDAP_SKIP_GROUPOFNAMES="1", LDAP_BASE_POSIXGROUP=f"ou=nothing,{BASE}")
+
+    def test_group_search_error_answer_without_the_password_state(self):
+        """The base of the posixGroup searches does not exist: ERROR without the password state."""
+        slapd = self.password_state_slapd()
+        self.assert_answers(slapd, (
+            ("expired", {"4": "heidi", "8": "heidipw", "49": "AUTH"}, "ERR", None, None),
+            ("expires later", {"4": "ivy", "8": "ivypw", "49": "AUTH"}, "ERR", None, None)),
+            LDAP_SKIP_GROUPOFNAMES="1", LDAP_BASE_POSIXGROUP=f"ou=nothing,{BASE}")
+
+
 @unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
 @unittest.skipUnless(os.path.exists(LDAPMAVIS), "the build has no ldapmavis-mt (OpenLDAP or pthreads missing)")
-class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
+class LdapMt(LdapPasswordStateTests,LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
     CONFIG = None
     TELLS_EXPIRY = False
     LITERAL_STAR_USER = "PASS"
@@ -2951,7 +3063,7 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
         """
         peer = AdPeer()
         self.addCleanup(peer.stop)
-        env = {**sanitizer_env(), "LDAP_HOSTS": peer.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
+        env = {**backend_env(), "LDAP_HOSTS": peer.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
                "LDAP_PASSWD": "wrong", "LDAP_SKIP_STARTTLS": "1"}
         with subprocess.Popen([LDAPMAVIS], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               env=env) as p:
@@ -3055,7 +3167,7 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
         """The answers of ldapmavis-mt (external-mt protocol) to requests, each a dict of attribute number and value;
         url: instead of slapd; stderr: of the back-end; more: environment (None: not set). The peers have no TLS:
         LDAP_SKIP_STARTTLS=1."""
-        env = {**sanitizer_env(), "LDAP_HOSTS": url or slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
+        env = {**backend_env(), "LDAP_HOSTS": url or slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
                "LDAP_PASSWD": "readerpw", "LDAP_FILTER": "(&(objectClass=inetOrgPerson)(uid=%s))",
                "LDAP_SKIP_STARTTLS": "1", **more}
         env = {k: v for k, v in env.items() if v is not None}
@@ -3248,7 +3360,7 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
     def test_refused_password_change_is_final(self):
         """A password change with a wrong old password: NAK and MAVIS_FINAL, so no next module gets the request."""
         slapd = self.slapd()
-        env = {**sanitizer_env(), "LDAP_HOSTS": slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
+        env = {**backend_env(), "LDAP_HOSTS": slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
                "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"}
         with subprocess.Popen([LDAPMAVIS], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               env=env) as p:
@@ -3395,7 +3507,7 @@ echo $? >status.$$ && mv status.$$ exited.$$
         test speaks the external-mt protocol to ldapmavis-mt itself.
         """
         slapd = self.slapd()
-        env = {**sanitizer_env(), "LDAP_HOSTS": slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
+        env = {**backend_env(), "LDAP_HOSTS": slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
                "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"}
         with subprocess.Popen([LDAPMAVIS], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               env=env) as p:
@@ -3620,26 +3732,10 @@ class SlapdStart(unittest.TestCase):
 
 @unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
 @unittest.skipUnless(perl_ldap(), "no Net::LDAP or IO::Socket::SSL for Perl")
-class LdapPerl(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
+class LdapPerl(LdapPasswordStateTests, LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
     def ask(self, slapd, requests, **options):
-        """The answers of mavis_tacplus-ng_ldap.pl (external protocol) to requests, each a dict of attribute number and
-        value."""
-        env = {**sanitizer_env(), "LDAP_HOSTS": slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
-               "LDAP_PASSWD": "readerpw", "LDAP_FILTER": "(&(objectClass=inetOrgPerson)(uid=%s))",
-               "LDAP_SKIP_STARTTLS": "1", **options}
-        data = "".join("".join(f"{k} {v}\n" for k, v in {"0": "TACPLUS", **r}.items()) + "=\n" for r in requests)
-        p = subprocess.run([PERL, LDAP_PERL], input=data.encode(), capture_output=True, env=env, timeout=60,
-                           check=False)
-        answers, current = [], {}
-        for line in p.stdout.decode("utf-8", "replace").splitlines():
-            if line.startswith("="):
-                answers.append(current)
-                current = {}
-            elif " " in line:
-                k, v = line.split(" ", 1)
-                current[k] = v
-        self.assertEqual(len(answers), len(requests), p)
-        return answers
+        """The answers of mavis_tacplus-ng_ldap.pl to requests: see ask_external()."""
+        return ask_external(self, (PERL, LDAP_PERL), slapd, requests, options)
 
     def test_authorize_only_passes_empty_credentials_to_the_next_backend(self):
         slapd = self.slapd()
@@ -4665,7 +4761,7 @@ class LdapPythonServerName(LdapHarness, DaemonTestCase):
 
 @unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
 @unittest.skipUnless(python_ldap3(), f"no ldap3 module for {PYTHON}")
-class LdapPython(LdapTests, DaemonTestCase):
+class LdapPython(LdapPasswordStateTests, LdapTests, DaemonTestCase):
     """mavis_tacplus_ldap.py; slapd with "security simple_bind=1" refuses simple binds without TLS."""
     CONFIG = None
     NO_CHECK = (("TLS_OPTIONS", "validate=ssl.CERT_NONE"),)
@@ -4674,6 +4770,10 @@ class LdapPython(LdapTests, DaemonTestCase):
     exe = None
     SCOPES = ("SUBTREE", "LEVEL", "BASE")
     LITERAL_STAR_USER = "PASS"
+
+    def ask(self, slapd, requests, **options):
+        """The answers of mavis_tacplus_ldap.py to requests: see ask_external()."""
+        return ask_external(self, (PYTHON, LDAP_PYTHON), slapd, requests, options)
 
     def module(self, url, extra):
         command = f'"{self.exe}" "python3"' if self.exe else f'"{PYTHON}" "python3" "{LDAP_PYTHON}"'
