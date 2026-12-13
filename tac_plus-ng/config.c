@@ -1521,17 +1521,18 @@ static int parse_script_order(struct sym *sym)
 static void parse_enable(struct sym *, mem_t *, struct pwdat **, tac_host *);
 
 #ifdef WITH_SSL
+// NULL for an empty protocol name (also an empty list, or a comma at the start or end) or a name of more than 255 bytes
 static u_char *str2protocollist(char *in, size_t *outlen)
 {
     *outlen = strlen(in) + 1;
     u_char *out = calloc(1, *outlen);
     u_char *outp = out;
 
-    while (*in) {
+    for (;;) {
 	char *inp = in;
 	while (*inp && *inp != ',')
 	    inp++;
-	if (inp - in > 255) {
+	if (inp == in || inp - in > 255) {
 	    free(out);
 	    *outlen = 0;
 	    return NULL;
@@ -1539,8 +1540,9 @@ static u_char *str2protocollist(char *in, size_t *outlen)
 	*outp++ = (u_char) (inp - in);
 	while (in != inp)
 	    *outp++ = *in++;
-	if (*in)
-	    in++;
+	if (!*in)
+	    break;
+	in++;
     }
     return out;
 }
@@ -3350,7 +3352,7 @@ int parse_user_profile_fmt(struct sym *sym, tac_user *user, char *fmt, ...)
     va_end(ap);
 
     sym->in = sym->tin = s;
-    sym->len = sym->tlen = l;
+    sym->len = sym->tlen = n;	// without the terminating NUL: sym_getchar() refuses a NUL
     int res = parse_user_profile(sym, user);
     free(s);
     return res;
@@ -4198,7 +4200,7 @@ int parse_user_profile_list(struct sym *sym, tac_user *user, enum token attribut
     memcpy(s, list, len);
     // the parser reads only the end of s: its tokenizer never sees the value
     sym->in = sym->tin = s + len;
-    sym->len = sym->tlen = 1;
+    sym->len = sym->tlen = 0;
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
 	free(s);
@@ -7177,23 +7179,62 @@ static void keylog_cb(const SSL *ssl __attribute__((unused)), const char *line)
     }
 }
 
+#define ALPN_RADIUS_1_0 "\012radius/1.0"
+
+static int alpn_has(const u_char *list, size_t list_len, const char *proto, size_t proto_len)
+{
+    unsigned char *o, ol;
+    return SSL_select_next_proto(&o, &ol, (const u_char *) proto, proto_len, list, list_len) == OPENSSL_NPN_NEGOTIATED;
+}
+
+// OpenSSL calls it after the version negotiation, also for a resumed session.
 static int alpn_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned int inlen, void *arg __attribute__((unused)))
 {
     struct context *ctx = SSL_get_app_data(ssl);
-#define ALPN_RADIUS_1_1 "\012radius/1.1"
-    if (SSL_select_next_proto((unsigned char **) out, outlen, (const unsigned char *) ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1, in, inlen) ==
-	OPENSSL_NPN_NEGOTIATED)
-	ctx->radius_1_1 = BISTATE_YES;
+    ctx->alpn_offered = BISTATE_YES;
+    int version = SSL_version(ssl);
+    // RFC 9765 3.4: RADIUS/1.1 needs (D)TLS 1.3
+    int radius_1_1_ok = (version == TLS1_3_VERSION)
+#ifdef DTLS1_3_VERSION
+	|| (version == DTLS1_3_VERSION)
+#endif
+	;
+    // RADIUS needs a dictionary, and a listener without "aaa.protocol" or with the RADIUS protocol of this transport
+    int radius = rad_dict_initialized() && (ctx->aaa_protocol == S_unknown || ctx->aaa_protocol == (ctx->udp ? S_radius_dtls : S_radius_tls));
+    // TACACS+ over TLS (no ALPN protocol; other names of "tls alpn" are for it): TCP without "aaa.protocol" or with tacacs.tls
+    int tacacs = !ctx->udp && (ctx->aaa_protocol == S_unknown || ctx->aaa_protocol == S_tacacs_tls);
+    int realm_list = ctx->realm->alpn_vec != NULL;
+    const u_char *server = realm_list ? ctx->realm->alpn_vec : (const u_char *) ALPN_RADIUS_1_1 ALPN_RADIUS_1_0;
+    size_t server_len = realm_list ? ctx->realm->alpn_vec_len : (radius ? sizeof(ALPN_RADIUS_1_1 ALPN_RADIUS_1_0) - 1 : 0);
 
-    if (ctx->realm->alpn_vec && ctx->realm->alpn_vec_len > 1
-	&& SSL_select_next_proto((unsigned char **) out, outlen, ctx->realm->alpn_vec, ctx->realm->alpn_vec_len, in, inlen) != OPENSSL_NPN_NEGOTIATED) {
-	ctx->hint = "ALPN verification";
-	ctx->alpn_passed = TRISTATE_NO;
-	return SSL_TLSEXT_ERR_ALERT_FATAL;
+    // the first protocol of the server list that the client offers
+    for (size_t i = 0; i < server_len && i + 1 + server[i] <= server_len; i += 1 + server[i]) {
+	int is_1_1 = alpn_has(server + i, 1 + server[i], ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1);
+	int is_1_0 = alpn_has(server + i, 1 + server[i], ALPN_RADIUS_1_0, sizeof(ALPN_RADIUS_1_0) - 1);
+	if (((is_1_1 || is_1_0) ? !radius : !tacacs) || (is_1_1 && !radius_1_1_ok)
+	    || SSL_select_next_proto((unsigned char **) out, outlen, server + i, 1 + server[i], in, inlen) != OPENSSL_NPN_NEGOTIATED)
+	    continue;
+	// RFC 9765 3.3: the highest common RADIUS version
+	if (is_1_0 && radius_1_1_ok && alpn_has(server, server_len, ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1)
+	    && alpn_has(in, inlen, ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1)) {
+	    *out = (const u_char *) ALPN_RADIUS_1_1 + 1;
+	    *outlen = sizeof(ALPN_RADIUS_1_1) - 2;
+	}
+	ctx->alpn_passed = TRISTATE_YES;
+	return SSL_TLSEXT_ERR_OK;
     }
-    ctx->alpn_passed = TRISTATE_YES;
 
-    return SSL_TLSEXT_ERR_OK;
+    // RFC 9765 3.3: no common protocol: alert no_application_protocol (120)
+    if (realm_list)
+	ctx->hint = "ALPN verification";
+    else if (radius && alpn_has(in, inlen, ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1))
+	ctx->hint = "ALPN radius/1.1 needs TLS 1.3";
+    else if (tacacs)
+	return SSL_TLSEXT_ERR_NOACK;
+    else
+	ctx->hint = "ALPN without a protocol of the listener";
+    ctx->alpn_passed = TRISTATE_NO;
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
 // A TLS setup error ends "-P". A running daemon logs it, and the caller turns off TLS for the realm.
@@ -7424,6 +7465,29 @@ int set_cert_time_check(X509_VERIFY_PARAM *param, const tac_realm *realm)
     return X509_VERIFY_PARAM_clear_flags(param, X509_V_FLAG_NO_CHECK_TIME);
 }
 
+// RFC 9765 3.3.2 Table 2: a server with version "1.1" only closes for a client without ALPN ("Close-S")
+int alpn_radius_1_1_only(tac_realm *r)
+{
+    if (!r->alpn_vec)
+	return 0;
+    for (size_t i = 0; i < r->alpn_vec_len && i + 1 + r->alpn_vec[i] <= r->alpn_vec_len; i += 1 + r->alpn_vec[i])
+	if (!alpn_has(r->alpn_vec + i, 1 + r->alpn_vec[i], ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1))
+	    return 0;
+    return 1;
+}
+
+#ifdef SSL_CLIENT_HELLO_SUCCESS
+static int alpn_missing(struct context *ctx, int *al)
+{
+    if (ctx->alpn_offered == BISTATE_YES || !alpn_radius_1_1_only(ctx->realm))
+	return 0;
+    ctx->hint = "ALPN radius/1.1 required";
+    *al = SSL_AD_NO_APPLICATION_PROTOCOL;
+    return -1;
+}
+
+#endif
+
 static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 {
     struct context *ctx = SSL_get_app_data(ssl);
@@ -7452,6 +7516,10 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
     }
     ctx->sni_passed = BISTATE_YES;
 
+#ifdef SSL_CLIENT_HELLO_SUCCESS
+    if (alpn_missing(ctx, al))
+	return SSL_TLSEXT_ERR_ALERT_FATAL;
+#endif
     return SSL_TLSEXT_ERR_OK;
 
   fatal:
@@ -7462,12 +7530,16 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 
 #if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
 // OpenSSL selects the version before sni_cb(), so select the SNI realm and apply its minimum here.
-static int client_hello_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
+static int client_hello_cb(SSL *ssl, int *al, void *arg)
 {
     struct context *ctx = SSL_get_app_data(ssl);
     const unsigned char *ext;
     size_t ext_len;
 
+    ctx->alpn_offered =
+	SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &ext, &ext_len) ? BISTATE_YES : BISTATE_NO;
+    if (!arg)
+	return alpn_missing(ctx, al) ? SSL_CLIENT_HELLO_ERROR : SSL_CLIENT_HELLO_SUCCESS;
     if (ctx->udp || !SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &ext, &ext_len))
 	return SSL_CLIENT_HELLO_SUCCESS;
     // RFC 6066 section 3: one host_name entry, as OpenSSL accepts it. sni_cb() refuses the others.
@@ -7720,12 +7792,11 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
 	X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(ctx), X509_V_FLAG_PARTIAL_CHAIN);
 	SSL_CTX_set_alpn_select_cb(ctx, alpn_cb, NULL);
-	if (r->tls_sni_required == TRISTATE_YES) {
-	    SSL_CTX_set_tlsext_servername_callback(ctx, sni_cb);
-#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
-	    SSL_CTX_set_client_hello_cb(ctx, client_hello_cb, NULL);
+#ifdef SSL_CLIENT_HELLO_SUCCESS
+	SSL_CTX_set_client_hello_cb(ctx, client_hello_cb, r->tls_sni_required == TRISTATE_YES ? ctx : NULL);
 #endif
-	}
+	if (r->tls_sni_required == TRISTATE_YES)
+	    SSL_CTX_set_tlsext_servername_callback(ctx, sni_cb);
     }
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
     if (ui_method)

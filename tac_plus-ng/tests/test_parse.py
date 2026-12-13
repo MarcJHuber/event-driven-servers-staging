@@ -344,6 +344,41 @@ class IntegerValues(unittest.TestCase):
                 self.assertIn(text, out)
 
 
+class NulEscape(unittest.TestCase):
+    """A NUL byte in the configuration (also from an escape) is a parse error: options used only the text before it."""
+
+    def parse(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "nul.cfg")
+            with open(path, "w") as f:
+                f.write("id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n%s\n}\n" % text)
+            return check(path)
+
+    def test_refused(self):
+        for text in (r'device nas { address = 127.0.0.1 key = "abc\000def" }', r'user alice { password login = clear "a\0b" }',
+                     r'device nas { address = 127.0.0.1 key = "abc\00" }', 'device nas { address = 127.0.0.1 key = "abc\x00def" }',
+                     'device nas { address = 127.0.0.1 key = "abc\\\x00def" }', 'device nas { address = 127.0.0.1 key = abc\x00def }',
+                     'device nas { address = 127.0.0.1 }\x00 unknown-keyword'):
+            with self.subTest(text=text):
+                code, out = self.parse(text)
+                self.assertGreater(code, 0, out)
+                self.assertIn("The configuration cannot contain a NUL byte", out)
+
+    def test_nul_as_the_last_byte_is_refused(self):
+        """Before, a NUL byte at the end of the file ended the text without a message."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "nul.cfg")
+            with open(path, "wb") as f:
+                f.write(b"id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n}\n\x00")
+            code, out = check(path)
+        self.assertGreater(code, 0, out)
+        self.assertIn("The configuration cannot contain a NUL byte", out)
+
+    def test_other_octal_escapes_are_accepted(self):
+        code, out = self.parse(r'device nas { address = 127.0.0.1 key = "a\001\0101\177" }')
+        self.assertEqual(code, 0, out)
+
+
 C7 = b"dsfd;kfoA,.iyewrkldJKDHSUBsgvca69834ncxv9873254k;fg87"
 
 

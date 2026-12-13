@@ -1011,6 +1011,16 @@ static void accept_control_tls(struct context *ctx, int cur)
 	reject_conn(ctx, "ALPN", __func__, __LINE__);
 	return;
     }
+    const unsigned char *alpn;
+    unsigned int alpn_len;
+    SSL_get0_alpn_selected(ctx->tls, &alpn, &alpn_len);
+    ctx->radius_1_1 = (alpn_len == sizeof(ALPN_RADIUS_1_1) - 2 && !memcmp(alpn, &ALPN_RADIUS_1_1[1], alpn_len)) ? BISTATE_YES : BISTATE_NO;
+#ifndef SSL_CLIENT_HELLO_SUCCESS	// no SSL_CTX_set_client_hello_cb() (LibreSSL, BoringSSL): refuse after the handshake
+    if (ctx->alpn_offered != BISTATE_YES && !ctx->tls_psk_identity.txt && alpn_radius_1_1_only(ctx->realm)) {
+	reject_conn(ctx, "ALPN radius/1.1 required", __func__, __LINE__);
+	return;
+    }
+#endif
     if (ctx->sni_passed != BISTATE_YES) {
 	reject_conn(ctx, "SNI", __func__, __LINE__);
 	return;

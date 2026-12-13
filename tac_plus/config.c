@@ -1207,7 +1207,7 @@ int parse_user_profile_fmt(struct sym *sym, tac_user * user, char *fmt, ...)
     }
     va_end(ap);
     sym->in = sym->tin = s;
-    sym->len = sym->tlen = l;
+    sym->len = sym->tlen = l - 1;	// without the terminating NUL: sym_getchar() refuses a NUL
     return parse_user_profile(sym, user);
 }
 
@@ -3052,7 +3052,7 @@ int parse_user_profile_list(struct sym *sym, tac_user * user, enum token attribu
 {
     char *s = Xstrdup(list), *rest, *v;
     sym->in = sym->tin = s + strlen(s);
-    sym->len = sym->tlen = 1;
+    sym->len = sym->tlen = 0;
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
 	free(s);

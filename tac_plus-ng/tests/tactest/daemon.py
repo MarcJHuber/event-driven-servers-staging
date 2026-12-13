@@ -278,12 +278,13 @@ _features = {}
 
 
 def features_from_output(out):
-    """The feature set of a "tac_plus-ng -v" line: {"openssl", "openssl3", "dtls1.3", "ares", "crypto"}.
+    """The feature set of a "tac_plus-ng -v" line: {"openssl", "openssl3", "dtls1.3", "libressl", "ares", "crypto"}.
 
     "openssl" also covers LibreSSL builds: both print /OpenSSL or /LibreSSL
     after the version, and the EAP/TLS code is built against either.
     "openssl3": OpenSSL 3 or later (providers and property queries).
     "dtls1.3": OpenSSL 4.1 or later, the first version with DTLS 1.3.
+    "libressl": a LibreSSL build, without SSL_CTX_set_client_hello_cb().
     "crypto": WITH_CRYPTO (MS-CHAP, MS-MPPE keys); a build with SSL can omit it.
     """
     found = set()
@@ -296,6 +297,8 @@ def features_from_output(out):
             found.add("openssl3")
         if m and (int(m.group(1)), int(m.group(2))) >= (4, 1):
             found.add("dtls1.3")
+        if "/LibreSSL" in out:
+            found.add("libressl")
     if "/ARES" in out:
         found.add("ares")
     if "/CRYPTO" in out:
@@ -304,11 +307,12 @@ def features_from_output(out):
 
 
 def features(program="tac_plus-ng"):
-    """What the daemon binary was built with, from "<program> -v": {"openssl", "openssl3", "dtls1.3", "ares", "crypto"}.
+    """What the daemon binary was built with, from "<program> -v": {"openssl", "openssl3", "dtls1.3", "libressl", "ares", "crypto"}.
 
     "openssl" also means TLS and the RADIUS Message-Authenticator;
     "openssl3": OpenSSL 3 or later (providers and property queries);
     "dtls1.3": OpenSSL 4.1 or later, the first version with DTLS 1.3;
+    "libressl": LibreSSL, without SSL_CTX_set_client_hello_cb();
     "ares" (c-ares) means the DNS code (WITH_DNS); "crypto" means MS-CHAP and
     MS-MPPE keys (WITH_CRYPTO). "configure --minimum" leaves all of them out.
     """

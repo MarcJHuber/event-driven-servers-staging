@@ -282,6 +282,9 @@ void parse(struct sym *sym, enum token sc)
     sym_get(sym);
 }
 
+// each user of sym->buf sees it as a C string, so a NUL would silently cut the value
+#define NUL_IN_TEXT "The configuration cannot contain a NUL byte."
+
 static void sym_getchar(struct sym *sym)
 {
     if (sym->tlen < 1) {
@@ -298,6 +301,8 @@ static void sym_getchar(struct sym *sym)
 	if (!(*sym->tin & 0x80)) {
 	    sym->ch[0] = *sym->tin++;
 	    sym->tlen--;
+	    if (!sym->ch[0])
+		parse_error(sym, NUL_IN_TEXT);
 	    return;
 	}
 	if (sym->tlen > 1 && ((*sym->tin & 0xE0) == 0xC0) && (*(sym->tin + 1) & 0xC0) == 0x80)
@@ -529,6 +534,8 @@ static void getsym(struct sym *sym)
 			    report_cfg_error(LOG_INFO, ~0, "Unknown escape sequence '\\%c'", scc);
 			continue;
 		    }
+		    if (!sc)
+			parse_error(sym, NUL_IN_TEXT);
 		    buf_add(sym, sc);
 		    continue;
 		}
