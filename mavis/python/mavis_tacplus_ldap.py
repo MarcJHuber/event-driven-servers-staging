@@ -44,6 +44,7 @@ LDAP_HOSTS
 	Examples: "ldap01 ldap02", "ldaps://ads01:636 ldaps://ads02:636"
 	Each new connection tries the servers in this order, each one time.
 	If no server accepts the connection, the request gets a backend error.
+	The user binds use the server and address of the LDAP_USER connection only.
 
 LDAP_SCOPE
 	LDAP search scope (BASE, LEVEL, SUBTREE)
@@ -286,6 +287,9 @@ def ldap_connect(bind=True, server=None):
 		print(e, file=sys.stderr)
 		# closes the socket without an unbind request on a connection that can be in a failed TLS handshake
 		c.strategy.close()
+		# a failed open leaves the socket, and close() skips it
+		if c.socket is not None:
+			c.socket.close()
 		raise
 	return c
 
@@ -304,6 +308,7 @@ def user_bind(dn, password):
 			# the server can have closed the connection (a restart, an idle timeout): bind on a new one
 			print(e, file=sys.stderr)
 		user_conn.strategy.close()
+	# an error here closes conn too (backend_error()): the next request connects to LDAP_HOSTS again
 	user_conn = ldap_connect(bind=False, server=AddressServer(conn))
 	return user_conn.rebind(user=dn, password=password, read_server_info=False)
 

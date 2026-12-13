@@ -184,6 +184,8 @@ if (exists $ENV{'TLS_OPTIONS'}) {
 	}
 }
 $tls_options{'verify'} = 'require' unless exists $tls_options{'verify'};
+# an empty sslserver is not set: IO::Socket::SSL takes it so on ldaps://, StartTLS then checks no name
+delete $tls_options{'sslserver'} unless defined $tls_options{'sslserver'} && length $tls_options{'sslserver'};
 # Net::LDAP takes an unknown verify value as 'none'
 die "invalid TLS_OPTIONS: verify is not none, optional or require\n"
 	unless defined $tls_options{'verify'} && $tls_options{'verify'} =~ /^(?:none|optional|require)\z/i;
@@ -193,12 +195,13 @@ sub tls_name($) {
 	return $_[0] =~ m{^(?:\w+://)?\[([^\]]*)\]} ? (sslserver => $1) : ();
 }
 
-# Net::LDAP->new() for each URL until one answers; IO::Socket::SSL dies for a CA file it cannot read
+# Net::LDAP->new() for each URL until one answers, @args before TLS_OPTIONS; IO::Socket::SSL dies for a CA file it
+# cannot read
 sub ldap_connect {
 	my ($hosts, @args) = @_;
 	my $error = "no LDAP server";
 	for my $url (ref $hosts ? @$hosts : ($hosts)) {
-		my $ldap = eval { Net::LDAP->new($url, @args, tls_name($url), %tls_options) or do { $error = $@; undef } };
+		my $ldap = eval { Net::LDAP->new($url, tls_name($url), %tls_options, @args) or do { $error = $@; undef } };
 		return $ldap if $ldap;
 		$error = $@ if $@;
 	}
@@ -207,10 +210,10 @@ sub ldap_connect {
 	return undef;
 }
 
-# StartTLS on $ldap: the error, or undef; @name: sslserver for the certificate check (default: the host of $ldap)
+# StartTLS on $ldap: the error, or undef; @name: sslserver for the certificate check, before TLS_OPTIONS
 sub start_tls_error($@) {
 	my ($ldap, @name) = @_;
-	my $mesg = eval { $ldap->start_tls(@name ? @name : tls_name($ldap->host), %tls_options) };
+	my $mesg = eval { $ldap->start_tls(tls_name($ldap->host), %tls_options, @name) };
 	return $@ =~ s/\n\z//r unless $mesg;
 	return $mesg->code ? $mesg->error : undef;
 }
@@ -367,12 +370,21 @@ sub ldap_open(;$) {
 	my ($peer) = @_;
 	my @to = ($LDAP_HOSTS);
 	my @name;
+	if ($peer) {
+		# Net::LDAP drops the socket of a connection that the server closed
+		my $sock = $peer->socket;
+		unless ($sock && ($peer->scheme eq 'ldapi' || defined $sock->peerhost)) {
+			print STDERR "the connection to the LDAP server is closed\n";
+			$V[AV_A_USER_RESPONSE] = "No answer from LDAP backend.";
+			return undef;
+		}
+	}
 	if ($peer && $peer->scheme eq 'ldapi') {
 		@to = ($peer->uri);
 	} elsif ($peer) {
 		# the address, not the name, which can resolve to another one; the certificate check keeps the name
-		@name = (sslserver => $peer->host =~ s/^\[(.*)\]\z/$1/r);
-		# Net::LDAP->new() decodes %XX in the host, e.g. in the zone ID of an IPv6 address
+		@name = (sslserver => $tls_options{'sslserver'} // $peer->host =~ s/^\[(.*)\]\z/$1/r);
+		# Net::LDAP->new() decodes %XX in the host (the zone ID of an IPv6 address)
 		@to = ($peer->socket->peerhost =~ s/%/%25/gr, scheme => $peer->scheme, port => $peer->socket->peerport, @name);
 	}
 	my $conn = ldap_connect(@to, timeout=>$LDAP_CONNECT_TIMEOUT);
@@ -876,7 +888,12 @@ retry_once:
 			# user binds once (an OpenLDAP ppolicy grace login counts once, a ppolicy reset permits only the change)
 			# the server and the address of $ldap: the user exists there, and the group searches run there
 			$user_ldap = ldap_open($ldap);
-			goto fatal unless $user_ldap;
+			unless ($user_ldap) {
+				# the next request connects again, maybe to another server of LDAP_HOSTS
+				$ldap->disconnect;
+				$ldap = undef;
+				goto fatal;
+			}
 			if ($LDAP_SERVER_TYPE eq 'microsoft') {
 				# the old password: a bind, or the AD error of a correct password that must change (532, 773)
 				$mesg = $user_ldap->bind($authdn, password => $V[AV_A_PASSWORD]);

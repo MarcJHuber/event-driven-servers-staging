@@ -859,19 +859,28 @@ class StartTlsPeer:
 
 
 class DropPeer:
-    """An LDAP peer on ldap:// that accepts StartTLS and closes the connection after it found alice.
+    """An LDAP peer on ldap:// that accepts StartTLS (with ca) and closes the connection after it found alice.
 
     binds lists (DN, password, TLS) of each bind. A search with base "" gets an empty root DSE, a search for
-    inetOrgPerson gets alice, any other search gets no entry.
+    inetOrgPerson gets alice, any other search gets no entry. done: the search for alice also gets its result. path:
+    a Unix socket (ldapi://) instead of TCP.
     """
 
     ALICE = ber(0x64, ber(0x04, f"uid=alice,ou=people,{BASE}".encode()), ber(0x30))
 
-    def __init__(self, ca):
+    def __init__(self, ca=None, done=True, path=None):
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        self.context.load_cert_chain(*ca.server)
-        self.sock = socket.create_server(("127.0.0.1", 0))
-        self.url = f"ldap://127.0.0.1:{self.sock.getsockname()[1]}"
+        if ca:
+            self.context.load_cert_chain(*ca.server)
+        self.done = done
+        if path:
+            self.sock = socket.socket(socket.AF_UNIX)
+            self.sock.bind(path)
+            self.sock.listen()
+            self.url = "ldapi://" + urllib.parse.quote(path, safe="")
+        else:
+            self.sock = socket.create_server(("127.0.0.1", 0))
+            self.url = f"ldap://127.0.0.1:{self.sock.getsockname()[1]}"
         self.binds = []
         threading.Thread(target=self.accept, daemon=True).start()
 
@@ -910,8 +919,9 @@ class DropPeer:
                 elif tag == 0x63:  # search: base, scope, deref, size, time, types only, filter, attributes
                     entry = ber(0x64, ber(0x04), ber(0x30)) if not fields[0] else \
                         self.ALICE if b"inetOrgPerson" in fields[6] else b""
-                    conn.sendall((ber(0x30, msgid, entry) if entry else b"") +
-                                 ber(0x30, msgid, ber(0x65, StartTlsPeer.SUCCESS)))
+                    result = self.done or entry != self.ALICE
+                    done = ber(0x30, msgid, ber(0x65, StartTlsPeer.SUCCESS)) if result else b""
+                    conn.sendall((ber(0x30, msgid, entry) if entry else b"") + done)
                     if entry == self.ALICE:
                         return
                 elif tag == 0x77:  # extended: StartTLS
@@ -3768,7 +3778,8 @@ class SlapdStart(unittest.TestCase):
 
 
 class ExternalAsk:
-    """ask() for a back-end of the external protocol; a subclass sets COMMAND and USER_FILTER."""
+    """ask() for a back-end of the external protocol; a subclass sets COMMAND and USER_FILTER. ask() keeps the stderr of
+    the back-end in self.stderr."""
 
     def ask(self, slapd, requests, **options):
         """The answers of the back-end to requests, each a dict of attribute number and value."""
@@ -3776,6 +3787,7 @@ class ExternalAsk:
                "LDAP_PASSWD": "readerpw", "LDAP_FILTER": self.USER_FILTER, "LDAP_SKIP_STARTTLS": "1", **options}
         data = "".join("".join(f"{k} {v}\n" for k, v in {"0": "TACPLUS", **r}.items()) + "=\n" for r in requests)
         p = subprocess.run(self.COMMAND, input=data.encode(), capture_output=True, env=env, timeout=60, check=False)
+        self.stderr = p.stderr.decode("utf-8", "replace")
         answers, current = [], {}
         for line in p.stdout.decode("utf-8", "replace").splitlines():
             if line.startswith("="):
@@ -3795,6 +3807,68 @@ class LdapPerl(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTest
     COMMAND = (PERL, LDAP_PERL)
     USER_FILTER = "(&(objectClass=inetOrgPerson)(uid=%s))"
     SECOND_CONNECTION_AFTER = READER
+
+    def test_password_change_after_the_server_refuses_new_connections(self):
+        """The server of the first connection refuses the user connection of a password change: ERROR, and the next
+        request connects again, to the next server of LDAP_HOSTS."""
+        first, second = self.slapd(person("pia")), self.slapd(person("pia"))
+        # the proxy stops listening on the first bind as LDAP_USER and keeps that connection
+        proxy = BindProxy(first.port, READER, lambda: proxy.close())
+        self.addCleanup(proxy.close)
+        request = {"4": "pia", "8": "piapw", "50": "Newpw123", "49": "CHPW"}
+        answers = self.ask(types.SimpleNamespace(url=f"{proxy.url} {second.url}"), (request, request),
+                           LDAP_SKIP_GROUPOFNAMES="1", LDAP_SKIP_POSIXGROUP="1")
+        self.assertEqual([answer.get("6") for answer in answers], ["ERR", "ACK"], self.stderr)
+        # the socket of a refused connection has no raddr; the sockets of the two connections stay open until the exit
+        self.assertNotRegex(self.stderr, r"ResourceWarning: unclosed <socket\.socket (?:(?!raddr=)[^>])*>")
+
+    def test_password_change_user_connection_ignores_the_port_of_tls_options(self):
+        """A port in TLS_OPTIONS does not move the user connection of a password change away from the port of the URL,
+        which the first connection uses."""
+        first, other = self.slapd(person("pia")), self.slapd(person("pia"))
+        request = {"4": "pia", "8": "piapw", "50": "Newpw123", "49": "CHPW"}
+        (answer,) = self.ask(first, (request,), TLS_OPTIONS=f"port => {other.port}", LDAP_SKIP_GROUPOFNAMES="1",
+                             LDAP_SKIP_POSIXGROUP="1")
+        self.assertEqual(answer.get("6"), "ACK", self.stderr)
+        logs = []
+        for slapd in (first, other):
+            with open(slapd.log, errors="replace") as f:
+                logs.append("PASSMOD" in f.read())
+        self.assertEqual(logs, [True, False])
+
+    @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
+    def test_password_change_user_connection_checks_the_host_name(self):
+        """The user connection of a password change goes to the address of the first connection, but the certificate
+        check uses the host name of the URL (a certificate with DNS:localhost only), also with an empty or undefined
+        sslserver in TLS_OPTIONS."""
+        ca = self.ca()
+        cert, key = ca.issue("dns-only", "/O=tactest/CN=localhost", server=True, san="DNS:localhost")
+        cafile = f"cafile => {perl_string(ca.cert)}"
+        for starttls in (False, True):
+            slapd = self.slapd(person("pia"), tls=self.ldaps(ca, server=(cert, key)), starttls=starttls)
+            request = {"4": "pia", "8": "piapw", "50": "Newpw123", "49": "CHPW"}
+            for options in (cafile, f"{cafile}, sslserver => ''", f"{cafile}, sslserver => undef"):
+                with self.subTest(starttls=starttls, options=options):
+                    (answer,) = self.ask(types.SimpleNamespace(url=slapd.url.replace("127.0.0.1", "localhost")),
+                                         (request,), TLS_OPTIONS=options, LDAP_SKIP_STARTTLS="0",
+                                         LDAP_SKIP_GROUPOFNAMES="1", LDAP_SKIP_POSIXGROUP="1")
+                    self.assertEqual(answer.get("6"), "ACK", self.stderr)
+                    # the next change sets the old password again
+                    request = {**request, "8": request["50"], "50": request["8"]}
+
+    def test_password_change_after_the_server_closed_the_connection(self):
+        """The server closes the connection after the entry of the user search, before its result: a password change
+        gets ERROR, and the back-end does not exit (it answers the next request too). Over TCP and over ldapi://."""
+        # a short directory: the path of a Unix socket has a limit of about 100 bytes
+        ldapi_dir = tempfile.mkdtemp(prefix="ldapi-")
+        self.addCleanup(shutil.rmtree, ldapi_dir)
+        for path in (None, os.path.join(ldapi_dir, "s")):
+            with self.subTest(ldapi=bool(path)):
+                peer = DropPeer(done=False, path=path)
+                self.addCleanup(peer.stop)
+                request = {"4": "alice", "8": "alicepw", "50": "Newpw123", "49": "CHPW"}
+                answers = self.ask(peer, (request, request))
+                self.assertEqual([answer.get("6") for answer in answers], ["ERR", "ERR"], self.stderr)
 
     def test_authorize_only_passes_empty_credentials_to_the_next_backend(self):
         slapd = self.slapd()
@@ -4837,7 +4911,8 @@ class LdapPythonServerName(LdapHarness, DaemonTestCase):
 class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTests, LdapTests, DaemonTestCase):
     """mavis_tacplus_ldap.py; slapd with "security simple_bind=1" refuses simple binds without TLS."""
     CONFIG = None
-    COMMAND = (PYTHON, LDAP_PYTHON)
+    # ResourceWarning: a socket that the back-end did not close
+    COMMAND = (PYTHON, "-W", "always::ResourceWarning", LDAP_PYTHON)
     USER_FILTER = "(&(objectClass=inetOrgPerson)(uid={}))"
     SECOND_CONNECTION_AFTER = READER
     NO_CHECK = (("TLS_OPTIONS", "validate=ssl.CERT_NONE"),)
@@ -4869,6 +4944,9 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
     @unittest.skip("ldap3 takes no DN in an LDAP_HOSTS URL: the back-end exits at the start")
     def test_password_change_with_a_url_that_has_a_dn(self):
         pass
+
+    test_password_change_after_the_server_refuses_new_connections = (
+        LdapPerl.test_password_change_after_the_server_refuses_new_connections)
 
     def test_memberof_depth_limit_searches(self):
         """memberOf: the walk gives the groups of the last level it may give, but does not search their parents.
