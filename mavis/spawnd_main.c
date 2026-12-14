@@ -459,10 +459,22 @@ static void spawnd_listener_error(struct spawnd_context *ctx, int cur __attribut
 	logmsg("listener from inetd failed. Exiting.");
 	spawnd_exit(EX_TEMPFAIL);
     }
-    logmsg("listener [%s]:%d failed, binding it again", su_ntoa(&ctx->sa, buf, (socklen_t) sizeof(buf)), su_get_port(&ctx->sa));
     io_close(ctx->io, ctx->fn);
     ctx->fn = -1;
-    spawnd_bind_listener(ctx, -1);
+    // an error again soon after the last one comes back at once (no epoll watch left): retry as for a failed bind
+    if (io_now.tv_sec - ctx->error_time < 2) {
+	ctx->error_time = io_now.tv_sec;
+	if (ctx->retry_delay) {
+	    logmsg("listener [%s]:%d failed again. Will retry in %d seconds.", su_ntoa(&ctx->sa, buf, (socklen_t) sizeof(buf)),
+		   su_get_port(&ctx->sa), ctx->retry_delay);
+	    io_sched_add(common_data.io, ctx, (void *) spawnd_bind_listener, (time_t) ctx->retry_delay, (suseconds_t) 0);
+	} else
+	    logmsg("listener [%s]:%d failed again.", su_ntoa(&ctx->sa, buf, (socklen_t) sizeof(buf)), su_get_port(&ctx->sa));
+    } else {
+	ctx->error_time = io_now.tv_sec;
+	logmsg("listener [%s]:%d failed, binding it again", su_ntoa(&ctx->sa, buf, (socklen_t) sizeof(buf)), su_get_port(&ctx->sa));
+	spawnd_bind_listener(ctx, -1);
+    }
     spawnd_exit_if_unbound();
 }
 

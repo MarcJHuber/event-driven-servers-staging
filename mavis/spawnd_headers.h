@@ -119,6 +119,7 @@ struct spawnd_context {
     gid_t gid;
     mode_t mode;
     int retry_delay;
+    time_t error_time;		/* listener only, the last error */
     int keepcnt;
     int keepidle;
     int keepintvl;
