@@ -3924,7 +3924,7 @@ class SetenvType6Mt(DaemonTestCase):
 
 
 def regex_script(regexes):
-    return "script { %s }" % " ".join('if (user =~ "%s") permit' % r for r in regexes)
+    return "script { %s }" % " ".join('if (user =~ "%s") permit' % r.replace("\\", "\\\\") for r in regexes)
 
 
 # counts stay at most 255: musl regcomp() refuses larger ones (RE_DUP_MAX)
@@ -3949,6 +3949,9 @@ class PosixRegexSize(DaemonTestCase):
     MANY = REGEXES_OVER_THE_BUDGET
     NESTED = ["(" * 16000 + "a" + ")" * 16000]  # origin/main: the worker stops
     EMPTY_GROUPS = ["()" * 2000]                # size 0 before the fix: the worker grows by 63 MB
+    ASSERTIONS = [r"\b" * 32]                   # size 32 before the fix: the worker grows by 61 MB
+    REPEATED_ASSERTIONS = [r"(\b)*" * 10]       # size 20 before the fix: 0.45 s of CPU for each parse
+    OPTIONAL_COPIES = ["^(a?){0,200}"]          # size 401 before the fix: the worker grows by 47 MB
 
     def start(self):
         d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + """
@@ -3985,6 +3988,19 @@ class PosixRegexSize(DaemonTestCase):
 
     def test_empty_groups(self):
         self.assert_refused(self.EMPTY_GROUPS)
+
+    def test_assertions(self):
+        self.assert_refused(self.ASSERTIONS)
+
+    def test_repeated_assertion_groups(self):
+        self.assert_refused(self.REPEATED_ASSERTIONS)
+
+    def test_optional_copies_after_an_anchor(self):
+        self.assert_refused(self.OPTIONAL_COPIES)
+
+    def test_assertions_at_the_limit(self):
+        d, stub = self.start()
+        self.assertEqual(self.pap(d, stub, regex_script([r"\b" * 8, "^" * 16, r"(\b){0,8}ali", "^(a?){0,15}"])), "PASS")
 
     def test_regexes_at_the_limits(self):
         d, stub = self.start()

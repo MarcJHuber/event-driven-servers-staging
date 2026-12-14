@@ -642,6 +642,23 @@ class PosixRegexSize(unittest.TestCase):
         "empty groups": "()" * 501,
         "repeated empty group": "((()){0,250}){0,4}",
     }
+    # regex text for regcomp(); script() doubles each backslash for the quoted string
+    TOO_MANY_ASSERTIONS = {
+        "17 anchors": "^" * 17,
+        "word boundaries": r"\b" * 9,
+        "optional characters between": r"\ba?" * 9,
+        "alternatives": r"(\b|\B|\<|\>|^|$)" * 3,
+        "wide alternation": r"\b(%s)" % "|".join([r"\b"] * 8),
+        "bounded repetition": r"(\b){0,9}",
+        "optional copies that start with an assertion": r"\b(\ba){0,8}",
+        "open count from zero": r"(\b\b\b\b\ba\b\b\b\b\b){0,}",
+        "optional copies after an anchor": "^(a?){0,16}",
+        "empty choices after an anchor": "^" + "(()|())" * 16,
+        "repeated group": r"(\b)*",
+        "repeated group with a character": r"(a\b|)*",
+        "one or more": "(^|a)+",
+        "open count": r"(\b|a){2,}",
+    }
     ACCEPTED = {
         "at the limit": "^al(.{0,249}){0,4}$",
         "count": ".{0,255}",
@@ -650,16 +667,34 @@ class PosixRegexSize(unittest.TestCase):
         "optional group": "^(no[[:space:]])?shutdown[[:space:]]",
         "100 names": "^(%s)$" % "|".join("user%02d" % i for i in range(100)),
         "empty groups at the limit": "()" * 500,
+        "16 anchors": "^" * 16,
+        "8 word boundaries": r"\b" * 8,
+        "bounded repetition at the limit": r"(\b){0,8}",
+        "optional copies at the limit": "^(a?){0,15}",
+        "optional characters after an anchor": "^" + "a?" * 100,
+        "bounded count after an anchor": "^.{0,255}$",
+        "many short runs": r"(\b\B\b\B\b\B\b\Ba)" * 110,
+        "names with anchors": "|".join("^user%02d$" % i for i in range(100)),
+        "anchored group": "^(alice|bob)$",
+        "domain": r"^.*@example\.com$",
+        "word": r"\bshow\b",
+        "list item": "(^|,)admin(,|$)",
+        "word list": r"^(\bread[[:space:]]+|\bwrite[[:space:]]+|\badmin[[:space:]]+|\baudit[[:space:]]+)*$",
+        "repeated group with characters": r"(\ba|a\b)+",
     }
 
     def script(self, regexes):
         return self.HEAD + "\tprofile p {\n\t\tscript {\n%s\t\t}\n\t}\n}\n" % "".join(
-            '\t\t\tif (user =~ "%s") permit\n' % r for r in regexes)
+            '\t\t\tif (user =~ "%s") permit\n' % r.replace("\\", "\\\\") for r in regexes)
 
     def test_too_large(self):
         for name, regex in self.TOO_LARGE.items():
             with self.subTest(name):
                 ErrorLine.assert_error_line(self, {"main.cfg": self.script([regex])}, "main.cfg", 5, "too large")
+        for name, regex in self.TOO_MANY_ASSERTIONS.items():
+            with self.subTest(name):
+                ErrorLine.assert_error_line(self, {"main.cfg": self.script([regex])}, "main.cfg", 5,
+                                            "too large (more than 16 assertions or empty choices with no character between them)")
 
     def test_mavis_modules(self):
         for name, body in (("groups filter", '\tmavis module = groups {\n\t\tgroups filter = "%s"\n\t}\n'),
