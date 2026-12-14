@@ -303,6 +303,24 @@ class BackendFailedWithFallback(DaemonTestCase):
         self.assertEqual(r.status_name, "FAIL", r)
 
 
+class NotFoundAction(DaemonTestCase):
+    """mavis_tacplus_passwd.pl (an external module) gives a user that it does not find on with NFD; the stub knows it."""
+
+    CONFIG = None
+
+    def test_action(self):
+        passwd = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_passwd.pl")
+        for action, status, asked in (("continue", "PASS", 1), ("reject", "FAIL", 0)):
+            with self.subTest(action=action):
+                d = self.start_daemon(f'\tmavis module = external {{\n\t\taction not-found = {action}\n'
+                                      f'\t\texec = "{shutil.which("perl")}" "perl" "{passwd}"\n\t}}\n'
+                                      + Stub.module() + BACKEND + PERMIT)
+                Stub(d).set(users={"nosuchuser": {"password": "stubpw"}})
+                with d.connect() as c:
+                    r = c.pap("nosuchuser", "stubpw")
+                self.assertEqual((r.status_name, Stub(d).count("AUTH")), (status, asked), r)
+
+
 class Fallback(DaemonTestCase):
     """#98: after an ERROR from the backend a fallback-only user logs in with the local password.
 

@@ -296,6 +296,10 @@ RULES = {"MFA authorization": "profile = mfa permit", "INFO": "profile = shell p
 NOTFOUND_REJECT = "\t\taction not-found = reject\n"
 # a script in that sets ACK and gives the request on, as an earlier module that answers ACK and MAVIS_DOWN
 ACK_BEFORE = "\t\tscript in {{\n\t\t\tif ($$TACTYPE == {}) set $$RESULT = ACK\n\t\t}}\n"
+# a script in that sets NFD ("user not found") and gives the request on
+NFD_SCRIPT = ACK_BEFORE.replace("= ACK", "= NFD")
+# an earlier module that answers NFD and MAVIS_DOWN for one request type
+NFD_BEFORE = "\tmavis module = null {{\n" + NFD_SCRIPT + "\t}}\n"
 
 
 class Matrix:
@@ -316,21 +320,24 @@ class Matrix:
         self.row = self.ROW
         self.user = self.ROW.user or system_user()
 
-    def start(self, body, stub=True, script="", rule="permit"):
-        """stub: the stub back-end is the next module (True), the module before the back-end ("before"), or none."""
-        modules = self.row.module(self, script)
+    def start(self, body, stub=True, script="", rule="permit", before=""):
+        """stub: the stub back-end is the next module (True), the module before the back-end ("before"), or none.
+
+        before: more modules before the back-end.
+        """
+        modules = before + self.row.module(self, script)
         if stub:
             modules = Stub.module(childs=(1, 1)) + modules if stub == "before" else modules + Stub.module(childs=(1, 1))
         return self.start_daemon(modules + body + f"\truleset {{ rule {{ script {{ {rule} }} }} }}\n")
 
-    def send(self, name, users, pw, stub=True, script="", answer=None):
+    def send(self, name, users, pw, stub=True, script="", answer=None, before=""):
         """Start the daemon, send the request for each user; the replies and the new stub entries of each.
 
         answer: the result of the stub for this request type.
         """
         common, per_user, login = REQUESTS[name]
         d = self.start(common + "".join(per_user.format(user=u, pw=pw) for u in users), stub=stub, script=script,
-                       rule=RULES.get(name, "permit"))
+                       rule=RULES.get(name, "permit"), before=before)
         self.last_daemon = d
         if answer:
             Stub(d).set(result={name.split()[0]: answer})
@@ -395,6 +402,15 @@ class Matrix:
                                            answer=answer)
             with self.subTest("action not-found = reject", next_module=answer):
                 self.assertEqual((r.status_name, [e["in_result"] for e in entries]), (status, ["ACK"]), r)
+        # the same after an earlier NFD: the back-end does not get it, so only its own NFD (unknown_result) ends the chain
+        for answer, status in (("ACK", passed), ("NAK", "FAIL")):
+            for user, r, entries in self.send(name, [self.user, UNKNOWN], pw, answer=answer,
+                                              script=NOTFOUND_REJECT, before=NFD_BEFORE.format(tactype)):
+                with self.subTest("action not-found = reject after NFD", next_module=answer, user=user):
+                    if user == UNKNOWN and self.row.unknown_result == "NFD":
+                        self.assertEqual((r.status_name, entries), ("FAIL", []), r)
+                    else:
+                        self.assertEqual((r.status_name, [e["in_result"] for e in entries]), (status, [None]), r)
 
     def lookup(self, tactype):
         if tactype in self.row.lookups:
@@ -455,6 +471,59 @@ for _row in BACKENDS:
     _name = "Matrix_" + "".join(ch if ch.isalnum() else "_" for ch in _row.name)
     globals()[_name] = type(_name, (Matrix, DaemonTestCase), {"ROW": _row, "__doc__": _row.name})
 del _row, _name
+
+
+class RejectAfterAnEarlierNotFound(DaemonTestCase):
+    """mavis_tacplus_passwd.pl answers NFD for UNKNOWN; the module after it has "action not-found = reject"."""
+
+    CONFIG = None
+
+    def setUp(self):
+        if shadow_problem():
+            self.skipTest(shadow_problem())
+        super().setUp()
+
+    def test_only_the_own_nfd_ends_the_chain(self):
+        """mavis_tacplus_shadow.pl gives CHAP on without a result, and the stub decides; its own NFD ends AUTH."""
+        modules = passwd_module(self, "") + shadow_module(self, NOTFOUND_REJECT) + Stub.module(childs=(1, 1))
+        for name, status, results in (("CHAP", "PASS", [None]), ("AUTH", "FAIL", [])):
+            common, per_user, login = REQUESTS[name]
+            d = self.start_daemon(modules + common + per_user.format(user=UNKNOWN, pw=WRONG)
+                                  + "\truleset { rule { script { permit } } }\n")
+            Stub(d).set(result={name: "ACK"})
+            with d.connect() as c:
+                r = login(c, UNKNOWN, WRONG)
+            with self.subTest(name):
+                self.assertEqual((r.status_name, [e["in_result"] for e in Stub(d).requests(type=name)]), (status, results), r)
+
+    def test_the_own_script_nfd_reaches_the_back_end(self):
+        """An NFD that the "script in" of the reject module sets is its own: the back-end (the stub) gets it."""
+        d = self.start_daemon(Stub.module(childs=(1, 1), script=NOTFOUND_REJECT + NFD_SCRIPT.format("AUTH"))
+                              + REQUESTS["AUTH"][0] + "\truleset { rule { script { permit } } }\n")
+        Stub(d).set(result={"AUTH": "ACK"})
+        with d.connect() as c:
+            r = c.pap(UNKNOWN, WRONG)
+        self.assertEqual((r.status_name, [e["in_result"] for e in Stub(d).requests(type="AUTH")]), ("PASS", ["NFD"]), r)
+
+    def test_a_skipped_module_keeps_the_earlier_nfd(self):
+        """The script in of the reject module skips the module: the next module gets the earlier NFD."""
+        skip = "\t\tscript in {\n\t\t\tif ($$TACTYPE == AUTH) skip\n\t\t}\n"
+        d = self.start_daemon(NFD_BEFORE.format("AUTH") + Stub.module(script=NOTFOUND_REJECT + skip)
+                              + Stub.module(childs=(1, 1)) + REQUESTS["AUTH"][0]
+                              + "\truleset { rule { script { permit } } }\n")
+        Stub(d).set(result={"AUTH": "ACK"})
+        with d.connect() as c:
+            r = c.pap(UNKNOWN, WRONG)
+        self.assertEqual((r.status_name, [e["in_result"] for e in Stub(d).requests(type="AUTH")]), ("PASS", ["NFD"]), r)
+
+    def test_a_module_that_answers_at_once(self):
+        """The cache module (no TACACS+ table, so a miss) gives the earlier NFD on, and its reject ends the chain."""
+        d = self.start_daemon(passwd_module(self, "") + "\tmavis module = cache {\n" + NOTFOUND_REJECT + "\t}\n"
+                              + Stub.module(childs=(1, 1)) + REQUESTS["AUTH"][0] + "\truleset { rule { script { permit } } }\n")
+        Stub(d).set(result={"AUTH": "ACK"})
+        with d.connect() as c:
+            r = c.pap(UNKNOWN, WRONG)
+        self.assertEqual((r.status_name, Stub(d).count("AUTH")), ("FAIL", 0), r)
 
 
 class RadiusRows(unittest.TestCase):
