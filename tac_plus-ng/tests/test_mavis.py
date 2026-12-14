@@ -1289,18 +1289,47 @@ class CachedUserRealm(DaemonTestCase):
                                  [("INFO", "default", "ACK"), ("CHAP", "default", "ACK"),
                                   ("INFO", "dev", "ACK"), ("CHAP", "dev", "ACK")])
 
-    def test_inherited_chap_backends_report_errors(self):
+    def test_inherited_chap_backend_errors_fail(self):
+        """A CHAP or MS-CHAP backend error gives FAIL, also with "authentication fallback = permit"."""
         backends = [("chap", "chap", "CHAP")]
-        if "openssl" in features():
+        if "crypto" in features():
             backends.append(("ms-chap", "mschap", "MSCH"))
         for backend, method, auth_request in backends:
             for request in ("INFO", auth_request):
-                with self.subTest(backend=backend, request=request):
-                    d, stub = self.dev(f"\t{backend} backend = mavis\n", "")
-                    stub.set(users={"alice": {"password": "apw"}}, result={request: "ERROR"})
-                    with d.connect(listener="dev") as c:
-                        self.assertEqual(getattr(c, method)("alice", "apw").status_name, "ERROR")
-                    self.assertEqual([(e["realm"], e["result"]) for e in stub.requests(type=request)], [("dev", "ERROR")])
+                for fallback in ("", "\tauthentication fallback = permit\n"):
+                    with self.subTest(backend=backend, request=request, fallback=bool(fallback)):
+                        d, stub = self.dev(f"\t{backend} backend = mavis\n" + fallback, "")
+                        stub.set(users={"alice": {"password": "apw"}}, result={request: "ERROR"})
+                        with d.connect(listener="dev") as c:
+                            self.assertEqual(getattr(c, method)("alice", "apw").status_name, "FAIL")
+                        self.assertEqual([(e["realm"], e["result"]) for e in stub.requests(type=request)], [("dev", "ERROR")])
+
+    @needs_loopback_net
+    @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
+    def test_radius_chap_backend_error_ignores_authentication_fallback(self):
+        from tactest import radius
+        import hashlib
+
+        body = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + f"""
+\tinclude = "{DICTIONARY}"
+\tauthentication fallback = permit
+\tchap backend = mavis
+\tdevice radius-nas {{ address = {NAS} radius.key = {SECRET} }}
+\trealm dev {{ }}
+"""
+        d = self.start_daemon(body, listen={"radius": "realm = dev protocol = UDP"})
+        stub = Stub(d)
+        challenge = b"test challenge"
+        response = b"\x01" + hashlib.md5(b"\x01apw" + challenge).digest()
+        for request in ("INFO", "CHAP"):
+            with self.subTest(request=request):
+                stub.set(users={"alice": {"password": "apw"}}, result={request: "ERROR"})
+                req = radius.Packet(radius.ACCESS_REQUEST)
+                req.attributes = [(radius.USER_NAME, b"alice"), (3, response), (60, challenge)]
+                with d.radius(SECRET, listener="radius", source=NAS) as client:
+                    reply = client.exchange(req, message_authenticator=True)
+                self.assertEqual(reply.code, 52, reply)
+                self.assertEqual(reply.get(101), [struct.pack("!I", 506)])
 
     def test_chap_rejects_an_empty_challenge_for_a_local_password(self):
         d, _ = self.dev("\tuser alice { password chap = clear apw }\n", "")

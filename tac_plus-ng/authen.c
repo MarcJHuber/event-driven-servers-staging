@@ -762,7 +762,9 @@ static int set_rad_user(tac_session *session, char *info)
 static void chap_helper(tac_session *session, enum token *res, enum hint_enum *hint, char **resp)
 {
     if (session->mavisauth_res == S_error) {
-	*res = check_access(session, NULL, NULL, hint, resp);
+	// no authentication fallback for CHAP and MS-CHAP
+	*res = S_error;
+	*hint = hint_backend_error;
 	return;
     }
     if (session->user) {
@@ -892,9 +894,6 @@ static void do_chap(tac_session *session)
 
     char *resp = NULL;
     chap_helper(session, &res, &hint, &resp);
-
-    if (refuse_backend_error(session, res, info, hint))
-	return;
 
     authen_final(session, res, info, hint, resp, 0, NULL, 0);
 }
@@ -1786,7 +1785,9 @@ static int mschapv1_ntresp(u_char chal[MSCHAPv1_CHALLENGE_LEN], char *password, 
 static void mschap_helper(tac_session *session, enum token *res, enum hint_enum *hint, char **resp, u_char *nt_hash, int *nt_hash_set)
 {
     if (session->mavisauth_res == S_error) {
-	*res = check_access(session, NULL, NULL, hint, resp);
+	// no authentication fallback for CHAP and MS-CHAP
+	*res = S_error;
+	*hint = hint_backend_error;
 	return;
     }
     if (session->user) {
@@ -1849,9 +1850,6 @@ static void do_mschap(tac_session *session)
 
     char *resp = NULL;
     mschap_helper(session, &res, &hint, &resp, NULL, NULL);
-
-    if (refuse_backend_error(session, res, info, hint))
-	return;
 
     authen_final(session, res, info, hint, resp, 0, NULL, 0);
 }
