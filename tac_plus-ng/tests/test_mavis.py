@@ -1352,8 +1352,8 @@ class CachedUserRealm(DaemonTestCase):
     @needs_loopback_net
     def test_inherited_mschap_uses_the_ntlm_backend(self):
         perl = shutil.which("perl")
-        if not perl or "openssl" not in features():
-            self.skipTest("The MS-CHAP backend needs Perl and a build with OpenSSL")
+        if not perl or not {"crypto", "openssl"} <= features():
+            self.skipTest("The MS-CHAP backend needs Perl and a build with WITH_CRYPTO and OpenSSL")
         tests = os.path.dirname(os.path.dirname(tacacs.__file__))
         helper = self.scratch_file("ntlm_auth", f"#!{sys.executable}\n" + """
 import sys
