@@ -136,7 +136,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
     DebugIn(DEBUG_MAVIS);
     t = av_get(*ac, AV_A_TYPE);
     u = av_get(*ac, AV_A_USER);
-    if (strcmp(t, AV_V_TYPE_FTP)
+    if (!t || strcmp(t, AV_V_TYPE_FTP)
 	|| (strcasecmp(u, "ftp")
 	    && strcasecmp(u, "anonymous"))) {
 	Debug((DEBUG_MAVIS, "- %s = MAVIS_DOWN (no anon ftp)\n", __func__));
