@@ -58,6 +58,8 @@ LDAP_PYTHON = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_ldap.py")
 PYTHON = "/usr/bin/python3" if os.access("/usr/bin/python3", os.X_OK) else shutil.which("python3") or "python3"
 START_TIMEOUT = 10.0
 LDAP_OPT_X_TLS_PACKAGE = 0x6011  # from ldap.h
+LDAP_OPT_PROTOCOL_VERSION = 0x0011  # from ldap.h
+LDAP_OPT_NETWORK_TIMEOUT = 0x5005  # from ldap.h
 CLOSE_TIMEOUT = 5.0
 DAY = 86400
 
@@ -576,6 +578,64 @@ def libldap_tls_package():
     return package
 
 
+class Timeval(ctypes.Structure):
+    _fields_ = (("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_long))
+
+
+def libldap_address(addresses):
+    """The address that the libldap of ldapmavis-mt connects to for ldap://localhost, with a listener on each of
+    addresses (one port); None if it connects to none of them."""
+    for _ in range(20):
+        listeners = []
+        port = 0
+        try:
+            for addr in addresses:
+                listeners.append(socket.socket(socket.AF_INET6 if ":" in addr else socket.AF_INET))
+                listeners[-1].bind((addr, port))
+                listeners[-1].listen()
+                port = listeners[-1].getsockname()[1]
+            break
+        except OSError:
+            for s in listeners:
+                s.close()
+    else:
+        raise AssertionError(f"no port that is free on {addresses}")
+    lib = ctypes.CDLL(libldap())
+    lib.ldap_initialize.argtypes = (ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p)
+    lib.ldap_set_option.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
+    lib.ldap_simple_bind_s.argtypes = (ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p)
+    lib.ldap_unbind_ext_s.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+    ld = ctypes.c_void_p()
+    bind = None
+    try:
+        if lib.ldap_initialize(ctypes.byref(ld), f"ldap://localhost:{port}".encode()) != 0:
+            raise AssertionError("ldap_initialize failed")
+        version, timeout = ctypes.c_int(3), Timeval(5, 0)
+        lib.ldap_set_option(ld, LDAP_OPT_PROTOCOL_VERSION, ctypes.byref(version))
+        lib.ldap_set_option(ld, LDAP_OPT_NETWORK_TIMEOUT, ctypes.byref(timeout))
+        # the bind waits for an answer: the listener closes the connection, so the bind fails at once
+        bind = threading.Thread(target=lib.ldap_simple_bind_s, args=(ld, None, None))
+        bind.start()
+        ready, _, _ = select.select(listeners, [], [], 10)
+        found = None
+        if ready:
+            conn, _ = ready[0].accept()
+            conn.close()
+            found = ready[0].getsockname()[0]
+        bind.join(10)
+        if bind.is_alive():
+            raise AssertionError("the bind of the libldap probe did not end")
+        return found
+    finally:
+        # closed listeners end a bind that waits; no unbind while the bind thread can still use ld
+        for s in listeners:
+            s.close()
+        if bind:
+            bind.join(10)
+        if ld and not (bind and bind.is_alive()):
+            lib.ldap_unbind_ext_s(ld, None, None)
+
+
 class Slapd:
     """slapd on 127.0.0.1, configuration and database in directory/"slapd data" (the blank tests the quoting)."""
 
@@ -1044,6 +1104,50 @@ class HoldingProxy:
                 if msgid not in state["ids"]:
                     client.sendall(data)
         client.close()
+
+
+class BindProxy:
+    """A TCP proxy to slapd on 127.0.0.1:port that calls before() before it sends on the first bind request of dn.
+
+    The proxy listens on addr:listen (listen 0: a free port).
+    """
+
+    def __init__(self, port, dn, before, addr="127.0.0.1", listen=0):
+        self.upstream = ("127.0.0.1", port)
+        self.dn = dn.encode()
+        self.before = before
+        family = socket.AF_INET6 if ":" in addr else socket.AF_INET
+        self.sock = socket.create_server((addr, listen), family=family)
+        self.port = self.sock.getsockname()[1]
+        self.url = f"ldap://127.0.0.1:{self.port}"
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def close(self):
+        # shutdown() ends the accept() of the thread; close() alone does not on Linux
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+    def accept(self):
+        while True:
+            try:
+                client, _ = self.sock.accept()
+            except OSError:
+                return
+            server = socket.create_connection(self.upstream)
+            threading.Thread(target=self.to_server, args=(client, server), daemon=True).start()
+            threading.Thread(target=StartTlsProxy.copy, args=(server, client), daemon=True).start()
+
+    def to_server(self, client, server):
+        while (m := ldap_message(client)) is not None:
+            data, _, op = m
+            if op == 0x60 and self.dn in data and self.before:     # BindRequest
+                self.before()
+                self.before = None
+            server.sendall(data)
+        server.close()
 
 
 class StartTlsProxy:
@@ -3024,6 +3128,80 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
         request = {"4": "alice", "8": "mustchange", "50": "Newpass1", "42": ":chpw:", "49": "CHPW", "6": "ERR"}
         (answer,) = self.ask(None, (request,), url=peer.url, LDAP_FILTER=None, LDAP_TACMEMBER="tacacsMember")
         self.assertEqual((answer.get("6"), answer.get("47")), ("ACK", '"ops"'), answer)
+
+    def change_after_a_server_comes_back(self, first_addr="127.0.0.1", proxy_addr="127.0.0.1", localhost=False):
+        """A password change of pia; the answer and the slapd logs of the first and the second server.
+
+        The first server (at first_addr) is down when the back-end connects. The proxy to the second server (at
+        proxy_addr) starts it before it sends on the user bind, so it is up when the group search connects. On the
+        first server pia is in the posixGroup pia-first, on the second one in pia-second. LDAP_HOSTS: the first server,
+        then the proxy; localhost: the URL ldap://localhost with the one port of the first server and the proxy.
+        """
+        def pia(group):
+            return person("pia") + (f"\ndn: cn={group},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {group}\n"
+                                    "gidNumber: 1020\nmemberUid: pia\n")
+        second = self.slapd(pia("pia-second"))
+        first = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))),
+                      pia("pia-first"), addr=first_addr)
+        self.addCleanup(first.stop)
+
+        def start_first():
+            holder.close()
+            first.start(port)
+        # a bound socket without listen() refuses connections and keeps the port from the back-end
+        for _ in range(20):
+            holder = socket.socket(socket.AF_INET6 if ":" in first_addr else socket.AF_INET)
+            self.addCleanup(holder.close)
+            holder.bind((first_addr, 0))
+            port = holder.getsockname()[1]
+            try:
+                proxy = BindProxy(second.port, f"uid=pia,ou=people,{BASE}", start_first, proxy_addr,
+                                  port if localhost else 0)
+                break
+            except OSError:
+                holder.close()
+        else:
+            raise AssertionError(f"no port that is free on {first_addr} and {proxy_addr}")
+        self.addCleanup(proxy.close)
+        url = f"ldap://localhost:{port}" if localhost else f"ldap://127.0.0.1:{port} {proxy.url}"
+        request = {"4": "pia", "8": "piapw", "50": "Newpw123", "49": "CHPW"}
+        (answer,) = self.ask(None, (request,), url=url, LDAP_SKIP_GROUPOFNAMES="1")
+        logs = []
+        for slapd in (first, second):
+            with open(slapd.log, errors="replace") as f:
+                logs.append(f.read())
+        return answer, logs
+
+    def assert_groups_of_the_server_of_the_user_bind(self, answer, logs):
+        self.assertEqual((answer.get("6"), answer.get("47")), ("ACK", '"pia-second"'), answer)
+        # the start of slapd checks the port with a connection without a request: count the binds
+        self.assertEqual([(" BIND " in log, "PASSMOD" in log) for log in logs], [(False, False), (True, True)])
+
+    def test_password_change_groups_of_the_server_of_the_user_bind(self):
+        """A password change searches the groups on the server of the user bind, not on the first one of LDAP_HOSTS."""
+        self.assert_groups_of_the_server_of_the_user_bind(*self.change_after_a_server_comes_back())
+
+    def test_password_change_groups_of_the_address_of_the_user_bind(self):
+        """LDAP_HOSTS names one host with two addresses: the group search of a password change uses the address of the
+        user bind, not the first address that answers."""
+        addresses = list(dict.fromkeys(a[4][0] for a in socket.getaddrinfo("localhost", None, type=socket.SOCK_STREAM)))
+        if sorted(addresses) != ["127.0.0.1", "::1"] or not ipv6_available():
+            self.skipTest(f"localhost is {addresses}, not 127.0.0.1 and ::1, or ::1 is not available")
+        # the first choice of libldap, not of the Python resolver, gets the server that comes back
+        first = libldap_address(addresses)
+        other = next((a for a in addresses if a != first), None)
+        if first is None or libldap_address([other]) != other:
+            self.skipTest(f"the libldap of ldapmavis-mt does not connect to both {addresses} of localhost")
+        self.assert_groups_of_the_server_of_the_user_bind(
+            *self.change_after_a_server_comes_back(first, other, localhost=True))
+
+    def test_password_change_with_a_url_that_has_a_dn(self):
+        """An LDAP_HOSTS URL with an escaped DN: the group search of a password change connects with it too."""
+        slapd = self.slapd(person("pia") + f"\ndn: cn=pia-g,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: pia-g\n"
+                           "gidNumber: 1020\nmemberUid: pia\n")
+        request = {"4": "pia", "8": "piapw", "50": "Newpw123", "49": "CHPW"}
+        (answer,) = self.ask(None, (request,), url=slapd.url + "/" + BASE.replace(",", "%2C"), LDAP_SKIP_GROUPOFNAMES="1")
+        self.assertEqual((answer.get("6"), answer.get("47")), ("ACK", '"pia-g"'), answer)
 
     def test_refused_password_change_is_final(self):
         """A password change with a wrong old password: NAK and MAVIS_FINAL, so no next module gets the request."""

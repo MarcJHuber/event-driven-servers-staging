@@ -19,6 +19,9 @@
 #include <ctype.h>
 #include <limits.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <netinet/in.h>
 #ifdef WITH_PCRE2
 #include "misc/mypcre2.h"
 #endif
@@ -215,12 +218,74 @@ static int LDAP_starttls(LDAP *ldap)
     return rc;
 }
 
-static int LDAP_init(LDAP **ldap, int *capabilities)
+// the address of the server of a connection (LDAP_OPT_CONNECT_CB); known 0: no open connection
+struct peer {
+    struct sockaddr_storage addr;
+    int known;
+};
+
+static int same_address(const struct sockaddr *a, const struct sockaddr *b)
+{
+    if (a->sa_family != b->sa_family)
+	return 0;
+    if (a->sa_family == AF_INET) {
+	const struct sockaddr_in *x = (const struct sockaddr_in *) a, *y = (const struct sockaddr_in *) b;
+	return x->sin_port == y->sin_port && x->sin_addr.s_addr == y->sin_addr.s_addr;
+    }
+    if (a->sa_family == AF_INET6) {
+	const struct sockaddr_in6 *x = (const struct sockaddr_in6 *) a, *y = (const struct sockaddr_in6 *) b;
+	return x->sin6_port == y->sin6_port && x->sin6_scope_id == y->sin6_scope_id
+	    && !memcmp(&x->sin6_addr, &y->sin6_addr, sizeof(x->sin6_addr));
+    }
+    if (a->sa_family == AF_UNIX)
+	return !strncmp(((const struct sockaddr_un *) a)->sun_path, ((const struct sockaddr_un *) b)->sun_path,
+			sizeof(((const struct sockaddr_un *) a)->sun_path));
+    return 0;
+}
+
+// the user connection: keep the address of its server
+static int peer_keep(LDAP *ld __attribute__((unused)), Sockbuf *sb __attribute__((unused)),
+		     LDAPURLDesc *srv __attribute__((unused)), struct sockaddr *addr, struct ldap_conncb *ctx)
+{
+    struct peer *p = ctx->lc_arg;
+    size_t len = addr->sa_family == AF_INET ? sizeof(struct sockaddr_in) : addr->sa_family == AF_INET6
+	? sizeof(struct sockaddr_in6) : addr->sa_family == AF_UNIX ? sizeof(struct sockaddr_un) : 0;
+    memcpy(&p->addr, addr, len);
+    p->known = len > 0;
+    return 0;
+}
+
+static void peer_drop(LDAP *ld __attribute__((unused)), Sockbuf *sb __attribute__((unused)), struct ldap_conncb *ctx)
+{
+    ((struct peer *) ctx->lc_arg)->known = 0;
+}
+
+// a second connection: only to the address of the user connection; libldap tries the next address or server
+static int peer_same(LDAP *ld __attribute__((unused)), Sockbuf *sb __attribute__((unused)),
+		     LDAPURLDesc *srv __attribute__((unused)), struct sockaddr *addr, struct ldap_conncb *ctx)
+{
+    struct peer *p = ctx->lc_arg;
+    return p->known && same_address((struct sockaddr *) &p->addr, addr) ? 0 : -1;
+}
+
+static void peer_none(LDAP *ld __attribute__((unused)), Sockbuf *sb __attribute__((unused)),
+		      struct ldap_conncb *ctx __attribute__((unused)))
+{
+}
+
+// cb: NULL, or a connect callback for the connection (see struct peer)
+static int LDAP_init(LDAP **ldap, struct ldap_conncb *cb, int *capabilities)
 {
     int rc = ldap_initialize(ldap, ldap_url);
     if (rc != LDAP_SUCCESS) {
 	fprintf(stderr, "%d: %s\n", __LINE__, ldap_err2string(rc));
 	return rc;
+    }
+    if (cb && ldap_set_option(*ldap, LDAP_OPT_CONNECT_CB, cb) != LDAP_OPT_SUCCESS) {
+	fprintf(stderr, "%d: LDAP_OPT_CONNECT_CB: %s\n", __LINE__, ldap_err2string(LDAP_NO_MEMORY));
+	ldap_unbind_ext_s(*ldap, NULL, NULL);
+	*ldap = NULL;
+	return LDAP_NO_MEMORY;
     }
 
     int idle_timeout = 300;  // 5 minutes of total silence before probing
@@ -1287,7 +1352,11 @@ static void *run_thread(void *arg)
 {
     av_ctx *ac = (av_ctx *) arg;
     LDAP *ldap = NULL;
-    if (LDAP_SUCCESS != LDAP_init(&ldap, &capabilities)) {
+    // the group searches of a password change connect to this server too: the user binds and changes the password here
+    struct peer peer = {.known = 0 };
+    struct ldap_conncb keep = {.lc_add = peer_keep,.lc_del = peer_drop,.lc_arg = &peer };
+    struct ldap_conncb same = {.lc_add = peer_same,.lc_del = peer_none,.lc_arg = &peer };
+    if (LDAP_SUCCESS != LDAP_init(&ldap, &keep, &capabilities)) {
 	// ldap_initialize() may have succeeded, and a failed bind keeps the connection open
 	if (ldap)
 	    ldap_unbind_ext_s(ldap, NULL, NULL);
@@ -1499,7 +1568,7 @@ static void *run_thread(void *arg)
 	int search_rc = LDAP_SUCCESS;	// not rc: that one holds the result of the user bind
 	int backend_error = 0;	// of the bind or a group search below, not a RESULT of the request
 	if (read_groups && is_chpw && as_user && walk)
-	    search_rc = LDAP_init(&search, &capabilities);
+	    search_rc = LDAP_init(&search, &same, &capabilities);
 	else if (read_groups && is_auth && !(is_chpw && as_user) && (walk || is_chpw))	// the AD change after "must change" too
 	    search_rc = LDAP_bind(ldap, ldap_dn, ldap_pw);
 	if (search_rc != LDAP_SUCCESS) {
@@ -1828,7 +1897,7 @@ int main(int argc, char **argv __attribute__((unused)))
     }
 
     LDAP *ldap = NULL;
-    int result = LDAP_init(&ldap, &capabilities);
+    int result = LDAP_init(&ldap, NULL, &capabilities);
     if (result)
 	fprintf(stderr, "%d: %s\n", __LINE__, ldap_err2string(result));
 
