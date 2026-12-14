@@ -204,6 +204,8 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         bob = "\tuser bob {\n\t\tpassword login = clear bobpw\n\t\tpassword pap = login\n\t}\n"
         policy = POLICY.replace("\tuser alice {", bob + "\tuser alice {")
         d = self.start_daemon(policy, udp=True)
+        for pid in d.workers():     # the reload retires the worker: it exits after its last context
+            d.baseline.forget(pid)
         c = self.radius(SECRET, daemon=d, source=NAS)
         self.assertEqual(self.welcome(c), [b"welcome"])
         self.assertEqual(c.access_request("bob", "bobpw", message_authenticator=True).code_name, "Access-Accept")
