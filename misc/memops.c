@@ -308,7 +308,7 @@ void *mem_copy(mem_t * m, void *p, size_t len)
     return b;
 }
 
-void mem_add_free(mem_t * m, void *freefun, void *p)
+void mem_add_free(mem_t * m, void (*freefun)(void *), void *p)
 {
     if (m) {
 	if (!(m->arr_count % 16))

@@ -46,6 +46,13 @@ struct scm_data_udp {
 };
 
 int scm_send_msg(int, struct scm_data *, int);
+// SCM_DONE (one user ended) and SCM_DYING. When the socket is full, they wait and a timer sends them. 0: sent or waiting, -1: spawnd is gone.
+int scm_send_done(int);
+int scm_send_dying(int);
+// A full socket is not an error. 0: sent or full, -1: spawnd is gone.
+int scm_send_keepalive(int);
+// The socket to spawnd closes: forget the messages that wait, and send no more.
+void scm_spawnd_closed(void);
 int scm_recv_msg(int, struct scm_data_accept *, size_t, int *);
 int fakescm_send_msg(int, struct scm_data *, int);
 int fakescm_recv_msg(int, struct scm_data_accept *, size_t, int *);

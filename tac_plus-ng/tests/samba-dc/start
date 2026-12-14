@@ -16,7 +16,14 @@ password=Tt1-$(openssl rand -hex 12)
 # a failed start removes its container; a signal must also run the EXIT trap
 trap 'docker rm -f "$name" >/dev/null 2>&1 || :' EXIT
 trap 'exit 1' HUP INT TERM
-docker run -d --name "$name" --hostname dc1 -e ADMIN_PASSWORD="$password" -p 127.0.0.1::636 "$image" >/dev/null
+# CI: docker run can fail before the container starts, when systemd reloads (apt-get install runs at the same time)
+for try in 1 2 3; do
+	docker run -d --name "$name" --hostname dc1 -e ADMIN_PASSWORD="$password" -p 127.0.0.1::636 "$image" >/dev/null && break
+	[ $try = 3 ] && exit 1
+	echo "start: docker run failed, try again in 10 s" >&2
+	docker rm -f "$name" >/dev/null 2>&1 || :
+	sleep 10
+done
 port=$(docker port "$name" 636/tcp | sed -n 's/^127\.0\.0\.1://p')
 i=0
 # s_client -timeout is for DTLS only: a listener that accepts but does not answer the handshake would block it

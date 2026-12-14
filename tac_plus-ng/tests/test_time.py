@@ -10,6 +10,7 @@ import calendar
 import time
 import unittest
 
+from tactest import detect
 from test_policy import USER, PolicyTestCase, shell_profile
 
 UUCP_DAYS = ("Su", "Mo", "Tu", "We", "Th", "Fr", "Sa")
@@ -108,6 +109,29 @@ class TimeRanges(PolicyTestCase):
         self.assertEqual(self.holds_at([
             ("range", f'"Any{start}-{end}"'),
         ]), ["range"])
+
+    def test_user_with_two_time_entries(self):
+        """Two "time" entries of a user share one time table: both hold, also after a reload."""
+        names = ("always", "every-day")
+        lines = "".join("\t\t\t\tif (time == %s) set tactest-%s = yes\n" % (name, name) for name in names)
+        user = USER.replace("\t\tpassword pap = login\n", """\t\tpassword pap = login
+		time always { "* * * * *" }
+		time every-day { "Any" }
+		profile { script {
+			if (service == shell) {
+%s				permit
+			}
+		} }
+""" % lines)
+        d = self.daemon = self.start_daemon(user + "\truleset {\n\t\trule { script { permit } }\n\t}\n")
+        self.assertEqual(self.holds(), ["always", "every-day"])
+        retired = d.workers()
+        d.reload()
+        self.assertEqual(self.holds(), ["always", "every-day"])
+        # the reload retired the first worker: it exits when the test closes the first connection
+        d.baseline = detect.Baseline(d, since=d.baseline)
+        for pid in retired:
+            d.baseline.forget(pid)
 
 
 if __name__ == "__main__":

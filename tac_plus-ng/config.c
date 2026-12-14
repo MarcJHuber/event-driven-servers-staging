@@ -432,6 +432,20 @@ void complete_realm(tac_realm *r)
 	RS(default_host->type6key, NULL);
 	RS(default_host->tacngkey, NULL);
 	RS(tls_psk_key_exchange, S_unknown);
+	RS(eap, TRISTATE_DUNNO);
+	RS(eap_cert, NULL);
+	RS(eap_key, NULL);
+	RS(eap_cafile, NULL);
+	RS(eap_pass, NULL);
+	/* A realm with its own eap {} block must not inherit the lab-only
+	   identity settings of its parent; apply the method defaults instead. */
+	if (!r->eap_config) {
+	    RS(eap_identity_source, S_unknown);
+	    RS(eap_verify_client, -1);
+	}
+	RS(eap_timeout, -1);
+	RS(eap_max_message, -1);
+	RS(eap_max_sessions, -1);
 
 	if (!r->crl_basedir.txt) {
 	    r->crl_basedir.txt = rp->crl_basedir.txt;
@@ -536,6 +550,83 @@ void complete_realm(tac_realm *r)
 	}
 	if (!has_key)		// a child without a certificate of its own takes the TLS setup error of its parent
 	    r->tls_failed |= rp->tls_failed;
+    }
+    if (r->eap == TRISTATE_YES) {
+	if (r->eap_verify_client < 0)
+	    r->eap_verify_client = 1;
+	if (r->eap_identity_source == S_unknown)
+	    r->eap_identity_source = S_cert_cn;
+	if (r->eap_timeout < 0)
+	    r->eap_timeout = EAP_DEFAULT_TIMEOUT;
+	if (r->eap_max_message < 0)
+	    r->eap_max_message = EAP_DEFAULT_MAX_MESSAGE;
+	if (r->eap_max_sessions < 0)
+	    r->eap_max_sessions = EAP_DEFAULT_MAX_SESSIONS;
+
+	if (r->eap_timeout <= 0 || r->eap_max_message < 4 ||
+	    r->eap_max_message > 65535 || r->eap_max_sessions <= 0) {
+	    report_cfg_error(LOG_ERR, ~0,
+		   "%s: realm %s: invalid EAP timeout/max-message/max-sessions",
+		   common_data.conffile, r->name.txt);
+	    exit(EX_SOFTWARE);
+	}
+#ifndef WITH_CRYPTO
+	/* eap_add_mppe() is compiled out without crypto, so the success
+	   path cannot attach MS-MPPE-Recv-Key/Send-Key. Accept the build,
+	   but make the limitation visible at startup and with -P. */
+	report_cfg_error(LOG_WARNING, ~0,
+		   "%s: realm %s: EAP configured without crypto support; EAP-Success will not carry MS-MPPE keys (not recommended)",
+		   common_data.conffile, r->name.txt);
+#endif
+	if (!r->eap_cert || !r->eap_key) {
+	    report_cfg_error(LOG_ERR, ~0,
+			   "%s: realm %s: EAP requires cert-file and key-file",
+			   common_data.conffile, r->name.txt);
+	    exit(EX_SOFTWARE);
+	}
+	if (r->eap_verify_client && !r->eap_cafile) {
+	    report_cfg_error(LOG_ERR, ~0,
+			   "%s: realm %s: EAP verify-client requires ca-file",
+			   common_data.conffile, r->name.txt);
+	    exit(EX_SOFTWARE);
+	}
+	if (r->eap_verify_client && r->eap_identity_source == S_eap_identity) {
+	    report_cfg_error(LOG_ERR, ~0,
+		   "%s: realm %s: eap-identity-source = eap-identity requires verify-client = no (RFC 5216 2.2)",
+		   common_data.conffile, r->name.txt);
+	    exit(EX_SOFTWARE);
+	}
+	if (!r->eap_verify_client &&
+	    r->eap_identity_source != S_eap_identity) {
+	    report_cfg_error(LOG_ERR, ~0,
+		   "%s: realm %s: EAP verify-client = no requires eap-identity-source = eap-identity",
+		   common_data.conffile, r->name.txt);
+	    exit(EX_SOFTWARE);
+	}
+	if (!r->eap_verify_client)
+	    report_cfg_error(LOG_WARNING, ~0,
+		   "%s: realm %s: EAP identity is unauthenticated (lab use only)",
+		   common_data.conffile, r->name.txt);
+
+	/* Realms are never freed in this daemon: the configuration is read
+	   once at startup, and a reload restarts the daemon process, so the
+	   OS reclaims eap_sessions/eap_tls. In-flight EAP state is lost
+	   across a reload. */
+	if (!r->eap_sessions)
+	    r->eap_sessions = RB_tree_new(eap_session_cmp, eap_session_free);
+
+	/* Parse-only validates syntax, not certificate files: the EAP sample
+	   and good-eap.cfg must pass -P without generated certificates.
+	   Production startup fails fatally when the SSL_CTX cannot be made. */
+	if (!common_data.parse_only) {
+	    r->eap_tls = eap_ssl_init(r);
+	    if (!r->eap_tls) {
+		report_cfg_error(LOG_ERR, ~0,
+			   "%s: realm %s: EAP TLS initialization failed",
+			   common_data.conffile, r->name.txt);
+		exit(EX_SOFTWARE);
+	    }
+	}
     }
 #endif
     if (r->realms) {
@@ -696,6 +787,10 @@ static tac_realm *new_realm(char *name, tac_realm *parent)
 	":TLS_CHACHA20_POLY1305_SHA256" //
 	":TLS_AES_128_GCM_SHA256";
     r->tls_min_version = -1;	// by aaa.protocol of the listener, see tls_min_version() in main.c
+    r->eap_verify_client = -1;
+    r->eap_timeout = -1;
+    r->eap_max_message = -1;
+    r->eap_max_sessions = -1;
 #endif
 
     if (parent) {
@@ -1426,17 +1521,18 @@ static int parse_script_order(struct sym *sym)
 static void parse_enable(struct sym *, mem_t *, struct pwdat **, tac_host *);
 
 #ifdef WITH_SSL
+// NULL for an empty protocol name (also an empty list, or a comma at the start or end) or a name of more than 255 bytes
 static u_char *str2protocollist(char *in, size_t *outlen)
 {
     *outlen = strlen(in) + 1;
     u_char *out = calloc(1, *outlen);
     u_char *outp = out;
 
-    while (*in) {
+    for (;;) {
 	char *inp = in;
 	while (*inp && *inp != ',')
 	    inp++;
-	if (inp - in > 255) {
+	if (inp == in || inp - in > 255) {
 	    free(out);
 	    *outlen = 0;
 	    return NULL;
@@ -1444,8 +1540,9 @@ static u_char *str2protocollist(char *in, size_t *outlen)
 	*outp++ = (u_char) (inp - in);
 	while (in != inp)
 	    *outp++ = *in++;
-	if (*in)
-	    in++;
+	if (!*in)
+	    break;
+	in++;
     }
     return out;
 }
@@ -2284,6 +2381,126 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    r->default_host->haproxy_autodetect = parse_tristate(sym);
 	    continue;
 #if defined(WITH_SSL)
+	case S_eap:
+	    sym_get(sym);
+	    if (sym->code == S_equal) {
+		sym_get(sym);
+		r->eap = parse_bool(sym) ? TRISTATE_YES : TRISTATE_NO;
+		continue;
+	    }
+	    parse(sym, S_openbra);
+	    r->eap = TRISTATE_YES;
+	    r->eap_config = 1;
+	    while (sym->code != S_closebra) {
+		switch (sym->code) {
+		case S_eap_method:
+		    sym_get(sym);
+		    parse(sym, S_equal);
+		    parse(sym, S_tls);
+		    break;
+		case S_cert_file:
+		    sym_get(sym);
+		    parse(sym, S_equal);
+		    r->eap_cert = confdir_strdup(sym->buf);
+		    if (!r->eap_key)
+			r->eap_key = r->eap_cert;
+		    sym_get(sym);
+		    break;
+		case S_key_file:
+		    sym_get(sym);
+		    parse(sym, S_equal);
+		    r->eap_key = confdir_strdup(sym->buf);
+		    sym_get(sym);
+		    break;
+		case S_cafile:
+		    sym_get(sym);
+		    parse(sym, S_equal);
+		    r->eap_cafile = confdir_strdup(sym->buf);
+		    sym_get(sym);
+		    break;
+		case S_passphrase:
+		    sym_get(sym);
+		    parse(sym, S_equal);
+		    r->eap_pass = strdup(sym->buf);
+		    sym_get(sym);
+		    break;
+		case S_verify_client:
+		    sym_get(sym);
+		    parse(sym, S_equal);
+		    r->eap_verify_client = parse_bool(sym);
+		    continue;
+		case S_eap_identity_source:
+		    sym_get(sym);
+		    parse(sym, S_equal);
+		    switch (sym->code) {
+		    case S_cert_cn:
+			r->eap_identity_source = S_cert_cn;
+			break;
+		    case S_cert_san:
+			r->eap_identity_source = S_cert_san;
+			break;
+		    case S_eap_identity:
+			r->eap_identity_source = S_eap_identity;
+			break;
+		    default:
+			parse_error(sym, "Expected cert-cn, cert-san, or eap-identity");
+		    }
+		    sym_get(sym);
+		    continue;
+		case S_timeout:
+		    sym_get(sym);
+		    parse(sym, S_equal);
+		    {
+			unsigned int line = sym->line;
+			int timeout = parse_seconds(sym);
+
+			if (timeout < 1) {
+			    sym->line = line;
+			    parse_error(sym, "EAP timeout must be at least 1 second");
+			}
+			r->eap_timeout = timeout;
+		    }
+		    continue;
+		case S_max_message:
+		    sym_get(sym);
+		    parse(sym, S_equal);
+		    {
+			unsigned int line = sym->line;
+			int max_message = parse_int(sym);
+
+			if (max_message < 4 || max_message > 65535) {
+			    sym->line = line;
+			    parse_error(sym, "EAP max-message must be between 4 and 65535");
+			}
+			r->eap_max_message = max_message;
+		    }
+		    continue;
+		case S_max_sessions:
+		    sym_get(sym);
+		    parse(sym, S_equal);
+		    {
+			unsigned int line = sym->line;
+			int max_sessions = parse_int(sym);
+
+			if (max_sessions < 1) {
+			    sym->line = line;
+			    parse_error(sym, "EAP max-sessions must be positive");
+			}
+			r->eap_max_sessions = max_sessions;
+		    }
+		    continue;
+		default:
+		    parse_error_expect(sym, S_eap_method, S_cert_file, S_key_file,
+				       S_cafile, S_passphrase, S_verify_client,
+				       S_eap_identity_source, S_timeout,
+				       S_max_message, S_max_sessions,
+				       S_unknown);
+		}
+	    }
+	    sym_get(sym);	/* skip closebra */
+	    continue;
+#endif
+#if defined(WITH_SSL)
 	case S_tls:
 	    sym_get(sym);
 	    switch (sym->code) {
@@ -2613,7 +2830,7 @@ static struct pwdat passwd_deny = {.type = S_deny };
 static struct pwdat passwd_mavis = {.type = S_mavis };
 static struct pwdat passwd_login = {.type = S_login };
 struct pwdat passwd_deny_dflt = {.type = S_deny };
-static struct pwdat passwd_mavis_dflt = {.type = S_mavis };
+struct pwdat passwd_mavis_dflt = {.type = S_mavis };
 static struct pwdat passwd_login_dflt = {.type = S_login };
 static struct pwdat passwd_permit = {.type = S_permit };
 static struct pwdat passwd_error = {.type = S_error };
@@ -3135,7 +3352,7 @@ int parse_user_profile_fmt(struct sym *sym, tac_user *user, char *fmt, ...)
     va_end(ap);
 
     sym->in = sym->tin = s;
-    sym->len = sym->tlen = l;
+    sym->len = sym->tlen = n;	// without the terminating NUL: sym_getchar() refuses a NUL
     int res = parse_user_profile(sym, user);
     free(s);
     return res;
@@ -3332,30 +3549,18 @@ static void parse_member_list(struct sym *sym, tac_groups **groups, mem_t *mem, 
     if (!*groups)
 	*groups = mem_alloc(mem, sizeof(tac_groups));
 
-    // We install our own setjmp() below to turn a "Group not found" parse
-    // error into a warning and carry on. That overwrites sym->env, the
-    // jmp_buf the caller (e.g. parse_user_profile()) set for its own parse
-    // errors. Save it and put it back before returning: once this frame is
-    // gone, a longjmp() into our setjmp() target -- which the next parse
-    // error would do -- lands in a dead stack frame (crash, or a silent
-    // "success" that admits the user).
-    jmp_buf env;
-    memcpy(env, sym->env, sizeof(jmp_buf));
-
     do {
 	tac_group *g = lookup_group(sym->buf, r);
 	if (g)
 	    tac_group_add(g, *groups, mem);
-	else if (!setjmp(sym->env)) {
+	else {
 	    tac_group_new(sym, sym->buf, r);
-	    parse_error(sym, "Group '%s' not found.", sym->buf);
+	    parse_error_continue(sym, "Group '%s' not found.", sym->buf);
 	}
 
 	sym_get(sym);
     }
     while (parse_comma(sym));
-
-    memcpy(sym->env, env, sizeof(jmp_buf));
 }
 
 static void parse_member(struct sym *sym, tac_groups **groups, mem_t *mem, tac_realm *r)
@@ -3768,6 +3973,11 @@ static void parse_sshkey(struct sym *sym, tac_user *user)
 }
 #endif				// WITH_SSL
 
+static void free_config_tree(void *payload)
+{
+    RB_tree_delete(payload);
+}
+
 static void parse_user_attr(struct sym *sym, tac_user *user)
 {
     tac_realm *r = user->realm;
@@ -3937,10 +4147,11 @@ static void parse_user_attr(struct sym *sym, tac_user *user)
 	case S_timespec:
 	    sym->code = S_time;
 	case S_time:
-	    if (!user->timespectable)
+	    if (!user->timespectable) {
 		user->timespectable = init_timespec();
+		mem_add_free(user->mem, free_config_tree, user->timespectable);
+	    }
 	    parse_timespec(user->timespectable, sym);
-	    mem_add_free(user->mem, RB_tree_delete, user->timespectable);
 	    continue;
 	default:
 	    parse_error_expect(sym, S_member, S_valid, S_debug, S_message, S_password, S_enable, S_fallback_only, S_hushlogin, S_ssh_key_id,
@@ -3977,7 +4188,7 @@ int parse_user_profile_list(struct sym *sym, tac_user *user, enum token attribut
     memcpy(s, list, len);
     // the parser reads only the end of s: its tokenizer never sees the value
     sym->in = sym->tin = s + len;
-    sym->len = sym->tlen = 1;
+    sym->len = sym->tlen = 0;
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
 	free(s);
@@ -4054,9 +4265,6 @@ static void add_net(struct sym *sym, radixtree_t *ht, tac_net *net)
 static void parse_file(char *url, radixtree_t *ht, tac_host *host, tac_net *net)
 {
     struct sym sym = {.filename = url,.line = 1 };
-
-    if (setjmp(sym.env))
-	tac_exit(EX_CONFIG);
 
     char *buf;
     int bufsize;
@@ -4999,8 +5207,9 @@ static void parse_dacl(struct sym *sym, tac_realm *r)
     RB_insert(r->dacls, add_dacl(name, name_len, sym, r, mem_create(M_LIST)));
 }
 
-static void radix_drop1(radixtree_t *t)
+static void radix_drop1(void *payload)
 {
+    radixtree_t *t = payload;
     radix_drop(&t, NULL);
 }
 
@@ -5021,7 +5230,7 @@ static void parse_net(struct sym *sym, tac_realm *r, tac_user *user, tac_net *pa
 
     if (!*nettable) {
 	*nettable = RB_tree_new(compare_name, NULL);
-	mem_add_free(mem, RB_tree_delete, *nettable);
+	mem_add_free(mem, free_config_tree, *nettable);
     }
 
     net->line = sym->line;
@@ -5293,6 +5502,19 @@ int cfg_get_enable(tac_session *session, struct pwdat **p)
 	    }
     }
     return -1;
+}
+
+// free functions of mem_add_free(), which calls them as void (*)(void *)
+#ifdef WITH_PCRE2
+static void free_pcre2_code(void *p)
+{
+    pcre2_code_free(p);
+}
+#endif
+
+static void free_regex(void *p)
+{
+    regfree(p);
 }
 
 static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, tac_realm *realm, tac_user *user)
@@ -5652,7 +5874,7 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 			pcre2_get_error_message(errcode, buffer, sizeof(buffer));
 			parse_error(sym, "In PCRE2 expression /%s/ at offset %zu: %s", sym->buf, erroffset, buffer);
 		    }
-		    mem_add_free(mem, pcre2_code_free, m->s.rhs);
+		    mem_add_free(mem, free_pcre2_code, m->s.rhs);
 		    sym->flag_parse_pcre = 0;
 		    sym_get(sym);
 		    return p ? p : m;
@@ -5661,13 +5883,8 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 #endif
 		}
 		m->s.rhs = mem_alloc(mem, sizeof(regex_t));
-		errcode = regcomp((regex_t *) m->s.rhs, sym->buf, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
-		if (errcode) {
-		    char e[160];
-		    regerror(errcode, (regex_t *) m->s.rhs, e, sizeof(e));
-		    parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
-		}
-		mem_add_free(mem, regfree, m->s.rhs);
+		parse_regcomp(sym, (regex_t *) m->s.rhs, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
+		mem_add_free(mem, free_regex, m->s.rhs);
 		sym_get(sym);
 		return p ? p : m;
 	    }
@@ -6097,15 +6314,51 @@ struct rad_action {
     struct tac_action *next;
 };
 
+#ifdef WITH_SSL
+/*
+ * True when this authorization runs for an EAP reply. Profile attributes
+ * that an EAP reply strips must not consume the room that EAP-Message,
+ * State and Proxy-State need; an authorization attribute that still does
+ * not fit must fail the authorization instead of producing an
+ * Access-Accept without it.
+ */
+static int rad_eap_request(tac_session *session)
+{
+    return session->ctx && session->ctx->realm &&
+	   session->ctx->realm->eap == TRISTATE_YES &&
+	   session->radius_data && session->radius_data->pak_in &&
+	   eap_has_message(session->radius_data->pak_in);
+}
+#endif
+
 static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_action_union *u, char *code, unsigned int line)
 {
     if (!session->radius_data)
 	return;
+
+#ifdef WITH_SSL
+    /* These attributes are removed by rad_strip_eap_reply() (or replaced
+       by the EAP reply writer), so adding them only wastes room and can
+       crowd out an authorization attribute that follows. */
+    if (rad_eap_request(session) && a->attr->dict && a->attr->dict->id == -1 &&
+	(a->attr->id == RADIUS_A_REPLY_MESSAGE ||
+	 a->attr->id == RADIUS_A_EAP_MESSAGE ||
+	 a->attr->id == RADIUS_A_STATE ||
+	 a->attr->id == RADIUS_A_PROXY_STATE ||
+	 a->attr->id == RADIUS_A_MESSAGE_AUTHENTICATOR))
+	return;
+#endif
+
     size_t data_len = session->radius_data->data_len;
     size_t data_len_orig = data_len;
     u_char *data = session->radius_data->data + data_len;
     u_char *data_orig = data;
-    u_char *data_end = session->radius_data->data + sizeof(session->radius_data->data);
+    /* Reserve the 20-byte RADIUS header and the Message-Authenticator bytes
+       new_rad_pak() appends for this context (none for RADIUS/1.1), so the
+       final packet stays within the 4096-byte RADIUS limit. data_end is one
+       past the last attribute byte, so an attribute ending exactly there
+       still fits. */
+    u_char *data_end = session->radius_data->data + sizeof(session->radius_data->data) - RADIUS_HDR_SIZE - rad_ma_reserve(session);
 
     void *val = NULL;
     size_t val_len = 0;
@@ -6137,8 +6390,15 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
     int len = dict->type_width + dict->length_width + val_len;
     if (a->attr->dict->id > -1)
 	len += 6;
-    if (data + len >= data_end || len > 255)
+    if (data + len > data_end || len > 255) {
+#ifdef WITH_SSL
+	/* An EAP Access-Accept without an authorization attribute would
+	   silently drop policy; fail the authorization instead. */
+	if (rad_eap_request(session))
+	    session->radius_data->attr_dropped = 1;
+#endif
 	return;
+    }
 
     if (dict->id > -1) {
 	*data++ = RADIUS_A_VENDOR_SPECIFIC;
@@ -6167,7 +6427,7 @@ int rad_attr_add_dacl(tac_session *session, struct rad_dacl *dacl, uint32_t *i)
 	return -1;
 
     u_char *data = session->radius_data->data + session->radius_data->data_len;
-    u_char *data_end = session->radius_data->data + sizeof(session->radius_data->data) - 18 /* Message Authenticator */  - 6 /* State */ ;
+    u_char *data_end = session->radius_data->data + sizeof(session->radius_data->data) - RADIUS_HDR_SIZE - rad_ma_reserve(session) /* Message Authenticator */  - 6 /* State */ ;
 
     while (*i < dacl->nace && data + 6 + 2 + dacl->ace[*i].iov_len + dacl->prefix.len + 16 < data_end) {
 	if (*i < dacl->nace && data + 2 + dacl->ace[*i].iov_len < data_end && 6 + 2 + dacl->ace[*i].iov_len + dacl->prefix.len + 16 /* #<digit>= */  < 255) {
@@ -6871,7 +7131,7 @@ static unsigned int psk_server_cb(SSL *ssl, const char *identity, unsigned char 
 }
 #endif
 
-static int ssl_pem_phrase_cb(char *buf, int size, int rwflag __attribute__((unused)), void *userdata)
+int ssl_pem_phrase_cb(char *buf, int size, int rwflag __attribute__((unused)), void *userdata)
 {
     int i = (int) strlen((char *) userdata);
 
@@ -6899,23 +7159,62 @@ static void keylog_cb(const SSL *ssl __attribute__((unused)), const char *line)
     }
 }
 
+#define ALPN_RADIUS_1_0 "\012radius/1.0"
+
+static int alpn_has(const u_char *list, size_t list_len, const char *proto, size_t proto_len)
+{
+    unsigned char *o, ol;
+    return SSL_select_next_proto(&o, &ol, (const u_char *) proto, proto_len, list, list_len) == OPENSSL_NPN_NEGOTIATED;
+}
+
+// OpenSSL calls it after the version negotiation, also for a resumed session.
 static int alpn_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned int inlen, void *arg __attribute__((unused)))
 {
     struct context *ctx = SSL_get_app_data(ssl);
-#define ALPN_RADIUS_1_1 "\012radius/1.1"
-    if (SSL_select_next_proto((unsigned char **) out, outlen, (const unsigned char *) ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1, in, inlen) ==
-	OPENSSL_NPN_NEGOTIATED)
-	ctx->radius_1_1 = BISTATE_YES;
+    ctx->alpn_offered = BISTATE_YES;
+    int version = SSL_version(ssl);
+    // RFC 9765 3.4: RADIUS/1.1 needs (D)TLS 1.3
+    int radius_1_1_ok = (version == TLS1_3_VERSION)
+#ifdef DTLS1_3_VERSION
+	|| (version == DTLS1_3_VERSION)
+#endif
+	;
+    // RADIUS needs a dictionary, and a listener without "aaa.protocol" or with the RADIUS protocol of this transport
+    int radius = rad_dict_initialized() && (ctx->aaa_protocol == S_unknown || ctx->aaa_protocol == (ctx->udp ? S_radius_dtls : S_radius_tls));
+    // TACACS+ over TLS (no ALPN protocol; other names of "tls alpn" are for it): TCP without "aaa.protocol" or with tacacs.tls
+    int tacacs = !ctx->udp && (ctx->aaa_protocol == S_unknown || ctx->aaa_protocol == S_tacacs_tls);
+    int realm_list = ctx->realm->alpn_vec != NULL;
+    const u_char *server = realm_list ? ctx->realm->alpn_vec : (const u_char *) ALPN_RADIUS_1_1 ALPN_RADIUS_1_0;
+    size_t server_len = realm_list ? ctx->realm->alpn_vec_len : (radius ? sizeof(ALPN_RADIUS_1_1 ALPN_RADIUS_1_0) - 1 : 0);
 
-    if (ctx->realm->alpn_vec && ctx->realm->alpn_vec_len > 1
-	&& SSL_select_next_proto((unsigned char **) out, outlen, ctx->realm->alpn_vec, ctx->realm->alpn_vec_len, in, inlen) != OPENSSL_NPN_NEGOTIATED) {
-	ctx->hint = "ALPN verification";
-	ctx->alpn_passed = TRISTATE_NO;
-	return SSL_TLSEXT_ERR_ALERT_FATAL;
+    // the first protocol of the server list that the client offers
+    for (size_t i = 0; i < server_len && i + 1 + server[i] <= server_len; i += 1 + server[i]) {
+	int is_1_1 = alpn_has(server + i, 1 + server[i], ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1);
+	int is_1_0 = alpn_has(server + i, 1 + server[i], ALPN_RADIUS_1_0, sizeof(ALPN_RADIUS_1_0) - 1);
+	if (((is_1_1 || is_1_0) ? !radius : !tacacs) || (is_1_1 && !radius_1_1_ok)
+	    || SSL_select_next_proto((unsigned char **) out, outlen, server + i, 1 + server[i], in, inlen) != OPENSSL_NPN_NEGOTIATED)
+	    continue;
+	// RFC 9765 3.3: the highest common RADIUS version
+	if (is_1_0 && radius_1_1_ok && alpn_has(server, server_len, ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1)
+	    && alpn_has(in, inlen, ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1)) {
+	    *out = (const u_char *) ALPN_RADIUS_1_1 + 1;
+	    *outlen = sizeof(ALPN_RADIUS_1_1) - 2;
+	}
+	ctx->alpn_passed = TRISTATE_YES;
+	return SSL_TLSEXT_ERR_OK;
     }
-    ctx->alpn_passed = TRISTATE_YES;
 
-    return SSL_TLSEXT_ERR_OK;
+    // RFC 9765 3.3: no common protocol: alert no_application_protocol (120)
+    if (realm_list)
+	ctx->hint = "ALPN verification";
+    else if (radius && alpn_has(in, inlen, ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1))
+	ctx->hint = "ALPN radius/1.1 needs TLS 1.3";
+    else if (tacacs)
+	return SSL_TLSEXT_ERR_NOACK;
+    else
+	ctx->hint = "ALPN without a protocol of the listener";
+    ctx->alpn_passed = TRISTATE_NO;
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
 // A TLS setup error ends "-P". A running daemon logs it, and the caller turns off TLS for the realm.
@@ -7146,6 +7445,29 @@ int set_cert_time_check(X509_VERIFY_PARAM *param, const tac_realm *realm)
     return X509_VERIFY_PARAM_clear_flags(param, X509_V_FLAG_NO_CHECK_TIME);
 }
 
+// RFC 9765 3.3.2 Table 2: a server with version "1.1" only closes for a client without ALPN ("Close-S")
+int alpn_radius_1_1_only(tac_realm *r)
+{
+    if (!r->alpn_vec)
+	return 0;
+    for (size_t i = 0; i < r->alpn_vec_len && i + 1 + r->alpn_vec[i] <= r->alpn_vec_len; i += 1 + r->alpn_vec[i])
+	if (!alpn_has(r->alpn_vec + i, 1 + r->alpn_vec[i], ALPN_RADIUS_1_1, sizeof(ALPN_RADIUS_1_1) - 1))
+	    return 0;
+    return 1;
+}
+
+#ifdef SSL_CLIENT_HELLO_SUCCESS
+static int alpn_missing(struct context *ctx, int *al)
+{
+    if (ctx->alpn_offered == BISTATE_YES || !alpn_radius_1_1_only(ctx->realm))
+	return 0;
+    ctx->hint = "ALPN radius/1.1 required";
+    *al = SSL_AD_NO_APPLICATION_PROTOCOL;
+    return -1;
+}
+
+#endif
+
 static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 {
     struct context *ctx = SSL_get_app_data(ssl);
@@ -7174,6 +7496,10 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
     }
     ctx->sni_passed = BISTATE_YES;
 
+#ifdef SSL_CLIENT_HELLO_SUCCESS
+    if (alpn_missing(ctx, al))
+	return SSL_TLSEXT_ERR_ALERT_FATAL;
+#endif
     return SSL_TLSEXT_ERR_OK;
 
   fatal:
@@ -7184,12 +7510,16 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 
 #if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
 // OpenSSL selects the version before sni_cb(), so select the SNI realm and apply its minimum here.
-static int client_hello_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
+static int client_hello_cb(SSL *ssl, int *al, void *arg)
 {
     struct context *ctx = SSL_get_app_data(ssl);
     const unsigned char *ext;
     size_t ext_len;
 
+    ctx->alpn_offered =
+	SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &ext, &ext_len) ? BISTATE_YES : BISTATE_NO;
+    if (!arg)
+	return alpn_missing(ctx, al) ? SSL_CLIENT_HELLO_ERROR : SSL_CLIENT_HELLO_SUCCESS;
     if (ctx->udp || !SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &ext, &ext_len))
 	return SSL_CLIENT_HELLO_SUCCESS;
     // RFC 6066 section 3: one host_name entry, as OpenSSL accepts it. sni_cb() refuses the others.
@@ -7442,12 +7772,11 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
 	X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(ctx), X509_V_FLAG_PARTIAL_CHAIN);
 	SSL_CTX_set_alpn_select_cb(ctx, alpn_cb, NULL);
-	if (r->tls_sni_required == TRISTATE_YES) {
-	    SSL_CTX_set_tlsext_servername_callback(ctx, sni_cb);
-#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
-	    SSL_CTX_set_client_hello_cb(ctx, client_hello_cb, NULL);
+#ifdef SSL_CLIENT_HELLO_SUCCESS
+	SSL_CTX_set_client_hello_cb(ctx, client_hello_cb, r->tls_sni_required == TRISTATE_YES ? ctx : NULL);
 #endif
-	}
+	if (r->tls_sni_required == TRISTATE_YES)
+	    SSL_CTX_set_tlsext_servername_callback(ctx, sni_cb);
     }
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
     if (ui_method)

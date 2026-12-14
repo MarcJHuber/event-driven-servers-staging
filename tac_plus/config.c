@@ -1207,7 +1207,7 @@ int parse_user_profile_fmt(struct sym *sym, tac_user * user, char *fmt, ...)
     }
     va_end(ap);
     sym->in = sym->tin = s;
-    sym->len = sym->tlen = l;
+    sym->len = sym->tlen = l - 1;	// without the terminating NUL: sym_getchar() refuses a NUL
     return parse_user_profile(sym, user);
 }
 
@@ -3052,7 +3052,7 @@ int parse_user_profile_list(struct sym *sym, tac_user * user, enum token attribu
 {
     char *s = Xstrdup(list), *rest, *v;
     sym->in = sym->tin = s + strlen(s);
-    sym->len = sym->tlen = 1;
+    sym->len = sym->tlen = 0;
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
 	free(s);
@@ -3861,6 +3861,24 @@ static void parse_svcs(struct sym *sym, tac_user * user)
     }
 }
 
+// free functions of mem_add_free(), which calls them as void (*)(void *)
+#ifdef WITH_PCRE2
+static void free_pcre2_code(void *p)
+{
+    pcre2_code_free(p);
+}
+
+static void free_pcre2_match_data(void *p)
+{
+    pcre2_match_data_free(p);
+}
+#endif
+
+static void free_regex(void *p)
+{
+    regfree(p);
+}
+
 static enum tac_acl_type parse_regex(struct sym *sym, tac_user * user, void **rptr)
 {
     int errcode = 0;
@@ -3869,7 +3887,7 @@ static enum tac_acl_type parse_regex(struct sym *sym, tac_user * user, void **rp
 	PCRE2_SIZE erroffset;
 	*rptr = mypcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_MULTILINE | common_data.regex_pcre_flags, &errcode, &erroffset, NULL);
 	if (*rptr) {
-	    mem_add_free(user->mem, pcre2_code_free, *rptr);
+	    mem_add_free(user->mem, free_pcre2_code, *rptr);
 	} else {
 	    PCRE2_UCHAR buffer[256];
 	    pcre2_get_error_message(errcode, buffer, sizeof(buffer));
@@ -3882,14 +3900,8 @@ static enum tac_acl_type parse_regex(struct sym *sym, tac_user * user, void **rp
 #endif
     }
     *rptr = mem_alloc(user->mem, sizeof(regex_t));
-    errcode = regcomp((regex_t *) * rptr, sym->buf, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
-    if (errcode) {
-	char e[160];
-	regerror(errcode, (regex_t *) * rptr, e, sizeof(e));
-	parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
-	mem_free(user->mem, rptr);
-    } else
-	mem_add_free(user->mem, regfree, *rptr);
+    parse_regcomp(sym, (regex_t *) * rptr, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
+    mem_add_free(user->mem, free_regex, *rptr);
     tac_sym_get(sym);
     return T_regex_posix;
 }
@@ -3913,12 +3925,7 @@ static enum tac_acl_type parse_aclregex(struct sym *sym, struct acl_element *ae)
 #endif
     }
     ae->blob.r = calloc(1, sizeof(regex_t));
-    errcode = regcomp(ae->blob.r, sym->buf, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
-    if (errcode) {
-	char e[160];
-	regerror(errcode, ae->blob.r, e, sizeof(e));
-	parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
-    }
+    parse_regcomp(sym, ae->blob.r, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
     tac_sym_get(sym);
     return T_regex_posix;
 }
@@ -4552,7 +4559,7 @@ static pcre2_match_data *pcre2_session_match_data(tac_session *session)
 	/* Boolean matches only; rc == 0 (ovec too small) is still success. */
 	session->pcre2_match_data = pcre2_match_data_create(1, NULL);
 	if (session->pcre2_match_data)
-	    mem_add_free(session->mem, pcre2_match_data_free, session->pcre2_match_data);
+	    mem_add_free(session->mem, free_pcre2_match_data, session->pcre2_match_data);
     }
     return session->pcre2_match_data;
 }
@@ -5168,7 +5175,7 @@ static struct mavis_cond *tac_script_cond_parse_r(tac_user * u, struct sym *sym)
 		m->s.rhs =
 		    pcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_MULTILINE | common_data.regex_pcre_flags, &errcode, &erroffset, NULL);
 		if (u) {
-		    mem_add_free(u->mem, pcre2_code_free, m->s.rhs);
+		    mem_add_free(u->mem, free_pcre2_code, m->s.rhs);
 		    m->s.rhs_txt = mem_strdup(u->mem, sym->buf);
 		}
 
@@ -5185,13 +5192,9 @@ static struct mavis_cond *tac_script_cond_parse_r(tac_user * u, struct sym *sym)
 #endif
 	    }
 	    m->s.rhs = mem_alloc(mem, sizeof(regex_t));
-	    errcode = regcomp((regex_t *) m->s.rhs, sym->buf, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
-	    if (errcode) {
-		char e[160];
-		regerror(errcode, (regex_t *) m->s.rhs, e, sizeof(e));
-		parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
-	    } else if (u)
-		mem_add_free(u->mem, regfree, m->s.rhs);
+	    parse_regcomp(sym, (regex_t *) m->s.rhs, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
+	    if (u)
+		mem_add_free(u->mem, free_regex, m->s.rhs);
 	    tac_sym_get(sym);
 	    return p ? p : m;
 	}

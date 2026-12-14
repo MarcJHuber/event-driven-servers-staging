@@ -3330,6 +3330,30 @@ aaa authentication login default group tacacs+ local</screen>
           (<literal>/</literal><emphasis>pattern</emphasis><literal>/</literal>).
           Both POSIX and PCRE syntax may be used in the same configuration
           file.</para>
+          <para>A POSIX pattern has a size limit. This applies to command
+          arguments, ACLs and scripts. The C library makes a copy of the item
+          before each repetition, and its memory use increases with the
+          square of the size. Each character, bracket expression and
+          <literal>|</literal> has the size 1. An empty group
+          (<literal>()</literal>) has the size 2. A repetition multiplies the
+          size of the item before it: <literal>?</literal>,
+          <literal>*</literal> and <literal>+</literal> multiply by 2,
+          <literal>{</literal><emphasis>n</emphasis><literal>}</literal> by
+          <emphasis>n</emphasis>,
+          <literal>{</literal><emphasis>n</emphasis><literal>,</literal><emphasis>m</emphasis><literal>}</literal>
+          by <emphasis>m</emphasis> and
+          <literal>{</literal><emphasis>n</emphasis><literal>,}</literal> by
+          <emphasis>n</emphasis>+1, but each repetition multiplies by 2 at
+          least. A repetition of a group multiplies the size of all items in
+          the group. The size of a pattern must not be more than 1000, and its
+          groups must not have more than 100 levels. For example,
+          <literal>.{0,255}</literal> has the size 255, and
+          <literal>a++++++++++</literal> (10 repetitions) has the size 1024
+          and causes a parse error. A profile from a MAVIS back-end has one
+          more limit: the sum of the squares of the sizes of its POSIX
+          patterns must not be more than 4000000 (for example, 4 patterns of
+          the size 1000). A larger profile causes a parse error. PCRE
+          patterns do not have these limits.</para>
           <para>The following configuration example permits user Fred to run
           the following commands:</para>
           <screen xml:space="preserve">telnet 131.108.13.<emphasis>any_number</emphasis>
@@ -3991,6 +4015,9 @@ aaa authorization commands 15 cmdlist</screen>
               <entry>
                 <para>Permit password changes via this backend.</para>
                 <para>Except for <literal>LDAP_SERVER_TYPE=microsoft</literal>, the server must offer the password modify extended operation (RFC 3062) in its root DSE. Without it, a password change gets FAIL with <literal>Password change is unsupported.</literal> If the user cannot read the root DSE, the back-end tries the extended operation.</para>
+                <para>If unset, and <literal>FLAG_AUTHORIZE_ONLY</literal> is also unset, the backend refuses a password change for a user that <literal>LDAP_FILTER_CHPW</literal> finds. The user gets the message <literal>Password change is not supported.</literal></para>
+                <para>If <literal>LDAP_FILTER_CHPW</literal> does not find the user, the backend gives the password change to the next module, also when <literal>FLAG_CHPW</literal> and <literal>FLAG_AUTHORIZE_ONLY</literal> are both unset. A later module can then change the password.</para>
+                <para>With <literal>FLAG_AUTHORIZE_ONLY</literal>, the backend does not change the password, also when <literal>FLAG_CHPW</literal> is set. It reads the group and profile attributes of the user, and it adds them to the request for the next module. These attributes depend on <literal>LDAP_SERVER_TYPE</literal>. With <literal>tacacs_schema</literal>, they are <literal>tacacsClient</literal>, <literal>tacacsMember</literal> and <literal>tacacsProfile</literal>, and the backend does not use <literal>memberOf</literal>. With another server type, they are only the <literal>memberOf</literal> groups, if the backend uses <literal>memberOf</literal> (<literal>FLAG_USE_MEMBEROF</literal>, the default for <literal>microsoft</literal>). Otherwise the backend adds no group or profile attributes. If a group check refuses the user, the password change fails. Otherwise the backend gives the password change to the next module. It does not check <literal>shadowExpire</literal>, and it does not give <literal>shadowExpire</literal> to the next module. If the account expiry is necessary, a later module must check it.</para>
                 <para>Default: unset</para>
               </entry>
             </row>
@@ -5083,6 +5110,10 @@ vpdn outgoing example.com ip NAS</screen>
         <para>Like ARAP, MSCHAP requires DES support. Use the
         <literal>--with-ssl</literal> flag when configuring the
         package.</para>
+        <para>With OpenSSL 3, DES is in the legacy provider. The daemon
+        loads the legacy provider when it starts. If the legacy provider is
+        not available, MS-CHAP logins fail and the daemon logs an
+        error.</para>
       </listitem>
     </itemizedlist>
   </section>

@@ -48,6 +48,9 @@ class Crypto(unittest.TestCase):
         self.assertEqual(crypto.des_encrypt(h("133457799BBCDFF1"), h("0123456789ABCDEF")).hex(), "85e813540f0ab405")
         self.assertEqual(crypto.des_encrypt(h("0E329232EA6D0D73"), h("8787878787878787")).hex(), "0000000000000000")
 
+    def test_lm_hash(self):
+        self.assertEqual(crypto.lm_hash("password").hex(), "e52cac67419a9a224a3b108f3fa6cb6d")
+
     def test_mschapv2(self):
         """RFC 2759 section 9.2."""
         self.assertEqual(crypto.nt_hash("clientPass").hex(), "44ebba8d5312b8d611474411f56989ae")

@@ -10,10 +10,14 @@ import shutil
 import subprocess
 import time
 import unittest
+from unittest import mock
 
-from tactest import GROUP_DB, LINUX, DaemonTestCase, Stub, config, prefix, run_with_group_db, sample
+from tactest import GROUP_DB, LINUX, DaemonTestCase, Stub, config, crypto, features, prefix, run_with_group_db, sample
 from tactest.daemon import parse_only
-from tactest.tacacs import AUTHEN_SVC_ENABLE, AUTHEN_TYPE_ASCII, Packet
+from tactest.tacacs import (AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
+                            VERSION_ONE, Packet)
+from test_mavis import REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET
+from test_process import DoneMessagesWaitForSpawnd
 
 TAC_PLUS = os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK)
 
@@ -54,6 +58,11 @@ class Smoke(TacPlusTestCase):
 
     def test_acct(self):
         self.assertTrue(self.connect().acct("alice", ["task_id=1", "service=shell"]).ok)
+
+
+@unittest.skipUnless(LINUX, "processes are found through /proc")
+class DoneMessages(DoneMessagesWaitForSpawnd, TacPlusTestCase):
+    CONFIG = "\tuser = alice { pap = clear alicepw }\n"
 
 
 def users(conditions):
@@ -826,6 +835,151 @@ class MavisListValues(TacPlusTestCase):
         for member in ('"guest" member = admin', '"guest" }', '"guest",'):
             with self.subTest(member=member):
                 self.assertNotIn(self.author(member=member)[0], ("PASS_ADD", "PASS_REPL"))
+
+
+def mschap_v1(conn, user, challenge, response, lm=False):
+    """MS-CHAPv1 START (RFC 8907 5.4.2.4) with the NT response, or with lm=True the LM response."""
+    zeros = bytes(24)
+    data = b"\x01" + challenge + (response + zeros + b"\x00" if lm else zeros + response + b"\x01")
+    return conn.session().start(user=user, data=data, authen_type=AUTHEN_TYPE_MSCHAP, service=AUTHEN_SVC_PPP,
+                                version=VERSION_ONE).status_name
+
+
+def mschap_v2(conn, user, challenge, peer, nt):
+    """MS-CHAPv2 START (RFC 8907 5.4.2.5)."""
+    data = b"\x01" + challenge + peer + bytes(8) + nt + b"\x00"
+    return conn.session().start(user=user, data=data, authen_type=AUTHEN_TYPE_MSCHAPV2, service=AUTHEN_SVC_PPP,
+                                version=VERSION_ONE).status_name
+
+
+MSCHAP_USERS = """
+	user = alice {
+		ms-chap = clear alicepw
+		pap = clear alicepw
+	}
+	user = bob {
+		ms-chap = clear bob-has-a-long-pw
+	}
+"""
+
+DES_FAILED = "DES failed: no MS-CHAP response"
+DEBUG_AUTHEN = 1 << 2       # report() writes the LOG_ERR line to stderr only with debug output
+
+
+@unittest.skipUnless(TAC_PLUS and "crypto" in features("tac_plus"), "MS-CHAP needs a build with WITH_CRYPTO")
+class MsChap(TacPlusTestCase):
+    """MS-CHAPv1 (RFC 2433) and MS-CHAPv2 (RFC 2759) compute the response with DES.
+
+    OpenSSL 3 has DES only in the legacy provider. tac_plus did not load it,
+    and it did not examine the results of the DES calls.
+    """
+
+    CONFIG = MSCHAP_USERS
+
+    def test_v1_with_the_correct_password(self):
+        self.assertEqual(self.connect().mschap("alice", "alicepw", version=1).status_name, "PASS")
+
+    def test_v2_with_the_correct_password(self):
+        self.assertEqual(self.connect().mschap("alice", "alicepw", version=2).status_name, "PASS")
+
+    def test_v1_lm_response_with_the_correct_password(self):
+        challenge = os.urandom(8)
+        lm = crypto.challenge_response(challenge, crypto.lm_hash("alicepw"))
+        self.assertEqual(mschap_v1(self.connect(), "alice", challenge, lm, lm=True), "PASS")
+
+    def test_v1_lm_response_of_a_password_longer_than_14_characters(self):
+        """The LM hash uses the first 14 characters; mschap_lmhash() wrote all of them to a buffer of 15 bytes."""
+        challenge = os.urandom(8)
+        lm = crypto.challenge_response(challenge, crypto.lm_hash("bob-has-a-long-pw"))
+        self.assertEqual(mschap_v1(self.connect(), "bob", challenge, lm, lm=True), "PASS")
+
+    def test_a_response_that_does_not_come_from_the_password_fails(self):
+        challenge = os.urandom(8)
+        self.assertEqual(mschap_v1(self.connect(), "alice", challenge, challenge * 3), "FAIL")
+        challenge, peer = os.urandom(16), os.urandom(16)
+        hashed = crypto.mschapv2_challenge_hash(peer, challenge, b"alice")
+        self.assertEqual(mschap_v2(self.connect(), "alice", challenge, peer, hashed * 3), "FAIL")
+        self.assertNotIn("no such user", self.wait_log("authentication", "mschapv2 login failed"))
+
+
+@unittest.skipUnless(TAC_PLUS and {"openssl3", "crypto"} <= features("tac_plus"),
+                     "MS-CHAP needs WITH_CRYPTO, and only OpenSSL 3 keeps DES in a separate provider")
+class MsChapWithoutDes(TacPlusTestCase):
+    """With an empty OPENSSL_MODULES directory the legacy provider does not load, and DES is not available."""
+
+    def start_without_des(self):
+        modules = os.path.dirname(self.scratch_file("no-legacy-module", ""))
+        with mock.patch.dict(os.environ, {"OPENSSL_MODULES": modules}):
+            return self.start_daemon(MSCHAP_USERS, debug=DEBUG_AUTHEN)
+
+    def check(self, d, logins):
+        with open(d.stderr_path) as f:
+            self.assertEqual(f.read().count(DES_FAILED), logins)
+        self.assertNotIn("no such user", self.wait_log("authentication", "login failed", daemon=d))
+        # only MS-CHAP fails: PAP needs no DES
+        self.assertEqual(self.connect(daemon=d).pap("alice", "alicepw").status_name, "PASS")
+
+    def test_v1_fails(self):
+        d = self.start_without_des()
+        self.assertEqual(self.connect(daemon=d).mschap("alice", "alicepw", version=1).status_name, "FAIL")
+        challenge = os.urandom(8)
+        self.assertEqual(mschap_v1(self.connect(daemon=d), "alice", challenge, challenge * 3), "FAIL")
+        self.check(d, 2)
+
+    def test_v2_fails(self):
+        d = self.start_without_des()
+        self.assertEqual(self.connect(daemon=d).mschap("alice", "alicepw", version=2).status_name, "FAIL")
+        challenge, peer = os.urandom(16), os.urandom(16)
+        hashed = crypto.mschapv2_challenge_hash(peer, challenge, b"alice")
+        self.assertEqual(mschap_v2(self.connect(daemon=d), "alice", challenge, peer, hashed * 3), "FAIL")
+        self.check(d, 2)
+
+
+@unittest.skipUnless(LINUX, "the memory of the worker is read from /proc")
+class PosixRegexSize(TacPlusTestCase):
+    """tac_plus: parse_regcomp() limits the size of a POSIX regex, and of all those of one MAVIS answer.
+
+    The tac_plus-ng counterparts are PosixRegexSize in test_parse.py and test_mavis.py.
+    """
+
+    CONFIG = None
+    TOO_LARGE = "a" + "+" * 17
+
+    def test_configuration(self):
+        for name, body in (("script", '\tuser = u { service = shell { script = { if (user =~ "%s") permit deny } } }\n'),
+                           ("acl", '\tacl = a { port =~ "%s" }\n'),
+                           ("command", '\tuser = u { service = shell { cmd = show { permit "%s" } } }\n')):
+            with self.subTest(name):
+                text = config.render(config.TAC_PLUS, body=body % self.TOO_LARGE)
+                path = self.scratch_file("tac_plus.cfg", text)
+                code, out = parse_only(path, program="tac_plus")
+                line = text.split("\n").index(body.rstrip("\n") % self.TOO_LARGE) + 1
+                self.assertEqual(code, 78, out)
+                self.assertIn("tac_plus.cfg:%d: In regular expression" % line, out)
+                self.assertIn("too large", out)
+
+    def test_backend_profile(self):
+        def pap(d, stub, user, script):
+            # a new user for each step: tac_plus answers a known user from its cache
+            stub.set(users={user: {"password": "pw", "profile": "{ service = shell { script = { %s deny } } }" % script}})
+            return self.connect(d).pap(user, "pw").status_name
+
+        def conditions(regexes):
+            return " ".join('if (user =~ "%s") permit' % r for r in regexes)
+
+        # the growth: nothing to compile for TOO_LARGE; for MANY, the budget lets 4 of 8 MB each compile
+        for name, regexes, growth_kb in (("too large", [self.TOO_LARGE], 16 * 1024), ("many", REGEXES_OVER_THE_BUDGET, 96 * 1024)):
+            with self.subTest(name):
+                d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tuser backend = mavis\n\tpap backend = mavis\n")
+                stub = Stub(d)
+                parse_error = pap(d, stub, "bob", "bogus")
+                self.assertEqual(pap(d, stub, "alice", conditions(["^ali"])), "PASS")
+                before = d.worker_peak_kb()
+                status = pap(d, stub, "alan", conditions(regexes))
+                grown = d.worker_peak_kb() - before
+                self.assertLess(grown, growth_kb, "the worker grew by %d kB" % grown)
+                self.assertEqual(status, parse_error)
+                self.assertEqual(pap(d, stub, "alex", conditions(REGEXES_AT_THE_LIMITS)), "PASS")
 
 
 if __name__ == "__main__":

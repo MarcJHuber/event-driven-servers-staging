@@ -1205,7 +1205,8 @@ static void do_enable_getuser(tac_session *session)
 }
 
 #ifdef WITH_CRYPTO
-static void mschap_desencrypt(u_char *clear, u_char *str __attribute__((unused)), u_char *cypher)
+/* 0: cypher is set. OpenSSL 3 has DES only in the legacy provider. */
+static int mschap_desencrypt(u_char *clear, u_char *str, u_char *cypher)
 {
     unsigned char key[8];
 
@@ -1223,9 +1224,6 @@ static void mschap_desencrypt(u_char *clear, u_char *str __attribute__((unused))
     key[6] = ((str[5] & 0x3f) << 2) | ((str[6] & 0x80) >> 6);
     key[7] = ((str[6] & 0x7f) << 1);
 
-    /* copy clear to cypher, cause our des encrypts in place */
-    memcpy(cypher, clear, (size_t) 8);
-
 #if OPENSSL_VERSION_NUMBER < 0x30000000
     {
 	struct DES_ks ks;
@@ -1233,55 +1231,59 @@ static void mschap_desencrypt(u_char *clear, u_char *str __attribute__((unused))
 	DES_set_key((DES_cblock *) key, &ks);
 	DES_ecb_encrypt((DES_cblock *) clear, (DES_cblock *) cypher, &ks, DES_ENCRYPT);
     }
+    return 0;
 #else
     {
-	// I've no idea whether this will work, and I've a strong tendency to drop both MSCHAPv1 and MSCHAPv2 support
-	int out_len = 8;
+	int out_len = 0, tmp_len = 0;
 	EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-	EVP_EncryptInit(ctx, EVP_des_ecb(), key, NULL);
-	EVP_EncryptUpdate(ctx, cypher, &out_len, clear, 8);
-	EVP_EncryptFinal(ctx, cypher, &out_len);
+	int ok = ctx && EVP_EncryptInit_ex(ctx, EVP_des_ecb(), NULL, key, NULL) == 1 && EVP_CIPHER_CTX_set_padding(ctx, 0) == 1
+	    && EVP_EncryptUpdate(ctx, cypher, &out_len, clear, 8) == 1 && out_len == 8
+	    && EVP_EncryptFinal_ex(ctx, cypher + out_len, &tmp_len) == 1 && tmp_len == 0;
 	EVP_CIPHER_CTX_free(ctx);
+	return ok ? 0 : -1;
     }
 #endif
 }
 
-static void mschap_deshash(u_char *clear, u_char *cypher)
+static int mschap_deshash(u_char *clear, u_char *cypher)
 {
-    mschap_desencrypt((u_char *) "KGS!@#$%", clear, cypher);
+    return mschap_desencrypt((u_char *) "KGS!@#$%", clear, cypher);
 }
 
-static void mschap_lmhash(char *password, u_char *hash)
+static int mschap_lmhash(char *password, u_char *hash)
 {
     u_char upassword[15];
     int i = 0;
 
     memset(upassword, 0, sizeof(upassword));
-    for (; password[i]; i++)
+    for (; password[i] && i < 14; i++)	/* LM uses the first 14 characters */
 	upassword[i] = (u_char) toupper((int) (password[i]));
 
-    mschap_deshash(upassword, hash);
-    mschap_deshash(upassword + 7, hash + 8);
+    if (mschap_deshash(upassword, hash) || mschap_deshash(upassword + 7, hash + 8))
+	return -1;
+    return 0;
 }
 
-static void mschap_chalresp(u_char *chal, u_char *hash, u_char *resp)
+static int mschap_chalresp(u_char *chal, u_char *hash, u_char *resp)
 {
     u_char zhash[21];
 
     memset(zhash, 0, sizeof(zhash));
     memcpy(zhash, hash, (size_t) 16);
 
-    mschap_desencrypt(chal, zhash, resp);
-    mschap_desencrypt(chal, zhash + 7, resp + 8);
-    mschap_desencrypt(chal, zhash + 14, resp + 16);
+    if (mschap_desencrypt(chal, zhash, resp) || mschap_desencrypt(chal, zhash + 7, resp + 8)
+	|| mschap_desencrypt(chal, zhash + 14, resp + 16))
+	return -1;
+    return 0;
 }
 
-static void mschap_lmchalresp(u_char *chal, char *password, u_char *resp)
+static int mschap_lmchalresp(u_char *chal, char *password, u_char *resp)
 {
     u_char hash[16];
 
-    mschap_lmhash(password, hash);
-    mschap_chalresp(chal, hash, resp);
+    if (mschap_lmhash(password, hash))
+	return -1;
+    return mschap_chalresp(chal, hash, resp);
 }
 
 static void mschap_nthash(char *password, u_char *hash)
@@ -1301,12 +1303,17 @@ static void mschap_nthash(char *password, u_char *hash)
     MD4Final(hash, &context);
 }
 
-static void mschap_ntchalresp(u_char *chal, char *password, u_char *resp)
+static int mschap_ntchalresp(u_char *chal, char *password, u_char *resp)
 {
     u_char hash[16];
 
     mschap_nthash(password, hash);
-    mschap_chalresp(chal, hash, resp);
+    return mschap_chalresp(chal, hash, resp);
+}
+
+static void mschap_report_des_failed(tac_session *session)
+{
+    report(session, LOG_ERR, ~0, "DES failed: no MS-CHAP response (is the OpenSSL legacy provider available?)");
 }
 
 static void do_mschap(tac_session *session)
@@ -1329,17 +1336,15 @@ static void do_mschap(tac_session *session)
 	    u_char *resp = session->authen_data->data + session->authen_data->data_len - MSCHAP_DIGEST_LEN;
 	    session->authen_data->data = NULL;
 
-	    if (resp[48]) {
-		mschap_ntchalresp(chal, session->passwdp->passwd[PW_MSCHAP]->value, response);
-		if (!memcmp(response, resp + 24, 24))
-		    res = TAC_PLUS_AUTHEN_STATUS_PASS;
-	    } else {
-		mschap_lmchalresp(chal, session->passwdp->passwd[PW_MSCHAP]->value, response);
-		if (!memcmp(response, resp, 24))
-		    res = TAC_PLUS_AUTHEN_STATUS_PASS;
-	    }
+	    if (resp[48] ? mschap_ntchalresp(chal, session->passwdp->passwd[PW_MSCHAP]->value, response)
+		: mschap_lmchalresp(chal, session->passwdp->passwd[PW_MSCHAP]->value, response))
+		mschap_report_des_failed(session);
+	    else if (!memcmp(response, resp[48] ? resp + 24 : resp, 24))
+		res = TAC_PLUS_AUTHEN_STATUS_PASS;
 
-	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
+	    if (res != TAC_PLUS_AUTHEN_STATUS_PASS)
+		hint = hint_failed;
+	    else
 		res = user_invalid(session->user, &hint);
 	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
 		res = cfg_get_access_nas(session, &hint);
@@ -1377,13 +1382,13 @@ static void mschapv2_chalhash(u_char *peerChal, u_char *authChal, char *user, u_
     memcpy(chal, md, 8);
 }
 
-static void mschapv2_ntresp(u_char *achal, u_char *pchal, char *user, char *pass, u_char *resp)
+static int mschapv2_ntresp(u_char *achal, u_char *pchal, char *user, char *pass, u_char *resp)
 {
     u_char challenge[8];
     u_char hash[16];
     mschapv2_chalhash(pchal, achal, user, challenge);
     mschap_nthash(pass, hash);
-    mschap_chalresp(challenge, hash, resp);
+    return mschap_chalresp(challenge, hash, resp);
 }
 
 static void do_mschapv2(tac_session *session)
@@ -1411,12 +1416,15 @@ static void do_mschapv2(tac_session *session)
 	    if (!reserved && !resp[48] /* reserved, must be zero */ ) {
 		u_char response[24];
 
-		mschapv2_ntresp(chal, resp, session->user->name, session->passwdp->passwd[PW_MSCHAP]->value, response);
-		if (!memcmp(response, resp + 24, 24))
+		if (mschapv2_ntresp(chal, resp, session->user->name, session->passwdp->passwd[PW_MSCHAP]->value, response))
+		    mschap_report_des_failed(session);
+		else if (!memcmp(response, resp + 24, 24))
 		    res = TAC_PLUS_AUTHEN_STATUS_PASS;
 	    }
 
-	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
+	    if (res != TAC_PLUS_AUTHEN_STATUS_PASS)
+		hint = hint_failed;
+	    else
 		res = user_invalid(session->user, &hint);
 	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
 		res = cfg_get_access_nas(session, &hint);
@@ -1456,9 +1464,12 @@ static void do_mschap_out(tac_session *session)
 	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
 		res = cfg_get_access_acl(session, &hint);
 	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS) {
-		mschap_lmchalresp(session->authen_data->data + 1, session->passwdp->passwd[PW_MSCHAP]->value, digest);
-		mschap_ntchalresp(session->authen_data->data + 1, session->passwdp->passwd[PW_MSCHAP]->value, digest + 24);
-		digest[MSCHAP_DIGEST_LEN - 1] = 1;
+		if (mschap_lmchalresp(session->authen_data->data + 1, session->passwdp->passwd[PW_MSCHAP]->value, digest)
+		    || mschap_ntchalresp(session->authen_data->data + 1, session->passwdp->passwd[PW_MSCHAP]->value, digest + 24)) {
+		    mschap_report_des_failed(session);
+		    res = TAC_PLUS_AUTHEN_STATUS_FAIL;
+		} else
+		    digest[MSCHAP_DIGEST_LEN - 1] = 1;
 	    }
 	}
 

@@ -96,7 +96,7 @@ def mschapv2_request(user, password):
     return req
 
 
-@unittest.skipUnless("openssl" in features(), "MS-CHAP and MPPE keys need a build with OpenSSL")
+@unittest.skipUnless("crypto" in features(), "MS-CHAP and MPPE keys need a build with WITH_CRYPTO")
 @needs_loopback_net
 class MppeKeySalt(DaemonTestCase):
     CONFIG = None

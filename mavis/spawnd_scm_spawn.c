@@ -26,23 +26,26 @@ static void spawnd_resume_listeners(void)
 	return;
     logmsg("resuming normal operation");
     spawnd_data.listeners_inactive = 0;
-    switch (spawnd_data.overload) {
-    case S_queue:
-	for (int i = 0; i < spawnd_data.listeners_max; i++) {
+    // spawnd_accepted() set "overload backlog" in each mode; "reset" binds the listeners again below
+    if (spawnd_data.overload != S_reset)
+	for (int i = 0; i < spawnd_data.listeners_max; i++)
 	    if (spawnd_data.listener_arr[i]->listen_backlog != spawnd_data.listener_arr[i]->overload_backlog)
 		listen(spawnd_data.listener_arr[i]->fn, spawnd_data.listener_arr[i]->listen_backlog);
+    switch (spawnd_data.overload) {
+    case S_queue:
+	for (int i = 0; i < spawnd_data.listeners_max; i++)
 	    io_set_i(spawnd_data.listener_arr[i]->io, spawnd_data.listener_arr[i]->fn);
-	}
 	break;
     case S_reset:
 	for (int i = 0; i < spawnd_data.listeners_max; i++)
 	    spawnd_bind_listener(spawnd_data.listener_arr[i], spawnd_data.listener_arr[i]->fn);
+	spawnd_exit_if_unbound();
 	break;
     default:;
     }
 }
 
-// resume = 0 for a worker that sent SCM_DYING: it still serves its users
+// SCM_DYING retires a worker and releases the slots of its users.
 static void spawnd_cleanup(struct spawnd_context *ctx, int resume)
 {
     DebugIn(DEBUG_PROC);
@@ -58,6 +61,8 @@ static void spawnd_cleanup(struct spawnd_context *ctx, int resume)
 	for (i = 0; i < common_data.servers_cur && ctx != spawnd_data.server_arr[i]; i++);
 	if (i < common_data.servers_cur) {
 	    common_data.users_cur -= ctx->use;
+	    if (ctx->use)
+		resume = 1;
 	    ctx->use = 0;
 	    spawnd_adjust_tracking(i, -1);
 	    common_data.servers_cur--;

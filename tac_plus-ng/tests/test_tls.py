@@ -48,11 +48,14 @@ import string
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 
-from tactest import LINUX, SOURCE, DaemonTestCase, cpu_seconds, features, needs_loopback_net, radius, sample, tacacs, tls
-from tactest.daemon import binary, parse_only
+from tactest import (LINUX, SOURCE, DaemonTestCase, cpu_seconds, features, needs_loopback_net, needs_udp_diag, radius,
+                     sample, tacacs, tls)
+from tactest.daemon import binary, parse_only, port_block, sigstop, udp_sockets
 
 TACTEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest")
 
@@ -874,6 +877,131 @@ class RadiusOverTls(TlsTestCase):
         self.assertNotEqual(r.code_name, "Access-Accept", r)
 
 
+# RADIUS/1.1 has no Message-Authenticator attribute: new_rad_pak() appends
+# none, so a reply may use all 4076 attribute bytes after the 20-byte header.
+# Fifteen Cisco-AVPairs with a 247-byte value are 15 * 255 bytes; a 16th with
+# a 243-byte value is 251 bytes, ending exactly at 4076. One more byte does
+# not fit.
+RADIUS11_BOUNDARY_VALUES = [247] * 15 + [243]
+RADIUS11_OVERFLOW_VALUES = [247] * 15 + [244]
+
+
+def radius11_policy():
+    """Two profiles whose attributes end at, and one byte past, 4076 bytes."""
+    def profile(name, values):
+        return ("\tprofile %s {\n\t\tscript {\n\t\t\tif (aaa.protocol == radius) {\n" % name
+                + "".join('\t\t\t\tset radius[Cisco:Cisco-AVPair] = "%s"\n' % ("y" * n) for n in values)
+                + "\t\t\t\tpermit\n\t\t\t}\n\t\t}\n\t}\n")
+
+    return ("\tinclude = \"%s\"\n" % os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
+            + "\tdevice certnas.tactest {\n\t}\n"
+            + profile("boundary11", RADIUS11_BOUNDARY_VALUES)
+            + profile("overflow11", RADIUS11_OVERFLOW_VALUES)
+            + "\tuser boundary-user {\n\t\tpassword login = clear boundarypw\n\t\tpassword pap = login\n"
+              "\t\tprofile = boundary11\n\t}\n"
+            + "\tuser overflow-user {\n\t\tpassword login = clear overflowpw\n\t\tpassword pap = login\n"
+              "\t\tprofile = overflow11\n\t}\n")
+
+
+def radius11_attributes(raw):
+    """(type, value) pairs in a RADIUS/1.1 reply; attributes start at offset 20."""
+    attrs = []
+    p = 20
+    while p + 2 <= len(raw):
+        attr_type, attr_len = raw[p], raw[p + 1]
+        if attr_len < 2 or p + attr_len > len(raw):
+            break
+        attrs.append((attr_type, raw[p + 2:p + attr_len]))
+        p += attr_len
+    return attrs
+
+
+def radius11_avpairs(raw):
+    """Cisco-AVPair values (vendor 9, sub-type 1) in a RADIUS/1.1 reply."""
+    values = []
+    for attr_type, value in radius11_attributes(raw):
+        if attr_type != 26 or len(value) < 4 or struct.unpack("!I", value[:4])[0] != 9:
+            continue
+        p = 4
+        while p + 2 <= len(value):
+            sub_type, sub_len = value[p], value[p + 1]
+            if sub_len < 2 or p + sub_len > len(value):
+                break
+            if sub_type == 1:
+                values.append(value[p + 2:p + sub_len])
+            p += sub_len
+    return values
+
+
+class RadiusOverTls11(TlsTestCase):
+    """RADIUS/1.1 (ALPN radius/1.1) replies reserve no Message-Authenticator.
+
+    new_rad_pak() adds the 18-byte attribute only for RADIUS/1.0. A profile
+    whose attributes end exactly at the 4076-byte limit makes a legal
+    4096-byte packet; one byte past the limit must still be dropped.
+    """
+
+    LISTEN = {"tls": "tls = yes"}
+    BODY = TLS_REALM + radius11_policy()
+
+    @staticmethod
+    def request11(user, password, token):
+        attrs = bytes([1, len(user) + 2]) + user.encode() + bytes([2, len(password) + 2]) + password.encode()
+        return bytes([1, 0]) + struct.pack("!H", 20 + len(attrs)) + token + bytes(12) + attrs
+
+    def exchange11(self, user, password):
+        token = struct.pack("!I", 0x51ad1e55)
+        request = self.request11(user, password, token)
+
+        ctx = self.context("certnas")
+        ctx.set_alpn_protocols(["radius/1.1"])
+        c = self.radius(b"", listener="tls", tls=ctx)
+        c.send_raw(request)
+        raw = c.recv_raw()
+
+        self.assertEqual(raw[0], 2, "expected Access-Accept, got code %d" % raw[0])
+        self.assertEqual(raw[4:8], token, "the reply token does not echo the request token")
+        self.assertEqual(struct.unpack("!H", raw[2:4])[0], len(raw), "the reply length field is wrong")
+        return raw
+
+    def test_attribute_ending_at_the_boundary_is_sent(self):
+        raw = self.exchange11("boundary-user", "boundarypw")
+        self.assertNotIn(80, [t for t, _ in radius11_attributes(raw)],
+                         "a RADIUS/1.1 reply carries a Message-Authenticator")
+        self.assertEqual([len(v) for v in radius11_avpairs(raw)], RADIUS11_BOUNDARY_VALUES,
+                         "the attribute ending at the 4076-byte boundary was dropped")
+        self.assertEqual(len(raw), 4096, "the boundary reply is not exactly 4096 bytes")
+
+    def test_second_reply_starts_after_the_boundary(self):
+        """A second request on the same connection proves no extra byte follows.
+
+        recv_raw() reads exactly the Length field, so an extra byte after a
+        4096-byte reply would be consumed as the start of the next reply.
+        Send another token and check that its reply begins at the boundary.
+        """
+        token1 = struct.pack("!I", 0x51ad1e55)
+        token2 = struct.pack("!I", 0x51ad1e56)
+        ctx = self.context("certnas")
+        ctx.set_alpn_protocols(["radius/1.1"])
+        c = self.radius(b"", listener="tls", tls=ctx)
+
+        c.send_raw(self.request11("boundary-user", "boundarypw", token1))
+        raw1 = c.recv_raw()
+        self.assertEqual(len(raw1), 4096, "the first boundary reply is not exactly 4096 bytes")
+
+        c.send_raw(self.request11("boundary-user", "boundarypw", token2))
+        raw2 = c.recv_raw()
+        self.assertEqual(raw2[4:8], token2,
+                         "the second reply does not start at the boundary; an extra byte followed the first reply")
+        self.assertEqual(struct.unpack("!H", raw2[2:4])[0], len(raw2), "the second reply length field is wrong")
+
+    def test_attribute_past_the_boundary_is_dropped(self):
+        raw = self.exchange11("overflow-user", "overflowpw")
+        self.assertEqual([len(v) for v in radius11_avpairs(raw)], RADIUS11_OVERFLOW_VALUES[:-1],
+                         "an attribute past the 4076-byte boundary was sent")
+        self.assertEqual(len(raw), 20 + sum(8 + n for n in RADIUS11_OVERFLOW_VALUES[:-1]))
+
+
 class ListenerAaaProtocol(TlsTestCase):
     """aaa.protocol on a TLS listener: TACACS+ over TLS and RADIUS over TLS each get their own listener."""
 
@@ -1071,13 +1199,33 @@ class RadiusOverDtls(TlsTestCase):
     @classmethod
     def setUpClass(cls):
         if not tls.dtls_client_available():
-            raise unittest.SkipTest("openssl s_client has no DTLS")
+            raise unittest.SkipTest("openssl s_client has no DTLS or no -bind")
         super().setUpClass()
 
-    def dtls(self, client="certnas"):
+    def dtls(self, client="certnas", source_port=None, timeout=10.0):
         sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports["dtls"]), self.ca.cert, self.certs[client],
-                              timeout=10.0)
-        return self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0)
+                              timeout=timeout, source_port=source_port)
+        return self.radius("radius/dtls", listener="dtls", sock=sock, timeout=timeout)
+
+    def test_new_handshake_from_the_port_of_an_open_session_gets_no_answer(self):
+        """RFC 7360 5.1.1: the server ignores a new session on the address and port of a session that it still has."""
+        old = self.dtls()
+        self.assertEqual(old.access_request("alice", "alicepw").code_name, "Access-Accept")
+        old.close()     # s_client ends without a close_notify
+        with self.assertRaises(TimeoutError):
+            self.dtls(source_port=old.sock.source_port, timeout=2.0).access_request("alice", "alicepw")
+
+    @needs_udp_diag
+    def test_each_session_has_a_test_port(self):
+        """Not a port of the ephemeral range: the kernel can give one again while the daemon still has its session."""
+        def sessions():
+            return {r[1] for r, _ in udp_sockets(self.daemon.address, self.daemon.ports["dtls"]) if r}
+        before = sessions()
+        for _ in range(2):
+            self.assertEqual(self.dtls().access_request("alice", "alicepw").code_name, "Access-Accept")
+        ports = sessions() - before
+        self.assertEqual(len(ports), 2, ports)
+        self.assertEqual(ports - set(port_block()), set(), "ports outside the test ports")
 
     def test_access_accept(self):
         r = self.dtls().access_request("alice", "alicepw")
@@ -1168,7 +1316,7 @@ class RadiusOverDtlsPsk(TlsTestCase):
     @classmethod
     def setUpClass(cls):
         if not tls.dtls_client_available():
-            raise unittest.SkipTest("openssl s_client has no DTLS")
+            raise unittest.SkipTest("openssl s_client has no DTLS or no -bind")
         super().setUpClass()
 
     def test_access_accept(self):
@@ -1197,7 +1345,7 @@ class Tls12PskDefaultCiphers(TlsTestCase):
     @classmethod
     def setUpClass(cls):
         if not tls.dtls_client_available():
-            raise unittest.SkipTest("openssl s_client has no DTLS")
+            raise unittest.SkipTest("openssl s_client has no DTLS or no -bind")
         super().setUpClass()
 
     def access_request(self, listener, version, secret, **kw):
@@ -1262,7 +1410,7 @@ class DtlsMinimumVersion(TlsTestCase):
     @classmethod
     def setUpClass(cls):
         if not tls.dtls_client_available("-dtls1"):
-            raise unittest.SkipTest("openssl s_client has no -dtls1 (DTLS 1.0)")
+            raise unittest.SkipTest("openssl s_client has no -dtls1 (DTLS 1.0) or no -bind")
         super().setUpClass()
 
     def request(self, listener, version):
@@ -1307,6 +1455,636 @@ class DtlsAutoDetectWithoutVersions(TlsTestCase):
         """The record version DTLS 1.0 of a ClientHello counts only next to DTLS versions."""
         self.assertDatagramsKeepTheConnection(PSK + DEVICES + RADSEC + "\ttls auto-detect = yes\n",
                                               (("ClientHello record of DTLS 1.0", b"\x16\xfe\xff" + bytes(17)),))
+
+
+def dtls_handshake(d):
+    """(type, message_seq, fragment_offset) of each plaintext DTLS handshake record in datagram d (RFC 6347 4.1, 4.2.2)."""
+    p = 0
+    while p + 13 <= len(d):
+        body = d[p + 13:p + 13 + int.from_bytes(d[p + 11:p + 13], "big")]
+        if d[p] == 22 and len(body) >= 12:
+            yield body[0], int.from_bytes(body[4:6], "big"), int.from_bytes(body[6:9], "big")
+        p += 13 + len(body)
+
+
+def server_hellos(datagrams):
+    """The number of ServerHello messages (also HelloRetryRequest): the number of server flights that started."""
+    return sum(1 for d in datagrams for t, _, offset in dtls_handshake(d) if t == 2 and offset == 0)
+
+
+def unix_receive_queue(pid):
+    """The bytes in the receive queues of the unix sockets of process pid, from ss (iproute2)."""
+    out = subprocess.run(["ss", "-xpnH"], stdout=subprocess.PIPE, text=True, check=True).stdout
+    return sum(int(line.split()[2]) for line in out.splitlines() if "pid=%d," % pid in line)
+
+
+RADIUS_ALPN = ["radius/1.0", "radius/1.1"]
+
+
+def radius11_access_request(client, user, password):
+    """RADIUS/1.1 (RFC 9765 4, 5.1): a Token instead of the Authenticator, User-Password in clear text."""
+    token = os.urandom(4)
+    req = radius.Packet(radius.ACCESS_REQUEST, identifier=0, authenticator=token + bytes(12),
+                        attributes=[(radius.USER_NAME, user), (radius.USER_PASSWORD, password)])
+    client.send_raw(req.encode())
+    reply = radius.Packet.decode(client.recv_raw())
+    if reply.authenticator[:4] != token:
+        raise radius.ProtocolError("reply token %s, request token %s" % (reply.authenticator[:4].hex(), token.hex()))
+    return reply
+
+
+def dtls12_server_hello_alpn(datagrams):
+    """The ALPN protocol in the first DTLS 1.2 ServerHello (RFC 6347 4.2.2, RFC 7301 3.1) of datagrams, else None."""
+    for d in datagrams:
+        p = 0
+        while p + 13 <= len(d):
+            content_type = d[p]
+            body = d[p + 13:p + 13 + int.from_bytes(d[p + 11:p + 13], "big")]
+            p += 13 + len(body)
+            if content_type != 22 or len(body) < 12 or body[0] != 2:
+                continue
+            if body[1:4] != body[9:12]:
+                raise AssertionError("ServerHello in fragments")
+            hello = body[12:]
+            q = 34 + 1 + hello[34] + 3     # version, random, session id, cipher suite, compression method
+            end = q + 2 + int.from_bytes(hello[q:q + 2], "big")
+            q += 2
+            while q + 4 <= end:
+                if hello[q:q + 2] == b"\x00\x10":   # list length (2), name length (1), name
+                    return hello[q + 7:q + 7 + hello[q + 6]].decode()
+                q += 4 + int.from_bytes(hello[q + 2:q + 4], "big")
+            return None
+    raise AssertionError("no ServerHello from the daemon")
+
+
+class Radius11OverTls(TlsTestCase):
+    """RADIUS/1.1 (RFC 9765, ALPN "radius/1.1") needs TLS 1.3 (3.4): the daemon decides in the handshake.
+
+    Below TLS 1.3, a client that also offers radius/1.0 gets radius/1.0, and
+    a client that offers only radius/1.1 gets the alert
+    no_application_protocol (120) instead of a ServerHello (3.3). Before,
+    the daemon took radius/1.1 at every version and reset the connection
+    at the first request.
+    """
+
+    LISTEN = {"tls": "tls = yes", "radius-tls": "tls = yes aaa.protocol = radius.tls",
+              "tacacs-tls": "tls = yes aaa.protocol = tacacs.tls"}
+    BODY = RadiusOverTls.BODY
+
+    def radsec_context(self, alpn, tls12=False):
+        ctx = self.context("certnas", **(dict(minimum=ssl.TLSVersion.TLSv1_2, maximum=ssl.TLSVersion.TLSv1_2)
+                                         if tls12 else {}))
+        if alpn:    # [] offers no ALPN
+            ctx.set_alpn_protocols(alpn)
+        return ctx
+
+    def radsec(self, alpn, tls12=False, listener="tls", daemon=None):
+        return self.radius("radsec", listener=listener, tls=self.radsec_context(alpn, tls12), timeout=5.0, daemon=daemon)
+
+    def assertAlert120(self, alpn, tls12=False, listener="tls", daemon=None, server_hostname=None):
+        """The first record from the daemon is the fatal alert 120 (no_application_protocol), not a ServerHello.
+
+        The record, not the ssl.SSLError text: that text depends on the OpenSSL and Python of the client.
+        """
+        d = daemon or self.daemon
+        hello = ssl.MemoryBIO()
+        client = self.radsec_context(alpn, tls12).wrap_bio(ssl.MemoryBIO(), hello, server_hostname=server_hostname or d.address)
+        with self.assertRaises(ssl.SSLWantReadError):
+            client.do_handshake()
+        record = b""
+        with socket.create_connection((d.address, d.ports[listener]), timeout=5.0) as s:
+            s.sendall(hello.read())
+            while len(record) < 7 and (chunk := s.recv(7 - len(record))):
+                record += chunk
+        self.assertEqual((record[:1], record[5:]), (b"\x15", b"\x02\x78"), "not a fatal alert 120 first: %s" % record.hex())
+
+    def test_tls12_and_only_radius11_gets_alert_120(self):
+        self.assertAlert120(["radius/1.1"], tls12=True, listener="radius-tls")
+
+    def test_tls12_and_radius10_too_gets_radius10(self):
+        c = self.radsec(RADIUS_ALPN, tls12=True, listener="radius-tls")
+        self.assertEqual(c.sock.selected_alpn_protocol(), "radius/1.0")
+        self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")
+
+    def test_tls13_gets_radius11(self):
+        c = self.radsec(RADIUS_ALPN)
+        self.assertEqual(c.sock.selected_alpn_protocol(), "radius/1.1")
+        r = radius11_access_request(c, b"alice", b"alicepw")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(radius.REPLY_MESSAGE), [b"certnas"])
+
+    def test_tls13_and_only_radius10_gets_radius10(self):
+        c = self.radsec(["radius/1.0"])
+        self.assertEqual(c.sock.selected_alpn_protocol(), "radius/1.0")
+        self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")
+
+    def test_tls13_session_has_no_ticket(self):
+        """RFC 9765 3.5: a radius/1.1 session is not resumed, the daemon sends no TLS 1.3 session ticket."""
+        c = self.radsec(RADIUS_ALPN)
+        self.assertEqual(radius11_access_request(c, b"alice", b"alicepw").code_name, "Access-Accept")
+        self.assertFalse(c.sock.session.has_ticket)
+
+    def test_unknown_protocol_is_not_selected(self):
+        """The daemon took the first protocol of the client (SSL_select_next_proto() without a match) as its own.
+
+        The listener may also take TACACS+ over TLS, which has no ALPN protocol.
+        """
+        c = self.radsec(["unknown/1"])
+        self.assertIsNone(c.sock.selected_alpn_protocol())
+        self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")
+
+    def test_unknown_protocol_on_a_radius_listener_gets_alert_120(self):
+        """RFC 9765 3.3: a listener with "aaa.protocol = radius.tls" has no other protocol."""
+        self.assertAlert120(["unknown/1"], listener="radius-tls")
+
+    def test_no_radius_protocol_on_a_tacacs_listener(self):
+        """A listener with "aaa.protocol = tacacs.tls" does not take RADIUS: no RADIUS protocol, also from "tls alpn"."""
+        self.assertIsNone(self.radsec(RADIUS_ALPN, listener="tacacs-tls").sock.selected_alpn_protocol())
+        d = self.start_daemon(self.CONFIG + '\ttls alpn = "radius/1.0,tacacs-local,radius/1.1"\n', listen=self.LISTEN)
+        c = self.radsec(RADIUS_ALPN + ["tacacs-local"], listener="tacacs-tls", daemon=d)
+        self.assertEqual(c.sock.selected_alpn_protocol(), "tacacs-local")
+        self.assertAlert120(["radius/1.0"], listener="tacacs-tls", daemon=d)
+
+    def test_alert_120_on_a_plain_listener_with_tls_auto_detection(self):
+        """"tls auto-detect = yes" on a listener with "aaa.protocol = tacacs.tcp" or "radius.tcp": no protocol over TLS."""
+        d = self.start_daemon(self.CONFIG + '\ttls auto-detect = yes\n\ttls alpn = "tacacs-local,radius/1.1,radius/1.0"\n',
+                              listen={"tacacs": "aaa.protocol = tacacs.tcp", "radius": "aaa.protocol = radius.tcp"})
+        without_list = self.start_daemon(self.CONFIG + "\ttls auto-detect = yes\n",
+                                         listen={"tacacs": "aaa.protocol = tacacs.tcp", "radius": "aaa.protocol = radius.tcp"})
+        for listener in ("tacacs", "radius"):
+            for daemon, alpn in ((d, RADIUS_ALPN), (d, ["tacacs-local"]), (d, ["unknown/1"]), (without_list, ["unknown/1"])):
+                with self.subTest(listener=listener, alpn=alpn, list=daemon is d):
+                    self.assertAlert120(alpn, listener=listener, daemon=daemon)
+
+    def test_no_tacacs_name_on_a_radius_listener(self):
+        """A name of "tls alpn" other than the RADIUS names is for TACACS+: not on a radius.tls listener."""
+        d = self.start_daemon(self.CONFIG + '\ttls alpn = "tacacs-local,radius/1.1"\n', listen=self.LISTEN)
+        self.assertAlert120(["tacacs-local"], listener="radius-tls", daemon=d)
+        c = self.radsec(["tacacs-local", "radius/1.1"], listener="radius-tls", daemon=d)
+        self.assertEqual(c.sock.selected_alpn_protocol(), "radius/1.1")
+
+    def sni_radsec(self, alpn, daemon, server_hostname="localhost"):
+        """RADIUS over TLS 1.3 with SNI (radius.Client sends none for an address)."""
+        ctx = self.context("certnas")
+        if alpn:
+            ctx.set_alpn_protocols(alpn)
+        sock = ctx.wrap_socket(socket.create_connection((daemon.address, daemon.ports["tls"]), timeout=5.0),
+                               server_hostname=server_hostname)
+        self.addCleanup(sock.close)
+        return sock
+
+    def assertRefusedWithoutAlpn(self, daemon, tls12=False, listener="tls", server_hostname=None, realm="default"):
+        """Alert 120 in the handshake; LibreSSL (no ClientHello callback): a close after the handshake, with no answer.
+
+        daemon has PROTOCOL_LOG: its CONN-REJECT record gives the reason.
+        """
+        offset = len(daemon.read_log("connection").encode())
+        if "libressl" not in features():
+            self.assertAlert120([], tls12=tls12, listener=listener, daemon=daemon, server_hostname=server_hostname)
+        else:
+            sock = self.radsec_context([], tls12).wrap_socket(
+                socket.create_connection((daemon.address, daemon.ports[listener]), timeout=5.0),
+                server_hostname=server_hostname or daemon.address)
+            self.addCleanup(sock.close)
+            c = self.radius("radsec", daemon=daemon, listener=listener, tcp=True, sock=sock, timeout=5.0)
+            with self.assertRaises((ConnectionError, ssl.SSLError)):
+                c.access_request("alice", "alicepw")
+        daemon.wait_log("connection", "CONN-REJECT\t%s\tALPN radius/1.1 required\n" % realm, offset=offset)
+
+    def test_radius11_only_realm_refuses_a_client_without_alpn(self):
+        """RFC 9765 3.3.2 Table 2: server "1.1", client "no ALPN": Close-S, with alert 120 in the handshake."""
+        d = self.start_daemon(self.CONFIG + PROTOCOL_LOG + '\ttls alpn = "radius/1.1"\n', listen=self.LISTEN)
+        for tls12, listener in ((False, "tls"), (True, "radius-tls")):     # "tls" needs TLS 1.3
+            with self.subTest(tls12=tls12):
+                self.assertRefusedWithoutAlpn(d, tls12=tls12, listener=listener)
+        c = self.radsec(["radius/1.1"], daemon=d)
+        self.assertEqual(c.sock.selected_alpn_protocol(), "radius/1.1")
+        self.assertEqual(radius11_access_request(c, b"alice", b"alicepw").code_name, "Access-Accept")
+
+    def test_radius11_only_realm_after_the_sni_realm_switch(self):
+        """With "tls sni required = yes", the realm that SNI selects decides, not the realm of the listener."""
+        child = "\trealm child {\n\t\ttls sni = localhost\n\t\ttls alpn = \"%s\"\n\t}\n\ttls sni required = yes\n"
+        strict_child = self.start_daemon(self.CONFIG + PROTOCOL_LOG + child % "radius/1.1", listen=self.LISTEN)
+        self.assertRefusedWithoutAlpn(strict_child, server_hostname="localhost", realm="child")
+        self.assertEqual(self.sni_radsec(["radius/1.1"], strict_child).selected_alpn_protocol(), "radius/1.1")
+        strict_parent = self.start_daemon(self.CONFIG + '\ttls alpn = "radius/1.1"\n' + child % "radius/1.1,radius/1.0",
+                                          listen=self.LISTEN)
+        sock = self.sni_radsec([], strict_parent)
+        self.assertIsNone(sock.selected_alpn_protocol())
+        c = self.radius("radsec", daemon=strict_parent, listener="tls", tcp=True, sock=sock, timeout=5.0)
+        self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")
+
+    def test_other_realm_lists_keep_historic_radius_without_alpn(self):
+        """Only a list with radius/1.1 alone refuses a client without ALPN."""
+        for alpn_list in ("radius/1.1,radius/1.0", "radius/1.0", "tacacs-local,radius/1.1"):
+            with self.subTest(alpn_list=alpn_list):
+                d = self.start_daemon(self.CONFIG + '\ttls alpn = "%s"\n' % alpn_list, listen=self.LISTEN)
+                c = self.radsec([], daemon=d)
+                self.assertIsNone(c.sock.selected_alpn_protocol())
+                self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")
+
+    def test_realm_list_order_between_protocols(self):
+        """RFC 7301 3.2: the server order of "tls alpn" also holds for radius/1.1 behind another protocol."""
+        d = self.start_daemon(self.CONFIG + '\ttls alpn = "tacacs-local,radius/1.1"\n', listen=self.LISTEN)
+        self.assertEqual(self.radsec(RADIUS_ALPN + ["tacacs-local"], daemon=d).sock.selected_alpn_protocol(),
+                         "tacacs-local")
+
+    def test_no_radius_protocol_without_a_dictionary(self):
+        """Without a RADIUS dictionary, the daemon takes no RADIUS (doc: "If you don't care about RADIUS")."""
+        d = self.start_daemon(TLS_REALM % self.paths + POLICY, listen=self.LISTEN)
+        self.assertIsNone(self.radsec(RADIUS_ALPN, daemon=d).sock.selected_alpn_protocol())
+
+    def test_realm_list_with_only_radius10(self):
+        """The "tls alpn" list replaces the default list: no radius/1.1, also with TLS 1.3."""
+        d = self.start_daemon(self.CONFIG + '\ttls alpn = "radius/1.0"\n', listen=self.LISTEN)
+        c = self.radsec(RADIUS_ALPN, daemon=d)
+        self.assertEqual(c.sock.selected_alpn_protocol(), "radius/1.0")
+        self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")
+
+    def test_radius11_before_radius10_in_the_realm_list(self):
+        """RFC 9765 3.3: the highest common version, also if "tls alpn" names radius/1.0 first."""
+        d = self.start_daemon(self.CONFIG + '\ttls alpn = "radius/1.0,radius/1.1"\n', listen=self.LISTEN)
+        self.assertEqual(self.radsec(RADIUS_ALPN, daemon=d).sock.selected_alpn_protocol(), "radius/1.1")
+        self.assertEqual(self.radsec(RADIUS_ALPN, tls12=True, listener="radius-tls", daemon=d).sock.selected_alpn_protocol(), "radius/1.0")
+
+
+class Radius11OverDtls(TlsTestCase):
+    """RADIUS/1.1 over DTLS needs DTLS 1.3 (RFC 9765 2: "TLS" includes DTLS), through "openssl s_client -alpn"."""
+
+    UDP = True
+    LISTEN = RadiusOverDtls.LISTEN
+    BODY = RadiusOverDtls.BODY
+
+    @classmethod
+    def setUpClass(cls):
+        if not tls.dtls_client_available():
+            raise unittest.SkipTest("openssl s_client has no DTLS")
+        super().setUpClass()
+
+    def dtls(self, alpn, version="-dtls1_2", daemon=None):
+        """(s_client, radius.Client, datagrams from the daemon): a relay keeps the datagrams. alpn [] offers none."""
+        d = daemon or self.daemon
+        datagrams = []
+        relay = LossyRelay((d.address, d.ports["dtls"]), lambda dg, server: server and datagrams.append(dg) is not None)
+        self.addCleanup(relay.close)
+        sock = tls.DtlsSocket(("127.0.0.1", relay.port), self.ca.cert, self.certs["certnas"], timeout=5.0,
+                              version=version, options=["-alpn", ",".join(alpn)] if alpn else [])
+        return sock, self.radius("radius/dtls", daemon=d, listener="dtls", sock=sock, timeout=5.0), datagrams
+
+    def assertAlert120(self, alpn, version="-dtls1_2", daemon=None):
+        sock, c, datagrams = self.dtls(alpn, version=version, daemon=daemon)
+        with self.assertRaises((TimeoutError, ConnectionError)):
+            c.access_request("alice", "alicepw")
+        self.assertIn("alert number 120", sock.stderr())
+        self.assertEqual(server_hellos(datagrams), 0, "the alert came after the ServerHello")
+
+    def assertRefusedWithoutAlpn(self, daemon, version="-dtls1_2"):
+        """Alert 120 in the handshake; LibreSSL (no ClientHello callback): a close after the handshake, with no answer.
+
+        daemon has PROTOCOL_LOG: its CONN-REJECT record gives the reason, after the handshake for LibreSSL.
+        """
+        offset = len(daemon.read_log("connection").encode())
+        if "libressl" not in features():
+            self.assertAlert120([], version=version, daemon=daemon)
+        else:
+            _, c, datagrams = self.dtls([], version=version, daemon=daemon)
+            with self.assertRaises((TimeoutError, ConnectionError)):
+                c.access_request("alice", "alicepw")
+            self.assertGreaterEqual(server_hellos(datagrams), 1)    # the DTLS timer can send the flight again
+        daemon.wait_log("connection", "CONN-REJECT\tdefault\tALPN radius/1.1 required\n", offset=offset)
+
+    def test_radius11_only_realm_refuses_a_client_without_alpn(self):
+        """RFC 9765 3.3.2 Table 2: server "1.1", client "no ALPN": Close-S, with alert 120 in the handshake."""
+        d = self.start_daemon(self.CONFIG + PROTOCOL_LOG + '\ttls alpn = "radius/1.1"\n', udp=True, listen=self.LISTEN)
+        self.assertRefusedWithoutAlpn(d)
+        if "dtls1.3" in features() and tls.dtls_client_available("-dtls1_3"):
+            self.assertRefusedWithoutAlpn(d, version="-dtls1_3")
+            _, c, _ = self.dtls(["radius/1.1"], version="-dtls1_3", daemon=d)
+            self.assertEqual(radius11_access_request(c, b"alice", b"alicepw").code_name, "Access-Accept")
+
+    def test_realm_list_with_radius10_keeps_historic_radius_without_alpn(self):
+        d = self.start_daemon(self.CONFIG + '\ttls alpn = "radius/1.1,radius/1.0"\n', udp=True, listen=self.LISTEN)
+        _, c, datagrams = self.dtls([], daemon=d)
+        self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")
+        self.assertIsNone(dtls12_server_hello_alpn(datagrams))
+
+    def test_dtls12_and_only_radius11_gets_alert_120(self):
+        self.assertAlert120(["radius/1.1"])
+
+    def test_dtls12_and_radius10_too_gets_radius10(self):
+        _, c, datagrams = self.dtls(RADIUS_ALPN)
+        self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")
+        self.assertEqual(dtls12_server_hello_alpn(datagrams), "radius/1.0")
+
+    def test_unknown_protocol_gets_alert_120(self):
+        """RFC 9765 3.3: no TACACS+ over DTLS, so a DTLS listener has no other protocol."""
+        self.assertAlert120(["unknown/1"])
+
+    def test_dtls13_gets_radius11(self):
+        if "dtls1.3" not in features():
+            self.skipTest("tac_plus-ng built without DTLS 1.3 (OpenSSL 4.1 or later)")
+        if not tls.dtls_client_available("-dtls1_3"):
+            self.skipTest("openssl s_client has no -dtls1_3")
+        _, c, _ = self.dtls(RADIUS_ALPN, version="-dtls1_3")
+        r = radius11_access_request(c, b"alice", b"alicepw")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(radius.REPLY_MESSAGE), [b"certnas"])
+
+
+class LossyRelay:
+    """A UDP relay to server for one client; drop(datagram, from_server) is true for a datagram to drop."""
+
+    def __init__(self, server, drop):
+        self.front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.front.bind(("127.0.0.1", 0))
+        self.port = self.front.getsockname()[1]
+        self.back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.back.connect(server)
+        self.drop = drop
+        self.running = True
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self):
+        client = None
+        while self.running:
+            for s in select.select([self.front, self.back], [], [], 0.1)[0]:
+                try:
+                    if s is self.front:
+                        data, client = self.front.recvfrom(65536)
+                        if not self.drop(data, False):
+                            self.back.send(data)
+                    else:
+                        data = self.back.recv(65536)
+                        if not self.drop(data, True) and client:
+                            self.front.sendto(data, client)
+                except OSError:     # ICMP port unreachable after the daemon closed its socket
+                    continue
+
+    def close(self):
+        self.running = False
+        self.thread.join()
+        self.front.close()
+        self.back.close()
+
+
+class DtlsLostDatagram(TlsTestCase):
+    """DTLS 1.3 (RFC 9147 5.8): the server sends a lost part of its handshake flight again when its timer expires.
+
+    After the ServerHello, the client waits for the rest of the flight and
+    sends nothing. The daemon did not run the DTLS timer of OpenSSL
+    (DTLSv1_handle_timeout()), so a lost datagram stopped the handshake.
+    In DTLS 1.2 the client sends its flight again and OpenSSL answers it.
+    """
+
+    UDP = True
+    LISTEN = RadiusOverDtls.LISTEN
+    BODY = RadiusOverDtls.BODY
+
+    @classmethod
+    def setUpClass(cls):
+        if "dtls1.3" not in features():
+            raise unittest.SkipTest("tac_plus-ng built without DTLS 1.3 (OpenSSL 4.1 or later)")
+        if not tls.dtls_client_available("-dtls1_3"):
+            raise unittest.SkipTest("openssl s_client has no -dtls1_3")
+        super().setUpClass()
+
+    def exchange(self, options=(), hold_second_hello=False):
+        """Access-Request through a relay that drops the first DTLS 1.3 ciphertext datagram from the daemon.
+
+        The relay also drops each ClientHello datagram that the client sends
+        again: OpenSSL would answer it with its flight. hold_second_hello:
+        the relay keeps the ClientHello after a HelloRetryRequest until the
+        daemon sends the HelloRetryRequest again.
+        """
+        seen = {"dropped": 0, "hellos": set(), "fragments": set(), "held": [], "retry_requests": 0}
+
+        def drop(d, from_server):
+            if from_server:
+                if any(t == 2 and seq == 0 and offset == 0 for t, seq, offset in dtls_handshake(d)):
+                    seen["retry_requests"] += 1
+                    if seen["held"] is not None and seen["retry_requests"] == 2:
+                        for h in seen["held"]:
+                            relay.back.send(h)
+                        seen["held"] = None
+                # unified header 001xxxxx (RFC 9147 4): EncryptedExtensions and on
+                if seen["dropped"] or d[0] & 0xe0 != 0x20:
+                    return False
+                seen["dropped"] += 1
+                return True
+            hello = [seq for t, seq, _ in dtls_handshake(d) if t == 1]
+            if not hello:
+                return False
+            if d[13:] in seen["fragments"]:     # the same fragment, with another record sequence number
+                return True
+            seen["fragments"].add(d[13:])
+            seen["hellos"].update(hello)
+            if hold_second_hello and hello[0] == 1 and seen["held"] is not None:
+                seen["held"].append(d)
+                return True
+            return False
+
+        relay = LossyRelay((self.daemon.address, self.daemon.ports["dtls"]), drop)
+        self.addCleanup(relay.close)
+        sock = tls.DtlsSocket(("127.0.0.1", relay.port), self.ca.cert, self.certs["certnas"], timeout=10.0,
+                              version="-dtls1_3", options=options)
+        r = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(seen["dropped"], 1)
+        return seen
+
+    def test_lost_datagram_of_the_encrypted_server_flight(self):
+        self.exchange()
+
+    def test_lost_datagram_after_a_hello_retry_request(self):
+        """The timer sends the HelloRetryRequest again before the second ClientHello: the next flight gets its own retry."""
+        seen = self.exchange(["-groups", "secp384r1:secp256r1"], hold_second_hello=True)
+        if seen["hellos"] == {0}:
+            self.skipTest("no HelloRetryRequest: the server groups of the OpenSSL configuration take P-384 first")
+        self.assertEqual(seen["hellos"], {0, 1})
+        self.assertIsNone(seen["held"], "the HelloRetryRequest did not come again")
+
+
+class DtlsHandshakeTimer(TlsTestCase):
+    """The DTLS timer of the worker during the handshake."""
+
+    UDP = True
+    LISTEN = RadiusOverDtls.LISTEN
+    BODY = None
+
+    @classmethod
+    def setUpClass(cls):
+        if not tls.dtls_client_available():
+            raise unittest.SkipTest("openssl s_client has no DTLS")
+        super().setUpClass()
+
+    def silent_peer(self, d):
+        """A connected socket that sent one ClientHello of s_client to the daemon d."""
+        capture = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(capture.close)
+        capture.bind(("127.0.0.1", 0))
+        capture.settimeout(10)
+        # -mtu: one datagram also where OpenSSL cannot get the MTU of the loopback interface
+        client = tls.DtlsSocket(capture.getsockname(), self.ca.cert, self.certs["certnas"], options=["-mtu", "1500"])
+        self.addCleanup(client.close)
+        hello = capture.recv(65536)
+        client.close()
+        self.assertEqual(hello[14:17], hello[22:25], "ClientHello in fragments")
+        silent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(silent.close)
+        silent.connect((d.address, d.ports["dtls"]))
+        silent.send(hello)
+        return silent
+
+    def receive(self, sock, seconds, datagrams, until=None):
+        """Add the datagrams of sock to datagrams for seconds, or until until(datagrams) is true."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and not (until and until(datagrams)):
+            if select.select([sock], [], [], max(0, end - time.monotonic()))[0]:
+                datagrams.append(sock.recv(65536))
+
+    def test_peer_that_never_answers_gets_the_flight_twice(self):
+        """The address of the peer is not verified yet: one flight again when the timer expires, not more.
+
+        Without the limit, OpenSSL sent its flight again after 1, 3, 7 and
+        15 s, until the UDP idle time ended the context.
+        """
+        d = self.start_daemon(RadiusOverDtls.BODY % self.paths, udp=True, listen=self.LISTEN)
+        silent = self.silent_peer(d)
+        datagrams = []
+        self.receive(silent, 10, datagrams, until=server_hellos)
+        self.assertTrue(datagrams, "no server flight")
+        self.receive(silent, 5, datagrams)      # 1 s and 3 s after the first flight without the limit
+        self.assertEqual(server_hellos(datagrams), 2, "flights")
+
+    def test_datagram_after_the_timer_gets_one_flight(self):
+        """After its timer, OpenSSL sends the flight again for the datagram itself: the worker timer adds none."""
+        d = self.start_daemon(RadiusOverDtls.BODY % self.paths, udp=True, listen=self.LISTEN)
+        silent = self.silent_peer(d)
+        datagrams = []
+        # the first flight, and the one of the worker timer after 1 s
+        self.receive(silent, 10, datagrams, until=lambda d: server_hellos(d) >= 2)
+        self.assertEqual(server_hellos(datagrams), 2, "flights")
+        time.sleep(2.5)     # the OpenSSL timer expired 2 s after the second flight
+        silent.send(b"\x16\xfe\xfd" + bytes(20))
+        self.receive(silent, 6, datagrams)      # the worker timer would expire 4 s later
+        self.assertEqual(server_hellos(datagrams), 3, "flights")
+
+    @unittest.skipUnless(LINUX, "the worker from /proc")
+    def test_datagram_at_the_timer_gets_one_flight(self):
+        """A datagram and the first worker timer at the same time: OpenSSL sends the flight for the datagram, the timer adds none.
+
+        The worker is stopped over the first timer of 1 s, so that it reads
+        the datagram after the OpenSSL timer expired, and before its own
+        timer event runs. Also for a datagram of 0 bytes.
+        """
+        for payload in (b"\x16\xfe\xfd" + bytes(20), b""):
+            with self.subTest(length=len(payload)):
+                d = self.start_daemon(RadiusOverDtls.BODY % self.paths, udp=True, listen=self.LISTEN)
+                (worker,) = d.workers()
+                silent = self.silent_peer(d)
+                datagrams = []
+                self.receive(silent, 10, datagrams, until=server_hellos)
+                time.sleep(0.2)     # SSL_accept() starts the OpenSSL timer after it sent the flight
+                sigstop(worker)
+                try:
+                    self.receive(silent, 0.1, datagrams)
+                    if server_hellos(datagrams) != 1:
+                        self.skipTest("the worker timer ran before the worker stopped")
+                    time.sleep(1.0)
+                    silent.send(payload)
+                    time.sleep(0.05)
+                finally:
+                    os.kill(worker, signal.SIGCONT)
+                self.receive(silent, 5, datagrams)      # the worker timer would expire 2 s later
+                self.assertEqual(server_hellos(datagrams), 2, "flights")
+
+    @unittest.skipUnless(LINUX, "the worker from /proc")
+    def test_evicted_context_in_the_handshake_ends(self):
+        """users_inc() queues cleanup() of the least recently used context: the DTLS timer must not go above it.
+
+        The worker is stopped while a new connection and a datagram for the
+        context in the DTLS handshake come in, so that it handles both in one
+        batch: first the eviction, then the datagram. epoll reports the
+        sockets in the order their data came in; poll() reports the socket of
+        the context first, so the datagram would come before the eviction.
+        """
+        if not shutil.which("ss"):
+            self.skipTest("no ss (iproute2) to see the queue of the worker")
+        with mock.patch.dict(os.environ, IO_POLL_MECHANISM="4"):
+            d = self.start_daemon(RadiusOverDtls.BODY % self.paths + "\tlast-recently-used limit = 1\n", udp=True,
+                                  listen=self.LISTEN)
+        from_server = []
+        hellos = []
+
+        def drop(data, server):
+            if server:
+                from_server.append(data)
+                return False
+            hellos.append(data)
+            return len(hellos) > 1      # the handshake waits for the client flight
+
+        relay = LossyRelay((d.address, d.ports["dtls"]), drop)
+        self.addCleanup(relay.close)
+        (worker,) = d.workers()
+        start = time.monotonic()    # the server flight and its DTLS timer come later
+        self.addCleanup(tls.DtlsSocket(("127.0.0.1", relay.port), self.ca.cert, self.certs["certnas"]).close)
+        deadline = time.monotonic() + 10
+        while not server_hellos(from_server) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(server_hellos(from_server), "no server flight")
+        time.sleep(0.1)     # SSL_accept() starts the OpenSSL timer after it sent the flight
+        sigstop(worker)
+        try:
+            c = self.connect(daemon=d)
+            deadline = time.monotonic() + 5
+            while not unix_receive_queue(worker) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(unix_receive_queue(worker), "spawnd did not pass the connection to the worker")
+            relay.back.send(b"\x16\xfe\xfd" + bytes(20))
+            time.sleep(0.05)
+            count = server_hellos(from_server)
+        finally:
+            os.kill(worker, signal.SIGCONT)
+        self.assertTrue(c.pap("alice", "alicepw").ok)    # the worker handled the batch
+        if time.monotonic() - start > 0.9:
+            # OpenSSL itself sends the flight again when the datagram comes in after its timer
+            self.skipTest("the worker handled the datagram after the DTLS timer")
+        self.assertEqual(count, 1, "flights before the eviction")
+        time.sleep(2.5)     # the DTLS timer expires 1 s after the server flight
+        self.assertEqual(server_hellos(from_server), 1, "the evicted context sends its flight again")
+
+
+class TlsAlpnKeyword(unittest.TestCase):
+    """"tls alpn" with an empty protocol name is a parse error: alpn_cb() would not find radius/1.1 behind it."""
+
+    def parse(self, alpn):
+        if "openssl" not in features():
+            self.skipTest("tac_plus-ng built without OpenSSL")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "alpn.cfg")
+            with open(path, "w") as f:
+                f.write('id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng { tls alpn = "%s" }\n' % alpn)
+            return parse_only(path)
+
+    def test_empty_names_are_a_parse_error(self):
+        for alpn in (",radius/1.1", "radius/1.1,", "radius/1.0,,radius/1.1", ""):
+            with self.subTest(alpn=alpn):
+                code, out = self.parse(alpn)
+                self.assertGreater(code, 0, out)
+                self.assertIn("TLS ALPN is malformed", out)
+
+    def test_list_parses(self):
+        code, out = self.parse("radius/1.1,radius/1.0")
+        self.assertEqual(code, 0, out)
+
+    def test_nul_escape_is_a_parse_error(self):
+        """Before, the list ended at the NUL: "radius/1.1\\000,," was a valid radius/1.1-only list."""
+        for alpn in (r"radius/1.1\000,,", r"radius/1.1\0,radius/1.0", r"radius/1.1\00", "radius/1.1\x00,,", "radius/1.1\\\x00,radius/1.0"):
+            with self.subTest(alpn=alpn):
+                code, out = self.parse(alpn)
+                self.assertGreater(code, 0, out)
+                self.assertIn("The configuration cannot contain a NUL byte", out)
 
 
 class DtlsVersionKeywords(unittest.TestCase):
@@ -1526,30 +2304,132 @@ class PeerCertValidationOfChildRealm(TlsTestCase):
 
 
 class PeerCertIntermediateCa(TlsTestCase):
-    """"tls ca-file" with only the intermediate CA that signed the client certificate, not the root."""
+    """"tls ca-file": each CA in the file is a trust anchor, also an intermediate CA (the manual, "tls ca-file").
+
+    The CAs: root -> a, root -> b (a sibling of a), a -> a2. Clients "a",
+    "b" and "a2" have a certificate signed by that CA and send it with
+    the CAs above it, but not the root; "certnas" sends only its
+    certificate, signed by a. The handshake checks the chain
+    (SSL_VERIFY_PEER), so the daemon refuses with a TLS alert; with TLS
+    1.3 the client gets it at its first read. The client sends a request
+    only after the CONN-START record of its connection: a write after the
+    alert and the reset of the daemon fails. For validation cert and
+    any, X509_verify_cert_post_handshake() checks an accepted chain
+    again; it did not take X509_V_FLAG_PARTIAL_CHAIN of the handshake.
+    """
 
     LISTEN = {"tls": "tls = yes"}
     BODY = None
     CLIENTS = {}
+    CONNECTION_LOG = """
+	log connection {
+		destination = "$tmp/connection.log"
+		connection format = "$${msgid}$${FS}$${peer.port}$${FS}$${tls.peer.cert.verify.code}"
+	}
+	connection log = connection
+"""
 
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        sub = cls.ca.issue("sub", "/O=tactest/CN=tactest sub", ca=True)
-        cls.certs["certnas"] = cls.ca.issue("certnas", "/CN=certnas.tactest", issuer=sub)
-        cls.sub = sub[0]
+        a = cls.ca.issue("sub", "/O=tactest/CN=tactest sub", ca=True)
+        b = cls.ca.issue("sibling", "/O=tactest/CN=tactest sibling", ca=True)
+        a2 = cls.ca.issue("sub-sub", "/O=tactest/CN=tactest sub sub", ca=True, issuer=a)
+        cls.certs["certnas"] = cls.ca.issue("certnas", "/CN=certnas.tactest", issuer=a)
+        for name, cas in (("a", (a,)), ("b", (b,)), ("a2", (a2, a))):
+            crt, key = cls.ca.issue(name, "/CN=certnas.tactest", issuer=cas[0])
+            cls.certs[name] = (cls.bundle(name + "-chain.crt", [crt] + [ca[0] for ca in cas]), key)
+        cls.ca_files = {"a": a[0], "root": cls.ca.cert, "root+a": cls.bundle("root-and-a.crt", [cls.ca.cert, a[0]])}
 
-    def pap(self, validation):
-        body = '\ttls cert-file = "%s"\n\ttls key-file = "%s"\n\ttls ca-file = "%s"\n' % (self.ca.server + (self.sub,))
-        body += "\ttls.peer.cert.validation = %s\n" % validation + POLICY
-        return self.connect_tls(daemon=self.start_daemon(body, listen=self.LISTEN)).pap("alice", "alicepw").ok
+    @classmethod
+    def bundle(cls, name, files):
+        path = cls.ca.path(name)
+        with open(path, "w") as out:
+            for f in files:
+                with open(f) as pem:
+                    out.write(pem.read())
+        return path
 
-    def test_validation_cert(self):
-        """X509_verify_cert_post_handshake() did not take X509_V_FLAG_PARTIAL_CHAIN of the handshake."""
-        self.assertTrue(self.pap("cert"))
+    def start(self, ca_file, validation, extra=""):
+        body = tls_realm(cert=self.ca.server[0], key=self.ca.server[1], ca=self.ca_files[ca_file])
+        body += "\ttls.peer.cert.validation = %s\n" % validation + extra + self.CONNECTION_LOG + POLICY
+        return self.start_daemon(body, listen=self.LISTEN)
 
-    def test_validation_any(self):
-        self.assertTrue(self.pap("any"))
+    def outcome(self, d, client):
+        """"PASS", or (where the client saw the refusal, the TLS alert, ${tls.peer.cert.verify.code} of the CONN-REJECT)."""
+        offset = len(d.read_log("connection").encode())
+        sock = socket.create_connection((d.address, d.ports["tls"]), timeout=10.0)
+        self.addCleanup(sock.close)
+        port = sock.getsockname()[1]    # before the handshake: after a reset, OpenBSD has no local address
+        try:
+            c = self.connect(daemon=d, sock=self.context(client).wrap_socket(sock, server_hostname="localhost"),
+                             timeout=10.0)
+        except ssl.SSLError as e:
+            stage, alert = "handshake", e.reason
+        else:
+            if self.record(d, offset, port)[0] == "CONN-START":
+                return c.pap("alice", "alicepw").status_name
+            with self.assertRaises(tacacs.Closed) as cm:
+                c.recv()
+            stage, alert = "first read", getattr(cm.exception.__context__, "reason", None)
+        msgid, verify_code = self.record(d, offset, port)
+        self.assertEqual(msgid, "CONN-REJECT")
+        return stage, alert, verify_code
+
+    def record(self, d, offset, port):
+        """(msgid, verify code) of the CONN-START or CONN-REJECT of the client port, from offset on."""
+        deadline = time.monotonic() + 10.0
+        while True:
+            for line in d.read_log("connection", offset).split("\n")[:-1]:     # the last line can be incomplete
+                head, peer_port, verify_code = line.split("\t")
+                msgid = head.rsplit(" ", 1)[1]
+                if msgid in ("CONN-START", "CONN-REJECT") and int(peer_port) == port:
+                    return msgid, verify_code
+            self.assertLess(time.monotonic(), deadline, "no CONN-START or CONN-REJECT of port %s" % port)
+            select.select([], [], [], 0.02)
+
+    def assertOutcomes(self, ca_file, expected, extra=""):
+        for validation in ("cert", "any"):
+            d = self.start(ca_file, validation, extra)
+            for client, want in expected.items():
+                with self.subTest(validation=validation, client=client):
+                    self.assertEqual(self.outcome(d, client), want)
+
+    def test_only_the_intermediate_ca(self):
+        """Only a in the file: the daemon accepts the chains that end at a, not the chain from its sibling b."""
+        self.assertOutcomes("a", {"certnas": "PASS", "a": "PASS", "a2": "PASS", "b": REFUSED_UNKNOWN_ISSUER})
+
+    def test_root_ca(self):
+        """The root in the file: the daemon accepts each chain to the root, from a and from b."""
+        self.assertOutcomes("root", {"a": "PASS", "a2": "PASS", "b": "PASS"})
+
+    def test_root_and_intermediate_ca(self):
+        """The root next to a: the root accepts the chain from b too."""
+        self.assertOutcomes("root+a", {"a": "PASS", "a2": "PASS", "b": "PASS"})
+
+    def test_verify_depth_0_with_the_intermediate_ca(self):
+        """Only a and "tls verify-depth = 0": a certificate that a signed, not one that a2 under a signed."""
+        # b: OpenSSL stops at the depth limit before it looks for the issuer of b
+        self.assertOutcomes("a", {"certnas": "PASS", "a": "PASS", "a2": REFUSED_CHAIN_TOO_LONG, "b": REFUSED_CHAIN_TOO_LONG},
+                            "\ttls verify-depth = 0\n")
+
+    def test_radius_tls12_refusal_is_a_handshake_failure(self):
+        """RADIUS over TLS 1.2 with only a in the file: the client gets the alert during its handshake."""
+        body = tls_realm(cert=self.ca.server[0], key=self.ca.server[1], ca=self.ca_files["a"]) + DEVICES + RADSEC
+        d = self.start_daemon(body, listen={"tls": "tls = yes aaa.protocol = radius.tls"})
+
+        def radsec12(client):
+            return self.radius("radsec", daemon=d, listener="tls", tls=self.context(client, minimum=TLS12, maximum=TLS12))
+
+        self.assertEqual(radsec12("a").access_request("alice", "alicepw").code_name, "Access-Accept")
+        with self.assertRaises(ssl.SSLError) as cm:
+            radsec12("b")   # the handshake, before a request
+        self.assertEqual(cm.exception.reason, REFUSED_UNKNOWN_ISSUER[1], cm.exception)
+
+
+# the refusals of PeerCertIntermediateCa: X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY and X509_V_ERR_CERT_CHAIN_TOO_LONG
+REFUSED_UNKNOWN_ISSUER = ("first read", "TLSV1_ALERT_UNKNOWN_CA", "20")
+REFUSED_CHAIN_TOO_LONG = ("first read", "TLSV1_ALERT_UNKNOWN_CA", "22")
 
 
 TLS_PARSE = "id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n%s}\n"
@@ -2134,7 +3014,7 @@ class TlsSetupError(TlsTestCase):
     def test_dtls_psk_after_a_psk_setup_error_keeps_the_least_recently_used_connection(self):
         """The worker took a DTLS-PSK datagram as a connection before the refusal, and "last-recently-used limit" closed the oldest one."""
         if not tls.dtls_client_available():
-            self.skipTest("openssl s_client has no DTLS")
+            self.skipTest("openssl s_client has no DTLS or no -bind")
         body = PSK + '\ttls psk hint = "%s"\n' % ("h" * 257) + RADIUS_DEVICES + RADSEC + "\tlast-recently-used limit = 1\n"
         d = self.start_daemon(body, udp=True, listen={"auto": "protocol = UDP tls = auto tls psk = yes"}, debug=self.DEBUG_NET)
         c = self.connect(daemon=d)
@@ -2153,7 +3033,7 @@ class TlsSetupError(TlsTestCase):
     def test_dtls_on_an_auto_detect_listener(self):
         """The RADIUS length check dropped the DTLS ClientHello, and the log had no refusal."""
         if not tls.dtls_client_available():
-            self.skipTest("openssl s_client has no DTLS")
+            self.skipTest("openssl s_client has no DTLS or no -bind")
         body = tls_realm(**self.MISSING) + RADIUS_DEVICES + RADSEC
         d = self.start_daemon(body, udp=True, listen={"dtls": "protocol = UDP tls = auto"}, debug=self.DEBUG_NET)
         plain = self.radius("radsecret", daemon=d, listener="dtls", source="127.0.0.9")

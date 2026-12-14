@@ -397,7 +397,7 @@ static int mavis_cancel_in(mavis_ctx * mcx, void
 	    qp->ra->backlog--;
 	RB_search_and_delete(mcx->retransmit, qp);
 	RB_delete(mcx->retransmit_by_app_ctx, r);
-	av_free(qp->ac);
+	free_payload(qp);
     } else
 	RB_search_and_delete(mcx->outgoing, &q);
     av_free(q.ac);
@@ -446,7 +446,8 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 {
     struct remote_addr_s *ra, *rat;
     DebugIn(DEBUG_MAVIS);
-    if (!strcasecmp(av_get(*ac, AV_A_TYPE), AV_V_TYPE_LOGSTATS)) {
+    char *t = av_get(*ac, AV_A_TYPE);
+    if (t && !strcasecmp(t, AV_V_TYPE_LOGSTATS)) {
 	unsigned long long count_s = 0;
 	unsigned long long count_r = 0;
 	unsigned long long count_s_p = 0;
@@ -626,6 +627,7 @@ static int mavis_recv_in(mavis_ctx * mcx, av_ctx ** ac, void *app_ctx)
 	*ac = qp->ac;
 	av_set(*ac, AV_A_CURRENT_MODULE, mcx->identifier);
 	RB_delete_but_keep_data(mcx->outgoing, r);
+	free(qp);
 	result = mavis_send(mcx->top, ac);
 	if (result == MAVIS_FINAL)
 	    result = MAVIS_FINAL_DEFERRED;

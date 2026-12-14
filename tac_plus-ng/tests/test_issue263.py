@@ -54,7 +54,7 @@ CONFIG = """
 """
 
 
-@unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
+@unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
 class MsChap(DaemonTestCase):
     CONFIG = CONFIG
 

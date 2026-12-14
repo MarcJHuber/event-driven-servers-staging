@@ -896,8 +896,8 @@ class TlsSample(TlsSampleCase):
         sock = tls.PskSocket((self.daemon.address, self.daemon.ports["psk"]), "psk-demo", "0123456789abcdef0123456789abcdef", timeout=10.0)
         self.assertEqual(self.connect(sock=sock, timeout=10.0).pap("demo", "demo").status_name, "PASS")
         sock = tls.PskSocket((self.daemon.address, self.daemon.ports["psk"]), "psk-demo", "0123456789abcdef0123456789abcdee", timeout=10.0)
-        with self.assertRaises(Closed):
-            self.connect(sock=sock, timeout=10.0).pap("demo", "demo")
+        # no write: s_client can exit at the refused handshake before the write
+        self.assertTrue(self.connect(sock=sock, timeout=10.0).closed(), "the daemon took the wrong PSK")
 
     def test_single_connection(self):
         c = self.connect(single_connect=True)

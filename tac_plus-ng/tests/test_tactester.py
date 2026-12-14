@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import os
 import re
+import select
 import shutil
 import socket
 import ssl
@@ -232,6 +233,42 @@ id = tactester {
 """.replace("@PSK_KEY@", PSK_KEY)
 
 
+class DropFirstDatagram:
+    """A UDP relay to server that drops the first datagram of the client and passes all others."""
+
+    def __init__(self, test, server):
+        self.front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        test.addCleanup(self.front.close)
+        test.addCleanup(self.back.close)
+        self.front.bind((server[0], 0))
+        self.back.connect(server)
+        self.port = self.front.getsockname()[1]
+        self.dropped = 0
+        self.times = []     # time.monotonic() of each datagram of the client
+        self.stop = threading.Event()
+        t = threading.Thread(target=self.relay, daemon=True)
+        t.start()
+        test.addCleanup(t.join, 10)
+        test.addCleanup(self.stop.set)
+
+    def relay(self):
+        client = None
+        while not self.stop.is_set():
+            for s in select.select([self.front, self.back], [], [], 0.1)[0]:
+                if s is self.back:
+                    data = self.back.recv(65536)
+                    if client:
+                        self.front.sendto(data, client)
+                    continue
+                data, client = self.front.recvfrom(65536)
+                self.times.append(time.monotonic())
+                if self.dropped:
+                    self.back.send(data)
+                else:
+                    self.dropped = 1
+
+
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
 class RadiusDtlsPskDefaultCiphers(DaemonTestCase):
     """DTLS 1.2 PSK without "tls ciphers" on either side: the default TLS 1.2 lists share a PSK cipher."""
@@ -274,6 +311,18 @@ class RadiusDtlsPskDefaultCiphers(DaemonTestCase):
 }
 """)
         self.assertEqual(self.login(client), self.ACCEPT)
+
+    def test_lost_client_hello_is_sent_again_at_the_dtls_timer(self):
+        """A lost datagram of the handshake goes again after the DTLS timer of 1 s, within the 5 s of "timeout".
+
+        With a socket BIO, OpenSSL read until the timeout of the socket and sent the ClientHello again after 5 s.
+        """
+        relay = DropFirstDatagram(self, (self.daemon.address, self.daemon.ports["dtls"]))
+        lines = run_tactester(self, self.daemon.tmp, self.daemon.address, relay.port, "-m", "authc", "-u", "alice",
+                              "-p", "alicepw", client=DTLS_PSK_CLIENT, server="radius.dtls")
+        self.assertEqual(relay.dropped, 1)
+        self.assertEqual(lines, self.ACCEPT)
+        self.assertLess(relay.times[1] - relay.times[0], 3.0)   # the DTLS timer starts at 1 s, the socket waited 5 s
 
 
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")

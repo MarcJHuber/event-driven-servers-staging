@@ -151,18 +151,33 @@ void init_common_data(void)
     logopen();
 }
 
-void parse_error(struct sym *sym, char *fmt, ...)
+static void parse_error_report(struct sym *sym, char *fmt, va_list ap)
 {
     char msg[2 * MAX_INPUT_LINE_LEN];
-    va_list ap;
 
-    va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);
-    va_end(ap);
 
     if (common_data.debugtty || common_data.debugstderr)
 	fprintf(stderr, "%.*s\n%s:%u: %s\n", sym->len - sym->tlen, sym->in, sym->filename, sym->line, msg);
     report_cfg_error(LOG_ERR, ~0, "%s:%u: %s", sym->filename, sym->line, msg);
+}
+
+void parse_error_continue(struct sym *sym, char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    parse_error_report(sym, fmt, ap);
+    va_end(ap);
+}
+
+void parse_error(struct sym *sym, char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    parse_error_report(sym, fmt, ap);
+    va_end(ap);
 
     for (;;) {
 	while (sym->next)
@@ -282,6 +297,9 @@ void parse(struct sym *sym, enum token sc)
     sym_get(sym);
 }
 
+// each user of sym->buf sees it as a C string, so a NUL would silently cut the value
+#define NUL_IN_TEXT "The configuration cannot contain a NUL byte."
+
 static void sym_getchar(struct sym *sym)
 {
     if (sym->tlen < 1) {
@@ -298,6 +316,8 @@ static void sym_getchar(struct sym *sym)
 	if (!(*sym->tin & 0x80)) {
 	    sym->ch[0] = *sym->tin++;
 	    sym->tlen--;
+	    if (!sym->ch[0])
+		parse_error(sym, NUL_IN_TEXT);
 	    return;
 	}
 	if (sym->tlen > 1 && ((*sym->tin & 0xE0) == 0xC0) && (*(sym->tin + 1) & 0xC0) == 0x80)
@@ -529,6 +549,8 @@ static void getsym(struct sym *sym)
 			    report_cfg_error(LOG_INFO, ~0, "Unknown escape sequence '\\%c'", scc);
 			continue;
 		    }
+		    if (!sc)
+			parse_error(sym, NUL_IN_TEXT);
 		    buf_add(sym, sc);
 		    continue;
 		}
@@ -1992,6 +2014,7 @@ static struct sym *sym_child_new(struct sym *parent, char *in, size_t len)
     sym->in = sym->tin = Xcalloc(1, len + 1);
     memcpy(sym->in, in, len);
     sym->len = sym->tlen = (int) len;
+    sym->flag_prohibit_include = parent->flag_prohibit_include;
     sym->flag_prohibit_envvar = parent->flag_prohibit_envvar;
     sym->parent = parent;
     sym_init(sym);
@@ -2000,21 +2023,153 @@ static struct sym *sym_child_new(struct sym *parent, char *in, size_t len)
 
 void sym_child_free(struct sym *sym)
 {
+    while (sym->token_chain) {
+	struct token_chain *chain = sym->token_chain->next;
+	free(sym->token_chain);
+	sym->token_chain = chain;
+    }
     free(sym->filename);
     free(sym->in);
     free(sym);
 }
 
+#define REGEX_POSIX_DEPTH_MAX 100
+
+static unsigned long regex_posix_count(const char **s)
+{
+    unsigned long c = 0;
+    for (; isdigit((unsigned char) **s); (*s)++)
+	if (c <= REGEX_POSIX_SIZE_MAX)
+	    c = 10 * c + (unsigned long) (**s - '0');
+    return c;
+}
+
+// The ']' that ends the bracket expression at s, or the end of the string.
+static const char *regex_posix_bracket_end(const char *s)
+{
+    s++;
+    if (*s == '^')
+	s++;
+    if (*s == ']')
+	s++;
+    for (; *s && *s != ']'; s++)
+	if (*s == '[' && (s[1] == ':' || s[1] == '=' || s[1] == '.')) {
+	    const char *e = s + 2;
+	    while (*e && !(e[0] == s[1] && e[1] == ']'))
+		e++;
+	    if (!*e)
+		return e;
+	    s = e + 1;
+	}
+    return s;
+}
+
+// An estimate of the automaton of glibc regcomp(), which copies the item before a repetition; its memory grows with
+// the square of this size. Each item and '|' count 1, an empty group 2, and a repetition multiplies the item before it.
+static size_t regex_posix_size(const char *s)
+{
+    size_t total[REGEX_POSIX_DEPTH_MAX + 1] = { 0 }, last[REGEX_POSIX_DEPTH_MAX + 1] = { 0 }, n = 0;
+    int depth = 0;
+
+    for (; *s && n <= REGEX_POSIX_SIZE_MAX; s++) {
+	unsigned long w = 0;
+	switch (*s) {
+	case '(':
+	    if (depth == REGEX_POSIX_DEPTH_MAX)
+		return REGEX_POSIX_SIZE_MAX + 1;
+	    depth++;
+	    total[depth] = last[depth] = 0;
+	    continue;
+	case ')':
+	    if (!depth)
+		break;
+	    depth--;
+	    if (!total[depth + 1])	// with REG_NOSUB, glibc keeps the open and close nodes of an empty group only
+		total[depth + 1] = 2, n += 2;
+	    last[depth] = total[depth + 1];
+	    total[depth] += last[depth];
+	    continue;
+	case '|':
+	    total[depth]++, n++;
+	    last[depth] = 0;
+	    continue;
+	case '{':
+	    {
+		const char *e = s + 1;
+		unsigned long lo = regex_posix_count(&e), hi = lo;
+		if (*e == ',') {
+		    e++;
+		    hi = isdigit((unsigned char) *e) ? regex_posix_count(&e) : lo + 1;
+		}
+		if (*e != '}')
+		    break;
+		s = e;
+		w = hi;
+	    }
+	    /* FALLTHROUGH */
+	case '*':
+	case '?':
+	case '+':
+	    w = w < 2 ? 2 : (w > REGEX_POSIX_SIZE_MAX ? REGEX_POSIX_SIZE_MAX + 1 : w);
+	    n += last[depth] * (w - 1);
+	    total[depth] += last[depth] * (w - 1);
+	    last[depth] *= w;
+	    continue;
+	case '\\':
+	    if (s[1])
+		s++;
+	    break;
+	case '[':
+	    s = regex_posix_bracket_end(s);
+	    if (!*s)
+		return n;	// regcomp() reports it
+	    break;
+	}
+	total[depth]++, n++;
+	last[depth] = 1;
+    }
+    return n;
+}
+
+// regcomp() for the parser: a parse error for a regex that is wrong, too large, or past the budget of the text
+void parse_regcomp(struct sym *sym, regex_t *r, int cflags)
+{
+    struct sym *top = sym;
+    while (top->parent)
+	top = top->parent;
+
+    size_t size = regex_posix_size(sym->buf);
+    if (size > REGEX_POSIX_SIZE_MAX)
+	parse_error(sym, "In regular expression '%s': too large (more than %d items or %d levels of groups)", sym->buf,
+		    REGEX_POSIX_SIZE_MAX, REGEX_POSIX_DEPTH_MAX);
+    if (top->regex_budget) {
+	if (size * size > top->regex_budget - top->regex_used)
+	    parse_error(sym, "In regular expression '%s': the regular expressions of the backend answer are too large in total", sym->buf);
+	top->regex_used += size * size;
+    }
+
+    int errcode = regcomp(r, sym->buf, cflags);
+    if (errcode) {
+	char e[160];
+	regerror(errcode, r, e, sizeof(e));
+	parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
+    }
+}
+
 int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 {
     if (sym->code == S_leftbra) {
-#define SYM_COND_BUFSIZE 40960
-	char *buf = calloc(1, SYM_COND_BUFSIZE);
-	char *b = buf, *p;
+	// on the stack: a parse error in the loop leaves nothing behind
+#define COND_BUF_MAX 40960
+	char buf[COND_BUF_MAX];
+	char *b = buf, *be = buf + COND_BUF_MAX - 100;
 	int bc = 1;
 	enum token prev = S_unknown;
 #define EC_MAX 1024
 	int e[EC_MAX], ec = 0;
+	// nesting of brackets and negations: the condition parsers recurse for each level
+#define COND_DEPTH_MAX 1024
+	int depth = 0, db[COND_DEPTH_MAX + 2] = { 0 };
 
 	sym_get(sym);		// S_leftbra
 
@@ -2024,7 +2179,9 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 	*b++ = '(';
 	*b++ = '(';
 
-	while (bc && (b < buf + SYM_COND_BUFSIZE - 100)) {
+	while (bc) {
+	    if (b > be)
+		parse_error(sym, "Condition too long.");
 	    switch (sym->code) {
 	    case S_and:
 		*b++ = ')';
@@ -2033,6 +2190,7 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		*b++ = '&';
 		*b++ = ' ';
 		*b++ = '(';
+		depth = db[bc];
 		prev = sym->code;
 		sym_get(sym);
 		continue;
@@ -2045,10 +2203,13 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		*b++ = ' ';
 		*b++ = '(';
 		*b++ = '(';
+		depth = db[bc];
 		prev = sym->code;
 		sym_get(sym);
 		continue;
 	    case S_leftbra:
+		if (++depth > COND_DEPTH_MAX)
+		    parse_error(sym, "Condition nested too deeply.");
 		if (prev == S_exclmark) {
 		    *b++ = '(';
 		    *b++ = '(';
@@ -2061,6 +2222,7 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		*b++ = '(';
 		*b++ = '(';
 		bc++;
+		db[bc] = depth;
 		prev = sym->code;
 		sym_get(sym);
 		continue;
@@ -2082,6 +2244,7 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		    bc = 0;
 		    continue;
 		}
+		depth = db[bc];
 		prev = sym->code;
 		sym_get(sym);
 		continue;
@@ -2094,6 +2257,10 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 	    case S_tilde:
 		sym->flag_parse_pcre = 1;
 		break;
+	    case S_exclmark:
+		if (++depth > COND_DEPTH_MAX)
+		    parse_error(sym, "Condition nested too deeply.");
+		break;
 	    case S_eof:
 		parse_error(sym, "EOF unexpected");
 	    default:;
@@ -2101,17 +2268,18 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 	    prev = sym->code;
 	    *b++ = ' ';
 
-	    for (p = sym->raw; p < sym->tin - 1; p++)
-		*b++ = *p;
-	    *b = 0;
+	    ptrdiff_t raw_len = sym->tin - 1 - sym->raw;
+	    if (raw_len > be - b)
+		parse_error(sym, "Condition too long.");
+	    if (raw_len > 0) {
+		memcpy(b, sym->raw, raw_len);
+		b += raw_len;
+	    }
 	    sym_get(sym);
 	    sym->flag_parse_pcre = 0;
 	}
-	while (*b)
-	    b++;
 
 	*mysym = sym_child_new(sym, buf, b - buf);
-	free(buf);
 	return -1;
     }
     return 0;
@@ -2232,12 +2400,7 @@ static struct mavis_cond *mavis_cond_parse_r(struct sym *sym, mem_t *mem)
 #endif
 	    }
 	    m->s.rhs = calloc(1, sizeof(regex_t));
-	    errcode = regcomp((regex_t *) m->s.rhs, sym->buf, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
-	    if (errcode) {
-		char e[160];
-		regerror(errcode, (regex_t *) m->s.rhs, e, sizeof(e));
-		parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
-	    }
+	    parse_regcomp(sym, (regex_t *) m->s.rhs, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
 	    m->s.rhs_txt = strdup(sym->buf);
 	    sym_get(sym);
 	    return p ? p : m;

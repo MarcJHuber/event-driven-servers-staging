@@ -24,7 +24,8 @@ BACKENDS = (
     ("mavis_ldap_authonly.pl", {}, "x&y"),
     ("mavis_tacplus_passwd.pl", {}, "@"),
     ("mavis_tacplus_sms.pl", {}, "@"),
-    ("mavis_tacplus_radius.pl", {}, "@"),
+    # Authen::Radius dies at start without a dictionary file (default /etc/raddb/dictionary)
+    ("mavis_tacplus_radius.pl", {"RADIUS_DICTIONARY": os.devnull}, "@"),
     ("mavis_tacplus_opie.pl", {}, "@"),
 )
 

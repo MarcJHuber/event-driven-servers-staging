@@ -184,24 +184,13 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
     if (session->mavis_pending)
 	return;
 
-    tac_realm *r = session->ctx->realm;
-
-    for (; r; r = r->parent) {
-	if ((r->mavis_userdb == TRISTATE_NO) && !session->user) {
-	    f(session);
-	    return;
-	}
-	if (r->mcx == mcx)
-	    break;
-    }
-
-    if (!r) {
+    if ((session->ctx->realm->mavis_userdb != TRISTATE_YES) && !session->user) {
 	f(session);
 	return;
     }
 
-    if (r->mavis_user_acl) {
-	enum token token = eval_tac_acl(session, r->mavis_user_acl, S_realm);
+    if (session->ctx->realm->mavis_user_acl) {
+	enum token token = eval_tac_acl(session, session->ctx->realm->mavis_user_acl, S_realm);
 	if (token != S_permit) {
 	    report(session, LOG_ERR, ~0, "username '%s' looks bogus", session->username.txt);
 	    f(session);
@@ -231,8 +220,8 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 	av_set(avc, AV_A_CALLER_CAP, ":chpw:");
     if (session->nac_addr_valid)
 	av_set(avc, AV_A_IPADDR, session->nac_addr_ascii.txt);
-    if (r->name.txt)
-	av_set(avc, AV_A_REALM, r->name.txt);
+    if (session->ctx->realm->name.txt)
+	av_set(avc, AV_A_REALM, session->ctx->realm->name.txt);
 
     if (strcmp(type, AV_V_TACTYPE_INFO)) {
 	if (session->password)
@@ -397,7 +386,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
 	    if (!u || (u->dynamic && (!strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_AUTH) || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_CHPW)
 				      || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO)))) {
-		struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1 };
+		struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1,
+		    .regex_budget = REGEX_POSIX_BUDGET };
 
 		// mavis_switch() keeps only a session-specific user, it stays held until the end of the session
 		session->user = NULL;
@@ -627,8 +617,9 @@ void mavis_ctx_lookup(struct context *ctx, void (*f)(struct context *), const ch
     mavis_ctx *mcx = NULL;
     if (ctx->mavis_data)
 	mcx = ctx->mavis_data->mcx;
-    else
-	mcx = lookup_mcx(&session);
+    else			// no mavis backend acl: a host lookup has no user data to evaluate
+	for (tac_realm * r = ctx->realm; r && !mcx; r = r->parent)
+	    mcx = r->mcx;
 
     if (!mcx) {
 	f(ctx);
@@ -813,7 +804,8 @@ static void mavis_ctx_lookup_final(struct context *ctx, av_ctx *avc)
 	    h->mem = ctx->mem;
 	    init_host(h, ctx->host, ctx->realm, 0);
 
-	    struct sym sym = {.filename = ctx->device_addr_ascii.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1 };
+	    struct sym sym = {.filename = ctx->device_addr_ascii.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1,
+		.regex_budget = REGEX_POSIX_BUDGET };
 	    sym.in = sym.tin = profile;
 	    sym.len = sym.tlen = strlen(profile);
 	    if (!parse_host_profile(&sym, ctx->realm, h)) {
@@ -895,18 +887,7 @@ void mavis_dacl_lookup(tac_session *session, void (*f)(tac_session *), const cha
     if (session->mavis_pending)
 	return;
 
-    tac_realm *r = session->ctx->realm;
-
-    for (; r; r = r->parent) {
-	if ((r->mavis_userdb == TRISTATE_NO) && !session->user) {
-	    f(session);
-	    return;
-	}
-	if (r->mcx == mcx)
-	    break;
-    }
-
-    if (!r) {
+    if ((session->ctx->realm->mavis_userdb != TRISTATE_YES) && !session->user) {
 	f(session);
 	return;
     }
@@ -927,8 +908,8 @@ void mavis_dacl_lookup(tac_session *session, void (*f)(tac_session *), const cha
     av_set(avc, AV_A_USER, session->username.txt);
     av_setf(avc, AV_A_TIMESTAMP, "%d", session->session_id);
     av_set(avc, AV_A_TACTYPE, (char *) type);
-    if (r->name.txt)
-	av_set(avc, AV_A_REALM, r->name.txt);
+    if (session->ctx->realm->name.txt)
+	av_set(avc, AV_A_REALM, session->ctx->realm->name.txt);
 
     dump_av_pairs(session, avc, ">>> sent dacl");
     int result = mavis_send(mcx, &avc);
@@ -957,15 +938,17 @@ static void mavis_dacl_lookup_final(tac_session *session, av_ctx *avc)
 	(t = av_get(avc, AV_A_TIMESTAMP)) && (atoi(t) == session->session_id) &&	//
 	(result = av_get(avc, AV_A_RESULT)) && !strcmp(result, AV_V_RESULT_OK)) {
 
-	struct rad_dacl *dacl = lookup_dacl(session->username.txt, session);
-	if (dacl) {
-	    r = dacl->realm;
+	// the answer belongs to the session realm and replaces only a dynamic dACL there
+	struct rad_dacl key = {.name = session->username };
+	struct rad_dacl *dacl = r->dacls ? RB_lookup(r->dacls, &key) : NULL;
+	if (dacl && dacl->dynamic) {
 	    RB_search_and_delete(r->dacls, dacl);
+	    dacl = NULL;
 	}
 
 	struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1 };
 	char *profile = av_get(avc, AV_A_TACPROFILE);
-	if (!profile || parse_dacl_fmt(&sym, session, r, profile))
+	if (dacl || !profile || parse_dacl_fmt(&sym, session, r, profile))
 	    session->radius_data->dacl = NULL;
 	else
 	    session->mavisauth_res = S_permit;

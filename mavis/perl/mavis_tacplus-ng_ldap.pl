@@ -60,7 +60,7 @@ LDAP_BASE_GROUP
 	Example: "dc=example,dc=com"
 
 LDAP_CONNECT_TIMEOUT
-	Timeout for initital connect to remote LDAP server. Default: 1 (second)
+	Timeout for initial connect to remote LDAP server. Default: 1 (second)
 
 LDAP_FILTER
 	LDAP search filter
@@ -245,6 +245,8 @@ $LDAP_SKIP_POSIXGROUP	= $ENV{'LDAP_SKIP_POSIXGROUP'} if exists $ENV{'LDAP_SKIP_P
 $LDAP_SKIP_GROUPOFNAMES	= $ENV{'LDAP_SKIP_GROUPOFNAMES'} if exists $ENV{'LDAP_SKIP_GROUPOFNAMES'};
 $LDAP_DEBUG_TIME	= $ENV{'LDAP_DEBUG_TIME'} if exists $ENV{'LDAP_DEBUG_TIME'};
 
+# IO::Socket::SSL counts the handshake timeout in whole seconds; this must come before it loads
+{ package IO::Socket::SSL; use Time::HiRes qw(time); }
 use Net::LDAP qw(LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION LDAP_SIZELIMIT_EXCEEDED LDAP_NO_SUCH_OBJECT);
 use Net::LDAP::Constant qw(LDAP_EXTENSION_PASSWORD_MODIFY LDAP_CAP_ACTIVE_DIRECTORY);
 use Net::LDAP::Extension::SetPassword;
@@ -450,6 +452,13 @@ while ($in = <>) {
 	if (!defined $V[AV_A_USER]){
 		$V[AV_A_USER_RESPONSE] = "User not set.";
 		goto fatal;
+	}
+	my $tactype = $V[AV_A_TACTYPE] // "";
+	# this module checks only AUTH and CHPW and answers INFO: the next module, if any, decides; the result stays
+	my $checked = grep { $_ eq $tactype } (AV_V_TACTYPE_AUTH, AV_V_TACTYPE_CHPW, AV_V_TACTYPE_INFO);
+	unless ($checked || $flag_authorize_only) {	# FLAG_AUTHORIZE_ONLY: after the LDAP lookup
+		$result = MAVIS_DOWN;
+		goto bye;
 	}
 	if ($V[AV_A_USER] =~ /\(|\)|,|\||&|=|\*/){
 		$V[AV_A_USER_RESPONSE] = "Username not valid.";
@@ -663,7 +672,9 @@ retry_once:
 		# Keep the LDAP attributes for the next module. Only INFO ends here.
 		if ($flag_authorize_only && $V[AV_A_TACTYPE] ne AV_V_TACTYPE_INFO) {
 			$read_groups->(0);
-			goto down;
+			goto down if $checked;
+			$result = MAVIS_DOWN;	# the result stays
+			goto bye;
 		}
 
 		if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH) {

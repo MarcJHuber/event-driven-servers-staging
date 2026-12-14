@@ -48,6 +48,9 @@
 #include "misc/buffer.h"
 #include "misc/strops.h"
 #include "mavis/log.h"
+#if defined(WITH_CRYPTO) && OPENSSL_VERSION_NUMBER >= 0x30000000
+#include <openssl/provider.h>
+#endif
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
@@ -65,6 +68,7 @@ static struct context *ctx_spawnd = NULL;
 static void cleanup_spawnd(struct context *ctx __attribute__((unused)), int cur __attribute__((unused)))
 {
     if (ctx_spawnd) {
+	scm_spawnd_closed();
 	io_close(ctx->io, ctx_spawnd->sock);
 	ctx_spawnd = NULL;
     }
@@ -95,15 +99,9 @@ static void users_inc(void)
 
 static void users_dec(void)
 {
-    static int pending = 0;
-    pending++;
     common_data.users_cur--;
-    struct scm_data d = {.type = SCM_DONE, .count = pending };
-    if (ctx_spawnd && (common_data.scm_send_msg(ctx_spawnd->sock, &d, -1) < 0)) {
-	if  (errno != EAGAIN && errno != EWOULDBLOCK)
-		die_when_idle = 1;
-    } else
-	pending = 0;
+    if (ctx_spawnd && scm_send_done(ctx_spawnd->sock))
+	die_when_idle = 1;
     set_proctitle(die_when_idle ? ACCEPT_NEVER : ACCEPT_YES);
 }
 
@@ -159,15 +157,14 @@ static void periodics(struct context *ctx, int cur __attribute__((unused)))
     process_signals();
     io_child_reap();
 
-    struct scm_data sd = {.type = SCM_DYING };
     if (!die_when_idle && config.suicide && (config.suicide < io_now.tv_sec)) {
 	report(NULL, LOG_INFO, ~0, "Retire timeout is up. Told parent about this.");
-	common_data.scm_send_msg(ctx_spawnd->sock, &sd, -1);
+	if (ctx_spawnd)
+	    scm_send_dying(ctx_spawnd->sock);
 	die_when_idle = -1;
     }
 
-    sd.type = SCM_KEEPALIVE;
-    if (ctx_spawnd && !die_when_idle && common_data.scm_send_msg(ctx_spawnd->sock, &sd, -1) && errno != EAGAIN && errno !=EWOULDBLOCK)
+    if (ctx_spawnd && !die_when_idle && scm_send_keepalive(ctx_spawnd->sock))
 	die_when_idle = -1;
 
     if (common_data.users_cur == 0 && die_when_idle)
@@ -228,6 +225,10 @@ int main(int argc, char **argv, char **envp)
     cfg_init();
 
     buffer_setsize(0x8000, 0x10);
+#if defined(WITH_CRYPTO) && OPENSSL_VERSION_NUMBER >= 0x30000000
+    OSSL_PROVIDER_load(NULL, "legacy");
+    OSSL_PROVIDER_load(NULL, "default");
+#endif
 
     dns_tree_ptr_static = radix_new(NULL /* never freed */ , NULL);
 
@@ -275,6 +276,8 @@ int main(int argc, char **argv, char **envp)
 	ctx_spawnd->sock = dup(0);
 	dup2(2, 0);
 	fcntl(ctx_spawnd->sock, F_SETFL, O_NONBLOCK);
+	// a log or MAVIS process with this socket keeps the queue of a worker that died: spawnd would keep its end
+	fcntl(ctx_spawnd->sock, F_SETFD, FD_CLOEXEC);
 	io_register(common_data.io, ctx_spawnd->sock, ctx_spawnd);
 	io_set_cb_i(common_data.io, ctx_spawnd->sock, (void *) accept_control);
 	io_clr_cb_o(common_data.io, ctx_spawnd->sock);
@@ -761,10 +764,8 @@ static void accept_control_common(int s, struct scm_data_accept *sd, sockaddr_un
 	get_revmap_nas(ctx);
 
 	if (config.retire && (++id == config.retire) && !common_data.singleprocess) {
-	    struct scm_data d;
 	    report(&session, LOG_INFO, ~0, "Retire limit reached. Told parent about this.");
-	    d.type = SCM_DYING;
-	    common_data.scm_send_msg(ctx_spawnd->sock, &d, -1);
+	    scm_send_dying(ctx_spawnd->sock);
 	}
     } else {
 	close(s);

@@ -97,6 +97,10 @@ in a user and mount namespace of their own, with "unshare" and "mount"
 Alpine: linux-pam-dev) and the modules pam_debug, pam_exec and
 pam_permit. Without a namespace they are skipped, as the VRF tests.
 
+One test of test_process.py attaches strace to spawnd to delay its
+messages to the workers. It runs in a user and mount namespace, where
+it can trace spawnd. Without strace the test is skipped.
+
 run-tests configures and builds tac_plus-ng, the tactester client
 (only with OpenSSL; without it the tactester tests are skipped) and the
 older tac_plus daemon, installs them into build/<OS>/tests-prefix (no root needed, nothing outside the
@@ -121,10 +125,8 @@ To test an existing installation, or a build of another tree:
 
     TACTEST_PREFIX=/usr/local tac_plus-ng/tests/run-tests
 
-To build with AddressSanitizer and UndefinedBehaviorSanitizer (configure
-keeps only the compiler name, so run-tests passes the flags again to
-make; llvm puts llvm-symbolizer, for the stack traces in the reports,
-on PATH):
+To build with AddressSanitizer and UndefinedBehaviorSanitizer (llvm
+puts llvm-symbolizer, for the stack traces in the reports, on PATH):
 
     sudo apt-get install clang llvm
     TACTEST_CC="clang -g -fsanitize=address,undefined \

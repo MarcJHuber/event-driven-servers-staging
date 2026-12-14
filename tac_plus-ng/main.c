@@ -59,13 +59,13 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <openssl/err.h>
-#if OPENSSL_VERSION_NUMBER >= 0x30000000
+#endif
+#if (defined(WITH_SSL) || defined(WITH_CRYPTO)) && OPENSSL_VERSION_NUMBER >= 0x30000000
 #include <openssl/types.h>
 #include <openssl/evp.h>
 #include <openssl/provider.h>
 OSSL_PROVIDER *ossl_legacy = NULL;
 OSSL_PROVIDER *ossl_default = NULL;
-#endif
 #endif
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
@@ -84,6 +84,7 @@ static struct context *ctx_spawnd = NULL;
 static void cleanup_spawnd(struct context *ctx __attribute__((unused)), int cur __attribute__((unused)))
 {
     if (ctx_spawnd) {
+	scm_spawnd_closed();
 	io_close(ctx->io, ctx_spawnd->sock);
 	ctx_spawnd = NULL;
     }
@@ -221,14 +222,8 @@ static void users_inc(void)
 // Tell spawnd that a passed connection or datagram is done.
 static void users_done(void)
 {
-    static int pending = 0;
-    pending++;
-    struct scm_data d = {.type = SCM_DONE,.count = pending };
-    if (ctx_spawnd && (common_data.scm_send_msg(ctx_spawnd->sock, &d, -1) < 0)) {
-	if (errno != EAGAIN && errno != EWOULDBLOCK)
-	    die_when_idle = 1;
-    } else
-	pending = 0;
+    if (ctx_spawnd && scm_send_done(ctx_spawnd->sock))
+	die_when_idle = 1;
     set_proctitle(die_when_idle ? ACCEPT_NEVER : ACCEPT_YES);
 }
 
@@ -291,13 +286,11 @@ static void periodics(struct context *ctx, int cur __attribute__((unused)))
     if (!die_when_idle) {
 	if (config.suicide && (config.suicide < io_now.tv_sec)) {
 	    report(NULL, LOG_INFO, ~0, "Retire timeout is up. Told parent about this.");
-	    struct scm_data sd = {.type = SCM_DYING };
 	    if (ctx_spawnd)
-		common_data.scm_send_msg(ctx_spawnd->sock, &sd, -1);
+		scm_send_dying(ctx_spawnd->sock);
 	    die_when_idle = -1;
 	} else {
-	    struct scm_data sd = {.type = SCM_KEEPALIVE };
-	    if (ctx_spawnd && common_data.scm_send_msg(ctx_spawnd->sock, &sd, -1) && errno != EAGAIN && errno != EWOULDBLOCK)
+	    if (ctx_spawnd && scm_send_keepalive(ctx_spawnd->sock))
 		die_when_idle = -1;
 	}
     }
@@ -307,6 +300,10 @@ static void periodics(struct context *ctx, int cur __attribute__((unused)))
 
     expire_dynamic_users(config.default_realm);
     expire_dynamic_acls(config.default_realm);
+
+#ifdef WITH_SSL
+    eap_expire_sessions(config.default_realm);
+#endif
 
 #ifdef WITH_DNS
     expire_dns(config.default_realm);
@@ -321,7 +318,7 @@ static void periodics_ctx(struct context *ctx, int cur __attribute__((unused)))
 	    return;
 	}
 
-	if ((ctx->udp == BISTATE_YES) && (ctx->host->udp_timeout || ctx->dying) && (ctx->last_io + ctx->host->udp_timeout < io_now.tv_sec)) {
+	if ((ctx->udp == BISTATE_YES) && (ctx->host->udp_timeout || ctx->dying) && (ctx->last_io + ctx->host->udp_timeout < io_now.tv_sec) && (ctx->eap_hold_until < io_now.tv_sec)) {
 	    cleanup(ctx, ctx->sock);
 	    return;
 	}
@@ -342,7 +339,9 @@ static void periodics_ctx(struct context *ctx, int cur __attribute__((unused)))
 
     tac_script_expire_exec_context(ctx);
 
-    if ((ctx->host->cleanup_when_idle == TRISTATE_YES) && !ctx->out && !ctx->delayed && !RB_first(ctx->sessions) && !RB_first(ctx->shellctxcache))
+    if ((ctx->host->cleanup_when_idle == TRISTATE_YES) && !ctx->out && !ctx->delayed &&
+	!RB_first(ctx->sessions) && !RB_first(ctx->shellctxcache) &&
+	ctx->eap_hold_until < io_now.tv_sec)
 	cleanup(ctx, ctx->sock);
     else
 	io_sched_renew_proc(ctx->io, ctx, (void *) periodics_ctx);
@@ -368,7 +367,7 @@ int main(int argc, char **argv, char **envp)
     cfg_init();
 
     buffer_setsize(0x8000, 0x10);
-#if OPENSSL_VERSION_NUMBER >= 0x30000000
+#if (defined(WITH_SSL) || defined(WITH_CRYPTO)) && OPENSSL_VERSION_NUMBER >= 0x30000000
     ossl_legacy = OSSL_PROVIDER_load(NULL, "legacy");
     ossl_default = OSSL_PROVIDER_load(NULL, "default");
 #endif
@@ -406,6 +405,8 @@ int main(int argc, char **argv, char **envp)
 	ctx_spawnd->sock = dup(0);
 	dup2(2, 0);
 	fcntl(ctx_spawnd->sock, F_SETFL, O_NONBLOCK);
+	// a log or MAVIS process with this socket keeps the queue of a worker that died: spawnd would keep its end
+	fcntl(ctx_spawnd->sock, F_SETFD, FD_CLOEXEC);
 	io_register(common_data.io, ctx_spawnd->sock, ctx_spawnd);
 	io_set_cb_i(common_data.io, ctx_spawnd->sock, (void *) accept_control);
 	io_clr_cb_o(common_data.io, ctx_spawnd->sock);
@@ -429,14 +430,16 @@ int main(int argc, char **argv, char **envp)
 }
 
 #ifdef WITH_SSL
-void update_bio(struct context *ctx)
+ssize_t update_bio(struct context *ctx)
 {
+    ssize_t len = 0;
     if (ctx->rbio) {
 	char buf[8192];
-	ssize_t len = Read(ctx->sock, buf, sizeof(buf));
+	len = Read(ctx->sock, buf, sizeof(buf));
 	if (len > 0)
 	    BIO_write(ctx->rbio, buf, len);
     }
+    return len;
 }
 #endif
 
@@ -931,6 +934,30 @@ static const char *tls_error_hint(struct context *ctx, int r, int sys_errno)
     return "unexpected eof while reading";
 }
 
+// After the ServerHello, a DTLS 1.3 client waits for a lost part of the flight (RFC 9147 5.8): send it again.
+// Only once for each datagram of the peer while its address is not verified (dtls_peer_verified).
+static void dtls_timer(struct context *ctx, int cur __attribute__((unused)))
+{
+    io_sched_del(ctx->io, ctx, (void *) dtls_timer);
+    ctx->dtls_retransmitted = BISTATE_YES;
+    ERR_clear_error();
+    // a write that must wait is a lost datagram
+    if (DTLSv1_handle_timeout(ctx->tls) < 0 && SSL_get_error(ctx->tls, -1) != SSL_ERROR_WANT_WRITE) {
+	set_tls_error(ctx);
+	reject_conn(ctx, "DTLS handshake timeout", __func__, __LINE__);
+    }
+}
+
+static void dtls_timer_set(struct context *ctx)
+{
+    struct timeval tv;
+    io_sched_del(ctx->io, ctx, (void *) dtls_timer);
+    // not above another event, e.g. a cleanup() of users_inc()
+    if (ctx->udp && (ctx->dtls_peer_verified || !ctx->dtls_retransmitted) && io_sched_peek(ctx->io, ctx) == (void *) periodics_ctx
+	&& DTLSv1_get_timeout(ctx->tls, &tv))
+	io_sched_add(ctx->io, ctx, (void *) dtls_timer, tv.tv_sec, tv.tv_usec);
+}
+
 static void accept_control_tls(struct context *ctx, int cur)
 {
     const char *hint = "";
@@ -939,16 +966,25 @@ static void accept_control_tls(struct context *ctx, int cur)
 
     ctx->last_io = io_now.tv_sec;
 
-    update_bio(ctx);
+    struct timeval tv;
+    // a write that waited goes on, it is no retransmission
+    int expired = ctx->udp && !SSL_want_write(ctx->tls) && DTLSv1_get_timeout(ctx->tls, &tv) && !tv.tv_sec && !tv.tv_usec;
+    ssize_t len = update_bio(ctx);
+    if (expired)		// SSL_accept() sends the flight again itself
+	ctx->dtls_retransmitted = BISTATE_YES;
+    else if (len > 0)
+	ctx->dtls_retransmitted = BISTATE_NO;
     int r = SSL_accept(ctx->tls);
     int sys_errno = errno;
     switch (r) {
     default:
 	switch (SSL_get_error(ctx->tls, r)) {
 	case SSL_ERROR_WANT_READ:
+	    dtls_timer_set(ctx);
 	    io_set_i(ctx->io, cur);
 	    return;
-	case SSL_ERROR_WANT_WRITE:
+	case SSL_ERROR_WANT_WRITE:	// OpenSSL 3 must not send a flight again in the middle of a write
+	    io_sched_del(ctx->io, ctx, (void *) dtls_timer);
 	    io_set_o(ctx->io, cur);
 	    return;
 	default:
@@ -963,6 +999,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 	reject_conn(ctx, hint, __func__, __LINE__);
 	return;
     case 1:
+	io_sched_del(ctx->io, ctx, (void *) dtls_timer);
 	break;
     }
 
@@ -976,6 +1013,16 @@ static void accept_control_tls(struct context *ctx, int cur)
 	reject_conn(ctx, "ALPN", __func__, __LINE__);
 	return;
     }
+    const unsigned char *alpn;
+    unsigned int alpn_len;
+    SSL_get0_alpn_selected(ctx->tls, &alpn, &alpn_len);
+    ctx->radius_1_1 = (alpn_len == sizeof(ALPN_RADIUS_1_1) - 2 && !memcmp(alpn, &ALPN_RADIUS_1_1[1], alpn_len)) ? BISTATE_YES : BISTATE_NO;
+#ifndef SSL_CLIENT_HELLO_SUCCESS	// no SSL_CTX_set_client_hello_cb() (LibreSSL, BoringSSL): refuse after the handshake
+    if (ctx->alpn_offered != BISTATE_YES && !ctx->tls_psk_identity.txt && alpn_radius_1_1_only(ctx->realm)) {
+	reject_conn(ctx, "ALPN radius/1.1 required", __func__, __LINE__);
+	return;
+    }
+#endif
     if (ctx->sni_passed != BISTATE_YES) {
 	reject_conn(ctx, "SNI", __func__, __LINE__);
 	return;
@@ -2426,10 +2473,8 @@ static void accept_control_final(struct context *ctx)
     io_sched_add(ctx->io, ctx, (void *) periodics_ctx, 60, 0);
     if (config.retire && (++count == config.retire) && !common_data.singleprocess) {
 	report(&session, LOG_INFO, ~0, "Retire limit reached. Told parent about this.");
-	if (ctx_spawnd) {
-	    struct scm_data d = {.type = SCM_DYING };
-	    common_data.scm_send_msg(ctx_spawnd->sock, &d, -1);
-	}
+	if (ctx_spawnd)
+	    scm_send_dying(ctx_spawnd->sock);
     }
     STATICSTR(start, "CONN-START");
     ctx->msgid = &msgid_start;

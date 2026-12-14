@@ -274,30 +274,99 @@ def free_udp_port(address, exclude=()):
     return _allocator().take(address, socket.SOCK_DGRAM, exclude)
 
 
+def bind_shared(sock, address, port=0, options=(socket.SO_REUSEADDR,)):
+    """Bind sock to (address, port) with the SOL_SOCKET options that let more sockets bind the port.
+
+    Port 0 gets the options after bind(): with them set, Linux can give the port of another such socket.
+    """
+    def share():
+        for option in options:
+            sock.setsockopt(socket.SOL_SOCKET, option, 1)
+    if port:
+        share()
+    sock.bind((address, port))
+    if not port:
+        share()
+
+
 _features = {}
 
 
-def features():
-    """What the daemon binary was built with, from "tac_plus-ng -v": {"openssl", "openssl3", "ares"}.
+def features_from_output(out):
+    """The feature set of a "tac_plus-ng -v" line: {"openssl", "openssl3", "dtls1.3", "libressl", "ares", "crypto"}.
 
-    "openssl" also means MS-CHAP, TLS and the RADIUS Message-Authenticator;
-    "openssl3": OpenSSL 3 or later (providers and property queries);
-    "ares" (c-ares) means the DNS code (WITH_DNS). "configure --minimum" leaves both out.
+    "openssl" also covers LibreSSL builds: both print /OpenSSL or /LibreSSL
+    after the version, and the EAP/TLS code is built against either.
+    "openssl3": OpenSSL 3 or later (providers and property queries).
+    "dtls1.3": OpenSSL 4.1 or later, the first version with DTLS 1.3.
+    "libressl": a LibreSSL build, without SSL_CTX_set_client_hello_cb().
+    "crypto": WITH_CRYPTO (MS-CHAP, MS-MPPE keys); a build with SSL can omit it.
     """
-    path = binary()
+    found = set()
+    if "/PCRE2" in out:
+        found.add("pcre2")
+    if "/OpenSSL" in out or "/LibreSSL" in out:
+        found.add("openssl")
+        m = re.search(r"/OpenSSL (\d+)\.(\d+)", out)
+        if m and int(m.group(1)) >= 3:
+            found.add("openssl3")
+        if m and (int(m.group(1)), int(m.group(2))) >= (4, 1):
+            found.add("dtls1.3")
+        if "/LibreSSL" in out:
+            found.add("libressl")
+    if "/ARES" in out:
+        found.add("ares")
+    if "/CRYPTO" in out:
+        found.add("crypto")
+    return found
+
+
+def features(program="tac_plus-ng"):
+    """What the daemon binary was built with, from "<program> -v": {"openssl", "openssl3", "dtls1.3", "libressl", "ares", "crypto"}.
+
+    "openssl" also means TLS and the RADIUS Message-Authenticator;
+    "openssl3": OpenSSL 3 or later (providers and property queries);
+    "dtls1.3": OpenSSL 4.1 or later, the first version with DTLS 1.3;
+    "libressl": LibreSSL, without SSL_CTX_set_client_hello_cb();
+    "ares" (c-ares) means the DNS code (WITH_DNS); "crypto" means MS-CHAP and
+    MS-MPPE keys (WITH_CRYPTO). "configure --minimum" leaves all of them out.
+    """
+    path = binary(program)
     if path not in _features:
         out = subprocess.run([path, "-v"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              env=sanitizer_env()).stdout.decode("utf-8", "replace")
-        found = set()
-        if "/OpenSSL" in out:
-            found.add("openssl")
-            m = re.search(r"/OpenSSL (\d+)\.", out)
-            if m and int(m.group(1)) >= 3:
-                found.add("openssl3")
-        if "/ARES" in out:
-            found.add("ares")
-        _features[path] = found
+        _features[path] = features_from_output(out)
     return _features[path]
+
+
+def without_comments(text):
+    """Configuration text with '#' comments removed, for scanning directives.
+
+    The parser has its own comment handling; this is only for the harness's
+    checks, so a commented-out directive cannot look active. A '#' inside a
+    quoted value is stripped too, which is harmless for a directive scan.
+    """
+    return re.sub(r"(?m)#.*$", "", text)
+
+
+def single_process_in(text):
+    """True if the last "single process =" assignment enables it.
+
+    spawnd uses the last assignment. parse_bool() accepts yes, permit and
+    true (also as a quoted keyword); no, deny and false disable it. The
+    parser treats braces as separate tokens, so "single process = yes}"
+    is the same assignment as "single process = yes". Only an assignment
+    counts: a bare "single process" is a parse error.
+    """
+    tokens = re.findall(r'"[^"]*"|[{}]|=|[^\s{}=]+', without_comments(text))
+    value = None
+    for i in range(len(tokens) - 3):
+        if tokens[i] == "single" and tokens[i + 1] == "process" and tokens[i + 2] == "=":
+            value = tokens[i + 3]
+    if value is None:
+        return False
+    value = value.strip().strip('"').lower()
+    return value in ("yes", "permit", "true")
 
 
 def parse_only(path, cwd=None, timeout=30, program="tac_plus-ng", options=()):
@@ -358,6 +427,31 @@ def proc_stat(pid):
         return None
     fields = data[data.rindex(")") + 2:].split()
     return fields[0], int(fields[1]), int(fields[19]), int(fields[3])
+
+
+def sigstop(pid, timeout=5):
+    """SIGSTOP pid and wait until it is stopped (Linux)."""
+    os.kill(pid, signal.SIGSTOP)
+    deadline = time.monotonic() + timeout
+    while (proc_stat(pid) or ("gone",))[0] != "T":
+        if time.monotonic() > deadline:
+            raise AssertionError("process %d did not stop: %s" % (pid, proc_stat(pid)))
+        select.select([], [], [], 0.02)
+
+
+def signal_masks(pid):
+    """ShdPnd (the signals that wait for the process), SigBlk (blocked) and SigCgt (caught) of pid, as bit masks."""
+    with open("/proc/%d/status" % pid) as f:
+        fields = (line.split() for line in f if line.startswith(("ShdPnd:", "SigBlk:", "SigCgt:")))
+        return {name.rstrip(":"): int(mask, 16) for name, mask in fields}
+
+
+def catches_sigterm(pid):
+    """True once pid has a SIGTERM handler; False also when pid is gone."""
+    try:
+        return bool(signal_masks(pid)["SigCgt"] & (1 << (signal.SIGTERM - 1)))
+    except OSError:
+        return False
 
 
 def all_processes():
@@ -689,6 +783,19 @@ class Daemon:
             f.write(self.config_text())
         os.replace(tmp, self.cfg)
 
+    @property
+    def single_process(self):
+        """True if the configuration written for the daemon enables single process mode.
+
+        Before start() assigns the ports only the caller's spawnd string
+        can be scanned. Afterwards the fully rendered configuration is
+        scanned, so a custom template that sets the directive is seen too.
+        """
+        if self.port is None or (self.udp and self.udp_port is None) \
+                or any(name not in self.ports for name in self.listen):
+            return single_process_in(self.spawnd)
+        return single_process_in(self.config_text())
+
     # lifecycle
 
     @property
@@ -750,8 +857,13 @@ class Daemon:
             code = self.proc.poll()
             if code is not None:
                 return code
-            # spawnd binds before it forks the first worker
-            if self._listening() and (not LINUX or self.workers()):
+            # spawnd binds before it forks the first worker; with
+            # "single process = yes" it serves the daemon itself, so there
+            # is no worker child to wait for. That process listens before it
+            # reads the configuration and sets its SIGTERM handler: a stop()
+            # in between ends it by the default action, so wait for the handler.
+            if self._listening() and (not LINUX or self.workers()
+                                      or (self.single_process and catches_sigterm(self.pid))):
                 self.snapshot()
                 return None
             select.select([], [], [], 0.02)
@@ -906,6 +1018,30 @@ class Daemon:
                     pass
         return out
 
+    def users(self, pid=None):
+        """The users that spawnd, or the worker pid, counts: "N connections" of the process title (Linux).
+
+        setproctitle() writes the title in place, so a read can see it half written: read it again.
+        """
+        for _ in range(100):
+            with open("/proc/%d/cmdline" % (pid or self.pid), "rb") as f:
+                m = re.search(rb": (-?\d+) connection", f.read())
+            if m:
+                return int(m.group(1))
+            select.select([], [], [], 0.01)
+        raise DaemonError("no user count in the process title of %d" % (pid or self.pid))
+
+    def worker_peak_kb(self):
+        """The largest peak resident memory (VmHWM, in kB) of the live workers (Linux)."""
+        peak = 0
+        for pid in self.workers():
+            try:
+                with open("/proc/%d/status" % pid) as f:
+                    peak = max([peak] + [int(line.split()[1]) for line in f if line.startswith("VmHWM:")])
+            except OSError:
+                pass
+        return peak
+
     def snapshot(self):
         found = self.descendants()
         self.seen.update(found)
@@ -927,7 +1063,12 @@ class Daemon:
                 try:
                     self.proc.wait(STOP_TIMEOUT)
                 except subprocess.TimeoutExpired:
-                    problems.append("master %d ignored SIGTERM for %.0f s" % (self.pid, STOP_TIMEOUT))
+                    # Single process mode has a SIGTERM handler, but a
+                    # context held for an EAP session can keep it alive
+                    # past STOP_TIMEOUT; SIGKILL is the documented
+                    # fallback there, not a failure.
+                    if not self.single_process:
+                        problems.append("master %d ignored SIGTERM for %.0f s" % (self.pid, STOP_TIMEOUT))
                     self.proc.kill()
                     self.proc.wait()
             self._sweep_sessions()

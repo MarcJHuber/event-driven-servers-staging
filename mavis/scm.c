@@ -22,6 +22,7 @@
 #include <errno.h>
 
 #include "mavis/mavis.h"
+#include "misc/io_sched.h"
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
@@ -58,9 +59,98 @@ int scm_send_msg(int sock, struct scm_data *sd, int fd)
 
     errno = 0;
     int res = sendmsg(sock, &msg, MSG_NOSIGNAL);
-    if (res < 0)
+    if (res < 0) {
+	int e = errno;		// the caller reads it
 	logmsg("scm_send_msg: sendmsg: %s", strerror(errno));
+	errno = e;
+    }
     return (res != (ssize_t) vector.iov_len);
+}
+
+// SCM_DONE and SCM_DYING that found the socket to spawnd full. spawnd counts the users of a worker by them.
+static struct {
+    int sock;
+    int done;			// users that ended, at most the users of this worker
+    int dying;
+    int scheduled;		// retry_waiting() runs each RETRY_SECONDS
+    int closed;			// scm_spawnd_closed(): the descriptor can be in use for something else
+} waiting = {.sock = -1 };
+
+#define RETRY_SECONDS 1
+
+static int is_full(void)
+{
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS;
+}
+
+// 0: all sent, or the socket is full. -1: spawnd is gone.
+static int send_waiting(void)
+{
+    // spawnd drops all users of a worker at SCM_DYING: the SCM_DONE count is then of no use
+    struct scm_data sd = {.type = waiting.dying ? SCM_DYING : SCM_DONE,.count = waiting.dying ? 0 : waiting.done };
+    if ((waiting.done || waiting.dying) && common_data.scm_send_msg(waiting.sock, &sd, -1))
+	return is_full() ? 0 : -1;
+    waiting.done = waiting.dying = 0;
+    return 0;
+}
+
+static void forget_waiting(void)
+{
+    waiting.done = waiting.dying = 0;
+    waiting.sock = -1;
+}
+
+// Only retry_waiting() removes the timer: a callback that removes another event can break io_sched_exec().
+void scm_spawnd_closed(void)
+{
+    forget_waiting();
+    waiting.closed = 1;
+}
+
+static void retry_waiting(void *key, int cur __attribute__((unused)))
+{
+    if (waiting.sock < 0 || send_waiting() || !(waiting.done || waiting.dying)) {
+	forget_waiting();
+	io_sched_pop(common_data.io, key);
+	waiting.scheduled = 0;
+    } else
+	io_sched_renew_proc(common_data.io, key, (void *) retry_waiting);
+}
+
+static int send_counted(int sock, int done, int dying)
+{
+    if (waiting.closed)
+	return -1;
+    waiting.sock = sock;
+    waiting.done += done;
+    waiting.dying |= dying;
+    if (send_waiting()) {
+	forget_waiting();
+	return -1;
+    }
+    if ((waiting.done || waiting.dying) && !waiting.scheduled) {
+	io_sched_add(common_data.io, &waiting, (void *) retry_waiting, RETRY_SECONDS, 0);
+	waiting.scheduled = 1;
+    }
+    return 0;
+}
+
+int scm_send_keepalive(int sock)
+{
+    if (waiting.closed)
+	return -1;
+    struct scm_data sd = {.type = SCM_KEEPALIVE };
+    return (common_data.scm_send_msg(sock, &sd, -1) && !is_full()) ? -1 : 0;
+}
+
+int scm_send_done(int sock)
+{
+    return send_counted(sock, 1, 0);
+}
+
+int scm_send_dying(int sock)
+{
+    return send_counted(sock, 0, 1);
 }
 
 int scm_recv_msg(int sock, struct scm_data_accept *sd, size_t sd_len, int *fd)

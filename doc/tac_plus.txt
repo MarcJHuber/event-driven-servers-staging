@@ -2,7 +2,7 @@ TACACS+
 
 Marc Huber
 
-   $Id: 9b8e80aa53eaceb34f863c4a0ea13a93bc684d5c $
+   $Id: 7729f6a738878631baa2e3b90a2353a81bd3b9c9 $
      __________________________________________________________
 
    Table of Contents
@@ -2556,6 +2556,24 @@ regex-match-case = yes
    patterns need to be enclosed in slashes (/pattern/). Both POSIX
    and PCRE syntax may be used in the same configuration file.
 
+   A POSIX pattern has a size limit. This applies to command
+   arguments, ACLs and scripts. The C library makes a copy of the
+   item before each repetition, and its memory use increases with
+   the square of the size. Each character, bracket expression and
+   | has the size 1. An empty group (()) has the size 2. A
+   repetition multiplies the size of the item before it: ?, * and
+   + multiply by 2, {n} by n, {n,m} by m and {n,} by n+1, but each
+   repetition multiplies by 2 at least. A repetition of a group
+   multiplies the size of all items in the group. The size of a
+   pattern must not be more than 1000, and its groups must not
+   have more than 100 levels. For example, .{0,255} has the size
+   255, and a++++++++++ (10 repetitions) has the size 1024 and
+   causes a parse error. A profile from a MAVIS back-end has one
+   more limit: the sum of the squares of the sizes of its POSIX
+   patterns must not be more than 4000000 (for example, 4 patterns
+   of the size 1000). A larger profile causes a parse error. PCRE
+   patterns do not have these limits.
+
    The following configuration example permits user Fred to run
    the following commands:
 telnet 131.108.13.any_number
@@ -3134,6 +3152,31 @@ user = admin {
    DSE. Without it, a password change gets FAIL with Password
    change is unsupported. If the user cannot read the root DSE,
    the back-end tries the extended operation.
+
+   If unset, and FLAG_AUTHORIZE_ONLY is also unset, the backend
+   refuses a password change for a user that LDAP_FILTER_CHPW
+   finds. The user gets the message Password change is not
+   supported.
+
+   If LDAP_FILTER_CHPW does not find the user, the backend gives
+   the password change to the next module, also when FLAG_CHPW and
+   FLAG_AUTHORIZE_ONLY are both unset. A later module can then
+   change the password.
+
+   With FLAG_AUTHORIZE_ONLY, the backend does not change the
+   password, also when FLAG_CHPW is set. It reads the group and
+   profile attributes of the user, and it adds them to the request
+   for the next module. These attributes depend on
+   LDAP_SERVER_TYPE. With tacacs_schema, they are tacacsClient,
+   tacacsMember and tacacsProfile, and the backend does not use
+   memberOf. With another server type, they are only the memberOf
+   groups, if the backend uses memberOf (FLAG_USE_MEMBEROF, the
+   default for microsoft). Otherwise the backend adds no group or
+   profile attributes. If a group check refuses the user, the
+   password change fails. Otherwise the backend gives the password
+   change to the next module. It does not check shadowExpire, and
+   it does not give shadowExpire to the next module. If the
+   account expiry is necessary, a later module must check it.
 
    Default: unset
    FLAG_PWPOLICY
@@ -3975,6 +4018,10 @@ user = lol { service = ppp { protocol = ip { set addr-pool = foo } } }
        place of the chap keyword.
        Like ARAP, MSCHAP requires DES support. Use the --with-ssl
        flag when configuring the package.
+       With OpenSSL 3, DES is in the legacy provider. The daemon
+       loads the legacy provider when it starts. If the legacy
+       provider is not available, MS-CHAP logins fail and the
+       daemon logs an error.
      __________________________________________________________
 
 8. Canned Configurations

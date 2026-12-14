@@ -167,6 +167,7 @@ static int Mavis_send(mavis_ctx * mcx, av_ctx ** ac)
 	    script_verdict = mavis_script_eval(mcx, *ac, mcx->script_interim);
 	switch (script_verdict) {
 	case S_skip:
+	case S_return:		// as in Mavis_recv(): no mavis_recv_out(), but "script out" runs
 	    break;
 	default:
 	    result = mavis_recv_out(mcx, ac);

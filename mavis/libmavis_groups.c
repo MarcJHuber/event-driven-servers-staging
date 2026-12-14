@@ -95,12 +95,7 @@ static void parse_filter_regex(struct sym *sym, struct regex_list **l)
 	} else {
 	    (*l)->type = S_regex;
 	    (*l)->p = Xcalloc(1, sizeof(regex_t));
-	    errcode = regcomp((regex_t *) (*l)->p, sym->buf, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
-	    if (errcode) {
-		char e[160];
-		regerror(errcode, (regex_t *) (*l)->p, e, sizeof(e));
-		parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
-	    }
+	    parse_regcomp(sym, (regex_t *) (*l)->p, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
 	}
 	sym_get(sym);
     } while (parse_comma(sym));

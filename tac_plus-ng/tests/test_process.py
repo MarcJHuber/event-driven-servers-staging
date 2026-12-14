@@ -29,18 +29,27 @@
 """spawnd and the workers: signals, connection life time."""
 
 import collections
+import errno
 import os
+import resource
 import select
+import shutil
 import signal
+import socket
 import subprocess
+import sys
 import threading
 import time
 import unittest
 
-from tactest import (LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, detect, needs_loopback_net,
-                     needs_unix_diag)
-from tactest.daemon import DaemonError, alive, connections, free_port, proc_stat, spawnd_queue
+from tactest import (LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, Syslog, detect, needs_loopback_net,
+                     needs_syslog, needs_unix_diag, needs_wchan, radius, syslog_outside, wchan)
+from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, connections, cpu_seconds,
+                            free_port, proc_stat, signal_masks, sigstop, spawnd_queue, tcp_fds)
 from tactest.tacacs import HEADER_LEN
+from test_radius import NAS
+from test_radius import POLICY as RADIUS_POLICY
+from test_radius import SECRET as RADIUS_SECRET
 
 POLICY = """
 	user alice { password pap = clear alicepw }
@@ -277,15 +286,6 @@ class ConnectionTimeouts(DaemonTestCase):
         self.assertEqual(got, want, "closed after %.0f s; connection log:\n%s" % (time.monotonic() - start, log))
 
 
-def stop(test, pid):
-    """SIGSTOP pid and wait until it is stopped."""
-    os.kill(pid, signal.SIGSTOP)
-    deadline = time.monotonic() + 5
-    while proc_stat(pid)[0] != "T" and time.monotonic() < deadline:
-        select.select([], [], [], 0.02)
-    test.assertEqual(proc_stat(pid)[0], "T", "process %d did not stop" % pid)
-
-
 @unittest.skipUnless(LINUX, "workers are found through /proc")
 class StopAndContinue(DaemonTestCase):
     """#255: epoll_wait() interrupted (EINTR) made master and worker exit with status 70.
@@ -301,7 +301,7 @@ class StopAndContinue(DaemonTestCase):
     STOPPED = 0.5
 
     def stop_and_continue(self, pid):
-        stop(self, pid)
+        sigstop(pid)
         select.select([], [], [], self.STOPPED)
         os.kill(pid, signal.SIGCONT)
 
@@ -462,6 +462,46 @@ class ReloadKeepsListeners(DaemonTestCase):
             d.connect(timeout=2.0, listener="old").close()
         self.settle(d)
 
+    @needs_unix_diag
+    def test_sighup_keeps_the_connections_queued_for_a_slow_worker(self):
+        """The old worker reads its spawnd socket only after the new image started.
+
+        The worker sees the closed connection first and sends SCM_DONE. The
+        spawnd socket of the old image was closed, so the kernel discarded the
+        queued SCM_ACCEPT messages, and the clients lost their connections.
+        """
+        d = self.start_daemon(POLICY)
+        wait_for(self, d.workers, "no worker")
+        ((old, started),) = d.workers().items()
+        closed = d.connect()
+        self.assertEqual(closed.pap("alice", "alicepw").status_name, "PASS")
+        wait_for(self, lambda: connections(d.pid) == 1 and not spawnd_queue(d.pid, old),
+                 "the worker did not take the connection")
+        fds = len(os.listdir("/proc/%d/fd" % d.pid))
+        sigstop(old)
+        try:
+            closed.close()
+            queued = [d.connect() for _ in range(3)]
+            wait_for(self, lambda: connections(d.pid) == 4, "spawnd did not pass the connections")
+            # the new image starts while the old worker is stopped
+            d.reload()
+        finally:
+            os.kill(old, signal.SIGCONT)
+        lost = []
+        for c in queued:
+            try:
+                self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+            except (OSError, Closed) as e:
+                lost.append(repr(e))
+            c.close()
+        self.assertEqual(lost, [], "connections lost in the reload")
+        wait_for(self, lambda: not alive(old, started), "the old worker did not exit")
+        self.settle(d)
+        self.assertEqual(len(d.workers()), 1)
+        # the new image closes the socket to the old worker
+        wait_for(self, lambda: len(os.listdir("/proc/%d/fd" % d.pid)) == fds,
+                 "spawnd keeps descriptors of the old image")
+
 
 @unittest.skipUnless(LINUX, "the workers are found through /proc")
 class WorkerEndsAtTheUserLimit(DaemonTestCase):
@@ -513,16 +553,109 @@ class WorkerEndsAtTheUserLimit(DaemonTestCase):
             select.select([], [], [], 0.1)
         held.close()
 
-    def test_retiring_worker_keeps_the_limit(self):
-        """A worker at its "retire limit" sends SCM_DYING and still serves its connection: spawnd must not take another one."""
+    def test_retiring_worker_releases_the_limit(self):
+        """After SCM_DYING the listener takes a new client while the retired worker serves its connection."""
         d = self.start_daemon("\tretire limit = 1\n" + POLICY, spawnd=self.SPAWND, check=False)
         held = self.connect(daemon=d)
         self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
         select.select([], [], [], 1.5)  # spawnd reads SCM_DYING
-        with self.assertRaises((OSError, Closed, ProtocolError)):
-            with d.connect(timeout=3.0) as c:
-                c.pap("alice", "alicepw")
+        with d.connect(timeout=3.0) as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
         self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+
+
+@unittest.skipUnless(LINUX and shutil.which("ss"), "the backlog of a listener from ss (Linux)")
+class OverloadBacklog(DaemonTestCase):
+    """At the user limit, spawnd sets "overload backlog" on each listener, in each overload mode.
+
+    The normal backlog came back only for "overload = queue". With "overload = close",
+    the listener kept the small backlog after the limit.
+    """
+
+    CONFIG = None
+    SPAWND = "\tspawn { instances min = 1 instances max = 1 users min = 1 users max = 1 }\n"
+
+    def backlog(self, d):
+        out = subprocess.run(["ss", "-ltnH", "sport = :%d" % d.ports["small"]], stdout=subprocess.PIPE,
+                             check=True).stdout.split()
+        return int(out[2]) if out else None
+
+    def check_backlog_after_the_limit(self, overload):
+        d = self.start_daemon(POLICY, spawnd="\toverload = %s\n" % overload + self.SPAWND,
+                              listen={"small": "overload backlog = 8"})
+        normal = self.backlog(d)     # Linux takes at most net.core.somaxconn
+        if normal <= 8:
+            self.skipTest("backlog %d: not above the overload backlog of 8" % normal)
+        held = self.connect(daemon=d)
+        self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+        deadline = time.monotonic() + 5
+        while self.backlog(d) != 8 and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertEqual(self.backlog(d), 8, "the backlog at the user limit")
+        held.close()
+        deadline = time.monotonic() + 5
+        while self.backlog(d) != normal and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertEqual(self.backlog(d), normal, "the backlog after the user limit")
+
+    def test_overload_close(self):
+        self.check_backlog_after_the_limit("close")
+
+    def test_overload_queue(self):
+        self.check_backlog_after_the_limit("queue")
+
+
+@unittest.skipUnless(LINUX, "the connection count is read through /proc")
+@needs_loopback_net
+class ListenerEventAtTheUserLimit(DaemonTestCase):
+    """spawnd keeps its UDP listener when the user limit comes between two events of one poll.
+
+    One io_poll() call reports a TACACS+ connection and a RADIUS datagram.
+    The connection takes the last user slot, and spawnd stops reading its
+    listeners (io_clr_i()). io_poll() then found no callback for the
+    datagram and unregistered the UDP listener. The next epoll_ctl() for
+    the listener failed, and spawnd closed it: no RADIUS over UDP after
+    that.
+    """
+
+    CONFIG = None
+    # three slots: the two RADIUS contexts keep two after the test, the checks after the test need the third
+    SPAWND = "\tspawn { instances min = 1 instances max = 1 users min = 1 users max = 3 }\n"
+
+    def wait_connections(self, d, count):
+        deadline = time.monotonic() + 5
+        while connections(d.pid) != count:
+            self.assertLess(time.monotonic(), deadline, "spawnd does not count %d connections" % count)
+            select.select([], [], [], 0.02)
+
+    def test_both_listeners_work_after_the_limit(self):
+        d = self.start_daemon(RADIUS_POLICY, udp=True, spawnd=self.SPAWND)
+        held = [self.connect(daemon=d) for _ in range(2)]
+        for t in held:
+            self.assertEqual(t.pap("alice", "alicepw").status_name, "PASS")
+        self.wait_connections(d, 2)
+        c = self.radius(RADIUS_SECRET, daemon=d, source=NAS)
+        req = radius.Packet(radius.ACCESS_REQUEST)
+        req.attributes = [(radius.USER_NAME, b"alice"),
+                          (radius.USER_PASSWORD, radius.encrypt_password("alicepw", c.secret, req.authenticator))]
+        sigstop(d.pid)
+        try:
+            last = socket.create_connection(d.addr, timeout=5.0)
+            self.addCleanup(last.close)
+            c.send_raw(req.encode(c.secret, message_authenticator=True))
+        finally:
+            os.kill(d.pid, signal.SIGCONT)
+        self.wait_connections(d, 3)
+        last.close()    # the SCM_DONE of the worker turns the listeners on again
+        for t in held:
+            t.close()
+        reply = radius.Packet.decode(c.recv_raw())
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+        # the event order in the batch decides which listener was lost: check both with new clients
+        r = self.radius(RADIUS_SECRET, daemon=d, source=NAS).access_request("alice", "alicepw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        with d.connect() as t:
+            self.assertEqual(t.pap("alice", "alicepw").status_name, "PASS")
 
 
 @unittest.skipUnless(LINUX, "workers are found through /proc")
@@ -582,7 +715,7 @@ class DyingWorker(DaemonTestCase):
         (idle,) = set(d.workers()) - {first}
         # spawnd flags only a worker whose SCM_DONE it has read
         self.wait_for(lambda: connections(d.pid) == 1, 5, "spawnd did not count the closed connection")
-        stop(self, idle)
+        sigstop(idle)
         self.addCleanup(self.resume, idle)
 
         self.wait_for(lambda: spawnd_queue(d.pid, idle), 20, "spawnd did not send SCM_MAY_DIE to the idle worker")
@@ -604,6 +737,15 @@ class DyingWorker(DaemonTestCase):
         d.baseline = detect.Baseline(d, since=d.baseline)
         for pid in d.workers():
             d.baseline.forget(pid)
+
+
+def ptrace_allowed():
+    """False with Yama "ptrace_scope = 3": it refuses each attach, also in a user namespace."""
+    try:
+        with open("/proc/sys/kernel/yama/ptrace_scope") as f:
+            return f.read().strip() != "3"
+    except FileNotFoundError:
+        return True
 
 
 @unittest.skipUnless(LINUX, "the workers are found through /proc")
@@ -665,6 +807,41 @@ class WorkerConfigurationError(DaemonTestCase):
                               check=False)
         self.break_and_fix(d, addresses, "no-address\n", "127.0.0.3\n")
 
+    @needs_syslog
+    @unittest.skipUnless(shutil.which("strace") and ptrace_allowed(), "strace, and ptrace that Yama allows")
+    def test_new_workers_that_exit_before_the_hand_over_do_not_stop_the_service(self):
+        """spawnd exited with EX_TEMPFAIL (75) when no new worker took the connection: "Giving up".
+
+        strace delays each sendmsg() of the master, so that each new worker reads the bad file and exits first.
+        spawnd logs each such exit (exit code 78) to syslog.
+        """
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        addresses = self.scratch_file("addresses", "127.0.0.3\n")
+        d = self.start_daemon(POLICY + '\tdevice filenas {\n\t\taddress file = "%s"\n\t\tkey = filekey\n\t}\n' % addresses,
+                              check=False)
+        self.login_within(d, 10, "no login before the change")
+        self.write(addresses, "no-address\n")
+        for pid in d.workers():
+            os.kill(pid, signal.SIGKILL)
+        tracer = subprocess.Popen(["strace", "-o", os.devnull, "-e", "trace=sendmsg", "-e",
+                                   "inject=sendmsg:delay_enter=3s", "-p", str(d.pid)],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(tracer.wait)
+        self.addCleanup(tracer.terminate)
+        self.assertIn(b"attached", tracer.stderr.readline())
+        self.assertRejected(daemon=d, timeout=15.0)
+        wait_for(self, lambda: any(b"Giving up" in m for m in log.messages), "no new worker exited first")
+        tracer.terminate()
+        tracer.wait()
+        select.select([], [], [], 0.5)  # the master exited at once after "Giving up"
+        self.assertIsNone(d.proc.poll(), "the master exited:\n" + b"\n".join(log.messages).decode("utf-8", "replace"))
+        wait_for(self, lambda: any(b"terminated with a configuration error (exit code 78)" in m for m in log.messages),
+                 "spawnd did not log the exit of a new worker")
+        self.write(addresses, "127.0.0.3\n")
+        self.login_within(d, 10, "no login after the file was fixed")
+
     def test_configuration_error_at_the_start_stops_the_daemon(self):
         """Before a worker has read the configuration, a configuration error still stops spawnd."""
         addresses = self.scratch_file("bad-addresses", "no-address\n")
@@ -686,3 +863,392 @@ class WorkerConfigurationError(DaemonTestCase):
         d = self.start_daemon(POLICY, check=False)
         good = d.config_text()
         self.break_and_fix(d, d.cfg, good.replace("ruleset {", "no such directive\n\truleset {", 1), good)
+
+
+def pending(pid):
+    return signal_masks(pid)["ShdPnd"]
+
+
+def wait_for(test, condition, message, timeout=10):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        test.assertLess(time.monotonic(), deadline, message)
+        select.select([], [], [], 0.02)
+
+
+class SignalWhileLogging(DaemonTestCase):
+    """SIGTERM while the master waits in syslog(): the master logs "SIGTERM: exiting" and exits.
+
+    The test runs again in a user and mount namespace where /dev/log is a socket of the test. When the test stops
+    reading that socket, the next syslog() call of the master waits, with the lock of syslog() held.
+    """
+
+    CONFIG = None
+
+    @needs_syslog
+    @needs_wchan
+    def test_sigterm_while_the_master_logs(self):
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        d = self.start_daemon(POLICY, check=False)
+        wait_for(self, d.workers, "no worker")
+        (worker,) = d.workers()
+        log.pause()
+        # the master logs the end of the worker
+        os.kill(worker, signal.SIGKILL)
+        wait_for(self, lambda: wchan(d.pid) == "unix_wait_for_peer", "the master did not wait in syslog()")
+        os.kill(d.pid, signal.SIGTERM)
+        wait_for(self, lambda: not pending(d.pid) & (1 << (signal.SIGTERM - 1)), "the master did not take SIGTERM")
+        log.resume()
+        try:
+            self.assertEqual(d.proc.wait(STOP_TIMEOUT), 0)
+        except subprocess.TimeoutExpired:
+            self.fail("the master did not exit after SIGTERM (wchan %s)" % wchan(d.pid))
+        wait_for(self, lambda: any(b"SIGTERM: exiting" in m for m in log.messages), "no log line of the exit")
+
+
+@unittest.skipUnless(LINUX, "the signal masks are read from /proc")
+class SigtermDuringRestart(DaemonTestCase):
+    """SIGTERM while SIGHUP restarts the master and SIGTERM is blocked: the new image ends on it.
+
+    The test stops the master while catchhup() blocks SIGTERM, then sends SIGTERM: the signal waits for the new image.
+    """
+
+    CONFIG = None
+    HUP = 1 << (signal.SIGHUP - 1)
+    TERM = 1 << (signal.SIGTERM - 1)
+    USR1 = 1 << (signal.SIGUSR1 - 1)
+
+    def in_catchhup(self, pid):
+        masks = signal_masks(pid)
+        # execve() resets the SIGTERM handler; catchhup() leaves SIGUSR1 unblocked, a fork() of the new image does not
+        return masks["SigBlk"] & masks["SigCgt"] & self.TERM and not masks["SigBlk"] & self.USR1
+
+    def stopped(self, code):
+        """A python process that runs code and then stops itself; killed when the test ends."""
+        p = subprocess.Popen([sys.executable, "-c", "import os, signal, sys\n%s\nos.kill(os.getpid(), signal.SIGSTOP)"
+                              % code])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        wait_for(self, lambda: proc_stat(p.pid)[0] == "T", "the process did not stop")
+        return p.pid
+
+    def test_in_catchhup(self):
+        """in_catchhup() is true only for SIGTERM caught and blocked, with SIGUSR1 not blocked."""
+        catch = "signal.signal(signal.SIGTERM, lambda *a: None)\n"
+        # not SIG_BLOCK: the test runner can block signals
+        block = "signal.pthread_sigmask(signal.SIG_SETMASK, [%s])\n"
+        # the mask stays across execve(), the handler does not
+        after_execve = "os.execv(sys.executable, [sys.executable, '-c', %r])" % (
+            "import os, signal\nos.kill(os.getpid(), signal.SIGSTOP)")
+        cases = {
+            "catchhup()": (catch + block % "signal.SIGTERM", True),
+            "after execve()": (catch + block % "signal.SIGTERM" + after_execve, False),
+            "all signals blocked": (catch + block % "*signal.valid_signals()", False),
+            "SIGTERM not blocked": (catch + block % "", False),
+        }
+        for name, (code, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(bool(self.in_catchhup(self.stopped(code))), expected)
+
+    def took_sighup(self, pid):
+        masks = signal_masks(pid)
+        # SIGTERM blocked: in catchhup(), or in the new image before spawnd_main() unblocks it
+        return masks["SigBlk"] & self.TERM or not masks["ShdPnd"] & self.HUP
+
+    def sigterm_while_blocked(self):
+        """Start a daemon, restart it and send SIGTERM while the master blocks it; the daemon, or None if too late."""
+        d = self.start_daemon(POLICY, check=False)
+        wait_for(self, d.workers, "no worker")
+        (worker,) = d.workers()
+        # wait_for_servers() waits up to 1 s for the stopped worker
+        sigstop(worker)
+        os.kill(d.pid, signal.SIGHUP)
+        # spawnd takes SIGHUP in a second that is a multiple of 8
+        wait_for(self, lambda: self.took_sighup(d.pid), "the master did not take SIGHUP", 20)
+        try:
+            sigstop(d.pid)
+            # the stop came before catchhup() blocked SIGTERM, or after execve()
+            if not self.in_catchhup(d.pid):
+                return None
+            os.kill(d.pid, signal.SIGTERM)
+        finally:
+            os.kill(d.pid, signal.SIGCONT)
+        return d
+
+    def test_sigterm_before_the_new_image(self):
+        for _ in range(3):
+            d = self.sigterm_while_blocked()
+            if d:
+                break
+        else:
+            self.fail("the master was not in catchhup() with SIGTERM blocked when the test stopped it, 3 times")
+        try:
+            # spawnd_main() of the new image unblocks SIGTERM first: the default action ends it
+            self.assertEqual(d.proc.wait(STOP_TIMEOUT), -signal.SIGTERM)
+        except subprocess.TimeoutExpired:
+            self.fail("the master did not exit after SIGTERM")
+
+
+class SigtermBeforeExecv(DaemonTestCase):
+    """SIGTERM to a new worker before execv(): the worker ends, and the master keeps running.
+
+    The new worker has the SIGTERM handler of the master until execv(). The namespace maps no group 54321, so setgid()
+    fails: the worker logs before execv() and waits in syslog() while the test does not read /dev/log.
+    """
+
+    CONFIG = None
+    SPAWND = "\tspawn { instances min = 1 instances max = 2 users min = 1 users max = 1 groupid = 54321 }\n"
+
+    @staticmethod
+    def in_syslog(pid):
+        try:
+            return wchan(pid) == "unix_wait_for_peer"
+        except FileNotFoundError:
+            return False
+
+    @needs_syslog
+    @needs_unix_diag
+    @needs_wchan
+    def test_sigterm_to_a_worker_before_execv(self):
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        d = self.start_daemon(POLICY, spawnd=self.SPAWND, check=False)
+        held = self.connect(daemon=d)
+        self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+        (first,) = d.workers()
+        log.pause()
+        # the first worker is full: spawnd forks a second one for this connection
+        self.connect(daemon=d)
+        wait_for(self, lambda: [p for p in d.workers() if p != first and self.in_syslog(p)],
+                 "the new worker did not wait in syslog() before execv()")
+        (new,) = set(d.workers()) - {first}
+        # a failed handoff would go to a replacement worker, which then holds the last slot
+        wait_for(self, lambda: spawnd_queue(d.pid, new), "spawnd did not pass the connection to the new worker")
+        os.kill(new, signal.SIGTERM)
+        wait_for(self, lambda: not alive(new), "the new worker did not end on SIGTERM before execv()")
+        log.resume()
+        end = b"child (pid %d) terminated abnormally (signal %d)" % (new, signal.SIGTERM)
+        wait_for(self, lambda: any(end in m for m in log.messages),
+                 "the master did not log the SIGTERM end of the worker")
+        deadline = time.monotonic() + 10
+        while True:     # spawnd forks a new worker for this connection
+            self.assertIsNone(d.proc.poll(), "the master exited after SIGTERM to a worker:\n" + d.stderr_tail())
+            try:
+                with d.connect(timeout=2.0) as c:
+                    if c.pap("alice", "alicepw").status_name == "PASS":
+                        break
+            except (OSError, Closed, ProtocolError):
+                pass
+            self.assertLess(time.monotonic(), deadline, "no login after SIGTERM to a worker\n" + d.stderr_tail())
+            select.select([], [], [], 0.1)
+
+
+class DoneMessagesWaitForSpawnd:
+    """A worker tells spawnd with SCM_DONE that a user is gone. When the socket to spawnd was full, the message was lost.
+
+    The socket of the worker does not block. spawnd then counted users that were gone, for ever, and used
+    them to choose a worker and for "users max". Here USERS connections end while spawnd is stopped.
+    Mixed into a DaemonTestCase, also for tac_plus in test_tac_plus.py.
+    """
+
+    USERS = 1000
+
+    def wait_count(self, d, pid, want, timeout):
+        deadline = time.monotonic() + timeout
+        while d.users(pid) != want and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        return d.users(pid)
+
+    def test_done_messages_wait_for_spawnd(self):
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        # the worker raises its limit to hard and takes hard / 4 users (SCM_MAX)
+        if hard != resource.RLIM_INFINITY and hard < 4 * (self.USERS + 1):
+            self.skipTest("the hard descriptor limit is below %d" % (4 * (self.USERS + 1)))
+        if soft < self.USERS + 100:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (self.USERS + 100, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        # a datagram that waits in the socket uses about 768 bytes of the send buffer of the worker
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        with a, b:
+            if a.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) >= 512 * self.USERS:
+                self.skipTest("the socket to spawnd holds all %d messages" % self.USERS)
+        d = self.start_daemon(self.CONFIG, spawnd="\tspawn { users max = %d }\n" % (2 * self.USERS))
+        (worker,) = d.workers()
+        # the limit of spawnd, which the worker gets: the select backend (IO_POLL_MECHANISM=16) sets it to FD_SETSIZE
+        limit = resource.prlimit(worker, resource.RLIMIT_NOFILE)[1]
+        if limit != resource.RLIM_INFINITY and limit < 4 * (self.USERS + 1):
+            self.skipTest("the descriptor limit of the worker is %d, below %d" % (limit, 4 * (self.USERS + 1)))
+        conns = []
+        for _ in range(self.USERS + 1):
+            conns.append(socket.create_connection(d.addr))
+            self.addCleanup(conns[-1].close)
+        self.assertEqual(self.wait_count(d, worker, self.USERS + 1, 10.0), self.USERS + 1)
+        sigstop(d.pid)
+        self.addCleanup(os.kill, d.pid, signal.SIGCONT)
+        for c in conns[1:]:  # conns[0] stays: a count sent twice would show
+            c.close()
+        self.assertEqual(self.wait_count(d, worker, 1, 10.0), 1)
+        # spawnd is stopped and messages wait: the worker must not try again without a pause
+        cpu = cpu_seconds(worker)
+        select.select([], [], [], 2.0)
+        self.assertLess(cpu_seconds(worker) - cpu, 0.5, "the worker used the CPU while spawnd was stopped")
+        os.kill(d.pid, signal.SIGCONT)
+        self.assertEqual(self.wait_count(d, d.pid, 1, 5.0), 1, "spawnd still counts users that are gone")
+        select.select([], [], [], 2.5)  # more than two retries
+        self.assertEqual(d.users(d.pid), 1, "the worker sent the count again")
+        self.assertEqual(list(d.workers()), [worker], "the worker was replaced")
+
+
+@unittest.skipUnless(LINUX, "processes are found through /proc")
+class DoneMessages(DoneMessagesWaitForSpawnd, DaemonTestCase):
+    CONFIG = POLICY
+
+
+@unittest.skipUnless(LINUX, "processes are found through /proc")
+class RetiringWorkerAtTheUserLimit(DaemonTestCase):
+    """spawnd drops a worker and its users at SCM_DYING. When that frees the user limit, spawnd must take connections."""
+
+    CONFIG = None
+
+    def login(self, d):
+        """A connection that logs in, or None when spawnd does not take it."""
+        try:
+            c = self.connect(daemon=d, timeout=3.0)
+            if c.pap("alice", "alicepw").status_name == "PASS":
+                return c
+        except (OSError, Closed, ProtocolError):
+            pass
+        return None
+
+    def wait_count(self, d, want, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while d.users() != want and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        return d.users()
+
+    def test_connections_after_scm_dying(self):
+        # "retire limit = 2": the second user of a worker fills "users max" and makes it send SCM_DYING
+        d = self.start_daemon("\tretire limit = 2\n" + POLICY,
+                              spawnd="\tspawn { instances min = 1 instances max = 1 users min = 1 users max = 2 }\n")
+        held = [self.login(d), self.login(d)]
+        self.assertNotIn(None, held)
+        (old,) = d.workers()
+        d.baseline.forget(old)
+        self.assertEqual(self.wait_count(d, 0), 0, "spawnd still counts the users of the retiring worker")
+        new = self.login(d)
+        self.assertIsNotNone(new, "spawnd took no connection after SCM_DYING freed the user limit")
+        self.assertEqual(sorted(d.workers()), sorted([old] + [p for p in d.workers() if p != old]))
+        self.assertEqual(len(d.workers()), 2, "the new connection did not go to a new worker")
+        self.assertEqual(d.users(), 1)
+        for c in held:
+            c.close()
+        deadline = time.monotonic() + 5
+        while alive(old) and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertFalse(alive(old), "the retired worker did not exit when idle")
+        self.assertEqual(d.users(), 1, "the users of the retired worker were taken off twice")
+        new.close()
+        self.assertEqual(self.wait_count(d, 0), 0)
+
+
+@unittest.skipUnless(LINUX, "listeners are found through /proc")
+class OverloadReset(DaemonTestCase):
+    """"overload = reset" closes the listeners at "users max" and binds them again when a user leaves.
+
+    spawnd counted a failed bind again at each re-bind, and exited when the
+    count reached the number of listeners. A listener whose port was in use
+    stopped spawnd at the first re-bind, although the other listener worked.
+    """
+
+    CONFIG = None
+    SPAWND = "\toverload = reset\n\tspawn { users max = 1 }\n"
+    CYCLES = 3
+
+    def held(self, protocol="TCP"):
+        """A port that this test keeps in use."""
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if protocol == "UDP" else socket.SOCK_STREAM)
+        self.addCleanup(s.close)
+        s.bind(("127.0.0.1", 0))
+        if protocol == "TCP":
+            s.listen(1)
+        return s.getsockname()[1]
+
+    def wait_listening(self, d, listening, port=None):
+        deadline = time.monotonic() + 5
+        while ((port or d.port, TCP_LISTEN) in tcp_fds(d.pid)) != listening:
+            self.assertIsNone(d.proc.poll(), "spawnd exited with code %s" % d.proc.returncode)
+            self.assertLess(time.monotonic(), deadline, "spawnd did not %s listening" % ("start" if listening else "stop"))
+            select.select([], [], [], 0.02)
+
+    def overload(self, d):
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+            self.wait_listening(d, False)
+        self.wait_listening(d, True)
+
+    def test_a_listener_in_use_does_not_stop_spawnd(self):
+        for protocol in ("TCP", "UDP"):
+            with self.subTest(held=protocol):
+                extra = "\tlisten { address = 127.0.0.1 port = %d protocol = %s }\n" % (self.held(protocol), protocol)
+                d = self.start_daemon(POLICY, spawnd=self.SPAWND + extra, name="held-" + protocol)
+                for _ in range(self.CYCLES):
+                    self.overload(d)
+
+    def test_spawnd_exits_at_the_start_only_if_no_listener_binds(self):
+        """The first start has both ports in use: exit code 75. The second has a free port for the first listener."""
+        extra = "\tlisten { address = 127.0.0.1 port = %d }\n" % self.held()
+        d = self.start_daemon(POLICY, ports=[self.held()], spawnd=extra)
+        # a later attempt can also find its new port taken
+        self.assertEqual(d.exit_codes[:1], [EX_TEMPFAIL])
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+
+    def take_ports(self, d, ports):
+        """Overload d, then let other sockets take ports before the user leaves."""
+        others = []
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+            for port in ports:
+                self.wait_listening(d, False, port)
+                other = socket.socket()
+                self.addCleanup(other.close)
+                # the connection of c still uses the port of the first listener
+                other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        other.bind((d.address, port))
+                        break
+                    except OSError as e:
+                        # close() removes the descriptor before it releases the socket
+                        if e.errno != errno.EADDRINUSE or time.monotonic() > deadline:
+                            raise
+                        select.select([], [], [], 0.02)
+                other.listen(1)
+                others.append(other)
+        return others
+
+    def test_spawnd_exits_if_no_listener_binds_again(self):
+        """Another socket takes the port while spawnd is at "users max": spawnd has no listener left and exits."""
+        d = self.start_daemon(POLICY, check=False, spawnd=self.SPAWND)
+        self.take_ports(d, [d.port])
+        self.assertEqual(d.proc.wait(10), EX_TEMPFAIL)
+
+    def test_a_listener_with_bind_retry_delay_keeps_spawnd(self):
+        """Both ports are taken, but one listener has "bind retry delay": spawnd stays and binds it when it is free again."""
+        # check=False: the crash detectors probe the first listener, which has no retry
+        d = self.start_daemon(POLICY, check=False, spawnd=self.SPAWND, listen={"retry": "bind retry delay = 1"})
+        _, other = self.take_ports(d, [d.port, d.ports["retry"]])
+        # spawnd sets this process title after the re-bind and the exit check
+        deadline = time.monotonic() + 5
+        while b"accepting" not in open("/proc/%d/cmdline" % d.pid, "rb").read():
+            self.assertIsNone(d.proc.poll(), "spawnd exited with code %s" % d.proc.returncode)
+            self.assertLess(time.monotonic(), deadline, "spawnd did not bind again after the user left")
+            select.select([], [], [], 0.02)
+        other.close()
+        self.wait_listening(d, True, d.ports["retry"])
+        with d.connect(listener="retry") as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")

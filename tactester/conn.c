@@ -650,8 +650,16 @@ int conn_connect(struct conn *conn)
 	if (SSL_set_alpn_protos(conn->ssl, conn->alpn, conn->alpn_len))
 	    return conn_connect_fail(conn);
     }
-    if (!SSL_set_fd(conn->ssl, conn->fd)) {
-	return conn_connect_fail(conn);
+    if (stream) {
+	if (!SSL_set_fd(conn->ssl, conn->fd))
+	    return conn_connect_fail(conn);
+    } else {
+	// a socket BIO waits for the whole timeout: the datagram BIO waits for the DTLS timer and sends a lost flight again
+	BIO *bio = BIO_new_dgram(conn->fd, BIO_NOCLOSE);
+	if (!bio)
+	    return conn_connect_fail(conn);
+	BIO_ctrl(bio, BIO_CTRL_DGRAM_SET_CONNECTED, 0, &conn->su_peer);
+	SSL_set_bio(conn->ssl, bio, bio);
     }
 
     if (conn_update_timeout(conn))

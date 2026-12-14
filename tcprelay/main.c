@@ -31,8 +31,7 @@ static void periodics(struct context *ctx, int cur __attribute__((unused)))
     io_sched_renew(ctx->io, ctx);
     process_signals();		/* process pending signals */
 
-    struct scm_data sd = {.type = SCM_KEEPALIVE };
-    if (!die_when_idle && common_data.scm_send_msg(0, &sd, -1))
+    if (!die_when_idle && scm_send_keepalive(0))
 	die_when_idle = -1;
 
     if (common_data.users_cur == 0 && die_when_idle) {
@@ -131,7 +130,7 @@ int main(int argc, char **argv, char **envp)
 	io_set_cb_e(io, 0, (void *) cleanup_spawnd);
 	io_set_cb_h(io, 0, (void *) cleanup_spawnd);
 	io_set_i(io, 0);
-	fcntl(0, O_NONBLOCK);
+	fcntl(0, F_SETFL, O_NONBLOCK);
     }
 
     struct scm_data sd = {.type = SCM_MAX,.count = (io_get_nfds_limit(common_data.io) - 10) / 2 };
