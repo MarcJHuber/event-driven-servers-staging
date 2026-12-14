@@ -1111,13 +1111,15 @@ class CaEku(unittest.TestCase):
 class Features(unittest.TestCase):
     """features() of a build: the "-v" texts are those of real builds, "-P" answers as their parsers do."""
 
-    def features(self, version, psk):
+    NO_PSK = "echo \"probe.cfg:5: Expected 'accept', ... 'sni' or 'verify-depth', but got 'psk'\"; exit 78"
+
+    def features(self, version, psk, parse=None):
         with tempfile.TemporaryDirectory() as tmp:
             os.mkdir(os.path.join(tmp, "sbin"))
             path = os.path.join(tmp, "sbin", "tac_plus-ng")
             with open(path, "w") as f:
                 f.write("#!/bin/sh\n[ \"$1\" = -v ] && { echo '%s' >&2; exit 0; }\n" % version)
-                f.write("exit %d\n" % (0 if psk else 78))     # "-P": the exit code of the parser
+                f.write((parse or ("exit 0" if psk else self.NO_PSK)) + "\n")     # "-P": the answer of the parser
             os.chmod(path, 0o755)
             with mock.patch.dict(os.environ, {"TACTEST_PREFIX": tmp}):
                 return daemon.features()
@@ -1132,6 +1134,11 @@ class Features(unittest.TestCase):
 
     def test_minimum(self):
         self.assertEqual(self.features("tac_plus-ng version 1", True), set())
+
+    def test_psk_probe_crash_is_an_error(self):
+        for parse in ("kill -SEGV $$", "echo 'probe.cfg:5: no memory'; exit 1"):
+            with self.subTest(parse=parse), self.assertRaisesRegex(daemon.DaemonError, "PSK probe"):
+                self.features("tac_plus-ng version 1/OpenSSL 3.5.7 9 Jun 2026", None, parse)
 
     def test_psk_probe_of_the_build(self):
         """The probe configuration parses exactly when the build has TLS PSK."""

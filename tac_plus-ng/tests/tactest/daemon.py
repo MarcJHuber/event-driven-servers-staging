@@ -341,19 +341,24 @@ def features(program="tac_plus-ng"):
         out = subprocess.run([path, "-v"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              env=sanitizer_env()).stdout.decode("utf-8", "replace")
         found = features_from_output(out)
-        if program == "tac_plus-ng" and "openssl" in found and _parses(path, PSK_PROBE):
+        if program == "tac_plus-ng" and "openssl" in found and _psk_probe():
             found.add("psk")
         _features[path] = found
     return _features[path]
 
 
-def _parses(path, text):
+def _psk_probe():
+    """True if PSK_PROBE parses, False for the parse error of a build without TLS PSK; DaemonError for other answers."""
     with tempfile.TemporaryDirectory() as tmp:
         cfg = os.path.join(tmp, "probe.cfg")
         with open(cfg, "w") as f:
-            f.write(text)
-        return subprocess.run([path, "-P", cfg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              stdin=subprocess.DEVNULL, timeout=30, env=sanitizer_env()).returncode == 0
+            f.write(PSK_PROBE)
+        code, out = parse_only(cfg)
+    if code == 0:
+        return True
+    if code == 78 and "but got 'psk'" in out:
+        return False
+    raise DaemonError("PSK probe: tac_plus-ng -P exited with %d:\n%s" % (code, out))
 
 
 def without_comments(text):
