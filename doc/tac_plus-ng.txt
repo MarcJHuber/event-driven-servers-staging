@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 5338fc9431ec2dc6915f87bdf92ea95e7dda4b13 $
+   $Id: 95ec8e0b875e2b62ab6d34af59bbb64b8a005088 $
      __________________________________________________________
 
    Table of Contents
@@ -2768,12 +2768,27 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"
    must not be more than 1000, and its groups must not have more
    than 100 levels. For example, .{0,255} has the size 255, and
    a++++++++++ (10 repetitions) has the size 1024 and causes a
-   parse error. A profile from a MAVIS back-end has one more
-   limit: the sum of the squares of the sizes of its POSIX regular
-   expressions must not be more than 4000000 (for example, 4
-   expressions of the size 1000). A larger profile causes a parse
-   error. PCRE2 regular expressions (in slashes) do not have these
-   limits.
+   parse error. Assertions (^, $, \b, \B, \<, \>, \` and \') have
+   one more limit. After an assertion, the C library makes a copy
+   of the next items for each path and each condition with no
+   character between them. For each assertion, the parser counts
+   the assertion itself and the assertions and empty choices that
+   it can reach with no character between them. \b and \B count 2,
+   and the other assertions count 1. An empty choice is a choice
+   of two ways that can both match the empty string, for example
+   each optional copy of (a?){0,m}. It counts 1. The count goes
+   through optional items and groups that can match the empty
+   string, and into all alternatives of a group. The count must
+   not be more than 16. For example, ^.*$ has the count 2, and 17
+   ^ in a sequence or ^(a?){0,16} cause a parse error. A
+   repetition with no upper limit (*, + or {n,}) of a group that
+   has an assertion and can match the empty string also causes a
+   parse error, for example (\b)*. A profile from a MAVIS back-end
+   has one more limit: the sum of the squares of the sizes of its
+   POSIX regular expressions must not be more than 4000000 (for
+   example, 4 expressions of the size 1000). A larger profile
+   causes a parse error. PCRE2 regular expressions (in slashes) do
+   not have these limits.
      __________________________________________________________
 
 4.15. Rewriting User Names

@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">MAVIS - Modular Attribute-Value Interchange System</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: ddf07787afd6fa2cfc658060c8ac34c2362e7b58 $<br></span>
+<span class="releaseinfo">$Id: 9abd6edd1a7294a5d5131987997dfde5e5423774 $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -58,9 +58,9 @@
 <dt>5.3. <a class="lk" href="#AEN1156">MAVIS Scripting Language</a></dt>
 </dl>
 </dd>
-<dt>6. <a class="lk" href="#AEN1366">Testing your MAVIS configuration</a></dt>
-<dt>7. <a class="lk" href="#AEN1375">Environmental Variables</a></dt>
-<dt>8. <a class="lk" href="#AEN1380">Copyrights and Acknowledgements</a></dt>
+<dt>6. <a class="lk" href="#AEN1376">Testing your MAVIS configuration</a></dt>
+<dt>7. <a class="lk" href="#AEN1385">Environmental Variables</a></dt>
+<dt>8. <a class="lk" href="#AEN1390">Copyrights and Acknowledgements</a></dt>
 </dl>
 </div>
 <div class="section">
@@ -1166,7 +1166,7 @@ id = ftpd {
 <li>
 <p><span class="emphasis"><i class="emphasis">attribute</i></span> <tt class="literal">=~</tt> <span class="emphasis"><i class="emphasis">regex</i></span></p>
 <p>Exact match. Enclose <span class="emphasis"><i class="emphasis">regex</i></span> in <tt class="literal">/</tt> for PCRE.</p>
-<p>A POSIX <span class="emphasis"><i class="emphasis">regex</i></span> has a size limit of 1000 and at most 100 levels of groups. Each character, bracket expression and <tt class="literal">|</tt> has the size 1. An empty group (<tt class="literal">()</tt>) has the size 2. A repetition multiplies the size of the item before it: <tt class="literal">?</tt>, <tt class="literal">*</tt> and <tt class="literal">+</tt> by 2, <tt class="literal">{</tt><span class="emphasis"><i class="emphasis">n</i></span><tt class="literal">,</tt><span class="emphasis"><i class="emphasis">m</i></span><tt class="literal">}</tt> by <span class="emphasis"><i class="emphasis">m</i></span>, but by 2 at least. A larger <span class="emphasis"><i class="emphasis">regex</i></span> causes a parse error. The same limit applies to the POSIX regular expressions of the <tt class="literal">groups</tt> module.</p>
+<p>A POSIX <span class="emphasis"><i class="emphasis">regex</i></span> has a size limit of 1000 and at most 100 levels of groups. Each character, bracket expression and <tt class="literal">|</tt> has the size 1. An empty group (<tt class="literal">()</tt>) has the size 2. A repetition multiplies the size of the item before it: <tt class="literal">?</tt>, <tt class="literal">*</tt> and <tt class="literal">+</tt> by 2, <tt class="literal">{</tt><span class="emphasis"><i class="emphasis">n</i></span><tt class="literal">,</tt><span class="emphasis"><i class="emphasis">m</i></span><tt class="literal">}</tt> by <span class="emphasis"><i class="emphasis">m</i></span>, but by 2 at least. Assertions (<tt class="literal">^</tt>, <tt class="literal">$</tt>, <tt class="literal">\b</tt>, <tt class="literal">\B</tt>, <tt class="literal">\&lt;</tt>, <tt class="literal">\&gt;</tt>, <tt class="literal">\`</tt> and <tt class="literal">\'</tt>) have one more limit. For each assertion, the parser counts the assertion itself and the assertions and empty choices (choices of two ways that can both match the empty string) that it can reach with no character between them. <tt class="literal">\b</tt> and <tt class="literal">\B</tt> count 2, the others count 1, and the count must not be more than 16. A repetition with no upper limit of a group that has an assertion and can match the empty string is not permitted. A larger <span class="emphasis"><i class="emphasis">regex</i></span> causes a parse error. The same limit applies to the POSIX regular expressions of the <tt class="literal">groups</tt> module.</p>
 </li>
 <li>
 <p><span class="emphasis"><i class="emphasis">attribute</i></span> <tt class="literal">!~</tt> <span class="emphasis"><i class="emphasis">regex</i></span></p>
@@ -1338,7 +1338,7 @@ id = tac_plus {
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1366" id="AEN1366">6. Testing your MAVIS configuration</a></h2>
+<h2 class="section"><a name="AEN1376" id="AEN1376">6. Testing your MAVIS configuration</a></h2>
 <p>You'll almost certainly want to validate that your backend configuration behaves as expected. You can do so using the <tt class="literal">mavistest</tt> binary. Syntax is:</p>
 <pre class="screen">mavistest [options] &lt;config&gt; &lt;id&gt; &lt;type&gt; &lt;user&gt; [&lt;password&gt;]
 
@@ -1363,14 +1363,14 @@ Sample usage: mavistest -d -1  /usr/local/etc/tac_plus.cfg tac_plus TACPLUS joe 
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1375" id="AEN1375">7. Environmental Variables</a></h2>
+<h2 class="section"><a name="AEN1385" id="AEN1385">7. Environmental Variables</a></h2>
 <p>Text enclosed in double quotes may make use of environment variables, e.g.:</p>
 <pre class="screen">filename = "${HOME}/log.txt"</pre>
 <p>The braces are required. This applies to the configuration file only: tac_plus-ng does not replace environment variables in a user profile or other text from a backend.</p>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1380" id="AEN1380">8. Copyrights and Acknowledgements</a></h2>
+<h2 class="section"><a name="AEN1390" id="AEN1390">8. Copyrights and Acknowledgements</a></h2>
 <p>Please see the source for copyright and licensing information of individual files.</p>
 <ul>
 <li>
@@ -1418,7 +1418,7 @@ this stuff is worth it, you can buy me a beer in return.   Poul-Henning Kamp
 </li>
 <li>
 <p>The end-user documentation included with the redistribution, if any, must include the following acknowledgment:</p>
-<a name="AEN1429" id="AEN1429"></a>
+<a name="AEN1439" id="AEN1439"></a>
 <blockquote class="BLOCKQUOTE">
 <p>This product includes software developed by Marc Huber (<code class="email">&lt;<a class="lk" href="mailto:Marc.Huber@web.de">Marc.Huber@web.de</a>&gt;</code>).</p>
 </blockquote>
