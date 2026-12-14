@@ -217,7 +217,7 @@ static struct udp_queue *read_udp(struct spawnd_context *ctx, int s, sockaddr_un
 	return NULL;
     }
 
-    u = Xcalloc(1, sizeof(struct udp_queue) - 1 + len);
+    u = Xcalloc(1, sizeof(struct udp_queue) + len);
     memcpy(&u->remote_su, remote_su, sizeof(sockaddr_union));
     u->sd_udp.data_len = len;
     memcpy(&u->sd_udp.data, buf, len);
@@ -264,8 +264,6 @@ static struct udp_queue *read_udp(struct spawnd_context *ctx, int s, sockaddr_un
 	}
 	su_convert(&u->local_su, remote_su->sa.sa_family);
 
-	u->sd_udp.data_len = len;
-	memcpy(u->sd_udp.data, buf, len);
 	u->sd_udp.type = SCM_UDPDATA;
 	u->sd_udp.flags = ctx->sd_flags;
 	u->sd_udp.tls_versions = ctx->dtls_versions;
