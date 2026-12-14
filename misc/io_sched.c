@@ -995,6 +995,7 @@ static int epoll_io_poll(struct io_context *io, int poll_timeout, int *cax)
     Debug((DEBUG_PROC, "io_poll (%p)\n", io));
 
     *cax = 0;
+    int failed = 0;
 
     for (int i = 0; i < io->Epoll.nchanges; i++) {
 	int fd = io->Epoll.changelist[i];
@@ -1002,13 +1003,24 @@ static int epoll_io_poll(struct io_context *io, int poll_timeout, int *cax)
 	    struct epoll_event e;
 	    e.data.fd = fd;
 	    e.events = (io->handler[fd].want_read ? EPOLLIN : 0) | (io->handler[fd].want_write ? EPOLLOUT : 0);
-	    // Unmap first, so io_close() below doesn't reorder the list while it's being walked.
 	    io->Epoll.changemap[fd] = -1;
 	    if (epoll_ctl(io->Epoll.fd, EPOLL_CTL_MOD, fd, &e) < 0) {
+		int err = errno;
 #ifndef DEBUG
 		logerr("epoll_ctl (%s:%d)", __FILE__, __LINE__);
 #endif
-		io_close(io, fd);
+		// as kqueue does for EV_ERROR: EBADF means that the owner closed fd, else io_poll() calls its error callback
+		if (err == EBADF) {
+		    io_unregister(io, fd);
+		    continue;
+		}
+		if (io->rcache_map[fd] < 0) {
+		    io->rcache[*cax].events = 0;
+		    io->rcache[*cax].fd = fd;
+		    io->rcache_map[fd] = (*cax)++;
+		}
+		io->rcache[io->rcache_map[fd]].events |= POLLERR;
+		failed = 1;
 	    }
 	}
     }
@@ -1016,7 +1028,7 @@ static int epoll_io_poll(struct io_context *io, int poll_timeout, int *cax)
 
     int res;
     do {
-	res = epoll_wait(io->Epoll.fd, io->Epoll.eventlist, io->nfds_max, io->Epoll.ndiskfile ? 0 : poll_timeout);
+	res = epoll_wait(io->Epoll.fd, io->Epoll.eventlist, io->nfds_max, (io->Epoll.ndiskfile || failed) ? 0 : poll_timeout);
     } while (res < 0 && errno == EINTR);
 
     if (res < 0) {
@@ -1035,7 +1047,7 @@ static int epoll_io_poll(struct io_context *io, int poll_timeout, int *cax)
 	    io->rcache_map[cur] = (*cax)++;
 	}
 
-	io->rcache[io->rcache_map[cur]].events = io->Epoll.eventlist[i].events;
+	io->rcache[io->rcache_map[cur]].events |= io->Epoll.eventlist[i].events;
     }
 
     res += io->Epoll.ndiskfile;

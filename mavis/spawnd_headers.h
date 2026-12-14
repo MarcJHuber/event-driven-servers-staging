@@ -92,7 +92,6 @@ struct spawnd_data {
 struct spawnd_context {
     struct io_context *io;
     int fn;
-    u_int is_listener:1;	/* 0: server, 1: listener */
     u_int dying:1;		/* server only */
     u_int logged_retry:1;	/* server only */
     u_int inherited:1;		/* listener only, kept across SIGHUP */
@@ -120,6 +119,7 @@ struct spawnd_context {
     gid_t gid;
     mode_t mode;
     int retry_delay;
+    time_t error_time;		/* listener only, the last error */
     int keepcnt;
     int keepidle;
     int keepintvl;
@@ -132,6 +132,7 @@ struct spawnd_context {
 void get_exec_path(char **, char *);
 void spawnd_setup_signals(void);
 void spawnd_process_signals(void);
+void spawnd_exit(int);
 void spawnd_unblock_term(void);
 int spawnd_spawn_child(pid_t *);
 int spawnd_note_listener(sockaddr_union *, void *);
