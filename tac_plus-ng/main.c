@@ -646,7 +646,7 @@ static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd)
 	bp = &b->next;
 	return;
     }
-    if (sd->type == SCM_UDPDATA_MORE & more > 0) {
+    if ((sd->type == SCM_UDPDATA_MORE) && (more > 0)) {
 	*bp = Xcalloc(1, sizeof(struct inject_buffer) + sd->data_len - 1);
 	memcpy((*bp)->data, sd->data, sd->data_len);
 	(*bp)->len = sd->data_len;
