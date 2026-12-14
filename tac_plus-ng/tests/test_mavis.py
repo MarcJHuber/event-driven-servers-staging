@@ -1413,7 +1413,7 @@ class CachedUserRealm(DaemonTestCase):
                           ("INFO", "dev", "ACK"), ("CHAP", "dev", "ACK"), ("CHAP", "dev", "ACK"),
                           ("CHAP", "default", "ACK"), ("CHAP", "dev", "NAK")])
 
-    @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
+    @unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
     def test_uncached_mschap_checks_account_expiry_in_the_auth_reply(self):
         module = Stub.module(childs=(1, 1), script="""
 		script out {
@@ -1430,7 +1430,7 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(c.mschap("alice", "apw").status_name, "FAIL")
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("INFO", "ACK"), ("MSCH", "ACK")])
 
-    @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
+    @unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
     def test_cached_mschap_checks_account_expiry_in_the_auth_reply(self):
         module = Stub.module(childs=(1, 1), script="""
 		script out {
@@ -1783,7 +1783,7 @@ print(".")
                 expected = hashlib.sha1(master + bytes(40) + magic + bytes([0xf2]) * 40).digest()[:16]
                 self.assertEqual(plain, b"\x10" + expected + bytes(15))
     @needs_loopback_net
-    @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
+    @unittest.skipUnless({"crypto", "openssl"} <= features(), "RADIUS MS-CHAP needs a build with WITH_CRYPTO and OpenSSL")
     def test_mschap_backend_with_an_nt_hash_returns_the_radius_keys(self):
         from tactest import crypto
 
