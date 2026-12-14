@@ -76,6 +76,9 @@ POLICY = """
 
 TYPE, USER, TACTYPE = "0", "4", "49"
 UNSET_TYPE = "\t\tscript in { unset $$TYPE }\n"
+# userdb handles FTP requests only: the script makes the TACACS+ request one
+FTP_WITHOUT_USER = "\t\tscript in {\n\t\t\tset $$TYPE = FTP\n\t\t\tunset $$USER\n\t\t}\n\t\taction error = continue\n"
+USERDB = "\tmavis module = userdb {\n\t\tuser = alice { password = clear pw }\n\t}\n"
 
 
 def built(module):
@@ -192,6 +195,38 @@ class RefusedAnswer(DaemonTestCase):
         # a plain timeout gives the same statuses: the request must be the one without TYPE
         self.assertTrue(peer.requests)
         self.assertFalse([av for av in peer.requests if TYPE.encode() in av])
+
+    # "action error = continue" does not give a refused request to the modules below. userdb read the NULL USER
+    # of the FTP request, and the worker stopped (the crash detectors check it).
+
+    def test_continue_after_refused_request_external(self):
+        self.assertEqual(self.logins(self.external([], script=FTP_WITHOUT_USER) + USERDB), ("FAIL", "FAIL"))
+
+    @unittest.skipUnless(built("external-mt"), "configure builds external-mt only if it finds pthread")
+    def test_continue_after_refused_request_external_mt(self):
+        modules = self.external([], "external-mt", script=FTP_WITHOUT_USER) + USERDB
+        self.assertEqual(self.logins(modules), ("FAIL", "FAIL"))
+
+    def test_continue_after_refused_request_remote(self):
+        peer = Peer(self)
+        self.assertEqual(self.logins(peer.module(FTP_WITHOUT_USER) + USERDB), ("FAIL", "FAIL"))
+        self.assertTrue(peer.requests)
+
+    def test_continue_after_invalid_answer(self):
+        """The request is valid, only the answer is not: the module below answers it."""
+        below = self.scratch_file("below.py", BACKEND)
+        below_answers = self.scratch_file("below-answers", "")
+        modules = self.external([USER], script="\t\taction error = continue\n") + f"""
+	mavis module = external {{
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{below}" "plain" "" "{below_answers}"
+	}}
+"""
+        d = self.start_daemon(modules + POLICY)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        for answers in (self.answers, below_answers):
+            with open(answers) as f:
+                self.assertEqual(f.read().split(), ["answer"])
 
 
 @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
