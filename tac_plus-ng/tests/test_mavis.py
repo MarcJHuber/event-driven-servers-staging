@@ -1331,6 +1331,30 @@ class CachedUserRealm(DaemonTestCase):
                 self.assertEqual(reply.code, 52, reply)
                 self.assertEqual(reply.get(101), [struct.pack("!I", 506)])
 
+    def test_password_change_with_noauthcache_rejects_a_conflicting_profile(self):
+        """A CHPW answer whose profile has another login password does not log in with that password."""
+        module = Stub.module(childs=(1, 1), script="""
+		script out {
+			if ($$TACTYPE == CHPW) {
+				set $$TACPROFILE = "{ password login = clear other }"
+			}
+		}
+""")
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        body = "\tmavis cache timeout = 120\n\tmavis noauthcache\n" + module + backend + PERMIT + "\trealm dev { }\n"
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw", "new_password": "new"}})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["apw", "new", "new"]).status_name, "FAIL")
+        self.assertEqual([e["result"] for e in stub.requests(type="CHPW")], ["ACK"])
+        stub.set(users={"alice": {"password": "new"}})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "other").status_name, "FAIL")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "new").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["CHPW", "AUTH", "AUTH"])
+
     def test_chap_rejects_an_empty_challenge_for_a_local_password(self):
         d, _ = self.dev("\tuser alice { password chap = clear apw }\n", "")
         with d.connect(listener="dev") as c:

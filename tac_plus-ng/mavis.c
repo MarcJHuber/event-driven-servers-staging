@@ -500,7 +500,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		session->user = u;
 		hold_session_user(session);
 
-		if (is_auth) {
+		if (is_auth || is_chpw) {
 		    enum pw_ix pw_ix = session->mavis_data->pw_ix;
 		    struct pwdat *pwdat = u->passwd[pw_ix];
 		    if (pw_ix == PW_PAP && pwdat && pwdat->type == S_login)
