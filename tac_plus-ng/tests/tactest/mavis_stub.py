@@ -52,9 +52,11 @@ State, all keys optional:
                         "profile": the user profile (AV_A_TACPROFILE) as it is,
                         "expiry": the password expiry, seconds since the epoch}}
   hosts         {address: the host profile (AV_A_TACPROFILE) as it is}
-  result        {key: "ACK" | "NAK" | "NOTFOUND" | "ERROR"}; the first of
+  result        {key: "ACK" | "NAK" | "NOTFOUND" | "ERROR" | "ACK_DOWN"}; the first of
                 "<user>:<TYPE>", "<user>", "<TYPE>", "*" decides, TYPE
-                being the MAVIS request type (AUTH, INFO, CHPW, ...)
+                being the MAVIS request type (AUTH, INFO, CHPW, ...);
+                ACK_DOWN answers ACK and gives the request to the next
+                module (MAVIS_DOWN)
   dacls         {name: profile (AV_A_TACPROFILE)}: a DACL request for name
                 is ACK with that profile
   message       the user response (AV_A_USER_RESPONSE) of every answer
@@ -86,7 +88,9 @@ password).
 Every request becomes one JSON line in the journal, written before the
 answer with a single write() to a file opened with O_APPEND (all
 children share it): pid, n (number of the request in this child), type,
-user, realm, result, and caller_cap (null when absent). Never the password.
+user, realm, result, caller_cap (null when absent), in_result (the result
+that the request had from an earlier module, or null), in_member (the
+TACMEMBER that it had, or null). Never the password.
 """
 
 import json
@@ -94,7 +98,7 @@ import os
 import sys
 import time
 
-RESULTS = ("ACK", "NAK", "NOTFOUND", "ERROR")
+RESULTS = ("ACK", "NAK", "NOTFOUND", "ERROR", "ACK_DOWN")
 RELEASE_TIMEOUT = 60
 
 HERE = os.path.abspath(__file__)
@@ -196,6 +200,7 @@ def serve(libdir):
         "NAK": (M.MAVIS_FINAL, M.AV_V_RESULT_FAIL),
         "ERROR": (M.MAVIS_FINAL, M.AV_V_RESULT_ERROR),
         "NOTFOUND": (M.MAVIS_DOWN, M.AV_V_RESULT_NOTFOUND),
+        "ACK_DOWN": (M.MAVIS_DOWN, M.AV_V_RESULT_OK),
     }
     n = 0
     while True:
@@ -221,11 +226,12 @@ def serve(libdir):
         new_ok = None
         if tactype == "CHPW" and known and "new_password" in known:
             new_ok = av.get(M.AV_A_PASSWORD_NEW) == known["new_password"]
-            if result == "ACK" and not new_ok:
+            if result in ("ACK", "ACK_DOWN") and not new_ok:
                 result = "NAK"
         dying = state.get("exit") == n
         entry = {"pid": os.getpid(), "n": n, "type": tactype, "user": user, "realm": realm, "result": "exit" if dying else result,
-                 "caller_cap": av.get(M.AV_A_CALLER_CAP)}
+                 "caller_cap": av.get(M.AV_A_CALLER_CAP), "in_result": av.get(M.AV_A_RESULT),
+                 "in_member": av.get(M.AV_A_TACMEMBER)}
         if new_ok is not None:
             entry["new_password"] = new_ok
         if state.get("env"):
@@ -233,11 +239,12 @@ def serve(libdir):
         os.write(journal, (json.dumps(entry) + "\n").encode())
         if dying:
             os._exit(0)
-        if result == "ACK" and host is not None:
+        ack = result in ("ACK", "ACK_DOWN")
+        if ack and host is not None:
             d.set_tacprofile(host)
-        if result == "ACK" and dacl is not None:
+        if ack and dacl is not None:
             d.set_tacprofile(dacl)
-        if result == "ACK" and known:
+        if ack and known:
             member = known.get("member")
             if member:
                 d.set_tacmember(member if isinstance(member, str) else ",".join('"%s"' % m for m in member))

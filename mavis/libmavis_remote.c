@@ -446,7 +446,8 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 {
     struct remote_addr_s *ra, *rat;
     DebugIn(DEBUG_MAVIS);
-    if (!strcasecmp(av_get(*ac, AV_A_TYPE), AV_V_TYPE_LOGSTATS)) {
+    char *t = av_get(*ac, AV_A_TYPE);
+    if (t && !strcasecmp(t, AV_V_TYPE_LOGSTATS)) {
 	unsigned long long count_s = 0;
 	unsigned long long count_r = 0;
 	unsigned long long count_s_p = 0;

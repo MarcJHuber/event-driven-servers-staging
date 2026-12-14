@@ -2,7 +2,7 @@ TACACS+
 
 Marc Huber
 
-   $Id: 9b7f45a799213350d026b3c7c35d18aafd439b96 $
+   $Id: 7729f6a738878631baa2e3b90a2353a81bd3b9c9 $
      __________________________________________________________
 
    Table of Contents
@@ -2555,6 +2555,24 @@ regex-match-case = yes
    particular, the backslash \ needs to be escaped as \\. PCRE
    patterns need to be enclosed in slashes (/pattern/). Both POSIX
    and PCRE syntax may be used in the same configuration file.
+
+   A POSIX pattern has a size limit. This applies to command
+   arguments, ACLs and scripts. The C library makes a copy of the
+   item before each repetition, and its memory use increases with
+   the square of the size. Each character, bracket expression and
+   | has the size 1. An empty group (()) has the size 2. A
+   repetition multiplies the size of the item before it: ?, * and
+   + multiply by 2, {n} by n, {n,m} by m and {n,} by n+1, but each
+   repetition multiplies by 2 at least. A repetition of a group
+   multiplies the size of all items in the group. The size of a
+   pattern must not be more than 1000, and its groups must not
+   have more than 100 levels. For example, .{0,255} has the size
+   255, and a++++++++++ (10 repetitions) has the size 1024 and
+   causes a parse error. A profile from a MAVIS back-end has one
+   more limit: the sum of the squares of the sizes of its POSIX
+   patterns must not be more than 4000000 (for example, 4 patterns
+   of the size 1000). A larger profile causes a parse error. PCRE
+   patterns do not have these limits.
 
    The following configuration example permits user Fred to run
    the following commands:

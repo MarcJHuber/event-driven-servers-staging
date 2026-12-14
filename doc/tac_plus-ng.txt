@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 9eeeda527aac35c1e0943d7f97a33ba1a5418752 $
+   $Id: 5338fc9431ec2dc6915f87bdf92ea95e7dda4b13 $
      __________________________________________________________
 
    Table of Contents
@@ -2755,6 +2755,25 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"
 
    cmd and context may be used in shell context only. tls_*
    conditions require libtls.
+
+   A POSIX regular expression (in double quotes, not in slashes)
+   has a size limit. The C library makes a copy of the item before
+   each repetition, and its memory use increases with the square
+   of the size. Each character, bracket expression and | has the
+   size 1. An empty group (()) has the size 2. A repetition
+   multiplies the size of the item before it: ?, * and + multiply
+   by 2, {n} by n, {n,m} by m and {n,} by n+1, but each repetition
+   multiplies by 2 at least. A repetition of a group multiplies
+   the size of all items in the group. The size of an expression
+   must not be more than 1000, and its groups must not have more
+   than 100 levels. For example, .{0,255} has the size 255, and
+   a++++++++++ (10 repetitions) has the size 1024 and causes a
+   parse error. A profile from a MAVIS back-end has one more
+   limit: the sum of the squares of the sizes of its POSIX regular
+   expressions must not be more than 4000000 (for example, 4
+   expressions of the size 1000). A larger profile causes a parse
+   error. PCRE2 regular expressions (in slashes) do not have these
+   limits.
      __________________________________________________________
 
 4.15. Rewriting User Names
@@ -3453,7 +3472,10 @@ int async 1
    Active Directory, the back-end changes passwords only with the
    password modify extended operation (RFC 3062). If the root DSE
    does not show it, a password change gets FAIL with Password
-   change is unsupported. Its behaviour is controlled by a list of
+   change is unsupported. The back-end does not check CHAP,
+   MS-CHAP or MFA requests. It gives them to the next MAVIS module
+   and keeps the result of an earlier module. If no module checks
+   them, the login fails. Its behaviour is controlled by a list of
    environmental variables:
 
            Variable        Description
@@ -3696,7 +3718,9 @@ int async 1
    the same envrionment variables as mavis_tacplus-ng_ldap.pl. It
    needs to be be invoked via the external-mt module and is suited
    for long-lasting authentication session, e.g. due to
-   multi-factor authentication.
+   multi-factor authentication. It also gives CHAP, MS-CHAP and
+   MFA requests to the next MAVIS module and keeps the result of
+   an earlier module.
 
    The build of ldapmavis-mt needs the libraries of OpenLDAP 2.5
    or later.
@@ -3896,6 +3920,11 @@ id = tac_plus {
     }
   }
 }
+
+   pammavis and pammavis-mt check passwords and change them. They
+   do not check CHAP, MS-CHAP or MFA requests. They give them to
+   the next MAVIS module and keep the result of an earlier module.
+   If no module checks them, the login fails.
      __________________________________________________________
 
 5.3. System Password Backends
@@ -3931,6 +3960,11 @@ username:encryptedPassword:lastChange:minAge:maxAge:reserved
    password was last changed, and minAge and maxAge determine
    whether the password may/may not/needs to be changed. Setting
    lastChange to 0 enforces a password change upon first login.
+
+   mavis_tacplus_shadow.pl does not check CHAP, MS-CHAP or MFA
+   requests. It gives them to the next MAVIS module and keeps the
+   result of an earlier module. If no module checks them, the
+   login fails.
 
    Example shadow file:
 marc:$1$q5/vUEsR$jVwHmEw8zAmgkjMShLBg/.:15218:0:99999:
@@ -4001,6 +4035,16 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
    Alternatively to mavis_tacplus_radius.pl the pamradius program
    may called by the external module. Results should be roughly
    equivalent.
+
+   radmavis and radmavis-mt send AUTH and MFA requests to the
+   RADIUS server. For an MFA request, the password in the
+   Access-Request is push. The RADIUS server must then ask the
+   user for the second factor and send an Access-Accept only after
+   it. They refuse a password change with the message Password
+   change is not supported. They do not check CHAP or MS-CHAP
+   requests. They give them to the next MAVIS module and keep the
+   result of an earlier module. If no module checks them, the
+   login fails.
      __________________________________________________________
 
 5.5.1. Sample Configuration

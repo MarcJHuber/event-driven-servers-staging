@@ -1346,7 +1346,7 @@ class NamespaceCollection(unittest.TestCase):
         self.assertEqual(nodes, ["test_vrf.py::Namespace::test_vrf_tests_in_a_network_namespace"])
 
     def test_excluding_all_inner_cases_leaves_no_namespace_runner(self):
-        proc = self.collect("test_pammavis.py", "not ascii and not pap")
+        proc = self.collect("test_pammavis.py", "not ascii and not pap and not LegacyRequests")
         self.assertEqual(proc.returncode, 5, proc.stdout + proc.stderr)
         self.assertNotIn("::Namespace::", proc.stdout)
 

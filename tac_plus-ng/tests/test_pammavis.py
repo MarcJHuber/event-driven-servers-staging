@@ -20,18 +20,23 @@ import tempfile
 import unittest
 
 from tactest import LINUX, DaemonTestCase, prefix
+from tactest.daemon import sanitizer_env
 
 PAMNS = "TACTEST_PAMNS"
 REQUIRE = "TACTEST_REQUIRE_PAM"
 UNSHARE = ["unshare", "--user", "--mount", "--map-root-user"]
 PAMMAVIS = os.path.join(prefix(), "sbin", "pammavis-mt")
+PAMMAVIS_LEGACY = os.path.join(prefix(), "sbin", "pammavis")
 SERVICE = "tactest"
+# accepts every password and account; a password change makes the flag file CHANGED_OK
+SERVICE_OK = "tactest-ok"
 INNER_TIMEOUT = 300
 # __name__ is __main__ when the file runs directly
 MODULE = os.path.splitext(os.path.basename(__file__))[0]
 # in the namespace: the directory on /etc/pam.d, with the flag file of a changed password
 PAM_DIR = tempfile.mkdtemp(prefix="tactest-pam-") if os.environ.get(PAMNS) else None
 CHANGED = os.path.join(PAM_DIR, "changed") if PAM_DIR else None
+CHANGED_OK = os.path.join(PAM_DIR, "changed-ok") if PAM_DIR else None
 
 # the account check skips the expired password once the flag file exists
 SERVICE_FILE = """\
@@ -47,6 +52,9 @@ def setUpModule():
     if os.environ.get(PAMNS):
         with open(os.path.join(PAM_DIR, SERVICE), "w") as f:
             f.write(SERVICE_FILE.format(test=shutil.which("test"), touch=shutil.which("touch"), changed=CHANGED))
+        with open(os.path.join(PAM_DIR, SERVICE_OK), "w") as f:
+            f.write("auth required pam_debug.so auth=success\naccount required pam_permit.so\n"
+                    f"password required pam_exec.so quiet {shutil.which('touch')} {CHANGED_OK}\n")
         subprocess.run(["mount", "--bind", PAM_DIR, "/etc/pam.d"], check=True)
 
 
@@ -55,12 +63,12 @@ def tearDownModule():
         shutil.rmtree(PAM_DIR)
 
 
-def namespace_problem():
-    """Why no namespace with a directory of our own on /etc/pam.d can be made here, or None."""
+def namespace_problem(backend=PAMMAVIS):
+    """Why no namespace with a directory of our own on /etc/pam.d for the back-end can be made here, or None."""
     if not LINUX:
         return "Linux only"
-    if not os.path.exists(PAMMAVIS):
-        return "the build has no pammavis-mt"
+    if not os.path.exists(backend):
+        return f"the build has no {os.path.basename(backend)}"
     for tool in ("unshare", "mount", "test", "touch"):
         if not shutil.which(tool):
             return f"no {tool} command"
@@ -133,9 +141,59 @@ class ExpiredPassword(DaemonTestCase):
         self.assertFalse(os.path.exists(CHANGED))
 
 
+@unittest.skipUnless(os.path.exists(PAMMAVIS_LEGACY), "the build has no pammavis")
+class LegacyRequests(unittest.TestCase):
+    """pammavis with the legacy protocol, with a PAM service that accepts everything."""
+
+    namespace_runner = Namespace
+
+    def setUp(self):
+        if not os.environ.get(PAMNS):
+            self.skipTest("only in the namespace with the PAM service of the test")  # not the PAM services of the host
+        if os.path.exists(CHANGED_OK):
+            os.unlink(CHANGED_OK)
+
+    def answer(self, request, earlier, backend=PAMMAVIS_LEGACY, user="root"):
+        """The last RESULT, the other pairs and the verdict of the reply to a request of the user with an earlier result."""
+        p = subprocess.run([backend, "-s", SERVICE_OK], capture_output=True, timeout=30, check=False,
+                           env=sanitizer_env(), input=f"0 TACPLUS\n4 {user}\n{request}6 {earlier}\n=\n".encode())
+        self.assertEqual(p.returncode, 255, p)  # stdin ends
+        lines = p.stdout.decode().splitlines()
+        pairs = [line.split(" ", 1) for line in lines[:-1]]
+        return [v for k, v in pairs if k == "6"][-1], dict(pairs), lines[-1]
+
+    def test_missing_password_is_a_failure(self):
+        for name, request in (("AUTH", "49 AUTH\n"), ("CHPW", "49 CHPW\n8 old\n"), ("CHPW new only", "49 CHPW\n50 new\n")):
+            with self.subTest(name):
+                result, _, verdict = self.answer(request, "ACK")
+                self.assertEqual((result, verdict, os.path.exists(CHANGED_OK)), ("NAK", "=0", False))
+
+    def test_missing_password_of_an_unknown_user_goes_on(self):
+        """As in pammavis-mt: the next module decides about a user that is not in the passwd file."""
+        for backend in (PAMMAVIS_LEGACY, PAMMAVIS):
+            for name, request in (("AUTH", "49 AUTH\n"), ("CHPW", "49 CHPW\n8 old\n")):
+                if os.path.exists(backend):
+                    with self.subTest(os.path.basename(backend), request=name):
+                        result, _, verdict = self.answer(request, "ACK", backend, "nosuchuser")
+                        self.assertEqual((result, verdict), ("ACK", "=16"))
+
+    def test_password_change_with_both_passwords(self):
+        result, pairs, verdict = self.answer("49 CHPW\n8 old\n50 new\n", "NFD")
+        self.assertEqual((result, pairs.get("36"), verdict), ("ACK", "new", "=0"))
+        self.assertTrue(os.path.exists(CHANGED_OK), "PAM did not change the password")
+
+    def test_info_of_a_known_user(self):
+        """Both PAM back-ends answer INFO themselves (pammavis-mt reads the legacy protocol too)."""
+        for backend in (PAMMAVIS_LEGACY, PAMMAVIS):
+            if os.path.exists(backend):
+                with self.subTest(os.path.basename(backend)):
+                    result, pairs, verdict = self.answer("49 INFO\n", "NFD", backend)
+                    self.assertEqual((result, pairs.get("9"), verdict), ("ACK", "0", "=0"))
+
+
 def load_tests(loader, tests, pattern):
     """The PAM tests only in the namespace; outside it, the test that runs the selected ones there."""
-    classes = [ExpiredPassword]
+    classes = [ExpiredPassword, LegacyRequests]
     if os.environ.get(PAMNS):
         return unittest.TestSuite(loader.loadTestsFromTestCase(cls) for cls in classes)
     test = Namespace("test_pam_tests_in_a_mount_namespace")

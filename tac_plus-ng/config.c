@@ -5883,12 +5883,7 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 #endif
 		}
 		m->s.rhs = mem_alloc(mem, sizeof(regex_t));
-		errcode = regcomp((regex_t *) m->s.rhs, sym->buf, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
-		if (errcode) {
-		    char e[160];
-		    regerror(errcode, (regex_t *) m->s.rhs, e, sizeof(e));
-		    parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
-		}
+		parse_regcomp(sym, (regex_t *) m->s.rhs, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
 		mem_add_free(mem, free_regex, m->s.rhs);
 		sym_get(sym);
 		return p ? p : m;

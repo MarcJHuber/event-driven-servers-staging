@@ -118,6 +118,8 @@ static void garbage_collection(mavis_ctx * mcx)
 static int cache_lookup(mavis_ctx * mcx, av_ctx * ac)
 {
     char *s = av_get(ac, AV_A_TYPE);
+    if (!s)
+	return 0;
 
     if (!strcasecmp(s, AV_V_TYPE_LOGSTATS)) {
 	for (int i = 0; i < AVPC_TABLE_SIZE; i++) {
@@ -154,6 +156,8 @@ static void cache_set(mavis_ctx * mcx, av_ctx * ac)
     Debug((DEBUG_PROC, " cache_set\n"));
 
     char *s = av_get(ac, AV_A_TYPE);
+    if (!s)
+	return;
 
     for (int i = 0; i < AVPC_TABLE_SIZE; i++)
 	if (!strcasecmp(mcx->cache[i].type, s)) {
