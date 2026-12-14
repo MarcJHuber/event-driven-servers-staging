@@ -505,7 +505,9 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		    struct pwdat *pwdat = u->passwd[pw_ix];
 		    if (pw_ix == PW_PAP && pwdat && pwdat->type == S_login)
 			pwdat = u->passwd[PW_LOGIN];
-		    if ((pw_ix == PW_PAP || pw_ix == PW_LOGIN) && pwdat && pwdat->type != S_mavis) {
+		    if ((pw_ix == PW_PAP || pw_ix == PW_LOGIN) && pwdat && pwdat->type != S_mavis
+			&& !(is_chpw && session->passwd_mustchange && pwdat->type == S_clear
+			     && session->password_new && !strcmp(pwdat->value, session->password_new))) {
 			const char *method = pw_ix == PW_PAP ? "pap" : "login";
 			report(session, LOG_ERR, ~0, "profile for user %s conflicts with MAVIS authentication", session->username.txt);
 			report(session, LOG_ERR, ~0,
