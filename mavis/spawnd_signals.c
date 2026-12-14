@@ -39,16 +39,22 @@ static void wait_for_servers(void)
 #endif
 }
 
-static void terminate(struct spawnd_context *ctx __attribute__((unused)), int cur __attribute__((unused)))
+// the workers may die and get time to read their queues, then spawnd exits
+void spawnd_exit(int status)
 {
     struct scm_data sd = {.type = SCM_MAY_DIE };
     for (int j = 0; j < common_data.servers_cur; j++)
 	common_data.scm_send_msg(spawnd_data.server_arr[j]->fn, &sd, -1);
     wait_for_servers();
 
-    logmsg("SIGTERM: exiting");
     pid_unlink(&common_data.pidfile);
-    exit(EX_OK);
+    exit(status);
+}
+
+static void terminate(struct spawnd_context *ctx __attribute__((unused)), int cur __attribute__((unused)))
+{
+    logmsg("SIGTERM: exiting");
+    spawnd_exit(EX_OK);
 }
 
 // written by catchterm(), read by io_main(): terminate() runs outside the signal handler

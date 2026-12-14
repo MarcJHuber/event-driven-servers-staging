@@ -29,8 +29,11 @@
 """spawnd and the workers: signals, connection life time."""
 
 import collections
+import ctypes
 import errno
 import os
+import platform
+import re
 import resource
 import select
 import shutil
@@ -41,11 +44,12 @@ import sys
 import threading
 import time
 import unittest
+import unittest.mock
 
-from tactest import (LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, Syslog, detect, needs_loopback_net,
+from tactest import (LINUX, SOURCE, Closed, Daemon, DaemonTestCase, Packet, ProtocolError, Syslog, detect, needs_loopback_net,
                      needs_syslog, needs_unix_diag, needs_wchan, radius, syslog_outside, wchan)
-from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, connections, cpu_seconds,
-                            free_port, proc_stat, signal_masks, sigstop, spawnd_queue, tcp_fds)
+from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, binary, connections, cpu_seconds,
+                            free_port, proc_stat, sanitizer_env, signal_masks, sigstop, spawnd_queue, tcp_fds, tcp_table)
 from tactest.tacacs import HEADER_LEN
 from test_radius import NAS
 from test_radius import POLICY as RADIUS_POLICY
@@ -656,6 +660,345 @@ class ListenerEventAtTheUserLimit(DaemonTestCase):
         self.assertEqual(r.code_name, "Access-Accept", r)
         with d.connect() as t:
             self.assertEqual(t.pap("alice", "alicepw").status_name, "PASS")
+
+
+# pidfd_open() and pidfd_getfd() on the architectures with the shared system call numbers (not alpha, not mips)
+SYS_PIDFD_OPEN, SYS_PIDFD_GETFD = 434, 438
+PIDFD_MACHINES = {"x86_64", "i386", "i686", "aarch64", "armv7l", "armv8l", "s390x", "ppc64", "ppc64le", "riscv64"}
+EPOLLIN = 0x001
+
+# LD_PRELOAD for spawnd (the process that the test started): listen() fails after FAIL_AFTER calls, FAIL_TIMES times
+# (-1: each time); FAIL_CALLS gets the CLOCK_MONOTONIC time of each listen() call
+FAILING_CALLS = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+static int active, after, times;
+
+__attribute__((constructor)) static void init(void)
+{
+    const char *parent = getenv("FAIL_PARENT");
+    active = parent && atoi(parent) == getppid();
+    after = atoi(getenv("FAIL_AFTER"));
+    times = atoi(getenv("FAIL_TIMES"));
+}
+
+static int fail(void)
+{
+    if (after-- > 0 || !times)
+        return 0;
+    if (times > 0)
+        times--;
+    int log = open(getenv("FAIL_COUNT"), O_WRONLY | O_APPEND | O_CREAT, 0600);
+    if (log > -1) {
+        if (write(log, "x", 1) < 0) {}
+        close(log);
+    }
+    return 1;
+}
+
+int listen(int fd, int backlog)
+{
+    static int (*real)(int, int);
+    if (!real)
+        real = (int (*)(int, int)) dlsym(RTLD_NEXT, "listen");
+    if (active && !strcmp(getenv("FAIL"), "listen")) {
+        struct timespec now;
+        char line[32];
+        int log = open(getenv("FAIL_CALLS"), O_WRONLY | O_APPEND | O_CREAT, 0600);
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (log > -1) {
+            if (write(log, line, snprintf(line, sizeof(line), "%lld.%09ld\n", (long long) now.tv_sec, now.tv_nsec)) < 0) {}
+            close(log);
+        }
+        if (fail()) {
+            errno = EADDRINUSE;
+            return -1;
+        }
+    }
+    return real(fd, backlog);
+}
+"""
+
+
+def epoll_set(pid):
+    """(epoll fd, {target fd: events}) of the only epoll set of pid."""
+    for name in os.listdir("/proc/%d/fd" % pid):
+        try:
+            if os.readlink("/proc/%d/fd/%s" % (pid, name)) != "anon_inode:[eventpoll]":
+                continue
+            with open("/proc/%d/fdinfo/%s" % (pid, name)) as f:
+                info = f.read()
+        except FileNotFoundError:
+            continue
+        return int(name), {int(fd): int(ev, 16) for fd, ev in re.findall(r"^tfd:\s+(\d+)\s+events:\s+([0-9a-f]+)", info, re.M)}
+    raise DaemonError("process %d has no epoll set" % pid)
+
+
+def listener_fds(pid, port):
+    """The fds of pid that listen on the TCP port."""
+    table = tcp_table(pid)
+    out = set()
+    for name in os.listdir("/proc/%d/fd" % pid):
+        try:
+            target = os.readlink("/proc/%d/fd/%s" % (pid, name))
+        except FileNotFoundError:
+            continue
+        if target.startswith("socket:[") and table.get(target[8:-1]) == (port, TCP_LISTEN):
+            out.add(int(name))
+    return out
+
+
+def fd_copies(pid, *fds):
+    """Copies of the fds of pid (pidfd_getfd()); the caller closes them."""
+    def syscall(*args):
+        n = libc.syscall(*args)
+        if n < 0:
+            e = ctypes.get_errno()
+            if e in (errno.ENOSYS, errno.EPERM, errno.EACCES):     # an old kernel, ptrace or seccomp rules
+                raise unittest.SkipTest("syscall %d: %s" % (args[0], os.strerror(e)))
+            raise OSError(e, os.strerror(e))
+        return n
+
+    if platform.machine() not in PIDFD_MACHINES:
+        raise unittest.SkipTest("no system call numbers of pidfd_getfd() for " + platform.machine())
+    libc = ctypes.CDLL(None, use_errno=True)
+    pidfd = syscall(SYS_PIDFD_OPEN, pid, 0)
+    copies = []
+    try:
+        for fd in fds:
+            copies.append(syscall(SYS_PIDFD_GETFD, pidfd, fd, 0))
+    except BaseException:
+        for copy in copies:
+            os.close(copy)
+        raise
+    finally:
+        os.close(pidfd)
+    return copies
+
+
+class FailingCalls:
+    """Starts the daemon with the FAILING_CALLS wrapper; the class sets SPAWND and EPOLL."""
+
+    def start_failing(self, what, after, listen=None, times=-1, stdin=subprocess.DEVNULL):
+        """The daemon, in which FAILING_CALLS fails what after the first calls; the file that gets a byte per failure."""
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if not cc:
+            raise unittest.SkipTest("no C compiler for the wrapper")
+        d = Daemon(POLICY, name=self.id().split(".")[-1], spawnd=self.SPAWND, listen=listen)
+        lib = os.path.join(d.tmp, "failing_calls.so")
+        count = os.path.join(d.tmp, "failing_calls")
+        with open(lib[:-3] + ".c", "w") as f:
+            f.write(FAILING_CALLS)
+        subprocess.run([cc, "-shared", "-fPIC", "-o", lib, lib[:-3] + ".c", "-ldl"], check=True)
+        d.port = free_port(d.address)
+        for name in d.listen:
+            d.ports[name] = free_port(d.address, {d.port, *d.ports.values()})
+        d.write_config()
+        env = {**sanitizer_env(d.tmp), **self.EPOLL, "LD_PRELOAD": lib, "FAIL": what,
+               "FAIL_AFTER": str(after), "FAIL_TIMES": str(times), "FAIL_PARENT": str(os.getpid()), "FAIL_COUNT": count, "FAIL_CALLS": count + ".calls"}
+        env["ASAN_OPTIONS"] += ":verify_asan_link_order=0"     # a gcc build: the wrapper comes before libasan
+        with open(d.stderr_path, "ab") as stderr:
+            d.proc = subprocess.Popen([binary(), "-f", d.cfg], stdin=stdin, stdout=stderr, stderr=stderr, env=env)
+        self.track(d)
+        return d, count
+
+    def track(self, d):
+        """Stop d after the test as start_daemon(check=False) does: shutdown problems fail the test, a failed test keeps the files."""
+        self._scratch.append(d)
+        self.addCleanup(self._finish_daemon, d, False)
+
+    def failures(self, count):
+        try:
+            return os.path.getsize(count)
+        except FileNotFoundError:
+            return 0
+
+    def listen_calls(self, count):
+        """The CLOCK_MONOTONIC times of the listen() calls (FAIL = "listen")."""
+        with open(count + ".calls") as f:
+            return [float(line) for line in f]
+
+
+@unittest.skipUnless(LINUX, "the epoll set of spawnd is read through /proc")
+class ListenerFailure(FailingCalls, DaemonTestCase):
+    """spawnd binds a listener again after an error on it.
+
+    A hangup or an error on a listener made spawnd_cleanup() free the
+    listener, but its entry stayed in the listener list, and the list lost
+    its last entry instead. spawnd took no connections on the port after
+    that.
+    The tests read the epoll set of spawnd, so they select epoll.
+    """
+
+    CONFIG = None
+    SPAWND = "\tspawn { instances min = 1 instances max = 1 users min = 1 users max = 1 }\n"
+    EPOLL = {"IO_POLL_MECHANISM": "4"}
+
+    def start(self, **kw):
+        with unittest.mock.patch.dict(os.environ, self.EPOLL):
+            return self.start_daemon(POLICY, spawnd=self.SPAWND, **kw)
+
+    def wait_epoll(self, d, test, msg):
+        deadline = time.monotonic() + 5
+        while True:
+            epfd, targets = epoll_set(d.pid)
+            fds = {fd for fd in listener_fds(d.pid, d.port) if fd in targets and test(targets[fd])}
+            if fds:
+                return epfd, fds
+            self.assertLess(time.monotonic(), deadline, msg)
+            select.select([], [], [], 0.02)
+
+    def at_the_limit(self, d):
+        """Hold the only user slot until spawnd stops reading its listener; the held connection."""
+        held = self.connect(daemon=d)
+        self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+        epfd, (listener,) = self.wait_epoll(d, lambda ev: not ev & EPOLLIN, "spawnd reads its listener at the user limit")
+        return held, epfd, listener
+
+    def check_listener(self, d):
+        self.wait_epoll(d, lambda ev: ev & EPOLLIN, "spawnd reads no listener on port %d" % d.port)
+        with d.connect() as t:
+            self.assertEqual(t.pap("alice", "alicepw").status_name, "PASS")
+
+    def hang_up(self, d, listener):
+        (copy,) = fd_copies(d.pid, listener)
+        with socket.socket(fileno=copy) as s:
+            s.shutdown(socket.SHUT_RD)      # Linux: the listener leaves the LISTEN state, epoll gives EPOLLHUP
+
+    def test_listener_works_after_a_hangup(self):
+        d = self.start(listen={"other": ""})
+        self.hang_up(d, *listener_fds(d.pid, d.port))
+        self.check_listener(d)
+        held, _, _ = self.at_the_limit(d)   # the limit reads each entry of the listener list
+        held.close()
+        self.check_listener(d)
+        d.reload()      # SIGHUP passes each listener to the new image (SPAWND_LISTEN_FDS)
+        deadline = time.monotonic() + 10    # the reload retires the worker: a new baseline after it is gone
+        while len(d.descendants()) > 1 and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertEqual(list(d.descendants()), list(d.workers()), "the retired worker did not exit")
+        d.baseline = detect.Baseline(d, since=d.baseline)
+        self.check_listener(d)
+        with d.connect(listener="other") as t:
+            self.assertEqual(t.pap("alice", "alicepw").status_name, "PASS")
+
+    def test_spawnd_exits_if_the_last_listener_cannot_bind_after_a_hangup(self):
+        pidfile = self.scratch_file("spawnd.pid", "")
+        self.SPAWND += '\tpidfile = "%s"\n' % pidfile
+        d = self.start(check=False)
+        with open(pidfile) as f:
+            self.assertEqual(f.read(), str(d.pid))
+        # take the port before spawnd can bind it again
+        sigstop(d.pid)
+        try:
+            self.hang_up(d, *listener_fds(d.pid, d.port))
+            other = socket.create_server((d.address, d.port))
+            self.addCleanup(other.close)
+        finally:
+            os.kill(d.pid, signal.SIGCONT)
+        self.assertEqual(d.proc.wait(10), EX_TEMPFAIL)
+        self.assertFalse(os.path.exists(pidfile), "spawnd left its pid file")
+
+    def test_listener_hangup_at_the_user_limit(self):
+        """The new listener takes no connections before a user slot is free ("overload = queue")."""
+        d = self.start()
+        held, _, listener = self.at_the_limit(d)
+        self.hang_up(d, listener)
+        self.wait_epoll(d, lambda ev: not ev & EPOLLIN, "spawnd reads no listener on port %d at the limit" % d.port)
+        waiting = self.connect(daemon=d)    # spawnd closes it if it reads the listener at the limit
+        held.close()
+        self.assertEqual(waiting.pap("alice", "alicepw").status_name, "PASS")
+        waiting.close()
+        self.check_listener(d)
+
+    def test_listener_from_inetd_fails(self):
+        """spawnd cannot bind the listener from inetd again: it exits, and inetd starts it again."""
+        d = Daemon(POLICY, name=self.id().split(".")[-1], spawnd=self.SPAWND)
+        pidfile = os.path.join(d.tmp, "spawnd.pid")
+        d.spawnd += '\tpidfile = "%s"\n' % pidfile
+        d.port = free_port(d.address)
+        d.write_config()
+        inetd = socket.create_server((d.address, free_port(d.address)))
+        self.addCleanup(inetd.close)
+        with open(d.stderr_path, "ab") as stderr:
+            d.proc = subprocess.Popen([binary(), "-f", d.cfg], stdin=inetd, stdout=stderr, stderr=stderr,
+                                      env={**sanitizer_env(d.tmp), **self.EPOLL})
+        self.track(d)
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                if epoll_set(d.pid)[1].get(0, 0) & EPOLLIN:
+                    break
+            except DaemonError:     # no epoll set yet
+                pass
+            self.assertLess(time.monotonic(), deadline, "spawnd does not read the listener from inetd")
+            select.select([], [], [], 0.02)
+        d.snapshot()
+        self.assertTrue(os.path.exists(pidfile))
+        inetd.shutdown(socket.SHUT_RD)
+        try:
+            self.assertEqual(d.proc.wait(5), EX_TEMPFAIL, d.stderr_tail())
+        except subprocess.TimeoutExpired:
+            self.fail("spawnd runs on without the listener from inetd")
+        self.assertFalse(os.path.exists(pidfile), "spawnd left its pid file")
+
+    def rebind_failing(self, listen=None, what="listen", times=-1):
+        """A hangup on the last listener: listen() fails for each new listener."""
+        d, count = self.start_failing(what, 1 + len(listen or {}), listen, times=times)
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                epoll_set(d.pid)
+                break
+            except DaemonError:     # no epoll set yet
+                self.assertLess(time.monotonic(), deadline, "spawnd has no epoll set")
+                select.select([], [], [], 0.02)
+        self.check_listener(d)  # the worker runs: it holds no copy of the listener from the fork
+        self.hang_up(d, *listener_fds(d.pid, d.ports["other"] if listen else d.port))
+        return d, count
+
+    def test_listen_fails_without_retry(self):
+        """listen() fails for the listener that spawnd binds again: spawnd exits (no "bind retry delay")."""
+        d, count = self.rebind_failing(what="listen")
+        try:
+            self.assertEqual(d.proc.wait(5), EX_TEMPFAIL, d.stderr_tail())
+        except subprocess.TimeoutExpired:
+            self.fail("spawnd runs on with a listener that does not listen")
+        self.assertEqual(self.failures(count), 1)
+
+    def test_listen_fails_with_retry(self):
+        """listen() fails once for the listener that spawnd binds again: spawnd binds it again after "bind retry delay"."""
+        d, count = self.rebind_failing({"other": "bind retry delay = 1"}, "listen", 1)
+        deadline = time.monotonic() + 5
+        while not listener_fds(d.pid, d.ports["other"]):
+            self.assertLess(time.monotonic(), deadline, "spawnd does not bind the listener again")
+            select.select([], [], [], 0.05)
+        with d.connect(listener="other") as t:
+            self.assertEqual(t.pap("alice", "alicepw").status_name, "PASS")
+        self.assertEqual(self.failures(count), 1)
+        calls = self.listen_calls(count)    # two listeners at the start, the failed call, the retry
+        self.assertGreaterEqual(len(calls), 4)
+        self.assertGreaterEqual(calls[3] - calls[2], 0.9, "spawnd calls listen() again before the bind retry delay")
+
+    def test_listen_fails_for_the_listener_from_inetd(self):
+        """spawnd cannot bind the listener from inetd again: it exits, and inetd starts it again."""
+        inetd = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(inetd.close)
+        d, count = self.start_failing("listen", 0, stdin=inetd)
+        try:
+            self.assertEqual(d.proc.wait(5), EX_TEMPFAIL, d.stderr_tail())
+        except subprocess.TimeoutExpired:
+            self.fail("spawnd runs on with a listener from inetd that does not listen")
+        self.assertEqual(self.failures(count), 1)
 
 
 @unittest.skipUnless(LINUX, "workers are found through /proc")
