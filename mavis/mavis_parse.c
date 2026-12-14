@@ -2983,11 +2983,12 @@ int parse_cron(struct mavis_tm *tm, char *t)
 		t++;
 	    break;
 	case ',':
+	    if (!valid)
+		return 1;	// empty list item
 	    if (start < 0)
 		start = val;
-	    if (valid)
-		for (i = start; i <= val; i++)
-		    a[field] |= 1LL << i;
+	    for (i = start; i <= val; i++)
+		a[field] |= 1LL << i;
 	    t++;
 	    valid = 0;
 	    start = -1;

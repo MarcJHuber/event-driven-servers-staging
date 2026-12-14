@@ -352,6 +352,13 @@ class ErrorLine(unittest.TestCase):
                 self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { \"%s\" }\n}\n" % entry},
                                        "main.cfg", 4, "Unrecognized 'cron' style time specification")
 
+    def test_time_with_an_empty_list_item(self):
+        """A comma without an item before it reset the field, so a "*" after it was taken as the whole field."""
+        for entry in (",* * * * *", "* * * * ,*", "1,,2 * * * *"):
+            with self.subTest(entry=entry):
+                self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { \"%s\" }\n}\n" % entry},
+                                       "main.cfg", 4, "Unrecognized 'cron' style time specification")
+
     def test_radius_attribute_without_a_dictionary(self):
         """The lookup of a radius[] attribute read through a NULL dictionary when no RADIUS dictionary was loaded."""
         for script in ("if (radius[User-Name] == x) permit", "set radius[User-Name] = x permit",
