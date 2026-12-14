@@ -41,6 +41,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -678,9 +679,9 @@ if ctypes.CDLL(None, use_errno=True).epoll_ctl(ep, 2, fd, None):
 """
 
 
-# LD_PRELOAD for spawnd (the process that the test started), after FAIL_AFTER calls and FAIL_TIMES times (-1: each time):
-# no epoll watch left (ENOSPC) for each listener or pipe, or listen() fails; FAIL_CALLS gets the CLOCK_MONOTONIC time of
-# each listen() call
+# LD_PRELOAD for spawnd (the process that the test started) or for its workers (FAIL_IN), after FAIL_AFTER calls and
+# FAIL_TIMES times (-1: each time): no epoll watch left (ENOSPC) for each listener, pipe, UDP socket or Unix datagram
+# socket with a path, or listen() fails; FAIL_CALLS gets the CLOCK_MONOTONIC time of each listen() call
 FAILING_CALLS = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -692,6 +693,7 @@ FAILING_CALLS = r"""
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -700,7 +702,8 @@ static int active, after, times;
 __attribute__((constructor)) static void init(void)
 {
     const char *parent = getenv("FAIL_PARENT");
-    active = parent && atoi(parent) == getppid();
+    int spawnd = parent && atoi(parent) == getppid();
+    active = strcmp(getenv("FAIL_IN"), "worker") ? spawnd : !spawnd;
     after = atoi(getenv("FAIL_AFTER"));
     times = atoi(getenv("FAIL_TIMES"));
 }
@@ -729,8 +732,14 @@ int epoll_ctl(int ep, int op, int fd, struct epoll_event *e)
         int on = 0;
         socklen_t len = sizeof(on);
         struct stat st;
+        struct sockaddr_un sa;
+        socklen_t sa_len = sizeof(sa);
         if (((!strcmp(what, "listener") && !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &on, &len) && on)
-             || (!strcmp(what, "pipe") && !fstat(fd, &st) && S_ISFIFO(st.st_mode)))
+             || (!strcmp(what, "pipe") && !fstat(fd, &st) && S_ISFIFO(st.st_mode))
+             || ((!strcmp(what, "udp") || !strcmp(what, "unix")) && !getsockopt(fd, SOL_SOCKET, SO_TYPE, &on, &len)
+                 && on == SOCK_DGRAM && !getsockname(fd, (struct sockaddr *) &sa, &sa_len)
+                 && (strcmp(what, "udp") ? sa.sun_family == AF_UNIX && sa_len > sizeof(sa.sun_family) && sa.sun_path[0]
+                                         : sa.sun_family == AF_INET)))
             && fail()) {
             errno = ENOSPC;
             return -1;
@@ -832,12 +841,12 @@ def epoll_del(pid, epfd, fd):
 class FailingCalls:
     """Starts the daemon with the FAILING_CALLS wrapper; the class sets SPAWND and EPOLL."""
 
-    def start_failing(self, what, after, listen=None, times=-1, stdin=subprocess.DEVNULL):
+    def start_failing(self, what, after, listen=None, body=POLICY, where="spawnd", times=-1, stdin=subprocess.DEVNULL):
         """The daemon, in which FAILING_CALLS fails what after the first calls; the file that gets a byte per failure."""
         cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
         if not cc:
             raise unittest.SkipTest("no C compiler for the wrapper")
-        d = Daemon(POLICY, name=self.id().split(".")[-1], spawnd=self.SPAWND, listen=listen)
+        d = Daemon(body, name=self.id().split(".")[-1], spawnd=self.SPAWND, listen=listen)
         lib = os.path.join(d.tmp, "failing_calls.so")
         count = os.path.join(d.tmp, "failing_calls")
         with open(lib[:-3] + ".c", "w") as f:
@@ -847,7 +856,7 @@ class FailingCalls:
         for name in d.listen:
             d.ports[name] = free_port(d.address, {d.port, *d.ports.values()})
         d.write_config()
-        env = {**sanitizer_env(d.tmp), **self.EPOLL, "LD_PRELOAD": lib, "FAIL": what,
+        env = {**sanitizer_env(d.tmp), **self.EPOLL, "LD_PRELOAD": lib, "FAIL": what, "FAIL_IN": where,
                "FAIL_AFTER": str(after), "FAIL_TIMES": str(times), "FAIL_PARENT": str(os.getpid()), "FAIL_COUNT": count, "FAIL_CALLS": count + ".calls"}
         env["ASAN_OPTIONS"] += ":verify_asan_link_order=0"     # a gcc build: the wrapper comes before libasan
         with open(d.stderr_path, "ab") as stderr:
@@ -1078,6 +1087,109 @@ class ListenerFailure(FailingCalls, DaemonTestCase):
         except subprocess.TimeoutExpired:
             self.fail("spawnd runs on without its termination pipe")
         self.assertEqual(self.failures(count), 1)
+
+
+@unittest.skipUnless(LINUX, "the wrapper of epoll_ctl() is for Linux")
+class RemoteWatchFailure(FailingCalls, DaemonTestCase):
+    """The remote MAVIS module opens a new UDP socket after io_poll() could not watch its socket.
+
+    A failed epoll_ctl() for the socket called udp_error(), which kept the
+    socket: the module sent each request on it, and each one waited for the
+    timeout, as no reply could reach the module.
+    """
+
+    CONFIG = None
+    SPAWND = ListenerFailure.SPAWND
+    EPOLL = ListenerFailure.EPOLL
+
+    def peer(self, path=None):
+        """A remote MAVIS peer that answers ACK to each request; its port, or the path."""
+        sock = socket.socket(socket.AF_UNIX if path else socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(path or ("127.0.0.1", 0))
+        sock.settimeout(0.1)
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    data, addr = sock.recvfrom(65536)
+                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                    continue
+                av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
+                av[b"6"] = b"ACK"
+                sock.sendto(b"".join(b"%s %s\n" % kv for kv in av.items()), addr)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(sock.close)
+        self.addCleanup(t.join)
+        self.addCleanup(stop.set)
+        return path or sock.getsockname()[1]
+
+    def login(self, what, times, server, local=""):
+        """A login through the remote module of a worker in which the first epoll_ctl(EPOLL_CTL_ADD) calls for the socket
+        fail; the time it took."""
+        d, count = self.start_failing(what, 0, body="""
+	mavis module = remote {
+		%s
+		server { %s }
+		timeout = 3
+		tries = 2
+	}
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	ruleset {
+		rule { script { permit } }
+	}
+""" % (local, server), where="worker", times=times)
+        deadline = time.monotonic() + 5
+        while not self.failures(count) or not listener_fds(d.pid, d.port):
+            self.assertLess(time.monotonic(), deadline, "no worker with a failed registration")
+            select.select([], [], [], 0.02)
+        start = time.monotonic()
+        with d.connect(timeout=10) as t:
+            self.assertEqual(t.pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(self.failures(count), times)
+        return time.monotonic() - start
+
+    def test_new_socket_after_a_failed_watch(self):
+        """The watch of the first socket fails: the request goes out on a new socket and gets its answer at once."""
+        took = self.login("udp", 1, "address = 127.0.0.1 port = %d" % self.peer())
+        self.assertLess(took, 2.5, "the request waited for the timeout of the module")
+
+    def test_new_socket_for_a_retransmission(self):
+        """The watch of the socket of the request fails too: the retransmission goes out on a new socket."""
+        took = self.login("udp", 2, "address = 127.0.0.1 port = %d" % self.peer())
+        self.assertLess(took, 5.5, "the request waited for the timeout of the module")
+
+    def test_new_socket_with_a_path(self):
+        """A local address with a path: the new socket binds the same path."""
+        tmp = tempfile.mkdtemp(prefix="tactest-", dir="/tmp")     # a unix socket path has at most 107 bytes
+        self.addCleanup(shutil.rmtree, tmp)
+        server = os.path.join(tmp, "s")
+        took = self.login("unix", 1, 'path = "%s"' % self.peer(server), 'local address = "%s"' % os.path.join(tmp, "c"))
+        self.assertLess(took, 2.5, "the request waited for the timeout of the module")
+
+    def test_local_address_that_cannot_bind(self):
+        """The directory of the local address is missing, so the module has no socket: it registers no fd -1."""
+        tmp = tempfile.mkdtemp(prefix="tactest-", dir="/tmp")     # a unix socket path has at most 107 bytes
+        self.addCleanup(shutil.rmtree, tmp)
+        missing = os.path.join(tmp, "missing")
+        with unittest.mock.patch.dict(os.environ, self.EPOLL):
+            d = self.start_daemon("""
+	mavis module = remote {
+		local address = "%s/c"
+		server { path = "%s/s" }
+	}
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+""" % (missing, missing) + POLICY, spawnd=self.SPAWND)
+        workers = d.workers()
+        self.assertTrue(workers, "no worker")
+        select.select([], [], [], 1)
+        self.assertEqual(d.workers(), workers, "the worker did not run on")
 
 
 @unittest.skipUnless(LINUX, "workers are found through /proc")

@@ -164,14 +164,46 @@ static void free_payload(void *p)
     free(p);
 }
 
-static void udp_error(void *ctx __attribute__((unused)), int cur)
+// SO_ERROR clears a socket error; without one, io_poll() could not watch the socket: the next send opens a new one
+static void udp_error(mavis_ctx * mcx, int cur)
 {
-    int sockerr;
+    int sockerr = 0;
     socklen_t sockerrlen = (socklen_t) sizeof(sockerr);
-    getsockopt(cur, SOL_SOCKET, SO_ERROR, (char *) &sockerr, &sockerrlen);
+    if (!getsockopt(cur, SOL_SOCKET, SO_ERROR, (char *) &sockerr, &sockerrlen) && sockerr)
+	return;
+    logmsg("Warning: %s: no events for socket %d, the next request opens a new one", MAVIS_name, cur);
+    io_close(mcx->io, cur);
+    mcx->sock = -1;
+#ifdef AF_UNIX
+    if (mcx->local_addr->sa.sa_family == AF_UNIX && mcx->local_addr->sun.sun_path[0])	// udp_open() binds the path again
+	unlink(mcx->local_addr->sun.sun_path);
+#endif
 }
 
 static void mavis_io(mavis_ctx *, int);
+
+static void udp_open(mavis_ctx * mcx)
+{
+    mcx->sock = udp_bind(mcx->local_addr);
+
+    Debug((DEBUG_PROC, "bound to socket %d\n", mcx->sock));
+    if (mcx->io && mcx->sock > -1) {
+	io_register(mcx->io, mcx->sock, mcx);
+	io_set_cb_i(mcx->io, mcx->sock, (void *) mavis_io);
+	io_clr_o(mcx->io, mcx->sock);
+	io_set_cb_e(mcx->io, mcx->sock, (void *) udp_error);
+	io_set_cb_h(mcx->io, mcx->sock, (void *) udp_error);
+	io_set_i(mcx->io, mcx->sock);
+    }
+}
+
+// the socket, a new one after udp_error() closed the last one
+static int udp_sock(mavis_ctx * mcx)
+{
+    if (mcx->sock < 0)
+	udp_open(mcx);
+    return mcx->sock;
+}
 
 #define HAVE_mavis_init_in
 static int mavis_init_in(mavis_ctx * mcx)
@@ -195,17 +227,7 @@ static int mavis_init_in(mavis_ctx * mcx)
     if (mcx->sock > -1)
 	close(mcx->sock);
 
-    mcx->sock = udp_bind(mcx->local_addr);
-
-    Debug((DEBUG_PROC, "bound to socket %d\n", mcx->sock));
-    if (mcx->io) {
-	io_register(mcx->io, mcx->sock, mcx);
-	io_set_cb_i(mcx->io, mcx->sock, (void *) mavis_io);
-	io_clr_o(mcx->io, mcx->sock);
-	io_set_cb_e(mcx->io, mcx->sock, (void *) udp_error);
-	io_set_cb_h(mcx->io, mcx->sock, (void *) udp_error);
-	io_set_i(mcx->io, mcx->sock);
-    }
+    udp_open(mcx);
 
     mcx->retransmit = RB_tree_new(compare_serial, NULL);
     mcx->retransmit_by_app_ctx = RB_tree_new(compare_app_ctx, NULL);
@@ -436,7 +458,7 @@ static void retransmit(struct query *q, int fd __attribute__((unused)))
 		ra = rat;
 	q->ra = ra;
 	ra->count_s++, ra->count_s_p++;
-	if (MAVIS_DEFERRED == av_send(q->ac, q->mcx->sock, &ra->sa, ra->blowfish))
+	if (MAVIS_DEFERRED == av_send(q->ac, udp_sock(q->mcx), &ra->sa, ra->blowfish))
 	    ra->backlog++;
     }
 }
@@ -492,7 +514,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 		ra = rat;
 	if (ra) {
 	    ra->count_s++, ra->count_s_p++;
-	    result = av_send(*ac, mcx->sock, &ra->sa, ra->blowfish);
+	    result = av_send(*ac, udp_sock(mcx), &ra->sa, ra->blowfish);
 	    if (result == MAVIS_DEFERRED) {
 		struct query *q = Xcalloc(1, sizeof(struct query));
 		char *serial = av_get(*ac, AV_A_SERIAL);
