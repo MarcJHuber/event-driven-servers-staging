@@ -3119,7 +3119,7 @@ class CachedUserRealm(DaemonTestCase):
     def test_mschap_active_account_passes_after_a_password_change_in_the_session_realm(self):
         self.prefetched_reply_after_cache_change("mschap", "chpw", info_profile="{ }", status="PASS")
 
-    @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
+    @unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
     def test_mschap_keeps_info_expiry_after_a_password_change_in_another_realm(self):
         self.prefetched_reply_after_cache_change("mschap", "chpw", chpw_listener="dev")
 
