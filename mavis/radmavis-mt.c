@@ -132,12 +132,13 @@ static void *run_thread(void *arg)
     VALUE_PAIR *send = NULL, *received = NULL;
     rc_avpair_add(rh, &send, PW_SERVICE_TYPE, &service, -1, 0);
     rc_avpair_add(rh, &send, PW_USER_NAME, av_get(ac, AV_A_USER), -1, 0);
-    rc_avpair_add(rh, &send, PW_USER_PASSWORD, av_get(ac, AV_A_PASSWORD), -1, 0);
 
     char *tactype = av_get(ac, AV_A_TACTYPE);
     int mfa = 0;
     if (tactype && !strcmp(tactype, AV_V_TACTYPE_MFA))
 	mfa = -1;
+    // MFA: the RADIUS server asks the user for the second factor; a refused reply keeps the password of the request
+    rc_avpair_add(rh, &send, PW_USER_PASSWORD, mfa ? "push" : av_get(ac, AV_A_PASSWORD), -1, 0);
 
     int result = rc_auth(rh, 0, send, &received, buf);
 #ifndef WITH_RADCLI
@@ -392,10 +393,11 @@ int main(int argc, char **argv)
 	}
 
 	char *tactype = av_get(ac, AV_A_TACTYPE);
-	if (tactype && !strcmp(tactype, AV_V_TACTYPE_MFA))
-	    av_set(ac, AV_A_PASSWORD, "push");
-
-	if (!tactype || (strcmp(tactype, AV_V_TACTYPE_AUTH) && strcmp(tactype, AV_V_TACTYPE_MFA))) {
+	if (tactype && !strcmp(tactype, AV_V_TACTYPE_CHPW)) {	// RADIUS has no password change
+	    av_set(ac, AV_A_USER_RESPONSE, "Password change is not supported.");
+	    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+	    av_write(ac, MAVIS_FINAL);
+	} else if (!tactype || (strcmp(tactype, AV_V_TACTYPE_AUTH) && strcmp(tactype, AV_V_TACTYPE_MFA))) {
 	    av_write(ac, MAVIS_DOWN);
 	} else if (!av_get(ac, AV_A_PASSWORD) && !strcmp(tactype, AV_V_TACTYPE_AUTH)) {
 	    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);

@@ -77,7 +77,8 @@ env:
   # ldap-utils: test_ldapmavis_ad.py adds its users to the Samba AD DC with ldapadd
   # python3-ldap3: the Python LDAP back-end (mavis_tacplus_ldap.py) of test_ldapmavis.py and test_ldapmavis_ad.py
   # libauthen-radius-perl: the RADIUS client of mavis_tacplus_radius.pl (test_perl_user_check.py)
-  # limit of tac_plus-ng/tests/run-tests: the Samba AD and Python LDAP tests make the run longer than the default 600 s
+  # limit of tac_plus-ng/tests/run-tests: the Samba AD, Python LDAP and MAVIS request type tests make the run longer
+  # than the default 600 s
   TACTEST_TIMEOUT: 1800
   UBUNTU_PACKAGES: build-essential clang llvm perl libpcre2-dev libssl-dev libcrypt-dev python3 openssl libpam0g-dev libldap-dev libradcli-dev libc-ares-dev slapd libnet-ldap-perl libio-socket-ssl-perl libauthen-radius-perl iproute2 strace ldap-utils python3-ldap3 python3-pytest-xdist python3-pytest-subtests
 
@@ -268,7 +269,8 @@ jobs:
       # the FreeradiusClient tests skip if a backend is built with radcli
       - run: |
           for b in radmavis radmavis-mt; do build/*/tests-prefix/sbin/$b 2>&1 | grep "^Version: .*/freeradius-client$" || exit 1; done
-      - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests -k test_radmavis
+      # Matrix_radmavis: the RADIUS rows of test_mavis_type_matrix.py with the freeradius-client configuration
+      - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests -k "test_radmavis or Matrix_radmavis"
       - if: failure()
         uses: actions/upload-artifact@v7
         with:

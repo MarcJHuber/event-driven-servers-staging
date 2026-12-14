@@ -321,9 +321,14 @@ int main(int argc, char **argv)
 	    fprintf(stderr, "User not set\n");
 	    exit(-1);
 	}
-	struct passwd *pw = getpwnam(user);
+	struct passwd *pw = NULL;
 	char *tactype = av_get(ac, AV_A_TACTYPE);
-	if (!tactype || !pw) {
+	if (!tactype) {
+	    av_write(ac, MAVIS_DOWN);
+	} else if (strcmp(tactype, AV_V_TACTYPE_AUTH) && strcmp(tactype, AV_V_TACTYPE_CHPW) && strcmp(tactype, AV_V_TACTYPE_INFO)) {
+	    // this program checks only AUTH and CHPW and answers INFO: the next module, if any, decides; the result stays
+	    av_write(ac, MAVIS_DOWN);
+	} else if (!(pw = getpwnam(user))) {
 	    av_write(ac, MAVIS_DOWN);
 	} else if (!av_get(ac, AV_A_PASSWORD) && !strcmp(tactype, AV_V_TACTYPE_AUTH)) {
 	    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
