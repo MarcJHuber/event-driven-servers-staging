@@ -391,7 +391,8 @@ int io_poll(struct io_context *io, int poll_timeout)
 #endif
 		if (cb)
 		    cb(ctx, fd);
-		else
+		// ev == 0: io_clr_i()/io_clr_o() in this batch removed every event of the fd, keep it.
+		else if (ev)
 		    unreg[unreg_count++] = fd;
 	    }
 	    io->rcache_map[fd] = -1;
