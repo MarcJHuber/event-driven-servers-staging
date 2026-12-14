@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 622cf15af25980bc7f8f99fa68647524179fc369 $
+   $Id: ddf07787afd6fa2cfc658060c8ac34c2362e7b58 $
      __________________________________________________________
 
    Table of Contents
@@ -1166,6 +1166,13 @@ id = ftpd {
        No exact match.
      * attribute =~ regex
        Exact match. Enclose regex in / for PCRE.
+       A POSIX regex has a size limit of 1000 and at most 100
+       levels of groups. Each character, bracket expression and |
+       has the size 1. An empty group (()) has the size 2. A
+       repetition multiplies the size of the item before it: ?, *
+       and + by 2, {n,m} by m, but by 2 at least. A larger regex
+       causes a parse error. The same limit applies to the POSIX
+       regular expressions of the groups module.
      * attribute !~ regex
        No exact match.
      * defined ( attribute )

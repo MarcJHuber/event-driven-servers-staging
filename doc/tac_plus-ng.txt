@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 9eeeda527aac35c1e0943d7f97a33ba1a5418752 $
+   $Id: 13dfcb47f09da3b090efd6cf3d83cc6839bfec7e $
      __________________________________________________________
 
    Table of Contents
@@ -2755,6 +2755,25 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"
 
    cmd and context may be used in shell context only. tls_*
    conditions require libtls.
+
+   A POSIX regular expression (in double quotes, not in slashes)
+   has a size limit. The C library makes a copy of the item before
+   each repetition, and its memory use increases with the square
+   of the size. Each character, bracket expression and | has the
+   size 1. An empty group (()) has the size 2. A repetition
+   multiplies the size of the item before it: ?, * and + multiply
+   by 2, {n} by n, {n,m} by m and {n,} by n+1, but each repetition
+   multiplies by 2 at least. A repetition of a group multiplies
+   the size of all items in the group. The size of an expression
+   must not be more than 1000, and its groups must not have more
+   than 100 levels. For example, .{0,255} has the size 255, and
+   a++++++++++ (10 repetitions) has the size 1024 and causes a
+   parse error. A profile from a MAVIS back-end has one more
+   limit: the sum of the squares of the sizes of its POSIX regular
+   expressions must not be more than 4000000 (for example, 4
+   expressions of the size 1000). A larger profile causes a parse
+   error. PCRE2 regular expressions (in slashes) do not have these
+   limits.
      __________________________________________________________
 
 4.15. Rewriting User Names
