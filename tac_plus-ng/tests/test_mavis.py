@@ -1310,26 +1310,33 @@ class CachedUserRealm(DaemonTestCase):
         from tactest import radius
         import hashlib
 
-        body = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + f"""
+        def chap():
+            challenge = os.urandom(16)
+            req = radius.Packet(radius.ACCESS_REQUEST)
+            req.attributes = [(radius.USER_NAME, b"alice"), (3, b"\x01" + hashlib.md5(b"\x01apw" + challenge).digest()),
+                              (60, challenge)]
+            return req
+
+        backends = [("chap", "CHAP", chap)]
+        if "crypto" in features():
+            backends.append(("ms-chap", "MSCH", lambda: mschapv2_request("alice", "apw")))
+        for backend, auth_request, request_packet in backends:
+            body = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + f"""
 \tinclude = "{DICTIONARY}"
 \tauthentication fallback = permit
-\tchap backend = mavis
+\t{backend} backend = mavis
 \tdevice radius-nas {{ address = {NAS} radius.key = {SECRET} }}
 \trealm dev {{ }}
 """
-        d = self.start_daemon(body, listen={"radius": "realm = dev protocol = UDP"})
-        stub = Stub(d)
-        challenge = b"test challenge"
-        response = b"\x01" + hashlib.md5(b"\x01apw" + challenge).digest()
-        for request in ("INFO", "CHAP"):
-            with self.subTest(request=request):
-                stub.set(users={"alice": {"password": "apw"}}, result={request: "ERROR"})
-                req = radius.Packet(radius.ACCESS_REQUEST)
-                req.attributes = [(radius.USER_NAME, b"alice"), (3, response), (60, challenge)]
-                with d.radius(SECRET, listener="radius", source=NAS) as client:
-                    reply = client.exchange(req, message_authenticator=True)
-                self.assertEqual(reply.code, 52, reply)
-                self.assertEqual(reply.get(101), [struct.pack("!I", 506)])
+            d = self.start_daemon(body, listen={"radius": "realm = dev protocol = UDP"})
+            stub = Stub(d)
+            for request in ("INFO", auth_request):
+                with self.subTest(backend=backend, request=request):
+                    stub.set(users={"alice": {"password": "apw"}}, result={request: "ERROR"})
+                    with d.radius(SECRET, listener="radius", source=NAS) as client:
+                        reply = client.exchange(request_packet(), message_authenticator=True)
+                    self.assertEqual(reply.code, 52, reply)
+                    self.assertEqual(reply.get(101), [struct.pack("!I", 506)])
 
     def test_password_change_with_noauthcache_rejects_a_conflicting_profile(self):
         """A CHPW answer whose profile has another login password does not log in with that password."""
