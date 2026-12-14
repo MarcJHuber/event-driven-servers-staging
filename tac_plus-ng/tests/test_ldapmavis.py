@@ -2222,6 +2222,65 @@ memberUid: pat
                 self.assertEqual(c.ascii_login(user, user + "pw").status_name, "PASS")
             self.assertIn(f"{user} gids={gids}\n", d.wait_log("gids", f"{user} gids="))
 
+    def test_posix_member_uid_of_an_rdn_by_oid_or_ber(self):
+        """The RDN of alice (found by sAMAccountName) gives her uid by the OID or the name userid of uid, or as a BER
+        hexstring of a character string (RFC 4514), decoded as the Python back-end does. A leading "\\#" stays a "#".
+        A BER value that is not a character string, not valid in its type, cut short, too long, with a length field of
+        more than 4 bytes, constructed, or with more bytes after it is no uid: no memberUid search. A NUL in the value counts. A
+        backslash at the end of the DN is not part of the value.
+
+        Each case: the DN (with ",cn=users,<base>" after it unless it ends with a backslash), the uid values of alice,
+        the memberUid value of the search (None: no search)."""
+        cases = (("OID", b"0.9.2342.19200300.100.1.1=a1", (b"a1",), b"a1"),
+                 ("userid", b"UserID=a1", (b"a1",), b"a1"),
+                 ("UTF8String", b"uid=#0C026131", (b"a1",), b"a1"),
+                 ("BMPString", b"uid=#1e0400610031", (b"a1",), b"a1"),
+                 ("escaped #", b"uid=\\#a1", (b"#a1",), b"#a1"),
+                 ("INTEGER", b"uid=#020105", (b"5", b"\x05"), None),
+                 ("cut short", b"uid=#0c0561", (b"a",), None),
+                 ("length above sys.maxsize", b"uid=#0c88ffffffffffffffff61", (b"a",), None),
+                 ("long length", b"uid=#0c81026131", (b"a1",), b"a1"),
+                 ("length field of 5 bytes", b"uid=#0c8500000000026131", (b"a1",), None),
+                 ("TeletexString", b"uid=#1402e931", ("\xe91".encode(),), "\xe91".encode()),
+                 ("UniversalString", b"uid=#1c080000006100000031", (b"a1",), b"a1"),
+                 ("BMPString surrogate pair", b"uid=#1e04d83dde00", ("\U0001f600".encode(),), "\U0001f600".encode()),
+                 ("PrintableString 8 bit", b"uid=#1302e931", (b"\xe91", "\xe91".encode()), None),
+                 ("BMPString lone surrogate", b"uid=#1e02d800", ("\ufffd".encode(), b"\xed\xa0\x80"), None),
+                 ("bytes after it", b"uid=#0c0261310000", (b"a1",), None),
+                 ("indefinite length", b"uid=#0c80", (b"",), None),
+                 ("constructed", b"uid=#2c030c0161", (b"a",), None),
+                 ("constructed, indefinite length", b"uid=#2c800c01610000", (b"a",), None),
+                 ("NUL", b"uid=#0c03610062", (b"a\0b",), b"a\0b"),
+                 ("NUL, differs after it", b"uid=#0c03610062", (b"a\0c",), None),
+                 ("backslash at the end of the DN", b"uid=#0c0161\\", (b"a",), b"a"))
+        for case, dn, uids, value in cases:
+            with self.subTest(case=case):
+                peer = AdPeer()
+                self.addCleanup(peer.stop)
+                peer.down = False
+                dn += b"" if dn.endswith(b"\\") else b",cn=users," + BASE.encode()
+                peer.ALICE = ber(0x64, ber(0x04, dn),
+                                 ber(0x30, ber(0x30, ber(0x04, b"sAMAccountName"), ber(0x31, ber(0x04, b"alice"))),
+                                     ber(0x30, ber(0x04, b"uid"), ber(0x31, *(ber(0x04, u) for u in uids)))))
+                log = self.capture_stderr("rdn-" + re.sub(r"\W+", "-", case))
+                env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1",
+                       "LDAP_SKIP_POSIXGROUP": "0"}
+                module = self.module(peer.url, setenv(env)).replace("(uid=%s)", "(sAMAccountName=%s)")
+                gids = 'log gids { destination = "$tmp/gids.log" authentication format = "$${user} gids=$${gids}" }\n'
+                d = self.start_daemon(gids + "authentication log = gids\n"
+                                      + POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+                with d.connect() as c:
+                    self.assertEqual(c.ascii_login("alice", "alicepw").status_name, "PASS")
+                self.assertIn("alice gids=\n", d.wait_log("gids", "alice gids="))
+                searched = [f for f in peer.filters if b"memberUid" in f]
+                if value is not None:
+                    self.assertEqual(len(searched), 1, peer.filters)
+                    self.assertIn(ber(0xA3, ber(0x04, b"memberUid"), ber(0x04, value)), searched[0])
+                else:
+                    self.assertEqual(searched, [])
+                    with open(log, errors="replace") as f:
+                        self.assertIn("user alice: no uid value of the entry", f.read())
+
     def test_posix_primary_gid_of_two_groups(self):
         """Two posixGroups have the primary gid of rex: both count with each name, as the system gives the gid all."""
         ldif = person("rex", "objectClass: posixAccount\nuidNumber: 2004\ngidNumber: 1015\nhomeDirectory: /home/rex\n")

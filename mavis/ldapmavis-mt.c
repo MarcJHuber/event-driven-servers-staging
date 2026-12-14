@@ -1016,33 +1016,166 @@ static char *add_memberuid(char *out, const char *value, size_t len)
     return stpcpy(out, ")");
 }
 
-// The uid value in the RDN of dn (also in a multi-valued RDN), without the escapes of RFC 4514, to out. -1: none.
-static int rdn_uid(const char *dn, char *out, size_t *len)
+// The content of a universal string type of BER as UTF-8 to out (size bytes), as pyasn1 decodes it for the Python
+// back-end. -1: another type, or a code point that is not valid in the type.
+static int ber_string_utf8(ber_tag_t tag, const u_char *s, size_t n, char *out, size_t size, size_t *len)
 {
+    // bytes per code unit (0: UTF-8) and the highest code point
+    size_t width;
+    u_int max;
+    switch (tag) {
+    case 0x0c:			// UTF8String
+	width = 0, max = 0x10ffff;
+	break;
+    case 0x12:			// NumericString
+    case 0x13:			// PrintableString
+    case 0x16:			// IA5String
+    case 0x17:			// UTCTime
+    case 0x18:			// GeneralizedTime
+    case 0x1a:			// VisibleString
+	width = 1, max = 0x7f;
+	break;
+    case 0x07:			// ObjectDescriptor
+    case 0x14:			// TeletexString
+    case 0x15:			// VideotexString
+    case 0x19:			// GraphicString
+    case 0x1b:			// GeneralString
+	width = 1, max = 0xff;
+	break;
+    case 0x1e:			// BMPString, UTF-16BE
+	width = 2, max = 0x10ffff;
+	break;
+    case 0x1c:			// UniversalString, UTF-32BE
+	width = 4, max = 0x10ffff;
+	break;
+    default:
+	return -1;
+    }
+    size_t o = 0;
+    for (size_t i = 0; i < n;) {
+	u_int c = 0;
+	if (!width) {
+	    size_t k = s[i] < 0x80 ? 1 : s[i] < 0xc2 ? 0 : s[i] < 0xe0 ? 2 : s[i] < 0xf0 ? 3 : s[i] < 0xf5 ? 4 : 0;
+	    if (!k || k > n - i)
+		return -1;
+	    c = k == 1 ? s[i] : s[i] & (0x7f >> k);
+	    for (size_t j = 1; j < k; j++) {
+		if ((s[i + j] & 0xc0) != 0x80)
+		    return -1;
+		c = c << 6 | (s[i + j] & 0x3f);
+	    }
+	    // no overlong form
+	    if ((k == 3 && c < 0x800) || (k == 4 && c < 0x10000))
+		return -1;
+	    i += k;
+	} else {
+	    if (width > n - i)
+		return -1;
+	    for (size_t j = 0; j < width; j++)
+		c = c << 8 | s[i++];
+	    if (width == 2 && c >= 0xd800 && c <= 0xdbff && n - i >= 2 && (s[i] & 0xfc) == 0xdc) {
+		c = 0x10000 + ((c - 0xd800) << 10) + (((u_int) (s[i] & 3) << 8 | s[i + 1]));
+		i += 2;
+	    }
+	}
+	if (c > max || (c >= 0xd800 && c <= 0xdfff))
+	    return -1;
+	size_t k = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+	if (k > size - o)
+	    return -1;
+	static const u_char lead[] = { 0, 0, 0xc0, 0xe0, 0xf0 };
+	out[o++] = (char) (lead[k] | (c >> (6 * (k - 1))));
+	for (size_t j = k - 1; j > 0; j--)
+	    out[o++] = (char) (0x80 | ((c >> (6 * (j - 1))) & 0x3f));
+    }
+    *len = o;
+    return 0;
+}
+
+// An RFC 4514 hexstring (hex digits, without the "#") of one BER element of a character string type, as UTF-8 to out
+// (size bytes). -1: not valid BER, another type, or more bytes after the element.
+static int ber_string(const char *hex, size_t hexlen, char *out, size_t size, size_t *len)
+{
+    if (!hexlen || hexlen & 1)
+	return -1;
+    struct berval in = { .bv_len = hexlen / 2, .bv_val = Xcalloc(1, hexlen / 2) };
+    for (size_t i = 0; i < hexlen; i += 2) {
+	if (!isxdigit((u_char) hex[i]) || !isxdigit((u_char) hex[i + 1])) {
+	    free(in.bv_val);
+	    return -1;
+	}
+	char h[3] = { hex[i], hex[i + 1], 0 };
+	in.bv_val[i / 2] = (char) strtol(h, NULL, 16);
+    }
+    int rc = -1;
+    // a length field of at most 4 bytes, as liblber reads on each system (sizeof(ber_len_t)); liblber refuses an
+    // indefinite length and a length longer than the data
+    BerElement *ber = in.bv_len < 2 || (u_char) in.bv_val[1] <= 0x84 ? ber_init(&in) : NULL;
+    struct berval value;
+    ber_tag_t tag = ber ? ber_skip_element(ber, &value) : LBER_DEFAULT;
+    ber_len_t rest = 1;
+    if (tag != LBER_DEFAULT && ber_get_option(ber, LBER_OPT_REMAINING_BYTES, &rest) == LBER_OPT_SUCCESS && !rest)
+	rc = ber_string_utf8(tag, (u_char *) value.bv_val, value.bv_len, out, size, len);
+    if (ber)
+	ber_free(ber, 1);
+    free(in.bv_val);
+    return rc;
+}
+
+// The uid value in the RDN of dn (also in a multi-valued RDN) to out (size bytes): the attribute type uid, userid or its
+// OID, the value without the escapes of RFC 4514, or as BER for an unescaped leading "#". -1: none, or not valid BER.
+static int rdn_uid(const char *dn, char *out, size_t size, size_t *len)
+{
+    static const char *types[] = { "uid=", "userid=", "0.9.2342.19200300.100.1.1=", NULL };
     for (const char *d = dn; *d && *d != ',';) {
-	int is_uid = !strncasecmp(d, "uid=", 4);
+	size_t t = 0;
+	for (int i = 0; !t && types[i]; i++)
+	    if (!strncasecmp(d, types[i], strlen(types[i])))
+		t = strlen(types[i]);
+	d += t;
+	const char *value = d;
 	size_t n = 0;
-	if (is_uid)
-	    d += 4;
-	while (*d && *d != ',' && *d != '+') {
+	// a backslash at the end of dn is not part of the value, as in the Perl and Python back-ends
+	while (*d && *d != ',' && *d != '+' && !(*d == '\\' && !d[1])) {
 	    char c = *d++;
 	    if (c == '\\' && isxdigit((u_char) d[0]) && isxdigit((u_char) d[1])) {
 		char hex[3] = { d[0], d[1], 0 };
 		c = (char) strtol(hex, NULL, 16);
 		d += 2;
-	    } else if (c == '\\' && *d)
+	    } else if (c == '\\')
 		c = *d++;
-	    if (is_uid)
+	    if (t && n == size)
+		return -1;
+	    if (t)
 		out[n++] = c;
 	}
-	if (is_uid) {
+	if (t && *value == '#')
+	    return ber_string(value + 1, (size_t) (d - value - 1), out, size, len);
+	if (t) {
 	    *len = n;
 	    return 0;
 	}
-	if (*d == '+')
-	    d++;
+	if (*d != '+')
+	    break;
+	d++;
     }
     return -1;
+}
+
+static u_char lower_ascii(u_char c)
+{
+    return c >= 'A' && c <= 'Z' ? c + 'a' - 'A' : c;
+}
+
+// uid is caseIgnoreMatch (RFC 4519); only ASCII letters, as in the Perl and Python back-ends, and a NUL counts
+static int same_uid(const struct berval *uid, const char *s, size_t len)
+{
+    if (uid->bv_len != len)
+	return 0;
+    for (size_t i = 0; i < len; i++)
+	if (lower_ascii((u_char) uid->bv_val[i]) != lower_ascii((u_char) s[i]))
+	    return 0;
+    return 1;
 }
 
 // The memberUid value of the login: the uid value that equals the user name of the request (ignoring case), else the uid
@@ -1055,15 +1188,16 @@ static int login_uid(struct berval **uids, char *username, char *dn, char **valu
     if (!uids || !*uids)
 	return -1;
     for (int i = 0; uids[i]; i++)
-	if (uids[i]->bv_len == n && !strncasecmp(uids[i]->bv_val, username, n)) {
+	if (same_uid(uids[i], username, n)) {
 	    *value = uids[i]->bv_val, *len = n;
 	    return 0;
 	}
-    // on the heap: a DN can be long; uid is caseIgnoreMatch (RFC 4519)
-    char *rdn = dn ? Xcalloc(1, strlen(dn) + 1) : NULL;
-    int rdn_has_uid = rdn && !rdn_uid(dn, rdn, &n);
+    // on the heap: a DN can be long; a BER value as UTF-8 is not longer than its hexstring
+    size_t size = dn ? strlen(dn) + 1 : 0;
+    char *rdn = dn ? Xcalloc(1, size) : NULL;
+    int rdn_has_uid = rdn && !rdn_uid(dn, rdn, size, &n);
     for (int i = 0; rdn_has_uid && uids[i]; i++)
-	if (uids[i]->bv_len == n && !strncasecmp(uids[i]->bv_val, rdn, n)) {
+	if (same_uid(uids[i], rdn, n)) {
 	    *value = uids[i]->bv_val, *len = n;
 	    free(rdn);
 	    return 0;

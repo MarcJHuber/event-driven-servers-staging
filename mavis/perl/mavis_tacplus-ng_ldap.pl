@@ -437,6 +437,57 @@ sub printable($)
 	return $p;
 }
 
+# The universal string types of BER that pyasn1 decodes for the Python back-end: [bytes per code unit, highest code point]
+my %BER_STRING = (
+	(map { $_ => [1, 0x7f] } 0x12, 0x13, 0x16, 0x17, 0x18, 0x1a),	# Numeric, Printable, IA5, Visible String, UTCTime, GeneralizedTime: ASCII
+	(map { $_ => [1, 0xff] } 0x07, 0x14, 0x15, 0x19, 0x1b),	# ObjectDescriptor, Teletex, Videotex, Graphic, General String: ISO 8859-1
+	0x1e => [2, 0x10ffff],	# BMPString: UTF-16BE
+	0x1c => [4, 0x10ffff],	# UniversalString: UTF-32BE
+);
+
+# One BER element of a character string type (RFC 4514 hexstring, the bytes) as UTF-8, as ldapmavis-mt reads it with
+# liblber. undef: not valid BER, another type, or more bytes after the element.
+sub ber_string($) {
+	my ($ber) = @_;
+	return undef if length($ber) < 2;
+	my ($tag, $len) = unpack('CC', $ber);
+	my $offset = 2;
+	if ($len & 0x80) {
+		my $n = $len & 0x7f;
+		# as ldapmavis-mt: no indefinite length, a length field of at most 4 bytes
+		return undef if $n == 0 || $n > 4 || $n > length($ber) - 2;
+		$len = 0;
+		foreach my $byte (unpack("x2 C$n", $ber)) {
+			$len = $len * 256 + $byte;
+			return undef if $len > length($ber);
+		}
+		$offset += $n;
+	}
+	return undef unless $len == length($ber) - $offset;
+	my $value = substr($ber, $offset);
+	if ($tag == 0x0c) {
+		# UTF8String: UTF-8 of RFC 3629 (no overlong form, no surrogate, nothing above U+10FFFF)
+		return $value =~ /\A(?:[\x00-\x7f]|[\xc2-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xec\xee\xef][\x80-\xbf]{2}|\xed[\x80-\x9f][\x80-\xbf]|\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf3][\x80-\xbf]{3}|\xf4[\x80-\x8f][\x80-\xbf]{2})*\z/
+			? $value : undef;
+	}
+	my $type = $BER_STRING{$tag} or return undef;
+	my ($width, $max) = @$type;
+	return undef if length($value) % $width;
+	my @units = unpack({1 => 'C*', 2 => 'n*', 4 => 'N*'}->{$width}, $value);
+	my @c;
+	while (@units) {
+		my $c = shift @units;
+		if ($width == 2 && $c >= 0xd800 && $c <= 0xdbff && @units && $units[0] >= 0xdc00 && $units[0] <= 0xdfff) {
+			$c = 0x10000 + (($c - 0xd800) << 10) + (shift(@units) - 0xdc00);
+		}
+		return undef if $c > $max || ($c >= 0xd800 && $c <= 0xdfff);
+		push @c, $c;
+	}
+	my $s = join('', map { chr } @c);
+	utf8::encode($s);
+	return $s;
+}
+
 # The memberUid value of the login: the uid value that equals the user name of the request (ignoring case), else the uid
 # of the RDN. undef: none fits. No other fallback: an ACL can hide uid values from LDAP_USER, so the only visible value
 # can be the name of another user. The user name of the request is no
@@ -447,13 +498,20 @@ sub login_uid($$$) {
 	foreach my $u (@$uids) {
 		return $u if lc($u) eq lc($user);
 	}
-	# the uid value in the RDN (also in a multi-valued RDN), without the escapes of RFC 4514
+	# the uid value in the RDN (also in a multi-valued RDN): the attribute type uid, userid or its OID, the value without
+	# the escapes of RFC 4514, or as BER for an unescaped leading "#"
 	my ($rdn) = $dn =~ /^((?:\\.|[^\\,])*)/s;
 	while ($rdn =~ /\G((?:\\.|[^\\+])*)(\+|\z)/gcs) {
 		my ($ava, $separator) = ($1, $2);
-		if ($ava =~ /^uid=(.*)\z/is) {
+		if ($ava =~ /^(?:uid|userid|0\.9\.2342\.19200300\.100\.1\.1)=(.*)\z/is) {
 			my $value = $1;
-			$value =~ s/\\([0-9A-Fa-f]{2}|.)/length($1) == 2 ? chr(hex($1)) : $1/ges;
+			if ($value =~ /^#/) {
+				return undef unless $value =~ /^#((?:[0-9A-Fa-f]{2})+)\z/;
+				$value = ber_string(pack('H*', $1));
+				return undef unless defined $value;
+			} else {
+				$value =~ s/\\([0-9A-Fa-f]{2}|.)/length($1) == 2 ? chr(hex($1)) : $1/ges;
+			}
 			# uid is caseIgnoreMatch (RFC 4519)
 			foreach my $u (@$uids) {
 				return $u if lc($u) eq lc($value);
