@@ -126,7 +126,7 @@ jobs:
       # the Samba AD DC of test_ldapmavis_ad.py builds and provisions in the background; "wait for the DC" reads the result
       # timeout: the one deadline for the image build and the LDAPS probe, so the wait step has no deadline of its own
       - run: mkdir -p build && (set +e; timeout -k 10 480 tac_plus-ng/tests/samba-dc/start > build/samba-dc.env; echo $? > build/samba-dc.rc.tmp; mv build/samba-dc.rc.tmp build/samba-dc.rc) > build/samba-dc.log 2>&1 < /dev/null &
-      - run: sudo apt-get -o Acquire::Retries=5 update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y -qq $UBUNTU_PACKAGES && sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.slapd
+      - run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get -o Acquire::Retries=5 update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y -qq $UBUNTU_PACKAGES && sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.slapd
       - run: tac_plus-ng/tests/run-tests --build-only
         env:
           CC: gcc
@@ -170,7 +170,7 @@ jobs:
       # the Samba AD DC of test_ldapmavis_ad.py builds and provisions in the background; "wait for the DC" reads the result
       # timeout: the one deadline for the image build and the LDAPS probe, so the wait step has no deadline of its own
       - run: mkdir -p build && (set +e; timeout -k 10 480 tac_plus-ng/tests/samba-dc/start > build/samba-dc.env; echo $? > build/samba-dc.rc.tmp; mv build/samba-dc.rc.tmp build/samba-dc.rc) > build/samba-dc.log 2>&1 < /dev/null &
-      - run: sudo apt-get -o Acquire::Retries=5 update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y -qq $UBUNTU_PACKAGES && sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.slapd
+      - run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get -o Acquire::Retries=5 update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y -qq $UBUNTU_PACKAGES && sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.slapd
       # the rpath of the cached binaries holds this path, so it must not change between runs
       - run: echo "OPENSSL_PREFIX=$RUNNER_TEMP/openssl-$OPENSSL_VERSION" >> "$GITHUB_ENV"
       - id: openssl-cache
@@ -249,7 +249,7 @@ jobs:
       FREERADIUS_CLIENT_SHA256: 6da6a727974f351a46ffa1846d427f350b0fe5f43a363ac2b27a4c065e41662e
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $UBUNTU_PACKAGES
+      - run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get -o Acquire::Retries=5 update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y -qq $UBUNTU_PACKAGES
       # TACTEST_CONFIGURE for both run-tests steps: test_radmavis.py compares it with the settings of the build
       # (with --with-freeradius-client-include, configure does not look for radcli)
       - run: |
@@ -296,7 +296,7 @@ jobs:
       # the Samba AD DC of test_ldapmavis_ad.py builds and provisions in the background; "wait for the DC" reads the result
       # timeout: the one deadline for the image build and the LDAPS probe, so the wait step has no deadline of its own
       - run: mkdir -p build && (set +e; timeout -k 10 480 tac_plus-ng/tests/samba-dc/start > build/samba-dc.env; echo $? > build/samba-dc.rc.tmp; mv build/samba-dc.rc.tmp build/samba-dc.rc) > build/samba-dc.log 2>&1 < /dev/null &
-      - run: sudo apt-get -o Acquire::Retries=5 update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y -qq $UBUNTU_PACKAGES && sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.slapd
+      - run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get -o Acquire::Retries=5 update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y -qq $UBUNTU_PACKAGES && sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.slapd
       # high mmap randomization on recent kernels breaks the ASan runtime
       - run: sudo sysctl -w vm.mmap_rnd_bits=28
       # test_vrf.py: a VRF device in an unprivileged user namespace; test_pammavis.py: a user namespace
@@ -344,7 +344,7 @@ jobs:
       # the Samba AD DC of test_ldapmavis_ad.py builds and provisions in the background; "wait for the DC" reads the result
       # timeout: the one deadline for the image build and the LDAPS probe, so the wait step has no deadline of its own
       - run: mkdir -p build && (set +e; timeout -k 10 480 tac_plus-ng/tests/samba-dc/start > build/samba-dc.env; echo $? > build/samba-dc.rc.tmp; mv build/samba-dc.rc.tmp build/samba-dc.rc) > build/samba-dc.log 2>&1 < /dev/null &
-      - run: sudo apt-get -o Acquire::Retries=5 update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y -qq $UBUNTU_PACKAGES && sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.slapd
+      - run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get -o Acquire::Retries=5 update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y -qq $UBUNTU_PACKAGES && sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.slapd
       - run: tac_plus-ng/tests/run-tests --build-only
         env:
           CC: ${{ matrix.cc }}
