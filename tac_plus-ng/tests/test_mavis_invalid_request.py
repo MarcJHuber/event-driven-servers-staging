@@ -55,8 +55,7 @@ class Daemon(DaemonTestCase):
     def test_request_after_a_backend_error(self):
         """The configuration of the report: the external module refuses the request, so userdb does not get it.
 
-        Before, the back-end answered without USER, the answer became an error, and "action error =
-        continue" gave it to userdb.
+        Before, the back-end got the request without USER, and its answer became an error.
         """
         script = f"\t\tscript in {FTP_WITHOUT_USER}\n\t\taction error = continue"
         self.login(Stub.module(childs=(1, 1), script=script) + userdb(), "FAIL", 0)
