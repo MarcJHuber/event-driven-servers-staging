@@ -16,6 +16,7 @@ from tactest import GROUP_DB, LINUX, DaemonTestCase, Stub, config, crypto, featu
 from tactest.daemon import parse_only
 from tactest.tacacs import (AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
                             VERSION_ONE, Packet)
+from test_mavis import REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET
 from test_process import DoneMessagesWaitForSpawnd
 
 TAC_PLUS = os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK)
@@ -932,6 +933,53 @@ class MsChapWithoutDes(TacPlusTestCase):
         hashed = crypto.mschapv2_challenge_hash(peer, challenge, b"alice")
         self.assertEqual(mschap_v2(self.connect(daemon=d), "alice", challenge, peer, hashed * 3), "FAIL")
         self.check(d, 2)
+
+
+@unittest.skipUnless(LINUX, "the memory of the worker is read from /proc")
+class PosixRegexSize(TacPlusTestCase):
+    """tac_plus: parse_regcomp() limits the size of a POSIX regex, and of all those of one MAVIS answer.
+
+    The tac_plus-ng counterparts are PosixRegexSize in test_parse.py and test_mavis.py.
+    """
+
+    CONFIG = None
+    TOO_LARGE = "a" + "+" * 17
+
+    def test_configuration(self):
+        for name, body in (("script", '\tuser = u { service = shell { script = { if (user =~ "%s") permit deny } } }\n'),
+                           ("acl", '\tacl = a { port =~ "%s" }\n'),
+                           ("command", '\tuser = u { service = shell { cmd = show { permit "%s" } } }\n')):
+            with self.subTest(name):
+                text = config.render(config.TAC_PLUS, body=body % self.TOO_LARGE)
+                path = self.scratch_file("tac_plus.cfg", text)
+                code, out = parse_only(path, program="tac_plus")
+                line = text.split("\n").index(body.rstrip("\n") % self.TOO_LARGE) + 1
+                self.assertEqual(code, 78, out)
+                self.assertIn("tac_plus.cfg:%d: In regular expression" % line, out)
+                self.assertIn("too large", out)
+
+    def test_backend_profile(self):
+        def pap(d, stub, user, script):
+            # a new user for each step: tac_plus answers a known user from its cache
+            stub.set(users={user: {"password": "pw", "profile": "{ service = shell { script = { %s deny } } }" % script}})
+            return self.connect(d).pap(user, "pw").status_name
+
+        def conditions(regexes):
+            return " ".join('if (user =~ "%s") permit' % r for r in regexes)
+
+        # the growth: nothing to compile for TOO_LARGE; for MANY, the budget lets 4 of 8 MB each compile
+        for name, regexes, growth_kb in (("too large", [self.TOO_LARGE], 16 * 1024), ("many", REGEXES_OVER_THE_BUDGET, 96 * 1024)):
+            with self.subTest(name):
+                d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tuser backend = mavis\n\tpap backend = mavis\n")
+                stub = Stub(d)
+                parse_error = pap(d, stub, "bob", "bogus")
+                self.assertEqual(pap(d, stub, "alice", conditions(["^ali"])), "PASS")
+                before = d.worker_peak_kb()
+                status = pap(d, stub, "alan", conditions(regexes))
+                grown = d.worker_peak_kb() - before
+                self.assertLess(grown, growth_kb, "the worker grew by %d kB" % grown)
+                self.assertEqual(status, parse_error)
+                self.assertEqual(pap(d, stub, "alex", conditions(REGEXES_AT_THE_LIMITS)), "PASS")
 
 
 if __name__ == "__main__":
