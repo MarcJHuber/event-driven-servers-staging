@@ -217,6 +217,7 @@ int fakescm_send_msg(int sock __attribute__((unused)), struct scm_data *sd, int 
 	common_data.scm_accept(fd, (struct scm_data_accept *) sd);
 	break;
     case SCM_UDPDATA:
+    case SCM_UDPDATA_MORE:
 	if (common_data.scm_udpdata)
 	    common_data.scm_udpdata(fd, (struct scm_data_udp *) sd);
 	break;

@@ -127,6 +127,8 @@ struct spawnd_context {
     enum token aaa_protocol;
     sockaddr_union sa;
     struct track_data track_data;
+    struct udp_queue *udp_queue_start;
+    struct udp_queue **udp_queue_tail;
 };
 
 void get_exec_path(char **, char *);

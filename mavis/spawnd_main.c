@@ -208,6 +208,7 @@ struct spawnd_context *spawnd_new_context(struct io_context *io)
     c->keepintvl = -1;
     c->keepcnt = -1;
     c->keepidle = -1;
+    c->udp_queue_tail = &c->udp_queue_start;
     return c;
 }
 
@@ -405,6 +406,7 @@ static void set_dgram_options(int fd, int family)
     if (family == AF_INET6)
 	setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof(one));
 #endif
+    setsockopt(fd, SOL_SOCKET, SO_TIMESTAMP, &one, sizeof(one));
 }
 
 // Only after bind(): before it, SO_REUSEPORT lets the listener bind a port that another SO_REUSEPORT socket holds.

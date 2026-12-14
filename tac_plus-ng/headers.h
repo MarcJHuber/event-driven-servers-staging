@@ -759,6 +759,14 @@ struct user_profile_cache {
     uint32_t serial;
 };
 
+struct inject_buffer {
+    size_t len;
+    size_t off;
+    struct inject_buffer *next;
+#define INJECT_BUF_SIZE 5000
+    u_char data[INJECT_BUF_SIZE];
+};
+
 struct context {
     int sock;			/* socket for this connection */
     io_context_t *io;
@@ -860,9 +868,7 @@ struct context {
     u_int debug;
     u_long mavis_latency;
 #define INJECT_BUF_SIZE 5000
-    u_char *inject_buf;
-    size_t inject_len;
-    size_t inject_off;
+    struct inject_buffer *inject_buf;
     struct context *lru_prev;
     struct context *lru_next;
 };

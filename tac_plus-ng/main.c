@@ -349,7 +349,7 @@ static void periodics_ctx(struct context *ctx, int cur __attribute__((unused)))
 
 static void accept_control(struct context *, int __attribute__((unused)));
 static void accept_control_final(struct context *);
-static void accept_control_common(int, struct scm_data_accept_ext *, sockaddr_union *, u_char *, size_t);
+static void accept_control_common(int, struct scm_data_accept_ext *, sockaddr_union *, struct inject_buffer *);
 static void accept_control_singleprocess(int, struct scm_data_accept *);
 static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd);
 static void accept_control_raw(int, struct scm_data_accept_ext *);
@@ -634,13 +634,35 @@ static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd)
 {
     struct scm_data_accept_ext sd_ext = {.sd_udp = *sd };
     set_sd_realm(-1, &sd_ext);
-    users_inc();
-    accept_control_common(s, &sd_ext, NULL, sd->data, sd->data_len);
+    static u_int more = 0;
+    static struct inject_buffer *b = NULL;
+    static struct inject_buffer **bp = NULL;
+    if (sd->type == SCM_UDPDATA) {
+	users_inc();
+	b = Xcalloc(1, sizeof(struct inject_buffer) + sd->data_len - 1);
+	memcpy(b->data, sd->data, sd->data_len);
+	b->len = sd->data_len;
+	more = sd->more;
+	bp = &b->next;
+	return;
+    }
+    if (sd->type == SCM_UDPDATA_MORE & more > 0) {
+	*bp = Xcalloc(1, sizeof(struct inject_buffer) + sd->data_len - 1);
+	memcpy((*bp)->data, sd->data, sd->data_len);
+	(*bp)->len = sd->data_len;
+	bp = &(*bp)->next;
+	more--;
+	return;
+    }
+    more = 0;
+    b = NULL;
+    bp = NULL;
+    accept_control_common(s, &sd_ext, NULL, b);
 }
 
 static void accept_control_raw(int s, struct scm_data_accept_ext *sd)
 {
-    accept_control_common(s, sd, NULL, NULL, 0);
+    accept_control_common(s, sd, NULL, NULL);
 }
 
 static struct context_px *new_context_px(struct io_context *io, struct scm_data_accept_ext *sd)
@@ -695,7 +717,7 @@ static void read_px(struct context_px *ctx, int cur)
 
     io_sched_drop(ctx->io, ctx);
     io_unregister(ctx->io, ctx->sock);
-    accept_control_common(ctx->sock, &ctx->sd, &from, NULL, 0);
+    accept_control_common(ctx->sock, &ctx->sd, &from, NULL);
     free(ctx);
 }
 
@@ -1865,7 +1887,7 @@ static void report_tls_refused(struct context *ctx)
 }
 #endif
 
-static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, sockaddr_union *device_addr, u_char *inject_buf, size_t inject_len)
+static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, sockaddr_union *device_addr, struct inject_buffer *inject_buf)
 {
     fcntl(s, F_SETFD, FD_CLOEXEC);
     fcntl(s, F_SETFL, O_NONBLOCK);
@@ -1951,9 +1973,9 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 #endif
     if (inject_buf) {
 	ctx->udp = BISTATE_YES;
-	ctx->inject_buf = mem_alloc(ctx->mem, INJECT_BUF_SIZE);
-	memcpy(ctx->inject_buf, inject_buf, inject_len);
-	ctx->inject_len = inject_len;
+	ctx->inject_buf = inject_buf;
+	for (struct inject_buffer *b = inject_buf; b; b = b->next)
+	    mem_attach(ctx->mem, b);
     }
 
     if (ctx->use_tls == BISTATE_NO && h && !h->key)
@@ -2033,22 +2055,27 @@ ssize_t recv_inject(struct context *ctx, void *buf, size_t len, int flags, enum 
     errno = 0;
 
     if (ctx->inject_buf) {
-	if (!ctx->inject_len) {
-	    res = Recv(ctx->sock, ctx->inject_buf, INJECT_BUF_SIZE, 0);
+	if (!ctx->inject_buf->len) {
+	    res = Recv(ctx->sock, ctx->inject_buf->data, INJECT_BUF_SIZE, 0);
 	    if (res > -1)
-		ctx->inject_len = res;
+		ctx->inject_buf->len = res;
 	}
-	if (ctx->inject_len == ctx->inject_off)
+	if (ctx->inject_buf->len == ctx->inject_buf->off)
 	    res = 0;
-	else if (ctx->inject_len > ctx->inject_off) {
-	    if (ctx->inject_len - ctx->inject_off < len)
-		len = ctx->inject_len - ctx->inject_off;
-	    memcpy(buf, ctx->inject_buf + ctx->inject_off, len);
+	else if (ctx->inject_buf->len > ctx->inject_buf->off) {
+	    if (ctx->inject_buf->len - ctx->inject_buf->off < len)
+		len = ctx->inject_buf->len - ctx->inject_buf->off;
+	    memcpy(buf, ctx->inject_buf->data + ctx->inject_buf->off, len);
 	    res = len;
 	    if (!(flags & MSG_PEEK))
-		ctx->inject_off += len;
-	    if (ctx->inject_off == ctx->inject_len)
-		ctx->inject_off = ctx->inject_len = 0;
+		ctx->inject_buf->off += len;
+	    if (ctx->inject_buf->off == ctx->inject_buf->len)
+		ctx->inject_buf->off = ctx->inject_buf->len = 0;
+	    if (!ctx->inject_buf->len && ctx->inject_buf->next) {
+		struct inject_buffer *next = ctx->inject_buf->next;
+		mem_free(ctx->mem, &ctx->inject_buf);
+		ctx->inject_buf = next;
+	    }
 	}
     } else
 	res = Recv(ctx->sock, buf, len, flags);
@@ -2324,7 +2351,7 @@ static int set_dtls_bio(struct context *ctx)
 {
     BIO *rbio = BIO_new(BIO_s_mem());
     BIO *wbio = BIO_new_socket(ctx->sock, BIO_NOCLOSE);
-    if (!rbio || !wbio || BIO_write(rbio, ctx->inject_buf, (int) ctx->inject_len) != (int) ctx->inject_len) {
+    if (!rbio || !wbio || BIO_write(rbio, ctx->inject_buf, (int) ctx->inject_buf->len) != (int) ctx->inject_buf->len) {
 	BIO_free(rbio);
 	BIO_free(wbio);
 	return 0;
@@ -2545,7 +2572,21 @@ static void accept_control(struct context *ctx, int cur)
 	    set_sd_realm(s, &sd_ext);
 	    if (u.sd_udp.data_len == ntohs(hdr->length) || udp_is_dtls(&u.sd_udp, sd_ext.realm)) {
 		users_inc();
-		accept_control_common(s, &sd_ext, NULL, u.sd_udp.data, u.sd_udp.data_len);
+		struct inject_buffer *b = Xcalloc(1, sizeof(struct inject_buffer) + u.sd_udp.data_len - 1);
+		memcpy(b->data, u.sd_udp.data, u.sd_udp.data_len);
+		b->len = u.sd_udp.data_len;
+		struct inject_buffer **bp = &b->next;
+		for (u_int i = 0; i < sd_ext.sd_udp.more; i++) {
+		    if (common_data.scm_recv_msg(cur, &u.sd, sizeof(u), &s)) {
+			cleanup_spawnd(ctx, cur);
+			return;
+		    }
+		    *bp = Xcalloc(1, sizeof(struct inject_buffer) + u.sd_udp.data_len - 1);
+		    memcpy((*bp)->data, u.sd_udp.data, u.sd_udp.data_len);
+		    (*bp)->len = u.sd_udp.data_len;
+		    bp = &(*bp)->next;
+		}
+		accept_control_common(s, &sd_ext, NULL, b);
 		return;
 	    }
 #ifdef WITH_SSL

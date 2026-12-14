@@ -12,7 +12,7 @@
 #define __SCM_H__
 
 enum scm_token { SCM_DONE = 0, SCM_KEEPALIVE, SCM_MAY_DIE, SCM_DYING, SCM_BAD_CFG, SCM_MAX,
-    SCM_ACCEPT, SCM_UDPDATA,
+    SCM_ACCEPT, SCM_UDPDATA, SCM_UDPDATA_MORE
 };
 
 struct scm_data {
@@ -40,6 +40,7 @@ struct scm_data_udp {
     u_int tls_versions;
     int aaa_protocol;
     u_int flags;
+    u_int more;
     char realm[SCM_REALM_SIZE];
     short data_len;
     u_char data[] __attribute__((aligned(8)));
