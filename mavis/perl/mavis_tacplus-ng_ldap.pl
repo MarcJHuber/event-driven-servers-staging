@@ -269,6 +269,13 @@ my $user_ldap = undef;
 
 my @V;
 
+# an error of a group search or of the bind before them: the answer has no groups, also not the GIDS of the posixGroup
+# lookup, and no list (a value that a reader refuses must not change it to FAIL), as in ldapmavis-mt
+sub group_search_error() {
+	@V[AV_A_GIDS, AV_A_TACMEMBER, AV_A_MEMBEROF, AV_A_SSHKEY, AV_A_SSHKEYHASH, AV_A_SSHKEYID] = ();
+	goto fatal;
+}
+
 # A group search without a complete result. A fault in the data of one user (a size limit, missing: a memberOf
 # value of a group that the server does not have) fails the answer: a backend error lets the fallback users log in.
 sub check_group_search($$) {
@@ -277,11 +284,11 @@ sub check_group_search($$) {
 	# a continuation reference: entries of another server, which the back-end does not follow
 	if ((!$code || $code == LDAP_SIZELIMIT_EXCEEDED) && $mesg->references) {
 		$V[AV_A_USER_RESPONSE] = "group search: continuation reference (" . (caller)[2] . ")";
-		goto fatal;
+		group_search_error();
 	}
 	return unless $code;
 	$V[AV_A_USER_RESPONSE] = $mesg->error . " (" . (caller)[2] . ")";
-	goto fatal unless $code == LDAP_SIZELIMIT_EXCEEDED || ($missing && $code == LDAP_NO_SUCH_OBJECT);
+	group_search_error() unless $code == LDAP_SIZELIMIT_EXCEEDED || ($missing && $code == LDAP_NO_SUCH_OBJECT);
 	user_group_fault();
 }
 
@@ -430,7 +437,77 @@ sub printable($)
 	return $p;
 }
 
-my %gidHash; # cache gidNumber-to-cn mapping
+# The memberUid value of the login: the uid value that equals the user name of the request (ignoring case), else the uid
+# of the RDN. undef: none fits. No other fallback: an ACL can hide uid values from LDAP_USER, so the only visible value
+# can be the name of another user. The user name of the request is no
+# fallback: the login filter can match another attribute, and the name can be the uid of another entry.
+sub login_uid($$$) {
+	my ($uids, $user, $dn) = @_;
+	return undef unless @$uids;
+	foreach my $u (@$uids) {
+		return $u if lc($u) eq lc($user);
+	}
+	# the uid value in the RDN (also in a multi-valued RDN), without the escapes of RFC 4514
+	my ($rdn) = $dn =~ /^((?:\\.|[^\\,])*)/s;
+	while ($rdn =~ /\G((?:\\.|[^\\+])*)(\+|\z)/gcs) {
+		my ($ava, $separator) = ($1, $2);
+		if ($ava =~ /^uid=(.*)\z/is) {
+			my $value = $1;
+			$value =~ s/\\([0-9A-Fa-f]{2}|.)/length($1) == 2 ? chr(hex($1)) : $1/ges;
+			# uid is caseIgnoreMatch (RFC 4519)
+			foreach my $u (@$uids) {
+				return $u if lc($u) eq lc($value);
+			}
+			last;
+		}
+		last if $separator eq '';
+	}
+	return undef;
+}
+
+# The names (each cn) of the posixGroup entries of the user, also without a gidNumber: memberUid makes a user a member
+# of a posixGroup. GIDS: the primary gid, then the gidNumber of each memberUid group.
+# $uid: the memberUid value (see login_uid()), undef for no memberUid search
+sub read_posixgroups($$) {
+	my ($entry, $uid) = @_;
+	my (@names, @G, $gid_mesg, $uid_mesg);
+	my $gidNumber = $entry->get_value('gidNumber');
+	# GIDS comes from this lookup only, as in ldapmavis-mt; also for a FAIL after a size limit: the primary gid
+	$V[AV_A_GIDS] = $gidNumber;
+	if (defined $gidNumber) {
+		# no cache: a later change of the posixGroup entries counts at once, as in ldapmavis-mt
+		debug_timer_start("ldap gidNumber");
+		$gid_mesg = $ldap->search(base => $LDAP_BASE_POSIXGROUP, scope => $LDAP_SCOPE_POSIXGROUP, attrs => ['cn'],
+			filter => sprintf('(&(objectclass=posixGroup)(gidNumber=%s))', escape_filter_value($gidNumber)));
+		debug_timer_stop;
+		# a server error ends the lookup at once; a size limit waits for the memberUid search
+		check_group_search($gid_mesg, 0) if $gid_mesg->code != LDAP_SIZELIMIT_EXCEEDED || $gid_mesg->references;
+	}
+	# memberUid holds the uid of the entry (caseExactIA5Match), not the user name of the request
+	if (defined $uid) {
+		debug_timer_start("ldap memberUid");
+		$uid_mesg = $ldap->search(base => $LDAP_BASE_POSIXGROUP, scope => $LDAP_SCOPE_POSIXGROUP, attrs => ['cn', 'gidNumber'],
+			filter => sprintf('(&(objectclass=posixGroup)(memberUid=%s))', escape_filter_value($uid)));
+		debug_timer_stop;
+		check_group_search($uid_mesg, 0);
+	}
+	# a size limit of the primary gid search must not hide a server error of the memberUid search, as in ldapmavis-mt
+	check_group_search($gid_mesg, 0) if $gid_mesg;
+
+	if ($gid_mesg) {
+		@G = ($gidNumber);
+		# each posixGroup with the primary gid, with each name
+		push @names, map { $_->get_value('cn') } $gid_mesg->entries;
+	}
+	if ($uid_mesg) {
+		foreach my $group ($uid_mesg->entries) {
+			push @names, $group->get_value('cn');
+			push @G, $group->get_value('gidNumber');
+		}
+	}
+	$V[AV_A_GIDS] = @G ? join(',', @G) : undef;
+	return @names;
+}
 
 while ($in = <>) {
 	my ($a, $result);
@@ -569,7 +646,7 @@ retry_once:
 	debug_timer_start("ldap search");
 	$mesg = $ldap->search(base => $LDAP_BASE, filter => sprintf($LDAP_FILTER, escape_filter_value($V[AV_A_USER])), scope => $LDAP_SCOPE,
 		attrs => ['shadowExpire','memberOf','dn', 'uidNumber', 'gidNumber', 'loginShell', 'homeDirectory', 'sshPublicKey',
-			  'krbPasswordExpiration', $LDAP_TACMEMBER]);
+			  'krbPasswordExpiration', 'uid', $LDAP_TACMEMBER]);
 	debug_timer_stop;
 	if ($mesg->count() == 1) {
 		my $entry = $mesg->entry(0);
@@ -585,18 +662,28 @@ retry_once:
 		my $read_groups = sub {
 			my $rebind = $_[0];
 			my $groups = [ ];
-			# no bind without a group search: memberOf values below the depth limit, or the groupOfNames walk
+			# no bind without a group search: the posixGroup lookup, memberOf values below the depth limit, or the
+			# groupOfNames walk
+			my $lookup = !defined $LDAP_SKIP_POSIXGROUP || $LDAP_SKIP_POSIXGROUP ne "1";
+			# only the uid of the login: another uid value of the entry can be the name of another user
+			my @uids = $entry->get_value('uid');
+			my $uid = $lookup ? login_uid(\@uids, $V[AV_A_USER], $entry->dn) : undef;
+			print STDERR "user $V[AV_A_USER]: no uid value of the entry is the login or the uid of the RDN: no memberUid search\n"
+				if $lookup && !defined $uid && @uids;
+			my $posix = $lookup && (defined $entry->get_value('gidNumber') || defined $uid);
 			my $depth = $LDAP_NESTED_GROUP_DEPTH;
-			$rebind = 0 unless ($#{$memberof} > -1 && (!defined $depth || $depth > 1))
+			$rebind = 0 unless $posix || ($#{$memberof} > -1 && (!defined $depth || $depth > 1))
 				|| ($#{$memberof} < 0 && (!defined $LDAP_SKIP_GROUPOFNAMES || $LDAP_SKIP_GROUPOFNAMES ne "1")
 				    && (!defined $depth || $depth > 0));
 			if ($rebind) {
 				my $mesg = $ldap->bind(@LDAP_BIND);
 				if ($mesg->code) {
 					$V[AV_A_USER_RESPONSE] = $mesg->error . " (" . __LINE__ . ")";
-					goto fatal;
+					group_search_error();
 				}
 			}
+			# also without a search: GIDS comes from this lookup only
+			push @M, read_posixgroups($entry, $uid) if $lookup;
 			if ($#{$memberof} > -1) {
 				debug_timer_start("ldap expand memberOf");
 				$groups = expand_memberof($memberof);
@@ -644,30 +731,7 @@ retry_once:
 			}
 		}
 
-		my $gidNumber = $entry->get_value('gidNumber');
-		$V[AV_A_GID] = $gidNumber if defined $gidNumber;
-		if (defined $gidNumber && (!defined $LDAP_SKIP_POSIXGROUP || $LDAP_SKIP_POSIXGROUP ne "1")) {
-			my @G = ($gidNumber);
-			unless (exists $gidHash{$gidNumber}) {
-				debug_timer_start("ldap gidNumber");
-				$mesg = $ldap->search(base => $LDAP_BASE_POSIXGROUP, scope => $LDAP_SCOPE_POSIXGROUP, attrs => ['cn'],
-					filter => sprintf('(&(objectclass=posixGroup)(gidNumber=%s))', escape_filter_value($gidNumber)));
-				# each name of the group
-				$gidHash{$gidNumber} = [ $mesg->entry(0)->get_value('cn') ] if !$mesg->code && $mesg->count() == 1;
-				debug_timer_stop;
-			}
-			push @M, @{$gidHash{$gidNumber}} if exists $gidHash{$gidNumber};
-
-			debug_timer_start("ldap gidNumber");
-			$mesg = $ldap->search(base => $LDAP_BASE_POSIXGROUP, scope => $LDAP_SCOPE_POSIXGROUP, attrs => ['cn', 'gidNumber'],
-				filter => sprintf('(&(objectclass=posixGroup)(memberUid=%s))', escape_filter_value($V[AV_A_USER])));
-			debug_timer_stop;
-			for (my $i = 0; $i < $mesg->count(); $i++) {
-				push @M, $mesg->entry($i)->get_value('cn');
-				push @G, $mesg->entry($i)->get_value('gidNumber');
-			}
-			$V[AV_A_GIDS] = join(',', @G);
-		}
+		$V[AV_A_GID] = $val if defined($val = $entry->get_value('gidNumber'));
 
 		# Keep the LDAP attributes for the next module. Only INFO ends here.
 		if ($flag_authorize_only && $V[AV_A_TACTYPE] ne AV_V_TACTYPE_INFO) {
