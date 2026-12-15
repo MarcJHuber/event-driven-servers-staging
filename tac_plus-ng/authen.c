@@ -560,9 +560,11 @@ static enum token lookup_and_set_user(tac_session *session)
 
 static int query_mavis_auth_login(tac_session *session, void (*f)(tac_session *), enum pw_ix pw_ix)
 {
+    // A profile that denies the login needs no backend answer, also in a challenge dialog.
+    int deny = session->user && pw_ix != PW_MAVIS && session->user->passwd[pw_ix]->type == S_deny;
     int res = !session->flag_mavis_auth
 	&& ((!session->user && (session->ctx->realm->mavis_login == TRISTATE_YES) && (session->ctx->realm->mavis_login_prefetch != TRISTATE_YES))
-	    || session->challenge || session->passwd_oneshot
+	    || ((session->challenge || session->passwd_oneshot) && !deny)
 	    || (session->user && (pw_ix == PW_MAVIS || session->user->passwd[pw_ix]->type == S_mavis)));
     session->flag_mavis_auth = 1;
     if (res) {
