@@ -433,11 +433,20 @@ int main(int argc, char **argv, char **envp)
 ssize_t update_bio(struct context *ctx)
 {
     ssize_t len = 0;
+
     if (ctx->rbio) {
-	char buf[8192];
-	len = Read(ctx->sock, buf, sizeof(buf));
-	if (len > 0)
-	    BIO_write(ctx->rbio, buf, len);
+	if (ctx->inject_buf) {
+	    len = ctx->inject_buf->len;
+	    struct inject_buffer *b = ctx->inject_buf->next;
+	    ctx->inject_buf = b;
+	    BIO_write(ctx->rbio, ctx->inject_buf, (int) ctx->inject_buf->len);
+	    mem_free(ctx->mem, &b);
+	} else {
+	    char buf[8192];
+	    len = Read(ctx->sock, buf, sizeof(buf));
+	    if (len > 0)
+		BIO_write(ctx->rbio, buf, len);
+	}
     }
     return len;
 }
@@ -634,7 +643,7 @@ static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd)
 {
     struct scm_data_accept_ext sd_ext = {.sd_udp = *sd };
     set_sd_realm(-1, &sd_ext);
-    static u_int more = 0;
+    static short more = 0;
     static struct inject_buffer *b = NULL;
     static struct inject_buffer **bp = NULL;
     if (sd->type == SCM_UDPDATA) {
@@ -2360,7 +2369,9 @@ static int set_dtls_bio(struct context *ctx)
     // one call for both: SSL_set0_rbio() after SSL_set_fd() left LibreSSL a freed write BIO
     SSL_set_bio(ctx->tls, rbio, wbio);
     ctx->rbio = rbio;
+    struct inject_buffer *b = ctx->inject_buf->next;
     mem_free(ctx->mem, &ctx->inject_buf);
+    ctx->inject_buf = b;
     return 1;
 }
 
@@ -2577,8 +2588,8 @@ static void accept_control(struct context *ctx, int cur)
 		memcpy(b->data, u.sd_udp.data, u.sd_udp.data_len);
 		b->len = u.sd_udp.data_len;
 		struct inject_buffer **bp = &b->next;
-		for (u_int i = 0; i < sd_ext.sd_udp.more; i++) {
-		    if (common_data.scm_recv_msg(cur, &u.sd, sizeof(u), &s)) {
+		for (short i = 0; i < sd_ext.sd_udp.more; i++) {
+		    if (common_data.scm_recv_msg(cur, &u.sd, sizeof(u), NULL)) {
 			cleanup_spawnd(ctx, cur);
 			return;
 		    }

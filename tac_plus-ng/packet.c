@@ -1612,6 +1612,17 @@ static int rad_eap_read(struct context *ctx, rad_pak_hdr *pak)
 void rad_read(struct context *ctx, int cur)
 {
     ssize_t len;
+    size_t inject_len = 0;
+    size_t inject_off = 0;
+    struct inject_buffer *inject_buf = ctx->inject_buf;
+
+    if (inject_buf) {
+	inject_len = inject_buf->len;
+	inject_off = inject_buf->off;
+    }
+
+    if (cur < 0)
+	io_sched_del(ctx->io, ctx, (void *)rad_read);
 
     ctx->last_io = io_now.tv_sec;
     context_lru_append(ctx);
@@ -1628,6 +1639,9 @@ void rad_read(struct context *ctx, int cur)
 
 	if (check_status(ctx, status))
 	    return;
+
+	if ((cur) < 0 && ctx->inject_buf && (ctx->inject_buf->len != ctx->inject_buf->off) && ((ctx->inject_buf != inject_buf) || (ctx->inject_buf->len != inject_len) || (ctx->inject_buf->off != inject_off)))
+	    io_sched_add(common_data.io, ctx, (void *) rad_read, 0, 0);
 
 	ctx->hdroff += len;
 	if (ctx->hdroff != RADIUS_HDR_SIZE)
@@ -1670,8 +1684,11 @@ void rad_read(struct context *ctx, int cur)
 	return;
 
     ctx->in->offset += len;
-    if (ctx->in->offset != ctx->in->length)
+    if (ctx->in->offset != ctx->in->length) {
+	if ((cur) < 0 && ctx->inject_buf && (ctx->inject_buf->len != ctx->inject_buf->off) && ((ctx->inject_buf != inject_buf) || (ctx->inject_buf->len != inject_len) || (ctx->inject_buf->off != inject_off)))
+	    io_sched_add(common_data.io, ctx, (void *) rad_read, 0, 0);
 	return;
+    }
 
     rad_pak_hdr *pak = &ctx->in->pak.rad;
 

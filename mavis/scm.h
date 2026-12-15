@@ -36,13 +36,16 @@ struct scm_data_accept {
 };
 
 struct scm_data_udp {
+//----------------------------------------
+// keep this consistent to scm_data_accept
     enum scm_token type;
     u_int tls_versions;
     int aaa_protocol;
     u_int flags;
-    u_int more;
     char realm[SCM_REALM_SIZE];
+//----------------------------------------
     short data_len;
+    short more;
     u_char data[] __attribute__((aligned(8)));
 };
 

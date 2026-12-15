@@ -167,27 +167,18 @@ static void tracking_register(struct track_data *data, u_char *digest, int i)
 }
 
 struct udp_queue {
+#if 0
     struct timeval timeval;
+#endif
     sockaddr_union local_su;
     sockaddr_union remote_su;
     struct udp_queue *next;
     struct scm_data_udp sd_udp; // must be last
 };
 
-static struct udp_queue *read_udp(struct spawnd_context *ctx, int s, sockaddr_union *remote_su)
+static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, sockaddr_union *remote_su)
 {
-    struct udp_queue *u;
-
-    if (ctx->udp_queue_start) {
-	u = ctx->udp_queue_start;
-	ctx->udp_queue_start = ctx->udp_queue_start->next;
-	if (!ctx->udp_queue_start)
-	    ctx->udp_queue_tail = &ctx->udp_queue_start;
-	memcpy(remote_su, &u->remote_su, sizeof(sockaddr_union));
-	return u;
-    }
-
-    char buf[4096];
+    char buf[5000];
     char cbuf[512];
 
     struct iovec iov = {
@@ -217,7 +208,7 @@ static struct udp_queue *read_udp(struct spawnd_context *ctx, int s, sockaddr_un
 	return NULL;
     }
 
-    u = Xcalloc(1, sizeof(struct udp_queue) + len);
+    struct udp_queue *u = Xcalloc(1, sizeof(struct udp_queue) + len);
     memcpy(&u->remote_su, remote_su, sizeof(sockaddr_union));
     u->sd_udp.data_len = len;
     memcpy(&u->sd_udp.data, buf, len);
@@ -229,63 +220,82 @@ static struct udp_queue *read_udp(struct spawnd_context *ctx, int s, sockaddr_un
 #ifndef SOL_IP
 #define SOL_IP IPPROTO_IP
 #endif
-	    if (cmsg->cmsg_level == SOL_IP && cmsg->cmsg_type == IP_PKTINFO) {
-		memcpy(&u->local_su.sin.sin_addr, &((struct in_pktinfo *) CMSG_DATA(cmsg))->ipi_addr, 4);
-		u->local_su.sa.sa_family = AF_INET;
-		break;
-	    }
+	if (cmsg->cmsg_level == SOL_IP && cmsg->cmsg_type == IP_PKTINFO) {
+	    memcpy(&u->local_su.sin.sin_addr, &((struct in_pktinfo *) CMSG_DATA(cmsg))->ipi_addr, 4);
+	    u->local_su.sa.sa_family = AF_INET;
+	    break;
+	}
 #elif defined(IP_RECVDSTADDR)
-	    if (cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_RECVDSTADDR) {
-		memcpy(u->local_su->sin.sin_addr, CMSG_DATA(cmsg), 4);
-		u->local_su.sa.sa_family = AF_INET;
-		break;
-	    }
+	if (cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_RECVDSTADDR) {
+	    memcpy(&u->local_su->sin.sin_addr, CMSG_DATA(cmsg), 4);
+	    u->local_su.sa.sa_family = AF_INET;
+	    break;
+	}
 #endif
 #ifdef IPV6_PKTINFO
 #ifndef SOL_IPV6
 #define SOL_IPV6 IPPROTO_IPV6
 #endif
-	    if (cmsg->cmsg_level == SOL_IPV6 && cmsg->cmsg_type == IPV6_PKTINFO) {
-		struct in6_pktinfo *pi = (struct in6_pktinfo *) CMSG_DATA(cmsg);
-		memcpy(&u->local_su.sin6.sin6_addr, &pi->ipi6_addr, 16);
-		if (IN6_IS_ADDR_LINKLOCAL(&u->local_su.sin6.sin6_addr))	// bind() needs the interface of the address
-		    u->local_su.sin6.sin6_scope_id = pi->ipi6_ifindex;
-		u->local_su.sa.sa_family = AF_INET6;
-		break;
-	    }
+	if (cmsg->cmsg_level == SOL_IPV6 && cmsg->cmsg_type == IPV6_PKTINFO) {
+	    struct in6_pktinfo *pi = (struct in6_pktinfo *) CMSG_DATA(cmsg);
+	    memcpy(&u->local_su.sin6.sin6_addr, &pi->ipi6_addr, 16);
+	    if (IN6_IS_ADDR_LINKLOCAL(&u->local_su.sin6.sin6_addr))	// bind() needs the interface of the address
+		u->local_su.sin6.sin6_scope_id = pi->ipi6_ifindex;
+	    u->local_su.sa.sa_family = AF_INET6;
+	    break;
+	}
 #endif
+    }
 #ifndef SCM_TIMESTAMP
 #define SCM_TIMESTAMP SO_TIMESTAMP
 #endif
-	    if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_TIMESTAMP) {
-		memcpy(&u->timeval, CMSG_DATA(cmsg), sizeof(struct timeval));
-		break;
-	    }
-	}
-	su_convert(&u->local_su, remote_su->sa.sa_family);
-
-	u->sd_udp.type = SCM_UDPDATA;
-	u->sd_udp.flags = ctx->sd_flags;
-	u->sd_udp.tls_versions = ctx->dtls_versions;
-	u->sd_udp.aaa_protocol = ctx->aaa_protocol;
-	memcpy(u->sd_udp.realm, ctx->tag, SCM_REALM_SIZE);
-
-	switch (remote_su->sa.sa_family) {
-#ifdef AF_INET
-	case AF_INET:
-	    u->local_su.sin.sin_port = htons(ctx->port);
+#if 0
+    for (struct cmsghdr * cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+	if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_TIMESTAMP) {
+	    memcpy(&u->timeval, CMSG_DATA(cmsg), sizeof(struct timeval));
 	    break;
+	}
+    }
+#endif
+    su_convert(&u->local_su, remote_su->sa.sa_family);
+
+    u->sd_udp.type = SCM_UDPDATA;
+    u->sd_udp.flags = ctx->sd_flags;
+    u->sd_udp.tls_versions = ctx->dtls_versions;
+    u->sd_udp.aaa_protocol = ctx->aaa_protocol;
+    memcpy(u->sd_udp.realm, ctx->tag, SCM_REALM_SIZE);
+
+    switch (remote_su->sa.sa_family) {
+#ifdef AF_INET
+    case AF_INET:
+	u->local_su.sin.sin_port = htons(ctx->port);
+	break;
 #endif
 #ifdef AF_INET6
-	case AF_INET6:
-	    u->local_su.sin6.sin6_port = htons(ctx->port);
-	    break;
+    case AF_INET6:
+	u->local_su.sin6.sin6_port = htons(ctx->port);
+	break;
 #endif
-	default:
-	    DebugOut(DEBUG_NET);
-	    return NULL;
-	}
+    default:
+	DebugOut(DEBUG_NET);
+	return NULL;
+    }
+    return u;
+}
+
+static struct udp_queue *read_udp(struct spawnd_context *ctx, int s, sockaddr_union *remote_su)
+{
+    struct udp_queue *u;
+
+    if (ctx->udp_queue_start) {
+	u = ctx->udp_queue_start;
+	ctx->udp_queue_start = ctx->udp_queue_start->next;
+	if (!ctx->udp_queue_start)
+	    ctx->udp_queue_tail = &ctx->udp_queue_start;
+	memcpy(remote_su, &u->remote_su, sizeof(sockaddr_union));
 	return u;
+    }
+    return read_udp_from_wire(ctx, s, remote_su);
 }
 
 static void setsockopts_udp(int s)
@@ -300,6 +310,7 @@ static void setsockopts_udp(int s)
 #endif
 }
 
+#if 0
 static int timeval_cmp(const struct timeval *a, const struct timeval *b) {
     if (a->tv_sec < b->tv_sec)
 	return -1;
@@ -311,14 +322,17 @@ static int timeval_cmp(const struct timeval *a, const struct timeval *b) {
 	return 1;
     return 0;
 }
+#endif
 
-static int udp_queues_match(struct udp_queue *a, struct udp_queue *b)
+static int udp_queue_match(struct udp_queue *a, struct udp_queue *b)
 {
     if (a->local_su.sa.sa_family != b->remote_su.sa.sa_family)
 	return 0;
     switch (a->local_su.sa.sa_family) {
     case AF_INET:
-	if (a->local_su.sin.sin_port != b->remote_su.sin.sin_port)
+	if (a->remote_su.sin.sin_port != b->remote_su.sin.sin_port)
+	    return 0;
+	if (a->local_su.sin.sin_port != b->local_su.sin.sin_port)
 	    return 0;
 	if (memcmp(&a->remote_su.sin.sin_addr, &b->remote_su.sin.sin_addr, 4))
 	    return 0;
@@ -326,7 +340,9 @@ static int udp_queues_match(struct udp_queue *a, struct udp_queue *b)
 	    return 0;
 	return -1;
     case AF_INET6:
-	if (a->local_su.sin6.sin6_port != b->remote_su.sin6.sin6_port)
+	if (a->remote_su.sin6.sin6_port != b->remote_su.sin6.sin6_port)
+	    return 0;
+	if (a->local_su.sin6.sin6_port != b->local_su.sin6.sin6_port)
 	    return 0;
 	if (memcmp(&a->remote_su.sin6.sin6_addr, &b->remote_su.sin6.sin6_addr, 16))
 	    return 0;
@@ -339,7 +355,15 @@ static int udp_queues_match(struct udp_queue *a, struct udp_queue *b)
     return 0;
 }
 
-void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused)))
+static void free_udp_queue(struct udp_queue **q) {
+    while (*q) {
+	struct udp_queue **next = &((*q)->next);
+	free(*q);
+	*q = *next;
+    }
+}
+
+void spawnd_accepted(struct spawnd_context *ctx, int cur)
 {
     int s = -1, i, min, min_i, res, flags;
     int one = 1;
@@ -363,41 +387,50 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused))
 	udp_queue_tail = &u->next;
 
 	s = socket(remote_su.sa.sa_family, SOCK_DGRAM, 0);
+	if (s < 0) {
+	    free(u);
+	    DebugOut(DEBUG_NET);
+	    return;
+	}
 	setsockopts_udp(s);
 
 	if (su_bind(s, &u->local_su) || su_connect(s, &remote_su)) {
 	    char buf[INET6_ADDRSTRLEN];
 	    logerr("UDP reply socket for %s (%s:%d)", su_ntoa(&remote_su, buf, (socklen_t) sizeof(buf)), __FILE__, __LINE__);
 	    close(s);
+	    free(u);
 	    DebugOut(DEBUG_NET);
 	    return;
 	}
+#if 0
 	struct timeval connect_timeval;
 	gettimeofday(&connect_timeval, NULL);
+#endif
 
 	// we now have two sockets open, cur and s. read from both in parallel
 	sockaddr_union remote_su_tmp;
+#if 0
 	struct udp_queue *u1 = NULL;
 	struct udp_queue *u2 = NULL;
 	int u1_drained = 0;
 	int u2_drained = 0;
 	struct timeval u1_last_timeval = { 0 };
 	struct timeval u2_last_timeval = { 0 };
-	for (;;) {
-	    if (!u1 && !u2_drained) {
-		u1 = read_udp(ctx, ctx->fn, &remote_su_tmp);
+	for (int i = 0; i < 64 && (!u1_drained || !u2_drained); i++) {
+	    if (!u1 && !u1_drained) {
+		u1 = read_udp_from_wire(ctx, ctx->fn, &remote_su_tmp);
 		if (u1) {
 		    u1_last_timeval = u1->timeval;
-		    if (timeval_cmp(&connect_timeval, &u1_last_timeval) >= 0)
+		    if (timeval_cmp(&connect_timeval, &u1_last_timeval) < 0)
 			u1_drained = 1;
 		} else
 		    u1_drained = 1;
 	    }
 	    if (!u2 && !u2_drained) {
-		u2 = read_udp(ctx, s, &remote_su_tmp);
+		u2 = read_udp_from_wire(ctx, s, &remote_su_tmp);
 		if (u2) {
 		    u2_last_timeval = u2->timeval;
-		    if (timeval_cmp(&connect_timeval, &u2_last_timeval) >= 0)
+		    if (timeval_cmp(&connect_timeval, &u2_last_timeval) < 0)
 			u2_drained = 1;
 		} else
 		    u2_drained = 1;
@@ -410,7 +443,7 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused))
 		u1 = NULL;
 		continue;
 	    }
-	    if (u1 && u2 && (cmp < 0)) {
+	    if (u1 && u2 && (cmp > 0)) {
 		*ctx->udp_queue_tail = u2;
 		ctx->udp_queue_tail = &u2->next;
 		u2 = NULL;
@@ -428,24 +461,38 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused))
 		u2 = NULL;
 		continue;
 	    }
-	    if (u1_drained && u2_drained)
-		break;
 	}
+#else
+	for (int i = 0; i < 32; i++) {
+	    struct udp_queue *q = read_udp_from_wire(ctx, cur, &remote_su_tmp);
+	    if (!q)
+		break;
+	    *ctx->udp_queue_tail = q;
+	    ctx->udp_queue_tail = &q->next;
+	}
+	for (int i = 0; i < 32; i++) {
+	    struct udp_queue *q = read_udp_from_wire(ctx, s, &remote_su_tmp);
+	    if (!q)
+		break;
+	    *ctx->udp_queue_tail = q;
+	    ctx->udp_queue_tail = &q->next;
+	}
+#endif
 	// incoming queue is filled, build out queue;
-	struct udp_queue *prev = NULL;
+	struct udp_queue *prev_nomatch = NULL;
 	for (struct udp_queue *q = ctx->udp_queue_start; q; q = q->next) {
-	    if (udp_queues_match(u, q)) {
+	    if (udp_queue_match(u, q)) {
 		u->sd_udp.more++;
-		u->sd_udp.type = SCM_UDPDATA_MORE;
-		if (prev)
-		    prev->next = q->next;
+		q->sd_udp.type = SCM_UDPDATA_MORE;
+		if (prev_nomatch)
+		    prev_nomatch->next = q->next;
 		else
-		    ctx->udp_queue_start = prev;;
-		q->next = NULL;
+		    ctx->udp_queue_start = q->next;
 		*udp_queue_tail = q;
 		udp_queue_tail = &q->next;
+		q->next = NULL;
 	    } else
-		prev = q;
+		prev_nomatch = q;
 	}
     } else {
 	socklen_t remote_su_len = (socklen_t) sizeof(remote_su);
@@ -532,17 +579,13 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused))
 
     if (common_data.singleprocess) {
 	if (ctx->socktype == SOCK_DGRAM) {
-	    res = common_data.scm_send_msg(-1, (struct scm_data *) &udp_queue_start->sd_udp, s);
-	    int more_count = udp_queue_start->sd_udp.more;
-	    struct udp_queue *next = udp_queue_start->next;
-	    free(udp_queue_start); // u
-	    udp_queue_start = next;
-	    for (int i = 0; !res && i < more_count; i++) {
-		res = common_data.scm_send_msg(-1, (struct scm_data *) &udp_queue_start->sd_udp, -1);
-		next = udp_queue_start->next;
-		free(udp_queue_start);
-		udp_queue_start = next;
+	    int s_tmp = s;
+	    res = 0;
+	    for (struct udp_queue *q = udp_queue_start; q && !res; q = q->next) {
+		res = common_data.scm_send_msg(-1, (struct scm_data *) &q->sd_udp, s_tmp);
+		s_tmp = -1;
 	    }
+	    free_udp_queue(&udp_queue_start);
 	} else 
 	    common_data.scm_send_msg(-1, (struct scm_data *) sd, s);
     } else {
@@ -647,16 +690,11 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused))
 	    }
 
 	    if (ctx->socktype == SOCK_DGRAM) {
-		res = common_data.scm_send_msg(spawnd_data.server_arr[min_i]->fn, (struct scm_data *) &udp_queue_start->sd_udp, s);
-		int more_count = udp_queue_start->sd_udp.more;
-		struct udp_queue *next = udp_queue_start->next;
-		free(udp_queue_start);
-		udp_queue_start = next;
-		for (int i = 0; !res && i < more_count; i++) {
-		    res = common_data.scm_send_msg(spawnd_data.server_arr[min_i]->fn, (struct scm_data *) &udp_queue_start->sd_udp, -1);
-		    next = udp_queue_start->next;
-		    free(udp_queue_start);
-		    udp_queue_start = next;
+		int s_tmp = s;
+		res = 0;
+		for (struct udp_queue *q = udp_queue_start; q && !res; q = q->next) {
+		    res = common_data.scm_send_msg(spawnd_data.server_arr[min_i]->fn, (struct scm_data *) &q->sd_udp, s_tmp);
+		    s_tmp = -1;
 		}
 	    } else {
 		res = common_data.scm_send_msg(spawnd_data.server_arr[min_i]->fn, (struct scm_data *) sd, s);
@@ -670,6 +708,7 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused))
 		    logmsg("Giving up on this connection. Spawned server processes are probably broken. (%s:%d)", __FILE__, __LINE__);
 		    if (s > -1)
 			close(s);
+		    free_udp_queue(&udp_queue_start);
 		    DebugOut(DEBUG_NET);
 		    return;
 		}
@@ -678,6 +717,8 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused))
 		tracking_register(track_data, digest, min_i);
 	}
 	while (res);
+
+	free_udp_queue(&udp_queue_start);
 
 	if (s > -1)
 	    close(s);
@@ -711,11 +752,13 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused))
 	set_proctitle(ACCEPT);
 
     io_sched_del(common_data.io, ctx, (void *) spawnd_accepted);
-    if (ctx->udp_queue_start) {
-	io_sched_add(common_data.io, ctx, (void *) spawnd_accepted, 0, 0);
-	io_clr_i(common_data.io, ctx->fn);
-    } else {
-	io_set_i(common_data.io, ctx->fn);
+    if (!spawnd_data.listeners_inactive) {
+	if (ctx->udp_queue_start) {
+	    io_sched_add(common_data.io, ctx, (void *) spawnd_accepted, 0, 0);
+	    io_clr_i(common_data.io, ctx->fn);
+	} else {
+	    io_set_i(common_data.io, ctx->fn);
+	}
     }
 
     DebugOut(DEBUG_NET);

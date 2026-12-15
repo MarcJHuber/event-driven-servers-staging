@@ -34,6 +34,7 @@ int scm_send_msg(int sock, struct scm_data *sd, int fd)
 	vector.iov_len = sizeof(struct scm_data_accept);
 	break;
     case SCM_UDPDATA:
+    case SCM_UDPDATA_MORE:
 	vector.iov_len = sizeof(struct scm_data_udp) + ((struct scm_data_udp *) sd)->data_len;
 	break;
     default:

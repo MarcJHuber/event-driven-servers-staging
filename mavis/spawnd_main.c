@@ -583,7 +583,12 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
     io_clr_cb_o(common_data.io, ctx->fn);
     io_set_cb_e(common_data.io, ctx->fn, (void *) spawnd_cleanup_internal);
     io_set_cb_h(common_data.io, ctx->fn, (void *) spawnd_cleanup_internal);
-    io_set_i(common_data.io, ctx->fn);
+
+    if (ctx->udp_queue_start) {
+	io_sched_add(common_data.io, ctx, (void *) spawnd_accepted, 0, 0);
+    } else {
+	io_set_i(common_data.io, ctx->fn);
+    }
 
     DebugOut(DEBUG_NET);
 }
