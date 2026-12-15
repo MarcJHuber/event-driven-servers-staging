@@ -213,6 +213,11 @@ static int mavis_init_in(mavis_ctx * mcx)
 
     mcx->lastdump = mcx->startup_time = io_now.tv_sec;
 
+    // also without a server: mavis_cancel_in() and mavis_recv_in() search them
+    mcx->retransmit = RB_tree_new(compare_serial, NULL);
+    mcx->retransmit_by_app_ctx = RB_tree_new(compare_app_ctx, NULL);
+    mcx->outgoing = RB_tree_new(compare_app_ctx, free_payload);
+
     if (!mcx->remote_addr) {
 	logmsg("FATAL: no valid remote address specified");
 	Debug((DEBUG_MAVIS, "- %s: no valid remote address\n", __func__));
@@ -229,9 +234,6 @@ static int mavis_init_in(mavis_ctx * mcx)
 
     udp_open(mcx);
 
-    mcx->retransmit = RB_tree_new(compare_serial, NULL);
-    mcx->retransmit_by_app_ctx = RB_tree_new(compare_app_ctx, NULL);
-    mcx->outgoing = RB_tree_new(compare_app_ctx, free_payload);
     Debug((DEBUG_MAVIS, "- %s = %d\n", __func__, mcx->sock));
     return result;
 }
@@ -410,6 +412,7 @@ static int mavis_cancel_in(mavis_ctx * mcx, void
 {
     struct query q;
     rb_node_t *r;
+    int result = MAVIS_FINAL;
     q.ac = av_new(NULL, app_ctx);
     r = RB_search(mcx->retransmit_by_app_ctx, &q);
     if (r) {
@@ -420,10 +423,12 @@ static int mavis_cancel_in(mavis_ctx * mcx, void
 	RB_search_and_delete(mcx->retransmit, qp);
 	RB_delete(mcx->retransmit_by_app_ctx, r);
 	free_payload(qp);
-    } else
-	RB_search_and_delete(mcx->outgoing, &q);
+    } else if ((r = RB_search(mcx->outgoing, &q)))
+	RB_delete(mcx->outgoing, r);
+    else			// a module below this one can hold the request
+	result = MAVIS_DOWN;
     av_free(q.ac);
-    return MAVIS_FINAL;
+    return result;
 }
 
 static void retransmit(struct query *q, int fd __attribute__((unused)))
