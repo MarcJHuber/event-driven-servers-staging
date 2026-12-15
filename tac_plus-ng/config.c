@@ -431,6 +431,7 @@ void complete_realm(tac_realm *r)
 	RS(default_host->tls_peer_cert_validation, S_unknown);
 	RS(default_host->tls_peer_cert_cn_validation, TRISTATE_DUNNO);
 	RS(default_host->tls_peer_cert_san_validation, TRISTATE_DUNNO);
+	RS(default_host->tls_peer_cert_name_validation, TRISTATE_DUNNO);
 	RS(tls_psk_hint, NULL);
 	RS(tls_cipher_suites, NULL);
 	RS(tls_psk_dhe_groups, NULL);
@@ -1889,7 +1890,6 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		parse(sym, S_mavis);
 		if (sym->code == S_prefetch)
 		    sym_get(sym);	// just skip
-		r->mavis_chap_prefetch = TRISTATE_YES;	// this is mandatory
 		r->mavis_chap = TRISTATE_YES;
 		r->mavis_userdb = TRISTATE_YES;
 		break;
@@ -1906,7 +1906,6 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		parse(sym, S_mavis);
 		if (sym->code == S_prefetch)
 		    sym_get(sym);	// just skip
-		r->mavis_mschap_prefetch = TRISTATE_YES;	// this is mandatory
 		r->mavis_mschap = TRISTATE_YES;
 		r->mavis_userdb = TRISTATE_YES;
 		break;
@@ -2461,6 +2460,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	case S_tls_peer_cert_validation:
 	case S_tls_peer_cert_san_validation:
 	case S_tls_peer_cert_cn_validation:
+	case S_tls_peer_cert_name_validation:
 #if OPENSSL_VERSION_NUMBER >= 0x30200000
 	case S_tls_client_cert_type:
 	case S_tls_server_cert_type:
@@ -4663,6 +4663,8 @@ static void add_host(struct sym *sym, radixtree_t *ht, tac_host *host)
     tac_host *h;
     if (ht && (h = radix_add(ht, &a, cm, host)))
 	parse_error(sym, "Address '%s' already assigned to host '%s'.", sym->buf, h->name.txt);
+    if (ht)
+	host->has_address = BISTATE_YES;
 }
 
 static void add_net(struct sym *sym, radixtree_t *ht, tac_net *net)
@@ -5270,6 +5272,11 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	parse(sym, S_equal);
 	host->tls_peer_cert_cn_validation = parse_tristate(sym);
 	break;
+    case S_tls_peer_cert_name_validation:
+	sym_get(sym);
+	parse(sym, S_equal);
+	host->tls_peer_cert_name_validation = parse_tristate(sym);
+	break;
     case S_tls_peer_cert_sha1:
     case S_tls_peer_cert_sha256:
     case S_tls_peer_cert_rpk:{
@@ -5464,6 +5471,7 @@ static void parse_host(struct sym *sym, tac_realm *r, tac_host *parent)
 	tac_host *exists;
 	if (ht && (exists = radix_add(ht, &d->a, 128, host)))
 	    parse_error(sym, "Address of '%s' already assigned to host '%s'", host->name.txt, exists->name.txt);
+	host->has_address = BISTATE_YES;
 	d = d->next;
     }
 

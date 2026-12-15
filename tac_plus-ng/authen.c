@@ -600,7 +600,7 @@ static int query_mavis_info_login(tac_session *session, void (*f)(tac_session *)
 
 static int query_mavis_info_chap(tac_session *session, void (*f)(tac_session *))
 {
-    int res = !session->flag_mavis_info && !session->user && (session->ctx->realm->mavis_chap_prefetch == TRISTATE_YES);
+    int res = !session->flag_mavis_info && !session->user && (session->ctx->realm->mavis_chap == TRISTATE_YES);
     session->flag_mavis_info = 1;
     if (res)
 	mavis_lookup(session, f, AV_V_TACTYPE_INFO, PW_CHAP);
@@ -625,7 +625,7 @@ static int query_mavis_chap_login(tac_session *session, void (*f)(tac_session *)
 #ifdef WITH_CRYPTO
 static int query_mavis_info_mschap(tac_session *session, void (*f)(tac_session *))
 {
-    int res = !session->flag_mavis_info && !session->user && (session->ctx->realm->mavis_mschap_prefetch == TRISTATE_YES);
+    int res = !session->flag_mavis_info && !session->user && (session->ctx->realm->mavis_mschap == TRISTATE_YES);
     session->flag_mavis_info = 1;
     if (res)
 	mavis_lookup(session, f, AV_V_TACTYPE_INFO, PW_MSCHAP);
@@ -771,6 +771,12 @@ static int set_rad_user(tac_session *session, char *info)
 
 static void chap_helper(tac_session *session, enum token *res, enum hint_enum *hint, char **resp)
 {
+    if (session->mavisauth_res == S_error) {
+	// no authentication fallback for CHAP and MS-CHAP
+	*res = S_error;
+	*hint = hint_backend_error;
+	return;
+    }
     if (session->user) {
 	if (session->mavisauth_res == S_permit) {
 	    // the MAVIS answer, too, goes through the ruleset
@@ -917,6 +923,9 @@ static enum token check_access(tac_session *session, struct pwdat *pwdat, char *
 	res = compare_pwdat(pwdat, session->username.txt, passwd, hint);
 	compared = 1;
     }
+
+    if (res == S_permit && passwd && session->passwd_mustchange && !session->passwd_changeable)
+	res = S_deny;
 
     switch (res) {
     case S_permit:
@@ -1235,16 +1244,21 @@ static void do_chpass(tac_session *session)
     if (refuse_tac_session(session, info, pw_ix))
 	return;
 
-    // a password hash from the MAVIS cache (mavis_lookup_final()) cannot answer a password change
+    // Send password changes for cached credentials and temporary MAVIS profiles to MAVIS.
     int mavis_cached = session->user && pwdat != &passwd_deny_dflt && pwdat == session->user->passwd[PW_MAVIS];
+    int mavis_mustchange = session->user && session->user_is_session_specific && session->passwd_mustchange;
     if (!session->flag_mavis_auth
-	&& (((session->ctx->realm->mavis_login_prefetch != TRISTATE_YES) && !session->user) || (session->user && pw_ix == PW_MAVIS) || mavis_cached)) {
+	&& (((session->ctx->realm->mavis_login_prefetch != TRISTATE_YES) && !session->user)
+	    || (session->user && pw_ix == PW_MAVIS) || mavis_cached || mavis_mustchange)) {
 	session->flag_mavis_auth = 1;
 	// only the answer to this request counts, see the S_deny after set_pwdat()
 	session->mavisauth_res = S_unknown;
 	mavis_lookup(session, do_chpass, AV_V_TACTYPE_CHPW, PW_LOGIN);
 	return;
     }
+
+    if (session->flag_mavis_auth && session->mavisauth_res == S_unknown)
+	session->mavisauth_res = S_deny;
 
     char *resp = NULL;
     enum token res = check_access(session, pwdat, session->password_new, &hint, &resp);
@@ -1542,7 +1556,8 @@ static void do_ascii_login(tac_session *session)
 	    return;
 	}
 
-	if ((session->ctx->realm->chpass == TRISTATE_YES) && (!session->user || ((session->user->chalresp != TRISTATE_YES) && !session->user->passwd_oneshot))
+	if ((session->ctx->realm->chpass == TRISTATE_YES) && !session->challenge
+	    && (!session->user || ((session->user->chalresp != TRISTATE_YES) && !session->user->passwd_oneshot))
 	    && (!session->password[0] && (pw_ix == PW_MAVIS || (session->ctx->realm->mavis_userdb == TRISTATE_YES)))) {
 	    mem_free(session->mem, &session->password);
 	    session->password = NULL;
@@ -1572,8 +1587,6 @@ static void do_ascii_login(tac_session *session)
 	session->password_bad_again = 0;
     }
 
-    mem_free(session->mem, &session->challenge);
-
     if (refuse_backend_error(session, res, info, hint))
 	return;
 
@@ -1600,15 +1613,12 @@ static void do_ascii_login(tac_session *session)
     }
 
     if (++session->authen_data->iterations < session->ctx->host->authen_max_attempts) {
-	m = eval_log_format(session, session->ctx, NULL,
-			    (session->user && (session->user->chalresp == TRISTATE_YES)) ? li_response_incorrect_retry : li_password_incorrect_retry,
+	m = eval_log_format(session, session->ctx, NULL, session->challenge ? li_response_incorrect_retry : li_password_incorrect_retry,
 			    io_now.tv_sec, NULL);
 	session->flag_mavis_auth = 0;
 	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_GETPASS, m, 0, NULL, 0, TAC_PLUS_REPLY_FLAG_NOECHO);
     } else {
-	m = eval_log_format(session, session->ctx, NULL,
-			    (session->user && (session->user->chalresp == TRISTATE_YES)) ? li_response_incorrect : li_password_incorrect,
-			    io_now.tv_sec, NULL);
+	m = eval_log_format(session, session->ctx, NULL, session->challenge ? li_response_incorrect : li_password_incorrect, io_now.tv_sec, NULL);
 	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL, m, 0, NULL, 0, 0);
     }
 }
@@ -1784,6 +1794,12 @@ static int mschapv1_ntresp(u_char chal[MSCHAPv1_CHALLENGE_LEN], char *password, 
 
 static void mschap_helper(tac_session *session, enum token *res, enum hint_enum *hint, char **resp, u_char *nt_hash, int *nt_hash_set)
 {
+    if (session->mavisauth_res == S_error) {
+	// no authentication fallback for CHAP and MS-CHAP
+	*res = S_error;
+	*hint = hint_backend_error;
+	return;
+    }
     if (session->user) {
 	if (session->mavisauth_res != S_unknown) {
 	    *res = session->mavisauth_res;
@@ -2828,7 +2844,7 @@ static void do_radius_login(tac_session *session)
 	    && !rad_get(rd->pak_in, session->mem, RADIUS_VID_MICROSOFT, RADIUS_A_MS_CHAP2_RESPONSE, S_octets, &s,
 			&s_len) && (s_len == MSCHAP_RAD_RESPONSE_LEN)) {
 	    rd->type = S_mschap;
-	    session->mschap.challenge_len = MSCHAPv2_CHALLENGE_LEN;
+	session->mschap.challenge_len = MSCHAPv1_CHALLENGE_LEN;
 	    session->mschap.version = 2;
 	    session->mschap.ident = s[0];
 	    session->mschap.nt_response = s + MSCHAP_RAD_PRE_LEN + MSCHAP_LM_RESPONSE_LEN;
