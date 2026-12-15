@@ -513,7 +513,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		session->authorized = 1;
 
 	    if (!u || (u->dynamic && (is_info || is_auth || is_chpw || is_mab
-		|| (!strcmp(type, AV_V_TACTYPE_MSCHAP) && (session->user_is_session_specific || av_get(avc, AV_A_TACPROFILE)))))) {
+		|| (!strcmp(type, AV_V_TACTYPE_MSCHAP) && av_get(avc, AV_A_TACPROFILE))))) {
 		struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1,
 		    .regex_budget = REGEX_POSIX_BUDGET };
 
