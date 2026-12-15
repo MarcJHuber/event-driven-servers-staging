@@ -18,10 +18,11 @@ import sys
 import time
 import unittest
 
-from tactest import LINUX, DaemonTestCase, dns, features, tacacs
+from tactest import LINUX, SOURCE, DaemonTestCase, dns, features, radius, tacacs
 
 NETNS = "TACTEST_NETNS"
 REQUIRE = "TACTEST_REQUIRE_VRF"
+REPLY_MESSAGE = 18
 UNSHARE = ["unshare", "--user", "--net", "--map-root-user"]
 ADDRESS = "10.10.10.1"
 VRF = "vrf-blue"
@@ -169,6 +170,80 @@ class VrfListener(VrfTestCase):
         # plain0 has the same address in the default VRF, with no listener on it
         with self.assertRaises(ConnectionRefusedError):
             self.connect_vrf(49, "bluekey")
+
+
+# the Reply-Message tells the realm and the VRF of the request
+RADIUS_POLICY = """
+		profile radius {
+			script {
+				if (aaa.protocol == radius) {
+					set radius[Reply-Message] = "$${realm} $${vrf}"
+					permit
+				}
+			}
+		}
+		ruleset {
+			rule { script { profile = radius permit } }
+		}
+"""
+
+RADIUS_REALMS = """
+	include = "%s"
+	device plain {
+		address = 10.10.10.0/24
+		radius.key = plainkey
+	}
+	user alice {
+		password login = clear plainpw
+		password pap = login
+	}
+""" % os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg") + RADIUS_POLICY + """
+	realm vrf-blue {
+		device blue {
+			address = 10.10.10.0/24
+			radius.key = bluekey
+		}
+		user alice {
+			password login = clear bluepw
+			password pap = login
+		}
+""" + RADIUS_POLICY + """
+	}
+"""
+
+
+class VrfUdpListener(VrfTestCase):
+    """A RADIUS/UDP listener with "vrf = vrf-blue" answers a client in that VRF from the VRF.
+
+    spawnd makes a reply socket for each client; that socket must be in the VRF of the listener too.
+    """
+
+    SPAWND = """
+	listen { address = 10.10.10.1 port = 1812 protocol = UDP vrf = vrf-blue }
+	listen { address = 10.10.10.1 port = 1813 protocol = UDP }
+"""
+    CONFIG = RADIUS_REALMS
+
+    def access_request(self, port, key, password, device=None):
+        with radius.Client((ADDRESS, port), key, timeout=5.0, device=device) as c:
+            return c.access_request("alice", password, message_authenticator=True)
+
+    def test_client_in_the_vrf_gets_a_reply(self):
+        r = self.access_request(1812, "bluekey", "bluepw", device=VRF)
+        self.assertEqual((r.code_name, r.get(REPLY_MESSAGE)), ("Access-Accept", [f"{VRF} {VRF}".encode()]), r)
+
+    def test_client_in_the_vrf_gets_a_reject(self):
+        r = self.access_request(1812, "bluekey", "wrong", device=VRF)
+        self.assertEqual(r.code_name, "Access-Reject", r)
+
+    def test_client_in_the_default_vrf_gets_a_reply_from_the_listener_without_vrf(self):
+        r = self.access_request(1813, "plainkey", "plainpw")
+        self.assertEqual((r.code_name, r.get(REPLY_MESSAGE)), ("Access-Accept", [b"default "]), r)
+
+    def test_client_in_the_default_vrf_does_not_reach_the_listener(self):
+        # plain0 has the same address in the default VRF, with no listener on port 1812
+        with self.assertRaises(ConnectionRefusedError):
+            self.access_request(1812, "plainkey", "plainpw")
 
 
 PLAIN = """
@@ -438,7 +513,7 @@ class DnsServersUnknownVrf(DnsTestCase):
 
 def load_tests(loader, tests, pattern):
     """The VRF tests only in the namespace; outside it, the test that runs the selected ones there."""
-    classes = [VrfListener, VrfListenerUnknownVrf, VrfListenerLateVrf, L3mdevAccept, DnsServersVrf,
+    classes = [VrfListener, VrfUdpListener, VrfListenerUnknownVrf, VrfListenerLateVrf, L3mdevAccept, DnsServersVrf,
                DnsServersVrfChildRealm, DnsServersVrfChildRealmDevice, DnsServersVrfTwice, DnsServersUnknownVrf]
     if os.environ.get(NETNS):
         return unittest.TestSuite(loader.loadTestsFromTestCase(cls) for cls in classes)

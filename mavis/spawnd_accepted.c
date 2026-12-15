@@ -272,7 +272,8 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	    DebugOut(DEBUG_NET);
 	    return;
 	}
-	if (su_bind(s, &local_su) || su_connect(s, &sa)) {
+	// the reply socket must be in the VRF of the listener, or the reply leaves through the default VRF
+	if (spawnd_set_vrf(ctx, s, 1) || su_bind(s, &local_su) || su_connect(s, &sa)) {
 	    char buf[INET6_ADDRSTRLEN];
 	    logerr("UDP reply socket for %s (%s:%d)", su_ntoa(&sa, buf, (socklen_t) sizeof(buf)), __FILE__, __LINE__);
 	    close(s);

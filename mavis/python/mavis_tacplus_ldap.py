@@ -441,7 +441,6 @@ ad_error_codes = {
 def list_refused(D, set_list, error):
 	print(error, file=sys.stderr)
 	set_list("\n")
-	D.password_mustchange(False)
 	D.write(MAVIS_FINAL, AV_V_RESULT_FAIL, None)
 
 def translate_ldap_error(conn):
@@ -750,7 +749,6 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 	except GroupListIncomplete as e:
 		print(e, file=sys.stderr)
 		print("user {}: the group list is not complete, the answer fails".format(D.user), file=sys.stderr)
-		D.password_mustchange(False)
 		D.write(MAVIS_FINAL, AV_V_RESULT_FAIL, None)
 	except (ldap3.core.exceptions.LDAPException, OSError) as e:
 		backend_error(D, e)

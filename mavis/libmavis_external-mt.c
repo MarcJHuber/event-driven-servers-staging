@@ -736,6 +736,7 @@ static int mavis_cancel_in(mavis_ctx *mcx, void *app_ctx)
 }
 
 #define HAVE_mavis_recv_in
+#define MAVIS_ANSWERS_LATER	// mavis_glue.c: the answer comes through mavis_recv_in()
 static int mavis_recv_in(mavis_ctx *mcx, av_ctx **ac, void *app_ctx)
 {
     struct query q;

@@ -2,7 +2,7 @@ TACACS+
 
 Marc Huber
 
-   $Id: 7729f6a738878631baa2e3b90a2353a81bd3b9c9 $
+   $Id: 02e5347708885b25d91e3c189d22089f3b876a81 $
      __________________________________________________________
 
    Table of Contents
@@ -217,8 +217,11 @@ tac_plus [ -P ] [ -d level ] [ -i child_id ] configuration-file [ id ]
        It will continue to serve the existing connections and
        terminate when idle.
      * If SIGHUP is sent to a child process it will stop accepting
-       new connections from its master process. It will continue
-       to serve the existing connections and terminate when idle.
+       new connections from its master process. It tells the
+       master process that it retires, so that the master process
+       does not count its users and passes new connections to
+       other child processes. It will continue to serve the
+       existing connections and terminate when idle.
 
    Sending SIGUSR1 to the master process will cause it to abandon
    existing child processes (these will continue to serve the
@@ -2568,11 +2571,26 @@ regex-match-case = yes
    pattern must not be more than 1000, and its groups must not
    have more than 100 levels. For example, .{0,255} has the size
    255, and a++++++++++ (10 repetitions) has the size 1024 and
-   causes a parse error. A profile from a MAVIS back-end has one
-   more limit: the sum of the squares of the sizes of its POSIX
-   patterns must not be more than 4000000 (for example, 4 patterns
-   of the size 1000). A larger profile causes a parse error. PCRE
-   patterns do not have these limits.
+   causes a parse error. Assertions (^, $, \b, \B, \<, \>, \` and
+   \') have one more limit. After an assertion, the C library
+   makes a copy of the next items for each path and each condition
+   with no character between them. For each assertion, the parser
+   counts the assertion itself and the assertions and empty
+   choices that it can reach with no character between them. \b
+   and \B count 2, and the other assertions count 1. An empty
+   choice is a choice of two ways that can both match the empty
+   string, for example each optional copy of (a?){0,m}. It counts
+   1. The count goes through optional items and groups that can
+   match the empty string, and into all alternatives of a group.
+   The count must not be more than 16. For example, ^.*$ has the
+   count 2, and 17 ^ in a sequence or ^(a?){0,16} cause a parse
+   error. A repetition with no upper limit (*, + or {n,}) of a
+   group that has an assertion and can match the empty string also
+   causes a parse error, for example (\b)*. A profile from a MAVIS
+   back-end has one more limit: the sum of the squares of the
+   sizes of its POSIX patterns must not be more than 4000000 (for
+   example, 4 patterns of the size 1000). A larger profile causes
+   a parse error. PCRE patterns do not have these limits.
 
    The following configuration example permits user Fred to run
    the following commands:

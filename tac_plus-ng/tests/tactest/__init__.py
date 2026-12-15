@@ -48,6 +48,7 @@ import os
 import platform
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -66,9 +67,11 @@ from .daemon import (
     binary,
     cpu_seconds,
     features,
+    alive,
     ipv6_available,
     local_address,
     prefix,
+    proc_stat,
     sanitizers,
 )
 from .mavis_stub import Stub
@@ -488,6 +491,33 @@ class DaemonTestCase(unittest.TestCase):
         c = (daemon or self.daemon).radius(secret, **kw)
         self.addCleanup(c.close)
         return c
+
+    def poll_with_select(self):
+        """Daemons of this test use select(), which gives the ready descriptors in the order of their numbers."""
+        previous = os.environ.get("IO_POLL_MECHANISM")
+        os.environ["IO_POLL_MECHANISM"] = "16"
+        if previous is None:
+            self.addCleanup(os.environ.pop, "IO_POLL_MECHANISM")
+        else:
+            self.addCleanup(os.environ.__setitem__, "IO_POLL_MECHANISM", previous)
+
+    def stop_in_select(self, pid, timeout=10.0):
+        """SIGSTOP the worker while it sleeps in select(), and wait until it is stopped.
+
+        A worker that waits for a reply (or for nothing) sleeps only in select(), so the timers that are due ran before.
+        A datagram that comes before the stop can end select() with a result, and the worker reads it then.
+        """
+        deadline = time.monotonic() + timeout
+        while proc_stat(pid)[0] != "S":
+            if time.monotonic() >= deadline:
+                self.fail("worker %d not in select() after %.0f s" % (pid, timeout))
+            select.select([], [], [], 0.01)
+        os.kill(pid, signal.SIGSTOP)
+        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGCONT))
+        while proc_stat(pid)[0] != "T":
+            if time.monotonic() >= deadline:
+                self.fail("worker %d did not stop after %.0f s" % (pid, timeout))
+            select.select([], [], [], 0.01)
 
     def wait_log(self, name, text, timeout=5.0, daemon=None):
         """Daemon.wait_log() on what the test itself caused: from the size the log had at its start."""

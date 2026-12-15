@@ -50,6 +50,8 @@ State, all keys optional:
                         "sshkey": str, "gid": str, "gids": str, "mustchange": bool,
                         "new_password": str, "challenge": str,
                         "profile": the user profile (AV_A_TACPROFILE) as it is,
+                        "non_ack": {"member", "memberof", "sshkey": the list
+                                    as it is, for a NAK or ERROR answer},
                         "expiry": the password expiry, seconds since the epoch}}
   hosts         {address: the host profile (AV_A_TACPROFILE) as it is}
   result        {key: "ACK" | "NAK" | "NOTFOUND" | "ERROR" | "ACK_DOWN"}; the first of
@@ -65,8 +67,8 @@ State, all keys optional:
                 test released that request (see release)
   double_write  answer every request a second time, once the test released
                 it, and journal that as result "again" (#228)
-  hold          answer the n-th request of a child only once the test
-                released that request (see release)
+  hold          answer the n-th request of a child (or each n of a list)
+                only once the test released that request (see release)
   release       the number of the request (n in the journal) up to which a
                 child may go on with "hold", "quit" or "double_write"; Stub.release()
                 sets it. Until then the child waits, so the test decides when
@@ -266,8 +268,13 @@ def serve(libdir):
             d.password_mustchange(bool(known.get("mustchange")))
             if "expiry" in known:
                 d.set_expiry(known["expiry"])
+        non_ack = known.get("non_ack", {}) if known and result in ("NAK", "ERROR") else {}
+        for key, attribute in (("member", M.AV_A_TACMEMBER), ("memberof", M.AV_A_MEMBEROF), ("sshkey", M.AV_A_SSHKEY)):
+            if key in non_ack:
+                d.av_pairs[attribute] = non_ack[key]
         verdict, code = answers[result]
-        if state.get("hold") == n:
+        hold = state.get("hold")
+        if hold == n or (isinstance(hold, list) and n in hold):
             _wait_release(state_path, n)
         d.write(verdict, code, state.get("message"))
         if state.get("double_write"):

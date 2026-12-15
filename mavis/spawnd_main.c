@@ -387,9 +387,52 @@ static int same_vrf(struct spawnd_context *ctx, int fd)
     if (ctx->vrf_id < 0)
 	return opt == getrtable();
 #endif
+#ifdef VRF_SETFIB
+    if (ctx->vrf_id < 0) {
+	int fib = -1;
+	size_t fib_len = sizeof(fib);
+	if (sysctlbyname("net.my_fibnum", &fib, &fib_len, NULL, 0))
+	    return 0;
+	return opt == fib;
+    }
+#endif
     return opt == ctx->vrf_id;
 #endif
     return -1;
+}
+
+// Put fd into the VRF of the listener ctx. Returns 0 on success or when ctx has no VRF.
+int spawnd_set_vrf(struct spawnd_context *ctx, int fd, int log)
+{
+    if (ctx->sa.sa.sa_family != AF_INET && ctx->sa.sa.sa_family != AF_INET6)
+	return 0;
+#ifdef VRF_BINDTODEVICE
+    if (ctx->vrf && setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, ctx->vrf, ctx->vrf_len)) {
+	if (log)
+	    logerr("setsockopt failed to set the VRF to \"%s\" [%s:%d]", ctx->vrf, __FILE__, __LINE__);
+	return -1;
+    }
+#endif
+#if defined(VRF_RTABLE) || defined(VRF_SETFIB)
+    if (ctx->vrf_id > -1) {
+	unsigned int opt = (unsigned int) ctx->vrf_id;
+	if (setsockopt(fd, SOL_SOCKET,
+#ifdef VRF_RTABLE
+		       SO_RTABLE
+#endif
+#ifdef VRF_SETFIB
+		       SO_SETFIB
+#endif
+		       , &opt, (socklen_t) sizeof(opt))) {
+	    if (log)
+		logerr("setsockopt failed to set the VRF to \"%d\" [%s:%d]", ctx->vrf_id, __FILE__, __LINE__);
+	    return -1;
+	}
+    }
+#endif
+    (void) fd;
+    (void) log;
+    return 0;
 }
 
 // spawnd_accepted() binds the reply socket to the destination address of each datagram
@@ -451,6 +494,33 @@ static void adopt_listener(struct spawnd_context *ctx)
     }
 }
 
+// an error on a listener, or an epoll change that failed for it: bind it again, as "overload = reset" does
+static void spawnd_listener_error(struct spawnd_context *ctx, int cur __attribute__((unused)))
+{
+    char buf[INET6_ADDRSTRLEN];
+    if (!ctx->socktype) {	// the socket from inetd: spawnd cannot bind it again, inetd starts spawnd again
+	logmsg("listener from inetd failed. Exiting.");
+	spawnd_exit(EX_TEMPFAIL);
+    }
+    io_close(ctx->io, ctx->fn);
+    ctx->fn = -1;
+    // an error again soon after the last one comes back at once (no epoll watch left): retry as for a failed bind
+    if (io_now.tv_sec - ctx->error_time < 2) {
+	ctx->error_time = io_now.tv_sec;
+	if (ctx->retry_delay) {
+	    logmsg("listener [%s]:%d failed again. Will retry in %d seconds.", su_ntoa(&ctx->sa, buf, (socklen_t) sizeof(buf)),
+		   su_get_port(&ctx->sa), ctx->retry_delay);
+	    io_sched_add(common_data.io, ctx, (void *) spawnd_bind_listener, (time_t) ctx->retry_delay, (suseconds_t) 0);
+	} else
+	    logmsg("listener [%s]:%d failed again.", su_ntoa(&ctx->sa, buf, (socklen_t) sizeof(buf)), su_get_port(&ctx->sa));
+    } else {
+	ctx->error_time = io_now.tv_sec;
+	logmsg("listener [%s]:%d failed, binding it again", su_ntoa(&ctx->sa, buf, (socklen_t) sizeof(buf)), su_get_port(&ctx->sa));
+	spawnd_bind_listener(ctx, -1);
+    }
+    spawnd_exit_if_unbound();
+}
+
 void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 {
     char buf[INET6_ADDRSTRLEN];
@@ -458,6 +528,10 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
     DebugIn(DEBUG_NET);
     if (ctx->fn < 0) {
 	io_sched_del(common_data.io, ctx, (void *) spawnd_bind_listener);
+	if (spawnd_data.listeners_inactive && spawnd_data.overload == S_reset) {	// spawnd_resume_listeners() binds it
+	    DebugOut(DEBUG_NET);
+	    return;
+	}
 
 	cur = su_socket(ctx->sa.sa.sa_family, ctx->socktype, ctx->protocol);
 	if (ctx->socktype == SOCK_DGRAM)
@@ -477,34 +551,7 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 #endif				/* AF_UNIX */
 
 	// a listener that is not in its VRF takes the clients of the default VRF: it is not bound at all
-	int vrf_failed = 0;
-#ifdef VRF_BINDTODEVICE
-	if (ctx->vrf && (ctx->sa.sa.sa_family == AF_INET || ctx->sa.sa.sa_family == AF_INET6)) {
-	    if (setsockopt(cur, SOL_SOCKET, SO_BINDTODEVICE, ctx->vrf, ctx->vrf_len)) {
-		vrf_failed = 1;
-		if (!ctx->logged_retry)
-		    logerr("setsockopt failed to set the VRF to \"%s\" [%s:%d]", ctx->vrf, __FILE__, __LINE__);
-	    }
-	}
-#endif
-#if defined(VRF_RTABLE) || defined(VRF_SETFIB)
-	if (ctx->vrf_id > -1 && (ctx->sa.sa.sa_family == AF_INET || ctx->sa.sa.sa_family == AF_INET6)) {
-	    unsigned int opt = (unsigned int) ctx->vrf_id;
-	    socklen_t optlen = sizeof(opt);
-	    if (setsockopt(cur, SOL_SOCKET,
-#ifdef VRF_RTABLE
-			   SO_RTABLE
-#endif
-#ifdef VRF_SETFIB
-			   SO_SETFIB
-#endif
-			   , &opt, optlen)) {
-		vrf_failed = 1;
-		if (!ctx->logged_retry)
-		    logerr("setsockopt failed to set the VRF to \"%d\" [%s:%d]", ctx->vrf_id, __FILE__, __LINE__);
-	    }
-	}
-#endif
+	int vrf_failed = spawnd_set_vrf(ctx, cur, !ctx->logged_retry);
 #ifdef SOCKOPT_REUSEPORT
 	if (spawnd_data.reuse_port && (ctx->protocol == IPPROTO_UDP || ctx->protocol == IPPROTO_TCP)) {
 	    int one = 1;
@@ -567,21 +614,30 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	   ctx->inherited ? " (kept across restart)" : (ctx->fn ? "" : " (via inetd)"));
     ctx->inherited = 0;
 
-    if (ctx->socktype != SOCK_DGRAM && listen(ctx->fn, ctx->listen_backlog)) {
+    // at the limit of users (a retry or a listener error), as spawnd_accepted() does
+    if (ctx->socktype != SOCK_DGRAM && listen(ctx->fn, spawnd_data.listeners_inactive ? ctx->overload_backlog : ctx->listen_backlog)) {
 	logerr("listen (%s:%d)", __FILE__, __LINE__);
+	if (!ctx->socktype) {	// the socket from inetd, as in spawnd_listener_error()
+	    logmsg("listener from inetd failed. Exiting.");
+	    spawnd_exit(EX_TEMPFAIL);
+	}
+	// as for a failed bind
+	close(ctx->fn);
+	ctx->fn = -1;
+	if (ctx->retry_delay)
+	    io_sched_add(common_data.io, ctx, (void *) spawnd_bind_listener, (time_t) ctx->retry_delay, (suseconds_t) 0);
 	Debug((DEBUG_NET, "- %s (listen error)\n", __func__));
 	return;
     }
-
-    ctx->is_listener = 1;
 
     ctx->io = common_data.io;
     io_register(common_data.io, ctx->fn, ctx);
     io_set_cb_i(common_data.io, ctx->fn, (void *) spawnd_accepted);
     io_clr_cb_o(common_data.io, ctx->fn);
-    io_set_cb_e(common_data.io, ctx->fn, (void *) spawnd_cleanup_internal);
-    io_set_cb_h(common_data.io, ctx->fn, (void *) spawnd_cleanup_internal);
-    io_set_i(common_data.io, ctx->fn);
+    io_set_cb_e(common_data.io, ctx->fn, (void *) spawnd_listener_error);
+    io_set_cb_h(common_data.io, ctx->fn, (void *) spawnd_listener_error);
+    if (!spawnd_data.listeners_inactive || spawnd_data.overload != S_queue)
+	io_set_i(common_data.io, ctx->fn);
 
     DebugOut(DEBUG_NET);
 }
@@ -593,7 +649,7 @@ void spawnd_exit_if_unbound(void)
 	if (spawnd_data.listener_arr[i]->fn > -1 || spawnd_data.listener_arr[i]->retry_delay)
 	    return;
     logmsg("Failed to bind to any address or port. Exiting.");
-    exit(EX_TEMPFAIL);
+    spawnd_exit(EX_TEMPFAIL);
 }
 
 // 0 and the type if descriptor 0 is a socket, -1 if it is no socket or closed; exits on any other error
