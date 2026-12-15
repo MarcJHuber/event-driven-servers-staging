@@ -1073,6 +1073,11 @@ class HoldingProxy:
         threading.Thread(target=self.accept, daemon=True).start()
 
     def close(self):
+        # shutdown() ends the accept() of the thread; close() alone does not on Linux
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.sock.close()
 
     def accept(self):
@@ -3046,16 +3051,16 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
                 with d.connect() as c:
                     self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS")
 
-    def ask(self, slapd, requests, url=None, **more):
+    def ask(self, slapd, requests, url=None, stderr=subprocess.DEVNULL, **more):
         """The answers of ldapmavis-mt (external-mt protocol) to requests, each a dict of attribute number and value;
-        url: instead of slapd; more: environment (None: not set). The peers have no TLS: LDAP_SKIP_STARTTLS=1."""
+        url: instead of slapd; stderr: of the back-end; more: environment (None: not set). The peers have no TLS:
+        LDAP_SKIP_STARTTLS=1."""
         env = {**sanitizer_env(), "LDAP_HOSTS": url or slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
                "LDAP_PASSWD": "readerpw", "LDAP_FILTER": "(&(objectClass=inetOrgPerson)(uid=%s))",
                "LDAP_SKIP_STARTTLS": "1", **more}
         env = {k: v for k, v in env.items() if v is not None}
         answers = []
-        with subprocess.Popen([LDAPMAVIS], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              env=env) as p:
+        with subprocess.Popen([LDAPMAVIS], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env) as p:
             watchdog = threading.Timer(60, p.kill)
             watchdog.start()
             try:
@@ -3071,6 +3076,43 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
                 watchdog.cancel()
                 p.kill()
         return answers
+
+    def assert_walk_error(self, ldif, user, fault):
+        """Check the answer of ldapmavis-mt to an AUTH of user, through a proxy that holds the answer for late-slow, so
+        that search times out (LDAP_TIMEOUT): ERROR, no group in the answer, and the search for late-slow abandoned.
+        fault: the stderr text of the fault of the user, which the walk must read before the time-out."""
+        slapd = self.slapd(ldif)
+        proxy = HoldingProxy(slapd.port, f"cn=late-slow,ou=groups,{BASE}")
+        self.addCleanup(proxy.close)
+        log = self.scratch_file("stderr.log", "")
+        with open(log, "w") as stderr:
+            (answer,) = self.ask(None, ({"4": user, "8": user + "pw", "49": "AUTH"},), url=proxy.url, stderr=stderr,
+                                 LDAP_TIMEOUT="1", LDAP_SIZELIMIT="2")
+        self.assertEqual((answer.get("6"), answer.get("1"), answer.get("47")), ("ERR", None, None), answer)
+        self.assertTrue(proxy.abandoned.wait(10), "the walk did not abandon the search for late-slow")
+        with open(log) as f:
+            text = f.read()
+        self.assertRegex(text, rf"(?s)group search: {fault}\n.*group search: Timed out\n")
+
+    def test_memberof_walk_error_after_a_missing_group(self):
+        """The memberOf walk: a memberOf value of a group that the server does not have does not hide a time-out of
+        the search for the next group, which is in flight at the same time."""
+        ldif = (person("late", f"objectClass: extensibleObject\nmemberOf: cn=gone,ou=groups,{BASE}\n"
+                               f"memberOf: cn=late-slow,ou=groups,{BASE}\n")
+                + f"\ndn: cn=late-slow,ou=groups,{BASE}\nobjectClass: groupOfNames\ncn: late-slow\n"
+                  f"member: uid=late,ou=people,{BASE}\n")
+        self.assert_walk_error(ldif, "late", "No such object")
+
+    def test_groupofnames_walk_error_after_a_size_limit(self):
+        """The groupOfNames walk: a search at the size limit (LDAP_SIZELIMIT=2, three parents of lim-wide) does not
+        hide a time-out of the search for the parents of late-slow, which is in flight at the same time."""
+        def group(name, member):
+            return f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: groupOfNames\ncn: {name}\nmember: {member}\n"
+        # lim-wide before late-slow: the walk reads the results in the order of the entries
+        ldif = (person("lim") + group("lim-wide", f"uid=lim,ou=people,{BASE}")
+                + group("late-slow", f"uid=lim,ou=people,{BASE}")
+                + "".join(group(f"lim-p{i}", f"cn=lim-wide,ou=groups,{BASE}") for i in range(3)))
+        self.assert_walk_error(ldif, "lim", "Size limit exceeded")
 
     def test_ad_must_change_without_a_group_search(self):
         """AD: a correct password that must change (bind error data 773) gives ACK with PASSWORD_MUSTCHANGE for a
