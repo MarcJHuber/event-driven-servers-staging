@@ -2264,6 +2264,77 @@ class PeerCertSanCnValidationOfRealm(TlsTestCase):
             self.assertIn("Cert CN IP address validated.", log.read())
 
 
+@needs_loopback_net
+class PeerCertDnSelectsDevice(TlsTestCase):
+    """The subject DN and a directory name SAN select the device with that name.
+
+    The parser keeps a device name with "=" in lower case, but the DN of
+    the certificate came with upper case keys ("/O=..."): no device name
+    matched, and the device of the peer address answered.
+
+    A DNS SAN without a device after a directory name SAN with one gave
+    the DNS priority to the earlier match: a later, longer directory name
+    SAN was not examined.
+
+    X509_NAME_oneline() into a 512 byte buffer drops the fields that do
+    not fit: a long DN lost its last fields, and the rest gave names that
+    are not in the DN.
+    """
+
+    LISTEN = {"tls": "tls = yes"}
+    BODY = TLS_REALM + """
+	device "/o=tactest/cn=dndev" {
+	}
+	device "/cn=dnfirst/o=tactest" {
+	}
+	device "/o=order" {
+	}
+	device "/o=order/cn=branch" {
+	}
+	device "/ou=branch" {
+	}
+	device "/ou=branch/o=exampleorganization" {
+	}
+	user alice {
+		password login = clear alicepw
+	}
+	profile shell {
+		script {
+			if (service == shell) {
+				if (device.name == "/o=tactest/cn=dndev") set tactest-device = dndev
+				if (device.name == "/cn=dnfirst/o=tactest") set tactest-device = dnfirst
+				if (device.name == "/o=order") set tactest-device = order
+				if (device.name == "/o=order/cn=branch") set tactest-device = branch
+				if (device.name == "/ou=branch") set tactest-device = oubranch
+				if (device.name == "/ou=branch/o=exampleorganization") set tactest-device = branchorg
+				if (device.name == localhost) set tactest-device = localhost
+				permit
+			}
+		}
+	}
+	ruleset {
+		rule { script { profile = shell permit } }
+	}
+"""
+    CLIENTS = {
+        "subject": "/O=tactest/CN=dndev",
+        "subject_mixed_case": "/O=TacTest/CN=DnDev",
+        "cn_first": "/CN=dnfirst/O=tactest",
+        "dir_san": ("/CN=nothing.tactest.invalid", "dirName:dir_dn\n[dir_dn]\nO = tactest\nCN = dndev"),
+        "dir_san_order": ("/CN=nothing.tactest.invalid", "dirName:d1, DNS:nothing.tactest.invalid, dirName:d2\n"
+                          "[d1]\nO = order\n[d2]\nO = order\nCN = branch"),
+        # 516 bytes: the last field is past a 512 byte buffer
+        "long": "/CN=edge" + "".join("/OU=%s" % (c * 64) for c in "abcdefg") + "/OU=branch/O=ExampleOrganization",
+    }
+
+    def test_dn_selects_the_device(self):
+        for client, label in (("subject", "dndev"), ("subject_mixed_case", "dndev"), ("cn_first", "dnfirst"),
+                              ("dir_san", "dndev"), ("dir_san_order", "branch"), ("long", "branchorg")):
+            with self.subTest(client):
+                self.assertEqual(self.device_and_transport(self.connect_tls(client, source="127.0.0.9")),
+                                 {"tactest-device": label})
+
+
 class PeerCertValidationOfChildRealm(TlsTestCase):
     """tls.peer.cert.validation: a child realm without the setting takes the value of its parent realm.
 
