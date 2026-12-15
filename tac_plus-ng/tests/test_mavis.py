@@ -3673,6 +3673,10 @@ class ProfileParserInput(DaemonTestCase):
         self.assert_refused(['{ time t { ",* * * * *" } }', '{ time t { "* * * * ,*" } }', '{ time t { "1,,2 * * * *" } }',
                              '{ time t { "1, * * * *" } }', '{ time t { "* * * * 1," } }'])
 
+    def test_time_with_a_star_in_a_list(self):
+        """A "*" after a value, a range start or a list item, or before another "*", was taken as the whole field."""
+        self.assert_refused(['{ time t { "%s" } }' % entry for entry in ("1* * * * *", "1-* * * * *", "1,* * * * *", "** * * *")])
+
     def test_time_with_an_incomplete_field(self):
         """A range without an end, a missing field, or two values without a separator was taken."""
         self.assert_refused(['{ time t { "%s" } }' % entry for entry in (

@@ -359,6 +359,13 @@ class ErrorLine(unittest.TestCase):
                 self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { \"%s\" }\n}\n" % entry},
                                        "main.cfg", 4, "Unrecognized 'cron' style time specification")
 
+    def test_time_with_a_star_in_a_list(self):
+        """A "*" after a value, a range start or a list item, or before another "*", was taken as the whole field."""
+        for entry in ("1* * * * *", "1-* * * * *", "1,* * * * *", "** * * *"):
+            with self.subTest(entry=entry):
+                self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { \"%s\" }\n}\n" % entry},
+                                       "main.cfg", 4, "Unrecognized 'cron' style time specification")
+
     def test_time_with_an_incomplete_field(self):
         """A range without an end, a missing field, or two values without a separator was taken, so the entry held at the wrong times."""
         for entry in ("1- * * * *", "* * * * 1-", "-5 * * * *", "1-2-3 * * * *", "* * * *", "0 0 1 1", "",
