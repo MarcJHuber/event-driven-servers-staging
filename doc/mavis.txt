@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 521e4839afff1bb2541f37276051da3018135d9a $
+   $Id: dfe09c52da17f15cca3fb736b99930e701f85fcf $
      __________________________________________________________
 
    Table of Contents
@@ -575,6 +575,23 @@ cache expire FTP = 0
        request. The external and external-mt modules restart the
        backend, as if it exits. The remote module ignores the
        answer, as if no answer comes.
+
+   An answer must also have the attributes that libmavis checks in
+   a request: TYPE, and for the type TACPLUS also USER and
+   TACTYPE. For the type FTP, the attributes are USER, PASSWORD
+   and IPADDR. If one of them is missing, the module uses the
+   request as the answer, with RESULT ERR. This is a backend
+   error, so a fallback applies if it is configured. This applies
+   when the module runs in an event loop, as in tac_plus-ng.
+   mavistest shows the answer of the backend as it is.
+
+   A script can remove these attributes from the request too (for
+   example script in { unset $TYPE }). If the backend then answers
+   without them, or the module gives a backend error (for example,
+   the remote module gets no answer in time), the application gets
+   the request as the answer, with RESULT ERR. tac_plus-ng does
+   not accept it as the answer to its request, and the login fails
+   without a fallback.
 
    When the backends of the external-mt module exit 30 times in 30
    seconds, the module does not start a new backend for some
