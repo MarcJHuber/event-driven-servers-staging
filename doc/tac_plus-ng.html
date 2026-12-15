@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">TACACS+ NG</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: edf35181af9ff5b83b3a72209fee230f97470db5 $<br></span>
+<span class="releaseinfo">$Id: 966f1b13e456857ee8551a44316c5781baa5e789 $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -318,7 +318,7 @@
 <p>The master process will restart upon reception of <tt class="literal">SIGHUP</tt>, re-reading the configuration file. The child processes will recognize that the master process is no longer available. It will continue to serve the existing connections and terminate when idle.</p>
 </li>
 <li>
-<p>If <tt class="literal">SIGHUP</tt> is sent to a child process it will stop accepting new connections from its master process. It will continue to serve the existing connections and terminate when idle.</p>
+<p>If <tt class="literal">SIGHUP</tt> is sent to a child process it will stop accepting new connections from its master process. It tells the master process that it retires, so that the master process does not count its users and passes new connections to other child processes. It will continue to serve the existing connections and terminate when idle.</p>
 </li>
 </ul>
 <p>A RADIUS/UDP client without DTLS has no connection. A child process that gets no new connections from the master (after a <tt class="literal">SIGHUP</tt>, or at the <tt class="literal">retire timeout</tt>) stops reading the requests of these clients at once. A client with an unexpired EAP session is an exception: the old child process reads the EAP messages that continue its conversations until the EAP hold ends, and it drops all other requests of that client (see the EAP section). The old child process sends the replies to the requests that it already works on, and then stops serving the client. A request that the old child process did not read gets no reply, and the client sends it again. When the old child process stops serving the client, the next request goes to a new child process, with the current configuration.</p>

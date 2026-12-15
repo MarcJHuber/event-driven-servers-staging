@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: edf35181af9ff5b83b3a72209fee230f97470db5 $
+   $Id: 966f1b13e456857ee8551a44316c5781baa5e789 $
      __________________________________________________________
 
    Table of Contents
@@ -290,8 +290,11 @@ tac_plus-ng [ -P ] [ -d level ] [ -i child_id ] configuration-file [ id
        It will continue to serve the existing connections and
        terminate when idle.
      * If SIGHUP is sent to a child process it will stop accepting
-       new connections from its master process. It will continue
-       to serve the existing connections and terminate when idle.
+       new connections from its master process. It tells the
+       master process that it retires, so that the master process
+       does not count its users and passes new connections to
+       other child processes. It will continue to serve the
+       existing connections and terminate when idle.
 
    A RADIUS/UDP client without DTLS has no connection. A child
    process that gets no new connections from the master (after a

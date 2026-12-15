@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">TACACS+</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: eeaa962cb4f2093f695d5ef4569da9e1c2931237 $<br></span>
+<span class="releaseinfo">$Id: 02e5347708885b25d91e3c189d22089f3b876a81 $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -229,7 +229,7 @@
 <p>The master process will restart upon reception of <tt class="literal">SIGHUP</tt>, re-reading the configuration file. The child processes will recognize that the master process is no longer available. It will continue to serve the existing connections and terminate when idle.</p>
 </li>
 <li>
-<p>If <tt class="literal">SIGHUP</tt> is sent to a child process it will stop accepting new connections from its master process. It will continue to serve the existing connections and terminate when idle.</p>
+<p>If <tt class="literal">SIGHUP</tt> is sent to a child process it will stop accepting new connections from its master process. It tells the master process that it retires, so that the master process does not count its users and passes new connections to other child processes. It will continue to serve the existing connections and terminate when idle.</p>
 </li>
 </ul>
 <p>Sending <tt class="literal">SIGUSR1</tt> to the master process will cause it to abandon existing child processes (these will continue to serve the existing connections only) and start new child processes.</p>
