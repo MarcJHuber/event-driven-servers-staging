@@ -354,7 +354,15 @@ class ErrorLine(unittest.TestCase):
 
     def test_time_with_an_empty_list_item(self):
         """A comma without an item before it reset the field, so a "*" after it was taken as the whole field."""
-        for entry in (",* * * * *", "* * * * ,*", "1,,2 * * * *"):
+        for entry in (",* * * * *", "* * * * ,*", "1,,2 * * * *", "1, * * * *", "* * * * 1,"):
+            with self.subTest(entry=entry):
+                self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { \"%s\" }\n}\n" % entry},
+                                       "main.cfg", 4, "Unrecognized 'cron' style time specification")
+
+    def test_time_with_an_incomplete_field(self):
+        """A range without an end, a missing field, or two values without a separator was taken, so the entry held at the wrong times."""
+        for entry in ("1- * * * *", "* * * * 1-", "-5 * * * *", "1-2-3 * * * *", "* * * *", "0 0 1 1", "",
+                      " * * * *", "* * * * 1mon", "* * * * sun1"):
             with self.subTest(entry=entry):
                 self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { \"%s\" }\n}\n" % entry},
                                        "main.cfg", 4, "Unrecognized 'cron' style time specification")

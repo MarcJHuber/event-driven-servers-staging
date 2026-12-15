@@ -3670,7 +3670,14 @@ class ProfileParserInput(DaemonTestCase):
 
     def test_time_with_an_empty_list_item(self):
         """A comma without an item before it reset the field, so a "*" after it was taken as the whole field."""
-        self.assert_refused(['{ time t { ",* * * * *" } }', '{ time t { "* * * * ,*" } }', '{ time t { "1,,2 * * * *" } }'])
+        self.assert_refused(['{ time t { ",* * * * *" } }', '{ time t { "* * * * ,*" } }', '{ time t { "1,,2 * * * *" } }',
+                             '{ time t { "1, * * * *" } }', '{ time t { "* * * * 1," } }'])
+
+    def test_time_with_an_incomplete_field(self):
+        """A range without an end, a missing field, or two values without a separator was taken."""
+        self.assert_refused(['{ time t { "%s" } }' % entry for entry in (
+            "1- * * * *", "* * * * 1-", "-5 * * * *", "1-2-3 * * * *", "* * * *", "0 0 1 1", "", " * * * *",
+            "* * * * 1mon", "* * * * sun1")])
 
     def test_radius_attribute_without_a_dictionary(self):
         """No RADIUS dictionary is loaded: the lookup of a radius[] attribute read through a NULL dictionary."""
