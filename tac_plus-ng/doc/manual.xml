@@ -2267,6 +2267,12 @@ mavis user filter = __internal__username_acl__ </screen>
             <para><literal>tls.peer.cert.cn.validation</literal> applies to a CN that is an IP address. The daemon examines the CN only if the SANs and the subject selected no device. With <literal>yes</literal>, the CN address selects a device only if it is equal to the peer address. With <literal>no</literal>, the daemon does not select a device by the CN address. If the CN address selects no device, the daemon uses the CN as a device name.</para>
           </listitem>
           <listitem>
+            <para><literal>tls.peer.cert.name.validation = </literal>(<literal>yes</literal>|<literal>no</literal>)</para>
+            <para>This option controls the device selection by a name in the client certificate: a DNS SAN, a directory name SAN, the subject DN or the CN as a device name. The default is <literal>yes</literal>. The daemon reads the option from the device that the peer address selects, so set it at realm level or for that device or one of its parents.</para>
+            <para>With <literal>yes</literal>, a name selects a device only if the device has no address, or if one of its addresses covers the peer address. A device without an address of its own uses the addresses of its nearest parent that has addresses. Before the daemon compares the addresses, it applies the <literal>aggregate device</literal> ranges of the realm that defines the device with the addresses to the peer address. This can be a different realm than the realm whose ranges apply to the device selection by the peer address, for example after SNI selects a realm. If the name does not select the device, the daemon examines the next name. If no name selects a device, the daemon uses the device of the peer address.</para>
+            <para>With <literal>no</literal>, a name selects the device from any peer address.</para>
+          </listitem>
+          <listitem>
             <para>
               <literal>tls cipher-suites = </literal>
               <emphasis>string</emphasis>
@@ -2615,6 +2621,7 @@ backend backendtacplus
         </listitem>
       </itemizedlist>
       <para>before falling back to IP based selection.</para>
+      <para>By default, a certificate name selects a device only if the device has no address, or if one of its addresses covers the peer address. With <literal>tls.peer.cert.name.validation = no</literal>, a certificate name selects the device from any peer address.</para>
       <para>If your DN fields are in reverse order field stripping starts at the beginning of the DN, not at the end.</para>
       <para>On the NAS, you also need to configure the
           <emphasis>same</emphasis> key. Do this by issuing the current
