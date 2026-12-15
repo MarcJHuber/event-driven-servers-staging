@@ -582,9 +582,9 @@ class Timeval(ctypes.Structure):
     _fields_ = (("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_long))
 
 
-def libldap_address(addresses):
-    """The address that the libldap of ldapmavis-mt connects to for ldap://localhost, with a listener on each of
-    addresses (one port); None if it connects to none of them."""
+def listener_address(addresses, client):
+    """The address that client(port) connects to first, with a listener on each of addresses (one port); None if it
+    connects to none of them. Each listener closes the connection that it accepts."""
     for _ in range(20):
         listeners = []
         port = 0
@@ -600,40 +600,57 @@ def libldap_address(addresses):
                 s.close()
     else:
         raise AssertionError(f"no port that is free on {addresses}")
+    errors = []
+
+    def run():
+        try:
+            client(port)
+        except Exception as e:  # the caller raises it
+            errors.append(e)
+    thread = threading.Thread(target=run)
+    thread.start()
+    found = None
+    try:
+        deadline = time.monotonic() + 30
+        while found is None and time.monotonic() < deadline:
+            alive = thread.is_alive()
+            ready, _, _ = select.select(listeners, [], [], 0.1 if alive else 0)
+            if ready:
+                conn, _ = ready[0].accept()
+                conn.close()
+                found = ready[0].getsockname()[0]
+            elif not alive:
+                break
+    finally:
+        # closed listeners end a client that waits
+        for s in listeners:
+            s.close()
+        thread.join(60)
+    if thread.is_alive():
+        raise AssertionError("the client of the address probe did not end")
+    if errors:
+        raise errors[0]
+    return found
+
+
+def libldap_bind(port):
+    """An anonymous bind of the libldap of ldapmavis-mt to ldap://localhost:port."""
     lib = ctypes.CDLL(libldap())
     lib.ldap_initialize.argtypes = (ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p)
     lib.ldap_set_option.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
     lib.ldap_simple_bind_s.argtypes = (ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p)
     lib.ldap_unbind_ext_s.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
     ld = ctypes.c_void_p()
-    bind = None
+    if lib.ldap_initialize(ctypes.byref(ld), f"ldap://localhost:{port}".encode()) != 0:
+        raise AssertionError("ldap_initialize failed")
     try:
-        if lib.ldap_initialize(ctypes.byref(ld), f"ldap://localhost:{port}".encode()) != 0:
-            raise AssertionError("ldap_initialize failed")
         version, timeout = ctypes.c_int(3), Timeval(5, 0)
         lib.ldap_set_option(ld, LDAP_OPT_PROTOCOL_VERSION, ctypes.byref(version))
         lib.ldap_set_option(ld, LDAP_OPT_NETWORK_TIMEOUT, ctypes.byref(timeout))
-        # the bind waits for an answer: the listener closes the connection, so the bind fails at once
-        bind = threading.Thread(target=lib.ldap_simple_bind_s, args=(ld, None, None))
-        bind.start()
-        ready, _, _ = select.select(listeners, [], [], 10)
-        found = None
-        if ready:
-            conn, _ = ready[0].accept()
-            conn.close()
-            found = ready[0].getsockname()[0]
-        bind.join(10)
-        if bind.is_alive():
-            raise AssertionError("the bind of the libldap probe did not end")
-        return found
+        # the listener closes the connection, so the bind fails at once
+        lib.ldap_simple_bind_s(ld, None, None)
     finally:
-        # closed listeners end a bind that waits; no unbind while the bind thread can still use ld
-        for s in listeners:
-            s.close()
-        if bind:
-            bind.join(10)
-        if ld and not (bind and bind.is_alive()):
-            lib.ldap_unbind_ext_s(ld, None, None)
+        lib.ldap_unbind_ext_s(ld, None, None)
 
 
 class Slapd:
@@ -2918,6 +2935,7 @@ class SameServerPasswordChangeTests:
 
     The back-end opens a second connection after the first bind of SECOND_CONNECTION_AFTER: ldapmavis-mt for the group
     searches after the user bind, the Perl and the Python back-end for the user bind after the bind as LDAP_USER.
+    localhost_client(port) connects to ldap://localhost:port as the back-end does.
     """
 
     def change_after_a_server_comes_back(self, first_addr="127.0.0.1", proxy_addr="127.0.0.1", localhost=False):
@@ -2985,8 +3003,14 @@ class SameServerPasswordChangeTests:
         self.assert_groups_of_the_server_of_the_user_bind(*self.change_after_a_server_comes_back(*order, localhost=True))
 
     def address_order(self, addresses):
-        """The first choice of the back-end of addresses, then the other one; None if it cannot connect to both."""
-        return addresses
+        """The first choice of the back-end of addresses, then the other one; None if it cannot connect to both.
+
+        The library of the back-end selects the addresses, not the Python resolver: ldap3 asks getaddrinfo() with
+        AI_ADDRCONFIG, which can drop ::1.
+        """
+        first = listener_address(addresses, self.localhost_client)
+        other = next((a for a in addresses if a != first), None)
+        return None if first is None or listener_address([other], self.localhost_client) != other else [first, other]
 
     def test_password_change_with_a_url_that_has_a_dn(self):
         """An LDAP_HOSTS URL with an escaped DN: the group search of a password change connects with it too."""
@@ -3016,11 +3040,7 @@ class LdapMt(LdapPasswordStateTests, SameServerPasswordChangeTests, LdapComplete
 
     exe = LDAPMAVIS
 
-    def address_order(self, addresses):
-        # the first choice of libldap, not of the Python resolver, gets the server that comes back
-        first = libldap_address(addresses)
-        other = next((a for a in addresses if a != first), None)
-        return None if first is None or libldap_address([other]) != other else [first, other]
+    localhost_client = staticmethod(libldap_bind)
 
     def module(self, url, extra):
         return MODULE.substitute(module="external-mt", url=url, base=BASE, uid="%s", extra=extra,
@@ -3781,12 +3801,21 @@ class ExternalAsk:
     """ask() for a back-end of the external protocol; a subclass sets COMMAND and USER_FILTER. ask() keeps the stderr of
     the back-end in self.stderr."""
 
+    def ask_env(self, url, **options):
+        """The environment of the back-end, with LDAP_HOSTS url."""
+        return {**backend_env(), "LDAP_HOSTS": url, "LDAP_BASE": BASE, "LDAP_USER": READER, "LDAP_PASSWD": "readerpw",
+                "LDAP_FILTER": self.USER_FILTER, "LDAP_SKIP_STARTTLS": "1", **options}
+
+    def localhost_client(self, port):
+        """A login with the back-end and LDAP_HOSTS ldap://localhost:port."""
+        subprocess.run(self.COMMAND, input=b"0 TACPLUS\n4 pia\n8 piapw\n49 AUTH\n=\n", capture_output=True,
+                       env=self.ask_env(f"ldap://localhost:{port}"), timeout=60, check=False)
+
     def ask(self, slapd, requests, **options):
         """The answers of the back-end to requests, each a dict of attribute number and value."""
-        env = {**backend_env(), "LDAP_HOSTS": slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
-               "LDAP_PASSWD": "readerpw", "LDAP_FILTER": self.USER_FILTER, "LDAP_SKIP_STARTTLS": "1", **options}
         data = "".join("".join(f"{k} {v}\n" for k, v in {"0": "TACPLUS", **r}.items()) + "=\n" for r in requests)
-        p = subprocess.run(self.COMMAND, input=data.encode(), capture_output=True, env=env, timeout=60, check=False)
+        p = subprocess.run(self.COMMAND, input=data.encode(), capture_output=True,
+                           env=self.ask_env(slapd.url, **options), timeout=60, check=False)
         self.stderr = p.stderr.decode("utf-8", "replace")
         answers, current = [], {}
         for line in p.stdout.decode("utf-8", "replace").splitlines():
