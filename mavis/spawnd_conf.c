@@ -119,8 +119,8 @@ static void parse_listen(struct sym *sym)
     ctx->overload_backlog = 128;
     ctx->socktype = SOCK_STREAM;
     ctx->protocol = IPPROTO_TCP;
-#ifdef VRF_RTABLE
-    ctx->vrf_id = -1;
+#if defined(VRF_RTABLE) || defined(VRF_SETFIB)
+    ctx->vrf_id = -1;		// no "vrf": the socket keeps the routing table of the process
 #endif
     sym_get(sym);
 

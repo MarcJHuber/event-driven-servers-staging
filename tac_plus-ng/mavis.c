@@ -58,7 +58,19 @@ static void mavis_parse_error(tac_session *session)
 
 static int profile_lists[] = { AV_A_TACMEMBER, AV_A_SSHKEY, AV_A_SSHKEYHASH, AV_A_SSHKEYID, -1 };
 
-// An answer with a malformed list is a FAIL: no part of it reaches a user, a script or a log format
+// The RESULT of an answer to the current request of the session, or NULL
+static char *mavis_answer_result(tac_session *session, av_ctx *avc)
+{
+    char *t;
+    if ((t = av_get(avc, AV_A_TYPE)) && !strcmp(t, AV_V_TYPE_TACPLUS) &&	//
+	(t = av_get(avc, AV_A_TACTYPE)) && !strcmp(t, session->mavis_data->mavistype) &&	//
+	(t = av_get(avc, AV_A_USER)) && !strcmp(t, session->username.txt) &&	//
+	(t = av_get(avc, AV_A_TIMESTAMP)) && (atoi(t) == session->session_id))
+	return av_get(avc, AV_A_RESULT);
+    return NULL;
+}
+
+// A malformed list reaches no user, script or log format: an ERR answer stays a backend error that the session does not keep (1), another answer is a FAIL (-1)
 static int mavis_lists_malformed(tac_session *session, av_ctx *avc)
 {
     int a = av_lists_check(avc);
@@ -68,6 +80,13 @@ static int mavis_lists_malformed(tac_session *session, av_ctx *avc)
 	    a = profile_lists[i];
     if (a < 0)
 	return 0;
+    char *result = mavis_answer_result(session, avc);
+    if (result && !strcmp(result, AV_V_RESULT_ERROR)) {
+	report(session, LOG_ERR, ~0, "user %s: %s from the backend is malformed, the backend error answer is not kept", session->username.txt, av_char[a].name);
+	// only the result: a script of a module can have copied a part of the list to the user response
+	av_unset(avc, AV_A_USER_RESPONSE);
+	return 1;
+    }
     report(session, LOG_ERR, ~0, "user %s: %s from the backend is malformed", session->username.txt, av_char[a].name);
     av_set(avc, AV_A_RESULT, AV_V_RESULT_FAIL);
     mavis_parse_error(session);
@@ -346,11 +365,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     session->mavisauth_res = S_unknown;
 
     dump_av_pairs(session, avc, "<<< received user");
-    if ((t = av_get(avc, AV_A_TYPE)) && !strcmp(t, AV_V_TYPE_TACPLUS) &&	//
-	(t = av_get(avc, AV_A_TACTYPE)) && !strcmp(t, session->mavis_data->mavistype) &&	//
-	(t = av_get(avc, AV_A_USER)) && !strcmp(t, session->username.txt) &&	//
-	(t = av_get(avc, AV_A_TIMESTAMP)) && (atoi(t) == session->session_id))
-	result = av_get(avc, AV_A_RESULT);
+    result = mavis_answer_result(session, avc);
 
     // the profile of a user who must change the password stays in the session only
     int info_mustchange = !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO) && av_get(avc, AV_A_PASSWORD_MUSTCHANGE);
@@ -563,6 +578,11 @@ static void mavis_ctx_lookup_final(struct context *, av_ctx *);
 
 static void mavis_ctx_switch(struct context *ctx, av_ctx *avc, int result)
 {
+    if (ctx->dying && result != MAVIS_DEFERRED && result != MAVIS_IGNORE) {	// cleanup_later() ran: do not read from the socket again
+	ctx->mavis_pending = 0;
+	av_free(avc);
+	return;
+    }
     switch (result) {
     case MAVIS_FINAL:
 	ctx->mavis_pending = 0;
@@ -831,14 +851,15 @@ static void mavis_dacl_switch(tac_session *session, av_ctx *avc, int result)
     switch (result) {
     case MAVIS_FINAL:
 	session->mavis_pending = 0;
-	if (mavis_lists_malformed(session, avc)) {
+	int malformed = mavis_lists_malformed(session, avc);
+	if (malformed < 0) {
 	    av_free(avc);
 	    session->mavis_data->mavisfn(session);
 	    break;
 	}
 	mavis_dacl_lookup_final(session, avc);
 	av_free_private(avc);
-	if (session->user) {
+	if (session->user && !malformed) {
 	    if (session->user->avc)
 		av_free(session->user->avc);
 	    session->user->avc = avc;
@@ -926,17 +947,14 @@ void mavis_dacl_lookup(tac_session *session, void (*f)(tac_session *), const cha
 
 static void mavis_dacl_lookup_final(tac_session *session, av_ctx *avc)
 {
-    char *t, *result = NULL;
     tac_realm *r = session->ctx->realm;
 
     session->mavisauth_res = S_deny;
 
     dump_av_pairs(session, avc, "<<< received dacl");
-    if ((t = av_get(avc, AV_A_TYPE)) && !strcmp(t, AV_V_TYPE_TACPLUS) &&	//
-	(t = av_get(avc, AV_A_TACTYPE)) && !strcmp(t, AV_V_TACTYPE_DACL) &&	//
-	(t = av_get(avc, AV_A_USER)) && !strcmp(t, session->username.txt) &&	//
-	(t = av_get(avc, AV_A_TIMESTAMP)) && (atoi(t) == session->session_id) &&	//
-	(result = av_get(avc, AV_A_RESULT)) && !strcmp(result, AV_V_RESULT_OK)) {
+    // mavis_dacl_lookup() sets the request type AV_V_TACTYPE_DACL
+    char *result = mavis_answer_result(session, avc);
+    if (result && !strcmp(result, AV_V_RESULT_OK)) {
 
 	// the answer belongs to the session realm and replaces only a dynamic dACL there
 	struct rad_dacl key = {.name = session->username };

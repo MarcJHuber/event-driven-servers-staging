@@ -303,6 +303,24 @@ class BackendFailedWithFallback(DaemonTestCase):
         self.assertEqual(r.status_name, "FAIL", r)
 
 
+class NotFoundAction(DaemonTestCase):
+    """mavis_tacplus_passwd.pl (an external module) gives a user that it does not find on with NFD; the stub knows it."""
+
+    CONFIG = None
+
+    def test_action(self):
+        passwd = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_passwd.pl")
+        for action, status, asked in (("continue", "PASS", 1), ("reject", "FAIL", 0)):
+            with self.subTest(action=action):
+                d = self.start_daemon(f'\tmavis module = external {{\n\t\taction not-found = {action}\n'
+                                      f'\t\texec = "{shutil.which("perl")}" "perl" "{passwd}"\n\t}}\n'
+                                      + Stub.module() + BACKEND + PERMIT)
+                Stub(d).set(users={"nosuchuser": {"password": "stubpw"}})
+                with d.connect() as c:
+                    r = c.pap("nosuchuser", "stubpw")
+                self.assertEqual((r.status_name, Stub(d).count("AUTH")), (status, asked), r)
+
+
 class Fallback(DaemonTestCase):
     """#98: after an ERROR from the backend a fallback-only user logs in with the local password.
 
@@ -1551,6 +1569,68 @@ id = tac_plus-ng {
 """))
         self.assertGreater(code, 0, out)
         self.assertIn("Empty SSH key", out)
+
+
+class MalformedListOfANonAckAnswer(DaemonTestCase):
+    """An ERR answer with a malformed list stays a backend error; the session does not keep its attributes."""
+
+    CONFIG = None
+    MALFORMED = ({"sshkey": '"%s"' % ("A" * 0xffff)}, {"member": '"ops",'},
+                 {"memberof": '"cn=staff,dc=example" "cn=x,dc=example"'})
+
+    def test_backend_error_stays_an_error(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
+        stub = Stub(d)
+        for attributes in self.MALFORMED:
+            with self.subTest(attributes=attributes):
+                stub.set(users={"alice": {"password": "pw", "non_ack": attributes}}, result={"alice": "ERROR"},
+                         message="from the answer")
+                with d.connect() as c:
+                    self.assertEqual(c.ascii_login("alice", "pw").status_name, "ERROR")
+                # only the result of the answer applies: an authorization reply starts with the user response
+                r = d.connect().author("alice", ["service=shell", "cmd="])
+                self.assertEqual(r.status_name, "ERROR", r)
+                self.assertNotIn("from the answer", r.server_msg)
+
+    def test_backend_error_lets_the_fallback_user_in(self):
+        # the realm keeps the backend failure for 60 s: a daemon for each answer
+        for attributes in self.MALFORMED:
+            with self.subTest(attributes=attributes):
+                d = self.start_daemon(Fallback.POLICY)
+                stub = Stub(d)
+                stub.set(users={"alice": {"password": "pw", "non_ack": attributes}}, result={"*": "ERROR"})
+                with d.connect() as c:
+                    self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+                    self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS")
+                self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("alice", "ERROR")])
+
+    @needs_loopback_net
+    def test_error_answer_to_another_request_fails(self):
+        """An ERR answer without the TIMESTAMP of the request, with a long SSHKEY, fails "permit if-authenticated".
+
+        The SSHKEY only: the script does not run on an answer with a malformed TACMEMBER or MEMBEROF.
+        """
+        module = Stub.module(childs=(1, 1), script="\t\tscript out { unset $$TIMESTAMP }")
+        d = self.start_daemon(module + FAIL_CLOSED_POLICY)
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": "pw", "non_ack": self.MALFORMED[0]}}, result={"bob": "ERROR"})
+        r = d.connect(source="127.0.10.1").author("bob", ["service=shell", "cmd="], authen_method=5)
+        self.assertEqual(r.status_name, "FAIL")
+        self.assertEqual([e["result"] for e in stub.requests()], ["ERROR"])
+
+    def test_session_user_does_not_get_the_list(self):
+        """The ERR answer with a malformed MEMBEROF does not replace the INFO answer of the session-specific user."""
+        log = 'log memberof { destination = "$tmp/memberof.log" authentication format = "$${user} memberof=[$${memberof}]" }\n'
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis prefetch")
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + backend + log + "\tauthentication log = memberof\n" + PERMIT)
+        Stub(d).set(users={"alice": {"password": "pw", "profile": "{ password login = mavis }",
+                                     "memberof": '"cn=staff,dc=example"',
+                                     "non_ack": {"memberof": '"cn=staff,dc=example" "cn=x,dc=example"'}}},
+                    result={"alice:AUTH": "ERROR"})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "pw").status_name, "ERROR")
+        line = d.wait_log("memberof", "alice memberof=").splitlines()[-1]
+        self.assertTrue(line.endswith(' alice memberof=["cn=staff,dc=example"]'), line)
 
 
 class MalformedMemberofMfa(DaemonTestCase):
@@ -3924,7 +4004,7 @@ class SetenvType6Mt(DaemonTestCase):
 
 
 def regex_script(regexes):
-    return "script { %s }" % " ".join('if (user =~ "%s") permit' % r for r in regexes)
+    return "script { %s }" % " ".join('if (user =~ "%s") permit' % r.replace("\\", "\\\\") for r in regexes)
 
 
 # counts stay at most 255: musl regcomp() refuses larger ones (RE_DUP_MAX)
@@ -3949,6 +4029,9 @@ class PosixRegexSize(DaemonTestCase):
     MANY = REGEXES_OVER_THE_BUDGET
     NESTED = ["(" * 16000 + "a" + ")" * 16000]  # origin/main: the worker stops
     EMPTY_GROUPS = ["()" * 2000]                # size 0 before the fix: the worker grows by 63 MB
+    ASSERTIONS = [r"\b" * 32]                   # size 32 before the fix: the worker grows by 61 MB
+    REPEATED_ASSERTIONS = [r"(\b)*" * 10]       # size 20 before the fix: 0.45 s of CPU for each parse
+    OPTIONAL_COPIES = ["^(a?){0,200}"]          # size 401 before the fix: the worker grows by 47 MB
 
     def start(self):
         d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + """
@@ -3985,6 +4068,19 @@ class PosixRegexSize(DaemonTestCase):
 
     def test_empty_groups(self):
         self.assert_refused(self.EMPTY_GROUPS)
+
+    def test_assertions(self):
+        self.assert_refused(self.ASSERTIONS)
+
+    def test_repeated_assertion_groups(self):
+        self.assert_refused(self.REPEATED_ASSERTIONS)
+
+    def test_optional_copies_after_an_anchor(self):
+        self.assert_refused(self.OPTIONAL_COPIES)
+
+    def test_assertions_at_the_limit(self):
+        d, stub = self.start()
+        self.assertEqual(self.pap(d, stub, regex_script([r"\b" * 8, "^" * 16, r"(\b){0,8}ali", "^(a?){0,15}"])), "PASS")
 
     def test_regexes_at_the_limits(self):
         d, stub = self.start()

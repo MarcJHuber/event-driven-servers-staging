@@ -100,9 +100,9 @@ while ($in = <>) {
 		$result = MAVIS_FINAL;
 	}
 	elsif ($V[AV_A_USER] !~ /[-0-9a-z_]+/i){
-		$V[AV_A_USER_RESPONSE] = "User name not valid.";
-		$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
-		$result = MAVIS_FINAL;
+		# a user name that this module cannot look up: the next module, if any, decides
+		$V[AV_A_RESULT] = AV_V_RESULT_NOTFOUND;
+		$result = MAVIS_DOWN;
 	}
 	elsif ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH &&
 		!defined $V[AV_A_PASSWORD]){

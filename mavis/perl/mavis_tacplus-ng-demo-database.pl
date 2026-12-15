@@ -64,6 +64,13 @@ while ($in = <>) {
 		$result = MAVIS_DOWN;
 		goto bye;
 	}
+	# this demo checks AUTH and CHPW and answers INFO, HOST and DACL: the next module, if any, decides the others;
+	# the result stays
+	unless (grep { $_ eq ($V[AV_A_TACTYPE] // "") }
+		(AV_V_TACTYPE_AUTH, AV_V_TACTYPE_CHPW, AV_V_TACTYPE_INFO, AV_V_TACTYPE_HOST, AV_V_TACTYPE_DACL)) {
+		$result = MAVIS_DOWN;
+		goto bye;
+	}
 	if (!defined $V[AV_A_USER]){
 		$V[AV_A_USER_RESPONSE] = "User not set.";
 		goto fatal;
@@ -170,14 +177,11 @@ EOT
 		if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW) {
 			if (!defined $V[AV_A_PASSWORD_NEW]){
 				$V[AV_A_USER_RESPONSE] = "New password not set.";
-				$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
-				$result = MAVIS_FINAL;
 				goto fatal;
 			}
-# XXX Add your password change code here.
-			$V[AV_A_RESULT] = AV_V_RESULT_OK;
-			$result = MAVIS_FINAL;
-			goto bye;
+# XXX Add your password change code here. This demo has a fixed password, so it refuses the change.
+			$V[AV_A_USER_RESPONSE] = "Password change is not supported.";
+			goto fail;
 		}
 	}
 

@@ -168,9 +168,11 @@
         </listitem>
         <listitem>
           <para>If <literal>SIGHUP</literal> is sent to a child process it
-          will stop accepting new connections from its master process. It will
-          continue to serve the existing connections and terminate when
-          idle.</para>
+          will stop accepting new connections from its master process. It
+          tells the master process that it retires, so that the master process
+          does not count its users and passes new connections to other child
+          processes. It will continue to serve the existing connections and
+          terminate when idle.</para>
         </listitem>
       </itemizedlist>
       <para>Sending <literal>SIGUSR1</literal> to the master process will cause it to abandon existing child processes (these will continue to serve the existing connections only) and start new child processes.</para>
@@ -3349,7 +3351,30 @@ aaa authentication login default group tacacs+ local</screen>
           groups must not have more than 100 levels. For example,
           <literal>.{0,255}</literal> has the size 255, and
           <literal>a++++++++++</literal> (10 repetitions) has the size 1024
-          and causes a parse error. A profile from a MAVIS back-end has one
+          and causes a parse error. Assertions (<literal>^</literal>,
+          <literal>$</literal>, <literal>\b</literal>, <literal>\B</literal>,
+          <literal>\&lt;</literal>, <literal>\&gt;</literal>,
+          <literal>\`</literal> and <literal>\'</literal>) have one more
+          limit. After an assertion, the C library makes a copy of the next
+          items for each path and each condition with no character between
+          them. For each assertion, the parser counts the assertion itself and
+          the assertions and empty choices that it can reach with no character
+          between them. <literal>\b</literal> and <literal>\B</literal> count
+          2, and the other assertions count 1. An empty choice is a choice of
+          two ways that can both match the empty string, for example each
+          optional copy of
+          <literal>(a?){0,</literal><emphasis>m</emphasis><literal>}</literal>.
+          It counts 1. The count goes through optional items and groups that
+          can match the empty string, and into all alternatives of a group.
+          The count must not be more than 16. For example,
+          <literal>^.*$</literal> has the count 2, and 17
+          <literal>^</literal> in a sequence or
+          <literal>^(a?){0,16}</literal> cause a parse error. A repetition
+          with no upper limit (<literal>*</literal>, <literal>+</literal> or
+          <literal>{</literal><emphasis>n</emphasis><literal>,}</literal>) of
+          a group that has an assertion and can match the empty string also
+          causes a parse error, for example <literal>(\b)*</literal>. A
+          profile from a MAVIS back-end has one
           more limit: the sum of the squares of the sizes of its POSIX
           patterns must not be more than 4000000 (for example, 4 patterns of
           the size 1000). A larger profile causes a parse error. PCRE

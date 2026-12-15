@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: ddf07787afd6fa2cfc658060c8ac34c2362e7b58 $
+   $Id: 521e4839afff1bb2541f37276051da3018135d9a $
      __________________________________________________________
 
    Table of Contents
@@ -321,6 +321,15 @@ id = ftpd {
        Defaults are:
 action error = reject       # reject request
 action not-found = continue # continue with next MAVIS module, if any
+       A module that answers later (external, external-mt) with
+       action not-found = reject does not get the result NFD of an
+       earlier module. Its script in does not see that result
+       either. Thus reject applies only to the NFD answer of the
+       module itself. An NFD that its script in sets is such an
+       answer. When the module gives the request on without a
+       result, the next module decides. When its script in ends
+       with skip or return and sets no result, the request keeps
+       the earlier NFD.
 
    The following modules are included in the distribution.
      __________________________________________________________
@@ -513,6 +522,13 @@ cache expire FTP = 0
    the list cannot carry. libmavis makes such an answer a failure
    too (RESULT is NAK): a script of a module does not run on it,
    and the groups module does not filter it.
+
+   A TACMEMBER, SSHKEY, SSHKEYHASH or SSHKEYID value of 65535
+   bytes or more makes the answer a failure in tac_plus-ng too. An
+   ERR user answer that tac_plus-ng gets with a malformed list or
+   such a value stays a backend error. The session does not keep
+   the attributes of that answer, and tac_plus-ng does not use its
+   USER_RESPONSE.
 
    An answer has one line for each attribute: the attribute
    number, a blank and the value. A backend writes a LF in a value
@@ -1170,7 +1186,15 @@ id = ftpd {
        levels of groups. Each character, bracket expression and |
        has the size 1. An empty group (()) has the size 2. A
        repetition multiplies the size of the item before it: ?, *
-       and + by 2, {n,m} by m, but by 2 at least. A larger regex
+       and + by 2, {n,m} by m, but by 2 at least. Assertions (^,
+       $, \b, \B, \<, \>, \` and \') have one more limit. For each
+       assertion, the parser counts the assertion itself and the
+       assertions and empty choices (choices of two ways that can
+       both match the empty string) that it can reach with no
+       character between them. \b and \B count 2, the others count
+       1, and the count must not be more than 16. A repetition
+       with no upper limit of a group that has an assertion and
+       can match the empty string is not permitted. A larger regex
        causes a parse error. The same limit applies to the POSIX
        regular expressions of the groups module.
      * attribute !~ regex
