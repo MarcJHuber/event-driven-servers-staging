@@ -449,7 +449,9 @@ static void set_dgram_options(int fd, int family)
     if (family == AF_INET6)
 	setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof(one));
 #endif
+#if 0
     setsockopt(fd, SOL_SOCKET, SO_TIMESTAMP, &one, sizeof(one));
+#endif
 }
 
 // Only after bind(): before it, SO_REUSEPORT lets the listener bind a port that another SO_REUSEPORT socket holds.
@@ -641,10 +643,9 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
     if (!spawnd_data.listeners_inactive || spawnd_data.overload != S_queue) {
 	if (ctx->udp_queue_start) {
 	    io_sched_add(common_data.io, ctx, (void *) spawnd_accepted, 0, 0);
+	} else {
+	    io_set_i(common_data.io, ctx->fn);
 	}
-    } else {
-	io_set_i(common_data.io, ctx->fn);
-    }
 
     DebugOut(DEBUG_NET);
 }

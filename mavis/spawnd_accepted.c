@@ -246,10 +246,10 @@ static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, s
 	}
 #endif
     }
+#if 0
 #ifndef SCM_TIMESTAMP
 #define SCM_TIMESTAMP SO_TIMESTAMP
 #endif
-#if 0
     for (struct cmsghdr * cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
 	if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_TIMESTAMP) {
 	    memcpy(&u->timeval, CMSG_DATA(cmsg), sizeof(struct timeval));
@@ -303,7 +303,9 @@ static void setsockopts_udp(int s)
 	// As for accepted TCP sockets: must not be inherited by a server spawned before it is handed over.
 	fcntl(s, F_SETFD, fcntl(s, F_GETFD, 0) | FD_CLOEXEC);
 	int one = 1;
+#if 0
 	setsockopt(s, SOL_SOCKET, SO_TIMESTAMP, (char *) &one, (socklen_t) sizeof(one));
+#endif
 	setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *) &one, (socklen_t) sizeof(one));
 #if defined(SO_REUSEPORT) && !defined(__linux__)
 	setsockopt(s, SOL_SOCKET, SO_REUSEPORT, (char *) &one, (socklen_t) sizeof(one));
