@@ -102,6 +102,17 @@ static void cleanup_spawnd(struct context *ctx __attribute__((unused)), int cur 
     set_proctitle(ACCEPT_NEVER);
 }
 
+// The worker retires. After SCM_DYING, keep the socket until the worker exits: spawnd can pass connections until it reads SCM_DYING.
+static void retire_spawnd(void)
+{
+    if (scm_dying() && (common_data.users_cur || scm_unread(ctx_spawnd->sock))) {
+	end_plain_udp_contexts();	// as cleanup_spawnd(): their next datagrams go to spawnd
+	die_when_idle = -1;
+	set_proctitle(ACCEPT_NEVER);
+    } else
+	cleanup_spawnd(ctx_spawnd, -1);
+}
+
 static int compare_session(const void *a, const void *b)
 {
     int x = ((tac_session *) a)->session_id, y = ((tac_session *) b)->session_id;
@@ -321,7 +332,7 @@ static void periodics(struct context *ctx, int cur __attribute__((unused)))
     }
 
     if (die_when_idle)
-	cleanup_spawnd(ctx, -1 /* unused */ );
+	retire_spawnd();
 
     expire_dynamic_users(config.default_realm);
     expire_dynamic_acls(config.default_realm);
@@ -533,7 +544,7 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
 	die_when_idle = 1;
 
     if (ctx_spawnd && die_when_idle)
-	cleanup_spawnd(ctx_spawnd, 0);
+	retire_spawnd();
 }
 
 // Drop the connection from the event loop: the caller can still use ctx (tac_read() after a reply).
@@ -579,7 +590,7 @@ union proxy_addr {
 
 //
 
-static void cleanup_px(struct context_px *ctx, int cur)
+static void cleanup_px(struct context_px *ctx, int cur __attribute__((unused)))
 {
     io_sched_drop(ctx->io, ctx);
     io_close(ctx->io, ctx->sock);
@@ -590,7 +601,7 @@ static void cleanup_px(struct context_px *ctx, int cur)
     free(ctx);
 
     if (ctx_spawnd && die_when_idle)
-	cleanup_spawnd(ctx_spawnd, cur);
+	retire_spawnd();
 }
 
 static void try_raw(struct context_px *ctx, int cur __attribute__((unused)))
@@ -606,8 +617,10 @@ static void catchhup(int i __attribute__((unused)))
     signal(SIGHUP, SIG_IGN);
     signal(SIGTERM, SIG_IGN);
 
-    if (ctx_spawnd)
-	cleanup_spawnd(ctx_spawnd, ctx_spawnd->sock);
+    if (ctx_spawnd) {
+	scm_send_dying(ctx_spawnd->sock);	// spawnd drops this worker and its users
+	retire_spawnd();
+    }
     die_when_idle = -1;
     report(NULL, LOG_INFO, ~0, "SIGHUP: No longer accepting new connections.");
 }
@@ -1908,7 +1921,7 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 	users_dec();
 
 	if (ctx_spawnd && die_when_idle)
-	    cleanup_spawnd(ctx_spawnd, -1);
+	    retire_spawnd();
 	return;
     }
 
@@ -2502,6 +2515,8 @@ static void accept_control_final(struct context *ctx)
 	report(&session, LOG_INFO, ~0, "Retire limit reached. Told parent about this.");
 	if (ctx_spawnd)
 	    scm_send_dying(ctx_spawnd->sock);
+	die_when_idle = -1;
+	set_proctitle(ACCEPT_NEVER);
     }
     STATICSTR(start, "CONN-START");
     ctx->msgid = &msgid_start;
@@ -2585,6 +2600,8 @@ static void accept_control(struct context *ctx, int cur)
 	    close(s);
 	// not users_inc(): at "last-recently-used limit" it evicts a context
 	users_done();
+	if (ctx_spawnd && die_when_idle)
+	    retire_spawnd();
 	return;
     case SCM_ACCEPT:
 	sd_ext.sd = u.sd;

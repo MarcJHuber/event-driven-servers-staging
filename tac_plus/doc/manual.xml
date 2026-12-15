@@ -168,9 +168,11 @@
         </listitem>
         <listitem>
           <para>If <literal>SIGHUP</literal> is sent to a child process it
-          will stop accepting new connections from its master process. It will
-          continue to serve the existing connections and terminate when
-          idle.</para>
+          will stop accepting new connections from its master process. It
+          tells the master process that it retires, so that the master process
+          does not count its users and passes new connections to other child
+          processes. It will continue to serve the existing connections and
+          terminate when idle.</para>
         </listitem>
       </itemizedlist>
       <para>Sending <literal>SIGUSR1</literal> to the master process will cause it to abandon existing child processes (these will continue to serve the existing connections only) and start new child processes.</para>
