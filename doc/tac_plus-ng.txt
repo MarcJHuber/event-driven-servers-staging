@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 966f1b13e456857ee8551a44316c5781baa5e789 $
+   $Id: 041df31848bb3a2a7bd1949945fed5d81b6ccb8e $
      __________________________________________________________
 
    Table of Contents
@@ -1888,19 +1888,20 @@ id = spawnd {
    Realms inherit quite some configuration from their parent
    realm:
 
-    Declaration of ...          is taken from parent realm ...
-   acl                  if not found in current realm
-   dns forward mapping  if not found in current realm
-   group                if not found in current realm
-   device (IP lookup)   if no device defined in current realm
+   Declaration of ... is taken from parent realm ...
+   acl if not found in current realm
+   dns forward mapping if not found in current realm
+   group if not found in current realm
+   device (IP lookup) if no device defined in current realm
    device (name lookup) if not found in current realm
-   log                  always
-   mavis module         if not set in current realm
-   network              if not found in current realm
-   profile              if not found in current realm
-   ruleset              if not set or undefined result in current realm
-   time                 if not found in current realm
-   user                 if not found in current realm
+   log always
+   mavis module if not set in current realm
+   network if not found in current realm
+   profile if not found in current realm
+   ruleset if not set or undefined result in current realm
+   time if not found in current realm
+   user for static users only, if the current realm has no
+   matching user
 
    A realm without a mavis module uses the module of the nearest
    parent realm that has one. mavis backend acl can change this
@@ -1908,7 +1909,11 @@ id = spawnd {
    session realm, also when the module is in a parent realm. The
    user backend setting of the session realm decides if the daemon
    asks the module for a user that the configuration does not
-   define.
+   define. A cached MAVIS user belongs to the realm of the session
+   that sent the query. The daemon parses the answer in that
+   realm. Each realm caches its own MAVIS users. The daemon looks
+   for static users (user declarations in the configuration) by
+   name in the current realm, then in each parent realm.
      __________________________________________________________
 
 4.10. Railroad Diagrams
