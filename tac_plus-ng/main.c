@@ -818,65 +818,101 @@ static void complete_host_mavis_tls_psk(struct context *ctx)
 }
 #endif
 
-static void set_host_by_dn(struct context *ctx, char *in, int *m)
+// check: h (or, without an address, its nearest parent with one) must cover the peer address
+static int name_selects_host(struct context *ctx, tac_host *h, int check)
+{
+    if (!h)
+	return 0;
+    tac_host *ha = h;
+    while (check && ha && !ha->has_address)
+	ha = ha->parent;
+    if (!check || !ha)
+	return 1;
+    struct in6_addr addr = ctx->device_addr;
+    check_aggregate(ha->realm, &addr, S_device);	// the realm of the hosttree below, not the one of the SNI
+    void *covering[130] = { 0 };	// radix_lookup() adds each covering prefix, at most 129
+    radix_lookup(ha->realm->hosttree, &addr, covering);
+    for (int i = 0; covering[i]; i++)
+	if (covering[i] == ha)
+	    return 1;
+    report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Cert name of device %s not validated: peer address %s not covered.", h->name.txt,
+	   ctx->device_addr_ascii.txt);
+    return 0;
+}
+
+// X509_NAME_oneline() into a buffer drops the fields that do not fit
+static char *x509_name_oneline(struct context *ctx, const X509_NAME *x)
+{
+    char *t = X509_NAME_oneline(x, NULL, 0);
+    if (!t)
+	return NULL;
+    char *res = mem_strdup(ctx->mem, t);
+    OPENSSL_free(t);
+    return res;
+}
+
+static int set_host_by_dn(struct context *ctx, char *in, int *m, int check)
 {
     if (!in || !*in)
-	return;
+	return 0;
     int m_dflt = 0;
     if (!m)
 	m = &m_dflt;
+
+    in = mem_strdup(ctx->mem, in);	// parse_host() keeps a device name with '=' in lower case
+    for (char *l = in; *l; l++)
+	*l = tolower((u_char) *l);
 
     int c = 1;
     for (int i = 0; in[i]; i++)
 	if ((in[i] == '/') && (!i || in[i - 1] != '\\'))
 	    c++;
 
-    if (in[0] == '/' && tolower(in[1]) == 'c' && tolower(in[2]) == 'n' && in[3] == '=') {
+    if (in[0] == '/' && in[1] == 'c' && in[2] == 'n' && in[3] == '=') {
 	// /CN=www.example.com/OU=IT Department/O=Example.corp/L=San Francisco/ST=California/C=US
 	char *t = in;
 	for (; c > *m; c--) {
 	    tac_host *h = lookup_host(t, ctx->realm);
-	    if (h) {
+	    if (name_selects_host(ctx, h, check)) {
 		ctx->host = h;
 	        report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Matching device: %s (%s:%d)", ctx->host->name.txt, __func__, __LINE__);
 		*m = c;
-		return;
+		return 1;
 	    }
 	    t++;
 	    while (*t && (*t != '/' || *(t - 1) == '\\'))
 		t++;
 	    if (!*t)
-		return;
+		return 0;
 	}
     } else {
 	// /C=US/ST=California/L=San Francisco/O=Example Corp/OU=IT Department/CN=www.example.com
-	size_t in_len = strlen(in) + 1;
-	char t[in_len];
-	memcpy(t, in, in_len);
+	char *t = in;
 	char *e = t;
 	while (*e)
 	    e++;
 	for (; c > *m; c--) {
 	    tac_host *h = lookup_host(t, ctx->realm);
-	    if (h) {
+	    if (name_selects_host(ctx, h, check)) {
 		ctx->host = h;
 	        report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Matching device: %s (%s:%d)", ctx->host->name.txt, __func__, __LINE__);
 		*m = c;
-		return;
+		return 1;
 	    }
 	    while (e > t && (*e != '/' || *(e - 1) == '\\'))
 		e--;
 	    *e = 0;
 	    if (e == t)
-		return;
+		return 0;
 	}
     }
+    return 0;
 }
 
-static void set_host_by_cn(struct context *ctx, char *t, int *m)
+static int set_host_by_cn(struct context *ctx, char *t, int *m, int check)
 {
     if (!t)
-	return;
+	return 0;
     int m_dflt = 0;
     if (!m)
 	m = &m_dflt;
@@ -886,17 +922,18 @@ static void set_host_by_cn(struct context *ctx, char *t, int *m)
 	    c++;
     for (; c > *m; c--) {
 	tac_host *h = lookup_host(t, ctx->realm);
-	if (h) {
+	if (name_selects_host(ctx, h, check)) {
 	    ctx->host = h;
 	    report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Matching device: %s (%s:%d)", ctx->host->name.txt, __func__, __LINE__);
 	    *m = c;
-	    return;
+	    return 1;
 	}
 	t = strchr(t, '.');
 	if (!t)
-	    return;
+	    return 0;
 	t++;
     }
+    return 0;
 }
 
 #ifndef OPENSSL_NO_PSK
@@ -911,7 +948,7 @@ static void set_host_by_psk_identity(struct context *ctx, char *t)
 	}
 	t = at + 1;
     }
-    set_host_by_cn(ctx, t, NULL);
+    set_host_by_cn(ctx, t, NULL, 0);
 }
 #endif
 
@@ -1131,14 +1168,14 @@ static void accept_control_tls(struct context *ctx, int cur)
 	    const X509_NAME *x;
 
 	    if ((x = X509_get_subject_name(cert))) {
-		char *t = X509_NAME_oneline(x, buf, sizeof(buf));
+		char *t = x509_name_oneline(ctx, x);
 		if (t)
-		    str_set(&ctx->tls_peer_cert_subject, mem_strdup(ctx->mem, t), 0);
+		    str_set(&ctx->tls_peer_cert_subject, t, 0);
 	    }
 	    if ((x = X509_get_issuer_name(cert))) {
-		char *t = X509_NAME_oneline(x, buf, sizeof(buf));
+		char *t = x509_name_oneline(ctx, x);
 		if (t)
-		    str_set(&ctx->tls_peer_cert_issuer, mem_strdup(ctx->mem, t), 0);
+		    str_set(&ctx->tls_peer_cert_issuer, t, 0);
 	    }
 
 	    AUTHORITY_KEYID *aki = (AUTHORITY_KEYID *) X509_get_ext_d2i(cert, NID_authority_key_identifier, NULL, NULL);
@@ -1327,12 +1364,10 @@ static void accept_control_tls(struct context *ctx, int cur)
 	    }
 
 	    if (ctx->tls_peer_cert_subject.txt) {
-		char subj[ctx->tls_peer_cert_subject.len + 1];
-
 		// normalize subject
-		for (size_t i = 0; i < ctx->tls_peer_cert_subject.len; i++)
-		    subj[i] = tolower(ctx->tls_peer_cert_subject.txt[i]);
-		subj[ctx->tls_peer_cert_subject.len] = 0;
+		char *subj = mem_strdup(ctx->mem, (char *) ctx->tls_peer_cert_subject.txt);
+		for (char *l = subj; *l; l++)
+		    *l = tolower((u_char) *l);
 
 		// set cn
 		char *cn = strstr(subj, "/cn=");
@@ -1350,6 +1385,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 		// check SANs -- cycle through all DNS SANs and find the best host match
 
 		int prio = 0;
+		int check_name = by_address->tls_peer_cert_name_validation != TRISTATE_NO;
 
 		STACK_OF(GENERAL_NAME) * san;
 		if (cert && (san = X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL))) {
@@ -1419,8 +1455,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 			    if (prio <= CERT_SAN_PRIO) {
 				char *t = (char *) ASN1_STRING_get0_data(val->d.dNSName);
 				ctx->tls_peer_cert_san[ctx->tls_peer_cert_san_count++] = mem_strdup(ctx->mem, t);
-				set_host_by_cn(ctx, t, &current_cn_len);
-				if (ctx->host)
+				if (set_host_by_cn(ctx, t, &current_cn_len, check_name))
 				    prio = CERT_SAN_PRIO;
 			    }
 #undef CERT_SAN_PRIO
@@ -1428,9 +1463,8 @@ static void accept_control_tls(struct context *ctx, int cur)
 			case GEN_DIRNAME:
 #define CERT_SAN_PRIO 2
 			    if (prio <= CERT_SAN_PRIO) {
-				char *t = X509_NAME_oneline(val->d.directoryName, buf, sizeof(buf));
-				set_host_by_dn(ctx, t, &current_dn_len);
-				if (ctx->host)
+				char *t = x509_name_oneline(ctx, val->d.directoryName);
+				if (set_host_by_dn(ctx, t, &current_dn_len, check_name))
 				    prio = CERT_SAN_PRIO;
 			    }
 			    continue;
@@ -1443,7 +1477,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 		}
 		// check for dn match:
 		if (!ctx->host)
-		    set_host_by_dn(ctx, (char *) ctx->tls_peer_cert_subject.txt, NULL);
+		    set_host_by_dn(ctx, (char *) ctx->tls_peer_cert_subject.txt, NULL, check_name);
 
 		// check for cn match
 		sockaddr_union su = { 0 };
@@ -1470,7 +1504,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 			report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Cert CN IP address validation not enabled, skipped.");
 		}
 		if (!ctx->host)
-		    set_host_by_cn(ctx, ctx->tls_peer_cn.txt, NULL);
+		    set_host_by_cn(ctx, ctx->tls_peer_cn.txt, NULL, check_name);
 	    }
 	}
 	X509_free(cert);
@@ -1562,6 +1596,7 @@ void complete_host(tac_host *h)
 #ifdef WITH_SSL
 	HS(tls_peer_cert_san_validation, TRISTATE_DUNNO);
 	HS(tls_peer_cert_cn_validation, TRISTATE_DUNNO);
+	HS(tls_peer_cert_name_validation, TRISTATE_DUNNO);
 #ifndef OPENSSL_NO_PSK
 	HS(tls_psk_id, NULL);
 	HS(tls_psk_key, NULL);

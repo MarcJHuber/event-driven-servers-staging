@@ -811,6 +811,7 @@ class TlsCertificateConditions(FlagTestCase):
         ("issuer-regex", "tls.peer.cert.issuer =~ /CN=tactest root$$/"),
         ("subject", 'tls.peer.cert.subject == "/O=tactest/CN=certnas.tactest"'),
         ("subject-regex", "tls.peer.cert.subject =~ /O=tactest/"),
+        ("issuer-last-field", "tls.peer.cert.issuer =~ /OU=last$$/"),
         ("cn", "tls.peer.cn == certnas.tactest"),
         ("psk", "tls.psk.identity =~ /./"),
     ])
@@ -821,6 +822,16 @@ class TlsCertificateConditions(FlagTestCase):
         cls.ca = tls.CA(cls.__name__ + "-ca")
         cls.certs = {"certnas": cls.ca.issue("certnas", "/O=tactest/CN=certnas.tactest"),
                      "other": cls.ca.issue("other", "/O=tactest/CN=other.tactest")}
+        # 562 bytes: the last field is past a 512 byte buffer
+        long_ca = cls.ca.issue("long-ca", "/O=tactest" + "".join("/OU=%s" % (c * 64) for c in "abcdefgh") + "/OU=last",
+                               ca=True)
+        crt, key = cls.ca.issue("long-issuer", "/O=tactest/CN=long.tactest", issuer=long_ca)
+        chain = cls.ca.path("long-issuer-chain.crt")
+        with open(chain, "w") as out:
+            for f in (crt, long_ca[0]):
+                with open(f) as pem:
+                    out.write(pem.read())
+        cls.certs["long_issuer"] = (chain, key)
         cls.CONFIG = cls.BODY % dict(ca=cls.ca.cert, server_crt=cls.ca.server[0], server_key=cls.ca.server[1])
         try:
             super().setUpClass()
@@ -855,6 +866,11 @@ class TlsCertificateConditions(FlagTestCase):
     def test_other_peer_certificate(self):
         holds, cipher = self.tls_holds("other")
         self.assertEqual(holds - cipher, {"issuer", "issuer-regex", "subject-regex"})
+
+    def test_long_issuer_keeps_its_last_field(self):
+        """X509_NAME_oneline() into a 512 byte buffer dropped the last fields of a long issuer DN."""
+        holds, cipher = self.tls_holds("long_issuer")
+        self.assertIn("issuer-last-field", holds - cipher)
 
     def test_plain_connection_has_no_tls_data(self):
         self.assertEqual(self.holds(), [])
