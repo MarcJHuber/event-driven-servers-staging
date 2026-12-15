@@ -654,10 +654,10 @@ static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd)
 	more--;
 	return;
     }
+    accept_control_common(s, &sd_ext, NULL, b);
     more = 0;
     b = NULL;
     bp = NULL;
-    accept_control_common(s, &sd_ext, NULL, b);
 }
 
 static void accept_control_raw(int s, struct scm_data_accept_ext *sd)
