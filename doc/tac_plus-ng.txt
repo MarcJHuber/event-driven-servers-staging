@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 041df31848bb3a2a7bd1949945fed5d81b6ccb8e $
+   $Id: 25cf49d680fd27d717e579017fe01d5228820186 $
      __________________________________________________________
 
    Table of Contents
@@ -1766,6 +1766,26 @@ mavis format custom_0 = "${server.address} ${server.port}"
        With no, the daemon does not select a device by the CN
        address. If the CN address selects no device, the daemon
        uses the CN as a device name.
+     * tls.peer.cert.name.validation = (yes|no)
+       This option controls the device selection by a name in the
+       client certificate: a DNS SAN, a directory name SAN, the
+       subject DN or the CN as a device name. The default is yes.
+       The daemon reads the option from the device that the peer
+       address selects, so set it at realm level or for that
+       device or one of its parents.
+       With yes, a name selects a device only if the device has no
+       address, or if one of its addresses covers the peer
+       address. A device without an address of its own uses the
+       addresses of its nearest parent that has addresses. Before
+       the daemon compares the addresses, it applies the aggregate
+       device ranges of the realm that defines the device with the
+       addresses to the peer address. This can be a different
+       realm than the realm whose ranges apply to the device
+       selection by the peer address, for example after SNI
+       selects a realm. If the name does not select the device,
+       the daemon examines the next name. If no name selects a
+       device, the daemon uses the device of the peer address.
+       With no, a name selects the device from any peer address.
      * tls cipher-suites = string
        tls key-exchange = string
        tls dhe = string
@@ -2040,6 +2060,11 @@ quo\te me".
      * com
 
    before falling back to IP based selection.
+
+   By default, a certificate name selects a device only if the
+   device has no address, or if one of its addresses covers the
+   peer address. With tls.peer.cert.name.validation = no, a
+   certificate name selects the device from any peer address.
 
    If your DN fields are in reverse order field stripping starts
    at the beginning of the DN, not at the end.
