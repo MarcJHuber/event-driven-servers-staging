@@ -2959,6 +2959,11 @@ static int mon2n(char *t)
     return i / 3;
 }
 
+static int cron_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
 int parse_cron(struct mavis_tm *tm, char *t)
 {
     int start = -1, val = 0, field = 0, valid = 0, i;
@@ -2974,12 +2979,12 @@ int parse_cron(struct mavis_tm *tm, char *t)
 	    t++;
 	    break;
 	case '*':
-	    if (valid || start > -1 || a[field] || (t[1] && t[1] != ' ' && t[1] != '\t' && t[1] != '\n'))
+	    if (valid || start > -1 || a[field] || (t[1] && !cron_space(t[1])))
 		return 1;	// "*" is a whole field
 	    a[field] = ~0;
 	    field++;
 	    t++;
-	    while (*t && (*t == ' ' || *t == '\t' || *t == '\n'))
+	    while (cron_space(*t))
 		t++;
 	    break;
 	case ',':
@@ -3004,7 +3009,7 @@ int parse_cron(struct mavis_tm *tm, char *t)
 		for (i = start; i <= val; i++)
 		    a[field] |= 1LL << i;
 	    valid = 0;
-	    while (*t && (*t == ' ' || *t == '\t' || *t == '\n'))
+	    while (cron_space(*t))
 		t++;
 	    field++;
 	    start = -1;

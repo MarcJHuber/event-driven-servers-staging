@@ -84,6 +84,15 @@ class TimeRanges(PolicyTestCase):
             ("day-of-month", f'"* * {days} * *"'),
         ]), ["day-of-month", "dow-name", "dow-number", "hour-number", "month-name", "month-number"])
 
+    def test_cron_carriage_return_is_a_separator(self):
+        """CR separates fields, as LF does. A CR after "*" or after the last field was refused."""
+        now, soon = utc_now_and_soon()
+        days = ",".join(map(str, sorted({sunday_first(now), sunday_first(soon)})))
+        self.assertEqual(self.holds_at([
+            ("crlf-at-end", r'"* * * * *\r\n"'),
+            ("cr-after-number", f'"* * * * {days}\\r"'),
+            ("crlf-between", r'"* *\r\n* * *"'),
+        ]), ["cr-after-number", "crlf-at-end", "crlf-between"])
 
     def test_uucp_day_list_keeps_every_day(self):
         """Each item of "Th,Su" replaced the one before it: only the last day held."""

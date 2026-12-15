@@ -347,7 +347,7 @@ class ErrorLine(unittest.TestCase):
 
     def test_time_with_more_than_five_fields(self):
         """A value and then "*" in the last field wrote a sixth field into the stack; text after five fields was ignored."""
-        for entry in (" *0 2**", "* * * * 1*", "* * * * * 1", "0 0 1 1 1 1"):
+        for entry in (" *0 2**", "* * * * 1*", "* * * * * 1", "0 0 1 1 1 1", r"* * * * *\r\n1", r"0 0 1 1 1\rx"):
             with self.subTest(entry=entry):
                 self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { \"%s\" }\n}\n" % entry},
                                        "main.cfg", 4, "Unrecognized 'cron' style time specification")
