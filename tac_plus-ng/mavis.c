@@ -559,7 +559,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		if (caching_period) {
 		    if (!*usertable)
 			*usertable = RB_tree_new(compare_name, (void (*)(void *)) free_user);
-		    RB_insert(r->usertable, u);
+		    RB_insert(*usertable, u);
 		    u->dropped = 0;
 		    session->user_is_session_specific = 0;
 		} else
