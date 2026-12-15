@@ -294,7 +294,6 @@ sub check_group_search($$) {
 
 sub user_group_fault() {
 	print STDERR "user $V[AV_A_USER]: the group list is not complete, the answer fails\n";
-	delete $V[AV_A_PASSWORD_MUSTCHANGE];
 	goto fail;
 }
 
@@ -761,10 +760,7 @@ retry_once:
 			$V[AV_A_TACMEMBER] = quote_list('TACMEMBER', $V[AV_A_USER], @G, @M) if @G || @M;
 			$V[AV_A_MEMBEROF] = quote_list('MEMBEROF', $V[AV_A_USER], @MO) if @MO;
 			# a group that the list cannot carry: the answer fails before a password change
-			if (grep { defined && $_ eq "\n" } @V[AV_A_TACMEMBER, AV_A_MEMBEROF]) {
-				delete $V[AV_A_PASSWORD_MUSTCHANGE];
-				goto fail;
-			}
+			goto fail if grep { defined && $_ eq "\n" } @V[AV_A_TACMEMBER, AV_A_MEMBEROF];
 		};
 		$V[AV_A_DN] = $authdn;
 		$V[AV_A_UID] = $val if $val = $entry->get_value('uidNumber');
@@ -936,6 +932,8 @@ fatal:
 	$V[AV_A_RESULT] = AV_V_RESULT_ERROR;
 
 bye:
+	# only an ACK answer has the password state: a next module gets the attributes of a DOWN or ERROR answer
+	@V[AV_A_PASSWORD_MUSTCHANGE, AV_A_PASSWORD_EXPIRY] = () unless ($V[AV_A_RESULT] // '') eq AV_V_RESULT_OK;
 	if ($user_ldap) {
 		$user_ldap->unbind;
 		$user_ldap->disconnect;
