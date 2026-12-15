@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 9abd6edd1a7294a5d5131987997dfde5e5423774 $
+   $Id: c3ab0b364d726d7a423517ff2c57d972be51b01b $
      __________________________________________________________
 
    Table of Contents
@@ -321,6 +321,15 @@ id = ftpd {
        Defaults are:
 action error = reject       # reject request
 action not-found = continue # continue with next MAVIS module, if any
+       A module that answers later (external, external-mt) with
+       action not-found = reject does not get the result NFD of an
+       earlier module. Its script in does not see that result
+       either. Thus reject applies only to the NFD answer of the
+       module itself. An NFD that its script in sets is such an
+       answer. When the module gives the request on without a
+       result, the next module decides. When its script in ends
+       with skip or return and sets no result, the request keeps
+       the earlier NFD.
 
    The following modules are included in the distribution.
      __________________________________________________________
