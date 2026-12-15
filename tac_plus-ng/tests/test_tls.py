@@ -2335,6 +2335,173 @@ class PeerCertDnSelectsDevice(TlsTestCase):
                                  {"tactest-device": label})
 
 
+@needs_loopback_net
+class PeerCertNameValidation(TlsTestCase):
+    """tls.peer.cert.name.validation: a certificate name selects a device only if the device covers the peer address.
+
+    A DNS SAN, a directory name SAN, the subject DN or the CN as a name
+    selected a device from any peer address. The option (default yes)
+    lets a name select a device only if the device has no address, or
+    one of its addresses covers the peer address; a device without an
+    address of its own takes the addresses of its parent. Else the
+    selection continues and ends at the device of the peer address.
+
+    The named devices cover the peer with a prefix that also holds a
+    more specific device: the device of the peer address is not the one
+    the name selects, so the address fall-back can't give the result.
+    """
+
+    LISTEN = {"tls": "tls = yes"}
+    DEVICES = """
+	aggregate device = 127.0.0.96/28
+	device a {
+		address = 127.0.0.9
+	}
+	device b.tactest {
+		address = 127.0.0.64/30
+	}
+	device inner {
+		address = 127.0.0.65
+	}
+	device "/o=tactest/cn=dnb" {
+		address = 127.0.0.68/30
+	}
+	device inner2 {
+		address = 127.0.0.69
+	}
+	device "/o=order" {
+	}
+	device "/o=order/cn=branch" {
+	}
+	device noaddr.tactest {
+	}
+	device site {
+		address = 127.0.0.80/29
+		device child.tactest {
+		}
+	}
+	device r1.site2.tactest {
+		address = 127.0.0.72/30
+	}
+	device inner3 {
+		address = 127.0.0.73
+	}
+	device site2.tactest {
+	}
+	device agg {
+		address = 127.0.0.96
+		device aggchild.tactest {
+		}
+	}
+"""
+    LABELS = {"a": "a", "b.tactest": "b", "inner": "inner", "/o=tactest/cn=dnb": "dnb", "inner2": "inner2",
+              "/o=order": "order", "/o=order/cn=branch": "branch", "noaddr.tactest": "noaddr", "site": "site",
+              "child.tactest": "child", "r1.site2.tactest": "r1", "inner3": "inner3", "site2.tactest": "site2",
+              "agg": "agg", "aggchild.tactest": "aggchild", "localhost": "localhost"}
+    POLICY = """
+	user alice {
+		password login = clear alicepw
+		password pap = login
+	}
+	profile shell {
+		script {
+			if (service == shell) {
+%s				permit
+			}
+		}
+	}
+	ruleset {
+		rule { script { profile = shell permit } }
+	}
+""" % "".join('\t\t\t\tif (device.name == "%s") set tactest-device = %s\n' % n for n in LABELS.items())
+    BODY = TLS_REALM + DEVICES + POLICY
+    CLIENTS = {
+        "cn": "/CN=b.tactest",
+        "dns_san": ("/CN=nothing.tactest.invalid", "DNS:b.tactest"),
+        "dir_san": ("/CN=nothing.tactest.invalid", "dirName:dir_b\n[dir_b]\nO = tactest\nCN = dnb"),
+        "subject": "/O=tactest/CN=dnb",
+        "noaddr": "/CN=noaddr.tactest",
+        "child": "/CN=child.tactest",
+        "r1": "/CN=r1.site2.tactest",
+        "aggchild": "/CN=aggchild.tactest",
+        "dir_san_order": ("/CN=nothing.tactest.invalid", "dirName:d1, DNS:b.tactest, dirName:d2\n"
+                          "[d1]\nO = order\n[d2]\nO = order\nCN = branch"),
+    }
+    # name source: (client, label of the device the name selects, an address it covers that selects another device)
+    SOURCES = {"cn": ("cn", "b", "127.0.0.65"), "dns_san": ("dns_san", "b", "127.0.0.65"),
+               "dir_san": ("dir_san", "dnb", "127.0.0.69"), "subject": ("subject", "dnb", "127.0.0.69")}
+    A = "127.0.0.9"
+
+    def daemon_with(self, option):
+        return self.start_daemon((TLS_REALM + "\ttls.peer.cert.name.validation = %s\n" % option + self.DEVICES
+                                  + self.POLICY) % self.paths, listen=self.LISTEN)
+
+    def device(self, client, source, daemon=None):
+        c = self.connect_tls(client, source=source, daemon=daemon)
+        r = c.author("alice", ["service=shell", "cmd="])
+        self.assertTrue(r.ok, r)
+        return dict(a.split("=", 1) for a in r.args if a.startswith("tactest-")).get("tactest-device")
+
+    def test_by_default_a_name_selects_no_device_of_another_address(self):
+        """The default is yes: from an address of device a, a name of another device selects a."""
+        for source, (client, _, _) in self.SOURCES.items():
+            with self.subTest(source):
+                self.assertEqual(self.device(client, self.A), "a")
+
+    def test_no_lets_a_name_select_a_device_from_any_address(self):
+        d = self.daemon_with("no")
+        for source, (client, label, _) in self.SOURCES.items():
+            with self.subTest(source):
+                self.assertEqual(self.device(client, self.A, daemon=d), label)
+
+    def test_yes_lets_a_name_select_no_device_of_another_address(self):
+        d = self.daemon_with("yes")
+        for source, (client, _, _) in self.SOURCES.items():
+            with self.subTest(source):
+                self.assertEqual(self.device(client, self.A, daemon=d), "a")
+
+    def test_name_selects_a_device_that_covers_the_peer_address(self):
+        d = self.daemon_with("yes")
+        for source, (client, label, address) in self.SOURCES.items():
+            with self.subTest(source):
+                self.assertEqual(self.device(client, address, daemon=d), label)
+
+    def test_name_selects_a_device_without_an_address(self):
+        self.assertEqual(self.device("noaddr", self.A), "noaddr")
+
+    def test_child_device_takes_the_addresses_of_its_parent(self):
+        self.assertEqual(self.device("child", self.A), "a")
+        self.assertEqual(self.device("child", "127.0.0.81"), "child")
+
+    def test_shorter_name_is_the_next_candidate(self):
+        """r1.site2.tactest has another address; site2.tactest has none, so it is the next candidate."""
+        self.assertEqual(self.device("r1", self.A), "site2")
+        self.assertEqual(self.device("r1", "127.0.0.73"), "r1")
+
+    def test_name_that_is_not_used_keeps_the_next_directory_name_san(self):
+        """DNS:b.tactest between two directory name SANs selects nothing from a; the longer directory name wins."""
+        self.assertEqual(self.device("dir_san_order", self.A), "branch")
+
+    def test_aggregate_of_the_realm_of_the_device_after_sni(self):
+        """The SNI selects a realm with its own aggregate; the aggregate of the realm of agg still maps 127.0.0.100."""
+        d = self.start_daemon((TLS_REALM + "\ttls sni required = yes\n\ttls sni = localhost\n" + self.DEVICES
+                               + "\trealm child {\n\t\ttls sni = child.tactest\n"
+                               + "\t\taggregate device = 127.0.0.128/28\n\t}\n" + self.POLICY) % self.paths,
+                              listen=self.LISTEN)
+        ctx = self.context("aggchild")
+        ctx.check_hostname = False
+        c = self.connect(daemon=d, listener="tls", tls=ctx, server_hostname="child.tactest", source="127.0.0.100",
+                         timeout=10.0)
+        r = c.author("alice", ["service=shell", "cmd="])
+        self.assertTrue(r.ok, r)
+        self.assertIn("tactest-device=aggchild", r.args)
+
+    def test_aggregate_maps_the_peer_address_first(self):
+        """As for the device of the peer address, 127.0.0.100 is 127.0.0.96 (aggregate device = 127.0.0.96/28)."""
+        self.assertEqual(self.device("aggchild", "127.0.0.100"), "aggchild")
+        self.assertEqual(self.device("aggchild", self.A), "a")
+
+
 class PeerCertValidationOfChildRealm(TlsTestCase):
     """tls.peer.cert.validation: a child realm without the setting takes the value of its parent realm.
 

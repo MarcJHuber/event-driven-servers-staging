@@ -207,10 +207,12 @@ struct tac_host {
 	BISTATE(complete);
 	BISTATE(visited);
 	BISTATE(skip_parent_script);
+	BISTATE(has_address);	/* an address of the device is in the hosttree of its realm */
 	TRISTATE(haproxy_autodetect);
 #ifdef WITH_SSL
 	TRISTATE(tls_peer_cert_san_validation);
 	TRISTATE(tls_peer_cert_cn_validation);
+	TRISTATE(tls_peer_cert_name_validation);
 #endif
     } __attribute__((__packed__));
     tac_host *parent;
