@@ -3176,6 +3176,9 @@ void parse_timespec(rb_tree_t *timespectable, struct sym *sym)
 	case S_closebra:
 	    sym_get(sym);
 	    return;
+	case S_comma:		// an unquoted uucp list ("Wk2305-0855,Sa") comes as one token per entry
+	    sym_get(sym);
+	    continue;
 	default:{
 		struct mavis_tm **tm = &ts->tm;
 		while (*tm)

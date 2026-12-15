@@ -374,6 +374,15 @@ class ErrorLine(unittest.TestCase):
                 self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { \"%s\" }\n}\n" % entry},
                                        "main.cfg", 4, "Unrecognized 'cron' style time specification")
 
+    def test_time_example_of_the_manual(self):
+        """The unquoted uucp lists of the manual: each comma is a token of its own, between two entries."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "main.cfg")
+            with open(path, "w") as f:
+                f.write(self.HEAD + "\ttime example {\n\t\tWk2305-0855,Sa,Su2305-1655\n\t\tWk0905-2255,Su1705-2255\n\t\tAny\n\t}\n}\n")
+            code, out = check(path)
+        self.assertEqual(code, 0, out)
+
     def test_radius_attribute_without_a_dictionary(self):
         """The lookup of a radius[] attribute read through a NULL dictionary when no RADIUS dictionary was loaded."""
         for script in ("if (radius[User-Name] == x) permit", "set radius[User-Name] = x permit",
