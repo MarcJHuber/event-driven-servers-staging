@@ -517,6 +517,11 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1,
 		    .regex_budget = REGEX_POSIX_BUDGET };
 
+		// The final MS-CHAP profile applies to this session only. The cached user keeps its credentials.
+		int session_only = u && !session->user_is_session_specific && !strcmp(type, AV_V_TACTYPE_MSCHAP);
+		if (session_only)
+		    caching_period = 0;
+
 		// mavis_switch() keeps only a session-specific user, it stays held until the end of the session
 		session->user = NULL;
 
@@ -526,7 +531,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		    if (!rbn)
 			continue;
 		    tac_user *uf = RB_payload(rbn, tac_user *);
-		    if (uf->dynamic && (rf != r || stale))
+		    if (uf->dynamic && (rf != r || stale || session_only))
 			continue;
 		    if (uf->fallback_only) {
 			free_user(u);
