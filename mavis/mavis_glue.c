@@ -243,7 +243,9 @@ static int Mavis_recv(mavis_ctx * mcx, av_ctx ** ac, void *app_ctx)
     int result = MAVIS_DOWN;
 #ifdef HAVE_mavis_recv_in
     result = mavis_recv_in(mcx, ac, app_ctx);
-    result = fixup_result(mcx, ac, result);
+    // mavis_send_answer() refused the answer: it goes to the application, the modules below do not get it
+    if (result != MAVIS_FINAL_DEFERRED || mavis_av_valid(*ac))
+	result = fixup_result(mcx, ac, result);
 #endif
     if (result == MAVIS_DOWN && mcx->down && *ac)
 	result = mcx->down->send(mcx->down, ac);
