@@ -2900,10 +2900,9 @@ static void do_radius_login(tac_session *session)
 	    return;
 	if (query_mavis_auth_login(session, do_radius_login, pw_ix))
 	    return;
-	if (session->user) {
+	// check_access() checks the account dates and keeps a backend error
+	if (session->user)
 	    res = check_access(session, pwdat, session->password, &hint, &resp);
-	    user_expiry_check(&res, session->user, &hint);
-	}
     } else if (rd->type == S_chap) {
 	if (query_mavis_info_chap(session, do_radius_login))
 	    return;

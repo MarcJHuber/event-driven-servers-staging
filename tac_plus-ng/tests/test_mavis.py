@@ -1648,6 +1648,35 @@ class CachedUserRealm(DaemonTestCase):
                 if result == "ERROR":
                     self.assertEqual(reply.get(101), [struct.pack("!I", 506)])
 
+    @needs_loopback_net
+    def test_radius_pap_keeps_backend_error_for_an_expired_account(self):
+        body = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + f"""
+\tinclude = "{DICTIONARY}"
+\tdevice radius-nas {{ address = {NAS} radius.key = {SECRET} }}
+\trealm dev {{
+\t\tmavis cache timeout = 120
+\t\tlogin backend = mavis prefetch
+\t\tuser bob {{ password login = clear bpw valid until = 2001-01-01 }}
+\t\tuser carol {{ password login = clear cpw }}
+\t}}
+"""
+        d = self.start_daemon(body, listen={"radius": "realm = dev protocol = UDP"})
+        stub = Stub(d)
+        # alice and bob have expired, dave and carol have not; the third alice login uses the cached password
+        for user, result, code in (("alice", "ERROR", 52), ("alice", "ACK", 3), ("alice", "ACK", 3),
+                                   ("dave", "ACK", 2), ("bob", "ACK", 3), ("carol", "ACK", 2)):
+            with self.subTest(user=user, result=result):
+                stub.set(users={"alice": {"password": "apw", "profile": "{ valid until = 2001-01-01 }"},
+                                "dave": {"password": "dpw"}}, result={"AUTH": result})
+                with d.radius(SECRET, listener="radius", source=NAS) as client:
+                    reply = client.access_request(user, user[0] + "pw", message_authenticator=True)
+                self.assertEqual(reply.code, code, reply)
+                if result == "ERROR":
+                    self.assertEqual(reply.get(101), [struct.pack("!I", 506)])
+        self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub.requests()],
+                         [("INFO", "alice", "ACK"), ("AUTH", "alice", "ERROR"), ("AUTH", "alice", "ACK"),
+                          ("INFO", "dave", "ACK"), ("AUTH", "dave", "ACK")])
+
     def test_challenge_without_text_keeps_oneshot_for_the_dialog(self):
         module = Stub.module(childs=(1, 1), script="""
 \t\tscript out {
