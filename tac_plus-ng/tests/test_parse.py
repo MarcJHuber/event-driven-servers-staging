@@ -226,6 +226,7 @@ class ErrorLine(unittest.TestCase):
                     f.write(body.replace("$TMP", tmp))
             code, out = check(os.path.join(tmp, "main.cfg"))
             self.assertGreater(code, 0, out)
+            self.assertEqual(sanitizer_findings(out), [], out)
             m = re.search(r"/%s:(\d+): .*%s" % (re.escape(name), re.escape(text)), out)
             self.assertIsNotNone(m, out)
             self.assertEqual(int(m.group(1)), line, out)
@@ -305,6 +306,37 @@ class ErrorLine(unittest.TestCase):
                                 "b.cfg": "\tuser carol { }\n"},
                                "main.cfg", 4, "but got 'bogus'")
 
+    # An unknown group in a member list is reported and the parse goes on: a parse error after it still stops the parse.
+    def test_unknown_group_in_a_member_list_is_not_fatal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "main.cfg")
+            with open(path, "w") as f:
+                f.write(self.HEAD + "\tuser u { member = nosuchgroup }\n}\n")
+            code, out = check(path)
+        self.assertEqual(code, 0, out)
+        self.assertIn("main.cfg:3: Group 'nosuchgroup' not found.", out)
+
+    def test_error_in_a_member_list_after_an_unknown_group(self):
+        self.assert_error_line({"main.cfg": self.HEAD + "\tuser u { member = nosuchgroup, regex-match-case = bogus }\n}\n"},
+                               "main.cfg", 3, "but got 'bogus'")
+
+    def test_error_in_a_file_included_in_a_member_list_after_an_unknown_group(self):
+        for block in ("user u", "group g"):
+            with self.subTest(block=block):
+                self.assert_error_line({"main.cfg": self.HEAD + "\t%s { member = nosuchgroup include = $TMP/inc.cfg }\n}\n" % block,
+                                        "inc.cfg": "\n\tbogus\n"},
+                                       "inc.cfg", 2, "but got 'bogus'")
+
+    def test_error_after_a_file_included_in_a_member_list_after_an_unknown_group(self):
+        self.assert_error_line({"main.cfg": self.HEAD + "\tuser u { member = nosuchgroup include = $TMP/inc.cfg\n\tbogus\n}\n",
+                                "inc.cfg": "}\n"},
+                               "main.cfg", 4, "but got 'bogus'")
+
+    def test_error_in_an_address_file(self):
+        self.assert_error_line({"main.cfg": self.HEAD + "\tdevice d { key = k address file = $TMP/addresses.txt }\n}\n",
+                                "addresses.txt": "10.0.0.1\nnonsense\n"},
+                               "addresses.txt", 2, "but got 'nonsense'")
+
     def test_unknown_keyword_after_blank_lines_and_comments(self):
         self.assert_error_line({"main.cfg": "\n# one\n" + self.HEAD + "\n\t# two\n\tbogus\n}\n"},
                                "main.cfg", 7, "but got 'bogus'")
@@ -342,6 +374,41 @@ class IntegerValues(unittest.TestCase):
                 code, out = self.parse(value)
                 self.assertGreater(code, 0, out)
                 self.assertIn(text, out)
+
+
+class NulEscape(unittest.TestCase):
+    """A NUL byte in the configuration (also from an escape) is a parse error: options used only the text before it."""
+
+    def parse(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "nul.cfg")
+            with open(path, "w") as f:
+                f.write("id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n%s\n}\n" % text)
+            return check(path)
+
+    def test_refused(self):
+        for text in (r'device nas { address = 127.0.0.1 key = "abc\000def" }', r'user alice { password login = clear "a\0b" }',
+                     r'device nas { address = 127.0.0.1 key = "abc\00" }', 'device nas { address = 127.0.0.1 key = "abc\x00def" }',
+                     'device nas { address = 127.0.0.1 key = "abc\\\x00def" }', 'device nas { address = 127.0.0.1 key = abc\x00def }',
+                     'device nas { address = 127.0.0.1 }\x00 unknown-keyword'):
+            with self.subTest(text=text):
+                code, out = self.parse(text)
+                self.assertGreater(code, 0, out)
+                self.assertIn("The configuration cannot contain a NUL byte", out)
+
+    def test_nul_as_the_last_byte_is_refused(self):
+        """Before, a NUL byte at the end of the file ended the text without a message."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "nul.cfg")
+            with open(path, "wb") as f:
+                f.write(b"id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n}\n\x00")
+            code, out = check(path)
+        self.assertGreater(code, 0, out)
+        self.assertIn("The configuration cannot contain a NUL byte", out)
+
+    def test_other_octal_escapes_are_accepted(self):
+        code, out = self.parse(r'device nas { address = 127.0.0.1 key = "a\001\0101\177" }')
+        self.assertEqual(code, 0, out)
 
 
 C7 = b"dsfd;kfoA,.iyewrkldJKDHSUBsgvca69834ncxv9873254k;fg87"
@@ -548,6 +615,102 @@ class EapConfigValidation(unittest.TestCase):
     @unittest.skipUnless("openssl" in features(), "the realm eap block needs an OpenSSL build")
     def test_max_sessions_below_one_is_rejected(self):
         self.assert_value_error("\t\tmax-sessions = 0", "EAP max-sessions must be positive")
+
+
+def nested(inner, levels, ops):
+    for i in range(levels):
+        inner = "(%s)%s" % (inner, ops[i % len(ops)])
+    return inner
+
+
+class PosixRegexSize(unittest.TestCase):
+    """A POSIX regex over the size limit of parse_regcomp() is a parse error at its line.
+
+    glibc regcomp() copies the item before each repetition. On origin/main the parser
+    accepted them (the largest took about 130 MB), but the deep nesting used up the stack.
+    """
+
+    HEAD = ErrorLine.HEAD
+    TOO_LARGE = {
+        "stacked repetitions": "a" + "+" * 17,
+        "nested repeated groups": nested("a", 17, "+"),
+        "optional in a loop": nested("a", 12, "?+"),
+        "one large count": "a{0,4000}",
+        "many alternatives": "|".join(["a"] * 1001),
+        "size 1001": "^ali(.{0,249}){0,4}$",
+        "deep nesting": "(" * 16000 + "a" + ")" * 16000,
+        "empty groups": "()" * 501,
+        "repeated empty group": "((()){0,250}){0,4}",
+    }
+    # regex text for regcomp(); script() doubles each backslash for the quoted string
+    TOO_MANY_ASSERTIONS = {
+        "17 anchors": "^" * 17,
+        "word boundaries": r"\b" * 9,
+        "optional characters between": r"\ba?" * 9,
+        "alternatives": r"(\b|\B|\<|\>|^|$)" * 3,
+        "wide alternation": r"\b(%s)" % "|".join([r"\b"] * 8),
+        "bounded repetition": r"(\b){0,9}",
+        "optional copies that start with an assertion": r"\b(\ba){0,8}",
+        "open count from zero": r"(\b\b\b\b\ba\b\b\b\b\b){0,}",
+        "optional copies after an anchor": "^(a?){0,16}",
+        "empty choices after an anchor": "^" + "(()|())" * 16,
+        "repeated group": r"(\b)*",
+        "repeated group with a character": r"(a\b|)*",
+        "one or more": "(^|a)+",
+        "open count": r"(\b|a){2,}",
+    }
+    ACCEPTED = {
+        "at the limit": "^al(.{0,249}){0,4}$",
+        "count": ".{0,255}",
+        "nested counts": "([0-9]{1,3}[.]){3}[0-9]{1,3}",
+        "manual": "[]<>/()|=[]+",
+        "optional group": "^(no[[:space:]])?shutdown[[:space:]]",
+        "100 names": "^(%s)$" % "|".join("user%02d" % i for i in range(100)),
+        "empty groups at the limit": "()" * 500,
+        "16 anchors": "^" * 16,
+        "8 word boundaries": r"\b" * 8,
+        "bounded repetition at the limit": r"(\b){0,8}",
+        "optional copies at the limit": "^(a?){0,15}",
+        "optional characters after an anchor": "^" + "a?" * 100,
+        "bounded count after an anchor": "^.{0,255}$",
+        "many short runs": r"(\b\B\b\B\b\B\b\Ba)" * 110,
+        "names with anchors": "|".join("^user%02d$" % i for i in range(100)),
+        "anchored group": "^(alice|bob)$",
+        "domain": r"^.*@example\.com$",
+        "word": r"\bshow\b",
+        "list item": "(^|,)admin(,|$)",
+        "word list": r"^(\bread[[:space:]]+|\bwrite[[:space:]]+|\badmin[[:space:]]+|\baudit[[:space:]]+)*$",
+        "repeated group with characters": r"(\ba|a\b)+",
+    }
+
+    def script(self, regexes):
+        return self.HEAD + "\tprofile p {\n\t\tscript {\n%s\t\t}\n\t}\n}\n" % "".join(
+            '\t\t\tif (user =~ "%s") permit\n' % r.replace("\\", "\\\\") for r in regexes)
+
+    def test_too_large(self):
+        for name, regex in self.TOO_LARGE.items():
+            with self.subTest(name):
+                ErrorLine.assert_error_line(self, {"main.cfg": self.script([regex])}, "main.cfg", 5, "too large")
+        for name, regex in self.TOO_MANY_ASSERTIONS.items():
+            with self.subTest(name):
+                ErrorLine.assert_error_line(self, {"main.cfg": self.script([regex])}, "main.cfg", 5,
+                                            "too large (more than 16 assertions or empty choices with no character between them)")
+
+    def test_mavis_modules(self):
+        for name, body in (("groups filter", '\tmavis module = groups {\n\t\tgroups filter = "%s"\n\t}\n'),
+                           ("module script", '\tmavis module = groups {\n\t\tscript in { if ($USER =~ "%s") { set $RESULT = NAK } }\n\t}\n')):
+            with self.subTest(name):
+                ErrorLine.assert_error_line(self, {"main.cfg": self.HEAD + body % self.TOO_LARGE["stacked repetitions"] + "}\n"},
+                                            "main.cfg", 4, "too large")
+
+    def test_accepted(self):
+        for name, regexes in [(n, [r]) for n, r in self.ACCEPTED.items()] + [("no budget", ["(a{0,250}){0,4}"] * 8)]:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "main.cfg")
+                with open(path, "w") as f:
+                    f.write(self.script(regexes))
+                code, out = check(path)
+                self.assertEqual(code, 0, out[-2000:])
 
 
 class OwnConfigs(unittest.TestCase):

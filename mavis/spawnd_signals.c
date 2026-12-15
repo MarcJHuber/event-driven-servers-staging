@@ -28,7 +28,7 @@ static void wait_for_servers(void)
 {
 #ifdef SIOCOUTQ
     for (int k = 0; k < 100; k++) {
-	int queued = 0;
+	int queued = spawnd_retired_unread();
 	for (int j = 0; j < common_data.servers_cur && !queued; j++)
 	    if (ioctl(spawnd_data.server_arr[j]->fn, SIOCOUTQ, &queued))
 		queued = 0;
@@ -39,21 +39,34 @@ static void wait_for_servers(void)
 #endif
 }
 
-static void terminate(struct spawnd_context *ctx __attribute__((unused)), int cur __attribute__((unused)))
+// the workers may die and get time to read their queues, then spawnd exits
+void spawnd_exit(int status)
 {
     struct scm_data sd = {.type = SCM_MAY_DIE };
     for (int j = 0; j < common_data.servers_cur; j++)
 	common_data.scm_send_msg(spawnd_data.server_arr[j]->fn, &sd, -1);
     wait_for_servers();
 
-    logmsg("SIGTERM: exiting");
     pid_unlink(&common_data.pidfile);
-    exit(EX_OK);
+    exit(status);
+}
+
+static void terminate(struct spawnd_context *ctx __attribute__((unused)), int cur __attribute__((unused)))
+{
+    logmsg("SIGTERM: exiting");
+    spawnd_exit(EX_OK);
 }
 
 // written by catchterm(), read by io_main(): terminate() runs outside the signal handler
 static int term_pipe[2] = { -1, -1 };
 static pid_t master_pid;
+
+// epoll_ctl() failed for the pipe: spawnd would not see SIGTERM
+static void term_pipe_error(struct spawnd_context *ctx __attribute__((unused)), int cur __attribute__((unused)))
+{
+    logmsg("cannot watch the termination pipe. Exiting.");
+    spawnd_exit(EX_OSERR);
+}
 
 // The signal can come while spawnd is in syslog() or malloc(): only async-signal-safe calls here.
 static void catchterm(int i)
@@ -98,11 +111,12 @@ static void catchhup(int i __attribute__((unused)))
     struct scm_data sd = {.type = SCM_MAY_DIE };
     for (int j = 0; j < common_data.servers_cur; j++)
 	common_data.scm_send_msg(spawnd_data.server_arr[j]->fn, &sd, -1);
+    // for a SIGTERM that ends the new image at once; a slower worker reads its kept socket later
     wait_for_servers();
 
     logmsg("SIGHUP: restarting");
     pid_unlink(&common_data.pidfile);
-    execve(common_data.progpath, common_data.argv, spawnd_keep_listeners());
+    execve(common_data.progpath, common_data.argv, spawnd_keep_sockets());
     exit(EX_OSERR);
 }
 
@@ -128,6 +142,7 @@ void spawnd_setup_signals()
     ctx->fn = term_pipe[0];
     io_register(common_data.io, ctx->fn, ctx);
     io_set_cb_i(common_data.io, ctx->fn, (void *) terminate);
+    io_set_cb_e(common_data.io, ctx->fn, (void *) term_pipe_error);
     io_set_i(common_data.io, ctx->fn);
 
     signal(SIGPIPE, SIG_IGN);

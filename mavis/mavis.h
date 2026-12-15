@@ -22,6 +22,7 @@
 #include <sys/types.h>
 #include <stdarg.h>
 #include <setjmp.h>
+#include <regex.h>
 
 #include "misc/sysconf.h"
 #include "misc/io.h"
@@ -348,14 +349,19 @@ struct sym {
     int len;			/* input buffer length */
     char *tin;			/* pointer to remaining input buffer */
     int tlen;			/* length of remaining input buffer */
-    jmp_buf env;		/* saved stack context for parse errors */
+    jmp_buf env;		/* jump target of parse errors: only the function that starts the parse sets it */
     int env_valid;
     struct token_chain *token_chain;
     struct sym *next;
     struct sym *parent;		/* a parser for text that parent read: parse errors go to parent */
+    size_t regex_budget;	/* for the POSIX regexes of a backend answer; 0: no limit */
+    size_t regex_used;
 };
 
 void parse_error(struct sym *, char *, ...)
+    __attribute__((format(printf, 2, 3)));
+/* reports as parse_error() does, and the parse goes on */
+void parse_error_continue(struct sym *, char *, ...)
     __attribute__((format(printf, 2, 3)));
 void parse_error_expect(struct sym *, ...);
 enum token parse_permission(struct sym *);
@@ -487,6 +493,10 @@ size_t ememcpy(char *, char *, size_t, size_t);
 
 int sym_normalize_cond_start(struct sym *, struct sym **);
 void sym_child_free(struct sym *);
+
+#define REGEX_POSIX_SIZE_MAX 1000
+#define REGEX_POSIX_BUDGET (4 * REGEX_POSIX_SIZE_MAX * REGEX_POSIX_SIZE_MAX)
+void parse_regcomp(struct sym *, regex_t *, int);
 
 struct mavis_cond_multi {
     int n;

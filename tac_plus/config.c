@@ -1207,7 +1207,7 @@ int parse_user_profile_fmt(struct sym *sym, tac_user * user, char *fmt, ...)
     }
     va_end(ap);
     sym->in = sym->tin = s;
-    sym->len = sym->tlen = l;
+    sym->len = sym->tlen = l - 1;	// without the terminating NUL: sym_getchar() refuses a NUL
     return parse_user_profile(sym, user);
 }
 
@@ -3052,7 +3052,7 @@ int parse_user_profile_list(struct sym *sym, tac_user * user, enum token attribu
 {
     char *s = Xstrdup(list), *rest, *v;
     sym->in = sym->tin = s + strlen(s);
-    sym->len = sym->tlen = 1;
+    sym->len = sym->tlen = 0;
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
 	free(s);
@@ -3900,14 +3900,8 @@ static enum tac_acl_type parse_regex(struct sym *sym, tac_user * user, void **rp
 #endif
     }
     *rptr = mem_alloc(user->mem, sizeof(regex_t));
-    errcode = regcomp((regex_t *) * rptr, sym->buf, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
-    if (errcode) {
-	char e[160];
-	regerror(errcode, (regex_t *) * rptr, e, sizeof(e));
-	parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
-	mem_free(user->mem, rptr);
-    } else
-	mem_add_free(user->mem, free_regex, *rptr);
+    parse_regcomp(sym, (regex_t *) * rptr, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
+    mem_add_free(user->mem, free_regex, *rptr);
     tac_sym_get(sym);
     return T_regex_posix;
 }
@@ -3931,12 +3925,7 @@ static enum tac_acl_type parse_aclregex(struct sym *sym, struct acl_element *ae)
 #endif
     }
     ae->blob.r = calloc(1, sizeof(regex_t));
-    errcode = regcomp(ae->blob.r, sym->buf, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
-    if (errcode) {
-	char e[160];
-	regerror(errcode, ae->blob.r, e, sizeof(e));
-	parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
-    }
+    parse_regcomp(sym, ae->blob.r, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
     tac_sym_get(sym);
     return T_regex_posix;
 }
@@ -5203,12 +5192,8 @@ static struct mavis_cond *tac_script_cond_parse_r(tac_user * u, struct sym *sym)
 #endif
 	    }
 	    m->s.rhs = mem_alloc(mem, sizeof(regex_t));
-	    errcode = regcomp((regex_t *) m->s.rhs, sym->buf, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
-	    if (errcode) {
-		char e[160];
-		regerror(errcode, (regex_t *) m->s.rhs, e, sizeof(e));
-		parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
-	    } else if (u)
+	    parse_regcomp(sym, (regex_t *) m->s.rhs, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
+	    if (u)
 		mem_add_free(u->mem, free_regex, m->s.rhs);
 	    tac_sym_get(sym);
 	    return p ? p : m;

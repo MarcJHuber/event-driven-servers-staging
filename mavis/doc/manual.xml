@@ -401,6 +401,7 @@ id = ftpd {
           <para>A module typically either acknowledges an request (user found/authenticated), rejects it (bad passsword) or handles the request on to the next module (the "user not found" case). This directives allows for overriding that verdict. Defaults are:</para>
           <screen xml:space="preserve">action error = reject       # reject request
 action not-found = continue # continue with next MAVIS module, if any</screen>
+          <para>A module that answers later (<literal>external</literal>, <literal>external-mt</literal>) with <literal>action not-found = reject</literal> does not get the result NFD of an earlier module. Its <literal>script in</literal> does not see that result either. Thus <literal>reject</literal> applies only to the NFD answer of the module itself. An NFD that its <literal>script in</literal> sets is such an answer. When the module gives the request on without a result, the next module decides. When its <literal>script in</literal> ends with <literal>skip</literal> or <literal>return</literal> and sets no result, the request keeps the earlier NFD.</para>
         </listitem>
       </itemizedlist>
       <para>The following modules are included in the distribution.</para>
@@ -669,6 +670,11 @@ cache expire FTP = 0</screen>
         failure, and so does a group name of <literal>resolve gids</literal> that the list cannot carry. libmavis
         makes such an answer a failure too (<literal>RESULT</literal> is <literal>NAK</literal>): a script of a module
         does not run on it, and the <emphasis>groups</emphasis> module does not filter it.</para>
+        <para>A <literal>TACMEMBER</literal>, <literal>SSHKEY</literal>, <literal>SSHKEYHASH</literal> or
+        <literal>SSHKEYID</literal> value of 65535 bytes or more makes the answer a failure in tac_plus-ng too. An
+        <literal>ERR</literal> user answer that tac_plus-ng gets with a malformed list or such a value stays a
+        backend error. The session does not keep the attributes of that answer, and tac_plus-ng does not use its
+        <literal>USER_RESPONSE</literal>.</para>
         <para>An answer has one line for each attribute: the attribute number, a blank and the value. A backend
         writes a LF in a value as a CR.</para>
         <para>tac_plus-ng uses the user data of an answer only if <literal>RESULT</literal> is
@@ -1711,6 +1717,28 @@ id = ftpd {
           </para>
           <para>Exact match. Enclose <emphasis>regex</emphasis> in
           <literal>/</literal> for PCRE.</para>
+          <para>A POSIX <emphasis>regex</emphasis> has a size limit of 1000
+          and at most 100 levels of groups. Each character, bracket expression
+          and <literal>|</literal> has the size 1. An empty group
+          (<literal>()</literal>) has the size 2. A repetition multiplies the
+          size of the item before it: <literal>?</literal>,
+          <literal>*</literal> and <literal>+</literal> by 2,
+          <literal>{</literal><emphasis>n</emphasis><literal>,</literal><emphasis>m</emphasis><literal>}</literal>
+          by <emphasis>m</emphasis>, but by 2 at least. Assertions
+          (<literal>^</literal>, <literal>$</literal>, <literal>\b</literal>,
+          <literal>\B</literal>, <literal>\&lt;</literal>,
+          <literal>\&gt;</literal>, <literal>\`</literal> and
+          <literal>\'</literal>) have one more limit. For each assertion, the
+          parser counts the assertion itself and the assertions and empty
+          choices (choices of two ways that can both match the empty string)
+          that it can reach with no character between them.
+          <literal>\b</literal> and <literal>\B</literal> count 2, the others
+          count 1, and the count must not be more than 16. A repetition with
+          no upper limit of a group that has an assertion and can match the
+          empty string is not permitted. A larger
+          <emphasis>regex</emphasis> causes a parse error. The same limit
+          applies to the POSIX regular expressions of the
+          <literal>groups</literal> module.</para>
         </listitem>
         <listitem>
           <para>

@@ -121,6 +121,29 @@ static int fixup_result(mavis_ctx * mcx, av_ctx ** ac, int result)
 }
 #endif
 
+#ifdef MAVIS_ANSWERS_LATER
+// a module that answers later: "action not-found = reject" applies to its own NFD, so it does not get an earlier one
+static int hide_earlier_notfound(mavis_ctx * mcx, av_ctx * ac)
+{
+    char *avres = av_get(ac, AV_A_RESULT);
+    if (mcx->action_notfound == S_reject && avres && !strcmp(avres, AV_V_RESULT_NOTFOUND)) {
+	av_unset(ac, AV_A_RESULT);
+	return 1;
+    }
+    return 0;
+}
+
+// the module did not run (script in: skip or return): the earlier NFD stays, unless the script set a result
+static void restore_earlier_notfound(int hidden, av_ctx * ac)
+{
+    if (hidden && !av_get(ac, AV_A_RESULT))
+	av_set(ac, AV_A_RESULT, AV_V_RESULT_NOTFOUND);
+}
+#else
+#define hide_earlier_notfound(mcx, ac) 0
+#define restore_earlier_notfound(hidden, ac) (void) (hidden)
+#endif
+
 static int Mavis_send(mavis_ctx * mcx, av_ctx ** ac)
 {
     DebugIn(DEBUG_MAVIS);
@@ -129,12 +152,15 @@ static int Mavis_send(mavis_ctx * mcx, av_ctx ** ac)
     enum token script_verdict = S_unknown;
 
     if (!current_module) {
+	int hidden = hide_earlier_notfound(mcx, *ac);	// before "script in", so that an NFD of the script stays
 	if (mcx->script_in) {
 	    script_verdict = mavis_script_eval(mcx, *ac, mcx->script_in);
 	    switch (script_verdict) {
 	    case S_skip:
+		restore_earlier_notfound(hidden, *ac);
 		break;
 	    case S_return:
+		restore_earlier_notfound(hidden, *ac);
 		if (mcx->script_out)
 		    mavis_script_eval(mcx, *ac, mcx->script_out);
 		DebugOut(DEBUG_MAVIS);
@@ -156,6 +182,10 @@ static int Mavis_send(mavis_ctx * mcx, av_ctx ** ac)
     if (current_module && !strcmp(mcx->identifier, current_module)) {
 	result = mcx->last_result;
 	av_unset(*ac, AV_A_CURRENT_MODULE);
+#if defined(HAVE_mavis_send_in) || defined(HAVE_mavis_recv_out) || defined(HAVE_mavis_recv_in)
+	if (result == MAVIS_DOWN)	// the answer of an external module: "action not-found = reject" as in send_in
+	    result = fixup_result(mcx, ac, result);
+#endif
     }
 
     if (result == MAVIS_DOWN && mcx->down && *ac)

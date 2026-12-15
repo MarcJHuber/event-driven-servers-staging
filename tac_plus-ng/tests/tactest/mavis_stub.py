@@ -50,11 +50,15 @@ State, all keys optional:
                         "sshkey": str, "gid": str, "gids": str, "mustchange": bool,
                         "new_password": str, "challenge": str,
                         "profile": the user profile (AV_A_TACPROFILE) as it is,
+                        "non_ack": {"member", "memberof", "sshkey": the list
+                                    as it is, for a NAK or ERROR answer},
                         "expiry": the password expiry, seconds since the epoch}}
   hosts         {address: the host profile (AV_A_TACPROFILE) as it is}
-  result        {key: "ACK" | "NAK" | "NOTFOUND" | "ERROR"}; the first of
+  result        {key: "ACK" | "NAK" | "NOTFOUND" | "ERROR" | "ACK_DOWN"}; the first of
                 "<user>:<TYPE>", "<user>", "<TYPE>", "*" decides, TYPE
-                being the MAVIS request type (AUTH, INFO, CHPW, ...)
+                being the MAVIS request type (AUTH, INFO, CHPW, ...);
+                ACK_DOWN answers ACK and gives the request to the next
+                module (MAVIS_DOWN)
   dacls         {name: profile (AV_A_TACPROFILE)}: a DACL request for name
                 is ACK with that profile
   message       the user response (AV_A_USER_RESPONSE) of every answer
@@ -63,8 +67,8 @@ State, all keys optional:
                 test released that request (see release)
   double_write  answer every request a second time, once the test released
                 it, and journal that as result "again" (#228)
-  hold          answer the n-th request of a child only once the test
-                released that request (see release)
+  hold          answer the n-th request of a child (or each n of a list)
+                only once the test released that request (see release)
   release       the number of the request (n in the journal) up to which a
                 child may go on with "hold", "quit" or "double_write"; Stub.release()
                 sets it. Until then the child waits, so the test decides when
@@ -86,7 +90,9 @@ password).
 Every request becomes one JSON line in the journal, written before the
 answer with a single write() to a file opened with O_APPEND (all
 children share it): pid, n (number of the request in this child), type,
-user, result, and caller_cap (null when absent). Never the password.
+user, realm, result, caller_cap (null when absent), in_result (the result
+that the request had from an earlier module, or null), in_member (the
+TACMEMBER that it had, or null). Never the password.
 """
 
 import json
@@ -94,7 +100,7 @@ import os
 import sys
 import time
 
-RESULTS = ("ACK", "NAK", "NOTFOUND", "ERROR")
+RESULTS = ("ACK", "NAK", "NOTFOUND", "ERROR", "ACK_DOWN")
 RELEASE_TIMEOUT = 60
 
 HERE = os.path.abspath(__file__)
@@ -196,6 +202,7 @@ def serve(libdir):
         "NAK": (M.MAVIS_FINAL, M.AV_V_RESULT_FAIL),
         "ERROR": (M.MAVIS_FINAL, M.AV_V_RESULT_ERROR),
         "NOTFOUND": (M.MAVIS_DOWN, M.AV_V_RESULT_NOTFOUND),
+        "ACK_DOWN": (M.MAVIS_DOWN, M.AV_V_RESULT_OK),
     }
     n = 0
     while True:
@@ -204,6 +211,7 @@ def serve(libdir):
         state = _load(state_path)
         av = d.av_pairs
         user, tactype = av.get(M.AV_A_USER, ""), av.get(M.AV_A_TACTYPE, "")
+        realm = av.get(M.AV_A_REALM, "")
         known = state.get("users", {}).get(user)
         host = state.get("hosts", {}).get(user) if tactype == "HOST" else None
         result = _forced(state, user, tactype)
@@ -220,11 +228,12 @@ def serve(libdir):
         new_ok = None
         if tactype == "CHPW" and known and "new_password" in known:
             new_ok = av.get(M.AV_A_PASSWORD_NEW) == known["new_password"]
-            if result == "ACK" and not new_ok:
+            if result in ("ACK", "ACK_DOWN") and not new_ok:
                 result = "NAK"
         dying = state.get("exit") == n
-        entry = {"pid": os.getpid(), "n": n, "type": tactype, "user": user, "result": "exit" if dying else result,
-                 "caller_cap": av.get(M.AV_A_CALLER_CAP)}
+        entry = {"pid": os.getpid(), "n": n, "type": tactype, "user": user, "realm": realm, "result": "exit" if dying else result,
+                 "caller_cap": av.get(M.AV_A_CALLER_CAP), "in_result": av.get(M.AV_A_RESULT),
+                 "in_member": av.get(M.AV_A_TACMEMBER)}
         if new_ok is not None:
             entry["new_password"] = new_ok
         if state.get("env"):
@@ -232,11 +241,12 @@ def serve(libdir):
         os.write(journal, (json.dumps(entry) + "\n").encode())
         if dying:
             os._exit(0)
-        if result == "ACK" and host is not None:
+        ack = result in ("ACK", "ACK_DOWN")
+        if ack and host is not None:
             d.set_tacprofile(host)
-        if result == "ACK" and dacl is not None:
+        if ack and dacl is not None:
             d.set_tacprofile(dacl)
-        if result == "ACK" and known:
+        if ack and known:
             member = known.get("member")
             if member:
                 d.set_tacmember(member if isinstance(member, str) else ",".join('"%s"' % m for m in member))
@@ -258,8 +268,13 @@ def serve(libdir):
             d.password_mustchange(bool(known.get("mustchange")))
             if "expiry" in known:
                 d.set_expiry(known["expiry"])
+        non_ack = known.get("non_ack", {}) if known and result in ("NAK", "ERROR") else {}
+        for key, attribute in (("member", M.AV_A_TACMEMBER), ("memberof", M.AV_A_MEMBEROF), ("sshkey", M.AV_A_SSHKEY)):
+            if key in non_ack:
+                d.av_pairs[attribute] = non_ack[key]
         verdict, code = answers[result]
-        if state.get("hold") == n:
+        hold = state.get("hold")
+        if hold == n or (isinstance(hold, list) and n in hold):
             _wait_release(state_path, n)
         d.write(verdict, code, state.get("message"))
         if state.get("double_write"):

@@ -151,18 +151,33 @@ void init_common_data(void)
     logopen();
 }
 
-void parse_error(struct sym *sym, char *fmt, ...)
+static void parse_error_report(struct sym *sym, char *fmt, va_list ap)
 {
     char msg[2 * MAX_INPUT_LINE_LEN];
-    va_list ap;
 
-    va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);
-    va_end(ap);
 
     if (common_data.debugtty || common_data.debugstderr)
 	fprintf(stderr, "%.*s\n%s:%u: %s\n", sym->len - sym->tlen, sym->in, sym->filename, sym->line, msg);
     report_cfg_error(LOG_ERR, ~0, "%s:%u: %s", sym->filename, sym->line, msg);
+}
+
+void parse_error_continue(struct sym *sym, char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    parse_error_report(sym, fmt, ap);
+    va_end(ap);
+}
+
+void parse_error(struct sym *sym, char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    parse_error_report(sym, fmt, ap);
+    va_end(ap);
 
     for (;;) {
 	while (sym->next)
@@ -282,6 +297,9 @@ void parse(struct sym *sym, enum token sc)
     sym_get(sym);
 }
 
+// each user of sym->buf sees it as a C string, so a NUL would silently cut the value
+#define NUL_IN_TEXT "The configuration cannot contain a NUL byte."
+
 static void sym_getchar(struct sym *sym)
 {
     if (sym->tlen < 1) {
@@ -298,6 +316,8 @@ static void sym_getchar(struct sym *sym)
 	if (!(*sym->tin & 0x80)) {
 	    sym->ch[0] = *sym->tin++;
 	    sym->tlen--;
+	    if (!sym->ch[0])
+		parse_error(sym, NUL_IN_TEXT);
 	    return;
 	}
 	if (sym->tlen > 1 && ((*sym->tin & 0xE0) == 0xC0) && (*(sym->tin + 1) & 0xC0) == 0x80)
@@ -529,6 +549,8 @@ static void getsym(struct sym *sym)
 			    report_cfg_error(LOG_INFO, ~0, "Unknown escape sequence '\\%c'", scc);
 			continue;
 		    }
+		    if (!sc)
+			parse_error(sym, NUL_IN_TEXT);
 		    buf_add(sym, sc);
 		    continue;
 		}
@@ -2011,6 +2033,228 @@ void sym_child_free(struct sym *sym)
     free(sym);
 }
 
+#define REGEX_POSIX_DEPTH_MAX 100
+
+static unsigned long regex_posix_count(const char **s)
+{
+    unsigned long c = 0;
+    for (; isdigit((unsigned char) **s); (*s)++)
+	if (c <= REGEX_POSIX_SIZE_MAX)
+	    c = 10 * c + (unsigned long) (**s - '0');
+    return c;
+}
+
+// The ']' that ends the bracket expression at s, or the end of the string.
+static const char *regex_posix_bracket_end(const char *s)
+{
+    s++;
+    if (*s == '^')
+	s++;
+    if (*s == ']')
+	s++;
+    for (; *s && *s != ']'; s++)
+	if (*s == '[' && (s[1] == ':' || s[1] == '=' || s[1] == '.')) {
+	    const char *e = s + 2;
+	    while (*e && !(e[0] == s[1] && e[1] == ']'))
+		e++;
+	    if (!*e)
+		return e;
+	    s = e + 1;
+	}
+    return s;
+}
+
+// glibc regcomp() copies the nodes after an assertion for each path and set of conditions with no character between
+#define REGEX_POSIX_ASSERT_MAX 16
+
+// The assertions, and the choices of two ways that both match the empty string, with no character between them.
+// Each sum stops at REGEX_POSIX_ASSERT_MAX + 1.
+struct regex_run {
+    int entry;			// the assertions and empty choices that the start of the item reaches
+    int exit;			// the largest reach of an assertion that gets to the end of the item, 0 for none
+    int worst;			// the largest reach of an assertion in the item
+    int empty;			// the item can match the empty string
+};
+
+static int regex_run_add(int a, int b)
+{
+    return a + b > REGEX_POSIX_ASSERT_MAX ? REGEX_POSIX_ASSERT_MAX + 1 : a + b;
+}
+
+static int regex_run_max(int a, int b)
+{
+    return a > b ? a : b;
+}
+
+static struct regex_run regex_run_cat(struct regex_run a, struct regex_run b)
+{
+    int through = a.exit ? regex_run_add(a.exit, b.entry) : 0;
+    struct regex_run r;
+    r.entry = a.empty ? regex_run_add(a.entry, b.entry) : a.entry;
+    r.exit = b.empty ? regex_run_max(b.exit, through) : b.exit;
+    r.worst = regex_run_max(regex_run_max(a.worst, b.worst), through);
+    r.empty = a.empty && b.empty;
+    return r;
+}
+
+static struct regex_run regex_run_alt(struct regex_run a, struct regex_run b)
+{
+    struct regex_run r;
+    r.entry = regex_run_add(regex_run_add(a.entry, b.entry), a.empty && b.empty);
+    r.exit = regex_run_max(a.exit, b.exit);
+    r.worst = regex_run_max(a.worst, b.worst);
+    r.empty = a.empty || b.empty;
+    return r;
+}
+
+// x{lo,hi} as glibc builds it: lo copies, then hi - lo nested optional copies, ((x? x)? x)?. With no upper limit,
+// lo copies and a loop, which reaches one copy from its start and the next copy from its end: (x x)?
+static struct regex_run regex_run_rep(struct regex_run x, unsigned long lo, unsigned long hi, int open)
+{
+    const struct regex_run empty = {.empty = 1 };
+    struct regex_run r = empty, o = empty;
+    for (unsigned long i = 0; i < lo; i++)
+	r = regex_run_cat(r, x);
+    if (open)
+	o = regex_run_alt(regex_run_cat(x, x), empty);
+    else
+	for (unsigned long i = lo; i < hi; i++)
+	    o = regex_run_alt(regex_run_cat(o, x), empty);
+    return regex_run_cat(r, o);
+}
+
+// An estimate of the automaton of glibc regcomp(), which copies the item before a repetition; its memory grows with
+// the square of this size. Each item and '|' count 1, an empty group 2, and a repetition multiplies the item before it.
+// *assertions is the largest struct regex_run sum that one assertion reaches.
+static size_t regex_posix_size(const char *s, int *assertions)
+{
+    size_t total[REGEX_POSIX_DEPTH_MAX + 1] = { 0 }, last[REGEX_POSIX_DEPTH_MAX + 1] = { 0 }, n = 0;
+    struct regex_run alt[REGEX_POSIX_DEPTH_MAX + 1], seq[REGEX_POSIX_DEPTH_MAX + 1], item[REGEX_POSIX_DEPTH_MAX + 1];
+    const struct regex_run empty = {.empty = 1 };
+    int depth = 0;
+
+    *assertions = 0;
+    alt[0] = (struct regex_run) { 0 };
+    seq[0] = item[0] = empty;
+    for (; *s && n <= REGEX_POSIX_SIZE_MAX; s++) {
+	unsigned long w = 0, lo = 1, hi = 2;
+	int open = 1, weight = 0;
+	switch (*s) {
+	case '(':
+	    if (depth == REGEX_POSIX_DEPTH_MAX)
+		return REGEX_POSIX_SIZE_MAX + 1;
+	    depth++;
+	    total[depth] = last[depth] = 0;
+	    alt[depth] = (struct regex_run) { 0 };
+	    seq[depth] = item[depth] = empty;
+	    continue;
+	case ')':
+	    if (!depth)
+		break;
+	    depth--;
+	    if (!total[depth + 1])	// with REG_NOSUB, glibc keeps the open and close nodes of an empty group only
+		total[depth + 1] = 2, n += 2;
+	    last[depth] = total[depth + 1];
+	    total[depth] += last[depth];
+	    seq[depth] = regex_run_cat(seq[depth], item[depth]);
+	    item[depth] = regex_run_alt(alt[depth + 1], regex_run_cat(seq[depth + 1], item[depth + 1]));
+	    continue;
+	case '|':
+	    total[depth]++, n++;
+	    last[depth] = 0;
+	    alt[depth] = regex_run_alt(alt[depth], regex_run_cat(seq[depth], item[depth]));
+	    seq[depth] = item[depth] = empty;
+	    continue;
+	case '{':
+	    {
+		const char *e = s + 1;
+		lo = hi = regex_posix_count(&e);
+		open = 0;
+		if (*e == ',') {
+		    e++;
+		    open = !isdigit((unsigned char) *e);
+		    hi = open ? (lo ? lo + 1 : 2) : regex_posix_count(&e);
+		}
+		if (*e != '}')
+		    break;
+		s = e;
+	    }
+	    /* FALLTHROUGH */
+	case '*':
+	case '?':
+	case '+':
+	    if (*s == '*' || *s == '?')
+		lo = 0;
+	    if (*s == '?')
+		hi = 1, open = 0;
+	    w = hi < 2 ? 2 : (hi > REGEX_POSIX_SIZE_MAX ? REGEX_POSIX_SIZE_MAX + 1 : hi);
+	    n += last[depth] * (w - 1);
+	    total[depth] += last[depth] * (w - 1);
+	    last[depth] *= w;
+	    if (open && item[depth].empty && item[depth].worst)	// no limit for the count of assertions
+		item[depth].worst = REGEX_POSIX_ASSERT_MAX + 1;
+	    else {
+		hi = hi > REGEX_POSIX_SIZE_MAX ? REGEX_POSIX_SIZE_MAX + 1 : hi;
+		item[depth] = regex_run_rep(item[depth], lo > hi ? hi : lo, hi, open);
+	    }
+	    continue;
+	case '\\':
+	    if (s[1])
+		s++;
+	    if (*s == 'b' || *s == 'B')	// glibc makes two assertions of it
+		weight = 2;
+	    else if (*s == '<' || *s == '>' || *s == '`' || *s == '\'')
+		weight = 1;
+	    break;
+	case '^':
+	case '$':
+	    weight = 1;
+	    break;
+	case '[':
+	    s = regex_posix_bracket_end(s);
+	    if (!*s)
+		return n;	// regcomp() reports it
+	    break;
+	}
+	total[depth]++, n++;
+	last[depth] = 1;
+	seq[depth] = regex_run_cat(seq[depth], item[depth]);
+	item[depth] = (struct regex_run) {.entry = weight,.exit = weight,.worst = weight,.empty = weight > 0 };
+    }
+    if (!depth)
+	*assertions = regex_run_alt(alt[0], regex_run_cat(seq[0], item[0])).worst;
+    return n;
+}
+
+// regcomp() for the parser: a parse error for a regex that is wrong, too large, or past the budget of the text
+void parse_regcomp(struct sym *sym, regex_t *r, int cflags)
+{
+    struct sym *top = sym;
+    while (top->parent)
+	top = top->parent;
+
+    int assertions;
+    size_t size = regex_posix_size(sym->buf, &assertions);
+    if (size > REGEX_POSIX_SIZE_MAX)
+	parse_error(sym, "In regular expression '%s': too large (more than %d items or %d levels of groups)", sym->buf,
+		    REGEX_POSIX_SIZE_MAX, REGEX_POSIX_DEPTH_MAX);
+    if (assertions > REGEX_POSIX_ASSERT_MAX)
+	parse_error(sym, "In regular expression '%s': too large (more than %d assertions or empty choices with no character between them)", sym->buf,
+		    REGEX_POSIX_ASSERT_MAX);
+    if (top->regex_budget) {
+	if (size * size > top->regex_budget - top->regex_used)
+	    parse_error(sym, "In regular expression '%s': the regular expressions of the backend answer are too large in total", sym->buf);
+	top->regex_used += size * size;
+    }
+
+    int errcode = regcomp(r, sym->buf, cflags);
+    if (errcode) {
+	char e[160];
+	regerror(errcode, r, e, sizeof(e));
+	parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
+    }
+}
+
 int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 {
     if (sym->code == S_leftbra) {
@@ -2255,12 +2499,7 @@ static struct mavis_cond *mavis_cond_parse_r(struct sym *sym, mem_t *mem)
 #endif
 	    }
 	    m->s.rhs = calloc(1, sizeof(regex_t));
-	    errcode = regcomp((regex_t *) m->s.rhs, sym->buf, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
-	    if (errcode) {
-		char e[160];
-		regerror(errcode, (regex_t *) m->s.rhs, e, sizeof(e));
-		parse_error(sym, "In regular expression '%s': %s", sym->buf, e);
-	    }
+	    parse_regcomp(sym, (regex_t *) m->s.rhs, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
 	    m->s.rhs_txt = strdup(sym->buf);
 	    sym_get(sym);
 	    return p ? p : m;

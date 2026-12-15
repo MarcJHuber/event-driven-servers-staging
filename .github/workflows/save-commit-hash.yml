@@ -39,6 +39,7 @@ jobs:
       - name: Build the manuals
         if: steps.docs.outputs.build == 'true'
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
           sudo apt-get -o Acquire::Retries=5 update
           sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends docbook-utils tidy lynx dblatex texlive-font-utils ghostscript tk xvfb xauth pandoc libpcre2-dev
           set -o pipefail

@@ -303,6 +303,24 @@ class BackendFailedWithFallback(DaemonTestCase):
         self.assertEqual(r.status_name, "FAIL", r)
 
 
+class NotFoundAction(DaemonTestCase):
+    """mavis_tacplus_passwd.pl (an external module) gives a user that it does not find on with NFD; the stub knows it."""
+
+    CONFIG = None
+
+    def test_action(self):
+        passwd = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_passwd.pl")
+        for action, status, asked in (("continue", "PASS", 1), ("reject", "FAIL", 0)):
+            with self.subTest(action=action):
+                d = self.start_daemon(f'\tmavis module = external {{\n\t\taction not-found = {action}\n'
+                                      f'\t\texec = "{shutil.which("perl")}" "perl" "{passwd}"\n\t}}\n'
+                                      + Stub.module() + BACKEND + PERMIT)
+                Stub(d).set(users={"nosuchuser": {"password": "stubpw"}})
+                with d.connect() as c:
+                    r = c.pap("nosuchuser", "stubpw")
+                self.assertEqual((r.status_name, Stub(d).count("AUTH")), (status, asked), r)
+
+
 class Fallback(DaemonTestCase):
     """#98: after an ERROR from the backend a fallback-only user logs in with the local password.
 
@@ -581,6 +599,200 @@ class Cache(DaemonTestCase):
     def test_authorization_asks_the_backend_without_cache(self):
         """The control: with "mavis cache timeout = 0" (the harness default) authorization sends INFO."""
         self.assertEqual([e["type"] for e in self.login_then_authorize(config.BASE)], ["INFO"])
+
+
+RADIUS_NAS = """
+	include = "%s"
+	device radius-nas {
+		address = %s
+		radius.key = %s
+	}
+""" % (os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg"), DACL_NAS, DACL_SECRET)
+
+
+def download_dacl_at(test, listener):
+    """A dACL download of demoacl from DACL_NAS; the code and the Cisco AV pairs of the answer."""
+    event = b"aaa:event=acl-download"
+    r = test.radius(DACL_SECRET, listener=listener, source=DACL_NAS).access_request(
+        "#ACSACL#demoacl-00000000", "", message_authenticator=True,
+        attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", CISCO_VENDOR, 1, len(event) + 2) + event)])
+    return r.code_name, b"".join(r.get(VENDOR_SPECIFIC) or [])
+
+
+@needs_loopback_net
+class RealmAttributeOfTheSession(DaemonTestCase):
+    """The REALM attribute names the session realm, also when a parent realm has the module."""
+
+    UDP = True
+    LISTEN = {"lab": "realm = lab", "labudp": "protocol = UDP realm = lab"}
+    CONFIG = RADIUS_NAS + Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	realm lab { }
+"""
+
+    def test_user_query(self):
+        stub = Stub(self.daemon)
+        stub.set(users={"alice": {"password": "pw"}})
+        self.assertEqual(self.connect(listener="lab").ascii_login("alice", "pw").status_name, "PASS")
+        self.assertEqual([e["realm"] for e in stub.requests("AUTH")], ["lab"])
+
+    def test_dacl_query(self):
+        stub = Stub(self.daemon)
+        stub.set(dacls={"demoacl": '{ data = "%s" }' % DACL_ACE})
+        self.assertEqual(download_dacl_at(self, "labudp")[0], "Access-Accept")
+        self.assertEqual([e["realm"] for e in stub.requests("DACL")], ["lab"])
+
+
+class UserFilterOfTheSessionRealm(DaemonTestCase):
+    """A child realm without a module uses its own "mavis user filter"."""
+
+    LISTEN = {"lab": "realm = lab"}
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	acl nobob { if (user == bob) deny permit }
+	realm lab {
+		mavis user filter = nobob
+	}
+"""
+
+    def test_child_filter_stops_the_query(self):
+        stub = Stub(self.daemon)
+        stub.set(users={"bob": {"password": "pw"}})
+        self.assertEqual(self.connect(listener="lab").ascii_login("bob", "pw").status_name, "FAIL")
+        self.assertEqual(stub.requests("AUTH"), [])
+        self.assertEqual(self.connect().ascii_login("bob", "pw").status_name, "PASS")
+        self.assertEqual([e["realm"] for e in stub.requests("AUTH")], ["default"])
+
+
+
+class UserBackendOfTheSessionRealm(DaemonTestCase):
+    """The "user backend" setting of the session realm decides if an unknown user goes to the backend."""
+
+    CONFIG = None
+    LISTEN = {"lab": "realm = lab"}
+
+    def test_child_with_mavis_under_a_local_parent(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + PERMIT + """
+	user backend = local
+	realm lab {
+		user backend = mavis
+		login backend = mavis
+	}
+""", listen=self.LISTEN)
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": "pw"}})
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.ascii_login("bob", "pw").status_name, "PASS")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()], [("AUTH", "lab")])
+
+    def test_no_user_backend_setting_sends_no_query(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": "pw"}})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("bob", "pw").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", "pw").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.author("bob", ["service=shell", "cmd="]).status_name, "FAIL")
+        self.assertEqual(stub.requests(), [])
+
+
+@needs_loopback_net
+class HostLookupWithoutBackendAcl(DaemonTestCase):
+    """A MAVIS host lookup uses the module of the realm; "mavis backend acl" does not apply to it."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + PERMIT + """
+	device mavis6 {
+		address = 127.0.0.6
+		mavis backend = yes
+	}
+	user alice {
+		password pap = clear alicepw
+	}
+	acl byuser { if (user == alice) permit deny }
+	mavis backend acl = byuser
+"""
+
+    def test_host_lookup_with_a_user_acl(self):
+        stub = Stub(self.daemon)
+        stub.set(hosts={"127.0.0.6": "{ key = hostkey }"})
+        with self.daemon.connect(source="127.0.0.6", key="hostkey") as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        self.assertEqual([e["result"] for e in stub.requests(type="HOST")], ["ACK"])
+
+@needs_loopback_net
+class MavisDaclInTheSessionRealm(DaemonTestCase):
+    """A MAVIS dACL goes to the session realm and leaves a static dACL of a parent realm alone."""
+
+    UDP = True
+    LISTEN = {"child": "protocol = UDP realm = child"}
+    CONFIG = RADIUS_NAS + Stub.module(childs=(1, 1)) + """
+	mavis cache timeout = 120
+	dacl demoacl { data = "permit ip any any" }
+	realm child {
+		user backend = mavis
+		dacl childacl { data = "permit tcp any any" }
+	}
+"""
+
+    def test_parent_keeps_its_static_dacl(self):
+        stub = Stub(self.daemon)
+        stub.set(dacls={"demoacl": '{ data = "deny ip any any" }'})
+        code, vsa = download_dacl_at(self, "child")
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"deny ip any any", vsa)
+        code, vsa = download_dacl_at(self, None)
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"permit ip any any", vsa)
+        self.assertNotIn(b"deny ip any any", vsa)
+        # a NOTFOUND answer: the child uses its cached answer, not the static dACL of the parent
+        stub.set(dacls={})
+        code, vsa = download_dacl_at(self, "child")
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"deny ip any any", vsa)
+        self.assertEqual([(e["realm"], e["result"]) for e in stub.requests(type="DACL")],
+                         [("child", "ACK"), ("child", "NOTFOUND")])
+        # a new ACK answer replaces the cached answer, also for the next NOTFOUND answer
+        for dacls in ({"demoacl": '{ data = "permit udp any any" }'}, {}):
+            stub.set(dacls=dacls)
+            code, vsa = download_dacl_at(self, "child")
+            self.assertEqual(code, "Access-Accept")
+            self.assertIn(b"permit udp any any", vsa)
+            self.assertNotIn(b"deny ip any any", vsa)
+        # an ACK answer without a dACL removes the cached answer: the child gets the static dACL of the parent
+        stub.set(dacls={}, result={"DACL": "ACK"})
+        code, vsa = download_dacl_at(self, "child")
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"permit ip any any", vsa)
+        self.assertNotIn(b"permit udp any any", vsa)
+
+
+@needs_loopback_net
+class MavisDaclWithoutCache(DaemonTestCase):
+    """Without caching in the session realm, a MAVIS dACL applies only to its own download."""
+
+    UDP = True
+    LISTEN = {"child": "protocol = UDP realm = child"}
+    CONFIG = RADIUS_NAS + Stub.module(childs=(1, 1)) + """
+	mavis cache timeout = 120
+	dacl demoacl { data = "permit ip any any" }
+	realm child {
+		user backend = mavis
+		mavis cache timeout = 5
+	}
+"""
+
+    def test_notfound_gets_the_static_dacl_of_the_parent(self):
+        stub = Stub(self.daemon)
+        stub.set(dacls={"demoacl": '{ data = "deny ip any any" }'})
+        code, vsa = download_dacl_at(self, "child")
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"deny ip any any", vsa)
+        stub.set(dacls={})
+        code, vsa = download_dacl_at(self, "child")
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"permit ip any any", vsa)
+        self.assertNotIn(b"deny ip any any", vsa)
+        self.assertEqual([e["result"] for e in stub.requests(type="DACL")], ["ACK", "NOTFOUND"])
 
 
 class EnableAfterCacheExpiry(DaemonTestCase):
@@ -978,6 +1190,33 @@ class ProfileWithTrailingText(DaemonTestCase):
                 self.assertRejected(source="127.0.0.6", key="hostkey", msg="the daemon accepted the host")
 
 
+class ProfileMemberListAfterUnknownGroup(DaemonTestCase):
+    """An unknown group in a member list of a MAVIS profile is reported and the parse goes on.
+
+    A parse error after it, in the same list, must still make the profile invalid. Backend
+    text cannot include a file, so the include after an unknown group is a parse error too.
+    """
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT
+
+    def test_parse_error_after_an_unknown_group(self):
+        workers = self.daemon.workers()
+        stub = Stub(self.daemon)
+        # each case has its own group: the parser adds an unknown group to the realm
+        for attributes, parse_error in (({"member": '"nosuchgroup1"'}, False),
+                                        ({"profile": "{ member = nosuchgroup2 }"}, False),
+                                        ({"profile": "{ member = nosuchgroup3, regex-match-case = bogus }"}, True),
+                                        ({"profile": '{ member = nosuchgroup4 include = "/dev/null" }'}, True)):
+            with self.subTest(attributes=attributes):
+                stub.set(users={"alice": dict(password="pw", **attributes), "bob": {"password": "pw"}})
+                with self.connect() as other:
+                    r = self.connect().pap("alice", "pw")
+                    self.assertEqual((r.status_name, "error occurred while parsing your user profile" in r.server_msg),
+                                     ("FAIL" if parse_error else "PASS", parse_error), r)
+                    self.assertEqual(other.pap("bob", "pw").status_name, "PASS")
+        self.assertEqual(self.daemon.workers(), workers)
+
+
 # "naskey" and "enablepw", encrypted with the type6-key "demo"
 NASKEY_6 = r"KIXTPG^HRJ]FIdaO\IN]fRbFKaTAAB"
 ENABLEPW_6 = r"JGRZhS_TGAab^`ZXC]XKadGG]ihdiNAAB"
@@ -1330,6 +1569,68 @@ id = tac_plus-ng {
 """))
         self.assertGreater(code, 0, out)
         self.assertIn("Empty SSH key", out)
+
+
+class MalformedListOfANonAckAnswer(DaemonTestCase):
+    """An ERR answer with a malformed list stays a backend error; the session does not keep its attributes."""
+
+    CONFIG = None
+    MALFORMED = ({"sshkey": '"%s"' % ("A" * 0xffff)}, {"member": '"ops",'},
+                 {"memberof": '"cn=staff,dc=example" "cn=x,dc=example"'})
+
+    def test_backend_error_stays_an_error(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
+        stub = Stub(d)
+        for attributes in self.MALFORMED:
+            with self.subTest(attributes=attributes):
+                stub.set(users={"alice": {"password": "pw", "non_ack": attributes}}, result={"alice": "ERROR"},
+                         message="from the answer")
+                with d.connect() as c:
+                    self.assertEqual(c.ascii_login("alice", "pw").status_name, "ERROR")
+                # only the result of the answer applies: an authorization reply starts with the user response
+                r = d.connect().author("alice", ["service=shell", "cmd="])
+                self.assertEqual(r.status_name, "ERROR", r)
+                self.assertNotIn("from the answer", r.server_msg)
+
+    def test_backend_error_lets_the_fallback_user_in(self):
+        # the realm keeps the backend failure for 60 s: a daemon for each answer
+        for attributes in self.MALFORMED:
+            with self.subTest(attributes=attributes):
+                d = self.start_daemon(Fallback.POLICY)
+                stub = Stub(d)
+                stub.set(users={"alice": {"password": "pw", "non_ack": attributes}}, result={"*": "ERROR"})
+                with d.connect() as c:
+                    self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+                    self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS")
+                self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("alice", "ERROR")])
+
+    @needs_loopback_net
+    def test_error_answer_to_another_request_fails(self):
+        """An ERR answer without the TIMESTAMP of the request, with a long SSHKEY, fails "permit if-authenticated".
+
+        The SSHKEY only: the script does not run on an answer with a malformed TACMEMBER or MEMBEROF.
+        """
+        module = Stub.module(childs=(1, 1), script="\t\tscript out { unset $$TIMESTAMP }")
+        d = self.start_daemon(module + FAIL_CLOSED_POLICY)
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": "pw", "non_ack": self.MALFORMED[0]}}, result={"bob": "ERROR"})
+        r = d.connect(source="127.0.10.1").author("bob", ["service=shell", "cmd="], authen_method=5)
+        self.assertEqual(r.status_name, "FAIL")
+        self.assertEqual([e["result"] for e in stub.requests()], ["ERROR"])
+
+    def test_session_user_does_not_get_the_list(self):
+        """The ERR answer with a malformed MEMBEROF does not replace the INFO answer of the session-specific user."""
+        log = 'log memberof { destination = "$tmp/memberof.log" authentication format = "$${user} memberof=[$${memberof}]" }\n'
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis prefetch")
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + backend + log + "\tauthentication log = memberof\n" + PERMIT)
+        Stub(d).set(users={"alice": {"password": "pw", "profile": "{ password login = mavis }",
+                                     "memberof": '"cn=staff,dc=example"',
+                                     "non_ack": {"memberof": '"cn=staff,dc=example" "cn=x,dc=example"'}}},
+                    result={"alice:AUTH": "ERROR"})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "pw").status_name, "ERROR")
+        line = d.wait_log("memberof", "alice memberof=").splitlines()[-1]
+        self.assertTrue(line.endswith(' alice memberof=["cn=staff,dc=example"]'), line)
 
 
 class MalformedMemberofMfa(DaemonTestCase):
@@ -3700,6 +4001,98 @@ class SetenvType6Mt(DaemonTestCase):
     def test_type6_value_with_a_wrong_key_is_reported(self):
         self.assertEqual(self.child_env(TYPE6_ALICEPW, key="other"), {"TACTEST_SECRET": TYPE6_ALICEPW, "TACTEST_PLAIN": "next"})
         self.assertIn("setenv TACTEST_SECRET: " + WRONG_KEY, startup_messages(self.started))
+
+
+def regex_script(regexes):
+    return "script { %s }" % " ".join('if (user =~ "%s") permit' % r.replace("\\", "\\\\") for r in regexes)
+
+
+# counts stay at most 255: musl regcomp() refuses larger ones (RE_DUP_MAX)
+# each has the size 1000 (the limit of one regex), and 4 * 1000^2 is the budget of one answer
+REGEXES_AT_THE_LIMITS = ["^al(.{0,249}){0,4}$"] + ["(a{0,250}){0,4}"] * 3
+# size 1000 each, as costly as a{0,999}: glibc regcomp() uses 8 MB for each; the first 4 are in the budget
+REGEXES_OVER_THE_BUDGET = ["((a?){0,250}){0,2}"] * 24
+
+
+@needs_loopback_net
+@unittest.skipUnless(LINUX, "the memory of the worker is read from /proc")
+class PosixRegexSize(DaemonTestCase):
+    """glibc regcomp() copies the item before each repetition and keeps its tables while the regex lives.
+
+    A POSIX regex of a MAVIS profile went to regcomp() without a limit: each
+    stacked repetition operator doubled the memory of the worker, each regex of
+    the answer added its own tables, and deeply nested groups used up the stack.
+    """
+
+    CONFIG = None
+    STACKED = ["a" + "+" * 17]                  # origin/main, gcc: the worker grows by 84 MB
+    MANY = REGEXES_OVER_THE_BUDGET
+    NESTED = ["(" * 16000 + "a" + ")" * 16000]  # origin/main: the worker stops
+    EMPTY_GROUPS = ["()" * 2000]                # size 0 before the fix: the worker grows by 63 MB
+    ASSERTIONS = [r"\b" * 32]                   # size 32 before the fix: the worker grows by 61 MB
+    REPEATED_ASSERTIONS = [r"(\b)*" * 10]       # size 20 before the fix: 0.45 s of CPU for each parse
+    OPTIONAL_COPIES = ["^(a?){0,200}"]          # size 401 before the fix: the worker grows by 47 MB
+
+    def start(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + """
+	device mavis6 {
+		address = 127.0.0.6
+		mavis backend = yes
+	}
+""" + PERMIT)
+        return d, Stub(d)
+
+    def pap(self, d, stub, body):
+        stub.set(users={"alice": {"password": "pw", "profile": "{ profile { %s } }" % body}})
+        return self.connect(d).pap("alice", "pw").status_name
+
+    def assert_refused(self, regexes, growth_kb=16 * 1024):
+        d, stub = self.start()
+        parse_error = self.pap(d, stub, "bogus")
+        self.assertEqual(self.pap(d, stub, regex_script(["^ali"])), "PASS")
+        before = d.worker_peak_kb()
+        status = self.pap(d, stub, regex_script(regexes))
+        grown = d.worker_peak_kb() - before
+        self.assertLess(grown, growth_kb, "the worker grew by %d kB" % grown)
+        self.assertEqual(status, parse_error)
+        self.assertEqual(self.pap(d, stub, regex_script(["^ali"])), "PASS")
+
+    def test_stacked_repetitions(self):
+        self.assert_refused(self.STACKED)
+
+    def test_many_regexes_in_one_answer(self):
+        self.assert_refused(self.MANY, growth_kb=96 * 1024)
+
+    def test_deeply_nested_groups(self):
+        self.assert_refused(self.NESTED)
+
+    def test_empty_groups(self):
+        self.assert_refused(self.EMPTY_GROUPS)
+
+    def test_assertions(self):
+        self.assert_refused(self.ASSERTIONS)
+
+    def test_repeated_assertion_groups(self):
+        self.assert_refused(self.REPEATED_ASSERTIONS)
+
+    def test_optional_copies_after_an_anchor(self):
+        self.assert_refused(self.OPTIONAL_COPIES)
+
+    def test_assertions_at_the_limit(self):
+        d, stub = self.start()
+        self.assertEqual(self.pap(d, stub, regex_script([r"\b" * 8, "^" * 16, r"(\b){0,8}ali", "^(a?){0,15}"])), "PASS")
+
+    def test_regexes_at_the_limits(self):
+        d, stub = self.start()
+        self.assertEqual(self.pap(d, stub, regex_script(REGEXES_AT_THE_LIMITS)), "PASS")
+
+    def test_host_profile(self):
+        d, stub = self.start()
+        stub.set(users={"alice": {"password": "pw"}},
+                 hosts={"127.0.0.6": "{ key = hostkey %s }" % regex_script(REGEXES_AT_THE_LIMITS)})
+        self.assertEqual(self.connect(d, source="127.0.0.6", key="hostkey").pap("alice", "pw").status_name, "PASS")
+        stub.set(users={"alice": {"password": "pw"}}, hosts={"127.0.0.6": "{ key = hostkey %s }" % regex_script(self.MANY)})
+        self.assertRejected(d, source="127.0.0.6", key="hostkey", msg="the daemon accepted the host")
 
 
 if __name__ == "__main__":

@@ -865,7 +865,8 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     int i = -1;
     int res = MAVIS_DEFERRED;
 
-    if (!strcasecmp(av_get(*ac, AV_A_TYPE), AV_V_TYPE_LOGSTATS)) {
+    char *t = av_get(*ac, AV_A_TYPE);
+    if (t && !strcasecmp(t, AV_V_TYPE_LOGSTATS)) {
 	unsigned long long counter = 0;
 	unsigned long long counter_p = 0;
 	u_long startup = 0;
@@ -999,6 +1000,7 @@ static int mavis_cancel_in(mavis_ctx *mcx, void *app_ctx)
 }
 
 #define HAVE_mavis_recv_in
+#define MAVIS_ANSWERS_LATER	// mavis_glue.c: the answer comes through mavis_recv_in()
 static int mavis_recv_in(mavis_ctx *mcx, av_ctx **ac, void *app_ctx)
 {
     struct query q;

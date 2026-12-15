@@ -39,6 +39,7 @@ static void spawnd_resume_listeners(void)
     case S_reset:
 	for (int i = 0; i < spawnd_data.listeners_max; i++)
 	    spawnd_bind_listener(spawnd_data.listener_arr[i], spawnd_data.listener_arr[i]->fn);
+	spawnd_exit_if_unbound();
 	break;
     default:;
     }
@@ -53,26 +54,22 @@ static void spawnd_cleanup(struct spawnd_context *ctx, int resume)
 
     while (io_sched_pop(ctx->io, ctx));
 
-    if (ctx->is_listener)
-	spawnd_data.listeners_max--;
-    else {
-	int i;
-	for (i = 0; i < common_data.servers_cur && ctx != spawnd_data.server_arr[i]; i++);
-	if (i < common_data.servers_cur) {
-	    common_data.users_cur -= ctx->use;
-	    if (ctx->use)
-		resume = 1;
-	    ctx->use = 0;
-	    spawnd_adjust_tracking(i, -1);
-	    common_data.servers_cur--;
-	    spawnd_data.server_arr[i] = spawnd_data.server_arr[common_data.servers_cur];
-	    spawnd_adjust_tracking(common_data.servers_cur, i);
-	    spawnd_data.server_arr[common_data.servers_cur] = NULL;
-	}
-	if (resume)		// a worker that ends gives back its user slots too
-	    spawnd_resume_listeners();
-	set_proctitle(ACCEPT);
+    int i;
+    for (i = 0; i < common_data.servers_cur && ctx != spawnd_data.server_arr[i]; i++);
+    if (i < common_data.servers_cur) {
+	common_data.users_cur -= ctx->use;
+	if (ctx->use)
+	    resume = 1;
+	ctx->use = 0;
+	spawnd_adjust_tracking(i, -1);
+	common_data.servers_cur--;
+	spawnd_data.server_arr[i] = spawnd_data.server_arr[common_data.servers_cur];
+	spawnd_adjust_tracking(common_data.servers_cur, i);
+	spawnd_data.server_arr[common_data.servers_cur] = NULL;
     }
+    if (resume)			// a worker that ends gives back its user slots too
+	spawnd_resume_listeners();
+    set_proctitle(ACCEPT);
 
     free(ctx);
 

@@ -63,7 +63,7 @@
  */
 static void eap_hold_context(tac_session *session, const struct eap_session *es)
 {
-    if (es->expires > session->ctx->eap_hold_until)
+    if (es->expires > session->ctx->eap_hold_until && !session->ctx->udp_drain)	// a retiring worker does not extend the hold
 	session->ctx->eap_hold_until = es->expires;
 }
 
@@ -1801,6 +1801,11 @@ void eap_radius_request(tac_session *session)
 
     if (!eap_get_state(session, &state, &state_len)) {
 	eap_send_failure(session, NULL, rad_request_eap_identifier(session));
+	return;
+    }
+
+    if (!state_len && session->ctx->udp_drain && !eap_find_initial_duplicate(session)) {	// retiring: a new conversation goes to a new worker
+	cleanup_session(session, 0);
 	return;
     }
 

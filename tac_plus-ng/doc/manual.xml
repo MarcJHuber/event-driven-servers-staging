@@ -188,11 +188,14 @@
         </listitem>
         <listitem>
           <para>If <literal>SIGHUP</literal> is sent to a child process it
-          will stop accepting new connections from its master process. It will
-          continue to serve the existing connections and terminate when
-          idle.</para>
+          will stop accepting new connections from its master process. It
+          tells the master process that it retires, so that the master process
+          does not count its users and passes new connections to other child
+          processes. It will continue to serve the existing connections and
+          terminate when idle.</para>
         </listitem>
       </itemizedlist>
+      <para>A RADIUS/UDP client without DTLS has no connection. A child process that gets no new connections from the master (after a <literal>SIGHUP</literal>, or at the <literal>retire timeout</literal>) stops reading the requests of these clients at once. A client with an unexpired EAP session is an exception: the old child process reads the EAP messages that continue its conversations until the EAP hold ends, and it drops all other requests of that client (see the EAP section). The old child process sends the replies to the requests that it already works on, and then stops serving the client. A request that the old child process did not read gets no reply, and the client sends it again. When the old child process stops serving the client, the next request goes to a new child process, with the current configuration.</para>
       <para>Sending <literal>SIGUSR1</literal> to the master process will
       cause it to abandon existing child processes (these will continue to
       serve the existing connections only) and start new child
@@ -2089,7 +2092,9 @@ enable user acl = custom_enable_acl</screen>
               <emphasis>acl</emphasis>
             </para>
             <para>Query MAVIS user back-end only if
-                <emphasis>acl</emphasis> matches. Defaults to:</para>
+                <emphasis>acl</emphasis> matches.
+                The daemon uses the filter of the session realm, also when the module is in a parent realm.
+                A realm without a filter uses the filter of its parent realm. Defaults to:</para>
             <screen xml:space="preserve">acl __internal__username_acl__ { if (user =~ "[]&lt;&gt;/()|=[]+") deny permit }
 mavis user filter = __internal__username_acl__ </screen>
           </listitem>
@@ -2121,6 +2126,7 @@ mavis user filter = __internal__username_acl__ </screen>
             <para>An ACL in a realm without a module now controls the module of the parent realm.</para>
             <para>A deny gives no backend at all. There is no fallback to the module of a parent realm, also when the realm has its own module.</para>
             <para>A permit in a child realm stops the check of the ACL of the parent realm.</para>
+            <para>The ACL selects the module for user and dACL lookups only. A MAVIS host (device) lookup does not evaluate it and uses the module of the realm, or of the nearest parent realm that has one.</para>
           </listitem>
         </itemizedlist>
       </section>
@@ -2137,6 +2143,25 @@ mavis user filter = __internal__username_acl__ </screen>
           </listitem>
           <listitem>
             <para>Raw public keys (RFC 7250, <literal>tls.client.cert.type</literal> and <literal>tls.server.cert.type</literal>). They need OpenSSL 3.2 or later.</para>
+          </listitem>
+        </itemizedlist>
+        <para>RADIUS/1.1 (RFC 9765, ALPN protocol <literal>radius/1.1</literal>) needs TLS 1.3 over TCP and DTLS 1.3 over UDP. DTLS 1.3 needs OpenSSL 4.1 or later. With an older OpenSSL version, RADIUS/1.1 is not available over UDP.</para>
+        <para>The daemon selects the ALPN protocol during a handshake with a certificate. With TLS-PSK, it selects no ALPN protocol, so RADIUS/1.1 is not available. Without <literal>tls alpn</literal>, on a listener that takes RADIUS, the daemon knows the protocols <literal>radius/1.1</literal> and <literal>radius/1.0</literal>:</para>
+        <itemizedlist>
+          <listitem>
+            <para>With TLS 1.3 or DTLS 1.3, a client that offers <literal>radius/1.1</literal> gets <literal>radius/1.1</literal>.</para>
+          </listitem>
+          <listitem>
+            <para>With an older version, a client that also offers <literal>radius/1.0</literal> gets <literal>radius/1.0</literal>. A client that offers <literal>radius/1.1</literal> but not <literal>radius/1.0</literal> gets the TLS alert <literal>no_application_protocol</literal> (120), and the handshake stops. This is also true if the client offers other protocols.</para>
+          </listitem>
+          <listitem>
+            <para>A client that offers no ALPN protocol gets no ALPN protocol. It uses RADIUS over TLS (RFC 6614) or DTLS (RFC 7360), or TACACS+ over TLS. Only a realm with <literal>tls alpn = "radius/1.1"</literal> refuses it (see <literal>tls alpn</literal>).</para>
+          </listitem>
+          <listitem>
+            <para>A client that offers ALPN protocols, but no protocol that the daemon selects and not <literal>radius/1.1</literal>, gets no ALPN protocol on a TCP listener that can take TACACS+ over TLS (no <literal>aaa.protocol</literal>, or <literal>aaa.protocol = tacacs.tls</literal>). On other listeners, it gets the TLS alert <literal>no_application_protocol</literal> (120).</para>
+          </listitem>
+          <listitem>
+            <para>A listener takes RADIUS if the daemon has a RADIUS dictionary, and the listener has no <literal>aaa.protocol</literal>, or <literal>aaa.protocol = radius.tls</literal> (TCP) or <literal>aaa.protocol = radius.dtls</literal> (UDP). On other listeners, the daemon selects no RADIUS protocol, also from a <literal>tls alpn</literal> list.</para>
           </listitem>
         </itemizedlist>
         <para>The following configuration options are available:</para>
@@ -2211,6 +2236,7 @@ mavis user filter = __internal__username_acl__ </screen>
             </para>
             <para>There's currently no ALPN Protocol ID registered for TACACS-over-TLS, the official list is here:
         			<ulink url="https://www.iana.org/assignments/tls-extensiontype-values/tls-extensiontype-values.xhtml#alpn-protocol-ids">TLS Application-Layer Protocol Negotiation (ALPN) Protocol IDs</ulink>.</para>
+            <para>Use a comma to separate more than one protocol, and put the list in quotes, for example <literal>tls alpn = "radius/1.1,radius/1.0"</literal>. An empty protocol name is a configuration error. If <literal>radius/1.1</literal> is the only protocol of the list, a client that offers no ALPN protocol in a handshake with a certificate gets the TLS alert <literal>no_application_protocol</literal> (120), and the handshake stops (RFC 9765 section 3.3.2, Table 2: "Close-S"). With TLS-PSK, the daemon selects no ALPN protocol and does not refuse such a client. With LibreSSL or BoringSSL (no <literal>SSL_CTX_set_client_hello_cb()</literal>), the daemon closes the connection after the handshake instead. Protocols other than <literal>radius/1.1</literal> and <literal>radius/1.0</literal> are for TACACS+ over TLS: the daemon selects them only on a TCP listener without <literal>aaa.protocol</literal> or with <literal>aaa.protocol = tacacs.tls</literal>. A client that offers ALPN protocols must offer one of these protocols. If it does not, the daemon sends the TLS alert <literal>no_application_protocol</literal> (120). The daemon selects the first protocol of the list that the client offers. If this is <literal>radius/1.0</literal>, the list also has <literal>radius/1.1</literal>, and the client offers it, the daemon selects <literal>radius/1.1</literal>. The daemon does not select <literal>radius/1.1</literal> with a TLS or DTLS version older than 1.3.</para>
           </listitem>
           <listitem>
             <para><literal>tls auto-detect =</literal> ( <literal>yes</literal> | <literal>no</literal> )</para>
@@ -2409,7 +2435,7 @@ backend backendtacplus
             </row>
             <row>
               <entry>mavis module</entry>
-              <entry>if not set and no users defined in current realm</entry>
+              <entry>if not set in current realm</entry>
             </row>
             <row>
               <entry>network</entry>
@@ -2434,6 +2460,10 @@ backend backendtacplus
           </tbody>
         </tgroup>
       </informaltable>
+      <para>A realm without a <literal>mavis module</literal> uses the module of the nearest parent realm that has one.
+        <literal>mavis backend acl</literal> can change this choice.
+        The <literal>REALM</literal> attribute of a query is the name of the session realm, also when the module is in a parent realm.
+        The <literal>user backend</literal> setting of the session realm decides if the daemon asks the module for a user that the configuration does not define.</para>
     </section>
     <section>
       <title>Railroad Diagrams</title>
@@ -2532,6 +2562,7 @@ backend backendtacplus
         <screen xml:space="preserve">key = "quo\\te me\"."</screen>
         <para>translates to the ASCII sequence</para>
         <screen xml:space="preserve">quo\te me".</screen>
+        <para>The configuration cannot contain a NUL byte. A NUL byte in the text that the daemon reads, also in a string, or an escape sequence that gives a NUL byte (for example <literal>\0</literal> or <literal>\000</literal>) is a configuration error.</para>
       </tip>
       <para>Any CIDR range within a device definition needs to to be unique,
           and the most specific definition will match. The requirement for
@@ -3980,6 +4011,33 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
         </mediaobject>
         <para><literal>cmd</literal> and <literal>context</literal> may be
             used in <literal>shell</literal> context only. <literal>tls_*</literal> conditions require <emphasis>libtls</emphasis>.</para>
+        <para>A POSIX regular expression (in double quotes, not in slashes) has a size limit.
+            The C library makes a copy of the item before each repetition, and its memory use increases with the square of the size.
+            Each character, bracket expression and <literal>|</literal> has the size 1.
+            An empty group (<literal>()</literal>) has the size 2.
+            A repetition multiplies the size of the item before it:
+            <literal>?</literal>, <literal>*</literal> and <literal>+</literal> multiply by 2,
+            <literal>{</literal><emphasis>n</emphasis><literal>}</literal> by <emphasis>n</emphasis>,
+            <literal>{</literal><emphasis>n</emphasis><literal>,</literal><emphasis>m</emphasis><literal>}</literal> by <emphasis>m</emphasis>
+            and <literal>{</literal><emphasis>n</emphasis><literal>,}</literal> by <emphasis>n</emphasis>+1, but each repetition multiplies by 2 at least.
+            A repetition of a group multiplies the size of all items in the group.
+            The size of an expression must not be more than 1000, and its groups must not have more than 100 levels.
+            For example, <literal>.{0,255}</literal> has the size 255,
+            and <literal>a++++++++++</literal> (10 repetitions) has the size 1024 and causes a parse error.
+            Assertions (<literal>^</literal>, <literal>$</literal>, <literal>\b</literal>, <literal>\B</literal>, <literal>\&lt;</literal>, <literal>\&gt;</literal>, <literal>\`</literal> and <literal>\'</literal>) have one more limit.
+            After an assertion, the C library makes a copy of the next items for each path and each condition with no character between them.
+            For each assertion, the parser counts the assertion itself and the assertions and empty choices that it can reach with no character between them.
+            <literal>\b</literal> and <literal>\B</literal> count 2, and the other assertions count 1.
+            An empty choice is a choice of two ways that can both match the empty string, for example each optional copy of <literal>(a?){0,</literal><emphasis>m</emphasis><literal>}</literal>. It counts 1.
+            The count goes through optional items and groups that can match the empty string, and into all alternatives of a group.
+            The count must not be more than 16.
+            For example, <literal>^.*$</literal> has the count 2, and 17 <literal>^</literal> in a sequence or <literal>^(a?){0,16}</literal> cause a parse error.
+            A repetition with no upper limit (<literal>*</literal>, <literal>+</literal> or <literal>{</literal><emphasis>n</emphasis><literal>,}</literal>) of a group that has an assertion and can match the empty string also causes a parse error, for example <literal>(\b)*</literal>.
+            A profile from a MAVIS back-end has one more limit:
+            the sum of the squares of the sizes of its POSIX regular expressions must not be more than 4000000
+            (for example, 4 expressions of the size 1000).
+            A larger profile causes a parse error.
+            PCRE2 regular expressions (in slashes) do not have these limits.</para>
       </section>
     </section>
     <section>
@@ -4912,7 +4970,9 @@ int async 1
         type is generic and the back-end does not change passwords on it. A message goes to stderr. Except on
         Active Directory, the back-end changes passwords only with the password modify extended operation
         (RFC 3062). If the root DSE does not show it, a password change gets FAIL with
-        <literal>Password change is unsupported.</literal> Its
+        <literal>Password change is unsupported.</literal> The back-end does not check CHAP, MS-CHAP or MFA
+        requests. It gives them to the next MAVIS module and keeps the result of an earlier module. If no
+        module checks them, the login fails. Its
         behaviour is controlled by a list of environmental variables:</para>
       <informaltable frame="all">
         <tgroup cols="2">
@@ -5157,8 +5217,8 @@ int async 1
                 <literal>LDAP_SKIP_POSIXGROUP</literal>
               </entry>
               <entry>
-                <para>For a user with a <literal>gidNumber</literal>, the back-end searches below <literal>LDAP_BASE_POSIXGROUP</literal> for <literal>posixGroup</literal> groups: the group with this <literal>gidNumber</literal> (only if exactly one group has it), and the groups that have the user name in <literal>memberUid</literal>. All <literal>cn</literal> values of these groups become group memberships (<literal>TACMEMBER</literal>). <literal>GIDS</literal> gets the <literal>gidNumber</literal> of the user, then the <literal>gidNumber</literal> values of the <literal>memberUid</literal> groups.</para>
-                <para>Both back-ends work in this way. <literal>mavis_tacplus-ng_ldap.pl</literal> keeps the names of the group of a <literal>gidNumber</literal> until it restarts; <literal>ldapmavis-mt</literal> searches again for each user.</para>
+                <para>The back-end searches below <literal>LDAP_BASE_POSIXGROUP</literal> for <literal>posixGroup</literal> groups: each group with the <literal>gidNumber</literal> of the user, and each group that has the uid of the login in <literal>memberUid</literal>, also for a user without a <literal>gidNumber</literal> (see the posixGroup groups below the table). All <literal>cn</literal> values of these groups become group memberships (<literal>TACMEMBER</literal>). <literal>GIDS</literal> gets the <literal>gidNumber</literal> of the user, then the <literal>gidNumber</literal> values of the <literal>memberUid</literal> groups.</para>
+                <para>Both back-ends work in this way. They do the searches again for each request, and they keep no group names.</para>
                 <para><literal>1</literal>: do not search. <literal>0</literal>: search.</para>
                 <para>Unset: as <literal>1</literal> for Active Directory, else as <literal>0</literal>.</para>
                 <para>Default: unset</para>
@@ -5167,7 +5227,7 @@ int async 1
           </tbody>
         </tgroup>
       </informaltable>
-      <para>Group searches: these rules apply to <literal>mavis_tacplus-ng_ldap.pl</literal>, <literal>ldapmavis-mt</literal> and the Python back-end <literal>mavis_tacplus_ldap.py</literal>. The back-end searches for the groups of the user (<literal>memberOf</literal>, <literal>groupOfNames</literal>) as <literal>LDAP_USER</literal>, for each request type. For a login or a password change, it does these searches only after the check of the password (an INFO request, also the one of <literal>login backend = mavis prefetch</literal>, has no password check). For a password change, the back-end binds as the user only once. (The Python back-end binds again if the server closed the connection during the group searches.) The back-end does not send an answer with fewer groups than <literal>LDAP_USER</literal> can see:</para>
+      <para>Group searches: these rules apply to <literal>mavis_tacplus-ng_ldap.pl</literal>, <literal>ldapmavis-mt</literal> and the Python back-end <literal>mavis_tacplus_ldap.py</literal>. The back-end searches for the groups of the user (posixGroup, <literal>memberOf</literal>, <literal>groupOfNames</literal>) as <literal>LDAP_USER</literal>, for each request type. For a login or a password change, it does these searches only after the check of the password (an INFO request, also the one of <literal>login backend = mavis prefetch</literal>, has no password check). With <literal>FLAG_AUTHORIZE_ONLY</literal>, <literal>mavis_tacplus-ng_ldap.pl</literal> does not check the password: it does these searches for each request (see <literal>FLAG_AUTHORIZE_ONLY</literal>). For a password change, the back-end binds as the user only once. (The Python back-end binds again if the server closed the connection during the group searches.) <literal>ldapmavis-mt</literal> and <literal>mavis_tacplus-ng_ldap.pl</literal> do the group searches of a password change on the server of <literal>LDAP_HOSTS</literal> that checks the old password and changes it, not on the first server of the list that answers. <literal>ldapmavis-mt</literal> uses the same address and port for these searches. <literal>mavis_tacplus-ng_ldap.pl</literal> uses the same URL, so for a host name with more than one address it can connect to another address. The back-end does not send an answer with fewer groups than <literal>LDAP_USER</literal> can see:</para>
       <itemizedlist>
         <listitem>
           <para>A search that stops at a size limit, a <literal>memberOf</literal> value of a group that the server does not have, and a <literal>memberOf</literal> group that <literal>LDAP_USER</literal> cannot see give FAIL and a message on stderr. The back-end searches for a <literal>memberOf</literal> group only below <literal>LDAP_NESTED_GROUP_DEPTH</literal>. These faults come from the data of one user, so they do not let the fallback users log in.</para>
@@ -5176,10 +5236,20 @@ int async 1
           <para>Each other error of a group search is a backend error, for example a time limit, a lost connection, a continuation reference (also with a size limit) or an <literal>LDAP_BASE_GROUP</literal> that the server does not have.</para>
         </listitem>
       </itemizedlist>
+      <para>posixGroup groups: if <literal>LDAP_SKIP_POSIXGROUP</literal> is not <literal>1</literal> (with Active Directory, the default is <literal>1</literal>; set <literal>0</literal> to search), the back-end adds the names (each <literal>cn</literal> value) of these posixGroup entries to the groups of the user:</para>
+      <itemizedlist>
+        <listitem>
+          <para>Each posixGroup that has the <literal>gidNumber</literal> of the user (the primary group). Two or more posixGroup entries with that <literal>gidNumber</literal> all count.</para>
+        </listitem>
+        <listitem>
+          <para>Each posixGroup that has the uid of the login in <literal>memberUid</literal>, also for a user without a <literal>gidNumber</literal>. The uid of the login is the <literal>uid</literal> value of the user entry that is equal to the user name of the request (upper and lower case are the same), else the <literal>uid</literal> value of the user entry that is equal to the uid in the RDN. The user search gives only the <literal>uid</literal> values that <literal>LDAP_USER</literal> can read: a uid in the RDN alone is not enough. In the RDN, the attribute type can also be <literal>userid</literal> or <literal>0.9.2342.19200300.100.1.1</literal>, and the value can be the BER encoding of a character string (RFC 4514, a value that starts with <literal>#</literal>). The back-end accepts only one element of a universal string type in the primitive form, with a definite length (in the long form, at most 4 length bytes after the first one): it does not use a value in the constructed form, with an indefinite length or with more length bytes. A user entry without <literal>uid</literal> gets no <literal>memberUid</literal> search: the user name of the request can be the <literal>uid</literal> of another entry. If no <literal>uid</literal> value fits, the back-end does no <literal>memberUid</literal> search and writes a message to stderr: another <literal>uid</literal> value can be the name of another user, also the only value that <literal>LDAP_USER</literal> can read.</para>
+        </listitem>
+      </itemizedlist>
+      <para>The rules of the group searches above also apply to the posixGroup searches: a size limit alone gives FAIL and a message on stderr. Each other error is a backend error, also a size limit together with a continuation reference. After a size limit of the search for the primary group, <literal>ldapmavis-mt</literal> and <literal>mavis_tacplus-ng_ldap.pl</literal> also do the <literal>memberUid</literal> search: a size limit alone of that search also gives FAIL, and each other error of that search is a backend error. <literal>mavis_tacplus_ldap.py</literal> gives FAIL at that size limit and does not do the <literal>memberUid</literal> search.</para>
       <para><literal>mavis_ldap_authonly.pl</literal> only authenticates users. It reads <literal>LDAP_HOSTS</literal>, <literal>LDAP_BASE</literal>, <literal>LDAP_SCOPE</literal>, <literal>LDAP_FILTER</literal>, <literal>LDAP_USER</literal>, <literal>LDAP_PASSWD</literal>, <literal>FLAG_CACHE_CONNECTION</literal>, <literal>LDAP_SKIP_STARTTLS</literal> and <literal>TLS_OPTIONS</literal> as above, but its default <literal>LDAP_FILTER</literal> is <literal>"(uid=%s)"</literal>. It also checks the certificate of the server by default. This changes the behavior: older versions of <literal>mavis_ldap_authonly.pl</literal> did not check the certificate and had no <literal>TLS_OPTIONS</literal>. A site with a server certificate that the back-end cannot check must name its CA, e.g. <literal>setenv TLS_OPTIONS = "cafile =&gt; '/path/to/ca.pem'"</literal>, or keep the old behavior with <literal>setenv TLS_OPTIONS = "verify =&gt; 'none'"</literal>.</para>
       <section>
         <title>Multi-threaded LDAP Backend</title>
-        <para><literal>ldapmavis-mt</literal> (<emphasis>mt</emphasis> stands for <emphasis>multi-threaded</emphasis>) basically evaluates the same envrionment variables as <literal>mavis_tacplus-ng_ldap.pl</literal>. It needs to be be invoked via the <literal>external-mt</literal> module and is suited for long-lasting authentication session, e.g. due to multi-factor authentication.</para>
+        <para><literal>ldapmavis-mt</literal> (<emphasis>mt</emphasis> stands for <emphasis>multi-threaded</emphasis>) basically evaluates the same envrionment variables as <literal>mavis_tacplus-ng_ldap.pl</literal>. It needs to be be invoked via the <literal>external-mt</literal> module and is suited for long-lasting authentication session, e.g. due to multi-factor authentication. It also gives CHAP, MS-CHAP and MFA requests to the next MAVIS module and keeps the result of an earlier module.</para>
         <para>The build of <literal>ldapmavis-mt</literal> needs the libraries of OpenLDAP 2.5 or later.</para>
         <para><literal>ldapmavis-mt</literal> does not read <literal>TLS_OPTIONS</literal>. It sets the TLS options of libldap from environment variables of the same names, e.g. <literal>LDAP_OPT_X_TLS_CACERTFILE</literal> or <literal>LDAP_OPT_X_TLS_PROTOCOL_MIN</literal>; see the <literal>ldap_set_option</literal> manual page and <literal>ldapmavis-mt -h</literal> for the list. The back-end checks the certificate of the server: <literal>LDAP_OPT_X_TLS_REQUIRE_CERT</literal> defaults to <literal>LDAP_OPT_X_TLS_DEMAND</literal>. Set <literal>LDAP_OPT_X_TLS_CACERTFILE</literal> to the CA of the server, or set <literal>LDAP_OPT_X_TLS_REQUIRE_CERT</literal> to <literal>LDAP_OPT_X_TLS_NEVER</literal> to turn the check off.</para>
         <screen xml:space="preserve">setenv LDAP_OPT_X_TLS_CACERTFILE = "/path/to/ca.pem"</screen>
@@ -5278,6 +5348,9 @@ id = tac_plus {
     }
   }
 }</screen>
+      <para><literal>pammavis</literal> and <literal>pammavis-mt</literal> check passwords and change them. They do
+        not check CHAP, MS-CHAP or MFA requests. They give them to the next MAVIS module and keep the result
+        of an earlier module. If no module checks them, the login fails.</para>
     </section>
     <section>
       <title>System Password Backends</title>
@@ -5311,6 +5384,9 @@ id = tac_plus {
         whether the password may/may not/needs to be changed. Setting
         <literal>lastChange</literal> to <literal>0</literal> enforces a
         password change upon first login.</para>
+      <para><literal>mavis_tacplus_shadow.pl</literal> does not check CHAP, MS-CHAP or MFA requests. It gives
+        them to the next MAVIS module and keeps the result of an earlier module. If no module checks them, the
+        login fails.</para>
       <para>Example shadow file:</para>
       <screen xml:space="preserve">marc:$1$q5/vUEsR$jVwHmEw8zAmgkjMShLBg/.:15218:0:99999:
 newuser:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:0:0:99999:
@@ -5388,6 +5464,12 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
         <literal>pamradius</literal> program may called by the
         <literal>external</literal> module. Results should be roughly
         equivalent.</para>
+      <para><literal>radmavis</literal> and <literal>radmavis-mt</literal> send AUTH and MFA requests to the
+        RADIUS server. For an MFA request, the password in the Access-Request is <literal>push</literal>. The
+        RADIUS server must then ask the user for the second factor and send an Access-Accept only after it. They
+        refuse a password change with the message <literal>Password change is not
+        supported.</literal> They do not check CHAP or MS-CHAP requests. They give them to the next MAVIS
+        module and keep the result of an earlier module. If no module checks them, the login fails.</para>
       <section>
         <title>Sample Configuration</title>
         <screen xml:space="preserve">## Use tacinfo_cache to cache authorization data to disk:
@@ -5497,7 +5579,16 @@ mavis module external {
       <screen xml:space="preserve">    set radius[Cisco:Cisco-AVPair] = "ACS:CiscoSecure-Defined-ACL=${dacl:demoacl}"</screen>
       <para>which will instruct the device to query for that ACL via RADIUS.</para>
       <para>The device will see the  <literal>demoacl</literal> portion as something like <literal>#ACSACL#demoacl-00bc614e</literal>, where the suffix is, in hexadecimal, either the manually set version number (<literal>version = 12345678</literal>, that is 0x00bc614e) or the first 4 bytes of the ACL MD5 checksum. The version is always printed as 8 hex digits, never in decimal.</para>
-      <para>MAVIS support is there, too. One of the demo scripts (<literal>mavis_tacplus-ng-demo-database.pl</literal>) shows how to handle that.</para>
+      <para>MAVIS support is there, too. One of the demo scripts (<literal>mavis_tacplus-ng-demo-database.pl</literal>) shows how to handle that.
+        When the session realm has a MAVIS cache period, the daemon caches a dACL from MAVIS in that realm. The <literal>mavis cache timeout</literal> of that realm is the lifetime of the cached entry.
+        Without a cache period, the dACL from MAVIS applies only to the download that received it.
+        Each dACL download asks MAVIS first, also when a cached entry is still valid, if the session realm has
+        <literal>user backend = mavis</literal> and the daemon selects a MAVIS module for the lookup
+        (the module of the session realm or of a parent realm, subject to <literal>mavis backend acl</literal>).
+        An ACK answer removes the cached entry immediately. A valid dACL in the ACK answer becomes the new cached entry.
+        When MAVIS does not answer with ACK, the daemon uses the cached entry until it expires. An answer with a malformed list attribute (for example <literal>TACMEMBER</literal>) rejects the request.
+        A dACL of the configuration with the same name in the session realm takes precedence over the MAVIS answer.
+        The MAVIS answer does not change the dACLs of a parent realm.</para>
       <para>No syntax checking is done for the <literal>data</literal> argument. If you mess up on that then the device will likely reject the connection.</para>
     </section>
     <section>
@@ -5740,7 +5831,7 @@ server: EAP-Success</screen>
 
       <section>
         <title>UDP, TCP, and TLS Transport Caveats</title>
-        <para>RADIUS/TCP and RADIUS/TLS have natural connection affinity, so EAP state stays in the worker handling the connection. For RADIUS/UDP, spawnd receives the datagram, creates a connected DGRAM socket bound to the listener address/port and connected to the NAS source address/port, and passes that socket to a worker. The kernel delivers the flow to that connected socket, so all packets of an EAP conversation stay on the worker that owns the flow while the connected socket exists and the NAS keeps its source address and port. A four-worker UDP EAP regression test covers this. spawnd <literal>single process = yes</literal> is not required for UDP EAP and remains a test-only mode; <literal>sticky cache period</literal> is not required for the normal spawnd UDP path. EAP state is still per worker. A context that carries an EAP session is held open for <literal>eap timeout</literal> after the last packet that advanced a conversation on it, and after a completed handshake for at least the 30-second completion grace, even when the UDP idle timeout (<literal>stateless timeout</literal>, 30 seconds by default) would otherwise close it and even when <literal>single-connection may-close = yes</literal> would close it after a reply. TCP and TLS contexts get the same hold against <literal>may-close = yes</literal>, where it keeps the connection open for the conversation. The TCP idle timeout (<literal>connection timeout</literal>, 600 seconds by default) does not honor the hold; keep it longer than <literal>eap timeout</literal>. A worker that is asked to retire therefore stays alive and reachable through its connected socket while it holds an unexpired EAP session, and the NAS can continue the conversation. The hold is an upper bound: it is set from the latest state transition and is never lowered when a session ends early, because another session may share the context. With <literal>may-close = yes</literal> a context therefore closes up to about <literal>eap timeout</literal> plus one 60-second periodics tick after the last advance, instead of immediately. The hold does not create cross-worker state. A crash or a forced kill still loses the state and the NAS must restart the EAP conversation. So must a NAS that changes its source address or port, because that is a new flow that spawnd may give to another worker, and so must a conversation whose context is evicted by the <literal>last-recently-used limit</literal>. An unknown or expired State is logged with a hint that EAP state is worker-local and that the owning worker may have retired or the UDP context may have expired. There is no cross-worker EAP state.</para>
+        <para>RADIUS/TCP and RADIUS/TLS have natural connection affinity, so EAP state stays in the worker handling the connection. For RADIUS/UDP, spawnd receives the datagram, creates a connected DGRAM socket bound to the listener address/port and connected to the NAS source address/port, and passes that socket to a worker. The kernel delivers the flow to that connected socket, so all packets of an EAP conversation stay on the worker that owns the flow while the connected socket exists and the NAS keeps its source address and port. A four-worker UDP EAP regression test covers this. spawnd <literal>single process = yes</literal> is not required for UDP EAP and remains a test-only mode; <literal>sticky cache period</literal> is not required for the normal spawnd UDP path. EAP state is still per worker. A context that carries an EAP session is held open for <literal>eap timeout</literal> after the last packet that advanced a conversation on it, and after a completed handshake for at least the 30-second completion grace, even when the UDP idle timeout (<literal>stateless timeout</literal>, 30 seconds by default) would otherwise close it and even when <literal>single-connection may-close = yes</literal> would close it after a reply. TCP and TLS contexts get the same hold against <literal>may-close = yes</literal>, where it keeps the connection open for the conversation. The TCP idle timeout (<literal>connection timeout</literal>, 600 seconds by default) does not honor the hold; keep it longer than <literal>eap timeout</literal>. A worker that is asked to retire therefore stays alive and reachable through its connected socket while it holds an unexpired EAP session, and the NAS can continue the conversation. A plain RADIUS/UDP context of a retiring worker does not extend its hold, and it drops a request that does not continue an EAP conversation (a new conversation or a non-EAP request). The NAS sends that request again. After the hold, the old worker ends the context at its next cleanup check, or after the last reply of the context. Then the request goes to a new worker. The hold is an upper bound: it is set from the latest state transition and is never lowered when a session ends early, because another session may share the context. With <literal>may-close = yes</literal> a context therefore closes up to about <literal>eap timeout</literal> plus one 60-second periodics tick after the last advance, instead of immediately. The hold does not create cross-worker state. A crash or a forced kill still loses the state and the NAS must restart the EAP conversation. So must a NAS that changes its source address or port, because that is a new flow that spawnd may give to another worker, and so must a conversation whose context is evicted by the <literal>last-recently-used limit</literal>. An unknown or expired State is logged with a hint that EAP state is worker-local and that the owning worker may have retired or the UDP context may have expired. There is no cross-worker EAP state.</para>
         <para>EAP sessions are not <literal>tac_session</literal> objects and are not counted in <literal>users_cur</literal> themselves; the configured <literal>max-sessions</literal> limit applies per realm and per worker. The context that carries them is counted like any open context, so the per-context hold, not a session count, keeps a retiring worker alive: while the hold has not passed, the context counts in <literal>users_cur</literal> and its connected socket keeps receiving the flow. A session's expiry is set by its last state transition: <literal>eap timeout</literal> after the last activity, or the 30-second completion grace once the handshake has completed. Each EAP session is bound to the RADIUS client that started it: the name of the matching host, the client address, and the transport (RADIUS/UDP, RADIUS/TCP, RADIUS/TLS or RADIUS/DTLS). A request with the State of a session that is bound to another client gets EAP-Failure, leaves that session unchanged, and is logged like an unknown State. No broker or shared EAP state is needed for spawnd-managed UDP EAP. EAP over DTLS uses the same per-source connected-socket affinity; if the worker handling the flow is lost, the DTLS/EAP conversation must restart. A SIGHUP causes spawnd to restart the daemon process; realms are re-read at startup. The restarted daemon has no EAP state, so once the old worker exits the NAS must restart EAP.</para>
       </section>
 

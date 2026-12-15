@@ -272,7 +272,8 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	    DebugOut(DEBUG_NET);
 	    return;
 	}
-	if (su_bind(s, &local_su) || su_connect(s, &sa)) {
+	// the reply socket must be in the VRF of the listener, or the reply leaves through the default VRF
+	if (spawnd_set_vrf(ctx, s, 1) || su_bind(s, &local_su) || su_connect(s, &sa)) {
 	    char buf[INET6_ADDRSTRLEN];
 	    logerr("UDP reply socket for %s (%s:%d)", su_ntoa(&sa, buf, (socklen_t) sizeof(buf)), __FILE__, __LINE__);
 	    close(s);
@@ -470,12 +471,12 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 		logerr("scm_send_msg (%s:%d), pid: %d", __FILE__, __LINE__, (int) spawnd_data.server_arr[min_i]->pid);
 		spawnd_cleanup_internal(spawnd_data.server_arr[min_i], spawnd_data.server_arr[min_i]->fn);
 		if (iteration_cur++ == common_data.servers_max) {
-		    /*
-		     * This can't possibly happen. We did start additional server
-		     * processes in most of the previous iterations.
-		     */
-		    logmsg("Giving up. Spawned server processes are probably broken." "(%s:%d)", __FILE__, __LINE__);
-		    exit(EX_TEMPFAIL);
+		    // a new worker can exit before the hand-over, e.g. after a configuration error
+		    logmsg("Giving up on this connection. Spawned server processes are probably broken. (%s:%d)", __FILE__, __LINE__);
+		    if (s > -1)
+			close(s);
+		    DebugOut(DEBUG_NET);
+		    return;
 		}
 		min_i = -1;
 	    } else if (track_data->tracking_period > 0)

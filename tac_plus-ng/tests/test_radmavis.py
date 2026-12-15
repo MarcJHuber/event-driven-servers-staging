@@ -206,6 +206,15 @@ CLIENT_MFA = string.Template("""$module
 """)
 
 
+# the second factor in the authorization script of A, for erin and bob; the MFA request has no password
+AUTHZ_MFA_CLIENT = string.Template("""$module
+	user erin { password pap = clear erinpw }
+	user bob { password pap = clear bobpw }
+	profile mfa { script { if (service == shell) { mfa = yes permit } } }
+	ruleset { rule { script { profile = mfa permit } } }
+""")
+
+
 def need_tls():
     if not tls.openssl_available():
         raise unittest.SkipTest("no openssl command to make certificates")
@@ -401,6 +410,12 @@ class RadiusTests(FailedLogin):
         for password, status in (("bobpw", "PASS"), ("wrong", "FAIL")):
             with self.subTest(password=password), a.connect() as c:
                 self.assertEqual(c.ascii_login("bob", password).status_name, status)
+
+    def test_last_request_type_decides(self):
+        """A request with two TACTYPE lines: the backend answers the last one, as the reply says."""
+        b = self.start_server()
+        p = exchange(self.BACKEND, self.radcli_conf(b.udp_port), b"0 TACPLUS\n4 bob\n8 bobpw\n49 CHPW\n49 AUTH\n")
+        self.assertEqual(reply_pairs(p).get("6"), "ACK", p)
 
     def test_unknown_user(self):
         _, a = self.start_pair()
@@ -616,13 +631,11 @@ class RadiusServer(RadiusTests, RadmavisTestCase):
                 self.assertEqual((reply_pairs(p) or {}).get("47"), tacmember, p)
 
 
-@unittest.skipUnless(os.path.exists(RADMAVIS_MT), "the build has no radmavis-mt (radcli or pthreads missing)")
-class RadiusMfa(RadmavisTestCase):
-    """MFA: after the local password of A, radmavis-mt sends B an Access-Request with the password "push".
+class MfaTests:
+    """MFA: after the local password of A, the backend sends B an Access-Request with the password "push".
 
     B is the MFA proxy: it accepts "push" for erin (the user confirms) and
-    not for bob (the user declines). radmavis sends the first factor
-    again in place of "push".
+    not for bob (the user declines).
     """
 
     def test_pap_with_the_second_factor(self):
@@ -638,21 +651,48 @@ class RadiusMfa(RadmavisTestCase):
                 r = c.ascii_login(user, password)
                 self.assertEqual(r.statuses, ["GETPASS", status], r)
 
+    def test_authorization_with_the_second_factor(self):
+        """"mfa = yes" in the authorization script: the MFA request has no password, the backend sends "push"."""
+        _, a = self.start_pair(template=AUTHZ_MFA_CLIENT)
+        for user, status in (("erin", "PASS_ADD"), ("bob", "FAIL")):
+            with self.subTest(user=user), a.connect() as c:
+                self.assertEqual(c.author(user, ["service=shell", "cmd="]).status_name, status)
+
     def test_mfa_reply_has_no_groups(self):
         """B sends the same Access-Accept with Class for both: only the AUTH reply has TACMEMBER.
 
         tac_plus-ng ignores TACMEMBER in an MFA reply, so the backend runs
-        here without A. For MFA, radmavis-mt sends "push" and leaves PASSWORD
+        here without A. For MFA, the backend sends "push" and leaves PASSWORD
         out of the reply: the first factor does not come back.
         """
         conf = self.radcli_conf(self.start_server().udp_port)
-        auth = exchange(RADMAVIS_MT, conf, b"0 TACPLUS\n4 erin\n8 push\n49 AUTH\n")
+        auth = exchange(self.BACKEND, conf, b"0 TACPLUS\n4 erin\n8 push\n49 AUTH\n")
         self.assertEqual(reply_pairs(auth), {"0": "TACPLUS", "4": "erin", "8": "push", "49": "AUTH",
                                              "17": "welcome", "47": '"netadmins"', "52": "1", "36": "push",
                                              "6": "ACK"}, auth)
-        mfa = exchange(RADMAVIS_MT, conf, b"0 TACPLUS\n4 erin\n8 erinpw\n49 MFA\n")
+        mfa = exchange(self.BACKEND, conf, b"0 TACPLUS\n4 erin\n8 erinpw\n49 MFA\n")
         self.assertEqual(reply_pairs(mfa), {"0": "TACPLUS", "4": "erin", "49": "MFA", "17": "welcome", "6": "ACK"},
                          mfa)
+
+    def test_refused_mfa_reply_keeps_the_password(self):
+        """B refuses "push" for bob: the reply is NAK with the password of the request, or without one."""
+        conf = self.radcli_conf(self.start_server().udp_port)
+        for request, password in ((b"0 TACPLUS\n4 bob\n8 bobpw\n49 MFA\n", "bobpw"), (b"0 TACPLUS\n4 bob\n49 MFA\n", None)):
+            with self.subTest(password=password):
+                pairs = reply_pairs(exchange(self.BACKEND, conf, request))
+                self.assertEqual((pairs.get("6"), pairs.get("8")), ("NAK", password), pairs)
+
+
+@unittest.skipUnless(os.path.exists(RADMAVIS_MT), "the build has no radmavis-mt (radcli or pthreads missing)")
+class RadiusMfa(MfaTests, RadmavisTestCase):
+    """The MFA tests with radmavis-mt."""
+
+
+@unittest.skipUnless(os.path.exists(RADMAVIS), "the build has no radmavis (radcli missing)")
+class RadmavisMfa(MfaTests, RadmavisTestCase):
+    """The MFA tests with radmavis: it sends "push" too, not the first factor again."""
+
+    BACKEND = RADMAVIS
 
 
 @unittest.skipUnless(os.path.exists(RADMAVIS), "the build has no radmavis (radcli missing)")

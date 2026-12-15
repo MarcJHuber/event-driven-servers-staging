@@ -18,6 +18,10 @@
 #include <grp.h>
 #include <sys/types.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/ioctl.h>
+#include <linux/sockios.h>
+#endif
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -39,6 +43,8 @@
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
 struct spawnd_data spawnd_data = { 0 };	/* configuration data */
+
+static void check_retired(void);
 
 static void periodics(struct spawnd_context *ctx, int cur __attribute__((unused)))
 {
@@ -73,6 +79,8 @@ static void periodics(struct spawnd_context *ctx, int cur __attribute__((unused)
 	if (i < common_data.servers_cur)
 	    spawnd_cleanup_internal(spawnd_data.server_arr[i], spawnd_data.server_arr[i]->fn);
     }
+
+    check_retired();
 
     if (spawnd_data.abandon) {
 	spawnd_data.abandon = 0;
@@ -214,56 +222,142 @@ int spawnd_note_listener(sockaddr_union *sa __attribute__((unused)), void *data)
 /*
  * SIGHUP re-executes spawnd. The listening sockets survive the execve() and
  * the new image takes them over, so the ports stay open during a reload.
+ * The sockets to the workers survive too, see check_retired().
  * Their descriptors are passed in the environment.
  */
 #define LISTEN_FDS "SPAWND_LISTEN_FDS"
+#define SERVER_FDS "SPAWND_SERVER_FDS"
 
 static int *inherited = NULL;
 static int inherited_cur = 0;
 
-char **spawnd_keep_listeners(void)
-{
-    size_t len = sizeof(LISTEN_FDS "=") + 12 * spawnd_data.listeners_max;
-    char *e = Xcalloc(1, len);
-    char *p = e + snprintf(e, len, "%s=", LISTEN_FDS);
-    int n = 0;
+// the sockets to the workers of earlier images
+static int *retired = NULL;
+static int retired_cur = 0;
 
-    for (int i = 0; i < spawnd_data.listeners_max; i++) {
-	int fd = spawnd_data.listener_arr[i]->fn;
-	if (fd > -1 && !fcntl(fd, F_SETFD, fcntl(fd, F_GETFD, 0) & ~FD_CLOEXEC))
+// Not on descriptor 0: scm_main() takes a datagram socket there (also one of openlog()) for the socket of a worker.
+static int keep_fd(int fd)
+{
+    if (fd == 0) {
+	int null = open("/dev/null", O_RDWR);
+	int moved = (null > -1) ? fcntl(0, F_DUPFD, 3) : -1;
+	if (moved > -1 && !dup2(null, 0))
+	    fd = moved;
+	else if (moved > -1)
+	    close(moved);
+	if (null > -1)
+	    close(null);
+    }
+    return (fd > -1 && !fcntl(fd, F_SETFD, fcntl(fd, F_GETFD, 0) & ~FD_CLOEXEC)) ? fd : -1;
+}
+
+static char *fd_list(const char *name, int *fds, int count)
+{
+    size_t len = strlen(name) + 2 + 12 * count;
+    char *e = Xcalloc(1, len);
+    char *p = e + snprintf(e, len, "%s=", name);
+    for (int i = 0; i < count; i++) {
+	int fd = keep_fd(fds[i]);
+	if (fd > -1)
 	    p += snprintf(p, len - (p - e), "%s%d", (p[-1] == '=') ? "" : ",", fd);
     }
+    return e;
+}
 
+char **spawnd_keep_sockets(void)
+{
+    int *fds = Xcalloc(spawnd_data.listeners_max + common_data.servers_cur + retired_cur + 1, sizeof(int));
+    int n = 0;
+
+    for (int i = 0; i < spawnd_data.listeners_max; i++)
+	fds[n++] = spawnd_data.listener_arr[i]->fn;
+    char *e = fd_list(LISTEN_FDS, fds, n);
+
+    n = 0;
+#ifdef SIOCOUTQ
+    for (int i = 0; i < common_data.servers_cur; i++)
+	fds[n++] = spawnd_data.server_arr[i]->fn;
+    for (int i = 0; i < retired_cur; i++)
+	fds[n++] = retired[i];
+#endif
+    char *s = fd_list(SERVER_FDS, fds, n);
+
+    n = 0;
     while (common_data.envp[n])
 	n++;
-    char **envp = Xcalloc(n + 2, sizeof(char *));
+    char **envp = Xcalloc(n + 3, sizeof(char *));
     n = 0;
     for (char **v = common_data.envp; *v; v++)
-	if (strncmp(*v, LISTEN_FDS "=", sizeof(LISTEN_FDS)))
+	if (strncmp(*v, LISTEN_FDS "=", sizeof(LISTEN_FDS)) && strncmp(*v, SERVER_FDS "=", sizeof(SERVER_FDS)))
 	    envp[n++] = *v;
-    envp[n] = e;
+    envp[n++] = e;
+    envp[n] = s;
     return envp;
 }
 
-static void get_inherited(void)
+// the descriptors in the environment variable name that getsockopt() accepts and that have the socket type type, if not 0
+static int get_fds(const char *name, int type, int **fds)
 {
-    char *e = getenv(LISTEN_FDS);
+    int count = 0;
+    char *e = getenv(name);
     if (!e)
-	return;
+	return 0;
     while (*e) {
 	char *t;
 	long fd = strtol(e, &t, 10);
-	sockaddr_union sa;
-	socklen_t sa_len = (socklen_t) sizeof(sa);
+	int fd_type = -1;
+	socklen_t fd_type_len = (socklen_t) sizeof(fd_type);
 	if (t == e)
 	    break;
-	if (fd > -1 && fd < INT_MAX && !getsockname((int) fd, &sa.sa, &sa_len)) {
-	    inherited = Xrealloc(inherited, (inherited_cur + 1) * sizeof(int));
-	    inherited[inherited_cur++] = (int) fd;
+	if (fd > -1 && fd < INT_MAX && !getsockopt((int) fd, SOL_SOCKET, SO_TYPE, &fd_type, &fd_type_len) && (!type || fd_type == type)) {
+	    *fds = Xrealloc(*fds, (count + 1) * sizeof(int));
+	    (*fds)[count++] = (int) fd;
 	}
 	e = (*t == ',') ? t + 1 : t;
     }
-    unsetenv(LISTEN_FDS);
+    unsetenv(name);
+    return count;
+}
+
+#ifdef SIOCOUTQ
+// What the worker did not read yet. 0: it read everything, SCM_MAY_DIE last, or it closed its socket.
+static int unread(int fd)
+{
+    int queued = 0;
+    return ioctl(fd, SIOCOUTQ, &queued) ? 0 : queued;
+}
+#endif
+
+/*
+ * A worker that writes to its spawnd socket after spawnd closed it makes the
+ * kernel discard what the worker did not read yet, connections passed with
+ * SCM_ACCEPT included. So the socket to a worker of an earlier image stays
+ * open until the worker has read its queue. What the worker sends is dropped.
+ */
+static void check_retired(void)
+{
+#ifdef SIOCOUTQ
+    for (int i = 0; i < retired_cur;) {
+	struct scm_data sd;
+	while (recv(retired[i], &sd, sizeof(sd), MSG_DONTWAIT) > -1);
+	if (unread(retired[i]))
+	    i++;
+	else {
+	    close(retired[i]);
+	    retired[i] = retired[--retired_cur];
+	}
+    }
+#endif
+}
+
+int spawnd_retired_unread(void)
+{
+#ifdef SIOCOUTQ
+    for (int i = 0; i < retired_cur; i++)
+	if (unread(retired[i]))
+	    return -1;
+#endif
+    return 0;
 }
 
 static int same_vrf(struct spawnd_context *ctx, int fd)
@@ -293,9 +387,52 @@ static int same_vrf(struct spawnd_context *ctx, int fd)
     if (ctx->vrf_id < 0)
 	return opt == getrtable();
 #endif
+#ifdef VRF_SETFIB
+    if (ctx->vrf_id < 0) {
+	int fib = -1;
+	size_t fib_len = sizeof(fib);
+	if (sysctlbyname("net.my_fibnum", &fib, &fib_len, NULL, 0))
+	    return 0;
+	return opt == fib;
+    }
+#endif
     return opt == ctx->vrf_id;
 #endif
     return -1;
+}
+
+// Put fd into the VRF of the listener ctx. Returns 0 on success or when ctx has no VRF.
+int spawnd_set_vrf(struct spawnd_context *ctx, int fd, int log)
+{
+    if (ctx->sa.sa.sa_family != AF_INET && ctx->sa.sa.sa_family != AF_INET6)
+	return 0;
+#ifdef VRF_BINDTODEVICE
+    if (ctx->vrf && setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, ctx->vrf, ctx->vrf_len)) {
+	if (log)
+	    logerr("setsockopt failed to set the VRF to \"%s\" [%s:%d]", ctx->vrf, __FILE__, __LINE__);
+	return -1;
+    }
+#endif
+#if defined(VRF_RTABLE) || defined(VRF_SETFIB)
+    if (ctx->vrf_id > -1) {
+	unsigned int opt = (unsigned int) ctx->vrf_id;
+	if (setsockopt(fd, SOL_SOCKET,
+#ifdef VRF_RTABLE
+		       SO_RTABLE
+#endif
+#ifdef VRF_SETFIB
+		       SO_SETFIB
+#endif
+		       , &opt, (socklen_t) sizeof(opt))) {
+	    if (log)
+		logerr("setsockopt failed to set the VRF to \"%d\" [%s:%d]", ctx->vrf_id, __FILE__, __LINE__);
+	    return -1;
+	}
+    }
+#endif
+    (void) fd;
+    (void) log;
+    return 0;
 }
 
 // spawnd_accepted() binds the reply socket to the destination address of each datagram
@@ -357,6 +494,33 @@ static void adopt_listener(struct spawnd_context *ctx)
     }
 }
 
+// an error on a listener, or an epoll change that failed for it: bind it again, as "overload = reset" does
+static void spawnd_listener_error(struct spawnd_context *ctx, int cur __attribute__((unused)))
+{
+    char buf[INET6_ADDRSTRLEN];
+    if (!ctx->socktype) {	// the socket from inetd: spawnd cannot bind it again, inetd starts spawnd again
+	logmsg("listener from inetd failed. Exiting.");
+	spawnd_exit(EX_TEMPFAIL);
+    }
+    io_close(ctx->io, ctx->fn);
+    ctx->fn = -1;
+    // an error again soon after the last one comes back at once (no epoll watch left): retry as for a failed bind
+    if (io_now.tv_sec - ctx->error_time < 2) {
+	ctx->error_time = io_now.tv_sec;
+	if (ctx->retry_delay) {
+	    logmsg("listener [%s]:%d failed again. Will retry in %d seconds.", su_ntoa(&ctx->sa, buf, (socklen_t) sizeof(buf)),
+		   su_get_port(&ctx->sa), ctx->retry_delay);
+	    io_sched_add(common_data.io, ctx, (void *) spawnd_bind_listener, (time_t) ctx->retry_delay, (suseconds_t) 0);
+	} else
+	    logmsg("listener [%s]:%d failed again.", su_ntoa(&ctx->sa, buf, (socklen_t) sizeof(buf)), su_get_port(&ctx->sa));
+    } else {
+	ctx->error_time = io_now.tv_sec;
+	logmsg("listener [%s]:%d failed, binding it again", su_ntoa(&ctx->sa, buf, (socklen_t) sizeof(buf)), su_get_port(&ctx->sa));
+	spawnd_bind_listener(ctx, -1);
+    }
+    spawnd_exit_if_unbound();
+}
+
 void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 {
     char buf[INET6_ADDRSTRLEN];
@@ -364,6 +528,10 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
     DebugIn(DEBUG_NET);
     if (ctx->fn < 0) {
 	io_sched_del(common_data.io, ctx, (void *) spawnd_bind_listener);
+	if (spawnd_data.listeners_inactive && spawnd_data.overload == S_reset) {	// spawnd_resume_listeners() binds it
+	    DebugOut(DEBUG_NET);
+	    return;
+	}
 
 	cur = su_socket(ctx->sa.sa.sa_family, ctx->socktype, ctx->protocol);
 	if (ctx->socktype == SOCK_DGRAM)
@@ -383,34 +551,7 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 #endif				/* AF_UNIX */
 
 	// a listener that is not in its VRF takes the clients of the default VRF: it is not bound at all
-	int vrf_failed = 0;
-#ifdef VRF_BINDTODEVICE
-	if (ctx->vrf && (ctx->sa.sa.sa_family == AF_INET || ctx->sa.sa.sa_family == AF_INET6)) {
-	    if (setsockopt(cur, SOL_SOCKET, SO_BINDTODEVICE, ctx->vrf, ctx->vrf_len)) {
-		vrf_failed = 1;
-		if (!ctx->logged_retry)
-		    logerr("setsockopt failed to set the VRF to \"%s\" [%s:%d]", ctx->vrf, __FILE__, __LINE__);
-	    }
-	}
-#endif
-#if defined(VRF_RTABLE) || defined(VRF_SETFIB)
-	if (ctx->vrf_id > -1 && (ctx->sa.sa.sa_family == AF_INET || ctx->sa.sa.sa_family == AF_INET6)) {
-	    unsigned int opt = (unsigned int) ctx->vrf_id;
-	    socklen_t optlen = sizeof(opt);
-	    if (setsockopt(cur, SOL_SOCKET,
-#ifdef VRF_RTABLE
-			   SO_RTABLE
-#endif
-#ifdef VRF_SETFIB
-			   SO_SETFIB
-#endif
-			   , &opt, optlen)) {
-		vrf_failed = 1;
-		if (!ctx->logged_retry)
-		    logerr("setsockopt failed to set the VRF to \"%d\" [%s:%d]", ctx->vrf_id, __FILE__, __LINE__);
-	    }
-	}
-#endif
+	int vrf_failed = spawnd_set_vrf(ctx, cur, !ctx->logged_retry);
 #ifdef SOCKOPT_REUSEPORT
 	if (spawnd_data.reuse_port && (ctx->protocol == IPPROTO_UDP || ctx->protocol == IPPROTO_TCP)) {
 	    int one = 1;
@@ -446,13 +587,6 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	    }
 	    if (ctx->retry_delay)
 		io_sched_add(common_data.io, ctx, (void *) spawnd_bind_listener, (time_t) ctx->retry_delay, (suseconds_t) 0);
-	    else {
-		spawnd_data.bind_failures++;
-		if (spawnd_data.bind_failures == spawnd_data.listeners_max) {
-		    logmsg("Failed to bind to any address or port. Exiting.");
-		    exit(EX_TEMPFAIL);
-		}
-	    }
 
 	    Debug((DEBUG_NET, "- %s (bind error)\n", __func__));
 	    close(cur);
@@ -480,23 +614,42 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	   ctx->inherited ? " (kept across restart)" : (ctx->fn ? "" : " (via inetd)"));
     ctx->inherited = 0;
 
-    if (ctx->socktype != SOCK_DGRAM && listen(ctx->fn, ctx->listen_backlog)) {
+    // at the limit of users (a retry or a listener error), as spawnd_accepted() does
+    if (ctx->socktype != SOCK_DGRAM && listen(ctx->fn, spawnd_data.listeners_inactive ? ctx->overload_backlog : ctx->listen_backlog)) {
 	logerr("listen (%s:%d)", __FILE__, __LINE__);
+	if (!ctx->socktype) {	// the socket from inetd, as in spawnd_listener_error()
+	    logmsg("listener from inetd failed. Exiting.");
+	    spawnd_exit(EX_TEMPFAIL);
+	}
+	// as for a failed bind
+	close(ctx->fn);
+	ctx->fn = -1;
+	if (ctx->retry_delay)
+	    io_sched_add(common_data.io, ctx, (void *) spawnd_bind_listener, (time_t) ctx->retry_delay, (suseconds_t) 0);
 	Debug((DEBUG_NET, "- %s (listen error)\n", __func__));
 	return;
     }
-
-    ctx->is_listener = 1;
 
     ctx->io = common_data.io;
     io_register(common_data.io, ctx->fn, ctx);
     io_set_cb_i(common_data.io, ctx->fn, (void *) spawnd_accepted);
     io_clr_cb_o(common_data.io, ctx->fn);
-    io_set_cb_e(common_data.io, ctx->fn, (void *) spawnd_cleanup_internal);
-    io_set_cb_h(common_data.io, ctx->fn, (void *) spawnd_cleanup_internal);
-    io_set_i(common_data.io, ctx->fn);
+    io_set_cb_e(common_data.io, ctx->fn, (void *) spawnd_listener_error);
+    io_set_cb_h(common_data.io, ctx->fn, (void *) spawnd_listener_error);
+    if (!spawnd_data.listeners_inactive || spawnd_data.overload != S_queue)
+	io_set_i(common_data.io, ctx->fn);
 
     DebugOut(DEBUG_NET);
+}
+
+// Call after all listeners were bound: exit if none is bound and none will try again.
+void spawnd_exit_if_unbound(void)
+{
+    for (int i = 0; i < spawnd_data.listeners_max; i++)
+	if (spawnd_data.listener_arr[i]->fn > -1 || spawnd_data.listener_arr[i]->retry_delay)
+	    return;
+    logmsg("Failed to bind to any address or port. Exiting.");
+    spawnd_exit(EX_TEMPFAIL);
 }
 
 // 0 and the type if descriptor 0 is a socket, -1 if it is no socket or closed; exits on any other error
@@ -579,7 +732,11 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
     spawnd_data.abandon = 0;
     spawnd_data.track_data.tracking_size = 1024;
 
-    get_inherited();
+    inherited_cur = get_fds(LISTEN_FDS, 0, &inherited);
+    retired_cur = get_fds(SERVER_FDS, SOCK_DGRAM, &retired);
+    for (i = 0; i < retired_cur; i++)
+	fcntl(retired[i], F_SETFD, fcntl(retired[i], F_GETFD, 0) | FD_CLOEXEC);
+    check_retired();
 
     // a listener kept across SIGHUP may sit on descriptor 0 -- that's no inetd
     if (!inherited_cur && !fd0_socktype(&socktype))
@@ -763,6 +920,7 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
 	spawnd_data.listener_arr[i]->io = common_data.io;
 	spawnd_bind_listener(spawnd_data.listener_arr[i], spawnd_data.listener_arr[i]->fn);
     }
+    spawnd_exit_if_unbound();
 
 #ifdef BROKEN_FD_PASSING
     common_data.singleprocess = 1;
@@ -770,6 +928,10 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
 
     if (common_data.singleprocess) {
 	logmsg("Warning: Running in degraded mode. This is unsuitable for real-life usage.");
+	// no periodics() here to wait for the old workers
+	for (i = 0; i < retired_cur; i++)
+	    close(retired[i]);
+	retired_cur = 0;
 	common_data.servers_min = 1;
 	common_data.servers_max = 1;
 	common_data.scm_send_msg = fakescm_send_msg;

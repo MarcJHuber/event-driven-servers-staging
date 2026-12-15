@@ -217,10 +217,20 @@ while ($in = <>) {
 		$V[AV_A_RESULT] = AV_V_RESULT_ERROR;
 		$result = MAVIS_FINAL;
 	}
-	elsif ($V[AV_A_USER] !~ /[-0-9a-z_]+/i){
+	elsif ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_INFO){
+		# this module does not answer INFO: the next module, if any, does; the result stays
+		$result = MAVIS_DOWN;
+	}
+	elsif ($V[AV_A_USER] !~ /[-0-9a-z_]+/i && $V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH){
+		# the password still has the PIN: no other module may check it
 		$V[AV_A_USER_RESPONSE] = "User name not valid.";
 		$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
 		$result = MAVIS_FINAL;
+	}
+	elsif ($V[AV_A_USER] !~ /[-0-9a-z_]+/i){
+		# a user name that this module cannot look up: the next module, if any, decides
+		$V[AV_A_RESULT] = AV_V_RESULT_NOTFOUND;
+		$result = MAVIS_DOWN;
 	}
 	elsif ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH &&
 		!defined $V[AV_A_PASSWORD]){
@@ -246,8 +256,6 @@ while ($in = <>) {
 				$V[AV_A_PASSWORD] = $secret;
 				$result = MAVIS_DOWN;
 		    }
-		} elsif ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_INFO){
-			$result = MAVIS_DOWN;
 		} elsif ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHAL){
 			$V[AV_A_CHALLENGE] = sms_challenge($name, $V[AV_A_IPADDR]);
 			$V[AV_A_RESULT] = AV_V_RESULT_OK;
