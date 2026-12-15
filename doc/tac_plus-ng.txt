@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 95ec8e0b875e2b62ab6d34af59bbb64b8a005088 $
+   $Id: 903bab9f4a284e6ef8abacdb3276ab4bad7f1ad9 $
      __________________________________________________________
 
    Table of Contents
@@ -3672,17 +3672,16 @@ int async 1
    Default: unset
    LDAP_SKIP_POSIXGROUP
 
-   For a user with a gidNumber, the back-end searches below
-   LDAP_BASE_POSIXGROUP for posixGroup groups: the group with this
-   gidNumber (only if exactly one group has it), and the groups
-   that have the user name in memberUid. All cn values of these
-   groups become group memberships (TACMEMBER). GIDS gets the
-   gidNumber of the user, then the gidNumber values of the
-   memberUid groups.
+   The back-end searches below LDAP_BASE_POSIXGROUP for posixGroup
+   groups: each group with the gidNumber of the user, and each
+   group that has the uid of the login in memberUid, also for a
+   user without a gidNumber (see the posixGroup groups below the
+   table). All cn values of these groups become group memberships
+   (TACMEMBER). GIDS gets the gidNumber of the user, then the
+   gidNumber values of the memberUid groups.
 
-   Both back-ends work in this way. mavis_tacplus-ng_ldap.pl keeps
-   the names of the group of a gidNumber until it restarts;
-   ldapmavis-mt searches again for each user.
+   Both back-ends work in this way. They do the searches again for
+   each request, and they keep no group names.
 
    1: do not search. 0: search.
 
@@ -3692,15 +3691,24 @@ int async 1
 
    Group searches: these rules apply to mavis_tacplus-ng_ldap.pl,
    ldapmavis-mt and the Python back-end mavis_tacplus_ldap.py. The
-   back-end searches for the groups of the user (memberOf,
-   groupOfNames) as LDAP_USER, for each request type. For a login
-   or a password change, it does these searches only after the
-   check of the password (an INFO request, also the one of login
-   backend = mavis prefetch, has no password check). For a
-   password change, the back-end binds as the user only once. (The
-   Python back-end binds again if the server closed the connection
-   during the group searches.) The back-end does not send an
-   answer with fewer groups than LDAP_USER can see:
+   back-end searches for the groups of the user (posixGroup,
+   memberOf, groupOfNames) as LDAP_USER, for each request type.
+   For a login or a password change, it does these searches only
+   after the check of the password (an INFO request, also the one
+   of login backend = mavis prefetch, has no password check). With
+   FLAG_AUTHORIZE_ONLY, mavis_tacplus-ng_ldap.pl does not check
+   the password: it does these searches for each request (see
+   FLAG_AUTHORIZE_ONLY). For a password change, the back-end binds
+   as the user only once. (The Python back-end binds again if the
+   server closed the connection during the group searches.)
+   ldapmavis-mt and mavis_tacplus-ng_ldap.pl do the group searches
+   of a password change on the server of LDAP_HOSTS that checks
+   the old password and changes it, not on the first server of the
+   list that answers. ldapmavis-mt uses the same address and port
+   for these searches. mavis_tacplus-ng_ldap.pl uses the same URL,
+   so for a host name with more than one address it can connect to
+   another address. The back-end does not send an answer with
+   fewer groups than LDAP_USER can see:
 
      * A search that stops at a size limit, a memberOf value of a
        group that the server does not have, and a memberOf group
@@ -3713,6 +3721,47 @@ int async 1
        example a time limit, a lost connection, a continuation
        reference (also with a size limit) or an LDAP_BASE_GROUP
        that the server does not have.
+
+   posixGroup groups: if LDAP_SKIP_POSIXGROUP is not 1 (with
+   Active Directory, the default is 1; set 0 to search), the
+   back-end adds the names (each cn value) of these posixGroup
+   entries to the groups of the user:
+
+     * Each posixGroup that has the gidNumber of the user (the
+       primary group). Two or more posixGroup entries with that
+       gidNumber all count.
+     * Each posixGroup that has the uid of the login in memberUid,
+       also for a user without a gidNumber. The uid of the login
+       is the uid value of the user entry that is equal to the
+       user name of the request (upper and lower case are the
+       same), else the uid value of the user entry that is equal
+       to the uid in the RDN. The user search gives only the uid
+       values that LDAP_USER can read: a uid in the RDN alone is
+       not enough. In the RDN, the attribute type can also be
+       userid or 0.9.2342.19200300.100.1.1, and the value can be
+       the BER encoding of a character string (RFC 4514, a value
+       that starts with #). The back-end accepts only one element
+       of a universal string type in the primitive form, with a
+       definite length (in the long form, at most 4 length bytes
+       after the first one): it does not use a value in the
+       constructed form, with an indefinite length or with more
+       length bytes. A user entry without uid gets no memberUid
+       search: the user name of the request can be the uid of
+       another entry. If no uid value fits, the back-end does no
+       memberUid search and writes a message to stderr: another
+       uid value can be the name of another user, also the only
+       value that LDAP_USER can read.
+
+   The rules of the group searches above also apply to the
+   posixGroup searches: a size limit alone gives FAIL and a
+   message on stderr. Each other error is a backend error, also a
+   size limit together with a continuation reference. After a size
+   limit of the search for the primary group, ldapmavis-mt and
+   mavis_tacplus-ng_ldap.pl also do the memberUid search: a size
+   limit alone of that search also gives FAIL, and each other
+   error of that search is a backend error. mavis_tacplus_ldap.py
+   gives FAIL at that size limit and does not do the memberUid
+   search.
 
    mavis_ldap_authonly.pl only authenticates users. It reads
    LDAP_HOSTS, LDAP_BASE, LDAP_SCOPE, LDAP_FILTER, LDAP_USER,
