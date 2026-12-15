@@ -422,6 +422,7 @@ static void a_callback(void *arg, int status, int timeouts __attribute__((unused
     struct io_dns_item *idi = (struct io_dns_item *) arg;
 
     if (!idi->canceled) {
+	RB_search_and_delete(idi->idc->by_app_ctx, idi);	// not for a canceled item: a newer item can have its app_ctx
 	char *res = NULL;
 	struct hostent *host = NULL;
 	int ttl = -1;
@@ -445,7 +446,6 @@ static void a_callback(void *arg, int status, int timeouts __attribute__((unused
 	if (host)
 	    ares_free_hostent(host);
     }
-    RB_search_and_delete(idi->idc->by_app_ctx, idi);
     RB_search_and_delete(idi->idc->by_addr, idi);
     free(idi);
 }
@@ -457,6 +457,7 @@ static void a_callback(void *arg, ares_status_t status, size_t timeouts __attrib
     const char *res = NULL;
 
     if (!idi->canceled) {
+	RB_search_and_delete(idi->idc->by_app_ctx, idi);	// not for a canceled item: a newer item can have its app_ctx
 	if (status == ARES_SUCCESS && ares_dns_record_rr_cnt(dnsrec, ARES_SECTION_ANSWER) > 0) {
 	    ares_dns_rr_t *rr = ares_dns_record_rr_get((ares_dns_record_t *) dnsrec, ARES_SECTION_ANSWER, 0);
 	    res = ares_dns_rr_get_str(rr, ARES_RR_PTR_DNAME);
@@ -464,7 +465,6 @@ static void a_callback(void *arg, ares_status_t status, size_t timeouts __attrib
 	}
 	idi->app_cb(idi->app_ctx, (char *) res, ttl);
     }
-    RB_search_and_delete(idi->idc->by_app_ctx, idi);
     RB_search_and_delete(idi->idc->by_addr, idi);
     free(idi);
 }
