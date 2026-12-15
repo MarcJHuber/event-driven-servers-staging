@@ -204,29 +204,7 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
     if (session->mavis_pending)
 	return;
 
-    tac_realm *r = session->ctx->realm;
-
-    if (session->is_callcheck) {
-	for (; r; r = r->parent) {
-	    if (((r == session->ctx->realm) ? (r->mavis_endpointdb != TRISTATE_YES) : (r->mavis_endpointdb == TRISTATE_NO)) && !session->user) {
-		f(session);
-		return;
-	    }
-	    if (r->mcx == mcx)
-		break;
-	    }
-    } else {
-	for (; r; r = r->parent) {
-	    if ((r->mavis_userdb == TRISTATE_NO) && !session->user) {
-		f(session);
-		return;
-	    }
-	    if (r->mcx == mcx)
-		break;
-	}
-    }
-
-    if (!r) {
+    if (((session->is_callcheck ? session->ctx->realm->mavis_endpointdb : session->ctx->realm->mavis_userdb) != TRISTATE_YES) && !session->user) {
 	f(session);
 	return;
     }
