@@ -426,7 +426,9 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		session->challenge = mem_strdup(session->mem, chal);
 	    else
 		session->challenge_not_required = 1;
-	    return;
+	    // Without a user, the profile of the answer stays in the session only.
+	    if (u || session->user_is_session_specific || r->mavis_userdb != TRISTATE_YES)
+		return;
 	}
 
 	if (is_chpw) {
@@ -450,10 +452,10 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	    r = u->realm;
 
 	// A profile that requires a password change stays in the session.
-	int caching_period = mustchange || stale ? 0 : r->caching_period;
+	int caching_period = mustchange || stale || is_chal ? 0 : r->caching_period;
 	if ((r->mavis_userdb == TRISTATE_YES) && (!u || u->dynamic)) {
 	    char *verdict = av_get(avc, AV_A_VERDICT);
-	    if (verdict && !r->caching_period && !strcmp(verdict, AV_V_BOOL_TRUE))
+	    if (verdict && !is_chal && !r->caching_period && !strcmp(verdict, AV_V_BOOL_TRUE))
 		session->authorized = 1;
 
 	    if (!u || (u->dynamic && (is_info || is_auth || is_chpw))) {
@@ -543,6 +545,9 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	    u->serial = serial;
 	    serial += 2;
 	}
+
+	if (is_chal)
+	    return;
 
 	if (!strcmp(type, AV_V_TACTYPE_CHAP)) {
 	    session->mavisauth_res = S_permit;

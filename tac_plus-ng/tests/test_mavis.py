@@ -1261,6 +1261,31 @@ class CachedUserRealm(DaemonTestCase):
                          [("INFO", "dev"), ("CHAL", "dev"), ("INFO", "dev"),
                           ("INFO", "dev"), ("CHAL", "dev"), ("AUTH", "dev")])
 
+    def test_challenge_profile_denies_the_login_without_caching(self):
+        module = Stub.module(childs=(1, 1), script="""
+		script out {
+			if ($$TACTYPE == AUTH) {
+				unset $$TACPROFILE
+			}
+		}
+""")
+        body = "\tmavis cache timeout = 120\n" + module + BACKEND + SHELL_PROFILES + """
+	realm dev {
+		login backend = mavis chalresp
+		ruleset { rule { script { profile = shell15 permit } } }
+	}
+"""
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw", "profile": "{ password login = deny }",
+                                  "challenge": "next response"}})
+        for _ in range(2):
+            with d.connect(listener="dev") as c:
+                s = c.session()
+                self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+                self.assertEqual(s.cont("apw").status_name, "FAIL")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()], [("CHAL", "dev"), ("CHAL", "dev")])
+
     def test_inherited_chap_prefetch_requires_password_change_for_a_local_password(self):
         d, stub = self.dev("\tmavis cache timeout = 120\n\tchap backend = mavis\n", "")
         profile = "{ password chap = clear apw }"
