@@ -401,6 +401,7 @@ id = ftpd {
           <para>A module typically either acknowledges an request (user found/authenticated), rejects it (bad passsword) or handles the request on to the next module (the "user not found" case). This directives allows for overriding that verdict. Defaults are:</para>
           <screen xml:space="preserve">action error = reject       # reject request
 action not-found = continue # continue with next MAVIS module, if any</screen>
+          <para>A module that answers later (<literal>external</literal>, <literal>external-mt</literal>) with <literal>action not-found = reject</literal> does not get the result NFD of an earlier module. Its <literal>script in</literal> does not see that result either. Thus <literal>reject</literal> applies only to the NFD answer of the module itself. An NFD that its <literal>script in</literal> sets is such an answer. When the module gives the request on without a result, the next module decides. When its <literal>script in</literal> ends with <literal>skip</literal> or <literal>return</literal> and sets no result, the request keeps the earlier NFD.</para>
         </listitem>
       </itemizedlist>
       <para>The following modules are included in the distribution.</para>

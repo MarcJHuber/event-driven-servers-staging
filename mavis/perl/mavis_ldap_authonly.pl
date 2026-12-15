@@ -133,15 +133,15 @@ while ($in = <>) {
 		$V[AV_A_USER_RESPONSE] = "User not set.";
 		goto fatal;
 	}
-	if ($V[AV_A_USER] =~ /\(|\)|,|\||&|\*/){
-		$V[AV_A_USER_RESPONSE] = "Username not valid.";
-		$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
-		$result = MAVIS_FINAL;
-		goto bye;
-	}
 	# TACACS+: this module checks only AUTH requests, the next module, if any, checks the others; the result stays
 	if (defined $V[AV_A_TYPE] && $V[AV_A_TYPE] eq AV_V_TYPE_TACPLUS
 		&& !grep { $_ eq $V[AV_A_TACTYPE] } (AV_V_TACTYPE_AUTH, AV_V_TACTYPE_INFO, AV_V_TACTYPE_CHAL)) {
+		$result = MAVIS_DOWN;
+		goto bye;
+	}
+	if ($V[AV_A_USER] =~ /\(|\)|,|\||&|\*/){
+		# a user name that this module cannot look up: the next module, if any, decides
+		$V[AV_A_RESULT] = AV_V_RESULT_NOTFOUND;
 		$result = MAVIS_DOWN;
 		goto bye;
 	}
