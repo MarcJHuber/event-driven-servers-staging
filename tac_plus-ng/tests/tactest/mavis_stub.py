@@ -50,6 +50,8 @@ State, all keys optional:
                         "sshkey": str, "gid": str, "gids": str, "mustchange": bool,
                         "new_password": str, "challenge": str,
                         "profile": the user profile (AV_A_TACPROFILE) as it is,
+                        "non_ack": {"member", "memberof", "sshkey": the list
+                                    as it is, for a NAK or ERROR answer},
                         "expiry": the password expiry, seconds since the epoch}}
   hosts         {address: the host profile (AV_A_TACPROFILE) as it is}
   result        {key: "ACK" | "NAK" | "NOTFOUND" | "ERROR" | "ACK_DOWN"}; the first of
@@ -266,6 +268,10 @@ def serve(libdir):
             d.password_mustchange(bool(known.get("mustchange")))
             if "expiry" in known:
                 d.set_expiry(known["expiry"])
+        non_ack = known.get("non_ack", {}) if known and result in ("NAK", "ERROR") else {}
+        for key, attribute in (("member", M.AV_A_TACMEMBER), ("memberof", M.AV_A_MEMBEROF), ("sshkey", M.AV_A_SSHKEY)):
+            if key in non_ack:
+                d.av_pairs[attribute] = non_ack[key]
         verdict, code = answers[result]
         hold = state.get("hold")
         if hold == n or (isinstance(hold, list) and n in hold):
