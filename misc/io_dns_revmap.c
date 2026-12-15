@@ -44,9 +44,6 @@ struct io_dns_item {
 
 struct io_dns_ctx {
     struct io_context *io;
-#ifdef WITH_ARES
-    rb_tree_t *by_addr;
-#endif
     rb_tree_t *by_app_ctx;
 #ifdef WITH_ARES
     ares_channel channel;
@@ -59,17 +56,6 @@ struct io_dns_ctx {
     unsigned intvrf;
 #endif
 };
-
-#ifdef WITH_ARES
-static int idi_cmp_addr(const void *v1, const void *v2)
-{
-    if (v1 < v2)
-	return -1;
-    if (v1 > v2)
-	return +1;
-    return 0;
-}
-#endif
 
 static int idi_cmp_app_ctx(const void *v1, const void *v2)
 {
@@ -292,7 +278,6 @@ struct io_dns_ctx *io_dns_init(struct io_context *io)
 	}
 #endif
 	idc->io = io;
-	idc->by_addr = RB_tree_new(idi_cmp_addr, NULL);
 	idc->by_app_ctx = RB_tree_new(idi_cmp_app_ctx, NULL);
 #if ARES_VERSION < 0x011c00
 	io_ares_set(idc);
@@ -327,7 +312,6 @@ void io_dns_destroy(struct io_dns_ctx *idc)
 {
 #ifdef WITH_ARES
     io_sched_del(idc->io, idc, (void *) io_ares_tick);
-    RB_tree_delete(idc->by_addr);
 #endif
     RB_tree_delete(idc->by_app_ctx);
 #ifdef WITH_ARES
@@ -405,7 +389,6 @@ void io_dns_add(struct io_dns_ctx *idc, sockaddr_union *su, io_dns_cb app_cb, vo
     idi->idc = idc;
     idi->app_cb = app_cb;
     idi->app_ctx = app_ctx;
-    RB_insert(idc->by_addr, idi);
     RB_insert(idc->by_app_ctx, idi);
 #if ARES_VERSION < 0x011c00
     ares_query(idc->channel, query, C_IN, T_PTR, a_callback, idi);
@@ -448,7 +431,6 @@ static void a_callback(void *arg, int status, int timeouts __attribute__((unused
 	if (host)
 	    ares_free_hostent(host);
     }
-    RB_search_and_delete(idi->idc->by_addr, idi);
     free(idi);
 }
 #else
@@ -467,7 +449,6 @@ static void a_callback(void *arg, ares_status_t status, size_t timeouts __attrib
 	}
 	idi->app_cb(idi->app_ctx, (char *) res, ttl);
     }
-    RB_search_and_delete(idi->idc->by_addr, idi);
     free(idi);
 }
 #endif
