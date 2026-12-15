@@ -433,11 +433,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	if (is_mfa)
 	    session->mavisauth_res = S_permit;
 
-	tac_user *u;
-	if (session->user_is_session_specific && session->user && session->user->realm->caching_period)
-	    u = session->user;
-	else
-	    u = session->is_callcheck ? lookup_endpoint(session) : lookup_user(session);
+	tac_user *u = session->is_callcheck ? lookup_endpoint(session) : lookup_user(session);
 
 	if (is_chal) {
 	    if (mustchange && !stale && u && u->dynamic) {
