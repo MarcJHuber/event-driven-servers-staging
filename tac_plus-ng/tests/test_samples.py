@@ -324,11 +324,11 @@ class RadiusMavisSample(DaemonTestCase):
         self.wait_log("rad-acct", "\tdave\t\t\tstart\t\t")
 
     def test_password_change_dialog(self):
-        """"login backend = mavis chpass": an empty password starts the dialog; the script wants the old "demo"."""
+        """"login backend = mavis chpass": an empty password starts the dialog; the demo refuses the change."""
         r = self.connect().ascii_login("erin", "", data=["demo", "Newpass1", "Newpass1"])
         self.assertEqual(r.prompts, ["Hi! :-)Password: ", "Entering password change dialog\n\nOld password: ",
                                      "New password: ", "Retype new password: "])
-        self.assertEqual((r.status_name, r.server_msg), ("PASS", "Password change succeeded."))
+        self.assertEqual((r.status_name, r.server_msg), ("FAIL", "Password change is not supported.\n"), r)
         r = self.connect().ascii_login("frank", "", data=["wrong", "Newpass1", "Newpass1"])
         self.assertEqual(r.status_name, "FAIL")
         r = self.connect().ascii_login("grace", "", data=["demo", "Newpass1", "Newpass2"])

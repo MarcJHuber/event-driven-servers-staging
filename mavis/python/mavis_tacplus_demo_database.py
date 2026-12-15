@@ -39,13 +39,19 @@ import os, sys, re, time
 from mavis import ( Mavis,
 	MAVIS_DOWN, MAVIS_FINAL,
 	AV_V_RESULT_OK, AV_V_RESULT_ERROR, AV_V_RESULT_FAIL,
-	AV_V_RESULT_NOTFOUND
+	AV_V_RESULT_NOTFOUND, AV_A_RESULT
 )
 
 while True:
 	D = Mavis()
 
 	if not D.is_tacplus():
+		continue
+
+	if not (D.is_tacplus_authc or D.is_tacplus_authz or D.is_tacplus_host or D.is_tacplus_dacl):
+		# this demo checks only AUTH and CHPW and answers INFO, HOST and DACL: the next module, if any, decides; the
+		# result stays
+		D.write(MAVIS_DOWN, D.av_pairs.get(AV_A_RESULT), None)
 		continue
 
 	if not D.valid():
@@ -81,6 +87,11 @@ while True:
 }
 """)
 		D.write(MAVIS_FINAL, AV_V_RESULT_OK, None)
+		continue
+
+	if D.is_tacplus_chpw:
+# XXX Add your password change code here. This demo has a fixed password, so it refuses the change.
+		D.write(MAVIS_FINAL, AV_V_RESULT_FAIL, "Password change is not supported.")
 		continue
 
 # XXX Add your user lookup, password checking and attributes here.
