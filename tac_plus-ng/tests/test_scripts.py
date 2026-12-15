@@ -499,11 +499,13 @@ class Blocks(FlagTestCase):
 		}
 	}
 	ruleset {
+		rule { script { {} {} } }
 		rule { script { profile = shell permit } }
 	}
 """
 
     def test_all_statements_run(self):
+        """The first rule has only empty blocks: it gives no result, so the second rule runs."""
         self.assertEqual(self.holds(), ["a", "b", "c"])
 
 
