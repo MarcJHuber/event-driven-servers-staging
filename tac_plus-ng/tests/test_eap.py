@@ -35,8 +35,10 @@ splitting at 253 bytes, State extraction, and the EAP-TLS flags.
 
 import hashlib
 import os
+import re
 import shlex
 import shutil
+import signal
 import socket
 import ssl
 import struct
@@ -2045,6 +2047,145 @@ class EapWorkerRetirement(EapTlsTestCase):
         peer = EapTlsPeer(c, self.ca, "cert-user", cert=self.client_cert)
         peer.handshake()
         self.assert_access_accept_with_mppe_keys(peer)
+
+
+@unittest.skipUnless(LINUX, "workers through /proc")
+@needs_crypto
+class EapAcrossTheEndOfTheContexts(EapTlsTestCase):
+    """The old worker keeps a UDP context with an EAP session when it ends its other plain UDP contexts.
+
+    After SIGHUP or at the retire limit, the worker runs end_plain_udp_contexts(). It ended the context
+    of the conversation at once, so the next EAP message went to a new worker, which answered with
+    Access-Reject (unknown State).
+    """
+
+    CONFIG = None
+
+    def handshake_across(self, policy, end):
+        server = self.server_certificate()
+        d = self.start_daemon(policy % (server[0], server[1], self.ca.cert), udp=True, debug=1 << 20)
+        for pid in d.descendants():     # the old worker exits after the test
+            d.baseline.forget(pid)
+        peer = EapTlsPeer(self.radius("radsecret", daemon=d), self.ca, "cert-user", cert=self.client_cert)
+        peer.start()
+        old = end(d)
+        deadline = time.monotonic() + 10
+        while True:     # cleanup_spawnd() sets this title; a worker without contexts exits
+            try:
+                with open("/proc/%d/cmdline" % old, "rb") as f:
+                    if b"dying when idle" in f.read():
+                        break
+            except FileNotFoundError:
+                break
+            self.assertLess(time.monotonic(), deadline, "worker %d does not retire" % old)
+            time.sleep(0.05)
+        time.sleep(3)   # periodics() runs end_plain_udp_contexts() again within the cleanup interval (2 s)
+        ack_identifier = peer.handshake_after_start()
+        reply = peer.send_eap(radius.eap_tls_ack(ack_identifier))
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+        self.assert_access_accept_with_mppe_keys(peer)
+
+    def test_handshake_completes_across_sighup(self):
+        def sighup(d):
+            (old,) = d.workers()
+            d.reload(probe=lambda: set(d.workers()) - {old})
+            return old
+        self.handshake_across(EAP_POLICY, sighup)
+
+    def test_handshake_completes_across_the_retire_limit(self):
+        def retired(d):
+            with open(d.stderr_path) as f:
+                return int(re.search(r"(?m)^(\d+): .* 127\.0\.0\.6 Retire limit reached", f.read()).group(1))
+        self.handshake_across(EAP_RETIRE_POLICY, retired)
+
+    def test_new_request_after_sighup_goes_to_the_new_worker_after_the_hold(self):
+        """After SIGHUP the old worker finishes the EAP conversations, drops other requests and does not extend the hold.
+
+        bob exists only in the new policy. The hold of 20 s (eap timeout) starts with the first EAP exchanges.
+        The completed handshake would extend it by 30 s; a retiring worker does not extend it. A copy of the
+        first request of a conversation gets the first reply again; a new conversation is dropped.
+        """
+        server = self.server_certificate()
+        policy = eap_policy(users=EAP_USERS, extra="\t\ttimeout = 20\n") % (server[0], server[1], self.ca.cert)
+        d = self.start_daemon(policy, udp=True, debug=1 << 20)
+        (old,) = d.workers()
+        for pid in d.descendants():     # the old worker exits after the test
+            d.baseline.forget(pid)
+        c = self.radius("radsecret", daemon=d, timeout=2.0)
+        peer = EapTlsPeer(c, self.ca, "cert-user", cert=self.client_cert)
+        peer.start()
+
+        def identity(identifier):
+            eap = radius.eap_packet(radius.EAP_RESPONSE, 1, radius.EAP_TYPE_IDENTITY, b"cert-user")
+            return radius.Packet(radius.ACCESS_REQUEST, identifier=identifier,
+                                 attributes=[(radius.USER_NAME, b"cert-user")] + radius.eap_attributes(eap)
+                                 ).encode(c.secret, message_authenticator=True)
+        first = identity(200)
+        c.send_raw(first)
+        self.assertEqual(radius.Packet.decode(c.recv_raw()).code_name, "Access-Challenge")
+        bob = "\tuser bob {\n\t\tpassword login = clear bobpw\n\t\tpassword pap = login\n\t\tprofile = eap-profile\n\t}\n"
+        d.reload(policy + bob, probe=lambda: set(d.workers()) - {old})
+        with self.assertRaises(TimeoutError, msg="the old worker answered a request without Message-Authenticator"):
+            c.access_request("bob", "bobpw")   # dropped: it must not end the context of the conversation
+        ack_identifier = peer.handshake_after_start()
+        reply = peer.send_eap(radius.eap_tls_ack(ack_identifier))
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+        done = time.monotonic()
+        c.send_raw(first)   # the first reply was lost: the old worker sends it again
+        r = radius.Packet.decode(c.recv_raw())
+        self.assertEqual((r.identifier, r.code_name), (200, "Access-Challenge"), r)
+        c.send_raw(identity(201))
+        with self.assertRaises(TimeoutError, msg="the old worker started a new EAP conversation"):
+            c.recv_raw()
+        dropped = 0
+        while True:     # the old worker drops the request until its context ends; then the new worker answers
+            try:
+                r = c.access_request("bob", "bobpw", message_authenticator=True)
+                break
+            except TimeoutError:
+                dropped += 1
+                self.assertLess(time.monotonic(), done + 25, "the hold of the old worker did not end")
+        self.assertEqual(r.code_name, "Access-Accept", "the old worker answered: %s" % r)
+        self.assertGreater(dropped, 0, "the request did not wait for the end of the hold")
+
+    def test_no_eap_message_after_the_hold(self):
+        """The old worker drops an EAP message that comes after its hold, also if the EAP session is not expired.
+
+        Each exchange extends the EAP session, but not the hold of a retiring worker. The worker sleeps in
+        select() while the hold ends, so it reads the final ACK before its timers end the context.
+        """
+        self.poll_with_select()
+        server = self.server_certificate()
+        policy = eap_policy(users=EAP_USERS, extra="\t\ttimeout = 20\n") % (server[0], server[1], self.ca.cert)
+        d = self.start_daemon(policy, udp=True, debug=1 << 20)
+        (old,) = d.workers()
+        for pid in d.descendants():     # the old worker exits after the test
+            d.baseline.forget(pid)
+        c = self.radius("radsecret", daemon=d, timeout=2.0)
+        peer = EapTlsPeer(c, self.ca, "cert-user", cert=self.client_cert)
+        start = time.monotonic()
+        peer.start()
+        hold_end = time.monotonic() + 20
+        d.reload(policy, probe=lambda: set(d.workers()) - {old})    # spawnd reads its signals each 8 s
+        time.sleep(max(0.0, start + 4 - time.monotonic()))     # the EAP session then expires at least 3 s after the hold
+        ack_identifier = peer.handshake_after_start()
+        self.stop_in_select(old)
+        self.assertLess(time.monotonic(), hold_end - 1, "the hold ended before the worker stopped")
+        time.sleep(max(0.0, hold_end + 1.5 - time.monotonic()))
+        ack = radius.eap_tls_ack(ack_identifier)
+        attrs = [(radius.USER_NAME, b"cert-user")] + radius.eap_attributes(ack) + [(radius.STATE, peer.state)]
+        c.send_raw(radius.Packet(radius.ACCESS_REQUEST, attributes=attrs).encode(c.secret, message_authenticator=True))
+        os.kill(old, signal.SIGCONT)
+        with self.assertRaises(TimeoutError, msg="the old worker answered after its hold"):
+            c.recv_raw()
+        deadline = time.monotonic() + 10
+        while True:     # the context ended: the new worker does not know the State
+            try:
+                reply = peer.send_eap(ack)
+                break
+            except TimeoutError:
+                self.assertLess(time.monotonic(), deadline, "no reply after the end of the hold")
+        self.assertEqual(reply.code_name, "Access-Reject", reply)
 
 
 @unittest.skipUnless(os.environ.get("TACTEST_SLOW"),

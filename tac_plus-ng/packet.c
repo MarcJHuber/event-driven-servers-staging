@@ -1675,6 +1675,14 @@ void rad_read(struct context *ctx, int cur)
 
     rad_pak_hdr *pak = &ctx->in->pak.rad;
 
+#ifdef WITH_SSL
+    if (ctx->udp_drain && (ctx->eap_hold_until < io_now.tv_sec || !(pak->code == RADIUS_CODE_ACCESS_REQUEST && eap_has_message(pak)))) {	// retiring: the client sends it again to a new worker
+	mem_free(ctx->mem, &ctx->in);
+	ctx->hdroff = 0;
+	return;
+    }
+#endif
+
     if (rad_check_failed(ctx, &ctx->in->pak.rad))
 	return;
 
@@ -1790,7 +1798,7 @@ void tac_write(struct context *ctx, int cur)
     }
     io_clr_o(ctx->io, cur);
 
-    if (ctx->dying && !ctx->delayed)
+    if (ctx->dying && !ctx->delayed && !(ctx->udp_drain && RB_first(ctx->sessions)))	// a request still waits for its reply
 	cleanup(ctx, cur);
 }
 

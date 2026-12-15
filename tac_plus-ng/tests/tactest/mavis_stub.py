@@ -65,8 +65,8 @@ State, all keys optional:
                 test released that request (see release)
   double_write  answer every request a second time, once the test released
                 it, and journal that as result "again" (#228)
-  hold          answer the n-th request of a child only once the test
-                released that request (see release)
+  hold          answer the n-th request of a child (or each n of a list)
+                only once the test released that request (see release)
   release       the number of the request (n in the journal) up to which a
                 child may go on with "hold", "quit" or "double_write"; Stub.release()
                 sets it. Until then the child waits, so the test decides when
@@ -267,7 +267,8 @@ def serve(libdir):
             if "expiry" in known:
                 d.set_expiry(known["expiry"])
         verdict, code = answers[result]
-        if state.get("hold") == n:
+        hold = state.get("hold")
+        if hold == n or (isinstance(hold, list) and n in hold):
             _wait_release(state_path, n)
         d.write(verdict, code, state.get("message"))
         if state.get("double_write"):
