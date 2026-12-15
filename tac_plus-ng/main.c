@@ -1173,9 +1173,9 @@ static void accept_control_tls(struct context *ctx, int cur)
 		    str_set(&ctx->tls_peer_cert_subject, t, 0);
 	    }
 	    if ((x = X509_get_issuer_name(cert))) {
-		char *t = X509_NAME_oneline(x, buf, sizeof(buf));
+		char *t = x509_name_oneline(ctx, x);
 		if (t)
-		    str_set(&ctx->tls_peer_cert_issuer, mem_strdup(ctx->mem, t), 0);
+		    str_set(&ctx->tls_peer_cert_issuer, t, 0);
 	    }
 
 	    AUTHORITY_KEYID *aki = (AUTHORITY_KEYID *) X509_get_ext_d2i(cert, NID_authority_key_identifier, NULL, NULL);
