@@ -381,9 +381,11 @@ void io_dns_add(struct io_dns_ctx *idc, sockaddr_union *su, io_dns_cb app_cb, vo
     switch (su->sa.sa_family) {
 #ifdef AF_INET
     case AF_INET:
-	snprintf(query, sizeof(query), "%u.%u.%u.%u.in-addr.arpa",
-		 (su->sin.sin_addr.s_addr >> 24) & 0xff,
-		 (su->sin.sin_addr.s_addr >> 16) & 0xff, (su->sin.sin_addr.s_addr >> 8) & 0xff, su->sin.sin_addr.s_addr & 0xff);
+	{
+	    // s_addr is in network order: the first octet is the first byte on each host
+	    unsigned char *o = (unsigned char *) &su->sin.sin_addr.s_addr;
+	    snprintf(query, sizeof(query), "%u.%u.%u.%u.in-addr.arpa", o[3], o[2], o[1], o[0]);
+	}
 	break;
 #endif				/* AF_INET */
 #ifdef AF_INET6
