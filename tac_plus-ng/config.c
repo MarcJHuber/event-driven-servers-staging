@@ -4601,7 +4601,7 @@ int parse_user_profile_list(struct sym *sym, tac_user *user, enum token attribut
     memcpy(s, list, len);
     // the parser reads only the end of s: its tokenizer never sees the value
     sym->in = sym->tin = s + len;
-    sym->len = sym->tlen = 1;
+    sym->len = sym->tlen = 0;
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
 	free(s);
