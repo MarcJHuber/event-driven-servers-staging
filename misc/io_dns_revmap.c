@@ -308,22 +308,6 @@ void io_dns_cancel(struct io_dns_ctx *idc, void *app_ctx)
     }
 }
 
-void io_dns_destroy(struct io_dns_ctx *idc)
-{
-#ifdef WITH_ARES
-    io_sched_del(idc->io, idc, (void *) io_ares_tick);
-#endif
-    RB_tree_delete(idc->by_app_ctx);
-#ifdef WITH_ARES
-    ares_destroy(idc->channel);
-    idc->channel = NULL;
-#endif
-#ifdef VRF_BINDTODEVICE
-    free(idc->vrf);
-#endif
-    free(idc);
-}
-
 void io_dns_add_addr(struct io_dns_ctx *idc, struct in6_addr *a, io_dns_cb app_cb, void *app_ctx)
 {
     if (idc) {
