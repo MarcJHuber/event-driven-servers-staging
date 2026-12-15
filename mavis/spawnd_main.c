@@ -646,6 +646,7 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	} else {
 	    io_set_i(common_data.io, ctx->fn);
 	}
+    }
 
     DebugOut(DEBUG_NET);
 }
