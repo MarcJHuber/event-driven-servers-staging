@@ -1584,6 +1584,24 @@ class CachedUserRealm(DaemonTestCase):
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()],
                          [("INFO", "ACK"), ("CHAL", "ACK"), ("AUTH", "ACK"), ("AUTH", "ACK")])
 
+    def test_pending_challenge_rejects_a_response_that_the_user_filter_keeps_from_the_backend(self):
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis prefetch chalresp")
+        top = "\tmavis cache timeout = 120\n" + backend + """
+	acl no_static_password { if (password == "reusable") deny permit }
+	mavis user filter = no_static_password
+"""
+        d, stub = self.dev(top, "\t\tmavis cache timeout = 60\n",
+                           users={"alice": {"password": "otp", "challenge": "next response"}})
+        with d.connect(listener="dev") as c:
+            session = c.session()
+            self.assertIn("next response", session.start(user="alice").server_msg)
+            stub.set(users={"alice": {"password": "other", "profile": "{ password login = permit }"}})
+            with d.connect(listener="dev") as other:
+                self.assertEqual(other.pap("alice", "other").status_name, "PASS")
+            self.assertEqual(session.cont("reusable").status_name, "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()],
+                         [("INFO", "ACK"), ("CHAL", "ACK"), ("AUTH", "ACK")])
+
 
     @needs_loopback_net
     def test_radius_chap_keeps_backend_error_for_an_expired_account(self):

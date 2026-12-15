@@ -568,6 +568,9 @@ static int query_mavis_auth_login(tac_session *session, void (*f)(tac_session *)
 	    || (session->user && (pw_ix == PW_MAVIS || session->user->passwd[pw_ix]->type == S_mavis)));
     session->flag_mavis_auth = 1;
     if (res) {
+	// Only a final ACK permits the response. A filtered or lost request leaves this result.
+	if (session->challenge || session->passwd_oneshot)
+	    session->mavisauth_res = S_deny;
 	// f() can run and end the session before mavis_lookup() returns
 	mavis_lookup(session, f, AV_V_TACTYPE_AUTH, PW_LOGIN);
 	return 1;
