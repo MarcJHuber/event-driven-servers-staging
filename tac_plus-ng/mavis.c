@@ -420,7 +420,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     // INFO still supplies the profile. MFA occurs after the password change check.
     if (result && !strcmp(result, AV_V_RESULT_OK) && mustchange && !is_info && !is_mab && (!session->passwd_changeable || is_mfa)) {
 	if (!stale && *usertable) {
-	    tac_user user = {.name = session->username };
+	    tac_user user = {.name = username };
 	    tac_user *u = RB_lookup(*usertable, &user);
 	    if (u && u->dynamic)
 		u->dynamic = 1;
