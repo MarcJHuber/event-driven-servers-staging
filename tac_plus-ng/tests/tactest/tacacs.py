@@ -629,7 +629,8 @@ class Session:
 
     def chap(self, user, password, challenge=None, ppp_id=1, **kw):
         """CHAP (RFC 8907 5.4.2.3): id, challenge and MD5(id + secret + challenge) in START."""
-        challenge = challenge or os.urandom(16)
+        if challenge is None:
+            challenge = os.urandom(16)
         response = hashlib.md5(bytes([ppp_id]) + _b(password) + challenge).digest()
         kw.setdefault("version", VERSION_ONE)
         return Dialog([self.start(user=user, data=bytes([ppp_id]) + challenge + response,

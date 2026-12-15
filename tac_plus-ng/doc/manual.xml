@@ -2455,7 +2455,7 @@ backend backendtacplus
             </row>
             <row>
               <entry>user</entry>
-              <entry>if not found in current realm</entry>
+              <entry>for static users only, if the current realm has no matching user</entry>
             </row>
           </tbody>
         </tgroup>
@@ -2463,7 +2463,10 @@ backend backendtacplus
       <para>A realm without a <literal>mavis module</literal> uses the module of the nearest parent realm that has one.
         <literal>mavis backend acl</literal> can change this choice.
         The <literal>REALM</literal> attribute of a query is the name of the session realm, also when the module is in a parent realm.
-        The <literal>user backend</literal> setting of the session realm decides if the daemon asks the module for a user that the configuration does not define.</para>
+        The <literal>user backend</literal> setting of the session realm decides if the daemon asks the module for a user that the configuration does not define.
+        A cached MAVIS user belongs to the realm of the session that sent the query.
+        The daemon parses the answer in that realm. Each realm caches its own MAVIS users.
+        The daemon looks for static users (<literal>user</literal> declarations in the configuration) by name in the current realm, then in each parent realm.</para>
     </section>
     <section>
       <title>Railroad Diagrams</title>
