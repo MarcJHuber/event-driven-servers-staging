@@ -389,9 +389,9 @@ void io_dns_add(struct io_dns_ctx *idc, sockaddr_union *su, io_dns_cb app_cb, vo
 #ifdef AF_INET6
     case AF_INET6:
 	for (int i = 15; i > -1; i--) {
-	    *t++ = hex[((char *) su->sin6.sin6_addr.s6_addr32)[i >> 2] & 0xf];
+	    *t++ = hex[su->sin6.sin6_addr.s6_addr[i] & 0xf];
 	    *t++ = '.';
-	    *t++ = hex[((char *) su->sin6.sin6_addr.s6_addr32)[i >> 2] >> 4];
+	    *t++ = hex[su->sin6.sin6_addr.s6_addr[i] >> 4];
 	    *t++ = '.';
 	}
 #define S "IP6.ARPA"
