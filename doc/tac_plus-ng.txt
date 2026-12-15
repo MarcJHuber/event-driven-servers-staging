@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 903bab9f4a284e6ef8abacdb3276ab4bad7f1ad9 $
+   $Id: edf35181af9ff5b83b3a72209fee230f97470db5 $
      __________________________________________________________
 
    Table of Contents
@@ -292,6 +292,20 @@ tac_plus-ng [ -P ] [ -d level ] [ -i child_id ] configuration-file [ id
      * If SIGHUP is sent to a child process it will stop accepting
        new connections from its master process. It will continue
        to serve the existing connections and terminate when idle.
+
+   A RADIUS/UDP client without DTLS has no connection. A child
+   process that gets no new connections from the master (after a
+   SIGHUP, or at the retire timeout) stops reading the requests of
+   these clients at once. A client with an unexpired EAP session
+   is an exception: the old child process reads the EAP messages
+   that continue its conversations until the EAP hold ends, and it
+   drops all other requests of that client (see the EAP section).
+   The old child process sends the replies to the requests that it
+   already works on, and then stops serving the client. A request
+   that the old child process did not read gets no reply, and the
+   client sends it again. When the old child process stops serving
+   the client, the next request goes to a new child process, with
+   the current configuration.
 
    Sending SIGUSR1 to the master process will cause it to abandon
    existing child processes (these will continue to serve the
@@ -4834,16 +4848,22 @@ server: EAP-Success
    hold; keep it longer than eap timeout. A worker that is asked
    to retire therefore stays alive and reachable through its
    connected socket while it holds an unexpired EAP session, and
-   the NAS can continue the conversation. The hold is an upper
-   bound: it is set from the latest state transition and is never
-   lowered when a session ends early, because another session may
-   share the context. With may-close = yes a context therefore
-   closes up to about eap timeout plus one 60-second periodics
-   tick after the last advance, instead of immediately. The hold
-   does not create cross-worker state. A crash or a forced kill
-   still loses the state and the NAS must restart the EAP
-   conversation. So must a NAS that changes its source address or
-   port, because that is a new flow that spawnd may give to
+   the NAS can continue the conversation. A plain RADIUS/UDP
+   context of a retiring worker does not extend its hold, and it
+   drops a request that does not continue an EAP conversation (a
+   new conversation or a non-EAP request). The NAS sends that
+   request again. After the hold, the old worker ends the context
+   at its next cleanup check, or after the last reply of the
+   context. Then the request goes to a new worker. The hold is an
+   upper bound: it is set from the latest state transition and is
+   never lowered when a session ends early, because another
+   session may share the context. With may-close = yes a context
+   therefore closes up to about eap timeout plus one 60-second
+   periodics tick after the last advance, instead of immediately.
+   The hold does not create cross-worker state. A crash or a
+   forced kill still loses the state and the NAS must restart the
+   EAP conversation. So must a NAS that changes its source address
+   or port, because that is a new flow that spawnd may give to
    another worker, and so must a conversation whose context is
    evicted by the last-recently-used limit. An unknown or expired
    State is logged with a hint that EAP state is worker-local and
