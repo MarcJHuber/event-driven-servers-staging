@@ -568,6 +568,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	    }
 
 	    tries--;
+	    v = NULL;		// av_recv() frees the attributes of avc
 	    if ((1 != poll(ufds, 1, mcx->timeout * 1000))
 		|| (!(ufds[0].revents & POLLIN))
 		|| (ra != av_recv(mcx, avc, mcx->sock, &sa, &bad))
