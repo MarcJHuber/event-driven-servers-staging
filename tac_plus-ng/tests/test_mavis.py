@@ -1724,23 +1724,28 @@ class LibmavisRefusesAMalformedList(DaemonTestCase):
     @needs_syslog
     @unittest.skipIf(os.environ.get("TACTEST_DEBUG"), "with a debug mask, the worker logs to stderr")
     def test_logged_once(self):
-        """The groups module and a script both refuse the ERR answer: libmavis logs each malformed list once."""
+        """The groups module and a script both refuse the ERR answer: libmavis logs each malformed list once, also a
+        list that is a LF (the backend sends it as a CR)."""
         if syslog_outside(self):
             return
         log = Syslog(self)
         d = self.start_daemon(self.GROUPS + Stub.module(childs=(1, 1), script=self.SCRIPT) + BACKEND + PERMIT)
-        Stub(d).set(users={"alice": {"password": "pw", "non_ack": dict(**self.MALFORMED[0], **self.MALFORMED[1])}},
+        users = {"alice": dict(**self.MALFORMED[0], **self.MALFORMED[1]), "bob": {"member": "\n", "memberof": "\n"}}
+        Stub(d).set(users={u: {"password": "pw", "non_ack": lists} for u, lists in users.items()},
                     result={"*": "ERROR"})
-        with d.connect() as c:
-            self.assertEqual(c.ascii_login("alice", "pw").status_name, "ERROR")
-        # the worker logs the result after each line of libmavis
-        deadline = time.monotonic() + 5
-        while not any(b"result for user alice is ERR" in m for m in log.messages) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertTrue(any(b"result for user alice is ERR" in m for m in log.messages), log.messages)
-        for attribute in (b"TACMEMBER", b"MEMBEROF"):
-            text = attribute + b" of user alice is malformed, the answer stays a backend error"
-            self.assertEqual(sum(text in m for m in log.messages), 1, log.messages)
+        for user in users:
+            with self.subTest(user=user):
+                with d.connect() as c:
+                    self.assertEqual(c.ascii_login(user, "pw").status_name, "ERROR")
+                # the worker logs the result after each line of libmavis
+                result = b"result for user %s is ERR" % user.encode()
+                deadline = time.monotonic() + 5
+                while not any(result in m for m in log.messages) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(any(result in m for m in log.messages), log.messages)
+                for attribute in (b"TACMEMBER", b"MEMBEROF"):
+                    text = b"%s of user %s is malformed, the answer stays a backend error" % (attribute, user.encode())
+                    self.assertEqual(sum(text in m for m in log.messages), 1, log.messages)
 
 
 class MalformedMemberofMfa(DaemonTestCase):

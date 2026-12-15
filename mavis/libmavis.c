@@ -377,7 +377,7 @@ static void av_list_fail(av_ctx *ac, int av_attribute, char *who)
 }
 
 // The list in av_attribute is malformed, so that no reader uses it (each list logged once): an ERR answer stays a
-// backend error with each malformed list as "\n", another answer is a FAIL
+// backend error with each malformed list as "\r" (a wire value has no CR), another answer is a FAIL
 void av_list_refuse(av_ctx *ac, int av_attribute, char *who)
 {
     char *r = av_get(ac, AV_A_RESULT);
@@ -387,9 +387,9 @@ void av_list_refuse(av_ctx *ac, int av_attribute, char *who)
     }
     for (int i = 0; av_lists[i] > -1; i++) {
 	char *v = av_get(ac, av_lists[i]);
-	if (v && strcmp(v, "\n") && av_list_check(v, av_lists[i] == AV_A_MEMBEROF)) {
+	if (v && strcmp(v, "\r") && av_list_check(v, av_lists[i] == AV_A_MEMBEROF)) {
 	    logmsg("%s: %s of user %s is malformed, the answer stays a backend error", who, av_char[av_lists[i]].name, av_get(ac, AV_A_USER));
-	    av_set(ac, av_lists[i], "\n");
+	    av_set(ac, av_lists[i], "\r");
 	}
     }
 }
