@@ -230,10 +230,11 @@ class Client:
 
     tls: an ssl.SSLContext for RADIUS over TLS (implies tcp); the secret
     should then be "radsec". sock: a connected datagram socket-like object
-    instead of a new UDP socket, e.g. tls.DtlsSocket.
+    instead of a new UDP socket, e.g. tls.DtlsSocket. device binds the
+    socket to a network device (SO_BINDTODEVICE, Linux), e.g. a VRF.
     """
 
-    def __init__(self, addr, secret, timeout=5.0, source=None, tcp=False, tls=None, sock=None):
+    def __init__(self, addr, secret, timeout=5.0, source=None, tcp=False, tls=None, sock=None, device=None):
         host, port = addr[0], addr[1]
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
         self.secret = _b(secret)
@@ -246,6 +247,8 @@ class Client:
         self.sock = socket.socket(family, socket.SOCK_STREAM if self.tcp else socket.SOCK_DGRAM)
         self.sock.settimeout(timeout)
         try:
+            if device is not None:
+                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode())
             if source is not None:
                 self.sock.bind((source, 0))
             self.sock.connect((host, port))
