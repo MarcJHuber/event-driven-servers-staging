@@ -5343,7 +5343,7 @@ enum token eval_tac_acl(tac_session *session, struct tac_acl *acl, enum token le
 	    report(DEBACL | DEBUG_REGEX_FLAG, "ACL %s: %smatch%s", acl->name.txt, res == S_permit ? "" : "no ", hint);
 	    return res;
 	default:
-	    action = action->n;
+	    break;
 	}
 
 	report(DEBACL | DEBUG_REGEX_FLAG, "ACL %s: %smatch%s", acl->name.txt, res == S_permit ? "" : "no ", hint);
