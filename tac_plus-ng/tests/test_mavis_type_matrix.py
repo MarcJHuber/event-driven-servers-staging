@@ -547,6 +547,18 @@ class Matrix:
             self.assertEqual(c.enable(WRONG).status_name, "FAIL")
         self.assert_no_fallback(d)
 
+    def test_enable_without_a_user_name(self):
+        """An enable request without a user name (a Cisco line without login authentication): the enable password of
+        the device decides, also after the INFO for the empty user name, and no fallback period starts."""
+        for enable, cases in (("clear enpw", (("enpw", "PASS"), (WRONG, "FAIL"))), ("permit", ((WRONG, "PASS"),)),
+                              ("login", (("enpw", "FAIL"),))):
+            with self.subTest(enable=enable):
+                d = self.start(REQUESTS["AUTH"][0] + f"\tenable 15 = {enable}\n" + FALLBACK_USER, stub=False)
+                for pw, status in cases:
+                    with d.connect() as c:
+                        self.assertEqual(c.enable(pw).status_name, status, pw)
+                self.assert_no_fallback(d)
+
     def test_empty_user_name_radius(self):
         """RADIUS PAP with an empty User-Name: AUTH for an empty user name, no ERROR."""
         if not LOOPBACK_NET:
