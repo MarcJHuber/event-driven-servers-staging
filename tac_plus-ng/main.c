@@ -2198,6 +2198,25 @@ static ssize_t recv_udp(struct context *ctx, void *buf, size_t len)
     }
 }
 
+// the rest of a datagram of a UDP context, cut to len bytes; 0 for an empty datagram
+ssize_t recv_inject_datagram(struct context *ctx, void *buf, size_t len, enum io_status *status)
+{
+    ssize_t res;
+    struct inject_buffer *b = ctx->inject_buf;
+    if (b && b->len > b->off) {
+	res = (ssize_t) (b->len - b->off < len ? b->len - b->off : len);
+	memcpy(buf, b->data + b->off, (size_t) res);
+	b->off = b->len = 0;
+	if (b->next) {
+	    ctx->inject_buf = b->next;
+	    mem_free(ctx->mem, &b);
+	}
+    } else
+	res = recv_udp(ctx, buf, len);
+    *status = (res >= 0) ? io_status_ok : (errno == EAGAIN || errno == EWOULDBLOCK) ? io_status_retry : io_status_error;
+    return res;
+}
+
 ssize_t recv_inject(struct context *ctx, void *buf, size_t len, int flags, enum io_status *status)
 {
     if (!status)
@@ -2686,11 +2705,10 @@ static int udp_is_dtls(struct scm_data_udp *sd __attribute__((unused)), tac_real
 #endif
 }
 
-// a RADIUS packet that fills the datagram
+// a RADIUS request; the octets after its Length are padding
 static int udp_radius_packet(struct scm_data_udp *sd)
 {
-    rad_pak_hdr *hdr = (rad_pak_hdr *) sd->data;
-    return sd->data_len >= (short) sizeof(rad_pak_hdr) && sd->data_len == ntohs(hdr->length);
+    return sd->data_len > 0 && rad_datagram_request(sd->data, (size_t) sd->data_len);
 }
 
 #ifdef WITH_SSL

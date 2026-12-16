@@ -180,6 +180,16 @@ class RequestsOfOneClient(DaemonTestCase):
         send_while_stopped(d.pid, [(s, access_request(1)), (s, b"\x01\x05\x00\x14abcd"), (s, access_request(3))])
         self.assertEqual(replies(s, 2, 5.0), {1, 3})
 
+    def test_datagram_of_another_code_between_requests(self):
+        """A datagram with a code that is no RADIUS request waits between two requests: the worker drops only it."""
+        d = self.start_daemon(POLICY, udp=True)
+        for name, other in (("code 38, Length below the size", DTLS13_RECORD),
+                            ("Disconnect-Request, Length equal to the size", b"\x28" + access_request(2)[1:])):
+            with self.subTest(name):
+                s = udp_client(self, d)
+                send_while_stopped(d.pid, [(s, access_request(1)), (s, other), (s, access_request(3))])
+                self.assertEqual(replies(s, 2, 5.0), {1, 3})
+
     def test_short_first_datagram(self):
         """The first datagram of the client is no RADIUS packet: the worker drops it, and answers the requests behind it."""
         d = self.start_daemon(POLICY, udp=True)
@@ -244,11 +254,91 @@ class SingleProcessRequestsOfOneClient(DaemonTestCase):
         send_while_stopped(d.pid, [(s, b"\x01\x05\x00\x14abcd"), (s, access_request(2)), (s, access_request(3))])
         self.assertEqual(replies(s, 2, 5.0), {2, 3})
 
+    def test_datagram_of_another_code_between_requests(self):
+        d = self.start_daemon(POLICY, udp=True, spawnd="\tsingle process = yes\n")
+        for name, other in (("code 38, Length below the size", DTLS13_RECORD),
+                            ("Disconnect-Request, Length equal to the size", b"\x28" + access_request(2)[1:])):
+            with self.subTest(name):
+                s = udp_client(self, d)
+                send_while_stopped(d.pid, [(s, access_request(1)), (s, other), (s, access_request(3))])
+                self.assertEqual(replies(s, 2, 5.0), {1, 3})
+
     def test_short_datagram_between_requests(self):
         d = self.start_daemon(POLICY, udp=True, spawnd="\tsingle process = yes\n")
         s = udp_client(self, d)
         send_while_stopped(d.pid, [(s, access_request(1)), (s, b"\x01\x05\x00\x14abcd"), (s, access_request(3))])
         self.assertEqual(replies(s, 2, 5.0), {1, 3})
+
+
+def with_length(datagram, length):
+    """datagram with another RADIUS Length field."""
+    return datagram[:2] + length.to_bytes(2, "big") + datagram[4:]
+
+
+def large_request(identifier, size, secret=SECRET):
+    """A valid Access-Request of size bytes, filled with Reply-Message attributes."""
+    req = radius.Packet(radius.ACCESS_REQUEST, identifier=identifier)
+    req.attributes = [(radius.USER_NAME, b"alice"),
+                      (radius.USER_PASSWORD, radius.encrypt_password("alicepw", secret.encode(), req.authenticator))]
+    fill = size - 20 - 7 - 18 - 18     # header, User-Name, User-Password, Message-Authenticator
+    while fill:
+        n = min(fill, 250) if fill - min(fill, 250) not in (1, 2) else fill - 3
+        req.attributes.append((radius.REPLY_MESSAGE, b"x" * (n - 2)))
+        fill -= n
+    data = req.encode(secret.encode(), message_authenticator=True)
+    assert len(data) == size, len(data)
+    return data
+
+
+# a DTLS 1.3 record (unified header 0x26: 8-bit sequence number, length 32): read as RADIUS, code 38 and Length 32
+DTLS13_RECORD = b"\x26\x00\x00\x20" + bytes(32)
+
+
+@needs_loopback_net
+class DatagramsOfOneSourcePort(DaemonTestCase):
+    """Datagrams of one client port that come one after the other: rad_read() reads each datagram as one packet.
+
+    RFC 2865 3: the receiver drops a packet shorter than its Length field, and ignores the octets after it.
+    """
+
+    CONFIG = None
+    SPAWND = ""
+    PADDING = bytes(7)
+
+    def client(self):
+        d = self.start_daemon(POLICY, udp=True, spawnd=self.SPAWND)
+        return udp_client(self, d)
+
+    def test_request_after_a_datagram_that_is_no_packet(self):
+        for name, bad in (("1 byte", b"\x01"), ("19 bytes", access_request(2)[:19]),
+                          ("Length 200", with_length(access_request(2), 200)),
+                          ("Length 10", with_length(access_request(2), 10)),
+                          ("larger than RFC 2865 3 allows", large_request(2, 4500)),
+                          ("code 38, Length below the size", DTLS13_RECORD)):
+            with self.subTest(name):
+                s = self.client()
+                s.send(access_request(1))
+                self.assertEqual(replies(s, 1, 5.0), {1})
+                s.send(bad)
+                s.send(access_request(3))
+                self.assertEqual(replies(s, 1, 5.0), {3})
+
+    def test_later_request_with_padding(self):
+        s = self.client()
+        s.send(access_request(1))
+        self.assertEqual(replies(s, 1, 5.0), {1})
+        s.send(access_request(2) + self.PADDING)
+        s.send(access_request(3))
+        self.assertEqual(replies(s, 2, 5.0), {2, 3})
+
+    def test_first_request_with_padding(self):
+        s = self.client()
+        s.send(access_request(1) + self.PADDING)
+        self.assertEqual(replies(s, 1, 5.0), {1})
+
+
+class DatagramsOfOneSourcePortSingleProcess(DatagramsOfOneSourcePort):
+    SPAWND = "\tsingle process = yes\n"
 
 
 SCM_UDPDATA_MORE = 8     # enum scm_token in mavis/scm.h
