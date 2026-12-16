@@ -1450,6 +1450,7 @@ static void do_enable(tac_session *session)
     if ((session->ctx->host->augmented_enable == TRISTATE_YES) && (S_permit == eval_tac_acl(session, session->ctx->realm->enable_user_acl, S_realm))
 	) {
 	session->username.txt[0] = 0;
+	session->username.len = 0;
 	session->authfn = do_enable_augmented;
 	do_enable_augmented(session);
 	return;
@@ -1459,6 +1460,7 @@ static void do_enable(tac_session *session)
 	&& !session->enable_getuser && (session->ctx->host->anon_enable == TRISTATE_NO)) {
 	session->enable_getuser = 1;
 	session->username.txt[0] = 0;
+	session->username.len = 0;
 	session->authfn = do_enable_getuser;
 	do_enable_getuser(session);
 	return;
