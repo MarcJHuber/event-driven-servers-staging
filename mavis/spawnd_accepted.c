@@ -392,9 +392,34 @@ void spawnd_udp_return(struct scm_data_udpreturn *r)
     spawnd_accepted_next(ctx);
 }
 
+// the overload action for all listeners
+static void limit_reached(struct spawnd_context *ctx)
+{
+    logmsg("limit of %d concurrent users reached, %s new connections", common_data.users_cur, spawnd_data.overload_hint);
+    set_proctitle(ACCEPT_NO);
+    spawnd_data.listeners_inactive = -1;
+    for (int i = 0; i < spawnd_data.listeners_max; i++)
+	if (spawnd_data.listener_arr[i]->listen_backlog != spawnd_data.listener_arr[i]->overload_backlog)
+	    listen(spawnd_data.listener_arr[i]->fn, spawnd_data.listener_arr[i]->overload_backlog);
+    switch (spawnd_data.overload) {
+    case S_queue:
+	for (int i = 0; i < spawnd_data.listeners_max; i++)
+	    io_clr_i(ctx->io, spawnd_data.listener_arr[i]->fn);
+	break;
+    case S_reset:
+	for (int i = 0; i < spawnd_data.listeners_max; i++) {
+	    io_close(spawnd_data.listener_arr[i]->io, spawnd_data.listener_arr[i]->fn);
+	    spawnd_data.listener_arr[i]->fn = -1;
+	}
+	break;
+    default:
+	;
+    }
+}
+
 void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused)))
 {
-    int s = -1, i, min, min_i, res, flags;
+    int s = -1, min, min_i, res, flags;
     int one = 1;
     int iteration_cur = 0;
     struct in6_addr addr;
@@ -408,7 +433,9 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused))
 
     if (ctx->socktype == SOCK_DGRAM) {
 	if (common_data.users_cur >= common_data.users_max_total) {	// another listener took the last slot
-	    if (spawnd_data.overload == S_close)	// as for TCP: the datagram is dropped
+	    if (!spawnd_data.listeners_inactive)	// "users max = 0": no context took the last slot
+		limit_reached(ctx);
+	    if (spawnd_data.overload == S_close && ctx->fn > -1)	// as for TCP: the datagram is dropped
 		free(read_udp(ctx, ctx->fn, &remote_su));
 	    spawnd_accepted_next(ctx);	// no timer; spawnd_resume_listeners() starts it again
 	    DebugOut(DEBUG_NET);
@@ -707,29 +734,9 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused))
 	spawnd_data.server_arr[min_i]->use++, common_data.users_cur++;
     }
 
-    if (common_data.users_cur == common_data.users_max_total) {
-	logmsg("limit of %d concurrent users reached, %s new connections", common_data.users_cur, spawnd_data.overload_hint);
-	set_proctitle(ACCEPT_NO);
-	spawnd_data.listeners_inactive = -1;
-	for (i = 0; i < spawnd_data.listeners_max; i++)
-	    if (spawnd_data.listener_arr[i]->listen_backlog != spawnd_data.listener_arr[i]->overload_backlog)
-		listen(spawnd_data.listener_arr[i]->fn, spawnd_data.listener_arr[i]->overload_backlog);
-	switch (spawnd_data.overload) {
-	case S_queue:
-	    for (i = 0; i < spawnd_data.listeners_max; i++)
-		io_clr_i(ctx->io, spawnd_data.listener_arr[i]->fn);
-	    break;
-	case S_reset:
-	    for (i = 0; i < spawnd_data.listeners_max; i++) {
-		io_close(spawnd_data.listener_arr[i]->io, spawnd_data.listener_arr[i]->fn);
-		spawnd_data.listener_arr[i]->fn = -1;
-	    }
-	    break;
-	default:
-	    ;
-	}
-
-    } else
+    if (common_data.users_cur == common_data.users_max_total)
+	limit_reached(ctx);
+    else
 	set_proctitle(ACCEPT);
 
     spawnd_accepted_next(ctx);

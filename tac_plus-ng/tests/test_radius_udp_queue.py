@@ -476,6 +476,21 @@ class UserLimit(DaemonTestCase):
         before, after = self.served_after_the_worker_ends(d, clients)
         self.assertEqual((before, after, d.proc.poll()), (2, [{0}, {1}, {2}, {3}], None))
 
+    def test_no_slot_at_all(self):
+        """"users max = 0": spawnd turns the UDP listener off and does not read it again and again."""
+        d = self.start_daemon(POLICY, udp=True, check=False,
+                              spawnd="\tspawn { instances min = 1 instances max = 1 users max = 0 }\n")
+        c = udp_client(self, d)
+        c.send(access_request(1))
+        deadline = time.monotonic() + 5.0
+        while not listener_queue(*d.udp_addr):
+            self.assertLess(time.monotonic(), deadline, "the datagram is not on the listener")
+            select.select([], [], [], 0.01)
+        before = cpu_seconds(d.pid)
+        time.sleep(1.0)
+        busy = cpu_seconds(d.pid) - before
+        self.assertEqual((replies(c, 1, 1.0), busy < 0.5, d.proc.poll()), (set(), True, None), busy)
+
 
 @unittest.skipUnless(LINUX, "SIGSTOP")
 @needs_loopback_net
