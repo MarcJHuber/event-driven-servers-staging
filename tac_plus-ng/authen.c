@@ -3186,13 +3186,13 @@ static void do_radius_callcheck(tac_session *session)
 
     if (session->mavisauth_res == S_error) {
 	// Backend failure.
-	report_auth(session, info, hint, res);
+	report_auth(session, info, hint_backend_error, S_error);
 	rad_send_error(session, RADIUS_V_ERROR_CAUSE_RESOURCES_UNAVAILABLE);
 	return;
     }
 
     if (session->mavisauth_res == S_deny) {
-	report_auth(session, info, hint, res);
+	report_auth(session, info, hint_failed, res);
 	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
 	return;
     }
@@ -3220,6 +3220,7 @@ static void do_radius_callcheck(tac_session *session)
 	if (res != S_permit) {
 	    report(session, LOG_DEBUG, DEBUG_AUTHOR_FLAG, "endpoint %s@%s realm %s denied by ACL", session->nac_addr_ascii.txt, session->ctx->device_addr_ascii.txt, session->ctx->realm->name.txt);
 	    res = S_deny;
+	    hint = hint_denied_by_acl;
 	    resp = eval_log_format(session, session->ctx, NULL, li_denied_by_acl, io_now.tv_sec, NULL);
 	}
     }

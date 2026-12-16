@@ -36,6 +36,10 @@ and the journal of the stub shows the result that the back-end gave on:
               module, and that module decides (unless the row has
               unknown_nak)
 
+MAB is a RADIUS Call-Check request for the MAC of an endpoint (a lookup):
+a back-end that answers it gives the endpoint profile, the other ones
+give it on with the result of the earlier module.
+
 HOST and DACL requests look up a device address or an ACL name. The C
 back-ends and mavis_tacplus-ng_ldap.pl give them on in the same branch
 as CHAL; the matrix does not send them.
@@ -51,6 +55,7 @@ import pwd
 import re
 import shutil
 import string
+import struct
 import sys
 import time
 import unittest
@@ -294,7 +299,7 @@ BACKENDS = (
     Backend("pammavis-mt", PAM_MT[0], AUTH_CHPW, INFO, user="root", password="pampw",
             problem=PAM_MT[1], required=PAM_MT[2]),
     Backend("pammavis", PAM[0], AUTH_CHPW, INFO, user="root", password="pampw", problem=PAM[1], required=PAM[2]),
-    Backend("mavis_tacplus-ng-demo-database.pl", demo_perl_module, frozenset({"AUTH"}), INFO, refuses=CHPW_REFUSED,
+    Backend("mavis_tacplus-ng-demo-database.pl", demo_perl_module, frozenset({"AUTH"}), INFO | {"MAB"}, refuses=CHPW_REFUSED,
             user="demo", password="demo", any_user=True, unknown_nak=True, problem=lambda: None),
     Backend("mavis_tacplus_demo.py", demo_python_module("mavis_tacplus_demo.py"), frozenset({"AUTH"}), INFO,
             refuses=CHPW_REFUSED, user="demo", password="demo", gives_on={"AUTH": "NFD"}, problem=lambda: None),
@@ -337,6 +342,12 @@ ACK_BEFORE = "\t\tscript in {{\n\t\t\tif ($$TACTYPE == {}) set $$RESULT = ACK\n\
 NFD_SCRIPT = ACK_BEFORE.replace("= ACK", "= NFD")
 # an earlier module that answers NFD and MAVIS_DOWN for one request type
 NFD_BEFORE = "\tmavis module = null {{\n" + NFD_SCRIPT + "\t}}\n"
+
+
+# MAB: a RADIUS Call-Check request (Service-Type 10) from the NAS, with the MAC in Calling-Station-Id
+MAB_MAC = "11:22:33:44:55:66"
+MAB_COMMON = (f'\tinclude = "{test_radmavis.DICTIONARY}"\n\tendpoint backend = mavis\n'
+              f"\tdevice radius-nas {{\n\t\taddress = {test_radmavis.NAS}\n\t\tradius.key = {test_radmavis.SECRET}\n\t}}\n")
 
 
 class Matrix:
@@ -470,6 +481,32 @@ class Matrix:
                     self.assertEqual(r.status_name, "FAIL", r)
                     expected = self.row.bad_name_lookup_result or earlier if user == BAD_NAME else earlier
                     self.assertEqual([e["in_result"] for e in entries], [expected], "not the result of the earlier module")
+
+    def mab(self, script=""):
+        """Start the daemon and send one MAB request: the reply, and the MAB entries of the stub."""
+        d = self.start(MAB_COMMON, script=script)
+        user = MAB_MAC.replace(":", "")
+        c = self.radius(test_radmavis.SECRET, daemon=d, source=test_radmavis.NAS, tcp=True)
+        r = c.access_request(user, user, attributes=[(6, struct.pack("!I", 10)), (31, MAB_MAC.encode())],
+                             message_authenticator=True)
+        return r, Stub(d).requests(type="MAB")
+
+    def test_mab(self):
+        if not LOOPBACK_NET:
+            self.skipTest("not all 127.0.0.0/8 addresses of the tests are local (see needs_loopback_net)")
+        if "MAB" in self.row.lookups:  # the endpoint profile of the back-end: the next module is not asked
+            r, entries = self.mab()
+            self.assertEqual(r.code_name, "Access-Accept", r)
+            self.assertEqual(entries, [], "the next module got MAB")
+            return
+        # no back-end knows the MAC as a user: "user not found" (unknown_result) of a back-end that looks first
+        for script, earlier in (("", None), (ACK_BEFORE.format("MAB"), "ACK")):
+            r, entries = self.mab(script)
+            with self.subTest(earlier=earlier):
+                # the stub answers NOTFOUND
+                self.assertEqual(r.code_name, "Access-Reject", r)
+                self.assertEqual([e["in_result"] for e in entries], [self.row.unknown_result or earlier],
+                                 "not the result of the earlier module")
 
     def test_bad_name(self):
         """BAD_NAME: the next module decides; its ACK passes, its NAK fails."""

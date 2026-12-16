@@ -10,15 +10,17 @@ Calling-Station-Id is a MAB request: the daemon looks for the endpoint
 of that MAC address, locally or in the MAVIS backend.
 """
 
+import glob
 import html
 import os
 import re
+import shutil
 import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 from tactest import SOURCE, DaemonTestCase, Stub, needs_loopback_net, radius
-from tactest.daemon import parse_only
+from tactest.daemon import parse_only, scratch_dir
 from test_radius import DICTIONARY, NAS, SECRET
 
 SERVICE_TYPE = 6
@@ -70,6 +72,7 @@ class CallCheckCase(DaemonTestCase):
 
 
 MAC = "11:22:33:44:55:66"
+AGGREGATE = "\taggregate endpoint = 11:22:33:00:00:00/FF:FF:FF:00:00:00\n"
 TUNNEL_TYPE = 64
 TUNNEL_MEDIUM_TYPE = 65
 TUNNEL_PRIVATE_GROUP_ID = 81
@@ -289,6 +292,321 @@ class TaggedAttributes(CallCheckCase):
         self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"\x01" + b"1234"])
 
 
+@needs_loopback_net
+class CallCheckLog(CallCheckCase):
+    """The authentication log gives the result of a MAB request: the answer of the backend or the deny of the profile."""
+
+    CONFIG = Stub.module() + DEVICE + """
+	radius.access log = authentication
+	log result {
+		destination = "$tmp/result.log"
+		radius.access format = "$${user} $${result}"
+	}
+	radius.access log = result
+	endpoint backend = mavis
+	endpoint 00:00:00:00:00:09 {
+		profile { script { deny } }
+	}
+""" + PERMIT
+
+    def logged(self, result, mac, reply=3):
+        """The text of the log line of a MAB request for mac, from the Calling-Station-Id on."""
+        stub = Stub(self.daemon)
+        stub.set(result={"MAB": result})
+        r = mab(self.radius(SECRET), mac)
+        self.assertEqual(r.code, reply, r)
+        key = "\t%s\t\tradius call check " % mac
+        log = self.wait_log("authentication", key)
+        return log[log.index(key) + len(key):].split("\t")[0]
+
+    def test_backend_nak(self):
+        """A NAK of the backend is logged as "failed", not as "no such user"."""
+        self.assertEqual(self.logged("NAK", "00:00:00:00:00:01"), "failed")
+
+    def test_backend_error(self):
+        """An ERROR of the backend is logged as a backend error, and the reply is Protocol-Error (52)."""
+        self.assertEqual(self.logged("ERROR", "00:00:00:00:00:02", 52), "failed (backend error)")
+
+    def test_result_of_a_backend_error(self):
+        """The result of a backend ERROR in the log is "error", as for other RADIUS requests."""
+        self.logged("ERROR", "00:00:00:00:00:04", 52)
+        log = self.wait_log("result", "000000000004 ")
+        self.assertIn("000000000004 error\n", log)
+
+    def test_backend_notfound(self):
+        """A MAC that the backend does not know is logged as "no such user"."""
+        self.assertEqual(self.logged("NOTFOUND", "00:00:00:00:00:03"), "failed (no such user)")
+
+    def test_profile_deny(self):
+        """The deny of the endpoint profile is logged as a deny, not with the hint of the access check."""
+        self.assertEqual(self.logged("ACK", "00:00:00:00:00:09"), "denied by ACL")
+
+
+def _crc32_table():
+    """The table of crc32_update() (misc/crc32.c): CRC-32 with polynomial 0x04C11DB7, highest bit first."""
+    table = []
+    for i in range(256):
+        c = i << 24
+        for _ in range(8):
+            c = ((c << 1) ^ (0x04C11DB7 if c & 0x80000000 else 0)) & 0xFFFFFFFF
+        table.append(c)
+    return table
+
+
+CRC32_TABLE = _crc32_table()
+
+
+def same_crc32(name):
+    """A printable name of the same length as name whose crc32_update() bytes differ, but give the same CRC.
+
+    crc32_update() is linear: for two strings of the same length, the CRC after the same bytes before and
+    after them is the same if the CRC of their XOR, from 0, is 0. The last 4 bytes of the XOR set that CRC
+    to 0 (each step back, the low byte of the value gives the table entry).
+    """
+    low = {t & 0xFF: k for k, t in enumerate(CRC32_TABLE)}
+    for n in range(256 ** 3):
+        head = bytes(b ^ ((n >> (8 * i)) & 0xFF) for i, b in enumerate(name.encode()[:-4]))
+        r = 0
+        for b in bytes(x ^ y for x, y in zip(head, name.encode())):
+            r = ((r << 8) ^ CRC32_TABLE[((r >> 24) ^ b) & 0xFF]) & 0xFFFFFFFF
+        ks, t = [], 0
+        for _ in range(4):
+            k = low[t & 0xFF]
+            ks.insert(0, k)
+            t = (t ^ CRC32_TABLE[k]) >> 8
+        tail = []
+        for k in ks:
+            tail.append(k ^ (r >> 24))
+            r = ((r << 8) ^ CRC32_TABLE[k]) & 0xFFFFFFFF
+        assert r == 0
+        other = head + bytes(d ^ b for d, b in zip(tail, name.encode()[-4:]))
+        if other != name.encode() and all(0x21 <= b < 0x7F for b in other):
+            return other.decode()
+    raise AssertionError("no printable name")
+
+
+@needs_loopback_net
+class RuleOnTheOriginalUserName(CallCheckCase):
+    """A rule on "user.original" for MAB requests with other User-Names from one MAC on one connection."""
+
+    CONFIG = DEVICE + f"""
+	endpoint {MAC} {{ }}
+	ruleset {{
+		rule {{ script {{ if (user.original == allowed) permit deny }} }}
+	}}
+"""
+
+    def test_each_user_name_gets_its_own_result(self):
+        """The ruleset result of User-Name "allowed" is not the result of User-Name "other" with the same MAC."""
+        client = self.radius(SECRET)
+        r = call_check(client, "allowed", "allowed", MAC)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        r = call_check(client, "other", "other", MAC)
+        self.assertEqual(r.code_name, "Access-Reject", r)
+        r = call_check(client, "allowed", "allowed", MAC)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+    def test_same_crc32(self):
+        """Two User-Names with the same CRC32 of the key fields get their own results."""
+        other = same_crc32("allowed")
+        self.assertNotEqual(other, "allowed")
+        client = self.radius(SECRET)
+        r = call_check(client, "allowed", "allowed", MAC)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        r = call_check(client, other, other, MAC)
+        self.assertEqual(r.code_name, "Access-Reject", (other, r))
+
+    def test_field_boundaries(self):
+        """User-Name "allowed-" with "11:22..." and User-Name "allowed" with "-11:22..." are two keys: the same bytes in a row."""
+        client = self.radius(SECRET)
+        r = call_check(client, "allowed-", "allowed-", MAC)
+        self.assertEqual(r.code_name, "Access-Reject", r)
+        r = call_check(client, "allowed", "allowed", "-" + MAC)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+
+@needs_loopback_net
+class RuleOnTheUserNameOfAnAlias(CallCheckCase):
+    """A rule on "user" for PAP requests as a user and as its alias on one connection."""
+
+    CONFIG = DEVICE + """
+	user alice {
+		alias = bob
+		password login = clear pw
+		password pap = login
+	}
+	profile ok { script { permit } }
+	ruleset {
+		rule { script { if (user == alice) { profile = ok permit } deny } }
+	}
+"""
+
+    def test_alias_and_user_get_their_own_results(self):
+        client = self.radius(SECRET)
+        r = client.access_request("bob", "pw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Reject", r)
+        r = client.access_request("alice", "pw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+
+@needs_loopback_net
+class RewriteInTheRuleset(CallCheckCase):
+    """A rewrite in the ruleset sets user.original: the result cache still finds the result of the same PAP request."""
+
+    CONFIG = None
+
+    def test_second_request_gets_the_cached_result(self):
+        d = self.start_daemon(DEVICE + """
+	rewrite other { rewrite /^nomatch$$/ x }
+	user alice {
+		password login = clear pw
+		password pap = login
+	}
+	profile ok { script { permit } }
+	ruleset {
+		rule { script { rewrite user = other profile = ok permit } }
+	}
+""", debug=512)
+        client = self.radius(SECRET, daemon=d)
+        for i in range(2):
+            with self.subTest(request=i):
+                r = client.access_request("alice", "pw", message_authenticator=True)
+                self.assertEqual(r.code_name, "Access-Accept", r)
+        with open(d.stderr_path, errors="replace") as f:
+            self.assertIn("cached: permit (profile: ok)", f.read())
+
+
+# the backend authorizes a MAC itself
+MAB_VERDICT = r"""
+		script out {
+			if ($$TACTYPE == MAB) {
+				set $$VERDICT = "TRUE"
+			}
+		}"""
+
+
+@needs_loopback_net
+class MabInTheTacinfoCache(CallCheckCase):
+    """tacinfo_cache above the backend, "endpoint backend = mavis", and no endpoint cache in the daemon."""
+
+    CONFIG = None
+
+    def start(self, script="", ruleset=PERMIT, profile=vlan_profile(1234), options=""):
+        cache = scratch_dir("tacinfo-mab")
+        self.addCleanup(shutil.rmtree, cache)
+        d = self.start_daemon('\tmavis module = tacinfo_cache { directory = "%s" %s }\n' % (cache, options)
+                              + Stub.module(childs=(1, 1), script=script)
+                              + DEVICE + "\tendpoint backend = mavis\n" + ruleset)
+        stub = Stub(d)
+        user = MAC.replace(":", "")
+        stub.set(users={user: {"profile": "{ %s }" % profile} if profile else {}}, result={"MAB": "ACK"})
+        return d, stub, cache
+
+    def test_second_mab_is_answered_from_the_cache(self):
+        """The second MAB for the MAC gets the same Access-Accept from the cache file, without a backend request."""
+        d, stub, _ = self.start()
+        for source in ("backend", "cache"):
+            with self.subTest(source=source):
+                r = mab(self.radius(SECRET, daemon=d))
+                self.assertEqual(r.code_name, "Access-Accept", r)
+                self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("MAB", "ACK")])
+
+    def test_endpoint_cache_timeout(self):
+        """A cache file older than "endpoint cache timeout" is not an answer: the backend gets the MAB request (manual)."""
+        d, stub, cache = self.start(options="endpoint cache timeout = 30")
+        r = mab(self.radius(SECRET, daemon=d))
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        (path,) = glob.glob(os.path.join(cache, "*", "*"))
+        for age, requests in ((20, 1), (40, 2)):
+            with self.subTest(age=age):
+                t = time.time() - age
+                os.utime(path, (t, t))
+                r = mab(self.radius(SECRET, daemon=d))
+                self.assertEqual(r.code_name, "Access-Accept", r)
+                self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
+                self.assertEqual(stub.count(), requests)
+
+    def test_answer_with_a_verdict(self):
+        """A MAC that the backend authorizes with VERDICT gets Access-Accept for each MAB, also if the ruleset denies.
+
+        The endpoint has no profile, so the ruleset decides when there is no VERDICT.
+        """
+        d, stub, _ = self.start(MAB_VERDICT, """
+	ruleset {
+		rule { script { deny } }
+	}
+""", None)
+        for i in range(2):
+            with self.subTest(request=i):
+                r = mab(self.radius(SECRET, daemon=d))
+                self.assertEqual(r.code_name, "Access-Accept", r)
+        # the cache file has no VERDICT: the answer is not kept
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("MAB", "ACK")] * 2)
+
+
+@needs_loopback_net
+class EndpointStatementTurnsOnMab(CallCheckCase):
+    """The configuration of LocalUsers and one endpoint block: Call-Check with a MAC is MAB now (manual)."""
+
+    CONFIG = DEVICE + f"""
+	user {MAB_USER} {{
+		password login = clear {MAB_USER}
+		password pap = login
+	}}
+	endpoint 00:00:00:00:00:09 {{ }}
+""" + POLICY
+
+    def test_mac_configured_as_a_user(self):
+        """MAB for a MAC that is configured as a user, but not as an endpoint, gets Access-Reject."""
+        r = call_check(self.radius(SECRET), MAB_USER, MAB_USER, "11-22-33-44-55-66")
+        self.assertEqual(r.code_name, "Access-Reject", r)
+
+
+@needs_loopback_net
+class AggregateCoversItsEndpoints(CallCheckCase):
+    """An endpoint block for a MAC in the range of an aggregate does not apply (manual)."""
+
+    CONFIG = DEVICE + AGGREGATE + f"""
+	endpoint 11:22:33:00:00:00 {{
+		{vlan_profile(9)}
+	}}
+	endpoint {MAC} {{
+		{vlan_profile(1234)}
+	}}
+""" + PERMIT
+
+    def test_mac_in_the_range_gets_the_base_endpoint(self):
+        r = mab(self.radius(SECRET))
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"9"])
+
+
+class MacFormat(DaemonTestCase):
+    """The MAC address formats of the manual, in the endpoint list of a group."""
+
+    CONFIG = None
+
+    def parse(self, mac):
+        path = self.scratch_file("mac.cfg", f"""id = spawnd {{ listen = {{ port = 4949 }} }}
+id = tac_plus-ng {{
+	group g {{ endpoint = "{mac}" }}
+}}
+""")
+        return parse_only(path)
+
+    def test_formats(self):
+        for mac in ("112233445566", "11:22:33:44:55:66", "11-22-33-44-55-66", "1122.3344.5566", "AABB:ccdd:EEFF", "11::22-33.4455:66"):
+            with self.subTest(mac=mac):
+                code, out = self.parse(mac)
+                self.assertEqual(code, 0, out)
+        for mac in ("11:22:33:44:55:66:", "11:22:33:44:55", "11:22:33:44:55:66:77", "11_22_33_44_55_66", "1122334455gg"):
+            with self.subTest(mac=mac):
+                code, out = self.parse(mac)
+                self.assertGreater(code, 0, out)
+                self.assertIn("Expected a mac address", out)
+
+
 VENDOR_SPECIFIC = 26
 JUNIPER = 2636
 JUNIPER_LOCAL_USER_NAME = 1
@@ -324,14 +642,30 @@ class TagRange(DaemonTestCase):
 
     CONFIG = None
 
-    def parse(self, tag):
-        path = self.scratch_file("tag-%s.cfg" % tag, f"""id = spawnd {{ listen = {{ port = 4949 }} }}
+    def parse(self, tag, attribute="Tunnel-Private-Group-ID", value='"1234"'):
+        path = self.scratch_file("tag-%s-%s.cfg" % (attribute, tag), f"""id = spawnd {{ listen = {{ port = 4949 }} }}
 id = tac_plus-ng {{
 	include = "{DICTIONARY}"
-	profile p {{ script {{ set radius[Tunnel-Private-Group-ID:{tag}] = "1234" permit }} }}
+	profile p {{ script {{ set radius[{attribute}:{tag}] = {value} permit }} }}
 }}
 """)
         return parse_only(path)
+
+    def test_tagged_integer_above_24_bits_is_a_parse_error(self):
+        """A tagged integer has 24 bits for the value (RFC 2868): a larger value is a parse error, not a value without its high byte."""
+        code, out = self.parse(1, "Tunnel-Type", 0xffffff)
+        self.assertEqual(code, 0, out)
+        code, out = self.parse(1, "Tunnel-Type", 0x1000000)
+        self.assertGreater(code, 0, out)
+        self.assertIn("RADIUS value 16777216 too large for tagged attribute Tunnel-Type", out)
+
+    def test_tag_on_an_attribute_without_tags_is_a_parse_error(self):
+        """A tag on an address or time attribute is a parse error: the reply cannot hold it."""
+        for attribute, value in (("Framed-IP-Address", "10.0.0.1"), ("Framed-IPv6-Address", "2001:db8::1"), ("Event-Timestamp", "1")):
+            with self.subTest(attribute=attribute):
+                code, out = self.parse(3, attribute, value)
+                self.assertGreater(code, 0, out)
+                self.assertIn("RADIUS attribute %s cannot have a tag" % attribute, out)
 
     def test_tag_out_of_range_is_a_parse_error(self):
         """A tag of 0 or above 31 is a parse error; a tag from 1 to 31 is accepted."""
@@ -585,9 +919,6 @@ class ExpiredEndpointInARealmWithoutUsers(CallCheckCase):
         self.assertEqual(r.code_name, "Access-Accept", r)
         self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
         self.assertEqual(stub.count(), 2)
-
-
-AGGREGATE = "\taggregate endpoint = 11:22:33:00:00:00/FF:FF:FF:00:00:00\n"
 
 
 @needs_loopback_net
