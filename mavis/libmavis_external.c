@@ -312,9 +312,22 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
     }
 }
 
+static void drain_stderr(struct context *);
+
 #define HAVE_mavis_drop_in
 static void mavis_drop_in(mavis_ctx *mcx)
 {
+    // no event loop reads the stderr pipes any more: log what is in them (an exec error) while argv[0] is set
+    for (int i = 0; i < mcx->child_max; i++)
+	if (mcx->cx[i])
+	    drain_stderr(mcx->cx[i]);
+    for (rb_node_t * rbn; (rbn = RB_first(mcx->junkcontexts));) {
+	struct context *ctx = RB_payload(rbn, struct context *);
+	RB_delete_but_keep_data(mcx->junkcontexts, rbn);
+	drain_stderr(ctx);
+	free_context(ctx);
+    }
+
     free(mcx->path);
 
     for (int i = 0; mcx->argv[i]; i++)
@@ -709,6 +722,16 @@ static void read_err_from_child(struct context *ctx, int cur __attribute__((unus
 	child_closed_stderr(ctx, cur);
 
     DebugOut(DEBUG_PROC);
+}
+
+// Logs the stderr bytes of a child that are in the pipe; fd_err is non-blocking. ctx must not be in junkcontexts.
+static void drain_stderr(struct context *ctx)
+{
+    // 256 reads cover 1 MiB, the default largest pipe of an unprivileged process (Linux)
+    for (int i = 0; i < 256 && ctx->fd_err > -1; i++)
+	read_err_from_child(ctx, ctx->fd_err);
+    if (ctx->fd_err > -1)
+	child_closed_stderr(ctx, -1);
 }
 
 static int fork_child(mavis_ctx *mcx, int i)
