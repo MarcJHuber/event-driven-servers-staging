@@ -1763,7 +1763,7 @@ class ProfileOfAReplacedUser(DaemonTestCase):
 
     CONFIG = None
 
-    def test_authorization_after_the_session_of_the_replaced_user(self):
+    def test_enable_after_the_session_of_the_replaced_user(self):
         d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + PERMIT + "\tmavis cache timeout = 60\n")
         stub = Stub(d)
         stub.set(users={"alice": {"password": "pw", "profile": "{ profile { enable 15 = login "
@@ -1776,12 +1776,16 @@ class ProfileOfAReplacedUser(DaemonTestCase):
             # the AUTH answer replaces the user of the INFO answer
             stub.set(users={"alice": {"password": "pw"}})
             self.assertEqual(s.cont("pw").status_name, "PASS")
-            # a new session on the connection: the cache entry still has the profile of the first user
-            r = c.author("alice", ["service=shell", "cmd="])
-            self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=7"]))
+            # a new session on the connection with the same request: the cache entry still has the profile of the
+            # first user, and its "enable 15 = login" lets the user in
+            s = c.session()
+            first = s.start(user="alice", authen_type=tacacs.AUTHEN_TYPE_ASCII, service=tacacs.AUTHEN_SVC_ENABLE,
+                            priv_lvl=15)
+            self.assertEqual(first.status_name, "GETPASS")
+            self.assertEqual(s.cont("pw").status_name, "PASS")
         # the control: the cached user (of the AUTH answer) has no such profile, only the cache entry has it
         with d.connect() as c:
-            self.assertNotEqual(c.author("alice", ["service=shell", "cmd="]).args, ["priv-lvl=7"])
+            self.assertEqual(c.enable("pw", user="alice").status_name, "FAIL")
 
 
 class SessionUserWithTimeRanges(DaemonTestCase):
