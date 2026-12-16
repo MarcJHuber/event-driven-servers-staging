@@ -463,20 +463,29 @@ class RewriteInTheRuleset(CallCheckCase):
             self.assertIn("cached: permit (profile: ok)", f.read())
 
 
+# the backend authorizes a MAC itself
+MAB_VERDICT = r"""
+		script out {
+			if ($$TACTYPE == MAB) {
+				set $$VERDICT = "TRUE"
+			}
+		}"""
+
+
 @needs_loopback_net
 class MabInTheTacinfoCache(CallCheckCase):
     """tacinfo_cache above the backend, "endpoint backend = mavis", and no endpoint cache in the daemon."""
 
     CONFIG = None
 
-    def start(self):
+    def start(self, script="", ruleset=PERMIT, profile=vlan_profile(1234)):
         cache = scratch_dir("tacinfo-mab")
         self.addCleanup(shutil.rmtree, cache)
-        d = self.start_daemon('\tmavis module = tacinfo_cache { directory = "%s" }\n' % cache + Stub.module(childs=(1, 1))
-                              + DEVICE + "\tendpoint backend = mavis\n" + PERMIT)
+        d = self.start_daemon('\tmavis module = tacinfo_cache { directory = "%s" }\n' % cache + Stub.module(childs=(1, 1), script=script)
+                              + DEVICE + "\tendpoint backend = mavis\n" + ruleset)
         stub = Stub(d)
         user = MAC.replace(":", "")
-        stub.set(users={user: {"profile": "{ %s }" % vlan_profile(1234)}}, result={"MAB": "ACK"})
+        stub.set(users={user: {"profile": "{ %s }" % profile} if profile else {}}, result={"MAB": "ACK"})
         return d, stub
 
     def test_second_mab_is_answered_from_the_cache(self):
@@ -488,6 +497,23 @@ class MabInTheTacinfoCache(CallCheckCase):
                 self.assertEqual(r.code_name, "Access-Accept", r)
                 self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("MAB", "ACK")])
+
+    def test_answer_with_a_verdict(self):
+        """A MAC that the backend authorizes with VERDICT gets Access-Accept for each MAB, also if the ruleset denies.
+
+        The endpoint has no profile, so the ruleset decides when there is no VERDICT.
+        """
+        d, stub = self.start(MAB_VERDICT, """
+	ruleset {
+		rule { script { deny } }
+	}
+""", None)
+        for i in range(2):
+            with self.subTest(request=i):
+                r = mab(self.radius(SECRET, daemon=d))
+                self.assertEqual(r.code_name, "Access-Accept", r)
+        # the cache file has no VERDICT: the answer is not kept
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("MAB", "ACK")] * 2)
 
 
 VENDOR_SPECIFIC = 26
