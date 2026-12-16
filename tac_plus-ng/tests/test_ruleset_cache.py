@@ -30,6 +30,10 @@ TACACS = """
 	}
 	user alice { password login = clear pw }
 	user bob { password pap = permit }
+	user carol {
+		password login = clear pw
+		mfa = yes
+	}
 	profile ok { script { %(profile)s } }
 	ruleset {
 		rule { script { %(script)s } }
@@ -123,6 +127,30 @@ class TacacsField(DaemonTestCase):
         self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII).status_name, "GETPASS")
         self.assertEqual(s.cont("pw2").status_name, "PASS")
 
+    def test_malformed_answer_after_a_cached_permit(self):
+        """A session with a malformed backend answer does not take a cached permit and its MOTD."""
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + """
+	login backend = mavis
+	password max-attempts = 2
+	acl any-user { permit }
+	mavis user filter = any-user
+""" + TACACS.replace("user alice { password login = clear pw }", "user alice { password login = mavis }")
+            % dict(script='if (user == alice) { motd banner = "welcome" profile = ok permit } deny', profile="permit"))
+        stub = Stub(d)
+        c = self.connect(source="127.0.0.10", daemon=d)
+        c.single_connect = True
+        stub.set(users={"alice": {"password": "pw"}})
+        r = c.ascii_login("alice", "pw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "welcome"))
+        s = c.session()
+        stub.set(users={"alice": {"password": "pw", "memberof": '"cn=staff,dc=example" "cn=x,dc=example"'}})
+        self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII).status_name, "GETPASS")
+        self.assertEqual(s.cont("pw").status_name, "GETPASS")
+        stub.set(users={"alice": {"password": "pw2"}})
+        r = s.cont("pw2")
+        self.assertEqual(r.status_name, "FAIL")
+        self.assertNotIn("welcome", r.server_msg)
+
     def test_authen_action(self):
         """A password change with the same password: the rule denies it after the login."""
         c = self.connection(permit_if("authen-action == login"), top=Stub.module() + "\tlogin backend = mavis chpass\n")
@@ -212,6 +240,31 @@ class TacacsField(DaemonTestCase):
         c = self.connection("label = staff profile = ok permit", profile='if ("$${label}" == staff) permit deny')
         for _ in range(2):
             self.assertEqual(self.author(c), "PASS_ADD")
+
+    def test_rewrite_without_a_match(self):
+        """A rewrite without a match sets user.original for the profile script; a cache hit sets it, too."""
+        c = self.connection("rewrite user = no-match profile = ok permit", profile="if (user.original == alice) permit deny",
+                            top="\trewrite no-match { rewrite /^nomatch$$/ x }\n")
+        for i in range(2):
+            with self.subTest(request=i):
+                self.assertEqual(self.author(c), "PASS_ADD")
+
+    def test_custom_actions(self):
+        """The rule sets a custom attribute for the MFA request; a cache hit sets it, too."""
+        for i in range(4):
+            with self.subTest(custom=i):
+                d = self.start_daemon(Stub.module(childs=(1, 1)) + TACACS % dict(
+                    script="custom_%d = blue profile = ok permit" % i, profile="permit") + """
+	acl on-lab { if (device == lab) permit }
+	mavis mfa acl = on-lab
+""")
+                stub = Stub(d)
+                stub.set(result={"MFA": "ACK"})
+                c = self.connect(source="127.0.0.10", daemon=d)
+                c.single_connect = True
+                for _ in range(2):
+                    self.assertEqual(c.ascii_login("carol", "pw").status_name, "PASS")
+                self.assertEqual([e["custom"][i] for e in stub.requests("MFA")], ["blue", "blue"])
 
     def test_context_action(self):
         """The rule sets the context; the end of the shell clears it, and a cache hit does not set it again."""
@@ -357,6 +410,28 @@ class CallCheckRewrite(DaemonTestCase):
         r = call_check(client, "allowed", "allowed", MAC)
         self.assertEqual(r.code_name, "Access-Reject", r)
 
+
+    def test_rewrite_to_the_user_name_of_the_request(self):
+        """The rule rewrites the MAC to the User-Name of the request, so the rewrite flag stays off."""
+        d = self.start_daemon(f"""
+	include = "{DICTIONARY}"
+	rewrite to-name {{ rewrite /^112233445566$$/ allowed }}
+	device radius-nas {{
+		address = {NAS}
+		key = tactest
+		radius.key = {SECRET}
+	}}
+	endpoint {MAC} {{ }}
+	profile ok {{ script {{ if (user == allowed) permit deny }} }}
+	ruleset {{
+		rule {{ script {{ rewrite user = to-name profile = ok permit }} }}
+	}}
+""")
+        client = self.radius(SECRET, daemon=d, source=NAS, tcp=True)
+        for i in range(2):
+            with self.subTest(request=i):
+                r = call_check(client, "allowed", "allowed", MAC)
+                self.assertEqual(r.code_name, "Access-Accept", r)
 
 if __name__ == "__main__":
     unittest.main()

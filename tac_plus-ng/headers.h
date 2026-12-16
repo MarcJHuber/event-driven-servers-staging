@@ -769,6 +769,7 @@ struct user_profile_cache {
     tac_user *user;
     tac_profile *profile;
     str_t *rulename;
+    int username_orig_set;	/* user.original has a value after the ruleset run */
     struct log_item *motd_banner;
     time_t valid_until;
     enum token res;

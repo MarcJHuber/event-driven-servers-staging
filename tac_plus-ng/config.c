@@ -3290,10 +3290,10 @@ static str_t *or_none(str_t *s)
 }
 
 // the key fields of a cache entry, each with its length first (0 for no value): the request values that a rule can
-// test and that can differ on one connection, see key_misses(); NULL if the session has no user for the cache
+// test and that can differ on one connection, see key_misses(); NULL if the session does not use the cache
 static char *user_profile_key(tac_session *session, size_t *key_len)
 {
-    if (!session->user || session->user_is_session_specific)
+    if (!session->user || session->user_is_session_specific || session->bad_backend_data)
 	return NULL;
     str_t priv_lvl = { .txt = (char *) &session->priv_lvl, .len = sizeof(session->priv_lvl) };
     str_t host = { .txt = (char *) &session->host, .len = sizeof(session->host) };
@@ -3436,6 +3436,8 @@ static enum token lookup_user_profile(tac_session *session, char *key, size_t ke
 	    if (session->ctx->user_profile_cache[i].valid_until >= io_now.tv_sec) {
 		session->profile = session->ctx->user_profile_cache[i].profile;
 		session->rulename = session->ctx->user_profile_cache[i].rulename;
+		if (session->ctx->user_profile_cache[i].username_orig_set && !session->username_orig.txt)
+		    session->username_orig = session->username;
 		if (session->ctx->user_profile_cache[i].motd_banner)
 		    session->motd_banner = session->ctx->user_profile_cache[i].motd_banner;
 		// the session now points into the users of the entry, too
@@ -3489,6 +3491,7 @@ static void cache_user_profile(tac_session *session, enum token res, char *key, 
     session->ctx->user_profile_cache[j].key_len = key_len;
     session->ctx->user_profile_cache[j].profile = session->profile;
     session->ctx->user_profile_cache[j].rulename = session->rulename;
+    session->ctx->user_profile_cache[j].username_orig_set = session->username_orig.txt ? 1 : 0;
     session->ctx->user_profile_cache[j].motd_banner = session->motd_banner;
     hold_cache_entry(&session->ctx->user_profile_cache[j], session);
     session->ctx->user_profile_cache[j].res = res;
@@ -7083,9 +7086,10 @@ enum token tac_script_eval_r(tac_session *session, struct mavis_action *m, enum 
 	break;
 #ifdef WITH_PCRE2
     case S_rewrite:{
-	    int rewritten = session->username_rewritten;
+	    str_t username = session->username;
 	    tac_rewrite_user(session, (tac_rewrite *) m->b.v);
-	    if (level == S_ruleset && session->username_rewritten != rewritten)
+	    // a hit sets user.original again (username_orig_set), but not a new user name
+	    if (level == S_ruleset && (username.len != session->username.len || memcmp(username.txt, session->username.txt, username.len)))
 		session->not_cacheable = BISTATE_YES;
 	    report(DEBACL, " line %u: [%s]", m->line, codestring[m->code].txt);
 	    break;
