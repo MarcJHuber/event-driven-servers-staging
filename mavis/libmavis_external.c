@@ -998,6 +998,27 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     return res;
 }
 
+static int backlog_remove(mavis_ctx *mcx, struct query *q)
+{
+    rb_node_t *r = RB_search(mcx->backlog_app_ctx, q);
+    if (!r)
+	return 0;
+    struct query *qp = RB_payload(r, struct query *);
+    mcx->backlog_cur--;
+    RB_delete(mcx->backlog_app_ctx, r);
+    // backlog_fifo frees the query, so it goes last
+    RB_search_and_delete(mcx->backlog_fifo, qp);
+    return 1;
+}
+
+int Mavis_unqueue(mavis_ctx *mcx, void *app_ctx)
+{
+    struct query q = {.ac = av_new(NULL, app_ctx) };
+    int res = backlog_remove(mcx, &q) ? MAVIS_FINAL : MAVIS_DOWN;
+    av_free(q.ac);
+    return res;
+}
+
 #define HAVE_mavis_cancel_in
 static int mavis_cancel_in(mavis_ctx *mcx, void *app_ctx)
 {
@@ -1008,13 +1029,7 @@ static int mavis_cancel_in(mavis_ctx *mcx, void *app_ctx)
 
     q.ac = av_new(NULL, app_ctx);
 
-    if ((r = RB_search(mcx->backlog_app_ctx, &q))) {
-	struct query *qp = RB_payload(r, struct query *);
-	mcx->backlog_cur--;
-	RB_delete(mcx->backlog_app_ctx, r);
-	// backlog_fifo frees the query, so it goes last
-	RB_search_and_delete(mcx->backlog_fifo, qp);
-    } else if ((r = RB_search(mcx->outgoing, &q))) {
+    if (!backlog_remove(mcx, &q) && (r = RB_search(mcx->outgoing, &q))) {
 	RB_delete(mcx->outgoing, r);
 #ifdef DEBUG_RB
 	fprintf(stderr, "EXT delete outgoing %p\n", r);

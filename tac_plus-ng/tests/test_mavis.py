@@ -1976,6 +1976,49 @@ class CachedUserRealm(DaemonTestCase):
         else:
             self.fail("The cache did not resume after the password change completed")
 
+    def test_queued_password_change_does_not_run_after_a_disconnect(self):
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon("\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + backend + PERMIT)
+        stub = Stub(d)
+        users = {"alice": {"password": "apw", "new_password": "new"}, "bob": {"password": "bpw"}, "carol": {"password": "cpw"}}
+        # with alice connected, the same dialog sends the CHPW: so it is in the queue at the disconnect
+        for holder, disconnect in (("carol", False), ("bob", True)):
+            with self.subTest(disconnect=disconnect):
+                before = stub.count()
+                stub.set(users=users, hold=before + 1)
+                with d.connect() as held:
+                    login = held.session()
+                    self.assertEqual(login.start(user=holder).status_name, "GETPASS")
+                    login.send(tacacs.Packet.authen_continue(users[holder]["password"]))
+                    # the only MAVIS child waits with this AUTH, so the CHPW of alice waits in the queue
+                    self.wait_for_requests(stub, before + 1)
+                    c = d.connect()
+                    change = c.session()
+                    self.assertEqual(change.start(user="alice").status_name, "GETPASS")
+                    self.assertEqual(change.cont("").status_name, "GETDATA")
+                    self.assertIn(change.cont("apw").status_name, ("GETPASS", "GETDATA"))
+                    self.assertIn(change.cont("new").status_name, ("GETPASS", "GETDATA"))
+                    change.send(tacacs.Packet.authen_continue("new"))
+                    self.assertTrue(c.silent(0.5))
+                    self.assertEqual(stub.count(), before + 1)
+                    if disconnect:
+                        c.close()
+                        # the worker ends the session of alice before it answers this login
+                        with d.connect() as probe:
+                            self.assertTrue(probe.pap("tactest-generation-%d" % d.generation, "tactest").ok)
+                    stub.release(before + 1)
+                    self.assertEqual(tacacs.AuthenReply(login.recv()).status_name, "PASS")
+                    if not disconnect:
+                        self.assertEqual(tacacs.AuthenReply(change.recv()).status_name, "PASS")
+                        c.close()
+                expected = [("AUTH", holder)] if disconnect else [("AUTH", holder), ("CHPW", "alice")]
+                self.assertEqual([(e["type"], e["user"]) for e in stub.requests()[before:]], expected)
+        # no CHPW record stays: the second login of alice comes from the cache; the one child gets no CHPW before this AUTH
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()[before:]], [("AUTH", "bob"), ("AUTH", "alice")])
+
     @unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
     def test_cached_mschap_preserves_info_expiry_in_a_partial_auth_reply(self):
         module = Stub.module(childs=(1, 1), script="""

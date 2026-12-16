@@ -54,6 +54,7 @@ struct mavis_chpw_request {
 };
 
 static void mavis_lookup_final(tac_session *, av_ctx *);
+static void mavis_chpw_request_free(struct mavis_chpw_request *);
 static void dump_av_pairs(tac_session * session, av_ctx * avc, char *what);
 
 static void mavis_unlink_user_request(tac_session *session)
@@ -88,11 +89,16 @@ static void mavis_expire_user(tac_realm *r, const str_t *username)
 void mavis_session_cancel(tac_session *session)
 {
     if (!strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_CHPW)) {
+	struct mavis_chpw_request *request = session->mavis_data->chpw_request;
 	mavis_mark_user_requests_stale(session->ctx->realm, &session->username);
 	mavis_expire_user(session->ctx->realm, &session->username);
-	// The backend can finish the change after the session ends.
-	session->mavis_data->chpw_request->session = NULL;
 	mavis_unlink_user_request(session);
+	session->mavis_data->chpw_request = NULL;
+	// A queued change does not go to the backend. A sent change can finish after the session ends.
+	if (mavis_unqueue(request->mcx, request) == MAVIS_FINAL)
+	    mavis_chpw_request_free(request);
+	else
+	    request->session = NULL;
 	return;
     }
     mavis_unlink_user_request(session);

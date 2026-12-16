@@ -211,6 +211,21 @@ int mavis_cancel(mavis_ctx *mcx, void *app_ctx)
     return result;
 }
 
+int mavis_unqueue(mavis_ctx *mcx, void *app_ctx)
+{
+    DebugIn(DEBUG_MAVIS);
+
+    int result = MAVIS_DOWN;
+    for (; mcx && result == MAVIS_DOWN; mcx = mcx->down) {
+	int (*unqueue)(mavis_ctx *, void *) = (int (*)(mavis_ctx *, void *)) dlsym(mcx->handle, DLSYM_PREFIX "Mavis_unqueue");
+	if (unqueue)
+	    result = unqueue(mcx, app_ctx);
+    }
+
+    Debug((DEBUG_MAVIS, "- %s (%d)\n", __func__, result));
+    return result;
+}
+
 int mavis_recv(mavis_ctx *mcx, av_ctx **ac, void *app_ctx)
 {
     DebugIn(DEBUG_MAVIS);
