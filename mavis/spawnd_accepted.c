@@ -384,7 +384,7 @@ void spawnd_udp_return(struct scm_data_udpreturn *r)
     spawnd_accepted_next(ctx);
 }
 
-void spawnd_accepted(struct spawnd_context *ctx, int cur)
+void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused)))
 {
     int s = -1, i, min, min_i, res, flags;
     int one = 1;
@@ -427,9 +427,10 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	    return;
 	}
 
+	// read the listener (also in a call of the timer, cur = -1) and the new socket s
 	sockaddr_union remote_su_tmp;
 	for (int i = 0; i < 32 && ctx->udp_queue_len < UDP_QUEUE_MAX; i++) {
-	    struct udp_queue *q = read_udp_from_wire(ctx, cur, &remote_su_tmp);
+	    struct udp_queue *q = read_udp_from_wire(ctx, ctx->fn, &remote_su_tmp);
 	    if (!q)
 		break;
 	    udp_queue_append(ctx, q);

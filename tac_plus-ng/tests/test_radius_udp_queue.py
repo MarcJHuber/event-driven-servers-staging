@@ -304,6 +304,29 @@ class FollowerAfterTheWorkerRead(DaemonTestCase):
 @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
 @needs_loopback_net
 @needs_udp_diag
+class NextDatagramOnTheListener(DaemonTestCase):
+    """The next datagram of a queued client waits on the listener: spawnd reads it with the queued one."""
+
+    CONFIG = None
+
+    def test_one_socket_for_the_client(self):
+        hook = SpawndHook(self)
+        d = hook.start_daemon(POLICY, udp=True)
+        a, b = udp_client(self, d), udp_client(self, d)
+        hook.arm("pause-send-%d" % SCM_UDPDATA)
+        send_while_stopped(d.pid, [(a, access_request(1)), (b, access_request(2))])
+        hook.wait(True)     # spawnd has the socket of a, and b waits in its queue
+        send_to_listener([(b, access_request(3))])
+        hook.go()
+        got = replies(a, 1, 5.0) | replies(b, 2, 5.0)
+        client = b.getsockname()
+        sockets = [remote for remote, _ in udp_sockets(*d.udp_addr) if remote == client]
+        self.assertEqual((got, len(sockets)), ({1, 2, 3}, 1))
+
+
+@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+@needs_loopback_net
+@needs_udp_diag
 class DatagramsOfAnotherClientOnTheReplySocket(DaemonTestCase):
     """Datagrams of client B that come between bind() and connect() of the reply socket for client A.
 
