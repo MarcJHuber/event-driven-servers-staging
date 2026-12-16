@@ -748,6 +748,7 @@ struct tac_session {
 	BISTATE(eval_prompt_only);
 	BISTATE(flag_rule_prompt);
 	BISTATE(is_callcheck);
+	BISTATE(not_cacheable);	/* the ruleset tested a value that is not in the cache key, or ran an action that the cache does not keep */
     } __attribute__((__packed__));
     enum token mavisauth_res;
     u_int authfail_delay;
@@ -767,6 +768,8 @@ struct user_profile_cache {
     tac_user *motd_owner;
     tac_user *user;
     tac_profile *profile;
+    str_t *rulename;
+    int username_orig_set;	/* user.original has a value after the ruleset run */
     struct log_item *motd_banner;
     time_t valid_until;
     enum token res;

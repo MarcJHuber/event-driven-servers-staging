@@ -95,7 +95,8 @@ answer with a single write() to a file opened with O_APPEND (all
 children share it): pid, n (number of the request in this child), type,
 user, realm, result, caller_cap (null when absent), in_result (the result
 that the request had from an earlier module, or null), in_member (the
-TACMEMBER that it had, or null). Never the password.
+TACMEMBER that it had, or null), custom (the values of CUSTOM_0 to
+CUSTOM_3, each null when absent). Never the password.
 """
 
 import hashlib
@@ -251,7 +252,8 @@ def serve(libdir):
         dying = state.get("exit") == n
         entry = {"pid": os.getpid(), "n": n, "type": tactype, "user": user, "realm": realm, "result": "exit" if dying else result,
                  "caller_cap": av.get(M.AV_A_CALLER_CAP), "in_result": av.get(M.AV_A_RESULT),
-                 "in_member": av.get(M.AV_A_TACMEMBER)}
+                 "in_member": av.get(M.AV_A_TACMEMBER),
+                 "custom": [av.get(a) for a in (M.AV_A_CUSTOM_0, M.AV_A_CUSTOM_1, M.AV_A_CUSTOM_2, M.AV_A_CUSTOM_3)]}
         if new_ok is not None:
             entry["new_password"] = new_ok
         if state.get("env"):
