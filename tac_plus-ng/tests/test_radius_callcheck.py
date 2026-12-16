@@ -13,12 +13,13 @@ of that MAC address, locally or in the MAVIS backend.
 import html
 import os
 import re
+import shutil
 import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 from tactest import SOURCE, DaemonTestCase, Stub, needs_loopback_net, radius
-from tactest.daemon import parse_only
+from tactest.daemon import parse_only, scratch_dir
 from test_radius import DICTIONARY, NAS, SECRET
 
 SERVICE_TYPE = 6
@@ -411,7 +412,6 @@ class RuleOnTheOriginalUserName(CallCheckCase):
         self.assertEqual(r.code_name, "Access-Accept", r)
 
 
-
 @needs_loopback_net
 class RuleOnTheUserNameOfAnAlias(CallCheckCase):
     """A rule on "user" for PAP requests as a user and as its alias on one connection."""
@@ -461,6 +461,33 @@ class RewriteInTheRuleset(CallCheckCase):
                 self.assertEqual(r.code_name, "Access-Accept", r)
         with open(d.stderr_path, errors="replace") as f:
             self.assertIn("cached: permit (profile: ok)", f.read())
+
+
+@needs_loopback_net
+class MabInTheTacinfoCache(CallCheckCase):
+    """tacinfo_cache above the backend, "endpoint backend = mavis", and no endpoint cache in the daemon."""
+
+    CONFIG = None
+
+    def start(self):
+        cache = scratch_dir("tacinfo-mab")
+        self.addCleanup(shutil.rmtree, cache)
+        d = self.start_daemon('\tmavis module = tacinfo_cache { directory = "%s" }\n' % cache + Stub.module(childs=(1, 1))
+                              + DEVICE + "\tendpoint backend = mavis\n" + PERMIT)
+        stub = Stub(d)
+        user = MAC.replace(":", "")
+        stub.set(users={user: {"profile": "{ %s }" % vlan_profile(1234)}}, result={"MAB": "ACK"})
+        return d, stub
+
+    def test_second_mab_is_answered_from_the_cache(self):
+        """The second MAB for the MAC gets the same Access-Accept from the cache file, without a backend request."""
+        d, stub = self.start()
+        for source in ("backend", "cache"):
+            with self.subTest(source=source):
+                r = mab(self.radius(SECRET, daemon=d))
+                self.assertEqual(r.code_name, "Access-Accept", r)
+                self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("MAB", "ACK")])
 
 
 VENDOR_SPECIFIC = 26
