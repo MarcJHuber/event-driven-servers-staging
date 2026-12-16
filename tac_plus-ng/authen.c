@@ -3186,7 +3186,7 @@ static void do_radius_callcheck(tac_session *session)
 
     if (session->mavisauth_res == S_error) {
 	// Backend failure.
-	report_auth(session, info, hint_backend_error, res);
+	report_auth(session, info, hint_backend_error, S_error);
 	rad_send_error(session, RADIUS_V_ERROR_CAUSE_RESOURCES_UNAVAILABLE);
 	return;
     }

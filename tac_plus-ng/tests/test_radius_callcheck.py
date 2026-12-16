@@ -298,6 +298,11 @@ class CallCheckLog(CallCheckCase):
 
     CONFIG = Stub.module() + DEVICE + """
 	radius.access log = authentication
+	log result {
+		destination = "$tmp/result.log"
+		radius.access format = "$${user} $${result}"
+	}
+	radius.access log = result
 	endpoint backend = mavis
 	endpoint 00:00:00:00:00:09 {
 		profile { script { deny } }
@@ -321,6 +326,12 @@ class CallCheckLog(CallCheckCase):
     def test_backend_error(self):
         """An ERROR of the backend is logged as a backend error, and the reply is Protocol-Error (52)."""
         self.assertEqual(self.logged("ERROR", "00:00:00:00:00:02", 52), "failed (backend error)")
+
+    def test_result_of_a_backend_error(self):
+        """The result of a backend ERROR in the log is "error", as for other RADIUS requests."""
+        self.logged("ERROR", "00:00:00:00:00:04", 52)
+        log = self.wait_log("result", "000000000004 ")
+        self.assertIn("000000000004 error\n", log)
 
     def test_backend_notfound(self):
         """A MAC that the backend does not know is logged as "no such user"."""
