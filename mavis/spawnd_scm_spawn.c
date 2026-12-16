@@ -31,18 +31,15 @@ static void spawnd_resume_listeners(void)
 	for (int i = 0; i < spawnd_data.listeners_max; i++)
 	    if (spawnd_data.listener_arr[i]->listen_backlog != spawnd_data.listener_arr[i]->overload_backlog)
 		listen(spawnd_data.listener_arr[i]->fn, spawnd_data.listener_arr[i]->listen_backlog);
-    switch (spawnd_data.overload) {
-    case S_queue:
-	for (int i = 0; i < spawnd_data.listeners_max; i++)
-	    io_set_i(spawnd_data.listener_arr[i]->io, spawnd_data.listener_arr[i]->fn);
-	break;
-    case S_reset:
+    if (spawnd_data.overload == S_reset) {
 	for (int i = 0; i < spawnd_data.listeners_max; i++)
 	    spawnd_bind_listener(spawnd_data.listener_arr[i], spawnd_data.listener_arr[i]->fn);
 	spawnd_exit_if_unbound();
-	break;
-    default:;
     }
+    // the listener input, or the timer of the datagrams that wait in the queue of a UDP listener
+    for (int i = 0; i < spawnd_data.listeners_max; i++)
+	if (spawnd_data.listener_arr[i]->fn > -1)
+	    spawnd_accepted_next(spawnd_data.listener_arr[i]);
 }
 
 // SCM_DYING retires a worker and releases the slots of its users.

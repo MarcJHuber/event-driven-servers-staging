@@ -356,7 +356,7 @@ static void free_udp_queue(struct udp_queue **q) {
 }
 
 // the timer reads the queue of a UDP listener; the listener input waits until the queue is empty
-static void spawnd_accepted_next(struct spawnd_context *ctx)
+void spawnd_accepted_next(struct spawnd_context *ctx)
 {
     io_sched_del(common_data.io, ctx, (void *) spawnd_accepted);
     if (!spawnd_data.listeners_inactive) {
@@ -399,6 +399,13 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused))
     DebugIn(DEBUG_NET);
 
     if (ctx->socktype == SOCK_DGRAM) {
+	if (common_data.users_cur >= common_data.users_max_total) {	// another listener took the last slot
+	    if (spawnd_data.overload == S_close)	// as for TCP: the datagram is dropped
+		free(read_udp(ctx, ctx->fn, &remote_su));
+	    io_sched_del(common_data.io, ctx, (void *) spawnd_accepted);	// spawnd_resume_listeners() starts it again
+	    DebugOut(DEBUG_NET);
+	    return;
+	}
 	struct udp_queue *u = read_udp(ctx, ctx->fn, &remote_su);
 	if (!u) {
 	    spawnd_accepted_next(ctx);

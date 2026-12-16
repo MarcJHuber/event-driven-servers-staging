@@ -75,11 +75,11 @@ def send_while_stopped(pid, sends):
         os.kill(pid, signal.SIGCONT)
 
 
-def udp_client(test, d):
+def udp_client(test, d, port=None):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     test.addCleanup(s.close)
     s.bind((NAS, 0))
-    s.connect(d.udp_addr)
+    s.connect((d.address, port) if port else d.udp_addr)
     return s
 
 
@@ -387,6 +387,39 @@ class ReplySocketError(DaemonTestCase):
         busy = cpu_seconds(d.pid) - before
         c.send(access_request(3))
         self.assertEqual((replies(a, 1, 5.0), replies(c, 1, 5.0), busy < 0.5), ({1}, {3}, True), busy)
+
+
+@unittest.skipUnless(LINUX, "SIGSTOP")
+@needs_loopback_net
+@needs_udp_diag
+class UserLimit(DaemonTestCase):
+    """"users max" with datagrams in the queue (overload = queue). The end of the worker frees the slots."""
+
+    CONFIG = None
+
+    def served_after_the_worker_ends(self, d, clients):
+        """The replies of the clients (request i from client i) before and after the end of the first worker."""
+        send_while_stopped(d.pid, [(c, access_request(i)) for i, c in enumerate(clients)])
+        before = [replies(c, 1, 2.0) for c in clients]
+        for pid in d.workers():
+            os.kill(pid, signal.SIGKILL)
+        return before, [b or replies(c, 1, 10.0) for b, c in zip(before, clients)]
+
+    def test_queued_datagram_after_a_free_slot(self):
+        """The queued datagram gets its context when a slot is free again, without a new datagram."""
+        d = self.start_daemon(POLICY, udp=True, check=False,
+                              spawnd="\tspawn { instances min = 1 instances max = 1 users max = 1 }\n")
+        before, after = self.served_after_the_worker_ends(d, [udp_client(self, d), udp_client(self, d)])
+        self.assertEqual((before, after), ([{0}, set()], [{0}, {1}]))
+
+    def test_queue_of_another_listener_at_the_limit(self):
+        """The timer of another listener does not give a datagram to a worker without a free slot."""
+        d = self.start_daemon(POLICY, udp=True, listen={"udp2": "protocol = UDP"}, check=False,
+                              spawnd="\tspawn { instances min = 1 instances max = 1 users max = 2 }\n")
+        clients = [udp_client(self, d), udp_client(self, d), udp_client(self, d, d.ports["udp2"]),
+                   udp_client(self, d, d.ports["udp2"])]
+        after = self.served_after_the_worker_ends(d, clients)[1]
+        self.assertEqual((after, d.proc.poll()), ([{0}, {1}, {2}, {3}], None))
 
 
 @unittest.skipUnless(LINUX, "/proc")

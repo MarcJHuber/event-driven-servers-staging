@@ -145,6 +145,7 @@ int spawnd_recv_msg(int, char **, int *);
 void spawnd_add_child(void);
 void spawnd_del_child(int);
 void spawnd_accepted(struct spawnd_context *, int);
+void spawnd_accepted_next(struct spawnd_context *);
 void spawnd_bind_listener(struct spawnd_context *, int);
 int spawnd_set_vrf(struct spawnd_context *, int, int);
 void spawnd_exit_if_unbound(void);
