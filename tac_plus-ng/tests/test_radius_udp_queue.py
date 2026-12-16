@@ -17,7 +17,7 @@ import time
 import unittest
 
 from tactest import LINUX, DaemonTestCase, features, needs_loopback_net, needs_udp_diag, radius, tls
-from tactest.daemon import cpu_seconds, free_udp_port, sanitizers, sigstop, udp_sockets
+from tactest.daemon import DaemonError, cpu_seconds, free_udp_port, sanitizers, sigstop, spawnd_queue, udp_queues_by_inode, udp_sockets
 import test_tls
 from test_radius import NAS, POLICY, SECRET
 
@@ -43,6 +43,14 @@ def replies(sock, count, timeout):
 def listener_queue(address, port):
     """The bytes that wait on the listener (the socket that is not connected) of address and port."""
     return sum(queue for remote, queue in udp_sockets(address, port) if remote is None)
+
+
+def worker_queue(master, worker):
+    """spawnd_queue(), or 0 when the worker closed its socket to spawnd."""
+    try:
+        return spawnd_queue(master, worker)
+    except DaemonError:
+        return 0
 
 
 def send_to_listener(sends):
@@ -167,11 +175,14 @@ class SingleProcessRequestsOfOneClient(DaemonTestCase):
         self.assertEqual(got | replies(s, 1, 5.0), {1, 2, 3})
 
 
-HOOK_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest", "connect_hook.c")
+SCM_UDPDATA_MORE = 8     # enum scm_token in mavis/scm.h
+SCM_UDPDATA = 7
+HOOK_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest", "spawnd_hook.c")
 
 
-class ConnectHook:
-    """tactest/connect_hook.c (LD_PRELOAD) in the spawnd of one test: it holds or fails connect() of a reply socket."""
+class SpawndHook:
+    """tactest/spawnd_hook.c (LD_PRELOAD) in the spawnd of one test: it holds or fails connect() of a reply socket,
+    or holds sendmsg() of an SCM message."""
 
     def __init__(self, test):
         cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
@@ -180,12 +191,14 @@ class ConnectHook:
         self.test = test
         self.dir = tempfile.mkdtemp(prefix="tactest-connect-hook-")
         test.addCleanup(shutil.rmtree, self.dir, True)
-        self.lib = os.path.join(self.dir, "connect_hook.so")
+        test.addCleanup(self.release)
+        self.lib = os.path.join(self.dir, "spawnd_hook.so")
         subprocess.run([cc, "-shared", "-fPIC", "-o", self.lib, HOOK_SOURCE, "-ldl"], check=True, timeout=120,
                        stdin=subprocess.DEVNULL, capture_output=True)
 
     def start_daemon(self, *args, **kw):
-        env = {"LD_PRELOAD": self.lib, "TACTEST_CONNECT_HOOK": self.dir}
+        env = {"LD_PRELOAD": self.lib, "TACTEST_SPAWND_HOOK": self.dir,      # a gcc build: the hook comes before libasan
+               "ASAN_OPTIONS": ":".join(filter(None, (os.environ.get("ASAN_OPTIONS"), "verify_asan_link_order=0")))}
         saved = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         try:
@@ -203,11 +216,21 @@ class ConnectHook:
     def arm(self, name):
         open(self.path(name), "w").close()
 
+    def release(self):
+        """Let a held spawnd go on, for the end of a test that failed."""
+        if os.path.exists(self.path("paused")):
+            self.arm("go")
+
+    def held_inode(self):
+        """The inode of the socket that the hook holds."""
+        with open(self.path("paused")) as f:
+            return int(f.read())
+
     def wait(self, exists, timeout=5.0):
         deadline = time.monotonic() + timeout
         while os.path.exists(self.path("paused")) != exists:
             if time.monotonic() > deadline:
-                raise AssertionError("connect() of the reply socket is %s held" % ("not" if exists else "still"))
+                raise AssertionError("spawnd is %s held" % ("not" if exists else "still"))
             select.select([], [], [], 0.005)
 
     def go(self):
@@ -237,7 +260,7 @@ class DatagramOnTheReplySocket(DaemonTestCase):
     CONFIG = None
 
     def test_reply_from_the_address_of_the_request(self):
-        hook = ConnectHook(self)
+        hook = SpawndHook(self)
         port = free_udp_port("127.0.0.1")
         hook.start_daemon(POLICY, spawnd="\tlisten { address = 0.0.0.0 port = %d protocol = UDP }\n" % port)
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -268,14 +291,17 @@ class DatagramsOfAnotherClientOnTheReplySocket(DaemonTestCase):
     SPAWND = "\tspawn { instances min = 1 instances max = 1 }\n"
 
     def test_each_client_gets_its_replies(self):
-        hook = ConnectHook(self)
+        hook = SpawndHook(self)
         d = hook.start_daemon(POLICY, udp=True, spawnd=self.SPAWND)
         a, b = udp_client(self, d), udp_client(self, d)
         hook.arm("pause-before")
         a.send(access_request(1))
         hook.wait(True)
+        held = hook.held_inode()
         ids = set(range(100, 140))
         send_to_listener([(b, access_request(i)) for i in sorted(ids)])
+        queues = udp_queues_by_inode(*d.udp_addr)
+        self.assertEqual(queues.get(held, 0), sum(queues.values()), "the datagrams of b are not all on the reply socket")
         hook.go()
         got_b = replies(b, len(ids), 5.0)
         self.assertEqual((replies(a, 2, 1.0), got_b), ({1}, ids))
@@ -294,7 +320,7 @@ class ReplySocketError(DaemonTestCase):
     CONFIG = None
 
     def test_spawnd_waits_for_the_next_datagram(self):
-        hook = ConnectHook(self)
+        hook = SpawndHook(self)
         d = hook.start_daemon(POLICY, udp=True)
         a, b, c = udp_client(self, d), udp_client(self, d), udp_client(self, d)
         hook.arm("pause-after")
@@ -330,32 +356,41 @@ class FloodFromOneClient(DaemonTestCase):
                 return next(int(line.split()[1]) for line in f if line.startswith("VmRSS:"))
         before = rss()
         done = threading.Event()
+        sent = [0]
+        errors = []
 
         def flood():
             packets = [access_request(i) for i in range(256)]
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as f:
-                f.bind((NAS, 0))
-                f.connect(d.udp_addr)
-                f.setblocking(False)
-                i = 0
-                while not done.is_set():
-                    try:
-                        f.send(packets[i & 0xff])
-                    except BlockingIOError:
-                        pass
-                    i += 1
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as f:
+                    f.bind((NAS, 0))
+                    f.connect(d.udp_addr)
+                    f.setblocking(False)
+                    i = 0
+                    while not done.is_set():
+                        try:
+                            f.send(packets[i & 0xff])
+                            sent[0] += 1
+                        except BlockingIOError:
+                            pass
+                        i += 1
+            except Exception as e:      # for the test, after join()
+                errors.append(e)
         t = threading.Thread(target=flood)
         t.start()
         try:
             served = []
             for i in range(4):
+                start = sent[0]
                 select.select([], [], [], 1.0)
+                self.assertGreater(sent[0] - start, 1000, "the flood stopped: %r" % errors)
                 s = udp_client(self, d)
                 s.send(access_request(i))
                 served.append(replies(s, 1, 3.0) == {i})
         finally:
             done.set()
             t.join()
+        self.assertEqual(errors, [])
         if "address" not in sanitizers():     # ASan keeps freed memory in its quarantine
             self.assertLess(rss() - before, 16 * 1024, "kB more in spawnd after the flood")
         self.assertEqual(served, [True] * 4)
@@ -368,51 +403,69 @@ def client_hello_fragment(data):
     return tuple(int.from_bytes(data[i:i + 3], "big") for i in (14, 19, 22))
 
 
+def covers(ranges, length):
+    """True if the fragments {(offset, length)} cover bytes 0 to length of a message."""
+    end = 0
+    for offset, size in sorted(ranges):
+        if offset > end:
+            return False
+        end = max(end, offset + size)
+    return end >= length
+
+
 class FirstFlightRelay:
     """A UDP relay from s_client to a DTLS listener.
 
-    It keeps the datagrams of the ClientHello until it has all fragments, sends them while spawnd is stopped, and
-    then passes all datagrams in both directions.
+    It keeps the datagrams of the ClientHello until its fragments cover it, sends them while spawnd is stopped, and
+    then passes all datagrams in both directions. It drops a retransmission of the first flight before the first
+    answer of the daemon: the daemon must not need it.
     """
 
-    def __init__(self, daemon, port):
+    def __init__(self, test, daemon, port):
         self.daemon = daemon
         self.front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        test.addCleanup(self.front.close)
         self.front.bind((daemon.address, 0))
         self.back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        test.addCleanup(self.back.close)
         # a test port: the daemon ignores a new handshake from the port of a session that it still has
         self.back.bind((daemon.address, free_udp_port(daemon.address)))
         self.back.connect((daemon.address, port))
         self.first_flight = []      # the sizes of the ClientHello datagrams
+        self.dropped = 0            # retransmissions before the first answer
         self.error = None
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
+        test.addCleanup(self.close)
 
     @property
     def addr(self):
         return self.front.getsockname()
 
     def run(self):
-        client, held, covered = None, [], 0
+        client, held, ranges, answered = None, [], set(), False
         try:
             while not self.done.is_set():
                 r, _, _ = select.select([self.front, self.back], [], [], 0.05)
                 if self.front in r:
                     data, client = self.front.recvfrom(65536)
-                    if self.first_flight:
+                    if self.first_flight and (answered or client_hello_fragment(data) is None):
                         self.back.send(data)
+                    elif self.first_flight:
+                        self.dropped += 1
                     else:
                         fragment = client_hello_fragment(data)
                         if fragment is None:
                             raise AssertionError("the first datagram of s_client is no ClientHello: %r" % data[:32])
                         held.append(data)
-                        covered += fragment[2]
-                        if covered >= fragment[0]:
+                        ranges.add(fragment[1:])
+                        if covers(ranges, fragment[0]):
                             send_while_stopped(self.daemon.pid, [(self.back, h) for h in held])
                             self.first_flight = [len(h) for h in held]
                 if self.back in r:
                     data = self.back.recv(65536)
+                    answered = True
                     if client:
                         self.front.sendto(data, client)
         except Exception as e:      # for the test, in close()
@@ -421,8 +474,8 @@ class FirstFlightRelay:
     def close(self):
         self.done.set()
         self.thread.join(10.0)
-        self.front.close()
-        self.back.close()
+        if self.thread.is_alive():
+            raise AssertionError("the relay thread does not stop")
 
 
 @unittest.skipUnless(LINUX, "SIGSTOP")
@@ -446,8 +499,7 @@ class DtlsClientHelloInMoreDatagrams(test_tls.TlsTestCase):
         """The reply code, the number of ClientHello datagrams, and the number of sockets of the client in the daemon."""
         d = self.start_daemon(test_tls.RadiusOverDtls.BODY % self.paths, listen=test_tls.RadiusOverDtls.LISTEN)
         before = d.workers()
-        relay = FirstFlightRelay(d, d.ports["dtls"])
-        self.addCleanup(relay.close)
+        relay = FirstFlightRelay(self, d, d.ports["dtls"])
         sock = tls.DtlsSocket(relay.addr, self.ca.cert, self.certs["certnas"], timeout=10.0, version=version,
                               cipher="ALL", options=options)
         c = self.radius("radius/dtls", daemon=d, listener="dtls", sock=sock, timeout=10.0)
@@ -455,7 +507,7 @@ class DtlsClientHelloInMoreDatagrams(test_tls.TlsTestCase):
             code = c.access_request("alice", "alicepw").code_name
         except (TimeoutError, ConnectionError) as e:
             code = repr(e)[:300]
-        self.assertIsNone(relay.error)
+        self.assertEqual((relay.error, relay.dropped), (None, 0), "the relay failed, or s_client sent the first flight again")
         self.assertEqual(set(before) - set(d.workers()), set(), "a worker is gone:\n" + d.stderr_tail())
         client = relay.back.getsockname()
         sockets = [remote for remote, _ in udp_sockets(d.address, d.ports["dtls"]) if remote == client]
