@@ -1520,6 +1520,9 @@ static void rad_set_fields(tac_session *session)
     rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_USER_NAME, S_string_keyword, &session->username.txt, &session->username.len);
     // MAVIS and the cache use the name before a NUL
     str_set(&session->username, session->username.txt, session->username.len);
+    // RFC 2865 5.1: a User-Name has at least one octet; an empty name is as a missing one
+    if (!session->username.len)
+	session->username.txt = NULL;
 
     if (!rad_get
 	(session->radius_data->pak_in, session->mem, -1, RADIUS_A_CALLING_STATION_ID, S_string_keyword, &session->nac_addr_ascii.txt,

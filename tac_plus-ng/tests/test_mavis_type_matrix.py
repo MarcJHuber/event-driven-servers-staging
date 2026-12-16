@@ -560,7 +560,7 @@ class Matrix:
                 self.assert_no_fallback(d)
 
     def test_empty_user_name_radius(self):
-        """RADIUS PAP with an empty User-Name: AUTH for an empty user name, no ERROR."""
+        """RADIUS PAP with a zero-length User-Name: Access-Reject, as for a missing one, and no fallback period."""
         if not LOOPBACK_NET:
             self.skipTest("not all 127.0.0.0/8 addresses of the tests are local (see needs_loopback_net)")
         d = self.start(MAB_COMMON + "\tuser backend = mavis\n\tlogin backend = mavis\n" + FALLBACK_USER, stub=False)
