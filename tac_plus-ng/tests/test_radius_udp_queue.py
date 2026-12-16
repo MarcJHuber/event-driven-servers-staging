@@ -15,11 +15,13 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 from tactest import (LINUX, DaemonTestCase, features, needs_loopback_net, needs_udp_diag, needs_unix_diag, needs_wchan,
                      radius, tls, wchan)
 from tactest.daemon import DaemonError, cpu_seconds, free_udp_port, sanitizers, sigstop, spawnd_queue, udp_queues_by_inode, udp_sockets
 import test_tls
+from test_process import epoll_set
 from test_radius import NAS, POLICY, SECRET
 
 
@@ -477,14 +479,21 @@ class UserLimit(DaemonTestCase):
         self.assertEqual((before, after, d.proc.poll()), (2, [{0}, {1}, {2}, {3}], None))
 
     def test_no_slot_at_all(self):
-        """"users max = 0": spawnd turns the UDP listener off and does not read it again and again."""
-        d = self.start_daemon(POLICY, udp=True, check=False,
-                              spawnd="\tspawn { instances min = 1 instances max = 1 users max = 0 }\n")
+        """"users max = 0": spawnd turns the UDP listener off (epoll) and does not read it again and again."""
+        with unittest.mock.patch.dict(os.environ, {"IO_POLL_MECHANISM": "4"}):
+            d = self.start_daemon(POLICY, udp=True, check=False,
+                                  spawnd="\tspawn { instances min = 1 instances max = 1 users max = 0 }\n")
         c = udp_client(self, d)
         c.send(access_request(1))
         deadline = time.monotonic() + 5.0
         while not listener_queue(*d.udp_addr):
             self.assertLess(time.monotonic(), deadline, "the datagram is not on the listener")
+            select.select([], [], [], 0.01)
+        (inode,) = [i for i, q in udp_queues_by_inode(*d.udp_addr).items() if q]
+        (fd,) = [int(n) for n in os.listdir("/proc/%d/fd" % d.pid)
+                 if os.readlink("/proc/%d/fd/%s" % (d.pid, n)) == "socket:[%d]" % inode]
+        while epoll_set(d.pid)[1].get(fd, 0) & select.EPOLLIN:
+            self.assertLess(time.monotonic(), deadline, "spawnd reads the listener without a free slot")
             select.select([], [], [], 0.01)
         before = cpu_seconds(d.pid)
         time.sleep(1.0)
