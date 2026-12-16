@@ -405,67 +405,9 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	    return;
 	}
 	setsockopts_udp(s);
-#if 0
-	struct timeval connect_timeval;
-	gettimeofday(&connect_timeval, NULL);
-#endif
 
-	// we now have two sockets open, cur and s. read from both in parallel
 	sockaddr_union remote_su_tmp;
-#if 0
-	struct udp_queue *u1 = NULL;
-	struct udp_queue *u2 = NULL;
-	int u1_drained = 0;
-	int u2_drained = 0;
-	struct timeval u1_last_timeval = { 0 };
-	struct timeval u2_last_timeval = { 0 };
-	for (int i = 0; i < 64 && (!u1_drained || !u2_drained); i++) {
-	    if (!u1 && !u1_drained) {
-		u1 = read_udp_from_wire(ctx, ctx->fn, &remote_su_tmp);
-		if (u1) {
-		    u1_last_timeval = u1->timeval;
-		    if (timeval_cmp(&connect_timeval, &u1_last_timeval) < 0)
-			u1_drained = 1;
-		} else
-		    u1_drained = 1;
-	    }
-	    if (!u2 && !u2_drained) {
-		u2 = read_udp_from_wire(ctx, s, &remote_su_tmp);
-		if (u2) {
-		    u2_last_timeval = u2->timeval;
-		    if (timeval_cmp(&connect_timeval, &u2_last_timeval) < 0)
-			u2_drained = 1;
-		} else
-		    u2_drained = 1;
-	    }
 
-	    int cmp = timeval_cmp(&u1_last_timeval, &u2_last_timeval);
-	    if (u1 && u2 && (cmp < 0)) {
-		*ctx->udp_queue_tail = u1;
-		ctx->udp_queue_tail = &u1->next;
-		u1 = NULL;
-		continue;
-	    }
-	    if (u1 && u2 && (cmp > 0)) {
-		*ctx->udp_queue_tail = u2;
-		ctx->udp_queue_tail = &u2->next;
-		u2 = NULL;
-		continue;
-	    }
-	    if (u1) {
-		*ctx->udp_queue_tail = u1;
-		ctx->udp_queue_tail = &u1->next;
-		u1 = NULL;
-		continue;
-	    }
-	    if (u2) {
-		*ctx->udp_queue_tail = u2;
-		ctx->udp_queue_tail = &u2->next;
-		u2 = NULL;
-		continue;
-	    }
-	}
-#else
 	for (int i = 0; i < 32; i++) {
 	    struct udp_queue *q = read_udp_from_wire(ctx, cur, &remote_su_tmp);
 	    if (!q)
@@ -480,7 +422,7 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	    *ctx->udp_queue_tail = q;
 	    ctx->udp_queue_tail = &q->next;
 	}
-#endif
+
 	// incoming queue is filled, build out queue;
 	struct udp_queue *prev_nomatch = NULL;
 	for (struct udp_queue *q = ctx->udp_queue_start; q; q = q->next) {
