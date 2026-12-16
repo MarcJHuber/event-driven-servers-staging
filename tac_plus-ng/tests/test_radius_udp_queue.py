@@ -276,6 +276,31 @@ class DatagramOnTheReplySocket(DaemonTestCase):
         self.assertEqual(replies(s, 2, 5.0), {1, 2})
 
 
+@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build, /proc")
+@needs_loopback_net
+@needs_udp_diag
+class FollowerAfterTheWorkerRead(DaemonTestCase):
+    """The worker reads the first datagram of a client before spawnd sent the next one (SCM_UDPDATA_MORE)."""
+
+    CONFIG = None
+    SPAWND = "\tspawn { instances min = 1 instances max = 1 }\n"
+
+    def test_worker_waits_for_the_next_datagram(self):
+        hook = SpawndHook(self)
+        d = hook.start_daemon(POLICY, udp=True, spawnd=self.SPAWND)
+        (worker,) = d.workers()
+        a = udp_client(self, d)
+        hook.arm("pause-send-%d" % SCM_UDPDATA_MORE)
+        send_while_stopped(d.pid, [(a, access_request(i)) for i in (1, 2)])
+        hook.wait(True)
+        deadline = time.monotonic() + 5.0
+        while worker_queue(d.pid, worker):
+            self.assertLess(time.monotonic(), deadline, "the worker does not read the first datagram")
+            select.select([], [], [], 0.005)
+        hook.go()
+        self.assertEqual((replies(a, 2, 5.0), list(d.workers())), ({1, 2}, [worker]))
+
+
 @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
 @needs_loopback_net
 @needs_udp_diag

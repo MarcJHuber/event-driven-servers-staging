@@ -683,6 +683,15 @@ static void accept_control_singleprocess(int s, struct scm_data_accept *sd)
 	accept_control_raw(s, &sd_ext);
 }
 
+static void free_inject_list(struct inject_buffer *b)
+{
+    while (b) {
+	struct inject_buffer *next = b->next;
+	free(b);
+	b = next;
+    }
+}
+
 static struct inject_buffer *new_inject_buffer(struct scm_data_udp *sd)
 {
     struct inject_buffer *b = Xcalloc(1, sizeof(struct inject_buffer));
@@ -1995,6 +2004,7 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 	// error path
 	report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "getpeername: %s", strerror(errno));
 	io_close(common_data.io, s);
+	free_inject_list(inject_buf);
 
 	users_dec();
 
@@ -2726,7 +2736,12 @@ static void accept_control(struct context *ctx, int cur)
 		struct inject_buffer *b = new_inject_buffer(&u.sd_udp);
 		struct inject_buffer **bp = &b->next;
 		for (short i = 0; i < sd_ext.sd_udp.more; i++) {
-		    if (common_data.scm_recv_msg(cur, &u.sd, sizeof(u), NULL)) {
+		    struct pollfd pfd = {.fd = cur,.events = POLLIN };
+		    // spawnd sends each datagram in a message of its own: the next one can come after this read
+		    if (poll(&pfd, 1, 5000) != 1 || common_data.scm_recv_msg(cur, &u.sd, sizeof(u), NULL)) {
+			free_inject_list(b);
+			close(s);
+			users_dec();
 			cleanup_spawnd(ctx, cur);
 			return;
 		    }
