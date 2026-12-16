@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 44331a431189c752b4375f3bcbeb9d72edbe051e $
+   $Id: 87adc7475d5716c3becde2f42e0257f633449f19 $
      __________________________________________________________
 
    Table of Contents
@@ -3748,15 +3748,22 @@ int async 1
    the password: it does these searches for each request (see
    FLAG_AUTHORIZE_ONLY). For a password change, the back-end binds
    as the user only once. (The Python back-end binds again if the
-   server closed the connection during the group searches.)
-   ldapmavis-mt and mavis_tacplus-ng_ldap.pl do the group searches
-   of a password change on the server of LDAP_HOSTS that checks
-   the old password and changes it, not on the first server of the
-   list that answers. ldapmavis-mt uses the same address and port
-   for these searches. mavis_tacplus-ng_ldap.pl uses the same URL,
-   so for a host name with more than one address it can connect to
-   another address. The back-end does not send an answer with
-   fewer groups than LDAP_USER can see:
+   server closed the connection during the group searches.) For a
+   password change, the back-end does the group searches on the
+   server of LDAP_HOSTS that checks the old password and changes
+   it, not on the first server of the list that answers. The
+   back-end uses the same address and port for these searches and
+   for the user bind, also for a host name with more than one
+   address. The Python back-end also does the user bind of a login
+   on the server and at the address of its group searches. If the
+   address does not accept the user connection of
+   mavis_tacplus-ng_ldap.pl or of the Python back-end, the request
+   gets a back-end error, and the next request connects to
+   LDAP_HOSTS again. For an ldaps:// URL, the user connection of a
+   password change in mavis_tacplus-ng_ldap.pl goes to the
+   address, so it sends no server name (SNI). The certificate
+   check still uses the host name of the URL. The back-end does
+   not send an answer with fewer groups than LDAP_USER can see:
 
      * A search that stops at a size limit, a memberOf value of a
        group that the server does not have, and a memberOf group
@@ -3974,7 +3981,9 @@ setenv LDAP_OPT_X_TLS_CACERTFILE = "/path/to/ca.pem"
    that server. Thus a server name with two addresses can wait two
    times this value. If no server accepts the connection, the
    request gets a back-end error. The next request tries all
-   servers again.
+   servers again. The connection for the user binds does not try
+   the servers: it connects only to the address of the connection
+   as LDAP_USER.
 
    An LDAP_NESTED_GROUP_DEPTH that is not a non-negative integer
    stops the back-end with a message on stderr.
