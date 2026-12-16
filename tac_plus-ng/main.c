@@ -2196,9 +2196,11 @@ static int dtls_ver_ok(u_int ver, u_char v)
 // A ClientHello can have the DTLS 1.0 record version for any DTLS version (RFC 6347 4.1).
 static int dtls_record_type(u_int versions, u_char *buf, size_t len)
 {
+#ifdef DTLS1_3_VERSION
     // DTLSv1.3: Just have the first byte for checking ...
     if ((len > 1 && (buf[0] & 0xE0) == 0x20) && dtls_ver_ok(versions, DTLS1_3_VERSION & 0xff))
 	return 0x20;
+#endif
     if (len < TLS_PEEK_LEN || (buf[0] != 0x16 && buf[0] != 0x17) || buf[1] != 0xfe)
 	return 0;
     // the record of a DTLS 1.2 ClientHello may carry version DTLS 1.0 (RFC 6347 4.1)
