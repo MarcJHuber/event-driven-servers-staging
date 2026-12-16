@@ -108,6 +108,23 @@ class RequestsOfOneClient(DaemonTestCase):
         self.assertEqual(got | replies(s, 1, 5.0), {1, 2, 3})
 
 
+@unittest.skipUnless(LINUX, "SIGSTOP")
+@needs_loopback_net
+@needs_udp_diag
+class SingleProcessRequestsOfOneClient(DaemonTestCase):
+    """"single process = yes": requests of one client that wait together, and a later one."""
+
+    CONFIG = None
+
+    def test_each_request_gets_a_reply(self):
+        d = self.start_daemon(POLICY, udp=True, spawnd="\tsingle process = yes\n")
+        s = udp_client(self, d)
+        send_while_stopped(d.pid, [(s, access_request(i)) for i in (1, 2)])
+        got = replies(s, 2, 5.0)
+        s.send(access_request(3))
+        self.assertEqual(got | replies(s, 1, 5.0), {1, 2, 3})
+
+
 def client_hello_fragment(data):
     """(message length, fragment offset, fragment length) of a datagram with a DTLS ClientHello fragment, or None."""
     if len(data) < 25 or data[0] != 22 or data[13] != 1:     # record type handshake, message type ClientHello

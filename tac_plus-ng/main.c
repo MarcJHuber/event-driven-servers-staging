@@ -682,35 +682,41 @@ static void accept_control_singleprocess(int s, struct scm_data_accept *sd)
 	accept_control_raw(s, &sd_ext);
 }
 
+static struct inject_buffer *new_inject_buffer(struct scm_data_udp *sd)
+{
+    struct inject_buffer *b = Xcalloc(1, sizeof(struct inject_buffer));
+    memcpy(b->data, sd->data, sd->data_len);
+    b->len = sd->data_len;
+    return b;
+}
+
+// fakescm_send_msg() calls this for the first datagram (SCM_UDPDATA, with the socket), then for each of the sd->more behind it
 static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd)
 {
-    struct scm_data_accept_ext sd_ext = {.sd_udp = *sd };
-    set_sd_realm(-1, &sd_ext);
+    static struct scm_data_accept_ext sd_ext;
+    static int sock = -1;
     static short more = 0;
-    static struct inject_buffer *b = NULL;
-    static struct inject_buffer **bp = NULL;
+    static struct inject_buffer *head = NULL, **tail = &head;
+
     if (sd->type == SCM_UDPDATA) {
-	users_inc();
-	b = Xcalloc(1, sizeof(struct inject_buffer) + sd->data_len - 1);
-	memcpy(b->data, sd->data, sd->data_len);
-	b->len = sd->data_len;
+	sd_ext = (struct scm_data_accept_ext) {.sd_udp = *sd };
+	set_sd_realm(-1, &sd_ext);
+	sock = s;
 	more = sd->more;
-	bp = &b->next;
-	if (more)
-	    return;
-    }
-    if (more && (sd->type == SCM_UDPDATA_MORE)) {
-	*bp = Xcalloc(1, sizeof(struct inject_buffer) + sd->data_len - 1);
-	memcpy((*bp)->data, sd->data, sd->data_len);
-	(*bp)->len = sd->data_len;
-	bp = &(*bp)->next;
+	head = NULL;
+	tail = &head;
+    } else if (more > 0)
 	more--;
+    else			// spawnd sends the sd->more datagrams right after the first one
 	return;
-    }
-    accept_control_common(s, &sd_ext, NULL, b);
-    more = 0;
-    b = NULL;
-    bp = NULL;
+    *tail = new_inject_buffer(sd);
+    tail = &(*tail)->next;
+    if (more)
+	return;
+    users_inc();
+    accept_control_common(sock, &sd_ext, NULL, head);
+    sock = -1;
+    head = NULL;
 }
 
 static void accept_control_raw(int s, struct scm_data_accept_ext *sd)
@@ -2678,18 +2684,14 @@ static void accept_control(struct context *ctx, int cur)
 	    set_sd_realm(s, &sd_ext);
 	    if (u.sd_udp.data_len == ntohs(hdr->length) || udp_is_dtls(&u.sd_udp, sd_ext.realm)) {
 		users_inc();
-		struct inject_buffer *b = Xcalloc(1, sizeof(struct inject_buffer) + u.sd_udp.data_len - 1);
-		memcpy(b->data, u.sd_udp.data, u.sd_udp.data_len);
-		b->len = u.sd_udp.data_len;
+		struct inject_buffer *b = new_inject_buffer(&u.sd_udp);
 		struct inject_buffer **bp = &b->next;
 		for (short i = 0; i < sd_ext.sd_udp.more; i++) {
 		    if (common_data.scm_recv_msg(cur, &u.sd, sizeof(u), NULL)) {
 			cleanup_spawnd(ctx, cur);
 			return;
 		    }
-		    *bp = Xcalloc(1, sizeof(struct inject_buffer) + u.sd_udp.data_len - 1);
-		    memcpy((*bp)->data, u.sd_udp.data, u.sd_udp.data_len);
-		    (*bp)->len = u.sd_udp.data_len;
+		    *bp = new_inject_buffer(&u.sd_udp);
 		    bp = &(*bp)->next;
 		}
 		accept_control_common(s, &sd_ext, NULL, b);
