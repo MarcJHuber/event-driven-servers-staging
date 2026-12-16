@@ -45,19 +45,24 @@ def listener_queue(address, port):
     return sum(queue for remote, queue in udp_sockets(address, port) if remote is None)
 
 
+def send_to_listener(sends):
+    """Send each (socket, datagram), and wait until it is on a socket of the listener port that is not connected."""
+    for sock, data in sends:
+        address, port = sock.getpeername()[:2]
+        before = listener_queue(address, port)
+        sock.send(data)
+        deadline = time.monotonic() + 5.0
+        while listener_queue(address, port) <= before:
+            if time.monotonic() > deadline:
+                raise AssertionError("the datagram is not on the listener %s:%d" % (address, port))
+            select.select([], [], [], 0.005)
+
+
 def send_while_stopped(pid, sends):
-    """Stop spawnd (pid), send each (socket, datagram) and wait until it is on the listener, then let spawnd go on."""
+    """Stop spawnd (pid), send_to_listener(sends), then let spawnd go on: it finds them all in one read."""
     sigstop(pid)
     try:
-        for sock, data in sends:
-            address, port = sock.getpeername()[:2]
-            before = listener_queue(address, port)
-            sock.send(data)
-            deadline = time.monotonic() + 5.0
-            while listener_queue(address, port) <= before:
-                if time.monotonic() > deadline:
-                    raise AssertionError("the datagram is not on the listener %s:%d" % (address, port))
-                select.select([], [], [], 0.005)
+        send_to_listener(sends)
     finally:
         os.kill(pid, signal.SIGCONT)
 
@@ -246,6 +251,38 @@ class DatagramOnTheReplySocket(DaemonTestCase):
         wait_queue("127.0.0.2", port, s.getsockname())
         hook.go()
         self.assertEqual(replies(s, 2, 5.0), {1, 2})
+
+
+@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+@needs_loopback_net
+@needs_udp_diag
+class DatagramsOfAnotherClientOnTheReplySocket(DaemonTestCase):
+    """Datagrams of client B that come between bind() and connect() of the reply socket for client A.
+
+    That socket is bound to the address and port of the listener, and it is newer, so it gets them. spawnd reads up to
+    32 of them from it after the connect(). The worker of A gets the others, and gives them back to spawnd. (The
+    kernel can also put a datagram there after the read of spawnd: from a lookup on another CPU before the connect().)
+    """
+
+    CONFIG = None
+    SPAWND = "\tspawn { instances min = 1 instances max = 1 }\n"
+
+    def test_each_client_gets_its_replies(self):
+        hook = ConnectHook(self)
+        d = hook.start_daemon(POLICY, udp=True, spawnd=self.SPAWND)
+        a, b = udp_client(self, d), udp_client(self, d)
+        hook.arm("pause-before")
+        a.send(access_request(1))
+        hook.wait(True)
+        ids = set(range(100, 140))
+        send_to_listener([(b, access_request(i)) for i in sorted(ids)])
+        hook.go()
+        got_b = replies(b, len(ids), 5.0)
+        self.assertEqual((replies(a, 2, 1.0), got_b), ({1}, ids))
+
+
+class DatagramsOfAnotherClientOnTheReplySocketSingleProcess(DatagramsOfAnotherClientOnTheReplySocket):
+    SPAWND = "\tsingle process = yes\n"
 
 
 @unittest.skipUnless(LINUX, "/proc")

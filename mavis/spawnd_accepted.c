@@ -173,6 +173,30 @@ struct udp_queue {
     struct scm_data_udp sd_udp; // must be last
 };
 
+static int listener_index(struct spawnd_context *ctx)
+{
+    for (int i = 0; i < spawnd_data.listeners_max; i++)
+	if (spawnd_data.listener_arr[i] == ctx)
+	    return i;
+    return -1;
+}
+
+// a datagram from remote_su for the workers; the caller sets local_su
+static struct udp_queue *new_udp_queue(struct spawnd_context *ctx, sockaddr_union *remote_su, void *data, size_t len)
+{
+    struct udp_queue *u = Xcalloc(1, sizeof(struct udp_queue) + len);
+    memcpy(&u->remote_su, remote_su, sizeof(sockaddr_union));
+    u->sd_udp.type = SCM_UDPDATA;
+    u->sd_udp.flags = ctx->sd_flags;
+    u->sd_udp.tls_versions = ctx->dtls_versions;
+    u->sd_udp.aaa_protocol = ctx->aaa_protocol;
+    memcpy(u->sd_udp.realm, ctx->tag, SCM_REALM_SIZE);
+    u->sd_udp.listener = listener_index(ctx);
+    u->sd_udp.data_len = (short) len;
+    memcpy(u->sd_udp.data, data, len);
+    return u;
+}
+
 static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, sockaddr_union *remote_su)
 {
     struct pollfd pollfd = { .fd = s, .events = POLLIN };
@@ -205,11 +229,7 @@ static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, s
 	return NULL;
     }
 
-    struct udp_queue *u = Xcalloc(1, sizeof(struct udp_queue) + len);
-    memcpy(&u->remote_su, remote_su, sizeof(sockaddr_union));
-    u->sd_udp.data_len = len;
-    memcpy(&u->sd_udp.data, buf, len);
-
+    struct udp_queue *u = new_udp_queue(ctx, remote_su, buf, (size_t) len);
     u->local_su.sa.sa_family = remote_su->sa.sa_family;
 
     for (struct cmsghdr * cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
@@ -244,12 +264,6 @@ static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, s
 #endif
     }
     su_convert(&u->local_su, remote_su->sa.sa_family);
-
-    u->sd_udp.type = SCM_UDPDATA;
-    u->sd_udp.flags = ctx->sd_flags;
-    u->sd_udp.tls_versions = ctx->dtls_versions;
-    u->sd_udp.aaa_protocol = ctx->aaa_protocol;
-    memcpy(u->sd_udp.realm, ctx->tag, SCM_REALM_SIZE);
 
     switch (remote_su->sa.sa_family) {
 #ifdef AF_INET
@@ -342,6 +356,25 @@ static void free_udp_queue(struct udp_queue **q) {
 	struct udp_queue *next = (*q)->next;
 	free(*q);
 	*q = next;
+    }
+}
+
+// The kernel can give a datagram of another client to the reply socket after spawnd read it; the worker gives it back.
+void spawnd_udp_return(struct scm_data_udpreturn *r)
+{
+    if (r->listener < 0 || r->listener >= spawnd_data.listeners_max || r->data_len < 1 || r->data_len > SCM_UDP_DATA_MAX
+	|| r->remote.sa.sa_family != r->local.sa.sa_family)
+	return;
+    struct spawnd_context *ctx = spawnd_data.listener_arr[r->listener];
+    if (ctx->socktype != SOCK_DGRAM || ctx->udp_queue_len >= UDP_QUEUE_MAX)
+	return;
+    struct udp_queue *u = new_udp_queue(ctx, &r->remote, r->data, (size_t) r->data_len);
+    memcpy(&u->local_su, &r->local, sizeof(sockaddr_union));
+    udp_queue_append(ctx, u);
+    if (!spawnd_data.listeners_inactive && ctx->fn > -1) {	// as at the end of spawnd_accepted()
+	io_sched_del(common_data.io, ctx, (void *) spawnd_accepted);
+	io_sched_add(common_data.io, ctx, (void *) spawnd_accepted, 0, 0);
+	io_clr_i(common_data.io, ctx->fn);
     }
 }
 

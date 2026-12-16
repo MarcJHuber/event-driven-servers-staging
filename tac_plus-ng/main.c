@@ -391,6 +391,7 @@ static void accept_control_final(struct context *);
 static void accept_control_common(int, struct scm_data_accept_ext *, sockaddr_union *, struct inject_buffer *);
 static void accept_control_singleprocess(int, struct scm_data_accept *);
 static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd);
+static ssize_t recv_udp(struct context *, void *, size_t);
 static void accept_control_raw(int, struct scm_data_accept_ext *);
 static void accept_control_px(int, struct scm_data_accept_ext *);
 #if defined(WITH_SSL)
@@ -484,7 +485,7 @@ ssize_t update_bio(struct context *ctx)
 	    }
 	} else {
 	    char buf[8192];
-	    len = Read(ctx->sock, buf, sizeof(buf));
+	    len = recv_udp(ctx, buf, sizeof(buf));
 	    if (len > 0)
 		BIO_write(ctx->rbio, buf, len);
 	}
@@ -2002,6 +2003,7 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 	return;
     }
 
+    sockaddr_union udp_peer = peer;	// su_convert() below can change peer
     tac_realm *r = set_sd_realm(s, sd_ext);
     struct context *ctx = new_context(common_data.io, r);
 
@@ -2068,6 +2070,8 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 #endif
     if (inject_buf) {
 	ctx->udp = BISTATE_YES;
+	ctx->udp_peer = udp_peer;
+	ctx->udp_listener = sd_ext->sd_udp.listener;
 	ctx->inject_buf = inject_buf;
 	for (struct inject_buffer *b = inject_buf; b; b = b->next)
 	    mem_attach(ctx->mem, b);
@@ -2141,6 +2145,43 @@ static void complete_host_mavis(struct context *ctx)
 #endif
 }
 
+// to spawnd, for a context of its own
+static void udp_give_back(struct context *ctx, sockaddr_union *from, void *data, ssize_t len)
+{
+    if (len < 1 || len > SCM_UDP_DATA_MAX || (!ctx_spawnd && !common_data.singleprocess))
+	return;
+    union {
+	struct scm_data_udpreturn r;
+	u_char buf[sizeof(struct scm_data_udpreturn) + SCM_UDP_DATA_MAX];
+    } u = { 0 };
+    struct scm_data_udpreturn *r = &u.r;
+    socklen_t local_len = (socklen_t) sizeof(r->local);
+    if (getsockname(ctx->sock, &r->local.sa, &local_len))
+	return;
+    r->type = SCM_UDPRETURN;
+    r->listener = ctx->udp_listener;
+    r->remote = *from;
+    r->data_len = (short) len;
+    memcpy(r->data, data, len);
+    common_data.scm_send_msg(ctx_spawnd ? ctx_spawnd->sock : -1, (struct scm_data *) r, -1);
+}
+
+// A datagram of another client can wait on the socket: the kernel gave it to the socket before spawnd connected it.
+static ssize_t recv_udp(struct context *ctx, void *buf, size_t len)
+{
+    while (1) {
+	sockaddr_union from = { 0 };
+	socklen_t from_len = (socklen_t) sizeof(from);
+	ssize_t res;
+	do
+	    res = recvfrom(ctx->sock, buf, len, 0, &from.sa, &from_len);
+	while (res < 0 && errno == EINTR);
+	if (res < 0 || su_equal(&from, &ctx->udp_peer))
+	    return res;
+	udp_give_back(ctx, &from, buf, res);
+    }
+}
+
 ssize_t recv_inject(struct context *ctx, void *buf, size_t len, int flags, enum io_status *status)
 {
     if (!status)
@@ -2151,13 +2192,11 @@ ssize_t recv_inject(struct context *ctx, void *buf, size_t len, int flags, enum 
 
     if (ctx->inject_buf) {
 	if (!ctx->inject_buf->len) {
-	    res = Recv(ctx->sock, ctx->inject_buf->data, INJECT_BUF_SIZE, 0);
-	    if (res > -1)
+	    res = recv_udp(ctx, ctx->inject_buf->data, INJECT_BUF_SIZE);
+	    if (res > 0)
 		ctx->inject_buf->len = res;
 	}
-	if (ctx->inject_buf->len == ctx->inject_buf->off)
-	    res = 0;
-	else if (ctx->inject_buf->len > ctx->inject_buf->off) {
+	if (ctx->inject_buf->len > ctx->inject_buf->off) {	// else -1 (EAGAIN, an error), or 0 (an empty datagram)
 	    if (ctx->inject_buf->len - ctx->inject_buf->off < len)
 		len = ctx->inject_buf->len - ctx->inject_buf->off;
 	    memcpy(buf, ctx->inject_buf->data + ctx->inject_buf->off, len);

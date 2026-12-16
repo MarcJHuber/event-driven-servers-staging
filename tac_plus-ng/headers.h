@@ -889,6 +889,8 @@ struct context {
     u_long mavis_latency;
 #define INJECT_BUF_SIZE 5000
     struct inject_buffer *inject_buf;
+    sockaddr_union udp_peer;	// the client of a UDP context, as getpeername() gives it
+    int udp_listener;		// the spawnd listener of a UDP context, for SCM_UDPRETURN
     struct context *lru_prev;
     struct context *lru_next;
 };
