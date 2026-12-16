@@ -97,6 +97,31 @@ class TacacsField(DaemonTestCase):
         with open(d.stderr_path, errors="replace") as f:
             self.assertEqual(f.read().count("cached: permit (profile: ok)"), 1)
 
+    def test_malformed_answer_of_an_earlier_attempt(self):
+        """A malformed backend answer fails each rule of its session; a later session with a good answer is not denied."""
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + """
+	user backend = mavis
+	login backend = mavis
+	mavis cache timeout = 60
+	password max-attempts = 2
+	acl any-user { permit }
+	mavis user filter = any-user
+""" + TACACS.replace("user alice { password login = clear pw }", "")
+            % dict(script=permit_if("user == alice"), profile="permit"))
+        stub = Stub(d)
+        c = self.connect(source="127.0.0.10", daemon=d)
+        c.single_connect = True
+        s = c.session()
+        stub.set(users={"alice": {"password": "pw", "memberof": '"cn=staff,dc=example" "cn=x,dc=example"'}})
+        self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII).status_name, "GETPASS")
+        self.assertEqual(s.cont("pw").status_name, "GETPASS")
+        # another password: the daemon refuses a password that failed before
+        stub.set(users={"alice": {"password": "pw2"}})
+        self.assertEqual(s.cont("pw2").status_name, "FAIL")
+        s = c.session()
+        self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII).status_name, "GETPASS")
+        self.assertEqual(s.cont("pw2").status_name, "PASS")
+
     def test_authen_action(self):
         """A password change with the same password: the rule denies it after the login."""
         c = self.connection(permit_if("authen-action == login"), top=Stub.module() + "\tlogin backend = mavis chpass\n")

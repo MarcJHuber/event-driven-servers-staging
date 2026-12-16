@@ -3445,7 +3445,7 @@ static enum token lookup_user_profile(tac_session *session, char *key, size_t ke
 // key: the key before the ruleset, which can rewrite the user name
 static void cache_user_profile(tac_session *session, enum token res, char *key, size_t key_len)
 {
-    if (!key || !session->user || session->user_is_session_specific || session->key_missed)
+    if (!key || !session->user || session->user_is_session_specific || session->key_missed || session->bad_backend_data)
 	return;
 
     int j = 0;
