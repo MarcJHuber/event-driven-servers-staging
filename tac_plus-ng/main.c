@@ -392,7 +392,8 @@ static void accept_control_common(int, struct scm_data_accept_ext *, sockaddr_un
 static void accept_control_singleprocess(int, struct scm_data_accept *);
 static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd);
 static ssize_t recv_udp(struct context *, void *, size_t);
-static int udp_datagram_ok(struct scm_data_udp *, tac_realm *);
+static int udp_radius_packet(struct scm_data_udp *);
+static int udp_is_dtls(struct scm_data_udp *, tac_realm *);
 static void accept_control_raw(int, struct scm_data_accept_ext *);
 static void accept_control_px(int, struct scm_data_accept_ext *);
 #if defined(WITH_SSL)
@@ -708,10 +709,12 @@ static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd)
     static int sock = -1;
     static short more = 0;
     static struct inject_buffer *head = NULL, **tail = &head;
+    static int radius = 0;
 
     if (sd->type == SCM_UDPDATA) {
 	sd_ext = (struct scm_data_accept_ext) {.sd_udp = *sd };
-	set_sd_realm(-1, &sd_ext);
+	set_sd_realm(s, &sd_ext);	// the realm of the VRF of s, as accept_control_common() finds it
+	radius = udp_radius_packet(sd);
 	sock = s;
 	more = sd->more;
 	head = NULL;
@@ -720,7 +723,7 @@ static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd)
 	more--;
     else			// spawnd sends the sd->more datagrams right after the first one
 	return;
-    if (sd->type == SCM_UDPDATA || udp_datagram_ok(sd, sd_ext.realm)) {
+    if (sd->type == SCM_UDPDATA || (radius ? udp_radius_packet(sd) : udp_is_dtls(sd, sd_ext.realm))) {
 	*tail = new_inject_buffer(sd);
 	tail = &(*tail)->next;
     }
@@ -2689,11 +2692,11 @@ static int udp_is_dtls(struct scm_data_udp *sd __attribute__((unused)), tac_real
 #endif
 }
 
-// a RADIUS packet that fills the datagram, or DTLS
-static int udp_datagram_ok(struct scm_data_udp *sd, tac_realm *r)
+// a RADIUS packet that fills the datagram
+static int udp_radius_packet(struct scm_data_udp *sd)
 {
     rad_pak_hdr *hdr = (rad_pak_hdr *) sd->data;
-    return (sd->data_len >= (short) sizeof(rad_pak_hdr) && sd->data_len == ntohs(hdr->length)) || udp_is_dtls(sd, r);
+    return sd->data_len >= (short) sizeof(rad_pak_hdr) && sd->data_len == ntohs(hdr->length);
 }
 
 #ifdef WITH_SSL
@@ -2740,7 +2743,8 @@ static void accept_control(struct context *ctx, int cur)
 	if (rad_dict_initialized()) {
 	    sd_ext.sd_udp = u.sd_udp;
 	    set_sd_realm(s, &sd_ext);
-	    if (udp_datagram_ok(&u.sd_udp, sd_ext.realm)) {
+	    int radius = udp_radius_packet(&u.sd_udp);
+	    if (radius || udp_is_dtls(&u.sd_udp, sd_ext.realm)) {
 		users_inc();
 		struct inject_buffer *b = new_inject_buffer(&u.sd_udp);
 		struct inject_buffer **bp = &b->next;
@@ -2754,7 +2758,8 @@ static void accept_control(struct context *ctx, int cur)
 			cleanup_spawnd(ctx, cur);
 			return;
 		    }
-		    if (udp_datagram_ok(&u.sd_udp, sd_ext.realm)) {	// else rad_read() would wait for the rest of it
+		    // RADIUS behind RADIUS, DTLS behind DTLS; else rad_read() would wait for the rest of it
+		    if (radius ? udp_radius_packet(&u.sd_udp) : udp_is_dtls(&u.sd_udp, sd_ext.realm)) {
 			*bp = new_inject_buffer(&u.sd_udp);
 			bp = &(*bp)->next;
 		    }

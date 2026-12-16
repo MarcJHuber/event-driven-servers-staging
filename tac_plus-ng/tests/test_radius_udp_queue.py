@@ -23,11 +23,11 @@ import test_tls
 from test_radius import NAS, POLICY, SECRET
 
 
-def access_request(identifier):
+def access_request(identifier, secret=SECRET):
     req = radius.Packet(radius.ACCESS_REQUEST, identifier=identifier)
     req.attributes = [(radius.USER_NAME, b"alice"),
-                      (radius.USER_PASSWORD, radius.encrypt_password("alicepw", SECRET.encode(), req.authenticator))]
-    return req.encode(SECRET.encode(), message_authenticator=True)
+                      (radius.USER_PASSWORD, radius.encrypt_password("alicepw", secret.encode(), req.authenticator))]
+    return req.encode(secret.encode(), message_authenticator=True)
 
 
 def replies(sock, count, timeout):
@@ -673,6 +673,18 @@ class DtlsClientHelloInMoreDatagrams(test_tls.TlsTestCase):
         if "dtls1.3" not in features() or not tls.dtls_client_available("-dtls1_3"):
             self.skipTest("no DTLS 1.3 in tac_plus-ng or in openssl s_client")
         self.assertEqual(self.login("-dtls1_3", ["-mtu", "1280"]), ("Access-Accept", 2, 1))
+
+    @needs_loopback_net
+    def test_plain_radius_behind_a_short_dtls_record(self):
+        """"tls = auto": a datagram that starts as a DTLS record waits between two plain RADIUS requests."""
+        d = self.start_daemon(test_tls.RadiusOverDtls.BODY % self.paths, listen={"dtls": "protocol = UDP tls = auto"})
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(s.close)
+        s.bind(("127.0.0.9", 0))
+        s.connect((d.address, d.ports["dtls"]))
+        send_while_stopped(d.pid, [(s, access_request(1, "radsecret")), (s, b"\x16\xfe\xfd\x00\x00\x00"),
+                                   (s, access_request(3, "radsecret"))])
+        self.assertEqual(replies(s, 2, 5.0), {1, 3})
 
     def test_dtls12_three_datagrams(self):
         """Two datagrams wait behind the first one: both go with it."""
