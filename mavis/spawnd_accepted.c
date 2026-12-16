@@ -359,9 +359,9 @@ static int udp_queue_match(struct udp_queue *a, struct udp_queue *b)
 
 static void free_udp_queue(struct udp_queue **q) {
     while (*q) {
-	struct udp_queue **next = &((*q)->next);
+	struct udp_queue *next = (*q)->next;
 	free(*q);
-	*q = *next;
+	*q = next;
     }
 }
 
