@@ -5343,7 +5343,7 @@ enum token eval_tac_acl(tac_session *session, struct tac_acl *acl, enum token le
 	    report(DEBACL | DEBUG_REGEX_FLAG, "ACL %s: %smatch%s", acl->name.txt, res == S_permit ? "" : "no ", hint);
 	    return res;
 	default:
-	    action = action->n;
+	    break;
 	}
 
 	report(DEBACL | DEBUG_REGEX_FLAG, "ACL %s: %smatch%s", acl->name.txt, res == S_permit ? "" : "no ", hint);
@@ -6656,11 +6656,18 @@ static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int 
     switch (sym->code) {
     case S_closebra:
 	return m;
-    case S_openbra:
-	sym_get(sym);
-	m = tac_script_parse_r(sym, mem, 1, realm, user);
-	parse(sym, S_closebra);
-	break;
+    case S_openbra:{
+	    sym_get(sym);
+	    m = tac_script_parse_r(sym, mem, 1, realm, user);
+	    parse(sym, S_closebra);
+	    // the block is a list, maybe empty: the statements after it go after its last one
+	    struct mavis_action **tail = &m;
+	    while (*tail)
+		tail = &(*tail)->n;
+	    if (section && sym->code != S_closebra && sym->code != S_eof)
+		*tail = tac_script_parse_r(sym, mem, section, realm, user);
+	    return m;
+	}
     case S_return:
     case S_permit:
     case S_deny:

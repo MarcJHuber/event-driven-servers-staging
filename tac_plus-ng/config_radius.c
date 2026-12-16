@@ -188,7 +188,10 @@ struct rad_dict_attr *rad_dict_attr_lookup(struct sym *sym)
     if (!dict && *vid_str)
 	parse_error(sym, "RADIUS dictionary '%s' unknown", vid_str);
 
-    struct rad_dict_attr *attr = rad_dict_attr_lookup_by_name(dict, id_str);
+    if (!global_rad_dict)
+	parse_error(sym, "RADIUS attribute '%s' unknown, no RADIUS dictionary is defined", sym->buf);
+
+    struct rad_dict_attr *attr = dict ? rad_dict_attr_lookup_by_name(dict, id_str) : NULL;
 
     if (!attr && !*vid_str)
 	for (dict = global_rad_dict; dict && !attr; dict = dict->next)

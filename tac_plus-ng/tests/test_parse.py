@@ -345,6 +345,67 @@ class ErrorLine(unittest.TestCase):
         self.assert_error_line({"main.cfg": (self.HEAD + "\n\tbogus = 1\n}\n").replace("\n", "\r\n")},
                                "main.cfg", 4, "but got 'bogus'")
 
+    def test_time_with_more_than_five_fields(self):
+        """A value and then "*" in the last field wrote a sixth field into the stack; text after five fields was ignored."""
+        for entry in (" *0 2**", "* * * * 1*", "* * * * * 1", "0 0 1 1 1 1", r"* * * * *\r\n1", r"0 0 1 1 1\rx"):
+            with self.subTest(entry=entry):
+                self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { \"%s\" }\n}\n" % entry},
+                                       "main.cfg", 4, "Unrecognized 'cron' style time specification")
+
+    def test_time_with_an_empty_list_item(self):
+        """A comma without an item before it reset the field, so a "*" after it was taken as the whole field."""
+        for entry in (",* * * * *", "* * * * ,*", "1,,2 * * * *", "1, * * * *", "* * * * 1,"):
+            with self.subTest(entry=entry):
+                self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { \"%s\" }\n}\n" % entry},
+                                       "main.cfg", 4, "Unrecognized 'cron' style time specification")
+
+    def test_time_with_a_star_in_a_list(self):
+        """A "*" after a value, a range start or a list item, or before another "*", was taken as the whole field."""
+        for entry in ("1* * * * *", "1-* * * * *", "1,* * * * *", "** * * *"):
+            with self.subTest(entry=entry):
+                self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { \"%s\" }\n}\n" % entry},
+                                       "main.cfg", 4, "Unrecognized 'cron' style time specification")
+
+    def test_time_with_an_incomplete_field(self):
+        """A range without an end, a missing field, or two values without a separator was taken, so the entry held at the wrong times."""
+        for entry in ("1- * * * *", "* * * * 1-", "-5 * * * *", "1-2-3 * * * *", "* * * *", "0 0 1 1", "",
+                      " * * * *", "* * * * 1mon", "* * * * sun1"):
+            with self.subTest(entry=entry):
+                self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { \"%s\" }\n}\n" % entry},
+                                       "main.cfg", 4, "Unrecognized 'cron' style time specification")
+
+    def test_time_example_of_the_manual(self):
+        """The unquoted uucp lists of the manual: each comma is a token of its own, between two entries."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "main.cfg")
+            with open(path, "w") as f:
+                f.write(self.HEAD + "\ttime example {\n\t\tWk2305-0855,Sa,Su2305-1655\n\t\tWk0905-2255,Su1705-2255\n\t\tAny\n\t}\n}\n")
+            code, out = check(path)
+        self.assertEqual(code, 0, out)
+
+    def test_radius_attribute_without_a_dictionary(self):
+        """The lookup of a radius[] attribute read through a NULL dictionary when no RADIUS dictionary was loaded."""
+        for script in ("if (radius[User-Name] == x) permit", "set radius[User-Name] = x permit",
+                       "add radius[User-Name] = x permit", "optional radius[User-Name] = x permit"):
+            with self.subTest(script=script):
+                self.assert_error_line({"main.cfg": self.HEAD + "\tuser u {\n\t\tprofile { script { %s } }\n\t}\n}\n" % script},
+                                       "main.cfg", 4, "RADIUS attribute 'User-Name' unknown, no RADIUS dictionary is defined")
+        self.assert_error_line({"main.cfg": self.HEAD + "\tdevice d {\n\t\taddress = 10.0.0.1\n"
+                                "\t\tscript { if (radius[x] == y) permit }\n\t}\n}\n"},
+                               "main.cfg", 5, "RADIUS attribute 'x' unknown, no RADIUS dictionary is defined")
+
+    def test_radius_attribute_with_only_a_vendor_dictionary(self):
+        """Without a vendor name, the lookup read through a NULL default dictionary when only a vendor one was loaded."""
+        head = self.HEAD + "\tradius.dictionary Cisco 9 { attribute cisco-avpair 1 string }\n"
+        self.assert_error_line({"main.cfg": head + "\tprofile p { script { if (radius[User-Name] == x) permit } }\n}\n"},
+                               "main.cfg", 4, "RADIUS attribute 'User-Name' unknown")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "main.cfg")
+            with open(path, "w") as f:
+                f.write(head + "\tprofile p { script { if (radius[cisco-avpair] == x) permit } }\n}\n")
+            code, out = check(path)
+        self.assertEqual(code, 0, out)
+
 
 class IntegerValues(unittest.TestCase):
     """parse_int(): negative values are taken without a binary prefix; before, every one but -1 was "too large"."""

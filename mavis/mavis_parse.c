@@ -2959,6 +2959,11 @@ static int mon2n(char *t)
     return i / 3;
 }
 
+static int cron_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
 int parse_cron(struct mavis_tm *tm, char *t)
 {
     int start = -1, val = 0, field = 0, valid = 0, i;
@@ -2969,23 +2974,29 @@ int parse_cron(struct mavis_tm *tm, char *t)
     while (*t && field < 5) {
 	switch (*t) {
 	case '-':
+	    if (!valid || start > -1)
+		return 1;	// a range needs a first value, and has one "-" only
 	    start = val;
 	    val = 0;
+	    valid = 0;
 	    t++;
 	    break;
 	case '*':
+	    if (valid || start > -1 || a[field] || (t[1] && !cron_space(t[1])))
+		return 1;	// "*" is a whole field
 	    a[field] = ~0;
 	    field++;
 	    t++;
-	    while (*t && (*t == ' ' || *t == '\t' || *t == '\n'))
+	    while (cron_space(*t))
 		t++;
 	    break;
 	case ',':
+	    if (!valid)
+		return 1;	// empty list item
 	    if (start < 0)
 		start = val;
-	    if (valid)
-		for (i = start; i <= val; i++)
-		    a[field] |= 1LL << i;
+	    for (i = start; i <= val; i++)
+		a[field] |= 1LL << i;
 	    t++;
 	    valid = 0;
 	    start = -1;
@@ -2995,19 +3006,22 @@ int parse_cron(struct mavis_tm *tm, char *t)
 	case '\t':
 	case '\r':
 	case '\n':
+	    if (!valid)
+		return 1;	// empty field or list item
 	    if (start < 0)
 		start = val;
-	    if (valid)
-		for (i = start; i <= val; i++)
-		    a[field] |= 1LL << i;
+	    for (i = start; i <= val; i++)
+		a[field] |= 1LL << i;
 	    valid = 0;
-	    while (*t && (*t == ' ' || *t == '\t' || *t == '\n'))
+	    while (cron_space(*t))
 		t++;
 	    field++;
 	    start = -1;
 	    val = 0;
 	    break;
 	default:
+	    if (valid)
+		return 1;	// two values without a separator
 	    if (*t >= '0' && *t <= '9') {
 		while (*t >= '0' && *t <= '9') {
 		    val *= 10;
@@ -3039,11 +3053,19 @@ int parse_cron(struct mavis_tm *tm, char *t)
 		return 1;
 	}
     }
-    if (start < 0)
-	start = val;
-    if (valid)
+    if (*t)
+	return 1;		// more than five fields
+    if (field < 5) {
+	if (!valid)
+	    return 1;		// empty field or list item
+	if (start < 0)
+	    start = val;
 	for (i = start; i <= val; i++)
 	    a[field] |= 1LL << i;
+	field++;
+    }
+    if (field < 5)
+	return 1;		// less than five fields
 
     tm->min = a[0];
     tm->hour = (long) (a[1] & 0xFFFFFFFF);
@@ -3154,6 +3176,9 @@ void parse_timespec(rb_tree_t *timespectable, struct sym *sym)
 	case S_closebra:
 	    sym_get(sym);
 	    return;
+	case S_comma:		// an unquoted uucp list ("Wk2305-0855,Sa") comes as one token per entry
+	    sym_get(sym);
+	    continue;
 	default:{
 		struct mavis_tm **tm = &ts->tm;
 		while (*tm)

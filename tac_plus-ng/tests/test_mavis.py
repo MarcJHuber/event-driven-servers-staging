@@ -3641,6 +3641,73 @@ class MavisTextLiteral(DaemonTestCase):
         self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["zdave=w"]), r)
 
 
+@needs_loopback_net
+class ProfileParserInput(DaemonTestCase):
+    """Profile text of the backend goes through the parser of the configuration: bad text fails the login, the worker stays."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + """
+	device mavis6 {
+		address = 127.0.0.6
+		mavis backend = yes
+	}
+""" + PERMIT
+
+    def assert_refused(self, profiles):
+        stub = Stub(self.daemon)
+        workers = self.daemon.workers()
+        for profile in profiles:
+            with self.subTest(profile=profile):
+                stub.set(users={"alice": {"password": "pw", "profile": profile}})
+                self.assertEqual(self.connect().pap("alice", "pw").status_name, "FAIL")
+        stub.set(users={"alice": {"password": "pw"}})
+        self.assertEqual(self.connect().pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(self.daemon.workers(), workers)
+
+    def test_time_with_more_than_five_fields(self):
+        """A value and then "*" in the last field wrote a sixth field into the stack; text after five fields was ignored."""
+        self.assert_refused(['{ time t { " *0 2**" } }', '{ time t { "* * * * 1*" } }', '{ time t { "* * * * * 1" } }',
+                             '{ time t { "0 0 1 1 1 1" } }'])
+
+    def test_time_with_an_empty_list_item(self):
+        """A comma without an item before it reset the field, so a "*" after it was taken as the whole field."""
+        self.assert_refused(['{ time t { ",* * * * *" } }', '{ time t { "* * * * ,*" } }', '{ time t { "1,,2 * * * *" } }',
+                             '{ time t { "1, * * * *" } }', '{ time t { "* * * * 1," } }'])
+
+    def test_time_with_a_star_in_a_list(self):
+        """A "*" after a value, a range start or a list item, or before another "*", was taken as the whole field."""
+        self.assert_refused(['{ time t { "%s" } }' % entry for entry in ("1* * * * *", "1-* * * * *", "1,* * * * *", "** * * *")])
+
+    def test_time_with_an_incomplete_field(self):
+        """A range without an end, a missing field, or two values without a separator was taken."""
+        self.assert_refused(['{ time t { "%s" } }' % entry for entry in (
+            "1- * * * *", "* * * * 1-", "-5 * * * *", "1-2-3 * * * *", "* * * *", "0 0 1 1", "", " * * * *",
+            "* * * * 1mon", "* * * * sun1")])
+
+    def test_radius_attribute_without_a_dictionary(self):
+        """No RADIUS dictionary is loaded: the lookup of a radius[] attribute read through a NULL dictionary."""
+        self.assert_refused(["{ profile { script { if (radius[User-Name] == x) permit } } }",
+                             "{ profile { script { set radius[User-Name] = x permit } } }"])
+        stub = Stub(self.daemon)
+        stub.set(users={"alice": {"password": "pw"}}, hosts={"127.0.0.6": "{ key = hostkey script { if (radius[x] == y) permit } }"})
+        self.assertRejected(source="127.0.0.6", key="hostkey", msg="the daemon accepted the host")
+        stub.set(users={"alice": {"password": "pw"}}, hosts={"127.0.0.6": "{ key = hostkey }"})
+        self.assertEqual(self.connect(source="127.0.0.6", key="hostkey").pap("alice", "pw").status_name, "PASS")
+
+    def test_empty_block_in_a_script(self):
+        """An empty block is a statement that does nothing; before, the statement after it was written through NULL."""
+        stub = Stub(self.daemon)
+        for script, args in (("{} set priv-lvl = 15 permit", ["priv-lvl=15"]),
+                             ("{ { } {} } set priv-lvl = 15 permit", ["priv-lvl=15"]),
+                             # the statement after a block went to the first statement of the block, and replaced the others
+                             ("{ set priv-lvl = 15 set idletime = 5 } permit", ["priv-lvl=15", "idletime=5"])):
+            with self.subTest(script=script):
+                stub.set(users={"alice": {"password": "pw", "profile": "{ profile { script { %s } } }" % script}})
+                r = self.connect().author("alice", ["service=shell", "cmd="])
+                self.assertEqual((r.status_name, sorted(r.args)), ("PASS_ADD", sorted(args)), r)
+        stub.set(users={"alice": {"password": "pw"}}, hosts={"127.0.0.6": "{ key = hostkey script { {} permit } }"})
+        self.assertEqual(self.connect(source="127.0.0.6", key="hostkey").pap("alice", "pw").status_name, "PASS")
+
+
 class ProfileParseError(DaemonTestCase):
     """A backend profile that does not parse: a PAP client gets the default MAVIS_PARSE_ERROR message."""
 
@@ -4117,6 +4184,17 @@ class MavisAnswerFreed(DaemonTestCase):
             with d.connect() as c:
                 self.assertEqual(c.enable("enablepw", user="alice").status_name, "PASS")
         self.assertEqual(self.leaked_answers(d, worker, "parse_profile_attr"), [])
+
+    def test_refused_time_entries_free_their_table(self):
+        """A "time" entry that does not parse refuses the profile; the time table of the user goes with the user."""
+        d = self.start("")
+        stub = Stub(d)
+        worker = self.worker(d)
+        for profile in ('{ time t { "* * * * * 1" } }', '{ time ok { "* * * * *" } time t { "* * * * *,1" } }'):
+            stub.set(users={"alice": {"password": "pw", "profile": profile}})
+            with self.subTest(profile=profile), d.connect() as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+        self.assertEqual(self.leaked_answers(d, worker, "parse_user_attr"), [])
 
     def test_session_specific_users_are_freed(self):
         """Without a cache period, the session frees the users that MAVIS answers made for it."""
