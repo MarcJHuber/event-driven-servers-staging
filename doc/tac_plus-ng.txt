@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 3aa8481d76072956ca67f1fe75bf0878e6a166c0 $
+   $Id: 924db3262120db3b53c9dd7e6780ef9d8adf93ba $
      __________________________________________________________
 
    Table of Contents
@@ -2794,6 +2794,14 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"
    value (for example user.original before a rewrite, or vrf on
    Linux without a VRF), a condition with == is false, and a
    condition with != is true.
+
+   On the left-hand side of a condition, a TACACS+ value with a
+   NUL byte ends at the first NUL (for example user, port, service
+   or arg[attr]). For cmd, each cmd and cmd-arg value ends at its
+   first NUL, and the next cmd-arg= values stay in cmd. The log
+   variables ${cmd} and ${args} continue after a NUL and show it
+   as \000. This also applies to a string with log variables on
+   the left-hand side of a condition.
 
    Railroad diagrams for conditions:
 
