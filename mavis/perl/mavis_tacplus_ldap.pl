@@ -742,6 +742,8 @@ while ($in = <>) {
 						$V[AV_A_USER_RESPONSE] = $mesg->error;
 					}
 					print STDERR "chpw for ", $authdn, ": ", $mesg->error, " (" , __LINE__ , ")", "\n";
+					# the server refuses the new password (a password policy): a client error
+					goto fail if $mesg->code == LDAP_CONSTRAINT_VIOLATION || $mesg->code == LDAP_INSUFFICIENT_ACCESS;
 					goto fatal;
 				}
 				$V[AV_A_USER_RESPONSE] = "Password change was successful.";

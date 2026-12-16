@@ -4348,6 +4348,27 @@ class LdapPerlGeneric(LdapPerlOldCase):
         with d.connect() as c:
             self.assertEqual(c.pap("ab\\cd", "abpw").status_name, "PASS")
 
+    @unittest.skipUnless(ppolicy_module(), "no ppolicy module for slapd")
+    def test_password_change_that_the_password_policy_refuses(self):
+        """ppolicy refuses the new password (too short): FAIL with the message of the server, not a backend error."""
+        policy = (f"\ndn: ou=policies,{BASE}\nobjectClass: organizationalUnit\nou: policies\n"
+                  f"\ndn: cn=default,ou=policies,{BASE}\nobjectClass: device\nobjectClass: pwdPolicy\ncn: default\n"
+                  "pwdAttribute: userPassword\npwdAllowUserChange: TRUE\npwdCheckQuality: 2\npwdMinLength: 20\n")
+        slapd = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))),
+                      policy + person("rita"), modules_more=ppolicy_module(),
+                      database=f'overlay ppolicy\nppolicy_default "cn=default,ou=policies,{BASE}"')
+        self.addCleanup(slapd.stop)
+        slapd.start()
+        d = self.start(slapd.url, LDAP_SKIP_STARTTLS="1")
+        with d.connect() as c:
+            r = c.ascii_login("rita", "", data=["ritapw", "Newpw123", "Newpw123"])
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        self.assertIn("quality", r.server_msg, r)
+        with d.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+        dn = f"uid=rita,ou=people,{BASE}"
+        self.assertEqual((ldap_bind(slapd.url, dn, "ritapw"), ldap_bind(slapd.url, dn, "Newpw123")), (True, False))
+
     def test_authorize_only_password_change_attributes(self):
         """FLAG_AUTHORIZE_ONLY: the password change goes to the next module with the attributes of the server type.
         tacacs_schema: tacacsClient, tacacsMember and tacacsProfile, also with FLAG_USE_MEMBEROF; another type with
