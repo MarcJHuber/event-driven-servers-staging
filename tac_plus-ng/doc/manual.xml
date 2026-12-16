@@ -5617,10 +5617,10 @@ mavis module external {
 
     profile sample-endpoint-profile {
         script {
-            # This example uses tag "0":
-            set radius[Tunnel-Type:0] = VLAN
-            set radius[Tunnel-Medium-Type:0] = IEEE-802
-            set radius[Tunnel-Private-Group-ID:0] = "1234"
+            # This example uses tag "1" (the range is 1 to 31):
+            set radius[Tunnel-Type:1] = VLAN
+            set radius[Tunnel-Medium-Type:1] = IEEE-802
+            set radius[Tunnel-Private-Group-ID:1] = "1234"
             permit
         }
     }

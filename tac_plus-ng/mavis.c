@@ -399,14 +399,15 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
     char aggregate[13];
     str_t username;
-    if (session->is_callcheck && check_endpoint_aggregate(session->ctx->realm, session->username.txt, aggregate)) {
+    if (session->is_callcheck && check_endpoint_aggregate(session->ctx->realm, session->username.txt, session->username.len, aggregate)) {
 	username.txt = aggregate;
 	username.len = sizeof(aggregate) - 1;;
     } else
 	username = session->username;
 
     dump_av_pairs(session, avc, "<<< received user");
-    result = mavis_answer_result(session, avc, username.txt);
+    // the request has the MAC of the station, the base MAC of an aggregate is the cache key only
+    result = mavis_answer_result(session, avc, session->username.txt);
 
     const char *type = session->mavis_data->mavistype;
     int is_info = !strcmp(type, AV_V_TACTYPE_INFO);
@@ -416,9 +417,10 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     int is_mfa = !strcmp(type, AV_V_TACTYPE_MFA);
     int is_mab = !strcmp(type, AV_V_TACTYPE_MAB);
     int stale = session->mavis_data->stale;
-    int mustchange = av_get(avc, AV_A_PASSWORD_MUSTCHANGE) || (session->passwd_mustchange && !is_chpw);
+    // an endpoint has no password to change
+    int mustchange = !is_mab && (av_get(avc, AV_A_PASSWORD_MUSTCHANGE) || (session->passwd_mustchange && !is_chpw));
     // INFO still supplies the profile. MFA occurs after the password change check.
-    if (result && !strcmp(result, AV_V_RESULT_OK) && mustchange && !is_info && !is_mab && (!session->passwd_changeable || is_mfa)) {
+    if (result && !strcmp(result, AV_V_RESULT_OK) && mustchange && !is_info && (!session->passwd_changeable || is_mfa)) {
 	if (!stale && *usertable) {
 	    tac_user user = {.name = username };
 	    tac_user *u = RB_lookup(*usertable, &user);
@@ -655,7 +657,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     }
     if (result) {
 	session->mavis_latency = timediff(&session->mavis_data->start);
-	report(session, LOG_INFO_MAVIS, ~0, "result for user %s is %s [%lu ms]", username.txt, result, session->mavis_latency);
+	report(session, LOG_INFO_MAVIS, ~0, "result for user %s is %s [%lu ms]", session->username.txt, result, session->mavis_latency);
     }
 }
 
