@@ -17,7 +17,7 @@ import time
 import unittest
 
 from tactest import LINUX, DaemonTestCase, features, needs_loopback_net, needs_udp_diag, radius, tls
-from tactest.daemon import free_udp_port, sanitizers, sigstop, udp_sockets
+from tactest.daemon import cpu_seconds, free_udp_port, sanitizers, sigstop, udp_sockets
 import test_tls
 from test_radius import NAS, POLICY, SECRET
 
@@ -283,6 +283,36 @@ class DatagramsOfAnotherClientOnTheReplySocket(DaemonTestCase):
 
 class DatagramsOfAnotherClientOnTheReplySocketSingleProcess(DatagramsOfAnotherClientOnTheReplySocket):
     SPAWND = "\tsingle process = yes\n"
+
+
+@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build, /proc")
+@needs_loopback_net
+@needs_udp_diag
+class ReplySocketError(DaemonTestCase):
+    """connect() of the reply socket fails for a queued datagram: spawnd stops its timer and reads the listener again."""
+
+    CONFIG = None
+
+    def test_spawnd_waits_for_the_next_datagram(self):
+        hook = ConnectHook(self)
+        d = hook.start_daemon(POLICY, udp=True)
+        a, b, c = udp_client(self, d), udp_client(self, d), udp_client(self, d)
+        hook.arm("pause-after")
+        a.send(access_request(1))
+        hook.wait(True)
+        send_to_listener([(b, access_request(2))])     # queued behind a: the timer of spawnd reads it
+        hook.arm("fail")
+        hook.go()
+        deadline = time.monotonic() + 5.0
+        while not os.path.exists(hook.path("failed")):
+            self.assertLess(time.monotonic(), deadline, "spawnd did not connect the reply socket of b")
+            select.select([], [], [], 0.01)
+        os.unlink(hook.path("fail"))
+        before = cpu_seconds(d.pid)
+        time.sleep(1.0)
+        busy = cpu_seconds(d.pid) - before
+        c.send(access_request(3))
+        self.assertEqual((replies(a, 1, 5.0), replies(c, 1, 5.0), busy < 0.5), ({1}, {3}, True), busy)
 
 
 @unittest.skipUnless(LINUX, "/proc")

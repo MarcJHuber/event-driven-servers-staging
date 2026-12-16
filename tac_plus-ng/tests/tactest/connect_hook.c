@@ -3,7 +3,7 @@
  * TACTEST_CONNECT_HOOK names a directory. The test creates one of these files in it:
  *   pause-before, pause-after: the next such connect() creates "paused" before (or after) the connect and waits up
  *       to 10 s for "go"; then it removes "paused"
- *   fail: each such connect() fails with EACCES, as for a route of type "prohibit"
+ *   fail: each such connect() fails with EACCES, as for a route of type "prohibit", and creates "failed"
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -23,13 +23,18 @@ static int take(const char *dir, const char *name)
     return !unlink(path);
 }
 
-static void hold(const char *dir)
+static void create(const char *dir, const char *name)
 {
     char path[4096];
-    snprintf(path, sizeof(path), "%s/paused", dir);
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
     int fd = open(path, O_CREAT | O_WRONLY, 0600);
     if (fd > -1)
 	close(fd);
+}
+
+static void hold(const char *dir)
+{
+    create(dir, "paused");
     struct timespec ms = {.tv_nsec = 1000000 };
     for (int i = 0; i < 10000 && !take(dir, "go"); i++)
 	nanosleep(&ms, NULL);
@@ -54,6 +59,7 @@ int connect(int fd, const struct sockaddr *sa, socklen_t len)
     char path[4096];
     snprintf(path, sizeof(path), "%s/fail", dir);
     if (!access(path, F_OK)) {
+	create(dir, "failed");
 	errno = EACCES;
 	return -1;
     }

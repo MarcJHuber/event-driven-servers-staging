@@ -359,6 +359,20 @@ static void free_udp_queue(struct udp_queue **q) {
     }
 }
 
+// the timer reads the queue of a UDP listener; the listener input waits until the queue is empty
+static void spawnd_accepted_next(struct spawnd_context *ctx)
+{
+    io_sched_del(common_data.io, ctx, (void *) spawnd_accepted);
+    if (!spawnd_data.listeners_inactive) {
+	if (ctx->udp_queue_start) {
+	    io_sched_add(common_data.io, ctx, (void *) spawnd_accepted, 0, 0);
+	    io_clr_i(common_data.io, ctx->fn);
+	} else {
+	    io_set_i(common_data.io, ctx->fn);
+	}
+    }
+}
+
 // The kernel can give a datagram of another client to the reply socket after spawnd read it; the worker gives it back.
 void spawnd_udp_return(struct scm_data_udpreturn *r)
 {
@@ -371,11 +385,7 @@ void spawnd_udp_return(struct scm_data_udpreturn *r)
     struct udp_queue *u = new_udp_queue(ctx, &r->remote, r->data, (size_t) r->data_len);
     memcpy(&u->local_su, &r->local, sizeof(sockaddr_union));
     udp_queue_append(ctx, u);
-    if (!spawnd_data.listeners_inactive && ctx->fn > -1) {	// as at the end of spawnd_accepted()
-	io_sched_del(common_data.io, ctx, (void *) spawnd_accepted);
-	io_sched_add(common_data.io, ctx, (void *) spawnd_accepted, 0, 0);
-	io_clr_i(common_data.io, ctx->fn);
-    }
+    spawnd_accepted_next(ctx);
 }
 
 void spawnd_accepted(struct spawnd_context *ctx, int cur)
@@ -395,6 +405,7 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
     if (ctx->socktype == SOCK_DGRAM) {
 	struct udp_queue *u = read_udp(ctx, ctx->fn, &remote_su);
 	if (!u) {
+	    spawnd_accepted_next(ctx);
 	    DebugOut(DEBUG_NET);
 	    return;
 	}
@@ -404,6 +415,7 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	s = socket(remote_su.sa.sa_family, SOCK_DGRAM, 0);
 	if (s < 0) {
 	    free(u);
+	    spawnd_accepted_next(ctx);
 	    DebugOut(DEBUG_NET);
 	    return;
 	}
@@ -413,6 +425,7 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	    logerr("UDP reply socket for %s (%s:%d)", su_ntoa(&remote_su, buf, (socklen_t) sizeof(buf)), __FILE__, __LINE__);
 	    close(s);
 	    free(u);
+	    spawnd_accepted_next(ctx);
 	    DebugOut(DEBUG_NET);
 	    return;
 	}
@@ -666,6 +679,7 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 		    if (s > -1)
 			close(s);
 		    free_udp_queue(&udp_queue_start);
+		    spawnd_accepted_next(ctx);
 		    DebugOut(DEBUG_NET);
 		    return;
 		}
@@ -708,15 +722,6 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
     } else
 	set_proctitle(ACCEPT);
 
-    io_sched_del(common_data.io, ctx, (void *) spawnd_accepted);
-    if (!spawnd_data.listeners_inactive) {
-	if (ctx->udp_queue_start) {
-	    io_sched_add(common_data.io, ctx, (void *) spawnd_accepted, 0, 0);
-	    io_clr_i(common_data.io, ctx->fn);
-	} else {
-	    io_set_i(common_data.io, ctx->fn);
-	}
-    }
-
+    spawnd_accepted_next(ctx);
     DebugOut(DEBUG_NET);
 }
