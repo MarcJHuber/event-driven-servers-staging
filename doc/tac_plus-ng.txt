@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 25cf49d680fd27d717e579017fe01d5228820186 $
+   $Id: 44331a431189c752b4375f3bcbeb9d72edbe051e $
      __________________________________________________________
 
    Table of Contents
@@ -113,24 +113,25 @@ Marc Huber
 
         6.1. Accepting RADIUS Queries
         6.2. RADIUS DACLs
-        6.3. RADIUS Dictionary
-        6.4. RADIUS Rule Set
-        6.5. RADIUS EAP-TLS
+        6.3. RADIUS Call-Check
+        6.4. RADIUS Dictionary
+        6.5. RADIUS Rule Set
+        6.6. RADIUS EAP-TLS
 
-              6.5.1. EAP-TLS Conversation and RFC 5216 Alignment
-              6.5.2. Deliberate Deviations from RFC 5216
-              6.5.3. EAP Packet Validation
-              6.5.4. Configuration
-              6.5.5. Certificates and Identity Mapping
-              6.5.6. EAP-Message, State, and Message-Authenticator
-              6.5.7. Authorization, MFA, and Accounting Behavior
-              6.5.8. Fragmentation and Size Limits
-              6.5.9. 802.1X Keying Attributes
-              6.5.10. UDP, TCP, and TLS Transport Caveats
-              6.5.11. Unsupported Features
+              6.6.1. EAP-TLS Conversation and RFC 5216 Alignment
+              6.6.2. Deliberate Deviations from RFC 5216
+              6.6.3. EAP Packet Validation
+              6.6.4. Configuration
+              6.6.5. Certificates and Identity Mapping
+              6.6.6. EAP-Message, State, and Message-Authenticator
+              6.6.7. Authorization, MFA, and Accounting Behavior
+              6.6.8. Fragmentation and Size Limits
+              6.6.9. 802.1X Keying Attributes
+              6.6.10. UDP, TCP, and TLS Transport Caveats
+              6.6.11. Unsupported Features
 
-        6.6. RADIUS Logging
-        6.7. RADIUS Example Configurations
+        6.7. RADIUS Logging
+        6.8. RADIUS Example Configurations
 
    7. Debugging
 
@@ -4237,10 +4238,11 @@ ntly enabled.\n"
 6. RADIUS
 
    tac_plus-ng comes with RADIUS support:
-   PAP/CHAP/MSCHAPv1/MSCHAPv2 authentications, accounting and
-   Downloadable ACLs are supported. This should be sufficient for
-   handling administrative access, and it obviously provides a
-   common configuration for both TACACS+ and RADIUS
+   PAP/CHAP/MSCHAPv1/MSCHAPv2 authentications, accounting,
+   Downloadable ACLs and Call-Check (MAB/MAC Authentication
+   Bypass) are supported. This should be sufficient for handling
+   administrative access, and it obviously provides a common
+   configuration for both TACACS+ and RADIUS
 
    If you don't care about RADIUS: That functionality will not be
    available unless a RADIUS dictionary (see below) is configured,
@@ -4349,7 +4351,69 @@ ag = accounting }
    up on that then the device will likely reject the connection.
      __________________________________________________________
 
-6.3. RADIUS Dictionary
+6.3. RADIUS Call-Check
+
+   There are two ways to configure endpoint MAC addresses, either
+   explicit by creating a endpoint configuration (similar to a
+   user) or implicit by adding the MAC addresses to a group
+   object. Examples:
+    endpoint 11:22:33:44:55:66 {
+        profile {
+            script {
+                set radius[Tunnel-Type] = VLAN
+                set radius[Tunnel-Medium-Type] = IEEE-802
+                set radius[Tunnel-Private-Group-ID] = "1234"
+                permit
+            }
+        }
+    }
+
+    profile sample-endpoint-profile {
+        script {
+            # This example uses tag "1" (the range is 1 to 31):
+            set radius[Tunnel-Type:1] = VLAN
+            set radius[Tunnel-Medium-Type:1] = IEEE-802
+            set radius[Tunnel-Private-Group-ID:1] = "1234"
+            permit
+        }
+    }
+
+    group sample-endpoint-identity-group {
+        endpoint = 11-22-33-44-55-66,22:33:44:55:66:77,aabb:CCDD:eeff
+        # or, read from file:
+        # endpoint file = /my/endpoints/file
+        # endpoint file = /my/endpoints/*
+    }
+    ruleset {
+        rule {
+            script {
+                if (group == sample-endpoint-identity-group) {
+                    profile = sample-endpoint-profile
+                    permit
+                }
+            }
+        }
+    }
+
+   Any string that contains exactly 12 hex characters will be
+   accepted as a valid MAC address.
+
+   Other endpoint related configuration options:
+    endpoint backend = mavis # or local, for no MAVIS, which is the defa
+ult
+
+   Keywords accepted inside an endpoint block, mostly for testing:
+   member, valid, debug, tag, profile, net, time. These keywords
+   are handled similiar to the ones in user context.
+
+   MAC addresses can also be aggregated:
+    aggregate endpoint = 00:68:EB:00:00:00/FF:FF:FF:00:00:00
+
+   at realm level will map device related MAB lookups in that
+   range to 00:68:EB:00:00:00.
+     __________________________________________________________
+
+6.4. RADIUS Dictionary
 
    There's no file format standard for RADIUS dictionaries, so
    tac_plus-ng comes with its own, too. Here's an excerpt from
@@ -4429,7 +4493,7 @@ tes
    some missing options.)
      __________________________________________________________
 
-6.4. RADIUS Rule Set
+6.5. RADIUS Rule Set
 
    RADIUS attributes are accessible via radius[AttributeName] and
    can be used both in conditions and set clauses:
@@ -4443,7 +4507,7 @@ tes
     }
      __________________________________________________________
 
-6.5. RADIUS EAP-TLS
+6.6. RADIUS EAP-TLS
 
    tac_plus-ng can terminate EAP-TLS for RADIUS clients: the NAS
    forwards EAP-Message attributes in Access-Requests, the daemon
@@ -4475,7 +4539,7 @@ tes
    parent with eap = no.
      __________________________________________________________
 
-6.5.1. EAP-TLS Conversation and RFC 5216 Alignment
+6.6.1. EAP-TLS Conversation and RFC 5216 Alignment
 
    The EAP packet layer, fragmentation, identity handling, key
    derivation, and termination follow RFC 5216. In the base case
@@ -4551,7 +4615,7 @@ server: EAP-Success
    with EAP-Failure.
      __________________________________________________________
 
-6.5.2. Deliberate Deviations from RFC 5216
+6.6.2. Deliberate Deviations from RFC 5216
 
    The TLS profile deliberately deviates from RFC 5216 where the
    RFC is obsolete or conflicts with current security practice.
@@ -4583,7 +4647,7 @@ server: EAP-Success
        extension is rejected.
      __________________________________________________________
 
-6.5.3. EAP Packet Validation
+6.6.3. EAP Packet Validation
 
    The EAP header's Length field covers Code, Identifier, Length,
    Type, and Data. Octets outside the declared Length are
@@ -4614,7 +4678,7 @@ server: EAP-Success
    the client EAP-Response that triggered them.
      __________________________________________________________
 
-6.5.4. Configuration
+6.6.4. Configuration
 
    The eap block accepts the following directives:
     eap {
@@ -4686,7 +4750,7 @@ server: EAP-Success
    realm can disable EAP inherited from its parent.
      __________________________________________________________
 
-6.5.5. Certificates and Identity Mapping
+6.6.5. Certificates and Identity Mapping
 
    With verify-client = yes, the server requires a peer
    certificate (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT)
@@ -4726,7 +4790,7 @@ server: EAP-Success
    it exists for lab testing only.
      __________________________________________________________
 
-6.5.6. EAP-Message, State, and Message-Authenticator
+6.6.6. EAP-Message, State, and Message-Authenticator
 
    EAP-Message is RADIUS attribute 79 and must be present in the
    RADIUS dictionary (the shipped radius-dict.cfg defines it). One
@@ -4762,7 +4826,7 @@ server: EAP-Success
    EAP-Failure when that fits, and drops the reply otherwise.
      __________________________________________________________
 
-6.5.7. Authorization, MFA, and Accounting Behavior
+6.6.7. Authorization, MFA, and Accounting Behavior
 
    After the handshake completes, the certificate identity is
    mapped to a user and the request runs through the same host
@@ -4804,7 +4868,7 @@ server: EAP-Success
    rather than a silent semantic change.
      __________________________________________________________
 
-6.5.8. Fragmentation and Size Limits
+6.6.8. Fragmentation and Size Limits
 
    RADIUS packets are limited to 4096 bytes, of which 20 bytes are
    the header, leaving at most 4076 bytes of attributes; the reply
@@ -4836,7 +4900,7 @@ server: EAP-Success
    announced total are rejected.
      __________________________________________________________
 
-6.5.9. 802.1X Keying Attributes
+6.6.9. 802.1X Keying Attributes
 
    After a successful handshake, an Access-Accept includes
    MS-MPPE-Recv-Key (vendor 311, type 17) and MS-MPPE-Send-Key
@@ -4854,7 +4918,7 @@ server: EAP-Success
    cached ciphertext.
      __________________________________________________________
 
-6.5.10. UDP, TCP, and TLS Transport Caveats
+6.6.10. UDP, TCP, and TLS Transport Caveats
 
    RADIUS/TCP and RADIUS/TLS have natural connection affinity, so
    EAP state stays in the worker handling the connection. For
@@ -4927,7 +4991,7 @@ server: EAP-Success
    restart EAP.
      __________________________________________________________
 
-6.5.11. Unsupported Features
+6.6.11. Unsupported Features
 
    EAP-MD5, EAP-PEAP, and EAP-TTLS are not implemented, nor is
    RADIUS proxy or pass-through of EAP to an external server. EAP
@@ -4940,7 +5004,7 @@ server: EAP-Success
    8907 does not define one), so EAP is RADIUS-only.
      __________________________________________________________
 
-6.6. RADIUS Logging
+6.7. RADIUS Logging
 
    TACACS+ and RADIUS share the connection log. Dedicated RADIUS
    logs for authentication and acounting can be enabled:
@@ -4962,7 +5026,7 @@ server: EAP-Success
         connection log = connlog
      __________________________________________________________
 
-6.7. RADIUS Example Configurations
+6.8. RADIUS Example Configurations
 
    Sample configurations are available in the tac_plus-ng/samples/
    directory.
