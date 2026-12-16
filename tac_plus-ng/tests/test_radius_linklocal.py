@@ -30,12 +30,14 @@ UNSHARE = ["unshare", "--user", "--net", "--map-root-user"]
 MODULE = os.path.splitext(os.path.basename(__file__))[0]
 DEVICES = ("ll0", "ll1")
 CLIENT, SERVER = "fe80::1", "fe80::2"
-GLOBAL_CLIENT = "fd00:7ac:11::1"   # one address on both devices: the clients differ only in the local scope
+# one address on both devices: GLOBAL_CLIENT for clients that differ only in the local scope, GLOBAL_SERVER for
+# clients that differ only in the remote scope
+GLOBAL_CLIENT, GLOBAL_SERVER = "fd00:7ac:11::1", "fd00:7ac:11::2"
 SECRET = "radsecret"
 
 NETWORK = "link set lo up\n" + "".join(
     "link add %s type dummy\nlink set %s up\naddr add %s/64 dev %s nodad\naddr add %s/64 dev %s nodad\naddr add %s/64 dev %s nodad\n"
-    % (d, d, CLIENT, d, SERVER, d, GLOBAL_CLIENT, d) for d in DEVICES)
+    "addr add %s/64 dev %s nodad\n" % (d, d, CLIENT, d, SERVER, d, GLOBAL_CLIENT, d, GLOBAL_SERVER, d) for d in DEVICES)
 
 POLICY = """
 	include = "%s"
@@ -145,7 +147,7 @@ class LinkLocalQueue(LinkLocalBase):
     spawnd must not take the datagram of the second client as one of the first client.
     """
 
-    def same_address_clients(self, port, bind):
+    def same_address_clients(self, port, bind, server):
         clients = []
         for device in DEVICES:
             s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
@@ -166,7 +168,7 @@ class LinkLocalQueue(LinkLocalBase):
                                   (radius.USER_PASSWORD, radius.encrypt_password("alicepw", SECRET, req.authenticator))]
                 requests.append(req)
                 before = listener_queue()
-                s.sendto(req.encode(SECRET, message_authenticator=True), (SERVER, port, 0, socket.if_nametoindex(device)))
+                s.sendto(req.encode(SECRET, message_authenticator=True), server(device))
                 deadline = time.monotonic() + 5.0
                 while listener_queue() <= before:
                     self.assertLess(time.monotonic(), deadline, "the datagram from %s is not on the listener" % device)
@@ -188,9 +190,10 @@ class LinkLocalQueue(LinkLocalBase):
         return port, free_udp_port("::1", {port})
 
     def test_same_link_local_client_on_two_links(self):
-        """The clients differ only in the scope of their address (fe80::1 on each link)."""
+        """The clients differ only in the scope of their address (fe80::1 on each link, to one fd00: server address)."""
         port, cport = self.start()
-        got = self.same_address_clients(port, lambda s, device: s.bind((CLIENT, cport, 0, socket.if_nametoindex(device))))
+        got = self.same_address_clients(port, lambda s, device: s.bind((CLIENT, cport, 0, socket.if_nametoindex(device))),
+                                        lambda device: (GLOBAL_SERVER, port))
         self.assertEqual(got, [(device, "Access-Accept", True) for device in DEVICES])
 
     def test_same_global_client_on_two_links(self):
@@ -201,5 +204,5 @@ class LinkLocalQueue(LinkLocalBase):
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode())
             s.bind((GLOBAL_CLIENT, cport))
-        got = self.same_address_clients(port, bind)
+        got = self.same_address_clients(port, bind, lambda device: (SERVER, port, 0, socket.if_nametoindex(device)))
         self.assertEqual(got, [(device, "Access-Accept", True) for device in DEVICES])

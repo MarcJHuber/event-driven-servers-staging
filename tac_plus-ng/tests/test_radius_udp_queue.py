@@ -20,8 +20,8 @@ import unittest.mock
 
 from tactest import (LINUX, DaemonTestCase, features, needs_loopback_net, needs_udp_diag, needs_unix_diag, needs_wchan,
                      radius, tls, wchan)
-from tactest.daemon import (DaemonError, cpu_seconds, free_udp_port, proc_stat, sanitizers, sigstop, spawnd_queue,
-                            udp_queues_by_inode, udp_sockets)
+from tactest.daemon import (cpu_seconds, free_udp_port, proc_stat, sanitizers, sigstop, udp_queues_by_inode,
+                            udp_sockets, unix_socket)
 import test_tls
 from test_process import epoll_set
 from test_radius import NAS, POLICY, SECRET
@@ -50,13 +50,17 @@ def listener_queue(address, port):
     return sum(queue for remote, queue in udp_sockets(address, port) if remote is None)
 
 
-def worker_socket(master, worker):
-    """True if the worker has its Unix socket to spawnd."""
-    try:
-        spawnd_queue(master, worker)
-        return True
-    except DaemonError:
-        return False
+def socket_fds(pid):
+    """{fd: socket inode} of pid."""
+    out = {}
+    for name in os.listdir("/proc/%d/fd" % pid):
+        try:
+            target = os.readlink("/proc/%d/fd/%s" % (pid, name))
+        except FileNotFoundError:   # closed since listdir()
+            continue
+        if target.startswith("socket:["):
+            out[int(name)] = int(target[8:-1])
+    return out
 
 
 def poll_wchan():
@@ -67,28 +71,28 @@ def poll_wchan():
             p.stdout.readline()
             deadline = time.monotonic() + 5
             names = []
-            # the same name twice: the helper is in poll(), not in a page fault on its way there
+            # the same name twice in interruptible sleep: the helper is in poll(), not in a page fault on its way there
             while len(names) < 2 or names[-1] != names[-2] or names[-1] == "0":
                 if time.monotonic() > deadline:
                     raise AssertionError("no wchan of a process in poll(): %s" % names)
-                names.append(wchan(p.pid))
+                name = wchan(p.pid)
+                names.append(name if proc_stat(p.pid)[0] == "S" else "0")
                 select.select([], [], [], 0.02)
             return names[-1]
         finally:
             p.kill()
 
 
-def follower_read_tried(master, worker, poll_name):
-    """True when the worker read the first message of spawnd, and then waits in poll() or closed its socket to spawnd."""
-    try:
-        return not spawnd_queue(master, worker) and wchan(worker) == poll_name
-    except DaemonError:     # no Unix socket to spawnd
+def follower_read_tried(master_end, worker, poll_name):
+    """True when the worker read the first message of spawnd, and then waits in poll() or closed its socket to spawnd.
+
+    master_end is the inode of the socket of spawnd to the worker.
+    """
+    peer = unix_socket(master_end)
+    worker_end = unix_socket(peer[0]) if peer and peer[0] else None
+    if worker_end is None:      # the worker closed its socket
         return True
-    except PermissionError:     # /proc/<pid>/fd of a process that exited (a zombie)
-        st = proc_stat(worker)
-        if st is None or st[0] == "Z":
-            return True
-        raise
+    return not worker_end[1] and wchan(worker) == poll_name
 
 
 def send_to_listener(sends):
@@ -365,16 +369,13 @@ class FollowerAfterTheWorkerRead(DaemonTestCase):
         hook = SpawndHook(self)
         d = hook.start_daemon(POLICY, udp=True, spawnd=self.SPAWND)
         (worker,) = d.workers()
-        deadline = time.monotonic() + 5.0
-        while not worker_socket(d.pid, worker):     # a new worker moves the socket from descriptor 0
-            self.assertLess(time.monotonic(), deadline, "the worker has no socket to spawnd")
-            select.select([], [], [], 0.005)
         a = udp_client(self, d)
         hook.arm("pause-send-%d" % SCM_UDPDATA_MORE)
         send_while_stopped(d.pid, [(a, access_request(i)) for i in (1, 2)])
         hook.wait(True)
+        master_end = hook.held_inode()     # the hook holds the send of the follower on it
         deadline = time.monotonic() + 5.0
-        while not follower_read_tried(d.pid, worker, poll_name):
+        while not follower_read_tried(master_end, worker, poll_name):
             self.assertLess(time.monotonic(), deadline, "the worker does not read the first datagram")
             select.select([], [], [], 0.005)
         hook.go()
@@ -510,16 +511,17 @@ class UserLimit(DaemonTestCase):
         with unittest.mock.patch.dict(os.environ, {"IO_POLL_MECHANISM": "4"}):
             d = self.start_daemon(POLICY, udp=True, check=False,
                                   spawnd="\tspawn { instances min = 1 instances max = 1 users max = 0 }\n")
+        (fd,) = [fd for fd, inode in socket_fds(d.pid).items() if inode in udp_queues_by_inode(*d.udp_addr)]
+        deadline = time.monotonic() + 5.0
+        while not epoll_set(d.pid)[1].get(fd, 0) & select.EPOLLIN:     # the first epoll_wait() sets the events
+            self.assertLess(time.monotonic(), deadline, "spawnd does not read its UDP listener")
+            select.select([], [], [], 0.01)
         c = udp_client(self, d)
         c.send(access_request(1))
-        deadline = time.monotonic() + 5.0
         while not listener_queue(*d.udp_addr):
             self.assertLess(time.monotonic(), deadline, "the datagram is not on the listener")
             select.select([], [], [], 0.01)
-        (inode,) = [i for i, q in udp_queues_by_inode(*d.udp_addr).items() if q]
-        (fd,) = [int(n) for n in os.listdir("/proc/%d/fd" % d.pid)
-                 if os.readlink("/proc/%d/fd/%s" % (d.pid, n)) == "socket:[%d]" % inode]
-        while epoll_set(d.pid)[1].get(fd, 0) & select.EPOLLIN:
+        while epoll_set(d.pid)[1][fd] & select.EPOLLIN:
             self.assertLess(time.monotonic(), deadline, "spawnd reads the listener without a free slot")
             select.select([], [], [], 0.01)
         before = cpu_seconds(d.pid)
