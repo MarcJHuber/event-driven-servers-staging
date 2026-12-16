@@ -286,6 +286,36 @@ class TaggedAttributes(CallCheckCase):
         self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"\x01" + b"1234"])
 
 
+VENDOR_SPECIFIC = 26
+JUNIPER = 2636
+JUNIPER_LOCAL_USER_NAME = 1
+
+
+@needs_loopback_net
+class TaggedVendorAttribute(CallCheckCase):
+    """A tag on a string attribute of a vendor dictionary (1-byte type and length), then a standard attribute."""
+
+    CONFIG = DEVICE + f"""
+	endpoint {MAC} {{
+		profile {{
+			script {{
+				set radius[Juniper:Juniper-Local-User-Name:1] = "ops"
+				set radius[Reply-Message] = "after"
+				permit
+			}}
+		}}
+	}}
+""" + PERMIT
+
+    def test_vendor_specific_length(self):
+        """The client parses the reply: Vendor-Specific holds vendor id, sub-type, sub-length, tag and value, and Reply-Message follows."""
+        r = mab(self.radius(SECRET))
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual([(t, v) for t, v in r.attributes if t in (VENDOR_SPECIFIC, radius.REPLY_MESSAGE)],
+                         [(VENDOR_SPECIFIC, struct.pack("!I", JUNIPER) + bytes([JUNIPER_LOCAL_USER_NAME, 6, 1]) + b"ops"),
+                          (radius.REPLY_MESSAGE, b"after")])
+
+
 class TagRange(DaemonTestCase):
     """Parse checks of the tag suffix."""
 

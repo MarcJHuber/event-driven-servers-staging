@@ -6856,7 +6856,7 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
 
     if (dict->id > -1) {
 	*data++ = RADIUS_A_VENDOR_SPECIFIC;
-	*data++ = len + tag_len;
+	*data++ = len;
 	data = set_uint(data, a->attr->dict->id, 4);
 	data_len += 6;
     }
