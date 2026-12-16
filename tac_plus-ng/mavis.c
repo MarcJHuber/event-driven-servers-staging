@@ -77,12 +77,12 @@ static void mavis_parse_error(tac_session *session)
 static int profile_lists[] = { AV_A_TACMEMBER, AV_A_SSHKEY, AV_A_SSHKEYHASH, AV_A_SSHKEYID, -1 };
 
 // The RESULT of an answer to the current request of the session, or NULL
-static char *mavis_answer_result(tac_session *session, av_ctx *avc)
+static char *mavis_answer_result(tac_session *session, av_ctx *avc, char *username)
 {
     char *t;
     if ((t = av_get(avc, AV_A_TYPE)) && !strcmp(t, AV_V_TYPE_TACPLUS) &&	//
 	(t = av_get(avc, AV_A_TACTYPE)) && !strcmp(t, session->mavis_data->mavistype) &&	//
-	(t = av_get(avc, AV_A_USER)) && !strcmp(t, session->username.txt) &&	//
+	(t = av_get(avc, AV_A_USER)) && !strcmp(t, username) &&	//
 	(t = av_get(avc, AV_A_TIMESTAMP)) && (atoi(t) == session->session_id))
 	return av_get(avc, AV_A_RESULT);
     return NULL;
@@ -98,7 +98,7 @@ static int mavis_lists_malformed(tac_session *session, av_ctx *avc)
 	    a = profile_lists[i];
     if (a < 0)
 	return 0;
-    char *result = mavis_answer_result(session, avc);
+    char *result = mavis_answer_result(session, avc, session->username.txt);
     if (result && !strcmp(result, AV_V_RESULT_ERROR)) {
 	report(session, LOG_ERR, ~0, "user %s: %s from the backend is malformed, the backend error answer is not kept", session->username.txt, av_char[a].name);
 	// only the result: a script of a module can have copied a part of the list to the user response
@@ -116,13 +116,14 @@ static void mavis_uncache_user(tac_session *session)
 {
     tac_user user = {.name = session->username };
     for (tac_realm * r = session->ctx->realm; r; r = r->parent) {
-	rb_node_t *rbn = r->usertable ? RB_search(r->usertable, &user) : NULL;
+	rb_tree_t *usertable = session->is_callcheck ? r->endpointtable : r->usertable;
+	rb_node_t *rbn = usertable ? RB_search(usertable, &user) : NULL;
 	tac_user *u = rbn ? RB_payload(rbn, tac_user *) : NULL;
 	if (!u || !u->dynamic)
 	    continue;
 	// lookup_user() takes a MAVIS user from the session realm only
 	if (r == session->ctx->realm && !session->user_is_session_specific) {
-	    RB_delete_but_keep_data(r->usertable, rbn);
+	    RB_delete_but_keep_data(usertable, rbn);
 	    // in no user table now: the release at the session end frees it
 	    u->dropped = 1;
 	    session->user = u;
@@ -224,7 +225,7 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
     if (session->mavis_pending)
 	return;
 
-    if ((session->ctx->realm->mavis_userdb != TRISTATE_YES) && !session->user) {
+    if (((session->is_callcheck ? session->ctx->realm->mavis_endpointdb : session->ctx->realm->mavis_userdb) != TRISTATE_YES) && !session->user) {
 	f(session);
 	return;
     }
@@ -392,11 +393,21 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 {
     char *t, *result = NULL;
     tac_realm *r = session->ctx->realm;
+    rb_tree_t **usertable = session->is_callcheck ? &r->endpointtable : &r->usertable;
 
     session->mavisauth_res = S_unknown;
 
+    char aggregate[13];
+    str_t username;
+    if (session->is_callcheck && check_endpoint_aggregate(session->ctx->realm, session->username.txt, session->username.len, aggregate)) {
+	username.txt = aggregate;
+	username.len = sizeof(aggregate) - 1;;
+    } else
+	username = session->username;
+
     dump_av_pairs(session, avc, "<<< received user");
-    result = mavis_answer_result(session, avc);
+    // the request has the MAC of the station, the base MAC of an aggregate is the cache key only
+    result = mavis_answer_result(session, avc, session->username.txt);
 
     const char *type = session->mavis_data->mavistype;
     int is_info = !strcmp(type, AV_V_TACTYPE_INFO);
@@ -404,13 +415,15 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     int is_chpw = !strcmp(type, AV_V_TACTYPE_CHPW);
     int is_chal = !strcmp(type, AV_V_TACTYPE_CHAL);
     int is_mfa = !strcmp(type, AV_V_TACTYPE_MFA);
+    int is_mab = !strcmp(type, AV_V_TACTYPE_MAB);
     int stale = session->mavis_data->stale;
-    int mustchange = av_get(avc, AV_A_PASSWORD_MUSTCHANGE) || (session->passwd_mustchange && !is_chpw);
+    // an endpoint has no password to change
+    int mustchange = !is_mab && (av_get(avc, AV_A_PASSWORD_MUSTCHANGE) || (session->passwd_mustchange && !is_chpw));
     // INFO still supplies the profile. MFA occurs after the password change check.
     if (result && !strcmp(result, AV_V_RESULT_OK) && mustchange && !is_info && (!session->passwd_changeable || is_mfa)) {
-	if (!stale && r->usertable) {
-	    tac_user user = {.name = session->username };
-	    tac_user *u = RB_lookup(r->usertable, &user);
+	if (!stale && *usertable) {
+	    tac_user user = {.name = username };
+	    tac_user *u = RB_lookup(*usertable, &user);
 	    if (u && u->dynamic)
 		u->dynamic = 1;
 	}
@@ -422,7 +435,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	if (is_mfa)
 	    session->mavisauth_res = S_permit;
 
-	tac_user *u = lookup_user(session);
+	tac_user *u = session->is_callcheck ? lookup_endpoint(session) : lookup_user(session);
+
 	if (is_chal) {
 	    if (mustchange && !stale && u && u->dynamic) {
 		if (!session->user_is_session_specific) {
@@ -468,21 +482,22 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
 	// A profile that requires a password change stays in the session.
 	int caching_period = mustchange || stale || is_chal ? 0 : r->caching_period;
-	if ((r->mavis_userdb == TRISTATE_YES) && (!u || u->dynamic)) {
+	int use_db = session->is_callcheck ? r->mavis_endpointdb : r->mavis_userdb;
+	if ((use_db == TRISTATE_YES) && (!u || u->dynamic)) {
 	    char *verdict = av_get(avc, AV_A_VERDICT);
 	    if (verdict && !is_chal && !r->caching_period && !strcmp(verdict, AV_V_BOOL_TRUE))
 		session->authorized = 1;
 
-	    if (!u || (u->dynamic && (is_info || is_auth || is_chpw))) {
+	    if (!u || (u->dynamic && (is_info || is_auth || is_chpw || is_mab))) {
 		struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1,
 		    .regex_budget = REGEX_POSIX_BUDGET };
 
 		// mavis_switch() keeps only a session-specific user, it stays held until the end of the session
 		session->user = NULL;
 
-		u = new_user(session->username.txt, S_mavis, r);
+		u = new_user(username.txt, S_mavis, r);
 		for (tac_realm * rf = r; rf; rf = rf->parent) {
-		    rb_node_t *rbn = rf->usertable ? RB_search(rf->usertable, u) : NULL;
+		    rb_node_t *rbn = *usertable ? RB_search(*usertable, u) : NULL;
 		    if (!rbn)
 			continue;
 		    tac_user *uf = RB_payload(rbn, tac_user *);
@@ -494,11 +509,13 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 			return;
 		    }
 		    if (uf->dynamic)
-			RB_delete(rf->usertable, rbn);
+			RB_delete(*usertable, rbn);
 		    break;
 		}
 
 		u->dynamic = io_now.tv_sec + caching_period;
+
+		u->is_endpoint = session->is_callcheck;
 
 		// the groups last: an answer that fails in another attribute adds no group to the realm
 		if (parse_user_profile_multi(avc, &sym, u, S_ssh_key, AV_A_SSHKEY) ||
@@ -538,9 +555,9 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		}
 
 		if (caching_period) {
-		    if (!r->usertable)
-			r->usertable = RB_tree_new(compare_name, (void (*)(void *)) free_user);
-		    RB_insert(r->usertable, u);
+		    if (!*usertable)
+			*usertable = RB_tree_new(compare_name, (void (*)(void *)) free_user);
+		    RB_insert(*usertable, u);
 		    u->dropped = 0;
 		    session->user_is_session_specific = 0;
 		} else
@@ -554,7 +571,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		session->user = u;
 		hold_session_user(session);
 		session->user_is_session_specific = 1;
-		RB_search_and_delete(r->usertable, u);
+		RB_search_and_delete(*usertable, u);
 	    } else if (!session->user_is_session_specific)
 		u->dynamic = io_now.tv_sec + caching_period;
 	    u->serial = serial;
@@ -1023,7 +1040,7 @@ static void mavis_dacl_lookup_final(tac_session *session, av_ctx *avc)
 
     dump_av_pairs(session, avc, "<<< received dacl");
     // mavis_dacl_lookup() sets the request type AV_V_TACTYPE_DACL
-    char *result = mavis_answer_result(session, avc);
+    char *result = mavis_answer_result(session, avc, session->username.txt);
     if (result && !strcmp(result, AV_V_RESULT_OK)) {
 
 	// the answer belongs to the session realm and replaces only a dynamic dACL there
