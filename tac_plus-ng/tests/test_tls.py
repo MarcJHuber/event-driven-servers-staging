@@ -642,6 +642,7 @@ PSK = """
 """ % (PSK_KEY, PSK_TACNG, PSK_TACNG_KEY)
 
 
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class Psk(TlsTestCase):
     """TLS 1.3 with a pre-shared key, through "openssl s_client -psk".
 
@@ -701,6 +702,7 @@ class Psk(TlsTestCase):
         self.assertRefused(lambda: self.connect_psk(cipher="TLS_CHACHA20_POLY1305_SHA256"))
 
 
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class PskDefaultCipherSuites(TlsTestCase):
     """TLS 1.3 PSK with the default "tls cipher-suites": the session takes the suite that the handshake selects."""
 
@@ -728,6 +730,7 @@ class PskDefaultCipherSuites(TlsTestCase):
         """No suite matches the SHA-256 hash of the s_client PSK (RFC 8446 4.2.11)."""
         self.assertRefused(lambda: self.pap_with_cipher("TLS_AES_256_GCM_SHA384"))
 
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class PskBesideCertificates(TlsTestCase):
     """TLS 1.3 PSK and certificates on one listener without "tls psk = yes": the ClientHello names the PSK identity."""
 
@@ -764,6 +767,7 @@ class PskBesideCertificates(TlsTestCase):
 
 
 @unittest.skipUnless(LINUX, "CPU time from /proc")
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class PskHelloWait(TlsTestCase):
     """The worker waits for the rest of a ClientHello in poll() (SO_RCVLOWAT), not in a loop, also after EOF."""
 
@@ -799,6 +803,7 @@ class PskHelloWait(TlsTestCase):
         self.assertIdle(worker)
 
 
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class PskHelloTimer(TlsTestCase):
     """periodics_ctx() runs 60 s after the start of a connection, also while the worker waits for the ClientHello.
 
@@ -1304,6 +1309,7 @@ class RadiusDtlsRealmAutoDetectOff(RadiusOverDtls):
     BODY = RadiusOverDtls.BODY + "\ttls auto-detect = no\n"
 
 
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class RadiusOverDtlsPsk(TlsTestCase):
     """DTLS 1.2 with a pre-shared key in a realm without a certificate, through "openssl s_client -psk"."""
 
@@ -1329,6 +1335,7 @@ class RadiusOverDtlsPsk(TlsTestCase):
                 self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")
 
 
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class Tls12PskDefaultCiphers(TlsTestCase):
     """TLS 1.2 and DTLS 1.2 PSK without "tls ciphers": the default list has a PSK cipher.
 
@@ -1376,6 +1383,7 @@ class DtlsAutoDetectWithoutContext(TlsTestCase):
         self.assertDatagramsKeepTheConnection(DEVICES + RADSEC, (("ClientHello record", b"\x16\xfe\xfd" + bytes(17)),))
 
 
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class PskRealmWithoutCertificate(TlsTestCase):
     """"tls psk = yes" and no certificate: a handshake without a PSK has no SSL context and is refused."""
 
@@ -1444,6 +1452,7 @@ class DtlsMinimumVersionRealmAutoDetect(DtlsMinimumVersion):
 
 
 @needs_loopback_net
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class DtlsAutoDetectWithoutVersions(TlsTestCase):
     """Realm auto-detection on a plain UDP listener, "tls psk = yes" and no certificate: no DTLS versions."""
 
@@ -2759,6 +2768,7 @@ class Pkcs11(TlsTestCase):
         code, out = self.parse(self.uri(self.ca.server[0]), self.uri(self.ca.server[1]))
         self.assertEqual(code, 0, out)
 
+    @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
     def test_psk_without_the_pin_of_a_certificate_uri(self):
         """ssl_init() also checked the PIN of a certificate URI for the PSK contexts, so the realm refused TLS-PSK too."""
         body = tls_realm(cert=self.uri(self.ca.server[0]), key=self.uri(self.ca.server[1]), ca=self.ca.cert) + PSK
@@ -2770,6 +2780,7 @@ class Pkcs11(TlsTestCase):
         self.assertTrue(self.connect(daemon=d, sock=sock, timeout=10.0).pap("alice", "alicepw").ok)
         self.assertRefused(lambda: self.connect_tls(daemon=d))
 
+    @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
     def test_psk_without_the_pkcs11_provider(self):
         """ssl_init() also loaded the "pkcs11" provider for the PSK contexts, so the realm refused TLS-PSK too."""
         empty = self.ca.path("no-modules")
@@ -3205,6 +3216,7 @@ class TlsSetupError(TlsTestCase):
         self.assertEqual(len(line), 1, line)
         self.assertIn("No such file or directory", line[0])
 
+    @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
     def test_psk_after_a_certificate_error(self):
         """A certificate error turns off certificate TLS for the realm; TLS-PSK has a context of its own."""
         d = self.start_daemon(tls_realm(ca=self.ca.cert, **self.MISSING) + PSK + policy(("psknas", "localhost")), debug=self.DEBUG_NET,
@@ -3217,6 +3229,7 @@ class TlsSetupError(TlsTestCase):
         with open(d.stderr_path) as f:     # the reason, not only "no TLS context"
             self.assertIn("realm default has no certificate TLS after a TLS setup error", f.read())
 
+    @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
     def test_parse_only_refuses_a_psk_hint_that_openssl_refuses(self):
         """ssl_init() did not check SSL_CTX_use_psk_identity_hint(): OpenSSL refuses a hint of more than 256 bytes."""
         for length, code in ((256, 0), (257, 78)):
@@ -3228,6 +3241,7 @@ class TlsSetupError(TlsTestCase):
                     self.assertIn("tls psk hint: SSL_CTX_use_psk_identity_hint: ", out)
                     self.assertIn("data length too long", out)
 
+    @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
     def test_worker_with_a_psk_hint_that_openssl_refuses_has_no_tls_psk(self):
         d = self.start_daemon(PSK + '\ttls psk hint = "%s"\n' % ("h" * 257) + policy(("psknas", "localhost")),
                               debug=self.DEBUG_NET, listen={"psk": "tls = yes tls psk = yes"})
@@ -3238,6 +3252,7 @@ class TlsSetupError(TlsTestCase):
         with open(d.stderr_path) as f:
             self.assertIn("tls psk hint: SSL_CTX_use_psk_identity_hint: ", f.read())
 
+    @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
     def test_psk_listener_after_a_psk_setup_error_takes_no_certificate(self):
         """A TLS-PSK listener of a realm whose TLS-PSK setup failed must not take a certificate client instead."""
         child = ('\trealm child {\n' + PSK.replace("\ttls cipher-suites = TLS_AES_128_GCM_SHA256\n", "")
@@ -3249,6 +3264,7 @@ class TlsSetupError(TlsTestCase):
         self.assertRefused(lambda: self.connect(daemon=d, sock=sock, timeout=10.0))
 
     @unittest.skipUnless(LINUX, "file descriptors through /proc")
+    @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
     def test_dtls_psk_after_a_psk_setup_error_keeps_the_least_recently_used_connection(self):
         """The worker took a DTLS-PSK datagram as a connection before the refusal, and "last-recently-used limit" closed the oldest one."""
         if not tls.dtls_client_available():
@@ -3581,6 +3597,7 @@ def server_hello_extensions(sock):
 PSK_POLICY = policy(("psknas", "pskclear", "localhost"))
 
 
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class PskIdentitySniffer(TlsTestCase):
     """accept_control_check_tls() reads the PSK identity of a ClientHello on a "tls = yes" listener of a realm with
     a certificate and PSKs, to select the PSK context."""
@@ -3642,6 +3659,7 @@ class PskIdentitySniffer(TlsTestCase):
         self.assertIn(41, found, "the server did not take the PSK")
 
 
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class PskKeyExchange(TlsTestCase):
     """A TLS 1.3 PSK session takes an (EC)DHE exchange unless "tls psk key-exchange" says otherwise.
 
@@ -3722,11 +3740,13 @@ class ChildRealmTlsSettings(TlsTestCase):
         with self.assertRaises((tacacs.Closed, ConnectionError)):
             self.psk_login(d, *options)
 
+    @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
     def test_psk_dhe_supported_groups(self):
         d = self.start("\ttls psk dhe-supported-groups = P-384\n", self.CHILD_PSK, self.PSK_LISTEN)
         self.assertTrue(self.psk_login(d, "-groups", "P-384"))
         self.assertPskRefused(d, "-groups", "X25519")
 
+    @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
     def test_psk_key_exchange(self):
         d = self.start("\ttls psk key-exchange = auto\n", self.CHILD_PSK, self.PSK_LISTEN)
         with socket.create_connection((d.address, d.ports["psk"]), timeout=10.0) as s:
@@ -3735,6 +3755,7 @@ class ChildRealmTlsSettings(TlsTestCase):
         self.assertIsNotNone(found, "no ServerHello: the child refused psk_ke")
         self.assertIn(41, found, "the server did not take the PSK")
 
+    @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
     def test_psk_hint(self):
         """The TLS 1.2 ServerKeyExchange carries the hint; s_client -debug prints it."""
         d = self.start("\ttls psk hint = parenthint\n", self.CHILD_PSK,

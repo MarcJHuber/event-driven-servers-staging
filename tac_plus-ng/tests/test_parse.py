@@ -112,6 +112,10 @@ NEEDS_OPENSSL_CONFIGS = (
     "bad-eap-max-message-high.cfg", "bad-eap-max-sessions.cfg",
 )
 
+# without TLS PSK this stops at "tls psk = yes"; the list of keywords names no 'psk' then
+NEEDS_PSK = ("sample/tac_plus-ng-tls.cfg",)
+WITHOUT_PSK = "'peer', 'sni' or 'verify-depth', but got 'psk'"
+
 SANITIZER_TEXT = ("Sanitizer", "runtime error")
 
 DEMOCA_SAMPLES = (
@@ -170,6 +174,8 @@ class Samples(unittest.TestCase):
                 self.assertEqual(sanitizer_findings(out), [], out)
                 if name in NEEDS_OPENSSL and "openssl" not in features():
                     reason, expected = "built without OpenSSL", NEEDS_OPENSSL[name]
+                elif name in NEEDS_PSK and "psk" not in features():
+                    reason, expected = "built without TLS PSK", WITHOUT_PSK
                 if expected is None:
                     self.assertEqual(out.strip(), "", "%s prints a message now: put it into SAMPLE_EXCLUDED" % name)
                 else:
@@ -430,8 +436,8 @@ class PskMinimumLength(unittest.TestCase):
     TOO_SHORT = "PSK is too short, a minimum of 128 bit is required"
 
     def setUp(self):
-        if "openssl" not in features():
-            self.skipTest("tac_plus-ng built without OpenSSL")
+        if "psk" not in features():
+            self.skipTest("the build has no TLS PSK")
 
     def parse(self, key):
         with tempfile.TemporaryDirectory() as tmp:
@@ -478,6 +484,8 @@ class PskMaximumLength(unittest.TestCase):
     parse = PskMinimumLength.parse
 
     def setUp(self):
+        if "psk" not in features():
+            self.skipTest("the build has no TLS PSK")
         if "openssl3" not in features():
             self.skipTest("the maximum is 512 bytes in OpenSSL 3 only")
 

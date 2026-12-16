@@ -560,6 +560,7 @@ class Type6Undecryptable(DaemonTestCase):
         nas = TYPE6_NAS.replace("key = 6", "type6-key = wrong\n\t\tkey = 6")
         self.assert_rejected(nas + USERS + "type6-key = demo\n", self.WRONG_KEY, self.nas_key_as_clear_text)
 
+    @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
     def test_type6_tls_psk_key_with_a_wrong_type6_key(self):
         # test_tls.Psk has a TLS-PSK client and the working type 6 PSK
         nas = TYPE6_NAS.replace("key = 6", "tls psk id = nas6\n\t\ttls psk key = 6")
