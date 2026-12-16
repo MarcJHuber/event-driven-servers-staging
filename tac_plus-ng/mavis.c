@@ -390,6 +390,25 @@ static inline int parse_user_profile_single(av_ctx *avc, struct sym *sym, tac_us
     return 0;
 }
 
+// 1 if the account dates of the reply profile exclude now, -1 if the profile does not parse
+static int mavis_reply_profile_inactive(tac_session *session, av_ctx *avc)
+{
+    if (!av_get(avc, AV_A_TACPROFILE))
+	return 0;
+    struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1,
+	.regex_budget = REGEX_POSIX_BUDGET };
+    tac_user *reply = new_user(session->username.txt, S_mavis, session->ctx->realm);
+    reply->dynamic = 1;
+    int res = -1;
+    if (!parse_user_profile_multi(avc, &sym, reply, S_member, AV_A_TACMEMBER)
+	&& !parse_user_profile_single(avc, &sym, reply, "%.*s", AV_A_TACPROFILE))
+	res = (reply->valid_from && reply->valid_from > io_now.tv_sec) || (reply->valid_until && reply->valid_until <= io_now.tv_sec);
+    free_user(reply);
+    if (res < 0)
+	mavis_parse_error(session);
+    return res;
+}
+
 static __inline__ long long timediff(struct timeval *start)
 {
     return (io_now.tv_sec - start->tv_sec) * 1000 + (io_now.tv_usec - start->tv_usec) / 1000;
@@ -453,6 +472,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	result = AV_V_RESULT_FAIL;
     }
 
+    int reply_inactive = 0;
     if (result && !strcmp(result, AV_V_RESULT_OK)) {
 
 	if (is_mfa)
@@ -500,6 +520,13 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	else if (stale && u && u->dynamic)
 	    u = NULL;
 
+	// A final MS-CHAP reply keeps the INFO or cached user. Only the account dates of its profile apply.
+	if (!strcmp(type, AV_V_TACTYPE_MSCHAP) && u && u->dynamic) {
+	    reply_inactive = mavis_reply_profile_inactive(session, avc);
+	    if (reply_inactive < 0)
+		return;
+	}
+
 	// Use the realm of the configuration for a static user.
 	if (u && !u->dynamic)
 	    r = u->realm;
@@ -512,22 +539,9 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	    if (verdict && !is_chal && !r->caching_period && !strcmp(verdict, AV_V_BOOL_TRUE))
 		session->authorized = 1;
 
-	    if (!u || (u->dynamic && (is_info || is_auth || is_chpw || is_mab
-		|| (!strcmp(type, AV_V_TACTYPE_MSCHAP) && av_get(avc, AV_A_TACPROFILE))))) {
+	    if (!u || (u->dynamic && (is_info || is_auth || is_chpw || is_mab))) {
 		struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1,
 		    .regex_budget = REGEX_POSIX_BUDGET };
-
-		// The final MS-CHAP profile applies to this session only. The cached user keeps its credentials.
-		int session_only = u && !session->user_is_session_specific && !strcmp(type, AV_V_TACTYPE_MSCHAP);
-		if (session_only)
-		    caching_period = 0;
-
-		// The account dates of the INFO user also apply to the user of a final MS-CHAP profile.
-		time_t info_from = 0, info_until = 0;
-		if (u && !strcmp(type, AV_V_TACTYPE_MSCHAP)) {
-		    info_from = u->valid_from;
-		    info_until = u->valid_until;
-		}
 
 		// mavis_switch() keeps only a session-specific user, it stays held until the end of the session
 		session->user = NULL;
@@ -538,7 +552,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		    if (!rbn)
 			continue;
 		    tac_user *uf = RB_payload(rbn, tac_user *);
-		    if (uf->dynamic && (rf != r || stale || session_only))
+		    if (uf->dynamic && (rf != r || stale))
 			continue;
 		    if (uf->fallback_only) {
 			free_user(u);
@@ -567,11 +581,6 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		    mavis_parse_error(session);
 		    return;
 		}
-
-		if (info_from > u->valid_from)
-		    u->valid_from = info_from;
-		if (info_until && (!u->valid_until || info_until < u->valid_until))
-		    u->valid_until = info_until;
 
 		session->user = u;
 		hold_session_user(session);
@@ -626,7 +635,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	if (!strcmp(type, AV_V_TACTYPE_CHAP)) {
 	    session->mavisauth_res = S_permit;
 	} else if (!strcmp(type, AV_V_TACTYPE_MSCHAP)) {
-	    session->mavisauth_res = S_permit;
+	    session->mavisauth_res = reply_inactive ? S_deny : S_permit;
 	    char *s = av_get(avc, AV_A_PASSWORD);
 	    if (s) {
 		session->mschap.key_is_hashhash = !strncmp(s, "hashhash:", 9);

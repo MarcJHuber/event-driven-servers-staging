@@ -1414,6 +1414,57 @@ class CachedUserRealm(DaemonTestCase):
                           ("CHAP", "default", "ACK"), ("CHAP", "dev", "NAK")])
 
     @unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
+    def test_mschap_reply_profile_keeps_the_info_groups(self):
+        module = Stub.module(childs=(1, 1), script="""
+		script out {
+			if ($$TACTYPE == MSCH) {
+				set $$TACPROFILE = "{ }"
+				unset $$TACMEMBER
+			}
+		}
+""")
+        body = "\tmavis cache timeout = 120\n" + module + BACKEND + "\tms-chap backend = mavis prefetch\n"
+        body += "\trealm dev { mavis cache timeout = 0 ms-chap backend = mavis prefetch }\n"
+        body += "\tgroup blocked { }\n\truleset { rule { script { if (member == blocked) { deny } permit } } }\n"
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw", "member": ["blocked"]},
+                        "carol": {"password": "cpw", "profile": "{ member = blocked }"},
+                        "bob": {"password": "bpw"}}, result={"MSCH": "ACK"})
+        for listener in ("dev", None):
+            for user, status in (("bob", "PASS"), ("alice", "FAIL"), ("carol", "FAIL")):
+                with self.subTest(listener=listener, user=user), d.connect(listener=listener) as c:
+                    self.assertEqual(c.mschap(user, "pw").status_name, status)
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()],
+                         [(t, u) for u in ("bob", "alice", "carol") for t in ("INFO", "MSCH")] * 2)
+
+    @unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
+    def test_mschap_reply_profile_keeps_a_newer_cached_login(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(2, 2)) + backend + PERMIT
+        body += "\tms-chap backend = mavis prefetch\n"
+        d = self.start_daemon(body)
+        stub = Stub(d)
+        user = {"password": "apw", "new_password": "new", "profile": "{ valid until = 2099-01-01 }"}
+        stub.set(users={"alice": user}, result={"MSCH": "ACK"}, hold=1)
+        with d.connect(timeout=30.0) as c, ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(c.mschap, "alice", "apw")
+            self.wait_for_requests(stub, 1)
+            stub.set(users={"alice": user}, result={"MSCH": "ACK"})
+            # the password change makes the pending INFO reply stale
+            with d.connect() as other:
+                self.assertEqual(other.ascii_login("alice", "", data=["apw", "new", "new"]).status_name, "PASS")
+            stub.release(1)
+            self.assertEqual(pending.result().status_name, "PASS")
+        # the MSCH reply profile keeps the cache entry of the password change
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "new").status_name, "PASS")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()],
+                         [("INFO", "ACK"), ("CHPW", "ACK"), ("MSCH", "ACK")])
+
+    @unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
     def test_uncached_mschap_checks_account_expiry_in_the_auth_reply(self):
         module = Stub.module(childs=(1, 1), script="""
 		script out {
