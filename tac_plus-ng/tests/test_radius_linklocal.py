@@ -13,15 +13,17 @@ every other test.
 """
 
 import os
+import select
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import time
 import unittest
 
 from tactest import LINUX, SOURCE, DaemonTestCase, radius
-from tactest.daemon import free_udp_port
+from tactest.daemon import free_udp_port, sigstop, udp_sockets
 
 NETNS = "TACTEST_LINKLOCAL_NETNS"
 UNSHARE = ["unshare", "--user", "--net", "--map-root-user"]
@@ -123,6 +125,43 @@ class LinkLocal(DaemonTestCase):
         self.assertEqual((sender[0].split("%")[0], sender[1], sender[3]), (SERVER, port, socket.if_nametoindex(device)))
         r = radius.Packet.decode(data)
         self.assertEqual((r.code_name, r.identifier), ("Access-Accept", req.identifier))
+
+    def test_same_client_on_two_interfaces(self):
+        """Clients with the same address and port on two interfaces send while spawnd is stopped: each gets its reply.
+
+        They differ only in the scope: spawnd must not take the datagram of the second as one of the first client.
+        """
+        port = free_udp_port("::1")
+        d = self.start_daemon(POLICY, spawnd="\tlisten { address = :: port = %d protocol = UDP }\n" % port)
+        cport = free_udp_port("::1", {port})
+        clients = [(self.client(device, cport), device) for device in DEVICES]
+        requests = []
+
+        def listener_queue():
+            return sum(q for remote, q in udp_sockets("::", port) if remote is None)
+        sigstop(d.pid)
+        try:
+            for s, device in clients:
+                req = radius.Packet(radius.ACCESS_REQUEST)
+                req.attributes = [(radius.USER_NAME, b"alice"),
+                                  (radius.USER_PASSWORD, radius.encrypt_password("alicepw", SECRET, req.authenticator))]
+                requests.append(req)
+                before = listener_queue()
+                s.sendto(req.encode(SECRET, message_authenticator=True), (SERVER, port, 0, socket.if_nametoindex(device)))
+                deadline = time.monotonic() + 5.0
+                while listener_queue() <= before:
+                    self.assertLess(time.monotonic(), deadline, "the datagram from %s is not on the listener" % device)
+                    select.select([], [], [], 0.005)
+        finally:
+            os.kill(d.pid, signal.SIGCONT)
+        got = []
+        for (s, device), req in zip(clients, requests):
+            try:
+                r = radius.Packet.decode(s.recvfrom(65535)[0])
+                got.append((device, r.code_name, r.identifier == req.identifier))
+            except socket.timeout:
+                got.append((device, None, False))
+        self.assertEqual(got, [(device, "Access-Accept", True) for device in DEVICES])
 
     def test_link_local_destination(self):
         port = free_udp_port("::1")   # a new namespace: no other socket has this port on any address

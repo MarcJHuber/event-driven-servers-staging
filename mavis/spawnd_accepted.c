@@ -340,6 +340,9 @@ static int udp_queue_match(struct udp_queue *a, struct udp_queue *b)
 	    return 0;
 	if (memcmp(&a->local_su.sin6.sin6_addr, &b->local_su.sin6.sin6_addr, 16))
 	    return 0;
+	// the interface of a link-local address: the same addresses on two links are two clients
+	if (a->remote_su.sin6.sin6_scope_id != b->remote_su.sin6.sin6_scope_id)
+	    return 0;
 	return -1;
     default:
 	return 0;
