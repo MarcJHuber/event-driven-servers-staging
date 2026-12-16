@@ -4985,6 +4985,19 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
             r = c.ascii_login("alice", "alicepw")
         self.assertEqual((r.status_name, r.server_msg), ("PASS", "netadmins in staff\n"), r)
 
+    def test_new_password_with_a_control_character(self):
+        """A password change to a password with a TAB (SASLprep refuses it): FAIL, not a backend error, no change."""
+        slapd, d = self.start()
+        with d.connect() as c:
+            r = c.ascii_login("carol", "", data=["carolpw", "tab\tpw", "tab\tpw"])
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        with d.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("carol", "carolpw").status_name, "PASS")
+        with open(slapd.log, errors="replace") as f:
+            self.assertNotIn("PASSMOD", f.read())
+
     @unittest.skip("ldap3 takes no DN in an LDAP_HOSTS URL: the back-end exits at the start")
     def test_password_change_with_a_url_that_has_a_dn(self):
         pass

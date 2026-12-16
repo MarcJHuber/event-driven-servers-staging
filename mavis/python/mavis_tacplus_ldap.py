@@ -771,6 +771,10 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 		print(e, file=sys.stderr)
 		print("user {}: the group list is not complete, the answer fails".format(D.user), file=sys.stderr)
 		D.write(MAVIS_FINAL, AV_V_RESULT_FAIL, None)
+	except ldap3.core.exceptions.LDAPSASLPrepError as e:
+		# ldap3 refuses the password or the new password (RFC 4013), before it sends it
+		print("user {}: {}".format(D.user, e), file=sys.stderr)
+		D.write(MAVIS_FINAL, AV_V_RESULT_FAIL, "Password has a character that is not permitted.")
 	except (ldap3.core.exceptions.LDAPException, OSError) as e:
 		backend_error(D, e)
 

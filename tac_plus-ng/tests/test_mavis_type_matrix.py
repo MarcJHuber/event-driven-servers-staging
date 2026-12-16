@@ -568,6 +568,13 @@ class Matrix:
                 self.assertEqual(c.pap(user, WRONG).status_name, "FAIL")
         self.assert_no_fallback(d)
 
+    def test_password_with_a_control_character(self):
+        """A password with a TAB (SASLprep refuses it): FAIL, not ERROR."""
+        d = self.start(REQUESTS["AUTH"][0] + FALLBACK_USER, stub=False)
+        with d.connect() as c:
+            self.assertEqual(c.pap(self.user, "tab\tpw").status_name, "FAIL")
+        self.assert_no_fallback(d)
+
     def assert_no_fallback(self, d):
         """No fallback period: the fallback-only user cannot log in."""
         with d.connect() as c:
