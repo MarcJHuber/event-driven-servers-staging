@@ -2198,7 +2198,7 @@ static int dtls_record_type(u_int versions, u_char *buf, size_t len)
 {
 #ifdef DTLS1_3_VERSION
     // DTLSv1.3: Just have the first byte for checking ...
-    if ((len > 1 && (buf[0] & 0xE0) == 0x20) && dtls_ver_ok(versions, DTLS1_3_VERSION & 0xff))
+    if ((len > 0 && (buf[0] & 0xE0) == 0x20) && dtls_ver_ok(versions, DTLS1_3_VERSION & 0xff))
 	return 0x20;
 #endif
     if (len < TLS_PEEK_LEN || (buf[0] != 0x16 && buf[0] != 0x17) || buf[1] != 0xfe)
@@ -2372,9 +2372,17 @@ static void accept_control_check_tls(struct context *ctx, int cur __attribute__(
 	    cleanup(ctx, ctx->sock);
 	    return;
 	}
-	if (ctx->tls_autodetect == TRISTATE_YES && (dtls == 0x16 || dtls == 0x20)) {
+	if (ctx->tls_autodetect == TRISTATE_YES && (tmp[0] == 0x16
+#ifdef DTLS1_3_VERSION
+								 || (tmp[0] & 0xE0) == 0x20
+#endif
+	)) {
 	    if (ctx->udp)
-		ctx->use_dtls = (dtls == 0x16 ||dtls == 0x20) ? BISTATE_YES : BISTATE_NO;
+		ctx->use_dtls = (dtls == 0x16
+#ifdef DTLS1_3_VERSION
+					      || dtls == 0x20
+#endif
+			        ) ? BISTATE_YES : BISTATE_NO;
 	    else
 		ctx->use_tls = (tls_hello_record_version_ok(tmp + 1) && tmp[5] == 1) ? BISTATE_YES : BISTATE_NO;
 	}
