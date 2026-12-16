@@ -475,11 +475,13 @@ ssize_t update_bio(struct context *ctx)
 
     if (ctx->rbio) {
 	if (ctx->inject_buf) {
-	    len = ctx->inject_buf->len;
-	    struct inject_buffer *b = ctx->inject_buf->next;
-	    ctx->inject_buf = b;
-	    BIO_write(ctx->rbio, ctx->inject_buf->data, (int) ctx->inject_buf->len);
-	    mem_free(ctx->mem, &b);
+	    while (ctx->inject_buf) {	// all datagrams that came from spawnd, in their order
+		struct inject_buffer *b = ctx->inject_buf;
+		ctx->inject_buf = b->next;
+		BIO_write(ctx->rbio, b->data, (int) b->len);
+		len += b->len;
+		mem_free(ctx->mem, &b);
+	    }
 	} else {
 	    char buf[8192];
 	    len = Read(ctx->sock, buf, sizeof(buf));

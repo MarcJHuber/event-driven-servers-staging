@@ -1,0 +1,179 @@
+"""spawnd gives the datagrams of a new UDP client to one worker: the first datagram and the datagrams of the same
+client that wait behind it (SCM_UDPDATA_MORE). The worker reads them before the datagrams on its socket.
+
+The tests stop spawnd (SIGSTOP) while a client sends, and wait until each datagram is on the listener, so spawnd
+finds them all in one read.
+"""
+
+import os
+import select
+import signal
+import socket
+import threading
+import time
+import unittest
+
+from tactest import LINUX, DaemonTestCase, features, needs_loopback_net, needs_udp_diag, radius, tls
+from tactest.daemon import free_udp_port, sigstop, udp_sockets
+import test_tls
+from test_radius import NAS, POLICY, SECRET
+
+
+def access_request(identifier):
+    req = radius.Packet(radius.ACCESS_REQUEST, identifier=identifier)
+    req.attributes = [(radius.USER_NAME, b"alice"),
+                      (radius.USER_PASSWORD, radius.encrypt_password("alicepw", SECRET.encode(), req.authenticator))]
+    return req.encode(SECRET.encode(), message_authenticator=True)
+
+
+def replies(sock, count, timeout):
+    """The identifiers of the replies that come within timeout."""
+    got = set()
+    deadline = time.monotonic() + timeout
+    while len(got) < count and time.monotonic() < deadline:
+        r, _, _ = select.select([sock], [], [], max(0.0, deadline - time.monotonic()))
+        if r:
+            got.add(radius.Packet.decode(sock.recv(4096)).identifier)
+    return got
+
+
+def listener_queue(address, port):
+    """The bytes that wait on the listener (the socket that is not connected) of address and port."""
+    return sum(queue for remote, queue in udp_sockets(address, port) if remote is None)
+
+
+def send_while_stopped(pid, sends):
+    """Stop spawnd (pid), send each (socket, datagram) and wait until it is on the listener, then let spawnd go on."""
+    sigstop(pid)
+    try:
+        for sock, data in sends:
+            address, port = sock.getpeername()[:2]
+            before = listener_queue(address, port)
+            sock.send(data)
+            deadline = time.monotonic() + 5.0
+            while listener_queue(address, port) <= before:
+                if time.monotonic() > deadline:
+                    raise AssertionError("the datagram is not on the listener %s:%d" % (address, port))
+                select.select([], [], [], 0.005)
+    finally:
+        os.kill(pid, signal.SIGCONT)
+
+
+def udp_client(test, d):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    test.addCleanup(s.close)
+    s.bind((NAS, 0))
+    s.connect(d.udp_addr)
+    return s
+
+
+def client_hello_fragment(data):
+    """(message length, fragment offset, fragment length) of a datagram with a DTLS ClientHello fragment, or None."""
+    if len(data) < 25 or data[0] != 22 or data[13] != 1:     # record type handshake, message type ClientHello
+        return None
+    return tuple(int.from_bytes(data[i:i + 3], "big") for i in (14, 19, 22))
+
+
+class FirstFlightRelay:
+    """A UDP relay from s_client to a DTLS listener.
+
+    It keeps the datagrams of the ClientHello until it has all fragments, sends them while spawnd is stopped, and
+    then passes all datagrams in both directions.
+    """
+
+    def __init__(self, daemon, port):
+        self.daemon = daemon
+        self.front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.front.bind((daemon.address, 0))
+        self.back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        # a test port: the daemon ignores a new handshake from the port of a session that it still has
+        self.back.bind((daemon.address, free_udp_port(daemon.address)))
+        self.back.connect((daemon.address, port))
+        self.first_flight = []      # the sizes of the ClientHello datagrams
+        self.error = None
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    @property
+    def addr(self):
+        return self.front.getsockname()
+
+    def run(self):
+        client, held, covered = None, [], 0
+        try:
+            while not self.done.is_set():
+                r, _, _ = select.select([self.front, self.back], [], [], 0.05)
+                if self.front in r:
+                    data, client = self.front.recvfrom(65536)
+                    if self.first_flight:
+                        self.back.send(data)
+                    else:
+                        fragment = client_hello_fragment(data)
+                        if fragment is None:
+                            raise AssertionError("the first datagram of s_client is no ClientHello: %r" % data[:32])
+                        held.append(data)
+                        covered += fragment[2]
+                        if covered >= fragment[0]:
+                            send_while_stopped(self.daemon.pid, [(self.back, h) for h in held])
+                            self.first_flight = [len(h) for h in held]
+                if self.back in r:
+                    data = self.back.recv(65536)
+                    if client:
+                        self.front.sendto(data, client)
+        except Exception as e:      # for the test, in close()
+            self.error = e
+
+    def close(self):
+        self.done.set()
+        self.thread.join(10.0)
+        self.front.close()
+        self.back.close()
+
+
+@unittest.skipUnless(LINUX, "SIGSTOP")
+@needs_udp_diag
+class DtlsClientHelloInMoreDatagrams(test_tls.TlsTestCase):
+    """A ClientHello in 2 or 3 datagrams: spawnd gives them to the worker together, and the worker reads them all.
+
+    DTLS 1.3 with the default key share of OpenSSL 4.1 (X25519MLKEM768) is 2 datagrams at a path MTU of 1280. A
+    DTLS 1.2 ClientHello with all cipher suites is 2 datagrams at an MTU of 256, and 3 with a long server name.
+    """
+
+    BODY = None     # a daemon for each test: a test must not leave spawnd a queue for the next one
+
+    @classmethod
+    def setUpClass(cls):
+        if not tls.dtls_client_available():
+            raise unittest.SkipTest("openssl s_client has no DTLS or no -bind")
+        super().setUpClass()
+
+    def login(self, version, options):
+        """The reply code, the number of ClientHello datagrams, and the number of sockets of the client in the daemon."""
+        d = self.start_daemon(test_tls.RadiusOverDtls.BODY % self.paths, listen=test_tls.RadiusOverDtls.LISTEN)
+        before = d.workers()
+        relay = FirstFlightRelay(d, d.ports["dtls"])
+        self.addCleanup(relay.close)
+        sock = tls.DtlsSocket(relay.addr, self.ca.cert, self.certs["certnas"], timeout=10.0, version=version,
+                              cipher="ALL", options=options)
+        c = self.radius("radius/dtls", daemon=d, listener="dtls", sock=sock, timeout=10.0)
+        try:
+            code = c.access_request("alice", "alicepw").code_name
+        except (TimeoutError, ConnectionError) as e:
+            code = repr(e)[:300]
+        self.assertIsNone(relay.error)
+        self.assertEqual(set(before) - set(d.workers()), set(), "a worker is gone:\n" + d.stderr_tail())
+        client = relay.back.getsockname()
+        sockets = [remote for remote, _ in udp_sockets(d.address, d.ports["dtls"]) if remote == client]
+        return code, len(relay.first_flight), len(sockets)
+
+    def test_dtls12_one_datagram(self):
+        self.assertEqual(self.login("-dtls1_2", ["-mtu", "1500"]), ("Access-Accept", 1, 1))
+
+    def test_dtls12_two_datagrams(self):
+        self.assertEqual(self.login("-dtls1_2", ["-mtu", "256"]), ("Access-Accept", 2, 1))
+
+    def test_dtls13_two_datagrams(self):
+        if "dtls1.3" not in features() or not tls.dtls_client_available("-dtls1_3"):
+            self.skipTest("no DTLS 1.3 in tac_plus-ng or in openssl s_client")
+        self.assertEqual(self.login("-dtls1_3", ["-mtu", "1280"]), ("Access-Accept", 2, 1))
