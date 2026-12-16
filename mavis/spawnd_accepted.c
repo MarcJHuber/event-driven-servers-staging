@@ -200,10 +200,8 @@ static struct udp_queue *new_udp_queue(struct spawnd_context *ctx, sockaddr_unio
 static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, sockaddr_union *remote_su)
 {
     struct pollfd pollfd = { .fd = s, .events = POLLIN };
-    if ((poll(&pollfd, 1, 0) != 1) || !(pollfd.revents & POLLIN)) {
-	DebugOut(DEBUG_NET);
+    if ((poll(&pollfd, 1, 0) != 1) || !(pollfd.revents & POLLIN))
 	return NULL;
-    }
 
     char buf[SCM_UDP_DATA_MAX];
     char cbuf[512];
@@ -224,10 +222,8 @@ static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, s
     };
 
     ssize_t len = Recvmsg(s, &msg, 0);
-    if (len < 1 || (msg.msg_flags & MSG_TRUNC)) {	// larger than a worker takes: dropped
-	DebugOut(DEBUG_NET);
+    if (len < 1 || (msg.msg_flags & MSG_TRUNC))	// larger than a worker takes: dropped
 	return NULL;
-    }
 
     struct udp_queue *u = new_udp_queue(ctx, remote_su, buf, (size_t) len);
     u->local_su.sa.sa_family = remote_su->sa.sa_family;
@@ -277,7 +273,7 @@ static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, s
 	break;
 #endif
     default:
-	DebugOut(DEBUG_NET);
+	free(u);
 	return NULL;
     }
     return u;
@@ -432,7 +428,6 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	}
 
 	sockaddr_union remote_su_tmp;
-
 	for (int i = 0; i < 32 && ctx->udp_queue_len < UDP_QUEUE_MAX; i++) {
 	    struct udp_queue *q = read_udp_from_wire(ctx, cur, &remote_su_tmp);
 	    if (!q)
@@ -446,7 +441,6 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	    memcpy(&q->local_su, &u->local_su, sizeof(sockaddr_union));	// s has no IP_PKTINFO: it is bound to this address
 	    udp_queue_append(ctx, q);
 	}
-
 	// incoming queue is filled, build out queue;
 	for (struct udp_queue **qp = &ctx->udp_queue_start; *qp;) {
 	    struct udp_queue *q = *qp;

@@ -449,9 +449,6 @@ static void set_dgram_options(int fd, int family)
     if (family == AF_INET6)
 	setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof(one));
 #endif
-#if 0
-    setsockopt(fd, SOL_SOCKET, SO_TIMESTAMP, &one, sizeof(one));
-#endif
 }
 
 // Only after bind(): before it, SO_REUSEPORT lets the listener bind a port that another SO_REUSEPORT socket holds.
