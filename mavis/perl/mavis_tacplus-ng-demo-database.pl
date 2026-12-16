@@ -64,10 +64,10 @@ while ($in = <>) {
 		$result = MAVIS_DOWN;
 		goto bye;
 	}
-	# this demo checks AUTH and CHPW and answers INFO, HOST and DACL: the next module, if any, decides the others;
-	# the result stays
+	# this demo checks AUTH and CHPW and answers INFO, HOST, MAB and DACL: the next module, if any, decides the
+	# others; the result stays
 	unless (grep { $_ eq ($V[AV_A_TACTYPE] // "") }
-		(AV_V_TACTYPE_AUTH, AV_V_TACTYPE_CHPW, AV_V_TACTYPE_INFO, AV_V_TACTYPE_HOST, AV_V_TACTYPE_DACL)) {
+		(AV_V_TACTYPE_AUTH, AV_V_TACTYPE_CHPW, AV_V_TACTYPE_INFO, AV_V_TACTYPE_HOST, AV_V_TACTYPE_MAB, AV_V_TACTYPE_DACL)) {
 		$result = MAVIS_DOWN;
 		goto bye;
 	}
