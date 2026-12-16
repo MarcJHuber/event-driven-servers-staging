@@ -5641,6 +5641,7 @@ mavis module external {
             }
         }
     }</screen>
+      <para>A tag is possible on a string attribute and on an integer attribute only (RFC 2868). The tag is the high byte of a tagged integer, so its value has a maximum of 16777215. A tag on another attribute or a larger value is a parse error.</para>
       <para>Any string that contains exactly 12 hex characters will be accepted as a valid MAC address.</para>
       <para>Other endpoint related configuration options:</para>
       <screen xml:space="preserve">    endpoint backend = mavis # or local, for no MAVIS, which is the default</screen>

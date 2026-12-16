@@ -324,14 +324,30 @@ class TagRange(DaemonTestCase):
 
     CONFIG = None
 
-    def parse(self, tag):
-        path = self.scratch_file("tag-%s.cfg" % tag, f"""id = spawnd {{ listen = {{ port = 4949 }} }}
+    def parse(self, tag, attribute="Tunnel-Private-Group-ID", value='"1234"'):
+        path = self.scratch_file("tag-%s-%s.cfg" % (attribute, tag), f"""id = spawnd {{ listen = {{ port = 4949 }} }}
 id = tac_plus-ng {{
 	include = "{DICTIONARY}"
-	profile p {{ script {{ set radius[Tunnel-Private-Group-ID:{tag}] = "1234" permit }} }}
+	profile p {{ script {{ set radius[{attribute}:{tag}] = {value} permit }} }}
 }}
 """)
         return parse_only(path)
+
+    def test_tagged_integer_above_24_bits_is_a_parse_error(self):
+        """A tagged integer has 24 bits for the value (RFC 2868): a larger value is a parse error, not a value without its high byte."""
+        code, out = self.parse(1, "Tunnel-Type", 0xffffff)
+        self.assertEqual(code, 0, out)
+        code, out = self.parse(1, "Tunnel-Type", 0x1000000)
+        self.assertGreater(code, 0, out)
+        self.assertIn("RADIUS value 16777216 too large for tagged attribute Tunnel-Type", out)
+
+    def test_tag_on_an_attribute_without_tags_is_a_parse_error(self):
+        """A tag on an address or time attribute is a parse error: the reply cannot hold it."""
+        for attribute, value in (("Framed-IP-Address", "10.0.0.1"), ("Framed-IPv6-Address", "2001:db8::1"), ("Event-Timestamp", "1")):
+            with self.subTest(attribute=attribute):
+                code, out = self.parse(3, attribute, value)
+                self.assertGreater(code, 0, out)
+                self.assertIn("RADIUS attribute %s cannot have a tag" % attribute, out)
 
     def test_tag_out_of_range_is_a_parse_error(self):
         """A tag of 0 or above 31 is a parse error; a tag from 1 to 31 is accepted."""

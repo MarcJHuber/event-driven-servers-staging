@@ -7268,20 +7268,27 @@ static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int 
 	    }
 	    if (!attr)
 		parse_error(sym, "RADIUS attribute %s not recognized", sym->buf);
+	    // RFC 2868 has tags for string and integer attributes only
+	    if (tag && attr->type != S_string_keyword && attr->type != S_integer && attr->type != S_enum)
+		parse_error(sym, "RADIUS attribute %s cannot have a tag", attr->name.txt);
 	    sym_get(sym);
 	    parse(sym, S_rightsquarebra);
 	    parse(sym, S_equal);
-	    struct rad_dict_val *val = NULL;
 	    union rad_action_union u;
-	    if (attr->val && (attr->type == S_integer || attr->type == S_time || attr->type == S_enum) && !isdigit(*sym->buf)) {
-		val = rad_dict_val_lookup_by_name(attr, sym->buf);
-		if (!val)
-		    parse_error(sym, "RADIUS value '%s' not found (attribute: %s)", sym->buf, attr->name.txt);
-		u.u = htonl(val->id);
-		m->b.v = (void *) new_rad_action(mem, attr, tag, &u, NULL);
-		sym_get(sym);
-	    } else if (attr->type == S_integer || attr->type == S_time || attr->type == S_enum) {
-		u.u = htonl(parse_uint(sym));
+	    if (attr->type == S_integer || attr->type == S_time || attr->type == S_enum) {
+		u_int v;
+		if (attr->val && !isdigit(*sym->buf)) {
+		    struct rad_dict_val *val = rad_dict_val_lookup_by_name(attr, sym->buf);
+		    if (!val)
+			parse_error(sym, "RADIUS value '%s' not found (attribute: %s)", sym->buf, attr->name.txt);
+		    v = val->id;
+		    sym_get(sym);
+		} else
+		    v = parse_uint(sym);
+		// the tag is the high byte of a tagged integer
+		if (tag && v > 0xffffff)
+		    parse_error(sym, "RADIUS value %u too large for tagged attribute %s (maximum 16777215)", v, attr->name.txt);
+		u.u = htonl(v);
 		m->b.v = (void *) new_rad_action(mem, attr, tag, &u, NULL);
 	    } else if (attr->type == S_ipv4addr || attr->type == S_ipaddr || attr->type == S_address) {
 		if (1 == inet_pton(AF_INET, sym->buf, &u.ipv4)) {
