@@ -53,7 +53,7 @@ while ($in = <>) {
 	}
 	if (!defined $V[AV_A_USER]){
 		$V[AV_A_USER_RESPONSE] = "User not set.";
-		goto fatal;
+		goto fail;
 	}
 	if ($V[AV_A_TACTYPE] ne AV_V_TACTYPE_HOST) {
 		$result = MAVIS_DOWN;

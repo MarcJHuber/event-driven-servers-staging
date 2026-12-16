@@ -609,7 +609,7 @@ while ($in = <>) {
 	}
 	if (!defined $V[AV_A_USER]){
 		$V[AV_A_USER_RESPONSE] = "User not set.";
-		goto fatal;
+		goto fail;
 	}
 	my $tactype = $V[AV_A_TACTYPE] // "";
 	# this module checks only AUTH and CHPW and answers INFO: the next module, if any, decides; the result stays
@@ -624,11 +624,11 @@ while ($in = <>) {
 	}
 	if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH && !defined $V[AV_A_PASSWORD]){
 		$V[AV_A_USER_RESPONSE] = "Password not set.";
-		goto fatal;
+		goto fail;
 	}
 	if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW && (!defined $V[AV_A_PASSWORD]||!defined $V[AV_A_PASSWORD_NEW])){
 		$V[AV_A_USER_RESPONSE] = "Old or new password not set";
-		goto fatal;
+		goto fail;
 	}
 	# Net::LDAP refuses a bind with an empty password (an anonymous bind): a wrong password, not a backend error
 	if (!$flag_authorize_only && ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH || $V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW)

@@ -2910,8 +2910,7 @@ class LdapPasswordStateTests:
         slapd = self.password_state_slapd()
         state = {"53": "1", "35": "86400"}
         self.assert_answers(slapd, (
-            ("no password", {"4": "alice", "49": "AUTH", **state}, "ERR" if isinstance(self, LdapPerl) else "NAK", None,
-             None),
+            ("no password", {"4": "alice", "49": "AUTH", **state}, "NAK", None, None),
             ("unknown user", {"4": "nobody", "8": "nobodypw", "49": "AUTH", **state},
              "NAK" if isinstance(self, LdapMt) else "NFD", None, None),
             ("wrong password", {"4": "alice", "8": "wrong", "49": "AUTH", **state}, "NAK", None, None),

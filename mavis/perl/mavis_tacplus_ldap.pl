@@ -469,7 +469,7 @@ while ($in = <>) {
 	}
 	if (!defined $V[AV_A_USER]){
 		$V[AV_A_USER_RESPONSE] = "User not set.";
-		goto fatal;
+		goto fail;
 	}
 	if ($V[AV_A_USER] =~ /\(|\)|,|\||&|=|\*/){
 		# a user name that this module cannot look up: the next module, if any, decides
@@ -477,11 +477,22 @@ while ($in = <>) {
 	}
 	if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH && !defined $V[AV_A_PASSWORD]){
 		$V[AV_A_USER_RESPONSE] = "Password not set.";
-		goto fatal;
+		goto fail;
 	}
 	if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW && (!defined $V[AV_A_PASSWORD]||!defined $V[AV_A_PASSWORD_NEW])){
 		$V[AV_A_USER_RESPONSE] = "Old or new password not set";
-		goto fatal;
+		goto fail;
+	}
+	# Net::LDAP refuses a bind with an empty password (an anonymous bind): a wrong password, not a backend error
+	if (!defined($flag_authorize_only) && ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH || $V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW)
+	    && $V[AV_A_PASSWORD] eq '') {
+		$V[AV_A_USER_RESPONSE] = "Password not set.";
+		goto fail;
+	}
+	# an empty new password: the password modify operation would let the server choose one (RFC 3062)
+	if (!defined($flag_authorize_only) && $V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW && $V[AV_A_PASSWORD_NEW] eq '') {
+		$V[AV_A_USER_RESPONSE] = "New password not set.";
+		goto fail;
 	}
 
 	if ($ldap) {

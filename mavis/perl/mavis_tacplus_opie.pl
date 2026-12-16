@@ -52,7 +52,7 @@ while ($in = <>) {
 	}
 	elsif (!defined $V[AV_A_USER]){
 		$V[AV_A_USER_RESPONSE] = "User not set.";
-		$V[AV_A_RESULT] = AV_V_RESULT_ERROR;
+		$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
 		$result = MAVIS_FINAL;
 	}
 	elsif ($V[AV_A_USER] !~ /[-0-9a-z_]+/i){
@@ -63,13 +63,13 @@ while ($in = <>) {
 	elsif ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH &&
 		!defined $V[AV_A_PASSWORD]){
 		$V[AV_A_USER_RESPONSE] = "Password not set.";
-		$V[AV_A_RESULT] = AV_V_RESULT_ERROR;
+		$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
 		$result = MAVIS_FINAL;
 	}
 	elsif ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW &&
 		(!defined $V[AV_A_PASSWORD]||!defined $V[AV_A_PASSWORD_NEW])){
 		$V[AV_A_USER_RESPONSE] = "Old or new password not set";
-		$V[AV_A_RESULT] = AV_V_RESULT_ERROR;
+		$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
 		$result = MAVIS_FINAL;
 	}
 	else {

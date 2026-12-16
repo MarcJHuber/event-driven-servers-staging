@@ -7,6 +7,9 @@ before any connection to a server, so each test runs the installed
 script with one request on stdin. mavis_tacplus_opie.pl gets a fake
 Authen::OPIE (no distribution packages it), as the check comes before
 the module does anything.
+
+A request without a user name, or without the password that its type
+needs, is a client error: the back-ends answer FAIL, not ERROR.
 """
 
 import os
@@ -16,7 +19,7 @@ import sys
 import tempfile
 import unittest
 
-from tactest import prefix
+from tactest import SOURCE, prefix
 
 LIB = os.path.join(prefix(), "lib", "mavis")
 PERL = shutil.which("perl") or "/usr/bin/perl"
@@ -72,6 +75,72 @@ class PerlUserCheck(unittest.TestCase):
         """mavis_tacplus_sms.pl does not answer INFO: it gives it on with the earlier result, also for such a name."""
         av, result, err = answer("mavis_tacplus_sms.pl", {}, "@", tactype="INFO")
         self.assertEqual((av.get("6"), result), ("ACK", "16"), (av, err))
+
+
+# script, environment, the request types that it checks; a request without a user name, password (AUTH) or new
+# password (CHPW) is a client error: FAIL, not ERROR (which starts the fallback period of the daemon)
+MISSING = (
+    ("mavis_tacplus-ng_ldap.pl", {}, ("AUTH", "CHPW")),
+    ("mavis_tacplus_ldap.pl", {"LDAP_HOSTS": "ldap://127.0.0.1:1"}, ("AUTH", "CHPW")),
+    ("mavis_ldap_authonly.pl", {}, ("AUTH",)),
+    ("mavis_tacplus_passwd.pl", {}, ("AUTH", "CHPW")),
+    ("mavis_tacplus_radius.pl", {"RADIUS_DICTIONARY": os.devnull}, ("AUTH",)),
+    ("mavis_tacplus_opie.pl", {}, ("AUTH", "CHPW")),
+    ("mavis_tacplus_sms.pl", {}, ("AUTH",)),
+    ("mavis_tacplus_shadow.pl", {"SHADOWFILE": os.devnull}, ("AUTH", "CHPW")),
+    ("mavis_tacplus-ng-demo-database.pl", {}, ("AUTH", "CHPW")),
+    ("mavis_tacplus-ng-demo-host.pl", {}, ()),
+    ("mavis_tacplus-ng-demo-mfa.pl", {}, ()),
+    ("mavis_tacplus-ng-demo-chap.pl", {}, ()),
+    ("mavis_tacplus-ng_ntlmauth.pl", {}, ()),
+)
+# the LDAP scripts refuse an empty password before they connect: Net::LDAP refuses the bind
+EMPTY_PASSWORD = ("mavis_tacplus-ng_ldap.pl", "mavis_tacplus_ldap.pl", "mavis_ldap_authonly.pl")
+
+
+def script_answer(script, env, request, lib):
+    """answer() for a request of key-value pairs; a script that the installation does not have runs from the source.
+
+    -MMavis: the Mavis.pm of the source tree, not one in the directory of "use lib" in the script.
+    """
+    text = "".join(f"{k} {v}\n" for k, v in request.items()) + "=\n"
+    if os.path.isfile(os.path.join(LIB, script)):
+        argv, lib = [PERL, os.path.join(LIB, script)], LIB + os.pathsep + lib
+    else:
+        source = os.path.join(SOURCE, "mavis", "perl")
+        argv = [PERL, "-I" + source, "-MMavis", os.path.join(source, script)]
+    p = subprocess.run(argv, input=text.encode(), capture_output=True, timeout=30,
+                       env=dict(os.environ, PERL5LIB=lib, **env), check=False)
+    out, err = p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+    if "\n=" not in "\n" + out and any(m in err for m in MISSING_MODULE):
+        raise unittest.SkipTest(f"{script}: a Perl module is missing")
+    lines = out.splitlines()
+    av = dict(line.split(" ", 1) for line in lines if " " in line and not line.startswith("="))
+    return av, next((line[1:] for line in lines if line.startswith("=")), None), err
+
+
+class PerlMissingAttributes(unittest.TestCase):
+    """The daemon always sends the user name, and the password with AUTH and CHPW; other MAVIS clients may not."""
+
+    def test_missing_attributes_fail(self):
+        with tempfile.TemporaryDirectory() as fake:
+            os.makedirs(os.path.join(fake, "Authen"))
+            with open(os.path.join(fake, "Authen", "OPIE.pm"), "w") as f:
+                f.write("package Authen::OPIE;\nuse Exporter 'import';\nour @EXPORT_OK = qw(opie_challenge opie_verify);\n"
+                        "sub opie_challenge { 'otp-md5 99 fake' }\nsub opie_verify { 1 }\n1;\n")
+            for script, env, checks in MISSING:
+                tactype = "MFA" if "mfa" in script else "AUTH"
+                requests = [("user", {"0": "TACPLUS", "8": "pw", "49": tactype})]
+                if "AUTH" in checks:
+                    requests.append(("password", {"0": "TACPLUS", "4": "alice", "49": "AUTH"}))
+                if "CHPW" in checks:  # "demo": the demo database checks the password before the new password
+                    requests.append(("new password", {"0": "TACPLUS", "4": "alice", "8": "demo", "49": "CHPW"}))
+                if script in EMPTY_PASSWORD:
+                    requests.append(("empty password", {"0": "TACPLUS", "4": "alice", "8": "", "49": "AUTH"}))
+                for missing, request in requests:
+                    with self.subTest(script=script, missing=missing):
+                        av, result, err = script_answer(script, env, request, fake)
+                        self.assertEqual((av.get("6"), result), ("NAK", "0"), (av, err))
 
 
 @unittest.skipUnless(os.path.isfile(os.path.join(LIB, "mavis.py")), "the installation has no Python back-ends")

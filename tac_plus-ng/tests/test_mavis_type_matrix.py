@@ -533,6 +533,13 @@ class Matrix:
                 self.assertEqual(r.status_name, "FAIL", r)
                 self.assertIn(self.row.denied, r.server_msg)
 
+    def test_empty_password(self):
+        """PAP with an empty password: FAIL, and the back-end answers FAIL, not ERROR (the fallback-only user fails)."""
+        d = self.start(REQUESTS["AUTH"][0] + FALLBACK_USER, stub=False)
+        with d.connect() as c:
+            self.assertEqual(c.pap(self.user, "").status_name, "FAIL")
+        self.assert_no_fallback(d)
+
     def test_empty_user_name_enable(self):
         """An enable request without a user name: INFO for an empty user name, no ERROR."""
         d = self.start(REQUESTS["AUTH"][0] + "\tenable 15 = login\n" + FALLBACK_USER, stub=False)

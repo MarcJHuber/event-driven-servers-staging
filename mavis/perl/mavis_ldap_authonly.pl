@@ -131,7 +131,7 @@ while ($in = <>) {
 
 	if (!defined $V[AV_A_USER]){
 		$V[AV_A_USER_RESPONSE] = "User not set.";
-		goto fatal;
+		goto fail;
 	}
 	# TACACS+: this module checks only AUTH requests, the next module, if any, checks the others; the result stays
 	if (defined $V[AV_A_TYPE] && $V[AV_A_TYPE] eq AV_V_TYPE_TACPLUS
@@ -146,8 +146,17 @@ while ($in = <>) {
 		goto bye;
 	}
 	if (!defined $V[AV_A_PASSWORD]){
+		if (defined $V[AV_A_TYPE] && $V[AV_A_TYPE] eq AV_V_TYPE_TACPLUS && $V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH) {
+			$V[AV_A_USER_RESPONSE] = "Password not set.";
+			goto fail;
+		}
 		$result = MAVIS_DOWN;
 		goto bye;
+	}
+	# Net::LDAP refuses a bind with an empty password (an anonymous bind): a wrong password, not a backend error
+	if ($V[AV_A_PASSWORD] eq '') {
+		$V[AV_A_USER_RESPONSE] = "Password not set.";
+		goto fail;
 	}
 
 	if ($ldap) {
@@ -240,6 +249,11 @@ while ($in = <>) {
 		$result = MAVIS_DOWN;
 	}
 
+	goto bye;
+
+fail:
+	$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
+	$result = MAVIS_FINAL;
 	goto bye;
 
 fatal:
