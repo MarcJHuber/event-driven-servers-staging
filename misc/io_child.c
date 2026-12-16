@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <sysexits.h>
 #include <sys/types.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #ifdef __linux__
 #include <dirent.h>
@@ -138,6 +139,10 @@ void io_child_closefrom(int lowfd)
     long max = sysconf(_SC_OPEN_MAX);
     if (max < 0)
 	max = getdtablesize();
+    struct rlimit rlim;
+    // an fd above the soft limit stays open when the limit went down after the fd was opened (select in io_init())
+    if (!getrlimit(RLIMIT_NOFILE, &rlim) && rlim.rlim_max != RLIM_INFINITY && rlim.rlim_max > (rlim_t) max)
+	max = (long) rlim.rlim_max;
     for (long fd = lowfd; fd < max; fd++)
 	close((int) fd);
 }
