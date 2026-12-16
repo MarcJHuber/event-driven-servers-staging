@@ -2254,15 +2254,16 @@ static int dtls_ver_ok(u_int ver, u_char v)
 }
 
 #define TLS_PEEK_LEN 6		// what accept_control_check_tls() reads of a record
+#define DTLS13_MIN_RECORD (1 + 1 + 16)	// the shortest DTLS 1.3 ciphertext record: header byte, sequence number, 16 bytes (RFC 9147 4.2.3)
 
 // 0x16 (handshake) or 0x17 (application data): a DTLS record of one of the versions, else 0
 // A ClientHello can have the DTLS 1.0 record version for any DTLS version (RFC 6347 4.1).
 static int dtls_record_type(u_int versions, u_char *buf, size_t len)
 {
 #ifdef DTLS1_3_VERSION
-    // DTLSv1.3: Just have the first byte for checking ...
-    if ((len > 0 && (buf[0] & 0xE0) == 0x20) && dtls_ver_ok(versions, DTLS1_3_VERSION & 0xff))
-	return 0x20;
+    // a DTLS 1.3 unified header (RFC 9147 4) is for encrypted records only: application data, as 0x17
+    if (len >= DTLS13_MIN_RECORD && (buf[0] & 0xe0) == 0x20 && dtls_ver_ok(versions, DTLS1_3_VERSION & 0xff))
+	return 0x17;
 #endif
     if (len < TLS_PEEK_LEN || (buf[0] != 0x16 && buf[0] != 0x17) || buf[1] != 0xfe)
 	return 0;
@@ -2424,9 +2425,10 @@ static int tls_hello_wait(struct context *ctx, u_char *buf, ssize_t buf_len)
 #ifdef WITH_SSL
 static void accept_control_check_tls(struct context *ctx, int cur __attribute__((unused)))
 {
-    u_char tmp[TLS_PEEK_LEN];
-    if (recv_inject(ctx, tmp, sizeof(tmp), MSG_PEEK, NULL) == (ssize_t) sizeof(tmp)) {
-	int dtls = ctx->udp ? dtls_record_type(ctx->tls_versions, tmp, sizeof(tmp)) : 0;
+    u_char tmp[DTLS13_MIN_RECORD];	// TCP reads TLS_PEEK_LEN bytes of it
+    ssize_t len = recv_inject(ctx, tmp, ctx->udp ? sizeof(tmp) : TLS_PEEK_LEN, MSG_PEEK, NULL);
+    if (len >= TLS_PEEK_LEN) {
+	int dtls = ctx->udp ? dtls_record_type(ctx->tls_versions, tmp, (size_t) len) : 0;
 	if (dtls == 0x17) {
 	    // DTLS Application Data, but we haven't seen the handshake, possibly due to a daemon
 	    // restart. Just return some junk data back , the peer is likely to retry with a new handshake.
@@ -2435,17 +2437,9 @@ static void accept_control_check_tls(struct context *ctx, int cur __attribute__(
 	    cleanup(ctx, ctx->sock);
 	    return;
 	}
-	if (ctx->tls_autodetect == TRISTATE_YES && (tmp[0] == 0x16
-#ifdef DTLS1_3_VERSION
-								 || (tmp[0] & 0xE0) == 0x20
-#endif
-	)) {
+	if (ctx->tls_autodetect == TRISTATE_YES && tmp[0] == 0x16) {	// a DTLS 1.3 record with a unified header is 0x17 above
 	    if (ctx->udp)
-		ctx->use_dtls = (dtls == 0x16
-#ifdef DTLS1_3_VERSION
-					      || dtls == 0x20
-#endif
-			        ) ? BISTATE_YES : BISTATE_NO;
+		ctx->use_dtls = (dtls == 0x16) ? BISTATE_YES : BISTATE_NO;
 	    else
 		ctx->use_tls = (tls_hello_record_version_ok(tmp + 1) && tmp[5] == 1) ? BISTATE_YES : BISTATE_NO;
 	}

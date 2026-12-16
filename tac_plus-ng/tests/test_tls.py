@@ -1285,7 +1285,41 @@ class RadiusDtlsAutoDetect(RadiusOverDtls):
         self.assertDatagramsKeepTheConnection(self.CONFIG, (
             ("handshake of no DTLS version", b"\x16\xfe\x01" + bytes(17)),
             ("application data of no DTLS version", b"\x17\xfe\x01" + bytes(17)),
-            ("shorter than the header check", b"\x16\xfe\xfd\x00\x00")))
+            ("shorter than the header check", b"\x16\xfe\xfd\x00\x00"),
+            # the first byte of a DTLS 1.3 unified header (RFC 9147 4), too short for a record
+            ("unified header byte only", b"\x20"),
+            ("unified header byte and 1 byte", b"\x20\x00"),
+            ("text that starts with a digit", b"0123456789")))
+
+    @needs_loopback_net
+    @needs_udp_diag
+    def test_encrypted_record_without_a_handshake_gets_the_junk_answer(self):
+        """Application data of DTLS 1.2, or a DTLS 1.3 record with the unified header: the daemon has no session for it.
+
+        accept_control_check_tls() answers with 128 zero bytes and ends the context: the client starts a new handshake.
+        """
+        d = self.start_daemon(self.CONFIG, udp=True, listen=self.LISTEN)
+        # DTLS 1.2: type, version, epoch and sequence number (8 bytes), length (RFC 6347 4.1)
+        records = [("DTLS 1.2 application data", b"\x17\xfe\xfd" + bytes(8) + b"\x00\x20" + bytes(32))]
+        if "dtls1.3" in features():
+            records.append(("DTLS 1.3 unified header", b"\x2e" + bytes(2) + b"\x00\x20" + bytes(32)))
+        for name, record in records:
+            with self.subTest(name):
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                self.addCleanup(s.close)
+                s.bind(("127.0.0.9", 0))
+                s.connect((d.address, d.ports["dtls"]))
+                s.settimeout(5.0)
+                s.send(record)
+                try:
+                    answer = s.recv(65536)
+                except socket.timeout:
+                    answer = None
+                self.assertEqual(answer, bytes(128))
+                deadline = time.monotonic() + 5.0
+                while s.getsockname() in {r for r, _ in udp_sockets(d.address, d.ports["dtls"])}:
+                    self.assertLess(time.monotonic(), deadline, "the context of the record stays")
+                    select.select([], [], [], 0.05)
 
 
 class RadiusDtlsRealmAutoDetect(RadiusDtlsAutoDetect):
