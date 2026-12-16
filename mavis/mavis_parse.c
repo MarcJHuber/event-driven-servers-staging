@@ -2928,11 +2928,13 @@ void mavis_script_parse(mavis_ctx *mcx, mem_t *mem, struct sym *sym)
 
 enum token mavis_script_eval(mavis_ctx *mcx, av_ctx *ac, struct mavis_action *m)
 {
-    // a script cannot decide on a malformed list: the answer is a FAIL and the script ends here
+    // a script cannot decide on a malformed list: av_list_refuse() refuses the answer, and the script does not run
     int a = av_lists_check(ac);
     if (a > -1) {
 	av_list_refuse(ac, a, mcx->identifier);
-	return S_return;
+	// a refused ERR answer goes on through the module, as each backend error
+	char *r = av_get(ac, AV_A_RESULT);
+	return (r && !strcmp(r, AV_V_RESULT_ERROR)) ? S_unknown : S_return;
     }
 #ifdef WITH_PCRE2
     pcre_res = 0;

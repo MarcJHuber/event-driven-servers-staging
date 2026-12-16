@@ -407,7 +407,7 @@ class ModuleScriptOnMalformedList(TacPlusTestCase):
 
 
 class GroupsFilterOnMalformedList(TacPlusTestCase):
-    """The groups module and a malformed TACMEMBER: libmavis fails the answer, also for tac_plus."""
+    """The groups module and a malformed TACMEMBER: libmavis refuses the answer, also for tac_plus."""
 
     CONFIG = """
 	mavis module = groups {
@@ -428,6 +428,14 @@ class GroupsFilterOnMalformedList(TacPlusTestCase):
         self.assertEqual(self.connect().author("carol", ["service=shell", "cmd="]).status_name, "PASS_ADD")
         stub.set(users={"dave": {"password": "pw", "member": '"guest",\n"blocked"'}})
         self.assertEqual(self.connect().author("dave", ["service=shell", "cmd="]).status_name, "FAIL")
+
+    def test_backend_error(self):
+        """libmavis keeps an ERR answer with a malformed TACMEMBER as ERR."""
+        Stub(self.daemon).set(users={"erin": {"password": "pw", "non_ack": {"member": '"guest",\n"blocked"'}}},
+                              result={"erin": "ERROR"})
+        r = self.connect().pap("erin", "pw")
+        # an ACK answer with a malformed list is an ERROR too, with this message
+        self.assertEqual((r.status_name, r.server_msg.find("parsing your user profile")), ("ERROR", -1), r)
 
 
 BACKSLASH_GID = 4243
@@ -989,3 +997,4 @@ class PosixRegexSize(TacPlusTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

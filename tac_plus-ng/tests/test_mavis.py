@@ -48,8 +48,8 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, config, crypto, detect, features, 
-                     needs_loopback_net, prefix, run_with_group_db, tacacs)
+from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, Syslog, config, crypto, detect, features, 
+                     needs_loopback_net, needs_syslog, prefix, run_with_group_db, syslog_outside, tacacs)
 from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers, scratch_dir
 from test_radius import DICTIONARY, NAS, SECRET
 from test_random import mschapv2_request
@@ -2555,6 +2555,121 @@ class MalformedListOfANonAckAnswer(DaemonTestCase):
             self.assertEqual(c.ascii_login("alice", "pw").status_name, "ERROR")
         line = d.wait_log("memberof", "alice memberof=").splitlines()[-1]
         self.assertTrue(line.endswith(' alice memberof=["cn=staff,dc=example"]'), line)
+
+
+class LibmavisRefusesAMalformedList(DaemonTestCase):
+    """libmavis refuses an answer with a malformed list for the groups module and a script: an ERR answer stays ERR."""
+
+    CONFIG = None
+    GROUPS = """
+	mavis module = groups {
+		groups filter = /^ops$$/
+		memberof filter = /staff/
+	}
+"""
+    # a NAK shows that the script ran: each ERR answer of these tests has a malformed list
+    SCRIPT = r"""
+		script out {
+			if ($$MEMBEROF =~ /staff/ || $$TACMEMBER =~ /ops/ || $$RESULT == ERR) { set $$RESULT = NAK }
+		}"""
+    CHAINS = {"groups": GROUPS + Stub.module(childs=(1, 1)), "script": Stub.module(childs=(1, 1), script=SCRIPT)}
+    MALFORMED = ({"member": '"ops",'}, {"memberof": '"cn=staff,dc=example" "cn=x,dc=example"'})
+    # an ACK shows that the script ran: tacinfo_cache keeps the answer
+    ACK_CHAINS = {"groups": CHAINS["groups"], "script": Stub.module(childs=(1, 1), script=r"""
+		script out {
+			if ($$MEMBEROF =~ /./ || $$TACMEMBER =~ /./) { set $$RESULT = ACK }
+		}""")}
+
+    def test_backend_error_lets_the_fallback_user_in(self):
+        # the realm keeps the backend failure for 60 s: a daemon for each answer
+        for chain, module in self.CHAINS.items():
+            for attributes in self.MALFORMED:
+                with self.subTest(chain=chain, attributes=attributes):
+                    d = self.start_daemon(Fallback.POLICY.replace(Stub.module(childs=(1, 1)), module, 1))
+                    stub = Stub(d)
+                    stub.set(users={"alice": {"password": "pw", "non_ack": attributes}}, result={"*": "ERROR"})
+                    with d.connect() as c:
+                        self.assertEqual(c.ascii_login("alice", "pw").status_name, "FAIL")
+                        self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS")
+                    self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("alice", "ERROR")])
+
+    def test_only_the_result(self):
+        """tac_plus-ng finds the list malformed: it does not use the user response of the answer."""
+        for chain, module in self.CHAINS.items():
+            with self.subTest(chain=chain):
+                d = self.start_daemon(module + BACKEND + PERMIT)
+                Stub(d).set(users={"alice": {"password": "pw", "non_ack": self.MALFORMED[0]}}, result={"alice": "ERROR"},
+                            message="from the answer")
+                with d.connect() as c:
+                    self.assertEqual(c.ascii_login("alice", "pw").status_name, "ERROR")
+                # an authorization reply starts with the user response
+                r = d.connect().author("alice", ["service=shell", "cmd="])
+                self.assertEqual(r.status_name, "ERROR", r)
+                self.assertNotIn("from the answer", r.server_msg)
+
+    def test_error_module_counts_it(self):
+        """A script of the error module does not run on the refused ERR answer, but the module counts the answer."""
+        module = """
+	mavis module = error {
+		file = "$tmp/errors"
+		threshold = 2
+		script interim { skip }
+	}
+""" + Stub.module(childs=(1, 1))
+        d = self.start_daemon(Fallback.POLICY.replace(Stub.module(childs=(1, 1)), module, 1))
+        Stub(d).set(users={"alice": {"password": "pw", "non_ack": self.MALFORMED[0]}}, result={"*": "ERROR"})
+        # the first backend error is a FAIL, the second one is not
+        for rescue in ("FAIL", "PASS"):
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+                self.assertEqual(c.pap("rescue", "rescuepw").status_name, rescue)
+
+    @needs_loopback_net
+    def test_ack_answer_is_refused(self):
+        """An ACK answer with a malformed list is a NAK: the tacinfo_cache module does not keep it, and
+        "permit if-authenticated" does not apply to it."""
+        for chain, module in self.ACK_CHAINS.items():
+            with self.subTest(chain=chain):
+                cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+                self.addCleanup(shutil.rmtree, cache)
+                d = self.start_daemon('\tmavis module = tacinfo_cache { directory = "%s" }\n' % cache + module
+                                      + FAIL_CLOSED_POLICY)
+                stub = Stub(d)
+                # it applies to a user that the backend does not know
+                self.assertEqual(d.connect(source="127.0.10.1").author("nobody", ["service=shell", "cmd="],
+                                                                      authen_method=5).status_name, "PASS_ADD")
+                for attributes in self.MALFORMED:
+                    stub.set(users={"bob": dict(password="pw", **attributes)})
+                    self.assertEqual(d.connect().ascii_login("bob", "pw").status_name, "FAIL")
+                    r = d.connect(source="127.0.10.1").author("bob", ["service=shell", "cmd="], authen_method=5)
+                    self.assertEqual(r.status_name, "FAIL", attributes)
+                self.assertEqual([f for _, _, files in os.walk(cache) for f in files], [])
+
+    @needs_syslog
+    @unittest.skipIf(os.environ.get("TACTEST_DEBUG"), "with a debug mask, the worker logs to stderr")
+    def test_logged_once(self):
+        """The groups module and a script both refuse the ERR answer: libmavis logs each malformed list once, also a
+        list that is a LF (the backend sends it as a CR)."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        d = self.start_daemon(self.GROUPS + Stub.module(childs=(1, 1), script=self.SCRIPT) + BACKEND + PERMIT)
+        users = {"alice": dict(**self.MALFORMED[0], **self.MALFORMED[1]), "bob": {"member": "\n", "memberof": "\n"}}
+        Stub(d).set(users={u: {"password": "pw", "non_ack": lists} for u, lists in users.items()},
+                    result={"*": "ERROR"})
+        for user in users:
+            with self.subTest(user=user):
+                with d.connect() as c:
+                    self.assertEqual(c.ascii_login(user, "pw").status_name, "ERROR")
+                # the worker logs the result after each line of libmavis
+                result = b"result for user %s is ERR" % user.encode()
+                deadline = time.monotonic() + 5
+                while not any(result in m for m in log.messages) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(any(result in m for m in log.messages), log.messages)
+                for attribute in (b"TACMEMBER", b"MEMBEROF"):
+                    text = b"%s of user %s is malformed, the answer stays a backend error" % (attribute, user.encode())
+                    self.assertEqual(sum(text in m for m in log.messages), 1, log.messages)
 
 
 class MalformedMemberofMfa(DaemonTestCase):

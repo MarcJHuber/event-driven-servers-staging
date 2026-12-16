@@ -379,8 +379,10 @@ void av_list_append(av_ctx *ac, int av_attribute, char *value)
     free(s);
 }
 
-// The list in av_attribute is malformed: the answer is a FAIL, so that no reader uses it (logged once)
-void av_list_refuse(av_ctx *ac, int av_attribute, char *who)
+static int av_lists[] = { AV_A_MEMBEROF, AV_A_TACMEMBER, AV_A_SSHKEY, AV_A_SSHKEYHASH, AV_A_SSHKEYID, -1 };
+
+// The answer is a FAIL because of the malformed list in av_attribute (logged once)
+static void av_list_fail(av_ctx *ac, int av_attribute, char *who)
 {
     char *r = av_get(ac, AV_A_RESULT);
     if (!r || strcmp(r, AV_V_RESULT_FAIL)) {
@@ -389,11 +391,30 @@ void av_list_refuse(av_ctx *ac, int av_attribute, char *who)
     }
 }
 
-// Make the list in av_attribute malformed and the answer a FAIL; a list never has a LF, so its readers refuse it too
+// The list in av_attribute is malformed, so that no reader uses it (each list logged once): an ERR answer stays a
+// backend error with each malformed list as "\r" (a wire value has no CR), another answer is a FAIL
+void av_list_refuse(av_ctx *ac, int av_attribute, char *who)
+{
+    char *r = av_get(ac, AV_A_RESULT);
+    if (!r || strcmp(r, AV_V_RESULT_ERROR)) {
+	av_list_fail(ac, av_attribute, who);
+	return;
+    }
+    for (int i = 0; av_lists[i] > -1; i++) {
+	char *v = av_get(ac, av_lists[i]);
+	if (v && strcmp(v, "\r") && av_list_check(v, av_lists[i] == AV_A_MEMBEROF)) {
+	    logmsg("%s: %s of user %s is malformed, the answer stays a backend error", who, av_char[av_lists[i]].name, av_get(ac, AV_A_USER));
+	    av_set(ac, av_lists[i], "\r");
+	}
+    }
+}
+
+// Make the list in av_attribute malformed and the answer a FAIL, also an ERR answer; a list never has a LF, so its
+// readers refuse it too
 void av_list_set_malformed(av_ctx *ac, int av_attribute, char *who)
 {
     av_set(ac, av_attribute, "\n");
-    av_list_refuse(ac, av_attribute, who);
+    av_list_fail(ac, av_attribute, who);
 }
 
 // Decode the line "<attribute> <value>" (it ends at its NUL) into ac, when ac and set allow; a CR of the value is a
@@ -497,8 +518,6 @@ int av_list_next(char **list, char **value, int *quoted)
     *list = s;
     return 1;
 }
-
-static int av_lists[] = { AV_A_MEMBEROF, AV_A_TACMEMBER, AV_A_SSHKEY, AV_A_SSHKEYHASH, AV_A_SSHKEYID, -1 };
 
 // 1 for the attributes in the list format
 int av_list_attribute(int av_attribute)
