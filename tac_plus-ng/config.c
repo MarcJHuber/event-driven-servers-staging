@@ -3297,8 +3297,11 @@ static char *user_profile_key(tac_session *session, size_t *key_len)
 	return NULL;
     str_t priv_lvl = { .txt = (char *) &session->priv_lvl, .len = sizeof(session->priv_lvl) };
     str_t host = { .txt = (char *) &session->host, .len = sizeof(session->host) };
+    // a rewrite in the ruleset changes the user name only if no device script did
+    char rewritten = session->username_rewritten;
+    str_t rewritten_s = { .txt = &rewritten, .len = 1 };
     str_t *f[] = { &session->user->name, &session->username, &session->username_orig, &session->nac_addr_ascii, &session->port,
-	&session->nac_dns_name, &session->ctx->device_dns_name, &host, &priv_lvl, &session->service, &session->protocol,
+	&rewritten_s, &session->nac_dns_name, &session->ctx->device_dns_name, &host, &priv_lvl, &session->service, &session->protocol,
 	or_none(session->type), or_none(session->authen_action), or_none(session->authen_type), or_none(session->authen_service),
 	or_none(session->authen_method)
     };
@@ -3415,6 +3418,7 @@ static enum token lookup_user_profile(tac_session *session, char *key, size_t ke
 	    session->ctx->user_profile_cache[i].serial == session->user->serial) {
 	    if (session->ctx->user_profile_cache[i].valid_until >= io_now.tv_sec) {
 		session->profile = session->ctx->user_profile_cache[i].profile;
+		session->rulename = session->ctx->user_profile_cache[i].rulename;
 		if (session->ctx->user_profile_cache[i].motd_banner)
 		    session->motd_banner = session->ctx->user_profile_cache[i].motd_banner;
 		// the session now points into the users of the entry, too
@@ -3467,6 +3471,7 @@ static void cache_user_profile(tac_session *session, enum token res, char *key, 
     memcpy(session->ctx->user_profile_cache[j].key, key, key_len);
     session->ctx->user_profile_cache[j].key_len = key_len;
     session->ctx->user_profile_cache[j].profile = session->profile;
+    session->ctx->user_profile_cache[j].rulename = session->rulename;
     session->ctx->user_profile_cache[j].motd_banner = session->motd_banner;
     hold_cache_entry(&session->ctx->user_profile_cache[j], session);
     session->ctx->user_profile_cache[j].res = res;
@@ -3501,8 +3506,8 @@ static enum token eval_ruleset_r(tac_session *session, tac_realm *realm, int par
 	    switch (res) {
 	    case S_permit:
 	    case S_deny:
-		cache_user_profile(session, res, key, key_len);
 		session->rulename = &rule->acl.name;
+		cache_user_profile(session, res, key, key_len);
 		return res;
 	    default:;
 	    }

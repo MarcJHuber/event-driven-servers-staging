@@ -768,6 +768,7 @@ struct user_profile_cache {
     tac_user *motd_owner;
     tac_user *user;
     tac_profile *profile;
+    str_t *rulename;
     struct log_item *motd_banner;
     time_t valid_until;
     enum token res;

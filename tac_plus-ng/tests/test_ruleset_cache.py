@@ -12,6 +12,7 @@ from tactest import DaemonTestCase, Stub, features, needs_loopback_net
 from tactest.tacacs import AUTHEN_SVC_LOGIN, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_PAP
 from test_policy import HeldDnsServer
 from test_radius import DICTIONARY, NAS, SECRET
+from test_radius_callcheck import MAC, call_check
 
 AUTHEN_CHPASS = 2
 AUTHEN_METH_LOCAL = 5
@@ -84,6 +85,18 @@ class TacacsField(DaemonTestCase):
         with open(self.d.stderr_path, errors="replace") as f:
             self.assertEqual(f.read().count("cached: permit (profile: ok)"), 1)
 
+    def test_rule_name(self):
+        """A cache hit gives the profile acl the name of the rule, as the ruleset did."""
+        policy = TACACS.replace("rule {", "rule staff {").replace(
+            "profile ok {", 'profile ok { acl { if ("$${rule}" == staff) permit deny }')
+        d = self.start_daemon(policy % dict(script="profile = ok permit", profile="permit"), debug=512)
+        c = self.connect(source="127.0.0.10", daemon=d)
+        c.single_connect = True
+        for _ in range(2):
+            self.assertEqual(self.author(c), "PASS_ADD")
+        with open(d.stderr_path, errors="replace") as f:
+            self.assertEqual(f.read().count("cached: permit (profile: ok)"), 1)
+
     def test_authen_action(self):
         """A password change with the same password: the rule denies it after the login."""
         c = self.connection(permit_if("authen-action == login"), top=Stub.module() + "\tlogin backend = mavis chpass\n")
@@ -123,6 +136,7 @@ class TacacsField(DaemonTestCase):
         self.assertEqual(self.author(c, ["service=ppp", "protocol=ipv6"]), "FAIL")
 
     def test_type(self):
+        """An authentication and an authorization also differ in authen-action and authen-method."""
         c = self.connection(permit_if("type == authen"))
         self.assertEqual(c.ascii_login("alice", "pw").status_name, "PASS")
         self.assertEqual(self.author(c), "FAIL")
@@ -173,15 +187,18 @@ class TacacsField(DaemonTestCase):
             time.sleep(0.2)
         self.assertEqual(self.author(c), "FAIL")
 
-    def dns_connection(self, condition, name):
-        """The DNS server answers the reverse lookups only after the test released them; the requests wait 1 s."""
+    def dns_connection(self, condition, name, lookup):
+        """The DNS server answers the reverse lookups only after the test released them; the requests wait 1 s.
+
+        lookup: "client" or "device", the one reverse lookup of the daemon.
+        """
         server = HeldDnsServer(name)
         self.addCleanup(server.close)
         c = self.connection(permit_if(condition), top="""
 	dns servers = "127.0.0.1:%d"
-	dns reverse-lookup = yes
+	dns reverse-lookup %s = yes
 	dns timeout = 1
-""" % server.addr[1])
+""" % (server.addr[1], lookup))
         return c, server
 
     @unittest.skipUnless("ares" in features(), "the reverse lookup needs a build with c-ares")
@@ -190,7 +207,7 @@ class TacacsField(DaemonTestCase):
 
         A request whose lookup timed out keeps the client without a name for 10 s (cleanup_session()).
         """
-        c, server = self.dns_connection("nac-name == client.example", "client.example")
+        c, server = self.dns_connection("nac-name == client.example", "client.example", "client")
         self.assertEqual(self.author(c, rem_addr="192.0.2.7"), "FAIL")
         retry = time.monotonic() + 11.5
         server.release("7.2.0.192.in-addr.arpa")
@@ -200,7 +217,7 @@ class TacacsField(DaemonTestCase):
     @unittest.skipUnless("ares" in features(), "the reverse lookup needs a build with c-ares")
     def test_device_dns_name(self):
         """The first request has no name for the device; the second one has it."""
-        c, server = self.dns_connection("device.dnsname == nas.example", "nas.example")
+        c, server = self.dns_connection("device.dnsname == nas.example", "nas.example", "device")
         self.assertEqual(self.author(c), "FAIL")
         server.release("10.0.0.127.in-addr.arpa")
         self.assertEqual(self.author(c), "PASS_ADD")
@@ -239,6 +256,39 @@ class RadiusField(DaemonTestCase):
         client = self.client(permit_if("radius[NAS-Port-Type] == 15"))
         self.assertEqual(self.access(client, [(NAS_PORT_TYPE, struct.pack("!I", 15))]), "Access-Accept")
         self.assertEqual(self.access(client, [(NAS_PORT_TYPE, struct.pack("!I", 19))]), "Access-Reject")
+
+
+@needs_loopback_net
+class CallCheckRewrite(DaemonTestCase):
+    """MAB requests from one MAC with one User-Name on one RADIUS/TCP connection."""
+
+    CONFIG = None
+
+    def test_device_rewrite_flag(self):
+        """A device script rewrite of the first request stops the ruleset rewrite; the second request has none."""
+        d = self.start_daemon(f"""
+	include = "{DICTIONARY}"
+	rewrite same {{ rewrite /^112233445566$$/ 112233445566 }}
+	rewrite other {{ rewrite /^112233445566$$/ x }}
+	device radius-nas {{
+		address = {NAS}
+		key = tactest
+		radius.key = {SECRET}
+		script {{ if (radius[Called-Station-Id] == mark) rewrite user = same }}
+	}}
+	endpoint {MAC} {{ }}
+	profile ok {{ script {{ permit }} }}
+	ruleset {{
+		rule {{ script {{ rewrite user = other if (user == x) deny profile = ok permit }} }}
+	}}
+""")
+        client = self.radius(SECRET, daemon=d, source=NAS, tcp=True)
+        r = client.access_request("allowed", "allowed", attributes=[(6, struct.pack("!I", 10)), (31, MAC),
+                                                                    (CALLED_STATION_ID, "mark")],
+                                  message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        r = call_check(client, "allowed", "allowed", MAC)
+        self.assertEqual(r.code_name, "Access-Reject", r)
 
 
 if __name__ == "__main__":
