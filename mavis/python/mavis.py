@@ -98,6 +98,18 @@ MAVIS_TIMEOUT = 3
 
 import sys, os, re
 
+# the daemon gives the bytes of the client, which need not be UTF-8: each value keeps them, and the answer gives them back
+sys.stdin.reconfigure(errors="surrogateescape")
+sys.stdout.reconfigure(errors="surrogateescape")
+
+def is_utf8(value):
+	"""value (str) came as UTF-8 from the daemon."""
+	try:
+		value.encode()
+		return True
+	except UnicodeEncodeError:
+		return False
+
 # The list format of TACMEMBER, MEMBEROF and SSHKEY*, as av_add_quoted() of libmavis writes it: each value in
 # double quotes with a backslash before each double quote, joined by commas. A quoted value cannot have a CR, LF or
 # NUL, or end with a backslash. Then, as av_add_quoted() in ldapmavis-mt and quote_list() of Mavis.pm, a SSHKEY value

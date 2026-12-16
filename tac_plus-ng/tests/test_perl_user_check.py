@@ -161,6 +161,15 @@ class PythonUserCheck(unittest.TestCase):
         lines = p.stdout.decode("utf-8", "replace").splitlines()
         self.assertEqual(("6 NAK" in lines, lines[-1:]), (True, ["=0"]), (lines, p.stderr))
 
+    def test_values_that_are_not_utf8(self):
+        """The daemon gives the bytes of the client: a user name and a password that are not UTF-8 get an answer
+        with the same user name bytes, so the daemon finds its request."""
+        p = subprocess.run([sys.executable, os.path.join(LIB, "mavis_tacplus_demo.py")],
+                           input=b"0 TACPLUS\n4 x\xff\xfe\n8 p\xff\n49 AUTH\n=\n", capture_output=True, timeout=30,
+                           check=False, env=dict(os.environ, USERNAME="demo", PASSWORD="demo"))
+        lines = p.stdout.split(b"\n")
+        self.assertEqual((b"4 x\xff\xfe" in lines, lines[-2:]), (True, [b"=16", b""]), p)
+
 
 if __name__ == "__main__":
     unittest.main()
