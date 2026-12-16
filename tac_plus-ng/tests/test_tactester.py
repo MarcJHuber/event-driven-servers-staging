@@ -24,7 +24,15 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import SOURCE, DaemonTestCase, needs_loopback_net, radius, tactester, tls
+from tactest import (
+    SOURCE,
+    DaemonTestCase,
+    features,
+    needs_loopback_net,
+    radius,
+    tactester,
+    tls,
+)
 from tactest.daemon import binary, sanitizer_env
 from test_tls import PSK as TLS_PSK
 from test_tls import RADIUS_DEVICES, RADSEC, TLS_REALM, TlsTestCase, policy
@@ -270,6 +278,7 @@ class DropFirstDatagram:
 
 
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class RadiusDtlsPskDefaultCiphers(DaemonTestCase):
     """DTLS 1.2 PSK without "tls ciphers" on either side: the default TLS 1.2 lists share a PSK cipher."""
 
@@ -542,6 +551,7 @@ DTLS12_PSK_CIPHER = ("-cipher", "ECDHE-PSK-CHACHA20-POLY1305")
 
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
 @unittest.skipUnless({"-dtls1_2", "-psk", "-psk_identity", "-alpn", "-cipher", "-naccept"} <= S_SERVER_OPTIONS, "openssl s_server has no DTLS PSK")
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class Radius11DtlsPsk(unittest.TestCase):
     """radius.dtls with a PSK against "openssl s_server": DTLS 1.2 only, DTLS 1.2 and later with radius/1.1."""
 
@@ -586,6 +596,7 @@ class Radius11DtlsPsk(unittest.TestCase):
 @unittest.skipUnless({"-tls1_3", "-groups", "-ciphersuites", "-tlsextdebug", "-psk", "-psk_identity", "-nocert",
                       "-naccept"} <= S_SERVER_OPTIONS,
                      "openssl s_server has no TLS 1.3 options")
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class TlsPskHelloRetryRequest(unittest.TestCase):
     """tacacs.tls with a PSK and "tls ca-file" after a HelloRetryRequest.
 
@@ -663,6 +674,7 @@ id = tactester {
 
 
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class TacacsTlsPsk(TlsTestCase):
     """tacacs.tls with a PSK against the daemon: the PSK hash of tactester and the suite of the daemon must agree.
 

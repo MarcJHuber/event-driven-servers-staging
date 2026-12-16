@@ -856,6 +856,7 @@ def democa_edits(ca, chain):
 
 
 @unittest.skipUnless(HAVE_TLS, "needs the openssl command and a build with OpenSSL")
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class TlsSample(TlsSampleCase):
     """sample/tac_plus-ng-tls.cfg: TACACS+ over TLS and TLS-PSK, RADIUS over UDP and TLS, a device by certificate.
 
