@@ -2,6 +2,7 @@
 
 Each test sends two requests on one connection. The requests differ only in one field, and a rule on
 that field gives them different results. The second request must not get the cached result of the first.
+The action tests send one request twice: the second request must get the effects of the rule, too.
 """
 
 import struct
@@ -9,7 +10,7 @@ import time
 import unittest
 
 from tactest import DaemonTestCase, Stub, features, needs_loopback_net
-from tactest.tacacs import AUTHEN_SVC_LOGIN, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_PAP
+from tactest.tacacs import ACCT_FLAG_STOP, AUTHEN_SVC_LOGIN, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_PAP
 from test_policy import HeldDnsServer
 from test_radius import DICTIONARY, NAS, SECRET
 from test_radius_callcheck import MAC, call_check
@@ -191,6 +192,47 @@ class TacacsField(DaemonTestCase):
         c = self.connection("if (context == admin) deny profile = ok permit", profile="context = admin permit")
         self.assertEqual(self.author(c), "PASS_ADD")
         self.assertEqual(self.author(c), "FAIL")
+
+    def test_message_action(self):
+        """The rule gives a message; a cache hit has no message."""
+        c = self.connection('message = "use another device" deny')
+        for _ in range(2):
+            r = c.author("alice", ["service=shell", "cmd="])
+            self.assertEqual((r.status_name, r.server_msg), ("FAIL", "use another device"))
+
+    def test_rewrite_action(self):
+        """The rule rewrites the user name for the profile script; a cache hit does not rewrite it."""
+        c = self.connection("rewrite user = to-bob profile = ok permit", profile="if (user == bob) permit deny",
+                            top="\trewrite to-bob { rewrite /^alice$$/ bob }\n")
+        for _ in range(2):
+            self.assertEqual(self.author(c), "PASS_ADD")
+
+    def test_label_action(self):
+        """The rule sets a label for the profile script; a cache hit does not set it."""
+        c = self.connection("label = staff profile = ok permit", profile='if ("$${label}" == staff) permit deny')
+        for _ in range(2):
+            self.assertEqual(self.author(c), "PASS_ADD")
+
+    def test_context_action(self):
+        """The rule sets the context; the end of the shell clears it, and a cache hit does not set it again."""
+        c = self.connection("context = admin profile = ok permit", profile="if (context == admin) permit deny")
+        self.assertEqual(self.author(c), "PASS_ADD")
+        self.assertEqual(c.acct("alice", ["task_id=1", "service=shell"], flags=ACCT_FLAG_STOP).status_name, "SUCCESS")
+        self.assertEqual(self.author(c), "PASS_ADD")
+
+    def test_device_motd(self):
+        """The device script selects the MOTD from the context; the cache keeps only a MOTD of the ruleset."""
+        policy = TACACS.replace("single-connection = yes", """single-connection = yes
+		script { if (context == late) { motd banner = "late" } else { motd banner = "early" } }""")
+        d = self.start_daemon(policy % dict(script="if (type == author) { context = late } profile = ok permit",
+                                            profile="permit"))
+        c = self.connect(source="127.0.0.10", daemon=d)
+        c.single_connect = True
+        r = c.ascii_login("alice", "pw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "early"))
+        self.assertEqual(self.author(c), "PASS_ADD")
+        r = c.ascii_login("alice", "pw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "late"))
 
     def test_time(self):
         """A time range of one minute: the second request comes in the next minute."""

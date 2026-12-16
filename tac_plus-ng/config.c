@@ -3349,6 +3349,23 @@ static int key_misses(struct mavis_cond *m)
     }
 }
 
+// an action with an effect that the cache entry does not keep: a ruleset that runs it does not use the cache
+static int action_not_cached(struct mavis_action *m)
+{
+    switch (m->code) {
+    case S_context:
+    case S_message:
+    case S_label:
+    case S_custom_0:
+    case S_custom_1:
+    case S_custom_2:
+    case S_custom_3:
+	return 1;
+    default:
+	return 0;
+    }
+}
+
 static int same_key(struct user_profile_cache *e, char *key, size_t key_len)
 {
     return e->key && e->key_len == key_len && !memcmp(e->key, key, key_len);
@@ -3445,7 +3462,7 @@ static enum token lookup_user_profile(tac_session *session, char *key, size_t ke
 // key: the key before the ruleset, which can rewrite the user name
 static void cache_user_profile(tac_session *session, enum token res, char *key, size_t key_len)
 {
-    if (!key || !session->user || session->user_is_session_specific || session->key_missed || session->bad_backend_data)
+    if (!key || !session->user || session->user_is_session_specific || session->not_cacheable || session->bad_backend_data)
 	return;
 
     int j = 0;
@@ -3542,8 +3559,13 @@ enum token eval_ruleset(tac_session *session, tac_realm *realm)
 	       "%s@%s: cached: %s (profile: %s)", session->username.txt,
 	       session->nac_addr_ascii.txt, codestring[res].txt, session->profile ? session->profile->name.txt : "n/a");
     else {
-	session->key_missed = BISTATE_NO;
+	session->not_cacheable = BISTATE_NO;
+	// the cache entry keeps only a MOTD of the ruleset, not one of a device script
+	struct log_item *motd = session->motd_banner;
+	session->motd_banner = NULL;
 	res = eval_ruleset_r(session, realm, session->ctx->realm->script_realm_parent_first, key, key_len);
+	if (!session->motd_banner)
+	    session->motd_banner = motd;
     }
     // the cache key does not hold all the fields the profile acl can test, so the acl runs for each request
     if (res == S_permit && session->profile && session->profile->acl)
@@ -6499,7 +6521,7 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
     if (!m)
 	return 0;
     if (key_misses(m))
-	session->key_missed = BISTATE_YES;
+	session->not_cacheable = BISTATE_YES;
     switch (m->type) {
     case S_exclmark:
 	res = !tac_script_cond_eval(session, m->m.e[0], level);
@@ -7032,6 +7054,8 @@ enum token tac_script_eval_r(tac_session *session, struct mavis_action *m, enum 
 	    return m->n ? tac_script_eval_r(session, m->n, level) : S_unknown;
 	}
     enum token r;
+    if (level == S_ruleset && action_not_cached(m))
+	session->not_cacheable = BISTATE_YES;
     switch (m->code) {
     case S_return:
     case S_permit:
@@ -7058,10 +7082,14 @@ enum token tac_script_eval_r(tac_session *session, struct mavis_action *m, enum 
 	report(DEBACL, " line %u: [%s]", m->line, codestring[m->code].txt);
 	break;
 #ifdef WITH_PCRE2
-    case S_rewrite:
-	tac_rewrite_user(session, (tac_rewrite *) m->b.v);
-	report(DEBACL, " line %u: [%s]", m->line, codestring[m->code].txt);
-	break;
+    case S_rewrite:{
+	    int rewritten = session->username_rewritten;
+	    tac_rewrite_user(session, (tac_rewrite *) m->b.v);
+	    if (level == S_ruleset && session->username_rewritten != rewritten)
+		session->not_cacheable = BISTATE_YES;
+	    report(DEBACL, " line %u: [%s]", m->line, codestring[m->code].txt);
+	    break;
+	}
 #endif
     case S_label:
 	str_set(&session->label, eval_log_format(session, session->ctx, NULL, (struct log_item *) m->b.v, io_now.tv_sec, &session->label.len), 0);
