@@ -1713,6 +1713,32 @@ class CachedUserRealm(DaemonTestCase):
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()],
                          [("INFO", "ACK"), ("CHAL", "ACK"), ("AUTH", "ACK")])
 
+    def repeat_a_bad_response(self, login_backend, user):
+        """The backend accepts a repeated bad response; another session then caches a profile that denies the login."""
+        backend = BACKEND.replace("login backend = mavis", login_backend)
+        d, stub = self.dev("\tmavis cache timeout = 120\n\tpassword max-attempts = 3\n" + backend,
+                           "\t\tmavis cache timeout = 60\n", users={"alice": user})
+        with d.connect(listener="dev") as c:
+            session = c.session()
+            session.start(user="alice")
+            self.assertEqual(session.cont("first").status_name, "GETPASS")
+            stub.set(users={"alice": dict(user, password="first")})
+            self.assertEqual(session.cont("first").status_name, "GETPASS")
+            stub.set(users={"alice": {"password": "other", "profile": "{ password login = deny }"}})
+            with d.connect(listener="dev") as other:
+                self.assertEqual(other.pap("alice", "other").status_name, "PASS")
+            self.assertEqual(session.cont("wrong").status_name, "FAIL")
+        return [(e["type"], e["result"]) for e in stub.requests()]
+
+    def test_repeated_challenge_response_leaves_no_backend_answer_for_the_next_response(self):
+        requests = self.repeat_a_bad_response("login backend = mavis prefetch chalresp",
+                                              {"password": "otp", "challenge": "next response"})
+        self.assertEqual(requests, [("INFO", "ACK"), ("CHAL", "ACK"), ("AUTH", "NAK"), ("AUTH", "ACK"), ("AUTH", "ACK")])
+
+    def test_repeated_password_leaves_no_backend_answer_for_the_next_password(self):
+        requests = self.repeat_a_bad_response("login backend = mavis prefetch", {"password": "apw"})
+        self.assertEqual(requests, [("INFO", "ACK"), ("AUTH", "NAK"), ("AUTH", "ACK"), ("AUTH", "ACK")])
+
 
     @needs_loopback_net
     def test_radius_chap_keeps_backend_error_for_an_expired_account(self):

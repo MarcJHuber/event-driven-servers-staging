@@ -1589,6 +1589,8 @@ static void do_ascii_login(tac_session *session)
 	 */
 	res = S_deny;
 	hint = hint_failed_password_retry;
+	// a backend answer for this response must not decide the next response
+	session->mavisauth_res = S_unknown;
 	session->password_bad_again = 1;
 	cleanse_string(session->password);
 	session->password = NULL;
