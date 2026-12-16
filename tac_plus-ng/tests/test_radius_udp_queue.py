@@ -177,3 +177,8 @@ class DtlsClientHelloInMoreDatagrams(test_tls.TlsTestCase):
         if "dtls1.3" not in features() or not tls.dtls_client_available("-dtls1_3"):
             self.skipTest("no DTLS 1.3 in tac_plus-ng or in openssl s_client")
         self.assertEqual(self.login("-dtls1_3", ["-mtu", "1280"]), ("Access-Accept", 2, 1))
+
+    def test_dtls12_three_datagrams(self):
+        """Two datagrams wait behind the first one: both go with it."""
+        name = ".".join(c * 60 for c in "abc") + ".tactest"
+        self.assertEqual(self.login("-dtls1_2", ["-mtu", "256", "-servername", name]), ("Access-Accept", 3, 1))

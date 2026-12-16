@@ -393,20 +393,20 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	}
 
 	// incoming queue is filled, build out queue;
-	struct udp_queue *prev_nomatch = NULL;
-	for (struct udp_queue *q = ctx->udp_queue_start; q; q = q->next) {
-	    if (udp_queue_match(u, q)) {
-		u->sd_udp.more++;
-		q->sd_udp.type = SCM_UDPDATA_MORE;
-		if (prev_nomatch)
-		    prev_nomatch->next = q->next;
-		else
-		    ctx->udp_queue_start = q->next;
-		*udp_queue_tail = q;
-		udp_queue_tail = &q->next;
-		q->next = NULL;
-	    } else
-		prev_nomatch = q;
+	for (struct udp_queue **qp = &ctx->udp_queue_start; *qp;) {
+	    struct udp_queue *q = *qp;
+	    if (!udp_queue_match(u, q)) {
+		qp = &q->next;
+		continue;
+	    }
+	    *qp = q->next;
+	    if (!*qp)
+		ctx->udp_queue_tail = qp;
+	    u->sd_udp.more++;
+	    q->sd_udp.type = SCM_UDPDATA_MORE;
+	    q->next = NULL;
+	    *udp_queue_tail = q;
+	    udp_queue_tail = &q->next;
 	}
     } else {
 	socklen_t remote_su_len = (socklen_t) sizeof(remote_su);
