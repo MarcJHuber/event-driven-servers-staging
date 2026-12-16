@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 2dc15c8e78b317e2375639fad367ba5756ab2f8a $
+   $Id: c966a27613af8636c54bbc3ae4fbae3491ccbd8e $
      __________________________________________________________
 
    Table of Contents
@@ -941,6 +941,12 @@ session  required       pam_opendirectory.so
    answer with the same cache file name. Thus the next INFO
    request goes to the backend. A later answer without this flag
    is kept again.
+
+   A cache file does not keep the VERDICT attribute. Thus the
+   module does not keep an ACK answer to a MAB request with
+   VERDICT, and this answer removes the kept answer with the same
+   cache file name. The next MAB request for the MAC goes to the
+   backend.
      __________________________________________________________
 
 5.2.13.1. Configuration directives
@@ -959,6 +965,10 @@ session  required       pam_opendirectory.so
        Default: 60s.
      * device cache timeout = seconds
        Sets the number of seconds device info should be cached.
+       Default: 60s.
+     * endpoint cache timeout = seconds
+       Sets the number of seconds the answer to a MAB request
+       (RADIUS Call-Check of an endpoint) should be cached.
        Default: 60s.
      * hash = MAVIS_Attributes
        Specifies the MAVIS attributes used for calculating the
