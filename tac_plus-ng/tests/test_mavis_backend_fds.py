@@ -3,11 +3,16 @@
 The worker keeps each other fd close-on-exec, also a connection that waits for its PROXY header.
 """
 
+import ctypes
+import errno
 import json
 import os
+import platform
 import re
+import resource
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -234,6 +239,81 @@ class BackendFds(DaemonTestCase):
         self.assertEqual(leaked, {})
 
 
+# AUDIT_ARCH and getdents64 of each machine; close_range is 436 on all of them
+SECCOMP_ARCH = {"x86_64": (0xC000003E, 217), "aarch64": (0xC00000B7, 61), "s390x": (0x80000016, 220)}
+CLOSE_RANGE = 436
+
+
+def no_close_range_no_fd_list():
+    """preexec_fn: close_range fails with ENOSYS and getdents64 with EPERM, as on Linux before 5.9 without /proc."""
+    arch, getdents64 = SECCOMP_ARCH[platform.machine()]
+    ret_errno, ret_allow = 0x00050000, 0x7FFF0000
+    ld_abs, jeq, ret = 0x20, 0x15, 0x06
+    prog = [(ld_abs, 0, 0, 4), (jeq, 0, 3, arch), (ld_abs, 0, 0, 0), (jeq, 2, 0, CLOSE_RANGE), (jeq, 2, 0, getdents64),
+            (ret, 0, 0, ret_allow), (ret, 0, 0, ret_errno | errno.ENOSYS), (ret, 0, 0, ret_errno | errno.EPERM)]
+    code = ctypes.create_string_buffer(b"".join(struct.pack("=HBBI", *insn) for insn in prog))
+    fprog = struct.pack("HP", len(prog), ctypes.addressof(code))
+    libc = ctypes.CDLL(None, use_errno=True)
+    # PR_SET_NO_NEW_PRIVS, then PR_SET_SECCOMP with SECCOMP_MODE_FILTER
+    if libc.prctl(38, 1, 0, 0, 0) or libc.prctl(22, 2, ctypes.c_char_p(fprog), 0, 0):
+        raise OSError(ctypes.get_errno(), "prctl")
+
+
+# writes "open" or "closed" for fd <argv[2]> to <argv[1]>/fd, then waits for the end of stdin; no directory read
+FD_CHECK_BACKEND = r"""
+if [ -e /proc/self/fd/$2 ]; then state=open; else state=closed; fi
+echo $state > "$1/fd.new" && mv "$1/fd.new" "$1/fd"
+exec cat > /dev/null
+"""
+
+
+@unittest.skipUnless(LINUX, "the seccomp filter and the fd check need Linux")
+class BackendFdAboveSoftLimit(DaemonTestCase):
+    """Without close_range and /proc/self/fd, a back-end process does not get an fd above the soft limit.
+
+    With the select mechanism, the soft limit is FD_SETSIZE; the inherited fd comes before that limit.
+    """
+
+    CONFIG = None
+    HIGH = 1500
+
+    def test_external(self):
+        if platform.machine() not in SECCOMP_ARCH:
+            self.skipTest("no syscall numbers for %s" % platform.machine())
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard <= self.HIGH:
+            self.skipTest("the hard fd limit %d is not above %d" % (hard, self.HIGH))
+        if soft <= self.HIGH:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (self.HIGH + 1, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        fd = os.open(os.path.realpath(self.scratch_file("inherited", "")), os.O_WRONLY)
+        os.dup2(fd, self.HIGH)
+        os.close(fd)
+        self.addCleanup(os.close, self.HIGH)
+        backend = self.scratch_file("backend.sh", FD_CHECK_BACKEND)
+        work = os.path.dirname(backend)
+        # IO_POLL_MECHANISM=16: select(2)
+        d = self.start_daemon(f"""
+	mavis module = external {{
+		exec = "/bin/sh" "sh" "{backend}" "{work}" "{self.HIGH}"
+		childs min = 1
+		childs max = 1
+	}}
+""" + BACKEND + PERMIT, pass_fds=(self.HIGH,), env={"IO_POLL_MECHANISM": "16"},
+                              preexec_fn=no_close_range_no_fd_list)
+        # spawnd starts the worker, and the worker its module, at the first connection
+        conn = d.connect()
+        self.addCleanup(conn.close)
+        deadline = time.monotonic() + 10
+        while not os.path.exists(os.path.join(work, "fd")):
+            self.assertLess(time.monotonic(), deadline, "the back-end did not start")
+            time.sleep(0.01)
+        (worker,) = d.workers()
+        self.assertIn(self.HIGH, fds_without_cloexec(worker), "the worker did not inherit the fd")
+        with open(os.path.join(work, "fd")) as f:
+            self.assertEqual(f.read().strip(), "closed")
+
+
 @unittest.skipUnless(TAC_PLUS, "no tac_plus in the installation under test")
 class TacPlusBackendFds(BackendFds):
     """tac_plus: the same check, with its own spawnd socket."""
@@ -306,6 +386,28 @@ os.write(2, b"last line\n")
 """
 
 
+# external-mt framing; answers ACK when no other child of its parent runs (an exec that failed has ended)
+AFTER_SIBLINGS_MT_BACKEND = r"""
+import os, time
+
+def wait_for_siblings():
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        for name in os.listdir("/proc"):
+            if name.isdigit() and int(name) != os.getpid():
+                try:
+                    with open("/proc/%s/stat" % name) as f:
+                        state, ppid = f.read().rsplit(")", 1)[1].split()[:2]
+                except OSError:
+                    continue
+                if int(ppid) == os.getppid() and state != "Z":
+                    break
+        else:
+            return
+        time.sleep(0.01)
+""" + MT_BACKEND.replace("exact(12))\n", "exact(12))\n    wait_for_siblings()\n", 1)
+
+
 class BackendStartLog(DaemonTestCase):
     """The syslog socket of the process that starts a back-end stays usable for the process and for the back-end."""
 
@@ -374,6 +476,51 @@ class BackendStartLog(DaemonTestCase):
     @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
     def test_external_mt_exec_error(self):
         self.exec_error("external-mt")
+
+    def unused_module_exec_error(self, module):
+        """mavistest: the first module answers, so no event loop reads the stderr pipe of the second module.
+
+        The module logs the exec error of its child when mavistest drops it.
+        """
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        first = self.scratch_file("first.py", AFTER_SIBLINGS_MT_BACKEND)
+        path = self.scratch_file("not-executable", "")
+        argv0 = "backend-" + module
+        options = "\n\t\tchilds min = 1\n\t\tchilds max = 1" if module == "external" else ""
+        cfg = self.scratch_file("mavistest.cfg", f"""id = test {{
+	mavis module = external-mt {{
+		exec = "{sys.executable}" "{sys.executable}" "-I" "{first}"
+	}}
+	mavis module = {module} {{
+		exec = "{path}" "{argv0}"{options}
+	}}
+}}
+""")
+        p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice", "pw"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(),
+                           check=False)
+        stderr = p.stderr.decode(errors="replace")
+        self.assertEqual(p.returncode, 0, stderr)
+        self.assertRegex(stderr, re.compile(r"^RESULT\s+ACK$", re.M))
+        error = re.compile(rb": %s: \d+: exec \(%s\): Permission denied\Z" % (re.escape(argv0.encode()),
+                                                                            re.escape(path.encode())))
+        # mavistest has ended: each message is in the socket
+        deadline = time.monotonic() + 10
+        while not any(map(error.search, list(log.messages))):
+            self.assertLess(time.monotonic(), deadline, list(log.messages))
+            time.sleep(0.05)
+
+    @needs_syslog
+    @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
+    def test_external_exec_error_of_an_unused_module(self):
+        self.unused_module_exec_error("external")
+
+    @needs_syslog
+    @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
+    def test_external_mt_exec_error_of_an_unused_module(self):
+        self.unused_module_exec_error("external-mt")
 
     def stderr_at_end(self, module):
         """The worker sees the end of stdout of a child before its last stderr line; the line goes to the log."""

@@ -754,7 +754,7 @@ def alive(pid, starttime=None):
 class Daemon:
     def __init__(self, body="", name="daemon", key=config.KEY, address="127.0.0.1",
                  spawnd="", top="", template=config.BASE, suppressions=SUPPRESSIONS, udp=False, listen=None,
-                 program="tac_plus-ng", debug=None, inherit=None, pass_fds=()):
+                 program="tac_plus-ng", debug=None, inherit=None, pass_fds=(), env=None, preexec_fn=None):
         """program: the daemon in sbin, tac_plus-ng or tac_plus (with template=config.TAC_PLUS).
 
         udp: also listen for RADIUS on a UDP port (udp_port) of the same address.
@@ -770,6 +770,8 @@ class Daemon:
         the debug output, and the messages of the start, go to stderr_path.
 
         pass_fds: more fds that spawnd gets open, as from a shell redirect or a service manager.
+
+        env: more environment variables for spawnd; preexec_fn: runs in the child before spawnd starts.
         """
         self.body, self.key, self.address = body, key, address
         self.debug = debug
@@ -777,6 +779,8 @@ class Daemon:
         self.udp_port = None
         self.inherit = inherit
         self.pass_fds = tuple(pass_fds)
+        self.env = dict(env or {})
+        self.preexec_fn = preexec_fn
         self.listen = dict(listen or {})
         self.ports = {}
         self.suppressions = suppressions
@@ -860,12 +864,14 @@ class Daemon:
             if debug:
                 argv += ["-d", str(debug), "-D"]
             env = sanitizer_env(self.tmp, self.suppressions)
+            env.update(self.env)
             fds = self.pass_fds
             if self.inherit:
                 fds += (self.inherit.fileno(),)
                 env["SPAWND_LISTEN_FDS"] = str(self.inherit.fileno())
             self.proc = subprocess.Popen(argv + ["-f", self.cfg], stderr=stderr, stdout=stderr,
-                                         stdin=subprocess.DEVNULL, pass_fds=fds, env=env)
+                                         stdin=subprocess.DEVNULL, pass_fds=fds, env=env,
+                                         preexec_fn=self.preexec_fn)
             stderr.close()
             code = self._wait_ready()
             if code is None:
