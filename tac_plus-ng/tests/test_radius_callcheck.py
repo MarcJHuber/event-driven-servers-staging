@@ -289,6 +289,44 @@ class TaggedAttributes(CallCheckCase):
         self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"\x01" + b"1234"])
 
 
+@needs_loopback_net
+class CallCheckLog(CallCheckCase):
+    """The authentication log gives the result of a MAB request: the answer of the backend or the deny of the profile."""
+
+    CONFIG = Stub.module() + DEVICE + """
+	radius.access log = authentication
+	endpoint backend = mavis
+	endpoint 00:00:00:00:00:09 {
+		profile { script { deny } }
+	}
+""" + PERMIT
+
+    def logged(self, result, mac, reply=3):
+        """The text of the log line of a MAB request for mac, from the Calling-Station-Id on."""
+        stub = Stub(self.daemon)
+        stub.set(result={"MAB": result})
+        r = mab(self.radius(SECRET), mac)
+        self.assertEqual(r.code, reply, r)
+        key = "\t%s\t\tradius call check " % mac
+        log = self.wait_log("authentication", key)
+        return log[log.index(key) + len(key):].split("\t")[0]
+
+    def test_backend_nak(self):
+        """A NAK of the backend is logged as "failed", not as "no such user"."""
+        self.assertEqual(self.logged("NAK", "00:00:00:00:00:01"), "failed")
+
+    def test_backend_error(self):
+        """An ERROR of the backend is logged as a backend error, and the reply is Protocol-Error (52)."""
+        self.assertEqual(self.logged("ERROR", "00:00:00:00:00:02", 52), "failed (backend error)")
+
+    def test_backend_notfound(self):
+        """A MAC that the backend does not know is logged as "no such user"."""
+        self.assertEqual(self.logged("NOTFOUND", "00:00:00:00:00:03"), "failed (no such user)")
+
+    def test_profile_deny(self):
+        """The deny of the endpoint profile is logged as a deny, not with the hint of the access check."""
+        self.assertEqual(self.logged("ACK", "00:00:00:00:00:09"), "denied by ACL")
+
 VENDOR_SPECIFIC = 26
 JUNIPER = 2636
 JUNIPER_LOCAL_USER_NAME = 1
