@@ -44,9 +44,6 @@ struct io_dns_item {
 
 struct io_dns_ctx {
     struct io_context *io;
-#ifdef WITH_ARES
-    rb_tree_t *by_addr;
-#endif
     rb_tree_t *by_app_ctx;
 #ifdef WITH_ARES
     ares_channel channel;
@@ -59,17 +56,6 @@ struct io_dns_ctx {
     unsigned intvrf;
 #endif
 };
-
-#ifdef WITH_ARES
-static int idi_cmp_addr(const void *v1, const void *v2)
-{
-    if (v1 < v2)
-	return -1;
-    if (v1 > v2)
-	return +1;
-    return 0;
-}
-#endif
 
 static int idi_cmp_app_ctx(const void *v1, const void *v2)
 {
@@ -292,7 +278,6 @@ struct io_dns_ctx *io_dns_init(struct io_context *io)
 	}
 #endif
 	idc->io = io;
-	idc->by_addr = RB_tree_new(idi_cmp_addr, NULL);
 	idc->by_app_ctx = RB_tree_new(idi_cmp_app_ctx, NULL);
 #if ARES_VERSION < 0x011c00
 	io_ares_set(idc);
@@ -321,23 +306,6 @@ void io_dns_cancel(struct io_dns_ctx *idc, void *app_ctx)
 	RB_search_and_delete(idc->by_app_ctx, idi);
 #endif
     }
-}
-
-void io_dns_destroy(struct io_dns_ctx *idc)
-{
-#ifdef WITH_ARES
-    io_sched_del(idc->io, idc, (void *) io_ares_tick);
-    RB_tree_delete(idc->by_addr);
-#endif
-    RB_tree_delete(idc->by_app_ctx);
-#ifdef WITH_ARES
-    ares_destroy(idc->channel);
-    idc->channel = NULL;
-#endif
-#ifdef VRF_BINDTODEVICE
-    free(idc->vrf);
-#endif
-    free(idc);
 }
 
 void io_dns_add_addr(struct io_dns_ctx *idc, struct in6_addr *a, io_dns_cb app_cb, void *app_ctx)
@@ -381,17 +349,19 @@ void io_dns_add(struct io_dns_ctx *idc, sockaddr_union *su, io_dns_cb app_cb, vo
     switch (su->sa.sa_family) {
 #ifdef AF_INET
     case AF_INET:
-	snprintf(query, sizeof(query), "%u.%u.%u.%u.in-addr.arpa",
-		 (su->sin.sin_addr.s_addr >> 24) & 0xff,
-		 (su->sin.sin_addr.s_addr >> 16) & 0xff, (su->sin.sin_addr.s_addr >> 8) & 0xff, su->sin.sin_addr.s_addr & 0xff);
+	{
+	    // s_addr is in network order: the first octet is the first byte on each host
+	    unsigned char *o = (unsigned char *) &su->sin.sin_addr.s_addr;
+	    snprintf(query, sizeof(query), "%u.%u.%u.%u.in-addr.arpa", o[3], o[2], o[1], o[0]);
+	}
 	break;
 #endif				/* AF_INET */
 #ifdef AF_INET6
     case AF_INET6:
 	for (int i = 15; i > -1; i--) {
-	    *t++ = hex[((char *) su->sin6.sin6_addr.s6_addr32)[i >> 2] & 0xf];
+	    *t++ = hex[su->sin6.sin6_addr.s6_addr[i] & 0xf];
 	    *t++ = '.';
-	    *t++ = hex[((char *) su->sin6.sin6_addr.s6_addr32)[i >> 2] >> 4];
+	    *t++ = hex[su->sin6.sin6_addr.s6_addr[i] >> 4];
 	    *t++ = '.';
 	}
 #define S "IP6.ARPA"
@@ -403,7 +373,6 @@ void io_dns_add(struct io_dns_ctx *idc, sockaddr_union *su, io_dns_cb app_cb, vo
     idi->idc = idc;
     idi->app_cb = app_cb;
     idi->app_ctx = app_ctx;
-    RB_insert(idc->by_addr, idi);
     RB_insert(idc->by_app_ctx, idi);
 #if ARES_VERSION < 0x011c00
     ares_query(idc->channel, query, C_IN, T_PTR, a_callback, idi);
@@ -446,7 +415,6 @@ static void a_callback(void *arg, int status, int timeouts __attribute__((unused
 	if (host)
 	    ares_free_hostent(host);
     }
-    RB_search_and_delete(idi->idc->by_addr, idi);
     free(idi);
 }
 #else
@@ -465,7 +433,6 @@ static void a_callback(void *arg, ares_status_t status, size_t timeouts __attrib
 	}
 	idi->app_cb(idi->app_ctx, (char *) res, ttl);
     }
-    RB_search_and_delete(idi->idc->by_addr, idi);
     free(idi);
 }
 #endif

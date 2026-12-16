@@ -8,6 +8,15 @@ import threading
 from .daemon import bind_shared
 
 
+def question(query):
+    """(name in lower case, type, class) of the question of a DNS query; a dot in a label is "\\."."""
+    labels, i = [], 12
+    while query[i]:
+        labels.append(query[i + 1:i + 1 + query[i]].decode().replace("\\", "\\\\").replace(".", "\\."))
+        i += 1 + query[i]
+    return (".".join(labels).lower(),) + struct.unpack("!HH", query[i + 1:i + 5])
+
+
 def ptr_reply(query, name):
     """A DNS reply to query with one PTR record for name."""
     end = 12
@@ -24,10 +33,11 @@ class Server:
 
     device binds the socket to a network device (SO_BINDTODEVICE), e.g. a VRF. SO_REUSEADDR lets
     a second server use the same address and port in another VRF. queries counts what it got.
+    answers: a PTR name for some questions (name, type, class) instead of name.
     """
 
-    def __init__(self, name, address="127.0.0.1", port=0, device=None):
-        self.name, self.queries = name, 0
+    def __init__(self, name, address="127.0.0.1", port=0, device=None, answers=None):
+        self.name, self.answers, self.queries = name, answers or {}, 0
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         if device:
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode())
@@ -42,7 +52,7 @@ class Server:
             if select.select([self.sock], [], [], 0.1)[0]:
                 query, peer = self.sock.recvfrom(4096)
                 self.queries += 1
-                self.sock.sendto(ptr_reply(query, self.name), peer)
+                self.sock.sendto(ptr_reply(query, self.answers.get(question(query), self.name)), peer)
 
     def close(self):
         self.stop.set()
