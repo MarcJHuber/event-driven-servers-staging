@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: dfe09c52da17f15cca3fb736b99930e701f85fcf $
+   $Id: 66e52ed6c8e2a7c410904466105d5ef967ef742a $
      __________________________________________________________
 
    Table of Contents
@@ -521,7 +521,12 @@ cache expire FTP = 0
    answer a failure, and so does a group name of resolve gids that
    the list cannot carry. libmavis makes such an answer a failure
    too (RESULT is NAK): a script of a module does not run on it,
-   and the groups module does not filter it.
+   and the groups module does not filter it. For a malformed list,
+   libmavis keeps an ERR answer as ERR and replaces each malformed
+   list with a CR. The module of the script handles it as any
+   other backend error (for example, the error module counts it,
+   and can make it a NAK). tac_plus-ng handles such an answer as
+   the next paragraph tells.
 
    A TACMEMBER, SSHKEY, SSHKEYHASH or SSHKEYID value of 65535
    bytes or more makes the answer a failure in tac_plus-ng too. An
