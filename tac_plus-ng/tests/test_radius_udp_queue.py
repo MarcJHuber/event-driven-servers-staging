@@ -67,6 +67,47 @@ def udp_client(test, d):
     return s
 
 
+@unittest.skipUnless(LINUX, "SIGSTOP")
+@needs_loopback_net
+@needs_udp_diag
+class RequestsOfOneClient(DaemonTestCase):
+    """Requests of one RADIUS client that wait on the listener together: the worker answers each of them."""
+
+    CONFIG = None
+
+    def test_two_requests_get_two_replies(self):
+        d = self.start_daemon(POLICY, udp=True)
+        s = udp_client(self, d)
+        send_while_stopped(d.pid, [(s, access_request(i)) for i in (1, 2)])
+        self.assertEqual(replies(s, 2, 5.0), {1, 2})
+
+    def test_three_requests_get_three_replies(self):
+        d = self.start_daemon(POLICY, udp=True)
+        s = udp_client(self, d)
+        send_while_stopped(d.pid, [(s, access_request(i)) for i in (1, 2, 3)])
+        self.assertEqual(replies(s, 3, 5.0), {1, 2, 3})
+
+    def test_clients_one_after_the_other(self):
+        """The queue is empty after each round: the next round appends to it again."""
+        d = self.start_daemon(POLICY, udp=True)
+        got = []
+        for rnd in range(3):
+            s = udp_client(self, d)
+            ids = {rnd * 10 + i for i in (1, 2)}
+            send_while_stopped(d.pid, [(s, access_request(i)) for i in sorted(ids)])
+            got.append(replies(s, 2, 5.0))
+        self.assertEqual(got, [{1, 2}, {11, 12}, {21, 22}])
+
+    def test_later_request_of_the_client(self):
+        """A request after the queued ones comes on the socket of the context."""
+        d = self.start_daemon(POLICY, udp=True)
+        s = udp_client(self, d)
+        send_while_stopped(d.pid, [(s, access_request(i)) for i in (1, 2)])
+        got = replies(s, 2, 5.0)
+        s.send(access_request(3))
+        self.assertEqual(got | replies(s, 1, 5.0), {1, 2, 3})
+
+
 def client_hello_fragment(data):
     """(message length, fragment offset, fragment length) of a datagram with a DTLS ClientHello fragment, or None."""
     if len(data) < 25 or data[0] != 22 or data[13] != 1:     # record type handshake, message type ClientHello
