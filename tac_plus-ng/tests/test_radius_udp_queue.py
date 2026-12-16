@@ -473,7 +473,24 @@ class UserLimitClose(DaemonTestCase):
             self.assertLess(time.monotonic(), deadline, "spawnd does not read the listener at the limit")
             select.select([], [], [], 0.01)
         os.kill(worker, signal.SIGKILL)
-        self.assertEqual((got, replies(c, 1, 3.0)), ({1, 2}, set()))
+        self.assertEqual((got, replies(c, 1, 3.0), self.served(d)), ({1, 2}, set(), True))
+
+    def test_queued_datagram_dropped_at_the_limit(self):
+        """The first datagram takes the last slot: spawnd drops the datagram of b, which waits in the queue."""
+        d = self.start_daemon(POLICY, udp=True, check=False,
+                              spawnd="\toverload = close\n\tspawn { instances min = 1 instances max = 1 users max = 1 }\n")
+        (worker,) = d.workers()
+        a, b = udp_client(self, d), udp_client(self, d)
+        send_while_stopped(d.pid, [(a, access_request(1)), (b, access_request(2))])
+        got_a = replies(a, 1, 5.0)
+        os.kill(worker, signal.SIGKILL)
+        self.assertEqual((got_a, replies(b, 1, 3.0), self.served(d)), ({1}, set(), True))
+
+    def served(self, d):
+        """A new client gets a reply: the slots are free again after the end of the worker."""
+        s = udp_client(self, d)
+        s.send(access_request(9))
+        return replies(s, 1, 10.0) == {9}
 
 
 @unittest.skipUnless(LINUX, "/proc")

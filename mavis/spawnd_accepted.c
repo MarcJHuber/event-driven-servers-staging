@@ -366,8 +366,12 @@ void spawnd_accepted_next(struct spawnd_context *ctx)
 	} else {
 	    io_set_i(common_data.io, ctx->fn);
 	}
-    } else if (spawnd_data.overload == S_close && ctx->socktype == SOCK_DGRAM && ctx->fn > -1)
-	io_set_i(common_data.io, ctx->fn);	// at the limit, spawnd_accepted() drops the datagrams
+    } else if (spawnd_data.overload == S_close && ctx->socktype == SOCK_DGRAM && ctx->fn > -1) {
+	free_udp_queue(&ctx->udp_queue_start);	// at the limit, spawnd drops the queued datagrams too
+	ctx->udp_queue_tail = &ctx->udp_queue_start;
+	ctx->udp_queue_len = 0;
+	io_set_i(common_data.io, ctx->fn);	// and spawnd_accepted() drops the new ones
+    }
 }
 
 // The kernel can give a datagram of another client to the reply socket after spawnd read it; the worker gives it back.
