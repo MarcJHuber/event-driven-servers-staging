@@ -433,5 +433,28 @@ class CallCheckRewrite(DaemonTestCase):
                 r = call_check(client, "allowed", "allowed", MAC)
                 self.assertEqual(r.code_name, "Access-Accept", r)
 
+    def test_rewrite_to_the_same_name(self):
+        """The rule rewrites the MAC to itself; that sets the rewrite flag, which stops the rewrite of the profile."""
+        d = self.start_daemon(f"""
+	include = "{DICTIONARY}"
+	rewrite same {{ rewrite /^112233445566$$/ 112233445566 }}
+	rewrite other {{ rewrite /^112233445566$$/ x }}
+	device radius-nas {{
+		address = {NAS}
+		key = tactest
+		radius.key = {SECRET}
+	}}
+	endpoint {MAC} {{ }}
+	profile ok {{ script {{ rewrite user = other if (user == x) deny permit }} }}
+	ruleset {{
+		rule {{ script {{ rewrite user = same profile = ok permit }} }}
+	}}
+""")
+        client = self.radius(SECRET, daemon=d, source=NAS, tcp=True)
+        for i in range(2):
+            with self.subTest(request=i):
+                r = call_check(client, "allowed", "allowed", MAC)
+                self.assertEqual(r.code_name, "Access-Accept", r)
+
 if __name__ == "__main__":
     unittest.main()

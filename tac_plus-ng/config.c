@@ -7087,9 +7087,11 @@ enum token tac_script_eval_r(tac_session *session, struct mavis_action *m, enum 
 #ifdef WITH_PCRE2
     case S_rewrite:{
 	    str_t username = session->username;
+	    int rewritten = session->username_rewritten;
 	    tac_rewrite_user(session, (tac_rewrite *) m->b.v);
-	    // a hit sets user.original again (username_orig_set), but not a new user name
-	    if (level == S_ruleset && (username.len != session->username.len || memcmp(username.txt, session->username.txt, username.len)))
+	    // a hit sets user.original again (username_orig_set), but not a new user name or the rewrite flag
+	    if (level == S_ruleset && (rewritten != session->username_rewritten || username.len != session->username.len
+				       || memcmp(username.txt, session->username.txt, username.len)))
 		session->not_cacheable = BISTATE_YES;
 	    report(DEBACL, " line %u: [%s]", m->line, codestring[m->code].txt);
 	    break;
