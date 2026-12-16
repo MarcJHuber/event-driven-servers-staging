@@ -59,7 +59,6 @@
 #include "headers.h"
 #include "misc/version.h"
 #include "misc/strops.h"
-#include "misc/crc32.h"
 #include "misc/mymd5.h"
 #include "misc/base64.h"
 #include <setjmp.h>
@@ -3280,16 +3279,35 @@ static void parse_ruleset(struct sym *sym, tac_realm *realm)
     sym_get(sym);
 }
 
-static uint32_t calc_user_profile_crc(tac_session *session)
+// the key fields of a cache entry, each with its length first (0 for no value): the name of the user and the user
+// name of the request differ for an alias; user.original is the User-Name of a Call-Check request or the name before
+// a rewrite; NULL if the session has no user for the cache
+static char *user_profile_key(tac_session *session, size_t *key_len)
 {
-    uint32_t crc32 = INITCRC32;
-    if (session->user)
-	 crc32 = crc32_update(crc32, (u_char *) session->user->name.txt, session->user->name.len);
-    if (session->nac_addr_ascii.txt)
-	crc32 = crc32_update(crc32, (u_char *) session->nac_addr_ascii.txt, session->nac_addr_ascii.len);
-    if (session->port.txt)
-	crc32 = crc32_update(crc32, (u_char *) session->port.txt, session->port.len);
-    return crc32;
+    if (!session->user || session->user_is_session_specific)
+	return NULL;
+    str_t *f[] = { &session->user->name, &session->username, &session->username_orig, &session->nac_addr_ascii, &session->port };
+    size_t n = 0;
+    for (size_t i = 0; i < sizeof(f) / sizeof(f[0]); i++)
+	n += sizeof(size_t) + (f[i]->txt ? f[i]->len : 0);
+    char *key = mem_alloc(session->mem, n);
+    char *p = key;
+    for (size_t i = 0; i < sizeof(f) / sizeof(f[0]); i++) {
+	size_t len = f[i]->txt ? f[i]->len + 1 : 0;
+	memcpy(p, &len, sizeof(len));
+	p += sizeof(len);
+	if (f[i]->txt) {
+	    memcpy(p, f[i]->txt, f[i]->len);
+	    p += f[i]->len;
+	}
+    }
+    *key_len = n;
+    return key;
+}
+
+static int same_key(struct user_profile_cache *e, char *key, size_t key_len)
+{
+    return e->key && e->key_len == key_len && !memcmp(e->key, key, key_len);
 }
 
 static void release_holder(tac_user **u)
@@ -3299,10 +3317,18 @@ static void release_holder(tac_user **u)
     *u = NULL;
 }
 
-static void release_cache_entry(struct user_profile_cache *e)
+static void release_holders(struct user_profile_cache *e)
 {
     release_holder(&e->profile_owner);
     release_holder(&e->motd_owner);
+}
+
+static void release_cache_entry(struct user_profile_cache *e)
+{
+    release_holders(e);
+    free(e->key);
+    e->key = NULL;
+    e->key_len = 0;
 }
 
 // the MAVIS user of the session whose memory has p
@@ -3318,7 +3344,7 @@ static tac_user *held_owner(tac_session *session, void *p)
 // one of the entry (an INFO user that an AUTH answer replaced)
 static void hold_cache_entry(struct user_profile_cache *e, tac_session *session)
 {
-    release_cache_entry(e);
+    release_holders(e);
     if ((e->profile_owner = held_owner(session, e->profile)))
 	e->profile_owner->holders++;
     if ((e->motd_owner = held_owner(session, e->motd_banner)))
@@ -3331,12 +3357,10 @@ void release_user_profile_cache(struct context *ctx)
 	release_cache_entry(&ctx->user_profile_cache[i]);
 }
 
-static enum token lookup_user_profile(tac_session *session)
+static enum token lookup_user_profile(tac_session *session, char *key, size_t key_len)
 {
-    if (!session->user || session->user_is_session_specific)
+    if (!key)
 	return S_unknown;
-
-    uint32_t crc32 = calc_user_profile_crc(session);
 
     // an expired entry lets its users go, and it is gone: a clock set back must not make it valid again
     for (int i = 0; i < USER_PROFILE_CACHE_SIZE; i++)
@@ -3346,7 +3370,7 @@ static enum token lookup_user_profile(tac_session *session)
 	}
 
     for (int i = 0; i < USER_PROFILE_CACHE_SIZE; i++) {
-	if (session->ctx->user_profile_cache[i].user == session->user && session->ctx->user_profile_cache[i].crc32 == crc32 &&
+	if (session->ctx->user_profile_cache[i].user == session->user && same_key(&session->ctx->user_profile_cache[i], key, key_len) &&
 	    session->ctx->user_profile_cache[i].serial == session->user->serial) {
 	    if (session->ctx->user_profile_cache[i].valid_until >= io_now.tv_sec) {
 		session->profile = session->ctx->user_profile_cache[i].profile;
@@ -3373,15 +3397,15 @@ static enum token lookup_user_profile(tac_session *session)
     return S_unknown;
 }
 
-static void cache_user_profile(tac_session *session, enum token res)
+// key: the key before the ruleset, which can rewrite the user name
+static void cache_user_profile(tac_session *session, enum token res, char *key, size_t key_len)
 {
-    if (!session->user || session->user_is_session_specific)
+    if (!key || !session->user || session->user_is_session_specific)
 	return;
-    uint32_t crc32 = calc_user_profile_crc(session);
 
     int j = 0;
     for (int i = 0; i < USER_PROFILE_CACHE_SIZE; i++) {
-	if (session->ctx->user_profile_cache[i].user == session->user && session->ctx->user_profile_cache[i].crc32 == crc32) {
+	if (session->ctx->user_profile_cache[i].user == session->user && same_key(&session->ctx->user_profile_cache[i], key, key_len)) {
 	    j = i;
 	    goto set;
 	}
@@ -3397,7 +3421,10 @@ static void cache_user_profile(tac_session *session, enum token res)
   set:
     session->ctx->user_profile_cache[j].user = session->user;
     session->ctx->user_profile_cache[j].serial = session->user->serial;
-    session->ctx->user_profile_cache[j].crc32 = crc32;
+    free(session->ctx->user_profile_cache[j].key);
+    session->ctx->user_profile_cache[j].key = Xcalloc(1, key_len);
+    memcpy(session->ctx->user_profile_cache[j].key, key, key_len);
+    session->ctx->user_profile_cache[j].key_len = key_len;
     session->ctx->user_profile_cache[j].profile = session->profile;
     session->ctx->user_profile_cache[j].motd_banner = session->motd_banner;
     hold_cache_entry(&session->ctx->user_profile_cache[j], session);
@@ -3405,7 +3432,7 @@ static void cache_user_profile(tac_session *session, enum token res)
     session->ctx->user_profile_cache[j].valid_until = io_now.tv_sec + 120;
 }
 
-enum token eval_ruleset_r(tac_session *session, tac_realm *realm, int parent_first)
+static enum token eval_ruleset_r(tac_session *session, tac_realm *realm, int parent_first, char *key, size_t key_len)
 {
     enum token res = S_unknown;
 
@@ -3418,7 +3445,7 @@ enum token eval_ruleset_r(tac_session *session, tac_realm *realm, int parent_fir
     }
 
     if (parent_first == TRISTATE_YES && realm->skip_parent_script != BISTATE_YES)
-	res = eval_ruleset_r(session, realm->parent, parent_first);
+	res = eval_ruleset_r(session, realm->parent, parent_first, key, key_len);
 
     if (res == S_permit || res == S_deny)
 	return res;
@@ -3433,7 +3460,7 @@ enum token eval_ruleset_r(tac_session *session, tac_realm *realm, int parent_fir
 	    switch (res) {
 	    case S_permit:
 	    case S_deny:
-		cache_user_profile(session, res);
+		cache_user_profile(session, res, key, key_len);
 		session->rulename = &rule->acl.name;
 		return res;
 	    default:;
@@ -3441,7 +3468,7 @@ enum token eval_ruleset_r(tac_session *session, tac_realm *realm, int parent_fir
 	}
 
     if (parent_first != TRISTATE_YES && realm->skip_parent_script != BISTATE_YES)
-	res = eval_ruleset_r(session, realm->parent, parent_first);
+	res = eval_ruleset_r(session, realm->parent, parent_first, key, key_len);
     return res;
 }
 
@@ -3461,13 +3488,15 @@ enum token eval_profile_acl(tac_session *session, tac_profile *p, int parent_fir
 
 enum token eval_ruleset(tac_session *session, tac_realm *realm)
 {
-    enum token res = lookup_user_profile(session);
+    size_t key_len = 0;
+    char *key = user_profile_key(session, &key_len);
+    enum token res = lookup_user_profile(session, key, key_len);
     if (res != S_unknown)
 	report(DEBACL | DEBUG_REGEX_FLAG,
 	       "%s@%s: cached: %s (profile: %s)", session->username.txt,
 	       session->nac_addr_ascii.txt, codestring[res].txt, session->profile ? session->profile->name.txt : "n/a");
     else
-	res = eval_ruleset_r(session, realm, session->ctx->realm->script_realm_parent_first);
+	res = eval_ruleset_r(session, realm, session->ctx->realm->script_realm_parent_first, key, key_len);
     // the cache key does not hold all the fields the profile acl can test, so the acl runs for each request
     if (res == S_permit && session->profile && session->profile->acl)
 	res = eval_profile_acl(session, session->profile, session->ctx->realm->script_realm_parent_first);

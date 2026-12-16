@@ -770,7 +770,8 @@ struct user_profile_cache {
     struct log_item *motd_banner;
     time_t valid_until;
     enum token res;
-    uint32_t crc32;
+    char *key;			/* user_profile_key() */
+    size_t key_len;
     uint32_t serial;
 };
 

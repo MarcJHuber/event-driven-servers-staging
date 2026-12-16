@@ -327,6 +327,142 @@ class CallCheckLog(CallCheckCase):
         """The deny of the endpoint profile is logged as a deny, not with the hint of the access check."""
         self.assertEqual(self.logged("ACK", "00:00:00:00:00:09"), "denied by ACL")
 
+
+def _crc32_table():
+    """The table of crc32_update() (misc/crc32.c): CRC-32 with polynomial 0x04C11DB7, highest bit first."""
+    table = []
+    for i in range(256):
+        c = i << 24
+        for _ in range(8):
+            c = ((c << 1) ^ (0x04C11DB7 if c & 0x80000000 else 0)) & 0xFFFFFFFF
+        table.append(c)
+    return table
+
+
+CRC32_TABLE = _crc32_table()
+
+
+def same_crc32(name):
+    """A printable name of the same length as name whose crc32_update() bytes differ, but give the same CRC.
+
+    crc32_update() is linear: for two strings of the same length, the CRC after the same bytes before and
+    after them is the same if the CRC of their XOR, from 0, is 0. The last 4 bytes of the XOR set that CRC
+    to 0 (each step back, the low byte of the value gives the table entry).
+    """
+    low = {t & 0xFF: k for k, t in enumerate(CRC32_TABLE)}
+    for n in range(256 ** 3):
+        head = bytes(b ^ ((n >> (8 * i)) & 0xFF) for i, b in enumerate(name.encode()[:-4]))
+        r = 0
+        for b in bytes(x ^ y for x, y in zip(head, name.encode())):
+            r = ((r << 8) ^ CRC32_TABLE[((r >> 24) ^ b) & 0xFF]) & 0xFFFFFFFF
+        ks, t = [], 0
+        for _ in range(4):
+            k = low[t & 0xFF]
+            ks.insert(0, k)
+            t = (t ^ CRC32_TABLE[k]) >> 8
+        tail = []
+        for k in ks:
+            tail.append(k ^ (r >> 24))
+            r = ((r << 8) ^ CRC32_TABLE[k]) & 0xFFFFFFFF
+        assert r == 0
+        other = head + bytes(d ^ b for d, b in zip(tail, name.encode()[-4:]))
+        if other != name.encode() and all(0x21 <= b < 0x7F for b in other):
+            return other.decode()
+    raise AssertionError("no printable name")
+
+
+@needs_loopback_net
+class RuleOnTheOriginalUserName(CallCheckCase):
+    """A rule on "user.original" for MAB requests with other User-Names from one MAC on one connection."""
+
+    CONFIG = DEVICE + f"""
+	endpoint {MAC} {{ }}
+	ruleset {{
+		rule {{ script {{ if (user.original == allowed) permit deny }} }}
+	}}
+"""
+
+    def test_each_user_name_gets_its_own_result(self):
+        """The ruleset result of User-Name "allowed" is not the result of User-Name "other" with the same MAC."""
+        client = self.radius(SECRET)
+        r = call_check(client, "allowed", "allowed", MAC)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        r = call_check(client, "other", "other", MAC)
+        self.assertEqual(r.code_name, "Access-Reject", r)
+        r = call_check(client, "allowed", "allowed", MAC)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+    def test_same_crc32(self):
+        """Two User-Names with the same CRC32 of the key fields get their own results."""
+        other = same_crc32("allowed")
+        self.assertNotEqual(other, "allowed")
+        client = self.radius(SECRET)
+        r = call_check(client, "allowed", "allowed", MAC)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        r = call_check(client, other, other, MAC)
+        self.assertEqual(r.code_name, "Access-Reject", (other, r))
+
+    def test_field_boundaries(self):
+        """User-Name "allowed-" with "11:22..." and User-Name "allowed" with "-11:22..." are two keys: the same bytes in a row."""
+        client = self.radius(SECRET)
+        r = call_check(client, "allowed-", "allowed-", MAC)
+        self.assertEqual(r.code_name, "Access-Reject", r)
+        r = call_check(client, "allowed", "allowed", "-" + MAC)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+
+
+@needs_loopback_net
+class RuleOnTheUserNameOfAnAlias(CallCheckCase):
+    """A rule on "user" for PAP requests as a user and as its alias on one connection."""
+
+    CONFIG = DEVICE + """
+	user alice {
+		alias = bob
+		password login = clear pw
+		password pap = login
+	}
+	profile ok { script { permit } }
+	ruleset {
+		rule { script { if (user == alice) { profile = ok permit } deny } }
+	}
+"""
+
+    def test_alias_and_user_get_their_own_results(self):
+        client = self.radius(SECRET)
+        r = client.access_request("bob", "pw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Reject", r)
+        r = client.access_request("alice", "pw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+
+@needs_loopback_net
+class RewriteInTheRuleset(CallCheckCase):
+    """A rewrite in the ruleset sets user.original: the result cache still finds the result of the same PAP request."""
+
+    CONFIG = None
+
+    def test_second_request_gets_the_cached_result(self):
+        d = self.start_daemon(DEVICE + """
+	rewrite other { rewrite /^nomatch$$/ x }
+	user alice {
+		password login = clear pw
+		password pap = login
+	}
+	profile ok { script { permit } }
+	ruleset {
+		rule { script { rewrite user = other profile = ok permit } }
+	}
+""", debug=512)
+        client = self.radius(SECRET, daemon=d)
+        for i in range(2):
+            with self.subTest(request=i):
+                r = client.access_request("alice", "pw", message_authenticator=True)
+                self.assertEqual(r.code_name, "Access-Accept", r)
+        with open(d.stderr_path, errors="replace") as f:
+            self.assertIn("cached: permit (profile: ok)", f.read())
+
+
 VENDOR_SPECIFIC = 26
 JUNIPER = 2636
 JUNIPER_LOCAL_USER_NAME = 1
