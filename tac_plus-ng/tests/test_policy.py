@@ -35,11 +35,15 @@ Each condition that holds adds an AV pair "tactest-<name>=yes" to the
 shell authorization, so one request shows all of them.
 """
 
+import os
+import select
 import socket
+import threading
 import time
 import unittest
+from unittest import mock
 
-from tactest import DaemonTestCase, dns, features, needs_loopback_net, tacacs
+from tactest import LINUX, DaemonTestCase, detect, dns, features, needs_loopback_net, tacacs
 
 USER = """
 	user alice {
@@ -386,6 +390,99 @@ class DeviceDnsNameFromSecondDnsServer(PolicyTestCase):
                 self.fail("no name after 20 s, %d queries to the second server" % server.queries)
             time.sleep(1)
         self.assertGreater(server.queries, 0)
+
+
+class HeldDnsServer(dns.Server):
+    """A DNS server that answers the queries for a name only once the test released that name."""
+
+    def __init__(self, name):
+        self.held, self.released, self.lock = {}, set(), threading.Lock()
+        super().__init__(name)
+
+    def serve(self):
+        while not self.stop.is_set():
+            if select.select([self.sock], [], [], 0.1)[0]:
+                query, peer = self.sock.recvfrom(4096)
+                qname = qname_of(query)
+                with self.lock:
+                    self.queries += 1
+                    if qname not in self.released:
+                        self.held.setdefault(qname, []).append((query, peer))
+                        continue
+                self.sock.sendto(dns.ptr_reply(query, self.name), peer)
+
+    def wait(self, qname, timeout=10):
+        deadline = time.monotonic() + timeout
+        while qname not in self.held:
+            if time.monotonic() > deadline:
+                raise AssertionError(f"no query for {qname}")
+            time.sleep(0.01)
+
+    def release(self, qname):
+        with self.lock:
+            self.released.add(qname)
+            held = self.held.pop(qname, [])
+        for query, peer in held:
+            self.sock.sendto(dns.ptr_reply(query, self.name), peer)
+
+
+def qname_of(query):
+    labels, i = [], 12
+    while query[i]:
+        labels.append(query[i + 1:i + 1 + query[i]].decode())
+        i += 1 + query[i]
+    return ".".join(labels).lower()
+
+
+@needs_loopback_net
+@unittest.skipUnless(LINUX, "the worker and its TCP sockets from /proc")
+@unittest.skipUnless("ares" in features(), "the reverse lookup needs a build with c-ares")
+class CanceledReverseLookup(PolicyTestCase):
+    """The answer for the device of a closed connection must not end the lookup of a newer connection.
+
+    The worker can give the context of the closed connection to the next one, and the lookups of both have
+    that context as their key.
+    """
+
+    CONFIG = None
+
+    def test_answer_after_cancel(self):
+        server = HeldDnsServer("nas.example")
+        self.addCleanup(server.close)
+        # quarantine_size_mb=0: ASan gives a released context to the next connection, as glibc can
+        # "dns timeout = 0": requests do not wait, so each lookup is still held when its connection closes
+        with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "quarantine_size_mb=0"}):
+            d = self.start_daemon(USER + """
+	dns servers = "127.0.0.1:""" + str(server.addr[1]) + """"
+	dns reverse-lookup = yes
+	dns timeout = 0
+	device nas {
+		address = 127.0.6.0/24
+		key = tactest
+		single-connection = yes
+	}
+""" + shell_profile([]))
+        (worker,) = d.workers()
+
+        def qname(n):
+            return f"{n}.6.0.127.in-addr.arpa"
+
+        for n in range(1, 21):
+            with d.connect(source=f"127.0.6.{n}", single_connect=True) as c:
+                # the worker starts the lookup for the device with the first packet
+                self.assertTrue(c.author("alice", ["service=shell", "cmd="]).ok)
+                server.wait(qname(n))
+                # the answer for the connection before; the reply to the next request comes after the worker read it
+                server.release(qname(n - 1))
+                self.assertTrue(c.author("alice", ["service=shell", "cmd="]).ok)
+            deadline = time.monotonic() + 10
+            while detect.tcp_sockets(worker):
+                self.assertLess(time.monotonic(), deadline, "the worker did not close the connection")
+                time.sleep(0.01)
+        server.release(qname(20))
+        time.sleep(1)
+        with d.connect(source="127.0.6.21") as c:
+            self.assertTrue(c.author("alice", ["service=shell", "cmd="]).ok)
 
 
 class Alias(PolicyTestCase):
