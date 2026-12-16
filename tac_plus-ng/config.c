@@ -2077,6 +2077,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 			    break;
 #ifdef GLOB_NOMATCH
 			case GLOB_NOMATCH:
+			    globerror(sym->buf, ENOENT);
 			    break;
 #endif				/* GLOB_NOMATCH */
 			default:
@@ -3117,6 +3118,7 @@ static void parse_endpoint_group(struct sym *sym, tac_group *g, tac_realm *r)
 		break;
 #ifdef GLOB_NOMATCH
 	    case GLOB_NOMATCH:
+		globerror(sym->buf, ENOENT);
 		break;
 #endif				/* GLOB_NOMATCH */
 	    default:
@@ -4941,6 +4943,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	    glob_t globbuf = { 0 };
 
 	    sym_get(sym);
+
 	    parse(sym, S_equal);
 
 	    globerror_sym = sym;
@@ -4952,6 +4955,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 		break;
 #ifdef GLOB_NOMATCH
 	    case GLOB_NOMATCH:
+		globerror(sym->buf, ENOENT);
 		break;
 #endif				/* GLOB_NOMATCH */
 	    default:
@@ -5692,6 +5696,7 @@ static void parse_net(struct sym *sym, tac_realm *r, tac_user *user, tac_net *pa
 	    if (sym->code == S_file && !sym->flag_prohibit_include) {
 		glob_t globbuf = { 0 };
 		sym_get(sym);
+
 		parse(sym, S_equal);
 
 		globerror_sym = sym;
@@ -5703,12 +5708,13 @@ static void parse_net(struct sym *sym, tac_realm *r, tac_user *user, tac_net *pa
 		    break;
 #ifdef GLOB_NOMATCH
 		case GLOB_NOMATCH:
+		    globerror(sym->buf, ENOENT);
 		    break;
 #endif				/* GLOB_NOMATCH */
 		default:
 		    parse_file(sym->buf, net->nettree, NULL, net);
-		    globfree(&globbuf);
 		}
+		globfree(&globbuf);
 		sym_get(sym);
 	    } else {
 		parse(sym, S_equal);
