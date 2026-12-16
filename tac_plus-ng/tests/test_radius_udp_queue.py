@@ -368,12 +368,17 @@ SCM_UDPDATA = 7
 HOOK_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest", "spawnd_hook.c")
 
 
+def c_compiler():
+    """The C compiler for the hook, or None."""
+    return shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+
+
 class SpawndHook:
     """tactest/spawnd_hook.c (LD_PRELOAD) in the spawnd of one test: it holds or fails connect() of a reply socket,
     or holds sendmsg() of an SCM message."""
 
     def __init__(self, test):
-        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        cc = c_compiler()
         if not cc:
             test.skipTest("no C compiler for the LD_PRELOAD hook")
         self.test = test

@@ -23,7 +23,7 @@ import time
 import unittest
 
 from tactest import LINUX, SOURCE, DaemonTestCase, radius, udp_diag_missing
-from tactest.daemon import free_udp_port, sigstop, udp_sockets
+from tactest.daemon import free_udp_port, sigstop, udp_queues_by_inode, udp_sockets
 
 NETNS = "TACTEST_LINKLOCAL_NETNS"
 UNSHARE = ["unshare", "--user", "--net", "--map-root-user"]
@@ -92,6 +92,9 @@ class Namespace(unittest.TestCase):
         # a session of its own: at the timeout, the daemon of the child goes too, and with it the namespace
         # the queue tests list sockets with sock_diag (CONFIG_INET_UDP_DIAG is optional)
         classes = [MODULE + ".LinkLocal"] + ([] if udp_diag_missing() else [MODULE + ".LinkLocalQueue"])
+        from test_radius_udp_queue import c_compiler
+        if not udp_diag_missing() and c_compiler():     # the hook of the test is a C build
+            classes.append(MODULE + ".LinkLocalReplySocket")
         p = subprocess.Popen(UNSHARE + [sys.executable, "-m", "unittest", "-v"] + classes,
                              cwd=os.path.dirname(os.path.abspath(__file__)), env=dict(os.environ, **{NETNS: "1"}),
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -206,3 +209,59 @@ class LinkLocalQueue(LinkLocalBase):
             s.bind((GLOBAL_CLIENT, cport))
         got = self.same_address_clients(port, bind, lambda device: (SERVER, port, 0, socket.if_nametoindex(device)))
         self.assertEqual(got, [(device, "Access-Accept", True) for device in DEVICES])
+
+
+
+@unittest.skipUnless(os.environ.get(NETNS), "runs in the namespace of Namespace")
+class LinkLocalReplySocket(LinkLocalBase):
+    def test_same_link_local_client_of_another_link_on_the_reply_socket(self):
+        """Requests of fe80::1 on the second link wait on the reply socket for fe80::1 on the first link.
+
+        They came between bind() and connect() (the hook holds the connect()), and spawnd reads only 32 of them. The
+        worker of the first client gets the others; the scope ids differ, so it gives them back to spawnd.
+        """
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        port = free_udp_port("::1")
+        hook.start_daemon(POLICY, spawnd="\tlisten { address = :: port = %d protocol = UDP }\n"
+                          "\tspawn { instances min = 1 instances max = 1 }\n" % port)
+        cport = free_udp_port("::1", {port})
+        a, b = [self.link_local_client(device, cport) for device in DEVICES]
+        hook.arm("pause-before")
+        a.sendto(link_local_request(1), (GLOBAL_SERVER, port))
+        hook.wait(True)
+        held = hook.held_inode()
+        ids = set(range(100, 140))
+        for i in sorted(ids):
+            b.sendto(link_local_request(i), (GLOBAL_SERVER, port))
+        size = len(link_local_request(1)) * len(ids)
+        deadline = time.monotonic() + 5.0
+        while udp_queues_by_inode(GLOBAL_SERVER, port).get(held, 0) < size:
+            self.assertLess(time.monotonic(), deadline, "the requests of b are not on the reply socket of a")
+            select.select([], [], [], 0.005)
+        hook.go()
+        self.assertEqual((link_local_replies(b, len(ids), 5.0), link_local_replies(a, 2, 1.0)), (ids, {1}))
+
+    def link_local_client(self, device, port):
+        s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        self.addCleanup(s.close)
+        s.bind((CLIENT, port, 0, socket.if_nametoindex(device)))
+        return s
+
+
+def link_local_request(identifier):
+    req = radius.Packet(radius.ACCESS_REQUEST, identifier=identifier)
+    req.attributes = [(radius.USER_NAME, b"alice"),
+                      (radius.USER_PASSWORD, radius.encrypt_password("alicepw", SECRET, req.authenticator))]
+    return req.encode(SECRET, message_authenticator=True)
+
+
+def link_local_replies(sock, count, timeout):
+    """The identifiers of the replies that come within timeout."""
+    got = set()
+    deadline = time.monotonic() + timeout
+    while len(got) < count and time.monotonic() < deadline:
+        r, _, _ = select.select([sock], [], [], max(0.0, deadline - time.monotonic()))
+        if r:
+            got.add(radius.Packet.decode(sock.recv(4096)).identifier)
+    return got

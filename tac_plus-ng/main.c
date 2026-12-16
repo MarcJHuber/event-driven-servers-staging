@@ -2185,6 +2185,12 @@ static void udp_give_back(int sock, int listener, sockaddr_union *from, void *da
     common_data.scm_send_msg(ctx_spawnd ? ctx_spawnd->sock : -1, (struct scm_data *) r, -1);
 }
 
+// su_equal() ignores the IPv6 scope id, but one address can be on two links
+static int udp_peer_equal(sockaddr_union *a, sockaddr_union *b)
+{
+    return su_equal(a, b) && (a->sa.sa_family != AF_INET6 || b->sa.sa_family != AF_INET6 || a->sin6.sin6_scope_id == b->sin6.sin6_scope_id);
+}
+
 // A datagram of another client can wait on the socket: the kernel gave it to the socket before spawnd connected it.
 static ssize_t recv_udp(struct context *ctx, void *buf, size_t len)
 {
@@ -2195,7 +2201,7 @@ static ssize_t recv_udp(struct context *ctx, void *buf, size_t len)
 	do
 	    res = recvfrom(ctx->sock, buf, len, 0, &from.sa, &from_len);
 	while (res < 0 && errno == EINTR);
-	if (res < 0 || su_equal(&from, &ctx->udp_peer))
+	if (res < 0 || udp_peer_equal(&from, &ctx->udp_peer))
 	    return res;
 	udp_give_back(ctx->sock, ctx->udp_listener, &from, buf, res);
     }
@@ -2759,7 +2765,7 @@ static void udp_collect_socket(int s, struct scm_data_udp *first, tac_realm *r, 
 	ssize_t len = recvfrom(s, u.sd.data, SCM_UDP_DATA_MAX, MSG_DONTWAIT, &from.sa, &from_len);
 	if (len < 0)
 	    return;
-	if (!su_equal(&from, &peer))	// it came before spawnd connected s, and spawnd did not read it
+	if (!udp_peer_equal(&from, &peer))	// it came before spawnd connected s, and spawnd did not read it
 	    udp_give_back(s, first->listener, &from, u.sd.data, len);
 	else {
 	    u.sd.data_len = (short) len;
