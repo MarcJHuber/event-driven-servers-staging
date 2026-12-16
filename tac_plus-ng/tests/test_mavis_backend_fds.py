@@ -248,10 +248,12 @@ CLOSE_RANGE = 436
 def no_close_range_no_fd_list():
     """preexec_fn: close_range fails with ENOSYS and getdents64 with EPERM, as on Linux before 5.9 without /proc."""
     arch, getdents64 = SECCOMP_ARCH[platform.machine()]
-    ret_errno, ret_allow = 0x00050000, 0x7FFF0000
+    ret_errno, ret_allow, ret_kill = 0x00050000, 0x7FFF0000, 0x80000000
     ld_abs, jeq, ret = 0x20, 0x15, 0x06
-    prog = [(ld_abs, 0, 0, 4), (jeq, 0, 3, arch), (ld_abs, 0, 0, 0), (jeq, 2, 0, CLOSE_RANGE), (jeq, 2, 0, getdents64),
-            (ret, 0, 0, ret_allow), (ret, 0, 0, ret_errno | errno.ENOSYS), (ret, 0, 0, ret_errno | errno.EPERM)]
+    # a system call of another ABI (a 32-bit daemon) kills the process: it would get both fast paths
+    prog = [(ld_abs, 0, 0, 4), (jeq, 0, 6, arch), (ld_abs, 0, 0, 0), (jeq, 2, 0, CLOSE_RANGE), (jeq, 2, 0, getdents64),
+            (ret, 0, 0, ret_allow), (ret, 0, 0, ret_errno | errno.ENOSYS), (ret, 0, 0, ret_errno | errno.EPERM),
+            (ret, 0, 0, ret_kill)]
     code = ctypes.create_string_buffer(b"".join(struct.pack("=HBBI", *insn) for insn in prog))
     fprog = struct.pack("HP", len(prog), ctypes.addressof(code))
     libc = ctypes.CDLL(None, use_errno=True)
