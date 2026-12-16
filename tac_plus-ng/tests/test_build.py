@@ -405,6 +405,16 @@ class Programs(BuildTree):
         (runpath,) = (line for line in p.stdout.splitlines() if "(RUNPATH)" in line or "(RPATH)" in line)
         self.assertRegex(runpath, r"\[\$ORIGIN/\.\./lib[^:\]]*:")
 
+    @unittest.skipUnless(CC and sys.platform.startswith("linux"), "no gcc or clang, or no glibc headers")
+    def test_spawnd_compiles_with_ip_recvdstaddr(self):
+        """The UDP code of spawnd with IP_RECVDSTADDR and without IP_PKTINFO, as on the BSDs and macOS."""
+        top = self.tree()
+        self.configure(top, "--without-doc", "mavis")
+        header = os.path.join(top, "tactest-bsd.h")
+        with open(header, "w") as f:
+            f.write("#define _GNU_SOURCE 1\n#include <netinet/in.h>\n#undef IP_PKTINFO\n#define IP_RECVDSTADDR 7\n")
+        self.make(top, "mavis", "CPPFLAGS=-include " + header, "spawnd_accepted.o")
+
     @unittest.skipUnless(CC, "no gcc or clang")
     def test_make_uses_the_compiler_command(self):
         """--with-cc with flags: make compiles with that command."""

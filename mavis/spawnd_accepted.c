@@ -244,7 +244,7 @@ static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, s
 	}
 #elif defined(IP_RECVDSTADDR)
 	if (cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_RECVDSTADDR) {
-	    memcpy(&u->local_su->sin.sin_addr, CMSG_DATA(cmsg), 4);
+	    memcpy(&u->local_su.sin.sin_addr, CMSG_DATA(cmsg), 4);
 	    u->local_su.sa.sa_family = AF_INET;
 	    break;
 	}
