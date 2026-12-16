@@ -10,6 +10,7 @@ Calling-Station-Id is a MAB request: the daemon looks for the endpoint
 of that MAC address, locally or in the MAVIS backend.
 """
 
+import glob
 import html
 import os
 import re
@@ -71,6 +72,7 @@ class CallCheckCase(DaemonTestCase):
 
 
 MAC = "11:22:33:44:55:66"
+AGGREGATE = "\taggregate endpoint = 11:22:33:00:00:00/FF:FF:FF:00:00:00\n"
 TUNNEL_TYPE = 64
 TUNNEL_MEDIUM_TYPE = 65
 TUNNEL_PRIVATE_GROUP_ID = 81
@@ -478,19 +480,20 @@ class MabInTheTacinfoCache(CallCheckCase):
 
     CONFIG = None
 
-    def start(self, script="", ruleset=PERMIT, profile=vlan_profile(1234)):
+    def start(self, script="", ruleset=PERMIT, profile=vlan_profile(1234), options=""):
         cache = scratch_dir("tacinfo-mab")
         self.addCleanup(shutil.rmtree, cache)
-        d = self.start_daemon('\tmavis module = tacinfo_cache { directory = "%s" }\n' % cache + Stub.module(childs=(1, 1), script=script)
+        d = self.start_daemon('\tmavis module = tacinfo_cache { directory = "%s" %s }\n' % (cache, options)
+                              + Stub.module(childs=(1, 1), script=script)
                               + DEVICE + "\tendpoint backend = mavis\n" + ruleset)
         stub = Stub(d)
         user = MAC.replace(":", "")
         stub.set(users={user: {"profile": "{ %s }" % profile} if profile else {}}, result={"MAB": "ACK"})
-        return d, stub
+        return d, stub, cache
 
     def test_second_mab_is_answered_from_the_cache(self):
         """The second MAB for the MAC gets the same Access-Accept from the cache file, without a backend request."""
-        d, stub = self.start()
+        d, stub, _ = self.start()
         for source in ("backend", "cache"):
             with self.subTest(source=source):
                 r = mab(self.radius(SECRET, daemon=d))
@@ -498,12 +501,27 @@ class MabInTheTacinfoCache(CallCheckCase):
                 self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("MAB", "ACK")])
 
+    def test_endpoint_cache_timeout(self):
+        """A cache file older than "endpoint cache timeout" is not an answer: the backend gets the MAB request (manual)."""
+        d, stub, cache = self.start(options="endpoint cache timeout = 30")
+        r = mab(self.radius(SECRET, daemon=d))
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        (path,) = glob.glob(os.path.join(cache, "*", "*"))
+        for age, requests in ((20, 1), (40, 2)):
+            with self.subTest(age=age):
+                t = time.time() - age
+                os.utime(path, (t, t))
+                r = mab(self.radius(SECRET, daemon=d))
+                self.assertEqual(r.code_name, "Access-Accept", r)
+                self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
+                self.assertEqual(stub.count(), requests)
+
     def test_answer_with_a_verdict(self):
         """A MAC that the backend authorizes with VERDICT gets Access-Accept for each MAB, also if the ruleset denies.
 
         The endpoint has no profile, so the ruleset decides when there is no VERDICT.
         """
-        d, stub = self.start(MAB_VERDICT, """
+        d, stub, _ = self.start(MAB_VERDICT, """
 	ruleset {
 		rule { script { deny } }
 	}
@@ -514,6 +532,68 @@ class MabInTheTacinfoCache(CallCheckCase):
                 self.assertEqual(r.code_name, "Access-Accept", r)
         # the cache file has no VERDICT: the answer is not kept
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("MAB", "ACK")] * 2)
+
+
+@needs_loopback_net
+class EndpointStatementTurnsOnMab(CallCheckCase):
+    """The configuration of LocalUsers and one endpoint block: Call-Check with a MAC is MAB now (manual)."""
+
+    CONFIG = DEVICE + f"""
+	user {MAB_USER} {{
+		password login = clear {MAB_USER}
+		password pap = login
+	}}
+	endpoint 00:00:00:00:00:09 {{ }}
+""" + POLICY
+
+    def test_mac_configured_as_a_user(self):
+        """MAB for a MAC that is configured as a user, but not as an endpoint, gets Access-Reject."""
+        r = call_check(self.radius(SECRET), MAB_USER, MAB_USER, "11-22-33-44-55-66")
+        self.assertEqual(r.code_name, "Access-Reject", r)
+
+
+@needs_loopback_net
+class AggregateCoversItsEndpoints(CallCheckCase):
+    """An endpoint block for a MAC in the range of an aggregate does not apply (manual)."""
+
+    CONFIG = DEVICE + AGGREGATE + f"""
+	endpoint 11:22:33:00:00:00 {{
+		{vlan_profile(9)}
+	}}
+	endpoint {MAC} {{
+		{vlan_profile(1234)}
+	}}
+""" + PERMIT
+
+    def test_mac_in_the_range_gets_the_base_endpoint(self):
+        r = mab(self.radius(SECRET))
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"9"])
+
+
+class MacFormat(DaemonTestCase):
+    """The MAC address formats of the manual, in the endpoint list of a group."""
+
+    CONFIG = None
+
+    def parse(self, mac):
+        path = self.scratch_file("mac.cfg", f"""id = spawnd {{ listen = {{ port = 4949 }} }}
+id = tac_plus-ng {{
+	group g {{ endpoint = "{mac}" }}
+}}
+""")
+        return parse_only(path)
+
+    def test_formats(self):
+        for mac in ("112233445566", "11:22:33:44:55:66", "11-22-33-44-55-66", "1122.3344.5566", "AABB:ccdd:EEFF", "11::22-33.4455:66"):
+            with self.subTest(mac=mac):
+                code, out = self.parse(mac)
+                self.assertEqual(code, 0, out)
+        for mac in ("11:22:33:44:55:66:", "11:22:33:44:55", "11:22:33:44:55:66:77", "11_22_33_44_55_66", "1122334455gg"):
+            with self.subTest(mac=mac):
+                code, out = self.parse(mac)
+                self.assertGreater(code, 0, out)
+                self.assertIn("Expected a mac address", out)
 
 
 VENDOR_SPECIFIC = 26
@@ -828,9 +908,6 @@ class ExpiredEndpointInARealmWithoutUsers(CallCheckCase):
         self.assertEqual(r.code_name, "Access-Accept", r)
         self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
         self.assertEqual(stub.count(), 2)
-
-
-AGGREGATE = "\taggregate endpoint = 11:22:33:00:00:00/FF:FF:FF:00:00:00\n"
 
 
 @needs_loopback_net
