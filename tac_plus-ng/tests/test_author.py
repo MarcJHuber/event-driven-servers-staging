@@ -108,6 +108,35 @@ class Authorization(DaemonTestCase):
         self.assertEqual(r.status_name, "FAIL", r)
 
 
+class CommandWithNul(DaemonTestCase):
+    """A cmd or cmd-arg value ends at its first NUL, as the user name; the next arguments stay in cmd."""
+
+    CONFIG = POLICY.replace("if (cmd =~ /^show /) permit", """if (cmd =~ /^show x reload$$/) permit
+				if (cmd == "show x running-config") permit
+				if (cmd =~ "^show x startup-config$$") permit""")
+
+    def test_regex(self):
+        self.assertNotIn("/^show /", self.CONFIG)
+        r = self.connect().author("alice", ["service=shell", "cmd=show", "cmd-arg=x\x00y", "cmd-arg=reload"])
+        self.assertEqual(r.status_name, "PASS_ADD", r)
+
+    def test_equal(self):
+        r = self.connect().author("alice", ["service=shell", "cmd=show", "cmd-arg=x\x00y", "cmd-arg=running-config"])
+        self.assertEqual(r.status_name, "PASS_ADD", r)
+
+    def test_posix_regex(self):
+        r = self.connect().author("alice", ["service=shell", "cmd=show", "cmd-arg=x\x00y", "cmd-arg=startup-config"])
+        self.assertEqual(r.status_name, "PASS_ADD", r)
+
+    def test_nul_in_cmd_value(self):
+        r = self.connect().author("alice", ["service=shell", "cmd=show\x00y", "cmd-arg=x", "cmd-arg=reload"])
+        self.assertEqual(r.status_name, "PASS_ADD", r)
+
+    def test_other_command_is_denied(self):
+        r = self.connect().author("alice", ["service=shell", "cmd=show", "cmd-arg=x\x00y", "cmd-arg=other"])
+        self.assertEqual(r.status_name, "FAIL", r)
+
+
 class Accounting(DaemonTestCase):
     CONFIG = POLICY
 
