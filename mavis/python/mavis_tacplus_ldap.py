@@ -44,6 +44,7 @@ LDAP_HOSTS
 	Examples: "ldap01 ldap02", "ldaps://ads01:636 ldaps://ads02:636"
 	Each new connection tries the servers in this order, each one time.
 	If no server accepts the connection, the request gets a backend error.
+	The user binds use the server and address of the LDAP_USER connection only.
 
 LDAP_SCOPE
 	LDAP search scope (BASE, LEVEL, SUBTREE)
@@ -256,12 +257,25 @@ def ldap_bind(c):
 	# the server detection reads the root DSE once, at the start
 	return c.bind(read_server_info=False)
 
-# A new connection, bound as LDAP_USER unless bind is False; TLS comes first:
-def ldap_connect(bind=True):
+# The server of the connection c, with only the address of c: a name can resolve to another address
+class AddressServer(ldap3.Server):
+	def __init__(self, c):
+		s = c.server
+		super().__init__(s.name, get_info=s.get_info, tls=s.tls, connect_timeout=s.connect_timeout)
+		# the entries of ldap3 (getaddrinfo() and two availability fields); proto 0 also fits AF_UNIX
+		self.address = [[c.socket.family, socket.SOCK_STREAM, 0, '', c.socket.getpeername(), None, None]]
+
+	@property
+	def address_info(self):
+		return self.address
+
+# A new connection to LDAP_HOSTS or to server, bound as LDAP_USER unless bind is False; TLS comes first:
+def ldap_connect(bind=True, server=None):
 	# no referrals: ldap3 binds to the referral host with the credentials of this connection, as ldapmavis-mt
 	# a pool for each connection: a ServerPool keeps a reference to each connection that used it
 	# active=1: one try for each server, then a backend error (active=True waits until a server answers)
-	c = ldap3.Connection(ldap3.ServerPool(servers, ldap3.FIRST, active=1), receive_timeout=ldap_connect_timeout, auto_referrals=False)
+	c = ldap3.Connection(server or ldap3.ServerPool(servers, ldap3.FIRST, active=1),
+		receive_timeout=ldap_connect_timeout, auto_referrals=False)
 	try:
 		c.open(read_server_info=False)
 		if not c.server.ssl:
@@ -273,22 +287,29 @@ def ldap_connect(bind=True):
 		print(e, file=sys.stderr)
 		# closes the socket without an unbind request on a connection that can be in a failed TLS handshake
 		c.strategy.close()
+		# a failed open leaves the socket, and close() skips it
+		if c.socket is not None:
+			c.socket.close()
 		raise
 	return c
 
 # The user binds have a connection of their own, so conn stays bound as LDAP_USER:
 user_conn = None
 
+# The user binds on the server and the address of conn: the user exists there, and the group searches run there
 def user_bind(dn, password):
 	global user_conn
+	peer = conn.socket.getpeername()
 	if user_conn is not None and not user_conn.closed:
 		try:
-			return user_conn.rebind(user=dn, password=password, read_server_info=False)
-		except ldap3.core.exceptions.LDAPException as e:
+			if user_conn.socket.getpeername() == peer:
+				return user_conn.rebind(user=dn, password=password, read_server_info=False)
+		except (ldap3.core.exceptions.LDAPException, OSError) as e:
 			# the server can have closed the connection (a restart, an idle timeout): bind on a new one
 			print(e, file=sys.stderr)
-			user_conn.strategy.close()
-	user_conn = ldap_connect(bind=False)
+		user_conn.strategy.close()
+	# an error here closes conn too (backend_error()): the next request connects to LDAP_HOSTS again
+	user_conn = ldap_connect(bind=False, server=AddressServer(conn))
 	return user_conn.rebind(user=dn, password=password, read_server_info=False)
 
 def search_error(r, description=None):
