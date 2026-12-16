@@ -131,6 +131,13 @@ class RequestsOfOneClient(DaemonTestCase):
         send_while_stopped(d.pid, [(s, access_request(1)), (s, b"\x01\x05" + b"\x00" * 4498)])
         self.assertEqual(replies(s, 1, 5.0), {1})
 
+    def test_short_datagram_between_requests(self):
+        """A datagram that is no RADIUS packet waits between two requests: the worker drops it, not the next one."""
+        d = self.start_daemon(POLICY, udp=True)
+        s = udp_client(self, d)
+        send_while_stopped(d.pid, [(s, access_request(1)), (s, b"\x01\x05\x00\x14abcd"), (s, access_request(3))])
+        self.assertEqual(replies(s, 2, 5.0), {1, 3})
+
     def test_may_close_after_each_request(self):
         """"single-connection may-close = yes": the context stays until the worker read all queued requests."""
         d = self.start_daemon(POLICY.replace("radius.key =", "single-connection may-close = yes\n\t\tradius.key ="),
@@ -181,6 +188,12 @@ class SingleProcessRequestsOfOneClient(DaemonTestCase):
         got = replies(s, 2, 5.0)
         s.send(access_request(3))
         self.assertEqual(got | replies(s, 1, 5.0), {1, 2, 3})
+
+    def test_short_datagram_between_requests(self):
+        d = self.start_daemon(POLICY, udp=True, spawnd="\tsingle process = yes\n")
+        s = udp_client(self, d)
+        send_while_stopped(d.pid, [(s, access_request(1)), (s, b"\x01\x05\x00\x14abcd"), (s, access_request(3))])
+        self.assertEqual(replies(s, 2, 5.0), {1, 3})
 
 
 SCM_UDPDATA_MORE = 8     # enum scm_token in mavis/scm.h
