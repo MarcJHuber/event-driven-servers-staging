@@ -151,6 +151,7 @@ class Domain:
         "aged": (512, ""),
         "locked": (512, ""),
         "lockmsg": (512, ""),
+        "unicode": (512, ""),
     }
 
     def __init__(self):
@@ -597,6 +598,23 @@ class AdMt(AdTests, DaemonTestCase):
     def env(self, ca):
         return {"LDAP_OPT_X_TLS_CACERTFILE": ca,
                 "LDAP_OPT_X_TLS_REQUIRE_CERT": "LDAP_OPT_X_TLS_DEMAND"}
+
+    def test_password_change_utf16(self):
+        """A new password that is not valid UTF-8 gets FAIL and the password stays; U+1F600 (a surrogate pair in
+        unicodePwd) is the same password as in the bind."""
+        d = self.start()
+        user = self.login("unicode")
+        with d.connect() as c:
+            r = c.ascii_login(user, "", data=["unicode-pw", b"unicode-\xf0", b"unicode-\xf0"])
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        self.assertEqual(self.domain.bind_code("unicode", "unicode-pw"), "")
+        new = "unicode-\U0001f600"
+        with d.connect() as c:
+            r = c.ascii_login(user, "", data=["unicode-pw", new, new])
+        self.assertEqual(r.statuses[-1], "PASS", r)
+        for password, status in ((new, "PASS"), ("unicode-pw", "FAIL")):
+            with self.subTest(password=password), d.connect() as c:
+                self.assertEqual(c.pap(user, password).status_name, status)
 
 
 @unittest.skipUnless(URL, SKIP_REASON)
