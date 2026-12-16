@@ -406,7 +406,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	username = session->username;
 
     dump_av_pairs(session, avc, "<<< received user");
-    result = mavis_answer_result(session, avc, username.txt);
+    // the request has the MAC of the station, the base MAC of an aggregate is the cache key only
+    result = mavis_answer_result(session, avc, session->username.txt);
 
     const char *type = session->mavis_data->mavistype;
     int is_info = !strcmp(type, AV_V_TACTYPE_INFO);
@@ -655,7 +656,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     }
     if (result) {
 	session->mavis_latency = timediff(&session->mavis_data->start);
-	report(session, LOG_INFO_MAVIS, ~0, "result for user %s is %s [%lu ms]", username.txt, result, session->mavis_latency);
+	report(session, LOG_INFO_MAVIS, ~0, "result for user %s is %s [%lu ms]", session->username.txt, result, session->mavis_latency);
     }
 }
 

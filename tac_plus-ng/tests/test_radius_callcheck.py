@@ -534,3 +534,45 @@ class ExpiredEndpointInARealmWithoutUsers(CallCheckCase):
         self.assertEqual(r.code_name, "Access-Accept", r)
         self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
         self.assertEqual(stub.count(), 2)
+
+
+AGGREGATE = "\taggregate endpoint = 11:22:33:00:00:00/FF:FF:FF:00:00:00\n"
+
+
+@needs_loopback_net
+class AggregateWithTheMavisBackend(CallCheckCase):
+    """An endpoint aggregate and "endpoint backend = mavis": the backend gets the MAC of the station."""
+
+    CONFIG = Stub.module() + DEVICE + AGGREGATE + """
+	endpoint backend = mavis
+	mavis cache timeout = 60
+""" + PERMIT
+
+    def test_mab_ack_for_a_mac_in_the_range(self):
+        """The ACK for the station MAC gives Access-Accept, and the next MAC of the range gets the cached endpoint of the aggregate."""
+        stub = Stub(self.daemon)
+        stub.set(users={"112233445566": {"profile": "{ %s }" % vlan_profile(1234)}}, result={"MAB": "ACK"})
+        r = mab(self.radius(SECRET), "11:22:33:44:55:66")
+        self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub.requests()], [("MAB", "112233445566", "ACK")])
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
+        r = mab(self.radius(SECRET), "11:22:33:00:00:77")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
+        self.assertEqual(stub.count(), 1, "the second MAC of the range did not use the cached endpoint of the aggregate")
+
+
+@needs_loopback_net
+class AggregateBaseMacWithTheMavisBackend(CallCheckCase):
+    """The same configuration, with a new daemon: no endpoint in the cache."""
+
+    CONFIG = AggregateWithTheMavisBackend.CONFIG
+
+    def test_mab_ack_for_the_base_mac(self):
+        """The base MAC of the aggregate gets Access-Accept too."""
+        stub = Stub(self.daemon)
+        stub.set(users={"112233000000": {"profile": "{ %s }" % vlan_profile(1234)}}, result={"MAB": "ACK"})
+        r = mab(self.radius(SECRET), "11:22:33:00:00:00")
+        self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub.requests()], [("MAB", "112233000000", "ACK")])
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
