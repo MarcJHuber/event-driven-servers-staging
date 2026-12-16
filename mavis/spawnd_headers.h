@@ -129,6 +129,7 @@ struct spawnd_context {
     struct track_data track_data;
     struct udp_queue *udp_queue_start;
     struct udp_queue **udp_queue_tail;
+    int udp_queue_len;
 };
 
 void get_exec_path(char **, char *);

@@ -269,6 +269,15 @@ static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, s
     return u;
 }
 
+#define UDP_QUEUE_MAX 64		// datagrams that wait in the queue of a listener; more stay in the socket buffers
+
+static void udp_queue_append(struct spawnd_context *ctx, struct udp_queue *q)
+{
+    *ctx->udp_queue_tail = q;
+    ctx->udp_queue_tail = &q->next;
+    ctx->udp_queue_len++;
+}
+
 static struct udp_queue *read_udp(struct spawnd_context *ctx, int s, sockaddr_union *remote_su)
 {
     struct udp_queue *u;
@@ -279,6 +288,7 @@ static struct udp_queue *read_udp(struct spawnd_context *ctx, int s, sockaddr_un
 	u->next = NULL;
 	if (!ctx->udp_queue_start)
 	    ctx->udp_queue_tail = &ctx->udp_queue_start;
+	ctx->udp_queue_len--;
 	memcpy(remote_su, &u->remote_su, sizeof(sockaddr_union));
 	return u;
     }
@@ -377,19 +387,18 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 
 	sockaddr_union remote_su_tmp;
 
-	for (int i = 0; i < 32; i++) {
+	for (int i = 0; i < 32 && ctx->udp_queue_len < UDP_QUEUE_MAX; i++) {
 	    struct udp_queue *q = read_udp_from_wire(ctx, cur, &remote_su_tmp);
 	    if (!q)
 		break;
-	    *ctx->udp_queue_tail = q;
-	    ctx->udp_queue_tail = &q->next;
+	    udp_queue_append(ctx, q);
 	}
-	for (int i = 0; i < 32; i++) {
+	for (int i = 0; i < 32 && ctx->udp_queue_len < UDP_QUEUE_MAX; i++) {
 	    struct udp_queue *q = read_udp_from_wire(ctx, s, &remote_su_tmp);
 	    if (!q)
 		break;
-	    *ctx->udp_queue_tail = q;
-	    ctx->udp_queue_tail = &q->next;
+	    memcpy(&q->local_su, &u->local_su, sizeof(sockaddr_union));	// s has no IP_PKTINFO: it is bound to this address
+	    udp_queue_append(ctx, q);
 	}
 
 	// incoming queue is filled, build out queue;
@@ -402,6 +411,7 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	    *qp = q->next;
 	    if (!*qp)
 		ctx->udp_queue_tail = qp;
+	    ctx->udp_queue_len--;
 	    u->sd_udp.more++;
 	    q->sd_udp.type = SCM_UDPDATA_MORE;
 	    q->next = NULL;

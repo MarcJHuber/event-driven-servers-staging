@@ -7,14 +7,17 @@ finds them all in one read.
 
 import os
 import select
+import shutil
 import signal
 import socket
+import subprocess
+import tempfile
 import threading
 import time
 import unittest
 
 from tactest import LINUX, DaemonTestCase, features, needs_loopback_net, needs_udp_diag, radius, tls
-from tactest.daemon import free_udp_port, sigstop, udp_sockets
+from tactest.daemon import free_udp_port, sanitizers, sigstop, udp_sockets
 import test_tls
 from test_radius import NAS, POLICY, SECRET
 
@@ -157,6 +160,138 @@ class SingleProcessRequestsOfOneClient(DaemonTestCase):
         got = replies(s, 2, 5.0)
         s.send(access_request(3))
         self.assertEqual(got | replies(s, 1, 5.0), {1, 2, 3})
+
+
+HOOK_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest", "connect_hook.c")
+
+
+class ConnectHook:
+    """tactest/connect_hook.c (LD_PRELOAD) in the spawnd of one test: it holds or fails connect() of a reply socket."""
+
+    def __init__(self, test):
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if not cc:
+            test.skipTest("no C compiler for the LD_PRELOAD hook")
+        self.test = test
+        self.dir = tempfile.mkdtemp(prefix="tactest-connect-hook-")
+        test.addCleanup(shutil.rmtree, self.dir, True)
+        self.lib = os.path.join(self.dir, "connect_hook.so")
+        subprocess.run([cc, "-shared", "-fPIC", "-o", self.lib, HOOK_SOURCE, "-ldl"], check=True, timeout=120,
+                       stdin=subprocess.DEVNULL, capture_output=True)
+
+    def start_daemon(self, *args, **kw):
+        env = {"LD_PRELOAD": self.lib, "TACTEST_CONNECT_HOOK": self.dir}
+        saved = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            return self.test.start_daemon(*args, **kw)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k)
+                else:
+                    os.environ[k] = v
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def arm(self, name):
+        open(self.path(name), "w").close()
+
+    def wait(self, exists, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while os.path.exists(self.path("paused")) != exists:
+            if time.monotonic() > deadline:
+                raise AssertionError("connect() of the reply socket is %s held" % ("not" if exists else "still"))
+            select.select([], [], [], 0.005)
+
+    def go(self):
+        self.arm("go")
+        self.wait(False)
+
+
+def wait_queue(address, port, remote, timeout=5.0):
+    """Wait until a datagram is on the socket of address and port that is connected to remote."""
+    deadline = time.monotonic() + timeout
+    while not any(r == remote and q for r, q in udp_sockets(address, port)):
+        if time.monotonic() > deadline:
+            raise AssertionError("no datagram on the socket for %s" % (remote,))
+        select.select([], [], [], 0.005)
+
+
+@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+@needs_loopback_net
+@needs_udp_diag
+class DatagramOnTheReplySocket(DaemonTestCase):
+    """A datagram of the client on the new reply socket, before spawnd gives that socket to the worker.
+
+    The reply socket has no IP_PKTINFO: spawnd takes the destination address of the first datagram, to which the
+    socket is bound. The datagram goes to the worker with the first one, and its reply comes from that address.
+    """
+
+    CONFIG = None
+
+    def test_reply_from_the_address_of_the_request(self):
+        hook = ConnectHook(self)
+        port = free_udp_port("127.0.0.1")
+        hook.start_daemon(POLICY, spawnd="\tlisten { address = 0.0.0.0 port = %d protocol = UDP }\n" % port)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(s.close)
+        s.bind((NAS, 0))
+        s.connect(("127.0.0.2", port))
+        hook.arm("pause-after")
+        s.send(access_request(1))
+        hook.wait(True)
+        s.send(access_request(2))
+        wait_queue("127.0.0.2", port, s.getsockname())
+        hook.go()
+        self.assertEqual(replies(s, 2, 5.0), {1, 2})
+
+
+@unittest.skipUnless(LINUX, "/proc")
+@needs_loopback_net
+class FloodFromOneClient(DaemonTestCase):
+    """A client that sends without a pause: the memory of spawnd stays, and other clients get replies."""
+
+    CONFIG = None
+
+    def test_spawnd_memory_and_other_clients(self):
+        d = self.start_daemon(POLICY, udp=True)
+
+        def rss():
+            with open("/proc/%d/status" % d.pid) as f:
+                return next(int(line.split()[1]) for line in f if line.startswith("VmRSS:"))
+        before = rss()
+        done = threading.Event()
+
+        def flood():
+            packets = [access_request(i) for i in range(256)]
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as f:
+                f.bind((NAS, 0))
+                f.connect(d.udp_addr)
+                f.setblocking(False)
+                i = 0
+                while not done.is_set():
+                    try:
+                        f.send(packets[i & 0xff])
+                    except BlockingIOError:
+                        pass
+                    i += 1
+        t = threading.Thread(target=flood)
+        t.start()
+        try:
+            served = []
+            for i in range(4):
+                select.select([], [], [], 1.0)
+                s = udp_client(self, d)
+                s.send(access_request(i))
+                served.append(replies(s, 1, 3.0) == {i})
+        finally:
+            done.set()
+            t.join()
+        if "address" not in sanitizers():     # ASan keeps freed memory in its quarantine
+            self.assertLess(rss() - before, 16 * 1024, "kB more in spawnd after the flood")
+        self.assertEqual(served, [True] * 4)
 
 
 def client_hello_fragment(data):
