@@ -290,6 +290,7 @@ static struct udp_queue *read_udp(struct spawnd_context *ctx, int s, sockaddr_un
     if (ctx->udp_queue_start) {
 	u = ctx->udp_queue_start;
 	ctx->udp_queue_start = ctx->udp_queue_start->next;
+	u->next = NULL;
 	if (!ctx->udp_queue_start)
 	    ctx->udp_queue_tail = &ctx->udp_queue_start;
 	memcpy(remote_su, &u->remote_su, sizeof(sockaddr_union));
