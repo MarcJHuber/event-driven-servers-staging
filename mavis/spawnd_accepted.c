@@ -366,7 +366,8 @@ void spawnd_accepted_next(struct spawnd_context *ctx)
 	} else {
 	    io_set_i(common_data.io, ctx->fn);
 	}
-    }
+    } else if (spawnd_data.overload == S_close && ctx->socktype == SOCK_DGRAM && ctx->fn > -1)
+	io_set_i(common_data.io, ctx->fn);	// at the limit, spawnd_accepted() drops the datagrams
 }
 
 // The kernel can give a datagram of another client to the reply socket after spawnd read it; the worker gives it back.
@@ -402,7 +403,7 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused))
 	if (common_data.users_cur >= common_data.users_max_total) {	// another listener took the last slot
 	    if (spawnd_data.overload == S_close)	// as for TCP: the datagram is dropped
 		free(read_udp(ctx, ctx->fn, &remote_su));
-	    io_sched_del(common_data.io, ctx, (void *) spawnd_accepted);	// spawnd_resume_listeners() starts it again
+	    spawnd_accepted_next(ctx);	// no timer; spawnd_resume_listeners() starts it again
 	    DebugOut(DEBUG_NET);
 	    return;
 	}

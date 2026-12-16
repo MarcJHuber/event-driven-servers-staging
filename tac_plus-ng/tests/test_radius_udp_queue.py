@@ -451,6 +451,31 @@ class UserLimit(DaemonTestCase):
         self.assertEqual((before, after, d.proc.poll()), (2, [{0}, {1}, {2}, {3}], None))
 
 
+@unittest.skipUnless(LINUX, "SIGSTOP")
+@needs_loopback_net
+@needs_udp_diag
+class UserLimitClose(DaemonTestCase):
+    """"overload = close" at the user limit: spawnd drops the datagrams, as it closes TCP connections."""
+
+    CONFIG = None
+
+    def test_datagrams_dropped_at_the_limit(self):
+        """The timer of the queue takes the last slot (b): spawnd reads and drops the datagram of c."""
+        d = self.start_daemon(POLICY, udp=True, check=False,
+                              spawnd="\toverload = close\n\tspawn { instances min = 1 instances max = 1 users max = 2 }\n")
+        (worker,) = d.workers()
+        a, b, c = udp_client(self, d), udp_client(self, d), udp_client(self, d)
+        send_while_stopped(d.pid, [(a, access_request(1)), (b, access_request(2))])
+        got = replies(a, 1, 5.0) | replies(b, 1, 5.0)
+        c.send(access_request(3))
+        deadline = time.monotonic() + 5.0
+        while listener_queue(*d.udp_addr):
+            self.assertLess(time.monotonic(), deadline, "spawnd does not read the listener at the limit")
+            select.select([], [], [], 0.01)
+        os.kill(worker, signal.SIGKILL)
+        self.assertEqual((got, replies(c, 1, 3.0)), ({1, 2}, set()))
+
+
 @unittest.skipUnless(LINUX, "/proc")
 @needs_loopback_net
 class FloodFromOneClient(DaemonTestCase):

@@ -466,6 +466,9 @@ acl accept ::1</screen>
         <literal>queue</literal> | <literal>reset</literal>)</para>
         <para>If the maximum number of users is reached, either close, reset
         or queue new connections. The latter is the default.</para>
+        <para>For a UDP listener, <literal>close</literal> drops the new
+        datagrams, and <literal>queue</literal> keeps them until a user slot
+        is free.</para>
       </listitem>
       <listitem>
         <para><literal>tcp keepalive</literal> ( <literal>count</literal> |
