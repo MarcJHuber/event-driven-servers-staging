@@ -522,6 +522,13 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		if (session_only)
 		    caching_period = 0;
 
+		// The account dates of the INFO user also apply to the user of a final MS-CHAP profile.
+		time_t info_from = 0, info_until = 0;
+		if (u && !strcmp(type, AV_V_TACTYPE_MSCHAP)) {
+		    info_from = u->valid_from;
+		    info_until = u->valid_until;
+		}
+
 		// mavis_switch() keeps only a session-specific user, it stays held until the end of the session
 		session->user = NULL;
 
@@ -560,6 +567,11 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		    mavis_parse_error(session);
 		    return;
 		}
+
+		if (info_from > u->valid_from)
+		    u->valid_from = info_from;
+		if (info_until && (!u->valid_until || info_until < u->valid_until))
+		    u->valid_until = info_until;
 
 		session->user = u;
 		hold_session_user(session);

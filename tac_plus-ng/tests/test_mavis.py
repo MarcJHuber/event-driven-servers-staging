@@ -1451,6 +1451,28 @@ class CachedUserRealm(DaemonTestCase):
                          [("INFO", "bob", "ACK"), ("MSCH", "bob", "ACK"), ("INFO", "alice", "ACK"), ("MSCH", "alice", "ACK")])
 
     @unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
+    def test_mschap_keeps_info_expiry_for_a_reply_profile_without_dates(self):
+        module = Stub.module(childs=(1, 1), script="""
+		script out {
+			if ($$TACTYPE == MSCH) {
+				set $$TACPROFILE = "{ }"
+			}
+		}
+""")
+        body = "\tmavis cache timeout = 120\n" + module + BACKEND + PERMIT + "\tms-chap backend = mavis prefetch\n"
+        body += "\trealm dev { mavis cache timeout = 0 ms-chap backend = mavis prefetch }\n"
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw", "profile": "{ valid until = 2001-01-01 }"},
+                        "bob": {"password": "bpw", "profile": "{ valid until = 2099-01-01 }"}}, result={"MSCH": "ACK"})
+        for listener in ("dev", None):
+            for user, status in (("bob", "PASS"), ("alice", "FAIL")):
+                with self.subTest(listener=listener, user=user), d.connect(listener=listener) as c:
+                    self.assertEqual(c.mschap(user, "pw").status_name, status)
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()],
+                         [("INFO", "bob"), ("MSCH", "bob"), ("INFO", "alice"), ("MSCH", "alice")] * 2)
+
+    @unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
     def test_cached_mschap_checks_account_expiry_in_the_auth_reply(self):
         module = Stub.module(childs=(1, 1), script="""
 		script out {
