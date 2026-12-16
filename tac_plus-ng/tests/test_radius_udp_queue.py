@@ -11,6 +11,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -19,7 +20,8 @@ import unittest.mock
 
 from tactest import (LINUX, DaemonTestCase, features, needs_loopback_net, needs_udp_diag, needs_unix_diag, needs_wchan,
                      radius, tls, wchan)
-from tactest.daemon import DaemonError, cpu_seconds, free_udp_port, sanitizers, sigstop, spawnd_queue, udp_queues_by_inode, udp_sockets
+from tactest.daemon import (DaemonError, cpu_seconds, free_udp_port, proc_stat, sanitizers, sigstop, spawnd_queue,
+                            udp_queues_by_inode, udp_sockets)
 import test_tls
 from test_process import epoll_set
 from test_radius import NAS, POLICY, SECRET
@@ -57,12 +59,36 @@ def worker_socket(master, worker):
         return False
 
 
-def follower_read_tried(master, worker):
+def poll_wchan():
+    """The wchan of a process that waits in poll(): the name differs between kernel builds (inlined functions)."""
+    script = "import select, sys\np = select.poll()\nsys.stdout.write('ready\\n')\nsys.stdout.flush()\np.poll()\n"
+    with subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE) as p:
+        try:
+            p.stdout.readline()
+            deadline = time.monotonic() + 5
+            names = []
+            # the same name twice: the helper is in poll(), not in a page fault on its way there
+            while len(names) < 2 or names[-1] != names[-2] or names[-1] == "0":
+                if time.monotonic() > deadline:
+                    raise AssertionError("no wchan of a process in poll(): %s" % names)
+                names.append(wchan(p.pid))
+                select.select([], [], [], 0.02)
+            return names[-1]
+        finally:
+            p.kill()
+
+
+def follower_read_tried(master, worker, poll_name):
     """True when the worker read the first message of spawnd, and then waits in poll() or closed its socket to spawnd."""
     try:
-        return not spawnd_queue(master, worker) and wchan(worker) == "do_sys_poll"
+        return not spawnd_queue(master, worker) and wchan(worker) == poll_name
     except DaemonError:     # no Unix socket to spawnd
         return True
+    except PermissionError:     # /proc/<pid>/fd of a process that exited (a zombie)
+        st = proc_stat(worker)
+        if st is None or st[0] == "Z":
+            return True
+        raise
 
 
 def send_to_listener(sends):
@@ -335,6 +361,7 @@ class FollowerAfterTheWorkerRead(DaemonTestCase):
     SPAWND = "\tspawn { instances min = 1 instances max = 1 }\n"
 
     def test_worker_waits_for_the_next_datagram(self):
+        poll_name = poll_wchan()
         hook = SpawndHook(self)
         d = hook.start_daemon(POLICY, udp=True, spawnd=self.SPAWND)
         (worker,) = d.workers()
@@ -347,7 +374,7 @@ class FollowerAfterTheWorkerRead(DaemonTestCase):
         send_while_stopped(d.pid, [(a, access_request(i)) for i in (1, 2)])
         hook.wait(True)
         deadline = time.monotonic() + 5.0
-        while not follower_read_tried(d.pid, worker):
+        while not follower_read_tried(d.pid, worker, poll_name):
             self.assertLess(time.monotonic(), deadline, "the worker does not read the first datagram")
             select.select([], [], [], 0.005)
         hook.go()
