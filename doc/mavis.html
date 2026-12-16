@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">MAVIS - Modular Attribute-Value Interchange System</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: 66e52ed6c8e2a7c410904466105d5ef967ef742a $<br></span>
+<span class="releaseinfo">$Id: 2dc15c8e78b317e2375639fad367ba5756ab2f8a $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -58,9 +58,9 @@
 <dt>5.3. <a class="lk" href="#AEN1194">MAVIS Scripting Language</a></dt>
 </dl>
 </dd>
-<dt>6. <a class="lk" href="#AEN1414">Testing your MAVIS configuration</a></dt>
-<dt>7. <a class="lk" href="#AEN1423">Environmental Variables</a></dt>
-<dt>8. <a class="lk" href="#AEN1428">Copyrights and Acknowledgements</a></dt>
+<dt>6. <a class="lk" href="#AEN1435">Testing your MAVIS configuration</a></dt>
+<dt>7. <a class="lk" href="#AEN1444">Environmental Variables</a></dt>
+<dt>8. <a class="lk" href="#AEN1449">Copyrights and Acknowledgements</a></dt>
 </dl>
 </div>
 <div class="section">
@@ -1128,6 +1128,7 @@ id = ftpd {
 <li>
 <p><tt class="literal">unset</tt> <span class="emphasis"><i class="emphasis">attribute</i></span></p>
 <p>Clears the specified MAVIS attribute.</p>
+<p>A module that reads the request (for example <span class="emphasis"><i class="emphasis">userdb</i></span>, <span class="emphasis"><i class="emphasis">external</i></span> or <span class="emphasis"><i class="emphasis">remote</i></span>) checks a request of the type <tt class="literal">FTP</tt> or <tt class="literal">TACPLUS</tt> after its <tt class="literal">script in</tt>, if that script does not stop with <tt class="literal">return</tt> or <tt class="literal">skip</tt>. The request must have the attributes that libmavis checks in a request of the application: <tt class="literal">USER</tt>, and for <tt class="literal">TACPLUS</tt> also <tt class="literal">TACTYPE</tt>. For <tt class="literal">FTP</tt>, the attributes are <tt class="literal">USER</tt>, <tt class="literal">PASSWORD</tt> and <tt class="literal">IPADDR</tt>. If one of them is missing (for example, a script removed it), the module and the modules below it do not get the request, and the <tt class="literal">script out</tt> of the module does not run. The answer is the request with <tt class="literal">RESULT</tt> <tt class="literal">ERR</tt> and <tt class="literal">COMMENT</tt> "invalid request". The <tt class="literal">action error</tt> of the module does not apply to it. The modules above it can change the answer.</p>
 </li>
 <li>
 <p><tt class="literal">toupper</tt> <span class="emphasis"><i class="emphasis">attribute</i></span></p>
@@ -1343,7 +1344,7 @@ id = tac_plus {
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1414" id="AEN1414">6. Testing your MAVIS configuration</a></h2>
+<h2 class="section"><a name="AEN1435" id="AEN1435">6. Testing your MAVIS configuration</a></h2>
 <p>You'll almost certainly want to validate that your backend configuration behaves as expected. You can do so using the <tt class="literal">mavistest</tt> binary. Syntax is:</p>
 <pre class="screen">mavistest [options] &lt;config&gt; &lt;id&gt; &lt;type&gt; &lt;user&gt; [&lt;password&gt;]
 
@@ -1368,14 +1369,14 @@ Sample usage: mavistest -d -1  /usr/local/etc/tac_plus.cfg tac_plus TACPLUS joe 
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1423" id="AEN1423">7. Environmental Variables</a></h2>
+<h2 class="section"><a name="AEN1444" id="AEN1444">7. Environmental Variables</a></h2>
 <p>Text enclosed in double quotes may make use of environment variables, e.g.:</p>
 <pre class="screen">filename = "${HOME}/log.txt"</pre>
 <p>The braces are required. This applies to the configuration file only: tac_plus-ng does not replace environment variables in a user profile or other text from a backend.</p>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1428" id="AEN1428">8. Copyrights and Acknowledgements</a></h2>
+<h2 class="section"><a name="AEN1449" id="AEN1449">8. Copyrights and Acknowledgements</a></h2>
 <p>Please see the source for copyright and licensing information of individual files.</p>
 <ul>
 <li>
@@ -1423,7 +1424,7 @@ this stuff is worth it, you can buy me a beer in return.   Poul-Henning Kamp
 </li>
 <li>
 <p>The end-user documentation included with the redistribution, if any, must include the following acknowledgment:</p>
-<a name="AEN1477" id="AEN1477"></a>
+<a name="AEN1498" id="AEN1498"></a>
 <blockquote class="BLOCKQUOTE">
 <p>This product includes software developed by Marc Huber (<code class="email">&lt;<a class="lk" href="mailto:Marc.Huber@web.de">Marc.Huber@web.de</a>&gt;</code>).</p>
 </blockquote>

@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 66e52ed6c8e2a7c410904466105d5ef967ef742a $
+   $Id: 2dc15c8e78b317e2375639fad367ba5756ab2f8a $
      __________________________________________________________
 
    Table of Contents
@@ -1179,6 +1179,19 @@ id = ftpd {
        the latest condition matching operation.
      * unset attribute
        Clears the specified MAVIS attribute.
+       A module that reads the request (for example userdb,
+       external or remote) checks a request of the type FTP or
+       TACPLUS after its script in, if that script does not stop
+       with return or skip. The request must have the attributes
+       that libmavis checks in a request of the application: USER,
+       and for TACPLUS also TACTYPE. For FTP, the attributes are
+       USER, PASSWORD and IPADDR. If one of them is missing (for
+       example, a script removed it), the module and the modules
+       below it do not get the request, and the script out of the
+       module does not run. The answer is the request with RESULT
+       ERR and COMMENT "invalid request". The action error of the
+       module does not apply to it. The modules above it can
+       change the answer.
      * toupper attribute
        Converts the specified MAVIS attribute to upper case.
      * tolower attribute
