@@ -748,6 +748,7 @@ struct tac_session {
 	BISTATE(eval_prompt_only);
 	BISTATE(flag_rule_prompt);
 	BISTATE(is_callcheck);
+	BISTATE(key_missed);	/* the ruleset tested a value that is not in the key of the result cache */
     } __attribute__((__packed__));
     enum token mavisauth_res;
     u_int authfail_delay;

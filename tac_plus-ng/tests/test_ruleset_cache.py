@@ -1,0 +1,245 @@
+"""The ruleset result cache of a connection: a request gets the cached result only if the rules give it the same result.
+
+Each test sends two requests on one connection. The requests differ only in one field, and a rule on
+that field gives them different results. The second request must not get the cached result of the first.
+"""
+
+import struct
+import time
+import unittest
+
+from tactest import DaemonTestCase, Stub, features, needs_loopback_net
+from tactest.tacacs import AUTHEN_SVC_LOGIN, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_PAP
+from test_policy import HeldDnsServer
+from test_radius import DICTIONARY, NAS, SECRET
+
+AUTHEN_CHPASS = 2
+AUTHEN_METH_LOCAL = 5
+AUTHEN_METH_TACACSPLUS = 6
+NAS_IP_ADDRESS = 4
+CALLED_STATION_ID = 30
+NAS_PORT_TYPE = 61
+
+TACACS = """
+	device lab {
+		address = 127.0.0.10
+		key = tactest
+		single-connection = yes
+	}
+	user alice { password login = clear pw }
+	user bob { password pap = permit }
+	profile ok { script { %(profile)s } }
+	ruleset {
+		rule { script { %(script)s } }
+	}
+"""
+
+RADIUS = f"""
+	include = "{DICTIONARY}"
+	device radius-nas {{
+		address = {NAS}
+		key = tactest
+		radius.key = {SECRET}
+	}}
+	device other {{
+		address = 192.0.2.50
+		tag = far
+	}}
+	user alice {{
+		password login = clear pw
+		password pap = login
+	}}
+	profile ok {{ script {{ permit }} }}
+	ruleset {{
+		rule {{ script {{ %s }} }}
+	}}
+"""
+
+
+def permit_if(condition):
+    """A rule that permits with profile "ok" if the condition holds, else denies."""
+    return "if (%s) { profile = ok permit } deny" % condition
+
+
+@needs_loopback_net
+class TacacsField(DaemonTestCase):
+    """TACACS+ requests on one single-connection connection."""
+
+    CONFIG = None
+
+    def connection(self, script, profile="permit", top="", **kw):
+        self.d = self.start_daemon(top + TACACS % dict(script=script, profile=profile), **kw)
+        c = self.connect(source="127.0.0.10", daemon=self.d)
+        c.single_connect = True
+        return c
+
+    def author(self, c, args=("service=shell", "cmd="), **kw):
+        return c.author("alice", list(args), **kw).status_name
+
+    def test_same_request_uses_the_cache(self):
+        """The key holds the fields that a rule can test, and the second request with the same fields finds it."""
+        c = self.connection(permit_if("service == shell && priv-lvl == 1"), debug=512)
+        for _ in range(2):
+            self.assertEqual(self.author(c), "PASS_ADD")
+        with open(self.d.stderr_path, errors="replace") as f:
+            self.assertEqual(f.read().count("cached: permit (profile: ok)"), 1)
+
+    def test_authen_action(self):
+        """A password change with the same password: the rule denies it after the login."""
+        c = self.connection(permit_if("authen-action == login"), top=Stub.module() + "\tlogin backend = mavis chpass\n")
+        self.assertEqual(c.ascii_login("alice", "pw").status_name, "PASS")
+        s = c.session()
+        first = s.start(user="alice", action=AUTHEN_CHPASS, authen_type=AUTHEN_TYPE_ASCII)
+        self.assertEqual(s.dialog(first, {"GETDATA": ["pw"], "GETPASS": ["pw", "pw"]}).status_name, "FAIL")
+
+    def test_authen_type(self):
+        c = self.connection(permit_if("authen-type == ascii"))
+        self.assertEqual(self.author(c, authen_type=AUTHEN_TYPE_ASCII), "PASS_ADD")
+        self.assertEqual(self.author(c, authen_type=AUTHEN_TYPE_PAP), "FAIL")
+
+    def test_authen_service(self):
+        c = self.connection(permit_if("authen-service == login"))
+        self.assertEqual(self.author(c, service=AUTHEN_SVC_LOGIN), "PASS_ADD")
+        self.assertEqual(self.author(c, service=AUTHEN_SVC_PPP), "FAIL")
+
+    def test_authen_method(self):
+        c = self.connection(permit_if('authen-method == "tacacs+"'))
+        self.assertEqual(self.author(c, authen_method=AUTHEN_METH_TACACSPLUS), "PASS_ADD")
+        self.assertEqual(self.author(c, authen_method=AUTHEN_METH_LOCAL), "FAIL")
+
+    def test_priv_lvl(self):
+        c = self.connection(permit_if("priv-lvl == 1"))
+        self.assertEqual(self.author(c, priv_lvl=1), "PASS_ADD")
+        self.assertEqual(self.author(c, priv_lvl=15), "FAIL")
+
+    def test_service(self):
+        c = self.connection(permit_if("service == shell"))
+        self.assertEqual(self.author(c, ["service=shell"]), "PASS_ADD")
+        self.assertEqual(self.author(c, ["service=ppp"]), "FAIL")
+
+    def test_protocol(self):
+        c = self.connection(permit_if("protocol == ip"))
+        self.assertEqual(self.author(c, ["service=ppp", "protocol=ip"]), "PASS_ADD")
+        self.assertEqual(self.author(c, ["service=ppp", "protocol=ipv6"]), "FAIL")
+
+    def test_type(self):
+        c = self.connection(permit_if("type == authen"))
+        self.assertEqual(c.ascii_login("alice", "pw").status_name, "PASS")
+        self.assertEqual(self.author(c), "FAIL")
+
+    def test_cmd(self):
+        c = self.connection(permit_if('cmd == "show version"'))
+        self.assertEqual(self.author(c, ["service=shell", "cmd=show", "cmd-arg=version"]), "PASS_ADD")
+        self.assertEqual(self.author(c, ["service=shell", "cmd=show", "cmd-arg=clock"]), "FAIL")
+
+    def test_arg(self):
+        c = self.connection(permit_if("arg[addr] == 10.0.0.1"))
+        self.assertEqual(self.author(c, ["service=ppp", "protocol=ip", "addr*10.0.0.1"]), "PASS_REPL")
+        self.assertEqual(self.author(c, ["service=ppp", "protocol=ip", "addr*10.0.0.2"]), "FAIL")
+
+    def test_log_format_string(self):
+        c = self.connection(permit_if('"$${cmd}" == "show version"'))
+        self.assertEqual(self.author(c, ["service=shell", "cmd=show", "cmd-arg=version"]), "PASS_ADD")
+        self.assertEqual(self.author(c, ["service=shell", "cmd=show", "cmd-arg=clock"]), "FAIL")
+
+    def test_password(self):
+        c = self.connection(permit_if("password == pw1"))
+        self.assertEqual(c.pap("bob", "pw1").status_name, "PASS")
+        self.assertEqual(c.pap("bob", "pw2").status_name, "FAIL")
+
+    def test_context(self):
+        """The profile sets the context of the first request; the rule denies the second, the same request."""
+        c = self.connection("if (context == admin) deny profile = ok permit", profile="context = admin permit")
+        self.assertEqual(self.author(c), "PASS_ADD")
+        self.assertEqual(self.author(c), "FAIL")
+
+    def test_time(self):
+        """A time range of one minute: the second request comes in the next minute."""
+        for _ in range(3):
+            while time.gmtime().tm_sec >= 40:
+                time.sleep(1)
+            minute = time.gmtime().tm_min
+            c = self.connection(permit_if("time == this-minute"),
+                                top='\ttime zone = UTC\n\ttime this-minute { "%d * * * *" }\n' % minute)
+            # the daemon can take more than 20 s to start: then the minute of its configuration is over
+            now = time.gmtime()
+            if now.tm_min == minute and now.tm_sec < 50:
+                break
+        else:
+            self.fail("no daemon started in the minute of its configuration")
+        self.assertEqual(self.author(c), "PASS_ADD")
+        # eval_timespec() keeps its result until the second 1 of the next minute
+        while time.gmtime().tm_min == minute or time.gmtime().tm_sec < 1:
+            time.sleep(0.2)
+        self.assertEqual(self.author(c), "FAIL")
+
+    def dns_connection(self, condition, name):
+        """The DNS server answers the reverse lookups only after the test released them; the requests wait 1 s."""
+        server = HeldDnsServer(name)
+        self.addCleanup(server.close)
+        c = self.connection(permit_if(condition), top="""
+	dns servers = "127.0.0.1:%d"
+	dns reverse-lookup = yes
+	dns timeout = 1
+""" % server.addr[1])
+        return c, server
+
+    @unittest.skipUnless("ares" in features(), "the reverse lookup needs a build with c-ares")
+    def test_nac_name(self):
+        """The first request has no name for the client; the second one has it.
+
+        A request whose lookup timed out keeps the client without a name for 10 s (cleanup_session()).
+        """
+        c, server = self.dns_connection("nac-name == client.example", "client.example")
+        self.assertEqual(self.author(c, rem_addr="192.0.2.7"), "FAIL")
+        retry = time.monotonic() + 11.5
+        server.release("7.2.0.192.in-addr.arpa")
+        time.sleep(max(0.0, retry - time.monotonic()))
+        self.assertEqual(self.author(c, rem_addr="192.0.2.7"), "PASS_ADD")
+
+    @unittest.skipUnless("ares" in features(), "the reverse lookup needs a build with c-ares")
+    def test_device_dns_name(self):
+        """The first request has no name for the device; the second one has it."""
+        c, server = self.dns_connection("device.dnsname == nas.example", "nas.example")
+        self.assertEqual(self.author(c), "FAIL")
+        server.release("10.0.0.127.in-addr.arpa")
+        self.assertEqual(self.author(c), "PASS_ADD")
+
+
+@needs_loopback_net
+class RadiusField(DaemonTestCase):
+    """RADIUS/TCP requests from the NAS address on one connection."""
+
+    CONFIG = None
+
+    def client(self, script):
+        d = self.start_daemon(RADIUS % script)
+        return self.radius(SECRET, daemon=d, source=NAS, tcp=True)
+
+    def access(self, client, attributes=()):
+        return client.access_request("alice", "pw", attributes=attributes, message_authenticator=True).code_name
+
+    def test_device_name(self):
+        """NAS-IP-Address selects the device of the request."""
+        client = self.client("if (device.name == other) deny profile = ok permit")
+        self.assertEqual(self.access(client), "Access-Accept")
+        self.assertEqual(self.access(client, [(NAS_IP_ADDRESS, bytes([192, 0, 2, 50]))]), "Access-Reject")
+
+    def test_device_tag(self):
+        client = self.client("if (device.tag == far) deny profile = ok permit")
+        self.assertEqual(self.access(client), "Access-Accept")
+        self.assertEqual(self.access(client, [(NAS_IP_ADDRESS, bytes([192, 0, 2, 50]))]), "Access-Reject")
+
+    def test_string_attribute(self):
+        client = self.client(permit_if("radius[Called-Station-Id] == aa"))
+        self.assertEqual(self.access(client, [(CALLED_STATION_ID, "aa")]), "Access-Accept")
+        self.assertEqual(self.access(client, [(CALLED_STATION_ID, "bb")]), "Access-Reject")
+
+    def test_integer_attribute(self):
+        client = self.client(permit_if("radius[NAS-Port-Type] == 15"))
+        self.assertEqual(self.access(client, [(NAS_PORT_TYPE, struct.pack("!I", 15))]), "Access-Accept")
+        self.assertEqual(self.access(client, [(NAS_PORT_TYPE, struct.pack("!I", 19))]), "Access-Reject")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3283,14 +3283,25 @@ static void parse_ruleset(struct sym *sym, tac_realm *realm)
     sym_get(sym);
 }
 
-// the key fields of a cache entry, each with its length first (0 for no value): the name of the user and the user
-// name of the request differ for an alias; user.original is the User-Name of a Call-Check request or the name before
-// a rewrite; NULL if the session has no user for the cache
+static str_t *or_none(str_t *s)
+{
+    static str_t none = { 0 };
+    return s ? s : &none;
+}
+
+// the key fields of a cache entry, each with its length first (0 for no value): the request values that a rule can
+// test and that can differ on one connection, see key_misses(); NULL if the session has no user for the cache
 static char *user_profile_key(tac_session *session, size_t *key_len)
 {
     if (!session->user || session->user_is_session_specific)
 	return NULL;
-    str_t *f[] = { &session->user->name, &session->username, &session->username_orig, &session->nac_addr_ascii, &session->port };
+    str_t priv_lvl = { .txt = (char *) &session->priv_lvl, .len = sizeof(session->priv_lvl) };
+    str_t host = { .txt = (char *) &session->host, .len = sizeof(session->host) };
+    str_t *f[] = { &session->user->name, &session->username, &session->username_orig, &session->nac_addr_ascii, &session->port,
+	&session->nac_dns_name, &session->ctx->device_dns_name, &host, &priv_lvl, &session->service, &session->protocol,
+	or_none(session->type), or_none(session->authen_action), or_none(session->authen_type), or_none(session->authen_service),
+	or_none(session->authen_method)
+    };
     size_t n = 0;
     for (size_t i = 0; i < sizeof(f) / sizeof(f[0]); i++)
 	n += sizeof(size_t) + (f[i]->txt ? f[i]->len : 0);
@@ -3307,6 +3318,32 @@ static char *user_profile_key(tac_session *session, size_t *key_len)
     }
     *key_len = n;
     return key;
+}
+
+// a condition on a value that is not in the key: a ruleset that tests it does not use the cache
+static int key_misses(struct mavis_cond *m)
+{
+    switch (m->type) {
+    case S_time:
+    case S_radius:
+	return 1;
+    case S_equal:
+    case S_regex:
+    case S_slash:
+	switch (m->s.token) {
+	case S_arg:
+	case S_cmd:
+	case S_context:
+	case S_password:
+	case S_radius:
+	case S_string:
+	    return 1;
+	default:
+	    return 0;
+	}
+    default:
+	return 0;
+    }
 }
 
 static int same_key(struct user_profile_cache *e, char *key, size_t key_len)
@@ -3404,7 +3441,7 @@ static enum token lookup_user_profile(tac_session *session, char *key, size_t ke
 // key: the key before the ruleset, which can rewrite the user name
 static void cache_user_profile(tac_session *session, enum token res, char *key, size_t key_len)
 {
-    if (!key || !session->user || session->user_is_session_specific)
+    if (!key || !session->user || session->user_is_session_specific || session->key_missed)
 	return;
 
     int j = 0;
@@ -3499,8 +3536,10 @@ enum token eval_ruleset(tac_session *session, tac_realm *realm)
 	report(DEBACL | DEBUG_REGEX_FLAG,
 	       "%s@%s: cached: %s (profile: %s)", session->username.txt,
 	       session->nac_addr_ascii.txt, codestring[res].txt, session->profile ? session->profile->name.txt : "n/a");
-    else
+    else {
+	session->key_missed = BISTATE_NO;
 	res = eval_ruleset_r(session, realm, session->ctx->realm->script_realm_parent_first, key, key_len);
+    }
     // the cache key does not hold all the fields the profile acl can test, so the acl runs for each request
     if (res == S_permit && session->profile && session->profile->acl)
 	res = eval_profile_acl(session, session->profile, session->ctx->realm->script_realm_parent_first);
@@ -6454,6 +6493,8 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 
     if (!m)
 	return 0;
+    if (key_misses(m))
+	session->key_missed = BISTATE_YES;
     switch (m->type) {
     case S_exclmark:
 	res = !tac_script_cond_eval(session, m->m.e[0], level);
