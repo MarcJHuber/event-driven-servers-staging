@@ -1118,6 +1118,7 @@ static void accept_control_tls(struct context *ctx, int cur)
     str_set(&ctx->tls_conn_cipher, (char *) SSL_get_cipher(ctx->tls), 0);
     snprintf(buf, sizeof(buf), "%d", SSL_get_cipher_bits(ctx->tls, NULL));
     str_set(&ctx->tls_conn_cipher_strength, mem_strdup(ctx->mem, buf), 0);
+// FIXME ... eventually remember SSL_get0_group_name(ctx->tls)
 
     if (ctx->alpn_passed == TRISTATE_NO) {
 	reject_conn(ctx, "ALPN", __func__, __LINE__);
@@ -2195,6 +2196,9 @@ static int dtls_ver_ok(u_int ver, u_char v)
 // A ClientHello can have the DTLS 1.0 record version for any DTLS version (RFC 6347 4.1).
 static int dtls_record_type(u_int versions, u_char *buf, size_t len)
 {
+    // DTLSv1.3: Just have the first byte for checking ...
+    if ((len > 1 && (buf[0] & 0xE0) == 0x20) && dtls_ver_ok(versions, DTLS1_3_VERSION & 0xff))
+	return 0x20;
     if (len < TLS_PEEK_LEN || (buf[0] != 0x16 && buf[0] != 0x17) || buf[1] != 0xfe)
 	return 0;
     // the record of a DTLS 1.2 ClientHello may carry version DTLS 1.0 (RFC 6347 4.1)
@@ -2366,9 +2370,9 @@ static void accept_control_check_tls(struct context *ctx, int cur __attribute__(
 	    cleanup(ctx, ctx->sock);
 	    return;
 	}
-	if (ctx->tls_autodetect == TRISTATE_YES && tmp[0] == 0x16) {
+	if (ctx->tls_autodetect == TRISTATE_YES && (dtls == 0x16 || dtls == 0x20)) {
 	    if (ctx->udp)
-		ctx->use_dtls = (dtls == 0x16) ? BISTATE_YES : BISTATE_NO;
+		ctx->use_dtls = (dtls == 0x16 ||dtls == 0x20) ? BISTATE_YES : BISTATE_NO;
 	    else
 		ctx->use_tls = (tls_hello_record_version_ok(tmp + 1) && tmp[5] == 1) ? BISTATE_YES : BISTATE_NO;
 	}
