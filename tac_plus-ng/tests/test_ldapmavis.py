@@ -4340,6 +4340,14 @@ class LdapPerlGeneric(LdapPerlOldCase):
         pairs, p = answer("rita")
         self.assertEqual(pairs.get("6"), "NAK", p)
 
+    def test_user_name_with_a_backslash(self):
+        """The search filter has the user name with its escapes (RFC 4515): the user ab\\cd logs in."""
+        user = (f"\ndn: uid=ab\\5Ccd,ou=people,{BASE}\nobjectClass: inetOrgPerson\nuid: ab\\cd\ncn: ab\nsn: ab\n"
+                "userPassword: abpw\n")
+        d = self.start(self.slapd(user).url, LDAP_SKIP_STARTTLS="1")
+        with d.connect() as c:
+            self.assertEqual(c.pap("ab\\cd", "abpw").status_name, "PASS")
+
     def test_authorize_only_password_change_attributes(self):
         """FLAG_AUTHORIZE_ONLY: the password change goes to the next module with the attributes of the server type.
         tacacs_schema: tacacsClient, tacacsMember and tacacsProfile, also with FLAG_USE_MEMBEROF; another type with

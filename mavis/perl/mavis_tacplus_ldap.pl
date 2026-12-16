@@ -367,6 +367,7 @@ unless (defined $flag_use_memberof) {
 die "LDAP_HOSTS not defined" unless exists $ENV{'LDAP_HOSTS'};
 
 use Net::LDAP qw(LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION LDAP_INSUFFICIENT_ACCESS);
+use Net::LDAP::Util qw(escape_filter_value);
 use Net::LDAP::Constant qw(LDAP_EXTENSION_PASSWORD_MODIFY);
 use Net::LDAP::Extension::SetPassword;
 
@@ -548,7 +549,7 @@ while ($in = <>) {
 	$mesg = $ldap->search(base => $LDAP_BASE,
 						  filter => sprintf ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW ? $LDAP_FILTER_CHPW
 																				   : $LDAP_FILTER,
-											 $V[AV_A_USER]),
+											 escape_filter_value($V[AV_A_USER])),
 						  scope => $LDAP_SCOPE, attrs => ['1.1']);
 	if ($mesg->code){
 		goto down if defined($flag_fallthrough);

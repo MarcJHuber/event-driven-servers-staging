@@ -557,6 +557,17 @@ class Matrix:
         self.assertEqual(r.code_name, "Access-Reject", r)
         self.assert_no_fallback(d)
 
+    def test_user_name_that_ends_in_a_backslash(self):
+        """A user name that ends in a backslash (an LDAP filter escape, RFC 4515): FAIL, not ERROR.
+
+        The user name ACL of the daemon refuses "(", ")" and "*" before MAVIS.
+        """
+        d = self.start(REQUESTS["AUTH"][0] + FALLBACK_USER, stub=False)
+        for user in ("x\\", "\\"):
+            with self.subTest(user=user), d.connect() as c:
+                self.assertEqual(c.pap(user, WRONG).status_name, "FAIL")
+        self.assert_no_fallback(d)
+
     def assert_no_fallback(self, d):
         """No fallback period: the fallback-only user cannot log in."""
         with d.connect() as c:
