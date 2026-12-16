@@ -477,7 +477,7 @@ ssize_t update_bio(struct context *ctx)
 	    len = ctx->inject_buf->len;
 	    struct inject_buffer *b = ctx->inject_buf->next;
 	    ctx->inject_buf = b;
-	    BIO_write(ctx->rbio, ctx->inject_buf, (int) ctx->inject_buf->len);
+	    BIO_write(ctx->rbio, ctx->inject_buf->data, (int) ctx->inject_buf->len);
 	    mem_free(ctx->mem, &b);
 	} else {
 	    char buf[8192];
@@ -2401,7 +2401,7 @@ static int set_dtls_bio(struct context *ctx)
 {
     BIO *rbio = BIO_new(BIO_s_mem());
     BIO *wbio = BIO_new_socket(ctx->sock, BIO_NOCLOSE);
-    if (!rbio || !wbio || BIO_write(rbio, ctx->inject_buf, (int) ctx->inject_buf->len) != (int) ctx->inject_buf->len) {
+    if (!rbio || !wbio || BIO_write(rbio, ctx->inject_buf->data, (int) ctx->inject_buf->len) != (int) ctx->inject_buf->len) {
 	BIO_free(rbio);
 	BIO_free(wbio);
 	return 0;
