@@ -4007,6 +4007,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
           </tgroup>
         </informaltable>
         <para>If the left-hand side of a string or REGEX condition has no value (for example <literal>user.original</literal> before a rewrite, or <literal>vrf</literal> on Linux without a VRF), a condition with <literal>==</literal> is false, and a condition with <literal>!=</literal> is true.</para>
+        <para>On the left-hand side of a condition, a TACACS+ value with a NUL byte ends at the first NUL (for example <literal>user</literal>, <literal>port</literal>, <literal>service</literal> or <literal>arg[</literal><emphasis>attr</emphasis><literal>]</literal>). For <literal>cmd</literal>, each <literal>cmd</literal> and <literal>cmd-arg</literal> value ends at its first NUL, and the next <literal>cmd-arg=</literal> values stay in <literal>cmd</literal>. The log variables <literal>${cmd}</literal> and <literal>${args}</literal> continue after a NUL and show it as <literal>\000</literal>. This also applies to a string with log variables on the left-hand side of a condition.</para>
         <para>Railroad diagrams for conditions:</para>
         <mediaobject>
           <imageobject>
