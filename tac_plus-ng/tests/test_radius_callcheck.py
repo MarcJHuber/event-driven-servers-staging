@@ -576,3 +576,53 @@ class AggregateBaseMacWithTheMavisBackend(CallCheckCase):
         self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub.requests()], [("MAB", "112233000000", "ACK")])
         self.assertEqual(r.code_name, "Access-Accept", r)
         self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
+
+
+ENDPOINT_CONDITIONS = [
+    ("eq-colons", "endpoint == 11:22:33:44:55:66"),
+    ("eq-plain", "endpoint == 112233445566"),
+    ("eq-other", "endpoint == 11:22:33:44:55:77"),
+    ("ne-colons", "endpoint != 11:22:33:44:55:66"),
+    ("ne-plain", "endpoint != 112233445566"),
+    ("ne-other", "endpoint != 11:22:33:44:55:77"),
+    ("re-prefix", "endpoint =~ /^112233/"),
+]
+
+
+@needs_loopback_net
+class EndpointCondition(CallCheckCase):
+    """"endpoint ==", "endpoint !=" and "endpoint =~" in a script compare the normalized MAC of a Call-Check request."""
+
+    CONFIG = DEVICE + """
+	endpoint 11:22:33:44:55:66 { }
+	endpoint 11:22:33:44:55:88 { }
+	user 112233445566 {
+		password login = clear userpw
+	}
+	profile marks {
+		script {
+%s			permit
+		}
+	}
+	ruleset {
+		rule { script { profile = marks permit } }
+	}
+""" % "".join('\t\t\tif (%s) set radius[Reply-Message] = "%s"\n' % (c, n) for n, c in ENDPOINT_CONDITIONS)
+
+    def holds(self, mac):
+        return self.reply_messages(mab(self.radius(SECRET), mac))
+
+    def reply_messages(self, r):
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        return sorted(v.decode() for v in r.get(radius.REPLY_MESSAGE))
+
+    def test_the_mac_of_the_condition(self):
+        self.assertEqual(self.holds("11:22:33:44:55:66"), ["eq-colons", "eq-plain", "ne-other", "re-prefix"])
+
+    def test_another_mac(self):
+        self.assertEqual(self.holds("11:22:33:44:55:88"), ["ne-colons", "ne-other", "ne-plain", "re-prefix"])
+
+    def test_login_of_a_user_named_as_the_mac(self):
+        """A PAP request that is not Call-Check has no endpoint, also for a user name of 12 hex digits."""
+        r = self.radius(SECRET).access_request("112233445566", "userpw", message_authenticator=True)
+        self.assertEqual(self.reply_messages(r), ["ne-colons", "ne-other", "ne-plain"])

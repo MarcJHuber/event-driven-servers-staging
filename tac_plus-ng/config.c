@@ -6128,12 +6128,12 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 		return p ? p : m;
 	    }
 	    if (m->s.token == S_endpoint) {
-		m->type = S_endpoint;
 		char mac[13];
 		if (normalize_mac(sym->buf, strlen(sym->buf), mac))
 		    m->s.rhs = mem_strdup(mem, mac);
 		else
 		    m->s.rhs = mem_strdup(mem, sym->buf);
+		m->s.rhs_txt = m->s.rhs;
 		sym_get(sym);
 		return p ? p : m;
 	    }
@@ -6605,7 +6605,8 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 	    v = session->type;
 	    break;
 	case S_endpoint:
-	    v = &session->username;
+	    if (session->is_callcheck)
+		v = &session->username;
 	    break;
 	case S_user:
 	    v = &session->username;
