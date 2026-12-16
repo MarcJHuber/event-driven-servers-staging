@@ -178,6 +178,12 @@ struct udp_queue {
 
 static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, sockaddr_union *remote_su)
 {
+    struct pollfd pollfd = { .fd = s, .events = POLLIN };
+    if ((poll(&pollfd, 1, 0) != 1) || !(pollfd.revents & POLLIN)) {
+	DebugOut(DEBUG_NET);
+	return NULL;
+    }
+
     char buf[5000];
     char cbuf[512];
 
@@ -195,12 +201,6 @@ static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, s
 	.msg_control = (caddr_t) cbuf,
 	.msg_controllen = sizeof(cbuf)
     };
-
-    struct pollfd pollfd = { .fd = s, .events = POLLIN };
-    if ((poll(&pollfd, 1, 0) != 1) || !(pollfd.revents & POLLIN)) {
-	DebugOut(DEBUG_NET);
-	return NULL;
-    }
 
     ssize_t len = Recvmsg(s, &msg, 0);
     if (len < 1) {
