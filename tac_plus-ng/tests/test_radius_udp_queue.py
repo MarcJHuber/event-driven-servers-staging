@@ -131,6 +131,14 @@ class RequestsOfOneClient(DaemonTestCase):
         send_while_stopped(d.pid, [(s, access_request(1)), (s, b"\x01\x05" + b"\x00" * 4498)])
         self.assertEqual(replies(s, 1, 5.0), {1})
 
+    def test_may_close_after_each_request(self):
+        """"single-connection may-close = yes": the context stays until the worker read all queued requests."""
+        d = self.start_daemon(POLICY.replace("radius.key =", "single-connection may-close = yes\n\t\tradius.key ="),
+                              udp=True)
+        s = udp_client(self, d)
+        send_while_stopped(d.pid, [(s, access_request(i)) for i in (1, 2, 3)])
+        self.assertEqual(replies(s, 3, 5.0), {1, 2, 3})
+
 
 @unittest.skipUnless(LINUX, "workers through /proc")
 @needs_loopback_net

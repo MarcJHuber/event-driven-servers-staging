@@ -1906,7 +1906,7 @@ void cleanup_session(tac_session *session, int may_clean_ctx)
 	cleanse_string(session->password_new);
     mem_destroy(session->mem);
     mem_free(ctx->mem, &session);
-    if (((ctx->host->cleanup_when_idle == TRISTATE_YES) && may_clean_ctx)
+    if (((ctx->host->cleanup_when_idle == TRISTATE_YES) && may_clean_ctx && !inject_pending(ctx))	// queued requests first
 	&& (!ctx->single_connection_flag || (die_when_idle && !RB_first(ctx->sessions) && !RB_first(ctx->shellctxcache)))
 	&& ctx->eap_hold_until < io_now.tv_sec) {
 	if (ctx->out || ctx->delayed)	// pending output
