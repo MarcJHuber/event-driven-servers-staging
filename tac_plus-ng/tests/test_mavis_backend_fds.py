@@ -396,16 +396,69 @@ def wait_for_siblings():
         for name in os.listdir("/proc"):
             if name.isdigit() and int(name) != os.getpid():
                 try:
-                    with open("/proc/%s/stat" % name) as f:
-                        state, ppid = f.read().rsplit(")", 1)[1].split()[:2]
+                    # bytes: a process name need not be UTF-8
+                    with open("/proc/%s/stat" % name, "rb") as f:
+                        state, ppid = f.read().rsplit(b")", 1)[1].split()[:2]
                 except OSError:
                     continue
-                if int(ppid) == os.getppid() and state != "Z":
+                if int(ppid) == os.getppid() and state != b"Z":
                     break
         else:
             return
         time.sleep(0.01)
 """ + MT_BACKEND.replace("exact(12))\n", "exact(12))\n    wait_for_siblings()\n", 1)
+
+
+# external: the first child writes its pid to <argv[1]>/first, reads a request, closes stdout, waits for <argv[1]>/go,
+# writes a stderr line and exits; a later child answers each request NFD
+RETIRED_BACKEND = r"""
+import os, sys, time
+d = sys.argv[1]
+first = os.path.join(d, "first")
+if not os.path.exists(first):
+    with open(first + ".new", "w") as f:
+        f.write(str(os.getpid()))
+    os.rename(first + ".new", first)
+    for line in sys.stdin.buffer:
+        if line == b"=\n":
+            break
+    os.close(1)
+    deadline = time.monotonic() + 10
+    while not os.path.exists(os.path.join(d, "go")) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    os.write(2, b"late line\n")
+    os._exit(0)
+lines = []
+for line in sys.stdin.buffer:
+    if line == b"=\n":
+        av = dict(line.split(b" ", 1) for line in lines if line)
+        av[b"6"] = b"NFD"
+        sys.stdout.buffer.write(b"".join(b"%s %s\n" % kv for kv in av.items()) + b"=0\n")
+        sys.stdout.buffer.flush()
+        lines = []
+    else:
+        lines.append(line.rstrip(b"\n"))
+"""
+
+# external-mt framing; at a request it creates <argv[1]>/go and answers ACK when the first child of RETIRED_BACKEND ended
+AFTER_RETIRED_MT_BACKEND = r"""
+import os, sys, time
+
+def wait_for_first():
+    d = sys.argv[1]
+    open(os.path.join(d, "go"), "w").close()
+    with open(os.path.join(d, "first")) as f:
+        pid = f.read()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            with open("/proc/%s/stat" % pid, "rb") as f:
+                if f.read().rsplit(b")", 1)[1].split()[0] == b"Z":
+                    return
+        except OSError:
+            return
+        time.sleep(0.01)
+""" + MT_BACKEND.replace("exact(12))\n", "exact(12))\n    wait_for_first()\n", 1)
 
 
 class BackendStartLog(DaemonTestCase):
@@ -509,6 +562,46 @@ class BackendStartLog(DaemonTestCase):
         # mavistest has ended: each message is in the socket
         deadline = time.monotonic() + 10
         while not any(map(error.search, list(log.messages))):
+            self.assertLess(time.monotonic(), deadline, list(log.messages))
+            time.sleep(0.05)
+
+    @needs_syslog
+    @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
+    def test_external_stderr_of_an_ended_child(self):
+        """mavistest: a child of external ends, its successor answers NFD, and the next module answers.
+
+        The ended child writes its stderr line when the first module no longer has the event loop. The module logs
+        the line when mavistest drops it.
+        """
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        retired = self.scratch_file("retired.py", RETIRED_BACKEND)
+        work = os.path.dirname(retired)
+        after = self.scratch_file("after.py", AFTER_RETIRED_MT_BACKEND)
+        cfg = self.scratch_file("mavistest.cfg", f"""id = test {{
+	mavis module = external {{
+		exec = "{sys.executable}" "{sys.executable}" "-I" "{retired}" "{work}"
+		childs min = 1
+		childs max = 1
+	}}
+	mavis module = external-mt {{
+		exec = "{sys.executable}" "{sys.executable}" "-I" "{after}" "{work}"
+	}}
+}}
+""")
+        p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice", "pw"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(),
+                           check=False)
+        stderr = p.stderr.decode(errors="replace")
+        self.assertEqual(p.returncode, 0, stderr)
+        self.assertRegex(stderr, re.compile(r"^RESULT\s+ACK$", re.M))
+        with open(os.path.join(work, "first")) as f:
+            first = int(f.read())
+        line = re.compile(rb": %s: %d: late line\Z" % (re.escape(sys.executable.encode()), first))
+        # mavistest has ended: each message is in the socket
+        deadline = time.monotonic() + 10
+        while not any(map(line.search, list(log.messages))):
             self.assertLess(time.monotonic(), deadline, list(log.messages))
             time.sleep(0.05)
 
