@@ -46,6 +46,15 @@ def listener_queue(address, port):
     return sum(queue for remote, queue in udp_sockets(address, port) if remote is None)
 
 
+def worker_socket(master, worker):
+    """True if the worker has its Unix socket to spawnd."""
+    try:
+        spawnd_queue(master, worker)
+        return True
+    except DaemonError:
+        return False
+
+
 def follower_read_tried(master, worker):
     """True when the worker read the first message of spawnd, and then waits in poll() or closed its socket to spawnd."""
     try:
@@ -314,6 +323,10 @@ class FollowerAfterTheWorkerRead(DaemonTestCase):
         hook = SpawndHook(self)
         d = hook.start_daemon(POLICY, udp=True, spawnd=self.SPAWND)
         (worker,) = d.workers()
+        deadline = time.monotonic() + 5.0
+        while not worker_socket(d.pid, worker):     # a new worker moves the socket from descriptor 0
+            self.assertLess(time.monotonic(), deadline, "the worker has no socket to spawnd")
+            select.select([], [], [], 0.005)
         a = udp_client(self, d)
         hook.arm("pause-send-%d" % SCM_UDPDATA_MORE)
         send_while_stopped(d.pid, [(a, access_request(i)) for i in (1, 2)])
