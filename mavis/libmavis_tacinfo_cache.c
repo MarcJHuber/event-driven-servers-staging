@@ -471,8 +471,11 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     UNUSED_RESULT(setegid(mcx->gid));
     UNUSED_RESULT(seteuid(mcx->uid));
 
+    // a cache file has no VERDICT, so the next MAB for a MAC that the backend authorized asks the backend again
+    char *tactype = av_get(*ac, AV_A_TACTYPE);
+    int mab_verdict = tactype && !strcmp(tactype, AV_V_TACTYPE_MAB) && av_get(*ac, AV_A_VERDICT);
     // a removal only costs a backend request, so it does not need the identity of the request
-    if (av_get(*ac, AV_A_PASSWORD_MUSTCHANGE) || match == PENDING_OTHER) {
+    if (av_get(*ac, AV_A_PASSWORD_MUSTCHANGE) || match == PENDING_OTHER || mab_verdict) {
 	// the next INFO asks the backend
 	if (unlink(mcx->hashfile) && errno != ENOENT)
 	    logerr("module %s: can't remove %s", MAVIS_name, mcx->hashfile);

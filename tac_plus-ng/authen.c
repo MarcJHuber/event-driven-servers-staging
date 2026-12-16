@@ -1450,6 +1450,7 @@ static void do_enable(tac_session *session)
     if ((session->ctx->host->augmented_enable == TRISTATE_YES) && (S_permit == eval_tac_acl(session, session->ctx->realm->enable_user_acl, S_realm))
 	) {
 	session->username.txt[0] = 0;
+	session->username.len = 0;
 	session->authfn = do_enable_augmented;
 	do_enable_augmented(session);
 	return;
@@ -1459,6 +1460,7 @@ static void do_enable(tac_session *session)
 	&& !session->enable_getuser && (session->ctx->host->anon_enable == TRISTATE_NO)) {
 	session->enable_getuser = 1;
 	session->username.txt[0] = 0;
+	session->username.len = 0;
 	session->authfn = do_enable_getuser;
 	do_enable_getuser(session);
 	return;
@@ -3186,13 +3188,13 @@ static void do_radius_callcheck(tac_session *session)
 
     if (session->mavisauth_res == S_error) {
 	// Backend failure.
-	report_auth(session, info, hint, res);
+	report_auth(session, info, hint_backend_error, S_error);
 	rad_send_error(session, RADIUS_V_ERROR_CAUSE_RESOURCES_UNAVAILABLE);
 	return;
     }
 
     if (session->mavisauth_res == S_deny) {
-	report_auth(session, info, hint, res);
+	report_auth(session, info, hint_failed, res);
 	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
 	return;
     }
@@ -3220,6 +3222,7 @@ static void do_radius_callcheck(tac_session *session)
 	if (res != S_permit) {
 	    report(session, LOG_DEBUG, DEBUG_AUTHOR_FLAG, "endpoint %s@%s realm %s denied by ACL", session->nac_addr_ascii.txt, session->ctx->device_addr_ascii.txt, session->ctx->realm->name.txt);
 	    res = S_deny;
+	    hint = hint_denied_by_acl;
 	    resp = eval_log_format(session, session->ctx, NULL, li_denied_by_acl, io_now.tv_sec, NULL);
 	}
     }

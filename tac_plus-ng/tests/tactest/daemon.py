@@ -292,6 +292,10 @@ def bind_shared(sock, address, port=0, options=(socket.SO_REUSEADDR,)):
 _features = {}
 
 
+# parses only in a build with TLS PSK (not OPENSSL_NO_PSK)
+PSK_PROBE = "id = spawnd {\n\tlisten { port = 49 }\n}\nid = tac_plus-ng {\n\ttls psk = yes\n}\n"
+
+
 def features_from_output(out):
     """The feature set of a "tac_plus-ng -v" line: {"openssl", "openssl3", "dtls1.3", "libressl", "ares", "crypto"}.
 
@@ -322,21 +326,39 @@ def features_from_output(out):
 
 
 def features(program="tac_plus-ng"):
-    """What the daemon binary was built with, from "<program> -v": {"openssl", "openssl3", "dtls1.3", "libressl", "ares", "crypto"}.
+    """What the daemon binary was built with: features_from_output() of "<program> -v", and "psk" for tac_plus-ng.
 
     "openssl" also means TLS and the RADIUS Message-Authenticator;
     "openssl3": OpenSSL 3 or later (providers and property queries);
     "dtls1.3": OpenSSL 4.1 or later, the first version with DTLS 1.3;
     "libressl": LibreSSL, without SSL_CTX_set_client_hello_cb();
+    "psk" (TLS PSK) comes from a parse of PSK_PROBE;
     "ares" (c-ares) means the DNS code (WITH_DNS); "crypto" means MS-CHAP and
-    MS-MPPE keys (WITH_CRYPTO). "configure --minimum" leaves all of them out.
+    MS-MPPE keys (WITH_CRYPTO). "configure --minimum" leaves them out.
     """
     path = binary(program)
     if path not in _features:
         out = subprocess.run([path, "-v"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              env=sanitizer_env()).stdout.decode("utf-8", "replace")
-        _features[path] = features_from_output(out)
+        found = features_from_output(out)
+        if program == "tac_plus-ng" and "openssl" in found and _psk_probe():
+            found.add("psk")
+        _features[path] = found
     return _features[path]
+
+
+def _psk_probe():
+    """True if PSK_PROBE parses, False for the parse error of a build without TLS PSK; DaemonError for other answers."""
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = os.path.join(tmp, "probe.cfg")
+        with open(cfg, "w") as f:
+            f.write(PSK_PROBE)
+        code, out = parse_only(cfg)
+    if code == 0:
+        return True
+    if code == 78 and "but got 'psk'" in out:
+        return False
+    raise DaemonError("PSK probe: tac_plus-ng -P exited with %d:\n%s" % (code, out))
 
 
 def without_comments(text):

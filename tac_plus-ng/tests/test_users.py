@@ -455,6 +455,18 @@ class Enable(DaemonTestCase):
         self.assertEqual(results, ["PASS", "FAIL", "FAIL", "FAIL"])
 
 
+@needs_loopback_net
+class AugmentedEnableDeviceScript(DaemonTestCase):
+    """Augmented enable clears the user name "$enable$"; a device script must see an empty user, also with PCRE2."""
+
+    CONFIG = ENABLE.replace("augmented-enable = permit", "augmented-enable = permit\n\t\tscript { if (user =~ /enable/) deny }")
+
+    def test_script_sees_the_cleared_user_name(self):
+        self.assertIn("/enable/", self.CONFIG)
+        r = self.connect(source="127.0.0.52").enable("login loginpw", user="$enable$")
+        self.assertEqual(r.statuses, ["GETPASS", "PASS"], r)
+
+
 ATTRIBUTES = """
 	device motd {
 		address = 127.0.0.61

@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 87adc7475d5716c3becde2f42e0257f633449f19 $
+   $Id: 924db3262120db3b53c9dd7e6780ef9d8adf93ba $
      __________________________________________________________
 
    Table of Contents
@@ -2795,6 +2795,14 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"
    Linux without a VRF), a condition with == is false, and a
    condition with != is true.
 
+   On the left-hand side of a condition, a TACACS+ value with a
+   NUL byte ends at the first NUL (for example user, port, service
+   or arg[attr]). For cmd, each cmd and cmd-arg value ends at its
+   first NUL, and the next cmd-arg= values stay in cmd. The log
+   variables ${cmd} and ${args} continue after a NUL and show it
+   as \000. This also applies to a string with log variables on
+   the left-hand side of a condition.
+
    Railroad diagrams for conditions:
 
    [TacCond.eps]
@@ -4404,12 +4412,35 @@ ag = accounting }
         }
     }
 
-   Any string that contains exactly 12 hex characters will be
-   accepted as a valid MAC address.
+   A tag is possible on a string attribute and on an integer
+   attribute only (RFC 2868). The tag is the high byte of a tagged
+   integer, so its value has a maximum of 16777215. A tag on
+   another attribute or a larger value is a parse error.
+
+   A MAC address has exactly 12 hex digits, in upper or lower
+   case. The characters ., : and - can separate the digits, in any
+   number and at any position before the twelfth digit. The string
+   must end with the twelfth digit. A string with another
+   character, with more or fewer digits, or with a separator after
+   the last digit is not a MAC address. This is also true for the
+   MAC address in Calling-Station-Id.
 
    Other endpoint related configuration options:
     endpoint backend = mavis # or local, for no MAVIS, which is the defa
 ult
+
+   An endpoint block, endpoint backend or an endpoint list of a
+   group turns on MAB for the realm and for its child realms. In
+   such a realm, a Call-Check request with a MAC address in
+   Calling-Station-Id is a MAB request: the daemon looks for an
+   endpoint only, not for a user. An exception is a request with
+   EAP-Message in a realm with EAP: it goes to EAP. Thus a MAC
+   address that is configured as a user, but not as an endpoint,
+   gets Access-Reject. In a realm without these statements, and
+   for a Call-Check request without a MAC address in
+   Calling-Station-Id, the daemon uses the normal RADIUS
+   authentication (for example PAP for a request with
+   User-Password).
 
    Keywords accepted inside an endpoint block, mostly for testing:
    member, valid, debug, tag, profile, net, time. These keywords
@@ -4420,6 +4451,19 @@ ult
 
    at realm level will map device related MAB lookups in that
    range to 00:68:EB:00:00:00.
+
+   The aggregate covers all endpoints in its range: for a MAC
+   address in the range, the daemon looks only for the endpoint of
+   the base MAC address (here 00:68:EB:00:00:00). An endpoint
+   block or a group endpoint list for another MAC address in the
+   range does not apply. With endpoint backend = mavis, the MAVIS
+   backend gets the MAC address of the station. If the realm has a
+   MAVIS cache period, the daemon caches the endpoint of an ACK
+   answer for the base MAC address, and this endpoint applies to
+   all MAC addresses in the range until it expires. The daemon
+   does not cache another answer. A device script that rewrites
+   the user name changes the name that the daemon compares with
+   the range and sends to the backend.
      __________________________________________________________
 
 6.4. RADIUS Dictionary

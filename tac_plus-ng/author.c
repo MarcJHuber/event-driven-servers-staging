@@ -73,14 +73,14 @@ void eval_args(tac_session *session, u_char *p, u_char *argsizep, size_t argcnt)
 	size_t l = *argsizep;
 	char *a = (char *) p;
 	if (l > 3 && (!strncmp(a, "cmd=", 4) || !strncmp(a, "cmd*", 4))) {
-	    len = l - 4;
+	    len = strnlen(a + 4, l - 4);	// a value ends at its first NUL, as the user name
 	    memcpy(t, a + 4, len);
 	    t += len;
 	    tlen += len;
 	} else if (l > 8 && !strncmp(a, "cmd-arg=", 8)) {
 	    *t++ = ' ';
 	    tlen++;
-	    len = l - 8;
+	    len = strnlen(a + 8, l - 8);
 	    memcpy(t, a + 8, len);
 	    t += len;
 	    tlen += len;

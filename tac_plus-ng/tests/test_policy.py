@@ -35,6 +35,7 @@ Each condition that holds adds an AV pair "tactest-<name>=yes" to the
 shell authorization, so one request shows all of them.
 """
 
+import ipaddress
 import os
 import select
 import socket
@@ -43,7 +44,7 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import LINUX, DaemonTestCase, detect, dns, features, needs_loopback_net, tacacs
+from tactest import LINUX, DaemonTestCase, detect, dns, features, ipv6_available, needs_loopback_net, tacacs
 
 USER = """
 	user alice {
@@ -403,7 +404,7 @@ class HeldDnsServer(dns.Server):
         while not self.stop.is_set():
             if select.select([self.sock], [], [], 0.1)[0]:
                 query, peer = self.sock.recvfrom(4096)
-                qname = qname_of(query)
+                qname = dns.question(query)[0]
                 with self.lock:
                     self.queries += 1
                     if qname not in self.released:
@@ -424,14 +425,6 @@ class HeldDnsServer(dns.Server):
             held = self.held.pop(qname, [])
         for query, peer in held:
             self.sock.sendto(dns.ptr_reply(query, self.name), peer)
-
-
-def qname_of(query):
-    labels, i = [], 12
-    while query[i]:
-        labels.append(query[i + 1:i + 1 + query[i]].decode())
-        i += 1 + query[i]
-    return ".".join(labels).lower()
 
 
 @needs_loopback_net
@@ -483,6 +476,46 @@ class CanceledReverseLookup(PolicyTestCase):
         time.sleep(1)
         with d.connect(source="127.0.6.21") as c:
             self.assertTrue(c.author("alice", ["service=shell", "cmd="]).ok)
+
+
+@needs_loopback_net
+@unittest.skipUnless("ares" in features(), "the reverse lookup needs a build with c-ares")
+class ReverseLookupQueryName(PolicyTestCase):
+    """The PTR query name has the octets (IPv4) or the nibbles (IPv6) of the whole address in reverse order.
+
+    The DNS server gives the names that the conditions compare only for the expected PTR questions.
+    """
+
+    CONFIG = None
+
+    def check(self, device, client, **kw):
+        # type PTR (12), class IN (1)
+        ptr = {a: (ipaddress.ip_address(a).reverse_pointer, 12, 1) for a in (device, client)}
+        server = dns.Server("other.example", answers={ptr[device]: "device.example", ptr[client]: "client.example"})
+        self.addCleanup(server.close)
+        self.daemon = self.start_daemon(USER + """
+	dns servers = "127.0.0.1:%d"
+	dns reverse-lookup = yes
+	dns timeout = 5
+	device nas {
+		address = 127.0.6.0/24
+		key = tactest
+	}
+""" % server.addr[1] + shell_profile([
+            ("client", "client.dnsname == client.example"),
+            ("device", "device.dnsname == device.example"),
+        ]), **kw)
+        self.assertEqual(self.holds(device, rem_addr=client), ["client", "device"])
+
+    def test_ipv6_client(self):
+        self.check("127.0.6.1", "2001:db8:89ab:cdef:123:4567:89ab:cdef")
+
+    def test_ipv4_client(self):
+        self.check("127.0.6.1", "192.0.2.10")
+
+    @unittest.skipUnless(ipv6_available(), "no IPv6 on the loopback interface")
+    def test_ipv6_device(self):
+        self.check("::1", "192.0.2.10", address="::1")
 
 
 class Alias(PolicyTestCase):

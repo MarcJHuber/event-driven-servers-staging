@@ -1108,6 +1108,55 @@ class CaEku(unittest.TestCase):
         self.assertEqual(self.eku("server-no-eku", server=True, eku=None), "")
 
 
+class Features(unittest.TestCase):
+    """features() of a build: the "-v" texts are those of real builds, "-P" answers as their parsers do."""
+
+    NO_PSK = "echo \"probe.cfg:5: Expected 'accept', ... 'sni' or 'verify-depth', but got 'psk'\"; exit 78"
+
+    def features(self, version, psk, parse=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, "sbin"))
+            path = os.path.join(tmp, "sbin", "tac_plus-ng")
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n[ \"$1\" = -v ] && { echo '%s' >&2; exit 0; }\n" % version)
+                f.write((parse or ("exit 0" if psk else self.NO_PSK)) + "\n")     # "-P": the answer of the parser
+            os.chmod(path, 0o755)
+            with mock.patch.dict(os.environ, {"TACTEST_PREFIX": tmp}):
+                return daemon.features()
+
+    OPENSSL = "tac_plus-ng version 1/PCRE2/ARES 1.34.5/CURL 8.14.1/OpenSSL 3.5.7 9 Jun 2026"
+
+    def test_openssl(self):
+        self.assertEqual(self.features(self.OPENSSL, True), {"ares", "openssl", "openssl3", "pcre2", "psk"})
+
+    def test_openssl_without_psk(self):
+        self.assertEqual(self.features(self.OPENSSL, False), {"ares", "openssl", "openssl3", "pcre2"})
+
+    def test_minimum(self):
+        self.assertEqual(self.features("tac_plus-ng version 1", True), set())
+
+    def test_psk_probe_crash_is_an_error(self):
+        for parse in ("kill -SEGV $$", "echo 'probe.cfg:5: no memory'; exit 1"):
+            with self.subTest(parse=parse), self.assertRaisesRegex(daemon.DaemonError, "PSK probe"):
+                self.features("tac_plus-ng version 1/OpenSSL 3.5.7 9 Jun 2026", None, parse)
+
+    def test_psk_probe_of_the_build(self):
+        """The probe configuration parses exactly when the build has TLS PSK."""
+        if "openssl" not in daemon.features():
+            self.skipTest("built without OpenSSL")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "probe.cfg")
+            with open(cfg, "w") as f:
+                f.write(daemon.PSK_PROBE)
+            code, out = daemon.parse_only(cfg)
+        if "psk" in daemon.features():
+            self.assertEqual((code, out), (0, ""))
+        else:
+            self.assertEqual(code, 78)
+            self.assertIn("but got 'psk'", out)
+            self.assertNotIn("'psk', 'sni'", out)
+
+
 class TestFiles(unittest.TestCase):
     """A worker reads its configuration when it starts, which can be after the test removed a file in it."""
 

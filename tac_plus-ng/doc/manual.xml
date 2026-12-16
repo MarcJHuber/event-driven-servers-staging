@@ -4007,6 +4007,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
           </tgroup>
         </informaltable>
         <para>If the left-hand side of a string or REGEX condition has no value (for example <literal>user.original</literal> before a rewrite, or <literal>vrf</literal> on Linux without a VRF), a condition with <literal>==</literal> is false, and a condition with <literal>!=</literal> is true.</para>
+        <para>On the left-hand side of a condition, a TACACS+ value with a NUL byte ends at the first NUL (for example <literal>user</literal>, <literal>port</literal>, <literal>service</literal> or <literal>arg[</literal><emphasis>attr</emphasis><literal>]</literal>). For <literal>cmd</literal>, each <literal>cmd</literal> and <literal>cmd-arg</literal> value ends at its first NUL, and the next <literal>cmd-arg=</literal> values stay in <literal>cmd</literal>. The log variables <literal>${cmd}</literal> and <literal>${args}</literal> continue after a NUL and show it as <literal>\000</literal>. This also applies to a string with log variables on the left-hand side of a condition.</para>
         <para>Railroad diagrams for conditions:</para>
         <mediaobject>
           <imageobject>
@@ -5641,13 +5642,16 @@ mavis module external {
             }
         }
     }</screen>
-      <para>Any string that contains exactly 12 hex characters will be accepted as a valid MAC address.</para>
+      <para>A tag is possible on a string attribute and on an integer attribute only (RFC 2868). The tag is the high byte of a tagged integer, so its value has a maximum of 16777215. A tag on another attribute or a larger value is a parse error.</para>
+      <para>A MAC address has exactly 12 hex digits, in upper or lower case. The characters <literal>.</literal>, <literal>:</literal> and <literal>-</literal> can separate the digits, in any number and at any position before the twelfth digit. The string must end with the twelfth digit. A string with another character, with more or fewer digits, or with a separator after the last digit is not a MAC address. This is also true for the MAC address in Calling-Station-Id.</para>
       <para>Other endpoint related configuration options:</para>
       <screen xml:space="preserve">    endpoint backend = mavis # or local, for no MAVIS, which is the default</screen>
+      <para>An <literal>endpoint</literal> block, <literal>endpoint backend</literal> or an <literal>endpoint</literal> list of a group turns on MAB for the realm and for its child realms. In such a realm, a Call-Check request with a MAC address in Calling-Station-Id is a MAB request: the daemon looks for an endpoint only, not for a user. An exception is a request with EAP-Message in a realm with EAP: it goes to EAP. Thus a MAC address that is configured as a user, but not as an endpoint, gets Access-Reject. In a realm without these statements, and for a Call-Check request without a MAC address in Calling-Station-Id, the daemon uses the normal RADIUS authentication (for example PAP for a request with User-Password).</para>
       <para>Keywords accepted inside an <literal>endpoint</literal> block, mostly for testing: <literal>member</literal>, <literal>valid</literal>, <literal>debug</literal>, <literal>tag</literal>, <literal>profile</literal>, <literal>net</literal>, <literal>time</literal>. These keywords are handled similiar to the ones in <literal>user</literal> context.</para>
       <para>MAC addresses can also be aggregated:</para>
       <screen xml:space="preserve">    aggregate endpoint = 00:68:EB:00:00:00/FF:FF:FF:00:00:00</screen>
       <para>at realm level will map <literal>device</literal> related MAB lookups in that range to <literal>00:68:EB:00:00:00</literal>.</para>
+      <para>The aggregate covers all endpoints in its range: for a MAC address in the range, the daemon looks only for the endpoint of the base MAC address (here <literal>00:68:EB:00:00:00</literal>). An <literal>endpoint</literal> block or a group <literal>endpoint</literal> list for another MAC address in the range does not apply. With <literal>endpoint backend = mavis</literal>, the MAVIS backend gets the MAC address of the station. If the realm has a MAVIS cache period, the daemon caches the endpoint of an ACK answer for the base MAC address, and this endpoint applies to all MAC addresses in the range until it expires. The daemon does not cache another answer. A device script that rewrites the user name changes the name that the daemon compares with the range and sends to the backend.</para>
     </section>
     <section>
       <title>RADIUS Dictionary</title>

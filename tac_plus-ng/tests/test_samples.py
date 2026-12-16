@@ -337,6 +337,31 @@ class RadiusMavisSample(DaemonTestCase):
 
 
 @unittest.skipUnless(HAVE_PERL, "needs perl and the installed Mavis.pm")
+class RadiusMavisSampleMab(DaemonTestCase):
+    """sample/tac_plus-ng-radius-mavis.cfg with "endpoint backend = mavis": the demo backend gives the endpoint profile."""
+
+    KEY = "demo"
+    UDP = True
+    TEMPLATE = sample.template("sample/tac_plus-ng-radius-mavis.cfg", [
+        ("listen { port = 4949 } # TACACS+, non-standart port\n"
+         "\tlisten { port = 1812 protocol = UDP } # RADIUS\n"
+         "\tlisten { port = 1813 protocol = UDP } # RADIUS", LISTENER),
+        ('"$CONFDIR/radius-dict.cfg"', DICTIONARY),
+        ("exec = mavis/perl/mavis_tacplus-ng-demo-database.pl", "exec = " + DEMO_DATABASE),
+        ("\tpap backend = mavis\n", "\tpap backend = mavis\n\tendpoint backend = mavis\n")] + RADIUS_LOGS)
+
+    def test_vlan_from_the_backend(self):
+        """A MAB request (Call-Check with the MAC in Calling-Station-Id) gets the VLAN of the demo backend."""
+        mac = "11:22:33:44:55:66"
+        user = mac.replace(":", "")
+        r = self.radius("demo").access_request(user, user, attributes=[(SERVICE_TYPE, struct.pack("!I", 10)), (31, mac.encode())],
+                                               message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(64), [struct.pack("!I", 13)])  # Tunnel-Type VLAN
+        self.assertEqual(r.get(81), [b"1234"])  # Tunnel-Private-Group-ID
+
+
+@unittest.skipUnless(HAVE_PERL, "needs perl and the installed Mavis.pm")
 class DemoDatabaseSample(DaemonTestCase):
     """sample/tac_plus-ng-demo-database.cfg: the device has no key; the backend gives it one."""
 
@@ -856,6 +881,7 @@ def democa_edits(ca, chain):
 
 
 @unittest.skipUnless(HAVE_TLS, "needs the openssl command and a build with OpenSSL")
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class TlsSample(TlsSampleCase):
     """sample/tac_plus-ng-tls.cfg: TACACS+ over TLS and TLS-PSK, RADIUS over UDP and TLS, a device by certificate.
 

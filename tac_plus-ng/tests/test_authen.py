@@ -560,6 +560,7 @@ class Type6Undecryptable(DaemonTestCase):
         nas = TYPE6_NAS.replace("key = 6", "type6-key = wrong\n\t\tkey = 6")
         self.assert_rejected(nas + USERS + "type6-key = demo\n", self.WRONG_KEY, self.nas_key_as_clear_text)
 
+    @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
     def test_type6_tls_psk_key_with_a_wrong_type6_key(self):
         # test_tls.Psk has a TLS-PSK client and the working type 6 PSK
         nas = TYPE6_NAS.replace("key = 6", "tls psk id = nas6\n\t\ttls psk key = 6")
@@ -594,14 +595,13 @@ class ProfileAclCache(DaemonTestCase):
                 self.assertEqual(c.pap("alice", "alicepw").status_name, "FAIL")
 
     def test_acl_sees_each_request(self):
-        """The cache key has no authen-type, so a PAP deny of the profile ACL must not deny an ASCII login."""
-        d = self.start_daemon(self.CONFIG.replace("password pap = clear alicepw",
-                                                  "password pap = clear alicepw\n\t\tpassword login = clear alicepw")
-                              .replace("acl { deny }", "acl { if (authen-type == pap) deny permit }"))
+        """The cache key has no password, so a deny of the profile ACL for one password must not deny another one."""
+        d = self.start_daemon(self.CONFIG.replace("password pap = clear alicepw", "password pap = permit")
+                              .replace("acl { deny }", "acl { if (password == bad) deny permit }"))
         c = self.connect(d, source="127.0.0.3", single_connect=True)
-        self.assertEqual(c.pap("alice", "alicepw").status_name, "FAIL")
-        self.assertEqual(c.ascii_login("alice", "alicepw").status_name, "PASS")
-        self.assertEqual(c.pap("alice", "alicepw").status_name, "FAIL")
+        self.assertEqual(c.pap("alice", "bad").status_name, "FAIL")
+        self.assertEqual(c.pap("alice", "good").status_name, "PASS")
+        self.assertEqual(c.pap("alice", "bad").status_name, "FAIL")
 
 
 if __name__ == "__main__":
