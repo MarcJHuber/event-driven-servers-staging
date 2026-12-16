@@ -1661,6 +1661,18 @@ id = ftpd {
             <emphasis>attribute</emphasis>
           </para>
           <para>Clears the specified MAVIS attribute.</para>
+          <para>A module that reads the request (for example <emphasis>userdb</emphasis>,
+          <emphasis>external</emphasis> or <emphasis>remote</emphasis>) checks a request of the type
+          <literal>FTP</literal> or <literal>TACPLUS</literal> after its <literal>script in</literal>, if that
+          script does not stop with <literal>return</literal> or <literal>skip</literal>. The
+          request must have the attributes that libmavis checks in a request of the application:
+          <literal>USER</literal>, and for <literal>TACPLUS</literal> also <literal>TACTYPE</literal>. For
+          <literal>FTP</literal>, the attributes are <literal>USER</literal>, <literal>PASSWORD</literal> and
+          <literal>IPADDR</literal>. If one of them is missing (for example, a script removed it), the module
+          and the modules below it do not get the request, and the <literal>script out</literal> of the module
+          does not run. The answer is the request with <literal>RESULT</literal> <literal>ERR</literal> and
+          <literal>COMMENT</literal> "invalid request". The <literal>action error</literal> of the module does
+          not apply to it. The modules above it can change the answer.</para>
         </listitem>
         <listitem>
           <para>
