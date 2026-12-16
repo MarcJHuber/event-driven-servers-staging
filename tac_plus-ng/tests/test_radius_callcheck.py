@@ -10,11 +10,14 @@ Calling-Station-Id is a MAB request: the daemon looks for the endpoint
 of that MAC address, locally or in the MAVIS backend.
 """
 
+import html
+import os
+import re
 import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from tactest import DaemonTestCase, Stub, needs_loopback_net, radius
+from tactest import SOURCE, DaemonTestCase, Stub, needs_loopback_net, radius
 from tactest.daemon import parse_only
 from test_radius import DICTIONARY, NAS, SECRET
 
@@ -331,13 +334,31 @@ id = tac_plus-ng {{
         return parse_only(path)
 
     def test_tag_out_of_range_is_a_parse_error(self):
-        """A tag above 31 is a parse error; a tag from 1 to 31 is accepted."""
-        code, out = self.parse(1)
-        self.assertEqual(code, 0, out)
-        for tag in (32, 40):
+        """A tag of 0 or above 31 is a parse error; a tag from 1 to 31 is accepted."""
+        for tag in (1, 31):
+            with self.subTest(tag=tag):
+                code, out = self.parse(tag)
+                self.assertEqual(code, 0, out)
+        for tag in (0, 32, 40):
             with self.subTest(tag=tag):
                 code, out = self.parse(tag)
                 self.assertGreater(code, 0, out)
+
+    def test_manual_example(self):
+        """The first example of the section "RADIUS Call-Check" in the manual parses."""
+        with open(os.path.join(SOURCE, "tac_plus-ng", "doc", "manual.xml")) as f:
+            manual = f.read()
+        section = manual[manual.index("<title>RADIUS Call-Check</title>"):]
+        example = html.unescape(re.search(r"<screen[^>]*>(.*?)</screen>", section, re.S).group(1))
+        self.assertIn("set radius[Tunnel-Type:", example)
+        path = self.scratch_file("manual.cfg", f"""id = spawnd {{ listen = {{ port = 4949 }} }}
+id = tac_plus-ng {{
+	include = "{DICTIONARY}"
+{example}
+}}
+""")
+        code, out = parse_only(path)
+        self.assertEqual(code, 0, out)
 
 
 @needs_loopback_net
