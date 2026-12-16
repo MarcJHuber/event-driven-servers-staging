@@ -336,6 +336,28 @@ class DatagramsOfOneSourcePort(DaemonTestCase):
         s.send(access_request(1) + self.PADDING)
         self.assertEqual(replies(s, 1, 5.0), {1})
 
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    @needs_udp_diag
+    def test_request_after_a_first_datagram_that_is_no_packet(self):
+        """The request is on the reply socket when the worker drops the first datagram.
+
+        Worker mode: the request comes after the read of spawnd (the hook holds SCM_UDPDATA). Single process mode: the
+        hook holds the connect(); spawnd reads 32 datagrams of the client from the reply socket, and the request
+        comes after them.
+        """
+        hook = SpawndHook(self)
+        d = hook.start_daemon(POLICY, udp=True, spawnd=self.SPAWND)
+        s = udp_client(self, d)
+        hook.arm("pause-after" if self.SPAWND else "pause-send-%d" % SCM_UDPDATA)
+        s.send(b"\x01")
+        hook.wait(True)
+        for _ in range(32 if self.SPAWND else 0):
+            s.send(b"\x01")
+        s.send(access_request(2))
+        wait_queue(*d.udp_addr, s.getsockname())
+        hook.go()
+        self.assertEqual(replies(s, 1, 5.0), {2})
+
 
 class DatagramsOfOneSourcePortSingleProcess(DatagramsOfOneSourcePort):
     SPAWND = "\tsingle process = yes\n"
@@ -509,12 +531,13 @@ class DatagramsOfAnotherClientOnTheReplySocket(DaemonTestCase):
     CONFIG = None
     SPAWND = "\tspawn { instances min = 1 instances max = 1 }\n"
 
-    def test_each_client_gets_its_replies(self):
+    def replies_of_both(self, first):
+        """The replies to a (first datagram first) and to 40 requests of b that wait on the reply socket of a."""
         hook = SpawndHook(self)
         d = hook.start_daemon(POLICY, udp=True, spawnd=self.SPAWND)
         a, b = udp_client(self, d), udp_client(self, d)
         hook.arm("pause-before")
-        a.send(access_request(1))
+        a.send(first)
         hook.wait(True)
         held = hook.held_inode()
         ids = set(range(100, 140))
@@ -523,7 +546,16 @@ class DatagramsOfAnotherClientOnTheReplySocket(DaemonTestCase):
         self.assertEqual(queues.get(held, 0), sum(queues.values()), "the datagrams of b are not all on the reply socket")
         hook.go()
         got_b = replies(b, len(ids), 5.0)
-        self.assertEqual((replies(a, 2, 1.0), got_b), ({1}, ids))
+        return replies(a, 2, 1.0), got_b, ids
+
+    def test_each_client_gets_its_replies(self):
+        got_a, got_b, ids = self.replies_of_both(access_request(1))
+        self.assertEqual((got_a, got_b), ({1}, ids))
+
+    def test_first_datagram_that_is_no_packet(self):
+        """The worker of a drops its first datagram and reads the reply socket: the requests of b go back to spawnd."""
+        got_a, got_b, ids = self.replies_of_both(b"\x01")
+        self.assertEqual((got_a, got_b), (set(), ids))
 
 
 class DatagramsOfAnotherClientOnTheReplySocketSingleProcess(DatagramsOfAnotherClientOnTheReplySocket):

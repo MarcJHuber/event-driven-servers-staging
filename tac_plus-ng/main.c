@@ -394,6 +394,7 @@ static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd);
 static ssize_t recv_udp(struct context *, void *, size_t);
 static void udp_collect(struct scm_data_udp *, tac_realm *, int *, struct inject_buffer ***);
 static void udp_drop(int);
+static void udp_collect_socket(int, struct scm_data_udp *, tac_realm *, int *, struct inject_buffer ***);
 static void accept_control_raw(int, struct scm_data_accept_ext *);
 static void accept_control_px(int, struct scm_data_accept_ext *);
 #if defined(WITH_SSL)
@@ -726,6 +727,8 @@ static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd)
     udp_collect(sd, sd_ext.realm, &transport, &tail);
     if (more)
 	return;
+    if (!head && sock > -1)
+	udp_collect_socket(sock, &sd_ext.sd_udp, sd_ext.realm, &transport, &tail);
     if (head) {
 	users_inc();
 	accept_control_common(sock, &sd_ext, NULL, head);
@@ -2161,8 +2164,8 @@ static void complete_host_mavis(struct context *ctx)
 #endif
 }
 
-// to spawnd, for a context of its own
-static void udp_give_back(struct context *ctx, sockaddr_union *from, void *data, ssize_t len)
+// to spawnd, for a context of its own; sock is the reply socket that got it
+static void udp_give_back(int sock, int listener, sockaddr_union *from, void *data, ssize_t len)
 {
     if (len < 1 || len > SCM_UDP_DATA_MAX || (!ctx_spawnd && !common_data.singleprocess))
 	return;
@@ -2172,10 +2175,10 @@ static void udp_give_back(struct context *ctx, sockaddr_union *from, void *data,
     } u = { 0 };
     struct scm_data_udpreturn *r = &u.r;
     socklen_t local_len = (socklen_t) sizeof(r->local);
-    if (getsockname(ctx->sock, &r->local.sa, &local_len))
+    if (getsockname(sock, &r->local.sa, &local_len))
 	return;
     r->type = SCM_UDPRETURN;
-    r->listener = ctx->udp_listener;
+    r->listener = listener;
     r->remote = *from;
     r->data_len = (short) len;
     memcpy(r->data, data, len);
@@ -2194,7 +2197,7 @@ static ssize_t recv_udp(struct context *ctx, void *buf, size_t len)
 	while (res < 0 && errno == EINTR);
 	if (res < 0 || su_equal(&from, &ctx->udp_peer))
 	    return res;
-	udp_give_back(ctx, &from, buf, res);
+	udp_give_back(ctx->sock, ctx->udp_listener, &from, buf, res);
     }
 }
 
@@ -2737,6 +2740,35 @@ static void udp_collect(struct scm_data_udp *sd, tac_realm *r, int *transport, s
 #endif
 }
 
+// the datagrams that came on the reply socket s after spawnd read it, up to the first RADIUS or DTLS one
+static void udp_collect_socket(int s, struct scm_data_udp *first, tac_realm *r, int *transport, struct inject_buffer ***tail)
+{
+    union {
+	struct scm_data_udp sd;
+	u_char buf[sizeof(struct scm_data_udp) + SCM_UDP_DATA_MAX];
+    } u;
+    sockaddr_union peer = { 0 };
+    socklen_t peer_len = (socklen_t) sizeof(peer);
+    if (getpeername(s, &peer.sa, &peer_len))
+	return;
+    u.sd = *first;
+    u.sd.type = SCM_UDPDATA_MORE;
+    for (int i = 0; i < 32 && !*transport;) {	// no more come from other clients: s is connected
+	sockaddr_union from = { 0 };
+	socklen_t from_len = (socklen_t) sizeof(from);
+	ssize_t len = recvfrom(s, u.sd.data, SCM_UDP_DATA_MAX, MSG_DONTWAIT, &from.sa, &from_len);
+	if (len < 0)
+	    return;
+	if (!su_equal(&from, &peer))	// it came before spawnd connected s, and spawnd did not read it
+	    udp_give_back(s, first->listener, &from, u.sd.data, len);
+	else {
+	    u.sd.data_len = (short) len;
+	    udp_collect(&u.sd, r, transport, tail);
+	    i++;
+	}
+    }
+}
+
 // no RADIUS or DTLS datagram: later datagrams of this source must not go to a socket nobody reads
 static void udp_drop(int s)
 {
@@ -2798,6 +2830,8 @@ static void accept_control(struct context *ctx, int cur)
 		}
 		udp_collect(&u.sd_udp, sd_ext.realm, &transport, &bp);
 	    }
+	    if (!b && s > -1)
+		udp_collect_socket(s, &sd_ext.sd_udp, sd_ext.realm, &transport, &bp);
 	    if (b) {
 		users_inc();
 		accept_control_common(s, &sd_ext, NULL, b);
