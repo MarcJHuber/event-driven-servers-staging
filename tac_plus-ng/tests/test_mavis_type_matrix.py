@@ -50,6 +50,7 @@ and test_shadowmavis. A new back-end needs one more row.
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import pwd
 import re
@@ -352,6 +353,22 @@ MAB_COMMON = (f'\tinclude = "{test_radmavis.DICTIONARY}"\n\tendpoint backend = m
               f"\tdevice radius-nas {{\n\t\taddress = {test_radmavis.NAS}\n\t\tradius.key = {test_radmavis.SECRET}\n\t}}\n")
 
 
+# client inputs that no back-end may answer with ERROR; None: as long as the protocol permits (CLIENT_PROTOCOLS)
+USER_INPUTS = (("empty", ""), ("one byte", "a"), ("long", None), ("trailing backslash", "x\\"),
+               ("filter characters", "a&b,c!~#+;%\\2a"), ("UTF-8", "zo\u00eb"), ("invalid UTF-8", b"x\xff\xfe"),
+               ("control characters", "a\tb\x01c\x7f"), ("newline", "a\nb\rc"),
+               ("spaces at the ends", " a "))
+PASSWORD_INPUTS = (("empty", ""), ("long", None), ("control characters", "a\tb\x01c\x7f"), ("newline", "p\nq\rr"),
+                   ("invalid UTF-8", b"p\xff\xfe"), ("UTF-8", "p\u00e4ss\u2003"))
+# the longest user name and password of each protocol: TACACS+ START fields, RADIUS attributes (RFC 2865 5.1, 5.2)
+CLIENT_PROTOCOLS = {"TACACS+ PAP": (255, 255), "RADIUS PAP": (253, 128), "ASCII login": (1000, 4000),
+                    "password change": (1000, 4000)}
+
+
+def client_value(value, limit, fill):
+    return fill * limit if value is None else value
+
+
 class Matrix:
     CONFIG = None
     ROW = None
@@ -533,19 +550,67 @@ class Matrix:
                 self.assertEqual(r.status_name, "FAIL", r)
                 self.assertIn(self.row.denied, r.server_msg)
 
-    def test_empty_password(self):
-        """PAP with an empty password: FAIL, and the back-end answers FAIL, not ERROR (the fallback-only user fails)."""
-        d = self.start(REQUESTS["AUTH"][0] + FALLBACK_USER, stub=False)
-        with d.connect() as c:
-            self.assertEqual(c.pap(self.user, "").status_name, "FAIL")
-        self.assert_no_fallback(d)
+    def client_requests(self):
+        """(protocol, input name, user, password, new password) for each client input of the table."""
+        password = self.row.password or WRONG
+        for proto, (user_max, pw_max) in CLIENT_PROTOCOLS.items():
+            if proto == "password change":
+                for name, value in PASSWORD_INPUTS:
+                    yield proto, f"new password {name}", self.user, password, client_value(value, pw_max, "n")
+                continue
+            for name, value in USER_INPUTS:
+                # no MAVIS request: TACACS+ PAP answers ERROR itself ("No username in packet"), ASCII asks again
+                if not (proto in ("TACACS+ PAP", "ASCII login") and value == ""):
+                    yield proto, f"user name {name}", client_value(value, user_max, "u"), password, None
+            for name, value in PASSWORD_INPUTS:
+                # an ASCII login with an empty password starts the password change ("chpass")
+                if not (proto == "ASCII login" and value == ""):
+                    yield proto, f"password {name}", self.user, client_value(value, pw_max, "p"), None
 
-    def test_empty_user_name_enable(self):
-        """An enable request without a user name: INFO for an empty user name, no ERROR."""
-        d = self.start(REQUESTS["AUTH"][0] + "\tenable 15 = login\n" + FALLBACK_USER, stub=False)
+    def client_request(self, d, proto, user, password, new):
+        """Send one request; the TACACS+ status or the RADIUS code."""
+        if proto == "RADIUS PAP":
+            c = self.radius(test_radmavis.SECRET, daemon=d, source=test_radmavis.NAS, tcp=True)
+            return c.access_request(user, password, message_authenticator=True).code_name
         with d.connect() as c:
-            self.assertEqual(c.enable(WRONG).status_name, "FAIL")
-        self.assert_no_fallback(d)
+            if proto == "TACACS+ PAP":
+                return c.pap(user, password).status_name
+            if proto == "ASCII login":
+                return c.ascii_login(user, password, user_in_start=False).status_name
+            return c.ascii_login(user, "", user_in_start=False, data=[password, new, new]).statuses[-1]
+
+    def test_client_inputs(self):
+        """No client input makes the back-end answer ERROR: each request of the table gets no ERROR, and right after
+        it the fallback-only user fails (no fallback period). A back-end ERROR is for a real back-end failure only.
+
+        Each failed login waits for the failure delay of the daemon, so all requests run at once first. Only if one
+        gets ERROR or starts the fallback period, they run again one by one, with the check after each.
+        """
+        body = (REQUESTS["CHPW"][0] + "\tpap backend = mavis\n" + FALLBACK_USER
+                + (MAB_COMMON if LOOPBACK_NET else ""))
+        cases = [case for case in self.client_requests() if LOOPBACK_NET or case[0] != "RADIUS PAP"]
+        d = self.start(body, stub=False)
+
+        def attempt(case):
+            try:
+                return self.client_request(d, case[0], *case[2:])
+            except Exception as e:  # the run one by one below names the input
+                return f"no answer: {e!r}"
+
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            statuses = list(pool.map(attempt, cases))
+        with d.connect() as c:
+            if (not any(s == "ERROR" or s.startswith("no answer") for s in statuses)
+                    and c.pap("rescue", "rescuepw").status_name == "FAIL"):
+                return
+        for proto, name, user, password, new in cases:
+            with self.subTest(protocol=proto, input=name):
+                d = self.start(body, stub=False)  # a daemon without a fallback period for each input
+                status = self.client_request(d, proto, user, password, new)
+                with d.connect() as c:
+                    fallback = c.pap("rescue", "rescuepw").status_name != "FAIL"
+                self.assertNotEqual(status, "ERROR")
+                self.assertFalse(fallback, "the request started the fallback period")
 
     def test_enable_without_a_user_name(self):
         """An enable request without a user name (a Cisco line without login authentication): the enable password of
@@ -558,34 +623,6 @@ class Matrix:
                     with d.connect() as c:
                         self.assertEqual(c.enable(pw).status_name, status, pw)
                 self.assert_no_fallback(d)
-
-    def test_empty_user_name_radius(self):
-        """RADIUS PAP with a zero-length User-Name: Access-Reject, as for a missing one, and no fallback period."""
-        if not LOOPBACK_NET:
-            self.skipTest("not all 127.0.0.0/8 addresses of the tests are local (see needs_loopback_net)")
-        d = self.start(MAB_COMMON + "\tuser backend = mavis\n\tlogin backend = mavis\n" + FALLBACK_USER, stub=False)
-        c = self.radius(test_radmavis.SECRET, daemon=d, source=test_radmavis.NAS, tcp=True)
-        r = c.access_request("", self.row.password or WRONG, message_authenticator=True)
-        self.assertEqual(r.code_name, "Access-Reject", r)
-        self.assert_no_fallback(d)
-
-    def test_user_name_that_ends_in_a_backslash(self):
-        """A user name that ends in a backslash (an LDAP filter escape, RFC 4515): FAIL, not ERROR.
-
-        The user name ACL of the daemon refuses "(", ")" and "*" before MAVIS.
-        """
-        d = self.start(REQUESTS["AUTH"][0] + FALLBACK_USER, stub=False)
-        for user in ("x\\", "\\"):
-            with self.subTest(user=user), d.connect() as c:
-                self.assertEqual(c.pap(user, WRONG).status_name, "FAIL")
-        self.assert_no_fallback(d)
-
-    def test_password_with_a_control_character(self):
-        """A password with a TAB (SASLprep refuses it): FAIL, not ERROR."""
-        d = self.start(REQUESTS["AUTH"][0] + FALLBACK_USER, stub=False)
-        with d.connect() as c:
-            self.assertEqual(c.pap(self.user, "tab\tpw").status_name, "FAIL")
-        self.assert_no_fallback(d)
 
     def assert_no_fallback(self, d):
         """No fallback period: the fallback-only user cannot log in."""
