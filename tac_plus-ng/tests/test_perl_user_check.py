@@ -84,6 +84,14 @@ class PythonUserCheck(unittest.TestCase):
         self.assertEqual((av.get("6"), result), ("NFD", "16"), (av, err))
         self.assertNotIn("32", av, "a user response for the next module")
 
+    def test_missing_user_name(self):
+        """Mavis.valid() answers FAIL to a request without a user name."""
+        p = subprocess.run([sys.executable, os.path.join(LIB, "mavis_tacplus_demo.py")],
+                           input=b"0 TACPLUS\n8 pw\n49 AUTH\n=\n", capture_output=True, timeout=30, check=False,
+                           env=dict(os.environ, USERNAME="demo", PASSWORD="demo"))
+        lines = p.stdout.decode("utf-8", "replace").splitlines()
+        self.assertEqual(("6 NAK" in lines, lines[-1:]), (True, ["=0"]), (lines, p.stderr))
+
 
 if __name__ == "__main__":
     unittest.main()

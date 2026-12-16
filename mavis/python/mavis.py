@@ -126,7 +126,8 @@ class Mavis:
 		if user_response is not None:
 			self.av_pairs[AV_A_USER_RESPONSE] = user_response
 		for key in sorted(self.av_pairs):
-			if self.av_pairs[key]:
+			# an empty user name stays: the daemon finds the request of the answer with it
+			if self.av_pairs[key] or (key == AV_A_USER and self.av_pairs[key] is not None):
 				# A newline ends an attribute on the wire, so it is sent as a
 				# carriage return; a NUL ends the whole reply as a C string in
 				# the daemon, dropping this attribute and every one after it
@@ -140,7 +141,7 @@ class Mavis:
 
 	def valid(self):
 		if not AV_A_USER in self.av_pairs:
-			self.write(MAVIS_FINAL, AV_V_RESULT_ERROR, "User not set.")
+			self.write(MAVIS_FINAL, AV_V_RESULT_FAIL, "User not set.")
 			return False
 
 		if re.match(r'\(|\)|,|\||&|=|\*', self.av_pairs[AV_A_USER]):

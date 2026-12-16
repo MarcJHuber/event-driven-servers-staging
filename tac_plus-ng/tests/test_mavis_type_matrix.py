@@ -334,6 +334,8 @@ REQUESTS = {
              lambda c, user, pw: c.ascii_login(user, pw)),
 }
 RULES = {"MFA authorization": "profile = mfa permit", "INFO": "profile = shell permit"}
+# a local user that can log in only in the fallback period, which a back-end ERROR starts
+FALLBACK_USER = "\tauthentication fallback = permit\n\tuser rescue {\n\t\tfallback-only\n\t\tpassword pap = clear rescuepw\n\t}\n"
 # on the back-end: a result NFD that it gives on ends the chain with NAK
 NOTFOUND_REJECT = "\t\taction not-found = reject\n"
 # a script in that sets ACK and gives the request on, as an earlier module that answers ACK and MAVIS_DOWN
@@ -530,6 +532,28 @@ class Matrix:
                 r = c.pap(self.user, WRONG)
                 self.assertEqual(r.status_name, "FAIL", r)
                 self.assertIn(self.row.denied, r.server_msg)
+
+    def test_empty_user_name_enable(self):
+        """An enable request without a user name: INFO for an empty user name, no ERROR."""
+        d = self.start(REQUESTS["AUTH"][0] + "\tenable 15 = login\n" + FALLBACK_USER, stub=False)
+        with d.connect() as c:
+            self.assertEqual(c.enable(WRONG).status_name, "FAIL")
+        self.assert_no_fallback(d)
+
+    def test_empty_user_name_radius(self):
+        """RADIUS PAP with an empty User-Name: AUTH for an empty user name, no ERROR."""
+        if not LOOPBACK_NET:
+            self.skipTest("not all 127.0.0.0/8 addresses of the tests are local (see needs_loopback_net)")
+        d = self.start(MAB_COMMON + "\tuser backend = mavis\n\tlogin backend = mavis\n" + FALLBACK_USER, stub=False)
+        c = self.radius(test_radmavis.SECRET, daemon=d, source=test_radmavis.NAS, tcp=True)
+        r = c.access_request("", self.row.password or WRONG, message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Reject", r)
+        self.assert_no_fallback(d)
+
+    def assert_no_fallback(self, d):
+        """No fallback period: the fallback-only user cannot log in."""
+        with d.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
 
     def test_auth(self):
         self.credentials("AUTH")

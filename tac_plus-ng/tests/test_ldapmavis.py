@@ -4970,6 +4970,14 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
     # the memberOf walk of the Python back-end reaches each group at its shallowest depth too
     test_memberof_depth_order = LdapMt.test_memberof_depth_order
 
+    def test_resolve_gids_without_gid(self):
+        """alice has no gidNumber: the answer has no GIDS, so "resolve gids" of the groups module keeps her TACMEMBER."""
+        _, d = self.start(settings="\tmavis module = groups {\n\t\tresolve gids = yes\n"
+                                   "\t\tresolve gids attribute = TACMEMBER\n\t}\n")
+        with d.connect() as c:
+            r = c.ascii_login("alice", "alicepw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "netadmins in staff\n"), r)
+
     @unittest.skip("ldap3 takes no DN in an LDAP_HOSTS URL: the back-end exits at the start")
     def test_password_change_with_a_url_that_has_a_dn(self):
         pass
