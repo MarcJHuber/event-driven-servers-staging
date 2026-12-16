@@ -181,7 +181,7 @@ static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, s
 	return NULL;
     }
 
-    char buf[5000];
+    char buf[SCM_UDP_DATA_MAX];
     char cbuf[512];
 
     struct iovec iov = {
@@ -200,7 +200,7 @@ static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, s
     };
 
     ssize_t len = Recvmsg(s, &msg, 0);
-    if (len < 1) {
+    if (len < 1 || (msg.msg_flags & MSG_TRUNC)) {	// larger than a worker takes: dropped
 	DebugOut(DEBUG_NET);
 	return NULL;
     }

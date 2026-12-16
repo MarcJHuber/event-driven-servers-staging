@@ -2653,7 +2653,7 @@ static void accept_control(struct context *ctx, int cur)
     union {
 	struct scm_data_accept sd;
 	struct scm_data_udp sd_udp;
-	u_char buf[4096 + sizeof(struct scm_data_udp)];
+	u_char buf[SCM_UDP_DATA_MAX + sizeof(struct scm_data_udp)];
     } u;
 
     if (common_data.scm_recv_msg(cur, &u.sd, sizeof(u), &s)) {

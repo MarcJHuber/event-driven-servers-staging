@@ -188,7 +188,7 @@ int scm_recv_msg(int sock, struct scm_data_accept *sd, size_t sd_len, int *fd)
     }
 
     int fd_peek = -1;
-    if (sd->type == SCM_UDPDATA) {
+    if (sd->type == SCM_UDPDATA || sd->type == SCM_UDPDATA_MORE) {
 	len = sizeof(struct scm_data_udp) + ((struct scm_data_udp *) sd)->data_len;
 	if (len <= sd_len)
 	    vector.iov_len = len;

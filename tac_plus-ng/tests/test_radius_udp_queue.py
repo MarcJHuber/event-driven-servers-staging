@@ -108,6 +108,40 @@ class RequestsOfOneClient(DaemonTestCase):
         self.assertEqual(got | replies(s, 1, 5.0), {1, 2, 3})
 
 
+    def test_large_second_datagram(self):
+        """The second datagram is larger than a RADIUS packet can be: the worker reads past no buffer."""
+        d = self.start_daemon(POLICY, udp=True)
+        s = udp_client(self, d)
+        send_while_stopped(d.pid, [(s, access_request(1)), (s, b"\x01\x05" + b"\x00" * 4498)])
+        self.assertEqual(replies(s, 1, 5.0), {1})
+
+
+@unittest.skipUnless(LINUX, "workers through /proc")
+@needs_loopback_net
+class LargeDatagram(DaemonTestCase):
+    """A first datagram larger than a RADIUS packet can be (4096 bytes, RFC 2865 3): the worker stays."""
+
+    CONFIG = None
+    SPAWND = "\tspawn { instances min = 1 instances max = 1 }\n"
+
+    def check_worker_stays(self, size):
+        d = self.start_daemon(POLICY, udp=True, spawnd=self.SPAWND)
+        deadline = time.monotonic() + 5.0
+        while not d.workers() and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        before = d.workers()
+        udp_client(self, d).send(b"\x01\x05" + b"\x00" * (size - 2))
+        s = udp_client(self, d)
+        s.send(access_request(2))
+        self.assertEqual(replies(s, 1, 5.0), {2})
+        self.assertEqual(d.workers(), before, d.stderr_tail())
+
+    def test_datagram_of_4500_bytes(self):
+        self.check_worker_stays(4500)
+
+    def test_datagram_of_4096_bytes(self):
+        self.check_worker_stays(4096)
+
 @unittest.skipUnless(LINUX, "SIGSTOP")
 @needs_loopback_net
 @needs_udp_diag

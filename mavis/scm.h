@@ -49,6 +49,8 @@ struct scm_data_udp {
     u_char data[] __attribute__((aligned(8)));
 };
 
+#define SCM_UDP_DATA_MAX 4096	// the largest datagram that spawnd passes (RFC 2865 3: the largest RADIUS packet)
+
 int scm_send_msg(int, struct scm_data *, int);
 // SCM_DONE (one user ended) and SCM_DYING. When the socket is full, they wait and a timer sends them. 0: sent or waiting, -1: spawnd is gone.
 int scm_send_done(int);
