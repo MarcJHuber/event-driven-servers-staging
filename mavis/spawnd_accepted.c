@@ -419,6 +419,7 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	    DebugOut(DEBUG_NET);
 	    return;
 	}
+	setsockopts_udp(s);	// before su_bind(): BSD bind() checks SO_REUSEPORT of both sockets
 	// the reply socket must be in the VRF of the listener, or the reply leaves through the default VRF
 	if (spawnd_set_vrf(ctx, s, 1) || su_bind(s, &u->local_su) || su_connect(s, &remote_su)) {
 	    char buf[INET6_ADDRSTRLEN];
@@ -429,7 +430,6 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	    DebugOut(DEBUG_NET);
 	    return;
 	}
-	setsockopts_udp(s);
 
 	sockaddr_union remote_su_tmp;
 
