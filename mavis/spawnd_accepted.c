@@ -167,9 +167,6 @@ static void tracking_register(struct track_data *data, u_char *digest, int i)
 }
 
 struct udp_queue {
-#if 0
-    struct timeval timeval;
-#endif
     sockaddr_union local_su;
     sockaddr_union remote_su;
     struct udp_queue *next;
@@ -246,17 +243,6 @@ static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, s
 	}
 #endif
     }
-#if 0
-#ifndef SCM_TIMESTAMP
-#define SCM_TIMESTAMP SO_TIMESTAMP
-#endif
-    for (struct cmsghdr * cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-	if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_TIMESTAMP) {
-	    memcpy(&u->timeval, CMSG_DATA(cmsg), sizeof(struct timeval));
-	    break;
-	}
-    }
-#endif
     su_convert(&u->local_su, remote_su->sa.sa_family);
 
     u->sd_udp.type = SCM_UDPDATA;
@@ -304,28 +290,11 @@ static void setsockopts_udp(int s)
 	// As for accepted TCP sockets: must not be inherited by a server spawned before it is handed over.
 	fcntl(s, F_SETFD, fcntl(s, F_GETFD, 0) | FD_CLOEXEC);
 	int one = 1;
-#if 0
-	setsockopt(s, SOL_SOCKET, SO_TIMESTAMP, (char *) &one, (socklen_t) sizeof(one));
-#endif
 	setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *) &one, (socklen_t) sizeof(one));
 #if defined(SO_REUSEPORT) && !defined(__linux__)
 	setsockopt(s, SOL_SOCKET, SO_REUSEPORT, (char *) &one, (socklen_t) sizeof(one));
 #endif
 }
-
-#if 0
-static int timeval_cmp(const struct timeval *a, const struct timeval *b) {
-    if (a->tv_sec < b->tv_sec)
-	return -1;
-    if (a->tv_sec > b->tv_sec)
-	return 1;
-    if (a->tv_usec < b->tv_usec)
-	return -1;
-    if (a->tv_usec > b->tv_usec)
-	return 1;
-    return 0;
-}
-#endif
 
 static int udp_queue_match(struct udp_queue *a, struct udp_queue *b)
 {
