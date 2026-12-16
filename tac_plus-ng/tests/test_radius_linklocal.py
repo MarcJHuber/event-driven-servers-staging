@@ -22,7 +22,7 @@ import sys
 import time
 import unittest
 
-from tactest import LINUX, SOURCE, DaemonTestCase, radius
+from tactest import LINUX, SOURCE, DaemonTestCase, radius, udp_diag_missing
 from tactest.daemon import free_udp_port, sigstop, udp_sockets
 
 NETNS = "TACTEST_LINKLOCAL_NETNS"
@@ -30,16 +30,18 @@ UNSHARE = ["unshare", "--user", "--net", "--map-root-user"]
 MODULE = os.path.splitext(os.path.basename(__file__))[0]
 DEVICES = ("ll0", "ll1")
 CLIENT, SERVER = "fe80::1", "fe80::2"
+GLOBAL_CLIENT = "fd00:7ac:11::1"   # one address on both devices: the clients differ only in the local scope
 SECRET = "radsecret"
 
 NETWORK = "link set lo up\n" + "".join(
-    "link add %s type dummy\nlink set %s up\naddr add %s/64 dev %s nodad\naddr add %s/64 dev %s nodad\n"
-    % (d, d, CLIENT, d, SERVER, d) for d in DEVICES)
+    "link add %s type dummy\nlink set %s up\naddr add %s/64 dev %s nodad\naddr add %s/64 dev %s nodad\naddr add %s/64 dev %s nodad\n"
+    % (d, d, CLIENT, d, SERVER, d, GLOBAL_CLIENT, d) for d in DEVICES)
 
 POLICY = """
 	include = "%s"
 	device link-local {
 		address = fe80::/10
+		address = fd00:7ac:11::/64
 		radius.key = %s
 	}
 	user alice {
@@ -86,7 +88,9 @@ class Namespace(unittest.TestCase):
         if problem:
             self.skipTest(problem)
         # a session of its own: at the timeout, the daemon of the child goes too, and with it the namespace
-        p = subprocess.Popen(UNSHARE + [sys.executable, "-m", "unittest", "-v", MODULE + ".LinkLocal"],
+        # the queue tests list sockets with sock_diag (CONFIG_INET_UDP_DIAG is optional)
+        classes = [MODULE + ".LinkLocal"] + ([] if udp_diag_missing() else [MODULE + ".LinkLocalQueue"])
+        p = subprocess.Popen(UNSHARE + [sys.executable, "-m", "unittest", "-v"] + classes,
                              cwd=os.path.dirname(os.path.abspath(__file__)), env=dict(os.environ, **{NETNS: "1"}),
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              start_new_session=True)
@@ -101,8 +105,7 @@ class Namespace(unittest.TestCase):
         self.assertRegex(out, r"\nRan [1-9]", out)
 
 
-@unittest.skipUnless(os.environ.get(NETNS), "runs in the namespace of Namespace")
-class LinkLocal(DaemonTestCase):
+class LinkLocalBase(DaemonTestCase):
     CONFIG = None
 
     def client(self, device, port):
@@ -126,20 +129,36 @@ class LinkLocal(DaemonTestCase):
         r = radius.Packet.decode(data)
         self.assertEqual((r.code_name, r.identifier), ("Access-Accept", req.identifier))
 
-    def test_same_client_on_two_interfaces(self):
-        """Clients with the same address and port on two interfaces send while spawnd is stopped: each gets its reply.
 
-        They differ only in the scope: spawnd must not take the datagram of the second as one of the first client.
-        """
-        port = free_udp_port("::1")
-        d = self.start_daemon(POLICY, spawnd="\tlisten { address = :: port = %d protocol = UDP }\n" % port)
-        cport = free_udp_port("::1", {port})
-        clients = [(self.client(device, cport), device) for device in DEVICES]
+@unittest.skipUnless(os.environ.get(NETNS), "runs in the namespace of Namespace")
+class LinkLocal(LinkLocalBase):
+    def test_link_local_destination(self):
+        port = free_udp_port("::1")   # a new namespace: no other socket has this port on any address
+        self.start_daemon(POLICY, spawnd="\tlisten { address = :: port = %d protocol = UDP }\n" % port)
+        self.access_request(self.client(DEVICES[0], 0), DEVICES[0], port)
+
+
+@unittest.skipUnless(os.environ.get(NETNS), "runs in the namespace of Namespace")
+class LinkLocalQueue(LinkLocalBase):
+    """Two clients with the same address and port on two links send while spawnd is stopped: each gets its reply.
+
+    spawnd must not take the datagram of the second client as one of the first client.
+    """
+
+    def same_address_clients(self, port, bind):
+        clients = []
+        for device in DEVICES:
+            s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            self.addCleanup(s.close)
+            bind(s, device)
+            s.settimeout(5.0)
+            clients.append((s, device))
         requests = []
 
         def listener_queue():
             return sum(q for remote, q in udp_sockets("::", port) if remote is None)
-        sigstop(d.pid)
+        d_pid = self.daemon.pid
+        sigstop(d_pid)
         try:
             for s, device in clients:
                 req = radius.Packet(radius.ACCESS_REQUEST)
@@ -153,7 +172,7 @@ class LinkLocal(DaemonTestCase):
                     self.assertLess(time.monotonic(), deadline, "the datagram from %s is not on the listener" % device)
                     select.select([], [], [], 0.005)
         finally:
-            os.kill(d.pid, signal.SIGCONT)
+            os.kill(d_pid, signal.SIGCONT)
         got = []
         for (s, device), req in zip(clients, requests):
             try:
@@ -161,9 +180,26 @@ class LinkLocal(DaemonTestCase):
                 got.append((device, r.code_name, r.identifier == req.identifier))
             except socket.timeout:
                 got.append((device, None, False))
+        return got
+
+    def start(self):
+        port = free_udp_port("::1")
+        self.daemon = self.start_daemon(POLICY, spawnd="\tlisten { address = :: port = %d protocol = UDP }\n" % port)
+        return port, free_udp_port("::1", {port})
+
+    def test_same_link_local_client_on_two_links(self):
+        """The clients differ only in the scope of their address (fe80::1 on each link)."""
+        port, cport = self.start()
+        got = self.same_address_clients(port, lambda s, device: s.bind((CLIENT, cport, 0, socket.if_nametoindex(device))))
         self.assertEqual(got, [(device, "Access-Accept", True) for device in DEVICES])
 
-    def test_link_local_destination(self):
-        port = free_udp_port("::1")   # a new namespace: no other socket has this port on any address
-        self.start_daemon(POLICY, spawnd="\tlisten { address = :: port = %d protocol = UDP }\n" % port)
-        self.access_request(self.client(DEVICES[0], 0), DEVICES[0], port)
+    def test_same_global_client_on_two_links(self):
+        """The clients differ only in the scope of the server address (one fd00: address on both links)."""
+        port, cport = self.start()
+
+        def bind(s, device):
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode())
+            s.bind((GLOBAL_CLIENT, cport))
+        got = self.same_address_clients(port, bind)
+        self.assertEqual(got, [(device, "Access-Accept", True) for device in DEVICES])
