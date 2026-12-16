@@ -392,8 +392,8 @@ static void accept_control_common(int, struct scm_data_accept_ext *, sockaddr_un
 static void accept_control_singleprocess(int, struct scm_data_accept *);
 static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd);
 static ssize_t recv_udp(struct context *, void *, size_t);
-static int udp_radius_packet(struct scm_data_udp *);
-static int udp_is_dtls(struct scm_data_udp *, tac_realm *);
+static void udp_collect(struct scm_data_udp *, tac_realm *, int *, struct inject_buffer ***);
+static void udp_drop(int);
 static void accept_control_raw(int, struct scm_data_accept_ext *);
 static void accept_control_px(int, struct scm_data_accept_ext *);
 #if defined(WITH_SSL)
@@ -709,12 +709,12 @@ static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd)
     static int sock = -1;
     static short more = 0;
     static struct inject_buffer *head = NULL, **tail = &head;
-    static int radius = 0;
+    static int transport = 0;
 
     if (sd->type == SCM_UDPDATA) {
 	sd_ext = (struct scm_data_accept_ext) {.sd_udp = *sd };
 	set_sd_realm(s, &sd_ext);	// the realm of the VRF of s, as accept_control_common() finds it
-	radius = udp_radius_packet(sd);
+	transport = 0;
 	sock = s;
 	more = sd->more;
 	head = NULL;
@@ -723,14 +723,14 @@ static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd)
 	more--;
     else			// spawnd sends the sd->more datagrams right after the first one
 	return;
-    if (sd->type == SCM_UDPDATA || (radius ? udp_radius_packet(sd) : udp_is_dtls(sd, sd_ext.realm))) {
-	*tail = new_inject_buffer(sd);
-	tail = &(*tail)->next;
-    }
+    udp_collect(sd, sd_ext.realm, &transport, &tail);
     if (more)
 	return;
-    users_inc();
-    accept_control_common(sock, &sd_ext, NULL, head);
+    if (head) {
+	users_inc();
+	accept_control_common(sock, &sd_ext, NULL, head);
+    } else
+	udp_drop(sock);
     sock = -1;
     head = NULL;
 }
@@ -2708,6 +2708,34 @@ static int udp_dtls_after_tls_error(struct scm_data_udp *sd, tac_realm *r)
 }
 #endif
 
+// Append sd to the list if it has the transport of the first RADIUS or DTLS datagram; else rad_read() would wait for the rest of it.
+static void udp_collect(struct scm_data_udp *sd, tac_realm *r, int *transport, struct inject_buffer ***tail)
+{
+    if (!rad_dict_initialized())
+	return;
+    int t = udp_radius_packet(sd) ? 1 : udp_is_dtls(sd, r) ? 2 : 0;
+    if (t && (!*transport || t == *transport)) {
+	*transport = t;
+	**tail = new_inject_buffer(sd);
+	*tail = &(**tail)->next;
+    }
+#ifdef WITH_SSL
+    else if (!t && sd->type == SCM_UDPDATA && udp_dtls_after_tls_error(sd, r))
+	report_tls_refused_as("DTLS detected", r);
+#endif
+}
+
+// no RADIUS or DTLS datagram: later datagrams of this source must not go to a socket nobody reads
+static void udp_drop(int s)
+{
+    if (s > -1)
+	close(s);
+    // not users_inc(): at "last-recently-used limit" it evicts a context
+    users_done();
+    if (ctx_spawnd && die_when_idle)
+	retire_spawnd();
+}
+
 static void accept_control(struct context *ctx, int cur)
 {
     int s = -1;
@@ -2739,47 +2767,32 @@ static void accept_control(struct context *ctx, int cur)
     case SCM_MAY_DIE:
 	cleanup_spawnd(ctx, cur);
 	return;
-    case SCM_UDPDATA:
-	if (rad_dict_initialized()) {
+    case SCM_UDPDATA:{
 	    sd_ext.sd_udp = u.sd_udp;
 	    set_sd_realm(s, &sd_ext);
-	    int radius = udp_radius_packet(&u.sd_udp);
-	    if (radius || udp_is_dtls(&u.sd_udp, sd_ext.realm)) {
-		users_inc();
-		struct inject_buffer *b = new_inject_buffer(&u.sd_udp);
-		struct inject_buffer **bp = &b->next;
-		for (short i = 0; i < sd_ext.sd_udp.more; i++) {
-		    struct pollfd pfd = {.fd = cur,.events = POLLIN };
-		    // spawnd sends each datagram in a message of its own: the next one can come after this read
-		    if (poll(&pfd, 1, 5000) != 1 || common_data.scm_recv_msg(cur, &u.sd, sizeof(u), NULL)) {
-			free_inject_list(b);
+	    int transport = 0;
+	    struct inject_buffer *b = NULL, **bp = &b;
+	    udp_collect(&u.sd_udp, sd_ext.realm, &transport, &bp);
+	    for (short i = 0; i < sd_ext.sd_udp.more; i++) {
+		struct pollfd pfd = {.fd = cur,.events = POLLIN };
+		// spawnd sends each datagram in a message of its own: the next one can come after this read
+		if (poll(&pfd, 1, 5000) != 1 || common_data.scm_recv_msg(cur, &u.sd, sizeof(u), NULL)) {
+		    free_inject_list(b);
+		    if (s > -1)
 			close(s);
-			users_dec();
-			cleanup_spawnd(ctx, cur);
-			return;
-		    }
-		    // RADIUS behind RADIUS, DTLS behind DTLS; else rad_read() would wait for the rest of it
-		    if (radius ? udp_radius_packet(&u.sd_udp) : udp_is_dtls(&u.sd_udp, sd_ext.realm)) {
-			*bp = new_inject_buffer(&u.sd_udp);
-			bp = &(*bp)->next;
-		    }
+		    users_done();
+		    cleanup_spawnd(ctx, cur);
+		    return;
 		}
-		accept_control_common(s, &sd_ext, NULL, b);
-		return;
+		udp_collect(&u.sd_udp, sd_ext.realm, &transport, &bp);
 	    }
-#ifdef WITH_SSL
-	    if (udp_dtls_after_tls_error(&u.sd_udp, sd_ext.realm))
-		report_tls_refused_as("DTLS detected", sd_ext.realm);
-#endif
+	    if (b) {
+		users_inc();
+		accept_control_common(s, &sd_ext, NULL, b);
+	    } else
+		udp_drop(s);
+	    return;
 	}
-	// Dropped: later datagrams of this source must not go to a socket nobody reads.
-	if (s > -1)
-	    close(s);
-	// not users_inc(): at "last-recently-used limit" it evicts a context
-	users_done();
-	if (ctx_spawnd && die_when_idle)
-	    retire_spawnd();
-	return;
     case SCM_ACCEPT:
 	sd_ext.sd = u.sd;
 	users_inc();
