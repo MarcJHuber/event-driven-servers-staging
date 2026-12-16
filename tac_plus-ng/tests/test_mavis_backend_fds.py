@@ -5,6 +5,7 @@ The worker keeps each other fd close-on-exec, also a connection that waits for i
 
 import ctypes
 import errno
+import fcntl
 import json
 import os
 import platform
@@ -259,11 +260,12 @@ def no_close_range_no_fd_list():
         raise OSError(ctypes.get_errno(), "prctl")
 
 
-# writes "open" or "closed" for fd <argv[2]> to <argv[1]>/fd, then waits for the end of stdin; no directory read
+# writes "open" or "closed" for fd <argv[2]> to <argv[1]>/fd, then reads stdin to its end with stdout open (the worker
+# takes the end of stdout as the end of the back-end); no directory read, no child process
 FD_CHECK_BACKEND = r"""
 if [ -e /proc/self/fd/$2 ]; then state=open; else state=closed; fi
-echo $state > "$1/fd.new" && mv "$1/fd.new" "$1/fd"
-exec cat > /dev/null
+echo $state > "$1/fd"
+while read -r line; do :; done
 """
 
 
@@ -281,37 +283,48 @@ class BackendFdAboveSoftLimit(DaemonTestCase):
         if platform.machine() not in SECCOMP_ARCH:
             self.skipTest("no syscall numbers for %s" % platform.machine())
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        if hard != resource.RLIM_INFINITY and hard <= self.HIGH:
-            self.skipTest("the hard fd limit %d is not above %d" % (hard, self.HIGH))
-        if soft <= self.HIGH:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (self.HIGH + 1, hard))
+        if hard != resource.RLIM_INFINITY and hard < self.HIGH + 100:
+            self.skipTest("the hard fd limit %d is below %d" % (hard, self.HIGH + 100))
+        if soft < self.HIGH + 100:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (self.HIGH + 100, hard))
             self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
-        fd = os.open(os.path.realpath(self.scratch_file("inherited", "")), os.O_WRONLY)
-        os.dup2(fd, self.HIGH)
-        os.close(fd)
-        self.addCleanup(os.close, self.HIGH)
+        opened = os.open(os.path.realpath(self.scratch_file("inherited", "")), os.O_WRONLY)
+        # the lowest free fd from HIGH on: an fd of the test runner stays as it is
+        fd = fcntl.fcntl(opened, fcntl.F_DUPFD, self.HIGH)
+        os.close(opened)
+        self.addCleanup(os.close, fd)
         backend = self.scratch_file("backend.sh", FD_CHECK_BACKEND)
         work = os.path.dirname(backend)
         # IO_POLL_MECHANISM=16: select(2)
         d = self.start_daemon(f"""
 	mavis module = external {{
-		exec = "/bin/sh" "sh" "{backend}" "{work}" "{self.HIGH}"
+		exec = "/bin/sh" "sh" "{backend}" "{work}" "{fd}"
 		childs min = 1
 		childs max = 1
 	}}
-""" + BACKEND + PERMIT, pass_fds=(self.HIGH,), env={"IO_POLL_MECHANISM": "16"},
+""" + BACKEND + PERMIT, pass_fds=(fd,), env={"IO_POLL_MECHANISM": "16"},
                               preexec_fn=no_close_range_no_fd_list)
         # spawnd starts the worker, and the worker its module, at the first connection
         conn = d.connect()
         self.addCleanup(conn.close)
         deadline = time.monotonic() + 10
-        while not os.path.exists(os.path.join(work, "fd")):
+        state = ""
+        # the shell writes the line in one write(2)
+        while not state.endswith("\n"):
             self.assertLess(time.monotonic(), deadline, "the back-end did not start")
             time.sleep(0.01)
+            try:
+                with open(os.path.join(work, "fd")) as f:
+                    state = f.read()
+            except FileNotFoundError:
+                pass
         (worker,) = d.workers()
-        self.assertIn(self.HIGH, fds_without_cloexec(worker), "the worker did not inherit the fd")
-        with open(os.path.join(work, "fd")) as f:
-            self.assertEqual(f.read().strip(), "closed")
+        self.assertIn(fd, fds_without_cloexec(worker), "the worker did not inherit the fd")
+        # the fd is above the soft limit of the worker and below its hard limit
+        worker_soft, worker_hard = resource.prlimit(worker, resource.RLIMIT_NOFILE)
+        self.assertLessEqual(worker_soft, fd)
+        self.assertTrue(worker_hard == resource.RLIM_INFINITY or fd < worker_hard, worker_hard)
+        self.assertEqual(state, "closed\n")
 
 
 @unittest.skipUnless(TAC_PLUS, "no tac_plus in the installation under test")
@@ -424,7 +437,9 @@ if not os.path.exists(first):
             break
     os.close(1)
     deadline = time.monotonic() + 10
-    while not os.path.exists(os.path.join(d, "go")) and time.monotonic() < deadline:
+    while not os.path.exists(os.path.join(d, "go")):
+        if time.monotonic() > deadline:
+            os._exit(1)   # without the line: the module could still read it in its event loop
         time.sleep(0.01)
     os.write(2, b"late line\n")
     os._exit(0)
