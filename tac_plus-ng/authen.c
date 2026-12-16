@@ -186,6 +186,7 @@ static void report_auth(tac_session *session, char *what, enum hint_enum hint, e
     }
 
     char *hint_augmented = get_hint(session, hint);
+    char *from = session->is_callcheck ? session->ctx->device_addr_ascii.txt : session->nac_addr_ascii.txt;
 
 #define IS_SET(A) (A && A[0])
     report(session, LOG_INFO_AUTH, ~0,
@@ -193,8 +194,8 @@ static void report_auth(tac_session *session, char *what, enum hint_enum hint, e
 	   what,
 	   IS_SET(session->username.txt) ? " for '" : "", session->username.txt,
 	   IS_SET(session->username.txt) ? "'" : "", realm,
-	   IS_SET(session->nac_addr_ascii.txt) ? " from " : "",
-	   IS_SET(session->nac_addr_ascii.txt) ? session->nac_addr_ascii.txt : "",
+	   IS_SET(from) ? " from " : "",
+	   IS_SET(from) ? from : "",
 	   IS_SET(session->port.txt) ? " on " : "",
 	   IS_SET(session->port.txt) ? session->port.txt : "",
 	   hint_augmented ? " " : "", hint_augmented,
@@ -599,7 +600,7 @@ static int query_mavis_info_login(tac_session *session, void (*f)(tac_session *)
 
 static int query_mavis_info_chap(tac_session *session, void (*f)(tac_session *))
 {
-    int res = !session->flag_mavis_info && !session->user && (session->ctx->realm->mavis_chap_prefetch == TRISTATE_YES);
+    int res = !session->flag_mavis_info && !session->user && (session->ctx->realm->mavis_chap == TRISTATE_YES);
     session->flag_mavis_info = 1;
     if (res)
 	mavis_lookup(session, f, AV_V_TACTYPE_INFO, PW_CHAP);
@@ -624,7 +625,7 @@ static int query_mavis_chap_login(tac_session *session, void (*f)(tac_session *)
 #ifdef WITH_CRYPTO
 static int query_mavis_info_mschap(tac_session *session, void (*f)(tac_session *))
 {
-    int res = !session->flag_mavis_info && !session->user && (session->ctx->realm->mavis_mschap_prefetch == TRISTATE_YES);
+    int res = !session->flag_mavis_info && !session->user && (session->ctx->realm->mavis_mschap == TRISTATE_YES);
     session->flag_mavis_info = 1;
     if (res)
 	mavis_lookup(session, f, AV_V_TACTYPE_INFO, PW_MSCHAP);
@@ -659,6 +660,15 @@ int query_mavis_info(tac_session *session, void (*f)(tac_session *), enum pw_ix 
     session->flag_mavis_info = 1;
     if (res)
 	mavis_lookup(session, f, AV_V_TACTYPE_INFO, pw_ix);
+    return res;
+}
+
+int query_mavis_mab(tac_session *session, void (*f)(tac_session *), enum pw_ix pw_ix)
+{
+    int res = !session->flag_mavis_info && !session->user;
+    session->flag_mavis_info = 1;
+    if (res)
+	mavis_lookup(session, f, AV_V_TACTYPE_MAB, pw_ix);
     return res;
 }
 
@@ -711,7 +721,7 @@ static int refuse_tac_session(tac_session *session, char *info, enum pw_ix pw_ix
 
 static int refuse_rad_session(tac_session *session, char *info, enum pw_ix pw_ix)
 {
-    if (session->user && session->user->passwd[pw_ix]->type == S_error) {
+    if (session->user && session->user->passwd[pw_ix] && session->user->passwd[pw_ix]->type == S_error) {
 	report_auth(session, info, hint_error, S_deny);
 	rad_send_error(session, RADIUS_V_ERROR_CAUSE_ADMINISTRATIVELY_PROHIBITED);
 	return -1;
@@ -761,6 +771,12 @@ static int set_rad_user(tac_session *session, char *info)
 
 static void chap_helper(tac_session *session, enum token *res, enum hint_enum *hint, char **resp)
 {
+    if (session->mavisauth_res == S_error) {
+	// no authentication fallback for CHAP and MS-CHAP
+	*res = S_error;
+	*hint = hint_backend_error;
+	return;
+    }
     if (session->user) {
 	if (session->mavisauth_res == S_permit) {
 	    // the MAVIS answer, too, goes through the ruleset
@@ -907,6 +923,9 @@ static enum token check_access(tac_session *session, struct pwdat *pwdat, char *
 	res = compare_pwdat(pwdat, session->username.txt, passwd, hint);
 	compared = 1;
     }
+
+    if (res == S_permit && passwd && session->passwd_mustchange && !session->passwd_changeable)
+	res = S_deny;
 
     switch (res) {
     case S_permit:
@@ -1225,16 +1244,21 @@ static void do_chpass(tac_session *session)
     if (refuse_tac_session(session, info, pw_ix))
 	return;
 
-    // a password hash from the MAVIS cache (mavis_lookup_final()) cannot answer a password change
+    // Send password changes for cached credentials and temporary MAVIS profiles to MAVIS.
     int mavis_cached = session->user && pwdat != &passwd_deny_dflt && pwdat == session->user->passwd[PW_MAVIS];
+    int mavis_mustchange = session->user && session->user_is_session_specific && session->passwd_mustchange;
     if (!session->flag_mavis_auth
-	&& (((session->ctx->realm->mavis_login_prefetch != TRISTATE_YES) && !session->user) || (session->user && pw_ix == PW_MAVIS) || mavis_cached)) {
+	&& (((session->ctx->realm->mavis_login_prefetch != TRISTATE_YES) && !session->user)
+	    || (session->user && pw_ix == PW_MAVIS) || mavis_cached || mavis_mustchange)) {
 	session->flag_mavis_auth = 1;
 	// only the answer to this request counts, see the S_deny after set_pwdat()
 	session->mavisauth_res = S_unknown;
 	mavis_lookup(session, do_chpass, AV_V_TACTYPE_CHPW, PW_LOGIN);
 	return;
     }
+
+    if (session->flag_mavis_auth && session->mavisauth_res == S_unknown)
+	session->mavisauth_res = S_deny;
 
     char *resp = NULL;
     enum token res = check_access(session, pwdat, session->password_new, &hint, &resp);
@@ -1532,7 +1556,8 @@ static void do_ascii_login(tac_session *session)
 	    return;
 	}
 
-	if ((session->ctx->realm->chpass == TRISTATE_YES) && (!session->user || ((session->user->chalresp != TRISTATE_YES) && !session->user->passwd_oneshot))
+	if ((session->ctx->realm->chpass == TRISTATE_YES) && !session->challenge
+	    && (!session->user || ((session->user->chalresp != TRISTATE_YES) && !session->user->passwd_oneshot))
 	    && (!session->password[0] && (pw_ix == PW_MAVIS || (session->ctx->realm->mavis_userdb == TRISTATE_YES)))) {
 	    mem_free(session->mem, &session->password);
 	    session->password = NULL;
@@ -1562,8 +1587,6 @@ static void do_ascii_login(tac_session *session)
 	session->password_bad_again = 0;
     }
 
-    mem_free(session->mem, &session->challenge);
-
     if (refuse_backend_error(session, res, info, hint))
 	return;
 
@@ -1590,15 +1613,12 @@ static void do_ascii_login(tac_session *session)
     }
 
     if (++session->authen_data->iterations < session->ctx->host->authen_max_attempts) {
-	m = eval_log_format(session, session->ctx, NULL,
-			    (session->user && (session->user->chalresp == TRISTATE_YES)) ? li_response_incorrect_retry : li_password_incorrect_retry,
+	m = eval_log_format(session, session->ctx, NULL, session->challenge ? li_response_incorrect_retry : li_password_incorrect_retry,
 			    io_now.tv_sec, NULL);
 	session->flag_mavis_auth = 0;
 	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_GETPASS, m, 0, NULL, 0, TAC_PLUS_REPLY_FLAG_NOECHO);
     } else {
-	m = eval_log_format(session, session->ctx, NULL,
-			    (session->user && (session->user->chalresp == TRISTATE_YES)) ? li_response_incorrect : li_password_incorrect,
-			    io_now.tv_sec, NULL);
+	m = eval_log_format(session, session->ctx, NULL, session->challenge ? li_response_incorrect : li_password_incorrect, io_now.tv_sec, NULL);
 	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL, m, 0, NULL, 0, 0);
     }
 }
@@ -1774,6 +1794,12 @@ static int mschapv1_ntresp(u_char chal[MSCHAPv1_CHALLENGE_LEN], char *password, 
 
 static void mschap_helper(tac_session *session, enum token *res, enum hint_enum *hint, char **resp, u_char *nt_hash, int *nt_hash_set)
 {
+    if (session->mavisauth_res == S_error) {
+	// no authentication fallback for CHAP and MS-CHAP
+	*res = S_error;
+	*hint = hint_backend_error;
+	return;
+    }
     if (session->user) {
 	if (session->mavisauth_res != S_unknown) {
 	    *res = session->mavisauth_res;
@@ -2818,7 +2844,7 @@ static void do_radius_login(tac_session *session)
 	    && !rad_get(rd->pak_in, session->mem, RADIUS_VID_MICROSOFT, RADIUS_A_MS_CHAP2_RESPONSE, S_octets, &s,
 			&s_len) && (s_len == MSCHAP_RAD_RESPONSE_LEN)) {
 	    rd->type = S_mschap;
-	    session->mschap.challenge_len = MSCHAPv2_CHALLENGE_LEN;
+	session->mschap.challenge_len = MSCHAPv1_CHALLENGE_LEN;
 	    session->mschap.version = 2;
 	    session->mschap.ident = s[0];
 	    session->mschap.nt_response = s + MSCHAP_RAD_PRE_LEN + MSCHAP_LM_RESPONSE_LEN;
@@ -2827,13 +2853,8 @@ static void do_radius_login(tac_session *session)
     }
 #endif
 
-    if (rd->type == S_unknown) {
-	int service_type = 0;
-	size_t service_type_len = sizeof(service_type);
-	if (!rad_get(rd->pak_in, session->mem, -1, RADIUS_A_SERVICE_TYPE, S_integer, &service_type, &service_type_len)
-	    && service_type == RADIUS_V_SERVICE_TYPE_AUTHORIZE_ONLY)
+    if ((rd->type == S_unknown) && (session->service_type == RADIUS_V_SERVICE_TYPE_AUTHORIZE_ONLY))
 	    rd->type = S_authorization;
-    }
 
     if (rd->type == S_pap)
 	info = "radius pap login";
@@ -3122,9 +3143,112 @@ static void do_radius_dacl(tac_session *session)
     rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
 }
 
+static enum token lookup_and_set_endpoint(tac_session *session)
+{
+    enum token res = S_unknown;
+    tac_host *h = session->ctx->host;
+    while (res != S_permit && res != S_deny && h) {
+	if (h->action) {
+	    res = tac_script_eval_r(session, h->action, S_host);
+	    switch (res) {
+	    case S_deny:
+		report(DEBAUTHC, "endpoint %s@%s realm %s denied by ACL", session->username.txt, session->ctx->device_addr_ascii.txt, session->ctx->realm->name.txt);
+		report_auth(session, "session", hint_denied_by_acl, S_deny);
+		return S_deny;
+	    default:
+		break;
+	    }
+	}
+	h = h->parent;
+    }
+
+    report(DEBAUTHC, "looking for endpoint %s@%s realm %s", session->username.txt, session->ctx->device_addr_ascii.txt, session->ctx->realm->name.txt);
+
+    session->user = lookup_endpoint(session);
+
+    if (session->user) {
+	session->debug |= session->user->debug;
+	if (session->profile)
+	    session->debug |= session->profile->debug;
+	res = S_permit;
+    }
+
+    report(DEBAUTHC, "endpoint lookup %s", (res == S_permit) ? "succeded" : "failed");
+    return res;
+}
+
+static void do_radius_callcheck(tac_session *session)
+{
+    enum token res = S_deny;
+    enum hint_enum hint = hint_nosuchuser;
+    char *info = "radius call check";
+#define rd session->radius_data
+
+    if (session->mavisauth_res == S_error) {
+	// Backend failure.
+	report_auth(session, info, hint, res);
+	rad_send_error(session, RADIUS_V_ERROR_CAUSE_RESOURCES_UNAVAILABLE);
+	return;
+    }
+
+    if (session->mavisauth_res == S_deny) {
+	report_auth(session, info, hint, res);
+	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
+	return;
+    }
+
+    if (!session->user && (S_deny == lookup_and_set_endpoint(session))) {
+	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
+	return;
+    }
+
+    char *resp = NULL;
+
+    if (query_mavis_mab(session, do_radius_callcheck, PW_LOGIN))
+	return;
+
+    if (session->user) {
+	session->mavisauth_res = S_permit;
+	res = check_access(session, NULL, NULL, &hint, &resp);
+	user_expiry_check(&res, session->user, &hint);
+    }
+
+    if (res == S_permit && session->profile) {
+	session->debug |= session->profile->debug;
+	res = author_eval_profile(session, session->profile, session->ctx->realm->script_profile_parent_first);
+
+	if (res != S_permit) {
+	    report(session, LOG_DEBUG, DEBUG_AUTHOR_FLAG, "endpoint %s@%s realm %s denied by ACL", session->nac_addr_ascii.txt, session->ctx->device_addr_ascii.txt, session->ctx->realm->name.txt);
+	    res = S_deny;
+	    resp = eval_log_format(session, session->ctx, NULL, li_denied_by_acl, io_now.tv_sec, NULL);
+	}
+    }
+
+    if (!resp)
+	resp = session->user_msg.txt;
+
+    report_auth(session, info, hint, res);
+
+    rad_send_authen_reply(session, RAD_SYM_TO_CODE(res), resp);
+}
+
 void rad_authen(tac_session *session)
 {
     if (rd->pak_in->code == RADIUS_CODE_ACCESS_REQUEST) {
+	if (session->ctx->realm->do_callcheck == BISTATE_YES && session->service_type == RADIUS_V_SERVICE_TYPE_CALL_CHECK) {
+	    session->is_callcheck = BISTATE_YES;
+	    session->flag_mavis_info = (session->ctx->realm->mavis_endpointdb == TRISTATE_YES) ? 0 : 1;
+	    char *mac = mem_alloc(session->mem, 13);
+	    if (normalize_mac(session->nac_addr_ascii.txt, session->nac_addr_ascii.len, mac)) {
+		session->username_orig = session->username;
+		str_set(&session->username, mac, 12);
+		do_radius_callcheck(session);
+		return;
+	    }
+	    // MAB check failed, just fall through.
+	    session->is_callcheck = BISTATE_NO;
+	    session->flag_mavis_info = (session->ctx->realm->mavis_userdb == TRISTATE_YES) ? 0 : 1;
+	}
 	if (rad_check_dacl(session)) {
 	    do_radius_dacl(session);
 	    return;

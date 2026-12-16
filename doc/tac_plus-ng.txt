@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 966f1b13e456857ee8551a44316c5781baa5e789 $
+   $Id: 87adc7475d5716c3becde2f42e0257f633449f19 $
      __________________________________________________________
 
    Table of Contents
@@ -113,24 +113,25 @@ Marc Huber
 
         6.1. Accepting RADIUS Queries
         6.2. RADIUS DACLs
-        6.3. RADIUS Dictionary
-        6.4. RADIUS Rule Set
-        6.5. RADIUS EAP-TLS
+        6.3. RADIUS Call-Check
+        6.4. RADIUS Dictionary
+        6.5. RADIUS Rule Set
+        6.6. RADIUS EAP-TLS
 
-              6.5.1. EAP-TLS Conversation and RFC 5216 Alignment
-              6.5.2. Deliberate Deviations from RFC 5216
-              6.5.3. EAP Packet Validation
-              6.5.4. Configuration
-              6.5.5. Certificates and Identity Mapping
-              6.5.6. EAP-Message, State, and Message-Authenticator
-              6.5.7. Authorization, MFA, and Accounting Behavior
-              6.5.8. Fragmentation and Size Limits
-              6.5.9. 802.1X Keying Attributes
-              6.5.10. UDP, TCP, and TLS Transport Caveats
-              6.5.11. Unsupported Features
+              6.6.1. EAP-TLS Conversation and RFC 5216 Alignment
+              6.6.2. Deliberate Deviations from RFC 5216
+              6.6.3. EAP Packet Validation
+              6.6.4. Configuration
+              6.6.5. Certificates and Identity Mapping
+              6.6.6. EAP-Message, State, and Message-Authenticator
+              6.6.7. Authorization, MFA, and Accounting Behavior
+              6.6.8. Fragmentation and Size Limits
+              6.6.9. 802.1X Keying Attributes
+              6.6.10. UDP, TCP, and TLS Transport Caveats
+              6.6.11. Unsupported Features
 
-        6.6. RADIUS Logging
-        6.7. RADIUS Example Configurations
+        6.7. RADIUS Logging
+        6.8. RADIUS Example Configurations
 
    7. Debugging
 
@@ -1766,6 +1767,26 @@ mavis format custom_0 = "${server.address} ${server.port}"
        With no, the daemon does not select a device by the CN
        address. If the CN address selects no device, the daemon
        uses the CN as a device name.
+     * tls.peer.cert.name.validation = (yes|no)
+       This option controls the device selection by a name in the
+       client certificate: a DNS SAN, a directory name SAN, the
+       subject DN or the CN as a device name. The default is yes.
+       The daemon reads the option from the device that the peer
+       address selects, so set it at realm level or for that
+       device or one of its parents.
+       With yes, a name selects a device only if the device has no
+       address, or if one of its addresses covers the peer
+       address. A device without an address of its own uses the
+       addresses of its nearest parent that has addresses. Before
+       the daemon compares the addresses, it applies the aggregate
+       device ranges of the realm that defines the device with the
+       addresses to the peer address. This can be a different
+       realm than the realm whose ranges apply to the device
+       selection by the peer address, for example after SNI
+       selects a realm. If the name does not select the device,
+       the daemon examines the next name. If no name selects a
+       device, the daemon uses the device of the peer address.
+       With no, a name selects the device from any peer address.
      * tls cipher-suites = string
        tls key-exchange = string
        tls dhe = string
@@ -1888,19 +1909,20 @@ id = spawnd {
    Realms inherit quite some configuration from their parent
    realm:
 
-    Declaration of ...          is taken from parent realm ...
-   acl                  if not found in current realm
-   dns forward mapping  if not found in current realm
-   group                if not found in current realm
-   device (IP lookup)   if no device defined in current realm
+   Declaration of ... is taken from parent realm ...
+   acl if not found in current realm
+   dns forward mapping if not found in current realm
+   group if not found in current realm
+   device (IP lookup) if no device defined in current realm
    device (name lookup) if not found in current realm
-   log                  always
-   mavis module         if not set in current realm
-   network              if not found in current realm
-   profile              if not found in current realm
-   ruleset              if not set or undefined result in current realm
-   time                 if not found in current realm
-   user                 if not found in current realm
+   log always
+   mavis module if not set in current realm
+   network if not found in current realm
+   profile if not found in current realm
+   ruleset if not set or undefined result in current realm
+   time if not found in current realm
+   user for static users only, if the current realm has no
+   matching user
 
    A realm without a mavis module uses the module of the nearest
    parent realm that has one. mavis backend acl can change this
@@ -1908,7 +1930,11 @@ id = spawnd {
    session realm, also when the module is in a parent realm. The
    user backend setting of the session realm decides if the daemon
    asks the module for a user that the configuration does not
-   define.
+   define. A cached MAVIS user belongs to the realm of the session
+   that sent the query. The daemon parses the answer in that
+   realm. Each realm caches its own MAVIS users. The daemon looks
+   for static users (user declarations in the configuration) by
+   name in the current realm, then in each parent realm.
      __________________________________________________________
 
 4.10. Railroad Diagrams
@@ -2035,6 +2061,11 @@ quo\te me".
      * com
 
    before falling back to IP based selection.
+
+   By default, a certificate name selects a device only if the
+   device has no address, or if one of its addresses covers the
+   peer address. With tls.peer.cert.name.validation = no, a
+   certificate name selects the device from any peer address.
 
    If your DN fields are in reverse order field stripping starts
    at the beginning of the DN, not at the end.
@@ -3717,15 +3748,22 @@ int async 1
    the password: it does these searches for each request (see
    FLAG_AUTHORIZE_ONLY). For a password change, the back-end binds
    as the user only once. (The Python back-end binds again if the
-   server closed the connection during the group searches.)
-   ldapmavis-mt and mavis_tacplus-ng_ldap.pl do the group searches
-   of a password change on the server of LDAP_HOSTS that checks
-   the old password and changes it, not on the first server of the
-   list that answers. ldapmavis-mt uses the same address and port
-   for these searches. mavis_tacplus-ng_ldap.pl uses the same URL,
-   so for a host name with more than one address it can connect to
-   another address. The back-end does not send an answer with
-   fewer groups than LDAP_USER can see:
+   server closed the connection during the group searches.) For a
+   password change, the back-end does the group searches on the
+   server of LDAP_HOSTS that checks the old password and changes
+   it, not on the first server of the list that answers. The
+   back-end uses the same address and port for these searches and
+   for the user bind, also for a host name with more than one
+   address. The Python back-end also does the user bind of a login
+   on the server and at the address of its group searches. If the
+   address does not accept the user connection of
+   mavis_tacplus-ng_ldap.pl or of the Python back-end, the request
+   gets a back-end error, and the next request connects to
+   LDAP_HOSTS again. For an ldaps:// URL, the user connection of a
+   password change in mavis_tacplus-ng_ldap.pl goes to the
+   address, so it sends no server name (SNI). The certificate
+   check still uses the host name of the URL. The back-end does
+   not send an answer with fewer groups than LDAP_USER can see:
 
      * A search that stops at a size limit, a memberOf value of a
        group that the server does not have, and a memberOf group
@@ -3943,7 +3981,9 @@ setenv LDAP_OPT_X_TLS_CACERTFILE = "/path/to/ca.pem"
    that server. Thus a server name with two addresses can wait two
    times this value. If no server accepts the connection, the
    request gets a back-end error. The next request tries all
-   servers again.
+   servers again. The connection for the user binds does not try
+   the servers: it connects only to the address of the connection
+   as LDAP_USER.
 
    An LDAP_NESTED_GROUP_DEPTH that is not a non-negative integer
    stops the back-end with a message on stderr.
@@ -4207,10 +4247,11 @@ ntly enabled.\n"
 6. RADIUS
 
    tac_plus-ng comes with RADIUS support:
-   PAP/CHAP/MSCHAPv1/MSCHAPv2 authentications, accounting and
-   Downloadable ACLs are supported. This should be sufficient for
-   handling administrative access, and it obviously provides a
-   common configuration for both TACACS+ and RADIUS
+   PAP/CHAP/MSCHAPv1/MSCHAPv2 authentications, accounting,
+   Downloadable ACLs and Call-Check (MAB/MAC Authentication
+   Bypass) are supported. This should be sufficient for handling
+   administrative access, and it obviously provides a common
+   configuration for both TACACS+ and RADIUS
 
    If you don't care about RADIUS: That functionality will not be
    available unless a RADIUS dictionary (see below) is configured,
@@ -4319,7 +4360,69 @@ ag = accounting }
    up on that then the device will likely reject the connection.
      __________________________________________________________
 
-6.3. RADIUS Dictionary
+6.3. RADIUS Call-Check
+
+   There are two ways to configure endpoint MAC addresses, either
+   explicit by creating a endpoint configuration (similar to a
+   user) or implicit by adding the MAC addresses to a group
+   object. Examples:
+    endpoint 11:22:33:44:55:66 {
+        profile {
+            script {
+                set radius[Tunnel-Type] = VLAN
+                set radius[Tunnel-Medium-Type] = IEEE-802
+                set radius[Tunnel-Private-Group-ID] = "1234"
+                permit
+            }
+        }
+    }
+
+    profile sample-endpoint-profile {
+        script {
+            # This example uses tag "1" (the range is 1 to 31):
+            set radius[Tunnel-Type:1] = VLAN
+            set radius[Tunnel-Medium-Type:1] = IEEE-802
+            set radius[Tunnel-Private-Group-ID:1] = "1234"
+            permit
+        }
+    }
+
+    group sample-endpoint-identity-group {
+        endpoint = 11-22-33-44-55-66,22:33:44:55:66:77,aabb:CCDD:eeff
+        # or, read from file:
+        # endpoint file = /my/endpoints/file
+        # endpoint file = /my/endpoints/*
+    }
+    ruleset {
+        rule {
+            script {
+                if (group == sample-endpoint-identity-group) {
+                    profile = sample-endpoint-profile
+                    permit
+                }
+            }
+        }
+    }
+
+   Any string that contains exactly 12 hex characters will be
+   accepted as a valid MAC address.
+
+   Other endpoint related configuration options:
+    endpoint backend = mavis # or local, for no MAVIS, which is the defa
+ult
+
+   Keywords accepted inside an endpoint block, mostly for testing:
+   member, valid, debug, tag, profile, net, time. These keywords
+   are handled similiar to the ones in user context.
+
+   MAC addresses can also be aggregated:
+    aggregate endpoint = 00:68:EB:00:00:00/FF:FF:FF:00:00:00
+
+   at realm level will map device related MAB lookups in that
+   range to 00:68:EB:00:00:00.
+     __________________________________________________________
+
+6.4. RADIUS Dictionary
 
    There's no file format standard for RADIUS dictionaries, so
    tac_plus-ng comes with its own, too. Here's an excerpt from
@@ -4399,7 +4502,7 @@ tes
    some missing options.)
      __________________________________________________________
 
-6.4. RADIUS Rule Set
+6.5. RADIUS Rule Set
 
    RADIUS attributes are accessible via radius[AttributeName] and
    can be used both in conditions and set clauses:
@@ -4413,7 +4516,7 @@ tes
     }
      __________________________________________________________
 
-6.5. RADIUS EAP-TLS
+6.6. RADIUS EAP-TLS
 
    tac_plus-ng can terminate EAP-TLS for RADIUS clients: the NAS
    forwards EAP-Message attributes in Access-Requests, the daemon
@@ -4445,7 +4548,7 @@ tes
    parent with eap = no.
      __________________________________________________________
 
-6.5.1. EAP-TLS Conversation and RFC 5216 Alignment
+6.6.1. EAP-TLS Conversation and RFC 5216 Alignment
 
    The EAP packet layer, fragmentation, identity handling, key
    derivation, and termination follow RFC 5216. In the base case
@@ -4521,7 +4624,7 @@ server: EAP-Success
    with EAP-Failure.
      __________________________________________________________
 
-6.5.2. Deliberate Deviations from RFC 5216
+6.6.2. Deliberate Deviations from RFC 5216
 
    The TLS profile deliberately deviates from RFC 5216 where the
    RFC is obsolete or conflicts with current security practice.
@@ -4553,7 +4656,7 @@ server: EAP-Success
        extension is rejected.
      __________________________________________________________
 
-6.5.3. EAP Packet Validation
+6.6.3. EAP Packet Validation
 
    The EAP header's Length field covers Code, Identifier, Length,
    Type, and Data. Octets outside the declared Length are
@@ -4584,7 +4687,7 @@ server: EAP-Success
    the client EAP-Response that triggered them.
      __________________________________________________________
 
-6.5.4. Configuration
+6.6.4. Configuration
 
    The eap block accepts the following directives:
     eap {
@@ -4656,7 +4759,7 @@ server: EAP-Success
    realm can disable EAP inherited from its parent.
      __________________________________________________________
 
-6.5.5. Certificates and Identity Mapping
+6.6.5. Certificates and Identity Mapping
 
    With verify-client = yes, the server requires a peer
    certificate (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT)
@@ -4696,7 +4799,7 @@ server: EAP-Success
    it exists for lab testing only.
      __________________________________________________________
 
-6.5.6. EAP-Message, State, and Message-Authenticator
+6.6.6. EAP-Message, State, and Message-Authenticator
 
    EAP-Message is RADIUS attribute 79 and must be present in the
    RADIUS dictionary (the shipped radius-dict.cfg defines it). One
@@ -4732,7 +4835,7 @@ server: EAP-Success
    EAP-Failure when that fits, and drops the reply otherwise.
      __________________________________________________________
 
-6.5.7. Authorization, MFA, and Accounting Behavior
+6.6.7. Authorization, MFA, and Accounting Behavior
 
    After the handshake completes, the certificate identity is
    mapped to a user and the request runs through the same host
@@ -4774,7 +4877,7 @@ server: EAP-Success
    rather than a silent semantic change.
      __________________________________________________________
 
-6.5.8. Fragmentation and Size Limits
+6.6.8. Fragmentation and Size Limits
 
    RADIUS packets are limited to 4096 bytes, of which 20 bytes are
    the header, leaving at most 4076 bytes of attributes; the reply
@@ -4806,7 +4909,7 @@ server: EAP-Success
    announced total are rejected.
      __________________________________________________________
 
-6.5.9. 802.1X Keying Attributes
+6.6.9. 802.1X Keying Attributes
 
    After a successful handshake, an Access-Accept includes
    MS-MPPE-Recv-Key (vendor 311, type 17) and MS-MPPE-Send-Key
@@ -4824,7 +4927,7 @@ server: EAP-Success
    cached ciphertext.
      __________________________________________________________
 
-6.5.10. UDP, TCP, and TLS Transport Caveats
+6.6.10. UDP, TCP, and TLS Transport Caveats
 
    RADIUS/TCP and RADIUS/TLS have natural connection affinity, so
    EAP state stays in the worker handling the connection. For
@@ -4897,7 +5000,7 @@ server: EAP-Success
    restart EAP.
      __________________________________________________________
 
-6.5.11. Unsupported Features
+6.6.11. Unsupported Features
 
    EAP-MD5, EAP-PEAP, and EAP-TTLS are not implemented, nor is
    RADIUS proxy or pass-through of EAP to an external server. EAP
@@ -4910,7 +5013,7 @@ server: EAP-Success
    8907 does not define one), so EAP is RADIUS-only.
      __________________________________________________________
 
-6.6. RADIUS Logging
+6.7. RADIUS Logging
 
    TACACS+ and RADIUS share the connection log. Dedicated RADIUS
    logs for authentication and acounting can be enabled:
@@ -4932,7 +5035,7 @@ server: EAP-Success
         connection log = connlog
      __________________________________________________________
 
-6.7. RADIUS Example Configurations
+6.8. RADIUS Example Configurations
 
    Sample configurations are available in the tac_plus-ng/samples/
    directory.

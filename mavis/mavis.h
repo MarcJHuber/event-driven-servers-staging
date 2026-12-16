@@ -209,6 +209,7 @@ extern struct av_char av_char[];
 #define AV_V_TACTYPE_MSCHAP		"MSCH"
 #define AV_V_TACTYPE_CHAP		"CHAP"
 #define AV_V_TACTYPE_MFA		"MFA"
+#define AV_V_TACTYPE_MAB		"MAB"
 typedef struct av_ctx av_ctx;
 
 struct av_ctx {
@@ -270,6 +271,11 @@ int mavis_drop(mavis_ctx *);
 int mavis_send(mavis_ctx *, av_ctx **);
 int mavis_recv(mavis_ctx *, av_ctx **, void *);
 int mavis_parse(mavis_ctx *, struct sym *, char *);
+// the attributes that mavis_send() needs in a request, and in an answer that a module gives back
+int mavis_av_valid(av_ctx *);
+int mavis_send_answer(mavis_ctx *, av_ctx **);
+// -1: an FTP or TACPLUS request without an attribute of its type gets RESULT ERROR
+int mavis_av_refuse_incomplete(av_ctx *);
 
 int get_syslog_level(char *);
 int get_syslog_facility(char *);

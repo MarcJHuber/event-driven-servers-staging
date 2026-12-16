@@ -2267,6 +2267,12 @@ mavis user filter = __internal__username_acl__ </screen>
             <para><literal>tls.peer.cert.cn.validation</literal> applies to a CN that is an IP address. The daemon examines the CN only if the SANs and the subject selected no device. With <literal>yes</literal>, the CN address selects a device only if it is equal to the peer address. With <literal>no</literal>, the daemon does not select a device by the CN address. If the CN address selects no device, the daemon uses the CN as a device name.</para>
           </listitem>
           <listitem>
+            <para><literal>tls.peer.cert.name.validation = </literal>(<literal>yes</literal>|<literal>no</literal>)</para>
+            <para>This option controls the device selection by a name in the client certificate: a DNS SAN, a directory name SAN, the subject DN or the CN as a device name. The default is <literal>yes</literal>. The daemon reads the option from the device that the peer address selects, so set it at realm level or for that device or one of its parents.</para>
+            <para>With <literal>yes</literal>, a name selects a device only if the device has no address, or if one of its addresses covers the peer address. A device without an address of its own uses the addresses of its nearest parent that has addresses. Before the daemon compares the addresses, it applies the <literal>aggregate device</literal> ranges of the realm that defines the device with the addresses to the peer address. This can be a different realm than the realm whose ranges apply to the device selection by the peer address, for example after SNI selects a realm. If the name does not select the device, the daemon examines the next name. If no name selects a device, the daemon uses the device of the peer address.</para>
+            <para>With <literal>no</literal>, a name selects the device from any peer address.</para>
+          </listitem>
+          <listitem>
             <para>
               <literal>tls cipher-suites = </literal>
               <emphasis>string</emphasis>
@@ -2455,7 +2461,7 @@ backend backendtacplus
             </row>
             <row>
               <entry>user</entry>
-              <entry>if not found in current realm</entry>
+              <entry>for static users only, if the current realm has no matching user</entry>
             </row>
           </tbody>
         </tgroup>
@@ -2463,7 +2469,10 @@ backend backendtacplus
       <para>A realm without a <literal>mavis module</literal> uses the module of the nearest parent realm that has one.
         <literal>mavis backend acl</literal> can change this choice.
         The <literal>REALM</literal> attribute of a query is the name of the session realm, also when the module is in a parent realm.
-        The <literal>user backend</literal> setting of the session realm decides if the daemon asks the module for a user that the configuration does not define.</para>
+        The <literal>user backend</literal> setting of the session realm decides if the daemon asks the module for a user that the configuration does not define.
+        A cached MAVIS user belongs to the realm of the session that sent the query.
+        The daemon parses the answer in that realm. Each realm caches its own MAVIS users.
+        The daemon looks for static users (<literal>user</literal> declarations in the configuration) by name in the current realm, then in each parent realm.</para>
     </section>
     <section>
       <title>Railroad Diagrams</title>
@@ -2612,6 +2621,7 @@ backend backendtacplus
         </listitem>
       </itemizedlist>
       <para>before falling back to IP based selection.</para>
+      <para>By default, a certificate name selects a device only if the device has no address, or if one of its addresses covers the peer address. With <literal>tls.peer.cert.name.validation = no</literal>, a certificate name selects the device from any peer address.</para>
       <para>If your DN fields are in reverse order field stripping starts at the beginning of the DN, not at the end.</para>
       <para>On the NAS, you also need to configure the
           <emphasis>same</emphasis> key. Do this by issuing the current
@@ -5227,7 +5237,7 @@ int async 1
           </tbody>
         </tgroup>
       </informaltable>
-      <para>Group searches: these rules apply to <literal>mavis_tacplus-ng_ldap.pl</literal>, <literal>ldapmavis-mt</literal> and the Python back-end <literal>mavis_tacplus_ldap.py</literal>. The back-end searches for the groups of the user (posixGroup, <literal>memberOf</literal>, <literal>groupOfNames</literal>) as <literal>LDAP_USER</literal>, for each request type. For a login or a password change, it does these searches only after the check of the password (an INFO request, also the one of <literal>login backend = mavis prefetch</literal>, has no password check). With <literal>FLAG_AUTHORIZE_ONLY</literal>, <literal>mavis_tacplus-ng_ldap.pl</literal> does not check the password: it does these searches for each request (see <literal>FLAG_AUTHORIZE_ONLY</literal>). For a password change, the back-end binds as the user only once. (The Python back-end binds again if the server closed the connection during the group searches.) <literal>ldapmavis-mt</literal> and <literal>mavis_tacplus-ng_ldap.pl</literal> do the group searches of a password change on the server of <literal>LDAP_HOSTS</literal> that checks the old password and changes it, not on the first server of the list that answers. <literal>ldapmavis-mt</literal> uses the same address and port for these searches. <literal>mavis_tacplus-ng_ldap.pl</literal> uses the same URL, so for a host name with more than one address it can connect to another address. The back-end does not send an answer with fewer groups than <literal>LDAP_USER</literal> can see:</para>
+      <para>Group searches: these rules apply to <literal>mavis_tacplus-ng_ldap.pl</literal>, <literal>ldapmavis-mt</literal> and the Python back-end <literal>mavis_tacplus_ldap.py</literal>. The back-end searches for the groups of the user (posixGroup, <literal>memberOf</literal>, <literal>groupOfNames</literal>) as <literal>LDAP_USER</literal>, for each request type. For a login or a password change, it does these searches only after the check of the password (an INFO request, also the one of <literal>login backend = mavis prefetch</literal>, has no password check). With <literal>FLAG_AUTHORIZE_ONLY</literal>, <literal>mavis_tacplus-ng_ldap.pl</literal> does not check the password: it does these searches for each request (see <literal>FLAG_AUTHORIZE_ONLY</literal>). For a password change, the back-end binds as the user only once. (The Python back-end binds again if the server closed the connection during the group searches.) For a password change, the back-end does the group searches on the server of <literal>LDAP_HOSTS</literal> that checks the old password and changes it, not on the first server of the list that answers. The back-end uses the same address and port for these searches and for the user bind, also for a host name with more than one address. The Python back-end also does the user bind of a login on the server and at the address of its group searches. If the address does not accept the user connection of <literal>mavis_tacplus-ng_ldap.pl</literal> or of the Python back-end, the request gets a back-end error, and the next request connects to <literal>LDAP_HOSTS</literal> again. For an <literal>ldaps://</literal> URL, the user connection of a password change in <literal>mavis_tacplus-ng_ldap.pl</literal> goes to the address, so it sends no server name (SNI). The certificate check still uses the host name of the URL. The back-end does not send an answer with fewer groups than <literal>LDAP_USER</literal> can see:</para>
       <itemizedlist>
         <listitem>
           <para>A search that stops at a size limit, a <literal>memberOf</literal> value of a group that the server does not have, and a <literal>memberOf</literal> group that <literal>LDAP_USER</literal> cannot see give FAIL and a message on stderr. The back-end searches for a <literal>memberOf</literal> group only below <literal>LDAP_NESTED_GROUP_DEPTH</literal>. These faults come from the data of one user, so they do not let the fallback users log in.</para>
@@ -5304,7 +5314,7 @@ int async 1
         <para>After the first bind as <literal>LDAP_USER</literal>, the back-end reads the root DSE to find the server type (Active Directory or generic) and the password modify extension. If the server does not give the root DSE to <literal>LDAP_USER</literal>, the server type is generic and the back-end does not change passwords on it. A message goes to stderr.</para>
         <para>The back-end keeps two connections to the server. It does the searches on one connection, bound as <literal>LDAP_USER</literal>. It checks the password of the user on the other connection, and a password change after a good user bind also runs there. After AD data code 532 or 773 (password expired, password must change), the AD password change runs on the <literal>LDAP_USER</literal> connection. The back-end does not follow referrals.</para>
         <para><literal>LDAP_CONNECT_TIMEOUT</literal> is the timeout in seconds for the connect and for each answer of the server. The default is <literal>5</literal>. A value that is not a positive integer stops the back-end with a message on stderr.</para>
-        <para>For each new connection, the back-end tries the servers of <literal>LDAP_HOSTS</literal> in their order, each one time. The try of a server waits up to <literal>LDAP_CONNECT_TIMEOUT</literal> seconds for each address of that server. Thus a server name with two addresses can wait two times this value. If no server accepts the connection, the request gets a back-end error. The next request tries all servers again.</para>
+        <para>For each new connection, the back-end tries the servers of <literal>LDAP_HOSTS</literal> in their order, each one time. The try of a server waits up to <literal>LDAP_CONNECT_TIMEOUT</literal> seconds for each address of that server. Thus a server name with two addresses can wait two times this value. If no server accepts the connection, the request gets a back-end error. The next request tries all servers again. The connection for the user binds does not try the servers: it connects only to the address of the connection as <literal>LDAP_USER</literal>.</para>
         <para>An <literal>LDAP_NESTED_GROUP_DEPTH</literal> that is not a non-negative integer stops the back-end with a message on stderr.</para>
         <para>The back-end writes <literal>TACMEMBER</literal>, <literal>MEMBEROF</literal> and <literal>SSHKEY</literal> as lists of values in double quotes. A quoted value cannot contain a CR, LF or NUL, or end with a backslash. A <literal>TACMEMBER</literal> or <literal>MEMBEROF</literal> value that the list cannot carry makes the answer a failure with a malformed list, and a message on stderr, as in <literal>ldapmavis-mt</literal> and the Perl LDAP back-ends. The default <literal>LDAP_MEMBEROF_REGEX</literal> gives such a value for a group DN with an escaped comma, for example <literal>a\</literal> for <literal>cn=a\,b</literal>. The back-end does not drop the group, and tac_plus-ng permits nothing on such an answer, also not with <literal>permit if-authenticated</literal>. A password change does not occur. A <literal>SSHKEY</literal> value that the list cannot carry is skipped, with a message on stderr.</para>
       </section>
@@ -5537,7 +5547,7 @@ mavis module external {
   </section>
   <section>
     <title>RADIUS</title>
-    <para><emphasis role="bold">tac_plus-ng</emphasis> comes with RADIUS support: PAP/CHAP/MSCHAPv1/MSCHAPv2 authentications, accounting and Downloadable ACLs are supported. This should be sufficient for handling administrative access, and it obviously provides a common configuration for both <emphasis>TACACS+</emphasis> and <emphasis>RADIUS</emphasis></para>
+    <para><emphasis role="bold">tac_plus-ng</emphasis> comes with RADIUS support: PAP/CHAP/MSCHAPv1/MSCHAPv2 authentications, accounting, Downloadable ACLs and Call-Check (MAB/MAC Authentication Bypass) are supported. This should be sufficient for handling administrative access, and it obviously provides a common configuration for both <emphasis>TACACS+</emphasis> and <emphasis>RADIUS</emphasis></para>
     <para>If you don't care about <emphasis>RADIUS</emphasis>: That functionality will not be available unless a <emphasis>RADIUS dictionary</emphasis> (see below) is configured, and TLS/DTLS/Message-Signing absolutely requires building with <emphasis>OpenSSL</emphasis> support.</para>
     <para>Also, you can selectively disable the protocols you want to be supported on a per-realm basis:</para>
     <screen xml:space="preserve">   aaa.protocol.allowed = tacacs,tacacs.tcp,tacacs.tls,radius,radius.udp,radius.tls,radius.dtls
@@ -5590,6 +5600,54 @@ mavis module external {
         A dACL of the configuration with the same name in the session realm takes precedence over the MAVIS answer.
         The MAVIS answer does not change the dACLs of a parent realm.</para>
       <para>No syntax checking is done for the <literal>data</literal> argument. If you mess up on that then the device will likely reject the connection.</para>
+    </section>
+    <section>
+      <title>RADIUS Call-Check</title>
+      <para>There are two ways to configure endpoint MAC addresses, either explicit by creating a <literal>endpoint</literal> configuration (similar to a user) or implicit by adding the MAC addresses to a group object. Examples:</para>
+      <screen xml:space="preserve">    endpoint 11:22:33:44:55:66 {
+        profile {
+            script {
+                set radius[Tunnel-Type] = VLAN
+                set radius[Tunnel-Medium-Type] = IEEE-802
+                set radius[Tunnel-Private-Group-ID] = "1234"
+                permit
+            }
+        }
+    }
+
+    profile sample-endpoint-profile {
+        script {
+            # This example uses tag "1" (the range is 1 to 31):
+            set radius[Tunnel-Type:1] = VLAN
+            set radius[Tunnel-Medium-Type:1] = IEEE-802
+            set radius[Tunnel-Private-Group-ID:1] = "1234"
+            permit
+        }
+    }
+
+    group sample-endpoint-identity-group {
+        endpoint = 11-22-33-44-55-66,22:33:44:55:66:77,aabb:CCDD:eeff
+	# or, read from file:
+	# endpoint file = /my/endpoints/file
+	# endpoint file = /my/endpoints/*
+    }
+    ruleset {
+        rule {
+            script {
+                if (group == sample-endpoint-identity-group) {
+                    profile = sample-endpoint-profile
+                    permit
+                }
+            }
+        }
+    }</screen>
+      <para>Any string that contains exactly 12 hex characters will be accepted as a valid MAC address.</para>
+      <para>Other endpoint related configuration options:</para>
+      <screen xml:space="preserve">    endpoint backend = mavis # or local, for no MAVIS, which is the default</screen>
+      <para>Keywords accepted inside an <literal>endpoint</literal> block, mostly for testing: <literal>member</literal>, <literal>valid</literal>, <literal>debug</literal>, <literal>tag</literal>, <literal>profile</literal>, <literal>net</literal>, <literal>time</literal>. These keywords are handled similiar to the ones in <literal>user</literal> context.</para>
+      <para>MAC addresses can also be aggregated:</para>
+      <screen xml:space="preserve">    aggregate endpoint = 00:68:EB:00:00:00/FF:FF:FF:00:00:00</screen>
+      <para>at realm level will map <literal>device</literal> related MAB lookups in that range to <literal>00:68:EB:00:00:00</literal>.</para>
     </section>
     <section>
       <title>RADIUS Dictionary</title>

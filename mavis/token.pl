@@ -479,6 +479,7 @@ tls.peer.cert.subject		S_tls_peer_cert_subject
 tls.peer.cert.san		S_tls_peer_cert_san
 tls.peer.cert.san.validation	S_tls_peer_cert_san_validation
 tls.peer.cert.cn.validation	S_tls_peer_cert_cn_validation
+tls.peer.cert.name.validation	S_tls_peer_cert_name_validation
 tls.peer.cert.sha1		S_tls_peer_cert_sha1
 tls.peer.cert.sha256		S_tls_peer_cert_sha256
 tls.peer.cert.validation	S_tls_peer_cert_validation
@@ -643,6 +644,7 @@ hex				S_hex
 base64				S_base64
 more				S_more
 reuse-port			S_reuse_port
+endpoint			S_endpoint
 #
 # EAP (RFC 5216 EAP-TLS) configuration
 eap			S_eap

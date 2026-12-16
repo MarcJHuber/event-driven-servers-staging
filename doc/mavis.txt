@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 521e4839afff1bb2541f37276051da3018135d9a $
+   $Id: 2dc15c8e78b317e2375639fad367ba5756ab2f8a $
      __________________________________________________________
 
    Table of Contents
@@ -521,7 +521,12 @@ cache expire FTP = 0
    answer a failure, and so does a group name of resolve gids that
    the list cannot carry. libmavis makes such an answer a failure
    too (RESULT is NAK): a script of a module does not run on it,
-   and the groups module does not filter it.
+   and the groups module does not filter it. For a malformed list,
+   libmavis keeps an ERR answer as ERR and replaces each malformed
+   list with a CR. The module of the script handles it as any
+   other backend error (for example, the error module counts it,
+   and can make it a NAK). tac_plus-ng handles such an answer as
+   the next paragraph tells.
 
    A TACMEMBER, SSHKEY, SSHKEYHASH or SSHKEYID value of 65535
    bytes or more makes the answer a failure in tac_plus-ng too. An
@@ -575,6 +580,23 @@ cache expire FTP = 0
        request. The external and external-mt modules restart the
        backend, as if it exits. The remote module ignores the
        answer, as if no answer comes.
+
+   An answer must also have the attributes that libmavis checks in
+   a request: TYPE, and for the type TACPLUS also USER and
+   TACTYPE. For the type FTP, the attributes are USER, PASSWORD
+   and IPADDR. If one of them is missing, the module uses the
+   request as the answer, with RESULT ERR. This is a backend
+   error, so a fallback applies if it is configured. This applies
+   when the module runs in an event loop, as in tac_plus-ng.
+   mavistest shows the answer of the backend as it is.
+
+   A script can remove these attributes from the request too (for
+   example script in { unset $TYPE }). If the backend then answers
+   without them, or the module gives a backend error (for example,
+   the remote module gets no answer in time), the application gets
+   the request as the answer, with RESULT ERR. tac_plus-ng does
+   not accept it as the answer to its request, and the login fails
+   without a fallback.
 
    When the backends of the external-mt module exit 30 times in 30
    seconds, the module does not start a new backend for some
@@ -1157,6 +1179,19 @@ id = ftpd {
        the latest condition matching operation.
      * unset attribute
        Clears the specified MAVIS attribute.
+       A module that reads the request (for example userdb,
+       external or remote) checks a request of the type FTP or
+       TACPLUS after its script in, if that script does not stop
+       with return or skip. The request must have the attributes
+       that libmavis checks in a request of the application: USER,
+       and for TACPLUS also TACTYPE. For FTP, the attributes are
+       USER, PASSWORD and IPADDR. If one of them is missing (for
+       example, a script removed it), the module and the modules
+       below it do not get the request, and the script out of the
+       module does not run. The answer is the request with RESULT
+       ERR and COMMENT "invalid request". The action error of the
+       module does not apply to it. The modules above it can
+       change the answer.
      * toupper attribute
        Converts the specified MAVIS attribute to upper case.
      * tolower attribute

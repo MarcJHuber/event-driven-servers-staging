@@ -611,6 +611,10 @@ static void mavis_io(mavis_ctx * mcx, int cur __attribute__((unused)))
 		if (bad) {
 		    logmsg("Alert: malformed reply for serial %s", serial);
 		    av_list_set_malformed(qp->ac, AV_A_MEMBEROF, mcx->identifier);
+		} else if (!mavis_av_valid(ac)) {
+		    // mavis_send_answer() would refuse the answer: the request gets a backend error
+		    logmsg("Alert: invalid reply for serial %s", serial);
+		    av_set(qp->ac, AV_A_RESULT, AV_V_RESULT_ERROR);
 		} else
 		    av_move(qp->ac, ac);
 		RB_insert(mcx->outgoing, qp);
@@ -650,7 +654,7 @@ static int mavis_recv_in(mavis_ctx * mcx, av_ctx ** ac, void *app_ctx)
 	av_set(*ac, AV_A_CURRENT_MODULE, mcx->identifier);
 	RB_delete_but_keep_data(mcx->outgoing, r);
 	free(qp);
-	result = mavis_send(mcx->top, ac);
+	result = mavis_send_answer(mcx, ac);
 	if (result == MAVIS_FINAL)
 	    result = MAVIS_FINAL_DEFERRED;
     }

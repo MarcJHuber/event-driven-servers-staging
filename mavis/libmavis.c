@@ -100,6 +100,35 @@ int mavis_parse(mavis_ctx *mcx, struct sym *sym, char *id)
     return result;
 }
 
+// 1: TYPE is FTP or TACPLUS, and an attribute of that type is missing
+static int av_incomplete(av_ctx *ac)
+{
+    char *t = ac->arr[AV_A_TYPE];
+    if (!t)
+	return 0;
+    if (!strcmp(t, AV_V_TYPE_FTP))
+	return !ac->arr[AV_A_USER] || !ac->arr[AV_A_PASSWORD] || !ac->arr[AV_A_IPADDR];
+    if (!strcmp(t, AV_V_TYPE_TACPLUS))
+	return !ac->arr[AV_A_USER] || !ac->arr[AV_A_TACTYPE];
+    return 0;
+}
+
+int mavis_av_valid(av_ctx *ac)
+{
+    char *t = ac->arr[AV_A_TYPE];
+    return t && (!strcmp(t, AV_V_TYPE_LOGSTATS)
+		 || ((!strcmp(t, AV_V_TYPE_FTP) || !strcmp(t, AV_V_TYPE_TACPLUS)) && !av_incomplete(ac)));
+}
+
+int mavis_av_refuse_incomplete(av_ctx *ac)
+{
+    if (!av_incomplete(ac))
+	return 0;
+    av_set(ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+    av_set(ac, AV_A_COMMENT, "invalid request");
+    return -1;
+}
+
 static int mavis_sanitycheck(mavis_ctx *mcx, av_ctx *ac)
 {
     if (!mcx) {
@@ -107,11 +136,7 @@ static int mavis_sanitycheck(mavis_ctx *mcx, av_ctx *ac)
 	av_set(ac, AV_A_COMMENT, "no modules installed");
 	return -1;
     }
-    if (ac->arr[AV_A_TYPE] && ((!strcmp(ac->arr[AV_A_TYPE], AV_V_TYPE_FTP) && ac->arr[AV_A_USER]
-				&& ac->arr[AV_A_PASSWORD] && ac->arr[AV_A_IPADDR])
-			       || (!strcmp(ac->arr[AV_A_TYPE], AV_V_TYPE_TACPLUS)
-				   && ac->arr[AV_A_USER] && ac->arr[AV_A_TACTYPE])
-			       || !strcmp(ac->arr[AV_A_TYPE], AV_V_TYPE_LOGSTATS)))
+    if (mavis_av_valid(ac))
 	return 0;
     av_set(ac, AV_A_RESULT, AV_V_RESULT_ERROR);
     av_set(ac, AV_A_COMMENT, "invalid request");
@@ -163,6 +188,17 @@ int mavis_send(mavis_ctx *mcx, av_ctx **ac)
     }
     Debug((DEBUG_MAVIS, "- %s (%d)\n", __func__, result));
     return result;
+}
+
+// a module gives back the answer to a pending request: the application waits for it, so a refused answer is an error
+int mavis_send_answer(mavis_ctx *mcx, av_ctx **ac)
+{
+    if (mavis_av_valid(*ac))
+	return mavis_send(mcx->top, ac);
+    av_unset(*ac, AV_A_CURRENT_MODULE);
+    av_set(*ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+    av_set(*ac, AV_A_COMMENT, "invalid answer");
+    return MAVIS_FINAL;
 }
 
 int mavis_cancel(mavis_ctx *mcx, void *app_ctx)
@@ -364,8 +400,10 @@ void av_list_append(av_ctx *ac, int av_attribute, char *value)
     free(s);
 }
 
-// The list in av_attribute is malformed: the answer is a FAIL, so that no reader uses it (logged once)
-void av_list_refuse(av_ctx *ac, int av_attribute, char *who)
+static int av_lists[] = { AV_A_MEMBEROF, AV_A_TACMEMBER, AV_A_SSHKEY, AV_A_SSHKEYHASH, AV_A_SSHKEYID, -1 };
+
+// The answer is a FAIL because of the malformed list in av_attribute (logged once)
+static void av_list_fail(av_ctx *ac, int av_attribute, char *who)
 {
     char *r = av_get(ac, AV_A_RESULT);
     if (!r || strcmp(r, AV_V_RESULT_FAIL)) {
@@ -374,11 +412,30 @@ void av_list_refuse(av_ctx *ac, int av_attribute, char *who)
     }
 }
 
-// Make the list in av_attribute malformed and the answer a FAIL; a list never has a LF, so its readers refuse it too
+// The list in av_attribute is malformed, so that no reader uses it (each list logged once): an ERR answer stays a
+// backend error with each malformed list as "\r" (a wire value has no CR), another answer is a FAIL
+void av_list_refuse(av_ctx *ac, int av_attribute, char *who)
+{
+    char *r = av_get(ac, AV_A_RESULT);
+    if (!r || strcmp(r, AV_V_RESULT_ERROR)) {
+	av_list_fail(ac, av_attribute, who);
+	return;
+    }
+    for (int i = 0; av_lists[i] > -1; i++) {
+	char *v = av_get(ac, av_lists[i]);
+	if (v && strcmp(v, "\r") && av_list_check(v, av_lists[i] == AV_A_MEMBEROF)) {
+	    logmsg("%s: %s of user %s is malformed, the answer stays a backend error", who, av_char[av_lists[i]].name, av_get(ac, AV_A_USER));
+	    av_set(ac, av_lists[i], "\r");
+	}
+    }
+}
+
+// Make the list in av_attribute malformed and the answer a FAIL, also an ERR answer; a list never has a LF, so its
+// readers refuse it too
 void av_list_set_malformed(av_ctx *ac, int av_attribute, char *who)
 {
     av_set(ac, av_attribute, "\n");
-    av_list_refuse(ac, av_attribute, who);
+    av_list_fail(ac, av_attribute, who);
 }
 
 // Decode the line "<attribute> <value>" (it ends at its NUL) into ac, when ac and set allow; a CR of the value is a
@@ -482,8 +539,6 @@ int av_list_next(char **list, char **value, int *quoted)
     *list = s;
     return 1;
 }
-
-static int av_lists[] = { AV_A_MEMBEROF, AV_A_TACMEMBER, AV_A_SSHKEY, AV_A_SSHKEYHASH, AV_A_SSHKEYID, -1 };
 
 // 1 for the attributes in the list format
 int av_list_attribute(int av_attribute)

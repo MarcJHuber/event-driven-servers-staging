@@ -333,7 +333,7 @@ static int mavis_recv_out(mavis_ctx * mcx, av_ctx ** ac)
     // each list is built in one buffer: appending to the attribute would copy the whole list for each value
     struct av_list l = { 0 };
 
-    // the filter cannot say which values of a malformed list pass: the answer fails
+    // the filter cannot say which values of a malformed list pass: av_list_refuse() refuses the answer
     int a = av_lists_check(*ac);
     if (a > -1) {
 	av_list_refuse(*ac, a, MAVIS_name);

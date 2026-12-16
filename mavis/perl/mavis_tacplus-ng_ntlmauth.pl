@@ -99,7 +99,7 @@ while ($in = <>) {
 		$V[AV_A_USER_RESPONSE] = "Challenge/Response not set.";
 		goto fatal;
 	}
-	if (uc $V[AV_A_CHALLENGE] !~ /^([0-9a-fA-F]{32}) ([0-9a-fA-F]{48})$/) {
+	if ($V[AV_A_CHALLENGE] !~ /\A([0-9a-fA-F]{16}) ([0-9a-fA-F]{48})\z/) {
 		$V[AV_A_USER_RESPONSE] = "Challenge/Response invalid.";
 		goto fatal;
 	}

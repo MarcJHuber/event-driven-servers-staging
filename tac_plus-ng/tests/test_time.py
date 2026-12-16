@@ -84,6 +84,15 @@ class TimeRanges(PolicyTestCase):
             ("day-of-month", f'"* * {days} * *"'),
         ]), ["day-of-month", "dow-name", "dow-number", "hour-number", "month-name", "month-number"])
 
+    def test_cron_carriage_return_is_a_separator(self):
+        """CR separates fields, as LF does. A CR after "*" or after the last field was refused."""
+        now, soon = utc_now_and_soon()
+        days = ",".join(map(str, sorted({sunday_first(now), sunday_first(soon)})))
+        self.assertEqual(self.holds_at([
+            ("crlf-at-end", r'"* * * * *\r\n"'),
+            ("cr-after-number", f'"* * * * {days}\\r"'),
+            ("crlf-between", r'"* *\r\n* * *"'),
+        ]), ["cr-after-number", "crlf-at-end", "crlf-between"])
 
     def test_uucp_day_list_keeps_every_day(self):
         """Each item of "Th,Su" replaced the one before it: only the last day held."""
@@ -97,6 +106,17 @@ class TimeRanges(PolicyTestCase):
             ("today-last", f'"{today_last}"'),
             ("other-day", f'"{other}"'),
         ]), ["today-first", "today-last"])
+
+    def test_uucp_list_without_quotes(self):
+        """Without quotes, each comma of a uucp list is a token of its own. The stricter cron parser refused it."""
+        now, soon = utc_now_and_soon()
+        held = [UUCP_DAYS[d] for d in sorted({sunday_first(now), sunday_first(soon)})]
+        other = UUCP_DAYS[(sunday_first(now) + 3) % 7]
+        self.assertEqual(self.holds_at([
+            ("days", ",".join([other, *held])),
+            ("other-day", f"{other},{other}"),
+            ("with-times", f"{other}0000-2359,Any0000-2359"),
+        ]), ["days", "with-times"])
 
     def test_uucp_time_range_over_two_hours(self):
         """"Any0600-0758" became "* 6 * * *", the last of its cron parts: at 07:01 it did not hold."""
