@@ -1807,10 +1807,14 @@ int check_aggregate(tac_realm *r, struct in6_addr *addr, enum token token)
     return 0;
 }
 
-int check_endpoint_aggregate(tac_realm *r, char *in, char *out)
+// in must be 12 hex digits: a device script can have rewritten the MAC to another name
+int check_endpoint_aggregate(tac_realm *r, char *in, size_t in_len, char *out)
 {
+    char ascii_mac[13];
+    if (in_len != 12 || !normalize_mac(in, in_len, ascii_mac))
+	return 0;
     u_char mac[6];
-    mac_to_binary(in, mac);
+    mac_to_binary(ascii_mac, mac);
 
     for (; r; r = r->parent) {
 	struct tac_aggregate_endpoint *agg = r->aggregate_endpoint;
@@ -2987,16 +2991,19 @@ tac_user *lookup_endpoint(tac_session *session)
     if (session->username.len != 12)
 	return NULL;
     char ascii_mac[13];
-    if (!check_endpoint_aggregate(session->ctx->realm, session->username.txt, ascii_mac))
+    // a name that a device script rewrote can be in the endpoint table, but it is in no aggregate and no group list
+    int is_mac = normalize_mac(session->username.txt, session->username.len, ascii_mac);
+    if (!check_endpoint_aggregate(session->ctx->realm, session->username.txt, session->username.len, ascii_mac))
 	memcpy(ascii_mac, session->username.txt, 13);
     tac_user *res = NULL;
     tac_user user = {.name.txt = ascii_mac, .name.len = 12 };
     u_char mac[6];
-    mac_to_binary(ascii_mac, mac);
+    if (is_mac)
+	mac_to_binary(ascii_mac, mac);
     for (tac_realm * r = session->ctx->realm; r && !res; r = r->parent) {
 	if (r->endpointtable)
 	    res = RB_lookup(r->endpointtable, &user);
-	if (r->mactable && (!res || (res->merged_with_mactable == BISTATE_NO))) {
+	if (is_mac && r->mactable && (!res || (res->merged_with_mactable == BISTATE_NO))) {
 	    struct endpoint *e = RB_lookup(r->mactable, mac);
 	    if (e) {
 		if (res) {
@@ -3559,8 +3566,8 @@ int normalize_mac(char *in, size_t in_len, char *out)
     char *p = in;
     size_t i;
     for (i = 0; i < 12 && (size_t) (p - in) < in_len; p++) {
-        if (isxdigit((int) *p)) {
-            *m++ = tolower((int) *p);
+        if (isxdigit((unsigned char) *p)) {
+            *m++ = tolower((unsigned char) *p);
 	    i++;
 	    continue;
 	}

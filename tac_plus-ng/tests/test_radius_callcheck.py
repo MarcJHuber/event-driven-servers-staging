@@ -700,3 +700,57 @@ class MabAnswerWithPasswordMustChange(CallCheckCase):
                 self.assertEqual(r.code_name, "Access-Accept", r)
                 self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
         self.assertEqual(stub.count(), 1, "the second MAB did not use the cached endpoint")
+
+
+def rewrite_device(expression):
+    """The RADIUS device with a script that rewrites the user name."""
+    return """
+	rewrite mac { rewrite %s }
+""" % expression + DEVICE.replace("radius.key", "script { rewrite user = mac }\n\t\tradius.key")
+
+
+@needs_loopback_net
+class DeviceRewriteToAShortName(CallCheckCase):
+    """A device script rewrites the MAC of a MAB request to a shorter name, with "endpoint backend = mavis"."""
+
+    CONFIG = Stub.module() + rewrite_device("/^.*$$/ x") + AGGREGATE + """
+	endpoint backend = mavis
+	endpoint 00:00:00:00:00:09 { }
+""" + PERMIT
+
+    def test_backend_answer_for_the_rewritten_name(self):
+        """The ACK of the backend for the rewritten name gives Access-Accept (an ASan build shows a read past the name)."""
+        stub = Stub(self.daemon)
+        stub.set(result={"MAB": "ACK"})
+        r = mab(self.radius(SECRET))
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()], [("MAB", "x")])
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+
+@needs_loopback_net
+class DeviceRewriteToANameThatIsNotAMac(CallCheckCase):
+    """A device script rewrites one MAC of an aggregate range to 12 characters that are not all hex digits.
+
+    hexbyte() reads "xx" as 0x88: the group list has that MAC.
+    """
+
+    CONFIG = Stub.module() + rewrite_device("/^112233445566$$/ 112233xxxxxx") + AGGREGATE + """
+	endpoint backend = mavis
+	mavis cache timeout = 60
+	group g { endpoint = 11:22:33:88:88:88 }
+""" + PERMIT
+
+    def test_answer_is_not_the_endpoint_of_the_aggregate(self):
+        """The rewritten name is no MAC of a group list, and its ACK is cached for this name only, not for the range."""
+        stub = Stub(self.daemon)
+        stub.set(users={"112233xxxxxx": {"profile": "{ %s }" % vlan_profile(1234)}}, result={"112233xxxxxx:MAB": "ACK"})
+        r = mab(self.radius(SECRET), "11:22:33:44:55:66")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        r = mab(self.radius(SECRET), "11:22:33:00:00:77")
+        self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub.requests()],
+                         [("MAB", "112233xxxxxx", "ACK"), ("MAB", "112233000077", "NOTFOUND")])
+        self.assertEqual(r.code_name, "Access-Reject", r)
+        r = mab(self.radius(SECRET), "11:22:33:44:55:66")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
+        self.assertEqual(stub.count(), 2, "the rewritten name did not use its cached endpoint")
