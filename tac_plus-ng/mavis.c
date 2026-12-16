@@ -417,9 +417,10 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     int is_mfa = !strcmp(type, AV_V_TACTYPE_MFA);
     int is_mab = !strcmp(type, AV_V_TACTYPE_MAB);
     int stale = session->mavis_data->stale;
-    int mustchange = av_get(avc, AV_A_PASSWORD_MUSTCHANGE) || (session->passwd_mustchange && !is_chpw);
+    // an endpoint has no password to change
+    int mustchange = !is_mab && (av_get(avc, AV_A_PASSWORD_MUSTCHANGE) || (session->passwd_mustchange && !is_chpw));
     // INFO still supplies the profile. MFA occurs after the password change check.
-    if (result && !strcmp(result, AV_V_RESULT_OK) && mustchange && !is_info && !is_mab && (!session->passwd_changeable || is_mfa)) {
+    if (result && !strcmp(result, AV_V_RESULT_OK) && mustchange && !is_info && (!session->passwd_changeable || is_mfa)) {
 	if (!stale && *usertable) {
 	    tac_user user = {.name = username };
 	    tac_user *u = RB_lookup(*usertable, &user);

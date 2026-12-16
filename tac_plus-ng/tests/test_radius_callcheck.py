@@ -656,3 +656,26 @@ class EndpointCondition(CallCheckCase):
         """A PAP request that is not Call-Check has no endpoint, also for a user name of 12 hex digits."""
         r = self.radius(SECRET).access_request("112233445566", "userpw", message_authenticator=True)
         self.assertEqual(self.reply_messages(r), ["ne-colons", "ne-other", "ne-plain"])
+
+
+@needs_loopback_net
+class MabAnswerWithPasswordMustChange(CallCheckCase):
+    """A MAB ACK with PASSWORD_MUSTCHANGE: an endpoint has no password, so the flag does not change the answer."""
+
+    CONFIG = Stub.module() + DEVICE + """
+	endpoint backend = mavis
+	mavis cache timeout = 60
+	endpoint 00:00:00:00:00:09 { }
+""" + PERMIT
+
+    def test_endpoint_is_cached(self):
+        """Two MAB requests for the MAC get Access-Accept with one backend request."""
+        stub = Stub(self.daemon)
+        user = MAC.replace(":", "")
+        stub.set(users={user: {"profile": "{ %s }" % vlan_profile(1234), "mustchange": True}}, result={"MAB": "ACK"})
+        for i in range(2):
+            with self.subTest(request=i):
+                r = mab(self.radius(SECRET))
+                self.assertEqual(r.code_name, "Access-Accept", r)
+                self.assertEqual(r.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
+        self.assertEqual(stub.count(), 1, "the second MAB did not use the cached endpoint")
