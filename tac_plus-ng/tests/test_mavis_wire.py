@@ -17,9 +17,10 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from tactest import (LINUX, DaemonTestCase, Syslog, detect, needs_loopback_net, needs_syslog, prefix,
+from tactest import (LINUX, DaemonTestCase, Stub, Syslog, detect, needs_loopback_net, needs_syslog, prefix,
                      syslog_outside, tacacs)
 from tactest.daemon import sanitizer_env, sanitizers
+import test_mavis
 from test_mavis import BACKEND, PERMIT, worker_leaks
 
 # answers ACK with TACMEMBER admins and a MEMBEROF that a deny rule matches, in a form the wire format cannot
@@ -1163,6 +1164,38 @@ class RemoteCanceled(ExternalRequests):
         self.assertEqual(leaked_xcallocs(worker_leaks(self, self.d, worker), maps, "libmavis_remote.so"), [])
 
 
+@unittest.skipUnless(LINUX, "TCP sockets of the worker from /proc")
+class RemoteCancelGoesDown(ExternalRequests):
+    """remote answers NOTFOUND, so the request goes on to external below it: a cancel must reach external.
+
+    A remote module without a server at the end of the chain gets the cancel too.
+    """
+
+    def test_canceled_request_in_the_next_module(self):
+        """A client leaves while external holds its request; the late answer of external must not reach the session."""
+        module, peer_requests = test_mavis.TimedOutPasswordChange.remote_peer(
+            self, {"password": b"pw", "notfound": ("AUTH",)})
+        self.d = self.start_daemon(module + Stub.module(childs=(1, 1)) + "\tmavis module = remote { }\n"
+                                   + BACKEND + PERMIT)
+        stub = Stub(self.d)
+        stub.set(users={"gone": {"password": "pw"}, "after": {"password": "pw"}}, hold=1)
+        (worker,) = self.d.workers()
+        with self.d.connect(timeout=20) as c:
+            c.session().send(tacacs.Packet.authen_start(user="gone", data="pw", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                                        version=tacacs.VERSION_ONE))
+            deadline = time.monotonic() + 10
+            while stub.count() < 1:
+                self.assertLess(time.monotonic(), deadline, "external got no request")
+                time.sleep(0.01)
+        while detect.tcp_sockets(worker):
+            self.assertLess(time.monotonic(), deadline, "the worker did not close the connection")
+            time.sleep(0.01)
+        stub.release(1)
+        self.assertEqual(self.login("after")[0], "PASS")
+        self.assertEqual((peer_requests, [(e["user"], e["n"]) for e in stub.requests()]),
+                         (["AUTH", "AUTH"], [("gone", 1), ("after", 2)]))
+
+
 @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "bin", "mavistest")), "no installed mavistest")
 class ExternalWithoutEventLoop(unittest.TestCase):
     """mavistest calls the external module without an event loop."""
@@ -1550,6 +1583,54 @@ class MalformedRemoteAnswer(DaemonTestCase):
                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30, env=sanitizer_env(), check=False)
         # the answer is the request with RESULT NAK, not a timeout (which mavistest does not print)
         self.assertRegex(p.stderr.decode(), r"\nOutput attribute-value-pairs:\n(.*\n)*RESULT +NAK\n")
+
+
+@needs_loopback_net
+@unittest.skipUnless(os.path.exists(os.path.join(prefix(), "bin", "mavistest")), "no installed mavistest")
+class RemoteSyncOtherDatagrams(DaemonTestCase):
+    """mavistest calls the remote module without an event loop; it waits for the reply with the serial of its request."""
+
+    CONFIG = None
+
+    def test_reply_after_another_serial_and_an_unknown_peer(self):
+        """A reply with another serial, then a datagram from an unknown peer, then the reply: mavistest gets the reply."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        other = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for s in (sock, other):
+            s.bind(("127.0.0.1", 0))
+            self.addCleanup(s.close)
+        port = sock.getsockname()[1]
+
+        requests = []
+
+        def serve():
+            # each datagram takes one try: the module sends the request again before it reads the next one
+            sock.settimeout(10)
+            for s, result, serial in ((sock, b"NAK", b"x"), (other, b"NAK", b""), (sock, b"ACK", b"")):
+                data, addr = sock.recvfrom(65536)
+                requests.append(data)
+                av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
+                av.update({b"6": result, b"21": serial + av[b"21"]})
+                s.sendto(b"".join(b"%s %s\n" % kv for kv in av.items()), addr)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 10)
+        cfg = self.scratch_file("mavistest.cfg", f"""id = test {{
+	mavis module = remote {{
+		server {{ address = 127.0.0.1 port = {port} }}
+		timeout = 5
+		tries = 3
+	}}
+}}
+""")
+        p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice", "pw"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30, env=sanitizer_env(), check=False)
+        out = p.stderr.decode()
+        self.assertRegex(out, r"\nOutput attribute-value-pairs:\n(.*\n)*RESULT +ACK\n")
+        self.assertEqual(p.returncode, 0, out)
+        t.join(10)
+        self.assertEqual(len(requests), 3)
 
 
 # blowfish_enc() and blowfish_dec() of each length, with the data at the end of a page that a page without access follows
