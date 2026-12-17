@@ -537,6 +537,13 @@ class PskMinimumLength(unittest.TestCase):
                 self.assertEqual(code, 78, out)
                 self.assertIn("tacng-crypt value cannot be decrypted with the tacng-key", out)
 
+    def test_base64_byte_above_0x7f_is_malformed(self):
+        """A byte >= 0x80 ("é" is 0xc3 0xa9) is no base64 character."""
+        code, out = self.parse('base64 "%sé="' % base64.b64encode(b"x" * 18).decode())
+        self.assertEqual(sanitizer_findings(out), [], out)
+        self.assertGreater(code, 0, out)
+        self.assertIn("Base64 PSK is malformed", out)
+
 
 class PskMaximumLength(unittest.TestCase):
     """tls psk key: at most PSK_MAX_PSK_LEN bytes of the TLS library (512 in OpenSSL 3), in every form of the key."""

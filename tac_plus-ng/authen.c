@@ -244,15 +244,19 @@ static enum token user_expiry_check(enum token *res, tac_user *user, enum hint_e
 }
 
 #ifdef WITH_SSL
+// ASA writes 5000; one check with the maximum takes about half a second.
+#define PBKDF2_ITERATIONS_MAX 1000000
+
 static int verify_cisco_asa_pbkdf2(char *password, char *p)
 {
     if (strncmp(p, "$sha512$", 8))
 	return -1;
     p += 8;
     int iterations = 0;
-    while (*p && *p >= '0' && *p <= '9') {
-	iterations *= 10;
-	iterations += *p++ - '0';
+    while (*p >= '0' && *p <= '9') {
+	iterations = iterations * 10 + *p++ - '0';
+	if (iterations > PBKDF2_ITERATIONS_MAX)
+	    return -1;
     }
     if (!iterations || *p++ != '$')
 	return -1;
@@ -288,7 +292,8 @@ static int verify_cisco_asa_pbkdf2(char *password, char *p)
 	return -1;
 
     unsigned char computed_hash[64];
-    PKCS5_PBKDF2_HMAC(password, strlen(password), (unsigned char *) salt, salt_len, iterations, EVP_sha512(), 64, computed_hash);
+    if (!PKCS5_PBKDF2_HMAC(password, strlen(password), (unsigned char *) salt, salt_len, iterations, EVP_sha512(), 64, computed_hash))
+	return -1;
 
     return memcmp(computed_hash, stored_hash, 16);
 }

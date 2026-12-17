@@ -8,6 +8,8 @@ from a device must work (doc: "Password Hashes"). The daemon delays every
 FAIL by a second or more, so tests send their failing requests in parallel.
 """
 
+import base64
+import hashlib
 import os
 import sys
 import time
@@ -179,6 +181,61 @@ class PasswordTypes(DaemonTestCase):
         """"type6-key" of the device decrypts its type 6 key and enable password."""
         c = self.connect(source="127.0.0.22", key="devkey6")
         self.assertEqual(c.enable("enable6pw").status_name, "PASS")
+
+
+PBKDF2_MAX = 1000000    # the highest iteration count of a pbkdf2 hash (doc: "Password Hashes")
+
+
+def asa_pbkdf2(password, count, rounds=None):
+    """An ASA PBKDF2-SHA512 hash with count in the text, computed with rounds (default: count)."""
+    salt = bytes(range(16))
+    dk = hashlib.pbkdf2_hmac("sha512", password.encode(), salt, rounds or count, 16)
+    return "$$sha512$$%s$$%s$$%s" % (count, base64.b64encode(salt).decode(), base64.b64encode(dk).decode())
+
+
+SALT_5000, HASH_5000 = asa_pbkdf2("cisco", 5000).split("$$")[3:]
+
+PBKDF2_INPUT = """
+	user normal { password login = pbkdf2 "%(normal)s" }
+	user atlimit { password login = pbkdf2 "%(atlimit)s" }
+	user abovelimit { password login = pbkdf2 "%(abovelimit)s" }
+	user intmax { password login = pbkdf2 "%(intmax)s" }
+	user wraps { password login = pbkdf2 "%(wraps)s" }
+	user manydigits { password login = pbkdf2 "%(manydigits)s" }
+	user highsalt { password login = pbkdf2 "$$sha512$$5000$$%(highsalt)s$$%(hash)s" }
+	user highhash { password login = pbkdf2 "$$sha512$$5000$$%(salt)s$$%(highhash)s" }
+	ruleset { rule { script { permit } } }
+""" % dict(normal=asa_pbkdf2("cisco", 5000), atlimit=asa_pbkdf2("cisco", PBKDF2_MAX),
+           abovelimit=asa_pbkdf2("cisco", PBKDF2_MAX + 1), intmax=asa_pbkdf2("cisco", 2**31 - 1, 5000),
+           wraps=asa_pbkdf2("cisco", 2**32 + 5000, 5000), manydigits=asa_pbkdf2("cisco", "1" * 30, 5000),
+           salt=SALT_5000, hash=HASH_5000,
+           # "\u00e9" is 0xc3 0xa9 in the file: base64 bytes >= 0x80
+           highsalt=SALT_5000[:-4] + "\u00e9==", highhash=HASH_5000[:-4] + "\u00e9==")
+
+
+@unittest.skipUnless("openssl" in features(), "the ASA PBKDF2 hash needs a build with OpenSSL")
+class Pbkdf2Input(DaemonTestCase):
+    """The iteration count and the base64 text of a "pbkdf2" hash (doc: "Password Hashes")."""
+
+    CONFIG = PBKDF2_INPUT
+
+    def login(self, user):
+        return self.connect().ascii_login(user, "cisco").status_name
+
+    def test_hash_up_to_the_limit_passes(self):
+        for user in ("normal", "atlimit"):
+            with self.subTest(user=user):
+                self.assertEqual(self.login(user), "PASS")
+
+    def test_count_above_the_limit_fails(self):
+        """A count above the limit or above INT_MAX fails at once, also when the password is right; no count wraps."""
+        users = ("abovelimit", "intmax", "wraps", "manydigits")
+        self.assertEqual(dict(zip(users, parallel(self.login, [(u,) for u in users]))), {u: "FAIL" for u in users})
+
+    def test_base64_byte_above_0x7f_fails(self):
+        """A byte >= 0x80 is no base64 character, so the hash is malformed."""
+        users = ("highsalt", "highhash")
+        self.assertEqual(dict(zip(users, parallel(self.login, [(u,) for u in users]))), {u: "FAIL" for u in users})
 
 
 NOW = int(time.time())
