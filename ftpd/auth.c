@@ -143,18 +143,16 @@ static void auth_mavis_sync(struct context *ctx, av_ctx * avc)
 	(ctx->gid = (gid_t) strtoul(t, NULL, 10)) && (cwd = av_get(avc, AV_A_HOME)) && (u = av_get(avc, AV_A_ROOT)) && (strlen(u) < sizeof(ctx->root)))
 	strcpy(ctx->root, u);
     else {
-	if (r) {
-	    char *er = av_get(avc, AV_A_USER_RESPONSE);
-	    ctx->state = ST_conn;
-	    ctx->authfailures++;
-	    if (er)
-		/* XXX ... this is obviously not LANG compliant */
-		replyf(ctx, "530 %s\r\n", er);
-	    else
-		reply(ctx, MSG_530_Login_incorrect);
-	    io_clr_o(ctx->io, ctx->cfn);
-	    io_sched_add(ctx->io, ctx, (void *) set_out_c, ctx->authfailures, 0);
-	}
+	char *er = av_get(avc, AV_A_USER_RESPONSE);
+	ctx->state = ST_conn;
+	ctx->authfailures++;
+	if (er)
+	    /* XXX ... this is obviously not LANG compliant */
+	    replyf(ctx, "530 %s\r\n", er);
+	else
+	    reply(ctx, MSG_530_Login_incorrect);
+	io_clr_o(ctx->io, ctx->cfn);
+	io_sched_add(ctx->io, ctx, (void *) set_out_c, ctx->authfailures, 0);
 	Debug((DEBUG_PROC, "- %s: incomplete or invalid\n", __func__));
 	av_free(avc);
 	return;
