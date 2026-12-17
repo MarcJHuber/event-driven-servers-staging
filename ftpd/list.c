@@ -39,6 +39,11 @@ static void free_payload(void *payload)
     free(payload);
 }
 
+static int compare_name(const void *a, const void *b)
+{
+    return strcmp((const char *) a, (const char *) b);
+}
+
 static char *lookup_mimetype(char *name)
 {
     char *e = strrchr(name, '.');
@@ -557,7 +562,7 @@ static int list_dir(struct context *ctx, char *dirname, char *filter)
     }
 
     RB_tree_delete(ctx->filelist);
-    ctx->filelist = RB_tree_new(NULL, free_payload);
+    ctx->filelist = RB_tree_new(compare_name, free_payload);
 
     while ((de = readdir(dir))) {
 	char *copy;
@@ -578,8 +583,9 @@ static int list_dir(struct context *ctx, char *dirname, char *filter)
 	    continue;
 
 	copy = Xstrdup(de->d_name);
-	RB_insert(ctx->filelist, copy);
-	Debug((DEBUG_PROC, "inserted %s\n", copy));
+	Debug((DEBUG_PROC, "inserting %s\n", copy));
+	if (!RB_insert(ctx->filelist, copy))
+	    free(copy);
     }
 
     if (g)
