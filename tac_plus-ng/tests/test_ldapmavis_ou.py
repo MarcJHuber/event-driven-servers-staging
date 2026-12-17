@@ -7,8 +7,8 @@ import threading
 import unittest
 
 from tactest import DaemonTestCase
-from test_ldapmavis import (BASE, LDAP_PERL, LDAPMAVIS, MODULE, READER, SLAPD, Slapd, ber, ber_split, perl_exec,
-                            perl_ldap, setenv, slapd_arg)
+from test_ldapmavis import (BASE, LDAP_PERL, LDAPMAVIS, MODULE, READER, SLAPD, Slapd, accept_thread, ber, ber_split,
+                            perl_exec, perl_ldap, setenv, slapd_arg, stop_listener)
 
 READER_ENV = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw"}
 
@@ -23,15 +23,10 @@ class DnProxy:
         self.upstream = ("127.0.0.1", port)
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.url = f"ldap://127.0.0.1:{self.sock.getsockname()[1]}"
-        threading.Thread(target=self.accept, daemon=True).start()
+        self.thread = accept_thread(self.accept)
 
     def close(self):
-        # close() alone does not end an accept() in another thread on Linux
-        try:
-            self.sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        self.sock.close()
+        stop_listener(self.sock, self.thread)
 
     def accept(self):
         while True:

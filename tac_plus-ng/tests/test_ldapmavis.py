@@ -578,6 +578,26 @@ def libldap_tls_package():
     return package
 
 
+def accept_thread(accept):
+    """A started daemon thread that runs accept, the accept() loop of a listener; stop it with stop_listener()."""
+    thread = threading.Thread(target=accept, daemon=True)
+    thread.start()
+    return thread
+
+
+def stop_listener(sock, thread):
+    """End the accept() loop of thread on the listening socket sock, then close sock."""
+    # join() before close(): after shutdown(), musl accept4() calls accept() again with the same descriptor number
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    thread.join(10)
+    if thread.is_alive():
+        raise AssertionError("the accept() thread did not end after shutdown()")
+    sock.close()
+
+
 class Timeval(ctypes.Structure):
     _fields_ = (("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_long))
 
@@ -816,7 +836,7 @@ class StartTlsPeer:
         self.after_failure = []
         self.ops = []
         self.hellos = 0
-        threading.Thread(target=self.accept, daemon=True).start()
+        self.thread = accept_thread(self.accept)
 
     def accept(self):
         while True:
@@ -867,12 +887,7 @@ class StartTlsPeer:
                     conn.sendall(ber(0x30, msgid, ber(0x78, self.SUCCESS, ber(0x8A, b"1.3.6.1.4.1.1466.20037"))))
 
     def stop(self):
-        # shutdown() ends the accept() of the thread; close() alone does not on Linux
-        try:
-            self.sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        self.sock.close()
+        stop_listener(self.sock, self.thread)
 
 
 class DropPeer:
@@ -899,7 +914,7 @@ class DropPeer:
             self.sock = socket.create_server(("127.0.0.1", 0))
             self.url = f"ldap://127.0.0.1:{self.sock.getsockname()[1]}"
         self.binds = []
-        threading.Thread(target=self.accept, daemon=True).start()
+        self.thread = accept_thread(self.accept)
 
     def accept(self):
         while True:
@@ -951,7 +966,7 @@ class DropPeer:
             conn.close()
 
     def stop(self):
-        self.sock.close()
+        stop_listener(self.sock, self.thread)
 
 
 class AdPeer:
@@ -981,7 +996,7 @@ class AdPeer:
         self.modifies = []
         self.answers = {}
         self.reader_binds = None
-        threading.Thread(target=self.accept, daemon=True).start()
+        self.thread = accept_thread(self.accept)
 
     def accept(self):
         while True:
@@ -1051,12 +1066,7 @@ class AdPeer:
                                                       ber(0x04, b"Error initializing SSL/TLS"))))
 
     def stop(self):
-        # shutdown() ends the accept() of the thread; close() alone does not on Linux
-        try:
-            self.sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        self.sock.close()
+        stop_listener(self.sock, self.thread)
 
 
 def recv_exact(sock, n):
@@ -1100,15 +1110,10 @@ class HoldingProxy:
         self.abandoned = threading.Event()
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.url = f"ldap://127.0.0.1:{self.sock.getsockname()[1]}"
-        threading.Thread(target=self.accept, daemon=True).start()
+        self.thread = accept_thread(self.accept)
 
     def close(self):
-        # shutdown() ends the accept() of the thread; close() alone does not on Linux
-        try:
-            self.sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        self.sock.close()
+        stop_listener(self.sock, self.thread)
 
     def accept(self):
         while True:
@@ -1155,15 +1160,10 @@ class BindProxy:
         self.sock = socket.create_server((addr, listen), family=family)
         self.port = self.sock.getsockname()[1]
         self.url = f"ldap://127.0.0.1:{self.port}"
-        threading.Thread(target=self.accept, daemon=True).start()
+        self.thread = accept_thread(self.accept)
 
     def close(self):
-        # shutdown() ends the accept() of the thread; close() alone does not on Linux
-        try:
-            self.sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        self.sock.close()
+        stop_listener(self.sock, self.thread)
 
     def accept(self):
         while True:
@@ -1204,17 +1204,10 @@ class StartTlsProxy:
         self.ops = []
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.url = f"ldap://127.0.0.1:{self.sock.getsockname()[1]}"
-        self.thread = threading.Thread(target=self.accept, daemon=True)
-        self.thread.start()
+        self.thread = accept_thread(self.accept)
 
     def close(self):
-        # shutdown() ends the accept() of the thread; close() alone does not on Linux
-        try:
-            self.sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        self.sock.close()
-        self.thread.join(5)
+        stop_listener(self.sock, self.thread)
 
     def accept(self):
         while True:
@@ -1282,7 +1275,7 @@ class DropProxy:
         self.clients = []
         self.dropped = False
         self.lock = threading.Lock()
-        threading.Thread(target=self.accept, daemon=True).start()
+        self.thread = accept_thread(self.accept)
 
     def accept(self):
         while True:
@@ -1325,10 +1318,11 @@ class DropProxy:
                 pass
 
     def stop(self):
-        # shutdown() ends the accept() of the thread; close() alone does not on Linux
-        self.close(self.sock, *(s for pair in self.conns for s in pair))
-        for s in [self.sock, *(s for pair in self.conns for s in pair)]:
-            s.close()
+        stop_listener(self.sock, self.thread)
+        self.close(*(s for pair in self.conns for s in pair))
+        for pair in self.conns:
+            for s in pair:
+                s.close()
 
 
 class SecondBoundaryProxy:
@@ -1349,7 +1343,7 @@ class SecondBoundaryProxy:
         self.lock = threading.Lock()
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
-        threading.Thread(target=self.accept, daemon=True).start()
+        self.thread = accept_thread(self.accept)
 
     def accept(self):
         while True:
@@ -1409,8 +1403,7 @@ class SecondBoundaryProxy:
                 s.close()
 
     def stop(self):
-        DropProxy.close(self.sock)
-        self.sock.close()
+        stop_listener(self.sock, self.thread)
         self.drop()
 
 
@@ -3830,6 +3823,39 @@ class SlapdStart(unittest.TestCase):
             slapd.start()
             with socket.socket(socket.AF_UNIX) as s:
                 self.assertEqual(s.connect_ex(os.path.join(slapd.ldapi_dir, "s")), 0)
+
+
+class ListenerStop(unittest.TestCase):
+    def test_accept_thread_ends_before_the_listener_closes(self):
+        """stop() of a peer or proxy closes its listening socket only after its accept() thread ended. Else that thread
+        can accept on a new listener with the same descriptor number, and serve its connections as the old peer."""
+        upstream = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(upstream.close)
+        port = upstream.getsockname()[1]
+        ldapi_dir = tempfile.mkdtemp(prefix="ldapi-")
+        self.addCleanup(shutil.rmtree, ldapi_dir)
+        cases = (("StartTlsPeer", StartTlsPeer, "stop"), ("DropPeer", DropPeer, "stop"),
+                 ("DropPeer ldapi", lambda: DropPeer(path=os.path.join(ldapi_dir, "s")), "stop"),
+                 ("AdPeer", AdPeer, "stop"), ("HoldingProxy", lambda: HoldingProxy(port, "x"), "close"),
+                 ("BindProxy", lambda: BindProxy(port, READER, None), "close"),
+                 ("StartTlsProxy", lambda: StartTlsProxy(port), "close"), ("DropProxy", DropProxy, "stop"),
+                 ("SecondBoundaryProxy", lambda: SecondBoundaryProxy(port, 1), "stop"))
+        real_close = socket.socket.close
+        for name, make, stop in cases:
+            with self.subTest(name):
+                before = set(threading.enumerate())
+                listener = make()
+                (thread,) = [t for t in set(threading.enumerate()) - before if t.name.endswith("(accept)")]
+                alive_at_close = []
+
+                def close(sock, listener=listener, thread=thread, alive_at_close=alive_at_close):
+                    if sock is listener.sock:
+                        alive_at_close.append(thread.is_alive())
+                    real_close(sock)
+                with unittest.mock.patch.object(socket.socket, "close", close):
+                    getattr(listener, stop)()
+                self.assertEqual(alive_at_close[:1], [False])
+                self.assertEqual(listener.sock.fileno(), -1)
 
 
 class ExternalAsk:
