@@ -8,7 +8,7 @@ response, also for the response of an empty password, and the daemon logs it.
 
 import unittest
 
-from tactest import DaemonTestCase, features
+from tactest import DaemonTestCase, concurrently, features
 
 # octal escapes of the configuration: the password bytes, then a name for the subtest
 INVALID = (
@@ -41,13 +41,24 @@ class MsChapPasswordUtf8(DaemonTestCase):
 
     def test_password_not_utf8(self):
         d = self.start_daemon(CONFIG, debug=self.DEBUG_AUTHEN)
+        requests = []
         for i, (password, case) in enumerate(INVALID):
             # the password as Latin-1, as UTF-8 with replacement characters, and empty
             raw = password.encode().decode("unicode_escape").encode("latin-1")
-            for version in (1, 2):
-                for guess in (raw.decode("latin-1"), raw.decode("utf-8", "replace"), ""):
-                    with self.subTest(case=case, version=version, guess=guess):
-                        r = self.connect(daemon=d).mschap(f"bad{i}", guess, version=version)
-                        self.assertEqual(r.status_name, "FAIL")
-            with self.subTest(case=case, log=True), open(d.stderr_path, errors="replace") as f:
-                self.assertIn(f"the MS-CHAP password of user bad{i} is not valid UTF-8", f.read())
+            requests += [(i, case, version, guess) for version in (1, 2)
+                         for guess in (raw.decode("latin-1"), raw.decode("utf-8", "replace"), "")]
+
+        def mschap(request):
+            i, _, version, guess = request
+            with d.connect() as c:
+                return c.mschap(f"bad{i}", guess, version=version)
+
+        replies = concurrently(mschap, requests)
+        for (_, case, version, guess), r in zip(requests, replies):
+            with self.subTest(case=case, version=version, guess=guess):
+                self.assertEqual(r.status_name, "FAIL")
+        with open(d.stderr_path, errors="replace") as f:
+            log = f.read()
+        for i, (_, case) in enumerate(INVALID):
+            with self.subTest(case=case, log=True):
+                self.assertIn(f"the MS-CHAP password of user bad{i} is not valid UTF-8", log)

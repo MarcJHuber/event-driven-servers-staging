@@ -56,6 +56,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 from . import config, daemon, detect, dns, mavis_stub, radius, sample, tacacs, tls
 from .daemon import (
@@ -78,8 +79,8 @@ from .mavis_stub import Stub
 from .tacacs import Closed, Connection, Packet, ProtocolError
 
 __all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "SOURCE", "SUPPRESSIONS", "Closed", "Connection", "Daemon",
-           "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "Syslog", "binary", "config",
-           "cpu_seconds", "detect", "dns", "features", "ipv6_available", "local_address", "mavis_stub",
+           "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "Syslog", "binary", "concurrently",
+           "config", "cpu_seconds", "detect", "dns", "features", "ipv6_available", "local_address", "mavis_stub",
            "needs_loopback_net", "needs_syslog", "needs_udp_diag", "needs_unix_diag", "needs_wchan", "prefix",
            "radius", "run_in_namespace", "run_with_group_db", "sample", "sanitizers", "skip_without_namespace",
            "syslog_outside", "tacacs", "tls", "udp_diag_missing", "wchan", "wchan_missing"]
@@ -237,6 +238,16 @@ def syslog_outside(test):
         finally:
             os.close(fd)
     return True
+
+
+def concurrently(fn, items):
+    """fn(item) for each item, up to 16 at the same time; the results in the order of the items.
+
+    Each FAIL reply of an authentication waits 1 s (authfail_delay in packet.c): requests on their own connections
+    wait at the same time.
+    """
+    with ThreadPoolExecutor(16) as pool:
+        return list(pool.map(fn, items))
 
 
 class Syslog:

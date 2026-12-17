@@ -67,7 +67,7 @@ import test_ldapmavis
 import test_pammavis
 import test_radmavis
 import test_shadowmavis
-from tactest import LOOPBACK_NET, SOURCE, DaemonTestCase, Stub, features, prefix
+from tactest import LOOPBACK_NET, SOURCE, DaemonTestCase, Stub, concurrently, features, prefix
 
 WRONG = "wrongpw"
 NEW = "Newpw123"
@@ -379,7 +379,7 @@ class Matrix:
         return self.start_daemon(modules + body + f"\truleset {{ rule {{ script {{ {rule} }} }} }}\n")
 
     def send(self, name, users, pw, stub=True, script="", answer=None, before=""):
-        """Start the daemon, send the request for each user; the replies and the new stub entries of each.
+        """Start the daemon, send the requests of all users at the same time; the replies and the new stub entries of each.
 
         answer: the result of the stub for this request type.
         """
@@ -389,12 +389,16 @@ class Matrix:
         self.last_daemon = d
         if answer:
             Stub(d).set(result={name.split()[0]: answer})
-        results = []
-        for user in users:
-            before = Stub(d).count()
+        start = Stub(d).count()
+
+        def request(user):
             with d.connect() as c:
-                r = login(c, user, pw)
-            results.append((user, r, [e for e in Stub(d).requests()[before:] if e["type"] == name.split()[0]]))
+                return login(c, user, pw)
+
+        replies = concurrently(request, users)
+        entries = [e for e in Stub(d).requests()[start:] if e["type"] == name.split()[0]]
+        results = [(user, r, [e for e in entries if e["user"] == user]) for user, r in zip(users, replies)]
+        self.assertEqual(sum(len(own) for _, _, own in results), len(entries), "a stub entry for another user name")
         return results
 
     def credentials(self, name):
