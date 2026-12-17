@@ -2766,6 +2766,11 @@ class CachedUserRealm(DaemonTestCase):
                          [("CHPW", "ACK_DOWN", "default"), ("AUTH", "ACK", "default"), ("INFO", "ACK", "default"),
                           ("AUTH", "ACK", "default")])
 
+    def test_password_change_that_leaves_a_later_module_queue_keeps_an_older_answer_out_of_the_cache_of_another_realm(self):
+        # the change is in the default realm, the older AUTH in the realm dev
+        self.assertEqual(self.change_leaves_a_later_module_queue("dev"),
+                         [("CHPW", "ACK_DOWN", "default"), ("AUTH", "ACK", "dev"), ("INFO", "ACK", "dev"), ("AUTH", "ACK", "dev")])
+
     def restarted_child_gets_no_password_change_of_an_ended_session(self, module, framing, options=""):
         backend = self.scratch_file("restart.py", RESTART_BACKEND)
         journal = self.scratch_file("journal", "")
