@@ -288,24 +288,22 @@ class TacacsField(DaemonTestCase):
         self.assertEqual((r.status_name, r.server_msg), ("PASS", "late"))
 
     def test_time(self):
-        """A time range of one minute: the second request comes in the next minute."""
+        """A time range of one minute: the first request comes before it, the second request in it."""
         for _ in range(3):
-            while time.gmtime().tm_sec >= 40:
-                time.sleep(1)
-            minute = time.gmtime().tm_min
-            c = self.connection(permit_if("time == this-minute"),
-                                top='\ttime zone = UTC\n\ttime this-minute { "%d * * * *" }\n' % minute)
-            # the daemon can take more than 20 s to start: then the minute of its configuration is over
-            now = time.gmtime()
-            if now.tm_min == minute and now.tm_sec < 50:
+            # the first minute that starts 6 s or more from now: 4 s to start the daemon, 2 s for the first request
+            start = (int(time.time() + 6) // 60 + 1) * 60
+            top = '\ttime zone = UTC\n\ttime next-minute { "%d * * * *" }\n' % time.gmtime(start).tm_min
+            c = self.connection(permit_if("time == next-minute"), top=top)
+            # the daemon can take more than 20 s to start: then the try takes the next minute
+            if time.time() < start - 2:
                 break
         else:
-            self.fail("no daemon started in the minute of its configuration")
-        self.assertEqual(self.author(c), "PASS_ADD")
-        # eval_timespec() keeps its result until the second 1 of the next minute
-        while time.gmtime().tm_min == minute or time.gmtime().tm_sec < 1:
-            time.sleep(0.2)
+            self.fail("no daemon started 2 s before the minute of its configuration")
         self.assertEqual(self.author(c), "FAIL")
+        # eval_timespec() keeps its result until the second 1 of the next minute
+        while time.time() < start + 1:
+            time.sleep(max(0.0, min(1.0, start + 1 - time.time())))
+        self.assertEqual(self.author(c), "PASS_ADD")
 
     def dns_connection(self, condition, name, lookup):
         """The DNS server answers the reverse lookups only after the test released them; the requests wait 1 s.
