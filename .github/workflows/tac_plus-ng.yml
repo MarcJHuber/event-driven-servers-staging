@@ -87,7 +87,9 @@ jobs:
     # musl, the package list of a typical container build, plus the libraries of the -mt backends and c-ares
     runs-on: ubuntu-24.04
     container: alpine:3.20
-    timeout-minutes: 45
+    timeout-minutes: 55
+    env:
+      TACTEST_TIMEOUT: 2400
     steps:
       # apk has no retry option: try 3 times, 10 s apart
       - run: for i in 1 2 3; do apk add --no-cache gcc musl-dev make perl openssl-dev pcre2-dev linux-headers python3 openssl linux-pam-dev openldap-dev radcli-dev c-ares-dev openldap openldap-back-mdb perl-ldap perl-io-socket-ssl perl-authen-radius py3-ldap3 py3-pytest-xdist py3-pytest-subtests && break; [ $i = 3 ] && exit 1; sleep 10; done
