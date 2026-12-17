@@ -281,6 +281,8 @@ int mavis_av_valid(av_ctx *);
 int mavis_send_answer(mavis_ctx *, av_ctx **);
 // -1: an FTP or TACPLUS request without an attribute of its type gets RESULT ERROR
 int mavis_av_refuse_incomplete(av_ctx *);
+// 0 if path is a directory of the effective uid that no other user can write to; creates a missing one (mode 0700)
+int mavis_private_dir(char *, char *);
 
 int get_syslog_level(char *);
 int get_syslog_facility(char *);

@@ -518,7 +518,7 @@ class TacinfoCache(DaemonTestCase):
         top = scratch_dir("tacinfo-cache")
         self.addCleanup(shutil.rmtree, top)
         cache = os.path.join(top, "a-directory-with-a-long-name")
-        os.mkdir(cache)
+        os.mkdir(cache, 0o700)
         d = self.start_daemon(self.POLICY.replace("@CACHE@", cache), udp=True)
         stub = Stub(d)
         stub.set(**state)
@@ -5661,7 +5661,7 @@ class TacinfoCacheMustChange(DaemonTestCase):
         top = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
         self.addCleanup(shutil.rmtree, top)
         cache = os.path.join(top, "a-directory-with-a-long-name")
-        os.mkdir(cache)
+        os.mkdir(cache, 0o700)
         other = (cache + "/")[:36]
         self.assertEqual(os.path.dirname(other), top)
         with open(other, "w") as f:
@@ -5753,7 +5753,7 @@ class TacauthLimitInterimSkip(DaemonTestCase):
         top = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
         self.addCleanup(shutil.rmtree, top)
         directory = os.path.join(top, "a-directory-with-a-long-name")
-        os.mkdir(directory)
+        os.mkdir(directory, 0o700)
         other = (directory + "/")[:36]
         self.assertEqual(os.path.dirname(other), top)
         with open(other, "w") as f:
@@ -5930,6 +5930,125 @@ class TacauthLimitLongFile(DaemonTestCase):
         self.assertGreaterEqual(len(content), 80)
         self.assertTrue(content.startswith("count = 12\n"), content)
         self.assertEqual([e["result"] for e in stub.requests()], ["NAK"] * 12)
+
+
+class CacheDirectory(DaemonTestCase):
+    """tacinfo_cache and tacauth_limit use only a directory of the daemon user that no other user can write to.
+
+    The modules checked only that the directory exists, so they used a directory that another user created.
+    """
+
+    CONFIG = None
+    MODULES = ("tacinfo_cache", "tacauth_limit")
+
+    def login(self, module, directory, name, kept=True, daemon=None):
+        """A login that module writes to directory (kept), or one that it does not write; gives the daemon."""
+        d = daemon or self.start_daemon('\tmavis module = %s { directory = "%s" }\n' % (module, directory)
+                                        + Stub.module(childs=(1, 1)) + BACKEND + PERMIT, name=name)
+        stub = Stub(d)
+        if not daemon:
+            stub.set(users={"alice": {"password": "pw"}})
+        before = stub.count()
+        # tacinfo_cache writes an ACK, tacauth_limit a NAK
+        ack = (module == "tacinfo_cache") == kept
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw" if ack else "wrong").status_name, "PASS" if ack else "FAIL")
+        # the module gave the request to the backend
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()[before:]], [("AUTH", "alice")])
+        return d
+
+    @staticmethod
+    def files(directory):
+        return [os.path.join(top, f) for top, _, files in os.walk(directory) for f in files]
+
+    def assertCacheFile(self, directory):
+        """directory has one file, and it has its final name: <2 hex digits>/<MD5 that starts with them>."""
+        (path,) = self.files(directory)
+        self.assertRegex(os.path.relpath(path, directory), r"\A([0-9a-f]{2})/\1[0-9a-f]{30}\Z")
+
+    def directory(self, name, mode=None):
+        # absolute: the configuration and a symbolic link take the path as it is
+        top = os.path.abspath(scratch_dir(name))
+        self.addCleanup(shutil.rmtree, top)
+        if mode is not None:
+            os.chmod(top, mode)
+        return top
+
+    def test_directory_that_other_users_can_write_to_is_refused(self):
+        for module in self.MODULES:
+            for mode in (0o777, 0o1777, 0o720, 0o702):
+                with self.subTest(module=module, mode=oct(mode)):
+                    directory = self.directory("cache-mode", mode)
+                    self.login(module, directory, "%s-%o" % (module, mode))
+                    self.assertEqual(self.files(directory), [])
+
+    def test_symbolic_link_is_refused(self):
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                target = self.directory("cache-link")
+                link = target + ".link"
+                os.symlink(target, link)
+                self.addCleanup(os.unlink, link)
+                self.login(module, link, module)
+                self.assertEqual(self.files(target), [])
+
+    def test_directory_of_the_daemon_user_is_used(self):
+        for module in self.MODULES:
+            for mode in (0o700, 0o755):
+                with self.subTest(module=module, mode=oct(mode)):
+                    directory = self.directory("cache-used", mode)
+                    self.login(module, directory, "%s-%o" % (module, mode))
+                    self.assertCacheFile(directory)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write to a directory with mode 0500")
+    def test_directory_that_the_daemon_cannot_write_to(self):
+        """The directory passes the checks, but the write probe fails: the module is off, the login works (#145)."""
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                directory = self.directory("cache-readonly", 0o500)
+                d = self.login(module, directory, module, kept=False)
+                workers = d.workers()
+                # after the init the module could write: it stays off
+                os.chmod(directory, 0o700)
+                self.login(module, directory, module, daemon=d)
+                self.assertEqual(d.workers(), workers, "a new worker did the second login")
+                self.assertEqual(self.files(directory), [])
+
+    def test_missing_directory_is_created(self):
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                directory = os.path.join(self.directory("cache-missing"), "cache")
+                self.login(module, directory, module)
+                # a setgid parent gives its bit to the new directory
+                self.assertEqual(os.lstat(directory).st_mode & 0o777, 0o700)
+                self.assertCacheFile(directory)
+
+    @needs_syslog
+    def test_refusal_is_logged(self):
+        """In the namespace the test user is uid 0, and /tmp belongs to an unmapped uid."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        writable = self.directory("cache-log", 0o777)
+        target = self.directory("cache-log")
+        link = target + ".link"
+        os.symlink(target, link)
+        self.addCleanup(os.unlink, link)
+        cases = [(writable, "group or other users can write to directory %s" % writable),
+                 (link, "directory %s is a symbolic link" % link)]
+        owner = os.lstat("/tmp").st_uid
+        if owner != os.geteuid():
+            cases.append(("/tmp", "directory /tmp belongs to uid %d, not to uid %d" % (owner, os.geteuid())))
+        for module in self.MODULES:
+            for i, (directory, text) in enumerate(cases):
+                with self.subTest(module=module, directory=directory):
+                    # a login that the module does not write: without the check it writes nothing to /tmp
+                    self.login(module, directory, "%s-%d" % (module, i), kept=False)
+                    text = ("module %s: %s" % (module, text)).encode()
+                    deadline = time.monotonic() + 5
+                    while not any(text in m for m in log.messages) and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue(any(text in m for m in log.messages), log.messages)
 
 
 class InterimReturn(DaemonTestCase):

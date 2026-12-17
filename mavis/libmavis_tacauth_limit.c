@@ -61,7 +61,6 @@ static int mavis_init_in(mavis_ctx *mcx)
     else {
 	int fn;
 	pid_t pid;
-	struct stat st;
 	size_t dirlen = strlen(mcx->hashdir);
 	while (dirlen > 1 && mcx->hashdir[dirlen - 1] == '/')
 	    dirlen--;
@@ -70,14 +69,7 @@ static int mavis_init_in(mavis_ctx *mcx)
 	UNUSED_RESULT(setegid(mcx->gid));
 	UNUSED_RESULT(seteuid(mcx->uid));
 
-	if (stat(mcx->hashdir, &st))
-	    mkdir(mcx->hashdir, 0700);
-
-	if (stat(mcx->hashdir, &st) && (!mkdir(mcx->hashdir, 0700) && errno != EEXIST))
-	    UNUSED_RESULT(chown(mcx->hashdir, mcx->uid, mcx->gid));
-
-	if (stat(mcx->hashdir, &st) || !S_ISDIR(st.st_mode))
-	    logerr("module %s: directory %s doesn not exist", MAVIS_name, mcx->hashdir);
+	int private = !mavis_private_dir(MAVIS_name, mcx->hashdir);
 
 	mcx->hashfile_tmp = calloc(1, dirlen + 39 + 1 + 2 * sizeof(pid) + 10 /* safety margin in case I've messed up counting characters */ );
 	strncpy(mcx->hashfile_tmp, mcx->hashdir, dirlen);
@@ -86,22 +78,22 @@ static int mavis_init_in(mavis_ctx *mcx)
 	mcx->hashfile_tmp[dirlen + 35] = '-';
 	tohex((u_char *) & pid, sizeof(pid), mcx->hashfile_tmp + dirlen + 36);
 	memcpy(mcx->hashfile_tmp + dirlen, mcx->hashfile_tmp + dirlen + 36, 8);
-	fn = open(mcx->hashfile_tmp, O_CREAT | O_WRONLY, 0600);
+	fn = private ? open(mcx->hashfile_tmp, O_CREAT | O_WRONLY, 0600) : -1;
 	if (fn > -1) {
 	    close(fn);
 	    unlink(mcx->hashfile_tmp);
-	} else {
+	} else if (private)
 	    logerr("module %s: can't write to directory %s", MAVIS_name, mcx->hashdir);
-	    free(mcx->hashdir);
-	    mcx->hashdir = NULL;
-	    free(mcx->hashfile_tmp);
-	    mcx->hashfile_tmp = NULL;
-	    DebugOut(DEBUG_MAVIS);
-	    return MAVIS_INIT_ERR;
-	}
 
 	UNUSED_RESULT(setegid(mcx->egid));
 	UNUSED_RESULT(seteuid(mcx->euid));
+
+	if (fn < 0) {
+	    Xfree(&mcx->hashdir);
+	    Xfree(&mcx->hashfile_tmp);
+	    DebugOut(DEBUG_MAVIS);
+	    return MAVIS_INIT_ERR;
+	}
 	mcx->hashfile_tmp[dirlen + 2] = '/';
 	mcx->hashfile = calloc(1, dirlen + 39 + 10 /* safety margin, see above */ );
 	memcpy(mcx->hashfile, mcx->hashfile_tmp, dirlen + 3);

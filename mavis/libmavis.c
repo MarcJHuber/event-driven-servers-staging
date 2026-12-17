@@ -15,6 +15,9 @@
 #include <dlfcn.h>
 #include <sysexits.h>
 #include <ctype.h>
+#include <errno.h>
+#include <unistd.h>
+#include <sys/stat.h>
 #include "misc/io_sched.h"
 #include "misc/memops.h"
 #include "misc/mymd5.h"
@@ -726,6 +729,32 @@ void av_free_private(av_ctx *ac)
 		Xfree(&ac->arr[i]);
 	    }
     }
+}
+
+int mavis_private_dir(char *module, char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) && (errno != ENOENT || (mkdir(path, 0700) && errno != EEXIST) || lstat(path, &st))) {
+	logerr("module %s: can't use directory %s", module, path);
+	return -1;
+    }
+    if (S_ISLNK(st.st_mode)) {
+	logmsg("module %s: directory %s is a symbolic link", module, path);
+	return -1;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+	logmsg("module %s: %s is not a directory", module, path);
+	return -1;
+    }
+    if (st.st_uid != geteuid()) {
+	logmsg("module %s: directory %s belongs to uid %lu, not to uid %lu", module, path, (u_long) st.st_uid, (u_long) geteuid());
+	return -1;
+    }
+    if (st.st_mode & (S_IWGRP | S_IWOTH)) {
+	logmsg("module %s: group or other users can write to directory %s (mode %04o)", module, path, (u_int) (st.st_mode & 07777));
+	return -1;
+    }
+    return 0;
 }
 
 int mavis_check_version(char *version, char *token_version)
