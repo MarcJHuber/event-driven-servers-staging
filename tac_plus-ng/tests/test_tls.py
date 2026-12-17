@@ -1343,6 +1343,31 @@ class RadiusDtlsRealmAutoDetectOff(RadiusOverDtls):
     BODY = RadiusOverDtls.BODY + "\ttls auto-detect = no\n"
 
 
+class DtlsTargetRealmOfTheDevice(TlsTestCase):
+    """DTLS on a "tls = auto" listener whose realm has no certificate, for a device whose target-realm has one."""
+
+    BODY = None
+    UDP = True
+
+    @classmethod
+    def setUpClass(cls):
+        if not tls.dtls_client_available():
+            raise unittest.SkipTest("openssl s_client has no DTLS or no -bind")
+        super().setUpClass()
+
+    def test_first_datagram_takes_the_target_realm(self):
+        """The check of the first datagram takes the realm that accept_control_common() takes, in both modes."""
+        good = "\trealm good {\n" + TLS_REALM % self.paths + "\t\tdevice dtlsnas { address = 127.0.0.1 key = tactest }\n\t}\n"
+        to_good = "\tdevice to-good {\n\t\taddress = 127.0.0.1\n\t\tkey = tactest\n\t\ttarget-realm = good\n\t}\n"
+        body = good + to_good + RADIUS_DEVICES + RADSEC
+        for spawnd in ("", "\tsingle process = yes\n"):
+            with self.subTest(spawnd=spawnd.strip()):
+                d = self.start_daemon(body, listen={"dtls": "protocol = UDP tls = auto"}, udp=True, spawnd=spawnd)
+                sock = tls.DtlsSocket((d.address, d.ports["dtls"]), self.ca.cert, self.certs["certnas"], timeout=10.0)
+                c = self.radius("radius/dtls", daemon=d, listener="dtls", sock=sock, timeout=10.0)
+                self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")
+
+
 @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class RadiusOverDtlsPsk(TlsTestCase):
     """DTLS 1.2 with a pre-shared key in a realm without a certificate, through "openssl s_client -psk"."""

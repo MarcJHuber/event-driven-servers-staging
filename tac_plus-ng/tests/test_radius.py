@@ -1150,6 +1150,45 @@ class DroppedDatagram(DaemonTestCase):
         self.assertReplySocketsClosed(before, d)
 
 
+def shared_sockets(pid):
+    """The descriptors of pid that share one socket, other than its socket to spawnd (descriptor 0 and a dup())."""
+    links = {}
+    for fd in os.listdir("/proc/%d/fd" % pid):
+        try:
+            link = os.readlink("/proc/%d/fd/%s" % (pid, fd))
+        except FileNotFoundError:
+            continue
+        if link.startswith("socket:"):
+            links.setdefault(link, []).append(int(fd))
+    return sorted(fds for fds in links.values() if len(fds) > 1 and 0 not in fds)
+
+
+@needs_loopback_net
+@unittest.skipUnless(LINUX, "descriptors through /proc")
+class NewWorkerForADatagram(DaemonTestCase):
+    """spawnd starts a worker for the datagram of a new UDP client: that worker must not get a copy of the client socket.
+
+    spawnd made the socket of a UDP client without FD_CLOEXEC. A worker that
+    spawnd started while the socket was open kept a copy across exec(). The
+    copy kept the socket open after the context ended, and the later
+    datagrams of that client address and port went to a socket nobody read.
+    """
+
+    def test_new_worker_has_one_copy_of_the_client_socket(self):
+        d = self.start_daemon(POLICY, udp=True, spawnd="\tspawn { instances min = 1 instances max = 2 users min = 1 }\n")
+        (first,) = d.workers()
+        c = self.connect(daemon=d)  # the only worker reaches "users min"
+        deadline = time.monotonic() + 5.0
+        while d.users() != 1 and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        r = self.radius(SECRET, daemon=d, source=NAS).access_request("alice", "alicepw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        (new,) = [pid for pid in d.workers() if pid != first]
+        # the context of the client is open: the worker has the socket that spawnd passed, and nothing more
+        self.assertEqual(shared_sockets(new), [], "descriptors of the new worker that share one socket")
+        c.close()
+
+
 @needs_loopback_net
 class ConditionTypes(DaemonTestCase):
     """A condition on a "time" or "enum" attribute compares numbers, as for "integer"."""

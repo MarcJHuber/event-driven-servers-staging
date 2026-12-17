@@ -20,7 +20,7 @@
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
 // the listeners that spawnd_accepted() turned off at the limit of users, when a user slot is free again
-static void spawnd_resume_listeners(void)
+void spawnd_resume_listeners(void)
 {
     if (!spawnd_data.listeners_inactive || common_data.users_cur >= common_data.users_max_total)
 	return;

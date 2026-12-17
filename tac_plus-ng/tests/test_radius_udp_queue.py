@@ -679,7 +679,8 @@ class UserLimitClose(DaemonTestCase):
             self.assertLess(time.monotonic(), deadline, "spawnd does not read the listener at the limit")
             select.select([], [], [], 0.01)
         os.kill(worker, signal.SIGKILL)
-        self.assertEqual((got, replies(c, 1, 3.0), self.served(d)), ({1, 2}, set(), True))
+        served = self.served(d)
+        self.assertEqual((got, served, replies(c, 1, 0.5)), ({1, 2}, True, set()))
 
     def test_queued_datagram_dropped_at_the_limit(self):
         """The first datagram takes the last slot: spawnd drops the datagram of b, which waits in the queue."""
@@ -690,13 +691,59 @@ class UserLimitClose(DaemonTestCase):
         send_while_stopped(d.pid, [(a, access_request(1)), (b, access_request(2))])
         got_a = replies(a, 1, 5.0)
         os.kill(worker, signal.SIGKILL)
-        self.assertEqual((got_a, replies(b, 1, 3.0), self.served(d)), ({1}, set(), True))
+        served = self.served(d)
+        self.assertEqual((got_a, served, replies(b, 1, 0.5)), ({1}, True, set()))
 
     def served(self, d):
-        """A new client gets a reply: the slots are free again after the end of the worker."""
+        """A new client gets a reply: the slots are free again after the end of the worker.
+
+        spawnd passes its queue in order: a dropped datagram that it kept would get its reply before this one.
+        """
+        deadline = time.monotonic() + 5.0
+        while d.users() and time.monotonic() < deadline:     # at the limit, spawnd drops this request too
+            select.select([], [], [], 0.05)
         s = udp_client(self, d)
         s.send(access_request(9))
         return replies(s, 1, 10.0) == {9}
+
+
+@unittest.skipUnless(LINUX, "SIGSTOP, the user count from the process title")
+@needs_loopback_net
+@needs_udp_diag
+class SingleProcessUserLimit(DaemonTestCase):
+    """"single process = yes": spawnd opens its listeners again when a user ends after the user limit.
+
+    In single-process mode no SCM_DONE came to spawnd, so it kept its listeners off after the limit: with
+    "overload = queue" no new client got a reply, and with "overload = close" spawnd dropped the datagrams of other
+    clients that waited in the queue of a UDP listener below the limit.
+    """
+
+    CONFIG = None
+
+    def after_the_limit(self, overload):
+        """A daemon whose two TACACS+ connections took both user slots and then ended."""
+        d = self.start_daemon(POLICY, udp=True, check=False,
+                              spawnd="\tsingle process = yes\n\toverload = %s\n\tspawn { users max = 2 }\n" % overload)
+        with d.connect() as c1, d.connect() as c2:
+            self.assertFalse(c1.pap("nobody", "x").ok)
+            self.assertFalse(c2.pap("nobody", "x").ok)
+        deadline = time.monotonic() + 5.0
+        while d.users() and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertEqual(d.users(), 0, "users after the end of the TACACS+ connections")
+        return d
+
+    def test_queue(self):
+        d = self.after_the_limit("queue")
+        s = udp_client(self, d)
+        s.send(access_request(1))
+        self.assertEqual(replies(s, 1, 5.0), {1})
+
+    def test_close(self):
+        d = self.after_the_limit("close")
+        b, c = udp_client(self, d), udp_client(self, d)
+        send_while_stopped(d.pid, [(b, access_request(1)), (c, access_request(2))])
+        self.assertEqual((replies(b, 1, 5.0), replies(c, 1, 5.0)), ({1}, {2}))
 
 
 @unittest.skipUnless(LINUX, "/proc")

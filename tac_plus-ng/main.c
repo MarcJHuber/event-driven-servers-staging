@@ -258,7 +258,10 @@ static void users_inc(void)
 // Tell spawnd that a passed connection or datagram is done.
 static void users_done(void)
 {
-    if (ctx_spawnd && scm_send_done(ctx_spawnd->sock))
+    if (common_data.singleprocess) {	// spawnd in this process opens its listeners again
+	struct scm_data sd = {.type = SCM_DONE,.count = 1 };
+	common_data.scm_send_msg(-1, &sd, -1);
+    } else if (ctx_spawnd && scm_send_done(ctx_spawnd->sock))
 	die_when_idle = 1;
     set_proctitle(die_when_idle ? ACCEPT_NEVER : ACCEPT_YES);
 }
@@ -395,6 +398,7 @@ static ssize_t recv_udp(struct context *, void *, size_t);
 static void udp_collect(struct scm_data_udp *, tac_realm *, int *, struct inject_buffer ***);
 static void udp_drop(int);
 static void udp_collect_socket(int, struct scm_data_udp *, tac_realm *, int *, struct inject_buffer ***);
+static tac_realm *udp_realm(int, struct scm_data_accept_ext *);
 static void accept_control_raw(int, struct scm_data_accept_ext *);
 static void accept_control_px(int, struct scm_data_accept_ext *);
 #if defined(WITH_SSL)
@@ -707,6 +711,7 @@ static struct inject_buffer *new_inject_buffer(struct scm_data_udp *sd)
 static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd)
 {
     static struct scm_data_accept_ext sd_ext;
+    static tac_realm *realm = NULL;
     static int sock = -1;
     static short more = 0;
     static struct inject_buffer *head = NULL, **tail = &head;
@@ -714,7 +719,7 @@ static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd)
 
     if (sd->type == SCM_UDPDATA) {
 	sd_ext = (struct scm_data_accept_ext) {.sd_udp = *sd };
-	set_sd_realm(s, &sd_ext);	// the realm of the VRF of s, as accept_control_common() finds it
+	realm = udp_realm(s, &sd_ext);
 	transport = 0;
 	sock = s;
 	more = sd->more;
@@ -724,11 +729,11 @@ static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd)
 	more--;
     else			// spawnd sends the sd->more datagrams right after the first one
 	return;
-    udp_collect(sd, sd_ext.realm, &transport, &tail);
+    udp_collect(sd, realm, &transport, &tail);
     if (more)
 	return;
     if (!head && sock > -1)
-	udp_collect_socket(sock, &sd_ext.sd_udp, sd_ext.realm, &transport, &tail);
+	udp_collect_socket(sock, &sd_ext.sd_udp, realm, &transport, &tail);
     if (head) {
 	users_inc();
 	accept_control_common(sock, &sd_ext, NULL, head);
@@ -2729,6 +2734,28 @@ static int udp_dtls_after_tls_error(struct scm_data_udp *sd, tac_realm *r)
 }
 #endif
 
+// The realm that accept_control_common() takes for the client of the UDP socket s: that of the device, with its target-realm.
+static tac_realm *udp_realm(int s, struct scm_data_accept_ext *sd_ext)
+{
+    tac_realm *r = set_sd_realm(s, sd_ext);
+    sockaddr_union peer = { 0 };
+    socklen_t peer_len = (socklen_t) sizeof(peer);
+    radixtree_t *rxt = lookup_hosttree(r);
+    if (!rxt || getpeername(s, &peer.sa, &peer_len))
+	return r;
+    struct in6_addr addr;
+    su_convert(&peer, AF_INET);
+    su_ptoh(&peer, &addr);
+    check_aggregate(r, &addr, S_device);
+    tac_host *h = radix_lookup(rxt, &addr, NULL);
+    if (h) {
+	complete_host(h);
+	if (h->target_realm)
+	    r = h->target_realm;
+    }
+    return r;
+}
+
 // Append sd to the list if it has the transport of the first RADIUS or DTLS datagram; else rad_read() would wait for the rest of it.
 static void udp_collect(struct scm_data_udp *sd, tac_realm *r, int *transport, struct inject_buffer ***tail)
 {
@@ -2819,10 +2846,10 @@ static void accept_control(struct context *ctx, int cur)
 	return;
     case SCM_UDPDATA:{
 	    sd_ext.sd_udp = u.sd_udp;
-	    set_sd_realm(s, &sd_ext);
+	    tac_realm *r = udp_realm(s, &sd_ext);
 	    int transport = 0;
 	    struct inject_buffer *b = NULL, **bp = &b;
-	    udp_collect(&u.sd_udp, sd_ext.realm, &transport, &bp);
+	    udp_collect(&u.sd_udp, r, &transport, &bp);
 	    for (short i = 0; i < sd_ext.sd_udp.more; i++) {
 		struct pollfd pfd = {.fd = cur,.events = POLLIN };
 		// spawnd sends each datagram in a message of its own: the next one can come after this read
@@ -2834,10 +2861,10 @@ static void accept_control(struct context *ctx, int cur)
 		    cleanup_spawnd(ctx, cur);
 		    return;
 		}
-		udp_collect(&u.sd_udp, sd_ext.realm, &transport, &bp);
+		udp_collect(&u.sd_udp, r, &transport, &bp);
 	    }
 	    if (!b && s > -1)
-		udp_collect_socket(s, &sd_ext.sd_udp, sd_ext.realm, &transport, &bp);
+		udp_collect_socket(s, &sd_ext.sd_udp, r, &transport, &bp);
 	    if (b) {
 		users_inc();
 		accept_control_common(s, &sd_ext, NULL, b);
