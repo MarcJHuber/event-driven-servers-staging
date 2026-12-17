@@ -207,7 +207,7 @@ struct rad_dict_attr *rad_dict_attr_lookup(struct sym *sym)
 // The dump functions return 1 if they skipped or cut output that does not fit.
 static int rad_attr_val_dump_hex(u_char *data, size_t data_len, char **buf, size_t *buf_len)
 {
-    char hex[16] = "0123456789abcdef";
+    static const char hex[] = "0123456789abcdef";
     size_t i;
     for (i = 0; i < data_len && *buf_len > 10; i++) {
 	if (i) {
