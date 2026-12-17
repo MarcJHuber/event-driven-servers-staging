@@ -679,7 +679,8 @@ class UserLimitClose(DaemonTestCase):
             self.assertLess(time.monotonic(), deadline, "spawnd does not read the listener at the limit")
             select.select([], [], [], 0.01)
         os.kill(worker, signal.SIGKILL)
-        self.assertEqual((got, replies(c, 1, 3.0), self.served(d)), ({1, 2}, set(), True))
+        served = self.served(d)
+        self.assertEqual((got, served, replies(c, 1, 0.5)), ({1, 2}, True, set()))
 
     def test_queued_datagram_dropped_at_the_limit(self):
         """The first datagram takes the last slot: spawnd drops the datagram of b, which waits in the queue."""
@@ -690,10 +691,17 @@ class UserLimitClose(DaemonTestCase):
         send_while_stopped(d.pid, [(a, access_request(1)), (b, access_request(2))])
         got_a = replies(a, 1, 5.0)
         os.kill(worker, signal.SIGKILL)
-        self.assertEqual((got_a, replies(b, 1, 3.0), self.served(d)), ({1}, set(), True))
+        served = self.served(d)
+        self.assertEqual((got_a, served, replies(b, 1, 0.5)), ({1}, True, set()))
 
     def served(self, d):
-        """A new client gets a reply: the slots are free again after the end of the worker."""
+        """A new client gets a reply: the slots are free again after the end of the worker.
+
+        spawnd passes its queue in order: a dropped datagram that it kept would get its reply before this one.
+        """
+        deadline = time.monotonic() + 5.0
+        while d.users() and time.monotonic() < deadline:     # at the limit, spawnd drops this request too
+            select.select([], [], [], 0.05)
         s = udp_client(self, d)
         s.send(access_request(9))
         return replies(s, 1, 10.0) == {9}
