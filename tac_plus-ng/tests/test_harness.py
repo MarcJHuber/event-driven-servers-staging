@@ -220,8 +220,10 @@ class Harness(DaemonTestCase):
 
     def test_harness_detects_socket_held(self):
         d = self.start()
+        worker = self.only_worker(d)
+        # the worker closes the connection of start() after the client: a Baseline before that counts it
+        self.assertTrue(poll(lambda: detect.tcp_sockets(worker) == 0, 5), daemon.tcp_fds(worker))
         base = detect.Baseline(d)
-        self.only_worker(d)
         c = d.connect()
         self.addCleanup(c.close)
         self.assertTrue(c.pap("alice", "alicepw").ok)
