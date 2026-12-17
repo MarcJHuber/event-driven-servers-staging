@@ -4375,6 +4375,16 @@ class ProfileParseError(DaemonTestCase):
                          r"        Date:   \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\n\Z")
 
 
+# COND_DEPTH_MAX in mavis/mavis.h: the condition parsers recurse at most this many levels
+COND_DEPTH_MAX = 4096
+
+# conditions without an outer bracket: sym_normalize_cond_start() leaves them to the recursive parser as they are
+DEEP_CONDITIONS = ("!" * (COND_DEPTH_MAX + 1) + "user == bob", "!" * 30000 + "user == bob", "!" * 50000 + "user == bob",
+                   "!(" * 15000 + "user == bob" + ")" * 15000, "!" + "(" * 30000 + "user == bob" + ")" * 30000,
+                   "!(user == alice || " * 3000 + "user == bob" + ")" * 3000,
+                   "!(user == alice && !(" * 2000 + "user == bob" + "))" * 2000)
+
+
 class ScriptConditionParser(DaemonTestCase):
     """The parser of a script condition has the restrictions and the parse error handling of the profile parser."""
 
@@ -4405,7 +4415,7 @@ class ScriptConditionParser(DaemonTestCase):
                 self.assertEqual(self.daemon.workers(), workers)
 
     def test_deep_backend_condition(self):
-        """Up to 1024 levels of brackets and negations work; a deeper condition makes the profile invalid."""
+        """1000 levels of brackets or of negations work; a much deeper condition makes the profile invalid."""
         workers = self.daemon.workers()
         for condition, expected in (("(" * 1000 + "user == bob" + ")" * 1000, ("PASS_ADD", ["priv-lvl=15"])),
                                     ("!" * 1000 + "(user == bob)", ("PASS_ADD", ["priv-lvl=15"])),
@@ -4417,6 +4427,35 @@ class ScriptConditionParser(DaemonTestCase):
                 r = self.author("bob")
                 self.assertEqual((r.status_name, r.args), expected, r)
                 self.assertEqual(self.daemon.workers(), workers)
+
+    def test_deep_backend_condition_without_brackets(self):
+        """A condition that starts with "!" has the same depth limit; before, the worker stopped (stack overflow)."""
+        workers = self.daemon.workers()
+        for condition, expected in ([("!" * COND_DEPTH_MAX + "user == bob", ("PASS_ADD", ["priv-lvl=15"]))]
+                                    + [(condition, ("FAIL", [])) for condition in DEEP_CONDITIONS]):
+            with self.subTest(condition=condition[:24], length=len(condition)):
+                script = "if %s { set priv-lvl = 15 permit } permit" % condition
+                Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ profile { script { %s } } }" % script}})
+                r = self.author("bob")
+                self.assertEqual((r.status_name, r.args), expected, r)
+                self.assertEqual(self.daemon.workers(), workers)
+
+    def test_deep_configuration_condition(self):
+        """In the configuration file, a too deep condition is a parse error; before, the parser stopped (stack overflow)."""
+        rule = "\truleset {\n\t\trule { script { if %s { permit } } }\n\t}\n"
+        module = Stub.module(script="\t\tscript in { if %s { set $$RESULT = NAK } }")
+        for name, body in (("ruleset", BACKEND + rule), ("mavis module", module + BACKEND + PERMIT)):
+            user = "$$USER ==" if name == "mavis module" else "user =="
+            for condition in ["!" * 100000 + "user == bob"] + list(DEEP_CONDITIONS):
+                with self.subTest(name=name, condition=condition[:24], length=len(condition)):
+                    path = self.scratch_file("deep.cfg", config.render(body=body % condition.replace("user ==", user)))
+                    code, out = parse_only(path)
+                    self.assertEqual(code, 78, out[-2000:])
+                    self.assertIn("Condition nested too deeply.", out)
+            with self.subTest(name=name, condition="at the limit"):
+                path = self.scratch_file("deep.cfg", config.render(body=body % ("!" * COND_DEPTH_MAX + user + " bob")))
+                code, out = parse_only(path)
+                self.assertEqual(code, 0, out[-2000:])
 
     def test_configuration_condition(self):
         """In the configuration file, a condition can include a file and replaces ${VAR}."""

@@ -16,7 +16,7 @@ from tactest import GROUP_DB, LINUX, DaemonTestCase, Stub, config, crypto, featu
 from tactest.daemon import parse_only
 from tactest.tacacs import (AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
                             VERSION_ONE, Packet)
-from test_mavis import REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET
+from test_mavis import COND_DEPTH_MAX, DEEP_CONDITIONS, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET
 from test_process import DoneMessagesWaitForSpawnd, RetiringWorkerTests
 
 TAC_PLUS = os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK)
@@ -238,6 +238,48 @@ class BareExclmark(TacPlusTestCase):
                 code, out = parse_only(path, program="tac_plus")
                 self.assertEqual(code, 78, out)
                 self.assertIn("Expected '=', but got '%s'" % name, out)
+
+
+class DeepCondition(TacPlusTestCase):
+    """A too deep script condition is a parse error; before, the parser stopped (stack overflow).
+
+    The tac_plus-ng counterpart is ScriptConditionParser in test_mavis.py.
+    """
+
+    CONFIG = None
+
+    def parse(self, condition):
+        condition = condition.replace("user == bob", "time == always").replace("user == alice", "time == always")
+        body = '\ttimespec = always { "* * * * *" }\n\tuser = u { service = shell { script = { if %s permit deny } } }\n' % condition
+        return parse_only(self.scratch_file("tac_plus.cfg", config.render(config.TAC_PLUS, body=body)), program="tac_plus")
+
+    def test_deep_condition(self):
+        for condition in ["!" * 100000 + "user == bob"] + list(DEEP_CONDITIONS):
+            with self.subTest(condition=condition[:24], length=len(condition)):
+                code, out = self.parse(condition)
+                self.assertEqual(code, 78, out[-2000:])
+                self.assertIn("Condition nested too deeply.", out)
+        code, out = self.parse("!" * COND_DEPTH_MAX + "user == bob")
+        self.assertEqual(code, 0, out[-2000:])
+
+    def test_backend_profile(self):
+        """A too deep condition has the status of any profile that does not parse; the worker stays."""
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tuser backend = mavis\n\tpap backend = mavis\n")
+        stub = Stub(d)
+        workers = d.workers()
+
+        def pap(user, script):
+            # a new user for each step: tac_plus answers a known user from its cache
+            stub.set(users={user: {"password": "pw", "profile": "{ service = shell { script = { %s deny } } }" % script}})
+            return self.connect(d).pap(user, "pw").status_name
+
+        parse_error = pap("bogus", "bogus")
+        self.assertNotEqual(parse_error, "PASS")
+        self.assertEqual(pap("limit", "if %s permit" % ("!" * COND_DEPTH_MAX + "user == limit")), "PASS")
+        for i, condition in enumerate(DEEP_CONDITIONS):
+            with self.subTest(condition=condition[:24], length=len(condition)):
+                self.assertEqual(pap("deep%d" % i, "if %s permit" % condition), parse_error)
+                self.assertEqual(d.workers(), workers)
 
 
 class SessionIdsFarApart(TacPlusTestCase):

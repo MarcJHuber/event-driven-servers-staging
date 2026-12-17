@@ -6051,25 +6051,27 @@ static void free_regex(void *p)
     regfree(p);
 }
 
-static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, tac_realm *realm, tac_user *user)
+static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, tac_realm *realm, tac_user *user, int depth)
 {
     struct mavis_cond *m, *p = NULL;
 
+    if (depth > COND_DEPTH_MAX)
+	parse_error(sym, "Condition nested too deeply.");
     switch (sym->code) {
     case S_leftbra:
 	sym_get(sym);
-	m = mavis_cond_add(mavis_cond_new(sym, mem, S_or), mem, tac_script_cond_parse_r(sym, mem, realm, user));
+	m = mavis_cond_add(mavis_cond_new(sym, mem, S_or), mem, tac_script_cond_parse_r(sym, mem, realm, user, depth + 1));
 	if (sym->code == S_and)
 	    m->type = S_and;
 	while (sym->code == S_and || sym->code == S_or) {
 	    sym_get(sym);
-	    m = mavis_cond_add(m, mem, tac_script_cond_parse_r(sym, mem, realm, user));
+	    m = mavis_cond_add(m, mem, tac_script_cond_parse_r(sym, mem, realm, user, depth + 1));
 	}
 	parse(sym, S_rightbra);
 	return m;
     case S_exclmark:
 	sym_get(sym);
-	m = mavis_cond_add(mavis_cond_new(sym, mem, S_exclmark), mem, tac_script_cond_parse_r(sym, mem, realm, user));
+	m = mavis_cond_add(mavis_cond_new(sym, mem, S_exclmark), mem, tac_script_cond_parse_r(sym, mem, realm, user, depth + 1));
 	return m;
     case S_acl:
 	m = mavis_cond_new(sym, mem, S_acl);
@@ -6459,13 +6461,13 @@ static struct mavis_cond *tac_script_cond_parse(struct sym *sym, mem_t *mem, tac
 {
     struct sym *cond_sym = NULL;
     if (sym_normalize_cond_start(sym, &cond_sym)) {
-	struct mavis_cond *m = tac_script_cond_parse_r(cond_sym, mem, realm, user);
+	struct mavis_cond *m = tac_script_cond_parse_r(cond_sym, mem, realm, user, 0);
 	report(NULL, LOG_DEBUG, DEBUG_PARSE_FLAG, "normalized condition: %s", cond_sym->in);
 	sym_child_free(cond_sym);
 	mavis_cond_optimize(&m, mem);	//FIXME
 	return m;
     }
-    return tac_script_cond_parse_r(sym, mem, realm, user);
+    return tac_script_cond_parse_r(sym, mem, realm, user, 0);
 }
 
 static int tac_script_cond_eval_res(tac_session *session, struct mavis_cond *m, int res)

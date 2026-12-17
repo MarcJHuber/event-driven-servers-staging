@@ -498,6 +498,8 @@ size_t ememcpy(char *, char *, size_t, size_t);
 
 int sym_normalize_cond_start(struct sym *, struct sym **);
 void sym_child_free(struct sym *);
+// the condition parsers recurse at most this many levels
+#define COND_DEPTH_MAX 4096
 
 #define REGEX_POSIX_SIZE_MAX 1000
 #define REGEX_POSIX_BUDGET (4 * REGEX_POSIX_SIZE_MAX * REGEX_POSIX_SIZE_MAX)

@@ -5024,26 +5024,28 @@ static struct mavis_cond *tac_script_cond_new(tac_user * u, enum token type)
     return m;
 }
 
-static struct mavis_cond *tac_script_cond_parse_r(tac_user * u, struct sym *sym)
+static struct mavis_cond *tac_script_cond_parse_r(tac_user * u, struct sym *sym, int depth)
 {
     struct mavis_cond *m, *p = NULL;
     mem_t *mem = u ? u->mem : NULL;
 
+    if (depth > COND_DEPTH_MAX)
+	parse_error(sym, "Condition nested too deeply.");
     switch (sym->code) {
     case S_leftbra:
 	tac_sym_get(sym);
-	m = tac_script_cond_add(u, tac_script_cond_new(u, S_or), tac_script_cond_parse_r(u, sym));
+	m = tac_script_cond_add(u, tac_script_cond_new(u, S_or), tac_script_cond_parse_r(u, sym, depth + 1));
 	if (sym->code == S_and)
 	    m->type = S_and;
 	while (sym->code == S_and || sym->code == S_or) {
 	    tac_sym_get(sym);
-	    m = tac_script_cond_add(u, m, tac_script_cond_parse_r(u, sym));
+	    m = tac_script_cond_add(u, m, tac_script_cond_parse_r(u, sym, depth + 1));
 	}
 	parse(sym, S_rightbra);
 	return m;
     case S_exclmark:
 	tac_sym_get(sym);
-	m = tac_script_cond_add(u, tac_script_cond_new(u, S_exclmark), tac_script_cond_parse_r(u, sym));
+	m = tac_script_cond_add(u, tac_script_cond_new(u, S_exclmark), tac_script_cond_parse_r(u, sym, depth + 1));
 	return m;
     case S_eof:
 	parse_error(sym, "EOF unexpected");
@@ -5225,12 +5227,12 @@ static struct mavis_cond *tac_script_cond_parse(tac_user * u, struct sym *sym)
 {
     struct sym *cond_sym = NULL;
     if (sym_normalize_cond_start(sym, &cond_sym)) {
-	struct mavis_cond *m = tac_script_cond_parse_r(u, cond_sym);
+	struct mavis_cond *m = tac_script_cond_parse_r(u, cond_sym, 0);
 	sym_child_free(cond_sym);
 	tac_script_cond_optimize(u, &m);
 	return m;
     }
-    return tac_script_cond_parse_r(u, sym);
+    return tac_script_cond_parse_r(u, sym, 0);
 }
 
 static int tac_script_cond_eval(tac_session * session, char *cmd, struct mavis_cond *m)

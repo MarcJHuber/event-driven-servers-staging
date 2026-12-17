@@ -2266,9 +2266,6 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 	enum token prev = S_unknown;
 #define EC_MAX 1024
 	int e[EC_MAX], ec = 0;
-	// nesting of brackets and negations: the condition parsers recurse for each level
-#define COND_DEPTH_MAX 1024
-	int depth = 0, db[COND_DEPTH_MAX + 2] = { 0 };
 
 	sym_get(sym);		// S_leftbra
 
@@ -2289,7 +2286,6 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		*b++ = '&';
 		*b++ = ' ';
 		*b++ = '(';
-		depth = db[bc];
 		prev = sym->code;
 		sym_get(sym);
 		continue;
@@ -2302,13 +2298,10 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		*b++ = ' ';
 		*b++ = '(';
 		*b++ = '(';
-		depth = db[bc];
 		prev = sym->code;
 		sym_get(sym);
 		continue;
 	    case S_leftbra:
-		if (++depth > COND_DEPTH_MAX)
-		    parse_error(sym, "Condition nested too deeply.");
 		if (prev == S_exclmark) {
 		    *b++ = '(';
 		    *b++ = '(';
@@ -2321,7 +2314,6 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		*b++ = '(';
 		*b++ = '(';
 		bc++;
-		db[bc] = depth;
 		prev = sym->code;
 		sym_get(sym);
 		continue;
@@ -2343,7 +2335,6 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		    bc = 0;
 		    continue;
 		}
-		depth = db[bc];
 		prev = sym->code;
 		sym_get(sym);
 		continue;
@@ -2355,10 +2346,6 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		break;
 	    case S_tilde:
 		sym->flag_parse_pcre = 1;
-		break;
-	    case S_exclmark:
-		if (++depth > COND_DEPTH_MAX)
-		    parse_error(sym, "Condition nested too deeply.");
 		break;
 	    case S_eof:
 		parse_error(sym, "EOF unexpected");
@@ -2395,25 +2382,27 @@ static struct mavis_cond *mavis_cond_parse_attr_lhs(struct sym *sym, mem_t *mem,
     return m;
 }
 
-static struct mavis_cond *mavis_cond_parse_r(struct sym *sym, mem_t *mem)
+static struct mavis_cond *mavis_cond_parse_r(struct sym *sym, mem_t *mem, int depth)
 {
     struct mavis_cond *m, *p = NULL;
 
+    if (depth > COND_DEPTH_MAX)
+	parse_error(sym, "Condition nested too deeply.");
     switch (sym->code) {
     case S_leftbra:
 	sym_get(sym);
-	m = mavis_cond_add(mavis_cond_new(sym, mem, S_or), mem, mavis_cond_parse_r(sym, mem));
+	m = mavis_cond_add(mavis_cond_new(sym, mem, S_or), mem, mavis_cond_parse_r(sym, mem, depth + 1));
 	if (sym->code == S_and)
 	    m->type = S_and;
 	while (sym->code == S_and || sym->code == S_or) {
 	    sym_get(sym);
-	    m = mavis_cond_add(m, mem, mavis_cond_parse_r(sym, mem));
+	    m = mavis_cond_add(m, mem, mavis_cond_parse_r(sym, mem, depth + 1));
 	}
 	parse(sym, S_rightbra);
 	return m;
     case S_exclmark:
 	sym_get(sym);
-	m = mavis_cond_add(mavis_cond_new(sym, mem, S_exclmark), mem, mavis_cond_parse_r(sym, mem));
+	m = mavis_cond_add(mavis_cond_new(sym, mem, S_exclmark), mem, mavis_cond_parse_r(sym, mem, depth + 1));
 	return m;
     case S_undef:
     case S_defined:{
@@ -2526,12 +2515,12 @@ struct mavis_cond *mavis_cond_parse(struct sym *sym, mem_t *mem)
 {
     struct sym *cond_sym = NULL;
     if (sym_normalize_cond_start(sym, &cond_sym)) {
-	struct mavis_cond *m = mavis_cond_parse_r(cond_sym, mem);
+	struct mavis_cond *m = mavis_cond_parse_r(cond_sym, mem, 0);
 	sym_child_free(cond_sym);
 	mavis_cond_optimize(&m, mem);
 	return m;
     }
-    return mavis_cond_parse_r(sym, mem);
+    return mavis_cond_parse_r(sym, mem, 0);
 }
 
 #ifdef WITH_PCRE2
