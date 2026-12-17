@@ -8,7 +8,6 @@
  */
 
 #include "headers.h"
-#include "misc/base64.h"
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
@@ -67,17 +66,11 @@ static void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 
 static void strrandom(char *s, int len)
 {
-    size_t i, bl = 4 * ((len + 2) / 3), tl = len + 8;
-    char *t = alloca(tl);
-    size_t j = sizeof(u_int) * bl;
-    size_t *b = alloca(j);
+    static const char c[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    int i;
 
-    for (i = 0; i < bl; i++)
-	b[i] = rand();
-
-    base64enc((char *) b, bl, t, &tl);
-
-    strncpy(s, t, len);
+    for (i = 0; i < len - 1; i++)
+	s[i] = c[rand() % (sizeof(c) - 1)];
     s[len - 1] = 0;
 }
 
