@@ -699,6 +699,45 @@ class UserLimitClose(DaemonTestCase):
         return replies(s, 1, 10.0) == {9}
 
 
+@unittest.skipUnless(LINUX, "SIGSTOP, the user count from the process title")
+@needs_loopback_net
+@needs_udp_diag
+class SingleProcessUserLimit(DaemonTestCase):
+    """"single process = yes": spawnd opens its listeners again when a user ends after the user limit.
+
+    In single-process mode no SCM_DONE came to spawnd, so it kept its listeners off after the limit: with
+    "overload = queue" no new client got a reply, and with "overload = close" spawnd dropped the datagrams of other
+    clients that waited in the queue of a UDP listener below the limit.
+    """
+
+    CONFIG = None
+
+    def after_the_limit(self, overload):
+        """A daemon whose two TACACS+ connections took both user slots and then ended."""
+        d = self.start_daemon(POLICY, udp=True, check=False,
+                              spawnd="\tsingle process = yes\n\toverload = %s\n\tspawn { users max = 2 }\n" % overload)
+        with d.connect() as c1, d.connect() as c2:
+            self.assertFalse(c1.pap("nobody", "x").ok)
+            self.assertFalse(c2.pap("nobody", "x").ok)
+        deadline = time.monotonic() + 5.0
+        while d.users() and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertEqual(d.users(), 0, "users after the end of the TACACS+ connections")
+        return d
+
+    def test_queue(self):
+        d = self.after_the_limit("queue")
+        s = udp_client(self, d)
+        s.send(access_request(1))
+        self.assertEqual(replies(s, 1, 5.0), {1})
+
+    def test_close(self):
+        d = self.after_the_limit("close")
+        b, c = udp_client(self, d), udp_client(self, d)
+        send_while_stopped(d.pid, [(b, access_request(1)), (c, access_request(2))])
+        self.assertEqual((replies(b, 1, 5.0), replies(c, 1, 5.0)), ({1}, {2}))
+
+
 @unittest.skipUnless(LINUX, "/proc")
 @needs_loopback_net
 class FloodFromOneClient(DaemonTestCase):

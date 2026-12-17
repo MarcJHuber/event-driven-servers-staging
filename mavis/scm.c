@@ -247,6 +247,9 @@ int fakescm_send_msg(int sock __attribute__((unused)), struct scm_data *sd, int 
     case SCM_UDPRETURN:	// single process: the worker gives it to spawnd in the same process
 	spawnd_udp_return((struct scm_data_udpreturn *) sd);
 	break;
+    case SCM_DONE:		// the worker counted the user down in common_data.users_cur, which spawnd shares
+	spawnd_resume_listeners();
+	break;
     case SCM_MAX:
 	common_data.users_max = common_data.users_max_total = ((struct scm_data *) sd)->count;
 	break;

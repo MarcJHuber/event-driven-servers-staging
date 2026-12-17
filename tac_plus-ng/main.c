@@ -258,7 +258,10 @@ static void users_inc(void)
 // Tell spawnd that a passed connection or datagram is done.
 static void users_done(void)
 {
-    if (ctx_spawnd && scm_send_done(ctx_spawnd->sock))
+    if (common_data.singleprocess) {	// spawnd in this process opens its listeners again
+	struct scm_data sd = {.type = SCM_DONE,.count = 1 };
+	common_data.scm_send_msg(-1, &sd, -1);
+    } else if (ctx_spawnd && scm_send_done(ctx_spawnd->sock))
 	die_when_idle = 1;
     set_proctitle(die_when_idle ? ACCEPT_NEVER : ACCEPT_YES);
 }

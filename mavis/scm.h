@@ -65,6 +65,8 @@ struct scm_data_udpreturn {
 };
 
 void spawnd_udp_return(struct scm_data_udpreturn *);
+// Single process: the worker ended a user (SCM_DONE).
+void spawnd_resume_listeners(void);
 
 int scm_send_msg(int, struct scm_data *, int);
 // SCM_DONE (one user ended) and SCM_DYING. When the socket is full, they wait and a timer sends them. 0: sent or waiting, -1: spawnd is gone.
