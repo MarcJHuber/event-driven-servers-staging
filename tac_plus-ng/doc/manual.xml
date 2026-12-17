@@ -2542,8 +2542,10 @@ backend backendtacplus
         <literal>mavis cache timeout = 0</literal> (no cache), in all realms that use the backend.
         <literal>mavis noauthcache</literal> keeps the password that the user enters out of the cache, but not a password in the
         profile of an answer. Then also a login with an empty password does not start the password change dialog for a cached user.
-        The <literal>tacinfo_cache</literal> module keeps the successful INFO answers on disk. A password change does not remove them, and a
-        <literal>mavis cache timeout</literal> does not apply to them. Do not put a password into the profile of such an answer.</para>
+        The <literal>tacinfo_cache</literal> module keeps the successful INFO answers on disk. With the default <literal>hash</literal>,
+        it also writes a successful AUTH answer to the file that INFO reads. When the module sees an INFO or AUTH answer that asks the user to change the password, it removes that file.
+        A password change does not remove these answers, and a <literal>mavis cache timeout</literal> does not apply to them.
+        Do not put a password into the profile of an INFO or AUTH answer.</para>
     </section>
     <section>
       <title>Railroad Diagrams</title>
