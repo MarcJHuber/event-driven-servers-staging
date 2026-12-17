@@ -196,7 +196,7 @@ static void checksum_start(struct context *ctx, char *arg)
 
     if (!S_ISREG(st.st_mode))
 	reply(ctx, MSG_550_Not_plain_file);
-    else if ((ctx->ffn = open(t, O_RDONLY | O_LARGEFILE)) > -1) {
+    else if ((ctx->ffn = pickyopen(ctx, t, O_RDONLY | O_LARGEFILE, &st)) > -1) {
 	fcntl(ctx->ffn, F_SETFD, FD_CLOEXEC);
 	if (t != ctx->filename)
 	    strcpy(ctx->filename, t);

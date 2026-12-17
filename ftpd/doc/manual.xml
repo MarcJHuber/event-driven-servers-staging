@@ -1644,6 +1644,13 @@ binary-only acl binary = permit</screen>
                     for non-anonymous users</para>
                   </listitem>
                 </itemizedlist>
+                <para>The daemon applies this check to each component of
+              a path below the session root, also to the components above
+              the current directory. On a system without
+              <literal>O_PATH</literal> (for example macOS, OpenBSD and
+              NetBSD), the session user must have search permission on each
+              directory of the path. On OpenBSD and NetBSD, the session user
+              must also have read permission on each directory.</para>
               </entry>
             </row>
             <row>

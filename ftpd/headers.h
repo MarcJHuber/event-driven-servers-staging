@@ -235,7 +235,7 @@ struct buffer *buffer_reply(struct buffer *, char *, size_t);
 char *parsepath(struct context *, char *);
 char *buildpath(struct context *, char *);
 
-int check_incoming(struct context *, char *, u_int);
+int check_incoming(struct context *, char *, struct stat *, u_int);
 
 char *lookup_uid(struct context *, uid_t);
 char *lookup_gid(struct context *, gid_t);
@@ -276,7 +276,12 @@ int PCRE_exec(const char *, char *, size_t);
 
 int convstat(struct context *, struct stat *, char *);
 int pickystat(struct context *, struct stat *, char *);
-int pickystat_path(struct context *, struct stat *, char *);
+#define PICKY_FOLLOW	0	/* a permitted symlink as last component: its target */
+#define PICKY_NOFOLLOW	1	/* the last component itself, st describes its target */
+#define PICKY_PARENT	2	/* last component not checked, st describes its directory */
+int pickyat(struct context *, char *, int, struct stat *, char **);
+int pickyopen(struct context *, char *, int, struct stat *);
+int picky_chmod(int, char *, mode_t);
 
 void h_site_idle(struct context *, char *);
 void h_site_checkmethod(struct context *, char *);

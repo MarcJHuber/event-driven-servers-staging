@@ -115,33 +115,27 @@ char *buildpath(struct context *ctx, char *path)
     return t;
 }
 
-/* check_incoming: returns TRUE if valid upload path */
+/* check_incoming: returns TRUE if valid upload path, st describes its directory */
 
-int check_incoming(struct context *ctx, char *path, u_int mask)
+int check_incoming(struct context *ctx, char *path, struct stat *st, u_int mask)
 {
-    char *t;
-    struct stat st;
+    struct stat root;
     Debug((DEBUG_PATH, "  check_incoming %s\n", path));
-    Debug((DEBUG_PATH, "  test1 %d\n", ctx->incoming ? 1 : 0));
-    Debug((DEBUG_PATH, "  test2 %s\n", strrchr(path, '/')));
 
-    if (!ctx->incoming || !(t = strrchr(path, '/')) || regexec(ctx->incoming, path, 0, NULL, 0))
+    if (!ctx->incoming || !strchr(path, '/') || regexec(ctx->incoming, path, 0, NULL, 0))
 	return 0;
-    *t = 0;
+    // never the directory "/": its owner is not an upload directory owner
+    if (stat("/", &root) || (root.st_dev == st->st_dev && root.st_ino == st->st_ino))
+	return 0;
     Debug((DEBUG_PATH, "  regex passed"));
-    if (stat(path, &st)) {
-	*t = '/';
-	return 0;
-    }
-    *t = '/';
     UNUSED_RESULT(seteuid(0));
     setgroups(0, NULL);
-    UNUSED_RESULT(setegid(st.st_gid));
-    UNUSED_RESULT(seteuid(st.st_uid));
-    current_uid = st.st_uid;
-    current_gid = st.st_gid;
+    UNUSED_RESULT(setegid(st->st_gid));
+    UNUSED_RESULT(seteuid(st->st_uid));
+    current_uid = st->st_uid;
+    current_gid = st->st_gid;
     update_ids = -1;
-    ctx->umask = mask ? mask : (u_int) (~(st.st_mode & 0777) | 022);
+    ctx->umask = mask ? mask : (u_int) (~(st->st_mode & 0777) | 022);
     Debug((DEBUG_PATH, "  umask set to %.4o\n", ctx->umask));
     return -1;
 }

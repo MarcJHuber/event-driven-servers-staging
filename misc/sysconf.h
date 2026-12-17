@@ -168,25 +168,6 @@
 #define WITH_FLOCK_L_SYSID
 #endif
 /*******************************************************************************
- * Is dirfd() available?
- */
-#if defined(__linux__)
-#define WITH_DIRFD
-#endif
-#if defined(__sun__)
-#define WITH_DIRFD
-#if OSLEVEL < 0x050b0000	/* guessing, again */
-#if !defined(_POSIX_C_SOURCE) && !defined(_XOPEN_SOURCE)
-#define dirfd(A) A->dd_fd
-#else
-#define dirfd(A) A->d_fd
-#endif
-#endif
-#endif
-#if defined(__ANY_BSD__)
-#define WITH_DIRFD
-#endif
-/*******************************************************************************
  * IPv6 stuff
  */
 #if !defined(s6_addr32)

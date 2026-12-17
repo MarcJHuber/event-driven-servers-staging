@@ -352,7 +352,7 @@ static char *list_one(struct context *ctx, char *filename, enum list_mode mode, 
 
 	    if (S_ISDIR(st.st_mode)) {
 		if (ctx->anonymous) {
-		    if (check_incoming(ctx, filename, 077)) {
+		    if (check_incoming(ctx, filename, &st, 077)) {
 			*t++ = 'c';	/* file creation should succeed */
 			*t++ = 'm';	/* directory creation should succeed */
 		    }
@@ -536,6 +536,7 @@ static int list_dir(struct context *ctx, char *dirname, char *filter)
     DIR *dir;
     struct dirent *de;
     struct glob_pattern *g = NULL;
+    int fd, dfd, err;
 
     Debug((DEBUG_PROC, "+ %s(\"%s\", ...)\n", __func__, dirname));
 
@@ -549,16 +550,25 @@ static int list_dir(struct context *ctx, char *dirname, char *filter)
 
     ctx->pst_valid = 0;
 
-    if (pickystat(ctx, &ctx->pst, dirname)) {
+    if ((fd = pickyopen(ctx, dirname, O_RDONLY | O_DIRECTORY, &ctx->pst)) < 0) {
+	err = (errno == ENOENT || errno == ENOTDIR) ? errno : EPERM;
+	if (g)
+	    glob_free(g);
 	DebugOut(DEBUG_PROC);
-	return (errno == ENOENT ? ENOENT : EPERM);
+	return err;
     }
 
     ctx->pst_valid = 1;
 
-    if (!(dir = opendir(dirname))) {
-	Debug((DEBUG_PROC, "- %s: opendir failure\n", __func__));
-	return (errno == ENOTDIR ? ENOTDIR : EPERM);
+    // dfd stays open for list_dir_details()
+    if ((dfd = dup(fd)) < 0 || !(dir = fdopendir(fd))) {
+	if (dfd > -1)
+	    close(dfd);
+	close(fd);
+	if (g)
+	    glob_free(g);
+	Debug((DEBUG_PROC, "- %s: fdopendir failure\n", __func__));
+	return EPERM;
     }
 
     RB_tree_delete(ctx->filelist);
@@ -591,18 +601,13 @@ static int list_dir(struct context *ctx, char *dirname, char *filter)
     if (g)
 	glob_free(g);
 
+    closedir(dir);
     if (RB_empty(ctx->filelist)) {
-	closedir(dir);
+	close(dfd);
 	Debug((DEBUG_PROC, "- %s: no files\n", __func__));
 	return ENOENT;
     }
-#ifdef WITH_DIRFD
-    ctx->dirfn = dup(dirfd(dir));
-    closedir(dir);
-#else				/* WITH_DIRFD */
-    closedir(dir);
-    ctx->dirfn = open(dirname, O_RDONLY);
-#endif				/* WITH_DIRFD */
+    ctx->dirfn = dfd;
 
     fcntl(ctx->dirfn, F_SETFD, FD_CLOEXEC);
 

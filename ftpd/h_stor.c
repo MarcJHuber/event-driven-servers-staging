@@ -74,7 +74,7 @@ static void strrandom(char *s, int len)
     s[len - 1] = 0;
 }
 
-static int myopen(char *pathname, int flags, mode_t mode, int stou)
+static int myopen(int dirfd, char *pathname, int flags, mode_t mode, int stou)
 {
     if (stou) {
 	int fn, tries = 0;
@@ -84,7 +84,7 @@ static int myopen(char *pathname, int flags, mode_t mode, int stou)
 	    p -= 6;
 	    do {
 		strrandom(p, 6);
-		fn = open(pathname, flags, mode);
+		fn = openat(dirfd, pathname, flags, mode);
 		if (fn > -1)
 		    return fn;
 	    }
@@ -92,13 +92,13 @@ static int myopen(char *pathname, int flags, mode_t mode, int stou)
 	}
 	return -1;
     }
-    return open(pathname, flags, mode);
+    return openat(dirfd, pathname, flags, mode);
 }
 
 static void h_xstor(struct context *ctx, char *arg, int flags)
 {
-    char *t;
-    int f = -1;
+    char *t, *name;
+    int f = -1, dirfd = -1;
     struct stat st;
     int stou = 0;
     char tbuf[PATH_MAX + 13];
@@ -149,10 +149,12 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
     if (ctx->anonymous || stou)
 	flags |= O_EXCL;
 
-    if (t && (!ctx->anonymous || check_incoming(ctx, t, 077)) &&
-	!pickystat_path(ctx, &st, t) &&
-	(stat(t, &st), (f = myopen(t, O_RDWR | O_CREAT | O_LARGEFILE | O_NOFOLLOW | flags, ctx->chmod_filemask | (0644 & ~ctx->umask), stou)) > -1)) {
+    if (t && (dirfd = pickyat(ctx, t, PICKY_PARENT, &st, &name)) > -1 &&
+	(!ctx->anonymous || check_incoming(ctx, t, &st, 077)) &&
+	(st.st_size = 0, fstatat(dirfd, name, &st, 0),
+	 (f = myopen(dirfd, name, O_RDWR | O_CREAT | O_LARGEFILE | O_NOFOLLOW | flags, ctx->chmod_filemask | (0644 & ~ctx->umask), stou)) > -1)) {
 
+	close(dirfd);
 	fcntl(f, F_SETFD, FD_CLOEXEC);
 
 	ctx->quota_filesize_before_stor = st.st_size;
@@ -227,6 +229,8 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
 	    reply(ctx, MSG_451_unique_file_failure);
 	else
 	    reply(ctx, MSG_550_Permission_denied);
+	if (dirfd > -1)
+	    close(dirfd);
 	cleanup_data_reuse(ctx, ctx->dfn);
     }
 
