@@ -2,7 +2,7 @@ spawnd
 
 Marc Huber
 
-   $Id: d363e56ec48ad0aac4eb3e0534515b465f2b4d90 $
+   $Id: b70433a9c77d4bfbc617ba3541324ee155c21488 $
      __________________________________________________________
 
    Table of Contents
@@ -382,6 +382,9 @@ exec = /some/where/linux-2.3.35-i686/ftpd
      * overload = ( close | queue | reset)
        If the maximum number of users is reached, either close,
        reset or queue new connections. The latter is the default.
+       For a UDP listener, close drops the datagrams that wait and
+       the new datagrams, and queue keeps them until a user slot
+       is free.
      * tcp keepalive ( count | idle | interval ) = Number
        Sets various options for TCP keepalive probes, if supported
        by the operating system.
