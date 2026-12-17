@@ -5019,6 +5019,20 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
         with open(slapd.log, errors="replace") as f:
             self.assertNotIn("PASSMOD", f.read())
 
+    def test_utf8_with_a_latin1_stream_encoding(self):
+        """PYTHONIOENCODING=latin-1: the back-end reads UTF-8. zoë logs in with päss; the name qz 0xff gets no search."""
+        user, password = "zoë", "päss"
+        b64 = {k: base64.b64encode(v.encode()).decode() for k, v in (("user", user), ("password", password))}
+        zoe = (f"\ndn: uid=zoe,ou=people,{BASE}\nobjectClass: inetOrgPerson\nuid: zoe\nuid:: {b64['user']}\n"
+               f"cn: zoe\nsn: zoe\nuserPassword:: {b64['password']}\n")
+        slapd, d = self.start(ldif=zoe, PYTHONIOENCODING="latin-1")
+        with d.connect() as c:
+            self.assertEqual(c.pap(user, password).status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.pap(b"qz\xff", "x").status_name, "FAIL")
+        with open(slapd.log, errors="replace") as f:
+            self.assertNotIn("uid=qz", f.read())
+
     @unittest.skip("ldap3 takes no DN in an LDAP_HOSTS URL: the back-end exits at the start")
     def test_password_change_with_a_url_that_has_a_dn(self):
         pass

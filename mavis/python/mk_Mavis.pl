@@ -30,9 +30,10 @@ print <<EOT;
 
 import sys, os, re
 
-# the daemon gives the bytes of the client, which need not be UTF-8: each value keeps them, and the answer gives them back
-sys.stdin.reconfigure(errors="surrogateescape")
-sys.stdout.reconfigure(errors="surrogateescape")
+# the daemon gives the bytes of the client, which need not be UTF-8: each value keeps them, and the answer gives them back.
+# UTF-8 also with another locale or PYTHONIOENCODING: LDAP strings are UTF-8, and is_utf8() needs it.
+sys.stdin.reconfigure(encoding="utf-8", errors="surrogateescape")
+sys.stdout.reconfigure(encoding="utf-8", errors="surrogateescape")
 
 def is_utf8(value):
 	"""value (str) came as UTF-8 from the daemon."""
