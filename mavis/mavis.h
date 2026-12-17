@@ -342,7 +342,7 @@ struct sym {
     int pos;			/* current place in buf */
     u_int line:29;		/* current line number for parsing */
     u_int flag_parse_pcre:1;
-    u_int flag_prohibit_include:1;
+    u_int flag_prohibit_include:1;	/* no include and no "file =" form, for text from a backend */
     u_int flag_prohibit_envvar:1;	/* no ${VAR} in a string, for text from a backend */
     u_int quoted:1;
     u_int noescape:1;
@@ -369,6 +369,8 @@ void parse_error(struct sym *, char *, ...)
 void parse_error_continue(struct sym *, char *, ...)
     __attribute__((format(printf, 2, 3)));
 void parse_error_expect(struct sym *, ...);
+// a parse error if sym (at "include" or "file") may not name a local file
+void parse_check_local_file(struct sym *);
 enum token parse_permission(struct sym *);
 u_int parse_bool(struct sym *);
 void parse(struct sym *, enum token);

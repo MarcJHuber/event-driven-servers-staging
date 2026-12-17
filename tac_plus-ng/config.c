@@ -1064,6 +1064,7 @@ static int globerror(const char *epath, int eerrno)
 
 void glob_helper(struct sym *sym, void (*fun)(struct sym *, char *, void *), void *data)
 {
+    parse_check_local_file(sym);
     parse(sym, S_file);
     int flag = 0;
     file_is_optional = 0;
@@ -5430,6 +5431,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	    else if (fp->type == S_tls_peer_cert_rpk) {
 		EVP_PKEY *pubkey = NULL;
 		if (sym->code == S_file) {
+		    parse_check_local_file(sym);
 		    sym_get(sym);
 		    parse(sym, S_equal);
 		    char *path = confdir_strdup(sym->buf);
@@ -5824,7 +5826,7 @@ static void parse_net(struct sym *sym, tac_realm *r, tac_user *user, tac_net *pa
 	    continue;
 	case S_address:
 	    sym_get(sym);
-	    if (sym->code == S_file && !sym->flag_prohibit_include) {
+	    if (sym->code == S_file) {
 		struct parse_file_data data = { .ht = net->nettree, .net = net };
 		glob_helper(sym, (void (*)(struct sym *, char *, void *)) &parse_file, &data);
 	    } else {
