@@ -612,6 +612,47 @@ class Cache(DaemonTestCase):
         self.assertEqual([e["type"] for e in self.login_then_authorize(config.BASE)], ["INFO"])
 
 
+# argv[1]: "plain" for the framing of external, "mt" for external-mt; writes "<pid> <TACTYPE> <USER>" to argv[2] for each
+# request and answers ACK. A CHPW gets no answer while the file <argv[2]>.hold exists.
+RESTART_BACKEND = r"""
+import os, struct, sys, time
+
+def answer(lines):
+    av = dict(line.split(b" ", 1) for line in lines if b" " in line)
+    with open(sys.argv[2], "a") as f:
+        f.write("%d %s %s\n" % (os.getpid(), av.get(b"49", b"").decode(), av.get(b"4", b"").decode()))
+    while av.get(b"49") == b"CHPW" and os.path.exists(sys.argv[2] + ".hold"):
+        time.sleep(0.05)
+    av = {k: v for k, v in av.items() if k not in (b"8", b"50")}
+    av[b"6"] = b"ACK"
+    return b"".join(b"%s %s\n" % kv for kv in av.items())
+
+def exact(n):
+    buf = b""
+    while len(buf) < n:
+        part = os.read(0, n - len(buf))
+        if not part:
+            sys.exit(0)
+        buf += part
+    return buf
+
+if sys.argv[1] == "mt":
+    while True:
+        magic, length, _ = struct.unpack("!III", exact(12))
+        out = answer(exact(length).split(b"\n"))
+        os.write(1, struct.pack("!III", magic, len(out), 0) + out)
+else:
+    lines = []
+    for line in sys.stdin.buffer:
+        if line == b"=\n":
+            sys.stdout.buffer.write(answer(lines) + b"=0\n")
+            sys.stdout.buffer.flush()
+            lines = []
+        else:
+            lines.append(line.rstrip(b"\n"))
+"""
+
+
 class Stub2(Stub):
     """The stub of a second module of the same daemon, with its own scenario and journal."""
 
@@ -2605,6 +2646,64 @@ class CachedUserRealm(DaemonTestCase):
         self.assertEqual(self.change_leaves_a_later_module_queue(),
                          [("CHPW", "ACK_DOWN", "default"), ("AUTH", "ACK", "default"), ("INFO", "ACK", "default"),
                           ("AUTH", "ACK", "default")])
+
+    def restarted_child_gets_no_password_change_of_an_ended_session(self, module, framing, options=""):
+        backend = self.scratch_file("restart.py", RESTART_BACKEND)
+        journal = self.scratch_file("journal", "")
+        open(journal + ".hold", "w").close()
+        body = "\tmavis cache timeout = 120\n" + f"""
+\tmavis module = {module} {{
+\t\texec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" "{framing}" "{journal}"{options}
+\t}}
+""" + BACKEND.replace("login backend = mavis", "login backend = mavis chpass") + PERMIT
+        d = self.start_daemon(body, debug=DEBUG_MAVIS)
+
+        def entries():
+            with open(journal) as f:
+                return [line.split() for line in f]
+
+        with d.connect() as c:
+            change = c.session()
+            self.assertEqual(change.start(user="alice").status_name, "GETPASS")
+            self.assertEqual(change.cont("").status_name, "GETDATA")
+            self.assertIn(change.cont("apw").status_name, ("GETPASS", "GETDATA"))
+            self.assertIn(change.cont("new").status_name, ("GETPASS", "GETDATA"))
+            change.send(tacacs.Packet.authen_continue("new"))
+            deadline = time.monotonic() + 10
+            while not entries() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual([e[1:] for e in entries()], [["CHPW", "alice"]])
+        # the worker ends the session of alice before it answers this login
+        with d.connect() as probe:
+            self.assertTrue(probe.pap("tactest-generation-%d" % d.generation, "tactest").ok)
+        with d.connect() as c:
+            login = c.session()
+            self.assertEqual(login.start(user="carol").status_name, "GETPASS")
+            login.send(tacacs.Packet.authen_continue("cpw"))
+            # the module has this AUTH before the child ends; the child still has the change, so the AUTH waits
+            self.wait_for_debug(d, "looking for user carol in MAVIS backend", 1)
+            self.assertTrue(c.silent(0.2))
+            # the child ends before it can answer the change
+            d.baseline.forget(int(entries()[0][0]))
+            os.kill(int(entries()[0][0]), signal.SIGKILL)
+            os.unlink(journal + ".hold")
+            self.assertEqual(tacacs.AuthenReply(login.recv()).status_name, "PASS")
+        first = entries()[0][0]
+        self.assertEqual([e[1:] for e in entries() if e[0] != first], [["AUTH", "carol"]])
+        # no CHPW record stays: the second login of alice comes from the cache
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        self.assertEqual([e[1:] for e in entries() if e[0] != first], [["AUTH", "carol"], ["AUTH", "alice"]])
+
+    def test_restarted_external_child_gets_no_password_change_of_an_ended_session(self):
+        self.restarted_child_gets_no_password_change_of_an_ended_session(
+            "external", "plain", "\n\t\tchilds min = 1\n\t\tchilds max = 1")
+
+    @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "lib", "mavis", "libmavis_external-mt.so")),
+                         "configure builds external-mt only if it finds pthread")
+    def test_restarted_external_mt_child_gets_no_password_change_of_an_ended_session(self):
+        self.restarted_child_gets_no_password_change_of_an_ended_session("external-mt", "mt")
 
     def test_uncached_password_change_timeouts_leave_no_pending_records(self):
         state = {"password": b"apw", "drop": ("CHPW",)}

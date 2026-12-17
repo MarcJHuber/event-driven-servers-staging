@@ -2530,6 +2530,8 @@ backend backendtacplus
         The backend can finish a change that it has after the session disconnects.
         A change that waits for a free child process of an <literal>external</literal> module ends with the session.
         After the session ends, the <literal>remote</literal> module does not send a change again. It waits for the reply to the last copy until its timeout.
+        After the session ends, a new child process of an <literal>external</literal> or <literal>external-mt</literal> module does not get a change
+        when the child process that has it ends before it answers. The module then answers the change with a backend error.
         This also applies when an earlier module gives the change to the next module after the session ends.
         If the request times out, the outcome is unknown. The cache for that user stays disabled until the worker ends.</para>
     </section>
