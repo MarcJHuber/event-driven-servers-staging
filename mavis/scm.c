@@ -217,6 +217,9 @@ int scm_recv_msg(int sock, struct scm_data_accept *sd, size_t sd_len, int *fd)
 		fd_peek = -1;
 	    } else if (*fd < 0)
 		*fd = fd_peek;
+	    // a received fd does not have close-on-exec: exec'd processes (MAVIS back-ends, log commands) must not get it
+	    if (*fd > -1)
+		fcntl(*fd, F_SETFD, FD_CLOEXEC);
 	}
 	return 0;
     }

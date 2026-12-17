@@ -378,10 +378,10 @@ static void log_start_one(struct logfile *lf, struct context_logfile *deadctx)
 	    lf->ctx = new_context_logfile(NULL);
 	    lf->flag_sync = 1;
 	} else {
-	    cur = open(path, O_CREAT | O_WRONLY | O_APPEND, config.mask);
+	    cur = open(path, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, config.mask);
 	    if (cur < 0 && errno != EACCES) {
 		create_dirs(path);
-		cur = open(path, O_CREAT | O_WRONLY | O_APPEND, config.mask);
+		cur = open(path, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, config.mask);
 	    }
 	    if (cur > -1 && !lf->ctx) {
 		/* Reuse the failed context while reopening the same path, so

@@ -1944,6 +1944,7 @@ struct io_context *io_init()
     char *mech, *e;
     int i;
     struct rlimit rlim;
+    rlim_t cur_max = RLIM_INFINITY;
     struct io_context *io = Xcalloc(1, sizeof(struct io_context));
 
     Debug((DEBUG_PROC, "io_init\n"));
@@ -2085,8 +2086,8 @@ struct io_context *io_init()
 	mech_io_unregister = select_io_unregister;
 	mech_io_destroy = select_io_destroy;
 	mech_io_init = select_io_init;
-	if (rlim.rlim_max > FD_SETSIZE)
-	    rlim.rlim_max = FD_SETSIZE;
+	// the soft limit only: io_child_closefrom() closes the fds up to the hard limit
+	cur_max = FD_SETSIZE;
 	goto gotit;
     }
 #endif
@@ -2100,7 +2101,7 @@ struct io_context *io_init()
 	once++;
     }
 
-    rlim.rlim_cur = rlim.rlim_max;
+    rlim.rlim_cur = rlim.rlim_max < cur_max ? rlim.rlim_max : cur_max;
     setrlimit(RLIMIT_NOFILE, &rlim);
     getrlimit(RLIMIT_NOFILE, &rlim);
     io->nfds_limit = (int) rlim.rlim_cur;

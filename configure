@@ -807,6 +807,11 @@ if (exists $FOUND{"LIB-LDAP"} && !links("#include <ldap.h>\nint main(void) { int
 }
 check_for("LBER", "lber", "lber.h", "lber", undef);
 
+# io_child_closefrom() off Linux: the BSDs and Solaris have closefrom()
+$DEFS{'DEF'} .= " -DHAVE_CLOSEFROM"
+	if links("#include <stdlib.h>\n#include <unistd.h>\nint main(void) { closefrom(3); return 0; }\n",
+		"-Werror=implicit-function-declaration");
+
 $DEFS{"LIB_DL"} = "-ldl" if $sysname eq "linux";
 
 if ($sysname eq "sunos") {

@@ -227,10 +227,16 @@ static void free_iobufs(struct context *ctx)
     ctx->b_out_last = NULL;
 }
 
+static void drain_stderr(struct context *);
+
 #define HAVE_mavis_drop_in
 static void mavis_drop_in(mavis_ctx *mcx)
 {
     int i;
+
+    // no event loop reads the stderr pipe any more: log what is in it (an exec error) while argv[0] is set
+    if (mcx->ctx)
+	drain_stderr(mcx->ctx);
 
     free(mcx->path);
 
@@ -280,7 +286,18 @@ static void ctx_closed_stderr(struct context *ctx, int cur __attribute__((unused
 
 static void write_to_child(struct context *, int);
 static void start_query(struct context *, av_ctx *);
+static void read_err_from_child(struct context *, int);
 static int mavis_send_in(mavis_ctx *, av_ctx **);
+
+// Logs the stderr bytes of the child that are in the pipe, then closes it; fd_err is non-blocking
+static void drain_stderr(struct context *ctx)
+{
+    // 256 reads cover 1 MiB, the default largest pipe of an unprivileged process (Linux)
+    for (int i = 0; i < 256 && ctx->fd_err > -1; i++)
+	read_err_from_child(ctx, ctx->fd_err);
+    // no stderr bytes or state of this child go to the next one
+    ctx_closed_stderr(ctx, -1);
+}
 
 static void answer_query(mavis_ctx *mcx, struct query *q)
 {
@@ -320,8 +337,8 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 	    ctx->fd_out = -1;
 	}
 
-	// the next child reuses ctx: no stderr bytes or state of this child go to it
-	ctx_closed_stderr(ctx, -1);
+	// log what the child wrote to stderr before it ended (as an exec error); the next child reuses ctx
+	drain_stderr(ctx);
 
 	// the new child gets all live requests again, from the start of an empty queue
 	free_iobufs(ctx);
@@ -590,12 +607,15 @@ static int fork_ctx(mavis_ctx *mcx)
 	dup2(fi[0], 0);
 	dup2(fo[1], 1);
 	dup2(fe[1], 2);
+	// the back-end gets only 0, 1 and 2, also fds without close-on-exec that the worker inherited
+	io_child_closefrom(3);
 	if (mcx->env)
 	    execve(mcx->path, mcx->argv, mcx->env);
 	else
 	    execv(mcx->path, mcx->argv);
 
-	logerr("exec (%s) (%s:%d)", mcx->path, __FILE__, __LINE__);
+	// the worker logs each stderr line of the child; syslog() of the worker is not safe here
+	dprintf(2, "exec (%s): %s\n", mcx->path, strerror(errno));
 	exit(0);
     case -1:
 	logerr("fork (%s:%d)", __FILE__, __LINE__);

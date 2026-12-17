@@ -1615,8 +1615,8 @@ class DoneMessagesWaitForSpawnd:
                 self.skipTest("the socket to spawnd holds all %d messages" % self.USERS)
         d = self.start_daemon(body, spawnd="\tspawn { users max = %d }\n" % (2 * self.USERS), **kw)
         (worker,) = d.workers()
-        # the limit of spawnd, which the worker gets: the select backend (IO_POLL_MECHANISM=16) sets it to FD_SETSIZE
-        limit = resource.prlimit(worker, resource.RLIMIT_NOFILE)[1]
+        # the soft limit of the worker: the select backend (IO_POLL_MECHANISM=16) sets it to FD_SETSIZE
+        limit = resource.prlimit(worker, resource.RLIMIT_NOFILE)[0]
         if limit != resource.RLIM_INFINITY and limit < 4 * (self.USERS + 1):
             self.skipTest("the descriptor limit of the worker is %d, below %d" % (limit, 4 * (self.USERS + 1)))
         conns = []

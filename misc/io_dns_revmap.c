@@ -147,6 +147,9 @@ static ares_socket_t asocket(int domain, int type, int protocol, void *opaque)
 {
     struct io_dns_ctx *idc = (struct io_dns_ctx *) opaque;
     int fd = socket(domain, type, protocol);
+    // a MAVIS back-end that the worker starts while a query waits must not get the socket
+    if (fd > -1)
+	fcntl(fd, F_SETFD, FD_CLOEXEC);
 #if ARES_VERSION >= 0x012200
     // io_dns_init() sets ARES_SOCKFUNC_FLAG_NONBLOCKING
     if (fd > -1 && fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)) {

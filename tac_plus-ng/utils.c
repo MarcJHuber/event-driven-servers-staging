@@ -375,6 +375,8 @@ static void log_start(struct logfile *lf, struct context_logfile *deadctx)
 		tac_exit(EX_OSERR);
 	    case -1:
 		report(NULL, LOG_DEBUG, ~0, "fork (%s:%d): %s", __FILE__, __LINE__, strerror(errno));
+		close(fds[0]);
+		close(fds[1]);
 		break;
 	    default:
 		close(fds[0]);
@@ -395,10 +397,10 @@ static void log_start(struct logfile *lf, struct context_logfile *deadctx)
 	    lf->flag_sync = 1;
 	    openlog(lf->syslog_ident.txt, 0, lf->syslog_priority & ~7);
 	} else {
-	    cur = open(path, O_CREAT | O_WRONLY | O_APPEND, config.mask);
+	    cur = open(path, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, config.mask);
 	    if (cur < 0 && errno != EACCES) {
 		create_dirs(path);
-		cur = open(path, O_CREAT | O_WRONLY | O_APPEND, config.mask);
+		cur = open(path, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, config.mask);
 	    }
 	    if (cur > -1 && !lf->ctx) {
 		/* Reuse the failed context while reopening the same path, so
@@ -844,7 +846,7 @@ void parse_log(struct sym *sym, tac_realm *r)
 		}
 	    }
 	    if (lf->sock2 > -1)
-		fcntl(lf->sock, F_SETFD, fcntl(lf->sock2, F_GETFD, 0) | FD_CLOEXEC);
+		fcntl(lf->sock2, F_SETFD, fcntl(lf->sock2, F_GETFD, 0) | FD_CLOEXEC);
 	    if (ISAF(dst, AF_UNIX) && su_connect(lf->sock, &lf->syslog_dst)) {
 		report(NULL, LOG_DEBUG, ~0, "su_connect (%s:%d): %s", __FILE__, __LINE__, strerror(errno));
 		close(lf->sock);

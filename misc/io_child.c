@@ -10,10 +10,16 @@
 #include "misc/sysconf.h"
 
 #include <unistd.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <sysexits.h>
 #include <sys/types.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
+#ifdef __linux__
+#include <dirent.h>
+#include <sys/syscall.h>
+#endif
 
 #include "misc/io_child.h"
 
@@ -101,4 +107,42 @@ void io_child_set(pid_t pid, void (*fun)(pid_t, void *, int), void *ctx)
 	l->fun = fun;
 	l->ctx = ctx;
     }
+}
+
+// Closes each fd from lowfd on, in a child before exec.
+void io_child_closefrom(int lowfd)
+{
+#ifdef __linux__
+    // not closefrom() of glibc: it aborts without close_range(2) (Linux before 5.9) and without /proc
+#ifdef SYS_close_range
+    if (!syscall(SYS_close_range, (unsigned int) lowfd, ~0U, 0))
+	return;
+#endif
+    DIR *dir = opendir("/proc/self/fd");
+    if (dir) {
+	struct dirent *de;
+	// readdir() gives NULL at the end and on an error; only an error sets errno
+	while ((errno = 0, de = readdir(dir))) {
+	    int fd = atoi(de->d_name);
+	    if (fd >= lowfd && fd != dirfd(dir))
+		close(fd);
+	}
+	int failed = errno;
+	closedir(dir);
+	if (!failed)
+	    return;
+    }
+#elif defined(HAVE_CLOSEFROM)
+    closefrom(lowfd);
+    return;
+#endif
+    long max = sysconf(_SC_OPEN_MAX);
+    if (max < 0)
+	max = getdtablesize();
+    struct rlimit rlim;
+    // an fd above the soft limit stays open when the limit went down after the fd was opened (select in io_init())
+    if (!getrlimit(RLIMIT_NOFILE, &rlim) && rlim.rlim_max != RLIM_INFINITY && rlim.rlim_max > (rlim_t) max)
+	max = (long) rlim.rlim_max;
+    for (long fd = lowfd; fd < max; fd++)
+	close((int) fd);
 }
