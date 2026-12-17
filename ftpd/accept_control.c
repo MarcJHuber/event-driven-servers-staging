@@ -106,13 +106,14 @@ void accept_control_raw(int s, struct scm_data_accept *sd)
 	Debug((DEBUG_NET, "- %s: getsockname failure\n", __func__));
 	return;
     }
-#ifdef WITH_DNS
-    if (idc)
-	io_dns_add(idc, &ctx->sa_c_remote, set_reverse, ctx);
-#endif				/* WITH_DNS */
-
     su_ptoh(&ctx->sa_c_remote, &ctx->in6_remote);
     su_ptoh(&ctx->sa_c_local, &ctx->in6_local);
+
+#ifdef WITH_DNS
+    // io_dns_add_addr() asks for the in-addr.arpa name of an IPv4-mapped address
+    if (idc)
+	io_dns_add_addr(idc, &ctx->in6_remote, set_reverse, ctx);
+#endif				/* WITH_DNS */
 
     acl_calc(ctx);
 
