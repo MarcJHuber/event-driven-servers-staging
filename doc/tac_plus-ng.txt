@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 924db3262120db3b53c9dd7e6780ef9d8adf93ba $
+   $Id: b1159722c724b54747bf64f53624bffbec99089a $
      __________________________________________________________
 
    Table of Contents
@@ -1520,6 +1520,11 @@ login backend = mavis chalresp noecho
        first retrieve the users' profile from the back-end and
        then authenticate the user based on information eventually
        found there.
+       In an MSCH reply, PASSWORD can contain a hexadecimal NT
+       password hash. Use the prefix hashhash: when the value is
+       PasswordHashHash, the MD4 hash of the NT password hash. The
+       mavis_tacplus-ng_ntlmauth.pl adapter sets this prefix for
+       the session key from Samba.
        This directive implies user backend = mavis.
      * mavis modulemodule { ... }
        Load MAVIS module module. See the MAVIS documentation for
