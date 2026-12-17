@@ -136,8 +136,8 @@ class RadiusUdp(DaemonTestCase):
 
     def test_access_accept_lists_the_reply_attributes(self):
         self.assertEqual(self.client("-m", "authc", "-u", "alice", "-p", "alicepw"),
-                         ["authc ack", "Reply-Message=first", "Reply-Message=second", "Login-TCP-Port=2323",
-                          "Message-Authenticator=..."])
+                         ["authc ack", "Message-Authenticator=...", "Reply-Message=first", "Reply-Message=second",
+                          "Login-TCP-Port=2323"])
 
     def test_accounting_response_lists_no_attributes(self):
         self.assertEqual(self.client("-m", "acct", "-u", "alice", "Acct-Status-Type=Start"),
@@ -202,7 +202,8 @@ class RadiusVendorFormat(DaemonTestCase):
                 self.assertEqual(lines[0], mode + " ack", lines)
                 if mode == "authc":
                     # the reply decoder reads the same formats
-                    self.assertEqual(lines[1:4], ["Short:Short-Reply=s", "Wide:Wide-Reply=w", "Long:Long-Reply=l"])
+                    self.assertEqual(lines[1:5], ["Message-Authenticator=...", "Short:Short-Reply=s", "Wide:Wide-Reply=w",
+                                                  "Long:Long-Reply=l"])
                 self.daemon.wait_log("radargs", " " + (logged or attribute) + " ", offset=offset)
 
     def test_format_2_1(self):
@@ -291,8 +292,8 @@ class RadiusDtlsPskDefaultCiphers(DaemonTestCase):
 	}
 """ % PSK_KEY + POLICY
 
-    ACCEPT = ["authc ack", "Reply-Message=first", "Reply-Message=second", "Login-TCP-Port=2323",
-              "Message-Authenticator=..."]
+    ACCEPT = ["authc ack", "Message-Authenticator=...", "Reply-Message=first", "Reply-Message=second",
+              "Login-TCP-Port=2323"]
 
     def login(self, client):
         return run_tactester(self, self.daemon.tmp, self.daemon.address, self.daemon.ports["dtls"], "-m", "authc",

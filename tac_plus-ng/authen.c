@@ -2735,7 +2735,7 @@ int rad_add_mppe_policy(tac_session *session)
 	if (!rad_mppe_attr_present(session, attrs[i].type))
 	    need += 12;
 
-    /* Reserve the Message-Authenticator bytes new_rad_pak() appends for this
+    /* Reserve the Message-Authenticator bytes new_rad_pak() adds for this
        context; the defaults that will be added must fit together. */
     if (rd->data_len + need + rad_ma_reserve(session) > RADIUS_MAX_ATTRIBUTES)
 	return 0;
