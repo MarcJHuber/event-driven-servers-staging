@@ -31,18 +31,15 @@ static void spawnd_resume_listeners(void)
 	for (int i = 0; i < spawnd_data.listeners_max; i++)
 	    if (spawnd_data.listener_arr[i]->listen_backlog != spawnd_data.listener_arr[i]->overload_backlog)
 		listen(spawnd_data.listener_arr[i]->fn, spawnd_data.listener_arr[i]->listen_backlog);
-    switch (spawnd_data.overload) {
-    case S_queue:
-	for (int i = 0; i < spawnd_data.listeners_max; i++)
-	    io_set_i(spawnd_data.listener_arr[i]->io, spawnd_data.listener_arr[i]->fn);
-	break;
-    case S_reset:
+    if (spawnd_data.overload == S_reset) {
 	for (int i = 0; i < spawnd_data.listeners_max; i++)
 	    spawnd_bind_listener(spawnd_data.listener_arr[i], spawnd_data.listener_arr[i]->fn);
 	spawnd_exit_if_unbound();
-	break;
-    default:;
     }
+    // the listener input, or the timer of the datagrams that wait in the queue of a UDP listener
+    for (int i = 0; i < spawnd_data.listeners_max; i++)
+	if (spawnd_data.listener_arr[i]->fn > -1)
+	    spawnd_accepted_next(spawnd_data.listener_arr[i]);
 }
 
 // SCM_DYING retires a worker and releases the slots of its users.
@@ -171,15 +168,20 @@ int spawnd_spawn_child(pid_t * pidp)
 static void recv_childmsg(struct spawnd_context *ctx, int cur)
 {
     int max = -1;
-    struct scm_data_accept sd;
-    int result = common_data.scm_recv_msg(cur, &sd, sizeof(sd), NULL);
+    union {
+	struct scm_data_accept sd;
+	struct scm_data_udpreturn udpreturn;
+	u_char buf[sizeof(struct scm_data_udpreturn) + SCM_UDP_DATA_MAX];
+    } u;
+    struct scm_data_accept *sd = &u.sd;
+    int result = common_data.scm_recv_msg(cur, sd, sizeof(u), NULL);
 
     if (result)
 	spawnd_cleanup_internal(ctx, cur);
     else
-	switch (sd.type) {
+	switch (sd->type) {
 	case SCM_DONE:
-	    common_data.users_cur -= (((struct scm_data *) &sd))->count, ctx->use -= (((struct scm_data *) &sd))->count;
+	    common_data.users_cur -= ((struct scm_data *) sd)->count, ctx->use -= ((struct scm_data *) sd)->count;
 	    spawnd_resume_listeners();
 	    set_proctitle(ACCEPT);
 	    break;
@@ -195,7 +197,7 @@ static void recv_childmsg(struct spawnd_context *ctx, int cur)
 	    break;
 	case SCM_MAX:		// a worker sends it after it read the configuration
 	    spawnd_data.config_read = 1;
-	    max = (((struct scm_data *) &sd))->count;
+	    max = ((struct scm_data *) sd)->count;
 	    if (common_data.users_max > max) {
 		common_data.users_max = max;
 		logmsg("child limits maximum number of users to %d", common_data.users_max);
@@ -204,8 +206,11 @@ static void recv_childmsg(struct spawnd_context *ctx, int cur)
 	    break;
 	case SCM_KEEPALIVE:
 	    break;
+	case SCM_UDPRETURN:
+	    spawnd_udp_return(&u.udpreturn);
+	    break;
 	default:
-	    logmsg("Child used unknown message type %d", (int) sd.type);
+	    logmsg("Child used unknown message type %d", (int) sd->type);
 	}
 }
 

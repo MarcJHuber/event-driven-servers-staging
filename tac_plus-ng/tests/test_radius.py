@@ -1063,9 +1063,19 @@ class DroppedDatagram(DaemonTestCase):
             select.select([], [], [], 0.05)
         self.assertFalse(any(q for remote, q in self.udp_sockets(daemon) if remote is None), "spawnd did not read the datagrams")
 
+    def accepted_request(self, daemon):
+        """The address of a new client whose request gets an Access-Accept.
+
+        spawnd passes the datagrams of its queue in order: the datagrams before the request went to a worker.
+        """
+        c = self.radius(SECRET, daemon=daemon, source=NAS)
+        r = c.access_request("alice", "alicepw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        return c.sock.getsockname()
+
     def assertReplySocketsClosed(self, before, daemon):
-        """spawnd read every datagram, and of the reply sockets only those in before are left."""
-        self.wait_udp_listener_read(daemon)
+        """spawnd passed every datagram, and of the reply sockets only those in before and of a new client are left."""
+        before = before | {self.accepted_request(daemon)}
         deadline = time.monotonic() + 5.0
         while self.reply_sockets(daemon) - before and time.monotonic() < deadline:
             select.select([], [], [], 0.05)
@@ -1111,7 +1121,7 @@ class DroppedDatagram(DaemonTestCase):
         for _ in range(10):
             req = radius.Packet(radius.ACCESS_REQUEST, attributes=[(radius.USER_NAME, b"alice")])
             self.radius(SECRET, daemon=d, source=NAS).send_raw(req.encode())
-        # spawnd passes a datagram in the handler that reads it, so after this the datagrams are before the connection
+        # spawnd has read the datagrams; a datagram that it passes after the connection only opens a socket for a short time
         self.wait_udp_listener_read(d)
         # no RADIUS answer without a dictionary: a TACACS+ answer shows that the worker read its control socket
         with d.connect() as c:
@@ -1137,10 +1147,7 @@ class DroppedDatagram(DaemonTestCase):
         before = self.reply_sockets(d)
         for _ in range(6):
             self.bad(self.radius(SECRET, daemon=d, source=NAS))
-        # a datagram that comes while spawnd binds a reply socket goes to that socket: wait until they are gone
         self.assertReplySocketsClosed(before, d)
-        r = self.radius(SECRET, daemon=d, source=NAS).access_request("alice", "alicepw", message_authenticator=True)
-        self.assertEqual(r.code_name, "Access-Accept", r)
 
 
 @needs_loopback_net

@@ -173,15 +173,37 @@ struct udp_queue {
     struct scm_data_udp sd_udp; // must be last
 };
 
+static int listener_index(struct spawnd_context *ctx)
+{
+    for (int i = 0; i < spawnd_data.listeners_max; i++)
+	if (spawnd_data.listener_arr[i] == ctx)
+	    return i;
+    return -1;
+}
+
+// a datagram from remote_su for the workers; the caller sets local_su
+static struct udp_queue *new_udp_queue(struct spawnd_context *ctx, sockaddr_union *remote_su, void *data, size_t len)
+{
+    struct udp_queue *u = Xcalloc(1, sizeof(struct udp_queue) + len);
+    memcpy(&u->remote_su, remote_su, sizeof(sockaddr_union));
+    u->sd_udp.type = SCM_UDPDATA;
+    u->sd_udp.flags = ctx->sd_flags;
+    u->sd_udp.tls_versions = ctx->dtls_versions;
+    u->sd_udp.aaa_protocol = ctx->aaa_protocol;
+    memcpy(u->sd_udp.realm, ctx->tag, SCM_REALM_SIZE);
+    u->sd_udp.listener = listener_index(ctx);
+    u->sd_udp.data_len = (short) len;
+    memcpy(u->sd_udp.data, data, len);
+    return u;
+}
+
 static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, sockaddr_union *remote_su)
 {
     struct pollfd pollfd = { .fd = s, .events = POLLIN };
-    if ((poll(&pollfd, 1, 0) != 1) || !(pollfd.revents & POLLIN)) {
-	DebugOut(DEBUG_NET);
+    if ((poll(&pollfd, 1, 0) != 1) || !(pollfd.revents & POLLIN))
 	return NULL;
-    }
 
-    char buf[5000];
+    char buf[SCM_UDP_DATA_MAX];
     char cbuf[512];
 
     struct iovec iov = {
@@ -200,16 +222,10 @@ static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, s
     };
 
     ssize_t len = Recvmsg(s, &msg, 0);
-    if (len < 1) {
-	DebugOut(DEBUG_NET);
+    if (len < 1 || (msg.msg_flags & MSG_TRUNC))	// larger than a worker takes: dropped
 	return NULL;
-    }
 
-    struct udp_queue *u = Xcalloc(1, sizeof(struct udp_queue) + len);
-    memcpy(&u->remote_su, remote_su, sizeof(sockaddr_union));
-    u->sd_udp.data_len = len;
-    memcpy(&u->sd_udp.data, buf, len);
-
+    struct udp_queue *u = new_udp_queue(ctx, remote_su, buf, (size_t) len);
     u->local_su.sa.sa_family = remote_su->sa.sa_family;
 
     for (struct cmsghdr * cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
@@ -224,7 +240,7 @@ static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, s
 	}
 #elif defined(IP_RECVDSTADDR)
 	if (cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_RECVDSTADDR) {
-	    memcpy(&u->local_su->sin.sin_addr, CMSG_DATA(cmsg), 4);
+	    memcpy(&u->local_su.sin.sin_addr, CMSG_DATA(cmsg), 4);
 	    u->local_su.sa.sa_family = AF_INET;
 	    break;
 	}
@@ -245,12 +261,6 @@ static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, s
     }
     su_convert(&u->local_su, remote_su->sa.sa_family);
 
-    u->sd_udp.type = SCM_UDPDATA;
-    u->sd_udp.flags = ctx->sd_flags;
-    u->sd_udp.tls_versions = ctx->dtls_versions;
-    u->sd_udp.aaa_protocol = ctx->aaa_protocol;
-    memcpy(u->sd_udp.realm, ctx->tag, SCM_REALM_SIZE);
-
     switch (remote_su->sa.sa_family) {
 #ifdef AF_INET
     case AF_INET:
@@ -263,10 +273,19 @@ static struct udp_queue *read_udp_from_wire(struct spawnd_context *ctx, int s, s
 	break;
 #endif
     default:
-	DebugOut(DEBUG_NET);
+	free(u);
 	return NULL;
     }
     return u;
+}
+
+#define UDP_QUEUE_MAX 64		// datagrams that wait in the queue of a listener; more stay in the socket buffers
+
+static void udp_queue_append(struct spawnd_context *ctx, struct udp_queue *q)
+{
+    *ctx->udp_queue_tail = q;
+    ctx->udp_queue_tail = &q->next;
+    ctx->udp_queue_len++;
 }
 
 static struct udp_queue *read_udp(struct spawnd_context *ctx, int s, sockaddr_union *remote_su)
@@ -279,6 +298,7 @@ static struct udp_queue *read_udp(struct spawnd_context *ctx, int s, sockaddr_un
 	u->next = NULL;
 	if (!ctx->udp_queue_start)
 	    ctx->udp_queue_tail = &ctx->udp_queue_start;
+	ctx->udp_queue_len--;
 	memcpy(remote_su, &u->remote_su, sizeof(sockaddr_union));
 	return u;
     }
@@ -320,6 +340,9 @@ static int udp_queue_match(struct udp_queue *a, struct udp_queue *b)
 	    return 0;
 	if (memcmp(&a->local_su.sin6.sin6_addr, &b->local_su.sin6.sin6_addr, 16))
 	    return 0;
+	// the interface of a link-local address: the same addresses on two links are two clients
+	if (a->remote_su.sin6.sin6_scope_id != b->remote_su.sin6.sin6_scope_id || a->local_su.sin6.sin6_scope_id != b->local_su.sin6.sin6_scope_id)
+	    return 0;
 	return -1;
     default:
 	return 0;
@@ -335,9 +358,68 @@ static void free_udp_queue(struct udp_queue **q) {
     }
 }
 
-void spawnd_accepted(struct spawnd_context *ctx, int cur)
+// the timer reads the queue of a UDP listener; the listener input waits until the queue is empty
+void spawnd_accepted_next(struct spawnd_context *ctx)
 {
-    int s = -1, i, min, min_i, res, flags;
+    io_sched_del(common_data.io, ctx, (void *) spawnd_accepted);
+    if (!spawnd_data.listeners_inactive) {
+	if (ctx->udp_queue_start) {
+	    io_sched_add(common_data.io, ctx, (void *) spawnd_accepted, 0, 0);
+	    io_clr_i(common_data.io, ctx->fn);
+	} else {
+	    io_set_i(common_data.io, ctx->fn);
+	}
+    } else if (spawnd_data.overload == S_close && ctx->socktype == SOCK_DGRAM && ctx->fn > -1) {
+	free_udp_queue(&ctx->udp_queue_start);	// at the limit, spawnd drops the queued datagrams too
+	ctx->udp_queue_tail = &ctx->udp_queue_start;
+	ctx->udp_queue_len = 0;
+	io_set_i(common_data.io, ctx->fn);	// and spawnd_accepted() drops the new ones
+    }
+}
+
+// The kernel can give a datagram of another client to the reply socket after spawnd read it; the worker gives it back.
+void spawnd_udp_return(struct scm_data_udpreturn *r)
+{
+    if (r->listener < 0 || r->listener >= spawnd_data.listeners_max || r->data_len < 1 || r->data_len > SCM_UDP_DATA_MAX
+	|| r->remote.sa.sa_family != r->local.sa.sa_family)
+	return;
+    struct spawnd_context *ctx = spawnd_data.listener_arr[r->listener];
+    if (ctx->socktype != SOCK_DGRAM || ctx->udp_queue_len >= UDP_QUEUE_MAX)
+	return;
+    struct udp_queue *u = new_udp_queue(ctx, &r->remote, r->data, (size_t) r->data_len);
+    memcpy(&u->local_su, &r->local, sizeof(sockaddr_union));
+    udp_queue_append(ctx, u);
+    spawnd_accepted_next(ctx);
+}
+
+// the overload action for all listeners
+static void limit_reached(struct spawnd_context *ctx)
+{
+    logmsg("limit of %d concurrent users reached, %s new connections", common_data.users_cur, spawnd_data.overload_hint);
+    set_proctitle(ACCEPT_NO);
+    spawnd_data.listeners_inactive = -1;
+    for (int i = 0; i < spawnd_data.listeners_max; i++)
+	if (spawnd_data.listener_arr[i]->listen_backlog != spawnd_data.listener_arr[i]->overload_backlog)
+	    listen(spawnd_data.listener_arr[i]->fn, spawnd_data.listener_arr[i]->overload_backlog);
+    switch (spawnd_data.overload) {
+    case S_queue:
+	for (int i = 0; i < spawnd_data.listeners_max; i++)
+	    io_clr_i(ctx->io, spawnd_data.listener_arr[i]->fn);
+	break;
+    case S_reset:
+	for (int i = 0; i < spawnd_data.listeners_max; i++) {
+	    io_close(spawnd_data.listener_arr[i]->io, spawnd_data.listener_arr[i]->fn);
+	    spawnd_data.listener_arr[i]->fn = -1;
+	}
+	break;
+    default:
+	;
+    }
+}
+
+void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused)))
+{
+    int s = -1, min, min_i, res, flags;
     int one = 1;
     int iteration_cur = 0;
     struct in6_addr addr;
@@ -350,8 +432,18 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
     DebugIn(DEBUG_NET);
 
     if (ctx->socktype == SOCK_DGRAM) {
+	if (common_data.users_cur >= common_data.users_max_total) {	// another listener took the last slot
+	    if (!spawnd_data.listeners_inactive)	// "users max = 0": no context took the last slot
+		limit_reached(ctx);
+	    if (spawnd_data.overload == S_close && ctx->fn > -1)	// as for TCP: the datagram is dropped
+		free(read_udp(ctx, ctx->fn, &remote_su));
+	    spawnd_accepted_next(ctx);	// no timer; spawnd_resume_listeners() starts it again
+	    DebugOut(DEBUG_NET);
+	    return;
+	}
 	struct udp_queue *u = read_udp(ctx, ctx->fn, &remote_su);
 	if (!u) {
+	    spawnd_accepted_next(ctx);
 	    DebugOut(DEBUG_NET);
 	    return;
 	}
@@ -361,52 +453,53 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	s = socket(remote_su.sa.sa_family, SOCK_DGRAM, 0);
 	if (s < 0) {
 	    free(u);
+	    spawnd_accepted_next(ctx);
 	    DebugOut(DEBUG_NET);
 	    return;
 	}
+	setsockopts_udp(s);	// before su_bind(): BSD bind() checks SO_REUSEPORT of both sockets
 	// the reply socket must be in the VRF of the listener, or the reply leaves through the default VRF
 	if (spawnd_set_vrf(ctx, s, 1) || su_bind(s, &u->local_su) || su_connect(s, &remote_su)) {
 	    char buf[INET6_ADDRSTRLEN];
 	    logerr("UDP reply socket for %s (%s:%d)", su_ntoa(&remote_su, buf, (socklen_t) sizeof(buf)), __FILE__, __LINE__);
 	    close(s);
 	    free(u);
+	    spawnd_accepted_next(ctx);
 	    DebugOut(DEBUG_NET);
 	    return;
 	}
-	setsockopts_udp(s);
 
+	// read the listener (also in a call of the timer, cur = -1) and the new socket s
 	sockaddr_union remote_su_tmp;
-
-	for (int i = 0; i < 32; i++) {
-	    struct udp_queue *q = read_udp_from_wire(ctx, cur, &remote_su_tmp);
+	for (int i = 0; i < 32 && ctx->udp_queue_len < UDP_QUEUE_MAX; i++) {
+	    struct udp_queue *q = read_udp_from_wire(ctx, ctx->fn, &remote_su_tmp);
 	    if (!q)
 		break;
-	    *ctx->udp_queue_tail = q;
-	    ctx->udp_queue_tail = &q->next;
+	    udp_queue_append(ctx, q);
 	}
-	for (int i = 0; i < 32; i++) {
+	for (int i = 0; i < 32 && ctx->udp_queue_len < UDP_QUEUE_MAX; i++) {
 	    struct udp_queue *q = read_udp_from_wire(ctx, s, &remote_su_tmp);
 	    if (!q)
 		break;
-	    *ctx->udp_queue_tail = q;
-	    ctx->udp_queue_tail = &q->next;
+	    memcpy(&q->local_su, &u->local_su, sizeof(sockaddr_union));	// s has no IP_PKTINFO: it is bound to this address
+	    udp_queue_append(ctx, q);
 	}
-
 	// incoming queue is filled, build out queue;
-	struct udp_queue *prev_nomatch = NULL;
-	for (struct udp_queue *q = ctx->udp_queue_start; q; q = q->next) {
-	    if (udp_queue_match(u, q)) {
-		u->sd_udp.more++;
-		q->sd_udp.type = SCM_UDPDATA_MORE;
-		if (prev_nomatch)
-		    prev_nomatch->next = q->next;
-		else
-		    ctx->udp_queue_start = q->next;
-		*udp_queue_tail = q;
-		udp_queue_tail = &q->next;
-		q->next = NULL;
-	    } else
-		prev_nomatch = q;
+	for (struct udp_queue **qp = &ctx->udp_queue_start; *qp;) {
+	    struct udp_queue *q = *qp;
+	    if (!udp_queue_match(u, q)) {
+		qp = &q->next;
+		continue;
+	    }
+	    *qp = q->next;
+	    if (!*qp)
+		ctx->udp_queue_tail = qp;
+	    ctx->udp_queue_len--;
+	    u->sd_udp.more++;
+	    q->sd_udp.type = SCM_UDPDATA_MORE;
+	    q->next = NULL;
+	    *udp_queue_tail = q;
+	    udp_queue_tail = &q->next;
 	}
     } else {
 	socklen_t remote_su_len = (socklen_t) sizeof(remote_su);
@@ -623,6 +716,7 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 		    if (s > -1)
 			close(s);
 		    free_udp_queue(&udp_queue_start);
+		    spawnd_accepted_next(ctx);
 		    DebugOut(DEBUG_NET);
 		    return;
 		}
@@ -640,40 +734,11 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	spawnd_data.server_arr[min_i]->use++, common_data.users_cur++;
     }
 
-    if (common_data.users_cur == common_data.users_max_total) {
-	logmsg("limit of %d concurrent users reached, %s new connections", common_data.users_cur, spawnd_data.overload_hint);
-	set_proctitle(ACCEPT_NO);
-	spawnd_data.listeners_inactive = -1;
-	for (i = 0; i < spawnd_data.listeners_max; i++)
-	    if (spawnd_data.listener_arr[i]->listen_backlog != spawnd_data.listener_arr[i]->overload_backlog)
-		listen(spawnd_data.listener_arr[i]->fn, spawnd_data.listener_arr[i]->overload_backlog);
-	switch (spawnd_data.overload) {
-	case S_queue:
-	    for (i = 0; i < spawnd_data.listeners_max; i++)
-		io_clr_i(ctx->io, spawnd_data.listener_arr[i]->fn);
-	    break;
-	case S_reset:
-	    for (i = 0; i < spawnd_data.listeners_max; i++) {
-		io_close(spawnd_data.listener_arr[i]->io, spawnd_data.listener_arr[i]->fn);
-		spawnd_data.listener_arr[i]->fn = -1;
-	    }
-	    break;
-	default:
-	    ;
-	}
-
-    } else
+    if (common_data.users_cur == common_data.users_max_total)
+	limit_reached(ctx);
+    else
 	set_proctitle(ACCEPT);
 
-    io_sched_del(common_data.io, ctx, (void *) spawnd_accepted);
-    if (!spawnd_data.listeners_inactive) {
-	if (ctx->udp_queue_start) {
-	    io_sched_add(common_data.io, ctx, (void *) spawnd_accepted, 0, 0);
-	    io_clr_i(common_data.io, ctx->fn);
-	} else {
-	    io_set_i(common_data.io, ctx->fn);
-	}
-    }
-
+    spawnd_accepted_next(ctx);
     DebugOut(DEBUG_NET);
 }
