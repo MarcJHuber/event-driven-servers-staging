@@ -486,6 +486,32 @@ def all_processes():
     return out
 
 
+# a kernel without CONFIG_PROC_CHILDREN has no children files: then children() reads the stat file of every process
+PROC_CHILDREN = LINUX and os.path.exists("/proc/%d/task/%d/children" % (os.getpid(), os.getpid()))
+
+
+def children(pid):
+    """{pid: proc_stat()} of the children of pid that are not gone (Linux)."""
+    if not PROC_CHILDREN:
+        return {p: st for p, st in all_processes().items() if st[1] == pid}
+    try:
+        tasks = os.listdir("/proc/%d/task" % pid)
+    except OSError:
+        return {}
+    out = {}
+    for tid in tasks:
+        try:
+            with open("/proc/%d/task/%s/children" % (pid, tid)) as f:
+                pids = [int(p) for p in f.read().split()]
+        except OSError:
+            continue
+        for p in pids:
+            st = proc_stat(p)
+            if st and st[1] == pid:
+                out[p] = st
+    return out
+
+
 def tcp_table(pid):
     """{socket inode: (local port, state)} of the network namespace of pid."""
     out = {}
@@ -1025,12 +1051,11 @@ class Daemon:
         """{pid: starttime} of all live descendants of the master (Linux only)."""
         if not LINUX or self.proc is None:
             return {}
-        procs = all_processes()
-        out, todo = {}, [self.pid]
+        out, seen, todo = {}, set(), [self.pid]
         while todo:
-            parent = todo.pop()
-            for pid, (state, ppid, start, _) in procs.items():
-                if ppid == parent and pid not in out:
+            for pid, (state, _, start, _) in children(todo.pop()).items():
+                if pid not in seen:
+                    seen.add(pid)
                     if state not in ("Z", "X"):
                         out[pid] = start
                     todo.append(pid)
@@ -1046,8 +1071,8 @@ class Daemon:
             return {}
         exe = os.path.realpath(binary(self.program))
         out = {}
-        for pid, st in all_processes().items():
-            if st[1] == self.pid and st[0] not in ("Z", "X"):
+        for pid, st in children(self.pid).items():
+            if st[0] not in ("Z", "X"):
                 try:
                     if os.path.realpath("/proc/%d/exe" % pid) == exe:
                         out[pid] = st[2]

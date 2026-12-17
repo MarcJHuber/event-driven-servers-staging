@@ -1243,6 +1243,32 @@ class BsdListeners(unittest.TestCase):
 
 
 @unittest.skipUnless(LINUX, "process state from /proc")
+class Children(unittest.TestCase):
+    """children() finds the same processes as a look at every process of /proc."""
+
+    def test_child_of_a_thread(self):
+        """Each thread has its own children file: a child that a second thread started is in the file of that thread."""
+        if not LINUX:
+            self.skipTest("children() reads /proc")
+        started, done, procs = threading.Event(), threading.Event(), []
+
+        def start_child():
+            procs.append(subprocess.Popen(["sleep", "30"]))
+            started.set()
+            done.wait(30)
+        t = threading.Thread(target=start_child)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(done.set)
+        self.assertTrue(started.wait(10))
+        self.addCleanup(procs[0].wait)
+        self.addCleanup(procs[0].kill)
+        found = daemon.children(os.getpid())
+        self.assertIn(procs[0].pid, found)
+        scan = {p: st for p, st in daemon.all_processes().items() if st[1] == os.getpid()}
+        self.assertEqual(found.keys(), scan.keys())
+
+
 class Sigstop(unittest.TestCase):
     """sigstop() returns only when the process is stopped, and fails for a process that is gone."""
 
