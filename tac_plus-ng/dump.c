@@ -307,7 +307,7 @@ void dump_nas_pak(tac_session *session, int bogus)
 		if (session->debug & DEBUG_USERINPUT_FLAG) {
 		    p = (char *) cont + TAC_AUTHEN_CONT_FIXED_FIELDS_SIZE;
 		    report_string(DEBPACK, "user_msg", p, ntohs(cont->user_msg_len));
-		    p += cont->user_msg_len;
+		    p += ntohs(cont->user_msg_len);
 		    report_string(DEBPACK, "user_data", p, ntohs(cont->user_data_len));
 		}
 	    }

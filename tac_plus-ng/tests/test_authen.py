@@ -30,6 +30,7 @@
 
 import os
 import re
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -93,6 +94,15 @@ class AsciiLogin(DaemonTestCase):
         self.assertTrue(c.silent(1.0), "the daemon answered an abort")
         self.assertTrue(self.connect().ascii_login("alice", "alicepw").ok)
 
+    def test_ascii_login_abort_logs_the_user_data(self):
+        """The abort log line shows the user data field also when the user message field is not empty."""
+        c = self.connect()
+        s = c.session()
+        self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+        s.cont(user_msg=b"m", data=b"abc", abort=True)
+        self.assertTrue(c.silent(1.0), "the daemon answered an abort")
+        self.wait_log("authentication", "aborted by request (abc)")
+
     def test_enable(self):
         r = self.connect().enable("enablepw", user="alice")
         self.assertEqual(r.statuses, ["GETPASS", "PASS"], r)
@@ -100,6 +110,56 @@ class AsciiLogin(DaemonTestCase):
     def test_enable_wrong_password_fails(self):
         r = self.connect().enable("wrong", user="alice")
         self.assertEqual(r.status_name, "FAIL", r)
+
+
+class AbortTrailingBytes(DaemonTestCase):
+    """bug compatibility = 8 accepts bytes after the last field; the abort log line must not show them."""
+
+    CONFIG = """
+	device trailing {
+		address = 127.0.0.13
+		key = tactest
+		bug compatibility = 8
+	}
+	user alice {
+		password login = clear alicepw
+	}
+	ruleset {
+		rule { script { permit } }
+	}
+"""
+
+    @needs_loopback_net
+    def test_abort_log_line_ends_at_the_user_data_field(self):
+        c = self.connect(source="127.0.0.13")
+        s = c.session()
+        self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+        body = struct.pack("!HHB", 0, 3, tacacs.CONTINUE_FLAG_ABORT) + b"abc" + b"TRAILER"
+        s.send(tacacs.Packet(tacacs.TYPE_AUTHEN, body))
+        self.assertTrue(c.silent(1.0), "the daemon answered an abort")
+        log = self.wait_log("authentication", "aborted by request")
+        self.assertIn("aborted by request (abc)", log)
+        self.assertNotIn("TRAILER", log)
+
+
+class ContinueDump(DaemonTestCase):
+    """debug = PACKET USERINPUT shows the user_data field of a CONTINUE from its real offset."""
+
+    CONFIG = None
+    DEBUG_PACKET = 1 << 5
+
+    def test_dump_shows_user_data_after_the_user_message(self):
+        d = self.start_daemon("\tdebug = PACKET USERINPUT\n" + USERS, debug=self.DEBUG_PACKET)
+        c = self.connect(daemon=d)
+        s = c.session()
+        self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+        s.cont(user_msg=b"m", data=b"abc", abort=True)
+        self.assertTrue(c.silent(1.0), "the daemon answered an abort")
+        self.wait_log("authentication", "aborted by request", daemon=d)
+        with open(d.stderr_path, errors="replace") as f:
+            out = f.read()
+        self.assertIn("user_msg (len: 1): m", out)
+        self.assertIn("user_data (len: 3): abc", out)
 
 
 class EnforcedEnableLogin(DaemonTestCase):
