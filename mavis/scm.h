@@ -11,8 +11,10 @@
 #ifndef __SCM_H__
 #define __SCM_H__
 
+#include "misc/net.h"
+
 enum scm_token { SCM_DONE = 0, SCM_KEEPALIVE, SCM_MAY_DIE, SCM_DYING, SCM_BAD_CFG, SCM_MAX,
-    SCM_ACCEPT, SCM_UDPDATA,
+    SCM_ACCEPT, SCM_UDPDATA, SCM_UDPDATA_MORE, SCM_UDPRETURN
 };
 
 struct scm_data {
@@ -36,14 +38,33 @@ struct scm_data_accept {
 };
 
 struct scm_data_udp {
+//----------------------------------------
+// keep this consistent to scm_data_accept
     enum scm_token type;
     u_int tls_versions;
     int aaa_protocol;
     u_int flags;
     char realm[SCM_REALM_SIZE];
+//----------------------------------------
+    short data_len;
+    short more;
+    int listener;		// the index of the spawnd listener; SCM_UDPRETURN gives it back
+    u_char data[] __attribute__((aligned(8)));
+};
+
+#define SCM_UDP_DATA_MAX 4096	// the largest datagram that spawnd passes (RFC 2865 3: the largest RADIUS packet)
+
+// To spawnd: a datagram of another client that came on the socket of a UDP client (spawnd_udp_return())
+struct scm_data_udpreturn {
+    enum scm_token type;
+    int listener;		// of the SCM_UDPDATA that brought the socket
+    sockaddr_union remote;	// the source of the datagram
+    sockaddr_union local;	// its destination: the address of that socket
     short data_len;
     u_char data[] __attribute__((aligned(8)));
 };
+
+void spawnd_udp_return(struct scm_data_udpreturn *);
 
 int scm_send_msg(int, struct scm_data *, int);
 // SCM_DONE (one user ended) and SCM_DYING. When the socket is full, they wait and a timer sends them. 0: sent or waiting, -1: spawnd is gone.

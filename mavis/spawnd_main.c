@@ -208,6 +208,7 @@ struct spawnd_context *spawnd_new_context(struct io_context *io)
     c->keepintvl = -1;
     c->keepcnt = -1;
     c->keepidle = -1;
+    c->udp_queue_tail = &c->udp_queue_start;
     return c;
 }
 
@@ -636,8 +637,13 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
     io_clr_cb_o(common_data.io, ctx->fn);
     io_set_cb_e(common_data.io, ctx->fn, (void *) spawnd_listener_error);
     io_set_cb_h(common_data.io, ctx->fn, (void *) spawnd_listener_error);
-    if (!spawnd_data.listeners_inactive || spawnd_data.overload != S_queue)
-	io_set_i(common_data.io, ctx->fn);
+    if (!spawnd_data.listeners_inactive || spawnd_data.overload != S_queue) {
+	if (ctx->udp_queue_start) {
+	    io_sched_add(common_data.io, ctx, (void *) spawnd_accepted, 0, 0);
+	} else {
+	    io_set_i(common_data.io, ctx->fn);
+	}
+    }
 
     DebugOut(DEBUG_NET);
 }

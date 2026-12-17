@@ -127,6 +127,9 @@ struct spawnd_context {
     enum token aaa_protocol;
     sockaddr_union sa;
     struct track_data track_data;
+    struct udp_queue *udp_queue_start;
+    struct udp_queue **udp_queue_tail;
+    int udp_queue_len;
 };
 
 void get_exec_path(char **, char *);
@@ -142,6 +145,7 @@ int spawnd_recv_msg(int, char **, int *);
 void spawnd_add_child(void);
 void spawnd_del_child(int);
 void spawnd_accepted(struct spawnd_context *, int);
+void spawnd_accepted_next(struct spawnd_context *);
 void spawnd_bind_listener(struct spawnd_context *, int);
 int spawnd_set_vrf(struct spawnd_context *, int, int);
 void spawnd_exit_if_unbound(void);

@@ -780,6 +780,14 @@ struct user_profile_cache {
     uint32_t serial;
 };
 
+struct inject_buffer {
+    size_t len;
+    size_t off;
+    struct inject_buffer *next;
+#define INJECT_BUF_SIZE 5000
+    u_char data[INJECT_BUF_SIZE];
+};
+
 struct context {
     int sock;			/* socket for this connection */
     io_context_t *io;
@@ -881,10 +889,9 @@ struct context {
     u_int id;
     u_int debug;
     u_long mavis_latency;
-#define INJECT_BUF_SIZE 5000
-    u_char *inject_buf;
-    size_t inject_len;
-    size_t inject_off;
+    struct inject_buffer *inject_buf;
+    sockaddr_union udp_peer;	// the client of a UDP context, as getpeername() gives it
+    int udp_listener;		// the spawnd listener of a UDP context, for SCM_UDPRETURN
     struct context *lru_prev;
     struct context *lru_next;
 };
@@ -1026,6 +1033,8 @@ int rad_get_password(tac_session * session, char **val, size_t *val_len);
 
 void rad_udp_inject(struct context *);
 ssize_t recv_inject(struct context *ctx, void *buf, size_t len, int flags, enum io_status *status);
+ssize_t recv_inject_datagram(struct context *ctx, void *buf, size_t len, enum io_status *status);
+size_t rad_datagram_request(const u_char *, size_t);
 
 void cleanup_session(tac_session *, int);
 void cleanse_string(char *);

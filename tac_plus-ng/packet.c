@@ -1609,71 +1609,130 @@ static int rad_eap_read(struct context *ctx, rad_pak_hdr *pak)
 }
 #endif				/* WITH_SSL */
 
+// a datagram from spawnd that rad_read() did not read yet
+static int inject_pending(struct context *ctx)
+{
+    return ctx->inject_buf && ctx->inject_buf->len > ctx->inject_buf->off;
+}
+
+static int rad_request_code(u_char code)
+{
+    return code == RADIUS_CODE_ACCESS_REQUEST || code == RADIUS_CODE_ACCOUNTING_REQUEST || code == RADIUS_CODE_STATUS_SERVER;
+}
+
+// the Length of the RADIUS request in a datagram, or 0; the octets after Length are padding (RFC 2865 3)
+size_t rad_datagram_request(const u_char *buf, size_t len)
+{
+    if (len < RADIUS_HDR_SIZE || !rad_request_code(buf[0]))
+	return 0;
+    size_t length = (size_t) buf[2] << 8 | buf[3];
+    return (length < RADIUS_HDR_SIZE || length > len || length > RADIUS_MAX_PACKET) ? 0 : length;
+}
+
+// RADIUS over UDP: one datagram is one packet. 0 if ctx->in holds it.
+static int rad_read_datagram(struct context *ctx)
+{
+    u_char buf[INJECT_BUF_SIZE];
+    size_t off = ctx->hdroff;	// tac_read() can have read the start of the first datagram
+    memcpy(buf, &ctx->hdr, off);
+    enum io_status status = io_status_ok;
+    ssize_t len = recv_inject_datagram(ctx, buf + off, sizeof(buf) - off, &status);
+    if (check_status(ctx, status))
+	return -1;
+    ctx->hdroff = 0;
+    size_t length = rad_datagram_request(buf, off + (size_t) len);
+    if (!length) {
+	if (inject_pending(ctx))	// no event of the socket comes for the next datagram from spawnd
+	    io_sched_add(ctx->io, ctx, (void *) rad_read, 0, 0);
+	return -1;
+    }
+    memcpy(&ctx->hdr, buf, RADIUS_HDR_SIZE);
+    ctx->hdroff = RADIUS_HDR_SIZE;
+    ctx->in = mem_alloc(ctx->mem, sizeof(tac_pak) + length - RADIUS_HDR_SIZE);
+    ctx->in->offset = ctx->in->length = length;
+    memcpy(&ctx->in->pak.rad, buf, length);
+    return 0;
+}
+
 void rad_read(struct context *ctx, int cur)
 {
     ssize_t len;
 
+    if (cur < 0) {		// from the io_sched_add() below; an event of the socket can have read the datagram first
+	io_sched_del(ctx->io, ctx, (void *) rad_read);
+	if (!inject_pending(ctx))
+	    return;
+    }
+
     ctx->last_io = io_now.tv_sec;
     context_lru_append(ctx);
 
-    if (ctx->hdroff != RADIUS_HDR_SIZE) {
+    if (ctx->udp
+#ifdef WITH_SSL
+	&& !ctx->tls
+#endif
+	) {
+	if (rad_read_datagram(ctx))
+	    return;
+    } else {
+	if (ctx->hdroff != RADIUS_HDR_SIZE) {
+	    enum io_status status = io_status_ok;
+#ifdef WITH_SSL
+	    update_bio(ctx);
+	    if (ctx->tls)
+		len = io_SSL_read_ex(ctx->tls, &ctx->hdr.uchar + ctx->hdroff, RADIUS_HDR_SIZE - ctx->hdroff, ctx->io, cur, (void *) rad_read, &status);
+	    else
+#endif
+		len = recv_inject(ctx, &ctx->hdr.uchar + ctx->hdroff, RADIUS_HDR_SIZE - ctx->hdroff, 0, &status);
+
+	    if (check_status(ctx, status))
+		return;
+
+	    ctx->hdroff += len;
+	    if (ctx->hdroff != RADIUS_HDR_SIZE)
+		return;
+	}
+
+	if (!rad_request_code(ctx->hdr.rad.code)) {
+	    cleanup(ctx, cur);
+	    return;
+	}
+
+	int data_len = RADIUS_DATA_LEN(&ctx->hdr.rad);
+	if (data_len < 0 || (data_len > (int) (0xffff - RADIUS_HDR_SIZE))) {
+	    //report(NULL, LOG_ERR, ~0, "%s: Illegal data size: %u", ctx->device_addr_ascii.txt, data_len);
+	    cleanup(ctx, cur);
+	    return;
+	}
+
+	if (!ctx->in) {
+	    ctx->in = mem_alloc(ctx->mem, sizeof(tac_pak) + data_len);
+	    ctx->in->offset = RADIUS_HDR_SIZE;
+	    ctx->in->length = RADIUS_HDR_SIZE + data_len;
+	    memcpy(&ctx->in->pak.rad, &ctx->hdr, RADIUS_HDR_SIZE);
+	}
 	enum io_status status = io_status_ok;
 #ifdef WITH_SSL
 	update_bio(ctx);
 	if (ctx->tls)
-	    len = io_SSL_read_ex(ctx->tls, &ctx->hdr.uchar + ctx->hdroff, RADIUS_HDR_SIZE - ctx->hdroff, ctx->io, cur, (void *) rad_read, &status);
+	    len = io_SSL_read_ex(ctx->tls, &ctx->in->pak.uchar + ctx->in->offset, ctx->in->length - ctx->in->offset, ctx->io, cur, (void *) rad_read, &status);
 	else
 #endif
-	    len = recv_inject(ctx, &ctx->hdr.uchar + ctx->hdroff, RADIUS_HDR_SIZE - ctx->hdroff, 0, &status);
+	    len = recv_inject(ctx, &ctx->in->pak.uchar + ctx->in->offset, ctx->in->length - ctx->in->offset, 0, &status);
 
 	if (check_status(ctx, status))
 	    return;
 
-	ctx->hdroff += len;
-	if (ctx->hdroff != RADIUS_HDR_SIZE)
+	ctx->in->offset += len;
+	if (ctx->in->offset != ctx->in->length)
 	    return;
     }
 
-    switch (ctx->hdr.rad.code) {
-    case RADIUS_CODE_ACCESS_REQUEST:
-    case RADIUS_CODE_ACCOUNTING_REQUEST:
-    case RADIUS_CODE_STATUS_SERVER:
-	break;
-    default:
-	cleanup(ctx, cur);
-	return;
-    }
-
-    int data_len = RADIUS_DATA_LEN(&ctx->hdr.rad);
-    if (data_len < 0 || (data_len > (int) (0xffff - RADIUS_HDR_SIZE))) {
-	//report(NULL, LOG_ERR, ~0, "%s: Illegal data size: %u", ctx->device_addr_ascii.txt, data_len);
-	cleanup(ctx, cur);
-	return;
-    }
-
-    if (!ctx->in) {
-	ctx->in = mem_alloc(ctx->mem, sizeof(tac_pak) + data_len);
-	ctx->in->offset = RADIUS_HDR_SIZE;
-	ctx->in->length = RADIUS_HDR_SIZE + data_len;
-	memcpy(&ctx->in->pak.rad, &ctx->hdr, RADIUS_HDR_SIZE);
-    }
-    enum io_status status = io_status_ok;
-#ifdef WITH_SSL
-    update_bio(ctx);
-    if (ctx->tls)
-	len = io_SSL_read_ex(ctx->tls, &ctx->in->pak.uchar + ctx->in->offset, ctx->in->length - ctx->in->offset, ctx->io, cur, (void *) rad_read, &status);
-    else
-#endif
-	len = recv_inject(ctx, &ctx->in->pak.uchar + ctx->in->offset, ctx->in->length - ctx->in->offset, 0, &status);
-
-    if (check_status(ctx, status))
-	return;
-
-    ctx->in->offset += len;
-    if (ctx->in->offset != ctx->in->length)
-	return;
-
     rad_pak_hdr *pak = &ctx->in->pak.rad;
+
+    // the next datagram from spawnd: no event of the socket comes for it; cleanup() drops this timer
+    if (inject_pending(ctx))
+	io_sched_add(ctx->io, ctx, (void *) rad_read, 0, 0);
 
 #ifdef WITH_SSL
     if (ctx->udp_drain && (ctx->eap_hold_until < io_now.tv_sec || !(pak->code == RADIUS_CODE_ACCESS_REQUEST && eap_has_message(pak)))) {	// retiring: the client sends it again to a new worker
@@ -1890,7 +1949,7 @@ void cleanup_session(tac_session *session, int may_clean_ctx)
 	cleanse_string(session->password_new);
     mem_destroy(session->mem);
     mem_free(ctx->mem, &session);
-    if (((ctx->host->cleanup_when_idle == TRISTATE_YES) && may_clean_ctx)
+    if (((ctx->host->cleanup_when_idle == TRISTATE_YES) && may_clean_ctx && !inject_pending(ctx))	// queued requests first
 	&& (!ctx->single_connection_flag || (die_when_idle && !RB_first(ctx->sessions) && !RB_first(ctx->shellctxcache)))
 	&& ctx->eap_hold_until < io_now.tv_sec) {
 	if (ctx->out || ctx->delayed)	// pending output

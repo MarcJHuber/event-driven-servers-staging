@@ -751,8 +751,11 @@ id = tactester {
                              "-p", "alicepw", client=client, server="s")
 
     def test_access_accept(self):
-        # not radius.dtls with radius/1.1: with OpenSSL 4 it gets DTLS 1.3, where the daemon misses the request
-        for protocol, alpn in (("radius.tls", False), ("radius.tls", True), ("radius.dtls", False)):
+        # radius.dtls with radius/1.1 needs DTLS 1.3: a ClientHello in 2 datagrams, then encrypted records
+        cases = [("radius.tls", False), ("radius.tls", True), ("radius.dtls", False)]
+        if "dtls1.3" in features():
+            cases.append(("radius.dtls", True))
+        for protocol, alpn in cases:
             with self.subTest(protocol=protocol, alpn=alpn):
                 if protocol == "radius.dtls" and not tls.dtls_client_available():
                     self.skipTest("openssl has no DTLS 1.2")

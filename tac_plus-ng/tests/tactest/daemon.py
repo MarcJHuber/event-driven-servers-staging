@@ -563,20 +563,25 @@ def sock_diag(address, port, protocol):
     """udp_sockets() for the IP protocol number protocol."""
     found, parts = _sock_diag_dump(address, port, protocol)
     if parts <= 1:
-        return found
+        return [(remote, rqueue) for remote, rqueue, _ in found]
 
     def remotes(dump):     # the receive queue can change between two dumps, the sockets must not
-        return sorted((remote for remote, _ in dump), key=repr)
+        return sorted((remote for remote, *_ in dump), key=repr)
     for _ in range(10):     # the kernel let go of the lock between two parts: dump until two dumps agree
         again, _ = _sock_diag_dump(address, port, protocol)
         if remotes(again) == remotes(found):
-            return again
+            return [(remote, rqueue) for remote, rqueue, _ in again]
         found = again
     raise DaemonError("the sockets of port %d changed in each of 10 sock_diag dumps" % port)
 
 
+def udp_queues_by_inode(address, port):
+    """{inode: receive queue} of the UDP sockets on address and port, from one sock_diag dump (Linux)."""
+    return {inode: rqueue for _, rqueue, inode in _sock_diag_dump(address, port, socket.IPPROTO_UDP)[0]}
+
+
 def _sock_diag_dump(address, port, protocol):
-    """(sock_diag() list, number of recv() parts with sockets of the port) of one dump."""
+    """([(remote, receive queue, inode)], number of recv() parts with sockets of the port) of one dump."""
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
     size = 4 if family == socket.AF_INET else 16
     packed = socket.inet_pton(family, address)     # inet_ntop() gives one spelling of an IPv6 address only
@@ -602,10 +607,11 @@ def _sock_diag_dump(address, port, protocol):
                 src, dst = struct.unpack_from("16s16s", data, offset + 24)
                 remote_port, = struct.unpack_from("!H", data, offset + 22)
                 rqueue, = struct.unpack_from("=I", data, offset + 72)
+                inode, = struct.unpack_from("=I", data, offset + 84)
                 listed = True
                 if src[:size] == packed:
                     remote = (socket.inet_ntop(family, dst[:size]), remote_port) if remote_port else None
-                    found.append((remote, rqueue))
+                    found.append((remote, rqueue, inode))
                 offset += (length + 3) & ~3
             parts += listed
 
