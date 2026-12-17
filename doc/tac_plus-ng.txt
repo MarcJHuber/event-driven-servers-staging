@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: b1159722c724b54747bf64f53624bffbec99089a $
+   $Id: 049ea8f5a4a382e63561bc9986204f9509134a60 $
      __________________________________________________________
 
    Table of Contents
@@ -2935,6 +2935,10 @@ password login = clear Ci5c0
        For MS-CHAP authentication, a cleartext password is
        required. Alternatively, a suitable MAVIS backend can be
        used.
+       The cleartext password must be valid UTF-8. The daemon
+       converts it to UTF-16LE for the NT hash. If the password is
+       not valid UTF-8, each MS-CHAP login of the user fails, and
+       the daemon logs an error.
      * password{ ... }
        This directive allows for nested specification of
        passwords. Example:
@@ -3856,6 +3860,12 @@ int async 1
 
    The build of ldapmavis-mt needs the libraries of OpenLDAP 2.5
    or later.
+
+   For an Active Directory password change, ldapmavis-mt converts
+   the old and the new password from UTF-8 to UTF-16LE
+   (unicodePwd). If the new password is not valid UTF-8, the
+   change fails with the message The password is not valid UTF-8.,
+   and the password on the server does not change.
 
    ldapmavis-mt does not read TLS_OPTIONS. It sets the TLS options
    of libldap from environment variables of the same names, e.g.
