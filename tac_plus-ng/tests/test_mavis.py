@@ -52,6 +52,7 @@ from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, Syslog, conf
                      needs_loopback_net, needs_syslog, prefix, run_with_group_db, syslog_outside, tacacs)
 from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers, scratch_dir
 from test_radius import DICTIONARY, NAS, SECRET
+from test_radius_callcheck import MAB_USER, mab
 from test_random import mschapv2_request
 
 BACKEND = """
@@ -2063,6 +2064,63 @@ class CachedUserRealm(DaemonTestCase):
         self.assertEqual(stub.count(), before)
         # the change expired the cache entry: the first login after it asked the backend
         self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "AUTH"])
+
+    def endpoint_and_password_change_daemon(self):
+        """A login and an endpoint with the same name: MAB_USER is also the MAC of the endpoint."""
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(2, 2)) + backend + PERMIT + f"""
+\tinclude = "{DICTIONARY}"
+\tendpoint backend = mavis
+\tendpoint 00:00:00:00:00:09 {{ }}
+\tdevice radius-nas {{ address = {NAS} radius.key = {SECRET} }}
+"""
+        d = self.start_daemon(body)
+        stub = Stub(d)
+        users = {MAB_USER: {"password": "apw", "new_password": "new", "profile": "{ }"}}
+        return d, stub, users
+
+    def send_password_change(self, c):
+        session = c.session()
+        self.assertEqual(session.start(user=MAB_USER).status_name, "GETPASS")
+        self.assertEqual(session.cont("").status_name, "GETDATA")
+        self.assertIn(session.cont("apw").status_name, ("GETPASS", "GETDATA"))
+        self.assertIn(session.cont("new").status_name, ("GETPASS", "GETDATA"))
+        session.send(tacacs.Packet.authen_continue("new"))
+        return session
+
+    @needs_loopback_net
+    def test_pending_password_change_does_not_suspend_the_endpoint_cache(self):
+        d, stub, users = self.endpoint_and_password_change_daemon()
+        stub.set(users=users, result={"MAB": "ACK"}, hold=1)
+        with d.connect() as c:
+            change = self.send_password_change(c)
+            self.wait_for_requests(stub, 1)
+            stub.set(users=users, result={"MAB": "ACK"})
+            for _ in range(2):
+                with d.radius(SECRET, tcp=True, source=NAS) as client:
+                    self.assertEqual(mab(client).code_name, "Access-Accept")
+            stub.release(1)
+            self.assertEqual(tacacs.AuthenReply(change.recv()).status_name, "PASS")
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()], [("CHPW", MAB_USER), ("MAB", MAB_USER)])
+
+    @needs_loopback_net
+    def test_finished_password_change_does_not_suspend_an_endpoint_answer(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        d, stub, users = self.endpoint_and_password_change_daemon()
+        stub.set(users=users, result={"MAB": "ACK"}, hold=1)
+        with d.radius(SECRET, tcp=True, source=NAS) as client, ThreadPoolExecutor(max_workers=1) as pool:
+            held = pool.submit(mab, client)
+            self.wait_for_requests(stub, 1)
+            stub.set(users=users, result={"MAB": "ACK"})
+            with d.connect() as c:
+                change = self.send_password_change(c)
+                self.assertEqual(tacacs.AuthenReply(change.recv()).status_name, "PASS")
+            stub.release(1)
+            self.assertEqual(held.result(timeout=10).code_name, "Access-Accept")
+        with d.radius(SECRET, tcp=True, source=NAS) as client:
+            self.assertEqual(mab(client).code_name, "Access-Accept")
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()], [("MAB", MAB_USER), ("CHPW", MAB_USER)])
 
     def remote_peer(self, state):
         import socket

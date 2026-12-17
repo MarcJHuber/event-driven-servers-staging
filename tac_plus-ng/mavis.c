@@ -69,10 +69,11 @@ static void mavis_unlink_user_request(tac_session *session)
     }
 }
 
+// an endpoint with the name of the user has no password: its requests stay valid
 static void mavis_mark_user_requests_stale(tac_realm *r, const str_t *username)
 {
     for (tac_session *s = r->mavis_user_requests; s; s = s->mavis_data->next)
-	if (s->username.len == username->len && !memcmp(s->username.txt, username->txt, username->len))
+	if (!s->is_callcheck && s->username.len == username->len && !memcmp(s->username.txt, username->txt, username->len))
 	    s->mavis_data->stale = 1;
 }
 
@@ -637,7 +638,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
 	// Keep the profile in the session while a password change is pending.
 	int caching_period = r->caching_period;
-	if (caching_period && (mustchange || stale || is_chal || mavis_chpw_pending(r, &session->username)))
+	if (caching_period && (mustchange || stale || is_chal || (!session->is_callcheck && mavis_chpw_pending(r, &session->username))))
 	    caching_period = 0;
 	int use_db = session->is_callcheck ? r->mavis_endpointdb : r->mavis_userdb;
 	if ((use_db == TRISTATE_YES) && (!u || u->dynamic)) {
