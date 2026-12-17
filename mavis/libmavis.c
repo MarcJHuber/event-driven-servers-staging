@@ -285,49 +285,46 @@ void av_set(av_ctx *ac, int av_attribute, char *av_value)
 	ac->arr[av_attribute] = NULL;
 }
 
+// The text on the heap: a back-end value may be larger than the stack; NULL (logged) if vsnprintf() fails
+static char *av_vformat(char *format, va_list ap)
+{
+    va_list aq;
+    va_copy(aq, ap);
+    int n = vsnprintf(NULL, 0, format, aq);
+    va_end(aq);
+    if (n < 0) {
+	logerr("vsnprintf (%s)", format);
+	return NULL;
+    }
+    size_t len = (size_t) n + 1;
+    char *s = Xcalloc(1, len);
+    vsnprintf(s, len, format, ap);
+    return s;
+}
+
+// A text that does not format unsets av_attribute
 void av_setf(av_ctx *ac, int av_attribute, char *format, ...)
 {
-    size_t len = 1024, nlen;
     va_list ap;
-    char *tmpbuf = alloca(len);
-
     va_start(ap, format);
-    nlen = vsnprintf(tmpbuf, len, format, ap);
+    char *s = av_vformat(format, ap);
     va_end(ap);
-    if (len <= nlen) {
-	tmpbuf = alloca(++nlen);
-	va_start(ap, format);
-	vsnprintf(tmpbuf, nlen, format, ap);
-	va_end(ap);
-    }
-    va_end(ap);
-    av_set(ac, av_attribute, tmpbuf);
+    av_set(ac, av_attribute, s);
+    free(s);
 }
 
 void av_add(av_ctx *ac, int av_attribute, char *separator, char *format, ...)
 {
-    if (!separator)
-	separator = "";
-    size_t len = 1024, nlen;
     va_list ap;
-    char *tmpbuf = alloca(len);
-
     va_start(ap, format);
-    nlen = vsnprintf(tmpbuf, len, format, ap);
-    va_end(ap);
-    if (len <= nlen) {
-	tmpbuf = alloca(++nlen);
-	va_start(ap, format);
-	vsnprintf(tmpbuf, nlen, format, ap);
-	va_end(ap);
-    }
+    char *s = av_vformat(format, ap);
     va_end(ap);
     char *val = av_get(ac, av_attribute);
-    if (val) {
-	av_setf(ac, av_attribute, "%s%s%s", val, separator, tmpbuf);
-    } else {
-	av_set(ac, av_attribute, tmpbuf);
-    }
+    if (s && val)
+	av_setf(ac, av_attribute, "%s%s%s", val, separator ? separator : "", s);
+    else
+	av_set(ac, av_attribute, s);
+    free(s);
 }
 
 // Append value as it is to the list in l
@@ -383,7 +380,7 @@ int av_add_quoted(av_ctx *ac, int av_attribute, char *value, size_t len)
     return 0;
 }
 
-// Append value to the list in av_attribute, on the heap (av_add() copies on the stack); blanks are an empty list
+// Append value to the list in av_attribute; blanks are an empty list
 void av_list_append(av_ctx *ac, int av_attribute, char *value)
 {
     char *old = av_get(ac, av_attribute);
