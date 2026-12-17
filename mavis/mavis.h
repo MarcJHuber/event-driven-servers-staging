@@ -380,6 +380,16 @@ int parse_int(struct sym *);
 u_int parse_uint(struct sym *);
 int parse_seconds(struct sym *);
 void sym_init(struct sym *);
+// the regex case state that sym_get() changes: a parse of backend text restores it at the end, also after a parse error
+struct regex_scope {
+    unsigned long long match_case;
+#ifdef WITH_PCRE2
+    int pcre_flags;
+#endif
+    int posix_flags;
+};
+struct regex_scope regex_scope_save(void);
+void regex_scope_restore(struct regex_scope *);
 void report_cfg_error(int, int, char *, ...)
     __attribute__((format(printf, 3, 4)));
 void parse_debug(struct sym *, u_int *);

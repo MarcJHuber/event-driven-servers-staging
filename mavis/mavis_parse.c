@@ -1285,6 +1285,24 @@ void sym_init(struct sym *sym)
     sym_get(sym);
 }
 
+struct regex_scope regex_scope_save(void)
+{
+    return (struct regex_scope) {.match_case = common_data.regex_match_case,
+#ifdef WITH_PCRE2
+	.pcre_flags = common_data.regex_pcre_flags,
+#endif
+	.posix_flags = common_data.regex_posix_flags };
+}
+
+void regex_scope_restore(struct regex_scope *scope)
+{
+    common_data.regex_match_case = scope->match_case;
+#ifdef WITH_PCRE2
+    common_data.regex_pcre_flags = scope->pcre_flags;
+#endif
+    common_data.regex_posix_flags = scope->posix_flags;
+}
+
 /* Single source of truth for whether a config message is emitted at all.
    The body below still decides *how* it is emitted (stderr vs syslog, debug
    vs error), but "whether" must only be defined here so the early-return
@@ -3418,11 +3436,7 @@ void mavis_setenv_parse(struct sym *sym, struct mavis_setenv **in, int *count)
     if (!alias) {
 	struct sym as_written = *sym;
 	// the braces that this read can meet change the regex case scope; the read of sym meets them again
-	unsigned long long regex_match_case = common_data.regex_match_case;
-#ifdef WITH_PCRE2
-	int regex_pcre_flags = common_data.regex_pcre_flags;
-#endif
-	int regex_posix_flags = common_data.regex_posix_flags;
+	struct regex_scope scope = regex_scope_save();
 	// an end of file in this read must not close the files of sym
 	as_written.next = NULL;
 	as_written.noescape = 1;
@@ -3447,11 +3461,7 @@ void mavis_setenv_parse(struct sym *sym, struct mavis_setenv **in, int *count)
 	    as_written = *outer;
 	    free(outer);
 	}
-	common_data.regex_match_case = regex_match_case;
-#ifdef WITH_PCRE2
-	common_data.regex_pcre_flags = regex_pcre_flags;
-#endif
-	common_data.regex_posix_flags = regex_posix_flags;
+	regex_scope_restore(&scope);
 	// a type 6 value can end with a backslash, so read it without escape processing
 	if (mavis_type6_decrypts(raw))
 	    sym->noescape = 1;

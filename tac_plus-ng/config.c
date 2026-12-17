@@ -3734,8 +3734,10 @@ static void parse_endpoint(struct sym *sym, tac_realm *r)
 
 int parse_host_profile(struct sym *sym, tac_realm *r, tac_host *host)
 {
+    struct regex_scope scope = regex_scope_save();
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
+	regex_scope_restore(&scope);
 	decrypt_free_values();
 	return -1;
     }
@@ -3746,13 +3748,16 @@ int parse_host_profile(struct sym *sym, tac_realm *r, tac_host *host)
     sym_get(sym);
     if (sym->code != S_eof)
 	parse_error_expect(sym, S_eof, S_unknown);
+    regex_scope_restore(&scope);
     return get_decrypt_values();
 }
 
 int parse_user_profile(struct sym *sym, tac_user *user)
 {
+    struct regex_scope scope = regex_scope_save();
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
+	regex_scope_restore(&scope);
 	decrypt_free_values();
 	return -1;
     }
@@ -3767,6 +3772,7 @@ int parse_user_profile(struct sym *sym, tac_user *user)
 
     if (sym->code != S_eof)
 	parse_error_expect(sym, S_openbra, S_eof, S_unknown);
+    regex_scope_restore(&scope);
     return get_decrypt_values();
 }
 
@@ -5708,8 +5714,10 @@ static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, t
 int parse_dacl_fmt(struct sym *sym, tac_session *session, tac_realm *r, char *s)
 {
     mem_t *mem = mem_create(M_LIST);
+    struct regex_scope scope = regex_scope_save();
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
+	regex_scope_restore(&scope);
 	mem_destroy(mem);
 	return -1;
     }
@@ -5717,6 +5725,7 @@ int parse_dacl_fmt(struct sym *sym, tac_session *session, tac_realm *r, char *s)
     sym->len = sym->tlen = strlen(s);
     sym_init(sym);
     struct rad_dacl *dacl = add_dacl(session->username.txt, session->username.len, sym, r, mem);
+    regex_scope_restore(&scope);
     if (r->caching_period) {
 	dacl->dynamic = io_now.tv_sec + r->caching_period;
 	RB_insert(r->dacls, dacl);

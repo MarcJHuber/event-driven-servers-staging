@@ -2670,6 +2670,83 @@ class ProfileMemberListAfterUnknownGroup(DaemonTestCase):
         self.assertEqual(self.daemon.workers(), workers)
 
 
+@needs_loopback_net
+class ProfileRegexCase(DaemonTestCase):
+    """"regex-match-case" in a MAVIS profile applies to that profile only, also when the profile has a parse error.
+
+    Before, a profile with a parse error left the regex flags changed for the next profiles on the worker. So
+    did the setting after the last block of a profile. The configuration matches case-sensitively; after such a
+    profile, the rule "^BOB$" of the profile of bob matched "bob".
+    """
+
+    UDP = True
+    TOP = "regex-match-case = yes"
+    CONFIG = RADIUS_NAS + Stub.module(childs=(1, 1)) + BACKEND + """
+	device mavis7 {
+		address = 127.0.0.7
+		mavis backend = yes
+	}
+""" + PERMIT
+    # Each probe user has a rule that sees one part of the state: the first regex of a profile is compiled before
+    # any "}" and reads the flags; after "{ }", a regex reads the flags that the "}" took from regex_match_case.
+    RULE = '{ profile { script { if (user =~ %s) { set priv-lvl = 15 permit } permit } } }'
+    PROBES = {"bob": RULE % '"^BOB$"', "ebob": "{ } " + RULE % '"^EBOB$"'}
+    if "pcre2" in features():
+        PROBES["pbob"] = RULE % "/^PBOB$/"
+    USERS = {name: {"password": "pw", "profile": profile} for user, profile in PROBES.items() for name in (user, user.upper())}
+
+    def author(self, user, **kw):
+        r = self.connect(**kw).author(user, ["service=shell", "cmd="])
+        return r.status_name, r.args
+
+    def assert_case_sensitive(self, after):
+        """After each call of after(), the next profile matches case-sensitively."""
+        for user in self.PROBES:
+            with self.subTest(probe=user):
+                after()
+                self.assertEqual(self.author(user), ("PASS_ADD", []))
+                self.assertEqual(self.author(user.upper()), ("PASS_ADD", ["priv-lvl=15"]))
+
+    def test_user_profile(self):
+        workers = self.daemon.workers()
+        in_profile = '{ regex-match-case = no profile { script { if (user =~ "^EVE$") { set priv-lvl = 15 permit } permit } } }'
+        for profile, expected in ((in_profile, ("PASS_ADD", ["priv-lvl=15"])),
+                                  ("{ regex-match-case = no profile { script { nonsense } } }", ("FAIL", [])),
+                                  ("{ profile { regex-match-case = no script { nonsense } } }", ("FAIL", [])),
+                                  ("{ profile { script { permit } } } regex-match-case = no", ("PASS_ADD", []))):
+            with self.subTest(profile=profile):
+                Stub(self.daemon).set(users=dict(self.USERS, eve={"password": "pw", "profile": profile}))
+                self.assert_case_sensitive(lambda: self.assertEqual(self.author("eve"), expected))
+        self.assertEqual(self.daemon.workers(), workers)
+
+    def test_host_profile(self):
+        workers = self.daemon.workers()
+        for profile, accepted in (("{ regex-match-case = no key = hostkey nonsense }", False),
+                                  ("{ key = hostkey } regex-match-case = no", True)):
+            with self.subTest(profile=profile):
+                Stub(self.daemon).set(users=self.USERS, hosts={"127.0.0.7": profile})
+
+                def host():
+                    if accepted:
+                        # a user without a MAVIS profile: no profile parse between the host profile and the probe
+                        r = self.connect(source="127.0.0.7", key="hostkey").pap("tactest-generation-%d" % self.daemon.generation,
+                                                                               "tactest")
+                        self.assertEqual(r.status_name, "PASS")
+                    else:
+                        self.assertRejected(source="127.0.0.7", key="hostkey", msg="the daemon accepted the host")
+                self.assert_case_sensitive(host)
+        self.assertEqual(self.daemon.workers(), workers)
+
+    def test_dacl(self):
+        workers = self.daemon.workers()
+        for dacl, code in (('{ regex-match-case = no data = "permit ip any any" nonsense }', "Access-Reject"),
+                           ('{ data = "permit ip any any" } regex-match-case = no', "Access-Accept")):
+            with self.subTest(dacl=dacl):
+                Stub(self.daemon).set(users=self.USERS, dacls={"demoacl": dacl})
+                self.assert_case_sensitive(lambda: self.assertEqual(download_dacl_at(self, None)[0], code))
+        self.assertEqual(self.daemon.workers(), workers)
+
+
 # "naskey" and "enablepw", encrypted with the type6-key "demo"
 NASKEY_6 = r"KIXTPG^HRJ]FIdaO\IN]fRbFKaTAAB"
 ENABLEPW_6 = r"JGRZhS_TGAab^`ZXC]XKadGG]ihdiNAAB"

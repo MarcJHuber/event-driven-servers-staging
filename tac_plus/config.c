@@ -1184,11 +1184,15 @@ tac_user *new_user(char *name, enum token type, tac_realm * r)
 
 int parse_user_profile(struct sym *sym, tac_user * user)
 {
+    struct regex_scope scope = regex_scope_save();
     sym->env_valid = 1;
-    if (setjmp(sym->env))
+    if (setjmp(sym->env)) {
+	regex_scope_restore(&scope);
 	return -1;
+    }
     sym_init(sym);
     parse_user_attr(sym, user, S_user);
+    regex_scope_restore(&scope);
     parse_user_final(user);
     return 0;
 }

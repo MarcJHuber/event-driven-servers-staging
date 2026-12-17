@@ -282,6 +282,34 @@ class DeepCondition(TacPlusTestCase):
                 self.assertEqual(d.workers(), workers)
 
 
+class ProfileRegexCase(TacPlusTestCase):
+    """"regex-match-case" in a backend profile applies to that profile only, also when the profile has a parse error.
+
+    The tac_plus-ng counterpart is ProfileRegexCase in test_mavis.py.
+    """
+
+    TOP = "regex-match-case = yes"
+    CONFIG = Stub.module(childs=(1, 1)) + "\tuser backend = mavis\n"
+    RULE = '{ service = shell { script = { if (user =~ "^%s$") permit deny } } }'
+
+    def test_profile_after_a_profile_that_sets_it(self):
+        stub = Stub(self.daemon)
+        workers = self.daemon.workers()
+        for i, (profile, status) in enumerate((("{ regex-match-case = no nonsense }", "ERROR"),
+                                               ("{ regex-match-case = no service = shell { nonsense } }", "ERROR"),
+                                               ("{ } regex-match-case = no", "FAIL"))):
+            with self.subTest(profile=profile):
+                # new users for each step: tac_plus answers a known user from its cache
+                bob, eve = "bob%d" % i, "eve%d" % i
+                stub.set(users={bob: {"password": "pw", "profile": self.RULE % bob.upper()},
+                                bob.upper(): {"password": "pw", "profile": self.RULE % bob.upper()},
+                                eve: {"password": "pw", "profile": profile}})
+                self.assertEqual(self.connect().author(eve, ["service=shell", "cmd="]).status_name, status)
+                self.assertEqual(self.connect().author(bob, ["service=shell", "cmd="]).status_name, "FAIL")
+                self.assertEqual(self.connect().author(bob.upper(), ["service=shell", "cmd="]).status_name, "PASS_ADD")
+                self.assertEqual(self.daemon.workers(), workers)
+
+
 class SessionIdsFarApart(TacPlusTestCase):
     """Sessions on one connection whose ids differ by more than 2^31: the session tree keeps them apart.
 
