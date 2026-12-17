@@ -4554,6 +4554,57 @@ class ScriptConditionParser(DaemonTestCase):
                 self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=%d" % level]), r)
 
 
+@unittest.skipUnless(LINUX, "processes are found through /proc")
+class ModuleScriptAtExit(DaemonTestCase):
+    """A worker that exits frees the script of its MAVIS module, with each type of condition.
+
+    Before, the worker stopped (SIGSEGV) when it freed a condition with "!", "&&" or "||" of an "eval".
+    """
+
+    CONFIG = None
+
+    def retire(self, **kw):
+        """A worker with each type of condition in an "eval" and in an "if" of a module script retires and exits."""
+        conditions = ["$$USER != x", "($$USER == x && $$PASSWORD == y)", '($$USER == x || !($$USER =~ "y"))',
+                      "($$USER == $$PASSWORD)", "($$USER == $$NOSUCHATTRIBUTE)", "(defined($$USER))", "(undef($$USER))",
+                      "(" + " || ".join("$$USER == u%d" % i for i in range(17)) + ")"]
+        if "pcre2" in features():
+            conditions.append("($$USER =~ /z/)")
+        script = "\n".join("\t\tscript in { eval %s }\n\t\tscript in { if %s { continue } }" % (c, c) for c in conditions)
+        # "retire limit = 1": the worker exits when its first user ends; a long "cleanup interval" keeps it until then
+        d = self.start_daemon("\tcleanup interval = 60\n\tretire limit = 1\n" + Stub.module(script=script) + PERMIT, **kw)
+        c = self.connect(daemon=d)
+        self.assertEqual(c.pap("tactest-generation-%d" % d.generation, "tactest").status_name, "PASS")
+        ((worker, start),) = d.workers().items()
+        if d.baseline:  # None for check=False
+            d.baseline.forget(worker)
+            d.baseline.forget_mavis_children()
+        c.close()
+        deadline = time.monotonic() + 10
+        while daemon_alive(worker, start) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(daemon_alive(worker, start), "the retired worker did not exit")
+        return d, worker
+
+    def test_retired_worker_exits(self):
+        d, _ = self.retire()
+        self.assertEqual(d.baseline.marker() + d.baseline.sanitizer(), [])
+
+    @unittest.skipUnless("address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build")
+    def test_conditions_freed(self):
+        """No condition of the script stays allocated: the condition of an "if" and the regex_t of "=~" too."""
+        with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "detect_leaks=1:fast_unwind_on_malloc=0"}):
+            d, worker = self.retire(check=False)
+        report = ""
+        for path in glob.glob(os.path.join(d.tmp, "*san.%d" % worker)):
+            with open(path) as f:
+                report += f.read()
+        # the configuration pools always leak: a complete, symbolized report has them
+        for text in ("ERROR: LeakSanitizer", " in main ", "SUMMARY: AddressSanitizer"):
+            self.assertIn(text, report)
+        self.assertEqual([b for b in re.split(r"\n(?=(?:Direct|Indirect) leak)", report) if " in mavis_cond_" in b], [])
+
+
 class ChallengeResponse(DaemonTestCase):
     """"login backend = mavis chalresp": the backend sends a challenge, the user answers it."""
 

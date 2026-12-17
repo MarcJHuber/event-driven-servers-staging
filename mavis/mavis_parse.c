@@ -2641,13 +2641,19 @@ static void mavis_cond_drop(struct mavis_cond **m)
     case S_and:
     case S_or:
     case S_exclmark:
-	for (int i = 0; i <= (*m)->m.n; i++)
+	for (int i = 0; i < (*m)->m.n; i++)
 	    mavis_cond_drop(&(*m)->m.e[i]);
+	free(*m);
+	*m = NULL;
+	return;
     case S_equal:
-	free((*m)->s.rhs);
+	// S_attr: rhs is the number of an attribute
+	if ((*m)->s.token != S_attr)
+	    free((*m)->s.rhs);
 	break;
     case S_regex:
 	regfree((*m)->s.rhs);
+	free((*m)->s.rhs);
 	break;
     case S_slash:
 #ifdef WITH_PCRE2
@@ -2669,6 +2675,7 @@ void mavis_script_drop(struct mavis_action **m)
     if (*m) {
 	switch ((*m)->code) {
 	case S_if:
+	    mavis_cond_drop(&(*m)->a.c);
 	    mavis_script_drop(&(*m)->b.a);
 	    mavis_script_drop(&(*m)->c.a);
 	    break;
