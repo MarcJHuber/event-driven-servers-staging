@@ -267,9 +267,10 @@ struct mavis_ctx {
 int mavis_method_add(mavis_ctx **, struct io_context *ctx, char *, char *);
 int mavis_init(mavis_ctx *, char *, char *);
 int mavis_cancel(mavis_ctx *, void *);
-// MAVIS_FINAL: the request waited in a queue and no backend will see it; MAVIS_DOWN: not found in a queue
+// MAVIS_FINAL: the request waited in a queue and no backend will see it; MAVIS_DOWN: no module removed it from a queue
 int mavis_unqueue(mavis_ctx *, void *);
-// a module with a queue exports this, found with dlsym(): struct mavis_ctx keeps its layout
+// a module with a queue or with retransmits exports this, found with dlsym(): struct mavis_ctx keeps its layout;
+// after MAVIS_DOWN, such a module sends no new copy of the request
 int Mavis_unqueue(mavis_ctx *, void *);
 int mavis_drop(mavis_ctx *);
 int mavis_send(mavis_ctx *, av_ctx **);

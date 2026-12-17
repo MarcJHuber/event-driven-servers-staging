@@ -2122,7 +2122,7 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(mab(client).code_name, "Access-Accept")
         self.assertEqual([(e["type"], e["user"]) for e in stub.requests()], [("MAB", MAB_USER), ("CHPW", MAB_USER)])
 
-    def remote_peer(self, state):
+    def remote_peer(self, state, tries=1, timeout=1):
         import socket
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -2140,8 +2140,12 @@ class CachedUserRealm(DaemonTestCase):
                 av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
                 request = av[b"49"].decode()
                 requests.append(request)
-                if request in state.get("drop", ()):
+                # MARK, SYNC and END come from the test, not from the module
+                if request in state.get("drop", ()) or request in ("MARK", "SYNC", "END"):
                     continue
+                # the test sets the event when the reply may go
+                if request in state.get("release", {}):
+                    state["release"][request].wait(10)
                 password = av.pop(b"8", None)
                 av[b"6"] = b"ACK" if request in ("INFO", "CHAL") or password == state["password"] else b"NAK"
                 if request == "INFO" and state.get("info_profile"):
@@ -2164,8 +2168,8 @@ class CachedUserRealm(DaemonTestCase):
         module = f"""
         mavis module = remote {{
             server {{ address = 127.0.0.1 port = {sock.getsockname()[1]} }}
-            timeout = 1
-            tries = 1
+            timeout = {timeout}
+            tries = {tries}
         }}
 """
         return module, requests
@@ -2220,6 +2224,256 @@ class CachedUserRealm(DaemonTestCase):
     def wait_for_chpw_ends(self, d, count):
         """Wait for the debug message of the end of count CHPW requests (needs DEBUG_MAVIS)."""
         self.wait_for_debug(d, "CHPW records pending", count)
+
+    def disconnect_after_change(self, d, module, requests, user):
+        """Send a password change of user, end the session, send MARK to the peer; return the seconds since the change."""
+        count = len(requests) + 1
+        with d.connect() as c:
+            change = c.session()
+            self.assertEqual(change.start(user=user).status_name, "GETPASS")
+            self.assertEqual(change.cont("").status_name, "GETDATA")
+            self.assertIn(change.cont("apw").status_name, ("GETPASS", "GETDATA"))
+            self.assertIn(change.cont("new").status_name, ("GETPASS", "GETDATA"))
+            start = time.monotonic()
+            change.send(tacacs.Packet.authen_continue("new"))
+            deadline = time.monotonic() + 10
+            while len(requests) < count and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertGreaterEqual(len(requests), count)
+        # the worker ends the session before it answers this login
+        with d.connect() as probe:
+            self.assertTrue(probe.pap("tactest-generation-%d" % d.generation, "tactest").ok)
+        self.send_marker(module, "MARK")
+        return time.monotonic() - start
+
+    def send_marker(self, module, name):
+        """Send a datagram of type name to the peer of module."""
+        import socket
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as marker:
+            marker.sendto(b"49 %s\n" % name.encode(), ("127.0.0.1", int(re.search(r"port = (\d+)", module).group(1))))
+
+    def read_through(self, module, requests, marker="END"):
+        """Send marker and wait until the peer reads it; return the requests before marker."""
+        self.send_marker(module, marker)
+        deadline = time.monotonic() + 10
+        while marker not in requests and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIn(marker, requests)
+        # loopback keeps the order: the peer read each datagram that the module sent before the marker
+        return requests[:requests.index(marker)]
+
+    def sent_after_the_end(self, module, requests):
+        """The requests between MARK and END: the module sent them after the session ended."""
+        sent = self.read_through(module, requests)
+        self.assertEqual(sent.count("MARK"), 1)
+        return sent[sent.index("MARK") + 1:]
+
+    def test_sent_password_change_is_not_sent_again_after_a_disconnect(self):
+        state = {"password": b"apw", "drop": ("CHPW",)}
+        module, requests = self.remote_peer(state, tries=3, timeout=2)
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon("\tmavis cache timeout = 120\n" + module + backend + PERMIT, debug=DEBUG_MAVIS)
+        # a connected session: the module sends the change 3 times, then it times out after 6 seconds
+        with d.connect(timeout=10) as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["apw", "new", "new"]).status_name, "FAIL")
+        self.wait_for_chpw_ends(d, 1)
+        self.assertEqual(self.read_through(module, requests, "SYNC"), ["CHPW"] * 3)
+        elapsed = self.disconnect_after_change(d, module, requests, "bob")
+        # the module sends a new copy 2 seconds after the change at the earliest: then a copy before MARK is not possible
+        self.assertLess(elapsed, 1.75, "the test stopped for longer than the retry timer: a copy before MARK can hide")
+        self.wait_for_chpw_ends(d, 2)
+        self.assertEqual(self.sent_after_the_end(module, requests), [])
+
+    def test_sent_password_change_with_unlimited_tries_is_not_sent_again_after_a_disconnect(self):
+        """tries = 0 (no try limit): after the session ends, the module sends no new copy."""
+        state = {"password": b"apw", "drop": ("CHPW",)}
+        module, requests = self.remote_peer(state, tries=0, timeout=2)
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon("\tmavis cache timeout = 120\n" + module + backend + PERMIT, debug=DEBUG_MAVIS)
+        elapsed = self.disconnect_after_change(d, module, requests, "bob")
+        self.assertLess(elapsed, 1.75, "the test stopped for longer than the retry timer: a copy before MARK can hide")
+        # the change ends at the next timer tick, 2 seconds after the change
+        self.wait_for_chpw_ends(d, 1)
+        self.assertEqual(self.sent_after_the_end(module, requests), [])
+
+    def test_password_change_reply_after_a_disconnect_ends_the_change(self):
+        reply = threading.Event()
+        state = {"password": b"apw", "release": {"CHPW": reply}}
+        # the retry timer gives the reply 5 seconds after the session end
+        module, requests = self.remote_peer(state, tries=3, timeout=5)
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon("\tmavis cache timeout = 120\n" + module + backend + PERMIT, debug=DEBUG_MAVIS)
+        self.disconnect_after_change(d, module, requests, "carol")
+        reply.set()
+        self.wait_for_chpw_ends(d, 1)
+        # the worker accepts the reply: after a timeout, the realm keeps a record of carol
+        with open(d.stderr_path) as f:
+            self.assertEqual(re.findall(r"CHPW records pending[^:]*: (\w+)", f.read()), ["no"])
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.ascii_login("carol", "apw").status_name, "PASS")
+        self.assertEqual(self.sent_after_the_end(module, requests), ["AUTH"])
+
+    def test_password_change_of_an_ended_session_with_the_lowest_try_count(self):
+        """tries = -2147483648: the end of the session does not compute a try count below it."""
+        state = {"password": b"apw", "drop": ("CHPW",)}
+        module, requests = self.remote_peer(state, tries=-2147483648)
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon("\tmavis cache timeout = 120\n" + module + backend + PERMIT)
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+            self.assertEqual(s.cont("").status_name, "GETDATA")
+            self.assertIn(s.cont("apw").status_name, ("GETPASS", "GETDATA"))
+            self.assertIn(s.cont("new").status_name, ("GETPASS", "GETDATA"))
+            s.send(tacacs.Packet.authen_continue("new"))
+            deadline = time.monotonic() + 10
+            while "CHPW" not in requests and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertIn("CHPW", requests)
+        # the worker ends the session of alice before it answers this login
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("bob", "apw").status_name, "PASS")
+        self.assertIn("AUTH", requests)
+
+    def held_peer(self, drop=(), hold=()):
+        """A remote MAVIS peer: no reply for the users in drop, the reply for a user in hold waits for release(user),
+        ACK for the others. Return the port, the (type, user) requests and release."""
+        import socket
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(0.1)
+        stop = threading.Event()
+        requests, held = [], {}
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    data, addr = sock.recvfrom(65536)
+                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                    continue
+                av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
+                user = av[b"4"].decode()
+                av.pop(b"8", None)
+                av[b"6"] = b"ACK"
+                reply = b"".join(b"%s %s\n" % item for item in av.items())
+                if user in hold:
+                    held[user] = (reply, addr)
+                # the request is in the list before the daemon can answer its client
+                requests.append((av[b"49"].decode(), user))
+                if user not in hold and user not in drop:
+                    sock.sendto(reply, addr)
+
+        def release(user):
+            sock.sendto(*held.pop(user))
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(sock.close)
+        self.addCleanup(thread.join)
+        self.addCleanup(stop.set)
+        return sock.getsockname()[1], requests, release
+
+    def wait_for_peer(self, requests, request):
+        deadline = time.monotonic() + 10
+        while request not in requests and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertIn(request, requests)
+
+    def test_timed_out_password_change_of_an_ended_session_leaves_the_other_requests_of_its_server(self):
+        # the module sends a request to the server with the fewest pending requests, on a tie to the last one here
+        idle_port, idle, release_idle = self.held_peer(hold=("carol",))
+        busy_port, busy, release_busy = self.held_peer(drop=("alice",), hold=("bob",))
+        module = f"""
+        mavis module = remote {{
+            server {{ address = 127.0.0.1 port = {idle_port} }}
+            server {{ address = 127.0.0.1 port = {busy_port} }}
+            timeout = 4
+            tries = 2
+        }}
+"""
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon("\tmavis cache timeout = 120\n" + module + backend + PERMIT, debug=DEBUG_MAVIS)
+        with d.connect() as c:
+            change = c.session()
+            self.assertEqual(change.start(user="alice").status_name, "GETPASS")
+            self.assertEqual(change.cont("").status_name, "GETDATA")
+            self.assertIn(change.cont("apw").status_name, ("GETPASS", "GETDATA"))
+            self.assertIn(change.cont("new").status_name, ("GETPASS", "GETDATA"))
+            change.send(tacacs.Packet.authen_continue("new"))
+            self.wait_for_peer(busy, ("CHPW", "alice"))
+            sent = time.monotonic()
+        # the worker ends the session of alice before it answers this login
+        with d.connect() as probe:
+            self.assertTrue(probe.pap("tactest-generation-%d" % d.generation, "tactest").ok)
+        with d.connect() as c1, d.connect() as c2:
+            carol = c1.session()
+            self.assertEqual(carol.start(user="carol").status_name, "GETPASS")
+            carol.send(tacacs.Packet.authen_continue("cpw"))
+            self.wait_for_peer(idle, ("AUTH", "carol"))
+            # the change times out 4 seconds after it was sent, before the first timer of bob
+            time.sleep(max(0.0, sent + 2 - time.monotonic()))
+            bob = c2.session()
+            self.assertEqual(bob.start(user="bob").status_name, "GETPASS")
+            bob.send(tacacs.Packet.authen_continue("bpw"))
+            self.wait_for_peer(busy, ("AUTH", "bob"))
+            release_idle("carol")
+            self.assertEqual(tacacs.AuthenReply(carol.recv()).status_name, "PASS")
+            self.wait_for_chpw_ends(d, 1)
+            # bob still waits on the busy server: the idle server gets dave
+            with d.connect() as c:
+                self.assertEqual(c.pap("dave", "dpw").status_name, "PASS")
+            self.assertLess(time.monotonic() - sent, 5.75, "the timer of bob can have changed the pending requests")
+            release_busy("bob")
+            self.assertEqual(tacacs.AuthenReply(bob.recv()).status_name, "PASS")
+        self.assertEqual([r for r in idle if r[1] == "dave"], [("AUTH", "dave")])
+        self.assertEqual(busy, [("CHPW", "alice"), ("AUTH", "bob")])
+
+    def test_reply_to_an_earlier_copy_leaves_the_other_requests_of_its_server(self):
+        idle_port, idle, release_idle = self.held_peer(drop=("alice",), hold=("carol",))
+        busy_port, busy, release_busy = self.held_peer(hold=("alice", "bob"))
+        module = f"""
+        mavis module = remote {{
+            server {{ address = 127.0.0.1 port = {idle_port} }}
+            server {{ address = 127.0.0.1 port = {busy_port} }}
+            timeout = 4
+            tries = 2
+        }}
+"""
+        d = self.start_daemon("\tmavis cache timeout = 120\n" + module + BACKEND + PERMIT)
+        with d.connect(timeout=15.0) as c1, d.connect(timeout=15.0) as c2, d.connect(timeout=15.0) as c3:
+            alice = c1.session()
+            self.assertEqual(alice.start(user="alice").status_name, "GETPASS")
+            alice.send(tacacs.Packet.authen_continue("apw"))
+            self.wait_for_peer(busy, ("AUTH", "alice"))
+            sent = time.monotonic()
+            carol = c2.session()
+            self.assertEqual(carol.start(user="carol").status_name, "GETPASS")
+            carol.send(tacacs.Packet.authen_continue("cpw"))
+            self.wait_for_peer(idle, ("AUTH", "carol"))
+            # the second copy of alice goes out 4 seconds after the first, before the first timer of bob
+            time.sleep(max(0.0, sent + 2 - time.monotonic()))
+            bob = c3.session()
+            self.assertEqual(bob.start(user="bob").status_name, "GETPASS")
+            bob.send(tacacs.Packet.authen_continue("bpw"))
+            self.wait_for_peer(busy, ("AUTH", "bob"))
+            release_idle("carol")
+            self.assertEqual(tacacs.AuthenReply(carol.recv()).status_name, "PASS")
+            # the busy server has bob: the second copy of alice goes to the idle server
+            self.wait_for_peer(idle, ("AUTH", "alice"))
+            # the busy server replies to the first copy
+            release_busy("alice")
+            self.assertEqual(tacacs.AuthenReply(alice.recv()).status_name, "PASS")
+            # bob still waits on the busy server: the idle server gets dave
+            with d.connect() as c:
+                self.assertEqual(c.pap("dave", "dpw").status_name, "PASS")
+            self.assertLess(time.monotonic() - sent, 5.75, "the timer of bob can have changed the pending requests")
+            release_busy("bob")
+            self.assertEqual(tacacs.AuthenReply(bob.recv()).status_name, "PASS")
+        self.assertEqual([r for r in idle if r[1] == "dave"], [("AUTH", "dave")])
+        self.assertEqual(busy, [("AUTH", "alice"), ("AUTH", "bob")])
 
     def test_uncached_password_change_timeouts_leave_no_pending_records(self):
         state = {"password": b"apw", "drop": ("CHPW",)}

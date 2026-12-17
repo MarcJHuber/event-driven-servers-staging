@@ -95,7 +95,7 @@ void mavis_session_cancel(tac_session *session)
 	mavis_expire_user(session->ctx->realm, &session->username);
 	mavis_unlink_user_request(session);
 	session->mavis_data->chpw_request = NULL;
-	// A queued change does not go to the backend. A sent change can finish after the session ends.
+	// A queued change does not go to the backend. A sent change can finish after the session ends, without a new copy.
 	if (mavis_unqueue(request->mcx, request) == MAVIS_FINAL)
 	    mavis_chpw_request_free(request);
 	else

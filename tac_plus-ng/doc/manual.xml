@@ -2529,6 +2529,7 @@ backend backendtacplus
       <para>A pending password change prevents new cache entries for that user in the session realm.
         The backend can finish a change that it has after the session disconnects.
         A change that waits for a free child process of the <literal>external</literal> module ends with the session.
+        After the session ends, the <literal>remote</literal> module does not send a change again. It waits for the reply to the last copy until its timeout.
         If the request times out, the outcome is unknown. The cache for that user stays disabled until the worker ends.</para>
     </section>
     <section>
