@@ -117,7 +117,8 @@ static void set_response_authenticator(tac_session * session, rad_pak_hdr * pak)
 
 static tac_pak *new_rad_pak(tac_session *session, u_char code)
 {
-    session->radius_data->data_len += rad_ma_reserve(session);
+    size_t reserve = rad_ma_reserve(session);
+    session->radius_data->data_len += reserve;
     int len = session->radius_data->data_len + RADIUS_HDR_SIZE;
     tac_pak *pak = mem_alloc(session->ctx->mem, sizeof(struct tac_pak) + len);
     pak->length = len;
@@ -128,14 +129,14 @@ static tac_pak *new_rad_pak(tac_session *session, u_char code)
 	pak->pak.rad.identifier = session->radius_data->pak_in->identifier;
     pak->pak.rad.length = htons((uint16_t) (session->radius_data->data_len + RADIUS_HDR_SIZE));
     u_char *data = RADIUS_DATA(&pak->pak.rad);
-    memcpy(data, session->radius_data->data, session->radius_data->data_len);
+    // the Message-Authenticator goes first: radcli 1.5 refuses a reply that has it elsewhere
+    memcpy(data + reserve, session->radius_data->data, session->radius_data->data_len - reserve);
 
     if (session->ctx->radius_1_1 == BISTATE_NO) {
 #ifdef WITH_SSL
 	memcpy(pak->pak.rad.authenticator, session->radius_data->pak_in->authenticator, 16);
-	u_char *ma = data + session->radius_data->data_len - RADIUS_MA_RESERVE;
-	/* RFC 3579 3.2: the value octets are zero when the HMAC is computed.
-	   rad_strip_attribute() may leave older attribute bytes there. */
+	u_char *ma = data;
+	/* RFC 3579 3.2: the value octets are zero when the HMAC is computed. */
 	memset(ma + 2, 0, 16);
 	*ma++ = RADIUS_A_MESSAGE_AUTHENTICATOR;
 	*ma++ = RADIUS_MA_RESERVE;
@@ -150,7 +151,7 @@ static tac_pak *new_rad_pak(tac_session *session, u_char code)
 }
 
 /*
- * Bytes new_rad_pak() appends for the Message-Authenticator. RADIUS/1.1
+ * Bytes new_rad_pak() adds for the Message-Authenticator. RADIUS/1.1
  * carries the authenticator in the token field instead, so only RADIUS/1.0
  * replies from a build with TLS support need the 18-byte attribute.
  */
@@ -730,7 +731,7 @@ int rad_eap_reply_fits(tac_session *session, u_char code, size_t eap_len, size_t
 /*
  * Send an Access-Challenge/Accept/Reject carrying the echoed Proxy-State
  * attributes, EAP-Message, optional State (Access-Challenge only), and the
- * Message-Authenticator that new_rad_pak() appends. Reply-Message and State
+ * Message-Authenticator that new_rad_pak() adds. Reply-Message and State
  * already in the attribute buffer are stripped from Access-Accept/Reject
  * (RFC 3579 2.6.5). Proxy-State from the Access-Request is copied first, in
  * order (RFC 2865 5.33); if it does not fit, the reply is downgraded to the

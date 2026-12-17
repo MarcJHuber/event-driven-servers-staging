@@ -6911,7 +6911,7 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
     u_char *data = session->radius_data->data + data_len;
     u_char *data_orig = data;
     /* Reserve the 20-byte RADIUS header and the Message-Authenticator bytes
-       new_rad_pak() appends for this context (none for RADIUS/1.1), so the
+       new_rad_pak() adds for this context (none for RADIUS/1.1), so the
        final packet stays within the 4096-byte RADIUS limit. data_end is one
        past the last attribute byte, so an attribute ending exactly there
        still fits. */

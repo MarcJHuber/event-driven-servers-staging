@@ -882,7 +882,7 @@ class RadiusOverTls(TlsTestCase):
         self.assertNotEqual(r.code_name, "Access-Accept", r)
 
 
-# RADIUS/1.1 has no Message-Authenticator attribute: new_rad_pak() appends
+# RADIUS/1.1 has no Message-Authenticator attribute: new_rad_pak() adds
 # none, so a reply may use all 4076 attribute bytes after the 20-byte header.
 # Fifteen Cisco-AVPairs with a 247-byte value are 15 * 255 bytes; a 16th with
 # a 243-byte value is 251 bytes, ending exactly at 4076. One more byte does

@@ -537,6 +537,17 @@ class Pap(DaemonTestCase):
         r = self.radius(SECRET).access_request("alice", "alicepw", message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Accept", r)
 
+    def test_message_authenticator_is_the_first_attribute(self):
+        """radcli 1.5 refuses a reply without a Message-Authenticator as its first attribute (a build with OpenSSL)."""
+        if "openssl" not in features():
+            self.skipTest("a build without OpenSSL sends no Message-Authenticator")
+        for password, code in (("alicepw", "Access-Accept"), ("wrong", "Access-Reject")):
+            with self.subTest(code=code):
+                r = self.radius(SECRET).access_request("alice", password, message_authenticator=True)
+                self.assertEqual(r.code_name, code, r)
+                self.assertEqual(r.attributes[0][0], radius.MESSAGE_AUTHENTICATOR, r)
+                self.assertIs(r.message_authenticator, True)
+
     def test_wrong_secret_gets_no_accept(self):
         """The User-Password decodes to garbage: a reject or no answer, never an accept.
 
