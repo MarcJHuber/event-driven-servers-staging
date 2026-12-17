@@ -1644,21 +1644,19 @@ static void *run_thread(void *arg)
 	    if (capabilities & CAP_AD) {
 		char *oldpw = av_get(ac, AV_A_PASSWORD);
 		size_t oldpw_len = strlen(oldpw);
-		char quoted_oldpw[oldpw_len + 3];
+		char quoted_oldpw[oldpw_len + 2];
 		*quoted_oldpw = '"';
 		memcpy(quoted_oldpw + 1, oldpw, oldpw_len++);
 		quoted_oldpw[oldpw_len++] = '"';
-		quoted_oldpw[oldpw_len++] = 0;
 		char *oldpw16 = NULL;
 		size_t oldpw16_len = 0;
 
 		char *newpw = av_get(ac, AV_A_PASSWORD_NEW);
 		size_t newpw_len = strlen(newpw);
-		char quoted_newpw[newpw_len + 3];
+		char quoted_newpw[newpw_len + 2];
 		*quoted_newpw = '"';
 		memcpy(quoted_newpw + 1, newpw, newpw_len++);
 		quoted_newpw[newpw_len++] = '"';
-		quoted_newpw[newpw_len++] = 0;
 		char *newpw16 = NULL;
 		size_t newpw16_len = 0;
 
@@ -1696,6 +1694,9 @@ static void *run_thread(void *arg)
 			av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
 			av_set(ac, AV_A_USER_RESPONSE, ldap_err2string(rc));
 		    }
+		} else {
+		    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+		    av_set(ac, AV_A_USER_RESPONSE, "The password is not valid UTF-8.");
 		}
 		if (oldpw16)
 		    free(oldpw16);

@@ -962,6 +962,7 @@ class AdPeer:
     refuses StartTLS; offer: the root DSE lists StartTLS. ops lists the tag of each request.
     filters: the filter (BER) of each search. answers: for a search whose filter contains a key, the entries and the
     result code of the value. reader_binds: the number of binds as the reader that succeed, then busy (None: all).
+    modifies: the protocol op (BER) of each modify request.
     """
 
     CAPABILITIES = ber(0x30, ber(0x04, b"supportedCapabilities"), ber(0x31, ber(0x04, b"1.2.840.113556.1.4.800")))
@@ -977,6 +978,7 @@ class AdPeer:
         self.offer = offer
         self.ops = []
         self.filters = []
+        self.modifies = []
         self.answers = {}
         self.reader_binds = None
         threading.Thread(target=self.accept, daemon=True).start()
@@ -1042,6 +1044,7 @@ class AdPeer:
                     conn.sendall(b"".join(ber(0x30, msgid, e) for e in entries) +
                                  ber(0x30, msgid, ber(0x65, ber(0x0A, code), ber(0x04), ber(0x04))))
                 elif tag == 0x66:  # modify: the AD password change
+                    self.modifies.append(op)
                     conn.sendall(ber(0x30, msgid, ber(0x67, StartTlsPeer.SUCCESS)))
                 elif tag == 0x77:  # extended: StartTLS, refused as by a DC without a certificate (unavailable)
                     conn.sendall(ber(0x30, msgid, ber(0x78, ber(0x0A, b"\x34"), ber(0x04),
@@ -3423,6 +3426,38 @@ class LdapMt(LdapPasswordStateTests, SameServerPasswordChangeTests, LdapComplete
         request = {"4": "alice", "8": "mustchange", "50": "Newpass1", "42": ":chpw:", "49": "CHPW", "6": "ERR"}
         (answer,) = self.ask(None, (request,), url=peer.url, LDAP_FILTER=None, LDAP_TACMEMBER="tacacsMember")
         self.assertEqual((answer.get("6"), answer.get("47")), ("ACK", '"ops"'), answer)
+
+    def test_ad_password_change_utf16(self):
+        """AD: unicodePwd is the quoted password in UTF-16LE, with a surrogate pair above U+FFFF. A new password that
+        is not valid UTF-8 (RFC 3629) gets FAIL, and no modify goes to the DC."""
+        peer = AdPeer()
+        self.addCleanup(peer.stop)
+        peer.down = False
+        log = self.capture_stderr("ad-utf16")
+        env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"}
+        module = self.module(peer.url, setenv(env)).replace("(uid=%s)", "(sAMAccountName=%s)")
+        d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+        new = "Neu-\u00e4\u20ac\U0001f600"
+        with self.subTest(case="valid"):
+            with d.connect() as c:
+                r = c.ascii_login("alice", "", data=["alicepw", new, new])
+            self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"], r)
+            (modify,) = peer.modifies
+            for password in ("alicepw", new):
+                self.assertIn(ber(0x04, f'"{password}"'.encode("utf-16-le")), modify)
+        for case, password in (("byte 0xFF", b"\xffabc"), ("surrogate U+D800", b"abc\xed\xa0\x80"),
+                               ("above U+10FFFF", b"abc\xf4\x90\x80\x80"),
+                               ("3 bytes of a 4-byte sequence", b"abc\xf0\x9f\x98"),
+                               ("4-byte sequence cut at the end", b"abc\xf0"), ("overlong", b"abc\xc0\xaf"),
+                               ("continuation byte without a lead byte", b"abc\x80")):
+            with self.subTest(case=case):
+                peer.modifies.clear()
+                with d.connect() as c:
+                    r = c.ascii_login("alice", "", data=["alicepw", password, password])
+                self.assertEqual((r.statuses[-1], r.server_msg), ("FAIL", "The password is not valid UTF-8.\n"), r)
+                self.assertEqual(peer.modifies, [])
+        with open(log, errors="replace") as f:
+            self.assertNotIn("ERROR: AddressSanitizer", f.read())
 
     def test_refused_password_change_is_final(self):
         """A password change with a wrong old password: NAK and MAVIS_FINAL, so no next module gets the request."""

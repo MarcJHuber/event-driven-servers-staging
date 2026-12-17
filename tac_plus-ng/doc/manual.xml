@@ -4150,6 +4150,8 @@ password login = clear Ci5c0</screen>
               <literal>permit</literal> | <literal>deny</literal> | <literal>mavis</literal>)</para>
           <para>For MS-CHAP authentication, a cleartext password is
               required. Alternatively, a suitable MAVIS backend can be used.</para>
+          <para>The cleartext password must be valid UTF-8. The daemon converts it to UTF-16LE for the NT hash.
+              If the password is not valid UTF-8, each MS-CHAP login of the user fails, and the daemon logs an error.</para>
         </listitem>
         <listitem>
           <para><literal>password</literal><literal>{</literal> ... <literal>}</literal></para>
@@ -5268,6 +5270,7 @@ int async 1
         <title>Multi-threaded LDAP Backend</title>
         <para><literal>ldapmavis-mt</literal> (<emphasis>mt</emphasis> stands for <emphasis>multi-threaded</emphasis>) basically evaluates the same envrionment variables as <literal>mavis_tacplus-ng_ldap.pl</literal>. It needs to be be invoked via the <literal>external-mt</literal> module and is suited for long-lasting authentication session, e.g. due to multi-factor authentication. It also gives CHAP, MS-CHAP and MFA requests to the next MAVIS module and keeps the result of an earlier module.</para>
         <para>The build of <literal>ldapmavis-mt</literal> needs the libraries of OpenLDAP 2.5 or later.</para>
+        <para>For an Active Directory password change, <literal>ldapmavis-mt</literal> converts the old and the new password from UTF-8 to UTF-16LE (<literal>unicodePwd</literal>). If the new password is not valid UTF-8, the change fails with the message <literal>The password is not valid UTF-8.</literal>, and the password on the server does not change.</para>
         <para><literal>ldapmavis-mt</literal> does not read <literal>TLS_OPTIONS</literal>. It sets the TLS options of libldap from environment variables of the same names, e.g. <literal>LDAP_OPT_X_TLS_CACERTFILE</literal> or <literal>LDAP_OPT_X_TLS_PROTOCOL_MIN</literal>; see the <literal>ldap_set_option</literal> manual page and <literal>ldapmavis-mt -h</literal> for the list. The back-end checks the certificate of the server: <literal>LDAP_OPT_X_TLS_REQUIRE_CERT</literal> defaults to <literal>LDAP_OPT_X_TLS_DEMAND</literal>. Set <literal>LDAP_OPT_X_TLS_CACERTFILE</literal> to the CA of the server, or set <literal>LDAP_OPT_X_TLS_REQUIRE_CERT</literal> to <literal>LDAP_OPT_X_TLS_NEVER</literal> to turn the check off.</para>
         <screen xml:space="preserve">setenv LDAP_OPT_X_TLS_CACERTFILE = "/path/to/ca.pem"</screen>
         <para><literal>ldapmavis-mt</literal> stops each search at <literal>LDAP_SIZELIMIT</literal> entries (default: <literal>100</literal>). It waits up to <literal>LDAP_TIMEOUT</literal> seconds (default: <literal>30</literal>) for each result of a group search. Set <literal>LDAP_SIZELIMIT</literal> above the number of groups that one search can find.</para>

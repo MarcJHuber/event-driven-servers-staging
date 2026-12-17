@@ -1755,24 +1755,20 @@ static int mschap_chalresp(u_char chal[MSCHAPv1_CHALLENGE_LEN], u_char nt_hash[M
     return 0;
 }
 
-static void mschap_nthash(char *password, u_char nt_hash[MSCHAP_NT_HASH_LEN])
+static int mschap_nthash(char *password, u_char nt_hash[MSCHAP_NT_HASH_LEN])
 {
     char *buf = NULL;
     size_t buf_len = 0;
-    size_t password_len = strlen(password);
 
-    if (utf8_to_utf16le(password, password_len, &buf, &buf_len)) {
-	// Not utf8, so just try copying
-	buf = calloc(1, 2 * buf_len);
-	for (char *b = buf; *password; b++)
-	    *b++ = *password++;
-    }
+    if (utf8_to_utf16le(password, strlen(password), &buf, &buf_len))
+	return -1;
 
     myMD4_CTX context;
     MD4Init(&context);
     MD4Update(&context, (u_char *) buf, buf_len);
     MD4Final(nt_hash, &context);
     free(buf);
+    return 0;
 }
 
 //#define WITH_RADIUS_A_MS_CHAP_MPPE_KEYS
@@ -1793,16 +1789,6 @@ static void mschap_lmhash(char *password, u_char *hash)
     mschap_deshash(upassword + 7, hash + 8);
 }
 #endif
-
-static int mschapv1_ntresp(u_char chal[MSCHAPv1_CHALLENGE_LEN], char *password, u_char resp[MSCHAP_NT_RESPONSE_LEN], u_char *nt_hash)
-{
-    u_char nt_hash_tmp[MSCHAP_NT_HASH_LEN];
-    if (!nt_hash)
-	nt_hash = nt_hash_tmp;
-
-    mschap_nthash(password, nt_hash);
-    return mschap_chalresp(chal, nt_hash, resp);
-}
 
 static void mschap_helper(tac_session *session, enum token *res, enum hint_enum *hint, char **resp, u_char *nt_hash, int *nt_hash_set)
 {
@@ -1830,7 +1816,12 @@ static void mschap_helper(tac_session *session, enum token *res, enum hint_enum 
 	    }
 	} else if (session->user->passwd[PW_MSCHAP]->type == S_clear) {
 	    u_char nt_response[MSCHAP_NT_RESPONSE_LEN];
-	    if (mschapv1_ntresp(session->mschap.challenge, session->user->passwd[PW_MSCHAP]->value, nt_response, nt_hash))
+	    u_char nt_hash_tmp[MSCHAP_NT_HASH_LEN];
+	    if (!nt_hash)
+		nt_hash = nt_hash_tmp;
+	    if (mschap_nthash(session->user->passwd[PW_MSCHAP]->value, nt_hash))
+		report(session, LOG_ERR, ~0, "the MS-CHAP password of user %s is not valid UTF-8", session->username.txt);
+	    else if (mschap_chalresp(session->mschap.challenge, nt_hash, nt_response))
 		report(session, LOG_ERR, ~0, "DES failed: no MS-CHAP response to compare (is the OpenSSL legacy provider available?)");
 	    else if (!memcmp(nt_response, session->mschap.nt_response, MSCHAP_NT_RESPONSE_LEN)) {
 		*res = S_permit;

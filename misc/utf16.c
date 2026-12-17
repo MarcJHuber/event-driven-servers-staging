@@ -7,87 +7,71 @@
  *
  */
 
+#include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
 #include "misc/sysconf.h"
 #include "misc/utf.h"
 
-static int is_valid_utf8(char *in, size_t len)
+// the code point of the RFC 3629 UTF-8 sequence at in[*i], or -1 for an invalid or cut sequence
+static long utf8_next(const u_char *in, size_t len, size_t *i)
 {
-    u_char *u = (u_char *) in;
+    u_char c = in[*i];
+    size_t n;
+    long cp, min;
 
-    int cont = 0;
-    for (; *u && len; len--) {
-	if (*u & 0x80) {
-	    if ((*u & 0x80) == 0x00) {
-		cont = 0;
-	    } else if ((*u & 0xE0) == 0xC0) {
-		cont = 1;
-	    } else if ((*u & 0xF0) == 0xE0) {
-		cont = 2;
-	    } else if ((*u & 0xF8) == 0xF0) {
-		cont = 3;
-	    } else
-		return 0;
-	    u++;
-	    for (; cont; cont--, u++)
-		if ((*u & 0xC0) != 0x80)
-		    return 0;
-	}
+    if (c < 0x80) {
+	(*i)++;
+	return c;
     }
-    return -1;
+    if (c >= 0xC2 && c <= 0xDF)
+	n = 1, cp = c & 0x1F, min = 0x80;
+    else if (c >= 0xE0 && c <= 0xEF)
+	n = 2, cp = c & 0x0F, min = 0x800;
+    else if (c >= 0xF0 && c <= 0xF4)
+	n = 3, cp = c & 0x07, min = 0x10000;
+    else
+	return -1;
+    if (len - *i <= n)
+	return -1;
+    for (size_t k = 1; k <= n; k++) {
+	if ((in[*i + k] & 0xC0) != 0x80)
+	    return -1;
+	cp = (cp << 6) | (in[*i + k] & 0x3F);
+    }
+    if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+	return -1;
+    *i += n + 1;
+    return cp;
 }
-
-/*
-
-UTF-8                                 UT-16LE
-
-0abcdefg                              0abcdefg 00000000
-110abcde 10fghijk                     defghijk 00000abc
-1110abcd 10efghij 10klmnop            ijklmnop abcdefgh
-11110abc 10defghi 10jklmno 10pqrstu   nopqrstu 110110lm defghijk 110111bc
-*/
 
 int utf8_to_utf16le(char *in, size_t inlen, char **out, size_t *outlen)
 {
-    if (!is_valid_utf8(in, inlen))
+    // each input byte gives two output bytes at most
+    if (inlen > (SIZE_MAX - 2) / 2)
+	return -1;
+    u_char *a = calloc(1, 2 * inlen + 2);
+    if (!a)
 	return -1;
 
-    u_char *a = alloca(2 * inlen + 1);
-    memset(a, 0, 2 * inlen + 1);
     u_char *o = a;
-    u_char *u = (u_char *) in;
-
-    while (*u) {
-	if ((*u & 0x80) == 0x00) {
-	    *o++ = *u;
-	    o++;
-	    u++;
-	} else if ((*u & 0xE0) == 0xC0) {
-	    *o++ = (*u << 6) | (*(u + 1) & 0x3F);	// de fghijk
-	    *o++ = (*u & 0x1E) >> 2;	// abc
-	    u++;
-	    u++;
-	} else if ((*u & 0xF0) == 0xE0) {
-	    *o++ = ((*(u + 1) & 0x03) << 6) | (*(u + 2) & 0x3F);	// ij klmnop
-	    *o++ = (*u << 4) | ((*(u + 1) & 0x3F) >> 2);	// abcd efgh
-	    u++;
-	    u++;
-	    u++;
-	} else if ((*u & 0xF8) == 0xF0) {
-	    *o++ = (*(u + 2) << 6) | (*(u + 3) & 0x3F);	//no pqrstu
-	    *o++ = 0xD8 | ((*(u + 2) & 0x0C) >> 2);	// 110110 lm
-	    *o++ = ((*(u + 1) & 0x3F) << 2) | ((*(u + 3) & 0x3F) >> 4);	// defghi jk
-	    *o++ = 0xDC | (*u & 0x03);	// 110111 bc
-	    u++;
-	    u++;
-	    u++;
-	    u++;
+    for (size_t i = 0; i < inlen;) {
+	long cp = utf8_next((u_char *) in, inlen, &i);
+	if (cp < 0) {
+	    free(a);
+	    return -1;
 	}
+	if (cp > 0xFFFF) {
+	    cp -= 0x10000;
+	    long hi = 0xD800 | (cp >> 10);
+	    *o++ = hi & 0xFF;
+	    *o++ = hi >> 8;
+	    cp = 0xDC00 | (cp & 0x3FF);
+	}
+	*o++ = cp & 0xFF;
+	*o++ = cp >> 8;
     }
     *outlen = o - a;
-    *out = calloc(1, *outlen + 2);
-    memcpy(*out, a, *outlen);
-
+    *out = (char *) a;
     return 0;
 }
