@@ -234,7 +234,7 @@ static void mavis_lookup_final(tac_session * session, av_ctx * avc)
 		if ((tacclient && parse_user_profile_list(&sym, u, S_client, tacclient)) ||
 		    (tacmember && parse_user_profile_list(&sym, u, S_member, tacmember)) ||
 		    av_lists_check(avc) > -1 ||
-		    (tacprofile && parse_user_profile_fmt(&sym, u, "%s", tacprofile))) {
+		    (tacprofile && parse_user_profile(&sym, u, tacprofile))) {
 		    char *errbuf = NULL;
 		    time_t tt = (time_t) io_now.tv_sec;
 

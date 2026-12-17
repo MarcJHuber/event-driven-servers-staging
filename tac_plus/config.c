@@ -1182,8 +1182,13 @@ tac_user *new_user(char *name, enum token type, tac_realm * r)
     return user;
 }
 
-int parse_user_profile(struct sym *sym, tac_user * user)
+int parse_user_profile(struct sym *sym, tac_user * user, char *profile)
 {
+    size_t len = strlen(profile);
+    if (len > INT_MAX)
+	return -1;
+    sym->in = sym->tin = profile;
+    sym->len = sym->tlen = (int) len;
     struct regex_scope scope = regex_scope_save();
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
@@ -1195,24 +1200,6 @@ int parse_user_profile(struct sym *sym, tac_user * user)
     regex_scope_restore(&scope);
     parse_user_final(user);
     return 0;
-}
-
-int parse_user_profile_fmt(struct sym *sym, tac_user * user, char *fmt, ...)
-{
-    va_list ap;
-    int l, len = 2 * MAX_INPUT_LINE_LEN;
-    char *s = alloca(len);
-
-    va_start(ap, fmt);
-    l = vsnprintf(s, len, fmt, ap) + 1;
-    if (l > len) {
-	s = alloca(l);
-	vsnprintf(s, l, fmt, ap);
-    }
-    va_end(ap);
-    sym->in = sym->tin = s;
-    sym->len = sym->tlen = l - 1;	// without the terminating NUL: sym_getchar() refuses a NUL
-    return parse_user_profile(sym, user);
 }
 
 static void parse_user(struct sym *sym, tac_realm * r)
