@@ -1084,8 +1084,9 @@ class HarnessScans(unittest.TestCase):
     def test_libressl_counts_as_openssl(self):
         for out, expected in (
                 ("tac_plus-ng version x/PCRE2/ARES 1.27.0/OpenSSL 3.0.13/CRYPTO",
-                 {"pcre2", "openssl", "openssl3", "ares", "crypto"}),
-                ("tac_plus-ng version x/PCRE2/LibreSSL 3.3.6/CRYPTO", {"pcre2", "openssl", "libressl", "crypto"}),
+                 {"pcre2", "openssl", "openssl3", "dtls-cookie", "ares", "crypto"}),
+                ("tac_plus-ng version x/PCRE2/LibreSSL 3.3.6/CRYPTO", {"pcre2", "openssl", "dtls-cookie", "libressl", "crypto"}),
+                ("tac_plus-ng version x/PCRE2/OpenSSL 1.1.1 (compatible; BoringSSL)/CRYPTO", {"pcre2", "openssl", "crypto"}),
                 ("tac_plus-ng version x", set())):
             with self.subTest(out=out):
                 self.assertEqual(features_from_output(out), expected)
@@ -1210,10 +1211,10 @@ class Features(unittest.TestCase):
     OPENSSL = "tac_plus-ng version 1/PCRE2/ARES 1.34.5/CURL 8.14.1/OpenSSL 3.5.7 9 Jun 2026"
 
     def test_openssl(self):
-        self.assertEqual(self.features(self.OPENSSL, True), {"ares", "curl", "openssl", "openssl3", "pcre2", "psk"})
+        self.assertEqual(self.features(self.OPENSSL, True), {"ares", "curl", "dtls-cookie", "openssl", "openssl3", "pcre2", "psk"})
 
     def test_openssl_without_psk(self):
-        self.assertEqual(self.features(self.OPENSSL, False), {"ares", "curl", "openssl", "openssl3", "pcre2"})
+        self.assertEqual(self.features(self.OPENSSL, False), {"ares", "curl", "dtls-cookie", "openssl", "openssl3", "pcre2"})
 
     def test_minimum(self):
         self.assertEqual(self.features("tac_plus-ng version 1", True), set())

@@ -298,12 +298,13 @@ PSK_PROBE = "id = spawnd {\n\tlisten { port = 49 }\n}\nid = tac_plus-ng {\n\ttls
 
 
 def features_from_output(out):
-    """The feature set of a "tac_plus-ng -v" line: {"openssl", "openssl3", "dtls1.3", "libressl", "ares", "crypto"}.
+    """The feature set of a "tac_plus-ng -v" line: {"openssl", "openssl3", "dtls1.3", "dtls-cookie", "libressl", "ares", "crypto"}.
 
     "openssl" also covers LibreSSL builds: both print /OpenSSL or /LibreSSL
     after the version, and the EAP/TLS code is built against either.
     "openssl3": OpenSSL 3 or later (providers and property queries).
     "dtls1.3": OpenSSL 4.1 or later, the first version with DTLS 1.3.
+    "dtls-cookie": the cookie exchange of a new DTLS client (DTLSv1_listen()), which BoringSSL does not have.
     "libressl": a LibreSSL build, without SSL_CTX_set_client_hello_cb().
     "crypto": WITH_CRYPTO (MS-CHAP, MS-MPPE keys); a build with SSL can omit it.
     "curl": WITH_CURL, URLs as configuration file names.
@@ -320,6 +321,8 @@ def features_from_output(out):
             found.add("dtls1.3")
         if "/LibreSSL" in out:
             found.add("libressl")
+        if "BoringSSL" not in out:
+            found.add("dtls-cookie")
     if "/ARES" in out:
         found.add("ares")
     if "/CRYPTO" in out:
@@ -335,6 +338,7 @@ def features(program="tac_plus-ng"):
     "openssl" also means TLS and the RADIUS Message-Authenticator;
     "openssl3": OpenSSL 3 or later (providers and property queries);
     "dtls1.3": OpenSSL 4.1 or later, the first version with DTLS 1.3;
+    "dtls-cookie": the DTLS cookie exchange (DTLSv1_listen()), not in a BoringSSL build;
     "libressl": LibreSSL, without SSL_CTX_set_client_hello_cb();
     "psk" (TLS PSK) comes from a parse of PSK_PROBE;
     "ares" (c-ares) means the DNS code (WITH_DNS); "crypto" means MS-CHAP and

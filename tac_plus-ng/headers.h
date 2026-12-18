@@ -875,8 +875,9 @@ struct context {
 	BISTATE(udp);
 	BISTATE(radius_1_1);
 	BISTATE(alpn_offered);	/* the ClientHello has ALPN */
-	BISTATE(dtls_retransmitted);	/* the DTLS timer sent the flight again, no datagram of the peer since */
-	BISTATE(dtls_peer_verified);	/* the address of the DTLS peer is verified: no limit for the flights again */
+#ifdef OPENSSL_IS_BORINGSSL
+	BISTATE(dtls_retransmitted);	/* the DTLS timer sent the flight again, no datagram of the peer since (no cookie exchange) */
+#endif
 	BISTATE(use_tls_psk);
 	BISTATE(tacacs_seen);	/* an earlier packet was TACACS+ */
 	TRISTATE(tls_autodetect);
@@ -1034,6 +1035,9 @@ void rad_udp_inject(struct context *);
 ssize_t recv_inject(struct context *ctx, void *buf, size_t len, int flags, enum io_status *status);
 ssize_t recv_inject_datagram(struct context *ctx, void *buf, size_t len, enum io_status *status);
 size_t rad_datagram_request(const u_char *, size_t);
+#if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
+void dtls_cookie_callbacks(SSL_CTX *);
+#endif
 
 void cleanup_session(tac_session *, int);
 void cleanse_string(char *);
