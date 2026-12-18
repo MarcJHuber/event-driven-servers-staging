@@ -73,6 +73,14 @@ if (eval "require User::getgrouplist") {
 	}
 }
 
+# An empty, short or locked ("!", "*") field never matches: crypt(3) can return NULL for it (OpenBSD), and undef eq "".
+sub password_matches ($$) {
+	my ($password, $field) = @_;
+	return 0 unless defined $field && length($field) >= 13 && $field =~ /^[^!*]/;	# DES has the shortest hash
+	my $hash = crypt($password, $field);
+	return defined $hash && $hash eq $field;
+}
+
 $| = 1;
 
 my ($in);
@@ -124,7 +132,7 @@ while ($in = <>) {
 			goto bye;
 		}
 		if (!$authorize_only && ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH || $V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW)){
-			unless (crypt($V[AV_A_PASSWORD], $passwd) eq $passwd) {
+			unless (password_matches($V[AV_A_PASSWORD], $passwd)) {
 				$V[AV_A_USER_RESPONSE] = "Permission denied.";
 				$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
 				$result = MAVIS_FINAL;

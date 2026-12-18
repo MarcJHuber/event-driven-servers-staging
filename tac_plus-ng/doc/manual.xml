@@ -5394,6 +5394,10 @@ id = tac_plus {
         passwords for authentication. It also gives CHAP, MS-CHAP and MFA
         requests to the next MAVIS module and keeps the result of an earlier
         module.</para>
+      <para>For <literal>mavis_tacplus_passwd.pl</literal> and <literal>mavis_tacplus_opie.pl</literal>, no
+        password matches a password field that is empty, shorter than 13 characters, or starts with
+        <literal>!</literal> or <literal>*</literal>. <literal>mavis_tacplus_opie.pl</literal> then checks
+        only the OPIE one-time password.</para>
     </section>
     <section>
       <title>Shadow Backend</title>
