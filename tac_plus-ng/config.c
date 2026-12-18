@@ -1062,7 +1062,7 @@ static int globerror(const char *epath, int eerrno)
     return 0;
 }
 
-void glob_helper(struct sym *sym, void (*fun)(struct sym *, char *, void *), void *data)
+static void glob_helper(struct sym *sym, void (*fun)(struct sym *, char *, void *), void *data)
 {
     parse_check_local_file(sym);
     parse(sym, S_file);
@@ -2130,7 +2130,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		case S_file:
 		    {
 			struct parse_etc_hosts_data data = { .realm = r };
-			glob_helper(sym, (void (*)(struct sym *, char *, void *)) &parse_etc_hosts, &data);
+			glob_helper(sym, parse_etc_hosts, &data);
 			continue;
 		    }
 		case S_address:
@@ -3165,7 +3165,7 @@ static void parse_endpoint_group(struct sym *sym, tac_group *g, tac_realm *r)
 	    break;
 	case S_file: {
 	    struct add_mac_from_file_data data = { .g = g, .r = r };
-	    glob_helper(sym, (void (*)(struct sym *, char *, void *)) &add_mac_from_file, &data);
+	    glob_helper(sym, add_mac_from_file, &data);
 	    break;
 	}
 	default:
@@ -5095,7 +5095,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	sym_get(sym);
 	if (sym->code == S_file) {
 	    struct parse_file_data data = { .ht = r->hosttree, .host = host };
-	    glob_helper(sym, (void (*)(struct sym *, char *, void *)) &parse_file, &data);
+	    glob_helper(sym, parse_file, &data);
 	} else {
 	    parse(sym, S_equal);
 	    do {
@@ -5832,7 +5832,7 @@ static void parse_net(struct sym *sym, tac_realm *r, tac_user *user, tac_net *pa
 	    sym_get(sym);
 	    if (sym->code == S_file) {
 		struct parse_file_data data = { .ht = net->nettree, .net = net };
-		glob_helper(sym, (void (*)(struct sym *, char *, void *)) &parse_file, &data);
+		glob_helper(sym, parse_file, &data);
 	    } else {
 		parse(sym, S_equal);
 		do {
