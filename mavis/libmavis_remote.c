@@ -329,7 +329,7 @@ static int mavis_parse_in(mavis_ctx * mcx, struct sym *sym)
 			switch (sym->code) {
 			case S_key:
 			    sym_get(sym);
-			    parse(sym, S_equal);
+			    parse_secret(sym, S_equal);
 			    strncpy(blowfish_key, sym->buf, 72);
 			    blowfish_key[72] = 0;
 			    blowfish_key_len = strlen(blowfish_key);

@@ -6280,6 +6280,16 @@ server: EAP-Success</screen>
       <screen xml:space="preserve">tac_plus -P <emphasis>config-file</emphasis> </screen>
       <para>will syntax check the configuration file, load the TLS files of
       each realm, and print any error messages on the terminal.</para>
+      <para>On a terminal, the message of a syntax error comes after the line
+      where the parser stopped, up to that point. An error message does not show the value
+      of a key, a password, a PSK, a passphrase, a <literal>setenv</literal>
+      statement or a password attribute that a MAVIS module sets, or a text
+      that has a <literal>pkcs11:</literal> URI. It shows
+      <literal>***</literal> in its place. On the line of the error,
+      <literal>***</literal> also replaces the text that follows such a value.
+      An error in a token that the parser could not read to its end (for
+      example a string without its closing quote) shows
+      <literal>***</literal> in place of that token.</para>
     </section>
     <section>
       <title>Trace Options</title>

@@ -379,6 +379,11 @@ struct sym {
     struct sym *parent;		/* a parser for text that parent read: parse errors go to parent */
     size_t regex_budget;	/* for the POSIX regexes of a backend answer; 0: no limit */
     size_t regex_used;
+    u_int secret:1;		/* buf is a secret value: parse errors do not show it */
+    u_int secret_next:1;	/* the next token is a secret value */
+    u_int lexing:1;		/* in getsym(): buf is a part of a token, maybe of a secret value */
+    int secret_from;		/* offsets in "in" of the secret values of the last line that has one */
+    int secret_to;		/* 0: none */
 };
 
 void parse_error(struct sym *, char *, ...)
@@ -394,6 +399,13 @@ u_int parse_bool(struct sym *);
 void parse(struct sym *, enum token);
 void sym_get(struct sym *);
 void sym_free_alias_cursors(struct sym *);
+#define PKCS11_PREFIX "pkcs11:"
+#define PKCS11_PREFIX_LEN (sizeof(PKCS11_PREFIX) - 1)
+int text_has_pkcs11_uri(const char *);
+void sym_secret(struct sym *);	/* the current token is a secret value */
+void sym_get_secret(struct sym *);	/* sym_get(), the new token is a secret value */
+void parse_secret(struct sym *, enum token);	/* parse() before a secret value; without sc, the token is the value */
+int av_attribute_is_secret(int);
 void cfg_read_config(char *, void (*)(struct sym *), char *);
 enum token keycode(char *);
 int parse_int(struct sym *);
