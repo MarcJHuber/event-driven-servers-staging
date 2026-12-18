@@ -621,6 +621,7 @@ struct context {
 
 #ifdef WITH_ZLIB
     z_stream *zstream;
+    u_int zstream_inflate:1;
     u_int zcrc32;
     int deflate_level;
     u_int deflate_extra:1;

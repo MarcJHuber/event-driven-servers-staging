@@ -154,6 +154,19 @@ void cleanup_data_reuse(struct context *ctx, int cur __attribute__((unused)))
     ctx->buffer_filled = 0;
 }
 
+#ifdef WITH_ZLIB
+static void cleanup_zstream(struct context *ctx)
+{
+    if (ctx->zstream) {
+	if (ctx->zstream_inflate)
+	    inflateEnd(ctx->zstream);
+	else
+	    deflateEnd(ctx->zstream);
+	Xfree(&ctx->zstream);
+    }
+}
+#endif
+
 void cleanup_data(struct context *ctx, int cur __attribute__((unused)))
 {
     int ffn = ctx->ffn;
@@ -161,6 +174,10 @@ void cleanup_data(struct context *ctx, int cur __attribute__((unused)))
 
     DebugIn(DEBUG_PROC | DEBUG_NET);
 
+#ifdef WITH_ZLIB
+    /* the stream of an aborted transfer must not continue in the next one */
+    cleanup_zstream(ctx);
+#endif
     ctx->estp = 0;
     ctx->estp_valid = 0;
     ctx->passive_transfer = 0;
@@ -298,10 +315,7 @@ static void cleanup_context(struct context *ctx, int cur __attribute__((unused))
 	mavis_cancel(mcx, ctx);
 
 #ifdef WITH_ZLIB
-    if (ctx->zstream) {
-	deflateEnd(ctx->zstream);
-	Xfree(&ctx->zstream);
-    }
+    cleanup_zstream(ctx);
 #endif
 
     RB_tree_delete(ctx->filelist);

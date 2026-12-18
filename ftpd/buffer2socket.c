@@ -201,6 +201,7 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 		Xfree(&ctx->zstream);
 		goto fatal;
 	    }
+	    ctx->zstream_inflate = 0;
 	    ctx->zcrc32 = crc32(0, NULL, 0);
 	    if (ctx->mode != 'z')
 		ctx->dbuf = buffer_write(ctx->dbuf, "\037\213\010\0\0\0\0\0\0\03", 10);
