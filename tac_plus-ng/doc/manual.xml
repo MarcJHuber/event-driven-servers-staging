@@ -2711,6 +2711,8 @@ tacacs-server host 192.168.0.1 single-connection key your key here</screen>
           <para>If the <literal>optional</literal> option is given the daemon will
               ignore a failure to open <emphasis>file</emphasis>.
               Default is <literal>mandatory</literal>.</para>
+        </listitem>
+        <listitem>
           <para><literal>single-connection</literal> (
               <literal>may-close</literal> ) <literal>=</literal> (
               <literal>yes</literal> | <literal>no</literal> )</para>
