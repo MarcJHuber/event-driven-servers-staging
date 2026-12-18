@@ -854,9 +854,7 @@ class PosixRegexSize(unittest.TestCase):
                 self.assertEqual(code, 0, out[-2000:])
 
 
-class ScriptKeyword(unittest.TestCase):
-    """A realm "script" with "{", "=" or a name after it, also with tokens of an alias or at the end of an included file."""
-
+class RealmBody(unittest.TestCase):
     HEAD = "id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n"
 
     def assert_parses(self, body, **files):
@@ -870,6 +868,10 @@ class ScriptKeyword(unittest.TestCase):
             code, out = check(path)
             self.assertEqual(sanitizer_findings(out), [], out)
             self.assertEqual(code, 0, out)
+
+
+class ScriptKeyword(RealmBody):
+    """A realm "script" with "{", "=" or a name after it, also with tokens of an alias or at the end of an included file."""
 
     def test_forms(self):
         for body in ("\tscript { permit }\n", "\tacl a { permit }\n\tscript = a\n", "\tscript a { permit }\n"):
@@ -888,6 +890,28 @@ class ScriptKeyword(unittest.TestCase):
 
     def test_script_at_the_end_of_an_included_file(self):
         self.assert_parses("\tinclude = $TMP/inc.cfg\n\t{ permit }\n", **{"inc.cfg": "\tscript"})
+
+
+class TimeKeyword(RealmBody):
+    """A realm "time" with "zone =" or a time range after it, also with tokens of an alias or at the end of an included file."""
+
+    def test_forms(self):
+        for body in ("\ttime zone = UTC\n", '\ttime x { "Any" }\n', '\ttime = x { "Any" }\n', '\ttime zone { "Any" }\n'):
+            with self.subTest(body=body):
+                self.assert_parses(body)
+
+    def test_forms_with_an_alias(self):
+        for alias, use in (('time x { "Any" }', "t"),
+                           ("time x", 't { "Any" }'),
+                           ("time zone", 't { "Any" }'),
+                           ("time zone", "t = UTC"),
+                           ("time", 't x { "Any" }'),
+                           ("zone = UTC", "time t")):
+            with self.subTest(alias=alias, use=use):
+                self.assert_parses("\talias t { %s }\n\t%s\n" % (alias, use))
+
+    def test_time_at_the_end_of_an_included_file(self):
+        self.assert_parses('\tinclude = $TMP/inc.cfg\n\tx { "Any" }\n', **{"inc.cfg": "\ttime"})
 
 
 class OwnConfigs(unittest.TestCase):

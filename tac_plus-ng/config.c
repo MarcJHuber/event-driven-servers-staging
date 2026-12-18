@@ -2466,22 +2466,25 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    parse_timespec(r->timespectable, sym);
 	    continue;
 	case S_time:{
-		struct sym sym_bak;
-		memcpy(&sym_bak, sym, sizeof(struct sym));
+		// time zone = <zone>, or a time range: time [=] <name> { ... }
 		sym_get(sym);
-		if (sym->code != S_zone) {
-		  try_timespec:
-		    memcpy(sym, &sym_bak, sizeof(struct sym));
-		    sym->code = S_timespec;
-		    continue;
+		int zone = sym->code == S_zone;
+		if (zone) {
+		    sym_get(sym);
+		    if (sym->code == S_equal) {
+			sym_get(sym);
+			setenv("TZ", sym->buf, 1);
+			tzset();
+			sym_get(sym);
+			continue;
+		    }
 		}
-		parse(sym, S_zone);
-		if (sym->code != S_equal)
-		    goto try_timespec;
-		parse(sym, S_equal);
-		setenv("TZ", sym->buf, 1);
-		tzset();
-		sym_get(sym);
+		if (!r->timespectable)
+		    r->timespectable = init_timespec();
+		if (zone)
+		    parse_timespec_named(r->timespectable, sym, "zone");
+		else
+		    parse_timespec_value(r->timespectable, sym);
 		continue;
 	    }
 	case S_realm:

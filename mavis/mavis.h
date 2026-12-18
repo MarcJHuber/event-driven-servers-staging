@@ -518,6 +518,8 @@ int eval_timespec(struct mavis_timespec *, char **);
 
 int parse_cron(struct mavis_tm *, char *);
 void parse_timespec(rb_tree_t *, struct sym *);
+void parse_timespec_value(rb_tree_t *, struct sym *);
+void parse_timespec_named(rb_tree_t *, struct sym *, char *);
 struct mavis_timespec *find_timespec(rb_tree_t *, char *);
 rb_tree_t *init_timespec(void);
 
