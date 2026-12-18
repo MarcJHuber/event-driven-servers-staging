@@ -342,11 +342,13 @@ class MalformedReply(unittest.TestCase):
 
     ADDRESS = "127.0.0.1"
 
-    def serve(self, attributes, trailer):
+    def serve(self, attributes, trailer, wrong=None):
         """Answer one Access-Request with an Access-Accept: attributes, Message-Authenticator, trailer.
 
         tactester looks for the Message-Authenticator before it dumps the
-        reply, so a malformed attribute must come after it.
+        reply, so a malformed attribute must come after it. wrong: ("ra", i)
+        changes byte i of the Response Authenticator, ("ma", i) byte i of
+        the Message-Authenticator before the Response Authenticator is computed.
         """
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.addCleanup(sock.close)
@@ -360,11 +362,15 @@ class MalformedReply(unittest.TestCase):
             ma = len(attributes) + 2
             attrs = attributes + bytes([radius.MESSAGE_AUTHENTICATOR, 18]) + bytes(16) + trailer
             head = struct.pack("!BBH", ACCESS_ACCEPT, identifier, radius.HEADER_LEN + len(attrs))
-            mac = hmac.new(SECRET.encode(), head + request_authenticator + attrs, hashlib.md5).digest()
-            attrs = attrs[:ma] + mac + attrs[ma + 16:]
+            mac = bytearray(hmac.new(SECRET.encode(), head + request_authenticator + attrs, hashlib.md5).digest())
+            if wrong and wrong[0] == "ma":
+                mac[wrong[1]] ^= 1
+            attrs = attrs[:ma] + bytes(mac) + attrs[ma + 16:]
             # RFC 2865 3: MD5(Code + Identifier + Length + Request Authenticator + Attributes + secret)
-            auth = hashlib.md5(head + request_authenticator + attrs + SECRET.encode()).digest()
-            sock.sendto(head + auth + attrs, peer)
+            auth = bytearray(hashlib.md5(head + request_authenticator + attrs + SECRET.encode()).digest())
+            if wrong and wrong[0] == "ra":
+                auth[wrong[1]] ^= 1
+            sock.sendto(head + bytes(auth) + attrs, peer)
 
         t = threading.Thread(target=answer, daemon=True)
         t.start()
@@ -379,6 +385,19 @@ class MalformedReply(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as tmp:
                     lines = run_tactester(self, tmp, self.ADDRESS, port, "-m", "authc", "-u", "alice", "-p", "alicepw")
                 self.assertEqual(lines, ["authc ack", "Reply-Message=ok", "Message-Authenticator=..."])
+
+    def test_reply_with_one_wrong_byte_is_refused(self):
+        """The first and the last byte of the Response Authenticator and of the Message-Authenticator."""
+        for wrong in (("ra", 0), ("ra", 15), ("ma", 0), ("ma", 15)):
+            with self.subTest(wrong=wrong):
+                port = self.serve(bytes([radius.REPLY_MESSAGE, 4]) + b"ok", b"", wrong=wrong)
+                with tempfile.TemporaryDirectory() as tmp:
+                    lines = run_tactester(self, tmp, self.ADDRESS, port, "-m", "authc", "-u", "alice", "-p", "alicepw")
+                self.assertEqual(lines, ["authc nak"])
+        port = self.serve(bytes([radius.REPLY_MESSAGE, 4]) + b"ok", b"")
+        with tempfile.TemporaryDirectory() as tmp:
+            lines = run_tactester(self, tmp, self.ADDRESS, port, "-m", "authc", "-u", "alice", "-p", "alicepw")
+        self.assertEqual(lines, ["authc ack", "Reply-Message=ok", "Message-Authenticator=..."])
 
     def test_two_byte_attribute_at_the_end(self):
         """An attribute of only type and length is valid at the end of the packet too."""

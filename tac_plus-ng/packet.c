@@ -59,6 +59,7 @@
 #include "headers.h"
 #include "misc/mymd5.h"
 #ifdef WITH_SSL
+#include <openssl/crypto.h>
 #include <openssl/hmac.h>
 #include <openssl/evp.h>
 #endif
@@ -69,6 +70,20 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 
 static int write_packet(struct context *, tac_pak *);
 static tac_session *new_session(struct context *, tac_pak_hdr *, rad_pak_hdr *);
+
+// 0 if a and b are equal. The time does not depend on the data.
+static int memcmp_const_time(const void *a, const void *b, size_t len)
+{
+#ifdef WITH_SSL
+    return CRYPTO_memcmp(a, b, len);
+#else
+    const volatile u_char *x = a, *y = b;
+    u_char d = 0;
+    for (size_t i = 0; i < len; i++)
+	d |= x[i] ^ y[i];
+    return d;
+#endif
+}
 
 static void md5_xor(tac_pak_hdr *hdr, char *key, int keylen)
 {
@@ -1545,7 +1560,7 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_
 		{.iov_base = k->key,.iov_len = k->len }
 	    };
 	    md5v(digest, MD5_LEN, iov, 4);
-	    if (!memcmp(digest, pak->authenticator, 16))
+	    if (!memcmp_const_time(digest, pak->authenticator, 16))
 		break;
 	}
 	if (!k) {
@@ -1593,7 +1608,7 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_
 		 ma_calculated, &ma_calculated_len);
 	    memcpy(message_authenticator, ma_original, 16);
 	    memcpy(pak->authenticator, authenticator_original, 16);
-	    if (!memcmp(ma_original, ma_calculated, 16)) {
+	    if (!memcmp_const_time(ma_original, ma_calculated, 16)) {
 		*message_authenticator_seen = -1;
 		if (ctx->key->warn && (ctx->key->warn <= io_now.tv_sec))
 		    report(NULL, LOG_INFO_KEY, ~0, "%s uses deprecated radius key (line %d)", ctx->device_addr_ascii.txt, ctx->key->line);

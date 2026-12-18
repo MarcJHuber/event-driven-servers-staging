@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <ctype.h>
 #include <arpa/inet.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include "misc/mymd5.h"
@@ -684,7 +685,7 @@ static int aaa_authc_radius(struct aaa *aaa, char *user, char *remoteaddr, char 
 	};
 	u_char a[MD5_LEN];
 	md5v(a, MD5_LEN, iov, 4);
-	if (memcmp(a, ia, MD5_LEN))
+	if (CRYPTO_memcmp(a, ia, MD5_LEN))
 	    return -1;
 
 	memcpy(ipkt->authenticator, opkt->authenticator, MD5_LEN);
@@ -714,7 +715,7 @@ static int aaa_authc_radius(struct aaa *aaa, char *user, char *remoteaddr, char 
 	u_char cma[16];
 	u_int ma_len = 16;
 	HMAC(EVP_md5(), aaa->conn->key, strlen(aaa->conn->key), (u_char *) ipkt, ipkt_len, cma, &ma_len);
-	if (memcmp(ima, cma, 16))
+	if (CRYPTO_memcmp(ima, cma, 16))
 	    return -1;
 	memcpy(t + 2, ima, 16);
     }
@@ -835,7 +836,7 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
 	};
 	u_char a[MD5_LEN];
 	md5v(a, MD5_LEN, iov, 4);
-	if (memcmp(a, ia, MD5_LEN))
+	if (CRYPTO_memcmp(a, ia, MD5_LEN))
 	    return -1;
 
 	memcpy(ipkt->authenticator, opkt->authenticator, MD5_LEN);
@@ -864,7 +865,7 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
 	    u_char cma[16];
 	    u_int ma_len = 16;
 	    HMAC(EVP_md5(), aaa->conn->key, strlen(aaa->conn->key), (u_char *) ipkt, ipkt_len, cma, &ma_len);
-	    if (memcmp(ima, cma, 16))
+	    if (CRYPTO_memcmp(ima, cma, 16))
 		return -1;
 	    memcpy(t + 2, ima, 16);
 	}
