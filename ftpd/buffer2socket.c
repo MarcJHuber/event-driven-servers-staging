@@ -64,6 +64,9 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
     db = ctx->dbufi;
 
 #ifdef WITH_ZLIB
+    if (ctx->mode == 'z' && !ctx->dbufi && !ctx->filename[0])
+	/* the rest of a compressed listing */
+	db = ctx->dbuf;
     if (ctx->mode == 'z' && ctx->dbufi && !ctx->filename[0]) {
 	struct buffer *out, *in;
 	ctx->deflate_level = 9;
@@ -86,6 +89,9 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 	    int len;
 	    int res;
 
+	    while (in->next && in->offset == in->length)
+		in = buffer_free(in);
+
 	    if (out->length == out->size || ctx->zstream->avail_out == 0) {
 		out = buffer_append(out, buffer_get());
 		out = out->next;
@@ -104,7 +110,7 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 	    switch (res) {
 	    case Z_OK:
 		Debug((DEBUG_PROC, "Z_OK\n"));
-		in = buffer_truncate(in, (off_t) len);
+		in->offset += (size_t) len;
 		break;
 	    case Z_STREAM_END:
 		Debug((DEBUG_PROC, "Z_STREAM_END\n"));
