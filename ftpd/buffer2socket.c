@@ -26,13 +26,12 @@ static int calculate_shape(struct context *ctx)
     return ctx->tv_shape.tv_sec > 0;
 }
 
-static void set_out(struct context *ctx, int i __attribute__((unused)))
+void set_out_d(struct context *ctx, int i __attribute__((unused)))
 {
-    Debug((DEBUG_PROC, "set_out(%d)\n", ctx->dfn));
-    if (ctx && ctx->dfn > -1) {
-	io_sched_pop(ctx->io, ctx);
+    Debug((DEBUG_PROC, "set_out_d(%d)\n", ctx->dfn));
+    io_sched_pop(ctx->io, ctx);
+    if (ctx->dfn > -1)
 	io_set_o(ctx->io, ctx->dfn);
-    }
 }
 
 void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
@@ -354,7 +353,7 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 	cleanup_data(ctx, ctx->dfn);
     } else if (calculate_shape(ctx)) {
 	io_clr_o(ctx->io, ctx->dfn);
-	io_sched_add(ctx->io, ctx, (void *) set_out, ctx->tv_shape.tv_sec, ctx->tv_shape.tv_usec);
+	io_sched_add(ctx->io, ctx, (void *) set_out_d, ctx->tv_shape.tv_sec, ctx->tv_shape.tv_usec);
     }
 
     DebugOut(DEBUG_BUFFER);

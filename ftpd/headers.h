@@ -360,6 +360,7 @@ void accept_data(struct context *, int);
 void connect_data(struct context *, int);
 void accept_control(struct context *, int);
 void buffer2socket(struct context *, int);
+void set_out_d(struct context *, int);
 void socket2buffer(struct context *, int);
 void file2buffer(struct context *, int);
 void buffer2file(struct context *, int);

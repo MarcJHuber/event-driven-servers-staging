@@ -178,6 +178,8 @@ void cleanup_data(struct context *ctx, int cur __attribute__((unused)))
     /* the stream of an aborted transfer must not continue in the next one */
     cleanup_zstream(ctx);
 #endif
+    /* the shaping delay of this transfer must not start the output of the next one */
+    io_sched_del(ctx->io, ctx, (void *) set_out_d);
     ctx->estp = 0;
     ctx->estp_valid = 0;
     ctx->passive_transfer = 0;
