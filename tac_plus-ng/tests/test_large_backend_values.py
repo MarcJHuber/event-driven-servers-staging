@@ -8,8 +8,9 @@ import json
 import os
 import resource
 import sys
+import unittest
 
-from tactest import DaemonTestCase
+from tactest import DaemonTestCase, config, prefix
 
 SIZE = 16 * 1024 * 1024
 STACK = 8 * 1024 * 1024
@@ -102,3 +103,30 @@ class LargeBackendValues(Backend, DaemonTestCase):
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
 
+    # values of the back-end in other stack buffers
+
+    def test_large_challenge(self):
+        """The challenge prompt was built in a stack buffer of the size of the challenge."""
+        challenge = "c" * SIZE
+        policy = PERMIT.replace("login backend = mavis", "login backend = mavis chalresp")
+        d = self.backend_daemon({"CHAL": {"51": challenge}}, policy)
+        with d.connect() as c:
+            r = c.ascii_login("alice", "pw")
+        self.assertEqual(r.status_name, "PASS")
+        # the TACACS+ server message has at most 65535 bytes
+        self.assertTrue(r.replies[0].server_msg.startswith("\n" + "c" * 1000), r.replies[0].status_name)
+
+
+@unittest.skipUnless(os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK), "no tac_plus in the installation under test")
+class LargeBackendValuesTacPlus(Backend, DaemonTestCase):
+    PROGRAM = "tac_plus"
+    TEMPLATE = config.TAC_PLUS
+
+    def test_large_challenge(self):
+        """The challenge prompt and the banner of its text were built in stack buffers of the size of the challenge."""
+        policy = MAVIS.replace("login backend = mavis", "login backend = mavis chalresp")
+        d = self.backend_daemon({"CHAL": {"51": "c" * SIZE}}, policy)
+        with d.connect() as c:
+            r = c.ascii_login("alice", "pw")
+        self.assertEqual(r.status_name, "PASS")
+        self.assertTrue(r.replies[0].server_msg.startswith("\n\n" + "c" * 1000), r.replies[0].status_name)

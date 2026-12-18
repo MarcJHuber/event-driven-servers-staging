@@ -1309,7 +1309,8 @@ static void send_password_prompt(tac_session *session, enum pw_ix pw_ix, void (*
 	    size_t chal_len = strlen(session->challenge);
 	    char *resp = eval_log_format(session, session->ctx, NULL, li_response, io_now.tv_sec, &resp_len);
 	    str_t user_msg = session->user_msg;
-	    char chal[40 + chal_len + resp_len + user_msg.len];
+	    size_t chal_size = 40 + chal_len + resp_len + user_msg.len;
+	    char *chal = Xcalloc(1, chal_size);
 	    char *t = chal;
 	    if (!session->welcome_banner || !session->welcome_banner[0])
 		*t++ = '\n';
@@ -1333,6 +1334,7 @@ static void send_password_prompt(tac_session *session, enum pw_ix pw_ix, void (*
 	    send_authen_reply(session,
 			      TAC_PLUS_AUTHEN_STATUS_GETPASS, prompt, 0, NULL, 0,
 			      (session->ctx->realm->chalresp_noecho == TRISTATE_YES) ? TAC_PLUS_REPLY_FLAG_NOECHO : 0);
+	    free(chal);
 	    return;
 	}
     }
