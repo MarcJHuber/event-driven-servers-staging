@@ -1206,6 +1206,16 @@ void tac_read(struct context *ctx, int cur)
     tac_session *session = RB_lookup_session(ctx->sessions, ctx->hdr.tac.session_id);
 
     if (session) {
+	// RFC 8907 4.1: a client sends odd numbers only; an even number matched while the session waited for its reply
+	if (!(ctx->hdr.tac.seq_no & 1)) {
+	    report(session, LOG_ERR, ~0, "%s: sequence number %d ends session %.8x", ctx->device_addr_ascii.txt, (int) ctx->hdr.tac.seq_no,
+		   ntohl(ctx->hdr.tac.session_id));
+	    // no use of ctx after cleanup_session(), which may free it
+	    mem_free(ctx->mem, &ctx->in);
+	    ctx->hdroff = 0;
+	    cleanup_session(session, 1);
+	    return;
+	}
 	if (session->seq_no / 2 == ctx->host->max_rounds) {
 	    report(session, LOG_ERR, ~0,
 		   "%s: Limit of %d rounds reached for session %.8x", ctx->device_addr_ascii.txt, (int) ctx->host->max_rounds,
