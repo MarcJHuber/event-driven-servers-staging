@@ -492,8 +492,15 @@ PROC_CHILDREN = LINUX and os.path.exists("/proc/%d/task/%d/children" % (os.getpi
 
 def children(pid, procs=None):
     """{pid: proc_stat()} of the children of pid that are not gone (Linux); procs: an all_processes() to use for it."""
-    if not PROC_CHILDREN:
-        return {p: st for p, st in (all_processes() if procs is None else procs).items() if st[1] == pid}
+    if PROC_CHILDREN:
+        found = children_files(pid)
+        if found is not None:
+            return found
+    return {p: st for p, st in (all_processes() if procs is None else procs).items() if st[1] == pid}
+
+
+def children_files(pid):
+    """children() from the children file of each thread of pid; None if a thread exited during the read."""
     try:
         tasks = os.listdir("/proc/%d/task" % pid)
     except OSError:
@@ -504,7 +511,8 @@ def children(pid, procs=None):
             with open("/proc/%d/task/%s/children" % (pid, tid)) as f:
                 pids = [int(p) for p in f.read().split()]
         except OSError:
-            continue
+            # the children of an exited thread move to another thread, which can be read already
+            return None
         for p in pids:
             st = proc_stat(p)
             if st and st[1] == pid:

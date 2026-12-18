@@ -1290,6 +1290,33 @@ class Children(unittest.TestCase):
         scan = {p: st for p, st in daemon.all_processes().items() if st[1] == os.getpid()}
         self.assertEqual(found.keys(), scan.keys())
 
+    def test_thread_that_exits_during_the_read(self):
+        """A thread exits after the main thread's file was read: its child moves to the main thread and is still found."""
+        started, done, procs = threading.Event(), threading.Event(), []
+
+        def start_child():
+            procs.append(subprocess.Popen(["sleep", "30"]))
+            started.set()
+            done.wait(30)
+        t = threading.Thread(target=start_child)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(done.set)
+        self.assertTrue(started.wait(10))
+        self.addCleanup(procs[0].wait)
+        self.addCleanup(procs[0].kill)
+        task = "/proc/%d/task/%d" % (os.getpid(), t.native_id)
+
+        def open_after_the_exit(path, *args, **kw):
+            if path == task + "/children":
+                done.set()
+                t.join()
+                self.assertTrue(poll(lambda: not os.path.exists(task), 5), "the thread did not exit")
+            return open(path, *args, **kw)
+        with mock.patch.object(daemon, "open", open_after_the_exit, create=True):
+            found = daemon.children(os.getpid())
+        self.assertIn(procs[0].pid, found)
+
 
 @unittest.skipUnless(LINUX, "process state from /proc")
 class Sigstop(unittest.TestCase):
