@@ -500,14 +500,10 @@ static void acl_conf_set_defaults()
     deflate_level_dfl.value.i = 6;
 }
 
-static union whatever
-*acl_conv_eval(struct context *ctx, struct acl_conf *ac, char *arg, char *path)
+/* the value of the first rule from a that matches, or NULL */
+static union whatever *acl_conv_match(struct context *ctx, struct acl_conf *a, char *arg, char *path)
 {
-    struct acl_conf *a = NULL;
-    if (ac->next)
-	ac = ac->next;
-
-    for (a = ac; a; a = a->next) {
+    for (; a; a = a->next) {
 	enum token match;
 	Debug((DEBUG_ACL, "acl_conv_eval ACL: %s\n", a ? a->name : "unknown!?"));
 
@@ -531,8 +527,25 @@ static union whatever
 	    return &a->value;
 	}
     }
+    return NULL;
+}
 
-    return &ac->value;		// the default
+static union whatever
+*acl_conv_eval(struct context *ctx, struct acl_conf *ac, char *arg, char *path)
+{
+    union whatever *u;
+    if (ac->next)
+	ac = ac->next;
+
+    u = acl_conv_match(ctx, ac, arg, path);
+    return u ? u : &ac->value;	// the default
+}
+
+/* a logout action applies only when one of its configured rules matches */
+static u_int acl_conv_eval_logout(struct context *ctx, struct acl_conf *ac)
+{
+    union whatever *u = acl_conv_match(ctx, ac->next, NULL, NULL);
+    return u ? u->ui : ac->value.ui;
 }
 
 __inline__ static sockaddr_union *acl_conv_eval_su(struct context *ctx, struct acl_conf *ac, char *arg, char *path)
@@ -652,8 +665,8 @@ static void acl_conf_copy(struct context *ctx)
     ctx->authfailures_max = acl_conv_eval_i(ctx, &authfailures_max, NULL, NULL);
     ctx->authfailures_bye = acl_conv_eval_i(ctx, &authfailures_bye, NULL, NULL);
     ctx->welcome = acl_conv_eval_s(ctx, &welcome, NULL, NULL);
-    ctx->welcome_bye = acl_conv_eval_ui(ctx, &welcome_bye, NULL, NULL);
-    ctx->banner_bye = acl_conv_eval_ui(ctx, &banner_bye, NULL, NULL);
+    ctx->welcome_bye = acl_conv_eval_logout(ctx, &welcome_bye);
+    ctx->banner_bye = acl_conv_eval_logout(ctx, &banner_bye);
     ctx->ftpuser = acl_conv_eval_s(ctx, &ftpuser, NULL, NULL);
     ctx->ftpgroup = acl_conv_eval_s(ctx, &ftpgroup, NULL, NULL);
     ctx->banner = acl_conv_eval_s(ctx, &banner, NULL, NULL);
