@@ -5431,17 +5431,17 @@ static struct mavis_action *tac_script_parse_r(tac_user * u, struct sym *sym, in
     case S_return:
     case S_permit:
     case S_deny:
-	m = mavis_action_new(sym, NULL);
+	m = mavis_action_new(sym, mem);
 	break;
     case S_context:
     case S_message:
-	m = mavis_action_new(sym, NULL);
+	m = mavis_action_new(sym, mem);
 	parse(sym, S_equal);
 	m->b.v = mem_strdup(mem, sym->buf);
 	tac_sym_get(sym);
 	break;
     case S_if:
-	m = mavis_action_new(sym, NULL);
+	m = mavis_action_new(sym, mem);
 	m->a.c = tac_script_cond_parse(u, sym);
 	m->b.a = tac_script_parse_r(u, sym, 0);
 	if (sym->code == S_else) {

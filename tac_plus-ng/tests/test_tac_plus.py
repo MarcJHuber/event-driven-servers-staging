@@ -6,6 +6,7 @@ with config.TAC_PLUS around the policy, in tac_plus syntax.
 
 import grp
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,11 +15,11 @@ import unittest
 from unittest import mock
 
 from tactest import GROUP_DB, LINUX, DaemonTestCase, Stub, config, crypto, features, prefix, run_with_group_db, sample
-from tactest.daemon import parse_only
+from tactest.daemon import parse_only, sanitizers
 from tactest.tacacs import (AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
                             VERSION_ONE, Packet)
 from test_author import ReplyArgumentLimitTests, long_arg, many_sets
-from test_mavis import COND_DEPTH_MAX, DEEP_CONDITIONS, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET
+from test_mavis import COND_DEPTH_MAX, DEEP_CONDITIONS, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET, worker_leaks
 from test_process import DoneMessagesWaitForSpawnd, RetiringWorkerTests
 
 TAC_PLUS = os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK)
@@ -1132,6 +1133,30 @@ class PosixRegexSize(TacPlusTestCase):
                 self.assertLess(grown, growth_kb, "the worker grew by %d kB" % grown)
                 self.assertEqual(status, parse_error)
                 self.assertEqual(pap(d, stub, "alex", conditions(REGEXES_AT_THE_LIMITS)), "PASS")
+
+
+@unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
+class ProfileScriptFreed(TacPlusTestCase):
+    """free_user() did not free the script actions of a back-end profile: each login lost them."""
+
+    CONFIG = None
+
+    def test_logins(self):
+        # the slow unwinder finds mavis_action_new() in the stack
+        with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "detect_leaks=1:fast_unwind_on_malloc=0"}):
+            # no cache: each login parses the profile into a new user, which the session frees
+            d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tcache timeout = 0\n" + MAVIS_BACKEND, check=False)
+        stub = Stub(d)
+        script = '{ service = shell { script = { if (user == alice) { message = "hello" permit } else deny } } }'
+        stub.set(users={"alice": {"password": "pw", "profile": script}})
+        for _ in range(3):
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.author("alice", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"] * 3 + ["INFO"])
+        (worker,) = d.workers().items()
+        self.assertEqual([b for b in worker_leaks(self, d, worker) if re.search(r" in mavis_action_new ", b)], [])
 
 
 if __name__ == "__main__":
