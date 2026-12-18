@@ -615,6 +615,17 @@ static int list_dir(struct context *ctx, char *dirname, char *filter)
     return 0;
 }
 
+static void list_dir_end(struct context *ctx)
+{
+    io_sched_pop(ctx->io, ctx);
+    RB_tree_delete(ctx->filelist);
+    ctx->filelist = NULL;
+    if (ctx->dirfn > -1)
+	close(ctx->dirfn);
+    ctx->dirfn = -1;
+    ctx->pst_valid = 0;
+}
+
 static void list_dir_details(struct context *ctx, int cur __attribute__((unused)))
 {
     rb_node_t *rbn;
@@ -635,11 +646,7 @@ static void list_dir_details(struct context *ctx, int cur __attribute__((unused)
     }
 
     if (ctx->dirfn < 0 || fchdir(ctx->dirfn)) {
-	RB_tree_delete(ctx->filelist);
-	ctx->filelist = NULL;
-	if (chdir("/")) {
-	    // FIXME
-	}
+	list_dir_end(ctx);
 	DebugOut(DEBUG_PROC);
 	return;
     }
@@ -678,12 +685,7 @@ static void list_dir_details(struct context *ctx, int cur __attribute__((unused)
 
     if (RB_empty(ctx->filelist)) {
 	Debug((DEBUG_PROC, "filelist empty\n"));
-	io_sched_pop(ctx->io, ctx);
-	RB_tree_delete(ctx->filelist);
-	ctx->filelist = NULL;
-	close(ctx->dirfn);
-	ctx->dirfn = -1;
-	ctx->pst_valid = 0;
+	list_dir_end(ctx);
     } else
 	io_sched_renew_proc(ctx->io, ctx, (void *) list_dir_details);
 
