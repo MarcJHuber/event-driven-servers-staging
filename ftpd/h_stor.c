@@ -101,7 +101,7 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
     int f = -1, dirfd = -1;
     struct stat st;
     int stou = 0;
-    char tbuf[PATH_MAX + 13];
+    char tbuf[] = "stou.XXXXXX";
 
     DebugIn(DEBUG_COMMAND);
 
@@ -130,7 +130,6 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
 
     if (!arg) {
 	stou = -1;
-	snprintf(tbuf, sizeof(tbuf), "%s/stou.XXXXXX", ctx->cwd);
 	arg = tbuf;
 
 	t = buildpath(ctx, arg);
