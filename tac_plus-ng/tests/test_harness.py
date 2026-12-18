@@ -1347,6 +1347,22 @@ class Children(unittest.TestCase):
             found = daemon.children(os.getpid())
         self.assertLessEqual({kids[1].pid, kids[2].pid}, found.keys())
 
+    @unittest.skipUnless(daemon.PROC_CHILDREN, "a kernel without children files")
+    def test_task_directory_that_cannot_be_read(self):
+        """An error on the task directory of a live process: children() reads all processes, it does not give none."""
+        child = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        task, listdir = "/proc/%d/task" % os.getpid(), os.listdir
+
+        def denied(path):
+            if path == task:
+                raise PermissionError("no access to " + path)
+            return listdir(path)
+        with mock.patch.object(daemon.os, "listdir", denied):
+            found = daemon.children(os.getpid())
+        self.assertIn(child.pid, found)
+
 
 @unittest.skipUnless(LINUX, "process state from /proc")
 class Sigstop(unittest.TestCase):
