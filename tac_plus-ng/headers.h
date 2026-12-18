@@ -841,6 +841,9 @@ struct context {
     char **tls_peer_cert_san;
     size_t tls_peer_cert_san_count;
     BIO *rbio;
+    uint64_t dtls_bytes_in;	// while dtls_pending: the bytes from the peer, and those to it
+    uint64_t dtls_bytes_out;
+    time_t dtls_cookie_at;	// DTLSv1_listen() checks the cookie with the keys of this time (dtls_hello_check())
     struct fingerprint *fingerprint;
 #endif
     u_int tls_versions;
@@ -878,6 +881,7 @@ struct context {
 #ifdef OPENSSL_IS_BORINGSSL
 	BISTATE(dtls_retransmitted);	/* the DTLS timer sent the flight again, no datagram of the peer since (no cookie exchange) */
 #endif
+	BISTATE(dtls_pending);	/* a DTLS handshake that waits for the ClientHello with the cookie (DTLS 1.3, or a ClientHello in fragments): no user */
 	BISTATE(use_tls_psk);
 	BISTATE(tacacs_seen);	/* an earlier packet was TACACS+ */
 	TRISTATE(tls_autodetect);
@@ -894,6 +898,8 @@ struct context {
     int udp_listener;		// the spawnd listener of a UDP context, for SCM_UDPRETURN
     struct context *lru_prev;
     struct context *lru_next;
+    struct context *dtls_pending_prev;	// the handshakes that wait for their cookie, the oldest first
+    struct context *dtls_pending_next;
 };
 
 struct logfile;

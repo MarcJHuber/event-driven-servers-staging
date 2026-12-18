@@ -461,6 +461,15 @@ def proc_stat(pid):
     return fields[0], int(fields[1]), int(fields[19]), int(fields[3])
 
 
+def process_title(pid):
+    """The process title (/proc/<pid>/cmdline): b"" after the end of the process."""
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return f.read()
+    except (FileNotFoundError, ProcessLookupError):    # ProcessLookupError: reaped after the open()
+        return b""
+
+
 def sigstop(pid, timeout=5):
     """SIGSTOP pid and wait until it is stopped (Linux). If it does not stop in time, it gets SIGCONT."""
     os.kill(pid, signal.SIGSTOP)

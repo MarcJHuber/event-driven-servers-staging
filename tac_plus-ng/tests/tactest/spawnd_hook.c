@@ -2,9 +2,17 @@
  *
  * TACTEST_SPAWND_HOOK names a directory. The test creates one of these files in it:
  *   pause-before, pause-after: the next such connect() creates "paused" before (or after) the connect and waits up
- *       to 10 s for "go"; then it removes "paused". "paused" has the inode of the socket.
+ *       to 60 s for "go"; then it removes "paused". "paused" has the inode of the socket. If it cannot create
+ *       "paused", it does not wait.
  *   fail: each such connect() fails with EACCES, as for a route of type "prohibit", and creates "failed"
  *   pause-send-N: the next sendmsg() on a Unix socket of a message of type N (enum scm_token) waits as above
+ *   full-send-N: while it exists, sendmsg() of type N fails with EAGAIN, as on a full socket (also in the workers);
+ *       the hook writes the pid of the process to "full-sent-N"
+ *   fail-send-N: as full-send-N, but with EPIPE, as after the end of spawnd; the pid goes to "fail-sent-N"
+ *   full-write-udp: while it exists, write() on a UDP socket fails with EAGAIN, as on a full socket (the DTLS records
+ *       of a worker); the hook writes the pid of the process and the CLOCK_MONOTONIC time of the first such write
+ *       to "full-written-udp"
+ *   monotonic-offset: while it exists, clock_gettime(CLOCK_MONOTONIC) adds the seconds in it (the DTLS cookie key)
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -16,6 +24,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -26,19 +35,33 @@ static int take(const char *dir, const char *name)
     return !unlink(path);
 }
 
-static void create(const char *dir, const char *name, const char *text)
+// Each process writes its own file, so no other writer truncates it; keep: link(), so the file of the first writer stays.
+// Returns 1 if the file has the whole text.
+static int create(const char *dir, const char *name, const char *text, int keep)
 {
     char path[4096];
-    snprintf(path, sizeof(path), "%s/%s.new", dir, name);
+    snprintf(path, sizeof(path), "%s/%s.%d.new", dir, name, (int) getpid());
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
     if (fd < 0)
-	return;
-    if (write(fd, text, strlen(text)) < 0)
-	perror("spawnd_hook");
-    close(fd);
+	return 0;
+    size_t len = strlen(text);
+    int complete = write(fd, text, len) == (ssize_t) len;
+    if (close(fd) || !complete) {	// a later call publishes the whole text
+	unlink(path);
+	return 0;
+    }
     char final[4096];
     snprintf(final, sizeof(final), "%s/%s", dir, name);
-    rename(path, final);
+    int published;
+    if (keep) {
+	published = !link(path, final);
+	unlink(path);
+    } else {
+	published = !rename(path, final);
+	if (!published)		// e.g. "final" is a directory
+	    unlink(path);
+    }
+    return published;
 }
 
 static void hold(const char *dir, int fd)
@@ -47,9 +70,10 @@ static void hold(const char *dir, int fd)
     char text[64];
     fstat(fd, &st);
     snprintf(text, sizeof(text), "%lu\n", (unsigned long) st.st_ino);
-    create(dir, "paused", text);
+    if (!create(dir, "paused", text, 0))	// the test waits for "paused" before it sends "go"
+	return;
     struct timespec ms = {.tv_nsec = 1000000 };
-    for (int i = 0; i < 10000 && !take(dir, "go"); i++)
+    for (int i = 0; i < 60000 && !take(dir, "go"); i++)
 	nanosleep(&ms, NULL);
     take(dir, "paused");
 }
@@ -81,7 +105,7 @@ int connect(int fd, const struct sockaddr *sa, socklen_t len)
     char path[4096];
     snprintf(path, sizeof(path), "%s/fail", dir);
     if (!access(path, F_OK)) {
-	create(dir, "failed", "");
+	create(dir, "failed", "", 0);
 	errno = EACCES;
 	return -1;
     }
@@ -108,6 +132,96 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 	snprintf(name, sizeof(name), "pause-send-%d", type);
 	if (take(dir, name))
 	    hold(dir, fd);
+	static const struct {
+	    const char *send, *sent;
+	    int error;
+	} modes[] = { { "full-send", "full-sent", EAGAIN }, { "fail-send", "fail-sent", EPIPE } };
+	for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+	    char path[4096];
+	    snprintf(path, sizeof(path), "%s/%s-%d", dir, modes[i].send, type);
+	    if (!access(path, F_OK)) {
+		char pid[32];
+		snprintf(pid, sizeof(pid), "%d", (int) getpid());
+		snprintf(name, sizeof(name), "%s-%d", modes[i].sent, type);
+		create(dir, name, pid, 0);
+		errno = modes[i].error;
+		return -1;
+	    }
+	}
     }
     return real(fd, msg, flags);
+}
+
+// write() runs in signal handlers (catchterm() of spawnd): resolve and format before, and keep that path async-signal-safe
+static ssize_t (*real_write)(int, const void *, size_t);
+static char write_dir[4000], offset_path[4096];
+
+__attribute__((constructor)) static void write_hook_init(void)
+{
+    real_write = (ssize_t (*)(int, const void *, size_t)) dlsym(RTLD_NEXT, "write");
+    const char *dir = getenv("TACTEST_SPAWND_HOOK");
+    if (dir && strlen(dir) < sizeof(write_dir)) {
+	strcpy(write_dir, dir);
+	snprintf(offset_path, sizeof(offset_path), "%s/monotonic-offset", dir);
+    }
+}
+
+static int udp_socket(int fd)
+{
+    int type = 0, protocol = 0, f = family(fd);
+    socklen_t len = sizeof(type);
+    if ((f != AF_INET && f != AF_INET6) || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_DGRAM)
+	return 0;
+    len = sizeof(protocol);
+    return !getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &len) && protocol == IPPROTO_UDP;
+}
+
+ssize_t write(int fd, const void *buf, size_t len)
+{
+    if (!real_write)		// a write before the constructor ran
+	write_hook_init();
+    if (!real_write) {
+	errno = ENOSYS;
+	return -1;
+    }
+    if (*write_dir) {
+	char path[4096];
+	strcpy(path, write_dir);
+	strcat(path, "/full-write-udp");
+	if (!access(path, F_OK) && udp_socket(fd)) {
+	    strcpy(path, write_dir);
+	    strcat(path, "/full-written-udp");
+	    if (access(path, F_OK)) {
+		struct timespec now;
+		char text[64];
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		snprintf(text, sizeof(text), "%d %lld.%09ld", (int) getpid(), (long long) now.tv_sec, now.tv_nsec);
+		create(write_dir, "full-written-udp", text, 1);
+	    }
+	    errno = EAGAIN;
+	    return -1;
+	}
+    }
+    return real_write(fd, buf, len);
+}
+
+// Raw system calls only: write() above calls it in signal handlers, and the allocator of ASan calls it (no dlsym())
+int clock_gettime(clockid_t id, struct timespec *ts)
+{
+    int result = (int) syscall(SYS_clock_gettime, id, ts);
+    if (result || id != CLOCK_MONOTONIC || !*offset_path)
+	return result;
+    int e = errno;
+    char text[32];
+    long fd = syscall(SYS_openat, AT_FDCWD, offset_path, O_RDONLY);
+    if (fd > -1) {
+	long n = syscall(SYS_read, fd, text, sizeof(text));
+	syscall(SYS_close, fd);
+	long offset = 0;
+	for (long i = 0; i < n && text[i] >= '0' && text[i] <= '9'; i++)
+	    offset = offset * 10 + text[i] - '0';
+	ts->tv_sec += offset;
+    }
+    errno = e;
+    return result;
 }

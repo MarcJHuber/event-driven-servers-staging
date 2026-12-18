@@ -428,6 +428,7 @@ class SpawndHook:
             select.select([], [], [], 0.005)
 
     def go(self):
+        self.test.assertTrue(os.path.exists(self.path("paused")), "the hook let spawnd go before the test")
         self.arm("go")
         self.wait(False)
 

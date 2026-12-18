@@ -901,6 +901,27 @@ class UnixDiagProbe(unittest.TestCase):
 SYS_EXIT = {"x86_64": 60, "aarch64": 93}.get(os.uname().machine)
 
 
+class ProcessTitle(unittest.TestCase):
+    """process_title() of a process that ends during the read."""
+
+    @unittest.skipUnless(LINUX, "/proc")
+    def test_process_reaped_between_open_and_read(self):
+        """The read of /proc/<pid>/cmdline after the end of the process gives ESRCH: process_title() gives b""."""
+        p = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        real_open = open
+
+        def open_then_reap(path, *args, **kwargs):
+            f = real_open(path, *args, **kwargs)
+            p.kill()
+            p.wait()
+            return f
+
+        with mock.patch("builtins.open", open_then_reap):
+            self.assertEqual(daemon.process_title(p.pid), b"")
+
+
 class SigStop(unittest.TestCase):
     """sigstop() of a process that it does not see stop."""
 
@@ -954,6 +975,79 @@ class SigStop(unittest.TestCase):
                 pass
         self.assertEqual(select.select([fd], [], [], 2)[0], [fd], "the thread that stopped did not go on")
         self.assertNotEqual(os.read(fd, 1), b"", "the process ended")
+
+
+@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+class SpawndHookMarker(unittest.TestCase):
+    """tactest/spawnd_hook.c publishes a marker file only with its whole text."""
+
+    def run_child(self, hook, code):
+        """Run the Python code with the hook: (pid, return code, stderr)."""
+        with subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              env=dict(os.environ, LD_PRELOAD=hook.lib, TACTEST_SPAWND_HOOK=hook.dir)) as p:
+            try:
+                err = p.communicate(timeout=30)[1]
+            except subprocess.TimeoutExpired:   # the end of the with block waits for the process
+                p.kill()
+                p.communicate()
+                raise
+        return p.pid, p.returncode, err
+
+    def test_short_write_publishes_no_marker(self):
+        """A marker write that the file size limit cuts short leaves no marker: the next write publishes the whole one."""
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        hook.arm("full-write-udp")
+        code = ("import os, resource, signal, socket\n"
+                "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+                "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+                "s.connect(('127.0.0.1', 9))\n"
+                "soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)\n"
+                "for limit in (4, soft):\n"
+                "    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard))\n"
+                "    try:\n"
+                "        os.write(s.fileno(), b'x')\n"
+                "    except BlockingIOError:\n"
+                "        pass\n"
+                "    else:\n"
+                "        raise SystemExit('no EAGAIN')\n"
+                "    if limit == 4 and os.path.exists(%r):\n"
+                "        raise SystemExit('a marker after the short write')\n" % hook.path("full-written-udp"))
+        pid, returncode, err = self.run_child(hook, code)
+        self.assertEqual(returncode, 0, err)
+        with open(hook.path("full-written-udp")) as f:
+            text = f.read()
+        self.assertRegex(text, r"^%d \d+\.\d{9}$" % pid)
+
+    def test_pause_without_its_marker_does_not_wait(self):
+        """connect() does not wait for "go" when the file size limit stops "paused": the test never sends "go"."""
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        hook.arm("pause-before")
+        code = ("import resource, signal, socket\n"
+                "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+                "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+                "s.bind(('127.0.0.1', 0))\n"
+                "resource.setrlimit(resource.RLIMIT_FSIZE, (1, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))\n"
+                "s.connect(('127.0.0.1', 9))\n")
+        returncode, err = self.run_child(hook, code)[1:]
+        self.assertEqual(returncode, 0, err)
+        self.assertFalse(os.path.exists(hook.path("pause-before")), "connect() did not take pause-before")
+        self.assertEqual(os.listdir(hook.dir), ["spawnd_hook.so"])
+
+    def test_pause_whose_marker_can_not_replace_its_path_leaves_no_file(self):
+        """connect() does not wait for "go" when "paused" is a directory, and it removes its temporary marker."""
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        os.mkdir(hook.path("paused"))
+        hook.arm("pause-before")
+        code = ("import socket\n"
+                "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+                "s.bind(('127.0.0.1', 0))\n"
+                "s.connect(('127.0.0.1', 9))\n")
+        returncode, err = self.run_child(hook, code)[1:]
+        self.assertEqual(returncode, 0, err)
+        self.assertEqual(sorted(os.listdir(hook.dir)), ["paused", "spawnd_hook.so"])
 
 
 class WchanProbe(unittest.TestCase):
