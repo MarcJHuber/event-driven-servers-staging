@@ -62,7 +62,7 @@ void h_size(struct context *ctx, char *arg)
 
     DebugIn(DEBUG_COMMAND);
 
-    if (ctx->use_ascii && ctx->ffn > -1)
+    if (ctx->use_ascii && (ctx->ffn > -1 || ctx->transfer_in_progress))
 	reply(ctx, MSG_452_Command_not_during_transfers);
     else if (!((t = buildpath(ctx, arg)) && !pickystat(ctx, &st, t)))
 	reply(ctx, MSG_550_No_such_file_or_directory);

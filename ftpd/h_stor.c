@@ -253,7 +253,8 @@ void h_stor(struct context *ctx, char *arg)
 void h_stou(struct context *ctx, char *arg __attribute__((unused)))
 {
     DebugIn(DEBUG_COMMAND);
-    ctx->io_offset = 0;
+    if (!ctx->transfer_in_progress)
+	ctx->io_offset = 0;
     h_xstor(ctx, NULL, O_TRUNC);
     DebugOut(DEBUG_COMMAND);
 }
@@ -261,7 +262,8 @@ void h_stou(struct context *ctx, char *arg __attribute__((unused)))
 void h_appe(struct context *ctx, char *arg)
 {
     DebugIn(DEBUG_COMMAND);
-    ctx->io_offset = 0;
+    if (!ctx->transfer_in_progress)
+	ctx->io_offset = 0;
     h_xstor(ctx, arg, O_APPEND);
     DebugOut(DEBUG_COMMAND);
 }

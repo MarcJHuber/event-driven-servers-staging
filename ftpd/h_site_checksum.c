@@ -181,12 +181,6 @@ static void checksum_start(struct context *ctx, char *arg)
 	    return;
 	}
 
-	if (ctx->ffn > -1) {
-	    reply(ctx, MSG_452_Command_not_during_transfers);
-	    DebugOut(DEBUG_COMMAND);
-	    return;
-	}
-
 	if (!((t = buildpath(ctx, arg)) && (!pickystat(ctx, &st, t)))) {
 	    reply(ctx, MSG_550_No_such_file_or_directory);
 	    DebugOut(DEBUG_COMMAND);
@@ -222,9 +216,23 @@ static void checksum_start(struct context *ctx, char *arg)
     DebugOut(DEBUG_COMMAND);
 }
 
+/* the file is read through the data buffer, and the transfer keeps its offsets */
+static int checksum_busy(struct context *ctx)
+{
+    if (ctx->ffn > -1 || ctx->transfer_in_progress) {
+	reply(ctx, MSG_452_Command_not_during_transfers);
+	return -1;
+    }
+    return 0;
+}
+
 void h_site_checksum(struct context *ctx, char *arg)
 {
     DebugIn(DEBUG_COMMAND);
+    if (checksum_busy(ctx)) {
+	DebugOut(DEBUG_COMMAND);
+	return;
+    }
     ctx->md_hash = 0;
     ctx->io_offset = ctx->io_offset_start = 0;
     ctx->io_offset_end = -1;
@@ -235,6 +243,10 @@ void h_site_checksum(struct context *ctx, char *arg)
 void h_hash(struct context *ctx, char *arg)
 {
     DebugIn(DEBUG_COMMAND);
+    if (checksum_busy(ctx)) {
+	DebugOut(DEBUG_COMMAND);
+	return;
+    }
     ctx->md_hash = 1;
     checksum_start(ctx, arg);
     DebugOut(DEBUG_COMMAND);
