@@ -36,7 +36,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 		char *hashdir;		\
 		char *hashfile;		\
 		char *hashfile_tmp;	\
-		off_t hashfile_offset;	\
+		int dir;		\
 		char *refusal_serial;	\
 		u_int blacklist_count;	\
 		time_t blacklist_period; \
@@ -47,6 +47,12 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 		uint64_t hashbits;
 
 #include "mavis.h"
+
+#define HAVE_mavis_new
+static void mavis_new(mavis_ctx *mcx)
+{
+    mcx->dir = -1;
+}
 
 #define HAVE_mavis_init_in
 static int mavis_init_in(mavis_ctx *mcx)
@@ -69,35 +75,36 @@ static int mavis_init_in(mavis_ctx *mcx)
 	UNUSED_RESULT(setegid(mcx->gid));
 	UNUSED_RESULT(seteuid(mcx->uid));
 
-	int private = !mavis_private_dir(MAVIS_name, mcx->hashdir);
+	// the module uses the directory of this check: the file names are relative to mcx->dir
+	mcx->dir = mavis_private_dir(MAVIS_name, mcx->hashdir);
 
-	mcx->hashfile_tmp = calloc(1, dirlen + 39 + 1 + 2 * sizeof(pid) + 10 /* safety margin in case I've messed up counting characters */ );
-	strncpy(mcx->hashfile_tmp, mcx->hashdir, dirlen);
-	mcx->hashfile_tmp[dirlen++] = '/';
+	mcx->hashfile_tmp = calloc(1, 39 + 1 + 2 * sizeof(pid) + 10 /* safety margin in case I've messed up counting characters */ );
 	pid = getpid();
-	mcx->hashfile_tmp[dirlen + 35] = '-';
-	tohex((u_char *) & pid, sizeof(pid), mcx->hashfile_tmp + dirlen + 36);
-	memcpy(mcx->hashfile_tmp + dirlen, mcx->hashfile_tmp + dirlen + 36, 8);
-	fn = private ? open(mcx->hashfile_tmp, O_CREAT | O_WRONLY, 0600) : -1;
+	mcx->hashfile_tmp[35] = '-';
+	tohex((u_char *) & pid, sizeof(pid), mcx->hashfile_tmp + 36);
+	memcpy(mcx->hashfile_tmp, mcx->hashfile_tmp + 36, 8);
+	fn = mcx->dir > -1 ? openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_WRONLY, 0600) : -1;
 	if (fn > -1) {
 	    close(fn);
-	    unlink(mcx->hashfile_tmp);
-	} else if (private)
+	    unlinkat(mcx->dir, mcx->hashfile_tmp, 0);
+	} else if (mcx->dir > -1)
 	    logerr("module %s: can't write to directory %s", MAVIS_name, mcx->hashdir);
 
 	UNUSED_RESULT(setegid(mcx->egid));
 	UNUSED_RESULT(seteuid(mcx->euid));
 
 	if (fn < 0) {
+	    if (mcx->dir > -1)
+		close(mcx->dir);
+	    mcx->dir = -1;
 	    Xfree(&mcx->hashdir);
 	    Xfree(&mcx->hashfile_tmp);
 	    DebugOut(DEBUG_MAVIS);
 	    return MAVIS_INIT_ERR;
 	}
-	mcx->hashfile_tmp[dirlen + 2] = '/';
-	mcx->hashfile = calloc(1, dirlen + 39 + 10 /* safety margin, see above */ );
-	memcpy(mcx->hashfile, mcx->hashfile_tmp, dirlen + 3);
-	mcx->hashfile_offset = dirlen;
+	mcx->hashfile_tmp[2] = '/';
+	mcx->hashfile = calloc(1, 39 + 10 /* safety margin, see above */ );
+	memcpy(mcx->hashfile, mcx->hashfile_tmp, 3);
     }
 
     DebugOut(DEBUG_MAVIS);
@@ -178,6 +185,9 @@ static void mavis_drop_in(mavis_ctx *mcx)
     Xfree(&mcx->hashdir);
     Xfree(&mcx->hashfile);
     Xfree(&mcx->hashfile_tmp);
+    if (mcx->dir > -1)
+	close(mcx->dir);
+    mcx->dir = -1;
     Xfree(&mcx->refusal_serial);
 }
 
@@ -231,21 +241,21 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     if (!t || strcmp(t, AV_V_TACTYPE_AUTH))
 	return MAVIS_DOWN;
 
-    get_hash(mcx, *ac, mcx->hashfile + mcx->hashfile_offset + 3);
-    mcx->hashfile[mcx->hashfile_offset] = mcx->hashfile[mcx->hashfile_offset + 3];
-    mcx->hashfile[mcx->hashfile_offset + 1] = mcx->hashfile[mcx->hashfile_offset + 4];
+    get_hash(mcx, *ac, mcx->hashfile + 3);
+    mcx->hashfile[0] = mcx->hashfile[3];
+    mcx->hashfile[1] = mcx->hashfile[4];
     UNUSED_RESULT(setegid(mcx->gid));
     UNUSED_RESULT(seteuid(mcx->uid));
-    fn = open(mcx->hashfile, O_RDONLY);
+    fn = openat(mcx->dir, mcx->hashfile, O_RDONLY);
     int res = MAVIS_DOWN;
     if (fn > -1) {
 	struct stat st = { 0 };
 	if (!fstat(fn, &st) && (st.st_mtime + mcx->blacklist_period < io_now.tv_sec)) {
-	    unlink(mcx->hashfile);	// blacklist period expired
+	    unlinkat(mcx->dir, mcx->hashfile, 0);	// blacklist period expired
 	} else {
 	    if (read_count(fn) >= mcx->blacklist_count) {
 		av_setf(*ac, AV_A_USER_RESPONSE, "Authentication failure (banned for another %ld seconds) [id: %s]",
-			(long) (st.st_mtime + mcx->blacklist_period - io_now.tv_sec), mcx->hashfile + mcx->hashfile_offset + 3);
+			(long) (st.st_mtime + mcx->blacklist_period - io_now.tv_sec), mcx->hashfile + 3);
 		av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
 		// the serial, not a flag: "skip" in "script interim" can keep the refusal away from mavis_recv_out()
 		strset(&mcx->refusal_serial, av_get(*ac, AV_A_SERIAL));
@@ -282,40 +292,40 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     if (!t || strcmp(t, AV_V_TACTYPE_AUTH))
 	return MAVIS_DOWN;
 
-    get_hash(mcx, *ac, mcx->hashfile + mcx->hashfile_offset + 3);
-    mcx->hashfile[mcx->hashfile_offset] = mcx->hashfile[mcx->hashfile_offset + 3];
-    mcx->hashfile[mcx->hashfile_offset + 1] = mcx->hashfile[mcx->hashfile_offset + 4];
+    get_hash(mcx, *ac, mcx->hashfile + 3);
+    mcx->hashfile[0] = mcx->hashfile[3];
+    mcx->hashfile[1] = mcx->hashfile[4];
 
     t = av_get(*ac, AV_A_RESULT);
     if (!t)
 	return MAVIS_DOWN;
 
     if (!strcmp(t, AV_V_RESULT_OK)) {
-	unlink(mcx->hashfile);
+	unlinkat(mcx->dir, mcx->hashfile, 0);
 	return MAVIS_DOWN;
     }
 
     if (strcmp(t, AV_V_RESULT_FAIL))
 	return MAVIS_DOWN;
 
-    mcx->hashfile_tmp[mcx->hashfile_offset] = mcx->hashfile[mcx->hashfile_offset + 3];
-    mcx->hashfile_tmp[mcx->hashfile_offset + 1] = mcx->hashfile[mcx->hashfile_offset + 4];
-    memcpy(mcx->hashfile_tmp + mcx->hashfile_offset + 3, mcx->hashfile + mcx->hashfile_offset + 3, 32);
-    mcx->hashfile_tmp[mcx->hashfile_offset + 3] = 0;
+    mcx->hashfile_tmp[0] = mcx->hashfile[3];
+    mcx->hashfile_tmp[1] = mcx->hashfile[4];
+    memcpy(mcx->hashfile_tmp + 3, mcx->hashfile + 3, 32);
+    mcx->hashfile_tmp[3] = 0;
 
     UNUSED_RESULT(setegid(mcx->gid));
     UNUSED_RESULT(seteuid(mcx->uid));
 
-    mkdir(mcx->hashfile_tmp, 0700);
-    mcx->hashfile_tmp[mcx->hashfile_offset + 3] = '/';
+    mkdirat(mcx->dir, mcx->hashfile_tmp, 0700);
+    mcx->hashfile_tmp[3] = '/';
 
-    int fn = open(mcx->hashfile, O_RDONLY);
+    int fn = openat(mcx->dir, mcx->hashfile, O_RDONLY);
     uint32_t i = 0;
     if (fn > -1) {
 	i = read_count(fn);
 	close(fn);
     }
-    fn = open(mcx->hashfile_tmp, O_CREAT | O_WRONLY, 0600);
+    fn = openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_WRONLY, 0600);
     if (fn > -1) {
 	i++;
 	char buf[80];
@@ -336,7 +346,7 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 	    hashbits >>= 1;
 	}
 	close(fn);
-	rename(mcx->hashfile_tmp, mcx->hashfile);
+	renameat(mcx->dir, mcx->hashfile_tmp, mcx->dir, mcx->hashfile);
     }
 
     UNUSED_RESULT(seteuid(mcx->euid));

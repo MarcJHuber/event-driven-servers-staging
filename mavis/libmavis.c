@@ -16,6 +16,7 @@
 #include <sysexits.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include "misc/io_sched.h"
@@ -731,37 +732,58 @@ void av_free_private(av_ctx *ac)
     }
 }
 
-int mavis_private_dir(char *module, char *path)
+// the checks of mavis_private_dir() for name below descriptor at: a directory (O_DIRECTORY in flags) or a regular file
+// O_CREAT makes a missing directory, else a missing name gives -1 without a message; messages show dir/name (dir can be NULL)
+static int private_openat(char *module, char *dir, int at, char *name, int flags)
 {
     struct stat st;
-    // lstat() follows a symbolic link before a last "." or ".."
+    int directory = flags & O_DIRECTORY;
+    char *what = directory ? "directory" : "file";
+    char *sep = dir ? "/" : "";
+    dir = dir ? dir : "";
+    int open_flags = (flags & ~O_CREAT) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+    int fd = openat(at, name, open_flags);
+    if (fd < 0 && errno == ENOENT && directory && (flags & O_CREAT) && (!mkdirat(at, name, 0700) || errno == EEXIST))
+	fd = openat(at, name, open_flags);
+    if (fd < 0) {
+	int e = errno;
+	if (e == ENOENT && !(flags & O_CREAT))
+	    return -1;
+	int stated = !fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW);
+	if (stated && S_ISLNK(st.st_mode))
+	    logmsg("module %s: %s %s%s%s is a symbolic link", module, what, dir, sep, name);
+	else if (stated && directory && !S_ISDIR(st.st_mode))
+	    logmsg("module %s: %s%s%s is not a directory", module, dir, sep, name);
+	else {
+	    errno = e;
+	    logerr("module %s: can't use %s %s%s%s", module, what, dir, sep, name);
+	}
+	return -1;
+    }
+    if (fstat(fd, &st))
+	logerr("module %s: can't use %s %s%s%s", module, what, dir, sep, name);
+    else if (directory ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode))
+	logmsg("module %s: %s%s%s is not a %s", module, dir, sep, name, directory ? "directory" : "regular file");
+    else if (st.st_uid != geteuid())
+	logmsg("module %s: %s %s%s%s belongs to uid %lu, not to uid %lu", module, what, dir, sep, name, (u_long) st.st_uid, (u_long) geteuid());
+    else if (st.st_mode & (S_IWGRP | S_IWOTH))
+	logmsg("module %s: group or other users can write to %s %s%s%s (mode %04o)", module, what, dir, sep, name, (u_int) (st.st_mode & 07777));
+    else
+	return fd;
+    close(fd);
+    return -1;
+}
+
+int mavis_private_dir(char *module, char *path)
+{
+    // O_NOFOLLOW does not apply to a symbolic link before a last "." or ".."
     char *last = strrchr(path, '/');
     last = last ? last + 1 : path;
     if (!strcmp(last, ".") || !strcmp(last, "..")) {
 	logmsg("module %s: directory %s ends in %s", module, path, last);
 	return -1;
     }
-    if (lstat(path, &st) && (errno != ENOENT || (mkdir(path, 0700) && errno != EEXIST) || lstat(path, &st))) {
-	logerr("module %s: can't use directory %s", module, path);
-	return -1;
-    }
-    if (S_ISLNK(st.st_mode)) {
-	logmsg("module %s: directory %s is a symbolic link", module, path);
-	return -1;
-    }
-    if (!S_ISDIR(st.st_mode)) {
-	logmsg("module %s: %s is not a directory", module, path);
-	return -1;
-    }
-    if (st.st_uid != geteuid()) {
-	logmsg("module %s: directory %s belongs to uid %lu, not to uid %lu", module, path, (u_long) st.st_uid, (u_long) geteuid());
-	return -1;
-    }
-    if (st.st_mode & (S_IWGRP | S_IWOTH)) {
-	logmsg("module %s: group or other users can write to directory %s (mode %04o)", module, path, (u_int) (st.st_mode & 07777));
-	return -1;
-    }
-    return 0;
+    return private_openat(module, NULL, AT_FDCWD, path, O_DIRECTORY | O_CREAT);
 }
 
 int mavis_check_version(char *version, char *token_version)

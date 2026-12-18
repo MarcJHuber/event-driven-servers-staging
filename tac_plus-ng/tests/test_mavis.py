@@ -6006,6 +6006,55 @@ class CacheDirectory(DaemonTestCase):
                     self.login(module, os.path.join(link, last), module)
                     self.assertEqual(self.files(target), [])
 
+    def cached(self, module, name):
+        """A daemon with module, after the request that writes one file; gives the daemon, the stub, the directory,
+        the path of the file relative to the directory, and the data of a file that changes the next answer."""
+        top = self.directory(name)
+        directory = os.path.join(top, "cache")
+        os.mkdir(directory, 0o700)
+        limit = "blacklist count = 2" if module == "tacauth_limit" else ""
+        d = self.start_daemon('\tmavis module = %s { directory = "%s" %s }\n' % (module, directory, limit)
+                              + Stub.module(childs=(1, 1)) + BACKEND + SHELL_BY_GROUP, name=name)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "member": ["admins"]}})
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw" if module == "tacinfo_cache" else "wrong").status_name,
+                             "PASS" if module == "tacinfo_cache" else "FAIL")
+        (path,) = self.files(directory)
+        with open(path, "rb") as f:
+            data = f.read()
+        # tacinfo_cache: a profile for staff; tacauth_limit: more failed logins than the limit
+        other = data.replace(b"admins", b"staff") if module == "tacinfo_cache" else b"count = 9\n"
+        self.assertNotEqual(other, data)
+        return d, stub, directory, os.path.relpath(path, directory), other
+
+    def assertAnswerOfTheBackend(self, module, d):
+        """The next request does not use the file of cached(): tacinfo_cache gives the profile of admins,
+        tacauth_limit lets the login go to the backend."""
+        with d.connect() as c:
+            if module == "tacinfo_cache":
+                r = c.author("alice", ["service=shell", "cmd="])
+                self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]))
+            else:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+
+    def test_directory_replaced_after_the_init(self):
+        """The module keeps the directory of its init: a symbolic link that replaces it later has no effect."""
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                d, stub, directory, name, other = self.cached(module, module)
+                os.rename(directory, directory + ".old")
+                replaced = directory + ".new"
+                os.makedirs(os.path.join(replaced, os.path.dirname(name)), 0o700)
+                with open(os.path.join(replaced, name), "wb") as f:
+                    f.write(other)
+                os.symlink(replaced, directory)
+                before = stub.count()
+                self.assertAnswerOfTheBackend(module, d)
+                # tacinfo_cache: the file of the first request answers
+                types = [e["type"] for e in stub.requests()[before:]]
+                self.assertEqual(types, [] if module == "tacinfo_cache" else ["AUTH"])
+
     def test_directory_of_the_daemon_user_is_used(self):
         for module in self.MODULES:
             for mode in (0o700, 0o755):
