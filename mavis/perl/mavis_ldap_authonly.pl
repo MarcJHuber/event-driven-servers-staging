@@ -244,6 +244,8 @@ while ($in = <>) {
 		$V[AV_A_DBPASSWORD] = $V[AV_A_PASSWORD];
 
 		$V[AV_A_RESULT] = AV_V_RESULT_OK;
+		# the directory checks each password: the daemon must not keep a hash of it
+		$V[AV_A_PASSWORD_ONESHOT] = "1";
 		$result = MAVIS_DOWN;
 	} else {
 		$V[AV_A_RESULT] = AV_V_RESULT_NOTFOUND;

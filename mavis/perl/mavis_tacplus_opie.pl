@@ -127,6 +127,8 @@ while ($in = <>) {
 			# this module does not check CHAP, MS-CHAP or MFA: the next module, if any, does; the result stays
 			$V[AV_A_RESULT] = AV_V_RESULT_OK
 				if grep { $_ eq $V[AV_A_TACTYPE] } (AV_V_TACTYPE_AUTH, AV_V_TACTYPE_INFO, AV_V_TACTYPE_CHAL);
+			# a one-time password must not get into the cache of the daemon
+			$V[AV_A_PASSWORD_ONESHOT] = "1" if $V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH;
 			$result = MAVIS_DOWN;
 	}
 
