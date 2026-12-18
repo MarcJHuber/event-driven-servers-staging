@@ -748,6 +748,41 @@ class SingleProcessUserLimit(DaemonTestCase):
 
 @unittest.skipUnless(LINUX, "/proc")
 @needs_loopback_net
+@unittest.skipUnless(LINUX, "SIGSTOP")
+@needs_loopback_net
+@needs_udp_diag
+class RequestsOnTheReplySocket(DaemonTestCase):
+    """Requests that wait on the reply socket of a client in the worker: the worker answers each of them.
+
+    The socket stays readable until the worker read the last request. The worker must send the replies meanwhile:
+    at 64 replies in the output queue it ends the context, and the client gets no reply.
+    """
+
+    CONFIG = None
+
+    def test_100_requests_get_100_replies(self):
+        d = self.start_daemon(POLICY, udp=True)
+        s = udp_client(self, d)
+        s.send(access_request(0))
+        self.assertEqual(replies(s, 1, 5.0), {0})     # the worker has the reply socket now
+        (worker,) = d.workers()
+
+        def queue():
+            return sum(q for remote, q in udp_sockets(*d.udp_addr) if remote == s.getsockname())
+        sigstop(worker)
+        try:
+            for i in range(1, 101):
+                before = queue()
+                s.send(access_request(i))
+                deadline = time.monotonic() + 5.0
+                while queue() <= before:
+                    self.assertLess(time.monotonic(), deadline, "request %d is not on the reply socket" % i)
+                    select.select([], [], [], 0.005)
+        finally:
+            os.kill(worker, signal.SIGCONT)
+        self.assertEqual(replies(s, 100, 10.0), set(range(1, 101)))
+
+
 class FloodFromOneClient(DaemonTestCase):
     """A client that sends without a pause: the memory of spawnd stays, and other clients get replies."""
 
