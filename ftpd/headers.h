@@ -469,6 +469,8 @@ struct context {
     struct buffer *dbuf;	/* buffer for data connection */
     struct buffer *cbufo;	/* outgoing buffer for control connection */
     struct buffer *cbufi;	/* incoming buffer for control connection */
+    size_t cbufi_parsed;	/* end of the parsed part of the command in cbufi */
+    char cbufi_lastchar;	/* last character of the parsed part */
     struct buffer *dbufi;	/* read-only data, ready for processing */
     char *ident_buf;		/* buffer for RFC1413 lookup */
     size_t ident_buflen;	/* internal data for RFC1413 lookup */

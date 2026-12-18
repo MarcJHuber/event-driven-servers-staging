@@ -106,6 +106,10 @@ void sslify_c(struct context *ctx, int cur)
 {
     Debug((DEBUG_NET, "%s.\n", __func__));
     if (!ctx->ssl_c) {
+	/* the input is for the TLS handshake now: parsecmd() drops buffered commands */
+	io_clr_i(ctx->io, cur);
+	io_set_cb_i(ctx->io, cur, (void *) do_accept_c);
+	ctx->iac_state = 0;
 	if (ctx->cbufo && ctx->cbufo->length - ctx->cbufo->offset)
 	    control2socket(ctx, cur);
 	if (ctx->cbufo && ctx->cbufo->length - ctx->cbufo->offset)
