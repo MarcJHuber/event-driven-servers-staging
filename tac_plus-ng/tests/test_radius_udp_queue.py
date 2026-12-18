@@ -746,8 +746,6 @@ class SingleProcessUserLimit(DaemonTestCase):
         self.assertEqual((replies(b, 1, 5.0), replies(c, 1, 5.0)), ({1}, {2}))
 
 
-@unittest.skipUnless(LINUX, "/proc")
-@needs_loopback_net
 @unittest.skipUnless(LINUX, "SIGSTOP")
 @needs_loopback_net
 @needs_udp_diag
@@ -783,6 +781,8 @@ class RequestsOnTheReplySocket(DaemonTestCase):
         self.assertEqual(replies(s, 100, 10.0), set(range(1, 101)))
 
 
+@unittest.skipUnless(LINUX, "/proc")
+@needs_loopback_net
 class FloodFromOneClient(DaemonTestCase):
     """A client that sends without a pause: the memory of spawnd stays, and other clients get replies."""
 
