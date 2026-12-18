@@ -205,11 +205,13 @@ static void checksum_start(struct context *ctx, char *arg)
 
 	io_sched_add(ctx->io, ctx, (void *) getchecksum, 0, 0);
 	ctx->quota_update_on_close = 0;
-	ctx->offset = ctx->io_offset;
 	ctx->remaining = st.st_size;
 	if ((ctx->io_offset_end != -1)
 	    && (ctx->remaining > ctx->io_offset_end + 1))
 	    ctx->remaining = ctx->io_offset_end + 1;
+	if (ctx->io_offset > ctx->remaining)
+	    ctx->io_offset = ctx->remaining;	// a restart point after the end: no data
+	ctx->offset = ctx->io_offset;
     } else
 	reply(ctx, MSG_550_No_such_file_or_directory);
 
