@@ -508,6 +508,27 @@ class GroupsFilterOnMalformedList(TacPlusTestCase):
         self.assertEqual((r.status_name, r.server_msg.find("parsing your user profile")), ("ERROR", -1), r)
 
 
+class LongBackendProfile(TacPlusTestCase):
+    """A back-end profile longer than 2 * MAX_INPUT_LINE_LEN parses as a short one."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	user backend = mavis
+	pap backend = mavis
+"""
+    PROFILE = "{ service = shell { default command = permit set priv-lvl = 15 } }"
+
+    def author(self, user, profile):
+        Stub(self.daemon).set(users={user: {"password": "pw", "profile": profile}})
+        r = self.connect().author(user, ["service=shell", "cmd="])
+        return r.status_name, r.args
+
+    def test_long_profile(self):
+        self.assertEqual(self.author("alice", self.PROFILE), ("PASS_ADD", ["priv-lvl=15"]))
+        # blanks after the opening brace: more than the 2 * 0xffff bytes of the first buffer
+        long_profile = "{" + " " * (2 * 0xffff) + self.PROFILE[1:]
+        self.assertEqual(self.author("bob", long_profile), ("PASS_ADD", ["priv-lvl=15"]))
+
+
 BACKSLASH_GID = 4243
 
 
