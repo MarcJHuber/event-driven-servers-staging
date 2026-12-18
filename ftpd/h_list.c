@@ -42,8 +42,7 @@ static void xlist_done(struct context *ctx, int cur __attribute__((unused)))
 
     if (!ctx->dbufi && ctx->list_mode == List_mlsd) {
 	reply(ctx, MSG_501_No_such_dir);
-	if (ctx->dfn > -1)
-	    cleanup_data_reuse(ctx, ctx->dfn);
+	cleanup_data_reuse(ctx, ctx->dfn);
 	DebugOut(DEBUG_COMMAND);
 	return;
     }
@@ -52,8 +51,9 @@ static void xlist_done(struct context *ctx, int cur __attribute__((unused)))
 	connect_port(ctx);
 	if (ctx->dfn < 0) {
 	    reply(ctx, MSG_431_Opening_datacon_failed);
-	    buffer_free_all(ctx->dbuf);
-	    ctx->dbuf = NULL;
+	    ctx->dbuf = buffer_free_all(ctx->dbuf);
+	    ctx->dbufi = buffer_free_all(ctx->dbufi);
+	    cleanup_data_reuse(ctx, ctx->dfn);
 	    DebugOut(DEBUG_COMMAND);
 	    return;
 	}

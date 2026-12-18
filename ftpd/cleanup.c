@@ -150,6 +150,8 @@ void cleanup_data_reuse(struct context *ctx, int cur __attribute__((unused)))
     ctx->estp_valid = 0;
     ctx->passive_transfer = 0;
     ctx->transfer_in_progress = 0;
+    ctx->ascii_in_buffer = 0;
+    ctx->buffer_filled = 0;
 }
 
 void cleanup_data(struct context *ctx, int cur __attribute__((unused)))
