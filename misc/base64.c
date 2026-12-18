@@ -74,11 +74,12 @@ int base64dec(char *inbuf, size_t inbuf_len, char *outbuf, size_t *outbuf_len)
 	    base64_reverse[base64_table[i]] = i;
     }
 
-    if (*outbuf_len < 3 * (inbuf_len >> 2) + 1)
+    // 3 bytes per 4 characters, 1 or 2 bytes for 2 or 3 characters left, and the final 0
+    if (*outbuf_len < 3 * (inbuf_len >> 2) + ((inbuf_len & 3) > 1 ? (inbuf_len & 3) - 1 : 0) + 1)
 	return -1;
 
     for (i = 0; i < inbuf_len && *inbuf != '='; i++) {
-	u_char c = base64_reverse[(int) *inbuf++];
+	u_char c = base64_reverse[(u_char) *inbuf++];
 	if (c == 255)
 	    return -1;
 	switch (i & 3) {

@@ -2777,6 +2777,7 @@ tacacs-server host 192.168.0.1 single-connection key your key here</screen>
               <para>You can use the <literal>openssl passwd</literal>
                   utility to compute <literal>crypt</literal> type password hashes.</para>
               <para>The <literal>pbkdf2</literal> and <literal>asa</literal> hashes can be copied from a Cisco ASA plain text configuration. Likewise, the <literal>4</literal>, <literal>5</literal>, <literal>7</literal>, <literal>8</literal> and <literal>9</literal> type password hashes can be copied from IOS.</para>
+              <para>The iteration count of a <literal>pbkdf2</literal> hash must be from 1 to 1000000. Cisco ASA writes 5000. A hash with a larger count does not match a password, and the login fails.</para>
             </note>
             <note>
               <title>Password Encryption</title>
