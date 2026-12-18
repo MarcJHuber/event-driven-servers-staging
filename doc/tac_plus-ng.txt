@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 049ea8f5a4a382e63561bc9986204f9509134a60 $
+   $Id: 1f06e9aad47e619189f7692af9463b78a6453ead $
      __________________________________________________________
 
    Table of Contents
@@ -2185,6 +2185,9 @@ key = ""
    The pbkdf2 and asa hashes can be copied from a Cisco ASA plain
    text configuration. Likewise, the 4, 5, 7, 8 and 9 type
    password hashes can be copied from IOS.
+   The iteration count of a pbkdf2 hash must be from 1 to 1000000.
+   Cisco ASA writes 5000. A hash with a larger count does not
+   match a password, and the login fails.
 
        Note Password Encryption
 
