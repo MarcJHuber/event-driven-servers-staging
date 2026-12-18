@@ -21,6 +21,7 @@ import glob
 import hashlib
 import os
 import re
+import resource
 import select
 import shlex
 import shutil
@@ -65,6 +66,9 @@ LDAP_OPT_X_TLS_PACKAGE = 0x6011  # from ldap.h
 LDAP_OPT_PROTOCOL_VERSION = 0x0011  # from ldap.h
 LDAP_OPT_NETWORK_TIMEOUT = 0x5005  # from ldap.h
 CLOSE_TIMEOUT = 5.0
+# a stack limit for ldapmavis-mt, so its worker threads get stacks of this size, and a value larger than such a stack
+STACK = 8 * 1024 * 1024
+LARGE = 16 * 1024 * 1024
 DAY = 86400
 
 BASE = "dc=example,dc=com"
@@ -998,8 +1002,9 @@ class AdPeer:
     """An LDAP peer on ldap:// with the root DSE of Active Directory and a user alice without a uid attribute.
 
     While down is set, the peer closes each new connection at once. The user search finds alice only with a
-    sAMAccountName filter; the bind takes the passwords readerpw and alicepw, and is busy for busypw. The peer
-    refuses StartTLS; offer: the root DSE lists StartTLS. ops lists the tag of each request.
+    sAMAccountName filter; the bind takes the passwords in passwords (readerpw and alicepw), and is busy for busypw.
+    bind_errors: the diagnostic message of a failed bind for a password. The peer refuses StartTLS; offer: the root
+    DSE lists StartTLS. ops lists the tag of each request.
     filters: the filter (BER) of each search. answers: for a search whose filter contains a key, the entries and the
     result code of the value. reader_binds: the number of binds as the reader that succeed, then busy (None: all).
     modifies: the protocol op (BER) of each modify request.
@@ -1021,6 +1026,8 @@ class AdPeer:
         self.modifies = []
         self.answers = {}
         self.reader_binds = None
+        self.passwords = {b"readerpw", b"alicepw"}
+        self.bind_errors = {}
         self.thread = accept_thread(self.accept)
 
     def accept(self):
@@ -1060,12 +1067,12 @@ class AdPeer:
                 if tag == 0x42:  # unbind
                     return
                 if tag == 0x60:  # bind: version, name, simple password
-                    code = {b"readerpw": b"\0", b"alicepw": b"\0", b"busypw": b"\x33"}.get(fields[2], b"\x31")
+                    code = b"\0" if fields[2] in self.passwords else b"\x33" if fields[2] == b"busypw" else b"\x31"
                     if fields[2] == b"readerpw" and self.reader_binds is not None:
                         code = b"\0" if self.reader_binds > 0 else b"\x33"
                         self.reader_binds -= 1
                     # the password mustchange: the AD error of a correct password that must change
-                    diag = self.MUST_CHANGE if fields[2] == b"mustchange" else b""
+                    diag = self.MUST_CHANGE if fields[2] == b"mustchange" else self.bind_errors.get(fields[2], b"")
                     conn.sendall(ber(0x30, msgid, ber(0x61, ber(0x0A, code), ber(0x04), ber(0x04, diag))))
                 elif tag == 0x63:  # search: base, scope, deref, size, time, types only, filter, attributes
                     self.filters.append(fields[6])
@@ -3354,16 +3361,21 @@ class LdapMt(LdapPasswordStateTests, SameServerPasswordChangeTests, LdapComplete
                 with d.connect() as c:
                     self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS")
 
-    def ask(self, slapd, requests, url=None, stderr=subprocess.DEVNULL, **more):
+    def ask(self, slapd, requests, url=None, stderr=subprocess.DEVNULL, stack=None, **more):
         """The answers of ldapmavis-mt (external-mt protocol) to requests, each a dict of attribute number and value;
-        url: instead of slapd; stderr: of the back-end; more: environment (None: not set). The peers have no TLS:
-        LDAP_SKIP_STARTTLS=1."""
+        url: instead of slapd; stderr: of the back-end; stack: the stack limit of the back-end; more: environment (None:
+        not set). The peers have no TLS: LDAP_SKIP_STARTTLS=1."""
         env = {**backend_env(), "LDAP_HOSTS": url or slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
                "LDAP_PASSWD": "readerpw", "LDAP_FILTER": "(&(objectClass=inetOrgPerson)(uid=%s))",
                "LDAP_SKIP_STARTTLS": "1", **more}
         env = {k: v for k, v in env.items() if v is not None}
         answers = []
-        with subprocess.Popen([LDAPMAVIS], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env) as p:
+        argv = [LDAPMAVIS]
+        if stack:
+            hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
+            soft = stack if hard == resource.RLIM_INFINITY else min(stack, hard)
+            argv = ["/bin/sh", "-c", f'ulimit -S -s {soft // 1024} && exec "$0"', LDAPMAVIS]
+        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env) as p:
             watchdog = threading.Timer(60, p.kill)
             watchdog.start()
             try:
@@ -3505,6 +3517,73 @@ class LdapMt(LdapPasswordStateTests, SameServerPasswordChangeTests, LdapComplete
                 self.assertEqual(peer.modifies, [])
         with open(log, errors="replace") as f:
             self.assertNotIn("ERROR: AddressSanitizer", f.read())
+
+    def test_large_values_of_the_request_and_the_directory(self):
+        """A user name of the request and a gidNumber of the directory of several MB: no stack buffer of the worker
+        thread holds the search filter with the value. The searches find the entries only with the whole value."""
+        name, gid = "u" * LARGE, "1" * LARGE
+        ldif = (f"\ndn: cn=long,ou=people,{BASE}\nobjectClass: inetOrgPerson\nuid: {name}\ncn: long\nsn: long\n"
+                "userPassword: longpw\n"
+                + person("gina", f"objectClass: posixAccount\nuidNumber: 2003\ngidNumber: {gid}\nhomeDirectory: /g\n")
+                + f"\ndn: cn=wide,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: wide\ngidNumber: {gid}\n")
+        # the default database size of slapd (10 MB) and its limit of a request (4 MB) are too small
+        slapd = self.slapd(ldif, access=f"{ACCESS}\nsockbuf_max_incoming_auth {4 * LARGE}",
+                           database=f"maxsize {16 * LARGE}")
+        with self.subTest(case="user name"):
+            (answer,) = self.ask(slapd, ({"4": name, "8": "longpw", "49": "AUTH"},), stack=STACK)
+            self.assertEqual(answer.get("6"), "ACK")
+        with self.subTest(case="gidNumber"):
+            (answer,) = self.ask(slapd, ({"4": "gina", "8": "ginapw", "49": "AUTH"},), stack=STACK)
+            self.assertEqual((answer.get("6"), answer.get("10") == gid, answer.get("47")), ("ACK", True, '"wide"'))
+
+    def test_large_dn_in_the_groupofnames_walk(self):
+        """A user DN of several MB: no stack buffer of the worker thread holds the filter of the groupOfNames walk."""
+        peer = AdPeer()
+        self.addCleanup(peer.stop)
+        peer.down = False
+        dn = b"cn=" + b"a" * LARGE + b",cn=users," + BASE.encode()
+        peer.ALICE = ber(0x64, ber(0x04, dn), ber(0x30, ber(0x30, ber(0x04, b"sAMAccountName"),
+                                                           ber(0x31, ber(0x04, b"alice")))))
+        (answer,) = self.ask(None, ({"4": "alice", "8": "alicepw", "49": "AUTH"},), url=peer.url, stack=STACK,
+                             LDAP_FILTER=None, LDAP_SKIP_GROUPOFNAMES="0")
+        self.assertEqual((answer.get("6"), any(dn in f for f in peer.filters)), ("ACK", True))
+
+    def test_large_diagnostic_message(self):
+        """A diagnostic message of several MB in the result of the user bind, also with an AD data code of that size:
+        no stack buffer of the worker thread holds the message or the code."""
+        peer = AdPeer()
+        self.addCleanup(peer.stop)
+        peer.down = False
+        # the code starts with 775, a known code: only the whole code counts
+        code = f"80090308: LdapErr: comment: AcceptSecurityContext error, data 775{'7' * LARGE}, v4563"
+        for case, diag in (("text", "x" * LARGE), ("AD data code", code)):
+            with self.subTest(case=case):
+                peer.bind_errors = {b"wrong": diag.encode()}
+                (answer,) = self.ask(None, ({"4": "alice", "8": "wrong", "49": "AUTH"},), url=peer.url, stack=STACK,
+                                     LDAP_FILTER=None)
+                response = f"Permission denied (Invalid credentials: {diag})."
+                self.assertEqual((answer.get("6"), answer.get("32") == response), ("NAK", True))
+
+    def test_ad_password_change_with_large_passwords(self):
+        """AD: an old or a new password of several MB: no stack buffer of the worker thread holds the quoted
+        password."""
+        peer = AdPeer()
+        self.addCleanup(peer.stop)
+        peer.down = False
+        large = "p" * LARGE
+        peer.passwords.add(large.encode())
+        for case, old, new in (("old", large, "Newpass1"), ("new", "alicepw", large)):
+            with self.subTest(case=case):
+                peer.modifies.clear()
+                (answer,) = self.ask(None, ({"4": "alice", "8": old, "50": new, "49": "CHPW"},), url=peer.url,
+                                     stack=STACK, LDAP_FILTER=None)
+                self.assertEqual(answer.get("6"), "ACK")
+                (modify,) = peer.modifies
+                # the delete of the old password (operation 1), then the add of the new one (operation 0)
+                parts = (b"\x0a\x01\x01", ber(0x04, f'"{old}"'.encode("utf-16-le")), b"\x0a\x01\x00",
+                         ber(0x04, f'"{new}"'.encode("utf-16-le")))
+                offsets = [modify.find(part) for part in parts]
+                self.assertTrue(-1 < offsets[0] < offsets[1] < offsets[2] < offsets[3], offsets)
 
     def test_refused_password_change_is_final(self):
         """A password change with a wrong old password: NAK and MAVIS_FINAL, so no next module gets the request."""

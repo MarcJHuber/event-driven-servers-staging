@@ -51,7 +51,6 @@ static char *ldap_filter = NULL;
 static char *ldap_filter_group = NULL;
 static char *ldap_dn = NULL;
 static char *ldap_pw = NULL;
-static size_t ldap_filter_group_len = 0;
 static int ldap_group_depth = -2;
 static pcre2_code *ldap_memberof_regex = NULL;
 static pcre2_code *ldap_memberof_filter = NULL;
@@ -661,12 +660,12 @@ static void dnlist_free(struct dnlist *l)
     free(l->dn);
 }
 
-// RFC 4515 3: escape a value for a search filter; out has room for FILTER_ESCAPED_LEN(in)
-#define FILTER_ESCAPED_LEN(in) (3 * strlen(in) + 1)
-static char *filter_escape(const char *in, char *out)
+// the search filter fmt with in, escaped as in RFC 4515 3, for its one %s; on the heap: the value can be long
+static char *filter_new(const char *fmt, const char *in)
 {
     static const char hex[] = "0123456789abcdef";
-    char *o = out;
+    char *value = Xcalloc(3, strlen(in) + 1);	// calloc() checks the product
+    char *o = value;
     for (; *in; in++)
 	if (*in == '*' || *in == '(' || *in == ')' || *in == '\\') {
 	    *o++ = '\\';
@@ -675,7 +674,11 @@ static char *filter_escape(const char *in, char *out)
 	} else
 	    *o++ = *in;
     *o = 0;
-    return out;
+    size_t n = strlen(fmt) + strlen(value);
+    char *filter = Xcalloc(1, n);
+    snprintf(filter, n, fmt, value);
+    free(value);
+    return filter;
 }
 
 // searches of the group walk in flight at a time: slapd limits them per connection (conn_max_pending)
@@ -810,12 +813,9 @@ static int dnhash_add_entry_groupOfNames(LDAP *ldap, struct dnhash **h, char *dn
 	    int msgid[GROUP_SEARCHES_PENDING];
 	    int success = 0;
 	    for (size_t i = first; i < list[cur].count && i < first + GROUP_SEARCHES_PENDING; i++) {
-		char value[FILTER_ESCAPED_LEN(list[cur].dn[i])];
-		filter_escape(list[cur].dn[i], value);
-		size_t filter_len = strlen(value) + ldap_filter_group_len;
-		char filter[filter_len];
-		snprintf(filter, filter_len, ldap_filter_group, value);
+		char *filter = filter_new(ldap_filter_group, list[cur].dn[i]);
 		int rc = ldap_search_ext(ldap, base_dn_group, scope_group, filter, attrs, 0, NULL, NULL, NULL, ldap_sizelimit, &msgid[success]);
+		free(filter);
 		if (rc == LDAP_SUCCESS)
 		    success++;
 		else {
@@ -881,36 +881,38 @@ static char *translate_ldap_error(char *err /* from ldap_err2string() */ , char 
 	int pcre_res = mypcre2_match((pcre2_code *) ad_result_regex, (PCRE2_SPTR8) diag, (PCRE2_SIZE) strlen(diag), 0, 0, match_data, NULL);
 	if (pcre_res > 0) {
 	    PCRE2_SIZE *ovector = pcre2_get_ovector_pointer(match_data);
+	    // the data code in place: the server decides its length
+	    const char *id = diag + ovector[2];
 	    size_t match_len = ovector[3] - ovector[2];
-	    char id[match_len + 1];
-	    memcpy(id, diag + ovector[2], match_len);
-	    id[match_len] = 0;
 	    a = ad_error_codes;
-	    while (a->id && strcmp(a->id, id))
+	    while (a->id && (strlen(a->id) != match_len || strncmp(a->id, id, match_len)))
 		a++;
 	}
 	pcre2_match_data_free(match_data);
 	if (a && a->id) {
 	    size_t out_len = 30 + strlen(a->text);
-	    *out = calloc(1, out_len);
+	    *out = Xcalloc(1, out_len);
 	    snprintf(*out, out_len, "Permission denied: %s", a->text);
 	    return *out;
 	}
     }
     if (!err && !diag)
 	return "Permission denied.";
-    int len = 30 + (err ? strlen(err) : 0) + (diag ? strlen(diag) : 0);
-    char message[len + 30];
+    size_t len = 30 + (err ? strlen(err) : 0) + (diag ? strlen(diag) : 0);
+    // on the heap: the server decides the length of diag
+    char *message = Xcalloc(1, len);
     snprintf(message, len, "%s%s%s", err ? err : "", (err && diag) ? ": " : "", diag ? diag : "");
-    if (!strcmp(message, "invalidCredentials"))
+    if (!strcmp(message, "invalidCredentials")) {
+	free(message);
 	return "Permission denied.";
-    char *m = message;
-    for (; *m; m++)
+    }
+    for (char *m = message; *m; m++)
 	if (*m == '\n')
 	    *m = ' ';
     size_t out_len = len + 30;
-    *out = calloc(1, out_len);
+    *out = Xcalloc(1, out_len);
     snprintf(*out, out_len, "Permission denied (%s).", message);
+    free(message);
     return *out;
 }
 
@@ -1294,14 +1296,7 @@ static int add_posixgroups(LDAP *ldap, av_ctx *ac, char *gid, char *uid, size_t 
 	strcpy(add_memberuid(stpcpy(filter_uid, "(&(objectclass=posixGroup)"), uid, uid_len), ")");
     }
 
-    char filter_gid[gid ? sizeof("(&(objectclass=posixGroup)(gidNumber=))") + 3 * strlen(gid) : 1];
-    *filter_gid = 0;
-    if (gid) {
-	char value[FILTER_ESCAPED_LEN(gid)];
-	snprintf(filter_gid, sizeof(filter_gid), "(&(objectclass=posixGroup)(gidNumber=%s))", filter_escape(gid, value));
-    }
-
-    char *filter[2] = { gid ? filter_gid : NULL, filter_uid };
+    char *filter[2] = { gid ? filter_new("(&(objectclass=posixGroup)(gidNumber=%s))", gid) : NULL, filter_uid };
     char *attrs[] = { "cn", "gidNumber", NULL };
     int msgid[2] = { -1, -1 };
 
@@ -1312,11 +1307,13 @@ static int add_posixgroups(LDAP *ldap, av_ctx *ac, char *gid, char *uid, size_t 
 	int rc = ldap_search_ext(ldap, base_dn_posixgroup, scope_posixgroup, filter[i], attrs, 0, NULL, NULL, NULL, ldap_sizelimit, &msgid[i]);
 	if (rc != LDAP_SUCCESS) {
 	    fprintf(stderr, "%d: posixGroup search: %s\n", __LINE__, ldap_err2string(rc));
-	    free(filter_uid);
+	    free(filter[0]);
+	    free(filter[1]);
 	    return GROUPS_SERVER_ERROR;
 	}
     }
-    free(filter_uid);
+    free(filter[0]);
+    free(filter[1]);
 
     // GIDS comes from this lookup only, as in the Perl back-end; also for an answer after a search error
     av_set(ac, AV_A_GIDS, gid);
@@ -1361,6 +1358,21 @@ static int add_posixgroups(LDAP *ldap, av_ctx *ac, char *gid, char *uid, size_t 
     return GROUPS_COMPLETE;
 }
 
+// a unicodePwd value of AD: the password in double quotes, as UTF-16LE; 0: success
+static int ad_unicode_pwd(const char *pw, char **out, size_t *out_len)
+{
+    // on the heap: a module before this one can send a long password
+    size_t len = strlen(pw);
+    size_t n = len + 2;
+    char *quoted = Xcalloc(1, n);
+    *quoted = '"';
+    memcpy(quoted + 1, pw, len);
+    quoted[len + 1] = '"';
+    int res = utf8_to_utf16le(quoted, n, out, out_len);
+    free(quoted);
+    return res;
+}
+
 static void *run_thread(void *arg)
 {
     av_ctx *ac = (av_ctx *) arg;
@@ -1378,8 +1390,6 @@ static void *run_thread(void *arg)
 	return NULL;
     }
 
-    char buf[4096];
-    *buf = 0;
     int result = MAVIS_DOWN;
 
     char *attrs[] = {
@@ -1387,16 +1397,13 @@ static void *run_thread(void *arg)
 	"homeDirectory", "sshPublicKey", "krbPasswordExpiration", "uid", ldap_tacmember_attr, NULL
     };
     char *username = av_get(ac, AV_A_USER);
-    char username_escaped[FILTER_ESCAPED_LEN(username)];
-    filter_escape(username, username_escaped);
     // a worker can find the server type after a failed start, so choose the default filter for each request
     const char *user_filter = ldap_filter ? ldap_filter : (capabilities & CAP_AD) ? "(&(objectclass=user)(sAMAccountName=%s))" : "(uid=%s)";
-    size_t filter_len = strlen(user_filter) + strlen(username_escaped);
-    char filter[filter_len];
-    snprintf(filter, filter_len, user_filter, username_escaped);
+    char *filter = filter_new(user_filter, username);
 
     LDAPMessage *res = NULL;
     int rc = ldap_search_ext_s(ldap, base_dn, scope, filter, attrs, 0, NULL, NULL, NULL, ldap_sizelimit, &res);
+    free(filter);
     if (rc != LDAP_SUCCESS)
 	fprintf(stderr, "%d: %s\n", __LINE__, ldap_err2string(rc));
 
@@ -1642,26 +1649,13 @@ static void *run_thread(void *arg)
 	// the change runs as the user, or as LDAP_USER after an AD "must change" bind failure
 	if (read_groups && is_chpw) {
 	    if (capabilities & CAP_AD) {
-		char *oldpw = av_get(ac, AV_A_PASSWORD);
-		size_t oldpw_len = strlen(oldpw);
-		char quoted_oldpw[oldpw_len + 2];
-		*quoted_oldpw = '"';
-		memcpy(quoted_oldpw + 1, oldpw, oldpw_len++);
-		quoted_oldpw[oldpw_len++] = '"';
 		char *oldpw16 = NULL;
 		size_t oldpw16_len = 0;
-
-		char *newpw = av_get(ac, AV_A_PASSWORD_NEW);
-		size_t newpw_len = strlen(newpw);
-		char quoted_newpw[newpw_len + 2];
-		*quoted_newpw = '"';
-		memcpy(quoted_newpw + 1, newpw, newpw_len++);
-		quoted_newpw[newpw_len++] = '"';
 		char *newpw16 = NULL;
 		size_t newpw16_len = 0;
 
-		if (!utf8_to_utf16le(quoted_oldpw, oldpw_len, &oldpw16, &oldpw16_len)
-		    && !utf8_to_utf16le(quoted_newpw, newpw_len, &newpw16, &newpw16_len)) {
+		if (!ad_unicode_pwd(av_get(ac, AV_A_PASSWORD), &oldpw16, &oldpw16_len)
+		    && !ad_unicode_pwd(av_get(ac, AV_A_PASSWORD_NEW), &newpw16, &newpw16_len)) {
 
 		    struct berval oldber;
 		    oldber.bv_len = oldpw16_len;
@@ -1736,7 +1730,7 @@ static void *run_thread(void *arg)
     return NULL;
 }
 
-// run_thread() and dnhash_add_entry_groupOfNames() give the filter to snprintf() with one string argument
+// filter_new() gives the filter to snprintf() with one string argument
 static void check_filter(const char *name, const char *filter)
 {
     int conversions = 0;
@@ -1918,7 +1912,6 @@ int main(int argc, char **argv __attribute__((unused)))
 		"Please set the LDAP_USER and LDAP_PASSWD environment variables.\n");
     if (!ldap_filter_group)
 	ldap_filter_group = "(&(objectclass=groupOfNames)(member=%s))";
-    ldap_filter_group_len = strlen(ldap_filter_group);
 
     {
 	struct rlimit rlim;
