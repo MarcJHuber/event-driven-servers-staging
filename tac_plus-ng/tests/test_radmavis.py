@@ -597,7 +597,8 @@ class RadiusTests(FailedLogin):
         stderr has the radcli reason (LOG_PERROR only). The backend exits at the end of its input.
         """
         p = exchange(self.BACKEND, conf, REQUEST, options)
-        self.assertEqual((p.returncode, (reply_pairs(p) or {}).get("6")), (255, "ERR"), p)
+        final = p.stdout.decode(errors="replace").endswith("\n=%s\n" % MAVIS_FINAL)
+        self.assertEqual((p.returncode, (reply_pairs(p) or {}).get("6"), final), (255, "ERR", True), p)
         if log_perror():
             self.assertRegex(p.stderr.decode(errors="replace"), r"radmavis\[\d+\]: radcli: .*(" + reason + ")")
 
