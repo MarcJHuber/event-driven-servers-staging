@@ -328,7 +328,10 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 	i = read_count(fn);
 	close(fn);
     }
-    fn = private ? openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_WRONLY | O_NOFOLLOW | O_NONBLOCK, 0600) : -1;
+    // a file that is already there keeps its owner and mode
+    if (private)
+	unlinkat(mcx->dir, mcx->hashfile_tmp, 0);
+    fn = private ? openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_EXCL | O_WRONLY, 0600) : -1;
     if (fn > -1) {
 	i++;
 	char buf[80];

@@ -500,7 +500,9 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 	if (!mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 0) && unlinkat(mcx->dir, mcx->hashfile, 0) && errno != ENOENT)
 	    logerr("module %s: can't remove %s/%s", MAVIS_name, mcx->hashdir, mcx->hashfile);
     } else if (match == PENDING_SAME && !mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 1)) {
-	int fn = openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_NONBLOCK, 0600);
+	// a file that is already there keeps its owner and mode
+	unlinkat(mcx->dir, mcx->hashfile_tmp, 0);
+	int fn = openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_EXCL | O_WRONLY, 0600);
 	if (fn > -1) {
 	    // av_array_to_char() writes a LF of a value as CR, av_char_to_array() reads it back as LF
 	    fd_set set;

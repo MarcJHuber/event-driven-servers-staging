@@ -6054,6 +6054,16 @@ class CacheDirectory(DaemonTestCase):
                 # tacinfo_cache: the file of the first request answers
                 types = [e["type"] for e in stub.requests()[before:]]
                 self.assertEqual(types, [] if module == "tacinfo_cache" else ["AUTH"])
+                if module == "tacinfo_cache":
+                    # the module writes the answer again
+                    with d.connect() as c:
+                        self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+                else:
+                    # the successful login removed the file
+                    self.assertFalse(os.path.exists(os.path.join(directory + ".old", name)))
+                with open(os.path.join(replaced, name), "rb") as f:
+                    self.assertEqual(f.read(), other)
+                self.assertEqual(len(self.files(replaced)), 1)
 
     def test_entry_that_other_users_can_change_is_not_used(self):
         """A subdirectory or a file that is a symbolic link, or that the group or other users can write to.
@@ -6074,6 +6084,33 @@ class CacheDirectory(DaemonTestCase):
                     else:
                         os.chmod(changed, 0o777 if case.startswith("subdirectory") else 0o666)
                     self.assertAnswerOfTheBackend(module, d)
+
+    @unittest.skipUnless(LINUX, "the name of the temporary file has the pid of the worker")
+    def test_file_with_the_temporary_name_is_not_used(self):
+        """A file that is already there keeps its mode: the module makes a new temporary file."""
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                d, stub, directory, name, _ = self.cached(module, module + "-tmp")
+                path = os.path.join(directory, name)
+                for pid in d.workers():
+                    tmp = "%s-%s" % (path, struct.pack("=i", pid).hex())
+                    with open(tmp, "wb") as f:
+                        f.write(b"count = 0\n" + b"x" * 100)
+                    os.chmod(tmp, 0o666)
+                before = stub.count()
+                with d.connect() as c:
+                    # the second write of the file
+                    self.assertEqual(c.pap("alice", "pw" if module == "tacinfo_cache" else "wrong").status_name,
+                                     "PASS" if module == "tacinfo_cache" else "FAIL")
+                self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+                with d.connect() as c:
+                    if module == "tacinfo_cache":
+                        r = c.author("alice", ["service=shell", "cmd="])
+                        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]))
+                    else:
+                        # the second failed login reached "blacklist count = 2"
+                        self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+                self.assertEqual([e["type"] for e in stub.requests()[before:]], ["AUTH"])
 
     def test_directory_of_the_daemon_user_is_used(self):
         for module in self.MODULES:
