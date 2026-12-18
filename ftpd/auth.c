@@ -19,7 +19,8 @@ static void set_out_c(struct context *ctx, int cur __attribute__((unused)))
 {
     Debug((DEBUG_PROC, "set_out_c(%d)\n", ctx->cfn));
     io_sched_pop(ctx->io, ctx);
-    if (ctx && ctx->cfn > -1)
+    /* other output can have sent the delayed reply already */
+    if (ctx->cfn > -1 && ctx->cbufo)
 	io_set_o(ctx->io, ctx->cfn);
 }
 
