@@ -216,11 +216,11 @@ static void dump_header(tac_session *session, tac_pak_hdr *hdr, int bogus)
     if (!(common_data.debug & DEBUG_TACTRACE_FLAG)) {
 	report(DEBPACK, "key used: %s", session->ctx->key ? session->ctx->key->key : "<NULL>");
 
-	report(DEBPACK, "version: %d, type: %d, seq no: %d, flags: %s%sencrypted%s%s",
-	       hdr->version, hdr->type, hdr->seq_no,
-	       common_data.font_blue,
-	       hdr->flags & TAC_PLUS_UNENCRYPTED_FLAG ? "un" : "", hdr->flags & TAC_PLUS_SINGLE_CONNECT_FLAG ? " single-connect" : "",
-	       common_data.font_plain);
+	report_escaped(DEBPACK, "version: %d, type: %d, seq no: %d, flags: %s%sencrypted%s%s",
+		       hdr->version, hdr->type, hdr->seq_no,
+		       common_data.font_blue,
+		       hdr->flags & TAC_PLUS_UNENCRYPTED_FLAG ? "un" : "", hdr->flags & TAC_PLUS_SINGLE_CONNECT_FLAG ? " single-connect" : "",
+		       common_data.font_plain);
     }
 
     report(DEBPACK, "session id: %.8x, data length: %d", (unsigned int) ntohl(hdr->session_id), (int) ntohl(hdr->datalength));
@@ -239,12 +239,12 @@ static void dump_header(tac_session *session, tac_pak_hdr *hdr, int bogus)
 	    char t[n];
 	    memcpy(t, tac_payload(hdr, char *), n);
 	    memset(t + n - l, '*', l);
-	    report(DEBHEX, "%spacket body [partially masked]%s (len: %d):%s", common_data.font_red, common_data.font_plain, (int) l, common_data.font_plain);
+	    report_escaped(DEBHEX, "%spacket body [partially masked]%s (len: %d):%s", common_data.font_red, common_data.font_plain, (int) l, common_data.font_plain);
 	    report_hex(DEBHEX, (u_char *) t, n);
 	    return;
 	}
     }
-    report(DEBHEX, "%spacket body%s (len: %d):%s", common_data.font_red, common_data.font_plain, (int) ntohl(hdr->datalength), common_data.font_plain);
+    report_escaped(DEBHEX, "%spacket body%s (len: %d):%s", common_data.font_red, common_data.font_plain, (int) ntohl(hdr->datalength), common_data.font_plain);
     report_hex(DEBHEX, tac_payload(hdr, u_char *), ntohl(hdr->datalength));
 }
 
@@ -266,7 +266,7 @@ void dump_nas_pak(tac_session *session, int bogus)
     unsigned char *argsizep;
     tac_pak_hdr *hdr = &session->ctx->in->pak.tac;
 
-    report(DEBPACK, "%s---<start packet>---%s", common_data.font_green, common_data.font_plain);
+    report_escaped(DEBPACK, "%s---<start packet>---%s", common_data.font_green, common_data.font_plain);
     dump_header(session, hdr, bogus);
 
     if (bogus) {
@@ -277,7 +277,7 @@ void dump_nas_pak(tac_session *session, int bogus)
 	    if (hdr->seq_no == 1) {
 		struct authen_start *start = tac_payload(hdr, struct authen_start *);
 
-		report(DEBPACK, "%sAUTHEN/START, priv_lvl=%d%s", common_data.font_blue, start->priv_lvl, common_data.font_plain);
+		report_escaped(DEBPACK, "%sAUTHEN/START, priv_lvl=%d%s", common_data.font_blue, start->priv_lvl, common_data.font_plain);
 		report(DEBPACK, "action=%s (%d)", i2s(map_action, start->action, NULL), start->action);
 		report(DEBPACK, "authen_type=%s (%d)", i2s(map_type, start->type, NULL), start->type);
 		report(DEBPACK, "service=%s (%d)", i2s(map_service, start->service, NULL), start->service);
@@ -303,7 +303,7 @@ void dump_nas_pak(tac_session *session, int bogus)
 	    } else {
 		struct authen_cont *cont = tac_payload(hdr, struct authen_cont *);
 
-		report(DEBPACK, "%sAUTHEN/CONT user_msg_len=%d, user_data_len=%d%s", common_data.font_blue, ntohs(cont->user_msg_len), ntohs(cont->user_data_len), common_data.font_plain);
+		report_escaped(DEBPACK, "%sAUTHEN/CONT user_msg_len=%d, user_data_len=%d%s", common_data.font_blue, ntohs(cont->user_msg_len), ntohs(cont->user_data_len), common_data.font_plain);
 		if (session->debug & DEBUG_USERINPUT_FLAG) {
 		    p = (char *) cont + TAC_AUTHEN_CONT_FIXED_FIELDS_SIZE;
 		    report_string(DEBPACK, "user_msg", p, ntohs(cont->user_msg_len));
@@ -316,7 +316,7 @@ void dump_nas_pak(tac_session *session, int bogus)
 	    {
 		struct author *author = tac_payload(hdr, struct author *);
 
-		report(DEBPACK, "%sAUTHOR, priv_lvl=%d%s", common_data.font_blue, author->priv_lvl, common_data.font_plain);
+		report_escaped(DEBPACK, "%sAUTHOR, priv_lvl=%d%s", common_data.font_blue, author->priv_lvl, common_data.font_plain);
 		report(DEBPACK, "authen_type=%s (%d)", i2s(map_type, author->authen_type, NULL), author->authen_type);
 		report(DEBPACK, "authen_method=%s (%d)", i2s(map_method, author->authen_method, NULL), author->authen_method);
 		report(DEBPACK, "service=%s (%d)", i2s(map_service, author->service, NULL), author->service);
@@ -339,7 +339,7 @@ void dump_nas_pak(tac_session *session, int bogus)
 	    {
 		struct acct *acct = tac_payload(hdr, struct acct *);
 
-		report(DEBPACK, "%sACCT, priv_lvl=%d flags=0x%x%s", common_data.font_blue, acct->priv_lvl, acct->flags, common_data.font_plain);
+		report_escaped(DEBPACK, "%sACCT, priv_lvl=%d flags=0x%x%s", common_data.font_blue, acct->priv_lvl, acct->flags, common_data.font_plain);
 		report(DEBPACK, "authen_type=%s (%d)", i2s(map_type, acct->authen_type, NULL), acct->authen_type);
 		report(DEBPACK, "authen_method=%s (%d)", i2s(map_method, acct->authen_method, NULL), acct->authen_method);
 		report(DEBPACK, "service=%s (%d)", i2s(map_service, acct->authen_service, NULL), acct->authen_service);
@@ -361,7 +361,7 @@ void dump_nas_pak(tac_session *session, int bogus)
 	    report(DEBPACK, "%s: unrecognized header type %d", __func__, hdr->type);
 	}
     }
-    report(DEBPACK, "%s---<end packet>---%s", common_data.font_green, common_data.font_plain);
+    report_escaped(DEBPACK, "%s---<end packet>---%s", common_data.font_green, common_data.font_plain);
 }
 
 /* Dump packets originated by tac_plus */
@@ -369,7 +369,7 @@ void dump_tacacs_pak(tac_session *session, tac_pak_hdr *hdr)
 {
     char *p;
 
-    report(DEBPACK, "%s---<start packet>---%s", common_data.font_green, common_data.font_plain);
+    report_escaped(DEBPACK, "%s---<start packet>---%s", common_data.font_green, common_data.font_plain);
     dump_header(session, hdr, 0);
 
     switch (hdr->type) {
@@ -377,7 +377,7 @@ void dump_tacacs_pak(tac_session *session, tac_pak_hdr *hdr)
 	{
 	    struct authen_reply *authen = tac_payload(hdr, struct authen_reply *);
 
-	    report(DEBPACK, "%sAUTHEN, status=%d (%s) flags=0x%x%s", common_data.font_blue, authen->status, summarise_outgoing_packet_type(hdr), authen->flags, common_data.font_plain);
+	    report_escaped(DEBPACK, "%sAUTHEN, status=%d (%s) flags=0x%x%s", common_data.font_blue, authen->status, summarise_outgoing_packet_type(hdr), authen->flags, common_data.font_plain);
 	    report(DEBPACK, "msg_len=%d, data_len=%d", ntohs(authen->msg_len), ntohs(authen->data_len));
 	    /* start of variable length data is here */
 	    p = (char *) authen + TAC_AUTHEN_REPLY_FIXED_FIELDS_SIZE;
@@ -391,7 +391,7 @@ void dump_tacacs_pak(tac_session *session, tac_pak_hdr *hdr)
 	    struct author_reply *author = tac_payload(hdr, struct author_reply *);
 	    unsigned char *argsizep;
 
-	    report(DEBPACK, "%sAUTHOR/REPLY, status=%d (%s)%s", common_data.font_blue, author->status, summarise_outgoing_packet_type(hdr), common_data.font_plain);
+	    report_escaped(DEBPACK, "%sAUTHOR/REPLY, status=%d (%s)%s", common_data.font_blue, author->status, summarise_outgoing_packet_type(hdr), common_data.font_plain);
 	    report(DEBPACK, "msg_len=%d, data_len=%d, arg_cnt=%d", ntohs(author->msg_len), ntohs(author->data_len), author->arg_cnt);
 	    p = (char *) author + TAC_AUTHOR_REPLY_FIXED_FIELDS_SIZE;
 	    argsizep = (unsigned char *) p;
@@ -407,7 +407,7 @@ void dump_tacacs_pak(tac_session *session, tac_pak_hdr *hdr)
 	{
 	    struct acct_reply *acct = tac_payload(hdr, struct acct_reply *);
 
-	    report(DEBPACK, "%sACCT/REPLY, status=%d (%s), msg_len=%d, data_len=%d%s", common_data.font_blue, acct->status, summarise_outgoing_packet_type(hdr), ntohs(acct->msg_len),
+	    report_escaped(DEBPACK, "%sACCT/REPLY, status=%d (%s), msg_len=%d, data_len=%d%s", common_data.font_blue, acct->status, summarise_outgoing_packet_type(hdr), ntohs(acct->msg_len),
 		   ntohs(acct->data_len), common_data.font_plain);
 	    p = (char *) acct + TAC_ACCT_REPLY_FIXED_FIELDS_SIZE;
 	    report_string(DEBPACK, "msg", p, ntohs(acct->msg_len));
@@ -418,7 +418,7 @@ void dump_tacacs_pak(tac_session *session, tac_pak_hdr *hdr)
     default:
 	report(DEBPACK, "%s: unrecognized header type %d", __func__, hdr->type);
     }
-    report(DEBPACK, "%s---<end packet>---%s", common_data.font_green, common_data.font_plain);
+    report_escaped(DEBPACK, "%s---<end packet>---%s", common_data.font_green, common_data.font_plain);
 }
 
 static struct i2s map_rad_code[] = {
@@ -460,8 +460,8 @@ void dump_rad_pak(tac_session *session, rad_pak_hdr *pkt)
     if (!(common_data.debug & DEBUG_TACTRACE_FLAG) && !session->ctx->radius_1_1)
 	report(DEBPACK, "key used: %s", session->ctx->key ? session->ctx->key->key : "<NULL>");
 
-    report(DEBPACK, "%s---<start packet>---%s", common_data.font_green, common_data.font_plain);
-    report(DEBHEX, "%spacket%s (len: %d):%s", common_data.font_red, common_data.font_plain, (int) ntohs(pkt->length), common_data.font_plain);
+    report_escaped(DEBPACK, "%s---<start packet>---%s", common_data.font_green, common_data.font_plain);
+    report_escaped(DEBHEX, "%spacket%s (len: %d):%s", common_data.font_red, common_data.font_plain, (int) ntohs(pkt->length), common_data.font_plain);
 
     {
 	size_t pkt_len = ntohs(pkt->length);
@@ -470,17 +470,17 @@ void dump_rad_pak(tac_session *session, rad_pak_hdr *pkt)
 	report_hex(DEBHEX, p, pkt_len);
     }
 
-    report(DEBPACK, "%scode=%s [%u] identifer=%u length=%u%s", common_data.font_blue, i2s(map_rad_code, pkt->code, NULL),
-	   pkt->code, pkt->identifier, ntohs(pkt->length), common_data.font_plain);
+    report_escaped(DEBPACK, "%scode=%s [%u] identifer=%u length=%u%s", common_data.font_blue, i2s(map_rad_code, pkt->code, NULL),
+		   pkt->code, pkt->identifier, ntohs(pkt->length), common_data.font_plain);
 
     char *buf = NULL;
     size_t buf_len = 0;
     rad_attr_val_dump(session->mem, RADIUS_DATA(pkt), RADIUS_DATA_LEN(pkt), &buf, &buf_len, NULL, "\n\t", 2);
 
     if (*buf)
-	report(DEBPACK, "Attributes: \n\t%s%s%s", common_data.font_red, buf, common_data.font_plain);
+	report_escaped(DEBPACK, "Attributes: \n\t%s%s%s", common_data.font_red, buf, common_data.font_plain);	// rad_attr_val_dump() escapes the values
     else
 	report(DEBPACK, "Attributes: None");
 
-    report(DEBPACK, "%s---<end packet>---%s", common_data.font_green, common_data.font_plain);
+    report_escaped(DEBPACK, "%s---<end packet>---%s", common_data.font_green, common_data.font_plain);
 }

@@ -7080,7 +7080,7 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
     char *buf = NULL;
     size_t buf_len = 0;
     rad_attr_val_dump(session->mem, data_orig, data_len - data_len_orig, &buf, &buf_len, NULL, NULL, 0);
-    report(DEBACL, " line %u: [%s] set '%s'", line, code, buf ? buf : "<empty>");
+    report_escaped(DEBACL, " line %u: [%s] set '%s'", line, code, buf ? buf : "<empty>");	// rad_attr_val_dump() escapes the values
 }
 
 int rad_attr_add_dacl(tac_session *session, struct rad_dacl *dacl, uint32_t *i)

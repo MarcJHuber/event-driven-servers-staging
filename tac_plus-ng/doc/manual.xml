@@ -879,6 +879,7 @@ device router.example.com {
         <para>So, if you wouldn't want authentication or mavis logs to show up in syslog you could just sum up and set the remaining values:</para>
         <screen xml:space="preserve">syslog filter = 46 # 2 + 4 + 8 + 32</screen>
         <para>Please note that filtering actual error messages is not supported.</para>
+        <para>The syslog messages and the debug output escape the text as the log formats do: a control character becomes a backslash and three octal digits (for example, <literal>\012</literal> for a line feed), and a backslash becomes two backslashes. Thus a line feed in a user name does not start a new line. The packet dump of the debug output and the EAP identity warning use C escapes, for example <literal>\n</literal> for a line feed. The color sequences of the debug output to a terminal stay.</para>
       </note>
       <para>Log destinations may contain
           <literal>strftime(3)</literal>-style character sequences,
