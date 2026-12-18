@@ -1084,7 +1084,8 @@ void glob_helper(struct sym *sym, void (*fun)(struct sym *, char *, void *), voi
     char *uri = sym->buf;
 #define FILE_URL_PREFIX "file://"
 #define FILE_URL_PREFIX_LEN (sizeof(FILE_URL_PREFIX) - 1)
-    if (!strncasecmp(uri, FILE_URL_PREFIX, FILE_URL_PREFIX_LEN))
+    // only file:///<path> is local; file://<host>/<path> goes to the URL reader
+    if (!strncasecmp(uri, FILE_URL_PREFIX "/", FILE_URL_PREFIX_LEN + 1))
 	uri += FILE_URL_PREFIX_LEN;
     else if (strstr(uri, "://")) {
 	fun(sym, uri, data);

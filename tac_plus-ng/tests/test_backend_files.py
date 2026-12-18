@@ -9,6 +9,7 @@ fails, and the daemon does not open the file. The local configuration can use th
 import os
 import tempfile
 import unittest
+import urllib.parse
 
 from tactest import DaemonTestCase, Stub, features, needs_loopback_net
 from tactest.daemon import parse_only
@@ -142,12 +143,14 @@ class LocalFileForms(unittest.TestCase):
     """The local configuration reads the files of its "file =" forms."""
 
     def parse(self, body, closed=(), **files):
-        """tac_plus-ng -P on body; the files go into its directory, the parser runs there. @TMP@ in body is that directory.
+        """tac_plus-ng -P on body; the files go into its directory, the parser runs there.
+
+        @TMP@ in body is that directory, @TMPURL@ is that directory with URL escapes.
 
         closed: directories to make there with mode 000.
         """
         with tempfile.TemporaryDirectory() as tmp:
-            body = body.replace("@TMP@", tmp)
+            body = body.replace("@TMPURL@", urllib.parse.quote(tmp)).replace("@TMP@", tmp)
             for name, text in files.items():
                 os.makedirs(os.path.dirname(os.path.join(tmp, name)), exist_ok=True)
                 with open(os.path.join(tmp, name), "w") as f:
@@ -197,6 +200,15 @@ class LocalFileForms(unittest.TestCase):
                 else:
                     self.assertEqual(code, 0, out)
                 self.assertIn("missing.txt", out)
+
+    @unittest.skipUnless("curl" in features(), "a URL needs a build with curl")
+    def test_net_address_file_url_with_a_host(self):
+        """file://localhost/<path> goes to curl, which reads <path>. It is not the relative path localhost/<path>."""
+        body = '\tnet n { address file = "file://localhost@TMPURL@/addresses.txt" }\n'
+        self.assertEqual(self.parse(body, **{"addresses.txt": "10.0.0.0/8\n"}), (0, ""))
+        code, out = self.parse(body, **{"addresses.txt": "10.0.0.0/8\nnonsense\n"})
+        self.assertGreater(code, 0, out)
+        self.assertIn("addresses.txt:2:", out)
 
     @unittest.skipIf(os.geteuid() == 0, "root can read a directory with mode 000")
     def test_net_address_file_pattern_with_a_directory_glob_cannot_read(self):

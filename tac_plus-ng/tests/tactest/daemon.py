@@ -305,6 +305,7 @@ def features_from_output(out):
     "dtls1.3": OpenSSL 4.1 or later, the first version with DTLS 1.3.
     "libressl": a LibreSSL build, without SSL_CTX_set_client_hello_cb().
     "crypto": WITH_CRYPTO (MS-CHAP, MS-MPPE keys); a build with SSL can omit it.
+    "curl": WITH_CURL, URLs as configuration file names.
     """
     found = set()
     if "/PCRE2" in out:
@@ -322,6 +323,8 @@ def features_from_output(out):
         found.add("ares")
     if "/CRYPTO" in out:
         found.add("crypto")
+    if "/CURL" in out:
+        found.add("curl")
     return found
 
 
@@ -334,7 +337,8 @@ def features(program="tac_plus-ng"):
     "libressl": LibreSSL, without SSL_CTX_set_client_hello_cb();
     "psk" (TLS PSK) comes from a parse of PSK_PROBE;
     "ares" (c-ares) means the DNS code (WITH_DNS); "crypto" means MS-CHAP and
-    MS-MPPE keys (WITH_CRYPTO). "configure --minimum" leaves them out.
+    MS-MPPE keys (WITH_CRYPTO); "curl" means URLs as file names (WITH_CURL).
+    "configure --minimum" leaves them out.
     """
     path = binary(program)
     if path not in _features:
