@@ -517,6 +517,68 @@ class ReloadKeepsListeners(DaemonTestCase):
 
 
 @unittest.skipUnless(LINUX, "the workers are found through /proc")
+class WorkerEnvironment(DaemonTestCase):
+    """A worker that spawnd starts after it set its process title gets the environment of spawnd.
+
+    "setenv" of the configuration can move the environment of spawnd before
+    it sets its title. The title must not overwrite the strings of the
+    environment that spawnd gives to its workers. A MAVIS backend without
+    "setenv" gets the environment of its worker.
+    """
+
+    CONFIG = None
+    VALUE = b"the value of the environment probe"   # TACTEST_ENV_PROBE, at the end of the environment of spawnd
+    # each backend writes the pid of its worker: the module starts a backend again, also in a worker that ends
+    BACKEND = POLICY + """
+	mavis module = external {
+		exec = "/bin/sh" "sh" "-c" 'echo "$$PPID $$TACTEST_ENV_PROBE" >> "$$1" && exec cat > /dev/null' "sh" "$tmp/backend.env"
+		childs min = 1
+		childs max = 1
+	}
+"""
+
+    def backend_environment(self, path, worker):
+        """The value of TACTEST_ENV_PROBE in the first backend of worker, or None."""
+        try:
+            with open(path, "rb") as f:
+                lines = f.read().splitlines()
+        except FileNotFoundError:
+            return None
+        return next((value for pid, _, value in (line.partition(b" ") for line in lines) if pid == b"%d" % worker),
+                    None)
+
+    def test_backend_of_a_new_worker_gets_the_environment_of_spawnd(self):
+        # the setenv moves the environment of spawnd; a killed worker
+        d = self.start_daemon(self.BACKEND, check=False, top="setenv TACTEST_TOP = yes\n",
+                              env={"TACTEST_ENV_PROBE": self.VALUE.decode()})
+        path = os.path.join(d.tmp, "backend.env")
+        old = set(d.workers())
+        wait_for(self, lambda: all(self.backend_environment(path, pid) is not None for pid in old), "no backend")
+        for pid in old:
+            self.assertEqual(self.backend_environment(path, pid), self.VALUE, "the backend of the first worker")
+        with self.connect(daemon=d) as c:  # spawnd sets its process title
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        for pid in old:
+            os.kill(pid, signal.SIGKILL)
+
+        def new_backend():
+            for pid in set(d.workers()) - old:
+                if self.backend_environment(path, pid) is not None:
+                    return pid
+            try:
+                with d.connect(timeout=2.0) as c:  # spawnd starts a new worker
+                    c.pap("alice", "alicepw")
+            except (OSError, Closed, ProtocolError):
+                select.select([], [], [], 0.2)
+            return None
+
+        deadline = time.monotonic() + 10.0
+        while (worker := new_backend()) is None:
+            self.assertLess(time.monotonic(), deadline, "no backend of a new worker")
+        self.assertEqual(self.backend_environment(path, worker), self.VALUE, "the backend of the new worker")
+
+
+@unittest.skipUnless(LINUX, "the workers are found through /proc")
 class WorkerEndsAtTheUserLimit(DaemonTestCase):
     """A worker that ends while spawnd has turned off its listeners at the user limit.
 

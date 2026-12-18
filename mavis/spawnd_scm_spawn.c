@@ -111,6 +111,10 @@ int spawnd_spawn_child(pid_t * pidp)
 	logerr("socketpair (%s:%d)", __FILE__, __LINE__);
 	exit(EX_OSERR);
     }
+    if (spawnd_send_secret(socks[0])) {
+	logerr("send (%s:%d)", __FILE__, __LINE__);
+	exit(EX_OSERR);
+    }
 
     switch ((pid = fork())) {
     case 0:

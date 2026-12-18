@@ -14,7 +14,7 @@
 #include "misc/net.h"
 
 enum scm_token { SCM_DONE = 0, SCM_KEEPALIVE, SCM_MAY_DIE, SCM_DYING, SCM_BAD_CFG, SCM_MAX,
-    SCM_ACCEPT, SCM_UDPDATA, SCM_UDPDATA_MORE, SCM_UDPRETURN
+    SCM_ACCEPT, SCM_UDPDATA, SCM_UDPDATA_MORE, SCM_UDPRETURN, SCM_SECRET,
 };
 
 struct scm_data {
@@ -54,6 +54,13 @@ struct scm_data_udp {
 
 #define SCM_UDP_DATA_MAX 4096	// the largest datagram that spawnd passes (RFC 2865 3: the largest RADIUS packet)
 
+// To a new worker, before any other message: the random secret of spawnd (the key of the DTLS cookies of tac_plus-ng).
+#define SCM_SECRET_LEN 32
+struct scm_data_secret {
+    enum scm_token type;
+    u_char secret[SCM_SECRET_LEN];
+};
+
 // To spawnd: a datagram of another client that came on the socket of a UDP client (spawnd_udp_return())
 struct scm_data_udpreturn {
     enum scm_token type;
@@ -84,6 +91,7 @@ int scm_recv_msg(int, struct scm_data_accept *, size_t, int *);
 int fakescm_send_msg(int, struct scm_data *, int);
 int fakescm_recv_msg(int, struct scm_data_accept *, size_t, int *);
 void scm_main(int, char **, char **);
+const u_char *scm_secret(void);	// the SCM_SECRET_LEN bytes of the secret of spawnd, or NULL
 void scm_fatal(void);
 
 #endif				/* __SCM_H__ */
