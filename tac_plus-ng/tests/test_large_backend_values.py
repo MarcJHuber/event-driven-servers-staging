@@ -140,7 +140,32 @@ class LargeBackendValues(Backend, DaemonTestCase):
             self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
 
 
-@unittest.skipUnless(os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK), "no tac_plus in the installation under test")
+    def test_limit_module_with_a_large_address(self):
+        """The limit module copied the IPADDR of a failed answer into a stack buffer of its size."""
+        limit = "\tmavis module = limit { }\n"
+        d = self.backend_daemon({"AUTH": {"6": "NAK", "14": "10.0.0.1/" + "1" * SIZE}}, before=limit)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+
+
+class LongMaskedAddress(DaemonTestCase):
+    """A masked address of 128 characters or more still parses (a copy of its size went on the stack before)."""
+
+    CONFIG = """
+	user alice { password login = clear pw }
+	profile shell { script { if (service == shell) permit } }
+	ruleset { rule { script { if (client == 10.1.0.0/%s16) { profile = shell permit } } } }
+""" % ("0" * 200)
+
+    def test_condition_on_the_long_mask(self):
+        self.assertTrue(self.connect().author("alice", ["service=shell", "cmd="], rem_addr="10.1.2.3").ok)
+        self.assertFalse(self.connect().author("alice", ["service=shell", "cmd="], rem_addr="10.2.0.1").ok)
+
+
+TAC_PLUS = os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK)
+
+
+@unittest.skipUnless(TAC_PLUS, "no tac_plus in the installation under test")
 class LargeBackendValuesTacPlus(Backend, DaemonTestCase):
     PROGRAM = "tac_plus"
     TEMPLATE = config.TAC_PLUS
@@ -153,3 +178,4 @@ class LargeBackendValuesTacPlus(Backend, DaemonTestCase):
             r = c.ascii_login("alice", "pw")
         self.assertEqual(r.status_name, "PASS")
         self.assertTrue(r.replies[0].server_msg.startswith("\n\n" + "c" * 1000), r.replies[0].status_name)
+
