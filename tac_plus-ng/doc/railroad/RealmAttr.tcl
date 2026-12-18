@@ -136,7 +136,14 @@ set all_graphs {
             'preload
             {or
               {line
-                'file '= FileName
+                'file
+	        {optx
+                  {or
+                    'mandatory
+                    'optional
+	          }
+	        }
+                '= FileName
               }
               {line
                 'address '= ipAddress
