@@ -1254,7 +1254,7 @@ session  required       pam_opendirectory.so</screen>
                 <emphasis>Directory</emphasis>
               </para>
               <para>Specifies the directory to use for caching blacklist data. Please consider that the daemon will not clean up the files/directories in there.</para>
-              <para>The directory must belong to the user that the module uses for disk access. If the daemon runs as root and <literal>userid</literal> is set, this is the <literal>userid</literal> user. Else it is the user of the daemon. The group and other users must not have write permission for the directory. The directory must not be a symbolic link. If the directory does not exist, the module makes it with mode 0700. If the directory is not correct, the module writes an error message to syslog and does not count failed authentications.</para>
+              <para>The directory must belong to the user that the module uses for disk access. If the daemon runs as root and <literal>userid</literal> is set, this is the <literal>userid</literal> user. Else it is the user of the daemon. The group and other users must not have write permission for the directory. The directory must not be a symbolic link, and its path must not end in <literal>.</literal> or <literal>..</literal>. If the directory does not exist, the module makes it with mode 0700. If the directory is not correct, the module writes an error message to syslog and does not count failed authentications.</para>
             </listitem>
           </itemizedlist>
         </section>
@@ -1288,7 +1288,7 @@ session  required       pam_opendirectory.so</screen>
                 <emphasis>CacheDir</emphasis>
               </para>
               <para>Specifies the directory to use for caching. Please consider that the daemon will not clean up the files/directories in there. This configuration is mandatory, there is no default. Example: <literal>directory = /tmp/tacauth</literal></para>
-              <para>The directory must belong to the user that the module uses for disk access. If the daemon runs as root and <literal>userid</literal> is set, this is the <literal>userid</literal> user. Else it is the user of the daemon. The group and other users must not have write permission for the directory. The directory must not be a symbolic link. If the directory does not exist, the module makes it with mode 0700. If the directory is not correct, the module writes an error message to syslog and does not cache answers.</para>
+              <para>The directory must belong to the user that the module uses for disk access. If the daemon runs as root and <literal>userid</literal> is set, this is the <literal>userid</literal> user. Else it is the user of the daemon. The group and other users must not have write permission for the directory. The directory must not be a symbolic link, and its path must not end in <literal>.</literal> or <literal>..</literal>. If the directory does not exist, the module makes it with mode 0700. If the directory is not correct, the module writes an error message to syslog and does not cache answers.</para>
             </listitem>
             <listitem>
               <para>

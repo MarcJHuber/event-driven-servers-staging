@@ -5992,6 +5992,20 @@ class CacheDirectory(DaemonTestCase):
                 self.login(module, link, module)
                 self.assertEqual(self.files(target), [])
 
+    def test_path_that_ends_in_dot_is_refused(self):
+        """lstat() of "<link>/." and "<link>/.." follows the link."""
+        for module in self.MODULES:
+            for last in (".", ".."):
+                with self.subTest(module=module, last=last):
+                    target = self.directory("cache-dot")
+                    inner = os.path.join(target, "inner")
+                    os.mkdir(inner, 0o700)
+                    link = target + ".link"
+                    os.symlink(target if last == "." else inner, link)
+                    self.addCleanup(os.unlink, link)
+                    self.login(module, os.path.join(link, last), module)
+                    self.assertEqual(self.files(target), [])
+
     def test_directory_of_the_daemon_user_is_used(self):
         for module in self.MODULES:
             for mode in (0o700, 0o755):
@@ -6035,7 +6049,8 @@ class CacheDirectory(DaemonTestCase):
         os.symlink(target, link)
         self.addCleanup(os.unlink, link)
         cases = [(writable, "group or other users can write to directory %s" % writable),
-                 (link, "directory %s is a symbolic link" % link)]
+                 (link, "directory %s is a symbolic link" % link),
+                 (link + "/.", "directory %s/. ends in ." % link)]
         owner = os.lstat("/tmp").st_uid
         if owner != os.geteuid():
             cases.append(("/tmp", "directory /tmp belongs to uid %d, not to uid %d" % (owner, os.geteuid())))

@@ -734,6 +734,13 @@ void av_free_private(av_ctx *ac)
 int mavis_private_dir(char *module, char *path)
 {
     struct stat st;
+    // lstat() follows a symbolic link before a last "." or ".."
+    char *last = strrchr(path, '/');
+    last = last ? last + 1 : path;
+    if (!strcmp(last, ".") || !strcmp(last, "..")) {
+	logmsg("module %s: directory %s ends in %s", module, path, last);
+	return -1;
+    }
     if (lstat(path, &st) && (errno != ENOENT || (mkdir(path, 0700) && errno != EEXIST) || lstat(path, &st))) {
 	logerr("module %s: can't use directory %s", module, path);
 	return -1;
