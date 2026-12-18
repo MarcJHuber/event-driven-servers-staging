@@ -64,37 +64,35 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
     db = ctx->dbufi;
 
 #ifdef WITH_ZLIB
-    if (ctx->mode == 'z' && !ctx->dbufi && !ctx->filename[0])
-	/* the rest of a compressed listing */
-	db = ctx->dbuf;
-    if (ctx->mode == 'z' && ctx->dbufi && !ctx->filename[0]) {
-	struct buffer *out, *in;
-	ctx->deflate_level = 9;
-	ctx->zstream = Xcalloc(1, sizeof(z_stream));
-	Debug((DEBUG_PROC, "deflate_level = %d\n", ctx->deflate_level));
-	if (Z_OK != deflateInit2(ctx->zstream, ctx->deflate_level, Z_DEFLATED, 15, 8, Z_DEFAULT_STRATEGY)) {
-	    deflateEnd(ctx->zstream);
-	    Xfree(&ctx->zstream);
-	    goto fatal;
+    if (ctx->mode == 'z' && !ctx->filename[0]) {
+	/* a listing: ctx->dbufi is the input, ctx->dbuf the compressed output */
+	if (ctx->dbufi && !ctx->zstream) {
+	    ctx->deflate_level = 9;
+	    ctx->zstream = Xcalloc(1, sizeof(z_stream));
+	    Debug((DEBUG_PROC, "deflate_level = %d\n", ctx->deflate_level));
+	    if (Z_OK != deflateInit2(ctx->zstream, ctx->deflate_level, Z_DEFLATED, 15, 8, Z_DEFAULT_STRATEGY)) {
+		deflateEnd(ctx->zstream);
+		Xfree(&ctx->zstream);
+		goto fatal;
+	    }
+	    ctx->zstream_inflate = 0;
+	    ctx->filesize = 0;
 	}
-	in = ctx->dbufi;
-	ctx->dbufi = NULL;
-	db = ctx->dbuf = out = buffer_get();
 
-	ctx->zstream->avail_out = out->size - out->length;
-
-	ctx->filesize = 0;
-
-	while (in) {
+	/* compress about one buffer of output for each call */
+	while (ctx->zstream && buffer_getlen(ctx->dbuf) < (size_t) bufsize) {
+	    struct buffer *out, *in;
 	    int len;
 	    int res;
 
-	    while (in->next && in->offset == in->length)
-		in = buffer_free(in);
+	    while (ctx->dbufi->next && ctx->dbufi->offset == ctx->dbufi->length)
+		ctx->dbufi = buffer_free(ctx->dbufi);
+	    in = ctx->dbufi;
 
-	    if (out->length == out->size || ctx->zstream->avail_out == 0) {
-		out = buffer_append(out, buffer_get());
-		out = out->next;
+	    for (out = ctx->dbuf; out && out->next; out = out->next);
+	    if (!out || out->length == out->size) {
+		out = buffer_get();
+		ctx->dbuf = buffer_append(ctx->dbuf, out);
 	    }
 
 	    ctx->zstream->next_in = (u_char *) in->buf + in->offset;
@@ -106,25 +104,25 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 	    res = deflate(ctx->zstream, in->next ? Z_NO_FLUSH : Z_FINISH);
 	    len = (int) ((char *) ctx->zstream->next_in - in->buf - in->offset);
 	    ctx->filesize += len;
+	    in->offset += (size_t) len;
 	    out->length = (char *) ctx->zstream->next_out - out->buf;
 	    switch (res) {
 	    case Z_OK:
 		Debug((DEBUG_PROC, "Z_OK\n"));
-		in->offset += (size_t) len;
 		break;
 	    case Z_STREAM_END:
 		Debug((DEBUG_PROC, "Z_STREAM_END\n"));
-		in = buffer_free(in);
+		ctx->dbufi = buffer_free_all(ctx->dbufi);
 		deflateEnd(ctx->zstream);
 		Xfree(&ctx->zstream);
 		break;
 	    default:
-		in = buffer_free(in);
 		deflateEnd(ctx->zstream);
 		Xfree(&ctx->zstream);
 		goto fatal;
 	    }
 	}
+	db = ctx->dbuf;
     }
 #endif
 
