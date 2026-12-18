@@ -71,6 +71,7 @@ void auth_mavis(struct context *ctx, char *pass)
     }
 
     if (ctx->authfailures_max && ctx->authfailures >= ctx->authfailures_max) {
+	ctx->state = ST_conn;
 	ctx->authfailures++;
 	reply(ctx, MSG_530_Login_incorrect);
 	io_clr_o(ctx->io, ctx->cfn);
