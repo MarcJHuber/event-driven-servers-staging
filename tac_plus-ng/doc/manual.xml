@@ -2126,6 +2126,7 @@ mavis user filter = __internal__username_acl__ </screen>
               <emphasis>acl</emphasis>
             </para>
             <para>Authenticate users via MAVIS MFA. These directives work in user context, too. Also, you may use them in scripts (for authorizing shell access, for example.)</para>
+            <para>If the back-end does not accept the second factor, the daemon sends FAIL (TACACS+) or Access-Reject (RADIUS). This reply does not contain the login message, the authorization arguments or the RADIUS attributes of a successful reply.</para>
           </listitem>
           <listitem>
             <para>
@@ -5752,6 +5753,7 @@ radius.dictionary cisco 9 {
         permit
     }
 </screen>
+      <para>The daemon sends the attributes of the <literal>set</literal> clauses only in an Access-Accept. An Access-Reject does not contain them, also if the script sets them before <literal>deny</literal>.</para>
     </section>
     <section>
       <title>RADIUS EAP-TLS</title>

@@ -302,8 +302,11 @@ void send_author_reply_mfa(tac_session *session)
 	mavis_lookup(session, send_author_reply_mfa, AV_V_TACTYPE_MFA, PW_LOGIN);
 	return;
     }
-    if (session->mavisauth_res != S_permit)
-	session->author_data->status = TAC_PLUS_AUTHOR_STATUS_FAIL;
+    // the saved data and arguments are for a PASS
+    if (session->mavisauth_res != S_permit) {
+	send_author_reply_final(session, TAC_PLUS_AUTHOR_STATUS_FAIL, session->author_data->msg, NULL, 0, NULL);
+	return;
+    }
 
     send_author_reply_final(session, session->author_data->status, session->author_data->msg, session->author_data->data, session->author_data->out_cnt,
 			    session->author_data->out_args);
@@ -460,6 +463,9 @@ static int rad_send_reply(tac_session *session, u_char status)
 
 void rad_send_authen_reply(tac_session *session, u_char status, char *msg)
 {
+    // the profile and MS-CHAPv2 attributes are for an Access-Accept
+    if (status == RADIUS_CODE_ACCESS_REJECT)
+	session->radius_data->data_len = 0;
     if (msg && *msg) {
 	size_t msg_len = strlen(msg);
 	size_t data_len = session->radius_data->data_len;
