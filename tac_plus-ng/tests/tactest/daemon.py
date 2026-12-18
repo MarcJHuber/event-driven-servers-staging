@@ -500,23 +500,30 @@ def children(pid, procs=None):
 
 
 def children_files(pid):
-    """children() from the children file of each thread of pid; None if a thread exited during the read."""
+    """children() from the children file of each thread of pid; None if a child or a thread exited during the read.
+
+    The files are reliable only while no child and no thread of pid exits (proc_tid_children(5)).
+    """
     try:
         tasks = os.listdir("/proc/%d/task" % pid)
     except OSError:
         return {}
-    out = {}
-    for tid in tasks:
-        try:
+    pids = []
+    try:
+        for tid in tasks:
             with open("/proc/%d/task/%s/children" % (pid, tid)) as f:
-                pids = [int(p) for p in f.read().split()]
-        except OSError:
-            # the children of an exited thread move to another thread, which can be read already
+                pids += [int(p) for p in f.read().split()]
+        threads = os.listdir("/proc/%d/task" % pid)
+    except OSError:
+        return None
+    if not set(threads).issuperset(tasks):
+        return None
+    out = {}
+    for p in pids:
+        st = proc_stat(p)
+        if not st or st[1] != pid:
             return None
-        for p in pids:
-            st = proc_stat(p)
-            if st and st[1] == pid:
-                out[p] = st
+        out[p] = st
     return out
 
 

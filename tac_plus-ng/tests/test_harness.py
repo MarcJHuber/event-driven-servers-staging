@@ -1271,8 +1271,8 @@ class BsdListeners(unittest.TestCase):
 class Children(unittest.TestCase):
     """children() finds the same processes as a look at every process of /proc."""
 
-    def test_child_of_a_thread(self):
-        """Each thread has its own children file: a child that a second thread started is in the file of that thread."""
+    def child_of_a_thread(self):
+        """A second thread starts a child and waits: (the thread, its task directory, a release event, the child)."""
         started, done, procs = threading.Event(), threading.Event(), []
 
         def start_child():
@@ -1286,37 +1286,66 @@ class Children(unittest.TestCase):
         self.assertTrue(started.wait(10))
         self.addCleanup(procs[0].wait)
         self.addCleanup(procs[0].kill)
+        return t, "/proc/%d/task/%d" % (os.getpid(), t.native_id), done, procs[0]
+
+    def test_child_of_a_thread(self):
+        """Each thread has its own children file: a child that a second thread started is in the file of that thread."""
+        _, _, _, child = self.child_of_a_thread()
         found = daemon.children(os.getpid())
-        self.assertIn(procs[0].pid, found)
+        self.assertIn(child.pid, found)
         scan = {p: st for p, st in daemon.all_processes().items() if st[1] == os.getpid()}
         self.assertEqual(found.keys(), scan.keys())
 
+    @unittest.skipUnless(daemon.PROC_CHILDREN, "a kernel without children files")
     def test_thread_that_exits_during_the_read(self):
-        """A thread exits after the main thread's file was read: its child moves to the main thread and is still found."""
-        started, done, procs = threading.Event(), threading.Event(), []
+        """A thread exits after its file was opened: its child moves to the main thread and is still found."""
+        t, task, done, child = self.child_of_a_thread()
 
-        def start_child():
-            procs.append(subprocess.Popen(["sleep", "30"]))
-            started.set()
-            done.wait(30)
-        t = threading.Thread(target=start_child)
-        t.start()
-        self.addCleanup(t.join)
-        self.addCleanup(done.set)
-        self.assertTrue(started.wait(10))
-        self.addCleanup(procs[0].wait)
-        self.addCleanup(procs[0].kill)
-        task = "/proc/%d/task/%d" % (os.getpid(), t.native_id)
-
-        def open_after_the_exit(path, *args, **kw):
+        def open_then_exit(path, *args, **kw):
+            f = open(path, *args, **kw)
             if path == task + "/children":
                 done.set()
                 t.join()
                 self.assertTrue(poll(lambda: not os.path.exists(task), 5), "the thread did not exit")
-            return open(path, *args, **kw)
-        with mock.patch.object(daemon, "open", open_after_the_exit, create=True):
+            return f
+        with mock.patch.object(daemon, "open", open_then_exit, create=True):
             found = daemon.children(os.getpid())
-        self.assertIn(procs[0].pid, found)
+        self.assertIn(child.pid, found)
+
+    @unittest.skipUnless(daemon.PROC_CHILDREN, "a kernel without children files")
+    def test_child_that_exits_during_the_read(self):
+        """A child ends after the read gave its pid: the kernel can then leave out the next child (proc_tid_children(5))."""
+        kids = [subprocess.Popen(["sleep", "30"]) for _ in range(3)]
+        for k in kids:
+            self.addCleanup(k.wait)
+            self.addCleanup(k.kill)
+        main = "/proc/%d/task/%d/children" % (os.getpid(), threading.main_thread().native_id)
+
+        class SplitRead:
+            """Reads the pid of the first child, ends that child, then reads the rest."""
+
+            def __init__(self, path):
+                self.fd = os.open(path, os.O_RDONLY)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                os.close(self.fd)
+
+            def read(self):
+                data = os.read(self.fd, len("%d " % kids[0].pid))
+                kids[0].kill()
+                kids[0].wait()
+                while chunk := os.read(self.fd, 4096):
+                    data += chunk
+                return data.decode()
+
+        def open_split(path, *args, **kw):
+            return SplitRead(path) if path == main else open(path, *args, **kw)
+        with mock.patch.object(daemon, "open", open_split, create=True):
+            found = daemon.children(os.getpid())
+        self.assertLessEqual({kids[1].pid, kids[2].pid}, found.keys())
 
 
 @unittest.skipUnless(LINUX, "process state from /proc")
