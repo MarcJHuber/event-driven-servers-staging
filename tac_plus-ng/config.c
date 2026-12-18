@@ -3840,6 +3840,56 @@ int parse_user_profile_fmt(struct sym *sym, tac_user *user, char *fmt, ...)
     return res;
 }
 
+static void free_validity_group(const void *payload)
+{
+    tac_group *group = (tac_group *) payload;
+    free(group->name.txt);
+    free(group);
+}
+
+static void free_validity_tag(const void *payload)
+{
+    tac_tag *tag = (tac_tag *) payload;
+    free(tag->name.txt);
+    free(tag);
+}
+
+int parse_user_profile_validity(struct sym *sym, tac_user *user, char *members, char *profile)
+{
+    tac_realm realm = *user->realm;
+    realm.parent = user->realm;
+    realm.groups_by_name = rbtree_create(compare_name, free_validity_group);
+    rb_tree_t *saved_tags = tags_by_name;
+    int saved_password_prompt = script_password_prompt;
+    tags_by_name = rbtree_create(compare_name, free_validity_tag);
+    unsigned long long regex_match_case = common_data.regex_match_case;
+    int regex_posix_flags = common_data.regex_posix_flags;
+#ifdef WITH_PCRE2
+    int regex_pcre_flags = common_data.regex_pcre_flags;
+#endif
+    tac_user *parsed = new_user(sym->filename, S_mavis, &realm);
+    parsed->dynamic = 1;
+    int result = members ? parse_user_profile_list(sym, parsed, S_member, members, strlen(members)) : 0;
+    if (!result)
+	result = parse_user_profile_fmt(sym, parsed, "%s", profile);
+    if (!result) {
+	user->valid_from = parsed->valid_from;
+	user->valid_until = parsed->valid_until;
+    }
+    sym_free_alias_cursors(sym);
+    free_user(parsed);
+    RB_tree_delete(realm.groups_by_name);
+    RB_tree_delete(tags_by_name);
+    tags_by_name = saved_tags;
+    script_password_prompt = saved_password_prompt;
+    common_data.regex_match_case = regex_match_case;
+    common_data.regex_posix_flags = regex_posix_flags;
+#ifdef WITH_PCRE2
+    common_data.regex_pcre_flags = regex_pcre_flags;
+#endif
+    return result;
+}
+
 char hexbyte(char *s)
 {
     char *h = "\0\01\02\03\04\05\06\07\010\011\0\0\0\0\0\0\0\012\013\014\015\016\017\0\0\0\0\0\0\0\0\0";

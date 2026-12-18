@@ -706,6 +706,15 @@ struct alias {
 
 static rb_tree_t *aliastable = NULL;
 
+void sym_free_alias_cursors(struct sym *sym)
+{
+    while (sym->token_chain) {
+	struct token_chain *next = sym->token_chain->next;
+	free(sym->token_chain);
+	sym->token_chain = next;
+    }
+}
+
 void sym_get(struct sym *sym)
 {
     if (sym->token_chain) {
@@ -2048,11 +2057,7 @@ static struct sym *sym_child_new(struct sym *parent, char *in, size_t len)
 
 void sym_child_free(struct sym *sym)
 {
-    while (sym->token_chain) {
-	struct token_chain *chain = sym->token_chain->next;
-	free(sym->token_chain);
-	sym->token_chain = chain;
-    }
+    sym_free_alias_cursors(sym);
     free(sym->filename);
     free(sym->in);
     free(sym);
@@ -3139,8 +3144,9 @@ static int compare_timespec(const void *a, const void *b)
     return strcmp(((struct mavis_timespec *) a)->name, ((struct mavis_timespec *) b)->name);
 }
 
-static void free_timespec(struct mavis_timespec *ts)
+static void free_timespec(const void *payload)
 {
+    struct mavis_timespec *ts = (struct mavis_timespec *) payload;
     struct mavis_tm *tm = ts->tm;
     while (tm) {
 	struct mavis_tm *tm_next = tm->next;
@@ -3153,7 +3159,7 @@ static void free_timespec(struct mavis_timespec *ts)
 
 rb_tree_t *init_timespec(void)
 {
-    return RB_tree_new(compare_timespec, (void (*)(void *)) free_timespec);
+    return rbtree_create(compare_timespec, free_timespec);
 }
 
 static int parse_uucptime(struct mavis_tm ***, char *in);

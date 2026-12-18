@@ -375,6 +375,7 @@ enum token parse_permission(struct sym *);
 u_int parse_bool(struct sym *);
 void parse(struct sym *, enum token);
 void sym_get(struct sym *);
+void sym_free_alias_cursors(struct sym *);
 enum token sym_peek(struct sym *);
 void cfg_read_config(char *, void (*)(struct sym *), char *);
 enum token keycode(char *);

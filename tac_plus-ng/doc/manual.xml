@@ -2070,6 +2070,14 @@ enable user acl = custom_enable_acl</screen>
                 the MD4 hash of the NT password hash. The
                 <literal>mavis_tacplus-ng_ntlmauth.pl</literal> adapter sets this
                 prefix for the session key from Samba.</para>
+            <para>When the session realm has a MAVIS cache period, the daemon keeps the current user for an MSCH reply,
+                also while a password change disables the cache for that user.
+                The current user retains its groups, profile and cached login password.
+                When the session realm has no cache period, an MSCH reply also keeps the user of the INFO reply, with its groups, profile and account validity dates.
+                But without a cache period, the attributes of the MSCH reply replace the attributes of the INFO reply.
+                Thus, when the MSCH reply has no <literal>MEMBEROF</literal>, a <literal>memberof</literal> condition does not find the directory groups of the INFO reply.
+                A child realm takes a <literal>mavis cache timeout</literal> from 0 to 10 as no cache period.
+                In both cases, the daemon checks the account validity dates in the final reply for a user from MAVIS.</para>
             <para>This directive implies <literal>user backend =
                 mavis</literal>.</para>
           </listitem>
