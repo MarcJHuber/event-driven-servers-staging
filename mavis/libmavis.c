@@ -732,15 +732,31 @@ void av_free_private(av_ctx *ac)
     }
 }
 
-// the checks of mavis_private_dir() for name below descriptor at: a directory (O_DIRECTORY in flags) or a regular file
-// O_CREAT makes a missing directory, else a missing name gives -1 without a message; messages show dir/name (dir can be NULL)
+// st of name below dir: a directory (or a regular file) of the effective uid that no other user can write to; else a message
+static int private_check(char *module, char *dir, char *name, struct stat *st, int directory)
+{
+    char *what = directory ? "directory" : "file";
+    char *sep = dir ? "/" : "";
+    dir = dir ? dir : "";
+    if (S_ISLNK(st->st_mode))
+	logmsg("module %s: %s %s%s%s is a symbolic link", module, what, dir, sep, name);
+    else if (directory ? !S_ISDIR(st->st_mode) : !S_ISREG(st->st_mode))
+	logmsg("module %s: %s%s%s is not a %s", module, dir, sep, name, directory ? "directory" : "regular file");
+    else if (st->st_uid != geteuid())
+	logmsg("module %s: %s %s%s%s belongs to uid %lu, not to uid %lu", module, what, dir, sep, name, (u_long) st->st_uid, (u_long) geteuid());
+    else if (st->st_mode & (S_IWGRP | S_IWOTH))
+	logmsg("module %s: group or other users can write to %s %s%s%s (mode %04o)", module, what, dir, sep, name, (u_int) (st->st_mode & 07777));
+    else
+	return 0;
+    return -1;
+}
+
+// a descriptor of name below at after private_check(); O_DIRECTORY in flags for a directory, O_CREAT makes a missing one
+// without O_CREAT a missing name gives -1 without a message
 static int private_openat(char *module, char *dir, int at, char *name, int flags)
 {
     struct stat st;
     int directory = flags & O_DIRECTORY;
-    char *what = directory ? "directory" : "file";
-    char *sep = dir ? "/" : "";
-    dir = dir ? dir : "";
     int open_flags = (flags & ~O_CREAT) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
     int fd = openat(at, name, open_flags);
     if (fd < 0 && errno == ENOENT && directory && (flags & O_CREAT) && (!mkdirat(at, name, 0700) || errno == EEXIST))
@@ -749,26 +765,16 @@ static int private_openat(char *module, char *dir, int at, char *name, int flags
 	int e = errno;
 	if (e == ENOENT && !(flags & O_CREAT))
 	    return -1;
-	int stated = !fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW);
-	if (stated && S_ISLNK(st.st_mode))
-	    logmsg("module %s: %s %s%s%s is a symbolic link", module, what, dir, sep, name);
-	else if (stated && directory && !S_ISDIR(st.st_mode))
-	    logmsg("module %s: %s%s%s is not a directory", module, dir, sep, name);
-	else {
+	// the message of the check, for example for a symbolic link
+	if (fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW) || !private_check(module, dir, name, &st, directory)) {
 	    errno = e;
-	    logerr("module %s: can't use %s %s%s%s", module, what, dir, sep, name);
+	    logerr("module %s: can't use %s %s%s%s", module, directory ? "directory" : "file", dir ? dir : "", dir ? "/" : "", name);
 	}
 	return -1;
     }
-    if (fstat(fd, &st))
-	logerr("module %s: can't use %s %s%s%s", module, what, dir, sep, name);
-    else if (directory ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode))
-	logmsg("module %s: %s%s%s is not a %s", module, dir, sep, name, directory ? "directory" : "regular file");
-    else if (st.st_uid != geteuid())
-	logmsg("module %s: %s %s%s%s belongs to uid %lu, not to uid %lu", module, what, dir, sep, name, (u_long) st.st_uid, (u_long) geteuid());
-    else if (st.st_mode & (S_IWGRP | S_IWOTH))
-	logmsg("module %s: group or other users can write to %s %s%s%s (mode %04o)", module, what, dir, sep, name, (u_int) (st.st_mode & 07777));
-    else
+    if (fstat(fd, &st)) {
+	logerr("module %s: can't use %s %s%s%s", module, directory ? "directory" : "file", dir ? dir : "", dir ? "/" : "", name);
+    } else if (!private_check(module, dir, name, &st, directory))
 	return fd;
     close(fd);
     return -1;
@@ -788,12 +794,16 @@ int mavis_private_dir(char *module, char *path)
 
 int mavis_private_subdir(char *module, char *dir, int at, char *path, int create)
 {
+    // no descriptor: a removal must not fail for want of one
     char name[3] = { path[0], path[1], 0 };
-    int fd = private_openat(module, dir, at, name, O_DIRECTORY | (create ? O_CREAT : 0));
-    if (fd < 0)
+    struct stat st;
+    if (fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW)
+	&& (errno != ENOENT || !create || (mkdirat(at, name, 0700) && errno != EEXIST) || fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW))) {
+	if (errno != ENOENT || create)
+	    logerr("module %s: can't use directory %s/%s", module, dir, name);
 	return -1;
-    close(fd);
-    return 0;
+    }
+    return private_check(module, dir, name, &st, 1);
 }
 
 int mavis_private_file(char *module, char *dir, int at, char *path)

@@ -6054,13 +6054,16 @@ class CacheDirectory(DaemonTestCase):
                 # tacinfo_cache: the file of the first request answers
                 types = [e["type"] for e in stub.requests()[before:]]
                 self.assertEqual(types, [] if module == "tacinfo_cache" else ["AUTH"])
+                kept = os.path.join(directory + ".old", name)
                 if module == "tacinfo_cache":
                     # the module writes the answer again
+                    os.unlink(kept)
                     with d.connect() as c:
                         self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+                    self.assertTrue(os.path.exists(kept))
                 else:
                     # the successful login removed the file
-                    self.assertFalse(os.path.exists(os.path.join(directory + ".old", name)))
+                    self.assertFalse(os.path.exists(kept))
                 with open(os.path.join(replaced, name), "rb") as f:
                     self.assertEqual(f.read(), other)
                 self.assertEqual(len(self.files(replaced)), 1)
@@ -6084,6 +6087,18 @@ class CacheDirectory(DaemonTestCase):
                     else:
                         os.chmod(changed, 0o777 if case.startswith("subdirectory") else 0o666)
                     self.assertAnswerOfTheBackend(module, d)
+                    if case == "file-mode":
+                        # tacinfo_cache writes the answer again, the successful login removes the file
+                        if module == "tacinfo_cache":
+                            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+                        else:
+                            self.assertFalse(os.path.exists(path))
+                    else:
+                        # no write or removal through the link or in the subdirectory
+                        moved = os.path.join(changed + ".moved", os.path.basename(path)) if case == "subdirectory-link" \
+                            else changed + ".moved" if case == "file-link" else path
+                        with open(moved, "rb") as f:
+                            self.assertEqual(f.read(), other)
 
     @unittest.skipUnless(LINUX, "the name of the temporary file has the pid of the worker")
     def test_file_with_the_temporary_name_is_not_used(self):
@@ -6097,6 +6112,9 @@ class CacheDirectory(DaemonTestCase):
                     with open(tmp, "wb") as f:
                         f.write(b"count = 0\n" + b"x" * 100)
                     os.chmod(tmp, 0o666)
+                if module == "tacinfo_cache":
+                    # the next request needs the second write
+                    os.unlink(path)
                 before = stub.count()
                 with d.connect() as c:
                     # the second write of the file
