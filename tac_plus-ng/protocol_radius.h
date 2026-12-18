@@ -144,6 +144,8 @@ typedef struct {
 
 #define RADIUS_VID_CISCO		9
 #define RADIUS_A_CISCO_AVPAIR		1
+/* value bytes of a Cisco AV pair: 255 - 2 (attribute) - 4 (vendor) - 2 (vendor attribute) */
+#define RADIUS_CISCO_AVPAIR_MAX		247
 
 #define RADIUS_VID_MICROSOFT		311
 #define RADIUS_A_MS_CHAP_RESPONSE	1
