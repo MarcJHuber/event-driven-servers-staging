@@ -395,16 +395,17 @@ def single_process_in(text):
     return value in ("yes", "permit", "true")
 
 
-def parse_only(path, cwd=None, timeout=30, program="tac_plus-ng", options=()):
+def parse_only(path, cwd=None, timeout=30, program="tac_plus-ng", options=(), preexec_fn=None):
     """program -P path: (exit code, output); a negative code is the signal that killed the parser.
 
     Since #264 "-P" turns a parser killed by signal n into exit code 128 + n
     (mavis/spawnd_main.c), so a crashing configuration no longer hides behind
     exit code 0; map it back to the -n this returns for a signal.
     options go before "-P", e.g. ("-d", "1", "-D") for the messages of ssl_init().
+    preexec_fn runs in the child before the exec, e.g. to set a resource limit.
     """
     p = subprocess.run([binary(program)] + list(options) + ["-P", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       stdin=subprocess.DEVNULL, timeout=timeout, cwd=cwd, env=sanitizer_env())
+                       stdin=subprocess.DEVNULL, timeout=timeout, cwd=cwd, env=sanitizer_env(), preexec_fn=preexec_fn)
     code = p.returncode
     out = p.stdout.decode("utf-8", "replace")
     if code >= 128:

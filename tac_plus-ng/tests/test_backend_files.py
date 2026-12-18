@@ -7,12 +7,14 @@ fails, and the daemon does not open the file. The local configuration can use th
 """
 
 import os
+import platform
+import resource
 import tempfile
 import unittest
 import urllib.parse
 
 from tactest import DaemonTestCase, Stub, features, needs_loopback_net
-from tactest.daemon import parse_only
+from tactest.daemon import parse_only, sanitizers
 from test_issue262 import PUBLIC_KEY
 
 HOST = "127.0.0.6"
@@ -142,13 +144,19 @@ class BackendFileForms(DaemonTestCase):
 class LocalFileForms(unittest.TestCase):
     """The local configuration reads the files of its "file =" forms."""
 
-    def parse(self, body, closed=(), **files):
+    def parse(self, body, closed=(), address_space=None, **files):
         """tac_plus-ng -P on body; the files go into its directory, the parser runs there.
 
         @TMP@ in body is that directory, @TMPURL@ is that directory with URL escapes.
-
-        closed: directories to make there with mode 000.
+        closed: directories to make there with mode 000. address_space: RLIMIT_AS of the parser in bytes.
         """
+        preexec = None
+        if address_space:
+            hard = resource.getrlimit(resource.RLIMIT_AS)[1]
+            soft = address_space if hard == resource.RLIM_INFINITY else min(address_space, hard)
+
+            def preexec():
+                resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
         with tempfile.TemporaryDirectory() as tmp:
             body = body.replace("@TMPURL@", urllib.parse.quote(tmp)).replace("@TMP@", tmp)
             for name, text in files.items():
@@ -161,7 +169,7 @@ class LocalFileForms(unittest.TestCase):
             with open(path, "w") as f:
                 f.write("id = spawnd { listen { port = 4949 } }\nid = tac_plus-ng {\n%s}\n" % body)
             try:
-                return parse_only(path, cwd=tmp)
+                return parse_only(path, cwd=tmp, preexec_fn=preexec)
             finally:
                 for name in closed:
                     os.chmod(os.path.join(tmp, name), 0o700)
@@ -224,6 +232,23 @@ class LocalFileForms(unittest.TestCase):
         self.assertGreater(code, 0, out)
         # musl can give the directory with a "/" at the end
         self.assertRegex(out, "lists/bad/?: Permission denied")
+
+    @unittest.skipUnless(platform.libc_ver()[0] == "glibc", "needs the GLOB_BRACE of glibc")
+    @unittest.skipIf("address" in sanitizers(), "AddressSanitizer needs more address space than RLIMIT_AS allows")
+    def test_net_address_file_pattern_glob_has_no_memory_for(self):
+        """glob() returns GLOB_NOSPACE: a parse error with mandatory, a warning with optional, not a silent empty list."""
+        name = "a" * 200 + ".txt"
+        # each "{,}" doubles the matches of the one file: 2^22 names do not fit in 256 MB
+        pattern = "{,}" * 22 + name
+        for keyword, fails in (("mandatory", True), ("optional", False)):
+            with self.subTest(keyword=keyword):
+                code, out = self.parse('\tnet n { address file %s = "%s" }\n' % (keyword, pattern),
+                                       address_space=256 << 20, **{name: "10.0.0.1\n"})
+                if fails:
+                    self.assertGreater(code, 0, out)
+                else:
+                    self.assertEqual(code, 0, out)
+                self.assertIn("Cannot allocate memory", out)
 
 
 if __name__ == "__main__":

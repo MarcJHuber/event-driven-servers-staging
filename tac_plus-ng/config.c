@@ -1111,6 +1111,9 @@ void glob_helper(struct sym *sym, void (*fun)(struct sym *, char *, void *), voi
 	    globerror(sym->buf, ENOENT);
 	    break;
 #endif
+	case GLOB_NOSPACE:
+	    globerror(sym->buf, ENOMEM);
+	    break;
 	default:
 	    ; // error already logged by globerror()
 	}
