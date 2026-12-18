@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 1f06e9aad47e619189f7692af9463b78a6453ead $
+   $Id: 23569bf2d4e2dd68545a809e5c00c661205fa0f8 $
      __________________________________________________________
 
    Table of Contents
@@ -758,9 +758,11 @@ s too.
 
      * dns preload address address = hostname
        Preload DNS cache with address-to-hostname mapping.
-     * dns preload file = filename
+     * dns preload file [ mandatory | optional ] = file
        Preload DNS cache with address-to-hostname mappings from
-       filename (see your hosts(5) manpage for syntax).
+       file (see your hosts(5) manpage for syntax).
+       If the optional option is given the daemon will ignore a
+       failure to open file. Default is mandatory.
        Example:
 dns preload address 1.2.3.4 = router.example.com
 dns preload file = /etc/hosts
@@ -2113,11 +2115,13 @@ key = ""
        device definition.
        [CIDR.eps]
        Railroad diagram: CIDR
-     * address file = file
+     * address file [ mandatory | optional ] = file
        Add the addresses from file to the current device
        definition. Shell wildcard patterns are expanded by
        glob(3).
-     * single-connection ( may-close ) = ( yes | no )
+       If the optional option is given the daemon will ignore a
+       failure to open file. Default is mandatory.
+       single-connection ( may-close ) = ( yes | no )
        This directive may be used to permit or deny the
        single-connection feature for a particular device object.
        The may-close keyword tells the daemon to close the
@@ -4415,7 +4419,10 @@ ag = accounting }
 
     group sample-endpoint-identity-group {
         endpoint = 11-22-33-44-55-66,22:33:44:55:66:77,aabb:CCDD:eeff
-        # or, read from file:
+        # or, read from file ("mandatory"/"optional" here work the same
+as with "address file"):
+        # endpoint file [ mandatory | optional ] = path
+        #
         # endpoint file = /my/endpoints/file
         # endpoint file = /my/endpoints/*
     }
