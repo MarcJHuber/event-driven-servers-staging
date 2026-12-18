@@ -14,6 +14,7 @@ from tactest import DaemonTestCase, config, prefix
 
 SIZE = 16 * 1024 * 1024
 STACK = 8 * 1024 * 1024
+DEBUG_ACL = 1 << 9
 DEBUG_MAVIS = 1 << 19
 
 # Answers each request of the external module with ACK and the attributes of the request. The JSON file argv[1] gives
@@ -115,6 +116,20 @@ class LargeBackendValues(Backend, DaemonTestCase):
         self.assertEqual(r.status_name, "PASS")
         # the TACACS+ server message has at most 65535 bytes
         self.assertTrue(r.replies[0].server_msg.startswith("\n" + "c" * 1000), r.replies[0].status_name)
+
+    def test_script_capture_of_a_large_value(self):
+        """A "set" with a regex capture in a MAVIS script built the value in a stack buffer of its size."""
+        script = '\t\tscript out { if ($$DN =~ /^(x*)$$/) set $$CUSTOM_0 = "$$1" }\n'
+        d = self.backend_daemon({"*": {"5": "x" * SIZE}}, script=script)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+
+    def test_script_capture_debug_output(self):
+        """The ACL debug output of that "set" escaped the value into a stack buffer of 4 times its size."""
+        script = '\t\tscript out { if ($$DN =~ /^(x*)$$/) set $$CUSTOM_0 = "$$1" }\n'
+        d = self.backend_daemon({"*": {"5": "x" * (SIZE // 4)}}, script=script, debug=DEBUG_ACL)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
 
 
 @unittest.skipUnless(os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK), "no tac_plus in the installation under test")

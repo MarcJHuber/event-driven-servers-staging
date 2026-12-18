@@ -2751,8 +2751,8 @@ static enum token mavis_script_eval_r(mavis_ctx *mcx, av_ctx *ac, struct mavis_a
 		v++;
 		s_len++;
 	    }
-	    // now allocate mem and copy actual strings
-	    char s[s_len];
+	    // now allocate mem and copy actual strings; on the heap, as a capture can hold a back-end value of any size
+	    char *s = Xcalloc(1, s_len);
 	    v = m->b.v;
 	    char *t = s;
 	    while (*v) {
@@ -2790,10 +2790,12 @@ static enum token mavis_script_eval_r(mavis_ctx *mcx, av_ctx *ac, struct mavis_a
 	    if (common_data.debug & DEBUG_ACL_FLAG) {
 		size_t len = strlen(s);
 		size_t olen = len * 4 + 1;
-		char out[olen];
+		char *out = Xcalloc(1, olen);
 		fprintf(stderr, "%s/line %u: [%s] %s = \"%s\"\n", mcx->identity_source_name, m->line, codestring[m->code].txt, av_char[m->a.a].name,
 			escape_string(s, len, out, &olen));
+		free(out);
 	    }
+	    free(s);
 	}
 	break;
     case S_unset:
