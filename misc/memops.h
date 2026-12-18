@@ -13,6 +13,7 @@
 #include "misc/rb.h"
 #include <sysexits.h>
 #include <stdlib.h>
+#include <stdarg.h>
 
 #define Xcalloc(A,B) XXcalloc((size_t)(A), B, __FILE__, __LINE__)
 #define Xrealloc(A,B) XXrealloc(A, (size_t)(B), __FILE__, __LINE__)
@@ -21,6 +22,13 @@
 char *XXstrdup(const char *, char *, int);
 void *XXcalloc(size_t, size_t, char *, int);
 void *XXrealloc(void *, size_t, char *, int);
+
+/*
+ * vsnprintf() into buf, or into memory from malloc() for a text that needs more than buf_len bytes.
+ * *out is the text: free() it if it is not buf. Without memory, *out is buf with the text cut.
+ * Returns the length of *out.
+ */
+int vsnprintf_buf(char **out, char *buf, size_t buf_len, const char *fmt, va_list ap);
 
 static __inline__ void Xfree(void *pa)
 {

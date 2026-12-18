@@ -44,10 +44,8 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 
 void report(tac_session * session, int priority, int level, char *fmt, ...)
 {
-    int len = 1024;
-    char *msg = alloca(len);
+    char buf[1024], *msg;
     va_list ap;
-    int nlen;
     static pid_t pid = 0;
     char now[80];
     time_t dummy;
@@ -69,14 +67,8 @@ void report(tac_session * session, int priority, int level, char *fmt, ...)
 	pid = getpid();
 
     va_start(ap, fmt);
-    nlen = vsnprintf(msg, len, fmt, ap);
+    vsnprintf_buf(&msg, buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    if (len <= nlen) {
-	msg = alloca(++nlen);
-	va_start(ap, fmt);
-	vsnprintf(msg, nlen, fmt, ap);
-	va_end(ap);
-    }
 
     if ((common_data.debug & level) || (session && (session->debug & level))) {
 	if (common_data.debugtty || common_data.debug_redirected) {
@@ -98,6 +90,8 @@ void report(tac_session * session, int priority, int level, char *fmt, ...)
 	syslog(priority, "%s %s%s",
 	       (session && session->ctx && session->ctx->nas_address_ascii) ? session->ctx->nas_address_ascii : "-",
 	       priority == LOG_ERR ? "Error " : "", msg);
+    if (msg != buf)
+	free(msg);
 }
 
 void report_hex(tac_session * session, int priority, int level, u_char * ptr, int len)
