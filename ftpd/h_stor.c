@@ -151,12 +151,19 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
 
     if (t && (dirfd = pickyat(ctx, t, PICKY_PARENT, &st, &name)) > -1 &&
 	(!ctx->anonymous || check_incoming(ctx, t, &st, 077)) &&
-	(st.st_size = 0, fstatat(dirfd, name, &st, 0),
-	 (f = myopen(dirfd, name, O_RDWR | O_CREAT | O_LARGEFILE | O_NOFOLLOW | flags, ctx->chmod_filemask | (0644 & ~ctx->umask), stou)) > -1)) {
+	(f = myopen(dirfd, name, O_RDWR | O_CREAT | O_LARGEFILE | O_NOFOLLOW | (flags & ~O_TRUNC), ctx->chmod_filemask | (0644 & ~ctx->umask), stou)) > -1) {
 
 	close(dirfd);
 	fcntl(f, F_SETFD, FD_CLOEXEC);
 
+	/* the size of the opened file before O_TRUNC */
+	if (fstat(f, &st) || ((flags & O_TRUNC) && ftruncate(f, 0))) {
+	    reply(ctx, MSG_550_Permission_denied);
+	    close(f);
+	    cleanup_data_reuse(ctx, ctx->dfn);
+	    DebugOut(DEBUG_COMMAND);
+	    return;
+	}
 	ctx->quota_filesize_before_stor = st.st_size;
 	ctx->quota_update_on_close = 1;
 
