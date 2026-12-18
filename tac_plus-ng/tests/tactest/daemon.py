@@ -32,6 +32,7 @@ port. Workers are found through /proc (Linux) because they leave the
 master's process group with setsid(), so killpg() can't reach them.
 """
 
+import contextlib
 import errno
 import functools
 import glob
@@ -457,12 +458,15 @@ def proc_stat(pid):
 
 
 def sigstop(pid, timeout=5):
-    """SIGSTOP pid and wait until it is stopped (Linux)."""
+    """SIGSTOP pid and wait until it is stopped (Linux). If it does not stop in time, it gets SIGCONT."""
     os.kill(pid, signal.SIGSTOP)
     deadline = time.monotonic() + timeout
     while (proc_stat(pid) or ("gone",))[0] != "T":
         if time.monotonic() > deadline:
-            raise AssertionError("process %d did not stop: %s" % (pid, proc_stat(pid)))
+            state = proc_stat(pid)
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGCONT)
+            raise AssertionError("process %d did not stop: %s" % (pid, state))
         select.select([], [], [], 0.02)
 
 

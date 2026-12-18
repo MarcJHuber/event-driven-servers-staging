@@ -898,6 +898,64 @@ class UnixDiagProbe(unittest.TestCase):
                          ["the kernel has no sock_diag for Unix sockets: it needs CONFIG_UNIX_DIAG"] * 2)
 
 
+SYS_EXIT = {"x86_64": 60, "aarch64": 93}.get(os.uname().machine)
+
+
+class SigStop(unittest.TestCase):
+    """sigstop() of a process that it does not see stop."""
+
+    @unittest.skipUnless(LINUX and SYS_EXIT, "/proc, and the number of the exit system call")
+    def test_process_goes_on_when_the_stop_is_not_seen(self):
+        """sigstop() raises, and the process goes on: a shared test daemon does not stay stopped for the next tests."""
+        # the first thread ends: /proc/<pid>/stat shows "Z", and the other thread stops and goes on
+        code = ("import ctypes, os, threading, time\n"
+                "def tick():\n    while True:\n        os.write(1, b'.')\n        time.sleep(0.05)\n"
+                "threading.Thread(target=tick).start()\nctypes.CDLL(None).syscall(%d, 0)" % SYS_EXIT)
+        p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+
+        def states():
+            found = {}
+            for t in os.listdir("/proc/%d/task" % p.pid):
+                with open("/proc/%d/task/%s/stat" % (p.pid, t)) as f:
+                    data = f.read()
+                found[t] = data[data.rindex(")") + 2]
+            return found
+
+        deadline = time.monotonic() + 5
+        while sorted((found := states()).values()) != ["S", "Z"]:     # the writer can run at a later read
+            self.assertLess(time.monotonic(), deadline, found)
+            time.sleep(0.02)
+        (writer,) = [t for t, state in found.items() if state == "S"]
+        stopped, done = [], threading.Event()
+
+        def watch():    # the thread is in state T before sigstop() gives up and sends SIGCONT
+            while not done.is_set() and not stopped:
+                if states().get(writer) == "T":
+                    stopped.append(writer)
+                time.sleep(0.005)
+
+        watcher = threading.Thread(target=watch)
+        watcher.start()
+        try:
+            with self.assertRaises(AssertionError):
+                daemon.sigstop(p.pid, timeout=0.5)
+        finally:
+            done.set()
+            watcher.join()
+        self.assertTrue(stopped, "sigstop() did not stop the thread")
+        # the thread writes again after the end of sigstop(): it was not stopped or ended
+        fd = p.stdout.fileno()
+        os.set_blocking(fd, False)
+        with contextlib.suppress(BlockingIOError):
+            while os.read(fd, 4096):
+                pass
+        self.assertEqual(select.select([fd], [], [], 2)[0], [fd], "the thread that stopped did not go on")
+        self.assertNotEqual(os.read(fd, 1), b"", "the process ended")
+
+
 class WchanProbe(unittest.TestCase):
     """The tests that read where a process waits skip where the kernel gives no function names."""
 
