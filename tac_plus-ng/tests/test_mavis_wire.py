@@ -1598,6 +1598,58 @@ class MalformedRemoteAnswer(DaemonTestCase):
 
 
 @needs_loopback_net
+@unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
+@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers("lib/libmavis.so"),
+                 "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon")
+class BlowfishRequestPadding(DaemonTestCase):
+    """The blowfish padding of a request datagram of the remote module is zero bytes, not bytes of an earlier request."""
+
+    CONFIG = None
+
+    def test_padding_is_zero(self):
+        key = b"tactest"
+        bf = Blowfish(key)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        self.addCleanup(sock.close)
+        sock.settimeout(10)
+        datagrams = []
+
+        def serve(n):
+            for _ in range(n):
+                data, addr = sock.recvfrom(65536)
+                datagrams.append(data)
+                av = dict(line.split(b" ", 1) for line in bf.decrypt(data).split(b"\n") if b" " in line)
+                av[b"6"] = b"ACK"
+                sock.sendto(bf.encrypt(b"".join(b"%s %s\n" % kv for kv in av.items())), addr)
+
+        # a long request first: av_send() of the next one puts its text on the same stack buffer;
+        # the passwords of one to eight bytes give the last block different lengths
+        logins = [("a" * 200, "pw")] + [("u%d" % n, "p" * n) for n in range(1, 9)]
+        t = threading.Thread(target=serve, args=(len(logins),), daemon=True)
+        t.start()
+        self.addCleanup(t.join, 10)
+        d = self.start_daemon(f"""
+	mavis module = remote {{
+		server {{ address = 127.0.0.1 port = {sock.getsockname()[1]} blowfish key = {key.decode()} }}
+		timeout = 5
+		tries = 1
+	}}
+""" + BACKEND + PERMIT)
+        for user, password in logins:
+            with d.connect() as c:
+                self.assertEqual(c.pap(user, password).status_name, "PASS")
+        t.join(10)
+        self.assertEqual(len(datagrams), len(logins))
+        # at least one datagram has padding
+        self.assertTrue(any(len(data) > len(bf.decrypt(data)) + 1 for data in datagrams))
+        for (user, _), data in zip(logins, datagrams):
+            with self.subTest(user=user, length=len(bf.decrypt(data)) + 1):
+                # Blowfish.encrypt() pads with zero bytes
+                self.assertEqual(data.hex(), bf.encrypt(bf.decrypt(data)).hex())
+
+
+@needs_loopback_net
 @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "bin", "mavistest")), "no installed mavistest")
 class RemoteSyncOtherDatagrams(DaemonTestCase):
     """mavistest calls the remote module without an event loop; it waits for the reply with the serial of its request."""
