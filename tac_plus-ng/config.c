@@ -1100,7 +1100,7 @@ void glob_helper(struct sym *sym, void (*fun)(struct sym *, char *, void *), voi
     if (!access(path, F_OK))
 	fun(sym, path, data);
     else {
-	switch(glob(path, GLOB_ERR | GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
+	switch(glob(path, GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
 	case 0:
 	    for (int i = 0; i < (int) globbuf.gl_pathc; i++)
 		fun(sym, globbuf.gl_pathv[i], data);

@@ -141,17 +141,27 @@ class BackendFileForms(DaemonTestCase):
 class LocalFileForms(unittest.TestCase):
     """The local configuration reads the files of its "file =" forms."""
 
-    def parse(self, body, **files):
-        """tac_plus-ng -P on body; the files go into its directory, the parser runs there. @TMP@ in body is that directory."""
+    def parse(self, body, closed=(), **files):
+        """tac_plus-ng -P on body; the files go into its directory, the parser runs there. @TMP@ in body is that directory.
+
+        closed: directories to make there with mode 000.
+        """
         with tempfile.TemporaryDirectory() as tmp:
             body = body.replace("@TMP@", tmp)
             for name, text in files.items():
+                os.makedirs(os.path.dirname(os.path.join(tmp, name)), exist_ok=True)
                 with open(os.path.join(tmp, name), "w") as f:
                     f.write(text)
+            for name in closed:
+                os.makedirs(os.path.join(tmp, name), mode=0)
             path = os.path.join(tmp, "tac_plus-ng.cfg")
             with open(path, "w") as f:
                 f.write("id = spawnd { listen { port = 4949 } }\nid = tac_plus-ng {\n%s}\n" % body)
-            return parse_only(path, cwd=tmp)
+            try:
+                return parse_only(path, cwd=tmp)
+            finally:
+                for name in closed:
+                    os.chmod(os.path.join(tmp, name), 0o700)
 
     def test_net_address_file(self):
         body = "\tnet n { address file = addresses.txt }\n"
@@ -187,6 +197,21 @@ class LocalFileForms(unittest.TestCase):
                 else:
                     self.assertEqual(code, 0, out)
                 self.assertIn("missing.txt", out)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read a directory with mode 000")
+    def test_net_address_file_pattern_with_a_directory_glob_cannot_read(self):
+        """optional: the directory gives a warning, and the files of the other directories are read."""
+        files = {"lists/good/a.txt": "10.0.0.3\nnonsense\n"}
+        code, out = self.parse('\tnet n { address file optional = "lists/*/*.txt" }\n', closed=("lists/bad",), **files)
+        self.assertIn("lists/bad", out)
+        self.assertGreater(code, 0, out)
+        self.assertIn("a.txt:2:", out)
+        # a good file: only the directory can stop the parse
+        files = {"lists/good/a.txt": "10.0.0.3\n"}
+        code, out = self.parse('\tnet n { address file mandatory = "lists/*/*.txt" }\n', closed=("lists/bad",), **files)
+        self.assertGreater(code, 0, out)
+        # musl can give the directory with a "/" at the end
+        self.assertRegex(out, "lists/bad/?: Permission denied")
 
 
 if __name__ == "__main__":
