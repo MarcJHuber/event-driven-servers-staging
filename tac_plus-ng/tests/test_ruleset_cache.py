@@ -288,25 +288,30 @@ class TacacsField(DaemonTestCase):
         self.assertEqual((r.status_name, r.server_msg), ("PASS", "late"))
 
     def test_time(self):
-        """A time range of one minute: the first request comes before it, the second request in it."""
+        """Two time ranges, one on each side of a minute boundary: each matches only on its side of it."""
+        after, before = ["service=shell", "cmd=after"], ["service=shell", "cmd=before"]
+        condition = '(time == next-minute && cmd == "after") || (time == earlier && cmd == "before")'
         for _ in range(3):
-            # the first minute that starts 6 s or more from now: 4 s to start the daemon, 2 s for the first request
+            # the first minute that starts 6 s or more from now: 4 s to start the daemon, 2 s for the first requests
             start = (int(time.time() + 6) // 60 + 1) * 60
-            top = '\ttime zone = UTC\n\ttime next-minute { "%d * * * *" }\n' % time.gmtime(start).tm_min
-            c = self.connection(permit_if("time == next-minute"), top=top)
+            minute = time.gmtime(start).tm_min
+            # "earlier" has the two minutes before start: the first requests come in one of them
+            top = '\ttime zone = UTC\n\ttime next-minute { "%d * * * *" }\n\ttime earlier { "%d,%d * * * *" }\n' % (
+                minute, (minute - 2) % 60, (minute - 1) % 60)
+            c = self.connection(permit_if(condition), top=top)
             # the daemon can take more than 20 s to start: then the try takes the next minute
             if time.time() < start - 2:
-                first = self.author(c)
-                # a reply after the start of the minute does not show the answer before it: try the next minute
+                first = (self.author(c, after), self.author(c, before))
+                # a reply after the start of the minute does not show the answers before it: try the next minute
                 if time.time() < start:
                     break
         else:
-            self.fail("no first reply before the minute of its configuration")
-        self.assertEqual(first, "FAIL")
+            self.fail("no first replies before the minute of its configuration")
+        self.assertEqual(first, ("FAIL", "PASS_ADD"))
         # eval_timespec() keeps its result until the second 1 of the next minute
         while time.time() < start + 1:
             time.sleep(max(0.0, min(1.0, start + 1 - time.time())))
-        self.assertEqual(self.author(c), "PASS_ADD")
+        self.assertEqual((self.author(c, after), self.author(c, before)), ("PASS_ADD", "FAIL"))
 
     def dns_connection(self, condition, name, lookup):
         """The DNS server answers the reverse lookups only after the test released them; the requests wait 1 s.
