@@ -469,6 +469,23 @@ acl accept ::1</screen>
         <para>For a UDP listener, <literal>close</literal> drops the
         datagrams that wait and the new datagrams, and
         <literal>queue</literal> keeps them until a user slot is free.</para>
+        <para>A worker of <emphasis role="bold">tac_plus-ng</emphasis> can
+        add a user itself: a RADIUS/DTLS handshake that waits for its cookie
+        in the worker (DTLS 1.3, or a first ClientHello in fragments) becomes
+        a user after its cookie. With worker processes,
+        <emphasis role="bold">spawnd</emphasis> does not refuse this user (in
+        single-process mode, the worker ends the handshake at the maximum).
+        Thus the number of users can go above the maximum: each
+        handshake that <emphasis role="bold">spawnd</emphasis> did not count
+        yet when the number of users gets to the maximum can add one user
+        above it. These are the handshakes that wait for their cookie in a
+        worker, and those that got their cookie but whose worker did not tell
+        <emphasis role="bold">spawnd</emphasis> yet. Then <emphasis role="bold">spawnd</emphasis> handles new
+        connections as above until the number is below the maximum
+        again. Such a user also counts for its worker, so a worker can have
+        more users than <literal>users max</literal>, also when the total
+        number of users is below the maximum. <literal>users max</literal>
+        only controls which worker gets a new connection.</para>
       </listitem>
       <listitem>
         <para><literal>tcp keepalive</literal> ( <literal>count</literal> |
