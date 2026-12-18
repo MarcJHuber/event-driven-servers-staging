@@ -6055,6 +6055,26 @@ class CacheDirectory(DaemonTestCase):
                 types = [e["type"] for e in stub.requests()[before:]]
                 self.assertEqual(types, [] if module == "tacinfo_cache" else ["AUTH"])
 
+    def test_entry_that_other_users_can_change_is_not_used(self):
+        """A subdirectory or a file that is a symbolic link, or that the group or other users can write to.
+
+        Another user could make it while the directory was not private.
+        """
+        for module in self.MODULES:
+            for case in ("subdirectory-link", "subdirectory-mode", "file-link", "file-mode"):
+                with self.subTest(module=module, case=case):
+                    d, _, directory, name, other = self.cached(module, "%s-%s" % (module, case))
+                    path = os.path.join(directory, name)
+                    with open(path, "wb") as f:
+                        f.write(other)
+                    changed = os.path.dirname(path) if case.startswith("subdirectory") else path
+                    if case.endswith("link"):
+                        os.rename(changed, changed + ".moved")
+                        os.symlink(changed + ".moved", changed)
+                    else:
+                        os.chmod(changed, 0o777 if case.startswith("subdirectory") else 0o666)
+                    self.assertAnswerOfTheBackend(module, d)
+
     def test_directory_of_the_daemon_user_is_used(self):
         for module in self.MODULES:
             for mode in (0o700, 0o755):
@@ -6108,11 +6128,40 @@ class CacheDirectory(DaemonTestCase):
                 with self.subTest(module=module, directory=directory):
                     # a login that the module does not write: without the check it writes nothing to /tmp
                     self.login(module, directory, "%s-%d" % (module, i), kept=False)
-                    text = ("module %s: %s" % (module, text)).encode()
-                    deadline = time.monotonic() + 5
-                    while not any(text in m for m in log.messages) and time.monotonic() < deadline:
-                        time.sleep(0.05)
-                    self.assertTrue(any(text in m for m in log.messages), log.messages)
+                    self.assertLogged(log, "module %s: %s" % (module, text))
+
+    def assertLogged(self, log, text):
+        text = text.encode()
+        deadline = time.monotonic() + 5
+        while not any(text in m for m in log.messages) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(any(text in m for m in log.messages), log.messages)
+
+    @needs_syslog
+    def test_entry_refusal_is_logged(self):
+        """A subdirectory that is a symbolic link; in the namespace, a file of an unmapped uid (a bind mount)."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        owner = os.lstat("/etc/passwd").st_uid
+        for module in self.MODULES:
+            for case in ("subdirectory-link", "file-owner"):
+                if case == "file-owner" and owner == os.geteuid():
+                    continue
+                with self.subTest(module=module, case=case):
+                    d, _, directory, name, _ = self.cached(module, "%s-%s-log" % (module, case))
+                    path = os.path.join(directory, name)
+                    if case == "subdirectory-link":
+                        subdirectory = os.path.dirname(path)
+                        os.rename(subdirectory, subdirectory + ".moved")
+                        os.symlink(subdirectory + ".moved", subdirectory)
+                        text = "directory %s is a symbolic link" % subdirectory
+                    else:
+                        subprocess.run(["mount", "--bind", "/etc/passwd", path], check=True)
+                        self.addCleanup(subprocess.run, ["umount", path], check=True)
+                        text = "file %s belongs to uid %d, not to uid %d" % (path, owner, os.geteuid())
+                    self.assertAnswerOfTheBackend(module, d)
+                    self.assertLogged(log, "module %s: %s" % (module, text))
 
 
 class InterimReturn(DaemonTestCase):

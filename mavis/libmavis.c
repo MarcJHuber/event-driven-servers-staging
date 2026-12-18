@@ -786,6 +786,22 @@ int mavis_private_dir(char *module, char *path)
     return private_openat(module, NULL, AT_FDCWD, path, O_DIRECTORY | O_CREAT);
 }
 
+int mavis_private_subdir(char *module, char *dir, int at, char *path, int create)
+{
+    char name[3] = { path[0], path[1], 0 };
+    int fd = private_openat(module, dir, at, name, O_DIRECTORY | (create ? O_CREAT : 0));
+    if (fd < 0)
+	return -1;
+    close(fd);
+    return 0;
+}
+
+int mavis_private_file(char *module, char *dir, int at, char *path)
+{
+    // no other user can change the checked subdirectory: at is private
+    return mavis_private_subdir(module, dir, at, path, 0) ? -1 : private_openat(module, dir, at, path, O_RDONLY);
+}
+
 int mavis_check_version(char *version, char *token_version)
 {
     if (strcmp(version, MAVIS_API_VERSION)) {

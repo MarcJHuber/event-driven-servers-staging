@@ -196,7 +196,7 @@ static int mavis_init_in(mavis_ctx *mcx)
 	mcx->hashfile_tmp[35] = '-';
 	tohex((u_char *) & pid, sizeof(pid), mcx->hashfile_tmp + 36);
 	memcpy(mcx->hashfile_tmp, mcx->hashfile_tmp + 36, 8);
-	fn = mcx->dir > -1 ? openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_WRONLY, 0600) : -1;
+	fn = mcx->dir > -1 ? openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_WRONLY | O_NOFOLLOW | O_NONBLOCK, 0600) : -1;
 	if (fn > -1) {
 	    close(fn);
 	    unlinkat(mcx->dir, mcx->hashfile_tmp, 0);
@@ -432,7 +432,7 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     mcx->hashfile[1] = mcx->hashfile[4];
     UNUSED_RESULT(setegid(mcx->gid));
     UNUSED_RESULT(seteuid(mcx->uid));
-    fn = openat(mcx->dir, mcx->hashfile, O_RDONLY);
+    fn = mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile);
     UNUSED_RESULT(seteuid(mcx->euid));
     UNUSED_RESULT(setegid(mcx->egid));
     if (fn > -1) {
@@ -487,7 +487,6 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     mcx->hashfile_tmp[0] = mcx->hashfile[3];
     mcx->hashfile_tmp[1] = mcx->hashfile[4];
     memcpy(mcx->hashfile_tmp + 3, mcx->hashfile + 3, 32);
-    mcx->hashfile_tmp[3] = 0;
 
     UNUSED_RESULT(setegid(mcx->gid));
     UNUSED_RESULT(seteuid(mcx->uid));
@@ -498,13 +497,10 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     // a removal only costs a backend request, so it does not need the identity of the request
     if (av_get(*ac, AV_A_PASSWORD_MUSTCHANGE) || match == PENDING_OTHER || mab_verdict) {
 	// the next INFO asks the backend
-	if (unlinkat(mcx->dir, mcx->hashfile, 0) && errno != ENOENT)
+	if (!mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 0) && unlinkat(mcx->dir, mcx->hashfile, 0) && errno != ENOENT)
 	    logerr("module %s: can't remove %s/%s", MAVIS_name, mcx->hashdir, mcx->hashfile);
-    } else if (match == PENDING_SAME) {
-	mkdirat(mcx->dir, mcx->hashfile_tmp, 0700);
-	mcx->hashfile_tmp[3] = '/';
-
-	int fn = openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    } else if (match == PENDING_SAME && !mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 1)) {
+	int fn = openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_NONBLOCK, 0600);
 	if (fn > -1) {
 	    // av_array_to_char() writes a LF of a value as CR, av_char_to_array() reads it back as LF
 	    fd_set set;
