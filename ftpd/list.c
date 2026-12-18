@@ -316,7 +316,7 @@ static char *list_one(struct context *ctx, char *filename, enum list_mode mode, 
 	    t += strftime(t, 30, "Change=%Y%m%d%H%M%S;", gmtime(&st.st_ctime));
 
 	if (ctx->mlst_facts & MLST_fact_unique) {
-	    char table[64] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" "abcdefghijklmnopqrstuvwxyz0123456789+/";
+	    static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" "abcdefghijklmnopqrstuvwxyz0123456789+/";
 
 	    u_long l1 = (u_long) st.st_dev;
 	    u_long l2 = (u_long) st.st_ino;
