@@ -1250,8 +1250,6 @@ class Children(unittest.TestCase):
 
     def test_child_of_a_thread(self):
         """Each thread has its own children file: a child that a second thread started is in the file of that thread."""
-        if not LINUX:
-            self.skipTest("children() reads /proc")
         started, done, procs = threading.Event(), threading.Event(), []
 
         def start_child():
@@ -1271,6 +1269,7 @@ class Children(unittest.TestCase):
         self.assertEqual(found.keys(), scan.keys())
 
 
+@unittest.skipUnless(LINUX, "process state from /proc")
 class Sigstop(unittest.TestCase):
     """sigstop() returns only when the process is stopped, and fails for a process that is gone."""
 
