@@ -245,6 +245,28 @@ class Harness(DaemonTestCase):
         second.check()
         self.assertEqual(detect.Baseline(d, since=second).marker(), [], "reported twice")
 
+    def test_harness_descendants_without_children_files(self):
+        """Without children files (no CONFIG_PROC_CHILDREN), descendants() reads all of /proc once and finds the same tree."""
+        body = POLICY + """
+	mavis module = external {
+		exec = %s sleep 3600
+		childs min = 2
+		childs max = 2
+	}
+""" % shutil.which("sleep")
+        d = self.start(body)
+        self.only_worker(d)
+        tree = poll(lambda: len(d.descendants()) >= 3 and d.descendants(), 5)
+        self.assertTrue(tree, "expected a worker and two MAVIS children, got %s" % d.descendants())
+        scans, scan = [], daemon.all_processes
+
+        def counted():
+            scans.append(1)
+            return scan()
+        with mock.patch.object(daemon, "PROC_CHILDREN", False), mock.patch.object(daemon, "all_processes", counted):
+            self.assertEqual(d.descendants(), tree)
+        self.assertEqual(len(scans), 1)
+
     def test_harness_teardown_kills_detached_processes(self):
         """Workers setsid() and spawn MAVIS children: all must be gone after stop()."""
         if not LINUX:

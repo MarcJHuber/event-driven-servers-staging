@@ -490,10 +490,10 @@ def all_processes():
 PROC_CHILDREN = LINUX and os.path.exists("/proc/%d/task/%d/children" % (os.getpid(), os.getpid()))
 
 
-def children(pid):
-    """{pid: proc_stat()} of the children of pid that are not gone (Linux)."""
+def children(pid, procs=None):
+    """{pid: proc_stat()} of the children of pid that are not gone (Linux); procs: an all_processes() to use for it."""
     if not PROC_CHILDREN:
-        return {p: st for p, st in all_processes().items() if st[1] == pid}
+        return {p: st for p, st in (all_processes() if procs is None else procs).items() if st[1] == pid}
     try:
         tasks = os.listdir("/proc/%d/task" % pid)
     except OSError:
@@ -1051,9 +1051,11 @@ class Daemon:
         """{pid: starttime} of all live descendants of the master (Linux only)."""
         if not LINUX or self.proc is None:
             return {}
+        # without children files, one look at every process serves the whole tree
+        procs = None if PROC_CHILDREN else all_processes()
         out, seen, todo = {}, set(), [self.pid]
         while todo:
-            for pid, (state, _, start, _) in children(todo.pop()).items():
+            for pid, (state, _, start, _) in children(todo.pop(), procs).items():
                 if pid not in seen:
                     seen.add(pid)
                     if state not in ("Z", "X"):
