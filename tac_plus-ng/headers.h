@@ -445,6 +445,7 @@ struct realm {
     tac_realm *parent;
     mavis_ctx *mcx;
     struct tac_session *mavis_user_requests;
+    struct mavis_chpw_request *mavis_chpw_requests;
     struct log_item *mavis_custom_attr[S_custom_3 - S_custom_0 + 1];
     struct tac_rule *rules;
     tac_host *default_host;
@@ -627,6 +628,7 @@ struct mavis_data {
     tac_session *next;
     tac_session **prev;
     int stale;
+    struct mavis_chpw_request *chpw_request;
 };
 
 struct mavis_ctx_data {

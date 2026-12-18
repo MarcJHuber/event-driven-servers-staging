@@ -2518,6 +2518,9 @@ backend backendtacplus
         A cached MAVIS user belongs to the realm of the session that sent the query.
         The daemon parses the answer in that realm. Each realm caches its own MAVIS users.
         The daemon looks for static users (<literal>user</literal> declarations in the configuration) by name in the current realm, then in each parent realm.</para>
+      <para>A pending password change prevents new cache entries for that user in the session realm.
+        The backend can finish the change after the session disconnects.
+        If the request times out, the outcome is unknown. The cache for that user stays disabled until the worker ends.</para>
     </section>
     <section>
       <title>Railroad Diagrams</title>
