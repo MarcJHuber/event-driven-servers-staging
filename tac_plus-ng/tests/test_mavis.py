@@ -2670,6 +2670,83 @@ class ProfileMemberListAfterUnknownGroup(DaemonTestCase):
         self.assertEqual(self.daemon.workers(), workers)
 
 
+@needs_loopback_net
+class ProfileRegexCase(DaemonTestCase):
+    """"regex-match-case" in a MAVIS profile applies to that profile only, also when the profile has a parse error.
+
+    Before, a profile with a parse error left the regex flags changed for the next profiles on the worker. So
+    did the setting after the last block of a profile. The configuration matches case-sensitively; after such a
+    profile, the rule "^BOB$" of the profile of bob matched "bob".
+    """
+
+    UDP = True
+    TOP = "regex-match-case = yes"
+    CONFIG = RADIUS_NAS + Stub.module(childs=(1, 1)) + BACKEND + """
+	device mavis7 {
+		address = 127.0.0.7
+		mavis backend = yes
+	}
+""" + PERMIT
+    # Each probe user has a rule that sees one part of the state: the first regex of a profile is compiled before
+    # any "}" and reads the flags; after "{ }", a regex reads the flags that the "}" took from regex_match_case.
+    RULE = '{ profile { script { if (user =~ %s) { set priv-lvl = 15 permit } permit } } }'
+    PROBES = {"bob": RULE % '"^BOB$"', "ebob": "{ } " + RULE % '"^EBOB$"'}
+    if "pcre2" in features():
+        PROBES["pbob"] = RULE % "/^PBOB$/"
+    USERS = {name: {"password": "pw", "profile": profile} for user, profile in PROBES.items() for name in (user, user.upper())}
+
+    def author(self, user, **kw):
+        r = self.connect(**kw).author(user, ["service=shell", "cmd="])
+        return r.status_name, r.args
+
+    def assert_case_sensitive(self, after):
+        """After each call of after(), the next profile matches case-sensitively."""
+        for user in self.PROBES:
+            with self.subTest(probe=user):
+                after()
+                self.assertEqual(self.author(user), ("PASS_ADD", []))
+                self.assertEqual(self.author(user.upper()), ("PASS_ADD", ["priv-lvl=15"]))
+
+    def test_user_profile(self):
+        workers = self.daemon.workers()
+        in_profile = '{ regex-match-case = no profile { script { if (user =~ "^EVE$") { set priv-lvl = 15 permit } permit } } }'
+        for profile, expected in ((in_profile, ("PASS_ADD", ["priv-lvl=15"])),
+                                  ("{ regex-match-case = no profile { script { nonsense } } }", ("FAIL", [])),
+                                  ("{ profile { regex-match-case = no script { nonsense } } }", ("FAIL", [])),
+                                  ("{ profile { script { permit } } } regex-match-case = no", ("PASS_ADD", []))):
+            with self.subTest(profile=profile):
+                Stub(self.daemon).set(users=dict(self.USERS, eve={"password": "pw", "profile": profile}))
+                self.assert_case_sensitive(lambda: self.assertEqual(self.author("eve"), expected))
+        self.assertEqual(self.daemon.workers(), workers)
+
+    def test_host_profile(self):
+        workers = self.daemon.workers()
+        for profile, accepted in (("{ regex-match-case = no key = hostkey nonsense }", False),
+                                  ("{ key = hostkey } regex-match-case = no", True)):
+            with self.subTest(profile=profile):
+                Stub(self.daemon).set(users=self.USERS, hosts={"127.0.0.7": profile})
+
+                def host():
+                    if accepted:
+                        # a user without a MAVIS profile: no profile parse between the host profile and the probe
+                        r = self.connect(source="127.0.0.7", key="hostkey").pap("tactest-generation-%d" % self.daemon.generation,
+                                                                               "tactest")
+                        self.assertEqual(r.status_name, "PASS")
+                    else:
+                        self.assertRejected(source="127.0.0.7", key="hostkey", msg="the daemon accepted the host")
+                self.assert_case_sensitive(host)
+        self.assertEqual(self.daemon.workers(), workers)
+
+    def test_dacl(self):
+        workers = self.daemon.workers()
+        for dacl, code in (('{ regex-match-case = no data = "permit ip any any" nonsense }', "Access-Reject"),
+                           ('{ data = "permit ip any any" } regex-match-case = no', "Access-Accept")):
+            with self.subTest(dacl=dacl):
+                Stub(self.daemon).set(users=self.USERS, dacls={"demoacl": dacl})
+                self.assert_case_sensitive(lambda: self.assertEqual(download_dacl_at(self, None)[0], code))
+        self.assertEqual(self.daemon.workers(), workers)
+
+
 # "naskey" and "enablepw", encrypted with the type6-key "demo"
 NASKEY_6 = r"KIXTPG^HRJ]FIdaO\IN]fRbFKaTAAB"
 ENABLEPW_6 = r"JGRZhS_TGAab^`ZXC]XKadGG]ihdiNAAB"
@@ -4375,6 +4452,16 @@ class ProfileParseError(DaemonTestCase):
                          r"        Date:   \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\n\Z")
 
 
+# COND_DEPTH_MAX in mavis/mavis.h: the condition parsers recurse at most this many levels
+COND_DEPTH_MAX = 4096
+
+# conditions without an outer bracket: sym_normalize_cond_start() leaves them to the recursive parser as they are
+DEEP_CONDITIONS = ("!" * (COND_DEPTH_MAX + 1) + "user == bob", "!" * 30000 + "user == bob", "!" * 50000 + "user == bob",
+                   "!(" * 15000 + "user == bob" + ")" * 15000, "!" + "(" * 30000 + "user == bob" + ")" * 30000,
+                   "!(user == alice || " * 3000 + "user == bob" + ")" * 3000,
+                   "!(user == alice && !(" * 2000 + "user == bob" + "))" * 2000)
+
+
 class ScriptConditionParser(DaemonTestCase):
     """The parser of a script condition has the restrictions and the parse error handling of the profile parser."""
 
@@ -4405,7 +4492,7 @@ class ScriptConditionParser(DaemonTestCase):
                 self.assertEqual(self.daemon.workers(), workers)
 
     def test_deep_backend_condition(self):
-        """Up to 1024 levels of brackets and negations work; a deeper condition makes the profile invalid."""
+        """1000 levels of brackets or of negations work; a much deeper condition makes the profile invalid."""
         workers = self.daemon.workers()
         for condition, expected in (("(" * 1000 + "user == bob" + ")" * 1000, ("PASS_ADD", ["priv-lvl=15"])),
                                     ("!" * 1000 + "(user == bob)", ("PASS_ADD", ["priv-lvl=15"])),
@@ -4417,6 +4504,35 @@ class ScriptConditionParser(DaemonTestCase):
                 r = self.author("bob")
                 self.assertEqual((r.status_name, r.args), expected, r)
                 self.assertEqual(self.daemon.workers(), workers)
+
+    def test_deep_backend_condition_without_brackets(self):
+        """A condition that starts with "!" has the same depth limit; before, the worker stopped (stack overflow)."""
+        workers = self.daemon.workers()
+        for condition, expected in ([("!" * COND_DEPTH_MAX + "user == bob", ("PASS_ADD", ["priv-lvl=15"]))]
+                                    + [(condition, ("FAIL", [])) for condition in DEEP_CONDITIONS]):
+            with self.subTest(condition=condition[:24], length=len(condition)):
+                script = "if %s { set priv-lvl = 15 permit } permit" % condition
+                Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ profile { script { %s } } }" % script}})
+                r = self.author("bob")
+                self.assertEqual((r.status_name, r.args), expected, r)
+                self.assertEqual(self.daemon.workers(), workers)
+
+    def test_deep_configuration_condition(self):
+        """In the configuration file, a too deep condition is a parse error; before, the parser stopped (stack overflow)."""
+        rule = "\truleset {\n\t\trule { script { if %s { permit } } }\n\t}\n"
+        module = Stub.module(script="\t\tscript in { if %s { set $$RESULT = NAK } }")
+        for name, body in (("ruleset", BACKEND + rule), ("mavis module", module + BACKEND + PERMIT)):
+            user = "$$USER ==" if name == "mavis module" else "user =="
+            for condition in ["!" * 100000 + "user == bob"] + list(DEEP_CONDITIONS):
+                with self.subTest(name=name, condition=condition[:24], length=len(condition)):
+                    path = self.scratch_file("deep.cfg", config.render(body=body % condition.replace("user ==", user)))
+                    code, out = parse_only(path)
+                    self.assertEqual(code, 78, out[-2000:])
+                    self.assertIn("Condition nested too deeply.", out)
+            with self.subTest(name=name, condition="at the limit"):
+                path = self.scratch_file("deep.cfg", config.render(body=body % ("!" * COND_DEPTH_MAX + user + " bob")))
+                code, out = parse_only(path)
+                self.assertEqual(code, 0, out[-2000:])
 
     def test_configuration_condition(self):
         """In the configuration file, a condition can include a file and replaces ${VAR}."""
@@ -4436,6 +4552,57 @@ class ScriptConditionParser(DaemonTestCase):
             with self.subTest(user=user):
                 r = self.connect(daemon=d).author(user, ["service=shell", "cmd="])
                 self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=%d" % level]), r)
+
+
+@unittest.skipUnless(LINUX, "processes are found through /proc")
+class ModuleScriptAtExit(DaemonTestCase):
+    """A worker that exits frees the script of its MAVIS module, with each type of condition.
+
+    Before, the worker stopped (SIGSEGV) when it freed a condition with "!", "&&" or "||" of an "eval".
+    """
+
+    CONFIG = None
+
+    def retire(self, **kw):
+        """A worker with each type of condition in an "eval" and in an "if" of a module script retires and exits."""
+        conditions = ["$$USER != x", "($$USER == x && $$PASSWORD == y)", '($$USER == x || !($$USER =~ "y"))',
+                      "($$USER == $$PASSWORD)", "($$USER == $$NOSUCHATTRIBUTE)", "(defined($$USER))", "(undef($$USER))",
+                      "(" + " || ".join("$$USER == u%d" % i for i in range(17)) + ")"]
+        if "pcre2" in features():
+            conditions.append("($$USER =~ /z/)")
+        script = "\n".join("\t\tscript in { eval %s }\n\t\tscript in { if %s { continue } }" % (c, c) for c in conditions)
+        # "retire limit = 1": the worker exits when its first user ends; a long "cleanup interval" keeps it until then
+        d = self.start_daemon("\tcleanup interval = 60\n\tretire limit = 1\n" + Stub.module(script=script) + PERMIT, **kw)
+        c = self.connect(daemon=d)
+        self.assertEqual(c.pap("tactest-generation-%d" % d.generation, "tactest").status_name, "PASS")
+        ((worker, start),) = d.workers().items()
+        if d.baseline:  # None for check=False
+            d.baseline.forget(worker)
+            d.baseline.forget_mavis_children()
+        c.close()
+        deadline = time.monotonic() + 10
+        while daemon_alive(worker, start) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(daemon_alive(worker, start), "the retired worker did not exit")
+        return d, worker
+
+    def test_retired_worker_exits(self):
+        d, _ = self.retire()
+        self.assertEqual(d.baseline.marker() + d.baseline.sanitizer(), [])
+
+    @unittest.skipUnless("address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build")
+    def test_conditions_freed(self):
+        """No condition of the script stays allocated: the condition of an "if" and the regex_t of "=~" too."""
+        with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "detect_leaks=1:fast_unwind_on_malloc=0"}):
+            d, worker = self.retire(check=False)
+        report = ""
+        for path in glob.glob(os.path.join(d.tmp, "*san.%d" % worker)):
+            with open(path) as f:
+                report += f.read()
+        # the configuration pools always leak: a complete, symbolized report has them
+        for text in ("ERROR: LeakSanitizer", " in main ", "SUMMARY: AddressSanitizer"):
+            self.assertIn(text, report)
+        self.assertEqual([b for b in re.split(r"\n(?=(?:Direct|Indirect) leak)", report) if " in mavis_cond_" in b], [])
 
 
 class ChallengeResponse(DaemonTestCase):

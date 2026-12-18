@@ -380,6 +380,16 @@ int parse_int(struct sym *);
 u_int parse_uint(struct sym *);
 int parse_seconds(struct sym *);
 void sym_init(struct sym *);
+// the regex case state that sym_get() changes: a parse of backend text restores it at the end, also after a parse error
+struct regex_scope {
+    unsigned long long match_case;
+#ifdef WITH_PCRE2
+    int pcre_flags;
+#endif
+    int posix_flags;
+};
+struct regex_scope regex_scope_save(void);
+void regex_scope_restore(struct regex_scope *);
 void report_cfg_error(int, int, char *, ...)
     __attribute__((format(printf, 3, 4)));
 void parse_debug(struct sym *, u_int *);
@@ -498,6 +508,8 @@ size_t ememcpy(char *, char *, size_t, size_t);
 
 int sym_normalize_cond_start(struct sym *, struct sym **);
 void sym_child_free(struct sym *);
+// the condition parsers recurse at most this many levels
+#define COND_DEPTH_MAX 4096
 
 #define REGEX_POSIX_SIZE_MAX 1000
 #define REGEX_POSIX_BUDGET (4 * REGEX_POSIX_SIZE_MAX * REGEX_POSIX_SIZE_MAX)

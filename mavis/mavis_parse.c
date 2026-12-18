@@ -1285,6 +1285,24 @@ void sym_init(struct sym *sym)
     sym_get(sym);
 }
 
+struct regex_scope regex_scope_save(void)
+{
+    return (struct regex_scope) {.match_case = common_data.regex_match_case,
+#ifdef WITH_PCRE2
+	.pcre_flags = common_data.regex_pcre_flags,
+#endif
+	.posix_flags = common_data.regex_posix_flags };
+}
+
+void regex_scope_restore(struct regex_scope *scope)
+{
+    common_data.regex_match_case = scope->match_case;
+#ifdef WITH_PCRE2
+    common_data.regex_pcre_flags = scope->pcre_flags;
+#endif
+    common_data.regex_posix_flags = scope->posix_flags;
+}
+
 /* Single source of truth for whether a config message is emitted at all.
    The body below still decides *how* it is emitted (stderr vs syslog, debug
    vs error), but "whether" must only be defined here so the early-return
@@ -2266,9 +2284,6 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 	enum token prev = S_unknown;
 #define EC_MAX 1024
 	int e[EC_MAX], ec = 0;
-	// nesting of brackets and negations: the condition parsers recurse for each level
-#define COND_DEPTH_MAX 1024
-	int depth = 0, db[COND_DEPTH_MAX + 2] = { 0 };
 
 	sym_get(sym);		// S_leftbra
 
@@ -2289,7 +2304,6 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		*b++ = '&';
 		*b++ = ' ';
 		*b++ = '(';
-		depth = db[bc];
 		prev = sym->code;
 		sym_get(sym);
 		continue;
@@ -2302,13 +2316,10 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		*b++ = ' ';
 		*b++ = '(';
 		*b++ = '(';
-		depth = db[bc];
 		prev = sym->code;
 		sym_get(sym);
 		continue;
 	    case S_leftbra:
-		if (++depth > COND_DEPTH_MAX)
-		    parse_error(sym, "Condition nested too deeply.");
 		if (prev == S_exclmark) {
 		    *b++ = '(';
 		    *b++ = '(';
@@ -2321,7 +2332,6 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		*b++ = '(';
 		*b++ = '(';
 		bc++;
-		db[bc] = depth;
 		prev = sym->code;
 		sym_get(sym);
 		continue;
@@ -2343,7 +2353,6 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		    bc = 0;
 		    continue;
 		}
-		depth = db[bc];
 		prev = sym->code;
 		sym_get(sym);
 		continue;
@@ -2355,10 +2364,6 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 		break;
 	    case S_tilde:
 		sym->flag_parse_pcre = 1;
-		break;
-	    case S_exclmark:
-		if (++depth > COND_DEPTH_MAX)
-		    parse_error(sym, "Condition nested too deeply.");
 		break;
 	    case S_eof:
 		parse_error(sym, "EOF unexpected");
@@ -2395,25 +2400,27 @@ static struct mavis_cond *mavis_cond_parse_attr_lhs(struct sym *sym, mem_t *mem,
     return m;
 }
 
-static struct mavis_cond *mavis_cond_parse_r(struct sym *sym, mem_t *mem)
+static struct mavis_cond *mavis_cond_parse_r(struct sym *sym, mem_t *mem, int depth)
 {
     struct mavis_cond *m, *p = NULL;
 
+    if (depth > COND_DEPTH_MAX)
+	parse_error(sym, "Condition nested too deeply.");
     switch (sym->code) {
     case S_leftbra:
 	sym_get(sym);
-	m = mavis_cond_add(mavis_cond_new(sym, mem, S_or), mem, mavis_cond_parse_r(sym, mem));
+	m = mavis_cond_add(mavis_cond_new(sym, mem, S_or), mem, mavis_cond_parse_r(sym, mem, depth + 1));
 	if (sym->code == S_and)
 	    m->type = S_and;
 	while (sym->code == S_and || sym->code == S_or) {
 	    sym_get(sym);
-	    m = mavis_cond_add(m, mem, mavis_cond_parse_r(sym, mem));
+	    m = mavis_cond_add(m, mem, mavis_cond_parse_r(sym, mem, depth + 1));
 	}
 	parse(sym, S_rightbra);
 	return m;
     case S_exclmark:
 	sym_get(sym);
-	m = mavis_cond_add(mavis_cond_new(sym, mem, S_exclmark), mem, mavis_cond_parse_r(sym, mem));
+	m = mavis_cond_add(mavis_cond_new(sym, mem, S_exclmark), mem, mavis_cond_parse_r(sym, mem, depth + 1));
 	return m;
     case S_undef:
     case S_defined:{
@@ -2526,12 +2533,12 @@ struct mavis_cond *mavis_cond_parse(struct sym *sym, mem_t *mem)
 {
     struct sym *cond_sym = NULL;
     if (sym_normalize_cond_start(sym, &cond_sym)) {
-	struct mavis_cond *m = mavis_cond_parse_r(cond_sym, mem);
+	struct mavis_cond *m = mavis_cond_parse_r(cond_sym, mem, 0);
 	sym_child_free(cond_sym);
 	mavis_cond_optimize(&m, mem);
 	return m;
     }
-    return mavis_cond_parse_r(sym, mem);
+    return mavis_cond_parse_r(sym, mem, 0);
 }
 
 #ifdef WITH_PCRE2
@@ -2634,13 +2641,19 @@ static void mavis_cond_drop(struct mavis_cond **m)
     case S_and:
     case S_or:
     case S_exclmark:
-	for (int i = 0; i <= (*m)->m.n; i++)
+	for (int i = 0; i < (*m)->m.n; i++)
 	    mavis_cond_drop(&(*m)->m.e[i]);
+	free(*m);
+	*m = NULL;
+	return;
     case S_equal:
-	free((*m)->s.rhs);
+	// S_attr: rhs is the number of an attribute
+	if ((*m)->s.token != S_attr)
+	    free((*m)->s.rhs);
 	break;
     case S_regex:
 	regfree((*m)->s.rhs);
+	free((*m)->s.rhs);
 	break;
     case S_slash:
 #ifdef WITH_PCRE2
@@ -2662,6 +2675,7 @@ void mavis_script_drop(struct mavis_action **m)
     if (*m) {
 	switch ((*m)->code) {
 	case S_if:
+	    mavis_cond_drop(&(*m)->a.c);
 	    mavis_script_drop(&(*m)->b.a);
 	    mavis_script_drop(&(*m)->c.a);
 	    break;
@@ -3429,11 +3443,7 @@ void mavis_setenv_parse(struct sym *sym, struct mavis_setenv **in, int *count)
     if (!alias) {
 	struct sym as_written = *sym;
 	// the braces that this read can meet change the regex case scope; the read of sym meets them again
-	unsigned long long regex_match_case = common_data.regex_match_case;
-#ifdef WITH_PCRE2
-	int regex_pcre_flags = common_data.regex_pcre_flags;
-#endif
-	int regex_posix_flags = common_data.regex_posix_flags;
+	struct regex_scope scope = regex_scope_save();
 	// an end of file in this read must not close the files of sym
 	as_written.next = NULL;
 	as_written.noescape = 1;
@@ -3458,11 +3468,7 @@ void mavis_setenv_parse(struct sym *sym, struct mavis_setenv **in, int *count)
 	    as_written = *outer;
 	    free(outer);
 	}
-	common_data.regex_match_case = regex_match_case;
-#ifdef WITH_PCRE2
-	common_data.regex_pcre_flags = regex_pcre_flags;
-#endif
-	common_data.regex_posix_flags = regex_posix_flags;
+	regex_scope_restore(&scope);
 	// a type 6 value can end with a backslash, so read it without escape processing
 	if (mavis_type6_decrypts(raw))
 	    sym->noescape = 1;

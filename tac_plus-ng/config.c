@@ -3734,8 +3734,10 @@ static void parse_endpoint(struct sym *sym, tac_realm *r)
 
 int parse_host_profile(struct sym *sym, tac_realm *r, tac_host *host)
 {
+    struct regex_scope scope = regex_scope_save();
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
+	regex_scope_restore(&scope);
 	decrypt_free_values();
 	return -1;
     }
@@ -3746,13 +3748,16 @@ int parse_host_profile(struct sym *sym, tac_realm *r, tac_host *host)
     sym_get(sym);
     if (sym->code != S_eof)
 	parse_error_expect(sym, S_eof, S_unknown);
+    regex_scope_restore(&scope);
     return get_decrypt_values();
 }
 
 int parse_user_profile(struct sym *sym, tac_user *user)
 {
+    struct regex_scope scope = regex_scope_save();
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
+	regex_scope_restore(&scope);
 	decrypt_free_values();
 	return -1;
     }
@@ -3767,6 +3772,7 @@ int parse_user_profile(struct sym *sym, tac_user *user)
 
     if (sym->code != S_eof)
 	parse_error_expect(sym, S_openbra, S_eof, S_unknown);
+    regex_scope_restore(&scope);
     return get_decrypt_values();
 }
 
@@ -5708,8 +5714,10 @@ static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, t
 int parse_dacl_fmt(struct sym *sym, tac_session *session, tac_realm *r, char *s)
 {
     mem_t *mem = mem_create(M_LIST);
+    struct regex_scope scope = regex_scope_save();
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
+	regex_scope_restore(&scope);
 	mem_destroy(mem);
 	return -1;
     }
@@ -5717,6 +5725,7 @@ int parse_dacl_fmt(struct sym *sym, tac_session *session, tac_realm *r, char *s)
     sym->len = sym->tlen = strlen(s);
     sym_init(sym);
     struct rad_dacl *dacl = add_dacl(session->username.txt, session->username.len, sym, r, mem);
+    regex_scope_restore(&scope);
     if (r->caching_period) {
 	dacl->dynamic = io_now.tv_sec + r->caching_period;
 	RB_insert(r->dacls, dacl);
@@ -6051,25 +6060,27 @@ static void free_regex(void *p)
     regfree(p);
 }
 
-static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, tac_realm *realm, tac_user *user)
+static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, tac_realm *realm, tac_user *user, int depth)
 {
     struct mavis_cond *m, *p = NULL;
 
+    if (depth > COND_DEPTH_MAX)
+	parse_error(sym, "Condition nested too deeply.");
     switch (sym->code) {
     case S_leftbra:
 	sym_get(sym);
-	m = mavis_cond_add(mavis_cond_new(sym, mem, S_or), mem, tac_script_cond_parse_r(sym, mem, realm, user));
+	m = mavis_cond_add(mavis_cond_new(sym, mem, S_or), mem, tac_script_cond_parse_r(sym, mem, realm, user, depth + 1));
 	if (sym->code == S_and)
 	    m->type = S_and;
 	while (sym->code == S_and || sym->code == S_or) {
 	    sym_get(sym);
-	    m = mavis_cond_add(m, mem, tac_script_cond_parse_r(sym, mem, realm, user));
+	    m = mavis_cond_add(m, mem, tac_script_cond_parse_r(sym, mem, realm, user, depth + 1));
 	}
 	parse(sym, S_rightbra);
 	return m;
     case S_exclmark:
 	sym_get(sym);
-	m = mavis_cond_add(mavis_cond_new(sym, mem, S_exclmark), mem, tac_script_cond_parse_r(sym, mem, realm, user));
+	m = mavis_cond_add(mavis_cond_new(sym, mem, S_exclmark), mem, tac_script_cond_parse_r(sym, mem, realm, user, depth + 1));
 	return m;
     case S_acl:
 	m = mavis_cond_new(sym, mem, S_acl);
@@ -6459,13 +6470,13 @@ static struct mavis_cond *tac_script_cond_parse(struct sym *sym, mem_t *mem, tac
 {
     struct sym *cond_sym = NULL;
     if (sym_normalize_cond_start(sym, &cond_sym)) {
-	struct mavis_cond *m = tac_script_cond_parse_r(cond_sym, mem, realm, user);
+	struct mavis_cond *m = tac_script_cond_parse_r(cond_sym, mem, realm, user, 0);
 	report(NULL, LOG_DEBUG, DEBUG_PARSE_FLAG, "normalized condition: %s", cond_sym->in);
 	sym_child_free(cond_sym);
 	mavis_cond_optimize(&m, mem);	//FIXME
 	return m;
     }
-    return tac_script_cond_parse_r(sym, mem, realm, user);
+    return tac_script_cond_parse_r(sym, mem, realm, user, 0);
 }
 
 static int tac_script_cond_eval_res(tac_session *session, struct mavis_cond *m, int res)
