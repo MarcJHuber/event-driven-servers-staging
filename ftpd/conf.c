@@ -463,11 +463,11 @@ static void acl_conf_set_defaults()
     allow_symlinks.value.ui = DEFAULT_ALLOW_SYMLINKS;
     chmod_dirmask.value.ui = DEFAULT_CHMOD_DIRMASK;
     chmod_filemask.value.ui = DEFAULT_CHMOD_FILEMASK;
-    accept_timeout.value.ul = DEFAULT_ACCEPT_TIMEOUT;
-    conn_timeout.value.ul = DEFAULT_CONN_TIMEOUT;
-    idle_timeout_dfl.value.ul = DEFAULT_IDLE_TIMEOUT;
-    idle_timeout_min.value.ul = DEFAULT_IDLE_TIMEOUT_MIN;
-    idle_timeout_max.value.ul = DEFAULT_IDLE_TIMEOUT_MAX;
+    accept_timeout.value.ui = DEFAULT_ACCEPT_TIMEOUT;
+    conn_timeout.value.ui = DEFAULT_CONN_TIMEOUT;
+    idle_timeout_dfl.value.ui = DEFAULT_IDLE_TIMEOUT;
+    idle_timeout_min.value.ui = DEFAULT_IDLE_TIMEOUT_MIN;
+    idle_timeout_max.value.ui = DEFAULT_IDLE_TIMEOUT_MAX;
     shape_bandwidth.value.ul = DEFAULT_SHAPE_BANDWIDTH;
     pasv_ports_first.value.i = DEFAULT_PASV_PORTS_FIRST;
     pasv_ports_last.value.i = DEFAULT_PASV_PORTS_LAST;
@@ -635,17 +635,17 @@ static void acl_conf_copy(struct context *ctx)
     ctx->allow_symlinks = acl_conv_eval_ui(ctx, &allow_symlinks, NULL, NULL);
     ctx->chmod_dirmask = acl_conv_eval_ui(ctx, &chmod_dirmask, NULL, NULL);
     ctx->chmod_filemask = acl_conv_eval_ui(ctx, &chmod_filemask, NULL, NULL);
-    ctx->accept_timeout = acl_conv_eval_ul(ctx, &accept_timeout, NULL, NULL);
-    ctx->conn_timeout = acl_conv_eval_ul(ctx, &conn_timeout, NULL, NULL);
+    ctx->accept_timeout = acl_conv_eval_ui(ctx, &accept_timeout, NULL, NULL);
+    ctx->conn_timeout = acl_conv_eval_ui(ctx, &conn_timeout, NULL, NULL);
 
     if (ctx->idle_timeout)
 	io_sched_del(ctx->io, ctx, (void *) cleanup);
-    ctx->idle_timeout = ctx->idle_timeout_dfl = acl_conv_eval_ul(ctx, &idle_timeout_dfl, NULL, NULL);
+    ctx->idle_timeout = ctx->idle_timeout_dfl = acl_conv_eval_ui(ctx, &idle_timeout_dfl, NULL, NULL);
     if (ctx->idle_timeout)
 	io_sched_add(ctx->io, ctx, (void *) cleanup, ctx->idle_timeout, 0);
 
-    ctx->idle_timeout_min = acl_conv_eval_ul(ctx, &idle_timeout_min, NULL, NULL);
-    ctx->idle_timeout_max = acl_conv_eval_ul(ctx, &idle_timeout_max, NULL, NULL);
+    ctx->idle_timeout_min = acl_conv_eval_ui(ctx, &idle_timeout_min, NULL, NULL);
+    ctx->idle_timeout_max = acl_conv_eval_ui(ctx, &idle_timeout_max, NULL, NULL);
     ctx->shape_bandwidth = acl_conv_eval_ul(ctx, &shape_bandwidth, NULL, NULL);
     ctx->pasv_ports_first = acl_conv_eval_i(ctx, &pasv_ports_first, NULL, NULL);
     ctx->pasv_ports_last = acl_conv_eval_i(ctx, &pasv_ports_last, NULL, NULL);
@@ -672,11 +672,29 @@ static void acl_conf_copy(struct context *ctx)
 #endif
 }
 
+/* a number from min to max, with a k or M suffix for sizes; other text stops the parse */
+static long long parse_number(struct sym *sym, char *value, int base, int sizes, long long min, long long max)
+{
+    char *end;
+    long long v, unit = 1;
+
+    errno = 0;
+    v = strtoll(value, &end, base);
+    if (end == value)
+	parse_error(sym, "Expected a number, not '%s'", value);
+    if (sizes && (*end == 'k' || *end == 'K'))
+	unit = 1024, end++;
+    else if (sizes && (*end == 'm' || *end == 'M'))
+	unit = 1024 * 1024, end++;
+    if (*end || errno || v < min / unit || v > max / unit)
+	parse_error(sym, "Expected a number from %lld to %lld, not '%s'", min, max, value);
+    return v * unit;
+}
+
 static int add_var_acl(struct sym *sym, struct acl_conf *a, char *name, int type, char *value, int negate)
 {
     if (value) {
 	struct acl_conf **r = &a;
-	char multiplicator;
 	while (*r)
 	    r = &(*(r))->next;
 	*r = Xcalloc(1, sizeof(struct acl_conf));
@@ -688,39 +706,21 @@ static int add_var_acl(struct sym *sym, struct acl_conf *a, char *name, int type
 	    (*r)->value.ui = value[0] ? 1 : 0;
 	    break;
 	case ARG_U_INT:
-	    sscanf(value, "%u", &(*r)->value.ui);
+	    /* only the timeouts, kept in a time_t */
+	    (*r)->value.ui = (u_int) parse_number(sym, value, 10, 0, 0, INT_MAX);
 	    break;
 	case ARG_OCT:
-	    sscanf(value, "%o", &(*r)->value.ui);
+	    (*r)->value.ui = (u_int) parse_number(sym, value, 8, 0, 0, 07777);
 	    break;
 	case ARG_U_LONG:
-	    if (2 == sscanf(value, "%lu%c", &(*r)->value.ul, &multiplicator)) {
-		switch (multiplicator) {
-		case 'm':
-		case 'M':
-		    (*r)->value.ul <<= 10;
-		case 'k':
-		case 'K':
-		    (*r)->value.ul <<= 10;
-		    break;
-		}
-	    }
+	    (*r)->value.ul = (u_long) parse_number(sym, value, 10, 1, 0, (ULONG_MAX > LLONG_MAX) ? LLONG_MAX : (long long) ULONG_MAX);
 	    break;
 	case ARG_LONG_LONG:
-	    if (2 == sscanf(value, "%lld%c", &(*r)->value.ll, &multiplicator)) {
-		switch (multiplicator) {
-		case 'm':
-		case 'M':
-		    (*r)->value.ll <<= 10;
-		case 'k':
-		case 'K':
-		    (*r)->value.ll <<= 10;
-		    break;
-		}
-	    }
+	    /* only ascii-size-limit, kept in a ssize_t; -1 is no limit */
+	    (*r)->value.ll = parse_number(sym, value, 10, 1, -1, SSIZE_MAX);
 	    break;
 	case ARG_INT:
-	    sscanf(value, "%d", &(*r)->value.i);
+	    (*r)->value.i = (int) parse_number(sym, value, 10, 0, 0, INT_MAX);
 	    break;
 	case ARG_STRING:
 	    (*r)->value.s = Xstrdup(value);
@@ -787,7 +787,7 @@ static void parse_aclconf(struct sym *sym, int type, struct acl_conf *ac, char *
 	if (type == ARG_BOOL)
 	    add_var_acl(sym, ac, acl ? acl : dacl, ARG_BOOL, parse_bool(sym) ? "1" : "", negate);
 	else {
-	    add_var_acl(sym, ac, acl ? acl : dacl, ARG_STRING, sym->buf, negate);
+	    add_var_acl(sym, ac, acl ? acl : dacl, type, sym->buf, negate);
 	    sym_get(sym);
 	}
 	Xfree(&acl);
@@ -814,7 +814,7 @@ static void parse_aclconf_logout(struct sym *sym, struct acl_conf *ac, char *dac
     case S_equal:
 	parse(sym, S_equal);
 	parse(sym, S_logout);
-	add_var_acl(sym, ac, acl ? acl : dacl, ARG_STRING, "1", negate);
+	add_var_acl(sym, ac, acl ? acl : dacl, ARG_BOOL, "1", negate);
 	Xfree(&acl);
 	break;
     default:
@@ -1163,13 +1163,13 @@ void parse_decls(struct sym *sym)
 	    parse(sym, S_timeout);
 	    switch (sym->code) {
 	    case S_default:
-		parse_aclconf(sym, ARG_INT, &idle_timeout_dfl, ACL_CONNECT);
+		parse_aclconf(sym, ARG_U_INT, &idle_timeout_dfl, ACL_CONNECT);
 		continue;
 	    case S_min:
-		parse_aclconf(sym, ARG_INT, &idle_timeout_min, ACL_CONNECT);
+		parse_aclconf(sym, ARG_U_INT, &idle_timeout_min, ACL_CONNECT);
 		continue;
 	    case S_max:
-		parse_aclconf(sym, ARG_INT, &idle_timeout_max, ACL_CONNECT);
+		parse_aclconf(sym, ARG_U_INT, &idle_timeout_max, ACL_CONNECT);
 		continue;
 	    default:
 		parse_error_expect(sym, S_min, S_max, S_default, S_unknown);
@@ -1180,14 +1180,14 @@ void parse_decls(struct sym *sym)
 	    sym_get(sym);
 	    if (sym->code != S_timeout)
 		parse_error_expect(sym, S_timeout, S_unknown);
-	    parse_aclconf(sym, ARG_INT, &conn_timeout, ACL_CONNECT);
+	    parse_aclconf(sym, ARG_U_INT, &conn_timeout, ACL_CONNECT);
 	    continue;
 	case S_accept:
 	    //accept timeout [ acl [not] <aclname> ] = ...
 	    sym_get(sym);
 	    if (sym->code != S_timeout)
 		parse_error_expect(sym, S_timeout, S_unknown);
-	    parse_aclconf(sym, ARG_INT, &accept_timeout, ACL_CONNECT);
+	    parse_aclconf(sym, ARG_U_INT, &accept_timeout, ACL_CONNECT);
 	    continue;
 	case S_chmodmask:
 	    //chmod-mask (file|directory) [ acl [not] <aclname> ] = ...
