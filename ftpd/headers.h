@@ -480,6 +480,7 @@ struct context {
     char *reverse;		/* reverse mapping of client IP */
 #endif
     char *vhost;		/* virtual host (HOST vhost/USER user@vhost */
+    char *uservhost;		/* virtual host of USER user@vhost until the login is complete */
     char root[PATH_MAX + 1];	/* virtual root directory */
     u_int rootlen;		/* length of root */
     dev_t root_dev;		/* device and ... */

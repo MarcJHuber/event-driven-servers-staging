@@ -85,7 +85,9 @@ void auth_mavis(struct context *ctx, char *pass)
     avc = av_new((void *) auth_mavis_callback, (void *) ctx);
     av_set(avc, AV_A_TYPE, AV_V_TYPE_FTP);
 
-    if (ctx->vhost)
+    if (ctx->uservhost)
+	av_set(avc, AV_A_VHOST, ctx->uservhost);
+    else if (ctx->vhost)
 	av_set(avc, AV_A_VHOST, ctx->vhost);
     else if (ctx->hostname)
 	av_set(avc, AV_A_VHOST, ctx->hostname);
@@ -249,6 +251,12 @@ static void auth_mavis_sync(struct context *ctx, av_ctx * avc)
 	ctx->real = 1;
     else
 	strset(&ctx->email, av_get(avc, AV_A_EMAIL));
+
+    if (ctx->uservhost) {
+	Xfree(&ctx->vhost);
+	ctx->vhost = ctx->uservhost;
+	ctx->uservhost = NULL;
+    }
 
     ctx->state = ST_pass;
     ctx->filename[0] = 0;

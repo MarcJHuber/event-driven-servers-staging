@@ -64,6 +64,7 @@ void h_rein(struct context *ctx, char *arg __attribute__((unused)))
     Xfree(&ctx->user);
     Xfree(&ctx->email);
     Xfree(&ctx->vhost);
+    Xfree(&ctx->uservhost);
     Xfree(&ctx->visited_dirs);
     ctx->dbuf = buffer_free_all(ctx->dbuf);
     if (ctx->incoming) {

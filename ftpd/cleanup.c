@@ -290,6 +290,7 @@ static void cleanup_context(struct context *ctx, int cur __attribute__((unused))
     Xfree(&ctx->user);
     Xfree(&ctx->email);
     Xfree(&ctx->vhost);
+    Xfree(&ctx->uservhost);
     Xfree(&ctx->visited_dirs);
     if (ctx->auth_in_progress)
 	mavis_cancel(mcx, ctx);
