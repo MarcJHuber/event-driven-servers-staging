@@ -46,6 +46,11 @@ static void xlist_done(struct context *ctx, int cur __attribute__((unused)))
 	DebugOut(DEBUG_COMMAND);
 	return;
     }
+#ifdef WITH_ZLIB
+    /* MODE Z sends a zlib stream also for a listing without entries */
+    if (ctx->mode == 'z' && !ctx->dbufi)
+	ctx->dbufi = buffer_get();
+#endif
 
     if (ctx->dfn < 0) {
 	connect_port(ctx);
