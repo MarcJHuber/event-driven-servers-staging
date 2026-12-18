@@ -202,8 +202,9 @@ int main(int argc, char **argv)
 		case PAM_SUCCESS:
 		    if (print_credentials(user))	// not found by getpwnam()
 			printf("=%d\n", MAVIS_DOWN);
-		    else
-			printf("%d %s\n%d %s\n=%d\n", AV_A_RESULT, AV_V_RESULT_OK, AV_A_DBPASSWORD, pass, MAVIS_FINAL);
+		    else	// PAM checks each password: the daemon must not keep a hash of it
+			printf("%d %s\n%d %s\n%d 1\n=%d\n", AV_A_RESULT, AV_V_RESULT_OK, AV_A_DBPASSWORD, pass,
+			       AV_A_PASSWORD_ONESHOT, MAVIS_FINAL);
 		    break;
 		case PAM_USER_UNKNOWN:
 		    printf("=%d\n", MAVIS_DOWN);

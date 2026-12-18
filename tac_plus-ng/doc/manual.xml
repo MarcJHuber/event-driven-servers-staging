@@ -2146,7 +2146,13 @@ enable user acl = custom_enable_acl</screen>
                 <emphasis>s</emphasis> seconds. If <emphasis>s</emphasis> is
                 set to a value smaller than <literal>11</literal>, the dynamic
                 user object is valid for the current TACACS+ session only.
-                Default is <literal>120</literal> seconds.</para>
+                Default is <literal>120</literal> seconds.
+                The daemon does not keep the password of a user from a back-end that sends
+                <literal>PASSWORD_ONESHOT</literal>: each password login of that user goes to the back-end.
+                <literal>ldapmavis-mt</literal>, <literal>mavis_tacplus-ng_ldap.pl</literal>,
+                <literal>mavis_tacplus_ldap.py</literal>, <literal>pammavis</literal>,
+                <literal>pammavis-mt</literal>, <literal>radmavis</literal>, <literal>radmavis-mt</literal> and
+                <literal>mavis_tacplus_radius.pl</literal> send it.</para>
           </listitem>
           <listitem>
             <para>

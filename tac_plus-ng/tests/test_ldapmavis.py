@@ -610,6 +610,37 @@ class Timeval(ctypes.Structure):
     _fields_ = (("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_long))
 
 
+class Berval(ctypes.Structure):
+    _fields_ = (("bv_len", ctypes.c_ulong), ("bv_val", ctypes.c_char_p))
+
+
+def libldap_set_password(url, dn, old, new):
+    """dn binds with the password old and sets the password new (password modify, RFC 3062), with libldap."""
+    lib = ctypes.CDLL(libldap())
+    lib.ldap_initialize.argtypes = (ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p)
+    lib.ldap_set_option.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
+    lib.ldap_simple_bind_s.argtypes = (ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p)
+    lib.ldap_passwd_s.argtypes = (ctypes.c_void_p, *[ctypes.POINTER(Berval)] * 4, ctypes.c_void_p, ctypes.c_void_p)
+    lib.ldap_unbind_ext_s.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+    ld = ctypes.c_void_p()
+    if lib.ldap_initialize(ctypes.byref(ld), url.encode()) != 0:
+        raise AssertionError("ldap_initialize failed")
+    try:
+        version, timeout = ctypes.c_int(3), Timeval(5, 0)
+        lib.ldap_set_option(ld, LDAP_OPT_PROTOCOL_VERSION, ctypes.byref(version))
+        lib.ldap_set_option(ld, LDAP_OPT_NETWORK_TIMEOUT, ctypes.byref(timeout))
+        rc = lib.ldap_simple_bind_s(ld, dn.encode(), old.encode())
+        if rc != 0:
+            raise AssertionError(f"bind of {dn}: LDAP result {rc}")
+        user, oldpw, newpw = (Berval(len(v.encode()), v.encode()) for v in (dn, old, new))
+        rc = lib.ldap_passwd_s(ld, ctypes.byref(user), ctypes.byref(oldpw), ctypes.byref(newpw), ctypes.byref(Berval()),
+                               None, None)
+        if rc != 0:
+            raise AssertionError(f"password modify of {dn}: LDAP result {rc}")
+    finally:
+        lib.ldap_unbind_ext_s(ld, None, None)
+
+
 def listener_address(addresses, client):
     """The address that client(port) connects to first, with a listener on each of addresses (one port); None if it
     connects to none of them. Each listener closes the connection that it accepts."""
@@ -2094,6 +2125,19 @@ member: cn=xylophone,ou=groups,$base
         for password, status in (("newpw", "PASS"), ("carolpw", "FAIL")):
             with self.subTest(password=password), d.connect() as c:
                 self.assertEqual(c.pap("carol", password).status_name, status)
+
+    def test_new_password_in_the_directory(self):
+        """The daemon keeps no password of an LDAP user: a password that changes in the directory applies at once.
+
+        The daemon keeps the user for 120 s; the logins are in that period.
+        """
+        slapd, d = self.start(settings="\tmavis cache timeout = 120\n")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        libldap_set_password(slapd.url, ALICE, "alicepw", "alicenew")
+        for password, status in (("alicepw", "FAIL"), ("alicenew", "PASS")):
+            with self.subTest(password=password), d.connect() as c:
+                self.assertEqual(c.pap("alice", password).status_name, status, self.backend_stderr())
 
     def test_server_stopped(self):
         """With slapd stopped the backend reports an error, so the fallback-only user can log in."""
