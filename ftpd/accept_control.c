@@ -26,6 +26,7 @@ void print_banner(struct context *ctx)
 	io_clr_cb_i(ctx->io, ctx->cfn);
 	file2control(ctx, "421", ctx->banner);
 	io_clr_i(ctx->io, ctx->cfn);
+	reply(ctx, MSG_421_Service_not_available);
     } else {
 	io_set_cb_i(ctx->io, ctx->cfn, (void *) readcmd);
 	file2control(ctx, "220", ctx->banner);
