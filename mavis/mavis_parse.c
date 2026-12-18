@@ -704,8 +704,6 @@ struct token_chain {
 
 struct alias {
     struct token_list *list;
-    char *filename;
-    int line;
     char name[1];
 };
 
@@ -1795,16 +1793,18 @@ static void parse_syslog(struct sym *sym)
 
 void add_token_to_alias(struct token_list **p, struct sym *sym)
 {
-    struct token_list *n;
-    int len;
     while (*p)
 	p = &(*p)->next;
-    len = strlen(sym->buf);
-    n = calloc(1, sizeof(struct token_list) + len);
+    size_t len = strlen(sym->buf) + 1;
+    size_t flen = sym->filename ? strlen(sym->filename) + 1 : 0;
+    size_t size = sizeof(struct token_list) + len + flen;
+    struct token_list *n = calloc(1, size);
     n->code = sym->code;
-    memcpy(n->buf, sym->buf, len + 1);
+    memcpy(n->buf, sym->buf, len);
     n->line = sym->line;
-    n->filename = sym->filename;
+    // keep a copy: sym_get() frees the name of an included file at its end, the alias lives longer
+    if (sym->filename)
+	n->filename = memcpy(n->buf + len, sym->filename, flen);
     *p = n;
 }
 

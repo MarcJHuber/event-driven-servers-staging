@@ -914,6 +914,46 @@ class TimeKeyword(RealmBody):
         self.assert_parses('\tinclude = $TMP/inc.cfg\n\tx { "Any" }\n', **{"inc.cfg": "\ttime"})
 
 
+class AliasFromAnIncludedFile(unittest.TestCase):
+    """An alias from an included file, used after the parser has closed that file, with and without "-d 1".
+
+    "-D" sends the debug output to stderr; without it the parser formats the debug output for syslog.
+    """
+
+    OPTIONS = ((), ("-d", "1"), ("-d", "1", "-D"))
+
+    HEAD = "id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n\tinclude = $TMP/aliases.cfg\n"
+
+    def run_parser(self, aliases, body, options):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "aliases.cfg"), "w") as f:
+                f.write(aliases)
+            path = os.path.join(tmp, "main.cfg")
+            with open(path, "w") as f:
+                f.write(self.HEAD.replace("$TMP", tmp) + body + "}\n")
+            code, out = parse_only(path, cwd=TOP, options=options)
+        self.assertEqual(sanitizer_findings(out), [], out)
+        return code, out
+
+    def test_alias_tokens_name_the_included_file(self):
+        for options in self.OPTIONS:
+            with self.subTest(options=options):
+                code, out = self.run_parser("alias p { script { permit } }\n", "\tprofile pp {\n\t\tp\n\t}\n", options)
+                self.assertEqual(code, 0, out)
+                if "-D" in options:
+                    self.assertRegex(out, r"file=\S*/aliases\.cfg line=1 sym=\[permit\] buf='permit' \(alias\)")
+
+    def test_parse_error_in_the_alias(self):
+        for options in self.OPTIONS:
+            with self.subTest(options=options):
+                code, out = self.run_parser("# 1\nalias p {\n\tscript { bogus }\n}\n", "\tprofile pp {\n\t\tp\n\t}\n", options)
+                self.assertGreater(code, 0, out)
+                # the error names the line that uses the alias
+                self.assertRegex(out, r"/main\.cfg:5: .*but got 'bogus'")
+                if "-D" in options:
+                    self.assertRegex(out, r"file=\S*/aliases\.cfg line=3 sym=\[\S+\] buf='bogus' \(alias\)")
+
+
 class OwnConfigs(unittest.TestCase):
     def test_good_configs_parse(self):
         good = sorted(glob.glob(os.path.join(CONFIGS, "good-*.cfg")))
