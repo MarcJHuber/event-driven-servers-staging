@@ -50,7 +50,7 @@ void h_mfmt(struct context *ctx, char *arg)
 		if (fstatat(fd, name, &sst, AT_SYMLINK_NOFOLLOW))
 		    sst.st_mtime = ts[1].tv_sec;
 		strftime(u, sizeof(u), "213 Modify=%Y%m%d%H%M%S; ", gmtime(&sst.st_mtime));
-		replyf(ctx, "%s%s\r\n", u, t);
+		replyf(ctx, "%s%s\r\n", u, arg);
 	    }
 	} else
 	    reply(ctx, MSG_550_Permission_denied);
