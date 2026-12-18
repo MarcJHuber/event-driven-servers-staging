@@ -74,6 +74,18 @@ POLICY = CONNECTION_LOG + """
 		key = right
 		bug compatibility = 64
 	}
+	device nokey {
+		address = 127.0.0.33
+		radius.key = radsecret
+	}
+	device nokey-legacy {
+		address = 127.0.0.34
+		bug compatibility = 64
+	}
+	device emptykey {
+		address = 127.0.0.35
+		key = ""
+	}
 	user alice {
 		password login = clear alicepw
 		password pap = login
@@ -97,12 +109,13 @@ class HintMixin:
             self._ports.add(c.sock.getsockname()[1])
         return c
 
-    def records(self, client, timeout=5.0):
-        """Run client(); the (msgid, hint) records its connections left, once CONN-STOP is there.
+    def records(self, client, timeout=5.0, last="CONN-STOP"):
+        """Run client(); the (msgid, hint) records its connections left, once the last record is there.
 
-        The test waits for CONN-STOP so that it can't spill into the next test. Only the
-        records of the client's own ports count: the daemon can write the CONN-STOP of an
-        earlier connection (the hang probe after the previous test) after the offset.
+        The test waits for the last record (CONN-STOP, or CONN-REJECT for a rejected connection) so
+        that it can't spill into the next test. Only the records of the client's own ports count:
+        the daemon can write the CONN-STOP of an earlier connection (the hang probe after the
+        previous test) after the offset.
         """
         self._ports = set()
         offset = self.daemon.log_size("connection")
@@ -115,10 +128,10 @@ class HintMixin:
             lines = self.daemon.read_log("connection", offset).split("\n")[:-1]    # the last line can be incomplete
             found = [m.groups() for m in map(RECORD.search, lines) if m and int(m.group(3)) in self._ports]
             found = [(msgid, hint) for msgid, hint, _ in found]
-            if any(msgid == "CONN-STOP" for msgid, _ in found):
+            if any(msgid == last for msgid, _ in found):
                 return found
             if time.monotonic() > deadline:
-                self.fail("no CONN-STOP record of ports %s within %.0f s: %r" % (sorted(self._ports), timeout, found))
+                self.fail("no %s record of ports %s within %.0f s: %r" % (last, sorted(self._ports), timeout, found))
             time.sleep(0.02)
 
     def stop_hint(self, client):
@@ -132,19 +145,21 @@ class HintMixin:
 class ConnectionLogHint(HintMixin, DaemonTestCase):
     CONFIG = POLICY
 
-    def request(self, kind, key="right", source="127.0.0.30", **encode):
-        """A client that sends one request of the given kind and reads the answer."""
-        packets = {
+    @staticmethod
+    def packet(kind):
+        return {
             "authen": lambda: tacacs.Packet.authen_start(user="alice", data="alicepw",
                                                          authen_type=tacacs.AUTHEN_TYPE_PAP,
                                                          version=tacacs.VERSION_ONE),
             "author": lambda: tacacs.Packet.author_request("alice", ["service=shell", "cmd="]),
             "acct": lambda: tacacs.Packet.acct_request("alice", ["service=shell", "task_id=1"]),
-        }
+        }[kind]()
 
+    def request(self, kind, key="right", source="127.0.0.30", **encode):
+        """A client that sends one request of the given kind and reads the answer."""
         def client():
             with self.connect(key=key, source=source) as c:
-                c.send_raw(packets[kind]().encode(c.key, **encode))
+                c.send_raw(self.packet(kind).encode(c.key, **encode))
                 c.recv()
         return client
 
@@ -177,6 +192,31 @@ class ConnectionLogHint(HintMixin, DaemonTestCase):
             with self.subTest(kind=kind):
                 hint = self.stop_hint(self.request(kind, source="127.0.0.32", flags=tacacs.FLAG_UNENCRYPTED))
                 self.assertEqual(hint, "")
+
+    def test_device_without_key(self):
+        """RFC 8907 10.5.2: no plain TACACS+ for a device without "key" (only TLS or RADIUS keys): rejected, no answer.
+
+        The daemon took a packet without TAC_PLUS_UNENCRYPTED_FLAG as clear
+        text and answered it.
+        """
+        for source, flags in (("127.0.0.33", 0), ("127.0.0.34", tacacs.FLAG_UNENCRYPTED)):
+            for kind in ("authen", "author", "acct"):
+                with self.subTest(source=source, kind=kind):
+                    packet = self.packet(kind)
+
+                    def client():
+                        with self.connect(key="", source=source) as c:
+                            c.send_raw(packet.encode(b"", flags=flags))
+                            self.assertTrue(c.closed(5.0), "answered")
+                    self.assertEqual(self.records(client, last="CONN-REJECT"),
+                                     [("CONN-START", ""), ("CONN-REJECT", "no encryption key found")])
+
+    def test_device_with_an_empty_key(self):
+        """'key = ""' (the debug setting of the manual) is a key: clear text, served."""
+        def client():
+            with self.connect(key="", source="127.0.0.35") as c:
+                self.assertTrue(c.pap("alice", "alicepw").ok)
+        self.assertEqual(self.stop_hint(client), "")
 
     def test_key_rotation(self):
         """The second key decodes the packet: no mismatch, the request is served."""

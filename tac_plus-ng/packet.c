@@ -1202,6 +1202,11 @@ void tac_read(struct context *ctx, int cur)
     {
 	CHECK_PROTOCOL(tacacs_tcp, "tacacs.tcp");
 	ctx->aaa_protocol = S_tacacs_tcp;
+	// RFC 8907 10.5.2: plain TACACS+ needs a key; the debug setting 'key = ""' is a key
+	if (!ctx->host->key) {
+	    reject_conn(ctx, "no encryption key found", __func__, __LINE__);	// also cleanup()
+	    return;
+	}
     }
     ctx->tacacs_seen = BISTATE_YES;
 

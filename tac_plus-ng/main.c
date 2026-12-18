@@ -2199,9 +2199,6 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 	    mem_attach(ctx->mem, b);
     }
 
-    if (ctx->use_tls == BISTATE_NO && h && !h->key)
-	ctx->hint = "no encryption key found";
-
     str_set(&ctx->peer_addr_ascii, mem_strdup(ctx->mem, su_ntoa(&peer, buf, sizeof(buf)) ? buf : "<unknown>"), 0);
     snprintf(buf, sizeof(buf), "%u", su_get_port(&peer));
     str_set(&ctx->peer_port_ascii, mem_strdup(ctx->mem, buf), 0);

@@ -1010,12 +1010,13 @@ class FingerprintSample(TlsSampleCase):
 
     The certificates and the fingerprint file are what mkcert.sh makes.
     The TLS listener moves to LISTEN, after the plain one the harness
-    probes; "single process = yes" goes. The device has no key, so the
-    probe gets no PASS. A matching certificate is not tested: the
-    handshake refuses every self-signed client certificate.
+    probes; "single process = yes" goes. The device gets a key for that
+    probe: plain TACACS+ from a device without a key is rejected. A
+    matching certificate is not tested: the handshake refuses every
+    self-signed client certificate.
     """
 
-    KEY = ""
+    KEY = "tactest"
     LISTEN = {"tls": "tls = yes"}
 
     @classmethod
@@ -1032,7 +1033,8 @@ class FingerprintSample(TlsSampleCase):
             ("single process = yes\n\tlisten { port = 4950 tls = yes }", LISTENER),
             ("tls cert-file = $CONFDIR/server.selfsigned.crt", 'tls cert-file = "%s"' % cls.server[0]),
             ("tls key-file = $CONFDIR/server.selfsigned.key", 'tls key-file = "%s"' % cls.server[1]),
-            ("include $CONFDIR/client.selfsigned.fingerprint", 'include "%s"' % fingerprint)])
+            ("include $CONFDIR/client.selfsigned.fingerprint", 'include "%s"' % fingerprint),
+            ("address = 0.0.0.0/0", "address = 0.0.0.0/0\n\t\tkey = %s" % cls.KEY)])
 
     def context(self, cert):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
