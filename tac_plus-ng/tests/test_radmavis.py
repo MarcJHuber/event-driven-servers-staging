@@ -19,6 +19,7 @@ error.
 
 import functools
 import hashlib
+import hmac
 import os
 import re
 import select
@@ -222,14 +223,26 @@ def need_tls():
         raise unittest.SkipTest("tac_plus-ng built without OpenSSL: B has no RADIUS over TLS")
 
 
-def need_apply_config(backend):
-    """Skip unless the backend applies the radcli options of the command line: radcli 1.2.10 has rc_apply_config()."""
+@functools.cache
+def radcli_version(backend):
+    """The radcli version of the backend as a tuple, from the Version line of its usage; None for freeradius-client."""
     usage = subprocess.run([backend], capture_output=True, timeout=30, env=sanitizer_env(), check=False).stderr
     m = re.search(rb"^Version: \S+/(?:radcli (\d+)\.(\d+)\.(\d+)|freeradius-client)$", usage, re.MULTILINE)
     if m is None:
         raise AssertionError(f"no library version in the usage of {backend}: {usage!r}")
-    if m[1] is None or tuple(int(n) for n in m.groups()) < (1, 2, 10):
-        raise unittest.SkipTest(f"{os.path.basename(backend)} is built without rc_apply_config(): {m[0].decode()}")
+    return None if m[1] is None else tuple(int(n) for n in m.groups())
+
+
+def need_apply_config(backend):
+    """Skip unless the backend applies the radcli options of the command line: radcli 1.2.10 has rc_apply_config()."""
+    version = radcli_version(backend)
+    if version is None or version < (1, 2, 10):
+        raise unittest.SkipTest(f"{os.path.basename(backend)} is built without rc_apply_config(): radcli {version}")
+
+
+def tls_at_first_request(backend):
+    """radcli 1.5.2 connects to a TLS server at the first request, not when it reads its configuration."""
+    return radcli_version(backend) >= (1, 5, 2)
 
 
 @functools.cache
@@ -243,9 +256,12 @@ def library(backend):
 
 
 def exchange(backend, conf, body, options=()):
-    """One request to the backend in the legacy protocol, without tac_plus-ng."""
+    """One request to the backend in the legacy protocol, without tac_plus-ng.
+
+    SIGPIPE stays ignored, as in a child of the external module (libmavis_external.c).
+    """
     return subprocess.run([backend, "-c", conf, "group_attribute=Class", *options], input=body + b"=\n",
-                          capture_output=True, timeout=30, env=sanitizer_env(), check=False)
+                          capture_output=True, timeout=30, env=sanitizer_env(), check=False, restore_signals=False)
 
 
 def reply_pairs(p):
@@ -280,7 +296,11 @@ class Responder:
                 self.requests += 1
                 if self.reply:
                     code, attributes = self.reply
+                    # the Message-Authenticator first, as radcli 1.5 requires (RFC 3579 3.2: over the zero value)
+                    attributes = [(radius.MESSAGE_AUTHENTICATOR, bytes(16)), *attributes]
                     raw = radius.Packet(code, request.identifier, request.authenticator, attributes).encode()
+                    mac = hmac.new(self.secret.encode(), raw, hashlib.md5).digest()
+                    raw = raw[:22] + mac + raw[38:]
                     # Response Authenticator, RFC 2865 3
                     raw = raw[:4] + hashlib.md5(raw + self.secret.encode()).digest() + raw[20:]
                     self.sock.sendto(raw, peer)
@@ -542,12 +562,17 @@ class RadiusTests(FailedLogin):
         self.assertIn(b"Applying the command line options failed.", p.stderr)
 
     def test_tls_option_on_the_command_line(self):
-        """Over TLS the backend starts a second session for the options: "tls-ca-file" of another CA fails it."""
+        """"tls-ca-file" of another CA on the command line fails the TLS session: at start, or at the first request
+        (radcli 1.5.2)."""
         need_apply_config(self.BACKEND)
         b = self.start_server("tls")
         conf = self.radcli_conf(b.ports.get("tls"), "tls")
         p = exchange(self.BACKEND, conf, REQUEST, ["radius_timeout=2"])
         self.assertEqual(reply_pairs(p).get("6"), "ACK", p)
+        if tls_at_first_request(self.BACKEND):
+            self.tls_request_error(conf, ["tls-ca-file=" + self.tls_ca("other").cert],
+                                   "error in certificate verification|error in handshake")
+            return
         p = exchange(self.BACKEND, conf, REQUEST, ["tls-ca-file=" + self.tls_ca("other").cert])
         self.assertEqual((p.returncode, reply_pairs(p)), (255, None), p)
         self.assertIn(b"Applying the command line options failed.", p.stderr)
@@ -566,8 +591,26 @@ class RadiusTests(FailedLogin):
             self.assertRegex(err[:failed], r"radmavis\[\d+\]: radcli: .*(" + reason + ")")
         return err
 
+    def tls_request_error(self, conf, options, reason):
+        """The TLS connection of radcli 1.5.2 fails at the first request: the answer is a backend error (ERR).
+
+        stderr has the radcli reason (LOG_PERROR only). The backend exits at the end of its input.
+        """
+        p = exchange(self.BACKEND, conf, REQUEST, options)
+        final = p.stdout.decode(errors="replace").endswith("\n=%s\n" % MAVIS_FINAL)
+        self.assertEqual((p.returncode, (reply_pairs(p) or {}).get("6"), final), (255, "ERR", True), p)
+        if log_perror():
+            self.assertRegex(p.stderr.decode(errors="replace"), r"radmavis\[\d+\]: radcli: .*(" + reason + ")")
+
+    def tls_start_error(self, conf, reason):
+        """radcli before 1.5.2 connects when it reads the configuration, so the backend exits at start."""
+        if tls_at_first_request(self.BACKEND):
+            self.tls_request_error(conf, [], reason)
+        else:
+            self.radcli_start_error(conf, reason)
+
     def test_tls_server_not_trusted(self):
-        """radcli does the TLS handshake when it reads its configuration: without trust in B, the backend exits.
+        """Without trust in B, the TLS handshake of radcli fails: the backend exits, or answers ERR (radcli 1.5.2).
 
         Through A, such a login waits until A closes the connection, so the
         backend runs here without A.
@@ -576,15 +619,15 @@ class RadiusTests(FailedLogin):
         port = b.ports.get("tls")
         p = exchange(self.BACKEND, self.radcli_conf(port, "tls"), REQUEST)
         self.assertEqual(reply_pairs(p).get("6"), "ACK", p)
-        self.radcli_start_error(self.radcli_conf(port, "tls", trust=self.tls_ca("other")),
-                                "error in certificate verification|error in handshake")
+        self.tls_start_error(self.radcli_conf(port, "tls", trust=self.tls_ca("other")),
+                             "error in certificate verification|error in handshake")
 
     def test_tls_server_down(self):
-        """The backend fails to start when it cannot connect to B."""
+        """The backend cannot connect to B: it fails to start, or answers ERR (radcli 1.5.2)."""
         b = self.start_server("tls", check=False)
         conf = self.radcli_conf(b.ports.get("tls"), "tls")
         self.assertEqual(b.stop(remove=False), [])
-        self.radcli_start_error(conf, "cannot connect to")
+        self.tls_start_error(conf, "cannot connect to")
 
     def test_config_file_error(self):
         """An unknown configuration keyword fails before TLS starts."""

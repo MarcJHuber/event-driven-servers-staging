@@ -2262,19 +2262,22 @@ class EnableAfterCacheExpiry(DaemonTestCase):
         stub.set(users={name: {"password": "pw", "profile": profile} for name, profile in users.items()})
         # alice and bob: the waiting session made the user from a MAVIS answer; carol: two waiting sessions took the
         # user from the cache, the first one ends before the second one goes on
+        waiting = {}
         for name in users:
-            with self.subTest(user=name), d.connect() as c, d.connect() as c2:
-                if name == "carol":
-                    self.assertEqual(self.connect(daemon=d).enable("enablepw", user=name).status_name, "PASS")
-                before = stub.count(type="INFO", user=name)
-                sessions = [conn.session() for conn in ((c, c2) if name == "carol" else (c,))]
-                for s in sessions:
-                    first = s.start(user=name, authen_type=tacacs.AUTHEN_TYPE_ASCII, service=tacacs.AUTHEN_SVC_ENABLE,
-                                    priv_lvl=15)
-                    self.assertEqual(first.status_name, "GETPASS")
-                self.assertEqual(stub.count(type="INFO", user=name), before + (name != "carol"))
-                before = stub.count(type="INFO", user=name)
-                time.sleep(12)
+            if name == "carol":
+                self.assertEqual(self.connect(daemon=d).enable("enablepw", user=name).status_name, "PASS")
+            before = stub.count(type="INFO", user=name)
+            sessions = [self.connect(daemon=d).session() for _ in range(2 if name == "carol" else 1)]
+            for s in sessions:
+                first = s.start(user=name, authen_type=tacacs.AUTHEN_TYPE_ASCII, service=tacacs.AUTHEN_SVC_ENABLE,
+                                priv_lvl=15)
+                self.assertEqual(first.status_name, "GETPASS", name)
+            self.assertEqual(stub.count(type="INFO", user=name), before + (name != "carol"), name)
+            waiting[name] = sessions, stub.count(type="INFO", user=name)
+        # one pause for all users: each cache entry is older than the pause
+        time.sleep(12)
+        for name, (sessions, before) in waiting.items():
+            with self.subTest(user=name):
                 for s in sessions:
                     self.assertEqual(s.cont("enablepw").status_name, "PASS")
                 # the session went on with its user, without a new request

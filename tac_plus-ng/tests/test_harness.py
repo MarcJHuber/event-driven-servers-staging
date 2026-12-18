@@ -220,8 +220,10 @@ class Harness(DaemonTestCase):
 
     def test_harness_detects_socket_held(self):
         d = self.start()
+        worker = self.only_worker(d)
+        # the worker closes the connection of start() after the client: a Baseline before that counts it
+        self.assertTrue(poll(lambda: detect.tcp_sockets(worker) == 0, 5), daemon.tcp_fds(worker))
         base = detect.Baseline(d)
-        self.only_worker(d)
         c = d.connect()
         self.addCleanup(c.close)
         self.assertTrue(c.pap("alice", "alicepw").ok)
@@ -242,6 +244,29 @@ class Harness(DaemonTestCase):
         self.assertEqual(len(first.shutdown()), 1, "lost at shutdown")
         second.check()
         self.assertEqual(detect.Baseline(d, since=second).marker(), [], "reported twice")
+
+    @unittest.skipUnless(LINUX, "process discovery needs /proc")
+    def test_harness_descendants_without_children_files(self):
+        """Without children files (no CONFIG_PROC_CHILDREN), descendants() reads all of /proc once and finds the same tree."""
+        body = POLICY + """
+	mavis module = external {
+		exec = %s sleep 3600
+		childs min = 2
+		childs max = 2
+	}
+""" % shutil.which("sleep")
+        d = self.start(body)
+        self.only_worker(d)
+        tree = poll(lambda: len(d.descendants()) >= 3 and d.descendants(), 5)
+        self.assertTrue(tree, "expected a worker and two MAVIS children, got %s" % d.descendants())
+        scans, scan = [], daemon.all_processes
+
+        def counted():
+            scans.append(1)
+            return scan()
+        with mock.patch.object(daemon, "PROC_CHILDREN", False), mock.patch.object(daemon, "all_processes", counted):
+            self.assertEqual(d.descendants(), tree)
+        self.assertEqual(len(scans), 1)
 
     def test_harness_teardown_kills_detached_processes(self):
         """Workers setsid() and spawn MAVIS children: all must be gone after stop()."""
@@ -1240,6 +1265,103 @@ class BsdListeners(unittest.TestCase):
         self.assertEqual(daemon.netstat_udp(rows, "0:0:0:0:0:0:0:1", 1812), [(None, 0)])
         self.assertEqual(daemon.netstat_udp(rows, "fe80::1", 1812), [(None, 0)])
         self.assertEqual(daemon.netstat_udp(rows, "127.0.0.3", 1812), [])
+
+
+@unittest.skipUnless(LINUX, "process state from /proc")
+class Children(unittest.TestCase):
+    """children() finds the same processes as a look at every process of /proc."""
+
+    def child_of_a_thread(self):
+        """A second thread starts a child and waits: (the thread, its task directory, a release event, the child)."""
+        started, done, procs = threading.Event(), threading.Event(), []
+
+        def start_child():
+            procs.append(subprocess.Popen(["sleep", "30"]))
+            started.set()
+            done.wait(30)
+        t = threading.Thread(target=start_child)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(done.set)
+        self.assertTrue(started.wait(10))
+        self.addCleanup(procs[0].wait)
+        self.addCleanup(procs[0].kill)
+        return t, "/proc/%d/task/%d" % (os.getpid(), t.native_id), done, procs[0]
+
+    def test_child_of_a_thread(self):
+        """Each thread has its own children file: a child that a second thread started is in the file of that thread."""
+        _, _, _, child = self.child_of_a_thread()
+        found = daemon.children(os.getpid())
+        self.assertIn(child.pid, found)
+        scan = {p: st for p, st in daemon.all_processes().items() if st[1] == os.getpid()}
+        self.assertEqual(found.keys(), scan.keys())
+
+    @unittest.skipUnless(daemon.PROC_CHILDREN, "a kernel without children files")
+    def test_thread_that_exits_during_the_read(self):
+        """A thread exits after its file was opened: its child moves to the main thread and is still found."""
+        t, task, done, child = self.child_of_a_thread()
+
+        def open_then_exit(path, *args, **kw):
+            f = open(path, *args, **kw)
+            if path == task + "/children":
+                done.set()
+                t.join()
+                self.assertTrue(poll(lambda: not os.path.exists(task), 5), "the thread did not exit")
+            return f
+        with mock.patch.object(daemon, "open", open_then_exit, create=True):
+            found = daemon.children(os.getpid())
+        self.assertIn(child.pid, found)
+
+    @unittest.skipUnless(daemon.PROC_CHILDREN, "a kernel without children files")
+    def test_child_that_exits_during_the_read(self):
+        """A child ends after the read gave its pid: the kernel can then leave out the next child (proc_tid_children(5))."""
+        kids = [subprocess.Popen(["sleep", "30"]) for _ in range(3)]
+        for k in kids:
+            self.addCleanup(k.wait)
+            self.addCleanup(k.kill)
+        main = "/proc/%d/task/%d/children" % (os.getpid(), threading.main_thread().native_id)
+
+        class SplitRead:
+            """Reads the pid of the first child, ends that child, then reads the rest."""
+
+            def __init__(self, path):
+                self.fd = os.open(path, os.O_RDONLY)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                os.close(self.fd)
+
+            def read(self):
+                data = os.read(self.fd, len("%d " % kids[0].pid))
+                kids[0].kill()
+                kids[0].wait()
+                while chunk := os.read(self.fd, 4096):
+                    data += chunk
+                return data.decode()
+
+        def open_split(path, *args, **kw):
+            return SplitRead(path) if path == main else open(path, *args, **kw)
+        with mock.patch.object(daemon, "open", open_split, create=True):
+            found = daemon.children(os.getpid())
+        self.assertLessEqual({kids[1].pid, kids[2].pid}, found.keys())
+
+    @unittest.skipUnless(daemon.PROC_CHILDREN, "a kernel without children files")
+    def test_task_directory_that_cannot_be_read(self):
+        """An error on the task directory of a live process: children() reads all processes, it does not give none."""
+        child = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        task, listdir = "/proc/%d/task" % os.getpid(), os.listdir
+
+        def denied(path):
+            if path == task:
+                raise PermissionError("no access to " + path)
+            return listdir(path)
+        with mock.patch.object(daemon.os, "listdir", denied):
+            found = daemon.children(os.getpid())
+        self.assertIn(child.pid, found)
 
 
 @unittest.skipUnless(LINUX, "process state from /proc")

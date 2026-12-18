@@ -60,7 +60,7 @@ unconfined: restart it after the profile is loaded again
 The VRF tests (test_vrf.py) make a VRF device in a user and network
 namespace of their own, with "unshare" (util-linux) and "ip" (iproute2);
 no root is needed. Where the kernel does not allow that, they are skipped.
-On Ubuntu 24.04, AppArmor blocks unprivileged user namespaces. The
+On Ubuntu 24.04 and later, AppArmor blocks unprivileged user namespaces. The
 setting applies to the whole host until a reboot, so set it back after
 the tests:
 

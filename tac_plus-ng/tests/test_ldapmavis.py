@@ -39,7 +39,7 @@ import unittest.mock
 import urllib.parse
 from typing import ClassVar
 
-from tactest import LINUX, DaemonTestCase, Stub, config, ipv6_available, prefix, tls
+from tactest import LINUX, DaemonTestCase, Stub, concurrently, config, ipv6_available, prefix, tls
 from tactest.daemon import features, free_port, sanitizer_env, sanitizers
 from test_tac_plus import MAVIS_BACKEND, TAC_PLUS
 
@@ -1604,12 +1604,18 @@ class LdapHarness:
         with open(self.stderr_log, errors="replace") as f:
             return "stderr of the back-end:\n" + f.read()
 
-    def assert_login(self, d, status):
-        """alice gets status; the fallback-only user can log in only if it is the backend error (FAIL)."""
-        self.assertEqual(self.login(d), status, self.backend_stderr())
+    def logins(self, d):
+        """The status of alice and of the fallback-only user, for assert_logins()."""
+        alice = self.login(d)
         with d.connect() as c:
-            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS" if status == "FAIL" else "FAIL",
-                             self.backend_stderr())
+            return alice, c.pap("rescue", "rescuepw").status_name
+
+    def assert_logins(self, statuses, status):
+        """alice gets status; the fallback-only user can log in only if it is the backend error (FAIL)."""
+        self.assertEqual(statuses, (status, "PASS" if status == "FAIL" else "FAIL"), self.backend_stderr())
+
+    def assert_login(self, d, status):
+        self.assert_logins(self.logins(d), status)
 
 
 class LdapTests(LdapHarness):
@@ -2186,19 +2192,22 @@ member: cn=xylophone,ou=groups,$base
             expired = c.pap("zed", "zedpw")
         # the result of an expired password; it does not depend on the format
         self.assertEqual((expired.status_name, expired.server_msg), ("FAIL", "Password has expired.\n"), expired)
-        for uid, value, t in valid:
-            with self.subTest(uid=uid, value=value), d.connect() as c:
+        def login(user):
+            uid, ascii_login = user
+            with d.connect() as c:
+                # the expiry message comes only with an ASCII login
+                return c.ascii_login(uid, uid + "pw") if ascii_login else c.pap(uid, uid + "pw")
+
+        replies = concurrently(login, [(uid, t >= now) for uid, _, t in valid] + [(uid, False) for uid, *_ in shadow])
+        for (uid, value, t), r in zip(valid, replies):
+            with self.subTest(uid=uid, value=value):
                 if t < now:
-                    r = c.pap(uid, uid + "pw")
                     self.assertEqual((r.status_name, r.server_msg), (expired.status_name, expired.server_msg), r)
                 else:
-                    # the expiry message comes only with an ASCII login
-                    r = c.ascii_login(uid, uid + "pw")
                     told = self.TELLS_EXPIRY and t < now + 3 * DAY
                     self.assertEqual((r.status_name, r.server_msg), ("PASS", f"expires {t}\n" if told else ""), r)
-        for uid, _, _, is_expired in shadow:
-            with self.subTest(uid=uid), d.connect() as c:
-                r = c.pap(uid, uid + "pw")
+        for (uid, _, _, is_expired), r in zip(shadow, replies[len(valid):]):
+            with self.subTest(uid=uid):
                 self.assertEqual((r.status_name, r.server_msg),
                                  (expired.status_name, expired.server_msg) if is_expired else ("PASS", ""), r)
         with d.connect() as c:
@@ -2239,9 +2248,14 @@ member: cn=xylophone,ou=groups,$base
                                            printable(dn.encode()[:1024]) + "..." * (len(dn.encode()) > 1024))
                     for value, dn in zip(malformed, dns)]
         self.assertEqual(sorted(line for line in lines if line.startswith("krbPasswordExpiration ")), sorted(expected))
-        for i, value in enumerate(malformed):
-            with self.subTest(value=value, password="wrong"), d.connect() as c:
-                self.assertEqual(c.pap(f"bad{i}", "wrong").status_name, "FAIL")
+        def wrong_password(i):
+            with d.connect() as c:
+                return c.pap(f"bad{i}", "wrong")
+
+        replies = concurrently(wrong_password, range(len(malformed)))
+        for value, r in zip(malformed, replies):
+            with self.subTest(value=value, password="wrong"):
+                self.assertEqual(r.status_name, "FAIL")
         # no backend error: the fallback-only user cannot log in
         with d.connect() as c:
             self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
@@ -4179,17 +4193,22 @@ class LdapPerl(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTest
     def test_server_certificate_name_is_checked(self):
         """ldaps:// and StartTLS: the back-end checks the CA and the name of the server certificate, with a line on
         stderr for a failed check; cafile and capath name the CA."""
+        cases = []
         for starttls in (False, True):
             for case, slapd, options, passes, text in self.certificate_cases(starttls):
-                with self.subTest(starttls=starttls, case=case):
-                    self.stderr_log = self.scratch_file(f"verify-{starttls}-{case}.log", "")
-                    env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "TLS_OPTIONS": options}
-                    module = self.module(slapd.url, setenv(env))
-                    d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
-                    self.assert_login(d, "PASS" if passes else "FAIL")
-                    with open(self.stderr_log, errors="replace") as f:
-                        if text:
-                            self.assertIn(text, f.read())
+                self.stderr_log = self.scratch_file(f"verify-{starttls}-{case}.log", "")
+                env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "TLS_OPTIONS": options}
+                module = self.module(slapd.url, setenv(env))
+                d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+                cases.append((starttls, case, d, self.stderr_log, passes, text))
+        for (starttls, case, _, log, passes, text), statuses in zip(
+                cases, concurrently(lambda case: self.logins(case[2]), cases)):
+            with self.subTest(starttls=starttls, case=case):
+                self.stderr_log = log
+                self.assert_logins(statuses, "PASS" if passes else "FAIL")
+                with open(self.stderr_log, errors="replace") as f:
+                    if text:
+                        self.assertIn(text, f.read())
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_tls_handshake_over_a_second_boundary(self):
@@ -4791,15 +4810,18 @@ class LdapPerlOldStartTls(LdapPerlOldCase):
 
         A failed check is a backend error with a line on stderr; "verify => 'none'" in TLS_OPTIONS turns it off.
         """
+        cases = []
         for starttls in (False, True):
             for case, slapd, options, passes, text in self.certificate_cases(starttls):
-                with self.subTest(starttls=starttls, case=case):
-                    log = self.scratch_file(f"verify-{starttls}-{case}.log", "")
-                    d = self.start(slapd.url, log, TLS_OPTIONS=options)
-                    self.assert_login(d, "PASS" if passes else "FAIL")
-                    with open(log, errors="replace") as f:
-                        if text:
-                            self.assertIn(text, f.read())
+                log = self.scratch_file(f"verify-{starttls}-{case}.log", "")
+                cases.append((starttls, case, self.start(slapd.url, log, TLS_OPTIONS=options), log, passes, text))
+        for (starttls, case, _, log, passes, text), statuses in zip(
+                cases, concurrently(lambda case: self.logins(case[2]), cases)):
+            with self.subTest(starttls=starttls, case=case):
+                self.assert_logins(statuses, "PASS" if passes else "FAIL")
+                with open(log, errors="replace") as f:
+                    if text:
+                        self.assertIn(text, f.read())
 
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_password_change_server_certificate(self):

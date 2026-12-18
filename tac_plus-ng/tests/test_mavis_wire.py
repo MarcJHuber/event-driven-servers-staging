@@ -17,8 +17,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from tactest import (LINUX, DaemonTestCase, Stub, Syslog, detect, needs_loopback_net, needs_syslog, prefix,
-                     syslog_outside, tacacs)
+from tactest import (LINUX, DaemonTestCase, Stub, Syslog, concurrently, detect, needs_loopback_net, needs_syslog,
+                     prefix, syslog_outside, tacacs)
 from tactest.daemon import sanitizer_env, sanitizers
 import test_mavis
 from test_mavis import BACKEND, PERMIT, worker_leaks
@@ -188,13 +188,16 @@ class MalformedAnswer(DaemonTestCase):
 """, check=check)
 
     def check(self, module, mode, forms):
-        for form in forms:
+        def requests(d):
+            with d.connect() as c:
+                pap = c.pap("alice", "pw").status_name
+            with d.connect(source="127.0.10.1") as c:
+                return pap, c.author("alice", ["service=shell", "cmd="], authen_method=5).status_name
+
+        daemons = [self.start(module, mode, form) for form in forms]
+        for form, statuses in zip(forms, concurrently(requests, daemons)):
             with self.subTest(form=form):
-                d = self.start(module, mode, form)
-                with d.connect() as c:
-                    self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
-                r = d.connect(source="127.0.10.1").author("alice", ["service=shell", "cmd="], authen_method=5)
-                self.assertEqual(r.status_name, "FAIL")
+                self.assertEqual(statuses, ("FAIL", "FAIL"))
 
     def test_external(self):
         self.check("external", "plain",
@@ -1532,15 +1535,25 @@ class MalformedRemoteAnswer(DaemonTestCase):
 	}
 """)
 
-    def assert_answer(self, d, status):
+    @staticmethod
+    def answer(d):
+        """The PAP status of alice and the seconds it took."""
         with d.connect() as c:
             start = time.monotonic()
-            self.assertEqual(c.pap("alice", "pw").status_name, status)
-        # used or refused at once (a failed PAP waits 1 s); a reply without a known serial waits for the timeout (5 s)
-        self.assertLess(time.monotonic() - start, 3.5)
+            return c.pap("alice", "pw").status_name, time.monotonic() - start
+
+    def assert_answers(self, cases):
+        """cases: (subtest name, daemon, status); the requests go at the same time."""
+        for (name, _, status), (got, seconds) in zip(cases, concurrently(lambda case: self.answer(case[1]), cases)):
+            with self.subTest(reply=name):
+                self.assertEqual(got, status)
+                # used or refused at once (a failed PAP waits 1 s); a reply without a known serial waits for the
+                # timeout (5 s)
+                self.assertLess(seconds, 3.5)
 
     def test_truncated_reply(self):
         other = b'1 "cn=other,dc=example"\n'
+        cases = []
         for name, kw, status in (("whole", {"last_line": other}, "PASS"),
                                  ("no final LF", {"last_line": b'1 "cn=blocked,dc=example"'}, "FAIL"),
                                  ("NUL", {"last_line": other + b"\0ignored\n"}, "FAIL"),
@@ -1550,8 +1563,8 @@ class MalformedRemoteAnswer(DaemonTestCase):
                                  ("zero-padded serial, NUL",
                                   {"last_line": other + b"48 x\0y\n", "serial_line": b"021 %s\n"}, "FAIL"),
                                  ("byte above 0x7F", {"last_line": other + b"\xb9 x\n"}, "FAIL")):
-            with self.subTest(reply=name):
-                self.assert_answer(self.remote_daemon(self.peer(**kw)), status)
+            cases.append((name, self.remote_daemon(self.peer(**kw)), status))
+        self.assert_answers(cases)
 
     @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
     @unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
@@ -1560,13 +1573,11 @@ class MalformedRemoteAnswer(DaemonTestCase):
         """With blowfish, only the padding of av_send() may follow the NUL of the text."""
         key = b"tactest"
         other = b'1 "cn=other,dc=example"\n'
-        for n in range(8):
-            with self.subTest(reply="whole", block_end=n):
-                port = self.peer(other, key=key, block_end=n)
-                self.assert_answer(self.remote_daemon(port, key), "PASS")
-        with self.subTest(reply="whole lines after a NUL"):
-            port = self.peer(other + b'\0\n1 "cn=blocked,dc=example"\n', key=key)
-            self.assert_answer(self.remote_daemon(port, key), "FAIL")
+        cases = [(f"whole, block end {n}", self.remote_daemon(self.peer(other, key=key, block_end=n), key), "PASS")
+                 for n in range(8)]
+        port = self.peer(other + b'\0\n1 "cn=blocked,dc=example"\n', key=key)
+        cases.append(("whole lines after a NUL", self.remote_daemon(port, key), "FAIL"))
+        self.assert_answers(cases)
 
     def test_sync_reply_without_a_final_lf(self):
         """mavistest calls the remote module without an event loop: a reply with "6 ACK" and no final LF is refused."""

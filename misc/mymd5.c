@@ -106,8 +106,7 @@ static u_char PADDING[64] = {
 
 /* MD5 initialization. Begins an MD5 operation, writing a new context.
  */
-void myMD5Init(context)
-myMD5_CTX *context;		/* context */
+void myMD5Init(myMD5_CTX *context)
 {
     context->count[0] = context->count[1] = 0;
     /* Load magic initialization constants.
@@ -122,10 +121,7 @@ myMD5_CTX *context;		/* context */
    operation, processing another message block, and updating the
    context.
  */
-void myMD5Update(context, input, inputLen)
-myMD5_CTX *context;		/* context */
-void *input;			/* input block */
-size_t inputLen;		/* length of input block */
+void myMD5Update(myMD5_CTX *context, void *input, size_t inputLen)
 {
     u_int index;
     size_t i, partLen;
@@ -161,9 +157,7 @@ size_t inputLen;		/* length of input block */
 /* MD5 finalization. Ends an MD5 message-digest operation, writing the
    the message digest and zeroizing the context.
  */
-void myMD5Final(digest, context)
-u_char digest[16];		/* message digest */
-myMD5_CTX *context;		/* context */
+void myMD5Final(u_char digest[16], myMD5_CTX *context)
 {
     u_char bits[8];
     u_int index;
@@ -191,9 +185,7 @@ myMD5_CTX *context;		/* context */
 
 /* MD5 basic transformation. Transforms state based on block.
  */
-static void myMD5Transform(state, block)
-u_int state[4];
-u_char block[64];
+static void myMD5Transform(u_int state[4], u_char block[64])
 {
     u_int a = state[0], b = state[1], c = state[2], d = state[3], x[16];
 
@@ -284,10 +276,7 @@ u_char block[64];
 /* Encodes input (u_int) into output (u_char). Assumes len is
    a multiple of 4.
  */
-static void Encode(output, input, len)
-u_char *output;
-u_int *input;
-u_int len;
+static void Encode(u_char *output, u_int *input, u_int len)
 {
     u_int i, j;
 
@@ -302,10 +291,7 @@ u_int len;
 /* Decodes input (u_char) into output (u_int). Assumes len is
    a multiple of 4.
  */
-static void Decode(output, input, len)
-u_int *output;
-u_char *input;
-u_int len;
+static void Decode(u_int *output, u_char *input, u_int len)
 {
     u_int i, j;
 

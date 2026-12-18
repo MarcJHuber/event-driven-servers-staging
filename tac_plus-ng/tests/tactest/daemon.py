@@ -486,6 +486,44 @@ def all_processes():
     return out
 
 
+# a kernel without CONFIG_PROC_CHILDREN has no children files: then children() reads the stat file of every process
+PROC_CHILDREN = LINUX and os.path.exists("/proc/%d/task/%d/children" % (os.getpid(), os.getpid()))
+
+
+def children(pid, procs=None):
+    """{pid: proc_stat()} of the children of pid that are not gone (Linux); procs: an all_processes() to use for it."""
+    if PROC_CHILDREN:
+        found = children_files(pid)
+        if found is not None:
+            return found
+    return {p: st for p, st in (all_processes() if procs is None else procs).items() if st[1] == pid}
+
+
+def children_files(pid):
+    """children() from the children file of each thread of pid; None if a file cannot be read or a child or thread exited.
+
+    The files are reliable only while no child and no thread of pid exits (proc_tid_children(5)).
+    """
+    pids = []
+    try:
+        tasks = os.listdir("/proc/%d/task" % pid)
+        for tid in tasks:
+            with open("/proc/%d/task/%s/children" % (pid, tid)) as f:
+                pids += [int(p) for p in f.read().split()]
+        threads = os.listdir("/proc/%d/task" % pid)
+    except OSError:
+        return None
+    if not set(threads).issuperset(tasks):
+        return None
+    out = {}
+    for p in pids:
+        st = proc_stat(p)
+        if not st or st[1] != pid:
+            return None
+        out[p] = st
+    return out
+
+
 def tcp_table(pid):
     """{socket inode: (local port, state)} of the network namespace of pid."""
     out = {}
@@ -1025,12 +1063,13 @@ class Daemon:
         """{pid: starttime} of all live descendants of the master (Linux only)."""
         if not LINUX or self.proc is None:
             return {}
-        procs = all_processes()
-        out, todo = {}, [self.pid]
+        # without children files, one look at every process serves the whole tree
+        procs = None if PROC_CHILDREN else all_processes()
+        out, seen, todo = {}, set(), [self.pid]
         while todo:
-            parent = todo.pop()
-            for pid, (state, ppid, start, _) in procs.items():
-                if ppid == parent and pid not in out:
+            for pid, (state, _, start, _) in children(todo.pop(), procs).items():
+                if pid not in seen:
+                    seen.add(pid)
                     if state not in ("Z", "X"):
                         out[pid] = start
                     todo.append(pid)
@@ -1046,8 +1085,8 @@ class Daemon:
             return {}
         exe = os.path.realpath(binary(self.program))
         out = {}
-        for pid, st in all_processes().items():
-            if st[1] == self.pid and st[0] not in ("Z", "X"):
+        for pid, st in children(self.pid).items():
+            if st[0] not in ("Z", "X"):
                 try:
                     if os.path.realpath("/proc/%d/exe" % pid) == exe:
                         out[pid] = st[2]
