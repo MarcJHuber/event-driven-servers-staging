@@ -38,9 +38,22 @@ void cleanup_control_ssl_error(struct context *ctx, int cur)
     cleanup_control(ctx, cur);
 }
 
+#ifdef WITH_SSL
+/* an upload whose data connection ends before the TLS handshake got no data: it is not complete */
+static void ssl_upload_unfinished(struct context *ctx)
+{
+    if (ctx->ssl_d && !SSL_is_init_finished(ctx->ssl_d) && ctx->ffn > -1 && !ctx->outgoing_data) {
+	cleanup_file(ctx, ctx->ffn);
+	ftp_log(ctx, LOG_TRANSFER, "i");
+	reply(ctx, MSG_451_Transfer_incomplete);
+    }
+}
+#endif
+
 void cleanup_data_ssl_error(struct context *ctx, int cur)
 {
 #ifdef WITH_SSL
+    ssl_upload_unfinished(ctx);
     if (ctx->ssl_d) {
 	SSL_free(ctx->ssl_d);
 	ctx->ssl_d = NULL;
@@ -68,7 +81,9 @@ static void ssl_cleanup_control(struct context *ctx, int cur __attribute__((unus
 {
     Debug((DEBUG_PROC, "ssl_cleanup_control\n"));
 
-    if (io_SSL_shutdown(ctx->ssl_c, ctx->io, ctx->cfn, (void *) ssl_cleanup_control) < 0 && errno == EAGAIN)
+    /* no shutdown for a handshake that did not complete */
+    if (SSL_is_init_finished(ctx->ssl_c)
+	&& io_SSL_shutdown(ctx->ssl_c, ctx->io, ctx->cfn, (void *) ssl_cleanup_control) < 0 && errno == EAGAIN)
 	return;
 
     SSL_free(ctx->ssl_c);
@@ -80,7 +95,8 @@ static void ssl_cleanup_data(struct context *ctx, int cur __attribute__((unused)
 {
     Debug((DEBUG_PROC, "ssl_cleanup_data\n"));
 
-    if (io_SSL_shutdown(ctx->ssl_d, ctx->io, ctx->dfn, (void *) ssl_cleanup_data) < 0 && errno == EAGAIN)
+    if (SSL_is_init_finished(ctx->ssl_d)
+	&& io_SSL_shutdown(ctx->ssl_d, ctx->io, ctx->dfn, (void *) ssl_cleanup_data) < 0 && errno == EAGAIN)
 	return;
 
     SSL_free(ctx->ssl_d);
@@ -169,6 +185,9 @@ static void cleanup_zstream(struct context *ctx)
 
 void cleanup_data(struct context *ctx, int cur __attribute__((unused)))
 {
+#ifdef WITH_SSL
+    ssl_upload_unfinished(ctx);
+#endif
     int ffn = ctx->ffn;
     int outgoing_data = ctx->outgoing_data;
 

@@ -131,6 +131,10 @@ void accept_control_raw(int s, struct scm_data_accept *sd)
 
     set_proctitle(die_when_idle ? ACCEPT_NEVER : ACCEPT_YES);
 
+    /* before the TLS handshake: a failed handshake frees ctx */
+    ftp_log(ctx, LOG_EVENT, "login");
+    ctx->login_logged = 1;
+
 #ifdef WITH_SSL
     if (sd->tls_versions) {
 	ctx->use_tls_c = ctx->use_tls_d = 1;
@@ -146,9 +150,6 @@ void accept_control_raw(int s, struct scm_data_accept *sd)
 #else				/* WITH_SSL */
     print_banner(ctx);
 #endif				/* WITH_SSL */
-
-    ftp_log(ctx, LOG_EVENT, "login");
-    ctx->login_logged = 1;
 
     DebugOut(DEBUG_NET);
 }
