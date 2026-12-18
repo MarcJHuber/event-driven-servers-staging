@@ -600,7 +600,6 @@ static int fork_ctx(mavis_ctx *mcx)
 
     switch ((ctxpid = io_child_fork(NULL, NULL))) {
     case 0:
-	signal(SIGCHLD, SIG_DFL);
 	close(fi[1]);
 	close(fo[0]);
 	close(fe[0]);
