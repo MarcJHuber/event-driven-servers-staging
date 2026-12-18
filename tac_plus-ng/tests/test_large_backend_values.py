@@ -131,6 +131,14 @@ class LargeBackendValues(Backend, DaemonTestCase):
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
 
+    def test_auth_module_with_a_large_certificate_subject(self):
+        """The auth module copied the certificate subjects of the back-end into a stack buffer of their size."""
+        auth = "\tmavis module = auth {\n\t\tauthmode = cert\n\t\tscript in { set $$CERTSUBJ = \"CN=alice\" }\n\t}\n"
+        # no RESULT: the auth module checks the subject, then the password
+        d = self.backend_daemon({"*": {"6": None, "36": "pw", "45": "CN=" + "o" * SIZE}}, before=auth)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+
 
 @unittest.skipUnless(os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK), "no tac_plus in the installation under test")
 class LargeBackendValuesTacPlus(Backend, DaemonTestCase):
