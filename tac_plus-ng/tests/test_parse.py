@@ -854,6 +854,42 @@ class PosixRegexSize(unittest.TestCase):
                 self.assertEqual(code, 0, out[-2000:])
 
 
+class ScriptKeyword(unittest.TestCase):
+    """A realm "script" with "{", "=" or a name after it, also with tokens of an alias or at the end of an included file."""
+
+    HEAD = "id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n"
+
+    def assert_parses(self, body, **files):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                with open(os.path.join(tmp, name), "w") as f:
+                    f.write(text)
+            path = os.path.join(tmp, "main.cfg")
+            with open(path, "w") as f:
+                f.write(self.HEAD + body.replace("$TMP", tmp) + "}\n")
+            code, out = check(path)
+            self.assertEqual(sanitizer_findings(out), [], out)
+            self.assertEqual(code, 0, out)
+
+    def test_forms(self):
+        for body in ("\tscript { permit }\n", "\tacl a { permit }\n\tscript = a\n", "\tscript a { permit }\n"):
+            with self.subTest(body=body):
+                self.assert_parses(body)
+
+    def test_forms_with_an_alias(self):
+        for alias, use in (("script { permit }", "p"),
+                           ("script a", "p { permit }"),
+                           ("script", "p a { permit }"),
+                           ("{ permit }", "script p"),
+                           ("a", "script p { permit }"),
+                           ("script =", "acl a { permit }\n\tp a")):
+            with self.subTest(alias=alias, use=use):
+                self.assert_parses("\talias p { %s }\n\t%s\n" % (alias, use))
+
+    def test_script_at_the_end_of_an_included_file(self):
+        self.assert_parses("\tinclude = $TMP/inc.cfg\n\t{ permit }\n", **{"inc.cfg": "\tscript"})
+
+
 class OwnConfigs(unittest.TestCase):
     def test_good_configs_parse(self):
         good = sorted(glob.glob(os.path.join(CONFIGS, "good-*.cfg")))

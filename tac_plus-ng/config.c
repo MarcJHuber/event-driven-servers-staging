@@ -122,6 +122,8 @@ static void parse_profile_attr(struct sym *, tac_profile *, tac_realm *, tac_use
 static void parse_user_attr(struct sym *, tac_user *);
 static void parse_endpoint_attr(struct sym *, tac_user *);
 static void parse_tac_acl(struct sym *, tac_realm *);
+static void parse_tac_acl_named(struct sym *, tac_realm *);
+static void tac_script_parse_value(struct sym *, struct mavis_action **, mem_t *, tac_realm *, tac_user *);
 static void parse_rewrite(struct sym *, tac_realm *);
 static void parse_member(struct sym *, tac_groups **, mem_t *, tac_realm *);
 static void parse_dacl(struct sym *, tac_realm *);
@@ -2548,16 +2550,14 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    r->skip_parent_script = parse_bistate(sym);
 	    r->default_host->skip_parent_script = r->skip_parent_script;
 	    continue;
-	case S_script:{
-		enum token next_code = sym_peek(sym);
-		if (next_code != S_equal && next_code != S_openbra) {
-		    // script <name> =
-		    parse_tac_acl(sym, r);
-		    continue;
-		}
-		// script = <name>
-		// script { <script> }
-	    }
+	case S_script:
+	    // script { <script> }, script = <name>, script <name> { <script> }
+	    sym_get(sym);
+	    if (sym->code == S_openbra || sym->code == S_equal)
+		tac_script_parse_value(sym, &r->default_host->action, r->default_host->mem, r, NULL);
+	    else
+		parse_tac_acl_named(sym, r);
+	    continue;
 	case S_anonenable:
 	case S_key:
 	case S_radius_key:
@@ -3316,9 +3316,9 @@ static void parse_profile(struct sym *sym, tac_realm *r, tac_profile *parent, ta
 
 static struct mavis_action *tac_script_parse_r(struct sym *, mem_t *, int, tac_realm *, tac_user *, int);
 
-void tac_script_parse(struct sym *sym, struct mavis_action **p, mem_t *mem, tac_realm *realm, tac_user *user)
+// sym is at the token after "script"
+static void tac_script_parse_value(struct sym *sym, struct mavis_action **p, mem_t *mem, tac_realm *realm, tac_user *user)
 {
-    sym_get(sym);
     while (*p)
 	p = &(*p)->n;
 
@@ -3340,6 +3340,12 @@ void tac_script_parse(struct sym *sym, struct mavis_action **p, mem_t *mem, tac_
     default:
 	parse_error_expect(sym, S_openbra, S_equal, S_unknown);
     }
+}
+
+void tac_script_parse(struct sym *sym, struct mavis_action **p, mem_t *mem, tac_realm *realm, tac_user *user)
+{
+    sym_get(sym);
+    tac_script_parse_value(sym, p, mem, realm, user);
 }
 
 static void parse_ruleset(struct sym *sym, tac_realm *realm)
@@ -6062,14 +6068,19 @@ enum token eval_tac_acl(tac_session *session, struct tac_acl *acl, enum token le
 // acl = <name> [(permit|deny)] { ... }
 static void parse_tac_acl(struct sym *sym, tac_realm *realm)
 {
-    struct tac_acl *a;
     sym_get(sym);
+    if (sym->code == S_equal)
+	sym_get(sym);
+    parse_tac_acl_named(sym, realm);
+}
+
+// sym is at the name of the ACL
+static void parse_tac_acl_named(struct sym *sym, tac_realm *realm)
+{
+    struct tac_acl *a;
 
     if (!realm->acltable)
 	realm->acltable = RB_tree_new(compare_name, NULL);
-
-    if (sym->code == S_equal)
-	sym_get(sym);
 
     a = tac_acl_lookup(sym->buf, realm);
     if (!a) {

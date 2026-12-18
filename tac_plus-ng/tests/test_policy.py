@@ -537,5 +537,37 @@ class Alias(PolicyTestCase):
         self.assertEqual(self.holds(), ["alias-with-a-long-token"])
 
 
+
+class RealmScriptFromAlias(DaemonTestCase):
+    """An alias with a whole realm script: the script of the alias runs for each request of the realm."""
+
+    # the condition is outside the alias: sym_normalize_cond_start() copies the text of the file, not of the alias
+    CONFIG = USER + """
+	acl blocked { if (cmd =~ "^reload") deny }
+	alias device_policy { script { acl blocked } }
+	device_policy
+""" + shell_profile([])
+
+    def test_script_of_the_alias_runs(self):
+        for cmd, status in (("show", "PASS_ADD"), ("reload", "FAIL")):
+            with self.subTest(cmd=cmd):
+                r = self.connect().author("alice", ["service=shell", "cmd=" + cmd])
+                self.assertEqual(r.status_name, status, r)
+
+
+class RegexMatchCaseScope(PolicyTestCase):
+    """The regex-match-case of a realm ends with the realm, also after a "script { ... }" of the realm."""
+
+    CONFIG = USER + """
+	regex-match-case = yes
+	realm other {
+		regex-match-case = no
+		script { permit }
+	}
+""" + shell_profile([("upper", 'user =~ "^ALICE"'), ("lower", 'user =~ "^alice"')])
+
+    def test_case_sensitive_after_the_realm(self):
+        self.assertEqual(self.holds(), ["lower"])
+
 if __name__ == "__main__":
     unittest.main()

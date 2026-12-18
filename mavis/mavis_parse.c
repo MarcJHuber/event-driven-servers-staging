@@ -861,13 +861,6 @@ void sym_get(struct sym *sym)
     }
 }
 
-enum token sym_peek(struct sym *sym)
-{
-    struct sym mysym = *sym;
-    sym_get(&mysym);
-    return mysym.code;
-}
-
 #ifdef WITH_IPC
 #include <sys/ipc.h>
 #include <sys/shm.h>
