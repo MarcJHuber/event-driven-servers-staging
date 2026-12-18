@@ -14,7 +14,8 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import GROUP_DB, LINUX, DaemonTestCase, Stub, config, crypto, features, prefix, run_with_group_db, sample
+from tactest import (GROUP_DB, LINUX, DaemonTestCase, Stub, config, cpu_seconds, crypto, features, prefix, run_with_group_db,
+                     sample)
 from tactest.daemon import parse_only, sanitizers
 from tactest.tacacs import (AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
                             VERSION_ONE, Packet)
@@ -1157,6 +1158,52 @@ class ProfileScriptFreed(TacPlusTestCase):
         self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"] * 3 + ["INFO"])
         (worker,) = d.workers().items()
         self.assertEqual([b for b in worker_leaks(self, d, worker) if re.search(r" in mavis_action_new ", b)], [])
+
+
+@unittest.skipUnless(LINUX, "CPU time from /proc")
+class ProfileTags(TacPlusTestCase):
+    """parse_tag() went through the whole tag list for each "tag" statement: N statements took N * N / 2 steps."""
+
+    CONFIG = None
+    LOGINS = 5
+
+    def test_parse_time_grows_linearly(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        (worker,) = d.workers()
+
+        def cpu(n):
+            # new users for each login: tac_plus answers a known user from its cache
+            users = {f"u{n}_{i}": {"password": "pw", "profile": "{ " + "tag=t " * n + "}"} for i in range(self.LOGINS)}
+            stub.set(users=users)
+            before = cpu_seconds(worker)
+            for user in users:
+                with d.connect() as c:
+                    self.assertEqual(c.pap(user, "pw").status_name, "PASS")
+            return cpu_seconds(worker) - before
+
+        # 20000 statements fit in 2 * MAX_INPUT_LINE_LEN bytes; 4 * N takes 16 times as long with N * N steps, else 4 to 6
+        small, large = cpu(5000), cpu(20000)
+        self.assertLess(large, 8 * small + 0.05, f"{small:.2f} s for 5000 tags, {large:.2f} s for 20000")
+
+
+class TemplateTags(TacPlusTestCase):
+    """The tags of a "template" group come before the later tags of the group: the first tag selects the group."""
+
+    CONFIG = """
+	group = ro { }
+	group = rw { service = shell { default command = permit } }
+	group = base { tag = rw }
+	group = g {
+		template = base
+		tag = ro
+		member = ro/rw
+	}
+	user = alice { member = g }
+"""
+
+    def test_author(self):
+        self.assertEqual(self.connect().author("alice", ["service=shell", "cmd="]).status_name, "PASS_ADD")
 
 
 if __name__ == "__main__":

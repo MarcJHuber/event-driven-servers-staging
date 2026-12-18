@@ -218,6 +218,7 @@ typedef struct {
     struct tac_acllist *acllist;
     struct tac_acllist *nas_member_acl;	/* NAS specific group membership */
     struct tac_acllist *tag_acl;
+    struct tac_acllist **tag_acl_tail;	/* the next field of the last tag_acl entry */
     struct tac_acllist *passwd_acllist;
     struct pwdat *enable[TAC_PLUS_PRIV_LVL_MAX + 1];	/* enable passwords */
     rb_tree_t *svcs;		/* services */
