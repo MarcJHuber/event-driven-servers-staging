@@ -245,6 +245,7 @@ class Harness(DaemonTestCase):
         second.check()
         self.assertEqual(detect.Baseline(d, since=second).marker(), [], "reported twice")
 
+    @unittest.skipUnless(LINUX, "process discovery needs /proc")
     def test_harness_descendants_without_children_files(self):
         """Without children files (no CONFIG_PROC_CHILDREN), descendants() reads all of /proc once and finds the same tree."""
         body = POLICY + """
