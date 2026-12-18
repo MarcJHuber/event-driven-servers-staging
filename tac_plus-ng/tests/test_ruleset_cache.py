@@ -296,10 +296,13 @@ class TacacsField(DaemonTestCase):
             c = self.connection(permit_if("time == next-minute"), top=top)
             # the daemon can take more than 20 s to start: then the try takes the next minute
             if time.time() < start - 2:
-                break
+                first = self.author(c)
+                # a reply after the start of the minute does not show the answer before it: try the next minute
+                if time.time() < start:
+                    break
         else:
-            self.fail("no daemon started 2 s before the minute of its configuration")
-        self.assertEqual(self.author(c), "FAIL")
+            self.fail("no first reply before the minute of its configuration")
+        self.assertEqual(first, "FAIL")
         # eval_timespec() keeps its result until the second 1 of the next minute
         while time.time() < start + 1:
             time.sleep(max(0.0, min(1.0, start + 1 - time.time())))
