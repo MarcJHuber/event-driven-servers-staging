@@ -2475,6 +2475,137 @@ class CachedUserRealm(DaemonTestCase):
         self.assertEqual([r for r in idle if r[1] == "dave"], [("AUTH", "dave")])
         self.assertEqual(busy, [("AUTH", "alice"), ("AUTH", "bob")])
 
+    def test_password_change_in_a_later_module_is_not_sent_again_after_a_disconnect(self):
+        state = {"password": b"apw", "drop": ("CHPW",)}
+        module, requests = self.remote_peer(state, tries=3)
+        module = module.replace("tries = 3", "tries = 3\n            script in { if ($$TACTYPE != CHPW) { skip } }")
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + module + backend + PERMIT
+        d = self.start_daemon(body, debug=DEBUG_MAVIS)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}}, result={"CHPW": "NOTFOUND"}, hold=1)
+        with d.connect() as c:
+            change = c.session()
+            self.assertEqual(change.start(user="alice").status_name, "GETPASS")
+            self.assertEqual(change.cont("").status_name, "GETDATA")
+            self.assertIn(change.cont("apw").status_name, ("GETPASS", "GETDATA"))
+            self.assertIn(change.cont("new").status_name, ("GETPASS", "GETDATA"))
+            change.send(tacacs.Packet.authen_continue("new"))
+            self.wait_for_requests(stub, 1)
+        # the worker ends the session of alice before it answers this login
+        with d.connect() as probe:
+            self.assertTrue(probe.pap("tactest-generation-%d" % d.generation, "tactest").ok)
+        # the NOTFOUND answer of the external module gives the change to the remote module, after the session ended
+        stub.release(1)
+        self.wait_for_chpw_ends(d, 1)
+        self.assertEqual(self.read_through(module, requests), ["CHPW"])
+
+    def test_password_change_in_a_later_module_queue_does_not_run_after_a_disconnect(self):
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + Stub2.module(childs=(1, 1)) + backend + PERMIT
+        d = self.start_daemon(body)
+        stub, stub2 = Stub(d), Stub2(d)
+        users = {name: {"password": name[0] + "pw", "new_password": "new"} for name in ("alice", "bob", "carol", "dave")}
+        notfound = {"bob:AUTH": "NOTFOUND", "dave:AUTH": "NOTFOUND", "CHPW": "NOTFOUND"}
+        stub.set(users=users, result=notfound, hold=2)
+        stub2.set(users=users, hold=1)
+        with d.connect() as held:
+            login = held.session()
+            self.assertEqual(login.start(user="bob").status_name, "GETPASS")
+            login.send(tacacs.Packet.authen_continue("bpw"))
+            # the only child of the second module waits with this AUTH
+            self.wait_for_requests(stub2, 1)
+            with d.connect() as c:
+                change = c.session()
+                self.assertEqual(change.start(user="alice").status_name, "GETPASS")
+                self.assertEqual(change.cont("").status_name, "GETDATA")
+                self.assertIn(change.cont("apw").status_name, ("GETPASS", "GETDATA"))
+                self.assertIn(change.cont("new").status_name, ("GETPASS", "GETDATA"))
+                change.send(tacacs.Packet.authen_continue("new"))
+                self.wait_for_requests(stub, 2)
+            # the worker ends the session of alice before it answers this login
+            with d.connect() as probe:
+                self.assertTrue(probe.pap("tactest-generation-%d" % d.generation, "tactest").ok)
+            # the NOTFOUND answer gives the change to the second module, where it waits in the queue
+            stub.release(2)
+            # the first module answers carol after the change: the daemon read the NOTFOUND answer before
+            with d.connect() as c:
+                self.assertEqual(c.pap("carol", "cpw").status_name, "PASS")
+            stub2.release(1)
+            self.assertEqual(tacacs.AuthenReply(login.recv()).status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.pap("dave", "dpw").status_name, "PASS")
+        self.assertEqual([(e["type"], e["user"]) for e in stub2.requests()], [("AUTH", "bob"), ("AUTH", "dave")])
+        # no CHPW record stays: the second login of alice comes from the cache
+        stub.set(users=users)
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        self.assertEqual(stub.count(user="alice"), 2)
+
+    def change_leaves_a_later_module_queue(self, listener=None):
+        """An AUTH through listener starts while a change waits in the queue of a later module. After one more
+        login through listener, return the requests of alice that the first module got."""
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + Stub2.module(childs=(1, 1)) + backend + PERMIT
+        if listener:
+            d = self.start_daemon(body + "\trealm %s { mavis cache timeout = 60 }\n" % listener,
+                                  listen={listener: "realm = %s" % listener}, debug=DEBUG_MAVIS)
+        else:
+            d = self.start_daemon(body, debug=DEBUG_MAVIS)
+        stub, stub2 = Stub(d), Stub2(d)
+        users = {name: {"password": name[0] + "pw"} for name in ("alice", "bob", "carol")}
+        # the first module makes the change and gives it to the second module, where it waits in the queue
+        stub.set(users=users, result={"bob:AUTH": "NOTFOUND", "carol:AUTH": "NOTFOUND", "CHPW": "ACK_DOWN"}, hold=2)
+        stub2.set(users=users, hold=1)
+        with d.connect() as held:
+            login = held.session()
+            self.assertEqual(login.start(user="bob").status_name, "GETPASS")
+            login.send(tacacs.Packet.authen_continue("bpw"))
+            # the only child of the second module waits with this AUTH
+            self.wait_for_requests(stub2, 1)
+            with d.connect() as c:
+                change = c.session()
+                self.assertEqual(change.start(user="alice").status_name, "GETPASS")
+                self.assertEqual(change.cont("").status_name, "GETDATA")
+                self.assertIn(change.cont("apw").status_name, ("GETPASS", "GETDATA"))
+                self.assertIn(change.cont("new").status_name, ("GETPASS", "GETDATA"))
+                change.send(tacacs.Packet.authen_continue("new"))
+                self.wait_for_requests(stub, 2)
+            # the worker ends the session of alice before it answers this login
+            with d.connect() as probe:
+                self.assertTrue(probe.pap("tactest-generation-%d" % d.generation, "tactest").ok)
+            # this AUTH starts while the change is pending, and its answer comes after the change ends
+            with d.connect(listener=listener) as c:
+                older = c.session()
+                self.assertEqual(older.start(user="alice").status_name, "GETPASS")
+                with open(d.stderr_path) as f:
+                    lookups = f.read().count("looking for user alice in MAVIS backend")
+                older.send(tacacs.Packet.authen_continue("apw"))
+                # the worker started this AUTH before the change ends
+                self.wait_for_debug(d, "looking for user alice in MAVIS backend", lookups + 1)
+                stub.release(2)
+                self.assertEqual(tacacs.AuthenReply(older.recv()).status_name, "PASS")
+            stub2.release(1)
+            self.assertEqual(tacacs.AuthenReply(login.recv()).status_name, "PASS")
+        # the only child of the second module answers carol after each request that waited in its queue
+        with d.connect() as c:
+            self.assertEqual(c.pap("carol", "cpw").status_name, "PASS")
+        self.assertEqual([(e["type"], e["user"]) for e in stub2.requests()], [("AUTH", "bob"), ("AUTH", "carol")])
+        # the older answer left no profile in the cache: the authorization asks for INFO
+        self.shell(d, listener)
+        # no record of the change stays: the second login comes from the cache
+        for _ in range(2):
+            with d.connect(listener=listener) as c:
+                self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        return [(e["type"], e["result"], e["realm"]) for e in stub.requests(user="alice")]
+
+    def test_password_change_that_leaves_a_later_module_queue_keeps_an_older_answer_out_of_the_cache(self):
+        # the answer to the older AUTH did not go into the cache: the next login asks the backend
+        self.assertEqual(self.change_leaves_a_later_module_queue(),
+                         [("CHPW", "ACK_DOWN", "default"), ("AUTH", "ACK", "default"), ("INFO", "ACK", "default"),
+                          ("AUTH", "ACK", "default")])
+
     def test_uncached_password_change_timeouts_leave_no_pending_records(self):
         state = {"password": b"apw", "drop": ("CHPW",)}
         module, requests = self.remote_peer(state)

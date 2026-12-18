@@ -290,8 +290,13 @@ static void mavis_chpw_callback(void *ctx)
     struct mavis_chpw_request *request = ctx;
     av_ctx *avc = NULL;
     int result = mavis_recv(request->mcx, &avc, request);
-    if (result == MAVIS_DEFERRED)
-	return;
+    if (result == MAVIS_DEFERRED) {
+	// a later module has the change now: after the session ends, it does not queue it or send a new copy
+	if (request->session || mavis_unqueue(request->mcx, request) != MAVIS_FINAL)
+	    return;
+	// an earlier module can have made the change: the record ends as for an answer
+	result = MAVIS_DOWN;
+    }
     if (result == MAVIS_IGNORE)
 	result = MAVIS_DOWN;
     tac_session *session = request->session;
