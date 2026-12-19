@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import unittest
 
-from tactest import LINUX, DaemonTestCase, run_in_namespace
+from tactest import LINUX, DaemonTestCase, run_in_namespace, system_user
 from tactest.crypto import crypt
 from tactest.daemon import prefix, sanitizer_env
 
@@ -184,10 +184,9 @@ class SystemShadow(MavisTestCase):
     def test_shadow(self):
         if not os.path.exists("/etc/shadow"):
             self.skipTest("no /etc/shadow to mount on")
-        try:
-            user = pwd.getpwuid(os.getuid()).pw_name
-        except KeyError:
-            self.skipTest("the user that runs the tests has no passwd entry")
+        user = system_user()
+        if not user:     # a name with "@" is a user and a virtual host for mavistest
+            self.skipTest("the user that runs the tests has no passwd entry or an unusual name")
         shadow = self.scratch_file("shadow", f"{user}:{password_hash('alicepw')}:19000:0:99999:7:::\n")
         run_in_namespace(self, "test_ftp_mavis_modules.SystemShadowInNamespace", {SHADOW_USER: user},
                          (shadow, "/etc/shadow"))

@@ -52,8 +52,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import os
-import pwd
-import re
 import shutil
 import string
 import struct
@@ -68,7 +66,7 @@ import test_ldapmavis
 import test_pammavis
 import test_radmavis
 import test_shadowmavis
-from tactest import LOOPBACK_NET, SOURCE, DaemonTestCase, Stub, concurrently, features, prefix
+from tactest import LOOPBACK_NET, SOURCE, DaemonTestCase, Stub, concurrently, features, prefix, system_user
 
 WRONG = "wrongpw"
 NEW = "Newpw123"
@@ -251,15 +249,6 @@ def shadow_problem():
     if test_shadowmavis.sha512("x").startswith(test_shadowmavis.SALT):
         return None
     return "the crypt() of the C library has no SHA-512"
-
-
-def system_user():
-    """The user that runs the tests, if it has a passwd entry and its name fits into the configuration."""
-    try:
-        name = pwd.getpwuid(os.getuid()).pw_name
-    except KeyError:
-        return None
-    return name if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name) else None
 
 
 def system_user_problem():
