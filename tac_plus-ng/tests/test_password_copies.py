@@ -85,6 +85,14 @@ class LocalUser(PasswordCopiesCase):
             self.assertEqual(c.pap("alice", WRONG_PASSWORD).status_name, "FAIL")
         self.assert_no_copies()
 
+    def test_pap_error_before_the_check(self):
+        """An error reply to the START (no user name, a priv_lvl above 15) comes before the password check."""
+        for user, kw in (("", {}), ("alice", {"priv_lvl": 16})):
+            with self.subTest(user=user, **kw):
+                with self.connect() as c:
+                    self.assertEqual(c.pap(user, PASSWORD, **kw).status_name, "ERROR")
+                self.assert_no_copies()
+
     def test_ascii_login(self):
         """The password is in a CONTINUE packet; the first password is wrong."""
         with self.connect() as c:

@@ -835,6 +835,11 @@ static void chap_helper(tac_session *session, enum token *res, enum hint_enum *h
 static void do_mfa(tac_session * session);
 static void do_rad_mfa(tac_session * session);
 
+static void wipe_string(void *s)
+{
+    cleanse_string(s);
+}
+
 static int authen_final(tac_session *session, enum token res, char *info, enum hint_enum hint, char *msg, int msg_len, u_char *data, int data_len)
 {
     if (session->bad_backend_data)
@@ -2701,6 +2706,8 @@ void authen(tac_session *session, tac_pak_hdr *hdr)
 	    p += start->rem_addr_len;
 	    session->authen_data->data = (u_char *) mem_copy(session->mem, p, start->data_len);
 	    session->authen_data->data_len = start->data_len;
+	    // PAP: the data is the password, and an error reply can come before do_pap() takes it
+	    mem_add_free(session->mem, wipe_string, session->authen_data->data);
 
 	    session->priv_lvl = start->priv_lvl;
 	    if (session->priv_lvl & ~0xf) {
