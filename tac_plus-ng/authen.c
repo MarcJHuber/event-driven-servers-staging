@@ -1379,7 +1379,13 @@ static void do_chpass(tac_session *session)
 	return;
     }
 
-    if (strcmp(session->authen_data->msg, session->password_new)) {
+    int nomatch = strcmp(session->authen_data->msg, session->password_new);
+    // the confirmation is a copy of the new password: erase it; a MAVIS answer runs this function again
+    if (session->authen_data->msg != session->password_new) {
+	cleanse_string(session->authen_data->msg);
+	session->authen_data->msg = nomatch ? NULL : session->password_new;
+    }
+    if (nomatch) {
 	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL,
 			  eval_log_format(session, session->ctx, NULL, li_password_nomatch, io_now.tv_sec, NULL), 0, NULL, 0, 0);
 	return;

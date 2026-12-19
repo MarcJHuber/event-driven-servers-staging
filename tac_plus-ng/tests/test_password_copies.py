@@ -116,7 +116,7 @@ class MavisUser(PasswordCopiesCase):
 	pap backend = mavis
 %s	ruleset { rule { script { permit } } }
 """ % settings)
-        Stub(d).set(users={"bob": {"password": PASSWORD}})
+        Stub(d).set(users={"bob": {"password": PASSWORD, "new_password": NEW_PASSWORD}})
         return d
 
     def test_pap(self):
@@ -136,6 +136,25 @@ class MavisUser(PasswordCopiesCase):
             self.assertEqual(s.cont(WRONG_PASSWORD).status_name, "GETPASS")
             self.assert_no_copies(d)
             self.assertEqual(s.cont(PASSWORD).status_name, "FAIL")
+        self.assert_no_copies(d)
+
+    def test_password_change(self):
+        """The old password, the new one and its confirmation of the ASCII login dialog."""
+        d = self.start()
+        with d.connect() as c:
+            r = c.ascii_login("bob", "", data=[PASSWORD, NEW_PASSWORD, NEW_PASSWORD])
+        self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"], r)
+        # the back-end got the new password
+        self.assertEqual([(e["result"], e["new_password"]) for e in Stub(d).requests(type="CHPW")], [("ACK", True)])
+        self.assert_no_copies(d)
+
+    def test_password_change_confirmation_differs(self):
+        d = self.start()
+        with d.connect() as c:
+            r = c.ascii_login("bob", "", data=[PASSWORD, NEW_PASSWORD, WRONG_PASSWORD])
+        self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "FAIL"], r)
+        self.assertTrue(r.server_msg.startswith("Passwords do not match"), r)
+        self.assertEqual(Stub(d).requests(type="CHPW"), [])
         self.assert_no_copies(d)
 
 
