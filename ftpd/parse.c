@@ -157,12 +157,20 @@ void checkcmd(struct context *ctx, char *cmd)
     if (SET64_ISSET(i, req_dunno)) {
 	int res = 0, rule_log;
 	char *path = NULL;
-	if (cmds[i].buildpath) {
-	    // without an argument, the command acts on the current directory (CDUP: on its parent)
-	    char *t = (arg && *arg) ? arg : (cmds[i].handler == h_cdup ? ".." : ".");
+	char *t = (arg && *arg) ? arg : NULL;
+	// the path that the handler acts on: CDUP and STOU ignore the argument, a listing without one lists "."
+	if (cmds[i].handler == h_cdup)
+	    t = "..";
+	else if (cmds[i].handler == h_stou)
+	    t = ".";
+	else if (!t && (cmds[i].handler == h_list || cmds[i].handler == h_nlst || cmds[i].handler == h_mlsd || cmds[i].handler == h_mlst))
+	    t = ".";
+	if (t && cmds[i].buildpath) {
 	    if ((!site && (i == idx_mff || i == idx_mfmt)) || (site && (i == idx_chmod))) {
 		for (; *t && !isspace((int) *t); t++);
-		for (; *t && isspace((int) *t); t++);
+		// the handler takes the name after one space
+		if (*t)
+		    t++;
 	    }
 	    path = buildpath(ctx, t);
 	}
