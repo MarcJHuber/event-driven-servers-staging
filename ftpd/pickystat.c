@@ -192,10 +192,17 @@ int pickyat(struct context *ctx, char *path, int mode, struct stat *st, char **n
 	if (fstatat(fd, c, &lst, AT_SYMLINK_NOFOLLOW))
 	    goto fail_restore;
 
+	// "name/" (from a rewrite rule) must be a directory, as in the kernel lookup
+	dir_only = last && save == '/';
+
 	if (!S_ISLNK(lst.st_mode)) {
 	    if (picky_check(ctx, &lst, &lst))
 		goto fail_restore;
 	    if (last) {
+		if (dir_only && !S_ISDIR(lst.st_mode)) {
+		    errno = ENOTDIR;
+		    goto fail_restore;
+		}
 		*e = save;
 		*st = lst;
 		*name = c;
@@ -215,6 +222,10 @@ int pickyat(struct context *ctx, char *path, int mode, struct stat *st, char **n
 	} else if (last && mode == PICKY_NOFOLLOW) {
 	    if (fstatat(fd, c, st, 0) || picky_check(ctx, &lst, st))
 		goto fail_restore;
+	    if (dir_only && !S_ISDIR(st->st_mode)) {
+		errno = ENOTDIR;
+		goto fail_restore;
+	    }
 	    *e = save;
 	    *name = c;
 	    Debug((DEBUG_PROC, "- %s SUCCESS\n", __func__));
