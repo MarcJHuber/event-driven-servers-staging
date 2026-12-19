@@ -2539,11 +2539,14 @@ void authen(tac_session *session, tac_pak_hdr *hdr)
 	}
     } else if (cont->flags & TAC_PLUS_CONTINUE_FLAG_ABORT) {
 	char *t = hints[hint_abort].plain.txt;
-	size_t l = ntohs(cont->user_data_len) + 100;
-	char tmp[l];
-	if (cont->user_data_len) {
-	    snprintf(tmp, l, "%s (%*s)", t, cont->user_msg_len, (char *) cont + TAC_AUTHEN_CONT_FIXED_FIELDS_SIZE + ntohs(cont->user_msg_len));
-	    t = tmp;
+	int data_len = ntohs(cont->user_data_len);
+	if (data_len) {
+	    size_t l = strlen(t) + data_len + 4;
+	    char *tmp = mem_alloc(session->mem, l);
+	    if (tmp) {
+		snprintf(tmp, l, "%s (%.*s)", t, data_len, (char *) cont + TAC_AUTHEN_CONT_FIXED_FIELDS_SIZE + ntohs(cont->user_msg_len));
+		t = tmp;
+	    }
 	}
 	report_auth(session, t, hint_abort, S_deny);
 	cleanup_session(session, 0);

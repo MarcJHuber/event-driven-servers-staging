@@ -30,12 +30,14 @@
 
 import os
 import re
+import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
-from tactest import DaemonError, DaemonTestCase, config, features, needs_loopback_net, tacacs
+from tactest import LINUX, DaemonError, DaemonTestCase, config, features, needs_loopback_net, tacacs
 from tactest.daemon import READY_TIMEOUT, parse_only
 from tactest.detect import sanitizer_reports
 
@@ -93,6 +95,15 @@ class AsciiLogin(DaemonTestCase):
         self.assertTrue(c.silent(1.0), "the daemon answered an abort")
         self.assertTrue(self.connect().ascii_login("alice", "alicepw").ok)
 
+    def test_ascii_login_abort_logs_the_user_data(self):
+        """The abort log line shows the user data field also when the user message field is not empty."""
+        c = self.connect()
+        s = c.session()
+        self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+        s.cont(user_msg=b"m", data=b"abc", abort=True)
+        self.assertTrue(c.silent(1.0), "the daemon answered an abort")
+        self.wait_log("authentication", "aborted by request (abc)")
+
     def test_enable(self):
         r = self.connect().enable("enablepw", user="alice")
         self.assertEqual(r.statuses, ["GETPASS", "PASS"], r)
@@ -100,6 +111,117 @@ class AsciiLogin(DaemonTestCase):
     def test_enable_wrong_password_fails(self):
         r = self.connect().enable("wrong", user="alice")
         self.assertEqual(r.status_name, "FAIL", r)
+
+
+class AbortTrailingBytes(DaemonTestCase):
+    """bug compatibility = 8 accepts bytes after the last field; the abort log line must not show them."""
+
+    CONFIG = """
+	device trailing {
+		address = 127.0.0.13
+		key = tactest
+		bug compatibility = 8
+	}
+	user alice {
+		password login = clear alicepw
+	}
+	ruleset {
+		rule { script { permit } }
+	}
+"""
+
+    @needs_loopback_net
+    def test_abort_log_line_ends_at_the_user_data_field(self):
+        c = self.connect(source="127.0.0.13")
+        s = c.session()
+        self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+        body = struct.pack("!HHB", 0, 3, tacacs.CONTINUE_FLAG_ABORT) + b"abc" + b"TRAILER"
+        s.send(tacacs.Packet(tacacs.TYPE_AUTHEN, body))
+        self.assertTrue(c.silent(1.0), "the daemon answered an abort")
+        log = self.wait_log("authentication", "aborted by request")
+        self.assertIn("aborted by request (abc)", log)
+        self.assertNotIn("TRAILER", log)
+
+
+# LD_PRELOAD for the daemon: mem_alloc() of libmavis returns NULL for FAIL_MEM_ALLOC_SIZE bytes; FAIL_MEM_ALLOC_COUNT gets a byte per failure
+FAILING_MEM_ALLOC = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+void *mem_alloc(void *m, size_t size)
+{
+    static void *(*real)(void *, size_t);
+    if (!real)
+        real = (void *(*)(void *, size_t)) dlsym(RTLD_NEXT, "mem_alloc");
+    if (size == strtoul(getenv("FAIL_MEM_ALLOC_SIZE"), NULL, 10)) {
+        int log = open(getenv("FAIL_MEM_ALLOC_COUNT"), O_WRONLY | O_APPEND | O_CREAT, 0600);
+        if (log > -1) {
+            if (write(log, "x", 1) < 0) {}
+            close(log);
+        }
+        return NULL;
+    }
+    return real(m, size);
+}
+"""
+
+
+@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+class AbortTextWithoutMemory(DaemonTestCase):
+    """The abort log line keeps the stock text when the daemon gets no memory for the user data."""
+
+    CONFIG = None
+
+    def test_abort_logs_the_stock_text(self):
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if not cc:
+            self.skipTest("no C compiler for the LD_PRELOAD wrapper")
+        tmp = tempfile.mkdtemp(prefix="tactest-mem-alloc-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        lib = os.path.join(tmp, "failing_mem_alloc.so")
+        count = os.path.join(tmp, "failures")
+        with open(lib[:-3] + ".c", "w") as f:
+            f.write(FAILING_MEM_ALLOC)
+        subprocess.run([cc, "-shared", "-fPIC", "-o", lib, lib[:-3] + ".c", "-ldl"], check=True, timeout=120,
+                       stdin=subprocess.DEVNULL, capture_output=True)
+        data = b"z" * 777
+        size = len("aborted by request") + len(data) + 4      # the abort text: hint, " (", user data, ")", NUL
+        env = {"LD_PRELOAD": lib, "FAIL_MEM_ALLOC_SIZE": str(size), "FAIL_MEM_ALLOC_COUNT": count,      # a gcc build: the wrapper comes before libasan
+               "ASAN_OPTIONS": ":".join(filter(None, (os.environ.get("ASAN_OPTIONS"), "verify_asan_link_order=0")))}
+        with mock.patch.dict(os.environ, env):
+            d = self.start_daemon(USERS)
+        c = self.connect(daemon=d)
+        s = c.session()
+        self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+        s.cont(data=data, abort=True)
+        self.assertTrue(c.silent(1.0), "the daemon answered an abort")
+        log = self.wait_log("authentication", "aborted by request", daemon=d)
+        self.assertEqual(os.path.getsize(count), 1, "the wrapper did not fail the allocation of the abort text")
+        self.assertNotIn("zzz", log)
+        self.assertTrue(self.connect(daemon=d).ascii_login("alice", "alicepw").ok)
+
+
+class ContinueDump(DaemonTestCase):
+    """debug = PACKET USERINPUT shows the user_data field of a CONTINUE from its real offset."""
+
+    CONFIG = None
+    DEBUG_PACKET = 1 << 5
+
+    def test_dump_shows_user_data_after_the_user_message(self):
+        d = self.start_daemon("\tdebug = PACKET USERINPUT\n" + USERS, debug=self.DEBUG_PACKET)
+        c = self.connect(daemon=d)
+        s = c.session()
+        self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+        s.cont(user_msg=b"m", data=b"abc", abort=True)
+        self.assertTrue(c.silent(1.0), "the daemon answered an abort")
+        self.wait_log("authentication", "aborted by request", daemon=d)
+        with open(d.stderr_path, errors="replace") as f:
+            out = f.read()
+        self.assertIn("user_msg (len: 1): m", out)
+        self.assertIn("user_data (len: 3): abc", out)
 
 
 class EnforcedEnableLogin(DaemonTestCase):
