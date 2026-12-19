@@ -744,7 +744,8 @@ timespec = example {
         the error, and the rule cannot decide. If this occurs when the
         session starts (at the connection, the login or
         <literal>REIN</literal>), the session ends with reply 421. A match
-        error in a <literal>readme</literal>, <literal>maintainer</literal>,
+        error in a <literal>readme</literal>, <literal>readme-once</literal>,
+        <literal>readme-notify</literal>, <literal>maintainer</literal>,
         <literal>transmission-mode z</literal> or
         <literal>deflate-level</literal> rule does not end the session:
         these values decide no access, and the value is the one without a
