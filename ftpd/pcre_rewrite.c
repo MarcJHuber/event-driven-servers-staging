@@ -32,6 +32,7 @@ static struct pcre_rule *pcre_start = NULL, *pcre_last = NULL;
 int PCRE_add(char *regex, char *replacement, char *flags)
 {
     struct pcre_rule *pr;
+    size_t rlen = strlen(replacement);
 #ifdef WITH_PCRE2
     int errorcode;
     PCRE2_SIZE erroffset;
@@ -40,11 +41,12 @@ int PCRE_add(char *regex, char *replacement, char *flags)
     if (!flags || !*flags)
 	flags = "L";
 
-    pr = Xcalloc(1, sizeof(struct pcre_rule)
-		 + strlen(replacement) + strlen(flags) + 1);
+    // replacement[1] holds the NUL of the replacement, the flags follow it
+    size_t len = sizeof(struct pcre_rule) + rlen + strlen(flags) + 1;
+    pr = Xcalloc(1, len);
 
 #ifdef WITH_PCRE2
-    pr->p = pcre2_compile((PCRE2_SPTR) regex, PCRE2_ZERO_TERMINATED, PCRE2_UTF, &errorcode, &erroffset, NULL);
+    pr->p = pcre2_compile((PCRE2_SPTR) regex, PCRE2_ZERO_TERMINATED, FTPD_PCRE2_UTF, &errorcode, &erroffset, NULL);
     if (!pr->p) {
 	PCRE2_UCHAR buffer[256];
 	pcre2_get_error_message(errorcode, buffer, sizeof(buffer));
@@ -55,7 +57,7 @@ int PCRE_add(char *regex, char *replacement, char *flags)
 #endif
 
     strcpy(pr->replacement, replacement);
-    pr->flags = pr->replacement + strlen(pr->replacement) + 2;
+    pr->flags = pr->replacement + rlen + 1;
     strcpy(pr->flags, flags);
     pr->next = NULL;
 
@@ -70,9 +72,10 @@ int PCRE_add(char *regex, char *replacement, char *flags)
     return 0;
 }
 
+/* 0: no rule matches; -1: outbuf holds the new path, an empty one for a rejected path */
 int PCRE_exec(const char *inbuf, char *outbuf, size_t outlen)
 {
-    int loopmax = 20;
+    int restarts = 20, changed = 0;
     struct pcre_rule *pr = pcre_start;
     size_t tbuflen = 2 * outlen;
     char *tbuf = alloca(tbuflen);
@@ -83,33 +86,35 @@ int PCRE_exec(const char *inbuf, char *outbuf, size_t outlen)
     strncpy(tbuf, inbuf, tbuflen);
     tbuf[tbuflen - 1] = 0;
 
-    while (loopmax--) {
+    while (pr) {
 	int m;
 #ifdef WITH_PCRE2
-	pcre2_match_data *match_data = NULL;
-	PCRE2_SIZE outlength = (PCRE2_SIZE) outlen - 1;
-#endif
-	if (pr == NULL)
-	    pr = pcre_start;
-#ifdef WITH_PCRE2
-	// caveat emptor: compiles, but untested
-	match_data = pcre2_match_data_create_from_pattern(pr->p, NULL);
-	m = pcre2_substitute(pr->p, (PCRE2_SPTR) tbuf, PCRE2_ZERO_TERMINATED, PCRE2_SUBSTITUTE_EXTENDED | PCRE2_UTF, 0, match_data,
-			     NULL, (PCRE2_SPTR) pr->replacement, PCRE2_ZERO_TERMINATED, (PCRE2_UCHAR8 *) outbuf, &outlength);
+	PCRE2_SIZE outlength = (PCRE2_SIZE) outlen;
+	pcre2_match_data *match_data = pcre2_match_data_create_from_pattern(pr->p, NULL);
+	m = match_data ? pcre2_substitute(pr->p, (PCRE2_SPTR) tbuf, PCRE2_ZERO_TERMINATED, 0, PCRE2_SUBSTITUTE_EXTENDED, match_data,
+					  NULL, (PCRE2_SPTR) pr->replacement, PCRE2_ZERO_TERMINATED, (PCRE2_UCHAR8 *) outbuf,
+					  &outlength) : PCRE2_ERROR_NOMEMORY;
+	pcre2_match_data_free(match_data);
 
-	if (match_data) {
-	    pcre2_match_data_free(match_data);
-	    match_data = NULL;
+	if (m < 0) {
+	    PCRE2_UCHAR buffer[160];
+	    pcre2_get_error_message(m, buffer, sizeof(buffer));
+	    logmsg("rewrite of %s failed: %s", inbuf, buffer);
+	    *outbuf = 0;	/* reject */
+	    return -1;
 	}
 
-	if (m > -1) {
-	    if (outlength > 1 && outlength < (PCRE2_SIZE) outlen)
-		outbuf[outlen] = 0;
-
-	    if (!strcmp(pr->flags, "N")) {	/* Next */
-		pr = pcre_start;
+	if (m > 0) {
+	    if (!strcmp(pr->flags, "N")) {	/* Next: the rules again, on the new path */
+		if (!restarts--) {
+		    logmsg("rewrite of %s: too many N rules apply", inbuf);
+		    *outbuf = 0;
+		    return -1;
+		}
 		strncpy(tbuf, outbuf, tbuflen);
 		tbuf[tbuflen - 1] = 0;
+		changed = 1;
+		pr = pcre_start;
 		continue;
 	    }
 	    if (!strcmp(pr->flags, "R"))	/* Reject */
@@ -117,8 +122,10 @@ int PCRE_exec(const char *inbuf, char *outbuf, size_t outlen)
 	    Debug((DEBUG_PROC, " PCRE_exec(%s) = %s\n", inbuf, outbuf));
 	    return -1;
 	}
-#endif				/* if */
+#endif				/* WITH_PCRE2 */
 	pr = pr->next;
-    }				/* while */
-    return 0;
+    }
+    if (changed)		/* the result of the last N rule */
+	strcpy(outbuf, tbuf);
+    return changed ? -1 : 0;
 }

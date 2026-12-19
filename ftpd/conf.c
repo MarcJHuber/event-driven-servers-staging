@@ -1694,7 +1694,7 @@ void parse_decls(struct sym *sym)
 
 	case S_rewrite:{
 #ifdef WITH_PCRE2
-		char *a0 = NULL, *a1 = NULL;
+		char *a0 = NULL, *a1 = NULL, *flags;
 		u_int line = sym->line;
 		sym->flag_parse_pcre = 1;
 		sym_get(sym);
@@ -1703,17 +1703,19 @@ void parse_decls(struct sym *sym)
 		sym_get(sym);
 		a1 = alloca(strlen(sym->buf) + 1);
 		strcpy(a1, sym->buf);
-		sym_get(sym);
 		sym->flag_parse_pcre = 0;
-		if (line == sym->line) {
-		    PCRE_add(a0, a1, sym->buf);
+		sym_get(sym);
+		// the optional flag: L, N or R on the same line
+		flags = (line == sym->line && strlen(sym->buf) == 1 && strchr("LNR", *sym->buf)) ? sym->buf : NULL;
+		if (PCRE_add(a0, a1, flags))
+		    parse_error(sym, "In rewrite regex '%s': compilation failed", a0);
+		if (flags)
 		    sym_get(sym);
-		} else
-		    PCRE_add(a0, a1, NULL);
 #else
 		parse_error(sym, "%s requires PCRE2 support.", codestring[S_rewrite].txt);
 #endif				/* WITH_PCRE2 */
 	    }
+	    continue;
 
 	case S_cmd:
 	case S_command:{

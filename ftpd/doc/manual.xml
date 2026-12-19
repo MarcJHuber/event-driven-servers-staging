@@ -1888,12 +1888,22 @@ command = pass { acl not real = log permit }
       <literal>${n}</literal> for <literal>n</literal> &gt; 9) in
       <emphasis>replacement</emphasis> will be substituted by the
       corresponding match in <emphasis>perl-regex</emphasis>. This option is
-      available only if PCRE support is compiled in. Example:</para>
-      <screen xml:space="preserve">rewrite ^/ftp/mirror-(.*)$    /ftp/mirror/$1
-rewrite ^/tmp/test/(..)$      /tmp/test
-rewrite ^/tmp/test/../.*$     $0                     L
-rewrite ^/tmp/test/(..)(.*)   /tmp/gaga/${1}/${1}$2  L
-rewrite ^/tmp/test123         $0                     R</screen>
+      available only if PCRE support is compiled in.</para>
+      <para>The rules apply to the full path name, with the root directory
+      of the session. The first rule that matches applies. After a rule
+      with the flag <literal>N</literal>, the rules apply again to the new
+      path, at most 20 times; then the path is rejected. Put the regex and
+      the replacement in double quotes, and the flag on the same line. If a
+      regex does not compile,
+      <command>ftpd</command> stops with a configuration error. If a
+      substitution stops with an error, for example at the PCRE2 match
+      limit, <command>ftpd</command> logs the error and rejects the
+      path. Example:</para>
+      <screen xml:space="preserve">rewrite "^/ftp/mirror-(.*)$"    "/ftp/mirror/$1"
+rewrite "^/tmp/test/(..)$"      "/tmp/test"
+rewrite "^/tmp/test/../.*$"     "$0"                     L
+rewrite "^/tmp/test/(..)(.*)"   "/tmp/gaga/${1}/${1}$2"  L
+rewrite "^/tmp/test123"         "$0"                     R</screen>
     </section>
     <section>
       <title>TLS support</title>
