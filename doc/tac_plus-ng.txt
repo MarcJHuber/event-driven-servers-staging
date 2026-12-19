@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 83e0954a686982e9b89d14628857664c1e41b9ee $
+   $Id: 7560fd66c09d07e3b451e91943bc52e83b47f1df $
      __________________________________________________________
 
    Table of Contents
@@ -2437,6 +2437,8 @@ aaa authentication enable default group tacacs+ enable
    draft-ietf-opsawg-tacacs-tls13-24.txt).
    8 256 Ignore TACACS+ authorization AV pairs that lack the =/*
    separator.
+   9 512 Ignore the request authenticator when calcuculating a
+   RADIUS Accounting-Response Message-Authenticator.
 
    Example:
   device ... {
