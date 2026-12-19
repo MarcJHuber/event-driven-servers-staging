@@ -7666,13 +7666,12 @@ static str_t *cfg_get_tls_psk(struct context *ctx, char *identity)
 
     // no key set for host, possibly because host is a parent and/or the NAC has
     // a dynamic IP. Try to map identity to hostname
-    int check = ctx->host->tls_peer_cert_name_validation != TRISTATE_NO;
     while (t) {
 	tac_host *h = lookup_host(t, ctx->realm);
 	if (h) {
 	    complete_host(h);
 	    // h == ctx->host: selected by address, or by a first call of a handshake with a HelloRetryRequest
-	    if (h->tls_psk_key && h->tls_psk_key->key.len && (h == ctx->host || name_selects_host(ctx, h, check))) {
+	    if (h->tls_psk_key && h->tls_psk_key->key.len && (h == ctx->host || name_selects_host(ctx, h, ctx->tls_name_check))) {
 		ctx->host = h;
 		return &h->tls_psk_key->key;
 	    }

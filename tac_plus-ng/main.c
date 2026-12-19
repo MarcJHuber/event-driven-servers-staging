@@ -1267,7 +1267,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 		return;
 	    }
 	}
-	set_host_by_psk_identity(ctx, ctx->tls_psk_identity.txt, by_address->tls_peer_cert_name_validation != TRISTATE_NO);
+	set_host_by_psk_identity(ctx, ctx->tls_psk_identity.txt, ctx->tls_name_check);
 	goto done;
     }
 #endif
@@ -3110,6 +3110,8 @@ static void accept_control_check_tls_final(struct context *ctx)
 	else
 	    ssl_ctx = ctx->use_tls ? ctx->realm->tls : (ctx->use_dtls ? ctx->realm->dtls : NULL);
 
+	// the PSK callbacks of the handshake can change ctx->host
+	ctx->tls_name_check = ctx->host->tls_peer_cert_name_validation != TRISTATE_NO;
 	if (ssl_ctx)
 	    ctx->tls = SSL_new(ssl_ctx);
 	// the SSL_CTX can be the one of a parent realm, or older than the inherited "tls accept expired"
