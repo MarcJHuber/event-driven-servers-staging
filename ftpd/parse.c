@@ -49,9 +49,24 @@ int get_request_index(struct service_req *cmds, char *cmd)
     return -1;
 }
 
+/* the commands that use a REST or RANG restart point */
+static int is_transfer(struct service_req *c)
+{
+    return c->handler == h_retr || c->handler == h_stor || c->handler == h_appe || c->handler == h_stou
+	|| c->handler == h_list || c->handler == h_nlst || c->handler == h_mlsd;
+}
+
+/* REST and RANG apply only to the transfer command after them, also if it is refused */
+static void end_restart(struct context *ctx)
+{
+    ctx->io_offset = 0;
+    ctx->io_offset_start = 0;
+    ctx->io_offset_end = -1;
+}
+
 void checkcmd(struct context *ctx, char *cmd)
 {
-    int i, do_log = 0;
+    int i, do_log = 0, transfer = 0;
     static int idx_site = -1, idx_rnto, idx_chmod, idx_pass, idx_noop, idx_mff, idx_mfmt, idx_hash;
     struct service_req *cmds = requests;
     set64 req = ctx->requests, req_dunno = ctx->requests_dunno, req_log = ctx->requests_log;
@@ -101,7 +116,11 @@ void checkcmd(struct context *ctx, char *cmd)
 	return;
     }
 
+    transfer = cmds == requests && is_transfer(cmds + i);
+
     if (!SET64_ISSET(i, req)) {
+	if (transfer)
+	    end_restart(ctx);
 	if (ctx->state == ST_conn)
 	    reply(ctx, MSG_530_Not_logged_in);
 	else
@@ -111,6 +130,8 @@ void checkcmd(struct context *ctx, char *cmd)
     }
 
     if (!arg && cmds[i].arg_needed) {
+	if (transfer)
+	    end_restart(ctx);
 	reply(ctx, MSG_501_Syntax_error_arg_req);
 	Debug((DEBUG_COMMAND, "- %s (syntax error)\n", __func__));
 	return;
@@ -144,6 +165,8 @@ void checkcmd(struct context *ctx, char *cmd)
 	res = eval_acl_set(ctx, ras[i], arg, path, &rule_log);
 
 	if (res != S_permit) {
+	    if (transfer)
+		end_restart(ctx);
 	    if (ctx->state == ST_conn)
 		reply(ctx, MSG_530_Not_logged_in);
 	    else if (i == idx_hash)
@@ -174,5 +197,8 @@ void checkcmd(struct context *ctx, char *cmd)
 	io_sched_renew_proc(ctx->io, ctx, (void *) cleanup);
 
     cmds[i].handler(ctx, arg);
+
+    if (transfer && !ctx->transfer_in_progress)
+	end_restart(ctx);
     DebugOut(DEBUG_COMMAND);
 }
