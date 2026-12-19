@@ -210,5 +210,56 @@ class LongLines(MavisTestCase):
         self.assertEqual(answer.get("UID"), "4242", answer)
 
 
+class CacheKeepsNoFailure(MavisTestCase):
+    """cache: only an answer with DBPASSWORD and no result is kept, so a later request gets the same answer."""
+
+    @staticmethod
+    def modules(result=None):
+        script = f"\t\tscript out {{ set $RESULT = {result} }}\n" if result else ""
+        return ("\tmavis module = auth { }\n\tmavis module = cache { expire = 60 }\n"
+                f"\tmavis module = userdb {{\n\t\tuser = alice {{ password = clear alicepw }}\n{script}\t}}\n")
+
+    def test_error(self):
+        first, second = self.answers(self.modules("ERR"), loops=2)
+        self.assertNotEqual(first.get("RESULT"), "ACK", first)
+        self.assertEqual(second.get("RESULT"), first.get("RESULT"), second)
+        self.assertNotEqual(second.get("COMMENT"), "cached", second)
+
+    def test_failure(self):
+        first, second = self.answers(self.modules("NAK"), loops=2)     # NAK: AV_V_RESULT_FAIL
+        self.assertNotEqual(first.get("RESULT"), "ACK", first)
+        self.assertEqual(second.get("RESULT"), first.get("RESULT"), second)
+        self.assertNotEqual(second.get("COMMENT"), "cached", second)
+
+    def test_acknowledgement(self):
+        """An answer with ACK and DBPASSWORD is not kept: the cache would give it back without the ACK."""
+        first, second = self.answers(self.modules("ACK"), loops=2)
+        self.assertEqual(first.get("RESULT"), "NFD", first)     # auth: an answer with a result is not its to decide
+        self.assertEqual(second.get("RESULT"), "NFD", second)
+        self.assertNotEqual(second.get("COMMENT"), "cached", second)
+
+    def test_no_result_and_no_dbpassword(self):
+        modules = self.modules().replace("password = clear alicepw }\n",
+                                         "password = clear alicepw }\n\t\tscript out { unset $DBPASSWORD }\n")
+        self.assertIn("unset", modules)
+        first, second = self.answers(modules, loops=2)
+        self.assertNotIn("DBPASSWORD", first)
+        self.assertNotEqual(second.get("COMMENT"), "cached", second)
+
+    def test_answer_without_dbpassword(self):
+        """anonftp answers ACK without DBPASSWORD; the cache cannot give it back, so it does not keep it."""
+        modules = ("\tmavis module = cache { expire = 60 }\n\tmavis module = anonftp {\n"
+                   "\t\tuserid = 4242\n\t\tgroupid = 4242\n\t\troot = /\n\t\thome = /\n\t}\n")
+        first, second = self.answers(modules, "ftp", "guest@", loops=2)
+        self.assertEqual(first.get("RESULT"), "ACK", first)
+        self.assertEqual(second.get("RESULT"), "ACK", second)
+
+    def test_success_is_cached(self):
+        first, second = self.answers(self.modules(), loops=2)
+        self.assertEqual(first.get("RESULT"), "ACK", first)
+        self.assertEqual(second.get("RESULT"), "ACK", second)
+        self.assertEqual(second.get("COMMENT"), "cached", second)
+
+
 if __name__ == "__main__":
     unittest.main()
