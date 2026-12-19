@@ -254,6 +254,8 @@ static char *list_entry_path(struct context *ctx, char *name)
 {
     static char path[PATH_MAX + 1];
     size_t len = strlen(ctx->list_path);
+    if (!strcmp(name, "."))
+	return ctx->list_path;	// as MLST of the directory
     // a rewrite rule can give the directory a trailing "/"
     while (len > 1 && ctx->list_path[len - 1] == '/')
 	len--;
@@ -261,8 +263,6 @@ static char *list_entry_path(struct context *ctx, char *name)
 	return "";
     memcpy(path, ctx->list_path, len);
     path[len] = 0;
-    if (!strcmp(name, "."))
-	return path;
     if (!strcmp(name, "..")) {
 	char *t = strrchr(path, '/');
 	if (t)
