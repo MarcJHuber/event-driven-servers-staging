@@ -141,19 +141,6 @@ void checkcmd(struct context *ctx, char *cmd)
 	return;
     }
 
-    if (!site && i == idx_site) {
-	site = "site ";
-	cmds = requests_site;
-	req = ctx->requests_site;
-	req_log = ctx->requests_site_log;
-	req_dunno = ctx->requests_site_dunno;
-	ras = requests_site_aclset;
-	cmd = arg;
-	arg = NULL;
-	if (cmd)
-	    goto try_site;
-    }
-
     if (SET64_ISSET(i, req_dunno)) {
 	int res = 0, rule_log;
 	char *path = NULL;
@@ -195,6 +182,22 @@ void checkcmd(struct context *ctx, char *cmd)
 	}
 	if (rule_log)
 	    do_log = 1;
+    }
+
+    // the SITE rules first, then the rules of the SITE command
+    if (!site && i == idx_site) {
+	if (SET64_ISSET(i, req_log))
+	    do_log = 1;
+	site = "site ";
+	cmds = requests_site;
+	req = ctx->requests_site;
+	req_log = ctx->requests_site_log;
+	req_dunno = ctx->requests_site_dunno;
+	ras = requests_site_aclset;
+	cmd = arg;
+	arg = NULL;
+	if (cmd)
+	    goto try_site;
     }
 
     if (cmds[i].changeuid && (current_uid != ctx->uid || current_gid != ctx->gid || update_ids)) {
