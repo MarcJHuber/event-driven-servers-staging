@@ -1773,7 +1773,10 @@ separator = "\t"
             <literal>fragment timeout =</literal>
             <emphasis>s</emphasis>
           </para>
-          <para>Terminate a connection to a NAS if fragmented packets aren't completed in time.</para>
+          <para>Terminate a connection to a NAS if a packet is not complete
+              <emphasis>s</emphasis> seconds after its first byte. More bytes
+              of the packet do not extend this time. The daemon checks this
+              once a minute for each connection.</para>
           <para>Default: 3</para>
         </listitem>
         <listitem>

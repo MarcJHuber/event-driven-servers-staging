@@ -1095,6 +1095,8 @@ void tac_read(struct context *ctx, int cur)
 	if (check_status(ctx, status))
 	    return;
 
+	if (!ctx->hdroff)
+	    ctx->pak_start = io_now.tv_sec;
 	ctx->hdroff += len;
 	if (ctx->hdroff != TAC_PLUS_HDR_SIZE)
 	    return;
@@ -1686,6 +1688,7 @@ static int rad_read_datagram(struct context *ctx)
     }
     memcpy(&ctx->hdr, buf, RADIUS_HDR_SIZE);
     ctx->hdroff = RADIUS_HDR_SIZE;
+    ctx->pak_start = io_now.tv_sec;
     ctx->in = mem_alloc(ctx->mem, sizeof(tac_pak) + length - RADIUS_HDR_SIZE);
     ctx->in->offset = ctx->in->length = length;
     memcpy(&ctx->in->pak.rad, buf, length);
@@ -1726,6 +1729,8 @@ void rad_read(struct context *ctx, int cur)
 	    if (check_status(ctx, status))
 		return;
 
+	    if (!ctx->hdroff)
+		ctx->pak_start = io_now.tv_sec;
 	    ctx->hdroff += len;
 	    if (ctx->hdroff != RADIUS_HDR_SIZE)
 		return;

@@ -408,8 +408,8 @@ static void periodics_ctx(struct context *ctx, int cur __attribute__((unused)))
 	    return;
 	}
 
-	// hdroff is reset after each complete packet, so a value > 0 means a partial packet
-	if (ctx->hdroff && (ctx->host->fragment_timeout || ctx->dying) && (ctx->last_io + ctx->host->fragment_timeout < io_now.tv_sec)) {
+	// hdroff is reset after each complete packet, so a value > 0 means a partial packet; more bytes do not extend its time
+	if (ctx->hdroff && (ctx->host->fragment_timeout || ctx->dying) && (ctx->pak_start + ctx->host->fragment_timeout < io_now.tv_sec)) {
 	    cleanup(ctx, ctx->sock);
 	    return;
 	}
