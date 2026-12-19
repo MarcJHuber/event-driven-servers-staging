@@ -3570,11 +3570,10 @@ static char *mavis_decrypt_type6_or_tacng(const char *in)
     return mavis_decrypt_type6(in);
 }
 
-// a decrypted value: libmavis does not link the TLS library, so no OPENSSL_cleanse()
+// a decrypted value
 static void wipe_free(char *s)
 {
-    for (volatile char *v = s; *v; v++)
-	*v = 0;
+    memwipe(s, strlen(s));
     free(s);
 }
 
