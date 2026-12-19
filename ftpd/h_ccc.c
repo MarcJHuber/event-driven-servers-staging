@@ -35,6 +35,9 @@ static void do_shutdown(struct context *ctx, int cur)
 	io_set_i(ctx->io, cur);
     if (ctx->cbufo && ctx->cbufo->length - ctx->cbufo->offset)
 	io_set_o(ctx->io, cur);
+    // the commands of a rule with "protected" no longer apply
+    if (acl_calc_requests(ctx))
+	logout_421(ctx);
 }
 
 /* all queued replies go out with TLS, then the shutdown starts; no input until then */

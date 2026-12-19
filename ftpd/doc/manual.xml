@@ -744,8 +744,8 @@ timespec = example {
         the error, and the rule cannot decide. If this occurs when the
         session starts (at the connection, the login or
         <literal>REIN</literal>), after <literal>USER</literal>, or when
-        TLS starts (<literal>AUTH</literal>), the session ends with reply
-        421. A match
+        TLS starts or ends (<literal>AUTH</literal>,
+        <literal>CCC</literal>), the session ends with reply 421. A match
         error in a <literal>readme</literal>, <literal>readme-once</literal>,
         <literal>readme-notify</literal>, <literal>maintainer</literal>,
         <literal>transmission-mode z</literal> or
