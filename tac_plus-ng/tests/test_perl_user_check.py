@@ -96,6 +96,8 @@ MISSING = (
 )
 # the LDAP scripts refuse an empty password before they connect: Net::LDAP refuses the bind
 EMPTY_PASSWORD = ("mavis_tacplus-ng_ldap.pl", "mavis_tacplus_ldap.pl", "mavis_ldap_authonly.pl")
+# these scripts remove a TACPROFILE of the request from a non-ACK answer: the test sends one
+PROFILE_REMOVED = ("mavis_tacplus-ng-demo-database.pl", "mavis_tacplus-ng-demo-mfa.pl")
 
 
 def script_answer(script, env, request, lib):
@@ -138,9 +140,21 @@ class PerlMissingAttributes(unittest.TestCase):
                 if script in EMPTY_PASSWORD:
                     requests.append(("empty password", {"0": "TACPLUS", "4": "alice", "8": "", "49": "AUTH"}))
                 for missing, request in requests:
+                    if script in PROFILE_REMOVED:
+                        request["48"] = "{ }"
                     with self.subTest(script=script, missing=missing):
                         av, result, err = script_answer(script, env, request, fake)
-                        self.assertEqual((av.get("6"), result), ("NAK", "0"), (av, err))
+                        # a non-ACK answer has no profile (mavis/doc/manual.xml)
+                        self.assertEqual((av.get("6"), result, av.get("48")), ("NAK", "0", None), (av, err))
+
+    def test_demo_database_fail_has_no_profile(self):
+        """The demo database sets the profile before it checks the password: a FAIL answer does not keep it."""
+        for name, request in (("wrong password", {"8": "wrong", "49": "AUTH"}),
+                              ("password change", {"8": "demo", "50": "new", "49": "CHPW"})):
+            with self.subTest(request=name):
+                av, result, err = script_answer("mavis_tacplus-ng-demo-database.pl", {},
+                                                dict({"0": "TACPLUS", "4": "alice"}, **request), "")
+                self.assertEqual((av.get("6"), result, av.get("48")), ("NAK", "0", None), (av, err))
 
 
 @unittest.skipUnless(os.path.isfile(os.path.join(LIB, "mavis.py")), "the installation has no Python back-ends")

@@ -66,6 +66,7 @@ while ($in = <>) {
 	goto bye;
 
 fail:
+	$V[AV_A_TACPROFILE] = undef;
 	$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
 	$result = MAVIS_FINAL;
 	goto bye;
