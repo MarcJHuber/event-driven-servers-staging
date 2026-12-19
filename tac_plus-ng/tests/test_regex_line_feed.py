@@ -224,3 +224,36 @@ class MavisArgsLines(DaemonTestCase):
         entries = stub.requests(type="INFO")
         self.assertEqual(len(entries), 1, entries)
         self.assertEqual(entries[0]["custom"], ["pcre2 lines", "posix lines", None, None])
+
+
+class GroupsFilterLastNewline(DaemonTestCase):
+    """A PCRE2 groups module filter with $ does not match before a last newline character.
+
+    A list value cannot carry a LF; with (*ANY), a vertical tab is a newline for PCRE2.
+    """
+
+    CONFIG = """
+	mavis module = groups {
+		memberof filter = /(*ANY)^cn=staff,dc=example$$/
+	}
+""" + Stub.module(childs=(1, 1)) + """
+	user backend = mavis
+	profile p15 { script { if (service == shell) { set priv-lvl = 15 permit } } }
+	profile p1 { script { if (service == shell) { set priv-lvl = 1 permit } } }
+	ruleset {
+		rule staff { script { if (memberof =~ /^cn=staff,/) { profile = p15 permit } } }
+		rule everyone { script { profile = p1 permit } }
+	}
+"""
+
+    def priv_lvl(self, memberof):
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "memberof": memberof}})
+        r = self.connect().author("bob", ["service=shell", "cmd="])
+        self.assertEqual(r.status_name, "PASS_ADD", r)
+        return r.args
+
+    def test_value_with_a_last_newline_is_filtered_out(self):
+        self.assertEqual(self.priv_lvl('"cn=staff,dc=example\x0b"'), ["priv-lvl=1"])
+
+    def test_value_without_newline_passes_as_before(self):
+        self.assertEqual(self.priv_lvl('"cn=staff,dc=example"'), ["priv-lvl=15"])
