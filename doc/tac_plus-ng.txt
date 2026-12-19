@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 0c421b0189ac2bac295fe16f8b7c36a2547c2599 $
+   $Id: 543cc2e51df8a51891459d523cfcdb989ec62e3f $
      __________________________________________________________
 
    Table of Contents
@@ -1969,6 +1969,10 @@ id = spawnd {
    overlap. Networks can be used in ACLs. The parent of a network
    may be set either implicitly (by defining it it parent context)
    or explicitly.
+
+   Network blocks can nest at most 4096 levels. A parent =
+   assignment is a parse error when the network and its parents
+   are then more than 4096 levels.
   net home {
         address = 172.16.0.0/23
         net dev {
@@ -2619,6 +2623,12 @@ profile A {
    processing the configured cmd statements in shell context) or
    standard ACLs (in ACL context). The assignment operations
    (context =, message =) do make sense in shell context only.
+
+   Inside a script, blocks in braces and the actions after if
+   (...) and after else can nest at most 4096 levels. Each of them
+   is one level, thus if (...) { ... } is two levels. A script
+   with more levels is a parse error. In a user profile from a
+   back-end, this parse error makes the profile invalid.
 
    The message PASSWORD = string action sets the password prompt
    of an ASCII login, taking precedence over the PASSWORD user
