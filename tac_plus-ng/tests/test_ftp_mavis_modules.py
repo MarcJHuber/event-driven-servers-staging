@@ -7,15 +7,15 @@ import subprocess
 import unittest
 
 from tactest import DaemonTestCase
+from tactest.crypto import crypt
 from tactest.daemon import prefix, sanitizer_env
 
 PERL = shutil.which("perl") or "/usr/bin/perl"
-SALT = "$6$tactest$"
 
 
-def sha512(password):
-    return subprocess.run([PERL, "-e", "print crypt($ARGV[0], $ARGV[1])", password, SALT], stdout=subprocess.PIPE,
-                          check=True).stdout.decode()
+def password_hash(password):
+    """A crypt(3) hash that the local crypt(3) checks: SHA-512, else bcrypt (OpenBSD)."""
+    return crypt(password, "$6$tactest$", "$2b$08$" + "." * 22)
 
 
 class MavisTestCase(DaemonTestCase):
@@ -58,13 +58,12 @@ BEGIN {
 """
 
 
-@unittest.skipUnless(sha512("x").startswith(SALT), "the crypt() of the C library has no SHA-512")
 class FtpPasswdScript(MavisTestCase):
     """mavis_ftp_passwd.pl: a password field that is empty, short or locked never matches."""
 
     def test_password_field(self):
         lib = os.path.dirname(self.scratch_file("PasswdFixture.pm", PASSWD_FIXTURE))
-        alice = sha512("alicepw")
+        alice = password_hash("alicepw")
         fields = {"alice": alice, "empty": "", "short": "ab", "bang": "!" + alice, "asterisk": "*"}
         passwd = self.scratch_file("passwd", "".join(f"{u}:{f}:4242:4242:{u}:/home/{u}:/bin/sh\n"
                                                      for u, f in fields.items()))
@@ -72,11 +71,11 @@ class FtpPasswdScript(MavisTestCase):
         logins = (("alice", "alicepw", True), ("alice", "wrong", False), ("empty", "", False),
                   ("empty", "wrong", False), ("short", "wrong", False), ("bang", "alicepw", False),
                   ("asterisk", "wrong", False))
-        for crypt, extra in (("C library", ""), ("NULL for an unknown setting", '\t\tsetenv NULL_CRYPT = "1"\n')):
+        for crypt_name, extra in (("C library", ""), ("NULL for an unknown setting", '\t\tsetenv NULL_CRYPT = "1"\n')):
             modules = (f'\tmavis module = external {{\n\t\tsetenv PASSWD_FILE = "{passwd}"\n{extra}'
                        f'\t\texec = "{PERL}" "perl" "-I{lib}" "-MPasswdFixture" "{script}"\n\t}}\n')
             for user, password, ok in logins:
-                with self.subTest(crypt=crypt, user=user, password=password):
+                with self.subTest(crypt=crypt_name, user=user, password=password):
                     (answer,) = self.answers(modules, user, password)
                     if ok:
                         self.assertEqual(answer.get("DBPASSWORD"), password, answer)
@@ -91,13 +90,17 @@ class FtpPasswdScript(MavisTestCase):
 NULL_CRYPT = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
-#include <stddef.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 char *crypt(const char *key, const char *setting)
 {
     static char *(*next)(const char *, const char *);
-    if (setting[0] != '$')
+    if (setting[0] != '$') {
+	close(open(getenv("NULL_CRYPT_MARK"), O_CREAT | O_WRONLY, 0600));	// the test checks that it got here
 	return NULL;
+    }
     if (!next)
 	next = (char *(*)(const char *, const char *)) dlsym(RTLD_NEXT, "crypt");
     return next(key, setting);
@@ -105,7 +108,6 @@ char *crypt(const char *key, const char *setting)
 """
 
 
-@unittest.skipUnless(sha512("x").startswith(SALT), "the crypt() of the C library has no SHA-512")
 class CryptNull(MavisTestCase):
     """system and userdb: a NULL result of crypt() is no match, and the module goes on."""
 
@@ -115,24 +117,36 @@ class CryptNull(MavisTestCase):
             self.skipTest("no C compiler for the LD_PRELOAD library")
         src = self.scratch_file("null_crypt.c", NULL_CRYPT)
         lib = os.path.join(os.path.dirname(src), "null_crypt.so")
-        subprocess.run([cc, "-shared", "-fPIC", "-o", lib, src, "-ldl"], check=True, timeout=120,
-                       stdin=subprocess.DEVNULL, capture_output=True)
+        # dlsym() is in libc on OpenBSD and glibc 2.34 and later, else in libdl
+        for libs in ([], ["-ldl"]):
+            p = subprocess.run([cc, "-shared", "-fPIC", "-Wl,--no-undefined", "-o", lib, src, *libs], timeout=120,
+                               stdin=subprocess.DEVNULL, capture_output=True, check=False)
+            if not p.returncode:
+                break
+        self.assertEqual(p.returncode, 0, p.stderr.decode(errors="replace"))
         # a gcc build: the library comes before libasan
-        return {"LD_PRELOAD": lib,
+        return {"LD_PRELOAD": lib, "NULL_CRYPT_MARK": os.path.join(os.path.dirname(src), "null_crypt.called"),
                 "ASAN_OPTIONS": ":".join(filter(None, (sanitizer_env().get("ASAN_OPTIONS"), "verify_asan_link_order=0")))}
 
     def check(self, modules, logins):
-        for crypt, env in (("C library", None), ("NULL for an unknown setting", self.null_crypt_env())):
+        """logins: (user, password, ok); each user but alice has a field without "$", so crypt() gives NULL."""
+        null_env = self.null_crypt_env()
+        mark = null_env["NULL_CRYPT_MARK"]
+        for crypt_name, env in (("C library", None), ("NULL for an unknown setting", null_env)):
             for user, password, ok in logins:
-                with self.subTest(crypt=crypt, user=user, password=password):
+                with self.subTest(crypt=crypt_name, user=user, password=password):
+                    if os.path.exists(mark):
+                        os.unlink(mark)
                     (answer,) = self.answers(modules, user, password, env=env)
                     if ok:
                         self.assertEqual(answer.get("DBPASSWORD"), password, answer)
                     else:
                         self.assertNotIn("DBPASSWORD", answer)
+                    if env:
+                        self.assertEqual(os.path.exists(mark), user != "alice", "the NULL result of crypt()")
 
     def test_system_passwd_file(self):
-        alice = sha512("alicepw")
+        alice = password_hash("alicepw")
         passwd = self.scratch_file("passwd", f"alice:{alice}:4242:4242::/:/bin/sh\nempty::4243:4243::/:/bin/sh\n"
                                              "locked:*:4244:4244::/:/bin/sh\n")
         self.check(f'\tmavis module = system {{\n\t\tpasswd file = "{passwd}"\n\t}}\n',
@@ -140,20 +154,19 @@ class CryptNull(MavisTestCase):
                     ("locked", "x", False)))
 
     def test_userdb_crypt(self):
-        alice = sha512("alicepw")
+        alice = password_hash("alicepw")
         self.check(f'\tmavis module = userdb {{\n\t\tuser = alice {{ password = crypt "{alice}" }}\n'
                    '\t\tuser = locked { password = crypt "*" }\n\t}\n',
                    (("alice", "alicepw", True), ("alice", "wrong", False), ("locked", "x", False)))
 
 
-@unittest.skipUnless(sha512("x").startswith(SALT), "the crypt() of the C library has no SHA-512")
 class LongLines(MavisTestCase):
     """system and asciiftp skip a line that does not fit into the read buffer, and read the lines after it."""
 
     LONG = "#" + "x" * 20000 + "\n"
 
     def system(self, files="", checks=""):
-        alice = sha512("alicepw")
+        alice = password_hash("alicepw")
         passwd = self.scratch_file("passwd", f"{self.LONG}alice:{alice}:4242:4242::/:/bin/sh\n")
         return f'\tmavis module = system {{\n\t\tpasswd file = "{passwd}"\n{files}{checks}\t}}\n'
 
@@ -183,13 +196,18 @@ class LongLines(MavisTestCase):
         self.assertEqual(answer.get("DBCERTSUBJ"), "/CN=alice", answer)
 
     def test_long_line_at_the_end_of_a_read(self):
-        """The long line ends in a later read; the line after it is read."""
-        for size in (16382, 16383, 16384, 16385, 40000):
+        """The long line ends in a later read; the line after it is read, and no part of it is a record."""
+        alice = password_hash("alicepw")
+        bob = password_hash("bobpw")
+        for size in (16300, 16382, 16383, 16384, 16385, 40000):
             with self.subTest(size=size):
-                alice = sha512("alicepw")
-                passwd = self.scratch_file("passwd", "#" + "x" * size + f"\nalice:{alice}:4242:4242::/:/bin/sh\n")
-                (answer,) = self.answers(f'\tmavis module = system {{\n\t\tpasswd file = "{passwd}"\n\t}}\n')
+                passwd = self.scratch_file("passwd", "#" + "x" * size + f"bob:{bob}:4243:4243::/:/bin/sh\n"
+                                                     f"alice:{alice}:4242:4242::/:/bin/sh\n")
+                modules = f'\tmavis module = system {{\n\t\tpasswd file = "{passwd}"\n\t}}\n'
+                (answer,) = self.answers(modules)
                 self.assertEqual(answer.get("DBPASSWORD"), "alicepw", answer)
+                (answer,) = self.answers(modules, "bob", "bobpw")
+                self.assertNotIn("DBPASSWORD", answer)
 
     def test_nul_byte(self):
         """A line with a NUL byte is skipped: its part before the NUL does not match, and the next line is read."""
