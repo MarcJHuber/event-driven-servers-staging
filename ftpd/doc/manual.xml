@@ -1878,6 +1878,15 @@ binary-only acl binary = permit</screen>
       <screen xml:space="preserve">command = site chmod { acl connect = log permit }
 command = pass { acl not real = log permit }
 </screen>
+      <para>The rules of a command apply in their order. A rule applies
+      if its ACL matches, or with <literal>not</literal>, if its ACL does
+      not match. The first rule that applies permits or denies the command.
+      If no rule applies, the command is denied. A command without
+      <literal>command</literal> rules uses its built-in ACL (for example
+      <literal>real</literal> for <literal>DELE</literal>). A denied command
+      gets reply 502, or 530 before the login. A rule that needs the path
+      or the argument is decided with the command, and a command that it
+      denies gets reply 504.</para>
     </section>
     <section>
       <title>Path-rewriting using PCRE</title>

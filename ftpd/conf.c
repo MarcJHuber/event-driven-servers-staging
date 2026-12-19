@@ -116,17 +116,35 @@ void acl_finish()
     int i;
     struct service_req *cmds = requests;
 
-    for (i = 0; cmds->cmd; i++, cmds++) {
-	requests_aclset[i] = Xcalloc(1, sizeof(struct acl_set));
-	requests_aclset[i]->acl = lookup_acl(NULL, cmds->acl_default_name);
-	requests_aclset[i]->permit = 1;
-    }
+    // the built-in ACL only for a command without "command =" rules
+    for (i = 0; cmds->cmd; i++, cmds++)
+	if (!requests_aclset[i]) {
+	    requests_aclset[i] = Xcalloc(1, sizeof(struct acl_set));
+	    requests_aclset[i]->acl = lookup_acl(NULL, cmds->acl_default_name);
+	    requests_aclset[i]->permit = 1;
+	}
 
-    for (cmds = requests_site, i = 0; cmds->cmd; i++, cmds++) {
-	requests_site_aclset[i] = Xcalloc(1, sizeof(struct acl_set));
-	requests_site_aclset[i]->acl = lookup_acl(NULL, cmds->acl_default_name);
-	requests_site_aclset[i]->permit = 1;
+    for (cmds = requests_site, i = 0; cmds->cmd; i++, cmds++)
+	if (!requests_site_aclset[i]) {
+	    requests_site_aclset[i] = Xcalloc(1, sizeof(struct acl_set));
+	    requests_site_aclset[i]->acl = lookup_acl(NULL, cmds->acl_default_name);
+	    requests_site_aclset[i]->permit = 1;
+	}
+}
+
+/* the first rule of a command that applies decides, else S_deny; S_error, or S_unknown if a rule needs arg or path */
+enum token eval_acl_set(struct context *ctx, struct acl_set *a, char *arg, char *path, int *log)
+{
+    for (; a; a = a->next) {
+	enum token res = eval_ftp_acl(ctx, a->acl, arg, path);
+	*log = a->log;
+	if (res != S_permit && res != S_deny)
+	    return res;
+	if ((res == S_permit) != a->negate)
+	    return a->permit ? S_permit : S_deny;
     }
+    *log = 0;
+    return S_deny;
 }
 
 /* 1: match, 0: no match, -1: the match stopped with an error (logged) */
@@ -391,10 +409,28 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 
 static void acl_conf_copy(struct context *);
 
+/* the commands that the session may use; "dunno": decided with the argument and path of the command */
+static void calc_requests(struct context *ctx, struct service_req *cmds, struct acl_set **as, set64 *req, set64 *dunno, set64 *log)
+{
+    for (int i = 0; cmds->cmd; i++, cmds++) {
+	int do_log;
+	switch (eval_acl_set(ctx, as[i], NULL, NULL, &do_log)) {
+	case S_permit:
+	    break;
+	case S_deny:
+	case S_error:
+	    continue;
+	default:
+	    SET64_SET(i, *dunno);
+	}
+	SET64_SET(i, *req);
+	if (do_log)
+	    SET64_SET(i, *log);
+    }
+}
+
 void acl_calc(struct context *ctx)
 {
-    int i;
-    struct service_req *cmds = requests;
     SET64_ZERO(ctx->requests);
     SET64_ZERO(ctx->requests_dunno);
     SET64_ZERO(ctx->requests_site);
@@ -403,60 +439,8 @@ void acl_calc(struct context *ctx)
     SET64_ZERO(ctx->requests_site_log);
     ctx->regex_error = 0;
 
-    for (i = 0; cmds->cmd; i++, cmds++)
-	switch (eval_ftp_acl(ctx, requests_aclset[i]->acl, NULL, NULL)) {
-	case S_error:
-	    break;
-	case S_permit:
-	    if (!requests_aclset[i]->negate || !requests_aclset[i]->permit) {
-		SET64_SET(i, ctx->requests);
-		if (requests_aclset[i]->log)
-		    SET64_SET(i, ctx->requests_log);
-	    }
-	    break;
-	case S_deny:
-	    if (requests_aclset[i]->negate && !requests_aclset[i]->permit) {
-		SET64_SET(i, ctx->requests);
-		if (requests_aclset[i]->log)
-		    SET64_SET(i, ctx->requests_log);
-	    }
-	    break;
-	default:
-	    {
-		SET64_SET(i, ctx->requests);
-		SET64_SET(i, ctx->requests_dunno);
-		if (requests_aclset[i]->log)
-		    SET64_SET(i, ctx->requests_log);
-	    }
-	}
-
-    cmds = requests_site;
-    for (i = 0; cmds->cmd; i++, cmds++)
-	switch (eval_ftp_acl(ctx, requests_site_aclset[i]->acl, NULL, NULL)) {
-	case S_error:
-	    break;
-	case S_permit:
-	    if (!requests_site_aclset[i]->negate || !requests_site_aclset[i]->permit) {
-		SET64_SET(i, ctx->requests_site);
-		if (requests_aclset[i]->log)
-		    SET64_SET(i, ctx->requests_site_log);
-	    }
-	    break;
-	case S_deny:
-	    if (requests_site_aclset[i]->negate && !requests_site_aclset[i]->permit) {
-		SET64_SET(i, ctx->requests_site);
-		if (requests_aclset[i]->log)
-		    SET64_SET(i, ctx->requests_site_log);
-	    }
-	    break;
-	default:
-	    {
-		SET64_SET(i, ctx->requests_site);
-		SET64_SET(i, ctx->requests_site_dunno);
-		if (requests_aclset[i]->log)
-		    SET64_SET(i, ctx->requests_site_log);
-	    }
-	}
+    calc_requests(ctx, requests, requests_aclset, &ctx->requests, &ctx->requests_dunno, &ctx->requests_log);
+    calc_requests(ctx, requests_site, requests_site_aclset, &ctx->requests_site, &ctx->requests_site_dunno, &ctx->requests_site_log);
 
     acl_conf_copy(ctx);
 

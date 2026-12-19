@@ -130,7 +130,7 @@ void checkcmd(struct context *ctx, char *cmd)
     }
 
     if (SET64_ISSET(i, req_dunno)) {
-	int res = 0;
+	int res = 0, rule_log;
 	char *path = NULL;
 	if (arg && *arg && cmds[i].buildpath) {
 	    char *t = arg;
@@ -141,19 +141,7 @@ void checkcmd(struct context *ctx, char *cmd)
 	    path = buildpath(ctx, t);
 	}
 
-	res = eval_ftp_acl(ctx, ras[i]->acl, arg, path);	// S_permit: acl matched
-
-	switch (res) {
-	case S_permit:
-	    res = (!ras[i]->negate || !ras[i]->permit) ? S_permit : S_deny;
-	    break;
-	case S_error:
-	    res = S_deny;
-	    break;
-	default:
-	    res = (ras[i]->negate && !ras[i]->permit) ? S_permit : S_deny;
-	    break;
-	}
+	res = eval_acl_set(ctx, ras[i], arg, path, &rule_log);
 
 	if (res != S_permit) {
 	    if (ctx->state == ST_conn)
@@ -165,7 +153,7 @@ void checkcmd(struct context *ctx, char *cmd)
 	    Debug((DEBUG_COMMAND, "- %s (not for this parameter)\n", __func__));
 	    return;
 	}
-	if (requests_aclset[i]->log)
+	if (rule_log)
 	    do_log = 1;
     }
 
