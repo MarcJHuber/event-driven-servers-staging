@@ -414,18 +414,15 @@ static void calc_requests(struct context *ctx, struct service_req *cmds, struct 
 {
     for (int i = 0; cmds->cmd; i++, cmds++) {
 	int do_log;
-	switch (eval_acl_set(ctx, as[i], NULL, NULL, &do_log)) {
-	case S_permit:
-	    break;
-	case S_deny:
-	case S_error:
-	    continue;
-	default:
-	    SET64_SET(i, *dunno);
-	}
-	SET64_SET(i, *req);
-	if (do_log)
+	enum token res = eval_acl_set(ctx, as[i], NULL, NULL, &do_log);
+	// the log flag of an undecided command comes from the rule that decides it in checkcmd()
+	if (do_log && (res == S_permit || res == S_deny))
 	    SET64_SET(i, *log);
+	if (res == S_deny || res == S_error)
+	    continue;
+	if (res != S_permit)
+	    SET64_SET(i, *dunno);
+	SET64_SET(i, *req);
     }
 }
 
