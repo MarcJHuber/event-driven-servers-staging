@@ -241,6 +241,7 @@ struct buffer *buffer_reply(struct buffer *, char *, size_t);
 char *parsepath(struct context *, char *);
 char *buildpath(struct context *, char *);
 
+int is_incoming(struct context *, char *, struct stat *);
 int check_incoming(struct context *, char *, struct stat *, u_int);
 
 char *lookup_uid(struct context *, uid_t);

@@ -115,13 +115,13 @@ char *buildpath(struct context *ctx, char *path)
     return t;
 }
 
-/* check_incoming: returns TRUE if valid upload path, st describes its directory */
+/* is_incoming: returns TRUE if valid upload path, st describes its directory; changes no ids */
 
-int check_incoming(struct context *ctx, char *path, struct stat *st, u_int mask)
+int is_incoming(struct context *ctx, char *path, struct stat *st)
 {
     struct stat root;
     int res;
-    Debug((DEBUG_PATH, "  check_incoming %s\n", path));
+    Debug((DEBUG_PATH, "  is_incoming %s\n", path));
 
     if (!ctx->incoming || !strchr(path, '/'))
 	return 0;
@@ -137,6 +137,15 @@ int check_incoming(struct context *ctx, char *path, struct stat *st, u_int mask)
     if (stat("/", &root) || (root.st_dev == st->st_dev && root.st_ino == st->st_ino))
 	return 0;
     Debug((DEBUG_PATH, "  regex passed"));
+    return -1;
+}
+
+/* check_incoming: as is_incoming(), then acts as the owner of the upload directory */
+
+int check_incoming(struct context *ctx, char *path, struct stat *st, u_int mask)
+{
+    if (!is_incoming(ctx, path, st))
+	return 0;
     UNUSED_RESULT(seteuid(0));
     setgroups(0, NULL);
     UNUSED_RESULT(setegid(st->st_gid));

@@ -352,7 +352,7 @@ static char *list_one(struct context *ctx, char *filename, enum list_mode mode, 
 
 	    if (S_ISDIR(st.st_mode)) {
 		if (ctx->anonymous) {
-		    if (check_incoming(ctx, filename, &st, 077)) {
+		    if (is_incoming(ctx, filename, &st)) {
 			*t++ = 'c';	/* file creation should succeed */
 			*t++ = 'm';	/* directory creation should succeed */
 		    }
