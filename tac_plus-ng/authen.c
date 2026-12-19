@@ -835,9 +835,25 @@ static void chap_helper(tac_session *session, enum token *res, enum hint_enum *h
 static void do_mfa(tac_session * session);
 static void do_rad_mfa(tac_session * session);
 
-static void wipe_string(void *s)
+struct wipe_span {
+    void *p;
+    size_t len;
+};
+
+static void wipe_span(void *p)
 {
-    cleanse_string(s);
+    struct wipe_span *w = p;
+    memwipe(w->p, w->len);
+}
+
+// A copy of packet data can hold a password, also after a NUL: the session erases all len bytes when it ends.
+static void *mem_copy_wiped(tac_session *session, void *p, size_t len)
+{
+    struct wipe_span *w = mem_alloc(session->mem, sizeof(struct wipe_span));
+    w->p = mem_copy(session->mem, p, len);
+    w->len = len;
+    mem_add_free(session->mem, wipe_span, w);
+    return w->p;
 }
 
 static int authen_final(tac_session *session, enum token res, char *info, enum hint_enum hint, char *msg, int msg_len, u_char *data, int data_len)
@@ -1387,7 +1403,7 @@ static void do_chpass(tac_session *session)
     int nomatch = strcmp(session->authen_data->msg, session->password_new);
     // the confirmation is a copy of the new password: erase it; a MAVIS answer runs this function again
     if (session->authen_data->msg != session->password_new) {
-	cleanse_string(session->authen_data->msg);
+	memwipe(session->authen_data->msg, session->authen_data->msg_len);
 	session->authen_data->msg = nomatch ? NULL : session->password_new;
     }
     if (nomatch) {
@@ -1750,7 +1766,7 @@ static void do_ascii_login(tac_session *session)
 	if ((session->ctx->realm->chpass == TRISTATE_YES) && !session->challenge && !session->passwd_oneshot
 	    && (!session->user || ((session->user->chalresp != TRISTATE_YES) && !session->user->passwd_oneshot))
 	    && (!session->password[0] && (pw_ix == PW_MAVIS || (session->ctx->realm->mavis_userdb == TRISTATE_YES)))) {
-	    mem_free(session->mem, &session->password);
+	    // the session erases the copy when it ends
 	    session->password = NULL;
 	    session->authfn = do_chpass;
 	    session->flag_mavis_auth = 0;
@@ -2704,10 +2720,9 @@ void authen(tac_session *session, tac_pak_hdr *hdr)
 	    if (session->nac_addr_valid)
 		get_revmap_nac(session);
 	    p += start->rem_addr_len;
-	    session->authen_data->data = (u_char *) mem_copy(session->mem, p, start->data_len);
-	    session->authen_data->data_len = start->data_len;
 	    // PAP: the data is the password, and an error reply can come before do_pap() takes it
-	    mem_add_free(session->mem, wipe_string, session->authen_data->data);
+	    session->authen_data->data = (u_char *) mem_copy_wiped(session, p, start->data_len);
+	    session->authen_data->data_len = start->data_len;
 
 	    session->priv_lvl = start->priv_lvl;
 	    if (session->priv_lvl & ~0xf) {
@@ -2733,10 +2748,10 @@ void authen(tac_session *session, tac_pak_hdr *hdr)
 	username_required = 0;
 	session->authen_data->msg_len = ntohs(cont->user_msg_len);
 	session->authen_data->data_len = ntohs(cont->user_data_len);
-	session->authen_data->msg = mem_copy(session->mem, (u_char *) cont + TAC_AUTHEN_CONT_FIXED_FIELDS_SIZE, session->authen_data->msg_len);
+	session->authen_data->msg = mem_copy_wiped(session, (u_char *) cont + TAC_AUTHEN_CONT_FIXED_FIELDS_SIZE, session->authen_data->msg_len);
 	session->authen_data->data =
-	    (u_char *) mem_copy(session->mem, (u_char *) cont + TAC_AUTHEN_CONT_FIXED_FIELDS_SIZE + session->authen_data->msg_len,
-				session->authen_data->data_len);
+	    (u_char *) mem_copy_wiped(session, (u_char *) cont + TAC_AUTHEN_CONT_FIXED_FIELDS_SIZE + session->authen_data->msg_len,
+				      session->authen_data->data_len);
     }
 
     if (session->authfn) {

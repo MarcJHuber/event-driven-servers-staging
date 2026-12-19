@@ -100,6 +100,16 @@ class LocalUser(PasswordCopiesCase):
         self.assertEqual(r.statuses, ["GETPASS", "GETPASS", "PASS"], r)
         self.assert_no_copies()
 
+    def test_password_with_a_nul(self):
+        """The daemon erases all bytes of the field, also the bytes after a NUL that ends the password string."""
+        with self.connect() as c:
+            self.assertEqual(c.pap("alice", b"x\0" + PASSWORD.encode()).status_name, "FAIL")
+        self.assert_no_copies()
+        with self.connect() as c:
+            r = c.ascii_login("alice", [b"x\0" + WRONG_PASSWORD.encode(), b"y\0" + NEW_PASSWORD.encode()])
+        self.assertEqual(r.statuses, ["GETPASS", "GETPASS", "FAIL"], r)
+        self.assert_no_copies()
+
     @needs_loopback_net
     def test_radius_pap(self):
         """RADIUS PAP over UDP and TCP: User-Password."""
@@ -154,6 +164,22 @@ class MavisUser(PasswordCopiesCase):
         self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"], r)
         # the back-end got the new password
         self.assertEqual([(e["result"], e["new_password"]) for e in Stub(d).requests(type="CHPW")], [("ACK", True)])
+        self.assert_no_copies(d)
+
+    def test_password_change_confirmation_with_a_nul(self):
+        """The confirmation matches up to its NUL; the bytes after the NUL go too."""
+        d = self.start()
+        with d.connect() as c:
+            r = c.ascii_login("bob", "", data=[PASSWORD, NEW_PASSWORD, NEW_PASSWORD.encode() + b"\0" + WRONG_PASSWORD.encode()])
+        self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"], r)
+        self.assert_no_copies(d)
+
+    def test_password_change_dialog_after_a_nul(self):
+        """A password that starts with a NUL is an empty one and starts the password change dialog."""
+        d = self.start()
+        with d.connect() as c:
+            r = c.ascii_login("bob", b"\0" + WRONG_PASSWORD.encode(), data=[PASSWORD, NEW_PASSWORD, NEW_PASSWORD])
+        self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"], r)
         self.assert_no_copies(d)
 
     def test_password_change_confirmation_differs(self):
