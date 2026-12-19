@@ -213,6 +213,8 @@ void cleanup_data(struct context *ctx, int cur __attribute__((unused)))
     ctx->estp_valid = 0;
     ctx->passive_transfer = 0;
     ctx->transfer_in_progress = 0;
+    // the TYPE A line end state of this transfer must not apply to the next one
+    ctx->lastchar = 0;
 
     if (ctx->dfn > -1) {
 	ctx->iomode = IOMODE_dunno, ctx->iomode_fixed = 0;

@@ -55,6 +55,8 @@ static void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 	if (!ro) {
 	    ctx->dbufi = buffer_free_all(ctx->dbufi);
 	    lseek(ctx->ffn, pos, SEEK_SET);
+	    // the upload decoder has read no byte yet: a CR in the file is no CR of the upload
+	    ctx->lastchar = 0;
 	    ctx->remaining = 0, ctx->offset = 0;
 
 	    if (io_get_cb_i(ctx->io, ctx->dfn) == (void *) socket2buffer) {
@@ -217,7 +219,6 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
 	    if (ctx->use_ascii) {
 		ctx->offset = 0;
 		ctx->remaining = st.st_size;
-		ctx->lastchar = 0;
 		io_sched_add(ctx->io, ctx, (void *) skipbytes, 0, 0);
 #ifdef WITH_MMAP
 		if (use_mmap)
