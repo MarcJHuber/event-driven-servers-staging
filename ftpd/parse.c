@@ -121,7 +121,7 @@ void checkcmd(struct context *ctx, char *cmd)
     transfer = cmds == requests && is_transfer(cmds + i);
 
     if (!SET64_ISSET(i, req)) {
-	if (SET64_ISSET(i, req_log))
+	if (do_log || SET64_ISSET(i, req_log))
 	    ftp_log(ctx, LOG_COMMAND | LOG_OVERRIDE, (!site && (i == idx_pass) && !ctx->anonymous) ? "PASS ???" : cpy);
 	if (transfer)
 	    end_restart(ctx);
@@ -167,7 +167,7 @@ void checkcmd(struct context *ctx, char *cmd)
 	res = eval_acl_set(ctx, ras[i], arg, path, &rule_log);
 
 	if (res != S_permit) {
-	    if (rule_log)
+	    if (do_log || rule_log)
 		ftp_log(ctx, LOG_COMMAND | LOG_OVERRIDE, (!site && (i == idx_pass) && !ctx->anonymous) ? "PASS ???" : cpy);
 	    if (transfer)
 		end_restart(ctx);
