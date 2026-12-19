@@ -3358,9 +3358,11 @@ aaa authentication login default group tacacs+ local</screen>
           to stay in one line.
           This applies to command arguments, <literal>client regex</literal>,
           ACLs, scripts and rewrite rules. An authorization request with a line feed or a
-          carriage return in an attribute-value pair fails, and the daemon
-          writes the message <literal>Illegal arg from NAS</literal> to the
-          log.</para>
+          carriage return before the first NUL of an attribute-value pair
+          fails, and the daemon writes the message
+          <literal>Illegal arg from NAS</literal> to the log. Bytes after a
+          NUL are not part of the value, and a line feed there does not make
+          the request fail.</para>
           <para>A POSIX pattern has a size limit. This applies to command
           arguments, ACLs and scripts. The C library makes a copy of the item
           before each repetition, and its memory use increases with the

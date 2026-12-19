@@ -2495,6 +2495,10 @@ class CommandWithLineFeed(TacPlusTestCase):
     def test_line_feed_in_another_argument(self):
         self.assertEqual(self.author("cmd=ping", "cmd-arg=x", "x=1\ny=2"), "FAIL")
 
+    def test_line_feed_after_a_nul_is_not_part_of_the_value(self):
+        """The command arguments are C strings, so the rules do not see this LF."""
+        self.assertEqual(self.author("cmd=show", "cmd-arg=version\x00\nreload"), "PASS_ADD")
+
     def test_commands_without_line_feed_match_as_before(self):
         self.assertEqual(self.author("cmd=show", "cmd-arg=version"), "PASS_ADD")
         self.assertEqual(self.author("cmd=show", "cmd-arg=clock"), "PASS_ADD")
