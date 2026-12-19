@@ -555,7 +555,11 @@ class SecretValues(unittest.TestCase):
         """The mark went to the include or regex-match-case token, not to the value that the statement got."""
         for inc, body in [("SECRET-I1\n", "\tuser u { password login = include = \"%s\" }\n"),
                           ("# empty\n", "\tuser u { password login = include = \"%s\" SECRET-I2 }\n"),
-                          ("", "\tuser u { password login = regex-match-case = yes SECRET-I3 }\n")]:
+                          ("", "\tuser u { password login = regex-match-case = yes SECRET-I3 }\n"),
+                          ("", "\talias nothing { }\n\tuser u { password login = nothing regex-match-case = no"
+                               " nothing regex-match-case = yes nothing SECRET-I4 }\n"),
+                          ("", "\tuser u { password login = regex-match-case = \"pkcs11:pin-value=SECRET-I5\" }\n"),
+                          ("", "\tuser u { password login = regex-match-case \"pkcs11:pin-value=SECRET-I6\" }\n")]:
             with self.subTest(inc=inc, body=body), tempfile.TemporaryDirectory() as tmp:
                 path = os.path.join(tmp, "inc.cfg")
                 with open(path, "w") as f:

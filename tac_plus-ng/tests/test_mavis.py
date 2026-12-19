@@ -6386,6 +6386,38 @@ class ProfileRegexCase(DaemonTestCase):
         self.assertEqual(self.daemon.workers(), workers)
 
 
+class ProfileTokenSeries(DaemonTestCase):
+    """A MAVIS profile with a long series of empty alias names or "regex-match-case" settings parses.
+
+    The tokenizer called itself once for each item of the series, and the stack of the worker ran out (from
+    about 10000 items with ASan, 45000 without).
+    """
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + "\talias nothing { }\n"
+    ITEMS = 100000
+    RULE = 'profile { script { if (user =~ "%s") { set priv-lvl = 15 permit } permit } }'
+
+    def test_series(self):
+        workers = self.daemon.workers()
+        stub = Stub(self.daemon)
+        # the regex after "regex-match-case = no" matches without case; the first setting of a series applies
+        for first, item, regex, args in (("", "nothing ", "^alice$", ["priv-lvl=15"]),
+                                         ("", "regex-match-case = no ", "^ALICE$", ["priv-lvl=15"]),
+                                         ("regex-match-case = no ", "regex-match-case = yes ", "^ALICE$", ["priv-lvl=15"]),
+                                         ("regex-match-case = yes ", "regex-match-case = no ", "^ALICE$", [])):
+            with self.subTest(first=first, item=item):
+                profile = "{ %s%s%s }" % (first, item * self.ITEMS, self.RULE % regex)
+                stub.set(users={"alice": {"password": "pw", "profile": profile}})
+                r = self.connect().author("alice", ["service=shell", "cmd="])
+                self.assertEqual((r.status_name, r.args), ("PASS_ADD", args))
+        # the "=" and the value follow "regex-match-case" directly
+        for profile in ("{ %s= yes }" % ("regex-match-case " * self.ITEMS), "{ regex-match-case regex-match-case = yes = no }"):
+            with self.subTest(profile=profile[-40:]):
+                stub.set(users={"alice": {"password": "pw", "profile": profile}})
+                self.assertEqual(self.connect().pap("alice", "pw").status_name, "FAIL")
+        self.assertEqual(self.daemon.workers(), workers)
+
+
 # "naskey" and "enablepw", encrypted with the type6-key "demo"
 NASKEY_6 = r"KIXTPG^HRJ]FIdaO\IN]fRbFKaTAAB"
 ENABLEPW_6 = r"JGRZhS_TGAab^`ZXC]XKadGG]ihdiNAAB"
