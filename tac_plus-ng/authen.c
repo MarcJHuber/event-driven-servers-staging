@@ -1408,7 +1408,7 @@ static void do_enable_augmented(tac_session *session)
 	u = strchr(session->authen_data->msg, ' ');
 	if (!u || u == session->authen_data->msg) {
 	    cleanse_string(session->authen_data->msg);
-	    authen_final(session, S_deny, info, hint, NULL, 0, NULL, 0);
+	    authen_final(session, S_deny, info, hint, resp, 0, NULL, 0);
 	    return;
 	}
 	session->enable_augmented_line = BISTATE_YES;
@@ -1426,7 +1426,7 @@ static void do_enable_augmented(tac_session *session)
 
     // a "rewrite user" can leave an empty user name
     if (!session->username.txt[0]) {
-	authen_final(session, S_deny, info, hint, NULL, 0, NULL, 0);
+	authen_final(session, S_deny, info, hint, resp, 0, NULL, 0);
 	return;
     }
 
@@ -1455,7 +1455,7 @@ static void do_enable_augmented(tac_session *session)
     if (res == S_permit)
 	resp = NULL;
 
-    authen_final(session, res, info, hint, NULL, 0, NULL, 0);
+    authen_final(session, res, info, hint, resp, 0, NULL, 0);
 }
 
 static void do_enable(tac_session *session)

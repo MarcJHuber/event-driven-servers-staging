@@ -511,6 +511,13 @@ class Enable(DaemonTestCase):
         results = parallel(lambda password, source: self.enable(password, "$enable$", source).status_name, cases)
         self.assertEqual(results, ["PASS", "FAIL", "FAIL", "FAIL"])
 
+    def test_augmented_enable_denied_message(self):
+        """A failed augmented enable sends the message of the other enable requests."""
+        for line in ("login wrong", "levels loginpw", "loginpw"):
+            with self.subTest(line=line):
+                r = self.enable(line, "$enable$", "127.0.0.52")
+                self.assertEqual((r.statuses, r.server_msg), (["GETPASS", "FAIL"], "Permission denied."), r)
+
 
 @needs_loopback_net
 class AugmentedEnableDeviceScript(DaemonTestCase):
