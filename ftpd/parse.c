@@ -168,9 +168,11 @@ void checkcmd(struct context *ctx, char *cmd)
 	if (t && cmds[i].buildpath) {
 	    if ((!site && (i == idx_mff || i == idx_mfmt)) || (site && (i == idx_chmod))) {
 		for (; *t && !isspace((int) *t); t++);
-		// the handler takes the name after one space
+		// MFF and MFMT take the name after one space, SITE CHMOD after all spaces
 		if (*t)
 		    t++;
+		if (site)
+		    for (; *t && isspace((int) *t); t++);
 	    }
 	    path = buildpath(ctx, t);
 	}
