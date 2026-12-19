@@ -2504,6 +2504,40 @@ class CommandWithLineFeed(TacPlusTestCase):
         self.assertEqual(self.statuses("tty1"), self.ALL_FAIL)
 
 
+class RewriteWithLineFeed(TacPlusTestCase):
+    """tac_plus: a rewrite regex with ^ and $ does not match one line of a user name with a line feed."""
+
+    CONFIG = """
+	rewrite = names {
+		rewrite /^admin$$/ alice
+	}
+	host = rewriting {
+		address = 127.0.0.1/32
+		rewrite user = names
+	}
+"""
+
+    def logged_user(self, user):
+        from tactest.tacacs import ACCT_FLAG_START
+        offset = self.daemon.log_size("accounting")
+        r = self.connect().acct(user, ["task_id=1", "service=shell", "cmd=marker"], flags=ACCT_FLAG_START)
+        self.assertEqual(r.status_name, "SUCCESS", r)
+        return self.daemon.wait_log("accounting", "marker", offset=offset)
+
+    def test_user_with_a_line_feed(self):
+        log = self.logged_user("guest\nadmin")
+        self.assertIn("admin", log)
+        self.assertNotIn("alice", log)
+
+    def test_user_with_a_last_line_feed(self):
+        log = self.logged_user("admin\n")
+        self.assertIn("admin", log)
+        self.assertNotIn("alice", log)
+
+    def test_user_without_line_feed_is_rewritten_as_before(self):
+        self.assertIn("alice", self.logged_user("admin"))
+
+
 class CommandWithLineFeedBackendError(TacPlusTestCase):
     """tac_plus: an argument with a LF fails also when the back-end answers ERROR for the user."""
 

@@ -9,7 +9,8 @@ import os
 import time
 import unittest
 
-from tactest import DaemonTestCase, Stub, Syslog, needs_syslog, syslog_outside
+from tactest import DaemonTestCase, Stub, Syslog, needs_loopback_net, needs_syslog, syslog_outside
+from tactest.tacacs import ACCT_FLAG_START
 
 SHELL = """
 	profile shell {
@@ -87,6 +88,59 @@ class CommandWithLineFeed(DaemonTestCase):
         while not any(text in m for m in log.messages) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertTrue(any(text in m for m in log.messages), log.messages)
+
+
+@needs_loopback_net
+class CommandWithLineFeedBugCompatibility(DaemonTestCase):
+    """bug compatibility 256 drops a malformed argument, but an argument with a LF still fails the request."""
+
+    CONFIG = """
+	device edgecore {
+		address = 127.0.8.4
+		key = tactest
+		bug compatibility = 256
+	}
+""" + SHELL
+
+    def test_line_feed_is_not_dropped(self):
+        c = self.connect(source="127.0.8.4")
+        self.assertEqual(c.author("alice", ["service=shell", "cmd=ping", "cmd-arg=x\nreload"]).status_name, "FAIL")
+        self.assertEqual(c.author("alice", ["service=shell", "cmd=ping", "cmd-arg=x", "x\ny"]).status_name, "FAIL")
+        self.assertEqual(c.author("alice", ["service=shell", "cmd=ping", "cmd-arg=x", "<cr>"]).status_name, "PASS_ADD")
+
+
+@needs_loopback_net
+class RewriteWithLineFeed(DaemonTestCase):
+    """A rewrite regex with ^ and $ does not match one line of a user name with a line feed."""
+
+    CONFIG = """
+	rewrite names { rewrite /^admin$$/ alice }
+	device rewriting {
+		address = 127.0.8.1
+		key = tactest
+		script { rewrite user = names }
+	}
+""" + SHELL
+
+    def logged_user(self, user):
+        offset = self.daemon.log_size("accounting")
+        r = self.connect(source="127.0.8.1").acct(user, ["task_id=1", "service=shell", "cmd=marker"], flags=ACCT_FLAG_START)
+        self.assertEqual(r.status_name, "SUCCESS", r)
+        log = self.daemon.wait_log("accounting", "marker", offset=offset)
+        return log
+
+    def test_user_with_a_line_feed(self):
+        log = self.logged_user("guest\nadmin")
+        self.assertIn("guest\\012admin", log)
+        self.assertNotIn("alice", log)
+
+    def test_user_with_a_last_line_feed(self):
+        log = self.logged_user("admin\n")
+        self.assertIn("admin\\012", log)
+        self.assertNotIn("alice", log)
+
+    def test_user_without_line_feed_is_rewritten_as_before(self):
+        self.assertIn("alice", self.logged_user("admin"))
 
 
 class PortWithLineFeed(DaemonTestCase):
