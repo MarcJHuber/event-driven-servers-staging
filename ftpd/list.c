@@ -367,7 +367,8 @@ static char *list_one(struct context *ctx, char *filename, enum list_mode mode, 
 
 	    if (!ctx->anonymous && ctx->uid == st.st_uid &&
 		(!ctx->pst_valid ||
-		 (ctx->pst.st_mode & S_IWUSR) || (ctx->pst.st_mode & S_IWGRP && check_gids(ctx, ctx->pst.st_gid)) || (ctx->pst.st_mode & S_IWOTH))) {
+		 (ctx->pst.st_mode & S_IWUSR && ctx->pst.st_uid == ctx->uid) || (ctx->pst.st_mode & S_IWGRP && (ctx->pst.st_gid == ctx->gid || check_gids(ctx, ctx->pst.st_gid)))
+		 || (ctx->pst.st_mode & S_IWOTH))) {
 		*t++ = 'd';	/* rename should succeed */
 		*t++ = 'f';	/* delete should succeed */
 	    }
@@ -461,16 +462,20 @@ void h_mlst(struct context *ctx, char *path)
 	ctx->pst_valid = 0;
 
 	if (v) {
-	    *v = 0;
+	    char *e = (v == t) ? v + 1 : v;	// the parent of "/f" is "/"
+	    char c = *e;
+	    *e = 0;
 	    if (!pickystat(ctx, &ctx->pst, t))
 		ctx->pst_valid = 1;
+	    *e = c;
 	}
 
 	if ((u = list_one(ctx, t, List_mlst, buffer, sizeof(buffer)))) {
 	    replyf(ctx, MSG_250_listing_start, t[ctx->rootlen] ? t + ctx->rootlen : "/");
 	    replyf(ctx, " %s%s\r\n", u, t[ctx->rootlen] ? t + ctx->rootlen : "/");
 	    reply(ctx, MSG_250_listing_end);
-	}
+	} else
+	    reply(ctx, MSG_501_No_such_file_or_directory);
 
 	ctx->pst_valid = 0;
 
