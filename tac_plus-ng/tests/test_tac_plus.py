@@ -8,6 +8,7 @@ import grp
 import os
 import shutil
 import subprocess
+import sys
 import time
 import unittest
 from unittest import mock
@@ -18,6 +19,7 @@ from tactest.tacacs import (AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII
                             VERSION_ONE, Packet)
 from test_mavis import COND_DEPTH_MAX, DEEP_CONDITIONS, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET
 from test_process import DoneMessagesWaitForSpawnd, RetiringWorkerTests
+from test_mavis_wire import MALFORMED_BACKEND
 
 TAC_PLUS = os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK)
 
@@ -474,6 +476,54 @@ class ModuleScriptOnMalformedList(TacPlusTestCase):
         self.assertEqual(self.author("dave", '"guest","blocked"'), "FAIL")
         # a line break: the tac_plus parser takes it as a blank, the list decoder as malformed
         self.assertEqual(self.author("erin", '"guest",\n"blocked"'), "FAIL")
+
+
+class RefusedAnswerOnTrustingHost(TacPlusTestCase):
+    """An answer that libmavis refuses (a malformed list) is no unknown user: "permit if-authenticated" does not permit it."""
+
+    CONFIG = None
+    TRUSTING = """
+	host = trusting {
+		address = 127.0.0.1/32
+		key = tactest
+		permit if-authenticated = yes
+	}
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	group = guest {
+		service = shell { default command = permit }
+	}
+"""
+
+    def author(self, d, user):
+        # authen_method LOCAL (5): the device authenticated the user itself
+        r = d.connect().author(user, ["service=shell", "cmd="], authen_method=5)
+        return r.status_name
+
+    def test_groups_filter(self):
+        """av_list_refuse(): the FAIL answer keeps the malformed TACMEMBER."""
+        d = self.start_daemon("""
+	mavis module = groups {
+		groups filter = /^guest$$/
+	}
+""" + Stub.module(childs=(1, 1)) + self.TRUSTING)
+        Stub(d).set(users={"carol": {"password": "pw", "member": '"guest","blocked"'},
+                           "dave": {"password": "pw", "member": '"guest",\n"blocked"'}})
+        self.assertEqual(self.author(d, "carol"), "PASS_ADD")
+        # a user that the backend does not know
+        self.assertEqual(self.author(d, "nobody"), "PASS_ADD")
+        self.assertEqual(self.author(d, "dave"), "FAIL")
+
+    def test_malformed_wire_answer(self):
+        """av_list_set_malformed(): a NUL in the MEMBEROF of the answer of an external backend."""
+        backend = self.scratch_file("backend.py", MALFORMED_BACKEND)
+        d = self.start_daemon(f"""
+	mavis module = external {{
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" "plain" "nul"
+	}}
+""" + self.TRUSTING)
+        self.assertEqual(self.author(d, "alice"), "FAIL")
 
 
 class GroupsFilterOnMalformedList(TacPlusTestCase):

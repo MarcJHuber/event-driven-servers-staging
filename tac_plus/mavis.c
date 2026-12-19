@@ -338,5 +338,7 @@ static void mavis_lookup_final(tac_session * session, av_ctx * avc)
 	mr->last_backend_failure = io_now.tv_sec;
     } else if (result && !strcmp(result, AV_V_RESULT_FAIL)) {
 	session->mavisauth_res = TAC_PLUS_AUTHEN_STATUS_FAIL;
+	// av_list_refuse() and av_list_set_malformed() keep the malformed list in the FAIL answer
+	session->mavis_answer_refused = av_lists_check(avc) > -1;
     }
 }
