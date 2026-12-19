@@ -189,6 +189,24 @@ void send_acct_reply(tac_session *session, u_char status, char *msg, char *data)
 	cleanup_session(session, 1);
 }
 
+// the reply has one byte for the argument count and one for each argument length
+static int author_args_fit(tac_session *session, int arg_cnt, char **args)
+{
+    if (arg_cnt > 255) {
+	report(session, LOG_ERR, ~0, "user %s: %d authorization arguments, the maximum is 255, authorization fails", session->username.txt, arg_cnt);
+	return 0;
+    }
+    for (int i = 0; i < arg_cnt; i++) {
+	size_t len = strlen(args[i]);
+	if (len > 255) {
+	    report(session, LOG_ERR, ~0, "user %s: authorization argument '%.*s' has %zu bytes, the maximum is 255, authorization fails",
+		   session->username.txt, (int) strcspn(args[i], "=*"), args[i], len);
+	    return 0;
+	}
+    }
+    return 1;
+}
+
 /* send an authorization reply packet */
 void send_author_reply_final(tac_session *session, u_char status, char *msg, char *data, int arg_cnt, char **args)
 {
@@ -197,6 +215,11 @@ void send_author_reply_final(tac_session *session, u_char status, char *msg, cha
 	    report(session, LOG_ERR, ~0, "user %s: malformed backend data, authorization fails", session->username.txt);
 	    status = TAC_PLUS_AUTHOR_STATUS_FAIL;
 	}
+	arg_cnt = 0;
+    }
+    if (!author_args_fit(session, arg_cnt, args)) {
+	if (status == TAC_PLUS_AUTHOR_STATUS_PASS_ADD || status == TAC_PLUS_AUTHOR_STATUS_PASS_REPL)
+	    status = TAC_PLUS_AUTHOR_STATUS_FAIL;
 	arg_cnt = 0;
     }
     int msg_len = msg ? (int) strlen(msg) : 0;

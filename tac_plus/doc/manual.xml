@@ -2803,6 +2803,11 @@ user = fred {
                 <para>For a detailed description on mandatory and optional
                 AV-pairs, see the "The Authorization Algorithm" section
                 somewhere below.</para>
+                <para>An AV pair (<emphasis>attribute</emphasis>, separator and
+                <emphasis>value</emphasis>) can have at most 255 bytes, and a
+                reply can have at most 255 AV pairs. If an AV pair is longer,
+                or a reply has more AV pairs, authorization fails and the
+                daemon logs an error.</para>
               </listitem>
               <listitem>
                 <para>
