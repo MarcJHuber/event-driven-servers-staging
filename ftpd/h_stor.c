@@ -13,7 +13,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 
 static void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 {
-    off_t ro = ctx->io_offset, off = 0;
+    off_t ro = ctx->io_offset, off = 0, pos = ctx->offset;
 
     DebugIn(DEBUG_BUFFER);
 
@@ -38,6 +38,8 @@ static void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 		    ro--;
 
 	    ctx->lastchar = lastchar;
+	    // ctx->offset is the file offset after the data that was read
+	    pos = ctx->offset - (off_t) buffer_getlen(ctx->dbufi) + off;
 	    chunk_release(ctx, len);
 	}
 
@@ -46,7 +48,7 @@ static void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 
 	if (!ro) {
 	    ctx->dbufi = buffer_free_all(ctx->dbufi);
-	    lseek(ctx->ffn, ctx->offset + off, SEEK_SET);
+	    lseek(ctx->ffn, pos, SEEK_SET);
 	    ctx->remaining = 0, ctx->offset = 0;
 
 	    if (io_get_cb_i(ctx->io, ctx->dfn) == (void *) socket2buffer) {
