@@ -1835,8 +1835,24 @@ id = ftpd {
             <literal>=~</literal>
             <emphasis>regex</emphasis>
           </para>
-          <para>Exact match. Enclose <emphasis>regex</emphasis> in
+          <para>Regular expression match: the <emphasis>regex</emphasis> can
+          match a part of the value. Enclose <emphasis>regex</emphasis> in
           <literal>/</literal> for PCRE.</para>
+          <para><literal>^</literal> matches only at the start of the value,
+          and <literal>$</literal> matches only at the end of the value, also
+          for a value with line feeds (for example <literal>ARGS</literal> or
+          <literal>TACPROFILE</literal>). In a
+          POSIX <emphasis>regex</emphasis>, <literal>.</literal> and a
+          bracket expression such as <literal>[^,]</literal> also match a
+          line feed. To make <literal>^</literal> and <literal>$</literal>
+          match at each line with PCRE, start the
+          <emphasis>regex</emphasis> with <literal>(?m)</literal>. With
+          POSIX, match the line feed itself, for example
+          <literal>"(^|\n)cmd=show(\n|$)"</literal>, and use
+          <literal>[^\n]</literal> in place of <literal>.</literal> to stay
+          in one line. The same
+          applies to the regular expressions of the
+          <literal>groups</literal> module.</para>
           <para>A POSIX <emphasis>regex</emphasis> has a size limit of 1000
           and at most 100 levels of groups. Each character, bracket expression
           and <literal>|</literal> has the size 1. An empty group
@@ -1880,7 +1896,7 @@ id = ftpd {
             <literal>!~</literal>
             <emphasis>regex</emphasis>
           </para>
-          <para>No exact match.</para>
+          <para>No regular expression match.</para>
         </listitem>
         <listitem>
           <para>

@@ -2659,7 +2659,7 @@ static struct mavis_cond *mavis_cond_parse_r(struct sym *sym, mem_t *mem, int de
 		PCRE2_SIZE erroffset;
 		m->type = S_slash;
 		m->s.rhs =
-		    mypcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_MULTILINE | common_data.regex_pcre_flags, &errcode, &erroffset, NULL);
+		    mypcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_DOLLAR_ENDONLY | common_data.regex_pcre_flags, &errcode, &erroffset, NULL);
 		if (!m->s.rhs) {
 		    PCRE2_UCHAR buffer[256];
 		    pcre2_get_error_message(errcode, buffer, sizeof(buffer));
@@ -2674,7 +2674,7 @@ static struct mavis_cond *mavis_cond_parse_r(struct sym *sym, mem_t *mem, int de
 #endif
 	    }
 	    m->s.rhs = calloc(1, sizeof(regex_t));
-	    parse_regcomp(sym, (regex_t *) m->s.rhs, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
+	    parse_regcomp(sym, (regex_t *) m->s.rhs, REG_EXTENDED | REG_NOSUB | common_data.regex_posix_flags);
 	    m->s.rhs_txt = strdup(sym->buf);
 	    sym_get(sym);
 	    return p ? p : m;

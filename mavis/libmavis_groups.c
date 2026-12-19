@@ -83,7 +83,7 @@ static void parse_filter_regex(struct sym *sym, struct regex_list **l)
 	    PCRE2_SIZE erroffset;
 	    (*l)->type = S_slash;
 	    (*l)->p = (void *)
-		mypcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_MULTILINE | common_data.regex_pcre_flags, &errcode, &erroffset, NULL);
+		mypcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_DOLLAR_ENDONLY | common_data.regex_pcre_flags, &errcode, &erroffset, NULL);
 	    if (!(*l)->p) {
 		PCRE2_UCHAR buffer[256];
 		pcre2_get_error_message(errcode, buffer, sizeof(buffer));
@@ -95,7 +95,7 @@ static void parse_filter_regex(struct sym *sym, struct regex_list **l)
 	} else {
 	    (*l)->type = S_regex;
 	    (*l)->p = Xcalloc(1, sizeof(regex_t));
-	    parse_regcomp(sym, (regex_t *) (*l)->p, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
+	    parse_regcomp(sym, (regex_t *) (*l)->p, REG_EXTENDED | REG_NOSUB | common_data.regex_posix_flags);
 	}
 	sym_get(sym);
     } while (parse_comma(sym));
