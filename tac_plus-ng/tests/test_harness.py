@@ -1152,10 +1152,10 @@ class Features(unittest.TestCase):
     OPENSSL = "tac_plus-ng version 1/PCRE2/ARES 1.34.5/CURL 8.14.1/OpenSSL 3.5.7 9 Jun 2026"
 
     def test_openssl(self):
-        self.assertEqual(self.features(self.OPENSSL, True), {"ares", "openssl", "openssl3", "pcre2", "psk"})
+        self.assertEqual(self.features(self.OPENSSL, True), {"ares", "curl", "openssl", "openssl3", "pcre2", "psk"})
 
     def test_openssl_without_psk(self):
-        self.assertEqual(self.features(self.OPENSSL, False), {"ares", "openssl", "openssl3", "pcre2"})
+        self.assertEqual(self.features(self.OPENSSL, False), {"ares", "curl", "openssl", "openssl3", "pcre2"})
 
     def test_minimum(self):
         self.assertEqual(self.features("tac_plus-ng version 1", True), set())

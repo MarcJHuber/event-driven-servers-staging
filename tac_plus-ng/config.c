@@ -1062,8 +1062,9 @@ static int globerror(const char *epath, int eerrno)
     return 0;
 }
 
-void glob_helper(struct sym *sym, void (*fun)(struct sym *, char *, void *), void *data)
+static void glob_helper(struct sym *sym, void (*fun)(struct sym *, char *, void *), void *data)
 {
+    parse_check_local_file(sym);
     parse(sym, S_file);
     int flag = 0;
     file_is_optional = 0;
@@ -1082,8 +1083,9 @@ void glob_helper(struct sym *sym, void (*fun)(struct sym *, char *, void *), voi
 
     char *uri = sym->buf;
 #define FILE_URL_PREFIX "file://"
-#define FILE_URL_PREFIX_LEN sizeof(FILE_URL_PREFIX) - 1
-    if (!strncasecmp(uri, FILE_URL_PREFIX, FILE_URL_PREFIX_LEN))
+#define FILE_URL_PREFIX_LEN (sizeof(FILE_URL_PREFIX) - 1)
+    // only file:///<path> is local; file://<host>/<path> goes to the URL reader
+    if (!strncasecmp(uri, FILE_URL_PREFIX "/", FILE_URL_PREFIX_LEN + 1))
 	uri += FILE_URL_PREFIX_LEN;
     else if (strstr(uri, "://")) {
 	fun(sym, uri, data);
@@ -1099,7 +1101,7 @@ void glob_helper(struct sym *sym, void (*fun)(struct sym *, char *, void *), voi
     if (!access(path, F_OK))
 	fun(sym, path, data);
     else {
-	switch(glob(path, GLOB_ERR | GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
+	switch(glob(path, GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
 	case 0:
 	    for (int i = 0; i < (int) globbuf.gl_pathc; i++)
 		fun(sym, globbuf.gl_pathv[i], data);
@@ -1109,6 +1111,9 @@ void glob_helper(struct sym *sym, void (*fun)(struct sym *, char *, void *), voi
 	    globerror(sym->buf, ENOENT);
 	    break;
 #endif
+	case GLOB_NOSPACE:
+	    globerror(sym->buf, ENOMEM);
+	    break;
 	default:
 	    ; // error already logged by globerror()
 	}
@@ -2125,7 +2130,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		case S_file:
 		    {
 			struct parse_etc_hosts_data data = { .realm = r };
-			glob_helper(sym, (void (*)(struct sym *, char *, void *)) &parse_etc_hosts, &data);
+			glob_helper(sym, parse_etc_hosts, &data);
 			continue;
 		    }
 		case S_address:
@@ -3160,7 +3165,7 @@ static void parse_endpoint_group(struct sym *sym, tac_group *g, tac_realm *r)
 	    break;
 	case S_file: {
 	    struct add_mac_from_file_data data = { .g = g, .r = r };
-	    glob_helper(sym, (void (*)(struct sym *, char *, void *)) &add_mac_from_file, &data);
+	    glob_helper(sym, add_mac_from_file, &data);
 	    break;
 	}
 	default:
@@ -5090,7 +5095,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	sym_get(sym);
 	if (sym->code == S_file) {
 	    struct parse_file_data data = { .ht = r->hosttree, .host = host };
-	    glob_helper(sym, (void (*)(struct sym *, char *, void *)) &parse_file, &data);
+	    glob_helper(sym, parse_file, &data);
 	} else {
 	    parse(sym, S_equal);
 	    do {
@@ -5430,6 +5435,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	    else if (fp->type == S_tls_peer_cert_rpk) {
 		EVP_PKEY *pubkey = NULL;
 		if (sym->code == S_file) {
+		    parse_check_local_file(sym);
 		    sym_get(sym);
 		    parse(sym, S_equal);
 		    char *path = confdir_strdup(sym->buf);
@@ -5824,9 +5830,9 @@ static void parse_net(struct sym *sym, tac_realm *r, tac_user *user, tac_net *pa
 	    continue;
 	case S_address:
 	    sym_get(sym);
-	    if (sym->code == S_file && !sym->flag_prohibit_include) {
+	    if (sym->code == S_file) {
 		struct parse_file_data data = { .ht = net->nettree, .net = net };
-		glob_helper(sym, (void (*)(struct sym *, char *, void *)) &parse_file, &data);
+		glob_helper(sym, parse_file, &data);
 	    } else {
 		parse(sym, S_equal);
 		do {

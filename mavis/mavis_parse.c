@@ -193,6 +193,12 @@ void parse_error(struct sym *sym, char *fmt, ...)
     exit(EX_CONFIG);
 }
 
+void parse_check_local_file(struct sym *sym)
+{
+    if (sym->flag_prohibit_include)
+	parse_error(sym, "'%s' is not available in text from a backend", sym->buf);
+}
+
 void parse_error_expect(struct sym *sym, ...)
 {
     size_t len = 20;
@@ -788,7 +794,8 @@ void sym_get(struct sym *sym)
 	    common_data.regex_posix_flags = REG_ICASE;
 	}
     }
-    if (sym->code == S_include && !sym->flag_prohibit_include && !sym->flag_parse_pcre) {
+    if (sym->code == S_include && !sym->flag_parse_pcre) {
+	parse_check_local_file(sym);
 	// a read without escape processing applies to the token after the include, not to the include itself
 	u_int noescape = sym->noescape;
 	sym->noescape = 0;

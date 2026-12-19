@@ -305,6 +305,7 @@ def features_from_output(out):
     "dtls1.3": OpenSSL 4.1 or later, the first version with DTLS 1.3.
     "libressl": a LibreSSL build, without SSL_CTX_set_client_hello_cb().
     "crypto": WITH_CRYPTO (MS-CHAP, MS-MPPE keys); a build with SSL can omit it.
+    "curl": WITH_CURL, URLs as configuration file names.
     """
     found = set()
     if "/PCRE2" in out:
@@ -322,6 +323,8 @@ def features_from_output(out):
         found.add("ares")
     if "/CRYPTO" in out:
         found.add("crypto")
+    if "/CURL" in out:
+        found.add("curl")
     return found
 
 
@@ -334,7 +337,8 @@ def features(program="tac_plus-ng"):
     "libressl": LibreSSL, without SSL_CTX_set_client_hello_cb();
     "psk" (TLS PSK) comes from a parse of PSK_PROBE;
     "ares" (c-ares) means the DNS code (WITH_DNS); "crypto" means MS-CHAP and
-    MS-MPPE keys (WITH_CRYPTO). "configure --minimum" leaves them out.
+    MS-MPPE keys (WITH_CRYPTO); "curl" means URLs as file names (WITH_CURL).
+    "configure --minimum" leaves them out.
     """
     path = binary(program)
     if path not in _features:
@@ -391,16 +395,17 @@ def single_process_in(text):
     return value in ("yes", "permit", "true")
 
 
-def parse_only(path, cwd=None, timeout=30, program="tac_plus-ng", options=()):
+def parse_only(path, cwd=None, timeout=30, program="tac_plus-ng", options=(), preexec_fn=None):
     """program -P path: (exit code, output); a negative code is the signal that killed the parser.
 
     Since #264 "-P" turns a parser killed by signal n into exit code 128 + n
     (mavis/spawnd_main.c), so a crashing configuration no longer hides behind
     exit code 0; map it back to the -n this returns for a signal.
     options go before "-P", e.g. ("-d", "1", "-D") for the messages of ssl_init().
+    preexec_fn runs in the child before the exec, e.g. to set a resource limit.
     """
     p = subprocess.run([binary(program)] + list(options) + ["-P", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       stdin=subprocess.DEVNULL, timeout=timeout, cwd=cwd, env=sanitizer_env())
+                       stdin=subprocess.DEVNULL, timeout=timeout, cwd=cwd, env=sanitizer_env(), preexec_fn=preexec_fn)
     code = p.returncode
     out = p.stdout.decode("utf-8", "replace")
     if code >= 128:
