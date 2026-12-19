@@ -416,7 +416,7 @@ static void calc_requests(struct context *ctx, struct service_req *cmds, struct 
     }
 }
 
-void acl_calc_requests(struct context *ctx)
+static void calc_all_requests(struct context *ctx)
 {
     SET64_ZERO(ctx->requests);
     SET64_ZERO(ctx->requests_dunno);
@@ -424,18 +424,27 @@ void acl_calc_requests(struct context *ctx)
     SET64_ZERO(ctx->requests_site_dunno);
     SET64_ZERO(ctx->requests_log);
     SET64_ZERO(ctx->requests_site_log);
-    ctx->regex_error = 0;
 
     calc_requests(ctx, requests, requests_aclset, &ctx->requests, &ctx->requests_dunno, &ctx->requests_log);
     calc_requests(ctx, requests_site, requests_site_aclset, &ctx->requests_site, &ctx->requests_site_dunno, &ctx->requests_site_log);
 }
 
+/* the command rules again, after a change of the TLS state */
+void acl_calc_requests(struct context *ctx)
+{
+    ctx->regex_error = 0;
+    calc_all_requests(ctx);
+    // a match error ends the session as a logout action does
+    if (ctx->regex_error)
+	ctx->banner_bye = ctx->welcome_bye = 1;
+}
+
 void acl_calc(struct context *ctx)
 {
-    acl_calc_requests(ctx);
+    ctx->regex_error = 0;
+    // the values first: a host element of a command rule compares the hostname value
     acl_conf_copy(ctx);
-
-    // a match error ends the session as a logout action does
+    calc_all_requests(ctx);
     if (ctx->regex_error)
 	ctx->banner_bye = ctx->welcome_bye = 1;
 }
