@@ -8,10 +8,12 @@ the password.
 """
 
 import re
+import sys
 import time
 import unittest
 
-from tactest import LINUX, DaemonTestCase, needs_loopback_net
+from tactest import LINUX, DaemonTestCase, Stub, needs_loopback_net, tacacs
+from test_mavis_refused_answer import BACKEND, Peer, built
 from test_radius import DICTIONARY, SECRET
 
 PASSWORD = "Qx7mZp2Kd9LwR4tVy8NcB3hJ5gFe1sAa"
@@ -100,6 +102,113 @@ class LocalUser(PasswordCopiesCase):
                 c.close()
                 self.assertEqual(r.code_name, "Access-Accept", r)
         self.assert_no_copies()
+
+
+class MavisUser(PasswordCopiesCase):
+    """The stub back-end answers with the attributes of the request, the passwords too."""
+
+    CONFIG = None
+
+    def start(self, settings=""):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + """
+	user backend = mavis
+	login backend = mavis chpass
+	pap backend = mavis
+%s	ruleset { rule { script { permit } } }
+""" % settings)
+        Stub(d).set(users={"bob": {"password": PASSWORD}})
+        return d
+
+    def test_pap(self):
+        d = self.start()
+        for user, password, status in (("bob", PASSWORD, "PASS"), ("bob", WRONG_PASSWORD, "FAIL"),
+                                       ("nobody", PASSWORD, "FAIL")):
+            with self.subTest(user=user, password=password), d.connect() as c:
+                self.assertEqual(c.pap(user, password).status_name, status)
+        self.assert_no_copies(d)
+
+    def test_ascii_login_of_an_unknown_user(self):
+        """The back-end does not know the user. The reject erases the password before the dialog asks again."""
+        d = self.start("\tpassword max-attempts = 2\n")
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="nobody", authen_type=tacacs.AUTHEN_TYPE_ASCII).status_name, "GETPASS")
+            self.assertEqual(s.cont(WRONG_PASSWORD).status_name, "GETPASS")
+            self.assert_no_copies(d)
+            self.assertEqual(s.cont(PASSWORD).status_name, "FAIL")
+        self.assert_no_copies(d)
+
+
+# answers ACK with the attributes of the request; for bob also a large comment, so that the external module grows its buffer
+LARGE_ANSWER_BACKEND = r"""
+import sys
+lines = []
+for line in sys.stdin.buffer:
+    if line == b"=\n":
+        av = dict(l.split(b" ", 1) for l in lines)
+        av[b"6"] = b"ACK"
+        if av[b"4"] == b"bob":
+            av[b"17"] = b"x" * 300000
+        sys.stdout.buffer.write(b"".join(b"%s %s\n" % kv for kv in av.items()) + b"=0\n")
+        sys.stdout.buffer.flush()
+        lines = []
+    else:
+        lines.append(line.rstrip(b"\n"))
+"""
+
+
+class EchoBackend(PasswordCopiesCase):
+    """external, external-mt and remote, with a back-end that answers ACK with the attributes of the request."""
+
+    CONFIG = None
+    POLICY = """
+	user backend = mavis
+	pap backend = mavis
+	ruleset { rule { script { permit } } }
+"""
+
+    def external(self, module):
+        backend = self.scratch_file("backend.py", BACKEND)
+        answers = self.scratch_file("answers", "")
+        mode = "mt" if module == "external-mt" else "plain"
+        return f"""
+	mavis module = {module} {{
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" "{mode}" "" "{answers}"
+	}}
+"""
+
+    def assert_login(self, module):
+        d = self.start_daemon(module + self.POLICY)
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", PASSWORD).status_name, "PASS")
+        self.assert_no_copies(d)
+
+    def test_external(self):
+        self.assert_login(self.external("external"))
+
+    def test_external_large_answer(self):
+        """The answer is larger than the buffer of 64 KB; the password is at its start.
+
+        The small answer to carol makes the buffer first, so the large answer cannot grow it in place at the top of the heap.
+        """
+        backend = self.scratch_file("large.py", LARGE_ANSWER_BACKEND)
+        d = self.start_daemon(f"""
+	mavis module = external {{
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}"
+	}}
+""" + self.POLICY)
+        with d.connect() as c:
+            self.assertEqual(c.pap("carol", WRONG_PASSWORD).status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", PASSWORD).status_name, "PASS")
+        self.assert_no_copies(d)
+
+    @unittest.skipUnless(built("external-mt"), "configure builds external-mt only if it finds pthread")
+    def test_external_mt(self):
+        self.assert_login(self.external("external-mt"))
+
+    def test_remote(self):
+        self.assert_login(Peer(self).module())
 
 
 if __name__ == "__main__":

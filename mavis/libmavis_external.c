@@ -160,6 +160,16 @@ static void free_payload(void *p)
     free(p);
 }
 
+// the buffers can hold a password: erase them before the free()
+static void free_context_memory(struct context *ctx)
+{
+    memwipe(ctx->b_out, ctx->b_out_len);
+    if (ctx->b_in)
+	memwipe(ctx->b_in, ctx->b_in_len);
+    free(ctx->b_in);
+    free(ctx);
+}
+
 static void free_context(void *c)
 {
     struct context *ctx = (struct context *) c;
@@ -170,8 +180,7 @@ static void free_context(void *c)
 	io_close(ctx->mcx->io, ctx->fd_in);
     if (ctx->fd_out > -1)
 	io_close(ctx->mcx->io, ctx->fd_out);
-    free(ctx->b_in);
-    free(ctx);
+    free_context_memory(ctx);
 }
 
 static void write_to_child(struct context *, int);
@@ -349,8 +358,7 @@ static void mavis_drop_in(mavis_ctx *mcx)
 
 	    av_free(mcx->cx[i]->ac);
 
-	    free(mcx->cx[i]->b_in);
-	    free(mcx->cx[i]);
+	    free_context_memory(mcx->cx[i]);
 	}
 
     RB_tree_delete(mcx->junkcontexts);
@@ -512,10 +520,8 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 	    }
 	}
 
-	if (ctx->fd_err < 0) {
-	    free(ctx->b_in);
-	    free(ctx);
-	}
+	if (ctx->fd_err < 0)
+	    free_context_memory(ctx);
 
 	DebugOut(DEBUG_PROC);
     }
@@ -528,8 +534,16 @@ static void read_from_child(struct context *ctx, int cur)
 
     // an answer can be larger than 64 KB (a user in many groups): grow the buffer, never read 0 bytes
     if (ctx->b_in_size - ctx->b_in_len < 2) {
-	ctx->b_in_size = ctx->b_in_size ? 2 * ctx->b_in_size : 65536;
-	ctx->b_in = Xrealloc(ctx->b_in, ctx->b_in_size);
+	size_t size = ctx->b_in_size ? 2 * ctx->b_in_size : 65536;
+	char *b = Xcalloc(1, size);
+	// not realloc(): the old buffer can hold a password, so erase it before the free
+	if (ctx->b_in) {
+	    memcpy(b, ctx->b_in, ctx->b_in_len);
+	    memwipe(ctx->b_in, ctx->b_in_len);
+	    free(ctx->b_in);
+	}
+	ctx->b_in = b;
+	ctx->b_in_size = size;
     }
     len = Read(ctx->fd_in, ctx->b_in + ctx->b_in_len, ctx->b_in_size - ctx->b_in_len - 1);
 
@@ -595,6 +609,7 @@ static void read_from_child(struct context *ctx, int cur)
 		    // av_char_to_array() skips what is not a whole attribute line: such an answer is the request, refused
 		    int bad = av_wire_to_array(ans, ctx->b_in, (size_t) (t - ctx->b_in));
 		    int result = bad ? MAVIS_FINAL : atoi(++t);
+		    memwipe(ctx->b_in, ctx->b_in_len);
 		    if (bad && av_get(ans, AV_A_SERIAL) && !strcmp(av_get(ans, AV_A_SERIAL), serial_old)) {
 			logmsg("%s: %lu: malformed answer", ctx->mcx->argv[0], (u_long) ctx->pid);
 			av_copy(ans, ctx->ac);
@@ -673,6 +688,7 @@ static void write_to_child(struct context *ctx, int cur)
     if (len > 0) {
 	ctx->b_out_off += len;
 	if (ctx->b_out_len == ctx->b_out_off) {
+	    memwipe(ctx->b_out, ctx->b_out_len);
 	    io_clr_o(ctx->mcx->io, ctx->fd_out);
 	    io_set_i(ctx->mcx->io, ctx->fd_in);
 	} else
@@ -887,6 +903,7 @@ static int start_query(struct context *ctx)
 	ctx->b_in_len = ctx->b_in_off = ctx->b_out_len = ctx->b_out_off = 0;
 	int l = av_array_to_char(ctx->ac, ctx->b_out, sizeof(ctx->b_out) - 3, NULL);
 	if (l < 0) {
+	    memwipe(ctx->b_out, sizeof(ctx->b_out));
 	    logmsg("%s: query too long", MAVIS_name);
 	    struct query *q = Xcalloc(1, sizeof(struct query));
 	    q->ac = ctx->ac;

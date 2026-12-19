@@ -30,22 +30,28 @@ int av_send(av_ctx * ac, int sock, sockaddr_union * sa, struct blowfish_ctx *blo
 
     a_char av_buffer[BUFSIZE_MAVIS / sizeof(a_char) + 1];
 
+    // the text can hold a password: erase the buffer before the return
     ssize_t buflen = av_array_to_char(ac, av_buffer->s, BUFSIZE_MAVIS - 1, NULL);
-    if (buflen < 0)
+    if (buflen < 0) {
+	memwipe(av_buffer, sizeof(av_buffer));
 	return MAVIS_IGNORE;
+    }
     av_buffer->s[buflen] = 0;
 
     if (blowfish) {
 	// the padded datagram of the text and its NUL must fit av_buffer
 	size_t len = blowfish_len((size_t) buflen + 1);
-	if (len > sizeof(av_buffer))
+	if (len > sizeof(av_buffer)) {
+	    memwipe(av_buffer, (size_t) buflen);
 	    return MAVIS_IGNORE;
+	}
 	// the padding goes into the datagram: zero bytes, not old stack contents
 	memset(av_buffer->s + buflen + 1, 0, len - (size_t) buflen - 1);
 	buflen = blowfish_enc(blowfish, av_buffer, buflen + 1);
     }
 
     ssize_t result = Sendto(sock, av_buffer->s, buflen, 0, &sa->sa, su_len(sa));
+    memwipe(av_buffer, (size_t) buflen);
 
     Debug((DEBUG_MAVIS, "- %s = %ld\n", __func__, (long) result));
     return (result == buflen) ? MAVIS_DEFERRED : MAVIS_IGNORE;

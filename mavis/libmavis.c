@@ -242,12 +242,21 @@ int mavis_recv(mavis_ctx *mcx, av_ctx **ac, void *app_ctx)
     return result;
 }
 
+// free a value; the value of a password attribute is erased first
+static void av_free_value(av_ctx *ac, int av_attribute)
+{
+    char *v = ac->arr[av_attribute];
+    if (v && (av_attribute == AV_A_PASSWORD || av_attribute == AV_A_PASSWORD_NEW || av_attribute == AV_A_DBPASSWORD))
+	memwipe(v, strlen(v));
+    Xfree(&ac->arr[av_attribute]);
+}
+
 void av_clear(av_ctx *ac)
 {
     DebugIn(DEBUG_AV);
     if (ac)
 	for (int i = 0; i < AV_A_ARRAYSIZE; i++)
-	    Xfree(&ac->arr[i]);
+	    av_free_value(ac, i);
     DebugOut(DEBUG_AV);
 }
 
@@ -270,7 +279,6 @@ void av_copy(av_ctx *ac_out, av_ctx *ac_in)
     av_clear(ac_out);
 
     for (int i = 0; i < AV_A_ARRAYSIZE; i++) {
-	Xfree(&ac_out->arr[i]);
 	if (ac_in->arr[i])
 	    ac_out->arr[i] = strdup(ac_in->arr[i]);
     }
@@ -298,7 +306,7 @@ void av_set(av_ctx *ac, int av_attribute, char *av_value)
 
     Debug((DEBUG_AV, " %s(%s) = %-20s\n", __func__, av_char[av_attribute].name, av_value ? av_value : "(NULL)"));
 
-    Xfree(&ac->arr[av_attribute]);
+    av_free_value(ac, av_attribute);
 
     if (av_value)
 	ac->arr[av_attribute] = Xstrdup(av_value);
@@ -711,8 +719,7 @@ void av_setcb(av_ctx *a, void *cb, void *ctx)
 void av_free(av_ctx *ac)
 {
     if (ac) {
-	for (int i = 0; i < AV_A_ARRAYSIZE; i++)
-	    Xfree(&ac->arr[i]);
+	av_clear(ac);
 	free(ac);
     }
 }
@@ -744,7 +751,7 @@ void av_free_private(av_ctx *ac)
 	    case AV_A_CUSTOM_3:
 		break;
 	    default:
-		Xfree(&ac->arr[i]);
+		av_free_value(ac, i);
 	    }
     }
 }
