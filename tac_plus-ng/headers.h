@@ -267,7 +267,6 @@ struct tac_net {
     radixtree_t *nettree;
     struct {
 	BISTATE(user_local);
-	BISTATE(visited);
     } __attribute__((__packed__));
 };
 
