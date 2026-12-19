@@ -184,7 +184,10 @@ class SystemShadow(MavisTestCase):
     def test_shadow(self):
         if not os.path.exists("/etc/shadow"):
             self.skipTest("no /etc/shadow to mount on")
-        user = pwd.getpwuid(os.getuid()).pw_name
+        try:
+            user = pwd.getpwuid(os.getuid()).pw_name
+        except KeyError:
+            self.skipTest("the user that runs the tests has no passwd entry")
         shadow = self.scratch_file("shadow", f"{user}:{password_hash('alicepw')}:19000:0:99999:7:::\n")
         run_in_namespace(self, "test_ftp_mavis_modules.SystemShadowInNamespace", {SHADOW_USER: user},
                          (shadow, "/etc/shadow"))
@@ -293,6 +296,7 @@ class CertSubjectsFromCache(MavisTestCase):
                            f'\t\tsslusers file = "{sslusers}"\n\t\tcheck sslusers = yes\n\t}}\n')
                 first, second = self.answers(modules, loops=2)
                 self.assertEqual(first.get("RESULT"), "ACK", first)
+                self.assertEqual(first.get("DBCERTSUBJ"), "/CN=first\n/CN=second", first)
                 self.assertEqual(second.get("COMMENT"), "cached", second)
                 self.assertEqual(second.get("RESULT"), "ACK", second)
 
