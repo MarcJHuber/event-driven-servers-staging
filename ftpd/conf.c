@@ -132,11 +132,11 @@ void acl_finish()
 	}
 }
 
-/* the first rule of a command that applies decides, else S_deny; S_error, or S_unknown if a rule needs arg or path */
-enum token eval_acl_set(struct context *ctx, struct acl_set *a, char *arg, char *path, int *log)
+/* the first rule of a command that applies decides, else S_deny; S_error, or S_unknown if a rule needs arg, path or (defer_time) the time */
+enum token eval_acl_set(struct context *ctx, struct acl_set *a, char *arg, char *path, int defer_time, int *log)
 {
     for (; a; a = a->next) {
-	enum token res = eval_ftp_acl(ctx, a->acl, arg, path);
+	enum token res = eval_ftp_acl(ctx, a->acl, arg, path, defer_time);
 	*log = a->log;
 	if (res != S_permit && res != S_deny)
 	    return res;
@@ -182,7 +182,7 @@ static int match_regex(struct ftp_acl *acl, struct acl_element *e, char *txt)
     }
 }
 
-enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, char *path)
+enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, char *path, int defer_time)
 {
     if (acl) {
 	Debug((DEBUG_ACL, "+ %s(%s)\n", __func__, acl ? acl->name : "???"));
@@ -369,6 +369,8 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 
 	    if (r->time) {
 		struct acl_element *e = r->time;
+		if (defer_time)
+		    return S_unknown;
 
 		while (e) {
 		    match = eval_timespec((struct mavis_timespec *) (e->blob.t), NULL);
@@ -404,7 +406,7 @@ static void calc_requests(struct context *ctx, struct service_req *cmds, struct 
 {
     for (int i = 0; cmds->cmd; i++, cmds++) {
 	int do_log;
-	enum token res = eval_acl_set(ctx, as[i], NULL, NULL, &do_log);
+	enum token res = eval_acl_set(ctx, as[i], NULL, NULL, 1, &do_log);
 	// the log flag of an undecided command comes from the rule that decides it in checkcmd()
 	if (do_log && (res == S_permit || res == S_deny))
 	    SET64_SET(i, *log);
@@ -530,7 +532,7 @@ static union whatever *acl_conv_match(struct context *ctx, struct acl_conf *a, c
 	enum token match;
 	Debug((DEBUG_ACL, "acl_conv_eval ACL: %s\n", a ? a->name : "unknown!?"));
 
-	match = eval_ftp_acl(ctx, a->acl, arg, path);
+	match = eval_ftp_acl(ctx, a->acl, arg, path, 0);
 
 	switch (match) {
 	case S_permit:

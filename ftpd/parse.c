@@ -136,7 +136,14 @@ void checkcmd(struct context *ctx, char *cmd)
     }
 
     if (!arg && cmds[i].arg_needed) {
-	if (do_log || SET64_ISSET(i, req_log))
+	int rule_log = 0;
+	// an undecided command: a rule that needs no argument or path (a time element) gives the log flag
+	if (SET64_ISSET(i, req_dunno)) {
+	    enum token res = eval_acl_set(ctx, ras[i], NULL, NULL, 0, &rule_log);
+	    if (res != S_permit && res != S_deny)
+		rule_log = 0;
+	}
+	if (do_log || rule_log || SET64_ISSET(i, req_log))
 	    ftp_log(ctx, LOG_COMMAND | LOG_OVERRIDE, (!site && (i == idx_pass) && !ctx->anonymous) ? "PASS ???" : cpy);
 	if (transfer)
 	    end_restart(ctx);
@@ -168,7 +175,7 @@ void checkcmd(struct context *ctx, char *cmd)
 	    path = buildpath(ctx, t);
 	}
 
-	res = eval_acl_set(ctx, ras[i], arg, path, &rule_log);
+	res = eval_acl_set(ctx, ras[i], arg, path, 0, &rule_log);
 
 	if (res != S_permit) {
 	    if (do_log || rule_log)

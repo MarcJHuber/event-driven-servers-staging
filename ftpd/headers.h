@@ -204,8 +204,8 @@ int acl_checksum(struct context *, char *, char *);
 int acl_set_umask(struct context *, char *, char *);
 void acl_set_deflate_level(struct context *);
 void acl_check(struct context *, struct acl_rule *, char *, char *);
-enum token eval_ftp_acl(struct context *, struct ftp_acl *, char *, char *);
-enum token eval_acl_set(struct context *, struct acl_set *, char *, char *, int *);
+enum token eval_ftp_acl(struct context *, struct ftp_acl *, char *, char *, int);
+enum token eval_acl_set(struct context *, struct acl_set *, char *, char *, int, int *);
 
 
 void read_mimetypes(char *);
