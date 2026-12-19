@@ -113,6 +113,8 @@ void checkcmd(struct context *ctx, char *cmd)
 	ctx->last_command_was_rnfr = 0;
 
     if (i < 0) {
+	if (do_log)
+	    ftp_log(ctx, LOG_COMMAND | LOG_OVERRIDE, cpy);
 	reply(ctx, MSG_500_Syntax_cmd_unrec);
 	Debug((DEBUG_COMMAND, "- %s (command unrecognized)\n", __func__));
 	return;
@@ -134,6 +136,8 @@ void checkcmd(struct context *ctx, char *cmd)
     }
 
     if (!arg && cmds[i].arg_needed) {
+	if (do_log || SET64_ISSET(i, req_log))
+	    ftp_log(ctx, LOG_COMMAND | LOG_OVERRIDE, (!site && (i == idx_pass) && !ctx->anonymous) ? "PASS ???" : cpy);
 	if (transfer)
 	    end_restart(ctx);
 	reply(ctx, MSG_501_Syntax_error_arg_req);
