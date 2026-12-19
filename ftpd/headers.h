@@ -756,7 +756,7 @@ struct service_req requests[] = {
     { "REIN", h_rein, 0, 0, 0, IDX_REIN, ACL_CONNECT, },
     { "REST", h_rest, 1, 0, 0, IDX_REST, ACL_LOGIN, },
     { "RETR", h_retr, 1, 1, 1, IDX_RETR, ACL_LOGIN, },
-    { "RMD", h_rmd, 1, 1, 0, IDX_RMD, ACL_REAL, },
+    { "RMD", h_rmd, 1, 1, 1, IDX_RMD, ACL_REAL, },
     { "RNFR", h_rnfr, 1, 1, 1, IDX_RNFR, ACL_REAL, },
     { "RNTO", h_rnto, 1, 1, 1, IDX_RNTO, ACL_REAL, },
     { "SITE", h_noop, 1, 0, 0, IDX_SITE, ACL_CONNECT, },
