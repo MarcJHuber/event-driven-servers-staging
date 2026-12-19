@@ -32,6 +32,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 
 #include <string.h>
 #include "misc/mymd4.h"
+#include "misc/memops.h"
 
 /* Constants for MD4Transform routine.
  */
@@ -158,7 +159,7 @@ void MD4Final(u_char digest[16], myMD4_CTX * context)
 
     /* Zeroize sensitive information.
      */
-    memset((u_char *) context, 0, sizeof(*context));
+    memwipe(context, sizeof(*context));
 
 }
 
@@ -231,7 +232,7 @@ static void MD4Transform(u_int state[4], u_char block[64])
 
     /* Zeroize sensitive information.
      */
-    memset((u_char *) x, 0, sizeof(x));
+    memwipe(x, sizeof(x));
 }
 
 /* Encodes input (u_int) into output (u_char). Assumes len is
