@@ -3434,6 +3434,11 @@ rule otp_users {
             <para>For a detailed description on mandatory and optional
                 AV-pairs, see the "The Authorization Algorithm" section
                 somewhere below.</para>
+            <para>An AV pair (<emphasis>attribute</emphasis>, separator and
+                <emphasis>value</emphasis>) can have at most 255 bytes, and a
+                reply can have at most 255 AV pairs. If an AV pair is longer,
+                or a reply has more AV pairs, authorization fails and the
+                daemon logs an error.</para>
             <tip>
               <title>Numbered Attributes</title>
               <para>A <literal>%%d</literal> added to an attribute will will result in a numbered attribute, starting to count at <literal>1</literal>

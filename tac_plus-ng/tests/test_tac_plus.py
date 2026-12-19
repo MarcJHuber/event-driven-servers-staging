@@ -16,6 +16,7 @@ from tactest import GROUP_DB, LINUX, DaemonTestCase, Stub, config, crypto, featu
 from tactest.daemon import parse_only
 from tactest.tacacs import (AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
                             VERSION_ONE, Packet)
+from test_author import ReplyArgumentLimitTests, long_arg, many_sets
 from test_mavis import COND_DEPTH_MAX, DEEP_CONDITIONS, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET
 from test_process import DoneMessagesWaitForSpawnd, RetiringWorkerTests
 
@@ -58,6 +59,20 @@ class Smoke(TacPlusTestCase):
 
     def test_acct(self):
         self.assertTrue(self.connect().acct("alice", ["task_id=1", "service=shell"]).ok)
+
+
+class ReplyArgumentLimits(ReplyArgumentLimitTests, TacPlusTestCase):
+    CONFIG = "".join("""
+	user = %s {
+		service = shell {
+			default command = permit
+%s		}
+	}
+""" % (user, sets) for user, sets in (
+        ("long255", '\t\t\tset x = "%s"\n' % long_arg(255)[2:]),
+        ("long256", '\t\t\tset x = "%s"\n' % long_arg(256)[2:]),
+        ("many255", many_sets(255, "\t\t\t")),
+        ("many256", many_sets(256, "\t\t\t"))))
 
 
 @unittest.skipUnless(LINUX, "processes are found through /proc")

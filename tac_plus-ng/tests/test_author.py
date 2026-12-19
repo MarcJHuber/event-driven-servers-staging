@@ -28,9 +28,11 @@
 
 """Authorization and accounting."""
 
+import os
+import time
 import unittest
 
-from tactest import DaemonTestCase, config, needs_loopback_net
+from tactest import DaemonTestCase, Syslog, config, needs_loopback_net, needs_syslog, syslog_outside
 from tactest.daemon import parse_only
 
 POLICY = """
@@ -106,6 +108,103 @@ class Authorization(DaemonTestCase):
         self.assertEqual(r.status_name, "PASS_ADD", r)
         r = self.connect(source="127.0.0.4").author("alice", ["service=shell", "cmd=configure", "<cr>"])
         self.assertEqual(r.status_name, "FAIL", r)
+
+
+def long_arg(n):
+    """An authorization argument of n bytes."""
+    return "x=" + "A" * (n - 2)
+
+
+def many_sets(n, indent):
+    return "".join("%sset a%d = v\n" % (indent, i) for i in range(n))
+
+
+class ReplyArgumentLimitTests:
+    """The REPLY has one byte for the argument count and one for each argument length.
+
+    The daemon wrote the low byte of a larger value: a NAS read the rest of
+    a long argument as the next argument, or got none of 256 arguments.
+    """
+
+    def author(self, user, *args, daemon=None):
+        return self.connect(daemon).author(user, ["service=shell", "cmd="] + list(args))
+
+    def test_argument_of_255_bytes(self):
+        r = self.author("long255")
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", [long_arg(255)]))
+
+    def test_argument_of_256_bytes_fails(self):
+        r = self.author("long256")
+        self.assertEqual((r.status_name, r.args), ("FAIL", []))
+
+    def test_replaced_argument_of_255_bytes(self):
+        r = self.author("long255", "x*a")
+        self.assertEqual((r.status_name, r.args), ("PASS_REPL", ["service=shell", "cmd=", long_arg(255)]))
+
+    def test_replaced_argument_of_256_bytes_fails(self):
+        r = self.author("long256", "x*a")
+        self.assertEqual((r.status_name, r.args), ("FAIL", []))
+
+    def test_255_arguments(self):
+        r = self.author("many255")
+        # tac_plus sorts the arguments
+        self.assertEqual((r.status_name, sorted(r.args)), ("PASS_ADD", sorted("a%d=v" % i for i in range(255))))
+
+    def test_256_arguments_fail(self):
+        r = self.author("many256")
+        self.assertEqual((r.status_name, r.args), ("FAIL", []))
+
+    @needs_syslog
+    @unittest.skipIf(os.environ.get("TACTEST_DEBUG"), "with a debug mask, the worker logs to stderr")
+    def test_error_is_logged_once(self):
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        d = self.start_daemon(self.CONFIG)
+        for user, text in (("long256", b"user long256: authorization argument 'x' has 256 bytes, the maximum is 255"),
+                           ("many256", b"user many256: 256 authorization arguments, the maximum is 255")):
+            self.assertEqual(self.author(user, daemon=d).status_name, "FAIL")
+            # the daemon logs before it sends the reply
+            deadline = time.monotonic() + 5
+            while not any(text in m for m in log.messages) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.2)
+            self.assertEqual(sum(text in m for m in log.messages), 1, log.messages)
+
+
+class ReplyArgumentLimits(ReplyArgumentLimitTests, DaemonTestCase):
+    CONFIG = """
+	log rargs {
+		destination = "$tmp/rargs.log"
+		authorization format = "$${user} $${result} [$${rargs}]"
+	}
+	authorization log = rargs
+	profile limits {
+		script {
+			if (service == shell) {
+				if (user == long255) { set x = "%s" permit }
+				if (user == long256) { set x = "%s" permit }
+				if (user == many255) {
+%s					permit
+				}
+				if (user == many256) {
+%s					permit
+				}
+			}
+		}
+	}
+	user long255 { password login = clear pw }
+	user long256 { password login = clear pw }
+	user many255 { password login = clear pw }
+	user many256 { password login = clear pw }
+	ruleset { rule { script { profile = limits permit } } }
+""" % (long_arg(255)[2:], long_arg(256)[2:], many_sets(255, "\t" * 5), many_sets(256, "\t" * 5))
+
+    def test_authorization_log_shows_the_fail(self):
+        for user, logged in (("long255", "permit [x=A"), ("long256", "deny []"), ("many256", "deny []")):
+            offset = self.daemon.log_size("rargs")
+            self.author(user)
+            self.assertIn(user + " " + logged, self.daemon.wait_log("rargs", user, offset=offset))
 
 
 class CommandWithNul(DaemonTestCase):
