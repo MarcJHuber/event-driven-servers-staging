@@ -73,7 +73,7 @@ while ($in = <>) {
 	}
 	if (!defined $V[AV_A_USER]){
 		$V[AV_A_USER_RESPONSE] = "User not set.";
-		goto fatal;
+		goto fail;
 	}
 	if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_HOST) {
 		# return a profile based on device IP address, realm, cert data
@@ -186,7 +186,7 @@ EOT
 	if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH || $V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW) {
 		if (!defined $V[AV_A_PASSWORD]){
 			$V[AV_A_USER_RESPONSE] = "Password not set.";
-			goto fatal;
+			goto fail;
 		}
 # XXX Add your password verification code here.
 		if ($V[AV_A_PASSWORD] ne "demo") {
@@ -201,7 +201,7 @@ EOT
 		if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW) {
 			if (!defined $V[AV_A_PASSWORD_NEW]){
 				$V[AV_A_USER_RESPONSE] = "New password not set.";
-				goto fatal;
+				goto fail;
 			}
 # XXX Add your password change code here. This demo has a fixed password, so it refuses the change.
 			$V[AV_A_USER_RESPONSE] = "Password change is not supported.";
@@ -210,6 +210,7 @@ EOT
 	}
 
 fail:
+	$V[AV_A_TACPROFILE] = undef;
 	$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
 	$result = MAVIS_FINAL;
 	goto bye;

@@ -50,6 +50,7 @@ and test_shadowmavis. A new back-end needs one more row.
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import pwd
 import re
@@ -334,6 +335,8 @@ REQUESTS = {
              lambda c, user, pw: c.ascii_login(user, pw)),
 }
 RULES = {"MFA authorization": "profile = mfa permit", "INFO": "profile = shell permit"}
+# a local user that can log in only in the fallback period, which a back-end ERROR starts
+FALLBACK_USER = "\tauthentication fallback = permit\n\tuser rescue {\n\t\tfallback-only\n\t\tpassword pap = clear rescuepw\n\t}\n"
 # on the back-end: a result NFD that it gives on ends the chain with NAK
 NOTFOUND_REJECT = "\t\taction not-found = reject\n"
 # a script in that sets ACK and gives the request on, as an earlier module that answers ACK and MAVIS_DOWN
@@ -348,6 +351,22 @@ NFD_BEFORE = "\tmavis module = null {{\n" + NFD_SCRIPT + "\t}}\n"
 MAB_MAC = "11:22:33:44:55:66"
 MAB_COMMON = (f'\tinclude = "{test_radmavis.DICTIONARY}"\n\tendpoint backend = mavis\n'
               f"\tdevice radius-nas {{\n\t\taddress = {test_radmavis.NAS}\n\t\tradius.key = {test_radmavis.SECRET}\n\t}}\n")
+
+
+# client inputs that no back-end may answer with ERROR; None: as long as the protocol permits (CLIENT_PROTOCOLS)
+USER_INPUTS = (("empty", ""), ("one byte", "a"), ("long", None), ("trailing backslash", "x\\"),
+               ("filter characters", "a&b,c!~#+;%\\2a"), ("UTF-8", "zo\u00eb"), ("invalid UTF-8", b"x\xff\xfe"),
+               ("control characters", "a\tb\x01c\x7f"), ("newline", "a\nb\rc"),
+               ("spaces at the ends", " a "))
+PASSWORD_INPUTS = (("empty", ""), ("long", None), ("control characters", "a\tb\x01c\x7f"), ("newline", "p\nq\rr"),
+                   ("invalid UTF-8", b"p\xff\xfe"), ("UTF-8", "p\u00e4ss\u2003"))
+# the longest user name and password of each protocol: TACACS+ START fields, RADIUS attributes (RFC 2865 5.1, 5.2)
+CLIENT_PROTOCOLS = {"TACACS+ PAP": (255, 255), "RADIUS PAP": (253, 128), "ASCII login": (1000, 4000),
+                    "password change": (1000, 4000)}
+
+
+def client_value(value, limit, fill):
+    return fill * limit if value is None else value
 
 
 class Matrix:
@@ -534,6 +553,85 @@ class Matrix:
                 r = c.pap(self.user, WRONG)
                 self.assertEqual(r.status_name, "FAIL", r)
                 self.assertIn(self.row.denied, r.server_msg)
+
+    def client_requests(self):
+        """(protocol, input name, user, password, new password) for each client input of the table."""
+        password = self.row.password or WRONG
+        for proto, (user_max, pw_max) in CLIENT_PROTOCOLS.items():
+            if proto == "password change":
+                for name, value in PASSWORD_INPUTS:
+                    yield proto, f"new password {name}", self.user, password, client_value(value, pw_max, "n")
+                continue
+            for name, value in USER_INPUTS:
+                # no MAVIS request: TACACS+ PAP answers ERROR itself ("No username in packet"), ASCII asks again
+                if not (proto in ("TACACS+ PAP", "ASCII login") and value == ""):
+                    yield proto, f"user name {name}", client_value(value, user_max, "u"), password, None
+            for name, value in PASSWORD_INPUTS:
+                # an ASCII login with an empty password starts the password change ("chpass")
+                if not (proto == "ASCII login" and value == ""):
+                    yield proto, f"password {name}", self.user, client_value(value, pw_max, "p"), None
+
+    def client_request(self, d, proto, user, password, new):
+        """Send one request; the TACACS+ status or the RADIUS code."""
+        if proto == "RADIUS PAP":
+            c = self.radius(test_radmavis.SECRET, daemon=d, source=test_radmavis.NAS, tcp=True)
+            return c.access_request(user, password, message_authenticator=True).code_name
+        with d.connect() as c:
+            if proto == "TACACS+ PAP":
+                return c.pap(user, password).status_name
+            if proto == "ASCII login":
+                return c.ascii_login(user, password, user_in_start=False).status_name
+            return c.ascii_login(user, "", user_in_start=False, data=[password, new, new]).statuses[-1]
+
+    def test_client_inputs(self):
+        """No client input makes the back-end answer ERROR: each request of the table gets no ERROR, and right after
+        it the fallback-only user fails (no fallback period). A back-end ERROR is for a real back-end failure only.
+
+        Each failed login waits for the failure delay of the daemon, so all requests run at once first. Only if one
+        gets ERROR or starts the fallback period, they run again one by one, with the check after each.
+        """
+        body = (REQUESTS["CHPW"][0] + "\tpap backend = mavis\n" + FALLBACK_USER
+                + (MAB_COMMON if LOOPBACK_NET else ""))
+        cases = [case for case in self.client_requests() if LOOPBACK_NET or case[0] != "RADIUS PAP"]
+        d = self.start(body, stub=False)
+
+        def attempt(case):
+            try:
+                return self.client_request(d, case[0], *case[2:])
+            except Exception as e:  # the run one by one below names the input
+                return f"no answer: {e!r}"
+
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            statuses = list(pool.map(attempt, cases))
+        with d.connect() as c:
+            if (not any(s == "ERROR" or s.startswith("no answer") for s in statuses)
+                    and c.pap("rescue", "rescuepw").status_name == "FAIL"):
+                return
+        for proto, name, user, password, new in cases:
+            with self.subTest(protocol=proto, input=name):
+                d = self.start(body, stub=False)  # a daemon without a fallback period for each input
+                status = self.client_request(d, proto, user, password, new)
+                with d.connect() as c:
+                    fallback = c.pap("rescue", "rescuepw").status_name != "FAIL"
+                self.assertNotEqual(status, "ERROR")
+                self.assertFalse(fallback, "the request started the fallback period")
+
+    def test_enable_without_a_user_name(self):
+        """An enable request without a user name (a Cisco line without login authentication): the enable password of
+        the device decides, also after the INFO for the empty user name, and no fallback period starts."""
+        for enable, cases in (("clear enpw", (("enpw", "PASS"), (WRONG, "FAIL"))), ("permit", ((WRONG, "PASS"),)),
+                              ("login", (("enpw", "FAIL"),))):
+            with self.subTest(enable=enable):
+                d = self.start(REQUESTS["AUTH"][0] + f"\tenable 15 = {enable}\n" + FALLBACK_USER, stub=False)
+                for pw, status in cases:
+                    with d.connect() as c:
+                        self.assertEqual(c.enable(pw).status_name, status, pw)
+                self.assert_no_fallback(d)
+
+    def assert_no_fallback(self, d):
+        """No fallback period: the fallback-only user cannot log in."""
+        with d.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
 
     def test_auth(self):
         self.credentials("AUTH")

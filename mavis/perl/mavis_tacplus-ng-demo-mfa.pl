@@ -43,7 +43,7 @@ while ($in = <>) {
 	}
 	if (!defined $V[AV_A_USER]){
 		$V[AV_A_USER_RESPONSE] = "User not set.";
-		goto fatal;
+		goto fail;
 	}
 	my $max = 10;
 
@@ -66,6 +66,7 @@ while ($in = <>) {
 	goto bye;
 
 fail:
+	$V[AV_A_TACPROFILE] = undef;
 	$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
 	$result = MAVIS_FINAL;
 	goto bye;

@@ -2920,8 +2920,7 @@ class LdapPasswordStateTests:
         slapd = self.password_state_slapd()
         state = {"53": "1", "35": "86400"}
         self.assert_answers(slapd, (
-            ("no password", {"4": "alice", "49": "AUTH", **state}, "ERR" if isinstance(self, LdapPerl) else "NAK", None,
-             None),
+            ("no password", {"4": "alice", "49": "AUTH", **state}, "NAK", None, None),
             ("unknown user", {"4": "nobody", "8": "nobodypw", "49": "AUTH", **state},
              "NAK" if isinstance(self, LdapMt) else "NFD", None, None),
             ("wrong password", {"4": "alice", "8": "wrong", "49": "AUTH", **state}, "NAK", None, None),
@@ -4421,6 +4420,35 @@ class LdapPerlGeneric(LdapPerlOldCase):
         pairs, p = answer("rita")
         self.assertEqual(pairs.get("6"), "NAK", p)
 
+    def test_user_name_with_a_backslash(self):
+        """The search filter has the user name with its escapes (RFC 4515): the user ab\\cd logs in."""
+        user = (f"\ndn: uid=ab\\5Ccd,ou=people,{BASE}\nobjectClass: inetOrgPerson\nuid: ab\\cd\ncn: ab\nsn: ab\n"
+                "userPassword: abpw\n")
+        d = self.start(self.slapd(user).url, LDAP_SKIP_STARTTLS="1")
+        with d.connect() as c:
+            self.assertEqual(c.pap("ab\\cd", "abpw").status_name, "PASS")
+
+    @unittest.skipUnless(ppolicy_module(), "no ppolicy module for slapd")
+    def test_password_change_that_the_password_policy_refuses(self):
+        """ppolicy refuses the new password (too short): FAIL with the message of the server, not a backend error."""
+        policy = (f"\ndn: ou=policies,{BASE}\nobjectClass: organizationalUnit\nou: policies\n"
+                  f"\ndn: cn=default,ou=policies,{BASE}\nobjectClass: device\nobjectClass: pwdPolicy\ncn: default\n"
+                  "pwdAttribute: userPassword\npwdAllowUserChange: TRUE\npwdCheckQuality: 2\npwdMinLength: 20\n")
+        slapd = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))),
+                      policy + person("rita"), modules_more=ppolicy_module(),
+                      database=f'overlay ppolicy\nppolicy_default "cn=default,ou=policies,{BASE}"')
+        self.addCleanup(slapd.stop)
+        slapd.start()
+        d = self.start(slapd.url, LDAP_SKIP_STARTTLS="1")
+        with d.connect() as c:
+            r = c.ascii_login("rita", "", data=["ritapw", "Newpw123", "Newpw123"])
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        self.assertIn("quality", r.server_msg, r)
+        with d.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+        dn = f"uid=rita,ou=people,{BASE}"
+        self.assertEqual((ldap_bind(slapd.url, dn, "ritapw"), ldap_bind(slapd.url, dn, "Newpw123")), (True, False))
+
     def test_authorize_only_password_change_attributes(self):
         """FLAG_AUTHORIZE_ONLY: the password change goes to the next module with the attributes of the server type.
         tacacs_schema: tacacsClient, tacacsMember and tacacsProfile, also with FLAG_USE_MEMBEROF; another type with
@@ -5052,6 +5080,41 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
 
     # the memberOf walk of the Python back-end reaches each group at its shallowest depth too
     test_memberof_depth_order = LdapMt.test_memberof_depth_order
+
+    def test_resolve_gids_without_gid(self):
+        """alice has no gidNumber: the answer has no GIDS, so "resolve gids" of the groups module keeps her TACMEMBER."""
+        _, d = self.start(settings="\tmavis module = groups {\n\t\tresolve gids = yes\n"
+                                   "\t\tresolve gids attribute = TACMEMBER\n\t}\n")
+        with d.connect() as c:
+            r = c.ascii_login("alice", "alicepw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "netadmins in staff\n"), r)
+
+    def test_new_password_with_a_control_character(self):
+        """A password change to a password with a TAB (SASLprep refuses it): FAIL, not a backend error, no change."""
+        slapd, d = self.start()
+        with d.connect() as c:
+            r = c.ascii_login("carol", "", data=["carolpw", "tab\tpw", "tab\tpw"])
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        with d.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("carol", "carolpw").status_name, "PASS")
+        with open(slapd.log, errors="replace") as f:
+            self.assertNotIn("PASSMOD", f.read())
+
+    def test_utf8_with_a_latin1_stream_encoding(self):
+        """PYTHONIOENCODING=latin-1: the back-end reads UTF-8. zoë logs in with päss; the name qz 0xff gets no search."""
+        user, password = "zoë", "päss"
+        b64 = {k: base64.b64encode(v.encode()).decode() for k, v in (("user", user), ("password", password))}
+        zoe = (f"\ndn: uid=zoe,ou=people,{BASE}\nobjectClass: inetOrgPerson\nuid: zoe\nuid:: {b64['user']}\n"
+               f"cn: zoe\nsn: zoe\nuserPassword:: {b64['password']}\n")
+        slapd, d = self.start(ldif=zoe, PYTHONIOENCODING="latin-1")
+        with d.connect() as c:
+            self.assertEqual(c.pap(user, password).status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.pap(b"qz\xff", "x").status_name, "FAIL")
+        with open(slapd.log, errors="replace") as f:
+            self.assertNotIn("uid=qz", f.read())
 
     @unittest.skip("ldap3 takes no DN in an LDAP_HOSTS URL: the back-end exits at the start")
     def test_password_change_with_a_url_that_has_a_dn(self):

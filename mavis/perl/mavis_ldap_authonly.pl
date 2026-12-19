@@ -102,6 +102,7 @@ if (exists $ENV{'LDAP_SKIP_STARTTLS'}) {
 use Net::LDAP;
 use Net::LDAP qw(LDAP_SUCCESS LDAP_SERVER_DOWN LDAP_TYPE_OR_VALUE_EXISTS
 	LDAP_NO_SUCH_ATTRIBUTE LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION);
+use Net::LDAP::Util qw(escape_filter_value);
 
 if ((!$skip_starttls || ($ENV{'LDAP_HOSTS'} =~ /ldaps:/))
     && !eval("require IO::Socket::SSL")){
@@ -131,7 +132,7 @@ while ($in = <>) {
 
 	if (!defined $V[AV_A_USER]){
 		$V[AV_A_USER_RESPONSE] = "User not set.";
-		goto fatal;
+		goto fail;
 	}
 	# TACACS+: this module checks only AUTH requests, the next module, if any, checks the others; the result stays
 	if (defined $V[AV_A_TYPE] && $V[AV_A_TYPE] eq AV_V_TYPE_TACPLUS
@@ -146,8 +147,17 @@ while ($in = <>) {
 		goto bye;
 	}
 	if (!defined $V[AV_A_PASSWORD]){
+		if (defined $V[AV_A_TYPE] && $V[AV_A_TYPE] eq AV_V_TYPE_TACPLUS && $V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH) {
+			$V[AV_A_USER_RESPONSE] = "Password not set.";
+			goto fail;
+		}
 		$result = MAVIS_DOWN;
 		goto bye;
+	}
+	# Net::LDAP refuses a bind with an empty password (an anonymous bind): a wrong password, not a backend error
+	if ($V[AV_A_PASSWORD] eq '') {
+		$V[AV_A_USER_RESPONSE] = "Password not set.";
+		goto fail;
 	}
 
 	if ($ldap) {
@@ -206,7 +216,7 @@ while ($in = <>) {
 		$V[AV_A_USER_RESPONSE] = $mesg->error;
 		goto fatal;
 	}
-	$mesg = $ldap->search(base=> $LDAP_BASE, filter => sprintf ($LDAP_FILTER, $V[AV_A_USER]),
+	$mesg = $ldap->search(base=> $LDAP_BASE, filter => sprintf ($LDAP_FILTER, escape_filter_value($V[AV_A_USER])),
 						  scope => $LDAP_SCOPE, attrs => ['1.1']);
 	if ($mesg->code){
 		$V[AV_A_USER_RESPONSE] = $mesg->error;
@@ -240,6 +250,11 @@ while ($in = <>) {
 		$result = MAVIS_DOWN;
 	}
 
+	goto bye;
+
+fail:
+	$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
+	$result = MAVIS_FINAL;
 	goto bye;
 
 fatal:

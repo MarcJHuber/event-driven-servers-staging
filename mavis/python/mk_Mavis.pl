@@ -30,6 +30,19 @@ print <<EOT;
 
 import sys, os, re
 
+# the daemon gives the bytes of the client, which need not be UTF-8: each value keeps them, and the answer gives them back.
+# UTF-8 also with another locale or PYTHONIOENCODING: LDAP strings are UTF-8, and is_utf8() needs it.
+sys.stdin.reconfigure(encoding="utf-8", errors="surrogateescape")
+sys.stdout.reconfigure(encoding="utf-8", errors="surrogateescape")
+
+def is_utf8(value):
+	"""value (str) came as UTF-8 from the daemon."""
+	try:
+		value.encode()
+		return True
+	except UnicodeEncodeError:
+		return False
+
 # The list format of TACMEMBER, MEMBEROF and SSHKEY*, as av_add_quoted() of libmavis writes it: each value in
 # double quotes with a backslash before each double quote, joined by commas. A quoted value cannot have a CR, LF or
 # NUL, or end with a backslash. Then, as av_add_quoted() in ldapmavis-mt and quote_list() of Mavis.pm, a SSHKEY value
@@ -58,7 +71,8 @@ class Mavis:
 		if user_response is not None:
 			self.av_pairs[AV_A_USER_RESPONSE] = user_response
 		for key in sorted(self.av_pairs):
-			if self.av_pairs[key]:
+			# an empty user name stays: the daemon finds the request of the answer with it
+			if self.av_pairs[key] or (key == AV_A_USER and self.av_pairs[key] is not None):
 				# A newline ends an attribute on the wire, so it is sent as a
 				# carriage return; a NUL ends the whole reply as a C string in
 				# the daemon, dropping this attribute and every one after it
@@ -72,7 +86,7 @@ class Mavis:
 
 	def valid(self):
 		if not AV_A_USER in self.av_pairs:
-			self.write(MAVIS_FINAL, AV_V_RESULT_ERROR, "User not set.")
+			self.write(MAVIS_FINAL, AV_V_RESULT_FAIL, "User not set.")
 			return False
 
 		if re.match(r'\\(|\\)|,|\\||&|=|\\*', self.av_pairs[AV_A_USER]):

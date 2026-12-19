@@ -208,7 +208,7 @@ while ($in = <>) {
 
 	if (!defined $V[AV_A_USER]){
 		$V[AV_A_USER_RESPONSE] = "User not set.";
-		goto fatal;
+		goto fail;
 	}
 	if (!defined $V[AV_A_TYPE] || ($V[AV_A_TYPE] ne AV_V_TYPE_TACPLUS) ||
 		!defined $V[AV_A_TACTYPE] || (($V[AV_A_TACTYPE] ne AV_V_TACTYPE_AUTH) &&
@@ -218,11 +218,11 @@ while ($in = <>) {
 	}
 	if (!defined $V[AV_A_PASSWORD]){
 		$V[AV_A_USER_RESPONSE] = "Password not set.";
-		goto fatal;
+		goto fail;
 	}
 	if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW && !defined $V[AV_A_PASSWORD_NEW]){
 		$V[AV_A_USER_RESPONSE] = "New password not set";
-		goto fatal;
+		goto fail;
 	}
 
 	my $SHADOW = undef;

@@ -155,7 +155,7 @@ LDAP_SKIP_GROUPOFNAMES
 
 import os, sys, re, ldap3, time, datetime, socket, ssl
 from ldap3.utils.conv import escape_bytes, escape_filter_chars
-from mavis import (Mavis, quote_list,
+from mavis import (Mavis, quote_list, is_utf8,
 	MAVIS_DOWN, MAVIS_FINAL,
 	AV_V_RESULT_OK, AV_V_RESULT_ERROR, AV_V_RESULT_FAIL,
 	AV_V_RESULT_NOTFOUND, AV_A_RESULT, AV_A_TACTYPE, AV_V_TACTYPE_CHAL
@@ -536,6 +536,10 @@ while True:
 		continue
 	if not D.valid():
 		continue
+	# LDAP strings are UTF-8 (RFC 4511 4.1.2): no entry has a user name that is not
+	if not is_utf8(D.user):
+		D.write(MAVIS_DOWN, AV_V_RESULT_NOTFOUND, None)
+		continue
 
 	if try_once:
 		try:
@@ -771,6 +775,10 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 		print(e, file=sys.stderr)
 		print("user {}: the group list is not complete, the answer fails".format(D.user), file=sys.stderr)
 		D.write(MAVIS_FINAL, AV_V_RESULT_FAIL, None)
+	except (ldap3.core.exceptions.LDAPSASLPrepError, UnicodeEncodeError) as e:
+		# ldap3 refuses the password or the new password (RFC 4013; bytes that are not UTF-8), before it sends it
+		print("user {}: {}".format(D.user, e), file=sys.stderr)
+		D.write(MAVIS_FINAL, AV_V_RESULT_FAIL, "Password has a character that is not permitted.")
 	except (ldap3.core.exceptions.LDAPException, OSError) as e:
 		backend_error(D, e)
 

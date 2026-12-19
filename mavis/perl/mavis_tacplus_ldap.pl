@@ -367,6 +367,7 @@ unless (defined $flag_use_memberof) {
 die "LDAP_HOSTS not defined" unless exists $ENV{'LDAP_HOSTS'};
 
 use Net::LDAP qw(LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION LDAP_INSUFFICIENT_ACCESS);
+use Net::LDAP::Util qw(escape_filter_value);
 use Net::LDAP::Constant qw(LDAP_EXTENSION_PASSWORD_MODIFY);
 use Net::LDAP::Extension::SetPassword;
 
@@ -469,7 +470,7 @@ while ($in = <>) {
 	}
 	if (!defined $V[AV_A_USER]){
 		$V[AV_A_USER_RESPONSE] = "User not set.";
-		goto fatal;
+		goto fail;
 	}
 	if ($V[AV_A_USER] =~ /\(|\)|,|\||&|=|\*/){
 		# a user name that this module cannot look up: the next module, if any, decides
@@ -477,11 +478,22 @@ while ($in = <>) {
 	}
 	if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH && !defined $V[AV_A_PASSWORD]){
 		$V[AV_A_USER_RESPONSE] = "Password not set.";
-		goto fatal;
+		goto fail;
 	}
 	if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW && (!defined $V[AV_A_PASSWORD]||!defined $V[AV_A_PASSWORD_NEW])){
 		$V[AV_A_USER_RESPONSE] = "Old or new password not set";
-		goto fatal;
+		goto fail;
+	}
+	# Net::LDAP refuses a bind with an empty password (an anonymous bind): a wrong password, not a backend error
+	if (!defined($flag_authorize_only) && ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH || $V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW)
+	    && $V[AV_A_PASSWORD] eq '') {
+		$V[AV_A_USER_RESPONSE] = "Password not set.";
+		goto fail;
+	}
+	# an empty new password: the password modify operation would let the server choose one (RFC 3062)
+	if (!defined($flag_authorize_only) && $V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW && $V[AV_A_PASSWORD_NEW] eq '') {
+		$V[AV_A_USER_RESPONSE] = "New password not set.";
+		goto fail;
 	}
 
 	if ($ldap) {
@@ -537,7 +549,7 @@ while ($in = <>) {
 	$mesg = $ldap->search(base => $LDAP_BASE,
 						  filter => sprintf ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW ? $LDAP_FILTER_CHPW
 																				   : $LDAP_FILTER,
-											 $V[AV_A_USER]),
+											 escape_filter_value($V[AV_A_USER])),
 						  scope => $LDAP_SCOPE, attrs => ['1.1']);
 	if ($mesg->code){
 		goto down if defined($flag_fallthrough);
@@ -730,6 +742,8 @@ while ($in = <>) {
 						$V[AV_A_USER_RESPONSE] = $mesg->error;
 					}
 					print STDERR "chpw for ", $authdn, ": ", $mesg->error, " (" , __LINE__ , ")", "\n";
+					# the server refuses the new password (a password policy): a client error
+					goto fail if $mesg->code == LDAP_CONSTRAINT_VIOLATION || $mesg->code == LDAP_INSUFFICIENT_ACCESS;
 					goto fatal;
 				}
 				$V[AV_A_USER_RESPONSE] = "Password change was successful.";
