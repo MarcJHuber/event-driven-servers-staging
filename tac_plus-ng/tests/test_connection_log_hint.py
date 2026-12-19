@@ -54,7 +54,7 @@ from test_tls import DEVICES, TLS_REALM, TlsTestCase, policy
 CONNECTION_LOG = """
 	log connection {
 		destination = "$tmp/connection.log"
-		connection format = "$${msgid}|$${hint}"
+		connection format = "$${msgid}|$${hint}|$${peer.port}"
 	}
 	connection log = connection
 """
@@ -83,17 +83,28 @@ POLICY = CONNECTION_LOG + """
 	}
 """
 
-RECORD = re.compile(r"(CONN-[A-Z]+)\|(.*)$")
+RECORD = re.compile(r" (CONN-[A-Z]+)\|(.*)\|(\d+)$")
 
 
 class HintMixin:
     """The connection log records of what a client did on a connection of its own."""
 
-    def records(self, client, timeout=5.0):
-        """Run client(); the (msgid, hint) records the connection left, once CONN-STOP is there.
+    _ports = None   # local ports of the connections that the client of records() opened
 
-        The test waits for CONN-STOP so that it can't spill into the next test.
+    def connect(self, *args, **kw):
+        c = super().connect(*args, **kw)
+        if self._ports is not None:
+            self._ports.add(c.sock.getsockname()[1])
+        return c
+
+    def records(self, client, timeout=5.0):
+        """Run client(); the (msgid, hint) records its connections left, once CONN-STOP is there.
+
+        The test waits for CONN-STOP so that it can't spill into the next test. Only the
+        records of the client's own ports count: the daemon can write the CONN-STOP of an
+        earlier connection (the hang probe after the previous test) after the offset.
         """
+        self._ports = set()
         offset = self.daemon.log_size("connection")
         try:
             client()
@@ -101,12 +112,13 @@ class HintMixin:
             pass
         deadline = time.monotonic() + timeout
         while True:
-            found = [RECORD.search(line) for line in self.daemon.read_log("connection", offset).splitlines()]
-            found = [m.groups() for m in found if m]
+            lines = self.daemon.read_log("connection", offset).split("\n")[:-1]    # the last line can be incomplete
+            found = [m.groups() for m in map(RECORD.search, lines) if m and int(m.group(3)) in self._ports]
+            found = [(msgid, hint) for msgid, hint, _ in found]
             if any(msgid == "CONN-STOP" for msgid, _ in found):
                 return found
             if time.monotonic() > deadline:
-                self.fail("no CONN-STOP record within %.0f s: %r" % (timeout, found))
+                self.fail("no CONN-STOP record of ports %s within %.0f s: %r" % (sorted(self._ports), timeout, found))
             time.sleep(0.02)
 
     def stop_hint(self, client):
@@ -193,6 +205,20 @@ class ConnectionLogHint(HintMixin, DaemonTestCase):
 
     def test_stray_sequence_number(self):
         self.assertEqual(self.stop_hint(self.request("authen", seq_no=3)), "")
+
+    def test_earlier_connection_closed_late(self):
+        """The CONN-STOP of a connection opened before the test (the hang probe) is not the test's."""
+        earlier = self.connect(key="right", source="127.0.0.30")
+        self.assertTrue(earlier.pap("alice", "alicepw").ok)
+        request = self.request("authen", key="wrong")
+        stop = "CONN-STOP||%d\n" % earlier.sock.getsockname()[1]
+
+        def client():
+            earlier.close()
+            self.daemon.wait_log("connection", stop, offset=offset)
+            request()
+        offset = self.daemon.log_size("connection")
+        self.assertEqual(self.stop_hint(client), "key mismatch")
 
 
 class ConnectionLogHintTls(HintMixin, TlsTestCase):
