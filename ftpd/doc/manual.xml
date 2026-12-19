@@ -1884,9 +1884,9 @@ command = pass { acl not real = log permit }
       If no rule applies, the command is denied. A command without
       <literal>command</literal> rules uses its built-in ACL (for example
       <literal>real</literal> for <literal>DELE</literal>). A denied command
-      gets reply 502, or 530 before the login. A rule that needs the path
-      or the argument is decided with the command, and a command that it
-      denies gets reply 504.</para>
+      gets reply 502. A rule that needs the path or the argument is decided
+      with the command, and a command that it denies gets reply 504. Before
+      <literal>USER</literal>, a denied command gets reply 530.</para>
     </section>
     <section>
       <title>Path-rewriting using PCRE</title>
