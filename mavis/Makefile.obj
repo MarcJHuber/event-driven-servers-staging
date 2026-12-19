@@ -160,7 +160,7 @@ $(MAVIS_LIB): $(MAVIS_LIB).$(LIBVER_MAJOR)
   endif
 endif
 
-libmavis_system.o: libmavis_system.c mavis_glue.c
+libmavis_system.o: libmavis_system.c mavis_glue.c read_lines.h
 
 libmavis_system.so: libmavis_system.o $(MAVIS_LIB)
 	$(LD_SHARED) -o $@ $^ $(LIB_CRYPT) $(LD_SHARED_APPEND)
@@ -220,7 +220,7 @@ libmavis_cache.o: libmavis_cache.c mavis_glue.c
 libmavis_cache.so: libmavis_cache.o $(MAVIS_LIB)
 	$(LD_SHARED) -o $@ $^ $(LD_SHARED_APPEND)
 
-libmavis_asciiftp.o: libmavis_asciiftp.c mavis_glue.c
+libmavis_asciiftp.o: libmavis_asciiftp.c mavis_glue.c read_lines.h
 
 libmavis_asciiftp.so: libmavis_asciiftp.o $(MAVIS_LIB)
 	$(LD_SHARED) -o $@ $^ $(LD_SHARED_APPEND)

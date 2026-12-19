@@ -15,6 +15,7 @@
 #include "misc/io.h"
 #include "debug.h"
 #include "ids.h"
+#include "read_lines.h"
 #include <unistd.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -197,49 +198,25 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
     return MAVIS_FINAL;
 }
 
+/* the line of the user: "<name>:...", not a comment */
+static int match_user(char *line, void *user)
+{
+    size_t len = strlen(user);
+    return line[0] != '#' && !strncmp(user, line, len) && line[len] == ':';
+}
+
 static char *find_user(mavis_ctx * mcx, av_ctx * ac, char *inbuf, size_t inbuflen, char *user)
 {
-    size_t offset = 0;
-    ssize_t inlength;
-    char *linestart = inbuf;
-    char *lineend;
-    size_t userlen = strlen(user);
-    int fn;
-
-    fn = open(mcx->asciiftp_file, O_RDONLY);
+    char *line;
+    int fn = open(mcx->asciiftp_file, O_RDONLY);
     if (fn < 0) {
 	av_setf(ac, AV_A_COMMENT, "opening %s failed", mcx->asciiftp_file);
 	av_set(ac, AV_A_RESULT, AV_V_RESULT_ERROR);
 	return NULL;
     }
-
-    user[userlen] = ':';
-
-    while ((inlength = Read(fn, inbuf + offset, inbuflen - 1 - offset)) > 0) {
-	inlength += offset;
-	inbuf[inlength] = 0;
-	linestart = inbuf;
-
-	while ((lineend = strchr(linestart, '\n'))) {
-	    *lineend = 0;
-
-	    if (linestart[0] != '#' && !strncmp(user, linestart, userlen + 1)) {
-		user[userlen] = 0;
-		close(fn);
-		return linestart;
-	    }
-	    linestart = lineend + 1;
-	}
-
-	offset = inbuf + inlength - linestart;
-	if (offset)
-	    memmove(inbuf, linestart, offset);
-    }
-
-    user[userlen] = 0;
+    line = read_lines(fn, inbuf, inbuflen, mcx->asciiftp_file, match_user, user);
     close(fn);
-
-    return NULL;
+    return line;
 }
 
 #define HAVE_mavis_new

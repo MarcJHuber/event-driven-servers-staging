@@ -146,5 +146,69 @@ class CryptNull(MavisTestCase):
                    (("alice", "alicepw", True), ("alice", "wrong", False), ("locked", "x", False)))
 
 
+@unittest.skipUnless(sha512("x").startswith(SALT), "the crypt() of the C library has no SHA-512")
+class LongLines(MavisTestCase):
+    """system and asciiftp skip a line that does not fit into the read buffer, and read the lines after it."""
+
+    LONG = "#" + "x" * 20000 + "\n"
+
+    def system(self, files="", checks=""):
+        alice = sha512("alicepw")
+        passwd = self.scratch_file("passwd", f"{self.LONG}alice:{alice}:4242:4242::/:/bin/sh\n")
+        return f'\tmavis module = system {{\n\t\tpasswd file = "{passwd}"\n{files}{checks}\t}}\n'
+
+    def test_passwd_file(self):
+        (answer,) = self.answers(self.system())
+        self.assertEqual(answer.get("DBPASSWORD"), "alicepw", answer)
+
+    def test_ftpusers(self):
+        """A user after a long line of the ftpusers file is refused."""
+        ftpusers = self.scratch_file("ftpusers", f"{self.LONG}alice\n")
+        (answer,) = self.answers(self.system(f'\t\tftpusers file = "{ftpusers}"\n', "\t\tcheck ftpusers = yes\n"))
+        self.assertEqual(answer.get("RESULT"), "NAK", answer)     # AV_V_RESULT_FAIL
+        self.assertEqual(answer.get("COMMENT"), "user found in ftpusers file", answer)
+        (answer,) = self.answers(self.system(f'\t\tftpusers file = "{ftpusers}"\n', "\t\tcheck ftpusers = yes\n"),
+                                 "bob", "bobpw")
+        self.assertNotEqual(answer.get("COMMENT"), "user found in ftpusers file", answer)
+
+    def test_shells(self):
+        shells = self.scratch_file("shells", f"{self.LONG}/bin/sh\n")
+        (answer,) = self.answers(self.system(f'\t\tshells file = "{shells}"\n', "\t\tcheck shells = yes\n"))
+        self.assertEqual(answer.get("DBPASSWORD"), "alicepw", answer)
+        self.assertNotEqual(answer.get("RESULT"), "NAK", answer)
+
+    def test_sslusers(self):
+        sslusers = self.scratch_file("ssl.users", f"{self.LONG}alice:/CN=alice\n")
+        (answer,) = self.answers(self.system(f'\t\tsslusers file = "{sslusers}"\n', "\t\tcheck sslusers = yes\n"))
+        self.assertEqual(answer.get("DBCERTSUBJ"), "/CN=alice", answer)
+
+    def test_long_line_at_the_end_of_a_read(self):
+        """The long line ends in a later read; the line after it is read."""
+        for size in (16382, 16383, 16384, 16385, 40000):
+            with self.subTest(size=size):
+                alice = sha512("alicepw")
+                passwd = self.scratch_file("passwd", "#" + "x" * size + f"\nalice:{alice}:4242:4242::/:/bin/sh\n")
+                (answer,) = self.answers(f'\tmavis module = system {{\n\t\tpasswd file = "{passwd}"\n\t}}\n')
+                self.assertEqual(answer.get("DBPASSWORD"), "alicepw", answer)
+
+    def test_nul_byte(self):
+        """A line with a NUL byte is skipped: its part before the NUL does not match, and the next line is read."""
+        for text, found in (("/bin/sh\0-old\n", False), ("/bin/sh\0-old\n/bin/sh\n", True)):
+            with self.subTest(text=text):
+                shells = self.scratch_file("shells", text)
+                (answer,) = self.answers(self.system(f'\t\tshells file = "{shells}"\n', "\t\tcheck shells = yes\n"))
+                if found:
+                    self.assertEqual(answer.get("DBPASSWORD"), "alicepw", answer)
+                    self.assertNotEqual(answer.get("RESULT"), "NAK", answer)
+                else:
+                    self.assertEqual(answer.get("RESULT"), "NAK", answer)     # AV_V_RESULT_FAIL
+
+    def test_asciiftp(self):
+        users = self.scratch_file("users", f"{self.LONG}alice:alicepw:4242:4242::/:/\n")
+        (answer,) = self.answers(f'\tmavis module = asciiftp {{\n\t\tfile = "{users}"\n\t}}\n')
+        self.assertEqual(answer.get("DBPASSWORD"), "alicepw", answer)
+        self.assertEqual(answer.get("UID"), "4242", answer)
+
+
 if __name__ == "__main__":
     unittest.main()

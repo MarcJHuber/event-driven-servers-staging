@@ -497,6 +497,8 @@ action not-found = continue # continue with next MAVIS module, if any</screen>
 customer2:whatever:10000:10002:anon:/home/customers/customer2:/:/C=DE/ST=...
 admin:whatever:10000:10001,10002:real:/home/customers:/admin</screen>
               <para>This configuration directive is mandatory.</para>
+              <para>A line of 8191 bytes or more, or a line with a NUL byte,
+              is logged and skipped.</para>
             </listitem>
             <listitem>
               <para><literal>userid</literal> ( <literal>min</literal> |
@@ -1382,6 +1384,11 @@ mavis module = external {
         under the user id of root if access to the shadow password file is
         required.</para>
         <para>A build with shadow password support reads the shadow password file when no <literal>passwd file</literal> is set. The module reads the shadow password file with the effective user ID root. If the module cannot change to root, it answers <literal>ERR</literal> and sends the request to the next module. But if the first ID change fails with <literal>EPERM</literal> or <literal>EINVAL</literal> and the real and the effective user ID are not 0, the module does not change the IDs: it reads the shadow password file with the IDs of the daemon, and the process logs this once. This is normally the case for a daemon that does not run as root and has no capability to change IDs, or that runs in a user namespace without these IDs. If the module cannot change back to the earlier IDs, the process ends.</para>
+        <para>A line of a password, <literal>ftpusers</literal>,
+        <literal>shells</literal> or <literal>sslusers</literal> file that
+        does not fit into the read buffer (16383 bytes for the password file,
+        8191 bytes for the others) is logged and skipped. A line with a NUL
+        byte is also skipped. The lines after it are read.</para>
         <section>
           <title>Configuration directives</title>
           <para/>
