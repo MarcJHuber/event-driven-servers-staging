@@ -253,16 +253,23 @@ static char *init_permtable(void)
 static char *list_entry_path(struct context *ctx, char *name)
 {
     static char path[PATH_MAX + 1];
-    char *t;
+    size_t len = strlen(ctx->list_path);
+    // a rewrite rule can give the directory a trailing "/"
+    while (len > 1 && ctx->list_path[len - 1] == '/')
+	len--;
+    if (len >= sizeof(path))
+	return "";
+    memcpy(path, ctx->list_path, len);
+    path[len] = 0;
     if (!strcmp(name, "."))
-	return ctx->list_path;
+	return path;
     if (!strcmp(name, "..")) {
-	snprintf(path, sizeof(path), "%s", ctx->list_path);
-	if ((t = strrchr(path, '/')))
+	char *t = strrchr(path, '/');
+	if (t)
 	    *(t == path ? t + 1 : t) = 0;
 	return path;
     }
-    if ((size_t) snprintf(path, sizeof(path), "%s/%s", strcmp(ctx->list_path, "/") ? ctx->list_path : "", name) >= sizeof(path))
+    if ((size_t) snprintf(path + len, sizeof(path) - len, "%s%s", len > 1 ? "/" : "", name) >= sizeof(path) - len)
 	return "";
     return path;
 }
