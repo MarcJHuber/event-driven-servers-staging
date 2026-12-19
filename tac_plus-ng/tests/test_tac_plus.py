@@ -1136,7 +1136,7 @@ class PosixRegexSize(TacPlusTestCase):
                 self.assertEqual(pap(d, stub, "alex", conditions(REGEXES_AT_THE_LIMITS)), "PASS")
 
 
-@unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
+@unittest.skipUnless(TAC_PLUS and LINUX and "address" in sanitizers("tac_plus"), "LeakSanitizer needs an AddressSanitizer build on Linux")
 class ProfileScriptFreed(TacPlusTestCase):
     """free_user() did not free the script actions of a back-end profile: each login lost them."""
 
