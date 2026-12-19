@@ -743,7 +743,12 @@ timespec = example {
         example at the PCRE2 match limit. Then <command>ftpd</command> logs
         the error, and the rule cannot decide. If this occurs when the
         session starts (at the connection, the login or
-        <literal>REIN</literal>), the session ends with reply 421. If this
+        <literal>REIN</literal>), the session ends with reply 421. A match
+        error in a <literal>readme</literal>, <literal>maintainer</literal>,
+        <literal>transmission-mode z</literal> or
+        <literal>deflate-level</literal> rule does not end the session:
+        these values decide no access, and the value is the one without a
+        match. If this
         occurs in a <literal>binary-only</literal>,
         <literal>auto-conversion</literal> or <literal>umask</literal> rule
         of a command, the command is refused. With PCRE2 10.36 and later, a
