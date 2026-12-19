@@ -650,7 +650,7 @@ static void getsym(struct sym *sym)
 			break;
 		    default:
 			if (!sym->nowarn)
-			    report_cfg_error(LOG_INFO, ~0, "Unknown escape sequence '\\%c'", scc);
+			    report_cfg_error(LOG_INFO, ~0, "%s:%u: Unknown escape sequence", sym->filename, sym->line);	// the character can be a part of a key
 			continue;
 		    }
 		    if (!sc)
