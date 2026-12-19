@@ -551,6 +551,31 @@ class SecretValues(unittest.TestCase):
                 self.assertIn("'***'", out)
                 self.assert_hidden(out, "SECRET")
 
+    def test_value_after_an_include_or_a_directive(self):
+        """The mark went to the include or regex-match-case token, not to the value that the statement got."""
+        for inc, body in [("SECRET-I1\n", "\tuser u { password login = include = \"%s\" }\n"),
+                          ("# empty\n", "\tuser u { password login = include = \"%s\" SECRET-I2 }\n"),
+                          ("", "\tuser u { password login = regex-match-case = yes SECRET-I3 }\n")]:
+            with self.subTest(inc=inc, body=body), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "inc.cfg")
+                with open(path, "w") as f:
+                    f.write(inc)
+                code, out = check(self.write(tmp, body.replace("%s", path)))
+                self.assertGreater(code, 0, out)
+                self.assertIn("but got '***'", out)
+                self.assert_hidden(out, "SECRET")
+
+    def test_terminal_hides_a_key_from_an_include_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "inc.cfg")
+            with open(path, "w") as f:
+                f.write("\"SECRET-I1\" bogus\n")
+            code, out = parse_on_a_terminal(self.write(tmp, "\tdevice d { address = 10.0.0.1 key = include = \"%s\" }\n" % path))
+        self.assertGreater(code, 0, out)
+        self.assertIn("***\n" + path + ":1: ", out)
+        self.assertIn("'bogus'", out)
+        self.assert_hidden(out, "SECRET")
+
     def test_long_token_after_a_key(self):
         """The message of a long token named the code of the token before it, here a key that is a keyword."""
         with tempfile.TemporaryDirectory() as tmp:

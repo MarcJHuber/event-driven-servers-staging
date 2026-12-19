@@ -484,16 +484,16 @@ int av_attribute_is_secret(int a)
 }
 
 // a "pkcs11:" URI can hold the PIN, in every value
-static void sym_secret_mark(struct sym *sym)
+static void sym_secret_mark(struct sym *sym, u_int secret_next)
 {
     sym->secret = 0;
     sym->lexing = 0;
-    if (sym->secret_next || ((sym->code == S_string || sym->code == S_slash) && text_has_pkcs11_uri(sym->buf)))
+    if (secret_next || ((sym->code == S_string || sym->code == S_slash) && text_has_pkcs11_uri(sym->buf)))
 	sym_secret(sym);
-    sym->secret_next = 0;
 }
 
 static void buf_add(struct sym *, char);
+static void sym_get_token(struct sym *);
 
 static void getsym(struct sym *sym)
 {
@@ -817,6 +817,15 @@ void sym_free_alias_cursors(struct sym *sym)
 
 void sym_get(struct sym *sym)
 {
+    // the mark goes to the token after an include or a directive, not to the include or the directive
+    u_int secret_next = sym->secret_next;
+    sym->secret_next = 0;
+    sym_get_token(sym);
+    sym_secret_mark(sym, secret_next);
+}
+
+static void sym_get_token(struct sym *sym)
+{
     if (sym->token_chain) {
 	struct token_list *token_list = sym->token_chain->list;
 	if (!token_list) { /* empty alias: pop the chain */
@@ -864,7 +873,8 @@ void sym_get(struct sym *sym)
 	}
     }
 
-    sym_secret_mark(sym);
+    sym->secret = 0;	// sym_get() sets it again after the include and the directives
+    sym->lexing = 0;
 
     if (sym->code == S_openbra) {
 	long long b = common_data.regex_match_case & 1LL;
