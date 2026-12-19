@@ -386,6 +386,7 @@ static int add_ssluser(char *line, void *data)
     if (*line == '#' || !(subj = strchr(line, ':')))
 	return 0;
     *subj++ = 0;
+    subj[strcspn(subj, "\r")] = 0;	// the line end of a file with CRLF line ends
     for (char *t = strtok(line, ","); t; t = strtok(NULL, ","))
 	if (!strcmp(su->user, t)) {
 	    char *a = av_get(su->ac, AV_A_DBCERTSUBJ);

@@ -274,9 +274,15 @@ class CertSubjectsFromCache(MavisTestCase):
     """auth finds each subject of a DBCERTSUBJ with more than one subject, also in an answer from the cache."""
 
     def test_second_subject(self):
+        self.check_subjects("alice:/CN=first\nbob,alice:/CN=second\n")
+
+    def test_crlf_line_ends(self):
+        self.check_subjects("alice:/CN=first\r\nbob,alice:/CN=second\r\n")
+
+    def check_subjects(self, lines):
         alice = password_hash("alicepw")
         passwd = self.scratch_file("passwd", f"alice:{alice}:4242:4242::/:/bin/sh\n")
-        sslusers = self.scratch_file("ssl.users", "alice:/CN=first\nbob,alice:/CN=second\n")
+        sslusers = self.scratch_file("ssl.users", lines)
         for subject in ("/CN=first", "/CN=second"):
             with self.subTest(subject=subject):
                 modules = (f'\tmavis module = auth {{\n\t\tauthmode = cert required\n'
