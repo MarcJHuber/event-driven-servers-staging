@@ -249,6 +249,24 @@ static char *init_permtable(void)
     return permtable;
 }
 
+/* the full path of the entry name of the listed directory */
+static char *list_entry_path(struct context *ctx, char *name)
+{
+    static char path[PATH_MAX + 1];
+    char *t;
+    if (!strcmp(name, "."))
+	return ctx->list_path;
+    if (!strcmp(name, "..")) {
+	snprintf(path, sizeof(path), "%s", ctx->list_path);
+	if ((t = strrchr(path, '/')))
+	    *(t == path ? t + 1 : t) = 0;
+	return path;
+    }
+    if ((size_t) snprintf(path, sizeof(path), "%s/%s", strcmp(ctx->list_path, "/") ? ctx->list_path : "", name) >= sizeof(path))
+	return "";
+    return path;
+}
+
 static char *list_one(struct context *ctx, char *filename, enum list_mode mode, char *buffer, size_t buflen)
 {
     int l;
@@ -352,7 +370,7 @@ static char *list_one(struct context *ctx, char *filename, enum list_mode mode, 
 
 	    if (S_ISDIR(st.st_mode)) {
 		if (ctx->anonymous) {
-		    if (is_incoming(ctx, filename, &st)) {
+		    if (is_incoming(ctx, mode == List_mlsd ? list_entry_path(ctx, filename) : filename, &st)) {
 			*t++ = 'c';	/* file creation should succeed */
 			*t++ = 'm';	/* directory creation should succeed */
 		    }
@@ -613,6 +631,7 @@ static int list_dir(struct context *ctx, char *dirname, char *filter)
 	return ENOENT;
     }
     ctx->dirfn = dfd;
+    strset(&ctx->list_path, dirname);
 
     fcntl(ctx->dirfn, F_SETFD, FD_CLOEXEC);
 
@@ -625,6 +644,7 @@ static void list_dir_end(struct context *ctx)
     io_sched_pop(ctx->io, ctx);
     RB_tree_delete(ctx->filelist);
     ctx->filelist = NULL;
+    Xfree(&ctx->list_path);
     if (ctx->dirfn > -1)
 	close(ctx->dirfn);
     ctx->dirfn = -1;

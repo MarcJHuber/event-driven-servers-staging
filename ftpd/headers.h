@@ -663,6 +663,7 @@ struct context {
     enum list_mode list_mode;
     struct stat pst;
     rb_tree_t *filelist;
+    char *list_path;		/* the directory of filelist */
     struct timeval tv_shape;
     char *stat_reply;
     union {

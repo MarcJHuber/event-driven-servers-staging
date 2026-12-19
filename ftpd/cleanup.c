@@ -350,6 +350,7 @@ static void cleanup_context(struct context *ctx, int cur __attribute__((unused))
 #endif
 
     RB_tree_delete(ctx->filelist);
+    Xfree(&ctx->list_path);
 
     while (io_sched_pop(ctx->io, ctx));
 
