@@ -155,8 +155,9 @@ void checkcmd(struct context *ctx, char *cmd)
     if (SET64_ISSET(i, req_dunno)) {
 	int res = 0, rule_log;
 	char *path = NULL;
-	if (arg && *arg && cmds[i].buildpath) {
-	    char *t = arg;
+	if (cmds[i].buildpath) {
+	    // without an argument, the command acts on the current directory (CDUP: on its parent)
+	    char *t = (arg && *arg) ? arg : (cmds[i].handler == h_cdup ? ".." : ".");
 	    if ((!site && (i == idx_mff || i == idx_mfmt)) || (site && (i == idx_chmod))) {
 		for (; *t && !isspace((int) *t); t++);
 		for (; *t && isspace((int) *t); t++);

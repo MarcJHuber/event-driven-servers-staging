@@ -723,7 +723,7 @@ struct service_req requests[] = {
     { "ESTA", h_esta, 0, 0, 0, IDX_ESTA, ACL_LOGIN, },
     { "ESTP", h_estp, 0, 0, 0, IDX_ESTP, ACL_LOGIN, },
     { "FEAT", h_feat, 0, 0, 0, IDX_FEAT, ACL_CONNECT, },
-    { "HASH", h_hash, 0, 0, 0, IDX_HASH, ACL_CONNECT, },
+    { "HASH", h_hash, 0, 0, 1, IDX_HASH, ACL_CONNECT, },
     { "HELP", h_hash, 0, 0, 0, IDX_HASH, ACL_CONNECT, },
     { "HELP", h_help, 0, 0, 0, IDX_HELP, ACL_CONNECT, },
     { "HOST", h_host, 1, 0, 0, IDX_HOST, ACL_CONNECT, },
