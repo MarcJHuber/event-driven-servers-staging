@@ -109,7 +109,10 @@ struct in6_cidr {
 };
 
 static void parse_host(struct sym *, tac_realm *, tac_host *);
-static void parse_net(struct sym *, tac_realm *, tac_user *, tac_net *);
+// script blocks and nets nest at most this many levels: their parsers recurse once per level
+#define NEST_DEPTH_MAX 4096
+
+static void parse_net(struct sym *, tac_realm *, tac_user *, tac_net *, int);
 static void parse_user(struct sym *, tac_realm *);
 static void parse_endpoint(struct sym *, tac_realm *);
 static void parse_group(struct sym *, tac_realm *, tac_group *);
@@ -1337,16 +1340,17 @@ static int loopcheck_realm(tac_realm *r)
     return res;
 }
 
+// -1: the parents of the net loop back to it; -2: the net and its parents are more than NEST_DEPTH_MAX levels
 static int loopcheck_net(tac_net *n)
 {
-    int res = 0;
-    if (n->visited)
-	return -1;
-    n->visited = 1;
-    if (n->parent)
-	res = loopcheck_net(n->parent);
-    n->visited = 0;
-    return res;
+    int levels = 1;
+    for (tac_net * p = n->parent; p; p = p->parent) {
+	if (p == n)
+	    return -1;
+	if (++levels > NEST_DEPTH_MAX)
+	    return -2;
+    }
+    return 0;
 }
 
 static int loopcheck_host(tac_host *h)
@@ -2370,7 +2374,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    }
 	    continue;
 	case S_net:
-	    parse_net(sym, r, NULL, NULL);
+	    parse_net(sym, r, NULL, NULL, 1);
 	    continue;
 	case S_parent:
 	    sym_get(sym);
@@ -3235,7 +3239,7 @@ static void parse_profile(struct sym *sym, tac_realm *r, tac_profile *parent, ta
 }
 
 
-static struct mavis_action *tac_script_parse_r(struct sym *, mem_t *, int, tac_realm *, tac_user *);
+static struct mavis_action *tac_script_parse_r(struct sym *, mem_t *, int, tac_realm *, tac_user *, int);
 
 void tac_script_parse(struct sym *sym, struct mavis_action **p, mem_t *mem, tac_realm *realm, tac_user *user)
 {
@@ -3246,7 +3250,7 @@ void tac_script_parse(struct sym *sym, struct mavis_action **p, mem_t *mem, tac_
     switch (sym->code) {
     case S_openbra:
 	sym_get(sym);
-	*p = tac_script_parse_r(sym, mem, 1, realm, user);
+	*p = tac_script_parse_r(sym, mem, 1, realm, user, 0);
 	parse(sym, S_closebra);
 	break;
     case S_equal:
@@ -4615,7 +4619,7 @@ static void parse_user_attr(struct sym *sym, tac_user *user)
 	    }
 	    continue;
 	case S_net:
-	    parse_net(sym, r, user, NULL);
+	    parse_net(sym, r, user, NULL, 1);
 	    continue;
 	case S_timespec:
 	    sym->code = S_time;
@@ -4711,7 +4715,7 @@ static void parse_endpoint_attr(struct sym *sym, tac_user *user)
 	    }
 	    continue;
 	case S_net:
-	    parse_net(sym, r, user, NULL);
+	    parse_net(sym, r, user, NULL, 1);
 	    continue;
 	case S_timespec:
 	    sym->code = S_time;
@@ -5780,8 +5784,10 @@ static void radix_copy_func(struct in6_addr *addr, int mask, void *payload, void
     radix_add((radixtree_t *) data, addr, mask, payload);
 }
 
-static void parse_net(struct sym *sym, tac_realm *r, tac_user *user, tac_net *parent)
+static void parse_net(struct sym *sym, tac_realm *r, tac_user *user, tac_net *parent, int depth)
 {
+    if (depth > NEST_DEPTH_MAX)
+	parse_error(sym, "Nets nested too deeply.");
     mem_t *mem = NULL;
     rb_tree_t **nettable = &r->nettable;
     if (user) {
@@ -5837,7 +5843,7 @@ static void parse_net(struct sym *sym, tac_realm *r, tac_user *user, tac_net *pa
 	    }
 	    continue;
 	case S_net:
-	    parse_net(sym, r, user, net);
+	    parse_net(sym, r, user, net, depth + 1);
 	    break;
 	case S_parent:
 	    sym_get(sym);
@@ -5845,8 +5851,11 @@ static void parse_net(struct sym *sym, tac_realm *r, tac_user *user, tac_net *pa
 	    net->parent = lookup_net(sym->buf, r, user);
 	    if (!net->parent)
 		parse_error(sym, "Net '%s' not found.", sym->buf);
-	    if (loopcheck_net(net))
+	    int loop = loopcheck_net(net);
+	    if (loop == -1)
 		parse_error(sym, "'%s': circular reference rejected", sym->buf);
+	    if (loop == -2)
+		parse_error(sym, "Nets nested too deeply.");
 	    if (net->user_local != net->parent->user_local)
 		parse_error(sym, "'%s': reference to realm parent rejected", sym->buf);
 	    sym_get(sym);
@@ -5913,7 +5922,7 @@ static void parse_tac_acl(struct sym *sym, tac_realm *realm)
     while (*p)
 	p = &(*p)->n;
 
-    *p = tac_script_parse_r(sym, NULL, 1, realm, NULL);
+    *p = tac_script_parse_r(sym, NULL, 1, realm, NULL, 0);
 
     parse(sym, S_closebra);
 }
@@ -7053,7 +7062,11 @@ enum token tac_script_eval_r(tac_session *session, struct mavis_action *m, enum 
 {
     // possible level values: S_host, S_user, S_profile, S_ruleset, S_realm
 
-    if (!session || !m)
+    if (!session)
+	return S_unknown;
+    // a loop over the list, not a recursion: the list can be long
+  next:
+    if (!m)
 	return S_unknown;
     if (session->eval_prompt_only)
 	switch (m->code) {
@@ -7065,7 +7078,8 @@ enum token tac_script_eval_r(tac_session *session, struct mavis_action *m, enum 
 	case S_PASSWORD:
 	    break;
 	default:
-	    return m->n ? tac_script_eval_r(session, m->n, level) : S_unknown;
+	    m = m->n;
+	    goto next;
 	}
     enum token r;
     if (level == S_ruleset && action_not_cached(m))
@@ -7221,7 +7235,8 @@ enum token tac_script_eval_r(tac_session *session, struct mavis_action *m, enum 
     default:
 	return S_unknown;
     }
-    return m->n ? tac_script_eval_r(session, m->n, level) : S_unknown;
+    m = m->n;
+    goto next;
 }
 
 struct rad_action *new_rad_action(mem_t *mem, struct rad_dict_attr *attr, u_char tag, union rad_action_union *u, struct log_item *li)
@@ -7234,7 +7249,8 @@ struct rad_action *new_rad_action(mem_t *mem, struct rad_dict_attr *attr, u_char
     return a;
 }
 
-static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int section, tac_realm *realm, tac_user *user)
+// one statement; a block in braces gives a list, maybe empty
+static struct mavis_action *tac_script_statement_parse(struct sym *sym, mem_t *mem, tac_realm *realm, tac_user *user, int depth)
 {
     struct mavis_action *m = NULL;
     char *sep = "=";
@@ -7242,18 +7258,11 @@ static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int 
     switch (sym->code) {
     case S_closebra:
 	return m;
-    case S_openbra:{
-	    sym_get(sym);
-	    m = tac_script_parse_r(sym, mem, 1, realm, user);
-	    parse(sym, S_closebra);
-	    // the block is a list, maybe empty: the statements after it go after its last one
-	    struct mavis_action **tail = &m;
-	    while (*tail)
-		tail = &(*tail)->n;
-	    if (section && sym->code != S_closebra && sym->code != S_eof)
-		*tail = tac_script_parse_r(sym, mem, section, realm, user);
-	    return m;
-	}
+    case S_openbra:
+	sym_get(sym);
+	m = tac_script_parse_r(sym, mem, 1, realm, user, depth + 1);
+	parse(sym, S_closebra);
+	return m;
     case S_return:
     case S_permit:
     case S_deny:
@@ -7319,10 +7328,10 @@ static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int 
     case S_if:
 	m = mavis_action_new(sym, mem);
 	m->a.c = tac_script_cond_parse(sym, mem, realm, user);
-	m->b.a = tac_script_parse_r(sym, mem, 0, realm, user);
+	m->b.a = tac_script_parse_r(sym, mem, 0, realm, user, depth + 1);
 	if (sym->code == S_else) {
 	    sym_get(sym);
-	    m->c.a = tac_script_parse_r(sym, mem, 0, realm, user);
+	    m->c.a = tac_script_parse_r(sym, mem, 0, realm, user, depth + 1);
 	}
 	break;
     case S_acl:
@@ -7444,8 +7453,22 @@ static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int 
 	parse_error_expect(sym, S_openbra, S_closebra, S_return, S_permit, S_deny, S_context, S_message, S_motd, S_if,
 			   S_profile, S_rewrite, S_add, S_set, S_optional, S_unknown);
     }
-    if (section && sym->code != S_closebra && sym->code != S_eof)
-	m->n = tac_script_parse_r(sym, mem, section, realm, user);
+    return m;
+}
+
+// a section is a list of statements, else one statement; a loop, not a recursion: the list can be long
+static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int section, tac_realm *realm, tac_user *user, int depth)
+{
+    struct mavis_action *m = NULL, **tail = &m;
+
+    if (depth > NEST_DEPTH_MAX)
+	parse_error(sym, "Script blocks nested too deeply.");
+    do {
+	*tail = tac_script_statement_parse(sym, mem, realm, user, depth);
+	while (*tail)
+	    tail = &(*tail)->n;
+    }
+    while (section && sym->code != S_closebra && sym->code != S_eof);
     return m;
 }
 

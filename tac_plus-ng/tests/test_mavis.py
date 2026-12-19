@@ -4557,6 +4557,109 @@ class ScriptConditionParser(DaemonTestCase):
                 self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=%d" % level]), r)
 
 
+# NEST_DEPTH_MAX in tac_plus-ng/config.c: script blocks and nets nest at most this many levels
+NEST_DEPTH_MAX = 4096
+
+# a script with n levels of blocks or if/else statements; "if (...) { }" is two levels
+NESTED_SCRIPTS = {
+    "blocks": lambda n: "{ " * n + "set priv-lvl = 15 permit" + " }" * n,
+    "if": lambda n: "if (user == bob) " * n + "set priv-lvl = 15 permit",
+    "if with block": lambda n: ("if (user == bob) { " * (n // 2) + "{ " * (n % 2) + "set priv-lvl = 15 permit"
+                                + " }" * (n % 2) + " }" * (n // 2)),
+    "else": lambda n: "if (user == alice) deny else " * n + "set priv-lvl = 15 permit",
+}
+
+
+def nested_nets(n):
+    return "".join("net n%d { address = 10.0.0.0/8 " % i for i in range(n)) + "}" * n
+
+
+def chained_nets(n):
+    """n nets, each one the parent of the next: n levels."""
+    return "net n0 { address = 10.0.0.0/8 } " + "".join("net n%d { parent = n%d } " % (i, i - 1) for i in range(1, n))
+
+
+def mixed_nets(n):
+    """A chain of n - 1 nets, then a net with "parent =" to its end after a nested net: n levels for the parent =."""
+    return chained_nets(n - 1) + "net outer { net inner { } parent = n%d }" % (n - 2)
+
+
+@unittest.skipUnless(LINUX, "processes are found through /proc")
+class ScriptNesting(DaemonTestCase):
+    """The parsers of scripts and nets recurse once per level and stop at NEST_DEPTH_MAX levels.
+
+    Before, a back-end profile with very deeply nested blocks or nets stopped the worker (stack overflow).
+    """
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT
+
+    def author(self, profile):
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": profile}, "alice": {"password": "pw"}})
+        with self.connect() as other:
+            r = self.connect().author("bob", ["service=shell", "cmd="])
+            self.assertEqual(other.pap("alice", "pw").status_name, "PASS")
+        return r.status_name, r.args
+
+    def test_nested_backend_script(self):
+        """At the limit, the script works; one level more and 100000 levels make the profile invalid."""
+        workers = self.daemon.workers()
+        for name, script in NESTED_SCRIPTS.items():
+            for n, expected in ((NEST_DEPTH_MAX, ("PASS_ADD", ["priv-lvl=15"])), (NEST_DEPTH_MAX + 1, ("FAIL", [])),
+                                (100000, ("FAIL", []))):
+                with self.subTest(name=name, levels=n):
+                    self.assertEqual(self.author("{ profile { script { %s } } }" % script(n)), expected)
+                    self.assertEqual(self.daemon.workers(), workers)
+
+    def test_deepest_condition_in_the_deepest_block(self):
+        """The limits of blocks and of conditions together fit on the stack."""
+        condition = "!" * COND_DEPTH_MAX + "user == bob"
+        script = "if (user == bob) { " * (NEST_DEPTH_MAX // 2 - 1) + "if %s { set priv-lvl = 15 permit }" % condition
+        self.assertEqual(self.author("{ profile { script { %s } } }" % (script + " }" * (NEST_DEPTH_MAX // 2 - 1))),
+                         ("PASS_ADD", ["priv-lvl=15"]))
+
+    def test_long_backend_script(self):
+        """A list of statements is no nesting: 100000 statements work. Before, the worker stopped."""
+        workers = self.daemon.workers()
+        for statement in ("context = x", "{ context = x }"):
+            with self.subTest(statement=statement):
+                script = (statement + " ") * 100000 + "set priv-lvl = 15 permit"
+                self.assertEqual(self.author("{ profile { script { %s } } }" % script), ("PASS_ADD", ["priv-lvl=15"]))
+                self.assertEqual(self.daemon.workers(), workers)
+
+    def test_nested_backend_nets(self):
+        """At the limit, the nets work; one level more and 300000 levels make the profile invalid.
+
+        Before, 300000 nets in a chain of "parent =" stopped the worker after minutes.
+        """
+        workers = self.daemon.workers()
+        for nets in (nested_nets, chained_nets, mixed_nets):
+            for n, expected in ((NEST_DEPTH_MAX, ("PASS_ADD", ["priv-lvl=15"])), (NEST_DEPTH_MAX + 1, ("FAIL", [])),
+                                (300000, ("FAIL", []))):
+                with self.subTest(nets=nets.__name__, levels=n):
+                    profile = "{ %s profile { script { set priv-lvl = 15 permit } } }" % nets(n)
+                    self.assertEqual(self.author(profile), expected)
+                    self.assertEqual(self.daemon.workers(), workers)
+
+    def test_nested_configuration(self):
+        """In the configuration file, too deep nesting is a parse error; a long list of statements is not."""
+        rule = "\truleset {\n\t\trule { script { %s permit } }\n\t}\n"
+        acl = "\tacl deep { %s }\n" + PERMIT
+        cases = [("ruleset %s" % name, rule % script(n), n) for name, script in NESTED_SCRIPTS.items()
+                 for n in (NEST_DEPTH_MAX, NEST_DEPTH_MAX + 1, 100000)]
+        cases += [("acl", acl % NESTED_SCRIPTS["blocks"](n), n) for n in (NEST_DEPTH_MAX, NEST_DEPTH_MAX + 1, 100000)]
+        cases += [("net", nets(n) + PERMIT, n) for nets in (nested_nets, chained_nets, mixed_nets)
+                  for n in (NEST_DEPTH_MAX, NEST_DEPTH_MAX + 1, 100000)]
+        cases.append(("long ruleset", rule % ("context = x " * 100000), 1))
+        for name, body, n in cases:
+            with self.subTest(name=name, levels=n):
+                code, out = parse_only(self.scratch_file("deep.cfg", config.render(body=BACKEND + body)))
+                if n <= NEST_DEPTH_MAX:
+                    self.assertEqual(code, 0, out[-2000:])
+                else:
+                    self.assertEqual(code, 78, out[-2000:])
+                    self.assertIn("Nets nested too deeply." if name == "net" else "Script blocks nested too deeply.", out)
+
+
 @unittest.skipUnless(LINUX, "processes are found through /proc")
 class ModuleScriptAtExit(DaemonTestCase):
     """A worker that exits frees the script of its MAVIS module, with each type of condition.
