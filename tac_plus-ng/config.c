@@ -5927,15 +5927,15 @@ struct autonumber {
 
 static char *autonumber_attr(tac_session *session, char *av, size_t av_len)
 {
-    char *sep = av;
-    while (*sep && *sep != '=' && *sep != '*')
+    char *sep = av, *end = av + av_len;
+    while (sep < end && *sep != '=' && *sep != '*')
 	sep++;
-    if (*sep && (sep - av > 2)) {
+    if (sep < end && (sep - av > 2)) {
 	char *pd = sep - 2;
 	if (*pd == '%' && (*(pd + 1) == 'd' || *(pd + 1) == 'n')) {
 	    size_t attr_len = sep - av;
 	    struct autonumber **p = &session->autonumber;
-	    while (*p && (*p)->attr_len != attr_len && memcmp((*p)->attr, av, attr_len))
+	    while (*p && ((*p)->attr_len != attr_len || memcmp((*p)->attr, av, attr_len)))
 		p = &(*p)->next;
 	    if (!*p) {
 		*p = mem_alloc(session->mem, sizeof(struct autonumber) + attr_len);
@@ -5945,9 +5945,9 @@ static char *autonumber_attr(tac_session *session, char *av, size_t av_len)
 		if (av[attr_len - 1] == 'd')
 		    (*p)->i = 1;
 	    }
-	    av_len += 20;
-	    char *res = mem_alloc(session->mem, av_len);
-	    snprintf(res, av_len, "%.*s%d%s", (int) attr_len - 2, av, (*p)->i++, sep);
+	    size_t res_len = av_len + 20;
+	    char *res = mem_alloc(session->mem, res_len);
+	    snprintf(res, res_len, "%.*s%d%.*s", (int) attr_len - 2, av, (*p)->i++, (int) (end - sep), sep);
 	    return res;
 	}
     }
@@ -5962,13 +5962,13 @@ static void attr_add_single(tac_session *session, char ***v, int *i, char *attr,
     }
     if (*i < 256) {
 	char *a = autonumber_attr(session, attr, attr_len);
-	(*v)[(*i)++] = a ? a : mem_strdup(session->mem, attr);
+	(*v)[(*i)++] = a ? a : mem_strndup(session->mem, (u_char *) attr, attr_len);
     }
 }
 
 static void attr_add_multi(tac_session *session, char ***v, int *i, char *attr, size_t attr_len)
 {
-    char a[attr_len + 1];
+    char a[attr_len];
     size_t a_len;
 
     for (a_len = 0; a_len < attr_len && attr[a_len] != '*' && attr[a_len] != '='; a_len++);
@@ -5977,7 +5977,6 @@ static void attr_add_multi(tac_session *session, char ***v, int *i, char *attr, 
     a_len++;
 
     memcpy(a, attr, a_len);
-    a[a_len] = 0;
 
     attr += a_len;
     attr_len -= a_len;
@@ -5985,10 +5984,7 @@ static void attr_add_multi(tac_session *session, char ***v, int *i, char *attr, 
     while (attr_len) {
 	size_t j;
 	for (j = 0; j < attr_len && attr[j] != '\n'; j++);
-	if (j)
-	    memcpy(a + a_len, attr, j);
-	else
-	    a[a_len] = 0;
+	memcpy(a + a_len, attr, j);
 	attr_add_single(session, v, i, a, a_len + j);
 	attr_len -= j;
 	attr += j;
