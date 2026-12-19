@@ -600,6 +600,7 @@ struct tac_session {
      BISTATE(user_is_session_specific);
      BISTATE(username_rewritten);
      BISTATE(chpass);
+     BISTATE(regex_match_error);	/* a regex match stopped with an error: no reply permits */
     u_int bug_compatibility;
     u_int mavisauth_res;
     u_int client_bug;

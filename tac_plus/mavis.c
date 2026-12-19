@@ -141,6 +141,14 @@ void mavis_lookup(tac_session * session, void (*f)(tac_session *), char *type, e
 	return;
     }
 
+    // the reply fails, so the backend must not change the password
+    if (session->regex_match_error && !strcmp(type, AV_V_TACTYPE_CHPW)) {
+	report(session, LOG_ERR, ~0, "user %s: regex match error, no password change", session->username);
+	session->mavisauth_res = TAC_PLUS_AUTHEN_STATUS_FAIL;
+	f(session);
+	return;
+    }
+
     if (!session->mavis_data)
 	session->mavis_data = mem_alloc(session->mem, sizeof(struct mavis_data));
 

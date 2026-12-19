@@ -162,6 +162,8 @@ static void report_auth(tac_session *session, char *what, enum hint_enum hint)
 	strcat(nacrealm, ")");
     }
 
+    if (session->regex_match_error && (hint == hint_succeeded || hint == hint_permitted || hint == hint_default))
+	hint = hint_denied;	// send_authen_reply() fails the reply
     hint_augmented = get_hint(session, hint);
 
     report(session, LOG_INFO, ~0,
