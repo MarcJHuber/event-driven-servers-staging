@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 23569bf2d4e2dd68545a809e5c00c661205fa0f8 $
+   $Id: 0c421b0189ac2bac295fe16f8b7c36a2547c2599 $
      __________________________________________________________
 
    Table of Contents
@@ -702,6 +702,14 @@ s too.
    will read and parse file. Shell wildcard patterns are expanded
    by glob(3). The include statement will be accepted virtually
    everywhere (but not in comments or textual strings).
+
+   Only the configuration file can name a local file. A user
+   profile or a host profile from a MAVIS back-end cannot use
+   include or a file form (for example tls.peer.cert.rpk file or
+   address file of a net). This applies with optional or
+   mandatory, and to a path, a pattern or a URL. In that text,
+   they cause a parse error, and the daemon does not open the
+   file.
      __________________________________________________________
 
 4.2.1. Global options
@@ -2121,7 +2129,7 @@ key = ""
        glob(3).
        If the optional option is given the daemon will ignore a
        failure to open file. Default is mandatory.
-       single-connection ( may-close ) = ( yes | no )
+     * single-connection ( may-close ) = ( yes | no )
        This directive may be used to permit or deny the
        single-connection feature for a particular device object.
        The may-close keyword tells the daemon to close the
