@@ -56,10 +56,10 @@ static int is_transfer(struct service_req *c)
 	|| c->handler == h_list || c->handler == h_nlst || c->handler == h_mlsd;
 }
 
-/* REST and RANG apply only to the transfer command after them, also if it is refused; a pending transfer keeps its own */
+/* REST and RANG apply only to the transfer command after them, also if it is refused; a pending transfer or HASH keeps its own */
 static void end_restart(struct context *ctx)
 {
-    if (!ctx->transfer_in_progress) {
+    if (!ctx->transfer_in_progress && ctx->ffn < 0) {
 	ctx->io_offset = 0;
 	ctx->io_offset_start = 0;
 	ctx->io_offset_end = -1;
