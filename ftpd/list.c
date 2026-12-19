@@ -263,13 +263,13 @@ static char *list_entry_path(struct context *ctx, char *name)
 	return "";
     memcpy(path, ctx->list_path, len);
     path[len] = 0;
-    if (!strcmp(name, "..")) {
-	char *t = strrchr(path, '/');
-	if (t)
-	    *(t == path ? t + 1 : t) = 0;
+    char *t = strrchr(path, '/');
+    if (t && !strcmp(name, "..")) {
+	*(t == path ? t + 1 : t) = 0;
 	return path;
     }
-    if ((size_t) snprintf(path + len, sizeof(path) - len, "%s%s", len > 1 ? "/" : "", name) >= sizeof(path) - len)
+    // a rewrite rule can give a relative path ("d", "."), which has no "/" for the parent
+    if ((size_t) snprintf(path + len, sizeof(path) - len, "%s%s", (len && path[len - 1] != '/') ? "/" : "", name) >= sizeof(path) - len)
 	return "";
     return path;
 }
