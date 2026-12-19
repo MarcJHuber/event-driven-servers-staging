@@ -1,4 +1,4 @@
-/* LD_PRELOAD for spawnd: holds or fails connect() of a UDP reply socket (bound before connect()), or holds sendmsg().
+/* LD_PRELOAD for spawnd: holds or fails connect() of a UDP reply socket (bound before connect()), holds sendmsg(), or fails sendto().
  *
  * TACTEST_SPAWND_HOOK names a directory. The test creates one of these files in it:
  *   pause-before, pause-after: the next such connect() creates "paused" before (or after) the connect and waits up
@@ -13,6 +13,7 @@
  *       of a worker); the hook writes the pid of the process and the CLOCK_MONOTONIC time of the first such write
  *       to "full-written-udp"
  *   monotonic-offset: while it exists, clock_gettime(CLOCK_MONOTONIC) adds the seconds in it (the DTLS cookie key)
+ *   fail-sendto-N: each sendto() to IP port N fails with EACCES and creates "sendto-failed"
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -224,4 +225,24 @@ int clock_gettime(clockid_t id, struct timespec *ts)
     }
     errno = e;
     return result;
+}
+
+ssize_t sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *sa, socklen_t sa_len)
+{
+    static ssize_t (*real)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
+    if (!real)
+	real = (ssize_t (*)(int, const void *, size_t, int, const struct sockaddr *, socklen_t)) dlsym(RTLD_NEXT, "sendto");
+    const char *dir = getenv("TACTEST_SPAWND_HOOK");
+    if (dir && sa && (sa->sa_family == AF_INET || sa->sa_family == AF_INET6)) {
+	char path[4096];
+	snprintf(path, sizeof(path), "%s/fail-sendto-%u", dir, (unsigned) ntohs(sa->sa_family == AF_INET
+										 ? ((const struct sockaddr_in *) sa)->sin_port
+										 : ((const struct sockaddr_in6 *) sa)->sin6_port));
+	if (!access(path, F_OK)) {
+	    create(dir, "sendto-failed", "", 0);
+	    errno = EACCES;
+	    return -1;
+	}
+    }
+    return real(fd, buf, len, flags, sa, sa_len);
 }

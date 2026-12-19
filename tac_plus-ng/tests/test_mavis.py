@@ -29,6 +29,7 @@
 """MAVIS: the external module with the stub backend (tactest/mavis_stub.py)."""
 
 import base64
+import contextlib
 import ctypes
 import glob
 import grp
@@ -2515,6 +2516,64 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(tacacs.AuthenReply(bob.recv()).status_name, "PASS")
         self.assertEqual([r for r in idle if r[1] == "dave"], [("AUTH", "dave")])
         self.assertEqual(busy, [("AUTH", "alice"), ("AUTH", "bob")])
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_reply_after_a_failed_copy_leaves_the_requests_of_the_failed_server(self):
+        from test_radius_udp_queue import SpawndHook
+
+        # on a tie, the module sends to the first server here (the last one in the configuration)
+        first_port, first, release_first = self.held_peer(hold=("alice", "carol", "frank"))
+        other_port, other, release_other = self.held_peer(hold=("bob", "erin"))
+        module = f"""
+        mavis module = remote {{
+            server {{ address = 127.0.0.1 port = {other_port} }}
+            server {{ address = 127.0.0.1 port = {first_port} }}
+            timeout = 4
+            tries = 2
+        }}
+"""
+        hook = SpawndHook(self)
+        d = hook.start_daemon("\tmavis cache timeout = 120\n" + module + BACKEND + PERMIT)
+        with contextlib.ExitStack() as stack:
+            sessions = {}
+
+            def login(user, peer):
+                c = stack.enter_context(d.connect(timeout=15.0))
+                sessions[user] = c.session()
+                self.assertEqual(sessions[user].start(user=user).status_name, "GETPASS")
+                sessions[user].send(tacacs.Packet.authen_continue("pw"))
+                self.wait_for_peer(peer, ("AUTH", user))
+
+            def passes(user, release):
+                release(user)
+                self.assertEqual(tacacs.AuthenReply(sessions[user].recv()).status_name, "PASS")
+
+            login("alice", first)
+            sent = time.monotonic()
+            # the other requests start their timers 2 seconds later, after the second copy of alice
+            time.sleep(2)
+            login("bob", other)
+            login("carol", first)
+            login("erin", other)
+            login("frank", first)
+            passes("erin", release_other)
+            # the first server has 3 requests and the other one has bob: the second copy of alice goes to the other one
+            hook.arm("fail-sendto-%d" % other_port)
+            deadline = time.monotonic() + 10
+            while not os.path.exists(hook.path("sendto-failed")) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            os.unlink(hook.path("fail-sendto-%d" % other_port))
+            self.assertTrue(os.path.exists(hook.path("sendto-failed")))
+            passes("carol", release_first)
+            # the first server replies to the first copy of alice: bob is still a request of the other server
+            passes("alice", release_first)
+            with d.connect() as c:
+                self.assertEqual(c.pap("dave", "dpw").status_name, "PASS")
+            self.assertLess(time.monotonic() - sent, 5.75, "the timer of bob can have changed the pending requests")
+            passes("bob", release_other)
+            passes("frank", release_first)
+        self.assertEqual([r for r in first if r[1] == "dave"], [("AUTH", "dave")])
+        self.assertEqual(other, [("AUTH", "bob"), ("AUTH", "erin")])
 
     def test_password_change_in_a_later_module_is_not_sent_again_after_a_disconnect(self):
         state = {"password": b"apw", "drop": ("CHPW",)}

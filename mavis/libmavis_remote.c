@@ -74,6 +74,7 @@ struct query {
     av_ctx *ac;
     int tries;
     int last;			// the next timer tick ends the request, for each value of "tries"
+    int counted;		// the backlog of ra counts the request: the send of the last copy did not fail
     int result;
     u_int serial_crc;
 };
@@ -418,6 +419,13 @@ int Mavis_unqueue(mavis_ctx *mcx, void *app_ctx)
     return MAVIS_DOWN;
 }
 
+static void uncount(struct query *q)
+{
+    if (q->counted && q->ra->backlog > 0)
+	q->ra->backlog--;
+    q->counted = 0;
+}
+
 #define HAVE_mavis_cancel_in
 static int mavis_cancel_in(mavis_ctx * mcx, void
 			   *app_ctx)
@@ -430,8 +438,7 @@ static int mavis_cancel_in(mavis_ctx * mcx, void
     if (r) {
 	struct query *qp = RB_payload(r, struct query *);
 	io_sched_pop(mcx->io, qp);
-	if (qp->ra->backlog > 0)
-	    qp->ra->backlog--;
+	uncount(qp);
 	RB_search_and_delete(mcx->retransmit, qp);
 	RB_delete(mcx->retransmit_by_app_ctx, r);
 	free_payload(qp);
@@ -445,9 +452,8 @@ static int mavis_cancel_in(mavis_ctx * mcx, void
 
 static void retransmit(struct query *q, int fd __attribute__((unused)))
 {
-    struct remote_addr_s *rat, *ra = q->ra;
-    if (ra->backlog > 0)
-	ra->backlog--;
+    struct remote_addr_s *rat, *ra;
+    uncount(q);
     Debug((DEBUG_PROC, "retransmit-counter is at %d\n", q->tries + 1));
     Debug((DEBUG_PROC, "               max is at %d\n", q->mcx->tries));
     if (++q->tries == q->mcx->tries || q->last) {
@@ -475,7 +481,7 @@ static void retransmit(struct query *q, int fd __attribute__((unused)))
 	q->ra = ra;
 	ra->count_s++, ra->count_s_p++;
 	if (MAVIS_DEFERRED == av_send(q->ac, udp_sock(q->mcx), &ra->sa, ra->blowfish))
-	    ra->backlog++;
+	    ra->backlog++, q->counted = 1;
     }
 }
 
@@ -542,7 +548,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 		io_sched_add(mcx->io, q, (void *) retransmit, mcx->timeout, 0);
 		RB_insert(mcx->retransmit, q);
 		RB_insert(mcx->retransmit_by_app_ctx, q);
-		ra->backlog++;
+		ra->backlog++, q->counted = 1;
 		if (ra->backlog_max < ra->backlog)
 		    ra->backlog_max = ra->backlog;
 		if (ra->backlog_max_p < ra->backlog)
@@ -636,8 +642,7 @@ static void mavis_io(mavis_ctx * mcx, int cur __attribute__((unused)))
 		    av_move(qp->ac, ac);
 		RB_insert(mcx->outgoing, qp);
 		// the server of the last copy counts the request, also when a server of an earlier copy replies
-		if (qp->ra->backlog > 0)
-		    qp->ra->backlog--;
+		uncount(qp);
 		qp->result = MAVIS_FINAL;
 		Debug((DEBUG_MAVIS, "%s:%d\n", __FILE__, __LINE__));
 		while ((r = RB_first(mcx->outgoing))) {
