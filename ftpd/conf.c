@@ -129,17 +129,33 @@ void acl_finish()
     }
 }
 
-static int match_regex(void *reg, char *txt, enum ftp_acl_type tat)
+/* 1: match, 0: no match, -1: the match stopped with an error (logged) */
+static int match_regex(struct ftp_acl *acl, struct acl_element *e, char *txt)
 {
-    switch (tat) {
-    case T_regex_posix:
-	return !regexec((regex_t *) reg, txt, 0, NULL, 0);
+    switch (e->type) {
+    case T_regex_posix:{
+	    int res = regexec(e->blob.r, txt, 0, NULL, 0);
+	    if (res && res != REG_NOMATCH) {
+		char buf[160];
+		regerror(res, e->blob.r, buf, sizeof(buf));
+		logmsg("ACL %s: match error for regex '%s': %s", acl->name, e->string, buf);
+		return -1;
+	    }
+	    return !res;
+	}
 #ifdef WITH_PCRE2
     case T_regex_pcre:{
-	    int res;
-	    pcre2_match_data *match_data = pcre2_match_data_create_from_pattern((pcre2_code *) reg, NULL);
-	    res = pcre2_match((pcre2_code *) reg, (PCRE2_SPTR) txt, (PCRE2_SIZE) strlen(txt), 0, 0, match_data, NULL);
+	    int res = PCRE2_ERROR_NOMEMORY;
+	    pcre2_match_data *match_data = pcre2_match_data_create_from_pattern(e->blob.p, NULL);
+	    if (match_data)
+		res = pcre2_match(e->blob.p, (PCRE2_SPTR) txt, (PCRE2_SIZE) strlen(txt), 0, 0, match_data, NULL);
 	    pcre2_match_data_free(match_data);
+	    if (res < PCRE2_ERROR_NOMATCH) {
+		PCRE2_UCHAR buf[160];
+		pcre2_get_error_message(res, buf, sizeof(buf));
+		logmsg("ACL %s: match error for regex /%s/: %s", acl->name, e->string, buf);
+		return -1;
+	    }
 	    return -1 < res;
 	}
 #endif
@@ -247,7 +263,11 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 		    if (e->type == T_string)
 			match = !(e->caseless ? strcasecmp(ctx->user, e->string) : strcmp(ctx->user, e->string));
 		    else
-			match = match_regex(e->blob.r, ctx->user, e->type);
+			match = match_regex(acl, e, ctx->user);
+		    if (match < 0) {
+			ctx->regex_error = 1;
+			return S_error;
+		    }
 
 		    if (e->negate)
 			match = !match;
@@ -269,7 +289,11 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 		    if (e->type == T_string)
 			match = !strcmp(path, e->string);
 		    else
-			match = match_regex(e->blob.r, path, e->type);
+			match = match_regex(acl, e, path);
+		    if (match < 0) {
+			ctx->regex_error = 1;
+			return S_error;
+		    }
 
 		    if (e->negate)
 			match = !match;
@@ -291,7 +315,11 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 		    if (e->type == T_string)
 			match = !strcmp(arg, e->string);
 		    else
-			match = match_regex(e->blob.r, arg, e->type);
+			match = match_regex(acl, e, arg);
+		    if (match < 0) {
+			ctx->regex_error = 1;
+			return S_error;
+		    }
 
 		    if (e->negate)
 			match = !match;
@@ -313,7 +341,11 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 		    if (e->type == T_string)
 			match = !strcmp(ctx->hostname, e->string);
 		    else
-			match = match_regex(e->blob.r, ctx->hostname, e->type);
+			match = match_regex(acl, e, ctx->hostname);
+		    if (match < 0) {
+			ctx->regex_error = 1;
+			return S_error;
+		    }
 
 		    if (e->negate)
 			match = !match;
@@ -369,9 +401,12 @@ void acl_calc(struct context *ctx)
     SET64_ZERO(ctx->requests_site_dunno);
     SET64_ZERO(ctx->requests_log);
     SET64_ZERO(ctx->requests_site_log);
+    ctx->regex_error = 0;
 
     for (i = 0; cmds->cmd; i++, cmds++)
 	switch (eval_ftp_acl(ctx, requests_aclset[i]->acl, NULL, NULL)) {
+	case S_error:
+	    break;
 	case S_permit:
 	    if (!requests_aclset[i]->negate || !requests_aclset[i]->permit) {
 		SET64_SET(i, ctx->requests);
@@ -398,6 +433,8 @@ void acl_calc(struct context *ctx)
     cmds = requests_site;
     for (i = 0; cmds->cmd; i++, cmds++)
 	switch (eval_ftp_acl(ctx, requests_site_aclset[i]->acl, NULL, NULL)) {
+	case S_error:
+	    break;
 	case S_permit:
 	    if (!requests_site_aclset[i]->negate || !requests_site_aclset[i]->permit) {
 		SET64_SET(i, ctx->requests_site);
@@ -422,6 +459,10 @@ void acl_calc(struct context *ctx)
 	}
 
     acl_conf_copy(ctx);
+
+    // a match error ends the session as a logout action does
+    if (ctx->regex_error)
+	ctx->banner_bye = ctx->welcome_bye = 1;
 }
 
 union whatever {
@@ -518,6 +559,8 @@ static union whatever *acl_conv_match(struct context *ctx, struct acl_conf *a, c
 	    if (a->negate)
 		match = S_permit;
 	    break;
+	case S_error:
+	    return NULL;
 	default:
 	    continue;
 	}
@@ -584,38 +627,47 @@ __inline__ static char *acl_conv_eval_s(struct context *ctx, struct acl_conf *ac
     return u->s;
 }
 
+/* readme, maintainer, MODE Z and deflate-level decide no access: a match error keeps the value without a match */
 void acl_conf_readme(struct context *ctx)
 {
+    u_int regex_error = ctx->regex_error;
     ctx->readme_notify = acl_conv_eval_ui(ctx, &readme_notify, NULL, ctx->cwd);
     ctx->readme_once = acl_conv_eval_ui(ctx, &readme_once, NULL, ctx->cwd);
     ctx->readme = acl_conv_eval_s(ctx, &readme, NULL, ctx->cwd);
     ctx->maintainer = acl_conv_eval_s(ctx, &maintainer, NULL, ctx->cwd);
+    ctx->regex_error = regex_error;
 }
 
+/* these return nonzero to refuse the command, also after a match error */
 int acl_binary_only(struct context *ctx, char *arg, char *path)
 {
-    return (ctx->use_ascii && acl_conv_eval_ui(ctx, &binary_only, arg, path));
+    return (ctx->use_ascii && (acl_conv_eval_ui(ctx, &binary_only, arg, path) || ctx->regex_error));
 }
 
 int acl_compression(struct context *ctx, char *arg, char *path)
 {
-    return (ctx->use_ascii || !acl_conv_eval_ui(ctx, &allow_conv_gzip, arg, path));
+    return (ctx->use_ascii || !acl_conv_eval_ui(ctx, &allow_conv_gzip, arg, path) || ctx->regex_error);
 }
 
 int acl_checksum(struct context *ctx, char *arg, char *path)
 {
-    return !acl_conv_eval_ui(ctx, &allow_conv_checksum, arg, path);
+    return !acl_conv_eval_ui(ctx, &allow_conv_checksum, arg, path) || ctx->regex_error;
 }
 
-void acl_set_umask(struct context *ctx, char *arg, char *path)
+int acl_set_umask(struct context *ctx, char *arg, char *path)
 {
-    if (!ctx->umask_set)
-	ctx->umask = acl_conv_eval_ui(ctx, &defumask, arg, path);
+    if (!ctx->umask_set) {
+	u_int umask = acl_conv_eval_ui(ctx, &defumask, arg, path);
+	if (!ctx->regex_error)	// after a match error the session umask stays
+	    ctx->umask = umask;
+    }
+    return ctx->regex_error ? -1 : 0;
 }
 
 #ifdef WITH_ZLIB
 void acl_set_deflate_level(struct context *ctx)
 {
+    u_int regex_error = ctx->regex_error;
     ctx->allow_mode_z = acl_conv_eval_ui(ctx, &allow_mode_z, NULL, ctx->filename[0] ? ctx->filename : NULL);
 
     if (ctx->allow_mode_z) {
@@ -635,6 +687,7 @@ void acl_set_deflate_level(struct context *ctx)
 	Debug((DEBUG_PROC, "deflate_level = %d (%d...%d...%d)\n",
 	       ctx->deflate_level, ctx->deflate_level_min, ctx->deflate_level_dfl, ctx->deflate_level_max));
     }
+    ctx->regex_error = regex_error;
 }
 #endif
 
@@ -843,7 +896,7 @@ static enum ftp_acl_type parse_aclregex(struct sym *sym, struct acl_element *ae,
 #ifdef WITH_PCRE2
 	PCRE2_SIZE erroffset;
 	ae->blob.p =
-	    pcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_MULTILINE | PCRE2_UTF | (ic ? PCRE2_CASELESS : 0), &errcode, &erroffset, NULL);
+	    pcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_MULTILINE | FTPD_PCRE2_UTF | (ic ? PCRE2_CASELESS : 0), &errcode, &erroffset, NULL);
 	if (!ae->blob.p) {
 	    PCRE2_UCHAR buffer[256];
 	    pcre2_get_error_message(errcode, buffer, sizeof(buffer));

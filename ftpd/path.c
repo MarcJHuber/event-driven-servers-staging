@@ -120,10 +120,19 @@ char *buildpath(struct context *ctx, char *path)
 int check_incoming(struct context *ctx, char *path, struct stat *st, u_int mask)
 {
     struct stat root;
+    int res;
     Debug((DEBUG_PATH, "  check_incoming %s\n", path));
 
-    if (!ctx->incoming || !strchr(path, '/') || regexec(ctx->incoming, path, 0, NULL, 0))
+    if (!ctx->incoming || !strchr(path, '/'))
 	return 0;
+    if ((res = regexec(ctx->incoming, path, 0, NULL, 0))) {
+	if (res != REG_NOMATCH) {
+	    char buf[160];
+	    regerror(res, ctx->incoming, buf, sizeof(buf));
+	    logmsg("%s: match error for the upload regex: %s", ctx->user, buf);
+	}
+	return 0;
+    }
     // never the directory "/": its owner is not an upload directory owner
     if (stat("/", &root) || (root.st_dev == st->st_dev && root.st_ino == st->st_ino))
 	return 0;

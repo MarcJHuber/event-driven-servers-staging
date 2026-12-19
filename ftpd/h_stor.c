@@ -142,8 +142,8 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
 
     st.st_size = 0;
 
-    if (t)
-	acl_set_umask(ctx, arg, t);
+    if (t && acl_set_umask(ctx, arg, t))
+	t = NULL, errno = EACCES;
 
     if (ctx->anonymous || stou)
 	flags |= O_EXCL;

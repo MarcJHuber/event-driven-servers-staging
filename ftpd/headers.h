@@ -57,6 +57,12 @@
 
 #ifdef WITH_PCRE2
 #include <pcre2.h>
+// a byte sequence that is not UTF-8 matches no pattern item; 10.34 and 10.35 can miss a caseless match with it
+#if PCRE2_MAJOR > 10 || (PCRE2_MAJOR == 10 && PCRE2_MINOR >= 36)
+#define FTPD_PCRE2_UTF (PCRE2_UTF | PCRE2_MATCH_INVALID_UTF)
+#else
+#define FTPD_PCRE2_UTF PCRE2_UTF
+#endif
 #endif
 
 #include <regex.h>
@@ -194,7 +200,7 @@ void acl_conf_readme(struct context *);
 int acl_binary_only(struct context *, char *, char *);
 int acl_compression(struct context *, char *, char *);
 int acl_checksum(struct context *, char *, char *);
-void acl_set_umask(struct context *, char *, char *);
+int acl_set_umask(struct context *, char *, char *);
 void acl_set_deflate_level(struct context *);
 void acl_check(struct context *, struct acl_rule *, char *, char *);
 enum token eval_ftp_acl(struct context *, struct ftp_acl *, char *, char *);
@@ -548,6 +554,7 @@ struct context {
     u_int anonymous:1;
     u_int multiline_banners:1;
     u_int umask_set:1;
+    u_int regex_error:1;	/* an ACL regex match stopped with an error */
 #ifdef WITH_BZLIB
 #endif				/* WITH_BZLIB */
 #ifdef WITH_ZLIB

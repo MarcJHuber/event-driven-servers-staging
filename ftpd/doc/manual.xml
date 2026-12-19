@@ -739,6 +739,16 @@ timespec = example {
             expression)</para>
           </listitem>
         </itemizedlist>
+        <para>A regular expression match can stop with an error, for
+        example at the PCRE2 match limit. Then <command>ftpd</command> logs
+        the error, and the rule cannot decide. If this occurs when the
+        session starts (at the connection, the login or
+        <literal>REIN</literal>), the session ends with reply 421. If this
+        occurs in a <literal>binary-only</literal>,
+        <literal>auto-conversion</literal> or <literal>umask</literal> rule
+        of a command, the command is refused. With PCRE2 10.36 and later, a
+        byte sequence that is not valid UTF-8 matches no pattern item and
+        causes no error.</para>
         <para>For <literal>src</literal> and <literal>dst</literal> multiple
         definitions may be given within the same rule.</para>
         <para>Example:</para>
