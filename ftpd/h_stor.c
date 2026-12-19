@@ -131,9 +131,9 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
     if (!arg) {
 	stou = -1;
 	arg = tbuf;
+    }
 
-	t = buildpath(ctx, arg);
-    } else if (acl_binary_only(ctx, arg, (t = buildpath(ctx, arg)))) {
+    if (acl_binary_only(ctx, arg, (t = buildpath(ctx, arg)))) {
 	reply(ctx, MSG_504_no_ascii);
 	cleanup_data_reuse(ctx, ctx->dfn);
 	DebugOut(DEBUG_COMMAND);

@@ -44,7 +44,7 @@ void h_retr(struct context *ctx, char *arg)
 	    st2 = convstat(ctx, &st, t);
     }
 
-    if (!st2 && acl_binary_only(ctx, arg, t)) {
+    if ((!st1 || !st2) && S_ISREG(st.st_mode) && acl_binary_only(ctx, arg, t)) {
 	reply(ctx, MSG_504_no_ascii);
 	cleanup_data_reuse(ctx, ctx->dfn);
     } else if ((st1 && !st2) && ((ctx->conversion == CONV_GZ && acl_compression(ctx, arg, t))

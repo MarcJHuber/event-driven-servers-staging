@@ -584,10 +584,10 @@ static union whatever
     return u ? u : &ac->value;	// the default
 }
 
-/* a logout action applies only when one of its configured rules matches */
-static u_int acl_conv_eval_logout(struct context *ctx, struct acl_conf *ac)
+/* the value of the first configured rule that matches, else the built-in default (not the first rule) */
+static u_int acl_conv_eval_builtin(struct context *ctx, struct acl_conf *ac, char *arg, char *path)
 {
-    union whatever *u = acl_conv_match(ctx, ac->next, NULL, NULL);
+    union whatever *u = acl_conv_match(ctx, ac->next, arg, path);
     return u ? u->ui : ac->value.ui;
 }
 
@@ -641,7 +641,7 @@ void acl_conf_readme(struct context *ctx)
 /* these return nonzero to refuse the command, also after a match error */
 int acl_binary_only(struct context *ctx, char *arg, char *path)
 {
-    return (ctx->use_ascii && (acl_conv_eval_ui(ctx, &binary_only, arg, path) || ctx->regex_error));
+    return ctx->use_ascii && (acl_conv_eval_builtin(ctx, &binary_only, arg, path) || ctx->regex_error);
 }
 
 int acl_compression(struct context *ctx, char *arg, char *path)
@@ -718,8 +718,8 @@ static void acl_conf_copy(struct context *ctx)
     ctx->authfailures_max = acl_conv_eval_i(ctx, &authfailures_max, NULL, NULL);
     ctx->authfailures_bye = acl_conv_eval_i(ctx, &authfailures_bye, NULL, NULL);
     ctx->welcome = acl_conv_eval_s(ctx, &welcome, NULL, NULL);
-    ctx->welcome_bye = acl_conv_eval_logout(ctx, &welcome_bye);
-    ctx->banner_bye = acl_conv_eval_logout(ctx, &banner_bye);
+    ctx->welcome_bye = acl_conv_eval_builtin(ctx, &welcome_bye, NULL, NULL);
+    ctx->banner_bye = acl_conv_eval_builtin(ctx, &banner_bye, NULL, NULL);
     ctx->ftpuser = acl_conv_eval_s(ctx, &ftpuser, NULL, NULL);
     ctx->ftpgroup = acl_conv_eval_s(ctx, &ftpgroup, NULL, NULL);
     ctx->banner = acl_conv_eval_s(ctx, &banner, NULL, NULL);

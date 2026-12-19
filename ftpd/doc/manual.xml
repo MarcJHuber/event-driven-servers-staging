@@ -1047,7 +1047,8 @@ auto-conversion gzip acl may-compress = permit</screen>
               </entry>
               <entry nameend="3" namest="2">Rejects non-binary file transfers.
               Will also be evaluated for <literal>SIZE</literal> calculations
-              in ASCII mode.</entry>
+              in ASCII mode. If no rule matches, the default value
+              applies.</entry>
             </row>
             <row>
               <entry>
