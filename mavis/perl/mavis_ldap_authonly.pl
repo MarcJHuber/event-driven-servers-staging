@@ -102,6 +102,7 @@ if (exists $ENV{'LDAP_SKIP_STARTTLS'}) {
 use Net::LDAP;
 use Net::LDAP qw(LDAP_SUCCESS LDAP_SERVER_DOWN LDAP_TYPE_OR_VALUE_EXISTS
 	LDAP_NO_SUCH_ATTRIBUTE LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION);
+use Net::LDAP::Util qw(escape_filter_value);
 
 if ((!$skip_starttls || ($ENV{'LDAP_HOSTS'} =~ /ldaps:/))
     && !eval("require IO::Socket::SSL")){
@@ -206,7 +207,7 @@ while ($in = <>) {
 		$V[AV_A_USER_RESPONSE] = $mesg->error;
 		goto fatal;
 	}
-	$mesg = $ldap->search(base=> $LDAP_BASE, filter => sprintf ($LDAP_FILTER, $V[AV_A_USER]),
+	$mesg = $ldap->search(base=> $LDAP_BASE, filter => sprintf ($LDAP_FILTER, escape_filter_value($V[AV_A_USER])),
 						  scope => $LDAP_SCOPE, attrs => ['1.1']);
 	if ($mesg->code){
 		$V[AV_A_USER_RESPONSE] = $mesg->error;

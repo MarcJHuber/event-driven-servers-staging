@@ -1514,6 +1514,17 @@ def setenv(env):
     return "".join(f"\t\tsetenv {name} = {slapd_arg(value)}\n" for name, value in env.items() if value is not None)
 
 
+def assert_user_name_is_a_filter_value(case, d):
+    """Names with filter syntax fail with the password of alice, no fallback follows, and alice still logs in."""
+    for user in ("al\\69ce", "alic*", "*", "alice\\", "alice)"):
+        with case.subTest(user=user), d.connect() as c:
+            case.assertEqual(c.pap(user, "alicepw").status_name, "FAIL")
+    with d.connect() as c:
+        case.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+    with d.connect() as c:
+        case.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+
+
 class LdapHarness:
     """CA, slapd and login helpers for the test classes of the LDAP back-ends."""
 
@@ -1762,6 +1773,11 @@ class LdapTests(LdapHarness):
             self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+
+    def test_user_name_with_filter_escapes(self):
+        """The user name is one value in the filter: a "*" or "\\61" in it does not find alice, a lone "\\" is no
+        back-end error."""
+        assert_user_name_is_a_filter_value(self, self.start()[1])
 
     def test_groups(self):
         """groupOfNames, nested without a limit (no LDAP_NESTED_GROUP_DEPTH): names become TACMEMBER, DNs MEMBEROF."""
@@ -4390,6 +4406,11 @@ class LdapPerlTacacsSchema(LdapPerlOldCase):
 class LdapPerlGeneric(LdapPerlOldCase):
     """mavis_tacplus_ldap.pl with LDAP_SERVER_TYPE = generic."""
 
+    def test_user_name_with_filter_escapes(self):
+        """The user name is one value in the filter: "\\69" in it does not find alice, a lone "\\" is no back-end
+        error."""
+        assert_user_name_is_a_filter_value(self, self.start(self.slapd().url, LDAP_SKIP_STARTTLS="1"))
+
     def test_shadow_expire(self):
         """shadowExpire -1 does not expire (shadow(5)), shadowExpire 1 expired in 1970."""
         d = self.start(self.slapd().url, LDAP_SKIP_STARTTLS="1")
@@ -4922,6 +4943,18 @@ class LdapPerlAuthOnly(LdapHarness, DaemonTestCase):
                 watchdog.cancel()
                 p.kill()
         self.assertEqual([dn for dn, over_tls in slapd.binds() if not over_tls], [])
+
+    def test_user_name_with_filter_escapes(self):
+        """The user name is one value in the filter: "\\69" in it does not find alice (NFD for the next module), a
+        lone "\\" is no back-end error."""
+        slapd = self.slapd()
+        env = {**os.environ, "LDAP_HOSTS": slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
+               "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"}
+        for user, expected in (("al\\69ce", "NFD"), ("alice\\", "NFD"), ("alice", "ACK")):
+            with self.subTest(user=user):
+                p = subprocess.run([PERL, LDAP_PERL_AUTHONLY], input=f"4 {user}\n8 alicepw\n49 AUTH\n=\n".encode(),
+                                   capture_output=True, env=env, timeout=60, check=False)
+                self.assertEqual(dict(re.findall(r"(?m)^(\d+) (.*)$", p.stdout.decode())).get("6"), expected, p)
 
     def test_skip_starttls(self):
         """LDAP_SKIP_STARTTLS=1: the binds in clear text, and a warning on stderr."""
