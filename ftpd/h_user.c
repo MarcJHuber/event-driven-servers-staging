@@ -37,6 +37,8 @@ void h_user(struct context *ctx, char *arg)
 	    strset(&ctx->user, arg);
 	    ctx->anonymous = 0;
 	}
+	// a user element of a command rule now has a user
+	acl_calc_requests(ctx);
     } else
 	reply(ctx, MSG_503_Already_logged_in);
 
