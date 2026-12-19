@@ -195,7 +195,7 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 	    if (r->state_authen_check) {
 		if (r->state_authen && (!ctx->real && !ctx->anonymous))
 		    continue;
-		if (!r->state_authen && (ctx->real || !ctx->anonymous))
+		if (!r->state_authen && (ctx->real || ctx->anonymous))
 		    continue;
 	    } else {
 
@@ -254,7 +254,7 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 		while (e) {
 		    switch (e->type) {
 		    case T_cidr:
-			match = v6_contains(&e->blob.c->addr, e->blob.c->mask, &ctx->in6_remote);
+			match = v6_contains(&e->blob.c->addr, e->blob.c->mask, &ctx->in6_local);
 			break;
 		    default:
 			;
@@ -305,7 +305,7 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 		    return S_unknown;
 		while (e) {
 		    if (e->type == T_string)
-			match = !strcmp(path, e->string);
+			match = !(e->caseless ? strcasecmp(path, e->string) : strcmp(path, e->string));
 		    else
 			match = match_regex(acl, e, path);
 		    if (match < 0) {
@@ -331,7 +331,7 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 		struct acl_element *e = r->arg;
 		while (e) {
 		    if (e->type == T_string)
-			match = !strcmp(arg, e->string);
+			match = !(e->caseless ? strcasecmp(arg, e->string) : strcmp(arg, e->string));
 		    else
 			match = match_regex(acl, e, arg);
 		    if (match < 0) {
@@ -357,7 +357,7 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 		    return S_unknown;
 		while (e) {
 		    if (e->type == T_string)
-			match = !strcmp(ctx->hostname, e->string);
+			match = !(e->caseless ? strcasecmp(ctx->hostname, e->string) : strcmp(ctx->hostname, e->string));
 		    else
 			match = match_regex(acl, e, ctx->hostname);
 		    if (match < 0) {
