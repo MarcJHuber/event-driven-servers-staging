@@ -189,38 +189,28 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 	struct ftp_acl_expr *r;
 	enum token res = S_deny;
 
+	// USER sets ctx->anonymous before the login
+	int authenticated = ctx->state == ST_pass;
+#ifdef WITH_SSL
+	int secure = ctx->ssl_c != NULL;
+#else
+	int secure = 0;
+#endif
+
 	for (r = acl->expr; r; r = r->next) {
 	    int match = 0;
 
 	    if (r->state_authen_check) {
-		if (r->state_authen && (!ctx->real && !ctx->anonymous))
-		    continue;
-		if (!r->state_authen && (ctx->real || ctx->anonymous))
+		if (r->state_authen != authenticated)
 		    continue;
 	    } else {
-
-		if (r->state_anon_check) {
-		    if (r->state_anon && !ctx->anonymous)
-			continue;
-		    if (!r->state_anon && ctx->anonymous)
-			continue;
-		}
-
-		if (r->state_real_check) {
-		    if (r->state_real && !ctx->real)
-			continue;
-		    if (!r->state_real && ctx->real)
-			continue;
-		}
-	    }
-#ifdef WITH_SSL
-	    if (r->state_secure_check) {
-		if (r->state_secure && !ctx->ssl_c)
+		if (r->state_anon_check && r->state_anon != (authenticated && ctx->anonymous))
 		    continue;
-		if (!r->state_secure && ctx->ssl_c)
+		if (r->state_real_check && r->state_real != (authenticated && ctx->real))
 		    continue;
 	    }
-#endif
+	    if (r->state_secure_check && r->state_secure != secure)
+		continue;
 
 	    match = 0;
 
