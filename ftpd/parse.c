@@ -56,12 +56,14 @@ static int is_transfer(struct service_req *c)
 	|| c->handler == h_list || c->handler == h_nlst || c->handler == h_mlsd;
 }
 
-/* REST and RANG apply only to the transfer command after them, also if it is refused */
+/* REST and RANG apply only to the transfer command after them, also if it is refused; a pending transfer keeps its own */
 static void end_restart(struct context *ctx)
 {
-    ctx->io_offset = 0;
-    ctx->io_offset_start = 0;
-    ctx->io_offset_end = -1;
+    if (!ctx->transfer_in_progress) {
+	ctx->io_offset = 0;
+	ctx->io_offset_start = 0;
+	ctx->io_offset_end = -1;
+    }
 }
 
 void checkcmd(struct context *ctx, char *cmd)
@@ -203,7 +205,7 @@ void checkcmd(struct context *ctx, char *cmd)
 
     cmds[i].handler(ctx, arg);
 
-    if (transfer && !ctx->transfer_in_progress)
+    if (transfer)
 	end_restart(ctx);
     DebugOut(DEBUG_COMMAND);
 }
