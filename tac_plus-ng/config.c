@@ -128,6 +128,7 @@ static void parse_dacl(struct sym *, tac_realm *);
 
 static tac_group *lookup_group(char *, tac_realm *);	/* get id from tree */
 static tac_group *tac_group_new(struct sym *, char *, tac_realm *);	/* add name to tree, return id (globally unique) */
+static void backend_group_added(tac_realm *, tac_group *);
 static int tac_group_add(tac_group *, tac_groups *, mem_t *, enum token);	/* add id to groups struct */
 static int tac_group_check(tac_group *, tac_groups *, tac_group *);	/* check for id in groups struct */
 static int tac_group_regex_check(tac_session *, struct mavis_cond *, tac_groups *, tac_group *);
@@ -4086,7 +4087,8 @@ static void parse_member_list(struct sym *sym, tac_groups **groups, mem_t *mem, 
 	if (g)
 	    tac_group_add(g, *groups, mem, S_user);
 	else {
-	    tac_group_new(sym, sym->buf, r);
+	    g = tac_group_new(sym, sym->buf, r);
+	    backend_group_added(r, g);
 	    parse_error_continue(sym, "Group '%s' not found.", sym->buf);
 	}
 
@@ -7595,6 +7597,47 @@ static tac_group *tac_group_new(struct sym *sym, char *name, tac_realm *r)
     RB_insert(r->groups_by_name, gp);
 
     return gp;
+}
+
+// the groups that parse_member_list() added to a realm for unknown names while a back-end answer was parsed
+struct backend_group {
+    tac_realm *realm;
+    tac_group *group;
+    struct backend_group *next;
+};
+static struct backend_group *backend_groups;
+static int backend_groups_on;
+
+static void backend_group_added(tac_realm *r, tac_group *g)
+{
+    if (!backend_groups_on)
+	return;
+    struct backend_group *b = calloc(1, sizeof(struct backend_group));
+    b->realm = r;
+    b->group = g;
+    b->next = backend_groups;
+    backend_groups = b;
+}
+
+void backend_groups_begin(void)
+{
+    backend_groups_on = 1;
+}
+
+// keep = 0: remove the groups again, an answer that the daemon refuses must not change the groups of a realm
+void backend_groups_end(int keep)
+{
+    while (backend_groups) {
+	struct backend_group *b = backend_groups;
+	backend_groups = b->next;
+	if (!keep) {
+	    RB_delete(b->realm->groups_by_name, RB_search(b->realm->groups_by_name, b->group));
+	    free(b->group->name.txt);
+	    free(b->group);
+	}
+	free(b);
+    }
+    backend_groups_on = 0;
 }
 
 /* add id to groups struct */
