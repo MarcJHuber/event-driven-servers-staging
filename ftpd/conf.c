@@ -966,7 +966,6 @@ static void parse_ftp_acl_expr(struct sym *sym, struct ftp_acl_expr **e)
 	    default:
 		r = &(*e)->host;
 	    }
-	    sym->flag_parse_pcre = 1;
 	    sym_get(sym);
 	    while (*r)
 		r = &(*r)->next;
@@ -977,12 +976,15 @@ static void parse_ftp_acl_expr(struct sym *sym, struct ftp_acl_expr **e)
 		(*r)->negate = 1;
 		sym_get(sym);
 	    }
+	    // "/.../" is PCRE2 syntax only after "regex"; a plain string can start with "/"
 	    if (sym->code == S_regex) {
+		sym->flag_parse_pcre = 1;
 		sym_get(sym);
 		if (sym->code == S_caseless) {
 		    (*r)->caseless = 1;
 		    sym_get(sym);
 		}
+		sym->flag_parse_pcre = 0;
 		(*r)->string = strdup(sym->buf);
 		(*r)->type = parse_aclregex(sym, *r, (*r)->caseless);
 	    } else {
@@ -992,10 +994,8 @@ static void parse_ftp_acl_expr(struct sym *sym, struct ftp_acl_expr **e)
 		}
 		(*r)->string = strdup(sym->buf);
 		(*r)->type = T_string;
-		sym->flag_parse_pcre = 0;
 		sym_get(sym);
 	    }
-	    sym->flag_parse_pcre = 0;
 	    break;
 	case S_time:{
 		struct mavis_timespec *ts;
