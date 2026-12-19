@@ -14,6 +14,14 @@ use strict;
 use lib '/usr/local/lib/mavis';
 use Mavis;
 
+# An empty, short or locked ("!", "*") field never matches: crypt(3) can return NULL for it (OpenBSD), and undef eq "".
+sub password_matches ($$) {
+	my ($password, $field) = @_;
+	return 0 unless defined $field && length($field) >= 13 && $field =~ /^[^!*]/;	# DES has the shortest hash
+	my $hash = crypt($password, $field);
+	return defined $hash && $hash eq $field;
+}
+
 $| = 1;
 
 my ($in);
@@ -49,7 +57,7 @@ while ($in = <>) {
 		$V[AV_A_COMMENT] = "getpwnam failed";
 		$result = MAVIS_DOWN;
 	} else {
-		if ($pwent[1] ne crypt ($V[AV_A_PASSWORD], $pwent[1])) {
+		if (!password_matches($V[AV_A_PASSWORD], $pwent[1])) {
 			$V[AV_A_COMMENT] = "password mismatch";
 			$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
 			$result = MAVIS_FINAL;
