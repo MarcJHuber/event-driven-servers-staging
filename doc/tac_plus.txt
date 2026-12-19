@@ -2,7 +2,7 @@ TACACS+
 
 Marc Huber
 
-   $Id: 02e5347708885b25d91e3c189d22089f3b876a81 $
+   $Id: 05cc91d78623b42a8827da1997806d1ba1da6363 $
      __________________________________________________________
 
    Table of Contents
@@ -2098,6 +2098,10 @@ set priv-lvl = 15
        For a detailed description on mandatory and optional
        AV-pairs, see the "The Authorization Algorithm" section
        somewhere below.
+       An AV pair (attribute, separator and value) can have at
+       most 255 bytes, and a reply can have at most 255 AV pairs.
+       If an AV pair is longer, or a reply has more AV pairs,
+       authorization fails and the daemon logs an error.
      * return
        Use the current service definition as-is. This stops the
        daemon from checking for the same service in the groups the

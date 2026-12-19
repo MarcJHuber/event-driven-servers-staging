@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 543cc2e51df8a51891459d523cfcdb989ec62e3f $
+   $Id: 83e0954a686982e9b89d14628857664c1e41b9ee $
      __________________________________________________________
 
    Table of Contents
@@ -2697,6 +2697,10 @@ set priv-lvl = 15
        For a detailed description on mandatory and optional
        AV-pairs, see the "The Authorization Algorithm" section
        somewhere below.
+       An AV pair (attribute, separator and value) can have at
+       most 255 bytes, and a reply can have at most 255 AV pairs.
+       If an AV pair is longer, or a reply has more AV pairs,
+       authorization fails and the daemon logs an error.
 
        Tip Numbered Attributes
 
