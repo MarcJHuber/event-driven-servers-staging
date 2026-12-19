@@ -390,7 +390,7 @@ static int add_ssluser(char *line, void *data)
 	if (!strcmp(su->user, t)) {
 	    char *a = av_get(su->ac, AV_A_DBCERTSUBJ);
 	    if (a)
-		av_setf(su->ac, AV_A_DBCERTSUBJ, "%s\r%s", a, subj);
+		av_setf(su->ac, AV_A_DBCERTSUBJ, "%s" AV_V_DBCERTSUBJ_SEPARATOR "%s", a, subj);
 	    else
 		av_set(su->ac, AV_A_DBCERTSUBJ, subj);
 	    break;

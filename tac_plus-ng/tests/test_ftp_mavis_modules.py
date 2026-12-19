@@ -32,7 +32,19 @@ class MavisTestCase(DaemonTestCase):
         self.assertEqual(p.returncode, 0, stderr)
         blocks = re.findall(r"^Output attribute-value-pairs:\n(.*?)(?:\n\n|\Z)", stderr, re.MULTILINE | re.DOTALL)
         self.assertEqual(len(blocks), loops, stderr)
-        return [dict(re.match(r"(\S+)\s+(.*)$", line).groups() for line in b.splitlines()) for b in blocks]
+        return [attributes(b) for b in blocks]
+
+
+def attributes(block):
+    """The attributes of an av_dump() block: a line that does not start with a name goes on the value before it."""
+    out = {}
+    for line in block.split("\n"):
+        m = re.match(r"([A-Z][A-Z0-9_]*) +(.*)$", line)
+        if m:
+            name, out[m[1]] = m[1], m[2]
+        else:
+            out[name] += "\n" + line
+    return out
 
 
 # Gives getpwnam() the users of the passwd file of the test. With NULL_CRYPT set, crypt() returns undef for a
@@ -256,6 +268,26 @@ class LongLines(MavisTestCase):
         (answer,) = self.answers(f'\tmavis module = asciiftp {{\n\t\tfile = "{users}"\n\t}}\n')
         self.assertEqual(answer.get("DBPASSWORD"), "alicepw", answer)
         self.assertEqual(answer.get("UID"), "4242", answer)
+
+
+class CertSubjectsFromCache(MavisTestCase):
+    """auth finds each subject of a DBCERTSUBJ with more than one subject, also in an answer from the cache."""
+
+    def test_second_subject(self):
+        alice = password_hash("alicepw")
+        passwd = self.scratch_file("passwd", f"alice:{alice}:4242:4242::/:/bin/sh\n")
+        sslusers = self.scratch_file("ssl.users", "alice:/CN=first\nbob,alice:/CN=second\n")
+        for subject in ("/CN=first", "/CN=second"):
+            with self.subTest(subject=subject):
+                modules = (f'\tmavis module = auth {{\n\t\tauthmode = cert required\n'
+                           f'\t\tscript in {{ set $CERTSUBJ = "{subject}" }}\n\t}}\n'
+                           "\tmavis module = cache { expire = 60 }\n"
+                           f'\tmavis module = system {{\n\t\tpasswd file = "{passwd}"\n'
+                           f'\t\tsslusers file = "{sslusers}"\n\t\tcheck sslusers = yes\n\t}}\n')
+                first, second = self.answers(modules, loops=2)
+                self.assertEqual(first.get("RESULT"), "ACK", first)
+                self.assertEqual(second.get("COMMENT"), "cached", second)
+                self.assertEqual(second.get("RESULT"), "ACK", second)
 
 
 class CacheKeepsNoFailure(MavisTestCase):

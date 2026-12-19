@@ -196,6 +196,8 @@ extern struct av_char av_char[];
 #define AV_V_TYPE_LOGSTATS		"PRIV_LOGSTATS"
 #define AV_V_BOOL_TRUE          	"TRUE"
 #define AV_V_BOOL_FALSE         	"FALSE"
+/* between the subjects of AV_A_DBCERTSUBJ: the attribute encoding keeps a LF, but makes a CR a LF */
+#define AV_V_DBCERTSUBJ_SEPARATOR	"\n"
 #define AV_V_RESULT_OK          	"ACK"
 #define AV_V_RESULT_FAIL        	"NAK"
 #define AV_V_RESULT_ERROR       	"ERR"

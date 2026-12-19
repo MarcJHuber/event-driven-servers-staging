@@ -70,6 +70,7 @@ BEGIN {
 		AV_A_VHOST
 		AV_V_BOOL_FALSE
 		AV_V_BOOL_TRUE
+		AV_V_DBCERTSUBJ_SEPARATOR
 		AV_V_RESULT_ERROR
 		AV_V_RESULT_FAIL
 		AV_V_RESULT_NOTFOUND
@@ -166,6 +167,7 @@ use constant AV_A_VERDICT => 33;
 use constant AV_A_VHOST => 30;
 use constant AV_V_BOOL_FALSE => "FALSE";
 use constant AV_V_BOOL_TRUE => "TRUE";
+use constant AV_V_DBCERTSUBJ_SEPARATOR => "\n";
 use constant AV_V_RESULT_ERROR => "ERR";
 use constant AV_V_RESULT_FAIL => "NAK";
 use constant AV_V_RESULT_NOTFOUND => "NFD";
