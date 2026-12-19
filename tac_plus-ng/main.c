@@ -558,6 +558,9 @@ ssize_t update_bio(struct context *ctx)
 
 void cleanup(struct context *ctx, int cur __attribute__((unused)))
 {
+    // a packet that a session took is erased with the session
+    if (mem_contains(ctx->mem, ctx->in))
+	wipe_in(ctx->in);
 #ifdef WITH_SSL
     if (ctx->tls) {
 	update_bio(ctx);

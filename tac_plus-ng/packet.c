@@ -1128,6 +1128,27 @@ static int check_status(struct context *ctx, enum io_status status)
     }
 }
 
+// An input packet can hold a password in clear text: erase it before its memory goes back.
+void wipe_in(void *p)
+{
+    tac_pak *pak = p;
+    if (pak)
+	memwipe(&pak->pak, (size_t) pak->length);
+}
+
+static void free_in(struct context *ctx)
+{
+    wipe_in(ctx->in);
+    mem_free(ctx->mem, &ctx->in);
+}
+
+// The session keeps the input packet, and erases it when it ends.
+static void attach_in(tac_session *session, struct context *ctx)
+{
+    mem_attach(session->mem, mem_detach(ctx->mem, ctx->in));
+    mem_add_free(session->mem, wipe_in, ctx->in);
+}
+
 // Stop reading and drop the input packet. tac_write() closes the connection after the queued reply.
 static void close_after_reply(struct context *ctx, int cur, int detached)
 {
@@ -1135,7 +1156,7 @@ static void close_after_reply(struct context *ctx, int cur, int detached)
     if (detached)
 	ctx->in = NULL;
     else
-	mem_free(ctx->mem, &ctx->in);
+	free_in(ctx);
     ctx->hdroff = 0;
     ctx->dying = 1;
 }
@@ -1356,7 +1377,7 @@ void tac_read(struct context *ctx, int cur)
     } else {
 	if (ctx->hdr.tac.seq_no == 1) {
 	    session = new_session(ctx, &ctx->hdr.tac, NULL);
-	    mem_attach(session->mem, mem_detach(ctx->mem, ctx->in));
+	    attach_in(session, ctx);
 	    detached++;
 	} else {
 	    report(NULL, LOG_ERR, ~0,
@@ -1513,7 +1534,7 @@ void tac_read(struct context *ctx, int cur)
     if (detached)
 	ctx->in = NULL;
     else
-	mem_free(ctx->mem, &ctx->in);
+	free_in(ctx);
     ctx->hdroff = 0;
 }
 
@@ -1742,7 +1763,7 @@ static int rad_eap_read(struct context *ctx, rad_pak_hdr *pak)
     if (!session)
 	return 0;
 
-    mem_attach(session->mem, mem_detach(ctx->mem, ctx->in));
+    attach_in(session, ctx);
     ctx->in = NULL;
 
     session->radius_data = mem_alloc(session->mem, sizeof(struct radius_data));
@@ -1884,7 +1905,7 @@ void rad_read(struct context *ctx, int cur)
 
 #ifdef WITH_SSL
     if (ctx->udp_drain && (ctx->eap_hold_until < io_now.tv_sec || !(pak->code == RADIUS_CODE_ACCESS_REQUEST && eap_has_message(pak)))) {	// retiring: the client sends it again to a new worker
-	mem_free(ctx->mem, &ctx->in);
+	free_in(ctx);
 	ctx->hdroff = 0;
 	return;
     }
@@ -1907,7 +1928,7 @@ void rad_read(struct context *ctx, int cur)
 	   not touch ctx afterwards. */
 	ctx->hdroff = 0;
 	if (!rad_eap_read(ctx, pak))
-	    mem_free(ctx->mem, &ctx->in);
+	    free_in(ctx);
 	return;
     }
 #endif
@@ -1917,12 +1938,12 @@ void rad_read(struct context *ctx, int cur)
     if (session) {
 	// Currently, there's no support for multi-packet exchanges, so this is most likely
 	// a retransmission. This shouldn't happen for RADSEC/TCP.
-	mem_free(ctx->mem, &ctx->in);
+	free_in(ctx);
 	ctx->hdroff = 0;
 	return;
     }
     session = new_session(ctx, NULL, &ctx->hdr.rad);
-    mem_attach(session->mem, mem_detach(ctx->mem, ctx->in));
+    attach_in(session, ctx);
     /* The packet now belongs to session->mem; clear the context's pointer
        and reset the header state before the dispatch below. The dispatch may
        clean up the context (full output queue), so nothing in ctx may be
