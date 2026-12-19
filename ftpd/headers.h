@@ -194,6 +194,7 @@ void md_init(void);
 
 int acl_add(char *, char *, char *, char *, char *, char *);
 void acl_calc(struct context *);
+void acl_calc_requests(struct context *);
 void acl_init(void);
 void acl_finish(void);
 void acl_conf_readme(struct context *);

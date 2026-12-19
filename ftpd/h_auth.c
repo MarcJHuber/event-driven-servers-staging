@@ -51,6 +51,8 @@ void do_accept_c(struct context *ctx, int cur)
 	cleanup(ctx, cur);
 	break;
     case 1:			/* completed */
+	// the commands of a rule with "protected" now apply
+	acl_calc_requests(ctx);
 	if (ctx->use_tls_c)
 	    print_banner(ctx);
 	else {

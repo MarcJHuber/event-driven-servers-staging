@@ -426,7 +426,7 @@ static void calc_requests(struct context *ctx, struct service_req *cmds, struct 
     }
 }
 
-void acl_calc(struct context *ctx)
+void acl_calc_requests(struct context *ctx)
 {
     SET64_ZERO(ctx->requests);
     SET64_ZERO(ctx->requests_dunno);
@@ -438,7 +438,11 @@ void acl_calc(struct context *ctx)
 
     calc_requests(ctx, requests, requests_aclset, &ctx->requests, &ctx->requests_dunno, &ctx->requests_log);
     calc_requests(ctx, requests_site, requests_site_aclset, &ctx->requests_site, &ctx->requests_site_dunno, &ctx->requests_site_log);
+}
 
+void acl_calc(struct context *ctx)
+{
+    acl_calc_requests(ctx);
     acl_conf_copy(ctx);
 
     // a match error ends the session as a logout action does
