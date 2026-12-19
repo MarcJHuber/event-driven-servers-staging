@@ -34,8 +34,14 @@ static void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 	    char *ul = u + len;
 
 	    for (off = 0; ro && u < ul; ro--, off++, lastchar = *u++)
-		if (*u == '\n' && lastchar != '\r')
+		if (*u == '\n' && lastchar != '\r') {
+		    // the restart point is between the CR and the LF of the line end: the upload starts with the LF
+		    if (ro == 1) {
+			ro = 0;
+			break;
+		    }
 		    ro--;
+		}
 
 	    ctx->lastchar = lastchar;
 	    // ctx->offset is the file offset after the data that was read
