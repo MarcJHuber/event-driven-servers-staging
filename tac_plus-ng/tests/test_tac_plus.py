@@ -2459,6 +2459,7 @@ class CommandWithLineFeed(TacPlusTestCase):
 				permit "^clock$$"
 			}
 			cmd = ping { permit /^x/ }
+			cmd = dir { permit /(*ANY)^flash:$$/ }
 		}
 	}
 """ + users(LINE_FEED_CONDITIONS)
@@ -2477,6 +2478,13 @@ class CommandWithLineFeed(TacPlusTestCase):
     def test_posix_rule_does_not_match_the_second_line(self):
         self.assertEqual(self.author("cmd=show", "cmd-arg=running-config\nclock"), "FAIL")
 
+    def test_pcre2_rule_with_any_newline_does_not_match_the_second_line(self):
+        """(*ANY) makes VT a newline: this reaches the command regex, as the check refuses only LF and CR."""
+        self.assertEqual(self.author("cmd=dir", "cmd-arg=nvram:\x0bflash:"), "FAIL")
+
+    def test_pcre2_rule_with_any_newline_does_not_match_before_a_last_newline(self):
+        self.assertEqual(self.author("cmd=dir", "cmd-arg=flash:\x0b"), "FAIL")
+
     def test_line_feed_after_a_permitted_prefix(self):
         """/^x/ matches the first line; only the refusal of the LF stops the second one."""
         self.assertEqual(self.author("cmd=ping", "cmd-arg=x\nreload"), "FAIL")
@@ -2491,6 +2499,7 @@ class CommandWithLineFeed(TacPlusTestCase):
         self.assertEqual(self.author("cmd=show", "cmd-arg=version"), "PASS_ADD")
         self.assertEqual(self.author("cmd=show", "cmd-arg=clock"), "PASS_ADD")
         self.assertEqual(self.author("cmd=ping", "cmd-arg=xyz"), "PASS_ADD")
+        self.assertEqual(self.author("cmd=dir", "cmd-arg=flash:"), "PASS_ADD")
         self.assertEqual(self.author("cmd=show", "cmd-arg=running-config"), "FAIL")
 
     def test_port_rules_do_not_match_the_second_line(self):
