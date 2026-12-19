@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import unittest
 
-from tactest import DaemonTestCase, run_in_namespace
+from tactest import LINUX, DaemonTestCase, run_in_namespace
 from tactest.crypto import crypt
 from tactest.daemon import prefix, sanitizer_env
 
@@ -177,6 +177,7 @@ class CryptNull(MavisTestCase):
 SHADOW_USER = "TACTEST_SHADOW_USER"
 
 
+@unittest.skipUnless(LINUX and shutil.which("unshare"), "a user and mount namespace (Linux, unshare)")
 class SystemShadow(MavisTestCase):
     """system without "passwd file" checks the password in the shadow password file."""
 
