@@ -992,6 +992,8 @@ static void parse_ftp_acl_expr(struct sym *sym, struct ftp_acl_expr **e)
 		}
 		(*r)->string = strdup(sym->buf);
 		(*r)->type = T_string;
+		sym->flag_parse_pcre = 0;
+		sym_get(sym);
 	    }
 	    sym->flag_parse_pcre = 0;
 	    break;
