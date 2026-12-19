@@ -1397,32 +1397,41 @@ static void do_enable_augmented(tac_session *session)
     char *u;
     char *resp = eval_log_format(session, session->ctx, NULL, li_permission_denied, io_now.tv_sec, NULL);
 
+    // read the line once (the MAVIS answer calls this function again), before the device script sees the user name
+    if (!session->enable_augmented_line) {
+	if (!session->authen_data->msg) {
+	    send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_GETPASS,
+			      eval_log_format(session, session->ctx, NULL, li_password, io_now.tv_sec, NULL), 0, NULL, 0,
+			      TAC_PLUS_REPLY_FLAG_NOECHO);
+	    return;
+	}
+	u = strchr(session->authen_data->msg, ' ');
+	if (!u || u == session->authen_data->msg) {
+	    cleanse_string(session->authen_data->msg);
+	    authen_final(session, S_deny, info, hint, NULL, 0, NULL, 0);
+	    return;
+	}
+	session->enable_augmented_line = BISTATE_YES;
+	session->username.txt = session->authen_data->msg;
+	session->username.len = u - session->authen_data->msg;
+	*u++ = 0;
+	session->password = u;
+	session->authen_data->msg = NULL;
+	if (password_requirements_failed(session, info))
+	    return;
+    }
+
     if (set_tac_user(session, info))
 	return;
 
+    // a "rewrite user" can leave an empty user name
+    if (!session->username.txt[0]) {
+	authen_final(session, S_deny, info, hint, NULL, 0, NULL, 0);
+	return;
+    }
+
     if (query_mavis_info_login(session, do_enable_augmented))
 	return;
-
-    if ((!session->enable || (session->enable->type != S_permit)) && !session->authen_data->msg) {
-	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_GETPASS,
-			  eval_log_format(session, session->ctx, NULL, li_password, io_now.tv_sec, NULL), 0, NULL, 0, TAC_PLUS_REPLY_FLAG_NOECHO);
-	return;
-    }
-
-    if (session->authen_data->msg) {
-	u = strchr(session->authen_data->msg, ' ');
-	if (u) {
-	    session->username.txt = session->authen_data->msg;
-	    session->username.len = u - session->authen_data->msg;
-	    *u++ = 0;
-	    session->password = u;
-	    session->authen_data->msg = NULL;
-	    if (password_requirements_failed(session, info))
-		return;
-	    if (set_tac_user(session, info))
-		return;
-	}
-    }
 
     enum pw_ix pw_ix = PW_LOGIN;
     struct pwdat *pwdat = NULL;
@@ -1431,19 +1440,15 @@ static void do_enable_augmented(tac_session *session)
     if (refuse_tac_session(session, info, pw_ix))
 	return;
 
-    if (session->username.txt[0]) {
-	if (query_mavis_auth_login(session, do_enable_augmented, pw_ix))
-	    return;
+    if (query_mavis_auth_login(session, do_enable_augmented, pw_ix))
+	return;
 
-	cfg_get_enable(session, &session->enable);
-	if (refuse_error_password(session, info, session->enable))
-	    return;
+    cfg_get_enable(session, &session->enable);
+    if (refuse_error_password(session, info, session->enable))
+	return;
 
-	if (session->enable) {
-	    if (session->enable->type == S_login)
-		res = check_access(session, pwdat, session->password, &hint, &resp);
-	}
-    }
+    if (session->enable && session->enable->type == S_login)
+	res = check_access(session, pwdat, session->password, &hint, &resp);
 
     if (refuse_backend_error(session, res, info, hint))
 	return;

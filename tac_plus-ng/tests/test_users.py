@@ -514,7 +514,7 @@ class Enable(DaemonTestCase):
 
 @needs_loopback_net
 class AugmentedEnableDeviceScript(DaemonTestCase):
-    """Augmented enable clears the user name "$enable$"; a device script must see an empty user, also with PCRE2."""
+    """Augmented enable clears the user name "$enable$"; a device script must not see it, also with PCRE2."""
 
     CONFIG = ENABLE.replace("augmented-enable = permit", "augmented-enable = permit\n\t\tscript { if (user =~ /enable/) deny }")
 
@@ -522,6 +522,22 @@ class AugmentedEnableDeviceScript(DaemonTestCase):
         self.assertIn("/enable/", self.CONFIG)
         r = self.connect(source="127.0.0.52").enable("login loginpw", user="$enable$")
         self.assertEqual(r.statuses, ["GETPASS", "PASS"], r)
+
+
+@needs_loopback_net
+class AugmentedEnableRewrite(DaemonTestCase):
+    """A "rewrite user" of the device script applies to the user name of the line (doc: "Rewriting User Names")."""
+
+    CONFIG = """
+	rewrite tenant { rewrite /^.*$$/ cust1-$$0 }
+	user cust1-login { password login = clear tenantpw enable = login }
+""" + ENABLE.replace("augmented-enable = permit", "augmented-enable = permit\n\t\tscript { rewrite user = tenant }")
+
+    def test_rewrite_of_the_user_of_the_line(self):
+        for line, status in (("login tenantpw", "PASS"), ("login loginpw", "FAIL")):
+            with self.subTest(line=line):
+                self.assertEqual(self.connect(source="127.0.0.52").enable(line, user="$enable$").statuses, ["GETPASS", status])
+        self.wait_log("authentication", "\tcust1-login\ttty0\t127.0.0.1\tenable login succeeded")
 
 
 ATTRIBUTES = """

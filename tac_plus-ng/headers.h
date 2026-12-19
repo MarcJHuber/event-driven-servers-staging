@@ -736,6 +736,7 @@ struct tac_session {
 	BISTATE(revmap_pending);
 	BISTATE(revmap_timedout);
 	BISTATE(enable_getuser);
+	BISTATE(enable_augmented_line);	/* do_enable_augmented() read its "<user> <password>" line */
 	BISTATE(password_bad);
 	BISTATE(password_bad_again);
 	BISTATE(passwd_mustchange);

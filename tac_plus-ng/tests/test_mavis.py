@@ -206,9 +206,88 @@ class BackendFailedNotAscii(DaemonTestCase):
 
     def test_augmented_enable(self):
         self.backend_error("AUTH")
-        # two answers: after the MAVIS answer the daemon asks a MAVIS user again
-        r = self.connect(source="127.0.0.92").enable(["alice old", "alice old"], user="$enable$")
+        r = self.connect(source="127.0.0.92").enable("alice old", user="$enable$")
         self.assertEqual(self.answer(r), self.BACKEND_FAILED, r)
+
+
+AUGMENTED_ENABLE = Stub.module(childs=(1, 1)) + BACKEND + """
+	profile admins { enable 15 = login }
+	profile others { enable 15 = deny }
+	device augmented {
+		address = 127.0.0.92
+		key = tactest
+		augmented-enable = permit
+	}
+	ruleset {
+		rule { script { if (user == bob) { profile = admins permit } profile = others permit } }
+	}
+"""
+
+
+@needs_loopback_net
+class AugmentedEnableMavisUser(DaemonTestCase):
+    """"augmented-enable" reads one "<user> <password>" line, also when MAVIS checks the password.
+
+    The profile comes from the user name of the line: "bob" can enable, "alice" cannot.
+    """
+
+    CONFIG = AUGMENTED_ENABLE
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+        self.stub.set(users={"alice": {"password": "alicepw"}, "bob": {"password": "bobpw"}})
+
+    def enable(self, lines):
+        return self.connect(source="127.0.0.92").enable(lines, user="$enable$")
+
+    def test_one_line(self):
+        for line, status in (("bob bobpw", "PASS"), ("bob wrong", "FAIL"), ("alice alicepw", "FAIL"), (" bobpw", "FAIL")):
+            with self.subTest(line=line):
+                self.assertEqual(self.enable(line).statuses, ["GETPASS", status])
+
+    def test_no_second_line_after_the_backend_answer(self):
+        """A second line must not change the user after MAVIS checked the password of the first one."""
+        before = self.stub.count(type="AUTH")
+        r = self.enable(["alice alicepw", "bob wrong"])
+        self.assertEqual(r.statuses, ["GETPASS", "FAIL"], r)
+        self.assertEqual([(e["user"], e["result"]) for e in self.stub.requests(type="AUTH")[before:]], [("alice", "ACK")])
+        self.wait_log("authentication", "\talice\ttty0\t127.0.0.1\tenable login failed (denied)")
+
+
+@needs_loopback_net
+class AugmentedEnableEmptyRewrite(DaemonTestCase):
+    """A "rewrite user" of the device script that leaves an empty user name fails the line without a MAVIS request."""
+
+    CONFIG = "\trewrite names { rewrite /^ops-(.*)$$/ $$1 }\n" + AUGMENTED_ENABLE.replace(
+        "augmented-enable = permit", "augmented-enable = permit\n\t\tscript { rewrite user = names }")
+
+    def test_empty_user_name_after_the_rewrite(self):
+        stub = Stub(self.daemon)
+        stub.set(users={"bob": {"password": "bobpw"}})
+        r = self.connect(source="127.0.0.92").enable("ops- bobpw", user="$enable$")
+        self.assertEqual(r.statuses, ["GETPASS", "FAIL"], r)
+        self.assertEqual(stub.requests(), [])
+        self.assertEqual(self.connect(source="127.0.0.92").enable("ops-bob bobpw", user="$enable$").statuses, ["GETPASS", "PASS"])
+
+
+@needs_loopback_net
+class AugmentedEnableEmptyRewritePrefetch(AugmentedEnableEmptyRewrite):
+    """Also no INFO request with "login backend = mavis prefetch"."""
+
+    CONFIG = AugmentedEnableEmptyRewrite.CONFIG.replace("login backend = mavis", "login backend = mavis prefetch")
+
+
+@needs_loopback_net
+class AugmentedEnableMavisPrefetch(AugmentedEnableMavisUser):
+    """With "login backend = mavis prefetch" the INFO request waits for the user name of the line."""
+
+    CONFIG = AUGMENTED_ENABLE.replace("login backend = mavis", "login backend = mavis prefetch")
+
+    def test_info_for_the_user_of_the_line(self):
+        before = self.stub.count()
+        self.assertEqual(self.enable("bob bobpw").statuses, ["GETPASS", "PASS"])
+        self.assertEqual([(e["type"], e["user"]) for e in self.stub.requests()[before:]], [("INFO", "bob"), ("AUTH", "bob")])
 
 
 @needs_loopback_net
@@ -268,9 +347,8 @@ class UserFilterDenies(DaemonTestCase):
         self.assertEqual(r.statuses, ["GETPASS", "FAIL"], r)
 
     def test_augmented_enable(self):
-        # the refused lookup asks for the user again, as a MAVIS answer does (BackendFailedNotAscii)
-        r = self.connect(source="127.0.0.92").enable(["alice pw", "alice pw"], user="$enable$")
-        self.assertEqual(r.statuses, ["GETPASS", "GETPASS", "FAIL"], r)
+        r = self.connect(source="127.0.0.92").enable("alice pw", user="$enable$")
+        self.assertEqual(r.statuses, ["GETPASS", "FAIL"], r)
 
     def test_enable_that_asks_for_the_user(self):
         s = self.connect(source="127.0.0.93").session()
