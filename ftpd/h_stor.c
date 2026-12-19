@@ -70,7 +70,7 @@ static void strrandom(char *s, int len)
     int i;
 
     for (i = 0; i < len - 1; i++)
-	s[i] = c[rand() % (sizeof(c) - 1)];
+	s[i] = c[arc4random_uniform(sizeof(c) - 1)];
     s[len - 1] = 0;
 }
 
@@ -83,7 +83,7 @@ static int myopen(int dirfd, char *pathname, int flags, mode_t mode, int stou)
 	if (p - pathname > 5) {
 	    p -= 6;
 	    do {
-		strrandom(p, 6);
+		strrandom(p, 7);	// the six X of "stou.XXXXXX"
 		fn = openat(dirfd, pathname, flags, mode);
 		if (fn > -1)
 		    return fn;
