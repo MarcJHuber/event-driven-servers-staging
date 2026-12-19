@@ -307,7 +307,8 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	if (!spw)
 	    return MAVIS_DOWN;
 
-	if (strcmp(spw->sp_pwdp, mcx->crypt(p, spw->sp_pwdp))) {
+	char *c = mcx->crypt(p, spw->sp_pwdp);	// NULL: a field that crypt(3) does not know
+	if (!c || strcmp(spw->sp_pwdp, c)) {
 	    av_set(*ac, AV_A_COMMENT, "password mismatch");
 	    av_unset(*ac, AV_A_DBPASSWORD);
 	} else
@@ -336,7 +337,8 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	if (!pw)
 	    return MAVIS_DOWN;
 #undef crypt			/* may be set by openssl include stuff */
-	if (strcmp(pw->pw_passwd, mcx->crypt(p, pw->pw_passwd))) {
+	char *c = mcx->crypt(p, pw->pw_passwd);	// NULL: a field that crypt(3) does not know
+	if (!c || strcmp(pw->pw_passwd, c)) {
 	    av_set(*ac, AV_A_COMMENT, "password mismatch");
 	    av_unset(*ac, AV_A_DBPASSWORD);
 	} else

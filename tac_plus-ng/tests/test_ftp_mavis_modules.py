@@ -86,5 +86,65 @@ class FtpPasswdScript(MavisTestCase):
                         self.assertNotIn("DBPASSWORD", answer)
 
 
+# LD_PRELOAD: crypt() returns NULL for a setting that does not start with "$", as crypt(3) of OpenBSD does for a
+# setting that it does not know (an empty or locked password field)
+NULL_CRYPT = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stddef.h>
+
+char *crypt(const char *key, const char *setting)
+{
+    static char *(*next)(const char *, const char *);
+    if (setting[0] != '$')
+	return NULL;
+    if (!next)
+	next = (char *(*)(const char *, const char *)) dlsym(RTLD_NEXT, "crypt");
+    return next(key, setting);
+}
+"""
+
+
+@unittest.skipUnless(sha512("x").startswith(SALT), "the crypt() of the C library has no SHA-512")
+class CryptNull(MavisTestCase):
+    """system and userdb: a NULL result of crypt() is no match, and the module goes on."""
+
+    def null_crypt_env(self):
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if not cc:
+            self.skipTest("no C compiler for the LD_PRELOAD library")
+        src = self.scratch_file("null_crypt.c", NULL_CRYPT)
+        lib = os.path.join(os.path.dirname(src), "null_crypt.so")
+        subprocess.run([cc, "-shared", "-fPIC", "-o", lib, src, "-ldl"], check=True, timeout=120,
+                       stdin=subprocess.DEVNULL, capture_output=True)
+        # a gcc build: the library comes before libasan
+        return {"LD_PRELOAD": lib,
+                "ASAN_OPTIONS": ":".join(filter(None, (sanitizer_env().get("ASAN_OPTIONS"), "verify_asan_link_order=0")))}
+
+    def check(self, modules, logins):
+        for crypt, env in (("C library", None), ("NULL for an unknown setting", self.null_crypt_env())):
+            for user, password, ok in logins:
+                with self.subTest(crypt=crypt, user=user, password=password):
+                    (answer,) = self.answers(modules, user, password, env=env)
+                    if ok:
+                        self.assertEqual(answer.get("DBPASSWORD"), password, answer)
+                    else:
+                        self.assertNotIn("DBPASSWORD", answer)
+
+    def test_system_passwd_file(self):
+        alice = sha512("alicepw")
+        passwd = self.scratch_file("passwd", f"alice:{alice}:4242:4242::/:/bin/sh\nempty::4243:4243::/:/bin/sh\n"
+                                             "locked:*:4244:4244::/:/bin/sh\n")
+        self.check(f'\tmavis module = system {{\n\t\tpasswd file = "{passwd}"\n\t}}\n',
+                   (("alice", "alicepw", True), ("alice", "wrong", False), ("empty", "x", False),
+                    ("locked", "x", False)))
+
+    def test_userdb_crypt(self):
+        alice = sha512("alicepw")
+        self.check(f'\tmavis module = userdb {{\n\t\tuser = alice {{ password = crypt "{alice}" }}\n'
+                   '\t\tuser = locked { password = crypt "*" }\n\t}\n',
+                   (("alice", "alicepw", True), ("alice", "wrong", False), ("locked", "x", False)))
+
+
 if __name__ == "__main__":
     unittest.main()
