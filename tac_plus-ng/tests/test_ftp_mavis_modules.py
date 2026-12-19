@@ -297,6 +297,23 @@ class CertSubjectsFromCache(MavisTestCase):
                 self.assertEqual(second.get("RESULT"), "ACK", second)
 
 
+class CertSubjectsWithCr(MavisTestCase):
+    """auth also splits a DBCERTSUBJ at CR, the separator of earlier versions, in a direct and in a cached answer."""
+
+    def test_userdb(self):
+        for subject in ("/CN=first", "/CN=second"):
+            with self.subTest(subject=subject):
+                modules = (f'\tmavis module = auth {{\n\t\tauthmode = cert required\n'
+                           f'\t\tscript in {{ set $CERTSUBJ = "{subject}" }}\n\t}}\n'
+                           "\tmavis module = cache { expire = 60 }\n"
+                           "\tmavis module = userdb {\n\t\tuser = alice {\n\t\t\tpassword = clear alicepw\n"
+                           '\t\t\tset DBCERTSUBJ = "/CN=first\\r/CN=second"\n\t\t}\n\t}\n')
+                first, second = self.answers(modules, loops=2)
+                self.assertEqual(first.get("RESULT"), "ACK", first)
+                self.assertEqual(second.get("COMMENT"), "cached", second)
+                self.assertEqual(second.get("RESULT"), "ACK", second)
+
+
 class CacheKeepsNoFailure(MavisTestCase):
     """cache: only an answer with DBPASSWORD and no result is kept, so a later request gets the same answer."""
 
