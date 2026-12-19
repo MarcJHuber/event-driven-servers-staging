@@ -722,6 +722,64 @@ class Psk(TlsTestCase):
         self.assertRefused(lambda: self.connect_psk(cipher="TLS_CHACHA20_POLY1305_SHA256"))
 
 
+PSK_SHARED = """
+	tls psk = yes
+	tls cipher-suites = TLS_AES_128_GCM_SHA256
+	device pskgroup {
+		tls psk key = hex %s
+		device psknear {
+			address = 127.0.0.1
+			key = tactest	# the harness checks the daemon with plain TACACS+ from 127.0.0.1
+			tls psk id = "nas@pskfar"
+		}
+		device pskfar { address = 10.9.9.9 }
+		device pskany { }
+	}
+""" % PSK_KEY
+
+
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+class PskSharedKey(TlsTestCase):
+    """Devices with the PSK of their parent: the identity selects a device only if its address covers the peer address.
+
+    The test connections come from 127.0.0.1, the address of psknear.
+    """
+
+    LISTEN = {"psk": "tls = yes tls psk = yes"}
+    BODY = PSK_SHARED + policy(("psknear", "pskfar", "pskany", "localhost"))
+    CLIENTS = {}
+
+    def connect_psk(self, identity, key=PSK_KEY, timeout=10.0, **kw):
+        sock = tls.PskSocket((self.daemon.address, self.daemon.ports["psk"]), identity, key, timeout=timeout, **kw)
+        return self.connect(sock=sock, timeout=timeout)
+
+    def test_identity_of_the_device_of_the_peer_address(self):
+        self.assertEqual(self.device_and_transport(self.connect_psk("psknear"))["tactest-device"], "psknear")
+
+    def test_identity_of_a_device_at_another_address(self):
+        self.assertRefused(lambda: self.connect_psk("pskfar"))
+
+    def test_identity_of_a_device_without_address(self):
+        self.assertEqual(self.device_and_transport(self.connect_psk("pskany"))["tactest-device"], "pskany")
+
+    def test_id_of_the_peer_device_names_a_device_at_another_address(self):
+        """The id of psknear matches; after the handshake, the part after "@" selected pskfar by name."""
+        self.assertEqual(self.device_and_transport(self.connect_psk("nas@pskfar"))["tactest-device"], "psknear")
+
+
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+class PskSharedKeyNoNameValidation(PskSharedKey):
+    """tls.peer.cert.name.validation = no: the identity selects the device from any peer address."""
+
+    BODY = "\ttls.peer.cert.name.validation = no\n" + PskSharedKey.BODY
+
+    def test_identity_of_a_device_at_another_address(self):
+        self.assertEqual(self.device_and_transport(self.connect_psk("pskfar"))["tactest-device"], "pskfar")
+
+    def test_id_of_the_peer_device_names_a_device_at_another_address(self):
+        self.assertEqual(self.device_and_transport(self.connect_psk("nas@pskfar"))["tactest-device"], "pskfar")
+
+
 @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class PskDefaultCipherSuites(TlsTestCase):
     """TLS 1.3 PSK with the default "tls cipher-suites": the session takes the suite that the handshake selects."""

@@ -921,6 +921,7 @@ void cleanup(struct context *, int);
 void cleanup_later(struct context *);
 void reject_conn(struct context *ctx, const char *hint, const char *func, int line);
 int tls_min_version(struct context *, tac_realm *);
+int name_selects_host(struct context *, tac_host *, int);
 int tls_lowest_version(struct context *, tac_realm *);
 
 /* acct.c */
