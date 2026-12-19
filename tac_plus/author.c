@@ -144,6 +144,14 @@ void author(tac_session * session, tac_pak_hdr * hdr)
     data->in_args = cmd_argp;	/* input command arguments */
     session->author_data = data;
 
+    // a rule regex sees a LF as the start of a new line
+    for (i = 0; i < data->in_cnt; i++)
+	if (strpbrk(data->in_args[i], "\n\r")) {
+	    report(session, LOG_ERR, ~0, "Illegal arg from NAS: argument %d has a line feed or carriage return", i + 1);
+	    send_author_reply(session, TAC_PLUS_AUTHOR_STATUS_FAIL, NULL, NULL, 0, NULL);
+	    return;
+	}
+
 #ifdef WITH_DNS
     if ((session->dns_timeout > 0) && (session->revmap_pending || session->ctx->revmap_pending)) {
 	session->resumefn = do_author;

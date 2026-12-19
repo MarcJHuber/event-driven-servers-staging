@@ -3346,6 +3346,21 @@ aaa authentication login default group tacacs+ local</screen>
           (<literal>/</literal><emphasis>pattern</emphasis><literal>/</literal>).
           Both POSIX and PCRE syntax may be used in the same configuration
           file.</para>
+          <para>In a pattern, <literal>^</literal> matches only at the start
+          of the value, and <literal>$</literal> matches only at the end of
+          the value, also if the value has a line feed. In a POSIX pattern, <literal>.</literal> and a bracket
+          expression such as <literal>[^,]</literal> also match a line
+          feed. To make <literal>^</literal> and <literal>$</literal> match
+          at each line of a PCRE pattern, start it with
+          <literal>(?m)</literal>. In a POSIX pattern, match the line feed
+          itself, for example <literal>"(^|\n)console(\n|$)"</literal>,
+          and use <literal>[^\n]</literal> in place of <literal>.</literal>
+          to stay in one line.
+          This applies to command arguments, <literal>client regex</literal>,
+          ACLs, scripts and rewrite rules. An authorization request with a line feed or a
+          carriage return in an attribute-value pair fails, and the daemon
+          writes the message <literal>Illegal arg from NAS</literal> to the
+          log.</para>
           <para>A POSIX pattern has a size limit. This applies to command
           arguments, ACLs and scripts. The C library makes a copy of the item
           before each repetition, and its memory use increases with the
