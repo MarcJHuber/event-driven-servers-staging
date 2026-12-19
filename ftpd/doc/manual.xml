@@ -743,7 +743,9 @@ timespec = example {
         example at the PCRE2 match limit. Then <command>ftpd</command> logs
         the error, and the rule cannot decide. If this occurs when the
         session starts (at the connection, the login or
-        <literal>REIN</literal>), the session ends with reply 421. A match
+        <literal>REIN</literal>), after <literal>USER</literal>, or when
+        TLS starts (<literal>AUTH</literal>), the session ends with reply
+        421. A match
         error in a <literal>readme</literal>, <literal>readme-once</literal>,
         <literal>readme-notify</literal>, <literal>maintainer</literal>,
         <literal>transmission-mode z</literal> or

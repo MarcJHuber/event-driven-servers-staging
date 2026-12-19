@@ -194,7 +194,7 @@ void md_init(void);
 
 int acl_add(char *, char *, char *, char *, char *, char *);
 void acl_calc(struct context *);
-void acl_calc_requests(struct context *);
+int acl_calc_requests(struct context *);
 void acl_init(void);
 void acl_finish(void);
 void acl_conf_readme(struct context *);
@@ -363,6 +363,7 @@ void h_mff(struct context *, char *);
 void h_mfmt(struct context *, char *);
 
 void print_banner(struct context *);
+void logout_421(struct context *);
 
 int is_connected(int);
 void connect_port(struct context *);

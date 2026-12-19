@@ -51,11 +51,14 @@ void do_accept_c(struct context *ctx, int cur)
 	cleanup(ctx, cur);
 	break;
     case 1:			/* completed */
-	// the commands of a rule with "protected" now apply
-	acl_calc_requests(ctx);
-	if (ctx->use_tls_c)
+	// the commands of a rule with "protected" now apply; a match error ends the session
+	if (acl_calc_requests(ctx) && !ctx->use_tls_c)
+	    logout_421(ctx);
+	else if (ctx->use_tls_c) {
+	    if (ctx->regex_error)
+		ctx->banner_bye = 1;
 	    print_banner(ctx);
-	else {
+	} else {
 	    io_set_cb_i(ctx->io, ctx->cfn, (void *) readcmd);
 	    io_set_cb_o(ctx->io, ctx->cfn, (void *) control2socket);
 	    io_set_i(ctx->io, ctx->cfn);

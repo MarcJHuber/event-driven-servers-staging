@@ -429,14 +429,12 @@ static void calc_all_requests(struct context *ctx)
     calc_requests(ctx, requests_site, requests_site_aclset, &ctx->requests_site, &ctx->requests_site_dunno, &ctx->requests_site_log);
 }
 
-/* the command rules again, after a change of the TLS state */
-void acl_calc_requests(struct context *ctx)
+/* the command rules again, after USER or a change of the TLS state; 1: a match error, the caller ends the session */
+int acl_calc_requests(struct context *ctx)
 {
     ctx->regex_error = 0;
     calc_all_requests(ctx);
-    // a match error ends the session as a logout action does
-    if (ctx->regex_error)
-	ctx->banner_bye = ctx->welcome_bye = 1;
+    return ctx->regex_error;
 }
 
 void acl_calc(struct context *ctx)

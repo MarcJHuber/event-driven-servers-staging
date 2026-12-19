@@ -29,16 +29,17 @@ void h_user(struct context *ctx, char *arg)
 	    Xfree(&ctx->uservhost);
 
 	if (!strcasecmp(arg, "ftp") || !strcasecmp(arg, "anonymous")) {
-	    reply(ctx, MSG_331_anon);
 	    strset(&ctx->user, "ftp");
 	    ctx->anonymous = 1;
 	} else {
-	    reply(ctx, MSG_331_user);
 	    strset(&ctx->user, arg);
 	    ctx->anonymous = 0;
 	}
 	// a user element of a command rule now has a user
-	acl_calc_requests(ctx);
+	if (acl_calc_requests(ctx))
+	    logout_421(ctx);
+	else
+	    reply(ctx, ctx->anonymous ? MSG_331_anon : MSG_331_user);
     } else
 	reply(ctx, MSG_503_Already_logged_in);
 
