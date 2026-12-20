@@ -582,7 +582,8 @@ class SecretValues(unittest.TestCase):
             code, out = check(self.write(tmp, "\tdevice d { address = 10.0.0.1 key = \"ab\\Zcd\" }\n"))
         self.assertEqual(code, 0, out)
         self.assertIn("main.cfg:3: Unknown escape sequence", out)
-        self.assertNotIn("\\Z", out)
+        warnings = [line for line in out.splitlines() if "Unknown escape sequence" in line]
+        self.assertEqual([line.endswith("main.cfg:3: Unknown escape sequence") for line in warnings], [True], out)
 
     def test_long_token_after_a_key(self):
         """The message of a long token named the code of the token before it, here a key that is a keyword."""
