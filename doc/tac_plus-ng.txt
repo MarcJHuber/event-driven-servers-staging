@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 5e072ac34b9791482f5cd8862b2f9812e07a59ea $
+   $Id: e6d1534836e0126fc3fa8f5b241af1bce74c4ad3 $
      __________________________________________________________
 
    Table of Contents
@@ -1535,6 +1535,20 @@ login backend = mavis chalresp noecho
        PasswordHashHash, the MD4 hash of the NT password hash. The
        mavis_tacplus-ng_ntlmauth.pl adapter sets this prefix for
        the session key from Samba.
+       When the session realm has a MAVIS cache period, the daemon
+       keeps the current user for an MSCH reply, also while a
+       password change disables the cache for that user. The
+       current user retains its groups, profile and cached login
+       password. When the session realm has no cache period, an
+       MSCH reply also keeps the user of the INFO reply, with its
+       groups, profile and account validity dates. But without a
+       cache period, the attributes of the MSCH reply replace the
+       attributes of the INFO reply. Thus, when the MSCH reply has
+       no MEMBEROF, a memberof condition does not find the
+       directory groups of the INFO reply. A child realm takes a
+       mavis cache timeout from 0 to 10 as no cache period. In
+       both cases, the daemon checks the account validity dates in
+       the final reply for a user from MAVIS.
        This directive implies user backend = mavis.
      * mavis modulemodule { ... }
        Load MAVIS module module. See the MAVIS documentation for
@@ -2150,6 +2164,21 @@ id = spawnd {
    realm. Each realm caches its own MAVIS users. The daemon looks
    for static users (user declarations in the configuration) by
    name in the current realm, then in each parent realm.
+
+   A pending password change prevents new cache entries for that
+   user in the session realm. The backend can finish a change that
+   it has after the session disconnects. A change that waits for a
+   free child process of an external module ends with the session.
+   After the session ends, the remote module does not send a
+   change again. It waits for the reply to the last copy until its
+   timeout. After the session ends, a new child process of an
+   external or external-mt module does not get a change when the
+   child process that has it ends before it answers. The module
+   then answers the change with a backend error. This also applies
+   when an earlier module gives the change to the next module
+   after the session ends. If the request times out, the outcome
+   is unknown. The cache for that user stays disabled until the
+   worker ends.
      __________________________________________________________
 
 4.10. Railroad Diagrams
