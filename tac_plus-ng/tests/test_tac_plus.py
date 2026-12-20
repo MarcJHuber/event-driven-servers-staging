@@ -1165,26 +1165,31 @@ class ProfileTags(TacPlusTestCase):
     """parse_tag() went through the whole tag list for each "tag" statement: N statements took N * N / 2 steps."""
 
     CONFIG = None
-    LOGINS = 5
+    # 20 clock ticks of 10 ms: one tick more or less is 5 %
+    MIN_CPU = 0.2
 
     def test_parse_time_grows_linearly(self):
-        d = self.start_daemon(Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        # no cache: each login parses the profile again
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tcache timeout = 0\n" + MAVIS_BACKEND)
         stub = Stub(d)
         (worker,) = d.workers()
+        stub.set(users={f"u{n}": {"password": "pw", "profile": "{ " + "tag=t " * n + "}"} for n in (5000, 20000)})
 
-        def cpu(n):
-            # new users for each login: tac_plus answers a known user from its cache
-            users = {f"u{n}_{i}": {"password": "pw", "profile": "{ " + "tag=t " * n + "}"} for i in range(self.LOGINS)}
-            stub.set(users=users)
-            before = cpu_seconds(worker)
-            for user in users:
-                with d.connect() as c:
-                    self.assertEqual(c.pap(user, "pw").status_name, "PASS")
-            return cpu_seconds(worker) - before
+        def login(user):
+            with d.connect() as c:
+                self.assertEqual(c.pap(user, "pw").status_name, "PASS")
 
+        before, logins = cpu_seconds(worker), 0
+        while (small := cpu_seconds(worker) - before) < self.MIN_CPU:
+            self.assertLess(logins, 2000, "the worker used no CPU time")
+            login("u5000")
+            logins += 1
+        before = cpu_seconds(worker)
+        for _ in range(logins):
+            login("u20000")
+        large = cpu_seconds(worker) - before
         # 20000 statements fit in 2 * MAX_INPUT_LINE_LEN bytes; 4 * N takes 16 times as long with N * N steps, else 4 to 6
-        small, large = cpu(5000), cpu(20000)
-        self.assertLess(large, 8 * small + 0.05, f"{small:.2f} s for 5000 tags, {large:.2f} s for 20000")
+        self.assertLess(large, 8 * small, f"{logins} logins: {small:.2f} s for 5000 tags, {large:.2f} s for 20000")
 
 
 class TemplateTags(TacPlusTestCase):
