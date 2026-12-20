@@ -780,8 +780,12 @@ class PskSharedKeyNoNameValidation(PskSharedKey):
         self.assertEqual(self.device_and_transport(self.connect_psk("nas@pskfar"))["tactest-device"], "pskfar")
 
 
-def psk_handshake_device(peer_validation, handshake_validation):
-    """The identity far.pskhs names a device without PSK at another address; the handshake uses the PSK of pskhs."""
+def psk_handshake_device(peer_validation, handshake_validation, far_key=None):
+    """The identity far.pskhs names a device at another address; the handshake uses the PSK of pskhs.
+
+    far_key: a PSK of far.pskhs (default: none).
+    """
+    far = " tls psk key = hex " + far_key if far_key else ""
     return """
 	tls psk = yes
 	tls cipher-suites = TLS_AES_128_GCM_SHA256
@@ -794,8 +798,8 @@ def psk_handshake_device(peer_validation, handshake_validation):
 		tls psk key = hex %s
 		tls.peer.cert.name.validation = %s
 	}
-	device far.pskhs { address = 10.9.9.9 }
-""" % (peer_validation, PSK_KEY, handshake_validation) + policy(("psknear", "pskhs", "far.pskhs", "localhost"))
+	device far.pskhs { address = 10.9.9.9%s }
+""" % (peer_validation, PSK_KEY, handshake_validation, far) + policy(("psknear", "pskhs", "far.pskhs", "localhost"))
 
 
 @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
@@ -816,6 +820,31 @@ class PskNameValidationOfThePeerDevice(TlsTestCase):
 class PskNoNameValidationOfThePeerDevice(PskNameValidationOfThePeerDevice):
     BODY = psk_handshake_device("no", "yes")
     EXPECTED = "far"
+
+
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+class PskNameValidationAfterHelloRetryRequest(TlsTestCase):
+    """The PSK callback for the second ClientHello applies the option of the device of the peer address too.
+
+    The first callback selects pskhs (option "no"). With the option of pskhs, the second callback selected
+    far.pskhs and its other key, and the handshake failed.
+    """
+
+    LISTEN = {"psk": "tls = yes tls psk = yes"}
+    # the daemon offers only X25519: a key share for P-256 gets a HelloRetryRequest
+    BODY = "\ttls psk dhe-supported-groups = X25519\n" + psk_handshake_device("yes", "no", far_key=PSK_KEY[::-1])
+    CLIENTS = {}
+
+    def device(self, groups):
+        sock = tls.PskSocket((self.daemon.address, self.daemon.ports["psk"]), "far.pskhs", PSK_KEY, timeout=10.0,
+                             groups=groups)
+        return self.device_and_transport(self.connect(sock=sock, timeout=10.0))["tactest-device"]
+
+    def test_without_hello_retry_request(self):
+        self.assertEqual(self.device("X25519"), "pskhs")
+
+    def test_after_hello_retry_request(self):
+        self.assertEqual(self.device("P-256:X25519"), "pskhs")
 
 
 @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
