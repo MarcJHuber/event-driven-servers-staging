@@ -8137,7 +8137,8 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
     }
     while (r && !r->tls && !r->tls_failed)	// a realm with a TLS setup error refuses TLS
 	r = r->parent;
-    if (!r || !r->tls || !SSL_set_SSL_CTX(ssl, r->tls))
+    SSL_CTX *sni_ctx = r ? (ctx->udp ? r->dtls : r->tls) : NULL;	// the DTLS SSL_CTX has the cookie callbacks
+    if (!sni_ctx || !SSL_set_SSL_CTX(ssl, sni_ctx))
 	goto fatal;
 
     // The selected realm can share its listener's SSL_CTX.
@@ -8436,6 +8437,10 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
     ui_method = NULL;
 #endif
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+#ifndef OPENSSL_IS_BORINGSSL
+    if (dtls)
+	dtls_cookie_callbacks(ctx);
+#endif
 
     char *sslkeylogfile = getenv("SSLKEYLOGFILE");
     if (sslkeylogfile) {

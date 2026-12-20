@@ -8,6 +8,7 @@ import grp
 import os
 import shutil
 import subprocess
+import sys
 import time
 import unittest
 from unittest import mock
@@ -22,11 +23,43 @@ from test_process import DoneMessagesWaitForSpawnd, RetiringWorkerTests
 
 TAC_PLUS = os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK)
 
+# the names of its environment to the file argv[1], then stdin to its end: one process, no child that ends in the test
+BACKEND_ENV = ("import os, sys; p = sys.argv[1]; f = open(p + '.new', 'w'); f.write(''.join(n + chr(10) for n in os.environ)); "
+               "f.close(); os.rename(p + '.new', p); sys.stdin.buffer.read()")
+
 
 @unittest.skipUnless(TAC_PLUS, "no tac_plus in the installation under test")
 class TacPlusTestCase(DaemonTestCase):
     PROGRAM = "tac_plus"
     TEMPLATE = config.TAC_PLUS
+
+
+class BackendEnvironment(TacPlusTestCase):
+    """The secret of spawnd for DTLS cookies is in no environment: a MAVIS backend does not get it."""
+
+    CONFIG = f"""
+	mavis module = external {{
+		exec = "{sys.executable}" "{sys.executable}" "-I" "-c" "{BACKEND_ENV}" "$tmp/backend.env"
+		childs min = 1
+		childs max = 1
+	}}
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        with mock.patch.dict(os.environ):   # spawnd gets no SPAWND_SECRET of the test runner
+            os.environ.pop("SPAWND_SECRET", None)
+            super().setUpClass()
+
+    def test_backend_gets_no_secret(self):
+        path = os.path.join(self.daemon.tmp, "backend.env")
+        deadline = time.monotonic() + 5.0
+        while not os.path.exists(path) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        with open(path, "rb") as f:
+            names = f.read().splitlines()
+        self.assertIn(b"ASAN_OPTIONS", names, "the environment of the backend")
+        self.assertNotIn(b"SPAWND_SECRET", names)
 
 
 class Smoke(TacPlusTestCase):

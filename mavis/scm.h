@@ -14,7 +14,7 @@
 #include "misc/net.h"
 
 enum scm_token { SCM_DONE = 0, SCM_KEEPALIVE, SCM_MAY_DIE, SCM_DYING, SCM_BAD_CFG, SCM_MAX,
-    SCM_ACCEPT, SCM_UDPDATA, SCM_UDPDATA_MORE, SCM_UDPRETURN
+    SCM_ACCEPT, SCM_UDPDATA, SCM_UDPDATA_MORE, SCM_UDPRETURN, SCM_UDPUSER, SCM_SECRET,
 };
 
 struct scm_data {
@@ -54,6 +54,13 @@ struct scm_data_udp {
 
 #define SCM_UDP_DATA_MAX 4096	// the largest datagram that spawnd passes (RFC 2865 3: the largest RADIUS packet)
 
+// To a new worker, before any other message: the random secret of spawnd (the key of the DTLS cookies of tac_plus-ng).
+#define SCM_SECRET_LEN 32
+struct scm_data_secret {
+    enum scm_token type;
+    u_char secret[SCM_SECRET_LEN];
+};
+
 // To spawnd: a datagram of another client that came on the socket of a UDP client (spawnd_udp_return())
 struct scm_data_udpreturn {
     enum scm_token type;
@@ -67,6 +74,8 @@ struct scm_data_udpreturn {
 void spawnd_udp_return(struct scm_data_udpreturn *);
 // Single process: the worker ended a user (SCM_DONE).
 void spawnd_resume_listeners(void);
+// The title, and at the limit of users the listeners stop: also for a user that a worker adds (SCM_UDPUSER).
+void spawnd_users_limit(void);
 
 int scm_send_msg(int, struct scm_data *, int);
 // SCM_DONE (one user ended) and SCM_DYING. When the socket is full, they wait and a timer sends them. 0: sent or waiting, -1: spawnd is gone.
@@ -74,6 +83,8 @@ int scm_send_done(int);
 int scm_send_dying(int);
 // A full socket is not an error. 0: sent or full, -1: spawnd is gone.
 int scm_send_keepalive(int);
+// A message that must not pass the SCM_DONE that waits; spawnd reads nothing after SCM_DYING. 0: sent, 1: not sent, -1: spawnd is gone.
+int scm_send_after_waiting(int, struct scm_data *);
 // The socket to spawnd closes: forget the messages that wait, and send no more.
 void scm_spawnd_closed(void);
 // 1 after scm_send_dying(): SCM_DYING waits or is sent.
@@ -84,6 +95,7 @@ int scm_recv_msg(int, struct scm_data_accept *, size_t, int *);
 int fakescm_send_msg(int, struct scm_data *, int);
 int fakescm_recv_msg(int, struct scm_data_accept *, size_t, int *);
 void scm_main(int, char **, char **);
+const u_char *scm_secret(void);	// the SCM_SECRET_LEN bytes of the secret of spawnd, or NULL
 void scm_fatal(void);
 
 #endif				/* __SCM_H__ */

@@ -32,6 +32,7 @@ port. Workers are found through /proc (Linux) because they leave the
 master's process group with setsid(), so killpg() can't reach them.
 """
 
+import contextlib
 import errno
 import functools
 import glob
@@ -297,12 +298,13 @@ PSK_PROBE = "id = spawnd {\n\tlisten { port = 49 }\n}\nid = tac_plus-ng {\n\ttls
 
 
 def features_from_output(out):
-    """The feature set of a "tac_plus-ng -v" line: {"openssl", "openssl3", "dtls1.3", "libressl", "ares", "crypto"}.
+    """The feature set of a "tac_plus-ng -v" line: {"openssl", "openssl3", "dtls1.3", "dtls-cookie", "libressl", "ares", "crypto"}.
 
     "openssl" also covers LibreSSL builds: both print /OpenSSL or /LibreSSL
     after the version, and the EAP/TLS code is built against either.
     "openssl3": OpenSSL 3 or later (providers and property queries).
     "dtls1.3": OpenSSL 4.1 or later, the first version with DTLS 1.3.
+    "dtls-cookie": the cookie exchange of a new DTLS client (DTLSv1_listen()), which BoringSSL does not have.
     "libressl": a LibreSSL build, without SSL_CTX_set_client_hello_cb().
     "crypto": WITH_CRYPTO (MS-CHAP, MS-MPPE keys); a build with SSL can omit it.
     "curl": WITH_CURL, URLs as configuration file names.
@@ -319,6 +321,8 @@ def features_from_output(out):
             found.add("dtls1.3")
         if "/LibreSSL" in out:
             found.add("libressl")
+        if "BoringSSL" not in out:
+            found.add("dtls-cookie")
     if "/ARES" in out:
         found.add("ares")
     if "/CRYPTO" in out:
@@ -334,6 +338,7 @@ def features(program="tac_plus-ng"):
     "openssl" also means TLS and the RADIUS Message-Authenticator;
     "openssl3": OpenSSL 3 or later (providers and property queries);
     "dtls1.3": OpenSSL 4.1 or later, the first version with DTLS 1.3;
+    "dtls-cookie": the DTLS cookie exchange (DTLSv1_listen()), not in a BoringSSL build;
     "libressl": LibreSSL, without SSL_CTX_set_client_hello_cb();
     "psk" (TLS PSK) comes from a parse of PSK_PROBE;
     "ares" (c-ares) means the DNS code (WITH_DNS); "crypto" means MS-CHAP and
@@ -456,13 +461,25 @@ def proc_stat(pid):
     return fields[0], int(fields[1]), int(fields[19]), int(fields[3])
 
 
+def process_title(pid):
+    """The process title (/proc/<pid>/cmdline): b"" after the end of the process."""
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return f.read()
+    except (FileNotFoundError, ProcessLookupError):    # ProcessLookupError: reaped after the open()
+        return b""
+
+
 def sigstop(pid, timeout=5):
-    """SIGSTOP pid and wait until it is stopped (Linux)."""
+    """SIGSTOP pid and wait until it is stopped (Linux). If it does not stop in time, it gets SIGCONT."""
     os.kill(pid, signal.SIGSTOP)
     deadline = time.monotonic() + timeout
     while (proc_stat(pid) or ("gone",))[0] != "T":
         if time.monotonic() > deadline:
-            raise AssertionError("process %d did not stop: %s" % (pid, proc_stat(pid)))
+            state = proc_stat(pid)
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGCONT)
+            raise AssertionError("process %d did not stop: %s" % (pid, state))
         select.select([], [], [], 0.02)
 
 

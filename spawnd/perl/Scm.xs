@@ -48,10 +48,11 @@ scm_recvmsg (sock, type, fd, realm)
 	char *realm
     CODE:
     	struct scm_data_accept sd;
+	memset(&sd, 0, sizeof(sd));
 	RETVAL = scm_recv_msg (sock, &sd, sizeof(sd), &fd);
 	if (!RETVAL) {
     		type = sd.type;
-    		realm = sd.realm;
+    		realm = (sd.type == SCM_ACCEPT) ? sd.realm : "";	// other messages (SCM_SECRET) have no realm
 	}
     OUTPUT:
 	type

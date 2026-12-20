@@ -66,7 +66,7 @@ static void spawnd_cleanup(struct spawnd_context *ctx, int resume)
     }
     if (resume)			// a worker that ends gives back its user slots too
 	spawnd_resume_listeners();
-    set_proctitle(ACCEPT);
+    spawnd_users_limit();
 
     free(ctx);
 
@@ -109,6 +109,10 @@ int spawnd_spawn_child(pid_t * pidp)
 
     if (socketpair(PF_UNIX, SOCK_DGRAM, 0, socks)) {
 	logerr("socketpair (%s:%d)", __FILE__, __LINE__);
+	exit(EX_OSERR);
+    }
+    if (spawnd_send_secret(socks[0])) {
+	logerr("send (%s:%d)", __FILE__, __LINE__);
 	exit(EX_OSERR);
     }
 
@@ -183,7 +187,7 @@ static void recv_childmsg(struct spawnd_context *ctx, int cur)
 	case SCM_DONE:
 	    common_data.users_cur -= ((struct scm_data *) sd)->count, ctx->use -= ((struct scm_data *) sd)->count;
 	    spawnd_resume_listeners();
-	    set_proctitle(ACCEPT);
+	    spawnd_users_limit();	// the count can stay at the limit (SCM_UDPUSER)
 	    break;
 	case SCM_BAD_CFG:
 	    if (!spawnd_data.config_read) {	// no worker read this configuration: the start fails
@@ -208,6 +212,10 @@ static void recv_childmsg(struct spawnd_context *ctx, int cur)
 	    break;
 	case SCM_UDPRETURN:
 	    spawnd_udp_return(&u.udpreturn);
+	    break;
+	case SCM_UDPUSER:	// a DTLS handshake that waited, after the cookie: a user again, after its SCM_DONE
+	    common_data.users_cur += ((struct scm_data *) sd)->count, ctx->use += ((struct scm_data *) sd)->count;
+	    spawnd_users_limit();
 	    break;
 	default:
 	    logmsg("Child used unknown message type %d", (int) sd->type);

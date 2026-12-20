@@ -33,11 +33,14 @@ the openssl command); nothing is kept in the tree. Skipped without the
 openssl command or in a build without OpenSSL.
 """
 
+import contextlib
 import errno
+import functools
 import hashlib
 import hmac
 import os
 import re
+import resource
 import select
 import shlex
 import shutil
@@ -53,9 +56,11 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import (LINUX, SOURCE, DaemonTestCase, cpu_seconds, features, needs_loopback_net, needs_udp_diag, radius,
-                     sample, tacacs, tls)
-from tactest.daemon import binary, parse_only, port_block, sigstop, udp_sockets
+from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, cpu_seconds, features, needs_loopback_net, needs_udp_diag,
+                     needs_wchan, radius, sample, tacacs, tls, udp_diag_missing, wchan)
+from tactest.daemon import (alive, binary, free_udp_port, parse_only, port_block, proc_stat, process_title, sigstop,
+                            spawnd_queue, udp_sockets, unix_diag_missing)
+from test_process import DoneMessagesWaitForSpawnd, resume
 
 TACTEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest")
 
@@ -194,15 +199,30 @@ class TlsTestCase(DaemonTestCase):
         self.assertTrue(r.ok, r)
         return dict(a.split("=", 1) for a in r.args if a.startswith("tactest-"))
 
-    def assertDatagramsKeepTheConnection(self, body, datagrams):
-        """users_inc() at "last-recently-used limit" evicts the oldest context; a dropped datagram must not."""
-        d = self.start_daemon(body + "\tlast-recently-used limit = 1\n", udp=True, listen=self.LISTEN)
+    def assertDatagramsKeepTheConnection(self, body, datagrams, silent=False, debug=0):
+        """users_inc() at "last-recently-used limit" evicts the oldest context; a dropped datagram must not.
+
+        silent: the datagram also gets no reply and leaves no socket (a first fragment of a ClientHello, which would
+        get a HelloVerifyRequest or wait for its cookie without a user). Returns the daemon.
+        """
+        d = self.start_daemon(body + "\tlast-recently-used limit = 1\n", udp=True, listen=self.LISTEN, debug=debug)
         for name, datagram in datagrams:
             with self.subTest(name):
                 c = self.connect(daemon=d)
                 c.pap("alice", "alicepw")   # the answer shows that the worker has the connection
-                self.radius("radsecret", daemon=d, listener="dtls", source="127.0.0.9").send_raw(datagram)
-                self.assertFalse(c.closed(timeout=2.0), "the datagram evicted the TACACS+ connection")
+                if not silent:
+                    self.radius("radsecret", daemon=d, listener="dtls", source="127.0.0.9").send_raw(datagram)
+                    self.assertFalse(c.closed(timeout=2.0), "the datagram evicted the TACACS+ connection")
+                    continue
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:     # one sender for all checks
+                    s.bind(("127.0.0.9", free_udp_port("127.0.0.9")))
+                    s.connect((d.address, d.ports["dtls"]))
+                    s.send(datagram)
+                    self.assertFalse(c.closed(timeout=2.0), "the datagram evicted the TACACS+ connection")
+                    self.assertEqual(select.select([s], [], [], 0.5)[0], [], "a reply to the datagram")
+                    self.assertNotIn(s.getsockname(), [remote for remote, _ in udp_sockets(d.address, d.ports["dtls"])],
+                                     "a socket of the daemon for the datagram")
+        return d
 
 
 class TacacsOverTls(TlsTestCase):
@@ -1194,22 +1214,201 @@ class TlsMinVersionSniLower(TlsMinVersionSniCase):
 RADIUS_DEVICES = DEVICES.replace("key = ipkey", "key = ipkey\n\t\tradius.key = radsecret")
 
 
-class RadiusOverDtls(TlsTestCase):
+def dtls_first_hello(ca, cert, version="-dtls1_2", options=()):
+    """The first ClientHello of s_client, sent to a socket of the test that never answers."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        s.settimeout(5.0)
+        client = tls.DtlsSocket(s.getsockname(), ca, cert, version=version, options=options)
+        try:
+            return s.recv(65535)
+        finally:
+            client.close()
+
+
+def dtls_with_cookie(hello, cookie, seq=None):
+    """The ClientHello hello again, as the second message (message_seq 1), with cookie (RFC 6347 4.2.1).
+
+    seq: the record sequence number, else the one after hello.
+    """
+    body = hello[25:25 + int.from_bytes(hello[14:17], "big")]
+    at = 2 + 32 + 1 + body[34]     # version, random, session id: the cookie length follows
+    body = body[:at] + bytes([len(cookie)]) + cookie + body[at + 1 + body[at]:]
+    n = len(body).to_bytes(3, "big")
+    header = hello[13:14] + n + (1).to_bytes(2, "big") + bytes(3) + n
+    seq = int.from_bytes(hello[5:11], "big") + 1 if seq is None else seq
+    record = hello[:5] + seq.to_bytes(6, "big")
+    return record + (12 + len(body)).to_bytes(2, "big") + header + body
+
+
+def dtls_fragments(record, offsets, seq=None):
+    """The handshake message of record (one unfragmented record) in fragments that start at 0 and at offsets.
+
+    One record for each fragment, with record sequence numbers from seq (else the one of record) up.
+    """
+    body = record[25:25 + int.from_bytes(record[14:17], "big")]
+    seq = int.from_bytes(record[5:11], "big") if seq is None else seq
+    edges = [0] + list(offsets) + [len(body)]
+    out = []
+    for i in range(len(edges) - 1):
+        a, b = edges[i], edges[i + 1]
+        header = record[13:19] + a.to_bytes(3, "big") + (b - a).to_bytes(3, "big")
+        out.append(record[:5] + (seq + i).to_bytes(6, "big") + (12 + b - a).to_bytes(2, "big") + header + body[a:b])
+    return out
+
+
+def dtls_hello_record(hello, body, frag=None):
+    """hello (one unfragmented ClientHello record) with another body, or the first frag bytes of it as a fragment."""
+    n = len(body).to_bytes(3, "big")
+    frag = body if frag is None else body[:frag]
+    header = hello[13:14] + n + hello[17:19] + bytes(3) + len(frag).to_bytes(3, "big")
+    return hello[:11] + (12 + len(frag)).to_bytes(2, "big") + header + frag
+
+
+def dtls_with_extension(hello, ext_type, data):
+    """hello with one more extension."""
+    body = hello[25:25 + int.from_bytes(hello[14:17], "big")]
+    p = 2 + 32
+    p += 1 + body[p]                                    # session id
+    p += 1 + body[p]                                    # cookie
+    p += 2 + int.from_bytes(body[p:p + 2], "big")       # cipher suites
+    p += 1 + body[p]                                    # compression methods
+    ext = body[p + 2:] + ext_type.to_bytes(2, "big") + len(data).to_bytes(2, "big") + data
+    return dtls_hello_record(hello, body[:p] + len(ext).to_bytes(2, "big") + ext)
+
+
+def dtls_with_extension_data(hello, ext_type, data):
+    """hello with data as the data of its extension ext_type."""
+    body = hello[25:25 + int.from_bytes(hello[14:17], "big")]
+    p = 2 + 32
+    p += 1 + body[p]                                    # session id
+    p += 1 + body[p]                                    # cookie
+    p += 2 + int.from_bytes(body[p:p + 2], "big")       # cipher suites
+    p += 1 + body[p]                                    # compression methods
+    ext, q = b"", p + 2
+    while q < len(body):
+        n = int.from_bytes(body[q + 2:q + 4], "big")
+        t = int.from_bytes(body[q:q + 2], "big")
+        ext += body[q:q + 2] + len(data).to_bytes(2, "big") + data if t == ext_type else body[q:q + 4 + n]
+        q += 4 + n
+    return dtls_hello_record(hello, body[:p] + len(ext).to_bytes(2, "big") + ext)
+
+
+def dtls_hvr_cookie(record):
+    """The cookie of a HelloVerifyRequest record."""
+    return record[28:28 + record[27]]
+
+
+# one key share of X25519MLKEM768: a first ClientHello of DTLS 1.3 of about 1450 bytes; P-256 for the certificate in DTLS 1.2
+MLKEM_GROUPS = "X25519MLKEM768:X25519:P-256"
+
+
+AUTO_REALM = """
+	realm auto {
+		tls auto-detect = yes
+		device plainnas {
+			address = 127.0.0.10
+			radius.key = plainsecret
+		}
+		user alice {
+			password login = clear alicepw
+			password pap = login
+		}
+		ruleset {
+			rule { script { permit } }
+		}
+	}
+	device redirected {
+		address = 127.0.0.10
+		target-realm = auto
+	}
+"""
+
+
+def needs_dtls_cookie(test):
+    """A test of the cookie exchange (DTLSv1_listen()): a BoringSSL build has none, and it makes a context at once."""
+    @functools.wraps(test)
+    def run(self, *args, **kw):
+        if "dtls-cookie" not in features():
+            self.skipTest("no cookie exchange (BoringSSL)")
+        return test(self, *args, **kw)
+    return run
+
+
+class DtlsCookie:
+    """A new DTLS client starts with a cookie exchange: a forged source address gets one small reply and leaves no state."""
+
+    def client(self, d=None):
+        """A UDP socket from a test port to the DTLS listener of d (the daemon of the class): not the port of an earlier
+        handshake of the daemon."""
+        d = d or self.daemon
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(s.close)
+        s.bind(("127.0.0.1", free_udp_port("127.0.0.1")))
+        s.connect((d.address, d.ports["dtls"]))
+        return s
+
+    def replies(self, datagram, sock=None, wait=1.5):
+        """Send datagram to the DTLS listener, from sock or from a new test port; the datagrams that come back within wait seconds."""
+        s = sock or self.client()
+        try:
+            self.replied_from = s.getsockname()     # for assertNoNewUser()
+            s.send(datagram)
+            out, deadline = [], time.monotonic() + wait
+            while (left := deadline - time.monotonic()) > 0 and select.select([s], [], [], left)[0]:
+                out.append(s.recv(65535))
+            return out
+        finally:
+            if sock is None:
+                s.close()
+
+    def fragments_wait(self):
+        """A first fragment of a ClientHello waits for its cookie without a user on a listener with DTLS 1.3 (the default
+        in a build with DTLS 1.3). Else it gets the HelloVerifyRequest at once, and nothing stays."""
+        return "dtls1.3" in features()
+
+    def needs_dtls12_client(self):
+        if not tls.dtls_client_available("-dtls1_2"):
+            self.skipTest("openssl s_client has no -dtls1_2")
+
+    def assertNoNewUser(self, before):
+        """The user count of spawnd goes back to before, and no socket of the daemon stays for the client of replies().
+
+        Other tests can leave sessions: one that ends in the meantime hides a new user from the count alone.
+        Without the list of UDP sockets, the test skips after the count check.
+        """
+        missing = udp_diag_missing()
+
+        def context():
+            return not missing and self.replied_from in [
+                remote for remote, _ in udp_sockets(self.daemon.address, self.daemon.ports["dtls"])]
+
+        deadline = time.monotonic() + 3.0
+        while (self.daemon.users() > before or context()) and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertLessEqual(self.daemon.users(), before, "users of spawnd")
+        if missing:     # a handshake that waits for its cookie counts no user: only its socket shows it
+            self.skipTest("no check of the socket for the datagram: %s" % missing)
+        self.assertFalse(context(), "a socket of the daemon for the datagram")
+
+
+class RadiusOverDtls(DtlsCookie, TlsTestCase):
     """RADIUS over DTLS (RFC 7360) on a "protocol = UDP tls = yes" listener, through "openssl s_client -dtls1_2"."""
 
     UDP = True
     LISTEN = {"dtls": "protocol = UDP tls = yes aaa.protocol = radius.dtls"}
     BODY = TLS_REALM + RADIUS_DEVICES + RADSEC
+    VERSION = "-dtls1_2"    # the s_client option
 
     @classmethod
     def setUpClass(cls):
-        if not tls.dtls_client_available():
-            raise unittest.SkipTest("openssl s_client has no DTLS or no -bind")
+        if not tls.dtls_client_available(cls.VERSION):
+            raise unittest.SkipTest("openssl s_client has no %s or no -bind" % cls.VERSION)
         super().setUpClass()
 
     def dtls(self, client="certnas", source_port=None, timeout=10.0):
         sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports["dtls"]), self.ca.cert, self.certs[client],
-                              timeout=timeout, source_port=source_port)
+                              timeout=timeout, source_port=source_port, version=self.VERSION)
         return self.radius("radius/dtls", listener="dtls", sock=sock, timeout=timeout)
 
     def test_new_handshake_from_the_port_of_an_open_session_gets_no_answer(self):
@@ -1256,6 +1455,494 @@ class RadiusOverDtls(TlsTestCase):
                                             (radius.ACCT_STATUS_TYPE, struct.pack("!I", 1))])
         self.assertEqual(r.code_name, "Accounting-Response", r)
 
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    @needs_dtls_cookie
+    def test_hello_without_the_cookie_gets_one_small_reply(self):
+        """RFC 6347 4.2.1: a ClientHello without the cookie gets a HelloVerifyRequest, and nothing stays.
+
+        The worker made a context and sent its first flight (the certificate too) to a source that it did
+        not know to be real, and the context used a user slot until it timed out.
+        """
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        before = self.daemon.users()
+        out = self.replies(hello)
+        self.assertEqual([(len(r), r[13]) for r in out], [(60, 3)],
+                         "one HelloVerifyRequest of 60 bytes, the ClientHello had %d" % len(hello))
+        self.assertNoNewUser(before)
+
+    @needs_loopback_net
+    @needs_dtls_cookie
+    def test_cookie_is_for_the_address(self):
+        """The cookie of 127.0.0.1 is not valid for the same port on 127.0.0.9."""
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as a, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as b:
+            a.bind(("127.0.0.1", free_udp_port("127.0.0.1")))     # not the port of an earlier handshake
+            b.bind(("127.0.0.9", a.getsockname()[1]))
+            for s in (a, b):
+                s.connect((self.daemon.address, self.daemon.ports["dtls"]))
+            (hvr,) = self.replies(hello, a)
+            (hvr_b,) = self.replies(dtls_with_cookie(hello, dtls_hvr_cookie(hvr)), b)
+            self.assertEqual(hvr_b[13], 3, "the cookie of another address was taken")
+
+    @needs_loopback_net
+    @needs_dtls_cookie
+    def test_hello_without_the_cookie_keeps_the_least_recently_used_connection(self):
+        """A ClientHello without the cookie makes no context: at "last-recently-used limit" it evicts nothing."""
+        self.assertDatagramsKeepTheConnection(self.CONFIG, (
+            ("ClientHello", dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)),))
+
+    @needs_dtls_cookie
+    def test_cookie_is_for_the_address_and_port(self):
+        """The cookie of one port is not valid for another; with its own cookie a port gets the ServerHello."""
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        with self.client() as a, self.client() as b:
+            (hvr,) = self.replies(hello, a)
+            cookie = dtls_hvr_cookie(hvr)
+            self.assertEqual(len(cookie), 32)
+            (hvr_b,) = self.replies(dtls_with_cookie(hello, cookie), b)
+            self.assertEqual(hvr_b[13], 3, "the cookie of another port was taken")
+            self.assertNotEqual(dtls_hvr_cookie(hvr_b), cookie)
+            out = self.replies(dtls_with_cookie(hello, dtls_hvr_cookie(hvr_b)), b)
+            self.assertTrue(out, "no reply to the ClientHello with the cookie")
+            self.assertEqual((out[0][0], out[0][13]), (22, 2), "no ServerHello for the ClientHello with the cookie")
+
+    @needs_dtls_cookie
+    def test_cookie_is_for_the_local_port(self):
+        """The cookie of one listener is not valid on another port of the daemon, from the same address and port."""
+        d = self.start_daemon(self.CONFIG, listen={"dtls": self.LISTEN["dtls"], "dtls2": self.LISTEN["dtls"]}, udp=self.UDP)
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", 0))
+            replies = []
+            for port, datagram in ((d.ports["dtls"], hello), (d.ports["dtls2"], None)):
+                s.sendto(datagram or dtls_with_cookie(hello, dtls_hvr_cookie(replies[-1])), (d.address, port))
+                self.assertEqual(select.select([s], [], [], 10)[0], [s], "no reply from port %d" % port)
+                replies.append(s.recv(65535))
+            self.assertEqual(replies[1][13], 3, "the cookie of another port was taken")
+
+    def assertServerHelloAfterTheCookie(self, d, between):
+        """The first ClientHello gets the cookie; after between(), the ClientHello with it gets the ServerHello."""
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((d.address, d.ports["dtls"]))
+            s.send(hello)
+            # a new worker can take long to start; then look at once: an idle worker above "instances min" ends soon
+            self.assertEqual(select.select([s], [], [], 10.0)[0], [s], "no HelloVerifyRequest")
+            hvr = s.recv(65535)
+            between()
+            out = self.replies(dtls_with_cookie(hello, dtls_hvr_cookie(hvr)), s)
+        self.assertTrue(out, "no reply to the ClientHello with the cookie")
+        self.assertEqual((out[0][0], out[0][13]), (22, 2), "no ServerHello for the ClientHello with the cookie")
+
+    @unittest.skipUnless(LINUX, "workers through /proc")
+    @needs_dtls_cookie
+    def test_cookie_after_a_new_worker(self):
+        """spawnd starts a worker for the first ClientHello: the new worker must not keep a copy of the client socket.
+
+        The socket was not close-on-exec, so the new worker had an unread copy, connected to the client, which took
+        the ClientHello with the cookie.
+        """
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, debug=1 << 14,     # the log of each worker
+                              spawnd="\tspawn { instances min = 1 instances max = 2 users min = 1 }\n")
+        (first,) = d.workers()
+        c = self.connect(daemon=d)          # the only worker reaches "users min"
+        c.pap("alice", "alicepw")
+        new = set()
+
+        def between():      # an idle worker above "instances min" can end before the test looks: count the starts
+            self.assertEqual(workers_started(d), 2)
+            new.update(set(d.workers()) - {first})
+            # SCM_DONE after close(): the worker of the HelloVerifyRequest does not read the ClientHello with the cookie
+            self.assertTrue(wait_for(lambda: d.users() == 1, 5.0), "the socket of the client is still open")
+
+        self.assertServerHelloAfterTheCookie(d, between)
+        if not (new and new <= set(d.workers())):     # its end closes the copy of the socket
+            self.skipTest("the new worker ended before the ClientHello with the cookie: nothing checked")
+
+    @needs_dtls_cookie
+    def test_cookie_after_a_reload(self):
+        """The image of spawnd after a SIGHUP keeps the secret: the cookie of the image before stays valid.
+
+        A new secret gave a second HelloVerifyRequest, and the next ClientHello of the client then has
+        message_seq 2, which DTLSv1_listen() refuses.
+        """
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, check=False)     # the old workers end
+        self.assertServerHelloAfterTheCookie(d, d.reload)
+
+    @unittest.skipUnless(LINUX, "/proc/<pid>/environ")
+    def test_secret_is_not_in_the_environment(self):
+        """No environment holds the secret of the cookies: not that of a new worker, not that of spawnd after a reload.
+
+        A worker had SPAWND_SECRET in its environment from execve() until it cleared the value, so
+        /proc/<pid>/environ of a worker that started showed it. The wrapper writes the variable names of each worker.
+        """
+        wrapper = self.scratch_file("worker", '#!/bin/sh\nawk \'BEGIN { for (k in ENVIRON) print k }\' > "$0.env.$$"\n'
+                                    'exec %s "$@"\n' % shlex.quote(binary()))
+        os.chmod(wrapper, 0o755)
+        with mock.patch.dict(os.environ):   # spawnd gets no SPAWND_SECRET of the test runner
+            os.environ.pop("SPAWND_SECRET", None)
+            d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, check=False,  # the old workers end
+                                  spawnd='\tspawn { exec = "%s" }\n' % wrapper)
+
+        def environ(pid):
+            try:
+                with open("/proc/%d/environ" % pid, "rb") as f:
+                    return f.read()
+            except FileNotFoundError:   # an old worker that ended
+                return b""
+
+        # the first worker has its configuration: only a worker of the new image can answer the probe of d.reload()
+        with d.connect() as c:
+            self.assertTrue(c.pap("tactest-generation-0", "tactest").ok)
+        for when in ("start", "reload"):
+            if when == "reload":
+                d.reload()
+            for pid in [d.pid, *d.workers()]:
+                with self.subTest(when=when, pid=pid):
+                    names = [entry.split(b"=", 1)[0] for entry in environ(pid).split(b"\0")]
+                    self.assertNotIn(b"SPAWND_SECRET", names)
+        directory = os.path.dirname(wrapper)
+        started = [os.path.join(directory, n) for n in os.listdir(directory) if n.startswith("worker.env.")]
+        self.assertGreaterEqual(len(started), 2, "a worker of each image of spawnd")
+        for path in started:
+            with self.subTest(worker=os.path.basename(path)), open(path, "rb") as f:
+                names = set(f.read().split())
+                self.assertIn(b"PATH", names, "awk wrote the names")
+                self.assertFalse({b"SPAWND_SECRET", b"SPAWND_SECRET_FD"} & names)
+
+    @needs_loopback_net
+    def test_plain_radius_of_a_device_with_auto_detection_in_its_target_realm(self):
+        """The check of the first datagram takes the realm of the device ("target-realm"), as the context does."""
+        d = self.start_daemon(self.CONFIG + AUTO_REALM, listen={"dtls": "protocol = UDP tls = yes"}, udp=self.UDP)
+        c = self.radius("plainsecret", daemon=d, listener="dtls", source="127.0.0.10", timeout=2.0)
+        self.assertEqual(c.access_request("alice", "alicepw", message_authenticator=True).code_name, "Access-Accept")
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_plain_listener_answers_no_client_hello(self):
+        """A UDP listener without DTLS and without auto-detection sends no HelloVerifyRequest and makes no context."""
+        d = self.start_daemon(self.CONFIG, udp=True)
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((d.address, d.udp_port))
+            s.send(hello)
+            self.assertEqual(select.select([s], [], [], 1.5)[0], [], "a reply to the ClientHello")
+        self.assertEqual(d.users(), 0, "users of spawnd")
+
+    @needs_dtls_cookie
+    def test_malformed_hello_gets_nothing(self):
+        """A ClientHello that DTLSv1_listen() refuses gets no HelloVerifyRequest."""
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        body = hello[25:25 + int.from_bytes(hello[14:17], "big")]
+        p = 2 + 32
+        long_session_id = body[:p] + bytes([33]) + bytes(33) + body[p + 1 + body[p]:]
+        p += 1 + body[p]
+        p += 1 + body[p]        # the cipher suites follow
+        n = int.from_bytes(body[p:p + 2], "big")
+        no_ciphers = body[:p] + bytes(2) + body[p + 2 + n:]
+        odd_ciphers = body[:p] + (n + 1).to_bytes(2, "big") + body[p + 2:p + 2 + n] + b"\x00" + body[p + 2 + n:]
+        for name, b in (("no cipher suites", no_ciphers), ("an extension block one byte short", body[:-1]),
+                        ("a TLS version in the message", b"\x03\x03" + body[2:]), ("a session id of 33 bytes", long_session_id),
+                        ("an odd length of the cipher suites", odd_ciphers)):
+            with self.subTest(name):
+                self.assertEqual([len(r) for r in self.replies(dtls_hello_record(hello, b), wait=0.5)], [])
+        with self.subTest("a message sequence of 2"):
+            self.assertEqual([len(r) for r in self.replies(hello[:17] + (2).to_bytes(2, "big") + hello[19:], wait=0.5)], [])
+
+    @needs_dtls_cookie
+    def test_hello_record_longer_than_its_message_gets_nothing(self):
+        """A record with one byte after the ClientHello gets no HelloVerifyRequest: DTLSv1_listen() refuses it."""
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        record = dtls_hello_record(hello, hello[25:25 + int.from_bytes(hello[14:17], "big")])
+        longer = record[:11] + (len(record) - 13 + 1).to_bytes(2, "big") + record[13:] + b"\x00"
+        self.assertEqual([len(r) for r in self.replies(longer, wait=0.5)], [])
+
+    def assertFragmentsGetTheCookieFirst(self, offset):
+        """The first fragment (offset(length of the ClientHello) bytes) gets the cookie first, and no user before it.
+
+        DTLSv1_listen() takes no first ClientHello in fragments. With DTLS 1.3 on the listener, the handshake waits for
+        its cookie: OpenSSL puts the fragments together and sends the HelloVerifyRequest (SSL_OP_COOKIE_EXCHANGE). Else
+        the worker sends the HelloVerifyRequest for the first fragment, if the datagram is not shorter than it. Only the
+        ClientHello with the cookie gets the ServerHello, and it makes a user.
+        """
+        self.needs_dtls12_client()
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP)
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_2")
+        n = int.from_bytes(hello[14:17], "big")
+        seq = int.from_bytes(hello[5:11], "big")
+        first, rest = dtls_fragments(hello, (offset(n),))
+        handshakes = lambda: [remote for remote, _ in udp_sockets(d.address, d.ports["dtls"])]  # noqa: E731
+        with self.client(d) as s:
+            out = self.replies(first, s)
+            if self.fragments_wait():
+                self.assertEqual(out, [], "a reply before the ClientHello is complete")
+                self.assertTrue(wait_for(lambda: d.users() == 0 and s.getsockname() in handshakes()),
+                                "the first fragment does not wait for its cookie without a user")
+                out = self.replies(rest, s, wait=2.5)
+            elif len(first) < 60:
+                self.assertEqual(out, [], "a reply larger than the first fragment")
+                self.assertTrue(wait_for(lambda: d.users() == 0 and s.getsockname() not in handshakes()), "a context")
+                return
+            self.assertEqual([(len(r), r[13]) for r in out], [(60, 3)], "not one HelloVerifyRequest")
+            waits = self.fragments_wait()
+            self.assertTrue(wait_for(lambda: d.users() == 0 and (s.getsockname() in handshakes()) == waits),
+                            "a user before the cookie, or a context that does not wait")
+            out = self.replies(dtls_with_cookie(hello, dtls_hvr_cookie(out[0]), seq + 2), s)
+            self.assertEqual([t for t, _, _ in dtls_handshake(out[0])][:1], [2], "no ServerHello for the cookie")
+            self.assertTrue(wait_for(lambda: d.users() == 1), "no user after the cookie")
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    @needs_dtls_cookie
+    @needs_udp_diag
+    def test_hello_in_fragments_gets_the_cookie_first(self):
+        self.assertFragmentsGetTheCookieFirst(lambda n: n // 2)
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    @needs_dtls_cookie
+    @needs_udp_diag
+    def test_first_fragment_that_ends_before_the_cookie_gets_the_cookie_first(self):
+        """RFC 6347 4.2.3: a first fragment of only the version and the random also starts the handshake."""
+        self.assertFragmentsGetTheCookieFirst(lambda n: 2 + 32)
+
+    @needs_dtls_cookie
+    def test_server_hello_has_the_record_sequence_number_of_the_hello_with_the_cookie(self):
+        """RFC 6347 4.2.1, after a first ClientHello that the client sent again (record sequence number 1).
+
+        DTLSv1_listen() of OpenSSL 3.5 gives the ServerHello the number 1, as the manual says; OpenSSL 4.1 follows the RFC.
+        """
+        self.needs_dtls12_client()
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_2")
+        hello = hello[:5] + (1).to_bytes(6, "big") + hello[11:]
+        s = self.client()
+        (hvr,) = self.replies(hello, s)
+        self.assertEqual((hvr[0], hvr[13]), (22, 3), "no HelloVerifyRequest")
+        self.assertEqual(int.from_bytes(hvr[5:11], "big"), 1, "the record sequence number of the HelloVerifyRequest")
+        out = self.replies(dtls_with_cookie(hello, dtls_hvr_cookie(hvr), 2), s)
+        self.assertTrue(out and (out[0][0], out[0][3:5], out[0][13]) == (22, bytes(2), 2), "no ServerHello")
+        want = (2,) if "dtls1.3" in features() else (1, 2)     # "dtls1.3": OpenSSL 4.1 or later; OpenSSL 3.5 gives 1
+        self.assertIn(int.from_bytes(out[0][5:11], "big"), want, "the record sequence number of the ServerHello")
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    @needs_udp_diag
+    def test_first_fragment_of_a_too_short_hello_gets_nothing(self):
+        """A first fragment of a ClientHello of 41 bytes makes no context: the fields of a ClientHello need 42 bytes.
+
+        42: the version, the random, the lengths of the session id and the cookie, one cipher suite, one compression method.
+        A length in the fragment adds to it: a ClientHello of 42 bytes with a session id of 32 bytes or with two cipher
+        suites makes none. After the compression methods, 3 to 5 bytes of a ClientHello cannot hold an extension (the
+        length of the extensions and the 4-byte header of one extension): a first fragment that ends there makes none.
+        A first fragment of a ClientHello of 42 bytes waits for its cookie, or gets the HelloVerifyRequest, or in a build
+        without the cookie exchange makes a context and a user.
+        """
+        self.needs_dtls12_client()
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP)
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_2")
+        # a complete ClientHello of 42 bytes: no session id, no cookie, one cipher suite, the null compression method
+        body = hello[25:25 + 2 + 32] + b"\x00\x00" + b"\x00\x02\xc0\x2b" + b"\x01\x00"
+
+        def handshake(s):
+            return s.getsockname() in [remote for remote, _ in udp_sockets(d.address, d.ports["dtls"])]
+
+        def client():
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.addCleanup(s.close)
+            s.bind(("127.0.0.1", free_udp_port("127.0.0.1")))
+            s.connect((d.address, d.ports["dtls"]))
+            return s
+
+        short = client()
+        sid = body[:34] + b"\x20" + bytes(7)   # 42 bytes: the session id of 32 bytes does not fit
+        suites = body[:36] + b"\x00\x04" + body[38:]    # 42 bytes: the second cipher suite does not fit
+        cases = [("41 bytes", body[:41], 40), ("a session id of 32 bytes", sid, 40), ("two cipher suites", suites, 40)]
+        cases += [("%d bytes after the compression methods" % n, body + bytes(n), 42) for n in (3, 4, 5)]
+        for name, short_body, frag in cases:
+            short.send(dtls_hello_record(hello, short_body, frag=frag))     # not shorter than a HelloVerifyRequest
+            self.assertEqual(select.select([short], [], [], 1.5)[0], [], "a reply to the first fragment: " + name)
+            self.assertTrue(wait_for(lambda: d.users() == 0), "users of spawnd for a ClientHello of " + name)
+            self.assertFalse(handshake(short), "a context for a ClientHello of " + name)
+        oks = [("42 bytes", body[:42], 40), ("an empty extensions block", body + b"\x00\x00", 42),
+               ("one empty extension", body + b"\x00\x04\x00\x17\x00\x00", 42)]
+        if "dtls-cookie" not in features():
+            oks = oks[:1]   # each one makes a context and a user
+        for name, ok_body, frag in oks:
+            ok = client()
+            ok.send(dtls_hello_record(hello, ok_body, frag=frag))
+            if "dtls-cookie" not in features():
+                users, context = 1, True
+            elif self.fragments_wait():
+                users, context = 0, True
+            else:
+                users, context = 0, False
+                self.assertEqual(select.select([ok], [], [], 1.5)[0], [ok], "no HelloVerifyRequest for " + name)
+                self.assertEqual(ok.recv(65535)[13], 3, "no HelloVerifyRequest for " + name)
+            self.assertTrue(wait_for(lambda: handshake(ok) == context and d.users() == users),
+                            "a ClientHello of %s: not %d users, context %s" % (name, users, context))
+            select.select([], [], [], 1.0)   # the worker ends at once a context that it does not take
+            self.assertTrue(handshake(ok) == context and d.users() == users, "a ClientHello of %s: it changed" % name)
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    @needs_dtls_cookie
+    @needs_udp_diag
+    def test_first_fragment_with_the_cookie_of_a_too_short_hello_gets_nothing(self):
+        """A first fragment with a valid cookie makes no context if its ClientHello cannot hold the fields after the cookie."""
+        self.needs_dtls12_client()
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_2")
+        s = self.client()
+        (hvr,) = self.replies(hello, s)
+        cookie = dtls_hvr_cookie(hvr)
+        body = hello[25:25 + 2 + 32] + b"\x00" + bytes([len(cookie)]) + cookie
+        # one cipher suite and one compression method need 6 bytes after the cookie: the message has 5, after the fragment
+        short = dtls_hello_record(hello, body + b"\x00\x02\xc0\x2b\x01", frag=len(body))
+        short = short[:5] + (1).to_bytes(6, "big") + short[11:17] + b"\x00\x01" + short[19:]   # the second ClientHello
+        before = self.daemon.users()
+        self.assertEqual(self.replies(short, s), [], "a reply to the first fragment")
+        self.assertNoNewUser(before)
+
+    @needs_dtls_cookie
+    def test_dtls10_hello_gets_nothing(self):
+        """A ClientHello of DTLS 1.0 (no supported_versions) gets no HelloVerifyRequest: the listener has no DTLS 1.0.
+
+        A ClientHello of DTLS 1.2 in a record of DTLS 1.0 gets it.
+        """
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_2")
+        body = hello[25:25 + int.from_bytes(hello[14:17], "big")]
+        self.assertEqual(body[:2], b"\xfe\xfd", "not a ClientHello of DTLS 1.2")
+        self.assertEqual([len(r) for r in self.replies(dtls_hello_record(hello, b"\xfe\xff" + body[2:]), wait=0.5)], [])
+        record10 = hello[:1] + b"\xfe\xff" + hello[3:]
+        self.assertEqual([(len(r), r[13]) for r in self.replies(record10)], [(60, 3)], "no HelloVerifyRequest")
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    @needs_dtls_cookie
+    def test_hello_that_offers_dtls13_gets_a_hello_verify_request(self):
+        """A daemon without DTLS 1.3 answers a ClientHello that offers DTLS 1.3 with the HelloVerifyRequest of DTLS 1.2."""
+        if "dtls1.3" in features():
+            self.skipTest("the daemon has DTLS 1.3: the HelloRetryRequest (RadiusOverDtlsAnyVersion)")
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        hello = dtls_with_extension(hello, 43, bytes([4, 0xfe, 0xfc, 0xfe, 0xfd]))    # supported_versions
+        before = self.daemon.users()
+        self.assertEqual([(len(r), r[13]) for r in self.replies(hello)], [(60, 3)])
+        self.assertNoNewUser(before)
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_plain_radius_length_gets_no_context(self):
+        """A DTLS listener without auto-detection takes no plain RADIUS: a datagram with a RADIUS length leaves no user."""
+        before = self.daemon.users()
+        self.assertEqual([len(r) for r in self.replies(b"\x01\x00\x00\x14" + bytes(16))], [])
+        self.assertNoNewUser(before)
+
+    @needs_loopback_net
+    def test_plain_radius_length_keeps_the_least_recently_used_connection(self):
+        """A DTLS listener without auto-detection takes no plain RADIUS: at "last-recently-used limit" it evicts nothing."""
+        self.assertDatagramsKeepTheConnection(self.CONFIG, (("RADIUS length", b"\x01\x00\x00\x14" + bytes(16)),))
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_application_data_of_a_new_client_gets_nothing(self):
+        """A new DTLS client starts with a ClientHello: a record of application data gets no context and no reply."""
+        record = bytes([23, 0xfe, 0xfd, 0, 1]) + bytes(6) + (48).to_bytes(2, "big") + os.urandom(48)
+        before = self.daemon.users()
+        self.assertEqual([len(r) for r in self.replies(record)], [])
+        self.assertNoNewUser(before)
+
+    @unittest.skipUnless(LINUX, "workers through /proc")
+    @needs_dtls_cookie
+    def test_cookie_of_another_worker(self):
+        """spawnd can pass the second ClientHello to another worker: each worker takes the cookies of the others."""
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP,
+                              spawnd="\tspawn { instances min = 2 instances max = 2 }\n")
+        self.assertTrue(wait_for(lambda: len(d.workers()) == 2), "spawnd did not start two workers")   # one at a time
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        busy = [self.connect(daemon=d)]        # spawnd takes the worker with the fewest users, the first on a tie
+        busy[0].pap("alice", "alicepw")
+        (first,) = [pid for pid in d.workers() if d.users(pid) == 1]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((d.address, d.ports["dtls"]))
+            (hvr,) = self.replies(hello, s)    # second worker
+            # SCM_DONE of the second worker: before it, spawnd counts one user in each worker, and busy[1] goes to the first
+            self.assertTrue(wait_for(lambda: d.users() == 1), "spawnd did not read SCM_DONE of the HelloVerifyRequest")
+            busy.append(self.connect(daemon=d))
+            busy[1].pap("alice", "alicepw")
+            out = self.replies(dtls_with_cookie(hello, dtls_hvr_cookie(hvr)), s)    # first worker
+        self.assertTrue(out, "no reply to the ClientHello with the cookie")
+        self.assertEqual((out[0][0], out[0][13]), (22, 2), "no ServerHello for the cookie of the other worker")
+        self.assertEqual(d.users(first), 2, "the ClientHello with the cookie did not go to the first worker")
+
+    @needs_dtls_cookie
+    def test_cookie_in_a_dtls10_hello_makes_no_context(self):
+        """A ClientHello of DTLS 1.0 with a valid cookie: no reply, and no context that DTLSv1_listen() refuses."""
+        self.needs_dtls12_client()
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, debug=1 << 14)   # refusals to stderr
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_2")
+        s = self.client(d)
+        (hvr,) = self.replies(hello, s)
+        second = bytearray(dtls_with_cookie(hello, dtls_hvr_cookie(hvr)))
+        second[25:27] = b"\xfe\xff"     # client_version: DTLS 1.0
+        self.assertEqual(self.replies(bytes(second), s), [])
+        with open(d.stderr_path) as f:
+            self.assertNotIn("DTLS cookie", f.read())
+
+    @needs_dtls_cookie
+    def test_cookie_after_a_reload_to_dtls13_only(self):
+        """A DTLS 1.2 ClientHello with a valid cookie on a listener of DTLS 1.3 only: no reply, and no handshake.
+
+        The same for this ClientHello in fragments: a listener with DTLS 1.2 would give it to DTLSv1_listen().
+
+        The worker made a handshake for each valid cookie before the version check, and DTLSv1_listen() refused it.
+        """
+        if "dtls1.3" not in features():
+            self.skipTest("tac_plus-ng built without DTLS 1.3 (OpenSSL 4.1 or later)")
+        self.needs_dtls12_client()
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, check=False,  # the old workers end
+                              debug=1 << 14)    # the refusal of DTLSv1_listen() to stderr
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_2")
+        s = self.client(d)
+        (hvr,) = self.replies(hello, s)
+        d.listen["dtls"] = "protocol = UDP tls = DTLSv1.3 aaa.protocol = radius.dtls"
+        d.reload()
+        second = dtls_with_cookie(hello, dtls_hvr_cookie(hvr))
+        self.assertEqual(self.replies(second, s), [])
+        first, rest = dtls_fragments(second, (int.from_bytes(second[14:17], "big") // 2,))
+        self.assertEqual(self.replies(first, s, wait=0.5) + self.replies(rest, s), [], "a reply in fragments")
+        with open(d.stderr_path) as f:
+            self.assertNotIn("DTLS cookie", f.read())
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    @needs_loopback_net
+    @needs_dtls_cookie
+    def test_cookie_that_was_valid_at_its_receipt_after_a_slow_device_lookup(self):
+        """The cookie key changes during the device lookup: the cookie that was valid when it came is still valid.
+
+        DTLSv1_listen() checked the cookie again after the lookup, with the key of that time, and the worker refused
+        the handshake. The hook moves CLOCK_MONOTONIC of the daemon on by two periods of the key (60 s each).
+        """
+        self.needs_dtls12_client()
+        from test_radius_udp_queue import SpawndHook   # that module imports this one
+        hook = SpawndHook(self)
+        d = hook.start_daemon(self.CONFIG + Stub.module(childs=(1, 1)) + MAVIS_DEVICE, listen=self.LISTEN, udp=self.UDP,
+                              debug=1 << 14)    # the refusal of DTLSv1_listen() to stderr
+        stub = Stub(d)
+        stub.set(hosts={"127.0.0.6": "{ }"}, hold=1)    # the answer to the device lookup waits for release()
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_2")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as late:
+            for sock in (s, late):
+                sock.bind(("127.0.0.6", 0))
+                sock.connect((d.address, d.ports["dtls"]))
+            (hvr,) = self.replies(hello, s)
+            (late_hvr,) = self.replies(hello, late)
+            s.send(dtls_with_cookie(hello, dtls_hvr_cookie(hvr)))
+            self.assertTrue(wait_for(lambda: stub.count("HOST") == 1, 5.0), "no device lookup")
+            with open(hook.path("monotonic-offset"), "w") as f:
+                f.write("120")
+            self.addCleanup(os.unlink, hook.path("monotonic-offset"))
+            stub.release(1)
+            self.assertEqual(select.select([s], [], [], 5)[0], [s], "no reply after the device lookup")
+            reply = s.recv(65535)
+            self.assertEqual((reply[0], reply[13]), (22, 2), "not a ServerHello")
+            # the control: the same cookie, checked first after the clock moved on, is too old
+            again = self.replies(dtls_with_cookie(hello, dtls_hvr_cookie(late_hvr)), late)
+            self.assertEqual([(x[0], x[13]) for x in again], [(22, 3)], "the clock of the worker did not move on")
+        with open(d.stderr_path) as f:
+            self.assertNotIn("DTLS cookie", f.read())
+
     @needs_loopback_net
     def test_plain_radius_on_the_dtls_listener_gets_no_answer(self):
         """The same request that the plain UDP listener accepts."""
@@ -1267,12 +1954,1177 @@ class RadiusOverDtls(TlsTestCase):
             c.access_request("alice", "alicepw", message_authenticator=True)
 
 
+@unittest.skipUnless(LINUX, "processes through /proc")
+class DtlsCookieOfARetiredWorker(DoneMessagesWaitForSpawnd, DtlsCookie, TlsTestCase):
+    """A retired worker that sends a HelloVerifyRequest keeps no user, exits, and leaves the client to another worker."""
+
+    UDP = True
+    LISTEN = RadiusOverDtls.LISTEN
+    BODY = RadiusOverDtls.BODY
+    VERSION = "-dtls1_2"
+
+    @classmethod
+    def setUpClass(cls):
+        if not tls.dtls_client_available(cls.VERSION):
+            raise unittest.SkipTest("openssl s_client has no %s" % cls.VERSION)
+        super().setUpClass()
+
+    def to_a_retired_worker(self, datagram):
+        """Send datagram to a worker that retired and has no users: (the daemon, the worker, the socket)."""
+        # "cleanup interval": the retire tick is at 15 s, the next one is later than the end of the test
+        if unix_diag_missing():
+            self.skipTest(unix_diag_missing())
+        d, worker, conn = self.retire_while_spawnd_stopped("\tcleanup interval = 15\n", listen=self.LISTEN, udp=True)
+        sigstop(worker)
+        self.addCleanup(resume, worker)
+        conn.close()
+        os.kill(d.pid, signal.SIGCONT)
+        before = spawnd_queue(d.pid, worker)
+        s = self.client(d)
+        s.send(datagram)
+        # the stopped worker reads nothing: the datagram of spawnd waits in its socket
+        self.assertTrue(wait_for(lambda: spawnd_queue(d.pid, worker) > before, 10.0),
+                        "spawnd did not pass the datagram to the retired worker")
+        os.kill(worker, signal.SIGCONT)
+        return d, worker, s
+
+    @needs_dtls_cookie
+    def test_retired_worker_starts_no_handshake_for_a_first_fragment(self):
+        """The first fragment of a ClientHello gets the HelloVerifyRequest from a listener without DTLS 1.3. Else no
+        handshake waits in a retired worker, and the first fragment gets no reply. The worker exits."""
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        first = dtls_fragments(hello, (int.from_bytes(hello[14:17], "big") // 2,))[0]
+        d, worker, s = self.to_a_retired_worker(first)
+        if self.fragments_wait():   # no handshake waits: the worker exits well before DTLS_PENDING_SECONDS
+            self.assertEqual(select.select([s], [], [], 1.0)[0], [], "a reply of the retired worker")
+        else:
+            self.assertEqual(select.select([s], [], [], 5.0)[0], [s], "no HelloVerifyRequest")
+            self.assertEqual(s.recv(65535)[13], 3, "not a HelloVerifyRequest")
+        self.assertFalse(self.wait_exit(worker, 2.0), "the retired worker did not exit")
+
+    @needs_dtls_cookie
+    def test_retired_worker_exits_after_a_hello_verify_request(self):
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        d, worker, s = self.to_a_retired_worker(hello)
+        with s:
+            self.assertEqual(select.select([s], [], [], 5.0)[0], [s], "no HelloVerifyRequest")
+            hvr = s.recv(65535)
+            self.assertEqual((len(hvr), hvr[13]), (60, 3), "not a HelloVerifyRequest")
+            self.assertFalse(self.wait_exit(worker, 3.0), "the retired worker did not exit after the HelloVerifyRequest")
+            # the retired worker closed the client socket: the ClientHello with the cookie goes to a new worker
+            out = self.replies(dtls_with_cookie(hello, dtls_hvr_cookie(hvr)), s)
+        self.assertTrue(out, "no reply to the ClientHello with the cookie")
+        self.assertEqual((out[0][0], out[0][13]), (22, 2), "no ServerHello for the ClientHello with the cookie")
+
+
+for _name in [n for n in vars(DoneMessagesWaitForSpawnd) if n.startswith("test_")]:
+    setattr(DtlsCookieOfARetiredWorker, _name, None)  # they run in test_process
+
+
+MAVIS_DEVICE = """
+	device mavisnas {
+		address = 127.0.0.6
+		mavis backend = yes
+	}
+"""
+
+DTLS13_LISTEN = {"dtls": "protocol = UDP tls = DTLSv1.3 aaa.protocol = radius.dtls"}
+
+
+@unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+class RadiusOverDtlsAnyVersion(RadiusOverDtls):
+    """A ClientHello that offers DTLS 1.3 gets a HelloRetryRequest with the cookie (RFC 9147 5.1), and DTLS 1.3.
+
+    The client is "openssl s_client -dtls" of OpenSSL 4.1 and later: DTLS 1.2 and 1.3. The handshake waits for the
+    ClientHello with the cookie in the worker that sent the HelloRetryRequest, without a user slot.
+    """
+
+    VERSION = "-dtls"
+    PENDING_SECONDS = 5     # DTLS_PENDING_SECONDS
+    PENDING_LATE = 1.5      # the end of a handshake that waits can come this late: timer and observation
+
+    @classmethod
+    def setUpClass(cls):
+        if "dtls1.3" not in features():
+            raise unittest.SkipTest("tac_plus-ng built without DTLS 1.3 (OpenSSL 4.1 or later)")
+        if not tls.dtls_client_available("-dtls1_3"):
+            raise unittest.SkipTest("openssl s_client has no -dtls1_3")
+        super().setUpClass()
+
+    def hello13(self, version="-dtls1_3", groups="X25519"):
+        """A small first ClientHello: one key share."""
+        return dtls_first_hello(self.ca.cert, self.certs["certnas"], version, options=["-groups", groups])
+
+    def held_cookie(self, d, timeout=10.0, cert=None, keep=(), version="-dtls1_3"):
+        """A DTLS 1.3 client through a relay that holds its ClientHello with the cookie: (relay, sock, held).
+
+        The first ClientHello is not in fragments, so the handshake waits for its cookie without a user.
+        keep: earlier results of held_cookie(). Their handshakes end 5 s after the last datagram of their client, so
+        while this client starts, their relays send the first ClientHello again, and drop the replies (kept()).
+        """
+        held, offsets, first = [], set(), []
+
+        def hold(datagram, from_server):
+            if from_server:
+                return False
+            offsets.update(off for t, seq, off in dtls_handshake(datagram) if t == 1 and not seq)
+            if any(t == 1 and not seq for t, seq, _ in dtls_handshake(datagram)):
+                first.append(datagram)
+            if any(t == 1 and seq == 1 for t, seq, _ in dtls_handshake(datagram)):
+                held.append(datagram)
+                return True
+            return False
+
+        relay = LossyRelay((d.address, d.ports["dtls"]), hold)
+        relay.first = first     # the first ClientHello: sent again, it keeps the handshake that waits
+        self.addCleanup(relay.close)
+        with contextlib.ExitStack() as stack:
+            for r, _, _ in keep:    # before the start of s_client
+                stack.enter_context(self.kept(r))
+            # one key share: the ClientHello stays in one datagram
+            sock = tls.DtlsSocket(("127.0.0.1", relay.port), self.ca.cert, cert or self.certs["certnas"],
+                                  timeout=timeout, version=version, options=["-groups", "X25519"])
+            self.addCleanup(sock.close)
+            deadline = time.monotonic() + 10
+            while not held:
+                self.assertLess(time.monotonic(), deadline, "no ClientHello with the cookie")
+                time.sleep(0.05)
+        self.assertEqual(offsets, {0}, "the first ClientHello is in fragments")
+        return relay, sock, held
+
+    def release_cookie(self, d, relay, sock, held):
+        """The relay sends the ClientHello with the cookie: the handshake completes, and the client gets an Access-Accept."""
+        relay.drop = lambda datagram, from_server: False
+        for datagram in held:
+            relay.back.send(datagram)
+        r = self.radius("radius/dtls", daemon=d, listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+    @contextlib.contextmanager
+    def kept(self, relay):
+        """A relay of held_cookie() sends the first ClientHello again each second: the handshake that waits stays."""
+        drop, stop = relay.drop, threading.Event()
+        relay.drop = lambda datagram, from_server: True     # the replies, and the resends of the client
+
+        def keep():
+            while True:
+                relay.back.send(relay.first[0])
+                if stop.wait(1):
+                    return
+
+        keeper = threading.Thread(target=keep, daemon=True)
+        keeper.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            keeper.join()
+            relay.drop = drop
+
+    def skipPastTheRetirementDeadline(self, retired, margin=0.0):
+        """Skip a test that is slower than the earliest end of the handshakes that wait in a retiring worker.
+
+        retired: time.monotonic() before the worker retires. dtls_pending_end_retired() ends these handshakes at a
+        check DTLS_PENDING_SECONDS after its first check, in whole seconds of io_now: not before retired + 4 s, also
+        when their clients keep sending. margin: the time that the worker can take to read the next datagram.
+        """
+        late = time.monotonic() - retired
+        if late >= self.PENDING_SECONDS - 1 - margin:
+            self.skipTest("%.1f s after the retirement of the worker: past the earliest end of its handshakes that wait"
+                          % late)
+
+    def assertHelloRetryRequest(self, reply):
+        self.assertEqual((reply[0], reply[13]), (22, 2), "no ServerHello")
+        self.assertEqual(reply[25 + 2:25 + 34], HRR_RANDOM, "a ServerHello, not a HelloRetryRequest")
+        self.assertTrue(hrr_cookie(reply), "a HelloRetryRequest without a cookie")
+
+    def test_dtls13_only_client_gets_an_access_accept(self):
+        sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports["dtls"]), self.ca.cert, self.certs["certnas"],
+                              timeout=10.0, version="-dtls1_3")
+        r = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_handshake_is_a_user_after_the_cookie(self):
+        """spawnd counts no user for a handshake before the cookie, and one after it (SCM_UDPUSER), for one handshake.
+
+        spawnd counts the first ClientHello as a user until the worker sends SCM_DONE: the count must go to 0 first.
+        """
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP)
+        cookie = self.held_cookie(d)
+        wait_for(lambda: d.users() == 0)
+        self.assertEqual(d.users(), 0, "users of spawnd before the cookie")
+        self.release_cookie(d, *cookie)
+        wait_for(lambda: d.users() == 1)    # the Access-Accept can come before spawnd reads SCM_UDPUSER
+        self.assertEqual(d.users(), 1, "users of spawnd after the cookie")
+
+    @unittest.skipUnless(LINUX, "the process title of spawnd")
+    def test_title_of_spawnd_above_users_max(self):
+        """At "users max", the title of spawnd shows the user that SCM_UDPUSER adds, and the stopped listeners.
+
+        TCP clients took the last user slots while a handshake waited for its cookie. The title kept the count before
+        SCM_UDPUSER, and after the next SCM_DONE it said "accepting up to 0 more". The user of the handshake leaves
+        one slot for the check after the test.
+        """
+        spawnd = "\tspawn { instances min = 1 instances max = 1 users max = 2 }\n"
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, spawnd=spawnd)
+        cookie = self.held_cookie(d)
+        with contextlib.ExitStack() as stack:
+            with self.kept(cookie[0]):      # the handshake waits 5 s after the last datagram of its client
+                wait_for(lambda: d.users() == 0)
+                self.assertEqual(d.users(), 0, "users of spawnd before the cookie")
+                c = stack.enter_context(self.connect(daemon=d))
+                last = stack.enter_context(self.connect(daemon=d))
+                self.assertTrue(c.pap("alice", "alicepw").ok)
+                self.assertTrue(last.pap("alice", "alicepw").ok)    # the last user slot
+            self.release_cookie(d, *cookie)
+            wait_for(lambda: d.users() == 3)
+            self.assertEqual(d.users(), 3, "users of spawnd after SCM_UDPUSER")
+            c.close()
+            wait_for(lambda: d.users() == 2 and b"queueing new ones" in spawnd_title(d))
+            self.assertEqual((d.users(), b"queueing new ones" in spawnd_title(d)), (2, True), spawnd_title(d))
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_tcp_connection_above_users_max_is_closed(self):
+        """"overload = close" above the limit (SCM_UDPUSER): spawnd closes a new TCP connection and keeps running.
+
+        A check for a count equal to the limit lets the connection go on to the selection of a worker, which finds
+        none and stops spawnd ("BUG").
+        """
+        spawnd = "\toverload = close\n\tspawn { instances min = 1 instances max = 1 users max = 2 }\n"
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, spawnd=spawnd)
+        cookie = self.held_cookie(d)
+        with contextlib.ExitStack() as stack:
+            with self.kept(cookie[0]):      # the handshake waits 5 s after the last datagram of its client
+                wait_for(lambda: d.users() == 0)
+                c = stack.enter_context(self.connect(daemon=d))
+                last = stack.enter_context(self.connect(daemon=d))
+                self.assertTrue(c.pap("alice", "alicepw").ok)
+                self.assertTrue(last.pap("alice", "alicepw").ok)    # the last user slot
+            self.release_cookie(d, *cookie)
+            wait_for(lambda: d.users() == 3)
+            self.assertEqual(d.users(), 3, "users of spawnd after SCM_UDPUSER")
+            self.assertRejected(daemon=d)
+            self.assertTrue(alive(d.pid), "spawnd stopped")
+        wait_for(lambda: d.users() == 1)
+        with self.connect(daemon=d) as again:
+            self.assertTrue(again.pap("alice", "alicepw").ok)
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build, and the process titles")
+    def test_users_after_the_cookie_in_a_worker_that_may_die(self):
+        """spawnd reads SCM_UDPUSER after it sent SCM_MAY_DIE: the worker gives these users back with SCM_DYING.
+
+        spawnd flags a worker that has no users in its count, but handshakes that wait in the worker can become
+        users at the same time. The worker closed its socket at SCM_MAY_DIE and sent no SCM_DONE for these users,
+        so spawnd counted them until the worker ended. The hook holds SCM_MAY_DIE until both users are made.
+        """
+        if not shutil.which("ss"):
+            self.skipTest("no ss (iproute2) to see the queue of spawnd")
+        from test_radius_udp_queue import SpawndHook   # that module imports this one
+        hook = SpawndHook(self)
+        spawnd = "\tspawn { instances min = 1 instances max = 2 users min = 1 }\n"
+        d = hook.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, spawnd=spawnd, check=False)  # a worker ends
+        (first,) = d.workers()
+        cookies = []
+        for _ in range(2):
+            cookies.append(self.held_cookie(d, keep=cookies))
+            wait_for(lambda: d.users() == 0)
+            self.assertEqual(d.users(), 0, "users of spawnd before the cookie")
+        for relay, _, _ in cookies:     # the client sends nothing to the worker, and gets nothing
+            relay.drop = lambda datagram, from_server: True
+        with contextlib.ExitStack() as stack:
+            keepers = stack.enter_context(contextlib.ExitStack())
+            for relay, _, _ in cookies:     # a handshake waits 5 s after the last datagram of its client
+                keepers.enter_context(self.kept(relay))
+            c = self.connect(daemon=d)          # the first worker
+            self.assertTrue(c.pap("alice", "alicepw").ok)
+            other = stack.enter_context(self.connect(daemon=d))     # a new worker: the first one is at "users min"
+            self.assertTrue(other.pap("alice", "alicepw").ok)
+            keepers.close()     # the loop below sends the first ClientHellos again
+            self.assertEqual(len(d.workers()), 2)
+            hook.arm("pause-send-%d" % SCM_MAY_DIE)
+            c.close()                       # the first worker has no users in the count of spawnd
+            deadline = time.monotonic() + 20
+            while not os.path.exists(hook.path("paused")):
+                self.assertLess(time.monotonic(), deadline, "spawnd sent no SCM_MAY_DIE")
+                for relay, _, _ in cookies:     # a handshake waits 5 s after the last datagram of its client
+                    relay.back.send(relay.first[0])
+                time.sleep(0.5)
+            for relay, _, held in cookies:
+                relay.drop = lambda datagram, from_server: False
+                for datagram in held:
+                    relay.back.send(datagram)
+            wait_for(lambda: d.users(first) == 2, 5.0)
+            self.assertEqual(d.users(first), 2, "users of the first worker after the cookies")
+            hook.go()
+
+            def worker_title():
+                with open("/proc/%d/cmdline" % first, "rb") as f:
+                    return f.read()
+
+            # the worker read SCM_MAY_DIE, and spawnd read all that the worker sent before it and applied SCM_DYING
+            drained = wait_for(lambda: b"dying when idle" in worker_title() and not unix_receive_queue(d.pid)
+                               and d.users() == 1, 5.0)
+            self.assertIn(b"dying when idle", worker_title(), "the first worker did not read SCM_MAY_DIE")
+            self.assertEqual(d.users(), 1, "users of spawnd: only the connection to the other worker")
+            self.assertTrue(drained, "spawnd did not read all that the first worker sent")
+            for _, sock, _ in cookies:      # the first worker keeps its users
+                r = self.radius("radius/dtls", daemon=d, listener="dtls", sock=sock, timeout=10.0).access_request(
+                    "alice", "alicepw")
+                self.assertEqual(r.code_name, "Access-Accept", r)
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build, and the process titles")
+    @needs_udp_diag
+    def test_handshake_after_the_cookie_in_a_worker_that_may_die(self):
+        """A worker without users, but with a handshake that waits for its cookie, reads SCM_MAY_DIE: it sends SCM_DYING.
+
+        A user that ended found the socket to spawnd full, so its SCM_DONE waited. The worker closed its socket at
+        SCM_MAY_DIE and did not send it. The handshake kept the worker, and spawnd counted the user until the
+        worker ended. The hook holds SCM_MAY_DIE, and makes the socket of the worker full for SCM_DONE.
+        """
+        if not shutil.which("ss"):
+            self.skipTest("no ss (iproute2) to see the queue of spawnd")
+        from test_radius_udp_queue import SpawndHook   # that module imports this one
+        hook = SpawndHook(self)
+        other_ca = tls.CA(type(self).__name__ + "-may-die-ca")
+        self.addCleanup(other_ca.remove)
+        spawnd = "\tspawn { instances min = 1 instances max = 2 users min = 1 }\n"
+        d = hook.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, spawnd=spawnd, check=False)  # a worker ends
+        (first,) = d.workers()
+        refused = self.held_cookie(d, cert=other_ca.issue("certnas", "/CN=certnas.tactest"))    # a user that ends
+        waits = self.held_cookie(d, keep=[refused])
+        for relay, _, _ in (refused, waits):
+            relay.drop = lambda datagram, from_server: True
+
+        def keep(*clients):     # a handshake waits 5 s after the last datagram of its client
+            for relay, _, _ in clients:
+                relay.back.send(relay.first[0])
+
+        with contextlib.ExitStack() as stack:
+            keepers = stack.enter_context(contextlib.ExitStack())
+            for relay, _, _ in (refused, waits):
+                keepers.enter_context(self.kept(relay))
+            c = self.connect(daemon=d)          # the first worker
+            self.assertTrue(c.pap("alice", "alicepw").ok)
+            other = stack.enter_context(self.connect(daemon=d))     # a new worker: the first one is at "users min"
+            self.assertTrue(other.pap("alice", "alicepw").ok)
+            keepers.close()     # the loop below sends the first ClientHellos again
+            self.assertEqual(len(d.workers()), 2)
+            hook.arm("pause-send-%d" % SCM_MAY_DIE)
+            c.close()                       # the first worker has no users in the count of spawnd
+            deadline = time.monotonic() + 20
+            while not os.path.exists(hook.path("paused")):
+                self.assertLess(time.monotonic(), deadline, "spawnd sent no SCM_MAY_DIE")
+                keep(refused, waits)
+                time.sleep(0.5)
+            hook.arm("full-send-%d" % SCM_DONE)
+            relay, sock, held = refused
+            relay.drop = lambda datagram, from_server: False
+            for datagram in held:
+                relay.back.send(datagram)
+            deadline = time.monotonic() + 5
+            while sock.proc.poll() is None:     # the worker refuses the certificate after the cookie
+                self.assertLess(time.monotonic(), deadline, "the client of the other CA did not end")
+                keep(waits)     # not refused: after its end, its ClientHello is a new user of spawnd
+                time.sleep(0.2)
+            blocked = hook.path("full-sent-%d" % SCM_DONE)     # the hook writes the pid of the process
+            deadline = time.monotonic() + 5     # the client can end at the alert, before the worker ends the context
+            while not (d.users(first) == 0 and os.path.exists(blocked)) and time.monotonic() < deadline:
+                keep(waits)
+                time.sleep(0.2)
+            self.assertEqual(d.users(first), 0, "users of the first worker after the refused handshake")
+            self.assertTrue(os.path.exists(blocked), "no SCM_DONE found the full socket")
+            with open(blocked) as f:
+                self.assertEqual(f.read(), str(first), "SCM_DONE of another process found the full socket")
+            retired = time.monotonic()      # the worker retires at SCM_MAY_DIE
+            hook.go()
+
+            keep(waits)     # the handshake keeps the worker, and a count that is too high stays, for 5 s
+            # the worker read SCM_MAY_DIE, and spawnd read all that the worker sent before it and applied SCM_DYING
+            drained = wait_for(lambda: b"dying when idle" in process_title(first) and not unix_receive_queue(d.pid)
+                               and d.users() == 1, 3.0)
+            title, users = process_title(first), d.users()
+            os.unlink(hook.path("full-send-%d" % SCM_DONE))
+            self.skipPastTheRetirementDeadline(retired)
+            self.assertIn(b"dying when idle", title, "the first worker did not read SCM_MAY_DIE")
+            self.assertEqual(users, 1, "users of spawnd: only the connection to the other worker")
+            self.assertTrue(drained, "spawnd did not read all that the first worker sent")
+            self.skipPastTheRetirementDeadline(retired, margin=1.0)     # the release comes next
+            self.release_cookie(d, *waits)      # the first worker keeps its handshake
+
+    @unittest.skipUnless(LINUX, "the worker stopped with SIGSTOP, and its process title")
+    @needs_udp_diag
+    def test_two_users_after_the_cookie_in_one_turn_at_the_lru_limit(self):
+        """Two handshakes become users in one loop turn of the worker, at "last-recently-used limit": the limit holds.
+
+        users_inc() ended the least recently used context only at a count equal to the limit. The second user of the
+        turn found the count above it: no context ended, and the limit had no effect until the count went down.
+        """
+        d = self.start_daemon("\tlast-recently-used limit = 1\n" + self.CONFIG, listen=self.LISTEN, udp=self.UDP)
+        (worker,) = d.workers()
+        cookies = []
+        for _ in range(2):
+            cookies.append(self.held_cookie(d, keep=cookies))
+        with contextlib.ExitStack() as stack:
+            for relay, _, _ in cookies:
+                stack.enter_context(self.kept(relay))
+            c = self.connect(daemon=d)
+            self.addCleanup(c.close)
+            self.assertTrue(c.pap("alice", "alicepw").ok)   # the least recently used context
+        for relay, _, _ in cookies:     # a handshake waits 5 s after the last datagram of its client
+            relay.drop = lambda datagram, from_server: True
+            relay.back.send(relay.first[0])
+        time.sleep(0.3)
+        replies = [[], []]
+        try:
+            sigstop(worker)
+            for (relay, _, held), got in zip(cookies, replies):
+                relay.drop = lambda datagram, from_server, got=got: from_server and got.append(datagram) and False
+                for datagram in held:
+                    relay.back.send(datagram)
+            clients = {relay.back.getsockname() for relay, _, _ in cookies}
+            deadline = time.monotonic() + 5
+            while clients - {r for r, q in udp_sockets(d.address, d.ports["dtls"]) if q}:
+                self.assertLess(time.monotonic(), deadline, "the ClientHellos with the cookie are not on the sockets")
+                time.sleep(0.02)
+        finally:
+            resume(worker)
+        self.assertTrue(c.closed(5.0), "the first user went on")   # it ends after both users of the turn
+        wait_for(lambda: d.users(worker) == 1)
+        self.assertEqual(d.users(worker), 1, "users of the worker at the limit")
+
+        def server_hello(got):
+            return any(server_hellos([x]) and not cookie_request(x) for x in list(got))
+
+        wait_for(lambda: all(map(server_hello, replies)), 5.0)     # the relays read the ServerHellos in their threads
+        for got in replies:     # both handshakes went on after the cookie: both were users
+            self.assertTrue(server_hello(got), "no ServerHello")
+        self.assertEqual(d.users(worker), 1, "users of the worker after both ServerHellos")
+
+    @unittest.skipUnless(LINUX, "the process titles")
+    def test_title_of_spawnd_after_a_worker_ends_above_users_max(self):
+        """A worker ends while spawnd is above "users max" (SCM_UDPUSER): the title shows the stopped listeners.
+
+        Two workers with one slot each. The worker of the handshake has two users after the cookie, the other one has
+        one. The end of the other worker leaves spawnd at the limit, and its title said "accepting up to 0 more".
+        """
+        spawnd = "\tspawn { instances min = 2 instances max = 2 users min = 1 users max = 1 }\n"
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, spawnd=spawnd, check=False)    # a worker ends
+        wait_for(lambda: len(d.workers()) == 2)
+        cookie = self.held_cookie(d)
+        with contextlib.ExitStack() as stack:
+            with self.kept(cookie[0]):      # the handshake waits 5 s after the last datagram of its client
+                c = stack.enter_context(self.connect(daemon=d))
+                last = stack.enter_context(self.connect(daemon=d))
+                self.assertTrue(c.pap("alice", "alicepw").ok)
+                self.assertTrue(last.pap("alice", "alicepw").ok)    # the last user slot
+            self.release_cookie(d, *cookie)
+            wait_for(lambda: d.users() == 3)
+            self.assertEqual(d.users(), 3, "users of spawnd after SCM_UDPUSER")
+            counts = {pid: d.users(pid) for pid in d.workers()}
+            self.assertEqual(sorted(counts.values()), [1, 2], counts)
+            os.kill(min(counts, key=counts.get), signal.SIGKILL)
+            wait_for(lambda: d.users() == 2 and b"queueing new ones" in spawnd_title(d))
+            self.assertEqual((d.users(), b"queueing new ones" in spawnd_title(d)), (2, True), spawnd_title(d))
+
+    def test_hello_gets_a_hello_retry_request(self):
+        """A ClientHello of DTLS 1.3 only, or of DTLS 1.2 and 1.3, gets the HelloRetryRequest with the cookie."""
+        for version in ("-dtls1_3", "-dtls"):
+            with self.subTest(version):
+                hello = self.hello13(version)
+                replies = self.replies(hello, wait=0.5)
+                self.assertEqual(len(replies), 1)
+                self.assertHelloRetryRequest(replies[0])
+                self.assertLessEqual(len(replies[0]), len(hello))
+
+    def test_no_more_bytes_than_the_hello_before_the_cookie(self):
+        """Before the cookie, the bytes to the address stay at most the bytes from it, for all datagrams together.
+
+        A small ClientHello gets a HelloRetryRequest that is larger than itself. The client sends the ClientHello again
+        with new record numbers, and OpenSSL sends the HelloRetryRequest again for each one.
+        """
+        options = ["-groups", "X25519", "-ciphersuites", "TLS_AES_128_GCM_SHA256", "-no_ticket", "-sigalgs",
+                   "ECDSA+SHA256", "-noservername"]
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_3", options=options)
+        seq = int.from_bytes(hello[5:11], "big")
+        out, totals = [], []
+        with self.client() as s:
+            for i in range(8):
+                out += self.replies(hello[:5] + (seq + i).to_bytes(6, "big") + hello[11:], s, wait=0.3)
+                totals.append((sum(len(r) for r in out), (i + 1) * len(hello)))
+        self.assertTrue(out, "no HelloRetryRequest")
+        self.assertEqual([(r[13], cookie_request(r)) for r in out], [(2, True)] * len(out), [r[:32].hex() for r in out])
+        self.assertEqual([t for t in totals if t[0] > t[1]], [], "(bytes to the client, bytes from it): %s" % totals)
+        if max(len(r) for r in out) <= len(hello):
+            self.skipTest("the HelloRetryRequest is not larger than the ClientHello of these options")
+
+    @needs_udp_diag
+    def test_handshake_without_the_cookie_ends(self):
+        """A handshake that gets no ClientHello with the cookie ends after some seconds, and its socket closes."""
+        with self.client() as s:
+            s.send(self.hello13())
+            self.assertEqual(select.select([s], [], [], 5)[0], [s], "no HelloRetryRequest")
+            hrr = time.monotonic()
+            me = s.getsockname()
+
+            def waiting():
+                return me in [remote for remote, _ in udp_sockets(self.daemon.address, self.daemon.ports["dtls"])]
+
+            self.assertTrue(waiting(), "no socket for the handshake")
+            deadline = hrr + self.PENDING_SECONDS + self.PENDING_LATE
+            while waiting() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertFalse(waiting(), "the socket of the handshake is still open")
+
+    def assertHandshakeEnds(self, d, s, seconds, msg="the socket of the handshake is still open"):
+        """The socket of the worker for s closes within seconds."""
+        me = s.getsockname()
+
+        def waiting():
+            return me in [remote for remote, _ in udp_sockets(d.address, d.ports["dtls"])]
+
+        deadline = time.monotonic() + seconds
+        while waiting() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(waiting(), msg)
+
+    @needs_loopback_net
+    @needs_udp_diag
+    def test_handshake_waits_for_a_slow_device_lookup(self):
+        """The time of a handshake that waits for its cookie starts after the MAVIS backend looked up its device.
+
+        The time of the device lookup has no limit, as for other new contexts. A full table ends the oldest handshake,
+        also one whose device lookup does not end (test_full_table_of_handshakes_keeps_dtls12).
+        """
+        d = self.start_daemon(self.CONFIG + Stub.module(childs=(1, 1)) + MAVIS_DEVICE, listen=self.LISTEN, udp=self.UDP)
+        stub = Stub(d)
+        stub.set(hosts={"127.0.0.6": "{ }"}, hold=1)    # the answer to the device lookup waits for release()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.6", 0))
+            s.connect((d.address, d.ports["dtls"]))
+            s.send(self.hello13())
+            deadline = time.monotonic() + 5
+            while not stub.count("HOST") and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertEqual(stub.count("HOST"), 1, "no device lookup")
+            # 7.5 s: a time that ran during the lookup would end the handshake before the check below
+            self.assertEqual(select.select([s], [], [], self.PENDING_SECONDS + 2.5)[0], [], "a reply before the device lookup")
+            stub.release(1)
+            self.assertEqual(select.select([s], [], [], 5)[0], [s], "no HelloRetryRequest after the device lookup")
+            self.assertHelloRetryRequest(s.recv(65535))
+            time.sleep(self.PENDING_SECONDS - 1.5)
+            self.assertIn(s.getsockname(), [remote for remote, _ in udp_sockets(d.address, d.ports["dtls"])],
+                          "the handshake ended less than %d s after the device lookup" % self.PENDING_SECONDS)
+            self.assertHandshakeEnds(d, s, 5)
+
+    @needs_udp_diag
+    def test_handshake_waits_after_the_last_datagram(self):
+        """A handshake that waits for its cookie ends some seconds after the last datagram of the client, not before."""
+        hello = self.hello13()
+        with self.client() as s:
+            s.send(hello)
+            self.assertEqual(select.select([s], [], [], 5)[0], [s], "no HelloRetryRequest")
+            start = time.monotonic()
+            time.sleep(4)
+            s.send(hello)       # again: after the OpenSSL timer, which then sends nothing more
+            last = time.monotonic()
+            time.sleep(max(0.0, start + 7.5 - time.monotonic()))
+            me = s.getsockname()
+            self.assertIn(me, [remote for remote, _ in udp_sockets(self.daemon.address, self.daemon.ports["dtls"])],
+                          "the handshake ended less than %d s after the last datagram" % self.PENDING_SECONDS)
+            self.assertHandshakeEnds(self.daemon, s, last + self.PENDING_SECONDS + self.PENDING_LATE - time.monotonic())
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    @needs_loopback_net
+    @needs_udp_diag
+    def test_handshake_waits_after_a_hello_retry_request_that_waited(self):
+        """A HelloRetryRequest that waits for a full socket: the handshake waits some seconds after it is sent.
+
+        The time ran from the ClientHello: the client had less time to answer, or none.
+        """
+        from test_radius_udp_queue import SpawndHook   # that module imports this one
+        hook = SpawndHook(self)
+        d = hook.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP)
+        hello = self.hello13()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((d.address, d.ports["dtls"]))
+            hook.arm("full-write-udp")
+            s.send(hello)
+            self.assertTrue(wait_for(lambda: os.path.exists(hook.path("full-written-udp")), 5.0),
+                            "the worker wrote no HelloRetryRequest")
+            with open(hook.path("full-written-udp")) as f:
+                start = float(f.read().split()[1])     # the first write: the handshake started before it
+            time.sleep(max(0.0, start + self.PENDING_SECONDS - 1.5 - time.monotonic()))
+            os.unlink(hook.path("full-write-udp"))
+            self.assertEqual(select.select([s], [], [], 1.0)[0], [s], "no HelloRetryRequest after the socket is free")
+            sent = time.monotonic()
+            self.assertHelloRetryRequest(s.recv(65535))
+            # after the end of the time from the ClientHello, before the end of the time from the HelloRetryRequest
+            time.sleep(max(0.0, start + self.PENDING_SECONDS + self.PENDING_LATE - time.monotonic()))
+            self.assertIn(s.getsockname(), [remote for remote, _ in udp_sockets(d.address, d.ports["dtls"])],
+                          "the handshake ended less than %d s after the HelloRetryRequest" % self.PENDING_SECONDS)
+            self.assertHandshakeEnds(d, s, sent + self.PENDING_SECONDS + self.PENDING_LATE - time.monotonic())
+
+    @needs_udp_diag
+    def test_dtls_timer_does_not_move_the_end_of_a_handshake_that_waits(self):
+        """A handshake that waits for its cookie ends 5 s after the last datagram, also when OpenSSL has a timer for it.
+
+        Each DTLS timer event of the worker started the 5 s of periodics_ctx() again: the handshake ended up to the
+        timer of OpenSSL (1, 2, 4 s, and longer) after the time.
+        """
+        hello = self.hello13()
+        with self.client() as s:
+            s.send(hello)
+            self.assertEqual(select.select([s], [], [], 5)[0], [s], "no HelloRetryRequest")
+            start = time.monotonic()
+            for at in (1.5, 3.5):   # before the OpenSSL timer expires (1 s, then 2 s and 4 s after it)
+                time.sleep(max(0.0, start + at - time.monotonic()))
+                s.send(hello)
+            last = time.monotonic()
+            time.sleep(max(0.0, last + self.PENDING_SECONDS - 1 - time.monotonic()))
+            me = s.getsockname()
+            self.assertIn(me, [remote for remote, _ in udp_sockets(self.daemon.address, self.daemon.ports["dtls"])],
+                          "the handshake ended less than %d s after the last datagram" % (self.PENDING_SECONDS - 1))
+            self.assertHandshakeEnds(self.daemon, s, last + self.PENDING_SECONDS + self.PENDING_LATE - time.monotonic(),
+                                     "the handshake did not end %d s after the last datagram" % self.PENDING_SECONDS)
+
+    @needs_udp_diag
+    def test_handshake_waits_with_a_short_udp_idle_time(self):
+        """A handshake that waits for its cookie keeps its time also when the worker runs after "stateless timeout"."""
+        d = self.start_daemon("\tstateless timeout = 1\n" + self.CONFIG, listen=self.LISTEN, udp=self.UDP)
+        (worker,) = d.workers()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((d.address, d.ports["dtls"]))
+            s.send(self.hello13())
+            self.assertEqual(select.select([s], [], [], 5)[0], [s], "no HelloRetryRequest")
+            start = time.monotonic()
+            time.sleep(0.2)
+            sigstop(worker)     # the worker gets to its events after the UDP idle time
+            try:
+                time.sleep(2.5)
+            finally:
+                os.kill(worker, signal.SIGCONT)
+            time.sleep(max(0.0, start + 4 - time.monotonic()))
+            me = s.getsockname()
+            self.assertIn(me, [remote for remote, _ in udp_sockets(d.address, d.ports["dtls"])],
+                          "the handshake ended before %d s" % self.PENDING_SECONDS)
+            self.assertHandshakeEnds(d, s, self.PENDING_SECONDS + 3)
+
+    def test_handshake_of_a_retiring_worker_completes(self):
+        """A worker that retires keeps its handshakes that wait for the cookie, and exits only after them.
+
+        "retire limit = 1": the TACACS+ connection makes the worker retire, and its end leaves the worker without a
+        user. The relay keeps the ClientHello with the cookie until then, and it sends the first ClientHello again each
+        second, so that the handshake does not end after DTLS_PENDING_SECONDS. Only the worker that sent the
+        HelloRetryRequest can continue the handshake. The retiring worker also ends the handshake some seconds after the
+        retirement: a test that is slower than that skips.
+        """
+        d = self.start_daemon("\tretire limit = 1\n" + self.CONFIG, listen=self.LISTEN, udp=self.UDP,
+                              spawnd="\tspawn { instances min = 1 instances max = 1 }\n")
+        (worker,) = d.workers()
+        d.baseline.forget(worker)
+        relay, sock, held = self.held_cookie(d)
+
+        with self.kept(relay):
+            retired = time.monotonic()
+            c = self.connect(daemon=d)
+            self.assertTrue(c.pap("alice", "alicepw").ok)
+            c.close()
+            deadline = retired + self.PENDING_SECONDS - 2     # the checks below come before the end of the handshake
+            while b"0 connections left" not in process_title(worker) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.5)     # the worker would exit now without the handshake
+            running, title = alive(worker), process_title(worker)
+        self.skipPastTheRetirementDeadline(retired)
+        self.assertTrue(running, "the retiring worker exited with a handshake that waits")
+        self.assertIn(b"0 connections left, dying when idle", title, "the worker does not retire without users")
+        self.skipPastTheRetirementDeadline(retired, margin=1.0)     # the release comes next
+        self.release_cookie(d, relay, sock, held)
+
+    def test_retiring_worker_exits_while_a_client_keeps_sending(self):
+        """A client that sends its first ClientHello again and again does not keep a retiring worker running."""
+        d = self.start_daemon("\tretire limit = 1\n" + self.CONFIG, listen=self.LISTEN, udp=self.UDP,
+                              spawnd="\tspawn { instances min = 1 instances max = 1 }\n")
+        (worker,) = d.workers()
+        d.baseline.forget(worker)
+        hello = self.hello13()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((d.address, d.ports["dtls"]))
+            s.send(hello)
+            self.assertEqual(select.select([s], [], [], 5)[0], [s], "no HelloRetryRequest")
+            self.assertHelloRetryRequest(s.recv(65535))
+            retired = time.monotonic()
+            c = self.connect(daemon=d)
+            self.assertTrue(c.pap("alice", "alicepw").ok)
+            c.close()
+            start = time.monotonic()
+            while time.monotonic() < start + 2:     # the handshake that waits keeps the worker at first
+                running = alive(worker)
+                self.skipPastTheRetirementDeadline(retired)
+                self.assertTrue(running, "the retiring worker exited with a handshake that waits")
+                s.send(hello)
+                time.sleep(0.5)
+            while alive(worker) and time.monotonic() < start + self.PENDING_SECONDS + 7:   # and up to two "cleanup interval"
+                s.send(hello)
+                time.sleep(0.5)
+            self.assertFalse(alive(worker), "the retiring worker still runs")
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    @needs_udp_diag
+    def test_no_handshake_waits_in_a_worker_that_retires_at_its_scm_done(self):
+        """SCM_DONE of a first ClientHello fails: the worker retires, and the ClientHello starts no handshake that waits.
+
+        dtls_hello_check() found a worker that did not retire, and the failed SCM_DONE after it started the retirement.
+        """
+        from test_radius_udp_queue import SpawndHook   # that module imports this one
+        hook = SpawndHook(self)
+        d = hook.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, check=False)  # the worker ends
+        (worker,) = d.workers()
+        hook.arm("fail-send-%d" % SCM_DONE)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((d.address, d.ports["dtls"]))
+            s.send(self.hello13())
+            self.assertEqual(select.select([s], [], [], 2)[0], [], "a HelloRetryRequest of a worker that retires")
+            # before the time of a handshake that waits ends
+            self.assertNotIn(s.getsockname(), [remote for remote, _ in udp_sockets(d.address, d.ports["dtls"])],
+                             "a handshake waits in the worker that retires")
+        with open(hook.path("fail-sent-%d" % SCM_DONE)) as f:
+            self.assertEqual(f.read(), str(worker), "SCM_DONE of another process failed")
+        os.unlink(hook.path("fail-send-%d" % SCM_DONE))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:     # a new worker
+            s.connect((d.address, d.ports["dtls"]))
+            s.send(self.hello13())
+            self.assertEqual(select.select([s], [], [], 5)[0], [s], "no HelloRetryRequest after the retirement")
+            self.assertHelloRetryRequest(s.recv(65535))
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build, and the process title of the worker")
+    def test_worker_retires_when_spawnd_does_not_get_the_user(self):
+        """SCM_UDPUSER after the cookie is not sent: the worker refuses the handshake; after a send error it also retires.
+
+        A full socket, also one where a SCM_DONE waits, is no error. After a send error the worker kept on, and the
+        counts of spawnd were wrong. The worker that retires sends SCM_DYING, so spawnd counts none of its users.
+        """
+        self.assertUserNotSentAfterTheCookie((("a full socket", SCM_UDPUSER, "full", False),
+                                              ("a SCM_DONE that waits", SCM_DONE, "full", False),
+                                              ("a send error", SCM_UDPUSER, "fail", True)))
+
+    def test_worker_retires_when_a_scm_done_that_waits_fails(self):
+        """A SCM_DONE that waits gets a send error when SCM_UDPUSER must pass it: the worker also retires."""
+        self.assertUserNotSentAfterTheCookie((("a SCM_DONE that fails", SCM_DONE, "fail", True),))
+
+    def assertUserNotSentAfterTheCookie(self, cases):
+        """For each case (name, scm_token, "full" or "fail", retires) a handshake after the cookie that spawnd does not get."""
+        from test_radius_udp_queue import SpawndHook   # that module imports this one
+        hook = SpawndHook(self)
+        d = hook.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, check=False, debug=1 << 14)  # the worker ends
+        (worker,) = d.workers()
+
+        def title():
+            return process_title(worker) or b"ended"
+
+        c = self.connect(daemon=d)
+        self.assertTrue(c.pap("alice", "alicepw").ok)   # a user of the worker in the count of spawnd
+        late = None
+        for name, message, error, retires in cases:
+            with self.subTest(name):
+                relay, sock, held = self.held_cookie(d)
+                hook.arm("%s-send-%d" % ("full" if message == SCM_DONE else error, message))
+                with self.kept(relay):
+                    if message == SCM_DONE:     # a user ends, and its SCM_DONE waits for the socket
+                        full = hook.path("full-sent-%d" % SCM_DONE)
+                        with self.connect(daemon=d) as other:
+                            self.assertTrue(other.pap("alice", "alicepw").ok)
+                        self.assertTrue(wait_for(lambda: os.path.exists(full), 5.0), "no SCM_DONE found the full socket")
+                    if message == SCM_DONE and error == "fail":     # just after a retry: the next one is 1 s later
+                        before = os.stat(full).st_mtime_ns
+                        self.assertTrue(wait_for(lambda: os.stat(full).st_mtime_ns != before, 5.0), "no retry of SCM_DONE")
+                        hook.arm("fail-send-%d" % SCM_DONE)     # full-send-N comes first in the hook
+                        os.unlink(hook.path("full-send-%d" % SCM_DONE))
+                        retried = os.stat(full).st_mtime_ns
+                relay.drop = lambda datagram, from_server: False
+                for datagram in held:
+                    relay.back.send(datagram)
+                if message == SCM_DONE and error == "fail":     # the next retry, 1 s later, can take the error first
+                    failed = hook.path("fail-sent-%d" % SCM_DONE)
+                    self.assertTrue(wait_for(lambda: os.path.exists(failed), 5.0), "no SCM_DONE failed")
+                    if os.stat(failed).st_mtime_ns - retried > 500_000_000:
+                        late = name
+                        break
+                with self.assertRaises((TimeoutError, ConnectionError), msg="a user that spawnd does not count"):
+                    self.radius("radius/dtls", daemon=d, listener="dtls", sock=sock, timeout=3.0).access_request(
+                        "alice", "alicepw")
+                with open(hook.path("%s-sent-%d" % (error, message))) as f:
+                    self.assertEqual(f.read(), str(worker), "the message of another process")
+                os.unlink(hook.path("%s-send-%d" % (error, message)))
+                users = 0 if retires else 1     # SCM_DYING: spawnd counts no user of the worker, also not c
+                wait_for(lambda: d.users() == users and (b"dying when idle" in title()) == retires)
+                self.assertEqual((d.users(), b"dying when idle" in title()), (users, retires), title())
+        if late:
+            self.skipTest("%s: the retry timer got the send error before the promotion: nothing checked" % late)
+        c.close()
+        wait_for(lambda: title() == b"ended", 15.0)     # a retired worker exits after its last user
+        with open(d.stderr_path) as f:
+            log = f.read()
+        self.assertEqual(log.count("refused after the cookie: spawnd did not get the user"), len(cases))
+        self.assertEqual([line.split(" - ")[-1] for line in log.splitlines()
+                          if line.startswith("%d: " % worker) and "exit status" in line], ["exit status=0"])
+
+    @needs_udp_diag
+    def test_malformed_supported_versions_gets_nothing(self):
+        """A supported_versions vector that does not fill its extension, or has an odd length, makes no context.
+
+        A handshake that waits for its cookie counts no user: the socket of the client shows it.
+        """
+        hello = self.hello13()
+        for name, versions in (("a byte after the vector", bytes([2, 0xfe, 0xfc, 0])),
+                               ("odd length", bytes([3, 0xfe, 0xfc, 0xfe]))):
+            with self.subTest(name), self.client() as s:
+                before = self.daemon.users()
+                self.assertEqual(self.replies(dtls_with_extension_data(hello, 43, versions), sock=s), [])
+                self.assertNoNewUser(before)
+                self.assertNotIn(s.getsockname(), [remote for remote, _ in udp_sockets(self.daemon.address,
+                                                                                       self.daemon.ports["dtls"])],
+                                 "a handshake waits")
+
+    def test_dtls12_hello_on_a_dtls13_listener_gets_nothing(self):
+        """A listener of DTLS 1.3 only sends no HelloVerifyRequest: DTLSv1_listen() would refuse DTLS 1.2 after it."""
+        if not tls.dtls_client_available("-dtls1_2"):
+            self.skipTest("openssl s_client has no -dtls1_2")
+        d = self.start_daemon(self.CONFIG, listen=DTLS13_LISTEN, udp=self.UDP)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((d.address, d.ports["dtls"]))
+            s.send(dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_2"))
+            self.assertEqual(select.select([s], [], [], 1.5)[0], [], "a reply to DTLS 1.2")
+
+    @needs_udp_diag
+    def test_hello13_with_message_sequence_1_gets_nothing(self):
+        """A ClientHello of DTLS 1.3 only with message sequence 1 makes no handshake that waits: no reply, no socket.
+
+        Its handshake ended. A new SSL object waits for message sequence 0, so it can not continue the handshake.
+        """
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP)
+        hello = bytearray(self.hello13())
+        hello[17:19] = (1).to_bytes(2, "big")   # message_seq (RFC 9147 5.2)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((d.address, d.ports["dtls"]))
+            s.send(bytes(hello))
+            self.assertEqual(select.select([s], [], [], 1.5)[0], [], "a reply to a second ClientHello")
+            self.assertNotIn(s.getsockname(), [remote for remote, _ in udp_sockets(d.address, d.ports["dtls"])],
+                             "a handshake waits for a second ClientHello")
+
+    @needs_udp_diag
+    def test_second_hello_after_the_end_of_its_handshake_gets_nothing(self):
+        """The ClientHello with the cookie comes after its handshake ended: no reply, also for a client of DTLS 1.2 and 1.3.
+
+        The worker sent a HelloVerifyRequest to the ClientHello of "-dtls", which can not continue after it (RFC 9147 5.1).
+        """
+        for version in ("-dtls1_3", "-dtls"):
+            with self.subTest(version):
+                relay, sock, held = self.held_cookie(self.daemon, version=version)
+                self.assertHandshakeEnds(self.daemon, relay.back, self.PENDING_SECONDS + self.PENDING_LATE)
+                replies = []
+                # no resend of the client: spawnd makes a reply socket for each datagram, and the check below sees it
+                relay.drop = lambda datagram, from_server: not from_server or not replies.append(datagram)
+                for datagram in held:
+                    relay.back.send(datagram)
+                time.sleep(1.5)
+                self.assertEqual(replies, [], "a reply to the ClientHello with the cookie")
+                # a new SSL object would wait for message sequence 0 without a reply
+                self.assertNotIn(relay.back.getsockname(),
+                                 [remote for remote, _ in udp_sockets(self.daemon.address, self.daemon.ports["dtls"])],
+                                 "a handshake waits for the ClientHello with the cookie")
+
+    def test_dtls13_hello_on_a_dtls12_listener_gets_nothing(self):
+        """A listener of DTLS 1.2 only sends no HelloVerifyRequest to a ClientHello of DTLS 1.3 only.
+
+        DTLSv1_listen() would refuse the version after the cookie.
+        """
+        d = self.start_daemon(self.CONFIG, listen={"dtls": "protocol = UDP tls = DTLSv1.2 aaa.protocol = radius.dtls"},
+                              udp=self.UDP)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((d.address, d.ports["dtls"]))
+            s.send(self.hello13())
+            self.assertEqual(select.select([s], [], [], 1.5)[0], [], "a reply to DTLS 1.3")
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    @needs_loopback_net
+    @needs_udp_diag
+    def test_full_table_of_handshakes_keeps_dtls12(self):
+        """Many ClientHellos of DTLS 1.3 from other addresses fill the table of the handshakes that wait for the cookie.
+
+        Then a ClientHello of DTLS 1.2 and 1.3 gets the HelloVerifyRequest of DTLS 1.2, and no handshake takes a user
+        slot: a client of DTLS 1.2 and 1.3 gets DTLS 1.2 and its answer, and a TACACS+ client gets its answer. A
+        ClientHello that can not use DTLS 1.2 on its listener ends the oldest handshake and gets the HelloRetryRequest.
+        """
+        d = self.start_daemon(self.CONFIG + Stub.module(childs=(1, 1)) + MAVIS_DEVICE,
+                              listen=dict(self.LISTEN, dtls13=DTLS13_LISTEN["dtls"]), udp=self.UDP,
+                              spawnd="\tspawn { instances min = 1 instances max = 1 users max = 4 }\n")
+        stub = Stub(d)
+        stub.set(hosts={"127.0.0.6": "{ }"}, hold=1)    # the device lookup of 127.0.0.6 does not end
+        (worker,) = d.workers()
+        with open("/proc/%d/limits" % worker) as f:
+            nofile = int(re.search(r"^Max open files\s+(\d+)", f.read(), re.M).group(1))
+        table = min(256, nofile // 4)   # DTLS_PENDING_MAX, a quarter of the descriptors
+        need = table + 64   # a socket for each handshake, and those of the test and its clients
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft != resource.RLIM_INFINITY and soft < need:
+            if hard != resource.RLIM_INFINITY and hard < need:
+                self.skipTest("the hard descriptor limit is below %d" % need)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (need, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        hello, hello_any = self.hello13(), self.hello13("-dtls")     # s_client is slow: before the fill
+        opened, sent = [], {}   # sent: the time of the last ClientHello of each pending handshake, and that ClientHello
+        first_reply, keeper = threading.Event(), None
+
+        def keep(age):
+            """Send the ClientHello again on each handshake whose last datagram is age seconds old: it must not end."""
+            for s, (t, h) in sent.items():
+                if time.monotonic() - t >= age:
+                    s.send(h)
+                    sent[s] = (time.monotonic(), h)
+
+        try:
+            # the oldest handshake: its device lookup does not end
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            opened.append(s)
+            s.bind(("127.0.0.6", 0))
+            s.connect((d.address, d.ports["dtls"]))
+            s.send(hello)
+            deadline = time.monotonic() + 5
+            while not stub.count("HOST"):
+                self.assertLess(time.monotonic(), deadline, "no device lookup")
+                time.sleep(0.05)
+            # one ClientHello at a time: at "users max" spawnd stops to read the listener, and a burst is lost there
+            for i in range(1, table):
+                keep(self.PENDING_SECONDS / 2)
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                opened.append(s)
+                s.connect((d.address, d.ports["dtls"]))
+                s.send(hello)
+                t, deadline = time.monotonic(), time.monotonic() + 10
+                while not select.select([s], [], [], 1)[0]:    # spawnd can be slow: the others must not end meanwhile
+                    self.assertLess(time.monotonic(), deadline, "no HelloRetryRequest for ClientHello %d" % i)
+                    keep(self.PENDING_SECONDS / 2)
+                self.assertHelloRetryRequest(s.recv(65535))
+                sent[s] = (t, hello)
+            deadline = time.monotonic() + 3     # the last SCM_DONE can come after the HelloRetryRequest
+            while d.users() and time.monotonic() < deadline:
+                time.sleep(0.05)
+                keep(self.PENDING_SECONDS / 2)
+            self.assertEqual(d.users(), 0, "users of spawnd")
+            keep(0)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((d.address, d.ports["dtls"]))
+                s.send(hello_any)
+                self.assertEqual(select.select([s], [], [], 2)[0], [s], "no reply to DTLS 1.2 and 1.3")
+                self.assertEqual(s.recv(65535)[13], 3, "no HelloVerifyRequest")
+            for i, (port, h, name) in enumerate((("dtls", hello, "DTLS 1.3 only"),
+                                                 ("dtls13", hello_any, "DTLS 1.2 and 1.3 to a listener of DTLS 1.3 only"))):
+                oldest = opened[i]
+                sent.pop(oldest, None)    # the daemon closes its socket: a ClientHello again would be a new handshake
+                keep(0)
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                opened.append(s)
+                s.connect((d.address, d.ports[port]))
+                t = time.monotonic()
+                s.send(h)
+                self.assertEqual(select.select([s], [], [], 2)[0], [s], "no reply to %s" % name)
+                self.assertHelloRetryRequest(s.recv(65535))
+                sent[s] = (t, h)    # the new handshake keeps the table full up to the last client
+                self.assertHandshakeEnds(d, oldest, 2, "the oldest handshake did not end for %s" % name)
+            # the first fragment of a ClientHello of DTLS 1.2 and 1.3: its versions are not known, no HelloVerifyRequest
+            first_any = dtls_fragments(hello_any, (int.from_bytes(hello_any[14:17], "big") // 2,))[0]
+            oldest = opened[2]
+            sent.pop(oldest, None)
+            keep(0)
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            opened.append(s)
+            s.connect((d.address, d.ports["dtls"]))
+            t = time.monotonic()
+            s.send(first_any)
+            self.assertEqual(select.select([s], [], [], 1.5)[0], [], "a reply to the first fragment in a full table")
+            sent[s] = (t, first_any)
+            self.assertHandshakeEnds(d, oldest, 1, "the oldest handshake did not end for the first fragment")
+            seen = []
+
+            def capture(datagram, from_server):
+                seen.append((from_server, datagram))
+                if from_server:
+                    first_reply.set()
+                return False
+
+            def refresh():
+                """keep() up to the first reply to the last client: the start of s_client can take more than PENDING_SECONDS."""
+                while not first_reply.wait(0.2):
+                    keep(1)
+
+            keeper = threading.Thread(target=refresh, daemon=True)
+            keeper.start()
+            self.assertTrue(self.connect(daemon=d).pap("alice", "alicepw").ok)
+
+            # a client of DTLS 1.2 and 1.3 goes on with DTLS 1.2 after the HelloVerifyRequest
+            relay = LossyRelay((d.address, d.ports["dtls"]), capture)
+            self.addCleanup(relay.close)
+            sock = tls.DtlsSocket(("127.0.0.1", relay.port), self.ca.cert, self.certs["certnas"], timeout=10.0,
+                                  version="-dtls")
+            r = self.radius("radius/dtls", daemon=d, listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+            self.assertEqual(r.code_name, "Access-Accept", r)
+            first = next((x for from_server, x in seen if from_server), b"")
+            self.assertEqual(first[13:14], b"\x03", "the first reply is not a HelloVerifyRequest")
+            # DTLS 1.3 has a unified header (RFC 9147 4)
+            self.assertTrue(any(x[0] == 23 and x[1:3] == b"\xfe\xfd" for from_server, x in seen if from_server),
+                            "no application data of DTLS 1.2")
+        finally:
+            first_reply.set()
+            if keeper:
+                keeper.join()
+            for s in opened:
+                s.close()
+
+    @needs_loopback_net
+    @needs_udp_diag
+    def test_full_table_keeps_its_handshakes_for_a_client_of_no_device(self):
+        """A ClientHello of DTLS 1.3 from an address of no device, at a full table of handshakes that wait: none ends.
+
+        The oldest handshake ended before the device lookup of the new client, and the daemon then rejected that
+        client. A descriptor limit of 64 makes a table of 16 handshakes.
+        """
+        template = self.TEMPLATE.replace("address = 127.0.0.0/8", "address = 127.0.0.1/32")   # 127.0.0.77: no device
+        self.assertNotEqual(template, self.TEMPLATE)
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, template=template,
+                              preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64)))
+        (worker,) = d.workers()
+        with open("/proc/%d/limits" % worker) as f:
+            self.assertEqual(re.search(r"^Max open files\s+(\d+)", f.read(), re.M).group(1), "64")
+        hello, opened, sent = self.hello13(), [], {}
+
+        def keep():
+            """Send the ClientHello again on each handshake whose last datagram is some seconds old: it must not end."""
+            for s, t in sent.items():
+                if time.monotonic() - t >= self.PENDING_SECONDS / 2:
+                    s.send(hello)
+                    sent[s] = time.monotonic()
+
+        def handshakes():
+            return [remote for remote, _ in udp_sockets(d.address, d.ports["dtls"])]
+
+        try:
+            for i in range(16):
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                opened.append(s)
+                s.connect((d.address, d.ports["dtls"]))
+                t, deadline = time.monotonic(), time.monotonic() + 10
+                s.send(hello)
+                while not select.select([s], [], [], 1)[0]:
+                    self.assertLess(time.monotonic(), deadline, "no HelloRetryRequest for ClientHello %d" % i)
+                    keep()
+                self.assertHelloRetryRequest(s.recv(65535))
+                sent[s] = t
+            keep()
+            # the last datagram of the oldest handshake: without an end by the next client it waits PENDING_SECONDS
+            refreshed = time.monotonic()
+            opened[0].send(hello)
+            sent.pop(opened[0])
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.bind(("127.0.0.77", 0))
+                s.connect((d.address, d.ports["dtls"]))
+                s.send(hello)
+                self.assertEqual(select.select([s], [], [], 1.5)[0], [], "a reply to the client of no device")
+            self.assertIn(opened[0].getsockname(), handshakes(), "the client of no device ended the oldest handshake")
+            keep()      # the table is full: a client of a device ends the oldest handshake
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            opened.append(s)
+            s.connect((d.address, d.ports["dtls"]))
+            s.send(hello)
+            own_end = refreshed + self.PENDING_SECONDS - 0.5      # the oldest handshake must end before its own end
+            left = own_end - time.monotonic()
+            self.assertGreater(left, 0, "the test ran late: no time left to see the end of the oldest handshake")
+            self.assertEqual(select.select([s], [], [], left)[0], [s], "no reply to the client of a device")
+            self.assertHelloRetryRequest(s.recv(65535))
+            while opened[0].getsockname() in handshakes() and time.monotonic() < own_end:
+                time.sleep(0.1)
+            self.assertLess(time.monotonic(), own_end, "the table was not full, or the test ran late")
+        finally:
+            for s in opened:
+                s.close()
+
+    def test_cookie_at_users_max_in_single_process_mode(self):
+        """TCP clients take the last user slots while a handshake waits for its cookie: no user above "users max".
+
+        In single-process mode the worker counted only its descriptors before it made the handshake a user.
+        "overload = close": at the limit spawnd keeps its listeners and closes each new connection. The second
+        slot is for the check after the test, when the client can still get its handshake.
+        """
+        spawnd = "\tsingle process = yes\n\toverload = close\n\tspawn { instances min = 1 instances max = 1 users max = 2 }\n"
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, spawnd=spawnd, debug=1 << 14)
+        relay, sock, held = self.held_cookie(d, timeout=3.0)
+        with contextlib.ExitStack() as stack:
+            with self.kept(relay):      # the handshake waits 5 s after the last datagram of its client
+                c = stack.enter_context(self.connect(daemon=d))
+                last = stack.enter_context(self.connect(daemon=d))
+                self.assertTrue(c.pap("alice", "alicepw").ok)
+                self.assertTrue(last.pap("alice", "alicepw").ok)
+            relay.drop = lambda datagram, from_server: False
+            for datagram in held:
+                relay.back.send(datagram)
+            with self.assertRaises((TimeoutError, ConnectionError), msg="a user above users max"):   # an alert ends s_client
+                self.radius("radius/dtls", daemon=d, listener="dtls", sock=sock, timeout=3.0).access_request("alice", "alicepw")
+        with open(d.stderr_path) as f:
+            self.assertIn("refused after the cookie: no user slot", f.read())
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_cookie_takes_the_last_slot_in_single_process_mode(self):
+        """Single-process mode: a handshake that takes the last user slot after its cookie stops the listeners.
+
+        "overload = queue" (the default): a new TCP client waits for a slot, and its request gets the answer when a
+        slot is free. spawnd did not see the user of the handshake, so it accepted the next connection and closed it at
+        once.
+        """
+        spawnd = "\tsingle process = yes\n\tspawn { instances min = 1 instances max = 1 users max = 2 }\n"
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, spawnd=spawnd)
+        cookie = self.held_cookie(d)
+        with contextlib.ExitStack() as stack:
+            with self.kept(cookie[0]):      # the handshake waits 5 s after the last datagram of its client
+                c = stack.enter_context(self.connect(daemon=d))
+                self.assertTrue(c.pap("alice", "alicepw").ok)    # the first slot
+            self.release_cookie(d, *cookie)    # the last slot
+            self.assertEqual(d.users(), 2, "users after the cookie")
+            with self.connect(daemon=d) as waiting:
+                session = waiting.session()
+                session.send(tacacs.Packet.authen_start(user="alice", data="alicepw", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                                        version=tacacs.VERSION_ONE))
+                self.assertTrue(waiting.silent(1.0), "a reply above users max")
+                c.close()   # a slot for the connection that waits, with its request
+                reply = tacacs.AuthenReply(session.recv())
+                self.assertEqual(reply.status_name, "PASS", reply)
+
+    def test_radius11_over_dtls13_after_the_cookie(self):
+        """RADIUS/1.1 (RFC 9765) needs DTLS 1.3: the handshake after the HelloRetryRequest with the cookie."""
+        sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports["dtls"]), self.ca.cert, self.certs["certnas"],
+                              timeout=10.0, version="-dtls1_3", options=["-alpn", "radius/1.0,radius/1.1"])
+        c = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0)
+        token = os.urandom(4)   # RFC 9765 4: a Token instead of the Authenticator, User-Password in clear text
+        req = radius.Packet(radius.ACCESS_REQUEST, identifier=0, authenticator=token + bytes(12),
+                            attributes=[(radius.USER_NAME, b"alice"), (radius.USER_PASSWORD, b"alicepw")])
+        c.send_raw(req.encode())
+        r = radius.Packet.decode(c.recv_raw())
+        self.assertEqual((r.code_name, r.authenticator[:4]), ("Access-Accept", token), r)
+
+
+for _name in ("test_hello_without_the_cookie_gets_one_small_reply", "test_cookie_is_for_the_address",
+              "test_cookie_is_for_the_address_and_port", "test_cookie_is_for_the_local_port", "test_cookie_after_a_new_worker",
+              "test_cookie_after_a_reload", "test_cookie_of_another_worker", "test_hello_that_offers_dtls13_gets_a_hello_verify_request"):
+    setattr(RadiusOverDtlsAnyVersion, _name, None)     # the HelloVerifyRequest of DTLS 1.2: RadiusOverDtls
+
+
 class RadiusDtlsAutoDetect(RadiusOverDtls):
     """"tls = auto" on the UDP listener: DTLS and plain RADIUS on the same port."""
 
     LISTEN = {"dtls": "protocol = UDP tls = auto"}
 
     test_plain_radius_on_the_dtls_listener_gets_no_answer = None    # the port takes plain RADIUS too
+    test_plain_radius_length_gets_no_context = None
+    test_plain_radius_length_keeps_the_least_recently_used_connection = None
 
     @needs_loopback_net
     def test_plain_radius_on_the_same_port(self):
@@ -1293,33 +3145,33 @@ class RadiusDtlsAutoDetect(RadiusOverDtls):
 
     @needs_loopback_net
     @needs_udp_diag
-    def test_encrypted_record_without_a_handshake_gets_the_junk_answer(self):
+    def test_encrypted_record_without_a_handshake_gets_nothing(self):
         """Application data of DTLS 1.2, or a DTLS 1.3 record with the unified header: the daemon has no session for it.
 
-        accept_control_check_tls() answers with 128 zero bytes and ends the context: the client starts a new handshake.
+        Only a ClientHello starts a DTLS context: the record gets no reply, and its socket closes.
         """
-        d = self.start_daemon(self.CONFIG, udp=True, listen=self.LISTEN)
+        d = self.start_daemon(self.CONFIG + "\tlast-recently-used limit = 1\n", udp=True, listen=self.LISTEN)
         # DTLS 1.2: type, version, epoch and sequence number (8 bytes), length (RFC 6347 4.1)
         records = [("DTLS 1.2 application data", b"\x17\xfe\xfd" + bytes(8) + b"\x00\x20" + bytes(32))]
         if "dtls1.3" in features():
             records.append(("DTLS 1.3 unified header", b"\x2e" + bytes(2) + b"\x00\x20" + bytes(32)))
         for name, record in records:
             with self.subTest(name):
+                c = self.connect(daemon=d)
+                c.pap("alice", "alicepw")   # the answer shows that the worker has the connection
                 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 self.addCleanup(s.close)
                 s.bind(("127.0.0.9", 0))
                 s.connect((d.address, d.ports["dtls"]))
-                s.settimeout(5.0)
                 s.send(record)
-                try:
-                    answer = s.recv(65536)
-                except socket.timeout:
-                    answer = None
-                self.assertEqual(answer, bytes(128))
+                self.assertEqual(select.select([s], [], [], 1.5)[0], [], "a reply to the record")
                 deadline = time.monotonic() + 5.0
                 while s.getsockname() in {r for r, _ in udp_sockets(d.address, d.ports["dtls"])}:
                     self.assertLess(time.monotonic(), deadline, "the context of the record stays")
                     select.select([], [], [], 0.05)
+                # users_inc() at "last-recently-used limit" evicts the oldest context
+                self.assertFalse(c.closed(timeout=0.5), "the record evicted the TACACS+ connection")
+                c.close()
 
 
 class RadiusDtlsRealmAutoDetect(RadiusDtlsAutoDetect):
@@ -1327,6 +3179,7 @@ class RadiusDtlsRealmAutoDetect(RadiusDtlsAutoDetect):
 
     LISTEN = {"dtls": "protocol = UDP"}
     BODY = RadiusOverDtls.BODY + "\ttls auto-detect = yes\n"
+    test_plain_listener_answers_no_client_hello = None     # the realm takes DTLS on each UDP listener
 
 
 class RadiusDtlsListenerRealmAutoDetect(RadiusDtlsAutoDetect):
@@ -1334,6 +3187,7 @@ class RadiusDtlsListenerRealmAutoDetect(RadiusDtlsAutoDetect):
 
     LISTEN = {"dtls": "protocol = UDP tls = yes"}
     BODY = RadiusOverDtls.BODY + "\ttls auto-detect = yes\n"
+    test_plain_listener_answers_no_client_hello = None     # the realm takes DTLS on each UDP listener
 
 
 class RadiusDtlsRealmAutoDetectOff(RadiusOverDtls):
@@ -1438,8 +3292,19 @@ class DtlsAutoDetectWithoutContext(TlsTestCase):
     LISTEN = {"dtls": "protocol = UDP tls = auto"}
     BODY = None
 
+    @needs_udp_diag
     def test_dtls_record_keeps_the_least_recently_used_connection(self):
-        self.assertDatagramsKeepTheConnection(DEVICES + RADSEC, (("ClientHello record", b"\x16\xfe\xfd" + bytes(17)),))
+        """The first fragment of a ClientHello: with an SSL context, it is a new DTLS client.
+
+        Without one, no worker gets it: a handshake that waits for its cookie would end at once with the refusal.
+        """
+        if not tls.dtls_client_available("-dtls1_2"):
+            self.skipTest("openssl s_client has no -dtls1_2")
+        first = dtls_fragments(dtls_first_hello(self.ca.cert, self.certs["certnas"]), (100,))[0]
+        d = self.assertDatagramsKeepTheConnection(DEVICES + RADSEC, (("first fragment of a ClientHello", first),), silent=True,
+                                                  debug=1 << 14)   # the refusal to stderr
+        with open(d.stderr_path) as f:
+            self.assertNotIn("DTLS detected but realm", f.read(), "a worker got the first fragment")
 
 
 @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
@@ -1455,10 +3320,27 @@ class PskRealmWithoutCertificate(TlsTestCase):
         self.assertRefused(lambda: self.connect_tls(client=None))
 
     def test_dtls_without_psk_is_refused(self):
-        c = self.radius("radius/dtls", listener="dtls", timeout=2.0)
-        c.send_raw(b"\x16\xfe\xfd" + bytes(10))
-        with self.assertRaises(TimeoutError):
-            c.recv_raw()
+        """A ClientHello without a PSK gets the HelloVerifyRequest; the ClientHello with the cookie is refused, no reply."""
+        if not tls.dtls_client_available("-dtls1_2"):
+            self.skipTest("openssl s_client has no -dtls1_2")
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, debug=1 << 14)    # the refusal to stderr
+        hello = dtls_first_hello(self.ca.cert, self.ca.issue("nopsk", "/CN=nopsk.tactest"))
+
+        def refused():
+            with open(d.stderr_path) as f:
+                return "no TLS context for realm" in f.read()
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((d.address, d.ports["dtls"]))
+            if "dtls-cookie" in features():     # the context comes after the cookie
+                s.send(hello)
+                self.assertEqual(select.select([s], [], [], 5)[0], [s], "no HelloVerifyRequest")
+                hello = dtls_with_cookie(hello, dtls_hvr_cookie(s.recv(65535)))
+            deadline = time.monotonic() + 10
+            while not refused():    # the worker can close the socket of the client before the ClientHello comes
+                self.assertLess(time.monotonic(), deadline, "the worker did not refuse the handshake")
+                s.send(hello)
+                self.assertEqual(select.select([s], [], [], 1)[0], [], "a reply to a ClientHello without a PSK")
 
 
 class DtlsMinimumVersion(TlsTestCase):
@@ -1519,10 +3401,17 @@ class DtlsAutoDetectWithoutVersions(TlsTestCase):
     LISTEN = {"dtls": "protocol = UDP"}
     BODY = None
 
+    @needs_udp_diag
     def test_dtls10_record_keeps_the_least_recently_used_connection(self):
-        """The record version DTLS 1.0 of a ClientHello counts only next to DTLS versions."""
+        """The record version DTLS 1.0 of a ClientHello counts only next to DTLS versions.
+
+        The first fragment of a ClientHello: as DTLS, it is a new DTLS client.
+        """
+        if not tls.dtls_client_available("-dtls1_2"):
+            self.skipTest("openssl s_client has no -dtls1_2")
+        first = dtls_fragments(dtls_first_hello(self.ca.cert, self.certs["certnas"]), (100,))[0]
         self.assertDatagramsKeepTheConnection(PSK + DEVICES + RADSEC + "\ttls auto-detect = yes\n",
-                                              (("ClientHello record of DTLS 1.0", b"\x16\xfe\xff" + bytes(17)),))
+                                              (("ClientHello record of DTLS 1.0", first[:2] + b"\xff" + first[3:]),), silent=True)
 
 
 def dtls_handshake(d):
@@ -1530,9 +3419,37 @@ def dtls_handshake(d):
     p = 0
     while p + 13 <= len(d):
         body = d[p + 13:p + 13 + int.from_bytes(d[p + 11:p + 13], "big")]
-        if d[p] == 22 and len(body) >= 12:
+        if d[p] == 22 and d[p + 3:p + 5] == b"\0\0" and len(body) >= 12:     # epoch 0: not encrypted
             yield body[0], int.from_bytes(body[4:6], "big"), int.from_bytes(body[6:9], "big")
         p += 13 + len(body)
+
+
+def dtls_message(datagrams, msg_type, seq):
+    """The body of the plaintext handshake message msg_type with message_seq seq, from its fragments in datagrams.
+
+    b"" until the fragments hold each byte of the message.
+    """
+    body, have = bytearray(), bytearray()
+    for d in datagrams:
+        p = 0
+        while p + 13 <= len(d):
+            h = d[p + 13:p + 13 + int.from_bytes(d[p + 11:p + 13], "big")]
+            if d[p] == 22 and d[p + 3:p + 5] == b"\0\0" and len(h) >= 12 and h[0] == msg_type \
+                    and int.from_bytes(h[4:6], "big") == seq:
+                if not body:
+                    body = bytearray(int.from_bytes(h[1:4], "big"))
+                    have = bytearray(len(body))
+                off, n = int.from_bytes(h[6:9], "big"), int.from_bytes(h[9:12], "big")
+                body[off:off + n] = h[12:12 + n]     # RFC 6347 4.2.3
+                have[off:off + n] = b"\1" * len(h[12:12 + n])
+            p += 13 + len(h)
+    return bytes(body) if body and all(have) else b""
+
+
+HRR_RANDOM = hashlib.sha256(b"HelloRetryRequest").digest()     # RFC 8446 4.1.3
+SCM_DONE = 0        # enum scm_token in mavis/scm.h
+SCM_MAY_DIE = 2
+SCM_UDPUSER = 10
 
 
 def server_hellos(datagrams):
@@ -1860,15 +3777,20 @@ class Radius11OverDtls(TlsTestCase):
 
 
 class LossyRelay:
-    """A UDP relay to server for one client; drop(datagram, from_server) is true for a datagram to drop."""
+    """A UDP relay to server for one client; drop(datagram, from_server) is true for a datagram to drop.
 
-    def __init__(self, server, drop):
+    sent(datagram) runs after the relay sent a datagram of the client to server.
+    """
+
+    def __init__(self, server, drop, sent=None):
         self.front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.front.bind(("127.0.0.1", 0))
         self.port = self.front.getsockname()[1]
         self.back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.back.bind(("127.0.0.1", free_udp_port("127.0.0.1")))     # not a port of an earlier session of the daemon
         self.back.connect(server)
         self.drop = drop
+        self.sent = sent
         self.running = True
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -1882,6 +3804,8 @@ class LossyRelay:
                         data, client = self.front.recvfrom(65536)
                         if not self.drop(data, False):
                             self.back.send(data)
+                            if self.sent:
+                                self.sent(data)
                     else:
                         data = self.back.recv(65536)
                         if not self.drop(data, True) and client:
@@ -1917,60 +3841,495 @@ class DtlsLostDatagram(TlsTestCase):
             raise unittest.SkipTest("openssl s_client has no -dtls1_3")
         super().setUpClass()
 
-    def exchange(self, options=(), hold_second_hello=False):
+    def exchange(self, options=("-groups", "X25519"), drop_retry_request=False, lost=0.0):
         """Access-Request through a relay that drops the first DTLS 1.3 ciphertext datagram from the daemon.
 
         The relay also drops each ClientHello datagram that the client sends
-        again: OpenSSL would answer it with its flight. hold_second_hello:
-        the relay keeps the ClientHello after a HelloRetryRequest until the
-        daemon sends the HelloRetryRequest again.
+        again: OpenSSL would answer it with its flight. drop_retry_request:
+        the relay drops the first HelloRetryRequest, and lets the first
+        ClientHello through again, so that the daemon sends the
+        HelloRetryRequest again before the second ClientHello. The relay
+        holds that ClientHello for 1.5 s first: a HelloRetryRequest that
+        the daemon sends again without it comes before it. One key share
+        keeps the first ClientHello in one datagram: a ClientHello in
+        fragments makes a handshake with a timer of its own. lost: the relay
+        also drops the ciphertext datagrams of the next lost seconds.
         """
-        seen = {"dropped": 0, "hellos": set(), "fragments": set(), "held": [], "retry_requests": 0}
+        seen = {"dropped": 0, "hellos": set(), "fragments": set(), "retry_requests": 0, "offsets": set(), "lost": [],
+                "order": [], "held": None}
+
+        def release(d):
+            """The first ClientHello that the client sent again, after the time without a HelloRetryRequest."""
+            seen["order"].append("hello again")
+            seen["held"] = "released"
+            relay.back.send(d)
 
         def drop(d, from_server):
             if from_server:
                 if any(t == 2 and seq == 0 and offset == 0 for t, seq, offset in dtls_handshake(d)):
                     seen["retry_requests"] += 1
-                    if seen["held"] is not None and seen["retry_requests"] == 2:
-                        for h in seen["held"]:
-                            relay.back.send(h)
-                        seen["held"] = None
+                    seen["order"].append("retry request")
+                    if drop_retry_request and seen["retry_requests"] == 1 and cookie_request(d):
+                        return True
                 # unified header 001xxxxx (RFC 9147 4): EncryptedExtensions and on
-                if seen["dropped"] or d[0] & 0xe0 != 0x20:
+                if d[0] & 0xe0 != 0x20 or (seen["lost"] and time.monotonic() - seen["lost"][0] >= lost):
                     return False
+                seen["lost"].append(time.monotonic())
                 seen["dropped"] += 1
                 return True
             hello = [seq for t, seq, _ in dtls_handshake(d) if t == 1]
             if not hello:
                 return False
+            seen["offsets"].update(off for t, seq, off in dtls_handshake(d) if t == 1 and not seq)
+            again = drop_retry_request and hello == [0]     # the first ClientHello, for the lost HelloRetryRequest
             if d[13:] in seen["fragments"]:     # the same fragment, with another record sequence number
-                return True
+                if not again or seen["held"] == "holds":
+                    return True
+                if not seen["held"]:
+                    seen["held"] = "holds"
+                    threading.Timer(1.5, release, (d,)).start()
+                    return True
+                seen["order"].append("hello again")
             seen["fragments"].add(d[13:])
             seen["hellos"].update(hello)
-            if hold_second_hello and hello[0] == 1 and seen["held"] is not None:
-                seen["held"].append(d)
-                return True
             return False
 
         relay = LossyRelay((self.daemon.address, self.daemon.ports["dtls"]), drop)
         self.addCleanup(relay.close)
         sock = tls.DtlsSocket(("127.0.0.1", relay.port), self.ca.cert, self.certs["certnas"], timeout=10.0,
-                              version="-dtls1_3", options=options)
+                              version="-dtls1_3", options=list(options))
         r = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
         self.assertEqual(r.code_name, "Access-Accept", r)
-        self.assertEqual(seen["dropped"], 1)
+        if not lost:
+            self.assertEqual(seen["dropped"], 1)
+        self.assertEqual(seen["offsets"], {0}, "the first ClientHello is in fragments")
         return seen
 
     def test_lost_datagram_of_the_encrypted_server_flight(self):
         self.exchange()
 
+    @needs_dtls_cookie
+    def test_lost_flight_and_its_first_resend_after_the_cookie(self):
+        """After the cookie the address of the client is verified: the DTLS timer sends the flight again more than once.
+
+        The relay drops the encrypted flight of the daemon and its first resend, and the client sends nothing. For an
+        address that is not verified, the daemon sends a flight again at most once for each datagram of the client.
+        """
+        seen = self.exchange(lost=1.5)
+        self.assertGreater(seen["lost"][-1] - seen["lost"][0], 0.5, "the relay dropped no resend of the flight")
+
     def test_lost_datagram_after_a_hello_retry_request(self):
-        """The timer sends the HelloRetryRequest again before the second ClientHello: the next flight gets its own retry."""
-        seen = self.exchange(["-groups", "secp384r1:secp256r1"], hold_second_hello=True)
-        if seen["hellos"] == {0}:
+        """The HelloRetryRequest goes again before the second ClientHello: the next flight gets its own retry.
+
+        The relay drops the first HelloRetryRequest. The client sends its first ClientHello again, and the daemon
+        answers it with the HelloRetryRequest: the worker has no timer of its own for a handshake that waits.
+        """
+        seen = self.exchange(drop_retry_request=True)
+        if seen["hellos"] == {0} and "dtls-cookie" not in features():   # with the cookie, each handshake has one
             self.skipTest("no HelloRetryRequest: the server groups of the OpenSSL configuration take P-384 first")
         self.assertEqual(seen["hellos"], {0, 1})
-        self.assertIsNone(seen["held"], "the HelloRetryRequest did not come again")
+        self.assertGreaterEqual(seen["retry_requests"], 2, "the HelloRetryRequest did not come again")
+        order = seen["order"]
+        second = [i for i, event in enumerate(order) if event == "retry request"][1]
+        self.assertIn("hello again", order[:second], "the HelloRetryRequest came again before the ClientHello: %s" % order)
+
+
+def hrr_cookie(d):
+    """The cookie of the HelloRetryRequest datagram d (RFC 8446 4.2.2), or None.
+
+    d must be one record with one unfragmented message, and the extensions must fill the message.
+    """
+    p = 25 + 2 + 32
+    end = 25 + int.from_bytes(d[14:17], "big")     # 25: the record header and the handshake header
+    if len(d) <= p or d[19:22] != bytes(3) or d[14:17] != d[22:25] or end != len(d) \
+            or 13 + int.from_bytes(d[11:13], "big") != len(d):
+        return None
+    p += 1 + d[p] + 2 + 1       # session id, cipher suite, compression method
+    if p + 2 + int.from_bytes(d[p:p + 2], "big") != end:
+        return None
+    p += 2
+    cookie = None
+    while p + 4 <= end:
+        size = int.from_bytes(d[p + 2:p + 4], "big")
+        if p + 4 + size > end:
+            return None
+        if int.from_bytes(d[p:p + 2], "big") == 44:     # opaque cookie<1..2^16-1>
+            if not 3 <= size == 2 + int.from_bytes(d[p + 4:p + 6], "big"):
+                return None
+            cookie = d[p + 6:p + 4 + size]
+        p += 4 + size
+    return cookie if p == end else None
+
+
+def wait_for(check, seconds=3.0):
+    """Poll check() until it is true or the time is up. Returns the last result of check()."""
+    deadline = time.monotonic() + seconds
+    while not (result := check()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return result
+
+
+def workers_started(d):
+    """The number of worker starts of daemon d: each worker logs its version once."""
+    with open(d.stderr_path) as f:
+        return sum(" initialized" in line for line in f)
+
+
+def spawnd_title(d):
+    """The process title of spawnd (Linux). setproctitle() writes it in place, so a read can see it half written."""
+    for _ in range(100):
+        with open("/proc/%d/cmdline" % d.pid, "rb") as f:
+            t = f.read()
+        if b" connection" in t:
+            return t
+        time.sleep(0.01)
+    raise AssertionError("no user count in the title of spawnd")
+
+
+def request_cookie(d):
+    """The cookie of datagram d, if d is one HelloVerifyRequest, or one HelloRetryRequest (the random of RFC 8446 4.1.3)
+    with a cookie; else None."""
+    if len(d) < 25 + 34 or d[0] != 22:
+        return None
+    if d[13] == 3:
+        one = 13 + int.from_bytes(d[11:13], "big") == len(d) == 25 + int.from_bytes(d[14:17], "big") == 28 + d[27]
+        return dtls_hvr_cookie(d) if one and d[14:17] == d[22:25] else None
+    return hrr_cookie(d) if d[13] == 2 and d[25 + 2:25 + 34] == HRR_RANDOM else None
+
+
+def cookie_request(d):
+    """Datagram d is one HelloVerifyRequest, or one HelloRetryRequest with a cookie."""
+    return request_cookie(d) is not None
+
+
+class DtlsHelloInFragments(DtlsCookie, TlsTestCase):
+    """A first ClientHello in more than one datagram: the handshake starts, and the cookie comes before the server flight.
+
+    The worker dropped each fragment (DTLSv1_listen() takes no first ClientHello in fragments), so
+    the client got no answer. A DTLS 1.3 ClientHello with the X25519MLKEM768
+    key share is two datagrams at a path MTU of 1280, over IPv6 on Ethernet,
+    and when the client offers DTLS 1.2 too.
+    """
+
+    UDP = True
+    LISTEN = RadiusOverDtls.LISTEN
+    BODY = RadiusOverDtls.BODY
+
+    @classmethod
+    def setUpClass(cls):
+        if not tls.dtls_client_available("-dtls1_2"):
+            raise unittest.SkipTest("openssl s_client has no -dtls1_2 or no -bind")
+        super().setUpClass()
+
+    def needs_dtls13(self):
+        if "dtls1.3" not in features():
+            self.skipTest("tac_plus-ng built without DTLS 1.3 (OpenSSL 4.1 or later)")
+        if not tls.dtls_client_available("-dtls1_3"):
+            self.skipTest("openssl s_client has no -dtls1_3")
+
+    def needs_mlkem(self):
+        """MLKEM_GROUPS: the client must know X25519MLKEM768 (OpenSSL 3.5 and later, not "no-ml-kem")."""
+        if not tls.client_has_group("X25519MLKEM768"):
+            self.skipTest("openssl s_client has no group X25519MLKEM768")
+
+    def login(self, version, options, stopped=False, d=None):
+        """Access-Request through a relay that keeps the datagrams: the reply code, and [(from the daemon, datagram)].
+
+        stopped: spawnd is stopped until the relay has sent a fragment of the first ClientHello after the first one.
+        The relay then drops a resend of the first ClientHello.
+        """
+        d = d or self.daemon
+        seen, sent, first = [], threading.Event(), set()
+
+        def keep(data, from_server):
+            if stopped and not from_server:     # the daemon must use the fragments that spawnd held, not a resend
+                fragments = {off for t, seq, off in dtls_handshake(data) if t == 1 and not seq}
+                if fragments and fragments <= first:
+                    return True
+                first.update(fragments)
+            seen.append((from_server, data))
+            return False
+
+        def forwarded(data):
+            if any(t == 1 and not seq and off for t, seq, off in dtls_handshake(data)):
+                sent.set()
+
+        relay = LossyRelay((d.address, d.ports["dtls"]), keep, forwarded)
+        self.addCleanup(relay.close)
+        try:
+            if stopped:
+                sigstop(d.pid)
+            sock = tls.DtlsSocket(("127.0.0.1", relay.port), self.ca.cert, self.certs["certnas"], timeout=10.0,
+                                  version=version, options=options)
+            self.addCleanup(sock.close)
+            if stopped:
+                self.assertTrue(sent.wait(5), "the client sent no second fragment")
+        finally:
+            if stopped:
+                os.kill(d.pid, signal.SIGCONT)
+        try:
+            r = self.radius("radius/dtls", daemon=d, listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+            code = r.code_name
+        except (TimeoutError, ConnectionError) as e:
+            code = repr(e)[:300]
+        return code, list(seen)
+
+    def assertCookieFirst(self, seen):
+        """The first ClientHello is in fragments, and the daemon sends only its cookie before the ClientHello with it.
+
+        Before the cookie, the daemon sends no more bytes than it gets.
+        """
+        offsets = {off for from_server, d in seen if not from_server for t, seq, off in dtls_handshake(d) if t == 1 and not seq}
+        self.assertIn(0, offsets, "no start of the first ClientHello")
+        self.assertGreater(max(offsets), 0, "the first ClientHello is not in fragments")
+        sent, got, cookies, client = 0, 0, set(), []
+        for from_server, d in seen:     # up to the datagram that completes the second ClientHello, with the cookie
+            if not from_server:
+                got += len(d)
+                client.append(d)
+                if any(c in dtls_message(client, 1, 1) for c in cookies):
+                    break
+                continue
+            self.assertTrue(cookie_request(d), d[:32].hex())
+            cookies.add(request_cookie(d))
+            sent += len(d)
+            self.assertLessEqual(sent, got, "bytes to the client before the cookie")
+        else:
+            self.fail("no ClientHello with the cookie")
+        self.assertTrue(cookies, "no cookie from the daemon")
+
+    @needs_dtls_cookie
+    def test_dtls12_hello_in_two_datagrams(self):
+        """-mtu 256 (the lowest of s_client) and all cipher suites: the ClientHello of DTLS 1.2 is two datagrams."""
+        code, seen = self.login("-dtls1_2", ["-mtu", "256", "-cipher", "ALL"])
+        self.assertEqual(code, "Access-Accept", self.daemon.stderr_tail())
+        self.assertCookieFirst(seen)
+
+    @unittest.skipUnless(LINUX, "sigstop() waits for the stop through /proc")
+    @needs_dtls_cookie
+    def test_dtls12_hello_in_two_datagrams_while_spawnd_is_stopped(self):
+        """spawnd reads both fragments from the listener: the second one alone starts no handshake."""
+        code, seen = self.login("-dtls1_2", ["-mtu", "256", "-cipher", "ALL"], stopped=True)
+        self.assertEqual(code, "Access-Accept", self.daemon.stderr_tail())
+        self.assertCookieFirst(seen)
+
+    @needs_dtls_cookie
+    def test_dtls13_hello_in_two_datagrams(self):
+        """The key share of X25519MLKEM768 at a path MTU of 1280."""
+        self.needs_dtls13()
+        self.needs_mlkem()
+        code, seen = self.login("-dtls1_3", ["-mtu", "1280", "-groups", MLKEM_GROUPS])
+        self.assertEqual(code, "Access-Accept", self.daemon.stderr_tail())
+        self.assertCookieFirst(seen)
+
+    @needs_dtls_cookie
+    def test_dtls_any_version_hello_in_two_datagrams(self):
+        """"-dtls" offers DTLS 1.2 and 1.3: with the key share of X25519MLKEM768 the ClientHello is two datagrams at MTU 1500."""
+        self.needs_dtls13()
+        self.needs_mlkem()
+        code, seen = self.login("-dtls", ["-mtu", "1500", "-groups", MLKEM_GROUPS])
+        self.assertEqual(code, "Access-Accept", self.daemon.stderr_tail())
+        self.assertCookieFirst(seen)
+        first = next(x for from_server, x in seen if from_server)
+        self.assertEqual((first[13], cookie_request(first)), (2, True), "no HelloRetryRequest")
+        # the Access-Accept in a DTLS 1.3 record: the unified header (RFC 9147 4), not a record of DTLS 1.2
+        self.assertTrue(any(x[0] & 0xe0 == 0x20 for from_server, x in seen if from_server), "no record of DTLS 1.3")
+        self.assertFalse(any(x[0] == 23 for from_server, x in seen if from_server), "application data of DTLS 1.2")
+
+    @needs_dtls_cookie
+    def test_fragments_out_of_order(self):
+        """Three fragments, the last one before the middle one, get one HelloVerifyRequest; the cookie in fragments too."""
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_2")
+        n = int.from_bytes(hello[14:17], "big")
+        seq = int.from_bytes(hello[5:11], "big")
+        a, b, c = dtls_fragments(hello, (n // 3, 2 * n // 3))
+        with self.client() as s:
+            if not self.fragments_wait():     # the HelloVerifyRequest for the first fragment, and nothing stays
+                out = self.replies(a, s, wait=0.5)
+                self.assertEqual([(len(r), r[13]) for r in out], [(60, 3)], "not one HelloVerifyRequest")
+                self.assertEqual(self.replies(c, s, wait=0.5) + self.replies(b, s, wait=0.5), [], "a later fragment")
+                out = self.replies(dtls_with_cookie(hello, dtls_hvr_cookie(out[0]), seq + 3), s)
+                types = [t for d in out for t, _, _ in dtls_handshake(d)]
+                self.assertEqual(types[:2], [2, 11], "no ServerHello and Certificate for the cookie")
+                return
+            self.assertEqual(self.replies(a, s, wait=0.5), [])     # the socket of the handshake takes the next ones
+            s.send(c)
+            out = self.replies(b, s, wait=2.5)
+            self.assertEqual([(len(r), r[13]) for r in out], [(60, 3)], "not one HelloVerifyRequest")
+            second = dtls_with_cookie(hello, dtls_hvr_cookie(out[0]))
+            m = int.from_bytes(second[14:17], "big")
+            x, y = dtls_fragments(second, (m // 2,), seq + 3)
+            s.send(y)
+            out = self.replies(x, s)
+        types = [t for d in out for t, _, _ in dtls_handshake(d)]
+        self.assertEqual(types[:2], [2, 11], "no ServerHello and Certificate for the cookie")
+
+    @unittest.skipUnless(LINUX, "spawnd stopped with SIGSTOP")
+    @needs_dtls_cookie
+    def test_hello_behind_a_later_fragment_in_one_batch(self):
+        """spawnd passes a later fragment and the whole ClientHello of one client together: the ClientHello gets the cookie.
+
+        The worker checked only the first datagram of the batch, and dropped the ClientHello behind it.
+        """
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_2")
+        rest = dtls_fragments(hello, (int.from_bytes(hello[14:17], "big") // 2,))[1]
+        s = self.client()
+        sigstop(self.daemon.pid)
+        try:
+            s.send(rest)
+            s.send(hello)
+        finally:
+            os.kill(self.daemon.pid, signal.SIGCONT)
+        out, deadline = [], time.monotonic() + 2.5
+        while (left := deadline - time.monotonic()) > 0 and select.select([s], [], [], left)[0]:
+            out.append(s.recv(65535))
+        self.assertEqual([(len(r), r[13]) for r in out], [(60, 3)], "not one HelloVerifyRequest")
+
+    @unittest.skipUnless(LINUX, "the worker stopped with SIGSTOP")
+    @needs_udp_diag
+    @needs_wchan
+    @needs_dtls_cookie
+    def test_hello_on_the_socket_behind_a_later_fragment(self):
+        """spawnd passes a later fragment, and the whole ClientHello waits on the socket of the client: the cookie comes.
+
+        The worker dropped the fragment and closed the socket of the client without a read of it. With one more later
+        fragment on the socket before the ClientHello, it read only that fragment.
+        """
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_2")
+        rest = dtls_fragments(hello, (int.from_bytes(hello[14:17], "big") // 2,))[1]
+        for name, on_socket in (("ClientHello", [hello]), ("fragment and ClientHello", [rest, hello])):
+            with self.subTest(name):
+                s = self.client()
+                me = s.getsockname()
+                workers = list(self.daemon.workers())
+                try:
+                    for pid in workers:     # after a failed stop, "finally" resumes the workers before it
+                        sigstop(pid)
+                    s.send(rest)
+                    deadline = time.monotonic() + 5
+                    while me not in [r for r, _ in udp_sockets(self.daemon.address, self.daemon.ports["dtls"])]:
+                        self.assertLess(time.monotonic(), deadline, "spawnd made no socket for the client")
+                        time.sleep(0.02)
+                    # spawnd reads the new socket after connect(): it must wait again before the datagrams come
+                    while not (proc_stat(self.daemon.pid)[0] == "S" and wchan(self.daemon.pid) != "0"):
+                        self.assertLess(time.monotonic(), deadline, "spawnd did not wait again")
+                        time.sleep(0.01)
+                    for d in on_socket:
+                        s.send(d)
+                finally:
+                    for pid in workers:
+                        resume(pid)
+                out, deadline = [], time.monotonic() + 2.5
+                while (left := deadline - time.monotonic()) > 0 and select.select([s], [], [], left)[0]:
+                    out.append(s.recv(65535))
+                self.assertEqual([(len(r), r[13]) for r in out], [(60, 3)], "not one HelloVerifyRequest")
+
+    @needs_dtls_cookie
+    def test_hello_with_the_cookie_in_fragments(self):
+        """A ClientHello that fits in one datagram, then the ClientHello with the cookie in two: the ServerHello.
+
+        The cookie makes the second ClientHello 32 bytes longer. DTLSv1_listen() takes its first fragment, if the
+        cookie is in it, and OpenSSL puts the fragments together.
+        """
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_2")
+        with self.client() as s:
+            (hvr,) = self.replies(hello, s)
+            second = dtls_with_cookie(hello, dtls_hvr_cookie(hvr))
+            first, rest = dtls_fragments(second, (int.from_bytes(second[14:17], "big") // 2,))
+            self.assertEqual(self.replies(first, s, wait=0.5), [], "a reply before the ClientHello is complete")
+            out = self.replies(rest, s)
+        types = [t for d in out for t, _, _ in dtls_handshake(d)]
+        self.assertEqual(types[:2], [2, 11], "no ServerHello and Certificate for the cookie")
+
+    def test_dtls12_listener_and_a_client_of_dtls12_and_dtls13(self):
+        """"tls = DTLSv1.2" and "-dtls": the handshake is DTLS 1.2, with one ClientHello datagram and with two.
+
+        OpenSSL took DTLS 1.3 from the second ClientHello (an alert after the cookie, or DTLS 1.3 and no reply to
+        the request), because the SSL object had no highest version.
+        """
+        self.needs_dtls13()
+        d = self.start_daemon(self.CONFIG, listen={"dtls": "protocol = UDP tls = DTLSv1.2 aaa.protocol = radius.dtls"},
+                              udp=self.UDP)
+        for name, options in (("one datagram", ["-mtu", "4000"]), ("two datagrams", ["-mtu", "1500", "-groups", MLKEM_GROUPS])):
+            with self.subTest(name):
+                if "-groups" in options:
+                    self.needs_mlkem()
+                code, seen = self.login("-dtls", options, d=d)
+                self.assertEqual(code, "Access-Accept", d.stderr_tail())
+                # the first ClientHello (message sequence 0) is in fragments: the path of SSL_OP_COOKIE_EXCHANGE
+                offsets = {off for from_server, x in seen if not from_server for t, seq, off in dtls_handshake(x)
+                           if t == 1 and not seq}
+                self.assertEqual(max(offsets) > 0, name == "two datagrams", offsets)
+                # the Access-Accept in a DTLS 1.2 record: DTLS 1.3 has a unified header (RFC 9147 4)
+                self.assertTrue(any(x[0] == 23 and x[1:3] == b"\xfe\xfd" for from_server, x in seen if from_server),
+                                "no application data of DTLS 1.2")
+
+    def test_dtls13_only_client_in_two_datagrams_on_a_dtls12_listener(self):
+        """"tls = DTLSv1.2" and a first ClientHello of DTLS 1.3 only in two datagrams: the HelloVerifyRequest, as the manual says.
+
+        No version check before the fragments are together: the worker sends the HelloVerifyRequest for the first
+        fragment, and the client ends.
+        """
+        self.needs_dtls13()
+        self.needs_mlkem()
+        d = self.start_daemon(self.CONFIG, listen={"dtls": "protocol = UDP tls = DTLSv1.2 aaa.protocol = radius.dtls"},
+                              udp=self.UDP)
+        code, seen = self.login("-dtls1_3", ["-mtu", "1280", "-groups", MLKEM_GROUPS], d=d)
+        self.assertNotEqual(code, "Access-Accept")
+        offsets = {off for from_server, x in seen if not from_server for t, seq, off in dtls_handshake(x) if t == 1 and not seq}
+        self.assertGreater(max(offsets), 0, "the first ClientHello is not in fragments")
+        self.assertEqual([(x[0], x[13]) for from_server, x in seen if from_server], [(22, 3)], "not one HelloVerifyRequest")
+
+    @needs_dtls_cookie
+    def test_dtls13_with_sni_required(self):
+        """"tls sni required = yes": the HelloRetryRequest comes after the servername callback, also with fragments.
+
+        The callback gave the handshake the TLS SSL_CTX of the realm, which has no DTLS cookie callbacks.
+        """
+        self.needs_dtls13()
+        d = self.start_daemon(self.CONFIG + "\ttls sni required = yes\n\ttls sni = localhost\n", listen=self.LISTEN,
+                              udp=self.UDP)
+        for name, options in (("one datagram", ["-groups", "X25519"]), ("two datagrams", ["-mtu", "1280", "-groups", MLKEM_GROUPS])):
+            with self.subTest(name):
+                if MLKEM_GROUPS in options:
+                    self.needs_mlkem()
+                code, seen = self.login("-dtls1_3", options + ["-servername", "localhost"], d=d)
+                self.assertEqual(code, "Access-Accept", d.stderr_tail())
+                if name == "two datagrams":
+                    self.assertCookieFirst(seen)
+                else:
+                    first = next((x for from_server, x in seen if from_server), b"")
+                    self.assertTrue(cookie_request(first), "the first reply is not the cookie: %s" % first[:32].hex())
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    @needs_dtls_cookie
+    def test_fragment_after_the_start_of_a_hello_gets_nothing(self):
+        """Only the fragment at offset 0 starts a handshake: a later fragment alone gets no reply and no user."""
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_2")
+        _, rest = dtls_fragments(hello, (int.from_bytes(hello[14:17], "big") // 2,))
+        before = self.daemon.users()
+        self.assertEqual(self.replies(rest, self.client()), [])
+        self.assertNoNewUser(before)
+
+    @needs_dtls_cookie
+    def test_dtls13_hello_in_fragments_gets_only_the_hello_retry_request(self):
+        """Without the second ClientHello, the daemon sends the HelloRetryRequest and nothing more.
+
+        A handshake that waits for its cookie has no DTLS timer in the worker: the client sends its ClientHello again.
+        """
+        self.needs_dtls13()
+        self.needs_mlkem()
+        # a large key share: the HelloRetryRequest is fewer bytes than the ClientHello
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_3", options=["-mtu", "1500", "-groups", MLKEM_GROUPS])
+        self.assertEqual(hello[14:17], hello[22:25], "ClientHello in fragments")
+        first, rest = dtls_fragments(hello, (int.from_bytes(hello[14:17], "big") // 2,))
+        with self.client() as s:
+            self.assertEqual(self.replies(first, s, wait=0.5), [])
+            out = self.replies(rest, s, wait=3.5)     # the first timer of OpenSSL is 1 s
+        self.assertEqual(len(out), 1, "not one HelloRetryRequest: %s" % [d[:32].hex() for d in out])
+        self.assertEqual((cookie_request(out[0]), out[0][13]), (True, 2), out[0][:32].hex())
+        self.assertEqual(int.from_bytes(out[0][11:13], "big"), len(out[0]) - 13, "one record in the datagram")
+        self.assertLessEqual(len(out[0]), len(first) + len(rest))
 
 
 class DtlsHandshakeTimer(TlsTestCase):
@@ -1987,7 +4346,10 @@ class DtlsHandshakeTimer(TlsTestCase):
         super().setUpClass()
 
     def silent_peer(self, d):
-        """A connected socket that sent one ClientHello of s_client to the daemon d."""
+        """A connected socket that sent one ClientHello of s_client to the daemon d, with the cookie if d asks for it.
+
+        Returns the socket, the datagrams after the ClientHello with the cookie, and whether d asked for a cookie.
+        """
         capture = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.addCleanup(capture.close)
         capture.bind(("127.0.0.1", 0))
@@ -2002,7 +4364,17 @@ class DtlsHandshakeTimer(TlsTestCase):
         self.addCleanup(silent.close)
         silent.connect((d.address, d.ports["dtls"]))
         silent.send(hello)
-        return silent
+        self.assertEqual(select.select([silent], [], [], 10)[0], [silent], "no reply to the ClientHello")
+        first = silent.recv(65536)
+        if "dtls-cookie" not in features():
+            self.assertEqual((first[0], first[13]), (22, 2), "no ServerHello: %s" % first[:32].hex())
+            return silent, [first], False
+        self.assertEqual((len(first), first[13]), (60, 3), "no HelloVerifyRequest: %s" % first[:32].hex())
+        for _ in range(2):      # the worker closes the socket after the HelloVerifyRequest: a datagram on it is lost
+            silent.send(dtls_with_cookie(hello, dtls_hvr_cookie(first)))
+            if select.select([silent], [], [], 2)[0]:
+                return silent, [silent.recv(65536)], True
+        self.fail("no server flight after the ClientHello with the cookie")
 
     def receive(self, sock, seconds, datagrams, until=None):
         """Add the datagrams of sock to datagrams for seconds, or until until(datagrams) is true."""
@@ -2011,25 +4383,41 @@ class DtlsHandshakeTimer(TlsTestCase):
             if select.select([sock], [], [], max(0, end - time.monotonic()))[0]:
                 datagrams.append(sock.recv(65536))
 
+    @needs_udp_diag
+    def test_verified_peer_that_never_answers_ends_at_the_udp_idle_time(self):
+        """The timer of a verified peer does not keep the context after "stateless timeout": no flight after it."""
+        d = self.start_daemon("\tstateless timeout = 2\n" + RadiusOverDtls.BODY % self.paths, udp=True, listen=self.LISTEN)
+        silent, datagrams, verified = self.silent_peer(d)
+        if not verified:
+            self.skipTest("no cookie exchange (BoringSSL)")
+        self.receive(silent, 10, datagrams, until=server_hellos)
+        self.assertTrue(datagrams, "no server flight")
+        self.receive(silent, 8, datagrams)      # 1, 3 and 7 s after the first flight without the idle check
+        self.assertEqual(server_hellos(datagrams), 2, "flights")
+        me = silent.getsockname()
+        self.assertNotIn(me, [remote for remote, _ in udp_sockets(d.address, d.ports["dtls"])], "the socket is still open")
+
     def test_peer_that_never_answers_gets_the_flight_twice(self):
-        """The address of the peer is not verified yet: one flight again when the timer expires, not more.
+        """The address of the peer is not verified (no cookie exchange): one flight again when the timer expires, not more.
 
         Without the limit, OpenSSL sent its flight again after 1, 3, 7 and
-        15 s, until the UDP idle time ended the context.
+        15 s, until the UDP idle time ended the context. After the cookie,
+        the address is verified, and the flight goes again after 1 and 3 s
+        without a new datagram of the peer (RFC 9147 5.8).
         """
         d = self.start_daemon(RadiusOverDtls.BODY % self.paths, udp=True, listen=self.LISTEN)
-        silent = self.silent_peer(d)
-        datagrams = []
+        silent, datagrams, verified = self.silent_peer(d)
         self.receive(silent, 10, datagrams, until=server_hellos)
         self.assertTrue(datagrams, "no server flight")
         self.receive(silent, 5, datagrams)      # 1 s and 3 s after the first flight without the limit
-        self.assertEqual(server_hellos(datagrams), 2, "flights")
+        self.assertEqual(server_hellos(datagrams), 3 if verified else 2, "flights")
 
     def test_datagram_after_the_timer_gets_one_flight(self):
         """After its timer, OpenSSL sends the flight again for the datagram itself: the worker timer adds none."""
         d = self.start_daemon(RadiusOverDtls.BODY % self.paths, udp=True, listen=self.LISTEN)
-        silent = self.silent_peer(d)
-        datagrams = []
+        silent, datagrams, verified = self.silent_peer(d)
+        if verified:
+            self.skipTest("the limit is only for a peer without the cookie exchange (BoringSSL)")
         # the first flight, and the one of the worker timer after 1 s
         self.receive(silent, 10, datagrams, until=lambda d: server_hellos(d) >= 2)
         self.assertEqual(server_hellos(datagrams), 2, "flights")
@@ -2050,8 +4438,9 @@ class DtlsHandshakeTimer(TlsTestCase):
             with self.subTest(length=len(payload)):
                 d = self.start_daemon(RadiusOverDtls.BODY % self.paths, udp=True, listen=self.LISTEN)
                 (worker,) = d.workers()
-                silent = self.silent_peer(d)
-                datagrams = []
+                silent, datagrams, verified = self.silent_peer(d)
+                if verified:
+                    self.skipTest("the limit is only for a peer without the cookie exchange (BoringSSL)")
                 self.receive(silent, 10, datagrams, until=server_hellos)
                 time.sleep(0.2)     # SSL_accept() starts the OpenSSL timer after it sent the flight
                 sigstop(worker)
@@ -2083,14 +4472,12 @@ class DtlsHandshakeTimer(TlsTestCase):
             d = self.start_daemon(RadiusOverDtls.BODY % self.paths + "\tlast-recently-used limit = 1\n", udp=True,
                                   listen=self.LISTEN)
         from_server = []
-        hellos = []
 
         def drop(data, server):
             if server:
                 from_server.append(data)
                 return False
-            hellos.append(data)
-            return len(hellos) > 1      # the handshake waits for the client flight
+            return server_hellos(from_server) > 0      # the handshake waits for the client flight
 
         relay = LossyRelay((d.address, d.ports["dtls"]), drop)
         self.addCleanup(relay.close)

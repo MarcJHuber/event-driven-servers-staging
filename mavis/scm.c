@@ -161,6 +161,21 @@ int scm_send_dying(int sock)
     return send_counted(sock, 0, 1);
 }
 
+int scm_send_after_waiting(int sock, struct scm_data *sd)
+{
+    if (waiting.closed || waiting.dying || waiting.dying_sent)
+	return 1;
+    if (waiting.done && send_waiting()) {
+	forget_waiting();
+	return -1;
+    }
+    if (waiting.done)
+	return 1;
+    if (common_data.scm_send_msg(sock, sd, -1))
+	return is_full() ? 1 : -1;
+    return 0;
+}
+
 int scm_dying(void)
 {
     return !waiting.closed && (waiting.dying || waiting.dying_sent);
@@ -249,6 +264,9 @@ int fakescm_send_msg(int sock __attribute__((unused)), struct scm_data *sd, int 
 	break;
     case SCM_DONE:		// the worker counted the user down in common_data.users_cur, which spawnd shares
 	spawnd_resume_listeners();
+	break;
+    case SCM_UDPUSER:		// the worker counted the user of a DTLS handshake after its cookie
+	spawnd_users_limit();
 	break;
     case SCM_MAX:
 	common_data.users_max = common_data.users_max_total = ((struct scm_data *) sd)->count;

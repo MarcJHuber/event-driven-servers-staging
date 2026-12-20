@@ -83,6 +83,15 @@ def dtls_client_available(option="-dtls1_2"):
     return all(re.search(rb"^\s*%s\s" % re.escape(o.encode()), p.stdout, re.M) for o in (option, "-bind"))
 
 
+def client_has_group(name):
+    """openssl s_client knows the TLS group name ("openssl list -tls-groups": OpenSSL 3.5 and later)."""
+    if not openssl_available():
+        return False
+    p = subprocess.run(["openssl", "list", "-tls-groups"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                       stdin=subprocess.DEVNULL, timeout=60)
+    return not p.returncode and name.encode() in p.stdout.strip().split(b":")
+
+
 def _openssl(*args, cwd=None):
     p = subprocess.run(["openssl"] + list(args), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        stdin=subprocess.DEVNULL, timeout=60)
