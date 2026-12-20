@@ -2371,10 +2371,16 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
             c = self.connect(daemon=d)
             self.addCleanup(c.close)
             self.assertTrue(c.pap("alice", "alicepw").ok)   # the least recently used context
+        clients = {relay.back.getsockname() for relay, _, _ in cookies}
+
+        def queued():
+            return {r for r, q in udp_sockets(d.address, d.ports["dtls"]) if q}
+
         for relay, _, _ in cookies:     # a handshake waits 5 s after the last datagram of its client
             relay.drop = lambda datagram, from_server: True
             relay.back.send(relay.first[0])
-        time.sleep(0.3)
+        # the worker reads one datagram for each event: a resend that it did not read puts the cookie in the next turn
+        self.assertTrue(wait_for(lambda: not clients & queued(), 5.0), "the worker did not read the first ClientHellos")
         replies = [[], []]
         try:
             sigstop(worker)
@@ -2382,9 +2388,8 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
                 relay.drop = lambda datagram, from_server, got=got: from_server and got.append(datagram) and False
                 for datagram in held:
                     relay.back.send(datagram)
-            clients = {relay.back.getsockname() for relay, _, _ in cookies}
             deadline = time.monotonic() + 5
-            while clients - {r for r, q in udp_sockets(d.address, d.ports["dtls"]) if q}:
+            while clients - queued():
                 self.assertLess(time.monotonic(), deadline, "the ClientHellos with the cookie are not on the sockets")
                 time.sleep(0.02)
         finally:
