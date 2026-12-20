@@ -68,6 +68,14 @@ PERMIT = """
 	}
 """
 
+CONNECTION_LOG = """
+	log connection {
+		destination = "$tmp/connection.log"
+		connection format = "$${msgid} $${peer.port}\\n"
+	}
+	connection log = connection
+"""
+
 
 class Scenario(DaemonTestCase):
     """The stub changes its answers between requests, the daemon keeps running."""
@@ -1742,6 +1750,12 @@ class CachedUserRealm(DaemonTestCase):
             time.sleep(0.02)
         self.assertEqual(stub.count(), count, stub.requests())
 
+    def end_connection(self, d, c):
+        """Close c and wait until the worker ends the connection and its sessions (needs CONNECTION_LOG)."""
+        port = c.sock.getsockname()[1]
+        c.close()
+        d.wait_log("connection", "CONN-STOP %d\n" % port, timeout=10)
+
     def test_delayed_auth_cannot_restore_a_mustchange_credential(self):
         body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(2, 2)) + BACKEND + PERMIT
         body += "\trealm dev { mavis cache timeout = 60 }\n"
@@ -2021,7 +2035,7 @@ class CachedUserRealm(DaemonTestCase):
 
     def test_queued_password_change_does_not_run_after_a_disconnect(self):
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
-        d = self.start_daemon("\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + backend + PERMIT)
+        d = self.start_daemon("\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + backend + PERMIT + CONNECTION_LOG)
         stub = Stub(d)
         users = {"alice": {"password": "apw", "new_password": "new"}, "bob": {"password": "bpw"}, "carol": {"password": "cpw"}}
         # with alice connected, the same dialog sends the CHPW: so it is in the queue at the disconnect
@@ -2045,10 +2059,7 @@ class CachedUserRealm(DaemonTestCase):
                     self.assertTrue(c.silent(0.5))
                     self.assertEqual(stub.count(), before + 1)
                     if disconnect:
-                        c.close()
-                        # the worker ends the session of alice before it answers this login
-                        with d.connect() as probe:
-                            self.assertTrue(probe.pap("tactest-generation-%d" % d.generation, "tactest").ok)
+                        self.end_connection(d, c)
                     stub.release(before + 1)
                     self.assertEqual(tacacs.AuthenReply(login.recv()).status_name, "PASS")
                     if not disconnect:
@@ -2085,7 +2096,7 @@ class CachedUserRealm(DaemonTestCase):
             server { address = 127.0.0.1 port = 0 }
             script in { if ($$TACTYPE != CHPW) { skip } }
         }
-""" + Stub.module(childs=(1, 1)) + backend + PERMIT
+""" + Stub.module(childs=(1, 1)) + backend + PERMIT + CONNECTION_LOG
         d = self.start_daemon(body)
         stub = Stub(d)
         stub.set(users={"alice": {"password": "apw"}})
@@ -2098,6 +2109,8 @@ class CachedUserRealm(DaemonTestCase):
             self.assertIn(session.cont("apw").status_name, ("GETPASS", "GETDATA"))
             self.assertIn(session.cont("new").status_name, ("GETPASS", "GETDATA"))
             session.send(tacacs.Packet.authen_continue("new"))
+            # the worker reads the change before the end of the connection
+            self.end_connection(d, c)
         with d.connect() as c:
             self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
         before = stub.count()
@@ -2282,9 +2295,7 @@ class CachedUserRealm(DaemonTestCase):
             while len(requests) < count and time.monotonic() < deadline:
                 time.sleep(0.05)
             self.assertGreaterEqual(len(requests), count)
-        # the worker ends the session before it answers this login
-        with d.connect() as probe:
-            self.assertTrue(probe.pap("tactest-generation-%d" % d.generation, "tactest").ok)
+            self.end_connection(d, c)
         self.send_marker(module, "MARK")
         return time.monotonic() - start
 
@@ -2315,7 +2326,7 @@ class CachedUserRealm(DaemonTestCase):
         state = {"password": b"apw", "drop": ("CHPW",)}
         module, requests = self.remote_peer(state, tries=3, timeout=2)
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
-        d = self.start_daemon("\tmavis cache timeout = 120\n" + module + backend + PERMIT, debug=DEBUG_MAVIS)
+        d = self.start_daemon("\tmavis cache timeout = 120\n" + module + backend + PERMIT + CONNECTION_LOG, debug=DEBUG_MAVIS)
         # a connected session: the module sends the change 3 times, then it times out after 6 seconds
         with d.connect(timeout=10) as c:
             self.assertEqual(c.ascii_login("alice", "", data=["apw", "new", "new"]).status_name, "FAIL")
@@ -2332,7 +2343,7 @@ class CachedUserRealm(DaemonTestCase):
         state = {"password": b"apw", "drop": ("CHPW",)}
         module, requests = self.remote_peer(state, tries=0, timeout=2)
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
-        d = self.start_daemon("\tmavis cache timeout = 120\n" + module + backend + PERMIT, debug=DEBUG_MAVIS)
+        d = self.start_daemon("\tmavis cache timeout = 120\n" + module + backend + PERMIT + CONNECTION_LOG, debug=DEBUG_MAVIS)
         elapsed = self.disconnect_after_change(d, module, requests, "bob")
         self.assertLess(elapsed, 1.75, "the test stopped for longer than the retry timer: a copy before MARK can hide")
         # the change ends at the next timer tick, 2 seconds after the change
@@ -2345,7 +2356,7 @@ class CachedUserRealm(DaemonTestCase):
         # the retry timer gives the reply 5 seconds after the session end
         module, requests = self.remote_peer(state, tries=3, timeout=5)
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
-        d = self.start_daemon("\tmavis cache timeout = 120\n" + module + backend + PERMIT, debug=DEBUG_MAVIS)
+        d = self.start_daemon("\tmavis cache timeout = 120\n" + module + backend + PERMIT + CONNECTION_LOG, debug=DEBUG_MAVIS)
         self.disconnect_after_change(d, module, requests, "carol")
         reply.set()
         self.wait_for_chpw_ends(d, 1)
@@ -2362,7 +2373,7 @@ class CachedUserRealm(DaemonTestCase):
         state = {"password": b"apw", "drop": ("CHPW",)}
         module, requests = self.remote_peer(state, tries=-2147483648)
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
-        d = self.start_daemon("\tmavis cache timeout = 120\n" + module + backend + PERMIT)
+        d = self.start_daemon("\tmavis cache timeout = 120\n" + module + backend + PERMIT + CONNECTION_LOG)
         with d.connect() as c:
             s = c.session()
             self.assertEqual(s.start(user="alice").status_name, "GETPASS")
@@ -2374,7 +2385,7 @@ class CachedUserRealm(DaemonTestCase):
             while "CHPW" not in requests and time.monotonic() < deadline:
                 time.sleep(0.02)
             self.assertIn("CHPW", requests)
-        # the worker ends the session of alice before it answers this login
+            self.end_connection(d, c)
         with d.connect() as c:
             self.assertEqual(c.ascii_login("bob", "apw").status_name, "PASS")
         self.assertIn("AUTH", requests)
@@ -2437,7 +2448,7 @@ class CachedUserRealm(DaemonTestCase):
         }}
 """
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
-        d = self.start_daemon("\tmavis cache timeout = 120\n" + module + backend + PERMIT, debug=DEBUG_MAVIS)
+        d = self.start_daemon("\tmavis cache timeout = 120\n" + module + backend + PERMIT + CONNECTION_LOG, debug=DEBUG_MAVIS)
         with d.connect() as c:
             change = c.session()
             self.assertEqual(change.start(user="alice").status_name, "GETPASS")
@@ -2447,9 +2458,7 @@ class CachedUserRealm(DaemonTestCase):
             change.send(tacacs.Packet.authen_continue("new"))
             self.wait_for_peer(busy, ("CHPW", "alice"))
             sent = time.monotonic()
-        # the worker ends the session of alice before it answers this login
-        with d.connect() as probe:
-            self.assertTrue(probe.pap("tactest-generation-%d" % d.generation, "tactest").ok)
+            self.end_connection(d, c)
         with d.connect() as c1, d.connect() as c2:
             carol = c1.session()
             self.assertEqual(carol.start(user="carol").status_name, "GETPASS")
@@ -2580,7 +2589,7 @@ class CachedUserRealm(DaemonTestCase):
         module, requests = self.remote_peer(state, tries=3)
         module = module.replace("tries = 3", "tries = 3\n            script in { if ($$TACTYPE != CHPW) { skip } }")
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
-        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + module + backend + PERMIT
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + module + backend + PERMIT + CONNECTION_LOG
         d = self.start_daemon(body, debug=DEBUG_MAVIS)
         stub = Stub(d)
         stub.set(users={"alice": {"password": "apw"}}, result={"CHPW": "NOTFOUND"}, hold=1)
@@ -2592,9 +2601,7 @@ class CachedUserRealm(DaemonTestCase):
             self.assertIn(change.cont("new").status_name, ("GETPASS", "GETDATA"))
             change.send(tacacs.Packet.authen_continue("new"))
             self.wait_for_requests(stub, 1)
-        # the worker ends the session of alice before it answers this login
-        with d.connect() as probe:
-            self.assertTrue(probe.pap("tactest-generation-%d" % d.generation, "tactest").ok)
+            self.end_connection(d, c)
         # the NOTFOUND answer of the external module gives the change to the remote module, after the session ended
         stub.release(1)
         self.wait_for_chpw_ends(d, 1)
@@ -2602,7 +2609,7 @@ class CachedUserRealm(DaemonTestCase):
 
     def test_password_change_in_a_later_module_queue_does_not_run_after_a_disconnect(self):
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
-        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + Stub2.module(childs=(1, 1)) + backend + PERMIT
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + Stub2.module(childs=(1, 1)) + backend + PERMIT + CONNECTION_LOG
         d = self.start_daemon(body)
         stub, stub2 = Stub(d), Stub2(d)
         users = {name: {"password": name[0] + "pw", "new_password": "new"} for name in ("alice", "bob", "carol", "dave")}
@@ -2623,9 +2630,7 @@ class CachedUserRealm(DaemonTestCase):
                 self.assertIn(change.cont("new").status_name, ("GETPASS", "GETDATA"))
                 change.send(tacacs.Packet.authen_continue("new"))
                 self.wait_for_requests(stub, 2)
-            # the worker ends the session of alice before it answers this login
-            with d.connect() as probe:
-                self.assertTrue(probe.pap("tactest-generation-%d" % d.generation, "tactest").ok)
+                self.end_connection(d, c)
             # the NOTFOUND answer gives the change to the second module, where it waits in the queue
             stub.release(2)
             # the first module answers carol after the change: the daemon read the NOTFOUND answer before
@@ -2647,7 +2652,7 @@ class CachedUserRealm(DaemonTestCase):
         """An AUTH through listener starts while a change waits in the queue of a later module. After one more
         login through listener, return the requests of alice that the first module got."""
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
-        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + Stub2.module(childs=(1, 1)) + backend + PERMIT
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + Stub2.module(childs=(1, 1)) + backend + PERMIT + CONNECTION_LOG
         if listener:
             d = self.start_daemon(body + "\trealm %s { mavis cache timeout = 60 }\n" % listener,
                                   listen={listener: "realm = %s" % listener}, debug=DEBUG_MAVIS)
@@ -2672,9 +2677,7 @@ class CachedUserRealm(DaemonTestCase):
                 self.assertIn(change.cont("new").status_name, ("GETPASS", "GETDATA"))
                 change.send(tacacs.Packet.authen_continue("new"))
                 self.wait_for_requests(stub, 2)
-            # the worker ends the session of alice before it answers this login
-            with d.connect() as probe:
-                self.assertTrue(probe.pap("tactest-generation-%d" % d.generation, "tactest").ok)
+                self.end_connection(d, c)
             # this AUTH starts while the change is pending, and its answer comes after the change ends
             with d.connect(listener=listener) as c:
                 older = c.session()
@@ -2714,7 +2717,7 @@ class CachedUserRealm(DaemonTestCase):
 \tmavis module = {module} {{
 \t\texec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" "{framing}" "{journal}"{options}
 \t}}
-""" + BACKEND.replace("login backend = mavis", "login backend = mavis chpass") + PERMIT
+""" + BACKEND.replace("login backend = mavis", "login backend = mavis chpass") + PERMIT + CONNECTION_LOG
         d = self.start_daemon(body, debug=DEBUG_MAVIS)
 
         def entries():
@@ -2732,9 +2735,7 @@ class CachedUserRealm(DaemonTestCase):
             while not entries() and time.monotonic() < deadline:
                 time.sleep(0.05)
             self.assertEqual([e[1:] for e in entries()], [["CHPW", "alice"]])
-        # the worker ends the session of alice before it answers this login
-        with d.connect() as probe:
-            self.assertTrue(probe.pap("tactest-generation-%d" % d.generation, "tactest").ok)
+            self.end_connection(d, c)
         with d.connect() as c:
             login = c.session()
             self.assertEqual(login.start(user="carol").status_name, "GETPASS")
