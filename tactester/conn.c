@@ -714,6 +714,8 @@ int conn_close(struct conn *conn)
 
 ssize_t conn_read(struct conn *conn, void *buf, size_t cnt)
 {
+    if (!cnt)
+	return cnt;
     int len = 0;
     if (conn_update_timeout(conn))
 	return -1;
