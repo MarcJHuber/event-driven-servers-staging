@@ -13,7 +13,7 @@ import subprocess
 import unittest
 
 from tactest import LINUX, binary, prefix
-from tactest.daemon import sanitizer_env
+from tactest.daemon import SYSCALL_MACHINE, sanitizer_env
 
 PR_SET_NO_NEW_PRIVS = 38
 PR_SET_SECCOMP = 22
@@ -27,7 +27,7 @@ EPERM = 1
 
 # machine: (AUDIT_ARCH_*, getsockopt syscall number)
 ARCHES = {"x86_64": (0xC000003E, 55), "aarch64": (0xC00000B7, 209)}
-ARCH = ARCHES.get(os.uname().machine) if LINUX else None
+ARCH = ARCHES.get(SYSCALL_MACHINE) if LINUX else None
 
 
 class SockFilter(ctypes.Structure):
@@ -59,7 +59,7 @@ def deny_getsockopt():
         raise OSError(ctypes.get_errno(), "prctl(PR_SET_SECCOMP)")
 
 
-@unittest.skipUnless(ARCH, "the seccomp filter is for Linux on x86_64 and aarch64 only")
+@unittest.skipUnless(ARCH, "the seccomp filter is for Linux on x86_64 and aarch64 only, in a 64-bit Python")
 @unittest.skipIf(os.geteuid() == 0, "root ignores RLIMIT_NPROC, the bound on a binary that forks without end")
 class GetsockoptDenied(unittest.TestCase):
     def check(self, program):
