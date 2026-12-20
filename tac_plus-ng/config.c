@@ -5803,6 +5803,7 @@ int parse_dacl_fmt(struct sym *sym, tac_session *session, tac_realm *r, char *s)
     struct regex_scope scope = regex_scope_save();
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
+	sym_free_alias_cursors(sym);
 	regex_scope_restore(&scope);
 	mem_destroy(mem);
 	return -1;
@@ -5811,6 +5812,8 @@ int parse_dacl_fmt(struct sym *sym, tac_session *session, tac_realm *r, char *s)
     sym->len = sym->tlen = strlen(s);
     sym_init(sym);
     struct rad_dacl *dacl = add_dacl(session->username.txt, session->username.len, sym, r, mem);
+    // the tokens of an alias after the closing brace stay unread
+    sym_free_alias_cursors(sym);
     regex_scope_restore(&scope);
     if (r->caching_period) {
 	dacl->dynamic = io_now.tv_sec + r->caching_period;

@@ -38,11 +38,12 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, config, features, ipv6_available, local_address,
                      needs_loopback_net, needs_udp_diag, radius, tacacs, udp_diag_missing)
 from tactest.crypto import challenge_response, mschapv2_challenge_hash, nt_hash
-from tactest.daemon import alive, binary, bind_shared, parse_only, sanitizer_env, udp_sockets
+from tactest.daemon import alive, binary, bind_shared, parse_only, sanitizer_env, sanitizers, udp_sockets
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 SECRET = "radsecret"
@@ -2356,6 +2357,40 @@ class DaclEntryTooLongBackend(DaemonTestCase):
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("DACL", "ACK")])
         with open(d.stderr_path) as f:
             self.assertIn("DACL 'longacl': entry 2 is too long", f.read())
+
+
+@needs_loopback_net
+@unittest.skipUnless(LINUX and "address" in sanitizers("tac_plus-ng"), "LeakSanitizer needs an AddressSanitizer build on Linux")
+class DaclBackendAliasFreed(DaemonTestCase):
+    """parse_dacl_fmt() kept the cursor of an alias that the back-end DACL did not read to its end."""
+
+    CONFIG = None
+
+    def leaked_cursors(self, aliases, profile, code):
+        from test_mavis import worker_leaks  # test_mavis imports this module
+
+        # the slow unwinder finds parse_dacl_fmt() in the stack of the calloc() in sym_get()
+        with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "detect_leaks=1:fast_unwind_on_malloc=0"}):
+            d = self.start_daemon(Stub.module(childs=(1, 1)) + POLICY + aliases + "\tuser backend = mavis\n",
+                                  udp=True, check=False)
+        stub = Stub(d)
+        stub.set(dacls={"aliasacl": profile})
+        (worker,) = d.workers().items()
+        for _ in range(3):
+            self.assertEqual(dacl_download(self, "#ACSACL#aliasacl-00000000", daemon=d).code_name, code)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("DACL", "ACK")] * 3)
+        return [b for b in worker_leaks(self, d, worker) if " in parse_dacl_fmt " in b]
+
+    def test_refused_entry(self):
+        """The alias holds a token after the "}" that the parser did not read before the error."""
+        aces = "\n".join(["permit ip any any", dacl_ace(2, DACL_VALUE_MAX + 1)])
+        self.assertEqual(self.leaked_cursors('\talias longacl { { data = "%s" } unread }\n' % aces,
+                                             "longacl", "Access-Reject"), [])
+
+    def test_accepted_dacl(self):
+        """The alias holds two tokens after the "}"; the parser reads only the first one."""
+        self.assertEqual(self.leaked_cursors('\talias shortacl { { data = "permit ip any any" } unread unread }\n',
+                                             "shortacl", "Access-Accept"), [])
 
 
 @needs_loopback_net
