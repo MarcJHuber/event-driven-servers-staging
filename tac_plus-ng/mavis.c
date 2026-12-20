@@ -43,7 +43,18 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
+struct mavis_chpw_request {
+    tac_session *session;
+    tac_realm *realm;
+    mavis_ctx *mcx;
+    str_t username;
+    struct mavis_chpw_request *next;
+    struct mavis_chpw_request **prev;
+    int uncertain;
+};
+
 static void mavis_lookup_final(tac_session *, av_ctx *);
+static void mavis_chpw_request_free(struct mavis_chpw_request *);
 static void dump_av_pairs(tac_session * session, av_ctx * avc, char *what);
 
 static void mavis_unlink_user_request(tac_session *session)
@@ -58,19 +69,18 @@ static void mavis_unlink_user_request(tac_session *session)
     }
 }
 
-static void mavis_mark_user_requests_stale(tac_session *session)
+// an endpoint with the name of the user has no password: its requests stay valid
+static void mavis_mark_user_requests_stale(tac_realm *r, const str_t *username)
 {
-    tac_realm *r = session->ctx->realm;
     for (tac_session *s = r->mavis_user_requests; s; s = s->mavis_data->next)
-	if (s->username.len == session->username.len && !memcmp(s->username.txt, session->username.txt, session->username.len))
+	if (!s->is_callcheck && s->username.len == username->len && !memcmp(s->username.txt, username->txt, username->len))
 	    s->mavis_data->stale = 1;
 }
 
-static void mavis_expire_user(tac_session *session)
+static void mavis_expire_user(tac_realm *r, const str_t *username)
 {
-    tac_realm *r = session->ctx->realm;
     if (r->usertable) {
-	tac_user user = {.name = session->username };
+	tac_user user = {.name = *username };
 	tac_user *u = RB_lookup(r->usertable, &user);
 	if (u && u->dynamic)
 	    u->dynamic = 1;
@@ -80,8 +90,17 @@ static void mavis_expire_user(tac_session *session)
 void mavis_session_cancel(tac_session *session)
 {
     if (!strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_CHPW)) {
-	mavis_mark_user_requests_stale(session);
-	mavis_expire_user(session);
+	struct mavis_chpw_request *request = session->mavis_data->chpw_request;
+	mavis_mark_user_requests_stale(session->ctx->realm, &session->username);
+	mavis_expire_user(session->ctx->realm, &session->username);
+	mavis_unlink_user_request(session);
+	session->mavis_data->chpw_request = NULL;
+	// A queued change does not go to the backend. A sent change can finish after the session ends, without a new copy.
+	if (mavis_unqueue(request->mcx, request) == MAVIS_FINAL)
+	    mavis_chpw_request_free(request);
+	else
+	    request->session = NULL;
+	return;
     }
     mavis_unlink_user_request(session);
     mavis_cancel(session->mavis_data->mcx, session);
@@ -184,7 +203,11 @@ static void mavis_switch(tac_session *session, av_ctx *avc, int result)
 	av_free_private(avc);
 	// as a cached user, a session-specific user of a realm with a cache period keeps the attributes of its answer
 	int keep = session->user && session->user->avc && session->user_is_session_specific && session->user->realm->caching_period;
-	if (session->user && !malformed && !keep) {
+	// the user keeps the attributes of the answer that made it: these replies only confirm a response
+	const char *type = session->mavis_data->mavistype;
+	int keep_avc = session->user && session->user->avc && session->ctx->realm->caching_period
+	    && (!strcmp(type, AV_V_TACTYPE_MSCHAP) || !strcmp(type, AV_V_TACTYPE_CHAP) || !strcmp(type, AV_V_TACTYPE_MFA));
+	if (session->user && !malformed && !keep && !keep_avc) {
 	    if (session->user->avc)
 		av_free(session->user->avc);
 	    session->user->avc = avc;
@@ -221,6 +244,70 @@ static void mavis_callback(void *ctx)
     av_ctx *avc = NULL;
     int rc = mavis_recv(session->mavis_data->mcx, &avc, session);
     mavis_switch(session, avc, rc);
+}
+
+static void mavis_chpw_request_free(struct mavis_chpw_request *request)
+{
+    *request->prev = request->next;
+    if (request->next)
+	request->next->prev = request->prev;
+    free(request->username.txt);
+    free(request);
+}
+
+static int mavis_chpw_pending(tac_realm *r, const str_t *username)
+{
+    for (struct mavis_chpw_request *request = r->mavis_chpw_requests; request; request = request->next)
+	if (request->username.len == username->len && !memcmp(request->username.txt, username->txt, username->len))
+	    return 1;
+    return 0;
+}
+
+static void mavis_chpw_request_finish(struct mavis_chpw_request *request, int result)
+{
+    if (request->session) {
+	mavis_unlink_user_request(request->session);
+	request->session->mavis_data->chpw_request = NULL;
+    }
+    mavis_mark_user_requests_stale(request->realm, &request->username);
+    mavis_expire_user(request->realm, &request->username);
+    if (result == MAVIS_TIMEOUT && request->realm->caching_period) {
+	for (struct mavis_chpw_request *other = request->realm->mavis_chpw_requests; other; other = other->next)
+	    if (other != request && other->uncertain && other->username.len == request->username.len
+		&& !memcmp(other->username.txt, request->username.txt, request->username.len)) {
+		mavis_chpw_request_free(request);
+		return;
+	    }
+	// The change can still finish. Keep one marker until the worker ends.
+	request->session = NULL;
+	request->uncertain = 1;
+    } else
+	mavis_chpw_request_free(request);
+}
+
+static void mavis_chpw_callback(void *ctx)
+{
+    struct mavis_chpw_request *request = ctx;
+    av_ctx *avc = NULL;
+    int result = mavis_recv(request->mcx, &avc, request);
+    if (result == MAVIS_DEFERRED) {
+	// a later module has the change now: after the session ends, it does not queue it or send a new copy
+	if (request->session || mavis_unqueue(request->mcx, request) != MAVIS_FINAL)
+	    return;
+	// an earlier module can have made the change: the record ends as for an answer
+	result = MAVIS_DOWN;
+    }
+    if (result == MAVIS_IGNORE)
+	result = MAVIS_DOWN;
+    tac_session *session = request->session;
+    tac_realm *realm = request->realm;
+    mavis_chpw_request_finish(request, result);
+    report(session, LOG_DEBUG, DEBUG_MAVIS_FLAG, "CHPW records pending in realm %s: %s",
+	   realm->name.txt, realm->mavis_chpw_requests ? "yes" : "no");
+    if (session)
+	mavis_switch(session, avc, result);
+    else
+	av_free(avc);
 }
 
 void dump_hex_mschap(u_char *data, size_t data_len, char **buf)
@@ -262,6 +349,11 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 	}
     }
 
+    // A CHAP or MS-CHAP reply only confirms the response: the session keeps its user, also if the cache drops it.
+    if ((!strcmp(type, AV_V_TACTYPE_CHAP) || !strcmp(type, AV_V_TACTYPE_MSCHAP)) && session->user && session->user->dynamic
+	&& session->user->name.len == session->username.len && !strcmp(session->user->name.txt, session->username.txt))
+	session->user_is_session_specific = 1;
+
     report(session, LOG_INFO_MAVIS, ~0, "looking for user %s in MAVIS backend", session->username.txt);
 
     if (!session->mavis_data) {
@@ -275,7 +367,23 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
     session->mavis_data->start = io_now;
     session->mavis_data->stale = 0;
 
-    av_ctx *avc = av_new((void *) mavis_callback, (void *) session);
+    struct mavis_chpw_request *request = NULL;
+    if (!strcmp(type, AV_V_TACTYPE_CHPW)) {
+	tac_realm *sr = session->ctx->realm;
+	request = Xcalloc(1, sizeof(*request));
+	request->session = session;
+	request->realm = sr;
+	request->mcx = mcx;
+	str_set(&request->username, Xstrdup(session->username.txt), session->username.len);
+	request->prev = &sr->mavis_chpw_requests;
+	request->next = sr->mavis_chpw_requests;
+	if (request->next)
+	    request->next->prev = &request->next;
+	sr->mavis_chpw_requests = request;
+	session->mavis_data->chpw_request = request;
+	mavis_expire_user(sr, &session->username);
+    }
+    av_ctx *avc = request ? av_new((void *) mavis_chpw_callback, request) : av_new((void *) mavis_callback, session);
     av_set(avc, AV_A_TYPE, AV_V_TYPE_TACPLUS);
     av_set(avc, AV_A_USER, session->username.txt);
     av_setf(avc, AV_A_TIMESTAMP, "%d", session->session_id);
@@ -369,9 +477,16 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 		data->next->mavis_data->prev = &data->next;
 	    sr->mavis_user_requests = session;
 	}
-    case MAVIS_IGNORE:
 	break;
+    case MAVIS_IGNORE:
+	if (!request)
+	    break;
     default:
+	if (request) {
+	    if (result == MAVIS_IGNORE)
+		result = MAVIS_DOWN;
+	    mavis_chpw_request_finish(request, result);
+	}
 	mavis_switch(session, avc, result);
     }
 }
@@ -390,23 +505,20 @@ static inline int parse_user_profile_single(av_ctx *avc, struct sym *sym, tac_us
     return 0;
 }
 
-// 1 if the account dates of the reply profile exclude now, -1 if the profile does not parse
 static int mavis_reply_profile_inactive(tac_session *session, av_ctx *avc)
 {
-    if (!av_get(avc, AV_A_TACPROFILE))
+    char *profile = av_get(avc, AV_A_TACPROFILE);
+    if (!profile)
 	return 0;
+    tac_user reply = {.realm = session->ctx->realm };
     struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1,
 	.regex_budget = REGEX_POSIX_BUDGET };
-    tac_user *reply = new_user(session->username.txt, S_mavis, session->ctx->realm);
-    reply->dynamic = 1;
-    int res = -1;
-    if (!parse_user_profile_multi(avc, &sym, reply, S_member, AV_A_TACMEMBER)
-	&& !parse_user_profile_single(avc, &sym, reply, "%.*s", AV_A_TACPROFILE))
-	res = (reply->valid_from && reply->valid_from > io_now.tv_sec) || (reply->valid_until && reply->valid_until <= io_now.tv_sec);
-    free_user(reply);
-    if (res < 0)
+    if (parse_user_profile_validity(&sym, &reply, av_get(avc, AV_A_TACMEMBER), profile)) {
 	mavis_parse_error(session);
-    return res;
+	return -1;
+    }
+    return (reply.valid_from && reply.valid_from > io_now.tv_sec)
+	|| (reply.valid_until && reply.valid_until <= io_now.tv_sec);
 }
 
 static __inline__ long long timediff(struct timeval *start)
@@ -455,6 +567,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     int is_info = !strcmp(type, AV_V_TACTYPE_INFO);
     int is_auth = !strcmp(type, AV_V_TACTYPE_AUTH);
     int is_chpw = !strcmp(type, AV_V_TACTYPE_CHPW);
+    int is_mschap = !strcmp(type, AV_V_TACTYPE_MSCHAP);
+    int is_chap = !strcmp(type, AV_V_TACTYPE_CHAP);
     int is_chal = !strcmp(type, AV_V_TACTYPE_CHAL);
     int is_mfa = !strcmp(type, AV_V_TACTYPE_MFA);
     int is_mab = !strcmp(type, AV_V_TACTYPE_MAB);
@@ -464,17 +578,19 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     // an endpoint has no password to change
     int mustchange = !is_mab && (av_get(avc, AV_A_PASSWORD_MUSTCHANGE) || (session->passwd_mustchange && !is_chpw));
     if (result && !strcmp(result, AV_V_RESULT_OK) && mustchange && !stale)
-	mavis_mark_user_requests_stale(session);
+	mavis_mark_user_requests_stale(session->ctx->realm, &session->username);
     // INFO still supplies the profile. MFA occurs after the password change check.
-    if (result && !strcmp(result, AV_V_RESULT_OK) && mustchange && !is_info && (!session->passwd_changeable || is_mfa)) {
-	if (!stale)
-	    mavis_expire_user(session);
-	result = AV_V_RESULT_FAIL;
+    if (result && !strcmp(result, AV_V_RESULT_OK) && mustchange && !is_info && (!session->passwd_changeable || is_mfa || !is_chal)) {
+	// also for a stale reply, and before a change dialog: a newer cache entry can hold the password that must change;
+	// a CHAL answer with a change dialog keeps the INFO user below
+	mavis_expire_user(session->ctx->realm, &session->username);
+	if (!session->passwd_changeable || is_mfa)
+	    result = AV_V_RESULT_FAIL;
     }
 
     int reply_inactive = 0;
+    int made_user = 0;
     if (result && !strcmp(result, AV_V_RESULT_OK)) {
-
 	if (is_mfa)
 	    session->mavisauth_res = S_permit;
 
@@ -504,15 +620,9 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		return;
 	}
 
-	if (is_chpw) {
-	    // Older replies for this user can finish but cannot update the cache.
-	    for (tac_session *s = r->mavis_user_requests; s; s = s->mavis_data->next)
-		if (s->username.len == session->username.len && !memcmp(s->username.txt, session->username.txt, session->username.len))
-		    s->mavis_data->stale = 1;
-	    if (stale && u && u->dynamic) {
-		RB_search_and_delete(r->usertable, u);
-		u = NULL;
-	    }
+	if (is_chpw && stale && u && u->dynamic) {
+	    RB_search_and_delete(r->usertable, u);
+	    u = NULL;
 	}
 
 	if (session->user_is_session_specific)
@@ -520,8 +630,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	else if (stale && u && u->dynamic)
 	    u = NULL;
 
-	// A final MS-CHAP reply keeps the INFO or cached user. Only the account dates of its profile apply.
-	if (!strcmp(type, AV_V_TACTYPE_MSCHAP) && u && u->dynamic) {
+	// a cached or kept user does not take the account dates of the final reply
+	if ((is_mschap || is_chap) && u && u->dynamic) {
 	    reply_inactive = mavis_reply_profile_inactive(session, avc);
 	    if (reply_inactive < 0)
 		return;
@@ -531,8 +641,10 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	if (u && !u->dynamic)
 	    r = u->realm;
 
-	// A profile that requires a password change stays in the session.
-	int caching_period = mustchange || stale || is_chal ? 0 : r->caching_period;
+	// Keep the profile in the session while a password change is pending.
+	int caching_period = r->caching_period;
+	if (caching_period && (mustchange || stale || is_chal || (!session->is_callcheck && mavis_chpw_pending(r, &session->username))))
+	    caching_period = 0;
 	int use_db = session->is_callcheck ? r->mavis_endpointdb : r->mavis_userdb;
 	if ((use_db == TRISTATE_YES) && (!u || u->dynamic)) {
 	    char *verdict = av_get(avc, AV_A_VERDICT);
@@ -547,6 +659,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		session->user = NULL;
 
 		u = new_user(username.txt, S_mavis, r);
+		made_user = 1;
 		for (tac_realm * rf = r; rf; rf = rf->parent) {
 		    rb_node_t *rbn = *usertable ? RB_search(*usertable, u) : NULL;
 		    if (!rbn)
@@ -632,8 +745,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	if (is_chal)
 	    return;
 
-	if (!strcmp(type, AV_V_TACTYPE_CHAP)) {
-	    session->mavisauth_res = S_permit;
+	if (is_chap) {
+	    session->mavisauth_res = reply_inactive ? S_deny : S_permit;
 	} else if (!strcmp(type, AV_V_TACTYPE_MSCHAP)) {
 	    session->mavisauth_res = reply_inactive ? S_deny : S_permit;
 	    char *s = av_get(avc, AV_A_PASSWORD);
@@ -651,7 +764,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	if (t)
 	    session->password_expiry = (time_t) strtol(t, NULL, 10);
 
-	if (u->dynamic)
+	// a CHAP, MS-CHAP or MFA reply for a kept user only confirms the response
+	if (u->dynamic && (made_user || !(is_chap || is_mschap || is_mfa)))
 	    u->passwd_oneshot = (r->mavis_noauthcache == TRISTATE_YES) || av_get(avc, AV_A_PASSWORD_ONESHOT) || session->passwd_oneshot || mustchange;
 
 	if (is_auth || is_chpw) {

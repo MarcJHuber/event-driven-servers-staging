@@ -93,6 +93,7 @@ struct query {
     uint32_t serial_crc;
     u_int canceled:1;
     u_int answered:1;
+    u_int once:1;		// a new child does not get the request again
     int result;
 };
 
@@ -354,10 +355,10 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 		    RB_delete(ctx->mcx->by_serial, rbn);
 		    av_free(q->ac);
 		    free(q);
-		} else if (up)
+		} else if (up && !q->once)
 		    start_query(ctx, q->ac);
 		else {
-		    // no child to answer it (respawn throttled): a backend error
+		    // no child to answer it (respawn throttled), or a request that goes to no new child: a backend error
 		    av_set(q->ac, AV_A_RESULT, AV_V_RESULT_ERROR);
 		    q->result = MAVIS_FINAL;
 		    answer_query(ctx->mcx, q);
@@ -738,6 +739,16 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	free(q);
     }
     return res;
+}
+
+int Mavis_unqueue(mavis_ctx *mcx, void *app_ctx)
+{
+    struct query q = {.ac = av_new(NULL, app_ctx) };
+    rb_node_t *rbn = RB_search(mcx->by_app_ctx, &q);
+    if (rbn)
+	RB_payload(rbn, struct query *)->once = 1;
+    av_free(q.ac);
+    return MAVIS_DOWN;
 }
 
 #define HAVE_mavis_cancel_in

@@ -90,6 +90,7 @@ struct context {
     int fd_err;
     u_int in_use:1;
     u_int canceled:1;
+    u_int once:1;		// a new child does not get the request again
     av_ctx *ac;
     int index;
     int result;
@@ -411,6 +412,30 @@ static void answer_error(mavis_ctx *mcx, struct query *q)
     }
 }
 
+// a request too long for the child gets its answer, and the child takes the next one
+static void start_backlog(struct context *ctx)
+{
+    mavis_ctx *mcx = ctx->mcx;	// start_query() can free ctx
+    while (!RB_empty(mcx->backlog_fifo)) {
+	rb_node_t *rbn = RB_first(mcx->backlog_fifo);
+	struct query *qp = RB_payload(rbn, struct query *);
+	Debug((DEBUG_PROC, "%s:%d\n", __FILE__, __LINE__));
+	RB_search_and_delete(mcx->backlog_app_ctx, qp);
+	ctx->ac = qp->ac;
+	RB_delete_but_keep_data(mcx->backlog_fifo, rbn);
+#ifdef DEBUG_RB
+	fprintf(stderr, "EXT remove backlog_fifo %p\n", qp);
+#endif
+	free(qp);
+	mcx->backlog_cur--;
+	mcx->usage++;
+	mcx->cx_stat[ctx->index].counter++;
+	mcx->cx_stat[ctx->index].counter_p++;
+	if (!start_query(ctx))
+	    break;
+    }
+}
+
 static void child_died(struct context *ctx, int cur __attribute__((unused)))
 {
     if (ctx->fd_in > -1) {
@@ -454,7 +479,7 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 
 	fork_child(ctx->mcx, i);
 
-	if (ctx->mcx->cx[i]) {
+	if (ctx->mcx->cx[i] && !ctx->once) {
 	    ctx->mcx->cx[i]->ac = ctx->ac;
 	    ctx->mcx->cx[i]->canceled = ctx->canceled;
 	    ctx->ac = NULL;
@@ -473,6 +498,8 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 		answer_error(mcx, q);
 	    }
 	    ctx->ac = NULL;
+	    if (mcx->cx[i])
+		start_backlog(mcx->cx[i]);
 	    // no child works on a request, so no answer takes the next request from the backlog
 	    while (!mcx->usage && !RB_empty(mcx->backlog_fifo)) {
 		rb_node_t *rbn = RB_first(mcx->backlog_fifo);
@@ -619,29 +646,11 @@ static void read_from_child(struct context *ctx, int cur)
 #endif
 		    }
 		    ctx->ac = NULL;
+		    ctx->once = 0;
 
 		    if (ctx->mcx->io_context_parent) {
 			mavis_ctx *mcx = ctx->mcx;	// start_query() can free ctx
-			// a request too long for the child gets its answer, and the child takes the next one
-			while (!RB_empty(mcx->backlog_fifo)) {
-			    rb_node_t *rbn = RB_first(mcx->backlog_fifo);
-			    struct query *qp = RB_payload(rbn, struct query *);
-			    Debug((DEBUG_PROC, "%s:%d\n", __FILE__, __LINE__));
-			    RB_search_and_delete(mcx->backlog_app_ctx, qp);
-			    ctx->ac = qp->ac;
-			    RB_delete_but_keep_data(mcx->backlog_fifo, rbn);
-#ifdef DEBUG_RB
-			    fprintf(stderr, "EXT remove backlog_fifo %p\n", qp);
-#endif
-			    free(qp);
-			    mcx->backlog_cur--;
-			    mcx->usage++;
-			    mcx->cx_stat[ctx->index].counter++;
-			    mcx->cx_stat[ctx->index].counter_p++;
-			    if (!start_query(ctx))
-				break;
-			}
-
+			start_backlog(ctx);
 			answer_outgoing(mcx, -1);
 		    }
 		    DebugOut(DEBUG_MAVIS);
@@ -998,6 +1007,30 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     return res;
 }
 
+static int backlog_remove(mavis_ctx *mcx, struct query *q)
+{
+    rb_node_t *r = RB_search(mcx->backlog_app_ctx, q);
+    if (!r)
+	return 0;
+    struct query *qp = RB_payload(r, struct query *);
+    mcx->backlog_cur--;
+    RB_delete(mcx->backlog_app_ctx, r);
+    // backlog_fifo frees the query, so it goes last
+    RB_search_and_delete(mcx->backlog_fifo, qp);
+    return 1;
+}
+
+int Mavis_unqueue(mavis_ctx *mcx, void *app_ctx)
+{
+    struct query q = {.ac = av_new(NULL, app_ctx) };
+    int res = backlog_remove(mcx, &q) ? MAVIS_FINAL : MAVIS_DOWN;
+    av_free(q.ac);
+    for (int i = 0; res == MAVIS_DOWN && i < mcx->child_max; i++)
+	if (mcx->cx[i] && mcx->cx[i]->ac && !mcx->cx[i]->canceled && mcx->cx[i]->ac->app_ctx == app_ctx)
+	    mcx->cx[i]->once = 1;
+    return res;
+}
+
 #define HAVE_mavis_cancel_in
 static int mavis_cancel_in(mavis_ctx *mcx, void *app_ctx)
 {
@@ -1008,13 +1041,7 @@ static int mavis_cancel_in(mavis_ctx *mcx, void *app_ctx)
 
     q.ac = av_new(NULL, app_ctx);
 
-    if ((r = RB_search(mcx->backlog_app_ctx, &q))) {
-	struct query *qp = RB_payload(r, struct query *);
-	mcx->backlog_cur--;
-	RB_delete(mcx->backlog_app_ctx, r);
-	// backlog_fifo frees the query, so it goes last
-	RB_search_and_delete(mcx->backlog_fifo, qp);
-    } else if ((r = RB_search(mcx->outgoing, &q))) {
+    if (!backlog_remove(mcx, &q) && (r = RB_search(mcx->outgoing, &q))) {
 	RB_delete(mcx->outgoing, r);
 #ifdef DEBUG_RB
 	fprintf(stderr, "EXT delete outgoing %p\n", r);

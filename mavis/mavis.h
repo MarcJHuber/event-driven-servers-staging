@@ -267,6 +267,11 @@ struct mavis_ctx {
 int mavis_method_add(mavis_ctx **, struct io_context *ctx, char *, char *);
 int mavis_init(mavis_ctx *, char *, char *);
 int mavis_cancel(mavis_ctx *, void *);
+// MAVIS_FINAL: the request waited in a queue and no backend will see it; MAVIS_DOWN: no module removed it from a queue
+int mavis_unqueue(mavis_ctx *, void *);
+// a module with a queue, retransmits or child restarts exports this, found with dlsym(): struct mavis_ctx keeps its layout;
+// after MAVIS_DOWN, such a module sends no new copy of the request
+int Mavis_unqueue(mavis_ctx *, void *);
 int mavis_drop(mavis_ctx *);
 int mavis_send(mavis_ctx *, av_ctx **);
 int mavis_recv(mavis_ctx *, av_ctx **, void *);
@@ -375,6 +380,7 @@ enum token parse_permission(struct sym *);
 u_int parse_bool(struct sym *);
 void parse(struct sym *, enum token);
 void sym_get(struct sym *);
+void sym_free_alias_cursors(struct sym *);
 enum token sym_peek(struct sym *);
 void cfg_read_config(char *, void (*)(struct sym *), char *);
 enum token keycode(char *);
