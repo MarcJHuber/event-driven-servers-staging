@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 7560fd66c09d07e3b451e91943bc52e83b47f1df $
+   $Id: 5e072ac34b9791482f5cd8862b2f9812e07a59ea $
      __________________________________________________________
 
    Table of Contents
@@ -1634,6 +1634,206 @@ mavis format custom_0 = "${server.address} ${server.port}"
        aaa.protocol = radius.tls (TCP) or aaa.protocol =
        radius.dtls (UDP). On other listeners, the daemon selects
        no RADIUS protocol, also from a tls alpn list.
+
+   A new RADIUS/DTLS client must first show that it gets the
+   datagrams that are sent to its address. The daemon sends a
+   cookie, and the client must send its ClientHello again with
+   this cookie:
+
+     * On a listener with DTLS 1.2, a ClientHello that is not in
+       fragments, has no valid cookie, and has no cookie extension
+       of a HelloRetryRequest gets a HelloVerifyRequest of 60
+       bytes (RFC 6347 4.2.1), if the worker does not continue it
+       with DTLS 1.3 (see the next item). The worker keeps no
+       state for it and counts no user. With worker processes,
+       spawnd counts the datagram as a user until it reads the
+       report of the worker that it is done. The worker that gets
+       the ClientHello with the cookie checks the cookie, and only
+       then makes a context. In a build with OpenSSL 3.5,
+       DTLSv1_listen() gives the first ServerHello the record
+       sequence number 1, not the record sequence number of the
+       ClientHello with the cookie (RFC 6347 4.2.1). OpenSSL 4.1
+       uses the number of the ClientHello. If the
+       HelloVerifyRequest also had the number 1 (the client sent
+       its first ClientHello again), the client can drop the
+       ServerHello as a copy. It then sends its ClientHello again
+       after its timer.
+     * A ClientHello that is not in fragments and offers DTLS 1.3
+       to a listener with DTLS 1.3 gets a HelloRetryRequest with
+       the cookie (RFC 9147 5.1), also when the client offers DTLS
+       1.2 too. Only the worker that sent the HelloRetryRequest
+       can continue the handshake, so the handshake waits in this
+       worker for the ClientHello with the cookie. A second
+       ClientHello after a HelloRetryRequest that comes to a
+       worker without its handshake (it ended) gets no reply, also
+       when it offers DTLS 1.2 too. A handshake that waits counts
+       no user in the worker. With worker processes, spawnd counts
+       the first ClientHello as a user until it reads the report
+       of the worker that it is done. The worker can send the
+       HelloRetryRequest before spawnd reads this report. After
+       it, the handshake that waits counts no user in spawnd.
+       After the ClientHello with a valid cookie, it is a user. If
+       the worker has no free user slot then, it ends the
+       handshake. The worker also ends the handshake if it can not
+       tell spawnd about the new user, for example when its socket
+       to spawnd is full. The log message for this case is
+       different from the message for a worker without a free user
+       slot. If the message to spawnd fails for another cause than
+       a full socket, the worker also retires. A worker that
+       retires keeps its handshakes that wait, and it exits only
+       after they end. It starts no new handshake that waits: it
+       sends no reply to a new ClientHello that offers only DTLS
+       1.3, and it sends the HelloVerifyRequest of DTLS 1.2 to a
+       new ClientHello that offers DTLS 1.2 too, if the listener
+       has DTLS 1.2. Each one ends as in a worker that does not
+       retire, but at the latest about 5 seconds plus two times
+       cleanup interval after the worker retired, also when its
+       client keeps sending. In single-process mode, it also ends
+       the handshake when the number of users is at the user limit
+       of spawnd. With worker processes, spawnd does not refuse
+       this user, so the number of users can go above its user
+       limit (users max times instances max): each handshake that
+       spawnd did not count yet when the number of users gets to
+       the limit (it waits, or its worker did not tell spawnd yet)
+       can add one user above it (see overload in the spawnd
+       manual). This user also counts for the worker of the
+       handshake, so the worker can have more users than users
+       max, also when the total number of users is below the
+       limit. The client then gets DTLS 1.3. This needs OpenSSL
+       4.1 or later.
+     * A handshake that waits ends about 5 seconds after the last
+       datagram with data from the client or after the
+       HelloRetryRequest (one HelloRetryRequest round trip and two
+       resends of the ClientHello), and the worker closes its
+       socket. In a worker that does not retire, this time does
+       not run during the device lookup through MAVIS. Only the
+       time limits of the MAVIS module apply to the lookup, as for
+       other new connections, and a full table ends the oldest
+       handshake (see below). A worker has at most 256 handshakes
+       that wait, and at most a quarter of its file descriptors.
+       Before the cookie, the worker sends no more bytes to the
+       address of the client than it got from there. A datagram
+       above that is not sent, as if it were lost.
+     * When the table of a worker is full, a new ClientHello that
+       offers DTLS 1.2 too gets the HelloVerifyRequest of DTLS 1.2
+       from a listener with DTLS 1.2, and the client continues
+       with DTLS 1.2. This is different from RFC 9325 3.1.2, which
+       prefers DTLS 1.3: the worker keeps no state for the
+       HelloVerifyRequest, so a full table does not stop the
+       client. For a new ClientHello that can not use DTLS 1.2 on
+       its listener, and for the first fragment of a new
+       ClientHello (see below), a worker that does not retire ends
+       the oldest handshake that waits, to make room for the new
+       one. The worker does this only if a device in the
+       configuration matches the source address of the new
+       ClientHello. A ClientHello from an address that no device
+       matches leaves no context, and it ends no handshake that
+       waits. So new ClientHellos of DTLS 1.3 from addresses that
+       devices match (from other source addresses or source ports)
+       must come faster than the clients answer the
+       HelloRetryRequest to keep a client of DTLS 1.3 out. This
+       applies only to a ClientHello that spawnd gives to a
+       worker. At its user limit, spawnd handles a new ClientHello
+       as overload sets, and with overload = close the client gets
+       no reply.
+     * A build with OpenSSL before 4.1 has no DTLS 1.3. In a build
+       with OpenSSL 4.1 and a listener without DTLS 1.3 (tls =
+       DTLSv1.2), a ClientHello that offers DTLS 1.2 and DTLS 1.3
+       gets the HelloVerifyRequest of DTLS 1.2, and a ClientHello
+       that is not in fragments and offers only DTLS 1.3 gets no
+       reply. A first ClientHello in fragments that offers only
+       DTLS 1.3 gets the HelloVerifyRequest of DTLS 1.2: the
+       worker sends it for the first fragment, before the version
+       is known. A client of DTLS 1.3 only then ends the
+       handshake. A ClientHello that is not in fragments and
+       offers only DTLS 1.0 gets no reply. A listener with only
+       DTLS 1.3 (tls = DTLSv1.3) sends no HelloVerifyRequest: a
+       ClientHello that offers only DTLS 1.2 gets no reply, also
+       with a valid cookie. A first ClientHello of DTLS 1.2 in
+       fragments (without a cookie) waits for its cookie (see
+       below), and OpenSSL refuses it when it is complete. On this
+       listener, a ClientHello in fragments with a cookie gets no
+       reply.
+     * A first ClientHello in fragments (usually one fragment in
+       each datagram) is different. An example is a ClientHello of
+       DTLS 1.3 with the key share of X25519MLKEM768 at a path MTU
+       of 1280. DTLSv1_listen() looks only at the first fragment,
+       and it does not put fragments together. The first fragment
+       of the first ClientHello (without a cookie) must hold at
+       least the version of the ClientHello (2 bytes). RFC 6347
+       4.2.3 and RFC 9147 5.5 do not set this minimum. The
+       supported_versions extension can be in a later fragment. On
+       a listener with DTLS 1.3, the first fragment makes a
+       handshake that waits, as above: it counts no user, the
+       table and the time of the handshakes that wait apply to it,
+       and the worker sends no more bytes than it got. A worker
+       that retires makes no new handshake that waits: on a
+       listener with DTLS 1.3, it sends no reply to the first
+       fragment, also when the listener has DTLS 1.2 too. A
+       handshake that already waits in this worker continues.
+       OpenSSL puts the fragments together. When the ClientHello
+       is complete, OpenSSL sends the HelloVerifyRequest (DTLS
+       1.2) or the HelloRetryRequest with the cookie (DTLS 1.3).
+       It sends the ServerHello and the certificate only after the
+       ClientHello with a valid cookie, and the handshake then
+       becomes a user. In this handshake, OpenSSL 4.1 gives the
+       ServerHello of DTLS 1.2 the next record sequence number of
+       the server, not the number of the ClientHello with the
+       cookie (RFC 6347 4.2.1). On a listener without DTLS 1.3,
+       and in a build without DTLS 1.3, the first fragment gets
+       the HelloVerifyRequest at once if its version is DTLS 1.2,
+       and the worker keeps nothing. A first fragment of DTLS 1.0
+       gets no reply there. A first fragment in a datagram of less
+       than 60 bytes gets no reply there, because the
+       HelloVerifyRequest would be larger. A ClientHello with a
+       valid cookie in fragments goes to DTLSv1_listen() if the
+       cookie is in its first fragment. On a listener without DTLS
+       1.3, a ClientHello with the cookie whose first fragment
+       ends before the end of the cookie makes no context, as in
+       DTLSv1_listen(): a first fragment of at least 125 bytes
+       (with its headers) always holds the cookie. Other fragments
+       make no context, for example a fragment that does not start
+       at the first byte of the ClientHello. As for
+       DTLSv1_listen(), the first record of the datagram must hold
+       only this first fragment. A datagram that starts with
+       another record, or a record with more than one fragment,
+       makes no context, although RFC 6347 4.2.3 and RFC 9147 5.5
+       permit both.
+     * The cookie is an HMAC-SHA256 of the address and port of the
+       client and of the local address and port. The key comes
+       from a random secret that spawnd makes at start and gives
+       to all its workers. The key changes each 60 seconds, and a
+       cookie of the key before stays valid. The worker checks the
+       cookie of DTLS 1.2 in a ClientHello that is not in
+       fragments when it reads it, before the device lookup
+       through MAVIS. After the lookup, DTLSv1_listen() checks it
+       again with the keys of that first check, so a lookup that
+       ends after the next change of the key does not refuse it. A
+       handshake that waits (see above) had its device lookup
+       before the cookie, and OpenSSL checks its cookie when it
+       comes. After a SIGHUP, the new image of spawnd gets the
+       secret from the old image, so a cookie stays valid across a
+       reload. If the new image can not get the secret, it makes a
+       new one and logs this, and the cookies of the old secret
+       are not valid. On a listener with DTLS 1.2, a client that
+       sends a cookie that is not valid any more, in a ClientHello
+       that is not in fragments, offers DTLS 1.2, and has no
+       cookie extension of a HelloRetryRequest, gets a new
+       HelloVerifyRequest. But the worker then refuses its next
+       ClientHello (message sequence 2): the worker and
+       DTLSv1_listen() accept only the message sequences 0 and 1.
+       The client must start again. Thus a ClientHello in
+       fragments with such a cookie gets no reply, and a
+       ClientHello of DTLS 1.3 only with such a cookie gets no
+       reply. The cookie does not include the fields of the
+       ClientHello, which RFC 6347 4.2.1 recommends: a first
+       fragment does not always hold them, and OpenSSL gives the
+       cookie functions no ClientHello.
+     * A first DTLS datagram that is not a ClientHello gets no
+       reply and no context. On a listener with auto-detection, a
+       plain RADIUS packet is not a DTLS datagram and needs no
+       cookie. On a DTLS listener without auto-detection, a plain
+       RADIUS packet also gets no reply and no context.
 
    The following configuration options are available:
 
