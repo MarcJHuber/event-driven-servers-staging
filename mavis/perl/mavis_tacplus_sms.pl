@@ -29,7 +29,7 @@ use strict;
 use Mavis;
 use Digest::MD5 qw(md5_hex);
 use POSIX qw(strftime);
-use Fcntl qw(:mode :flock);
+use Fcntl qw(:mode :flock O_RDWR O_CREAT);
 
 # This is where OTP data is stored. Please use a safer location:
 my $base = "/tmp/sms-otp/"; # FIXME
@@ -45,6 +45,9 @@ my $otp_window = 120;
 # The downstream module may choose to omit the passwort check, if
 # supported and configured accordingly.
 my $otp_len = 6;
+
+# After this number of wrong codes the code is removed, and the next challenge sends a new code:
+my $otp_tries = 3;
 
 my $sendmail = "/usr/sbin/sendmail";
 $sendmail = $ENV{'SENDMAIL'} if exists $ENV{'SENDMAIL'};
@@ -79,9 +82,41 @@ Subject: OTP for user $user
 Serial: $serial
 OTP: $secret
 EOT
-	close ($SM);
+	close ($SM) or return undef;
 
 	1;	# undef: failure, defined: success
+}
+
+# The code file, opened and locked; undef if there is none (and $create is false), or if it is locked and $nowait is
+# true. Each change of a code file is done with its lock held, so a locked file that has no link was removed: open it again.
+sub open_code_file($$;$) {
+	my ($file, $create, $nowait) = @_;
+	for (1 .. 5) {
+		my $F;
+		sysopen($F, $file, O_RDWR | ($create ? O_CREAT : 0), 0600) or return undef;
+		chmod(0600, $F) if $create;	# also with a umask that takes the write bit
+		return $F if flock($F, LOCK_EX | ($nowait ? LOCK_NB : 0)) && (stat($F))[3];
+		close $F;
+	}
+	return undef;
+}
+
+sub read_code_file($) {
+	my $F = shift;
+	my %v;
+	local $/ = "\n";
+	seek($F, 0, 0);
+	while (my $in = <$F>) {
+		$v{$1} = $2 if $in =~ /^(\w+)=(.+)$/;
+	}
+	return %v;
+}
+
+# true if the file has the new text
+sub write_code_file($%) {
+	my ($F, %v) = @_;
+	select((select($F), $| = 1)[0]);
+	return seek($F, 0, 0) && truncate($F, 0) && print $F map { "$_=$v{$_}\n" } sort keys %v;
 }
 
 my $cleanup_count = 0;
@@ -89,18 +124,16 @@ my $cleanup_count = 0;
 sub cleanup () {
 	my $DIR;
 	opendir($DIR, $base) || die;
-	my @entries = grep { /^[0-9a-zA-z]{64}$/ } readdir($DIR);
+	my @entries = grep { /^[0-9a-f]{64}$/ } readdir($DIR);
 	closedir($DIR);
 
 	my $now = time;
 	for my $entry (@entries) {
-		my $mode;
-		my $mtime;
-		(undef,undef,$mode,undef,undef,undef,undef,
-			undef, undef,$mtime,undef,undef,undef) = stat("$base/$entry");
-		if (S_ISREG($mode) && ($mtime + $otp_window < $now)) {
-			unlink "$base/$entry";
-		}
+		# a file in use is not expired
+		my $F = open_code_file("$base/$entry", 0, 1) or next;
+		my @st = stat($F);
+		unlink "$base/$entry" if S_ISREG($st[2]) && ($st[9] + $otp_window < $now);
+		close $F;
 	}
 }
 
@@ -109,89 +142,51 @@ sub get_otp_serial($$) {
 
 	my $user = $_[0];
 	my $remote_ip = $_[1];
-	my $expires = undef;
-	my $hash = undef;
-	my $serial = undef;
-	my $secret = undef;
 
 	my $file = "$base/" . md5_hex($user) . md5_hex($remote_ip);
-
-	my $F;
-	if (open $F, $file) {
-		my $in;
-		foreach $in (split(/\n/, <$F>)) {
-			if ($in =~ /^expires=(\d+)$/) {
-				$expires = $1;
-				next;
-			}
-			if ($in =~ /^hash=(.*)$/) {
-				$hash = $1;
-				next;
-			}
-			if ($in =~ /^serial=(.*)$/) {
-				$serial = $1;
-				next;
-			}
-		}
+	my $F = open_code_file($file, 1) or return undef;
+	my %v = read_code_file($F);
+	if (defined($v{expires}) && ($v{expires} >= time) && defined($v{serial}) && defined($v{hash})) {
 		close $F;
-		if (defined($expires) && ($expires >= time) && defined($serial)){
-			return $serial;
-		}
+		return $v{serial};
 	}
 
-	$serial = strftime "%Y%m%d%H%M%S", localtime;
-	$secret = "";
+	my $serial = strftime "%Y%m%d%H%M%S", localtime;
+	my $secret = "";
 	while (length($secret) < $otp_len) {
 		my $byte = ord(random_bytes(1));
 		$secret .= $byte % 10 if $byte < 250;	# 250 = 25 * 10: no digit more likely than another
 	}
-	$hash = md5_hex($secret);
-	$expires = time + $otp_window;	# seconds
 
-	if (sms_send($user, $serial, $secret)) {
-		open ($F, ">$file") || die;
-		print $F "serial=$serial\nhash=$hash\nexpires=$expires\n";
-		close $F;
-	}
+	my $sent = sms_send($user, $serial, $secret)
+		&& write_code_file($F, serial => $serial, hash => md5_hex($secret), expires => time + $otp_window);
+	unlink $file unless $sent;
+	close $F;
 
-	return $serial;
+	return $sent ? $serial : undef;
 }
 
 sub sms_challenge($$){
-	return "SMS serial is " . get_otp_serial($_[0], $_[1]);
+	my $serial = get_otp_serial($_[0], $_[1]);
+	return defined($serial) ? "SMS serial is $serial" : undef;
 }
 
 sub sms_verify($$$){
 	my $user = $_[0];
 	my $pin = $_[1];
 	my $remote_ip = $_[2];
-	my $expires = undef;
-	my $hash = undef;
 
 	if (defined($pin)) {
 		my $file = "$base/" . md5_hex($user) . md5_hex($remote_ip);
-		my $F;
-		# a code is good for one login: the lock and the link count stop a second use, also in another process
-		if ((open $F, $file) && flock($F, LOCK_EX) && (stat($F))[3]) {
-			my $in;
-			foreach $in (split(/\n/, <$F>)) {
-				if ($in =~ /^expires=(\d+)$/) {
-					$expires = $1;
-					next;
-				}
-				if ($in =~ /^hash=(.*)$/) {
-					$hash = $1;
-					next;
-				}
-			}
-			if (defined($expires) && ($expires >= time) && defined($hash) &&
-				(md5_hex($pin) eq $hash)){
-				unlink $file;
-				close $F;
-				return 0;
-			}
+		# a code is good for one login, and for $otp_tries wrong codes
+		my $F = open_code_file($file, 0);
+		if ($F) {
+			my %v = read_code_file($F);
+			my $ok = defined($v{expires}) && ($v{expires} >= time) && defined($v{hash}) && (md5_hex($pin) eq $v{hash});
+			unlink $file if $ok || ++$v{tries} >= $otp_tries || !write_code_file($F, %v);
+			close $F;
+			return 0 if $ok;
 		}
-		close $F;
 	}
 	return 1;
 }
@@ -265,7 +260,12 @@ while ($in = <>) {
 		    }
 		} elsif ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHAL){
 			$V[AV_A_CHALLENGE] = sms_challenge($name, $V[AV_A_IPADDR]);
-			$V[AV_A_RESULT] = AV_V_RESULT_OK;
+			if (defined $V[AV_A_CHALLENGE]) {
+				$V[AV_A_RESULT] = AV_V_RESULT_OK;
+			} else {
+				$V[AV_A_USER_RESPONSE] = "Permission denied.";
+				$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
+			}
 			$result = MAVIS_FINAL;
 		} else {
 		    $V[AV_A_USER_RESPONSE] = "Not implemented.";
