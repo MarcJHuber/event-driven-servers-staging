@@ -1417,8 +1417,6 @@ static void do_enable_augmented(tac_session *session)
 	*u++ = 0;
 	session->password = u;
 	session->authen_data->msg = NULL;
-	if (password_requirements_failed(session, info))
-	    return;
     }
 
     if (set_tac_user(session, info))
@@ -1429,6 +1427,10 @@ static void do_enable_augmented(tac_session *session)
 	authen_final(session, S_deny, info, hint, resp, 0, NULL, 0);
 	return;
     }
+
+    // after the device script: the password ACL can read its label
+    if (password_requirements_failed(session, info))
+	return;
 
     if (query_mavis_info_login(session, do_enable_augmented))
 	return;

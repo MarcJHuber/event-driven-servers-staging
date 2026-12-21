@@ -262,6 +262,7 @@ EXPIRY = """
 """ % dict(soon=NOW + 3 * DAY, later=NOW + 30 * DAY, past=NOW - 60, tomorrow=NOW + DAY)
 
 EXPIRES = "This account will expire soon.\n"
+MINREQ = "Password doesn't meet minimum requirements.\n"
 
 
 class Expiry(DaemonTestCase):
@@ -529,6 +530,21 @@ class AugmentedEnableDeviceScript(DaemonTestCase):
         self.assertIn("/enable/", self.CONFIG)
         r = self.connect(source="127.0.0.52").enable("login loginpw", user="$enable$")
         self.assertEqual(r.statuses, ["GETPASS", "PASS"], r)
+
+
+@needs_loopback_net
+class AugmentedEnablePasswordAcl(DaemonTestCase):
+    """The password ACL of augmented enable runs after the device script, so it sees a label of the script."""
+
+    CONFIG = ('\tacl strictpw { if ("$${label}" == strict && password =~ /^......./) permit deny }\n'
+              "\tpassword acl = strictpw\n") + ENABLE.replace(
+        "augmented-enable = permit", "augmented-enable = permit\n\t\tscript { label = strict }")
+
+    def test_label_of_the_device_script(self):
+        for line, status, msg in (("login loginpw", "PASS", ""), ("login short", "FAIL", MINREQ)):
+            with self.subTest(line=line):
+                r = self.connect(source="127.0.0.52").enable(line, user="$enable$")
+                self.assertEqual((r.statuses, r.server_msg), (["GETPASS", status], msg), r)
 
 
 @needs_loopback_net

@@ -291,6 +291,25 @@ class AugmentedEnableMavisPrefetch(AugmentedEnableMavisUser):
 
 
 @needs_loopback_net
+class AugmentedEnableMavisPasswordAcl(DaemonTestCase):
+    """The password ACL sees the label that the device script sets for the user of the line, before any MAVIS request."""
+
+    CONFIG = AUGMENTED_ENABLE.replace("login backend = mavis", "login backend = mavis prefetch").replace(
+        "augmented-enable = permit", "augmented-enable = permit\n\t\tscript { if (user == bob) label = strict }") + (
+        '\tacl strictpw { if ("$${label}" == strict) permit deny }\n\tpassword acl = strictpw\n')
+
+    def test_label_of_the_device_script(self):
+        stub = Stub(self.daemon)
+        stub.set(users={"alice": {"password": "alicepw"}, "bob": {"password": "bobpw"}})
+        r = self.connect(source="127.0.0.92").enable("alice alicepw", user="$enable$")
+        self.assertEqual((r.statuses, r.server_msg), (["GETPASS", "FAIL"], "Password doesn't meet minimum requirements.\n"), r)
+        self.assertEqual(stub.requests(), [])
+        r = self.connect(source="127.0.0.92").enable("bob bobpw", user="$enable$")
+        self.assertEqual(r.statuses, ["GETPASS", "PASS"], r)
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()], [("INFO", "bob"), ("AUTH", "bob")])
+
+
+@needs_loopback_net
 class UserFilterDenies(DaemonTestCase):
     """A login that "mavis user filter" refuses fails without a MAVIS query.
 
