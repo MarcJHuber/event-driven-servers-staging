@@ -7415,7 +7415,7 @@ class ScriptConditionParser(DaemonTestCase):
                 self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=%d" % level]), r)
 
 
-# NEST_DEPTH_MAX in tac_plus-ng/config.c: script blocks and nets nest at most this many levels
+# NEST_DEPTH_MAX in mavis/mavis.h: script blocks (and nets of tac_plus-ng) nest at most this many levels
 NEST_DEPTH_MAX = 4096
 
 # a script with n levels of blocks or if/else statements; "if (...) { }" is two levels

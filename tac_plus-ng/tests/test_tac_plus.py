@@ -20,7 +20,8 @@ from tactest.daemon import cpu_ns, parse_only, proc_stat, sanitizers
 from tactest.tacacs import (ACCT_FLAG_STOP, AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
                             VERSION_ONE, Packet)
 from test_author import ReplyArgumentLimitTests, long_arg, many_sets
-from test_mavis import COND_DEPTH_MAX, DEEP_CONDITIONS, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET, worker_leaks
+from test_mavis import (COND_DEPTH_MAX, DEEP_CONDITIONS, NEST_DEPTH_MAX, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET,
+                         worker_leaks)
 from test_process import DoneMessagesWaitForSpawnd, RetiringWorkerTests
 from test_mavis_wire import MALFORMED_BACKEND
 
@@ -331,6 +332,106 @@ class DeepCondition(TacPlusTestCase):
             with self.subTest(condition=condition[:24], length=len(condition)):
                 self.assertEqual(pap("deep%d" % i, "if %s permit" % condition), parse_error)
                 self.assertEqual(d.workers(), workers)
+
+
+# tac_plus scripts with n levels of blocks or if/else statements; "if (...) { }" is two levels
+NESTED_SCRIPTS = {
+    "blocks": lambda n: "{ " * n + "permit" + " }" * n,
+    "if": lambda n: "if (time == always) " * n + "permit",
+    "if with block": lambda n: "if (time == always) { " * (n // 2) + "{ " * (n % 2) + "permit" + " }" * (n % 2) + " }" * (n // 2),
+    "else": lambda n: "if (time != always) deny else " * n + "permit",
+}
+
+
+class ScriptNesting(TacPlusTestCase):
+    """The script parser reads a list of statements in a loop and stops at NEST_DEPTH_MAX levels.
+
+    Before, it called itself for each statement and each level: a long or deep back-end profile stopped the worker.
+    The tac_plus-ng counterpart is ScriptNesting in test_mavis.py.
+    """
+
+    CONFIG = Stub.module(childs=(1, 1)) + '\tuser backend = mavis\n\tpap backend = mavis\n\ttimespec = always { "* * * * *" }\n'
+    users = 0
+
+    def author(self, script):
+        """The status of a command authorization with the script, for a new user: tac_plus answers a known user from its cache.
+
+        Only a "permit" of the script permits the command: the profile has no "cmd" entries.
+        """
+        ScriptNesting.users += 1
+        user, other = "bob%d" % self.users, "alice%d" % self.users
+        Stub(self.daemon).set(users={user: {"password": "pw", "profile": "{ service = shell { script = { %s } } }" % script},
+                                     other: {"password": "pw"}})
+        with self.connect() as c:
+            r = self.connect().author(user, ["service=shell", "cmd=show", "cmd-arg=version"])
+            self.assertEqual(c.pap(other, "pw").status_name, "PASS")
+        return r.status_name
+
+    def test_script_decides(self):
+        for script, expected in (("permit", "PASS_ADD"), ("deny", "FAIL"), ("context = x", "FAIL"), ("nonsense", "ERROR")):
+            with self.subTest(script=script):
+                self.assertEqual(self.author(script), expected)
+
+    @unittest.skipUnless(LINUX, "processes are found through /proc")
+    def test_nested_backend_script(self):
+        """At the limit, the script works; one level more and 100000 levels make the profile invalid."""
+        workers = self.daemon.workers()
+        for name, script in NESTED_SCRIPTS.items():
+            for n, expected in ((NEST_DEPTH_MAX, "PASS_ADD"), (NEST_DEPTH_MAX + 1, "ERROR"), (100000, "ERROR")):
+                with self.subTest(name=name, levels=n):
+                    self.assertEqual(self.author(script(n)), expected)
+                    self.assertEqual(self.daemon.workers(), workers)
+
+    def test_deepest_condition_in_the_deepest_block(self):
+        """The limits of blocks and of conditions together fit on the stack."""
+        condition = "!" * COND_DEPTH_MAX + "time == always"
+        script = "if (time == always) { " * (NEST_DEPTH_MAX // 2 - 1) + "if %s { permit }" % condition
+        self.assertEqual(self.author(script + " }" * (NEST_DEPTH_MAX // 2 - 1)), "PASS_ADD")
+
+    @unittest.skipUnless(LINUX, "processes are found through /proc")
+    def test_long_backend_script(self):
+        """A list of statements is no nesting: 200000 statements work. Before, the worker stopped.
+
+        In the deepest of NEST_DEPTH_MAX - 1 blocks, they parse in linear time: the parser appends each statement at the
+        end of the list. With a walk to the end of the list in each block, this took more than 4 s (gcc -O2).
+        """
+        workers = self.daemon.workers()
+        deep = NEST_DEPTH_MAX - 1
+        for script in [(statement + " ") * 200000 + "permit" for statement in ("context = x", "{ context = x }")] + [
+                "{ " * deep + "context = x " * 200000 + "permit" + " }" * deep]:
+            with self.subTest(script=script[:24]):
+                self.assertEqual(self.author(script), "PASS_ADD")
+                self.assertEqual(self.daemon.workers(), workers)
+
+    @unittest.skipUnless(LINUX, "processes are found through /proc")
+    def test_block_is_a_list(self):
+        """The statements after a block follow its last statement. Before, the second statement of
+        the block was lost, and the statement after an empty block stopped the worker."""
+        workers = self.daemon.workers()
+        for script, expected in (("{ context = x deny } permit", "FAIL"), ("{ context = x { } deny } permit", "FAIL"),
+                                 ("{ } permit", "PASS_ADD"), ("{ { } { } } permit", "PASS_ADD")):
+            with self.subTest(script=script):
+                self.assertEqual(self.author(script), expected)
+                self.assertEqual(self.daemon.workers(), workers)
+
+    def test_nested_configuration(self):
+        """In the configuration file, too deep nesting is a parse error; a long list of statements is not."""
+        cases = [("user %s" % name, '\tuser = u { service = shell { script = { %s } } }\n' % script(n), n)
+                 for name, script in NESTED_SCRIPTS.items() for n in (NEST_DEPTH_MAX, NEST_DEPTH_MAX + 1, 100000)]
+        cases += [("acl", "\tacl script = deep { %s }\n" % NESTED_SCRIPTS["blocks"](n), n)
+                  for n in (NEST_DEPTH_MAX, NEST_DEPTH_MAX + 1, 100000)]
+        cases += [("long user", '\tuser = u { service = shell { script = { %spermit } } }\n' % ("context = x " * 200000), 1),
+                  ("long acl", "\tacl script = long { %spermit }\n" % ("{ context = x } " * 200000), 1)]
+        for name, body, n in cases:
+            with self.subTest(name=name, levels=n):
+                body = '\ttimespec = always { "* * * * *" }\n' + body
+                code, out = parse_only(self.scratch_file("deep.cfg", config.render(config.TAC_PLUS, body=body)), program="tac_plus")
+                if n <= NEST_DEPTH_MAX:
+                    self.assertEqual(code, 0, out[-2000:])
+                else:
+                    self.assertEqual(code, 78, out[-2000:])
+                    self.assertIn("Script blocks nested too deeply.", out)
+
 
 
 class ProfileRegexCase(TacPlusTestCase):
