@@ -1903,14 +1903,24 @@ Username:</emphasis></screen>
               connection or on many connections, gets the reply of each
               failed session after 1 second. Thus, the delay does not limit
               the number of passwords that a client can try in a period of
-              time. The daemon does not delay RADIUS replies.</para>
+              time. One connection can hold a maximum of 64 delayed replies.
+              If a 65th reply must wait, the daemon closes the connection,
+              and the client gets none of the delayed replies of that
+              connection. The daemon does not delay RADIUS replies.</para>
             <para>To limit the number of failed authentications in a period
               of time, use the MAVIS module <literal>tacauth_limit</literal>
               (see the MAVIS documentation). By default, it counts the
               failures for each user, remote address of the user and realm.
-              It counts only the password checks that go to MAVIS, not the
-              logins that the daemon checks itself, for example with a
-              password in the configuration.</para>
+              The remote address (TACACS+ <literal>rem_addr</literal> or
+              RADIUS Calling-Station-Id) separates the counters only if it
+              is a valid IP address. If it is not, for example if it is a
+              MAC address, all failures of a user in a realm go to one
+              counter. The module counts and refuses only the MAVIS
+              requests of the type <literal>AUTH</literal>, for example
+              ASCII and PAP logins. It does not count or refuse CHAP and
+              MS-CHAP checks. It also does not count the logins that the
+              daemon checks itself, for example with a password in the
+              configuration.</para>
           </listitem>
           <listitem>
             <para><literal>anonymous-enable =</literal> (
