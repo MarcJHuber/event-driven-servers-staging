@@ -41,6 +41,8 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 		char *hashfile;		\
 		char *hashfile_tmp;	\
 		int dir;		\
+		dev_t dir_dev;		\
+		ino_t dir_ino;		\
 		rb_tree_t *pending;	\
 		struct pending *pending_first;	\
 		struct pending *pending_last;	\
@@ -62,11 +64,18 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 static const int identity[] = { AV_A_TYPE, AV_A_USER, AV_A_TACTYPE, AV_A_TIMESTAMP, AV_A_SERIAL };
 #define IDENTITY_COUNT (sizeof(identity) / sizeof(identity[0]))
 
+// "xx/<32 hex digits>.t" and its NUL
+#define TAINT_NAME_SIZE 38
+// the content of a taint file: a random generation in hex digits
+#define TAINT_GEN_LEN 32
+
 struct pending {
     uintptr_t app_ctx;		// an integer: the app_ctx can be gone
     char *identity[IDENTITY_COUNT];
     char hash[33];
     int user_expired;		// an INFO request with a user file older than "user cache timeout"
+    char taint[TAINT_NAME_SIZE];
+    int no_write;		// the module could not read the taint file
     struct pending *prev;
     struct pending *next;
 };
@@ -108,7 +117,7 @@ static struct pending *pending_lookup(mavis_ctx *mcx, void *app_ctx)
     return RB_lookup(mcx->pending, &key);
 }
 
-static struct pending *pending_add(mavis_ctx *mcx, av_ctx *ac, char *hash)
+static struct pending *pending_add(mavis_ctx *mcx, av_ctx *ac, char *hash, char *taint, int no_write)
 {
     if (mcx->pending_count >= PENDING_MAX)
 	pending_remove(mcx, mcx->pending_first);
@@ -118,6 +127,8 @@ static struct pending *pending_add(mavis_ctx *mcx, av_ctx *ac, char *hash)
 	if (av_get(ac, identity[i]))
 	    p->identity[i] = Xstrdup(av_get(ac, identity[i]));
     memcpy(p->hash, hash, 32);
+    memcpy(p->taint, taint, TAINT_NAME_SIZE);
+    p->no_write = no_write;
     p->prev = mcx->pending_last;
     if (mcx->pending_last)
 	mcx->pending_last->next = p;
@@ -143,16 +154,53 @@ static enum pending_match pending_match(struct pending *p, av_ctx *ac)
     return PENDING_SAME;
 }
 
-// the file name of the request of this app_ctx, into hash; PENDING_OTHER if the answer differs in its identity
-static enum pending_match pending_take(mavis_ctx *mcx, av_ctx *ac, char *hash)
+// the file name and the taint file name of the request of this app_ctx; PENDING_OTHER if the answer differs in its identity
+static enum pending_match pending_take(mavis_ctx *mcx, av_ctx *ac, char *hash, char *taint, int *no_write)
 {
     struct pending *p = pending_lookup(mcx, ac->app_ctx);
     enum pending_match match = pending_match(p, ac);
     if (match == PENDING_NONE)
 	return match;
     memcpy(hash, p->hash, 32);
+    memcpy(taint, p->taint, TAINT_NAME_SIZE);
+    *no_write = p->no_write;
     pending_remove(mcx, p);
     return match;
+}
+
+// the taint files that this process could not write, for all instances of the module (realms can share a directory)
+static rb_tree_t *taint_failed = NULL;
+static int taint_failed_full = 0;
+
+struct taint_key {
+    dev_t dev;			// of the cache directory
+    ino_t ino;
+    char taint[TAINT_NAME_SIZE];
+};
+
+static int taint_failed_cmp(const void *a, const void *b)
+{
+    const struct taint_key *x = a, *y = b;
+    if (x->dev != y->dev)
+	return (x->dev > y->dev) - (x->dev < y->dev);
+    if (x->ino != y->ino)
+	return (x->ino > y->ino) - (x->ino < y->ino);
+    return strcmp(x->taint, y->taint);
+}
+
+static struct taint_key *taint_key(mavis_ctx *mcx, char *taint, struct taint_key *key)
+{
+    memset(key, 0, sizeof(struct taint_key));
+    key->dev = mcx->dir_dev;
+    key->ino = mcx->dir_ino;
+    memcpy(key->taint, taint, TAINT_NAME_SIZE);
+    return key;
+}
+
+static int taint_failed_has(mavis_ctx *mcx, char *taint)
+{
+    struct taint_key key;
+    return taint_failed_full || RB_lookup(taint_failed, taint_key(mcx, taint, &key));
 }
 
 #define HAVE_mavis_cancel_in
@@ -179,7 +227,9 @@ static int mavis_init_in(mavis_ctx *mcx)
     mcx->egid = getegid();
     if (!mcx->pending)
 	mcx->pending = RB_tree_new(pending_cmp, pending_free);
-    if (!mcx->pending) {
+    if (!taint_failed)
+	taint_failed = RB_tree_new(taint_failed_cmp, free);
+    if (!mcx->pending || !taint_failed) {
 	logerr("module %s: RB_tree_new", MAVIS_name);
 	exit(EX_OSERR);
     }
@@ -214,6 +264,14 @@ static int mavis_init_in(mavis_ctx *mcx)
 	}
 	if (fn < 0 && mcx->dir > -1)
 	    logerr("module %s: can't write to directory %s", MAVIS_name, mcx->hashdir);
+	struct stat st;
+	if (fn > -1 && fstat(mcx->dir, &st)) {
+	    logerr("module %s: can't use directory %s", MAVIS_name, mcx->hashdir);
+	    fn = -1;
+	} else if (fn > -1) {
+	    mcx->dir_dev = st.st_dev;
+	    mcx->dir_ino = st.st_ino;
+	}
 
 	UNUSED_RESULT(setegid(mcx->egid));
 	UNUSED_RESULT(seteuid(mcx->euid));
@@ -343,7 +401,8 @@ static void mavis_drop_in(mavis_ctx *mcx)
     mcx->pending_count = 0;
 }
 
-static void get_hash(mavis_ctx *mcx, av_ctx *ac, char *buf)
+// gen: the generation of the user from the taint file, empty without one
+static void get_hash(mavis_ctx *mcx, av_ctx *ac, char *gen, char *buf)
 {
     u_char u[16];
     myMD5_CTX m;
@@ -366,9 +425,107 @@ static void get_hash(mavis_ctx *mcx, av_ctx *ac, char *buf)
     char *tactype = av_get(ac, AV_A_TACTYPE);
     if (tactype && !strcmp(tactype, AV_V_TACTYPE_MAB))
 	myMD5Update(&m, AV_V_TACTYPE_MAB, sizeof(AV_V_TACTYPE_MAB) - 1);
+    // a new generation gives each file of the user a new name: the old files are not read again
+    if (*gen) {
+	myMD5Update(&m, (u_char *) "\n", 1);
+	myMD5Update(&m, (u_char *) gen, TAINT_GEN_LEN);
+    }
     myMD5Final(u, &m);
     tohex(u, 16, buf);
     DebugOut(DEBUG_MAVIS);
+}
+
+// the taint file "xx/<hash>.t" of the user of a request; its own salt keeps it apart from the cache file names
+static void taint_name(av_ctx *ac, char *buf)
+{
+    u_char u[16];
+    myMD5_CTX m;
+    myMD5Init(&m);
+    static const char salt[] = "tacinfo_cache taint";
+    myMD5Update(&m, (u_char *) salt, sizeof(salt));
+    char *user = av_get(ac, AV_A_USER);
+    if (user)
+	myMD5Update(&m, (u_char *) user, strlen(user));
+    myMD5Final(u, &m);
+    tohex(u, 16, buf + 3);
+    buf[0] = buf[3];
+    buf[1] = buf[4];
+    buf[2] = '/';
+    memcpy(buf + 35, ".t", 3);
+}
+
+// with the uid of the module; the generation of the user into gen (empty without a taint file), -1 if not known
+static int taint_get(mavis_ctx *mcx, char *taint, char *gen)
+{
+    *gen = 0;
+    if (taint_failed_has(mcx, taint))
+	return -1;
+    int fn = mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, taint);
+    if (fn < 0) {
+	struct stat st;
+	return (fstatat(mcx->dir, taint, &st, AT_SYMLINK_NOFOLLOW) && errno == ENOENT) ? 0 : -1;
+    }
+    ssize_t len = Read(fn, gen, TAINT_GEN_LEN + 1);
+    close(fn);
+    if (len != TAINT_GEN_LEN || memchr(gen, 0, TAINT_GEN_LEN)) {
+	*gen = 0;
+	return -1;
+    }
+    gen[TAINT_GEN_LEN] = 0;
+    return 0;
+}
+
+// with the uid of the module; a new random generation for the user
+static int taint_write(mavis_ctx *mcx, char *taint)
+{
+    if (mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, taint, 1))
+	return -1;
+    uint32_t r[TAINT_GEN_LEN / 8];
+    for (size_t i = 0; i < TAINT_GEN_LEN / 8; i++)
+	r[i] = arc4random();
+    char gen[TAINT_GEN_LEN + 1];
+    tohex((u_char *) r, sizeof(r), gen);
+    // "xx/<hash>" of the taint file and the suffix of the temporary names; mavis_recv_out() fills the rest of hashfile_tmp
+    char *suffix = mcx->hashfile_tmp + 35;
+    size_t len = 35 + strlen(suffix) + 1;
+    char *tmp = Xcalloc(1, len);
+    memcpy(tmp, taint, 35);
+    memcpy(tmp + 35, suffix, len - 36);
+    unlinkat(mcx->dir, tmp, 0);
+    int res = -1;
+    int fn = openat(mcx->dir, tmp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
+    if (fn > -1) {
+	res = (Write(fn, gen, TAINT_GEN_LEN) != TAINT_GEN_LEN);
+	if (close(fn))
+	    res = -1;
+	if (!res)
+	    res = renameat(mcx->dir, tmp, mcx->dir, taint);
+	if (res)
+	    unlinkat(mcx->dir, tmp, 0);
+    }
+    free(tmp);
+    return res ? -1 : 0;
+}
+
+// a taint that is not in the file stays in this process: no cache for the user until a later write of the file
+static void taint_set(mavis_ctx *mcx, char *taint)
+{
+    struct taint_key key;
+    void *failed = RB_lookup(taint_failed, taint_key(mcx, taint, &key));
+    if (!taint_write(mcx, taint)) {
+	if (failed)
+	    RB_search_and_delete(taint_failed, &key);
+	return;
+    }
+    logerr("module %s: can't write %s/%s, no cache for its user in this process", MAVIS_name, mcx->hashdir, taint);
+    if (failed || taint_failed_full)
+	return;
+    if (RB_count(taint_failed) < PENDING_MAX)
+	RB_insert(taint_failed, memcpy(Xcalloc(1, sizeof(key)), &key, sizeof(key)));
+    else {
+	taint_failed_full = 1;
+	logmsg("module %s: too many taint files that this process could not write, no cache until the process ends", MAVIS_name);
+    }
 }
 
 static int keep[] = { AV_A_TACPROFILE, AV_A_TACCLIENT, AV_A_TACMEMBER, AV_A_UID, AV_A_GID, AV_A_GIDS,
@@ -435,17 +592,26 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     if (!t || (strcmp(t, AV_V_TACTYPE_AUTH) && strcmp(t, AV_V_TACTYPE_INFO) && strcmp(t, AV_V_TACTYPE_HOST) && strcmp(t, AV_V_TACTYPE_DACL) && strcmp(t, AV_V_TACTYPE_MAB)))
 	return MAVIS_DOWN;
 
-    get_hash(mcx, *ac, mcx->hashfile + 3);
-    if (!strcmp(t, AV_V_TACTYPE_AUTH)) {
-	// AUTH reads no file, but mavis_recv_out() writes its answer
-	pending_add(mcx, *ac, mcx->hashfile + 3);
+    char taint[TAINT_NAME_SIZE], gen[TAINT_GEN_LEN + 1];
+    taint_name(*ac, taint);
+    UNUSED_RESULT(setegid(mcx->gid));
+    UNUSED_RESULT(seteuid(mcx->uid));
+    // only a user in the tree: with a full tree, a write for each user would make the answers of other processes old
+    struct taint_key key;
+    if (RB_lookup(taint_failed, taint_key(mcx, taint, &key)))
+	taint_set(mcx, taint);
+    int no_cache = taint_get(mcx, taint, gen);
+    get_hash(mcx, *ac, gen, mcx->hashfile + 3);
+    // AUTH reads no file, but mavis_recv_out() writes its answer
+    if (!strcmp(t, AV_V_TACTYPE_AUTH) || no_cache) {
+	UNUSED_RESULT(seteuid(mcx->euid));
+	UNUSED_RESULT(setegid(mcx->egid));
+	pending_add(mcx, *ac, mcx->hashfile + 3, taint, no_cache);
 	DebugOut(DEBUG_MAVIS);
 	return MAVIS_DOWN;
     }
     mcx->hashfile[0] = mcx->hashfile[3];
     mcx->hashfile[1] = mcx->hashfile[4];
-    UNUSED_RESULT(setegid(mcx->gid));
-    UNUSED_RESULT(seteuid(mcx->uid));
     fn = mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile);
     UNUSED_RESULT(seteuid(mcx->euid));
     UNUSED_RESULT(setegid(mcx->egid));
@@ -463,7 +629,7 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	}
 	close(fn);
 	if (!a) {
-	    pending_add(mcx, *ac, mcx->hashfile + 3)->user_expired = user_expired;
+	    pending_add(mcx, *ac, mcx->hashfile + 3, taint, 0)->user_expired = user_expired;
 	    DebugOut(DEBUG_MAVIS);
 	    return MAVIS_DOWN;
 	}
@@ -476,7 +642,7 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	return MAVIS_FINAL;
     }
 
-    pending_add(mcx, *ac, mcx->hashfile + 3);
+    pending_add(mcx, *ac, mcx->hashfile + 3, taint, 0);
     DebugOut(DEBUG_MAVIS);
     return MAVIS_DOWN;
 }
@@ -513,7 +679,9 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     if (!t || strcmp(t, AV_V_RESULT_OK))
 	return MAVIS_DOWN;
     // the entry stands for a TACPLUS request of a type that the module caches
-    enum pending_match match = pending_take(mcx, *ac, mcx->hashfile + 3);
+    char taint[TAINT_NAME_SIZE];
+    int no_write;
+    enum pending_match match = pending_take(mcx, *ac, mcx->hashfile + 3, taint, &no_write);
     if (match == PENDING_NONE)
 	return MAVIS_DOWN;
 
@@ -531,10 +699,13 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     int mab_verdict = tactype && !strcmp(tactype, AV_V_TACTYPE_MAB) && av_get(*ac, AV_A_VERDICT);
     // a removal only costs a backend request, so it does not need the identity of the request
     if (av_get(*ac, AV_A_PASSWORD_MUSTCHANGE) || match == PENDING_OTHER || mab_verdict) {
-	// the next INFO asks the backend
+	// the next INFO for the user asks the backend, also in other processes, also for the other files of the user
+	taint_set(mcx, taint);
 	if (!mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 0) && unlinkat(mcx->dir, mcx->hashfile, 0) && errno != ENOENT)
 	    logerr("module %s: can't remove %s/%s", MAVIS_name, mcx->hashdir, mcx->hashfile);
-    } else if (match == PENDING_SAME && !mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 1)) {
+    } else if (match == PENDING_SAME && !no_write && !taint_failed_has(mcx, taint)
+	       && !mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 1)) {
+	// an answer to a request before a removal for the user gets the name of the old generation
 	// a file that is already there keeps its owner and mode
 	unlinkat(mcx->dir, mcx->hashfile_tmp, 0);
 	int fn = openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_EXCL | O_WRONLY, 0600);

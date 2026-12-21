@@ -68,6 +68,12 @@ BACKEND = """
 # tee opens its files with the ids of the test: no id change, also for a test with a capability to change ids
 TEE_IDS = f"userid = {os.geteuid()} groupid = {os.getegid()}"
 
+
+def cache_entries(cache):
+    """The answer files of tacinfo_cache in cache, without its taint files (".t")."""
+    return [f for f in glob.glob(os.path.join(cache, "*", "*")) if not f.endswith(".t") and os.path.isfile(f)]
+
+
 PERMIT = """
 	ruleset {
 		rule { script { permit } }
@@ -583,7 +589,7 @@ class DaclCacheExpired(DaemonTestCase):
         new_ace = "permit ip host 192.0.2.8 any"
         for i, ace in enumerate((DACL_ACE, new_ace, new_ace)):
             if i == 1:
-                (path,) = glob.glob(os.path.join(cache, "*", "*"))
+                (path,) = cache_entries(cache)
                 past = time.time() - 3600
                 os.utime(path, (past, past))
                 stub.set(dacls={"demoacl": '{ data = "%s" }' % new_ace})
@@ -643,7 +649,7 @@ class TacinfoCache(DaemonTestCase):
             with self.subTest(source=source):
                 self.assertEqual(self.connect(d).author("bob", ["service=shell", "cmd="]).status_name, "PASS_ADD")
         self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
-        self.assertEqual(len(glob.glob(os.path.join(cache, "*", "*"))), 1)
+        self.assertEqual(len(cache_entries(cache)), 1)
 
     def test_auth_answer_serves_a_later_info(self):
         """The cached AUTH answer of a backend without INFO answers a later INFO request for the same user."""
@@ -660,7 +666,7 @@ class TacinfoCache(DaemonTestCase):
         def author():
             return self.connect(d).author("bob", ["service=shell", "cmd="]).status_name
         self.assertEqual(author(), "PASS_ADD")
-        (path,) = glob.glob(os.path.join(cache, "*", "*"))
+        (path,) = cache_entries(cache)
         with open(path, "rb") as f:
             data = f.read()
         self.assertGreater(data.count(b"\n"), 1, data)
@@ -675,7 +681,7 @@ class TacinfoCache(DaemonTestCase):
         def author():
             return self.connect(d).author("bob", ["service=shell", "cmd="]).status_name
         self.assertEqual(author(), "PASS_ADD")
-        (path,) = glob.glob(os.path.join(cache, "*", "*"))
+        (path,) = cache_entries(cache)
         # 56 is AV_A_ARRAYSIZE; 0 (AV_A_TYPE) is in range but not a cached attribute
         for attr in (b"56", b"57", b"99999999999999999999", b"0"):
             with self.subTest(attr=attr):
@@ -7261,7 +7267,7 @@ class TacinfoCacheMustChange(DaemonTestCase):
         with open(other) as f:
             self.assertEqual(f.read(), "other file\n")
         self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "INFO"])
-        self.assertTrue(glob.glob(os.path.join(cache, "*", "*")), "no file in the cache directory")
+        self.assertTrue(cache_entries(cache), "no file in the cache directory")
 
     def test_answer_without_must_change_is_kept(self):
         """The control: the second prefetch gets the INFO answer from the file."""
@@ -7270,6 +7276,266 @@ class TacinfoCacheMustChange(DaemonTestCase):
             with d.connect() as c:
                 self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
         self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
+
+
+class TacinfoCacheUserTaint(DaemonTestCase):
+    """A must-change answer makes all kept answers of the user old, also for answers that come later and other processes.
+
+    The removal of the file of a must-change answer did not stop an older
+    answer of the same user: the answer of a request that started before
+    the removal, but came after it, wrote the old profile again. Kept
+    answers of the user for other client addresses also stayed in use.
+    """
+
+    CONFIG = None
+    OLD = {"alice": {"password": "pw", "member": ["admins"]}}
+    NEW = {"alice": {"password": "pw", "member": ["staff"]}}
+
+    def cache_dir(self):
+        cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, cache)
+        return cache
+
+    def start(self, cache, childs=(1, 1)):
+        return self.start_daemon('\tmavis module = tacinfo_cache { directory = "%s" }\n' % cache
+                                 + Stub.module(childs=childs) + BACKEND + SHELL_BY_GROUP)
+
+    def author(self, d, rem_addr="127.0.0.1"):
+        with d.connect() as c:
+            r = c.author("alice", ["service=shell", "cmd="], rem_addr=rem_addr)
+        return r.status_name, r.args
+
+    def must_change(self, d, stub, rem_addr="127.0.0.1"):
+        stub.set(users={"alice": {"password": "pw", "member": ["admins"], "mustchange": True}})
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw", rem_addr=rem_addr).status_name, "FAIL")
+
+    def held_login(self, d, stub):
+        """Send a login of alice and wait until the backend holds it; give the session and the number of the request."""
+        n = stub.count()
+        stub.set(users=self.OLD, hold=list(range(1, 10)))
+        c = self.connect(d)
+        s = c.session()
+        s.send(tacacs.Packet.authen_start(user="alice", data="pw", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                          version=tacacs.VERSION_ONE))
+        deadline = time.monotonic() + 10
+        while stub.count() < n + 1 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(stub.count(), n + 1)
+        return s, stub.requests()[-1]["n"]
+
+    @staticmethod
+    def taint_file(cache):
+        (path,) = glob.glob(os.path.join(cache, "*", "*.t"))
+        return path
+
+    def test_older_answer_in_one_process(self):
+        """The answer of the held login comes after the must-change answer of another backend child."""
+        cache = self.cache_dir()
+        d = self.start(cache, childs=(2, 2))
+        stub = Stub(d)
+        stub.set(users=self.OLD)
+        self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=15"]))
+        s, n = self.held_login(d, stub)
+        self.must_change(d, stub)
+        stub.release(n)
+        self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "PASS")
+        stub.set(users=self.NEW)
+        self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=1"]), "the older answer was kept")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "AUTH", "AUTH", "INFO"])
+
+    def test_older_answer_in_another_process(self):
+        """Two daemons share the cache directory: the must-change answer of one stops the older answer of the other."""
+        cache = self.cache_dir()
+        d, other = self.start(cache), self.start(cache)
+        stub, other_stub = Stub(d), Stub(other)
+        stub.set(users=self.OLD)
+        self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=15"]))
+        s, n = self.held_login(d, stub)
+        self.must_change(other, other_stub)
+        stub.release(n)
+        self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "PASS")
+        stub.set(users=self.NEW)
+        self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=1"]), "the older answer was kept")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "AUTH", "INFO"])
+
+    def test_answer_for_another_client_address(self):
+        """The must-change login comes from one client address; the kept answer for another one is old too."""
+        cache = self.cache_dir()
+        d = self.start(cache)
+        stub = Stub(d)
+        stub.set(users=self.OLD)
+        for addr in ("10.1.1.1", "10.2.2.2"):
+            self.assertEqual(self.author(d, addr), ("PASS_ADD", ["priv-lvl=15"]))
+        self.assertEqual(len(cache_entries(cache)), 2)
+        self.must_change(d, stub, "10.1.1.1")
+        stub.set(users=self.NEW)
+        self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=1"]))
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "INFO", "AUTH", "INFO"])
+
+    def test_clock_set_back(self):
+        """The module compares no times: a taint file with an older time still makes the kept answers old."""
+        cache = self.cache_dir()
+        d = self.start(cache, childs=(2, 2))
+        stub = Stub(d)
+        stub.set(users=self.OLD)
+        self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=15"]))
+        self.must_change(d, stub)
+        s, n = self.held_login(d, stub)
+        # a removal at a time when the clock was one hour behind
+        self.must_change(d, stub, "10.1.1.1")
+        os.utime(self.taint_file(cache), (time.time() - 3600,) * 2)
+        stub.release(n)
+        self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "PASS")
+        stub.set(users=self.NEW)
+        for addr in ("127.0.0.1", "10.2.2.2"):
+            self.assertEqual(self.author(d, addr), ("PASS_ADD", ["priv-lvl=1"]), addr)
+
+    def test_taint_file_that_the_module_cannot_read(self):
+        """A taint file that is not a regular file of the module: the module does not use the cache for the user."""
+        cache = self.cache_dir()
+        d = self.start(cache)
+        stub = Stub(d)
+        self.must_change(d, stub)
+        stub.set(users=self.OLD)
+        self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=15"]))
+        self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=15"]))
+        taint = self.taint_file(cache)
+        os.unlink(taint)
+        os.mkdir(taint, 0o700)
+        stub.set(users=self.NEW)
+        files = self.snapshot(cache)
+        for _ in range(2):
+            self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=1"]))
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "INFO", "INFO", "INFO"])
+        self.assertEqual(self.snapshot(cache), files, "no cache write")
+
+    @staticmethod
+    def snapshot(cache):
+        result = {}
+        for path in cache_entries(cache):
+            with open(path, "rb") as f:
+                result[path] = f.read()
+        return result
+
+    def test_taint_file_that_the_module_cannot_write(self):
+        """No cache for the user while the module cannot write the taint file; a later write ends this."""
+        cache = self.cache_dir()
+        d = self.start(cache)
+        stub = Stub(d)
+        self.must_change(d, stub)
+        stub.set(users=self.OLD)
+        self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=15"]))
+        taint = self.taint_file(cache)
+        with open(taint, "rb") as f:
+            generation = f.read()
+        blocks = self.block_taint_write(d, stub, cache)
+        self.must_change(d, stub, "10.1.1.1")
+        stub.set(users=self.NEW)
+        files = self.snapshot(cache)
+        for _ in range(2):
+            self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=1"]), "the module used the old answer")
+        self.assertEqual(self.snapshot(cache), files, "no cache write")
+        with open(taint, "rb") as f:
+            self.assertEqual(f.read(), generation)
+        for block in blocks:
+            shutil.rmtree(block)
+        for _ in range(2):
+            self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=1"]))
+        with open(taint, "rb") as f:
+            self.assertNotEqual(f.read(), generation)
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "INFO", "AUTH", "INFO", "INFO", "INFO"])
+
+    @staticmethod
+    def block_taint_write(d, stub, cache):
+        """A directory at each temporary name of the taint file of alice: the module cannot write it.
+
+        The temporary names end in the process ID at module start: the master or the worker (the parent of a
+        backend child of the stub).
+        """
+        import hashlib
+        name = hashlib.md5(b"tacinfo_cache taint\0alice").hexdigest()
+        pids = {d.pid}
+        for child in {e["pid"] for e in stub.requests()}:
+            pids.add(int(subprocess.run(["ps", "-o", "ppid=", "-p", str(child)], capture_output=True, text=True).stdout))
+        blocks = [os.path.join(cache, name[:2], "%s-%s" % (name, struct.pack("=i", pid).hex())) for pid in pids]
+        for block in blocks:
+            os.makedirs(os.path.join(block, "x"))
+        return blocks
+
+    def start_realms(self, cache, lab_cache):
+        module = '\tmavis module = tacinfo_cache { directory = "%s" }\n' + Stub.module(childs=(1, 1))
+        return self.start_daemon(module % cache + BACKEND + SHELL_BY_GROUP
+                                 + "\trealm lab {\n" + module % lab_cache + BACKEND + "\t}\n",
+                                 listen={"lab": "realm = lab"})
+
+    @staticmethod
+    def shell(d, listener=None):
+        with d.connect(listener=listener) as c:
+            return c.author("alice", ["service=shell", "cmd="]).args
+
+    def test_first_request_of_a_realm_after_a_failed_taint_write(self):
+        """The first request of the module of a realm tries the taint file write that the module of another realm could not do."""
+        cache = self.cache_dir()
+        d = self.start_realms(cache, cache)
+        stub = Stub(d)
+        self.must_change(d, stub)
+        with open(self.taint_file(cache), "rb") as f:
+            generation = f.read()
+        blocks = self.block_taint_write(d, stub, cache)
+        self.must_change(d, stub)
+        for block in blocks:
+            shutil.rmtree(block)
+        stub.set(users=self.NEW)
+        before = stub.count("INFO")
+        self.assertEqual(self.shell(d, "lab"), ["priv-lvl=1"])
+        with open(self.taint_file(cache), "rb") as f:
+            self.assertNotEqual(f.read(), generation, "no new generation")
+        self.assertEqual(self.shell(d, "lab"), ["priv-lvl=1"])
+        self.assertEqual(stub.count("INFO") - before, 1, "the second request of lab is a cache hit")
+
+    def test_taint_file_write_fails_in_one_of_two_directories(self):
+        """A taint file write for the user in the directory of another realm does not end the failure in this one."""
+        cache, lab_cache = self.cache_dir(), self.cache_dir()
+        d = self.start_realms(cache, lab_cache)
+        stub = Stub(d)
+        self.must_change(d, stub)
+        stub.set(users=self.OLD)
+        self.assertEqual(self.shell(d), ["priv-lvl=15"])
+        (kept,) = cache_entries(cache)
+        self.block_taint_write(d, stub, cache)
+        self.must_change(d, stub, "10.1.1.1")
+        self.assertEqual(cache_entries(cache), [kept])
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+        self.assertTrue(glob.glob(os.path.join(lab_cache, "*", "*.t")))
+        stub.set(users=self.NEW)
+        self.assertEqual(self.shell(d), ["priv-lvl=1"], "the old answer after the taint file write in lab")
+
+    def test_taint_file_that_another_realm_cannot_write(self):
+        """Two realms with their own module in one process: a taint file write that failed in one stops the cache of the other."""
+        cache = self.cache_dir()
+        d = self.start_realms(cache, cache)
+        stub = Stub(d)
+        self.must_change(d, stub)
+        stub.set(users=self.OLD)
+        self.assertEqual(self.shell(d, "lab"), ["priv-lvl=15"])
+        self.block_taint_write(d, stub, cache)
+        self.must_change(d, stub)
+        stub.set(users=self.NEW)
+        self.assertEqual(self.shell(d, "lab"), ["priv-lvl=1"], "the old answer in lab")
+
+    def test_answer_after_the_mark_is_kept(self):
+        """A request that starts after the removal gets its answer kept."""
+        cache = self.cache_dir()
+        d = self.start(cache)
+        stub = Stub(d)
+        stub.set(users=self.OLD)
+        self.must_change(d, stub)
+        stub.set(users=self.NEW)
+        for _ in range(2):
+            self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=1"]))
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "INFO"])
 
 
 class TacinfoCacheInterimSkip(DaemonTestCase):
@@ -8045,7 +8311,7 @@ class TacinfoCacheRequestName(DaemonTestCase):
             with d.connect() as c:
                 c.author("alice", ["service=shell", "cmd="])
         self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "INFO"])
-        self.assertEqual(glob.glob(os.path.join(self.cache, "*", "*")), [])
+        self.assertEqual(cache_entries(self.cache), [])
 
     def test_answer_without_the_timestamp_is_not_kept(self):
         """The daemon refuses an answer without its TIMESTAMP; the module does not keep it for the request."""
@@ -8058,7 +8324,7 @@ class TacinfoCacheRequestName(DaemonTestCase):
             with d.connect() as c:
                 c.author("alice", ["service=shell", "cmd="])
         self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "INFO"])
-        self.assertEqual(glob.glob(os.path.join(self.cache, "*", "*")), [])
+        self.assertEqual(cache_entries(self.cache), [])
 
     def test_answer_without_its_serial_removes_the_file(self):
         """A successful AUTH answer without SERIAL is not kept, and the next INFO asks the backend."""
@@ -8069,10 +8335,10 @@ class TacinfoCacheRequestName(DaemonTestCase):
         for group, level in (("admins", "15"), ("staff", "1")):
             stub.set(users={"alice": {"password": "pw", "member": [group]}})
             if group == "staff":
-                self.assertEqual(len(glob.glob(os.path.join(self.cache, "*", "*"))), 1)
+                self.assertEqual(len(cache_entries(self.cache)), 1)
                 with d.connect() as c:
                     self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
-                self.assertEqual(glob.glob(os.path.join(self.cache, "*", "*")), [])
+                self.assertEqual(cache_entries(self.cache), [])
             with d.connect() as c:
                 r = c.author("alice", ["service=shell", "cmd="])
             self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=" + level]), group)
