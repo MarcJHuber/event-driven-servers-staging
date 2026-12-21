@@ -336,12 +336,13 @@ static int aaa_authz_tacacs(struct aaa *aaa, char *user, char *remoteaddr, char 
     int res = -1;
     if (!author_reply_looks_bogus(pak)
 	&& (reply->status == TAC_PLUS_AUTHOR_STATUS_PASS_ADD || reply->status == TAC_PLUS_AUTHOR_STATUS_PASS_REPL)) {
-	t = (u_char *) reply + TAC_AUTHOR_REPLY_FIXED_FIELDS_SIZE + ntohs(reply->msg_len) + ntohs(reply->data_len);
+	// RFC 8907 6.2: the argument lengths, the server message, the data, then the arguments
+	u_char *arg_len = (u_char *) reply + TAC_AUTHOR_REPLY_FIXED_FIELDS_SIZE;
+	t = arg_len + reply->arg_cnt + ntohs(reply->msg_len) + ntohs(reply->data_len);
 	for (u_int i = 0; i < reply->arg_cnt && i < AAA_ATTR_MAX; i++) {
-	    aaa->iv[i].iov_len = *t++;
-	}
-	for (u_int i = 0; i < reply->arg_cnt && i < AAA_ATTR_MAX; i++) {
-	    aaa->iv[i].iov_base = calloc(1, aaa->iv[i].iov_len);
+	    size_t n = arg_len[i] + 1;
+	    aaa->iv[i].iov_len = arg_len[i];
+	    aaa->iv[i].iov_base = calloc(1, n);
 	    memcpy(aaa->iv[i].iov_base, t, aaa->iv[i].iov_len);
 	    t += aaa->iv[i].iov_len;
 	    aaa->ic++;

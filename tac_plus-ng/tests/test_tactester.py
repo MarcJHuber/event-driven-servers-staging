@@ -528,6 +528,20 @@ id = tactester {
                 port = self.serve(body, split=name.startswith("largest"))
                 self.assertEqual(self.client(port, *args), [args[1] + " ack"])
 
+    def test_authorization_arguments_after_a_server_message(self):
+        args = [b"priv-lvl=15", b"cmd=show"]
+        for name, msg, data in (("no message", b"", b""), ("message", b"hello", b""),
+                                ("message and data", b"hello", b"some data")):
+            with self.subTest(name):
+                port = self.serve([author_reply(AUTHOR_PASS_ADD, args, msg, data)])
+                self.assertEqual(self.client(port, "-m", "authz"), ["authz ack", "priv-lvl=15", "cmd=show"])
+
+    def test_largest_authorization_reply(self):
+        """255 arguments of 255 bytes, a server message and data of 65535 bytes each; tactester keeps 64 arguments."""
+        args = [b"a%03d=" % i + b"x" * 250 for i in range(255)]
+        port = self.serve([author_reply(AUTHOR_PASS_ADD, args, b"m" * 0xFFFF, b"d" * 0xFFFF)], split=True)
+        self.assertEqual(self.client(port, "-m", "authz"), ["authz ack"] + [a.decode() for a in args[:64]])
+
 
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
 @unittest.skipUnless(tls.openssl_available(), "no openssl command for the server certificate")
