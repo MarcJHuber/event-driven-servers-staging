@@ -5914,7 +5914,11 @@ mavis module = external {
     <section>
       <title>Experimental Backends</title>
       <para><literal>mavis_tacplus_sms.pl</literal> is a sample (skeleton)
-        script to send One-Time Passwords via a SMS back-end.</para>
+        script to send One-Time Passwords via a SMS back-end.
+        The script keeps the codes in the directory that <literal>SMS_OTP_DIR</literal> names
+        (default <literal>/tmp/sms-otp/</literal>). Set it to a directory that only the user of the back-end can write.
+        <literal>SENDMAIL</literal> names the program that sends the code
+        (default <literal>/usr/sbin/sendmail</literal>).</para>
     </section>
     <section>
       <title>Error Handling</title>

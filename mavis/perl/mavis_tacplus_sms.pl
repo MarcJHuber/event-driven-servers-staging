@@ -33,6 +33,7 @@ use Fcntl ':mode';
 
 # This is where OTP data is stored. Please use a safer location:
 my $base = "/tmp/sms-otp/"; # FIXME
+$base = $ENV{'SMS_OTP_DIR'} if exists $ENV{'SMS_OTP_DIR'};
 
 # The OT password will be valid for $otp_window seconds only:
 my $otp_window = 120;
@@ -46,6 +47,7 @@ my $otp_window = 120;
 my $otp_len = 6;
 
 my $sendmail = "/usr/sbin/sendmail";
+$sendmail = $ENV{'SENDMAIL'} if exists $ENV{'SENDMAIL'};
 
 # Random bytes from the kernel. Perl's rand() is no source for one-time codes or salts:
 # drand48() with a 32-bit seed, so a few outputs give away the next ones.
