@@ -10,6 +10,7 @@ to a file (SENDMAIL), and the codes are in a directory of the test
 
 import os
 import re
+import stat
 import shutil
 import unittest
 
@@ -127,3 +128,32 @@ class SmsOneTimePassword(DaemonTestCase):
         self.assertEqual(r.status_name, "FAIL", "the code passed after 3 wrong codes")
         r = self.login(codes[1] + PIN)
         self.assertEqual(r.status_name, "PASS", r)
+
+    def assert_refused(self):
+        with open(self.stderr) as f:
+            self.assertIn(f"{self.otp_dir} is not a directory of uid {os.geteuid()} with mode 0700", f.read())
+
+    def test_directory_with_another_mode(self):
+        code = self.first_code()
+        # the script makes the directory with mode 0700
+        self.assertEqual(stat.S_IMODE(os.lstat(self.otp_dir).st_mode), 0o700)
+        os.chmod(self.otp_dir, 0o755)
+        r = self.login(code + PIN)
+        self.assertEqual(r.status_name, "FAIL", "a code passed from a directory with mode 0755")
+        self.assertFalse(self.challenged(r), "a challenge for a directory with mode 0755")
+        self.assert_refused()
+        self.assertEqual(self.codes(), [code], "a code was sent for a directory with mode 0755")
+        # the code is still there: with mode 0700 it passes
+        os.chmod(self.otp_dir, 0o700)
+        r = self.login(code + PIN)
+        self.assertEqual(r.status_name, "PASS", r)
+
+    def test_directory_that_is_a_symbolic_link(self):
+        code = self.first_code()
+        os.rename(self.otp_dir, self.otp_dir + "-real")
+        os.symlink(self.otp_dir + "-real", self.otp_dir)
+        r = self.login(code + PIN)
+        self.assertEqual(r.status_name, "FAIL", "a code passed from a directory behind a symbolic link")
+        self.assertFalse(self.challenged(r), "a challenge for a directory behind a symbolic link")
+        self.assert_refused()
+        self.assertEqual(self.codes(), [code], "a code was sent for a directory behind a symbolic link")

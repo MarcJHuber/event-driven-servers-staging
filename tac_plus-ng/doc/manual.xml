@@ -5918,7 +5918,9 @@ mavis module = external {
         A one-time password is good for one login only: after a correct code, the next challenge sends a new code.
         After 3 wrong codes, the script removes the code, and the next challenge sends a new code.
         The script keeps the codes in the directory that <literal>SMS_OTP_DIR</literal> names
-        (default <literal>/tmp/sms-otp/</literal>). Set it to a directory that only the user of the back-end can write.
+        (default <literal>/tmp/sms-otp/</literal>). If the directory does not exist, the script makes it with mode 0700.
+        If the directory is a symbolic link, or if the user of the back-end does not own it, or if its mode is not 0700,
+        the script writes a message to its standard error, sends no code and accepts no code: the login fails.
         <literal>SENDMAIL</literal> names the program that sends the code
         (default <literal>/usr/sbin/sendmail</literal>).</para>
     </section>

@@ -87,6 +87,18 @@ EOT
 	1;	# undef: failure, defined: success
 }
 
+# The code directory: made with mode 0700, and refused unless the back-end user owns it with mode 0700.
+# A symbolic link is refused too.
+sub otp_dir_ok () {
+	(my $dir = $base) =~ s{/+$}{};
+	$dir = "/" if $dir eq "";
+	chmod(0700, $dir) if !-e $dir && !-l $dir && mkdir($dir, 0700);
+	my @st = lstat($dir);
+	return 1 if @st && S_ISDIR($st[2]) && $st[4] == $> && S_IMODE($st[2]) == 0700;
+	print STDERR "mavis_tacplus_sms.pl: $dir is not a directory of uid $> with mode 0700\n";
+	return 0;
+}
+
 # The code file, opened and locked; undef if there is none (and $create is false), or if it is locked and $nowait is
 # true. Each change of a code file is done with its lock held, so a locked file that has no link was removed: open it again.
 sub open_code_file($$;$) {
@@ -122,6 +134,7 @@ sub write_code_file($%) {
 my $cleanup_count = 0;
 
 sub cleanup () {
+	return unless otp_dir_ok();
 	my $DIR;
 	opendir($DIR, $base) || die;
 	my @entries = grep { /^[0-9a-f]{64}$/ } readdir($DIR);
@@ -138,7 +151,7 @@ sub cleanup () {
 }
 
 sub get_otp_serial($$) {
-	-d $base || mkdir ($base, 0700);
+	return undef unless otp_dir_ok();
 
 	my $user = $_[0];
 	my $remote_ip = $_[1];
@@ -176,7 +189,7 @@ sub sms_verify($$$){
 	my $pin = $_[1];
 	my $remote_ip = $_[2];
 
-	if (defined($pin)) {
+	if (defined($pin) && otp_dir_ok()) {
 		my $file = "$base/" . md5_hex($user) . md5_hex($remote_ip);
 		# a code is good for one login, and for $otp_tries wrong codes
 		my $F = open_code_file($file, 0);
