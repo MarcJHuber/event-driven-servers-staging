@@ -1249,8 +1249,13 @@ void tac_read(struct context *ctx, int cur)
 	    return;
 	}
 	session->seq_no++;
-	if (!session->user_is_session_specific)
+	if (!session->user_is_session_specific) {
+	    // the cached MAVIS user can leave the cache before this packet: a login prefetch then asks for INFO again
+	    if (session->user && session->user->dynamic && !session->flag_mavis_auth
+		&& session->ctx->realm->mavis_login_prefetch == TRISTATE_YES)
+		session->flag_mavis_info = 0;
 	    session->user = NULL;	/* may be outdated */
+	}
 	if (session->seq_no != ctx->hdr.tac.seq_no) {
 	    report(session, LOG_ERR, ~0,
 		   "%s: Illegal sequence number %d (!= %d) for session %.8x",

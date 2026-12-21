@@ -1060,6 +1060,39 @@ class CachedUserRealm(DaemonTestCase):
                 s.cont(abort=True)
         self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()], [("INFO", "dev"), ("INFO", "dev")])
 
+    def prefetched_password_after_cache_change(self, service, event):
+        """The INFO user of a "dev" session leaves the cache while the session waits for the password."""
+        cache = 11 if event == "expiry" else 120
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d, stub = self.dev("\tmavis cache timeout = 120\n" + backend,
+                           "\t\tmavis cache timeout = %d\n\t\tlogin backend = mavis prefetch\n" % cache,
+                           users={"alice": {"password": "apw", "new_password": "new", "profile": "{ enable = login }"}})
+        with d.connect(listener="dev", timeout=30.0) as c:
+            s = c.session()
+            if service == "enable":
+                first = s.start(user="alice", service=tacacs.AUTHEN_SVC_ENABLE, priv_lvl=15)
+            else:
+                first = s.start(user="alice")
+            self.assertEqual(first.status_name, "GETPASS")
+            if event == "chpw":
+                # the change in the default realm fails: the password of alice stays valid
+                with d.connect() as other:
+                    self.assertEqual(other.ascii_login("alice", "", data=["wrong", "new", "new"]).status_name, "FAIL")
+            else:
+                time.sleep(cache + 1.5)
+            self.assertEqual(s.cont("apw").status_name, "PASS")
+        expected = [("INFO", "dev")] + ([("CHPW", "default")] if event == "chpw" else []) + [("INFO", "dev"), ("AUTH", "dev")]
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()], expected)
+
+    def test_prefetched_login_asks_for_info_again_after_a_change_in_another_realm(self):
+        self.prefetched_password_after_cache_change("login", "chpw")
+
+    def test_prefetched_enable_login_asks_for_info_again_after_a_change_in_another_realm(self):
+        self.prefetched_password_after_cache_change("enable", "chpw")
+
+    def test_prefetched_login_asks_for_info_again_after_the_cache_period_ends(self):
+        self.prefetched_password_after_cache_change("login", "expiry")
+
     def test_prefetched_local_password_is_changed_by_the_backend(self):
         module = Stub.module(childs=(1, 1), script="""
 		script out {
