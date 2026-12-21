@@ -156,9 +156,9 @@ def sanitizer_env(tmp=None, suppressions=SUPPRESSIONS):
 _sanitizers = {}
 
 
-def sanitizers(program):
-    """{"address", "undefined"} as far as the binary of program was built with them."""
-    path = binary(program)
+def sanitizers(name):
+    """{"address", "undefined"} as far as name was built with them: a program in sbin, or a path in the prefix such as "lib/libmavis.so"."""
+    path = os.path.join(prefix(), name) if "/" in name else binary(name)
     if path not in _sanitizers:
         with open(path, "rb") as f:
             data = f.read()

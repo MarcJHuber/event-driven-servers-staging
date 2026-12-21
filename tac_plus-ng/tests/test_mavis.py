@@ -7451,7 +7451,7 @@ class AttributePastLast(DaemonTestCase):
 
 
 @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "lib", "libmavis.so")), "no installed libmavis.so")
-@unittest.skipIf(os.path.exists(os.path.join(prefix(), "lib", "libmavis.so")) and sanitizers("tac_plus-ng"),
+@unittest.skipIf(os.path.exists(os.path.join(prefix(), "lib", "libmavis.so")) and sanitizers("lib/libmavis.so"),
                  "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; AttributePastLast runs there")
 class AttributePastLastInLibrary(unittest.TestCase):
     """av_get() and av_char_to_array() of the installed libmavis.so with the attribute number 56.
