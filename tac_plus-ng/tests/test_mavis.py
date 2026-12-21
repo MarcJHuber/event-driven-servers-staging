@@ -583,6 +583,51 @@ class TacinfoCache(DaemonTestCase):
                 self.assertEqual([e["type"] for e in stub.requests()[before:]], ["INFO"])
 
 
+class TacinfoCacheUserTimeout(DaemonTestCase):
+    """ "user cache timeout" of tacinfo_cache: after it, an INFO request for the user goes to the backend.
+
+    INFO answers had no timeout, so the module gave the old groups of a
+    user that the backend no longer knows.
+    """
+
+    CONFIG = None
+
+    def start(self, option, age):
+        """alice gets admins from the backend; then her cache file is age seconds old, and the backend no longer knows her."""
+        cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, cache)
+        d = self.start_daemon('\tmavis module = tacinfo_cache {\n\t\tdirectory = "%s"\n\t\t%s\n\t}\n' % (cache, option)
+                              + Stub.module(childs=(1, 1)) + BACKEND + SHELL_BY_GROUP)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "member": ["admins"]}})
+        self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=15"]))
+        (path,) = glob.glob(os.path.join(cache, "*", "*"))
+        then = time.time() - age
+        os.utime(path, (then, then))
+        stub.set(users={})
+        return d, stub
+
+    def author(self, d):
+        with d.connect() as c:
+            r = c.author("alice", ["service=shell", "cmd="])
+        return r.status_name, r.args
+
+    def test_expired_answer_goes_to_the_backend(self):
+        d, stub = self.start("user cache timeout = 60", 120)
+        self.assertEqual(self.author(d)[0], "FAIL")
+        self.assertEqual([e["result"] for e in stub.requests()], ["ACK", "NOTFOUND"])
+
+    def test_answer_within_the_timeout(self):
+        d, stub = self.start("user cache timeout = 60", 30)
+        self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=15"]))
+        self.assertEqual([e["result"] for e in stub.requests()], ["ACK"])
+
+    def test_no_timeout_without_the_setting(self):
+        d, stub = self.start("", 365 * 86400)
+        self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=15"]))
+        self.assertEqual([e["result"] for e in stub.requests()], ["ACK"])
+
+
 PERMIT_ADMIN = """
 	profile admin {
 		script { if (service == shell) { set priv-lvl = 15 permit } }

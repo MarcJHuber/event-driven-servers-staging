@@ -45,6 +45,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 		struct pending *pending_first;	\
 		struct pending *pending_last;	\
 		u_int pending_count;	\
+		int user_cache_timeout;	\
 		int device_cache_timeout;	\
 		int dacl_cache_timeout;	\
 		int mab_cache_timeout;	\
@@ -228,6 +229,7 @@ static int mavis_init_in(mavis_ctx *mcx)
 static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
 {
     DebugIn(DEBUG_MAVIS);
+    mcx->user_cache_timeout = -1;
     mcx->device_cache_timeout = 60;
     mcx->dacl_cache_timeout = 60;
     mcx->mab_cache_timeout = 60;
@@ -250,6 +252,13 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
 	    parse(sym, S_equal);
 	    strset(&mcx->hashdir, sym->buf);
 	    sym_get(sym);
+	    continue;
+	case S_user:
+	    sym_get(sym);
+	    parse(sym, S_cache);
+	    parse(sym, S_timeout);
+	    parse(sym, S_equal);
+	    mcx->user_cache_timeout = parse_int(sym);
 	    continue;
 	case S_device:
 	    sym_get(sym);
@@ -292,7 +301,8 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
 	    mavis_module_parse_action(mcx, sym);
 	    continue;
 	default:
-	    parse_error_expect(sym, S_script, S_userid, S_groupid, S_directory, S_action, S_closebra, S_dacl, S_endpoint, S_unknown);
+	    parse_error_expect(sym, S_script, S_userid, S_groupid, S_directory, S_action, S_closebra, S_user, S_device, S_dacl, S_endpoint,
+			       S_hash, S_unknown);
 	}
     }
     DebugOut(DEBUG_MAVIS);
@@ -419,6 +429,7 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	struct stat st = { 0 };
 	av_ctx *a = NULL;
 	if (!fstat(fn, &st)
+	    && !(!strcmp(t, AV_V_TACTYPE_INFO) && mcx->user_cache_timeout > -1 && (st.st_mtime + mcx->user_cache_timeout < io_now.tv_sec))
 	    && !(!strcmp(t, AV_V_TACTYPE_HOST) && (st.st_mtime + mcx->device_cache_timeout < io_now.tv_sec))
 	    && !(!strcmp(t, AV_V_TACTYPE_DACL) && (st.st_mtime + mcx->dacl_cache_timeout < io_now.tv_sec))
 	    && !(!strcmp(t, AV_V_TACTYPE_MAB) && (st.st_mtime + mcx->mab_cache_timeout < io_now.tv_sec)))

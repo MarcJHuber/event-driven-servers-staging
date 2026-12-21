@@ -1290,6 +1290,13 @@ session  required       pam_opendirectory.so</screen>
             </listitem>
             <listitem>
               <para>
+                <literal>user cache timeout =</literal>
+                <emphasis>seconds</emphasis>
+              </para>
+              <para>Sets the number of seconds that the module uses a kept user answer for INFO requests. After this time, the next INFO request goes to the backend. Default: no limit. Without this setting, the module uses the groups and the profile of a user that the backend no longer knows, or that has other groups now, until the next AUTH or INFO answer for the user replaces them. A backend that cannot answer INFO requests, for example a RADIUS backend, gets the user data only from AUTH requests: set the time to the longest session of a user.</para>
+            </listitem>
+            <listitem>
+              <para>
                 <literal>dacl cache timeout =</literal>
                 <emphasis>seconds</emphasis>
               </para>
