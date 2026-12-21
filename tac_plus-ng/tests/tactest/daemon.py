@@ -156,7 +156,7 @@ def sanitizer_env(tmp=None, suppressions=SUPPRESSIONS):
 _sanitizers = {}
 
 
-def sanitizers(program="tac_plus-ng"):
+def sanitizers(program):
     """{"address", "undefined"} as far as the binary of program was built with them."""
     path = binary(program)
     if path not in _sanitizers:

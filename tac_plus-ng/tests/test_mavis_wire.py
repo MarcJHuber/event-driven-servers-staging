@@ -1044,7 +1044,7 @@ class ExternalHeld(ExternalRequests):
         if time.monotonic() - start >= 30:
             self.skipTest("the 30 exits took longer than the 30 seconds of the throttle")
 
-    @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
+    @unittest.skipUnless(LINUX and "address" in sanitizers("tac_plus-ng"), "LeakSanitizer needs an AddressSanitizer build on Linux")
     def test_answers_free_their_query(self):
         """The answers of a child and of the backlog free the struct query that carried them to the application."""
         with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "detect_leaks=1:fast_unwind_on_malloc=0"}):
@@ -1089,7 +1089,7 @@ class ExternalHeld(ExternalRequests):
             self.assertEqual(queued.result(), self.PASS)
 
 
-@unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
+@unittest.skipUnless(LINUX and "address" in sanitizers("tac_plus-ng"), "LeakSanitizer needs an AddressSanitizer build on Linux")
 class RemoteCanceled(ExternalRequests):
     """remote with a peer that answers each request; the answer for user "gone" waits until the test releases it."""
 
@@ -1237,7 +1237,7 @@ class ExternalWithoutEventLoop(unittest.TestCase):
         """A request too long for the buffer of the child is a backend error, not a wait without end."""
         self.assert_result("p" * 70000, "ERR")
 
-    @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
+    @unittest.skipUnless(LINUX and "address" in sanitizers("tac_plus-ng"), "LeakSanitizer needs an AddressSanitizer build on Linux")
     def test_answer_frees_its_query(self):
         env = sanitizer_env()
         env["ASAN_OPTIONS"] += ":detect_leaks=1:fast_unwind_on_malloc=0"
@@ -1318,7 +1318,7 @@ print(ran, first, lib.io_sched_exec(io))
 
 
 @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
-@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
+@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers("tac_plus-ng"),
                  "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; the daemon tests use it")
 @unittest.skipUnless(ctypes.sizeof(ctypes.c_long) == 8, "io_sched_add() takes a time_t, which is a long only on LP64")
 class TimerCallbacks(unittest.TestCase):
@@ -1363,7 +1363,7 @@ class TimerCallbacks(unittest.TestCase):
 
 
 @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
-@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
+@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers("tac_plus-ng"),
                  "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; the daemon tests use it")
 class WireToArray(unittest.TestCase):
     """av_wire_to_array() of the installed libmavis.so: of a malformed answer, only the serial is taken."""
@@ -1567,7 +1567,7 @@ class MalformedRemoteAnswer(DaemonTestCase):
         self.assert_answers(cases)
 
     @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
-    @unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
+    @unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers("tac_plus-ng"),
                      "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon")
     def test_blowfish_reply(self):
         """With blowfish, only the padding of av_send() may follow the NUL of the text."""
@@ -1680,7 +1680,7 @@ print(ctypes.string_at(end - 16, 16).hex())
 
 
 @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
-@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
+@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers("tac_plus-ng"),
                  "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; BlowfishSizeLimit tests it")
 class BlowfishBuffer(unittest.TestCase):
     """blowfish_enc() writes blowfish_len() bytes, and blowfish_dec() the length of the datagram, not more."""
@@ -1694,7 +1694,7 @@ class BlowfishBuffer(unittest.TestCase):
 
 
 @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
-@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
+@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers("tac_plus-ng"),
                  "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon")
 class BlowfishKey(unittest.TestCase):
     """blowfish_init() makes the key of earlier versions on a little-endian host, on each byte order."""

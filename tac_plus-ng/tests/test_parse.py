@@ -646,7 +646,7 @@ class ConditionMemory(unittest.TestCase):
     def test_conditions_are_freed_after_parsing(self):
         # KB per condition, fixed / lost: glibc 0 / 47, musl 0 / 8 (it touches less of a fresh
         # calloc()), ASan 8 / 82 (redzones and shadow)
-        limit = 40 if "address" in sanitizers() else 4
+        limit = 40 if "address" in sanitizers("tac_plus-ng") else 4
         per_condition = (self.peak_kb(self.CONDITIONS) - self.peak_kb(0)) / self.CONDITIONS
         self.assertLess(per_condition, limit, "%.1f KB of peak memory per condition" % per_condition)
 
