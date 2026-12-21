@@ -433,6 +433,35 @@ class ScriptNesting(TacPlusTestCase):
                     self.assertIn("Script blocks nested too deeply.", out)
 
 
+class AclScript(TacPlusTestCase):
+    """An ACL script runs once: "return" and its end go on with the ACL entries.
+
+    Before, after a script statement without a decision, the ACL ran the script again from its next statement: a
+    statement after "return" decided, and a long script took time that grows with the square of its length.
+    """
+
+    CONFIG = """
+	acl script = after-return { return deny }
+	acl = after-return permit { }
+	acl script = long { %s}
+	acl = long permit { }
+	acl script = decides { context = x deny }
+	acl = decides permit { }
+	user = alice { service = shell { script = { if (acl == after-return) permit deny } } }
+	user = bob { service = shell { script = { if (acl == long) permit deny } } }
+	user = carol { service = shell { script = { if (acl == decides) permit deny } } }
+	acl script = inner { if (cmd == "show version") permit deny }
+	acl script = outer { if (acl == inner) deny permit }
+	user = dave { service acl outer = shell { script = { if (acl == inner) permit deny } } }
+""" % ("context = x " * 200000)
+
+    def test_acl_script(self):
+        """dave: the result of inner for the service ACL (no command) is not the result for the command."""
+        for user, expected in (("alice", "PASS_ADD"), ("bob", "PASS_ADD"), ("carol", "FAIL"), ("dave", "PASS_ADD")):
+            with self.subTest(user=user):
+                r = self.connect().author(user, ["service=shell", "cmd=show", "cmd-arg=version"])
+                self.assertEqual(r.status_name, expected, r)
+
 
 class ProfileRegexCase(TacPlusTestCase):
     """"regex-match-case" in a backend profile applies to that profile only, also when the profile has a parse error.

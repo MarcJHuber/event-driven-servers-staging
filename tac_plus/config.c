@@ -3261,16 +3261,13 @@ enum token eval_tac_acl(tac_session * session, char *cmd, struct tac_acl *acl)
 	    (*tc)->result = S_unknown;
 
 	    if (acl->action) {
-		struct mavis_action *action = acl->action;
-		while (action)
-		    switch ((res = tac_script_eval_r(session, cmd, action, NULL))) {
-		    case S_permit:
-		    case S_deny:
-			(*tc)->result = res;
-			return res;
-		    default:
-			action = action->n;
-		    }
+		// the script runs once; "return" and its end go on with the ACL entries
+		res = tac_script_eval_r(session, cmd, acl->action, NULL);
+		if (res == S_permit || res == S_deny) {
+		    (*tc)->result = res;
+		    return res;
+		}
+		res = S_deny;
 	    }
 
 	    for (r = acl->expr; r; r = r->next) {
