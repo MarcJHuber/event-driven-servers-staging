@@ -595,6 +595,22 @@ class Pap(DaemonTestCase):
 
 
 @needs_loopback_net
+class RejectWithoutDelay(DaemonTestCase):
+    """A failed TACACS+ login delays its reply (1 second, then 2, ...); an Access-Reject comes at once."""
+
+    CONFIG = "\tpassword max-attempts = 3\n" + POLICY
+    UDP = True
+    REJECTS = 5
+
+    def test_rejects_of_one_client_come_at_once(self):
+        c = self.radius(SECRET, source=NAS)
+        start = time.monotonic()
+        for _ in range(self.REJECTS):
+            self.assertEqual(c.access_request("alice", "wrong", message_authenticator=True).code_name, "Access-Reject")
+        self.assertLess(time.monotonic() - start, self.REJECTS / 2, "the rejects wait for a delay")
+
+
+@needs_loopback_net
 class ReplyAttributes(DaemonTestCase):
     """A Reply-Message is appended after the profile attributes, not written over them.
 

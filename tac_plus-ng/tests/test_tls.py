@@ -1439,6 +1439,15 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
     def test_access_reject(self):
         self.assertEqual(self.dtls().access_request("alice", "wrong").code_name, "Access-Reject")
 
+    def test_rejects_in_one_session_come_at_once(self):
+        """No delay after a failed login, as for RADIUS over UDP (test_radius.RejectWithoutDelay)."""
+        c = self.dtls()
+        self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")    # after the handshake
+        start = time.monotonic()
+        for _ in range(5):
+            self.assertEqual(c.access_request("alice", "wrong").code_name, "Access-Reject")
+        self.assertLess(time.monotonic() - start, 2.5, "the rejects wait for a delay")
+
     def test_several_requests_in_one_session(self):
         c = self.dtls()
         for password, code in (("alicepw", "Access-Accept"), ("wrong", "Access-Reject"), ("alicepw", "Access-Accept")):
