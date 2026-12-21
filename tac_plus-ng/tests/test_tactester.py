@@ -487,6 +487,34 @@ id = tactester {
         self.assertEqual((len(sent), errors), (n, []), "the server did not send each reply")
         return lines
 
+    def test_reply_longer_than_any_valid_reply(self):
+        """A reply length of almost 2 GB (no body follows) is a failed request, not a buffer of that size."""
+        for name, (args, before) in self.MODES.items():
+            with self.subTest(name):
+                port = self.serve(before + [b""], length=0x7FFFFF00)
+                self.assertEqual(self.client(port, *args), [args[1] + " nak"])
+
+    def test_reply_shorter_than_its_fixed_fields(self):
+        for name, (args, before) in self.MODES.items():
+            with self.subTest(name):
+                # no body follows: a client that accepts the length waits for it
+                port = self.serve(before + [b""], length=2)
+                self.assertEqual(self.client(port, *args), [args[1] + " nak"])
+
+    def test_reply_length_limits(self):
+        """The fixed fields alone pass; one byte less, or one byte more than the largest valid reply, fails."""
+        cases = {"authc pap": (authen_reply(AUTHEN_PASS), 6 + 2 * 0xFFFF),
+                 "authz": (author_reply(AUTHOR_PASS_ADD), 6 + 2 * 0xFFFF + 255 * 256),
+                 "acct": (acct_reply(ACCT_SUCCESS), 5 + 2 * 0xFFFF)}
+        for name, (fixed, largest) in cases.items():
+            args = self.MODES[name][0]
+            with self.subTest(name, length=len(fixed)):
+                self.assertEqual(self.client(self.serve([fixed]), *args), [args[1] + " ack"])
+            # no body follows: a client that accepts the length waits for it
+            for length in (len(fixed) - 1, largest + 1):
+                with self.subTest(name, length=length):
+                    self.assertEqual(self.client(self.serve([b""], length=length), *args), [args[1] + " nak"])
+
     def test_valid_replies(self):
         replies = {"authc pap": [authen_reply(AUTHEN_PASS, b"welcome")],
                    "authc ascii": [authen_reply(AUTHEN_GETPASS, b"Password: "), authen_reply(AUTHEN_PASS, b"welcome")],

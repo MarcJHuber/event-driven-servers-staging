@@ -124,6 +124,33 @@ static int acct_reply_looks_bogus(tac_pak_hdr *hdr)
     return (len != datalength);
 }
 
+// the largest reply body of each type: 16-bit message and data lengths, for authorization 255 arguments of 255 bytes
+#define TAC_AUTHEN_REPLY_MAX (TAC_AUTHEN_REPLY_FIXED_FIELDS_SIZE + 2 * 0xffff)
+#define TAC_AUTHOR_REPLY_MAX (TAC_AUTHOR_REPLY_FIXED_FIELDS_SIZE + 2 * 0xffff + 255 * 256)
+#define TAC_ACCT_REPLY_MAX (TAC_ACCT_REPLY_FIXED_FIELDS_SIZE + 2 * 0xffff)
+
+// The reply to session_id, decrypted, in memory from calloc(): free() it. NULL if the body is not min_len to max_len bytes.
+static tac_pak_hdr *read_reply(struct aaa *aaa, int session_id, size_t min_len, size_t max_len)
+{
+    tac_pak_hdr hdr;
+    if (conn_read(aaa->conn, &hdr, TAC_PLUS_HDR_SIZE) != TAC_PLUS_HDR_SIZE || hdr.session_id != session_id)
+	return NULL;
+    size_t data_len = ntohl(hdr.datalength);
+    if (data_len < min_len || data_len > max_len)
+	return NULL;
+    size_t n = TAC_PLUS_HDR_SIZE + data_len;
+    tac_pak_hdr *pak = calloc(1, n);
+    if (!pak)
+	return NULL;
+    memcpy(pak, &hdr, TAC_PLUS_HDR_SIZE);
+    if (conn_read(aaa->conn, tac_payload(pak, u_char *), data_len) != (ssize_t) data_len) {
+	free(pak);
+	return NULL;
+    }
+    if (aaa->conn->key)
+	md5_xor(pak, aaa->conn->key, strlen(aaa->conn->key));
+    return pak;
+}
 
 static int aaa_authc_tacacs_ascii(struct aaa *aaa, char *user, char *remoteaddr, char *remotetty, char *pass)
 {
@@ -164,27 +191,18 @@ static int aaa_authc_tacacs_ascii(struct aaa *aaa, char *user, char *remoteaddr,
 	md5_xor(opak, aaa->conn->key, strlen(aaa->conn->key));
     if (conn_write(aaa->conn, opak, TAC_PLUS_HDR_SIZE + data_len) != (TAC_PLUS_HDR_SIZE + data_len))
 	return -1;
-    tac_pak_hdr hdr;
-    if (conn_read(aaa->conn, &hdr, TAC_PLUS_HDR_SIZE) != TAC_PLUS_HDR_SIZE)
+    tac_pak_hdr *pak = read_reply(aaa, opak->session_id, TAC_AUTHEN_REPLY_FIXED_FIELDS_SIZE, TAC_AUTHEN_REPLY_MAX);
+    if (!pak)
 	return -1;
-    if (hdr.session_id != opak->session_id)
-	return -1;
-    data_len = ntohl(hdr.datalength);
-
-    tac_pak_hdr *pak = alloca(TAC_PLUS_HDR_SIZE + data_len);
-    struct authen_reply *reply = (struct authen_reply *) ((u_char *) pak + TAC_PLUS_HDR_SIZE);
-    memcpy(pak, &hdr, TAC_PLUS_HDR_SIZE);
-    if (conn_read(aaa->conn, reply, data_len) != data_len)
-	return -1;
-    if (aaa->conn->key)
-	md5_xor(pak, aaa->conn->key, strlen(aaa->conn->key));
-    if (authen_reply_looks_bogus(pak))
-	return -1;
-    if (reply->status != TAC_PLUS_AUTHEN_STATUS_GETPASS)
+    struct authen_reply *reply = tac_payload(pak, struct authen_reply *);
+    int getpass = !authen_reply_looks_bogus(pak) && reply->status == TAC_PLUS_AUTHEN_STATUS_GETPASS;
+    u_char flags = pak->flags;
+    free(pak);
+    if (!getpass)
 	return -1;
 
     opak->seq_no = 3;
-    opak->flags = pak->flags;
+    opak->flags = flags;
     data_len = TAC_AUTHEN_CONT_FIXED_FIELDS_SIZE + pass_len;
     opak->datalength = htonl(data_len);
     cont->user_msg_len = ntohs(pass_len);
@@ -196,26 +214,12 @@ static int aaa_authc_tacacs_ascii(struct aaa *aaa, char *user, char *remoteaddr,
     if (conn_write(aaa->conn, opak, TAC_PLUS_HDR_SIZE + data_len) != (TAC_PLUS_HDR_SIZE + data_len))
 	return -1;
 
-    if (conn_read(aaa->conn, &hdr, TAC_PLUS_HDR_SIZE) != TAC_PLUS_HDR_SIZE)
+    if (!(pak = read_reply(aaa, opak->session_id, TAC_AUTHEN_REPLY_FIXED_FIELDS_SIZE, TAC_AUTHEN_REPLY_MAX)))
 	return -1;
-    if (hdr.session_id != opak->session_id)
-	return -1;
-    data_len = ntohl(hdr.datalength);
-
-    pak = alloca(TAC_PLUS_HDR_SIZE + data_len);
-    memset(pak, 0, TAC_PLUS_HDR_SIZE + data_len);
-    reply = (struct authen_reply *) ((u_char *) pak + TAC_PLUS_HDR_SIZE);
-    memcpy(pak, &hdr, TAC_PLUS_HDR_SIZE);
-    if (conn_read(aaa->conn, reply, data_len) != data_len)
-	return -1;
-    if (aaa->conn->key)
-	md5_xor(pak, aaa->conn->key, strlen(aaa->conn->key));
-    if (authen_reply_looks_bogus(pak))
-	return -1;
-    if (reply->status == TAC_PLUS_AUTHEN_STATUS_PASS)
-	return 0;
-
-    return -1;
+    reply = tac_payload(pak, struct authen_reply *);
+    int res = (!authen_reply_looks_bogus(pak) && reply->status == TAC_PLUS_AUTHEN_STATUS_PASS) ? 0 : -1;
+    free(pak);
+    return res;
 }
 
 static int aaa_authc_tacacs_pap(struct aaa *aaa, char *user, char *remoteaddr, char *remotetty, char *pass)
@@ -258,26 +262,13 @@ static int aaa_authc_tacacs_pap(struct aaa *aaa, char *user, char *remoteaddr, c
 	md5_xor(opak, aaa->conn->key, strlen(aaa->conn->key));
     if (conn_write(aaa->conn, opak, TAC_PLUS_HDR_SIZE + data_len) != (TAC_PLUS_HDR_SIZE + data_len))
 	return -1;
-    tac_pak_hdr hdr;
-    if (conn_read(aaa->conn, &hdr, TAC_PLUS_HDR_SIZE) != TAC_PLUS_HDR_SIZE)
+    tac_pak_hdr *pak = read_reply(aaa, opak->session_id, TAC_AUTHEN_REPLY_FIXED_FIELDS_SIZE, TAC_AUTHEN_REPLY_MAX);
+    if (!pak)
 	return -1;
-    if (hdr.session_id != opak->session_id)
-	return -1;
-    data_len = ntohl(hdr.datalength);
-
-    tac_pak_hdr *pak = alloca(TAC_PLUS_HDR_SIZE + data_len);
-    struct authen_reply *reply = (struct authen_reply *) ((u_char *) pak + TAC_PLUS_HDR_SIZE);
-    memcpy(pak, &hdr, TAC_PLUS_HDR_SIZE);
-    if (conn_read(aaa->conn, reply, data_len) != data_len)
-	return -1;
-    if (aaa->conn->key)
-	md5_xor(pak, aaa->conn->key, strlen(aaa->conn->key));
-    if (authen_reply_looks_bogus(pak))
-	return -1;
-    if (reply->status == TAC_PLUS_AUTHEN_STATUS_PASS)
-	return 0;
-
-    return -1;
+    struct authen_reply *reply = tac_payload(pak, struct authen_reply *);
+    int res = (!authen_reply_looks_bogus(pak) && reply->status == TAC_PLUS_AUTHEN_STATUS_PASS) ? 0 : -1;
+    free(pak);
+    return res;
 }
 
 static int aaa_authc_tacacs(struct aaa *aaa, char *user, char *remoteaddr, char *remotetty, char *pass)
@@ -338,23 +329,13 @@ static int aaa_authz_tacacs(struct aaa *aaa, char *user, char *remoteaddr, char 
 	md5_xor(opak, aaa->conn->key, strlen(aaa->conn->key));
     if (conn_write(aaa->conn, opak, TAC_PLUS_HDR_SIZE + data_len) != (TAC_PLUS_HDR_SIZE + data_len))
 	return -1;
-    tac_pak_hdr hdr;
-    if (conn_read(aaa->conn, &hdr, TAC_PLUS_HDR_SIZE) != TAC_PLUS_HDR_SIZE)
+    tac_pak_hdr *pak = read_reply(aaa, opak->session_id, TAC_AUTHOR_REPLY_FIXED_FIELDS_SIZE, TAC_AUTHOR_REPLY_MAX);
+    if (!pak)
 	return -1;
-    if (hdr.session_id != opak->session_id)
-	return -1;
-    data_len = ntohl(hdr.datalength);
-
-    tac_pak_hdr *pak = alloca(TAC_PLUS_HDR_SIZE + data_len);
-    struct author_reply *reply = (struct author_reply *) ((u_char *) pak + TAC_PLUS_HDR_SIZE);
-    memcpy(pak, &hdr, TAC_PLUS_HDR_SIZE);
-    if (conn_read(aaa->conn, reply, data_len) != data_len)
-	return -1;
-    if (aaa->conn->key)
-	md5_xor(pak, aaa->conn->key, strlen(aaa->conn->key));
-    if (author_reply_looks_bogus(pak))
-	return -1;
-    if (reply->status == TAC_PLUS_AUTHOR_STATUS_PASS_ADD || reply->status == TAC_PLUS_AUTHOR_STATUS_PASS_REPL) {
+    struct author_reply *reply = tac_payload(pak, struct author_reply *);
+    int res = -1;
+    if (!author_reply_looks_bogus(pak)
+	&& (reply->status == TAC_PLUS_AUTHOR_STATUS_PASS_ADD || reply->status == TAC_PLUS_AUTHOR_STATUS_PASS_REPL)) {
 	t = (u_char *) reply + TAC_AUTHOR_REPLY_FIXED_FIELDS_SIZE + ntohs(reply->msg_len) + ntohs(reply->data_len);
 	for (u_int i = 0; i < reply->arg_cnt && i < AAA_ATTR_MAX; i++) {
 	    aaa->iv[i].iov_len = *t++;
@@ -365,10 +346,10 @@ static int aaa_authz_tacacs(struct aaa *aaa, char *user, char *remoteaddr, char 
 	    t += aaa->iv[i].iov_len;
 	    aaa->ic++;
 	}
-	return 0;
+	res = 0;
     }
-
-    return -1;
+    free(pak);
+    return res;
 }
 
 static int aaa_acct_tacacs(struct aaa *aaa, char *user, char *remoteaddr, char *remotetty)
@@ -421,25 +402,13 @@ static int aaa_acct_tacacs(struct aaa *aaa, char *user, char *remoteaddr, char *
 	md5_xor(opak, aaa->conn->key, strlen(aaa->conn->key));
     if (conn_write(aaa->conn, opak, TAC_PLUS_HDR_SIZE + data_len) != (TAC_PLUS_HDR_SIZE + data_len))
 	return -1;
-    tac_pak_hdr hdr;
-    if (conn_read(aaa->conn, &hdr, TAC_PLUS_HDR_SIZE) != TAC_PLUS_HDR_SIZE)
+    tac_pak_hdr *pak = read_reply(aaa, opak->session_id, TAC_ACCT_REPLY_FIXED_FIELDS_SIZE, TAC_ACCT_REPLY_MAX);
+    if (!pak)
 	return -1;
-    if (hdr.session_id != opak->session_id)
-	return -1;
-    data_len = ntohl(hdr.datalength);
-
-    tac_pak_hdr *pak = alloca(TAC_PLUS_HDR_SIZE + data_len);
-    struct acct_reply *reply = (struct acct_reply *) ((u_char *) pak + TAC_PLUS_HDR_SIZE);
-    memcpy(pak, &hdr, TAC_PLUS_HDR_SIZE);
-    if (conn_read(aaa->conn, reply, data_len) != data_len)
-	return -1;
-    if (aaa->conn->key)
-	md5_xor(pak, aaa->conn->key, strlen(aaa->conn->key));
-    if (acct_reply_looks_bogus(pak))
-	return -1;
-    if (reply->status == TAC_PLUS_ACCT_STATUS_SUCCESS)
-	return 0;
-    return -1;
+    struct acct_reply *reply = tac_payload(pak, struct acct_reply *);
+    int res = (!acct_reply_looks_bogus(pak) && reply->status == TAC_PLUS_ACCT_STATUS_SUCCESS) ? 0 : -1;
+    free(pak);
+    return res;
 }
 
 
