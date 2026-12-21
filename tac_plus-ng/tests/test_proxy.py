@@ -36,10 +36,11 @@ on addresses no test connection really comes from (10.1.2.0/24,
 the address from the header.
 """
 
+import re
 import time
 import unittest
 
-from tactest import LINUX, DaemonTestCase, cpu_seconds, tacacs
+from tactest import LINUX, DaemonTestCase, config, cpu_seconds, tacacs
 
 POLICY = """
 	device proxied {
@@ -162,6 +163,42 @@ class AutoDetect(ProxyTestCase):
 
     def test_without_header(self):
         self.assertEqual(self.device(self.connect())["tactest-device"], "localhost")
+
+
+class RealmWithoutDevices(ProxyTestCase):
+    """No device in the realm or in a parent realm: "haproxy auto-detect" of the realm decides.
+
+    haproxy_autodetect() returned 1 for a realm without a host tree. The
+    worker read a PROXY header from any peer, and the reject record showed
+    the address from that header. The device of the harness is in the child
+    realm "probe" of its own listener, so the top realm has no host tree.
+    """
+
+    TEMPLATE = re.sub(r"(\tdevice localhost \{.*?\n\t\}\n)", r"\trealm probe {\n\1\t}\n",
+                      config.BASE.replace("port = $port }", "port = $port realm = probe }"), flags=re.S)
+    LISTEN = {"top": ""}
+    CONFIG = """
+	log connection {
+		destination = "$tmp/connection.log"
+		connection format = "$${msgid} $${device.address}"
+	}
+	connection log = connection
+"""
+
+    def rejected(self, **kw):
+        c = self.connect(listener="top", proxy=tacacs.proxy_v2("10.1.2.3", "10.0.0.1", 40000, 49),
+                         timeout=CLOSE_TIMEOUT, **kw)
+        with self.assertRaises((tacacs.Closed, ConnectionError)):
+            c.pap("alice", "alicepw")
+
+    def test_header_of_any_peer_is_not_read(self):
+        self.rejected()
+        self.wait_log("connection", "CONN-REJECT 127.0.0.1\n")
+
+    def test_auto_detect_of_the_realm_reads_the_header(self):
+        d = self.start_daemon("\thaproxy auto-detect = yes\n" + self.CONFIG, template=self.TEMPLATE, listen=self.LISTEN)
+        self.rejected(daemon=d)
+        self.wait_log("connection", "CONN-REJECT 10.1.2.3\n", daemon=d)
 
 
 if __name__ == "__main__":
