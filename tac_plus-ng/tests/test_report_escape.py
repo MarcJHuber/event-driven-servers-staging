@@ -165,6 +165,17 @@ class DebugOutput(DaemonTestCase):
             self.assertEqual(c.pap("eve\u009bx\u2028y", "pw").status_name, "FAIL")
         self.wait_text(os.path.join(d.tmp, "report.log"), "user (len: 10): eve\\302\\233x\\342\\200\\250y")
 
+    @needs_loopback_net
+    def test_radius_packet_dump(self):
+        """The RADIUS packet dump escapes a string attribute as the log formats do (ememcpy()), not with C escapes."""
+        d = self.start_daemon(MAVIS + '\tdebug redirect = "$tmp/report.log"\n\tdebug = PACKET\n')
+        Stub(d).set(users={"alice": {"password": "pw"}})
+        with d.radius(SECRET, source=NAS, tcp=True) as c:
+            self.assertEqual(c.access_request(USER, "pw", message_authenticator=True).code_name, "Access-Reject")
+        content = self.wait_text(os.path.join(d.tmp, "report.log"), "User-Name=%s" % ESCAPED)
+        self.assertNotIn("eve\\\\x\\nforged", content)
+        self.assertFalse([line for line in content.splitlines() if line.startswith("forged row")], content)
+
     def test_debug_stderr(self):
         d = self.start_daemon(debug=4)
         self.login(d)
