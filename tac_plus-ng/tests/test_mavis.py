@@ -2990,11 +2990,12 @@ class CachedUserRealm(DaemonTestCase):
 """
         d = self.start_daemon(body, listen={"dev": "realm = dev"})
         stub = Stub(d)
-        # the reply keeps the INFO user and its groups, but not its attributes: MEMBEROF comes from the MSCH reply only
-        for info, profile, status in (({"memberof": ["cn=blocked,dc=example"]}, {"profile": "{ }"}, "PASS"),
+        # the reply keeps the INFO user with its groups and its attributes: MEMBEROF comes from the INFO reply
+        for info, profile, status in (({"memberof": ["cn=blocked,dc=example"]}, {"profile": "{ }"}, "FAIL"),
                                       ({"member": ["blocked"]}, {"profile": "{ }"}, "FAIL"),
                                       ({"member": ["blocked"]}, {}, "FAIL"),
-                                      ({"memberof": ["cn=blocked,dc=example"]}, {}, "PASS")):
+                                      ({"memberof": ["cn=blocked,dc=example"]}, {}, "FAIL"),
+                                      ({"memberof": ["cn=other,dc=example"]}, {}, "PASS")):
             stub.set(users={"alice": dict(password="apw", **info, **profile)}, result={"MSCH": "ACK"})
             before = stub.count()
             with d.connect(listener="dev") as c:
@@ -6630,6 +6631,63 @@ class UncachedReplyProfile(DaemonTestCase):
     @unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
     def test_mschap_reply_expiry_applies(self):
         self.assertEqual(self.login("mschap", "{ valid until = 2001-01-01 }"), "FAIL")
+
+
+class UncachedReplyAttributes(DaemonTestCase):
+    """Without a cache period, a CHAP, MS-CHAP or MFA reply keeps the attributes of the answer that made the user."""
+
+    CONFIG = None
+
+    DENY_BLOCKED = """
+	ruleset { rule { script { if (memberof == "cn=blocked,dc=example") { deny } permit } } }
+"""
+
+    def login(self, method, info_memberof, reply):
+        """reply: the script out action for the final reply, for example "unset $$MEMBEROF"."""
+        tactype = {"chap": "CHAP", "mschap": "MSCH"}[method]
+        module = Stub.module(childs=(1, 1), script="""
+        script out {
+            if ($$TACTYPE == %s) { %s }
+        }
+""" % (tactype, reply))
+        backend = "\t%s backend = mavis prefetch\n" % {"chap": "chap", "mschap": "ms-chap"}[method]
+        d = self.start_daemon(module + BACKEND + backend + self.DENY_BLOCKED)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw", "memberof": [info_memberof]}}, result={"MSCH": "ACK"})
+        with d.connect() as c:
+            status = getattr(c, method)("alice", "apw").status_name
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", tactype])
+        return status
+
+    def check(self, method):
+        for info, reply, status in (("cn=blocked,dc=example", "unset $$MEMBEROF", "FAIL"),
+                                    ("cn=blocked,dc=example", 'set $$MEMBEROF = "\\"cn=other,dc=example\\""', "FAIL"),
+                                    ("cn=other,dc=example", "unset $$MEMBEROF", "PASS")):
+            with self.subTest(info=info, reply=reply):
+                self.assertEqual(self.login(method, info, reply), status)
+
+    def test_chap_reply_keeps_the_info_memberof(self):
+        self.check("chap")
+
+    @unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
+    def test_mschap_reply_keeps_the_info_memberof(self):
+        self.check("mschap")
+
+    def test_mfa_reply_keeps_the_memberof_of_the_auth_answer(self):
+        module = Stub.module(childs=(1, 1), script="""
+        script out {
+            if ($$TACTYPE == MFA) { unset $$MEMBEROF }
+        }
+""")
+        log = 'log memberof { destination = "$tmp/memberof.log" authentication format = "$${user} memberof=[$${memberof}]" }\n'
+        d = self.start_daemon(module + BACKEND + "\tmavis mfa = yes\n" + log + "\tauthentication log = memberof\n" + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw", "memberof": ["cn=staff,dc=example"]}}, result={"MFA": "ACK"})
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "MFA"])
+        line = d.wait_log("memberof", "alice memberof=").splitlines()[-1]
+        self.assertTrue(line.endswith(' alice memberof=["cn=staff,dc=example"]'), line)
 
 @unittest.skipUnless(shutil.which("perl"), "the backend is a Perl script")
 class ShadowPasswordSalt(DaemonTestCase):
