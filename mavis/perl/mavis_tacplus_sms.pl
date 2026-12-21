@@ -29,7 +29,7 @@ use strict;
 use Mavis;
 use Digest::MD5 qw(md5_hex);
 use POSIX qw(strftime);
-use Fcntl ':mode';
+use Fcntl qw(:mode :flock);
 
 # This is where OTP data is stored. Please use a safer location:
 my $base = "/tmp/sms-otp/"; # FIXME
@@ -171,7 +171,8 @@ sub sms_verify($$$){
 	if (defined($pin)) {
 		my $file = "$base/" . md5_hex($user) . md5_hex($remote_ip);
 		my $F;
-		if (open $F, $file) {
+		# a code is good for one login: the lock and the link count stop a second use, also in another process
+		if ((open $F, $file) && flock($F, LOCK_EX) && (stat($F))[3]) {
 			my $in;
 			foreach $in (split(/\n/, <$F>)) {
 				if ($in =~ /^expires=(\d+)$/) {
@@ -183,12 +184,14 @@ sub sms_verify($$$){
 					next;
 				}
 			}
-			close $F;
 			if (defined($expires) && ($expires >= time) && defined($hash) &&
 				(md5_hex($pin) eq $hash)){
+				unlink $file;
+				close $F;
 				return 0;
 			}
 		}
+		close $F;
 	}
 	return 1;
 }

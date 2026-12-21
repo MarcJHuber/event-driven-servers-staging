@@ -5915,6 +5915,7 @@ mavis module = external {
       <title>Experimental Backends</title>
       <para><literal>mavis_tacplus_sms.pl</literal> is a sample (skeleton)
         script to send One-Time Passwords via a SMS back-end.
+        A one-time password is good for one login only: after a correct code, the next challenge sends a new code.
         The script keeps the codes in the directory that <literal>SMS_OTP_DIR</literal> names
         (default <literal>/tmp/sms-otp/</literal>). Set it to a directory that only the user of the back-end can write.
         <literal>SENDMAIL</literal> names the program that sends the code
