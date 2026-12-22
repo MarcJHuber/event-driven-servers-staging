@@ -403,6 +403,20 @@ void cleanse_string(char *s)
 #endif
 }
 
+// 0 if a and b are equal. The time does not depend on the data.
+int memcmp_const_time(const void *a, const void *b, size_t len)
+{
+#ifdef WITH_SSL
+    return CRYPTO_memcmp(a, b, len);
+#else
+    const volatile u_char *x = a, *y = b;
+    u_char d = 0;
+    for (size_t i = 0; i < len; i++)
+	d |= x[i] ^ y[i];
+    return d;
+#endif
+}
+
 /* A failed password is kept as a salted hash, for "retry with identical password". 0: digest is set. */
 static int password_bad_digest(tac_session *session __attribute__((unused)), const u_char *salt, size_t salt_len, const char *password, u_char *digest)
 {
@@ -806,7 +820,7 @@ static void chap_helper(tac_session *session, enum token *res, enum hint_enum *h
 	    };
 	    u_char digest[MD5_LEN];
 	    md5v(digest, MD5_LEN, iov, 3);
-	    if (memcmp(digest, session->chap.response, (size_t) MD5_LEN)) {
+	    if (memcmp_const_time(digest, session->chap.response, (size_t) MD5_LEN)) {
 		*hint = hint_failed;
 	    } else {
 		session->mavisauth_res = S_permit;
@@ -1842,7 +1856,7 @@ static void mschap_helper(tac_session *session, enum token *res, enum hint_enum 
 		report(session, LOG_ERR, ~0, "the MS-CHAP password of user %s is not valid UTF-8", session->username.txt);
 	    else if (mschap_chalresp(session->mschap.challenge, nt_hash, nt_response))
 		report(session, LOG_ERR, ~0, "DES failed: no MS-CHAP response to compare (is the OpenSSL legacy provider available?)");
-	    else if (!memcmp(nt_response, session->mschap.nt_response, MSCHAP_NT_RESPONSE_LEN)) {
+	    else if (!memcmp_const_time(nt_response, session->mschap.nt_response, MSCHAP_NT_RESPONSE_LEN)) {
 		*res = S_permit;
 		if (nt_hash_set)
 		    *nt_hash_set = 1;

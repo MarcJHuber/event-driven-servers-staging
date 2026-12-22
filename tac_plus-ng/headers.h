@@ -1054,6 +1054,7 @@ void dtls_cookie_callbacks(SSL_CTX *);
 #endif
 
 void cleanup_session(tac_session *, int);
+int memcmp_const_time(const void *, const void *, size_t);
 void cleanse_string(char *);
 struct log_item *parse_log_format(struct sym *, mem_t *);
 
