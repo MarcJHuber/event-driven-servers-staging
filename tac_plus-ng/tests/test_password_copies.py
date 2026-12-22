@@ -197,6 +197,27 @@ class MavisUser(PasswordCopiesCase):
         self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"], r)
         self.assert_no_copies(d)
 
+    def test_even_packet_while_the_session_waits(self):
+        """A CONTINUE with an even number ends the waiting session; it comes without obfuscation, so its password is in clear text."""
+        d = self.start()
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": PASSWORD, "new_password": NEW_PASSWORD}}, hold=1)
+        c = d.connect(single_connect=True)
+        self.addCleanup(c.close)
+        s = c.session()
+        self.assertEqual(s.start(user="bob").status_name, "GETPASS")
+        s.send(tacacs.Packet.authen_continue(PASSWORD))
+        deadline = time.monotonic() + SCAN_TIMEOUT
+        while stub.count() < 1 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(stub.count(), 1, stub.requests())
+        even = tacacs.Packet.authen_continue(WRONG_PASSWORD, seq_no=4, session_id=s.session_id)
+        even.flags = tacacs.FLAG_UNENCRYPTED
+        c.send(even)
+        self.assertTrue(c.silent(1.0), "a reply to the even packet")
+        stub.release(1)
+        self.assert_no_copies(d, passwords=(WRONG_PASSWORD,))
+
     def test_password_change_confirmation_differs(self):
         d = self.start()
         with d.connect() as c:

@@ -1345,7 +1345,7 @@ void tac_read(struct context *ctx, int cur)
 	    report(session, LOG_ERR, ~0, "%s: sequence number %d ends session %.8x", ctx->device_addr_ascii.txt, (int) ctx->hdr.tac.seq_no,
 		   ntohl(ctx->hdr.tac.session_id));
 	    // no use of ctx after cleanup_session(), which may free it
-	    mem_free(ctx->mem, &ctx->in);
+	    free_in(ctx);
 	    ctx->hdroff = 0;
 	    cleanup_session(session, 1);
 	    return;
