@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 6aebabec7b1af5c0fe48e2ce7fa6b18a92430e66 $
+   $Id: 45db18767d4c3ae973fd025b2509861d53d0df14 $
      __________________________________________________________
 
    Table of Contents
@@ -4367,6 +4367,11 @@ id = tac_plus {
    uses OPIE one-time passwords for authentication. It also gives
    CHAP, MS-CHAP and MFA requests to the next MAVIS module and
    keeps the result of an earlier module.
+
+   For mavis_tacplus_passwd.pl and mavis_tacplus_opie.pl, no
+   password matches a password field that is empty, shorter than
+   13 characters, or starts with ! or *. mavis_tacplus_opie.pl
+   then checks only the OPIE one-time password.
      __________________________________________________________
 
 5.4. Shadow Backend
