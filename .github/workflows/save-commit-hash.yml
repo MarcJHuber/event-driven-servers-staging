@@ -16,6 +16,7 @@ concurrency:
 jobs:
   update-hash:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -40,8 +41,14 @@ jobs:
         if: steps.docs.outputs.build == 'true'
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
-          sudo apt-get -o Acquire::Retries=5 update
-          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends docbook-utils tidy lynx dblatex texlive-font-utils ghostscript tk xvfb xauth pandoc libpcre2-dev
+          packages=(docbook-utils tidy lynx dblatex texlive-font-utils ghostscript tk xvfb xauth pandoc libpcre2-dev)
+          apt=(apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          # Retries do not stop a download that stalls: stop the update and the download after 10 minutes, and try again.
+          for i in 1 2 3; do
+            sudo timeout 600 "${apt[@]}" update && sudo timeout 600 "${apt[@]}" install -y --download-only --no-install-recommends "${packages[@]}" && break
+            [ "$i" = 3 ] && { echo "::error::apt-get did not complete in 3 tries"; exit 1; }
+          done
+          sudo "${apt[@]}" install -y --no-install-recommends "${packages[@]}"
           set -o pipefail
           # Use the commit time in the PDFs, so that the same source gives the same PDF.
           export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct "$GITHUB_SHA") FORCE_SOURCE_DATE=1
