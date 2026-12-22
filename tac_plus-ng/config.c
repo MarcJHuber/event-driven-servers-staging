@@ -137,7 +137,7 @@ static int tac_group_regex_check(tac_session *, struct mavis_cond *, tac_groups 
 static int tac_tag_list_check(tac_host *, tac_user *);
 
 static void tac_tag_add(tac_tag *, rb_tree_t *);
-static int tac_tag_check(tac_tag *, rb_tree_t *);
+static int tac_tag_check(tac_session *, tac_tag *, rb_tree_t *);
 static int tac_tag_regex_check(tac_session *, struct mavis_cond *, rb_tree_t *);
 static tac_tag *tac_tag_parse(struct sym *);
 
@@ -4506,16 +4506,14 @@ static void free_config_tree(void *payload)
 
 int compare_tags(const void *a, const void *b)
 {
-    if (a < b)
-	return -1;
-    if (a > b)
-	return +1;
-    return 0;
+    uintptr_t x = (uintptr_t) a, y = (uintptr_t) b;
+    return (x > y) - (x < y);
 }
 
-static rb_tree_t *init_tags(void)
+static void init_tags(mem_t *mem, struct rb_tree_t **rb_tree )
 {
-    return rbtree_create(compare_tags, NULL);
+    *rb_tree = rbtree_create(compare_tags, NULL);
+    mem_add_free(mem, free_config_tree, *rb_tree);
 }
 
 static void parse_user_attr(struct sym *sym, tac_user *user)
@@ -4619,10 +4617,8 @@ static void parse_user_attr(struct sym *sym, tac_user *user)
 	    {
 		if (!tags_by_name)
 		    tags_by_name = RB_tree_new(compare_name, NULL);
-		if (!user->tags) {
-		    user->tags = init_tags();
-		    mem_add_free(user->mem, free_config_tree, user->tags);
-		}
+		if (!user->tags)
+		    init_tags(user->mem, &user->tags);
 		sym_get(sym);
 		parse(sym, S_equal);
 		do
@@ -4745,10 +4741,8 @@ static void parse_endpoint_attr(struct sym *sym, tac_user *user)
 	    {
 		if (!tags_by_name)
 		    tags_by_name = RB_tree_new(compare_name, NULL);
-		if (!user->tags) {
-		    user->tags = init_tags();
-		    mem_add_free(user->mem, free_config_tree, user->tags);
-		}
+		if (!user->tags)
+		    init_tags(user->mem, &user->tags);
 		sym_get(sym);
 		parse(sym, S_equal);
 		do
@@ -5426,10 +5420,8 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	{
 	    if (!tags_by_name)
 		tags_by_name = RB_tree_new(compare_name, NULL);
-	    if (!host->tags) {
-		host->tags = init_tags();
-		mem_add_free(host->mem, free_config_tree, host->tags);
-	    }
+	    if (!host->tags)
+		init_tags(host->mem, &host->tags);
 	    sym_get(sym);
 	    parse(sym, S_equal);
 	    do
@@ -6674,7 +6666,7 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
     case S_devicetag:
 	if (m->s.rhs_token == S_string)
 	    for (tac_host * h = session->host; !res && h; h = h->parent)
-		res = tac_tag_check(m->s.rhs, h->tags);
+		res = tac_tag_check(session, m->s.rhs, h->tags);
 	else if (m->s.rhs_token == S_devicetag)
 	    res = -1;
 	else if (m->s.rhs_token == S_usertag && session && session->user)
@@ -6683,7 +6675,7 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
     case S_usertag:
 	if (session && session->user) {
 	    if (m->s.rhs_token == S_string)
-		res = tac_tag_check(m->s.rhs, session->user->tags);
+		res = tac_tag_check(session, m->s.rhs, session->user->tags);
 	    else if (m->s.rhs_token == S_usertag)
 		res = -1;
 	    else if (m->s.rhs_token == S_devicetag)
@@ -7677,33 +7669,36 @@ static tac_tag *tac_tag_parse(struct sym *sym)
     return tag;
 }
 
-static int tac_tag_check(tac_tag *tag, rb_tree_t *tags)
+static int tac_tag_check(tac_session *session, tac_tag *tag, rb_tree_t *tags)
 {
     if (!tags)
 	return 0;
-    return RB_search(tags, tag) ? -1 : 0;
+    if (RB_search(tags, tag)) {
+	report(DEBACL, " tag %s matched", tag->name.txt);
+	return -1;
+    }
+    return 0;
 }
 
 static int tac_tag_list_check(tac_host *h, tac_user *u)
 {
-    rb_tree_t *th = h->tags;
-    rb_tree_t *tu = u->tags;
-    if (!th || !tu)
+    if (!u->tags)
 	return 0;
-
-    rb_node_t *rh = RB_first(th);
-    rb_node_t *ru = RB_first(tu);
-    while (1) {
-	if (!rh || !ru)
-	    return 0;
-	tac_tag *ph = RB_payload(rh, tac_tag *);
-	tac_tag *pu = RB_payload(ru, tac_tag *);
-	if (ph == pu)
-	    return -1;
-	if (ph < pu)
-	    rh = RB_next(rh);
-	else
-	    ru = RB_next(ru);
+    for (; h; h = h->parent) {
+	if (!h->tags)
+	    continue;
+	rb_node_t *rh = RB_first(h->tags);
+	rb_node_t *ru = RB_first(u->tags);
+	while (rh && ru) {
+	    tac_tag *ph = RB_payload(rh, tac_tag *);
+	    tac_tag *pu = RB_payload(ru, tac_tag *);
+	    if (ph == pu)
+		return -1;
+	    if ((uintptr_t) ph < (uintptr_t) pu)
+		rh = RB_next(rh);
+	    else
+		ru = RB_next(ru);
+	}
     }
     return 0;
 }
