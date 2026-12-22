@@ -1650,6 +1650,62 @@ class BlowfishRequestPadding(DaemonTestCase):
 
 
 @needs_loopback_net
+class RemoteSocketPort(DaemonTestCase):
+    """The UDP port of the remote module is its own: another socket cannot take it and get the replies."""
+
+    CONFIG = None
+
+    def test_reply_after_another_socket_binds_the_port(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(0.2)
+        self.addCleanup(sock.close)
+        stop = threading.Event()
+        sources = []
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    data, addr = sock.recvfrom(65536)
+                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                    continue
+                sources.append(addr)
+                av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
+                av.update({b"47": b"admins", b"6": b"ACK"})
+                sock.sendto(b"".join(b"%s %s\n" % kv for kv in av.items()), addr)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(stop.set)
+        d = self.start_daemon(f"""
+	mavis module = remote {{
+		server {{ address = 127.0.0.1 port = {sock.getsockname()[1]} }}
+		timeout = 2
+		tries = 1
+	}}
+""" + BACKEND + """
+	group admins { }
+	ruleset {
+		rule admins { script { if (member == admins) { permit } } }
+	}
+""")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        # a socket with SO_REUSEADDR, as the remote module of another worker or daemon opens it
+        other = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(other.close)
+        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            other.bind(("0.0.0.0", sources[0][1]))
+        except OSError:
+            pass
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(len(sources), 2)
+
+
+@needs_loopback_net
 @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "bin", "mavistest")), "no installed mavistest")
 class RemoteSyncOtherDatagrams(DaemonTestCase):
     """mavistest calls the remote module without an event loop; it waits for the reply with the serial of its request."""
