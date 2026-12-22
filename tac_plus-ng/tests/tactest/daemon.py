@@ -33,6 +33,7 @@ master's process group with setsid(), so killpg() can't reach them.
 """
 
 import contextlib
+import ctypes
 import errno
 import functools
 import glob
@@ -62,6 +63,8 @@ TESTS = os.path.dirname(HERE)
 TOP = os.path.dirname(os.path.dirname(TESTS))
 
 LINUX = os.path.isdir("/proc/self/task")
+# the machine for the 64-bit system call numbers in the tests; None in a 32-bit Python, which uses another table
+SYSCALL_MACHINE = os.uname().machine if ctypes.sizeof(ctypes.c_void_p) == 8 else None
 
 
 class DaemonError(Exception):

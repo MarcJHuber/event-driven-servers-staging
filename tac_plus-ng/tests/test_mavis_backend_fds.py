@@ -21,7 +21,7 @@ import unittest
 
 from tactest import (LINUX, DaemonTestCase, Syslog, config, features, needs_loopback_net, needs_syslog, prefix,
                      syslog_outside, tacacs)
-from tactest.daemon import proc_stat, sanitizer_env, sigstop
+from tactest.daemon import SYSCALL_MACHINE, proc_stat, sanitizer_env, sigstop
 from test_mavis import BACKEND, PERMIT
 from test_mavistest import MT_BACKEND
 from test_tac_plus import TAC_PLUS
@@ -247,7 +247,7 @@ CLOSE_RANGE = 436
 
 def no_close_range_no_fd_list():
     """preexec_fn: close_range fails with ENOSYS and getdents64 with EPERM, as on Linux before 5.9 without /proc."""
-    arch, getdents64 = SECCOMP_ARCH[platform.machine()]
+    arch, getdents64 = SECCOMP_ARCH[SYSCALL_MACHINE]
     ret_errno, ret_allow, ret_kill = 0x00050000, 0x7FFF0000, 0x80000000
     ld_abs, jeq, ret = 0x20, 0x15, 0x06
     # a system call of another ABI (a 32-bit daemon) kills the process: it would get both fast paths
@@ -282,8 +282,8 @@ class BackendFdAboveSoftLimit(DaemonTestCase):
     HIGH = 1500
 
     def test_external(self):
-        if platform.machine() not in SECCOMP_ARCH:
-            self.skipTest("no syscall numbers for %s" % platform.machine())
+        if SYSCALL_MACHINE not in SECCOMP_ARCH:
+            self.skipTest("no syscall numbers for %s in a %d-bit Python" % (platform.machine(), ctypes.sizeof(ctypes.c_void_p) * 8))
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         if hard != resource.RLIM_INFINITY and hard < self.HIGH + 100:
             self.skipTest("the hard fd limit %d is below %d" % (hard, self.HIGH + 100))
