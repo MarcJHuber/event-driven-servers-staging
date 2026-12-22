@@ -70,6 +70,17 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 static int write_packet(struct context *, tac_pak *);
 static tac_session *new_session(struct context *, tac_pak_hdr *, rad_pak_hdr *);
 
+#define STR_TYPE(A) { A, sizeof(A) - 1}
+static str_t types[] = {
+    STR_TYPE(""),		// 0
+    STR_TYPE("authen"),		// 1, TAC_PLUS_AUTHEN
+    STR_TYPE("author"),		// 2, TAC_PLUS_AUTHOR
+    STR_TYPE("acct"),		// 3, TAC_PLUS_ACCT
+    STR_TYPE("status"),		// 4
+};
+
+#undef STR_TYPE
+
 static void md5_xor(tac_pak_hdr *hdr, char *key, int keylen)
 {
     if (key && *key) {
@@ -1247,6 +1258,13 @@ void tac_read(struct context *ctx, int cur)
     tac_session *session = RB_lookup_session(ctx->sessions, ctx->hdr.tac.session_id);
 
     if (session) {
+	// RFC 8907 3.5: one session is one authentication sequence, one authorization or one accounting exchange
+	if (ctx->hdr.tac.type >= TAC_PLUS_AUTHEN && ctx->hdr.tac.type <= TAC_PLUS_ACCT && session->type != &types[ctx->hdr.tac.type]) {
+	    report(session, LOG_ERR, ~0, "%s: Illegal packet type %d for %s session %.8x", ctx->device_addr_ascii.txt, (int) ctx->hdr.tac.type,
+		   session->type->txt, ntohl(ctx->hdr.tac.session_id));
+	    cleanup(ctx, cur);
+	    return;
+	}
 	// RFC 8907 4.1: a client sends odd numbers only; an even number matched while the session waited for its reply
 	if (!(ctx->hdr.tac.seq_no & 1)) {
 	    report(session, LOG_ERR, ~0, "%s: sequence number %d ends session %.8x", ctx->device_addr_ascii.txt, (int) ctx->hdr.tac.seq_no,
@@ -1926,17 +1944,6 @@ void tac_write(struct context *ctx, int cur)
     if (ctx->dying && !ctx->delayed && !(ctx->udp_drain && RB_first(ctx->sessions)))	// a request still waits for its reply
 	cleanup(ctx, cur);
 }
-
-#define STR_TYPE(A) { A, sizeof(A) - 1}
-static str_t types[] = {
-    STR_TYPE(""),		// 0
-    STR_TYPE("authen"),		// 1, TAC_PLUS_AUTHEN
-    STR_TYPE("author"),		// 2, TAC_PLUS_AUTHOR
-    STR_TYPE("acct"),		// 3, TAC_PLUS_ACCT
-    STR_TYPE("status"),		// 4
-};
-
-#undef STR_TYPE
 
 static tac_session *new_session(struct context *ctx, tac_pak_hdr *tac_hdr, rad_pak_hdr *radhdr)
 {
