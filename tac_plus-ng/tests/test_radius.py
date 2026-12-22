@@ -682,9 +682,7 @@ class Pap(DaemonTestCase):
         self.assertEqual(self.radius(SECRET).exchange(right()).code_name, "Accounting-Response")
 
     def test_message_authenticator_is_the_first_attribute(self):
-        """radcli 1.5 refuses a reply without a Message-Authenticator as its first attribute (a build with OpenSSL)."""
-        if "openssl" not in features():
-            self.skipTest("a build without OpenSSL sends no Message-Authenticator")
+        """radcli 1.5 refuses a reply without a Message-Authenticator as its first attribute."""
         for password, code in (("alicepw", "Access-Accept"), ("wrong", "Access-Reject")):
             with self.subTest(code=code):
                 r = self.radius(SECRET).access_request("alice", password, message_authenticator=True)
@@ -815,8 +813,7 @@ class ReplyAttributes(DaemonTestCase):
         messages = r.get(radius.REPLY_MESSAGE)
         self.assertEqual(len(messages), 1, r)
         self.assertTrue(messages[0], r)
-        if "openssl" in features():
-            self.assertIs(r.message_authenticator, True, "Message-Authenticator missing or wrong")
+        self.assertIs(r.message_authenticator, True, "Message-Authenticator missing or wrong")
 
 
 class ProfilePasswordCondition(DaemonTestCase):
@@ -864,15 +861,11 @@ class ProfilePasswordCondition(DaemonTestCase):
 ACCT_START = [(radius.USER_NAME, b"alice"), (radius.ACCT_STATUS_TYPE, struct.pack("!I", 1))]
 # A Cisco-AVPair is an 8-byte vendor header plus its value. Fifteen pairs
 # with a 247-byte value are 15 * 255 bytes. With the 18-byte
-# Message-Authenticator (a TLS build), a 16th value of 225 bytes ends the
-# attributes exactly at the 4058-byte boundary: 20 + 4058 + 18 = 4096. One
-# more value byte does not fit. Without the Message-Authenticator
-# (--minimum build), the boundary is 4076 attribute bytes, so a 16th value
-# of 243 bytes ends exactly there and one more value byte does not fit.
+# Message-Authenticator, a 16th value of 225 bytes ends the attributes
+# exactly at the 4058-byte boundary: 20 + 4058 + 18 = 4096. One more value
+# byte does not fit.
 REPLY_BOUNDARY_VALUES = [247] * 15 + [225]
 REPLY_OVERFLOW_VALUES = [247] * 15 + [226]
-REPLY_BOUNDARY_NOMA_VALUES = [247] * 15 + [243]
-REPLY_OVERFLOW_NOMA_VALUES = [247] * 15 + [244]
 
 VENDOR_SPECIFIC = 26
 VID_CISCO = 9
@@ -904,7 +897,7 @@ def cisco_avpairs(packet):
 
 
 def reply_capacity_policy():
-    """Profiles whose attributes end at, and one byte past, both boundaries."""
+    """Profiles whose attributes end at, and one byte past, the boundary."""
     def profile(name, values):
         return ("\tprofile %s {\n\t\tscript {\n" % name
                 + "".join('\t\t\tset radius[Cisco:Cisco-AVPair] = "%s"\n' % ("y" * n)
@@ -916,16 +909,10 @@ def reply_capacity_policy():
               "\t\tradius.key = %s\n\t}\n" % SECRET
             + profile("boundary", REPLY_BOUNDARY_VALUES)
             + profile("overflow", REPLY_OVERFLOW_VALUES)
-            + profile("boundary-noma", REPLY_BOUNDARY_NOMA_VALUES)
-            + profile("overflow-noma", REPLY_OVERFLOW_NOMA_VALUES)
             + "\tuser boundary-user {\n\t\tpassword login = clear boundarypw\n"
               "\t\tpassword pap = login\n\t\tprofile = boundary\n\t}\n"
             + "\tuser overflow-user {\n\t\tpassword login = clear overflowpw\n"
-              "\t\tpassword pap = login\n\t\tprofile = overflow\n\t}\n"
-            + "\tuser boundary-noma-user {\n\t\tpassword login = clear boundarypw\n"
-              "\t\tpassword pap = login\n\t\tprofile = boundary-noma\n\t}\n"
-            + "\tuser overflow-noma-user {\n\t\tpassword login = clear overflowpw\n"
-              "\t\tpassword pap = login\n\t\tprofile = overflow-noma\n\t}\n")
+              "\t\tpassword pap = login\n\t\tprofile = overflow\n\t}\n")
 
 
 REPLY_CAPACITY_POLICY = reply_capacity_policy()
@@ -935,12 +922,11 @@ REPLY_CAPACITY_POLICY = reply_capacity_policy()
 class ReplyCapacity(DaemonTestCase):
     """rad_attr_add() must keep an attribute ending exactly at the usable boundary.
 
-    The reply reserves the 20-byte header and, in a TLS build, the 18-byte
-    Message-Authenticator, leaving 4058 attribute bytes; without the
-    Message-Authenticator (--minimum), 4076 attribute bytes are usable. A
-    profile whose attributes end exactly at the boundary makes a legal
-    4096-byte packet; the ">=" guard dropped its final attribute (EAP review
-    finding 1). One byte past the boundary must still be dropped.
+    The reply reserves the 20-byte header and the 18-byte
+    Message-Authenticator, leaving 4058 attribute bytes. A profile whose
+    attributes end exactly at the boundary makes a legal 4096-byte packet;
+    the ">=" guard dropped its final attribute (EAP review finding 1). One
+    byte past the boundary must still be dropped.
     """
 
     CONFIG = REPLY_CAPACITY_POLICY
@@ -950,39 +936,23 @@ class ReplyCapacity(DaemonTestCase):
         kw.setdefault("source", NAS)
         return super().radius(secret, **kw)
 
-    def boundary_case(self):
-        if "openssl" in features():
-            return "boundary-user", REPLY_BOUNDARY_VALUES, 4058
-        return "boundary-noma-user", REPLY_BOUNDARY_NOMA_VALUES, 4076
-
-    def overflow_case(self):
-        if "openssl" in features():
-            return "overflow-user", REPLY_OVERFLOW_VALUES, 4058
-        return "overflow-noma-user", REPLY_OVERFLOW_NOMA_VALUES, 4076
-
     def test_attribute_ending_at_the_boundary_is_sent(self):
-        user, values, boundary = self.boundary_case()
-        r = self.radius(SECRET).access_request(user, "boundarypw",
+        r = self.radius(SECRET).access_request("boundary-user", "boundarypw",
                                                message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Accept", r)
-        self.assertEqual([len(v) for v in cisco_avpairs(r)], values,
-                         "the attribute ending at the %d-byte boundary was dropped" % boundary)
+        self.assertEqual([len(v) for v in cisco_avpairs(r)], REPLY_BOUNDARY_VALUES,
+                         "the attribute ending at the 4058-byte boundary was dropped")
         self.assertEqual(len(r.raw), 4096, "the boundary reply is not exactly 4096 bytes")
-        if "openssl" in features():
-            self.assertIs(r.message_authenticator, True)
+        self.assertIs(r.message_authenticator, True)
 
     def test_attribute_past_the_boundary_is_dropped(self):
-        user, values, boundary = self.overflow_case()
-        r = self.radius(SECRET).access_request(user, "overflowpw",
+        r = self.radius(SECRET).access_request("overflow-user", "overflowpw",
                                                message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Accept", r)
-        self.assertEqual([len(v) for v in cisco_avpairs(r)], values[:-1],
-                         "an attribute past the %d-byte boundary was sent" % boundary)
-        expected_len = 20 + sum(8 + n for n in values[:-1])
-        if "openssl" in features():
-            expected_len += 18
-            self.assertIs(r.message_authenticator, True)
-        self.assertEqual(len(r.raw), expected_len)
+        self.assertEqual([len(v) for v in cisco_avpairs(r)], REPLY_OVERFLOW_VALUES[:-1],
+                         "an attribute past the 4058-byte boundary was sent")
+        self.assertEqual(len(r.raw), 20 + sum(8 + n for n in REPLY_OVERFLOW_VALUES[:-1]) + 18)
+        self.assertIs(r.message_authenticator, True)
 
 
 # MS-CHAPv2 appends MS-CHAP2-Success (51 bytes) after the profile attributes.
@@ -1075,10 +1045,9 @@ class MschapReplyCapacity(DaemonTestCase):
                          "the MS-MPPE keys must not fit after the success attribute")
 
 
-@unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
 @needs_loopback_net
 class MessageAuthenticator(DaemonTestCase):
-    """Message-Authenticator (RFC 3579 3.2): checked in requests, always set in replies."""
+    """Message-Authenticator (RFC 3579 3.2): checked in requests, set in replies (in an Accounting-Response only if the request had one)."""
 
     CONFIG = POLICY
     UDP = True
@@ -1150,7 +1119,6 @@ class MessageAuthenticator(DaemonTestCase):
             self.radius(SECRET, timeout=2.0).accounting_request(ACCT_START, message_authenticator=bytes(range(16)))
 
 
-@unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
 @needs_loopback_net
 class MessageAuthenticatorRequired(DaemonTestCase):
     """#281 (3): an Access-Request without Message-Authenticator is dropped, unless bug compatibility 32.
@@ -1205,12 +1173,26 @@ class MessageAuthenticatorRequired(DaemonTestCase):
             with self.subTest(tcp=tcp):
                 r = self.radius(SECRET, tcp=tcp, source="127.0.0.7").access_request("alice", "alicepw")
                 self.assertEqual(r.code_name, "Access-Accept", r)
+                self.assertIs(r.message_authenticator, True)
 
     def test_issue281_accounting_request_needs_none(self):
         """RFC 2866 has no Message-Authenticator in accounting; not required there."""
         c = self.radius(SECRET, source="127.0.0.6")
         r = c.accounting_request([(radius.USER_NAME, b"alice"), (radius.ACCT_STATUS_TYPE, struct.pack("!I", 1))])
         self.assertEqual(r.code_name, "Accounting-Response", r)
+        self.assertIsNone(r.message_authenticator, "an Accounting-Response to a request without one has one")
+
+    def test_eap_message_without_it_is_dropped_also_with_bug_compatibility_32(self):
+        """RFC 3579 3.2: EAP-Message needs a Message-Authenticator, also in a build without EAP."""
+        req = radius.Packet(radius.ACCESS_REQUEST)
+        req.attributes = [(radius.USER_NAME, b"alice")]
+        req.attributes += radius.eap_attributes(radius.eap_packet(radius.EAP_RESPONSE, 1, radius.EAP_TYPE_IDENTITY, b"alice"))
+        for source in ("127.0.0.6", "127.0.0.7"):
+            with self.subTest(source=source):
+                c = self.radius(SECRET, source=source, timeout=2.0)
+                c.send_raw(req.encode(SECRET))
+                with self.assertRaises(TimeoutError, msg="answered EAP-Message without Message-Authenticator"):
+                    c.recv_raw()
 
 
 class DroppedDatagram(DaemonTestCase):
@@ -2366,15 +2348,118 @@ class DaclNameStatic(DaclName, DaemonTestCase):
     CONFIG = POLICY + DACLS
 
 
-# 18 ACEs of 200 bytes and one tail ACE sized for the build's page budget:
-# the Message-Authenticator reservation is 18 bytes in an SSL build and 0 in
-# a --minimum build. With the old page budget (which omitted the 20-byte
+SERVICE_TYPE = 6
+AUTHORIZE_ONLY = struct.pack("!I", 17)
+
+
+@needs_loopback_net
+class MessageAuthenticatorWithoutPassword(DaemonTestCase):
+    """Authorize-Only and a dACL download have no password: the Message-Authenticator is their only check.
+
+    A build without OpenSSL did not require or check the Message-Authenticator
+    (a dACL download needed the attribute, but with any value), so both
+    requests got an Access-Accept from a sender without the secret.
+    """
+
+    CONFIG = POLICY + DACLS
+    UDP = True
+
+    def authorize_only(self):
+        req = radius.Packet(radius.ACCESS_REQUEST)
+        req.attributes = [(radius.USER_NAME, b"alice"), (SERVICE_TYPE, AUTHORIZE_ONLY)]
+        return req
+
+    def dacl_download(self):
+        req = radius.Packet(radius.ACCESS_REQUEST)
+        req.attributes = [(radius.USER_NAME, b"#ACSACL#demoacl-00000000"),
+                          (VENDOR_SPECIFIC, struct.pack("!IBB", CISCO_VENDOR, 1, len(ACL_DOWNLOAD) + 2) + ACL_DOWNLOAD)]
+        return req
+
+    def test_without_the_secret_gets_no_answer(self):
+        sent = {}
+        for kind, request in (("Authorize-Only", self.authorize_only), ("dACL download", self.dacl_download)):
+            for how, secret, ma in (("no Message-Authenticator", None, False),
+                                    ("a wrong Message-Authenticator", None, bytes(range(16))),
+                                    ("a Message-Authenticator of another secret", "not-" + SECRET, True)):
+                c = self.radius(SECRET, source=NAS)
+                self.addCleanup(c.close)
+                c.send_raw(request().encode(secret, message_authenticator=ma))
+                sent[c.sock] = "%s with %s" % (kind, how)
+        answered, _, _ = select.select(list(sent), [], [], 2.0)
+        self.assertEqual([sent[sock] for sock in answered], [], "answered without the secret")
+
+    def test_with_the_secret_gets_an_answer(self):
+        r = self.radius(SECRET, source=NAS).exchange(self.authorize_only(), message_authenticator=True)
+        self.assertEqual((r.code_name, r.get(radius.REPLY_MESSAGE)), ("Access-Accept", [b"welcome"]), r)
+        self.assertIs(r.message_authenticator, True)
+        r = self.radius(SECRET, source=NAS).exchange(self.dacl_download(), message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertIn(b"ip:inacl#1=permit ip any any", b"".join(r.get(VENDOR_SPECIFIC)), r)
+        self.assertIs(r.message_authenticator, True)
+
+
+LONG_SECRET = "s" * 63 + "-longer-than-the-64-byte-HMAC-block"
+
+
+@needs_loopback_net
+class MessageAuthenticatorLongSecret(DaemonTestCase):
+    """RFC 2104: HMAC-MD5 uses MD5(secret) as the key when the secret is longer than the 64-byte block."""
+
+    CONFIG = None
+
+    def start(self, secret):
+        return self.start_daemon(POLICY.replace("radius.key = %s" % SECRET, "radius.key = %s" % secret), udp=True)
+
+    def test_secrets_at_the_block_size(self):
+        for secret in ("b" * 64, "b" * 65, LONG_SECRET):
+            d = self.start(secret)
+            for tcp in (False, True):
+                with self.subTest(length=len(secret), tcp=tcp):
+                    r = self.radius(secret, daemon=d, source=NAS, tcp=tcp).access_request("alice", "alicepw",
+                                                                                         message_authenticator=True)
+                    self.assertEqual(r.code_name, "Access-Accept", r)
+                    self.assertIs(r.message_authenticator, True)
+
+    def test_first_64_bytes_of_a_long_secret_get_no_answer(self):
+        d = self.start(LONG_SECRET)
+        req = radius.Packet(radius.ACCESS_REQUEST)
+        req.attributes = [(radius.USER_NAME, b"alice"),
+                          (radius.USER_PASSWORD, radius.encrypt_password("alicepw", LONG_SECRET, req.authenticator))]
+        c = self.radius(LONG_SECRET, daemon=d, source=NAS, timeout=2.0)
+        c.send_raw(req.encode(LONG_SECRET[:64], message_authenticator=True))
+        with self.assertRaises(TimeoutError):
+            c.recv_raw()
+
+
+@unittest.skipUnless("openssl3" in features(), "the OpenSSL configuration that removes MD5 needs OpenSSL 3")
+@needs_loopback_net
+class MessageAuthenticatorWithoutMd5FromOpenssl(DaemonTestCase):
+    """The Message-Authenticator does not use MD5 from OpenSSL.
+
+    HMAC(EVP_md5(), ...) fails when the OpenSSL configuration asks for FIPS
+    implementations and no FIPS provider is there. Its result was not
+    checked: the daemon compared the request with a buffer that HMAC() did
+    not write, so every request with a Message-Authenticator got no answer.
+    """
+
+    CONFIG = None
+    OPENSSL_CNF = "openssl_conf = init\n[init]\nalg_section = evp\n[evp]\ndefault_properties = fips=yes\n"
+
+    def test_reply_without_md5_from_openssl(self):
+        cnf = self.scratch_file("openssl.cnf", self.OPENSSL_CNF)
+        d = self.start_daemon(POLICY, udp=True, env={"OPENSSL_CONF": cnf})
+        r = self.radius(SECRET, daemon=d, source=NAS, timeout=2.0).access_request("alice", "alicepw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertIs(r.message_authenticator, True)
+
+
+# 18 ACEs of 200 bytes and one tail ACE sized for the page budget, which
+# reserves 18 bytes for the Message-Authenticator. With the old page budget (which omitted the 20-byte
 # RADIUS header) the tail ACE would be added and the Access-Challenge would
 # exceed 4096 bytes; with the fix the tail ACE is moved to the continuation
 # page and the first reply stays within 4096 bytes.
 _BIG_ACE = "permit ip any any" + "x" * (200 - len("permit ip any any"))
-_MA_RESERVE = 18 if "openssl" in features() else 0
-_BIG_TAIL = "permit ip any any" + "x" * (79 + 18 - _MA_RESERVE - len("permit ip any any"))
+_BIG_TAIL = "permit ip any any" + "x" * (79 - len("permit ip any any"))
 BIG_DACL = "\tdacl bigacl {\n\t\tdata = \"\n" + "\n".join(
     [_BIG_ACE] * 18 + [_BIG_TAIL]) + "\n\"\n\t}\n"
 

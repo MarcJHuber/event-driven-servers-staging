@@ -47,4 +47,5 @@ void myMD5Update(myMD5_CTX *, void *, size_t);
 void myMD5Final(u_char[16], myMD5_CTX *);
 
 int md5v(u_char *digest, size_t digest_len, const struct iovec *iov, int iovcnt);
+int hmac_md5v(u_char *digest, size_t digest_len, const void *key, size_t key_len, const struct iovec *iov, int iovcnt);
 #endif

@@ -305,7 +305,7 @@ def features_from_output(out):
 def features(program="tac_plus-ng"):
     """What the daemon binary was built with: features_from_output() of "<program> -v", and "psk" for tac_plus-ng.
 
-    "openssl" also means TLS and the RADIUS Message-Authenticator;
+    "openssl" also means TLS;
     "openssl3": OpenSSL 3 or later (providers and property queries);
     "dtls1.3": OpenSSL 4.1 or later, the first version with DTLS 1.3;
     "dtls-cookie": the DTLS cookie exchange (DTLSv1_listen()), not in a BoringSSL build;
