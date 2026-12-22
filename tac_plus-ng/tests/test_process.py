@@ -1309,6 +1309,8 @@ class DyingWorker(DaemonTestCase):
         self.after_next_tick()
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+            # until spawnd counts this connection, its title shows 1 too: only a 1 after the 2 comes from SCM_DONE
+            self.wait_for(lambda: connections(d.pid) == 2, 5, "spawnd did not count the connection")
         (idle,) = set(d.workers()) - {first}
         # spawnd flags only a worker whose SCM_DONE it has read
         self.wait_for(lambda: connections(d.pid) == 1, 5, "spawnd did not count the closed connection")
