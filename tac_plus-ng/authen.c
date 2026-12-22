@@ -846,14 +846,20 @@ static void wipe_span(void *p)
     memwipe(w->p, w->len);
 }
 
-// A copy of packet data can hold a password, also after a NUL: the session erases all len bytes when it ends.
-static void *mem_copy_wiped(tac_session *session, void *p, size_t len)
+// Packet data can hold a password, also after a NUL: the session erases all len bytes when it ends.
+static void wipe_at_end(tac_session *session, void *p, size_t len)
 {
     struct wipe_span *w = mem_alloc(session->mem, sizeof(struct wipe_span));
-    w->p = mem_copy(session->mem, p, len);
+    w->p = p;
     w->len = len;
     mem_add_free(session->mem, wipe_span, w);
-    return w->p;
+}
+
+static void *mem_copy_wiped(tac_session *session, void *p, size_t len)
+{
+    void *c = mem_copy(session->mem, p, len);
+    wipe_at_end(session, c, len);
+    return c;
 }
 
 static int authen_final(tac_session *session, enum token res, char *info, enum hint_enum hint, char *msg, int msg_len, u_char *data, int data_len)
@@ -2997,14 +3003,17 @@ static void do_radius_login(tac_session *session)
 	return;
     }
     if (rd->type == S_unknown) {
+	size_t pw_len = 0;
 	int pw_res = (session->ctx->radius_1_1 ? rad_get(rd->pak_in, session->mem, -1, RADIUS_A_USER_PASSWORD, S_string_keyword, &session->password,
-							 NULL) : rad_get_password(session, &session->password, NULL));
+							 &pw_len) : rad_get_password(session, &session->password, &pw_len));
 	if (pw_res < 0)
 	    hint = hint_nopass;
 	else if (pw_res > 0)
 	    hint = hint_badsecret;
-	else
+	else {
+	    wipe_at_end(session, session->password, pw_len);
 	    rd->type = S_pap;
+	}
     }
 
     if (rd->type == S_unknown) {

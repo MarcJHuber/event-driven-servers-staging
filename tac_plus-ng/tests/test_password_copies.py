@@ -122,6 +122,17 @@ class LocalUser(PasswordCopiesCase):
                 self.assertEqual(r.code_name, "Access-Accept", r)
         self.assert_no_copies()
 
+    @needs_loopback_net
+    def test_radius_pap_with_a_nul(self):
+        """The daemon erases all bytes of the decoded User-Password, also the bytes after a NUL."""
+        for tcp in (False, True):
+            with self.subTest(tcp=tcp):
+                c = self.radius(SECRET, tcp=tcp, source=NAS)
+                r = c.access_request("alice", b"x\0" + PASSWORD.encode(), message_authenticator=True)
+                c.close()
+                self.assertEqual(r.code_name, "Access-Reject", r)
+        self.assert_no_copies()
+
 
 class MavisUser(PasswordCopiesCase):
     """The stub back-end answers with the attributes of the request, the passwords too."""

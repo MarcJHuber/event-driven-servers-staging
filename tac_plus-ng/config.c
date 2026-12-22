@@ -1779,7 +1779,7 @@ int rad_get_password(tac_session *session, char **val, size_t *val_len)
 		if ((session->ctx->key_fixed == BISTATE_YES) || password_is_printable(pass)) {
 		    *val = pass;
 		    if (val_len)
-			*val_len = strlen(pass);
+			*val_len = p[1] - 2;	// all decoded bytes, also after a NUL
 		    return 0;
 		}
 		memset(pass, 0, p[1] - 1);
