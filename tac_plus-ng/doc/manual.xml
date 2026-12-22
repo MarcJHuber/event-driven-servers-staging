@@ -2526,14 +2526,26 @@ backend backendtacplus
         A cached MAVIS user belongs to the realm of the session that sent the query.
         The daemon parses the answer in that realm. Each realm caches its own MAVIS users.
         The daemon looks for static users (<literal>user</literal> declarations in the configuration) by name in the current realm, then in each parent realm.</para>
-      <para>A pending password change prevents new cache entries for that user in the session realm.
+      <para>A password change expires the cached entries of that user name in all realms.
+        A pending password change prevents new cache entries for that user name in all realms.
         The backend can finish a change that it has after the session disconnects.
         A change that waits for a free child process of an <literal>external</literal> module ends with the session.
         After the session ends, the <literal>remote</literal> module does not send a change again. It waits for the reply to the last copy until its timeout.
         After the session ends, a new child process of an <literal>external</literal> or <literal>external-mt</literal> module does not get a change
         when the child process that has it ends before it answers. The module then answers the change with a backend error.
         This also applies when an earlier module gives the change to the next module after the session ends.
-        If the request times out, the outcome is unknown. The cache for that user stays disabled until the worker ends.</para>
+        If the request times out, the outcome is unknown. The cache for that user name stays disabled until the worker ends.
+        Each worker process has its own cache. After a password change, the other worker processes, and other servers,
+        can accept the old password from their cache until their cache entry expires.
+        A later answer from the backend for that user can extend the cache entry.
+        If this is not acceptable, set a short <literal>mavis cache timeout</literal>, or
+        <literal>mavis cache timeout = 0</literal> (no cache), in all realms that use the backend.
+        <literal>mavis noauthcache</literal> keeps the password that the user enters out of the cache, but not a password in the
+        profile of an answer. Then also a login with an empty password does not start the password change dialog for a cached user.
+        The <literal>tacinfo_cache</literal> module keeps the successful INFO answers on disk. With the default <literal>hash</literal>,
+        it also writes a successful AUTH answer to the file that INFO reads. When the module sees an INFO or AUTH answer that asks the user to change the password, it removes that file.
+        A password change does not remove these answers, and a <literal>mavis cache timeout</literal> does not apply to them.
+        Do not put a password into the profile of an INFO or AUTH answer.</para>
     </section>
     <section>
       <title>Railroad Diagrams</title>
