@@ -1696,10 +1696,8 @@ class RemoteSocketPort(DaemonTestCase):
         other = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.addCleanup(other.close)
         other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
+        with self.assertRaises(OSError):
             other.bind(("0.0.0.0", sources[0][1]))
-        except OSError:
-            pass
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
         self.assertEqual(len(sources), 2)
