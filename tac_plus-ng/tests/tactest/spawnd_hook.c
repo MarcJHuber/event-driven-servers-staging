@@ -340,7 +340,7 @@ int open(const char *path, int flags, ...)
 }
 
 #ifdef __GLIBC__
-// -D_FILE_OFFSET_BITS=64 makes open() of the daemon a call of open64()
+// -D_FILE_OFFSET_BITS=64 makes open() of the daemon a call of open64(), _FORTIFY_SOURCE a call of __open64_2()
 int open64(const char *path, int flags, ...)
 {
     va_list ap;
@@ -348,5 +348,29 @@ int open64(const char *path, int flags, ...)
     int fd = open_hooked("open64", path, flags, ap);
     va_end(ap);
     return fd;
+}
+
+static int open_2_hooked(const char *name, const char *path, int flags)
+{
+    int (*real)(const char *, int) = (int (*)(const char *, int)) dlsym(RTLD_NEXT, name);
+    if (!strcmp(path, "/dev/urandom") && no_entropy()) {
+	errno = ENOENT;
+	return -1;
+    }
+    if (!real) {
+	errno = ENOSYS;
+	return -1;
+    }
+    return real(path, flags);
+}
+
+int __open_2(const char *path, int flags)
+{
+    return open_2_hooked("__open_2", path, flags);
+}
+
+int __open64_2(const char *path, int flags)
+{
+    return open_2_hooked("__open64_2", path, flags);
 }
 #endif
