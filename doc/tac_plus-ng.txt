@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 912babd5d8a5370c264dd918eea6ecf9dea5baa9 $
+   $Id: edda0c7aab0cb3e2eaab6a2eb168617bf903c8aa $
      __________________________________________________________
 
    Table of Contents
@@ -1312,8 +1312,12 @@ message USERNAME = "Utilisateur: "
        least s seconds.
        Default: 600
      * fragment timeout = s
-       Terminate a connection to a NAS if fragmented packets
-       aren't completed in time.
+       Terminate a connection to a NAS if a packet is not complete
+       s seconds after its first byte. More bytes of the packet do
+       not extend this time. The daemon checks this once a minute
+       for each connection. It does not do this check while
+       replies to the NAS wait to be sent, so the connection can
+       stay open longer.
        Default: 3
      * context timeout = s
        Clears context cache entries after s seconds of inactivity.
