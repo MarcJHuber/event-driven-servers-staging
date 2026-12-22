@@ -1776,7 +1776,9 @@ separator = "\t"
           <para>Terminate a connection to a NAS if a packet is not complete
               <emphasis>s</emphasis> seconds after its first byte. More bytes
               of the packet do not extend this time. The daemon checks this
-              once a minute for each connection.</para>
+              once a minute for each connection. It does not do this check
+              while replies to the NAS wait to be sent, so the connection
+              can stay open longer.</para>
           <para>Default: 3</para>
         </listitem>
         <listitem>
