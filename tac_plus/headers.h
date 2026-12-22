@@ -589,6 +589,7 @@ struct tac_session {
      BISTATE(flag_mavis_auth);
      BISTATE(flag_chalresp);
      BISTATE(mavis_pending);
+     BISTATE(mavis_answer_refused);	/* libmavis refused the answer (a malformed list): not an unknown user */
      BISTATE(revmap_pending);
      BISTATE(revmap_timedout);
      BISTATE(enable_getuser);

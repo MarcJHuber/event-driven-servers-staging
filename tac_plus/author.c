@@ -554,6 +554,12 @@ static void do_author(tac_session * session)
 	return;
     }
 
+    if (session->mavis_answer_refused) {
+	report(session, LOG_DEBUG, DEBUG_AUTHOR_FLAG, "user '%s': backend answer refused, denied", session->username);
+	send_author_reply(session, TAC_PLUS_AUTHOR_STATUS_FAIL, NULL, NULL, 0, NULL);
+	return;
+    }
+
     if (!session->user) {
 	if (session->ctx->authz_if_authc && session->authen_method != TAC_PLUS_AUTHEN_METH_TACACSPLUS && session->authen_type == TAC_PLUS_AUTHEN_TYPE_ASCII) {
 	    report(session, LOG_DEBUG, DEBUG_AUTHOR_FLAG, "user '%s' not found but authenticated locally, permitted by default", session->username);
