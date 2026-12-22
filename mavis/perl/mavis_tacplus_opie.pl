@@ -29,6 +29,14 @@ use Mavis;
 print STDERR "Warning: You're not running as root, so OPIE password verification won't work.\n"
 	unless $> == 0;
 
+# An empty, short or locked ("!", "*") field never matches: crypt(3) can return NULL for it (OpenBSD), and undef eq "".
+sub password_matches ($$) {
+	my ($password, $field) = @_;
+	return 0 unless defined $field && length($field) >= 13 && $field =~ /^[^!*]/;	# DES has the shortest hash
+	my $hash = crypt($password, $field);
+	return defined $hash && $hash eq $field;
+}
+
 $| = 1;
 
 my ($in);
@@ -82,7 +90,7 @@ while ($in = <>) {
 		if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH
 			||  $V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW){
 				$opie = 2;
-				if ((crypt($V[AV_A_PASSWORD], $passwd) ne $passwd) &&
+				if (!password_matches($V[AV_A_PASSWORD], $passwd) &&
 				    ($opie = opie_verify($name, $V[AV_A_PASSWORD]))) {
 					$V[AV_A_USER_RESPONSE] = "Permission denied.";
 					$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
