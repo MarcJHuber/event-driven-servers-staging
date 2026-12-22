@@ -8381,7 +8381,8 @@ class CacheDirectory(DaemonTestCase):
 
     @needs_syslog
     def test_failed_write_is_logged(self):
-        """A short write, a failed close and a failed rename of a cache file write give a message with their cause.
+        """A short write, a failed close, a failed rename and no random bytes for a cache file write give a message
+        with their cause.
 
         A short write sets no errno: the message showed the error of an earlier call.
         """
@@ -8390,7 +8391,7 @@ class CacheDirectory(DaemonTestCase):
             return
         log = Syslog(self)
         for module in self.MODULES:
-            for fault in ("fail-write-cache", "fail-close-cache", "fail-rename-cache"):
+            for fault in ("fail-write-cache", "fail-close-cache", "fail-rename-cache", "fail-entropy"):
                 with self.subTest(module=module, fault=fault):
                     hook = self.hook()
                     d, _, directory, name, _ = self.cached(module, "%s-%s-log" % (module, fault), hook)
@@ -8400,12 +8401,18 @@ class CacheDirectory(DaemonTestCase):
                     # the short write: no error text, as it sets no errno
                     text = {"fail-write-cache": r"can't write %s: \d+ of \d+ bytes written[\s\x00]*\Z" % tmp,
                             "fail-close-cache": "can't write %s: %s" % (tmp, re.escape(os.strerror(errno.EIO))),
-                            "fail-rename-cache": "can't rename %s to %s: " % (tmp, re.escape(name))}[fault]
+                            "fail-rename-cache": "can't rename %s to %s: " % (tmp, re.escape(name)),
+                            "fail-entropy": "no random bytes for a temporary file name in %s: " % re.escape(directory)
+                            }[fault]
                     pattern = re.compile(("module %s: %s" % (module, text)).encode())
                     hook.arm(fault)
                     with d.connect() as c:
-                        self.assertEqual(c.pap("alice", "pw" if module == "tacinfo_cache" else "wrong").status_name,
-                                         "PASS" if module == "tacinfo_cache" else "FAIL")
+                        if (module, fault) == ("tacinfo_cache", "fail-entropy"):
+                            # a successful login takes a random salt for the password cache
+                            self.assertEqual(c.author("alice", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+                        else:
+                            self.assertEqual(c.pap("alice", "pw" if module == "tacinfo_cache" else "wrong").status_name,
+                                             "PASS" if module == "tacinfo_cache" else "FAIL")
                     deadline = time.monotonic() + 5
                     while not any(pattern.search(m) for m in log.messages) and time.monotonic() < deadline:
                         time.sleep(0.05)
