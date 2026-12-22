@@ -234,7 +234,7 @@ class LocalFileForms(unittest.TestCase):
         self.assertRegex(out, "lists/bad/?: Permission denied")
 
     @unittest.skipUnless(platform.libc_ver()[0] == "glibc", "needs the GLOB_BRACE of glibc")
-    @unittest.skipIf("address" in sanitizers(), "AddressSanitizer needs more address space than RLIMIT_AS allows")
+    @unittest.skipIf("address" in sanitizers("tac_plus-ng"), "AddressSanitizer needs more address space than RLIMIT_AS allows")
     def test_net_address_file_pattern_glob_has_no_memory_for(self):
         """glob() returns GLOB_NOSPACE: a parse error with mandatory, a warning with optional, not a silent empty list."""
         name = "a" * 200 + ".txt"

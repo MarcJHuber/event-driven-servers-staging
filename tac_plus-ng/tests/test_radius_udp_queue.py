@@ -832,7 +832,7 @@ class FloodFromOneClient(DaemonTestCase):
             done.set()
             t.join()
         self.assertEqual(errors, [])
-        if "address" not in sanitizers():     # ASan keeps freed memory in its quarantine
+        if "address" not in sanitizers("tac_plus-ng"):     # ASan keeps freed memory in its quarantine
             self.assertLess(rss() - before, 16 * 1024, "kB more in spawnd after the flood")
         self.assertEqual(served, [True] * 4)
 

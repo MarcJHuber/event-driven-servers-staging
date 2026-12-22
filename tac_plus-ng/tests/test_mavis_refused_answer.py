@@ -231,7 +231,7 @@ class RefusedAnswer(DaemonTestCase):
                 self.assertEqual(f.read().split(), ["answer"])
 
 
-@unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
+@unittest.skipUnless(LINUX and "address" in sanitizers("tac_plus-ng"), "LeakSanitizer needs an AddressSanitizer build on Linux")
 class RefusedAnswerFreed(DaemonTestCase):
     """The session did not free the refused answer."""
 

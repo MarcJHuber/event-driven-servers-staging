@@ -3518,7 +3518,7 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
         self.assertEqual([entry["type"] for entry in Stub(d).requests()], ["INFO", "MSCH"])
 
-    @unittest.skipUnless(LINUX and "address" in sanitizers() and "crypto" in features(),
+    @unittest.skipUnless(LINUX and "address" in sanitizers("tac_plus-ng") and "crypto" in features(),
                          "MS-CHAP leak checks need AddressSanitizer and WITH_CRYPTO on Linux")
     def test_mschap_validity_check_frees_profile_scripts(self):
         module = Stub.module(childs=(1, 1), script="""
@@ -6779,7 +6779,7 @@ class ModuleScriptAtExit(DaemonTestCase):
         d, _ = self.retire()
         self.assertEqual(d.baseline.marker() + d.baseline.sanitizer(), [])
 
-    @unittest.skipUnless("address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build")
+    @unittest.skipUnless("address" in sanitizers("tac_plus-ng"), "LeakSanitizer needs an AddressSanitizer build")
     def test_conditions_freed(self):
         """No condition of the script stays allocated: the condition of an "if" and the regex_t of "=~" too."""
         with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "detect_leaks=1:fast_unwind_on_malloc=0"}):
@@ -7178,7 +7178,7 @@ def worker_leaks(test, d, worker):
     return re.split(r"\n(?=(?:Direct|Indirect) leak)", report)
 
 
-@unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
+@unittest.skipUnless(LINUX and "address" in sanitizers("tac_plus-ng"), "LeakSanitizer needs an AddressSanitizer build on Linux")
 class MavisAnswerFreed(DaemonTestCase):
     """mavis_switch() and mavis_dacl_switch() freed the MAVIS answer only when a user took it, mavis_ctx_switch() never."""
 
@@ -7451,7 +7451,7 @@ class AttributePastLast(DaemonTestCase):
 
 
 @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "lib", "libmavis.so")), "no installed libmavis.so")
-@unittest.skipIf(os.path.exists(os.path.join(prefix(), "lib", "libmavis.so")) and sanitizers(),
+@unittest.skipIf(os.path.exists(os.path.join(prefix(), "lib", "libmavis.so")) and sanitizers("lib/libmavis.so"),
                  "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; AttributePastLast runs there")
 class AttributePastLastInLibrary(unittest.TestCase):
     """av_get() and av_char_to_array() of the installed libmavis.so with the attribute number 56.
