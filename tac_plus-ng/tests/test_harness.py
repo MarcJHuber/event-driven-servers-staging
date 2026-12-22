@@ -1694,6 +1694,50 @@ class NamespaceCollection(unittest.TestCase):
         self.assertNotIn("::Namespace::", proc.stdout)
 
 
+class NamespaceRunner(unittest.TestCase):
+    """tactest.run_in_namespace(): the runs of run_in_pid_namespace() and syslog_outside()."""
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user and pid namespace (Linux, unshare)")
+    def test_pid_namespace_ends_with_unshare(self):
+        """A timeout kills unshare: the processes in its pid namespace end too."""
+        tactest.skip_without_namespace(self, tactest.UNSHARE_PID)
+        r, w = os.pipe()
+        try:
+            # sleep keeps w open while it runs
+            with self.assertRaises(subprocess.TimeoutExpired):
+                subprocess.run(tactest.UNSHARE_PID + ["sleep", "60"], pass_fds=(w,), stdin=subprocess.DEVNULL,
+                               timeout=1)
+            os.close(w)
+            w = -1
+            self.assertEqual(select.select([r], [], [], 10)[0], [r], "a process in the namespace still runs")
+            self.assertEqual(os.read(r, 1), b"")
+        finally:
+            os.close(r)
+            if w > -1:
+                os.close(w)
+
+    def run_script(self, test):
+        """"python test_mavis.py <test>": the namespace gets the test by the name of its module, not __main__."""
+        p = subprocess.run([sys.executable, "test_mavis.py", "-v", test],
+                           cwd=os.path.dirname(os.path.abspath(__file__)),
+                           env=dict(os.environ, TACTEST_PREFIX=daemon.prefix()), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300, check=False)
+        out = p.stdout.decode("utf-8", "replace")
+        self.assertEqual(p.returncode, 0, out)
+        self.assertRegex(out, r"\nRan 1 test in [^\n]+\n\nOK\s*\Z", out)
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user and pid namespace (Linux, unshare)")
+    @unittest.skipIf(os.geteuid() == 0, "the test skips as root")
+    def test_pid_namespace_test_run_as_a_script(self):
+        tactest.skip_without_namespace(self, tactest.UNSHARE_PID)
+        self.run_script("CacheDirectory.test_probe_file_in_a_directory_that_the_daemon_cannot_write_to")
+
+    @needs_syslog
+    def test_syslog_test_run_as_a_script(self):
+        tactest.skip_without_namespace(self)
+        self.run_script("CacheDirectory.test_refusal_is_logged")
+
+
 class SambaDcStart(unittest.TestCase):
     """samba-dc/start, its README commands and its CI steps, with stand-ins for docker and openssl."""
 

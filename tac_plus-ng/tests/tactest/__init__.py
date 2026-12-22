@@ -82,8 +82,8 @@ __all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "SOURCE", "SUPPRESSIONS", "Close
            "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "Syslog", "binary", "concurrently",
            "config", "cpu_seconds", "detect", "dns", "features", "ipv6_available", "local_address", "mavis_stub",
            "needs_loopback_net", "needs_syslog", "needs_udp_diag", "needs_unix_diag", "needs_wchan", "prefix",
-           "radius", "run_in_namespace", "run_in_pid_namespace", "run_with_group_db", "sample", "sanitizers", "skip_without_namespace",
-           "syslog_outside", "tacacs", "tls", "udp_diag_missing", "wchan", "wchan_missing"]
+           "radius", "run_in_namespace", "run_in_pid_namespace", "run_with_group_db", "sample", "sanitizers",
+           "skip_without_namespace", "syslog_outside", "tacacs", "tls", "udp_diag_missing", "wchan", "wchan_missing"]
 
 # top of the source tree: the samples, the RADIUS dictionary
 SOURCE = daemon.TOP
@@ -168,8 +168,8 @@ needs_unix_diag = _skip_where(daemon.unix_diag_missing)
 # set in the namespace of run_with_group_db()
 GROUP_DB = "TACTEST_GROUP_DB"
 UNSHARE = ["unshare", "--user", "--mount", "--map-root-user"]
-# the test user keeps its uid, and the processes get the first pids of a new pid namespace
-UNSHARE_PID = ["unshare", "--user", "--map-current-user", "--pid", "--fork", "--mount-proc"]
+# the test user keeps its uid, and the processes get the first pids of a new pid namespace; they end with unshare
+UNSHARE_PID = ["unshare", "--user", "--map-current-user", "--pid", "--fork", "--kill-child", "--mount-proc"]
 # set in the namespace of run_in_pid_namespace()
 PID_NAMESPACE = "TACTEST_PID_NAMESPACE"
 
@@ -189,6 +189,9 @@ def run_in_namespace(test, name, env, mount, pass_fds=(), unshare=UNSHARE):
     must pass: a skip fails. test skips where no such namespace can be made.
     """
     skip_without_namespace(test, unshare)
+    if name.startswith("__main__."):
+        # "python test_x.py": the namespace imports the module by its name
+        name = os.path.splitext(os.path.basename(sys.modules["__main__"].__file__))[0] + name[len("__main__"):]
     command = [sys.executable, "-m", "unittest", "-v", name]
     if mount:
         command = ["sh", "-c", 'mount --bind "$0" "$1" && shift && exec "$@"', *mount] + command
