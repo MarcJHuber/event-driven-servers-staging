@@ -50,14 +50,15 @@ import ssl
 import string
 import struct
 import subprocess
+import syslog
 import tempfile
 import threading
 import time
 import unittest
 from unittest import mock
 
-from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, cpu_seconds, features, needs_loopback_net, needs_udp_diag,
-                     needs_wchan, radius, sample, tacacs, tls, udp_diag_missing, wchan)
+from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, cpu_seconds, features, needs_loopback_net, needs_syslog,
+                     needs_udp_diag, needs_wchan, radius, sample, syslog_outside, tacacs, tls, udp_diag_missing, wchan)
 from tactest.daemon import (alive, binary, free_udp_port, parse_only, port_block, proc_stat, process_title, sigstop,
                             spawnd_queue, udp_sockets, unix_diag_missing)
 from test_process import DoneMessagesWaitForSpawnd, resume
@@ -447,6 +448,46 @@ class ListenerTlsAuto(TlsTestCase):
 
     def test_plain_listener_does_not_auto_detect(self):
         self.assertRefused(lambda: self.connect_tls(listener=None))
+
+
+def assertPlainRefused(test, daemon, listener):
+    """The daemon closes a plain TACACS+ connection after its first request: no TACACS+ answer, a TLS alert at most."""
+    d = daemon or test.daemon
+    pap = tacacs.Packet.authen_start(user="alice", data="alicepw", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                     version=tacacs.VERSION_ONE)
+    answer = b""
+    with socket.create_connection((d.address, d.ports[listener]), timeout=10.0) as s:
+        with contextlib.suppress(ConnectionResetError, BrokenPipeError):
+            s.sendall(pap.encode(d.key))
+            while data := s.recv(4096):     # a timeout fails the test: the daemon must close
+                answer += data
+    test.assertTrue(answer == b"" or answer[:1] == b"\x15", "not refused, the daemon answered %r" % answer[:32])
+
+
+class RealmAutoDetectOff(TlsTestCase):
+    """"tls auto-detect = no" in the realm: a "tls = yes" or "tls = auto" TCP listener takes TLS only.
+
+    Before ff9fa4da the realm "no" made the worker take each connection on these listeners as plain TACACS+.
+    The "control" listener has "tls = yes" and a realm without "tls auto-detect".
+    """
+
+    LISTEN = {"tls": "tls = yes realm = off", "auto": "tls = auto realm = off", "control": "tls = yes"}
+    BODY = TLS_REALM + POLICY + "\trealm off { tls auto-detect = no }\n"
+
+    def assertTlsOnly(self, listener):
+        self.assertTrue(self.connect_tls(listener=listener).pap("alice", "alicepw").ok)
+        self.assertEqual(self.device_and_transport(self.connect_tls(listener=listener)),
+                         {"tactest-device": "certnas", "tactest-transport": "tls"})
+        assertPlainRefused(self, None, listener)
+
+    def test_tls_listener(self):
+        self.assertTlsOnly("tls")
+
+    def test_tls_auto_listener(self):
+        self.assertTlsOnly("auto")
+
+    def test_tls_listener_of_a_realm_without_auto_detect(self):
+        self.assertTlsOnly("control")
 
 
 REJECT_LOG_FIELDS = ("version", "error_code", "error", "verify_code", "verify", "hint")
