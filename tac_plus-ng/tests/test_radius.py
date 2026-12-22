@@ -2431,6 +2431,53 @@ class MessageAuthenticatorLongSecret(DaemonTestCase):
             c.recv_raw()
 
 
+SECOND_SECRET = "second-" + SECRET
+
+
+@needs_loopback_net
+class MessageAuthenticatorKeyChange(DaemonTestCase):
+    """Two radius.key values: each request on one RADIUS/TCP connection may use either of them.
+
+    After a request with the second key, a request with the first key reset
+    the key list in rad_check_failed(), but the loop then went on with the
+    second key, so the first key was never tried and the connection closed.
+    """
+
+    CONFIG = POLICY.replace("\t\tradius.key = %s\n" % SECRET,
+                            "\t\tradius.key = %s\n\t\tradius.key = %s\n" % (SECRET, SECOND_SECRET))
+
+    UDP = True
+
+    def test_both_keys_in_both_orders_on_one_connection(self):
+        a, b = SECRET, SECOND_SECRET
+        for steps in ((("access", a), ("access", b), ("access", a)),
+                      (("access", b), ("access", a), ("access", b)),
+                      (("accounting", a), ("accounting", b), ("accounting", a)),
+                      (("access", a), ("accounting", b), ("access", a), ("accounting", b), ("access", b))):
+            with self.subTest(steps=steps):
+                c = self.radius(SECRET, source=NAS, tcp=True)
+                for kind, secret in steps:
+                    c.secret = secret.encode()     # exchange() checks the reply with this secret
+                    if kind == "access":
+                        r = c.access_request("alice", "alicepw", message_authenticator=True)
+                        self.assertEqual((r.code_name, r.message_authenticator), ("Access-Accept", True), (kind, secret))
+                    else:
+                        r = c.accounting_request(ACCT_START, message_authenticator=True)
+                        self.assertEqual((r.code_name, r.message_authenticator), ("Accounting-Response", True), (kind, secret))
+
+    def test_accounting_request_with_two_keys_gets_no_answer(self):
+        """The Request Authenticator selects the key of an Accounting-Request: a Message-Authenticator of the other key does not verify."""
+        sent = {}
+        for authenticator_key, ma_key in ((SECRET, SECOND_SECRET), (SECOND_SECRET, SECRET)):
+            req = radius.Packet(radius.ACCOUNTING_REQUEST, authenticator=bytes(16), attributes=ACCT_START)
+            req.authenticator = hashlib.md5(req.encode(ma_key, message_authenticator=True) + authenticator_key.encode()).digest()
+            c = self.radius(SECRET, source=NAS)
+            c.send_raw(req.encode(ma_key, message_authenticator=True))
+            sent[c.sock] = "Request Authenticator with %s, Message-Authenticator with %s" % (authenticator_key, ma_key)
+        answered, _, _ = select.select(list(sent), [], [], 2.0)
+        self.assertEqual([sent[sock] for sock in answered], [], "answered an Accounting-Request with two keys")
+
+
 @unittest.skipUnless("openssl3" in features(), "the OpenSSL configuration that removes MD5 needs OpenSSL 3")
 @needs_loopback_net
 class MessageAuthenticatorWithoutMd5FromOpenssl(DaemonTestCase):

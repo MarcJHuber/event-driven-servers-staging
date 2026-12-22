@@ -1626,7 +1626,7 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_
 	int zero_authenticator = (pak->code == RADIUS_CODE_ACCOUNTING_REQUEST);
 	u_char authenticator_original[16];
 	memcpy(authenticator_original, pak->authenticator, 16);
-	for (; ctx->key; ctx->key = ctx->key->next) {
+	while (ctx->key) {
 	    u_char ma_original[16];
 	    u_char ma_calculated[16];
 	    memcpy(ma_original, message_authenticator, 16);
@@ -1644,6 +1644,9 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_
 		ctx->key_fixed = BISTATE_YES;
 		return 0;
 	    }
+	    // an Accounting-Request: the Request Authenticator (or the TLS/DTLS connection) selected the one key
+	    if (pak->code == RADIUS_CODE_ACCOUNTING_REQUEST)
+		break;
 	    // Check for key change within existing connection. This is unlikely to happen, and won't happen for (D)TLS.
 	    if (
 #ifdef WITH_SSL
@@ -1652,7 +1655,8 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_
 		   ctx->key_fixed && ctx->host->radius_key && ctx->host->radius_key->next) {
 		ctx->key_fixed = BISTATE_NO;
 		ctx->key = ctx->host->radius_key;
-	    }
+	    } else
+		ctx->key = ctx->key->next;
 	}
 	report(NULL, LOG_INFO_KEY, ~0, "%s uses unknown radius key", ctx->device_addr_ascii.txt);
 	ctx->reset_tcp = BISTATE_YES;
