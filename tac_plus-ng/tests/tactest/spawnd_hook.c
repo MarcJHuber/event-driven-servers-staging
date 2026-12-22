@@ -15,6 +15,8 @@
  *       to "full-written-udp"
  *   fail-write-cache: while it exists, write() to the temporary file of a cache or taint file write
  *       ("xx/<hash>[.t]-<32 or 8 hex digits>") writes only half of the data, as on a full file system
+ *   fail-close-cache: while it exists, close() of the temporary file of a cache or taint file write closes the file
+ *       and then fails with EIO, as after a failed write-back on NFS
  *   monotonic-offset: while it exists, clock_gettime(CLOCK_MONOTONIC) adds the seconds in it (the DTLS cookie key)
  *   fail-sendto-N: each sendto() to IP port N fails with EACCES and creates "sendto-failed"
  *   fail-rename-taint: while it exists, renameat() to a name that ends in ".t" (a tacinfo_cache taint file) fails with
@@ -178,15 +180,18 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 
 // write() runs in signal handlers (catchterm() of spawnd): resolve and format before, and keep that path async-signal-safe
 static ssize_t (*real_write)(int, const void *, size_t);
-static char write_dir[4000], offset_path[4096];
+static int (*real_close)(int);
+static char write_dir[4000], offset_path[4096], close_path[4096];
 
 __attribute__((constructor)) static void write_hook_init(void)
 {
     real_write = (ssize_t (*)(int, const void *, size_t)) dlsym(RTLD_NEXT, "write");
+    real_close = (int (*)(int)) dlsym(RTLD_NEXT, "close");
     const char *dir = getenv("TACTEST_SPAWND_HOOK");
     if (dir && strlen(dir) < sizeof(write_dir)) {
 	strcpy(write_dir, dir);
 	snprintf(offset_path, sizeof(offset_path), "%s/monotonic-offset", dir);
+	snprintf(close_path, sizeof(close_path), "%s/fail-close-cache", dir);
     }
 }
 
@@ -255,6 +260,19 @@ ssize_t write(int fd, const void *buf, size_t len)
 	    return real_write(fd, buf, len / 2);
     }
     return real_write(fd, buf, len);
+}
+
+// also in signal handlers: async-signal-safe as write() above
+int close(int fd)
+{
+    if (!real_close)		// a close before the constructor ran
+	return (int) syscall(SYS_close, fd);
+    if (*close_path && !access(close_path, F_OK) && cache_tmp_file(fd)) {
+	real_close(fd);
+	errno = EIO;
+	return -1;
+    }
+    return real_close(fd);
 }
 
 // Raw system calls only: write() above calls it in signal handlers, and the allocator of ASan calls it (no dlsym())

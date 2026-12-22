@@ -32,6 +32,7 @@ import base64
 import functools
 import contextlib
 import ctypes
+import errno
 import glob
 import grp
 import json
@@ -8345,13 +8346,15 @@ class CacheDirectory(DaemonTestCase):
 
     @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
     def test_failed_write_keeps_no_temporary_file(self):
-        """The write or the rename of a cache file fails: the module removes its temporary file, the old file stays.
+        """The write, the close or the rename of a cache file fails: the module removes its temporary file, the old
+        file stays.
 
-        tacinfo_cache did not check the rename, and tacauth_limit did not check the write or the rename: the
-        temporary file of each failed write stayed in the directory, and tacauth_limit renamed a short file into
-        place.
+        tacinfo_cache did not check the rename, and tacauth_limit did not check the write, the close or the rename:
+        the temporary file of each failed write stayed in the directory, and tacauth_limit renamed a short file or a
+        file after a failed close into place.
         """
-        for module, fault in [(m, f) for m in self.MODULES for f in ("fail-rename-cache", "fail-write-cache")]:
+        faults = ("fail-rename-cache", "fail-write-cache", "fail-close-cache")
+        for module, fault in [(m, f) for m in self.MODULES for f in faults]:
             with self.subTest(module=module, fault=fault):
                 hook = self.hook()
                 d, stub, directory, name, _ = self.cached(module, "%s-%s" % (module, fault), hook)
@@ -8378,7 +8381,7 @@ class CacheDirectory(DaemonTestCase):
 
     @needs_syslog
     def test_failed_write_is_logged(self):
-        """A short write and a failed rename of a cache file write give a message with their cause.
+        """A short write, a failed close and a failed rename of a cache file write give a message with their cause.
 
         A short write sets no errno: the message showed the error of an earlier call.
         """
@@ -8387,15 +8390,17 @@ class CacheDirectory(DaemonTestCase):
             return
         log = Syslog(self)
         for module in self.MODULES:
-            for fault in ("fail-write-cache", "fail-rename-cache"):
+            for fault in ("fail-write-cache", "fail-close-cache", "fail-rename-cache"):
                 with self.subTest(module=module, fault=fault):
                     hook = self.hook()
                     d, _, directory, name, _ = self.cached(module, "%s-%s-log" % (module, fault), hook)
                     if module == "tacinfo_cache":
                         os.unlink(os.path.join(directory, name))
                     tmp = re.escape(os.path.join(directory, name)) + "-[0-9a-f]{32}"
-                    text = (r"can't write %s: \d+ of \d+ bytes written" % tmp if fault == "fail-write-cache"
-                            else "can't rename %s to %s: " % (tmp, re.escape(name)))
+                    # the short write: no error text, as it sets no errno
+                    text = {"fail-write-cache": r"can't write %s: \d+ of \d+ bytes written[\s\x00]*\Z" % tmp,
+                            "fail-close-cache": "can't write %s: %s" % (tmp, re.escape(os.strerror(errno.EIO))),
+                            "fail-rename-cache": "can't rename %s to %s: " % (tmp, re.escape(name))}[fault]
                     pattern = re.compile(("module %s: %s" % (module, text)).encode())
                     hook.arm(fault)
                     with d.connect() as c:
