@@ -596,22 +596,25 @@ class Pap(DaemonTestCase):
 
 @needs_loopback_net
 class ReplyAttributes(DaemonTestCase):
-    """A Reply-Message is appended after the profile attributes, not written over them.
+    """A Reply-Message is appended after the profile attributes; an Access-Reject has no profile attributes.
 
-    A profile that sets an attribute and then denies makes
-    rad_send_authen_reply() send an Access-Reject with the profile attribute
-    and the "Denied by ACL" Reply-Message. The Reply-Message used to start at
-    offset 0 of the attribute buffer, overwriting the first profile attribute
-    and leaving a malformed attribute list. Both attributes must be sent.
+    The Reply-Message used to start at offset 0 of the attribute buffer,
+    overwriting the first profile attribute and leaving a malformed
+    attribute list. A profile that sets an attribute and then denies sent
+    the attribute in the Access-Reject. bob is a user of the backend, which
+    gives the message.
     """
 
-    CONFIG = """
+    CONFIG = Stub.module(childs=(1, 1)) + """
 	include = "%s"
 	device radius-nas {
 		address = 127.0.0.6
 		key = tactest
 		radius.key = %s
 	}
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
 	user alice {
 		password login = clear alicepw
 		password pap = login
@@ -620,7 +623,8 @@ class ReplyAttributes(DaemonTestCase):
 		script {
 			if (aaa.protocol == radius) {
 				set radius[Framed-IP-Address] = 192.0.2.1
-				deny
+				if (user == alice) deny
+				permit
 			}
 			if (service == shell) permit
 		}
@@ -636,9 +640,18 @@ class ReplyAttributes(DaemonTestCase):
         return super().radius(secret, **kw)
 
     def test_reply_message_follows_profile_attributes(self):
+        Stub(self.daemon).set(users={"bob": {"password": "bobpw"}}, message="hello")
+        r = self.radius(SECRET).access_request("bob", "bobpw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(radius.FRAMED_IP_ADDRESS), [socket.inet_aton("192.0.2.1")], r)
+        self.assertEqual(r.get(radius.REPLY_MESSAGE), [b"hello\n"], r)
+        if "openssl" in features():
+            self.assertIs(r.message_authenticator, True, "Message-Authenticator missing or wrong")
+
+    def test_reject_without_profile_attributes(self):
         r = self.radius(SECRET).access_request("alice", "alicepw", message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Reject", r)
-        self.assertEqual(r.get(radius.FRAMED_IP_ADDRESS), [socket.inet_aton("192.0.2.1")])
+        self.assertEqual(r.get(radius.FRAMED_IP_ADDRESS), [], r)
         messages = r.get(radius.REPLY_MESSAGE)
         self.assertEqual(len(messages), 1, r)
         self.assertTrue(messages[0], r)

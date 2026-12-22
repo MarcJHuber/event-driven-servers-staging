@@ -867,8 +867,12 @@ static void do_mfa(tac_session *session)
     enum token res = session->mavisauth_res;
     report_auth(session, session->mfa_info, session->mfa_hint, res);
 
-    send_authen_reply(session, TAC_SYM_TO_CODE(res), session->authen_data->msg, session->authen_data->msg_len, session->authen_data->data,
-		      session->authen_data->data_len, 0);
+    // the saved message and data are for a PASS
+    if (res != S_permit)
+	send_authen_reply(session, TAC_SYM_TO_CODE(res), NULL, 0, NULL, 0, 0);
+    else
+	send_authen_reply(session, TAC_SYM_TO_CODE(res), session->authen_data->msg, session->authen_data->msg_len, session->authen_data->data,
+			  session->authen_data->data_len, 0);
 }
 
 static void do_rad_mfa(tac_session *session)
@@ -879,7 +883,7 @@ static void do_rad_mfa(tac_session *session)
     enum token res = session->mavisauth_res;
     report_auth(session, session->mfa_info, session->mfa_hint, res);
 
-    rad_send_authen_reply(session, RAD_SYM_TO_CODE(res), session->mfa_msg);
+    rad_send_authen_reply(session, RAD_SYM_TO_CODE(res), res == S_permit ? session->mfa_msg : NULL);
 }
 
 static void do_chap(tac_session *session)
