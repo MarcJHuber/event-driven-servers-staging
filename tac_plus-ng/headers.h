@@ -885,6 +885,7 @@ struct context {
 #endif
 	BISTATE(dtls_pending);	/* a DTLS handshake that waits for the ClientHello with the cookie (DTLS 1.3, or a ClientHello in fragments): no user */
 	BISTATE(use_tls_psk);
+	BISTATE(tls_name_check);	/* tls.peer.cert.name.validation of the device of the peer address, before the handshake */
 	BISTATE(tacacs_seen);	/* an earlier packet was TACACS+ */
 	TRISTATE(tls_autodetect);
     } __attribute__((__packed__));
@@ -922,6 +923,7 @@ void cleanup(struct context *, int);
 void cleanup_later(struct context *);
 void reject_conn(struct context *ctx, const char *hint, const char *func, int line);
 int tls_min_version(struct context *, tac_realm *);
+int name_selects_host(struct context *, tac_host *, int);
 int tls_lowest_version(struct context *, tac_realm *);
 
 /* acct.c */
