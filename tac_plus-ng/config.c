@@ -134,7 +134,7 @@ static tac_group *tac_group_new(struct sym *, char *, tac_realm *);	/* add name 
 static int tac_group_add(tac_group *, tac_groups *, mem_t *, enum token);	/* add id to groups struct */
 static int tac_group_check(tac_group *, tac_groups *, tac_group *);	/* check for id in groups struct */
 static int tac_group_regex_check(tac_session *, struct mavis_cond *, tac_groups *, tac_group *);
-static int tac_tag_list_check(tac_host *, tac_user *);
+static int tac_tag_list_check(tac_session *, tac_host *, tac_user *);
 
 static void tac_tag_add(tac_tag *, rb_tree_t *);
 static int tac_tag_check(tac_session *, tac_tag *, rb_tree_t *);
@@ -6670,7 +6670,7 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 	else if (m->s.rhs_token == S_devicetag)
 	    res = -1;
 	else if (m->s.rhs_token == S_usertag && session && session->user)
-	    res = tac_tag_list_check(session->host, session->user);
+	    res = tac_tag_list_check(session, session->host, session->user);
 	return tac_script_cond_eval_res(session, m, res);
     case S_usertag:
 	if (session && session->user) {
@@ -6679,7 +6679,7 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 	    else if (m->s.rhs_token == S_usertag)
 		res = -1;
 	    else if (m->s.rhs_token == S_devicetag)
-		res = tac_tag_list_check(session->host, session->user);
+		res = tac_tag_list_check(session, session->host, session->user);
 	}
 	return tac_script_cond_eval_res(session, m, res);
     case S_acl:
@@ -7680,7 +7680,7 @@ static int tac_tag_check(tac_session *session, tac_tag *tag, rb_tree_t *tags)
     return 0;
 }
 
-static int tac_tag_list_check(tac_host *h, tac_user *u)
+static int tac_tag_list_check(tac_session *session, tac_host *h, tac_user *u)
 {
     if (!u->tags)
 	return 0;
@@ -7692,8 +7692,10 @@ static int tac_tag_list_check(tac_host *h, tac_user *u)
 	while (rh && ru) {
 	    tac_tag *ph = RB_payload(rh, tac_tag *);
 	    tac_tag *pu = RB_payload(ru, tac_tag *);
-	    if (ph == pu)
+	    if (ph == pu) {
+		report(DEBACL, " tag %s matched", ph->name.txt);
 		return -1;
+	    }
 	    if ((uintptr_t) ph < (uintptr_t) pu)
 		rh = RB_next(rh);
 	    else
