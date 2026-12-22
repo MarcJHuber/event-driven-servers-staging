@@ -203,6 +203,49 @@ class BackendUsers(DaemonTestCase):
                 self.assertEqual([e["type"] for e in stub.requests(user="erin")[before:]], types)
 
 
+class EnableWithTheSecondFactor(DaemonTestCase):
+    """The authentication log names the enable request also after the second factor.
+
+    do_enable() and do_enable_login() wrote "enable <level>" into a stack
+    buffer, and authen_final() kept only the pointer for do_mfa(). The
+    answer of the backend comes after these functions returned, so the
+    log line got the bytes that were then in that stack memory.
+    """
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	user alice {
+		password login = clear alicepw
+		enable 15 = clear enablepw
+		mfa = yes
+	}
+	user erin {
+		password login = clear erinpw
+		enable = login
+		mfa = yes
+	}
+	ruleset { rule { script { permit } } }
+"""
+
+    def check(self, user, password):
+        stub = Stub(self.daemon)
+        # after a NAK only the request name is checked, not the text after it
+        for result, status, what in (("ACK", "PASS", "enable 15 succeeded\n"), ("NAK", "FAIL", "enable 15 ")):
+            with self.subTest(result=result):
+                stub.set(result={"MFA": result})
+                before = stub.count(type="MFA")
+                offset = self.daemon.log_size("authentication")
+                r = self.connect().enable(password, user=user)
+                self.assertEqual(r.statuses, ["GETPASS", status], r)
+                self.assertEqual([e["user"] for e in stub.requests(type="MFA")[before:]], [user])
+                self.daemon.wait_log("authentication", "\t%s\ttty0\t127.0.0.1\t%s" % (user, what), offset=offset)
+
+    def test_enable_password(self):
+        self.check("alice", "enablepw")
+
+    def test_enable_with_the_login_password(self):
+        self.check("erin", "erinpw")
+
+
 # as radmavis (not radmavis-mt): the second factor is the password of the first factor, sent again
 PASSWORD_MFA_BACKEND = """
 import sys
