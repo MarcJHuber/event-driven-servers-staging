@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 1ac7dc06627f65216f2564ea172966e856c5f38b $
+   $Id: 0d53e3e290b67ba3160316b92db176eadcfc0dae $
      __________________________________________________________
 
    Table of Contents
@@ -1404,7 +1404,36 @@ Username:
        dialog with a new TACACS+ session or to close the
        (Telnet/SSH/...) session to the user if TACACS+
        authentication fails.
-       Thid directive can be used at device level, too.
+       This directive can be used at device level, too.
+       After a failed TACACS+ authentication, the daemon sends the
+       next reply of the session later. The delay is 1 second
+       after the first failure in the session, 2 seconds after the
+       second failure, and so on. Thus, with max-attempts = 3, the
+       three replies to the wrong passwords in the dialog above
+       come 1, 2 and 3 seconds late.
+       The delay applies to each TACACS+ session by itself. A
+       client that starts many sessions at the same time, on one
+       connection or on many connections, gets the reply of each
+       failed session after 1 second. Thus, the delay does not
+       limit the number of passwords that a client can try in a
+       period of time. One connection can hold a maximum of 64
+       delayed replies. If a 65th reply must wait, the daemon
+       closes the connection, and the client gets none of the
+       delayed replies of that connection. The daemon does not
+       delay RADIUS replies.
+       To limit the number of failed authentications in a period
+       of time, use the MAVIS module tacauth_limit (see the MAVIS
+       documentation). By default, it counts the failures for each
+       user, remote address of the user and realm. The remote
+       address (TACACS+ rem_addr or RADIUS Calling-Station-Id)
+       separates the counters only if it is a valid IP address. If
+       it is not, for example if it is a MAC address, all failures
+       of a user in a realm go to one counter. The module counts
+       and refuses only the MAVIS requests of the type AUTH, for
+       example ASCII and PAP logins. It does not count or refuse
+       CHAP and MS-CHAP checks. It also does not count the logins
+       that the daemon checks itself, for example with a password
+       in the configuration.
      * anonymous-enable = ( permit | deny )
        Several broken TACACS+ implementations send no or an
        invalid username in enable packets. Setting this option to
