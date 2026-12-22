@@ -16,7 +16,8 @@
  *   monotonic-offset: while it exists, clock_gettime(CLOCK_MONOTONIC) adds the seconds in it (the DTLS cookie key)
  *   fail-sendto-N: each sendto() to IP port N fails with EACCES and creates "sendto-failed"
  *   fail-rename-taint: while it exists, renameat() to a name that ends in ".t" (a tacinfo_cache taint file) fails with
- *       ENOSPC; if the file holds a directory path, only for a directory descriptor of that path
+ *       ENOSPC; if the file holds a directory path, only for a directory descriptor of that path; the hook writes the
+ *       pid to "rename-failed"
  *   fail-entropy: while it exists, getentropy() fails with ENOSYS (no getrandom() in the kernel) and open() of
  *       /dev/urandom fails with ENOENT (no /dev, as in a chroot); the hook writes the pid to "entropy-failed"
  */
@@ -282,6 +283,9 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpat
 	ssize_t n = readlink(fd_path, dir, sizeof(dir) - 1);
 	dir[n > 0 ? n : 0] = 0;
 	if (!*only || !strcmp(only, dir)) {
+	    char pid[32];
+	    snprintf(pid, sizeof(pid), "%d", (int) getpid());
+	    create(getenv("TACTEST_SPAWND_HOOK"), "rename-failed", pid, 1);
 	    errno = ENOSPC;
 	    return -1;
 	}

@@ -7305,6 +7305,14 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         from test_radius_udp_queue import SpawndHook
         return SpawndHook(self)
 
+    FAULT_MARK = {"fail-rename-taint": "rename-failed", "fail-entropy": "entropy-failed"}
+
+    def failed(self, hook, fault, cache, generation):
+        """The hook made a taint file write fail, and the taint file of alice still has generation."""
+        self.assertTrue(os.path.exists(hook.path(self.FAULT_MARK[fault])), "the fault did not happen")
+        with open(self.taint_file(cache), "rb") as f:
+            self.assertEqual(f.read(), generation, "a new generation")
+
     def author(self, d, rem_addr="127.0.0.1"):
         with d.connect() as c:
             r = c.author("alice", ["service=shell", "cmd="], rem_addr=rem_addr)
@@ -7435,8 +7443,7 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         On a C library without arc4random() (musl, glibc before 2.36), the fallback in misc/sysconf.h stopped the
         process when getentropy() and /dev/urandom gave no bytes.
         """
-        hook = self.no_taint_write("fail-entropy")
-        self.assertTrue(os.path.exists(hook.path("entropy-failed")), "the module did not ask for random bytes")
+        self.no_taint_write("fail-entropy")
 
     def no_taint_write(self, fault):
         cache = self.cache_dir()
@@ -7451,6 +7458,7 @@ class TacinfoCacheUserTaint(DaemonTestCase):
             generation = f.read()
         hook.arm(fault)
         self.must_change(d, stub, "10.1.1.1")
+        self.failed(hook, fault, cache, generation)
         stub.set(users=self.NEW)
         files = self.snapshot(cache)
         for _ in range(2):
@@ -7458,7 +7466,7 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         self.assertEqual(self.snapshot(cache), files, "no cache write")
         with open(taint, "rb") as f:
             self.assertEqual(f.read(), generation)
-        self.assertEqual(sorted(os.listdir(os.path.dirname(taint))), [os.path.basename(taint)], "a temporary file stays")
+        self.assertEqual(glob.glob(taint[:-2] + "-*"), [], "a temporary file stays")
         os.unlink(hook.path(fault))
         for _ in range(2):
             self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=1"]))
@@ -7562,6 +7570,7 @@ class TacinfoCacheUserTaint(DaemonTestCase):
             generation = f.read()
         hook.arm("fail-rename-taint")
         self.must_change(d, stub)
+        self.failed(hook, "fail-rename-taint", cache, generation)
         os.unlink(hook.path("fail-rename-taint"))
         stub.set(users=self.NEW)
         before = stub.count("INFO")
@@ -7582,15 +7591,19 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         stub.set(users=self.OLD)
         self.assertEqual(self.shell(d), ["priv-lvl=15"])
         (kept,) = cache_entries(cache)
+        with open(self.taint_file(cache), "rb") as f:
+            generation = f.read()
         with open(hook.path("fail-rename-taint"), "w") as f:
             f.write(os.path.realpath(cache))
         self.must_change(d, stub, "10.1.1.1")
+        self.failed(hook, "fail-rename-taint", cache, generation)
         self.assertEqual(cache_entries(cache), [kept])
         with d.connect(listener="lab") as c:
             self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
         self.assertTrue(glob.glob(os.path.join(lab_cache, "*", "*.t")))
         stub.set(users=self.NEW)
         self.assertEqual(self.shell(d), ["priv-lvl=1"], "the old answer after the taint file write in lab")
+        self.failed(hook, "fail-rename-taint", cache, generation)
 
     @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
     def test_taint_file_that_another_realm_cannot_write(self):
@@ -7602,10 +7615,14 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         self.must_change(d, stub)
         stub.set(users=self.OLD)
         self.assertEqual(self.shell(d, "lab"), ["priv-lvl=15"])
+        with open(self.taint_file(cache), "rb") as f:
+            generation = f.read()
         hook.arm("fail-rename-taint")
         self.must_change(d, stub)
+        self.failed(hook, "fail-rename-taint", cache, generation)
         stub.set(users=self.NEW)
         self.assertEqual(self.shell(d, "lab"), ["priv-lvl=1"], "the old answer in lab")
+        self.failed(hook, "fail-rename-taint", cache, generation)
 
     def test_answer_after_the_mark_is_kept(self):
         """A request that starts after the removal gets its answer kept."""
