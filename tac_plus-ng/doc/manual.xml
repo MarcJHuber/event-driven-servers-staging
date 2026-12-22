@@ -6290,6 +6290,16 @@ server: EAP-Success</screen>
       An error in a token that the parser could not read to its end (for
       example a string without its closing quote) shows
       <literal>***</literal> in place of that token.</para>
+      <para>The parser marks a value where a statement reads it as a key or
+      a password. These values have no mark: a value in an
+      <literal>alias</literal> definition, a value in an
+      <literal>id</literal> section that the parser skips, and a value that
+      a statement gets through <literal>${VAR}</literal>. Such a value can
+      show in an error message, and on a terminal it shows when an error
+      comes later on the same line. This also applies to an error after a
+      key that uses the alias, for example
+      <literal>alias k { secret } ... key = k bogus</literal> on one
+      line.</para>
     </section>
     <section>
       <title>Trace Options</title>
