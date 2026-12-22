@@ -7497,6 +7497,24 @@ class TacinfoCacheUserTaint(DaemonTestCase):
             with open(path) as f:
                 self.assertEqual(f.read(), "other\n", path)
 
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_failed_taint_write_stays_in_its_process(self):
+        """Another daemon with the same cache directory does not see a taint file write that failed: it uses its kept answer."""
+        cache = self.cache_dir()
+        hook = self.hook()
+        d, other = self.start(cache, hook=hook), self.start(cache)
+        stub, other_stub = Stub(d), Stub(other)
+        self.must_change(d, stub)
+        for daemon, s in ((d, stub), (other, other_stub)):
+            s.set(users=self.OLD)
+            self.assertEqual(self.author(daemon, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=15"]))
+        hook.arm("fail-rename-taint")
+        self.must_change(d, stub, "10.1.1.1")
+        for s in (stub, other_stub):
+            s.set(users=self.NEW)
+        self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=1"]))
+        self.assertEqual(self.author(other, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=15"]), "the manual tells this limit")
+
     def test_unsafe_taint_subdirectory_without_the_taint_file(self):
         """Group members can write to the subdirectory of the taint file, and its taint file is gone: no cache for the user.
 
