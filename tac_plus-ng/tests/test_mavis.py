@@ -69,6 +69,13 @@ BACKEND = """
 TEE_IDS = f"userid = {os.geteuid()} groupid = {os.getegid()}"
 
 
+def skip_without_hook_compiler(test):
+    """Before syslog_outside(): a skip in its namespace fails the outer test."""
+    from test_radius_udp_queue import c_compiler
+    if not c_compiler():
+        test.skipTest("no C compiler for the LD_PRELOAD hook")
+
+
 def cache_entries(cache):
     """The answer files of tacinfo_cache in cache, without its taint files (".t")."""
     return [f for f in glob.glob(os.path.join(cache, "*", "*")) if not f.endswith(".t") and os.path.isfile(f)]
@@ -7505,6 +7512,31 @@ class TacinfoCacheUserTaint(DaemonTestCase):
             with open(path) as f:
                 self.assertEqual(f.read(), "other\n", path)
 
+    @needs_syslog
+    def test_short_taint_file_write_is_logged(self):
+        """A short write of a taint file: the message of the module has no error text, as a short write sets no errno.
+
+        The message showed the error of an earlier call.
+        """
+        skip_without_hook_compiler(self)
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        cache = self.cache_dir()
+        hook = self.hook()
+        d = self.start(cache, hook=hook)
+        stub = Stub(d)
+        hook.arm("fail-write-cache")
+        self.must_change(d, stub)
+        taint = re.escape(cache) + "/[0-9a-f]{2}/[0-9a-f]{32}\\.t"
+        text = "module tacinfo_cache: can't write %s, no cache for its user in this process" % taint
+        pattern = re.compile((text + "[\\s\\x00]*\\Z").encode())
+        deadline = time.monotonic() + 5
+        while not any(pattern.search(m) for m in log.messages) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(any(pattern.search(m) for m in log.messages), (pattern, log.messages))
+        self.assertEqual(glob.glob(os.path.join(cache, "*", "*.t*")), [], "a taint file or a temporary file")
+
     @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
     def test_failed_taint_write_stays_in_its_process(self):
         """Another daemon with the same cache directory does not see a taint file write that failed: it uses its kept answer."""
@@ -8350,6 +8382,7 @@ class CacheDirectory(DaemonTestCase):
 
         A short write sets no errno: the message showed the error of an earlier call.
         """
+        skip_without_hook_compiler(self)
         if syslog_outside(self):
             return
         log = Syslog(self)

@@ -493,13 +493,9 @@ static void taint_set(mavis_ctx *mcx, char *taint)
 	tohex(r, sizeof(r), gen);
 	struct mavis_ids ids;
 	char *msg = NULL;
-	int e;
 	// without the ids of the module user, the write fails: the taint stays in this process
-	if (mavis_ids_switch(mcx->uid, mcx->gid, &ids))
-	    e = errno;
-	else {
+	if (!mavis_ids_switch(mcx->uid, mcx->gid, &ids)) {
 	    res = taint_write(mcx, taint, gen, &msg);
-	    e = errno;
 	    // log after the restore: syslog() can block
 	    mavis_ids_restore(&ids);
 	}
@@ -507,14 +503,14 @@ static void taint_set(mavis_ctx *mcx, char *taint)
 	    logmsg("%s", msg);
 	    free(msg);
 	}
-	errno = e;
     }
     if (!res) {
 	if (failed)
 	    RB_search_and_delete(taint_failed, &key);
 	return;
     }
-    logerr("module %s: can't write %s/%s, no cache for its user in this process", MAVIS_name, mcx->hashdir, taint);
+    // the messages above give the cause; errno can be of an earlier call (a short write sets none)
+    logmsg("module %s: can't write %s/%s, no cache for its user in this process", MAVIS_name, mcx->hashdir, taint);
     if (failed || taint_failed_full)
 	return;
     if (RB_count(taint_failed) < PENDING_MAX)

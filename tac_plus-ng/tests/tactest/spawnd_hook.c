@@ -13,8 +13,8 @@
  *   full-write-udp: while it exists, write() on a UDP socket fails with EAGAIN, as on a full socket (the DTLS records
  *       of a worker); the hook writes the pid of the process and the CLOCK_MONOTONIC time of the first such write
  *       to "full-written-udp"
- *   fail-write-cache: while it exists, write() to the temporary file of a cache file write ("xx/<hash>-<32 or 8 hex
- *       digits>") writes only half of the data, as on a full file system
+ *   fail-write-cache: while it exists, write() to the temporary file of a cache or taint file write
+ *       ("xx/<hash>[.t]-<32 or 8 hex digits>") writes only half of the data, as on a full file system
  *   monotonic-offset: while it exists, clock_gettime(CLOCK_MONOTONIC) adds the seconds in it (the DTLS cookie key)
  *   fail-sendto-N: each sendto() to IP port N fails with EACCES and creates "sendto-failed"
  *   fail-rename-taint: while it exists, renameat() to a name that ends in ".t" (a tacinfo_cache taint file) fails with
@@ -200,8 +200,8 @@ static int udp_socket(int fd)
     return !getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &len) && protocol == IPPROTO_UDP;
 }
 
-// fd is a temporary file "xx/<32 hex digits>-<32 or 8 hex digits>" of a cache file write (8: the old pid name)
-// async-signal-safe
+// fd is a temporary file "xx/<32 hex digits>[.t]-<32 or 8 hex digits>" of a cache or taint file write
+// (8: the old pid name); async-signal-safe
 static int cache_tmp_file(int fd)
 {
     char fd_path[32] = "/proc/self/fd/", digits[16], name[4096];
@@ -219,7 +219,8 @@ static int cache_tmp_file(int fd)
     name[l] = 0;
     const char *hex = "0123456789abcdef", *dash = strrchr(name, '-'), *slash = strrchr(name, '/');
     size_t suffix = dash ? strlen(dash + 1) : 0;
-    return dash && slash && slash - name >= 3 && slash[-3] == '/' && dash - slash == 33 && strspn(slash + 1, hex) == 32
+    return dash && slash && slash - name >= 3 && slash[-3] == '/' && strspn(slash + 1, hex) == 32
+	&& (dash - slash == 33 || (dash - slash == 35 && !strncmp(slash + 33, ".t", 2)))
 	&& (suffix == 32 || suffix == 8) && strspn(dash + 1, hex) == suffix;
 }
 
