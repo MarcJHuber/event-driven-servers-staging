@@ -158,10 +158,6 @@ enum user_message_enum { UM_PASSWORD = 0, UM_RESPONSE, UM_PASSWORD_OLD, UM_PASSW
 struct memlist;
 typedef struct memlist memlist_t;
 
-struct tac_tags;
-struct tac_tag;
-typedef struct tac_tags tac_tags;
-typedef struct tac_tag tac_tag;
 struct mem;
 typedef struct mem mem_t;
 
@@ -226,7 +222,7 @@ struct tac_host {
     struct log_item *reject_banner;
     struct log_item *authfail_banner;
     struct pwdat **enable;
-    tac_tags *tags;
+    rb_tree_t *tags;
     int tcp_timeout;		/* tcp connection idle timeout */
     int udp_timeout;		/* udp connection idle timeout */
     int fragment_timeout;	/* timeout for fragmented packets */
@@ -327,7 +323,7 @@ typedef struct {
     struct ssh_key_id *ssh_key_id;
     struct tac_acl *mavis_mfa_acl;
     tac_groups *groups;
-    tac_tags *tags;
+    rb_tree_t *tags;
     mem_t *mem;
     tac_realm *realm;
     tac_alias *alias;
