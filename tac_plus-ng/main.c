@@ -2175,6 +2175,8 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 	context_lru_append(ctx);
 #ifdef WITH_SSL
     ctx->tls_autodetect = tls_autodetect_on(ctx->realm, sd_ext->sd.flags) ? TRISTATE_YES : ctx->realm->tls_autodetect;
+    ctx->plain_on_tls_listener = (sd_ext->sd.tls_versions && !(sd_ext->sd.flags & SCM_FLAG_TLSAUTO)
+				  && ctx->realm->tls_autodetect == TRISTATE_YES) ? BISTATE_YES : BISTATE_NO;
     ctx->tls_versions = sd_ext->sd.tls_versions;
     if ((ctx->tls_autodetect == TRISTATE_YES) && !ctx->tls_versions) {
 	if (ctx->realm->tls && sd_ext->sd.type == SCM_ACCEPT) {

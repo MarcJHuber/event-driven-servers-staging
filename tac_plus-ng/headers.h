@@ -861,6 +861,7 @@ struct context {
 	TRISTATE(alpn_passed);
 	BISTATE(sni_passed);
 	BISTATE(fingerprint_matched);
+	BISTATE(plain_on_tls_listener);	/* "tls = yes" listener and realm "tls auto-detect = yes": warn at the first plain request */
 #endif
 	BISTATE(unencrypted_flag);	/* not MD5 encrypted? */
 	BISTATE(single_connection_flag);	/* single-connection enabled? */

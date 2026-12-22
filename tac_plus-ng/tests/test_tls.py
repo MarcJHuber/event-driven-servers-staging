@@ -490,6 +490,207 @@ class RealmAutoDetectOff(TlsTestCase):
         self.assertTlsOnly("control")
 
 
+PLAIN_ON_TLS = 'takes plain %s from 127.0.0.1: realm %s has "tls auto-detect = yes"'
+
+PLAIN_ON_TLS_BODY = TLS_REALM + """
+	include = "%s"
+	device certnas.tactest {
+		welcome banner = "certnas\\n"
+	}
+	device radnas {
+		address = 127.0.0.1
+		key = tactest
+		radius.key = radsecret
+	}
+	user alice {
+		password login = clear alicepw
+		password pap = login
+	}
+	profile any { script { permit } }
+	ruleset {
+		rule { script { profile = any permit } }
+	}
+""" % os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
+
+
+class PlainOnTlsListenerWarning(TlsTestCase):
+    """"tls auto-detect = yes" in the realm lets a "tls = yes" listener take plain TACACS+ and RADIUS: one warning.
+
+    The worker logs it at the first plain request of a listener that it takes, not again for that listener.
+    A "tls = auto" listener takes plain connections by its own setting: no warning there.
+    """
+
+    BODY = None
+    LISTEN = {"tls": "tls = yes", "tls2": "tls = yes", "auto": "tls = auto",
+              "tcp-tls-only": "tls = yes aaa.protocol = tacacs.tls", "udp-tls": "protocol = UDP tls = yes"}
+
+    def daemon_with(self, autodetect="\ttls auto-detect = yes\n"):
+        return self.start_daemon(PLAIN_ON_TLS_BODY % self.paths + autodetect, listen=self.LISTEN, udp=True,
+                                 debug=1 << 14)     # the warning to stderr
+
+    def all_warnings(self, d):
+        """The worker writes the warning before it answers the request."""
+        with open(d.stderr_path) as f:
+            return [line for line in f.read().splitlines() if "TLS listener " in line]
+
+    def warnings(self, d, listener, transport="TCP"):
+        return [line for line in self.all_warnings(d)
+                if "TLS listener %s 127.0.0.1 port %d " % (transport, d.ports[listener]) in line]
+
+    def plain_login(self, d, listener):
+        self.assertTrue(self.connect(daemon=d, listener=listener).pap("alice", "alicepw").ok)
+
+    def radius_login(self, d, listener, tcp):
+        c = self.radius("radsecret", daemon=d, tcp=tcp, listener=listener)
+        self.assertEqual(c.access_request("alice", "alicepw", message_authenticator=True).code_name, "Access-Accept")
+
+    def test_one_warning_per_listener(self):
+        d = self.daemon_with()
+        self.plain_login(d, "tls")
+        lines = self.warnings(d, "tls")
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(PLAIN_ON_TLS % ("TACACS+", "default"), lines[0])
+        self.plain_login(d, "tls")
+        self.radius_login(d, "tls", tcp=True)   # the protocol is not part of the listener
+        self.assertEqual(self.all_warnings(d), lines)
+        self.plain_login(d, "tls2")
+        self.assertEqual(len(self.warnings(d, "tls2")), 1)
+        self.assertEqual(len(self.all_warnings(d)), 2)
+
+    def test_plain_radius_over_tcp_warns(self):
+        d = self.daemon_with()
+        self.radius_login(d, "tls", tcp=True)
+        lines = self.all_warnings(d)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("TLS listener TCP 127.0.0.1 port %d " % d.ports["tls"], lines[0])
+        self.assertIn(PLAIN_ON_TLS % ("RADIUS", "default"), lines[0])
+
+    def test_plain_radius_over_udp_warns(self):
+        d = self.daemon_with()
+        self.radius_login(d, "udp-tls", tcp=False)
+        lines = self.all_warnings(d)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("TLS listener UDP 127.0.0.1 port %d " % d.ports["udp-tls"], lines[0])
+        self.assertIn(PLAIN_ON_TLS % ("RADIUS", "default"), lines[0])
+        self.radius_login(d, "udp-tls", tcp=False)
+        self.assertEqual(self.all_warnings(d), lines)
+
+    def test_request_that_the_daemon_refuses_gives_no_warning(self):
+        """Not a RADIUS or TACACS+ request (here HTTP): no warning, so the first real plain request still gets one."""
+        d = self.daemon_with()
+        with socket.create_connection((d.address, d.ports["tls"]), timeout=10.0) as s:
+            s.sendall(b"GET / HTTP/1.0\r\nHost: tactest\r\n\r\n")    # longer than a RADIUS header
+            with contextlib.suppress(ConnectionResetError):
+                while s.recv(4096):     # the daemon closes or resets the connection
+                    pass
+        self.assertEqual(self.all_warnings(d), [])
+        self.plain_login(d, "tls")
+        lines = self.warnings(d, "tls")
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(PLAIN_ON_TLS % ("TACACS+", "default"), lines[0])
+
+    def test_tacacs_request_that_the_daemon_refuses_gives_no_warning(self):
+        """A TACACS+ packet of an unknown minor version gets ERROR: no warning, the next valid login gets it."""
+        d = self.daemon_with()
+        c = self.connect(daemon=d, listener="tls")
+        pkt = tacacs.Packet.authen_start(user="alice", data="alicepw", authen_type=tacacs.AUTHEN_TYPE_PAP)
+        c.send_raw(pkt.encode(c.key, version=0xC5))
+        self.assertEqual(tacacs.AuthenReply(c.recv()).status_name, "ERROR")
+        self.assertEqual(self.all_warnings(d), [])
+        self.plain_login(d, "tls")
+        lines = self.warnings(d, "tls")
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(PLAIN_ON_TLS % ("TACACS+", "default"), lines[0])
+
+    def test_tacacs_packet_that_does_not_decode_gives_no_warning(self):
+        """A PAP request with the right key but a wrong user length field gets ERROR: no warning, the next login gets it."""
+        d = self.daemon_with()
+        c = self.connect(daemon=d, listener="tls")
+        pkt = tacacs.Packet.authen_start(user="alice", data="alicepw", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                         version=tacacs.VERSION_ONE)
+        body = bytearray(pkt.body)
+        body[4] += 1    # user_len: the fields no longer add up to the body length
+        pkt.body = bytes(body)
+        c.send(pkt)
+        self.assertEqual(tacacs.AuthenReply(c.recv()).status_name, "ERROR")
+        self.assertEqual(self.all_warnings(d), [])
+        self.plain_login(d, "tls")
+        lines = self.warnings(d, "tls")
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(PLAIN_ON_TLS % ("TACACS+", "default"), lines[0])
+
+    def test_radius_request_that_the_daemon_refuses_gives_no_warning(self):
+        """An Access-Request without Message-Authenticator ends the connection: no warning, the next valid one gets it."""
+        d = self.daemon_with()
+        c = self.radius("radsecret", daemon=d, tcp=True, listener="tls", timeout=10.0)
+        with self.assertRaises(ConnectionError):
+            c.access_request("alice", "alicepw")
+        self.assertEqual(self.all_warnings(d), [])
+        self.radius_login(d, "tls", tcp=True)
+        lines = self.warnings(d, "tls")
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(PLAIN_ON_TLS % ("RADIUS", "default"), lines[0])
+
+    def test_no_warning_for_tls(self):
+        d = self.daemon_with()
+        c = self.connect(daemon=d, listener="tls", tls=self.context("certnas"), server_hostname="localhost", timeout=10.0)
+        self.assertTrue(c.pap("alice", "alicepw").ok)
+        self.assertEqual(self.all_warnings(d), [])
+
+    def test_no_warning_for_radius_over_tls(self):
+        d = self.daemon_with()
+        c = self.radius("radsec", daemon=d, listener="tls", tls=self.context("certnas"), timeout=10.0)
+        self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")
+        self.assertEqual(self.all_warnings(d), [])
+        self.radius_login(d, "tls", tcp=True)
+        self.assertEqual(len(self.warnings(d, "tls")), 1)
+
+    @needs_syslog
+    @unittest.skipIf(os.environ.get("TACTEST_DEBUG"), "with a debug mask, the worker logs to stderr")
+    def test_warning_has_the_syslog_priority_warning(self):
+        """Without a debug mask the warning goes to syslog, with the priority LOG_WARNING."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        d = self.start_daemon(PLAIN_ON_TLS_BODY % self.paths + "\ttls auto-detect = yes\n", listen=self.LISTEN, udp=True)
+        self.plain_login(d, "tls")
+        self.plain_login(d, "tls")
+        # the worker logs before it replies: a marker after the replies comes after its messages
+        marker = b"tactest-marker-%d" % os.getpid()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.sendto(marker, log.sock.getsockname())
+        deadline = time.monotonic() + 5
+        while marker not in log.messages and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIn(marker, log.messages)
+        text = b"TLS listener TCP 127.0.0.1 port %d " % d.ports["tls"]
+        lines = [m for m in log.messages if text in m]
+        self.assertEqual(len(lines), 1, log.messages)
+        self.assertEqual(int(re.match(rb"<(\d+)>", lines[0]).group(1)) & 7, syslog.LOG_WARNING, lines[0])
+
+    def test_no_warning_for_a_tls_auto_listener(self):
+        d = self.daemon_with()
+        self.plain_login(d, "auto")
+        self.assertEqual(self.all_warnings(d), [])
+
+    def test_no_warning_for_a_plain_listener(self):
+        d = self.daemon_with()
+        self.plain_login(d, None)
+        self.radius_login(d, None, tcp=True)
+        self.radius_login(d, None, tcp=False)
+        self.assertEqual(self.all_warnings(d), [])
+
+    def test_no_warning_when_aaa_protocol_refuses_plain(self):
+        d = self.daemon_with()
+        assertPlainRefused(self, d, "tcp-tls-only")
+        self.assertEqual(self.all_warnings(d), [])
+
+    def test_no_warning_without_realm_auto_detect(self):
+        d = self.daemon_with("")
+        assertPlainRefused(self, d, "tls")
+        self.assertEqual(self.all_warnings(d), [])
+
+
 REJECT_LOG_FIELDS = ("version", "error_code", "error", "verify_code", "verify", "hint")
 
 REJECT_LOG = """

@@ -1052,6 +1052,42 @@ static int tls_ver_ok(u_int ver, u_char v)
 	    return -1;
     return 0;
 }
+
+// the listeners that took plain RADIUS or TACACS+ in this process only by "tls auto-detect = yes" of the realm
+struct plain_tls_listener {
+    struct plain_tls_listener *next;
+    int udp;
+    char *addr;
+    char *port;
+    char *vrf;
+    char *realm;
+};
+
+static void warn_plain_on_tls_listener(struct context *ctx, char *protocol)
+{
+    static struct plain_tls_listener *warned = NULL;
+    char *addr = ctx->server_addr_ascii.txt ? ctx->server_addr_ascii.txt : "-";
+    char *port = ctx->server_port_ascii.txt ? ctx->server_port_ascii.txt : "-";
+    char *vrf = ctx->vrf.txt ? ctx->vrf.txt : "";
+    char *realm = ctx->realm->name.txt;
+
+    ctx->plain_on_tls_listener = BISTATE_NO;
+    for (struct plain_tls_listener *l = warned; l; l = l->next)
+	if (l->udp == ctx->udp && !strcmp(l->addr, addr) && !strcmp(l->port, port) && !strcmp(l->vrf, vrf) && !strcmp(l->realm, realm))
+	    return;
+
+    struct plain_tls_listener *l = Xcalloc(1, sizeof(struct plain_tls_listener));
+    l->udp = ctx->udp;
+    l->addr = Xstrdup(addr);
+    l->port = Xstrdup(port);
+    l->vrf = Xstrdup(vrf);
+    l->realm = Xstrdup(realm);
+    l->next = warned;
+    warned = l;
+    report(NULL, LOG_WARNING, ~0, "TLS listener %s %s port %s%s%s takes plain %s from %s: realm %s has \"tls auto-detect = yes\""
+	   " (one warning per listener and process)", ctx->udp ? "UDP" : "TCP", addr, port, *vrf ? " vrf " : "", vrf, protocol,
+	   ctx->device_addr_ascii.txt, realm);
+}
 #endif
 
 static int check_status(struct context *ctx, enum io_status status)
@@ -1369,15 +1405,19 @@ void tac_read(struct context *ctx, int cur)
 		md5_xor(&ctx->in->pak.tac, ctx->key->key, ctx->key->len);
 	}
 
+	int version_ok = 0;
 	switch (ctx->hdr.tac.type) {
 	case TAC_PLUS_AUTHEN:
 	    bogus = authen_pak_looks_bogus(ctx);
+	    version_ok = ctx->in->pak.tac.version == TAC_PLUS_VER_DEFAULT || ctx->in->pak.tac.version == TAC_PLUS_VER_ONE;
 	    break;
 	case TAC_PLUS_AUTHOR:
 	    bogus = author_pak_looks_bogus(ctx);
+	    version_ok = ctx->in->pak.tac.version == TAC_PLUS_VER_DEFAULT || (session->ctx->host->bug_compatibility & CLIENT_BUG_BAD_VERSION);
 	    break;
 	case TAC_PLUS_ACCT:
 	    bogus = accounting_pak_looks_bogus(ctx);
+	    version_ok = ctx->in->pak.tac.version == TAC_PLUS_VER_DEFAULT || (session->ctx->host->bug_compatibility & CLIENT_BUG_BAD_VERSION);
 	    break;
 	default:
 	    // Unknown header type, there's no gain in checking secondary keys.
@@ -1391,27 +1431,32 @@ void tac_read(struct context *ctx, int cur)
 	if (bogus && !ctx->unencrypted_flag && ctx->key)
 	    ctx->hint = "key mismatch";
 
+#ifdef WITH_SSL
+	if (ctx->plain_on_tls_listener && !ctx->tls && !bogus && version_ok)
+	    warn_plain_on_tls_listener(ctx, "TACACS+");
+#endif
+
 	if ((common_data.debug | ctx->debug) & DEBUG_PACKET_FLAG)
 	    dump_nas_pak(session, bogus);
 
 	switch (ctx->hdr.tac.type) {
 
 	case TAC_PLUS_AUTHEN:
-	    if (!bogus && (ctx->in->pak.tac.version == TAC_PLUS_VER_DEFAULT || ctx->in->pak.tac.version == TAC_PLUS_VER_ONE))
+	    if (!bogus && version_ok)
 		authen(session, &ctx->in->pak.tac);
 	    else
 		send_authen_error(session, "%s", msg);
 	    break;
 
 	case TAC_PLUS_AUTHOR:
-	    if (!bogus && (ctx->in->pak.tac.version == TAC_PLUS_VER_DEFAULT || (session->ctx->host->bug_compatibility & CLIENT_BUG_BAD_VERSION)))
+	    if (!bogus && version_ok)
 		author(session, &ctx->in->pak.tac);
 	    else
 		send_author_reply(session, TAC_PLUS_AUTHOR_STATUS_ERROR, msg, NULL, 0, NULL);
 	    break;
 
 	case TAC_PLUS_ACCT:
-	    if (!bogus && (ctx->in->pak.tac.version == TAC_PLUS_VER_DEFAULT || (session->ctx->host->bug_compatibility & CLIENT_BUG_BAD_VERSION)))
+	    if (!bogus && version_ok)
 		accounting(session, &ctx->in->pak.tac);
 	    else
 		send_acct_reply(session, TAC_PLUS_ACCT_STATUS_ERROR, msg, NULL);
@@ -1804,6 +1849,10 @@ void rad_read(struct context *ctx, int cur)
     int message_authenticator_seen = 0;
     if (rad_check_failed(ctx, &ctx->in->pak.rad, &message_authenticator_seen))
 	return;
+#ifdef WITH_SSL
+    if (ctx->plain_on_tls_listener && !ctx->tls)
+	warn_plain_on_tls_listener(ctx, "RADIUS");
+#endif
 
 #ifdef WITH_SSL
     if (pak->code == RADIUS_CODE_ACCESS_REQUEST &&
