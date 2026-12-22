@@ -4633,6 +4633,66 @@ class ProfileMemberListAfterUnknownGroup(DaemonTestCase):
         self.assertEqual(self.daemon.workers(), workers)
 
 
+class RefusedAnswerAddsNoGroup(DaemonTestCase):
+    """A MAVIS answer that the daemon refuses adds no group to the realm.
+
+    The parser adds an unknown group of a member list to the realm, and a later answer with that group makes
+    its user a member of it. Before, a group stayed also after an answer with a parse error after the group.
+    Then bob, whose answer names the group, was a member and the rule permitted him. The profile of an MS-CHAP
+    reply, of which only the account dates apply, has its own group table and adds no group either.
+    """
+
+    CONFIG = Stub.module(childs=(1, 1), script="""
+		script out {
+			if ($$TACTYPE == MSCH) {
+				if ($$USER == carol) set $$TACPROFILE = "{ member = netadmin4 }"
+				if ($$USER == dave) set $$TACPROFILE = "{ member = netadmin5 } bogus"
+			}
+		}
+""") + BACKEND + """
+	mavis cache timeout = 0
+	ms-chap backend = mavis prefetch
+	group netadmin0 { }
+	ruleset {
+		rule { script { if (member =~ /^netadmin/) permit deny } }
+	}
+"""
+
+    def bob(self, group):
+        self.stub.set(users={"bob": {"password": "pw", "member": '"%s"' % group}})
+        return self.connect().pap("bob", "pw").status_name
+
+    def test_refused_answer(self):
+        self.stub = Stub(self.daemon)
+        self.assertEqual(self.bob("netadmin0"), "PASS", "a group of the configuration")
+        # each case has its own group: an answer that the daemon takes adds the unknown group to the realm
+        for group, alice in (("netadmin1", {"profile": "{ member = netadmin1 } bogus"}),
+                             ("netadmin2", {"profile": "{ member = netadmin2, regex-match-case = bogus }"}),
+                             ("netadmin3", {"member": '"netadmin3"', "profile": "{ bogus }"}),
+                             # the profile parses, but its password conflicts with the MAVIS authentication
+                             ("netadmin6", {"member": '"netadmin6"', "profile": "{ password pap = clear other }"})):
+            with self.subTest(alice=alice):
+                self.stub.set(users={"alice": dict(password="pw", **alice)})
+                self.assertEqual(self.connect().pap("alice", "pw").status_name, "FAIL")
+                self.assertEqual(self.bob(group), "FAIL")
+
+    def test_accepted_answer_keeps_the_group(self):
+        """As before, the second answer with an unknown group finds the group that the first one added."""
+        self.stub = Stub(self.daemon)
+        self.assertEqual([self.bob("netadmin7") for _ in range(2)], ["FAIL", "PASS"])
+
+    @unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
+    def test_mschap_reply_profile(self):
+        self.stub = Stub(self.daemon)
+        # the reply profile of carol parses, and she keeps the group of her INFO answer
+        for user, group, status in (("carol", "netadmin4", "PASS"), ("dave", "netadmin5", "FAIL")):
+            with self.subTest(user=user):
+                self.stub.set(users={user: {"password": "pw", "member": '"netadmin0"'}}, result={"MSCH": "ACK"})
+                self.assertEqual(self.connect().mschap(user, "pw").status_name, status)
+                self.assertEqual([e["type"] for e in self.stub.requests()[-2:]], ["INFO", "MSCH"])
+                self.assertEqual(self.bob(group), "FAIL")
+
+
 @needs_loopback_net
 class ProfileRegexCase(DaemonTestCase):
     """"regex-match-case" in a MAVIS profile applies to that profile only, also when the profile has a parse error.

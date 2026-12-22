@@ -698,7 +698,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
 		u->is_endpoint = session->is_callcheck;
 
-		// the groups last: an answer that fails in another attribute adds no group to the realm
+		// an answer that the daemon refuses adds no group to the realm
+		backend_groups_begin();
 		if (parse_user_profile_multi(avc, &sym, u, S_ssh_key, AV_A_SSHKEY) ||
 		    parse_user_profile_multi(avc, &sym, u, S_ssh_key_hash, AV_A_SSHKEYHASH) ||
 		    parse_user_profile_multi(avc, &sym, u, S_ssh_key_id, AV_A_SSHKEYID) ||
@@ -707,6 +708,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		    ) {
 
 		    free_user(u);
+		    backend_groups_end(0);
 		    session->user = NULL;
 		    mavis_parse_error(session);
 		    return;
@@ -729,11 +731,13 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 			       "('%s backend = mavis' at realm or global level or "
 			       "'password %s = mavis' in the user profile may be required)", method, method);
 			free_user(u);
+			backend_groups_end(0);
 			session->user = NULL;
 			session->mavisauth_res = S_deny;
 			return;
 		    }
 		}
+		backend_groups_end(1);
 
 		if (caching_period) {
 		    if (!*usertable)

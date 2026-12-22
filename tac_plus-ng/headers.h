@@ -1009,6 +1009,8 @@ void parse_user_final(tac_user *);
 int parse_user_profile_list(struct sym *, tac_user *, enum token, char *, size_t);
 int parse_user_profile_list_check(char *);
 int parse_user_profile_validity(struct sym *, tac_user *, char *, char *);
+void backend_groups_begin(void);
+void backend_groups_end(int);
 int parse_user_profile_fmt(struct sym *, tac_user *, char *, ...)
     __attribute__((format(printf, 3, 4)));
 int parse_host_profile(struct sym *, tac_realm *, tac_host *);
