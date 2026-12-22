@@ -6138,6 +6138,17 @@ class CacheDirectory(DaemonTestCase):
                     self.login(module, directory, "%s-%o" % (module, mode))
                     self.assertCacheFile(directory)
 
+    def test_directory_without_read_permission_is_used(self):
+        """Mode 0300: the module searches and writes the directory, it does not list it."""
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                directory = self.directory("cache-noread", 0o300)
+                self.addCleanup(os.chmod, directory, 0o700)
+                self.login(module, directory, module)
+                # os.walk() needs read permission
+                os.chmod(directory, 0o700)
+                self.assertCacheFile(directory)
+
     @unittest.skipIf(os.geteuid() == 0, "root can write to a directory with mode 0500")
     def test_directory_that_the_daemon_cannot_write_to(self):
         """The directory passes the checks, but the write probe fails: the module is off, the login works (#145)."""

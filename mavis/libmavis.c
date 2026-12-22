@@ -8,6 +8,8 @@
 
 #define __MAVIS_MAIN__
 
+#include "misc/sysconf.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -751,13 +753,22 @@ static int private_check(char *module, char *dir, char *name, struct stat *st, i
     return -1;
 }
 
+// the *at() calls need search permission on a directory, not read permission (mode 0300)
+#if defined(O_SEARCH)
+#define PRIVATE_DIR_ACCESS O_SEARCH
+#elif defined(O_PATH)
+#define PRIVATE_DIR_ACCESS O_PATH
+#else
+#define PRIVATE_DIR_ACCESS 0
+#endif
+
 // a descriptor of name below at after private_check(); O_DIRECTORY in flags for a directory, O_CREAT makes a missing one
 // without O_CREAT a missing name gives -1 without a message
 static int private_openat(char *module, char *dir, int at, char *name, int flags)
 {
     struct stat st;
     int directory = flags & O_DIRECTORY;
-    int open_flags = (flags & ~O_CREAT) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+    int open_flags = (flags & ~O_CREAT) | (directory ? PRIVATE_DIR_ACCESS : 0) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
     int fd = openat(at, name, open_flags);
     if (fd < 0 && errno == ENOENT && directory && (flags & O_CREAT) && (!mkdirat(at, name, 0700) || errno == EEXIST))
 	fd = openat(at, name, open_flags);
