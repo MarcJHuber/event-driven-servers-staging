@@ -8514,6 +8514,178 @@ class TacauthLimitConcurrent(DaemonTestCase):
             self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
         self.assertEqual(self.count(), 1)
 
+    @contextlib.contextmanager
+    def unreadable(self, d, case, path):
+        """A connection to d while the module cannot read the count file path."""
+        if case == "no-descriptor":
+            with self.free_descriptors(d, 0) as c:
+                yield c
+        elif case == "no-read-permission":
+            os.chmod(path, 0)
+            try:
+                with self.connect(d) as c:
+                    yield c
+            finally:
+                os.chmod(path, 0o600)
+        elif case == "no-search-permission":
+            # fstatat() of the subdirectory fails with EACCES
+            os.chmod(self.dir, 0o600)
+            try:
+                with self.connect(d) as c:
+                    yield c
+            finally:
+                os.chmod(self.dir, 0o700)
+        else:
+            # "read-error-once": only the read of mavis_send_in() fails, the one of mavis_recv_out() works
+            name = "fail-read-count-once" if case == "read-error-once" else "fail-read-count"
+            self.hook.arm(name)
+            try:
+                with self.connect(d) as c:
+                    yield c
+            finally:
+                if os.path.exists(self.hook.path(name)):
+                    os.unlink(self.hook.path(name))
+
+    def check_unreadable_count(self, cases, hook):
+        """For each user, case: a failed login, then the login with the right password while the module cannot read
+        the count. It fails, does not go to the backend and does not change the count file."""
+        d, stub = self.start("one", hook=hook)
+        stub.set(users={user: {"password": "pw"} for user in cases})
+        for user, case in cases.items():
+            with self.subTest(case=case):
+                if case in ("no-read-permission", "no-search-permission") and os.geteuid() == 0:
+                    continue
+                files = set(self.count_files())
+                with d.connect() as c:
+                    self.assertEqual(c.pap(user, "wrong").status_name, "FAIL")
+                (path,) = set(self.count_files()) - files
+                with open(path, "rb") as f:
+                    data = f.read()
+                    st = os.fstat(f.fileno())
+                    before = stub.count()
+                    with self.unreadable(d, case, path) as c:
+                        r = c.pap(user, "pw")
+                    self.assertEqual((r.status_name, stub.requests()[before:]), ("FAIL", []))
+                    self.assertIn("try again later", r.server_msg)
+                    # the refusal is not counted: the file is the same
+                    now = os.stat(path)
+                    self.assertEqual((now.st_ino, now.st_mtime_ns), (st.st_ino, st.st_mtime_ns))
+                    f.seek(0)
+                    self.assertEqual(f.read(), data)
+                with d.connect() as c:
+                    self.assertEqual(c.pap(user, "pw").status_name, "PASS")
+
+    @unittest.skipUnless(LINUX, "/proc and prlimit()")
+    def test_unreadable_count_fails_the_login(self):
+        """The module cannot open the count file: the login fails and does not go to the backend.
+
+        The module took a failed open as no count, so the login went to the backend without the limit.
+        """
+        self.check_unreadable_count({"alice": "no-descriptor", "bob": "no-read-permission", "erin": "no-search-permission"},
+                                    hook=False)
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_read_error_of_the_count_fails_the_login(self):
+        """The module cannot read the open count file: the login fails and does not go to the backend.
+
+        The module took a failed read as no count. "read-error-once": only the read of mavis_send_in() fails, so the
+        refusal must not come back to mavis_recv_out() as a failed authentication.
+        """
+        self.check_unreadable_count({"carol": "read-error", "dave": "read-error-once"}, hook=True)
+
+    def check_count_unreadable_at_the_backend_answer(self, case):
+        """The backend answers FAIL after the module made the count unreadable (case): the count file stays."""
+        d, stub = self.start("one", hook=case == "read-error")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        n = stub.requests()[-1]["n"] + 1
+        stub.set(users={"alice": {"password": "pw"}}, hold=n)
+        with open(self.path(), "rb") as f, self.connect(d) as c:
+            data = f.read()
+            st = os.fstat(f.fileno())
+            s = c.session()
+            s.send(tacacs.Packet.authen_start(user="alice", data="wrong", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                              version=tacacs.VERSION_ONE))
+            deadline = time.monotonic() + 10
+            while stub.requests()[-1]["n"] < n:
+                self.assertLess(time.monotonic(), deadline, "the request did not reach the backend")
+                time.sleep(0.01)
+            if case == "no-read-permission":
+                os.chmod(self.path(), 0)
+            else:
+                self.hook.arm("fail-read-count")
+            try:
+                stub.release(n)
+                self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "FAIL")
+            finally:
+                if case == "no-read-permission":
+                    os.chmod(self.path(), 0o600)
+                else:
+                    os.unlink(self.hook.path("fail-read-count"))
+            now = os.stat(self.path())
+            self.assertEqual((now.st_ino, now.st_mtime_ns), (st.st_ino, st.st_mtime_ns))
+            f.seek(0)
+            self.assertEqual(f.read(), data)
+        self.assertEqual(self.count(), 1)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a file with mode 0")
+    def test_count_without_read_permission_at_the_backend_answer(self):
+        """A count that the module cannot open when the backend answers FAIL stays as it is.
+
+        The module took the count as 0 and wrote a new count file with count 1.
+        """
+        self.check_count_unreadable_at_the_backend_answer("no-read-permission")
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_read_error_of_the_count_at_the_backend_answer(self):
+        """A count that the module cannot read when the backend answers FAIL stays as it is."""
+        self.check_count_unreadable_at_the_backend_answer("read-error")
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_unreadable_count_after_an_interim_script(self):
+        """A refusal for an unreadable count that "script interim" changes does not replace the count file.
+
+        Without its serial the refusal came back to mavis_recv_out() as a failed authentication. The module could not
+        read the count, and wrote a new count file with count 1.
+        """
+        d = self.hook.start_daemon('\tmavis module = tacauth_limit { directory = "%s" blacklist count = 3\n'
+                                   '\t\tscript interim { unset $$SERIAL }\n\t}\n' % self.dir
+                                   + Stub.module(childs=(1, 1)) + BACKEND + PERMIT, name="interim")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw"}})
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        with open(self.path(), "rb") as f:
+            st = os.fstat(f.fileno())
+            with self.unreadable(d, "read-error", self.path()) as c:
+                r = c.pap("alice", "pw")
+            self.assertEqual(r.status_name, "FAIL")
+            self.assertIn("try again later", r.server_msg)
+            now = os.stat(self.path())
+            self.assertEqual((now.st_ino, now.st_mtime_ns), (st.st_ino, st.st_mtime_ns))
+        self.assertEqual(self.count(), 2)
+
+    @unittest.skipUnless(LINUX, "/proc and prlimit()")
+    def test_missing_count_without_a_free_descriptor(self):
+        """A user without a count file goes to the backend, also without a free descriptor in the worker.
+
+        Without the subdirectory of the count file, the module finds that it is missing and opens no file. In the
+        subdirectory, the open of the count file fails with EMFILE, and the module then finds that the file is missing.
+        """
+        d, stub = self.start("one", hook=False)
+        for case in ("no-subdirectory", "no-file"):
+            with self.subTest(case=case):
+                if case == "no-file":
+                    with d.connect() as c:
+                        self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+                    os.unlink(self.path())
+                before = stub.count()
+                with self.free_descriptors(d, 0) as c:
+                    r = c.pap("alice", "pw")
+                self.assertEqual(r.status_name, "PASS")
+                self.assertEqual([e["user"] for e in stub.requests()[before:]], ["alice"])
+
     @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
     def test_open_lock_file_that_other_users_can_write_to(self):
         """The module checks the mode of the lock file that it keeps open at each lock, as at the open."""
