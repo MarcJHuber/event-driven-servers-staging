@@ -3906,7 +3906,8 @@ class SlapdStart(unittest.TestCase):
         self.addCleanup(holder.close)
         slapd = Slapd(directory)
         self.addCleanup(slapd.stop)
-        with self.assertRaisesRegex(AssertionError, r"slapd did not start(.|\n)*Address already in use"):
+        # the errno number, not the strerror() text: musl says "Address in use", glibc "Address already in use"
+        with self.assertRaisesRegex(AssertionError, r"slapd did not start(.|\n)*" + BIND_IN_USE.pattern):
             slapd.start(holder.getsockname()[1])
         self.assertEqual(slapd.port, holder.getsockname()[1])
 
