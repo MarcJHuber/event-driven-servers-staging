@@ -5679,6 +5679,69 @@ class TacauthLimitInterimSkip(DaemonTestCase):
         self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("bob", "NAK"), ("carol", "NAK")])
 
 
+class TacauthLimitScope(DaemonTestCase):
+    """The tacauth_limit paragraph of "password max-attempts" in manual.xml: which logins the module counts."""
+
+    CONFIG = None
+
+    def limited(self, top="", **kw):
+        directory = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory)
+        d = self.start_daemon('''
+	mavis module = tacauth_limit {
+		directory = "%s"
+		blacklist count = 1
+	}
+''' % directory + Stub.module(childs=(1, 1)) + BACKEND + top + PERMIT, **kw)
+        return d, Stub(d)
+
+    def test_chap_and_mschap_are_not_counted_or_refused(self):
+        d, stub = self.limited("\tchap backend = mavis\n\tms-chap backend = mavis\n")
+        stub.set(users={"bob": {"password": "pw"}}, result={"bob:MSCH": "NAK"})
+        logins = [("CHAP", lambda c: c.chap("bob", "wrong"))]
+        if "crypto" in features():
+            logins.append(("MSCH", lambda c: c.mschap("bob", "pw", version=1)))
+        for _, login in logins * 2:
+            with d.connect() as c:
+                self.assertEqual(login(c).status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", "pw").status_name, "PASS", "a CHAP or MS-CHAP failure was counted")
+        for password, status in (("wrong", "FAIL"), ("pw", "FAIL")):
+            with d.connect() as c:
+                self.assertEqual(c.pap("bob", password).status_name, status)
+        with d.connect() as c:
+            self.assertEqual(c.chap("bob", "pw").status_name, "PASS", "the limit refused a CHAP login")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests() if e["type"] != "INFO"],
+                         [(tactype, "NAK") for tactype, _ in logins] * 2
+                         + [("AUTH", "ACK"), ("AUTH", "NAK"), ("CHAP", "ACK")])
+
+    def test_the_address_separates_counters_only_if_it_is_an_ip_address(self):
+        d, stub = self.limited()
+        stub.set(users={"bob": {"password": "pw"}})
+        for first, second, status in (("192.0.2.1", "192.0.2.2", "PASS"),
+                                      ("00:11:22:33:44:01", "00:11:22:33:44:02", "FAIL")):
+            with d.connect() as c:
+                self.assertEqual(c.pap("bob", "wrong", rem_addr=first).status_name, "FAIL")
+            with d.connect() as c:
+                self.assertEqual(c.pap("bob", "pw", rem_addr=second).status_name, status, second)
+
+    @needs_loopback_net
+    @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
+    def test_radius_calling_station_id_with_a_mac_address_shares_the_counter(self):
+        device = f'\tinclude = "{DICTIONARY}"\n\tdevice radius-nas {{ address = {NAS} radius.key = {SECRET} }}\n'
+        d, stub = self.limited(device, listen={"radius": "protocol = UDP"})
+        stub.set(users={"bob": {"password": "pw"}})
+        calling_station_id = 31
+        with d.radius(SECRET, listener="radius", source=NAS) as client:
+            reply = client.access_request("bob", "wrong", attributes=[(calling_station_id, "00-11-22-33-44-01")],
+                                           message_authenticator=True)
+            self.assertEqual(reply.code_name, "Access-Reject")
+            reply = client.access_request("bob", "pw", attributes=[(calling_station_id, "00-11-22-33-44-02")],
+                                           message_authenticator=True)
+            self.assertEqual(reply.code_name, "Access-Reject", "the address separates the counters")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests() if e["type"] != "INFO"], [("AUTH", "NAK")])
+
+
 class InterimReturn(DaemonTestCase):
     """ "return" in "script interim" keeps the answer away from the module, also when it comes back later.
 

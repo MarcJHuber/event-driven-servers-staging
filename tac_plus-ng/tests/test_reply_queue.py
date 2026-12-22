@@ -144,6 +144,29 @@ class ReplyQueueLimit(DaemonTestCase):
         self.flood(lambda i: tacacs.Packet.acct_request("alice", ["service=shell", "task_id=%d" % i],
                                                         session_id=0x4000 + i).encode(self.KEY))
 
+    def failed_logins(self, count):
+        """count PAP logins with a wrong password in one write on one connection; the connection and the write time."""
+        d = self.start_daemon(POLICY)
+        c = d.connect()
+        self.addCleanup(c.close)
+        c.send_raw(b"".join(tacacs.Packet.authen_start(user="alice", data=b"wrong", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                                       version=tacacs.VERSION_ONE, session_id=0x5000 + i)
+                            .encode(self.KEY) for i in range(count)))
+        return c, time.monotonic()
+
+    def test_64_delayed_replies_on_one_connection(self):
+        # manual.xml, "password max-attempts": each session gets its FAIL after the delay of its own first failure
+        c, sent = self.failed_logins(64)
+        self.assertEqual({tacacs.AuthenReply(c.recv()).status_name for _ in range(64)}, {"FAIL"})
+        elapsed = time.monotonic() - sent
+        self.assertGreaterEqual(elapsed, 0.9, "the replies have no delay")
+        self.assertLess(elapsed, 10.0, "the delays add up")
+
+    def test_65th_delayed_reply_closes_the_connection(self):
+        # manual.xml, "password max-attempts": the daemon closes the connection and drops the queued replies
+        c, _ = self.failed_logins(65)
+        self.assertTrue(c.closed(timeout=CLOSE_TIMEOUT), "a reply came, or the connection stays open")
+
     @needs_loopback_net
     def test_radius_over_tcp_replies(self):
         self.flood(lambda i: radius.Packet(radius.ACCESS_REQUEST, identifier=i % 256,

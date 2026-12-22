@@ -1890,7 +1890,37 @@ Username:</emphasis></screen>
               dialog with a new TACACS+ session or to close the
               (Telnet/SSH/...) session to the user if TACACS+ authentication
               fails.</para>
-            <para>Thid directive can be used at device level, too.</para>
+            <para>This directive can be used at device level, too.</para>
+            <para>After a failed TACACS+ authentication, the daemon sends
+              the next reply of the session later. The delay is 1 second
+              after the first failure in the session, 2 seconds after the
+              second failure, and so on. Thus, with
+              <literal>max-attempts = 3</literal>, the three replies to the
+              wrong passwords in the dialog above come 1, 2 and 3 seconds
+              late.</para>
+            <para>The delay applies to each TACACS+ session by itself. A
+              client that starts many sessions at the same time, on one
+              connection or on many connections, gets the reply of each
+              failed session after 1 second. Thus, the delay does not limit
+              the number of passwords that a client can try in a period of
+              time. One connection can hold a maximum of 64 delayed replies.
+              If a 65th reply must wait, the daemon closes the connection,
+              and the client gets none of the delayed replies of that
+              connection. The daemon does not delay RADIUS replies.</para>
+            <para>To limit the number of failed authentications in a period
+              of time, use the MAVIS module <literal>tacauth_limit</literal>
+              (see the MAVIS documentation). By default, it counts the
+              failures for each user, remote address of the user and realm.
+              The remote address (TACACS+ <literal>rem_addr</literal> or
+              RADIUS Calling-Station-Id) separates the counters only if it
+              is a valid IP address. If it is not, for example if it is a
+              MAC address, all failures of a user in a realm go to one
+              counter. The module counts and refuses only the MAVIS
+              requests of the type <literal>AUTH</literal>, for example
+              ASCII and PAP logins. It does not count or refuse CHAP and
+              MS-CHAP checks. It also does not count the logins that the
+              daemon checks itself, for example with a password in the
+              configuration.</para>
           </listitem>
           <listitem>
             <para><literal>anonymous-enable =</literal> (
