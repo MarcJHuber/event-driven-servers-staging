@@ -248,7 +248,8 @@ int mavis_recv(mavis_ctx *mcx, av_ctx **ac, void *app_ctx)
 static void av_free_value(av_ctx *ac, int av_attribute)
 {
     char *v = ac->arr[av_attribute];
-    if (v && (av_attribute == AV_A_PASSWORD || av_attribute == AV_A_PASSWORD_NEW || av_attribute == AV_A_DBPASSWORD))
+    if (v && (av_attribute == AV_A_PASSWORD || av_attribute == AV_A_PASSWORD_NEW || av_attribute == AV_A_DBPASSWORD
+	      || av_attribute == AV_A_TACPROFILE))
 	memwipe(v, strlen(v));
     Xfree(&ac->arr[av_attribute]);
 }

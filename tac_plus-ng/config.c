@@ -1202,6 +1202,25 @@ static time_t parse_date(struct sym *sym, time_t offset);
 
 static int c7decode(char *);
 
+// A configuration secret stays until the process ends, in pages that core dumps leave out. A secret
+// from back-end text (flag_prohibit_envvar) goes with mem, and mem_destroy() erases it.
+static void *alloc_secret(struct sym *sym, mem_t *mem, size_t len)
+{
+    if (!sym->flag_prohibit_envvar)
+	return mem_alloc_nodump(len);
+    void *p = mem_alloc(mem, len);
+    mem_add_wipe(mem, p, len);
+    return p;
+}
+
+#ifdef WITH_SSL
+static char *strdup_secret(struct sym *sym, mem_t *mem, char *s)
+{
+    size_t len = strlen(s) + 1;
+    return memcpy(alloc_secret(sym, mem, len), s, len);
+}
+#endif
+
 static void parse_key(struct sym *sym, tac_host *host)
 {
     struct tac_key **tk;
@@ -1246,7 +1265,7 @@ static void parse_key(struct sym *sym, tac_host *host)
 #endif
 
     size_t len = strlen(sym->buf);
-    *tk = mem_alloc(host->mem, sizeof(struct tac_key) + len + 1);
+    *tk = alloc_secret(sym, host->mem, sizeof(struct tac_key) + len + 1);
     (*tk)->warn = warn;
     (*tk)->line = sym->line;
     (*tk)->len = len;
@@ -1488,7 +1507,7 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
     switch (sym->code) {
     case S_clear:
 	sym_get_secret(sym);
-	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
+	str_set(&host->tls_psk_key->key, strdup_secret(sym, host->mem, sym->buf), 0);
 	psk_check_length(sym, host->tls_psk_key->key.len);
 	sym_get(sym);
 	return;
@@ -1496,35 +1515,36 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
 	sym_get_secret(sym);
 	if (c7decode(sym->buf))
 	    parse_error(sym, "type 7 psk is malformed");
-	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
+	str_set(&host->tls_psk_key->key, strdup_secret(sym, host->mem, sym->buf), 0);
 	psk_check_length(sym, host->tls_psk_key->key.len);
 	sym_get(sym);
 	return;
     case S_6:
 	sym->noescape = 1;
 	sym_get_secret(sym);
-	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
+	str_set(&host->tls_psk_key->key, strdup_secret(sym, host->mem, sym->buf), 0);
 	decrypt_add(sym, host, TYPE6_PSK, S_6, host->tls_psk_key);
 	sym->noescape = 0;
 	sym_get(sym);
 	return;
     case S_tacng:
 	sym_get_secret(sym);
-	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
+	str_set(&host->tls_psk_key->key, strdup_secret(sym, host->mem, sym->buf), 0);
 	decrypt_add(sym, host, TYPE6_PSK, S_tacng, host->tls_psk_key);
 	sym_get(sym);
 	return;
     case S_base64:{
 	    sym_get_secret(sym);
 	    size_t len = strlen(sym->buf);
-	    size_t buflen = len * 3 / 4 + 1;
-	    char buf[buflen];
+	    size_t bufsize = len * 3 / 4 + 1, buflen = bufsize;
+	    char buf[bufsize];
 	    if (base64dec(sym->buf, len, buf, &buflen))
 		parse_error(sym, "Base64 PSK is malformed");
 	    psk_check_length(sym, buflen);
-	    host->tls_psk_key->key.txt = mem_alloc(host->mem, buflen);
+	    host->tls_psk_key->key.txt = alloc_secret(sym, host->mem, buflen);
 	    host->tls_psk_key->key.len = buflen;
 	    memcpy(host->tls_psk_key->key.txt, buf, buflen);
+	    memwipe(buf, bufsize);
 	    sym_get(sym);
 	    return;
 	}
@@ -1546,7 +1566,7 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
     if (l & 1)
 	parse_error(sym, "Illegal hex sequence (odd number of characters)");
     l >>= 1;
-    host->tls_psk_key->key.txt = mem_alloc(host->mem, l);
+    host->tls_psk_key->key.txt = alloc_secret(sym, host->mem, l);
     psk_check_length(sym, l);
     host->tls_psk_key->key.len = l;
     for (size_t i = 0; i < l; i++) {
@@ -3989,7 +4009,9 @@ int parse_user_profile_fmt(struct sym *sym, tac_user *user, char *fmt, ...)
     sym->in = sym->tin = s;
     sym->len = sym->tlen = n;	// without the terminating NUL: sym_getchar() refuses a NUL
     int res = parse_user_profile(sym, user);
+    memwipe(s, (size_t) n);	// a profile can hold passwords, also in the last token in sym->buf
     free(s);
+    memwipe(sym->buf, sizeof(sym->buf));
     return res;
 }
 
@@ -4141,7 +4163,7 @@ static struct pwdat *parse_pw(struct sym *sym, mem_t *mem, int cry, tac_host *de
 	parse_error(sym, "type 7 password is malformed");
 
     size_t sb_len = strlen(sym->buf);
-    struct pwdat *pp = mem_alloc(mem, sizeof(struct pwdat) + sb_len);
+    struct pwdat *pp = alloc_secret(sym, mem, sizeof(struct pwdat) + sb_len);
     pp->type = sc;
     memcpy(pp->value, sym->buf, sb_len);
 #ifdef WITH_SSL
@@ -5772,13 +5794,13 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
     case S_type6key:
 	sym_get(sym);
 	parse_secret(sym, S_equal);
-	host->type6key = mem_strdup(host->mem, sym->buf);
+	host->type6key = strdup_secret(sym, host->mem, sym->buf);
 	sym_get(sym);
 	break;
     case S_tacngkey:
 	sym_get(sym);
 	parse_secret(sym, S_equal);
-	host->tacngkey = mem_strdup(host->mem, sym->buf);
+	host->tacngkey = strdup_secret(sym, host->mem, sym->buf);
 	sym_get(sym);
 	break;
 #endif

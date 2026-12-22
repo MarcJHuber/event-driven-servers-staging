@@ -11,6 +11,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sysexits.h>
+#include <errno.h>
+#include <unistd.h>
+#include <sys/mman.h>
+
+#if !defined(MADV_DONTDUMP) && defined(MADV_NOCORE)
+#define MADV_DONTDUMP MADV_NOCORE	// FreeBSD, DragonFly
+#endif
+#ifndef MAP_CONCEAL		// OpenBSD
+#define MAP_CONCEAL 0
+#endif
 #include "misc/memops.h"
 #include "mavis/log.h"
 
@@ -345,6 +355,53 @@ void mem_add_free(mem_t * m, void (*freefun)(void *), void *p)
 	m->arr[m->arr_count].p = p;
 	m->arr_count++;
     }
+}
+
+struct wipe_span {
+    void *p;
+    size_t len;
+};
+
+static void wipe_span(void *p)
+{
+    struct wipe_span *w = p;
+    memwipe(w->p, w->len);
+}
+
+void mem_add_wipe(mem_t * m, void *p, size_t len)
+{
+    if (!m)
+	return;
+    struct wipe_span *w = mem_alloc(m, sizeof(struct wipe_span));
+    w->p = p;
+    w->len = len;
+    mem_add_free(m, wipe_span, w);
+}
+
+// pages that core dumps leave out (Linux, FreeBSD, DragonFly, OpenBSD), for data that the process keeps until it ends: never freed
+void *mem_alloc_nodump(size_t len)
+{
+    static u_char *next, *end;
+    len = (len + 15) & ~(size_t) 15;
+    if (!next || (size_t) (end - next) < len) {
+	size_t chunk = 16 * (size_t) sysconf(_SC_PAGESIZE);
+	size_t n = (len + chunk - 1) / chunk * chunk;
+	next = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_CONCEAL, -1, 0);
+	if (next == MAP_FAILED) {
+	    logerr("mmap (%s:%d)", __FILE__, __LINE__);
+	    exit(EX_OSERR);
+	}
+#ifdef MADV_DONTDUMP
+	if (madvise(next, n, MADV_DONTDUMP)) {
+	    logerr("madvise (%s:%d)", __FILE__, __LINE__);
+	    exit(EX_OSERR);
+	}
+#endif
+	end = next + n;
+    }
+    void *p = next;
+    next += len;
+    return p;
 }
 
 void *mem_attach(mem_t * m, void *p)
