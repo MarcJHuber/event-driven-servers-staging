@@ -17,12 +17,15 @@
  *   fail-sendto-N: each sendto() to IP port N fails with EACCES and creates "sendto-failed"
  *   fail-rename-taint: while it exists, renameat() to a name that ends in ".t" (a tacinfo_cache taint file) fails with
  *       ENOSPC; if the file holds a directory path, only for a directory descriptor of that path
+ *   fail-entropy: while it exists, getentropy() fails with ENOSYS (no getrandom() in the kernel) and open() of
+ *       /dev/urandom fails with ENOENT (no /dev, as in a chroot); the hook writes the pid to "entropy-failed"
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -285,3 +288,61 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpat
     }
     return real(olddirfd, oldpath, newdirfd, newpath);
 }
+
+static int no_entropy(void)
+{
+    if (!armed("fail-entropy", NULL, 0))
+	return 0;
+    char pid[32];
+    snprintf(pid, sizeof(pid), "%d", (int) getpid());
+    create(getenv("TACTEST_SPAWND_HOOK"), "entropy-failed", pid, 1);
+    return 1;
+}
+
+int getentropy(void *buf, size_t len)
+{
+    static int (*real)(void *, size_t);
+    if (!real)
+	real = (int (*)(void *, size_t)) dlsym(RTLD_NEXT, "getentropy");
+    if (no_entropy() || !real) {
+	errno = ENOSYS;
+	return -1;
+    }
+    return real(buf, len);
+}
+
+static int open_hooked(const char *name, const char *path, int flags, va_list ap)
+{
+    int (*real)(const char *, int, ...) = (int (*)(const char *, int, ...)) dlsym(RTLD_NEXT, name);
+    mode_t mode = (flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE ? (mode_t) va_arg(ap, int) : 0;
+    if (!strcmp(path, "/dev/urandom") && no_entropy()) {
+	errno = ENOENT;
+	return -1;
+    }
+    if (!real) {
+	errno = ENOSYS;
+	return -1;
+    }
+    return real(path, flags, mode);
+}
+
+int open(const char *path, int flags, ...)
+{
+    va_list ap;
+    va_start(ap, flags);
+    int fd = open_hooked("open", path, flags, ap);
+    va_end(ap);
+    return fd;
+}
+
+#ifdef __GLIBC__
+// -D_FILE_OFFSET_BITS=64 makes open() of the daemon a call of open64()
+int open64(const char *path, int flags, ...)
+{
+    va_list ap;
+    va_start(ap, flags);
+    int fd = open_hooked("open64", path, flags, ap);
+    va_end(ap);
+    return fd;
+}
+#endif

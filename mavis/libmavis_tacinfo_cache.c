@@ -486,11 +486,13 @@ static int taint_write(mavis_ctx *mcx, char *taint)
 {
     if (mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, taint, 1))
 	return -1;
-    uint32_t r[TAINT_GEN_LEN / 8];
-    for (size_t i = 0; i < TAINT_GEN_LEN / 8; i++)
-	r[i] = arc4random();
+    u_char r[TAINT_GEN_LEN / 2];
+    if (random_bytes(r, sizeof(r))) {
+	logerr("module %s: no random bytes for %s/%s", MAVIS_name, mcx->hashdir, taint);
+	return -1;
+    }
     char gen[TAINT_GEN_LEN + 1];
-    tohex((u_char *) r, sizeof(r), gen);
+    tohex(r, sizeof(r), gen);
     // "xx/<hash>-<generation>": a new name for each write, so a write of another process does not use it
     char tmp[TAINT_NAME_SIZE + TAINT_GEN_LEN];
     snprintf(tmp, sizeof(tmp), "%.35s-%s", taint, gen);

@@ -7301,7 +7301,7 @@ class TacinfoCacheUserTaint(DaemonTestCase):
                                            + Stub.module(childs=childs) + BACKEND + SHELL_BY_GROUP)
 
     def hook(self):
-        """tactest/spawnd_hook.c in the daemon: "fail-rename-taint" fails each taint file write."""
+        """tactest/spawnd_hook.c in the daemon: "fail-rename-taint" fails each taint file write, "fail-entropy" each random value."""
         from test_radius_udp_queue import SpawndHook
         return SpawndHook(self)
 
@@ -7427,6 +7427,16 @@ class TacinfoCacheUserTaint(DaemonTestCase):
     def test_taint_file_that_the_module_cannot_write(self):
         """No cache for the user while the module cannot write the taint file; a later write ends this."""
         self.no_taint_write("fail-rename-taint")
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_no_random_value_for_the_taint_file(self):
+        """No random bytes for a new generation: the worker gives the answer, and the user gets no cache, as for a failed write.
+
+        On a C library without arc4random() (musl, glibc before 2.36), the fallback in misc/sysconf.h stopped the
+        process when getentropy() and /dev/urandom gave no bytes.
+        """
+        hook = self.no_taint_write("fail-entropy")
+        self.assertTrue(os.path.exists(hook.path("entropy-failed")), "the module did not ask for random bytes")
 
     def no_taint_write(self, fault):
         cache = self.cache_dir()

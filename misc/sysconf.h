@@ -469,6 +469,31 @@
 #define LOG_PRIMASK 0x07
 #endif
 /*******************************************************************************
+ * random_bytes(): len (at most 256) random bytes from the kernel; 0, or -1 if there are none
+ */
+#if defined(__ANY_BSD__)
+# include <stdlib.h>
+/* arc4random_buf() of the BSDs gets its seed with a system call, without a file descriptor */
+# define random_bytes(buf, len) (arc4random_buf((buf), (len)), 0)
+#else
+# include <stddef.h>
+# include <fcntl.h>
+# include <unistd.h>
+static inline int random_bytes(void *buf, size_t len)
+{
+# if !defined(__GLIBC__) || __GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 25)
+    if (!getentropy(buf, len))
+	return 0;
+# endif
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+	return -1;
+    ssize_t n = read(fd, buf, len);
+    close(fd);
+    return n == (ssize_t) len ? 0 : -1;
+}
+#endif
+/*******************************************************************************
  * arc4random() / arc4random_uniform()
  */
 #if defined(__ANY_BSD__) || \
@@ -479,23 +504,12 @@
  * random() is not an option: nobody seeds it, so every process draws the same sequence. */
 # include <stdint.h>
 # include <stdlib.h>
-# include <fcntl.h>
-# include <unistd.h>
 static inline uint32_t arc4random(void)
 {
     uint32_t r;
-# if !defined(__GLIBC__) || __GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 25)
-    if (!getentropy(&r, sizeof(r)))
-	return r;
-# endif
-    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    if (fd > -1) {
-	ssize_t len = read(fd, &r, sizeof(r));
-	close(fd);
-	if (len == (ssize_t) sizeof(r))
-	    return r;
-    }
-    abort();			/* no random bytes at all: don't make up predictable ones */
+    if (random_bytes(&r, sizeof(r)))
+	abort();		/* no random bytes at all: don't make up predictable ones */
+    return r;
 }
 
 /* Uniform in [0, n): reject the values below 2^32 mod n, as the BSD implementation does. */
