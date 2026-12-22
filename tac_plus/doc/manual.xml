@@ -563,6 +563,7 @@ host = router.example.com {
             </para>
             <para>Dump cores to <emphasis>directory</emphasis>. You really
             shouldn't need this.</para>
+            <para>On Linux, without <literal>coredump directory</literal>, the daemon processes clear their dumpable flag (<literal>prctl(PR_SET_DUMPABLE)</literal>) after they read the configuration. Then the kernel writes no core file for them, and only a process with <literal>CAP_SYS_PTRACE</literal> can read their memory or attach a debugger. With <literal>coredump directory</literal>, the processes keep the dumpable flag that the kernel set.</para>
           </listitem>
           <listitem>
             <para><literal>accept haproxy =</literal> ( 

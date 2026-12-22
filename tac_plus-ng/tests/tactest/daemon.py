@@ -464,6 +464,16 @@ def proc_stat(pid):
     return fields[0], int(fields[1]), int(fields[19]), int(fields[3])
 
 
+def proc_name(pid):
+    """The name of the program of pid (comm in /proc/<pid>/stat, 15 characters at most), or None if pid is gone."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            data = f.read()
+    except OSError:
+        return None
+    return data[data.index("(") + 1:data.rindex(")")]
+
+
 def process_title(pid):
     """The process title (/proc/<pid>/cmdline): b"" after the end of the process."""
     try:
@@ -571,8 +581,12 @@ def tcp_fds(pid):
     out = []
     try:
         fds = os.listdir("/proc/%d/fd" % pid)
-    except OSError:
+    except FileNotFoundError:   # pid is gone
         return out
+    except PermissionError:     # a zombie, or a process that is not dumpable: only the zombie has no fds
+        if (proc_stat(pid) or ("X",))[0] in ("Z", "X"):
+            return out
+        raise
     for fd in fds:
         try:
             target = os.readlink("/proc/%d/fd/%s" % (pid, fd))
@@ -824,7 +838,8 @@ def alive(pid, starttime=None):
 class Daemon:
     def __init__(self, body="", name="daemon", key=config.KEY, address="127.0.0.1",
                  spawnd="", top="", template=config.BASE, suppressions=SUPPRESSIONS, udp=False, listen=None,
-                 program="tac_plus-ng", debug=None, inherit=None, pass_fds=(), env=None, preexec_fn=None):
+                 program="tac_plus-ng", debug=None, inherit=None, pass_fds=(), env=None, preexec_fn=None,
+                 coredump=True):
         """program: the daemon in sbin, tac_plus-ng or tac_plus (with template=config.TAC_PLUS).
 
         udp: also listen for RADIUS on a UDP port (udp_port) of the same address.
@@ -842,6 +857,9 @@ class Daemon:
         pass_fds: more fds that spawnd gets open, as from a shell redirect or a service manager.
 
         env: more environment variables for spawnd; preexec_fn: runs in the child before spawnd starts.
+
+        coredump: add "coredump directory" (the scratch directory), which keeps spawnd and the workers dumpable.
+        The crash detectors and many tests read /proc/<pid>/fd, which a process that is not dumpable hides.
         """
         self.body, self.key, self.address = body, key, address
         self.debug = debug
@@ -856,6 +874,7 @@ class Daemon:
         self.suppressions = suppressions
         self.spawnd, self.top, self.template = spawnd, top, template
         self.program = program
+        self.coredump = coredump
         self.generation = 0
         self.tmp = scratch_dir(name)
         self.cfg = os.path.join(self.tmp, program + ".cfg")
@@ -873,8 +892,11 @@ class Daemon:
             spawnd += "\tlisten { address = %s port = %d protocol = UDP }\n" % (self.address, self.udp_port)
         for name, options in self.listen.items():
             spawnd += "\tlisten { address = %s port = %d %s }\n" % (self.address, self.ports[name], options)
-        return config.render(self.template, tmp=self.tmp, address=self.address, port=self.port, key=self.key,
+        text = config.render(self.template, tmp=self.tmp, address=self.address, port=self.port, key=self.key,
                              generation=self.generation, spawnd=spawnd, top=self.top, body=self.body)
+        if self.coredump:   # before the "id = " sections: a process stops to read after its own section
+            text = 'coredump directory = "%s"\n' % self.tmp + text
+        return text
 
     def write_config(self):
         tmp = self.cfg + ".new"
@@ -976,14 +998,18 @@ class Daemon:
     def _listening(self):
         # not just "something accepts on the port": the port may belong to someone else
         if LINUX:
-            return (self.port, TCP_LISTEN) in tcp_fds(self.pid)
-        try:
-            if (self.address, self.port) not in listen_addresses(self.pid):
-                return False
-        except subprocess.CalledProcessError:
-            if self.proc.poll() is not None:
-                return False    # spawnd exited: _wait_ready() takes its exit code
-            raise
+            try:
+                return (self.port, TCP_LISTEN) in tcp_fds(self.pid)
+            except PermissionError:     # coredump=False: spawnd is not dumpable; connect as on other systems
+                pass
+        else:
+            try:
+                if (self.address, self.port) not in listen_addresses(self.pid):
+                    return False
+            except subprocess.CalledProcessError:
+                if self.proc.poll() is not None:
+                    return False    # spawnd exited: _wait_ready() takes its exit code
+                raise
         # spawnd binds before it listens, and OpenBSD fstat shows no difference: connect too
         with socket.socket(socket.AF_INET6 if ":" in self.address else socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(1)
@@ -1109,16 +1135,9 @@ class Daemon:
         """
         if not LINUX or self.proc is None:
             return {}
-        exe = os.path.realpath(binary(self.program))
-        out = {}
-        for pid, st in children(self.pid).items():
-            if st[0] not in ("Z", "X"):
-                try:
-                    if os.path.realpath("/proc/%d/exe" % pid) == exe:
-                        out[pid] = st[2]
-                except OSError:
-                    pass
-        return out
+        # the process name, not /proc/<pid>/exe: a process that is not dumpable gives no access to its exe link
+        name = os.path.basename(os.path.realpath(binary(self.program)))[:15]
+        return {pid: st[2] for pid, st in children(self.pid).items() if st[0] not in ("Z", "X") and proc_name(pid) == name}
 
     def users(self, pid=None):
         """The users that spawnd, or the worker pid, counts: "N connections" of the process title (Linux).
