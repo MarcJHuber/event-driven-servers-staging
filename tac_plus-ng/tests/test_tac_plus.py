@@ -879,6 +879,16 @@ class RegexMatchError(TacPlusTestCase):
 			}
 		}
 	}
+	user = gina {
+		service = shell {
+			message deny = "Denied"
+			script = {
+				message = "Noted"
+				if (cmd =~ /^debug (a+)+$$/) deny
+				permit
+			}
+		}
+	}
 	user = frank {
 		member = staff
 		service = shell {
@@ -934,6 +944,13 @@ class RegexMatchError(TacPlusTestCase):
         r = self.connect().ascii_login("carol", "carolpw", port="tty0")
         self.assertEqual(r.status_name, "PASS", r.statuses)
         self.assertIn("Welcome", r.server_msg)
+
+    def test_script_message_before_the_match_error(self):
+        """The FAIL has the deny message of the service, not the message of the script before the error."""
+        r = self.connect().author("gina", ["service=shell", "cmd=debug", "cmd-arg=" + BACKTRACK])
+        self.assertEqual((r.status_name, r.server_msg), ("FAIL", "Denied"), r)
+        r = self.connect().author("gina", ["service=shell", "cmd=debug", "cmd-arg=all"])
+        self.assertEqual((r.status_name, r.server_msg), ("PASS_ADD", "Noted"), r)
 
     def test_later_script_sets_no_context(self):
         """After a match error, the script of a group that runs later sets no context either."""

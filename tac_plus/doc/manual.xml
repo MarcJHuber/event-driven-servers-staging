@@ -3401,9 +3401,11 @@ aaa authentication login default group tacacs+ local</screen>
           byte that is not part of a UTF-8 character. After a match error, a
           script denies, and no more statement of a script runs for the
           request (for example, no <literal>context</literal> is set). The
-          FAIL reply has no message or banner of a successful request, and
-          tac_plus sends no password change to MAVIS. tac_plus logs the
-          error.</para>
+          FAIL reply has no message or banner of a successful request. A
+          denied command gets the <literal>message deny</literal> text, not
+          a script <literal>message</literal> from before the error. After a
+          match error before the password change request, tac_plus sends no
+          password change to MAVIS. tac_plus logs the error.</para>
           <para>The following configuration example permits user Fred to run
           the following commands:</para>
           <screen xml:space="preserve">telnet 131.108.13.<emphasis>any_number</emphasis>
