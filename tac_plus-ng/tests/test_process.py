@@ -39,6 +39,7 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -188,8 +189,10 @@ class ConnectionTimeouts(DaemonTestCase):
     did not inherit fragment timeout and stateless timeout (-1, so
     expired at the first check). A TCP connection that never sent a byte
     had no idle time yet (last_io 0), so the first check closed it,
-    whatever the connection timeout. All connections start together, the
-    test waits past the first check and looks at each of them.
+    whatever the connection timeout. Each byte of a partial packet set the
+    time of the fragment timeout again, so a packet that got one byte per
+    second never expired. All connections start together, the test waits
+    past the first check and looks at each of them.
     """
 
     UDP = True
@@ -242,6 +245,17 @@ class ConnectionTimeouts(DaemonTestCase):
         c.send_raw(c._wire(Packet.authen_start(user="alice"))[:length])
         return c
 
+    def drip_tacacs(self, source):
+        c = self.connect(source=source)
+        c.send_raw(struct.pack("!BBBBII", 0xc0, 1, 1, 0, 1, 0xffff))    # the header of a long packet
+        return c
+
+    def drip_radius(self, source):
+        r = self.radius("radsecret", tcp=True, source=source)
+        self.assertEqual(r.access_request("alice", "alicepw", message_authenticator=True).code_name, "Access-Accept")
+        r.send_raw(struct.pack("!BBH16x", radius.ACCESS_REQUEST, 2, 4096))    # the header of a long second packet
+        return r
+
     def udp(self, source):
         r = self.radius("radsecret", source=source)
         r.access_request("alice", "alicepw", message_authenticator=True)
@@ -265,15 +279,30 @@ class ConnectionTimeouts(DaemonTestCase):
             "udp, connection timeout 5": (self.udp("127.0.0.2"), False),
             "udp, stateless timeout 5": (self.udp("127.0.0.3"), True),
         }
+        # the packets get one byte per second, so last_io stays new
+        drip = {
+            "tacacs, one byte per second, fragment timeout 2": (self.drip_tacacs("127.0.0.3"), True),
+            "radius/tcp, one byte per second, fragment timeout 2": (self.drip_radius("127.0.0.3"), True),
+        }
         # the busy connection comes last, so its first check cannot fall within the setup
         busy = self.complete("127.0.0.2")
         tcp["busy, connection timeout 5"] = (busy, False)
         setup_done = time.monotonic()
 
-        want = {name: closed for name, (_, closed) in list(tcp.items()) + list(udp.items())}
+        want = {name: closed for name, (_, closed) in list(tcp.items()) + list(udp.items()) + list(drip.items())}
+
+        def peer_closed(sock):
+            sock.settimeout(0.05)
+            try:
+                return sock.recv(1, socket.MSG_PEEK) == b""
+            except TimeoutError:
+                return False
+            except ConnectionResetError:
+                return True
 
         def observe():
             got = {name: c.closed(timeout=0.05) for name, (c, _) in tcp.items()}
+            got.update({name: peer_closed(c.sock) for name, (c, _) in drip.items()})
             log = self.daemon.read_log("connection", log_offset)
             for name, (r, _) in udp.items():
                 got[name] = "CONN-STOP %s %d" % r.sock.getsockname()[:2] in log
@@ -283,6 +312,11 @@ class ConnectionTimeouts(DaemonTestCase):
         deadline, settled = setup_done + self.PERIODIC + 60, None
         while time.monotonic() < deadline and (settled is None or time.monotonic() < max(settled, setup_done + self.PERIODIC) + 5):
             self.assertEqual(busy.pap("alice", "alicepw").status_name, "PASS")
+            for c, _ in drip.values():
+                try:
+                    c.send_raw(b"\0")
+                except (BrokenPipeError, ConnectionResetError):     # closed by the daemon
+                    pass
             got, log = observe()
             if settled is None and all(got[name] for name, closed in want.items() if closed):
                 settled = time.monotonic()

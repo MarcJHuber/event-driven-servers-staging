@@ -817,6 +817,7 @@ struct context {
     ssize_t hdroff;
     struct tac_key *key;
     time_t last_io;
+    time_t pak_start;		/* first byte of the partial packet (hdroff > 0) */
     time_t eap_hold_until;	/* keep this context open for its EAP sessions */
     struct radius_data *radius_data;
 #ifdef WITH_SSL
