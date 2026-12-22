@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: a86a7b193db881f9c60f3a4ba94ab6695c303468 $
+   $Id: 912babd5d8a5370c264dd918eea6ecf9dea5baa9 $
      __________________________________________________________
 
    Table of Contents
@@ -4714,6 +4714,14 @@ ag = accounting }
 
    No syntax checking is done for the data argument. If you mess
    up on that then the device will likely reject the connection.
+
+   The daemon sends each entry of data as one Cisco AV pair
+   <prefix>#<n>=<entry>. The number n starts at 1. Comment lines
+   and empty lines do not get a number. The value of an AV pair
+   can have a maximum of 247 bytes. The daemon does not divide an
+   entry into two AV pairs: a configuration with a longer entry is
+   an error. If a dACL from MAVIS has a longer entry, the daemon
+   logs an error and does not use that dACL.
      __________________________________________________________
 
 6.3. RADIUS Call-Check
