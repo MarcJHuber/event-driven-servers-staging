@@ -1,20 +1,43 @@
-"""A client that does not read its replies: past the limit of queued replies the daemon drops the connection.
+"""The output queue of a TCP connection: its limit, and a burst of requests below the kernel buffers.
 
-The daemon finds the full queue while it still handles a request, so it must not free the connection there.
-A crash is invisible to the client (spawnd starts a new worker); the crash detectors that run after every
-test (tactest/detect.py) find it.
+ReplyQueueLimit: a client that does not read its replies. Past the limit of queued replies the daemon drops the
+connection. The daemon finds the full queue while it still handles a request, so it must not free the connection
+there. A crash is invisible to the client (spawnd starts a new worker); the crash detectors that run after every test
+(tactest/detect.py) find it.
+
+The queue grows only while the kernel buffers of the connection are full. On loopback the send buffer of the daemon
+grows to several MB, so these tests run in a user and network namespace of their own: Namespace runs this module again
+under "unshare --user --net --map-root-user" with TACTEST_REPLY_QUEUE_NETNS set and a small tcp_wmem, and only there
+the ReplyQueueLimit tests load (load_tests). The client has a small receive buffer and a large send buffer: it sends
+far ahead of the daemon, so its requests do not wait for the acknowledgements of the daemon.
+
+BurstWithReplies: a client that sends more requests than the queue limit in one burst, and then reads its replies.
 """
 
 import os
+import shutil
 import socket
 import struct
+import subprocess
+import sys
 import time
+import unittest
 
-from tactest import SOURCE, DaemonTestCase, needs_loopback_net, radius, tacacs
+from tactest import LINUX, SOURCE, DaemonTestCase, needs_loopback_net, radius, tacacs
+
+NETNS = "TACTEST_REPLY_QUEUE_NETNS"
+UNSHARE = ["unshare", "--user", "--net", "--map-root-user"]
+# min, default and max of the send buffer of each TCP socket; a small tcp_rmem makes the daemon drop requests
+TCP_WMEM = "4096 4096 4096"
+INNER_TIMEOUT = 300
+# __name__ is __main__ when the file runs directly
+MODULE = os.path.splitext(os.path.basename(__file__))[0]
 
 SECRET = "radsecret"
 POLICY = """
 	include = "%s"
+	debug redirect = "$tmp/report.log"
+	debug = 1
 	device radius-nas {
 		address = 127.0.0.6
 		key = tactest
@@ -28,60 +51,142 @@ POLICY = """
 		rule { script { permit } }
 	}
 """ % (os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg"), SECRET)
-REQUESTS = 400          # far more than the queue limit
-CLOSE_TIMEOUT = 10.0
+# the longest flood; the requests that the send buffer of the client holds are not yet read by the daemon
+FLOOD_TIME = 20.0
+BURST = 200             # more than the queue limit
+TIMEOUT = 10.0
+
+# in the namespace: lo up, then the small send buffers; sh gets the command as "$@"
+NETWORK = 'ip link set lo up && echo "%s" > /proc/sys/net/ipv4/tcp_wmem && exec "$@"' % TCP_WMEM
+
+
+def namespace_problem():
+    """Why no network namespace with small TCP buffers can be made here, or None."""
+    if not LINUX:
+        return "Linux only"
+    for tool in ("unshare", "ip"):
+        if not shutil.which(tool):
+            return "no %s command" % tool
+    p = subprocess.run(UNSHARE + ["sh", "-c", NETWORK, "sh", "true"], stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=30, check=False)
+    if p.returncode:
+        return "no network namespace with TCP buffers of its own: " + p.stdout.decode("utf-8", "replace").strip()
+    return None
+
+
+class Namespace(unittest.TestCase):
+    patterns = ()
+
+    def test_reply_queue_tests_in_a_network_namespace(self):
+        problem = namespace_problem()
+        if problem:
+            self.skipTest(problem)
+        selection = [arg for pattern in self.patterns for arg in ("-k", pattern)]
+        p = subprocess.run(UNSHARE + ["sh", "-c", NETWORK, "sh", sys.executable, "-m", "unittest", "-v", *selection,
+                                      MODULE],
+                           cwd=os.path.dirname(os.path.abspath(__file__)), env=dict(os.environ, **{NETNS: "1"}),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=INNER_TIMEOUT, check=False)
+        out = p.stdout.decode("utf-8", "replace")
+        self.assertEqual(p.returncode, 0, "reply queue tests in the namespace failed:\n" + out)
+        self.assertRegex(out, r"\nRan [1-9]", out)
+        self.assertNotIn(" ... skipped ", out, out)
 
 
 class ReplyQueueLimit(DaemonTestCase):
+    # Pytest selects these cases, then runs them together inside the namespace.
+    namespace_runner = Namespace
     CONFIG = None
 
-    def flood(self, packets, source=None):
-        """Send the packets on one connection without a read, then read until the daemon closes it."""
+    def flood(self, packet, source=None, log=None):
+        """Send packet(0), packet(1) ... on one connection without a read, until the daemon closes it."""
         d = self.start_daemon(POLICY)
         s = socket.socket()
-        # a small receive buffer: the replies stay in the queue of the daemon
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)     # Linux caps it at 2 * net.core.wmem_max
         if source:
             s.bind((source, 0))
-        s.settimeout(CLOSE_TIMEOUT)
+        s.settimeout(TIMEOUT)
         s.connect(d.addr)
         with s:
+            sent = 0
+            deadline = time.monotonic() + FLOOD_TIME
             try:
-                for p in packets:
-                    s.sendall(p)
-            except ConnectionError:
-                pass        # the daemon closed the connection before the last request
-            deadline = time.monotonic() + CLOSE_TIMEOUT
-            try:
-                while s.recv(65536):
-                    self.assertLess(time.monotonic(), deadline, "the daemon kept the connection open")
+                while time.monotonic() < deadline:
+                    s.sendall(packet(sent))
+                    sent += 1
             except ConnectionError:
                 pass
+            else:
+                self.fail("the daemon kept the connection of a client that reads no reply for %.0f s, %d requests"
+                          % (FLOOD_TIME, sent))
+        if log:
+            self.wait_log("report", log, daemon=d)
         # the worker still serves other clients
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
 
     def test_authentication_errors_without_a_key(self):
         # a packet that no key decrypts gets an "Illegal packet" reply
-        self.flood(b"\xc0\x01\x01\x00" + struct.pack("!I", 0x1000 + i) + b"\x00\x00\x00\x01\x00"
-                   for i in range(REQUESTS))
+        self.flood(lambda i: b"\xc0\x01\x01\x00" + struct.pack("!I", 0x1000 + i) + b"\x00\x00\x00\x01\x00")
 
     def test_delayed_authentication_failures(self):
         # a failed login delays its reply: the delayed queue fills without a write
-        self.flood(tacacs.Packet.authen_start(user="alice", data=b"wrong", authen_type=tacacs.AUTHEN_TYPE_PAP,
-                                              version=tacacs.VERSION_ONE, session_id=0x2000 + i).encode(self.KEY)
-                   for i in range(REQUESTS))
+        self.flood(lambda i: tacacs.Packet.authen_start(user="alice", data=b"wrong", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                                        version=tacacs.VERSION_ONE, session_id=0x2000 + i)
+                   .encode(self.KEY))
 
     def test_authorization_replies(self):
-        self.flood(tacacs.Packet.author_request("alice", ["service=shell", "cmd="], session_id=0x3000 + i)
-                   .encode(self.KEY) for i in range(REQUESTS))
+        self.flood(lambda i: tacacs.Packet.author_request("alice", ["service=shell", "cmd="], session_id=0x3000 + i)
+                   .encode(self.KEY))
 
     def test_accounting_replies(self):
-        self.flood(tacacs.Packet.acct_request("alice", ["service=shell", "task_id=%d" % i], session_id=0x4000 + i)
-                   .encode(self.KEY) for i in range(REQUESTS))
+        self.flood(lambda i: tacacs.Packet.acct_request("alice", ["service=shell", "task_id=%d" % i],
+                                                        session_id=0x4000 + i).encode(self.KEY))
 
     @needs_loopback_net
     def test_radius_over_tcp_replies(self):
-        self.flood((radius.Packet(radius.ACCESS_REQUEST, identifier=i % 256,
-                                  attributes=[(radius.USER_NAME, b"alice")])
-                    .encode(SECRET, message_authenticator=True) for i in range(REQUESTS)), source="127.0.0.6")
+        self.flood(lambda i: radius.Packet(radius.ACCESS_REQUEST, identifier=i % 256,
+                                           attributes=[(radius.USER_NAME, b"alice")])
+                   .encode(SECRET, message_authenticator=True), source="127.0.0.6", log="output queue full")
+
+
+class BurstWithReplies(DaemonTestCase):
+    """The requests of the burst keep the connection readable until the worker read the last one.
+
+    The worker must send the replies meanwhile, else its output queue gets full and it closes the connection.
+    """
+
+    CONFIG = POLICY
+
+    def test_authorization_burst(self):
+        c = self.connect()
+        c.sock.sendall(b"".join(tacacs.Packet.author_request("alice", ["service=shell", "cmd="], session_id=0x5000 + i)
+                                .encode(self.KEY) for i in range(BURST)))
+        self.assertEqual([c.recv().session_id for _ in range(BURST)], [0x5000 + i for i in range(BURST)])
+
+    @needs_loopback_net
+    def test_radius_over_tcp_burst(self):
+        c = self.radius(SECRET, tcp=True, source="127.0.0.6", timeout=TIMEOUT)
+        requests = [radius.Packet(radius.ACCESS_REQUEST, identifier=i, attributes=[(radius.USER_NAME, b"alice")])
+                    for i in range(BURST)]
+        c.sock.sendall(b"".join(r.encode(SECRET, message_authenticator=True) for r in requests))
+        self.assertEqual([radius.Packet.decode(c.recv_raw()).identifier for _ in range(BURST)], list(range(BURST)))
+
+
+def load_tests(loader, tests, pattern):
+    """ReplyQueueLimit only in the namespace; outside it, the test that runs the selected ones there."""
+    if os.environ.get(NETNS):
+        return loader.loadTestsFromTestCase(ReplyQueueLimit)
+    suite = loader.loadTestsFromTestCase(BurstWithReplies)
+    test = Namespace("test_reply_queue_tests_in_a_network_namespace")
+    if loader.testNamePatterns and loader.getTestCaseNames(ReplyQueueLimit):
+        test.patterns = loader.testNamePatterns
+    elif loader.testNamePatterns and not loader.getTestCaseNames(Namespace):
+        return suite
+    suite.addTest(test)
+    return suite
+
+
+if __name__ == "__main__":
+    unittest.main()
