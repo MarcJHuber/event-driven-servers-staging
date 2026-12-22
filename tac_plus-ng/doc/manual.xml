@@ -5736,6 +5736,9 @@ mavis module external {
         A dACL of the configuration with the same name in the session realm takes precedence over the MAVIS answer.
         The MAVIS answer does not change the dACLs of a parent realm.</para>
       <para>No syntax checking is done for the <literal>data</literal> argument. If you mess up on that then the device will likely reject the connection.</para>
+      <para>The daemon sends each entry of <literal>data</literal> as one Cisco AV pair <literal>&lt;prefix&gt;#&lt;n&gt;=&lt;entry&gt;</literal>. The number <literal>n</literal> starts at 1. Comment lines and empty lines do not get a number.
+        The value of an AV pair can have a maximum of 247 bytes. The daemon does not divide an entry into two AV pairs: a configuration with a longer entry is an error.
+        If a dACL from MAVIS has a longer entry, the daemon logs an error and does not use that dACL.</para>
     </section>
     <section>
       <title>RADIUS Call-Check</title>

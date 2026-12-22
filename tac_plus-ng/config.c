@@ -5754,8 +5754,6 @@ static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, t
     dacl->version = version;
     dacl->realm = r;
 
-    sym_get(sym);
-
     char *s = dacl->data;
     while (*s) {
 	char *e = s;
@@ -5775,6 +5773,13 @@ static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, t
 	while (t > s && isspace(*(t - 1)))
 	    t--;
 	if (s != t) {
+	    // rad_attr_add_dacl() sends each entry as one Cisco AV pair "<prefix>#<n>=<entry>"
+	    char num[16];
+	    int num_len = snprintf(num, sizeof(num), "#%u=", dacl->nace + 1);
+	    size_t len = dacl->prefix.len + num_len + (t - s);
+	    if (len > RADIUS_CISCO_AVPAIR_MAX)
+		parse_error(sym, "DACL '%s': entry %u is too long: \"%s%s\" and the entry have %zu bytes, the limit is %d",
+			    dacl->name.txt, dacl->nace + 1, dacl->prefix.txt, num, len, RADIUS_CISCO_AVPAIR_MAX);
 	    dacl->ace[dacl->nace].iov_base = s;
 	    dacl->ace[dacl->nace].iov_len = t - s;
 	    dacl->nace++;
@@ -5790,6 +5795,7 @@ static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, t
 	memcpy(&dacl->version, digest, sizeof(dacl->version));
     }
 
+    sym_get(sym);
     return dacl;
 }
 
@@ -5799,6 +5805,7 @@ int parse_dacl_fmt(struct sym *sym, tac_session *session, tac_realm *r, char *s)
     struct regex_scope scope = regex_scope_save();
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
+	sym_free_alias_cursors(sym);
 	regex_scope_restore(&scope);
 	mem_destroy(mem);
 	return -1;
@@ -5807,6 +5814,8 @@ int parse_dacl_fmt(struct sym *sym, tac_session *session, tac_realm *r, char *s)
     sym->len = sym->tlen = strlen(s);
     sym_init(sym);
     struct rad_dacl *dacl = add_dacl(session->username.txt, session->username.len, sym, r, mem);
+    // the tokens of an alias after the closing brace stay unread
+    sym_free_alias_cursors(sym);
     regex_scope_restore(&scope);
     if (r->caching_period) {
 	dacl->dynamic = io_now.tv_sec + r->caching_period;
@@ -7076,28 +7085,27 @@ int rad_attr_add_dacl(tac_session *session, struct rad_dacl *dacl, uint32_t *i)
     u_char *data = session->radius_data->data + session->radius_data->data_len;
     u_char *data_end = session->radius_data->data + sizeof(session->radius_data->data) - RADIUS_HDR_SIZE - rad_ma_reserve(session) /* Message Authenticator */  - 6 /* State */ ;
 
+    // add_dacl() refuses an entry that does not fit in one AV pair
     while (*i < dacl->nace && data + 6 + 2 + dacl->ace[*i].iov_len + dacl->prefix.len + 16 < data_end) {
-	if (*i < dacl->nace && data + 2 + dacl->ace[*i].iov_len < data_end && 6 + 2 + dacl->ace[*i].iov_len + dacl->prefix.len + 16 /* #<digit>= */  < 255) {
-	    *data++ = RADIUS_A_VENDOR_SPECIFIC;
-	    u_char *len = data++;
-	    *data++ = (RADIUS_VID_CISCO >> 24);
-	    *data++ = (RADIUS_VID_CISCO >> 16) & 0xff;
-	    *data++ = (RADIUS_VID_CISCO >> 8) & 0xff;
-	    *data++ = (RADIUS_VID_CISCO) & 0xff;
-	    *len = 6;
-	    char dbuf[32];
-	    int dlen = snprintf(dbuf, sizeof(dbuf), "#%u=", (*i) + 1);
-	    *data++ = RADIUS_A_CISCO_AVPAIR;
-	    *data = 2 + dacl->prefix.len + dlen + dacl->ace[*i].iov_len;
-	    *len += *data;
-	    data++;
-	    memcpy(data, dacl->prefix.txt, dacl->prefix.len);
-	    data += dacl->prefix.len;
-	    memcpy(data, dbuf, dlen);
-	    data += dlen;
-	    memcpy(data, dacl->ace[*i].iov_base, dacl->ace[*i].iov_len);
-	    data += dacl->ace[*i].iov_len;
-	}
+	*data++ = RADIUS_A_VENDOR_SPECIFIC;
+	u_char *len = data++;
+	*data++ = (RADIUS_VID_CISCO >> 24);
+	*data++ = (RADIUS_VID_CISCO >> 16) & 0xff;
+	*data++ = (RADIUS_VID_CISCO >> 8) & 0xff;
+	*data++ = (RADIUS_VID_CISCO) & 0xff;
+	*len = 6;
+	char dbuf[32];
+	int dlen = snprintf(dbuf, sizeof(dbuf), "#%u=", (*i) + 1);
+	*data++ = RADIUS_A_CISCO_AVPAIR;
+	*data = 2 + dacl->prefix.len + dlen + dacl->ace[*i].iov_len;
+	*len += *data;
+	data++;
+	memcpy(data, dacl->prefix.txt, dacl->prefix.len);
+	data += dacl->prefix.len;
+	memcpy(data, dbuf, dlen);
+	data += dlen;
+	memcpy(data, dacl->ace[*i].iov_base, dacl->ace[*i].iov_len);
+	data += dacl->ace[*i].iov_len;
 	(*i)++;
     }
     if (*i < dacl->nace) {
