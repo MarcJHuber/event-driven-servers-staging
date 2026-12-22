@@ -23,6 +23,7 @@ NEW_PASSWORD = "Dq7Qzy6jjKnNX0CPg4dDUPfLtOYwVm3o"
 WRONG_PASSWORD = "Wz3Hq8Lk2Np6Rt9Vx4Bc7Df1Gh5Jm0Ks"
 NAS = "127.0.0.6"
 SCAN_TIMEOUT = 5.0
+DEBUG_ACL = 1 << 9
 
 
 def copies(pid, *passwords):
@@ -127,13 +128,13 @@ class MavisUser(PasswordCopiesCase):
 
     CONFIG = None
 
-    def start(self, settings=""):
-        d = self.start_daemon(Stub.module(childs=(1, 1)) + """
+    def start(self, settings="", script="", debug=None):
+        d = self.start_daemon(Stub.module(childs=(1, 1), script=script) + """
 	user backend = mavis
 	login backend = mavis chpass
 	pap backend = mavis
 %s	ruleset { rule { script { permit } } }
-""" % settings)
+""" % settings, debug=debug)
         Stub(d).set(users={"bob": {"password": PASSWORD, "new_password": NEW_PASSWORD}})
         return d
 
@@ -144,6 +145,20 @@ class MavisUser(PasswordCopiesCase):
             with self.subTest(user=user, password=password), d.connect() as c:
                 self.assertEqual(c.pap(user, password).status_name, status)
         self.assert_no_copies(d)
+
+    def assert_script_set(self, debug=None):
+        d = self.start(script='\t\tscript in { if ($$PASSWORD =~ /^(.*)$$/) set $$PASSWORD = "$$1" }', debug=debug)
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", PASSWORD).status_name, "PASS")
+        self.assert_no_copies(d)
+
+    def test_script_set(self):
+        """A "set" in a MAVIS script builds the value, here the password, in a buffer of its own."""
+        self.assert_script_set()
+
+    def test_script_set_debug_output(self):
+        """The DEBUG_ACL output of the "set" escapes the value into one more buffer."""
+        self.assert_script_set(DEBUG_ACL)
 
     def test_ascii_login_of_an_unknown_user(self):
         """The back-end does not know the user. The reject erases the password before the dialog asks again."""

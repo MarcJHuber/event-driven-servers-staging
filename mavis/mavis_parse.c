@@ -2932,11 +2932,15 @@ static enum token mavis_script_eval_r(mavis_ctx *mcx, av_ctx *ac, struct mavis_a
 	    if (common_data.debug & DEBUG_ACL_FLAG) {
 		size_t len = strlen(s);
 		size_t olen = len * 4 + 1;
-		char *out = Xcalloc(1, olen);
+		size_t out_len = olen;
+		char *out = Xcalloc(1, out_len);
 		fprintf(stderr, "%s/line %u: [%s] %s = \"%s\"\n", mcx->identity_source_name, m->line, codestring[m->code].txt, av_char[m->a.a].name,
 			escape_string(s, len, out, &olen));
+		memwipe(out, out_len);
 		free(out);
 	    }
+	    // the value can be a password
+	    memwipe(s, s_len);
 	    free(s);
 	}
 	break;
