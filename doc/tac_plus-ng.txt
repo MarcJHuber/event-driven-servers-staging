@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: e6d1534836e0126fc3fa8f5b241af1bce74c4ad3 $
+   $Id: 912babd5d8a5370c264dd918eea6ecf9dea5baa9 $
      __________________________________________________________
 
    Table of Contents
@@ -1404,7 +1404,36 @@ Username:
        dialog with a new TACACS+ session or to close the
        (Telnet/SSH/...) session to the user if TACACS+
        authentication fails.
-       Thid directive can be used at device level, too.
+       This directive can be used at device level, too.
+       After a failed TACACS+ authentication, the daemon sends the
+       next reply of the session later. The delay is 1 second
+       after the first failure in the session, 2 seconds after the
+       second failure, and so on. Thus, with max-attempts = 3, the
+       three replies to the wrong passwords in the dialog above
+       come 1, 2 and 3 seconds late.
+       The delay applies to each TACACS+ session by itself. A
+       client that starts many sessions at the same time, on one
+       connection or on many connections, gets the reply of each
+       failed session after 1 second. Thus, the delay does not
+       limit the number of passwords that a client can try in a
+       period of time. One connection can hold a maximum of 64
+       delayed replies. If a 65th reply must wait, the daemon
+       closes the connection, and the client gets none of the
+       delayed replies of that connection. The daemon does not
+       delay RADIUS replies.
+       To limit the number of failed authentications in a period
+       of time, use the MAVIS module tacauth_limit (see the MAVIS
+       documentation). By default, it counts the failures for each
+       user, remote address of the user and realm. The remote
+       address (TACACS+ rem_addr or RADIUS Calling-Station-Id)
+       separates the counters only if it is a valid IP address. If
+       it is not, for example if it is a MAC address, all failures
+       of a user in a realm go to one counter. The module counts
+       and refuses only the MAVIS requests of the type AUTH, for
+       example ASCII and PAP logins. It does not count or refuse
+       CHAP and MS-CHAP checks. It also does not count the logins
+       that the daemon checks itself, for example with a password
+       in the configuration.
      * anonymous-enable = ( permit | deny )
        Several broken TACACS+ implementations send no or an
        invalid username in enable packets. Setting this option to
@@ -1583,6 +1612,10 @@ mavis format custom_0 = "${server.address} ${server.port}"
        Authenticate users via MAVIS MFA. These directives work in
        user context, too. Also, you may use them in scripts (for
        authorizing shell access, for example.)
+       If the back-end does not accept the second factor, the
+       daemon sends FAIL (TACACS+) or Access-Reject (RADIUS). This
+       reply does not contain the login message, the authorization
+       arguments or the RADIUS attributes of a successful reply.
      * mavis backend acl = acl
        An ACL in a realm without a module now controls the module
        of the parent realm.
@@ -1999,10 +2032,11 @@ mavis format custom_0 = "${server.address} ${server.port}"
      * tls.peer.cert.name.validation = (yes|no)
        This option controls the device selection by a name in the
        client certificate: a DNS SAN, a directory name SAN, the
-       subject DN or the CN as a device name. The default is yes.
-       The daemon reads the option from the device that the peer
-       address selects, so set it at realm level or for that
-       device or one of its parents.
+       subject DN or the CN as a device name. It also controls the
+       device selection by a TLS-PSK identity (see tls psk). The
+       default is yes. The daemon reads the option from the device
+       that the peer address selects, so set it at realm level or
+       for that device or one of its parents.
        With yes, a name selects a device only if the device has no
        address, or if one of its addresses covers the peer
        address. A device without an address of its own uses the
@@ -2049,6 +2083,22 @@ bLyvjPg8yGqmHm+8H4EO1L19m5logNefLubV4zp' # tacng-crypt, here with "tacng
 #tls psk key = 7 0202015604220A2C436A0C140A33170603 # type 7
 #tls psk key = base64 'ZGVtb0RlbW9EZW1vRGVtbw==' # base64
 tls psk key = 0123456789abcdef0123456789abcdef # hex
+       The PSK identity of the client selects the key and the
+       device. If the identity is equal to the tls psk id of the
+       device of the peer address, the daemon uses that device. If
+       not, the daemon uses the identity as a device name, and
+       then each part of the identity after a dot. A name selects
+       a device only if the device has a PSK (of its own or of a
+       parent), and only with the address rule of
+       tls.peer.cert.name.validation: by default, the device has
+       no address, or one of its addresses covers the peer
+       address. If no name selects a device, the handshake fails.
+       After the handshake, the daemon examines the names again,
+       with the same address rule but without the PSK condition.
+       For an identity with @, it examines the whole identity
+       first, then the part after @ and each part of it after a
+       dot. If no name selects a device, the device of the
+       handshake stays.
      * tls psk key-exchange = ( dhe | auto | no-dhe )
        The TLS 1.3 PSK key exchange modes (RFC 8446, section
        4.2.9) the realm accepts. dhe, the default, accepts only
@@ -2165,20 +2215,38 @@ id = spawnd {
    for static users (user declarations in the configuration) by
    name in the current realm, then in each parent realm.
 
-   A pending password change prevents new cache entries for that
-   user in the session realm. The backend can finish a change that
-   it has after the session disconnects. A change that waits for a
-   free child process of an external module ends with the session.
-   After the session ends, the remote module does not send a
-   change again. It waits for the reply to the last copy until its
-   timeout. After the session ends, a new child process of an
-   external or external-mt module does not get a change when the
-   child process that has it ends before it answers. The module
-   then answers the change with a backend error. This also applies
-   when an earlier module gives the change to the next module
-   after the session ends. If the request times out, the outcome
-   is unknown. The cache for that user stays disabled until the
-   worker ends.
+   A password change expires the cached entries of that user name
+   in all realms. A pending password change prevents new cache
+   entries for that user name in all realms. The backend can
+   finish a change that it has after the session disconnects. A
+   change that waits for a free child process of an external
+   module ends with the session. After the session ends, the
+   remote module does not send a change again. It waits for the
+   reply to the last copy until its timeout. After the session
+   ends, a new child process of an external or external-mt module
+   does not get a change when the child process that has it ends
+   before it answers. The module then answers the change with a
+   backend error. This also applies when an earlier module gives
+   the change to the next module after the session ends. If the
+   request times out, the outcome is unknown. The cache for that
+   user name stays disabled until the worker ends. Each worker
+   process has its own cache. After a password change, the other
+   worker processes, and other servers, can accept the old
+   password from their cache until their cache entry expires. A
+   later answer from the backend for that user can extend the
+   cache entry. If this is not acceptable, set a short mavis cache
+   timeout, or mavis cache timeout = 0 (no cache), in all realms
+   that use the backend. mavis noauthcache keeps the password that
+   the user enters out of the cache, but not a password in the
+   profile of an answer. Then also a login with an empty password
+   does not start the password change dialog for a cached user.
+   The tacinfo_cache module keeps the successful INFO answers on
+   disk. With the default hash, it also writes a successful AUTH
+   answer to the file that INFO reads. When the module sees an
+   INFO or AUTH answer that asks the user to change the password,
+   it removes that file. A password change does not remove these
+   answers, and a mavis cache timeout does not apply to them. Do
+   not put a password into the profile of an INFO or AUTH answer.
      __________________________________________________________
 
 4.10. Railroad Diagrams
@@ -4349,6 +4417,11 @@ id = tac_plus {
    uses OPIE one-time passwords for authentication. It also gives
    CHAP, MS-CHAP and MFA requests to the next MAVIS module and
    keeps the result of an earlier module.
+
+   For mavis_tacplus_passwd.pl and mavis_tacplus_opie.pl, no
+   password matches a password field that is empty, shorter than
+   13 characters, or starts with ! or *. mavis_tacplus_opie.pl
+   then checks only the OPIE one-time password.
      __________________________________________________________
 
 5.4. Shadow Backend
@@ -4641,6 +4714,14 @@ ag = accounting }
 
    No syntax checking is done for the data argument. If you mess
    up on that then the device will likely reject the connection.
+
+   The daemon sends each entry of data as one Cisco AV pair
+   <prefix>#<n>=<entry>. The number n starts at 1. Comment lines
+   and empty lines do not get a number. The value of an AV pair
+   can have a maximum of 247 bytes. The daemon does not divide an
+   entry into two AV pairs: a configuration with a longer entry is
+   an error. If a dACL from MAVIS has a longer entry, the daemon
+   logs an error and does not use that dACL.
      __________________________________________________________
 
 6.3. RADIUS Call-Check
@@ -4836,6 +4917,10 @@ tes
         set radius[cisco:Cisco-AVPair] = "shell:priv-lvl=7"
         permit
     }
+
+   The daemon sends the attributes of the set clauses only in an
+   Access-Accept. An Access-Reject does not contain them, also if
+   the script sets them before deny.
      __________________________________________________________
 
 6.6. RADIUS EAP-TLS

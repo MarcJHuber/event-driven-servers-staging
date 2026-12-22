@@ -57,7 +57,7 @@ from tactest import (LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError,
                      needs_loopback_net, needs_syslog, needs_udp_diag, needs_unix_diag, needs_wchan, sanitizers,
                      syslog_outside, tls, wchan)
 from tactest import daemon, mavis_stub
-from tactest.daemon import Daemon, endpoint, features_from_output, fstat_bound, proc_stat, sockstat_listening
+from tactest.daemon import SYSCALL_MACHINE, Daemon, endpoint, features_from_output, fstat_bound, proc_stat, sockstat_listening
 import test_process
 
 POLICY = """
@@ -898,7 +898,7 @@ class UnixDiagProbe(unittest.TestCase):
                          ["the kernel has no sock_diag for Unix sockets: it needs CONFIG_UNIX_DIAG"] * 2)
 
 
-SYS_EXIT = {"x86_64": 60, "aarch64": 93}.get(os.uname().machine)
+SYS_EXIT = {"x86_64": 60, "aarch64": 93}.get(SYSCALL_MACHINE)
 
 
 class ProcessTitle(unittest.TestCase):

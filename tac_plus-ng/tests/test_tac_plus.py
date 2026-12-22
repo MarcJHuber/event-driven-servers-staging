@@ -6,6 +6,7 @@ with config.TAC_PLUS around the policy, in tac_plus syntax.
 
 import grp
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -13,13 +14,15 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import GROUP_DB, LINUX, DaemonTestCase, Stub, config, crypto, features, prefix, run_with_group_db, sample
-from tactest.daemon import parse_only
+from tactest import (GROUP_DB, LINUX, DaemonTestCase, Stub, config, cpu_seconds, crypto, features, prefix, run_with_group_db,
+                     sample)
+from tactest.daemon import parse_only, sanitizers
 from tactest.tacacs import (AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
                             VERSION_ONE, Packet)
 from test_author import ReplyArgumentLimitTests, long_arg, many_sets
-from test_mavis import COND_DEPTH_MAX, DEEP_CONDITIONS, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET
+from test_mavis import COND_DEPTH_MAX, DEEP_CONDITIONS, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET, worker_leaks
 from test_process import DoneMessagesWaitForSpawnd, RetiringWorkerTests
+from test_mavis_wire import MALFORMED_BACKEND
 
 TAC_PLUS = os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK)
 
@@ -522,6 +525,54 @@ class ModuleScriptOnMalformedList(TacPlusTestCase):
         self.assertEqual(self.author("dave", '"guest","blocked"'), "FAIL")
         # a line break: the tac_plus parser takes it as a blank, the list decoder as malformed
         self.assertEqual(self.author("erin", '"guest",\n"blocked"'), "FAIL")
+
+
+class RefusedAnswerOnTrustingHost(TacPlusTestCase):
+    """An answer that libmavis refuses (a malformed list) is no unknown user: "permit if-authenticated" does not permit it."""
+
+    CONFIG = None
+    TRUSTING = """
+	host = trusting {
+		address = 127.0.0.1/32
+		key = tactest
+		permit if-authenticated = yes
+	}
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	group = guest {
+		service = shell { default command = permit }
+	}
+"""
+
+    def author(self, d, user):
+        # authen_method LOCAL (5): the device authenticated the user itself
+        r = d.connect().author(user, ["service=shell", "cmd="], authen_method=5)
+        return r.status_name
+
+    def test_groups_filter(self):
+        """av_list_refuse(): the FAIL answer keeps the malformed TACMEMBER."""
+        d = self.start_daemon("""
+	mavis module = groups {
+		groups filter = /^guest$$/
+	}
+""" + Stub.module(childs=(1, 1)) + self.TRUSTING)
+        Stub(d).set(users={"carol": {"password": "pw", "member": '"guest","blocked"'},
+                           "dave": {"password": "pw", "member": '"guest",\n"blocked"'}})
+        self.assertEqual(self.author(d, "carol"), "PASS_ADD")
+        # a user that the backend does not know
+        self.assertEqual(self.author(d, "nobody"), "PASS_ADD")
+        self.assertEqual(self.author(d, "dave"), "FAIL")
+
+    def test_malformed_wire_answer(self):
+        """av_list_set_malformed(): a NUL in the MEMBEROF of the answer of an external backend."""
+        backend = self.scratch_file("backend.py", MALFORMED_BACKEND)
+        d = self.start_daemon(f"""
+	mavis module = external {{
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" "plain" "nul"
+	}}
+""" + self.TRUSTING)
+        self.assertEqual(self.author(d, "alice"), "FAIL")
 
 
 class GroupsFilterOnMalformedList(TacPlusTestCase):
@@ -1132,6 +1183,81 @@ class PosixRegexSize(TacPlusTestCase):
                 self.assertLess(grown, growth_kb, "the worker grew by %d kB" % grown)
                 self.assertEqual(status, parse_error)
                 self.assertEqual(pap(d, stub, "alex", conditions(REGEXES_AT_THE_LIMITS)), "PASS")
+
+
+@unittest.skipUnless(TAC_PLUS and LINUX and "address" in sanitizers("tac_plus"), "LeakSanitizer needs an AddressSanitizer build on Linux")
+class ProfileScriptFreed(TacPlusTestCase):
+    """free_user() did not free the script actions of a back-end profile: each login lost them."""
+
+    CONFIG = None
+
+    def test_logins(self):
+        # the slow unwinder finds mavis_action_new() in the stack
+        with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "detect_leaks=1:fast_unwind_on_malloc=0"}):
+            # no cache: each login parses the profile into a new user, which the session frees
+            d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tcache timeout = 0\n" + MAVIS_BACKEND, check=False)
+        stub = Stub(d)
+        script = '{ service = shell { script = { if (user == alice) { message = "hello" permit } else deny } } }'
+        stub.set(users={"alice": {"password": "pw", "profile": script}})
+        for _ in range(3):
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.author("alice", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"] * 3 + ["INFO"])
+        (worker,) = d.workers().items()
+        self.assertEqual([b for b in worker_leaks(self, d, worker) if re.search(r" in mavis_action_new ", b)], [])
+
+
+@unittest.skipUnless(LINUX, "CPU time from /proc")
+class ProfileTags(TacPlusTestCase):
+    """parse_tag() went through the whole tag list for each "tag" statement: N statements took N * N / 2 steps."""
+
+    CONFIG = None
+    # 20 clock ticks of 10 ms: one tick more or less is 5 %
+    MIN_CPU = 0.2
+
+    def test_parse_time_grows_linearly(self):
+        # no cache: each login parses the profile again
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tcache timeout = 0\n" + MAVIS_BACKEND)
+        stub = Stub(d)
+        (worker,) = d.workers()
+        stub.set(users={f"u{n}": {"password": "pw", "profile": "{ " + "tag=t " * n + "}"} for n in (5000, 20000)})
+
+        def login(user):
+            with d.connect() as c:
+                self.assertEqual(c.pap(user, "pw").status_name, "PASS")
+
+        before, logins = cpu_seconds(worker), 0
+        while (small := cpu_seconds(worker) - before) < self.MIN_CPU:
+            self.assertLess(logins, 2000, "the worker used no CPU time")
+            login("u5000")
+            logins += 1
+        before = cpu_seconds(worker)
+        for _ in range(logins):
+            login("u20000")
+        large = cpu_seconds(worker) - before
+        # 20000 statements fit in 2 * MAX_INPUT_LINE_LEN bytes; 4 * N takes 16 times as long with N * N steps, else 4 to 6
+        self.assertLess(large, 8 * small, f"{logins} logins: {small:.2f} s for 5000 tags, {large:.2f} s for 20000")
+
+
+class TemplateTags(TacPlusTestCase):
+    """The tags of a "template" group come before the later tags of the group: the first tag selects the group."""
+
+    CONFIG = """
+	group = ro { }
+	group = rw { service = shell { default command = permit } }
+	group = base { tag = rw }
+	group = g {
+		template = base
+		tag = ro
+		member = ro/rw
+	}
+	user = alice { member = g }
+"""
+
+    def test_author(self):
+        self.assertEqual(self.connect().author("alice", ["service=shell", "cmd="]).status_name, "PASS_ADD")
 
 
 if __name__ == "__main__":

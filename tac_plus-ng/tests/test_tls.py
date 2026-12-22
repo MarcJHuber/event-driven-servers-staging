@@ -722,6 +722,131 @@ class Psk(TlsTestCase):
         self.assertRefused(lambda: self.connect_psk(cipher="TLS_CHACHA20_POLY1305_SHA256"))
 
 
+PSK_SHARED = """
+	tls psk = yes
+	tls cipher-suites = TLS_AES_128_GCM_SHA256
+	device pskgroup {
+		tls psk key = hex %s
+		device psknear {
+			address = 127.0.0.1
+			key = tactest	# the harness checks the daemon with plain TACACS+ from 127.0.0.1
+			tls psk id = "nas@pskfar"
+		}
+		device pskfar { address = 10.9.9.9 }
+		device pskany { }
+	}
+""" % PSK_KEY
+
+
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+class PskSharedKey(TlsTestCase):
+    """Devices with the PSK of their parent: the identity selects a device only if its address covers the peer address.
+
+    The test connections come from 127.0.0.1, the address of psknear.
+    """
+
+    LISTEN = {"psk": "tls = yes tls psk = yes"}
+    BODY = PSK_SHARED + policy(("psknear", "pskfar", "pskany", "localhost"))
+    CLIENTS = {}
+
+    def connect_psk(self, identity, key=PSK_KEY, timeout=10.0, **kw):
+        sock = tls.PskSocket((self.daemon.address, self.daemon.ports["psk"]), identity, key, timeout=timeout, **kw)
+        return self.connect(sock=sock, timeout=timeout)
+
+    def test_identity_of_the_device_of_the_peer_address(self):
+        self.assertEqual(self.device_and_transport(self.connect_psk("psknear"))["tactest-device"], "psknear")
+
+    def test_identity_of_a_device_at_another_address(self):
+        self.assertRefused(lambda: self.connect_psk("pskfar"))
+
+    def test_identity_of_a_device_without_address(self):
+        self.assertEqual(self.device_and_transport(self.connect_psk("pskany"))["tactest-device"], "pskany")
+
+    def test_id_of_the_peer_device_names_a_device_at_another_address(self):
+        """The id of psknear matches; after the handshake, the part after "@" selected pskfar by name."""
+        self.assertEqual(self.device_and_transport(self.connect_psk("nas@pskfar"))["tactest-device"], "psknear")
+
+
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+class PskSharedKeyNoNameValidation(PskSharedKey):
+    """tls.peer.cert.name.validation = no: the identity selects the device from any peer address."""
+
+    BODY = "\ttls.peer.cert.name.validation = no\n" + PskSharedKey.BODY
+
+    def test_identity_of_a_device_at_another_address(self):
+        self.assertEqual(self.device_and_transport(self.connect_psk("pskfar"))["tactest-device"], "pskfar")
+
+    def test_id_of_the_peer_device_names_a_device_at_another_address(self):
+        self.assertEqual(self.device_and_transport(self.connect_psk("nas@pskfar"))["tactest-device"], "pskfar")
+
+
+def psk_handshake_device(peer_validation, handshake_validation, far_key=None):
+    """The identity far.pskhs names a device at another address; the handshake uses the PSK of pskhs.
+
+    far_key: a PSK of far.pskhs (default: none).
+    """
+    far = " tls psk key = hex " + far_key if far_key else ""
+    return """
+	tls psk = yes
+	tls cipher-suites = TLS_AES_128_GCM_SHA256
+	device psknear {
+		address = 127.0.0.1
+		key = tactest	# the harness checks the daemon with plain TACACS+ from 127.0.0.1
+		tls.peer.cert.name.validation = %s
+	}
+	device pskhs {
+		tls psk key = hex %s
+		tls.peer.cert.name.validation = %s
+	}
+	device far.pskhs { address = 10.9.9.9%s }
+""" % (peer_validation, PSK_KEY, handshake_validation, far) + policy(("psknear", "pskhs", "far.pskhs", "localhost"))
+
+
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+class PskNameValidationOfThePeerDevice(TlsTestCase):
+    """After the handshake, the option of the device of the peer address applies, not the option of the handshake device."""
+
+    LISTEN = {"psk": "tls = yes tls psk = yes"}
+    BODY = psk_handshake_device("yes", "no")
+    CLIENTS = {}
+    EXPECTED = "pskhs"
+
+    def test_identity_of_a_device_without_psk_at_another_address(self):
+        sock = tls.PskSocket((self.daemon.address, self.daemon.ports["psk"]), "far.pskhs", PSK_KEY, timeout=10.0)
+        self.assertEqual(self.device_and_transport(self.connect(sock=sock, timeout=10.0))["tactest-device"], self.EXPECTED)
+
+
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+class PskNoNameValidationOfThePeerDevice(PskNameValidationOfThePeerDevice):
+    BODY = psk_handshake_device("no", "yes")
+    EXPECTED = "far"
+
+
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+class PskNameValidationAfterHelloRetryRequest(TlsTestCase):
+    """The PSK callback for the second ClientHello applies the option of the device of the peer address too.
+
+    The first callback selects pskhs (option "no"). With the option of pskhs, the second callback selected
+    far.pskhs and its other key, and the handshake failed.
+    """
+
+    LISTEN = {"psk": "tls = yes tls psk = yes"}
+    # the daemon offers only X25519: a key share for P-256 gets a HelloRetryRequest
+    BODY = "\ttls psk dhe-supported-groups = X25519\n" + psk_handshake_device("yes", "no", far_key=PSK_KEY[::-1])
+    CLIENTS = {}
+
+    def device(self, groups):
+        sock = tls.PskSocket((self.daemon.address, self.daemon.ports["psk"]), "far.pskhs", PSK_KEY, timeout=10.0,
+                             groups=groups)
+        return self.device_and_transport(self.connect(sock=sock, timeout=10.0))["tactest-device"]
+
+    def test_without_hello_retry_request(self):
+        self.assertEqual(self.device("X25519"), "pskhs")
+
+    def test_after_hello_retry_request(self):
+        self.assertEqual(self.device("P-256:X25519"), "pskhs")
+
+
 @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class PskDefaultCipherSuites(TlsTestCase):
     """TLS 1.3 PSK with the default "tls cipher-suites": the session takes the suite that the handshake selects."""
@@ -2371,10 +2496,16 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
             c = self.connect(daemon=d)
             self.addCleanup(c.close)
             self.assertTrue(c.pap("alice", "alicepw").ok)   # the least recently used context
+        clients = {relay.back.getsockname() for relay, _, _ in cookies}
+
+        def queued():
+            return {r for r, q in udp_sockets(d.address, d.ports["dtls"]) if q}
+
         for relay, _, _ in cookies:     # a handshake waits 5 s after the last datagram of its client
             relay.drop = lambda datagram, from_server: True
             relay.back.send(relay.first[0])
-        time.sleep(0.3)
+        # the worker reads one datagram for each event: a resend that it did not read puts the cookie in the next turn
+        self.assertTrue(wait_for(lambda: not clients & queued(), 5.0), "the worker did not read the first ClientHellos")
         replies = [[], []]
         try:
             sigstop(worker)
@@ -2382,9 +2513,8 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
                 relay.drop = lambda datagram, from_server, got=got: from_server and got.append(datagram) and False
                 for datagram in held:
                     relay.back.send(datagram)
-            clients = {relay.back.getsockname() for relay, _, _ in cookies}
             deadline = time.monotonic() + 5
-            while clients - {r for r, q in udp_sockets(d.address, d.ports["dtls"]) if q}:
+            while clients - queued():
                 self.assertLess(time.monotonic(), deadline, "the ClientHellos with the cookie are not on the sockets")
                 time.sleep(0.02)
         finally:

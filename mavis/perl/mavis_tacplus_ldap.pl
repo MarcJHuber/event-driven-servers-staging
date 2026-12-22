@@ -370,6 +370,7 @@ use Net::LDAP qw(LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION LDAP_INSUFFI
 use Net::LDAP::Util qw(escape_filter_value);
 use Net::LDAP::Constant qw(LDAP_EXTENSION_PASSWORD_MODIFY);
 use Net::LDAP::Extension::SetPassword;
+use Net::LDAP::Util qw(escape_filter_value);
 
 if (defined($flag_chpass) && $LDAP_SERVER_TYPE eq 'microsoft') {
 	if (eval("require Encode")) {

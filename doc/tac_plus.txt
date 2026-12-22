@@ -2,7 +2,7 @@ TACACS+
 
 Marc Huber
 
-   $Id: 05cc91d78623b42a8827da1997806d1ba1da6363 $
+   $Id: 38052253188f36dabc072924d87bc740150fa912 $
      __________________________________________________________
 
    Table of Contents
@@ -1351,6 +1351,10 @@ aaa authentication enable default group tacacs+ enable
        daemon to succeed (e.g. when logging in locally while the
        daemon is down or while initially configuring TACACS+
        support and messing up).
+       A user is not unknown if the MAVIS answer for the user has
+       a malformed list (for example, after a groups filter or a
+       module script refused the answer). Authorization for this
+       user fails.
      __________________________________________________________
 
 4.3.3.4. Banners and Messages

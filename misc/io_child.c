@@ -11,6 +11,7 @@
 
 #include <unistd.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <sysexits.h>
 #include <sys/types.h>
@@ -38,6 +39,17 @@ pid_t io_child_fork(void (*fun)(pid_t, void *, int), void *ctx)
     pid_t pid = fork();
     switch (pid) {
     case 0:
+	{
+	    // exec keeps the mask and SIG_IGN; handlers first, so a handler of the parent cannot run in the child
+	    struct sigaction sa = { 0 };
+	    sigemptyset(&sa.sa_mask);
+	    for (int i = 1; i < NSIG; i++) {
+		// back-ends such as ldapmavis-mt write to sockets and expect EPIPE, not SIGPIPE
+		sa.sa_handler = (i == SIGPIPE) ? SIG_IGN : SIG_DFL;
+		sigaction(i, &sa, NULL);
+	    }
+	    sigprocmask(SIG_SETMASK, &sa.sa_mask, NULL);
+	}
 	while (list) {
 	    struct io_child_struct *t = list;
 	    list = list->next;

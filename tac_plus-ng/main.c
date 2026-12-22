@@ -937,7 +937,7 @@ static void complete_host_mavis_tls_psk(struct context *ctx)
 #endif
 
 // check: h (or, without an address, its nearest parent with one) must cover the peer address
-static int name_selects_host(struct context *ctx, tac_host *h, int check)
+int name_selects_host(struct context *ctx, tac_host *h, int check)
 {
     if (!h)
 	return 0;
@@ -953,7 +953,7 @@ static int name_selects_host(struct context *ctx, tac_host *h, int check)
     for (int i = 0; covering[i]; i++)
 	if (covering[i] == ha)
 	    return 1;
-    report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Cert name of device %s not validated: peer address %s not covered.", h->name.txt,
+    report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Name of device %s not validated: peer address %s not covered.", h->name.txt,
 	   ctx->device_addr_ascii.txt);
     return 0;
 }
@@ -1055,18 +1055,20 @@ static int set_host_by_cn(struct context *ctx, char *t, int *m, int check)
 }
 
 #ifndef OPENSSL_NO_PSK
-static void set_host_by_psk_identity(struct context *ctx, char *t)
+static void set_host_by_psk_identity(struct context *ctx, char *t, int check)
 {
     char *at = strchr(t, '@');
+    ctx->host = NULL;
     if (at) {
-	ctx->host = lookup_host(t, ctx->realm);
-	if (ctx->host) {
+	tac_host *h = lookup_host(t, ctx->realm);
+	if (name_selects_host(ctx, h, check)) {
+	    ctx->host = h;
 	    report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Matching device: %s (%s:%d)", ctx->host->name.txt, __func__, __LINE__);
 	    return;
 	}
 	t = at + 1;
     }
-    set_host_by_cn(ctx, t, NULL, 0);
+    set_host_by_cn(ctx, t, NULL, check);
 }
 #endif
 
@@ -1265,7 +1267,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 		return;
 	    }
 	}
-	set_host_by_psk_identity(ctx, ctx->tls_psk_identity.txt);
+	set_host_by_psk_identity(ctx, ctx->tls_psk_identity.txt, ctx->tls_name_check);
 	goto done;
     }
 #endif
@@ -3108,6 +3110,8 @@ static void accept_control_check_tls_final(struct context *ctx)
 	else
 	    ssl_ctx = ctx->use_tls ? ctx->realm->tls : (ctx->use_dtls ? ctx->realm->dtls : NULL);
 
+	// the PSK callbacks of the handshake can change ctx->host
+	ctx->tls_name_check = ctx->host->tls_peer_cert_name_validation != TRISTATE_NO;
 	if (ssl_ctx)
 	    ctx->tls = SSL_new(ssl_ctx);
 	// the SSL_CTX can be the one of a parent realm, or older than the inherited "tls accept expired"

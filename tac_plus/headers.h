@@ -218,6 +218,7 @@ typedef struct {
     struct tac_acllist *acllist;
     struct tac_acllist *nas_member_acl;	/* NAS specific group membership */
     struct tac_acllist *tag_acl;
+    struct tac_acllist **tag_acl_tail;	/* the next field of the last tag_acl entry */
     struct tac_acllist *passwd_acllist;
     struct pwdat *enable[TAC_PLUS_PRIV_LVL_MAX + 1];	/* enable passwords */
     rb_tree_t *svcs;		/* services */
@@ -589,6 +590,7 @@ struct tac_session {
      BISTATE(flag_mavis_auth);
      BISTATE(flag_chalresp);
      BISTATE(mavis_pending);
+     BISTATE(mavis_answer_refused);	/* libmavis refused the answer (a malformed list): not an unknown user */
      BISTATE(revmap_pending);
      BISTATE(revmap_timedout);
      BISTATE(enable_getuser);

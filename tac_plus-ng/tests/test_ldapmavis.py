@@ -16,6 +16,7 @@ import base64
 import ctypes
 import ctypes.util
 import datetime
+import errno
 import glob
 import hashlib
 import os
@@ -57,6 +58,9 @@ LDAP_PYTHON = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_ldap.py")
 # the interpreter of the "#!" line of the Python back-end
 PYTHON = "/usr/bin/python3" if os.access("/usr/bin/python3", os.X_OK) else shutil.which("python3") or "python3"
 START_TIMEOUT = 10.0
+SLAPD_START_ATTEMPTS = 3
+# the slapd log line when another socket has its port
+BIND_IN_USE = re.compile(rf"daemon: bind\(\d+\) failed errno={errno.EADDRINUSE} ")
 LDAP_OPT_X_TLS_PACKAGE = 0x6011  # from ldap.h
 LDAP_OPT_PROTOCOL_VERSION = 0x0011  # from ldap.h
 LDAP_OPT_NETWORK_TIMEOUT = 0x5005  # from ldap.h
@@ -732,26 +736,43 @@ class Slapd:
         """Start slapd; a restart keeps the port.
 
         port: a port that free_port() gave before, for a slapd that starts after its clients know the URL.
+        Without a port, another process can take the port of free_port() before slapd binds it: then start()
+        tries again on a new port, up to SLAPD_START_ATTEMPTS times.
         """
-        if port:
-            self.port = port
-        elif self.port is None:
-            self.port = free_port(self.addr)
-        with open(self.log, "ab") as log:
-            # -d keeps slapd in the foreground; 256 logs the connections and operations
-            urls = self.url + "/" + (" " + self.ldapi_url if self.ldapi_dir else "")
-            self.proc = subprocess.Popen([SLAPD, "-d", "256", "-h", urls, "-f", self.conf],
-                                         stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+        fixed = port or self.port
+        for _ in range(1 if fixed else SLAPD_START_ATTEMPTS):
+            self.port = fixed or free_port(self.addr)
+            offset = os.path.getsize(self.log) if os.path.exists(self.log) else 0
+            with open(self.log, "ab") as log:
+                # -d keeps slapd in the foreground; 256 logs the connections and operations
+                urls = self.url + "/" + (" " + self.ldapi_url if self.ldapi_dir else "")
+                self.proc = subprocess.Popen([SLAPD, "-d", "256", "-h", urls, "-f", self.conf],
+                                             stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+            if self.started(offset):
+                return
+            self.end()
+            text = self.log_after(offset)
+            if not BIND_IN_USE.search(text):
+                break
+        self.stop()
+        raise AssertionError(f"slapd did not start on {self.url}:\n{text[-3000:]}")
+
+    def started(self, offset):
+        """slapd bound its port (its log after offset says "slapd starting") and accepts, before START_TIMEOUT."""
         deadline = time.monotonic() + START_TIMEOUT
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
-                break
-            if self.accepts():
-                return
+                return False
+            # without "slapd starting", a connection can go to another process on the port
+            if "slapd starting" in self.log_after(offset) and self.accepts():
+                return True
             select.select([], [], [], 0.05)
-        self.stop()
-        with open(self.log, errors="replace") as f:
-            raise AssertionError(f"slapd did not start on {self.url}:\n{f.read()[-3000:]}")
+        return False
+
+    def log_after(self, offset):
+        with open(self.log, "rb") as f:
+            f.seek(offset)
+            return f.read().decode("utf-8", "replace")
 
     def accepts(self):
         """The TCP listener and, with ldapi, the Unix socket accept a connection."""
@@ -784,6 +805,12 @@ class Slapd:
         return binds
 
     def stop(self):
+        self.end()
+        if self.ldapi_dir:
+            shutil.rmtree(self.ldapi_dir, ignore_errors=True)
+
+    def end(self):
+        """End the slapd process; stop() also removes the ldapi:// directory."""
         if self.proc is not None and self.proc.poll() is None:
             self.proc.terminate()
             try:
@@ -791,8 +818,6 @@ class Slapd:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
-        if self.ldapi_dir:
-            shutil.rmtree(self.ldapi_dir, ignore_errors=True)
 
 
 def ber(tag, *parts):
@@ -1514,6 +1539,17 @@ def setenv(env):
     return "".join(f"\t\tsetenv {name} = {slapd_arg(value)}\n" for name, value in env.items() if value is not None)
 
 
+def assert_user_name_is_a_filter_value(case, d):
+    """Names with filter syntax fail with the password of alice, no fallback follows, and alice still logs in."""
+    for user in ("al\\69ce", "alic*", "*", "alice\\", "alice)"):
+        with case.subTest(user=user), d.connect() as c:
+            case.assertEqual(c.pap(user, "alicepw").status_name, "FAIL")
+    with d.connect() as c:
+        case.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+    with d.connect() as c:
+        case.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+
+
 class LdapHarness:
     """CA, slapd and login helpers for the test classes of the LDAP back-ends."""
 
@@ -1762,6 +1798,11 @@ class LdapTests(LdapHarness):
             self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+
+    def test_user_name_with_filter_escapes(self):
+        """The user name is one value in the filter: a "*" or "\\61" in it does not find alice, a lone "\\" is no
+        back-end error."""
+        assert_user_name_is_a_filter_value(self, self.start()[1])
 
     def test_groups(self):
         """groupOfNames, nested without a limit (no LDAP_NESTED_GROUP_DEPTH): names become TACMEMBER, DNs MEMBEROF."""
@@ -3812,6 +3853,7 @@ if "-T" in sys.argv:
     os.execv(REAL, [REAL] + sys.argv[1:])
 tcp, ldapi = (urllib.parse.urlsplit(u) for u in sys.argv[sys.argv.index("-h") + 1].split())
 listener = socket.create_server((tcp.hostname, tcp.port))
+print("slapd starting", flush=True)
 time.sleep(1)
 unix = socket.socket(socket.AF_UNIX)
 unix.bind(urllib.parse.unquote(ldapi.netloc))
@@ -3836,6 +3878,72 @@ class SlapdStart(unittest.TestCase):
             slapd.start()
             with socket.socket(socket.AF_UNIX) as s:
                 self.assertEqual(s.connect_ex(os.path.join(slapd.ldapi_dir, "s")), 0)
+
+
+    def taken_port(self, listen):
+        """[port] and a patch of free_port() for Slapd: another socket binds the first port that it gives.
+
+        listen: that socket also listens, so it accepts the connections for the port.
+        """
+        taken = []
+
+        def free_port_taken(address, exclude=(), real=free_port):
+            port = real(address, exclude)
+            if not taken:
+                holder = socket.socket()
+                self.addCleanup(holder.close)
+                holder.bind((address, port))
+                if listen:
+                    holder.listen()
+                taken.append(port)
+            return port
+        return taken, unittest.mock.patch.object(sys.modules[__name__], "free_port", free_port_taken)
+
+    def test_start_takes_a_new_port_when_the_first_one_is_taken(self):
+        """Another socket binds the port of free_port() before slapd: start() starts slapd on a new port."""
+        for listen in (False, True):
+            with self.subTest(listen=listen):
+                directory = tempfile.mkdtemp(prefix="slapd-start-")
+                self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+                taken, patch = self.taken_port(listen)
+                with patch:
+                    slapd = Slapd(directory)
+                    self.addCleanup(slapd.stop)
+                    slapd.start()
+                self.assertNotEqual(slapd.port, taken[0])
+                self.assertIsNone(slapd.proc.poll())
+                self.assertTrue(slapd.accepts())
+
+    def test_start_on_a_given_port_fails_when_it_is_taken(self):
+        """start(port) cannot change the port that the clients know: a taken port fails at once, with the slapd log."""
+        directory = tempfile.mkdtemp(prefix="slapd-start-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        holder = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(holder.close)
+        slapd = Slapd(directory)
+        self.addCleanup(slapd.stop)
+        # the errno number, not the strerror() text: musl says "Address in use", glibc "Address already in use"
+        with self.assertRaisesRegex(AssertionError, r"slapd did not start(.|\n)*" + BIND_IN_USE.pattern):
+            slapd.start(holder.getsockname()[1])
+        self.assertEqual(slapd.port, holder.getsockname()[1])
+
+    def test_start_does_not_retry_other_failures(self):
+        """slapd that stops for another reason than a taken port: start() fails after one try, with the slapd log."""
+        directory = tempfile.mkdtemp(prefix="slapd-start-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        slapd = Slapd(directory)
+        self.addCleanup(slapd.stop)
+        with open(slapd.conf, "a") as f:
+            f.write("no-such-directive\n")
+        ports = []
+
+        def free_port_counted(address, exclude=(), real=free_port):
+            ports.append(real(address, exclude))
+            return ports[-1]
+        patch = unittest.mock.patch.object(sys.modules[__name__], "free_port", free_port_counted)
+        with patch, self.assertRaisesRegex(AssertionError, "slapd did not start(.|\n)*no-such-directive"):
+            slapd.start()
+        self.assertEqual(len(ports), 1)
 
 
 class ListenerStop(unittest.TestCase):
@@ -4388,6 +4496,11 @@ class LdapPerlTacacsSchema(LdapPerlOldCase):
 
 class LdapPerlGeneric(LdapPerlOldCase):
     """mavis_tacplus_ldap.pl with LDAP_SERVER_TYPE = generic."""
+
+    def test_user_name_with_filter_escapes(self):
+        """The user name is one value in the filter: "\\69" in it does not find alice, a lone "\\" is no back-end
+        error."""
+        assert_user_name_is_a_filter_value(self, self.start(self.slapd().url, LDAP_SKIP_STARTTLS="1"))
 
     def test_shadow_expire(self):
         """shadowExpire -1 does not expire (shadow(5)), shadowExpire 1 expired in 1970."""
@@ -4950,6 +5063,18 @@ class LdapPerlAuthOnly(LdapHarness, DaemonTestCase):
                 watchdog.cancel()
                 p.kill()
         self.assertEqual([dn for dn, over_tls in slapd.binds() if not over_tls], [])
+
+    def test_user_name_with_filter_escapes(self):
+        """The user name is one value in the filter: "\\69" in it does not find alice (NFD for the next module), a
+        lone "\\" is no back-end error."""
+        slapd = self.slapd()
+        env = {**os.environ, "LDAP_HOSTS": slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER,
+               "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"}
+        for user, expected in (("al\\69ce", "NFD"), ("alice\\", "NFD"), ("alice", "ACK")):
+            with self.subTest(user=user):
+                p = subprocess.run([PERL, LDAP_PERL_AUTHONLY], input=f"4 {user}\n8 alicepw\n49 AUTH\n=\n".encode(),
+                                   capture_output=True, env=env, timeout=60, check=False)
+                self.assertEqual(dict(re.findall(r"(?m)^(\d+) (.*)$", p.stdout.decode())).get("6"), expected, p)
 
     def test_skip_starttls(self):
         """LDAP_SKIP_STARTTLS=1: the binds in clear text, and a warning on stderr."""
@@ -6064,10 +6189,13 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
     def test_servers_down(self):
         """All servers of LDAP_HOSTS down: a backend error at once; a later request finds the second server up."""
         down = free_port("127.0.0.1")
-        # slapd starts later on this port
         slapd = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))))
         self.addCleanup(slapd.stop)
-        slapd.port = free_port("127.0.0.1")
+        # a bound socket without listen() refuses connections and keeps the port of the later slapd
+        holder = socket.socket()
+        self.addCleanup(holder.close)
+        holder.bind(("127.0.0.1", 0))
+        slapd.port = holder.getsockname()[1]
         extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"})
         hosts = f"ldap://127.0.0.1:{down} {slapd.url}"
         d = self.start_daemon("authentication fallback period = 3\n" +
@@ -6076,6 +6204,7 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
         # a backend error: the fallback-only user can log in
         self.assert_login(d, "FAIL")
         self.assertLess(time.monotonic() - start, 5)
+        holder.close()
         slapd.start()
         # just after the fallback period: each new pool tries a failed address again at once
         select.select([], [], [], 4)

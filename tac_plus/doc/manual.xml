@@ -1663,6 +1663,7 @@ host = router { ... client realm = clients ... }</screen>
               <para><literal>permit if-authenticated =</literal> (
             <literal>yes</literal> | <literal>no</literal> )</para>
               <para>This will cause authorization for users unknown to the daemon to succeed (e.g. when logging in locally while the daemon is down or while initially configuring TACACS+ support and messing up).</para>
+              <para>A user is not unknown if the MAVIS answer for the user has a malformed list (for example, after a <literal>groups filter</literal> or a module script refused the answer). Authorization for this user fails.</para>
             </listitem>
           </itemizedlist>
         </section>

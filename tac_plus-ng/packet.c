@@ -335,8 +335,11 @@ void send_author_reply_mfa(tac_session *session)
 	mavis_lookup(session, send_author_reply_mfa, AV_V_TACTYPE_MFA, PW_LOGIN);
 	return;
     }
-    if (session->mavisauth_res != S_permit)
-	session->author_data->status = TAC_PLUS_AUTHOR_STATUS_FAIL;
+    // the saved data and arguments are for a PASS
+    if (session->mavisauth_res != S_permit) {
+	send_author_reply_final(session, TAC_PLUS_AUTHOR_STATUS_FAIL, session->author_data->msg, NULL, 0, NULL);
+	return;
+    }
 
     send_author_reply_final(session, session->author_data->status, session->author_data->msg, session->author_data->data, session->author_data->out_cnt,
 			    session->author_data->out_args);
@@ -493,6 +496,9 @@ static int rad_send_reply(tac_session *session, u_char status)
 
 void rad_send_authen_reply(tac_session *session, u_char status, char *msg)
 {
+    // the profile and MS-CHAPv2 attributes are for an Access-Accept
+    if (status == RADIUS_CODE_ACCESS_REJECT)
+	session->radius_data->data_len = 0;
     if (msg && *msg) {
 	size_t msg_len = strlen(msg);
 	size_t data_len = session->radius_data->data_len;
@@ -1239,6 +1245,16 @@ void tac_read(struct context *ctx, int cur)
     tac_session *session = RB_lookup_session(ctx->sessions, ctx->hdr.tac.session_id);
 
     if (session) {
+	// RFC 8907 4.1: a client sends odd numbers only; an even number matched while the session waited for its reply
+	if (!(ctx->hdr.tac.seq_no & 1)) {
+	    report(session, LOG_ERR, ~0, "%s: sequence number %d ends session %.8x", ctx->device_addr_ascii.txt, (int) ctx->hdr.tac.seq_no,
+		   ntohl(ctx->hdr.tac.session_id));
+	    // no use of ctx after cleanup_session(), which may free it
+	    mem_free(ctx->mem, &ctx->in);
+	    ctx->hdroff = 0;
+	    cleanup_session(session, 1);
+	    return;
+	}
 	if (session->seq_no / 2 == ctx->host->max_rounds) {
 	    report(session, LOG_ERR, ~0,
 		   "%s: Limit of %d rounds reached for session %.8x", ctx->device_addr_ascii.txt, (int) ctx->host->max_rounds,
@@ -1249,8 +1265,13 @@ void tac_read(struct context *ctx, int cur)
 	    return;
 	}
 	session->seq_no++;
-	if (!session->user_is_session_specific)
+	if (!session->user_is_session_specific) {
+	    // the cached MAVIS user can leave the cache before this packet: a login prefetch then asks for INFO again
+	    if (session->user && session->user->dynamic && !session->flag_mavis_auth
+		&& session->ctx->realm->mavis_login_prefetch == TRISTATE_YES)
+		session->flag_mavis_info = 0;
 	    session->user = NULL;	/* may be outdated */
+	}
 	if (session->seq_no != ctx->hdr.tac.seq_no) {
 	    report(session, LOG_ERR, ~0,
 		   "%s: Illegal sequence number %d (!= %d) for session %.8x",
