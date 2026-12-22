@@ -7296,9 +7296,14 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         self.addCleanup(shutil.rmtree, cache)
         return cache
 
-    def start(self, cache, childs=(1, 1)):
-        return self.start_daemon('\tmavis module = tacinfo_cache { directory = "%s" }\n' % cache
-                                 + Stub.module(childs=childs) + BACKEND + SHELL_BY_GROUP)
+    def start(self, cache, childs=(1, 1), hook=None):
+        return (hook or self).start_daemon('\tmavis module = tacinfo_cache { directory = "%s" }\n' % cache
+                                           + Stub.module(childs=childs) + BACKEND + SHELL_BY_GROUP)
+
+    def hook(self):
+        """tactest/spawnd_hook.c in the daemon: "fail-rename-taint" fails each taint file write."""
+        from test_radius_udp_queue import SpawndHook
+        return SpawndHook(self)
 
     def author(self, d, rem_addr="127.0.0.1"):
         with d.connect() as c:
@@ -7418,10 +7423,15 @@ class TacinfoCacheUserTaint(DaemonTestCase):
                 result[path] = f.read()
         return result
 
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
     def test_taint_file_that_the_module_cannot_write(self):
         """No cache for the user while the module cannot write the taint file; a later write ends this."""
+        self.no_taint_write("fail-rename-taint")
+
+    def no_taint_write(self, fault):
         cache = self.cache_dir()
-        d = self.start(cache)
+        hook = self.hook()
+        d = self.start(cache, hook=hook)
         stub = Stub(d)
         self.must_change(d, stub)
         stub.set(users=self.OLD)
@@ -7429,7 +7439,7 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         taint = self.taint_file(cache)
         with open(taint, "rb") as f:
             generation = f.read()
-        blocks = self.block_taint_write(d, stub, cache)
+        hook.arm(fault)
         self.must_change(d, stub, "10.1.1.1")
         stub.set(users=self.NEW)
         files = self.snapshot(cache)
@@ -7438,30 +7448,44 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         self.assertEqual(self.snapshot(cache), files, "no cache write")
         with open(taint, "rb") as f:
             self.assertEqual(f.read(), generation)
-        for block in blocks:
-            shutil.rmtree(block)
+        self.assertEqual(sorted(os.listdir(os.path.dirname(taint))), [os.path.basename(taint)], "a temporary file stays")
+        os.unlink(hook.path(fault))
         for _ in range(2):
             self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=1"]))
         with open(taint, "rb") as f:
             self.assertNotEqual(f.read(), generation)
         self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "INFO", "AUTH", "INFO", "INFO", "INFO"])
+        return hook
 
-    @staticmethod
-    def block_taint_write(d, stub, cache):
-        """A directory at each temporary name of the taint file of alice: the module cannot write it.
+    @unittest.skipUnless(LINUX, "/proc")
+    def test_temporary_file_of_another_process(self):
+        """Another process has its temporary file at the old temporary name of this process: the taint file write keeps it.
 
-        The temporary names end in the process ID at module start: the master or the worker (the parent of a
-        backend child of the stub).
+        The temporary name of a taint file write ended in the process ID. A process with the same ID in another PID
+        namespace and the same cache directory removed the temporary file of the other one.
         """
-        import hashlib
-        name = hashlib.md5(b"tacinfo_cache taint\0alice").hexdigest()
+        cache = self.cache_dir()
+        d = self.start(cache)
+        stub = Stub(d)
+        self.must_change(d, stub)
+        taint = self.taint_file(cache)
+        with open(taint, "rb") as f:
+            generation = f.read()
         pids = {d.pid}
         for child in {e["pid"] for e in stub.requests()}:
-            pids.add(int(subprocess.run(["ps", "-o", "ppid=", "-p", str(child)], capture_output=True, text=True).stdout))
-        blocks = [os.path.join(cache, name[:2], "%s-%s" % (name, struct.pack("=i", pid).hex())) for pid in pids]
-        for block in blocks:
-            os.makedirs(os.path.join(block, "x"))
-        return blocks
+            with open("/proc/%d/stat" % child) as f:
+                pids.add(int(f.read().rsplit(")", 1)[1].split()[1]))
+        others = [os.path.join(os.path.dirname(taint), "%s-%s" % (os.path.basename(taint)[:-2], struct.pack("=i", pid).hex()))
+                  for pid in pids]
+        for path in others:
+            with open(path, "w") as f:
+                f.write("other\n")
+        self.must_change(d, stub, "10.1.1.1")
+        with open(taint, "rb") as f:
+            self.assertNotEqual(f.read(), generation, "no new generation")
+        for path in others:
+            with open(path) as f:
+                self.assertEqual(f.read(), "other\n", path)
 
     def test_unsafe_taint_subdirectory_without_the_taint_file(self):
         """Group members can write to the subdirectory of the taint file, and its taint file is gone: no cache for the user.
@@ -7487,29 +7511,30 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         self.assertEqual(self.snapshot(cache), files, "no cache write")
         self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "AUTH", "INFO", "INFO"])
 
-    def start_realms(self, cache, lab_cache):
+    def start_realms(self, cache, lab_cache, hook=None):
         module = '\tmavis module = tacinfo_cache { directory = "%s" }\n' + Stub.module(childs=(1, 1))
-        return self.start_daemon(module % cache + BACKEND + SHELL_BY_GROUP
-                                 + "\trealm lab {\n" + module % lab_cache + BACKEND + "\t}\n",
-                                 listen={"lab": "realm = lab"})
+        return (hook or self).start_daemon(module % cache + BACKEND + SHELL_BY_GROUP
+                                           + "\trealm lab {\n" + module % lab_cache + BACKEND + "\t}\n",
+                                           listen={"lab": "realm = lab"})
 
     @staticmethod
     def shell(d, listener=None):
         with d.connect(listener=listener) as c:
             return c.author("alice", ["service=shell", "cmd="]).args
 
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
     def test_first_request_of_a_realm_after_a_failed_taint_write(self):
         """The first request of the module of a realm tries the taint file write that the module of another realm could not do."""
         cache = self.cache_dir()
-        d = self.start_realms(cache, cache)
+        hook = self.hook()
+        d = self.start_realms(cache, cache, hook)
         stub = Stub(d)
         self.must_change(d, stub)
         with open(self.taint_file(cache), "rb") as f:
             generation = f.read()
-        blocks = self.block_taint_write(d, stub, cache)
+        hook.arm("fail-rename-taint")
         self.must_change(d, stub)
-        for block in blocks:
-            shutil.rmtree(block)
+        os.unlink(hook.path("fail-rename-taint"))
         stub.set(users=self.NEW)
         before = stub.count("INFO")
         self.assertEqual(self.shell(d, "lab"), ["priv-lvl=1"])
@@ -7518,16 +7543,19 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         self.assertEqual(self.shell(d, "lab"), ["priv-lvl=1"])
         self.assertEqual(stub.count("INFO") - before, 1, "the second request of lab is a cache hit")
 
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
     def test_taint_file_write_fails_in_one_of_two_directories(self):
         """A taint file write for the user in the directory of another realm does not end the failure in this one."""
         cache, lab_cache = self.cache_dir(), self.cache_dir()
-        d = self.start_realms(cache, lab_cache)
+        hook = self.hook()
+        d = self.start_realms(cache, lab_cache, hook)
         stub = Stub(d)
         self.must_change(d, stub)
         stub.set(users=self.OLD)
         self.assertEqual(self.shell(d), ["priv-lvl=15"])
         (kept,) = cache_entries(cache)
-        self.block_taint_write(d, stub, cache)
+        with open(hook.path("fail-rename-taint"), "w") as f:
+            f.write(os.path.realpath(cache))
         self.must_change(d, stub, "10.1.1.1")
         self.assertEqual(cache_entries(cache), [kept])
         with d.connect(listener="lab") as c:
@@ -7536,15 +7564,17 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         stub.set(users=self.NEW)
         self.assertEqual(self.shell(d), ["priv-lvl=1"], "the old answer after the taint file write in lab")
 
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
     def test_taint_file_that_another_realm_cannot_write(self):
         """Two realms with their own module in one process: a taint file write that failed in one stops the cache of the other."""
         cache = self.cache_dir()
-        d = self.start_realms(cache, cache)
+        hook = self.hook()
+        d = self.start_realms(cache, cache, hook)
         stub = Stub(d)
         self.must_change(d, stub)
         stub.set(users=self.OLD)
         self.assertEqual(self.shell(d, "lab"), ["priv-lvl=15"])
-        self.block_taint_write(d, stub, cache)
+        hook.arm("fail-rename-taint")
         self.must_change(d, stub)
         stub.set(users=self.NEW)
         self.assertEqual(self.shell(d, "lab"), ["priv-lvl=1"], "the old answer in lab")

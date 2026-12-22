@@ -491,13 +491,9 @@ static int taint_write(mavis_ctx *mcx, char *taint)
 	r[i] = arc4random();
     char gen[TAINT_GEN_LEN + 1];
     tohex((u_char *) r, sizeof(r), gen);
-    // "xx/<hash>" of the taint file and the suffix of the temporary names; mavis_recv_out() fills the rest of hashfile_tmp
-    char *suffix = mcx->hashfile_tmp + 35;
-    size_t len = 35 + strlen(suffix) + 1;
-    char *tmp = Xcalloc(1, len);
-    memcpy(tmp, taint, 35);
-    memcpy(tmp + 35, suffix, len - 36);
-    unlinkat(mcx->dir, tmp, 0);
+    // "xx/<hash>-<generation>": a new name for each write, so a write of another process does not use it
+    char tmp[TAINT_NAME_SIZE + TAINT_GEN_LEN];
+    snprintf(tmp, sizeof(tmp), "%.35s-%s", taint, gen);
     int res = -1;
     int fn = openat(mcx->dir, tmp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
     if (fn > -1) {
@@ -509,7 +505,6 @@ static int taint_write(mavis_ctx *mcx, char *taint)
 	if (res)
 	    unlinkat(mcx->dir, tmp, 0);
     }
-    free(tmp);
     return res ? -1 : 0;
 }
 

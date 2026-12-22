@@ -15,6 +15,8 @@
  *       to "full-written-udp"
  *   monotonic-offset: while it exists, clock_gettime(CLOCK_MONOTONIC) adds the seconds in it (the DTLS cookie key)
  *   fail-sendto-N: each sendto() to IP port N fails with EACCES and creates "sendto-failed"
+ *   fail-rename-taint: while it exists, renameat() to a name that ends in ".t" (a tacinfo_cache taint file) fails with
+ *       ENOSPC; if the file holds a directory path, only for a directory descriptor of that path
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -246,4 +248,40 @@ ssize_t sendto(int fd, const void *buf, size_t len, int flags, const struct sock
 	}
     }
     return real(fd, buf, len, flags, sa, sa_len);
+}
+
+static int armed(const char *name, char *text, size_t size)
+{
+    const char *dir = getenv("TACTEST_SPAWND_HOOK");
+    char path[4096];
+    if (!dir)
+	return 0;
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    int fd = (int) syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+	return 0;
+    ssize_t n = text ? read(fd, text, size - 1) : 0;
+    if (text)
+	text[n > 0 ? n : 0] = 0;
+    close(fd);
+    return 1;
+}
+
+int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath)
+{
+    static int (*real)(int, const char *, int, const char *);
+    if (!real)
+	real = (int (*)(int, const char *, int, const char *)) dlsym(RTLD_NEXT, "renameat");
+    size_t len = strlen(newpath);
+    char only[4096], fd_path[64], dir[4096];
+    if (len > 2 && !strcmp(newpath + len - 2, ".t") && armed("fail-rename-taint", only, sizeof(only))) {
+	snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", newdirfd);
+	ssize_t n = readlink(fd_path, dir, sizeof(dir) - 1);
+	dir[n > 0 ? n : 0] = 0;
+	if (!*only || !strcmp(only, dir)) {
+	    errno = ENOSPC;
+	    return -1;
+	}
+    }
+    return real(olddirfd, oldpath, newdirfd, newpath);
 }
