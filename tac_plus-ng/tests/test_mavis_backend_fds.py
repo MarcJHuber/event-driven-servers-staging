@@ -188,7 +188,6 @@ class BackendFds(DaemonTestCase):
             self.wait_for_log(d)
             (pid,) = first
             d.baseline.forget(pid)
-            # SIGKILL: the worker starts its back-ends with SIGTERM blocked
             os.kill(pid, signal.SIGKILL)
             deadline = time.monotonic() + 30
             while True:

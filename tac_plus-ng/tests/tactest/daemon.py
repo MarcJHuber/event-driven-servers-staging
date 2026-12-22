@@ -487,9 +487,10 @@ def sigstop(pid, timeout=5):
 
 
 def signal_masks(pid):
-    """ShdPnd (the signals that wait for the process), SigBlk (blocked) and SigCgt (caught) of pid, as bit masks."""
+    """ShdPnd (the signals that wait for the process), SigBlk (blocked), SigIgn (ignored) and SigCgt (caught) of pid,
+    as bit masks."""
     with open("/proc/%d/status" % pid) as f:
-        fields = (line.split() for line in f if line.startswith(("ShdPnd:", "SigBlk:", "SigCgt:")))
+        fields = (line.split() for line in f if line.startswith(("ShdPnd:", "SigBlk:", "SigIgn:", "SigCgt:")))
         return {name.rstrip(":"): int(mask, 16) for name, mask in fields}
 
 
