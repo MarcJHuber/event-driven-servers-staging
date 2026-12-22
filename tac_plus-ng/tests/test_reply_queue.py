@@ -165,7 +165,7 @@ class ReplyQueueLimit(DaemonTestCase):
     def test_65th_delayed_reply_closes_the_connection(self):
         # manual.xml, "password max-attempts": the daemon closes the connection and drops the queued replies
         c, _ = self.failed_logins(65)
-        self.assertTrue(c.closed(timeout=CLOSE_TIMEOUT), "a reply came, or the connection stays open")
+        self.assertTrue(c.closed(timeout=TIMEOUT), "a reply came, or the connection stays open")
 
     @needs_loopback_net
     def test_radius_over_tcp_replies(self):
