@@ -6146,6 +6146,7 @@ class CacheDirectory(DaemonTestCase):
                     self.login(module, directory, "%s-%o" % (module, mode))
                     self.assertCacheFile(directory)
 
+    @unittest.skipUnless(LINUX, "search-only access needs O_SEARCH or O_PATH; the test knows O_PATH only on Linux")
     def test_directory_without_read_permission_is_used(self):
         """Mode 0300: the module searches and writes the directory, it does not list it."""
         for module in self.MODULES:
