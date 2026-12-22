@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 0d53e3e290b67ba3160316b92db176eadcfc0dae $
+   $Id: a86a7b193db881f9c60f3a4ba94ab6695c303468 $
      __________________________________________________________
 
    Table of Contents
@@ -1612,6 +1612,10 @@ mavis format custom_0 = "${server.address} ${server.port}"
        Authenticate users via MAVIS MFA. These directives work in
        user context, too. Also, you may use them in scripts (for
        authorizing shell access, for example.)
+       If the back-end does not accept the second factor, the
+       daemon sends FAIL (TACACS+) or Access-Reject (RADIUS). This
+       reply does not contain the login message, the authorization
+       arguments or the RADIUS attributes of a successful reply.
      * mavis backend acl = acl
        An ACL in a realm without a module now controls the module
        of the parent realm.
@@ -4905,6 +4909,10 @@ tes
         set radius[cisco:Cisco-AVPair] = "shell:priv-lvl=7"
         permit
     }
+
+   The daemon sends the attributes of the set clauses only in an
+   Access-Accept. An Access-Reject does not contain them, also if
+   the script sets them before deny.
      __________________________________________________________
 
 6.6. RADIUS EAP-TLS
