@@ -50,7 +50,8 @@ import unittest
 from unittest import mock
 
 from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, Syslog, concurrently, config, crypto, detect,
-                     features, needs_loopback_net, needs_syslog, prefix, run_with_group_db, syslog_outside, tacacs)
+                     features, needs_loopback_net, needs_syslog, prefix, run_in_pid_namespace, run_with_group_db,
+                     syslog_outside, tacacs)
 from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers, scratch_dir
 from test_radius import DICTIONARY, NAS, SECRET
 from test_radius_callcheck import MAB_USER, mab
@@ -5940,6 +5941,8 @@ class CacheDirectory(DaemonTestCase):
 
     CONFIG = None
     MODULES = ("tacinfo_cache", "tacauth_limit")
+    # the probe files of test_probe_file_in_a_directory_that_the_daemon_cannot_write_to() cover the pids below
+    PROBE_PIDS = 4096
 
     def login(self, module, directory, name, kept=True, daemon=None):
         """A login that module writes to directory (kept), or one that it does not write; gives the daemon."""
@@ -6006,17 +6009,22 @@ class CacheDirectory(DaemonTestCase):
                     self.login(module, os.path.join(link, last), module)
                     self.assertEqual(self.files(target), [])
 
+    def cache_daemon(self, module, directory, name):
+        """A daemon with module and directory, and its stub: alice is in the group admins."""
+        limit = "blacklist count = 2" if module == "tacauth_limit" else ""
+        d = self.start_daemon('\tmavis module = %s { directory = "%s" %s }\n' % (module, directory, limit)
+                              + Stub.module(childs=(1, 1)) + BACKEND + SHELL_BY_GROUP, name=name)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "member": ["admins"]}})
+        return d, stub
+
     def cached(self, module, name):
         """A daemon with module, after the request that writes one file; gives the daemon, the stub, the directory,
         the path of the file relative to the directory, and the data of a file that changes the next answer."""
         top = self.directory(name)
         directory = os.path.join(top, "cache")
         os.mkdir(directory, 0o700)
-        limit = "blacklist count = 2" if module == "tacauth_limit" else ""
-        d = self.start_daemon('\tmavis module = %s { directory = "%s" %s }\n' % (module, directory, limit)
-                              + Stub.module(childs=(1, 1)) + BACKEND + SHELL_BY_GROUP, name=name)
-        stub = Stub(d)
-        stub.set(users={"alice": {"password": "pw", "member": ["admins"]}})
+        d, stub = self.cache_daemon(module, directory, name)
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "pw" if module == "tacinfo_cache" else "wrong").status_name,
                              "PASS" if module == "tacinfo_cache" else "FAIL")
@@ -6162,6 +6170,30 @@ class CacheDirectory(DaemonTestCase):
                 self.login(module, directory, module, daemon=d)
                 self.assertEqual(d.workers(), workers, "a new worker did the second login")
                 self.assertEqual(self.files(directory), [])
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user and pid namespace (Linux, unshare)")
+    @unittest.skipIf(os.geteuid() == 0, "root can write to a directory with mode 0500")
+    def test_probe_file_in_a_directory_that_the_daemon_cannot_write_to(self):
+        """A file with the name of the write probe opens also in a mode 0500 directory: the module stays off.
+
+        The name has the pid of the worker. In a new pid namespace the worker has one of the first pids.
+        """
+        if run_in_pid_namespace(self):
+            return
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                _, _, directory, name, other = self.cached(module, module + "-probe")
+                with open(os.path.join(directory, name), "wb") as f:
+                    f.write(other)
+                for pid in range(1, self.PROBE_PIDS):
+                    with open(os.path.join(directory, struct.pack("=i", pid).hex()), "wb"):
+                        pass
+                os.chmod(directory, 0o500)
+                self.addCleanup(os.chmod, directory, 0o700)
+                d, _ = self.cache_daemon(module, directory, module + "-probe-off")
+                workers = d.workers()
+                self.assertTrue(workers and max(workers) < self.PROBE_PIDS, workers)
+                self.assertAnswerOfTheBackend(module, d)
 
     def test_missing_directory_is_created(self):
         for module in self.MODULES:

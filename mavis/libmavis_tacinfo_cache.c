@@ -199,8 +199,11 @@ static int mavis_init_in(mavis_ctx *mcx)
 	fn = mcx->dir > -1 ? openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_WRONLY | O_NOFOLLOW | O_NONBLOCK, 0600) : -1;
 	if (fn > -1) {
 	    close(fn);
-	    unlinkat(mcx->dir, mcx->hashfile_tmp, 0);
-	} else if (mcx->dir > -1)
+	    // without O_EXCL a file that is there opens also in a directory that the module cannot write to
+	    if (unlinkat(mcx->dir, mcx->hashfile_tmp, 0) && errno != ENOENT)
+		fn = -1;
+	}
+	if (fn < 0 && mcx->dir > -1)
 	    logerr("module %s: can't write to directory %s", MAVIS_name, mcx->hashdir);
 
 	UNUSED_RESULT(setegid(mcx->egid));
