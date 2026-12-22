@@ -462,7 +462,13 @@ static int taint_get(mavis_ctx *mcx, char *taint, char *gen)
 	return -1;
     int fn = mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, taint);
     if (fn < 0) {
+	// missing: no subdirectory, or no file in a subdirectory that passes the checks
 	struct stat st;
+	char subdir[3] = { taint[0], taint[1], 0 };
+	if (fstatat(mcx->dir, subdir, &st, AT_SYMLINK_NOFOLLOW))
+	    return errno == ENOENT ? 0 : -1;
+	if (mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, taint, 0))
+	    return -1;
 	return (fstatat(mcx->dir, taint, &st, AT_SYMLINK_NOFOLLOW) && errno == ENOENT) ? 0 : -1;
     }
     ssize_t len = Read(fn, gen, TAINT_GEN_LEN + 1);

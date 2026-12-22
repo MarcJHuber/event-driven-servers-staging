@@ -7463,6 +7463,30 @@ class TacinfoCacheUserTaint(DaemonTestCase):
             os.makedirs(os.path.join(block, "x"))
         return blocks
 
+    def test_unsafe_taint_subdirectory_without_the_taint_file(self):
+        """Group members can write to the subdirectory of the taint file, and its taint file is gone: no cache for the user.
+
+        The module took a missing taint file as "no removal" also when the subdirectory failed the checks. Then
+        the names of the user before the first removal were in use again, with the old answers in their files.
+        """
+        cache = self.cache_dir()
+        d = self.start(cache)
+        stub = Stub(d)
+        stub.set(users=self.OLD)
+        self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=15"]))
+        (kept,) = cache_entries(cache)
+        self.must_change(d, stub)
+        taint = self.taint_file(cache)
+        self.assertNotEqual(os.path.dirname(taint), os.path.dirname(kept), "the test needs two subdirectories")
+        os.chmod(os.path.dirname(taint), 0o770)
+        os.unlink(taint)
+        stub.set(users=self.NEW)
+        files = self.snapshot(cache)
+        for _ in range(2):
+            self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=1"]), "the answer before the removal")
+        self.assertEqual(self.snapshot(cache), files, "no cache write")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "AUTH", "INFO", "INFO"])
+
     def start_realms(self, cache, lab_cache):
         module = '\tmavis module = tacinfo_cache { directory = "%s" }\n' + Stub.module(childs=(1, 1))
         return self.start_daemon(module % cache + BACKEND + SHELL_BY_GROUP
