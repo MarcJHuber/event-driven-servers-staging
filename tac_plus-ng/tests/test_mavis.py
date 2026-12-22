@@ -613,7 +613,7 @@ class TacinfoCacheUserTimeout(DaemonTestCase):
         return r.status_name, r.args
 
     def test_expired_answer_goes_to_the_backend(self):
-        d, stub = self.start("user cache timeout = 60", 120)
+        d, stub = self.start("user cache timeout = 60", 90)
         self.assertEqual(self.author(d)[0], "FAIL")
         self.assertEqual([e["result"] for e in stub.requests()], ["ACK", "NOTFOUND"])
 
@@ -622,10 +622,33 @@ class TacinfoCacheUserTimeout(DaemonTestCase):
         self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=15"]))
         self.assertEqual([e["result"] for e in stub.requests()], ["ACK"])
 
-    def test_no_timeout_without_the_setting(self):
-        d, stub = self.start("", 365 * 86400)
+    def test_default_timeout_sends_an_old_answer_to_the_backend(self):
+        """Without the setting the timeout is 120 s (manual): a file of 150 s is not an answer."""
+        d, stub = self.start("", 150)
+        self.assertEqual(self.author(d)[0], "FAIL")
+        self.assertEqual([e["result"] for e in stub.requests()], ["ACK", "NOTFOUND"])
+
+    def test_default_timeout_uses_a_younger_answer(self):
+        d, stub = self.start("", 90)
         self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=15"]))
         self.assertEqual([e["result"] for e in stub.requests()], ["ACK"])
+
+    def test_none_keeps_the_answer_without_a_limit(self):
+        """ "user cache timeout = none" is for a backend that cannot answer INFO requests (RADIUS, manual)."""
+        d, stub = self.start("user cache timeout = none", 365 * 86400)
+        self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=15"]))
+        self.assertEqual([e["result"] for e in stub.requests()], ["ACK"])
+
+    def test_negative_timeout_is_a_parse_error(self):
+        """A negative value would mean "never" for the other timeouts of the module, so it is not a form of "none"."""
+        for value, code in (("-1", 78), ("0", 0), ("none", 0)):
+            with self.subTest(value=value):
+                body = '\tmavis module = tacinfo_cache { directory = "/tmp" user cache timeout = %s }\n' % value
+                path = self.scratch_file("user-cache-timeout.cfg", config.render(body=body + Stub.module() + BACKEND + PERMIT))
+                rc, out = parse_only(path)
+                self.assertEqual(rc, code, out[-2000:])
+                if code:
+                    self.assertIn("user cache timeout must be 0 or more seconds, or none", out)
 
 
 PERMIT_ADMIN = """

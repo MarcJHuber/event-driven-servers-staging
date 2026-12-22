@@ -229,7 +229,7 @@ static int mavis_init_in(mavis_ctx *mcx)
 static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
 {
     DebugIn(DEBUG_MAVIS);
-    mcx->user_cache_timeout = -1;
+    mcx->user_cache_timeout = 120;
     mcx->device_cache_timeout = 60;
     mcx->dacl_cache_timeout = 60;
     mcx->mab_cache_timeout = 60;
@@ -258,6 +258,14 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
 	    parse(sym, S_cache);
 	    parse(sym, S_timeout);
 	    parse(sym, S_equal);
+	    if (sym->code == S_none) {
+		// -1: no limit
+		mcx->user_cache_timeout = -1;
+		sym_get(sym);
+		continue;
+	    }
+	    if (*sym->buf == '-')
+		parse_error(sym, "user cache timeout must be 0 or more seconds, or none");
 	    mcx->user_cache_timeout = parse_int(sym);
 	    continue;
 	case S_device:
@@ -429,7 +437,7 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	struct stat st = { 0 };
 	av_ctx *a = NULL;
 	if (!fstat(fn, &st)
-	    && !(!strcmp(t, AV_V_TACTYPE_INFO) && mcx->user_cache_timeout > -1 && (st.st_mtime + mcx->user_cache_timeout < io_now.tv_sec))
+	    && !(!strcmp(t, AV_V_TACTYPE_INFO) && mcx->user_cache_timeout > -1 && (io_now.tv_sec - st.st_mtime > mcx->user_cache_timeout))
 	    && !(!strcmp(t, AV_V_TACTYPE_HOST) && (st.st_mtime + mcx->device_cache_timeout < io_now.tv_sec))
 	    && !(!strcmp(t, AV_V_TACTYPE_DACL) && (st.st_mtime + mcx->dacl_cache_timeout < io_now.tv_sec))
 	    && !(!strcmp(t, AV_V_TACTYPE_MAB) && (st.st_mtime + mcx->mab_cache_timeout < io_now.tv_sec)))
