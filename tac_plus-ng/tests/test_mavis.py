@@ -8378,6 +8378,9 @@ class CacheDirectory(DaemonTestCase):
                     self.assertEqual(c.pap("alice", "pw" if module == "tacinfo_cache" else "wrong").status_name,
                                      "PASS" if module == "tacinfo_cache" else "FAIL")
                 self.assertEqual(self.files(directory), [path])
+                if module == "tacauth_limit":
+                    with open(path, "rb") as f:
+                        self.assertTrue(f.read().startswith(b"count = 2\n"), "the next write did not count")
 
     @needs_syslog
     def test_failed_write_is_logged(self):
