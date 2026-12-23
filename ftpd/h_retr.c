@@ -30,8 +30,8 @@ void h_retr(struct context *ctx, char *arg)
     if (ctx->dfn > -1 && io_get_cb_i(ctx->io, ctx->dfn) == (void *) accept_data) {
 	io_set_i(ctx->io, ctx->dfn);
 	io_clr_o(ctx->io, ctx->dfn);
-	io_set_cb_e(ctx->io, ctx->dfn, (void *) cleanup_data);
-	io_set_cb_h(ctx->io, ctx->dfn, (void *) cleanup_data);
+	io_set_cb_e(ctx->io, ctx->dfn, (void *) data_open_failed);
+	io_set_cb_h(ctx->io, ctx->dfn, (void *) data_open_failed);
     }
 
     ctx->quota_update_on_close = 0;

@@ -133,8 +133,8 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
     if (ctx->dfn > -1 && io_get_cb_i(ctx->io, ctx->dfn) == (void *) accept_data) {
 	io_set_i(ctx->io, ctx->dfn);
 	io_clr_o(ctx->io, ctx->dfn);
-	io_set_cb_e(ctx->io, ctx->dfn, (void *) cleanup_data);
-	io_set_cb_h(ctx->io, ctx->dfn, (void *) cleanup_data);
+	io_set_cb_e(ctx->io, ctx->dfn, (void *) data_open_failed);
+	io_set_cb_h(ctx->io, ctx->dfn, (void *) data_open_failed);
     }
 
     quota_add(ctx, 0);

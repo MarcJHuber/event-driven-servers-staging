@@ -249,14 +249,14 @@ void cleanup_data(struct context *ctx, int cur __attribute__((unused)))
 	    return;
 	}
 
-	if (io_sched_del(ctx->io, ctx, (void *) cleanup_data)) {
-	    if (io_get_cb_i(ctx->io, ctx->dfn) == (void *) connect_data)
-		reply(ctx, MSG_431_Opening_datacon_failed);
+	// the accept or connect timer of a data connection that did not open
+	if (io_sched_del(ctx->io, ctx, (void *) data_open_failed)) {
 	    ctx->dbufi = buffer_free_all(ctx->dbufi);
 	    if (ctx->ffn < 0 || io_get_cb_i(ctx->io, ctx->dfn) != (void *) socket2buffer) {
 		ctx->dbuf = buffer_free_all(ctx->dbuf);
 		if (ctx->ffn > -1)
 		    cleanup_file(ctx, ctx->ffn);
+		ffn = -1;	// no transfer to complete below
 	    }
 	}
 

@@ -266,6 +266,7 @@ void cleanup_spawnd(struct context *, int);
 int cleanup_file(struct context *, int);
 int auth_cancel(struct context *);
 void auth_failure_delay(struct context *);
+void data_open_failed(struct context *, int);
 int file_work_end(struct context *);
 
 void ident_init(void);

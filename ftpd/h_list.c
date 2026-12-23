@@ -69,8 +69,8 @@ static void xlist_done(struct context *ctx, int cur __attribute__((unused)))
     if (io_get_cb_i(ctx->io, ctx->dfn) == (void *) accept_data) {
 	io_set_i(ctx->io, ctx->dfn);
 	io_clr_o(ctx->io, ctx->dfn);
-	io_set_cb_e(ctx->io, ctx->dfn, (void *) cleanup_data);
-	io_set_cb_h(ctx->io, ctx->dfn, (void *) cleanup_data);
+	io_set_cb_e(ctx->io, ctx->dfn, (void *) data_open_failed);
+	io_set_cb_h(ctx->io, ctx->dfn, (void *) data_open_failed);
     }
 
     if (io_get_cb_o(ctx->io, ctx->dfn) == (void *) buffer2socket) {

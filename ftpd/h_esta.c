@@ -58,9 +58,12 @@ void h_estp(struct context *ctx, char *arg __attribute__((unused)))
 	    ctx->estp_valid = 1;
 
 	if (ctx->dfn > -1 && io_get_cb_i(ctx->io, ctx->dfn) == (void *) accept_data) {
-	    io_set_cb_e(ctx->io, ctx->dfn, (void *) cleanup_data);
-	    io_set_cb_h(ctx->io, ctx->dfn, (void *) cleanup_data);
+	    io_set_cb_e(ctx->io, ctx->dfn, (void *) data_open_failed);
+	    io_set_cb_h(ctx->io, ctx->dfn, (void *) data_open_failed);
 	    accept_data(ctx, ctx->dfn);
+	    // no connection yet: the listener stays, and the next transfer accepts with the usual address check
+	    if (ctx->dfn > -1 && io_get_cb_i(ctx->io, ctx->dfn) == (void *) accept_data)
+		ctx->estp = ctx->estp_valid = 0;
 	}
 
 	if (ctx->dfn < 0 || getpeername(ctx->dfn, &su.sa, &sulen))
