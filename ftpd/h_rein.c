@@ -94,6 +94,9 @@ void h_rein(struct context *ctx, char *arg __attribute__((unused)))
     Xfree(&ctx->vhost);
     Xfree(&ctx->uservhost);
     Xfree(&ctx->visited_dirs);
+    Xfree(&ctx->quota_path);	// the quota of the next user comes from its own MAVIS answer
+    ctx->quota_limit = 0;
+    ctx->quota_ondisk = 0;
     ctx->dbuf = buffer_free_all(ctx->dbuf);
     if (ctx->incoming) {
 	regfree(ctx->incoming);
