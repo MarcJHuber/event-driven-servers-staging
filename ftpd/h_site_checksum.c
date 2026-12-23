@@ -25,7 +25,7 @@ static void md_md5_update(struct context *ctx, u_char * s, size_t len)
     myMD5Update(&ctx->checksum.md5context, s, len);
 }
 
-static void checksum_free(struct context *ctx __attribute__((unused)))
+void checksum_free(struct context *ctx __attribute__((unused)))
 {
 #ifdef WITH_SSL
     if (ctx->mdctx) {

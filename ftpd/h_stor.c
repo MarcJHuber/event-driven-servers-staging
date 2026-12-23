@@ -28,9 +28,9 @@ static void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 	io_sched_pop(ctx->io, ctx);
 	ctx->dbufi = buffer_free_all(ctx->dbufi);
 	ctx->remaining = 0, ctx->offset = 0;
-	cleanup_file(ctx, ctx->ffn);
-	cleanup_data(ctx, ctx->ffn);
 	reply(ctx, MSG_451_Internal_error);
+	cleanup_file(ctx, ctx->ffn);
+	cleanup_data(ctx, ctx->dfn);	// last: it can free ctx
     } else {
 	if (chunk_remaining(ctx)) {
 	    char *u = ctx->chunk_start;

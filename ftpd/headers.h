@@ -405,6 +405,7 @@ enum list_mode {
 void list(struct context *, char *, enum list_mode);
 void list_stat(struct context *, char *);
 void list_mlst(struct context *, char *);
+void checksum_free(struct context *);
 
 #define CONV_NONE	0
 #define CONV_MD5	1

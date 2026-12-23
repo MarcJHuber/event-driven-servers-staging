@@ -32,14 +32,14 @@ void file2buffer(struct context *ctx, int cur __attribute__((unused)))
 	ctx->chunk_start = NULL;
 	ctx->chunk_length = 0;
     } else if (chunk_get(ctx, NULL)) {
-	cleanup_file(ctx, ctx->ffn);
-	cleanup_data(ctx, ctx->dfn);
 	io_sched_pop(ctx->io, ctx);
 	ctx->iomode = IOMODE_dunno;
 	ctx->chunk_start = NULL;
 	ctx->chunk_length = 0;
 	ctx->buffer_filled = 0;
 	reply(ctx, MSG_451_Transfer_incomplete);
+	cleanup_file(ctx, ctx->ffn);
+	cleanup_data(ctx, ctx->dfn);	// last: it can free ctx
     } else {
 	if (chunk_remaining(ctx)) {
 	    len = MIN(ctx->chunk_length, (size_t) bufsize);

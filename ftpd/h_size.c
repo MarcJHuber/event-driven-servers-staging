@@ -43,8 +43,8 @@ static void getasciisize(struct context *ctx, int cur __attribute__((unused)))
 	  bye:
 	    ctx->lastchar = 0, ctx->bytecount = 0;
 	    io_sched_pop(ctx->io, ctx);
-	    cleanup_file(ctx, ctx->ffn);
 	    ctx->dbufi = buffer_free_all(ctx->dbufi);
+	    cleanup_file(ctx, ctx->ffn);	// last: it can free ctx
 	}
     }
 
