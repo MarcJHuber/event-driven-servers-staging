@@ -14,14 +14,6 @@ from test_mavis import BACKEND, PERMIT, TEE_IDS
 UNMAPPED = 54321
 
 
-def mapped(i, kind):
-    """True if the user (kind "uid") or group (kind "gid") id i is mapped in the user namespace of the test."""
-    if not os.path.exists(f"/proc/self/{kind}_map"):
-        return True
-    with open(f"/proc/self/{kind}_map") as f:
-        return any(int(a) <= i < int(a) + int(n) for a, _, n in (line.split() for line in f))
-
-
 class Tee(DaemonTestCase):
     CONFIG = None
 
@@ -76,15 +68,34 @@ class Tee(DaemonTestCase):
             # CAP_SETGID (6) or CAP_SETUID (7): the daemon may change its ids
             if int(caps, 16) & 0xC0:
                 self.skipTest("the daemon may change its ids")
-        # an unmapped id gives EINVAL, not EPERM, and the module refuses
-        if not (mapped(UNMAPPED, "uid") and mapped(UNMAPPED, "gid")):
-            self.skipTest(f"the id {UNMAPPED} is not mapped")
         path = self.start_tee()
         st = os.stat(path)
         # a file of the test in the same directory: the same owner, also where the directory gives its group
         ref = os.stat(os.path.join(os.path.dirname(path), "empty"))
         self.assertEqual((st.st_uid, st.st_gid), (ref.st_uid, ref.st_gid))
         with open(path, "rb") as f:
+            self.assertIn(b"\n4 alice\n", f.read())
+
+    def test_namespace_without_the_ids_keeps_them(self):
+        """In a user namespace that maps only the ids of the test, the change to 0:0 fails with EINVAL: the module
+        keeps the ids, as for EPERM."""
+        unshare = ["unshare", "--user", "--map-current-user"]
+        probe = subprocess.run(unshare + ["true"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               stdin=subprocess.DEVNULL, timeout=30, check=False)
+        if probe.returncode:
+            self.skipTest("no such user namespace here: " + probe.stdout.decode("utf-8", "replace").strip())
+        requests = os.path.join(os.path.dirname(self.scratch_file("empty", "")), "requests.log")
+        cfg = self.scratch_file("mavistest.cfg", f"""id = test {{
+	mavis module = tee {{ path in = "{requests}" }}
+	mavis module = null {{ script in = {{ set $RESULT = ACK return }} }}
+}}
+""")
+        p = subprocess.run(unshare + [os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice", "pw"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60,
+                           env=sanitizer_env(), check=False)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(os.path.exists(requests), "the module opened no file")
+        with open(requests, "rb") as f:
             self.assertIn(b"\n4 alice\n", f.read())
 
     def test_one_path_writes_to_no_other_descriptor(self):

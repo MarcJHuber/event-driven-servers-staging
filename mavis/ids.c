@@ -7,6 +7,7 @@
 #include "misc/sysconf.h"
 #include <sys/types.h>
 #include <errno.h>
+#include <string.h>
 #include <sysexits.h>
 #include <unistd.h>
 #include "log.h"
@@ -54,11 +55,11 @@ int mavis_ids_switch(uid_t uid, gid_t gid, struct mavis_ids *saved)
     if (!set_ids(uid, gid, saved->root, &first))
 	return 0;
     int e = errno;
-    // EPERM at the first attempt, not as root: the process may not change ids, and it works with its own ids
-    if (first && e == EPERM && !saved->root && geteuid() != 0) {
+    // EPERM or EINVAL (an id not in the user namespace) at the first attempt, not as root: the ids stay
+    if (first && (e == EPERM || e == EINVAL) && !saved->root && geteuid() != 0) {
 	if (!logged)
-	    logmsg("No permission to set the effective user and group ids to %lu:%lu, the ids stay %lu:%lu", (u_long) uid,
-		   (u_long) gid, (u_long) saved->uid, (u_long) saved->gid);
+	    logmsg("The effective user and group ids stay %lu:%lu: the change to %lu:%lu failed (%s)", (u_long) saved->uid,
+		   (u_long) saved->gid, (u_long) uid, (u_long) gid, strerror(e));
 	logged = 1;
 	saved->active = 0;
 	return 0;
