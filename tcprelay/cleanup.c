@@ -123,27 +123,30 @@ static void tls_cleanup(struct context *ctx, int cur)
 #ifdef WITH_SSL
 static void ssl_cleanup(struct context *ctx, int cur)
 {
-    int r = 0;
     Debug((DEBUG_PROC, "ssl_cleanup\n"));
     io_clr_i(ctx->io, cur);
     io_clr_o(ctx->io, cur);
-    if (1 != SSL_shutdown(ctx->ssl)) {
-	io_set_cb_i(ctx->io, cur, (void *) ssl_cleanup);
-	io_set_cb_o(ctx->io, cur, (void *) ssl_cleanup);
-	if (SSL_want_read(ctx->ssl)) {
-	    io_set_i(ctx->io, cur);
-	    r++;
-	}
-	if (SSL_want_write(ctx->ssl)) {
-	    io_set_o(ctx->io, cur);
-	    r++;
+    /* no shutdown for a handshake that did not complete */
+    if (SSL_is_init_finished(ctx->ssl)) {
+	int res, err;
+	ERR_clear_error();
+	res = SSL_shutdown(ctx->ssl);
+	err = res < 0 ? SSL_get_error(ctx->ssl, res) : SSL_ERROR_NONE;
+	if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+	    io_set_cb_i(ctx->io, cur, (void *) ssl_cleanup);
+	    io_set_cb_o(ctx->io, cur, (void *) ssl_cleanup);
+	    if (err == SSL_ERROR_WANT_READ)
+		io_set_i(ctx->io, cur);
+	    else
+		io_set_o(ctx->io, cur);
+	    return;
 	}
     }
-    if (!r) {
-	SSL_free(ctx->ssl);
-	ctx->ssl = NULL;
-	cleanup_finish_i(ctx, cur);
-    }
+    /* the error queue is per thread: leave no error for the next connection */
+    ERR_clear_error();
+    SSL_free(ctx->ssl);
+    ctx->ssl = NULL;
+    cleanup_finish_i(ctx, cur);
 }
 #endif
 #endif				/* WITH_SSL */
@@ -155,6 +158,7 @@ void cleanup_error(struct context *ctx, int cur)
     ctx->ssl = NULL;
 #else
 #ifdef WITH_SSL
+    ERR_clear_error();
     SSL_free(ctx->ssl);
     ctx->ssl = NULL;
 #endif				/* WITH_SSL */
