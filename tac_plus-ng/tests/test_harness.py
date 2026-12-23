@@ -249,7 +249,7 @@ class Harness(DaemonTestCase):
     def test_harness_finds_the_workers_of_a_program_that_is_a_link(self):
         """sbin/<program> links to a file of another name: spawnd execs the link, so the workers have its name."""
         real = daemon.binary(self.PROGRAM)
-        top = tempfile.mkdtemp(prefix="tactest-link-prefix-", dir=os.environ.get("TACTEST_WORKDIR"))
+        top = daemon.scratch_dir("link-prefix")
         self.addCleanup(shutil.rmtree, top)
         os.makedirs(os.path.join(top, "prefix", "sbin"))
         os.makedirs(os.path.join(top, "other"))
