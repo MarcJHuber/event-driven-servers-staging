@@ -604,8 +604,12 @@ def tcp_fds(pid):
     for fd in fds:
         try:
             target = os.readlink("/proc/%d/fd/%s" % (pid, fd))
-        except OSError:
+        except FileNotFoundError:   # the fd closed after the list
             continue
+        except PermissionError:     # as above, after the list
+            if exiting(pid):
+                return []
+            raise
         if target.startswith("socket:[") and target[8:-1] in table:
             out.append(table[target[8:-1]])
     return out
@@ -764,8 +768,12 @@ def socket_inodes(pid):
     for fd in os.listdir("/proc/%d/fd" % pid):
         try:
             target = os.readlink("/proc/%d/fd/%s" % (pid, fd))
-        except OSError:
+        except FileNotFoundError:   # the fd closed after the list
             continue
+        except PermissionError:     # not dumpable, or exiting (see tcp_fds())
+            if exiting(pid):
+                return set()
+            raise
         if target.startswith("socket:["):
             out.add(int(target[8:-1]))
     return out

@@ -1640,7 +1640,7 @@ def in_its_exit(pid):
 
 @unittest.skipUnless(LINUX, "/proc/<pid>/fd")
 class TcpFds(unittest.TestCase):
-    """tcp_fds() raises for a live process whose fds it cannot read, not for a process in its exit.
+    """tcp_fds() and socket_inodes() raise for a live process whose fds they cannot read, not for a process in its exit.
 
     PipeMutex holds a child in its exit. A live child clears its dumpable flag, which gives the same EACCES.
     """
@@ -1677,6 +1677,17 @@ class TcpFds(unittest.TestCase):
         child.kill()
         self.assertTrue(poll(lambda: in_its_exit(child.pid), 10), "the child does not sleep in its exit")
 
+    def hidden_after_the_list(self, child, hide):
+        """os.listdir() of /proc/<pid>/fd of child succeeds, then hide(child) runs before the readlink()."""
+        path, real = "/proc/%d/fd" % child.pid, os.listdir
+
+        def listdir(name):
+            out = real(name)
+            if name == path:
+                hide(child)
+            return out
+        return mock.patch.object(daemon.os, "listdir", listdir)
+
     @unittest.skipIf(os.geteuid() == 0, "root reads /proc/<pid>/fd of a process that is not dumpable")
     def test_live_process_that_is_not_dumpable(self):
         child = self.child()
@@ -1692,6 +1703,25 @@ class TcpFds(unittest.TestCase):
         self.assertTrue(in_its_exit(child.pid), "the child left the state during the call")
         mutex.release()
         self.assertEqual(child.wait(10), -signal.SIGKILL)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads /proc/<pid>/fd of a process that is not dumpable")
+    def test_live_process_that_hides_its_fds_after_the_list(self):
+        for function in (daemon.tcp_fds, daemon.socket_inodes):
+            with self.subTest(function=function.__name__):
+                child = self.child()
+                with self.hidden_after_the_list(child, self.not_dumpable), self.assertRaises(PermissionError):
+                    function(child.pid)
+
+    @unittest.skipIf(real_root(), "the root of the initial user namespace reads /proc/<pid>/fd of a process in its exit")
+    def test_process_that_enters_its_exit_after_the_list(self):
+        for function in (daemon.tcp_fds, daemon.socket_inodes):
+            with self.subTest(function=function.__name__):
+                child, mutex = self.held_child()
+                with self.hidden_after_the_list(child, self.stop_in_its_exit):
+                    self.assertFalse(function(child.pid))
+                self.assertTrue(in_its_exit(child.pid), "the child left the state during the call")
+                mutex.release()
+                self.assertEqual(child.wait(10), -signal.SIGKILL)
 
 
 @unittest.skipUnless(LINUX, "process state from /proc")
