@@ -3360,7 +3360,8 @@ aaa authentication login default group tacacs+ local</screen>
           ACLs, scripts and rewrite rules. An authorization request with a line feed or a
           carriage return before the first NUL of an attribute-value pair
           fails, and the daemon writes the message
-          <literal>Illegal arg from NAS</literal> to the log. Bytes after a
+          <literal>Illegal arg from NAS</literal> to the log. For a command,
+          the authorization log also gets a deny record. Bytes after a
           NUL are not part of the value, and a line feed there does not make
           the request fail.</para>
           <para>A POSIX pattern has a size limit. This applies to command

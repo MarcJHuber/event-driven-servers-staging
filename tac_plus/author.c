@@ -71,6 +71,7 @@ struct author_data {
 };
 
 static void do_author(tac_session *);
+static int refuse_line_break(tac_session *);
 
 void author(tac_session * session, tac_pak_hdr * hdr)
 {
@@ -144,13 +145,10 @@ void author(tac_session * session, tac_pak_hdr * hdr)
     data->in_args = cmd_argp;	/* input command arguments */
     session->author_data = data;
 
-    // a rule regex sees a LF as the start of a new line
-    for (i = 0; i < data->in_cnt; i++)
-	if (strpbrk(data->in_args[i], "\n\r")) {
-	    report(session, LOG_ERR, ~0, "Illegal arg from NAS: argument %d has a line feed or carriage return", i + 1);
-	    send_author_reply(session, TAC_PLUS_AUTHOR_STATUS_FAIL, NULL, NULL, 0, NULL);
-	    return;
-	}
+    if (refuse_line_break(session)) {
+	send_author_reply(session, TAC_PLUS_AUTHOR_STATUS_FAIL, NULL, NULL, 0, NULL);
+	return;
+    }
 
 #ifdef WITH_DNS
     if ((session->dns_timeout > 0) && (session->revmap_pending || session->ctx->revmap_pending)) {
@@ -253,9 +251,11 @@ static void log_author_cmd(tac_session * session, char *cmd, char *args)
 
     if (rbt) {
 	char *msgid = (session->author_data->status == TAC_PLUS_AUTHOR_STATUS_PASS_ADD) ? "AUTHZ-PERMIT" : "AUTHZ-DENY";
+	// no user yet for a request that refuse_line_break() refuses
+	char *name = session->user ? session->user->name : session->username;
 	log_start(rbt, session->ctx->nas_address_ascii, msgid);
-	log_write(rbt, session->user->name, strlen(session->user->name));
-	if (config.log_matched_group && session->final_match && (session->final_match != session->user->name)) {
+	log_write(rbt, name, strlen(name));
+	if (config.log_matched_group && session->final_match && (session->final_match != name)) {
 	    log_write(rbt, "/", 1);
 	    log_write(rbt, session->final_match, strlen(session->final_match));
 	}
@@ -280,12 +280,12 @@ static void log_author_cmd(tac_session * session, char *cmd, char *args)
     }
 }
 
-static void authorize_cmd(tac_session * session, char *cmd)
+// the cmd-arg values, separated by spaces
+static char *cmd_args(tac_session * session)
 {
     struct author_data *data = session->author_data;
     int i, len = 0;
     char *args = "";
-    char *format = NULL;
 
     for (i = 0; i < data->in_cnt; i++)
 	if (!strcmp_a(data->in_args[i], "cmd-arg="))
@@ -301,6 +301,31 @@ static void authorize_cmd(tac_session * session, char *cmd)
 		strcat(args, data->in_args[i] + 8);
 	    }
     }
+    return args;
+}
+
+// a rule regex sees a LF as the start of a new line
+static int refuse_line_break(tac_session * session)
+{
+    struct author_data *data = session->author_data;
+    char *cmd, *protocol, *svcname;
+
+    for (int i = 0; i < data->in_cnt; i++)
+	if (strpbrk(data->in_args[i], "\n\r")) {
+	    report(session, LOG_ERR, ~0, "Illegal arg from NAS: argument %d has a line feed or carriage return", i + 1);
+	    data->status = TAC_PLUS_AUTHOR_STATUS_FAIL;
+	    if (get_nas_svc(data, &cmd, &protocol, &svcname) == S_cmd)
+		log_author_cmd(session, cmd, cmd_args(session));
+	    return -1;
+	}
+    return 0;
+}
+
+static void authorize_cmd(tac_session * session, char *cmd)
+{
+    struct author_data *data = session->author_data;
+    char *args = cmd_args(session);
+    char *format = NULL;
 
     switch (cfg_get_cmd_node(session, cmd, args, &format)) {
     case S_permit:

@@ -2495,6 +2495,16 @@ class CommandWithLineFeed(TacPlusTestCase):
     def test_line_feed_in_another_argument(self):
         self.assertEqual(self.author("cmd=ping", "cmd-arg=x", "x=1\ny=2"), "FAIL")
 
+    def test_refused_command_is_in_the_authorization_log(self):
+        """The log record has the escaped arguments, also for a user that is not in the configuration."""
+        for user in ("alice", "nobody"):
+            with self.subTest(user=user):
+                offset = self.daemon.log_size("authorization")
+                r = self.connect().author(user, ["service=shell", "cmd=show", "cmd-arg=running-config\nversion"])
+                self.assertEqual(r.status_name, "FAIL", r)
+                log = self.daemon.wait_log("authorization", "running-config\\012version", offset=offset)
+                self.assertRegex(log, r"\t%s\t.*\tdeny\tshow\trunning-config\\012version\n" % user)
+
     def test_line_feed_after_a_nul_is_not_part_of_the_value(self):
         """The command arguments are C strings, so the rules do not see this LF."""
         self.assertEqual(self.author("cmd=show", "cmd-arg=version\x00\nreload"), "PASS_ADD")
