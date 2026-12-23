@@ -292,6 +292,24 @@ void cleanup_data(struct context *ctx, int cur __attribute__((unused)))
     DebugOut(DEBUG_PROC | DEBUG_NET);
 }
 
+/* ends the scheduled file work of the session; -1: HASH, SITE CHECKSUM or ASCII SIZE ended before its reply */
+int file_work_end(struct context *ctx)
+{
+    int result = 0;
+
+    if (io_sched_del(ctx->io, ctx, (void *) getchecksum)) {
+	checksum_free(ctx);
+	result = -1;
+    }
+    if (io_sched_del(ctx->io, ctx, (void *) getasciisize))
+	result = -1;
+    if (result)
+	ctx->dbufi = buffer_free_all(ctx->dbufi);
+    io_sched_del(ctx->io, ctx, (void *) file2buffer);
+    io_sched_del(ctx->io, ctx, (void *) skipbytes);
+    return result;
+}
+
 int cleanup_file(struct context *ctx, int cur __attribute__((unused)))
 {
     int result = 0;

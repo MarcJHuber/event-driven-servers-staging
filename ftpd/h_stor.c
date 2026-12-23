@@ -11,7 +11,7 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
-static void skipbytes(struct context *ctx, int cur __attribute__((unused)))
+void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 {
     off_t ro = ctx->io_offset, off = 0, pos = ctx->offset;
 

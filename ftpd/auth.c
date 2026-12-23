@@ -24,6 +24,25 @@ static void set_out_c(struct context *ctx, int cur __attribute__((unused)))
 	io_set_o(ctx->io, ctx->cfn);
 }
 
+/* REIN during a deferred PASS: the attempt counts as a failed login, as its late answer did before; -1: ended */
+int auth_cancel(struct context *ctx)
+{
+    if (!ctx->auth_in_progress)
+	return 0;
+    mavis_cancel(mcx, ctx);
+    ctx->auth_in_progress = 0;
+    ctx->authfailures++;
+    reply(ctx, MSG_451_Ended_by_REIN);
+    return -1;
+}
+
+/* the output waits as after a failed login */
+void auth_failure_delay(struct context *ctx)
+{
+    io_clr_o(ctx->io, ctx->cfn);
+    io_sched_add(ctx->io, ctx, (void *) set_out_c, ctx->authfailures, 0);
+}
+
 void auth_mavis_callback(struct context *ctx)
 {
     av_ctx *avc = NULL;
@@ -75,8 +94,7 @@ void auth_mavis(struct context *ctx, char *pass)
 	ctx->state = ST_conn;
 	ctx->authfailures++;
 	reply(ctx, MSG_530_Login_incorrect);
-	io_clr_o(ctx->io, ctx->cfn);
-	io_sched_add(ctx->io, ctx, (void *) set_out_c, ctx->authfailures, 0);
+	auth_failure_delay(ctx);
 	logmsg("ERR|%.8lx|%s: Too many authentication failures (%d), " "ignoring subsequent attempts", ctx->id, ctx->user, ctx->authfailures);
 	Debug((DEBUG_PROC, "- %s: Too many authentication failures\n", __func__));
 	return;
@@ -155,8 +173,7 @@ static void auth_mavis_sync(struct context *ctx, av_ctx * avc)
 	    replyf(ctx, "530 %s\r\n", er);
 	else
 	    reply(ctx, MSG_530_Login_incorrect);
-	io_clr_o(ctx->io, ctx->cfn);
-	io_sched_add(ctx->io, ctx, (void *) set_out_c, ctx->authfailures, 0);
+	auth_failure_delay(ctx);
 	Debug((DEBUG_PROC, "- %s: incomplete or invalid\n", __func__));
 	av_free(avc);
 	return;

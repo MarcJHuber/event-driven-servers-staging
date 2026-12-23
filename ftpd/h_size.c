@@ -11,7 +11,7 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
-static void getasciisize(struct context *ctx, int cur __attribute__((unused)))
+void getasciisize(struct context *ctx, int cur __attribute__((unused)))
 {
     DebugIn(DEBUG_BUFFER);
 

@@ -935,12 +935,16 @@ char *message[][2] = {
      "503 Login in progress.\r\n",
      "503 Login nicht abgeschlossen.\r\n",
       },
+    {
+     "451 Command ended by REIN.\r\n",
+     "451 Kommando durch REIN beendet.\r\n",
+      },
 };
 
 void message_init(void)
 {
     int i, j;
-    for (i = 0; i < 231; i++)
+    for (i = 0; i < 232; i++)
 	for (j = 1; j < 2; j++)
 	    if (!message[i][j])
 		message[i][j] = message[i][0];

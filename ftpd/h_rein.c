@@ -61,11 +61,22 @@ static void desslify(struct context *ctx, int cur)
 	do_shutdown(ctx, cur);
     }
 }
+
+/* the failed login delay of auth_cancel(): no output before it ends */
+static void desslify_delayed(struct context *ctx, int cur __attribute__((unused)))
+{
+    io_sched_pop(ctx->io, ctx);
+    desslify(ctx, ctx->cfn);
+}
 #endif				/* WITH_SSL */
 
 void h_rein(struct context *ctx, char *arg __attribute__((unused)))
 {
     DebugIn(DEBUG_COMMAND);
+    // a pending HASH, SIZE or PASS gets its reply now: no callback may run for it after REIN
+    if (file_work_end(ctx))
+	reply(ctx, MSG_451_Ended_by_REIN);
+    int auth_ended = auth_cancel(ctx);
     cleanup_file(ctx, ctx->ffn);
 #ifdef WITH_SSL
     if (ctx->ssl_d) {
@@ -109,11 +120,20 @@ void h_rein(struct context *ctx, char *arg __attribute__((unused)))
 #ifdef WITH_SSL
     if (!ctx->ssl_c || ctx->use_tls_c)	/* no TLS or implicit TLS via port */
 	print_banner(ctx);
-    else
+    else if (auth_ended) {
+	// desslify() writes at once, so it waits for the end of the delay; no command runs before the TLS end
+	drop_input(ctx);
+	io_clr_i(ctx->io, ctx->cfn);
+	io_clr_o(ctx->io, ctx->cfn);
+	io_sched_add(ctx->io, ctx, (void *) desslify_delayed, ctx->authfailures, 0);
+	auth_ended = 0;
+    } else
 	desslify(ctx, ctx->cfn);
 #else				/* WITH_SSL */
     print_banner(ctx);
 #endif				/* WITH_SSL */
+    if (auth_ended)
+	auth_failure_delay(ctx);
 
     DebugOut(DEBUG_COMMAND);
 }

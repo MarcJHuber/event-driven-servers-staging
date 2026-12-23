@@ -467,3 +467,5 @@ extern char *message[][2];
 #define MSG_501_unknown_checksum_algorithm (message[229][ctx->lang])
 #define IDX_503_Login_in_progress 230
 #define MSG_503_Login_in_progress (message[230][ctx->lang])
+#define IDX_451_Ended_by_REIN 231
+#define MSG_451_Ended_by_REIN (message[231][ctx->lang])

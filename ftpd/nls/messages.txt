@@ -917,3 +917,7 @@ DE "501 Unbekannter Algorithmus, keine Änderung der aktuellen Auswahl.\r\n"
 MSG 503_Login_in_progress
 EN "503 Login in progress.\r\n"
 DE "503 Login nicht abgeschlossen.\r\n"
+
+MSG 451_Ended_by_REIN
+EN "451 Command ended by REIN.\r\n"
+DE "451 Kommando durch REIN beendet.\r\n"
