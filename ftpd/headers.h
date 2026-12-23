@@ -559,6 +559,7 @@ struct context {
     u_int passive_transfer:1;
     u_int epsv_all:1;
     u_int transfer_in_progress:1;
+    u_int rest_scan:1;		/* skipbytes() searches the ASCII restart point: no upload input yet */
     u_int outgoing_data:1;
     u_int use_ascii:1;
     u_int list_to_cc:1;

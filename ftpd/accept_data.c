@@ -118,7 +118,11 @@ void do_connect_d(struct context *ctx, int cur __attribute__((unused)))
 	io_set_cb_o(ctx->io, ctx->dfn, (void *) buffer2socket);
 	io_clr_cb_i(ctx->io, ctx->dfn);
     } else {
-	io_set_i(ctx->io, ctx->dfn);
+	// during the ASCII restart scan, skipbytes() enables the input (an accepted socket has the listener's state)
+	if (ctx->rest_scan)
+	    io_clr_i(ctx->io, ctx->dfn);
+	else
+	    io_set_i(ctx->io, ctx->dfn);
 	io_set_cb_i(ctx->io, ctx->dfn, (void *) socket2buffer);
 	io_clr_cb_o(ctx->io, ctx->dfn);
     }

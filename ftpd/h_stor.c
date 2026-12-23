@@ -19,6 +19,7 @@ void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 
     sigbus_cur = ctx->cfn;
 
+    ctx->rest_scan = 0;	// each exit below ends the scan; the renewal sets it again
     if (ctx->ffn < 0) {
 	// closed by the data connection cleanup, which sent the final reply; chunk_get() would read nothing
 	io_sched_pop(ctx->io, ctx);
@@ -64,14 +65,16 @@ void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 	    ctx->lastchar = 0;
 	    ctx->remaining = 0, ctx->offset = 0;
 
-	    if (io_get_cb_i(ctx->io, ctx->dfn) == (void *) socket2buffer) {
+	    if (ctx->dfn > -1 && io_get_cb_i(ctx->io, ctx->dfn) == (void *) socket2buffer) {
 		/* already connected */
 		io_clr_o(ctx->io, ctx->dfn);
 		io_set_i(ctx->io, ctx->dfn);
 	    }
 	    io_sched_pop(ctx->io, ctx);
-	} else
+	} else {
+	    ctx->rest_scan = 1;
 	    io_sched_renew_proc(ctx->io, ctx, (void *) skipbytes);
+	}
 
 	ctx->io_offset = ro;
     }
@@ -224,6 +227,7 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
 	    if (ctx->use_ascii) {
 		ctx->offset = 0;
 		ctx->remaining = st.st_size;
+		ctx->rest_scan = 1;
 		io_sched_add(ctx->io, ctx, (void *) skipbytes, 0, 0);
 #ifdef WITH_MMAP
 		if (use_mmap)
@@ -238,9 +242,12 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
 	}
 
 	if (io_get_cb_i(ctx->io, ctx->dfn) == (void *) socket2buffer) {
-	    /* already connected */
+	    /* already connected; skipbytes() enables the input after the restart point */
 	    io_clr_o(ctx->io, ctx->dfn);
-	    io_set_i(ctx->io, ctx->dfn);
+	    if (ctx->rest_scan)
+		io_clr_i(ctx->io, ctx->dfn);
+	    else
+		io_set_i(ctx->io, ctx->dfn);
 	}
 
 	ctx->transferstart = io_now.tv_sec;

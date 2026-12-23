@@ -306,7 +306,8 @@ int file_work_end(struct context *ctx)
     if (result)
 	ctx->dbufi = buffer_free_all(ctx->dbufi);
     io_sched_del(ctx->io, ctx, (void *) file2buffer);
-    io_sched_del(ctx->io, ctx, (void *) skipbytes);
+    if (io_sched_del(ctx->io, ctx, (void *) skipbytes))
+	ctx->rest_scan = 0;
     return result;
 }
 
