@@ -11,6 +11,7 @@
 struct mavis_ids {
     uid_t uid;
     gid_t gid;
+    int active;			/* the real user id was 0 at the switch: restore changes the ids back */
 };
 
 /* 0: the ids are uid and gid, or the real user is not root and the ids stay; -1: no change, the ids are as before */

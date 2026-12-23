@@ -31,7 +31,8 @@ int mavis_ids_switch(uid_t uid, gid_t gid, struct mavis_ids *saved)
     saved->uid = geteuid();
     saved->gid = getegid();
     // only a process of the real user root changes its ids, any other keeps them
-    if (getuid() != 0)
+    saved->active = (getuid() == 0);
+    if (!saved->active)
 	return 0;
     if (!set_ids(uid, gid))
 	return 0;
@@ -45,6 +46,6 @@ int mavis_ids_switch(uid_t uid, gid_t gid, struct mavis_ids *saved)
 void mavis_ids_restore(struct mavis_ids *saved)
 {
     // no log: syslog() can block, and the process must not wait with these ids
-    if (getuid() == 0 && set_ids(saved->uid, saved->gid))
+    if (saved->active && set_ids(saved->uid, saved->gid))
 	_exit(EX_OSERR);
 }
