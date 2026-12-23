@@ -49,6 +49,9 @@ static void cleanup_context(struct context *ctx, int cur)
 	exit(EX_OK);
     }
 
+    /* data read for a side that closed before it could go out */
+    buffer_free_all(ctx->bufi);
+    buffer_free_all(ctx->bufo);
     free(ctx);
 
     set_proctitle(die_when_idle ? ACCEPT_NEVER : ACCEPT_YES);
