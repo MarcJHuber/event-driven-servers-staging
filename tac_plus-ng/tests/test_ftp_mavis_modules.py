@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import unittest
 
-from tactest import LINUX, DaemonTestCase, run_in_namespace, system_user
+from tactest import GROUP_DB, LINUX, DaemonTestCase, run_in_namespace, run_with_group_db, system_user
 from tactest.crypto import crypt
 from tactest.daemon import prefix, sanitizer_env
 
@@ -203,6 +203,29 @@ class SystemShadowInNamespace(MavisTestCase):
         (answer,) = self.answers(modules, user, "wrong")
         self.assertNotIn("DBPASSWORD", answer)
         self.assertEqual(answer.get("COMMENT"), "password mismatch", answer)
+
+
+# more than the 100 entries that groups_getlist() gives getgrouplist() first
+MANY_GIDS = range(5000, 5150)
+
+
+@unittest.skipUnless(LINUX and shutil.which("unshare"), "a user and mount namespace (Linux, unshare)")
+class ManyGroups(MavisTestCase):
+    """system gives each supplementary group of a user in more than 100 groups, and no other value."""
+
+    def test_more_than_100_groups(self):
+        run_with_group_db(self, "".join(f"tactestmany{g}:x:{g}:tactestmany\n" for g in MANY_GIDS),
+                          "test_ftp_mavis_modules.ManyGroupsInNamespace")
+
+
+@unittest.skipUnless(os.environ.get(GROUP_DB), "runs in the namespace of ManyGroups")
+class ManyGroupsInNamespace(MavisTestCase):
+    def test_gids(self):
+        passwd = self.scratch_file("passwd", f"tactestmany:{password_hash('pw')}:4242:4242::/:/bin/sh\n")
+        (answer,) = self.answers(f'\tmavis module = system {{\n\t\tpasswd file = "{passwd}"\n\t}}\n',
+                                 "tactestmany", "pw")
+        self.assertEqual(answer.get("DBPASSWORD"), "pw", answer)
+        self.assertEqual(answer.get("GIDS"), ",".join(map(str, (4242, *MANY_GIDS))), answer)
 
 
 class LongLines(MavisTestCase):

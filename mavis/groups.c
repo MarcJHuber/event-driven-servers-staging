@@ -13,6 +13,8 @@
 #include <sys/types.h>
 #include <limits.h>
 #include <unistd.h>
+#include <stdlib.h>
+#include "misc/memops.h"
 #include "debug.h"
 #include "groups.h"
 
@@ -78,19 +80,28 @@ void groups_ascii2list(char *alist, int *size, gid_t * list)
 char *groups_getlist(char *name, gid_t gid, char *buf, size_t buflen)
 {
 #ifdef HAVE_GETGROUPLIST
-    GETGROUPLIST_ARG2_TYPE g[NGROUPS];
-    int n = NGROUPS;
+    GETGROUPLIST_ARG2_TYPE *g = NULL;
+    int size = NGROUPS, n;
     size_t l = 0;
     char *b = buf;
 
     DebugIn(DEBUG_MAVIS);
 
-    getgrouplist(name, (GETGROUPLIST_ARG2_TYPE) gid, g, &n);
+    // each entry needs at least 2 bytes of buf, so no more than buflen / 2 entries fit
+    for (;;) {
+	g = Xrealloc(g, (size_t) size * sizeof(*g));
+	n = size;
+	if (getgrouplist(name, (GETGROUPLIST_ARG2_TYPE) gid, g, &n) > -1 || (size_t) size > buflen / 2)
+	    break;
+	size = n > size ? n : 2 * size;	// glibc sets n to the number of groups, the BSDs do not
+    }
+    if (n > size)
+	n = size;
 
     for (int i = 0; i < n; i++) {
 	int j;
 	if (buflen < l + 20)
-	    return buf;
+	    break;
 	if (i)
 	    *b++ = ',', l++;
 	j = snprintf(b, (size_t) (buf + buflen - b), "%d", g[i]);
@@ -99,6 +110,7 @@ char *groups_getlist(char *name, gid_t gid, char *buf, size_t buflen)
 	    break;
 	b += j;
     }
+    free(g);
 
     DebugOut(DEBUG_MAVIS);
     return buf;
