@@ -21,6 +21,8 @@ void h_esta(struct context *ctx, char *arg __attribute__((unused)))
 
     if (ctx->passive_transfer)
 	reply(ctx, MSG_520_Not_active);
+    else if (DATA_STATE_BUSY(ctx))
+	reply(ctx, MSG_452_Command_not_during_transfers);
     else {
 	if (ctx->dfn < 0)
 	    connect_port(ctx);
@@ -46,6 +48,8 @@ void h_estp(struct context *ctx, char *arg __attribute__((unused)))
 
     if (!ctx->passive_transfer)
 	reply(ctx, MSG_520_Not_passive);
+    else if (DATA_STATE_BUSY(ctx))
+	reply(ctx, MSG_452_Command_not_during_transfers);
     else if (arg && *arg && rfc2428_eval(&ctx->sa_d_estp, arg) < 0)
 	reply(ctx, MSG_501_Syntax_error);
     else {

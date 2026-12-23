@@ -224,6 +224,9 @@ void cleanup_data(struct context *ctx, int cur __attribute__((unused)))
 #ifdef WITH_SSL
     ssl_upload_unfinished(ctx);
 #endif
+    // HASH or SIZE uses the file and buffer state that the data cleanup resets: it ends here with its 451
+    if (!ctx->transfer_in_progress && ctx->ffn > -1)
+	cleanup_file(ctx, ctx->ffn);
     int ffn = ctx->ffn;
     int outgoing_data = ctx->outgoing_data;
 
@@ -319,6 +322,17 @@ int file_work_end(struct context *ctx)
 	ctx->remaining = 0, ctx->offset = 0;
     }
     return result;
+}
+
+/* a plain data connection that is open does not get TLS later: it ends when PROT P or AUTH sets TLS for data */
+void data_protection_set(struct context *ctx, int use_tls)
+{
+    ctx->use_tls_d = use_tls;
+#ifdef WITH_SSL
+    if (use_tls && ctx->dfn > -1 && !ctx->ssl_d && io_get_cb_i(ctx->io, ctx->dfn) != (void *) accept_data
+	&& io_get_cb_o(ctx->io, ctx->dfn) != (void *) connect_data)
+	cleanup_data(ctx, ctx->dfn);
+#endif
 }
 
 int cleanup_file(struct context *ctx, int cur __attribute__((unused)))

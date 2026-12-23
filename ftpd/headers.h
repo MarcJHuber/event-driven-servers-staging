@@ -267,6 +267,10 @@ int cleanup_file(struct context *, int);
 int auth_cancel(struct context *);
 void auth_failure_delay(struct context *);
 void data_open_failed(struct context *, int);
+void data_protection_set(struct context *, int);
+#define FILE_STATE_BUSY(ctx) ((ctx)->transfer_in_progress || (ctx)->ffn > -1)	/* a transfer, HASH or SIZE */
+/* HASH, SIZE or a data listing: a data connection would use their file or buffer state */
+#define DATA_STATE_BUSY(ctx) (((ctx)->ffn > -1 && !(ctx)->transfer_in_progress) || ((ctx)->listing && !(ctx)->list_to_cc))
 #define LIST_END_DATA 1
 #define LIST_END_STAT 2
 int list_end(struct context *);
@@ -565,6 +569,7 @@ struct context {
     u_int passive_transfer:1;
     u_int epsv_all:1;
     u_int transfer_in_progress:1;
+    u_int listing:1;		/* xlist_done() or stat_list_done() is scheduled */
     u_int rest_scan:1;		/* skipbytes() searches the ASCII restart point: no upload input yet */
     u_int outgoing_data:1;
     u_int use_ascii:1;
@@ -692,6 +697,7 @@ struct context {
 	u_int crc32;
 	myMD5_CTX md5context;
     } checksum;
+    struct md_method *md_running;	/* the method of the pending HASH or SITE CHECKSUM */
 #ifdef WITH_SSL
     EVP_MD_CTX *mdctx;		/* NULL unless an EVP checksum method runs */
 #endif

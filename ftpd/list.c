@@ -676,6 +676,8 @@ int list_end(struct context *ctx)
 	result |= LIST_END_DATA;
     while (io_sched_del(ctx->io, ctx, (void *) stat_list_done))
 	result |= LIST_END_STAT;
+    if (result)
+	ctx->listing = 0;
     if (result & LIST_END_DATA) {
 	ctx->dbufi = buffer_free_all(ctx->dbufi);
 	// with PORT there is no data connection whose end resets these

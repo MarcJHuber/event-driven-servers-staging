@@ -19,7 +19,7 @@ void h_rang(struct context *ctx, char *arg)
 
     DebugIn(DEBUG_COMMAND);
 
-    if (ctx->transfer_in_progress)
+    if (FILE_STATE_BUSY(ctx))
 	reply(ctx, MSG_501_Transfer_in_progress);
     else if (ctx->use_ascii) {
 	reply(ctx, MSG_452_Command_not_for_ascii);

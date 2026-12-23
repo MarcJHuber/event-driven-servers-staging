@@ -47,6 +47,18 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 
     ctx->buffer_filled = 0;
 
+#if defined(WITH_SENDFILE) && defined(WITH_SSL)
+    // sendfile() writes past TLS: an ESTA or ESTP connection keeps the TLS of its start after PROT C and RETR
+    if (ctx->iomode == IOMODE_sendfile && ctx->ssl_d) {
+#ifdef WITH_MMAP
+	if (use_mmap)
+	    ctx->iomode = IOMODE_mmap, ctx->iomode_fixed = 0;
+	else
+#endif				/* WITH_MMAP */
+	    ctx->iomode = IOMODE_read, ctx->iomode_fixed = 1;
+    }
+#endif
+
     if (ctx->iomode == IOMODE_read
 #ifdef WITH_MMAP
 	|| ctx->iomode == IOMODE_mmap

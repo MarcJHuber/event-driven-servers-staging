@@ -16,6 +16,7 @@ void stat_list_done(struct context *ctx)
 {
     DebugIn(DEBUG_COMMAND);
     io_sched_pop(ctx->io, ctx);
+    ctx->listing = 0;
     reply(ctx, ctx->stat_reply);
     DebugOut(DEBUG_COMMAND);
 }
@@ -24,13 +25,15 @@ void h_stat(struct context *ctx, char *arg)
 {
     DebugIn(DEBUG_COMMAND);
 
-    if ((ctx->state == ST_pass) && arg && *arg && ctx->dirfn > -1)
+    if ((ctx->state == ST_pass) && arg && *arg && ctx->listing)
 	reply(ctx, MSG_452_Command_not_during_transfers);	// a pending listing holds the directory state
     else if ((ctx->state == ST_pass) && arg && *arg) {
+	ctx->listing = 1;
 	io_sched_add(ctx->io, ctx, (void *) stat_list_done, 0, 0);
 	list_stat(ctx, arg);
 	if (ctx->dirfn < 0) {	// a file or no match: no listing steps, so the final line comes now
 	    io_sched_del(ctx->io, ctx, (void *) stat_list_done);
+	    ctx->listing = 0;
 	    reply(ctx, ctx->stat_reply);
 	}
     } else {

@@ -118,7 +118,7 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
 
     DebugIn(DEBUG_COMMAND);
 
-    if (ctx->transfer_in_progress) {
+    if (FILE_STATE_BUSY(ctx)) {
 	reply(ctx, MSG_501_Transfer_in_progress);
 	DebugOut(DEBUG_COMMAND);
 	return;
@@ -270,7 +270,7 @@ void h_stor(struct context *ctx, char *arg)
 void h_stou(struct context *ctx, char *arg __attribute__((unused)))
 {
     DebugIn(DEBUG_COMMAND);
-    if (!ctx->transfer_in_progress)
+    if (!FILE_STATE_BUSY(ctx))
 	ctx->io_offset = 0;
     h_xstor(ctx, NULL, O_TRUNC);
     DebugOut(DEBUG_COMMAND);
@@ -279,7 +279,7 @@ void h_stou(struct context *ctx, char *arg __attribute__((unused)))
 void h_appe(struct context *ctx, char *arg)
 {
     DebugIn(DEBUG_COMMAND);
-    if (!ctx->transfer_in_progress)
+    if (!FILE_STATE_BUSY(ctx))
 	ctx->io_offset = 0;
     h_xstor(ctx, arg, O_APPEND);
     DebugOut(DEBUG_COMMAND);

@@ -14,8 +14,8 @@ static void xlist(struct context *ctx, char *arg, enum list_mode mode)
 {
     DebugIn(DEBUG_COMMAND);
 
-    // the end of a data connection clears transfer_in_progress, but a pending listing keeps its directory state
-    if (ctx->transfer_in_progress || ctx->dirfn > -1)
+    // a pending STAT listing, HASH or SIZE holds the directory or file state of the context
+    if (FILE_STATE_BUSY(ctx) || ctx->listing)
 	reply(ctx, MSG_501_Transfer_in_progress);
     else {
 	ctx->transfer_in_progress = 1;
@@ -29,6 +29,7 @@ static void xlist(struct context *ctx, char *arg, enum list_mode mode)
 	ctx->outgoing_data = 1;
 	ctx->ascii_in_buffer = 1;
 
+	ctx->listing = 1;
 	io_sched_add(ctx->io, ctx, (void *) xlist_done, (time_t) 0, (suseconds_t) 0);
 	list(ctx, arg, mode);
     }
@@ -40,6 +41,7 @@ void xlist_done(struct context *ctx, int cur __attribute__((unused)))
     DebugIn(DEBUG_COMMAND);
 
     io_sched_pop(ctx->io, ctx);
+    ctx->listing = 0;
 
     if (!ctx->dbufi && ctx->list_mode == List_mlsd) {
 	reply(ctx, MSG_501_No_such_dir);

@@ -49,7 +49,7 @@ void connect_data(struct context *ctx, int cur __attribute__((unused)))
     setsockopt(ctx->dfn, SOL_SOCKET, ctx->outgoing_data ? SO_SNDBUF : SO_RCVBUF, (char *) &bs, (socklen_t) sizeof(bs));
 
 #ifdef WITH_SSL
-    if (ctx->use_tls_d && ctx->ssl_c) {
+    if (ctx->use_tls_d) {
 	Debug((DEBUG_NET, "sslify_d\n"));
 	sslify_d(ctx, ctx->dfn);
     } else
@@ -144,12 +144,14 @@ void do_connect_d(struct context *ctx, int cur __attribute__((unused)))
 
     io_clr_o(ctx->io, ctx->dfn);
 
-    // ESTP alone opens the connection for a later transfer command, which enables the I/O
-    if (ctx->estp && !ctx->transfer_in_progress) {
+    // a connection without a transfer (ESTA, ESTP, or one that completes during HASH or SIZE) waits for the transfer command, which enables the I/O
+    if (!ctx->transfer_in_progress) {
+	io_clr_i(ctx->io, ctx->dfn);	// an accepted socket has the input state of the listener
 	io_set_cb_o(ctx->io, ctx->dfn, (void *) buffer2socket);
 	io_set_cb_i(ctx->io, ctx->dfn, (void *) socket2buffer);
     } else if (ctx->outgoing_data) {
-	if ((ctx->conversion != CONV_MD5 && ctx->conversion != CONV_CRC) || ctx->buffer_filled)
+	// a pending listing owns the buffers: xlist_done() enables the output
+	if (!(ctx->listing && !ctx->list_to_cc) && ((ctx->conversion != CONV_MD5 && ctx->conversion != CONV_CRC) || ctx->buffer_filled))
 	    io_set_o(ctx->io, ctx->dfn);
 	io_set_cb_o(ctx->io, ctx->dfn, (void *) buffer2socket);
 	io_clr_cb_i(ctx->io, ctx->dfn);

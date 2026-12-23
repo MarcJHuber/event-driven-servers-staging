@@ -125,9 +125,13 @@ void h_rein(struct context *ctx, char *arg __attribute__((unused)))
     acl_calc(ctx);
 
 #ifdef WITH_SSL
-    if (!ctx->ssl_c || ctx->use_tls_c)	/* no TLS or implicit TLS via port */
+    if (!ctx->ssl_c || ctx->use_tls_c) {	/* no TLS or implicit TLS via port */
+	if (!ctx->ssl_c) {	// after CCC: no data protection, as after desslify()
+	    data_protection_set(ctx, 0);
+	    ctx->protected_buffer_size = -1;
+	}
 	print_banner(ctx);
-    else if (auth_ended) {
+    } else if (auth_ended) {
 	// desslify() writes at once, so it waits for the end of the delay; no command runs before the TLS end
 	drop_input(ctx);
 	io_clr_i(ctx->io, ctx->cfn);

@@ -17,7 +17,7 @@ void h_type(struct context *ctx, char *arg)
 {
     DebugIn(DEBUG_COMMAND);
 
-    if (ctx->transfer_in_progress) {
+    if (FILE_STATE_BUSY(ctx)) {	// HASH and SIZE keep their offsets
 	reply(ctx, MSG_501_Transfer_in_progress);
 	DebugOut(DEBUG_COMMAND);
 	return;

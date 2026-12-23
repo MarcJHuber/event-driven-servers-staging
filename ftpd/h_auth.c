@@ -178,17 +178,19 @@ void h_auth(struct context *ctx, char *arg)
 	reply(ctx, MSG_501_AUTH_SSL_already_active);
     else if (ctx->auth_in_progress)	/* the answer to PASS goes out without TLS */
 	reply(ctx, MSG_503_Login_in_progress);
+    else if (ctx->transfer_in_progress)	/* AUTH sets the data protection: the transfer keeps the one of its 150 reply */
+	reply(ctx, MSG_501_Transfer_in_progress);
     else if (!strcasecmp(arg, "ssl")) {
-	ctx->protected_buffer_size = 0,	/* PBSZ 0 */
-	    ctx->use_tls_d = 1;	/* PROT P */
+	ctx->protected_buffer_size = 0;	/* PBSZ 0 */
+	data_protection_set(ctx, 1);	/* PROT P */
 	reply(ctx, ssl_old_draft ? MSG_334_AUTH_SSL_OK : MSG_234_AUTH_SSL_OK);
 	sslify_c(ctx, ctx->cfn);
     } else if (!strcasecmp(arg, "tls-p")) {
-	ctx->use_tls_d = 1;	/* PROT P */
+	data_protection_set(ctx, 1);	/* PROT P */
 	reply(ctx, ssl_old_draft ? MSG_334_AUTH_SSL_OK : MSG_234_AUTH_SSL_OK);
 	sslify_c(ctx, ctx->cfn);
     } else if (!strcasecmp(arg, "tls") || !strcasecmp(arg, "tls-c")) {
-	ctx->use_tls_d = 0;	/* PROT C */
+	data_protection_set(ctx, 0);	/* PROT C */
 	reply(ctx, ssl_old_draft ? MSG_334_AUTH_SSL_OK : MSG_234_AUTH_SSL_OK);
 	sslify_c(ctx, ctx->cfn);
     } else

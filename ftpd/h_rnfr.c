@@ -21,7 +21,7 @@ void h_rnfr(struct context *ctx, char *arg)
     DebugIn(DEBUG_COMMAND);
 
     /* a transfer keeps its path in ctx->filename */
-    if (ctx->transfer_in_progress)
+    if (FILE_STATE_BUSY(ctx))
 	reply(ctx, MSG_501_Transfer_in_progress);
     else if ((t = buildpath(ctx, arg)) && (strlen(t) > ctx->rootlen) && (fd = pickyat(ctx, t, PICKY_NOFOLLOW, &st, &name)) > -1) {
 	close(fd);
