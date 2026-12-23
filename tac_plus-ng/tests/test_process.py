@@ -1726,6 +1726,23 @@ class SigtermBeforeExecv(DaemonTestCase):
             select.select([], [], [], 0.1)
 
 
+class WorkingDirectory(DaemonTestCase):
+    """spawnd "working directory = <dir>": the worker starts in that directory."""
+
+    CONFIG = None
+
+    @unittest.skipUnless(LINUX, "reads the directory of the worker from /proc")
+    def test_worker_directory(self):
+        work = tempfile.mkdtemp(prefix="tactest-cwd-")
+        self.addCleanup(os.rmdir, work)
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n")
+        # after a login, the worker runs its own program
+        with self.connect(daemon=d) as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        (worker,) = d.workers()
+        self.assertEqual(os.readlink(f"/proc/{worker}/cwd"), os.path.realpath(work))
+
+
 class DoneMessagesWaitForSpawnd:
     """A worker tells spawnd with SCM_DONE that a user is gone, and with SCM_DYING that it retires.
 

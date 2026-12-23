@@ -620,7 +620,6 @@ void spawnd_parse_decls(struct sym *sym)
 		case S_working:
 		    sym_get(sym);
 		    parse(sym, S_directory);
-		    sym_get(sym);
 		    parse(sym, S_equal);
 		    strset(&spawnd_data.cwd, sym->buf);
 		    sym_get(sym);
