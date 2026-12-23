@@ -1889,7 +1889,9 @@ command = pass { acl not real = log permit }
       gets reply 502. A rule that needs the path, the argument or the
       time is decided with the command, and a command that it denies gets
       reply 504. Before
-      <literal>USER</literal>, a denied command gets reply 530.</para>
+      <literal>USER</literal>, a denied command gets reply 530. With
+      <literal>log = command</literal>, <command>ftpd</command> also logs
+      a denied command and a command without its necessary argument.</para>
     </section>
     <section>
       <title>Path-rewriting using PCRE</title>

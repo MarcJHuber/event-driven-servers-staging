@@ -123,8 +123,8 @@ void checkcmd(struct context *ctx, char *cmd)
     transfer = cmds == requests && is_transfer(cmds + i);
 
     if (!SET64_ISSET(i, req)) {
-	if (do_log || SET64_ISSET(i, req_log))
-	    ftp_log(ctx, LOG_COMMAND | LOG_OVERRIDE, (!site && (i == idx_pass) && !ctx->anonymous) ? "PASS ???" : cpy);
+	ftp_log(ctx, LOG_COMMAND | ((do_log || SET64_ISSET(i, req_log)) ? LOG_OVERRIDE : 0),
+		(!site && (i == idx_pass) && !ctx->anonymous) ? "PASS ???" : cpy);
 	if (transfer)
 	    end_restart(ctx);
 	if (ctx->state == ST_conn)
@@ -143,8 +143,8 @@ void checkcmd(struct context *ctx, char *cmd)
 	    if (res != S_permit && res != S_deny)
 		rule_log = 0;
 	}
-	if (do_log || rule_log || SET64_ISSET(i, req_log))
-	    ftp_log(ctx, LOG_COMMAND | LOG_OVERRIDE, (!site && (i == idx_pass) && !ctx->anonymous) ? "PASS ???" : cpy);
+	ftp_log(ctx, LOG_COMMAND | ((do_log || rule_log || SET64_ISSET(i, req_log)) ? LOG_OVERRIDE : 0),
+		(!site && (i == idx_pass) && !ctx->anonymous) ? "PASS ???" : cpy);
 	if (transfer)
 	    end_restart(ctx);
 	reply(ctx, MSG_501_Syntax_error_arg_req);
@@ -178,8 +178,8 @@ void checkcmd(struct context *ctx, char *cmd)
 	res = eval_acl_set(ctx, ras[i], arg, path, 0, &rule_log);
 
 	if (res != S_permit) {
-	    if (do_log || rule_log)
-		ftp_log(ctx, LOG_COMMAND | LOG_OVERRIDE, (!site && (i == idx_pass) && !ctx->anonymous) ? "PASS ???" : cpy);
+	    ftp_log(ctx, LOG_COMMAND | ((do_log || rule_log) ? LOG_OVERRIDE : 0),
+		    (!site && (i == idx_pass) && !ctx->anonymous) ? "PASS ???" : cpy);
 	    if (transfer)
 		end_restart(ctx);
 	    if (ctx->state == ST_conn)
