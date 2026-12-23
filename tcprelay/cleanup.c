@@ -121,7 +121,10 @@ static void tls_cleanup(struct context *ctx, int cur)
 }
 #else
 #ifdef WITH_SSL
-static void ssl_cleanup(struct context *ctx, int cur)
+static void ssl_cleanup(struct context *, int);
+
+/* may_wait 0: close when the TLS shutdown would have to wait */
+static void ssl_end(struct context *ctx, int cur, int may_wait)
 {
     Debug((DEBUG_PROC, "ssl_cleanup\n"));
     io_clr_i(ctx->io, cur);
@@ -132,7 +135,7 @@ static void ssl_cleanup(struct context *ctx, int cur)
 	ERR_clear_error();
 	res = SSL_shutdown(ctx->ssl);
 	err = res < 0 ? SSL_get_error(ctx->ssl, res) : SSL_ERROR_NONE;
-	if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+	if (may_wait && (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)) {
 	    io_set_cb_i(ctx->io, cur, (void *) ssl_cleanup);
 	    io_set_cb_o(ctx->io, cur, (void *) ssl_cleanup);
 	    if (err == SSL_ERROR_WANT_READ)
@@ -147,6 +150,11 @@ static void ssl_cleanup(struct context *ctx, int cur)
     SSL_free(ctx->ssl);
     ctx->ssl = NULL;
     cleanup_finish_i(ctx, cur);
+}
+
+static void ssl_cleanup(struct context *ctx, int cur)
+{
+    ssl_end(ctx, cur, 1);
 }
 #endif
 #endif				/* WITH_SSL */
@@ -168,6 +176,8 @@ void cleanup_error(struct context *ctx, int cur)
 
 void cleanup(struct context *ctx, int cur)
 {
+    int idle __attribute__((unused)) = cur < 0;	/* called by the idle timer */
+
     Debug((DEBUG_PROC, "+ %s(%d)\n", __func__, cur));
 
     if (ctx == ctx_spawnd)	// it closes descriptor 0
@@ -196,7 +206,7 @@ void cleanup(struct context *ctx, int cur)
 #else
 #ifdef WITH_SSL
 	if (ctx->ssl)
-	    ssl_cleanup(ctx, cur);
+	    ssl_end(ctx, cur, !idle);	/* the idle timer stays due: no wait */
 	else
 #endif				/* WITH_SSL */
 #endif				/* WITH_SSL */
