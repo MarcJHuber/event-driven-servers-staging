@@ -267,6 +267,7 @@ int cleanup_file(struct context *, int);
 int auth_cancel(struct context *);
 void auth_failure_delay(struct context *);
 void data_open_failed(struct context *, int);
+void transfer_abort(struct context *);
 void data_protection_set(struct context *, int);
 #define FILE_STATE_BUSY(ctx) ((ctx)->transfer_in_progress || (ctx)->ffn > -1)	/* a transfer, HASH or SIZE */
 /* HASH, SIZE or a data listing: a data connection would use their file or buffer state */

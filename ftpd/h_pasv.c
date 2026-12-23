@@ -56,6 +56,8 @@ static void do_passive(int mode, struct context *ctx, char *arg)
 	return;
     }
 
+    // a transfer or LIST that waits for this data connection, or uses it, ends here
+    transfer_abort(ctx);
     cleanup_data(ctx, ctx->dfn);
     cleanup_file(ctx, ctx->ffn);
 

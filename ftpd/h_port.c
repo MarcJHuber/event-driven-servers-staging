@@ -23,8 +23,11 @@ static void do_port(int mode, struct context *ctx, char *arg)
 
     DebugIn(DEBUG_COMMAND);
 
-    if (ctx->dfn > -1)
+    // a pending LIST with PORT has no data connection yet, but uses the old address
+    if (ctx->dfn > -1 || (ctx->listing && !ctx->list_to_cc)) {
+	transfer_abort(ctx);
 	cleanup_data(ctx, ctx->dfn);
+    }
 
     if (ctx->epsv_all) {
 	reply(ctx, MSG_500_EPSV_only);

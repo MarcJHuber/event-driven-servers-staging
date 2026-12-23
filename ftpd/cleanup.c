@@ -173,6 +173,9 @@ void cleanup_control(struct context *ctx, int cur __attribute__((unused)))
 	// HASH, SITE CHECKSUM or ASCII SIZE: no transfer whose end closes the file
 	if (!ctx->transfer_in_progress && ctx->ffn > -1)
 	    cleanup_file(ctx, ctx->ffn);	// it ends only the file work: the idle and data timers stay
+	// a pending listing sent no data yet; it, a PASV listener and a data connection without a transfer end with the session
+	if ((list_end(ctx) & LIST_END_DATA) || (!ctx->transfer_in_progress && ctx->dfn > -1))
+	    cleanup_data(ctx, ctx->dfn);
 
 #ifdef WITH_SSL
 	if (ctx->ssl_c) {
@@ -322,6 +325,18 @@ int file_work_end(struct context *ctx)
 	ctx->remaining = 0, ctx->offset = 0;
     }
     return result;
+}
+
+/* a transfer or LIST that waits for the data connection, or uses it, gets 426 before cleanup_data() */
+void transfer_abort(struct context *ctx)
+{
+    if (!ctx->transfer_in_progress)
+	return;
+    ftp_log(ctx, LOG_TRANSFER, "X");	// as in h_abor()
+    if (!ctx->list_to_cc)
+	list_end(ctx);
+    reply(ctx, MSG_426_Transfer_aborted);
+    cleanup_file(ctx, ctx->ffn);	// first, as in h_abor(): cleanup_data() ends an upload with 226
 }
 
 /* a plain data connection that is open does not get TLS later: it ends when PROT P or AUTH sets TLS for data */
