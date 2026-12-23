@@ -1536,6 +1536,56 @@ class Children(unittest.TestCase):
         self.assertIn(child.pid, found)
 
 
+# a child that touches 64 MB before it exits: the kernel frees them after it hid /proc/<pid>/fd, which makes that state last
+EXIT_SLOWLY = """
+import mmap, os, sys
+m = mmap.mmap(-1, 64 << 20)
+m.madvise(mmap.MADV_NOHUGEPAGE)
+for i in range(0, len(m), mmap.PAGESIZE):
+    m[i] = 1
+sys.stdout.write("x")
+sys.stdout.flush()
+os._exit(0)
+"""
+
+
+@unittest.skipUnless(LINUX, "/proc/<pid>/fd")
+@unittest.skipIf(os.geteuid() == 0, "root, also in a user namespace, reads /proc/<pid>/fd of each process")
+class TcpFds(unittest.TestCase):
+    """tcp_fds() raises for a live process whose fds it cannot read, not for a process on its way out."""
+
+    def test_process_that_exits(self):
+        """Exit frees the memory before the fds, and the kernel then gives /proc/<pid>/fd to root until the zombie."""
+        for _ in range(20):
+            child = subprocess.Popen([sys.executable, "-c", EXIT_SLOWLY], stdout=subprocess.PIPE)
+            self.addCleanup(child.wait)
+            with child.stdout:
+                self.assertEqual(child.stdout.read(1), b"x")
+            seen = False
+            while (proc_stat(child.pid) or ("X",))[0] not in ("Z", "X"):
+                self.assertEqual(daemon.tcp_fds(child.pid), [])
+                try:
+                    os.listdir("/proc/%d/fd" % child.pid)
+                except PermissionError:
+                    seen = seen or (proc_stat(child.pid) or ("X",))[0] not in ("Z", "X")
+                except FileNotFoundError:
+                    break
+            if seen:
+                return
+        self.fail("no look at /proc/<pid>/fd found a child between the start of its exit and the zombie")
+
+    def test_live_process_that_is_not_dumpable(self):
+        child = subprocess.Popen([sys.executable, "-c", "import ctypes, sys; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); "
+                                  "sys.stdout.write('x'); sys.stdout.flush(); sys.stdin.read()"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.stdin.close)
+        self.addCleanup(child.stdout.close)
+        self.assertEqual(child.stdout.read(1), b"x")
+        with self.assertRaises(PermissionError):
+            daemon.tcp_fds(child.pid)
+
+
 @unittest.skipUnless(LINUX, "process state from /proc")
 class Sigstop(unittest.TestCase):
     """sigstop() returns only when the process is stopped, and fails for a process that is gone."""

@@ -474,6 +474,20 @@ def proc_name(pid):
     return data[data.index("(") + 1:data.rindex(")")]
 
 
+PF_EXITING = 0x4    # include/linux/sched.h
+
+
+def exiting(pid):
+    """True if pid is gone, a zombie, or has started to exit (PF_EXITING in /proc/<pid>/stat)."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            data = f.read()
+    except OSError:
+        return True
+    fields = data[data.rindex(")") + 2:].split()
+    return fields[0] in ("Z", "X") or int(fields[6]) & PF_EXITING != 0
+
+
 def process_title(pid):
     """The process title (/proc/<pid>/cmdline): b"" after the end of the process."""
     try:
@@ -583,8 +597,8 @@ def tcp_fds(pid):
         fds = os.listdir("/proc/%d/fd" % pid)
     except FileNotFoundError:   # pid is gone
         return out
-    except PermissionError:     # a zombie, or a process that is not dumpable: only the zombie has no fds
-        if (proc_stat(pid) or ("X",))[0] in ("Z", "X"):
+    except PermissionError:     # not dumpable, or exiting: the kernel hides the fds once exit freed the memory
+        if exiting(pid):
             return out
         raise
     for fd in fds:
