@@ -478,7 +478,7 @@ action not-found = continue # continue with next MAVIS module, if any</screen>
         <title>The <emphasis>asciiftp</emphasis> module</title>
         <para>This module implements FTP authentication via an ASCII
         file.</para>
-        <para>When the daemon runs as root, the module reads the file with the effective user ID root. If the module cannot change to root, it answers <literal>ERR</literal> and sends the request to the next module. A daemon that does not run as root reads the file with its own IDs. If the module cannot change back to the earlier IDs, the process ends.</para>
+        <para>The module reads the file with the effective user ID root. If the module cannot change to root, it answers <literal>ERR</literal> and sends the request to the next module. A daemon that may not change its IDs (it does not run as root and has no capability to change IDs) reads the file with its own IDs, and logs this once. If the module cannot change back to the earlier IDs, the process ends.</para>
         <section>
           <title>Configuration directives</title>
           <para/>
@@ -1052,7 +1052,7 @@ cache expire FTP = 0</screen>
         more flexibility for free.</para>
         <para>PAMs that perform queries other than the standard
         username/password aren't supported.</para>
-        <para>When the daemon runs as root, the module calls PAM with the effective user ID root. If the module cannot change to root, it answers <literal>ERR</literal> and sends the request to the next module. A daemon that does not run as root calls PAM with its own IDs. If the module cannot change back to the earlier IDs, the process ends.</para>
+        <para>The module calls PAM with the effective user ID root. If the module cannot change to root, it answers <literal>ERR</literal> and sends the request to the next module. A daemon that may not change its IDs (it does not run as root and has no capability to change IDs) calls PAM with its own IDs, and logs this once. If the module cannot change back to the earlier IDs, the process ends.</para>
         <para>Please take care not to use PAM modules with login delays
         enabled. E.g., for the <literal>pam_unix</literal> module, configure
         your PAM subsystem to use the <literal>nodelay</literal> (or whatever
@@ -1369,7 +1369,7 @@ mavis module = external {
         <para>Programs utilizing this module will most likely have to run
         under the user id of root if access to the shadow password file is
         required.</para>
-        <para>A build with shadow password support reads the shadow password file when no <literal>passwd file</literal> is set. When the daemon runs as root, the module reads the shadow password file with the effective user ID root. If the module cannot change to root, it answers <literal>ERR</literal> and sends the request to the next module. A daemon that does not run as root reads the shadow password file with its own IDs. If the module cannot change back to the earlier IDs, the process ends.</para>
+        <para>A build with shadow password support reads the shadow password file when no <literal>passwd file</literal> is set. The module reads the shadow password file with the effective user ID root. If the module cannot change to root, it answers <literal>ERR</literal> and sends the request to the next module. A daemon that may not change its IDs (it does not run as root and has no capability to change IDs) reads the shadow password file with its own IDs, and logs this once. If the module cannot change back to the earlier IDs, the process ends.</para>
         <section>
           <title>Configuration directives</title>
           <para/>
@@ -1610,7 +1610,7 @@ id = ftpd {
               <literal>out</literal> ) <emphasis>Path</emphasis></para>
             </listitem>
           </itemizedlist>
-          <para>When the daemon runs as root, the module opens the files with the effective user and group IDs of <literal>userid</literal> and <literal>groupid</literal>. If the module cannot change to these IDs, it logs an error and opens no file. A daemon that does not run as root opens the files with its own IDs. If the module cannot change back to the earlier IDs, the process ends.</para>
+          <para>The module opens the files with the effective user and group IDs of <literal>userid</literal> and <literal>groupid</literal>. If the module cannot change to these IDs, it logs an error and opens no file. A daemon that may not change its IDs (it does not run as root and has no capability to change IDs) opens the files with its own IDs, and logs this once. If the module cannot change back to the earlier IDs, the process ends.</para>
         </section>
         <section>
           <title>Railroad Diagram</title>

@@ -12,31 +12,50 @@
 #include "log.h"
 #include "ids.h"
 
-static int set_ids(uid_t uid, gid_t gid)
+// *first: no call changed an id yet, and the next call is the first attempt
+static int set_ids(uid_t uid, gid_t gid, int *first)
 {
-    if (geteuid() == uid && getegid() == gid)
-	return 0;
-    // the group id first: only euid 0 can set it to any value
-    if (geteuid() != 0 && seteuid(0))
-	return -1;
-    if (getegid() != gid && setegid(gid))
-	return -1;
-    if (geteuid() != uid && seteuid(uid))
-	return -1;
+    // an ftpd worker can have the effective user id of a session: the group id needs euid 0 first
+    if (getuid() == 0 && geteuid() != 0 && (geteuid() != uid || getegid() != gid)) {
+	// a process of the real user root may change its ids: a failure here is not a missing permission
+	*first = 0;
+	if (seteuid(0))
+	    return -1;
+    }
+    if (getegid() != gid) {
+	if (setegid(gid))
+	    return -1;
+	*first = 0;
+    }
+    if (geteuid() != uid) {
+	if (seteuid(uid))
+	    return -1;
+	*first = 0;
+    }
     return 0;
 }
 
 int mavis_ids_switch(uid_t uid, gid_t gid, struct mavis_ids *saved)
 {
+    static int logged = 0;
     saved->uid = geteuid();
     saved->gid = getegid();
-    // only a process of the real user root changes its ids, any other keeps them
-    saved->active = (getuid() == 0);
-    if (!saved->active)
+    saved->active = 0;
+    int first = 1;
+    if (!set_ids(uid, gid, &first)) {
+	saved->active = !first;
 	return 0;
-    if (!set_ids(uid, gid))
-	return 0;
+    }
     int e = errno;
+    // EPERM at the first attempt, not as root: the process may not change ids, and it works with its own ids
+    if (first && e == EPERM && geteuid() != 0) {
+	if (!logged)
+	    logmsg("No permission to set the effective user and group ids to %lu:%lu, the ids stay %lu:%lu", (u_long) uid,
+		   (u_long) gid, (u_long) saved->uid, (u_long) saved->gid);
+	logged = 1;
+	return 0;
+    }
+    saved->active = 1;
     mavis_ids_restore(saved);
     errno = e;
     logerr("Can't set the effective user and group ids to %lu:%lu", (u_long) uid, (u_long) gid);
@@ -45,7 +64,8 @@ int mavis_ids_switch(uid_t uid, gid_t gid, struct mavis_ids *saved)
 
 void mavis_ids_restore(struct mavis_ids *saved)
 {
+    int first = 1;
     // no log: syslog() can block, and the process must not wait with these ids
-    if (saved->active && set_ids(saved->uid, saved->gid))
+    if (saved->active && set_ids(saved->uid, saved->gid, &first))
 	_exit(EX_OSERR);
 }
