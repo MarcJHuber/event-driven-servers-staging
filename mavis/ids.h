@@ -11,7 +11,7 @@
 struct mavis_ids {
     uid_t uid;
     gid_t gid;
-    int active;			/* the switch changed an id: restore changes the ids back */
+    int active;			/* 0 after "may not change ids": restore keeps the ids */
 };
 
 /* 0: the ids are uid and gid, or the process may not change ids (EPERM at the first call, not as root) and they stay;

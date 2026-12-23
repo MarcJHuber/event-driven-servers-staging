@@ -40,12 +40,11 @@ int mavis_ids_switch(uid_t uid, gid_t gid, struct mavis_ids *saved)
     static int logged = 0;
     saved->uid = geteuid();
     saved->gid = getegid();
-    saved->active = 0;
     int first = 1;
-    if (!set_ids(uid, gid, &first)) {
-	saved->active = !first;
+    // also after no change: the work (a PAM module) can change the ids
+    saved->active = 1;
+    if (!set_ids(uid, gid, &first))
 	return 0;
-    }
     int e = errno;
     // EPERM at the first attempt, not as root: the process may not change ids, and it works with its own ids
     if (first && e == EPERM && geteuid() != 0) {
@@ -53,9 +52,9 @@ int mavis_ids_switch(uid_t uid, gid_t gid, struct mavis_ids *saved)
 	    logmsg("No permission to set the effective user and group ids to %lu:%lu, the ids stay %lu:%lu", (u_long) uid,
 		   (u_long) gid, (u_long) saved->uid, (u_long) saved->gid);
 	logged = 1;
+	saved->active = 0;
 	return 0;
     }
-    saved->active = 1;
     mavis_ids_restore(saved);
     errno = e;
     logerr("Can't set the effective user and group ids to %lu:%lu", (u_long) uid, (u_long) gid);
