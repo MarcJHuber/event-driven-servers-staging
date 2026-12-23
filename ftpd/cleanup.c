@@ -242,6 +242,10 @@ void cleanup_data(struct context *ctx, int cur __attribute__((unused)))
     // the TYPE A line end state of this transfer must not apply to the next one
     ctx->lastchar = 0;
 
+    // a LIST, NLST or MLSD whose data connection (PASV) or address (PORT) ends before xlist_done() sent the listing
+    if (!ctx->list_to_cc && (list_end(ctx) & LIST_END_DATA))
+	reply(ctx, MSG_426_Transfer_aborted);
+
     if (ctx->dfn > -1) {
 	ctx->iomode = IOMODE_dunno, ctx->iomode_fixed = 0;
 	if (cleanup_data_pending(ctx)) {

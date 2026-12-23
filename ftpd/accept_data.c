@@ -28,6 +28,8 @@ void data_open_failed(struct context *ctx, int cur __attribute__((unused)))
 {
     if (ctx->transfer_in_progress)	// else no command waits for a reply (PASV, PORT or ESTA alone)
 	reply(ctx, MSG_431_Opening_datacon_failed);
+    if (!ctx->list_to_cc)
+	list_end(ctx);		// the 431 is the final reply of a pending LIST, NLST or MLSD; STAT goes on
     ctx->dbuf = buffer_free_all(ctx->dbuf);
     cleanup_data(ctx, ctx->dfn);
 }

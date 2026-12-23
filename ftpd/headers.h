@@ -267,6 +267,11 @@ int cleanup_file(struct context *, int);
 int auth_cancel(struct context *);
 void auth_failure_delay(struct context *);
 void data_open_failed(struct context *, int);
+#define LIST_END_DATA 1
+#define LIST_END_STAT 2
+int list_end(struct context *);
+void xlist_done(struct context *, int);
+void stat_list_done(struct context *);
 int file_work_end(struct context *);
 
 void ident_init(void);

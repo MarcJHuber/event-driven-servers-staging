@@ -10,13 +10,12 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
-static void xlist_done(struct context *ctx, int);
-
 static void xlist(struct context *ctx, char *arg, enum list_mode mode)
 {
     DebugIn(DEBUG_COMMAND);
 
-    if (ctx->transfer_in_progress)
+    // the end of a data connection clears transfer_in_progress, but a pending listing keeps its directory state
+    if (ctx->transfer_in_progress || ctx->dirfn > -1)
 	reply(ctx, MSG_501_Transfer_in_progress);
     else {
 	ctx->transfer_in_progress = 1;
@@ -36,7 +35,7 @@ static void xlist(struct context *ctx, char *arg, enum list_mode mode)
     DebugOut(DEBUG_COMMAND);
 }
 
-static void xlist_done(struct context *ctx, int cur __attribute__((unused)))
+void xlist_done(struct context *ctx, int cur __attribute__((unused)))
 {
     DebugIn(DEBUG_COMMAND);
 
