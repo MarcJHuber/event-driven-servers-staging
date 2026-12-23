@@ -38,9 +38,10 @@ void buffer2socket(struct context *ctx, int cur)
     else
 #else
 #ifdef WITH_SSL
-    if (cur == ctx->ifn && ctx->ssl)
+    if (cur == ctx->ifn && ctx->ssl) {
+	ERR_clear_error();	/* SSL_get_error() reads the error queue of the thread */
 	l = io_SSL_write(ctx->ssl, b->buf + b->offset, b->length - b->offset, ctx->io, cur, (void *) buffer2socket);
-    else
+    } else
 #endif
 #endif
 	l = Write(cur, b->buf + b->offset, b->length - b->offset);

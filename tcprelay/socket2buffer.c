@@ -47,6 +47,7 @@ void socket2buffer(struct context *ctx, int cur)
 #else
 #ifdef WITH_SSL
     if (cur == ctx->ifn && ctx->ssl) {
+	ERR_clear_error();	/* SSL_get_error() reads the error queue of the thread */
 	l = io_SSL_read(ctx->ssl, b->buf, b->size, ctx->io, cur, (void *) socket2buffer);
 	if (!l) {		/* SSL_ERROR_WANT_READ or SSL_ERROR_WANT_WRITE */
 	    retry = 1;
