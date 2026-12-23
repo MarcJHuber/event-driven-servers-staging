@@ -410,7 +410,8 @@ static void calc_requests(struct context *ctx, struct service_req *cmds, struct 
 	// the log flag of an undecided command comes from the rule that decides it in checkcmd()
 	if (do_log && (res == S_permit || res == S_deny))
 	    SET64_SET(i, *log);
-	if (res == S_deny || res == S_error)
+	// a command with a built-in ACL other than "connect" needs a login, whatever its rules say
+	if (res == S_deny || res == S_error || (ctx->state != ST_pass && strcmp(cmds->acl_default_name, ACL_CONNECT)))
 	    continue;
 	if (res != S_permit)
 	    SET64_SET(i, *dunno);

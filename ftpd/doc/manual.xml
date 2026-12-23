@@ -1877,7 +1877,7 @@ binary-only acl binary = permit</screen>
       <literal>log</literal> ] ( <literal>permit</literal> |
       <literal>deny</literal> ) )* <literal>}</literal></para>
       <para>Example:</para>
-      <screen xml:space="preserve">command = site chmod { acl connect = log permit }
+      <screen xml:space="preserve">command = site chmod { acl real = log permit }
 command = pass { acl not real = log permit }
 </screen>
       <para>The rules of a command apply in their order. A rule applies
@@ -1885,7 +1885,9 @@ command = pass { acl not real = log permit }
       not match. The first rule that applies permits or denies the command.
       If no rule applies, the command is denied. A command without
       <literal>command</literal> rules uses its built-in ACL (for example
-      <literal>real</literal> for <literal>DELE</literal>). A denied command
+      <literal>real</literal> for <literal>DELE</literal>). A command with
+      a built-in ACL other than <literal>connect</literal> is denied
+      before the login, whatever its rules say. A denied command
       gets reply 502. A rule that needs the path, the argument or the
       time is decided with the command, and a command that it denies gets
       reply 504. Before
