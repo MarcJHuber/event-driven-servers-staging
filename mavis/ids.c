@@ -12,11 +12,11 @@
 #include "log.h"
 #include "ids.h"
 
-// *first: no call changed an id yet, and the next call is the first attempt
-static int set_ids(uid_t uid, gid_t gid, int *first)
+// root: the real user id was 0 at the switch; *first: no call changed an id yet, and the next call is the first attempt
+static int set_ids(uid_t uid, gid_t gid, int root, int *first)
 {
     // an ftpd worker can have the effective user id of a session: the group id needs euid 0 first
-    if (getuid() == 0 && geteuid() != 0 && (geteuid() != uid || getegid() != gid)) {
+    if (root && geteuid() != 0 && (geteuid() != uid || getegid() != gid)) {
 	// a process of the real user root may change its ids: a failure here is not a missing permission
 	*first = 0;
 	if (seteuid(0))
@@ -40,14 +40,16 @@ int mavis_ids_switch(uid_t uid, gid_t gid, struct mavis_ids *saved)
     static int logged = 0;
     saved->uid = geteuid();
     saved->gid = getegid();
+    // a module (PAM) can change the real user id: the restore uses this value
+    saved->root = (getuid() == 0);
     int first = 1;
     // also after no change: the work (a PAM module) can change the ids
     saved->active = 1;
-    if (!set_ids(uid, gid, &first))
+    if (!set_ids(uid, gid, saved->root, &first))
 	return 0;
     int e = errno;
     // EPERM at the first attempt, not as root: the process may not change ids, and it works with its own ids
-    if (first && e == EPERM && geteuid() != 0) {
+    if (first && e == EPERM && !saved->root && geteuid() != 0) {
 	if (!logged)
 	    logmsg("No permission to set the effective user and group ids to %lu:%lu, the ids stay %lu:%lu", (u_long) uid,
 		   (u_long) gid, (u_long) saved->uid, (u_long) saved->gid);
@@ -65,6 +67,6 @@ void mavis_ids_restore(struct mavis_ids *saved)
 {
     int first = 1;
     // no log: syslog() can block, and the process must not wait with these ids
-    if (saved->active && set_ids(saved->uid, saved->gid, &first))
+    if (saved->active && set_ids(saved->uid, saved->gid, saved->root, &first))
 	_exit(EX_OSERR);
 }

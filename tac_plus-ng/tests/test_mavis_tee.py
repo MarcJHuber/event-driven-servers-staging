@@ -62,6 +62,12 @@ class Tee(DaemonTestCase):
     def test_daemon_not_root_keeps_its_ids(self):
         if os.getuid() == 0:
             self.skipTest("the daemon runs as root")
+        if os.path.exists("/proc/self/status"):
+            with open("/proc/self/status") as f:
+                caps = dict(line.split(":", 1) for line in f if ":" in line)["CapEff"]
+            # CAP_SETGID (6) or CAP_SETUID (7): the daemon may change its ids
+            if int(caps, 16) & 0xC0:
+                self.skipTest("the daemon may change its ids")
         path = self.start_tee()
         st = os.stat(path)
         # a file of the test in the same directory: the same owner, also where the directory gives its group
