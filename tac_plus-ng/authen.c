@@ -826,7 +826,8 @@ static int authen_final(tac_session *session, enum token res, char *info, enum h
 	res = S_deny;
     if (res == S_permit && session->want_mfa == BISTATE_YES) {
 	session->authfn = do_mfa;
-	session->mfa_info = info;
+	// info may be a stack buffer of the caller, and do_mfa() runs after the caller returned
+	session->mfa_info = mem_strdup(session->mem, info);
 	session->mfa_hint = hint;
 
 	session->authen_data->msg = msg;
@@ -849,7 +850,7 @@ static int init_rad_mfa(tac_session *session, enum token res, char *info, enum h
 	res = S_deny;
     if (res == S_permit && session->want_mfa == BISTATE_YES) {
 	session->authfn = do_rad_mfa;
-	session->mfa_info = info;
+	session->mfa_info = mem_strdup(session->mem, info);
 	session->mfa_hint = hint;
 
 	session->mfa_msg = resp;
