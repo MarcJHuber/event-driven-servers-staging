@@ -6108,6 +6108,32 @@ class CacheDirectory(DaemonTestCase):
                         with open(moved, "rb") as f:
                             self.assertEqual(f.read(), other)
 
+    def test_count_file_that_is_not_correct(self):
+        """tacauth_limit: a failed login with a count file that is not correct starts a new count; in a subdirectory
+        that is not correct, the module does not count."""
+        for case in ("file-mode", "subdirectory-mode"):
+            with self.subTest(case=case):
+                d, stub, directory, name, other = self.cached("tacauth_limit", "tacauth_limit-count-" + case)
+                path = os.path.join(directory, name)
+                with open(path, "wb") as f:
+                    f.write(other)
+                os.chmod(os.path.dirname(path) if case == "subdirectory-mode" else path, 0o777)
+                before = stub.count()
+                # blacklist count = 2: the third failed login gets the refusal of the module
+                for _ in range(3):
+                    with d.connect() as c:
+                        self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+                backend = [e["type"] for e in stub.requests()[before:]]
+                if case == "file-mode":
+                    self.assertEqual(backend, ["AUTH", "AUTH"])
+                    self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+                    with open(path, "rb") as f:
+                        self.assertTrue(f.read().startswith(b"count = 2\n"))
+                else:
+                    self.assertEqual(backend, ["AUTH", "AUTH", "AUTH"])
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), other)
+
     @unittest.skipUnless(LINUX, "the name of the temporary file has the pid of the worker")
     def test_file_with_the_temporary_name_is_not_used(self):
         """A file that is already there keeps its mode: the module makes a new temporary file."""
