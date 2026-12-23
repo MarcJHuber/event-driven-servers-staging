@@ -161,16 +161,19 @@ static void ssl_cleanup(struct context *ctx, int cur)
 
 void cleanup_error(struct context *ctx, int cur)
 {
+    /* a back-end error keeps the client TLS state: output for the client can wait */
+    if (cur == ctx->ifn) {
 #ifdef WITH_TLS
-    tls_free(ctx->ssl);
-    ctx->ssl = NULL;
+	tls_free(ctx->ssl);
+	ctx->ssl = NULL;
 #else
 #ifdef WITH_SSL
-    ERR_clear_error();
-    SSL_free(ctx->ssl);
-    ctx->ssl = NULL;
+	ERR_clear_error();
+	SSL_free(ctx->ssl);
+	ctx->ssl = NULL;
 #endif				/* WITH_SSL */
 #endif
+    }
     cleanup(ctx, cur);
 }
 
