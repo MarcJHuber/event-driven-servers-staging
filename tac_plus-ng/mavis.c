@@ -395,6 +395,9 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
     if ((!strcmp(type, AV_V_TACTYPE_CHAP) || !strcmp(type, AV_V_TACTYPE_MSCHAP)) && session->user && session->user->dynamic
 	&& session->user->key.name.len == session->username.len && !strcmp(session->user->key.name.txt, session->username.txt))
 	session->user_is_session_specific = 1;
+    // An MFA reply confirms the user that passed the first step, also after a rewrite of the user name.
+    if (!strcmp(type, AV_V_TACTYPE_MFA) && session->user && session->user->dynamic)
+	session->user_is_session_specific = 1;
 
     report(session, LOG_INFO_MAVIS, ~0, "looking for user %s in MAVIS backend", session->username.txt);
 
@@ -670,7 +673,10 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
     int reply_inactive = 0;
     int made_user = 0;
-    if (result && !strcmp(result, AV_V_RESULT_OK)) {
+    if (result && !strcmp(result, AV_V_RESULT_OK) && is_mfa && !session->user_is_session_specific) {
+	// only the result: a session without a dynamic user (a configured user) gets no user from the answer
+	session->mavisauth_res = S_permit;
+    } else if (result && !strcmp(result, AV_V_RESULT_OK)) {
 	if (is_mfa)
 	    session->mavisauth_res = S_permit;
 
