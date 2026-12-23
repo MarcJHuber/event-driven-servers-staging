@@ -55,15 +55,15 @@ static int mavis_init_in(mavis_ctx * mcx)
 
 	if (mcx->path_in) {
 	    mcx->fd_in = open(mcx->path_in, O_CREAT | O_WRONLY | O_APPEND, mcx->mode);
-	    if (mcx->fd_in < -1)
+	    if (mcx->fd_in < 0)
 		logerr("Warning: %s: open(%s)", MAVIS_name, mcx->path_in);
 	    else
 		fcntl(mcx->fd_in, F_SETFD, FD_CLOEXEC);
 	}
 	if (mcx->path_out) {
-	    if (mcx->path_in && strcmp(mcx->path_in, mcx->path_out)) {
+	    if (!mcx->path_in || strcmp(mcx->path_in, mcx->path_out)) {
 		mcx->fd_out = open(mcx->path_out, O_CREAT | O_WRONLY | O_APPEND, mcx->mode);
-		if (mcx->fd_out < -1)
+		if (mcx->fd_out < 0)
 		    logerr("Warning: %s: open(%s)", MAVIS_name, mcx->path_out);
 		else
 		    fcntl(mcx->fd_out, F_SETFD, FD_CLOEXEC);
@@ -197,6 +197,8 @@ static int mavis_recv_out(mavis_ctx * mcx, av_ctx ** ac)
 #define HAVE_mavis_new
 static void mavis_new(mavis_ctx * mcx)
 {
+    mcx->fd_in = -1;
+    mcx->fd_out = -1;
     mcx->mode = 0600;
 }
 
