@@ -113,7 +113,8 @@ static void getchecksum(struct context *ctx)
 
     sigbus_cur = ctx->cfn;
 
-    if (chunk_get(ctx, &ctx->io_offset)) {
+    // a closed file: chunk_get() would read nothing and this callback would never end
+    if (ctx->ffn < 0 || chunk_get(ctx, &ctx->io_offset)) {
 	reply(ctx, MSG_451_Internal_error);
 	goto bye;
     }

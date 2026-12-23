@@ -24,7 +24,14 @@ void file2buffer(struct context *ctx, int cur __attribute__((unused)))
 
     sigbus_cur = ctx->cfn;
 
-    if (chunk_get(ctx, NULL)) {
+    if (ctx->ffn < 0) {
+	// closed by the data connection cleanup, which sent the final reply; chunk_get() would read nothing
+	io_sched_pop(ctx->io, ctx);
+	ctx->dbufi = buffer_free_all(ctx->dbufi);
+	ctx->remaining = 0, ctx->offset = 0;
+	ctx->chunk_start = NULL;
+	ctx->chunk_length = 0;
+    } else if (chunk_get(ctx, NULL)) {
 	cleanup_file(ctx, ctx->ffn);
 	cleanup_data(ctx, ctx->dfn);
 	io_sched_pop(ctx->io, ctx);
