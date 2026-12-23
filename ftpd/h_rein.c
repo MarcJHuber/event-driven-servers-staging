@@ -75,11 +75,11 @@ void h_rein(struct context *ctx, char *arg __attribute__((unused)))
     DebugIn(DEBUG_COMMAND);
     // a pending command gets its final reply now: no callback may run for it after REIN
     int listing = list_end(ctx);
-    if (listing == 2)
+    if (listing & LIST_END_STAT)
 	reply(ctx, ctx->stat_reply);	// the last line of the multiline STAT reply
     int file_work = file_work_end(ctx);
-    if (file_work || listing == 1 || ctx->transfer_in_progress)
-	reply(ctx, MSG_451_Ended_by_REIN);
+    if (file_work || (listing & LIST_END_DATA) || ctx->transfer_in_progress)
+	reply(ctx, MSG_451_Command_ended);
     int auth_ended = auth_cancel(ctx);
     cleanup_file(ctx, ctx->ffn);
 #ifdef WITH_SSL

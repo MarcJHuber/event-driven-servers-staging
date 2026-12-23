@@ -32,7 +32,7 @@ int auth_cancel(struct context *ctx)
     mavis_cancel(mcx, ctx);
     ctx->auth_in_progress = 0;
     ctx->authfailures++;
-    reply(ctx, MSG_451_Ended_by_REIN);
+    reply(ctx, MSG_451_Command_ended);
     return -1;
 }
 

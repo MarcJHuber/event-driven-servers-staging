@@ -936,8 +936,8 @@ char *message[][2] = {
      "503 Login nicht abgeschlossen.\r\n",
       },
     {
-     "451 Command ended by REIN.\r\n",
-     "451 Kommando durch REIN beendet.\r\n",
+     "451 Command ended.\r\n",
+     "451 Kommando beendet.\r\n",
       },
 };
 

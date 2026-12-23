@@ -16,8 +16,7 @@ void getasciisize(struct context *ctx, int cur __attribute__((unused)))
     DebugIn(DEBUG_BUFFER);
 
     sigbus_cur = ctx->cfn;
-    // a closed file: chunk_get() would read nothing and this callback would never end
-    if (ctx->ffn < 0 || chunk_get(ctx, NULL)) {
+    if (chunk_get(ctx, NULL)) {
 	reply(ctx, MSG_451_Internal_error);
 	goto bye;
     } else {

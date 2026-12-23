@@ -42,7 +42,7 @@ void cleanup_control_ssl_error(struct context *ctx, int cur)
 /* an upload whose data connection ends before the TLS handshake got no data: it is not complete */
 static void ssl_upload_unfinished(struct context *ctx)
 {
-    if (ctx->ssl_d && !SSL_is_init_finished(ctx->ssl_d) && ctx->ffn > -1 && !ctx->outgoing_data) {
+    if (ctx->ssl_d && !SSL_is_init_finished(ctx->ssl_d) && ctx->transfer_in_progress && ctx->ffn > -1 && !ctx->outgoing_data) {
 	cleanup_file(ctx, ctx->ffn);
 	ftp_log(ctx, LOG_TRANSFER, "i");
 	reply(ctx, MSG_451_Transfer_incomplete);
@@ -299,19 +299,25 @@ void cleanup_data(struct context *ctx, int cur __attribute__((unused)))
 /* ends the scheduled file work of the session; -1: HASH, SITE CHECKSUM or ASCII SIZE ended before its reply */
 int file_work_end(struct context *ctx)
 {
-    int result = 0;
+    int result = 0, ended = 0;
 
-    if (io_sched_del(ctx->io, ctx, (void *) getchecksum)) {
-	checksum_free(ctx);
+    // io_sched_del() removes only the top event when it matches
+    while (io_sched_del(ctx->io, ctx, (void *) getchecksum))
 	result = -1;
-    }
-    if (io_sched_del(ctx->io, ctx, (void *) getasciisize))
-	result = -1;
+    while (io_sched_del(ctx->io, ctx, (void *) getasciisize))
+	result = -1, ctx->lastchar = 0, ctx->bytecount = 0;	// the next ASCII transfer starts without them
+    while (io_sched_del(ctx->io, ctx, (void *) file2buffer))
+	ended = 1;
+    while (io_sched_del(ctx->io, ctx, (void *) skipbytes))
+	ended = 1;
     if (result)
-	ctx->dbufi = buffer_free_all(ctx->dbufi);
-    io_sched_del(ctx->io, ctx, (void *) file2buffer);
-    if (io_sched_del(ctx->io, ctx, (void *) skipbytes))
+	checksum_free(ctx);
+    if (ended)
 	ctx->rest_scan = 0;
+    if (result || ended) {
+	ctx->dbufi = buffer_free_all(ctx->dbufi);
+	ctx->remaining = 0, ctx->offset = 0;
+    }
     return result;
 }
 
@@ -320,6 +326,10 @@ int cleanup_file(struct context *ctx, int cur __attribute__((unused)))
     int result = 0;
 
     DebugIn(DEBUG_PROC);
+
+    // no chunk callback may outlive its file; a pending HASH or SIZE gets its final reply here
+    if (ctx->ffn > -1 && file_work_end(ctx))
+	reply(ctx, MSG_451_Command_ended);
 
     if (ctx->ffn > -1) {
 	Debug((DEBUG_PROC, "  ctx->ffn: %d\n", ctx->ffn));

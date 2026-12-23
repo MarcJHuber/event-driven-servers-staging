@@ -24,14 +24,7 @@ void file2buffer(struct context *ctx, int cur __attribute__((unused)))
 
     sigbus_cur = ctx->cfn;
 
-    if (ctx->ffn < 0) {
-	// closed by the data connection cleanup, which sent the final reply; chunk_get() would read nothing
-	io_sched_pop(ctx->io, ctx);
-	ctx->dbufi = buffer_free_all(ctx->dbufi);
-	ctx->remaining = 0, ctx->offset = 0;
-	ctx->chunk_start = NULL;
-	ctx->chunk_length = 0;
-    } else if (chunk_get(ctx, NULL)) {
+    if (chunk_get(ctx, NULL)) {
 	io_sched_pop(ctx->io, ctx);
 	ctx->iomode = IOMODE_dunno;
 	ctx->chunk_start = NULL;
@@ -71,10 +64,10 @@ void file2buffer(struct context *ctx, int cur __attribute__((unused)))
 	    ctx->offset = 0, ctx->remaining = 0, ctx->conversion = CONV_NONE;
 	    if (ctx->dfn > -1 && io_get_cb_o(ctx->io, ctx->dfn) == (void *) buffer2socket)
 		io_set_o(ctx->io, ctx->dfn);
-	    cleanup_file(ctx, ctx->ffn);
 	    ctx->chunk_start = ctx->dbufi->buf;
 	    ctx->chunk_length = ctx->dbufi->length;
 	    ctx->buffer_filled = 1;
+	    cleanup_file(ctx, ctx->ffn);	// last: it can free ctx
 	}
     }
     DebugOut(DEBUG_BUFFER);

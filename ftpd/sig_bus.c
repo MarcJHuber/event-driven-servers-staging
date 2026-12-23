@@ -24,7 +24,7 @@ static void catchbus(int sig __attribute__((unused)))
 	ctx->chunk_length = 0;
 	ctx->remaining = 0;
 	cleanup_file(ctx, sigbus_cur);
-	if (ctx->dfn > -1) {
+	if (ctx->dfn > -1 && ctx->transfer_in_progress) {	// HASH or SIZE got its 451 from cleanup_file()
 	    reply(ctx, MSG_451_Transfer_incomplete);
 	    cleanup_data(ctx, ctx->dfn);
 	}
