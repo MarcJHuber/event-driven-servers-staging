@@ -1887,7 +1887,11 @@ command = pass { acl not real = log permit }
       <literal>command</literal> rules uses its built-in ACL (for example
       <literal>real</literal> for <literal>DELE</literal>). A command with
       a built-in ACL other than <literal>connect</literal> is denied
-      before the login, whatever its rules say. A denied command
+      before the login, whatever its rules say. For
+      <literal>RETR</literal> of a name that ends with a conversion suffix
+      (for example <literal>.gz</literal> or <literal>.md5</literal>),
+      the rules must also permit the path without the suffix. Argument
+      rules see the argument as the client sent it. A denied command
       gets reply 502. A rule that needs the path, the argument or the
       time is decided with the command, and a command that it denies gets
       reply 504. Before

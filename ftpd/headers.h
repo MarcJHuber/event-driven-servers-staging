@@ -286,6 +286,7 @@ int PCRE_exec(const char *, char *, size_t);
 #endif
 
 int convstat(struct context *, struct stat *, char *);
+size_t conv_suffix_len(char *);
 int pickystat(struct context *, struct stat *, char *);
 #define PICKY_FOLLOW	0	/* a permitted symlink as last component: its target */
 #define PICKY_NOFOLLOW	1	/* the last component itself, st describes its target */

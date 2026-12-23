@@ -154,6 +154,7 @@ void checkcmd(struct context *ctx, char *cmd)
 
     if (SET64_ISSET(i, req_dunno)) {
 	int res = 0, rule_log;
+	size_t n;
 	char *path = NULL;
 	char *t = (arg && *arg) ? arg : NULL;
 	// the path that the handler acts on: CDUP and STOU ignore the argument, a listing without one lists "."
@@ -176,6 +177,14 @@ void checkcmd(struct context *ctx, char *cmd)
 	}
 
 	res = eval_acl_set(ctx, ras[i], arg, path, 0, &rule_log);
+
+	// RETR can send a conversion of the path without its suffix (convstat()): the rules must permit that path too
+	if (res == S_permit && cmds[i].handler == h_retr && path && (n = conv_suffix_len(path))) {
+	    int conv_log;
+	    path[strlen(path) - n] = 0;
+	    res = eval_acl_set(ctx, ras[i], arg, path, 0, &conv_log);
+	    rule_log |= conv_log;
+	}
 
 	if (res != S_permit) {
 	    ftp_log(ctx, LOG_COMMAND | ((do_log || rule_log) ? LOG_OVERRIDE : 0),
