@@ -66,6 +66,7 @@ struct pending {
     uintptr_t app_ctx;		// an integer: the app_ctx can be gone
     char *identity[IDENTITY_COUNT];
     char hash[33];
+    int user_expired;		// an INFO request with a user file older than "user cache timeout"
     struct pending *prev;
     struct pending *next;
 };
@@ -107,7 +108,7 @@ static struct pending *pending_lookup(mavis_ctx *mcx, void *app_ctx)
     return RB_lookup(mcx->pending, &key);
 }
 
-static void pending_add(mavis_ctx *mcx, av_ctx *ac, char *hash)
+static struct pending *pending_add(mavis_ctx *mcx, av_ctx *ac, char *hash)
 {
     if (mcx->pending_count >= PENDING_MAX)
 	pending_remove(mcx, mcx->pending_first);
@@ -125,22 +126,30 @@ static void pending_add(mavis_ctx *mcx, av_ctx *ac, char *hash)
     mcx->pending_last = p;
     mcx->pending_count++;
     RB_insert(mcx->pending, p);
+    return p;
 }
 
 enum pending_match { PENDING_NONE, PENDING_OTHER, PENDING_SAME };
+
+static enum pending_match pending_match(struct pending *p, av_ctx *ac)
+{
+    if (!p)
+	return PENDING_NONE;
+    for (size_t i = 0; i < IDENTITY_COUNT; i++) {
+	char *a = av_get(ac, identity[i]);
+	if ((a || p->identity[i]) && (!a || !p->identity[i] || strcmp(a, p->identity[i])))
+	    return PENDING_OTHER;
+    }
+    return PENDING_SAME;
+}
 
 // the file name of the request of this app_ctx, into hash; PENDING_OTHER if the answer differs in its identity
 static enum pending_match pending_take(mavis_ctx *mcx, av_ctx *ac, char *hash)
 {
     struct pending *p = pending_lookup(mcx, ac->app_ctx);
-    if (!p)
-	return PENDING_NONE;
-    enum pending_match match = PENDING_SAME;
-    for (size_t i = 0; i < IDENTITY_COUNT; i++) {
-	char *a = av_get(ac, identity[i]);
-	if ((a || p->identity[i]) && (!a || !p->identity[i] || strcmp(a, p->identity[i])))
-	    match = PENDING_OTHER;
-    }
+    enum pending_match match = pending_match(p, ac);
+    if (match == PENDING_NONE)
+	return match;
     memcpy(hash, p->hash, 32);
     pending_remove(mcx, p);
     return match;
@@ -441,15 +450,18 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     if (fn > -1) {
 	struct stat st = { 0 };
 	av_ctx *a = NULL;
-	if (!fstat(fn, &st)
-	    && !(!strcmp(t, AV_V_TACTYPE_INFO) && mcx->user_cache_timeout > -1 && (io_now.tv_sec - st.st_mtime > mcx->user_cache_timeout))
-	    && !(!strcmp(t, AV_V_TACTYPE_HOST) && (st.st_mtime + mcx->device_cache_timeout < io_now.tv_sec))
-	    && !(!strcmp(t, AV_V_TACTYPE_DACL) && (st.st_mtime + mcx->dacl_cache_timeout < io_now.tv_sec))
-	    && !(!strcmp(t, AV_V_TACTYPE_MAB) && (st.st_mtime + mcx->mab_cache_timeout < io_now.tv_sec)))
-	    a = read_entry(fn, st.st_size);
+	int user_expired = 0;
+	if (!fstat(fn, &st)) {
+	    user_expired = !strcmp(t, AV_V_TACTYPE_INFO) && mcx->user_cache_timeout > -1 && (io_now.tv_sec - st.st_mtime > mcx->user_cache_timeout);
+	    if (!user_expired
+		&& !(!strcmp(t, AV_V_TACTYPE_HOST) && (st.st_mtime + mcx->device_cache_timeout < io_now.tv_sec))
+		&& !(!strcmp(t, AV_V_TACTYPE_DACL) && (st.st_mtime + mcx->dacl_cache_timeout < io_now.tv_sec))
+		&& !(!strcmp(t, AV_V_TACTYPE_MAB) && (st.st_mtime + mcx->mab_cache_timeout < io_now.tv_sec)))
+		a = read_entry(fn, st.st_size);
+	}
 	close(fn);
 	if (!a) {
-	    pending_add(mcx, *ac, mcx->hashfile + 3);
+	    pending_add(mcx, *ac, mcx->hashfile + 3)->user_expired = user_expired;
 	    DebugOut(DEBUG_MAVIS);
 	    return MAVIS_DOWN;
 	}
@@ -467,6 +479,22 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     return MAVIS_DOWN;
 }
 
+// no module answered an INFO request that the user cache timeout sent down the chain; once an hour per process
+static void warn_no_info_answer(mavis_ctx *mcx, av_ctx *ac)
+{
+    static int warned;		// all instances of the module: they log the same text
+    static time_t warned_at;
+    struct pending *p = pending_lookup(mcx, ac->app_ctx);
+    // io_now is the wall clock: after it goes back, warn again
+    if (pending_match(p, ac) == PENDING_SAME && p->user_expired
+	&& (!warned || io_now.tv_sec - warned_at >= 3600 || io_now.tv_sec < warned_at)) {
+	warned = 1;
+	warned_at = io_now.tv_sec;
+	logmsg("Warning: %s: no INFO answer after the user cache timeout. "
+	       "A backend that cannot answer INFO requests (for example RADIUS) needs \"user cache timeout = none\".", MAVIS_name);
+    }
+}
+
 #define HAVE_mavis_recv_out
 static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 {
@@ -478,6 +506,8 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     // the file name comes from the request: the answer can lack or change a hash attribute, but not its app_ctx
     // after NOTFOUND or ERROR the request can go on to the next module: keep its entry for that answer
     char *t = av_get(*ac, AV_A_RESULT);
+    if (!t)
+	warn_no_info_answer(mcx, *ac);
     if (!t || strcmp(t, AV_V_RESULT_OK))
 	return MAVIS_DOWN;
     // the entry stands for a TACPLUS request of a type that the module caches
