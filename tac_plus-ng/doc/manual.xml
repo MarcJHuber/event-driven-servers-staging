@@ -2349,7 +2349,11 @@ mavis user filter = __internal__username_acl__ </screen>
               <literal>mavis mfa acl =</literal>
               <emphasis>acl</emphasis>
             </para>
-            <para>Authenticate users via MAVIS MFA. These directives work in user context, too. Also, you may use them in scripts (for authorizing shell access, for example.)</para>
+            <para>Authenticate users via MAVIS MFA. These directives work in user context, too. Also, you may use them in scripts (for authorizing shell access, for example.)
+                In a script, <literal>mfa</literal> applies to an authorization in a profile or user script only. The daemon ignores it in a ruleset.</para>
+            <para>The MFA answer only confirms the user of the first step. The session keeps that user, also if its cache entry expires or changes during the second factor, and also after a <literal>rewrite user</literal> in the ruleset.
+                An ordinary MFA answer adds no MAVIS user. It does not extend the cache period of an existing user. A user of the configuration gets only the result.
+                If an MFA answer requires a password change, the daemon expires the cache entry for the user name in the MFA request. After a <literal>rewrite user</literal>, this is the new name. The authentication or authorization fails.</para>
             <para>If the back-end does not accept the second factor, the daemon sends FAIL (TACACS+) or Access-Reject (RADIUS). This reply does not contain the login message, the authorization arguments or the RADIUS attributes of a successful reply.</para>
           </listitem>
           <listitem>
