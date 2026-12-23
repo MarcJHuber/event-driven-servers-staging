@@ -402,28 +402,45 @@ class AbandonWorkers(DaemonTestCase):
         d.baseline.forget(old)
 
 
-def listeners(pid):
-    """{(protocol, port): socket inode} of the listening TCP and the UDP sockets of pid (Linux)."""
-    table = {}
-    for name, proto, state in (("tcp", "tcp", "0A"), ("tcp6", "tcp", "0A"), ("udp", "udp", "07"), ("udp6", "udp", "07")):
-        try:
-            with open("/proc/%d/net/%s" % (pid, name)) as f:
-                next(f)
-                for line in f:
-                    fields = line.split()
-                    if fields[3] == state:
-                        table[fields[9]] = (proto, int(fields[1].rsplit(":", 1)[1], 16))
-        except (OSError, StopIteration):
-            pass
-    out = {}
+def socket_inodes(pid):
+    inodes = set()
     for fd in os.listdir("/proc/%d/fd" % pid):
         try:
             target = os.readlink("/proc/%d/fd/%s" % (pid, fd))
         except OSError:
             continue
-        if target.startswith("socket:[") and target[8:-1] in table:
-            out[table[target[8:-1]]] = target[8:-1]
-    return out
+        if target.startswith("socket:["):
+            inodes.add(target[8:-1])
+    return inodes
+
+
+def listeners(pid):
+    """{(protocol, port): socket inode} of the listening TCP and the UDP sockets of pid (Linux).
+
+    A read of /proc/<pid>/net/udp is one page at a time: a change of the table between two pages can skip a socket.
+    So read the tables again until each socket of pid was in one of them.
+    """
+    table, seen = {}, set()
+    for _ in range(50):
+        for name, proto, state in (("tcp", "tcp", "0A"), ("tcp6", "tcp", "0A"), ("udp", "udp", "07"),
+                                   ("udp6", "udp", "07"), ("unix", None, None)):
+            try:
+                with open("/proc/%d/net/%s" % (pid, name)) as f:
+                    next(f)
+                    for line in f:
+                        fields = line.split()
+                        if proto is None:
+                            seen.add(fields[6])
+                            continue
+                        seen.add(fields[9])
+                        if fields[3] == state:
+                            table[fields[9]] = (proto, int(fields[1].rsplit(":", 1)[1], 16))
+            except (OSError, StopIteration, IndexError):
+                pass
+        inodes = socket_inodes(pid)
+        if inodes <= seen:
+            break
+    return {table[i]: i for i in inodes if i in table}
 
 
 @unittest.skipUnless(LINUX, "sockets and workers are found through /proc")
