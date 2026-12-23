@@ -14,6 +14,7 @@
 #include "misc/memops.h"
 #include "misc/io.h"
 #include "debug.h"
+#include "ids.h"
 #include <unistd.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -106,7 +107,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 {
     int n = 0;
     char *t, *u, *m;
-    uid_t uid;
+    struct mavis_ids ids;
     long user_id, group_id;
     char *line;
     char buf[8192];
@@ -133,10 +134,13 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
     if (m && !strcmp(m, AV_V_BOOL_TRUE))
 	return MAVIS_DOWN;
 
-    uid = geteuid();
-    UNUSED_RESULT(seteuid(0));
+    if (mavis_ids_switch(0, getegid(), &ids)) {
+	av_set(*ac, AV_A_COMMENT, "can't change the effective user id");
+	av_set(*ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+	return MAVIS_DOWN;
+    }
     line = find_user(mcx, *ac, buf, sizeof(buf), u);
-    UNUSED_RESULT(seteuid(uid));
+    mavis_ids_restore(&ids);
 
     if (!line)
 	return MAVIS_DOWN;

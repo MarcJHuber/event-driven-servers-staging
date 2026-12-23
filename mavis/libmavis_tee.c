@@ -25,6 +25,7 @@
 #include "debug.h"
 #include "log.h"
 #include "misc/strops.h"
+#include "ids.h"
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
@@ -42,21 +43,21 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 #define HAVE_mavis_init_in
 static int mavis_init_in(mavis_ctx * mcx)
 {
+    struct mavis_ids ids;
+
     DebugIn(DEBUG_MAVIS);
 
     if (!mcx->path_in && !mcx->path_out)
 	logmsg("Warning: %s module lacks path definition", MAVIS_name);
+    else if (mavis_ids_switch(mcx->uid, mcx->gid, &ids))
+	logmsg("Warning: %s module opens no file", MAVIS_name);
     else {
-	uid_t euid = geteuid();
-	gid_t egid = getegid();
-
-	UNUSED_RESULT(setegid(mcx->gid));
-	UNUSED_RESULT(seteuid(mcx->uid));
-
+	// log after the restore: syslog() can block
+	int err_in = 0, err_out = 0;
 	if (mcx->path_in) {
 	    mcx->fd_in = open(mcx->path_in, O_CREAT | O_WRONLY | O_APPEND, mcx->mode);
 	    if (mcx->fd_in < 0)
-		logerr("Warning: %s: open(%s)", MAVIS_name, mcx->path_in);
+		err_in = errno;
 	    else
 		fcntl(mcx->fd_in, F_SETFD, FD_CLOEXEC);
 	}
@@ -64,14 +65,21 @@ static int mavis_init_in(mavis_ctx * mcx)
 	    if (!mcx->path_in || strcmp(mcx->path_in, mcx->path_out)) {
 		mcx->fd_out = open(mcx->path_out, O_CREAT | O_WRONLY | O_APPEND, mcx->mode);
 		if (mcx->fd_out < 0)
-		    logerr("Warning: %s: open(%s)", MAVIS_name, mcx->path_out);
+		    err_out = errno;
 		else
 		    fcntl(mcx->fd_out, F_SETFD, FD_CLOEXEC);
 	    } else if (mcx->fd_in > -1)
 		mcx->fd_out = mcx->fd_in;
 	}
-	UNUSED_RESULT(seteuid(euid));
-	UNUSED_RESULT(setegid(egid));
+	mavis_ids_restore(&ids);
+	if (err_in) {
+	    errno = err_in;
+	    logerr("Warning: %s: open(%s)", MAVIS_name, mcx->path_in);
+	}
+	if (err_out) {
+	    errno = err_out;
+	    logerr("Warning: %s: open(%s)", MAVIS_name, mcx->path_out);
+	}
     }
 
     DebugOut(DEBUG_MAVIS);
