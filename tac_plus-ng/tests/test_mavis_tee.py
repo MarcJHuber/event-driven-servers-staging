@@ -1,6 +1,7 @@
 """The tee module: it writes only to files that it opened, and it opens them with the ids of "userid" and "groupid"."""
 
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -76,10 +77,12 @@ class Tee(DaemonTestCase):
         with open(path, "rb") as f:
             self.assertIn(b"\n4 alice\n", f.read())
 
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "needs unshare")
     def test_namespace_without_the_ids_keeps_them(self):
-        """In a user namespace that maps only the ids of the test, the change to 0:0 fails with EINVAL: the module
-        keeps the ids, as for EPERM."""
-        unshare = ["unshare", "--user", "--map-current-user"]
+        """In a user namespace that maps only the ids of the test (as 1:1), the change to 0:0 fails with EINVAL: the
+        module keeps the ids, as for EPERM."""
+        # not 0:0 in the namespace, also for a test that runs as root
+        unshare = ["unshare", "--user", "--map-user=1", "--map-group=1"]
         probe = subprocess.run(unshare + ["true"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                stdin=subprocess.DEVNULL, timeout=30, check=False)
         if probe.returncode:
@@ -97,6 +100,31 @@ class Tee(DaemonTestCase):
         self.assertTrue(os.path.exists(requests), "the module opened no file")
         with open(requests, "rb") as f:
             self.assertIn(b"\n4 alice\n", f.read())
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "needs unshare")
+    def test_reserved_group_id_refuses(self):
+        """A group with the id (gid_t) -1 in the group file: the module refuses it, also where it keeps the ids for
+        EINVAL (glibc setegid() gives EINVAL for this id)."""
+        db = self.scratch_file("group", "reserved:x:4294967295:\n")
+        requests = os.path.join(os.path.dirname(db), "requests.log")
+        cfg = self.scratch_file("mavistest.cfg", f"""id = test {{
+	mavis module = tee {{ path in = "{requests}" groupid = reserved }}
+	mavis module = null {{ script in = {{ set $RESULT = ACK return }} }}
+}}
+""")
+        # the outer namespace mounts the group file, the inner one runs mavistest as 1:1
+        command = ["unshare", "--user", "--map-root-user", "--mount", "sh", "-c",
+                   'mount --bind "$0" /etc/group && exec unshare --user --map-user=1 --map-group=1 "$@"', db,
+                   os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice", "pw"]
+        probe = subprocess.run(command[:6] + ['exec unshare --user --map-user=1 --map-group=1 true'],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=30,
+                               check=False)
+        if probe.returncode:
+            self.skipTest("no nested user namespace here: " + probe.stdout.decode("utf-8", "replace").strip())
+        p = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=60, env=sanitizer_env(), check=False)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertFalse(os.path.exists(requests), "the module opened the file")
 
     def test_one_path_writes_to_no_other_descriptor(self):
         """With "path in" only, the module has no file for the answers: it writes them nowhere, not to descriptor 0."""

@@ -45,6 +45,13 @@ static int set_ids(uid_t uid, gid_t gid, int root, int *first)
 int mavis_ids_switch(uid_t uid, gid_t gid, struct mavis_ids *saved)
 {
     static int logged = 0;
+    // the kernel reads -1 as "no change", and glibc gives EINVAL: never a target, also not on the keep path
+    if (uid == (uid_t) -1 || gid == (gid_t) -1) {
+	saved->active = 0;
+	errno = EINVAL;
+	logerr("Can't set the effective user and group ids to %lu:%lu", (u_long) uid, (u_long) gid);
+	return -1;
+    }
     saved->uid = geteuid();
     saved->gid = getegid();
     // a module (PAM) can change the real user id: the restore uses this value
