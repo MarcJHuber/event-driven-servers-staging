@@ -4870,10 +4870,12 @@ class CachedUserOfTheSelectedModule(DaemonTestCase):
             with d.connect() as c:
                 self.assertEqual(c.pap("Alice", "upper").status_name, "PASS")
         self.assertEqual(stub.count(), 1, "the answer for Alice is not in the cache")
-        for password, status in (("upper", "FAIL"), ("lower", "PASS"), ("lower", "PASS")):
-            with self.subTest(password=password), d.connect(source=OTHER) as c:
+        # a NAK is not cached; the answer for the rewritten name is, the third login takes it from the cache
+        for password, status, queries in (("upper", "FAIL", 1), ("lower", "PASS", 1), ("lower", "PASS", 0)):
+            with self.subTest(password=password, queries=queries), d.connect(source=OTHER) as c:
+                before = stub.count()
                 self.assertEqual(c.pap("Alice", password).status_name, status)
-        # a NAK is not cached; the answer for the rewritten name is
+                self.assertEqual(stub.count() - before, queries)
         self.assertEqual([e["user"] for e in stub.requests()], ["Alice", "alice", "alice"])
 
     def test_rewrite_of_the_acl_is_a_rewrite_before_the_lookup(self):
@@ -10314,6 +10316,406 @@ class PosixRegexSize(DaemonTestCase):
         self.assertEqual(self.connect(d, source="127.0.0.6", key="hostkey").pap("alice", "pw").status_name, "PASS")
         stub.set(users={"alice": {"password": "pw"}}, hosts={"127.0.0.6": "{ key = hostkey %s }" % regex_script(self.MANY)})
         self.assertRejected(d, source="127.0.0.6", key="hostkey", msg="the daemon accepted the host")
+
+
+@needs_loopback_net
+class AugmentedEnableLine(DaemonTestCase):
+    """The one augmented-enable line: the MFA setting of its AUTH answer and the password for the device script."""
+
+    CONFIG = None
+    DEVICE = """
+	device enablelogin {
+		address = 127.0.0.92
+		key = $key
+		enable 15 = login
+		augmented-enable = permit
+	}
+"""
+
+    def enable(self, d, line):
+        with d.connect(source="127.0.0.92") as c:
+            return c.enable(line, user="$enable$").statuses
+
+    def test_answer_with_mfa_goes_to_the_second_factor(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + "\tmavis noauthcache\n" + PERMIT + self.DEVICE)
+        stub = Stub(d)
+        for mfa, status in (("ACK", "PASS"), ("NAK", "FAIL")):
+            with self.subTest(mfa=mfa):
+                before = stub.count()
+                stub.set(users={"alice": {"password": "apw", "profile": "{ password login = mavis mfa = yes }"}}, result={"MFA": mfa})
+                self.assertEqual(self.enable(d, "alice apw"), ["GETPASS", status])
+                self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub.requests()[before:]], [("AUTH", "alice", "ACK"), ("MFA", "alice", mfa)])
+
+    def test_device_script_sees_the_password_of_the_line(self):
+        """The device script permits alice only with the password apw: other lines fail without a query."""
+        script = "\t\tscript { if (user == alice) { if (password == apw) permit deny } }\n"
+        device = self.DEVICE.replace("\t\taugmented-enable = permit\n", "\t\taugmented-enable = permit\n" + script)
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + PERMIT + device)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        for line in ("alice ", "alice wrong"):
+            with self.subTest(line=line):
+                self.assertEqual(self.enable(d, line), ["GETPASS", "FAIL"])
+        self.assertEqual(stub.requests(), [])
+        self.assertEqual(self.enable(d, "alice apw"), ["GETPASS", "PASS"])
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()], [("AUTH", "alice")])
+
+
+MFA_DEVICE = "127.0.0.82"
+
+
+@needs_loopback_net
+class MfaConfirmsTheSessionUser(DaemonTestCase):
+    """The MFA answer confirms the user that passed the first step: it builds no user and leaves the cache entry and its time as they are.
+
+    The second factor is asked on the device mfa-dev only. The next session is an authorization from localhost, which asks no second factor.
+    """
+
+    CONFIG = None
+    MODULE = Stub.module(childs=(2, 2), script="""
+        script out {
+            if ($$TACTYPE == MFA) {
+                unset $$TACMEMBER
+                unset $$MEMBEROF
+            } else {
+                unset $$PASSWORD_MUSTCHANGE
+            }
+        }
+""")
+    POLICY = f"""
+\tinclude = "{DICTIONARY}"
+\tdevice mfa-dev {{
+\t\taddress = {MFA_DEVICE}
+\t\tkey = $key
+\t\tradius.key = {SECRET}
+\t}}
+\tacl on-mfa-dev {{ if (device == mfa-dev) permit }}
+\tmavis mfa acl = on-mfa-dev
+\tgroup staff {{ }}
+\tgroup admins {{ }}
+\tprofile p1 {{
+\t\tscript {{ if (device == mfa-dev) {{ mfa = yes }} if (service == shell) {{ set priv-lvl = 1 }} permit }}
+\t}}
+\tprofile p15 {{
+\t\tscript {{ if (device == mfa-dev) {{ mfa = yes }} if (service == shell) {{ set priv-lvl = 15 }} permit }}
+\t}}
+\tlog mfa {{
+\t\tdestination = "$tmp/mfa.log"
+\t\tprefix = ""
+\t\tauthentication format = "MFA $${{device.address}} $${{user}} $${{memberof}}"
+\t\tauthorization format = "MFA $${{device.address}} $${{user}} $${{memberof}}"
+\t\tradius.access format = "MFA $${{device.address}} $${{user}} $${{memberof}}"
+\t}}
+\tauthentication log = mfa
+\tauthorization log = mfa
+\tradius.access log = mfa
+"""
+    RULESET = """
+	ruleset {
+		rule { script {
+			%s
+			if (member == admins) { profile = p15 permit }
+			if (member == staff) { profile = p1 permit }
+			deny
+		} }
+	}
+"""
+    ALICE = {"password": "apw", "new_password": "new", "member": ["staff"], "memberof": ["cn=first,dc=example"]}
+    NEWER = {"password": "apw", "member": ["admins"], "memberof": ["cn=newer,dc=example"]}
+
+    def mfa_daemon(self, cache=120, rewrite="", extra=""):
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        if rewrite:
+            extra += "\trewrite upper {\n\t\trewrite /^alice$$/ ALICE\n\t}\n"
+        body = "\tmavis cache timeout = %d\n" % cache + self.MODULE + backend + self.POLICY + extra + self.RULESET % rewrite
+        d = self.start_daemon(body)
+        return d, Stub(d)
+
+    def first_step(self, d, path, user="alice"):
+        """The login, RADIUS request or authorization on mfa-dev that asks the second factor; its result."""
+        if path == "radius":
+            c = self.radius(SECRET, daemon=d, source=MFA_DEVICE, tcp=True, timeout=40.0)
+            return c.access_request(user, "apw", message_authenticator=True).code_name
+        with d.connect(source=MFA_DEVICE, timeout=40.0) as c:
+            if path == "author":
+                return c.author(user, ["service=shell", "cmd="]).status_name
+            return c.ascii_login(user, "apw").status_name
+
+    PASSED = {"login": "PASS", "radius": "Access-Accept", "author": "PASS_ADD"}
+
+    def wait_count(self, stub, count):
+        deadline = time.monotonic() + 10
+        while stub.count() < count and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(stub.count(), count, stub.requests())
+
+    def held_second_factor(self, d, stub, path, during=None, after=None):
+        """The first step on mfa-dev, with the MFA answer held until during() ran."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        stub.set(users={"alice": self.ALICE}, result={"MFA": "ACK"}, hold=2)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.first_step, d, path)
+            self.wait_count(stub, 2)
+            self.assertEqual([e["type"] for e in stub.requests()], ["INFO" if path == "author" else "AUTH", "MFA"])
+            if during:
+                during()
+            stub.release(2)
+            self.assertEqual(pending.result(), self.PASSED[path])
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests(type="MFA")], [("alice", "ACK")])
+        # no request of the other child is held from now on
+        stub.set(users={"alice": after or self.ALICE}, result={"MFA": "NAK"})
+
+    def next_authorization(self, d, stub, user="alice"):
+        before = stub.count()
+        with d.connect() as c:
+            r = c.author(user, ["service=shell", "cmd="])
+        return (r.status_name, r.args), [e["type"] for e in stub.requests()[before:]]
+
+    def origin_log(self, d):
+        """The one log line of the session on mfa-dev."""
+        mark = "MFA %s " % MFA_DEVICE
+        lines = [line for line in d.wait_log("mfa", mark).splitlines() if line.startswith(mark)]
+        self.assertEqual(len(lines), 1, lines)
+        return lines[0]
+
+    def unchanged_entry(self, path):
+        d, stub = self.mfa_daemon()
+        self.held_second_factor(d, stub, path)
+        self.assertIn("cn=first,dc=example", self.origin_log(d), "the log of the session shows the user of the first step")
+        self.assertEqual(self.next_authorization(d, stub), (("PASS_ADD", ["priv-lvl=1"]), []))
+
+    def test_login_with_an_unchanged_entry(self):
+        self.unchanged_entry("login")
+
+    def test_radius_with_an_unchanged_entry(self):
+        self.unchanged_entry("radius")
+
+    def test_authorization_with_an_unchanged_entry(self):
+        self.unchanged_entry("author")
+
+    def expired_entry(self, path):
+        d, stub = self.mfa_daemon(cache=11)
+        released = []
+
+        def expire():
+            time.sleep(12.5)
+            released.append(time.monotonic())
+
+        self.held_second_factor(d, stub, path, expire)
+        self.assertIn("cn=first,dc=example", self.origin_log(d), "the log of the session shows the user of the first step")
+        result = self.next_authorization(d, stub)
+        self.assertLess(time.monotonic(), released[0] + 11, "the check ran before a cache time from the MFA answer would end")
+        self.assertEqual(result, (("PASS_ADD", ["priv-lvl=1"]), ["INFO"]), "the MFA answer is not the cached user")
+
+    def test_login_after_the_entry_expired(self):
+        self.expired_entry("login")
+
+    def test_radius_after_the_entry_expired(self):
+        self.expired_entry("radius")
+
+    def test_authorization_after_the_entry_expired(self):
+        self.expired_entry("author")
+
+    def replaced_entry(self, path):
+        d, stub = self.mfa_daemon()
+
+        def newer_answer():
+            stub.set(users={"alice": self.NEWER}, result={"MFA": "ACK"}, hold=2)
+            with d.connect() as other:
+                self.assertEqual(other.pap("alice", "apw").status_name, "PASS")
+
+        self.held_second_factor(d, stub, path, newer_answer, after=self.NEWER)
+        self.assertIn('MFA 127.0.0.1 alice "cn=newer,dc=example"', d.wait_log("mfa", "cn=newer"), "the newer answer came first")
+        self.assertIn("cn=first,dc=example", self.origin_log(d), "the log of the session shows the user of the first step")
+        self.assertEqual(self.next_authorization(d, stub), (("PASS_ADD", ["priv-lvl=15"]), []), "the newer answer stays the cache entry")
+
+    def test_login_after_a_newer_answer(self):
+        self.replaced_entry("login")
+
+    def test_radius_after_a_newer_answer(self):
+        self.replaced_entry("radius")
+
+    def test_authorization_after_a_newer_answer(self):
+        self.replaced_entry("author")
+
+    def password_change_during_the_second_factor(self, path):
+        d, stub = self.mfa_daemon()
+
+        def failed_change():
+            with d.connect() as other:
+                self.assertEqual(other.ascii_login("alice", "", data=["wrong", "new", "new"]).status_name, "FAIL")
+            self.assertEqual([(e["type"], e["result"]) for e in stub.requests()[2:]], [("CHPW", "NAK")])
+
+        self.held_second_factor(d, stub, path, failed_change)
+        self.assertIn("cn=first,dc=example", self.origin_log(d), "the log of the session shows the user of the first step")
+        self.assertEqual(self.next_authorization(d, stub), (("PASS_ADD", ["priv-lvl=1"]), ["INFO"]))
+
+    def test_login_after_a_password_change_of_another_session(self):
+        self.password_change_during_the_second_factor("login")
+
+    def test_radius_after_a_password_change_of_another_session(self):
+        self.password_change_during_the_second_factor("radius")
+
+    def test_authorization_after_a_password_change_of_another_session(self):
+        self.password_change_during_the_second_factor("author")
+
+    def cache_time(self, path):
+        """The cache time starts with the first answer: an authorization after its end asks INFO, also with an MFA answer 6 s later."""
+        d, stub = self.mfa_daemon(cache=11)
+        answered = []
+
+        def hold():
+            answered.append(time.monotonic())
+            time.sleep(6)
+
+        start = time.monotonic()
+        self.held_second_factor(d, stub, path, hold)
+        self.assertLess(time.monotonic(), start + 11, "the MFA answer came before the cache time of the first answer ended")
+        time.sleep(max(0, answered[0] + 12.5 - time.monotonic()))
+        result = self.next_authorization(d, stub)
+        self.assertLess(time.monotonic(), answered[0] + 17, "the check ran before a cache time from the MFA answer would end")
+        self.assertEqual(result, (("PASS_ADD", ["priv-lvl=1"]), ["INFO"]))
+
+    def test_second_factor_of_a_login_does_not_extend_the_cache_time(self):
+        self.cache_time("login")
+
+    def test_second_factor_of_an_authorization_does_not_extend_the_cache_time(self):
+        self.cache_time("author")
+
+    def rewrite_after_the_lookup(self, path):
+        """The ruleset rewrites alice to ALICE after the lookup: the MFA answer for ALICE is not the cached ALICE."""
+        d, stub = self.mfa_daemon(rewrite="rewrite user = upper")
+        stub.set(users={"alice": self.ALICE, "ALICE": self.ALICE}, result={"MFA": "ACK"})
+        self.assertEqual(self.first_step(d, path), self.PASSED[path])
+        self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub.requests(type="MFA")], [("MFA", "ALICE", "ACK")])
+        self.assertIn("cn=first,dc=example", self.origin_log(d), "the log of the session shows the user of the first step")
+        stub.set(users={"alice": self.ALICE, "ALICE": self.ALICE}, result={"MFA": "NAK"})
+        self.assertEqual(self.next_authorization(d, stub, "ALICE"), (("PASS_ADD", ["priv-lvl=1"]), ["INFO"]))
+
+    def test_password_change_answer_after_a_rewrite_ends_the_entry_of_the_rewritten_name(self):
+        """A must-change MFA answer for ALICE ends the cache entry of ALICE; the entry of alice stays."""
+        d, stub = self.mfa_daemon(rewrite="rewrite user = upper")
+        stub.set(users={"alice": self.ALICE, "ALICE": self.ALICE}, result={"MFA": "NAK"})
+        self.assertEqual(self.next_authorization(d, stub, "ALICE"), (("PASS_ADD", ["priv-lvl=1"]), ["INFO"]))
+        must_change = dict(self.ALICE, mustchange=True)
+        stub.set(users={"alice": must_change, "ALICE": must_change}, result={"MFA": "ACK"})
+        self.assertEqual(self.first_step(d, "login"), "FAIL")
+        self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub.requests()[-2:]], [("AUTH", "alice", "ACK"), ("MFA", "ALICE", "ACK")])
+        stub.set(users={"alice": self.ALICE, "ALICE": self.ALICE}, result={"MFA": "NAK"})
+        self.assertEqual(self.next_authorization(d, stub, "alice"), (("PASS_ADD", ["priv-lvl=1"]), []))
+        self.assertEqual(self.next_authorization(d, stub, "ALICE"), (("PASS_ADD", ["priv-lvl=1"]), ["INFO"]))
+
+    def test_login_after_a_rewrite_of_the_ruleset(self):
+        self.rewrite_after_the_lookup("login")
+
+    def test_authorization_after_a_rewrite_of_the_ruleset(self):
+        self.rewrite_after_the_lookup("author")
+
+    def test_second_factor_without_a_cache(self):
+        d, stub = self.mfa_daemon(cache=0)
+        for path in ("login", "radius", "author"):
+            with self.subTest(path=path):
+                stub.set(users={"alice": self.ALICE}, result={"MFA": "ACK"})
+                self.assertEqual(self.first_step(d, path), self.PASSED[path])
+                self.assertEqual([(e["type"], e["result"]) for e in stub.requests()][-1:], [("MFA", "ACK")])
+                stub.set(users={"alice": self.ALICE}, result={"MFA": "NAK"})
+                self.assertEqual(self.next_authorization(d, stub), (("PASS_ADD", ["priv-lvl=1"]), ["INFO"]))
+
+    def configured_user_attributes(self, path):
+        """A configured user with MFA: the MEMBEROF of the MFA answer of the parent module reaches no later session."""
+        ruleset = """
+	ruleset {
+		rule { script {
+			if (memberof == "cn=first,dc=example") { profile = p15 permit }
+			profile = p1 permit
+		} }
+	}
+"""
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + BACKEND + self.POLICY + ruleset + """
+	user alice {
+		password login = clear apw
+	}
+	device other {
+		address = 127.0.0.77
+		key = $key
+	}
+	acl not-other { if (device == other) deny permit }
+	mavis backend acl = not-other
+	realm lab {
+""" + Stub2.module(childs=(1, 1)) + BACKEND + ruleset + """
+	}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub, stub2 = Stub(d), Stub2(d)
+        stub.set(users={"alice": {"password": "apw", "memberof": ["cn=first,dc=example"]}}, result={"MFA": "ACK"})
+        stub2.set(users={"alice": {"password": "apw"}})
+        self.assertEqual(self.first_step(d, path), self.PASSED[path])
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("MFA", "ACK")])
+        for source, listener in (("127.0.0.1", "lab"), ("127.0.0.77", None), ("127.0.0.1", None)):
+            with self.subTest(source=source, listener=listener), d.connect(source=source, listener=listener) as c:
+                r = c.author("alice", ["service=shell", "cmd="])
+                self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=1"]))
+        self.assertEqual([e["type"] for e in stub.requests()], ["MFA"])
+        self.assertEqual(stub2.requests(), [])
+
+    def test_configured_user_in_a_login_does_not_take_the_attributes_of_the_answer(self):
+        self.configured_user_attributes("login")
+
+    def test_configured_user_in_an_authorization_does_not_take_the_attributes_of_the_answer(self):
+        self.configured_user_attributes("author")
+
+    CONFIGURED_ALICE = "\tuser alice {\n\t\tpassword login = clear apw\n\t\tmember = staff\n\t}\n"
+
+    def configured_rewrite_after_the_lookup(self, path):
+        """A configured alice, rewritten to ALICE by the ruleset: the MFA answer for ALICE gives only its result."""
+        d, stub = self.mfa_daemon(rewrite="rewrite user = upper", extra=self.CONFIGURED_ALICE)
+        stub.set(users={"ALICE": self.ALICE}, result={"MFA": "ACK"})
+        self.assertEqual(self.first_step(d, path), self.PASSED[path])
+        self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub.requests()], [("MFA", "ALICE", "ACK")])
+        stub.set(users={"ALICE": self.ALICE}, result={"MFA": "NAK"})
+        self.assertEqual(self.next_authorization(d, stub, "ALICE"), (("PASS_ADD", ["priv-lvl=1"]), ["INFO"]))
+
+    def test_login_of_a_configured_user_after_a_rewrite_of_the_ruleset(self):
+        self.configured_rewrite_after_the_lookup("login")
+
+    def test_authorization_of_a_configured_user_after_a_rewrite_of_the_ruleset(self):
+        self.configured_rewrite_after_the_lookup("author")
+
+    def cached_rewritten_name(self, path, extra=""):
+        """ALICE is cached with its own groups: the MFA answer for alice, rewritten to ALICE, leaves that entry and its time as they are."""
+        d, stub = self.mfa_daemon(cache=11, rewrite="rewrite user = upper", extra=extra)
+        users = {"alice": self.ALICE, "ALICE": self.NEWER}
+        stub.set(users=users, result={"MFA": "ACK"})
+        asked = time.monotonic()
+        self.assertEqual(self.next_authorization(d, stub, "ALICE"), (("PASS_ADD", ["priv-lvl=15"]), ["INFO"]))
+        cached = time.monotonic()
+        time.sleep(6)
+        confirmed = time.monotonic()
+        self.assertEqual(self.first_step(d, path), self.PASSED[path])
+        self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub.requests(type="MFA")], [("MFA", "ALICE", "ACK")])
+        if not extra:
+            self.assertIn("cn=first,dc=example", self.origin_log(d), "the log of the session shows the user of the first step")
+        stub.set(users=users, result={"MFA": "NAK"})
+        result = self.next_authorization(d, stub, "ALICE")
+        self.assertLess(time.monotonic(), asked + 11, "the check ran before the cache time of ALICE ended")
+        self.assertEqual(result, (("PASS_ADD", ["priv-lvl=15"]), []), "the entry of ALICE stays")
+        time.sleep(max(0, cached + 12.5 - time.monotonic()))
+        result = self.next_authorization(d, stub, "ALICE")
+        self.assertLess(time.monotonic(), confirmed + 11, "the check ran before a cache time from the MFA answer would end")
+        self.assertEqual(result, (("PASS_ADD", ["priv-lvl=15"]), ["INFO"]), "with its own time")
+
+    def test_login_keeps_the_cached_rewritten_name(self):
+        self.cached_rewritten_name("login")
+
+    def test_authorization_keeps_the_cached_rewritten_name(self):
+        self.cached_rewritten_name("author")
+
+    def test_login_of_a_configured_user_keeps_the_cached_rewritten_name(self):
+        self.cached_rewritten_name("login", self.CONFIGURED_ALICE)
+
+    def test_authorization_of_a_configured_user_keeps_the_cached_rewritten_name(self):
+        self.cached_rewritten_name("author", self.CONFIGURED_ALICE)
 
 
 if __name__ == "__main__":
