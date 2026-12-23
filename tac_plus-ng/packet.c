@@ -365,23 +365,17 @@ void send_author_reply(tac_session *session, u_char status, char *msg, char *dat
 
 void send_authen_error(tac_session *session, char *fmt, ...)
 {
-    int nlen, len = 1024;
-    char *msg = alloca(len);
+    char buf[1024], *msg;
     va_list ap;
 
     va_start(ap, fmt);
-    nlen = vsnprintf(msg, len, fmt, ap);
+    vsnprintf_buf(&msg, buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    if (len <= nlen) {
-	nlen++;
-	msg = alloca(nlen);
-	va_start(ap, fmt);
-	vsnprintf(msg, nlen, fmt, ap);
-	va_end(ap);
-    }
 
     report(session, LOG_ERR, ~0, "port %s: %s", session->port.txt ? session->port.txt : "(unknown)", msg);
     send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_ERROR, msg, 0, NULL, 0, 0);
+    if (msg != buf)
+	free(msg);
 }
 
 static int delay_packet(struct context *, tac_pak *, int);

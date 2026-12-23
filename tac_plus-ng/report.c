@@ -50,32 +50,9 @@ static __inline__ int report_flag_set(tac_session *session, int priority, int le
     return res;
 }
 
-void report(tac_session *session, int priority, int level, char *fmt, ...)
+static void report_msg(tac_session *session, int priority, int level, char *msg)
 {
-    int len = 2048;
     char *device_addr = "-";
-    char *msg = alloca(len);
-    va_list ap;
-    int nlen;
-
-    int msgclass = priority >> 3;
-    if (msgclass > 0 && msgclass < LOGID_MAX && !((common_data.syslog_filter >> (msgclass - 1)) & 1))
-	return;
-
-    priority &= 7;
-
-    if (!report_flag_set(session, priority, level))
-	return;
-
-    va_start(ap, fmt);
-    nlen = vsnprintf(msg, len, fmt, ap);
-    va_end(ap);
-    if (len <= nlen) {
-	msg = alloca(++nlen);
-	va_start(ap, fmt);
-	vsnprintf(msg, nlen, fmt, ap);
-	va_end(ap);
-    }
 
     if (session && session->ctx && session->ctx->device_addr_ascii.txt)
 	device_addr = session->ctx->device_addr_ascii.txt;
@@ -132,6 +109,27 @@ void report(tac_session *session, int priority, int level, char *fmt, ...)
 	syslog(priority, "%s %s%s", device_addr, (priority & LOG_PRIMASK) == LOG_ERR ? "Error: " : "", msg);
 }
 
+void report(tac_session *session, int priority, int level, char *fmt, ...)
+{
+    int msgclass = priority >> 3;
+    if (msgclass > 0 && msgclass < LOGID_MAX && !((common_data.syslog_filter >> (msgclass - 1)) & 1))
+	return;
+
+    priority &= 7;
+
+    if (!report_flag_set(session, priority, level))
+	return;
+
+    char buf[2048], *msg;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf_buf(&msg, buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    report_msg(session, priority, level, msg);
+    if (msg != buf)
+	free(msg);
+}
+
 void report_hex(tac_session *session, int priority, int level, u_char *ptr, int len)
 {
     u_char *p = ptr;
@@ -160,12 +158,20 @@ void report_hex(tac_session *session, int priority, int level, u_char *ptr, int 
 void report_string(tac_session *session, int priority, int level, char *pre, char *p, int len)
 {
     if (report_flag_set(session, priority, level)) {
-	size_t outlen = len * 4 + 1;
-	char v[outlen];
+	char buf[4096];
+	size_t outlen = (size_t) len * 4 + 1;
+	char *v = outlen > sizeof(buf) ? malloc(outlen) : NULL;
+	if (!v) {
+	    v = buf;		// escape_string() cuts the text to fit
+	    if (outlen > sizeof(buf))
+		outlen = sizeof(buf);
+	}
 	char *m = escape_string(p, len, v, &outlen);
 
 	report(session, priority, level, "%s%s%s (len: %d): %s%s%s", common_data.font_red, pre, common_data.font_plain, len, common_data.font_blue, m,
 	       common_data.font_plain);
+	if (v != buf)
+	    free(v);
 	if (level & DEBUG_HEX_FLAG)
 	    report_hex(session, priority, level, (u_char *) p, len);
     }

@@ -38,37 +38,27 @@ void logopen(void)
 void logmsg(char *format, ...)
 {
     va_list ap;
-    size_t len = 1024, nlen;
-    char *tmpbuf = alloca(len);
+    char buf[1024], *tmpbuf;
 
     va_start(ap, format);
-    nlen = vsnprintf(tmpbuf, len, format, ap);
+    vsnprintf_buf(&tmpbuf, buf, sizeof(buf), format, ap);
     va_end(ap);
-    if (len <= nlen) {
-	tmpbuf = alloca(++nlen);
-	va_start(ap, format);
-	vsnprintf(tmpbuf, nlen, format, ap);
-	va_end(ap);
-    }
     syslog(common_data.syslog_level | common_data.syslog_facility, "%s", tmpbuf);
+    if (tmpbuf != buf)
+	free(tmpbuf);
 }
 
 void logerr(char *format, ...)
 {
     int e = errno;
     va_list ap;
-    size_t len = 1024, nlen;
-    char *tmpbuf = alloca(len);
+    char buf[1024], *tmpbuf;
 
     va_start(ap, format);
-    nlen = vsnprintf(tmpbuf, len, format, ap);
+    vsnprintf_buf(&tmpbuf, buf, sizeof(buf), format, ap);
     va_end(ap);
-    if (len <= nlen) {
-	tmpbuf = alloca(++nlen);
-	va_start(ap, format);
-	vsnprintf(tmpbuf, nlen, format, ap);
-	va_end(ap);
-    }
     syslog(common_data.syslog_level | common_data.syslog_facility, "%s: %s", tmpbuf, strerror(e));
+    if (tmpbuf != buf)
+	free(tmpbuf);
     errno = e;
 }

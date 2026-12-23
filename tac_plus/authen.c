@@ -530,8 +530,8 @@ static char *subst_magic(tac_session *session, char *format, ...)
 	return NULL;
 
     // + 1: an empty format still gets the newline before the next string
-    format_concat = alloca(len + 1);
-    *format_concat = 0;
+    size_t concat_size = len + 1;
+    format_concat = Xcalloc(1, concat_size);
 
     va_start(ap, format);
     for (f = format; f; f = (char *) va_arg(ap, char *)) {
@@ -542,11 +542,15 @@ static char *subst_magic(tac_session *session, char *format, ...)
     va_end(ap);
 
     len += 512;			// should be sufficient for strftime(3) substitutions
-    format_intermediate = alloca(len + 1);
+    size_t intermediate_size = len + 1;
+    format_intermediate = Xcalloc(1, intermediate_size);
     i = strftime(format_intermediate, len, format_concat, localtime(&dummy));
+    free(format_concat);
 
-    if (!i)
+    if (!i) {
+	free(format_intermediate);
 	return NULL;
+    }
 
     /* connection dependent substitutions */
     for (u = format_intermediate; *u; u++)
@@ -625,6 +629,7 @@ static char *subst_magic(tac_session *session, char *format, ...)
 	    *t++ = *u;
     *t = 0;
 
+    free(format_intermediate);
     return res;
 }
 
@@ -823,7 +828,8 @@ static void send_password_prompt(tac_session *session, enum pw_ix pw_ix, void (*
 	    return;
 	}
 	if (session->challenge) {
-	    char *chal = alloca(40 + strlen(session->challenge));
+	    size_t chal_size = 40 + strlen(session->challenge);
+	    char *chal = Xcalloc(1, chal_size);
 	    *chal = 0;
 	    if (!session->welcome_banner || !session->welcome_banner[0])
 		strncpy(chal, "\n", 2);
@@ -835,6 +841,7 @@ static void send_password_prompt(tac_session *session, enum pw_ix pw_ix, void (*
 		banner = set_welcome_banner(session, "", chal);
 	    send_authen_reply(session,
 			      TAC_PLUS_AUTHEN_STATUS_GETPASS, banner, 0, NULL, 0, session->ctx->aaa_realm->chalresp_noecho ? TAC_PLUS_REPLY_FLAG_NOECHO : 0);
+	    free(chal);
 	    return;
 	}
     }
