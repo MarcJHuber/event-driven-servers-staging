@@ -2769,6 +2769,7 @@ tacacs-server host 192.168.0.1 single-connection key your key here</screen>
           <screen xml:space="preserve">key = ""</screen>
           <para>Be careful to remember to switch encryption back on again
               after you've finished debugging.</para>
+          <para>A device without <literal>key</literal> gets no plain TACACS+ service (RFC 8907 section 10.5.2). The daemon closes the connection at the first TACACS+ packet and sends no reply. The <literal>CONN-REJECT</literal> record of the connection log has the hint <literal>no encryption key found</literal>. TACACS+ over TLS needs no <literal>key</literal>. RADIUS uses <literal>radius.key</literal>.</para>
         </listitem>
         <listitem>
           <para><literal>radius.key</literal> [<literal>warn</literal>] (
