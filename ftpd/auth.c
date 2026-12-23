@@ -55,7 +55,6 @@ void auth_mavis_callback(struct context *ctx)
     case MAVIS_TIMEOUT:
 	ctx->auth_in_progress = 0;
 	logmsg("auth_mavis: giving up (%s)", ctx->user);
-	io_sched_pop(ctx->io, ctx);
 	ctx->state = ST_conn;
 	reply(ctx, MSG_550_No_response_from_auth);
 	break;
@@ -128,7 +127,6 @@ void auth_mavis(struct context *ctx, char *pass)
     case MAVIS_TIMEOUT:
 	ctx->auth_in_progress = 0;
 	logmsg("auth_mavis: giving up (%s)", ctx->user);
-	io_sched_pop(ctx->io, ctx);
 	ctx->state = ST_conn;
 	reply(ctx, MSG_550_No_response_from_auth);
 	break;
