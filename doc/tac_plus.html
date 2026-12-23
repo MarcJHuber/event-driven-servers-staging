@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">TACACS+</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: 38052253188f36dabc072924d87bc740150fa912 $<br></span>
+<span class="releaseinfo">$Id: 0e68e483c3e7979aaf991ce0513944224ef9f86b $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -91,36 +91,36 @@
 <dt>5.5. <a class="lk" href="#AEN2751">RADIUS Backends</a></dt>
 <dd>
 <dl>
-<dt>5.5.1. <a class="lk" href="#AEN2782">Sample Configuration</a></dt>
+<dt>5.5.1. <a class="lk" href="#AEN2786">Sample Configuration</a></dt>
 </dl>
 </dd>
-<dt>5.6. <a class="lk" href="#AEN2785">Experimental Backends</a></dt>
-<dt>5.7. <a class="lk" href="#AEN2789">Error Handling</a></dt>
+<dt>5.6. <a class="lk" href="#AEN2789">Experimental Backends</a></dt>
+<dt>5.7. <a class="lk" href="#AEN2793">Error Handling</a></dt>
 </dl>
 </dd>
-<dt>6. <a class="lk" href="#AEN2797">Debugging</a></dt>
+<dt>6. <a class="lk" href="#AEN2801">Debugging</a></dt>
 <dd>
 <dl>
-<dt>6.1. <a class="lk" href="#AEN2800">Debugging Configuration Files</a></dt>
-<dt>6.2. <a class="lk" href="#AEN2808">Trace Options</a></dt>
+<dt>6.1. <a class="lk" href="#AEN2804">Debugging Configuration Files</a></dt>
+<dt>6.2. <a class="lk" href="#AEN2812">Trace Options</a></dt>
 </dl>
 </dd>
-<dt>7. <a class="lk" href="#AEN2966">Frequently Asked Questions</a></dt>
-<dt>8. <a class="lk" href="#AEN3213">Canned Configurations</a></dt>
+<dt>7. <a class="lk" href="#AEN2970">Frequently Asked Questions</a></dt>
+<dt>8. <a class="lk" href="#AEN3217">Canned Configurations</a></dt>
 <dd>
 <dl>
-<dt>8.1. <a class="lk" href="#AEN3216">Login Authentication</a></dt>
-<dt>8.2. <a class="lk" href="#AEN3227">Command Authorization</a></dt>
-<dt>8.3. <a class="lk" href="#AEN3241">Network Access Authorization</a></dt>
-<dt>8.4. <a class="lk" href="#AEN3254">ARAP</a></dt>
-<dt>8.5. <a class="lk" href="#AEN3262">Callback</a></dt>
+<dt>8.1. <a class="lk" href="#AEN3220">Login Authentication</a></dt>
+<dt>8.2. <a class="lk" href="#AEN3231">Command Authorization</a></dt>
+<dt>8.3. <a class="lk" href="#AEN3245">Network Access Authorization</a></dt>
+<dt>8.4. <a class="lk" href="#AEN3258">ARAP</a></dt>
+<dt>8.5. <a class="lk" href="#AEN3266">Callback</a></dt>
 </dl>
 </dd>
-<dt>9. <a class="lk" href="#AEN3276">Authorization AV pairs</a></dt>
-<dt>10. <a class="lk" href="#AEN3691">Upgrading from Previous Releases</a></dt>
-<dt>11. <a class="lk" href="#AEN3707">Bugs</a></dt>
-<dt>12. <a class="lk" href="#AEN3721">References</a></dt>
-<dt>13. <a class="lk" href="#AEN3731">Copyrights and Acknowledgements</a></dt>
+<dt>9. <a class="lk" href="#AEN3280">Authorization AV pairs</a></dt>
+<dt>10. <a class="lk" href="#AEN3695">Upgrading from Previous Releases</a></dt>
+<dt>11. <a class="lk" href="#AEN3711">Bugs</a></dt>
+<dt>12. <a class="lk" href="#AEN3725">References</a></dt>
+<dt>13. <a class="lk" href="#AEN3735">Copyrights and Acknowledgements</a></dt>
 </dl>
 </div>
 <div class="section">
@@ -3155,7 +3155,7 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
 <p>Keep in mind that authorization will only work well if either</p>
 <ul>
 <li>
-<p>the <tt class="literal">tacplus_info_cache</tt> module is being used (it will cache authentication AV pairs locally, so subsequent authorizations should work fine unless you're switching to a tac_plus server running elsewhere).</p>
+<p>the <tt class="literal">tacinfo_cache</tt> module is being used (it will cache authentication AV pairs locally, so subsequent authorizations should work fine unless you're switching to a tac_plus server running elsewhere). Set <tt class="literal">user cache timeout = none</tt> in the module: a RADIUS server cannot answer INFO requests, so the module must keep the AUTH answer for the full session. With the default time limit of 120 seconds, the module sends the INFO requests after this time to the RADIUS backend. Then the user data of the AUTH answer is not available, and the authorizations can fail.</p>
 </li>
 </ul>
 <p>or</p>
@@ -3168,17 +3168,20 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
 </li>
 </ul>
 <p>Alternatively to <tt class="literal">mavis_tacplus_radius.pl</tt> the <tt class="literal">pamradius</tt> program may called by the <tt class="literal">external</tt> module. Results should be roughly equivalent.</p>
+<p>Note for an upgrade: in earlier versions, <tt class="literal">tacinfo_cache</tt> kept a user answer with no time limit. A RADIUS set-up that uses the kept AUTH answer for later authorizations must now set <tt class="literal">user cache timeout = none</tt> in the module.</p>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN2782" id="AEN2782">5.5.1. Sample Configuration</a></h4>
-<pre class="screen">## Use tacinfo_cache to cache authorization data to disk:
+<h4 class="section"><a name="AEN2786" id="AEN2786">5.5.1. Sample Configuration</a></h4>
+<pre class="screen">## Use tacinfo_cache to cache authorization data to disk.
+## RADIUS cannot answer INFO requests, so keep the AUTH answer with no time limit:
 mavis module = tacinfo_cache {
     directory = /tmp/tacinfo
+    user cache timeout = none
 }
 
 ## You can use either the Perl module ...
 #mavis module = external {
-#   exec = /usr/local/lib/mavis_tacplus_radius.pl
+#   exec = /usr/local/lib/mavis/mavis_tacplus_radius.pl
 #   setenv RADIUS_HOST = 1.2.3.4:1812 # could add more hosts here, comma-separated
 #   setenv RADIUS_SECRET = "mysecret"
 #   setenv RADIUS_GROUP_ATTR = Class
@@ -3191,12 +3194,12 @@ mavis module = external {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN2785" id="AEN2785">5.6. Experimental Backends</a></h3>
+<h3 class="section"><a name="AEN2789" id="AEN2789">5.6. Experimental Backends</a></h3>
 <p><tt class="literal">mavis_tacplus_sms.pl</tt> is a sample (skeleton) script to send One-Time Passwords via a SMS backend.</p>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN2789" id="AEN2789">5.7. Error Handling</a></h3>
+<h3 class="section"><a name="AEN2793" id="AEN2793">5.7. Error Handling</a></h3>
 <p>If a backend script fails due to an external problem (e.g. LDAP server unavailability), your router may or may not fall back to local authentication (if configured). Chances are, that the fallback doesn't work. If you still want to be able to authenticate via TACACS+ in that case, you can do so with a non-MAVIS user which will only be valid in case of a backend error:</p>
 <pre class="screen">    ...
     # set the time interval you want the user to be valid if the backend fails:
@@ -3225,17 +3228,17 @@ mavis module = external {
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN2797" id="AEN2797">6. Debugging</a></h2>
+<h2 class="section"><a name="AEN2801" id="AEN2801">6. Debugging</a></h2>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN2800" id="AEN2800">6.1. Debugging Configuration Files</a></h3>
+<h3 class="section"><a name="AEN2804" id="AEN2804">6.1. Debugging Configuration Files</a></h3>
 <p>When creating configuration files, it is convenient to check their syntax using the <tt class="literal">-P</tt> flag to <tt class="literal">tac_plus</tt>; e.g:</p>
 <pre class="screen">tac_plus -P <span class="emphasis"><i class="emphasis">config-file</i></span> </pre>
 <p>will syntax check the configuration file and print any error messages on the terminal.</p>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN2808" id="AEN2808">6.2. Trace Options</a></h3>
+<h3 class="section"><a name="AEN2812" id="AEN2812">6.2. Trace Options</a></h3>
 <p>Trace (or debugging) options may be specified in <span class="emphasis"><i class="emphasis">global</i></span>, <span class="emphasis"><i class="emphasis">host</i></span>, <span class="emphasis"><i class="emphasis">user</i></span> and <span class="emphasis"><i class="emphasis">group</i></span> context. The current debugging level is a combination (read: <tt class="literal">OR</tt>) of all those. Generic syntax is:</p>
 <pre class="screen">debug = <span class="emphasis"><i class="emphasis">option ...</i></span></pre>
 <p>For example, getting command authorization to work in a predictable way can be tricky - the exact attributes the NAS sends to the daemon may depend on the IOS version, and may in general not match your expectations. If your regular expressions don't work, add</p>
@@ -3246,7 +3249,7 @@ mavis module = external {
 <p>Trace options may be removed by prefixing them with<tt class="literal">-</tt>. Example:</p>
 <pre class="screen">debug = ALL -PARSE</pre>
 <p>The debugging options available are summarized in the following table:</p>
-<div class="informaltable"><a name="AEN2828" id="AEN2828"></a>
+<div class="informaltable"><a name="AEN2832" id="AEN2832"></a>
 <table border="1" frame="border" class="CALSTABLE">
 <col width="5%" title="col1">
 <col width="15%" title="col2">
@@ -3425,7 +3428,7 @@ mavis module = external {
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN2966" id="AEN2966">7. Frequently Asked Questions</a></h2>
+<h2 class="section"><a name="AEN2970" id="AEN2970">7. Frequently Asked Questions</a></h2>
 <ul>
 <li>
 <p><span class="bold"><b class="emphasis">Is there a Graphical User Interface of any kind?</b></span></p>
@@ -3602,7 +3605,7 @@ line 0
 <p>If <tt class="literal">tacacs-server directed-requests</tt> are configured (note: this is true by default), then IOS will strip off the domain part of a name of the form <tt class="literal">user@domain</tt> and use "<tt class="literal">domain</tt>" to try and select a TACACS+ server. If successful, the username portion "<tt class="literal">user</tt>", without the domain, will be used for all subsequent authentication, authorization and accounting.</p>
 <p>If directed requests are turned off, then the entire username <tt class="literal">user@domain</tt> is treated as a username.</p>
 <p>vpdn specific information includes the attributes <tt class="literal">tunnel-id</tt>, <tt class="literal">source-ip</tt> (deprecated) and <tt class="literal">ip-addresses</tt>:</p>
-<div class="informaltable"><a name="AEN3153" id="AEN3153"></a>
+<div class="informaltable"><a name="AEN3157" id="AEN3157"></a>
 <table border="1" class="CALSTABLE">
 <col>
 <col>
@@ -3683,11 +3686,11 @@ vpdn outgoing example.com ip NAS</pre></li>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN3213" id="AEN3213">8. Canned Configurations</a></h2>
+<h2 class="section"><a name="AEN3217" id="AEN3217">8. Canned Configurations</a></h2>
 <p>Here are some canned configurations for getting demos started:</p>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3216" id="AEN3216">8.1. Login Authentication</a></h3>
+<h3 class="section"><a name="AEN3220" id="AEN3220">8.1. Login Authentication</a></h3>
 <p>A canned configuration for login authentication only. This allows user <tt class="literal">fred</tt> to login with password <tt class="literal">abcdef</tt>. If the TACACS+ server dies, the enable secret will be accepted as a login password instead.</p>
 <p><span class="bold"><b class="emphasis">Daemon:</b></span></p>
 <pre class="screen">id = spawnd {
@@ -3708,7 +3711,7 @@ tacacs-server host ...
 tacacs-server key some key</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3227" id="AEN3227">8.2. Command Authorization</a></h3>
+<h3 class="section"><a name="AEN3231" id="AEN3231">8.2. Command Authorization</a></h3>
 <p>This will allow user <tt class="literal">fred</tt> to login with password <tt class="literal">abcdef</tt> and to run the privileged (level 15) commands <tt class="literal">write terminal</tt> and <tt class="literal">configure</tt>. All other privileged commands will be denied.</p>
 <p>The "none" keyword in the NAS configuration line means that if the TACACS+ server dies, any command will be allowed.</p>
 <p><span class="bold"><b class="emphasis">Daemon:</b></span></p>
@@ -3735,7 +3738,7 @@ tacacs-server host 10.1.1.1
 tacacs-server key some key</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3241" id="AEN3241">8.3. Network Access Authorization</a></h3>
+<h3 class="section"><a name="AEN3245" id="AEN3245">8.3. Network Access Authorization</a></h3>
 <p>This config allows <tt class="literal">fred</tt> to login to <tt class="literal">line 1</tt> with password <tt class="literal">abcdef</tt> (or to and to run ppp using chap authentication. The chap password is <tt class="literal">lab</tt>.</p>
 <p><span class="bold"><b class="emphasis">Daemon:</b></span></p>
 <pre class="screen">id = spawnd {
@@ -3773,7 +3776,7 @@ line 1
 ! need "modem inout" here and flow control if using a modem</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3254" id="AEN3254">8.4. ARAP</a></h3>
+<h3 class="section"><a name="AEN3258" id="AEN3258">8.4. ARAP</a></h3>
 <p><span class="bold"><b class="emphasis">Daemon:</b></span></p>
 <pre class="screen">id = spawnd {
     listen = { port = 49 }
@@ -3813,7 +3816,7 @@ line 1
   flowcontrol hardware</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN3262" id="AEN3262">8.5. Callback</a></h3>
+<h3 class="section"><a name="AEN3266" id="AEN3266">8.5. Callback</a></h3>
 <div class="note">
 <table class="note" width="100%" border="0">
 <tr>
@@ -3894,7 +3897,7 @@ int async 6
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN3276" id="AEN3276">9. Authorization AV pairs</a></h2>
+<h2 class="section"><a name="AEN3280" id="AEN3280">9. Authorization AV pairs</a></h2>
 <p>The following authorization AV pairs specify which service is being authorized and are typically accompanied by protocol AV pairs and other, additional pairs from the lists below. (For a complete and current list of supported AV pairs and required IOS releases search <a class="lk" href="http://www.cisco.com/" target="_top">http://www.cisco.com/</a> for "TACACS+ Attribute-Value Pairs".)</p>
 <ul>
 <li>
@@ -4316,7 +4319,7 @@ debug multilink
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN3691" id="AEN3691">10. Upgrading from Previous Releases</a></h2>
+<h2 class="section"><a name="AEN3695" id="AEN3695">10. Upgrading from Previous Releases</a></h2>
 <p>There may be some caveats to consider if you're using a previous version of the software:</p>
 <ul>
 <li>
@@ -4329,7 +4332,7 @@ debug multilink
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN3707" id="AEN3707">11. Bugs</a></h2>
+<h2 class="section"><a name="AEN3711" id="AEN3711">11. Bugs</a></h2>
 <ul>
 <li>
 <p>There may still be some nasty bugs lurking in the code. Please contact the author via the "Event-Driven Servers" Google Group at <code class="email">&lt;<a class="lk" href="mailto:event-driven-servers@googlegroups.com">event-driven-servers@googlegroups.com</a>&gt;</code> or <a class="lk" href="http://groups.google.com/group/event-driven-servers" target="_top">http://groups.google.com/group/event-driven-servers</a> if you think you've found one.</p>
@@ -4347,7 +4350,7 @@ debug multilink
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN3721" id="AEN3721">12. References</a></h2>
+<h2 class="section"><a name="AEN3725" id="AEN3725">12. References</a></h2>
 <ul>
 <li>
 <p><a class="lk" href="https://tools.ietf.org/html/draft-grant-tacacs-02" target="_top">draft-grant-tacacs-02.txt - The TACACS+ Protocol (Version 1.78)</a></p>
@@ -4359,7 +4362,7 @@ debug multilink
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN3731" id="AEN3731">13. Copyrights and Acknowledgements</a></h2>
+<h2 class="section"><a name="AEN3735" id="AEN3735">13. Copyrights and Acknowledgements</a></h2>
 <p>Please see the source for copyright and licensing information of individual files.</p>
 <ul>
 <li>
@@ -4398,7 +4401,7 @@ debug multilink
 </li>
 <li>
 <p>The end-user documentation included with the redistribution, if any, must include the following acknowledgment:</p>
-<a name="AEN3774" id="AEN3774"></a>
+<a name="AEN3778" id="AEN3778"></a>
 <blockquote class="BLOCKQUOTE">
 <p>This product includes software developed by Marc Huber (<code class="email">&lt;<a class="lk" href="mailto:Marc.Huber@web.de">Marc.Huber@web.de</a>&gt;</code>).</p>
 </blockquote>
