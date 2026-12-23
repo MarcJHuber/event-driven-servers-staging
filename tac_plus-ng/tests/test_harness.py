@@ -1558,54 +1558,140 @@ class Children(unittest.TestCase):
         self.assertIn(child.pid, found)
 
 
-# a child that touches 64 MB before it exits: the kernel frees them after it hid /proc/<pid>/fd, which makes that state last
-EXIT_SLOWLY = """
-import mmap, os, sys
-m = mmap.mmap(-1, 64 << 20)
-m.madvise(mmap.MADV_NOHUGEPAGE)
-for i in range(0, len(m), mmap.PAGESIZE):
-    m[i] = 1
+# clears its dumpable flag (prctl(PR_SET_DUMPABLE, 0)) for each line it reads, then writes "x"; it listens on a TCP port
+NOT_DUMPABLE_ON_REQUEST = """
+import ctypes, socket, sys
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen()
 sys.stdout.write("x")
 sys.stdout.flush()
-os._exit(0)
+for line in sys.stdin:
+    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
+    sys.stdout.write("x")
+    sys.stdout.flush()
 """
+
+SPLICE_LEN = 0x5EED     # finds the splice() of PipeMutex in /proc/<tid>/syscall
+
+
+def real_root():
+    """True for the root of the initial user namespace, which reads /proc/<pid>/fd of a process in its exit."""
+    with open("/proc/self/uid_map") as f:
+        inside, outside = f.readline().split()[:2]
+    return os.geteuid() == 0 and (inside, outside) == ("0", "0")
+
+
+class PipeMutex:
+    """A thread holds the mutex of a pipe: splice() from an empty socket keeps it until the socket gets EOF.
+
+    A process with the last reference to the read end then stops in its exit, in pipe_release(), after exit released
+    its memory and closed its fds and before the zombie: state D, PF_EXITING, and /proc/<pid>/fd belongs to root.
+    """
+
+    def __init__(self):
+        self.r, self.w = os.pipe()
+        self.sock, self.peer = socket.socketpair()
+        self.tid = None
+        self.thread = threading.Thread(target=self._splice, daemon=True)
+
+    def _splice(self):
+        self.tid = threading.get_native_id()
+        with contextlib.suppress(OSError):
+            os.splice(self.sock.fileno(), self.w, SPLICE_LEN)
+
+    def _asleep_in_splice(self):
+        if self.tid is None:
+            return False
+        with open("/proc/self/task/%d/syscall" % self.tid) as f:
+            call = f.read().split()     # number, 6 arguments, sp, pc; or "running"
+        return (proc_stat(self.tid)[0] == "S" and len(call) > 5
+                and [int(call[i], 16) for i in (1, 3, 5)] == [self.sock.fileno(), self.w, SPLICE_LEN])
+
+    def hold(self):
+        self.thread.start()
+        if not poll(self._asleep_in_splice, 10):
+            raise AssertionError("the thread does not sleep in splice()")
+
+    def release(self):
+        self.peer.close()       # EOF: splice() returns and unlocks the pipe
+        if self.thread.ident is not None:
+            self.thread.join()
+        self.sock.close()
+        for fd in (self.r, self.w):
+            if fd is not None:
+                os.close(fd)
+        self.r = self.w = None
+
+
+def in_its_exit(pid):
+    """pid sleeps in its exit (state D, PF_EXITING) and /proc/<pid>/fd gives EACCES."""
+    with open("/proc/%d/stat" % pid) as f:
+        data = f.read()
+    fields = data[data.rindex(")") + 2:].split()
+    if fields[0] != "D" or not int(fields[6]) & daemon.PF_EXITING:
+        return False
+    try:
+        with os.scandir("/proc/%d/fd" % pid):     # not os.listdir(), which a test replaces
+            return False
+    except PermissionError:
+        return True
 
 
 @unittest.skipUnless(LINUX, "/proc/<pid>/fd")
-@unittest.skipIf(os.geteuid() == 0, "root, also in a user namespace, reads /proc/<pid>/fd of each process")
 class TcpFds(unittest.TestCase):
-    """tcp_fds() raises for a live process whose fds it cannot read, not for a process on its way out."""
+    """tcp_fds() raises for a live process whose fds it cannot read, not for a process in its exit.
 
-    def test_process_that_exits(self):
-        """Exit frees the memory before the fds, and the kernel then gives /proc/<pid>/fd to root until the zombie."""
-        for _ in range(20):
-            child = subprocess.Popen([sys.executable, "-c", EXIT_SLOWLY], stdout=subprocess.PIPE)
-            self.addCleanup(child.wait)
-            with child.stdout:
-                self.assertEqual(child.stdout.read(1), b"x")
-            seen = False
-            while (proc_stat(child.pid) or ("X",))[0] not in ("Z", "X"):
-                self.assertEqual(daemon.tcp_fds(child.pid), [])
-                try:
-                    os.listdir("/proc/%d/fd" % child.pid)
-                except PermissionError:
-                    seen = seen or (proc_stat(child.pid) or ("X",))[0] not in ("Z", "X")
-                except FileNotFoundError:
-                    break
-            if seen:
-                return
-        self.fail("no look at /proc/<pid>/fd found a child between the start of its exit and the zombie")
+    PipeMutex holds a child in its exit. A live child clears its dumpable flag, which gives the same EACCES.
+    """
 
-    def test_live_process_that_is_not_dumpable(self):
-        child = subprocess.Popen([sys.executable, "-c", "import ctypes, sys; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); "
-                                  "sys.stdout.write('x'); sys.stdout.flush(); sys.stdin.read()"],
+    def child(self):
+        child = subprocess.Popen([sys.executable, "-c", NOT_DUMPABLE_ON_REQUEST],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
         self.addCleanup(child.stdin.close)
         self.addCleanup(child.stdout.close)
         self.assertEqual(child.stdout.read(1), b"x")
+        self.assertEqual(len(daemon.tcp_fds(child.pid)), 1, "no TCP socket in the child while it is dumpable")
+        return child
+
+    def not_dumpable(self, child):
+        child.stdin.write(b"\n")
+        child.stdin.flush()
+        self.assertEqual(child.stdout.read(1), b"x")
+
+    def held_child(self):
+        """(a child with the last reference to the read end of a pipe, the PipeMutex of that pipe)."""
+        mutex = PipeMutex()
+        child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"], pass_fds=(mutex.r,))
+        os.close(mutex.r)
+        mutex.r = None
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.addCleanup(mutex.release)      # first: the child cannot end its exit before
+        mutex.hold()
+        return child, mutex
+
+    def stop_in_its_exit(self, child):
+        child.kill()
+        self.assertTrue(poll(lambda: in_its_exit(child.pid), 10), "the child does not sleep in its exit")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads /proc/<pid>/fd of a process that is not dumpable")
+    def test_live_process_that_is_not_dumpable(self):
+        child = self.child()
+        self.not_dumpable(child)
         with self.assertRaises(PermissionError):
             daemon.tcp_fds(child.pid)
+
+    @unittest.skipIf(real_root(), "the root of the initial user namespace reads /proc/<pid>/fd of a process in its exit")
+    def test_process_in_its_exit(self):
+        child, mutex = self.held_child()
+        self.stop_in_its_exit(child)
+        self.assertEqual(daemon.tcp_fds(child.pid), [])
+        self.assertTrue(in_its_exit(child.pid), "the child left the state during the call")
+        mutex.release()
+        self.assertEqual(child.wait(10), -signal.SIGKILL)
 
 
 @unittest.skipUnless(LINUX, "process state from /proc")
