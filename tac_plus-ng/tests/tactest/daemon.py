@@ -1150,7 +1150,7 @@ class Daemon:
         if not LINUX or self.proc is None:
             return {}
         # the process name, not /proc/<pid>/exe: a process that is not dumpable gives no access to its exe link
-        name = os.path.basename(os.path.realpath(binary(self.program)))[:15]
+        name = os.path.basename(binary(self.program))[:15]     # spawnd execs this path, a link too
         return {pid: st[2] for pid, st in children(self.pid).items() if st[0] not in ("Z", "X") and proc_name(pid) == name}
 
     def users(self, pid=None):

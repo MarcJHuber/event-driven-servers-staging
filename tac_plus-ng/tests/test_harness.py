@@ -245,6 +245,28 @@ class Harness(DaemonTestCase):
         second.check()
         self.assertEqual(detect.Baseline(d, since=second).marker(), [], "reported twice")
 
+    @unittest.skipUnless(LINUX, "worker discovery needs /proc")
+    def test_harness_finds_the_workers_of_a_program_that_is_a_link(self):
+        """sbin/<program> links to a file of another name: spawnd execs the link, so the workers have its name."""
+        real = daemon.binary(self.PROGRAM)
+        top = tempfile.mkdtemp(prefix="tactest-link-prefix-", dir=os.environ.get("TACTEST_WORKDIR"))
+        self.addCleanup(shutil.rmtree, top)
+        os.makedirs(os.path.join(top, "prefix", "sbin"))
+        os.makedirs(os.path.join(top, "other"))
+        for name in os.listdir(daemon.prefix()):
+            if name != "sbin":
+                os.symlink(os.path.join(daemon.prefix(), name), os.path.join(top, "prefix", name))
+        for name in os.listdir(os.path.dirname(real)):
+            os.symlink(os.path.join(os.path.dirname(real), name), os.path.join(top, "prefix", "sbin", name))
+        os.unlink(os.path.join(top, "prefix", "sbin", self.PROGRAM))
+        shutil.copy2(real, os.path.join(top, "other", "other-name"))
+        os.symlink(os.path.join(top, "other", "other-name"), os.path.join(top, "prefix", "sbin", self.PROGRAM))
+        env = mock.patch.dict(os.environ, {"TACTEST_PREFIX": os.path.join(top, "prefix")})
+        env.start()
+        self.addCleanup(env.stop)
+        d = self.start()
+        self.assertEqual(len(d.workers()), 1, d.descendants())
+
     @unittest.skipUnless(LINUX, "process discovery needs /proc")
     def test_harness_descendants_without_children_files(self):
         """Without children files (no CONFIG_PROC_CHILDREN), descendants() reads all of /proc once and finds the same tree."""
