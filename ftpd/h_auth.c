@@ -116,12 +116,17 @@ void sslify_c(struct context *ctx, int cur)
 {
     Debug((DEBUG_NET, "%s.\n", __func__));
     if (!ctx->ssl_c) {
-	/* the input is for the TLS handshake now: parsecmd() drops buffered commands */
-	io_clr_i(ctx->io, cur);
-	io_set_cb_i(ctx->io, cur, (void *) do_accept_c);
-	ctx->iac_state = 0;
-	if (ctx->cbufo && ctx->cbufo->length - ctx->cbufo->offset)
+	struct io_context *io = ctx->io;
+	/* the input is for the TLS handshake now; the handshake can end before parsecmd() returns */
+	io_clr_i(io, cur);
+	io_set_cb_i(io, cur, (void *) do_accept_c);
+	drop_input(ctx);
+	if (ctx->cbufo && ctx->cbufo->length - ctx->cbufo->offset) {
 	    control2socket(ctx, cur);
+	    /* a write error ends the session, and ctx can be gone */
+	    if (io_get_ctx(io, cur) != ctx)
+		return;
+	}
 	if (ctx->cbufo && ctx->cbufo->length - ctx->cbufo->offset)
 	    io_set_cb_o(ctx->io, cur, (void *) sslify_c);
 	else {
@@ -166,6 +171,8 @@ void h_auth(struct context *ctx, char *arg)
 	reply(ctx, MSG_500_AUTH_not_supported);
     else if (ctx->ssl_c)
 	reply(ctx, MSG_501_AUTH_SSL_already_active);
+    else if (ctx->auth_in_progress)	/* the answer to PASS goes out without TLS */
+	reply(ctx, MSG_503_Login_in_progress);
     else if (!strcasecmp(arg, "ssl")) {
 	ctx->protected_buffer_size = 0,	/* PBSZ 0 */
 	    ctx->use_tls_d = 1;	/* PROT P */

@@ -36,15 +36,23 @@ static void do_shutdown(struct context *ctx, int cur)
     print_banner(ctx);
 }
 
+/* all queued replies go out with TLS, then the shutdown starts; no input until then */
 static void desslify(struct context *ctx, int cur)
 {
-    if (ctx->cbufo && ctx->cbufo->length - ctx->cbufo->offset)
+    struct io_context *io = ctx->io;
+    drop_input(ctx);
+    io_clr_i(io, cur);
+    if (ctx->cbufo && ctx->cbufo->length - ctx->cbufo->offset) {
 	control2socket(ctx, cur);
-    if (ctx->cbufo && ctx->cbufo->length - ctx->cbufo->offset)
-	io_set_cb_o(ctx->io, cur, (void *) do_shutdown);
-    else {
-	io_clr_i(ctx->io, cur);
-	io_clr_o(ctx->io, cur);
+	/* the session ended (a write error, or the replies of a logout went out) */
+	if (io_get_ctx(io, cur) != ctx || cleanup_control_pending(ctx))
+	    return;
+    }
+    if (ctx->cbufo && ctx->cbufo->length - ctx->cbufo->offset) {
+	io_set_cb_o(io, cur, (void *) desslify);
+	io_set_o(io, cur);
+    } else {
+	io_clr_o(io, cur);
 	do_shutdown(ctx, cur);
     }
 }

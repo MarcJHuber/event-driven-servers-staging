@@ -113,10 +113,19 @@ void readcmd(struct context *ctx, int cur __attribute__((unused)))
     DebugOut(DEBUG_PROC);
 }
 
-/* QUIT, a logout, AUTH TLS or the end of the control connection: drop the buffered commands */
+/* a start or end of TLS on the control connection: the received bytes are not for the new layer */
+void drop_input(struct context *ctx)
+{
+    ctx->cbufi = buffer_free_all(ctx->cbufi);
+    ctx->cbufi_parsed = 0;
+    ctx->cbufi_lastchar = 0;
+    ctx->iac_state = 0;
+}
+
+/* QUIT, a logout, a TLS start or end, or the end of the control connection: drop the buffered commands */
 static int input_ended(struct context *ctx)
 {
-    if (ctx->cfn > -1 && io_get_cb_i(ctx->io, ctx->cfn) == (void *) readcmd)
+    if (ctx->cbufi && ctx->cfn > -1 && io_get_cb_i(ctx->io, ctx->cfn) == (void *) readcmd)
 	return 0;
     ctx->cbufi = buffer_free_all(ctx->cbufi);
     ctx->cbufi_parsed = 0;

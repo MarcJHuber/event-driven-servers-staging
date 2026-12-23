@@ -249,10 +249,12 @@ char *lookup_gid(struct context *, gid_t);
 
 void auth_mavis(struct context *, char *);
 void readcmd(struct context *, int);
+void drop_input(struct context *);
 void cleanup(struct context *, int);
 void cleanup_data(struct context *, int);
 void cleanup_data_reuse(struct context *, int);
 void cleanup_control(struct context *, int);
+int cleanup_control_pending(struct context *);
 void cleanup_data_ssl_error(struct context *, int);
 void cleanup_control_ssl_error(struct context *, int);
 void cleanup_ident(struct context *, int);

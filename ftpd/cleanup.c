@@ -121,13 +121,23 @@ void cleanup_ident(struct context *ctx, int cur __attribute__((unused)))
     DebugOut(DEBUG_PROC);
 }
 
+/* the TLS shutdown of the session end waits for the socket */
+int cleanup_control_pending(struct context *ctx)
+{
+#ifdef WITH_SSL
+    return ctx->cfn > -1 && io_get_cb_i(ctx->io, ctx->cfn) == (void *) ssl_cleanup_control;
+#else
+    return 0;
+#endif
+}
+
 void cleanup_control(struct context *ctx, int cur __attribute__((unused)))
 {
     DebugIn(DEBUG_PROC);
 
     if (ctx->cfn > -1) {
 #ifdef WITH_SSL
-	if (io_get_cb_i(ctx->io, ctx->cfn) == (void *) ssl_cleanup_control) {
+	if (cleanup_control_pending(ctx)) {
 	    Debug((DEBUG_PROC, "- %s #C\n", __func__));
 	    return;
 	}
