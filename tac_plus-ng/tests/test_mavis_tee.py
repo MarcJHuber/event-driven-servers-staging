@@ -14,6 +14,14 @@ from test_mavis import BACKEND, PERMIT
 UNMAPPED = 54321
 
 
+def mapped(i, kind):
+    """True if the user (kind "uid") or group (kind "gid") id i is mapped in the user namespace of the test."""
+    if not os.path.exists(f"/proc/self/{kind}_map"):
+        return True
+    with open(f"/proc/self/{kind}_map") as f:
+        return any(int(a) <= i < int(a) + int(n) for a, _, n in (line.split() for line in f))
+
+
 class Tee(DaemonTestCase):
     CONFIG = None
 
@@ -68,6 +76,9 @@ class Tee(DaemonTestCase):
             # CAP_SETGID (6) or CAP_SETUID (7): the daemon may change its ids
             if int(caps, 16) & 0xC0:
                 self.skipTest("the daemon may change its ids")
+        # an unmapped id gives EINVAL, not EPERM, and the module refuses
+        if not (mapped(UNMAPPED, "uid") and mapped(UNMAPPED, "gid")):
+            self.skipTest(f"the id {UNMAPPED} is not mapped")
         path = self.start_tee()
         st = os.stat(path)
         # a file of the test in the same directory: the same owner, also where the directory gives its group
@@ -78,9 +89,10 @@ class Tee(DaemonTestCase):
 
     def test_one_path_writes_to_no_other_descriptor(self):
         """With "path in" only, the module has no file for the answers: it writes them nowhere, not to descriptor 0."""
+        # the ids of the test: no id change, also for a test with a capability to change ids
         requests = os.path.join(os.path.dirname(self.scratch_file("empty", "")), "requests.log")
         cfg = self.scratch_file("mavistest.cfg", f"""id = test {{
-	mavis module = tee {{ path in = "{requests}" }}
+	mavis module = tee {{ path in = "{requests}" userid = {os.geteuid()} groupid = {os.getegid()} }}
 	mavis module = null {{ script in = {{ set $RESULT = ACK return }} }}
 }}
 """)
@@ -99,7 +111,7 @@ class Tee(DaemonTestCase):
         """With "path out" only, the module writes the answers to that file."""
         answers = os.path.join(os.path.dirname(self.scratch_file("empty", "")), "answers.log")
         cfg = self.scratch_file("mavistest.cfg", f"""id = test {{
-	mavis module = tee {{ path out = "{answers}" }}
+	mavis module = tee {{ path out = "{answers}" userid = {os.geteuid()} groupid = {os.getegid()} }}
 	mavis module = null {{ script in = {{ set $RESULT = ACK return }} }}
 }}
 """)

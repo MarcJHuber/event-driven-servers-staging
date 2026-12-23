@@ -15,11 +15,17 @@
 // root: the real user id was 0 at the switch; *first: no call changed an id yet, and the next call is the first attempt
 static int set_ids(uid_t uid, gid_t gid, int root, int *first)
 {
-    // an ftpd worker can have the effective user id of a session: the group id needs euid 0 first
-    if (root && geteuid() != 0 && (geteuid() != uid || getegid() != gid)) {
+    // an ftpd worker can have the effective user id of a session, and PAM can change the real user id: both need euid 0 first
+    if (root && geteuid() != 0 && (geteuid() != uid || getegid() != gid || getuid() != 0)) {
 	// a process of the real user root may change its ids: a failure here is not a missing permission
 	*first = 0;
 	if (seteuid(0))
+	    return -1;
+    }
+    // without the real user id 0, the next switch could not change back
+    if (root && getuid() != 0) {
+	*first = 0;
+	if (setreuid(0, (uid_t) -1))
 	    return -1;
     }
     if (getegid() != gid) {
