@@ -8,7 +8,7 @@
 
 #include "misc/sysconf.h"
 #include "spawnd_headers.h"
-#include <grp.h>
+#include "misc/io_child.h"
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
@@ -131,14 +131,15 @@ int spawnd_spawn_child(pid_t * pidp)
 	if (common_data.parse_only)
 	    execv(spawnd_data.child_path, argv);
 	else {
-	    if (spawnd_data.uid)
-		setgroups(0, NULL);
-
-	    if (spawnd_data.gid && setgid(spawnd_data.gid))
-		logerr("Can't set group id to %d", (int) spawnd_data.gid);
-
-	    if (spawnd_data.uid && setuid(spawnd_data.uid))
-		logerr("Can't set user id to %d", (int) spawnd_data.uid);
+	    int ids = io_child_set_ids(spawnd_data.uid, spawnd_data.gid);
+	    if (ids < 0) {
+		logerr("Can't set the user and group ids to %lu:%lu", (u_long) spawnd_data.uid, (u_long) spawnd_data.gid);
+		// spawnd ends when no worker has read the configuration yet
+		_exit(EX_CONFIG);
+	    }
+	    if (ids > 0)
+		logmsg("The user and group ids stay %lu:%lu: the change to %lu:%lu failed (%s)", (u_long) geteuid(), (u_long) getegid(),
+		       (u_long) spawnd_data.uid, (u_long) spawnd_data.gid, strerror(errno));
 
 	    if (spawnd_data.cwd && chdir(spawnd_data.cwd))
 		logerr("Can't chdir to %s", spawnd_data.cwd);

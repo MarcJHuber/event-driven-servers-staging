@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include <pwd.h>
 #include <grp.h>
+#include <sysexits.h>
 
 #include "misc/memops.h"
 #include "debug.h"
@@ -793,10 +794,14 @@ static int fork_child(mavis_ctx *mcx, int i)
 	    dprintf(2, "chdir (%s): %s\n", mcx->home, strerror(errno));
 	    //FIXME
 	}
-	if (mcx->gid)
-	    UNUSED_RESULT(setgid(mcx->gid));
-	if (mcx->uid)
-	    UNUSED_RESULT(setuid(mcx->uid));
+	int ids = io_child_set_ids(mcx->uid, mcx->gid);
+	if (ids < 0) {
+	    dprintf(2, "Can't set the user and group ids to %lu:%lu: %s\n", (u_long) mcx->uid, (u_long) mcx->gid, strerror(errno));
+	    _exit(EX_OSERR);
+	}
+	if (ids > 0)
+	    dprintf(2, "The user and group ids stay %lu:%lu: the change to %lu:%lu failed (%s)\n", (u_long) geteuid(), (u_long) getegid(),
+		    (u_long) mcx->uid, (u_long) mcx->gid, strerror(errno));
 
 	if (mcx->env)
 	    execve(mcx->path, mcx->argv, mcx->env);

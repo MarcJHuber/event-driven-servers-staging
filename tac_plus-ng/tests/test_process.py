@@ -1674,12 +1674,13 @@ class SigtermDuringRestart(DaemonTestCase):
 class SigtermBeforeExecv(DaemonTestCase):
     """SIGTERM to a new worker before execv(): the worker ends, and the master keeps running.
 
-    The new worker has the SIGTERM handler of the master until execv(). The namespace maps no group 54321, so setgid()
-    fails: the worker logs before execv() and waits in syslog() while the test does not read /dev/log.
+    The new worker has the SIGTERM handler of the master until execv(). The working directory does not exist, so
+    chdir() fails: the worker logs before execv() and waits in syslog() while the test does not read /dev/log.
     """
 
     CONFIG = None
-    SPAWND = "\tspawn { instances min = 1 instances max = 2 users min = 1 users max = 1 groupid = 54321 }\n"
+    SPAWND = ("\tspawn { instances min = 1 instances max = 2 users min = 1 users max = 1"
+              " working directory = /nonexistent-tactest }\n")
 
     @staticmethod
     def in_syslog(pid):
