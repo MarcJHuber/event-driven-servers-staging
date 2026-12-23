@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 2a8fb66de6dfdff73e895897265ba21114a9da16 $
+   $Id: 1749922f19e0cbe37550f1b10f6db818946cf311 $
      __________________________________________________________
 
    Table of Contents
@@ -2446,6 +2446,12 @@ tacacs-server host 192.168.0.1 single-connection key your key here
 key = ""
        Be careful to remember to switch encryption back on again
        after you've finished debugging.
+       A device without key gets no plain TACACS+ service (RFC
+       8907 section 10.5.2). The daemon closes the connection at
+       the first TACACS+ packet and sends no reply. The
+       CONN-REJECT record of the connection log has the hint no
+       encryption key found. TACACS+ over TLS needs no key. RADIUS
+       uses radius.key.
      * radius.key [warn] ( YYYY-MM-DD | s ) ] = [ ( clear | 6 |
        tacng | 7 ) ] string
        The RADIUS secret can be set using this directive.
