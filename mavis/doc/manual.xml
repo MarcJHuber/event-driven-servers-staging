@@ -1290,6 +1290,15 @@ session  required       pam_opendirectory.so</screen>
             </listitem>
             <listitem>
               <para>
+                <literal>user cache timeout =</literal>
+                <emphasis>seconds</emphasis>
+              </para>
+              <para>Sets the number of seconds that the module uses a kept user answer for INFO requests. After this time, the next INFO request goes to the backend. Default: 120s, the same as the default of <literal>mavis cache timeout</literal> in tac_plus-ng.</para>
+              <para><literal>user cache timeout = none</literal> sets no limit. Then the module uses the kept answer until the next AUTH or INFO answer for the user replaces it. Use this form only for a backend that cannot answer INFO requests, for example a RADIUS backend. Such a backend gives the user data only with AUTH answers. With a time limit, the module sends the INFO requests after the limit to the backend. Then the user data of the AUTH answer is not available, and the authorizations can fail. A negative value is a configuration error. With <literal>0</literal>, the module uses a kept answer only if the modification time of the file is the current second or later, as for the other timeouts.</para>
+              <para>Note for an upgrade: in earlier versions, the module used a kept user answer with no limit. A set-up that uses the kept AUTH answer for later authorizations (for example with a RADIUS backend) must now set <literal>user cache timeout = none</literal>.</para>
+            </listitem>
+            <listitem>
+              <para>
                 <literal>dacl cache timeout =</literal>
                 <emphasis>seconds</emphasis>
               </para>

@@ -2581,7 +2581,8 @@ backend backendtacplus
         profile of an answer. Then also a login with an empty password does not start the password change dialog for a cached user.
         The <literal>tacinfo_cache</literal> module keeps the successful INFO answers on disk. With the default <literal>hash</literal>,
         it also writes a successful AUTH answer to the file that INFO reads. When the module sees an INFO or AUTH answer that asks the user to change the password, it removes that file.
-        A password change does not remove these answers, and a <literal>mavis cache timeout</literal> does not apply to them.
+        A password change does not remove these answers. A <literal>mavis cache timeout</literal> does not apply to them,
+        but the <literal>user cache timeout</literal> of the module does (default: 120 seconds).
         Do not put a password into the profile of an INFO or AUTH answer.</para>
     </section>
     <section>
@@ -5594,10 +5595,14 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
         either</para>
       <itemizedlist>
         <listitem>
-          <para>the <literal>tacplus_info_cache</literal> module is being
+          <para>the <literal>tacinfo_cache</literal> module is being
             used (it will cache authentication AV pairs locally, so subsequent
             authorizations should work fine unless you're switching to a
-            tac_plus server running elsewhere).</para>
+            tac_plus server running elsewhere). Set <literal>user cache timeout = none</literal>
+            in the module: a RADIUS server cannot answer INFO requests, so the module must keep the
+            AUTH answer for the full session. With the default time limit of 120 seconds, the module
+            sends the INFO requests after this time to the RADIUS backend. Then the user data of the AUTH answer
+            is not available, and the authorizations can fail.</para>
         </listitem>
       </itemizedlist>
       <para>or</para>
@@ -5621,23 +5626,28 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
         refuse a password change with the message <literal>Password change is not
         supported.</literal> They do not check CHAP or MS-CHAP requests. They give them to the next MAVIS
         module and keep the result of an earlier module. If no module checks them, the login fails.</para>
+      <para>Note for an upgrade: in earlier versions, <literal>tacinfo_cache</literal> kept a user answer
+        with no time limit. A RADIUS set-up that uses the kept AUTH answer for later authorizations must now set
+        <literal>user cache timeout = none</literal> in the module.</para>
       <section>
         <title>Sample Configuration</title>
-        <screen xml:space="preserve">## Use tacinfo_cache to cache authorization data to disk:
-mavis module tacinfo_cache {
+        <screen xml:space="preserve">## Use tacinfo_cache to cache authorization data to disk.
+## RADIUS cannot answer INFO requests, so keep the AUTH answer with no time limit:
+mavis module = tacinfo_cache {
     directory = /tmp/tacinfo
+    user cache timeout = none
 }
 
 ## You can use either the Perl module ...
-#mavis module external {
-#   exec = /usr/local/lib/mavis_tacplus_radius.pl
+#mavis module = external {
+#   exec = /usr/local/lib/mavis/mavis_tacplus_radius.pl
 #   setenv RADIUS_HOST = 1.2.3.4:1812 # could add more devices here, comma-separated
 #   setenv RADIUS_SECRET = "mysecret"
 #   setenv RADIUS_GROUP_ATTR = Class
 #   setenv RADIUS_PASSWORD_ATTR = Password # defaults to: User-Password
 # }
 ## ... or the freeradius-client based code:
-mavis module external {
+mavis module = external {
     exec = /usr/local/sbin/radmavis "radmavis" "group_attribute=Class" "authserver=1.2.3.4:1812:mysecret"
 }</screen>
       </section>
