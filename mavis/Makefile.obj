@@ -126,7 +126,7 @@ ifeq ($(WITH_DNS), 1)
 endif
 
 $(LIBMAVISOBJS): mavis.h
-ids.o libmavis_asciiftp.o libmavis_pam.o libmavis_system.o libmavis_tee.o: ids.h
+ids.o libmavis_asciiftp.o libmavis_pam.o libmavis_system.o libmavis_tacauth_limit.o libmavis_tacinfo_cache.o libmavis_tee.o: ids.h
 
 mavis_parse.o set_proctitle.o spawnd_accepted.o spawnd_conf.o spawnd_main.o spawnd_scm_spawn.o spawnd_signals.o: spawnd_headers.h
 

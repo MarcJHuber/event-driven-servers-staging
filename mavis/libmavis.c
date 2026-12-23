@@ -749,20 +749,46 @@ void av_free_private(av_ctx *ac)
     }
 }
 
+// the message of a failed check goes to *msg (allocated), with the text of e if e is not 0
+static void private_msg(char **msg, int e, char *format, ...) __attribute__((format(printf, 3, 4)));
+static void private_msg(char **msg, int e, char *format, ...)
+{
+    char *reason = e ? strerror(e) : NULL;
+    va_list ap;
+    va_start(ap, format);
+    int len = vsnprintf(NULL, 0, format, ap);
+    va_end(ap);
+    size_t size = (size_t) (len > 0 ? len : 0) + (reason ? strlen(reason) + 2 : 0) + 1;
+    free(*msg);
+    // not Xcalloc(): its logerr() would run with the ids of the module user
+    *msg = calloc(1, size);
+    if (!*msg)
+	exit(EX_OSERR);
+    va_start(ap, format);
+    vsnprintf(*msg, size, format, ap);
+    va_end(ap);
+    if (reason) {
+	size_t used = strlen(*msg);
+	snprintf(*msg + used, size - used, ": %s", reason);
+    }
+}
+
 // st of name below dir: a directory (or a regular file) of the effective uid that no other user can write to; else a message
-static int private_check(char *module, char *dir, char *name, struct stat *st, int directory)
+static int private_check(char *module, char *dir, char *name, struct stat *st, int directory, char **msg)
 {
     char *what = directory ? "directory" : "file";
     char *sep = dir ? "/" : "";
     dir = dir ? dir : "";
     if (S_ISLNK(st->st_mode))
-	logmsg("module %s: %s %s%s%s is a symbolic link", module, what, dir, sep, name);
+	private_msg(msg, 0, "module %s: %s %s%s%s is a symbolic link", module, what, dir, sep, name);
     else if (directory ? !S_ISDIR(st->st_mode) : !S_ISREG(st->st_mode))
-	logmsg("module %s: %s%s%s is not a %s", module, dir, sep, name, directory ? "directory" : "regular file");
+	private_msg(msg, 0, "module %s: %s%s%s is not a %s", module, dir, sep, name, directory ? "directory" : "regular file");
     else if (st->st_uid != geteuid())
-	logmsg("module %s: %s %s%s%s belongs to uid %lu, not to uid %lu", module, what, dir, sep, name, (u_long) st->st_uid, (u_long) geteuid());
+	private_msg(msg, 0, "module %s: %s %s%s%s belongs to uid %lu, not to uid %lu", module, what, dir, sep, name, (u_long) st->st_uid,
+		    (u_long) geteuid());
     else if (st->st_mode & (S_IWGRP | S_IWOTH))
-	logmsg("module %s: group or other users can write to %s %s%s%s (mode %04o)", module, what, dir, sep, name, (u_int) (st->st_mode & 07777));
+	private_msg(msg, 0, "module %s: group or other users can write to %s %s%s%s (mode %04o)", module, what, dir, sep, name,
+		    (u_int) (st->st_mode & 07777));
     else
 	return 0;
     return -1;
@@ -779,7 +805,7 @@ static int private_check(char *module, char *dir, char *name, struct stat *st, i
 
 // a descriptor of name below at after private_check(); O_DIRECTORY in flags for a directory, O_CREAT makes a missing one
 // without O_CREAT a missing name gives -1 without a message
-static int private_openat(char *module, char *dir, int at, char *name, int flags)
+static int private_openat(char *module, char *dir, int at, char *name, int flags, char **msg)
 {
     struct stat st;
     int directory = flags & O_DIRECTORY;
@@ -792,33 +818,31 @@ static int private_openat(char *module, char *dir, int at, char *name, int flags
 	if (e == ENOENT && !(flags & O_CREAT))
 	    return -1;
 	// the message of the check, for example for a symbolic link
-	if (fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW) || !private_check(module, dir, name, &st, directory)) {
-	    errno = e;
-	    logerr("module %s: can't use %s %s%s%s", module, directory ? "directory" : "file", dir ? dir : "", dir ? "/" : "", name);
-	}
+	if (fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW) || !private_check(module, dir, name, &st, directory, msg))
+	    private_msg(msg, e, "module %s: can't use %s %s%s%s", module, directory ? "directory" : "file", dir ? dir : "", dir ? "/" : "", name);
 	return -1;
     }
-    if (fstat(fd, &st)) {
-	logerr("module %s: can't use %s %s%s%s", module, directory ? "directory" : "file", dir ? dir : "", dir ? "/" : "", name);
-    } else if (!private_check(module, dir, name, &st, directory))
+    if (fstat(fd, &st))
+	private_msg(msg, errno, "module %s: can't use %s %s%s%s", module, directory ? "directory" : "file", dir ? dir : "", dir ? "/" : "", name);
+    else if (!private_check(module, dir, name, &st, directory, msg))
 	return fd;
     close(fd);
     return -1;
 }
 
-int mavis_private_dir(char *module, char *path)
+int mavis_private_dir(char *module, char *path, char **msg)
 {
     // O_NOFOLLOW does not apply to a symbolic link before a last "." or ".."
     char *last = strrchr(path, '/');
     last = last ? last + 1 : path;
     if (!strcmp(last, ".") || !strcmp(last, "..")) {
-	logmsg("module %s: directory %s ends in %s", module, path, last);
+	private_msg(msg, 0, "module %s: directory %s ends in %s", module, path, last);
 	return -1;
     }
-    return private_openat(module, NULL, AT_FDCWD, path, O_DIRECTORY | O_CREAT);
+    return private_openat(module, NULL, AT_FDCWD, path, O_DIRECTORY | O_CREAT, msg);
 }
 
-int mavis_private_subdir(char *module, char *dir, int at, char *path, int create)
+int mavis_private_subdir(char *module, char *dir, int at, char *path, int create, char **msg)
 {
     // no descriptor: a removal must not fail for want of one
     char name[3] = { path[0], path[1], 0 };
@@ -826,16 +850,16 @@ int mavis_private_subdir(char *module, char *dir, int at, char *path, int create
     if (fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW)
 	&& (errno != ENOENT || !create || (mkdirat(at, name, 0700) && errno != EEXIST) || fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW))) {
 	if (errno != ENOENT || create)
-	    logerr("module %s: can't use directory %s/%s", module, dir, name);
+	    private_msg(msg, errno, "module %s: can't use directory %s/%s", module, dir, name);
 	return -1;
     }
-    return private_check(module, dir, name, &st, 1);
+    return private_check(module, dir, name, &st, 1, msg);
 }
 
-int mavis_private_file(char *module, char *dir, int at, char *path)
+int mavis_private_file(char *module, char *dir, int at, char *path, char **msg)
 {
     // no other user can change the checked subdirectory: at is private
-    return mavis_private_subdir(module, dir, at, path, 0) ? -1 : private_openat(module, dir, at, path, O_RDONLY);
+    return mavis_private_subdir(module, dir, at, path, 0, msg) ? -1 : private_openat(module, dir, at, path, O_RDONLY, msg);
 }
 
 int mavis_check_version(char *version, char *token_version)

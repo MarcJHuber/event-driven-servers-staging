@@ -282,14 +282,16 @@ int mavis_av_valid(av_ctx *);
 int mavis_send_answer(mavis_ctx *, av_ctx **);
 // -1: an FTP or TACPLUS request without an attribute of its type gets RESULT ERROR
 int mavis_av_refuse_incomplete(av_ctx *);
+// last char ** of mavis_private_*(): a failed check puts an allocated message there; the caller logs it after the restore of its ids
+// (syslog() can block), then frees it
 // a descriptor of path: a directory of the effective uid that no other user can write to, else -1; creates a missing one (mode 0700)
-int mavis_private_dir(char *, char *);
+int mavis_private_dir(char *, char *, char **);
 // for the files "<2 characters>/<name>" (path) below directory descriptor at: the checks of mavis_private_dir() also for the
 // subdirectory and the file; a missing one gives -1 without a message; messages show dir/path
 // 0 if the subdirectory passes, create: make a missing one (mode 0700)
-int mavis_private_subdir(char *, char *, int, char *, int);
+int mavis_private_subdir(char *, char *, int, char *, int, char **);
 // a descriptor of the file for reading, else -1
-int mavis_private_file(char *, char *, int, char *);
+int mavis_private_file(char *, char *, int, char *, char **);
 
 int get_syslog_level(char *);
 int get_syslog_facility(char *);
