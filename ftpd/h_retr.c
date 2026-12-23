@@ -52,7 +52,7 @@ void h_retr(struct context *ctx, char *arg)
 				 || (ctx->conversion == CONV_CRC && acl_checksum(ctx, arg, t)))) {
 	cleanup_data_reuse(ctx, ctx->dfn);
 	reply(ctx, MSG_550_No_such_file);
-    } else if ((!st1 || !st2) && ((f = pickyopen(ctx, t, O_RDONLY | O_LARGEFILE, &st)) > -1)) {
+    } else if ((!st1 || !st2) && S_ISREG(st.st_mode) && ((f = pickyopen(ctx, t, O_RDONLY | O_LARGEFILE, &st)) > -1)) {
 	fcntl(f, F_SETFD, FD_CLOEXEC);
 
 	if (ctx->dfn < 0)
