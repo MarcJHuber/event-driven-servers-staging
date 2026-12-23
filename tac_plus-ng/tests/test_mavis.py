@@ -49,8 +49,8 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, Syslog, config, crypto, detect, features, 
-                     needs_loopback_net, needs_syslog, prefix, run_with_group_db, syslog_outside, tacacs)
+from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, Syslog, concurrently, config, crypto, detect,
+                     features, needs_loopback_net, needs_syslog, prefix, run_with_group_db, syslog_outside, tacacs)
 from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers, scratch_dir
 from test_radius import DICTIONARY, NAS, SECRET
 from test_radius_callcheck import MAB_USER, mab
@@ -5800,6 +5800,68 @@ class TacauthLimitScope(DaemonTestCase):
                                            message_authenticator=True)
             self.assertEqual(reply.code_name, "Access-Reject", "the address separates the counters")
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests() if e["type"] != "INFO"], [("AUTH", "NAK")])
+
+
+class TacauthLimitLongFile(DaemonTestCase):
+    """tacauth_limit reads the count from a file of 80 bytes or more.
+
+    The file has one "name = value" line for each attribute of the hash
+    after the count line, so a long user name makes it long. The read could
+    fill the whole buffer of 80 bytes, and the terminating zero then went
+    one byte after its end.
+    """
+
+    CONFIG = None
+    USER = "a-user-name-of-seventy-characters-" + "x" * 36
+
+    def start(self, script=""):
+        directory = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory)
+        d = self.start_daemon('''
+	mavis module = tacauth_limit {
+		directory = "%s"
+		blacklist count = 3
+		%s
+	}
+''' % (directory, script) + Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
+        stub = Stub(d)
+        stub.set(users={self.USER: {"password": "pw"}})
+        return d, stub, directory
+
+    def count_file(self, directory):
+        files = glob.glob(os.path.join(directory, "*", "*"))
+        self.assertEqual(len(files), 1, files)
+        with open(files[0]) as f:
+            return f.read()
+
+    def test_refusal_after_failures_with_a_long_user_name(self):
+        """One after the other: from the second login on, mavis_send_in() reads the file first."""
+        d, stub, directory = self.start()
+        self.assertEqual(len(self.USER), 70)
+        for _ in range(3):
+            with d.connect() as c:
+                self.assertEqual(c.pap(self.USER, "wrong").status_name, "FAIL")
+        content = self.count_file(directory)
+        self.assertGreaterEqual(len(content), 80)
+        self.assertTrue(content.startswith("count = 3\n"), content)
+        with d.connect() as c:
+            r = c.pap(self.USER, "pw")
+        self.assertEqual(r.status_name, "FAIL")
+        self.assertIn("banned", r.server_msg)
+        self.assertEqual([e["result"] for e in stub.requests()], ["NAK"] * 3)
+
+    def test_count_from_a_long_file(self):
+        """ "skip" in "script in" keeps the refusal away: only the count of mavis_recv_out() reads the file."""
+        d, stub, directory = self.start("script in { skip }")
+
+        def login(_):
+            with d.connect() as c:
+                return c.pap(self.USER, "wrong").status_name
+        self.assertEqual(concurrently(login, range(12)), ["FAIL"] * 12)
+        content = self.count_file(directory)
+        self.assertGreaterEqual(len(content), 80)
+        self.assertTrue(content.startswith("count = 12\n"), content)
+        self.assertEqual([e["result"] for e in stub.requests()], ["NAK"] * 12)
 
 
 class InterimReturn(DaemonTestCase):
