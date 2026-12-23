@@ -1074,6 +1074,12 @@ cache expire FTP = 0</screen>
         <para>PAMs that perform queries other than the standard
         username/password aren't supported.</para>
         <para>The module calls PAM with the effective user ID root. If the module cannot change to root, it answers <literal>ERR</literal> and sends the request to the next module. But if the first ID change fails with <literal>EPERM</literal> or <literal>EINVAL</literal> and the real and the effective user ID are not 0, the module does not change the IDs: it calls PAM with the IDs of the daemon, and the process logs this once. This is normally the case for a daemon that does not run as root and has no capability to change IDs, or that runs in a user namespace without these IDs. If the module cannot change back to the earlier IDs, the process ends.</para>
+        <para>The <literal>GIDS</literal> attribute gets the group ids of
+        the user. When they do not fit into 1024 bytes (2048 bytes for
+        <literal>pammavis</literal>, 4096 bytes for
+        <literal>pammavis-mt</literal>), the answer is
+        <literal>NAK</literal> (a failure, not a back-end error) with the
+        comment <literal>group list incomplete</literal>.</para>
         <para>Please take care not to use PAM modules with login delays
         enabled. E.g., for the <literal>pam_unix</literal> module, configure
         your PAM subsystem to use the <literal>nodelay</literal> (or whatever
@@ -1396,6 +1402,10 @@ mavis module = external {
         does not fit into the read buffer (16383 bytes for the password file,
         8191 bytes for the others) is logged and skipped. A line with a NUL
         byte is also skipped. The lines after it are read.</para>
+        <para>The <literal>GIDS</literal> attribute gets the group ids of
+        the user. When they do not fit into 1024 bytes, the module answers
+        <literal>NAK</literal> (a failure, not a back-end error) with the
+        comment <literal>group list incomplete</literal>.</para>
         <section>
           <title>Configuration directives</title>
           <para/>

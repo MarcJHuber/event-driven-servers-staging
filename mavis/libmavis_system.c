@@ -338,9 +338,13 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
     av_setf(*ac, AV_A_UID, "%lu", (u_long) pw->pw_uid);
     av_setf(*ac, AV_A_GID, "%lu", (u_long) pw->pw_gid);
 
-    /* attempt to get supplemental groups */
-
-    av_set(*ac, AV_A_GIDS, groups_getlist(pw->pw_name, pw->pw_gid, buf, sizeof(buf)));
+    if (!groups_getlist(pw->pw_name, pw->pw_gid, buf, sizeof(buf))) {
+	av_unset(*ac, AV_A_GIDS);
+	av_set(*ac, AV_A_COMMENT, GROUPS_INCOMPLETE);
+	av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+	return MAVIS_FINAL;
+    }
+    av_set(*ac, AV_A_GIDS, buf);
 
     if (mcx->ftp_chroot) {
 	char *tp = strstr(pw->pw_dir, "/./");

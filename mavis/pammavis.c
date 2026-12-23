@@ -100,14 +100,19 @@ static int check_auth(char *user, char *pass, int chpass, const char **pamerr)
     return res;
 }
 
+// 0: printed; -1: no passwd entry; 1: the group list is not complete, printed the FAIL result
 static int print_credentials(char *user)
 {
     struct passwd *pw = getpwnam(user);
     if (pw) {
 	char buf[2048];
+	if (!groups_getlist(pw->pw_name, pw->pw_gid, buf, sizeof(buf))) {
+	    printf("%d %s\n%d %s\n", AV_A_COMMENT, GROUPS_INCOMPLETE, AV_A_RESULT, AV_V_RESULT_FAIL);
+	    return 1;
+	}
 	printf("%d %lu\n", AV_A_UID, (u_long) pw->pw_uid);
 	printf("%d %lu\n", AV_A_GID, (u_long) pw->pw_gid);
-	printf("%d %s\n", AV_A_GIDS, groups_getlist(pw->pw_name, pw->pw_gid, buf, sizeof(buf)));
+	printf("%d %s\n", AV_A_GIDS, buf);
 	if (pw->pw_dir)
 	    printf("%d %s\n", AV_A_HOME, pw->pw_dir);
 	if (pw->pw_shell)
@@ -200,11 +205,17 @@ int main(int argc, char **argv)
 
 		switch (res) {
 		case PAM_SUCCESS:
-		    if (print_credentials(user))	// not found by getpwnam()
+		    switch (print_credentials(user)) {
+		    case -1:	// not found by getpwnam()
 			printf("=%d\n", MAVIS_DOWN);
-		    else	// PAM checks each password: the daemon must not keep a hash of it
+			break;
+		    case 0:	// PAM checks each password: the daemon must not keep a hash of it
 			printf("%d %s\n%d %s\n%d 1\n=%d\n", AV_A_RESULT, AV_V_RESULT_OK, AV_A_DBPASSWORD, pass,
 			       AV_A_PASSWORD_ONESHOT, MAVIS_FINAL);
+			break;
+		    default:
+			printf("=%d\n", MAVIS_FINAL);
+		    }
 		    break;
 		case PAM_USER_UNKNOWN:
 		    printf("=%d\n", MAVIS_DOWN);
@@ -221,10 +232,11 @@ int main(int argc, char **argv)
 		    break;
 		}
 	    } else {
-		if (print_credentials(user))
+		int r = print_credentials(user);
+		if (r < 0)
 		    printf("=%d\n", MAVIS_DOWN);
 		else {
-		    if (tact_info)
+		    if (tact_info && !r)
 			printf("%d %s\n", AV_A_RESULT, AV_V_RESULT_OK);
 
 		    printf("=%d\n", MAVIS_FINAL);

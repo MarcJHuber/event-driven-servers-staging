@@ -87,6 +87,32 @@ def namespace_problem(backend=PAMMAVIS):
     return None
 
 
+def mount_many_groups(test, count=700):
+    """Put root into count more groups for test; 700 entries of 7 bytes do not fit into 4096 bytes (pammavis-mt)."""
+    if not os.environ.get(PAMNS):
+        test.skipTest("only in the namespace with the PAM service of the test")  # not the group file of the host
+    tmp = tempfile.mkdtemp(prefix="tactest-group-")
+    test.addCleanup(shutil.rmtree, tmp)
+    db = os.path.join(tmp, "group")
+    with open("/etc/group") as f, open(db, "w") as g:
+        g.write(f.read() + "".join(f"tactestroot{n}:x:{n}:root\n" for n in range(100000, 100000 + count)))
+    subprocess.run(["mount", "--bind", db, "/etc/group"], check=True)
+    test.addCleanup(subprocess.run, ["umount", "/etc/group"], check=True)
+    return tmp
+
+
+# LD_PRELOAD: getgrouplist() fails and keeps the count
+FAILING_GETGROUPLIST = r"""
+#include <sys/types.h>
+
+int getgrouplist(const char *user, gid_t group, gid_t *groups, int *ngroups)
+{
+    (void) user, (void) group, (void) groups, (void) ngroups;
+    return -1;
+}
+"""
+
+
 class Namespace(unittest.TestCase):
     patterns = ()
 
@@ -186,6 +212,36 @@ class LockedAccount(DaemonTestCase):
                         self.assertEqual(c.pap("root", "pw").status_name, status, f"locked={locked}")
 
 
+class GroupListIncomplete(DaemonTestCase):
+    """A user whose group list does not fit gets FAIL from pammavis-mt: no back-end error, so no fallback."""
+
+    namespace_runner = Namespace
+
+    CONFIG = f"""
+	mavis module = external-mt {{
+		exec = "{PAMMAVIS}" "pammavis-mt" "-s" "{SERVICE_OK}"
+	}}
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	authentication fallback = permit
+	user rescue {{
+		fallback-only
+		password pap = clear rescuepw
+	}}
+	ruleset {{
+		rule {{ script {{ permit }} }}
+	}}
+"""
+
+    def test_pap_without_fallback(self):
+        mount_many_groups(self)
+        with self.daemon.connect() as c:
+            self.assertEqual(c.pap("root", "pw").status_name, "FAIL")
+        with self.daemon.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+
+
 @unittest.skipUnless(os.path.exists(PAMMAVIS_LEGACY), "the build has no pammavis")
 class LegacyRequests(unittest.TestCase):
     """pammavis with the legacy protocol, with a PAM service that accepts everything."""
@@ -198,10 +254,10 @@ class LegacyRequests(unittest.TestCase):
         if os.path.exists(CHANGED_OK):
             os.unlink(CHANGED_OK)
 
-    def answer(self, request, earlier, backend=PAMMAVIS_LEGACY, user="root"):
+    def answer(self, request, earlier, backend=PAMMAVIS_LEGACY, user="root", env=None):
         """The last RESULT, the other pairs and the verdict of the reply to a request of the user with an earlier result."""
         p = subprocess.run([backend, "-s", SERVICE_OK], capture_output=True, timeout=30, check=False,
-                           env=sanitizer_env(), input=f"0 TACPLUS\n4 {user}\n{request}6 {earlier}\n=\n".encode())
+                           env=env or sanitizer_env(), input=f"0 TACPLUS\n4 {user}\n{request}6 {earlier}\n=\n".encode())
         self.assertEqual(p.returncode, 255, p)  # stdin ends
         lines = p.stdout.decode().splitlines()
         pairs = [line.split(" ", 1) for line in lines[:-1]]
@@ -227,6 +283,61 @@ class LegacyRequests(unittest.TestCase):
         self.assertEqual((result, pairs.get("36"), verdict), ("ACK", "new", "=0"))
         self.assertTrue(os.path.exists(CHANGED_OK), "PAM did not change the password")
 
+    def test_group_list_does_not_fit(self):
+        """The PAM back-ends and the pam module answer FAIL, and no GIDS, when the group list does not fit."""
+        tmp = mount_many_groups(self)
+        for backend in (PAMMAVIS_LEGACY, PAMMAVIS):
+            for name, request in (("INFO", "49 INFO\n"), ("AUTH", "49 AUTH\n8 pw\n")):
+                if os.path.exists(backend):
+                    with self.subTest(os.path.basename(backend), request=name):
+                        result, pairs, verdict = self.answer(request, "NFD", backend)
+                        self.assertEqual((result, pairs.get("17"), verdict), ("NAK", "group list incomplete", "=0"))
+                        self.assertNotIn("24", pairs)
+        with self.subTest("pammavis-mt", request="AUTH with GIDS"):     # pammavis echoes the request lines
+            result, pairs, verdict = self.answer("49 AUTH\n8 pw\n24 99\n", "NFD", PAMMAVIS)
+            self.assertEqual((result, pairs.get("17"), verdict), ("NAK", "group list incomplete", "=0"))
+            self.assertNotIn("24", pairs)
+        cfg = os.path.join(tmp, "mavistest.cfg")
+        with open(cfg, "w") as f:
+            # the asciiftp module after it would set GIDS if the pam module did not end the request
+            users = os.path.join(tmp, "users")
+            with open(users, "w") as u:
+                u.write("root:pw:0:0::/:/\n")
+            f.write(f"id = test {{\n\tmavis module = pam {{\n\t\tservice = {SERVICE_OK}\n"
+                    '\t\tscript in { set $GIDS = "99" }\n\t}\n'      # the GIDS of the request does not stay
+                    f'\tmavis module = asciiftp {{\n\t\tfile = "{users}"\n\t}}\n}}\n')
+        p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "FTP", "root", "pw"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(),
+                           check=False)
+        out = p.stderr.decode(errors="replace")
+        answer = out.split("Output attribute-value-pairs:\n", 1)[-1]
+        self.assertEqual(p.returncode, 0, out)
+        self.assertRegex(answer, r"(?m)^RESULT +NAK$", out)
+        self.assertRegex(answer, r"(?m)^COMMENT +group list incomplete$", out)
+        self.assertNotRegex(answer, r"(?m)^GIDS ", out)
+
+    def test_group_lookup_error(self):
+        """The PAM back-ends answer FAIL when getgrouplist() fails."""
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if not cc:
+            self.skipTest("no C compiler for the LD_PRELOAD wrapper")
+        tmp = tempfile.mkdtemp(prefix="tactest-getgrouplist-")
+        self.addCleanup(shutil.rmtree, tmp)
+        lib = os.path.join(tmp, "failing_getgrouplist.so")
+        with open(lib[:-3] + ".c", "w") as f:
+            f.write(FAILING_GETGROUPLIST)
+        subprocess.run([cc, "-shared", "-fPIC", "-o", lib, lib[:-3] + ".c"], check=True, timeout=120,
+                       stdin=subprocess.DEVNULL, capture_output=True)
+        env = sanitizer_env()
+        env.update(LD_PRELOAD=lib,      # a gcc build: the wrapper comes before libasan
+                   ASAN_OPTIONS=":".join(filter(None, (env.get("ASAN_OPTIONS"), "verify_asan_link_order=0"))))
+        for backend in (PAMMAVIS_LEGACY, PAMMAVIS):
+            if os.path.exists(backend):
+                with self.subTest(os.path.basename(backend)):
+                    result, pairs, verdict = self.answer("49 INFO\n", "NFD", backend, env=env)
+                    self.assertEqual((result, pairs.get("17"), verdict), ("NAK", "group list incomplete", "=0"))
+                    self.assertNotIn("24", pairs)
+
     def test_info_of_a_known_user(self):
         """Both PAM back-ends answer INFO themselves (pammavis-mt reads the legacy protocol too)."""
         for backend in (PAMMAVIS_LEGACY, PAMMAVIS):
@@ -238,7 +349,7 @@ class LegacyRequests(unittest.TestCase):
 
 def load_tests(loader, tests, pattern):
     """The PAM tests only in the namespace; outside it, the test that runs the selected ones there."""
-    classes = [ExpiredPassword, LockedAccount, LegacyRequests]
+    classes = [ExpiredPassword, LockedAccount, GroupListIncomplete, LegacyRequests]
     if os.environ.get(PAMNS):
         return unittest.TestSuite(loader.loadTestsFromTestCase(cls) for cls in classes)
     test = Namespace("test_pam_tests_in_a_mount_namespace")

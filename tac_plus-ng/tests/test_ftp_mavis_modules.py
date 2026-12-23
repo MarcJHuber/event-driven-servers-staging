@@ -205,13 +205,16 @@ class SystemShadowInNamespace(MavisTestCase):
         self.assertEqual(answer.get("COMMENT"), "password mismatch", answer)
 
 
-# more than the 100 entries that groups_getlist() gives getgrouplist() first
-MANY_GIDS = range(5000, 5150)
+# more than the 100 entries that groups_getlist() gives getgrouplist() first, and a gid above 2^31
+MANY_GIDS = (*range(5000, 5150), 4294967294)
 
 
 @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user and mount namespace (Linux, unshare)")
 class ManyGroups(MavisTestCase):
-    """system gives each supplementary group of a user in more than 100 groups, and no other value."""
+    """system gives each supplementary group of a user in more than 100 groups, and no other value.
+
+    A gid above 2^31 is unsigned in GIDS.
+    """
 
     def test_more_than_100_groups(self):
         run_with_group_db(self, "".join(f"tactestmany{g}:x:{g}:tactestmany\n" for g in MANY_GIDS),
@@ -226,6 +229,58 @@ class ManyGroupsInNamespace(MavisTestCase):
                                  "tactestmany", "pw")
         self.assertEqual(answer.get("DBPASSWORD"), "pw", answer)
         self.assertEqual(answer.get("GIDS"), ",".join(map(str, (4242, *MANY_GIDS))), answer)
+
+
+# the GIDS value of system has 1024 bytes: 200 entries of 7 bytes do not fit; with the primary gid 4242, FIT_GIDS
+# give 1023 bytes, which fit with the NUL, and OVER_GIDS give 1024 bytes, which do not
+LONG_GIDS = range(100000, 100200)
+FIT_GIDS = (*range(10000, 10164), *range(9000, 9007))
+OVER_GIDS = range(20000, 20170)
+
+
+@unittest.skipUnless(LINUX and shutil.which("unshare"), "a user and mount namespace (Linux, unshare)")
+class GroupListIncomplete(MavisTestCase):
+    """system answers FAIL, and no GIDS, for a user whose group list does not fit, also after a password mismatch.
+
+    A list that fits with no byte to spare is complete.
+    """
+
+    def test_group_list_does_not_fit(self):
+        run_with_group_db(self, "".join(f"tactest{user}{g}:x:{g}:tactest{user}\n" for user, gids in
+                                        (("long", LONG_GIDS), ("fit", FIT_GIDS), ("over", OVER_GIDS)) for g in gids),
+                          "test_ftp_mavis_modules.GroupListIncompleteInNamespace")
+
+
+@unittest.skipUnless(os.environ.get(GROUP_DB), "runs in the namespace of GroupListIncomplete")
+class GroupListIncompleteInNamespace(MavisTestCase):
+    def test_answer(self):
+        passwd = self.scratch_file("passwd", f"tactestlong:{password_hash('pw')}:4242:4242::/:/bin/sh\n")
+        # the asciiftp module after system would set GIDS if system did not end the request; the GIDS of the
+        # request does not stay in the answer
+        users = self.scratch_file("users", "tactestlong:pw:4242:4242::/:/\n")
+        modules = (f'\tmavis module = system {{\n\t\tpasswd file = "{passwd}"\n'
+                   '\t\tscript in { set $GIDS = "99" }\n\t}\n'
+                   f'\tmavis module = asciiftp {{\n\t\tfile = "{users}"\n\t}}\n')
+        for password in ("pw", "wrong"):
+            with self.subTest(password=password):
+                (answer,) = self.answers(modules, "tactestlong", password)
+                self.assertEqual((answer.get("RESULT"), answer.get("COMMENT")), ("NAK", "group list incomplete"),
+                                 answer)
+                self.assertNotIn("GIDS", answer)
+        # a GIDS value of 1023 bytes is complete; one of 1024 bytes does not fit
+        expected = ",".join(map(str, (4242, *FIT_GIDS)))
+        self.assertEqual(len(expected), 1023)
+        self.assertEqual(len(",".join(map(str, (4242, *OVER_GIDS)))), 1024)
+        for user in ("tactestfit", "tactestover"):
+            with self.subTest(user=user):
+                passwd = self.scratch_file("passwd", f"{user}:{password_hash('pw')}:4242:4242::/:/bin/sh\n")
+                modules = f'\tmavis module = system {{\n\t\tpasswd file = "{passwd}"\n\t}}\n'
+                (answer,) = self.answers(modules, user, "pw")
+                if user == "tactestfit":
+                    self.assertEqual((answer.get("DBPASSWORD"), answer.get("GIDS")), ("pw", expected), answer)
+                else:
+                    self.assertEqual((answer.get("RESULT"), answer.get("COMMENT")), ("NAK", "group list incomplete"),
+                                     answer)
 
 
 class LongLines(MavisTestCase):

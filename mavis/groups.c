@@ -8,6 +8,7 @@
 
 #include "misc/sysconf.h"
 #include <stdio.h>
+#include <errno.h>
 #include <string.h>
 #include <grp.h>
 #include <sys/types.h>
@@ -77,13 +78,14 @@ void groups_ascii2list(char *alist, int *size, gid_t * list)
  * really care, because we'll be using the caching module.
  */
 
+// NULL: the list is not complete (more groups than fit into buf, or a lookup error)
 char *groups_getlist(char *name, gid_t gid, char *buf, size_t buflen)
 {
 #ifdef HAVE_GETGROUPLIST
     GETGROUPLIST_ARG2_TYPE *g = NULL;
-    int size = NGROUPS, n;
-    size_t l = 0;
+    int size = NGROUPS, n, r;
     char *b = buf;
+    size_t left = buflen;
 
     DebugIn(DEBUG_MAVIS);
 
@@ -91,60 +93,57 @@ char *groups_getlist(char *name, gid_t gid, char *buf, size_t buflen)
     for (;;) {
 	g = Xrealloc(g, (size_t) size * sizeof(*g));
 	n = size;
-	if (getgrouplist(name, (GETGROUPLIST_ARG2_TYPE) gid, g, &n) > -1 || (size_t) size > buflen / 2)
+	r = getgrouplist(name, (GETGROUPLIST_ARG2_TYPE) gid, g, &n);
+	if (r > -1 || (size_t) size > buflen / 2)
 	    break;
 	size = n > size ? n : 2 * size;	// glibc sets n to the number of groups, the BSDs do not
     }
-    if (n > size)
-	n = size;
 
-    for (int i = 0; i < n; i++) {
-	int j;
-	if (buflen < l + 20)
-	    break;
-	if (i)
-	    *b++ = ',', l++;
-	j = snprintf(b, (size_t) (buf + buflen - b), "%d", g[i]);
-	l += j;
-	if (l >= buflen)
-	    break;
-	b += j;
+    *buf = 0;
+    for (int i = 0; r > -1 && i < n; i++) {
+	int j = snprintf(b, left, "%s%lu", i ? "," : "", (u_long) (gid_t) g[i]);
+	if (j < 0 || (size_t) j >= left)
+	    r = -1;
+	else
+	    b += j, left -= (size_t) j;
     }
     free(g);
 
     DebugOut(DEBUG_MAVIS);
-    return buf;
+    return r < 0 ? NULL : buf;
 #else
     struct group *g;
     char *t = buf, **m;
-    size_t len;
+    int len;
 
     DebugIn(DEBUG_MAVIS);
 
     len = snprintf(buf, buflen, "%lu", (u_long) gid);
-
-    if (len < buflen) {
-	t += len;
-
-	setgrent();
-	while ((g = getgrent()))
-	    if ((m = g->gr_mem)) {
-		while (*m && strcmp(*m, name))
-		    m++;
-		if (*m) {
-		    if (buf + buflen - t > 2) {
-			*t++ = ',';
-			*t = 0;
-		    }
-		    len = snprintf(t, (size_t) (buf + buflen - t), "%lu", (u_long) g->gr_gid);
-		    if (len >= (size_t) (buf + buflen - t))
-			break;
-		    t += len;
-		}
-	    }
-	endgrent();
+    if (len < 0 || (size_t) len >= buflen) {
+	DebugOut(DEBUG_MAVIS);
+	return NULL;
     }
+    t += len;
+
+    setgrent();
+    while (t) {
+	errno = 0;
+	if (!(g = getgrent())) {
+	    if (errno)	// a read error, not the end of the group database
+		t = NULL;
+	    break;
+	}
+	if ((m = g->gr_mem)) {
+	    while (*m && strcmp(*m, name))
+		m++;
+	    if (*m) {
+		len = snprintf(t, (size_t) (buf + buflen - t), ",%lu", (u_long) g->gr_gid);
+		t = (len < 0 || len >= buf + buflen - t) ? NULL : t + len;
+	    }
+	}
+    }
+    endgrent();
     DebugOut(DEBUG_MAVIS);
-    return buf;
+    return t ? buf : NULL;
 #endif
 }
