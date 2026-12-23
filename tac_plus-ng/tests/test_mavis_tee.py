@@ -6,9 +6,9 @@ import tempfile
 import time
 import unittest
 
-from tactest import DaemonTestCase, Syslog, needs_syslog, syslog_outside
+from tactest import LINUX, DaemonTestCase, Syslog, needs_syslog, syslog_outside
 from tactest.daemon import prefix, sanitizer_env
-from test_mavis import BACKEND, PERMIT
+from test_mavis import BACKEND, PERMIT, TEE_IDS
 
 # the namespace of syslog_outside() maps only the ids 0: a change to this user and group id fails there
 UNMAPPED = 54321
@@ -70,7 +70,7 @@ class Tee(DaemonTestCase):
     def test_daemon_not_root_keeps_its_ids(self):
         if os.getuid() == 0:
             self.skipTest("the daemon runs as root")
-        if os.path.exists("/proc/self/status"):
+        if LINUX:
             with open("/proc/self/status") as f:
                 caps = dict(line.split(":", 1) for line in f if ":" in line)["CapEff"]
             # CAP_SETGID (6) or CAP_SETUID (7): the daemon may change its ids
@@ -89,10 +89,9 @@ class Tee(DaemonTestCase):
 
     def test_one_path_writes_to_no_other_descriptor(self):
         """With "path in" only, the module has no file for the answers: it writes them nowhere, not to descriptor 0."""
-        # the ids of the test: no id change, also for a test with a capability to change ids
         requests = os.path.join(os.path.dirname(self.scratch_file("empty", "")), "requests.log")
         cfg = self.scratch_file("mavistest.cfg", f"""id = test {{
-	mavis module = tee {{ path in = "{requests}" userid = {os.geteuid()} groupid = {os.getegid()} }}
+	mavis module = tee {{ path in = "{requests}" {TEE_IDS} }}
 	mavis module = null {{ script in = {{ set $RESULT = ACK return }} }}
 }}
 """)
@@ -111,7 +110,7 @@ class Tee(DaemonTestCase):
         """With "path out" only, the module writes the answers to that file."""
         answers = os.path.join(os.path.dirname(self.scratch_file("empty", "")), "answers.log")
         cfg = self.scratch_file("mavistest.cfg", f"""id = test {{
-	mavis module = tee {{ path out = "{answers}" userid = {os.geteuid()} groupid = {os.getegid()} }}
+	mavis module = tee {{ path out = "{answers}" {TEE_IDS} }}
 	mavis module = null {{ script in = {{ set $RESULT = ACK return }} }}
 }}
 """)

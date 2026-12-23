@@ -65,6 +65,9 @@ BACKEND = """
 	pap backend = mavis
 """
 
+# tee opens its files with the ids of the test: no id change, also for a test with a capability to change ids
+TEE_IDS = f"userid = {os.geteuid()} groupid = {os.getegid()}"
+
 PERMIT = """
 	ruleset {
 		rule { script { permit } }
