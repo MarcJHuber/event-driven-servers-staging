@@ -116,7 +116,8 @@ class Tee(DaemonTestCase):
         command = ["unshare", "--user", "--map-root-user", "--mount", "sh", "-c",
                    'mount --bind "$0" /etc/group && exec unshare --user --map-user=1 --map-group=1 "$@"', db,
                    os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice", "pw"]
-        probe = subprocess.run(command[:6] + ['exec unshare --user --map-user=1 --map-group=1 true'],
+        # the same mount and namespaces, with "true" for mavistest
+        probe = subprocess.run(command[:8] + ["true"],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=30,
                                check=False)
         if probe.returncode:

@@ -45,20 +45,17 @@ static int set_ids(uid_t uid, gid_t gid, int root, int *first)
 int mavis_ids_switch(uid_t uid, gid_t gid, struct mavis_ids *saved)
 {
     static int logged = 0;
-    // the kernel reads -1 as "no change", and glibc gives EINVAL: never a target, also not on the keep path
-    if (uid == (uid_t) -1 || gid == (gid_t) -1) {
-	saved->active = 0;
-	errno = EINVAL;
-	logerr("Can't set the effective user and group ids to %lu:%lu", (u_long) uid, (u_long) gid);
-	return -1;
-    }
     saved->uid = geteuid();
     saved->gid = getegid();
     // a module (PAM) can change the real user id: the restore uses this value
     saved->root = (getuid() == 0);
+    // the kernel reads -1 as "no change", and glibc gives EINVAL: never a target, also not on the keep path
+    if (uid == (uid_t) -1 || gid == (gid_t) -1) {
+	errno = EINVAL;
+	logerr("Can't set the effective user and group ids to %lu:%lu", (u_long) uid, (u_long) gid);
+	return -1;
+    }
     int first = 1;
-    // also after no change: the work (a PAM module) can change the ids
-    saved->active = 1;
     if (!set_ids(uid, gid, saved->root, &first))
 	return 0;
     int e = errno;
@@ -68,7 +65,7 @@ int mavis_ids_switch(uid_t uid, gid_t gid, struct mavis_ids *saved)
 	    logmsg("The effective user and group ids stay %lu:%lu: the change to %lu:%lu failed (%s)", (u_long) saved->uid,
 		   (u_long) saved->gid, (u_long) uid, (u_long) gid, strerror(e));
 	logged = 1;
-	saved->active = 0;
+	// the restore still runs: the work (a PAM module) can change the ids
 	return 0;
     }
     mavis_ids_restore(saved);
@@ -81,6 +78,6 @@ void mavis_ids_restore(struct mavis_ids *saved)
 {
     int first = 1;
     // no log: syslog() can block, and the process must not wait with these ids
-    if (saved->active && set_ids(saved->uid, saved->gid, saved->root, &first))
+    if (set_ids(saved->uid, saved->gid, saved->root, &first))
 	_exit(EX_OSERR);
 }
