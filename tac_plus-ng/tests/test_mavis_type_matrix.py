@@ -172,9 +172,10 @@ def opie_module(case, script):
     """The Authen::OPIE module is a fake: opie_verify() refuses every response, so only the system password counts."""
     lib = os.path.join(os.path.dirname(case.scratch_file("opie-fake", "")), "perl5")
     os.makedirs(os.path.join(lib, "Authen"), exist_ok=True)
-    with open(os.path.join(lib, "Authen", "OPIE.pm"), "w") as f:
-        f.write("package Authen::OPIE;\nuse Exporter 'import';\nour @EXPORT_OK = qw(opie_challenge opie_verify);\n"
-                "sub opie_challenge { 'otp-md5 99 fake' }\nsub opie_verify { 1 }\n1;\n")
+    # replaced, not rewritten: a back-end of an earlier daemon of the test can still be loading it
+    case.scratch_file(os.path.join("perl5", "Authen", "OPIE.pm"),
+                      "package Authen::OPIE;\nuse Exporter 'import';\nour @EXPORT_OK = qw(opie_challenge opie_verify);\n"
+                      "sub opie_challenge { 'otp-md5 99 fake' }\nsub opie_verify { 1 }\n1;\n")
     return (f'\tmavis module = external {{\n\t\tsetenv PERL5LIB = "{lib}"\n'
             f'{script}\t\texec = "{test_ldapmavis.PERL}" "perl" "{OPIE_PL}"\n\t}}\n')
 
