@@ -8,10 +8,12 @@ import grp
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -2041,6 +2043,66 @@ class RefusedAuthAfterACachedPassword(TacPlusTestCase):
         with d.connect() as c:
             self.assertEqual(c.ascii_login("alice", "", data=["apw", "new", "new"]).status_name, "PASS")
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("CHPW", "ACK")])
+
+
+def remote_peer_that_stops(test, answers):
+    """A "remote" MAVIS peer that answers the first `answers` requests with ACK and no request after them."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(0.1)
+    stop = threading.Event()
+    requests = []
+
+    def serve():
+        while not stop.is_set():
+            try:
+                data, addr = sock.recvfrom(65536)
+            except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                continue
+            av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
+            requests.append(av[b"49"].decode())
+            if len(requests) <= answers:
+                av.pop(b"8", None)
+                av[b"6"] = b"ACK"
+                sock.sendto(b"".join(b"%s %s\n" % item for item in av.items()), addr)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    test.addCleanup(sock.close)
+    test.addCleanup(thread.join)
+    test.addCleanup(stop.set)
+    return """
+	mavis module = remote {
+		server { address = 127.0.0.1 port = %d }
+		timeout = 1
+		tries = 1
+	}
+""" % sock.getsockname()[1], requests
+
+
+class PapPasswordAfterAMavisAnswer(TacPlusTestCase):
+    """After a MAVIS answer, do_pap() runs again: it keeps the password of the packet."""
+
+    CONFIG = None
+
+    def test_pap_with_prefetch(self):
+        """The AUTH request after the INFO answer of "pap backend = mavis prefetch" has the password."""
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tuser backend = mavis\n\tpap backend = mavis prefetch\n")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("INFO", "ACK"), ("AUTH", "ACK")])
+
+    def test_pap_after_ascii_login_without_an_answer(self):
+        """The remote module gives up on the AUTH request of a cached user: a wrong password gets FAIL."""
+        module, requests = remote_peer_that_stops(self, 1)
+        d = self.start_daemon(module + MAVIS_BACKEND)
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        self.assertEqual(requests, ["AUTH", "AUTH"])
 
 
 def crypt_md5(test, password):

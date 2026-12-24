@@ -1551,23 +1551,23 @@ static void do_pap(tac_session *session)
 	return;
     }
 
-    if (session->password)
-	mem_free(session->mem, &session->password);
-
     if (session->version != TAC_PLUS_VER_ONE && session->seq_no == 1) {
 	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_GETPASS, "Password: ", 0, NULL, 0, TAC_PLUS_REPLY_FLAG_NOECHO);
 	return;
     }
 
-    if (session->version == TAC_PLUS_VER_ONE) {
-	session->password = (char *) session->authen_data->data;
-	session->authen_data->data = NULL;
-    } else {
-	session->password = (char *) session->authen_data->msg;
-	session->authen_data->msg = NULL;
+    // a MAVIS answer calls this function again: the packet has no password then
+    if (!session->password) {
+	if (session->version == TAC_PLUS_VER_ONE) {
+	    session->password = (char *) session->authen_data->data;
+	    session->authen_data->data = NULL;
+	} else {
+	    session->password = (char *) session->authen_data->msg;
+	    session->authen_data->msg = NULL;
+	}
+	if (password_requirements_failed(session, "pap login"))
+	    return;
     }
-    if (password_requirements_failed(session, "pap login"))
-	return;
 
     lookup_and_set_user(session);
     if (query_mavis_info_pap(session, do_pap))
