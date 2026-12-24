@@ -316,6 +316,18 @@ class LegacyRequests(unittest.TestCase):
         self.assertRegex(answer, r"(?m)^COMMENT +group list incomplete$", out)
         self.assertNotRegex(answer, r"(?m)^GIDS ", out)
 
+    def test_no_password_change_when_the_group_list_does_not_fit(self):
+        """CHPW: the PAM back-ends check the group list before PAM changes the password."""
+        mount_many_groups(self)
+        for backend in (PAMMAVIS_LEGACY, PAMMAVIS):
+            if os.path.exists(backend):
+                with self.subTest(os.path.basename(backend)):
+                    if os.path.exists(CHANGED_OK):
+                        os.unlink(CHANGED_OK)
+                    result, pairs, verdict = self.answer("49 CHPW\n8 old\n50 new\n", "NFD", backend)
+                    self.assertEqual((result, pairs.get("17"), verdict), ("NAK", "group list incomplete", "=0"))
+                    self.assertFalse(os.path.exists(CHANGED_OK), "PAM changed the password")
+
     def test_group_lookup_error(self):
         """The PAM back-ends answer FAIL when getgrouplist() fails."""
         cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
