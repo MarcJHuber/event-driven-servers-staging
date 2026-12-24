@@ -1577,14 +1577,13 @@ SPLICE_LEN = 0x5EED     # finds the splice() of PipeMutex in /proc/<tid>/syscall
 
 def real_root():
     """True for the root of the initial user namespace, which reads /proc/<pid>/fd of a process in its exit."""
-    if not LINUX:   # the TcpFds decorators call it when the module loads, also where the class skips
+    if os.geteuid() != 0:   # also in a user namespace without a map, where uid_map is empty
         return False
     try:
         with open("/proc/self/uid_map") as f:
-            inside, outside = f.readline().split()[:2]
-    except FileNotFoundError:   # a kernel without CONFIG_USER_NS has only the initial user namespace
-        inside, outside = "0", "0"
-    return os.geteuid() == 0 and (inside, outside) == ("0", "0")
+            return f.read().split() == ["0", "0", "4294967295"]
+    except FileNotFoundError:   # no user namespaces (BSD, Linux without CONFIG_USER_NS): root is in the only one
+        return True
 
 
 class PipeMutex:
@@ -1729,41 +1728,61 @@ class TcpFds(unittest.TestCase):
                 self.assertEqual(child.wait(10), -signal.SIGKILL)
 
 
-# loads every test module of the directory argv[1] and writes the load errors
+# loads every test module of the directory argv[1], writes the load errors, then the value of real_root()
 LOAD_ALL_MODULES = """
 import sys, unittest
 loader = unittest.TestLoader()
 loader.discover(sys.argv[1])
 sys.stdout.write("".join(loader.errors))
-sys.exit(1 if loader.errors else 0)
+if loader.errors:
+    sys.exit(1)
+import test_harness
+print("real_root=%s" % test_harness.real_root())
 """
 
 
-class LoadWithoutProc(unittest.TestCase):
-    """The test modules load where /proc has not all Linux files: on FreeBSD and OpenBSD, or without CONFIG_USER_NS."""
+class ModuleLoad(unittest.TestCase):
+    """The test modules load, and real_root() is correct, where /proc has not all Linux files or uid_map is empty.
 
-    def load_with(self, proc):
-        """Load all test modules in a user and mount namespace with a tmpfs on /proc that holds the dirs proc."""
-        tactest.skip_without_namespace(self)
-        setup = "mount -t tmpfs none /proc" + "".join(" && mkdir -p /proc/%s" % d for d in proc)
-        tests = os.path.dirname(os.path.abspath(__file__))
-        p = subprocess.run(tactest.UNSHARE + ["sh", "-c", setup + ' && exec "$@"', "sh",
-                                              sys.executable, "-c", LOAD_ALL_MODULES, tests],
-                           env={**os.environ, "TACTEST_PREFIX": daemon.prefix()}, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300, check=False)
-        self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
+    The TcpFds decorators call real_root() when the module loads, also where the class skips.
+    """
+
+    def load_in(self, unshare, proc=None):
+        """real_root() after all test modules load in the namespaces of unshare, with a tmpfs on /proc that holds the
+        dirs proc (None: the /proc of the namespace)."""
+        tactest.skip_without_namespace(self, unshare)
+        command = [sys.executable, "-c", LOAD_ALL_MODULES, os.path.dirname(os.path.abspath(__file__))]
+        if proc is not None:
+            setup = "mount -t tmpfs none /proc" + "".join(" && mkdir -p /proc/%s" % d for d in proc)
+            command = ["sh", "-c", setup + ' && exec "$@"', "sh"] + command
+        p = subprocess.run(unshare + command, env={**os.environ, "TACTEST_PREFIX": daemon.prefix()},
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300,
+                           check=False)
+        out = p.stdout.decode("utf-8", "replace")
+        self.assertEqual(p.returncode, 0, out)
+        return out.splitlines()[-1]
 
     @unittest.skipUnless(LINUX and shutil.which("unshare") and shutil.which("mount"),
                          "a user and mount namespace (Linux, unshare, mount)")
-    def test_modules_load_with_an_empty_proc(self):
-        """LINUX is false, as on FreeBSD and OpenBSD."""
-        self.load_with([])
+    def test_empty_proc(self):
+        """LINUX is false, as on FreeBSD and OpenBSD: no user namespaces, so root is the root of the only one."""
+        self.assertEqual(self.load_in(tactest.UNSHARE, []), "real_root=True")
 
     @unittest.skipUnless(LINUX and shutil.which("unshare") and shutil.which("mount"),
                          "a user and mount namespace (Linux, unshare, mount)")
-    def test_modules_load_without_uid_map(self):
+    def test_no_uid_map(self):
         """LINUX is true, and /proc/self/uid_map is absent, as on a kernel without CONFIG_USER_NS."""
-        self.load_with(["self/task"])
+        self.assertEqual(self.load_in(tactest.UNSHARE, ["self/task"]), "real_root=True")
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user namespace (Linux, unshare)")
+    def test_empty_uid_map(self):
+        """A user namespace without a map: uid_map is empty, and the euid is the overflow uid."""
+        self.assertEqual(self.load_in(["unshare", "--user"]), "real_root=False")
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user namespace (Linux, unshare)")
+    def test_root_of_a_child_namespace(self):
+        """uid 0 of a child namespace is not the root of the initial one, also where it maps to uid 0."""
+        self.assertEqual(self.load_in(tactest.UNSHARE), "real_root=False")
 
 
 @unittest.skipUnless(LINUX, "process state from /proc")
