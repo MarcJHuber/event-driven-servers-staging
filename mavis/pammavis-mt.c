@@ -24,7 +24,7 @@
 #else
 #include <pam/pam_appl.h>
 #endif
-#include "groups.h"
+#include "syscred.h"
 #include "misc/version.h"
 
 static char *service = "mavis";
@@ -80,7 +80,14 @@ static int pam_conv(int num_msg, PAM_CONV_ARG2_TYPE ** msg, struct pam_response 
     return PAM_SUCCESS;
 }
 
-static int check_auth(char *user, char *pass, int chpass, const char **pamerr)
+static char *pam_user_copy(pam_handle_t *ph)
+{
+    const void *item = NULL;
+    return pam_get_item(ph, PAM_USER, (void *) &item) == PAM_SUCCESS && item ? Xstrdup((char *) item) : NULL;
+}
+
+// pam_user: copies of PAM_USER after each step (a PAM module can change it)
+static int check_auth(char *user, char *pass, int chpass, const char **pamerr, struct syscred_pam *pam_user)
 {
     struct pam_conv pc = { 0 };
     struct appdata ad;
@@ -88,20 +95,27 @@ static int check_auth(char *user, char *pass, int chpass, const char **pamerr)
     int res;
 
     ad.user = user, ad.pass = pass;
+    *pamerr = NULL;		// no text of an earlier call
+    syscred_pam_free(pam_user);
 
     pc.conv = &pam_conv;
     pc.appdata_ptr = &ad;
 
     res = pam_start(service, user, &pc, &ph);
 
-    if (res != PAM_SUCCESS)
+    if (res != PAM_SUCCESS) {
+	*pamerr = "pam_start() failed";
 	return res;
+    }
 
     res = chpass ? pam_chauthtok(ph, PAM_SILENT) : pam_authenticate(ph, PAM_SILENT);
+    pam_user->name[pam_user->steps++] = pam_user_copy(ph);
 
     /* check whether user account is to be considered healthy */
-    if (res == PAM_SUCCESS)
+    if (res == PAM_SUCCESS) {
 	res = pam_acct_mgmt(ph, PAM_SILENT);
+	pam_user->name[pam_user->steps++] = pam_user_copy(ph);
+    }
 
     *pamerr = pam_strerror(ph, res);
 
@@ -137,42 +151,80 @@ static void av_write(av_ctx * ac, uint32_t result)
     av_free(ac);
 }
 
+// the size of GIDS with the NUL; the manual names it
+#define GIDS_LEN 4096
+// getgrouplist() of one thread at a time
+static pthread_mutex_t mutex_groups = PTHREAD_MUTEX_INITIALIZER;
+
+struct job {
+    av_ctx *ac;
+    struct syscred cred;	// read before PAM
+};
+
+static enum syscred_status get_groups(struct syscred *c)
+{
+    pthread_mutex_lock(&mutex_groups);
+    enum syscred_status status = syscred_groups(c, GIDS_LEN);
+    pthread_mutex_unlock(&mutex_groups);
+    return status;
+}
+
 static void *run_thread(void *arg)
 {
-    av_ctx *ac = (av_ctx *) arg;
+    struct job *job = (struct job *) arg;
+    av_ctx *ac = job->ac;
     const char *pamerr = NULL;
+    struct syscred_pam pam_user = { 0 };
     char *user = av_get(ac, AV_A_USER);
     char *pass = av_get(ac, AV_A_PASSWORD);
-    int res = check_auth(user, pass, 0, &pamerr);
+    char *cap = av_get(ac, AV_A_CALLER_CAP);
+    int chpw = !strcmp(av_get(ac, AV_A_TACTYPE), AV_V_TACTYPE_CHPW);
+    int res = check_auth(user, pass, 0, &pamerr, &pam_user);
+    int mustchange = res == PAM_AUTHTOK_EXPIRED && !chpw && cap && strstr(cap, ":chpw:");
 
-    if ((res == PAM_SUCCESS || res == PAM_AUTHTOK_EXPIRED) && !strcmp(av_get(ac, AV_A_TACTYPE), AV_V_TACTYPE_CHPW)) {
-	pass = av_get(ac, AV_A_PASSWORD_NEW);
-	res = check_auth(user, pass, 1, &pamerr);
+    if (res == PAM_SUCCESS || mustchange || (res == PAM_AUTHTOK_EXPIRED && chpw)) {
+	// the entry of the user that PAM accepted, and its groups, before a password change
+	enum syscred_status status = syscred_recheck(user, &job->cred);
+	if (status == SYSCRED_OK)
+	    status = syscred_pam_user(&pam_user, user, &job->cred);
+	if (status == SYSCRED_OK)
+	    status = get_groups(&job->cred);
+	syscred_pam_free(&pam_user);
+	if (status != SYSCRED_OK) {
+	    av_write(ac, syscred_refuse(ac, &job->cred, status));
+	    goto done;
+	}
+	if (chpw) {
+	    pass = av_get(ac, AV_A_PASSWORD_NEW);
+	    res = check_auth(user, pass, 1, &pamerr, &pam_user);
+	    if (res == PAM_SUCCESS && (status = syscred_pam_user(&pam_user, user, &job->cred)) != SYSCRED_OK) {
+		av_write(ac, syscred_refuse(ac, &job->cred, status));
+		goto done;
+	    }
+	}
     }
 
-    switch (res) {
-    case PAM_SUCCESS:
+    if (res == PAM_SUCCESS) {
+	syscred_accept(ac, &job->cred);
 	av_set(ac, AV_A_DBPASSWORD, pass);
 	// PAM checks each password: the daemon must not keep a hash of it
 	av_set(ac, AV_A_PASSWORD_ONESHOT, "1");
 	av_set(ac, AV_A_RESULT, AV_V_RESULT_OK);
-	break;
-    case PAM_AUTHTOK_EXPIRED:
-	{
-	    char *cap = av_get(ac, AV_A_CALLER_CAP);
-	    if (cap && strstr(cap, ":chpw:")) {
-		av_set(ac, AV_A_PASSWORD_MUSTCHANGE, "1");
-		av_set(ac, AV_A_RESULT, AV_V_RESULT_OK);
-		break;
-	    }
-	}
-    default:
+    } else if (mustchange) {
+	syscred_accept(ac, &job->cred);
+	av_set(ac, AV_A_PASSWORD_MUSTCHANGE, "1");
+	av_set(ac, AV_A_RESULT, AV_V_RESULT_OK);
+    } else {
+	syscred_unset(ac);
 	if (pamerr)
 	    av_set(ac, AV_A_COMMENT, (char *) pamerr);
 	av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
-	break;
     }
     av_write(ac, MAVIS_FINAL);
+  done:
+    syscred_pam_free(&pam_user);
+    syscred_free(&job->cred);
+    free(job);
     return NULL;
 }
 
@@ -323,61 +375,61 @@ int main(int argc, char **argv)
 	    fprintf(stderr, "User not set\n");
 	    exit(-1);
 	}
-	struct passwd *pw = NULL;
-	char gids[4096];
+	struct job *job = Xcalloc(1, sizeof(struct job));
+	enum syscred_status status;
 	char *tactype = av_get(ac, AV_A_TACTYPE);
+	job->ac = ac;
 	if (!tactype) {
 	    av_write(ac, MAVIS_DOWN);
 	} else if (strcmp(tactype, AV_V_TACTYPE_AUTH) && strcmp(tactype, AV_V_TACTYPE_CHPW) && strcmp(tactype, AV_V_TACTYPE_INFO)) {
 	    // this program checks only AUTH and CHPW and answers INFO: the next module, if any, decides; the result stays
 	    av_write(ac, MAVIS_DOWN);
-	} else if (!(pw = getpwnam(user))) {
-	    av_write(ac, MAVIS_DOWN);
-	} else if (!av_get(ac, AV_A_PASSWORD) && !strcmp(tactype, AV_V_TACTYPE_AUTH)) {
+	} else if ((status = syscred_passwd(user, &job->cred)) != SYSCRED_OK) {
+	    av_write(ac, syscred_refuse(ac, &job->cred, status));
+	} else if ((!av_get(ac, AV_A_PASSWORD) && !strcmp(tactype, AV_V_TACTYPE_AUTH))
+		   || ((!av_get(ac, AV_A_PASSWORD) || !av_get(ac, AV_A_PASSWORD_NEW)) && !strcmp(tactype, AV_V_TACTYPE_CHPW))) {
+	    syscred_unset(ac);
 	    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
 	    av_write(ac, MAVIS_FINAL);
-	} else if ((!av_get(ac, AV_A_PASSWORD) || !av_get(ac, AV_A_PASSWORD_NEW)) && !strcmp(tactype, AV_V_TACTYPE_CHPW)) {
-	    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
-	    av_write(ac, MAVIS_FINAL);
-	} else if (!groups_getlist(pw->pw_name, pw->pw_gid, gids, sizeof(gids))) {
-	    av_unset(ac, AV_A_GIDS);
-	    av_set(ac, AV_A_COMMENT, GROUPS_INCOMPLETE);
-	    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
-	    av_write(ac, MAVIS_FINAL);
-	} else {
-	    av_setf(ac, AV_A_UID, "%lu", (u_long) pw->pw_uid);
-	    av_setf(ac, AV_A_GID, "%lu", (u_long) pw->pw_gid);
-	    av_set(ac, AV_A_GIDS, gids);
-	    if (pw->pw_dir)
-		av_set(ac, AV_A_HOME, pw->pw_dir);
-	    if (pw->pw_shell)
-		av_set(ac, AV_A_SHELL, pw->pw_shell);
-
-	    if (!strcmp(tactype, AV_V_TACTYPE_INFO)) {
+	} else if (!strcmp(tactype, AV_V_TACTYPE_INFO)) {
+	    if ((status = get_groups(&job->cred)) != SYSCRED_OK)
+		av_write(ac, syscred_refuse(ac, &job->cred, status));
+	    else {
+		syscred_accept(ac, &job->cred);
 		av_set(ac, AV_A_RESULT, AV_V_RESULT_OK);
 		av_write(ac, MAVIS_FINAL);
-	    } else if (is_mt == TRISTATE_YES) {
-		pthread_t thread;
-		pthread_attr_t thread_attr;
-		pthread_attr_init(&thread_attr);
-		char *fname = "pthread_create";
-		int res = pthread_attr_setdetachstate(&thread_attr, PTHREAD_CREATE_DETACHED);
-		if (res)
+	    }
+	} else if (is_mt == TRISTATE_YES) {
+	    pthread_t thread;
+	    pthread_attr_t thread_attr;
+	    char *fname = "pthread_attr_init";
+	    int res = pthread_attr_init(&thread_attr);
+	    if (!res) {
+		fname = "pthread_create";
+		if ((res = pthread_attr_setdetachstate(&thread_attr, PTHREAD_CREATE_DETACHED)))
 		    fname = "pthread_attr_setdetachstate";
 		else if ((res = mavis_mt_raise_stack(&thread_attr)))
 		    fname = "mavis_mt_raise_stack";
 		else
-		    res = pthread_create(&thread, &thread_attr, run_thread, ac);
-		if (res) {
-		    char *err = strerror(res);
-		    av_setf(ac, AV_A_COMMENT, "%s(): %s%s[%d]", fname, err ? err : "", err ? " " : "", res);
-		    fprintf(stderr, "%s\n", av_get(ac, AV_A_COMMENT));
-		    av_set(ac, AV_A_RESULT, AV_V_RESULT_ERROR);
-		    av_write(ac, MAVIS_FINAL);
-		}
-	    } else {
-		run_thread(ac);
+		    res = pthread_create(&thread, &thread_attr, run_thread, job);
+		pthread_attr_destroy(&thread_attr);
 	    }
+	    if (res) {
+		char *err = strerror(res);
+		syscred_unset(ac);
+		av_setf(ac, AV_A_COMMENT, "%s(): %s%s[%d]", fname, err ? err : "", err ? " " : "", res);
+		fprintf(stderr, "%s\n", av_get(ac, AV_A_COMMENT));
+		av_set(ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+		av_write(ac, MAVIS_FINAL);
+	    } else
+		job = NULL;	// the thread frees it
+	} else {
+	    run_thread(job);
+	    job = NULL;
+	}
+	if (job) {
+	    syscred_free(&job->cred);
+	    free(job);
 	}
     }
     exit(EX_OK);

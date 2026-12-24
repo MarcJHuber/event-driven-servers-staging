@@ -1074,6 +1074,18 @@ cache expire FTP = 0</screen>
         using the <emphasis>external</emphasis> module in conjunction with the
         <literal>pammavis</literal> program, giving you parallelism and a lot
         more flexibility for free.</para>
+        <para>A final answer of <literal>pammavis</literal> or
+        <literal>pammavis-mt</literal> has no <literal>ROOT</literal>
+        attribute, also when the request has one.
+        <literal>pammavis-mt</literal> does not answer FTP requests: they
+        have no <literal>TACTYPE</literal> attribute, and
+        <literal>pammavis-mt</literal> gives such a request to the next
+        module. For FTP through
+        <literal>pammavis</literal>, set <literal>ROOT</literal> after the
+        answer, for example with
+        <literal>script out { if ($RESULT == ACK &amp;&amp; undef($ROOT)) set $ROOT = "/" }</literal>
+        in the <emphasis>external</emphasis> module block. This keeps the
+        <literal>ROOT</literal> of a later module.</para>
         <para>PAMs that perform queries other than the standard
         username/password aren't supported.</para>
         <para>The module calls PAM with the effective user ID root. If the module cannot change to root, it answers <literal>ERR</literal> and sends the request to the next module. But if the first ID change fails with <literal>EPERM</literal> or <literal>EINVAL</literal> and the real and the effective user ID are not 0, the module does not change the IDs: it calls PAM with the IDs of the daemon, and the process logs this once. This is normally the case for a daemon that does not run as root and has no capability to change IDs, or that runs in a user namespace without these IDs. If the module cannot change back to the earlier IDs, the process ends.</para>
@@ -1083,6 +1095,75 @@ cache expire FTP = 0</screen>
         <literal>pammavis-mt</literal>), the answer is
         <literal>NAK</literal> (a failure, not a back-end error) with the
         comment <literal>group list incomplete</literal>.</para>
+        <para>The module, <literal>pammavis</literal> and
+        <literal>pammavis-mt</literal> read the passwd entry of the user
+        before PAM checks the password, and again after PAM accepts it.
+        Then they read the group list. For a password change, they do this
+        before the change. The module answers only FTP requests. For an
+        <literal>INFO</literal> request, <literal>pammavis</literal> and
+        <literal>pammavis-mt</literal> have no PAM step: they read the
+        passwd entry and the group list only. A final
+        answer has the <literal>UID</literal>, <literal>GID</literal>,
+        <literal>GIDS</literal>, <literal>HOME</literal> and
+        <literal>SHELL</literal> attributes (and <literal>ROOT</literal>
+        from the module) only when it accepts the user. Each other final
+        answer has none of them, also none from the request. When a program
+        or the module gives the request to the next MAVIS module (a DOWN
+        answer), the request does not change. An <literal>action</literal>
+        setting that continues after an <literal>ERR</literal> answer gives
+        the changed request to the next module. The answers are:</para>
+        <itemizedlist>
+          <listitem>
+            <para>No passwd entry before PAM: a DOWN answer. The next MAVIS
+            module decides, unless an <literal>action</literal> setting
+            changes this. The lookup errors <literal>ENOENT</literal>,
+            <literal>ESRCH</literal>, <literal>EBADF</literal> and
+            <literal>EPERM</literal> also count as no passwd entry, before and
+            after PAM.</para>
+          </listitem>
+          <listitem>
+            <para>The passwd entry is gone after PAM, or it has a different
+            uid or name: <literal>NAK</literal> with the comment
+            <literal>passwd entry changed</literal>.</para>
+          </listitem>
+          <listitem>
+            <para>A PAM module changes the user name
+            (<literal>PAM_USER</literal>), and the new name does not give the
+            same passwd entry (name and uid): <literal>NAK</literal> with the
+            comment <literal>PAM user changed</literal>. A different spelling
+            that gives the same entry is accepted. This check applies when
+            PAM accepts the password, and when PAM reports an expired password
+            for an <literal>AUTH</literal> request that can start the change
+            dialog, or for the old password of a password change. After the
+            change, the check applies only when the change and the account
+            check succeed. For each other PAM result, the answer is the PAM
+            refusal (<literal>NAK</literal>). One exception: when the
+            authentication of <literal>pammavis</literal> gives
+            <literal>PAM_USER_UNKNOWN</literal>, the answer is DOWN.
+            <literal>pammavis-mt</literal> and the module answer
+            <literal>NAK</literal>, and so do both programs for
+            <literal>PAM_USER_UNKNOWN</literal> in the password change. When a
+            PAM module changes
+            the name during the password change, the change is already done
+            when this answer comes.</para>
+          </listitem>
+          <listitem>
+            <para>The passwd database gives an error:
+            <literal>ERR</literal> (a back-end error), with the comment
+            <literal>getpwnam_r(): error</literal> and the error number. An
+            error that can come from the user name or from one entry
+            (<literal>EINVAL</literal>, <literal>ENAMETOOLONG</literal>,
+            <literal>EOVERFLOW</literal>) is <literal>NAK</literal> with the
+            comment <literal>passwd lookup failed</literal>. A passwd entry
+            larger than 1 MiB is <literal>NAK</literal> with the comment
+            <literal>passwd entry too large</literal>.</para>
+          </listitem>
+        </itemizedlist>
+        <para>These are the answers of the module and the programs. When the
+        <literal>auth</literal> module is before the <literal>pam</literal>
+        module, it changes each <literal>NAK</literal> or
+        <literal>ERR</literal> answer of the <literal>pam</literal> module to
+        <literal>NFD</literal>. The FTP login fails also then.</para>
         <para>Please take care not to use PAM modules with login delays
         enabled. E.g., for the <literal>pam_unix</literal> module, configure
         your PAM subsystem to use the <literal>nodelay</literal> (or whatever

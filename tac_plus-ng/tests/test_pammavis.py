@@ -790,9 +790,9 @@ class LegacyRequests(unittest.TestCase):
             self.assertEqual((result, pairs.get("36"), verdict), ("ACK", password, "=0"))
 
     def test_attribute_number_out_of_range(self):
-        """pammavis: a number out of the attribute range is no GIDS line."""
+        """pammavis: a number out of the attribute range is no GIDS line, and the answer drops it."""
         result, pairs, verdict = self.answer("49 INFO\n24 99\n4294967320 other\n", "ACK", user="nosuchuser")
-        self.assertEqual((result, pairs.get("24"), pairs.get("4294967320"), verdict), ("ACK", "99", "other", "=16"))
+        self.assertEqual((result, pairs.get("24"), pairs.get("4294967320"), verdict), ("ACK", "99", None, "=16"))
 
     def test_malformed_line_is_a_protocol_violation(self):
         """pammavis: a request line with a NUL byte, or without a space after the number, gets no answer."""
@@ -800,7 +800,7 @@ class LegacyRequests(unittest.TestCase):
             with self.subTest(line=line):
                 p = subprocess.run([PAMMAVIS_LEGACY, "-s", SERVICE_OK], capture_output=True, timeout=30, check=False,
                                    env=sanitizer_env(), input=b"0 TACPLUS\n4 root\n49 INFO\n24 99\n" + line + b"6 NFD\n=\n")
-                self.assertEqual((p.returncode, p.stdout), (255, b"0 TACPLUS\n4 root\n49 INFO\n"))
+                self.assertEqual((p.returncode, p.stdout), (255, b""))     # the answer comes after the whole request
                 self.assertIn(b"Protocol violation", p.stderr)
 
     def test_group_lookup_error(self):

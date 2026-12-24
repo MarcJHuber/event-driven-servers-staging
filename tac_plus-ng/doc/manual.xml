@@ -5728,6 +5728,13 @@ id = tac_plus {
       <para><literal>pammavis</literal> and <literal>pammavis-mt</literal> check passwords and change them. They do
         not check CHAP, MS-CHAP or MFA requests. They give them to the next MAVIS module and keep the result
         of an earlier module. If no module checks them, the login fails.</para>
+      <para>A final answer of <literal>pammavis</literal> or <literal>pammavis-mt</literal> has the
+        <literal>UID</literal>, <literal>GID</literal>, <literal>GIDS</literal>, <literal>HOME</literal> and
+        <literal>SHELL</literal> attributes only when it accepts the user. After PAM accepts the password, they
+        read the passwd entry again, check that PAM did not change the user name to another account, then read
+        the group list. They do this before a password change. For an
+        <literal>INFO</literal> request, they read the passwd entry and the group list without PAM. The MAVIS
+        manual gives the details.</para>
     </section>
     <section>
       <title>System Password Backends</title>
