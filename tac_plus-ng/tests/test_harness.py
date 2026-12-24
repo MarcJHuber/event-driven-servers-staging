@@ -1740,6 +1740,8 @@ class ModuleLoad(unittest.TestCase):
 
     @unittest.skipUnless(LINUX and shutil.which("unshare") and shutil.which("mount"),
                          "a user and mount namespace (Linux, unshare, mount)")
+    @unittest.skipIf("address" in daemon.sanitizers("tac_plus-ng"),
+                     "the modules run tac_plus-ng when they load, and AddressSanitizer needs /proc")
     def test_tmpfs_proc(self):
         tactest.skip_without_namespace(self)
         for setup in ("mount -t tmpfs none /proc", "mount -t tmpfs none /proc && mkdir -p /proc/self/task"):
