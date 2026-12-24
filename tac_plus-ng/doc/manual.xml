@@ -1969,6 +1969,10 @@ Password: myusername mypassword
             <para><literal>enable</literal> [ <emphasis>level</emphasis> ]
                 <literal> = login</literal> needs to be set in the users'
                 profile for this option to take effect.</para>
+            <para>The daemon asks for this line one time, also when MAVIS
+                checks the password. The device script, a <literal>rewrite
+                user</literal> and the user lookup use the user name of the
+                line. A line without a user name fails.</para>
             <para>Default: <literal>augmented-enable =
                 deny</literal></para>
             <para><literal>augmented-enable</literal> will only take

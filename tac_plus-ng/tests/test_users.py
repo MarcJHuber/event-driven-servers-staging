@@ -262,6 +262,7 @@ EXPIRY = """
 """ % dict(soon=NOW + 3 * DAY, later=NOW + 30 * DAY, past=NOW - 60, tomorrow=NOW + DAY)
 
 EXPIRES = "This account will expire soon.\n"
+MINREQ = "Password doesn't meet minimum requirements.\n"
 
 
 class Expiry(DaemonTestCase):
@@ -511,10 +512,17 @@ class Enable(DaemonTestCase):
         results = parallel(lambda password, source: self.enable(password, "$enable$", source).status_name, cases)
         self.assertEqual(results, ["PASS", "FAIL", "FAIL", "FAIL"])
 
+    def test_augmented_enable_denied_message(self):
+        """A failed augmented enable sends the message of the other enable requests."""
+        for line in ("login wrong", "levels loginpw", "loginpw"):
+            with self.subTest(line=line):
+                r = self.enable(line, "$enable$", "127.0.0.52")
+                self.assertEqual((r.statuses, r.server_msg), (["GETPASS", "FAIL"], "Permission denied."), r)
+
 
 @needs_loopback_net
 class AugmentedEnableDeviceScript(DaemonTestCase):
-    """Augmented enable clears the user name "$enable$"; a device script must see an empty user, also with PCRE2."""
+    """Augmented enable clears the user name "$enable$"; a device script must not see it, also with PCRE2."""
 
     CONFIG = ENABLE.replace("augmented-enable = permit", "augmented-enable = permit\n\t\tscript { if (user =~ /enable/) deny }")
 
@@ -522,6 +530,37 @@ class AugmentedEnableDeviceScript(DaemonTestCase):
         self.assertIn("/enable/", self.CONFIG)
         r = self.connect(source="127.0.0.52").enable("login loginpw", user="$enable$")
         self.assertEqual(r.statuses, ["GETPASS", "PASS"], r)
+
+
+@needs_loopback_net
+class AugmentedEnablePasswordAcl(DaemonTestCase):
+    """The password ACL of augmented enable runs after the device script, so it sees a label of the script."""
+
+    CONFIG = ('\tacl strictpw { if ("$${label}" == strict && password =~ /^......./) permit deny }\n'
+              "\tpassword acl = strictpw\n") + ENABLE.replace(
+        "augmented-enable = permit", "augmented-enable = permit\n\t\tscript { label = strict }")
+
+    def test_label_of_the_device_script(self):
+        for line, status, msg in (("login loginpw", "PASS", ""), ("login short", "FAIL", MINREQ)):
+            with self.subTest(line=line):
+                r = self.connect(source="127.0.0.52").enable(line, user="$enable$")
+                self.assertEqual((r.statuses, r.server_msg), (["GETPASS", status], msg), r)
+
+
+@needs_loopback_net
+class AugmentedEnableRewrite(DaemonTestCase):
+    """A "rewrite user" of the device script applies to the user name of the line (doc: "Rewriting User Names")."""
+
+    CONFIG = """
+	rewrite tenant { rewrite /^.*$$/ cust1-$$0 }
+	user cust1-login { password login = clear tenantpw enable = login }
+""" + ENABLE.replace("augmented-enable = permit", "augmented-enable = permit\n\t\tscript { rewrite user = tenant }")
+
+    def test_rewrite_of_the_user_of_the_line(self):
+        for line, status in (("login tenantpw", "PASS"), ("login loginpw", "FAIL")):
+            with self.subTest(line=line):
+                self.assertEqual(self.connect(source="127.0.0.52").enable(line, user="$enable$").statuses, ["GETPASS", status])
+        self.wait_log("authentication", "\tcust1-login\ttty0\t127.0.0.1\tenable login succeeded")
 
 
 ATTRIBUTES = """
