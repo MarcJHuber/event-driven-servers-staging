@@ -25,10 +25,25 @@ static void md_md5_update(struct context *ctx, u_char * s, size_t len)
     myMD5Update(&ctx->checksum.md5context, s, len);
 }
 
+static void checksum_free(struct context *ctx __attribute__((unused)))
+{
+#ifdef WITH_SSL
+    if (ctx->mdctx) {
+#if OPENSSL_VERSION_NUMBER < 0x10100000
+	EVP_MD_CTX_destroy(ctx->mdctx);
+#else
+	EVP_MD_CTX_free(ctx->mdctx);
+#endif
+	ctx->mdctx = NULL;
+    }
+#endif
+}
+
 #ifdef WITH_SSL
 static void md_evp_update(struct context *ctx, u_char * s, size_t len)
 {
-    EVP_DigestUpdate(ctx->mdctx, s, len);
+    if (ctx->mdctx && !EVP_DigestUpdate(ctx->mdctx, s, len))
+	checksum_free(ctx);	// md_evp_final() then fails
 }
 #endif
 
@@ -52,9 +67,10 @@ static char *md_md5_final(struct context *ctx)
 static char *md_evp_final(struct context *ctx)
 {
     static char d[2 * EVP_MAX_MD_SIZE + 1];
-    u_int md_len;
+    u_int md_len = 0;
     u_char md[EVP_MAX_MD_SIZE];
-    EVP_DigestFinal(ctx->mdctx, md, &md_len);
+    if (!ctx->mdctx || !EVP_DigestFinal(ctx->mdctx, md, &md_len))
+	return NULL;
     tohex((u_char *) md, md_len, d);
     return d;
 }
@@ -70,20 +86,6 @@ static void md_md5_init(struct context *ctx)
     myMD5Init(&ctx->checksum.md5context);
 }
 
-static void checksum_free(struct context *ctx __attribute__((unused)))
-{
-#ifdef WITH_SSL
-    if (ctx->mdctx) {
-#if OPENSSL_VERSION_NUMBER < 0x10100000
-	EVP_MD_CTX_destroy(ctx->mdctx);
-#else
-	EVP_MD_CTX_free(ctx->mdctx);
-#endif
-	ctx->mdctx = NULL;
-    }
-#endif
-}
-
 #ifdef WITH_SSL
 static void md_evp_init(struct context *ctx)
 {
@@ -94,8 +96,11 @@ static void md_evp_init(struct context *ctx)
 #else
     ctx->mdctx = EVP_MD_CTX_new();
 #endif
-    EVP_MD_CTX_init(ctx->mdctx);
-    EVP_DigestInit_ex(ctx->mdctx, m->md, NULL);
+    if (ctx->mdctx) {
+	EVP_MD_CTX_init(ctx->mdctx);
+	if (!EVP_DigestInit_ex(ctx->mdctx, m->md, NULL))
+	    checksum_free(ctx);
+    }
 }
 #endif
 
@@ -122,17 +127,20 @@ static void getchecksum(struct context *ctx)
     if (chunk_remaining(ctx))
 	io_sched_renew_proc(ctx->io, ctx, (void *) getchecksum);
     else {
-	if (!strcmp(m->ftp_name, "CRC32")) {
+	char *digest = m->final(ctx);
+	if (!digest)
+	    reply(ctx, MSG_451_Internal_error);
+	else if (!strcmp(m->ftp_name, "CRC32")) {
 	    if (ctx->md_hash) {
 		replyf(ctx, "213 %s %llu-%llu %s %s\r\n", m->ftp_name,
-		       (unsigned long long) ctx->io_offset_start, (unsigned long long) ctx->offset, m->final(ctx), ctx->filename + ctx->rootlen);
+		       (unsigned long long) ctx->io_offset_start, (unsigned long long) ctx->offset, digest, ctx->filename + ctx->rootlen);
 	    } else
-		replyf(ctx, "200 %s %llu %s\r\n", m->final(ctx), (unsigned long long) ctx->offset, ctx->filename + ctx->rootlen);
+		replyf(ctx, "200 %s %llu %s\r\n", digest, (unsigned long long) ctx->offset, ctx->filename + ctx->rootlen);
 	} else if (ctx->md_hash) {
 	    replyf(ctx, "213 %s %llu-%llu %s %s\r\n", m->ftp_name,
-		   (unsigned long long) ctx->io_offset_start, (unsigned long long) ctx->offset, m->final(ctx), ctx->filename + ctx->rootlen);
+		   (unsigned long long) ctx->io_offset_start, (unsigned long long) ctx->offset, digest, ctx->filename + ctx->rootlen);
 	} else
-	    replyf(ctx, "200 %s  %s\r\n", m->final(ctx), ctx->filename + ctx->rootlen);
+	    replyf(ctx, "200 %s  %s\r\n", digest, ctx->filename + ctx->rootlen);
       bye:
 	io_sched_pop(ctx->io, ctx);
 	ctx->offset = 0;
@@ -313,7 +321,13 @@ static char *openssl_md_name_to_ftp(char *in)
 
 static void openssl_md_add(const OBJ_NAME * name, void *m)
 {
-    char *s = openssl_md_name_to_ftp((char *) name->name);
+    char *s;
+#ifdef EVP_MD_FLAG_XOF
+    const EVP_MD *md = EVP_get_digestbyname(name->name);
+    if (md && (EVP_MD_flags(md) & EVP_MD_FLAG_XOF))	// SHAKE has no fixed digest length
+	return;
+#endif
+    s = openssl_md_name_to_ftp((char *) name->name);
     if (s)
 	md_method_add((struct md_method **) m, s, (char *) name->name, &md_evp_init, &md_evp_update, &md_evp_final);
 }
