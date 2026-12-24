@@ -70,6 +70,22 @@ class AuthCache(DaemonTestCase):
         self.assert_pap(d, [("apw", "PASS"), ("new", "FAIL")])
         self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"])
 
+    def test_cache_hit_needs_the_same_login_type(self):
+        """The daemon keeps the password for the type of the login (PAP or ASCII) that sent it."""
+        d, stub = self.start("\tmavis authcache\n")
+        for login in ("pap", "pap", "ascii_login", "ascii_login"):
+            with self.subTest(login=login), d.connect() as c:
+                self.assertEqual(getattr(c, login)("alice", "apw").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "AUTH"])
+
+    def test_static_user_is_not_cached(self):
+        """A static user with "password login = mavis" is not a user from the back-end: each login sends AUTH."""
+        d, stub = self.start("\tmavis authcache\n\tuser alice { password login = mavis }\n")
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "AUTH"])
+
     def test_default_keeps_no_password(self):
         """The control: without "mavis authcache" each login gets to the back-end."""
         d, stub = self.start()

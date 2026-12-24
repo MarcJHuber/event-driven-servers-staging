@@ -2171,15 +2171,19 @@ enable user acl = custom_enable_acl</screen>
               <literal>mavis authcache</literal>
             </para>
             <para>The daemon keeps the password of a MAVIS login for <literal>mavis cache timeout</literal>,
-                also when the back-end answer has <literal>PASSWORD_ONESHOT</literal>.
-                A login with the same password in the cache period then sends no <literal>AUTH</literal> request to
-                the back-end, and a wrong password fails without an <literal>AUTH</literal> request.
+                also when the <literal>AUTH</literal> or <literal>CHPW</literal> answer has
+                <literal>PASSWORD_ONESHOT</literal>.
+                This applies to a user from the back-end (<literal>user backend = mavis</literal>), not to a static user
+                with <literal>password login = mavis</literal>.
+                In the cache period, a login of that user of the same type (PAP or ASCII login) with the same password
+                then sends no <literal>AUTH</literal> request to the back-end, and a wrong password fails without an
+                <literal>AUTH</literal> request.
                 A second factor (<literal>mfa</literal>) still goes to the back-end.
+                In the cache period, an empty password at an ASCII login starts the password change dialog
+                (with <literal>login backend = mavis chpass</literal>).
                 <literal>mavis authcache</literal> does not apply to an <literal>INFO</literal> answer.
                 Thus, for a user from an <literal>INFO</literal> answer with <literal>PASSWORD_ONESHOT</literal>, an empty
                 password does not start the password change dialog.
-                In the cache period, an empty password at an ASCII login starts the password change dialog
-                (with <literal>login backend = mavis chpass</literal>).
                 Without <literal>mavis authcache</literal> (the default), the daemon keeps no password from an answer
                 with <literal>PASSWORD_ONESHOT</literal>.
                 A child realm uses the setting of its parent realm, unless it has <literal>mavis authcache</literal>
