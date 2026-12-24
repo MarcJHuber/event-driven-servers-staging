@@ -204,7 +204,8 @@ static void mavis_lookup_final(tac_session * session, av_ctx * avc)
     else
 	mr = ar;
 
-    session->mavisauth_res = 0;
+    // only an ACK permits an AUTH request: the cached password of another login type must not decide it
+    session->mavisauth_res = strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_AUTH) ? 0 : TAC_PLUS_AUTHEN_STATUS_FAIL;
 
     if ((t = av_get(avc, AV_A_TYPE)) && !strcmp(t, AV_V_TYPE_TACPLUS) &&
 	(t = av_get(avc, AV_A_USER)) && !strcmp(t, session->username) &&

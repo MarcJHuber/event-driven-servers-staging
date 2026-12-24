@@ -1919,6 +1919,75 @@ class MustChangeWithoutDialog(TacPlusTestCase):
             self.assertEqual(c.pap("alice", "new").status_name, "PASS")
 
 
+class RefusedAuthAfterACachedPassword(TacPlusTestCase):
+    """After a password is in the cache, a login of another type sends AUTH: only an ACK answer permits it.
+
+    The cached password of a PAP login also answered an ASCII login (and the reverse) that the back-end answered
+    NOTFOUND. The tac_plus-ng counterpart is RefusedAuthAfterACachedHash in test_mavis_authcache.py.
+    """
+
+    CONFIG = None
+
+    def daemon_and_stub(self, profile=None):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw", **({"profile": profile} if profile else {})}})
+        return d, stub
+
+    def assert_refused_after(self, first, second, result="NOTFOUND", profile=None):
+        d, stub = self.daemon_and_stub(profile)
+        with d.connect() as c:
+            self.assertEqual(first(c).status_name, "PASS")
+        stub.set(users={}, result={"AUTH": result})
+        with d.connect() as c:
+            self.assertEqual(second(c).status_name, "FAIL")
+        return [(e["type"], e["result"]) for e in stub.requests()]
+
+    def test_ascii_login_after_pap(self):
+        requests = self.assert_refused_after(lambda c: c.pap("alice", "apw"), lambda c: c.ascii_login("alice", "apw"))
+        self.assertEqual(requests, [("AUTH", "ACK"), ("AUTH", "NOTFOUND")])
+
+    def test_pap_after_ascii_login(self):
+        requests = self.assert_refused_after(lambda c: c.ascii_login("alice", "apw"), lambda c: c.pap("alice", "apw"))
+        self.assertEqual(requests, [("AUTH", "ACK"), ("AUTH", "NOTFOUND")])
+
+    def test_ascii_login_with_the_password_in_start_after_pap(self):
+        """The PAP-like ASCII login of IOS-XR (user and password in START)."""
+        requests = self.assert_refused_after(
+            lambda c: c.pap("alice", "apw"), lambda c: c.session().start(user="alice", data="apw", authen_type=AUTHEN_TYPE_ASCII))
+        self.assertEqual(requests, [("AUTH", "ACK"), ("AUTH", "NOTFOUND")])
+
+    def test_enable_after_pap(self):
+        """"enable = login" checks the login password, so it sends AUTH after a PAP login."""
+        requests = self.assert_refused_after(lambda c: c.pap("alice", "apw"), lambda c: c.enable("apw", user="alice"),
+                                             profile="{ enable = login }")
+        self.assertEqual(requests, [("AUTH", "ACK"), ("AUTH", "NOTFOUND")])
+
+    def test_an_answer_with_no_result(self):
+        """The back-end gives the request on with no result: the end of the module chain has no answer either."""
+        requests = self.assert_refused_after(lambda c: c.pap("alice", "apw"), lambda c: c.ascii_login("alice", "apw"),
+                                             result="DOWN")
+        self.assertEqual(requests, [("AUTH", "ACK"), ("AUTH", "DOWN")])
+
+    def test_ascii_login_after_pap_with_a_nak(self):
+        """The control: a NAK answer already failed the login."""
+        d, stub = self.daemon_and_stub()
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        stub.set(users={"alice": {"password": "new"}})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("AUTH", "NAK")])
+
+    def test_a_second_pap_login_uses_the_cache(self):
+        """The control: a login of the same type uses the cached password and sends no request."""
+        d, stub = self.daemon_and_stub()
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK")])
+
+
 def crypt_md5(test, password):
     """An MD5-crypt hash from the crypt() of Perl (the crypt module of Python is gone in 3.13)."""
     salt = "$1$tactest$"
