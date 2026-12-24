@@ -89,8 +89,10 @@ static void mavis_switch(tac_session * session, av_ctx * avc, int result)
     }
 }
 
-static void mavis_callback(tac_session * session)
+// libmavis calls it as void (*)(void *)
+static void mavis_callback(void *ctx)
 {
+    tac_session *session = ctx;
     av_ctx *avc = NULL;
     int rc = mavis_recv(session->mavis_realm->mcx, &avc, session);
     mavis_switch(session, avc, rc);
