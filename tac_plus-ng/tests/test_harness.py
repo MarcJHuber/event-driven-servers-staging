@@ -245,6 +245,28 @@ class Harness(DaemonTestCase):
         second.check()
         self.assertEqual(detect.Baseline(d, since=second).marker(), [], "reported twice")
 
+    @unittest.skipUnless(LINUX, "worker discovery needs /proc")
+    def test_harness_finds_the_workers_of_a_program_that_is_a_link(self):
+        """sbin/<program> links to a file of another name: spawnd execs the link, so the workers have its name."""
+        real = daemon.binary(self.PROGRAM)
+        top = daemon.scratch_dir("link-prefix")
+        self.addCleanup(shutil.rmtree, top)
+        os.makedirs(os.path.join(top, "prefix", "sbin"))
+        os.makedirs(os.path.join(top, "other"))
+        for name in os.listdir(daemon.prefix()):
+            if name != "sbin":
+                os.symlink(os.path.join(daemon.prefix(), name), os.path.join(top, "prefix", name))
+        for name in os.listdir(os.path.dirname(real)):
+            os.symlink(os.path.join(os.path.dirname(real), name), os.path.join(top, "prefix", "sbin", name))
+        os.unlink(os.path.join(top, "prefix", "sbin", self.PROGRAM))
+        shutil.copy2(real, os.path.join(top, "other", "other-name"))
+        os.symlink(os.path.join(top, "other", "other-name"), os.path.join(top, "prefix", "sbin", self.PROGRAM))
+        env = mock.patch.dict(os.environ, {"TACTEST_PREFIX": os.path.join(top, "prefix")})
+        env.start()
+        self.addCleanup(env.stop)
+        d = self.start()
+        self.assertEqual(len(d.workers()), 1, d.descendants())
+
     @unittest.skipUnless(LINUX, "process discovery needs /proc")
     def test_harness_descendants_without_children_files(self):
         """Without children files (no CONFIG_PROC_CHILDREN), descendants() reads all of /proc once and finds the same tree."""
@@ -1534,6 +1556,217 @@ class Children(unittest.TestCase):
         with mock.patch.object(daemon.os, "listdir", denied):
             found = daemon.children(os.getpid())
         self.assertIn(child.pid, found)
+
+
+# clears its dumpable flag (prctl(PR_SET_DUMPABLE, 0)) for each line it reads, then writes "x" ("e" if the flag stays
+# set); it listens on a TCP port
+NOT_DUMPABLE_ON_REQUEST = """
+import ctypes, socket, sys
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen()
+sys.stdout.write("x")
+sys.stdout.flush()
+libc = ctypes.CDLL(None)
+for line in sys.stdin:
+    libc.prctl(4, 0, 0, 0, 0)
+    sys.stdout.write("e" if libc.prctl(3, 0, 0, 0, 0) else "x")
+    sys.stdout.flush()
+"""
+
+SPLICE_LEN = 0x5EED     # finds the splice() of PipeMutex in /proc/<tid>/syscall
+
+
+class PipeMutex:
+    """A thread holds the mutex of a pipe: splice() from an empty socket keeps it until the socket gets EOF.
+
+    A process with the last reference to the read end then stops in its exit, in pipe_release(), after exit released
+    its memory and closed its fds and before the zombie: state D, PF_EXITING, and /proc/<pid>/fd belongs to root.
+    """
+
+    def __init__(self):
+        self.r, self.w = os.pipe()
+        self.sock, self.peer = socket.socketpair()
+        self.tid = None
+        self.thread = threading.Thread(target=self._splice, daemon=True)
+
+    def _splice(self):
+        self.tid = threading.get_native_id()
+        with contextlib.suppress(OSError):
+            os.splice(self.sock.fileno(), self.w, SPLICE_LEN)
+
+    def _asleep_in_splice(self):
+        if self.tid is None:
+            return False
+        with open("/proc/self/task/%d/syscall" % self.tid) as f:
+            call = f.read().split()     # number, 6 arguments, sp, pc; or "running"
+        return (proc_stat(self.tid)[0] == "S" and len(call) > 5
+                and [int(call[i], 16) for i in (1, 3, 5)] == [self.sock.fileno(), self.w, SPLICE_LEN])
+
+    def hold(self):
+        self.thread.start()
+        if not poll(self._asleep_in_splice, 10):
+            raise AssertionError("the thread does not sleep in splice()")
+
+    def release(self):
+        self.peer.close()       # EOF: splice() returns and unlocks the pipe
+        if self.thread.ident is not None:
+            self.thread.join()
+        self.sock.close()
+        for fd in (self.r, self.w):
+            if fd is not None:
+                os.close(fd)
+        self.r = self.w = None
+
+
+def in_its_exit(pid):
+    """pid sleeps in its exit after exit released its memory: state D, PF_EXITING, and vsize 0."""
+    with open("/proc/%d/stat" % pid) as f:
+        data = f.read()
+    fields = data[data.rindex(")") + 2:].split()
+    return fields[0] == "D" and bool(int(fields[6]) & daemon.PF_EXITING) and fields[20] == "0"
+
+
+@unittest.skipUnless(LINUX, "/proc/<pid>/fd")
+class TcpFds(unittest.TestCase):
+    """tcp_fds() and socket_inodes() raise for a live process whose fds they cannot read, not for a process in its exit.
+
+    PipeMutex holds a child in its exit. A live child clears its dumpable flag, which gives the same EACCES. A test
+    skips where /proc/<pid>/fd stays readable then, for example for root.
+    """
+
+    def skip_where_fds_readable(self, child):
+        try:
+            os.readlink("/proc/%d/fd/0" % child.pid)
+        except PermissionError:
+            return
+        except FileNotFoundError:   # in its exit: fd 0 is closed, but this user can search /proc/<pid>/fd
+            pass
+        self.skipTest("this user reads /proc/<pid>/fd of a process that is not dumpable or in its exit")
+
+    def child(self):
+        child = subprocess.Popen([sys.executable, "-c", NOT_DUMPABLE_ON_REQUEST],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.addCleanup(child.stdin.close)
+        self.addCleanup(child.stdout.close)
+        self.assertEqual(child.stdout.read(1), b"x")
+        self.assertEqual(len(daemon.tcp_fds(child.pid)), 1, "no TCP socket in the child while it is dumpable")
+        return child
+
+    def not_dumpable(self, child):
+        child.stdin.write(b"\n")
+        child.stdin.flush()
+        self.assertEqual(child.stdout.read(1), b"x")
+        self.skip_where_fds_readable(child)
+
+    def held_child(self):
+        """(a child with the last reference to the read end of a pipe, the PipeMutex of that pipe)."""
+        mutex = PipeMutex()
+        child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"], pass_fds=(mutex.r,))
+        os.close(mutex.r)
+        mutex.r = None
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.addCleanup(mutex.release)      # first: the child cannot end its exit before
+        mutex.hold()
+        return child, mutex
+
+    def stop_in_its_exit(self, child):
+        child.kill()
+        self.assertTrue(poll(lambda: in_its_exit(child.pid), 10), "the child does not sleep in its exit")
+        self.skip_where_fds_readable(child)
+
+    def hidden_after_the_list(self, child, hide):
+        """os.listdir() of /proc/<pid>/fd of child succeeds, then hide(child) runs before the readlink()."""
+        path, real = "/proc/%d/fd" % child.pid, os.listdir
+
+        def listdir(name):
+            out = real(name)
+            if name == path:
+                hide(child)
+            return out
+        return mock.patch.object(daemon.os, "listdir", listdir)
+
+    def test_live_process_that_is_not_dumpable(self):
+        child = self.child()
+        self.not_dumpable(child)
+        with self.assertRaises(PermissionError):
+            daemon.tcp_fds(child.pid)
+
+    def test_process_in_its_exit(self):
+        child, mutex = self.held_child()
+        self.stop_in_its_exit(child)
+        self.assertEqual(daemon.tcp_fds(child.pid), [])
+        self.assertTrue(in_its_exit(child.pid), "the child left the state during the call")
+        mutex.release()
+        self.assertEqual(child.wait(10), -signal.SIGKILL)
+
+    def test_live_process_that_hides_its_fds_after_the_list(self):
+        for function in (daemon.tcp_fds, daemon.socket_inodes):
+            with self.subTest(function=function.__name__):
+                child = self.child()
+                with self.hidden_after_the_list(child, self.not_dumpable), self.assertRaises(PermissionError):
+                    function(child.pid)
+
+    def test_process_that_enters_its_exit_after_the_list(self):
+        for function in (daemon.tcp_fds, daemon.socket_inodes):
+            with self.subTest(function=function.__name__):
+                child, mutex = self.held_child()
+                with self.hidden_after_the_list(child, self.stop_in_its_exit):
+                    self.assertFalse(function(child.pid))
+                self.assertTrue(in_its_exit(child.pid), "the child left the state during the call")
+                mutex.release()
+                self.assertEqual(child.wait(10), -signal.SIGKILL)
+
+
+# loads every test module of the directory argv[1] and writes the load errors
+LOAD_ALL_MODULES = """
+import sys, unittest
+loader = unittest.TestLoader()
+loader.discover(sys.argv[1])
+sys.stdout.write("".join(loader.errors))
+sys.exit(1 if loader.errors else 0)
+"""
+
+
+class ModuleLoad(unittest.TestCase):
+    """The test modules load where /proc has not all Linux files.
+
+    A tmpfs on /proc holds no files (LINUX is false, as on FreeBSD and OpenBSD), or only self/task (LINUX is true,
+    and /proc/self/uid_map is absent, as on a kernel without CONFIG_USER_NS).
+    """
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare") and shutil.which("mount"),
+                         "a user and mount namespace (Linux, unshare, mount)")
+    @unittest.skipIf("address" in daemon.sanitizers("tac_plus-ng"),
+                     "the modules run tac_plus-ng when they load, and AddressSanitizer needs /proc")
+    def test_tmpfs_proc(self):
+        tactest.skip_without_namespace(self)
+        for setup in ("mount -t tmpfs none /proc", "mount -t tmpfs none /proc && mkdir -p /proc/self/task"):
+            with self.subTest(setup=setup):
+                p = subprocess.run(tactest.UNSHARE + ["sh", "-c", setup + ' && exec "$@"', "sh",
+                                                      sys.executable, "-c", LOAD_ALL_MODULES,
+                                                      os.path.dirname(os.path.abspath(__file__))],
+                                   env={**os.environ, "TACTEST_PREFIX": daemon.prefix()}, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300, check=False)
+                self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
+
+
+class TcpFdsInANamespace(unittest.TestCase):
+    """A TcpFds test that runs for the test user also runs for uid 0 of a namespace that maps to the test user."""
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user namespace (Linux, unshare)")
+    def test_process_in_its_exit_in_a_nested_namespace(self):
+        """The map of the inner namespace is 0 0 1, and uid 0 of the parent is the test user."""
+        result = unittest.TestResult()
+        TcpFds("test_process_in_its_exit").run(result)
+        self.assertEqual(result.failures + result.errors, [])
+        if result.skipped:
+            self.skipTest(result.skipped[0][1])
+        tactest.run_in_namespace(self, "test_harness.TcpFds.test_process_in_its_exit", {}, None,
+                                 unshare=tactest.UNSHARE + ["unshare", "--user", "--map-root-user"])
 
 
 @unittest.skipUnless(LINUX, "process state from /proc")
