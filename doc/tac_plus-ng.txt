@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 172aaf0fc00c3eddec5a31d2358a691a4016c920 $
+   $Id: 656c4019a36f96fb5df1f41230042f1911476c22 $
      __________________________________________________________
 
    Table of Contents
@@ -379,7 +379,14 @@ LimitCORE=0
    kernel writes to a file. Core files can hold keys and
    passwords. A kernel.core_pattern that sends cores to a program
    (for example systemd-coredump) has its own settings. Do not use
-   it together with coredump directory.
+   it together with coredump directory. The limit also applies to
+   the MAVIS back-ends and to the other programs that the daemon
+   starts. Without coredump directory, the daemon processes are
+   not dumpable (see "Process-specific options"), but the programs
+   that they start are. To limit debugger access to all processes,
+   set kernel.yama.ptrace_scope to 1 or more. The kernel can write
+   memory pages of the daemon to swap space: encrypt the swap
+   space or turn it off.
      __________________________________________________________
 
 3.4. Event mechanism selection
@@ -823,6 +830,25 @@ device router.example.com {
        with LimitCORE=infinity in a systemd unit. The kernel
        settings for core files also apply (for example
        kernel.core_pattern on Linux).
+       The memory of the daemon processes holds passwords and
+       keys. On Linux, without coredump directory, the master
+       process (spawnd), the workers and a daemon in single
+       process mode clear their dumpable flag
+       (prctl(PR_SET_DUMPABLE)) after they read the configuration.
+       Then the kernel writes no core file for them, and other
+       processes of the same user cannot read their memory (for
+       example /proc/pid/mem) or attach a debugger. Only a process
+       with CAP_SYS_PTRACE can do this. Thus the debugger
+       backtrace that the daemon starts after a crash also needs
+       CAP_SYS_PTRACE. With coredump directory, the processes keep
+       the dumpable flag that the kernel set. spawnd reads the
+       option from its own section, the workers from the id =
+       tac_plus-ng section. Put the option at the top level of the
+       configuration file, before the id sections, to set it for
+       all processes. A program that the daemon starts with exec
+       (a MAVIS back-end, a log command) gets the flag from the
+       kernel again: it is dumpable. On other systems, the daemon
+       does not change the flag.
      __________________________________________________________
 
 4.2.1.4. Railroad Diagrams

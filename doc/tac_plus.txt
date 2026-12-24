@@ -2,7 +2,7 @@ TACACS+
 
 Marc Huber
 
-   $Id: 0e68e483c3e7979aaf991ce0513944224ef9f86b $
+   $Id: 2b28f2072be2f7b3197cc0705e0f9c9d96317430 $
      __________________________________________________________
 
    Table of Contents
@@ -545,6 +545,13 @@ host = router.example.com {
        Changes the current working directory to directory.
      * coredump directory = directory
        Dump cores to directory. You really shouldn't need this.
+       On Linux, without coredump directory, the daemon processes
+       clear their dumpable flag (prctl(PR_SET_DUMPABLE)) after
+       they read the configuration. Then the kernel writes no core
+       file for them, and only a process with CAP_SYS_PTRACE can
+       read their memory or attach a debugger. With coredump
+       directory, the processes keep the dumpable flag that the
+       kernel set.
      * accept haproxy = ( yes | no )
        Enables HAProxy support. Disabled by default.
      __________________________________________________________
