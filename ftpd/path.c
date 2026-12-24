@@ -69,6 +69,22 @@ char *parsepath(struct context *ctx, char *path)
     return tmp;
 }
 
+#ifdef WITH_PCRE2
+/* a "." or ".." component, or a dotfile when they are not allowed: a capture can copy them from the client path */
+static int dot_component(const char *p, int allow_dotfiles)
+{
+    while (*p) {
+	size_t l;
+	p += strspn(p, "/");
+	l = strcspn(p, "/");
+	if (*p == '.' && (!allow_dotfiles || l == 1 || (l == 2 && p[1] == '.')))
+	    return -1;
+	p += l;
+    }
+    return 0;
+}
+#endif				/* WITH_PCRE2 */
+
 char *buildpath(struct context *ctx, char *path)
 {
     static char tmp[PATH_MAX + 1];
@@ -109,7 +125,7 @@ char *buildpath(struct context *ctx, char *path)
     }
 #ifdef WITH_PCRE2
     if (t && PCRE_exec(t, pcretmp, sizeof(pcretmp)))
-	t = *pcretmp ? pcretmp : NULL;
+	t = (*pcretmp && !dot_component(pcretmp, ctx->allow_dotfiles)) ? pcretmp : NULL;
 #endif				/* WITH_PCRE2 */
     Debug((DEBUG_PATH, "- %s = %s\n", __func__, t ? t : "NULL"));
     return t;
