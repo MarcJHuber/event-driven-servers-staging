@@ -774,7 +774,7 @@ cache expire FTP = 0</screen>
               <literal>setresgid()</literal> and <literal>setresuid()</literal>) because it
               has no permission (for example without <literal>CAP_SETGID</literal>) or because its user namespace does
               not map the id (the error <literal>EPERM</literal> or <literal>EINVAL</literal>), the child process
-              keeps the ids of the process, and logs this. If the first change fails with a different error, if a
+              keeps the user id, the group id and the supplementary groups of the process, and logs this. If the first change fails with a different error, if a
               later change fails, if a user or a group has the id 4294967295 (not valid), or if <literal>userid</literal> is set without <literal>groupid</literal> and the group is 0
               (set <literal>groupid</literal> when <literal>userid</literal> is a number or a user with the group
               0), the child process logs an error and ends before it starts the backend, as a backend that cannot

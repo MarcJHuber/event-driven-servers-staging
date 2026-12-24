@@ -178,6 +178,14 @@ def proc_ids(pid):
     return int(uid[0]), int(uid[1]), int(gid[0]), int(gid[1])
 
 
+def assert_keeps_ids(test, pid):
+    """pid has the ids and the supplementary groups of the test: the keep path does not remove the groups."""
+    test.assertEqual(proc_ids(pid), (os.getuid(), os.geteuid(), os.getgid(), os.getegid()))
+    with open(f"/proc/{pid}/status") as f:
+        groups = next(line for line in f if line.startswith("Groups:")).split()[1:]
+    test.assertEqual(sorted(map(int, groups)), sorted(os.getgroups()))
+
+
 def wait_for_log(test, log, text, timeout=5):
     deadline = time.monotonic() + timeout
     while not any(text in m for m in log.messages) and time.monotonic() < deadline:
@@ -273,7 +281,7 @@ class SpawnWorkerIds(DaemonTestCase):
         with self.connect(daemon=d) as c:
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
         (worker,) = d.workers()
-        self.assertEqual(proc_ids(worker), (os.getuid(), os.geteuid(), os.getgid(), os.getegid()))
+        assert_keeps_ids(self, worker)
         wait_for_log(self, log, b"The user and group ids stay 1:1: the change to " + change)
 
     @needs_syslog
@@ -348,7 +356,7 @@ class SpawnWorkerIds(DaemonTestCase):
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
         if LINUX:
             (worker,) = d.workers()
-            self.assertEqual(proc_ids(worker), (os.getuid(), os.geteuid(), os.getgid(), os.getegid()))
+            assert_keeps_ids(self, worker)
 
 
 class ExternalChildIds(DaemonTestCase):
@@ -391,7 +399,7 @@ class ExternalChildIds(DaemonTestCase):
         self.assertEqual(status, "PASS")
         (request,) = stub.requests("AUTH", "alice")
         if LINUX:
-            self.assertEqual(proc_ids(request["pid"]), (os.getuid(), os.geteuid(), os.getgid(), os.getegid()))
+            assert_keeps_ids(self, request["pid"])
 
     @needs_syslog
     def test_unmapped_group_keeps_the_ids(self):
@@ -412,5 +420,5 @@ class ExternalChildIds(DaemonTestCase):
         stub, status = self.pap(ids=ids, preexec_fn=preexec)
         self.assertEqual(status, "PASS")
         (request,) = stub.requests("AUTH", "alice")
-        self.assertEqual(proc_ids(request["pid"]), (os.getuid(), os.geteuid(), os.getgid(), os.getegid()))
+        assert_keeps_ids(self, request["pid"])
         wait_for_log(self, log, b"The user and group ids stay 1:1: the change to " + change)

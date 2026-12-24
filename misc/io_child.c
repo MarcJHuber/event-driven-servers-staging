@@ -182,7 +182,7 @@ static int set_ids_failed(int first)
     return (first && (errno == EPERM || errno == EINVAL) && geteuid()) ? 1 : -1;
 }
 
-// For a child before exec: all ids to uid and gid (0: not set). With a user id, the groups end empty.
+// For a child before exec: all ids to uid and gid (0: not set). With a user id, the groups end empty, except on the keep path (1).
 int io_child_set_ids(uid_t uid, gid_t gid)
 {
     // a reserved id, never a target: setresgid() and setresuid() read -1 as "no change"
