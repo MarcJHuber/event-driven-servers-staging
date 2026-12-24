@@ -5439,7 +5439,9 @@ static enum token tac_script_eval_r(tac_session * session, char *cmd, struct mav
 	    r = tac_script_eval_r(session, cmd, m->b.a, format);
 	    if (r != S_unknown)
 		return r;
-	} else if (m->c.a) {
+	} else if (session->regex_match_error)	// also in the last statement of a script
+	    return S_deny;
+	else if (m->c.a) {
 	    r = tac_script_eval_r(session, cmd, m->c.a, format);
 	    if (r != S_unknown)
 		return r;
