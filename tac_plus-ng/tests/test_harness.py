@@ -1558,7 +1558,8 @@ class Children(unittest.TestCase):
         self.assertIn(child.pid, found)
 
 
-# clears its dumpable flag (prctl(PR_SET_DUMPABLE, 0)) for each line it reads, then writes "x"; it listens on a TCP port
+# clears its dumpable flag (prctl(PR_SET_DUMPABLE, 0)) for each line it reads, then writes "x" ("e" if the flag stays
+# set); it listens on a TCP port
 NOT_DUMPABLE_ON_REQUEST = """
 import ctypes, socket, sys
 s = socket.socket()
@@ -1566,9 +1567,10 @@ s.bind(("127.0.0.1", 0))
 s.listen()
 sys.stdout.write("x")
 sys.stdout.flush()
+libc = ctypes.CDLL(None)
 for line in sys.stdin:
-    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
-    sys.stdout.write("x")
+    libc.prctl(4, 0, 0, 0, 0)
+    sys.stdout.write("e" if libc.prctl(3, 0, 0, 0, 0) else "x")
     sys.stdout.flush()
 """
 
@@ -1635,10 +1637,11 @@ class TcpFds(unittest.TestCase):
 
     def skip_where_fds_readable(self, child):
         try:
-            with os.scandir("/proc/%d/fd" % child.pid):     # not os.listdir(), which a test replaces
-                pass
+            os.readlink("/proc/%d/fd/0" % child.pid)
         except PermissionError:
             return
+        except FileNotFoundError:   # in its exit: fd 0 is closed, but this user can search /proc/<pid>/fd
+            pass
         self.skipTest("this user reads /proc/<pid>/fd of a process that is not dumpable or in its exit")
 
     def child(self):
@@ -1729,18 +1732,24 @@ sys.exit(1 if loader.errors else 0)
 
 
 class ModuleLoad(unittest.TestCase):
-    """The test modules load where /proc has no Linux files (LINUX is false), as on FreeBSD and OpenBSD."""
+    """The test modules load where /proc has not all Linux files.
+
+    A tmpfs on /proc holds no files (LINUX is false, as on FreeBSD and OpenBSD), or only self/task (LINUX is true,
+    and /proc/self/uid_map is absent, as on a kernel without CONFIG_USER_NS).
+    """
 
     @unittest.skipUnless(LINUX and shutil.which("unshare") and shutil.which("mount"),
                          "a user and mount namespace (Linux, unshare, mount)")
-    def test_empty_proc(self):
+    def test_tmpfs_proc(self):
         tactest.skip_without_namespace(self)
-        p = subprocess.run(tactest.UNSHARE + ["sh", "-c", 'mount -t tmpfs none /proc && exec "$@"', "sh",
-                                              sys.executable, "-c", LOAD_ALL_MODULES,
-                                              os.path.dirname(os.path.abspath(__file__))],
-                           env={**os.environ, "TACTEST_PREFIX": daemon.prefix()}, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300, check=False)
-        self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
+        for setup in ("mount -t tmpfs none /proc", "mount -t tmpfs none /proc && mkdir -p /proc/self/task"):
+            with self.subTest(setup=setup):
+                p = subprocess.run(tactest.UNSHARE + ["sh", "-c", setup + ' && exec "$@"', "sh",
+                                                      sys.executable, "-c", LOAD_ALL_MODULES,
+                                                      os.path.dirname(os.path.abspath(__file__))],
+                                   env={**os.environ, "TACTEST_PREFIX": daemon.prefix()}, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300, check=False)
+                self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
 
 
 class TcpFdsInANamespace(unittest.TestCase):
