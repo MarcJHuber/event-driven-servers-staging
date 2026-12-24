@@ -787,7 +787,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
 	// a CHAP, MS-CHAP or MFA reply for a kept user only confirms the response
 	if (u->dynamic && (made_user || !(is_chap || is_mschap || is_mfa)))
-	    u->passwd_oneshot = (r->mavis_noauthcache == TRISTATE_YES) || av_get(avc, AV_A_PASSWORD_ONESHOT) || session->passwd_oneshot || mustchange;
+	    u->passwd_oneshot = (r->mavis_noauthcache == TRISTATE_YES) || ((r->mavis_noauthcache != TRISTATE_NO) && av_get(avc, AV_A_PASSWORD_ONESHOT))
+		|| session->passwd_oneshot || mustchange;
 
 	if (is_auth || is_chpw) {
 	    session->mavisauth_res = S_permit;

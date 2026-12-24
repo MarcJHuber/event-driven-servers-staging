@@ -1,0 +1,148 @@
+"""MAVIS: "mavis authcache" keeps the password of a back-end answer with PASSWORD_ONESHOT for "mavis cache timeout".
+
+The stub back-end answers AUTH and CHPW with PASSWORD_ONESHOT (a "script
+out" of its module), as ldapmavis-mt and the LDAP, PAM and RADIUS
+back-ends do. Its journal counts the requests that get to the back-end.
+"""
+
+from tactest import DaemonTestCase, Stub
+from test_mavis import BACKEND, PERMIT
+
+ONESHOT = """
+		script out {
+			if ($$TACTYPE == AUTH || $$TACTYPE == CHPW) { set $$PASSWORD_ONESHOT = 1 }
+		}
+"""
+CHAL_ONESHOT = """
+		script out {
+			if ($$TACTYPE == CHAL || $$TACTYPE == AUTH) { set $$PASSWORD_ONESHOT = 1 }
+		}
+"""
+
+
+class AuthCache(DaemonTestCase):
+    CONFIG = None
+
+    def start(self, top="", dev=None, script=ONESHOT, user=None):
+        """The default realm with the stub and top; with dev, also realm "dev" (listener "dev") with these settings."""
+        body = "\tmavis cache timeout = 120\n" + top + Stub.module(childs=(1, 1), script=script) + BACKEND + PERMIT
+        kw = {}
+        if dev is not None:
+            body += "\trealm dev {\n" + dev + "\t}\n"
+            kw["listen"] = {"dev": "realm = dev"}
+        d = self.start_daemon(body, **kw)
+        stub = Stub(d)
+        stub.set(users={"alice": user or {"password": "apw"}})
+        return d, stub
+
+    def assert_pap(self, d, logins, listener=None):
+        for password, status in logins:
+            with self.subTest(listener=listener, password=password), d.connect(listener=listener) as c:
+                self.assertEqual(c.pap("alice", password).status_name, status)
+
+    def assert_cached(self, d, stub, listener=None):
+        """Only the first login gets to the back-end; a wrong password fails in the daemon."""
+        before = stub.count()
+        self.assert_pap(d, [("apw", "PASS"), ("apw", "PASS"), ("wrong", "FAIL")], listener)
+        self.assertEqual([e["type"] for e in stub.requests()[before:]], ["AUTH"])
+
+    def assert_not_cached(self, d, stub, listener=None):
+        """Each login gets to the back-end."""
+        before = stub.count()
+        self.assert_pap(d, [("apw", "PASS"), ("apw", "PASS"), ("wrong", "FAIL")], listener)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()[before:]],
+                         [("AUTH", "ACK"), ("AUTH", "ACK"), ("AUTH", "NAK")])
+
+    def test_authcache_keeps_the_password(self):
+        d, stub = self.start("\tmavis authcache\n")
+        self.assert_cached(d, stub)
+
+    def test_authcache_password_change_in_the_back_end(self):
+        """The back-end changes the password: the old password logs in from the cache, the new one fails."""
+        d, stub = self.start("\tmavis authcache\n")
+        self.assert_pap(d, [("apw", "PASS")])
+        stub.set(users={"alice": {"password": "new"}})
+        self.assert_pap(d, [("apw", "PASS"), ("new", "FAIL")])
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"])
+
+    def test_default_keeps_no_password(self):
+        """The control: without "mavis authcache" each login gets to the back-end."""
+        d, stub = self.start()
+        self.assert_not_cached(d, stub)
+
+    def test_child_realm_takes_authcache_of_the_parent(self):
+        d, stub = self.start("\tmavis authcache\n", dev="")
+        self.assert_cached(d, stub, listener="dev")
+        self.assertEqual({e["realm"] for e in stub.requests()}, {"dev"})
+
+    def test_child_realm_with_noauthcache(self):
+        d, stub = self.start("\tmavis authcache\n", dev="\t\tmavis noauthcache\n")
+        self.assert_not_cached(d, stub, listener="dev")
+        self.assert_cached(d, stub)
+
+    def test_child_realm_with_authcache(self):
+        d, stub = self.start(dev="\t\tmavis authcache\n")
+        self.assert_cached(d, stub, listener="dev")
+        self.assert_not_cached(d, stub)
+
+    def test_authcache_after_noauthcache(self):
+        """The last of the two keywords in a realm decides."""
+        d, stub = self.start("\tmavis noauthcache\n\tmavis authcache\n")
+        self.assert_cached(d, stub)
+
+    def test_noauthcache_after_authcache(self):
+        d, stub = self.start("\tmavis authcache\n\tmavis noauthcache\n")
+        self.assert_not_cached(d, stub)
+
+    def test_challenge_response_is_not_cached(self):
+        d, stub = self.start("\tmavis authcache\n\tlogin backend = mavis chalresp\n",
+                             user={"password": "apw", "challenge": "otp 1"})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        stub.set(users={"alice": {"password": "new", "challenge": "otp 2"}})
+        for password, status in (("apw", "FAIL"), ("new", "PASS")):
+            with self.subTest(password=password), d.connect() as c:
+                s = c.session()
+                prompt = s.start(user="alice")
+                self.assertEqual(prompt.status_name, "GETPASS")
+                self.assertIn("otp 2", prompt.server_msg)
+                self.assertEqual(s.cont(password).status_name, status)
+        self.assertEqual([e["type"] for e in stub.requests()], ["CHAL", "AUTH"] * 3)
+
+    def test_challenge_without_text_with_oneshot_is_not_cached(self):
+        """A CHAL answer with PASSWORD_ONESHOT and without a challenge text: each login of that dialog gets to the back-end."""
+        d, stub = self.start("\tmavis authcache\n\tlogin backend = mavis chalresp\n", script=CHAL_ONESHOT)
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        stub.set(users={"alice": {"password": "new"}})
+        for password, status in (("apw", "FAIL"), ("new", "PASS")):
+            with self.subTest(password=password), d.connect() as c:
+                self.assertEqual(c.ascii_login("alice", password).status_name, status)
+        self.assertEqual([e["type"] for e in stub.requests()].count("AUTH"), 3)
+
+    def test_password_that_must_change_is_not_cached(self):
+        d, stub = self.start("\tmavis authcache\n", user={"password": "apw", "mustchange": True})
+        for _ in range(2):
+            with d.connect() as c:
+                s = c.session()
+                self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+                self.assertEqual(s.cont("apw").status_name, "GETDATA", "no password change dialog")
+                s.cont(abort=True)
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "AUTH"])
+
+    def empty_password_after_a_login(self, top):
+        """An ASCII login of alice, then an ASCII login with an empty password; the statuses of the second one."""
+        d, _ = self.start(top + "\tlogin backend = mavis chpass\n", user={"password": "apw", "new_password": "new"})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        with d.connect() as c:
+            return c.ascii_login("alice", "", data=["apw", "new", "new"]).statuses
+
+    def test_empty_password_starts_the_change_dialog(self):
+        """With "mavis authcache" the cached user has no PASSWORD_ONESHOT: an empty password starts the dialog."""
+        self.assertEqual(self.empty_password_after_a_login("\tmavis authcache\n"),
+                         ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"])
+
+    def test_empty_password_without_authcache(self):
+        """The control: the cached user has PASSWORD_ONESHOT, the empty password goes to the back-end."""
+        self.assertEqual(self.empty_password_after_a_login(""), ["GETPASS", "FAIL"])

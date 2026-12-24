@@ -80,14 +80,14 @@ def passwd_line(user, password):
 class PasswdFixtureCase(DaemonTestCase):
     CONFIG = None
 
-    def start(self, script, passwd, **env):
-        """The daemon with script; getpwnam() reads the file passwd, env: for the back-end."""
+    def start(self, script, passwd, extra="", **env):
+        """The daemon with script and the realm settings extra; getpwnam() reads the file passwd, env: for the back-end."""
         lib = os.path.dirname(self.scratch_file("PasswdFixture.pm", GETPWNAM))
         os.makedirs(os.path.join(lib, "Authen"), exist_ok=True)
         self.scratch_file(os.path.join("Authen", "OPIE.pm"), ONE_TIME_OPIE)
         env = dict(PASSWD_FILE=passwd, **env)
         lines = "".join(f'\t\tsetenv {k} = "{v}"\n' for k, v in env.items())
-        return self.start_daemon(POLICY % dict(env=lines, perl=PERL, lib=lib, script=os.path.join(LIB, script)))
+        return self.start_daemon(extra + POLICY % dict(env=lines, perl=PERL, lib=lib, script=os.path.join(LIB, script)))
 
     def assert_logins(self, d, user, logins):
         for password, status in logins:
@@ -105,6 +105,15 @@ class Passwd(PasswdFixtureCase):
         with open(passwd, "w") as f:
             f.write(passwd_line("alice", "alicenew"))
         self.assert_logins(d, "alice", [("alicepw", "FAIL"), ("alicenew", "PASS")])
+
+    def test_authcache_keeps_the_password(self):
+        """With "mavis authcache" the daemon keeps the password for the cache period: the file is not read again."""
+        passwd = self.scratch_file("passwd", passwd_line("alice", "alicepw"))
+        d = self.start("mavis_tacplus_passwd.pl", passwd, "\tmavis authcache\n")
+        self.assert_logins(d, "alice", [("alicepw", "PASS")])
+        with open(passwd, "w") as f:
+            f.write(passwd_line("alice", "alicenew"))
+        self.assert_logins(d, "alice", [("alicepw", "PASS"), ("alicenew", "FAIL"), ("wrong", "FAIL")])
 
 
 class Opie(PasswdFixtureCase):

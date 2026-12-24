@@ -122,6 +122,7 @@ attribute			S_attr
 aaa				S_aaa
 asa				S_asa
 auth				S_auth
+authcache			S_authcache
 authenticated			S_authenticated
 authentication			S_authentication
 authentication-failures 	S_authenticationfailures
