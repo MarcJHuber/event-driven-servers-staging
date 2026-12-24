@@ -1576,14 +1576,18 @@ SPLICE_LEN = 0x5EED     # finds the splice() of PipeMutex in /proc/<tid>/syscall
 
 
 def real_root():
-    """True for the root of the initial user namespace, which reads /proc/<pid>/fd of a process in its exit."""
-    if os.geteuid() != 0:   # also in a user namespace without a map, where uid_map is empty
-        return False
+    """True where the euid maps to uid 0 of the parent user namespace.
+
+    uid 0 of the initial namespace owns /proc/<pid>/fd of a process in its exit, and reads it. In a nested namespace,
+    uid 0 of the parent can be another uid: the tests that use real_root() then skip, but do not fail.
+    """
+    euid = os.geteuid()
     try:
         with open("/proc/self/uid_map") as f:
-            return f.read().split() == ["0", "0", "4294967295"]
-    except FileNotFoundError:   # no user namespaces (BSD, Linux without CONFIG_USER_NS): root is in the only one
-        return True
+            maps = [[int(n) for n in line.split()] for line in f]
+    except FileNotFoundError:   # no user namespaces (BSD, Linux without CONFIG_USER_NS): only the initial one
+        return euid == 0
+    return any(inside <= euid < inside + count and outside + euid - inside == 0 for inside, outside, count in maps)
 
 
 class PipeMutex:
@@ -1781,8 +1785,13 @@ class ModuleLoad(unittest.TestCase):
 
     @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user namespace (Linux, unshare)")
     def test_root_of_a_child_namespace(self):
-        """uid 0 of a child namespace is not the root of the initial one, also where it maps to uid 0."""
-        self.assertEqual(self.load_in(tactest.UNSHARE), "real_root=False")
+        """uid 0 of a child namespace that maps to the euid of the test: True only where that is uid 0."""
+        self.assertEqual(self.load_in(tactest.UNSHARE), "real_root=%s" % (os.geteuid() == 0))
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user namespace (Linux, unshare)")
+    def test_nested_namespace(self):
+        """uid 0 of a namespace in a child namespace maps to uid 0 of the parent: True, so the tests skip."""
+        self.assertEqual(self.load_in(tactest.UNSHARE + ["unshare", "--user", "--map-root-user"]), "real_root=True")
 
 
 @unittest.skipUnless(LINUX, "process state from /proc")
