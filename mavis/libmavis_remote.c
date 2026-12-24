@@ -93,7 +93,8 @@ static int udp_bind(sockaddr_union * sa)
 	return -1;
     }
     fcntl(s, F_SETFD, fcntl(s, F_GETFD, 0) | FD_CLOEXEC);
-    if (su_bind(s, &(*sa)) < 0) {
+    // not su_bind(): with its SO_REUSEADDR, Linux can give this socket the port of another such socket, and its replies
+    if (bind(s, &sa->sa, su_len(sa)) < 0) {
 	close(s);
 	Debug((DEBUG_MAVIS, "- %s: bind() failed\n", __func__));
 	return -1;
