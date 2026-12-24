@@ -22,6 +22,7 @@ from tactest.daemon import cpu_ns, cpu_seconds, parse_only, proc_stat, sanitizer
 from tactest.tacacs import (ACCT_FLAG_STOP, AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
                             VERSION_ONE, AuthenReply, Packet)
 from test_author import ReplyArgumentLimitTests, long_arg, many_sets
+import test_mavis
 from test_mavis import (COND_DEPTH_MAX, DEEP_CONDITIONS, NEST_DEPTH_MAX, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET,
                          worker_leaks)
 from test_process import DoneMessagesWaitForSpawnd, RetiringWorkerTests
@@ -1923,7 +1924,8 @@ class RefusedAuthAfterACachedPassword(TacPlusTestCase):
     """After a password is in the cache, a login of another type sends AUTH: only an ACK answer permits it.
 
     The cached password of a PAP login also answered an ASCII login (and the reverse) that the back-end answered
-    NOTFOUND. The tac_plus-ng counterpart is RefusedAuthAfterACachedHash in test_mavis_authcache.py.
+    NOTFOUND. The same for a password change (CHPW) to the cached password. The tac_plus-ng counterpart is
+    RefusedAuthAfterACachedHash in test_mavis_authcache.py.
     """
 
     CONFIG = None
@@ -1934,11 +1936,11 @@ class RefusedAuthAfterACachedPassword(TacPlusTestCase):
         stub.set(users={"alice": {"password": "apw", **({"profile": profile} if profile else {})}})
         return d, stub
 
-    def assert_refused_after(self, first, second, result="NOTFOUND", profile=None):
+    def assert_refused_after(self, first, second, result="NOTFOUND", profile=None, request="AUTH"):
         d, stub = self.daemon_and_stub(profile)
         with d.connect() as c:
             self.assertEqual(first(c).status_name, "PASS")
-        stub.set(users={}, result={"AUTH": result})
+        stub.set(users={}, result={request: result})
         with d.connect() as c:
             self.assertEqual(second(c).status_name, "FAIL")
         return [(e["type"], e["result"]) for e in stub.requests()]
@@ -1986,6 +1988,36 @@ class RefusedAuthAfterACachedPassword(TacPlusTestCase):
             with d.connect() as c:
                 self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK")])
+
+    def change_to_the_cached_password(self, c):
+        return c.ascii_login("alice", "", data=["apw", "apw", "apw"])
+
+    def test_password_change_after_pap(self):
+        """The new password is the cached password: a NOTFOUND answer to CHPW does not change it."""
+        for result in ("NOTFOUND", "DOWN"):
+            with self.subTest(result=result):
+                requests = self.assert_refused_after(lambda c: c.pap("alice", "apw"), self.change_to_the_cached_password,
+                                                     result=result, request="CHPW")
+                self.assertEqual(requests, [("AUTH", "ACK"), ("CHPW", result)])
+
+    def test_password_change_after_pap_without_an_answer(self):
+        """The remote module gives up on the CHPW request (MAVIS_TIMEOUT): tac_plus-ng answers FAIL too."""
+        module, requests = test_mavis.TimedOutPasswordChange.remote_peer(self, {"password": b"apw"})
+        d = self.start_daemon(module + MAVIS_BACKEND)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(self.change_to_the_cached_password(c).status_name, "FAIL")
+        self.assertEqual(requests, ["AUTH", "CHPW"])
+
+    def test_password_change_after_pap_with_an_ack(self):
+        """The control: an ACK answer to CHPW changes the password."""
+        d, stub = self.daemon_and_stub()
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["apw", "new", "new"]).status_name, "PASS")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("CHPW", "ACK")])
 
 
 def crypt_md5(test, password):

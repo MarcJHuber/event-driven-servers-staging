@@ -809,9 +809,14 @@ static void do_chpass(tac_session *session)
 
     if (!session->flag_mavis_auth && ((!session->ctx->aaa_realm->mavis_login_prefetch && !session->user) || (session->user && pw_ix == PW_MAVIS))) {
 	session->flag_mavis_auth = 1;
+	session->mavisauth_res = 0;	// only the answer to this request counts
 	mavis_lookup(session, do_chpass, AV_V_TACTYPE_CHPW, PW_LOGIN);
 	return;
     }
+
+    // a change that went to the back-end needs an ACK answer (no answer, NOTFOUND or no result give FAIL)
+    if (session->flag_mavis_auth && !session->mavisauth_res)
+	session->mavisauth_res = TAC_PLUS_AUTHEN_STATUS_FAIL;
 
     res = check_access(session, pwdat, session->password_new, &hint, &resp, &follow);
 
