@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: a06e766344df4c22a2b8543c1d83b9fba4c07035 $
+   $Id: 15664121edd7e9b6ca78b0c5a122fe50e7aae92d $
      __________________________________________________________
 
    Table of Contents
@@ -1022,6 +1022,14 @@ session  required       pam_opendirectory.so
        kept user answer with no limit. A set-up that uses the kept
        AUTH answer for later authorizations (for example with a
        RADIUS backend) must now set user cache timeout = none.
+       If no module answers an INFO request that the module sent
+       to the backend because of this time limit, the module logs
+       a warning: no INFO answer after the user cache timeout.
+       Each process logs this warning not more than one time in an
+       hour, also with more than one tacinfo_cache module. The
+       warning tells you to set user cache timeout = none for such
+       a backend. An answer of the backend, for example FAIL or
+       NOTFOUND, gives no warning.
      * dacl cache timeout = seconds
        Sets the number of seconds dacl info should be cached.
        Default: 60s.

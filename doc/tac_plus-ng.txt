@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 1749922f19e0cbe37550f1b10f6db818946cf311 $
+   $Id: ccf527627d33e08eb7671c6a70637d9ad0a1b388 $
      __________________________________________________________
 
    Table of Contents
@@ -4568,7 +4568,9 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
    Note for an upgrade: in earlier versions, tacinfo_cache kept a
    user answer with no time limit. A RADIUS set-up that uses the
    kept AUTH answer for later authorizations must now set user
-   cache timeout = none in the module.
+   cache timeout = none in the module. Without this setting, the
+   module logs the warning no INFO answer after the user cache
+   timeout.
      __________________________________________________________
 
 5.5.1. Sample Configuration
