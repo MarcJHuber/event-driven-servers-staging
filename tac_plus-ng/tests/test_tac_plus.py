@@ -1989,6 +1989,29 @@ class RefusedAuthAfterACachedPassword(TacPlusTestCase):
                 self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK")])
 
+    def test_a_refused_repeated_password_is_not_kept_for_the_next_attempt(self):
+        """The retry safeguard refuses a repeated password without check_access(): its FAIL does not decide the next attempt.
+
+        Another session puts the login password in the cache, so the next attempt sends no AUTH request.
+        """
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + MAVIS_BACKEND + "\tpassword max-attempts = 5\n")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII).status_name, "GETPASS")
+            self.assertEqual(s.cont(user_msg="wrong").status_name, "GETPASS")
+            stub.set(users={}, result={"AUTH": "NOTFOUND"})
+            self.assertEqual(s.cont(user_msg="wrong").status_name, "GETPASS")
+            stub.set(users={"alice": {"password": "apw"}})
+            with d.connect() as other:
+                self.assertEqual(other.ascii_login("alice", "apw").status_name, "PASS")
+            self.assertEqual(s.cont(user_msg="apw").status_name, "PASS")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()],
+                         [("AUTH", "ACK"), ("AUTH", "NAK"), ("AUTH", "NOTFOUND"), ("AUTH", "ACK")])
+
     def change_to_the_cached_password(self, c):
         return c.ascii_login("alice", "", data=["apw", "apw", "apw"])
 

@@ -1149,6 +1149,7 @@ static void do_ascii_login(tac_session *session)
     if (++session->authen_data->iterations <= session->ctx->authen_max_attempts) {
 	char *m = (session->user && (session->user->chalresp == TRISTATE_YES)) ? "Response incorrect.\nResponse: " : "Password incorrect.\nPassword: ";
 	session->flag_mavis_auth = 0;
+	session->mavisauth_res = 0;	// the retry safeguard does not read the answer: it must not decide the next attempt
 	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_GETPASS, m, 0, NULL, 0, TAC_PLUS_REPLY_FLAG_NOECHO);
     } else {
 	char *m = subst_magic(session,
