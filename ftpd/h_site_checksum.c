@@ -211,6 +211,7 @@ static void checksum_start(struct context *ctx, char *arg)
 	    ctx->remaining = ctx->io_offset_end + 1;
 	if (ctx->io_offset > ctx->remaining)
 	    ctx->io_offset = ctx->remaining;	// a restart point after the end: no data
+	ctx->io_offset_start = ctx->io_offset;	// the reply range starts where the hash starts (also after REST)
 	ctx->offset = ctx->io_offset;
     } else
 	reply(ctx, MSG_550_No_such_file_or_directory);
