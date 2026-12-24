@@ -186,10 +186,8 @@ class RealmWithoutDevices(ProxyTestCase):
 """
 
     def rejected(self, **kw):
-        c = self.connect(listener="top", proxy=tacacs.proxy_v2("10.1.2.3", "10.0.0.1", 40000, 49),
-                         timeout=CLOSE_TIMEOUT, **kw)
-        with self.assertRaises((tacacs.Closed, ConnectionError)):
-            c.pap("alice", "alicepw")
+        self.assertRejected(listener="top", proxy=tacacs.proxy_v2("10.1.2.3", "10.0.0.1", 40000, 49),
+                            timeout=CLOSE_TIMEOUT, request=tacacs.Packet.authen_start(user="alice"), **kw)
 
     def test_header_of_any_peer_is_not_read(self):
         self.rejected()
