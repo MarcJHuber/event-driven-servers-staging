@@ -1579,8 +1579,11 @@ def real_root():
     """True for the root of the initial user namespace, which reads /proc/<pid>/fd of a process in its exit."""
     if not LINUX:   # the TcpFds decorators call it when the module loads, also where the class skips
         return False
-    with open("/proc/self/uid_map") as f:
-        inside, outside = f.readline().split()[:2]
+    try:
+        with open("/proc/self/uid_map") as f:
+            inside, outside = f.readline().split()[:2]
+    except FileNotFoundError:   # a kernel without CONFIG_USER_NS has only the initial user namespace
+        inside, outside = "0", "0"
     return os.geteuid() == 0 and (inside, outside) == ("0", "0")
 
 
@@ -1737,17 +1740,30 @@ sys.exit(1 if loader.errors else 0)
 
 
 class LoadWithoutProc(unittest.TestCase):
-    """The test modules load where /proc has no Linux files (LINUX is false), as on FreeBSD and OpenBSD."""
+    """The test modules load where /proc has not all Linux files: on FreeBSD and OpenBSD, or without CONFIG_USER_NS."""
 
-    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user and mount namespace (Linux, unshare)")
-    def test_modules_load_with_an_empty_proc(self):
+    def load_with(self, proc):
+        """Load all test modules in a user and mount namespace with a tmpfs on /proc that holds the dirs proc."""
         tactest.skip_without_namespace(self)
+        setup = "mount -t tmpfs none /proc" + "".join(" && mkdir -p /proc/%s" % d for d in proc)
         tests = os.path.dirname(os.path.abspath(__file__))
-        p = subprocess.run(tactest.UNSHARE + ["sh", "-c", 'mount -t tmpfs none /proc && exec "$@"', "sh",
+        p = subprocess.run(tactest.UNSHARE + ["sh", "-c", setup + ' && exec "$@"', "sh",
                                               sys.executable, "-c", LOAD_ALL_MODULES, tests],
                            env={**os.environ, "TACTEST_PREFIX": daemon.prefix()}, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300, check=False)
         self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare") and shutil.which("mount"),
+                         "a user and mount namespace (Linux, unshare, mount)")
+    def test_modules_load_with_an_empty_proc(self):
+        """LINUX is false, as on FreeBSD and OpenBSD."""
+        self.load_with([])
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare") and shutil.which("mount"),
+                         "a user and mount namespace (Linux, unshare, mount)")
+    def test_modules_load_without_uid_map(self):
+        """LINUX is true, and /proc/self/uid_map is absent, as on a kernel without CONFIG_USER_NS."""
+        self.load_with(["self/task"])
 
 
 @unittest.skipUnless(LINUX, "process state from /proc")
