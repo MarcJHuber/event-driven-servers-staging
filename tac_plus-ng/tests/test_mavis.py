@@ -29,6 +29,7 @@
 """MAVIS: the external module with the stub backend (tactest/mavis_stub.py)."""
 
 import base64
+import functools
 import contextlib
 import ctypes
 import glob
@@ -40,6 +41,7 @@ import re
 import resource
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -593,11 +595,15 @@ class TacinfoCacheUserTimeout(DaemonTestCase):
 
     CONFIG = None
 
-    def start(self, option, age):
-        """alice gets admins from the backend; then her cache file is age seconds old, and the backend no longer knows her."""
+    def start(self, option, age, modules=1, **scenario):
+        """alice gets admins from the backend; then her cache file is age seconds old, and the backend no longer knows her.
+
+        modules: the number of tacinfo_cache modules, all with the same directory.
+        scenario: the stub scenario after that, if it is not "the backend no longer knows her".
+        """
         cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
         self.addCleanup(shutil.rmtree, cache)
-        d = self.start_daemon('\tmavis module = tacinfo_cache {\n\t\tdirectory = "%s"\n\t\t%s\n\t}\n' % (cache, option)
+        d = self.start_daemon(modules * ('\tmavis module = tacinfo_cache {\n\t\tdirectory = "%s"\n\t\t%s\n\t}\n' % (cache, option))
                               + Stub.module(childs=(1, 1)) + BACKEND + SHELL_BY_GROUP)
         stub = Stub(d)
         stub.set(users={"alice": {"password": "pw", "member": ["admins"]}})
@@ -605,7 +611,7 @@ class TacinfoCacheUserTimeout(DaemonTestCase):
         (path,) = glob.glob(os.path.join(cache, "*", "*"))
         then = time.time() - age
         os.utime(path, (then, then))
-        stub.set(users={})
+        stub.set(**(scenario or {"users": {}}))
         return d, stub
 
     def author(self, d):
@@ -650,6 +656,100 @@ class TacinfoCacheUserTimeout(DaemonTestCase):
                 self.assertEqual(rc, code, out[-2000:])
                 if code:
                     self.assertIn("user cache timeout must be 0 or more seconds, or none", out)
+
+
+def with_syslog(test):
+    """Run test in the namespace of syslog_outside(), with the Syslog of the test as an argument."""
+    @needs_syslog
+    @unittest.skipIf(os.environ.get("TACTEST_DEBUG"), "with a debug mask, the worker logs to stderr")
+    @functools.wraps(test)
+    def run(self):
+        if not syslog_outside(self):
+            test(self, Syslog(self))
+    return run
+
+
+class TacinfoCacheNoInfoAnswer(DaemonTestCase):
+    """tacinfo_cache warns when no module answers an INFO request that the user cache timeout sent to the backend.
+
+    A backend that cannot answer INFO requests (RADIUS) needs "user cache timeout = none" (manual). The stub
+    result DOWN gives the INFO request to the next module, as radmavis does.
+    """
+
+    CONFIG = None
+    WARNING = b"tacinfo_cache: no INFO answer after the user cache timeout"
+    start = TacinfoCacheUserTimeout.start
+    author = TacinfoCacheUserTimeout.author
+
+    def warnings(self, log):
+        # a datagram after the reply: when the reader has it, it has all the messages of the worker before it
+        marker = b"tactest marker %d" % len(log.messages)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.sendto(marker, "/dev/log")
+        deadline = time.monotonic() + 5
+        while marker not in log.messages and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertIn(marker, log.messages)
+        return sum(self.WARNING in m for m in log.messages)
+
+    @with_syslog
+    def test_warning_once_an_hour(self, log):
+        """The first INFO request warns, the next one does not. The tests do not move the clock by an hour."""
+        d, stub = self.start("user cache timeout = 60", 90, users={}, result={"INFO": "DOWN"})
+        for _ in range(2):
+            self.assertEqual(self.author(d)[0], "FAIL")
+            self.assertEqual(self.warnings(log), 1, log.messages)
+        self.assertEqual([e["result"] for e in stub.requests()], ["ACK", "DOWN", "DOWN"])
+
+    @with_syslog
+    def test_one_warning_for_two_modules(self, log):
+        d, stub = self.start("user cache timeout = 60", 90, modules=2, users={}, result={"INFO": "DOWN"})
+        self.assertEqual(self.author(d)[0], "FAIL")
+        self.assertEqual(self.warnings(log), 1, log.messages)
+
+    @with_syslog
+    def test_entry_of_an_earlier_request(self, log):
+        """The NOTFOUND answer of the expired INFO request keeps its entry; a later AUTH request that skips the module
+        and gets no answer has another identity, and there is no warning. The AUTH session has the app_ctx of the INFO
+        session only if the allocator gives it the same address (glibc does; ASan does not, then the test checks less)."""
+        d, stub = self.start("user cache timeout = 60\n\t\tscript in { if ($$TACTYPE == AUTH) skip }", 90,
+                             users={}, result={"AUTH": "DOWN"})
+        with d.connect() as c:
+            c.single_connect = True
+            self.assertEqual(c.author("alice", ["service=shell", "cmd="]).status_name, "FAIL")
+            self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()][1:], [("INFO", "NOTFOUND"), ("AUTH", "DOWN")])
+        self.assertEqual(self.warnings(log), 0, log.messages)
+
+    @with_syslog
+    def test_answer_of_the_backend(self, log):
+        """The user is gone from the backend: the answer is NOTFOUND or a FAIL, and there is no warning."""
+        for scenario, result in (({"users": {}}, "NOTFOUND"), ({"users": {}, "result": {"INFO": "NAK"}}, "NAK")):
+            with self.subTest(result=result):
+                d, stub = self.start("user cache timeout = 60", 90, **scenario)
+                self.assertEqual(self.author(d)[0], "FAIL")
+                self.assertEqual([e["result"] for e in stub.requests()], ["ACK", result])
+                self.assertEqual(self.warnings(log), 0, log.messages)
+
+    @with_syslog
+    def test_no_timeout(self, log):
+        """The INFO request did not go to the backend because of the user cache timeout: no warning."""
+        for option, age in (("user cache timeout = 60", 30), ("user cache timeout = none", 365 * 86400)):
+            with self.subTest(option=option):
+                d, stub = self.start(option, age, users={}, result={"INFO": "DOWN"})
+                self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=15"]))
+                self.assertEqual([e["result"] for e in stub.requests()], ["ACK"])
+                self.assertEqual(self.warnings(log), 0, log.messages)
+        with self.subTest(option="no file"):
+            cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+            self.addCleanup(shutil.rmtree, cache)
+            d = self.start_daemon('\tmavis module = tacinfo_cache {\n\t\tdirectory = "%s"\n\t}\n' % cache
+                                  + Stub.module(childs=(1, 1)) + BACKEND + SHELL_BY_GROUP)
+            stub = Stub(d)
+            stub.set(users={}, result={"INFO": "DOWN"})
+            self.assertEqual(self.author(d)[0], "FAIL")
+            self.assertEqual([e["result"] for e in stub.requests()], ["DOWN"])
+            self.assertEqual(self.warnings(log), 0, log.messages)
 
 
 PERMIT_ADMIN = """

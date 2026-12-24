@@ -5629,7 +5629,8 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
         module and keep the result of an earlier module. If no module checks them, the login fails.</para>
       <para>Note for an upgrade: in earlier versions, <literal>tacinfo_cache</literal> kept a user answer
         with no time limit. A RADIUS set-up that uses the kept AUTH answer for later authorizations must now set
-        <literal>user cache timeout = none</literal> in the module.</para>
+        <literal>user cache timeout = none</literal> in the module. Without this setting, the module logs the warning
+        <literal>no INFO answer after the user cache timeout</literal>.</para>
       <section>
         <title>Sample Configuration</title>
         <screen xml:space="preserve">## Use tacinfo_cache to cache authorization data to disk.
