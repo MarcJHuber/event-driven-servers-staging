@@ -191,9 +191,8 @@ class Sms(DaemonTestCase):
     CONFIG = None
 
     def test_expired_one_time_password(self):
-        if not os.path.isdir(SMS_OTP_DIR):
-            os.mkdir(SMS_OTP_DIR, 0o700)
-            self.addCleanup(os.rmdir, SMS_OTP_DIR)
+        # the directory stays: another test run can use it at the same time
+        os.makedirs(SMS_OTP_DIR, mode=0o700, exist_ok=True)
         if not os.access(SMS_OTP_DIR, os.W_OK | os.X_OK):
             self.skipTest(f"{SMS_OTP_DIR} belongs to another user")
         user = f"smstest{os.getpid()}"
