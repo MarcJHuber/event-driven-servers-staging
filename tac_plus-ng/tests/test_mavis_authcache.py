@@ -13,6 +13,11 @@ ONESHOT = """
 			if ($$TACTYPE == AUTH || $$TACTYPE == CHPW) { set $$PASSWORD_ONESHOT = 1 }
 		}
 """
+INFO_ONESHOT = """
+		script out {
+			if ($$TACTYPE == INFO) { set $$PASSWORD_ONESHOT = 1 }
+		}
+"""
 CHAL_ONESHOT = """
 		script out {
 			if ($$TACTYPE == CHAL || $$TACTYPE == AUTH) { set $$PASSWORD_ONESHOT = 1 }
@@ -131,18 +136,37 @@ class AuthCache(DaemonTestCase):
         self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "AUTH"])
 
     def empty_password_after_a_login(self, top):
-        """An ASCII login of alice, then an ASCII login with an empty password; the statuses of the second one."""
+        """An ASCII login of alice, then an ASCII login with an empty password; the daemon and the second reply."""
         d, _ = self.start(top + "\tlogin backend = mavis chpass\n", user={"password": "apw", "new_password": "new"})
         with d.connect() as c:
             self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
         with d.connect() as c:
-            return c.ascii_login("alice", "", data=["apw", "new", "new"]).statuses
+            return d, c.ascii_login("alice", "", data=["apw", "new", "new"])
 
     def test_empty_password_starts_the_change_dialog(self):
-        """With "mavis authcache" the cached user has no PASSWORD_ONESHOT: an empty password starts the dialog."""
-        self.assertEqual(self.empty_password_after_a_login("\tmavis authcache\n"),
-                         ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"])
+        """With "mavis authcache" the cached user has no PASSWORD_ONESHOT: an empty password starts the dialog.
+
+        The CHPW answer has PASSWORD_ONESHOT too: the daemon keeps the new password, the back-end gets no more requests.
+        """
+        d, r = self.empty_password_after_a_login("\tmavis authcache\n")
+        self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"], r)
+        stub = Stub(d)
+        stub.set(users={})
+        for password, status in (("new", "PASS"), ("apw", "FAIL")):
+            with self.subTest(password=password), d.connect() as c:
+                self.assertEqual(c.ascii_login("alice", password).status_name, status)
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "CHPW"])
 
     def test_empty_password_without_authcache(self):
         """The control: the cached user has PASSWORD_ONESHOT, the empty password goes to the back-end."""
-        self.assertEqual(self.empty_password_after_a_login(""), ["GETPASS", "FAIL"])
+        _, r = self.empty_password_after_a_login("")
+        self.assertEqual(r.statuses, ["GETPASS", "FAIL"], r)
+
+    def test_info_answer_keeps_its_oneshot(self):
+        """"mavis authcache" does not apply to INFO: the prefetched user keeps PASSWORD_ONESHOT, no change dialog."""
+        d, stub = self.start("\tmavis authcache\n\tlogin backend = mavis prefetch chpass\n", script=INFO_ONESHOT,
+                             user={"password": "apw", "new_password": "new"})
+        with d.connect() as c:
+            r = c.ascii_login("alice", "", data=["apw", "new", "new"])
+        self.assertEqual(r.statuses, ["GETPASS", "FAIL"], r)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("INFO", "ACK"), ("AUTH", "NAK")])

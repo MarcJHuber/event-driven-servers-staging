@@ -786,9 +786,11 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	    session->password_expiry = (time_t) strtol(t, NULL, 10);
 
 	// a CHAP, MS-CHAP or MFA reply for a kept user only confirms the response
-	if (u->dynamic && (made_user || !(is_chap || is_mschap || is_mfa)))
-	    u->passwd_oneshot = (r->mavis_noauthcache == TRISTATE_YES) || ((r->mavis_noauthcache != TRISTATE_NO) && av_get(avc, AV_A_PASSWORD_ONESHOT))
-		|| session->passwd_oneshot || mustchange;
+	if (u->dynamic && (made_user || !(is_chap || is_mschap || is_mfa))) {
+	    // "mavis authcache" keeps the password of an AUTH or CHPW answer with PASSWORD_ONESHOT
+	    int oneshot = av_get(avc, AV_A_PASSWORD_ONESHOT) && !((is_auth || is_chpw) && r->mavis_noauthcache == TRISTATE_NO);
+	    u->passwd_oneshot = (r->mavis_noauthcache == TRISTATE_YES) || oneshot || session->passwd_oneshot || mustchange;
+	}
 
 	if (is_auth || is_chpw) {
 	    session->mavisauth_res = S_permit;
