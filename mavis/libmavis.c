@@ -8,6 +8,8 @@
 
 #define __MAVIS_MAIN__
 
+#include "misc/sysconf.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +17,10 @@
 #include <dlfcn.h>
 #include <sysexits.h>
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
 #include "misc/io_sched.h"
 #include "misc/memops.h"
 #include "misc/mymd5.h"
@@ -726,6 +732,95 @@ void av_free_private(av_ctx *ac)
 		Xfree(&ac->arr[i]);
 	    }
     }
+}
+
+// st of name below dir: a directory (or a regular file) of the effective uid that no other user can write to; else a message
+static int private_check(char *module, char *dir, char *name, struct stat *st, int directory)
+{
+    char *what = directory ? "directory" : "file";
+    char *sep = dir ? "/" : "";
+    dir = dir ? dir : "";
+    if (S_ISLNK(st->st_mode))
+	logmsg("module %s: %s %s%s%s is a symbolic link", module, what, dir, sep, name);
+    else if (directory ? !S_ISDIR(st->st_mode) : !S_ISREG(st->st_mode))
+	logmsg("module %s: %s%s%s is not a %s", module, dir, sep, name, directory ? "directory" : "regular file");
+    else if (st->st_uid != geteuid())
+	logmsg("module %s: %s %s%s%s belongs to uid %lu, not to uid %lu", module, what, dir, sep, name, (u_long) st->st_uid, (u_long) geteuid());
+    else if (st->st_mode & (S_IWGRP | S_IWOTH))
+	logmsg("module %s: group or other users can write to %s %s%s%s (mode %04o)", module, what, dir, sep, name, (u_int) (st->st_mode & 07777));
+    else
+	return 0;
+    return -1;
+}
+
+// the *at() calls need search permission on a directory, not read permission (mode 0300)
+#if defined(O_SEARCH)
+#define PRIVATE_DIR_ACCESS O_SEARCH
+#elif defined(O_PATH)
+#define PRIVATE_DIR_ACCESS O_PATH
+#else
+#define PRIVATE_DIR_ACCESS 0
+#endif
+
+// a descriptor of name below at after private_check(); O_DIRECTORY in flags for a directory, O_CREAT makes a missing one
+// without O_CREAT a missing name gives -1 without a message
+static int private_openat(char *module, char *dir, int at, char *name, int flags)
+{
+    struct stat st;
+    int directory = flags & O_DIRECTORY;
+    int open_flags = (flags & ~O_CREAT) | (directory ? PRIVATE_DIR_ACCESS : 0) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+    int fd = openat(at, name, open_flags);
+    if (fd < 0 && errno == ENOENT && directory && (flags & O_CREAT) && (!mkdirat(at, name, 0700) || errno == EEXIST))
+	fd = openat(at, name, open_flags);
+    if (fd < 0) {
+	int e = errno;
+	if (e == ENOENT && !(flags & O_CREAT))
+	    return -1;
+	// the message of the check, for example for a symbolic link
+	if (fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW) || !private_check(module, dir, name, &st, directory)) {
+	    errno = e;
+	    logerr("module %s: can't use %s %s%s%s", module, directory ? "directory" : "file", dir ? dir : "", dir ? "/" : "", name);
+	}
+	return -1;
+    }
+    if (fstat(fd, &st)) {
+	logerr("module %s: can't use %s %s%s%s", module, directory ? "directory" : "file", dir ? dir : "", dir ? "/" : "", name);
+    } else if (!private_check(module, dir, name, &st, directory))
+	return fd;
+    close(fd);
+    return -1;
+}
+
+int mavis_private_dir(char *module, char *path)
+{
+    // O_NOFOLLOW does not apply to a symbolic link before a last "." or ".."
+    char *last = strrchr(path, '/');
+    last = last ? last + 1 : path;
+    if (!strcmp(last, ".") || !strcmp(last, "..")) {
+	logmsg("module %s: directory %s ends in %s", module, path, last);
+	return -1;
+    }
+    return private_openat(module, NULL, AT_FDCWD, path, O_DIRECTORY | O_CREAT);
+}
+
+int mavis_private_subdir(char *module, char *dir, int at, char *path, int create)
+{
+    // no descriptor: a removal must not fail for want of one
+    char name[3] = { path[0], path[1], 0 };
+    struct stat st;
+    if (fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW)
+	&& (errno != ENOENT || !create || (mkdirat(at, name, 0700) && errno != EEXIST) || fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW))) {
+	if (errno != ENOENT || create)
+	    logerr("module %s: can't use directory %s/%s", module, dir, name);
+	return -1;
+    }
+    return private_check(module, dir, name, &st, 1);
+}
+
+int mavis_private_file(char *module, char *dir, int at, char *path)
+{
+    // no other user can change the checked subdirectory: at is private
+    return mavis_private_subdir(module, dir, at, path, 0) ? -1 : private_openat(module, dir, at, path, O_RDONLY);
 }
 
 int mavis_check_version(char *version, char *token_version)

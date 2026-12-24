@@ -82,8 +82,8 @@ __all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "SOURCE", "SUPPRESSIONS", "Close
            "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "Syslog", "binary", "concurrently",
            "config", "cpu_seconds", "detect", "dns", "features", "ipv6_available", "local_address", "mavis_stub",
            "needs_loopback_net", "needs_syslog", "needs_udp_diag", "needs_unix_diag", "needs_wchan", "prefix",
-           "radius", "run_in_namespace", "run_with_group_db", "sample", "sanitizers", "skip_without_namespace",
-           "syslog_outside", "tacacs", "tls", "udp_diag_missing", "wchan", "wchan_missing"]
+           "radius", "run_in_namespace", "run_in_pid_namespace", "run_with_group_db", "sample", "sanitizers",
+           "skip_without_namespace", "syslog_outside", "tacacs", "tls", "udp_diag_missing", "wchan", "wchan_missing"]
 
 # top of the source tree: the samples, the RADIUS dictionary
 SOURCE = daemon.TOP
@@ -168,31 +168,48 @@ needs_unix_diag = _skip_where(daemon.unix_diag_missing)
 # set in the namespace of run_with_group_db()
 GROUP_DB = "TACTEST_GROUP_DB"
 UNSHARE = ["unshare", "--user", "--mount", "--map-root-user"]
+# the test user keeps its uid, and the processes get the first pids of a new pid namespace; they end with unshare
+UNSHARE_PID = ["unshare", "--user", "--map-current-user", "--pid", "--fork", "--kill-child", "--mount-proc"]
+# set in the namespace of run_in_pid_namespace()
+PID_NAMESPACE = "TACTEST_PID_NAMESPACE"
 
 
-def skip_without_namespace(test):
-    """test skips where no user and mount namespace can be made."""
-    probe = subprocess.run(UNSHARE + ["true"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+def skip_without_namespace(test, unshare=UNSHARE):
+    """test skips where the namespaces of unshare cannot be made."""
+    probe = subprocess.run(unshare + ["true"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            stdin=subprocess.DEVNULL, timeout=30, check=False)
     if probe.returncode:
-        test.skipTest("no user and mount namespace here: " + probe.stdout.decode("utf-8", "replace").strip())
+        test.skipTest("%s fails here: %s" % (" ".join(unshare), probe.stdout.decode("utf-8", "replace").strip()))
 
 
-def run_in_namespace(test, name, env, mount, pass_fds=()):
-    """Run the test name ("module.Class" or "module.Class.test") in a user and mount namespace, with env set.
+def run_in_namespace(test, name, env, mount, pass_fds=(), unshare=UNSHARE):
+    """Run the test name ("module.Class" or "module.Class.test") in the namespaces of unshare, with env set.
 
-    mount: (source, target) of a bind mount in the namespace. The run must have one test, and that test must pass:
-    a skip fails. test skips where no such namespace can be made.
+    mount: (source, target) of a bind mount in the namespace, or None. The run must have one test, and that test
+    must pass: a skip fails. test skips where no such namespace can be made.
     """
-    skip_without_namespace(test)
-    p = subprocess.run(UNSHARE + ["sh", "-c", 'mount --bind "$0" "$1" && shift && exec "$@"', *mount,
-                                  sys.executable, "-m", "unittest", "-v", name],
+    skip_without_namespace(test, unshare)
+    if name.startswith("__main__."):
+        # "python test_x.py": the namespace imports the module by its name
+        name = os.path.splitext(os.path.basename(sys.modules["__main__"].__file__))[0] + name[len("__main__"):]
+    command = [sys.executable, "-m", "unittest", "-v", name]
+    if mount:
+        command = ["sh", "-c", 'mount --bind "$0" "$1" && shift && exec "$@"', *mount] + command
+    p = subprocess.run(unshare + command,
                        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                        env={**os.environ, **env, "TACTEST_PREFIX": prefix()}, stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, check=False, pass_fds=pass_fds)
     out = p.stdout.decode("utf-8", "replace")
     test.assertEqual(p.returncode, 0, out)
     test.assertRegex(out, r"\nRan 1 test in [^\n]+\n\nOK\s*\Z", out)
+
+
+def run_in_pid_namespace(test):
+    """Outside the namespace: run test again in a new pid namespace, and give True."""
+    if os.environ.get(PID_NAMESPACE):
+        return False
+    run_in_namespace(test, test.id(), {PID_NAMESPACE: "1"}, None, unshare=UNSHARE_PID)
+    return True
 
 
 def run_with_group_db(test, lines, name):
