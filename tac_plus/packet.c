@@ -160,6 +160,8 @@ void send_author_reply(tac_session * session, u_char status, char *msg, char *da
 	msg = data = NULL;
 	arg_cnt = 0;
     }
+    if (session->regex_match_error)
+	mem_free(session->mem, &session->user_msg);	// a message of the backend does not apply to the failed request
     if (!author_args_fit(session, arg_cnt, args)) {
 	if (status == TAC_PLUS_AUTHOR_STATUS_PASS_ADD || status == TAC_PLUS_AUTHOR_STATUS_PASS_REPL)
 	    status = TAC_PLUS_AUTHOR_STATUS_FAIL;
@@ -252,6 +254,8 @@ void send_authen_reply(tac_session * session, int status, char *msg, int msg_len
 	msg = NULL, msg_len = 0;	// no banner of a successful login
 	data = NULL, data_len = 0;
     }
+    if (session->regex_match_error)
+	mem_free(session->mem, &session->user_msg);	// a message of the backend does not apply to the failed request
     int delay = 0;
     int user_msg_len = session->user_msg ? (int) strlen(session->user_msg) : 0;
 

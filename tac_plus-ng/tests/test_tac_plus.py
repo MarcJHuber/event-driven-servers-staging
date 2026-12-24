@@ -1014,6 +1014,25 @@ class RegexMatchError(TacPlusTestCase):
                 self.assertEqual(r.statuses[-1], status, r)
         self.assertEqual([e["user"] for e in stub.requests(type="CHPW")], ["bob"])
 
+    def test_fail_has_no_backend_message(self):
+        """The FAIL after a match error has no user response of the backend."""
+        d = self.start_daemon("""
+	acl = long-port { port =~ /^(a+)+$$/ }
+	user = carol { login = mavis acl = not long-port }
+	user = dave { login = mavis acl = not long-port }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        profile = "{ service = shell { script = { if (acl == long-port) deny permit } } }"
+        Stub(d).set(users={user: {"password": "pw", "profile": profile} for user in ("carol", "dave", "erin", "frank")},
+                    message="Backend note")
+        for login, author, port, status in (("carol", "erin", BACKTRACK, "FAIL"), ("dave", "frank", "tty0", "PASS")):
+            with self.subTest(port=port):
+                r = self.connect(d).ascii_login(login, "pw", port=port)
+                self.assertEqual(r.status_name, status, r.statuses)
+                self.assertEqual("Backend note" in r.server_msg, status == "PASS", r.server_msg)
+                r = self.connect(d).author(author, ["service=shell", "cmd=show"], port=port)
+                self.assertEqual(r.status_name, status if status == "FAIL" else "PASS_ADD", r)
+                self.assertEqual("Backend note" in r.server_msg, status == "PASS", r.server_msg)
+
 
 class LongBackendProfile(TacPlusTestCase):
     """A back-end profile longer than 2 * MAX_INPUT_LINE_LEN parses as a short one."""
