@@ -1577,6 +1577,8 @@ SPLICE_LEN = 0x5EED     # finds the splice() of PipeMutex in /proc/<tid>/syscall
 
 def real_root():
     """True for the root of the initial user namespace, which reads /proc/<pid>/fd of a process in its exit."""
+    if not LINUX:   # the TcpFds decorators call it when the module loads, also where the class skips
+        return False
     with open("/proc/self/uid_map") as f:
         inside, outside = f.readline().split()[:2]
     return os.geteuid() == 0 and (inside, outside) == ("0", "0")
@@ -1722,6 +1724,30 @@ class TcpFds(unittest.TestCase):
                 self.assertTrue(in_its_exit(child.pid), "the child left the state during the call")
                 mutex.release()
                 self.assertEqual(child.wait(10), -signal.SIGKILL)
+
+
+# loads every test module of the directory argv[1] and writes the load errors
+LOAD_ALL_MODULES = """
+import sys, unittest
+loader = unittest.TestLoader()
+loader.discover(sys.argv[1])
+sys.stdout.write("".join(loader.errors))
+sys.exit(1 if loader.errors else 0)
+"""
+
+
+class LoadWithoutProc(unittest.TestCase):
+    """The test modules load where /proc has no Linux files (LINUX is false), as on FreeBSD and OpenBSD."""
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user and mount namespace (Linux, unshare)")
+    def test_modules_load_with_an_empty_proc(self):
+        tactest.skip_without_namespace(self)
+        tests = os.path.dirname(os.path.abspath(__file__))
+        p = subprocess.run(tactest.UNSHARE + ["sh", "-c", 'mount -t tmpfs none /proc && exec "$@"', "sh",
+                                              sys.executable, "-c", LOAD_ALL_MODULES, tests],
+                           env={**os.environ, "TACTEST_PREFIX": daemon.prefix()}, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300, check=False)
+        self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
 
 
 @unittest.skipUnless(LINUX, "process state from /proc")
