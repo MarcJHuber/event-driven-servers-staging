@@ -1575,21 +1575,6 @@ for line in sys.stdin:
 SPLICE_LEN = 0x5EED     # finds the splice() of PipeMutex in /proc/<tid>/syscall
 
 
-def real_root():
-    """True where the euid maps to uid 0 of the parent user namespace.
-
-    uid 0 of the initial namespace owns /proc/<pid>/fd of a process in its exit, and reads it. In a nested namespace,
-    uid 0 of the parent can be another uid: the tests that use real_root() then skip, but do not fail.
-    """
-    euid = os.geteuid()
-    try:
-        with open("/proc/self/uid_map") as f:
-            maps = [[int(n) for n in line.split()] for line in f]
-    except FileNotFoundError:   # no user namespaces (BSD, Linux without CONFIG_USER_NS): only the initial one
-        return euid == 0
-    return any(inside <= euid < inside + count and outside + euid - inside == 0 for inside, outside, count in maps)
-
-
 class PipeMutex:
     """A thread holds the mutex of a pipe: splice() from an empty socket keeps it until the socket gets EOF.
 
@@ -1633,25 +1618,28 @@ class PipeMutex:
 
 
 def in_its_exit(pid):
-    """pid sleeps in its exit (state D, PF_EXITING) and /proc/<pid>/fd gives EACCES."""
+    """pid sleeps in its exit after exit released its memory: state D, PF_EXITING, and vsize 0."""
     with open("/proc/%d/stat" % pid) as f:
         data = f.read()
     fields = data[data.rindex(")") + 2:].split()
-    if fields[0] != "D" or not int(fields[6]) & daemon.PF_EXITING:
-        return False
-    try:
-        with os.scandir("/proc/%d/fd" % pid):     # not os.listdir(), which a test replaces
-            return False
-    except PermissionError:
-        return True
+    return fields[0] == "D" and bool(int(fields[6]) & daemon.PF_EXITING) and fields[20] == "0"
 
 
 @unittest.skipUnless(LINUX, "/proc/<pid>/fd")
 class TcpFds(unittest.TestCase):
     """tcp_fds() and socket_inodes() raise for a live process whose fds they cannot read, not for a process in its exit.
 
-    PipeMutex holds a child in its exit. A live child clears its dumpable flag, which gives the same EACCES.
+    PipeMutex holds a child in its exit. A live child clears its dumpable flag, which gives the same EACCES. A test
+    skips where /proc/<pid>/fd stays readable then, for example for root.
     """
+
+    def skip_where_fds_readable(self, child):
+        try:
+            with os.scandir("/proc/%d/fd" % child.pid):     # not os.listdir(), which a test replaces
+                pass
+        except PermissionError:
+            return
+        self.skipTest("this user reads /proc/<pid>/fd of a process that is not dumpable or in its exit")
 
     def child(self):
         child = subprocess.Popen([sys.executable, "-c", NOT_DUMPABLE_ON_REQUEST],
@@ -1668,6 +1656,7 @@ class TcpFds(unittest.TestCase):
         child.stdin.write(b"\n")
         child.stdin.flush()
         self.assertEqual(child.stdout.read(1), b"x")
+        self.skip_where_fds_readable(child)
 
     def held_child(self):
         """(a child with the last reference to the read end of a pipe, the PipeMutex of that pipe)."""
@@ -1684,6 +1673,7 @@ class TcpFds(unittest.TestCase):
     def stop_in_its_exit(self, child):
         child.kill()
         self.assertTrue(poll(lambda: in_its_exit(child.pid), 10), "the child does not sleep in its exit")
+        self.skip_where_fds_readable(child)
 
     def hidden_after_the_list(self, child, hide):
         """os.listdir() of /proc/<pid>/fd of child succeeds, then hide(child) runs before the readlink()."""
@@ -1696,14 +1686,12 @@ class TcpFds(unittest.TestCase):
             return out
         return mock.patch.object(daemon.os, "listdir", listdir)
 
-    @unittest.skipIf(os.geteuid() == 0, "root reads /proc/<pid>/fd of a process that is not dumpable")
     def test_live_process_that_is_not_dumpable(self):
         child = self.child()
         self.not_dumpable(child)
         with self.assertRaises(PermissionError):
             daemon.tcp_fds(child.pid)
 
-    @unittest.skipIf(real_root(), "the root of the initial user namespace reads /proc/<pid>/fd of a process in its exit")
     def test_process_in_its_exit(self):
         child, mutex = self.held_child()
         self.stop_in_its_exit(child)
@@ -1712,7 +1700,6 @@ class TcpFds(unittest.TestCase):
         mutex.release()
         self.assertEqual(child.wait(10), -signal.SIGKILL)
 
-    @unittest.skipIf(os.geteuid() == 0, "root reads /proc/<pid>/fd of a process that is not dumpable")
     def test_live_process_that_hides_its_fds_after_the_list(self):
         for function in (daemon.tcp_fds, daemon.socket_inodes):
             with self.subTest(function=function.__name__):
@@ -1720,7 +1707,6 @@ class TcpFds(unittest.TestCase):
                 with self.hidden_after_the_list(child, self.not_dumpable), self.assertRaises(PermissionError):
                     function(child.pid)
 
-    @unittest.skipIf(real_root(), "the root of the initial user namespace reads /proc/<pid>/fd of a process in its exit")
     def test_process_that_enters_its_exit_after_the_list(self):
         for function in (daemon.tcp_fds, daemon.socket_inodes):
             with self.subTest(function=function.__name__):
@@ -1732,66 +1718,44 @@ class TcpFds(unittest.TestCase):
                 self.assertEqual(child.wait(10), -signal.SIGKILL)
 
 
-# loads every test module of the directory argv[1], writes the load errors, then the value of real_root()
+# loads every test module of the directory argv[1] and writes the load errors
 LOAD_ALL_MODULES = """
 import sys, unittest
 loader = unittest.TestLoader()
 loader.discover(sys.argv[1])
 sys.stdout.write("".join(loader.errors))
-if loader.errors:
-    sys.exit(1)
-import test_harness
-print("real_root=%s" % test_harness.real_root())
+sys.exit(1 if loader.errors else 0)
 """
 
 
 class ModuleLoad(unittest.TestCase):
-    """The test modules load, and real_root() is correct, where /proc has not all Linux files or uid_map is empty.
-
-    The TcpFds decorators call real_root() when the module loads, also where the class skips.
-    """
-
-    def load_in(self, unshare, proc=None):
-        """real_root() after all test modules load in the namespaces of unshare, with a tmpfs on /proc that holds the
-        dirs proc (None: the /proc of the namespace)."""
-        tactest.skip_without_namespace(self, unshare)
-        command = [sys.executable, "-c", LOAD_ALL_MODULES, os.path.dirname(os.path.abspath(__file__))]
-        if proc is not None:
-            setup = "mount -t tmpfs none /proc" + "".join(" && mkdir -p /proc/%s" % d for d in proc)
-            command = ["sh", "-c", setup + ' && exec "$@"', "sh"] + command
-        p = subprocess.run(unshare + command, env={**os.environ, "TACTEST_PREFIX": daemon.prefix()},
-                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300,
-                           check=False)
-        out = p.stdout.decode("utf-8", "replace")
-        self.assertEqual(p.returncode, 0, out)
-        return out.splitlines()[-1]
+    """The test modules load where /proc has no Linux files (LINUX is false), as on FreeBSD and OpenBSD."""
 
     @unittest.skipUnless(LINUX and shutil.which("unshare") and shutil.which("mount"),
                          "a user and mount namespace (Linux, unshare, mount)")
     def test_empty_proc(self):
-        """LINUX is false, as on FreeBSD and OpenBSD: no user namespaces, so root is the root of the only one."""
-        self.assertEqual(self.load_in(tactest.UNSHARE, []), "real_root=True")
+        tactest.skip_without_namespace(self)
+        p = subprocess.run(tactest.UNSHARE + ["sh", "-c", 'mount -t tmpfs none /proc && exec "$@"', "sh",
+                                              sys.executable, "-c", LOAD_ALL_MODULES,
+                                              os.path.dirname(os.path.abspath(__file__))],
+                           env={**os.environ, "TACTEST_PREFIX": daemon.prefix()}, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300, check=False)
+        self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
 
-    @unittest.skipUnless(LINUX and shutil.which("unshare") and shutil.which("mount"),
-                         "a user and mount namespace (Linux, unshare, mount)")
-    def test_no_uid_map(self):
-        """LINUX is true, and /proc/self/uid_map is absent, as on a kernel without CONFIG_USER_NS."""
-        self.assertEqual(self.load_in(tactest.UNSHARE, ["self/task"]), "real_root=True")
 
-    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user namespace (Linux, unshare)")
-    def test_empty_uid_map(self):
-        """A user namespace without a map: uid_map is empty, and the euid is the overflow uid."""
-        self.assertEqual(self.load_in(["unshare", "--user"]), "real_root=False")
+class TcpFdsInANamespace(unittest.TestCase):
+    """A TcpFds test that runs for the test user also runs for uid 0 of a namespace that maps to the test user."""
 
     @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user namespace (Linux, unshare)")
-    def test_root_of_a_child_namespace(self):
-        """uid 0 of a child namespace that maps to the euid of the test: True only where that is uid 0."""
-        self.assertEqual(self.load_in(tactest.UNSHARE), "real_root=%s" % (os.geteuid() == 0))
-
-    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user namespace (Linux, unshare)")
-    def test_nested_namespace(self):
-        """uid 0 of a namespace in a child namespace maps to uid 0 of the parent: True, so the tests skip."""
-        self.assertEqual(self.load_in(tactest.UNSHARE + ["unshare", "--user", "--map-root-user"]), "real_root=True")
+    def test_process_in_its_exit_in_a_nested_namespace(self):
+        """The map of the inner namespace is 0 0 1, and uid 0 of the parent is the test user."""
+        result = unittest.TestResult()
+        TcpFds("test_process_in_its_exit").run(result)
+        self.assertEqual(result.failures + result.errors, [])
+        if result.skipped:
+            self.skipTest(result.skipped[0][1])
+        tactest.run_in_namespace(self, "test_harness.TcpFds.test_process_in_its_exit", {}, None,
+                                 unshare=tactest.UNSHARE + ["unshare", "--user", "--map-root-user"])
 
 
 @unittest.skipUnless(LINUX, "process state from /proc")
