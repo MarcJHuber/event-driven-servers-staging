@@ -2105,6 +2105,71 @@ class PapPasswordAfterAMavisAnswer(TacPlusTestCase):
         self.assertEqual(requests, ["AUTH", "AUTH"])
 
 
+class AugmentedEnableLine(TacPlusTestCase):
+    """The daemon reads the "<user> <password>" line of an augmented enable one time, also after a MAVIS answer.
+
+    It asked for the line again after the answer, did not check the password of the second line, and the
+    result of the first line decided. The tac_plus-ng counterpart is in test_mavis.py (upstream 704).
+    """
+
+    CONFIG = None
+    LOCAL = """
+	augmented-enable = permit
+	user = bob {
+		login = clear bpw
+		enable = login
+	}
+"""
+
+    def enable(self, lines, backend=MAVIS_BACKEND, extra=""):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + backend + self.LOCAL + extra)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw", "profile": "{ enable = login }"}})
+        with d.connect() as c:
+            r = c.enable(lines, user="$enable$")
+        return r.statuses, [(e["type"], e["user"], e["result"]) for e in stub.requests()]
+
+    def test_a_mavis_user_and_no_second_line(self):
+        self.assertEqual(self.enable(["alice apw", "bob wrong"]), (["GETPASS", "PASS"], [("AUTH", "alice", "ACK")]))
+
+    def test_a_wrong_mavis_password(self):
+        self.assertEqual(self.enable(["alice wrong", "bob bpw"]), (["GETPASS", "FAIL"], [("AUTH", "alice", "NAK")]))
+
+    def test_an_unknown_user(self):
+        self.assertEqual(self.enable(["carol x", "bob bpw"]), (["GETPASS", "FAIL"], [("AUTH", "carol", "NOTFOUND")]))
+
+    def test_login_prefetch(self):
+        """The INFO request of "login backend = mavis prefetch" is for the user of the line."""
+        backend = MAVIS_BACKEND.replace("login backend = mavis chpass", "login backend = mavis prefetch chpass")
+        self.assertNotEqual(backend, MAVIS_BACKEND)
+        self.assertEqual(self.enable(["alice apw"], backend),
+                         (["GETPASS", "PASS"], [("INFO", "alice", "ACK"), ("AUTH", "alice", "ACK")]))
+
+    def test_a_local_user(self):
+        """The control: a local user needs no MAVIS request."""
+        for line, status in (("bob bpw", "PASS"), ("bob wrong", "FAIL")):
+            with self.subTest(line=line):
+                self.assertEqual(self.enable([line]), (["GETPASS", status], []))
+
+    def test_a_line_without_a_user_name(self):
+        for line in ("bpw", " bpw"):
+            with self.subTest(line=line):
+                self.assertEqual(self.enable([line, "bob bpw"]), (["GETPASS", "FAIL"], []))
+
+    def test_a_rewrite_gives_no_user_name_to_a_line_without_one(self):
+        """The rewrite of the user name applies to the user of the line, not to an empty user name."""
+        extra = """
+	rewrite = rw {
+		rewrite /^$$/ bob
+		rewrite /^BOB$$/ bob
+	}
+	host = rw { address = 127.0.0.1/32 rewrite user = rw }
+"""
+        for line, status in ((" bpw", "FAIL"), ("BOB bpw", "PASS")):
+            with self.subTest(line=line):
+                self.assertEqual(self.enable([line], extra=extra), (["GETPASS", status], []))
+
+
 def crypt_md5(test, password):
     """An MD5-crypt hash from the crypt() of Perl (the crypt module of Python is gone in 3.13)."""
     salt = "$1$tactest$"

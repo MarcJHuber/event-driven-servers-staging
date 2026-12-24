@@ -927,28 +927,32 @@ static void do_enable_augmented(tac_session *session)
     enum hint_enum hint = hint_default;
     char *follow = NULL, *resp = "Permission denied.", *u;
 
+    // read the line once (a MAVIS answer calls this function again), before the user lookup
+    if (!session->enable_augmented_line) {
+	if (!session->authen_data->msg) {
+	    send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_GETPASS, "Password: ", 0, NULL, 0, TAC_PLUS_REPLY_FLAG_NOECHO);
+	    return;
+	}
+	u = strchr(session->authen_data->msg, ' ');
+	// a line without a user name fails before a "rewrite user" can give it one
+	if (!u || u == session->authen_data->msg) {
+	    report_auth(session, "enable login", hint);
+	    send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL, resp, 0, NULL, 0, 0);
+	    return;
+	}
+	session->enable_augmented_line = BISTATE_YES;
+	*u++ = 0;
+	session->username = session->authen_data->msg;
+	session->password = u;
+	session->authen_data->msg = NULL;
+	if (password_requirements_failed(session, "enable login"))
+	    return;
+    }
+
     lookup_and_set_user(session);
 
-    if (query_mavis_info_login(session, do_enable_augmented))
+    if (session->username[0] && query_mavis_info_login(session, do_enable_augmented))
 	return;
-
-    if ((!session->enable || (session->enable->type != S_permit && session->enable->type != S_follow)) && !session->authen_data->msg) {
-	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_GETPASS, "Password: ", 0, NULL, 0, TAC_PLUS_REPLY_FLAG_NOECHO);
-	return;
-    }
-
-    if (session->authen_data->msg) {
-	u = strchr(session->authen_data->msg, ' ');
-	if (u) {
-	    *u++ = 0;
-	    session->username = session->authen_data->msg;
-	    session->password = u;
-	    session->authen_data->msg = NULL;
-	    if (password_requirements_failed(session, "enable login"))
-		return;
-	    lookup_and_set_user(session);
-	}
-    }
 
     set_pwdat(session, &pwdat, &pw_ix);
     set_taglist(session);
