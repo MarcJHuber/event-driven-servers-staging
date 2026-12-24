@@ -209,8 +209,8 @@ static void checksum_start(struct context *ctx, char *arg)
 	if ((ctx->io_offset_end != -1)
 	    && (ctx->remaining > ctx->io_offset_end + 1))
 	    ctx->remaining = ctx->io_offset_end + 1;
-	if (ctx->io_offset > ctx->remaining)
-	    ctx->io_offset = ctx->remaining;	// a restart point after the end: no data
+	if (ctx->io_offset >= ctx->remaining)
+	    ctx->io_offset = ctx->remaining, ctx->remaining = 0;	// a restart point at or after the end: no data, no file read
 	ctx->io_offset_start = ctx->io_offset;	// the reply range starts where the hash starts (also after REST)
 	ctx->offset = ctx->io_offset;
     } else

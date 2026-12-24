@@ -133,6 +133,8 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 	&& !ctx->zstream
 #endif
 	) {
+	if (ctx->transfer_in_progress && ctx->filename[0])
+	    ftp_log(ctx, LOG_TRANSFER, "O");	// no data: an empty file or a restart point at the end
 	if (ctx->mode != 'z' || ctx->filesize == 0
 #ifdef WITH_ZLIB
 	    || ctx->deflate_level == 0

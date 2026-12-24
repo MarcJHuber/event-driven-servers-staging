@@ -87,8 +87,11 @@ void h_retr(struct context *ctx, char *arg)
 	if ((ctx->io_offset_end != -1)
 	    && (ctx->remaining > ctx->io_offset_end + 1))
 	    ctx->remaining = ctx->io_offset_end + 1;
-	if (ctx->io_offset > ctx->remaining)
-	    ctx->io_offset = ctx->remaining;	// a restart point after the end: no data
+	if (ctx->conversion == CONV_MD5 || ctx->conversion == CONV_CRC) {
+	    if (ctx->io_offset > ctx->remaining)	// file2buffer() reads the whole file for the checksum record
+		ctx->io_offset = ctx->remaining;
+	} else if (ctx->io_offset >= ctx->remaining)
+	    ctx->io_offset = ctx->remaining = 0;	// a restart point at or after the end: no data, no file read
 	ctx->offset = 0;
 	ctx->bytecount = 0;
 	ctx->count_files++;
