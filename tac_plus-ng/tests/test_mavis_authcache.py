@@ -5,8 +5,9 @@ out" of its module), as ldapmavis-mt and the LDAP, PAM and RADIUS
 back-ends do. Its journal counts the requests that get to the back-end.
 """
 
-from tactest import DaemonTestCase, Stub
+from tactest import DaemonTestCase, Stub, needs_loopback_net
 from test_mavis import BACKEND, PERMIT
+from test_radius import DICTIONARY, NAS, SECRET
 
 ONESHOT = """
 		script out {
@@ -186,3 +187,63 @@ class AuthCache(DaemonTestCase):
             r = c.ascii_login("alice", "", data=["apw", "new", "new"])
         self.assertEqual(r.statuses, ["GETPASS", "FAIL"], r)
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("INFO", "ACK"), ("AUTH", "NAK")])
+
+
+class RefusedAuthAfterACachedHash(DaemonTestCase):
+    """After a password hash is in the cache, a login of another type sends AUTH: only an ACK answer permits it.
+
+    The hash of a PAP login also answered an ASCII login (and the reverse) that the back-end answered NOTFOUND.
+    """
+
+    CONFIG = None
+
+    def start(self, top="", script="", listen=None):
+        body = "\tmavis cache timeout = 120\n" + top + Stub.module(childs=(1, 1), script=script) + BACKEND + PERMIT
+        d = self.start_daemon(body, **({"listen": listen} if listen else {}))
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        return d, stub
+
+    def assert_refused_after(self, d, stub, first, second):
+        with d.connect() as c:
+            self.assertEqual(getattr(c, first)("alice", "apw").status_name, "PASS")
+        stub.set(users={}, result={"AUTH": "NOTFOUND"})
+        with d.connect() as c:
+            self.assertEqual(getattr(c, second)("alice", "apw").status_name, "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("AUTH", "NOTFOUND")])
+
+    def test_ascii_login_after_pap(self):
+        d, stub = self.start()
+        self.assert_refused_after(d, stub, "pap", "ascii_login")
+
+    def test_pap_after_ascii_login(self):
+        d, stub = self.start()
+        self.assert_refused_after(d, stub, "ascii_login", "pap")
+
+    def test_ascii_login_after_pap_with_authcache(self):
+        """The same with "mavis authcache" and a back-end that sends PASSWORD_ONESHOT."""
+        d, stub = self.start("\tmavis authcache\n", ONESHOT)
+        self.assert_refused_after(d, stub, "pap", "ascii_login")
+
+    def test_ascii_login_after_pap_with_a_nak(self):
+        """The control: a NAK answer already failed the login."""
+        d, stub = self.start()
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        stub.set(users={"alice": {"password": "new"}})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "FAIL")
+
+    @needs_loopback_net
+    def test_radius_pap_after_tacacs_pap(self):
+        """RADIUS PAP checks the login password, so it sends AUTH after a TACACS+ PAP login."""
+        d, stub = self.start(f'\tinclude = "{DICTIONARY}"\n\tdevice radius-nas {{ address = {NAS} radius.key = {SECRET} }}\n',
+                             listen={"radius": "realm = default protocol = UDP"})
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        stub.set(users={}, result={"AUTH": "NOTFOUND"})
+        with d.radius(SECRET, listener="radius", source=NAS) as client:
+            reply = client.access_request("alice", "apw", message_authenticator=True)
+        self.assertEqual(reply.code, 3, reply)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("AUTH", "NOTFOUND")])
+

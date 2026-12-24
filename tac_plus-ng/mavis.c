@@ -589,7 +589,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     int is_chal = !strcmp(type, AV_V_TACTYPE_CHAL);
     int is_mfa = !strcmp(type, AV_V_TACTYPE_MFA);
     int is_mab = !strcmp(type, AV_V_TACTYPE_MAB);
-    if (is_auth && (session->challenge || session->passwd_oneshot))
+    // only an ACK permits an AUTH request: a cached hash of another login type must not decide it
+    if (is_auth)
 	session->mavisauth_res = S_deny;
     int stale = session->mavis_data->stale;
     // an endpoint has no password to change
