@@ -227,7 +227,7 @@ static void mavis_switch(tac_session *session, av_ctx *avc, int result)
 	int keep = session->user && session->user->avc && session->user_is_session_specific && session->user->realm->caching_period;
 	// the user keeps the attributes of the answer that made it: these replies only confirm a response
 	const char *type = session->mavis_data->mavistype;
-	int keep_avc = session->user && session->user->avc && session->ctx->realm->caching_period
+	int keep_avc = session->user && session->user->avc
 	    && (!strcmp(type, AV_V_TACTYPE_MSCHAP) || !strcmp(type, AV_V_TACTYPE_CHAP) || !strcmp(type, AV_V_TACTYPE_MFA));
 	if (session->user && !malformed && !keep && !keep_avc) {
 	    if (session->user->avc)
