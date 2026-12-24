@@ -47,29 +47,29 @@ static void do_accept_c(struct context *ctx, int cur)
 #ifdef WITH_SSL
 static void do_accept_c(struct context *ctx, int cur)
 {
-    int r;
+    int res;
 
     DebugIn(DEBUG_NET);
 
     io_clr_i(ctx->io, cur);
     io_clr_o(ctx->io, cur);
 
-    switch (SSL_accept(ctx->ssl)) {
+    ERR_clear_error();
+    switch ((res = SSL_accept(ctx->ssl))) {
     default:			/* not completed */
-	r = 0;
 	io_set_cb_i(ctx->io, cur, (void *) do_accept_c);
 	io_set_cb_o(ctx->io, cur, (void *) do_accept_c);
 	io_set_cb_e(ctx->io, cur, (void *) cleanup_error);
 	io_set_cb_h(ctx->io, cur, (void *) cleanup_error);
-	if (SSL_want_read(ctx->ssl)) {
+	/* SSL_want_read() stays set after a fatal error: ask SSL_get_error() */
+	switch (SSL_get_error(ctx->ssl, res)) {
+	case SSL_ERROR_WANT_READ:
 	    io_set_i(ctx->io, cur);
-	    r++;
-	}
-	if (SSL_want_write(ctx->ssl)) {
+	    break;
+	case SSL_ERROR_WANT_WRITE:
 	    io_set_o(ctx->io, cur);
-	    r++;
-	}
-	if (!r) {
+	    break;
+	default:
 	    logmsg("SSL_accept(%s:%d): %s", __FILE__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	    cleanup(ctx, cur);
 	}

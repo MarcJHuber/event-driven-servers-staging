@@ -49,6 +49,9 @@ static void cleanup_context(struct context *ctx, int cur)
 	exit(EX_OK);
     }
 
+    /* data read for a side that closed before it could go out */
+    buffer_free_all(ctx->bufi);
+    buffer_free_all(ctx->bufo);
     free(ctx);
 
     set_proctitle(die_when_idle ? ACCEPT_NEVER : ACCEPT_YES);
@@ -121,49 +124,66 @@ static void tls_cleanup(struct context *ctx, int cur)
 }
 #else
 #ifdef WITH_SSL
-static void ssl_cleanup(struct context *ctx, int cur)
+static void ssl_cleanup(struct context *, int);
+
+/* may_wait 0: close when the TLS shutdown would have to wait */
+static void ssl_end(struct context *ctx, int cur, int may_wait)
 {
-    int r = 0;
     Debug((DEBUG_PROC, "ssl_cleanup\n"));
     io_clr_i(ctx->io, cur);
     io_clr_o(ctx->io, cur);
-    if (1 != SSL_shutdown(ctx->ssl)) {
-	io_set_cb_i(ctx->io, cur, (void *) ssl_cleanup);
-	io_set_cb_o(ctx->io, cur, (void *) ssl_cleanup);
-	if (SSL_want_read(ctx->ssl)) {
-	    io_set_i(ctx->io, cur);
-	    r++;
-	}
-	if (SSL_want_write(ctx->ssl)) {
-	    io_set_o(ctx->io, cur);
-	    r++;
+    /* no shutdown for a handshake that did not complete */
+    if (SSL_is_init_finished(ctx->ssl)) {
+	int res, err;
+	ERR_clear_error();
+	res = SSL_shutdown(ctx->ssl);
+	err = res < 0 ? SSL_get_error(ctx->ssl, res) : SSL_ERROR_NONE;
+	if (may_wait && (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)) {
+	    io_set_cb_i(ctx->io, cur, (void *) ssl_cleanup);
+	    io_set_cb_o(ctx->io, cur, (void *) ssl_cleanup);
+	    if (err == SSL_ERROR_WANT_READ)
+		io_set_i(ctx->io, cur);
+	    else
+		io_set_o(ctx->io, cur);
+	    return;
 	}
     }
-    if (!r) {
-	SSL_free(ctx->ssl);
-	ctx->ssl = NULL;
-	cleanup_finish_i(ctx, cur);
-    }
+    /* the error queue is per thread: leave no error for the next connection */
+    ERR_clear_error();
+    SSL_free(ctx->ssl);
+    ctx->ssl = NULL;
+    cleanup_finish_i(ctx, cur);
+}
+
+static void ssl_cleanup(struct context *ctx, int cur)
+{
+    ssl_end(ctx, cur, 1);
 }
 #endif
 #endif				/* WITH_SSL */
 
 void cleanup_error(struct context *ctx, int cur)
 {
+    /* a back-end error keeps the client TLS state: output for the client can wait */
+    if (cur == ctx->ifn) {
 #ifdef WITH_TLS
-    tls_free(ctx->ssl);
-    ctx->ssl = NULL;
+	tls_free(ctx->ssl);
+	ctx->ssl = NULL;
 #else
 #ifdef WITH_SSL
-    SSL_free(ctx->ssl);
-    ctx->ssl = NULL;
+	ERR_clear_error();
+	SSL_free(ctx->ssl);
+	ctx->ssl = NULL;
 #endif				/* WITH_SSL */
 #endif
+    }
     cleanup(ctx, cur);
 }
 
 void cleanup(struct context *ctx, int cur)
 {
+    int idle __attribute__((unused)) = cur < 0;	/* called by the idle timer */
+
     Debug((DEBUG_PROC, "+ %s(%d)\n", __func__, cur));
 
     if (ctx == ctx_spawnd)	// it closes descriptor 0
@@ -192,7 +212,7 @@ void cleanup(struct context *ctx, int cur)
 #else
 #ifdef WITH_SSL
 	if (ctx->ssl)
-	    ssl_cleanup(ctx, cur);
+	    ssl_end(ctx, cur, !idle);	/* the idle timer stays due: no wait */
 	else
 #endif				/* WITH_SSL */
 #endif				/* WITH_SSL */
