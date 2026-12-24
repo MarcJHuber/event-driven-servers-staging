@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: fc9ba58bda1355c276157f1d982277ce2241d202 $
+   $Id: 7faeb69fbc45cdc17c3ab37f52487d5f9e862339 $
      __________________________________________________________
 
    Table of Contents
@@ -1481,6 +1481,10 @@ Password: myusername mypassword
 #
        enable [ level ] = login needs to be set in the users'
        profile for this option to take effect.
+       The daemon asks for this line one time, also when MAVIS
+       checks the password. The device script, a rewrite user and
+       the user lookup use the user name of the line. A line
+       without a user name fails.
        Default: augmented-enable = deny
        augmented-enable will only take effect if the NAS tries to
        authenticate a username matching the regex
