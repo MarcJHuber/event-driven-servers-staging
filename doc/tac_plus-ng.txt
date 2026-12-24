@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: ccf527627d33e08eb7671c6a70637d9ad0a1b388 $
+   $Id: fc9ba58bda1355c276157f1d982277ce2241d202 $
      __________________________________________________________
 
    Table of Contents
@@ -981,6 +981,16 @@ syslog filter = 46 # 2 + 4 + 8 + 32
 
    Please note that filtering actual error messages is not
    supported.
+
+   The syslog messages and the debug output escape the text as the
+   log formats do: a control character becomes a backslash and
+   three octal digits (for example, \012 for a line feed), and a
+   backslash becomes two backslashes. Thus a line feed in a user
+   name does not start a new line. The TACACS+ packet dump of the
+   debug output and the EAP identity warning use C escapes, for
+   example \n for a line feed. The RADIUS packet dump uses the
+   escapes of the log formats. The color sequences of the debug
+   output to a terminal stay.
 
    Log destinations may contain strftime(3)-style character
    sequences, e.g.:
