@@ -946,6 +946,8 @@ void report_string(tac_session *, int, int, char *, char *, int);
 void report_hex(tac_session *, int, int, u_char *, int);
 void report(tac_session *, int, int, char *, ...)
     __attribute__((format(printf, 4, 5)));
+void report_escaped(tac_session *, int, int, char *, ...)
+    __attribute__((format(printf, 4, 5)));
 
 /* packet.c */
 void send_authen_reply(tac_session *, int, char *, int, u_char *, int, u_char);

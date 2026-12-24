@@ -46,8 +46,10 @@ import subprocess
 import time
 import unittest
 
-from tactest import LINUX, SOURCE, DaemonTestCase, Stub, features, needs_loopback_net, radius, sample, tls
+from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, features, needs_loopback_net, needs_syslog, radius, sample,
+                     syslog_outside, tls)
 from tactest.daemon import scratch_dir
+from test_report_escape import Terminal
 
 needs_crypto = unittest.skipUnless("crypto" in features(),
                                    "MS-MPPE keys need a build with WITH_CRYPTO")
@@ -3914,6 +3916,11 @@ class EapState(EapTlsTestCase):
                          (radius.EAP_FAILURE, 1, 4))
 
 
+EVIL_IDENTITY = "evil\x1b[2J\nidentity"
+IDENTITY_WARNING = ('EAP-Response/Identity "evil\\033[2J\\nidentity" differs from '
+                    'certificate identity "cert-user"; using the certificate identity')
+
+
 class EapReportLog(EapTlsTestCase):
     """The report() warnings of the identity mismatch and unknown State paths.
 
@@ -3927,12 +3934,27 @@ class EapReportLog(EapTlsTestCase):
     def test_identity_mismatch_logs_the_escaped_peer_identity(self):
         """A control character in the unauthenticated identity must not reach the log raw."""
         c = self.radius("radsecret")
-        peer = EapTlsPeer(c, self.ca, "evil\nidentity", cert=self.client_cert)
+        peer = EapTlsPeer(c, self.ca, EVIL_IDENTITY, cert=self.client_cert)
         peer.handshake()
         self.assertEqual(peer.last_reply.code_name, "Access-Accept", peer.last_reply)
-        log = self.wait_log("report", 'EAP-Response/Identity "evil\\nidentity" differs from '
-                                      'certificate identity "cert-user"; using the certificate identity')
-        self.assertNotIn('"evil\nidentity"', log, "raw control character in the log")
+        log = self.wait_log("report", IDENTITY_WARNING)
+        self.assertNotIn("\x1b", log, "raw control character in the log")
+        self.assertNotIn('"evil\n', log, "raw control character in the log")
+
+    def test_identity_mismatch_logs_the_escaped_certificate_identity(self):
+        """A line feed in the CN of the client certificate is escaped too."""
+        cert = self.ca.issue("lf-user", "/CN=cert\nuser")
+        peer = EapTlsPeer(self.radius("radsecret"), self.ca, "alice", cert=cert)
+        self.assert_eap_failure(peer)
+        log = self.wait_log("report", 'EAP-Response/Identity "alice" differs from certificate identity "cert\\nuser"')
+        self.assertNotIn("cert\nuser", log, "raw control character in the log")
+
+    def test_identity_mismatch_logs_the_octal_value_of_a_byte_above_0x7f(self):
+        c = self.radius("radsecret")
+        peer = EapTlsPeer(c, self.ca, "alic\u00e9", cert=self.client_cert)
+        peer.handshake()
+        self.assertEqual(peer.last_reply.code_name, "Access-Accept", peer.last_reply)
+        self.wait_log("report", 'EAP-Response/Identity "alic\\303\\251" differs from certificate identity "cert-user"')
 
     def test_unknown_state_warning_names_the_device(self):
         c = self.radius("radsecret")
@@ -3940,6 +3962,43 @@ class EapReportLog(EapTlsTestCase):
         self.assertEqual(r.code_name, "Access-Reject", r)
         self.wait_log("report", "EAP: unknown or expired State from 127.0.0.6 "
                                 "(EAP state is worker-local")
+
+
+class EapIdentityWarning(EapTlsTestCase):
+    """The identity mismatch warning in syslog and on a terminal: EapReportLog checks the file of "debug redirect"."""
+
+    CONFIG = None
+
+    def handshake(self, **kw):
+        server = self.server_certificate()
+        d = self.start_daemon(EAP_POLICY % (server[0], server[1], self.ca.cert), udp=True, **kw)
+        peer = EapTlsPeer(self.radius("radsecret", daemon=d), self.ca, EVIL_IDENTITY, cert=self.client_cert)
+        peer.handshake()
+        self.assertEqual(peer.last_reply.code_name, "Access-Accept", peer.last_reply)
+        return d
+
+    @needs_syslog
+    @unittest.skipIf(os.environ.get("TACTEST_DEBUG"), "with a debug mask, the worker logs to stderr")
+    def test_syslog(self):
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        self.handshake()
+        deadline = time.monotonic() + 5
+        while not any(b"EAP-Response/Identity" in m for m in log.messages) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        rows = [m for m in log.messages if b"EAP-Response/Identity" in m]
+        self.assertEqual(len(rows), 1, log.messages)
+        self.assertIn(IDENTITY_WARNING.encode(), rows[0])
+        self.assertNotIn(b"\x1b", rows[0])
+
+    def test_terminal(self):
+        terminal = Terminal(self)
+        self.handshake(debug=1 << 20, preexec_fn=terminal.attach)
+        terminal.started()
+        text = terminal.wait(IDENTITY_WARNING)
+        self.assertIn(IDENTITY_WARNING, text)
+        self.assertNotIn("\x1b[2J", text)
 
 
 class EapProxyState(EapTlsTestCase):

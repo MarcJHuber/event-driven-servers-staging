@@ -745,13 +745,14 @@ static char *eap_extract_identity(tac_session *session, struct eap_session *es)
 	     * carry control characters that would forge log lines. Log it
 	     * escaped; the certificate identity is trusted and lowercased.
 	     */
-	    char escaped[4 * 255 + 1];
-	    size_t outlen = sizeof(escaped);
+	    char escaped[4 * 255 + 1], escaped_cert[4 * 255 + 1];
+	    size_t outlen = sizeof(escaped), outlen_cert = sizeof(escaped_cert);
 
 	    escape_string(es->identity.txt, es->identity.len, escaped, &outlen);
-	    report(session, LOG_WARNING, ~0,
-		   "EAP: EAP-Response/Identity \"%s\" differs from certificate identity \"%s\"; using the certificate identity",
-		   escaped, identity);
+	    escape_string(identity, strlen(identity), escaped_cert, &outlen_cert);
+	    report_escaped(session, LOG_WARNING, ~0,
+			   "EAP: EAP-Response/Identity \"%s\" differs from certificate identity \"%s\"; using the certificate identity",
+			   escaped, escaped_cert);
 	}
 	break;
     case S_eap_identity:

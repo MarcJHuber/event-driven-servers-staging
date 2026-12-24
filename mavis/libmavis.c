@@ -913,7 +913,7 @@ char *escape_string(char *in, size_t inlen, char *out, size_t *outlen)
     char *v = out;
     size_t outlen_max = *outlen - 4, len = 0;
     for (char *t = in; inlen && len < outlen_max; t++, inlen--) {
-	int c = *t;
+	int c = (u_char) *t;
 	if (!isprint(c)) {
 	    *v++ = '\\';
 	    switch (c) {

@@ -109,7 +109,7 @@ static void report_msg(tac_session *session, int priority, int level, char *msg)
 	syslog(priority, "%s %s%s", device_addr, (priority & LOG_PRIMASK) == LOG_ERR ? "Error: " : "", msg);
 }
 
-void report(tac_session *session, int priority, int level, char *fmt, ...)
+static void vreport(tac_session *session, int priority, int level, int escape, char *fmt, va_list ap)
 {
     int msgclass = priority >> 3;
     if (msgclass > 0 && msgclass < LOGID_MAX && !((common_data.syslog_filter >> (msgclass - 1)) & 1))
@@ -120,14 +120,39 @@ void report(tac_session *session, int priority, int level, char *fmt, ...)
     if (!report_flag_set(session, priority, level))
 	return;
 
-    char buf[2048], *msg;
+    char buf[2048], *raw;
+    vsnprintf_buf(&raw, buf, sizeof(buf), fmt, ap);
+
+    // escape msg as the log formats do: a line feed in a user name must not start a new line
+    char *msg = raw;
+    if (escape) {
+	size_t raw_len = strlen(raw);
+	size_t msg_len = 4 * raw_len + 11;	// ememcpy() writes up to 4 bytes for each byte and keeps 10 bytes free
+	msg = Xcalloc(1, msg_len);
+	msg[ememcpy(msg, raw, raw_len, msg_len)] = 0;
+    }
+    report_msg(session, priority, level, msg);
+    if (msg != raw)
+	free(msg);
+    if (raw != buf)
+	free(raw);
+}
+
+void report(tac_session *session, int priority, int level, char *fmt, ...)
+{
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf_buf(&msg, buf, sizeof(buf), fmt, ap);
+    vreport(session, priority, level, 1, fmt, ap);
     va_end(ap);
-    report_msg(session, priority, level, msg);
-    if (msg != buf)
-	free(msg);
+}
+
+// as report(), for a trusted text: the colors of common_data, and client data that is escaped already
+void report_escaped(tac_session *session, int priority, int level, char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vreport(session, priority, level, 0, fmt, ap);
+    va_end(ap);
 }
 
 void report_hex(tac_session *session, int priority, int level, u_char *ptr, int len)
@@ -151,7 +176,7 @@ void report_hex(tac_session *session, int priority, int level, u_char *ptr, int 
 	*t = 0;
 	len -= i;
 
-	report(session, priority, level, "%s%s%s", common_data.font_red, buf, common_data.font_plain);
+	report_escaped(session, priority, level, "%s%s%s", common_data.font_red, buf, common_data.font_plain);
     }
 }
 
@@ -168,8 +193,8 @@ void report_string(tac_session *session, int priority, int level, char *pre, cha
 	}
 	char *m = escape_string(p, len, v, &outlen);
 
-	report(session, priority, level, "%s%s%s (len: %d): %s%s%s", common_data.font_red, pre, common_data.font_plain, len, common_data.font_blue, m,
-	       common_data.font_plain);
+	report_escaped(session, priority, level, "%s%s%s (len: %d): %s%s%s", common_data.font_red, pre, common_data.font_plain, len, common_data.font_blue, m,
+		       common_data.font_plain);
 	if (v != buf)
 	    free(v);
 	if (level & DEBUG_HEX_FLAG)
