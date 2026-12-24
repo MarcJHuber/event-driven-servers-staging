@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 7faeb69fbc45cdc17c3ab37f52487d5f9e862339 $
+   $Id: 172aaf0fc00c3eddec5a31d2358a691a4016c920 $
      __________________________________________________________
 
    Table of Contents
@@ -1588,11 +1588,11 @@ login backend = mavis chalresp noecho
        current user retains its groups, profile and cached login
        password. When the session realm has no cache period, an
        MSCH reply also keeps the user of the INFO reply, with its
-       groups, profile and account validity dates. But without a
-       cache period, the attributes of the MSCH reply replace the
-       attributes of the INFO reply. Thus, when the MSCH reply has
-       no MEMBEROF, a memberof condition does not find the
-       directory groups of the INFO reply. A child realm takes a
+       groups, profile and account validity dates. In both cases,
+       the user also keeps the attributes of the INFO reply, for
+       example MEMBEROF. The attributes of the MSCH reply do not
+       replace them. A CHAP reply and an MFA reply also do not
+       replace the attributes of the user. A child realm takes a
        mavis cache timeout from 0 to 10 as no cache period. In
        both cases, the daemon checks the account validity dates in
        the final reply for a user from MAVIS.
