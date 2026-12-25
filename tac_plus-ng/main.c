@@ -1498,6 +1498,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 			    *p++ = '/';
 
 			    const X509_NAME *x;
+			    char buf[512];	// a full DN: without an AKI, its MD5 names the CRL directory
 			    if (common_data.debug & DEBUG_NET_FLAG) {
 				x = X509_get_subject_name(cer);
 				if (x) {
