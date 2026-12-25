@@ -388,6 +388,161 @@ class MalformedReply(unittest.TestCase):
         self.assertEqual(lines, ["authc ack", "Message-Authenticator=...", "Reply-Message="])
 
 
+def authen_reply(status, msg=b"", data=b""):
+    return struct.pack("!BBHH", status, 0, len(msg), len(data)) + msg + data
+
+
+def author_reply(status, args=(), msg=b"", data=b""):
+    """RFC 8907 6.2: the fixed fields, the argument lengths, the server message, the data, the arguments."""
+    return (struct.pack("!BBHH", status, len(args), len(msg), len(data)) + bytes(len(a) for a in args) + msg + data
+            + b"".join(args))
+
+
+def acct_reply(status, msg=b"", data=b""):
+    return struct.pack("!HHB", len(msg), len(data), status) + msg + data
+
+
+AUTHEN_PASS, AUTHEN_GETPASS, AUTHOR_PASS_ADD, ACCT_SUCCESS = 1, 5, 1, 1
+
+
+@unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
+class TacacsReply(unittest.TestCase):
+    """A TACACS+ server whose replies have a length that no valid reply has, or arguments after a server message."""
+
+    ADDRESS = "127.0.0.1"
+    CLIENT = """
+id = tactester {
+	server tacacs.tcp {
+		protocol = tacacs.tcp
+		destination address = @ADDRESS@
+		destination port = @PORT@
+		timeout = 60
+		retry = 0
+	}
+}
+"""
+    # longer than the 30 s of run_tactester(): a client that waits for a reply body that does not come fails the test
+    # TACACS+ modes of tactester, and the replies before the reply of the test
+    MODES = {"authc pap": (["-m", "authc", "-A", "pap"], []),
+             "authc ascii": (["-m", "authc"], []),
+             "authc ascii, second reply": (["-m", "authc"], [authen_reply(AUTHEN_GETPASS, b"Password: ")]),
+             "authz": (["-m", "authz"], []),
+             "acct": (["-m", "acct"], [])}
+
+    def serve(self, replies, length=None, split=False):
+        """Answer each packet of one connection with the next reply; length: the header length of the last reply.
+
+        split: send the first half of each reply, wait, then the rest, so that the client gets it in two reads.
+        """
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(srv.close)
+        srv.bind((self.ADDRESS, 0))
+        srv.listen(1)
+        srv.settimeout(30)
+
+        def exact(conn, n):
+            data = b""
+            while len(data) < n:
+                chunk = conn.recv(n - len(data))
+                if not chunk:
+                    raise EOFError
+                data += chunk
+            return data
+
+        def answer():
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.settimeout(30)
+                    for i, body in enumerate(replies):
+                        hdr = exact(conn, 12)
+                        exact(conn, struct.unpack("!I", hdr[8:12])[0])
+                        n = length if length is not None and i == len(replies) - 1 else len(body)
+                        # the version and session of the request, the next sequence number, TAC_PLUS_UNENCRYPTED_FLAG
+                        reply = hdr[:2] + bytes([hdr[2] + 1, 1]) + hdr[4:8] + struct.pack("!I", n) + body
+                        if split:
+                            conn.sendall(reply[:len(reply) // 2])
+                            time.sleep(0.5)
+                            reply = reply[len(reply) // 2:]
+                        conn.sendall(reply)
+                        sent.append(i)
+                    conn.recv(1)
+            except Exception as e:
+                errors.append(e)
+
+        sent, errors = [], []
+        t = threading.Thread(target=answer, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 30)
+        self.server = (t, sent, errors, len(replies))
+        return srv.getsockname()[1]
+
+    def client(self, port, *args):
+        """The output lines of tactester; the server of serve() must have sent each reply."""
+        with tempfile.TemporaryDirectory() as tmp:
+            lines = run_tactester(self, tmp, self.ADDRESS, port, "-u", "alice", "-p", "alicepw", *args,
+                                  client=self.CLIENT, server="tacacs.tcp")
+        t, sent, errors, n = self.server
+        t.join(30)
+        self.assertEqual((len(sent), errors), (n, []), "the server did not send each reply")
+        return lines
+
+    def test_reply_longer_than_any_valid_reply(self):
+        """A reply length of almost 2 GB (no body follows) is a failed request, not a buffer of that size."""
+        for name, (args, before) in self.MODES.items():
+            with self.subTest(name):
+                port = self.serve(before + [b""], length=0x7FFFFF00)
+                self.assertEqual(self.client(port, *args), [args[1] + " nak"])
+
+    def test_reply_shorter_than_its_fixed_fields(self):
+        for name, (args, before) in self.MODES.items():
+            with self.subTest(name):
+                # no body follows: a client that accepts the length waits for it
+                port = self.serve(before + [b""], length=2)
+                self.assertEqual(self.client(port, *args), [args[1] + " nak"])
+
+    def test_reply_length_limits(self):
+        """The fixed fields alone pass; one byte less, or one byte more than the largest valid reply, fails."""
+        cases = {"authc pap": (authen_reply(AUTHEN_PASS), 6 + 2 * 0xFFFF),
+                 "authz": (author_reply(AUTHOR_PASS_ADD), 6 + 2 * 0xFFFF + 255 * 256),
+                 "acct": (acct_reply(ACCT_SUCCESS), 5 + 2 * 0xFFFF)}
+        for name, (fixed, largest) in cases.items():
+            args = self.MODES[name][0]
+            with self.subTest(name, length=len(fixed)):
+                self.assertEqual(self.client(self.serve([fixed]), *args), [args[1] + " ack"])
+            # no body follows: a client that accepts the length waits for it
+            for length in (len(fixed) - 1, largest + 1):
+                with self.subTest(name, length=length):
+                    self.assertEqual(self.client(self.serve([b""], length=length), *args), [args[1] + " nak"])
+
+    def test_valid_replies(self):
+        replies = {"authc pap": [authen_reply(AUTHEN_PASS, b"welcome")],
+                   "authc ascii": [authen_reply(AUTHEN_GETPASS, b"Password: "), authen_reply(AUTHEN_PASS, b"welcome")],
+                   "acct": [acct_reply(ACCT_SUCCESS, b"recorded", b"data")],
+                   # the largest replies: a stream gives them in more than one read
+                   "largest authc pap": [authen_reply(AUTHEN_PASS, b"m" * 0xFFFF, b"d" * 0xFFFF)],
+                   "largest acct": [acct_reply(ACCT_SUCCESS, b"m" * 0xFFFF, b"d" * 0xFFFF)]}
+        for name, body in replies.items():
+            with self.subTest(name):
+                args = self.MODES[name.replace("largest ", "")][0]
+                port = self.serve(body, split=name.startswith("largest"))
+                self.assertEqual(self.client(port, *args), [args[1] + " ack"])
+
+    def test_authorization_arguments_after_a_server_message(self):
+        args = [b"priv-lvl=15", b"cmd=show"]
+        for name, msg, data in (("no message", b"", b""), ("message", b"hello", b""),
+                                ("message and data", b"hello", b"some data")):
+            with self.subTest(name):
+                port = self.serve([author_reply(AUTHOR_PASS_ADD, args, msg, data)])
+                self.assertEqual(self.client(port, "-m", "authz"), ["authz ack", "priv-lvl=15", "cmd=show"])
+
+    def test_largest_authorization_reply(self):
+        """255 arguments of 255 bytes, a server message and data of 65535 bytes each; tactester keeps 64 arguments."""
+        args = [b"a%03d=" % i + b"x" * 250 for i in range(255)]
+        port = self.serve([author_reply(AUTHOR_PASS_ADD, args, b"m" * 0xFFFF, b"d" * 0xFFFF)], split=True)
+        self.assertEqual(self.client(port, "-m", "authz"), ["authz ack"] + [a.decode() for a in args[:64]])
+
+
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
 @unittest.skipUnless(tls.openssl_available(), "no openssl command for the server certificate")
 class TlsVersion(unittest.TestCase):
