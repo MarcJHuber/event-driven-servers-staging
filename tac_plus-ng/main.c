@@ -735,7 +735,7 @@ static int haproxy_autodetect(int s, struct scm_data_accept_ext *sd_ext)
 	    h = sd_ext->realm->default_host;
 	return (h->haproxy_autodetect == TRISTATE_YES);
     }
-    return 1;
+    return (sd_ext->realm->default_host->haproxy_autodetect == TRISTATE_YES);
 }
 
 static void accept_control_singleprocess(int s, struct scm_data_accept *sd)
