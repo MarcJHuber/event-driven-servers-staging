@@ -17,7 +17,7 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import LINUX, DaemonTestCase, Stub, features, tacacs
+from tactest import LINUX, Closed, DaemonTestCase, Stub, features, tacacs
 from tactest.daemon import sigstop
 from tactest.dns import ptr_reply
 
@@ -32,6 +32,15 @@ LRU = "\tlast-recently-used limit = 1\n"
 def unix_receive_queue(pid):
     out = subprocess.run(["ss", "-xpnH"], stdout=subprocess.PIPE, text=True, check=True).stdout
     return sum(int(line.split()[2]) for line in out.splitlines() if "pid=%d," % pid in line)
+
+
+def tcp_receive_queue(port, peer_port):
+    """Recv-Q of the TCP socket with local port port and peer port peer_port, from ss."""
+    out = subprocess.run(["ss", "-tnH"], stdout=subprocess.PIPE, text=True, check=True).stdout
+    for f in (line.split() for line in out.splitlines()):
+        if len(f) >= 5 and f[3].endswith(":%d" % port) and f[4].endswith(":%d" % peer_port):
+            return int(f[1])
+    raise AssertionError("no connection %d - %d in:\n%s" % (port, peer_port, out))
 
 
 @unittest.skipUnless(LINUX and shutil.which("ss"), "the worker from /proc, its queue from ss")
@@ -49,8 +58,9 @@ class LruEnd(DaemonTestCase):
             time.sleep(0.02)
         self.assertEqual(self.stub.count(), count, self.stub.requests())
 
-    def end_then(self, event):
-        """Stop the worker, queue a new connection, run event(), let the worker go on. The new connection."""
+    def end_then(self, event, ready=None):
+        """Stop the worker, queue a new connection, run event(), wait until ready() (the event is on its way to
+        the worker), let the worker go on. The new connection."""
         # the worker must wait in epoll_wait(): before that, the socket of its last event is still first in the ready list
         time.sleep(0.3)
         sigstop(self.worker)
@@ -62,6 +72,11 @@ class LruEnd(DaemonTestCase):
                 time.sleep(0.01)
             self.assertTrue(unix_receive_queue(self.worker), "spawnd did not pass the connection to the worker")
             event()
+            if ready:
+                deadline = time.monotonic() + 10
+                while not ready() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(ready(), "the event did not reach the worker")
             time.sleep(0.3)
         finally:
             os.kill(self.worker, signal.SIGCONT)
@@ -70,7 +85,11 @@ class LruEnd(DaemonTestCase):
     def backend(self, backend, **state):
         self.start("\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + backend + PERMIT)
         self.stub = Stub(self.d)
-        self.stub.set(users={"alice": {"password": "apw"}, "bob": {"password": "bpw"}}, **state)
+        self.stub.set(users={"alice": {"password": "apw"}, "bob": {"password": "bpw"}}, answered=True, **state)
+
+    def answered(self, type, user):
+        """The stub wrote its answer to the request of this type for user: the worker can read it."""
+        return any(e.get("result") == "answered" for e in self.stub.requests(type=type, user=user))
 
     def test_pap_prefetch_answer_after_the_end(self):
         self.backend("\tuser backend = mavis\n\tlogin backend = mavis\n\tpap backend = mavis prefetch\n", hold=1)
@@ -79,17 +98,17 @@ class LruEnd(DaemonTestCase):
         old.send(tacacs.Packet.authen_start(user="alice", data=b"apw", authen_type=tacacs.AUTHEN_TYPE_PAP,
                                             version=tacacs.VERSION_ONE))
         self.wait_for_requests(1)       # INFO for alice, held
-        new = self.end_then(lambda: self.stub.release(1))
+        new = self.end_then(lambda: self.stub.release(1), lambda: self.answered("INFO", "alice"))
         self.assertEqual(new.pap("bob", "bpw").status_name, "PASS")     # the worker handled the batch
         self.assertTrue(old.closed(2.0), "the ended connection got bytes or stays open")
-        self.assertEqual([r["type"] for r in self.stub.requests(user="alice")], ["INFO"])
+        self.assertEqual([r["type"] for r in self.stub.requests(user="alice") if r.get("result") != "answered"], ["INFO"])
 
     def test_chpw_answer_after_the_end(self):
         users = {"alice": {"password": "old", "new_password": "new"}, "bob": {"password": "bpw"}}
         self.start("\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1))
                    + "\tuser backend = mavis\n\tlogin backend = mavis chpass\n\tpap backend = mavis\n" + PERMIT)
         self.stub = Stub(self.d)
-        self.stub.set(users=users, hold=list(range(1, 20)))
+        self.stub.set(users=users, hold=list(range(1, 20)), answered=True)
         old = self.d.connect()
         self.addCleanup(old.close)
         outcome = []
@@ -103,23 +122,23 @@ class LruEnd(DaemonTestCase):
         t.start()
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            requests = self.stub.requests()
+            requests = [r for r in self.stub.requests() if r.get("result") != "answered"]
             if any(r["type"] == "CHPW" for r in requests):
                 break
             self.stub.release(len(requests))        # the requests before the change go on
             time.sleep(0.05)
-        requests = self.stub.requests()
+        requests = [r for r in self.stub.requests() if r.get("result") != "answered"]
         self.assertEqual(requests[-1]["type"], "CHPW", requests)
         self.assertEqual(outcome, [])
-        new = self.end_then(lambda: self.stub.release(len(requests)))
+        new = self.end_then(lambda: self.stub.release(len(requests)), lambda: self.answered("CHPW", "alice"))
         self.stub.set(users=users, release=99)
         self.assertEqual(new.pap("bob", "bpw").status_name, "PASS")
         t.join(5)
         self.assertEqual(len(outcome), 1)
-        self.assertIsInstance(outcome[0], Exception, "the ended connection got a reply")
+        self.assertIsInstance(outcome[0], Closed, "the ended connection got a reply or stays open")
         time.sleep(0.5)
         self.assertNotIn("password change", self.d.read_log("authentication"))
-        self.assertEqual(self.stub.count(type="CHPW"), 1)
+        self.assertEqual(len([r for r in self.stub.requests(type="CHPW") if r.get("result") != "answered"]), 1)
 
     def test_delayed_fail_reply_at_the_end(self):
         self.backend("\tuser backend = mavis\n\tlogin backend = mavis\n\tpap backend = mavis\n", hold=1)
@@ -128,7 +147,7 @@ class LruEnd(DaemonTestCase):
         old.send(tacacs.Packet.authen_start(user="alice", data=b"wrong", authen_type=tacacs.AUTHEN_TYPE_PAP,
                                             version=tacacs.VERSION_ONE))
         self.wait_for_requests(1)       # AUTH for alice, held
-        new = self.end_then(lambda: self.stub.release(1))
+        new = self.end_then(lambda: self.stub.release(1), lambda: self.answered("AUTH", "alice"))
         self.assertEqual(new.pap("bob", "bpw").status_name, "PASS")
         # the FAIL has a delay of 1 s: its timer must not keep the ended connection
         self.assertTrue(old.closed(0.5), "the ended connection got bytes or stays open")
@@ -171,7 +190,11 @@ class LruEnd(DaemonTestCase):
         for i in range(70):
             old.send(tacacs.Packet.acct_request("alice", ["service=shell", "task_id=%d" % i], rem_addr=""))
         query, peer = dns.recvfrom(4096)
-        time.sleep(1.0)
+        deadline = time.monotonic() + 10       # the worker read all 70 requests: 70 sessions wait for the lookup
+        while tcp_receive_queue(self.d.addr[1], old.sock.getsockname()[1]) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(tcp_receive_queue(self.d.addr[1], old.sock.getsockname()[1]), 0)
+        time.sleep(0.3)
         self.assertEqual(self.d.read_log("accounting"), "")
         dns.sendto(ptr_reply(query, "nas.example.net"), peer)
         deadline = time.monotonic() + 5

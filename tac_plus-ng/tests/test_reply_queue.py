@@ -108,7 +108,7 @@ def namespace_problem():
     """Why no network namespace with small TCP buffers can be made here, or None."""
     if not LINUX:
         return "Linux only"
-    for tool in ("unshare", "ip"):
+    for tool in ("unshare", "ip", "ss"):     # ss: the queues in the LRU end test
         if not shutil.which(tool):
             return "no %s command" % tool
     p = subprocess.run(UNSHARE + ["sh", "-c", NETWORK, "sh", "true"], stdout=subprocess.PIPE,
@@ -217,7 +217,6 @@ class ReplyQueueLimit(DaemonTestCase):
                                            attributes=[(radius.USER_NAME, b"alice")])
                    .encode(SECRET, message_authenticator=True), source="127.0.0.6", log="output queue full")
 
-    @unittest.skipUnless(shutil.which("ss"), "the queues from ss")
     def test_ended_connection_sends_no_queued_reply_at_its_write_event(self):
         """The least recently used connection ends while its replies wait in the context and its socket is ready
         for output, in the same event batch: no byte of these replies goes out after the end."""
