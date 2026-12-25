@@ -28,6 +28,7 @@
 
 """RADIUS: Access-Request with PAP over UDP and RADIUS/TCP."""
 
+import fcntl
 import hashlib
 import os
 import re
@@ -37,19 +38,59 @@ import socket
 import struct
 import subprocess
 import tempfile
+import termios
 import time
 import unittest
 from unittest import mock
 
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, config, features, ipv6_available, local_address,
-                     needs_loopback_net, needs_udp_diag, radius, tacacs, udp_diag_missing)
+                     needs_loopback_net, needs_udp_diag, needs_unix_diag, needs_wchan, radius, tacacs, udp_diag_missing,
+                     wchan)
 from tactest.crypto import challenge_response, mschapv2_challenge_hash, nt_hash
-from tactest.daemon import alive, binary, bind_shared, parse_only, sanitizer_env, sanitizers, udp_sockets
+from tactest.daemon import (alive, binary, bind_shared, children, cpu_seconds, parse_only, sanitizer_env, sanitizers,
+                            spawnd_queue, udp_sockets)
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 SECRET = "radsecret"
 NAS = "127.0.0.6"
 CLOSE_TIMEOUT = 10.0    # waiting for the daemon to close a connection: generous, it does come
+REPLY_WAIT = 30.0       # a reply that needs a new worker: its start takes long under load
+EXIT_WAIT = 30.0        # a retired worker exits: under load long after its retire timeout
+DAEMON_CPU = 3.0        # the CPU time of the daemon for a test: with the long waits, a slow daemon still fails
+PIPE_READ = ("pipe_wait", "pipe_read", "anon_pipe_read")     # wchan of a read from an empty pipe: Linux 5.5, 6.14, 6.15
+
+
+def daemon_cpu(d):
+    """The CPU time in s of the master, of the workers that it waited for, and of its other children (Linux).
+
+    The children come first: a child that the master waits for in between counts two times, not zero times.
+    """
+    used = 0.0
+    for pid in children(d.pid):
+        try:
+            used += cpu_seconds(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            pass    # the master waited for it: in its cutime
+    with open("/proc/%d/stat" % d.pid) as f:
+        fields = f.read().rsplit(")", 1)[1].split()
+    return used + sum(int(t) for t in fields[11:15]) / os.sysconf("SC_CLK_TCK")    # utime stime cutime cstime
+
+
+def answers(reply, request, secret):
+    """True if reply is the reply to request: its identifier, and its Response Authenticator."""
+    raw = reply.raw
+    return (reply.identifier == request.identifier
+            and hashlib.md5(raw[:4] + request.authenticator + raw[20:] + secret).digest() == reply.authenticator)
+
+
+def pipe_bytes(pid, fd):
+    """The bytes in the pipe of descriptor fd of pid that its reader did not read yet (Linux)."""
+    reader = os.open("/proc/%d/fd/%d" % (pid, fd), os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        return struct.unpack("i", fcntl.ioctl(reader, termios.FIONREAD, b"\0" * 4))[0]
+    finally:
+        os.close(reader)
+
 
 POLICY = """
 	include = "%s"
@@ -174,14 +215,61 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         self.assertEqual(r.code_name, "Access-Accept", r)
         return r.get(radius.REPLY_MESSAGE)
 
-    def welcome_sent_again(self, c, deadline):
-        """welcome(), sent again until the deadline if no reply comes: the old worker can end the context before it."""
+    def assert_daemon_cpu(self, d):
+        """The daemon used less than DAEMON_CPU s of CPU time since its start."""
+        used = daemon_cpu(d)
+        self.assertLess(used, DAEMON_CPU, "the daemon used %.2f s of CPU time" % used)
+
+    def wait_exit(self, d, pid, deadline):
+        """Wait until the worker pid exits normally (its "Exiting." debug line)."""
+        while alive(pid) and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertFalse(alive(pid), "worker %d did not exit" % pid)
+        with open(d.stderr_path) as f:  # not a crash
+            self.assertRegex(f.read(), r"(?m)^%d: .* Exiting\.$" % pid, "worker %d did not exit normally" % pid)
+
+    def welcome_sent_again(self, c, deadline=None):
+        """welcome() with one request. Without a reply in c.timeout, the same request goes again until the deadline.
+
+        The old worker can drop the request when it ends the context. Each extra send of a request allows one more
+        reply to it, the same as the first; the next calls skip that reply. deadline None: the request goes once.
+        """
+        req = radius.Packet(radius.ACCESS_REQUEST)
+        req.attributes = [(radius.USER_NAME, b"alice"),
+                          (radius.USER_PASSWORD, radius.encrypt_password("alicepw", SECRET, req.authenticator))]
+        data = req.encode(SECRET, message_authenticator=True)
+        sends, end = 0, deadline or time.monotonic() + c.timeout
         while True:
-            try:
-                return self.welcome(c)
-            except TimeoutError:
-                if time.monotonic() >= deadline:
-                    raise
+            c.send_raw(data)
+            sends += 1
+            reply = self.reply_to(c, req, min(time.monotonic() + c.timeout, end))
+            if reply is not None:
+                break
+            if time.monotonic() >= end:
+                raise TimeoutError("no RADIUS reply to a request that went %d times" % sends)
+        answer = (reply.code_name, reply.get(radius.REPLY_MESSAGE))
+        self.__dict__.setdefault("extra_replies", []).append([req, sends - 1, answer])
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+        return answer[1]
+
+    def reply_to(self, c, req, until):
+        """The reply to req before the time until, or None. A reply that an earlier request allows is skipped."""
+        try:
+            while (left := until - time.monotonic()) > 0:
+                c.sock.settimeout(left)
+                try:
+                    reply = radius.Packet.decode(c.sock.recv(65535))
+                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                    return None
+                if answers(reply, req, c.secret):
+                    return reply
+                allowed = [e for e in self.__dict__.get("extra_replies", []) if e[1] and answers(reply, e[0], c.secret)]
+                self.assertTrue(allowed, "a reply to no request, or one reply too many to a request")
+                self.assertEqual((reply.code_name, reply.get(radius.REPLY_MESSAGE)), allowed[0][2], "another reply")
+                allowed[0][1] -= 1
+            return None
+        finally:
+            c.sock.settimeout(c.timeout)
 
     def wait_debug(self, d, pattern, timeout=10.0):
         """Wait until a line of the debug output (stderr_path) matches pattern."""
@@ -192,6 +280,14 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
                     return
             if time.monotonic() >= deadline:
                 self.fail("no line %r in the debug output after %.0f s" % (pattern, timeout))
+            select.select([], [], [], 0.05)
+
+    def wait_until(self, condition, message, timeout=10.0):
+        """Wait until condition() is true."""
+        deadline = time.monotonic() + timeout
+        while not condition():
+            if time.monotonic() >= deadline:
+                self.fail("%s after %.0f s" % (message, timeout))
             select.select([], [], [], 0.05)
 
     def wait_stub(self, stub, user, timeout=10.0):
@@ -218,20 +314,36 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
 
     @unittest.skipUnless(LINUX, "workers through /proc")
     def test_worker_exits_at_the_retire_timeout(self):
+        """The worker that serves the first request of the client retires after its retire timeout, and exits.
+
+        The worker checks the timeout every 2 s. Under load, a worker of the start can retire before the first request:
+        a new worker then serves it.
+        """
         # a debug mask (DNS: no output here) makes cleanup_spawnd() write "Exiting." to stderr_path
         d = self.start_daemon("\tretire timeout = 2\n" + POLICY, udp=True, debug=1 << 20)
-        (old,) = d.workers()
-        d.baseline.forget(old)
-        c = self.radius(SECRET, daemon=d, source=NAS)
-        deadline = time.monotonic() + 10.0
-        self.assertEqual(self.welcome(c), [b"welcome"])   # the client of the old worker: not sent again
+        retired = set(d.seen)   # no MAVIS children: each process of the start is a worker
+        c = self.radius(SECRET, daemon=d, source=NAS, timeout=REPLY_WAIT)
+        self.assertEqual(self.welcome_sent_again(c), [b"welcome"])     # the client of one worker
+        served = r"(?m)^(\d+): .* radius pap login for 'alice' succeeded"
+        self.wait_debug(d, served)
+        with open(d.stderr_path) as f:
+            old = int(re.search(served, f.read()).group(1))
+        retired.add(old)
+        for pid in retired:
+            d.baseline.forget(pid)
+        c.timeout = 5.0     # the old worker can end the context before a reply: send again
+        c.sock.settimeout(c.timeout)
+        deadline = time.monotonic() + EXIT_WAIT
         while alive(old) and time.monotonic() < deadline:
             self.assertEqual(self.welcome_sent_again(c, deadline), [b"welcome"])
             select.select([], [], [], 0.2)
         self.assertFalse(alive(old), "the retired worker still serves the client")
-        with open(d.stderr_path) as f:  # not a crash that a request sent again hides
-            self.assertRegex(f.read(), r"(?m)^%d: .* Exiting\.$" % old, "the retired worker did not exit normally")
-        self.assertEqual(self.welcome(c), [b"welcome"])
+        for pid in retired:
+            self.wait_exit(d, pid, deadline)
+        c.timeout = REPLY_WAIT
+        c.sock.settimeout(c.timeout)
+        self.assertEqual(self.welcome_sent_again(c), [b"welcome"])
+        self.assert_daemon_cpu(d)
 
     @unittest.skipUnless(LINUX, "workers through /proc")
     def test_replies_of_requests_in_progress_at_the_retire_timeout(self):
@@ -439,6 +551,8 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
                          % (old, old, old), "not the order reply, retire timeout, exit")
 
     @unittest.skipUnless(LINUX, "workers through /proc")
+    @needs_unix_diag
+    @needs_wchan
     def test_no_reply_from_the_old_worker_after_the_answer_of_its_host_lookup(self):
         """The old worker gets the MAVIS answer of the host lookup of a new client after the end of its contexts.
 
@@ -462,19 +576,27 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
         c.send_raw(req.encode(SECRET, message_authenticator=True))
         self.wait_stub(stub, NAS)   # the log line comes before mavis_send()
         self.stop_in_select(old)
+        (child,) = set(children(old)) & set(d.descendants())
         stub.release(1)
-        time.sleep(1)   # the MAVIS child writes its answer
+        # the stub writes the answer in lines: it is complete when the stub reads the next request
+        self.wait_until(lambda: wchan(child) in PIPE_READ and pipe_bytes(child, 1),
+                        "the MAVIS child did not write its answer")
         # a probe through spawnd would queue a connection for the old worker before SCM_MAY_DIE
         d.reload(policy.replace('"welcome"', '"welcome back"'), probe=lambda: set(d.workers()) - {old})
+        self.wait_until(lambda: spawnd_queue(d.pid, old), "spawnd did not send SCM_MAY_DIE to the old worker")
+        queued = spawnd_queue(d.pid, old)   # SCM_MAY_DIE alone: 8 bytes
         os.kill(old, signal.SIGCONT)
-        with self.assertRaises(TimeoutError, msg="the old worker answered after the end of its contexts"):
+        with self.assertRaises(TimeoutError, msg="the old worker answered after the end of its contexts (%d bytes from "
+                               "spawnd in its queue)" % queued):
             c.recv_raw()
-        self.assertEqual(self.welcome(c), [b"welcome back"])
-        deadline = time.monotonic() + 10.0
-        while alive(old) and time.monotonic() < deadline:
-            select.select([], [], [], 0.05)
-        with open(d.stderr_path) as f:
-            self.assertRegex(f.read(), r"(?m)^%d: .* Exiting\.$" % old, "the old worker did not exit normally")
+        self.wait_exit(d, old, time.monotonic() + EXIT_WAIT)
+        c.sock.setblocking(False)
+        with self.assertRaises(BlockingIOError, msg="the old worker answered before its exit"):
+            c.sock.recv(65535)
+        c.timeout = REPLY_WAIT
+        c.sock.settimeout(c.timeout)
+        self.assertEqual(self.welcome_sent_again(c), [b"welcome back"])
+        self.assert_daemon_cpu(d)
 
     @unittest.skipUnless(LINUX, "workers through /proc")
     def test_reply_after_sighup_with_a_request_in_the_same_loop_turn(self):
