@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 656c4019a36f96fb5df1f41230042f1911476c22 $
+   $Id: 992b45eb5e65f5ec3bb34d18a5677d604d3213ce $
      __________________________________________________________
 
    Table of Contents
@@ -1632,9 +1632,53 @@ login backend = mavis chalresp noecho
        Cache MAVIS authentication data for s seconds. If s is set
        to a value smaller than 11, the dynamic user object is
        valid for the current TACACS+ session only. Default is 120
-       seconds.
+       seconds. By default, the daemon does not keep the password
+       of a user from a back-end that sends PASSWORD_ONESHOT: each
+       password login of that user goes to the back-end. In the
+       cache period, an empty password at an ASCII login then does
+       not start the password change dialog for that user. mavis
+       authcache changes this. ldapmavis-mt,
+       mavis_tacplus-ng_ldap.pl, mavis_tacplus_ldap.pl,
+       mavis_tacplus_ads.pl, mavis_ldap_authonly.pl,
+       mavis_tacplus_ldap.py, pammavis, pammavis-mt,
+       mavis_tacplus_passwd.pl, mavis_tacplus_shadow.pl,
+       mavis_tacplus_opie.pl, mavis_tacplus_sms.pl, radmavis,
+       radmavis-mt and mavis_tacplus_radius.pl send it.
      * mavis noauthcache
        Disables password caching for MAVIS modules.
+     * mavis authcache
+       The daemon keeps the password of a MAVIS login for mavis
+       cache timeout, also when the AUTH or CHPW answer has
+       PASSWORD_ONESHOT. This applies to a user from the back-end
+       (user backend = mavis), not to a static user with password
+       login = mavis. In the cache period, a login of that user of
+       the same type (PAP or ASCII login) with the same password
+       then sends no AUTH request to the back-end, and a wrong
+       password fails without an AUTH request. A second factor
+       (mfa) still goes to the back-end. In the cache period, an
+       empty password at an ASCII login starts the password change
+       dialog (with login backend = mavis chpass). mavis authcache
+       does not apply to an INFO answer. Thus, for a user from an
+       INFO answer with PASSWORD_ONESHOT, an empty password does
+       not start the password change dialog. Without mavis
+       authcache (the default), the daemon keeps no password from
+       an answer with PASSWORD_ONESHOT. A child realm uses the
+       setting of its parent realm, unless it has mavis authcache
+       or mavis noauthcache. If a realm has the two keywords, the
+       last one applies.
+       The daemon still keeps no password for a challenge/response
+       login, for a password that must change, and while a
+       password change is pending. A challenge answer with
+       PASSWORD_ONESHOT and without a challenge text is a
+       challenge/response login too.
+
+       Note One-time passwords
+
+
+   Do not use mavis authcache with one-time passwords (for example
+   OPIE, SMS or RADIUS tokens). A code then logs in again during
+   the cache period. A password change, a lock or a removal of the
+   user in the back-end applies only after the cache period.
      * mavis user filter = acl
        Query MAVIS user back-end only if acl matches. The daemon
        uses the filter of the session realm, also when the module
@@ -2308,15 +2352,18 @@ id = spawnd {
    the user enters out of the cache, but not a password in the
    profile of an answer. Then also a login with an empty password
    does not start the password change dialog for a cached user.
-   The tacinfo_cache module keeps the successful INFO answers on
-   disk. With the default hash, it also writes a successful AUTH
-   answer to the file that INFO reads. When the module sees an
-   INFO or AUTH answer that asks the user to change the password,
-   it removes that file. A password change does not remove these
-   answers. A mavis cache timeout does not apply to them, but the
-   user cache timeout of the module does (default: 120 seconds).
-   Do not put a password into the profile of an INFO or AUTH
-   answer.
+   mavis authcache keeps the password also when the AUTH or CHPW
+   answer has PASSWORD_ONESHOT. Then, after a password change in
+   the back-end, the old password can log in until the cache entry
+   expires. The tacinfo_cache module keeps the successful INFO
+   answers on disk. With the default hash, it also writes a
+   successful AUTH answer to the file that INFO reads. When the
+   module sees an INFO or AUTH answer that asks the user to change
+   the password, it removes that file. A password change does not
+   remove these answers. A mavis cache timeout does not apply to
+   them, but the user cache timeout of the module does (default:
+   120 seconds). Do not put a password into the profile of an INFO
+   or AUTH answer.
      __________________________________________________________
 
 4.10. Railroad Diagrams
