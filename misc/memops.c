@@ -154,8 +154,9 @@ static __inline__ memlist_t *memlist_create(void)
 static __inline__ void memlist_add(memlist_t * list, void *p)
 {
     if (list && p) {
-	if (!((list->arr_count) % 128))
-	    list->arr = Xrealloc(list->arr, (list->arr_count + 128) * sizeof(*list->arr));
+	// the room doubles at each power of two from 128 on: a realloc() that copies keeps n additions at O(n)
+	if (!list->arr_count || (list->arr_count >= 128 && !(list->arr_count & (list->arr_count - 1))))
+	    list->arr = Xrealloc(list->arr, (list->arr_count ? 2 * (size_t) list->arr_count : 128) * sizeof(*list->arr));
 	list->arr[list->arr_count] = p;
 	list->arr_count++;
     }
