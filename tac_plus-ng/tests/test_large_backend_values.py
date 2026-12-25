@@ -4,18 +4,29 @@ Under the stack limit of 8 MB set here, such a buffer stopped the worker. The ex
 size, so the back-end decides the size of these values.
 """
 
+import contextlib
+import itertools
 import json
 import os
 import resource
 import sys
 import unittest
 
-from tactest import DaemonTestCase, config, prefix
+from tactest import LINUX, DaemonTestCase, config, cpu_seconds, prefix
 
 SIZE = 16 * 1024 * 1024
 STACK = 8 * 1024 * 1024
 DEBUG_ACL = 1 << 9
 DEBUG_MAVIS = 1 << 19
+# with a value of SIZE, worker and back-end use up to 1 s of CPU time in an ASan build: under load, a reply takes longer
+REPLY_TIMEOUT = 60
+# the bound for the CPU time of the workers for a request, in place of a short wait for the reply
+CPU_BUDGET = 5.0
+# one MAVIS child for all requests
+ONE_CHILD = "\t\tchilds min = 1\n\t\tchilds max = 1\n"
+SCHEDSTAT = LINUX and os.path.exists("/proc/self/schedstat")
+# a state file for each daemon: a child reads it when it starts
+STATE = itertools.count()
 
 # Answers each request of the external module with ACK and the attributes of the request. The JSON file argv[1] gives
 # more attributes: {"*": {...}, "<TACTYPE>": {...}}. With argv[2], only the first answer of all children gets the
@@ -50,6 +61,22 @@ for line in sys.stdin.buffer:
 """
 
 
+def worker_cpu(d):
+    """{(pid, start time): CPU time} of the workers."""
+    return {w: cpu_seconds(w[0]) for w in d.workers().items()}
+
+
+def run_time(d):
+    """The CPU time of the worker in s, to the ns (Linux). The external module runs in its main thread."""
+    (pid,) = d.workers()
+    with open("/proc/%d/schedstat" % pid) as f:
+        return int(f.read().split()[0]) / 1e9
+
+
+def profile_line(size):
+    return "TACPROFILE (len: %d): {%s}" % (size + 2, " " * size)
+
+
 def limit_stack():
     hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
     soft = STACK if hard == resource.RLIM_INFINITY else min(STACK, hard)
@@ -73,15 +100,35 @@ class Backend:
 
     def backend_daemon(self, attrs, policy=PERMIT, script="", before="", once=False, debug=None, check=True):
         backend = self.scratch_file("backend.py", BACKEND)
-        state = self.scratch_file("state.json", json.dumps(attrs))
+        state = self.scratch_file("state%d.json" % next(STATE), json.dumps(attrs))
         argv = '"%s" "%s" "-u" "%s" "%s"' % (sys.executable, sys.executable, backend, state)
         if once:
             argv += ' "%s"' % os.path.join(os.path.dirname(state), "answered")
         module = "\tmavis module = external {\n%s\t\texec = %s\n\t}\n" % (script, argv)
         return self.start_daemon(before + module + policy, debug=debug, preexec_fn=limit_stack, check=check)
 
-    def stderr(self, d):
+    @contextlib.contextmanager
+    def connection(self, d):
+        """A connection that waits REPLY_TIMEOUT for a reply; the workers may use CPU_BUDGET of CPU time for it."""
+        before = worker_cpu(d)
+        with d.connect(timeout=REPLY_TIMEOUT) as c:
+            yield c
+        after = worker_cpu(d)
+        self.assertLessEqual(before.keys(), after.keys(), "a worker exited")
+        used = sum(after.values()) - sum(before.values())
+        self.assertLess(used, CPU_BUDGET, "the workers used %.1f s of CPU time" % used)
+
+    def debug_profile_daemon(self, size, script=""):
+        """The back-end sends a profile of size bytes in the answer to AUTH (PAP), not to INFO (authorization)."""
+        return self.backend_daemon({"AUTH": {"48": "{" + " " * size + "}"}}, script=script, debug=DEBUG_MAVIS)
+
+    def login(self, d):
+        with self.connection(d) as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+
+    def stderr(self, d, offset=0):
         with open(d.stderr_path, errors="replace") as f:
+            f.seek(offset)
             return f.read()
 
 
@@ -90,18 +137,40 @@ class LargeBackendValues(Backend, DaemonTestCase):
 
     def test_debug_output_of_a_large_profile(self):
         """report_string() escaped the profile into a stack buffer of 4 times its size, report() formatted it there."""
-        profile = "{" + " " * SIZE + "}"
-        d = self.backend_daemon({"*": {"48": profile}}, debug=DEBUG_MAVIS)
-        with d.connect() as c:
-            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
-        line = "TACPROFILE (len: %d): %s" % (len(profile), profile)
-        self.assertTrue(line in self.stderr(d), "no debug line with the whole profile")
+        d = self.debug_profile_daemon(SIZE)
+        self.login(d)
+        self.assertTrue(profile_line(SIZE) in self.stderr(d), "no debug line with the whole profile")
+
+    @unittest.skipUnless(SCHEDSTAT, "CPU time from /proc/<pid>/schedstat")
+    def test_cpu_time_of_the_debug_output_grows_linearly(self):
+        """8 times the profile takes less than 20 times the CPU time of the worker (linear work: about 8 times).
+
+        A search through the whole answer at each read from the back-end took 25 to 37 times.
+        """
+        def cpu(d, size):
+            offset, before = os.path.getsize(d.stderr_path), run_time(d)
+            self.login(d)
+            used = run_time(d) - before
+            self.assertTrue(profile_line(size) in self.stderr(d, offset), "no debug line with the profile")
+            return used
+
+        small, large = [self.debug_profile_daemon(size, ONE_CHILD) for size in (SIZE // 8, SIZE)]
+        # first a small answer: the login that counts reads the first large answer, into a new buffer
+        for d in small, large:
+            with self.connection(d) as c:
+                c.author("alice", ["service=shell", "cmd="])
+            if not run_time(d):
+                self.skipTest("no CPU time in /proc/<pid>/schedstat")
+        # the least disturbed of 3 logins
+        t_small = min(cpu(small, SIZE // 8) for _ in range(3))
+        t_large = cpu(large, SIZE)
+        self.assertLess(t_large, 20 * t_small, "%.3f s for SIZE / 8, %.3f s for SIZE" % (t_small, t_large))
 
     def test_log_of_an_answer_with_a_large_serial(self):
         """logmsg() formatted the serial of an answer that is out of sync on the stack."""
         # check=False: the module stops the child that answered out of sync
         d = self.backend_daemon({"once": {"21": "s" * SIZE}}, once=True, check=False)
-        with d.connect() as c:
+        with self.connection(d) as c:
             self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
 
     # values of the back-end in other stack buffers
@@ -111,7 +180,7 @@ class LargeBackendValues(Backend, DaemonTestCase):
         challenge = "c" * SIZE
         policy = PERMIT.replace("login backend = mavis", "login backend = mavis chalresp")
         d = self.backend_daemon({"CHAL": {"51": challenge}}, policy)
-        with d.connect() as c:
+        with self.connection(d) as c:
             r = c.ascii_login("alice", "pw")
         self.assertEqual(r.status_name, "PASS")
         # the TACACS+ server message has at most 65535 bytes
@@ -121,14 +190,14 @@ class LargeBackendValues(Backend, DaemonTestCase):
         """A "set" with a regex capture in a MAVIS script built the value in a stack buffer of its size."""
         script = '\t\tscript out { if ($$DN =~ /^(x*)$$/) set $$CUSTOM_0 = "$$1" }\n'
         d = self.backend_daemon({"*": {"5": "x" * SIZE}}, script=script)
-        with d.connect() as c:
+        with self.connection(d) as c:
             self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
 
     def test_script_capture_debug_output(self):
         """The ACL debug output of that "set" escaped the value into a stack buffer of 4 times its size."""
         script = '\t\tscript out { if ($$DN =~ /^(x*)$$/) set $$CUSTOM_0 = "$$1" }\n'
         d = self.backend_daemon({"*": {"5": "x" * (SIZE // 4)}}, script=script, debug=DEBUG_ACL)
-        with d.connect() as c:
+        with self.connection(d) as c:
             self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
 
     def test_auth_module_with_a_large_certificate_subject(self):
@@ -136,7 +205,7 @@ class LargeBackendValues(Backend, DaemonTestCase):
         auth = "\tmavis module = auth {\n\t\tauthmode = cert\n\t\tscript in { set $$CERTSUBJ = \"CN=alice\" }\n\t}\n"
         # no RESULT: the auth module checks the subject, then the password
         d = self.backend_daemon({"*": {"6": None, "36": "pw", "45": "CN=" + "o" * SIZE}}, before=auth)
-        with d.connect() as c:
+        with self.connection(d) as c:
             self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
 
 
@@ -144,7 +213,7 @@ class LargeBackendValues(Backend, DaemonTestCase):
         """The limit module copied the IPADDR of a failed answer into a stack buffer of its size."""
         limit = "\tmavis module = limit { }\n"
         d = self.backend_daemon({"AUTH": {"6": "NAK", "14": "10.0.0.1/" + "1" * SIZE}}, before=limit)
-        with d.connect() as c:
+        with self.connection(d) as c:
             self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
 
 
@@ -174,7 +243,7 @@ class LargeBackendValuesTacPlus(Backend, DaemonTestCase):
         """The challenge prompt and the banner of its text were built in stack buffers of the size of the challenge."""
         policy = MAVIS.replace("login backend = mavis", "login backend = mavis chalresp")
         d = self.backend_daemon({"CHAL": {"51": "c" * SIZE}}, policy)
-        with d.connect() as c:
+        with self.connection(d) as c:
             r = c.ascii_login("alice", "pw")
         self.assertEqual(r.status_name, "PASS")
         self.assertTrue(r.replies[0].server_msg.startswith("\n\n" + "c" * 1000), r.replies[0].status_name)
