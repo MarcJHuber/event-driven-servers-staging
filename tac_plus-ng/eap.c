@@ -913,6 +913,11 @@ static enum token eap_identity_authorize(tac_session *session, struct eap_sessio
 	eap_send_failure(session, es, identifier);
 	return S_deny;
     }
+    X509 *cert = SSL_get1_peer_certificate(es->ssl);
+    if (cert) {
+	fill_tls_data(session->mem, session->tls_data, cert, -1);
+	X509_free(cert);
+    }
 
     identity = eap_extract_identity(session, es);
     if (!identity) {

@@ -1780,99 +1780,108 @@ static str_t *eval_log_format_FS(tac_session *session __attribute__((unused)), s
 #if defined(WITH_SSL)
 static str_t *eval_log_format_tls_conn_version(tac_session *session __attribute__((unused)), struct context *ctx, struct logfile *lf __attribute__((unused)))
 {
-    if (ctx)
-	return &ctx->tls_conn_version;
+    struct tls_data *tls_data = session->tls_data ? session->tls_data : ctx->tls_data;
+    if (tls_data)
+	return &tls_data->tls_conn_version;
     return NULL;
 }
 
 static str_t *eval_log_format_tls_conn_cipher(tac_session *session __attribute__((unused)), struct context *ctx, struct logfile *lf __attribute__((unused)))
 {
-    if (ctx)
-	return &ctx->tls_conn_cipher;
+    if (ctx && ctx->tls_data)
+	return &ctx->tls_data->tls_conn_cipher;
     return NULL;
 }
 
 static str_t *eval_log_format_tls_peer_cert_issuer(tac_session *session __attribute__((unused)), struct context *ctx, struct logfile *lf
 						   __attribute__((unused)))
 {
-    if (ctx)
-	return &ctx->tls_peer_cert_issuer;
+    struct tls_data *tls_data = session->tls_data ? session->tls_data : ctx->tls_data;
+    if (tls_data)
+	return &tls_data->tls_peer_cert_issuer;
     return NULL;
 }
 
 static str_t *eval_log_format_tls_peer_cert_subject(tac_session *session __attribute__((unused)), struct context *ctx, struct logfile *lf
 						    __attribute__((unused)))
 {
-    if (ctx)
-	return &ctx->tls_peer_cert_subject;
+    struct tls_data *tls_data = session->tls_data ? session->tls_data : ctx->tls_data;
+    if (tls_data)
+	return &tls_data->tls_peer_cert_subject;
     return NULL;
 }
 
 static str_t *eval_log_format_tls_conn_cipher_strength(tac_session *session __attribute__((unused)), struct context *ctx, struct logfile *lf
 						       __attribute__((unused)))
 {
-    if (ctx)
-	return &ctx->tls_conn_cipher_strength;
+    if (ctx && ctx->tls_data)
+	return &ctx->tls_data->tls_conn_cipher_strength;
     return NULL;
 }
 
 static str_t *eval_log_format_tls_peer_cn(tac_session *session __attribute__((unused)), struct context *ctx, struct logfile *lf __attribute__((unused)))
 {
-    if (ctx)
-	return &ctx->tls_peer_cn;
+    struct tls_data *tls_data = session->tls_data ? session->tls_data : ctx->tls_data;
+    if (tls_data)
+	return &tls_data->tls_peer_cn;
     return NULL;
 }
 
 static str_t *eval_log_format_tls_psk_identity(tac_session *session __attribute__((unused)), struct context *ctx, struct logfile *lf __attribute__((unused)))
 {
-    if (ctx)
-	return &ctx->tls_psk_identity;
+    if (ctx && ctx->tls_data)
+	return &ctx->tls_data->tls_psk_identity;
     return NULL;
 }
 
 static str_t *eval_log_format_tls_conn_sni(tac_session *session __attribute__((unused)), struct context *ctx, struct logfile *lf __attribute__((unused)))
 {
-    if (ctx)
-	return &ctx->tls_sni;
+    if (ctx && ctx->tls_data)
+	return &ctx->tls_data->tls_sni;
     return NULL;
 }
 
 static str_t *eval_log_format_tls_conn_error(tac_session *session __attribute__((unused)), struct context *ctx, struct logfile *lf __attribute__((unused)))
 {
-    if (ctx)
-	return &ctx->tls_conn_error;
+    struct tls_data *tls_data = session->tls_data ? session->tls_data : ctx->tls_data;
+    if (tls_data)
+	return &tls_data->tls_conn_error;
     return NULL;
 }
 
 static str_t *eval_log_format_tls_conn_error_code(tac_session *session __attribute__((unused)), struct context *ctx, struct logfile *lf
 						  __attribute__((unused)))
 {
-    if (ctx)
-	return &ctx->tls_conn_error_code;
+    struct tls_data *tls_data = session->tls_data ? session->tls_data : ctx->tls_data;
+    if (tls_data)
+	return &tls_data->tls_conn_error_code;
     return NULL;
 }
 
 static str_t *eval_log_format_tls_peer_cert_verify(tac_session *session __attribute__((unused)), struct context *ctx, struct logfile *lf
 						   __attribute__((unused)))
 {
-    if (ctx)
-	return &ctx->tls_peer_cert_verify;
+    struct tls_data *tls_data = session->tls_data ? session->tls_data : ctx->tls_data;
+    if (tls_data)
+	return &tls_data->tls_peer_cert_verify;
     return NULL;
 }
 
 static str_t *eval_log_format_tls_peer_cert_verify_code(tac_session *session __attribute__((unused)), struct context *ctx, struct logfile *lf
 							__attribute__((unused)))
 {
-    if (ctx)
-	return &ctx->tls_peer_cert_verify_code;
+    struct tls_data *tls_data = session->tls_data ? session->tls_data : ctx->tls_data;
+    if (tls_data)
+	return &tls_data->tls_peer_cert_verify_code;
     return NULL;
 }
 
 static str_t *eval_log_format_tls_peer_cert_sha1(tac_session *session __attribute__((unused)), struct context *ctx, struct logfile *lf
 						 __attribute__((unused)))
 {
-    if (ctx && ctx->tls) {
-	struct fingerprint *fp = ctx->fingerprint;
+    struct tls_data *tls_data = session->tls_data ? session->tls_data : ctx->tls_data;
+    if (tls_data) {
+	struct fingerprint *fp = tls_data->fingerprint;
 	while (fp && fp->type != S_tls_peer_cert_sha1)
 	    fp = fp->next;
 	if (fp) {
@@ -1888,8 +1897,9 @@ static str_t *eval_log_format_tls_peer_cert_sha1(tac_session *session __attribut
 static str_t *eval_log_format_tls_peer_cert_sha256(tac_session *session __attribute__((unused)), struct context *ctx, struct logfile *lf
 						   __attribute__((unused)))
 {
-    if (ctx && ctx->tls) {
-	struct fingerprint *fp = ctx->fingerprint;
+    struct tls_data *tls_data = session->tls_data ? session->tls_data : ctx->tls_data;
+    if (tls_data) {
+	struct fingerprint *fp = tls_data->fingerprint;
 	while (fp && fp->type != S_tls_peer_cert_sha256)
 	    fp = fp->next;
 	if (fp) {

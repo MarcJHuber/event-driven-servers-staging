@@ -1045,7 +1045,7 @@ struct fingerprint *lookup_fingerprint(struct context *ctx)
 {
     for (tac_realm * r = ctx->realm; r; r = r->parent)
 	if (r->fingerprints)
-	    for (struct fingerprint * fp = ctx->fingerprint; fp; fp = fp->next) {
+	    for (struct fingerprint * fp = ctx->tls_data->fingerprint; fp; fp = fp->next) {
 		struct fingerprint *res = RB_lookup(r->fingerprints, fp);
 		if (res)
 		    return res;
@@ -6592,6 +6592,7 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
     int res = 0;
     str_t v_tmp = { 0 };
     str_t *v = &v_tmp;
+    struct tls_data * tls_data = session->tls_data ? session->tls_data : session->ctx->tls_data;
 
     if (!m)
 	return 0;
@@ -6721,25 +6722,32 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 	    break;
 #if defined(WITH_SSL)
 	case S_tls_conn_version:
-	    v = &session->ctx->tls_conn_version;
+	    if (tls_data)
+		v = &tls_data->tls_conn_version;
 	    break;
 	case S_tls_conn_cipher:
-	    v = &session->ctx->tls_conn_cipher;
+	    if (tls_data)
+		v = &tls_data->tls_conn_cipher;
 	    break;
 	case S_tls_peer_cert_issuer:
-	    v = &session->ctx->tls_peer_cert_issuer;
+	    if (tls_data)
+		v = &tls_data->tls_peer_cert_issuer;
 	    break;
 	case S_tls_peer_cert_subject:
-	    v = &session->ctx->tls_peer_cert_subject;
+	    if (tls_data)
+		v = &tls_data->tls_peer_cert_subject;
 	    break;
 	case S_tls_conn_cipher_strength:
-	    v = &session->ctx->tls_conn_cipher_strength;
+	    if (tls_data)
+		v = &tls_data->tls_conn_cipher_strength;
 	    break;
 	case S_tls_peer_cn:
-	    v = &session->ctx->tls_peer_cn;
+	    if (tls_data)
+		v = &tls_data->tls_peer_cn;
 	    break;
 	case S_tls_psk_identity:
-	    v = &session->ctx->tls_psk_identity;
+	    if (tls_data)
+		v = &tls_data->tls_psk_identity;
 	    break;
 #endif
 	case S_conn_protocol:
@@ -7800,7 +7808,7 @@ static int psk_find_session_cb(SSL *ssl, const unsigned char *identity, size_t i
 
     *sess = nsession;
 
-    str_set(&ctx->tls_psk_identity, mem_strdup(ctx->mem, id), 0);
+    str_set(&ctx->tls_data->tls_psk_identity, mem_strdup(ctx->mem, id), 0);
 
     return 1;
 }
@@ -7827,7 +7835,7 @@ static unsigned int psk_server_cb(SSL *ssl, const char *identity, unsigned char 
 
     memcpy(psk, key->txt, key->len);
 
-    str_set(&ctx->tls_psk_identity, mem_strdup(ctx->mem, (char *) identity), 0);
+    str_set(&ctx->tls_data->tls_psk_identity, mem_strdup(ctx->mem, (char *) identity), 0);
 
     return key->len;
 }
@@ -8174,7 +8182,7 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 {
     struct context *ctx = SSL_get_app_data(ssl);
     const char *servername = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
-    tac_realm *r = servername ? lookup_sni(servername, strlen(servername), ctx->realm, &ctx->tls_sni.txt, &ctx->tls_sni.len) : NULL;
+    tac_realm *r = servername ? lookup_sni(servername, strlen(servername), ctx->realm, &ctx->tls_data->tls_sni.txt, &ctx->tls_data->tls_sni.len) : NULL;
 
     if (!r)
 	goto fatal;
@@ -8229,7 +8237,7 @@ static int client_hello_cb(SSL *ssl, int *al, void *arg)
     if (ext_len < 5 || ((size_t) ext[0] << 8 | ext[1]) != ext_len - 2 || ext[2] != TLSEXT_NAMETYPE_host_name
 	|| ((size_t) ext[3] << 8 | ext[4]) != ext_len - 5)
 	return SSL_CLIENT_HELLO_SUCCESS;
-    tac_realm *r = lookup_sni((const char *) ext + 5, ext_len - 5, ctx->realm, &ctx->tls_sni.txt, &ctx->tls_sni.len);
+    tac_realm *r = lookup_sni((const char *) ext + 5, ext_len - 5, ctx->realm, &ctx->tls_data->tls_sni.txt, &ctx->tls_data->tls_sni.len);
     if (!r)
 	return SSL_CLIENT_HELLO_SUCCESS;
     ctx->realm = r;		// a refused version is logged in this realm

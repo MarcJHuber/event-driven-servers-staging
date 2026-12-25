@@ -642,6 +642,28 @@ struct autonumber;
 
 typedef struct tac_profile tac_profile;
 
+#ifdef WITH_SSL
+struct tls_data {
+    str_t tls_conn_version;
+    str_t tls_conn_cipher;
+    str_t tls_peer_cert_issuer;
+    str_t tls_peer_cert_aki;
+    str_t tls_peer_cert_subject;
+    str_t tls_conn_cipher_strength;
+    str_t tls_peer_cn;
+    str_t tls_peer_serial;
+    str_t tls_psk_identity;
+    str_t tls_sni;
+    str_t tls_conn_error;
+    str_t tls_conn_error_code;
+    str_t tls_peer_cert_verify;
+    str_t tls_peer_cert_verify_code;
+    char **tls_peer_cert_san;
+    size_t tls_peer_cert_san_count;
+    struct fingerprint *fingerprint;
+};
+#endif
+
 struct tac_session {
     struct context *ctx;
     mem_t *mem;
@@ -765,6 +787,9 @@ struct tac_session {
     enum token attr_dflt;
     time_t password_expiry;
     u_long mavis_latency;
+#ifdef WITH_SSL
+    struct tls_data *tls_data;
+#endif
 };
 
 struct user_profile_cache {
@@ -826,28 +851,12 @@ struct context {
     struct radius_data *radius_data;
 #ifdef WITH_SSL
     SSL *tls;
-    str_t tls_conn_version;
-    str_t tls_conn_cipher;
-    str_t tls_peer_cert_issuer;
-    str_t tls_peer_cert_aki;
-    str_t tls_peer_cert_subject;
-    str_t tls_conn_cipher_strength;
-    str_t tls_peer_cn;
-    str_t tls_peer_serial;
-    str_t tls_psk_identity;
+    struct tls_data *tls_data;
     ssize_t tls_hello_peeked;	// > 0 while the daemon waits for the rest of the first TLS record
-    str_t tls_sni;
-    str_t tls_conn_error;
-    str_t tls_conn_error_code;
-    str_t tls_peer_cert_verify;
-    str_t tls_peer_cert_verify_code;
-    char **tls_peer_cert_san;
-    size_t tls_peer_cert_san_count;
     BIO *rbio;
     uint64_t dtls_bytes_in;	// while dtls_pending: the bytes from the peer, and those to it
     uint64_t dtls_bytes_out;
     time_t dtls_cookie_at;	// DTLSv1_listen() checks the cookie with the keys of this time (dtls_hello_check())
-    struct fingerprint *fingerprint;
 #endif
     u_int tls_versions;
 
@@ -1053,6 +1062,7 @@ void cleanup_session(tac_session *, int);
 void cleanse_string(char *);
 struct log_item *parse_log_format(struct sym *, mem_t *);
 
+void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_too);
 void mavis_lookup(tac_session *, void (*)(tac_session *), const char *const, enum pw_ix);
 void mavis_session_cancel(tac_session *);
 void mavis_dacl_lookup(tac_session *, void (*)(tac_session *), const char *const);
