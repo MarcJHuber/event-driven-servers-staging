@@ -988,12 +988,14 @@ class RequestSize(unittest.TestCase):
         sock.bind((self.ADDRESS, 0))
         sock.settimeout(5)
         sizes = []
+        done = threading.Event()
 
         def answer():
-            try:
-                req, peer = sock.recvfrom(65536)
-            except socket.timeout:
-                return
+            # until tactester exits: a request comes before that, or never
+            while not select.select([sock], [], [], 0.05)[0]:
+                if done.is_set():
+                    return
+            req, peer = sock.recvfrom(65536)
             sizes.append(len(req))
             if requests is not None:
                 requests.append(req)
@@ -1011,6 +1013,7 @@ class RequestSize(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             lines = run_tactester(self, tmp, self.ADDRESS, sock.getsockname()[1], *args, client=client,
                                   returncode=returncode)
+        done.set()
         t.join(10)
         sock.setblocking(False)
         try:    # a request that came after answer() stopped waiting
