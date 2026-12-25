@@ -153,6 +153,8 @@ static void *run_thread(void *arg)
     switch (res) {
     case PAM_SUCCESS:
 	av_set(ac, AV_A_DBPASSWORD, pass);
+	// PAM checks each password: the daemon must not keep a hash of it
+	av_set(ac, AV_A_PASSWORD_ONESHOT, "1");
 	av_set(ac, AV_A_RESULT, AV_V_RESULT_OK);
 	break;
     case PAM_AUTHTOK_EXPIRED:

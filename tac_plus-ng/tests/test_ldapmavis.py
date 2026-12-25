@@ -53,6 +53,7 @@ LDAPMAVIS = os.path.join(prefix(), "sbin", "ldapmavis-mt")
 LDAP_PERL = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus-ng_ldap.pl")
 LDAP_PERL_OLD = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_ldap.pl")
 LDAP_PERL_AUTHONLY = os.path.join(prefix(), "lib", "mavis", "mavis_ldap_authonly.pl")
+LDAP_PERL_ADS = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_ads.pl")
 TACACS_SCHEMA = os.path.join(prefix(), "lib", "mavis", "extra", "tacacs.schema")
 PERL = shutil.which("perl") or "/usr/bin/perl"
 LDAP_PYTHON = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_ldap.py")
@@ -554,7 +555,10 @@ def libldap():
     except OSError:  # no ldd, e.g. on macOS
         out = b""
     m = re.search(rb"^\s*libldap\S*\s+=>\s+(/\S+)", out, re.MULTILINE)
-    return m.group(1).decode() if m else ctypes.util.find_library("ldap")
+    name = m.group(1).decode() if m else ctypes.util.find_library("ldap")
+    if name is None:  # ctypes.CDLL(None) is the Python binary, which has no ldap_* symbols
+        raise AssertionError("cannot find libldap")
+    return name
 
 
 def accepts_tls12(port):
@@ -573,10 +577,7 @@ def accepts_tls12(port):
 
 def libldap_tls_package():
     """The TLS library that libldap uses, for example "OpenSSL" or "GnuTLS"."""
-    name = libldap()
-    if name is None:
-        raise AssertionError("cannot find libldap")
-    lib = ctypes.CDLL(name)
+    lib = ctypes.CDLL(libldap())
     lib.ldap_get_option.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
     value = ctypes.c_char_p()
     if lib.ldap_get_option(None, LDAP_OPT_X_TLS_PACKAGE, ctypes.byref(value)) != 0 or value.value is None:
@@ -608,6 +609,37 @@ def stop_listener(sock, thread):
 
 class Timeval(ctypes.Structure):
     _fields_ = (("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_long))
+
+
+class Berval(ctypes.Structure):
+    _fields_ = (("bv_len", ctypes.c_ulong), ("bv_val", ctypes.c_char_p))
+
+
+def libldap_set_password(url, dn, old, new):
+    """dn binds with the password old and sets the password new (password modify, RFC 3062), with libldap."""
+    lib = ctypes.CDLL(libldap())
+    lib.ldap_initialize.argtypes = (ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p)
+    lib.ldap_set_option.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
+    lib.ldap_simple_bind_s.argtypes = (ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p)
+    lib.ldap_passwd_s.argtypes = (ctypes.c_void_p, *[ctypes.POINTER(Berval)] * 4, ctypes.c_void_p, ctypes.c_void_p)
+    lib.ldap_unbind_ext_s.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+    ld = ctypes.c_void_p()
+    if lib.ldap_initialize(ctypes.byref(ld), url.encode()) != 0:
+        raise AssertionError("ldap_initialize failed")
+    try:
+        version, timeout = ctypes.c_int(3), Timeval(5, 0)
+        lib.ldap_set_option(ld, LDAP_OPT_PROTOCOL_VERSION, ctypes.byref(version))
+        lib.ldap_set_option(ld, LDAP_OPT_NETWORK_TIMEOUT, ctypes.byref(timeout))
+        rc = lib.ldap_simple_bind_s(ld, dn.encode(), old.encode())
+        if rc != 0:
+            raise AssertionError(f"bind of {dn}: LDAP result {rc}")
+        user, oldpw, newpw = (Berval(len(v.encode()), v.encode()) for v in (dn, old, new))
+        rc = lib.ldap_passwd_s(ld, ctypes.byref(user), ctypes.byref(oldpw), ctypes.byref(newpw), ctypes.byref(Berval()),
+                               None, None)
+        if rc != 0:
+            raise AssertionError(f"password modify of {dn}: LDAP result {rc}")
+    finally:
+        lib.ldap_unbind_ext_s(ld, None, None)
 
 
 def listener_address(addresses, client):
@@ -2094,6 +2126,19 @@ member: cn=xylophone,ou=groups,$base
         for password, status in (("newpw", "PASS"), ("carolpw", "FAIL")):
             with self.subTest(password=password), d.connect() as c:
                 self.assertEqual(c.pap("carol", password).status_name, status)
+
+    def test_new_password_in_the_directory(self):
+        """The daemon keeps no password of an LDAP user: a password that changes in the directory applies at once.
+
+        The daemon keeps the user for 120 s; the logins are in that period.
+        """
+        slapd, d = self.start(settings="\tmavis cache timeout = 120\n")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        libldap_set_password(slapd.url, ALICE, "alicepw", "alicenew")
+        for password, status in (("alicepw", "FAIL"), ("alicenew", "PASS")):
+            with self.subTest(password=password), d.connect() as c:
+                self.assertEqual(c.pap("alice", password).status_name, status, self.backend_stderr())
 
     def test_server_stopped(self):
         """With slapd stopped the backend reports an error, so the fallback-only user can log in."""
@@ -3924,6 +3969,16 @@ class Libldap(unittest.TestCase):
         with unittest.mock.patch("ctypes.util.find_library", return_value=None):
             self.assertTrue(libldap_tls_package())
 
+    def test_not_found(self):
+        """Without a libldap, each helper that loads it fails with "cannot find libldap"."""
+        calls = {"libldap_tls_package": libldap_tls_package, "libldap_bind": lambda: libldap_bind(1),
+                 "libldap_set_password": lambda: libldap_set_password("ldap://127.0.0.1:1", ALICE, "a", "b")}
+        with unittest.mock.patch.object(sys.modules[__name__], "LDAPMAVIS", os.devnull), \
+                unittest.mock.patch("ctypes.util.find_library", return_value=None):
+            for name, call in calls.items():
+                with self.subTest(name), self.assertRaisesRegex(AssertionError, "^cannot find libldap$"):
+                    call()
+
 
 # slapd for Slapd.start(): the TCP listener at once, the Unix socket 1 s later; slapadd (-T) is the real one
 LATE_LDAPI_SLAPD = """\
@@ -4469,14 +4524,16 @@ class LdapPerl(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTest
 @unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
 @unittest.skipUnless(perl_ldap(), "no Net::LDAP or IO::Socket::SSL for Perl")
 class LdapPerlOldCase(LdapHarness, DaemonTestCase):
-    """mavis_tacplus_ldap.pl in the daemon; a subclass sets SERVER_TYPE (LDAP_SERVER_TYPE) and has the tests."""
+    """mavis_tacplus_ldap.pl (or SCRIPT) in the daemon; a subclass sets SERVER_TYPE (LDAP_SERVER_TYPE) and has the
+    tests."""
 
     CONFIG = None
     SERVER_TYPE = "generic"
+    SCRIPT = LDAP_PERL_OLD
 
-    def start(self, url, stderr_log=None, stub=False, **env):
+    def start(self, url, stderr_log=None, stub=False, settings="", **env):
         """The daemon with mavis_tacplus_ldap.pl on url; stderr_log: see perl_exec(), stub: the stub back-end is the
-        next MAVIS module, env: for the back-end."""
+        next MAVIS module, settings: lines of the realm, env: for the back-end."""
         # one child, so a change of its state shows in its next request
         module = f"""
 	mavis module ldap = external {{
@@ -4488,10 +4545,10 @@ class LdapPerlOldCase(LdapHarness, DaemonTestCase):
 		setenv FLAG_CHPW = "1"
 {setenv(env)}		childs min = 1
 		childs max = 1
-		exec = {perl_exec(self, LDAP_PERL_OLD, stderr_log)}
+		exec = {perl_exec(self, self.SCRIPT, stderr_log)}
 	}}
 """
-        return self.start_daemon(module + (Stub.module(childs=(1, 1)) if stub else "") + """
+        return self.start_daemon(settings + module + (Stub.module(childs=(1, 1)) if stub else "") + """
 	user backend = mavis
 	login backend = mavis chpass
 	pap backend = mavis
@@ -4502,6 +4559,24 @@ class LdapPerlOldCase(LdapHarness, DaemonTestCase):
 	}
 	ruleset { rule { script { permit } } }
 """)
+
+
+class PasswordInTheDirectory:
+    """The daemon keeps no password of a user of LdapPerlOldCase: a password that changes in the directory applies at
+    once. The daemon keeps the user for 120 s; the logins are in that period. env(): for the back-end."""
+
+    def env(self):
+        return {"LDAP_SKIP_STARTTLS": "1"}
+
+    def test_new_password_in_the_directory(self):
+        slapd = self.slapd()
+        d = self.start(slapd.url, settings="\tmavis cache timeout = 120\n", **self.env())
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        libldap_set_password(slapd.url, ALICE, "alicepw", "alicenew")
+        for password, status in (("alicepw", "FAIL"), ("alicenew", "PASS")):
+            with self.subTest(password=password), d.connect() as c:
+                self.assertEqual(c.pap("alice", password).status_name, status)
 
 
 class LdapPerlNoRootDse(LdapPerlOldCase):
@@ -4573,13 +4648,26 @@ class LdapPerlTacacsSchema(LdapPerlOldCase):
                 self.assertEqual(c.pap(user, password).status_name, status)
 
 
-class LdapPerlGeneric(LdapPerlOldCase):
+class LdapPerlGeneric(PasswordInTheDirectory, LdapPerlOldCase):
     """mavis_tacplus_ldap.pl with LDAP_SERVER_TYPE = generic."""
 
     def test_user_name_with_filter_escapes(self):
         """The user name is one value in the filter: "\\69" in it does not find alice, a lone "\\" is no back-end
         error."""
         assert_user_name_is_a_filter_value(self, self.start(self.slapd().url, LDAP_SKIP_STARTTLS="1"))
+
+    def test_new_password_in_the_directory_after_a_password_change(self):
+        """The password of the change dialog: the daemon keeps no hash of it."""
+        slapd = self.slapd()
+        d = self.start(slapd.url, settings="\tmavis cache timeout = 120\n", **self.env())
+        with d.connect() as c:
+            r = c.ascii_login("alice", "", data=["alicepw", "Abcdef12", "Abcdef12"])
+        self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"], r)
+        libldap_set_password(slapd.url, ALICE, "Abcdef12", "alicenew")
+        # ASCII logins: the password of the change dialog is the login password
+        for password, status in (("Abcdef12", "FAIL"), ("alicenew", "PASS")):
+            with self.subTest(password=password), d.connect() as c:
+                self.assertEqual(c.ascii_login("alice", password).status_name, status)
 
     def test_shadow_expire(self):
         """shadowExpire -1 does not expire (shadow(5)), shadowExpire 1 expired in 1970."""
@@ -4669,6 +4757,17 @@ class LdapPerlGeneric(LdapPerlOldCase):
                 self.assertEqual((pairs.get("6"), lines[-1]), ("NFD", "=16"), p)
                 self.assertEqual(pairs.get("5"), f"uid=tina,ou=people,{BASE}", p)
                 self.assertEqual({k: pairs[k] for k in ("46", "47", "48", "1") if k in pairs}, expected, p)
+
+
+class LdapPerlAds(PasswordInTheDirectory, LdapPerlOldCase):
+    """mavis_tacplus_ads.pl (mavis_tacplus_ldap.pl with LDAP_SERVER_TYPE = microsoft) against slapd: the filters find
+    users by uid. Only the binds and searches of AUTH run; the password change of AD needs a DC (test_ldapmavis_ad.py)."""
+
+    SERVER_TYPE = "microsoft"
+    SCRIPT = LDAP_PERL_ADS
+
+    def env(self):
+        return {"LDAP_SKIP_STARTTLS": "1", "LDAP_FILTER": "(uid=%s)", "LDAP_FILTER_CHPW": "(uid=%s)"}
 
 
 class PasswordChangeFlag(LdapHarness):
@@ -5087,7 +5186,8 @@ class LdapPerlOldPasswordChange(LdapPerlOldCase):
 @unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
 @unittest.skipUnless(perl_ldap(), "no Net::LDAP or IO::Socket::SSL for Perl")
 class LdapPerlAuthOnly(LdapHarness, DaemonTestCase):
-    """mavis_ldap_authonly.pl, through its standard input and output: StartTLS on ldap:// URLs."""
+    """mavis_ldap_authonly.pl: StartTLS on ldap:// URLs (through its standard input and output), and the user cache of the
+    daemon."""
 
     CONFIG = None
 
@@ -5192,6 +5292,30 @@ class LdapPerlAuthOnly(LdapHarness, DaemonTestCase):
                     self.assertEqual(results, ["ACK" if passes else "ERR"], stderr)
                     if text:
                         self.assertIn(text, stderr)
+
+    def test_new_password_in_the_directory(self):
+        """In the daemon: it keeps no password of the user, a password that changes in the directory applies at once.
+
+        The daemon keeps the user for 120 s; the logins are in that period.
+        """
+        slapd = self.slapd()
+        d = self.start_daemon(f"""
+	mavis cache timeout = 120
+	mavis module = external {{
+{setenv({"LDAP_HOSTS": slapd.url, "LDAP_BASE": BASE, "LDAP_USER": READER, "LDAP_PASSWD": "readerpw",
+         "LDAP_SKIP_STARTTLS": "1"})}		exec = {perl_exec(self, LDAP_PERL_AUTHONLY)}
+	}}
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	ruleset {{ rule {{ script {{ permit }} }} }}
+""")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        libldap_set_password(slapd.url, ALICE, "alicepw", "alicenew")
+        for password, status in (("alicepw", "FAIL"), ("alicenew", "PASS")):
+            with self.subTest(password=password), d.connect() as c:
+                self.assertEqual(c.pap("alice", password).status_name, status)
 
 
 @unittest.skipUnless(perl_ldap(), "no Net::LDAP or IO::Socket::SSL for Perl")

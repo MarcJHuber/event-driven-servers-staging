@@ -753,6 +753,8 @@ while ($in = <>) {
 			goto pass unless grep { $_ eq $V[AV_A_TACTYPE] }
 				(AV_V_TACTYPE_AUTH, AV_V_TACTYPE_CHPW, AV_V_TACTYPE_INFO, AV_V_TACTYPE_CHAL);
 			$V[AV_A_RESULT] = AV_V_RESULT_OK;
+			# the directory checks each password: the daemon must not keep a hash of it
+			$V[AV_A_PASSWORD_ONESHOT] = "1" if grep { $_ eq $V[AV_A_TACTYPE] } (AV_V_TACTYPE_AUTH, AV_V_TACTYPE_CHPW);
 		}
 	} else {
 		goto down;

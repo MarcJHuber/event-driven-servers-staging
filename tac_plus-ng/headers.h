@@ -452,7 +452,7 @@ struct realm {
 	TRISTATE(chpass);	/* enable password change dialogue */
 	TRISTATE(mavis_userdb);	/* use MAVIS for user authentication, too */
 	TRISTATE(mavis_endpointdb);	/* use MAVIS for MAB authentication, too */
-	TRISTATE(mavis_noauthcache);	/* don't do backend password caching */
+	TRISTATE(mavis_noauthcache);	/* YES: no backend password caching, NO: cache also with PASSWORD_ONESHOT in AUTH and CHPW answers */
 	TRISTATE(mavis_pap);
 	TRISTATE(mavis_login);
 	TRISTATE(mavis_chap);

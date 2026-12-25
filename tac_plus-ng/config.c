@@ -2294,6 +2294,10 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		sym_get(sym);
 		r->mavis_noauthcache = TRISTATE_YES;
 		continue;
+	    case S_authcache:
+		sym_get(sym);
+		r->mavis_noauthcache = TRISTATE_NO;
+		continue;
 	    case S_user:
 		sym_get(sym);
 		parse(sym, S_filter);
@@ -2348,7 +2352,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		sym_get(sym);
 		continue;
 	    default:
-		parse_error_expect(sym, S_module, S_path, S_cache, S_noauthcache, S_user, S_mfa, S_backend, S_format, S_unknown);
+		parse_error_expect(sym, S_module, S_path, S_cache, S_noauthcache, S_authcache, S_user, S_mfa, S_backend, S_format, S_unknown);
 	    }
 	case S_enable:
 	    sym_get(sym);
