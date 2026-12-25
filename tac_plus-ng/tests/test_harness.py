@@ -290,6 +290,36 @@ class Harness(DaemonTestCase):
             self.assertEqual(d.descendants(), tree)
         self.assertEqual(len(scans), 1)
 
+    @unittest.skipUnless(LINUX, "process discovery needs /proc")
+    def test_harness_census_leaves_out_llvm_symbolizer(self):
+        """A sanitizer runtime starts llvm-symbolizer as a child of a worker; it ends with the worker. Not a crash.
+
+        A MAVIS child with that name stands in for it; a MAVIS child with another name that dies is still reported.
+        The stand-in is a link with that name to Python, which reads its input to the end: the worker keeps the pipe
+        open. Not a link to sleep: a multi-call coreutils (uutils) exits at once when it does not know the name.
+        """
+        links = daemon.scratch_dir("symbolizer")
+        self.addCleanup(shutil.rmtree, links)
+        script = os.path.join(links, "read-input.py")
+        with open(script, "w") as f:
+            f.write("import sys\nsys.stdin.buffer.read()\n")
+        for name in ("llvm-symbolizer", "other"):
+            with self.subTest(name=name):
+                path = os.path.join(links, name)
+                os.symlink(sys.executable, path)
+                # argv[0] is the path of the Python of the tests: Python finds its library from it
+                d = self.start(POLICY + "\tmavis module = external {\n\t\texec = \"%s\" \"%s\" \"%s\"\n"
+                               "\t\tchilds min = 1\n\t\tchilds max = 1\n\t}\n"
+                               % tuple(p.replace("$", "$$") for p in (path, sys.executable, script)))
+                worker = self.only_worker(d)
+                child = poll(lambda: [p for p in daemon.children(worker) if daemon.proc_name(p) == name], 5)
+                self.assertTrue(child, "no MAVIS child %s" % name)
+                base = detect.Baseline(d)
+                os.kill(child[0], signal.SIGKILL)
+                self.assertTrue(poll(lambda: not detect.alive(child[0]), 10), "the MAVIS child did not exit")
+                died = ["process %d below the master died during the test" % child[0]]
+                self.assertEqual(base.census(), [] if name == "llvm-symbolizer" else died)
+
     def test_harness_teardown_kills_detached_processes(self):
         """Workers setsid() and spawn MAVIS children: all must be gone after stop()."""
         if not LINUX:

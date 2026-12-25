@@ -101,6 +101,9 @@ def binary(program="tac_plus-ng"):
 
 
 SUPPRESSIONS = os.path.join(TESTS, "ubsan.supp")
+# descendants() leaves out llvm-symbolizer: a sanitizer runtime starts it as a child of a process that matches a
+# suppression or writes a report, and it lives as long as that process. The name is the same for llvm-symbolizer-<N>.
+SYMBOLIZER = "llvm-symbolizer"
 
 
 def symbolizer():
@@ -1210,7 +1213,7 @@ class Daemon:
                     if state != "X" and (zombies or state != "Z"):
                         out[pid] = start
                     todo.append(pid)
-        return out
+        return {pid: start for pid, start in out.items() if proc_name(pid) != SYMBOLIZER}   # None (gone) stays
 
     def workers(self):
         """{pid: starttime} of the master's live children running the daemon program.
