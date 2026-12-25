@@ -205,7 +205,7 @@ void send_acct_reply(tac_session *session, u_char status, char *msg, char *data)
     memcpy(p, data, data_len);
 
     if (write_packet(session->ctx, pak))
-	cleanup_later(session->ctx);
+	cleanup(session->ctx, session->ctx->sock);
     else
 	cleanup_session(session, 1);
 }
@@ -339,7 +339,7 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
     log_exec(session, session->ctx, S_authorization, io_now.tv_sec);
 
     if (write_packet(session->ctx, pak))
-	cleanup_later(session->ctx);
+	cleanup(session->ctx, session->ctx->sock);
     else
 	cleanup_session(session, 1);
 }
@@ -441,12 +441,12 @@ void send_authen_reply(tac_session *session, int status, char *msg, int msg_len,
 
     if (session->authfail_delay && !(common_data.debug & DEBUG_TACTRACE_FLAG)) {
 	if (delay_packet(session->ctx, pak, session->authfail_delay)) {
-	    cleanup_later(session->ctx);
+	    cleanup(session->ctx, session->ctx->sock);
 	    return;
 	}
     } else {
 	if (write_packet(session->ctx, pak)) {
-	    cleanup_later(session->ctx);
+	    cleanup(session->ctx, session->ctx->sock);
 	    return;
 	}
     }
@@ -529,13 +529,13 @@ void rad_send_authen_reply(tac_session *session, u_char status, char *msg)
 	}
     }
     if (rad_send_reply(session, status))
-	cleanup_later(session->ctx);
+	cleanup(session->ctx, session->ctx->sock);
 }
 
 void rad_send_acct_reply(tac_session *session)
 {
     if (rad_send_reply(session, RADIUS_CODE_ACCOUNTING_RESPONSE))
-	cleanup_later(session->ctx);
+	cleanup(session->ctx, session->ctx->sock);
 }
 
 #ifdef WITH_SSL
@@ -940,7 +940,7 @@ void rad_send_error(tac_session *session, uint32_t cause)
 	session->radius_data->data_len = data_len + 6;
     }
     if (rad_send_reply(session, RADIUS_CODE_PROTOCOL_ERROR))
-	cleanup_later(session->ctx);
+	cleanup(session->ctx, session->ctx->sock);
 }
 
 
@@ -1150,9 +1150,9 @@ static void attach_in(tac_session *session, struct context *ctx)
 }
 
 // Stop reading and drop the input packet. tac_write() closes the connection after the queued reply.
-static void close_after_reply(struct context *ctx, int cur, int detached)
+static void close_after_reply(struct context *ctx, int cur __attribute__((unused)), int detached)
 {
-    io_clr_i(ctx->io, cur);
+    io_clr_i(ctx->io, ctx->sock);	// -1 if the reply ended the connection
     if (detached)
 	ctx->in = NULL;
     else
@@ -1919,6 +1919,11 @@ void rad_read(struct context *ctx, int cur)
 	warn_plain_on_tls_listener(ctx, "RADIUS");
 #endif
 
+    if (ctx->lru_room_due) {
+	ctx->lru_room_due = BISTATE_NO;
+	users_make_room(ctx);	// rad_read() appended ctx to the LRU list already
+    }
+
 #ifdef WITH_SSL
     if (pak->code == RADIUS_CODE_ACCESS_REQUEST &&
 	ctx->realm->eap == TRISTATE_YES && eap_has_message(pak)) {
@@ -2079,16 +2084,13 @@ static tac_session *new_session(struct context *ctx, tac_pak_hdr *tac_hdr, rad_p
     return session;
 }
 
-void cleanup_session(tac_session *session, int may_clean_ctx)
+// Take the session out of its event sources: timers, the reverse lookup, the MAVIS request. Safe to call again.
+void session_detach(tac_session *session)
 {
     struct context *ctx = session->ctx;
 
+    io_sched_drop(ctx->io, session);
 #ifdef WITH_DNS
-    /* rad_authen() may have scheduled a resume_session() timer while a
-       reverse lookup was pending. Cancel it before the session is freed,
-       or the timer would read the freed session (rad_eap_read() replaces
-       a stale session with the same RADIUS identifier). */
-    io_sched_del(ctx->io, session, (void *) resume_session);
     if (session->revmap_pending) {
 	tac_realm *r = ctx->realm;
 	while (r && !r->idc)
@@ -2097,20 +2099,29 @@ void cleanup_session(tac_session *session, int may_clean_ctx)
 	    io_dns_cancel(r->idc, session);
 	if (session->revmap_timedout)	// retry in 10 seconds
 	    add_revmap(ctx->realm, &session->nac_address, NULL, 10, 1);
+	session->revmap_pending = 0;
     }
 #endif
+    if (session->mavis_pending) {
+#ifdef WITH_SSL
+	eap_authorize_cancel(session);
+#endif
+	mavis_session_cancel(session);
+	session->mavis_pending = 0;
+    }
+}
+
+void cleanup_session(tac_session *session, int may_clean_ctx)
+{
+    struct context *ctx = session->ctx;
+
+    session_detach(session);
 
     release_session_users(session);
 
     tac_session s = {.session_id = session->session_id };
     RB_search_and_delete(ctx->sessions, &s);
 
-    if (session->mavis_pending) {
-#ifdef WITH_SSL
-	eap_authorize_cancel(session);
-#endif
-	mavis_session_cancel(session);
-    }
     if (session->password)
 	cleanse_string(session->password);
     if (session->password_new)

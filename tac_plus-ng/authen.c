@@ -2662,7 +2662,7 @@ static void set_revmap_nas(void *app_ctx, char *hostname, int ttl)
 
     add_revmap(ctx->realm, &ctx->device_addr, hostname, ttl, 1);
 
-    for (rb_node_t * rbnext, *rbn = RB_first(ctx->sessions); rbn; rbn = rbnext) {
+    for (rb_node_t * rbnext, *rbn = RB_first(ctx->sessions); rbn && !ctx->ended; rbn = rbnext) {	// a resumed session can end ctx
 	tac_session *session = RB_payload(rbn, tac_session *);
 	rbnext = RB_next(rbn);
 
