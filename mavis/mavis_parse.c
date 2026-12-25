@@ -216,6 +216,8 @@ void parse_error_continue(struct sym *sym, char *fmt, ...)
     va_end(ap);
 }
 
+static struct token_list **alias_body = NULL;	// the tokens of the alias that parse_alias() reads
+
 void parse_error(struct sym *sym, char *fmt, ...)
 {
     va_list ap;
@@ -224,6 +226,7 @@ void parse_error(struct sym *sym, char *fmt, ...)
     parse_error_report(sym, fmt, ap);
     va_end(ap);
 
+    alias_body = NULL;
     for (;;) {
 	while (sym->next)
 	    sym = sym->next;
@@ -858,6 +861,9 @@ static void sym_get_token(struct sym *sym)
 	a = RB_lookup(aliastable, (void *) a);
 	if (!a)
 	    break;
+	// the expansion would read the tokens that parse_alias() adds
+	if (a->list && &a->list == alias_body)
+	    parse_error(sym, "Alias '%s' is used in its own definition", a->name);
 	// an empty alias adds no chain, the loop reads the token after it
 	if (a->list) {
 	    struct token_chain *chain = calloc(1, sizeof(struct token_chain));
@@ -1994,6 +2000,7 @@ static void parse_alias(struct sym *sym)
     if (sym->code == S_equal)
 	sym_get(sym);
     p = add_alias(sym->buf);
+    alias_body = p;
     sym_get(sym);
     parse(sym, S_openbra);
     while (bc && sym->code != S_eof) {
@@ -2008,8 +2015,11 @@ static void parse_alias(struct sym *sym)
 	}
 	if (bc)
 	    add_token_to_alias(p, sym);
+	else
+	    alias_body = NULL;	// the token after the definition can use the alias
 	sym_get(sym);
     }
+    alias_body = NULL;
 }
 
 void parse_common(struct sym *sym)

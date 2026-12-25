@@ -183,7 +183,8 @@
       <itemizedlist>
         <listitem>
           <para><literal>alias =</literal><emphasis>name</emphasis><literal>{</literal> ... <literal>}</literal></para>
-          <para>Defines an alias for the configuration directives inside the curly brackets.</para>
+          <para>Defines an alias for the configuration directives inside the curly brackets.
+          Do not use the name of the alias after other text inside its own curly brackets: this gives a parse error.</para>
         </listitem>
         <listitem>
           <para><literal>debug =</literal><emphasis>Level</emphasis>

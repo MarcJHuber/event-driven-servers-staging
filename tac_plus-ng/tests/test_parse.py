@@ -1298,6 +1298,40 @@ class AliasFromAnIncludedFile(unittest.TestCase):
                     self.assertRegex(out, r"file=\S*/aliases\.cfg line=3 sym=\[\S+\] buf='bogus' \(alias\)")
 
 
+class AliasInItsOwnDefinition(RealmBody):
+    """An alias that expands into its own definition: a parse error, not a parser that does not stop."""
+
+    def parse(self, body, **files):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                with open(os.path.join(tmp, name), "w") as f:
+                    f.write(text)
+            path = os.path.join(tmp, "main.cfg")
+            with open(path, "w") as f:
+                f.write(self.HEAD + body.replace("$TMP", tmp) + "}\n")
+            try:
+                code, out = parse_only(path, cwd=TOP, timeout=10)
+            except subprocess.TimeoutExpired:
+                self.fail("the parser did not stop")
+        self.assertEqual(sanitizer_findings(out), [], out)
+        return code, out
+
+    def test_parse_error(self):
+        for body, files in (("\talias x { a b x }\n", {}),
+                            ("\talias y { x }\n\talias x { a b y }\n", {}),
+                            ("\talias x { a x }\n", {}),
+                            ("\talias x { a b\n\tinclude = $TMP/inc.cfg\n\t}\n", {"inc.cfg": "x\n"})):
+            with self.subTest(body=body):
+                code, out = self.parse(body, **files)
+                self.assertGreater(code, 0, out)
+                self.assertRegex(out, r"/(main|inc)\.cfg:\d+: Alias 'x' is used in its own definition")
+
+    def test_empty_definition_and_other_aliases(self):
+        # an empty alias adds no token, so it can name itself
+        self.assert_parses("\talias x { x }\n\tx\n")
+        self.assert_parses("\talias y { permit }\n\talias x { script { y } }\n\tx\n")
+
+
 class OwnConfigs(unittest.TestCase):
     def test_good_configs_parse(self):
         good = sorted(glob.glob(os.path.join(CONFIGS, "good-*.cfg")))
