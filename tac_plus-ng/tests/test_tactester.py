@@ -988,12 +988,14 @@ class RequestSize(unittest.TestCase):
         sock.bind((self.ADDRESS, 0))
         sock.settimeout(5)
         sizes = []
+        done = threading.Event()
 
         def answer():
-            try:
-                req, peer = sock.recvfrom(65536)
-            except socket.timeout:
-                return
+            # until tactester exits: a request comes before that, or never
+            while not select.select([sock], [], [], 0.05)[0]:
+                if done.is_set():
+                    return
+            req, peer = sock.recvfrom(65536)
             sizes.append(len(req))
             if requests is not None:
                 requests.append(req)
@@ -1008,10 +1010,13 @@ class RequestSize(unittest.TestCase):
         t = threading.Thread(target=answer, daemon=True)
         t.start()
         args = ["-m", mode, "-u", "alice"] + (["-p", "alicepw"] if mode == "authc" else []) + attributes
-        with tempfile.TemporaryDirectory() as tmp:
-            lines = run_tactester(self, tmp, self.ADDRESS, sock.getsockname()[1], *args, client=client,
-                                  returncode=returncode)
-        t.join(10)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                lines = run_tactester(self, tmp, self.ADDRESS, sock.getsockname()[1], *args, client=client,
+                                      returncode=returncode)
+        finally:    # also when run_tactester() fails: the thread must stop before cleanup closes sock
+            done.set()
+            t.join(10)
         sock.setblocking(False)
         try:    # a request that came after answer() stopped waiting
             sizes.append(len(sock.recv(65536)))
@@ -1104,6 +1109,13 @@ class RequestSize(unittest.TestCase):
                 lines, sizes = self.send(mode, ["NAS-Port=1"] * 65, returncode=255)
                 self.assertEqual(sizes, [], lines)
                 self.assertIn("more than 64 attributes", lines)
+
+    def test_server_stops_when_tactester_fails(self):
+        """A failed run_tactester() left answer() polling a socket that cleanup closes: a ValueError in the thread."""
+        before = set(threading.enumerate())
+        with self.assertRaises(AssertionError):
+            self.send("authc", ["NAS-Port=1"] * 65)     # tactester exits with 255, no request
+        self.assertEqual([t for t in threading.enumerate() if t not in before], [])
 
     def test_attribute_type_without_an_encoder(self):
         """An octets attribute: tactester wrote a Vendor-Specific attribute with no sub-attribute and sent it."""
