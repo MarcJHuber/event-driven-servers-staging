@@ -221,67 +221,18 @@ struct context_px {
     int sock;			/* socket for this connection */
     int type;
     io_context_t *io;
-    time_t last_io;
-    struct context_px *lru_prev;
-    struct context_px *lru_next;
     struct scm_data_accept_ext sd;
 };
 
 static void cleanup_px(struct context_px *, int);
-
-static struct context_px *ctx_px_lru_first = NULL;
-static struct context_px *ctx_px_lru_last = NULL;
-
-static void context_px_lru_remove(struct context_px *ctx)
-{
-    if (ctx->lru_prev)
-	ctx->lru_prev->lru_next = ctx->lru_next;
-
-    if (ctx->lru_next)
-	ctx->lru_next->lru_prev = ctx->lru_prev;
-
-    if (ctx == ctx_px_lru_first)
-	ctx_px_lru_first = ctx->lru_next;
-
-    if (ctx == ctx_px_lru_last)
-	ctx_px_lru_last = ctx->lru_prev;
-
-    ctx->lru_prev = ctx->lru_next = NULL;
-}
-
-void context_px_lru_append(struct context_px *ctx)
-{
-    if (ctx == ctx_px_lru_first || ctx->lru_prev)
-	context_px_lru_remove(ctx);
-    ctx->lru_prev = ctx_px_lru_last;
-    if (ctx_px_lru_last)
-	ctx_px_lru_last->lru_next = ctx;
-    if (!ctx_px_lru_first)
-	ctx_px_lru_first = ctx;
-    ctx_px_lru_last = ctx;
-    ctx->lru_next = NULL;
-}
 
 // At "last-recently-used limit", end the least recently used context other than self. users_cur counts the new user.
 void users_make_room(struct context *self)
 {
     struct context *oldest = (self && ctx_lru_first == self) ? self->lru_next : ctx_lru_first;
     // cleanup() counts the ended user down at once: the new user takes its slot
-    if ((oldest || ctx_px_lru_first) && config.ctx_lru_threshold && (common_data.users_cur > config.ctx_lru_threshold)) {
-	time_t last = 0, last_px = 0;
-	if (oldest)
-	    last = oldest->last_io;
-	if (ctx_px_lru_first)
-	    last_px = ctx_px_lru_first->last_io;
-
-	if ((last && (last < last_px)) || !ctx_px_lru_first) {
-	    cleanup(oldest, oldest->sock);
-	} else {
-	    struct context_px *ctx = ctx_px_lru_first;
-	    context_px_lru_remove(ctx);
-	    io_sched_add(common_data.io, ctx, (void *) cleanup_px, 0, 0);
-	}
-    }
+    if (oldest && config.ctx_lru_threshold && (common_data.users_cur > config.ctx_lru_threshold))
+	cleanup(oldest, oldest->sock);
 }
 
 static void users_add(void)
@@ -732,7 +683,6 @@ static void cleanup_px(struct context_px *ctx, int cur __attribute__((unused)))
     ctx->sock = -1;
 
     users_dec();
-    context_px_lru_remove(ctx);
     free(ctx);
 
     if (ctx_spawnd && die_when_idle)
@@ -888,7 +838,6 @@ static void read_px(struct context_px *ctx, int cur)
     struct proxy_hdr_v2 *hdr = (struct proxy_hdr_v2 *) tmp;
     union proxy_addr *addr = (union proxy_addr *) &tmp[sizeof(struct proxy_hdr_v2)];
     ssize_t len = Recv(cur, &tmp, sizeof(tmp), MSG_PEEK);
-    ctx->last_io = io_now.tv_sec;
     uint16_t hlen;
     if ((len < (ssize_t) sizeof(struct proxy_hdr_v2))
 	|| ((hdr->ver_cmd >> 4) != 2)
