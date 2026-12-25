@@ -13,6 +13,7 @@
 #include "misc/sysconf.h"
 #include "misc/io_child.h"
 
+// the child starts with an empty signal mask and SIG_DFL for each signal except SIGPIPE (SIG_IGN)
 pid_t io_child_fork(void (*)(pid_t, void *, int), void *);
 void io_child_set(pid_t, void (*)(pid_t, void *, int), void *);
 void io_child_reap(void);

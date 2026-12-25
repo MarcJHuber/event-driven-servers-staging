@@ -7,11 +7,38 @@
  *
  */
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sysexits.h>
 #include "misc/memops.h"
 #include "mavis/log.h"
+
+int vsnprintf_buf(char **out, char *buf, size_t buf_len, const char *fmt, va_list ap)
+{
+    va_list aq;
+    va_copy(aq, ap);
+    int len = vsnprintf(buf, buf_len, fmt, aq);
+    va_end(aq);
+    *out = buf;
+    if (len < 0) {
+	*buf = 0;
+	return 0;
+    }
+    if ((size_t) len < buf_len)
+	return len;
+    size_t n = (size_t) len + 1;
+    char *t = malloc(n);
+    if (!t)
+	return (int) buf_len - 1;	// without memory, the text is cut
+    int len2 = vsnprintf(t, n, fmt, ap);
+    if (len2 < 0 || (size_t) len2 >= n) {
+	free(t);
+	return (int) buf_len - 1;
+    }
+    *out = t;
+    return len2;
+}
 
 char *XXstrdup(const char *s, char *file, int line)
 {

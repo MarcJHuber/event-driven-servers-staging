@@ -39,6 +39,7 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -188,8 +189,10 @@ class ConnectionTimeouts(DaemonTestCase):
     did not inherit fragment timeout and stateless timeout (-1, so
     expired at the first check). A TCP connection that never sent a byte
     had no idle time yet (last_io 0), so the first check closed it,
-    whatever the connection timeout. All connections start together, the
-    test waits past the first check and looks at each of them.
+    whatever the connection timeout. Each byte of a partial packet set the
+    time of the fragment timeout again, so a packet that got one byte per
+    second never expired. All connections start together, the test waits
+    past the first check and looks at each of them.
     """
 
     UDP = True
@@ -242,6 +245,17 @@ class ConnectionTimeouts(DaemonTestCase):
         c.send_raw(c._wire(Packet.authen_start(user="alice"))[:length])
         return c
 
+    def drip_tacacs(self, source):
+        c = self.connect(source=source)
+        c.send_raw(struct.pack("!BBBBII", 0xc0, 1, 1, 0, 1, 0xffff))    # the header of a long packet
+        return c
+
+    def drip_radius(self, source):
+        r = self.radius("radsecret", tcp=True, source=source)
+        self.assertEqual(r.access_request("alice", "alicepw", message_authenticator=True).code_name, "Access-Accept")
+        r.send_raw(struct.pack("!BBH16x", radius.ACCESS_REQUEST, 2, 4096))    # the header of a long second packet
+        return r
+
     def udp(self, source):
         r = self.radius("radsecret", source=source)
         r.access_request("alice", "alicepw", message_authenticator=True)
@@ -265,15 +279,30 @@ class ConnectionTimeouts(DaemonTestCase):
             "udp, connection timeout 5": (self.udp("127.0.0.2"), False),
             "udp, stateless timeout 5": (self.udp("127.0.0.3"), True),
         }
+        # the packets get one byte per second, so last_io stays new
+        drip = {
+            "tacacs, one byte per second, fragment timeout 2": (self.drip_tacacs("127.0.0.3"), True),
+            "radius/tcp, one byte per second, fragment timeout 2": (self.drip_radius("127.0.0.3"), True),
+        }
         # the busy connection comes last, so its first check cannot fall within the setup
         busy = self.complete("127.0.0.2")
         tcp["busy, connection timeout 5"] = (busy, False)
         setup_done = time.monotonic()
 
-        want = {name: closed for name, (_, closed) in list(tcp.items()) + list(udp.items())}
+        want = {name: closed for name, (_, closed) in list(tcp.items()) + list(udp.items()) + list(drip.items())}
+
+        def peer_closed(sock):
+            sock.settimeout(0.05)
+            try:
+                return sock.recv(1, socket.MSG_PEEK) == b""
+            except TimeoutError:
+                return False
+            except ConnectionResetError:
+                return True
 
         def observe():
             got = {name: c.closed(timeout=0.05) for name, (c, _) in tcp.items()}
+            got.update({name: peer_closed(c.sock) for name, (c, _) in drip.items()})
             log = self.daemon.read_log("connection", log_offset)
             for name, (r, _) in udp.items():
                 got[name] = "CONN-STOP %s %d" % r.sock.getsockname()[:2] in log
@@ -283,6 +312,11 @@ class ConnectionTimeouts(DaemonTestCase):
         deadline, settled = setup_done + self.PERIODIC + 60, None
         while time.monotonic() < deadline and (settled is None or time.monotonic() < max(settled, setup_done + self.PERIODIC) + 5):
             self.assertEqual(busy.pap("alice", "alicepw").status_name, "PASS")
+            for c, _ in drip.values():
+                try:
+                    c.send_raw(b"\0")
+                except (BrokenPipeError, ConnectionResetError):     # closed by the daemon
+                    pass
             got, log = observe()
             if settled is None and all(got[name] for name, closed in want.items() if closed):
                 settled = time.monotonic()
@@ -368,28 +402,45 @@ class AbandonWorkers(DaemonTestCase):
         d.baseline.forget(old)
 
 
-def listeners(pid):
-    """{(protocol, port): socket inode} of the listening TCP and the UDP sockets of pid (Linux)."""
-    table = {}
-    for name, proto, state in (("tcp", "tcp", "0A"), ("tcp6", "tcp", "0A"), ("udp", "udp", "07"), ("udp6", "udp", "07")):
-        try:
-            with open("/proc/%d/net/%s" % (pid, name)) as f:
-                next(f)
-                for line in f:
-                    fields = line.split()
-                    if fields[3] == state:
-                        table[fields[9]] = (proto, int(fields[1].rsplit(":", 1)[1], 16))
-        except (OSError, StopIteration):
-            pass
-    out = {}
+def socket_inodes(pid):
+    inodes = set()
     for fd in os.listdir("/proc/%d/fd" % pid):
         try:
             target = os.readlink("/proc/%d/fd/%s" % (pid, fd))
         except OSError:
             continue
-        if target.startswith("socket:[") and target[8:-1] in table:
-            out[table[target[8:-1]]] = target[8:-1]
-    return out
+        if target.startswith("socket:["):
+            inodes.add(target[8:-1])
+    return inodes
+
+
+def listeners(pid):
+    """{(protocol, port): socket inode} of the listening TCP and the UDP sockets of pid (Linux).
+
+    A read of /proc/<pid>/net/udp is one page at a time: a change of the table between two pages can skip a socket.
+    So read the tables again until each socket of pid was in one of them.
+    """
+    table, seen = {}, set()
+    for _ in range(50):
+        for name, proto, state in (("tcp", "tcp", "0A"), ("tcp6", "tcp", "0A"), ("udp", "udp", "07"),
+                                   ("udp6", "udp", "07"), ("unix", None, None)):
+            try:
+                with open("/proc/%d/net/%s" % (pid, name)) as f:
+                    next(f)
+                    for line in f:
+                        fields = line.split()
+                        if proto is None:
+                            seen.add(fields[6])
+                            continue
+                        seen.add(fields[9])
+                        if fields[3] == state:
+                            table[fields[9]] = (proto, int(fields[1].rsplit(":", 1)[1], 16))
+            except (OSError, StopIteration, IndexError):
+                pass
+        inodes = socket_inodes(pid)
+        if inodes <= seen:
+            break
+    return {table[i]: i for i in inodes if i in table}
 
 
 @unittest.skipUnless(LINUX, "sockets and workers are found through /proc")
@@ -1309,6 +1360,8 @@ class DyingWorker(DaemonTestCase):
         self.after_next_tick()
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+            # until spawnd counts this connection, its title shows 1 too: only a 1 after the 2 comes from SCM_DONE
+            self.wait_for(lambda: connections(d.pid) == 2, 5, "spawnd did not count the connection")
         (idle,) = set(d.workers()) - {first}
         # spawnd flags only a worker whose SCM_DONE it has read
         self.wait_for(lambda: connections(d.pid) == 1, 5, "spawnd did not count the closed connection")

@@ -68,7 +68,7 @@ REFUSED = ("a\nb", "a\rb", "\n", "a\\", "\\")
 
 
 @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
-@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
+@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers("lib/libmavis.so"),
                  "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; the daemon tests use the codec")
 class ListCodec(unittest.TestCase):
     @classmethod

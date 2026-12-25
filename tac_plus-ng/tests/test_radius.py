@@ -38,11 +38,12 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, config, features, ipv6_available, local_address,
                      needs_loopback_net, needs_udp_diag, radius, tacacs, udp_diag_missing)
 from tactest.crypto import challenge_response, mschapv2_challenge_hash, nt_hash
-from tactest.daemon import alive, binary, bind_shared, parse_only, sanitizer_env, udp_sockets
+from tactest.daemon import alive, binary, bind_shared, parse_only, sanitizer_env, sanitizers, udp_sockets
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 SECRET = "radsecret"
@@ -596,22 +597,25 @@ class Pap(DaemonTestCase):
 
 @needs_loopback_net
 class ReplyAttributes(DaemonTestCase):
-    """A Reply-Message is appended after the profile attributes, not written over them.
+    """A Reply-Message is appended after the profile attributes; an Access-Reject has no profile attributes.
 
-    A profile that sets an attribute and then denies makes
-    rad_send_authen_reply() send an Access-Reject with the profile attribute
-    and the "Denied by ACL" Reply-Message. The Reply-Message used to start at
-    offset 0 of the attribute buffer, overwriting the first profile attribute
-    and leaving a malformed attribute list. Both attributes must be sent.
+    The Reply-Message used to start at offset 0 of the attribute buffer,
+    overwriting the first profile attribute and leaving a malformed
+    attribute list. A profile that sets an attribute and then denies sent
+    the attribute in the Access-Reject. bob is a user of the backend, which
+    gives the message.
     """
 
-    CONFIG = """
+    CONFIG = Stub.module(childs=(1, 1)) + """
 	include = "%s"
 	device radius-nas {
 		address = 127.0.0.6
 		key = tactest
 		radius.key = %s
 	}
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
 	user alice {
 		password login = clear alicepw
 		password pap = login
@@ -620,7 +624,8 @@ class ReplyAttributes(DaemonTestCase):
 		script {
 			if (aaa.protocol == radius) {
 				set radius[Framed-IP-Address] = 192.0.2.1
-				deny
+				if (user == alice) deny
+				permit
 			}
 			if (service == shell) permit
 		}
@@ -636,9 +641,18 @@ class ReplyAttributes(DaemonTestCase):
         return super().radius(secret, **kw)
 
     def test_reply_message_follows_profile_attributes(self):
+        Stub(self.daemon).set(users={"bob": {"password": "bobpw"}}, message="hello")
+        r = self.radius(SECRET).access_request("bob", "bobpw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(r.get(radius.FRAMED_IP_ADDRESS), [socket.inet_aton("192.0.2.1")], r)
+        self.assertEqual(r.get(radius.REPLY_MESSAGE), [b"hello\n"], r)
+        if "openssl" in features():
+            self.assertIs(r.message_authenticator, True, "Message-Authenticator missing or wrong")
+
+    def test_reject_without_profile_attributes(self):
         r = self.radius(SECRET).access_request("alice", "alicepw", message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Reject", r)
-        self.assertEqual(r.get(radius.FRAMED_IP_ADDRESS), [socket.inet_aton("192.0.2.1")])
+        self.assertEqual(r.get(radius.FRAMED_IP_ADDRESS), [], r)
         messages = r.get(radius.REPLY_MESSAGE)
         self.assertEqual(len(messages), 1, r)
         self.assertTrue(messages[0], r)
@@ -2224,6 +2238,172 @@ class DaclPageBudget(DaemonTestCase):
         self.assertLessEqual(len(r2.raw), 4096)
         self.assertEqual(b"".join(r2.get(VENDOR_SPECIFIC)).count(b"ip:inacl#"), 1,
                          "the continuation page did not carry the last ACE")
+
+
+# One Cisco AV pair "<prefix>#<n>=<ACE>" carries one ACE: 8 bytes of attribute headers, at most 247 bytes of value.
+DACL_VALUE_MAX = 247
+
+
+def dacl_ace(n, value_len, prefix="ip:inacl"):
+    """ACE number n, sized so that its AV pair value "<prefix>#<n>=<ACE>" has value_len bytes."""
+    head = "remark ace %d " % n
+    return head + "x" * (value_len - len("%s#%d=" % (prefix, n)) - len(head))
+
+
+def dacl_config(name, aces, prefix=None):
+    head = "\t\tprefix = \"%s\"\n" % prefix if prefix else ""
+    body = "".join("\t\t%s\n" % ace for ace in aces)
+    return "\tdacl %s {\n%s\t\tdata = \"\n%s\"\n\t}\n" % (name, head, body)
+
+
+def dacl_download(case, user, daemon=None):
+    marker = struct.pack("!IBB", CISCO_VENDOR, 1, len(ACL_DOWNLOAD) + 2) + ACL_DOWNLOAD
+    return case.radius(SECRET, daemon=daemon, source=NAS).access_request(
+        user, "", message_authenticator=True, attributes=[(VENDOR_SPECIFIC, marker)])
+
+
+def dacl_pairs(r):
+    """The Cisco AV pair values of a reply."""
+    out = []
+    for vsa in r.get(VENDOR_SPECIFIC):
+        vendor, vtype, vlen = struct.unpack("!IBB", vsa[:6])
+        if vendor == CISCO_VENDOR and vtype == 1:
+            out.append(vsa[6:4 + vlen].decode())
+    return out
+
+
+# entry 1 and entry 10 ("#10=" is one byte longer) at the largest value that fits
+FULL_ACES = [dacl_ace(1, DACL_VALUE_MAX)] + ["permit ip host 192.0.2.%d any" % n for n in range(2, 10)] \
+    + [dacl_ace(10, DACL_VALUE_MAX)]
+# 40 entries of the largest size need 3 pages of 4096 bytes
+MANY_ACES = [dacl_ace(n, DACL_VALUE_MAX) for n in range(1, 41)]
+
+
+@needs_loopback_net
+class DaclEntryFull(DaemonTestCase):
+    """An ACE whose AV pair has exactly 255 bytes is sent.
+
+    rad_attr_add_dacl() kept 16 bytes for "#<n>=" and compared with "< 255",
+    so an ACE of 223 bytes or more (with "ip:inacl") was left out of the
+    reply without a log line, and the device got a shorter ACL.
+    """
+
+    CONFIG = POLICY + dacl_config("fullacl", FULL_ACES) + dacl_config("manyacl", MANY_ACES)
+    UDP = True
+
+    def test_entries_of_255_bytes_are_sent(self):
+        r = dacl_download(self, "#ACSACL#fullacl-00000000")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(dacl_pairs(r), ["ip:inacl#%d=%s" % (n, ace) for n, ace in enumerate(FULL_ACES, 1)])
+        self.assertEqual([len(v) for v in r.get(VENDOR_SPECIFIC)][::9], [255 - 2] * 2, "entries 1 and 10 fill an attribute")
+
+    def test_pages_of_the_largest_entries(self):
+        pairs, state, codes = [], None, []
+        while len(codes) < 5:
+            marker = struct.pack("!IBB", CISCO_VENDOR, 1, len(ACL_DOWNLOAD) + 2) + ACL_DOWNLOAD
+            attrs = [(VENDOR_SPECIFIC, marker)] + ([(radius.STATE, state)] if state else [])
+            r = self.radius(SECRET, source=NAS).access_request("#ACSACL#manyacl-00000000", "",
+                                                               message_authenticator=True, attributes=attrs)
+            codes.append(r.code_name)
+            self.assertLessEqual(len(r.raw), 4096, r)
+            pairs += dacl_pairs(r)
+            if r.code_name != "Access-Challenge":
+                break
+            state = r.get(radius.STATE)[0]
+        self.assertEqual(codes, ["Access-Challenge"] * 2 + ["Access-Accept"])
+        self.assertEqual(pairs, ["ip:inacl#%d=%s" % (n, ace) for n, ace in enumerate(MANY_ACES, 1)])
+
+
+class DaclEntryTooLong(unittest.TestCase):
+    """An ACE whose AV pair does not fit in one Vendor-Specific attribute is a configuration error.
+
+    The parser accepted it, and the reply left it out without a log line.
+    """
+
+    def parse(self, aces, prefix=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "dacl.cfg")
+            with open(path, "w") as f:
+                f.write("id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n%s}\n"
+                        % dacl_config("longacl", aces, prefix))
+            return parse_only(path)
+
+    def test_largest_entries_are_accepted(self):
+        code, out = self.parse(FULL_ACES)
+        self.assertEqual(code, 0, out)
+
+    def test_one_byte_more_is_refused(self):
+        for n in (1, 10):
+            with self.subTest(entry=n):
+                aces = list(FULL_ACES)
+                aces[n - 1] = dacl_ace(n, DACL_VALUE_MAX + 1)
+                code, out = self.parse(aces)
+                self.assertGreater(code, 0, out)
+                self.assertIn("DACL 'longacl': entry %d is too long: \"ip:inacl#%d=\" and the entry have 248 bytes, "
+                              "the limit is 247" % (n, n), out)
+
+    def test_the_prefix_counts(self):
+        """An entry that fits with "ip:inacl" is refused with the longer prefix "ipv6:inacl"."""
+        code, out = self.parse([dacl_ace(1, DACL_VALUE_MAX)], prefix="ipv6:inacl")
+        self.assertGreater(code, 0, out)
+        self.assertIn("entry 1 is too long: \"ipv6:inacl#1=\" and the entry have 249 bytes", out)
+
+
+# the messages of a profile from the back-end go to stderr with a debug mask
+DEBUG_MAVIS = 1 << 19
+
+
+@needs_loopback_net
+class DaclEntryTooLongBackend(DaemonTestCase):
+    """A DACL from the back-end with an ACE that does not fit is refused, not sent without that ACE."""
+
+    CONFIG = None
+
+    def test_download_is_rejected(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + POLICY + "\tuser backend = mavis\n",
+                              udp=True, debug=DEBUG_MAVIS)
+        stub = Stub(d)
+        aces = ["permit ip any any", dacl_ace(2, DACL_VALUE_MAX + 1)]
+        stub.set(dacls={"longacl": '{ data = "%s" }' % "\n".join(aces)})
+        r = dacl_download(self, "#ACSACL#longacl-00000000", daemon=d)
+        self.assertEqual(r.code_name, "Access-Reject", r)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("DACL", "ACK")])
+        with open(d.stderr_path) as f:
+            self.assertIn("DACL 'longacl': entry 2 is too long", f.read())
+
+
+@needs_loopback_net
+@unittest.skipUnless(LINUX and "address" in sanitizers("tac_plus-ng"), "LeakSanitizer needs an AddressSanitizer build on Linux")
+class DaclBackendAliasFreed(DaemonTestCase):
+    """parse_dacl_fmt() kept the cursor of an alias that the back-end DACL did not read to its end."""
+
+    CONFIG = None
+
+    def leaked_cursors(self, aliases, profile, code):
+        from test_mavis import worker_leaks  # test_mavis imports this module
+
+        # the slow unwinder finds parse_dacl_fmt() in the stack of the calloc() in sym_get()
+        with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "detect_leaks=1:fast_unwind_on_malloc=0"}):
+            d = self.start_daemon(Stub.module(childs=(1, 1)) + POLICY + aliases + "\tuser backend = mavis\n",
+                                  udp=True, check=False)
+        stub = Stub(d)
+        stub.set(dacls={"aliasacl": profile})
+        (worker,) = d.workers().items()
+        for _ in range(3):
+            self.assertEqual(dacl_download(self, "#ACSACL#aliasacl-00000000", daemon=d).code_name, code)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("DACL", "ACK")] * 3)
+        return [b for b in worker_leaks(self, d, worker) if " in parse_dacl_fmt " in b]
+
+    def test_refused_entry(self):
+        """The alias holds a token after the "}" that the parser did not read before the error."""
+        aces = "\n".join(["permit ip any any", dacl_ace(2, DACL_VALUE_MAX + 1)])
+        self.assertEqual(self.leaked_cursors('\talias longacl { { data = "%s" } unread }\n' % aces,
+                                             "longacl", "Access-Reject"), [])
+
+    def test_accepted_dacl(self):
+        """The alias holds two tokens after the "}"; the parser reads only the first one."""
+        self.assertEqual(self.leaked_cursors('\talias shortacl { { data = "permit ip any any" } unread unread }\n',
+                                             "shortacl", "Access-Accept"), [])
 
 
 @needs_loopback_net

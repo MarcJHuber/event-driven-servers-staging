@@ -1330,26 +1330,16 @@ static int cfg_error_visible(int priority, int level)
 
 void report_cfg_error(int priority, int level, char *fmt, ...)
 {
-    int len = 1024;
-    char *msg;
+    char buf[1024], *msg;
     va_list ap;
-    int nlen;
 
     /* Skip formatting entirely when the message would be suppressed. */
     if (!cfg_error_visible(priority, level))
 	return;
 
-    msg = alloca(len);
-
     va_start(ap, fmt);
-    nlen = vsnprintf(msg, len, fmt, ap);
+    vsnprintf_buf(&msg, buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    if (len <= nlen) {
-	msg = alloca(++nlen);
-	va_start(ap, fmt);
-	vsnprintf(msg, nlen, fmt, ap);
-	va_end(ap);
-    }
 
     if ((common_data.debug & level) /*|| common_data.parse_only */ ) {
 	// "-P" prints an error on stderr also when stderr is not a terminal
@@ -1358,17 +1348,16 @@ void report_cfg_error(int priority, int level, char *fmt, ...)
 	    fflush(stderr);
 	} else
 	    syslog(LOG_DEBUG, "%s%s", (priority & LOG_PRIMASK) == LOG_ERR ? "Error " : "", msg);
-	return;
-    }
-    priority &= LOG_PRIMASK;
-
-    if (priority != LOG_DEBUG) {
+    } else if ((priority & LOG_PRIMASK) != LOG_DEBUG) {
+	priority &= LOG_PRIMASK;
 	if (common_data.parse_only) {
 	    fprintf(stderr, "%ld: %s\n", (long int) common_data.pid, msg);
 	    fflush(stderr);
 	} else
 	    syslog(priority, "%s%s", priority == LOG_ERR ? "Error " : "", msg);
     }
+    if (msg != buf)
+	free(msg);
 }
 
 void parse_debug(struct sym *sym, u_int *d)
@@ -2762,8 +2751,8 @@ static enum token mavis_script_eval_r(mavis_ctx *mcx, av_ctx *ac, struct mavis_a
 		v++;
 		s_len++;
 	    }
-	    // now allocate mem and copy actual strings
-	    char s[s_len];
+	    // now allocate mem and copy actual strings; on the heap, as a capture can hold a back-end value of any size
+	    char *s = Xcalloc(1, s_len);
 	    v = m->b.v;
 	    char *t = s;
 	    while (*v) {
@@ -2801,10 +2790,12 @@ static enum token mavis_script_eval_r(mavis_ctx *mcx, av_ctx *ac, struct mavis_a
 	    if (common_data.debug & DEBUG_ACL_FLAG) {
 		size_t len = strlen(s);
 		size_t olen = len * 4 + 1;
-		char out[olen];
+		char *out = Xcalloc(1, olen);
 		fprintf(stderr, "%s/line %u: [%s] %s = \"%s\"\n", mcx->identity_source_name, m->line, codestring[m->code].txt, av_char[m->a.a].name,
 			escape_string(s, len, out, &olen));
+		free(out);
 	    }
+	    free(s);
 	}
 	break;
     case S_unset:

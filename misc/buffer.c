@@ -326,24 +326,18 @@ struct buffer *buffer_write(struct buffer *first, char *s, size_t i)
 struct buffer *buffer_printf(struct buffer *b, char *format, ...)
 {
     va_list ap;
-    size_t len = 1024, nlen;
-    char *tmpbuf = alloca(len);
+    char buf[1024], *tmpbuf;
 
     DebugIn(DEBUG_BUFFER);
 
     va_start(ap, format);
-    nlen = vsnprintf(tmpbuf, len, format, ap);
+    int len = vsnprintf_buf(&tmpbuf, buf, sizeof(buf), format, ap);
     va_end(ap);
-    if (len <= nlen) {
-	tmpbuf = alloca(++nlen);
-	va_start(ap, format);
-	len = vsnprintf(tmpbuf, nlen, format, ap);
-	va_end(ap);
-    } else
-	len = nlen;
 
     Debug((DEBUG_BUFFER, " \"%s\"\n", tmpbuf));
-    b = buffer_write(b, tmpbuf, len);
+    b = buffer_write(b, tmpbuf, (size_t) len);
+    if (tmpbuf != buf)
+	free(tmpbuf);
 
     DebugOut(DEBUG_BUFFER);
     return b;

@@ -52,15 +52,16 @@ static int mavis_recv_out(mavis_ctx * mcx, av_ctx ** ac)
 
     if (mcx->authmode & CERTAUTH_CERT) {
 	if (in_certsubj && in_dbcertsubj) {
-	    size_t in_dbcertsubj_len = strlen(in_dbcertsubj);
-	    char a[in_dbcertsubj_len + 1];
+	    size_t in_certsubj_len = strlen(in_certsubj);
 	    int found = 0;
 
-	    memcpy(a, in_dbcertsubj, in_dbcertsubj_len + 1);
-
-	    for (char *t = strtok(a, "\r"); t && !found; t = strtok(NULL, "\r"))
-		if (!strcasecmp(in_certsubj, t))
-		    found = 1;
+	    // in_dbcertsubj is a list of subjects, separated by "\r"
+	    for (char *t = in_dbcertsubj; *t && !found;) {
+		size_t l = strcspn(t, "\r");
+		found = l && l == in_certsubj_len && !strncasecmp(in_certsubj, t, l);
+		t += l;
+		t += strspn(t, "\r");
+	    }
 
 	    if (!found) {
 		av_set(*ac, AV_A_COMMENT, "certificate mismatch");

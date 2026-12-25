@@ -158,10 +158,6 @@ enum user_message_enum { UM_PASSWORD = 0, UM_RESPONSE, UM_PASSWORD_OLD, UM_PASSW
 struct memlist;
 typedef struct memlist memlist_t;
 
-struct tac_tags;
-struct tac_tag;
-typedef struct tac_tags tac_tags;
-typedef struct tac_tag tac_tag;
 struct mem;
 typedef struct mem mem_t;
 
@@ -226,7 +222,7 @@ struct tac_host {
     struct log_item *reject_banner;
     struct log_item *authfail_banner;
     struct pwdat **enable;
-    tac_tags *tags;
+    rb_tree_t *tags;
     int tcp_timeout;		/* tcp connection idle timeout */
     int udp_timeout;		/* udp connection idle timeout */
     int fragment_timeout;	/* timeout for fragmented packets */
@@ -327,7 +323,7 @@ typedef struct {
     struct ssh_key_id *ssh_key_id;
     struct tac_acl *mavis_mfa_acl;
     tac_groups *groups;
-    tac_tags *tags;
+    rb_tree_t *tags;
     mem_t *mem;
     tac_realm *realm;
     tac_alias *alias;
@@ -445,7 +441,6 @@ struct realm {
     tac_realm *parent;
     mavis_ctx *mcx;
     struct tac_session *mavis_user_requests;
-    struct mavis_chpw_request *mavis_chpw_requests;
     struct log_item *mavis_custom_attr[S_custom_3 - S_custom_0 + 1];
     struct tac_rule *rules;
     tac_host *default_host;
@@ -847,6 +842,7 @@ struct context {
     ssize_t hdroff;
     struct tac_key *key;
     time_t last_io;
+    time_t pak_start;		/* first byte of the partial packet (hdroff > 0) */
     time_t eap_hold_until;	/* keep this context open for its EAP sessions */
     struct radius_data *radius_data;
 #ifdef WITH_SSL
@@ -871,6 +867,7 @@ struct context {
 	TRISTATE(alpn_passed);
 	BISTATE(sni_passed);
 	BISTATE(fingerprint_matched);
+	BISTATE(plain_on_tls_listener);	/* "tls = yes" listener and realm "tls auto-detect = yes": warn at the first plain request */
 #endif
 	BISTATE(unencrypted_flag);	/* not MD5 encrypted? */
 	BISTATE(single_connection_flag);	/* single-connection enabled? */
@@ -895,6 +892,7 @@ struct context {
 #endif
 	BISTATE(dtls_pending);	/* a DTLS handshake that waits for the ClientHello with the cookie (DTLS 1.3, or a ClientHello in fragments): no user */
 	BISTATE(use_tls_psk);
+	BISTATE(tls_name_check);	/* tls.peer.cert.name.validation of the device of the peer address, before the handshake */
 	BISTATE(tacacs_seen);	/* an earlier packet was TACACS+ */
 	TRISTATE(tls_autodetect);
     } __attribute__((__packed__));
@@ -932,6 +930,7 @@ void cleanup(struct context *, int);
 void cleanup_later(struct context *);
 void reject_conn(struct context *ctx, const char *hint, const char *func, int line);
 int tls_min_version(struct context *, tac_realm *);
+int name_selects_host(struct context *, tac_host *, int);
 int tls_lowest_version(struct context *, tac_realm *);
 
 /* acct.c */
@@ -1017,6 +1016,8 @@ void parse_user_final(tac_user *);
 int parse_user_profile_list(struct sym *, tac_user *, enum token, char *, size_t);
 int parse_user_profile_list_check(char *);
 int parse_user_profile_validity(struct sym *, tac_user *, char *, char *);
+void backend_groups_begin(void);
+void backend_groups_end(int);
 int parse_user_profile_fmt(struct sym *, tac_user *, char *, ...)
     __attribute__((format(printf, 3, 4)));
 int parse_host_profile(struct sym *, tac_realm *, tac_host *);

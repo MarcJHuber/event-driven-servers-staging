@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: c966a27613af8636c54bbc3ae4fbae3491ccbd8e $
+   $Id: 5670321472db994a589d45994ae85932b1efcd26 $
      __________________________________________________________
 
    Table of Contents
@@ -960,6 +960,27 @@ session  required       pam_opendirectory.so
        that the daemon will not clean up the files/directories in
        there. This configuration is mandatory, there is no
        default. Example: directory = /tmp/tacauth
+     * user cache timeout = seconds
+       Sets the number of seconds that the module uses a kept user
+       answer for INFO requests. After this time, the next INFO
+       request goes to the backend. Default: 120s, the same as the
+       default of mavis cache timeout in tac_plus-ng.
+       user cache timeout = none sets no limit. Then the module
+       uses the kept answer until the next AUTH or INFO answer for
+       the user replaces it. Use this form only for a backend that
+       cannot answer INFO requests, for example a RADIUS backend.
+       Such a backend gives the user data only with AUTH answers.
+       With a time limit, the module sends the INFO requests after
+       the limit to the backend. Then the user data of the AUTH
+       answer is not available, and the authorizations can fail. A
+       negative value is a configuration error. With 0, the module
+       uses a kept answer only if the modification time of the
+       file is the current second or later, as for the other
+       timeouts.
+       Note for an upgrade: in earlier versions, the module used a
+       kept user answer with no limit. A set-up that uses the kept
+       AUTH answer for later authorizations (for example with a
+       RADIUS backend) must now set user cache timeout = none.
      * dacl cache timeout = seconds
        Sets the number of seconds dacl info should be cached.
        Default: 60s.

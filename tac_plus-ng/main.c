@@ -408,8 +408,8 @@ static void periodics_ctx(struct context *ctx, int cur __attribute__((unused)))
 	    return;
 	}
 
-	// hdroff is reset after each complete packet, so a value > 0 means a partial packet
-	if (ctx->hdroff && (ctx->host->fragment_timeout || ctx->dying) && (ctx->last_io + ctx->host->fragment_timeout < io_now.tv_sec)) {
+	// hdroff is reset after each complete packet, so a value > 0 means a partial packet; more bytes do not extend its time
+	if (ctx->hdroff && (ctx->host->fragment_timeout || ctx->dying) && (ctx->pak_start + ctx->host->fragment_timeout < io_now.tv_sec)) {
 	    cleanup(ctx, ctx->sock);
 	    return;
 	}
@@ -937,7 +937,7 @@ static void complete_host_mavis_tls_psk(struct context *ctx)
 #endif
 
 // check: h (or, without an address, its nearest parent with one) must cover the peer address
-static int name_selects_host(struct context *ctx, tac_host *h, int check)
+int name_selects_host(struct context *ctx, tac_host *h, int check)
 {
     if (!h)
 	return 0;
@@ -953,7 +953,7 @@ static int name_selects_host(struct context *ctx, tac_host *h, int check)
     for (int i = 0; covering[i]; i++)
 	if (covering[i] == ha)
 	    return 1;
-    report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Cert name of device %s not validated: peer address %s not covered.", h->name.txt,
+    report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Name of device %s not validated: peer address %s not covered.", h->name.txt,
 	   ctx->device_addr_ascii.txt);
     return 0;
 }
@@ -1055,18 +1055,20 @@ static int set_host_by_cn(struct context *ctx, char *t, int *m, int check)
 }
 
 #ifndef OPENSSL_NO_PSK
-static void set_host_by_psk_identity(struct context *ctx, char *t)
+static void set_host_by_psk_identity(struct context *ctx, char *t, int check)
 {
     char *at = strchr(t, '@');
+    ctx->host = NULL;
     if (at) {
-	ctx->host = lookup_host(t, ctx->realm);
-	if (ctx->host) {
+	tac_host *h = lookup_host(t, ctx->realm);
+	if (name_selects_host(ctx, h, check)) {
+	    ctx->host = h;
 	    report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Matching device: %s (%s:%d)", ctx->host->name.txt, __func__, __LINE__);
 	    return;
 	}
 	t = at + 1;
     }
-    set_host_by_cn(ctx, t, NULL, 0);
+    set_host_by_cn(ctx, t, NULL, check);
 }
 #endif
 
@@ -1387,7 +1389,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 		return;
 	    }
 	}
-	set_host_by_psk_identity(ctx, ctx->tls_data->tls_psk_identity.txt);
+	set_host_by_psk_identity(ctx, ctx->tls_data->tls_psk_identity.txt, ctx->tls_name_check);
 	goto done;
     }
 #endif
@@ -2218,6 +2220,8 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 	context_lru_append(ctx);
 #ifdef WITH_SSL
     ctx->tls_autodetect = tls_autodetect_on(ctx->realm, sd_ext->sd.flags) ? TRISTATE_YES : ctx->realm->tls_autodetect;
+    ctx->plain_on_tls_listener = (sd_ext->sd.tls_versions && !(sd_ext->sd.flags & SCM_FLAG_TLSAUTO)
+				  && ctx->realm->tls_autodetect == TRISTATE_YES) ? BISTATE_YES : BISTATE_NO;
     ctx->tls_versions = sd_ext->sd.tls_versions;
     if ((ctx->tls_autodetect == TRISTATE_YES) && !ctx->tls_versions) {
 	if (ctx->realm->tls && sd_ext->sd.type == SCM_ACCEPT) {
@@ -2241,9 +2245,6 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 	for (struct inject_buffer *b = inject_buf; b; b = b->next)
 	    mem_attach(ctx->mem, b);
     }
-
-    if (ctx->use_tls == BISTATE_NO && h && !h->key)
-	ctx->hint = "no encryption key found";
 
     str_set(&ctx->peer_addr_ascii, mem_strdup(ctx->mem, su_ntoa(&peer, buf, sizeof(buf)) ? buf : "<unknown>"), 0);
     snprintf(buf, sizeof(buf), "%u", su_get_port(&peer));
@@ -3153,6 +3154,8 @@ static void accept_control_check_tls_final(struct context *ctx)
 	else
 	    ssl_ctx = ctx->use_tls ? ctx->realm->tls : (ctx->use_dtls ? ctx->realm->dtls : NULL);
 
+	// the PSK callbacks of the handshake can change ctx->host
+	ctx->tls_name_check = ctx->host->tls_peer_cert_name_validation != TRISTATE_NO;
 	if (ssl_ctx)
 	    ctx->tls = SSL_new(ssl_ctx);
 	// the SSL_CTX can be the one of a parent realm, or older than the inherited "tls accept expired"

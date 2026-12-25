@@ -209,6 +209,19 @@ static void get_hash(mavis_ctx *mcx, av_ctx *ac, char *buf)
     DebugOut(DEBUG_MAVIS);
 }
 
+// The count is on the first line; the attribute lines after it can make the file longer than buf.
+static uint32_t read_count(int fn)
+{
+    uint32_t i = 0;
+    char buf[80];
+    ssize_t len = Read(fn, buf, sizeof(buf) - 1);
+    if (len > 0) {
+	buf[len] = 0;
+	sscanf(buf, "count = %u", &i);
+    }
+    return i;
+}
+
 #define HAVE_mavis_send_in
 static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 {
@@ -238,14 +251,7 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	if (!fstat(fn, &st) && (st.st_mtime + mcx->blacklist_period < io_now.tv_sec)) {
 	    unlink(mcx->hashfile);	// blacklist period expired
 	} else {
-	    uint32_t i = 0;
-	    char buf[80];
-	    ssize_t len = Read(fn, buf, sizeof(buf));
-	    if (len > 0) {
-		buf[len] = 0;
-		sscanf(buf, "count = %u", &i);
-	    }
-	    if (i >= mcx->blacklist_count) {
+	    if (read_count(fn) >= mcx->blacklist_count) {
 		av_setf(*ac, AV_A_USER_RESPONSE, "Authentication failure (banned for another %ld seconds) [id: %s]",
 			(long) (st.st_mtime + mcx->blacklist_period - io_now.tv_sec), mcx->hashfile + mcx->hashfile_offset + 3);
 		av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
@@ -314,12 +320,7 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     int fn = open(mcx->hashfile, O_RDONLY);
     uint32_t i = 0;
     if (fn > -1) {
-	char buf[80];
-	ssize_t len = Read(fn, buf, sizeof(buf));
-	if (len > 0) {
-	    buf[len] = 0;
-	    sscanf(buf, "count = %u", &i);
-	}
+	i = read_count(fn);
 	close(fn);
     }
     fn = open(mcx->hashfile_tmp, O_CREAT | O_WRONLY, 0600);

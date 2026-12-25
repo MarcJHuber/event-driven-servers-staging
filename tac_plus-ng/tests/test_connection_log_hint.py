@@ -54,7 +54,7 @@ from test_tls import DEVICES, TLS_REALM, TlsTestCase, policy
 CONNECTION_LOG = """
 	log connection {
 		destination = "$tmp/connection.log"
-		connection format = "$${msgid}|$${hint}"
+		connection format = "$${msgid}|$${hint}|$${peer.port}"
 	}
 	connection log = connection
 """
@@ -74,6 +74,18 @@ POLICY = CONNECTION_LOG + """
 		key = right
 		bug compatibility = 64
 	}
+	device nokey {
+		address = 127.0.0.33
+		radius.key = radsecret
+	}
+	device nokey-legacy {
+		address = 127.0.0.34
+		bug compatibility = 64
+	}
+	device emptykey {
+		address = 127.0.0.35
+		key = ""
+	}
 	user alice {
 		password login = clear alicepw
 		password pap = login
@@ -83,34 +95,52 @@ POLICY = CONNECTION_LOG + """
 	}
 """
 
-RECORD = re.compile(r"(CONN-[A-Z]+)\|(.*)$")
+RECORD = re.compile(r" (CONN-[A-Z]+)\|(.*)\|(\d+)$")
 
 
 class HintMixin:
     """The connection log records of what a client did on a connection of its own."""
 
-    def records(self, client, timeout=5.0):
-        """Run client(); the (msgid, hint) records the connection left, once CONN-STOP is there.
+    _ports = None   # local ports of the connections that the client of records() opened
 
-        The test waits for CONN-STOP so that it can't spill into the next test.
+    def connect(self, *args, **kw):
+        c = super().connect(*args, **kw)
+        if self._ports is not None:
+            self._ports.add(c.sock.getsockname()[1])
+        return c
+
+    def records(self, client, timeout=5.0, last="CONN-STOP", closes=False):
+        """Run client(); the (msgid, hint) records its connections left, once the last record is there.
+
+        The test waits for the last record (CONN-STOP, or CONN-REJECT for a rejected connection) so
+        that it can't spill into the next test. Only the records of the client's own ports count:
+        the daemon can write the CONN-STOP of an earlier connection (the hang probe after the
+        previous test) after the offset. A connection error of client() fails the test, unless
+        closes=True (the daemon refuses the request and can close without an answer).
         """
+        self._ports = set()
         offset = self.daemon.log_size("connection")
+        error = None
         try:
             client()
-        except (tacacs.Closed, tacacs.ProtocolError, TimeoutError, ConnectionError):
-            pass
+        except (tacacs.Closed, tacacs.ProtocolError, TimeoutError, ConnectionError) as e:
+            if not closes:
+                error = e
         deadline = time.monotonic() + timeout
         while True:
-            found = [RECORD.search(line) for line in self.daemon.read_log("connection", offset).splitlines()]
-            found = [m.groups() for m in found if m]
-            if any(msgid == "CONN-STOP" for msgid, _ in found):
+            lines = self.daemon.read_log("connection", offset).split("\n")[:-1]    # the last line can be incomplete
+            found = [m.groups() for m in map(RECORD.search, lines) if m and int(m.group(3)) in self._ports]
+            found = [(msgid, hint) for msgid, hint, _ in found]
+            if any(msgid == last for msgid, _ in found):
+                if error:
+                    self.fail("the client got %r: %r" % (error, found))
                 return found
             if time.monotonic() > deadline:
-                self.fail("no CONN-STOP record within %.0f s: %r" % (timeout, found))
+                self.fail("no %s record of ports %s within %.0f s: %r" % (last, sorted(self._ports), timeout, found))
             time.sleep(0.02)
 
-    def stop_hint(self, client):
-        found = self.records(client)
+    def stop_hint(self, client, closes=False):
+        found = self.records(client, closes=closes)
         stops = [hint for msgid, hint in found if msgid == "CONN-STOP"]
         self.assertEqual(len(stops), 1, found)
         return stops[0]
@@ -120,26 +150,28 @@ class HintMixin:
 class ConnectionLogHint(HintMixin, DaemonTestCase):
     CONFIG = POLICY
 
-    def request(self, kind, key="right", source="127.0.0.30", **encode):
-        """A client that sends one request of the given kind and reads the answer."""
-        packets = {
+    @staticmethod
+    def packet(kind):
+        return {
             "authen": lambda: tacacs.Packet.authen_start(user="alice", data="alicepw",
                                                          authen_type=tacacs.AUTHEN_TYPE_PAP,
                                                          version=tacacs.VERSION_ONE),
             "author": lambda: tacacs.Packet.author_request("alice", ["service=shell", "cmd="]),
             "acct": lambda: tacacs.Packet.acct_request("alice", ["service=shell", "task_id=1"]),
-        }
+        }[kind]()
 
+    def request(self, kind, key="right", source="127.0.0.30", **encode):
+        """A client that sends one request of the given kind and reads the answer."""
         def client():
             with self.connect(key=key, source=source) as c:
-                c.send_raw(packets[kind]().encode(c.key, **encode))
+                c.send_raw(self.packet(kind).encode(c.key, **encode))
                 c.recv()
         return client
 
     def test_wrong_key(self):
         for kind in ("authen", "author", "acct"):
             with self.subTest(kind=kind):
-                self.assertEqual(self.stop_hint(self.request(kind, key="wrong")), "key mismatch")
+                self.assertEqual(self.stop_hint(self.request(kind, key="wrong"), closes=True), "key mismatch")
 
     def test_right_key(self):
         for kind in ("authen", "author", "acct"):
@@ -156,15 +188,41 @@ class ConnectionLogHint(HintMixin, DaemonTestCase):
         """TAC_PLUS_UNENCRYPTED_FLAG over plain TCP: "Peers MUST use Obfuscation."."""
         for kind in ("authen", "author", "acct"):
             with self.subTest(kind=kind):
-                hint = self.stop_hint(self.request(kind, flags=tacacs.FLAG_UNENCRYPTED))
+                hint = self.stop_hint(self.request(kind, flags=tacacs.FLAG_UNENCRYPTED), closes=True)
                 self.assertEqual(hint, "unobfuscated packet")
 
     def test_unobfuscated_packet_with_bug_compatibility(self):
         """"bug compatibility = 64" (CLIENT_BUG_NOT_OBFUSCATED) takes the packet: served, no hint."""
         for kind in ("authen", "author", "acct"):
             with self.subTest(kind=kind):
-                hint = self.stop_hint(self.request(kind, source="127.0.0.32", flags=tacacs.FLAG_UNENCRYPTED))
+                # the reply is clear text as well: a client without a key reads it
+                hint = self.stop_hint(self.request(kind, key="", source="127.0.0.32", flags=tacacs.FLAG_UNENCRYPTED))
                 self.assertEqual(hint, "")
+
+    def test_device_without_key(self):
+        """RFC 8907 10.5.2: no plain TACACS+ for a device without "key" (only TLS or RADIUS keys): rejected, no answer.
+
+        The daemon took a packet without TAC_PLUS_UNENCRYPTED_FLAG as clear
+        text and answered it.
+        """
+        for source, flags in (("127.0.0.33", 0), ("127.0.0.34", tacacs.FLAG_UNENCRYPTED)):
+            for kind in ("authen", "author", "acct"):
+                with self.subTest(source=source, kind=kind):
+                    packet = self.packet(kind)
+
+                    def client():
+                        with self.connect(key="", source=source) as c:
+                            c.send_raw(packet.encode(b"", flags=flags))
+                            self.assertTrue(c.closed(5.0), "answered")
+                    self.assertEqual(self.records(client, last="CONN-REJECT", closes=True),
+                                     [("CONN-START", ""), ("CONN-REJECT", "no encryption key found")])
+
+    def test_device_with_an_empty_key(self):
+        """'key = ""' (the debug setting of the manual) is a key: clear text, served."""
+        def client():
+            with self.connect(key="", source="127.0.0.35") as c:
+                self.assertTrue(c.pap("alice", "alicepw").ok)
+        self.assertEqual(self.stop_hint(client), "")
 
     def test_key_rotation(self):
         """The second key decodes the packet: no mismatch, the request is served."""
@@ -176,23 +234,38 @@ class ConnectionLogHint(HintMixin, DaemonTestCase):
                 self.assertEqual(self.stop_hint(client), "")
 
     def test_key_rotation_neither_key(self):
-        self.assertEqual(self.stop_hint(self.request("authen", key="other", source="127.0.0.31")), "key mismatch")
+        self.assertEqual(self.stop_hint(self.request("authen", key="other", source="127.0.0.31"), closes=True),
+                         "key mismatch")
 
     def test_unknown_minor_version(self):
         """Refused as an "Illegal packet" as well, but the key is right."""
         for kind in ("authen", "author", "acct"):
             with self.subTest(kind=kind):
-                self.assertEqual(self.stop_hint(self.request(kind, version=0xC5)), "")
+                self.assertEqual(self.stop_hint(self.request(kind, version=0xC5), closes=True), "")
 
     def test_unknown_major_version(self):
         def client():
             with self.connect(key="right", source="127.0.0.30") as c:
                 c.send_raw(b"GET / HTTP/1.0\r\n\r\n")
                 c.closed(2.0)
-        self.assertEqual(self.stop_hint(client), "")
+        self.assertEqual(self.stop_hint(client, closes=True), "")
 
     def test_stray_sequence_number(self):
-        self.assertEqual(self.stop_hint(self.request("authen", seq_no=3)), "")
+        self.assertEqual(self.stop_hint(self.request("authen", seq_no=3), closes=True), "")
+
+    def test_earlier_connection_closed_late(self):
+        """The CONN-STOP of a connection opened before the test (the hang probe) is not the test's."""
+        earlier = self.connect(key="right", source="127.0.0.30")
+        self.assertTrue(earlier.pap("alice", "alicepw").ok)
+        request = self.request("authen", key="wrong")
+        stop = "CONN-STOP||%d\n" % earlier.sock.getsockname()[1]
+
+        def client():
+            earlier.close()
+            self.daemon.wait_log("connection", stop, offset=offset)
+            request()
+        offset = self.daemon.log_size("connection")
+        self.assertEqual(self.stop_hint(client, closes=True), "key mismatch")
 
 
 class ConnectionLogHintTls(HintMixin, TlsTestCase):
@@ -208,7 +281,7 @@ class ConnectionLogHintTls(HintMixin, TlsTestCase):
                                                  version=tacacs.VERSION_ONE)
                 c.send_raw(pkt.encode("tactest"))
                 c.recv()
-        self.assertEqual(self.stop_hint(client), "obfuscated packet")
+        self.assertEqual(self.stop_hint(client, closes=True), "obfuscated packet")
 
     def test_unobfuscated_packet_over_tls(self):
         def client():
@@ -245,7 +318,7 @@ class ConnectionLogHintTlsObfuscated(HintMixin, TlsTestCase):
         self.assertEqual(self.stop_hint(self.obfuscated("tactest")), "")
 
     def test_wrong_key(self):
-        self.assertEqual(self.stop_hint(self.obfuscated("wrong")), "key mismatch")
+        self.assertEqual(self.stop_hint(self.obfuscated("wrong"), closes=True), "key mismatch")
 
 
 if __name__ == "__main__":

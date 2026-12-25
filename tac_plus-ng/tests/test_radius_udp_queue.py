@@ -747,6 +747,41 @@ class SingleProcessUserLimit(DaemonTestCase):
         self.assertEqual((replies(b, 1, 5.0), replies(c, 1, 5.0)), ({1}, {2}))
 
 
+@unittest.skipUnless(LINUX, "SIGSTOP")
+@needs_loopback_net
+@needs_udp_diag
+class RequestsOnTheReplySocket(DaemonTestCase):
+    """Requests that wait on the reply socket of a client in the worker: the worker answers each of them.
+
+    The socket stays readable until the worker read the last request. The worker must send the replies meanwhile:
+    at 64 replies in the output queue it ends the context, and the client gets no reply.
+    """
+
+    CONFIG = None
+
+    def test_100_requests_get_100_replies(self):
+        d = self.start_daemon(POLICY, udp=True)
+        s = udp_client(self, d)
+        s.send(access_request(0))
+        self.assertEqual(replies(s, 1, 5.0), {0})     # the worker has the reply socket now
+        (worker,) = d.workers()
+
+        def queue():
+            return sum(q for remote, q in udp_sockets(*d.udp_addr) if remote == s.getsockname())
+        sigstop(worker)
+        try:
+            for i in range(1, 101):
+                before = queue()
+                s.send(access_request(i))
+                deadline = time.monotonic() + 5.0
+                while queue() <= before:
+                    self.assertLess(time.monotonic(), deadline, "request %d is not on the reply socket" % i)
+                    select.select([], [], [], 0.005)
+        finally:
+            os.kill(worker, signal.SIGCONT)
+        self.assertEqual(replies(s, 100, 10.0), set(range(1, 101)))
+
+
 @unittest.skipUnless(LINUX, "/proc")
 @needs_loopback_net
 class FloodFromOneClient(DaemonTestCase):
@@ -797,7 +832,7 @@ class FloodFromOneClient(DaemonTestCase):
             done.set()
             t.join()
         self.assertEqual(errors, [])
-        if "address" not in sanitizers():     # ASan keeps freed memory in its quarantine
+        if "address" not in sanitizers("tac_plus-ng"):     # ASan keeps freed memory in its quarantine
             self.assertLess(rss() - before, 16 * 1024, "kB more in spawnd after the flood")
         self.assertEqual(served, [True] * 4)
 

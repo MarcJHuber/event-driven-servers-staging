@@ -34,21 +34,14 @@ void debug(u_long level, char *format, ...)
 	static int indent = 0;
 	va_list ap;
 	int olderrno;
-	size_t len = 1024, nlen;
-	char *tmpbuf = alloca(len);
+	char buf[1024], *tmpbuf;
 	char spaces[] = "                                                                                                                        ";
 
 	olderrno = errno;
 
 	va_start(ap, format);
-	nlen = vsnprintf(tmpbuf, len, format, ap);
+	vsnprintf_buf(&tmpbuf, buf, sizeof(buf), format, ap);
 	va_end(ap);
-	if (nlen >= len) {
-	    tmpbuf = alloca(++nlen);
-	    va_start(ap, format);
-	    vsnprintf(tmpbuf, nlen, format, ap);
-	    va_end(ap);
-	}
 
 	if (tmpbuf[0] == '-' && indent > 0)
 	    indent--;
@@ -63,6 +56,8 @@ void debug(u_long level, char *format, ...)
 	    indent++;
 
 	fflush(stderr);
+	if (tmpbuf != buf)
+	    free(tmpbuf);
 	errno = olderrno;
     }
 }

@@ -826,7 +826,8 @@ static int authen_final(tac_session *session, enum token res, char *info, enum h
 	res = S_deny;
     if (res == S_permit && session->want_mfa == BISTATE_YES) {
 	session->authfn = do_mfa;
-	session->mfa_info = info;
+	// info may be a stack buffer of the caller, and do_mfa() runs after the caller returned
+	session->mfa_info = mem_strdup(session->mem, info);
 	session->mfa_hint = hint;
 
 	session->authen_data->msg = msg;
@@ -849,7 +850,7 @@ static int init_rad_mfa(tac_session *session, enum token res, char *info, enum h
 	res = S_deny;
     if (res == S_permit && session->want_mfa == BISTATE_YES) {
 	session->authfn = do_rad_mfa;
-	session->mfa_info = info;
+	session->mfa_info = mem_strdup(session->mem, info);
 	session->mfa_hint = hint;
 
 	session->mfa_msg = resp;
@@ -867,8 +868,12 @@ static void do_mfa(tac_session *session)
     enum token res = session->mavisauth_res;
     report_auth(session, session->mfa_info, session->mfa_hint, res);
 
-    send_authen_reply(session, TAC_SYM_TO_CODE(res), session->authen_data->msg, session->authen_data->msg_len, session->authen_data->data,
-		      session->authen_data->data_len, 0);
+    // the saved message and data are for a PASS
+    if (res != S_permit)
+	send_authen_reply(session, TAC_SYM_TO_CODE(res), NULL, 0, NULL, 0, 0);
+    else
+	send_authen_reply(session, TAC_SYM_TO_CODE(res), session->authen_data->msg, session->authen_data->msg_len, session->authen_data->data,
+			  session->authen_data->data_len, 0);
 }
 
 static void do_rad_mfa(tac_session *session)
@@ -879,7 +884,7 @@ static void do_rad_mfa(tac_session *session)
     enum token res = session->mavisauth_res;
     report_auth(session, session->mfa_info, session->mfa_hint, res);
 
-    rad_send_authen_reply(session, RAD_SYM_TO_CODE(res), session->mfa_msg);
+    rad_send_authen_reply(session, RAD_SYM_TO_CODE(res), res == S_permit ? session->mfa_msg : NULL);
 }
 
 static void do_chap(tac_session *session)
@@ -1304,7 +1309,8 @@ static void send_password_prompt(tac_session *session, enum pw_ix pw_ix, void (*
 	    size_t chal_len = strlen(session->challenge);
 	    char *resp = eval_log_format(session, session->ctx, NULL, li_response, io_now.tv_sec, &resp_len);
 	    str_t user_msg = session->user_msg;
-	    char chal[40 + chal_len + resp_len + user_msg.len];
+	    size_t chal_size = 40 + chal_len + resp_len + user_msg.len;
+	    char *chal = Xcalloc(1, chal_size);
 	    char *t = chal;
 	    if (!session->welcome_banner || !session->welcome_banner[0])
 		*t++ = '\n';
@@ -1328,6 +1334,7 @@ static void send_password_prompt(tac_session *session, enum pw_ix pw_ix, void (*
 	    send_authen_reply(session,
 			      TAC_PLUS_AUTHEN_STATUS_GETPASS, prompt, 0, NULL, 0,
 			      (session->ctx->realm->chalresp_noecho == TRISTATE_YES) ? TAC_PLUS_REPLY_FLAG_NOECHO : 0);
+	    free(chal);
 	    return;
 	}
     }

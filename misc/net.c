@@ -22,6 +22,7 @@
 #include <grp.h>
 #include <sys/stat.h>
 #include "misc/net.h"
+#include "misc/memops.h"
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
@@ -747,17 +748,78 @@ static int mask_is_contiguous(struct in6_addr *m, int cm)
     return 0;
 }
 
-int v6_ptoh(struct in6_addr *a, int *cm, char *s)
+// v6_ptoh() of a text with a mask; c is a writable copy, split here at the "/"
+static int v6_ptoh_masked(struct in6_addr *a, int *cm, char *c)
 {
     char *mask;
     struct in6_addr m;
     u_int32_t ia;
-    int i, cmdummy;
+    int i;
+
+    mask = strchr(c, '/');
+    *mask++ = 0;
+
+#ifdef AF_INET6
+    if (strchr(c, ':')) {
+	if (strchr(mask, ':')) {
+	    /* IPv6 dotted-mask: derive the prefix from the MASK, not
+	       from the address. Also require a contiguous netmask. */
+	    if (1 != inet_pton(AF_INET6, mask, &m))
+		return -1;
+	    v6_ntoh(&m, &m);
+	    for (*cm = 0; *cm < 128 && v6_bitset(m, *cm + 1); (*cm)++);
+	    if (mask_is_contiguous(&m, *cm))
+		return -1;
+	} else {
+	    int p = parse_cidr_len(mask, 128);
+	    if (p < 0)
+		return -1;
+	    *cm = p;
+	}
+
+	if (1 != inet_pton(AF_INET6, c, a))
+	    return -1;
+	v6_ntoh(a, a);
+	return 0;
+    } else
+#endif
+    {
+	if (strchr(mask, '.')) {
+	    if (ipv4_pton_compat(mask, &ia))
+		return -1;
+	    for (i = 0; i < 3; i++)
+		v6_word_set(&m, i, 0);
+	    v6_word_set(&m, 3, ia);
+	    for (*cm = 96; *cm < 128 && v6_bitset(m, *cm + 1); (*cm)++);
+	    if (mask_is_contiguous(&m, *cm))
+		return -1;
+	} else {
+	    int p = parse_cidr_len(mask, 32);
+	    if (p < 0)
+		return -1;
+	    *cm = p + 96;
+	}
+
+	v6_word_set(a, 0, 0);
+	v6_word_set(a, 1, 0);
+	v6_word_set(a, 2, 0x0000FFFF);
+	if (ipv4_pton_compat(c, &ia))
+	    return -1;
+	v6_word_set(a, 3, ia);
+	return 0;
+    }
+}
+
+int v6_ptoh(struct in6_addr *a, int *cm, char *s)
+{
+    char *mask;
+    u_int32_t ia;
+    int cmdummy;
 
     if (!cm)
 	cm = &cmdummy;
 
-    /* Common, hot case: a bare address with no mask. Avoid alloca()/strcpy()
+    /* Common, hot case: a bare address with no mask. Avoid a copy
        entirely here. */
     mask = strchr(s, '/');
     if (!mask) {
@@ -781,63 +843,14 @@ int v6_ptoh(struct in6_addr *a, int *cm, char *s)
     }
 
     /* Masked form: we must split the string, so make a writable copy. */
-    {
-	size_t len = strlen(s);
-	char *c = alloca(len + 1);
-	memcpy(c, s, len + 1);
-	mask = strchr(c, '/');
-	*mask++ = 0;
-
-#ifdef AF_INET6
-	if (strchr(c, ':')) {
-	    if (strchr(mask, ':')) {
-		/* IPv6 dotted-mask: derive the prefix from the MASK, not
-		   from the address. Also require a contiguous netmask. */
-		if (1 != inet_pton(AF_INET6, mask, &m))
-		    return -1;
-		v6_ntoh(&m, &m);
-		for (*cm = 0; *cm < 128 && v6_bitset(m, *cm + 1); (*cm)++);
-		if (mask_is_contiguous(&m, *cm))
-		    return -1;
-	    } else {
-		int p = parse_cidr_len(mask, 128);
-		if (p < 0)
-		    return -1;
-		*cm = p;
-	    }
-
-	    if (1 != inet_pton(AF_INET6, c, a))
-		return -1;
-	    v6_ntoh(a, a);
-	    return 0;
-	} else
-#endif
-	{
-	    if (strchr(mask, '.')) {
-		if (ipv4_pton_compat(mask, &ia))
-		    return -1;
-		for (i = 0; i < 3; i++)
-		    v6_word_set(&m, i, 0);
-		v6_word_set(&m, 3, ia);
-		for (*cm = 96; *cm < 128 && v6_bitset(m, *cm + 1); (*cm)++);
-		if (mask_is_contiguous(&m, *cm))
-		    return -1;
-	    } else {
-		int p = parse_cidr_len(mask, 32);
-		if (p < 0)
-		    return -1;
-		*cm = p + 96;
-	    }
-
-	    v6_word_set(a, 0, 0);
-	    v6_word_set(a, 1, 0);
-	    v6_word_set(a, 2, 0x0000FFFF);
-	    if (ipv4_pton_compat(c, &ia))
-		return -1;
-	    v6_word_set(a, 3, ia);
-	    return 0;
-	}
-    }
+    char buf[128];
+    size_t len = strlen(s);
+    // on the heap for a long text: the limit module gives the IPADDR of a back-end answer
+    char *c = len < sizeof(buf) ? memcpy(buf, s, len + 1) : Xstrdup(s);
+    int res = v6_ptoh_masked(a, cm, c);
+    if (c != buf)
+	free(c);
+    return res;
 }
 
 static __inline__ int minimum(int a, int b)

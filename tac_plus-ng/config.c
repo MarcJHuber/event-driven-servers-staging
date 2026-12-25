@@ -108,6 +108,9 @@ struct in6_cidr {
     int mask;
 };
 
+struct tac_tag;
+typedef struct tac_tag tac_tag;
+
 static void parse_host(struct sym *, tac_realm *, tac_host *);
 // script blocks and nets nest at most this many levels: their parsers recurse once per level
 #define NEST_DEPTH_MAX 4096
@@ -128,14 +131,15 @@ static void parse_dacl(struct sym *, tac_realm *);
 
 static tac_group *lookup_group(char *, tac_realm *);	/* get id from tree */
 static tac_group *tac_group_new(struct sym *, char *, tac_realm *);	/* add name to tree, return id (globally unique) */
+static void backend_group_added(tac_realm *, tac_group *);
 static int tac_group_add(tac_group *, tac_groups *, mem_t *, enum token);	/* add id to groups struct */
 static int tac_group_check(tac_group *, tac_groups *, tac_group *);	/* check for id in groups struct */
 static int tac_group_regex_check(tac_session *, struct mavis_cond *, tac_groups *, tac_group *);
 static int tac_tag_list_check(tac_session *, tac_host *, tac_user *);
 
-static int tac_tag_add(mem_t *, tac_tag *, tac_tags *);
-static int tac_tag_check(tac_session *, tac_tag *, tac_tags *);
-static int tac_tag_regex_check(tac_session *, struct mavis_cond *, tac_tags *);
+static void tac_tag_add(tac_tag *, rb_tree_t *);
+static int tac_tag_check(tac_session *, tac_tag *, rb_tree_t *);
+static int tac_tag_regex_check(tac_session *, struct mavis_cond *, rb_tree_t *);
 static tac_tag *tac_tag_parse(struct sym *);
 
 struct tac_name {
@@ -188,15 +192,6 @@ struct tac_group {
     u_int line;
     u_int visited:1;
 };
-
-struct tac_tags {
-    u_int count;
-    u_int allocated;		/* will be incremented on demand */
-    tac_tag **tags;		/* array will be reallocated on demand */
-};
-
-struct tac_tag;
-typedef struct tac_tag tac_tag;
 
 struct tac_tag {
     TAC_NAME_ATTRIBUTES;
@@ -4086,7 +4081,8 @@ static void parse_member_list(struct sym *sym, tac_groups **groups, mem_t *mem, 
 	if (g)
 	    tac_group_add(g, *groups, mem, S_user);
 	else {
-	    tac_group_new(sym, sym->buf, r);
+	    g = tac_group_new(sym, sym->buf, r);
+	    backend_group_added(r, g);
 	    parse_error_continue(sym, "Group '%s' not found.", sym->buf);
 	}
 
@@ -4510,6 +4506,18 @@ static void free_config_tree(void *payload)
     RB_tree_delete(payload);
 }
 
+int compare_tags(const void *a, const void *b)
+{
+    uintptr_t x = (uintptr_t) a, y = (uintptr_t) b;
+    return (x > y) - (x < y);
+}
+
+static void init_tags(mem_t *mem, struct rb_tree_t **rb_tree )
+{
+    *rb_tree = rbtree_create(compare_tags, NULL);
+    mem_add_free(mem, free_config_tree, *rb_tree);
+}
+
 static void parse_user_attr(struct sym *sym, tac_user *user)
 {
     tac_realm *r = user->realm;
@@ -4612,11 +4620,11 @@ static void parse_user_attr(struct sym *sym, tac_user *user)
 		if (!tags_by_name)
 		    tags_by_name = RB_tree_new(compare_name, NULL);
 		if (!user->tags)
-		    user->tags = mem_alloc(user->mem, sizeof(tac_tags));
+		    init_tags(user->mem, &user->tags);
 		sym_get(sym);
 		parse(sym, S_equal);
 		do
-		    tac_tag_add(user->mem, tac_tag_parse(sym), user->tags);
+		    tac_tag_add(tac_tag_parse(sym), user->tags);
 		while (parse_comma(sym));
 		continue;
 	    }
@@ -4736,11 +4744,11 @@ static void parse_endpoint_attr(struct sym *sym, tac_user *user)
 		if (!tags_by_name)
 		    tags_by_name = RB_tree_new(compare_name, NULL);
 		if (!user->tags)
-		    user->tags = mem_alloc(user->mem, sizeof(tac_tags));
+		    init_tags(user->mem, &user->tags);
 		sym_get(sym);
 		parse(sym, S_equal);
 		do
-		    tac_tag_add(user->mem, tac_tag_parse(sym), user->tags);
+		    tac_tag_add(tac_tag_parse(sym), user->tags);
 		while (parse_comma(sym));
 		continue;
 	    }
@@ -5415,11 +5423,11 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	    if (!tags_by_name)
 		tags_by_name = RB_tree_new(compare_name, NULL);
 	    if (!host->tags)
-		host->tags = mem_alloc(host->mem, sizeof(tac_tags));
+		init_tags(host->mem, &host->tags);
 	    sym_get(sym);
 	    parse(sym, S_equal);
 	    do
-		tac_tag_add(host->mem, tac_tag_parse(sym), host->tags);
+		tac_tag_add(tac_tag_parse(sym), host->tags);
 	    while (parse_comma(sym));
 	    return;
 	}
@@ -5752,8 +5760,6 @@ static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, t
     dacl->version = version;
     dacl->realm = r;
 
-    sym_get(sym);
-
     char *s = dacl->data;
     while (*s) {
 	char *e = s;
@@ -5773,6 +5779,13 @@ static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, t
 	while (t > s && isspace(*(t - 1)))
 	    t--;
 	if (s != t) {
+	    // rad_attr_add_dacl() sends each entry as one Cisco AV pair "<prefix>#<n>=<entry>"
+	    char num[16];
+	    int num_len = snprintf(num, sizeof(num), "#%u=", dacl->nace + 1);
+	    size_t len = dacl->prefix.len + num_len + (t - s);
+	    if (len > RADIUS_CISCO_AVPAIR_MAX)
+		parse_error(sym, "DACL '%s': entry %u is too long: \"%s%s\" and the entry have %zu bytes, the limit is %d",
+			    dacl->name.txt, dacl->nace + 1, dacl->prefix.txt, num, len, RADIUS_CISCO_AVPAIR_MAX);
 	    dacl->ace[dacl->nace].iov_base = s;
 	    dacl->ace[dacl->nace].iov_len = t - s;
 	    dacl->nace++;
@@ -5788,6 +5801,7 @@ static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, t
 	memcpy(&dacl->version, digest, sizeof(dacl->version));
     }
 
+    sym_get(sym);
     return dacl;
 }
 
@@ -5797,6 +5811,7 @@ int parse_dacl_fmt(struct sym *sym, tac_session *session, tac_realm *r, char *s)
     struct regex_scope scope = regex_scope_save();
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
+	sym_free_alias_cursors(sym);
 	regex_scope_restore(&scope);
 	mem_destroy(mem);
 	return -1;
@@ -5805,6 +5820,8 @@ int parse_dacl_fmt(struct sym *sym, tac_session *session, tac_realm *r, char *s)
     sym->len = sym->tlen = strlen(s);
     sym_init(sym);
     struct rad_dacl *dacl = add_dacl(session->username.txt, session->username.len, sym, r, mem);
+    // the tokens of an alias after the closing brace stay unread
+    sym_free_alias_cursors(sym);
     regex_scope_restore(&scope);
     if (r->caching_period) {
 	dacl->dynamic = io_now.tv_sec + r->caching_period;
@@ -7082,28 +7099,27 @@ int rad_attr_add_dacl(tac_session *session, struct rad_dacl *dacl, uint32_t *i)
     u_char *data = session->radius_data->data + session->radius_data->data_len;
     u_char *data_end = session->radius_data->data + sizeof(session->radius_data->data) - RADIUS_HDR_SIZE - rad_ma_reserve(session) /* Message Authenticator */  - 6 /* State */ ;
 
+    // add_dacl() refuses an entry that does not fit in one AV pair
     while (*i < dacl->nace && data + 6 + 2 + dacl->ace[*i].iov_len + dacl->prefix.len + 16 < data_end) {
-	if (*i < dacl->nace && data + 2 + dacl->ace[*i].iov_len < data_end && 6 + 2 + dacl->ace[*i].iov_len + dacl->prefix.len + 16 /* #<digit>= */  < 255) {
-	    *data++ = RADIUS_A_VENDOR_SPECIFIC;
-	    u_char *len = data++;
-	    *data++ = (RADIUS_VID_CISCO >> 24);
-	    *data++ = (RADIUS_VID_CISCO >> 16) & 0xff;
-	    *data++ = (RADIUS_VID_CISCO >> 8) & 0xff;
-	    *data++ = (RADIUS_VID_CISCO) & 0xff;
-	    *len = 6;
-	    char dbuf[32];
-	    int dlen = snprintf(dbuf, sizeof(dbuf), "#%u=", (*i) + 1);
-	    *data++ = RADIUS_A_CISCO_AVPAIR;
-	    *data = 2 + dacl->prefix.len + dlen + dacl->ace[*i].iov_len;
-	    *len += *data;
-	    data++;
-	    memcpy(data, dacl->prefix.txt, dacl->prefix.len);
-	    data += dacl->prefix.len;
-	    memcpy(data, dbuf, dlen);
-	    data += dlen;
-	    memcpy(data, dacl->ace[*i].iov_base, dacl->ace[*i].iov_len);
-	    data += dacl->ace[*i].iov_len;
-	}
+	*data++ = RADIUS_A_VENDOR_SPECIFIC;
+	u_char *len = data++;
+	*data++ = (RADIUS_VID_CISCO >> 24);
+	*data++ = (RADIUS_VID_CISCO >> 16) & 0xff;
+	*data++ = (RADIUS_VID_CISCO >> 8) & 0xff;
+	*data++ = (RADIUS_VID_CISCO) & 0xff;
+	*len = 6;
+	char dbuf[32];
+	int dlen = snprintf(dbuf, sizeof(dbuf), "#%u=", (*i) + 1);
+	*data++ = RADIUS_A_CISCO_AVPAIR;
+	*data = 2 + dacl->prefix.len + dlen + dacl->ace[*i].iov_len;
+	*len += *data;
+	data++;
+	memcpy(data, dacl->prefix.txt, dacl->prefix.len);
+	data += dacl->prefix.len;
+	memcpy(data, dbuf, dlen);
+	data += dlen;
+	memcpy(data, dacl->ace[*i].iov_base, dacl->ace[*i].iov_len);
+	data += dacl->ace[*i].iov_len;
 	(*i)++;
     }
     if (*i < dacl->nace) {
@@ -7605,6 +7621,47 @@ static tac_group *tac_group_new(struct sym *sym, char *name, tac_realm *r)
     return gp;
 }
 
+// the groups that parse_member_list() added to a realm for unknown names while a back-end answer was parsed
+struct backend_group {
+    tac_realm *realm;
+    tac_group *group;
+    struct backend_group *next;
+};
+static struct backend_group *backend_groups;
+static int backend_groups_on;
+
+static void backend_group_added(tac_realm *r, tac_group *g)
+{
+    if (!backend_groups_on)
+	return;
+    struct backend_group *b = calloc(1, sizeof(struct backend_group));
+    b->realm = r;
+    b->group = g;
+    b->next = backend_groups;
+    backend_groups = b;
+}
+
+void backend_groups_begin(void)
+{
+    backend_groups_on = 1;
+}
+
+// keep = 0: remove the groups again, an answer that the daemon refuses must not change the groups of a realm
+void backend_groups_end(int keep)
+{
+    while (backend_groups) {
+	struct backend_group *b = backend_groups;
+	backend_groups = b->next;
+	if (!keep) {
+	    RB_delete(b->realm->groups_by_name, RB_search(b->realm->groups_by_name, b->group));
+	    free(b->group->name.txt);
+	    free(b->group);
+	}
+	free(b);
+    }
+    backend_groups_on = 0;
+}
+
 /* add id to groups struct */
 static int tac_group_add(tac_group *add, tac_groups *g, mem_t *mem, enum token token)
 {
@@ -7651,15 +7708,9 @@ static int tac_group_regex_check(tac_session *session, struct mavis_cond *m, tac
 }
 
 /* add id to tags struct */
-static int tac_tag_add(mem_t *mem, tac_tag *add, tac_tags *g)
+static void tac_tag_add(tac_tag *add, rb_tree_t *tags)
 {
-    if (g->count == g->allocated) {
-	g->allocated += 32;
-	g->tags = (tac_tag **) mem_realloc(mem, g->tags, g->allocated * sizeof(tac_tag));
-    }
-    g->tags[g->count] = add;
-    g->count++;
-    return 0;
+    RB_insert(tags, add);
 }
 
 static tac_tag *tac_tag_parse(struct sym *sym)
@@ -7677,36 +7728,51 @@ static tac_tag *tac_tag_parse(struct sym *sym)
     return tag;
 }
 
-static int tac_tag_check(tac_session *session, tac_tag *tag, tac_tags *tags)
+static int tac_tag_check(tac_session *session, tac_tag *tag, rb_tree_t *tags)
 {
-    if (tags)
-	for (u_int i = 0; i < tags->count; i++)
-	    if (tag == tags->tags[i]) {
-		report(DEBACL, " tag %s matched", tag->name.txt);
-		return -1;
-	    }
+    if (!tags)
+	return 0;
+    if (RB_search(tags, tag)) {
+	report(DEBACL, " tag %s matched", tag->name.txt);
+	return -1;
+    }
     return 0;
 }
 
 static int tac_tag_list_check(tac_session *session, tac_host *h, tac_user *u)
 {
-    for (; h; h = h->parent)
-	if (h->tags && u->tags)
-	    for (u_int i = 0; i < u->tags->count; i++)
-		if (tac_tag_check(session, u->tags->tags[i], h->tags))
-		    return -1;
+    if (!u->tags)
+	return 0;
+    for (; h; h = h->parent) {
+	if (!h->tags)
+	    continue;
+	rb_node_t *rh = RB_first(h->tags);
+	rb_node_t *ru = RB_first(u->tags);
+	while (rh && ru) {
+	    tac_tag *ph = RB_payload(rh, tac_tag *);
+	    tac_tag *pu = RB_payload(ru, tac_tag *);
+	    if (ph == pu) {
+		report(DEBACL, " tag %s matched", ph->name.txt);
+		return -1;
+	    }
+	    if ((uintptr_t) ph < (uintptr_t) pu)
+		rh = RB_next(rh);
+	    else
+		ru = RB_next(ru);
+	}
+    }
     return 0;
 }
 
-static int tac_tag_regex_check(tac_session *session, struct mavis_cond *m, tac_tags *tags)
+static int tac_tag_regex_check(tac_session *session, struct mavis_cond *m, rb_tree_t *tags)
 {
-    if (tags) {
-	for (u_int i = 0; i < tags->count; i++) {
-	    tac_tag *a = tags->tags[i];
-	    if (tac_mavis_cond_compare(session, m, a->name.txt, a->name.len)) {
-		report(DEBACL, " tag %s matched", a->name.txt);
-		return -1;
-	    }
+    if (!tags)
+	return 0;
+    for (rb_node_t *rb = RB_first(tags); rb; rb = RB_next(rb)) {
+	tac_tag *tag = RB_payload(rb, tac_tag *);
+	if (tac_mavis_cond_compare(session, m, tag->name.txt, tag->name.len)) {
+	    report(DEBACL, " tag %s matched", tag->name.txt);
+	    return -1;
 	}
     }
     return 0;
@@ -7728,7 +7794,8 @@ static str_t *cfg_get_tls_psk(struct context *ctx, char *identity)
 	tac_host *h = lookup_host(t, ctx->realm);
 	if (h) {
 	    complete_host(h);
-	    if (h->tls_psk_key && h->tls_psk_key->key.len) {
+	    // h == ctx->host: selected by address, or by a first call of a handshake with a HelloRetryRequest
+	    if (h->tls_psk_key && h->tls_psk_key->key.len && (h == ctx->host || name_selects_host(ctx, h, ctx->tls_name_check))) {
 		ctx->host = h;
 		return &h->tls_psk_key->key;
 	    }

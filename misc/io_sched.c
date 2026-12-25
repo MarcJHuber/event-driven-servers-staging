@@ -363,11 +363,12 @@ int io_poll(struct io_context *io, int poll_timeout)
 		int ix = IO_STATS_MAX;
 #endif
 		void (*cb)(void *, int) = NULL;
+		int input = 0;
 		if (io->handler[fd].want_read && (ev & POLLIN))
 #ifdef DEBUG_CB_STATS
 		    ix = io->handler[fd].i_ix,
 #endif
-			cb = (void (*)(void *, int)) (io_get_cb_i(io, fd));
+			cb = (void (*)(void *, int)) (io_get_cb_i(io, fd)), input = 1;
 		else if (io->handler[fd].want_write && (ev & POLLOUT) && !(ev & POLLHUP))
 #ifdef DEBUG_CB_STATS
 		    ix = io->handler[fd].o_ix,
@@ -394,6 +395,16 @@ int io_poll(struct io_context *io, int poll_timeout)
 		// ev == 0: io_clr_i()/io_clr_o() in this batch removed every event of the fd, keep it.
 		else if (ev)
 		    unreg[unreg_count++] = fd;
+		// also the output: else a peer that sends without a pause keeps the fd readable, and its output waits
+		// (io_unregister() sets the fd of the entry to -1, io_clr_o() removes POLLOUT)
+		if (input && io->rcache[i].fd == fd && (io->rcache[i].events & POLLOUT) && !(io->rcache[i].events & POLLHUP)
+		    && io->handler[fd].want_write && (ctx = io_get_ctx(io, fd))) {
+#ifdef DEBUG_CB_STATS
+		    if (io->handler[fd].o_ix < IO_STATS_MAX)
+			io->io_stats[io->handler[fd].o_ix].count++;
+#endif
+		    ((void (*)(void *, int)) (io_get_cb_o(io, fd))) (ctx, fd);
+		}
 	    }
 	    io->rcache_map[fd] = -1;
 	}

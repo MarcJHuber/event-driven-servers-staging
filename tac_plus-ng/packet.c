@@ -335,8 +335,11 @@ void send_author_reply_mfa(tac_session *session)
 	mavis_lookup(session, send_author_reply_mfa, AV_V_TACTYPE_MFA, PW_LOGIN);
 	return;
     }
-    if (session->mavisauth_res != S_permit)
-	session->author_data->status = TAC_PLUS_AUTHOR_STATUS_FAIL;
+    // the saved data and arguments are for a PASS
+    if (session->mavisauth_res != S_permit) {
+	send_author_reply_final(session, TAC_PLUS_AUTHOR_STATUS_FAIL, session->author_data->msg, NULL, 0, NULL);
+	return;
+    }
 
     send_author_reply_final(session, session->author_data->status, session->author_data->msg, session->author_data->data, session->author_data->out_cnt,
 			    session->author_data->out_args);
@@ -362,23 +365,17 @@ void send_author_reply(tac_session *session, u_char status, char *msg, char *dat
 
 void send_authen_error(tac_session *session, char *fmt, ...)
 {
-    int nlen, len = 1024;
-    char *msg = alloca(len);
+    char buf[1024], *msg;
     va_list ap;
 
     va_start(ap, fmt);
-    nlen = vsnprintf(msg, len, fmt, ap);
+    vsnprintf_buf(&msg, buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    if (len <= nlen) {
-	nlen++;
-	msg = alloca(nlen);
-	va_start(ap, fmt);
-	vsnprintf(msg, nlen, fmt, ap);
-	va_end(ap);
-    }
 
     report(session, LOG_ERR, ~0, "port %s: %s", session->port.txt ? session->port.txt : "(unknown)", msg);
     send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_ERROR, msg, 0, NULL, 0, 0);
+    if (msg != buf)
+	free(msg);
 }
 
 static int delay_packet(struct context *, tac_pak *, int);
@@ -493,6 +490,9 @@ static int rad_send_reply(tac_session *session, u_char status)
 
 void rad_send_authen_reply(tac_session *session, u_char status, char *msg)
 {
+    // the profile and MS-CHAPv2 attributes are for an Access-Accept
+    if (status == RADIUS_CODE_ACCESS_REJECT)
+	session->radius_data->data_len = 0;
     if (msg && *msg) {
 	size_t msg_len = strlen(msg);
 	size_t data_len = session->radius_data->data_len;
@@ -1046,6 +1046,42 @@ static int tls_ver_ok(u_int ver, u_char v)
 	    return -1;
     return 0;
 }
+
+// the listeners that took plain RADIUS or TACACS+ in this process only by "tls auto-detect = yes" of the realm
+struct plain_tls_listener {
+    struct plain_tls_listener *next;
+    int udp;
+    char *addr;
+    char *port;
+    char *vrf;
+    char *realm;
+};
+
+static void warn_plain_on_tls_listener(struct context *ctx, char *protocol)
+{
+    static struct plain_tls_listener *warned = NULL;
+    char *addr = ctx->server_addr_ascii.txt ? ctx->server_addr_ascii.txt : "-";
+    char *port = ctx->server_port_ascii.txt ? ctx->server_port_ascii.txt : "-";
+    char *vrf = ctx->vrf.txt ? ctx->vrf.txt : "";
+    char *realm = ctx->realm->name.txt;
+
+    ctx->plain_on_tls_listener = BISTATE_NO;
+    for (struct plain_tls_listener *l = warned; l; l = l->next)
+	if (l->udp == ctx->udp && !strcmp(l->addr, addr) && !strcmp(l->port, port) && !strcmp(l->vrf, vrf) && !strcmp(l->realm, realm))
+	    return;
+
+    struct plain_tls_listener *l = Xcalloc(1, sizeof(struct plain_tls_listener));
+    l->udp = ctx->udp;
+    l->addr = Xstrdup(addr);
+    l->port = Xstrdup(port);
+    l->vrf = Xstrdup(vrf);
+    l->realm = Xstrdup(realm);
+    l->next = warned;
+    warned = l;
+    report(NULL, LOG_WARNING, ~0, "TLS listener %s %s port %s%s%s takes plain %s from %s: realm %s has \"tls auto-detect = yes\""
+	   " (one warning per listener and process)", ctx->udp ? "UDP" : "TCP", addr, port, *vrf ? " vrf " : "", vrf, protocol,
+	   ctx->device_addr_ascii.txt, realm);
+}
 #endif
 
 static int check_status(struct context *ctx, enum io_status status)
@@ -1095,6 +1131,8 @@ void tac_read(struct context *ctx, int cur)
 	if (check_status(ctx, status))
 	    return;
 
+	if (!ctx->hdroff)
+	    ctx->pak_start = io_now.tv_sec;
 	ctx->hdroff += len;
 	if (ctx->hdroff != TAC_PLUS_HDR_SIZE)
 	    return;
@@ -1196,6 +1234,11 @@ void tac_read(struct context *ctx, int cur)
     {
 	CHECK_PROTOCOL(tacacs_tcp, "tacacs.tcp");
 	ctx->aaa_protocol = S_tacacs_tcp;
+	// RFC 8907 10.5.2: plain TACACS+ needs a key; the debug setting 'key = ""' is a key
+	if (!ctx->host->key) {
+	    reject_conn(ctx, "no encryption key found", __func__, __LINE__);	// also cleanup()
+	    return;
+	}
     }
     ctx->tacacs_seen = BISTATE_YES;
 
@@ -1239,6 +1282,16 @@ void tac_read(struct context *ctx, int cur)
     tac_session *session = RB_lookup_session(ctx->sessions, ctx->hdr.tac.session_id);
 
     if (session) {
+	// RFC 8907 4.1: a client sends odd numbers only; an even number matched while the session waited for its reply
+	if (!(ctx->hdr.tac.seq_no & 1)) {
+	    report(session, LOG_ERR, ~0, "%s: sequence number %d ends session %.8x", ctx->device_addr_ascii.txt, (int) ctx->hdr.tac.seq_no,
+		   ntohl(ctx->hdr.tac.session_id));
+	    // no use of ctx after cleanup_session(), which may free it
+	    mem_free(ctx->mem, &ctx->in);
+	    ctx->hdroff = 0;
+	    cleanup_session(session, 1);
+	    return;
+	}
 	if (session->seq_no / 2 == ctx->host->max_rounds) {
 	    report(session, LOG_ERR, ~0,
 		   "%s: Limit of %d rounds reached for session %.8x", ctx->device_addr_ascii.txt, (int) ctx->host->max_rounds,
@@ -1249,8 +1302,13 @@ void tac_read(struct context *ctx, int cur)
 	    return;
 	}
 	session->seq_no++;
-	if (!session->user_is_session_specific)
+	if (!session->user_is_session_specific) {
+	    // the cached MAVIS user can leave the cache before this packet: a login prefetch then asks for INFO again
+	    if (session->user && session->user->dynamic && !session->flag_mavis_auth
+		&& session->ctx->realm->mavis_login_prefetch == TRISTATE_YES)
+		session->flag_mavis_info = 0;
 	    session->user = NULL;	/* may be outdated */
+	}
 	if (session->seq_no != ctx->hdr.tac.seq_no) {
 	    report(session, LOG_ERR, ~0,
 		   "%s: Illegal sequence number %d (!= %d) for session %.8x",
@@ -1348,15 +1406,19 @@ void tac_read(struct context *ctx, int cur)
 		md5_xor(&ctx->in->pak.tac, ctx->key->key, ctx->key->len);
 	}
 
+	int version_ok = 0;
 	switch (ctx->hdr.tac.type) {
 	case TAC_PLUS_AUTHEN:
 	    bogus = authen_pak_looks_bogus(ctx);
+	    version_ok = ctx->in->pak.tac.version == TAC_PLUS_VER_DEFAULT || ctx->in->pak.tac.version == TAC_PLUS_VER_ONE;
 	    break;
 	case TAC_PLUS_AUTHOR:
 	    bogus = author_pak_looks_bogus(ctx);
+	    version_ok = ctx->in->pak.tac.version == TAC_PLUS_VER_DEFAULT || (session->ctx->host->bug_compatibility & CLIENT_BUG_BAD_VERSION);
 	    break;
 	case TAC_PLUS_ACCT:
 	    bogus = accounting_pak_looks_bogus(ctx);
+	    version_ok = ctx->in->pak.tac.version == TAC_PLUS_VER_DEFAULT || (session->ctx->host->bug_compatibility & CLIENT_BUG_BAD_VERSION);
 	    break;
 	default:
 	    // Unknown header type, there's no gain in checking secondary keys.
@@ -1370,27 +1432,32 @@ void tac_read(struct context *ctx, int cur)
 	if (bogus && !ctx->unencrypted_flag && ctx->key)
 	    ctx->hint = "key mismatch";
 
+#ifdef WITH_SSL
+	if (ctx->plain_on_tls_listener && !ctx->tls && !bogus && version_ok)
+	    warn_plain_on_tls_listener(ctx, "TACACS+");
+#endif
+
 	if ((common_data.debug | ctx->debug) & DEBUG_PACKET_FLAG)
 	    dump_nas_pak(session, bogus);
 
 	switch (ctx->hdr.tac.type) {
 
 	case TAC_PLUS_AUTHEN:
-	    if (!bogus && (ctx->in->pak.tac.version == TAC_PLUS_VER_DEFAULT || ctx->in->pak.tac.version == TAC_PLUS_VER_ONE))
+	    if (!bogus && version_ok)
 		authen(session, &ctx->in->pak.tac);
 	    else
 		send_authen_error(session, "%s", msg);
 	    break;
 
 	case TAC_PLUS_AUTHOR:
-	    if (!bogus && (ctx->in->pak.tac.version == TAC_PLUS_VER_DEFAULT || (session->ctx->host->bug_compatibility & CLIENT_BUG_BAD_VERSION)))
+	    if (!bogus && version_ok)
 		author(session, &ctx->in->pak.tac);
 	    else
 		send_author_reply(session, TAC_PLUS_AUTHOR_STATUS_ERROR, msg, NULL, 0, NULL);
 	    break;
 
 	case TAC_PLUS_ACCT:
-	    if (!bogus && (ctx->in->pak.tac.version == TAC_PLUS_VER_DEFAULT || (session->ctx->host->bug_compatibility & CLIENT_BUG_BAD_VERSION)))
+	    if (!bogus && version_ok)
 		accounting(session, &ctx->in->pak.tac);
 	    else
 		send_acct_reply(session, TAC_PLUS_ACCT_STATUS_ERROR, msg, NULL);
@@ -1686,6 +1753,7 @@ static int rad_read_datagram(struct context *ctx)
     }
     memcpy(&ctx->hdr, buf, RADIUS_HDR_SIZE);
     ctx->hdroff = RADIUS_HDR_SIZE;
+    ctx->pak_start = io_now.tv_sec;
     ctx->in = mem_alloc(ctx->mem, sizeof(tac_pak) + length - RADIUS_HDR_SIZE);
     ctx->in->offset = ctx->in->length = length;
     memcpy(&ctx->in->pak.rad, buf, length);
@@ -1726,6 +1794,8 @@ void rad_read(struct context *ctx, int cur)
 	    if (check_status(ctx, status))
 		return;
 
+	    if (!ctx->hdroff)
+		ctx->pak_start = io_now.tv_sec;
 	    ctx->hdroff += len;
 	    if (ctx->hdroff != RADIUS_HDR_SIZE)
 		return;
@@ -1783,6 +1853,10 @@ void rad_read(struct context *ctx, int cur)
     int message_authenticator_seen = 0;
     if (rad_check_failed(ctx, &ctx->in->pak.rad, &message_authenticator_seen))
 	return;
+#ifdef WITH_SSL
+    if (ctx->plain_on_tls_listener && !ctx->tls)
+	warn_plain_on_tls_listener(ctx, "RADIUS");
+#endif
 
 #ifdef WITH_SSL
     if (pak->code == RADIUS_CODE_ACCESS_REQUEST &&

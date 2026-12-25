@@ -57,7 +57,7 @@ from tactest import (LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError,
                      needs_loopback_net, needs_syslog, needs_udp_diag, needs_unix_diag, needs_wchan, sanitizers,
                      syslog_outside, tls, wchan)
 from tactest import daemon, mavis_stub
-from tactest.daemon import Daemon, endpoint, features_from_output, fstat_bound, proc_stat, sockstat_listening
+from tactest.daemon import SYSCALL_MACHINE, Daemon, endpoint, features_from_output, fstat_bound, proc_stat, sockstat_listening
 import test_process
 
 POLICY = """
@@ -166,7 +166,7 @@ class Harness(DaemonTestCase):
         base = detect.Baseline(d)
         os.kill(self.only_worker(d), signal.SIGSEGV)
         # ASan owns SIGSEGV (allow_user_segv_handler=0); otherwise the daemon's handler runs debug-cmd
-        if "address" in sanitizers():
+        if "address" in sanitizers("tac_plus-ng"):
             detector, name = base.sanitizer, "sanitizer report"
         else:
             detector, name = base.marker, "debug-cmd marker"
@@ -335,7 +335,7 @@ class Harness(DaemonTestCase):
         An unused suppression is silently ignored, so a fixed finding would
         otherwise leave a line behind that hides the next one.
         """
-        if "undefined" not in sanitizers():
+        if "undefined" not in sanitizers("tac_plus-ng"):
             self.skipTest("built without UBSan")
         lines = suppressions()
         self.assertTrue(lines)
@@ -898,7 +898,7 @@ class UnixDiagProbe(unittest.TestCase):
                          ["the kernel has no sock_diag for Unix sockets: it needs CONFIG_UNIX_DIAG"] * 2)
 
 
-SYS_EXIT = {"x86_64": 60, "aarch64": 93}.get(os.uname().machine)
+SYS_EXIT = {"x86_64": 60, "aarch64": 93}.get(SYSCALL_MACHINE)
 
 
 class ProcessTitle(unittest.TestCase):
@@ -1098,7 +1098,7 @@ class WchanProbe(unittest.TestCase):
 
 
 class Sanitizers(unittest.TestCase):
-    """sanitizers(program) reads the binary of that program: a back-end can have other sanitizers than the daemon."""
+    """sanitizers(name) reads the file of that program or library: a back-end or libmavis.so can have other sanitizers than the daemon."""
 
     def test_each_program_has_its_own_sanitizers(self):
         tmp = tempfile.mkdtemp()
@@ -1110,8 +1110,27 @@ class Sanitizers(unittest.TestCase):
                 f.write(data)
             os.chmod(path, 0o755)
         with mock.patch.dict(os.environ, TACTEST_PREFIX=tmp):
-            self.assertEqual(sanitizers(), set())
+            self.assertEqual(sanitizers("tac_plus-ng"), set())
             self.assertEqual(sanitizers("ldapmavis-mt"), {"address"})
+
+    def test_program_is_required(self):
+        with self.assertRaises(TypeError):
+            sanitizers()
+
+    def test_libmavis_has_its_own_sanitizers(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        for directory, name, data in (("sbin", "tac_plus-ng", b"__asan_init"), ("lib", "libmavis.so", b"plain")):
+            os.mkdir(os.path.join(tmp, directory))
+            path = os.path.join(tmp, directory, name)
+            with open(path, "wb") as f:
+                f.write(data)
+            os.chmod(path, 0o755)
+        with mock.patch.dict(os.environ, TACTEST_PREFIX=tmp):
+            self.assertEqual(sanitizers("tac_plus-ng"), {"address"})
+            self.assertEqual(sanitizers("lib/libmavis.so"), set())
+
+
 class HarnessScans(unittest.TestCase):
     """The harness reads directives and features from text, not from comments."""
 

@@ -1773,7 +1773,12 @@ separator = "\t"
             <literal>fragment timeout =</literal>
             <emphasis>s</emphasis>
           </para>
-          <para>Terminate a connection to a NAS if fragmented packets aren't completed in time.</para>
+          <para>Terminate a connection to a NAS if a packet is not complete
+              <emphasis>s</emphasis> seconds after its first byte. More bytes
+              of the packet do not extend this time. The daemon checks this
+              once a minute for each connection. It does not do this check
+              while replies to the NAS wait to be sent, so the connection
+              can stay open longer.</para>
           <para>Default: 3</para>
         </listitem>
         <listitem>
@@ -1890,7 +1895,37 @@ Username:</emphasis></screen>
               dialog with a new TACACS+ session or to close the
               (Telnet/SSH/...) session to the user if TACACS+ authentication
               fails.</para>
-            <para>Thid directive can be used at device level, too.</para>
+            <para>This directive can be used at device level, too.</para>
+            <para>After a failed TACACS+ authentication, the daemon sends
+              the next reply of the session later. The delay is 1 second
+              after the first failure in the session, 2 seconds after the
+              second failure, and so on. Thus, with
+              <literal>max-attempts = 3</literal>, the three replies to the
+              wrong passwords in the dialog above come 1, 2 and 3 seconds
+              late.</para>
+            <para>The delay applies to each TACACS+ session by itself. A
+              client that starts many sessions at the same time, on one
+              connection or on many connections, gets the reply of each
+              failed session after 1 second. Thus, the delay does not limit
+              the number of passwords that a client can try in a period of
+              time. One connection can hold a maximum of 64 delayed replies.
+              If a 65th reply must wait, the daemon closes the connection,
+              and the client gets none of the delayed replies of that
+              connection. The daemon does not delay RADIUS replies.</para>
+            <para>To limit the number of failed authentications in a period
+              of time, use the MAVIS module <literal>tacauth_limit</literal>
+              (see the MAVIS documentation). By default, it counts the
+              failures for each user, remote address of the user and realm.
+              The remote address (TACACS+ <literal>rem_addr</literal> or
+              RADIUS Calling-Station-Id) separates the counters only if it
+              is a valid IP address. If it is not, for example if it is a
+              MAC address, all failures of a user in a realm go to one
+              counter. The module counts and refuses only the MAVIS
+              requests of the type <literal>AUTH</literal>, for example
+              ASCII and PAP logins. It does not count or refuse CHAP and
+              MS-CHAP checks. It also does not count the logins that the
+              daemon checks itself, for example with a password in the
+              configuration.</para>
           </listitem>
           <listitem>
             <para><literal>anonymous-enable =</literal> (
@@ -2143,6 +2178,7 @@ mavis user filter = __internal__username_acl__ </screen>
               <emphasis>acl</emphasis>
             </para>
             <para>Authenticate users via MAVIS MFA. These directives work in user context, too. Also, you may use them in scripts (for authorizing shell access, for example.)</para>
+            <para>If the back-end does not accept the second factor, the daemon sends FAIL (TACACS+) or Access-Reject (RADIUS). This reply does not contain the login message, the authorization arguments or the RADIUS attributes of a successful reply.</para>
           </listitem>
           <listitem>
             <para>
@@ -2293,8 +2329,8 @@ mavis user filter = __internal__username_acl__ </screen>
           </listitem>
           <listitem>
             <para><literal>tls auto-detect =</literal> ( <literal>yes</literal> | <literal>no</literal> )</para>
-            <para>Enable TLS auto-detection. Defaults to <literal>no</literal>.</para>
-            <para>With auto-detection, the first bytes of a connection select TLS or plain TACACS+. This applies to every listener of the realm, also to a listener with <literal>tls = yes</literal>: such a listener then also takes plain (obfuscated) TACACS+ connections, unless <literal>aaa.protocol</literal> or <literal>aaa.protocol.allowed</literal> refuses them. A spawnd listener with <literal>tls = auto</literal> does the same for that listener only, if the realm does not set <literal>tls auto-detect = no</literal>. The daemon does not log a warning for this. For a listener that takes only TLS, use <literal>tls = yes</literal> and no auto-detection in the realm of the listener.</para>
+            <para>Enable TLS auto-detection. A child realm inherits this setting. If no realm sets it, only a listener with <literal>tls = auto</literal> uses auto-detection.</para>
+            <para>With auto-detection, the first bytes of a connection select TLS or a plain protocol on TCP, and DTLS or plain RADIUS on UDP. A TCP listener can then take TLS, plain (obfuscated) TACACS+ and plain RADIUS. A UDP listener can take DTLS and plain RADIUS. Plain RADIUS also needs a RADIUS dictionary and a RADIUS key of the device. This applies to every listener of the realm, also to a listener with <literal>tls = yes</literal>: such a listener then also takes these plain protocols, unless <literal>aaa.protocol</literal> or <literal>aaa.protocol.allowed</literal> refuses them. A spawnd listener with <literal>tls = auto</literal> does the same for that listener only, if the realm does not set <literal>tls auto-detect = no</literal>. When a listener with <literal>tls = yes</literal> (or with a list of TLS or DTLS versions, but not <literal>tls = auto</literal>) takes plain TACACS+ or plain RADIUS only because of <literal>tls auto-detect = yes</literal>, the daemon logs a warning at the first such request that it takes, for example <literal>TLS listener TCP 192.0.2.1 port 300 takes plain TACACS+ from 192.0.2.10: realm default has "tls auto-detect = yes"</literal>. Each worker process logs this warning once per listener: transport, local address, port, VRF and realm. A listener on a wildcard address can thus give one warning for each local address that clients connect to. The daemon does not log the warning for a listener with <literal>tls = auto</literal>, for a TLS or DTLS connection, or for a request that the daemon refuses before it processes it (for example by <literal>aaa.protocol</literal>, <literal>aaa.protocol.allowed</literal>, the packet format, the TACACS+ version, the TACACS+ key, or the RADIUS authenticator checks). A request that the daemon processes gives the warning, also if the answer is an error or a failed login. For a listener that takes only TLS, use <literal>tls = yes</literal>. Also use no auto-detection in the realm of the listener and in the target realms of its devices, or set a TLS protocol with <literal>aaa.protocol</literal> on the listener.</para>
           </listitem>
           <listitem>
             <para>
@@ -2321,7 +2357,7 @@ mavis user filter = __internal__username_acl__ </screen>
           </listitem>
           <listitem>
             <para><literal>tls.peer.cert.name.validation = </literal>(<literal>yes</literal>|<literal>no</literal>)</para>
-            <para>This option controls the device selection by a name in the client certificate: a DNS SAN, a directory name SAN, the subject DN or the CN as a device name. The default is <literal>yes</literal>. The daemon reads the option from the device that the peer address selects, so set it at realm level or for that device or one of its parents.</para>
+            <para>This option controls the device selection by a name in the client certificate: a DNS SAN, a directory name SAN, the subject DN or the CN as a device name. It also controls the device selection by a TLS-PSK identity (see <literal>tls psk</literal>). The default is <literal>yes</literal>. The daemon reads the option from the device that the peer address selects, so set it at realm level or for that device or one of its parents.</para>
             <para>With <literal>yes</literal>, a name selects a device only if the device has no address, or if one of its addresses covers the peer address. A device without an address of its own uses the addresses of its nearest parent that has addresses. Before the daemon compares the addresses, it applies the <literal>aggregate device</literal> ranges of the realm that defines the device with the addresses to the peer address. This can be a different realm than the realm whose ranges apply to the device selection by the peer address, for example after SNI selects a realm. If the name does not select the device, the daemon examines the next name. If no name selects a device, the daemon uses the device of the peer address.</para>
             <para>With <literal>no</literal>, a name selects the device from any peer address.</para>
           </listitem>
@@ -2362,6 +2398,7 @@ mavis user filter = __internal__username_acl__ </screen>
 #tls psk key = 7 0202015604220A2C436A0C140A33170603 # type 7
 #tls psk key = base64 'ZGVtb0RlbW9EZW1vRGVtbw==' # base64
 tls psk key = 0123456789abcdef0123456789abcdef # hex</screen>
+            <para>The PSK identity of the client selects the key and the device. If the identity is equal to the <literal>tls psk id</literal> of the device of the peer address, the daemon uses that device. If not, the daemon uses the identity as a device name, and then each part of the identity after a dot. A name selects a device only if the device has a PSK (of its own or of a parent), and only with the address rule of <literal>tls.peer.cert.name.validation</literal>: by default, the device has no address, or one of its addresses covers the peer address. If no name selects a device, the handshake fails. After the handshake, the daemon examines the names again, with the same address rule but without the PSK condition. For an identity with <literal>@</literal>, it examines the whole identity first, then the part after <literal>@</literal> and each part of it after a dot. If no name selects a device, the device of the handshake stays.</para>
           </listitem>
           <listitem>
             <para><literal>tls psk key-exchange =</literal> ( <literal>dhe</literal> | <literal>auto</literal> | <literal>no-dhe</literal> )</para>
@@ -2526,14 +2563,27 @@ backend backendtacplus
         A cached MAVIS user belongs to the realm of the session that sent the query.
         The daemon parses the answer in that realm. Each realm caches its own MAVIS users.
         The daemon looks for static users (<literal>user</literal> declarations in the configuration) by name in the current realm, then in each parent realm.</para>
-      <para>A pending password change prevents new cache entries for that user in the session realm.
+      <para>A password change expires the cached entries of that user name in all realms.
+        A pending password change prevents new cache entries for that user name in all realms.
         The backend can finish a change that it has after the session disconnects.
         A change that waits for a free child process of an <literal>external</literal> module ends with the session.
         After the session ends, the <literal>remote</literal> module does not send a change again. It waits for the reply to the last copy until its timeout.
         After the session ends, a new child process of an <literal>external</literal> or <literal>external-mt</literal> module does not get a change
         when the child process that has it ends before it answers. The module then answers the change with a backend error.
         This also applies when an earlier module gives the change to the next module after the session ends.
-        If the request times out, the outcome is unknown. The cache for that user stays disabled until the worker ends.</para>
+        If the request times out, the outcome is unknown. The cache for that user name stays disabled until the worker ends.
+        Each worker process has its own cache. After a password change, the other worker processes, and other servers,
+        can accept the old password from their cache until their cache entry expires.
+        A later answer from the backend for that user can extend the cache entry.
+        If this is not acceptable, set a short <literal>mavis cache timeout</literal>, or
+        <literal>mavis cache timeout = 0</literal> (no cache), in all realms that use the backend.
+        <literal>mavis noauthcache</literal> keeps the password that the user enters out of the cache, but not a password in the
+        profile of an answer. Then also a login with an empty password does not start the password change dialog for a cached user.
+        The <literal>tacinfo_cache</literal> module keeps the successful INFO answers on disk. With the default <literal>hash</literal>,
+        it also writes a successful AUTH answer to the file that INFO reads. When the module sees an INFO or AUTH answer that asks the user to change the password, it removes that file.
+        A password change does not remove these answers. A <literal>mavis cache timeout</literal> does not apply to them,
+        but the <literal>user cache timeout</literal> of the module does (default: 120 seconds).
+        Do not put a password into the profile of an INFO or AUTH answer.</para>
     </section>
     <section>
       <title>Railroad Diagrams</title>
@@ -2719,6 +2769,7 @@ tacacs-server host 192.168.0.1 single-connection key your key here</screen>
           <screen xml:space="preserve">key = ""</screen>
           <para>Be careful to remember to switch encryption back on again
               after you've finished debugging.</para>
+          <para>A device without <literal>key</literal> gets no plain TACACS+ service (RFC 8907 section 10.5.2). The daemon closes the connection at the first TACACS+ packet and sends no reply. The <literal>CONN-REJECT</literal> record of the connection log has the hint <literal>no encryption key found</literal>. TACACS+ over TLS needs no <literal>key</literal>. RADIUS uses <literal>radius.key</literal>.</para>
         </listitem>
         <listitem>
           <para><literal>radius.key</literal> [<literal>warn</literal>] (
@@ -5467,6 +5518,10 @@ id = tac_plus {
         passwords for authentication. It also gives CHAP, MS-CHAP and MFA
         requests to the next MAVIS module and keeps the result of an earlier
         module.</para>
+      <para>For <literal>mavis_tacplus_passwd.pl</literal> and <literal>mavis_tacplus_opie.pl</literal>, no
+        password matches a password field that is empty, shorter than 13 characters, or starts with
+        <literal>!</literal> or <literal>*</literal>. <literal>mavis_tacplus_opie.pl</literal> then checks
+        only the OPIE one-time password.</para>
     </section>
     <section>
       <title>Shadow Backend</title>
@@ -5541,10 +5596,14 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
         either</para>
       <itemizedlist>
         <listitem>
-          <para>the <literal>tacplus_info_cache</literal> module is being
+          <para>the <literal>tacinfo_cache</literal> module is being
             used (it will cache authentication AV pairs locally, so subsequent
             authorizations should work fine unless you're switching to a
-            tac_plus server running elsewhere).</para>
+            tac_plus server running elsewhere). Set <literal>user cache timeout = none</literal>
+            in the module: a RADIUS server cannot answer INFO requests, so the module must keep the
+            AUTH answer for the full session. With the default time limit of 120 seconds, the module
+            sends the INFO requests after this time to the RADIUS backend. Then the user data of the AUTH answer
+            is not available, and the authorizations can fail.</para>
         </listitem>
       </itemizedlist>
       <para>or</para>
@@ -5568,23 +5627,28 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
         refuse a password change with the message <literal>Password change is not
         supported.</literal> They do not check CHAP or MS-CHAP requests. They give them to the next MAVIS
         module and keep the result of an earlier module. If no module checks them, the login fails.</para>
+      <para>Note for an upgrade: in earlier versions, <literal>tacinfo_cache</literal> kept a user answer
+        with no time limit. A RADIUS set-up that uses the kept AUTH answer for later authorizations must now set
+        <literal>user cache timeout = none</literal> in the module.</para>
       <section>
         <title>Sample Configuration</title>
-        <screen xml:space="preserve">## Use tacinfo_cache to cache authorization data to disk:
-mavis module tacinfo_cache {
+        <screen xml:space="preserve">## Use tacinfo_cache to cache authorization data to disk.
+## RADIUS cannot answer INFO requests, so keep the AUTH answer with no time limit:
+mavis module = tacinfo_cache {
     directory = /tmp/tacinfo
+    user cache timeout = none
 }
 
 ## You can use either the Perl module ...
-#mavis module external {
-#   exec = /usr/local/lib/mavis_tacplus_radius.pl
+#mavis module = external {
+#   exec = /usr/local/lib/mavis/mavis_tacplus_radius.pl
 #   setenv RADIUS_HOST = 1.2.3.4:1812 # could add more devices here, comma-separated
 #   setenv RADIUS_SECRET = "mysecret"
 #   setenv RADIUS_GROUP_ATTR = Class
 #   setenv RADIUS_PASSWORD_ATTR = Password # defaults to: User-Password
 # }
 ## ... or the freeradius-client based code:
-mavis module external {
+mavis module = external {
     exec = /usr/local/sbin/radmavis "radmavis" "group_attribute=Class" "authserver=1.2.3.4:1812:mysecret"
 }</screen>
       </section>
@@ -5688,6 +5752,9 @@ mavis module external {
         A dACL of the configuration with the same name in the session realm takes precedence over the MAVIS answer.
         The MAVIS answer does not change the dACLs of a parent realm.</para>
       <para>No syntax checking is done for the <literal>data</literal> argument. If you mess up on that then the device will likely reject the connection.</para>
+      <para>The daemon sends each entry of <literal>data</literal> as one Cisco AV pair <literal>&lt;prefix&gt;#&lt;n&gt;=&lt;entry&gt;</literal>. The number <literal>n</literal> starts at 1. Comment lines and empty lines do not get a number.
+        The value of an AV pair can have a maximum of 247 bytes. The daemon does not divide an entry into two AV pairs: a configuration with a longer entry is an error.
+        If a dACL from MAVIS has a longer entry, the daemon logs an error and does not use that dACL.</para>
     </section>
     <section>
       <title>RADIUS Call-Check</title>
@@ -5825,6 +5892,7 @@ radius.dictionary cisco 9 {
         permit
     }
 </screen>
+      <para>The daemon sends the attributes of the <literal>set</literal> clauses only in an Access-Accept. An Access-Reject does not contain them, also if the script sets them before <literal>deny</literal>.</para>
     </section>
     <section>
       <title>RADIUS EAP-TLS</title>

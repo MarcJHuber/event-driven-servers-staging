@@ -1174,6 +1174,7 @@ tac_user *new_user(char *name, enum token type, tac_realm * r)
     strcpy(user->name, name);
     user->svc_dflt = S_unknown;
     user->mem = mem;
+    user->tag_acl_tail = &user->tag_acl;
     user->realm = r;
     user->svcs = RB_tree_new(compare_svc, (void (*)(void *)) free_svc);
     user->chalresp = TRISTATE_DUNNO;
@@ -2192,7 +2193,9 @@ static int merge_group(tac_user * to, tac_user * from, char *from_name)
 		a->u.rt = rt;
 	    }
     }
-    append_acllist(&to->tag_acl, from->tag_acl);
+    append_acllist(to->tag_acl_tail, from->tag_acl);
+    while (*to->tag_acl_tail)
+	to->tag_acl_tail = &(*to->tag_acl_tail)->next;
 
 #if 0				// FIXME? Just using append_aclelement isn't sufficient here.
     for (i = 0; i <= PW_MAVIS; i++)
@@ -3122,12 +3125,11 @@ char *eval_taglist(tac_session * session, tac_user * user)
 
 static void parse_tag(struct sym *sym, tac_user * user)
 {
-    struct tac_acllist **acltag = &user->tag_acl;
+    struct tac_acllist **acltag = user->tag_acl_tail;
     tac_sym_get(sym);
 
-    while (*acltag)
-	acltag = &(*acltag)->next;
     *acltag = mem_alloc(user->mem, sizeof(struct tac_acllist));
+    user->tag_acl_tail = &(*acltag)->next;
 
     if (sym->code == S_acl) {
 	struct tac_acl *a = NULL;
@@ -5431,17 +5433,17 @@ static struct mavis_action *tac_script_parse_r(tac_user * u, struct sym *sym, in
     case S_return:
     case S_permit:
     case S_deny:
-	m = mavis_action_new(sym, NULL);
+	m = mavis_action_new(sym, mem);
 	break;
     case S_context:
     case S_message:
-	m = mavis_action_new(sym, NULL);
+	m = mavis_action_new(sym, mem);
 	parse(sym, S_equal);
 	m->b.v = mem_strdup(mem, sym->buf);
 	tac_sym_get(sym);
 	break;
     case S_if:
-	m = mavis_action_new(sym, NULL);
+	m = mavis_action_new(sym, mem);
 	m->a.c = tac_script_cond_parse(u, sym);
 	m->b.a = tac_script_parse_r(u, sym, 0);
 	if (sym->code == S_else) {
