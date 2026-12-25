@@ -915,6 +915,8 @@ static enum token eap_identity_authorize(tac_session *session, struct eap_sessio
     }
     X509 *cert = SSL_get1_peer_certificate(es->ssl);
     if (cert) {
+	if (!session->tls_data)
+	    session->tls_data = mem_alloc(session->mém, sizeof(struct tls_data));
 	fill_tls_data(session->mem, session->tls_data, cert, -1);
 	X509_free(cert);
     }
