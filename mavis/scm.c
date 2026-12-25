@@ -40,6 +40,9 @@ int scm_send_msg(int sock, struct scm_data *sd, int fd)
     case SCM_UDPRETURN:
 	vector.iov_len = sizeof(struct scm_data_udpreturn) + ((struct scm_data_udpreturn *) sd)->data_len;
 	break;
+    case SCM_LISTENER:
+	vector.iov_len = sizeof(struct scm_data_listener);
+	break;
     default:
 	vector.iov_len = sizeof(struct scm_data);
     }

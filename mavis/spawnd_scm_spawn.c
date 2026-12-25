@@ -224,6 +224,27 @@ static void recv_childmsg(struct spawnd_context *ctx, int cur)
 	}
 }
 
+// The listeners, for the checks of the first worker after the start (a SIGHUP starts spawnd again).
+// No wait: the worker reads them after its configuration, and spawnd has more to do.
+static void send_listeners(int s)
+{
+    int flags = fcntl(s, F_GETFL, 0);
+    fcntl(s, F_SETFL, flags | O_NONBLOCK);
+    for (int i = 0; i < spawnd_data.listeners_max; i++) {
+	struct spawnd_context *l = spawnd_data.listener_arr[i];
+	struct scm_data_listener sd = { 0 };
+	spawnd_listener_data(l, SCM_LISTENER, &sd.sd);
+	socklen_t len = (socklen_t) sizeof(sd.sa);
+	if (l->fn < 0 || getsockname(l->fn, &sd.sa.sa, &len))	// the bound address has the port of "port = 0"
+	    sd.sa = l->sa;
+	if (common_data.scm_send_msg(s, (struct scm_data *) &sd, -1)) {
+	    logmsg("spawnd did not send %d of %d listeners to the worker for its checks", spawnd_data.listeners_max - i, spawnd_data.listeners_max);
+	    break;
+	}
+    }
+    fcntl(s, F_SETFL, flags);
+}
+
 void spawnd_add_child()
 {
     if (common_data.servers_cur < common_data.servers_max) {
@@ -242,6 +263,10 @@ void spawnd_add_child()
 	    io_clr_cb_o(common_data.io, cur);
 	    io_set_i(common_data.io, cur);
 	    spawnd_data.server_arr[common_data.servers_cur++] = ctx;
+	    if (!spawnd_data.listeners_sent) {
+		spawnd_data.listeners_sent = 1;
+		send_listeners(cur);
+	    }
 	}
     }
 }

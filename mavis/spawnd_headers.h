@@ -81,6 +81,7 @@ struct spawnd_data {
     struct spawnd_context **server_arr;
     int retry_delay;
     int config_read;		// a worker has read the configuration since the start or the reload
+    int listeners_sent;		// spawnd sent the listeners (SCM_LISTENER) to the first worker since the start or the reload
     int keepcnt;
     int keepidle;
     int keepintvl;
@@ -145,6 +146,7 @@ int spawnd_recv_msg(int, char **, int *);
 void spawnd_add_child(void);
 void spawnd_del_child(int);
 void spawnd_accepted(struct spawnd_context *, int);
+void spawnd_listener_data(struct spawnd_context *, enum scm_token, struct scm_data_accept *);
 void spawnd_accepted_next(struct spawnd_context *);
 void spawnd_bind_listener(struct spawnd_context *, int);
 int spawnd_set_vrf(struct spawnd_context *, int, int);

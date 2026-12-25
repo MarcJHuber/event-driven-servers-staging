@@ -6092,6 +6092,7 @@ mavis module = external {
         listen { port = 1812 protocol = UDP aaa.protocol = radius.udp }
         listen { port = 1813 protocol = UDP aaa.protocol = radius.udp flag = accounting }
 }</screen>
+      <para>At the start, the daemon logs one warning for each TCP or SCTP listener that can take TACACS+ and RADIUS because no <literal>aaa.protocol</literal> of the listener and no <literal>aaa.protocol.allowed</literal> of its realm limits it, for example <literal>listener [0.0.0.0]:49 accepts TACACS+ and RADIUS; set "aaa.protocol" to limit it</literal>.</para>
     </section>
     <section>
       <title>RADIUS DACLs</title>

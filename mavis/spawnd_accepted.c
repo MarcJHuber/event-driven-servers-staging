@@ -173,6 +173,19 @@ struct udp_queue {
     struct scm_data_udp sd_udp; // must be last
 };
 
+// The data of the listener ctx for a worker: with each connection (SCM_ACCEPT), and at the start of the worker (SCM_LISTENER)
+void spawnd_listener_data(struct spawnd_context *ctx, enum scm_token type, struct scm_data_accept *sd)
+{
+    memset(sd, 0, sizeof(struct scm_data_accept));
+    sd->type = type;
+    sd->flags = ctx->sd_flags;
+    sd->tls_versions = (ctx->socktype == SOCK_DGRAM) ? ctx->dtls_versions : ctx->tls_versions;
+    sd->aaa_protocol = ctx->aaa_protocol;
+    memcpy(sd->realm, ctx->tag, SCM_REALM_SIZE);
+    sd->socktype = ctx->socktype;
+    sd->protocol = ctx->protocol;
+}
+
 static int listener_index(struct spawnd_context *ctx)
 {
     for (int i = 0; i < spawnd_data.listeners_max; i++)
@@ -577,12 +590,7 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused))
 #endif
 
 	sd = alloca(sizeof(struct scm_data_accept));
-	sd->type = SCM_ACCEPT;
-	sd->flags = ctx->sd_flags;
-	sd->tls_versions = ctx->tls_versions;
-	sd->aaa_protocol = ctx->aaa_protocol;
-	sd->protocol = ctx->protocol;
-	memcpy(sd->realm, ctx->tag, SCM_REALM_SIZE);
+	spawnd_listener_data(ctx, SCM_ACCEPT, sd);
     }
 
     /* Server selection algorithm */
