@@ -467,23 +467,19 @@ static int rad_send_reply(tac_session *session, u_char status)
     if ((common_data.debug | session->ctx->debug) & DEBUG_PACKET_FLAG)
 	dump_rad_pak(session, &pak->pak.rad);
 
-    if (session->authfail_delay && !(common_data.debug & DEBUG_TACTRACE_FLAG) && session->ctx->udp)
-	delay_packet(session->ctx, (tac_pak *) pak, session->authfail_delay);
-    else {
-	if (session->ctx->out) {
-	    *session->ctx->out_tail = pak;
-	    session->ctx->out_tail = &pak->next;
-	} else {
-	    session->ctx->out = pak;
-	    session->ctx->out_tail = &pak->next;
-	}
-	if (session->ctx->out_count++ >= MAXIMUM_QUEUED_PACKETS) {
-	    report(session, LOG_WARNING, ~0, "output queue full (%u packets), closing connection", session->ctx->out_count);
-	    return -1;
-	}
-
-	io_set_o(session->ctx->io, session->ctx->sock);
+    if (session->ctx->out) {
+	*session->ctx->out_tail = pak;
+	session->ctx->out_tail = &pak->next;
+    } else {
+	session->ctx->out = pak;
+	session->ctx->out_tail = &pak->next;
     }
+    if (session->ctx->out_count++ >= MAXIMUM_QUEUED_PACKETS) {
+	report(session, LOG_WARNING, ~0, "output queue full (%u packets), closing connection", session->ctx->out_count);
+	return -1;
+    }
+
+    io_set_o(session->ctx->io, session->ctx->sock);
     cleanup_session(session, 1);
     return 0;
 }
