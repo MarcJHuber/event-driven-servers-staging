@@ -555,7 +555,10 @@ def libldap():
     except OSError:  # no ldd, e.g. on macOS
         out = b""
     m = re.search(rb"^\s*libldap\S*\s+=>\s+(/\S+)", out, re.MULTILINE)
-    return m.group(1).decode() if m else ctypes.util.find_library("ldap")
+    name = m.group(1).decode() if m else ctypes.util.find_library("ldap")
+    if name is None:  # ctypes.CDLL(None) is the Python binary, which has no ldap_* symbols
+        raise AssertionError("cannot find libldap")
+    return name
 
 
 def accepts_tls12(port):
@@ -574,10 +577,7 @@ def accepts_tls12(port):
 
 def libldap_tls_package():
     """The TLS library that libldap uses, for example "OpenSSL" or "GnuTLS"."""
-    name = libldap()
-    if name is None:
-        raise AssertionError("cannot find libldap")
-    lib = ctypes.CDLL(name)
+    lib = ctypes.CDLL(libldap())
     lib.ldap_get_option.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
     value = ctypes.c_char_p()
     if lib.ldap_get_option(None, LDAP_OPT_X_TLS_PACKAGE, ctypes.byref(value)) != 0 or value.value is None:
@@ -3968,6 +3968,16 @@ class Libldap(unittest.TestCase):
         """Without the development files of libldap, ctypes.util.find_library finds no libldap."""
         with unittest.mock.patch("ctypes.util.find_library", return_value=None):
             self.assertTrue(libldap_tls_package())
+
+    def test_not_found(self):
+        """Without a libldap, each helper that loads it fails with "cannot find libldap"."""
+        calls = {"libldap_tls_package": libldap_tls_package, "libldap_bind": lambda: libldap_bind(1),
+                 "libldap_set_password": lambda: libldap_set_password("ldap://127.0.0.1:1", ALICE, "a", "b")}
+        with unittest.mock.patch.object(sys.modules[__name__], "LDAPMAVIS", os.devnull), \
+                unittest.mock.patch("ctypes.util.find_library", return_value=None):
+            for name, call in calls.items():
+                with self.subTest(name), self.assertRaisesRegex(AssertionError, "^cannot find libldap$"):
+                    call()
 
 
 # slapd for Slapd.start(): the TCP listener at once, the Unix socket 1 s later; slapadd (-T) is the real one
