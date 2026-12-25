@@ -251,5 +251,46 @@ class SyncDestinationNotOpen(DaemonTestCase):
         self.assertNotIn("lost", text)
 
 
+
+class PipeReaderGoneAtOnce(DaemonTestCase):
+    """The command of a pipe destination ends while records wait in the buffer of the worker, less than 5 s after
+    its start.
+
+    The worker cannot start the command again yet, so it drops these records. It reports the count; before, it
+    dropped them without a message.
+    """
+
+    CONFIG = None
+    BODY = """
+	log gone {
+		destination = "|exec sh -c 'while [ ! -e $tmp/go ]; do sleep 0.05; done; exec 0<&-; touch $tmp/closed'"
+		accounting format = "GONE $${user} $${cmd}"
+	}
+	accounting log = gone
+	ruleset { rule { script { permit } } }
+"""
+    CMD = "x" * 240
+    RECORDS = 400           # about 100 KB: more than the pipe holds, less than the buffer limit
+
+    def test_dropped_records_are_reported(self):
+        d = self.start_daemon(self.BODY, debug=1 << 20)     # report() writes to stderr_path; DNS: no output
+        c = self.connect(daemon=d)
+        for _ in range(self.RECORDS):
+            self.assertTrue(c.acct("alice", ["service=shell", "cmd=" + self.CMD]).ok)
+        open(os.path.join(d.tmp, "go"), "w").close()      # the command ends without a read
+        pattern = r"log destination 'gone' \(.*\): [1-9]\d* bytes dropped"
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with open(d.stderr_path) as f:
+                if re.search(pattern, f.read()):
+                    break
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(os.path.join(d.tmp, "closed")), "the command did not end")
+        with open(d.stderr_path) as f:
+            text = f.read()
+        self.assertRegex(text, pattern)
+        self.assertIn("respawning too fast", text)
+
+
 if __name__ == "__main__":
     unittest.main()
