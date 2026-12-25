@@ -2,7 +2,7 @@ FTP Daemon (legacy, no longer maintained)
 
 Marc Huber
 
-   $Id: d0a82768c4a845406805a72fa6285b4e25102ff0 $
+   $Id: 472a86dc2bcb8e25e65d6ea7fedf60971d1ab680 $
      __________________________________________________________
 
    Table of Contents
@@ -345,6 +345,18 @@ timespec = example {
        (matches virtual host name verbatim or as POSIX regular
        expression)
 
+   A regular expression match can stop with an error, for example
+   at the PCRE2 match limit. Then ftpd logs the error, and the
+   rule cannot decide. If this occurs when the session starts (at
+   the connection, the login or REIN), the session ends with reply
+   421. A match error in a readme, readme-once, readme-notify,
+   maintainer, transmission-mode z or deflate-level rule does not
+   end the session: these values decide no access, and the value
+   is the one without a match. If this occurs in a binary-only,
+   auto-conversion or umask rule of a command, the command is
+   refused. With PCRE2 10.36 and later, a byte sequence that is
+   not valid UTF-8 matches no pattern item and causes no error.
+
    For src and dst multiple definitions may be given within the
    same rule.
 
@@ -440,7 +452,8 @@ auto-conversion gzip acl may-compress = permit
    Argument logout
    Default Value unset
    binary-only Rejects non-binary file transfers. Will also be
-   evaluated for SIZE calculations in ASCII mode.
+   evaluated for SIZE calculations in ASCII mode. If no rule
+   matches, the default value applies.
    Type of Argument Boolean
    Default Value deny
    Example:
@@ -564,6 +577,13 @@ log acl someacl = ident command transfer
      * same - accept symbolic links owned by owner of target
      * real - accept symbolic links for non-anonymous users
 
+   The daemon applies this check to each component of a path below
+   the session root, also to the components above the current
+   directory. On a system without O_PATH (for example macOS,
+   OpenBSD and NetBSD), the session user must have search
+   permission on each directory of the path. On OpenBSD and
+   NetBSD, the session user must also have read permission on each
+   directory.
    Type of Argument SymlinkType
    Default Value unset
    Example:
@@ -623,12 +643,22 @@ command = pass { acl not real = log permit }
    Valid flags are L (last), N (next) and R (reject). $n (or ${n}
    for n > 9) in replacement will be substituted by the
    corresponding match in perl-regex. This option is available
-   only if PCRE support is compiled in. Example:
-rewrite ^/ftp/mirror-(.*)$    /ftp/mirror/$1
-rewrite ^/tmp/test/(..)$      /tmp/test
-rewrite ^/tmp/test/../.*$     $0                     L
-rewrite ^/tmp/test/(..)(.*)   /tmp/gaga/${1}/${1}$2  L
-rewrite ^/tmp/test123         $0                     R
+   only if PCRE support is compiled in.
+
+   The rules apply to the full path name, with the root directory
+   of the session. The first rule that matches applies. After a
+   rule with the flag N, the rules apply again to the new path, at
+   most 20 times; then the path is rejected. Put the regex and the
+   replacement in double quotes, and the flag on the same line. If
+   a regex does not compile, ftpd stops with a configuration
+   error. If a substitution stops with an error, for example at
+   the PCRE2 match limit, ftpd logs the error and rejects the
+   path. Example:
+rewrite "^/ftp/mirror-(.*)$"    "/ftp/mirror/$1"
+rewrite "^/tmp/test/(..)$"      "/tmp/test"
+rewrite "^/tmp/test/../.*$"     "$0"                     L
+rewrite "^/tmp/test/(..)(.*)"   "/tmp/gaga/${1}/${1}$2"  L
+rewrite "^/tmp/test123"         "$0"                     R
      __________________________________________________________
 
 4.4. TLS support
