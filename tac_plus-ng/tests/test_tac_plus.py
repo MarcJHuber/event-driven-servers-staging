@@ -16,7 +16,7 @@ from unittest import mock
 
 from tactest import (GROUP_DB, LINUX, DaemonTestCase, Stub, config, crypto, features, prefix, run_with_group_db,
                      sample)
-from tactest.daemon import cpu_ns, parse_only, proc_stat, sanitizers
+from tactest.daemon import cpu_ns, cpu_seconds, parse_only, proc_stat, sanitizers
 from tactest.tacacs import (ACCT_FLAG_STOP, AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
                             VERSION_ONE, Packet)
 from test_author import ReplyArgumentLimitTests, long_arg, many_sets
@@ -353,7 +353,7 @@ class ScriptNesting(TacPlusTestCase):
     CONFIG = Stub.module(childs=(1, 1)) + '\tuser backend = mavis\n\tpap backend = mavis\n\ttimespec = always { "* * * * *" }\n'
     users = 0
 
-    def author(self, script):
+    def author(self, script, timeout=5.0):
         """The status of a command authorization with the script, for a new user: tac_plus answers a known user from its cache.
 
         Only a "permit" of the script permits the command: the profile has no "cmd" entries.
@@ -362,8 +362,8 @@ class ScriptNesting(TacPlusTestCase):
         user, other = "bob%d" % self.users, "alice%d" % self.users
         Stub(self.daemon).set(users={user: {"password": "pw", "profile": "{ service = shell { script = { %s } } }" % script},
                                      other: {"password": "pw"}})
-        with self.connect() as c:
-            r = self.connect().author(user, ["service=shell", "cmd=show", "cmd-arg=version"])
+        with self.connect(timeout=timeout) as c:
+            r = self.connect(timeout=timeout).author(user, ["service=shell", "cmd=show", "cmd-arg=version"])
             self.assertEqual(c.pap(other, "pw").status_name, "PASS")
         return r.status_name
 
@@ -393,15 +393,22 @@ class ScriptNesting(TacPlusTestCase):
         """A list of statements is no nesting: 200000 statements work. Before, the worker stopped.
 
         In the deepest of NEST_DEPTH_MAX - 1 blocks, they parse in linear time: the parser appends each statement at the
-        end of the list. With a walk to the end of the list in each block, this took more than 4 s (gcc -O2).
+        end of the list. With a walk to the end of the list in each block, the worker used more than 4 s of CPU time (gcc -O2).
         """
         workers = self.daemon.workers()
         deep = NEST_DEPTH_MAX - 1
+        cpu = []
         for script in [(statement + " ") * 200000 + "permit" for statement in ("context = x", "{ context = x }")] + [
                 "{ " * deep + "context = x " * 200000 + "permit" + " }" * deep]:
             with self.subTest(script=script[:24]):
-                self.assertEqual(self.author(script), "PASS_ADD")
+                before = sum(cpu_seconds(pid) for pid in workers)
+                # CPU time, not the reply time: a sanitizer build on a busy host takes more than 5 s for the reply
+                self.assertEqual(self.author(script, timeout=60.0), "PASS_ADD")
                 self.assertEqual(self.daemon.workers(), workers)
+                cpu.append(sum(cpu_seconds(pid) for pid in workers) - before)
+        if len(cpu) == 3:
+            # 0.5 s for clock ticks: a gcc build uses about 0.05 s for each script
+            self.assertLess(cpu[2], 3 * cpu[0] + 0.5, "CPU seconds of the worker: %s" % cpu)
 
     @unittest.skipUnless(LINUX, "processes are found through /proc")
     def test_block_is_a_list(self):
