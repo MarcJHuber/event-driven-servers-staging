@@ -35,7 +35,7 @@ static void md_evp_update(struct context *ctx, u_char * s, size_t len)
 static char *md_crc32_final(struct context *ctx)
 {
     static char res[20];
-    snprintf(res, sizeof(res), "%u", crc32_final(ctx->checksum.crc32, ctx->offset));
+    snprintf(res, sizeof(res), "%u", crc32_final(ctx->checksum.crc32, ctx->offset - ctx->io_offset_start));
     return res;
 }
 
