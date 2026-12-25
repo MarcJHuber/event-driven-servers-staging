@@ -7,8 +7,8 @@ config.py). So a change of the sample that a test depends on fails that
 test instead of testing something else. A "$" in the sample is literal.
 
 Two lines are added for the harness: the debug-cmd of config.BASE and the
-user tactest-generation-$generation, which the hang detector logs in as.
-A sample whose rules deny that user still answers the probe, only later.
+user tactest-generation-$generation, which the hang detector sends an
+authorization request for. A sample whose rules deny that user still answers the probe.
 """
 
 import html

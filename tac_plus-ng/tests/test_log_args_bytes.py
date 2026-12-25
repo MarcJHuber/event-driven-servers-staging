@@ -53,12 +53,12 @@ class ArgsLogBytes(DaemonTestCase):
     CONFIG = POLICY
     UDP = True
 
-    def log_line(self, name, offset):
-        """The first new line of log name, as bytes; waits for the END marker."""
-        self.daemon.wait_log(name, " END", offset=offset)
+    def log_line(self, name, offset, text=" END"):
+        """The first new line of log name with text, as bytes; waits for it. The hang probe adds lines to tacargs."""
+        self.daemon.wait_log(name, text, offset=offset)
         with open(os.path.join(self.daemon.tmp, name + ".log"), "rb") as f:
             f.seek(offset)
-            return f.read().split(b"\n")[0]
+            return next(line for line in f.read().split(b"\n") if text.encode() in line)
 
     def assert_printable(self, line):
         self.assertRegex(line, rb"^[\x20-\x7e]* ARGS [\x20-\x7e]* END$", line)
@@ -95,7 +95,7 @@ class ArgsLogBytes(DaemonTestCase):
         offset = self.daemon.log_size("tacargs")
         r = self.connect().author("alice", [b"service=shell", b"cmd=show", b"cmd-arg=\0\x07ops", b"cmd-arg=after"])
         self.assertIn(r.status_name, ("PASS_ADD", "PASS_REPL"), r)
-        line = self.log_line("tacargs", offset)
+        line = self.log_line("tacargs", offset, " cmd-arg=after END")
         self.assert_printable(line)
         self.assertRegex(line, rb" ARGS cmd=show cmd-arg=\\000\\007ops cmd-arg=after END$")
 
