@@ -17,6 +17,9 @@ void h_mode(struct context *ctx, char *arg)
 {
     DebugIn(DEBUG_COMMAND);
 
+    if (ctx->transfer_in_progress)
+	reply(ctx, MSG_501_Transfer_in_progress);
+    else
 #ifdef WITH_ZLIB
     if (ctx->allow_mode_z && tolower((int) *arg) == 'z') {
 	ctx->mode = 'z';

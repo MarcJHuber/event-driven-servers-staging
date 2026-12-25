@@ -39,6 +39,11 @@ static void free_payload(void *payload)
     free(payload);
 }
 
+static int compare_name(const void *a, const void *b)
+{
+    return strcmp((const char *) a, (const char *) b);
+}
+
 static char *lookup_mimetype(char *name)
 {
     char *e = strrchr(name, '.');
@@ -311,7 +316,7 @@ static char *list_one(struct context *ctx, char *filename, enum list_mode mode, 
 	    t += strftime(t, 30, "Change=%Y%m%d%H%M%S;", gmtime(&st.st_ctime));
 
 	if (ctx->mlst_facts & MLST_fact_unique) {
-	    char table[64] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" "abcdefghijklmnopqrstuvwxyz0123456789+/";
+	    static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" "abcdefghijklmnopqrstuvwxyz0123456789+/";
 
 	    u_long l1 = (u_long) st.st_dev;
 	    u_long l2 = (u_long) st.st_ino;
@@ -347,7 +352,7 @@ static char *list_one(struct context *ctx, char *filename, enum list_mode mode, 
 
 	    if (S_ISDIR(st.st_mode)) {
 		if (ctx->anonymous) {
-		    if (check_incoming(ctx, filename, 077)) {
+		    if (is_incoming(ctx, filename, &st)) {
 			*t++ = 'c';	/* file creation should succeed */
 			*t++ = 'm';	/* directory creation should succeed */
 		    }
@@ -362,7 +367,8 @@ static char *list_one(struct context *ctx, char *filename, enum list_mode mode, 
 
 	    if (!ctx->anonymous && ctx->uid == st.st_uid &&
 		(!ctx->pst_valid ||
-		 (ctx->pst.st_mode & S_IWUSR) || (ctx->pst.st_mode & S_IWGRP && check_gids(ctx, ctx->pst.st_gid)) || (ctx->pst.st_mode & S_IWOTH))) {
+		 (ctx->pst.st_mode & S_IWUSR && ctx->pst.st_uid == ctx->uid) || (ctx->pst.st_mode & S_IWGRP && (ctx->pst.st_gid == ctx->gid || check_gids(ctx, ctx->pst.st_gid)))
+		 || (ctx->pst.st_mode & S_IWOTH))) {
 		*t++ = 'd';	/* rename should succeed */
 		*t++ = 'f';	/* delete should succeed */
 	    }
@@ -456,16 +462,20 @@ void h_mlst(struct context *ctx, char *path)
 	ctx->pst_valid = 0;
 
 	if (v) {
-	    *v = 0;
+	    char *e = (v == t) ? v + 1 : v;	// the parent of "/f" is "/"
+	    char c = *e;
+	    *e = 0;
 	    if (!pickystat(ctx, &ctx->pst, t))
 		ctx->pst_valid = 1;
+	    *e = c;
 	}
 
 	if ((u = list_one(ctx, t, List_mlst, buffer, sizeof(buffer)))) {
 	    replyf(ctx, MSG_250_listing_start, t[ctx->rootlen] ? t + ctx->rootlen : "/");
 	    replyf(ctx, " %s%s\r\n", u, t[ctx->rootlen] ? t + ctx->rootlen : "/");
 	    reply(ctx, MSG_250_listing_end);
-	}
+	} else
+	    reply(ctx, MSG_501_No_such_file_or_directory);
 
 	ctx->pst_valid = 0;
 
@@ -531,6 +541,7 @@ static int list_dir(struct context *ctx, char *dirname, char *filter)
     DIR *dir;
     struct dirent *de;
     struct glob_pattern *g = NULL;
+    int fd, dfd, err;
 
     Debug((DEBUG_PROC, "+ %s(\"%s\", ...)\n", __func__, dirname));
 
@@ -544,20 +555,29 @@ static int list_dir(struct context *ctx, char *dirname, char *filter)
 
     ctx->pst_valid = 0;
 
-    if (pickystat(ctx, &ctx->pst, dirname)) {
+    if ((fd = pickyopen(ctx, dirname, O_RDONLY | O_DIRECTORY, &ctx->pst)) < 0) {
+	err = (errno == ENOENT || errno == ENOTDIR) ? errno : EPERM;
+	if (g)
+	    glob_free(g);
 	DebugOut(DEBUG_PROC);
-	return (errno == ENOENT ? ENOENT : EPERM);
+	return err;
     }
 
     ctx->pst_valid = 1;
 
-    if (!(dir = opendir(dirname))) {
-	Debug((DEBUG_PROC, "- %s: opendir failure\n", __func__));
-	return (errno == ENOTDIR ? ENOTDIR : EPERM);
+    // dfd stays open for list_dir_details()
+    if ((dfd = dup(fd)) < 0 || !(dir = fdopendir(fd))) {
+	if (dfd > -1)
+	    close(dfd);
+	close(fd);
+	if (g)
+	    glob_free(g);
+	Debug((DEBUG_PROC, "- %s: fdopendir failure\n", __func__));
+	return EPERM;
     }
 
     RB_tree_delete(ctx->filelist);
-    ctx->filelist = RB_tree_new(NULL, free_payload);
+    ctx->filelist = RB_tree_new(compare_name, free_payload);
 
     while ((de = readdir(dir))) {
 	char *copy;
@@ -578,30 +598,37 @@ static int list_dir(struct context *ctx, char *dirname, char *filter)
 	    continue;
 
 	copy = Xstrdup(de->d_name);
-	RB_insert(ctx->filelist, copy);
-	Debug((DEBUG_PROC, "inserted %s\n", copy));
+	Debug((DEBUG_PROC, "inserting %s\n", copy));
+	if (!RB_insert(ctx->filelist, copy))
+	    free(copy);
     }
 
     if (g)
 	glob_free(g);
 
+    closedir(dir);
     if (RB_empty(ctx->filelist)) {
-	closedir(dir);
+	close(dfd);
 	Debug((DEBUG_PROC, "- %s: no files\n", __func__));
 	return ENOENT;
     }
-#ifdef WITH_DIRFD
-    ctx->dirfn = dup(dirfd(dir));
-    closedir(dir);
-#else				/* WITH_DIRFD */
-    closedir(dir);
-    ctx->dirfn = open(dirname, O_RDONLY);
-#endif				/* WITH_DIRFD */
+    ctx->dirfn = dfd;
 
     fcntl(ctx->dirfn, F_SETFD, FD_CLOEXEC);
 
     DebugOut(DEBUG_PROC);
     return 0;
+}
+
+static void list_dir_end(struct context *ctx)
+{
+    io_sched_pop(ctx->io, ctx);
+    RB_tree_delete(ctx->filelist);
+    ctx->filelist = NULL;
+    if (ctx->dirfn > -1)
+	close(ctx->dirfn);
+    ctx->dirfn = -1;
+    ctx->pst_valid = 0;
 }
 
 static void list_dir_details(struct context *ctx, int cur __attribute__((unused)))
@@ -624,11 +651,7 @@ static void list_dir_details(struct context *ctx, int cur __attribute__((unused)
     }
 
     if (ctx->dirfn < 0 || fchdir(ctx->dirfn)) {
-	RB_tree_delete(ctx->filelist);
-	ctx->filelist = NULL;
-	if (chdir("/")) {
-	    // FIXME
-	}
+	list_dir_end(ctx);
 	DebugOut(DEBUG_PROC);
 	return;
     }
@@ -667,12 +690,7 @@ static void list_dir_details(struct context *ctx, int cur __attribute__((unused)
 
     if (RB_empty(ctx->filelist)) {
 	Debug((DEBUG_PROC, "filelist empty\n"));
-	io_sched_pop(ctx->io, ctx);
-	RB_tree_delete(ctx->filelist);
-	ctx->filelist = NULL;
-	close(ctx->dirfn);
-	ctx->dirfn = -1;
-	ctx->pst_valid = 0;
+	list_dir_end(ctx);
     } else
 	io_sched_renew_proc(ctx->io, ctx, (void *) list_dir_details);
 

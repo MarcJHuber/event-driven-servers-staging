@@ -22,8 +22,11 @@ void control2socket(struct context *ctx, int cur)
 	cleanup_control(ctx, ctx->cfn);
     }
 #ifdef WITH_SSL
-    else if (ctx->ssl_c && !(i = io_SSL_write(ctx->ssl_c, b->buf + b->offset, b->length - b->offset, ctx->io, ctx->cfn, (void *) control2socket)))
-	cleanup_control(ctx, ctx->cfn);
+    else if (ctx->ssl_c && !(i = io_SSL_write(ctx->ssl_c, b->buf + b->offset, b->length - b->offset, ctx->io, ctx->cfn, (void *) control2socket))) {
+	/* a full socket: the same write again when the socket is writable */
+	if (!SSL_want_write(ctx->ssl_c))
+	    cleanup_control(ctx, ctx->cfn);
+    }
 #endif
     else if (
 #ifdef WITH_SSL

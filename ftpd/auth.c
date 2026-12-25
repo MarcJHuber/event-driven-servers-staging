@@ -19,7 +19,8 @@ static void set_out_c(struct context *ctx, int cur __attribute__((unused)))
 {
     Debug((DEBUG_PROC, "set_out_c(%d)\n", ctx->cfn));
     io_sched_pop(ctx->io, ctx);
-    if (ctx && ctx->cfn > -1)
+    /* other output can have sent the delayed reply already */
+    if (ctx->cfn > -1 && ctx->cbufo)
 	io_set_o(ctx->io, ctx->cfn);
 }
 
@@ -71,6 +72,7 @@ void auth_mavis(struct context *ctx, char *pass)
     }
 
     if (ctx->authfailures_max && ctx->authfailures >= ctx->authfailures_max) {
+	ctx->state = ST_conn;
 	ctx->authfailures++;
 	reply(ctx, MSG_530_Login_incorrect);
 	io_clr_o(ctx->io, ctx->cfn);
@@ -83,7 +85,9 @@ void auth_mavis(struct context *ctx, char *pass)
     avc = av_new((void *) auth_mavis_callback, (void *) ctx);
     av_set(avc, AV_A_TYPE, AV_V_TYPE_FTP);
 
-    if (ctx->vhost)
+    if (ctx->uservhost)
+	av_set(avc, AV_A_VHOST, ctx->uservhost);
+    else if (ctx->vhost)
 	av_set(avc, AV_A_VHOST, ctx->vhost);
     else if (ctx->hostname)
 	av_set(avc, AV_A_VHOST, ctx->hostname);
@@ -143,18 +147,16 @@ static void auth_mavis_sync(struct context *ctx, av_ctx * avc)
 	(ctx->gid = (gid_t) strtoul(t, NULL, 10)) && (cwd = av_get(avc, AV_A_HOME)) && (u = av_get(avc, AV_A_ROOT)) && (strlen(u) < sizeof(ctx->root)))
 	strcpy(ctx->root, u);
     else {
-	if (r) {
-	    char *er = av_get(avc, AV_A_USER_RESPONSE);
-	    ctx->state = ST_conn;
-	    ctx->authfailures++;
-	    if (er)
-		/* XXX ... this is obviously not LANG compliant */
-		replyf(ctx, "530 %s\r\n", er);
-	    else
-		reply(ctx, MSG_530_Login_incorrect);
-	    io_clr_o(ctx->io, ctx->cfn);
-	    io_sched_add(ctx->io, ctx, (void *) set_out_c, ctx->authfailures, 0);
-	}
+	char *er = av_get(avc, AV_A_USER_RESPONSE);
+	ctx->state = ST_conn;
+	ctx->authfailures++;
+	if (er)
+	    /* XXX ... this is obviously not LANG compliant */
+	    replyf(ctx, "530 %s\r\n", er);
+	else
+	    reply(ctx, MSG_530_Login_incorrect);
+	io_clr_o(ctx->io, ctx->cfn);
+	io_sched_add(ctx->io, ctx, (void *) set_out_c, ctx->authfailures, 0);
 	Debug((DEBUG_PROC, "- %s: incomplete or invalid\n", __func__));
 	av_free(avc);
 	return;
@@ -249,6 +251,12 @@ static void auth_mavis_sync(struct context *ctx, av_ctx * avc)
 	ctx->real = 1;
     else
 	strset(&ctx->email, av_get(avc, AV_A_EMAIL));
+
+    if (ctx->uservhost) {
+	Xfree(&ctx->vhost);
+	ctx->vhost = ctx->uservhost;
+	ctx->uservhost = NULL;
+    }
 
     ctx->state = ST_pass;
     ctx->filename[0] = 0;

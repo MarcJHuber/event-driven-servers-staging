@@ -44,7 +44,7 @@ void h_retr(struct context *ctx, char *arg)
 	    st2 = convstat(ctx, &st, t);
     }
 
-    if (!st2 && acl_binary_only(ctx, arg, t)) {
+    if ((!st1 || !st2) && S_ISREG(st.st_mode) && acl_binary_only(ctx, arg, t)) {
 	reply(ctx, MSG_504_no_ascii);
 	cleanup_data_reuse(ctx, ctx->dfn);
     } else if ((st1 && !st2) && ((ctx->conversion == CONV_GZ && acl_compression(ctx, arg, t))
@@ -52,7 +52,7 @@ void h_retr(struct context *ctx, char *arg)
 				 || (ctx->conversion == CONV_CRC && acl_checksum(ctx, arg, t)))) {
 	cleanup_data_reuse(ctx, ctx->dfn);
 	reply(ctx, MSG_550_No_such_file);
-    } else if ((!st1 || !st2) && S_ISREG(st.st_mode) && ((f = open(t, O_RDONLY | O_LARGEFILE)) > -1)) {
+    } else if ((!st1 || !st2) && S_ISREG(st.st_mode) && ((f = pickyopen(ctx, t, O_RDONLY | O_LARGEFILE, &st)) > -1)) {
 	fcntl(f, F_SETFD, FD_CLOEXEC);
 
 	if (ctx->dfn < 0)
@@ -87,6 +87,11 @@ void h_retr(struct context *ctx, char *arg)
 	if ((ctx->io_offset_end != -1)
 	    && (ctx->remaining > ctx->io_offset_end + 1))
 	    ctx->remaining = ctx->io_offset_end + 1;
+	if (ctx->conversion == CONV_MD5 || ctx->conversion == CONV_CRC) {
+	    if (ctx->io_offset > ctx->remaining)	// file2buffer() reads the whole file for the checksum record
+		ctx->io_offset = ctx->remaining;
+	} else if (ctx->io_offset >= ctx->remaining)
+	    ctx->io_offset = ctx->remaining = 0;	// a restart point at or after the end: no data, no file read
 	ctx->offset = 0;
 	ctx->bytecount = 0;
 	ctx->count_files++;

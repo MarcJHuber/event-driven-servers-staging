@@ -60,6 +60,7 @@ void checkcmd(struct context *ctx, char *cmd)
 
     Debug((DEBUG_COMMAND, "+ %s (%s)\n", __func__, cmd));
     strcpy(cpy, cmd);
+    ctx->regex_error = 0;
 
   try_site:
 
@@ -145,6 +146,9 @@ void checkcmd(struct context *ctx, char *cmd)
 	switch (res) {
 	case S_permit:
 	    res = (!ras[i]->negate || !ras[i]->permit) ? S_permit : S_deny;
+	    break;
+	case S_error:
+	    res = S_deny;
 	    break;
 	default:
 	    res = (ras[i]->negate && !ras[i]->permit) ? S_permit : S_deny;

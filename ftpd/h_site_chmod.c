@@ -14,8 +14,9 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 
 void h_site_chmod(struct context *ctx, char *arg)
 {
-    char *t;
+    char *t, *name;
     struct stat st;
+    int fd = -1;
     u_int mode;
     u_int mode_add = 0;
     u_int mode_del = 0;
@@ -115,13 +116,14 @@ void h_site_chmod(struct context *ctx, char *arg)
     if (!*arg)
 	reply(ctx, MSG_500_missing_filename);
     else if ((t = buildpath(ctx, arg)) &&
-	     !pickystat(ctx, &st, t) &&
-	     (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
-	     !chmod(t, numeric ? mode : ((st.st_mode & ~mode_del) | mode_add) | (st.st_mode & (S_ISDIR(st.st_mode)
-											       ? ctx->chmod_dirmask : ctx->chmod_filemask))))
+	     (fd = pickyat(ctx, t, PICKY_FOLLOW, &st, &name)) > -1 &&
+	     !picky_chmod(fd, name, numeric ? mode : ((st.st_mode & ~mode_del) | mode_add) | (st.st_mode & (S_ISDIR(st.st_mode)
+												      ? ctx->chmod_dirmask : ctx->chmod_filemask))))
 	reply(ctx, MSG_200_permissions_changed);
     else
 	reply(ctx, MSG_550_Permission_denied);
+    if (fd > -1)
+	close(fd);
 
     DebugOut(DEBUG_COMMAND);
 }

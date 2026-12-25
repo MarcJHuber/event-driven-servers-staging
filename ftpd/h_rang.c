@@ -19,7 +19,9 @@ void h_rang(struct context *ctx, char *arg)
 
     DebugIn(DEBUG_COMMAND);
 
-    if (ctx->use_ascii) {
+    if (ctx->transfer_in_progress)
+	reply(ctx, MSG_501_Transfer_in_progress);
+    else if (ctx->use_ascii) {
 	reply(ctx, MSG_452_Command_not_for_ascii);
     } else if (2 == sscanf(arg, "%llu %llu", &off_start, &off_end)) {
 	if (off_start == 1 && off_end == 0) {

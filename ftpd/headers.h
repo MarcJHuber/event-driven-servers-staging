@@ -57,6 +57,12 @@
 
 #ifdef WITH_PCRE2
 #include <pcre2.h>
+// a byte sequence that is not UTF-8 matches no pattern item; 10.34 and 10.35 can miss a caseless match with it
+#if PCRE2_MAJOR > 10 || (PCRE2_MAJOR == 10 && PCRE2_MINOR >= 36)
+#define FTPD_PCRE2_UTF (PCRE2_UTF | PCRE2_MATCH_INVALID_UTF)
+#else
+#define FTPD_PCRE2_UTF PCRE2_UTF
+#endif
 #endif
 
 #include <regex.h>
@@ -194,7 +200,7 @@ void acl_conf_readme(struct context *);
 int acl_binary_only(struct context *, char *, char *);
 int acl_compression(struct context *, char *, char *);
 int acl_checksum(struct context *, char *, char *);
-void acl_set_umask(struct context *, char *, char *);
+int acl_set_umask(struct context *, char *, char *);
 void acl_set_deflate_level(struct context *);
 void acl_check(struct context *, struct acl_rule *, char *, char *);
 enum token eval_ftp_acl(struct context *, struct ftp_acl *, char *, char *);
@@ -235,17 +241,20 @@ struct buffer *buffer_reply(struct buffer *, char *, size_t);
 char *parsepath(struct context *, char *);
 char *buildpath(struct context *, char *);
 
-int check_incoming(struct context *, char *, u_int);
+int is_incoming(struct context *, char *, struct stat *);
+int check_incoming(struct context *, char *, struct stat *, u_int);
 
 char *lookup_uid(struct context *, uid_t);
 char *lookup_gid(struct context *, gid_t);
 
 void auth_mavis(struct context *, char *);
 void readcmd(struct context *, int);
+void drop_input(struct context *);
 void cleanup(struct context *, int);
 void cleanup_data(struct context *, int);
 void cleanup_data_reuse(struct context *, int);
 void cleanup_control(struct context *, int);
+int cleanup_control_pending(struct context *);
 void cleanup_data_ssl_error(struct context *, int);
 void cleanup_control_ssl_error(struct context *, int);
 void cleanup_ident(struct context *, int);
@@ -276,7 +285,12 @@ int PCRE_exec(const char *, char *, size_t);
 
 int convstat(struct context *, struct stat *, char *);
 int pickystat(struct context *, struct stat *, char *);
-int pickystat_path(struct context *, struct stat *, char *);
+#define PICKY_FOLLOW	0	/* a permitted symlink as last component: its target */
+#define PICKY_NOFOLLOW	1	/* the last component itself, st describes its target */
+#define PICKY_PARENT	2	/* last component not checked, st describes its directory */
+int pickyat(struct context *, char *, int, struct stat *, char **);
+int pickyopen(struct context *, char *, int, struct stat *);
+int picky_chmod(int, char *, mode_t);
 
 void h_site_idle(struct context *, char *);
 void h_site_checkmethod(struct context *, char *);
@@ -355,6 +369,7 @@ void accept_data(struct context *, int);
 void connect_data(struct context *, int);
 void accept_control(struct context *, int);
 void buffer2socket(struct context *, int);
+void set_out_d(struct context *, int);
 void socket2buffer(struct context *, int);
 void file2buffer(struct context *, int);
 void buffer2file(struct context *, int);
@@ -464,6 +479,8 @@ struct context {
     struct buffer *dbuf;	/* buffer for data connection */
     struct buffer *cbufo;	/* outgoing buffer for control connection */
     struct buffer *cbufi;	/* incoming buffer for control connection */
+    size_t cbufi_parsed;	/* end of the parsed part of the command in cbufi */
+    char cbufi_lastchar;	/* last character of the parsed part */
     struct buffer *dbufi;	/* read-only data, ready for processing */
     char *ident_buf;		/* buffer for RFC1413 lookup */
     size_t ident_buflen;	/* internal data for RFC1413 lookup */
@@ -475,6 +492,7 @@ struct context {
     char *reverse;		/* reverse mapping of client IP */
 #endif
     char *vhost;		/* virtual host (HOST vhost/USER user@vhost */
+    char *uservhost;		/* virtual host of USER user@vhost until the login is complete */
     char root[PATH_MAX + 1];	/* virtual root directory */
     u_int rootlen;		/* length of root */
     dev_t root_dev;		/* device and ... */
@@ -539,6 +557,7 @@ struct context {
     u_int anonymous:1;
     u_int multiline_banners:1;
     u_int umask_set:1;
+    u_int regex_error:1;	/* an ACL regex match stopped with an error */
 #ifdef WITH_BZLIB
 #endif				/* WITH_BZLIB */
 #ifdef WITH_ZLIB
@@ -613,6 +632,7 @@ struct context {
 
 #ifdef WITH_ZLIB
     z_stream *zstream;
+    u_int zstream_inflate:1;
     u_int zcrc32;
     int deflate_level;
     u_int deflate_extra:1;

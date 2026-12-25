@@ -8,7 +8,6 @@
  */
 
 #include "headers.h"
-#include "misc/base64.h"
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
@@ -67,21 +66,15 @@ static void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 
 static void strrandom(char *s, int len)
 {
-    size_t i, bl = 4 * ((len + 2) / 3), tl = len + 8;
-    char *t = alloca(tl);
-    size_t j = sizeof(u_int) * bl;
-    size_t *b = alloca(j);
+    static const char c[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    int i;
 
-    for (i = 0; i < bl; i++)
-	b[i] = rand();
-
-    base64enc((char *) b, bl, t, &tl);
-
-    strncpy(s, t, len);
+    for (i = 0; i < len - 1; i++)
+	s[i] = c[rand() % (sizeof(c) - 1)];
     s[len - 1] = 0;
 }
 
-static int myopen(char *pathname, int flags, mode_t mode, int stou)
+static int myopen(int dirfd, char *pathname, int flags, mode_t mode, int stou)
 {
     if (stou) {
 	int fn, tries = 0;
@@ -91,7 +84,7 @@ static int myopen(char *pathname, int flags, mode_t mode, int stou)
 	    p -= 6;
 	    do {
 		strrandom(p, 6);
-		fn = open(pathname, flags, mode);
+		fn = openat(dirfd, pathname, flags, mode);
 		if (fn > -1)
 		    return fn;
 	    }
@@ -99,16 +92,16 @@ static int myopen(char *pathname, int flags, mode_t mode, int stou)
 	}
 	return -1;
     }
-    return open(pathname, flags, mode);
+    return openat(dirfd, pathname, flags, mode);
 }
 
 static void h_xstor(struct context *ctx, char *arg, int flags)
 {
-    char *t;
-    int f = -1;
+    char *t, *name;
+    int f = -1, dirfd = -1;
     struct stat st;
     int stou = 0;
-    char tbuf[PATH_MAX + 13];
+    char tbuf[] = "stou.XXXXXX";
 
     DebugIn(DEBUG_COMMAND);
 
@@ -137,11 +130,10 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
 
     if (!arg) {
 	stou = -1;
-	snprintf(tbuf, sizeof(tbuf), "%s/stou.XXXXXX", ctx->cwd);
 	arg = tbuf;
+    }
 
-	t = buildpath(ctx, arg);
-    } else if (acl_binary_only(ctx, arg, (t = buildpath(ctx, arg)))) {
+    if (acl_binary_only(ctx, arg, (t = buildpath(ctx, arg)))) {
 	reply(ctx, MSG_504_no_ascii);
 	cleanup_data_reuse(ctx, ctx->dfn);
 	DebugOut(DEBUG_COMMAND);
@@ -150,18 +142,27 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
 
     st.st_size = 0;
 
-    if (t)
-	acl_set_umask(ctx, arg, t);
+    if (t && acl_set_umask(ctx, arg, t))
+	t = NULL, errno = EACCES;
 
     if (ctx->anonymous || stou)
 	flags |= O_EXCL;
 
-    if (t && (!ctx->anonymous || check_incoming(ctx, t, 077)) &&
-	!pickystat_path(ctx, &st, t) &&
-	(stat(t, &st), (f = myopen(t, O_RDWR | O_CREAT | O_LARGEFILE | O_NOFOLLOW | flags, ctx->chmod_filemask | (0644 & ~ctx->umask), stou)) > -1)) {
+    if (t && (dirfd = pickyat(ctx, t, PICKY_PARENT, &st, &name)) > -1 &&
+	(!ctx->anonymous || check_incoming(ctx, t, &st, 077)) &&
+	(f = myopen(dirfd, name, O_RDWR | O_CREAT | O_LARGEFILE | O_NOFOLLOW | (flags & ~O_TRUNC), ctx->chmod_filemask | (0644 & ~ctx->umask), stou)) > -1) {
 
+	close(dirfd);
 	fcntl(f, F_SETFD, FD_CLOEXEC);
 
+	/* the size of the opened file before O_TRUNC */
+	if (fstat(f, &st) || ((flags & O_TRUNC) && ftruncate(f, 0))) {
+	    reply(ctx, MSG_550_Permission_denied);
+	    close(f);
+	    cleanup_data_reuse(ctx, ctx->dfn);
+	    DebugOut(DEBUG_COMMAND);
+	    return;
+	}
 	ctx->quota_filesize_before_stor = st.st_size;
 	ctx->quota_update_on_close = 1;
 
@@ -234,6 +235,8 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
 	    reply(ctx, MSG_451_unique_file_failure);
 	else
 	    reply(ctx, MSG_550_Permission_denied);
+	if (dirfd > -1)
+	    close(dirfd);
 	cleanup_data_reuse(ctx, ctx->dfn);
     }
 
@@ -250,7 +253,8 @@ void h_stor(struct context *ctx, char *arg)
 void h_stou(struct context *ctx, char *arg __attribute__((unused)))
 {
     DebugIn(DEBUG_COMMAND);
-    ctx->io_offset = 0;
+    if (!ctx->transfer_in_progress)
+	ctx->io_offset = 0;
     h_xstor(ctx, NULL, O_TRUNC);
     DebugOut(DEBUG_COMMAND);
 }
@@ -258,7 +262,8 @@ void h_stou(struct context *ctx, char *arg __attribute__((unused)))
 void h_appe(struct context *ctx, char *arg)
 {
     DebugIn(DEBUG_COMMAND);
-    ctx->io_offset = 0;
+    if (!ctx->transfer_in_progress)
+	ctx->io_offset = 0;
     h_xstor(ctx, arg, O_APPEND);
     DebugOut(DEBUG_COMMAND);
 }

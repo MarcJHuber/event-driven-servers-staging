@@ -14,15 +14,19 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 
 void h_rmd(struct context *ctx, char *arg)
 {
-    char *t;
+    char *t, *name;
     struct stat st;
+    int fd = -1;
 
     DebugIn(DEBUG_COMMAND);
 
-    if ((t = buildpath(ctx, arg)) && (strlen(t) > ctx->rootlen) && !pickystat(ctx, &st, t) && S_ISDIR(st.st_mode) && !rmdir(t))
+    if ((t = buildpath(ctx, arg)) && (strlen(t) > ctx->rootlen) && (fd = pickyat(ctx, t, PICKY_NOFOLLOW, &st, &name)) > -1
+	&& S_ISDIR(st.st_mode) && !unlinkat(fd, name, AT_REMOVEDIR))
 	reply(ctx, MSG_250_Directory_removed);
     else
 	reply(ctx, MSG_550_Permission_denied);
+    if (fd > -1)
+	close(fd);
 
     DebugOut(DEBUG_COMMAND);
 }

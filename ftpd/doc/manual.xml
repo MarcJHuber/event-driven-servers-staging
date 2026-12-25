@@ -739,6 +739,22 @@ timespec = example {
             expression)</para>
           </listitem>
         </itemizedlist>
+        <para>A regular expression match can stop with an error, for
+        example at the PCRE2 match limit. Then <command>ftpd</command> logs
+        the error, and the rule cannot decide. If this occurs when the
+        session starts (at the connection, the login or
+        <literal>REIN</literal>), the session ends with reply 421. A match
+        error in a <literal>readme</literal>, <literal>readme-once</literal>,
+        <literal>readme-notify</literal>, <literal>maintainer</literal>,
+        <literal>transmission-mode z</literal> or
+        <literal>deflate-level</literal> rule does not end the session:
+        these values decide no access, and the value is the one without a
+        match. If this
+        occurs in a <literal>binary-only</literal>,
+        <literal>auto-conversion</literal> or <literal>umask</literal> rule
+        of a command, the command is refused. With PCRE2 10.36 and later, a
+        byte sequence that is not valid UTF-8 matches no pattern item and
+        causes no error.</para>
         <para>For <literal>src</literal> and <literal>dst</literal> multiple
         definitions may be given within the same rule.</para>
         <para>Example:</para>
@@ -1037,7 +1053,8 @@ auto-conversion gzip acl may-compress = permit</screen>
               </entry>
               <entry nameend="3" namest="2">Rejects non-binary file transfers.
               Will also be evaluated for <literal>SIZE</literal> calculations
-              in ASCII mode.</entry>
+              in ASCII mode. If no rule matches, the default value
+              applies.</entry>
             </row>
             <row>
               <entry>
@@ -1644,6 +1661,13 @@ binary-only acl binary = permit</screen>
                     for non-anonymous users</para>
                   </listitem>
                 </itemizedlist>
+                <para>The daemon applies this check to each component of
+              a path below the session root, also to the components above
+              the current directory. On a system without
+              <literal>O_PATH</literal> (for example macOS, OpenBSD and
+              NetBSD), the session user must have search permission on each
+              directory of the path. On OpenBSD and NetBSD, the session user
+              must also have read permission on each directory.</para>
               </entry>
             </row>
             <row>
@@ -1870,12 +1894,22 @@ command = pass { acl not real = log permit }
       <literal>${n}</literal> for <literal>n</literal> &gt; 9) in
       <emphasis>replacement</emphasis> will be substituted by the
       corresponding match in <emphasis>perl-regex</emphasis>. This option is
-      available only if PCRE support is compiled in. Example:</para>
-      <screen xml:space="preserve">rewrite ^/ftp/mirror-(.*)$    /ftp/mirror/$1
-rewrite ^/tmp/test/(..)$      /tmp/test
-rewrite ^/tmp/test/../.*$     $0                     L
-rewrite ^/tmp/test/(..)(.*)   /tmp/gaga/${1}/${1}$2  L
-rewrite ^/tmp/test123         $0                     R</screen>
+      available only if PCRE support is compiled in.</para>
+      <para>The rules apply to the full path name, with the root directory
+      of the session. The first rule that matches applies. After a rule
+      with the flag <literal>N</literal>, the rules apply again to the new
+      path, at most 20 times; then the path is rejected. Put the regex and
+      the replacement in double quotes, and the flag on the same line. If a
+      regex does not compile,
+      <command>ftpd</command> stops with a configuration error. If a
+      substitution stops with an error, for example at the PCRE2 match
+      limit, <command>ftpd</command> logs the error and rejects the
+      path. Example:</para>
+      <screen xml:space="preserve">rewrite "^/ftp/mirror-(.*)$"    "/ftp/mirror/$1"
+rewrite "^/tmp/test/(..)$"      "/tmp/test"
+rewrite "^/tmp/test/../.*$"     "$0"                     L
+rewrite "^/tmp/test/(..)(.*)"   "/tmp/gaga/${1}/${1}$2"  L
+rewrite "^/tmp/test123"         "$0"                     R</screen>
     </section>
     <section>
       <title>TLS support</title>

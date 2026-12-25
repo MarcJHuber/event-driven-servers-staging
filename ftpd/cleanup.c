@@ -38,9 +38,22 @@ void cleanup_control_ssl_error(struct context *ctx, int cur)
     cleanup_control(ctx, cur);
 }
 
+#ifdef WITH_SSL
+/* an upload whose data connection ends before the TLS handshake got no data: it is not complete */
+static void ssl_upload_unfinished(struct context *ctx)
+{
+    if (ctx->ssl_d && !SSL_is_init_finished(ctx->ssl_d) && ctx->ffn > -1 && !ctx->outgoing_data) {
+	cleanup_file(ctx, ctx->ffn);
+	ftp_log(ctx, LOG_TRANSFER, "i");
+	reply(ctx, MSG_451_Transfer_incomplete);
+    }
+}
+#endif
+
 void cleanup_data_ssl_error(struct context *ctx, int cur)
 {
 #ifdef WITH_SSL
+    ssl_upload_unfinished(ctx);
     if (ctx->ssl_d) {
 	SSL_free(ctx->ssl_d);
 	ctx->ssl_d = NULL;
@@ -68,7 +81,9 @@ static void ssl_cleanup_control(struct context *ctx, int cur __attribute__((unus
 {
     Debug((DEBUG_PROC, "ssl_cleanup_control\n"));
 
-    if (io_SSL_shutdown(ctx->ssl_c, ctx->io, ctx->cfn, (void *) ssl_cleanup_control) < 0 && errno == EAGAIN)
+    /* no shutdown for a handshake that did not complete */
+    if (SSL_is_init_finished(ctx->ssl_c)
+	&& io_SSL_shutdown(ctx->ssl_c, ctx->io, ctx->cfn, (void *) ssl_cleanup_control) < 0 && errno == EAGAIN)
 	return;
 
     SSL_free(ctx->ssl_c);
@@ -80,7 +95,8 @@ static void ssl_cleanup_data(struct context *ctx, int cur __attribute__((unused)
 {
     Debug((DEBUG_PROC, "ssl_cleanup_data\n"));
 
-    if (io_SSL_shutdown(ctx->ssl_d, ctx->io, ctx->dfn, (void *) ssl_cleanup_data) < 0 && errno == EAGAIN)
+    if (SSL_is_init_finished(ctx->ssl_d)
+	&& io_SSL_shutdown(ctx->ssl_d, ctx->io, ctx->dfn, (void *) ssl_cleanup_data) < 0 && errno == EAGAIN)
 	return;
 
     SSL_free(ctx->ssl_d);
@@ -105,13 +121,23 @@ void cleanup_ident(struct context *ctx, int cur __attribute__((unused)))
     DebugOut(DEBUG_PROC);
 }
 
+/* the TLS shutdown of the session end waits for the socket */
+int cleanup_control_pending(struct context *ctx)
+{
+#ifdef WITH_SSL
+    return ctx->cfn > -1 && io_get_cb_i(ctx->io, ctx->cfn) == (void *) ssl_cleanup_control;
+#else
+    return 0;
+#endif
+}
+
 void cleanup_control(struct context *ctx, int cur __attribute__((unused)))
 {
     DebugIn(DEBUG_PROC);
 
     if (ctx->cfn > -1) {
 #ifdef WITH_SSL
-	if (io_get_cb_i(ctx->io, ctx->cfn) == (void *) ssl_cleanup_control) {
+	if (cleanup_control_pending(ctx)) {
 	    Debug((DEBUG_PROC, "- %s #C\n", __func__));
 	    return;
 	}
@@ -150,15 +176,39 @@ void cleanup_data_reuse(struct context *ctx, int cur __attribute__((unused)))
     ctx->estp_valid = 0;
     ctx->passive_transfer = 0;
     ctx->transfer_in_progress = 0;
+    ctx->ascii_in_buffer = 0;
+    ctx->buffer_filled = 0;
 }
+
+#ifdef WITH_ZLIB
+static void cleanup_zstream(struct context *ctx)
+{
+    if (ctx->zstream) {
+	if (ctx->zstream_inflate)
+	    inflateEnd(ctx->zstream);
+	else
+	    deflateEnd(ctx->zstream);
+	Xfree(&ctx->zstream);
+    }
+}
+#endif
 
 void cleanup_data(struct context *ctx, int cur __attribute__((unused)))
 {
+#ifdef WITH_SSL
+    ssl_upload_unfinished(ctx);
+#endif
     int ffn = ctx->ffn;
     int outgoing_data = ctx->outgoing_data;
 
     DebugIn(DEBUG_PROC | DEBUG_NET);
 
+#ifdef WITH_ZLIB
+    /* the stream of an aborted transfer must not continue in the next one */
+    cleanup_zstream(ctx);
+#endif
+    /* the shaping delay of this transfer must not start the output of the next one */
+    io_sched_del(ctx->io, ctx, (void *) set_out_d);
     ctx->estp = 0;
     ctx->estp_valid = 0;
     ctx->passive_transfer = 0;
@@ -290,15 +340,13 @@ static void cleanup_context(struct context *ctx, int cur __attribute__((unused))
     Xfree(&ctx->user);
     Xfree(&ctx->email);
     Xfree(&ctx->vhost);
+    Xfree(&ctx->uservhost);
     Xfree(&ctx->visited_dirs);
     if (ctx->auth_in_progress)
 	mavis_cancel(mcx, ctx);
 
 #ifdef WITH_ZLIB
-    if (ctx->zstream) {
-	deflateEnd(ctx->zstream);
-	Xfree(&ctx->zstream);
-    }
+    cleanup_zstream(ctx);
 #endif
 
     RB_tree_delete(ctx->filelist);

@@ -85,13 +85,12 @@ void file2control(struct context *ctx, char *arg, char *file)
 		i = open(path, O_RDONLY);
 	    }
 	} else {
-	    if (((pickystat(ctx, &st, path) || (i = open(path, O_RDONLY)) < 0)) && strstr(form, "%s")) {
+	    if ((i = pickyopen(ctx, path, O_RDONLY, &st)) < 0 && strstr(form, "%s")) {
 		if (sizeof(path) <= (size_t) snprintf(path, sizeof(path), form, "")) {
 		    DebugOut(DEBUG_PROC);
 		    return;
 		}
-		if (!pickystat(ctx, &st, path))
-		    i = open(path, O_RDONLY);
+		i = pickyopen(ctx, path, O_RDONLY, &st);
 	    }
 
 	    if (i > -1 && ctx->readme_notify) {

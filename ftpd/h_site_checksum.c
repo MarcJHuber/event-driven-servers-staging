@@ -181,12 +181,6 @@ static void checksum_start(struct context *ctx, char *arg)
 	    return;
 	}
 
-	if (ctx->ffn > -1) {
-	    reply(ctx, MSG_452_Command_not_during_transfers);
-	    DebugOut(DEBUG_COMMAND);
-	    return;
-	}
-
 	if (!((t = buildpath(ctx, arg)) && (!pickystat(ctx, &st, t)))) {
 	    reply(ctx, MSG_550_No_such_file_or_directory);
 	    DebugOut(DEBUG_COMMAND);
@@ -196,7 +190,7 @@ static void checksum_start(struct context *ctx, char *arg)
 
     if (!S_ISREG(st.st_mode))
 	reply(ctx, MSG_550_Not_plain_file);
-    else if ((ctx->ffn = open(t, O_RDONLY | O_LARGEFILE)) > -1) {
+    else if ((ctx->ffn = pickyopen(ctx, t, O_RDONLY | O_LARGEFILE, &st)) > -1) {
 	fcntl(ctx->ffn, F_SETFD, FD_CLOEXEC);
 	if (t != ctx->filename)
 	    strcpy(ctx->filename, t);
@@ -211,20 +205,37 @@ static void checksum_start(struct context *ctx, char *arg)
 
 	io_sched_add(ctx->io, ctx, (void *) getchecksum, 0, 0);
 	ctx->quota_update_on_close = 0;
-	ctx->offset = ctx->io_offset;
 	ctx->remaining = st.st_size;
 	if ((ctx->io_offset_end != -1)
 	    && (ctx->remaining > ctx->io_offset_end + 1))
 	    ctx->remaining = ctx->io_offset_end + 1;
+	if (ctx->io_offset >= ctx->remaining)
+	    ctx->io_offset = ctx->remaining, ctx->remaining = 0;	// a restart point at or after the end: no data, no file read
+	ctx->io_offset_start = ctx->io_offset;	// the reply range starts where the hash starts (also after REST)
+	ctx->offset = ctx->io_offset;
     } else
 	reply(ctx, MSG_550_No_such_file_or_directory);
 
     DebugOut(DEBUG_COMMAND);
 }
 
+/* the file is read through the data buffer, and the transfer keeps its offsets */
+static int checksum_busy(struct context *ctx)
+{
+    if (ctx->ffn > -1 || ctx->transfer_in_progress) {
+	reply(ctx, MSG_452_Command_not_during_transfers);
+	return -1;
+    }
+    return 0;
+}
+
 void h_site_checksum(struct context *ctx, char *arg)
 {
     DebugIn(DEBUG_COMMAND);
+    if (checksum_busy(ctx)) {
+	DebugOut(DEBUG_COMMAND);
+	return;
+    }
     ctx->md_hash = 0;
     ctx->io_offset = ctx->io_offset_start = 0;
     ctx->io_offset_end = -1;
@@ -235,6 +246,10 @@ void h_site_checksum(struct context *ctx, char *arg)
 void h_hash(struct context *ctx, char *arg)
 {
     DebugIn(DEBUG_COMMAND);
+    if (checksum_busy(ctx)) {
+	DebugOut(DEBUG_COMMAND);
+	return;
+    }
     ctx->md_hash = 1;
     checksum_start(ctx, arg);
     DebugOut(DEBUG_COMMAND);

@@ -15,7 +15,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 
 void do_accept_c(struct context *ctx, int cur)
 {
-    int r;
+    int r, res;
 
     DebugIn(DEBUG_NET);
 
@@ -24,16 +24,23 @@ void do_accept_c(struct context *ctx, int cur)
     io_clr_i(ctx->io, ctx->cfn);
     io_clr_o(ctx->io, ctx->cfn);
 
-    switch (SSL_accept(ctx->ssl_c)) {
+    switch ((res = SSL_accept(ctx->ssl_c))) {
     default:			/* not completed */
 	r = 0;
 	io_set_cb_i(ctx->io, ctx->cfn, (void *) do_accept_c);
 	io_set_cb_o(ctx->io, ctx->cfn, (void *) do_accept_c);
 
-	if (SSL_want_read(ctx->ssl_c))
+	/* SSL_want_read() stays set after the end of the connection: ask SSL_get_error() */
+	switch (SSL_get_error(ctx->ssl_c, res)) {
+	case SSL_ERROR_WANT_READ:
 	    io_set_i(ctx->io, cur), r++;
-	if (SSL_want_write(ctx->ssl_c))
+	    break;
+	case SSL_ERROR_WANT_WRITE:
 	    io_set_o(ctx->io, cur), r++;
+	    break;
+	default:
+	    ;
+	}
 
 	if (!r) {
 	    logmsg("SSL_accept(%s:%d): %s", __FILE__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
@@ -58,7 +65,7 @@ void do_accept_c(struct context *ctx, int cur)
 
 static void do_accept_d(struct context *ctx, int cur)
 {
-    int r;
+    int r, res, err;
     DebugIn(DEBUG_NET);
 
     io_sched_renew_proc(ctx->io, ctx, (void *) cleanup);
@@ -66,21 +73,24 @@ static void do_accept_d(struct context *ctx, int cur)
     io_clr_i(ctx->io, cur);
     io_clr_o(ctx->io, cur);
 
-    switch (SSL_accept(ctx->ssl_d)) {
+    switch ((res = SSL_accept(ctx->ssl_d))) {
     default:			/* not completed */
+	err = SSL_get_error(ctx->ssl_d, res);
 	Debug((DEBUG_NET, "SSL_get_error: %s\n", ERR_error_string(ERR_get_error(), NULL)));
 	r = 0;
 
 	io_set_cb_i(ctx->io, cur, (void *) do_accept_d);
 	io_set_cb_o(ctx->io, cur, (void *) do_accept_d);
 
-	if (SSL_want_read(ctx->ssl_d)) {
-	    io_set_i(ctx->io, cur);
-	    r++;
-	}
-	if (SSL_want_write(ctx->ssl_d)) {
-	    io_set_o(ctx->io, cur);
-	    r++;
+	switch (err) {
+	case SSL_ERROR_WANT_READ:
+	    io_set_i(ctx->io, cur), r++;
+	    break;
+	case SSL_ERROR_WANT_WRITE:
+	    io_set_o(ctx->io, cur), r++;
+	    break;
+	default:
+	    ;
 	}
 
 	if (!r) {
@@ -106,8 +116,17 @@ void sslify_c(struct context *ctx, int cur)
 {
     Debug((DEBUG_NET, "%s.\n", __func__));
     if (!ctx->ssl_c) {
-	if (ctx->cbufo && ctx->cbufo->length - ctx->cbufo->offset)
+	struct io_context *io = ctx->io;
+	/* the input is for the TLS handshake now; the handshake can end before parsecmd() returns */
+	io_clr_i(io, cur);
+	io_set_cb_i(io, cur, (void *) do_accept_c);
+	drop_input(ctx);
+	if (ctx->cbufo && ctx->cbufo->length - ctx->cbufo->offset) {
 	    control2socket(ctx, cur);
+	    /* a write error ends the session, and ctx can be gone */
+	    if (io_get_ctx(io, cur) != ctx)
+		return;
+	}
 	if (ctx->cbufo && ctx->cbufo->length - ctx->cbufo->offset)
 	    io_set_cb_o(ctx->io, cur, (void *) sslify_c);
 	else {
@@ -137,7 +156,11 @@ void sslify_d(struct context *ctx, int cur)
 	    SSL_copy_session_id(ctx->ssl_d, ctx->ssl_c);
 #endif
 	SSL_set_fd(ctx->ssl_d, ctx->dfn);
-	do_accept_d(ctx, cur);
+	/* the event loop calls do_accept_d(): a failure frees ctx, and the callers of sslify_d() use it */
+	io_set_cb_i(ctx->io, cur, (void *) do_accept_d);
+	io_set_cb_o(ctx->io, cur, (void *) do_accept_d);
+	io_clr_i(ctx->io, cur);
+	io_set_o(ctx->io, cur);
     }
 }
 
@@ -148,6 +171,8 @@ void h_auth(struct context *ctx, char *arg)
 	reply(ctx, MSG_500_AUTH_not_supported);
     else if (ctx->ssl_c)
 	reply(ctx, MSG_501_AUTH_SSL_already_active);
+    else if (ctx->auth_in_progress)	/* the answer to PASS goes out without TLS */
+	reply(ctx, MSG_503_Login_in_progress);
     else if (!strcasecmp(arg, "ssl")) {
 	ctx->protected_buffer_size = 0,	/* PBSZ 0 */
 	    ctx->use_tls_d = 1;	/* PROT P */

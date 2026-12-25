@@ -62,8 +62,8 @@ char *cook(struct context *ctx, char *format, char *direction, char *command, in
 		t += snprintf(t, (size_t) (tmax - t), "%d", ctx->count_files);
 		break;
 	    case 'H':
-		if (ctx->vhost) {
-		    t += snprintf(t, (size_t) (tmax - t), "%s", subst_delim(ctx->vhost, sub));
+		if (ctx->uservhost || ctx->vhost) {
+		    t += snprintf(t, (size_t) (tmax - t), "%s", subst_delim(ctx->uservhost ? ctx->uservhost : ctx->vhost, sub));
 		    break;
 		}
 	    case 'L':

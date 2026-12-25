@@ -50,6 +50,11 @@ static void getasciisize(struct context *ctx, int cur __attribute__((unused)))
     DebugOut(DEBUG_BUFFER);
 }
 
+static int ascii_size_exceeded(struct context *ctx, struct stat *st)
+{
+    return ctx->ascii_size_limit > -1 && ctx->ascii_size_limit < st->st_size;
+}
+
 void h_size(struct context *ctx, char *arg)
 {
     char *t;
@@ -57,7 +62,7 @@ void h_size(struct context *ctx, char *arg)
 
     DebugIn(DEBUG_COMMAND);
 
-    if (ctx->use_ascii && ctx->ffn > -1)
+    if (ctx->use_ascii && (ctx->ffn > -1 || ctx->transfer_in_progress))
 	reply(ctx, MSG_452_Command_not_during_transfers);
     else if (!((t = buildpath(ctx, arg)) && !pickystat(ctx, &st, t)))
 	reply(ctx, MSG_550_No_such_file_or_directory);
@@ -65,9 +70,17 @@ void h_size(struct context *ctx, char *arg)
 	reply(ctx, MSG_550_Not_plain_file);
     else if (ctx->use_ascii && acl_binary_only(ctx, arg, t))
 	reply(ctx, MSG_504_size_no_ascii);
-    else if (ctx->use_ascii && ctx->ascii_size_limit > -1 && ctx->ascii_size_limit < st.st_size)
+    else if (ctx->use_ascii && ascii_size_exceeded(ctx, &st))
 	reply(ctx, MSG_504_size_ascii_exceeded);
-    else if (ctx->use_ascii && ((ctx->ffn = open(t, O_RDONLY | O_LARGEFILE)) > -1)) {
+    else if (ctx->use_ascii && ((ctx->ffn = pickyopen(ctx, t, O_RDONLY | O_LARGEFILE, &st)) > -1)) {
+	if (ascii_size_exceeded(ctx, &st)) {
+	    // pickyopen() looks up the path again and can find a larger file
+	    close(ctx->ffn);
+	    ctx->ffn = -1;
+	    reply(ctx, MSG_504_size_ascii_exceeded);
+	    DebugOut(DEBUG_COMMAND);
+	    return;
+	}
 	fcntl(ctx->ffn, F_SETFD, FD_CLOEXEC);
 	ctx->iomode_fixed = 0;
 	io_sched_add(ctx->io, ctx, (void *) getasciisize, 0, 0);

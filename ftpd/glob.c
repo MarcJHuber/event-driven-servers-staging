@@ -25,11 +25,11 @@ struct glob_pattern {
 };
 
 #define is_set(A)	\
-	(pattern->set[(u_int) A >> 5] & (1 << ((u_int) A & 0x1F)))
+	(pattern->set[(u_char) (A) >> 5] & (1U << ((u_char) (A) & 0x1F)))
 #define do_clear(A)	\
-	pattern[i].set[(u_int) A >> 5] &= ~(1 << ((u_int) A & 0x1F))
+	pattern[i].set[(u_char) (A) >> 5] &= ~(1U << ((u_char) (A) & 0x1F))
 #define do_set(A)	\
-	pattern[i].set[(u_int) A >> 5] |= (1 << ((u_int) A & 0x1F))
+	pattern[i].set[(u_char) (A) >> 5] |= (1U << ((u_char) (A) & 0x1F))
 
 int glob_exec(struct glob_pattern *pattern, char *string)
 {
@@ -63,7 +63,7 @@ struct glob_pattern *glob_comp(char *string)
 {
     struct glob_pattern *pattern;
     int i = 0, negate = 0, in_range = 0;
-    char lastchar = 0;
+    u_char lastchar = 0;
     int expand_count = 0;
 
     if (!string)
@@ -102,7 +102,7 @@ struct glob_pattern *glob_comp(char *string)
 		    do_clear(*string);
 		else
 		    do_set(*string);
-		string++;
+		lastchar = *string++;
 	    }
 
 	    while (*string && *string != ']') {
@@ -114,10 +114,10 @@ struct glob_pattern *glob_comp(char *string)
 		    if (in_range) {
 			int j;
 			if (negate)
-			    for (j = lastchar; j <= *string; j++)
+			    for (j = lastchar; j <= (u_char) * string; j++)
 				do_clear(j);
 			else
-			    for (j = lastchar; j <= *string; j++)
+			    for (j = lastchar; j <= (u_char) * string; j++)
 				do_set(j);
 			in_range = 0;
 		    } else {
