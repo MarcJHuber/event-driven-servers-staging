@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 992b45eb5e65f5ec3bb34d18a5677d604d3213ce $
+   $Id: 00f31754e756b012e251c62a1c34f2287e6a6426 $
      __________________________________________________________
 
    Table of Contents
@@ -2259,12 +2259,21 @@ id = spawnd {
 
      * haproxy auto-detect = ( yes | no )
        Enable HAProxy protocol v2 auto-detection. Defaults to no.
+       The setting of the device that the peer address selects
+       applies. For a peer of no device, the setting of the realm
+       applies.
 
    In spawnd listen context,
 
      * haproxy = ( yes | no )
-       will will tell tac_plus-ng to auto-detect that a connection
-       is proxied via HAProxy protocol 2.
+       will tell tac_plus-ng that the connections come through a
+       proxy with HAProxy protocol 2.
+       tac_plus-ng takes the source address in the header from
+       each peer of this listener. This address selects the
+       device, its key, and the device address in the logs. Make
+       sure that only the proxy can connect to this listener, for
+       example with a firewall rule or a listen address that only
+       the proxy can reach.
        A suitable HAProxy configuration could look similar to:
 frontend tacplus
     bind *:49
