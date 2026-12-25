@@ -7584,6 +7584,7 @@ class EapSample(DaemonTestCase):
     """
 
     UDP = True
+    UDP_OPTIONS = "aaa.protocol = radius.udp"   # as in the sample
 
     @classmethod
     def democa_edits(cls):
@@ -7638,8 +7639,8 @@ class EapSample(DaemonTestCase):
                 # the skip decorators above only cover missing tools.
                 raise AssertionError("sample/democa failed:\n%s" % p.stdout.decode("utf-8", "replace"))
             cls.TEMPLATE = sample.template("sample/tac_plus-ng-eap.cfg", [
-                ("\tlisten { port = 1812 protocol = UDP }\n"
-                 "\tlisten { port = 1813 protocol = UDP flag = accounting }\n",
+                ("\tlisten { port = 1812 protocol = UDP aaa.protocol = radius.udp }\n"
+                 "\tlisten { port = 1813 protocol = UDP aaa.protocol = radius.udp flag = accounting }\n",
                  "\tlisten { address = $address port = $port }\n$spawnd"),
                 ("include = $CONFDIR/radius-dict.cfg", 'include = "%s"' % DICTIONARY),
                 ("\tdevice world {\n\t\taddress = ::/0\n\t\tradius.key = demo",

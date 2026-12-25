@@ -16,7 +16,7 @@
 
 id = spawnd {
 	background = no
-	listen { port = 4949 }
+	listen { port = 4949 aaa.protocol = tacacs.tcp }
 }
 
 id = tac_plus-ng {
