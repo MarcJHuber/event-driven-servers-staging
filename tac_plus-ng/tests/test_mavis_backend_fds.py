@@ -141,9 +141,15 @@ class BackendFds(DaemonTestCase):
                                  spawnd='\tpidfile = "%s"\n' % os.path.join(self.dir, "spawnd.pid"))
 
     BACKEND = BACKEND
-    # a syslog log with two destinations: the daemon opens a socket for each when it reads the configuration
+    # a syslog log with two destinations: the daemon opens a socket for each when it reads the configuration;
+    # 127.0.0.2 is a trusted proxy for the listener "proxy"
     POLICY = PERMIT + """
 	log syslog2 { destination = 127.0.0.1:9, 127.0.0.1:9 }
+	device proxy {
+		address = 127.0.0.2
+		key = tactest
+		haproxy auto-detect = yes
+	}
 """
 
     def listings(self):
@@ -228,7 +234,7 @@ class BackendFds(DaemonTestCase):
             self.wait_for_log(d)
             before = d.users(worker)
             start = time.monotonic()
-            with d.connect(listener="proxy"):
+            with d.connect(listener="proxy", source="127.0.0.2"):
                 # the worker counts the connection after scm_recv_msg() set close-on-exec
                 while d.users(worker) <= before:
                     self.assertLess(time.monotonic() - start, 1, "the worker did not get the connection")

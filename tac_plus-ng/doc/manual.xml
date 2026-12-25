@@ -2641,6 +2641,7 @@ tls psk key = 0123456789abcdef0123456789abcdef # hex</screen>
         <listitem>
           <para><literal>haproxy auto-detect =</literal> ( <literal>yes</literal> | <literal>no</literal> )</para>
           <para>Enable HAProxy protocol v2 auto-detection. Defaults to <literal>no</literal>. The setting of the device that the peer address selects applies. For a peer of no device, the setting of the realm applies.</para>
+          <para>A device with <literal>haproxy auto-detect = yes</literal> is a trusted proxy. A connection from a trusted proxy can start with a header. Then the source address in the header selects the device. A connection without a header is a connection of the trusted proxy itself. A listener with <literal>haproxy = yes</literal> takes connections from trusted proxies only (see below).</para>
         </listitem>
       </itemizedlist>
       <para>In <emphasis role="bold">spawnd listen</emphasis> context,</para>
@@ -2649,7 +2650,13 @@ tls psk key = 0123456789abcdef0123456789abcdef # hex</screen>
           <para><literal>haproxy =</literal> (
                 <literal>yes</literal> | <literal>no</literal> )</para>
           <para>will tell <emphasis role="bold">tac_plus-ng</emphasis> that the connections come through a proxy with HAProxy protocol 2.</para>
-          <para><emphasis role="bold">tac_plus-ng</emphasis> takes the source address in the header from each peer of this listener. This address selects the device, its key, and the device address in the logs. Make sure that only the proxy can connect to this listener, for example with a firewall rule or a listen address that only the proxy can reach.</para>
+          <para>A TCP listener with this option takes connections from trusted proxies only. A trusted proxy is a peer for which <literal>haproxy auto-detect = yes</literal> applies (see above): the setting of the device that the peer address selects in the realm of the listener, or the setting of that realm for a peer of no device. The source address in the header then selects the device, its key, and the device address in the logs. The peer of a Unix socket (a listener with <literal>path</literal>) is always a trusted proxy, because it has no address for a device.</para>
+          <para><emphasis role="bold">tac_plus-ng</emphasis> rejects the connection of each other peer, with or without a header. The log message of the reject has the address of the peer and the hint <literal>peer without haproxy auto-detect = yes</literal>. A connection log has the hint in <literal>${hint}</literal>. By default, no peer is a trusted proxy.</para>
+          <para>Upgrade step: earlier versions took the header from each peer of this listener. For each address that a proxy connects from, give the device of this address the setting <literal>haproxy auto-detect = yes</literal>. Use a device for the proxy address only: each peer that selects a device with the setting is a trusted proxy. Keep the proxy address out of <literal>aggregate</literal> rules. Do not add the first device to a realm without devices: then the devices of its parent realm no longer apply to that realm. For the HAProxy configuration below, the proxy connects from 127.0.0.1:</para>
+          <screen xml:space="preserve">device localhost {
+    address = 127.0.0.1
+    haproxy auto-detect = yes
+}</screen>
           <para>A suitable HAProxy configuration could look similar to:</para>
           <screen xml:space="preserve">frontend tacplus
     bind *:49
@@ -6730,7 +6737,12 @@ Router#</screen>
     listen { port = 49002 realm = customer2 haproxy = yes }
     ....
 }</screen>
-    <para>tac_plus-ng will then take the NAD IP from the HAProxy protocol v2 header.</para>
+    <para>tac_plus-ng will then take the NAD IP from the HAProxy protocol v2 header. The HAProxy instance of each realm must be a trusted proxy, else the listener rejects its connections (see the <literal>haproxy</literal> option of <emphasis role="bold">spawnd listen</emphasis>). For example, give it a device next to the devices of the customer:</para>
+    <screen xml:space="preserve">realm customer1 {
+    device lb1 { address = 192.0.2.10 haproxy auto-detect = yes }
+    device nads { address = 10.1.0.0/16 key = customer1key }
+    ...
+}</screen>
     <para>Otherwise, the "listen" directive can be limite to your locally defined VRFs:</para>
     <screen xml:space="preserve">id = spawnd {
     ...
