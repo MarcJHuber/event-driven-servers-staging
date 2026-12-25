@@ -742,6 +742,12 @@ struct tac_session {
 	};
     };
     struct {
+	struct eap_session *session;
+	u_char identifier;
+	char *identity;
+	size_t identity_len;
+    } eap;
+    struct {
 	BISTATE(nac_addr_valid);
 	BISTATE(flag_mavis_info);
 	BISTATE(flag_mavis_auth);
@@ -973,6 +979,7 @@ size_t rad_strip_user_name(tac_session *);
 size_t rad_eap_effective_payload_len(tac_session *, u_char);
 int rad_eap_reply_room(tac_session *, u_char, size_t, size_t, size_t *);
 int rad_eap_reply_fits(tac_session *, u_char, size_t, size_t);
+void eap_identity_authorize_final(tac_session *session, struct eap_session *es, u_char identifier);
 #endif
 
 int tac_exit(int) __attribute__((noreturn));
@@ -992,7 +999,7 @@ void authen(tac_session *, tac_pak_hdr *);
 void rad_authen(tac_session *);
 void authen_init(void);
 #ifdef WITH_SSL
-enum token eap_authorize(tac_session * session, char **resp, enum hint_enum * hint);
+void eap_authorize(tac_session * session);
 #endif
 #ifdef WITH_CRYPTO
 int rad_add_mppe_key(tac_session * session, const u_char * key, size_t key_len, u_char attribute);

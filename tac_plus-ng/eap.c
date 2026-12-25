@@ -897,21 +897,16 @@ static int eap_add_user_name(tac_session *session, const char *identity, size_t 
  * extraction failure or a denial send EAP-Failure in an Access-Reject.
  * rad_send_eap_reply() frees the tac_session, so do not touch it afterwards.
  */
-static enum token eap_identity_authorize(tac_session *session, struct eap_session *es,
+static void eap_identity_authorize(tac_session *session, struct eap_session *es,
 					 u_char identifier)
 {
-    enum hint_enum hint = hint_nosuchuser;
-    enum token res;
-    char *identity, *resp = NULL;
-    size_t identity_len;
-
     /* The documented policy requires the clientAuth EKU. OpenSSL's purpose
        check accepts a certificate without an EKU extension, so enforce the
        extension explicitly before any identity is used. */
     if (!eap_peer_cert_eku_ok(session, es)) {
 	es->flags |= EAP_F_FAILED;
 	eap_send_failure(session, es, identifier);
-	return S_deny;
+	return;
     }
     X509 *cert = SSL_get1_peer_certificate(es->ssl);
     if (cert) {
@@ -921,32 +916,40 @@ static enum token eap_identity_authorize(tac_session *session, struct eap_sessio
 	X509_free(cert);
     }
 
-    identity = eap_extract_identity(session, es);
-    if (!identity) {
+    session->eap.identity = eap_extract_identity(session, es);
+    if (!session->eap.identity) {
 	report(session, LOG_WARNING, ~0, "EAP: no usable client identity");
 	es->flags |= EAP_F_FAILED;
 	eap_send_failure(session, es, identifier);
-	return S_deny;
+	return;
     }
 
-    identity_len = strlen(identity);
-    str_set(&session->username, mem_strdup(session->mem, identity), 0);
+    session->eap.identity_len = strlen(session->eap.identity);
+    str_set(&session->username, mem_strdup(session->mem, session->eap.identity), 0);
     if (!session->username.txt) {
-	free(identity);
+	free(session->eap.identity);
 	report(session, LOG_ERR, ~0, "EAP: out of memory storing client identity");
 	es->flags |= EAP_F_FAILED;
 	eap_send_failure(session, es, identifier);
-	return S_deny;
+	return;
     }
 
-    res = eap_authorize(session, &resp, &hint);
-    if (res == S_permit && session->radius_data && session->radius_data->attr_dropped) {
+    session->eap.session = es;
+    session->eap.identifier = identifier;
+
+    eap_authorize(session);
+}
+
+void eap_identity_authorize_final(tac_session *session, struct eap_session *es,
+				  u_char identifier)
+{
+    if (session->mavisauth_res == S_permit && session->radius_data && session->radius_data->attr_dropped) {
 	/* The profile wanted an authorization attribute that does not fit
 	   the EAP Access-Accept. Do not send an Accept that silently drops
 	   it; fail closed like the other encoding failures. */
 	report(session, LOG_WARNING, ~0,
 	       "EAP: Access-Accept has no room for an authorization attribute");
-	free(identity);
+	free(session->eap.identity);
 	free(es->profile_attrs);
 	es->profile_attrs = NULL;
 	es->profile_attrs_len = 0;
@@ -954,9 +957,9 @@ static enum token eap_identity_authorize(tac_session *session, struct eap_sessio
 	    session->radius_data->data_len = 0;
 	es->flags |= EAP_F_FAILED;
 	eap_send_failure(session, es, identifier);
-	return S_deny;
+	return;
     }
-    if (res == S_permit) {
+    if (session->mavisauth_res == S_permit) {
 	/* Strip first, so the cached profile attrs and the MPPE room checks
 	   use the payload that rad_send_eap_reply() will actually send.
 	   A profile-set User-Name is removed too: RFC 2865 5.44 allows at
@@ -964,12 +967,12 @@ static enum token eap_identity_authorize(tac_session *session, struct eap_sessio
 	   rewritten session->username, is the one to send. */
 	rad_strip_eap_reply(session, RADIUS_CODE_ACCESS_ACCEPT);
 	rad_strip_user_name(session);
-	if (!eap_add_user_name(session, identity, identity_len)) {
+	if (!eap_add_user_name(session, session->eap.identity, session->eap.identity_len)) {
 	    /* RFC 3579 3 requires User-Name in an Access-Accept. Fail closed
 	       instead of sending an Accept without it. */
 	    report(session, LOG_WARNING, ~0,
 		   "EAP: Access-Accept has no room for User-Name");
-	    free(identity);
+	    free(session->eap.identity);
 	    free(es->profile_attrs);
 	    es->profile_attrs = NULL;
 	    es->profile_attrs_len = 0;
@@ -977,7 +980,7 @@ static enum token eap_identity_authorize(tac_session *session, struct eap_sessio
 		session->radius_data->data_len = 0;
 	    es->flags |= EAP_F_FAILED;
 	    eap_send_failure(session, es, identifier);
-	    return S_deny;
+	    return;
 	}
 	if (!eap_cache_profile_attrs(es, session)) {
 	    /* Without the snapshot, a retransmission would replay an
@@ -985,7 +988,7 @@ static enum token eap_identity_authorize(tac_session *session, struct eap_sessio
 	       closed instead of sending the first Accept. */
 	    report(session, LOG_WARNING, ~0,
 		   "EAP: out of memory caching Access-Accept profile attributes");
-	    free(identity);
+	    free(session->eap.identity);
 	    free(es->profile_attrs);
 	    es->profile_attrs = NULL;
 	    es->profile_attrs_len = 0;
@@ -993,14 +996,14 @@ static enum token eap_identity_authorize(tac_session *session, struct eap_sessio
 		session->radius_data->data_len = 0;
 	    es->flags |= EAP_F_FAILED;
 	    eap_send_failure(session, es, identifier);
-	    return S_deny;
+	    return;
 	}
 #ifdef WITH_CRYPTO
 	if (!eap_add_mppe(session, es)) {
 	    /* The profile AVPs must not ride on the Access-Reject: drop them
 	       from both the reply buffer and the replay cache, and start the
 	       failure reply from an empty attribute buffer. */
-	    free(identity);
+	    free(session->eap.identity);
 	    free(es->profile_attrs);
 	    es->profile_attrs = NULL;
 	    es->profile_attrs_len = 0;
@@ -1008,15 +1011,15 @@ static enum token eap_identity_authorize(tac_session *session, struct eap_sessio
 		session->radius_data->data_len = 0;
 	    es->flags |= EAP_F_FAILED;
 	    eap_send_failure(session, es, identifier);
-	    return S_deny;
+	    return;
 	}
 #endif
-	free(identity);
+	free(session->eap.identity);
 	eap_send_success(session, es, identifier);
-	return res;
+	return;
     }
 
-    free(identity);
+    free(session->eap.identity);
     rad_strip_eap_reply(session, RADIUS_CODE_ACCESS_REJECT);
     /* RFC 2865 5.44 lists Vendor-Specific as 0 in an Access-Reject. Drop
        the profile AVPs from this reply and free any snapshot, so neither
@@ -1028,7 +1031,6 @@ static enum token eap_identity_authorize(tac_session *session, struct eap_sessio
 	session->radius_data->data_len = 0;
     es->flags |= EAP_F_FAILED;
     eap_send_failure(session, es, identifier);
-    return res;
 }
 
 /* EAP-Response/Nak proposing EAP-TLS, for RADIUS role reversal (RFC 3579 2.6.2). */
