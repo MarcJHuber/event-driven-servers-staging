@@ -36,12 +36,25 @@
  *   fail-setegid: while it exists, setegid() fails with EIO (not a missing permission: mavis_ids_switch() refuses);
  *       if the file holds "K F", the next K calls pass and only the F calls after them fail; the hook writes the pid
  *       to "setegid-failed"
+ *   drain-poll: while it exists, the first poll() with no descriptor (the log drain of a worker that exits) creates
+ *       "in-drain" with the pid and the CLOCK_MONOTONIC time; the first text with "not written at exit" on stderr
+ *       creates "report-at" with the pid and the CLOCK_MONOTONIC time, and each such text replaces "report-last"
+ *   pause-drain: (with drain-poll) that first poll() creates "drain-paused" after "in-drain" and waits up to 60 s for
+ *       "drain-go"; then it removes "drain-paused" and calls poll()
+ *   short-write-log: the next write() to a regular file named connection.log writes at most 10 bytes; then the hook
+ *       moves the text of "short-write-log" (seconds) to "monotonic-offset": the deadline of the drain is over
+ *   enospc-log: the next write() to a regular file named connection.log fails with ENOSPC; the hook removes
+ *       "enospc-log"
+ *   pause-report: the next text with "not written at exit" on stderr creates "report-paused" and waits up to 60 s
+ *       for "report-go" (stdio does not call write() through the PLT: the hook takes the fprintf() family; it reads
+ *       the text only while "drain-poll" exists)
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,6 +101,16 @@ static int create(const char *dir, const char *name, const char *text, int keep)
     return published;
 }
 
+static void wait_for_go(const char *dir, const char *paused, const char *go)
+{
+    if (!create(dir, paused, "", 0))
+	return;
+    struct timespec ms = {.tv_nsec = 1000000 };
+    for (int i = 0; i < 60000 && !take(dir, go); i++)
+	nanosleep(&ms, NULL);
+    take(dir, paused);
+}
+
 static void hold_text(const char *dir, const char *text)
 {
     if (!create(dir, "paused", text, 0))	// the test waits for "paused" before it sends "go"
@@ -119,6 +142,7 @@ static int family(int fd)
 int connect(int fd, const struct sockaddr *sa, socklen_t len)
 {
     static int (*real)(int, const struct sockaddr *, socklen_t);
+    int caller_errno = errno;	// the probes below must not change it
     if (!real)
 	real = (int (*)(int, const struct sockaddr *, socklen_t)) dlsym(RTLD_NEXT, "connect");
     const char *dir = getenv("TACTEST_SPAWND_HOOK");
@@ -129,8 +153,10 @@ int connect(int fd, const struct sockaddr *sa, socklen_t len)
     if (!dir || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len) || type != SOCK_DGRAM
 	|| getsockname(fd, (struct sockaddr *) &local, &local_len) || local_len < sizeof(sa_family_t)
 	|| !(((struct sockaddr *) &local)->sa_family == AF_INET ? ((struct sockaddr_in *) &local)->sin_port
-	     : ((struct sockaddr_in6 *) &local)->sin6_port))
+	     : ((struct sockaddr_in6 *) &local)->sin6_port)) {
+	errno = caller_errno;
 	return real(fd, sa, len);
+    }
     char path[4096];
     snprintf(path, sizeof(path), "%s/fail", dir);
     if (!access(path, F_OK)) {
@@ -140,6 +166,7 @@ int connect(int fd, const struct sockaddr *sa, socklen_t len)
     }
     if (take(dir, "pause-before"))
 	hold(dir, fd);
+    errno = caller_errno;
     int result = real(fd, sa, len);
     int e = errno;
     if (take(dir, "pause-after"))
@@ -151,6 +178,7 @@ int connect(int fd, const struct sockaddr *sa, socklen_t len)
 ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 {
     static ssize_t (*real)(int, const struct msghdr *, int);
+    int caller_errno = errno;
     if (!real)
 	real = (ssize_t (*)(int, const struct msghdr *, int)) dlsym(RTLD_NEXT, "sendmsg");
     const char *dir = getenv("TACTEST_SPAWND_HOOK");
@@ -178,6 +206,7 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 	    }
 	}
     }
+    errno = caller_errno;
     return real(fd, msg, flags);
 }
 
@@ -232,13 +261,57 @@ static int cache_tmp_file(int fd)
 	&& (suffix == 32 || suffix == 8) && strspn(dash + 1, hex) == suffix;
 }
 
+// A regular file named connection.log
+static int connection_log(int fd)
+{
+    struct stat st;
+    char link[64], target[4096];
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode))
+	return 0;
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, target, sizeof(target) - 1);
+    return n > 15 && !memcmp(target + n - 15, "/connection.log", 15);
+}
+
 ssize_t write(int fd, const void *buf, size_t len)
 {
+    int caller_errno = errno;
     if (!real_write)		// a write before the constructor ran
 	write_hook_init();
     if (!real_write) {
 	errno = ENOSYS;
 	return -1;
+    }
+    if (*write_dir) {
+	char path[4096];
+	strcpy(path, write_dir);
+	strcat(path, "/enospc-log");
+	if (!access(path, F_OK) && connection_log(fd) && !unlink(path)) {
+	    errno = ENOSPC;
+	    return -1;
+	}
+    }
+    if (*write_dir && len > 10) {
+	char path[4096];
+	strcpy(path, write_dir);
+	strcat(path, "/short-write-log");
+	if (!access(path, F_OK) && connection_log(fd)) {
+	    char offset[32] = "";
+	    int f = open(path, O_RDONLY);
+	    if (f > -1) {
+		ssize_t l = read(f, offset, sizeof(offset) - 1);
+		offset[l > 0 ? l : 0] = 0;
+		close(f);
+	    }
+	    if (!unlink(path)) {
+		errno = caller_errno;
+		ssize_t result = real_write(fd, buf, 10);
+		int e = errno;
+		create(write_dir, "monotonic-offset", offset, 0);
+		errno = e;
+		return result;
+	    }
+	}
     }
     if (*write_dir) {
 	char path[4096];
@@ -259,9 +332,12 @@ ssize_t write(int fd, const void *buf, size_t len)
 	}
 	strcpy(path, write_dir);
 	strcat(path, "/fail-write-cache");
-	if (len > 1 && !access(path, F_OK) && cache_tmp_file(fd))
+	if (len > 1 && !access(path, F_OK) && cache_tmp_file(fd)) {
+	    errno = caller_errno;
 	    return real_write(fd, buf, len / 2);
+	}
     }
+    errno = caller_errno;
     return real_write(fd, buf, len);
 }
 
@@ -302,6 +378,7 @@ int clock_gettime(clockid_t id, struct timespec *ts)
 ssize_t sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *sa, socklen_t sa_len)
 {
     static ssize_t (*real)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
+    int caller_errno = errno;
     if (!real)
 	real = (ssize_t (*)(int, const void *, size_t, int, const struct sockaddr *, socklen_t)) dlsym(RTLD_NEXT, "sendto");
     const char *dir = getenv("TACTEST_SPAWND_HOOK");
@@ -316,6 +393,7 @@ ssize_t sendto(int fd, const void *buf, size_t len, int flags, const struct sock
 	    return -1;
 	}
     }
+    errno = caller_errno;
     return real(fd, buf, len, flags, sa, sa_len);
 }
 
@@ -522,4 +600,123 @@ int setegid(gid_t gid)
 	return -1;
     }
     return real(gid);
+}
+
+static int drain_armed(void)
+{
+    char path[4096];
+    if (!*write_dir)
+	return 0;
+    strcpy(path, write_dir);
+    strcat(path, "/drain-poll");
+    return !access(path, F_OK);
+}
+
+// keep: the first stamp stays; else each stamp replaces the last
+static void stamp(const char *name, int keep)
+{
+    char text[64];
+    struct timespec now;
+    syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &now);
+    snprintf(text, sizeof(text), "%d %lld.%09ld", (int) getpid(), (long long) now.tv_sec, now.tv_nsec);
+    create(write_dir, name, text, keep);
+}
+
+// A stderr text of the tac_plus-ng report() path: time the first and the last loss report, hold one if the test asks.
+// Keeps errno for "%m".
+static void check_stderr(FILE *f, const char *fmt, va_list ap)
+{
+    static int reported;
+    char text[4096], path[4096];
+    va_list copy;
+    int e = errno;
+    if (f != stderr || !drain_armed()) {
+	errno = e;
+	return;
+    }
+    va_copy(copy, ap);
+    vsnprintf(text, sizeof(text), fmt, copy);
+    va_end(copy);
+    if (strstr(text, "not written at exit")) {
+	if (!reported) {
+	    reported = 1;
+	    stamp("report-at", 1);
+	}
+	stamp("report-last", 0);
+	strcpy(path, write_dir);
+	strcat(path, "/pause-report");
+	if (!unlink(path))
+	    wait_for_go(write_dir, "report-paused", "report-go");
+    }
+    errno = e;
+}
+
+// Each entry forwards to its own libc function; the sanitizer runtimes call vfprintf() for the others
+int vfprintf(FILE *f, const char *fmt, va_list ap)
+{
+    static int (*real)(FILE *, const char *, va_list);
+    int e = errno;
+    if (!real)
+	real = (int (*)(FILE *, const char *, va_list)) dlsym(RTLD_NEXT, "vfprintf");
+    errno = e;
+    check_stderr(f, fmt, ap);
+    return real(f, fmt, ap);
+}
+
+int fprintf(FILE *f, const char *fmt, ...)
+{
+    static int (*real)(FILE *, const char *, va_list);
+    int e = errno;
+    if (!real)
+	real = (int (*)(FILE *, const char *, va_list)) dlsym(RTLD_NEXT, "vfprintf");
+    errno = e;
+    va_list ap;
+    va_start(ap, fmt);
+    check_stderr(f, fmt, ap);
+    int result = real(f, fmt, ap);
+    va_end(ap);
+    return result;
+}
+
+int __vfprintf_chk(FILE *f, int flag, const char *fmt, va_list ap)
+{
+    static int (*real)(FILE *, int, const char *, va_list);
+    int e = errno;
+    if (!real)
+	real = (int (*)(FILE *, int, const char *, va_list)) dlsym(RTLD_NEXT, "__vfprintf_chk");
+    errno = e;
+    check_stderr(f, fmt, ap);
+    return real(f, flag, fmt, ap);
+}
+
+int __fprintf_chk(FILE *f, int flag, const char *fmt, ...)
+{
+    static int (*real)(FILE *, int, const char *, va_list);
+    int e = errno;
+    if (!real)
+	real = (int (*)(FILE *, int, const char *, va_list)) dlsym(RTLD_NEXT, "__vfprintf_chk");
+    errno = e;
+    va_list ap;
+    va_start(ap, fmt);
+    check_stderr(f, fmt, ap);
+    int result = real(f, flag, fmt, ap);
+    va_end(ap);
+    return result;
+}
+
+int poll(struct pollfd *fds, nfds_t n, int timeout)
+{
+    static int (*real)(struct pollfd *, nfds_t, int);
+    int e = errno;
+    if (!real)
+	real = (int (*)(struct pollfd *, nfds_t, int)) dlsym(RTLD_NEXT, "poll");
+    static int waited;
+    if (!n && !waited && drain_armed()) {
+	waited = 1;
+	stamp("in-drain", 1);
+	if (take(write_dir, "pause-drain"))
+	    wait_for_go(write_dir, "drain-paused", "drain-go");
+    }
+    errno = e;
+    return real(fds, n, timeout);
 }
