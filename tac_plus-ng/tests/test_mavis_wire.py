@@ -17,8 +17,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from tactest import (LINUX, DaemonTestCase, Stub, Syslog, concurrently, detect, needs_loopback_net, needs_syslog,
-                     prefix, syslog_outside, tacacs)
+from tactest import (LINUX, DaemonTestCase, Stub, Syslog, concurrently, cpu_bound_connection, detect,
+                     needs_loopback_net, needs_syslog, prefix, syslog_outside, tacacs)
 from tactest.daemon import sanitizer_env, sanitizers
 import test_mavis
 from test_mavis import BACKEND, PERMIT, worker_leaks
@@ -1474,9 +1474,18 @@ class Blowfish:
 
 @needs_loopback_net
 class MalformedRemoteAnswer(DaemonTestCase):
-    """The remote module refuses a reply datagram that is not whole attribute lines, as external and external-mt do."""
+    """The remote module refuses a reply datagram that is not whole attribute lines, as external and external-mt do.
+
+    The module waits MODULE_TIMEOUT for a reply with a known serial, the client REPLY_WAIT: a reply after that wait
+    is not one that the module took at once. Under load, the first request of a daemon also waits for its worker.
+    """
 
     CONFIG = None
+    MODULE_TIMEOUT = 60
+    REPLY_WAIT = 30.0
+    # the old test required each reply within 3.5 s, and a FAIL reply has a 1 s delay without CPU time
+    CPU_BUDGET = 2.5
+    OFF_LINUX_WAIT = 3.5     # without CPU times, the wait of the old test
 
     def peer(self, last_line, result=b"ACK", first_line=b"", serial_line=None, key=None, block_end=None):
         """A MAVIS peer on UDP that answers first_line, result (None: no RESULT), TACMEMBER admins and last_line.
@@ -1525,7 +1534,7 @@ class MalformedRemoteAnswer(DaemonTestCase):
         return self.start_daemon(f"""
 	mavis module = remote {{
 		server {{ address = 127.0.0.1 port = {port} {blowfish} }}
-		timeout = 5
+		timeout = {self.MODULE_TIMEOUT}
 		tries = 1
 	}}
 """ + BACKEND + """
@@ -1536,21 +1545,28 @@ class MalformedRemoteAnswer(DaemonTestCase):
 	}
 """)
 
-    @staticmethod
-    def answer(d):
-        """The PAP status of alice and the seconds it took."""
-        with d.connect() as c:
+    def answer(self, d):
+        """The PAP status of alice, or "no reply" if the module did not take the reply before REPLY_WAIT.
+
+        The daemon must use less than CPU_BUDGET s of CPU time (cpu_bound_connection()). A reply after REPLY_WAIT
+        is "late reply" (also the FAIL of the module timeout); off Linux, after OFF_LINUX_WAIT.
+        """
+        budget = self.CPU_BUDGET if LINUX else self.OFF_LINUX_WAIT     # off Linux, budget is the wait
+        with cpu_bound_connection(d, budget=budget, timeout=self.REPLY_WAIT) as c:
             start = time.monotonic()
-            return c.pap("alice", "pw").status_name, time.monotonic() - start
+            try:
+                status = c.pap("alice", "pw").status_name
+            except TimeoutError:
+                return "no reply"
+            took = time.monotonic() - start
+        late = self.REPLY_WAIT if LINUX else self.OFF_LINUX_WAIT    # for the whole reply, not for each recv
+        return status if took < late else "late reply"
 
     def assert_answers(self, cases):
         """cases: (subtest name, daemon, status); the requests go at the same time."""
-        for (name, _, status), (got, seconds) in zip(cases, concurrently(lambda case: self.answer(case[1]), cases)):
+        for (name, _, status), got in zip(cases, concurrently(lambda case: self.answer(case[1]), cases)):
             with self.subTest(reply=name):
                 self.assertEqual(got, status)
-                # used or refused at once (a failed PAP waits 1 s); a reply without a known serial waits for the
-                # timeout (5 s)
-                self.assertLess(seconds, 3.5)
 
     def test_truncated_reply(self):
         other = b'1 "cn=other,dc=example"\n'
