@@ -1211,24 +1211,25 @@ void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_to
 
     if ((x = X509_get_subject_name(cert))) {
 	char *t = x509_name_oneline(mem, x);
-	if (t) {
+	if (t)
 	    str_set(&tls_data->tls_peer_cert_subject, t, 0);
-	    // normalize subject
-	    char *subj = mem_strdup(mem, (char *) tls_data->tls_peer_cert_subject.txt);
-	    for (char *l = subj; *l; l++)
-		*l = tolower((u_char) *l);
 
-	    // set cn
-	    char *cn = strstr(subj, "/cn=");
-	    if (cn) {
-		cn += 4;
-		char *e = strchr(cn, '/');
-		if (e)
-		    *e = 0;
-		str_set(&tls_data->tls_peer_cn, mem_strdup(mem, cn), 0);
-	    }
-	    mem_free(mem, &subj);
-        }
+	// the first CN attribute, as eap_cert_cn() reads it, in lower case; none with a control byte
+	int idx = X509_NAME_get_index_by_NID(x, NID_commonName, -1);
+	X509_NAME_ENTRY *entry = (idx < 0) ? NULL : X509_NAME_get_entry(x, idx);
+	ASN1_STRING *data = entry ? X509_NAME_ENTRY_get_data(entry) : NULL;
+	u_char *utf8 = NULL;
+	int utf8_len = data ? ASN1_STRING_to_UTF8(&utf8, data) : -1;
+	for (int i = 0; i < utf8_len; i++)
+	    if (utf8[i] < 0x20 || utf8[i] == 0x7f)
+		utf8_len = -1;
+	if (utf8_len > 0) {
+	    char *cn = mem_strndup(mem, utf8, (size_t) utf8_len);
+	    for (char *l = cn; *l; l++)
+		*l = tolower((u_char) *l);
+	    str_set(&tls_data->tls_peer_cn, cn, (size_t) utf8_len);
+	}
+	OPENSSL_free(utf8);
     }
 
     if ((x = X509_get_issuer_name(cert))) {
