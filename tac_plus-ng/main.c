@@ -2020,7 +2020,7 @@ static int check_rpk(struct context *ctx, tac_host *h)
 	struct fingerprint *fp = lookup_fingerprint(ctx);
 	if (fp) {
 	    ctx->host = fp->host;
-	    ctx->tls_data->fingerprint_matched = BISTATE_YES;
+	    ctx->fingerprint_matched = BISTATE_YES;
 	    return 1;
 	}
     }
