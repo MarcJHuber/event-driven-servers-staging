@@ -860,6 +860,12 @@ def cpu_seconds(pid):
     return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
 
+def cpu_ns(pid):
+    """The CPU time of a process in nanoseconds, from /proc/<pid>/schedstat (Linux); cpu_seconds() counts 10 ms ticks."""
+    with open("/proc/%d/schedstat" % pid) as f:
+        return int(f.read().split()[0])
+
+
 def alive(pid, starttime=None):
     """True unless the process is gone, a zombie, or a recycled PID."""
     st = proc_stat(pid)
