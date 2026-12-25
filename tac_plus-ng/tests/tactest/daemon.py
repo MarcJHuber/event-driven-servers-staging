@@ -53,8 +53,7 @@ import time
 from . import config, radius
 from .tacacs import Closed, Connection, ProtocolError
 
-EX_TEMPFAIL = 75        # spawnd: failed to bind any listener
-START_ATTEMPTS = 3
+EX_TEMPFAIL = 75        # spawnd at its start: a listener without "bind retry delay" did not bind
 READY_TIMEOUT = 30.0
 STOP_TIMEOUT = 5.0
 
@@ -880,7 +879,7 @@ class Daemon:
     def __init__(self, body="", name="daemon", key=config.KEY, address="127.0.0.1",
                  spawnd="", top="", template=config.BASE, suppressions=SUPPRESSIONS, udp=False, listen=None,
                  program="tac_plus-ng", debug=None, inherit=None, pass_fds=(), env=None, preexec_fn=None,
-                 coredump=True):
+                 coredump=True, stdin=subprocess.DEVNULL):
         """program: the daemon in sbin, tac_plus-ng or tac_plus (with template=config.TAC_PLUS).
 
         udp: also listen for RADIUS on a UDP port (udp_port) of the same address.
@@ -899,6 +898,8 @@ class Daemon:
 
         env: more environment variables for spawnd; preexec_fn: runs in the child before spawnd starts.
 
+        stdin: the standard input of spawnd, e.g. a listening socket as from inetd.
+
         coredump: add "coredump directory" (the scratch directory), which keeps spawnd and the workers dumpable.
         The crash detectors and many tests read /proc/<pid>/fd, which a process that is not dumpable hides.
         """
@@ -910,6 +911,7 @@ class Daemon:
         self.pass_fds = tuple(pass_fds)
         self.env = dict(env or {})
         self.preexec_fn = preexec_fn
+        self.stdin = stdin
         self.listen = dict(listen or {})
         self.ports = {}
         self.suppressions = suppressions
@@ -922,7 +924,7 @@ class Daemon:
         self.stderr_path = os.path.join(self.tmp, "stderr.log")
         self.proc = None
         self.port = None
-        self.exit_codes = []        # of failed start attempts
+        self.exit_code = None       # of a start that ended before spawnd accepted connections
         self.seen = {}              # pid -> starttime of every descendant ever seen
 
     # configuration
@@ -972,48 +974,42 @@ class Daemon:
     def pid(self):
         return self.proc.pid
 
-    def start(self, ports=()):
+    def start(self, may_exit=False):
         """Start the master and wait until it accepts connections.
 
-        A listener that can't bind makes spawnd exit with EX_TEMPFAIL; that
-        is the race "port taken between picking and binding", so retry on a
-        fresh port. Any other early exit is a failure.
+        An exit before that is a failure, unless may_exit: then start()
+        returns, and the test checks exit_code.
         """
-        ports = list(ports)
-        for _ in range(START_ATTEMPTS):
-            self.port = ports.pop(0) if ports else free_port(self.address)
-            taken = {self.port}     # the allocator can come back to a port of this start before spawnd binds it
-            if self.udp:
-                self.udp_port = self.inherit.getsockname()[1] if self.inherit else free_udp_port(self.address, taken)
-                taken.add(self.udp_port)
-            for name, options in self.listen.items():
-                udp = re.search(r"protocol\s*=\s*udp", options, re.I)
-                self.ports[name] = (free_udp_port if udp else free_port)(self.address, taken)
-                taken.add(self.ports[name])
-            self.write_config()
-            stderr = open(self.stderr_path, "ab")
-            argv = [binary(self.program)]
-            debug = self.debug or os.environ.get("TACTEST_DEBUG")
-            if debug:
-                argv += ["-d", str(debug), "-D"]
-            env = sanitizer_env(self.tmp, self.suppressions)
-            env.update(self.env)
-            fds = self.pass_fds
-            if self.inherit:
-                fds += (self.inherit.fileno(),)
-                env["SPAWND_LISTEN_FDS"] = str(self.inherit.fileno())
-            self.proc = subprocess.Popen(argv + ["-f", self.cfg], stderr=stderr, stdout=stderr,
-                                         stdin=subprocess.DEVNULL, pass_fds=fds, env=env,
-                                         preexec_fn=self.preexec_fn)
-            stderr.close()
-            code = self._wait_ready()
-            if code is None:
-                return self
-            self.exit_codes.append(code)
-            if code != EX_TEMPFAIL:
-                break
-        raise DaemonError("%s exited with code %s during startup (attempts: %s)\n%s"
-                          % (self.program, self.exit_codes[-1], self.exit_codes, self.stderr_tail()))
+        self.port = free_port(self.address)
+        taken = {self.port}     # the allocator can come back to a port of this start before spawnd binds it
+        if self.udp:
+            self.udp_port = self.inherit.getsockname()[1] if self.inherit else free_udp_port(self.address, taken)
+            taken.add(self.udp_port)
+        for name, options in self.listen.items():
+            udp = re.search(r"protocol\s*=\s*udp", options, re.I)
+            self.ports[name] = (free_udp_port if udp else free_port)(self.address, taken)
+            taken.add(self.ports[name])
+        self.write_config()
+        stderr = open(self.stderr_path, "ab")
+        argv = [binary(self.program)]
+        debug = self.debug or os.environ.get("TACTEST_DEBUG")
+        if debug:
+            argv += ["-d", str(debug), "-D"]
+        env = sanitizer_env(self.tmp, self.suppressions)
+        env.update(self.env)
+        fds = self.pass_fds
+        if self.inherit:
+            fds += (self.inherit.fileno(),)
+            env["SPAWND_LISTEN_FDS"] = str(self.inherit.fileno())
+        self.proc = subprocess.Popen(argv + ["-f", self.cfg], stderr=stderr, stdout=stderr,
+                                     stdin=self.stdin, pass_fds=fds, env=env,
+                                     preexec_fn=self.preexec_fn)
+        stderr.close()
+        self.exit_code = self._wait_ready()
+        if self.exit_code is None or may_exit:
+            return self
+        raise DaemonError("%s exited with code %s during startup\n%s"
+                          % (self.program, self.exit_code, self.stderr_tail()))
 
     def _wait_ready(self):
         deadline = time.monotonic() + READY_TIMEOUT

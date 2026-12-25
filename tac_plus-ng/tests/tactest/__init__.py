@@ -468,7 +468,7 @@ class DaemonTestCase(unittest.TestCase):
         self.baseline = detect.Baseline(self.daemon, since=type(self)._last)
         type(self)._last = self.baseline
 
-    def start_daemon(self, body="", check=True, ports=(), **kw):
+    def start_daemon(self, body="", check=True, **kw):
         """Start a daemon for this test only; stopped and checked when the test ends.
 
         check=False skips the crash detectors (a test that breaks the
@@ -482,7 +482,7 @@ class DaemonTestCase(unittest.TestCase):
         d.baseline = None
         self._scratch.append(d)
         self.addCleanup(self._finish_daemon, d, check)
-        d.start(ports)
+        d.start()
         if check:
             d.baseline = detect.Baseline(d)
         return d

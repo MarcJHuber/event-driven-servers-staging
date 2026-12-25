@@ -38,6 +38,7 @@ import errno
 import glob
 import io
 import os
+import re
 import resource
 import select
 import shlex
@@ -141,9 +142,9 @@ def suppressions(path=SUPPRESSIONS):
 class Harness(DaemonTestCase):
     CONFIG = None       # every test starts and breaks its own daemon
 
-    def start(self, body=POLICY, ports=(), **kw):
+    def start(self, body=POLICY, **kw):
         """A daemon this test is about to break: no crash detectors at the end, but no leftovers either."""
-        d = self.start_daemon(body, check=False, ports=ports, **kw)
+        d = self.start_daemon(body, check=False, **kw)
         with d.connect() as c:          # make sure a worker serves this daemon
             self.assertTrue(c.pap("alice", "alicepw").ok)
         return d
@@ -319,16 +320,6 @@ class Harness(DaemonTestCase):
         survivors = [p for p, s in procs.items() if detect.alive(p, s)]
         self.assertEqual(survivors, [])
 
-    def test_harness_retries_port_on_exit_75(self):
-        """spawnd exits with EX_TEMPFAIL if it can't bind; start() then picks a new port."""
-        with socket.socket() as busy:
-            busy.bind(("127.0.0.1", 0))
-            busy.listen(1)
-            taken = busy.getsockname()[1]
-            d = self.start(ports=[taken])
-        self.assertEqual(d.exit_codes, [75])
-        self.assertNotEqual(d.port, taken)
-
     def test_harness_reload_waits_for_new_generation(self):
         d = self.start()
         d.reload(POLICY.replace("alicepw", "newpw"))
@@ -468,7 +459,45 @@ class ListenerPorts(DaemonTestCase):
                     s.bind(("127.0.0.1", port))
             with mock.patch.object(daemon, "_allocator", lambda: allocator):
                 d = self.start_daemon(POLICY, udp=True, listen={"a": ""})
-        self.assertEqual((d.port, d.udp_port, d.ports["a"], d.exit_codes), (block[0], block[4], block[1], []))
+        self.assertEqual((d.port, d.udp_port, d.ports["a"], d.exit_code), (block[0], block[4], block[1], None))
+
+    def unbound_only(self):
+        """The template with its listener on an address that is not local (EADDRNOTAVAIL).
+
+        spawnd binds all listeners before it exits: no listener may bind, or the readiness check can see it first.
+        """
+        if daemon.local_address("192.0.2.1"):    # an address of the host, or ip_nonlocal_bind
+            self.skipTest("192.0.2.1 can bind on this host")
+        first = "\tlisten { address = $address port = $port }\n"
+        self.assertIn(first, config.BASE)
+        return config.BASE.replace(first, "\tlisten { address = 192.0.2.1 port = $port }\n")
+
+    def test_may_exit(self):
+        """may_exit: start() returns a spawnd that exited at its start, with its exit code."""
+        d = Daemon(POLICY, name=self.id().split(".")[-1], template=self.unbound_only())
+        self._scratch.append(d)
+        self.addCleanup(self._finish_daemon, d, False)
+        d.start(may_exit=True)
+        self.assertEqual((d.proc.returncode, d.exit_code), (daemon.EX_TEMPFAIL, daemon.EX_TEMPFAIL))
+
+    def test_exit_at_the_start_fails(self):
+        """Without may_exit, an exit at the start is a DaemonError with the bind error of one start, and exit_code has the code."""
+        with self.assertRaisesRegex(daemon.DaemonError, "exited with code %d during startup" % daemon.EX_TEMPFAIL) as e:
+            self.start_daemon(POLICY, template=self.unbound_only())
+        d = self._scratch[-1]
+        self.assertEqual(d.exit_code, daemon.EX_TEMPFAIL)
+        with open(d.stderr_path, errors="replace") as f:
+            binds = re.findall(r"bind to \[192\.0\.2\.1\]:\d+ failed: .*", f.read())
+        self.assertEqual(len(binds), 1, binds)     # one start of spawnd
+        self.assertIn(binds[0], str(e.exception))
+
+    @unittest.skipUnless(LINUX, "reads /proc/<pid>/fd")
+    def test_stdin_goes_to_spawnd(self):
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        d = self.start_daemon(POLICY, stdin=r)
+        self.assertEqual(os.stat("/proc/%d/fd/0" % d.pid).st_ino, os.fstat(r).st_ino)
 
 
 class TestPorts(unittest.TestCase):
