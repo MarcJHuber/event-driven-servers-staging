@@ -584,7 +584,7 @@ LimitCORE=0</screen>
               </literal>
                 <emphasis>n</emphasis>
               </para>
-              <para>A LRU limit can be set to prioritize new connections. If adding a connection exceeds a total of <emphasis>n</emphasis> connections then the least recently used connection will be closed. Set this somewhat lower than the <literal>users max</literal> parameter in the <emphasis>spawnd</emphasis> section to have any impact.</para>
+              <para>A LRU limit can be set to prioritize new connections. If adding a connection exceeds a total of <emphasis>n</emphasis> connections then the least recently used connection will be closed. Set this somewhat lower than the <literal>users max</literal> parameter in the <emphasis>spawnd</emphasis> section to have any impact. A new RADIUS/UDP client closes a connection only at its first request that passes the checks that apply to it: a known device, an allowed protocol, and the RADIUS key checks. An Access-Request must have a correct Message-Authenticator, unless <literal>bug compatibility</literal> includes 32 (see its exceptions) or tac_plus-ng is built without OpenSSL. An Accounting-Request needs no Message-Authenticator, but its Request Authenticator must agree with a RADIUS key of the device. The source address of a datagram does not prove who sent it.</para>
               <para>Default: unset</para>
             </listitem>
             <listitem>
