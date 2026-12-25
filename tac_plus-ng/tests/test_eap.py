@@ -1828,6 +1828,7 @@ class EapFullOutputQueue(EapTlsTestCase):
     """
 
     POLICY = EAP_REPORT_POLICY
+    STRESS = 30.0   # the worker reads slowly under load: the requests go out until the daemon closes the connection
 
     @unittest.skipUnless(LINUX, "relies on Linux TCP receive-buffer behaviour")
     def test_full_output_queue_closes_the_connection(self):
@@ -1844,7 +1845,7 @@ class EapFullOutputQueue(EapTlsTestCase):
         sock.bind(("127.0.0.6", 0))
         sock.connect(self.daemon.addr)
         c = radius.Client(self.daemon.addr, "radsecret", tcp=True, sock=sock,
-                          timeout=10)
+                          timeout=self.STRESS)
         self.addCleanup(c.close)
 
         eap = radius.eap_packet(radius.EAP_RESPONSE, 1,
@@ -1854,28 +1855,43 @@ class EapFullOutputQueue(EapTlsTestCase):
         request = radius.Packet(radius.ACCESS_REQUEST, attributes=attrs)
         data = request.encode("radsecret", message_authenticator=True)
 
-        closed = False
-        try:
-            for _ in range(1000):
-                c.send_raw(data)
-        except (BrokenPipeError, ConnectionResetError):
-            closed = True
-        except socket.timeout:
-            pass
+        offset = self.baseline.logs.get("report", 0) if self.baseline else 0
 
-        # No reply was read during the stress; drain what the daemon sent
-        # and require EOF or a reset, i.e. the daemon closed the connection.
-        if not closed:
+        def queue_full():
+            return "output queue full" in self.daemon.read_log("report", offset)
+
+        # the send buffer of the daemon can hold many replies: send until the queue is full or the daemon closes
+        closed = False
+        deadline = time.monotonic() + self.STRESS
+        while not closed and not queue_full():
+            left = deadline - time.monotonic()
+            if left <= 0:  # at the end of the budget the checks below decide
+                break
+            c.sock.settimeout(left)
             try:
-                while c.sock.recv(65536):
-                    pass
+                c.send_raw(data * 100)
+            except (BrokenPipeError, ConnectionResetError):
                 closed = True
+            except socket.timeout:
+                break
+
+        # The client reads no reply before the report line: a reply read
+        # makes room, and the output queue would not fill.
+        self.wait_log("report", "output queue full", timeout=max(0.0, deadline - time.monotonic()))
+        # require EOF or a reset, i.e. the daemon closed the connection
+        if not closed:
+            end = time.monotonic() + 10.0  # the daemon closes at the log line: this only bounds the run time
+            try:
+                while time.monotonic() < end:
+                    c.sock.settimeout(max(0.001, end - time.monotonic()))
+                    if not c.sock.recv(65536):
+                        closed = True
+                        break
             except ConnectionResetError:
                 closed = True
             except socket.timeout:
                 pass
         self.assertTrue(closed, "the daemon kept the connection open after a full output queue")
-        self.wait_log("report", "output queue full")
 
 
 class EapStart(EapTlsTestCase):
