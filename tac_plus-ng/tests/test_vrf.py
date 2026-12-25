@@ -19,6 +19,7 @@ import time
 import unittest
 
 from tactest import LINUX, SOURCE, DaemonTestCase, dns, features, radius, tacacs
+from tactest.daemon import EX_TEMPFAIL, DaemonError
 
 NETNS = "TACTEST_NETNS"
 REQUIRE = "TACTEST_REQUIRE_VRF"
@@ -258,10 +259,13 @@ PLAIN = """
 
 
 class VrfListenerUnknownVrf(VrfTestCase):
-    """A listener whose VRF does not exist is not bound: it does not take the clients of the default VRF."""
+    """A listener whose VRF does not exist is not bound: it does not take the clients of the default VRF.
+
+    With "bind retry delay", spawnd starts and runs on with the other listeners.
+    """
 
     SPAWND = """
-	listen { address = 10.10.10.1 port = 49 vrf = vrf-none }
+	listen { address = 10.10.10.1 port = 49 vrf = vrf-none bind retry delay = 60 }
 	listen { address = 10.10.10.1 port = 50 vrf = vrf-blue }
 """
     CONFIG = REALMS + PLAIN
@@ -273,6 +277,22 @@ class VrfListenerUnknownVrf(VrfTestCase):
     def test_the_other_listeners_work(self):
         c = self.connect_vrf(50, "bluekey", device=VRF)
         self.assertEqual(c.pap("alice", "bluepw").status_name, "PASS")
+
+
+class VrfListenerUnknownVrfAtTheStart(VrfTestCase):
+    """At its start, spawnd exits if a listener without "bind retry delay" has a VRF that does not exist."""
+
+    CONFIG = None
+
+    def test_spawnd_exits(self):
+        with self.assertRaises(DaemonError) as e:
+            self.start_daemon(REALMS + PLAIN, address=ADDRESS,
+                              spawnd="\tlisten { address = 10.10.10.1 port = 49 vrf = vrf-none }\n")
+        self.assertIn("exited with code %d" % EX_TEMPFAIL, str(e.exception))
+        d = self._scratch[-1]
+        self.assertEqual(set(d.exit_codes), {EX_TEMPFAIL})
+        with open(d.stderr_path, errors="replace") as f:
+            self.assertIn('listener [10.10.10.1]:49 is not bound and has no "bind retry delay". Exiting.\n', f.read())
 
 
 class VrfListenerLateVrf(VrfTestCase):
@@ -513,8 +533,9 @@ class DnsServersUnknownVrf(DnsTestCase):
 
 def load_tests(loader, tests, pattern):
     """The VRF tests only in the namespace; outside it, the test that runs the selected ones there."""
-    classes = [VrfListener, VrfUdpListener, VrfListenerUnknownVrf, VrfListenerLateVrf, L3mdevAccept, DnsServersVrf,
-               DnsServersVrfChildRealm, DnsServersVrfChildRealmDevice, DnsServersVrfTwice, DnsServersUnknownVrf]
+    classes = [VrfListener, VrfUdpListener, VrfListenerUnknownVrf, VrfListenerUnknownVrfAtTheStart, VrfListenerLateVrf,
+               L3mdevAccept, DnsServersVrf, DnsServersVrfChildRealm, DnsServersVrfChildRealmDevice, DnsServersVrfTwice,
+               DnsServersUnknownVrf]
     if os.environ.get(NETNS):
         return unittest.TestSuite(loader.loadTestsFromTestCase(cls) for cls in classes)
     test = Namespace("test_vrf_tests_in_a_network_namespace")
