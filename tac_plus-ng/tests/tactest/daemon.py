@@ -765,7 +765,15 @@ def unix_diag_missing():
 def socket_inodes(pid):
     """Inodes of the sockets among the open fds of pid."""
     out = set()
-    for fd in os.listdir("/proc/%d/fd" % pid):
+    try:
+        fds = os.listdir("/proc/%d/fd" % pid)
+    except FileNotFoundError:   # pid is gone
+        return out
+    except PermissionError:     # as in tcp_fds()
+        if exiting(pid):
+            return out
+        raise
+    for fd in fds:
         try:
             target = os.readlink("/proc/%d/fd/%s" % (pid, fd))
         except FileNotFoundError:   # the fd closed after the list
@@ -779,14 +787,19 @@ def socket_inodes(pid):
     return out
 
 
-def spawnd_queue(master, worker):
-    """Bytes that spawnd (the master) sent to worker and the worker did not read yet (Linux)."""
+def spawnd_socket(master, worker):
+    """(inode, receive queue) of the Unix socket of worker to spawnd (the master) (Linux)."""
     peers = socket_inodes(master)
     for inode in socket_inodes(worker):
         found = unix_socket(inode)
         if found and found[0] in peers:
-            return found[1]
+            return inode, found[1]
     raise DaemonError("worker %d has no Unix socket to spawnd %d" % (worker, master))
+
+
+def spawnd_queue(master, worker):
+    """Bytes that spawnd (the master) sent to worker and the worker did not read yet (Linux)."""
+    return spawnd_socket(master, worker)[1]
 
 
 def connections(pid):
