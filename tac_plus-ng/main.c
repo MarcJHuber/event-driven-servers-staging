@@ -3067,13 +3067,15 @@ static void accept_control_check_tls(struct context *ctx, int cur __attribute__(
 		    identity_len = 0;
 	    if (identity_len) {
 		ctx->mavis_tried = 0;
+		if (!ctx->tls_data)
+		    ctx->tls_data = mem_alloc(ctx->mem, sizeof(struct tls_data));
 		str_set(&ctx->tls_data->tls_psk_identity, mem_strndup(ctx->mem, (u_char *) identity, identity_len), identity_len);
 		ctx->use_tls_psk = BISTATE_YES;
 	    }
 	}
     }
 
-    if (ctx->tls_data->tls_psk_identity.len) {
+    if (ctx->tls_data && ctx->tls_data->tls_psk_identity.len) {
 	io_clr_i(ctx->io, ctx->sock);
 	complete_host_mavis_tls_psk(ctx);
     } else
@@ -3165,7 +3167,8 @@ static void accept_control_check_tls_final(struct context *ctx)
 	}
 
 	if (ctx->tls) {
-	    ctx->tls_data = mem_alloc(ctx->mem, sizeof(struct tls_data));
+	    if (!ctx->tls_data)
+		ctx->tls_data = mem_alloc(ctx->mem, sizeof(struct tls_data));
 	    SSL_set_app_data(ctx->tls, ctx);
 	    int ver = 0, max = 0;
 	    if (ctx->udp) {
