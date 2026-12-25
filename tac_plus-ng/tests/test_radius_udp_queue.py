@@ -20,10 +20,10 @@ import unittest.mock
 
 from tactest import (LINUX, DaemonTestCase, features, needs_loopback_net, needs_udp_diag, needs_unix_diag, needs_wchan,
                      radius, tls, wchan)
-from tactest.daemon import (cpu_seconds, free_udp_port, proc_stat, sanitizers, sigstop, udp_queues_by_inode,
-                            udp_sockets, unix_socket)
+from tactest.daemon import (READY_TIMEOUT, cpu_seconds, free_udp_port, proc_stat, sanitizers, sigstop,
+                            udp_queues_by_inode, udp_sockets, unix_socket)
 import test_tls
-from test_process import epoll_set
+from test_process import epoll_set, wait_for
 from test_radius import NAS, POLICY, SECRET
 
 
@@ -691,6 +691,8 @@ class UserLimitClose(DaemonTestCase):
         a, b = udp_client(self, d), udp_client(self, d)
         send_while_stopped(d.pid, [(a, access_request(1)), (b, access_request(2))])
         got_a = replies(a, 1, 5.0)
+        # spawnd counts the user after it passed the datagram: served() must not see the count from before
+        wait_for(self, lambda: d.users() == 1, "spawnd does not count the user of the first datagram")
         os.kill(worker, signal.SIGKILL)
         served = self.served(d)
         self.assertEqual((got_a, served, replies(b, 1, 0.5)), ({1}, True, set()))
@@ -700,9 +702,8 @@ class UserLimitClose(DaemonTestCase):
 
         spawnd passes its queue in order: a dropped datagram that it kept would get its reply before this one.
         """
-        deadline = time.monotonic() + 5.0
-        while d.users() and time.monotonic() < deadline:     # at the limit, spawnd drops this request too
-            select.select([], [], [], 0.05)
+        # spawnd sees the end of the worker only at a tick of periodics(); at the limit it drops this request too
+        wait_for(self, lambda: d.users() == 0, "spawnd did not release the slots of the worker", READY_TIMEOUT)
         s = udp_client(self, d)
         s.send(access_request(9))
         return replies(s, 1, 10.0) == {9}

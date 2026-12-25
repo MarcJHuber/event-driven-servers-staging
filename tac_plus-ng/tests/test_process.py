@@ -51,7 +51,10 @@ import unittest.mock
 from tactest import (LINUX, SOURCE, Closed, Daemon, DaemonTestCase, Packet, ProtocolError, Syslog, detect, needs_loopback_net,
                      needs_syslog, needs_unix_diag, needs_wchan, radius, syslog_outside, wchan)
 from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, binary, connections, cpu_seconds,
-                            free_port, proc_stat, sanitizer_env, signal_masks, sigstop, spawnd_queue, tcp_fds, tcp_table)
+                            free_port, proc_stat, sanitizer_env, signal_masks, sigstop, spawnd_queue, spawnd_socket, tcp_fds,
+                            tcp_table, unix_socket)
+from tactest.daemon import _sock_diag_dump, sock_diag_missing
+from tactest.daemon import socket_inodes as daemon_socket_inodes
 from tactest.tacacs import HEADER_LEN
 from test_radius import NAS
 from test_radius import POLICY as RADIUS_POLICY
@@ -1794,18 +1797,22 @@ class DoneMessagesWaitForSpawnd:
         conn.close()
         self.assertFalse(self.wait_exit(worker, 5.0), "a waiting SCM_DYING kept the idle worker alive")
 
+    @needs_unix_diag
     def test_connection_passed_before_scm_dying_is_served(self):
         # the last user ends while a connection that spawnd passed before it read SCM_DYING is still unread
+        missing = sock_diag_missing(socket.IPPROTO_TCP)
+        if missing:
+            self.skipTest(missing)
         d, worker, conn = self.retire_while_spawnd_stopped()
         sigstop(worker)
         self.addCleanup(resume, worker)
+        scm, before = spawnd_socket(d.pid, worker)  # by inode: spawnd closes its end at SCM_DYING of the worker
         conn.close()
         os.kill(d.pid, signal.SIGCONT)
-        select.select([], [], [], 2.0)  # spawnd reads the SCM_DONE messages in the socket
-        count = d.users(d.pid)
         late = socket.create_connection(d.addr)
         self.addCleanup(late.close)
-        self.assertEqual(self.wait_count(d, d.pid, count + 1, 5.0), count + 1, "spawnd did not pass the connection")
+        # the stopped worker reads nothing: the connection of spawnd waits in its socket
+        wait_for(self, lambda: unix_socket(scm)[1] > before, "spawnd did not pass the connection")
         os.kill(worker, signal.SIGCONT)
         late.settimeout(3.0)
         late.sendall(b"x")  # a part of a header: a worker that has the connection waits for the rest
@@ -1815,6 +1822,18 @@ class DoneMessagesWaitForSpawnd:
             self.fail("the connection was reset")
         except socket.timeout:
             pass
+        # the worker has the connection among its fds and read the message (MSG_PEEK shows the fd before that)
+        found, _ = _sock_diag_dump(d.address, d.port, socket.IPPROTO_TCP)
+        (inode,) = [inode for remote, _, inode in found if remote == late.getsockname()]
+
+        def read():
+            queue = unix_socket(scm)  # None: the worker closed its end
+            return inode in daemon_socket_inodes(worker) and (queue is None or queue[1] <= before)
+
+        wait_for(self, read, "the worker did not read the connection")
+        late.settimeout(0.5)
+        with self.assertRaises(socket.timeout, msg="the worker closed the connection"):
+            late.recv(1)
 
     def test_sighup_tells_spawnd(self):
         # at SIGHUP the worker sends SCM_DYING, also when it has to wait, so that spawnd drops it and its users
@@ -1835,21 +1854,33 @@ class DoneMessagesWaitForSpawnd:
 class DoneMessages(DoneMessagesWaitForSpawnd, DaemonTestCase):
     CONFIG = POLICY
 
+    @needs_unix_diag
     def test_retired_worker_exits_after_a_dropped_datagram(self):
         # the last user ends while a datagram that the worker drops waits: no RADIUS dictionary here.
         # "cleanup interval": the retire tick is at 15 s, the next one is later than the end of the test.
         d, worker, conn = self.retire_while_spawnd_stopped("\tcleanup interval = 15\n", udp=True)
+        # the next tick also ends an idle retired worker: 15 s after the retire tick, 30 s after the start or later
+        while True:  # CLOCK_BOOTTIME (starttime) less monotonic: from reads with no pause between them
+            first = time.monotonic()
+            boot, now = time.clock_gettime(time.CLOCK_BOOTTIME), time.monotonic()
+            if now - first < 0.01:
+                break
+        next_tick = now + proc_stat(worker)[2] / os.sysconf("SC_CLK_TCK") - boot + 2 * 15 - 0.5
         sigstop(worker)
         self.addCleanup(resume, worker)
         conn.close()
         os.kill(d.pid, signal.SIGCONT)
-        select.select([], [], [], 2.0)  # spawnd reads the SCM_DONE messages in the socket
-        count = d.users(d.pid)
+        before = spawnd_queue(d.pid, worker)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
             u.sendto(b"\x01\x01\x00\x14" + bytes(16), d.udp_addr)
-            self.assertEqual(self.wait_count(d, d.pid, count + 1, 5.0), count + 1, "spawnd did not pass the datagram")
+            left = next_tick - 4 - time.monotonic()
+            if left < 1:
+                self.skipTest("the retire tick came late: no time for the datagram before the next cleanup tick")
+            wait_for(self, lambda: spawnd_queue(d.pid, worker) > before, "spawnd did not pass the datagram", left)
         os.kill(worker, signal.SIGCONT)
-        self.assertFalse(self.wait_exit(worker, 3.0), "the retired worker did not exit after the dropped datagram")
+        wait_for(self, lambda: not alive(worker), "the retired worker did not exit after the dropped datagram",
+                 next_tick - time.monotonic())
+        self.assertLess(time.monotonic(), next_tick, "the exit came after the time of the next cleanup tick")
 
 
 class RetiringWorkerTests:
