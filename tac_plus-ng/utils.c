@@ -1780,9 +1780,8 @@ static str_t *eval_log_format_FS(tac_session *session __attribute__((unused)), s
 #if defined(WITH_SSL)
 static str_t *eval_log_format_tls_conn_version(tac_session *session __attribute__((unused)), struct context *ctx, struct logfile *lf __attribute__((unused)))
 {
-    struct tls_data *tls_data = (session && session->tls_data) ? session->tls_data : ctx->tls_data;
-    if (tls_data)
-	return &tls_data->tls_conn_version;
+    if (ctx && ctx->tls_data)
+	return &ctx->tls_data->tls_conn_version;
     return NULL;
 }
 
