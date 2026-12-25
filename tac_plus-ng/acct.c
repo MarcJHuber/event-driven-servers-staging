@@ -124,8 +124,41 @@ void accounting(tac_session *session, tac_pak_hdr *hdr)
     if (session->nac_addr_valid)
 	get_revmap_nac(session);
 
-    if (acct->flags & TAC_PLUS_ACCT_FLAG_STOP && session->service.txt && !strcmp(session->service.txt, "shell") && !session->cmdline.len)
-	tac_script_set_exec_context(session, NULL);
+    if (session->service.txt && !strcmp(session->service.txt, "shell")) {
+	if (session->cmdline.len || (acct->flags & TAC_PLUS_ACCT_FLAG_START)) {
+	    if (!session->ctx->correlation_ids)
+		init_correlation(session->ctx);
+	    struct correlation_id c;
+	    calc_correlation_hash(session, c.digest, 0);
+	    struct correlation_id *cid = (struct correlation_id *) RB_lookup(session->ctx->correlation_ids, &c);
+	    if (cid) {
+		session->correlation_id = cid->id;
+	    } else {
+		u_char digest[MD5_LEN];
+		calc_correlation_hash(session, digest, 1);
+		struct correlation_id *cid = Xcalloc(1, sizeof(struct correlation_id));
+		char *hex = "0123456789ABCDEF";
+
+		for (size_t i = 0; i < CORRELATION_ID_BYTES; i++) {
+		    cid->id[i << 1] = hex[digest[i] >> 4];
+		    cid->id[(i << 1) | 1] = hex[digest[i] & 15];
+		}
+		session->correlation_id = cid->id;
+		memcpy(cid->digest, c.digest, MD5_LEN);
+		RB_insert(session->ctx->correlation_ids, cid);
+	    }
+	} else if (!session->cmdline.len && (acct->flags & TAC_PLUS_ACCT_FLAG_STOP)) {
+	    tac_script_set_exec_context(session, NULL);
+	    struct correlation_id c;
+	    calc_correlation_hash(session, c.digest, 0);
+	    rb_node_t *rbn = RB_search(session->ctx->correlation_ids, &c);
+	    if (rbn) {
+		struct correlation_id *cid = RB_payload(rbn, struct correlation_id *);
+		session->correlation_id = mem_strdup(session->mem, cid->id);
+		RB_delete(session->ctx->correlation_ids, rbn);
+	    }
+	}
+    }
 
 #ifdef WITH_DNS
     if ((session->ctx->host->dns_timeout > 0) && (session->revmap_pending || session->ctx->revmap_pending)) {

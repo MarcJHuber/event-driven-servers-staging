@@ -1015,6 +1015,7 @@ struct log_item *parse_log_format(struct sym *sym, mem_t *mem)
 	    case S_nasname:
 	    case S_mavis_latency:
 	    case S_session_id:
+	    case S_correlation_id:
 	    case S_logsequence:
 	    case S_pid:
 	    case S_ident:
@@ -1678,6 +1679,13 @@ static str_t *eval_log_format_session_id(tac_session *session, struct context *c
     return NULL;
 }
 
+static str_t *eval_log_format_correlation_id(tac_session *session, struct context *ctx __attribute__((unused)), struct logfile *lf __attribute__((unused)))
+{
+    if (session && session->correlation_id)
+	return str_set(&str, mem_strdup(session->mem, session->correlation_id), 0);
+    return NULL;
+}
+
 static str_t *eval_log_format_logsequence(tac_session *session, struct context *ctx __attribute__((unused)), struct logfile *lf)
 {
     if (lf) {
@@ -1997,6 +2005,7 @@ char *eval_log_format(tac_session *session, struct context *ctx, struct logfile 
 	efun[S_nasname] = &eval_log_format_nasname;
 	efun[S_mavis_latency] = &eval_log_format_mavis_latency;
 	efun[S_session_id] = &eval_log_format_session_id;
+	efun[S_correlation_id] = &eval_log_format_correlation_id;
 	efun[S_logsequence] = &eval_log_format_logsequence;
 	efun[S_pid] = &eval_log_format_pid;
 	efun[S_ident] = &eval_log_format_ident;
