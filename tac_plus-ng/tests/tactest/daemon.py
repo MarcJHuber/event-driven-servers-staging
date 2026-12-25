@@ -57,6 +57,9 @@ EX_TEMPFAIL = 75        # spawnd: failed to bind any listener
 START_ATTEMPTS = 3
 READY_TIMEOUT = 30.0
 STOP_TIMEOUT = 5.0
+# cpu_bound_connection(): a long wait for a reply, and a bound for the CPU time of the daemon in its place
+REPLY_TIMEOUT = 60.0
+CPU_BUDGET = 5.0
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TESTS = os.path.dirname(HERE)
@@ -866,6 +869,47 @@ def cpu_ns(pid):
         return int(f.read().split()[0])
 
 
+def tree_cpu(d):
+    """{(pid, start time): utime + stime in clock ticks} of the master of d and its descendants, zombies too (Linux)."""
+    out = {}
+    # the master is a child of this process that is not waited for: its PID stays its own
+    for pid, start in {d.pid: None, **d.descendants(zombies=True)}.items():
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue        # the process exited after descendants() saw it
+        if start is None or int(fields[19]) == start:      # not another process with the PID
+            out[pid, start] = int(fields[11]) + int(fields[12])
+    return out
+
+
+@contextlib.contextmanager
+def cpu_bound_connection(d, budget=CPU_BUDGET, timeout=REPLY_TIMEOUT, **kw):
+    """A connection to d with a long wait (timeout s) for a reply, and a bound for the CPU time of the daemon.
+
+    Under load, a reply takes much longer than the CPU time it needs. While the connection is open, the master, the
+    workers and their back-ends must use less than budget s of CPU time, and neither the master nor a worker may exit.
+    Off Linux, with no CPU times, the wait for the reply is the bound: budget s.
+    """
+    if not LINUX:
+        with d.connect(timeout=budget, **kw) as c:
+            yield c
+        return
+    workers, before = d.workers(), tree_cpu(d)
+    with d.connect(timeout=timeout, **kw) as c:
+        yield c
+        after, now = tree_cpu(d), d.workers()
+    if d.proc.poll() is not None:
+        raise AssertionError("%s exited with code %s" % (d.program, d.proc.returncode))
+    if not workers.items() <= now.items():
+        raise AssertionError("a worker exited: %s, then %s" % (sorted(workers), sorted(now)))
+    # limit: a process that exits while the connection is open is not counted
+    used = sum(t - before.get(key, 0) for key, t in after.items()) / os.sysconf("SC_CLK_TCK")
+    if used >= budget:
+        raise AssertionError("the daemon and its back-ends used %.2f s of CPU time, the limit is %.1f s" % (used, budget))
+
+
 def alive(pid, starttime=None):
     """True unless the process is gone, a zombie, or a recycled PID."""
     st = proc_stat(pid)
@@ -1152,8 +1196,8 @@ class Daemon:
 
     # processes
 
-    def descendants(self):
-        """{pid: starttime} of all live descendants of the master (Linux only)."""
+    def descendants(self, zombies=False):
+        """{pid: starttime} of all live descendants of the master, with zombies: also those that exited (Linux only)."""
         if not LINUX or self.proc is None:
             return {}
         # without children files, one look at every process serves the whole tree
@@ -1163,7 +1207,7 @@ class Daemon:
             for pid, (state, _, start, _) in children(todo.pop(), procs).items():
                 if pid not in seen:
                     seen.add(pid)
-                    if state not in ("Z", "X"):
+                    if state != "X" and (zombies or state != "Z"):
                         out[pid] = start
                     todo.append(pid)
         return out

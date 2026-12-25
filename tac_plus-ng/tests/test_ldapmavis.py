@@ -41,7 +41,7 @@ import unittest.mock
 import urllib.parse
 from typing import ClassVar
 
-from tactest import LINUX, DaemonTestCase, Stub, concurrently, config, ipv6_available, prefix, tls
+from tactest import LINUX, DaemonTestCase, Stub, concurrently, config, cpu_bound_connection, ipv6_available, prefix, tls
 from tactest.daemon import features, free_port, sanitizer_env, sanitizers
 from test_tac_plus import MAVIS_BACKEND, TAC_PLUS
 
@@ -3665,7 +3665,8 @@ class LdapMt(LdapPasswordStateTests, SameServerPasswordChangeTests, LdapComplete
         log = os.path.abspath(self.scratch_file("stderr.log", ""))
         workdir = os.path.dirname(log)
         # the back-end gets only the setenv variables: the sanitizer options of the harness (symbolizer) come here
-        # fast_unwind_on_malloc=0: the stack of a malloc() in libpcre2 or libldap then shows its caller
+        # fast_unwind_on_malloc=0: the stack of a malloc() in libpcre2 or libldap then shows its caller. The start of the
+        # back-end then takes about 2 s of CPU time: connect with cpu_bound_connection()
         # a relative log_path keeps the scratch path outside the ASan option parser
         options = sanitizer_env()["ASAN_OPTIONS"] + ":detect_leaks=1:leak_check_at_exit=1:exitcode=1:abort_on_error=0"
         options += ":fast_unwind_on_malloc=0"
@@ -3718,7 +3719,7 @@ echo $? >status.$$ && mv status.$$ exited.$$
         # check=False: the worker retires on purpose
         _, d = self.start(settings="retire limit = 1\n", check=False,
                           LDAP_MEMBEROF_REGEX="(*LIMIT_MATCH=1)^cn=([^,]+),.*")
-        with d.connect() as c:
+        with cpu_bound_connection(d) as c:
             r = c.ascii_login("alice", "alicepw")
         self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
         reports = leaks()
@@ -3738,7 +3739,7 @@ echo $? >status.$$ && mv status.$$ exited.$$
         _, leaks = self.leak_checked_backend()
         # check=False: the worker retires on purpose
         _, d = self.start(POSIX_LDIF, settings="retire limit = 1\n", check=False, LDAP_TACMEMBER_MAP_OU="1")
-        with d.connect() as c:
+        with cpu_bound_connection(d) as c:
             r = c.ascii_login("ivan", "ivanpw")
         self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
         # function:line in ldapmavis-mt.c of each leak, else the whole report

@@ -2123,5 +2123,117 @@ class SambaDcStart(unittest.TestCase):
                     with open(os.path.join(tmp, "ci", "build", "samba-dc.rc")) as f:
                         self.assertEqual(f.read(), "3\n")
 
+# An external MAVIS back-end that answers ACK. For the first request, a child of it uses argv[1] s of CPU time and
+# stays (with argv[3] "zombie": exits, and the back-end does not wait for it); for the next request, the back-end
+# stops the child and uses argv[2] s itself. With no arguments, it only answers.
+CHILD_WORK_BACKEND = r"""
+import os, signal, sys, time
+
+
+def proc_state(pid):
+    with open("/proc/%d/stat" % pid) as f:
+        return f.read().rsplit(")", 1)[1].split()[0]
+
+
+def burn(seconds):
+    end = time.process_time() + seconds
+    while time.process_time() < end:
+        pass
+
+
+lines, child, zombie = [], None, sys.argv[3:] == ["zombie"]
+if not zombie:
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+for line in sys.stdin.buffer:
+    if line != b"=\n":
+        lines.append(line.rstrip(b"\n"))
+        continue
+    av = dict(a.split(b" ", 1) for a in lines if b" " in a)
+    lines = []
+    if len(sys.argv) == 1:
+        pass
+    elif child is None:
+        r, w = os.pipe()
+        child = os.fork()
+        if child == 0:
+            burn(float(sys.argv[1]))
+            os.write(w, b"x")
+            os._exit(0) if zombie else signal.pause()
+        os.read(r, 1)
+        while zombie and proc_state(child) != "Z":
+            time.sleep(0.01)
+    else:
+        os.kill(child, signal.SIGKILL)
+        while os.path.exists("/proc/%d" % child):
+            time.sleep(0.01)
+        burn(float(sys.argv[2]))
+    av[b"6"] = b"ACK"
+    sys.stdout.buffer.write(b"".join(b"%s %s\n" % kv for kv in av.items()) + b"=0\n")
+    sys.stdout.buffer.flush()
+"""
+
+
+class CpuBoundConnection(DaemonTestCase):
+    CONFIG = None
+    POLICY = "\tuser backend = mavis\n\tpap backend = mavis\n\truleset {\n\t\trule { script { permit } }\n\t}\n"
+
+    def child_work_daemon(self, *args):
+        backend = self.scratch_file("backend.py", CHILD_WORK_BACKEND)
+        argv = " ".join('"%s"' % a for a in (sys.executable, sys.executable, "-u", backend) + args)
+        return self.start_daemon("\tmavis module = external {\n\t\texec = %s\n\t}\n" % argv + self.POLICY)
+
+    @unittest.skipUnless(LINUX, "CPU time from /proc")
+    def test_cpu_time_of_the_back_ends(self):
+        """A new process counts from 0; a process that exits counts neither its earlier time nor its time after."""
+        d = self.child_work_daemon(1.0, 0.6)
+        # utime and stime are cut to clock ticks apart: 1 s can read as 0.99 s
+        with self.assertRaisesRegex(AssertionError, r"used (0\.9|1\.)\d+ s of CPU time, the limit is 0\.5 s"):
+            with tactest.cpu_bound_connection(d, budget=0.5) as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        with self.assertRaisesRegex(AssertionError, r"used 0\.[5-9]\d+ s of CPU time, the limit is 0\.5 s"):
+            with tactest.cpu_bound_connection(d, budget=0.5) as c:
+                self.assertEqual(c.pap("bob", "pw").status_name, "PASS")
+
+    @unittest.skipUnless(LINUX, "CPU time from /proc")
+    def test_cpu_time_of_a_zombie(self):
+        """A child that exited and that its parent did not wait for yet counts until the parent waits for it."""
+        d = self.child_work_daemon(1.0, 0, "zombie")
+        with self.assertRaisesRegex(AssertionError, r"used (0\.9|1\.)\d+ s of CPU time, the limit is 0\.5 s"):
+            with tactest.cpu_bound_connection(d, budget=0.5) as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+
+    @unittest.skipUnless(LINUX, "CPU time from /proc")
+    def test_cpu_time_of_a_single_process(self):
+        """With "single process = yes", the master does the work of a worker: its CPU time counts."""
+        d = self.start_daemon("\truleset {\n\t\trule { script { permit } }\n\t}\n", spawnd="\tsingle process = yes\n")
+        user = "tactest-generation-%d" % d.generation
+        # logins that pass have no delay: enough of them use some clock ticks of the master
+        deadline = time.monotonic() + 30
+        while daemon.cpu_seconds(d.pid) < 0.05 and time.monotonic() < deadline:
+            with d.connect() as c:
+                self.assertEqual(c.pap(user, "tactest").status_name, "PASS")
+        master = daemon.cpu_seconds(d.pid)
+        self.assertGreaterEqual(master, 0.05)
+        self.assertGreaterEqual(daemon.tree_cpu(d)[d.pid, None] / os.sysconf("SC_CLK_TCK"), master)
+
+    @unittest.skipUnless(LINUX, "processes are found through /proc")
+    def test_exit_of_a_single_process(self):
+        """With "single process = yes", there is no worker: the exit of the master fails the check."""
+        # check=False: the test stops the master
+        d = self.start_daemon(spawnd="\tsingle process = yes\n", check=False)
+        with self.assertRaisesRegex(AssertionError, "tac_plus-ng exited with code -9"):
+            with tactest.cpu_bound_connection(d) as c:
+                c.pap("nobody", "x")
+                os.kill(d.pid, signal.SIGKILL)
+                while proc_stat(d.pid)[0] != "Z":
+                    time.sleep(0.01)
+
+    def test_wait_is_the_bound_without_cpu_time(self):
+        """Without CPU times (off Linux), the bound is the wait for the reply."""
+        d = self.child_work_daemon()
+        with mock.patch.object(daemon, "LINUX", False), tactest.cpu_bound_connection(d, budget=2.5) as c:
+            self.assertEqual(c.timeout, 2.5)
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+
 if __name__ == "__main__":
     unittest.main()

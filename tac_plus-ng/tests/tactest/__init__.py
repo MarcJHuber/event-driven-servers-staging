@@ -66,6 +66,7 @@ from .daemon import (
     Daemon,
     DaemonError,
     binary,
+    cpu_bound_connection,
     cpu_seconds,
     features,
     alive,
@@ -80,10 +81,11 @@ from .tacacs import Closed, Connection, Packet, ProtocolError
 
 __all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "SOURCE", "SUPPRESSIONS", "Closed", "Connection", "Daemon",
            "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "Syslog", "binary", "concurrently",
-           "config", "cpu_seconds", "detect", "dns", "features", "ipv6_available", "local_address", "mavis_stub",
-           "needs_loopback_net", "needs_syslog", "needs_udp_diag", "needs_unix_diag", "needs_wchan", "prefix",
-           "radius", "run_in_namespace", "run_in_pid_namespace", "run_with_group_db", "sample", "sanitizers",
-           "skip_without_namespace", "syslog_outside", "tacacs", "tls", "udp_diag_missing", "wchan", "wchan_missing"]
+           "config", "cpu_bound_connection", "cpu_seconds", "detect", "dns", "features", "ipv6_available",
+           "local_address", "mavis_stub", "needs_loopback_net", "needs_syslog", "needs_udp_diag", "needs_unix_diag",
+           "needs_wchan", "prefix", "radius", "run_in_namespace", "run_in_pid_namespace", "run_with_group_db", "sample",
+           "sanitizers", "skip_without_namespace", "syslog_outside", "tacacs", "tls", "udp_diag_missing", "wchan",
+           "wchan_missing"]
 
 # top of the source tree: the samples, the RADIUS dictionary
 SOURCE = daemon.TOP
