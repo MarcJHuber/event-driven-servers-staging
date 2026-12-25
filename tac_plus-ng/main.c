@@ -1996,8 +1996,8 @@ static int check_rpk(struct context *ctx, tac_host *h)
 	return 0;
     struct fingerprint *fp = mem_alloc(ctx->mem, sizeof(struct fingerprint));
     fp->type = S_tls_peer_cert_rpk;
-    fp->next = ctx->fingerprint;
-    ctx->fingerprint = fp;
+    fp->next = ctx->tls_data->fingerprint;
+    ctx->tls_data->fingerprint = fp;
     if (1 == EVP_PKEY_get_raw_public_key(rpk, NULL, &fp->rpk_len)) {
 	fp->rpk = mem_alloc(ctx->mem, fp->rpk_len);
 	if (1 != EVP_PKEY_get_raw_public_key(rpk, fp->rpk, &fp->rpk_len)) {
@@ -2012,7 +2012,7 @@ static int check_rpk(struct context *ctx, tac_host *h)
 
     if (h->mem) {		// dynamic host, compare rpk to the one supplied by MAVIS
 	for (struct fingerprint * fp = ctx->host->fingerprint; fp; fp = fp->next)
-	    if (!compare_fingerprint(fp, ctx->fingerprint)) {
+	    if (!compare_fingerprint(fp, ctx->tls_data->fingerprint)) {
 		ctx->fingerprint_matched = BISTATE_YES;
 		return 1;
 	    }
@@ -2020,7 +2020,7 @@ static int check_rpk(struct context *ctx, tac_host *h)
 	struct fingerprint *fp = lookup_fingerprint(ctx);
 	if (fp) {
 	    ctx->host = fp->host;
-	    ctx->fingerprint_matched = BISTATE_YES;
+	    ctx->tls_data->fingerprint_matched = BISTATE_YES;
 	    return 1;
 	}
     }
