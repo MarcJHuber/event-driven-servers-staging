@@ -44,11 +44,11 @@ import unittest
 from unittest import mock
 
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, config, features, ipv6_available, local_address,
-                     needs_loopback_net, needs_udp_diag, needs_unix_diag, needs_wchan, radius, tacacs, udp_diag_missing,
-                     wchan)
+                     needs_loopback_net, needs_tcp_diag, needs_udp_diag, needs_unix_diag, needs_wchan, radius, tacacs,
+                     udp_diag_missing, wchan)
 from tactest.crypto import challenge_response, mschapv2_challenge_hash, nt_hash
 from tactest.daemon import (alive, binary, bind_shared, children, cpu_seconds, free_udp_port, parse_only, sanitizer_env,
-                            sanitizers, spawnd_queue, udp_sockets)
+                            sanitizers, sock_diag, spawnd_queue, udp_sockets)
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 SECRET = "radsecret"
@@ -58,6 +58,8 @@ REPLY_WAIT = 30.0       # a reply that needs a new worker: its start takes long 
 EXIT_WAIT = 30.0        # a retired worker exits: under load long after its retire timeout
 DAEMON_CPU = 3.0        # the CPU time of the daemon for a test: with the long waits, a slow daemon still fails
 PIPE_READ = ("pipe_wait", "pipe_read", "anon_pipe_read")     # wchan of a read from an empty pipe: Linux 5.5, 6.14, 6.15
+# Linux: the time when the kernel got a datagram; Python has no constant for it, and PA-RISC has its own value
+SO_TIMESTAMP = getattr(socket, "SO_TIMESTAMP", 0x4012 if os.uname().machine.startswith("parisc") else 29)
 
 
 def daemon_cpu(d):
@@ -90,7 +92,6 @@ def pipe_bytes(pid, fd):
         return struct.unpack("i", fcntl.ioctl(reader, termios.FIONREAD, b"\0" * 4))[0]
     finally:
         os.close(reader)
-
 
 POLICY = """
 	include = "%s"
@@ -1231,6 +1232,10 @@ class DroppedDatagram(DaemonTestCase):
 
     def fds(self, daemon=None):
         (worker,) = (daemon or self.daemon).workers()
+        # the title gets the user count when the worker started: its MAVIS children run, and their pipe ends are closed here
+        deadline = time.monotonic() + 10.0
+        while not re.search(rb": -?\d+ connection", open("/proc/%d/cmdline" % worker, "rb").read()) and time.monotonic() < deadline:
+            select.select([], [], [], 0.02)
         return len(os.listdir("/proc/%d/fd" % worker))
 
     def assertFdsBack(self, before, daemon=None):
@@ -1279,13 +1284,13 @@ class DroppedDatagram(DaemonTestCase):
             select.select([], [], [], 0.05)
         self.assertEqual(self.reply_sockets(daemon) - before, set(), "the worker keeps the sockets of dropped datagrams")
 
-    def assertLruConnectionKept(self, body, datagram):
+    def assertLruConnectionKept(self, body, datagram, source=NAS):
         """users_inc() at "last-recently-used limit" evicts the oldest context; a dropped datagram must not."""
         d = self.start_daemon(body + "\tlast-recently-used limit = 1\n", udp=True)
         before = self.fds(d)
         c = self.connect(daemon=d)
         self.wait_fds_above(before, d)
-        self.radius(SECRET, daemon=d, source=NAS).send_raw(datagram)
+        self.radius(SECRET, daemon=d, source=source).send_raw(datagram)
         self.assertFalse(c.closed(timeout=2.0), "a dropped datagram evicted the TACACS+ connection")
         return c
 
@@ -1336,6 +1341,282 @@ class DroppedDatagram(DaemonTestCase):
     @needs_loopback_net
     def test_datagram_without_a_dictionary_keeps_the_least_recently_used_connection(self):
         self.assertLruConnectionKept("", radius.Packet(radius.ACCESS_REQUEST).encode())
+
+    @unittest.skipUnless(LINUX, "file descriptors through /proc")
+    @needs_loopback_net
+    def test_request_of_no_device_keeps_the_least_recently_used_connection(self):
+        """A datagram can come from any source address: one from an address of no device ends no context."""
+        req = radius.Packet(radius.ACCESS_REQUEST, attributes=[(radius.USER_NAME, b"alice")])
+        c = self.assertLruConnectionKept(POLICY, req.encode(SECRET, message_authenticator=True), source="127.0.0.9")
+        self.assertTrue(c.pap("alice", "alicepw").ok)
+
+    @unittest.skipUnless(LINUX, "file descriptors through /proc")
+    @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
+    @needs_loopback_net
+    def test_request_with_another_key_keeps_the_least_recently_used_connection(self):
+        req = radius.Packet(radius.ACCESS_REQUEST, attributes=[(radius.USER_NAME, b"alice")])
+        self.assertLruConnectionKept(POLICY, req.encode("not" + SECRET, message_authenticator=True))
+
+    @unittest.skipUnless(LINUX, "file descriptors through /proc")
+    @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
+    @needs_loopback_net
+    def test_header_only_request_keeps_the_least_recently_used_connection(self):
+        """20 octets with Length 20: a RADIUS packet, but no Message-Authenticator."""
+        self.assertLruConnectionKept(POLICY, radius.Packet(radius.ACCESS_REQUEST).encode())
+
+    @unittest.skipUnless(LINUX, "file descriptors through /proc")
+    @needs_loopback_net
+    def test_request_of_a_refused_protocol_keeps_the_least_recently_used_connection(self):
+        req = radius.Packet(radius.ACCESS_REQUEST, attributes=[(radius.USER_NAME, b"alice")])
+        self.assertLruConnectionKept(POLICY + "\taaa.protocol.allowed = tacacs.tcp\n", req.encode(SECRET, message_authenticator=True))
+
+    @unittest.skipUnless(LINUX, "file descriptors through /proc")
+    @needs_loopback_net
+    def test_accepted_request_ends_the_least_recently_used_connection(self):
+        d = self.start_daemon(POLICY + "\tlast-recently-used limit = 1\n", udp=True)
+        before = self.fds(d)
+        c = self.connect(daemon=d)
+        self.wait_fds_above(before, d)
+        r = self.radius(SECRET, daemon=d, source=NAS).access_request("alice", "alicepw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertTrue(c.closed(timeout=CLOSE_TIMEOUT), "the TACACS+ connection stays above the limit")
+
+    @unittest.skipUnless(LINUX, "file descriptors through /proc")
+    @needs_loopback_net
+    def test_accepted_request_does_not_end_its_own_context(self):
+        """A connection that waits for its PROXY header is a user, but not in the LRU list."""
+        d = self.start_daemon(POLICY + "\tlast-recently-used limit = 1\n", udp=True, listen={"proxy": "haproxy = yes"})
+        before = self.fds(d)
+        self.connect(daemon=d, listener="proxy")
+        self.wait_fds_above(before, d)
+        r = self.radius(SECRET, daemon=d, source=NAS).access_request("alice", "alicepw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+    @unittest.skipUnless(LINUX, "file descriptors and workers through /proc")
+    @needs_loopback_net
+    def test_two_accepted_requests_end_only_one_connection(self):
+        """Two RADIUS clients come at a limit of 3 with two TACACS+ connections: one connection ends, not two.
+
+        Both clients count from their accept. Their requests pass the checks in one event batch, after the
+        MAVIS device lookups, before the cleanup() of the first connection runs.
+        """
+        policy = (Stub.module(childs=(2, 2)) + "\tlast-recently-used limit = 3\n"
+                  + POLICY.replace("\t\tradius.key = %s\n" % SECRET, "\t\tradius.key = %s\n\t\tmavis backend = yes\n" % SECRET))
+        d = self.start_daemon(policy, udp=True)
+        (worker,) = d.workers()
+        stub = Stub(d)
+        stub.set(hosts={NAS: "{ }"}, hold=1, answered=True)   # hold: the first request of each MAVIS child
+        before = self.fds(d)
+        oldest = self.connect(daemon=d)
+        self.wait_fds_above(before, d)
+        before = self.fds(d)
+        newer = self.connect(daemon=d)
+        self.wait_fds_above(before, d)
+        clients = [self.radius(SECRET, daemon=d, source=NAS, timeout=CLOSE_TIMEOUT) for _ in range(2)]
+        for c in clients:
+            req = radius.Packet(radius.ACCESS_REQUEST)
+            req.attributes = [(radius.USER_NAME, b"alice"),
+                              (radius.USER_PASSWORD, radius.encrypt_password("alicepw", SECRET, req.authenticator))]
+            c.send_raw(req.encode(SECRET, message_authenticator=True))
+        def journal(result=None):
+            return [e for e in stub.requests(type="HOST") if result is None or e["result"] == result]
+        deadline = time.monotonic() + 10.0
+        while len(journal()) < 2 and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertEqual(len(journal()), 2, "the MAVIS children did not get both device lookups")
+        self.stop_in_select(worker)     # stopped: it cannot read one answer before the other is written
+        try:
+            stub.release(1)
+            deadline = time.monotonic() + 10.0
+            while len(journal("answered")) < 2 and time.monotonic() < deadline:
+                select.select([], [], [], 0.05)
+            # the worker reads both answers in one event batch
+            self.assertEqual(len(journal("answered")), 2, "the MAVIS children did not write both answers")
+        finally:
+            os.kill(worker, signal.SIGCONT)
+        for c in clients:
+            self.assertEqual(radius.Packet.decode(c.recv_raw()).code_name, "Access-Accept")
+        self.assertTrue(oldest.closed(timeout=CLOSE_TIMEOUT), "the least recently used connection stays above the limit")
+        self.assertFalse(newer.closed(timeout=2.0), "a context whose cleanup() was due counted: a second connection ended")
+
+    def remote_peer(self):
+        """A UDP socket for "mavis module = remote" that answers only when the test sends."""
+        peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(peer.close)
+        peer.bind(("127.0.0.1", 0))
+        peer.settimeout(10.0)
+        return peer
+
+    @staticmethod
+    def remote_module(peer, timeout):
+        return "\tmavis module = remote {\n\t\tserver { address = 127.0.0.1 port = %d }\n\t\ttimeout = %d\n\t\ttries = 1\n\t}\n" \
+            % (peer.getsockname()[1], timeout)
+
+    @staticmethod
+    def answer(peer, request, source, result):
+        av = dict(line.split(b" ", 1) for line in request.split(b"\n") if b" " in line)
+        av[b"6"] = result
+        peer.sendto(b"".join(b"%s %s\n" % kv for kv in av.items()), source)
+
+    def end_in_one_batch(self, body, before_stop):
+        """At limit 1, one TACACS+ connection; before_stop(daemon) opens it and returns it. The worker stops in
+        select() (the ready descriptors in the order of their numbers), and a correct RADIUS request waits in its
+        spawnd queue, whose descriptor comes before the others: the request ends the connection first in the next
+        event batch. Returns the worker, the connection, the RADIUS client; self.stopped is the time of the stop.
+        """
+        self.poll_with_select()
+        d = self.start_daemon(body + "\tlast-recently-used limit = 1\n" + POLICY, udp=True)
+        (worker,) = d.workers()
+        c = before_stop(d)
+        self.stop_in_select(worker)
+        self.stopped = time.time()
+        client = self.radius(SECRET, daemon=d, source=NAS, timeout=CLOSE_TIMEOUT)
+        req = radius.Packet(radius.ACCESS_REQUEST)
+        req.attributes = [(radius.USER_NAME, b"alice"),
+                          (radius.USER_PASSWORD, radius.encrypt_password("alicepw", SECRET, req.authenticator))]
+        client.send_raw(req.encode(SECRET, message_authenticator=True))
+        deadline = time.monotonic() + 10.0
+        while spawnd_queue(d.pid, worker) == 0 and time.monotonic() < deadline:
+            select.select([], [], [], 0.02)
+        self.assertGreater(spawnd_queue(d.pid, worker), 0, "spawnd did not pass the RADIUS client to the stopped worker")
+        return worker, c, client
+
+    def assertEndedConnectionCloses(self, worker, c, client):
+        os.kill(worker, signal.SIGCONT)
+        self.assertEqual(radius.Packet.decode(client.recv_raw()).code_name, "Access-Accept")
+        self.assertTrue(c.closed(timeout=CLOSE_TIMEOUT), "the ended connection went on, or sent a reply")
+
+    LOOKUP = "\tdevice lookup {\n\t\taddress = 127.0.0.7\n\t\tkey = tactest\n\t\tmavis backend = yes\n\t}\n"
+
+    @unittest.skipUnless(LINUX, "the spawnd queue and the state of the worker through /proc")
+    @needs_unix_diag
+    @needs_loopback_net
+    def test_connection_whose_device_lookup_answers_after_its_end_closes(self):
+        """The answer of the device lookup comes in the event batch of the request, after it."""
+        peer, lookup = self.remote_peer(), []
+
+        def connect(d):
+            c = self.connect(daemon=d, source="127.0.0.7")
+            lookup.extend(peer.recvfrom(65536))
+            return c
+        worker, c, client = self.end_in_one_batch(self.remote_module(peer, 10) + self.LOOKUP, connect)
+        self.answer(peer, *lookup, b"ACK")
+        self.assertEndedConnectionCloses(worker, c, client)
+
+    @unittest.skipUnless(LINUX, "the spawnd queue and the state of the worker through /proc")
+    @needs_unix_diag
+    @needs_loopback_net
+    def test_connection_whose_device_lookup_times_out_after_its_end_closes(self):
+        """The MAVIS timeout of the device lookup runs after the request, before the cleanup() of the connection."""
+        peer, sent = self.remote_peer(), []
+        peer.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMP, 1)
+
+        def connect(d):
+            c = self.connect(daemon=d, source="127.0.0.7")
+            _, ancillary, _, _ = peer.recvmsg(65536, 64)
+            (_, _, stamp), = ancillary
+            seconds, microseconds = struct.unpack("=qq" if len(stamp) >= 16 else "=ll", stamp[:16] if len(stamp) >= 16 else stamp[:8])
+            sent.append(seconds + microseconds / 1e6)   # the worker sets the timer of 5 s after it sends the lookup
+            return c
+        worker, c, client = self.end_in_one_batch(self.remote_module(peer, 5) + self.LOOKUP, connect)
+        self.assertLess(self.stopped - sent[0], 4.5, "the worker stopped too late: the timeout of the lookup ran before")
+        stopped = time.monotonic()
+        # the worker slept in select() after it set the timer: the timer is due when the worker goes on
+        while time.monotonic() < stopped + 5.5:
+            select.select([], [], [], 0.05)
+        self.assertEndedConnectionCloses(worker, c, client)
+
+    @unittest.skipUnless(LINUX, "the spawnd queue and the state of the worker through /proc")
+    @needs_unix_diag
+    @needs_loopback_net
+    def test_ended_connection_reads_no_request(self):
+        """A PAP request for a MAVIS user is on the socket of the connection when the request ends it.
+
+        A read of it would send the AUTH request to the peer at once, in that event batch, before the cleanup().
+        """
+        peer = self.remote_peer()
+
+        def connect(d):
+            c = self.connect(daemon=d)
+            self.assertTrue(c.pap("alice", "alicepw").ok)   # a local user: the connection reads with tac_read()
+            return c
+        body = self.remote_module(peer, 10) + "\tuser backend = mavis\n\tpap backend = mavis\n"
+        worker, c, client = self.end_in_one_batch(body, connect)
+        c.session().send(tacacs.Packet.authen_start(user="bob", data="pw", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                                    version=tacacs.VERSION_ONE))
+        self.assertEndedConnectionCloses(worker, c, client)
+        peer.setblocking(False)
+        try:
+            request = peer.recv(65536)
+        except BlockingIOError:
+            request = None
+        self.assertTrue(request is None, "the ended connection read the PAP request and asked MAVIS")
+
+    @unittest.skipUnless(LINUX, "the spawnd queue and the state of the worker through /proc")
+    @needs_unix_diag
+    @needs_loopback_net
+    def test_ended_connection_sends_no_delayed_reply(self):
+        """A MAVIS NAK for a PAP request of the connection comes in the event batch of the request, after it.
+
+        The FAIL reply waits for its authentication failure delay: its timer must not send it on the ended connection.
+        "may-close = yes": the same with a connection that the end of its last session can close.
+        """
+        for may_close in ("", "\t\tsingle-connection may-close = yes\n"):
+            with self.subTest(may_close=bool(may_close)):
+                peer, auth = self.remote_peer(), []
+
+                def connect(d, peer=peer, auth=auth):
+                    c = self.connect(daemon=d, source="127.0.0.7")
+                    c.session().send(tacacs.Packet.authen_start(user="bob", data="pw", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                                                version=tacacs.VERSION_ONE))
+                    auth.extend(peer.recvfrom(65536))
+                    return c
+                body = (self.remote_module(peer, 10) + "\tuser backend = mavis\n\tpap backend = mavis\n"
+                        + "\tdevice nas {\n\t\taddress = 127.0.0.7\n\t\tkey = tactest\n%s\t}\n" % may_close)
+                worker, c, client = self.end_in_one_batch(body, connect)
+                self.answer(peer, *auth, b"NAK")
+                self.assertEndedConnectionCloses(worker, c, client)
+
+    @unittest.skipUnless(LINUX, "the spawnd queue and the state of the worker through /proc")
+    @unittest.skipUnless("ares" in features(), "the reverse lookup needs a build with c-ares")
+    @needs_tcp_diag
+    @needs_unix_diag
+    @needs_loopback_net
+    def test_ended_connection_with_sessions_that_wait_for_the_device_name(self):
+        """Two PAP sessions with a wrong password wait for the reverse lookup of the device; its answer comes in the
+        event batch of the request that ends the connection, after it. "may-close = yes": the end of a session must
+        not end the connection while set_revmap_nas() goes through the sessions.
+        """
+        dns, query = socket.socket(socket.AF_INET, socket.SOCK_DGRAM), []
+        self.addCleanup(dns.close)
+        dns.bind(("127.0.0.1", 0))
+        dns.settimeout(10.0)
+
+        def connect(d):
+            c = self.connect(daemon=d, source="127.0.0.7")
+            for _ in range(2):
+                c.session().send(tacacs.Packet.authen_start(user="alice", data="wrong", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                                            version=tacacs.VERSION_ONE))
+            query.extend(dns.recvfrom(512))     # the lookup of 127.0.0.7, after the first bytes
+
+            def unread():   # bytes in the receive queue of the connection in the worker
+                return sum(q for remote, q in sock_diag(d.address, d.port, socket.IPPROTO_TCP) if remote and remote[0] == "127.0.0.7")
+            deadline = time.monotonic() + 10.0
+            while unread():
+                self.assertLess(time.monotonic(), deadline, "the worker did not read the PAP requests")
+                select.select([], [], [], 0.02)
+            return c
+        body = ('\tdns servers = "127.0.0.1:%d"\n' % dns.getsockname()[1]
+                + "\tdevice nas {\n\t\taddress = 127.0.0.7\n\t\tkey = tactest\n\t\tsingle-connection may-close = yes\n"
+                + "\t\tdns reverse-lookup device = yes\n\t\tdns timeout = 30\n\t}\n")
+        worker, c, client = self.end_in_one_batch(body, connect)
+        request, source = query
+        end = 12
+        while request[end]:
+            end += request[end] + 1
+        end += 5    # the end of the name, QTYPE, QCLASS
+        dns.sendto(request[:2] + b"\x81\x83" + request[4:6] + bytes(6) + request[12:end], source)     # NXDOMAIN
+        self.assertEndedConnectionCloses(worker, c, client)
 
     @needs_udp_diag
     @needs_loopback_net

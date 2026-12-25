@@ -47,6 +47,9 @@ fun:read_from_child
 # mavis/libmavis_remote.c mavis_io() calls it the same way; fires on every
 # answer of the remote module.
 fun:mavis_io
+# mavis/libmavis_remote.c retransmit() calls it the same way with
+# MAVIS_TIMEOUT; fires on each request that times out in the remote module.
+fun:retransmit
 # mavis/libmavis_external-mt.c answer_query() calls it the same way; fires
 # on every answer of the external-mt module.
 fun:answer_query

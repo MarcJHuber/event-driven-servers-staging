@@ -88,7 +88,7 @@ from .tacacs import Closed, Connection, Packet, ProtocolError
 __all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "SOURCE", "SUPPRESSIONS", "Closed", "Connection", "Daemon",
            "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "Syslog", "binary", "concurrently",
            "config", "cpu_bound_connection", "cpu_seconds", "detect", "dns", "features", "ipv6_available",
-           "local_address", "mavis_stub", "needs_loopback_net", "needs_syslog", "needs_udp_diag", "needs_unix_diag",
+           "local_address", "mavis_stub", "needs_loopback_net", "needs_syslog", "needs_tcp_diag", "needs_udp_diag", "needs_unix_diag",
            "needs_wchan", "prefix", "radius", "run_in_namespace", "run_in_pid_namespace", "run_with_group_db", "sample",
            "sanitizers", "skip_without_namespace", "syslog_outside", "system_user", "tacacs", "tls", "udp_diag_missing",
            "wchan", "wchan_missing"]
@@ -140,6 +140,8 @@ def _skip_where(missing):
 
 
 needs_udp_diag = _skip_where(udp_diag_missing)
+# for a test that reads the receive queue of a TCP connection through daemon.sock_diag()
+needs_tcp_diag = _skip_where(lambda: daemon.sock_diag_missing(socket.IPPROTO_TCP))
 
 
 def wchan(pid):

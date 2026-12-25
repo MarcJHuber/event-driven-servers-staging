@@ -10,20 +10,24 @@ grows to several MB, so these tests run in a user and network namespace of their
 under "unshare --user --net --map-root-user" with TACTEST_REPLY_QUEUE_NETNS set and a small tcp_wmem, and only there
 the ReplyQueueLimit tests load (load_tests). The client has a small receive buffer and a large send buffer: it sends
 far ahead of the daemon, so its requests do not wait for the acknowledgements of the daemon.
+ReplyQueueLimit also ends the least recently used connection while its replies wait in the context.
 
 BurstWithReplies: a client that sends more requests than the queue limit in one burst, and then reads its replies.
 """
 
 import os
 import shutil
+import signal
 import socket
 import struct
 import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 from tactest import LINUX, SOURCE, DaemonTestCase, needs_loopback_net, radius, tacacs
+from tactest.daemon import sigstop
 
 NETNS = "TACTEST_REPLY_QUEUE_NETNS"
 UNSHARE = ["unshare", "--user", "--net", "--map-root-user"]
@@ -58,6 +62,46 @@ TIMEOUT = 10.0
 
 # in the namespace: lo up, then the small send buffers; sh gets the command as "$@"
 NETWORK = 'ip link set lo up && echo "%s" > /proc/sys/net/ipv4/tcp_wmem && exec "$@"' % TCP_WMEM
+
+
+AUTHOR_REPLY = 18       # bytes of an authorization reply without arguments: the header and 6
+
+
+def unix_receive_queue(pid):
+    """The bytes in the receive queues of the unix sockets of pid (its spawnd socket), from ss."""
+    out = subprocess.run(["ss", "-xpnH"], stdout=subprocess.PIPE, text=True, check=True).stdout
+    return sum(int(line.split()[2]) for line in out.splitlines() if "pid=%d," % pid in line)
+
+
+def tcp_queues(sport, dport):
+    """(Send-Q of the TCP socket with local port sport and peer port dport, Recv-Q of its peer), from ss."""
+    out = subprocess.run(["ss", "-tnH"], stdout=subprocess.PIPE, text=True, check=True).stdout
+    send = recv = None
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) >= 5 and f[3].endswith(":%d" % sport) and f[4].endswith(":%d" % dport):
+            send = int(f[2])
+        if len(f) >= 5 and f[3].endswith(":%d" % dport) and f[4].endswith(":%d" % sport):
+            recv = int(f[1])
+    if send is None or recv is None:
+        raise AssertionError("no connection %d - %d in:\n%s" % (sport, dport, out))
+    return send, recv
+
+
+def read_until_quiet(s, quiet):
+    """Read until nothing comes for quiet seconds. The number of bytes, and True at the end of the stream."""
+    count = 0
+    s.settimeout(quiet)
+    while True:
+        try:
+            data = s.recv(65536)
+        except socket.timeout:
+            return count, False
+        except ConnectionError:
+            return count, True
+        if not data:
+            return count, True
+        count += len(data)
 
 
 def namespace_problem():
@@ -172,6 +216,70 @@ class ReplyQueueLimit(DaemonTestCase):
         self.flood(lambda i: radius.Packet(radius.ACCESS_REQUEST, identifier=i % 256,
                                            attributes=[(radius.USER_NAME, b"alice")])
                    .encode(SECRET, message_authenticator=True), source="127.0.0.6", log="output queue full")
+
+    @unittest.skipUnless(shutil.which("ss"), "the queues from ss")
+    def test_ended_connection_sends_no_queued_reply_at_its_write_event(self):
+        """The least recently used connection ends while its replies wait in the context and its socket is ready
+        for output, in the same event batch: no byte of these replies goes out after the end."""
+        with mock.patch.dict(os.environ, IO_POLL_MECHANISM="4"):    # epoll: the events in the order they came
+            d = self.start_daemon("\tlast-recently-used limit = 1\n" + POLICY)
+        (worker,) = d.workers()
+        a = socket.socket()
+        self.addCleanup(a.close)
+        a.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+        a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+        a.settimeout(TIMEOUT)
+        a.connect(d.addr)
+        port = a.getsockname()[1]
+        sent = 0
+
+        def held():     # the bytes of replies that are in no kernel queue: the context holds them
+            return sent * AUTHOR_REPLY - sum(tcp_queues(d.addr[1], port))
+        while True:     # 16 requests more, until the socket of the daemon takes no more replies
+            for _ in range(16):
+                a.sendall(tacacs.Packet.author_request("alice", ["service=shell", "cmd="], session_id=0x6000 + sent)
+                          .encode(self.KEY))
+                sent += 1
+            deadline = time.monotonic() + TIMEOUT
+            while len(d.read_log("authorization").splitlines()) < sent and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(len(d.read_log("authorization").splitlines()), sent)
+            time.sleep(0.3)
+            first = held()
+            time.sleep(0.3)
+            if first > 0 and held() == first:   # not replies that wait only for the next write event
+                break
+            self.assertLess(sent, 4000)
+        in_context = held()
+        self.assertLessEqual(in_context, 64 * AUTHOR_REPLY)     # 64: the limit of that queue
+        time.sleep(0.3)     # the worker waits in epoll_wait()
+        sigstop(worker)
+        try:
+            b = d.connect()
+            self.addCleanup(b.close)
+            deadline = time.monotonic() + TIMEOUT
+            while not unix_receive_queue(worker) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(unix_receive_queue(worker), "spawnd did not pass the connection to the worker")
+            # read until the send queue of the daemon's socket is empty: the socket gets ready for output
+            before = 0
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                count, end = read_until_quiet(a, 0.3)
+                self.assertFalse(end)
+                before += count
+                if not count and not tcp_queues(d.addr[1], port)[0]:
+                    break
+            self.assertEqual(tcp_queues(d.addr[1], port)[0], 0)
+            self.assertGreater(before, 0)
+            time.sleep(0.3)
+        finally:
+            os.kill(worker, signal.SIGCONT)
+        self.assertEqual(b.pap("alice", "alicepw").status_name, "PASS")     # the worker handled the batch
+        after, end = read_until_quiet(a, 2.0)
+        self.assertEqual(before, sent * AUTHOR_REPLY - in_context)
+        self.assertTrue(end, "the ended connection stays open")
+        self.assertEqual(after, 0, "bytes for the ended connection after its end")
 
 
 class BurstWithReplies(DaemonTestCase):

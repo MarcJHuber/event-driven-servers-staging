@@ -718,7 +718,7 @@ class Denied(socket.socket):
         super().__init__(family, *args, **kw)
 socket.socket = Denied
 sys.path.insert(0, %r)
-import tactest
+import %s
 """
 
     FULL_PORT = """import socket, sys
@@ -734,9 +734,11 @@ print(daemon.sock_diag_missing(socket.IPPROTO_UDP))
 """
 
     def test_import_without_netlink(self):
-        p = subprocess.run([sys.executable, "-c", self.DENIED % daemon.TESTS], stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, timeout=60, check=False)
-        self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
+        for module in ("tactest", "test_radius"):    # test_radius: the sock_diag decorators of its tests
+            with self.subTest(module=module):
+                p = subprocess.run([sys.executable, "-c", self.DENIED % (daemon.TESTS, module)], stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, timeout=60, check=False)
+                self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
 
     def test_skip_without_udp_diag(self):
         """needs_udp_diag skips a test method and a test class where the kernel has no UDP sock_diag."""
