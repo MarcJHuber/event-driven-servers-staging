@@ -338,7 +338,9 @@ void dump_hex_mschap(u_char *data, size_t data_len, char **buf)
     }
 }
 
+#ifdef WITH_SSL
 static void set_tls_data(av_ctx *avc, struct tls_data *tls_data);
+#endif
 
 void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *const type, enum pw_ix pw_ix)
 {

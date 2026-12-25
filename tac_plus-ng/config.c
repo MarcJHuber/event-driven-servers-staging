@@ -6609,7 +6609,9 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
     int res = 0;
     str_t v_tmp = { 0 };
     str_t *v = &v_tmp;
+#ifdef WITH_SSL
     struct tls_data * tls_data = session->tls_data ? session->tls_data : session->ctx->tls_data;
+#endif
 
     if (!m)
 	return 0;

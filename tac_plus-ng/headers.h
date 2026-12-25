@@ -1063,7 +1063,9 @@ void cleanup_session(tac_session *, int);
 void cleanse_string(char *);
 struct log_item *parse_log_format(struct sym *, mem_t *);
 
+#ifdef WITH_SSL
 void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_too);
+#endif
 void mavis_lookup(tac_session *, void (*)(tac_session *), const char *const, enum pw_ix);
 void mavis_session_cancel(tac_session *);
 void mavis_dacl_lookup(tac_session *, void (*)(tac_session *), const char *const);
