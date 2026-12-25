@@ -6740,13 +6740,13 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 	    v = &session->ctx->vrf;
 	    break;
 #if defined(WITH_SSL)
-	case S_tls_conn_version:
-	    if (tls_data)
-		v = &tls_data->tls_conn_version;
+	case S_tls_conn_version:	// connection fields: from the context, also in an EAP session
+	    if (session->ctx->tls_data)
+		v = &session->ctx->tls_data->tls_conn_version;
 	    break;
 	case S_tls_conn_cipher:
-	    if (tls_data)
-		v = &tls_data->tls_conn_cipher;
+	    if (session->ctx->tls_data)
+		v = &session->ctx->tls_data->tls_conn_cipher;
 	    break;
 	case S_tls_peer_cert_issuer:
 	    if (tls_data)
@@ -6757,16 +6757,16 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 		v = &tls_data->tls_peer_cert_subject;
 	    break;
 	case S_tls_conn_cipher_strength:
-	    if (tls_data)
-		v = &tls_data->tls_conn_cipher_strength;
+	    if (session->ctx->tls_data)
+		v = &session->ctx->tls_data->tls_conn_cipher_strength;
 	    break;
 	case S_tls_peer_cn:
 	    if (tls_data)
 		v = &tls_data->tls_peer_cn;
 	    break;
 	case S_tls_psk_identity:
-	    if (tls_data)
-		v = &tls_data->tls_psk_identity;
+	    if (session->ctx->tls_data)
+		v = &session->ctx->tls_data->tls_psk_identity;
 	    break;
 #endif
 	case S_conn_protocol:
