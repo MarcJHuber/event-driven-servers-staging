@@ -63,8 +63,15 @@ FLOOD_TIME = 20.0
 BURST = 200             # more than the queue limit
 TIMEOUT = 10.0
 
-# in the namespace: lo up, then the small send buffers; sh gets the command as "$@"
-NETWORK = 'ip link set lo up && echo "%s" > /proc/sys/net/ipv4/tcp_wmem && exec "$@"' % TCP_WMEM
+SLOW_RTO = "127.0.0.7"  # the daemon address of the LRU end test: the route to it has rto_min 60 s
+
+
+def network(slow_route):
+    """The setup of the namespace: lo up, then the small send buffers, and with slow_route the route to SLOW_RTO.
+
+    sh gets the command as "$@"."""
+    route = " && ip route add local %s dev lo table local rto_min 60s" % SLOW_RTO if slow_route else ""
+    return 'ip link set lo up && echo "%s" > /proc/sys/net/ipv4/tcp_wmem%s && exec "$@"' % (TCP_WMEM, route)
 
 
 AUTHOR_REPLY = 18       # bytes of an authorization reply without arguments: the header and 6
@@ -108,7 +115,7 @@ def namespace_problem():
     for tool in ("unshare", "ip"):
         if not shutil.which(tool):
             return "no %s command" % tool
-    p = subprocess.run(UNSHARE + ["sh", "-c", NETWORK, "sh", "true"], stdout=subprocess.PIPE,
+    p = subprocess.run(UNSHARE + ["sh", "-c", network(False), "sh", "true"], stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=30, check=False)
     if p.returncode:
         return "no network namespace with TCP buffers of its own: " + p.stdout.decode("utf-8", "replace").strip()
@@ -117,10 +124,17 @@ def namespace_problem():
 
 def lru_problem():
     """Why the LRU end test cannot run here, or None: it reads the TCP queues with ss and the spawnd queue with
-    sock_diag, it needs epoll, and it reads the wchan of the worker."""
+    sock_diag, it needs epoll, it reads the wchan of the worker, and it needs the route to SLOW_RTO."""
     if not shutil.which("ss"):
         return "no ss command"
-    return unix_diag_missing() or epoll_missing() or wchan_missing()
+    problem = unix_diag_missing() or epoll_missing() or wchan_missing()
+    if problem:
+        return problem
+    p = subprocess.run(UNSHARE + ["sh", "-c", network(True), "sh", "true"], stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=30, check=False)
+    if p.returncode:
+        return "no route with rto_min: " + p.stdout.decode("utf-8", "replace").strip()
+    return None
 
 
 class Namespace(unittest.TestCase):
@@ -135,8 +149,8 @@ class Namespace(unittest.TestCase):
         lru = lru_problem()
         if lru:
             env[LRU_PROBLEM] = lru
-        p = subprocess.run(UNSHARE + ["sh", "-c", NETWORK, "sh", sys.executable, "-m", "unittest", "-v", *selection,
-                                      MODULE],
+        p = subprocess.run(UNSHARE + ["sh", "-c", network(not lru), "sh", sys.executable, "-m", "unittest", "-v",
+                                      *selection, MODULE],
                            cwd=os.path.dirname(os.path.abspath(__file__)), env=env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            timeout=INNER_TIMEOUT, check=False)
@@ -238,12 +252,16 @@ class ReplyQueueLimit(DaemonTestCase):
         if os.environ.get(LRU_PROBLEM):
             self.skipTest(os.environ[LRU_PROBLEM])
         with mock.patch.dict(os.environ, IO_POLL_MECHANISM="4"):    # epoll: the events in the order they came
-            d = self.start_daemon("\tlast-recently-used limit = 1\n" + POLICY)
+            d = self.start_daemon("\tlast-recently-used limit = 1\n" + POLICY, address=SLOW_RTO)
         (worker,) = d.workers()
         a = socket.socket()
         self.addCleanup(a.close)
         a.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
         a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+        # Linux 6.17+ can drop the ACKs to a client with a full receive buffer: no request waits for an ACK (Nagle,
+        # one segment for each batch), and no retransmission timeout (SLOW_RTO) cuts the congestion window of the client
+        a.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        a.bind(("127.0.0.1", 0))    # the replies take the route with the usual rto_min
         a.settimeout(TIMEOUT)
         a.connect(d.addr)
         port = a.getsockname()[1]
@@ -252,10 +270,10 @@ class ReplyQueueLimit(DaemonTestCase):
         def held():     # the bytes of replies that are in no kernel queue: the context holds them
             return sent * AUTHOR_REPLY - sum(tcp_queues(d.addr[1], port))
         while True:     # 16 requests more, until the socket of the daemon takes no more replies
-            for _ in range(16):
-                a.sendall(tacacs.Packet.author_request("alice", ["service=shell", "cmd="], session_id=0x6000 + sent)
-                          .encode(self.KEY))
-                sent += 1
+            a.sendall(b"".join(tacacs.Packet.author_request("alice", ["service=shell", "cmd="],
+                                                            session_id=0x6000 + sent + i).encode(self.KEY)
+                               for i in range(16)))
+            sent += 16
             deadline = time.monotonic() + TIMEOUT
             while len(d.read_log("authorization").splitlines()) < sent and time.monotonic() < deadline:
                 time.sleep(0.02)
