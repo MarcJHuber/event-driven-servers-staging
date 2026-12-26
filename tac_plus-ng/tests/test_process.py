@@ -1447,6 +1447,17 @@ class WorkerConfigurationError(DaemonTestCase):
             self.assertLess(time.monotonic(), deadline, message + "\n" + d.stderr_tail())
             select.select([], [], [], 0.1)
 
+    def login_and_wait_for_done(self, d):
+        """A login, then spawnd reads its SCM_DONE, and so the SCM_MAX that the worker sent before on that socket.
+
+        A spawnd that read no SCM_MAX stops at a worker exit with 78 ("config_read" in periodics()).
+        """
+        self.login_within(d, 10, "no login before the change")
+        with d.connect(timeout=10.0) as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+            wait_for(self, lambda: connections(d.pid) > 0, "spawnd did not count the connection")
+        wait_for(self, lambda: connections(d.pid) == 0, "spawnd did not read SCM_DONE")
+
     def write(self, path, text):
         with open(path + ".new", "w") as f:
             f.write(text)
@@ -1454,7 +1465,7 @@ class WorkerConfigurationError(DaemonTestCase):
 
     def break_and_fix(self, d, path, bad, good):
         """Write bad to path, end the workers, see the new workers fail, then write good: a new worker serves."""
-        self.login_within(d, 10, "no login before the change")
+        self.login_and_wait_for_done(d)
         self.write(path, bad)
         for pid in d.workers():
             os.kill(pid, signal.SIGKILL)
@@ -1487,7 +1498,7 @@ class WorkerConfigurationError(DaemonTestCase):
         """spawnd exited with EX_TEMPFAIL (75) when no new worker took the connection: "Giving up".
 
         strace makes each sendmsg() of the master fail with ECONNREFUSED, the error for a new worker that exited
-        before the hand-over. The new workers read the bad file and exit; spawnd logs each exit (exit code 78) to syslog.
+        before the hand-over. A new worker reads the bad file and exits; spawnd logs that exit (exit code 78) to syslog.
         """
         if syslog_outside(self):
             return
@@ -1495,7 +1506,7 @@ class WorkerConfigurationError(DaemonTestCase):
         addresses = self.scratch_file("addresses", "127.0.0.3\n")
         d = self.start_daemon(POLICY + '\tdevice filenas {\n\t\taddress file = "%s"\n\t\tkey = filekey\n\t}\n' % addresses,
                               check=False)
-        self.login_within(d, 10, "no login before the change")
+        self.login_and_wait_for_done(d)
         self.write(addresses, "no-address\n")
         for pid in d.workers():
             os.kill(pid, signal.SIGKILL)
