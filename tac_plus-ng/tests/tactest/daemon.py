@@ -35,10 +35,10 @@ master's process group with setsid(), so killpg() can't reach them.
 import contextlib
 import ctypes
 import errno
+import fcntl
 import functools
 import glob
 import os
-import random
 import re
 import select
 import shutil
@@ -50,7 +50,7 @@ import sys
 import tempfile
 import time
 
-from . import config, radius
+from . import config, portspace, radius
 from .tacacs import Closed, Connection, ProtocolError
 
 EX_TEMPFAIL = 75        # spawnd at its start: a listener without "bind retry delay" did not bind
@@ -185,102 +185,59 @@ def scratch_dir(name):
 
 # --- ports -------------------------------------------------------------------
 
-EPHEMERAL = "/proc/sys/net/ipv4/ip_local_port_range"
-UNPRIVILEGED = "/proc/sys/net/ipv4/ip_unprivileged_port_start"
-EPHEMERAL_SYSCTL = {"freebsd": ("net.inet.ip.portrange.first", "net.inet.ip.portrange.last"),
-                    "darwin": ("net.inet.ip.portrange.first", "net.inet.ip.portrange.last"),
-                    "openbsd": ("net.inet.ip.portfirst", "net.inet.ip.portlast")}
-FALLBACK_PORTS = range(2000, 10000)     # only when sysctl fails: below the ephemeral ranges of FreeBSD and macOS
+@functools.cache
+def candidate_ports():
+    """The port numbers of the run, in the order in which the run counter gives them (portspace.RANGES)."""
+    text = os.environ.get(portspace.RANGES)
+    if not text:
+        raise DaemonError("%s is unset (%s)" % (portspace.RANGES, portspace.describe()))
+    return tuple(port for part in text.split(",") for first, last in [map(int, part.split("-"))]
+                 for port in range(first, last + 1))
 
 
-def ephemeral_range():
-    """(first, last) of the ports that bind(0) and connect() take, or None if the kernel does not tell."""
-    try:
-        with open(EPHEMERAL) as f:
-            return tuple(map(int, f.read().split()))
-    except FileNotFoundError:
-        pass
-    names = EPHEMERAL_SYSCTL.get(re.sub(r"\d+$", "", sys.platform))
-    if names is None:
-        return None
-    try:
-        out = subprocess.run(["sysctl", "-n", *names], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             check=True, text=True).stdout
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        return None
-    return tuple(map(int, out.split()))
+class PortCounter:
+    """Gives each port number of the run at most once: the size of the run's counter file is the next index."""
 
-
-def port_block():
-    """The test ports of this process: its xdist worker's share of the ports outside the ephemeral range.
-
-    The clients and daemons of all workers get their bind(0) and connect() ports from the ephemeral
-    range, so a port from there can be taken between the pick and the bind of spawnd.
-    """
-    ephemeral = ephemeral_range()
-    if ephemeral is None:
-        ports = list(FALLBACK_PORTS)
-    else:
-        first, last = sorted(ephemeral)     # FreeBSD keeps first > last as written
-        try:
-            with open(UNPRIVILEGED) as f:
-                low = max(1024, int(f.read()))
-        except FileNotFoundError:   # Linux before 4.11, and the BSDs (1024 by default)
-            low = 1024
-        # not 65535: ldap3 2.9 refuses it (check_port() takes range(0, 65535))
-        ports = [*range(low, first), *range(max(low, last + 1), 65535)]
-        if not ports:
-            raise DaemonError("no ports for the tests outside the ephemeral range %d-%d" % (first, last))
-    block = os.environ.get("TACTEST_PORT_BLOCK")     # conftest.py sets it from the xdist controller
-    if block is None:
-        if "PYTEST_XDIST_WORKER" in os.environ:
-            raise DaemonError("xdist worker without TACTEST_PORT_BLOCK: conftest.py of %s did not run" % TESTS)
-        return ports
-    index, count = int(block), int(os.environ["PYTEST_XDIST_WORKER_COUNT"])
-    if not 0 <= index < count:
-        raise DaemonError("port block %d of %d" % (index, count))
-    size = len(ports) // count
-    if not size:
-        raise DaemonError("%d ports for the tests do not give %d port blocks" % (len(ports), count))
-    return ports[index * size:(index + 1) * size]
-
-
-class PortAllocator:
-    """Gives the ports of a block in turn, from a random start, and skips a port that a trial bind finds in use."""
-
-    def __init__(self, ports):
-        self.ports = ports
-        self.next = random.randrange(len(ports))   # other test runs on the host start elsewhere
-
-    def take(self, address, kind, exclude=()):
+    def take(self, address, kind):
+        ports = candidate_ports()
         family = socket.AF_INET6 if ":" in address else socket.AF_INET
-        for _ in range(len(self.ports)):
-            port = self.ports[self.next]
-            self.next = (self.next + 1) % len(self.ports)
-            if port in exclude:
-                continue
+        while True:
+            index = self.next_index()
+            if index >= len(ports):
+                raise DaemonError("the run took all %d port numbers (%s)" % (len(ports), portspace.describe()))
             with socket.socket(family, kind) as s:
                 try:
-                    s.bind((address, port))
-                except OSError as e:
+                    s.bind((address, ports[index]))
+                except OSError as e:    # host mode: a service of the host has it
                     if e.errno not in (errno.EADDRINUSE, errno.EACCES):
                         raise
                     continue
-            return port
-        raise DaemonError("all %d ports of the port block are in use on %s" % (len(self.ports), address))
+            return ports[index]
+
+    @staticmethod
+    def next_index():
+        path = os.environ.get(portspace.COUNTER)
+        if not path:
+            raise DaemonError("%s is unset (%s)" % (portspace.COUNTER, portspace.describe()))
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND)     # no O_CREAT: a new file would give the numbers again
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            index = os.fstat(fd).st_size
+            os.write(fd, b".")
+        finally:
+            os.close(fd)
+        return index
 
 
-@functools.cache
-def _allocator():
-    return PortAllocator(port_block())
+_counter = PortCounter()
 
 
-def free_port(address, exclude=()):
-    return _allocator().take(address, socket.SOCK_STREAM, exclude)
+def free_port(address):
+    return _counter.take(address, socket.SOCK_STREAM)
 
 
-def free_udp_port(address, exclude=()):
-    return _allocator().take(address, socket.SOCK_DGRAM, exclude)
+def free_udp_port(address):
+    return _counter.take(address, socket.SOCK_DGRAM)
 
 
 def bind_shared(sock, address, port=0, options=(socket.SO_REUSEADDR,)):
@@ -1028,14 +985,11 @@ class Daemon:
         returns, and the test checks exit_code.
         """
         self.port = free_port(self.address)
-        taken = {self.port}     # the allocator can come back to a port of this start before spawnd binds it
         if self.udp:
-            self.udp_port = self.inherit.getsockname()[1] if self.inherit else free_udp_port(self.address, taken)
-            taken.add(self.udp_port)
+            self.udp_port = self.inherit.getsockname()[1] if self.inherit else free_udp_port(self.address)
         for name, options in self.listen.items():
             udp = re.search(r"protocol\s*=\s*udp", options, re.I)
-            self.ports[name] = (free_udp_port if udp else free_port)(self.address, taken)
-            taken.add(self.ports[name])
+            self.ports[name] = (free_udp_port if udp else free_port)(self.address)
         self.write_config()
         stderr = open(self.stderr_path, "ab")
         argv = [binary(self.program)]

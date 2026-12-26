@@ -4113,12 +4113,12 @@ class CachedUserRealm(DaemonTestCase):
         perl = shutil.which("perl")
         if not perl or not {"crypto", "openssl"} <= features():
             self.skipTest("The MS-CHAP backend needs Perl and a build with WITH_CRYPTO and OpenSSL")
-        tests = os.path.dirname(os.path.dirname(tacacs.__file__))
+        harness = os.path.dirname(tacacs.__file__)
         helper = self.scratch_file("ntlm_auth", f"#!{sys.executable}\n" + """
 import sys
 
 sys.path.insert(0, %r)
-from tactest import crypto
+import crypto   # not the tactest package: its import enters a port space (mavis gives only the setenv variables)
 
 fields = dict(line.rstrip().split(": ", 1) for line in sys.stdin if ": " in line)
 challenge = bytes.fromhex(fields["LANMAN-Challenge"])
@@ -4129,7 +4129,7 @@ print("Authenticated: Yes" if ok else "Authenticated: No")
 if ok and fields.get("Request-User-Session-Key") == "Yes":
     print("User-Session-Key:", crypto.md4(crypto.nt_hash(password)).hex())
 print(".")
-""" % tests)
+""" % harness)
         os.chmod(helper, 0o755)
         lib = os.path.join(prefix(), "lib", "mavis")
         backend = os.path.join(lib, "mavis_tacplus-ng_ntlmauth.pl")

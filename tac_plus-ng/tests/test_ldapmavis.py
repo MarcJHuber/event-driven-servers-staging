@@ -42,8 +42,9 @@ import unittest.mock
 import urllib.parse
 from typing import ClassVar
 
-from tactest import LINUX, DaemonTestCase, Stub, concurrently, config, cpu_bound_connection, ipv6_available, prefix, tls
-from tactest.daemon import CPU_BUDGET, cpu_seconds, features, free_port, sanitizer_env, sanitizers
+from tactest import (LINUX, DaemonTestCase, Stub, concurrently, config, cpu_bound_connection, ipv6_available, portspace,
+                     prefix, tls)
+from tactest.daemon import CPU_BUDGET, candidate_ports, cpu_seconds, features, free_port, sanitizer_env, sanitizers
 from test_tac_plus import MAVIS_BACKEND, TAC_PLUS
 
 SLAPD = shutil.which("slapd") or "/usr/sbin/slapd"
@@ -651,21 +652,15 @@ def libldap_set_password(url, dn, old, new):
 def listener_address(addresses, client):
     """The address that client(port) connects to first, with a listener on each of addresses (one port); None if it
     connects to none of them. Each listener closes the connection that it accepts."""
-    for _ in range(20):
-        listeners = []
-        port = 0
-        try:
-            for addr in addresses:
-                listeners.append(socket.socket(socket.AF_INET6 if ":" in addr else socket.AF_INET))
-                listeners[-1].bind((addr, port))
-                listeners[-1].listen()
-                port = listeners[-1].getsockname()[1]
-            break
-        except OSError:
-            for s in listeners:
-                s.close()
-    else:
-        raise AssertionError(f"no port that is free on {addresses}")
+    port = free_port(addresses[0])
+    listeners = []
+    try:
+        for addr in addresses:     # SO_REUSEADDR: host mode, port in TIME_WAIT on an address after the pick
+            listeners.append(socket.create_server((addr, port), family=socket.AF_INET6 if ":" in addr else socket.AF_INET))
+    except BaseException:
+        for s in listeners:
+            s.close()
+        raise
     errors = []
 
     def run():
@@ -699,6 +694,31 @@ def listener_address(addresses, client):
     return found
 
 
+class ListenerAddress(unittest.TestCase):
+    @unittest.skipUnless(ipv6_available(), "no IPv6")
+    @unittest.skipIf(portspace.in_host_mode(), "host mode: an earlier run can leave the number in TIME_WAIT on ::1")
+    def test_port_in_time_wait_on_the_second_address(self):
+        """Host mode after an earlier run: the number is free on ::1 and in TIME_WAIT on 127.0.0.1."""
+        port = free_port("127.0.0.1")
+        with socket.create_server(("127.0.0.1", port)) as listener, \
+                socket.create_connection(("127.0.0.1", port), timeout=10) as client:
+            listener.accept()[0].close()    # the side of the port closes first: it keeps TIME_WAIT
+            self.assertEqual(client.recv(1), b"")
+        fd, counter = tempfile.mkstemp(dir=os.environ.get("TACTEST_WORKDIR"))
+        os.close(fd)
+        self.addCleanup(os.unlink, counter)
+        ports = []
+
+        def client(p):
+            ports.append(p)
+            socket.create_connection(("127.0.0.1", p), timeout=10).close()
+        self.addCleanup(candidate_ports.cache_clear)    # the numbers of the run again
+        with unittest.mock.patch.dict(os.environ, {portspace.RANGES: "%d-%d" % (port, port), portspace.COUNTER: counter}):
+            candidate_ports.cache_clear()
+            found = listener_address(["::1", "127.0.0.1"], client)
+        self.assertEqual((found, ports), ("127.0.0.1", [port]))
+
+
 def libldap_bind(port):
     """An anonymous bind of the libldap of ldapmavis-mt to ldap://localhost:port."""
     lib = ctypes.CDLL(libldap())
@@ -723,23 +743,23 @@ class Slapd:
     """slapd on 127.0.0.1, configuration and database in directory/"slapd data" (the blank tests the quoting)."""
 
     def __init__(self, directory, entries="", tls="", starttls=False, root_dse="by * read", access=ACCESS, *, acl="",
-                 sizelimit="unlimited", addr="127.0.0.1", database="", modules_more="", ldapi=False):
+                 sizelimit="unlimited", addr="127.0.0.1", database="", modules_more="", ldapi=False, port=None):
         """entries: more LDIF entries; tls: TLS lines for slapd.conf, with them slapd listens on ldaps:// only, or on
         ldap:// for StartTLS; root_dse: the "by" clauses of the root DSE.
 
         access: the global access lines of slapd.conf; acl, sizelimit: see slapd.conf. addr: the server address.
         database: more lines for the database section, for example limits; modules_more: more module lines.
-        ldapi: also listen on a Unix socket.
+        ldapi: also listen on a Unix socket. port: the port of url (default: from free_port()), also before start().
         """
         self.scheme = "ldaps" if tls and not starttls else "ldap"
         self.addr = addr
+        self.port = port or free_port(addr)     # before the directories: a failed pick leaves none
         # a short directory: the path of a Unix socket has a limit of about 100 bytes
         self.ldapi_dir = tempfile.mkdtemp(prefix="ldapi-") if ldapi else None
         directory = os.path.join(directory, "slapd data")
         os.mkdir(directory)
         self.dir = directory
         self.proc = None
-        self.port = None
         self.log = os.path.join(directory, "slapd.log")
         self.conf = os.path.join(directory, "slapd.conf")
         schema = first_existing(SCHEMA_DIRS)
@@ -774,12 +794,8 @@ class Slapd:
     def ldapi_url(self):
         return "ldapi://" + urllib.parse.quote(os.path.join(self.ldapi_dir, "s"), safe="")
 
-    def start(self, port=None):
-        """Start slapd; a restart keeps the port.
-
-        port: a port that free_port() gave before, for a slapd that starts after its clients know the URL.
-        """
-        self.port = port or self.port or free_port(self.addr)
+    def start(self):
+        """Start slapd on the port of url; a restart keeps it."""
         offset = os.path.getsize(self.log) if os.path.exists(self.log) else 0
         with open(self.log, "ab") as log:
             # -d keeps slapd in the foreground; 256 logs the connections and operations
@@ -2602,9 +2618,10 @@ memberUid: pat
         self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
         slapd.stop()
         # people is gone: the rule "ops in people" does not match
-        changed = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))), ldif + ops)
+        changed = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))), ldif + ops,
+                        port=slapd.port)
         self.addCleanup(changed.stop)
-        changed.start(slapd.port)
+        changed.start()
         with d.connect() as c:
             r = c.ascii_login("rex", "rexpw")
         self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
@@ -3113,23 +3130,8 @@ class SameServerPasswordChangeTests:
                       pia("pia-first"), addr=first_addr)
         self.addCleanup(first.stop)
 
-        def start_first():
-            holder.close()
-            first.start(port)
-        # a bound socket without listen() refuses connections and keeps the port from the back-end
-        for _ in range(20):
-            holder = socket.socket(socket.AF_INET6 if ":" in first_addr else socket.AF_INET)
-            self.addCleanup(holder.close)
-            holder.bind((first_addr, 0))
-            port = holder.getsockname()[1]
-            try:
-                proxy = BindProxy(second.port, self.SECOND_CONNECTION_AFTER, start_first, proxy_addr,
-                                  port if localhost else 0)
-                break
-            except OSError:
-                holder.close()
-        else:
-            raise AssertionError(f"no port that is free on {first_addr} and {proxy_addr}")
+        port = first.port   # no listener on it until first.start(): the back-end's first connection is refused
+        proxy = BindProxy(second.port, self.SECOND_CONNECTION_AFTER, first.start, proxy_addr, port if localhost else 0)
         self.addCleanup(proxy.close)
         url = f"ldap://localhost:{port}" if localhost else f"ldap://127.0.0.1:{port} {proxy.url}"
         request = {"4": "pia", "8": "piapw", "50": "Newpw123", "49": "CHPW"}
@@ -4073,17 +4075,17 @@ class SlapdStart(unittest.TestCase):
 
 
     def test_start_on_a_given_port_fails_when_it_is_taken(self):
-        """start(port) cannot change the port that the clients know: a taken port fails at once, with the slapd log."""
+        """start() cannot change the port that the clients know: a taken port fails at once, with the slapd log."""
         directory = tempfile.mkdtemp(prefix="slapd-start-")
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         holder = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(holder.close)
-        slapd = Slapd(directory)
+        slapd = Slapd(directory, port=holder.getsockname()[1])
         self.addCleanup(slapd.stop)
         # the errno number, not the strerror() text: musl says "Address in use", glibc "Address already in use"
         with self.assertRaisesRegex(AssertionError, r"slapd did not start(.|\n)*daemon: bind\(\d+\) failed errno=%d "
                                     % errno.EADDRINUSE):
-            slapd.start(holder.getsockname()[1])
+            slapd.start()
         self.assertEqual(slapd.port, holder.getsockname()[1])
 
     def test_start_fails_at_once_when_another_socket_takes_its_port(self):
@@ -4198,7 +4200,7 @@ class LdapPerl(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTest
         request connects again, to the next server of LDAP_HOSTS."""
         first, second = self.slapd(person("pia")), self.slapd(person("pia"))
         # the proxy stops listening on the first bind as LDAP_USER and keeps that connection
-        proxy = BindProxy(first.port, READER, lambda: proxy.close())
+        proxy = BindProxy(first.port, READER, lambda: proxy.close(), listen=free_port("127.0.0.1"))
         self.addCleanup(proxy.close)
         request = {"4": "pia", "8": "piapw", "50": "Newpw123", "49": "CHPW"}
         answers = self.ask(types.SimpleNamespace(url=f"{proxy.url} {second.url}"), (request, request),
@@ -5042,17 +5044,12 @@ class LdapPerlOldChangeOrder(LdapHarness, DaemonTestCase):
         first = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))),
                       lou("staff"))
         self.addCleanup(first.stop)
-        # a bound socket without listen() refuses connections and keeps the port from the daemon
-        holder = socket.socket()
-        self.addCleanup(holder.close)
-        holder.bind(("127.0.0.1", 0))
-        port = holder.getsockname()[1]
-        d = self.start(second, f"ldap://127.0.0.1:{port} {second.url}", LDAP_SERVER_TYPE="generic", USE_MEMBEROF="1",
+        # no listener on the port of first until first.start(): the daemon's connections are refused
+        d = self.start(second, f"{first.url} {second.url}", LDAP_SERVER_TYPE="generic", USE_MEMBEROF="1",
                        REQUIRE_AD_GROUP_PREFIX="1", FLAG_CACHE_CONNECTION="1")
         with d.connect() as c:
             self.assertEqual(c.pap("lou", "loupw").status_name, "PASS")
-        holder.close()
-        first.start(port)
+        first.start()
         with d.connect() as c:
             r = c.ascii_login("lou", "", data=["loupw", "Newpw123", "Newpw123"])
         self.assertEqual(r.statuses[-1], "FAIL", r)
@@ -5072,17 +5069,12 @@ class LdapPerlOldChangeOrder(LdapHarness, DaemonTestCase):
                 first = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))),
                               person(user, f"objectClass: tacacsAccount\n{flag}"))
                 self.addCleanup(first.stop)
-                # a bound socket without listen() refuses connections and keeps the port from the daemon
-                holder = socket.socket()
-                self.addCleanup(holder.close)
-                holder.bind(("127.0.0.1", 0))
-                port = holder.getsockname()[1]
-                d = self.start(second, f"ldap://127.0.0.1:{port} {second.url}", LDAP_SERVER_TYPE="tacacs_schema",
+                # no listener on first.url before first.start(): connections to it are refused
+                d = self.start(second, f"{first.url} {second.url}", LDAP_SERVER_TYPE="tacacs_schema",
                                FLAG_CACHE_CONNECTION="1")
                 with d.connect() as c:
                     self.assertEqual(c.pap(user, f"{user}pw").status_name, "PASS")
-                holder.close()
-                first.start(port)
+                first.start()
                 with d.connect() as c:
                     r = c.ascii_login(user, "", data=[f"{user}pw", "Newpw123", "Newpw123"])
                 self.assertEqual(r.statuses[-1], status, r)
@@ -6472,11 +6464,7 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
         down = free_port("127.0.0.1")
         slapd = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))))
         self.addCleanup(slapd.stop)
-        # a bound socket without listen() refuses connections and keeps the port of the later slapd
-        holder = socket.socket()
-        self.addCleanup(holder.close)
-        holder.bind(("127.0.0.1", 0))
-        slapd.port = holder.getsockname()[1]
+        # no listener on the port of slapd until slapd.start(): the connections are refused
         extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"})
         hosts = f"ldap://127.0.0.1:{down} {slapd.url}"
         d = self.start_daemon("authentication fallback period = 3\n" +
@@ -6485,7 +6473,6 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
         # a backend error: the fallback-only user can log in
         self.assert_login(d, "FAIL")
         self.assertLess(time.monotonic() - start, 5)
-        holder.close()
         slapd.start()
         # just after the fallback period: each new pool tries a failed address again at once
         select.select([], [], [], 4)

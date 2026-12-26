@@ -6,7 +6,7 @@
 # come from the tests themselves: 127.0.0.2-254 and each other 127.x.y.z
 # address that a test names (network addresses ending in .0 excepted), on
 # the BSDs only; and on every system each fd00:7ac::/64 address, the second
-# local IPv6 address of the tests.
+# local IPv6 address of the tests. --list and --list6 print the addresses.
 
 set -e
 
@@ -27,18 +27,21 @@ addrs() {
 # an assignment: set -e stops the script if the pipeline fails ("for a in $(...)" would not)
 aliases=$(addrs | sort -u | grep -vx '127\.0\.0\.1')
 
+named6=$(grep -ohE 'fd00:7ac::[0-9a-f]+' "$TESTS"/*.py "$TESTS"/tactest/*.py) || [ $? -eq 1 ] || exit 1
+# an assignment before the first change: set -e stops the script if sort fails
+aliases6=$(echo "$named6" | sort -u)
+
 case "$#:$1" in
 0:) ;;
 1:--list)	# tactest/daemon.py: LOOPBACK_NET checks that each of these addresses can be bound
 	echo "$aliases"
 	exit 0 ;;
-*)	echo "usage: loopback-aliases [--list]" >&2
+1:--list6)	# tactest/portspace.py adds these addresses to lo of the network namespace of a test run
+	echo "$aliases6"
+	exit 0 ;;
+*)	echo "usage: loopback-aliases [--list | --list6]" >&2
 	exit 2 ;;
 esac
-
-named6=$(grep -ohE 'fd00:7ac::[0-9a-f]+' "$TESTS"/*.py "$TESTS"/tactest/*.py) || [ $? -eq 1 ] || exit 1
-# an assignment before the first change: set -e stops the script if sort fails
-aliases6=$(echo "$named6" | sort -u)
 
 # an address that the interface has stays as it is, also on a second run
 n=0

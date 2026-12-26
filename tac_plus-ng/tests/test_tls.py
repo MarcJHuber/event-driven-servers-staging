@@ -59,7 +59,7 @@ from unittest import mock
 
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, cpu_seconds, features, needs_loopback_net, needs_syslog,
                      needs_udp_diag, needs_wchan, radius, sample, syslog_outside, tacacs, tls, udp_diag_missing, wchan)
-from tactest.daemon import (alive, binary, free_udp_port, parse_only, port_block, proc_stat, process_title, sigstop,
+from tactest.daemon import (alive, binary, candidate_ports, free_udp_port, parse_only, proc_stat, process_title, sigstop,
                             spawnd_queue, udp_sockets, unix_diag_missing)
 from test_process import DoneMessagesWaitForSpawnd, resume
 
@@ -1796,7 +1796,7 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
             self.assertEqual(self.dtls().access_request("alice", "alicepw").code_name, "Access-Accept")
         ports = sessions() - before
         self.assertEqual(len(ports), 2, ports)
-        self.assertEqual(ports - set(port_block()), set(), "ports outside the test ports")
+        self.assertEqual(ports - set(candidate_ports()), set(), "ports outside the test ports")
 
     def test_access_accept(self):
         r = self.dtls().access_request("alice", "alicepw")
