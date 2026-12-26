@@ -5565,6 +5565,12 @@ void tac_rewrite_user(tac_session * session)
 				  replacement, PCRE2_ZERO_TERMINATED, outbuf, &outlen);
 	    pcre2_match_data_free(match_data);
 	    report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: '%s' <=> '%s' = %d", e->name, session->username, rc);
+	    if (rc < 0) {	// the profile cannot map the name
+		PCRE2_UCHAR buffer[256];
+		pcre2_get_error_message(rc, buffer, sizeof(buffer));
+		regex_match_error(session, e->name, (char *) buffer);
+		break;
+	    }
 	    if (rc > 0) {
 		session->username = mem_strndup(session->mem, outbuf, outlen);
 		session->username_rewritten = 1;

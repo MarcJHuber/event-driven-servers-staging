@@ -2158,6 +2158,7 @@ host = ... {
     rewrite user = rewriteRule
     ...
 }</screen>
+        <para>If a rewrite expression stops with an error, the profile cannot rewrite the user name, and the request fails. For example, with <literal>regex-match-case = no</literal>, the match stops with an error at a user name with a byte that is not part of a UTF-8 character. tac_plus logs the error.</para>
         <para>Please keep in mind that this is experimental ...</para>
       </section>
       <section>

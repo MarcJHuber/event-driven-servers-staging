@@ -14,8 +14,8 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import (GROUP_DB, LINUX, DaemonTestCase, Stub, config, crypto, features, prefix, run_with_group_db,
-                     sample)
+from tactest import (GROUP_DB, LINUX, DaemonTestCase, Stub, config, crypto, features, needs_loopback_net, prefix,
+                     run_with_group_db, sample)
 from tactest.daemon import cpu_ns, cpu_seconds, parse_only, proc_stat, sanitizers
 from tactest.tacacs import (ACCT_FLAG_STOP, AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
                             VERSION_ONE, Packet)
@@ -817,6 +817,38 @@ class GroupsFilterOnMalformedList(TacPlusTestCase):
 # stops at the match limit
 BACKTRACK = "a" * 40 + "!"
 
+
+@needs_loopback_net
+class RewriteUserError(TacPlusTestCase):
+    """A user rewrite that stops with an error cannot map the name: the request fails, with no other user."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	regex-match-case = no
+	user backend = mavis
+	pap backend = mavis
+	rewrite = tenant { rewrite /^.*$$/ cust1-$$0 }
+	host = customer {
+		address = 127.0.0.62/32
+		key = tactest
+		rewrite user = tenant
+	}
+"""
+    PROFILE = "{ service = shell { script = { permit } } }"
+
+    def setUp(self):
+        super().setUp()
+        Stub(self.daemon).set(users={"cust1-alice": {"password": "pw", "profile": self.PROFILE},
+                                     "bob\udcff": {"password": "pw", "profile": self.PROFILE}})
+
+    def test_login_fails(self):
+        self.assertEqual(self.connect(source="127.0.0.62").pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(self.connect(source="127.0.0.62").pap(b"bob\xff", "pw").status_name, "FAIL")
+
+    def test_authorization_fails(self):
+        c = self.connect(source="127.0.0.62")
+        self.assertEqual(c.author("alice", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        c = self.connect(source="127.0.0.62")
+        self.assertEqual(c.author(b"bob\xff", ["service=shell", "cmd="]).status_name, "FAIL")
 
 class RegexMatchError(TacPlusTestCase):
     """A PCRE2 match that stops with an error decides nothing: the request fails.
