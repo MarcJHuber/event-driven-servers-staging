@@ -1111,7 +1111,7 @@ static void mavis_ctx_lookup_final(struct context *ctx, av_ctx *avc)
 	(result = av_get(avc, AV_A_RESULT)) && !strcmp(result, AV_V_RESULT_OK)) {
 
 	char *profile = av_get(avc, AV_A_TACPROFILE);
-	if (profile) {
+	if (!ctx->host && profile) {
 	    tac_host *h = mem_alloc(ctx->mem, sizeof(tac_host));
 	    h->mem = ctx->mem;
 	    init_host(h, ctx->host, ctx->realm, 0);

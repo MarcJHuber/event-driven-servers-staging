@@ -435,6 +435,7 @@ void complete_realm(tac_realm *r)
 	RS(default_host->type6key, NULL);
 	RS(default_host->tacngkey, NULL);
 	RS(tls_psk_key_exchange, S_unknown);
+	RS(mavis_crl, TRISTATE_DUNNO);
 	RS(eap, TRISTATE_DUNNO);
 	RS(eap_cert, NULL);
 	RS(eap_key, NULL);
@@ -2647,8 +2648,13 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    }
 	    sym_get(sym);	/* skip closebra */
 	    continue;
-#endif
-#if defined(WITH_SSL)
+	case S_crl:
+	    sym_get(sym);
+	    parse(sym, S_backend);
+	    parse(sym, S_equal);
+	    parse(sym, S_mavis);
+	    r->mavis_crl = TRISTATE_YES;
+	    continue;
 	case S_tls:
 	    sym_get(sym);
 	    switch (sym->code) {
@@ -3333,6 +3339,9 @@ static char *user_profile_key(tac_session *session, size_t *key_len)
 	return NULL;
     str_t priv_lvl = { .txt = (char *) &session->priv_lvl, .len = sizeof(session->priv_lvl) };
     str_t host = { .txt = (char *) &session->host, .len = sizeof(session->host) };
+#ifdef WITH_SSL
+    str_t no_tls = { 0 };
+#endif
     // a rewrite in the ruleset changes the user name only if no device script did
     char rewritten = session->username_rewritten;
     str_t rewritten_s = { .txt = &rewritten, .len = 1 };
@@ -3340,6 +3349,10 @@ static char *user_profile_key(tac_session *session, size_t *key_len)
 	&rewritten_s, &session->nac_dns_name, &session->ctx->device_dns_name, &host, &priv_lvl, &session->service, &session->protocol,
 	or_none(session->type), or_none(session->authen_action), or_none(session->authen_type), or_none(session->authen_service),
 	or_none(session->authen_method)
+#ifdef WITH_SSL
+	, session->tls_data ? &session->tls_data->tls_peer_cert_issuer : &no_tls,
+	session->tls_data ? &session->tls_data->tls_peer_serial : &no_tls
+#endif
     };
     size_t n = 0;
     for (size_t i = 0; i < sizeof(f) / sizeof(f[0]); i++)
@@ -6251,10 +6264,13 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 #if defined(WITH_SSL)
     case S_tls_conn_version:
     case S_tls_conn_cipher:
+    case S_tls_peer_cn:
     case S_tls_peer_cert_issuer:
     case S_tls_peer_cert_subject:
+    case S_tls_client_cn:
+    case S_tls_client_cert_issuer:
+    case S_tls_client_cert_subject:
     case S_tls_conn_cipher_strength:
-    case S_tls_peer_cn:
     case S_tls_psk_identity:
 #endif
 	m = mavis_cond_new(sym, mem, S_equal);
@@ -6538,6 +6554,7 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 #if defined(WITH_SSL)
 			   S_tls_conn_version, S_tls_conn_cipher,
 			   S_tls_peer_cert_issuer, S_tls_peer_cert_subject, S_tls_conn_cipher_strength, S_tls_peer_cn, S_tls_psk_identity, S_radius,
+			   S_tls_client_cert_issuer, S_tls_client_cert_subject, S_tls_client_cn,
 #endif
 			   S_unknown);
     }
@@ -6609,9 +6626,6 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
     int res = 0;
     str_t v_tmp = { 0 };
     str_t *v = &v_tmp;
-#ifdef WITH_SSL
-    struct tls_data * tls_data = session->tls_data ? session->tls_data : session->ctx->tls_data;
-#endif
 
     if (!m)
 	return 0;
@@ -6749,20 +6763,32 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 		v = &session->ctx->tls_data->tls_conn_cipher;
 	    break;
 	case S_tls_peer_cert_issuer:
-	    if (tls_data)
-		v = &tls_data->tls_peer_cert_issuer;
+	    if (session->ctx->tls_data)
+		v = &session->ctx->tls_data->tls_peer_cert_issuer;
 	    break;
 	case S_tls_peer_cert_subject:
-	    if (tls_data)
-		v = &tls_data->tls_peer_cert_subject;
+	    if (session->ctx->tls_data)
+		v = &session->ctx->tls_data->tls_peer_cert_subject;
+	    break;
+	case S_tls_client_cert_issuer:
+	    if (session->tls_data)
+		v = &session->tls_data->tls_peer_cert_issuer;
+	    break;
+	case S_tls_client_cert_subject:
+	    if (session->tls_data)
+		v = &session->tls_data->tls_peer_cert_subject;
 	    break;
 	case S_tls_conn_cipher_strength:
 	    if (session->ctx->tls_data)
 		v = &session->ctx->tls_data->tls_conn_cipher_strength;
 	    break;
 	case S_tls_peer_cn:
-	    if (tls_data)
-		v = &tls_data->tls_peer_cn;
+	    if (session->ctx->tls_data)
+		v = &session->ctx->tls_data->tls_peer_cn;
+	    break;
+	case S_tls_client_cn:
+	    if (session->tls_data)
+		v = &session->tls_data->tls_peer_cn;
 	    break;
 	case S_tls_psk_identity:
 	    if (session->ctx->tls_data)
