@@ -5995,6 +5995,17 @@ class EapTlsCrlBackend(EapTlsTestCase):
         reply, _ = self.login("DOWN")
         self.assertEqual(reply.code_name, "Access-Reject")
 
+    def test_quote_in_a_san_value(self):
+        self.stub.set(result={"CRL": "ACK"})
+        before = len(self.stub.requests())
+        cert = self.ca.issue("san-user", "/CN=cert-user", san='@alt\n[alt]\nDNS.1 = a\\",issueraki=\\"ff\nDNS.2 = cert-user.example', aki=None)
+        _, reply = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=cert).handshake_reply()
+        self.assertEqual(reply.code_name, "Access-Accept")
+        certdata = self.stub.requests()[before]["certdata"]
+        self.assertNotIn("issueraki=", certdata)  # the certificate has no AKI: only the SAN value can add one
+        self.assertIn('san="cert-user.example"', certdata)
+        self.assertIn("serial=", certdata)
+
     def test_fail_rejects(self):
         reply, _ = self.login("NAK")
         self.assertEqual(reply.code_name, "Access-Reject")

@@ -6934,6 +6934,37 @@ class TlsCrlBackendLatency(TlsTestCase):
         self.assertGreaterEqual(max(values, default=0), 400, values)
 
 
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+class TlsMavisDevicePskQuote(TlsTestCase):
+    """mavis backend = yes: a PSK identity with a quote does not go into CERTDATA (the quote would end the field).
+
+    The PSK identity selects the device by its name.
+    """
+
+    LISTEN = {"psk": "tls = yes tls psk = yes"}  # noqa: RUF012
+    BODY = (Stub.module(childs=(1, 1)) + "\ttls psk = yes\n\ttls cipher-suites = TLS_AES_128_GCM_SHA256\n"
+            "\tdevice \"q\\\"x\" {\n\t\ttls psk id = \"q\\\"x\"\n\t\ttls psk key = hex %s\n\t\tmavis backend = yes\n\t}\n"
+            "\tdevice pskp {\n\t\ttls psk id = pskp\n\t\ttls psk key = hex %s\n\t\tmavis backend = yes\n\t}\n"
+            % (PSK_KEY, PSK_KEY) + policy(("pskp", "localhost")))
+    CLIENTS = {}  # noqa: RUF012
+    connect_psk = Psk.connect_psk
+
+    def certdata(self, identity):
+        stub = Stub(self.daemon)
+        stub.set(result={"HOST": "ACK"})
+        before = len(stub.requests(type="HOST"))
+        self.assertTrue(self.connect_psk(identity=identity).pap("alice", "alicepw").ok)
+        reqs = stub.requests(type="HOST")[before:]
+        self.assertTrue(reqs, "no HOST request went out")
+        return reqs[0]["certdata"]
+
+    def test_identity_without_quote(self):
+        self.assertEqual(self.certdata("pskp"), 'pskid="pskp"')
+
+    def test_identity_with_quote(self):
+        self.assertIsNone(self.certdata('q"x'))
+
+
 class TlsCrlBackendNoAnswer(TlsTestCase):
     """crl backend = mavis with a remote module that does not answer: the certificate does not pass."""
 

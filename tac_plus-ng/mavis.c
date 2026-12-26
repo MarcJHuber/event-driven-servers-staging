@@ -955,6 +955,8 @@ void dump_hex(u_char *data, size_t data_len, char **buf)
 static void set_tls_data(av_ctx *avc, struct tls_data *tls_data)
 {
     if (tls_data->tls_psk_identity.len) {
+	if (memchr(tls_data->tls_psk_identity.txt, '"', tls_data->tls_psk_identity.len))
+	    return;		// a quote would end the field
 	char t[40 + tls_data->tls_psk_identity.len];
 	snprintf(t, 40 + tls_data->tls_psk_identity.len, "pskid=\"%s\"", tls_data->tls_psk_identity.txt);
 	av_set(avc, AV_A_CERTDATA, t);
@@ -1011,6 +1013,8 @@ static void set_tls_data(av_ctx *avc, struct tls_data *tls_data)
 
 	if (tls_data->tls_peer_cert_san_count) {
 	    for (size_t i = 0; i < tls_data->tls_peer_cert_san_count; i++) {
+		if (memchr(tls_data->tls_peer_cert_san[i], '"', la[i]))
+		    continue;	// a quote would end the field: the back-end could read a part of the value as another field
 		memcpy(u, SAN_PREFIX, sizeof(SAN_PREFIX) - 1);
 		u += sizeof(SAN_PREFIX) - 1;
 		memcpy(u, tls_data->tls_peer_cert_san[i], la[i]);
@@ -1020,7 +1024,7 @@ static void set_tls_data(av_ctx *avc, struct tls_data *tls_data)
 	    }
 	}
 
-	if (tls_data->tls_peer_cert_issuer.txt) {
+	if (tls_data->tls_peer_cert_issuer.txt && !memchr(tls_data->tls_peer_cert_issuer.txt, '"', tls_data->tls_peer_cert_issuer.len)) {
 	    memcpy(u, ISSUER_PREFIX, sizeof(ISSUER_PREFIX) - 1);
 	    u += sizeof(ISSUER_PREFIX) - 1;
 	    memcpy(u, tls_data->tls_peer_cert_issuer.txt, tls_data->tls_peer_cert_issuer.len);
