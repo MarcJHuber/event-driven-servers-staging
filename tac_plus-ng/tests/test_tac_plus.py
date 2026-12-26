@@ -821,7 +821,7 @@ BACKTRACK = "a" * 40 + "!"
 class RegexMatchError(TacPlusTestCase):
     """A PCRE2 match that stops with an error decides nothing: the request fails.
 
-    "regex-match-case = no" compiles with PCRE2_UTF, so a byte that is not UTF-8 can stop the match
+    "regex-match-case = no" compiles with PCRE2_UTF, so a byte that is not UTF-8 stops the match
     with an error, as the match limit does. The error was "no match", so a deny rule did not apply.
     """
 
@@ -832,6 +832,7 @@ class RegexMatchError(TacPlusTestCase):
 		pap = clear alicepw
 		service = shell {
 			cmd = reload { deny /^in/ permit ".*" }
+			cmd = copy { deny /^running .* tftp:/ permit ".*" }
 			cmd = debug {
 				deny /^(a+)+$$/
 				permit ".*"
@@ -848,6 +849,7 @@ class RegexMatchError(TacPlusTestCase):
 					deny
 				}
 				if (cmd =~ /^debug (a+)+$$/) deny
+				if (cmd =~ /^copy .* tftp:/) deny
 				if (acl == long-port) deny
 				permit
 			}
@@ -910,6 +912,14 @@ class RegexMatchError(TacPlusTestCase):
         self.assertEqual(self.author("alice", "cmd=reload", b"cmd-arg=in\xff"), "FAIL")
         self.assertEqual(self.author("alice", "cmd=reload", "cmd-arg=in"), "FAIL")
         self.assertEqual(self.author("alice", "cmd=reload", "cmd-arg=now"), "PASS_ADD")
+
+    def test_deny_across_a_byte_that_is_not_utf8(self):
+        """The "." of the deny pattern must not stop at the byte: the request fails."""
+        for user in ("alice", "bob"):
+            with self.subTest(user=user):
+                self.assertEqual(self.author(user, "cmd=copy", "cmd-arg=running", b"cmd-arg=\xff", "cmd-arg=tftp:"), "FAIL")
+                self.assertEqual(self.author(user, "cmd=copy", "cmd-arg=running", "cmd-arg=config", "cmd-arg=tftp:"), "FAIL")
+                self.assertEqual(self.author(user, "cmd=copy", "cmd-arg=running", "cmd-arg=flash:"), "PASS_ADD")
 
     def test_command_deny_at_the_match_limit(self):
         r = self.connect().author("alice", ["service=shell", "cmd=debug", "cmd-arg=" + BACKTRACK])

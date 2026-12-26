@@ -3397,7 +3397,7 @@ aaa authentication login default group tacacs+ local</screen>
           arguments, ACLs and scripts, also to a condition with
           <literal>!</literal> or <literal>not</literal>. For example, PCRE2
           stops at its match limit. With
-          <literal>regex-match-case = no</literal>, PCRE2 can also stop at a
+          <literal>regex-match-case = no</literal>, PCRE2 also stops at a
           byte that is not part of a UTF-8 character. After a match error, a
           script denies, and no more statement of a script runs for the
           request (for example, no <literal>context</literal> is set). The
