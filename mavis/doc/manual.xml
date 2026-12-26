@@ -775,10 +775,12 @@ cache expire FTP = 0</screen>
               has no permission (for example without <literal>CAP_SETGID</literal>) or because its user namespace does
               not map the id (the error <literal>EPERM</literal> or <literal>EINVAL</literal>), the child process
               keeps the user id, the group id and the supplementary groups of the process, and logs this. If the first change fails with a different error, if a
-              later change fails, if a user or a group has the id 4294967295 (not valid), or if <literal>userid</literal> is set without <literal>groupid</literal> and the group is 0
-              (set <literal>groupid</literal> when <literal>userid</literal> is a number or a user with the group
-              0), the child process logs an error and ends before it starts the backend, as a backend that cannot
-              start. A user name in <literal>userid</literal> also sets the group of that user: put
+              later change fails, or if a user or a group has the id 4294967295 (not valid), the child process logs
+              an error and ends before it starts the backend, as a backend that cannot start. If
+              <literal>userid</literal> is set and no group is set (no <literal>groupid</literal>, and
+              <literal>userid</literal> is a number or a user with the group 0), the child process does not change
+              its group. Then it also ends if its real or its effective group id (from the parent process) is 0. If
+              both are not 0, the child process keeps them. Set <literal>groupid</literal> in this case. A user name in <literal>userid</literal> also sets the group of that user: put
               <literal>groupid</literal> after <literal>userid</literal>. The value 0 means "not set".</para>
             </listitem>
             <listitem>
