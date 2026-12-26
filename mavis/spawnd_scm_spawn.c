@@ -237,6 +237,18 @@ static void send_listeners(int s)
 	socklen_t len = (socklen_t) sizeof(sd.sa);
 	if (l->fn < 0 || getsockname(l->fn, &sd.sa.sa, &len))	// the bound address has the port of "port = 0"
 	    sd.sa = l->sa;
+	if (l->fn > -1) {	// from the socket, as a connection gets it (an inetd listener too)
+	    if (socket_vrf(l->fn, sd.vrf, sizeof(sd.vrf)) < 0)
+		logerr("getsockopt() for the VRF failed (%s:%d)", __FILE__, __LINE__);
+	} else {		// not bound yet: the VRF of the "vrf" setting
+#ifdef VRF_BINDTODEVICE
+	    if (l->vrf)
+		snprintf(sd.vrf, sizeof(sd.vrf), "%s", l->vrf);
+#endif
+#ifdef VRF_RTABLE
+	    snprintf(sd.vrf, sizeof(sd.vrf), "%d", l->vrf_id < 0 ? getrtable() : l->vrf_id);
+#endif
+	}
 	if (common_data.scm_send_msg(s, (struct scm_data *) &sd, -1)) {
 	    logmsg("spawnd did not send %d of %d listeners to the worker for its checks", spawnd_data.listeners_max - i, spawnd_data.listeners_max);
 	    break;

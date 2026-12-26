@@ -2108,34 +2108,18 @@ static int check_rpk(struct context *ctx, tac_host *h)
 
 #endif
 
-static tac_realm *set_sd_realm(int s __attribute__((unused)), struct scm_data_accept_ext *sd)
+static tac_realm *set_sd_realm(int s, struct scm_data_accept_ext *sd)
 {
-#ifdef VRF_BINDTODEVICE
+    // Reminder to myself:
+    //      sysctl -w net.ipv4.tcp_l3mdev_accept=1
+    // is the "vrf-also" variant in case the spawnd configuration wasn't adjusted to use VRFs.
     if (s > 0) {
-	// Reminder to myself:
-	//      sysctl -w net.ipv4.tcp_l3mdev_accept=1
-	// is the "vrf-also" variant in case the spawnd configuration wasn't adjusted to use VRFs.
-	socklen_t opt_len = sizeof(sd->vrf);
-	*sd->vrf = 0;
-	if (getsockopt(s, SOL_SOCKET, SO_BINDTODEVICE, (u_char *) sd->vrf, &opt_len))
-	    report(NULL, LOG_ERR, ~0, "getsockopt(SO_BINDTODEVICE) failed at %s:%d: %s", __FILE__, __LINE__, strerror(errno));
-	else if (opt_len > 0) {
-	    if (!sd->vrf[opt_len - 1])
-		opt_len--;
-	    sd->vrf_len = opt_len;
-	}
-    }
-#endif
-#ifdef VRF_RTABLE
-    if (s > 0) {
-	unsigned int opt;
-	socklen_t optlen = sizeof(opt);
-	if (getsockopt(s, SOL_SOCKET, SO_RTABLE, &opt, &optlen))
-	    report(NULL, LOG_ERR, ~0, "getsockopt(SO_RTABLE) failed at %s:%d: %s", __FILE__, __LINE__, strerror(errno));
+	int len = socket_vrf(s, sd->vrf, sizeof(sd->vrf));
+	if (len < 0)
+	    report(NULL, LOG_ERR, ~0, "getsockopt() for the VRF failed at %s:%d: %s", __FILE__, __LINE__, strerror(errno));
 	else
-	    sd->vrf_len = snprintf(sd->vrf, sizeof(sd->vrf), "%u", opt);
+	    sd->vrf_len = len;
     }
-#endif
 
     tac_realm *r = config.default_realm;
 
@@ -3605,7 +3589,8 @@ static void check_listener_protocols(struct scm_data_listener *l)
 {
     if (l->sd.aaa_protocol != S_unknown || l->sd.socktype == SOCK_DGRAM || !rad_dict_initialized())
 	return;
-    struct scm_data_accept_ext sd_ext = {.sd = l->sd };
+    struct scm_data_accept_ext sd_ext = {.sd = l->sd,.vrf_len = strnlen(l->vrf, sizeof(l->vrf)) };
+    memcpy(sd_ext.vrf, l->vrf, sd_ext.vrf_len);
     tac_realm *r = set_sd_realm(-1, &sd_ext);
     int plain = 1, tls = 0;
 #ifdef WITH_SSL
