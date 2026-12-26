@@ -2168,6 +2168,8 @@ class StringWithNul(DaemonTestCase):
 			if (radius[Calling-Station-Id] =~ /suffix$$/) set radius[Reply-Message] = "pcre suffix"
 			if (client.address =~ /^abc$$/) set radius[Reply-Message] = "client pcre"
 			if (client.address =~ "^abc$$") set radius[Reply-Message] = "client posix"
+			if (client == abc) set radius[Reply-Message] = "client text"
+			if (client =~ /^abc$$/) set radius[Reply-Message] = "client text pcre"
 			if (device.port =~ /^port42$$/) set radius[Reply-Message] = "port pcre"
 			if (radius[Calling-Station-Id] != "") set radius[Reply-Message] = "attribute not equal to empty"
 			if (client.address != "") set radius[Reply-Message] = "client not equal to empty"
@@ -2191,7 +2193,8 @@ class StringWithNul(DaemonTestCase):
         self.assertEqual(r.code_name, "Access-Accept", r)
         return r.get(radius.REPLY_MESSAGE)
 
-    ALL = [b"equal", b"posix", b"pcre", b"client pcre", b"client posix", b"port pcre", b"attribute not equal to empty", b"client not equal to empty"]
+    ALL = [b"equal", b"posix", b"pcre", b"client pcre", b"client posix", b"client text", b"client text pcre", b"port pcre",
+           b"attribute not equal to empty", b"client not equal to empty"]
 
     def test_without_nul(self):
         self.assertEqual(self.messages(b"abc"), self.ALL)

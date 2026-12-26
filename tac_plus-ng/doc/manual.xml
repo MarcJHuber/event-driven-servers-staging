@@ -3893,8 +3893,8 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                 <entry>
                   <literal>== != =~ !~</literal>
                 </entry>
-                <entry>Net object name or IP address or string.</entry>
-                <entry>Net incl. parents</entry>
+                <entry>Net object name, IP address or prefix, text, or REGEX</entry>
+                <entry>Net incl. parents. The net must come before the condition in the configuration. A value that is not a known net and not an address is text: the condition compares it with the client address text, as <literal>client.address</literal> does. A REGEX also compares with the client address text.</entry>
               </row>
               <row>
                 <entry>
@@ -3904,8 +3904,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                   <literal>== !=</literal>
                 </entry>
                 <entry>Net object name</entry>
-                <entry>Client remote address</entry>
-                <entry/>
+                <entry>Net incl. parents. The net must come before the condition in the configuration. For a net that the parser does not know, it reports an error and continues: no client is in that net.</entry>
               </row>
               <row>
                 <entry>
@@ -3914,9 +3913,8 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                 <entry>
                   <literal>== != =~ !~</literal>
                 </entry>
-                <entry>String or REGEX</entry>
-                <entry>TACACS+ client remote address or RADIUS Calling-Station-Id, if available</entry>
-                <entry/>
+                <entry>IP address or prefix, text, or REGEX</entry>
+                <entry>TACACS+ client remote address or RADIUS Calling-Station-Id, if available. A value that is not an address is text: the condition compares it with the client address text.</entry>
               </row>
               <row>
                 <entry>

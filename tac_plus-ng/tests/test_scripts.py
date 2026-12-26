@@ -9,10 +9,12 @@ daemon sees another device address.
 
 import datetime
 import os
+import pathlib
 import struct
 import unittest
 
 from tactest import SOURCE, DaemonTestCase, Stub, features, needs_loopback_net, radius, sample, tacacs, tls
+from tactest.daemon import parse_only
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 RADIUS_SECRET = "radsecret"
@@ -100,6 +102,103 @@ class SessionConditions(FlagTestCase):
         self.assertNotIn("ascii", holds)
 
 
+class ClientConditions(FlagTestCase):
+    """"client" and "client.address" compare a value that is no net and no address with the client address text.
+
+    "client.name" takes only a net. A net is known only after its definition: "later-net" comes after the profile.
+    """
+
+    CONFIG = USER + """
+	net mgmt-net {
+		address = 10.1.2.0/24
+	}
+""" + shell_profile([
+        ("net", "client == mgmt-net"),
+        ("address", "client == 10.1.2.3"),
+        ("prefix", "client == 10.1.2.0/24"),
+        ("text", 'client == "tty7"'),
+        ("text-not", 'client != "tty7"'),
+        ("bare", "client == tty7"),
+        ("regex", "client =~ /^10[.]1[.]/"),
+        ("regex-not", "client !~ /^10[.]1[.]/"),
+        ("later", "client == later-net"),
+        ("addr-text", 'client.address == "tty7"'),
+        ("addr-text-not", 'client.address != "tty7"'),
+        ("addr-empty", 'client.address == ""'),
+        ("addr-address", "client.address == 10.1.2.3"),
+        ("name", "client.name == mgmt-net"),
+        ("name-typo", "client.name == mgmt-nte"),
+        ("name-typo-not", "client.name != mgmt-nte"),
+        ("name-address", "client.name == 10.1.2.3"),
+        ("name-later", "client.name == later-net"),
+    ]) + """
+	net later-net {
+		address = 10.1.2.0/24
+	}
+"""
+
+    def test_client_address_text(self):
+        self.assertEqual(self.holds(rem_addr="10.1.2.3"),
+                         ["addr-address", "addr-text-not", "address", "name", "name-typo-not", "net", "prefix", "regex", "text-not"])
+        self.assertEqual(self.holds(rem_addr="tty7"), ["addr-text", "bare", "name-typo-not", "regex-not", "text"])
+        self.assertEqual(self.holds(rem_addr="later-net"), ["addr-text-not", "later", "name-typo-not", "regex-not", "text-not"])
+        self.assertEqual(self.holds(rem_addr=""), ["addr-empty", "addr-text-not", "name-typo-not", "regex-not", "text-not"])
+
+    def test_parser_reports_each_unknown_client_name_net(self):
+        with open(self.daemon.cfg) as f:
+            lines = f.read().splitlines()
+        code, out = parse_only(self.daemon.cfg)
+        self.assertEqual(code, 0, out)
+        got = sorted(line.split(": ", 1)[1] for line in out.splitlines() if "not found" in line)
+        want = []
+        for name, value in (("name-typo", "mgmt-nte"), ("name-typo-not", "mgmt-nte"), ("name-address", "10.1.2.3"),
+                            ("name-later", "later-net")):
+            n = next(i for i, line in enumerate(lines, 1) if "set tactest-%s = yes" % name in line)
+            want.append("%s:%d: Net '%s' not found. No client is in it." % (self.daemon.cfg, n, value))
+        self.assertEqual(got, sorted(want), out)
+
+    def test_parser_reports_the_line_of_the_condition(self):
+        """The line and the file of the "(": conditions on more lines, with a quoted newline, and in includes."""
+        cfg = os.path.join(self.daemon.tmp, "lines.cfg")
+        action = os.path.join(self.daemon.tmp, "action.cfg")
+        start = os.path.join(self.daemon.tmp, "start.cfg")
+        with open(action, "w") as g:
+            g.write("set tactest-name-typo = yes\n")
+        with open(start, "w") as g:
+            g.write("\nif (client.name == later-net")  # no newline at the end
+        with open(self.daemon.cfg) as f, open(cfg, "w") as g:
+            g.write(f.read().replace("if (client.name == mgmt-nte) set tactest-name-typo = yes", 'if (client.name == mgmt-nte) include = "%s"' % action)
+                    .replace("if (client.name != mgmt-nte) set", 'if (client == "tty\n7"\n && client.name != mgmt-nte)\n\n set')
+                    .replace("if (client.name == 10.1.2.3) set", "if (client.name # the address\n == 10.1.2.3) set")
+                    .replace("if (client.name == later-net) set", 'include = "%s"\n) set' % start))
+        with open(cfg) as f:
+            lines = f.read().splitlines()
+        code, out = parse_only(cfg)
+        self.assertEqual(code, 0, out)
+        got = [line.split(": ", 1)[1] for line in out.splitlines() if "not found" in line]
+        want = ["%s:%d: Net '%s' not found. No client is in it." % (cfg, next(i for i, line in enumerate(lines, 1) if line.strip() == text), net)
+                for text, net in (('if (client.name == mgmt-nte) include = "%s"' % action, "mgmt-nte"), ('if (client == "tty', "mgmt-nte"),
+                                  ("if (client.name # the address", "10.1.2.3"))]
+        want.append("%s:2: Net 'later-net' not found. No client is in it." % start)
+        self.assertEqual(got, want, out)
+
+    @unittest.skipUnless("curl" in features(), "a URL needs a build with curl")
+    def test_parser_reports_the_file_of_the_condition_with_a_long_url(self):
+        """The configuration is a URL longer than PATH_MAX, and the action of the condition is an include."""
+        action = os.path.join(self.daemon.tmp, "action.cfg")
+        with open(action, "w") as g:
+            g.write("set tactest-name-typo = yes\n")
+        cfg = os.path.join(self.daemon.tmp, "url.cfg")
+        with open(self.daemon.cfg) as f, open(cfg, "w") as g:
+            g.write(f.read().replace("if (client.name == mgmt-nte) set tactest-name-typo = yes", 'if (client.name == mgmt-nte) include = "%s"' % action))
+        with open(cfg) as f:
+            n = next(i for i, line in enumerate(f, 1) if "if (client.name == mgmt-nte)" in line)
+        url = pathlib.Path(cfg).resolve().as_uri() + "#" + "x" * 4200
+        code, out = parse_only(url)
+        self.assertEqual(code, 0, out)
+        self.assertIn("%s:%d: Net 'mgmt-nte' not found. No client is in it." % (url, n), out)
+
+
 VENDOR_SPECIFIC = 26
 
 
@@ -120,6 +219,8 @@ class RadiusConditions(DaemonTestCase):
         ("radius-udp", "aaa.protocol == radius.udp"),
         ("radius-tcp", "aaa.protocol == radius.tcp"),
         ("client-address", "client.address == 10.9.8.7"),
+        ("client-mac", 'client.address == "00-11-22-33-44-55"'),
+        ("client-mac-regex", "client =~ /^00-11-/"),
         ("device-port", "device.port == port42"),
         ("dns", "radius[Cisco-ASA:ASA-Primary-DNS] == 10.0.0.53"),
         ("not-dns", "radius[Cisco-ASA:ASA-Primary-DNS] != 10.0.0.53"),
@@ -163,6 +264,13 @@ class RadiusConditions(DaemonTestCase):
         self.assertEqual(set(holds) & {"client-address", "device-port"}, {"client-address", "device-port"})
         holds = self.holds([(self.CALLING_STATION_ID, b"10.9.8.8"), (self.NAS_PORT_ID, b"port43")])
         self.assertFalse(set(holds) & {"client-address", "device-port"})
+
+    def test_client_text_from_calling_station_id(self):
+        """A Calling-Station-Id that is no address compares as text."""
+        mac = {"client-address", "client-mac", "client-mac-regex"}
+        self.assertEqual(set(self.holds([(self.CALLING_STATION_ID, b"00-11-22-33-44-55")])) & mac, {"client-mac", "client-mac-regex"})
+        self.assertEqual(set(self.holds([(self.CALLING_STATION_ID, b"00-11-22-33-44-56")])) & mac, {"client-mac-regex"})
+        self.assertEqual(set(self.holds([(self.CALLING_STATION_ID, b"10.9.8.7")])) & mac, {"client-address"})
 
     def test_ipaddr_vendor_attribute(self):
         """ASA-Primary-DNS has the dictionary type "ipaddr"; it compares as an IPv4 address."""

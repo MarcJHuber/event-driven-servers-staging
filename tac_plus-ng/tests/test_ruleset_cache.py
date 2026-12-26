@@ -340,6 +340,21 @@ class TacacsField(DaemonTestCase):
         time.sleep(max(0.0, retry - time.monotonic()))
         self.assertEqual(self.author(c, rem_addr="192.0.2.7"), "PASS_ADD")
 
+    def check_client(self, condition):
+        """The same client text uses the cache; another client text gets the result of the rule."""
+        c = self.connection(permit_if(condition), debug=512)
+        self.assertEqual(self.author(c, rem_addr="tty7"), "PASS_ADD")
+        self.assertEqual(self.author(c, rem_addr="tty7"), "PASS_ADD")
+        self.assertEqual(self.author(c, rem_addr="tty8"), "FAIL")
+        with open(self.d.stderr_path, errors="replace") as f:
+            self.assertEqual(f.read().count("cached: permit (profile: ok)"), 1)
+
+    def test_client_text(self):
+        self.check_client('client == "tty7"')
+
+    def test_client_regex(self):
+        self.check_client("client =~ /^tty7$$/")
+
     @unittest.skipUnless("ares" in features(), "the reverse lookup needs a build with c-ares")
     def test_device_dns_name(self):
         """The first request has no name for the device; the second one has it."""

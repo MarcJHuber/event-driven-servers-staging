@@ -10407,17 +10407,48 @@ class MavisAnswerFreed(DaemonTestCase):
     def test_invalid_script_conditions_free_their_parser(self):
         """A parse error in a backend condition frees the condition parser before the profile is refused."""
         # at the parse error, the expansion of the alias in the condition parser has a token left
-        d = self.start("\talias badcond { nonsense more }\n")
+        d = self.start("\talias badcond { nonsense more }\n\talias bracecond { { permit } }\n", debug=DEBUG_MAVIS)
         stub = Stub(d)
         worker = self.worker(d)
-        # the long string fails before the condition parser exists
-        for condition in ("nonsense", 'include = "/nonexistent"', "badcond", 'user == "%s"' % ("x" * 41000)):
-            stub.set(users={"bob": {"password": "pw", "profile": "{ profile { script { if (%s) { permit } permit } } }" % condition}})
-            with self.subTest(condition=condition[:20]), d.connect() as c:
+        # the long string fails before the condition parser exists; bracecond fails in the condition text with a token left
+        profiles = ["{ profile { script { if (%s) { permit } permit } } }" % condition
+                    for condition in ("nonsense", 'include = "/nonexistent"', "badcond", "bracecond", 'user == "%s"' % ("x" * 41000))]
+        # the error comes with the token after the ")", before the condition parser exists
+        profiles.append('{ profile { script { if (user == bob) include = "/nonexistent" permit } } }')
+        for profile in profiles:
+            stub.set(users={"bob": {"password": "pw", "profile": profile}})
+            with self.subTest(profile=profile[:40]), d.connect() as c:
                 self.assertEqual(c.author("bob", ["service=shell", "cmd="]).status_name, "FAIL")
+        # each profile came, and the parser read it
+        self.assertEqual([e["result"] for e in stub.requests(type="INFO")], ["ACK"] * len(profiles))
+        with open(d.stderr_path, errors="replace") as f:
+            log = f.read()
+        for text in ("Got '{' -- did you omit a ')' somewhere?", "'include' is not available in text from a backend"):
+            self.assertIn(text, log)
         blocks = self.leak_reports(d, worker)
         self.assertEqual([b for b in blocks if " in sym_normalize_cond_start " in b], [])
         self.assertEqual([b for b in blocks if " in sym_get " in b and " in tac_script_cond_parse_r " in b], [])
+
+    @needs_loopback_net
+    def test_invalid_host_script_conditions_free_their_parser(self):
+        """As above, for the script of a host profile: the alias expansion has a token left at the parse error."""
+        d = self.start("""
+	alias bracecond { { permit } }
+	device mavis6 {
+		address = 127.0.0.6
+		mavis backend = yes
+	}
+""", debug=DEBUG_MAVIS)
+        stub = Stub(d)
+        stub.set(hosts={"127.0.0.6": "{ key = hostkey script { if (bracecond) permit } }"})
+        worker = self.worker(d)
+        for _ in range(2):
+            self.assertRejected(daemon=d, source="127.0.0.6", key="hostkey", msg="the daemon accepted the host")
+        # the profile came, and the parser read it
+        self.assertEqual([e["result"] for e in stub.requests(type="HOST")], ["ACK", "ACK"])
+        with open(d.stderr_path, errors="replace") as f:
+            self.assertIn("Got '{' -- did you omit a ')' somewhere?", f.read())
+        self.assertEqual([b for b in self.leak_reports(d, worker) if " in sym_normalize_cond_start " in b], [])
 
     @needs_loopback_net
     def test_host_banners_are_freed_with_the_host(self):
