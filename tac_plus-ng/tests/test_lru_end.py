@@ -17,8 +17,9 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import LINUX, Closed, DaemonTestCase, Stub, features, needs_epoll, needs_unix_diag, tacacs
-from tactest.daemon import sigstop, spawnd_queue
+from tactest import (LINUX, Closed, DaemonTestCase, Stub, features, needs_epoll, needs_unix_diag, needs_wchan,
+                     stop_in_epoll_wait, tacacs)
+from tactest.daemon import spawnd_queue
 from tactest.dns import ptr_reply
 
 PERMIT = """
@@ -38,9 +39,12 @@ def tcp_receive_queue(port, peer_port):
     raise AssertionError("no connection %d - %d in:\n%s" % (port, peer_port, out))
 
 
-@unittest.skipUnless(LINUX and shutil.which("ss"), "the worker from /proc, the TCP queues from ss")
-@needs_unix_diag
-@needs_epoll
+def batch(test):
+    """For a test that uses end_then(): wchan, the spawnd queue from sock_diag, and the order of epoll."""
+    return needs_wchan(needs_unix_diag(needs_epoll(test)))
+
+
+@unittest.skipUnless(LINUX, "the worker from /proc")
 class LruEnd(DaemonTestCase):
     CONFIG = None
 
@@ -58,9 +62,8 @@ class LruEnd(DaemonTestCase):
     def end_then(self, event, ready=None):
         """Stop the worker, queue a new connection, run event(), wait until ready() (the event is on its way to
         the worker), let the worker go on. The new connection."""
-        # the worker must wait in epoll_wait(): before that, the socket of its last event is still first in the ready list
-        time.sleep(0.3)
-        sigstop(self.worker)
+        # before epoll_wait(), the socket of the last event of the worker is still first in the ready list
+        stop_in_epoll_wait(self.worker)
         try:
             c = self.d.connect()
             self.addCleanup(c.close)
@@ -88,6 +91,7 @@ class LruEnd(DaemonTestCase):
         """The stub wrote its answer to the request of this type for user: the worker can read it."""
         return any(e.get("result") == "answered" for e in self.stub.requests(type=type, user=user))
 
+    @batch
     def test_pap_prefetch_answer_after_the_end(self):
         self.backend("\tuser backend = mavis\n\tlogin backend = mavis\n\tpap backend = mavis prefetch\n", hold=1)
         old = self.d.connect()
@@ -100,6 +104,7 @@ class LruEnd(DaemonTestCase):
         self.assertTrue(old.closed(2.0), "the ended connection got bytes or stays open")
         self.assertEqual([r["type"] for r in self.stub.requests(user="alice") if r.get("result") != "answered"], ["INFO"])
 
+    @batch
     def test_chpw_answer_after_the_end(self):
         users = {"alice": {"password": "old", "new_password": "new"}, "bob": {"password": "bpw"}}
         self.start("\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1))
@@ -137,6 +142,7 @@ class LruEnd(DaemonTestCase):
         self.assertNotIn("password change", self.d.read_log("authentication"))
         self.assertEqual(len([r for r in self.stub.requests(type="CHPW") if r.get("result") != "answered"]), 1)
 
+    @batch
     def test_delayed_fail_reply_at_the_end(self):
         self.backend("\tuser backend = mavis\n\tlogin backend = mavis\n\tpap backend = mavis\n", hold=1)
         old = self.d.connect(single_connect=True)
@@ -151,6 +157,7 @@ class LruEnd(DaemonTestCase):
         # also the proof of the order: an answer before the end makes this record
         self.assertNotIn("alice", self.d.read_log("authentication"))
 
+    @batch
     def test_request_in_the_socket_at_the_end(self):
         self.backend("\tuser backend = mavis\n\tlogin backend = mavis\n\tpap backend = mavis\n")
         old = self.d.connect(single_connect=True)
@@ -173,12 +180,13 @@ class LruEnd(DaemonTestCase):
 	dns timeout = 30
 	user alice { password login = clear apw password pap = login }
 """ % dns.getsockname()[1] + PERMIT
-        with mock.patch.dict(os.environ, IO_POLL_MECHANISM="4"):
+        with mock.patch.dict(os.environ, {"IO_POLL_MECHANISM": "4"} if lru else {}):     # the order: end_then()
             self.d = self.start_daemon(lru + body)
         (self.worker,) = self.d.workers()
         return dns
 
     @unittest.skipUnless("ares" in features(), "the reverse lookup needs a build with c-ares")
+    @unittest.skipUnless(shutil.which("ss"), "the TCP queue from ss")
     def test_full_reply_queue_in_the_nas_lookup_walk(self):
         """The 65th reply of the walk fills the queue: the connection ends inside the walk, 5 sessions are left."""
         dns = self.dns_start(lru="")
@@ -213,6 +221,7 @@ class LruEnd(DaemonTestCase):
         self.assertEqual(len(self.d.read_log("accounting").splitlines()), 65)
 
     @unittest.skipUnless("ares" in features(), "the reverse lookup needs a build with c-ares")
+    @batch
     def test_nas_reverse_lookup_answer_after_the_end(self):
         dns = self.dns_start()
         old = self.d.connect(single_connect=True)

@@ -728,7 +728,11 @@ def unix_diag_missing():
         return "sock_diag is Linux only"
     a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     with a, b:
-        if unix_socket(os.fstat(a.fileno()).st_ino) is None:
+        try:
+            found = unix_socket(os.fstat(a.fileno()).st_ino)
+        except PermissionError as e:    # a sandbox that denies netlink
+            return "sock_diag for Unix sockets is not permitted here: %s" % e
+        if found is None:
             return "the kernel has no sock_diag for Unix sockets: it needs CONFIG_UNIX_DIAG"
     return None
 

@@ -814,6 +814,14 @@ class UnixDiagProbe(unittest.TestCase):
         self.assertEqual([reason for _, reason in result.skipped],
                          ["the kernel has no sock_diag for Unix sockets: it needs CONFIG_UNIX_DIAG"] * 2)
 
+    def test_probe_where_netlink_is_denied(self):
+        """The probe gives a reason: the namespace runner of test_reply_queue calls it before its other tests."""
+        script = UdpDiagProbe.DENIED % (daemon.TESTS, "tactest") + "print(tactest.daemon.unix_diag_missing())\n"
+        p = subprocess.run([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=60, check=False)
+        self.assertEqual(p.stdout.decode("utf-8", "replace"),
+                         "sock_diag for Unix sockets is not permitted here: [Errno 1] netlink denied\n")
+
 
 SYS_EXIT = {"x86_64": 60, "aarch64": 93}.get(SYSCALL_MACHINE)
 

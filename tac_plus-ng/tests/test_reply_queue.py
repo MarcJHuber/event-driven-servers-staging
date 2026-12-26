@@ -26,8 +26,9 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import LINUX, SOURCE, DaemonTestCase, epoll_missing, needs_loopback_net, radius, tacacs
-from tactest.daemon import sigstop, spawnd_queue, unix_diag_missing
+from tactest import (LINUX, SOURCE, DaemonTestCase, epoll_missing, needs_loopback_net, radius, stop_in_epoll_wait,
+                     tacacs, wchan_missing)
+from tactest.daemon import spawnd_queue, unix_diag_missing
 
 NETNS = "TACTEST_REPLY_QUEUE_NETNS"
 LRU_PROBLEM = "TACTEST_REPLY_QUEUE_LRU_PROBLEM"     # why the LRU end test cannot run here
@@ -116,10 +117,10 @@ def namespace_problem():
 
 def lru_problem():
     """Why the LRU end test cannot run here, or None: it reads the TCP queues with ss and the spawnd queue with
-    sock_diag, and it needs epoll."""
+    sock_diag, it needs epoll, and it reads the wchan of the worker."""
     if not shutil.which("ss"):
         return "no ss command"
-    return unix_diag_missing() or epoll_missing()
+    return unix_diag_missing() or epoll_missing() or wchan_missing()
 
 
 class Namespace(unittest.TestCase):
@@ -268,8 +269,7 @@ class ReplyQueueLimit(DaemonTestCase):
         in_context = held()
         self.assertGreater(in_context, 0, "no reply waits in the context")
         self.assertLessEqual(in_context, 64 * AUTHOR_REPLY)     # 64: the limit of that queue
-        time.sleep(0.3)     # the worker waits in epoll_wait()
-        sigstop(worker)
+        stop_in_epoll_wait(worker)
         try:
             b = d.connect()
             self.addCleanup(b.close)
