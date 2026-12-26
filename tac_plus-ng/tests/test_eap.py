@@ -5825,6 +5825,7 @@ class EapDnsResumeUseAfterFree(EapTlsTestCase):
         self.assertEqual(again.code_name, "Access-Challenge", again)
 
 
+EAP_COMPLETED_GRACE = 30  # eap.h
 EAP_MAVIS_USERS = {"mavis-user": {"password": "pw", "profile": "{ profile = eap-profile }"}}
 EAP_MAVIS_POLICY = ("\tradius.access log = authentication\n" + Stub.module(childs=(1, 1)) + eap_policy(users="")
                     + "\tuser backend = mavis\n")
@@ -5901,6 +5902,33 @@ class EapTlsMavisPending(EapTlsTestCase):
         self.assertEqual(self.replies(c, 1.5), [], "a retransmission got a reply while the MAVIS answer was open")
         self.stub.release(1)
         self.assertEqual(self.replies(c, 3), ["Access-Accept"])
+
+
+class EapTlsMavisLateAnswer(EapTlsTestCase):
+    """A MAVIS answer after the completed EAP session expired: an EAP-Failure without the profile attributes."""
+
+    POLICY = EAP_MAVIS_POLICY
+    final_ack = EapTlsMavisPending.final_ack
+
+    def test_answer_after_the_eap_session_ended(self):
+        self.stub = Stub(self.daemon)
+        self.stub.set(users=EAP_MAVIS_USERS, hold=1)
+        cert = self.ca.issue("mavis-user", "/CN=mavis-user")
+        c = self.radius("radsecret")
+        peer = EapTlsPeer(c, self.ca, "mavis-user", cert=cert)
+        ack_identifier = peer.handshake_to_final_ack()
+        c.send_raw(self.final_ack(peer, ack_identifier, c))
+        deadline = time.monotonic() + 10
+        while not self.stub.requests(type="INFO") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(self.stub.requests(type="INFO"))
+        time.sleep(EAP_COMPLETED_GRACE + 6)  # expiry: the grace time, then the next periodics() run (cleanup interval 2 s)
+        self.stub.release(1)
+        c.sock.settimeout(5)
+        reply = radius.Packet.decode(c.recv_raw())
+        self.assertEqual(reply.code_name, "Access-Reject")
+        self.assertEqual(reply.get(VENDOR_SPECIFIC), [], "the Access-Reject carries the profile attributes")
+        self.assertEqual(radius.eap_from_reply(reply)[0], radius.EAP_FAILURE)
 
 
 EAP_CLIENT_LOG_POLICY = """

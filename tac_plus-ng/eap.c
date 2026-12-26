@@ -961,6 +961,8 @@ void eap_identity_authorize_final(tac_session *session)
 
     if (!es) {
 	report(session, LOG_WARNING, ~0, "EAP: the EAP session ended before the authorization completed");
+	if (session->radius_data)
+	    session->radius_data->data_len = 0;	// the profile attributes must not go with the Access-Reject
 	eap_send_failure(session, NULL, identifier);
 	return;
     }
