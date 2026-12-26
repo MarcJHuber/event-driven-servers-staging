@@ -54,9 +54,9 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, Syslog, concurrently, config, cpu_bound_connection,
-                     cpu_seconds, crypto, detect, features, needs_loopback_net, needs_syslog, prefix, run_in_namespace,
-                     run_in_pid_namespace, run_with_group_db, syslog_outside, tacacs)
+from tactest import (GROUP_DB, LINUX, PARSE_ERROR_FIRST_LINE, SOURCE, DaemonTestCase, Stub, Syslog, concurrently, config,
+                     cpu_bound_connection, cpu_seconds, crypto, detect, features, needs_loopback_net, needs_syslog, prefix,
+                     run_in_namespace, run_in_pid_namespace, run_with_group_db, syslog_outside, tacacs)
 from tactest.daemon import DaemonError, alive as daemon_alive, parse_only, sanitizer_env, sanitizers, scratch_dir
 from test_radius import DICTIONARY, NAS, SECRET
 from test_radius_callcheck import CACHE_PERIOD, MAB_USER, TUNNEL_PRIVATE_GROUP_ID, mab, wait_until_expired
@@ -10065,19 +10065,39 @@ class ProfileParserInput(DaemonTestCase):
         self.assertEqual(self.connect(source="127.0.0.6", key="hostkey").pap("alice", "pw").status_name, "PASS")
 
 
-class ProfileParseError(DaemonTestCase):
-    """A backend profile that does not parse: a PAP client gets the default MAVIS_PARSE_ERROR message."""
+PARSE_ERROR_MESSAGE = (r"\AAn error occurred while parsing your user profile\. Please ask your TACACS\+\n"
+                       r"administrator to have a look at the TACACS\+ logs, providing the following\ninformation:\n\n"
+                       r"        Device: 127\.0\.0\.1\n        User:   bob\n"
+                       r"        Date:   \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\n\Z")
 
-    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT
+
+class ProfileParseError(DaemonTestCase):
+    """A backend profile that does not parse: a PAP client gets the default MAVIS_PARSE_ERROR message, the log its first line."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	log result {
+		destination = "$tmp/result.log"
+		authentication format = "$${user} $${result} $${hint}"
+	}
+	authentication log = result
+"""
+
+    def setUp(self):
+        super().setUp()
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ nonsense }"}})
+
+    def logged(self, offset):
+        log = self.daemon.wait_log("result", " bob ", offset=offset)
+        # after the time stamp
+        self.assertEqual([line.split(" ", 3)[3] for line in log.splitlines()],
+                         ["bob deny failed [%s]" % PARSE_ERROR_FIRST_LINE])
 
     def test_whole_message(self):
-        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ nonsense }"}})
+        offset = self.daemon.log_size("result")
         r = self.connect().pap("bob", "pw")
         self.assertEqual(r.status_name, "FAIL", r)
-        self.assertRegex(r.server_msg, r"\A\n\nAn error occurred while parsing your user profile\. Please ask your TACACS\+\n"
-                         r"administrator to have a look at the TACACS\+ logs, providing the following\ninformation:\n\n"
-                         r"        Device: 127\.0\.0\.1\n        User:   bob\n"
-                         r"        Date:   \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\n\Z")
+        self.assertRegex(r.server_msg, PARSE_ERROR_MESSAGE)
+        self.logged(offset)
 
 
 # COND_DEPTH_MAX in mavis/mavis.h: the condition parsers recurse at most this many levels

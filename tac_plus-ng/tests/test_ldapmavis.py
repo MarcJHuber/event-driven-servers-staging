@@ -42,8 +42,8 @@ import unittest.mock
 import urllib.parse
 from typing import ClassVar
 
-from tactest import (LINUX, DaemonTestCase, Stub, concurrently, config, cpu_bound_connection, ipv6_available, portspace,
-                     prefix, program, tls)
+from tactest import (LINUX, PARSE_ERROR_FIRST_LINE, DaemonTestCase, Stub, concurrently, config, cpu_bound_connection,
+                     ipv6_available, portspace, prefix, program, tls)
 from tactest.daemon import CPU_BUDGET, candidate_ports, cpu_seconds, features, free_port, sanitizer_env, sanitizers
 from test_tac_plus import MAVIS_BACKEND, TAC_PLUS
 
@@ -1998,8 +1998,8 @@ class LdapTests(LdapHarness):
                     self.assertEqual((r.status_name, r.server_msg), ("PASS", "comma\n"), r)
                 else:
                     self.assertEqual(r.status_name, "FAIL", r)
-                    # the profile parse error: its message starts with a LF, thus the log shows []
-                    d.wait_log("authentication", "\tkit\ttty0\t127.0.0.1\tshell login failed []\n")
+                    # the profile parse error: the log shows the first line of its message
+                    d.wait_log("authentication", "\tkit\ttty0\t127.0.0.1\tshell login failed [%s]\n" % PARSE_ERROR_FIRST_LINE)
 
     def test_memberof_deny_rule_with_an_escaped_comma(self):
         """A memberof deny rule matches a group DN with an escaped comma; tess is also in staff.
@@ -2017,8 +2017,8 @@ class LdapTests(LdapHarness):
                     # the rule denies it, not a profile parse error
                     d.wait_log("authentication", "\ttess\ttty0\t127.0.0.1\tshell login denied by ACL")
                 else:
-                    # the profile parse error (its message starts with a LF), not the rule
-                    d.wait_log("authentication", "\ttess\ttty0\t127.0.0.1\tshell login failed []\n")
+                    # the profile parse error, not the rule
+                    d.wait_log("authentication", "\ttess\ttty0\t127.0.0.1\tshell login failed [%s]\n" % PARSE_ERROR_FIRST_LINE)
 
     def test_scope(self):
         """LDAP_SCOPE takes the documented values; the users are two levels below LDAP_BASE."""
