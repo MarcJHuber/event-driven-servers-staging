@@ -510,6 +510,47 @@ class ListenerPorts(DaemonTestCase):
         self.assertEqual(os.stat("/proc/%d/fd/0" % d.pid).st_ino, os.fstat(r).st_ino)
 
 
+def process_with_a_child(test):
+    """(pid, child pid, start time of the child): a shell with a child, a new process with a reused PID in the tests."""
+    other = subprocess.Popen(["sh", "-c", "sleep 60 & echo $!; wait"], stdout=subprocess.PIPE, text=True)
+    test.addCleanup(other.wait)     # the shell reaps its child and exits
+    test.addCleanup(other.stdout.close)
+    child = int(other.stdout.readline())
+    start = daemon.proc_stat(child)[2]
+    test.addCleanup(lambda: daemon.alive(child, start) and os.kill(child, signal.SIGKILL))
+    return other.pid, child, start
+
+
+@unittest.skipUnless(LINUX, "Daemon.descendants() reads /proc")
+class StopAfterReap(DaemonTestCase):
+    """Daemon.stop() kills no process through a PID that it saw before the reap of the master: the PID can be reused."""
+
+    CONFIG = None
+
+    def test_no_kill_in_a_second_stop(self):
+        """A test can stop its daemon before the cleanup stops it again; the second stop() kills nothing."""
+        d = self.start_daemon(POLICY, check=False)     # check=False: the test stops the daemon
+        self.assertEqual(d.stop(remove=False), [])
+        pid, child, start = process_with_a_child(self)
+        # new processes with the PID of the master and of a worker
+        d.proc.pid = pid
+        d.seen[child] = start
+        self.assertEqual(d.stop(remove=False), [])
+        self.assertTrue(daemon.alive(child, start), "the second stop() killed a process with a reused PID")
+
+    def test_no_search_below_a_reaped_master(self):
+        """stop() does not look for descendants of a master that start() reaped: its PID can name another process now."""
+        d = Daemon(POLICY, name=self.id().split(".")[-1], template=ListenerPorts.unbound_only(self))
+        self._scratch.append(d)
+        self.addCleanup(self._finish_daemon, d, False)
+        d.start(may_exit=True)
+        self.assertEqual(d.proc.returncode, daemon.EX_TEMPFAIL)
+        pid, child, start = process_with_a_child(self)
+        d.proc.pid = pid
+        self.assertEqual(d.stop(remove=False), [])
+        self.assertTrue(daemon.alive(child, start), "stop() killed a child of the new process with the PID of the master")
+
+
 @needs_udp_diag
 class UdpSockets(unittest.TestCase):
     """daemon.udp_sockets() shows the UDP sockets of one port, also while other UDP sockets of the host close."""

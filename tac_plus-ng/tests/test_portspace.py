@@ -1,7 +1,23 @@
-"""The port space of a run (tactest/portspace.py), the run counter (tactest/daemon.py) and the relay (tactest/relay.py)."""
+"""The port space of a run (tactest/portspace.py), the run counter (tactest/daemon.py), the relay (tactest/relay.py)
+and the collision rows.
+
+A collision row runs real test nodes in an enclosure (collide/enclosure.py): a user and network namespace whose squatter
+takes a port number that a node picked or released, at one point of the node. Each collision row runs on this tree in
+private mode (the scenario has a port space of its own, which the squatter cannot reach) and as a negative control (host
+mode in the namespace of the squatter: the same target makes the node fail, or the squatter gets the connection or the
+datagram of the node). The rows that check the port space itself (Independence, MaxDgramQlen, the relay rows, Mutex)
+have only a private execution; Mutex enters host mode in it. TakenUdpPort, a defect inside one run, has no negative
+control. TACTEST_COLLIDE_BASE, the tests directory of the tree before the port space (the parent of the commit that
+added it), adds a run on that tree (with a copy of collide/scenario_nodes.py in the short directory of the squatter in
+/tmp). The BASE expectations are for that tree; on another tree they can fail for other reasons.
+"""
 
 import errno
+import functools
+import importlib.util
+import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -10,17 +26,24 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 import warnings
 from unittest import mock
 
+import pytest
+
 import conftest
-from tactest import LINUX, portspace, relay
+from tactest import LINUX, TrackingResult, portspace, relay
 from tactest.daemon import candidate_ports, free_port, free_udp_port
 from test_radius import NAS6
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+COLLIDE = os.path.join(HERE, "collide")
+BASE_TREE = os.path.abspath(os.environ["TACTEST_COLLIDE_BASE"]) if os.environ.get("TACTEST_COLLIDE_BASE") else None
 IN_PRIVATE_SPACE = os.environ.get(portspace.SPACE) == "private"
+SCENARIO_TIMEOUT = 600
 RELAY = os.path.join(HERE, "tactest", "relay.py")
+SUBTESTS = ["-p", "pytest_subtests.plugin"] if pytest.version_tuple[0] < 9 else []    # the nodes use subTest()
 
 
 def child_env(**overrides):
@@ -814,3 +837,476 @@ class SessionStatus(unittest.TestCase):
             log.flush()
             self.assertEqual(self.finish([-9], log.name), (1, [self.LINE, "its stderr (%s):\nrelay: the accept loop of "
                                                                  "127.0.0.1:636 ended\n" % log.name]))
+
+
+ENCLOSURE = ["unshare", "--user", "--net", "--map-root-user", "--pid", "--fork", "--kill-child", "--mount-proc"]
+
+
+@functools.cache
+def enclosure_missing():
+    if not IN_PRIVATE_SPACE:    # a setup step of the namespace can fail in host mode also when unshare works
+        return "the run is in host mode: %s" % portspace.describe()
+    if not shutil.which("unshare"):
+        return "no unshare command"
+    p = subprocess.run([*ENCLOSURE, "true"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    return p.returncode and "no enclosure: %s: %s" % (" ".join(ENCLOSURE), p.stderr.strip())
+
+
+def node_key(nodeid):
+    """The node without its file: pytest gives the copy of scenario_nodes.py outside the rootdir an empty file part."""
+    return nodeid.partition("::")[2]
+
+
+def run_scenario(test, mode, nodes, row, extra):
+    """Run nodes in an enclosure: mode "private", "negative" or "base" (on BASE_TREE); returns the Scenario."""
+    work = os.path.abspath(tempfile.mkdtemp(prefix="collide-", dir=os.environ.get("TACTEST_WORKDIR")))
+    test.works.append(work)
+    short = tempfile.mkdtemp(prefix="tactest-squatter-", dir="/tmp")     # sun_path of the squatter has 108 bytes
+    test.addCleanup(shutil.rmtree, short, True)
+    tmp = tempfile.mkdtemp(prefix="tactest-scenario-")     # TMPDIR of the scenario (exec for the preload libraries)
+    test.addCleanup(shutil.rmtree, tmp, True)
+    tree = HERE
+    if mode == "base":
+        tree = BASE_TREE
+        # in /tmp, not in TACTEST_WORKDIR: pytest loads each conftest.py above a node, also the one of this tree
+        nodes = [os.path.join(short, node) if node.startswith("collide/") else node for node in nodes]
+        if any(node.startswith(short) for node in nodes):
+            os.makedirs(os.path.join(short, "collide"))
+            shutil.copy(os.path.join(COLLIDE, "scenario_nodes.py"), os.path.join(short, "collide"))
+    with open(portspace.QLEN if LINUX else os.devnull) as f:
+        qlen = f.read().strip() or "512"
+    request = dict(dict(args=["-p", "no:xdist"], qlen=qlen, timeout=SCENARIO_TIMEOUT), **extra, tree=tree, work=work, short=short, tmp=tmp,
+                   mode=mode, row=row, status=os.path.join(work, "status"), nodes=list(nodes))
+    request["args"] = ["--rootdir", tree, "--color=no", *SUBTESTS, *request["args"]]
+    with open(os.path.join(work, "request.json"), "w") as f:
+        json.dump(request, f)
+    env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
+    p = subprocess.run([*ENCLOSURE, sys.executable, "-I", os.path.join(COLLIDE, "enclosure.py"), f.name], env=env,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=request["timeout"] + 60)
+    if p.returncode:
+        test.fail("the enclosure exited with %d:\n%s" % (p.returncode, p.stdout[-3000:]))
+    return Scenario(request["status"])
+
+
+class Scenario:
+    """The records and the output of one scenario."""
+
+    def __init__(self, path):
+        with open(path) as f:
+            self.records = [line.split() for line in f]
+        with open(path + ".out", errors="replace") as f:
+            self.out = f.read()
+        self.reports, self.skips = {}, {}   # the failure texts and the skip reasons of the nodes
+        if os.path.exists(path + ".reports"):
+            with open(path + ".reports") as f:
+                for line in f:
+                    entry = json.loads(line)
+                    key = node_key(entry["node"])
+                    if "text" in entry:
+                        self.reports[key] = self.reports.get(key, "") + entry["text"] + "\n"
+                    else:
+                        self.skips[key] = entry["skipped"]
+
+    def report(self, node):
+        return self.reports.get(node_key(node), "")
+
+    def find(self, kind, node=None):
+        return [r[1:] for r in self.records if r[0] == kind and (node is None or node_key(r[1]) == node_key(node))]
+
+    def exit_code(self):
+        (code,) = self.find("exit")
+        return int(code[0])
+
+    def outcome(self, node):
+        outcomes = {r[2] for r in self.find("node", node)}
+        return "failed" if outcomes & {"failed", "error"} else "skipped" if "skipped" in outcomes else \
+            "passed" if outcomes == {"passed"} else None
+
+    def counted(self, kind, ports):
+        return sum(int(r[1]) for r in self.find(kind) if int(r[0]) in ports)
+
+
+class ScenarioCase(unittest.TestCase):
+    """A test that runs scenarios: their work directories stay after a failure, or with TACTEST_KEEP."""
+
+    def setUp(self):
+        relative = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if not os.path.isabs(p)]
+        if os.environ.get("PYTHONPATH") and relative:   # an empty entry is the current directory too
+            self.fail("PYTHONPATH has the relative entries %r: the scenarios and their children run in other "
+                      "directories; give absolute paths" % relative)
+
+    def run(self, result=None):
+        self.works = []
+        tracked = TrackingResult(result if result is not None else self.defaultTestResult())
+        super().run(tracked)
+        for work in self.works:
+            if tracked.failed or os.environ.get("TACTEST_KEEP"):
+                print(f"\nkept {work}", file=sys.stderr)
+            else:
+                shutil.rmtree(work, ignore_errors=True)
+        return tracked.result
+
+
+class CollisionRow(ScenarioCase):
+    """One collision row: a target, and the expected observation of each execution (None: no such execution)."""
+
+    NODES = ()
+    TARGET = {"kind": "none"}
+    BASE_TARGET = {}
+    REQUEST = {}
+    PRIVATE = None
+    NEGATIVE = None
+    BASE = None
+    WHY = "the row checks the port space itself"
+
+    def execute(self, mode):
+        expected = getattr(self, mode.upper())
+        if expected is None:
+            self.skipTest(self.WHY)
+        if mode == "base" and not BASE_TREE:
+            self.skipTest("TACTEST_COLLIDE_BASE is unset")
+        if enclosure_missing():
+            self.skipTest(enclosure_missing())
+        if "-n" in self.REQUEST.get("args", ()) and importlib.util.find_spec("xdist") is None:
+            self.skipTest("the row needs pytest-xdist")
+        s = run_scenario(self, mode, self.NODES, dict(self.TARGET, **(self.BASE_TARGET if mode == "base" else {})),
+                         self.REQUEST)
+        self.check_scenario(s, mode)
+
+    def check_scenario(self, s, mode):
+        expected = getattr(self, mode.upper())
+        tail = s.out[-4000:]
+        self.assertTrue(s.find("setup"), "the scenario did not start:\n" + tail)
+        self.assertRegex(" ".join(s.find("setup")[0]), expected.get("setup", SETUP[mode]), tail)
+        outcomes = {node: s.outcome(node) for node in self.NODES}
+        self.assertNotIn(None, outcomes.values(), "nodes without an outcome: %s\n%s" % (outcomes, tail))
+        # pytest: 1 for a failed node (also a crashed worker) or the relay exit, 0 if all nodes passed or skipped
+        self.assertEqual(s.exit_code(), 1 if "failed" in outcomes.values() or expected.get("exit") else 0, tail)
+        ran = [node for node in self.NODES if outcomes[node] != "skipped"]
+        for node in self.NODES:
+            with self.subTest(node=node):
+                if node not in ran:
+                    self.skipTest(s.skips.get(node_key(node), "skipped"))
+                self.check_node(s, node, expected, tail)
+        if not ran:
+            self.skipTest("all nodes skip")
+        if "summary" in expected:
+            self.assertRegex(s.out, expected["summary"])
+        if "workers" in expected:
+            self.assertEqual(len({r[0] for r in s.find("worker")}), expected["workers"], s.records)
+
+    def check_node(self, s, node, expected, tail):
+        targets = s.find("target", node)
+        if self.TARGET["kind"] != "none" and not self.TARGET.get("observe"):
+            self.assertTrue(targets, "target not reached in %s:\n%s" % (node, tail))
+            self.assertEqual([r[1:] for r in s.find("inject", node)], [["ok"]], tail)
+        ports = {int(p) for r in targets for p in r[2:]}
+        if "outcome" in expected:
+            self.assertEqual(s.outcome(node), expected["outcome"], tail)
+        if "text" in expected:      # the failure at the target, in the report of this node; {port}: a port of the target
+            numbers = "(?:%s)" % "|".join(sorted(map(str, ports))) if ports else r"\d+"
+            self.assertRegex(s.report(node), expected["text"].replace("{port}", numbers))
+        if "launches" in expected:     # of the daemons that the row names
+            launches = {r[1]: int(r[2]) for r in s.find("launches", node) if r[1] in expected["launches"]}
+            self.assertEqual(launches, expected["launches"], s.records)
+        if "picks" in expected:
+            self.assertEqual([r[1:] for r in s.find("picks", node)], [[str(expected["picks"])]], tail)
+        for kind in ("accepted", "received"):
+            if kind in expected:
+                n = s.counted(kind, ports)
+                self.assertTrue(n > 0 if expected[kind] else n == 0, "%s %d on %s" % (kind, n, ports))
+        if expected.get("alive"):   # the read through s_client timed out while s_client ran
+            self.assertEqual([r[1] for r in s.find("timeout", node)], ["alive"], s.records)
+        if "competitor" in expected:
+            self.assertEqual([r[-1] for r in s.find("competitor", node)], [str(expected["competitor"])], s.records)
+        if "listen" in expected:
+            self.assertEqual([r[1] for r in s.find("listen", node)], [expected["listen"]], s.records)
+        for suffix, outcome in expected.get("outcomes", {}).items():
+            if node.endswith(suffix):
+                self.assertEqual(s.outcome(node), outcome, tail)
+        if expected.get("first_pick_held"):
+            (holder,) = s.find("holder")
+            self.assertEqual(holder[0], "ok", s.records)
+            self.assertEqual(s.find("pick", node)[0][1], holder[1], s.records)
+            self.assertEqual(s.counted("accepted", {int(holder[1])}), 0)
+
+    def test_private(self):
+        self.execute("private")
+
+    def test_negative_control(self):
+        self.execute("negative")
+
+    def test_base(self):
+        self.execute("base")
+
+
+SETUP = {"private": r"^port_space:_private$", "negative": r"^port_space:_host:_negative_control$", "base": r"^base$"}
+PASSES = {"outcome": "passed"}
+FAILS = {"outcome": "failed"}
+IN_USE_TEXT = re.escape(os.strerror(errno.EADDRINUSE))    # strerror() of the C library, as spawnd writes it
+EXIT_75 = {"outcome": "failed",     # the bind error of spawnd in the DaemonError
+           "text": r"(?s)exited with code 75 during startup.*?bind to \[[^]]*\]:{port} failed: " + IN_USE_TEXT}
+IN_USE = {"outcome": "failed", "text": r"OSError: \[Errno %d\] " % errno.EADDRINUSE}   # a bind in Python
+SLAPD_IN_USE = {"outcome": "failed",   # also the exception of Slapd.start() in a proxy thread
+                "text": r"(?s)slapd did not start on ldaps?://\S*?:{port}:.*failed errno=%d" % errno.EADDRINUSE}
+NO_RADIUS_REPLY = "no RADIUS reply from the daemon within"
+S_CLIENT_BIND_FAILS = {"outcome": "failed", "text": "(?s)openssl s_client exited:\n.*?connect:errno=%d" % errno.EADDRINUSE}
+
+
+def pick(qualname, proto=None, code=""):
+    return {"kind": "pick", "qualname": qualname, "proto": proto, "code": code}
+
+
+def call(name, when, port, proto="tcp", reuse=False, caller=None):
+    return {"kind": "call", "call": name, "when": when, "port": port, "proto": proto, "reuse": reuse, "caller": caller}
+
+
+START = "collide/scenario_nodes.py::Start::"
+ONE_SPAWND = {"tac_plus-ng": 1}
+START_ROW = dict(PRIVATE=dict(PASSES, picks=1, launches=ONE_SPAWND), NEGATIVE=dict(EXIT_75, picks=1, launches=ONE_SPAWND),
+                 BASE=dict(EXIT_75, picks=1, launches=ONE_SPAWND))
+ROWS = {
+    "StartTcp": dict(NODES=[START + "test_tcp_login"], TARGET=pick("Daemon.start", "tcp", "self.port = "), **START_ROW),
+    "StartUdp": dict(NODES=[START + "test_udp_access_accept"], TARGET=pick("Daemon.start", "udp", "self.udp_port = "),
+                     **START_ROW),
+    "StartListener": dict(NODES=[START + "test_login_on_a_listener"],
+                          TARGET=pick("Daemon.start", "tcp", "self.ports[name] = "), **START_ROW),
+    "Held": dict(NODES=["test_process.py::ListenerAtTheStart::" + t for t in (
+        "test_exit_when_a_listener_does_not_bind", "test_closed_stderr_pipe", "test_closed_stderr_at_the_start",
+        "test_debug_redirect_file", "test_bind_retry_delay_keeps_spawnd", "test_from_inetd")],
+        TARGET=pick("ListenerAtTheStart.held", "tcp", "s.bind("), PRIVATE=dict(PASSES, picks=1),
+        NEGATIVE=dict(IN_USE, picks=1),
+        BASE=dict(PASSES, picks=2)),
+    "WildcardUdpListener": dict(
+        NODES=["test_radius_udp_queue.py::DatagramOnTheReplySocket::test_reply_from_the_address_of_the_request"],
+        TARGET=pick("DatagramOnTheReplySocket.test_reply_from_the_address_of_the_request", "udp", "port = free_udp_port("),
+        PRIVATE=PASSES, NEGATIVE=EXIT_75, BASE=EXIT_75),
+    "FirstFlightRelay": dict(NODES=["test_radius_udp_queue.py::DtlsClientHelloInMoreDatagrams::" + t for t in (
+        "test_dtls12_one_datagram", "test_dtls12_two_datagrams", "test_dtls12_three_datagrams",
+        "test_dtls13_two_datagrams")],
+        TARGET=pick("FirstFlightRelay.__init__", "udp", "self.back.bind("), PRIVATE=PASSES, NEGATIVE=IN_USE, BASE=IN_USE),
+    "LossyRelay": dict(NODES=["test_tls.py::Radius11OverDtls::test_dtls12_and_radius10_too_gets_radius10"],
+                       TARGET=pick("LossyRelay.__init__", "udp", "self.back.bind("), PRIVATE=PASSES, NEGATIVE=IN_USE, BASE=IN_USE),
+    "DatagramSender": dict(
+        NODES=["test_tls.py::DtlsAutoDetectWithoutContext::test_dtls_record_keeps_the_least_recently_used_connection"],
+        TARGET=pick("TlsTestCase.assertDatagramsKeepTheConnection", "udp", 's.bind(("127.0.0.9", free_udp_port'),
+        PRIVATE=PASSES, NEGATIVE=IN_USE,
+        BASE=IN_USE),
+    "CookieClient": dict(NODES=["test_tls.py::RadiusOverDtls::test_hello_without_the_cookie_gets_one_small_reply"],
+                         TARGET=pick("DtlsCookie.client", "udp", "s.bind("), PRIVATE=PASSES, NEGATIVE=IN_USE, BASE=IN_USE),
+    "CookieForTheAddress": dict(NODES=["test_tls.py::RadiusOverDtls::test_cookie_is_for_the_address"],
+                                TARGET=pick("RadiusOverDtls.test_cookie_is_for_the_address", "udp", 'a.bind(("127.0.0.1", free_udp_port'),
+                                PRIVATE=PASSES, NEGATIVE=IN_USE, BASE=IN_USE),
+    "ShortHelloClient": dict(
+        NODES=["test_tls.py::RadiusOverDtls::test_first_fragment_of_a_too_short_hello_gets_nothing"],
+        TARGET=pick("RadiusOverDtls.test_first_fragment_of_a_too_short_hello_gets_nothing.<locals>.client", "udp",
+                    "s.bind("),
+        PRIVATE=PASSES, NEGATIVE=IN_USE, BASE=IN_USE),
+    "SClientSourcePort": dict(NODES=["test_tls.py::RadiusOverDtls::test_access_accept"],
+                              TARGET=pick("SClientSocket.__init__", "udp", "free_udp_port(host)"),
+                              PRIVATE=PASSES, NEGATIVE=S_CLIENT_BIND_FAILS, BASE=S_CLIENT_BIND_FAILS),
+    "SighupAddedListener": dict(
+        NODES=["test_process.py::ReloadKeepsListeners::test_sighup_honours_added_and_removed_listeners"],
+        TARGET=pick("ReloadKeepsListeners.test_sighup_honours_added_and_removed_listeners", "tcp", 'd.ports["new"]'),
+        PRIVATE=dict(PASSES, picks=1),
+        NEGATIVE=dict(FAILS, text=r"Lists differ: \[\('tcp', \d+\)\] != \[\('tcp', \d+\), \('tcp', \d+\)\]"),
+        BASE=dict(FAILS, text=r"Lists differ: \[\('tcp', \d+\)\] != \[\('tcp', \d+\), \('tcp', \d+\)\]")),
+    "SighupRemovedListener": dict(
+        NODES=["test_process.py::ReloadKeepsListeners::test_sighup_honours_added_and_removed_listeners"],
+        TARGET=call("Daemon.reload", "after", "self.ports[old]", reuse=True),
+        # no "accepted" count: the node connects and closes before the squatter's accept() can count it
+        PRIVATE=dict(PASSES, accepted=False), NEGATIVE=dict(FAILS, text="ConnectionRefusedError not raised"),
+        BASE=dict(FAILS, text="ConnectionRefusedError not raised")),
+    "CallerListener": dict(
+        NODES=["collide/scenario_nodes.py::CallerListener::test_listener_with_bind_retry_delay_is_bound_at_the_start"],
+        TARGET=pick("CallerListener.test_listener_with_bind_retry_delay_is_bound_at_the_start", "tcp", "port = free_port("),
+        PRIVATE=PASSES, NEGATIVE=dict(FAILS, text="the listener of the caller is not bound"),
+        BASE=dict(FAILS, text="the listener of the caller is not bound")),
+    "ClosedPort": dict(NODES=["test_ldapmavis.py::LdapMt::test_url_list"],
+                       TARGET=pick("LdapMt.test_url_list", "tcp", "closed = free_port"),
+                       PRIVATE=dict(PASSES, accepted=False), NEGATIVE={"accepted": True}, BASE={"accepted": True}),
+    "DownPort": dict(NODES=["test_ldapmavis.py::LdapPython::test_servers_down"],
+                     TARGET=pick("LdapPython.test_servers_down", "tcp", "down = free_port"),
+                     PRIVATE=dict(PASSES, accepted=False), NEGATIVE={"accepted": True}, BASE={"accepted": True}),
+    "SilentUdp": dict(NODES=[START + "test_udp_access_accept"],
+                      TARGET=call("Daemon.start", "after", "self.udp_port", "udp", reuse=True),
+                      PRIVATE=dict(PASSES, received=False), NEGATIVE=dict(FAILS, received=True, text=NO_RADIUS_REPLY),
+                      BASE=dict(FAILS, received=True, text=NO_RADIUS_REPLY)),
+    "SlapdListen": dict(NODES=["test_ldapmavis.py::LdapPython::test_pap"], TARGET={"kind": "listenpause"},
+                        PRIVATE=dict(PASSES, listen="0", launches={"slapd": 1, "tac_plus-ng": 1}),
+                        # the node fails at start() or, when start() saw the squatter accept, at the login
+                        NEGATIVE=dict(FAILS, listen=str(errno.EADDRINUSE), launches={"slapd": 1}),
+                        BASE=dict(FAILS, listen=str(errno.EADDRINUSE), launches={"slapd": 1})),
+    "SlapdRestart": dict(NODES=["test_ldapmavis.py::LdapPython::test_reconnect_starts_tls"],
+                         TARGET=call("Slapd.stop", "after", "self.port", reuse=True),
+                         PRIVATE=dict(PASSES, accepted=False), NEGATIVE=SLAPD_IN_USE, BASE=SLAPD_IN_USE),
+    "ReplacementSlapd": dict(NODES=["test_ldapmavis.py::LdapMt::test_posix_primary_group_change"],
+                             TARGET=call("Slapd.stop", "after", "self.port", reuse=True),
+                             PRIVATE=dict(PASSES, accepted=False), NEGATIVE=SLAPD_IN_USE, BASE=SLAPD_IN_USE),
+    "DeferredSlapdBehindAProxy": dict(
+        NODES=["test_ldapmavis.py::LdapMt::test_password_change_groups_of_the_server_of_the_user_bind"],
+        TARGET=call("Slapd.start", "before", "self.port", caller={"qualname": "BindProxy.to_server"}),
+        BASE_TARGET={"port": "args[0]", "caller": {
+            "qualname": "SameServerPasswordChangeTests.change_after_a_server_comes_back.<locals>.start_first"}},
+        PRIVATE=dict(PASSES, accepted=False), NEGATIVE=SLAPD_IN_USE, BASE=SLAPD_IN_USE),
+    "DeferredSlapd": dict(
+        NODES=["test_ldapmavis.py::LdapPerlOldChangeOrder::test_groups_of_the_server_that_changes_the_password"],
+        TARGET=call("Slapd.start", "before", "self.port", caller={
+            "qualname": "LdapPerlOldChangeOrder.test_groups_of_the_server_that_changes_the_password",
+            "code": "first.start("}),
+        BASE_TARGET={"port": "args[0]"}, PRIVATE=dict(PASSES, accepted=False), NEGATIVE=SLAPD_IN_USE, BASE=SLAPD_IN_USE),
+    "DeferredSlapdOfTwoServers": dict(
+        NODES=["test_ldapmavis.py::LdapPython::test_servers_down"],
+        TARGET=call("Slapd.start", "before", "self.port",
+                    caller={"qualname": "LdapPython.test_servers_down", "code": "slapd.start("}),
+        PRIVATE=dict(PASSES, accepted=False), NEGATIVE=SLAPD_IN_USE, BASE=SLAPD_IN_USE),
+    "StoppedBindProxy": dict(
+        NODES=["test_ldapmavis.py::LdapPerl::test_password_change_after_the_server_refuses_new_connections"],
+        TARGET=call("BindProxy.close", "after", "self.port", reuse=True),
+        PRIVATE=dict(PASSES, accepted=False), NEGATIVE={"accepted": True}, BASE={"accepted": True}),
+    "StoppedDaemon": dict(NODES=["test_radmavis.py::Radmavis::test_tls_server_down"],
+                          TARGET=call("Daemon.stop", "after", "self.ports[tls]", reuse=True),
+                          PRIVATE=dict(PASSES, accepted=False), NEGATIVE={"accepted": True}, BASE={"accepted": True}),
+    "StoppedRadiusServer": dict(NODES=["test_radmavis.py::Radmavis::test_server_stopped"],
+                                TARGET=call("Daemon.stop", "after", "self.udp_port", "udp"),
+                                PRIVATE=dict(PASSES, received=False), NEGATIVE={"received": True},
+                                BASE={"received": True}),
+    "DtlsSourcePortAgain": dict(
+        NODES=["test_tls.py::RadiusOverDtls::test_new_handshake_from_the_port_of_an_open_session_gets_no_answer"],
+        TARGET=dict(call("SClientSocket.close", "after", "self.source_port", "udp"), watch_recv=True),
+        PRIVATE=dict(PASSES, received=False, alive=True), NEGATIVE=S_CLIENT_BIND_FAILS, BASE=S_CLIENT_BIND_FAILS),
+    "TakenUdpPort": dict(NODES=["test_radius.py::TakenUdpPort::test_other_socket_gets_all_datagrams"],
+                         TARGET={"kind": "takenudp"}, PRIVATE=dict(PASSES, competitor=0),
+                         BASE=dict(IN_USE, competitor=1), WHY="the defect is inside one run: the base is the control"),
+    "Independence": dict(NODES=[START + "test_tcp_login"],
+                         TARGET=dict(pick("Daemon.start", "tcp", "self.port = "), observe=True),
+                         REQUEST={"hold": True}, PRIVATE=dict(PASSES, picks=1, first_pick_held=True)),
+    "MaxDgramQlen": dict(NODES=["collide/scenario_nodes.py::Inner::test_max_dgram_qlen_of_the_enclosure"],
+                         REQUEST={"qlen": "333", "env": {"TACTEST_COLLIDE_QLEN": "333"}}, PRIVATE=PASSES),
+    "RelayRunsAndDies": dict(NODES=["collide/scenario_nodes.py::Relay::test_" + t for t in (
+        "a_relays_connections", "b_reserves_the_number", "c_relay_killed", "d_refused_after_the_relay")],
+        REQUEST={"echo": True, "args": ["-p", "xdist.plugin", "-n", "1"]},
+        PRIVATE=dict(PASSES, exit=True, summary=r"(?m)^the relay of the Samba DC exited with status -9 during the run$")),
+    "RelayDiesBeforeAWorkerCrash": dict(NODES=["collide/scenario_nodes.py::Relay::test_" + t for t in (
+        "c_relay_killed", "e_worker_exits", "f_replacement_worker_refused")],
+        REQUEST={"echo": True, "args": ["-p", "xdist.plugin", "-n", "1"]},
+        PRIVATE=dict(exit=True, workers=2, outcomes={"c_relay_killed": "passed", "e_worker_exits": "failed",
+                                                    "f_replacement_worker_refused": "passed"})),
+    "Mutex": dict(NODES=["collide/scenario_nodes.py::Mutex::test_second_run_fails"],
+                  REQUEST={"no_user_namespaces": True, "env": {"TACTEST_COLLIDE_MUTEX": "1"}},
+                  PRIVATE=dict(PASSES, setup=r"^port_space:_host:_unshare\(\):_")),
+}
+
+for _name, _spec in ROWS.items():
+    globals()["Collide" + _name] = type("Collide" + _name, (CollisionRow,), _spec)
+del CollisionRow
+
+
+def processes_with(word):
+    """The PIDs of the processes with word in their command line."""
+    found = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open("/proc/%s/cmdline" % pid, "rb") as f:
+                if word.encode() in f.read().split(b"\0"):
+                    found.append(int(pid))
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            pass
+    return found
+
+
+class ScenarioChecks(ScenarioCase):
+    """The checks of a collision row, and the arming of the plugin."""
+
+    def test_no_enclosure_in_host_mode(self):
+        """The rows skip in host mode (design 6.3): a setup step of the namespace can fail there also when unshare works."""
+        words = python("import test_portspace\nprint(test_portspace.enclosure_missing())",
+                       **{portspace.SPACE: "host: refused for the test"})
+        self.assertEqual(words, "the run is in host mode: port space: host: refused for the test".split())
+
+    def scenario(self, lines):
+        tmp = tempfile.mkdtemp(dir=os.environ.get("TACTEST_WORKDIR"))
+        self.addCleanup(shutil.rmtree, tmp)
+        for name, text in (("status", "".join(line + "\n" for line in lines)), ("status.out", "")):
+            with open(os.path.join(tmp, name), "w") as f:
+                f.write(text)
+        return Scenario(os.path.join(tmp, "status"))
+
+    def held(self, nodes, code):
+        row = globals()["CollideHeld"]
+        lines = ["setup port_space:_private"]
+        for node in row.NODES[:nodes]:
+            lines += ["target %s pick 5000" % node, "inject %s ok" % node, "pick %s 5000" % node,
+                      "node %s call passed" % node, "picks %s 1" % node]
+        return row("test_private"), self.scenario(lines + ["exit %d" % code])
+
+    def test_relative_base_tree(self):
+        """A relative TACTEST_COLLIDE_BASE: the enclosure changes into the tree, so the path must be absolute."""
+        self.assertEqual(python("import os\nimport test_portspace\nprint(os.path.isabs(test_portspace.BASE_TREE))",
+                                TACTEST_COLLIDE_BASE="base"), ["True"])
+
+    def test_work_directory_stays_after_a_failure(self):
+        """The work directory of a scenario stays when its test fails or with TACTEST_KEEP, else it goes."""
+        if enclosure_missing():
+            self.skipTest(enclosure_missing())
+        node = "collide/scenario_nodes.py::ArgumentError::test_error_in_the_arguments_of_an_assertion"
+
+        class Row(ScenarioCase):
+            def test_fails(self):
+                run_scenario(self, "private", [node], {"kind": "none"}, {})
+                self.fail("the row failed")
+
+            def test_passes(self):
+                run_scenario(self, "private", [node], {"kind": "none"}, {})
+
+        for name, keep, kept in (("test_fails", "", True), ("test_passes", "", False), ("test_passes", "1", True)):
+            with self.subTest(name, keep=keep), tempfile.TemporaryDirectory(dir=os.environ.get("TACTEST_WORKDIR")) as workdir, \
+                    mock.patch.dict(os.environ, TACTEST_WORKDIR=workdir, TACTEST_KEEP=keep), mock.patch.object(sys, "stderr"):
+                Row(name).run(unittest.TestResult())
+                self.assertEqual(len(os.listdir(workdir)), int(kept), os.listdir(workdir))
+
+    def test_complete_records_pass(self):
+        row, s = self.held(6, 0)
+        row.check_scenario(s, "private")
+
+    def test_node_without_an_outcome_fails(self):
+        """The run ended after the first node: the other nodes have no record."""
+        row, s = self.held(1, -9)
+        with self.assertRaisesRegex(AssertionError, "nodes without an outcome"):
+            row.check_scenario(s, "private")
+
+    def test_exit_code_must_match_the_outcomes(self):
+        row, s = self.held(6, -9)
+        with self.assertRaisesRegex(AssertionError, "-9 != 0"):
+            row.check_scenario(s, "private")
+
+    def test_no_target_outside_the_test_method(self):
+        """A call of the target only in setUp(), in a cleanup, or in the cleanup of a failed setUp(): it does not fire."""
+        if enclosure_missing():
+            self.skipTest(enclosure_missing())
+        nodes = {"collide/scenario_nodes.py::" + n: outcome for n, outcome in (
+            ("Cleanup::test_call_in_a_cleanup_only", "passed"), ("SetupCall::test_call_in_setup_only", "passed"),
+            ("FailedSetup::test_never_runs", "failed"))}
+        s = run_scenario(self, "private", list(nodes), call("CleanupPort.stop", "after", "self.port"), {})
+        self.assertEqual({node: s.outcome(node) for node in nodes}, nodes, s.out[-3000:])
+        self.assertEqual(s.find("target"), [], s.records)
+
+    def test_report_is_the_exception(self):
+        """The report of a node has its exception, not the source lines of the traceback (with the text of an assert)."""
+        if enclosure_missing():
+            self.skipTest(enclosure_missing())
+        node = "collide/scenario_nodes.py::ArgumentError::test_error_in_the_arguments_of_an_assertion"
+        s = run_scenario(self, "private", [node], {"kind": "none"}, {})
+        self.assertRegex(s.report(node), "^ValueError: invalid literal")
+        self.assertNotIn("the listener of the caller is not bound", s.report(node))
+
+    def test_timeout_ends_each_process_of_the_scenario(self):
+        """A node starts a process in a new session and hangs: at the timeout, the enclosure ends both."""
+        if enclosure_missing():
+            self.skipTest(enclosure_missing())
+        mark = "tactest-hang-" + uuid.uuid4().hex     # the process of the node ends after 120 s by itself
+        s = run_scenario(self, "private", ["collide/scenario_nodes.py::Hang::test_leaves_a_process_and_hangs"],
+                         {"kind": "none"}, {"timeout": 20, "env": {"TACTEST_COLLIDE_MARK": mark}})
+        self.assertTrue(s.find("hang"), s.out[-3000:])
+        self.assertEqual(s.exit_code(), -9, s.out[-3000:])
+        self.assertEqual(processes_with(mark), [])

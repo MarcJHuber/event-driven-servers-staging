@@ -4018,6 +4018,8 @@ echo $? >status.$$ && mv status.$$ exited.$$
                     if message in text:
                         break
                     select.select([], [], [], 0.05)
+                # the module starts the back-end again after each exit: the daemon must not load the next cases
+                self.assertEqual(d.stop(remove=False), [])
                 self.assertIn(message, text)
 
 
@@ -6490,8 +6492,11 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
             with self.subTest(env=env):
                 log = self.capture_stderr(f"invalid-{i}")
                 # check=False: the back-end exits on purpose
-                self.start(check=False, **env)
-                self.assertIn(message, self.stderr(log, message))
+                _, d = self.start(check=False, **env)
+                text = self.stderr(log, message)
+                # the module starts the back-end again after each exit: the daemon must not load the next cases
+                self.assertEqual(d.stop(remove=False), [])
+                self.assertIn(message, text)
                 # the exit status, not only the message: the back-end must not go on
                 clean = {k: v for k, v in os.environ.items() if not k.startswith(("LDAP_", "TLS_", "FLAG_"))}
                 p = subprocess.run([PYTHON, LDAP_PYTHON], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

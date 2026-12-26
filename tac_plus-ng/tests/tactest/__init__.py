@@ -336,7 +336,7 @@ class Syslog:
         self.reading.set()
 
 
-class _TrackingResult:
+class TrackingResult:
     """Forward result events and remember whether they report a test failure."""
 
     def __init__(self, result):
@@ -424,7 +424,7 @@ class DaemonTestCase(unittest.TestCase):
             result = super().run()
             failed = not result.wasSuccessful()
         else:
-            tracked = _TrackingResult(result)
+            tracked = TrackingResult(result)
             super().run(tracked)
             failed = tracked.failed
         if failed:

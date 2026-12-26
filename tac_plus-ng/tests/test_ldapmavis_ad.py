@@ -678,10 +678,12 @@ class AdPython(AdTests, DaemonTestCase):
                 script = f'#!/bin/sh\n"{PYTHON}" "{LDAP_PYTHON}" 2>>"{log}"\necho $? >>"{status}"\n'
                 wrapper = self.scratch_file(f"python-{i}.sh", script, mode=0o755)
                 # the worker starts the back-end when it starts; check=False: the back-end exits on purpose
-                self.start(command=f'"{wrapper}" "python3"', check=False, TLS_OPTIONS=options)
+                d = self.start(command=f'"{wrapper}" "python3"', check=False, TLS_OPTIONS=options)
                 deadline = time.monotonic() + 10
                 while os.path.getsize(status) == 0 and time.monotonic() < deadline:
                     time.sleep(0.1)
+                # the module starts the back-end again after each exit: the daemon must not load the next cases
+                self.assertEqual(d.stop(remove=False), [])
                 with open(status) as f:
                     self.assertEqual(f.read().split()[:1], ["1"], "the back-end did not exit with status 1")
                 with open(log) as f:
