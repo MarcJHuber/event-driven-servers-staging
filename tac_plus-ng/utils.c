@@ -602,7 +602,7 @@ static int drain_file_busy(struct context_logfile *ctx)
 {
     if (!ctx->lf->flag_pipe)
 	for (struct context_logfile * o = live_first; o != ctx; o = o->live_next)
-	    if (!o->lf->flag_pipe && drain_wants(o) && o->drain_dev == ctx->drain_dev && o->drain_ino == ctx->drain_ino)
+	    if (!o->lf->flag_pipe && drain_wants(o) && o->drain_known && o->drain_dev == ctx->drain_dev && o->drain_ino == ctx->drain_ino)
 		return 1;
     return 0;
 }
@@ -615,18 +615,6 @@ void logs_drain(void)
     clock_gettime(CLOCK_MONOTONIC, &deadline);
     deadline.tv_sec += LOGS_DRAIN_SECONDS;
 
-    for (struct context_logfile * ctx = live_first; ctx; ctx = ctx->live_next) {
-	struct stat st;
-	if (ctx->lf->flag_pipe || !drain_wants(ctx))
-	    continue;
-	if (fstat(ctx->fd, &st)) {
-	    ctx->drain_errno = errno;	// the file is not known: no write
-	    continue;
-	}
-	ctx->drain_dev = st.st_dev;
-	ctx->drain_ino = st.st_ino;
-    }
-
     for (;;) {
 	int pending = 0, progress = 0;
 	for (struct context_logfile * ctx = live_first; ctx; ctx = ctx->live_next) {
@@ -635,6 +623,16 @@ void logs_drain(void)
 	    if (nsec_left(&deadline) <= 0) {	// no lock and no seek after the deadline
 		pending = 1;
 		break;
+	    }
+	    if (!ctx->lf->flag_pipe && !ctx->drain_known) {	// at its first turn, after the writes of the earlier contexts
+		struct stat st;
+		if (fstat(ctx->fd, &st)) {
+		    ctx->drain_errno = errno;	// the file is not known: no write
+		    continue;
+		}
+		ctx->drain_dev = st.st_dev;
+		ctx->drain_ino = st.st_ino;
+		ctx->drain_known = 1;
 	    }
 	    if (drain_file_busy(ctx)) {
 		pending = 1;

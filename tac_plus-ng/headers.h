@@ -962,7 +962,8 @@ struct context_logfile {
     struct context_logfile *live_next;
     int drain_errno;		// logs_drain(): the write error
     int drain_locked;		// logs_drain(): the file lock stays for the next write
-    dev_t drain_dev;		// logs_drain(): the file of fd
+    int drain_known;		// logs_drain(): drain_dev and drain_ino are the file of fd
+    dev_t drain_dev;
     ino_t drain_ino;
     char path[1];		/* current log file name */
 };
