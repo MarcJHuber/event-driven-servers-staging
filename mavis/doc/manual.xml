@@ -764,8 +764,9 @@ expire FTP = 0</screen>
         module does not start a new backend for some seconds. In that time, each request gets a backend error. A
         fallback applies if it is configured.</para>
         <para>The <emphasis>external</emphasis> module does the same when 30 of its backends exit in 30 seconds
-        before they finish their first request. Its other backends continue to answer requests: only a request that
-        needs a new backend gets a backend error.</para>
+        before they finish their first request. A backend that the module stops because it does not answer in time
+        does not count. Its other backends continue to answer requests: only a request that needs a new backend gets a
+        backend error.</para>
         <section>
           <title>Configuration directives</title>
           <para>The following configuration directives are available:</para>
@@ -814,6 +815,19 @@ expire FTP = 0</screen>
               <emphasis>Number</emphasis></para>
               <para>Set the minimum or maximum number of child processes
               (defaults: 4, 20).</para>
+            </listitem>
+            <listitem>
+              <para>
+                <literal>timeout =</literal>
+                <emphasis>Seconds</emphasis>
+              </para>
+              <para>Set the time that a child process has to answer a request. The default is 60 seconds. The
+              minimum is 1 second. The time starts when the module gives the request to the child process. If no
+              answer comes in this time, the module stops the child process (<literal>SIGTERM</literal>) and starts
+              a new one. The new child process does not get the request again. The application gets the result
+              <literal>MAVIS_TIMEOUT</literal> for the request, as from the <emphasis>remote</emphasis> module when no
+              answer comes. If the back-end waits for the user (for example, for the approval of a push
+              notification), set a time that is longer than this wait.</para>
             </listitem>
             <listitem>
               <para>
@@ -875,6 +889,18 @@ expire FTP = 0</screen>
           <title>Configuration directives</title>
           <para>The following configuration directives are available:</para>
           <itemizedlist>
+            <listitem>
+              <para>
+                <literal>timeout =</literal>
+                <emphasis>Seconds</emphasis>
+              </para>
+              <para>Set the time that the back-end has to answer a request. The default is 60 seconds. The minimum
+              is 1 second. The time starts when the module gets the request. If no answer comes in this time, the
+              application gets the result <literal>MAVIS_TIMEOUT</literal> for the request, as from the
+              <emphasis>remote</emphasis> module when no answer comes. The back-end continues to run, and the module
+              ignores an answer that comes after this time. If the back-end waits for the user (for example, for the
+              approval of a push notification), set a time that is longer than this wait.</para>
+            </listitem>
             <listitem>
               <para>
                 <literal>setenv</literal>

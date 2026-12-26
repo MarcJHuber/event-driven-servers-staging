@@ -46,6 +46,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
   char *path;					\
   char **argv;					\
   int argc;					\
+  int timeout;					\
   struct context *ctx;				\
   rb_tree_t *by_serial;				\
   rb_tree_t *by_app_ctx;			\
@@ -143,6 +144,7 @@ static int mavis_init_in(mavis_ctx *mcx)
 /*
 exec = path argv0 argv1 argv2...
 setenv a = b
+timeout = n
 */
 #define HAVE_mavis_parse_in
 static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
@@ -154,6 +156,17 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
 	case S_script:
 	    mavis_script_parse(mcx, NULL, sym);
 	    continue;
+	case S_timeout:{
+		sym_get(sym);
+		parse(sym, S_equal);
+		unsigned int line = sym->line;
+		mcx->timeout = parse_int(sym);
+		if (mcx->timeout < 1) {
+		    sym->line = line;
+		    parse_error(sym, "timeout must be at least 1 second");
+		}
+		continue;
+	    }
 	case S_setenv:
 	    mavis_setenv_parse(sym, &mcx->setenv, &mcx->envcount);
 	    continue;
@@ -205,7 +218,7 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
 	    mavis_module_parse_action(mcx, sym);
 	    continue;
 	default:
-	    parse_error_expect(sym, S_script, S_setenv, S_exec, S_action, S_closebra, S_unknown);
+	    parse_error_expect(sym, S_script, S_timeout, S_setenv, S_exec, S_action, S_closebra, S_unknown);
 	}
     }
 }
@@ -244,6 +257,9 @@ static void mavis_drop_in(mavis_ctx *mcx)
     // no event loop reads the stderr pipe any more: log what is in it (an exec error) while argv[0] is set
     if (mcx->ctx)
 	drain_stderr(mcx->ctx);
+
+    for (rb_node_t * rbn = RB_first(mcx->by_serial); rbn; rbn = RB_next(rbn))
+	io_sched_drop(mcx->io, RB_payload(rbn, struct query *));
 
     free(mcx->path);
 
@@ -308,6 +324,7 @@ static void drain_stderr(struct context *ctx)
 
 static void answer_query(mavis_ctx *mcx, struct query *q)
 {
+    io_sched_drop(mcx->io, q);
     q->answered = 1;
     if (mcx->io_context_parent)
 	((void (*)(void *)) q->ac->app_cb) (q->ac->app_ctx);
@@ -359,6 +376,7 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 		    // rbn is a by_serial node; a canceled query is no longer in
 		    // by_app_ctx (mavis_cancel_in() took it out).
 		    RB_delete(ctx->mcx->by_serial, rbn);
+		    io_sched_drop(ctx->mcx->io, q);
 		    av_free(q->ac);
 		    free(q);
 		} else if (up && !q->once)
@@ -443,6 +461,7 @@ static void read_from_child(struct context *ctx, int cur __attribute__((unused))
 	// Its session is gone and mavis_cancel_in() already unhooked it from
 	// by_app_ctx; the reply has nobody to go to.
 	RB_delete(ctx->mcx->by_serial, rbn);
+	io_sched_drop(ctx->mcx->io, q);
 	av_free(ac_in);
 	av_free(q->ac);
 	free(q);
@@ -708,6 +727,24 @@ static void start_query(struct context *ctx, av_ctx *ac)
     }
 }
 
+// the back-end did not answer in time: the request gets MAVIS_TIMEOUT, read_from_child() drops a late answer
+static void query_timeout(struct query *q, int cur __attribute__((unused)))
+{
+    mavis_ctx *mcx = q->mcx;
+    io_sched_drop(mcx->io, q);
+    RB_search_and_delete(mcx->by_serial, q);
+    if (q->canceled) {
+	av_free(q->ac);
+	free(q);
+	return;
+    }
+    logmsg("%s: no answer in %d seconds for serial %s", mcx->argv[0], mcx->timeout, q->serial);
+    av_set(q->ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+    av_set(q->ac, AV_A_COMMENT, "timed out");
+    q->result = MAVIS_TIMEOUT;
+    answer_query(mcx, q);
+}
+
 #define HAVE_mavis_send_in
 static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 {
@@ -728,15 +765,20 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     }
     q->serial_crc = crc32_update(INITCRC32, (u_char *) q->serial, strlen(q->serial));
     q->ac = *ac;
+    q->mcx = mcx;
 
     RB_insert(mcx->by_serial, q);
     RB_insert(mcx->by_app_ctx, q);
+    io_sched_add(mcx->io, q, (void *) query_timeout, mcx->timeout, 0);
     start_query(mcx->ctx, *ac);
     *ac = NULL;
 
     if (!mcx->io_context_parent) {	// mavistest: no event loop and no callback
-	while (!q->answered)
-	    io_poll(mcx->io, -1);
+	while (!q->answered) {
+	    int ms = io_sched_exec(mcx->io);	// query_timeout() can answer the request
+	    if (!q->answered)
+		io_poll(mcx->io, ms);
+	}
 	*ac = q->ac;
 	res = q->result;
 	free(q);
@@ -813,6 +855,7 @@ static int mavis_recv_in(mavis_ctx *mcx, av_ctx **ac, void *app_ctx)
 #define HAVE_mavis_new
 static void mavis_new(mavis_ctx *mcx)
 {
+    mcx->timeout = 60;
     mcx->io_context_parent = mcx->io;
 }
 
