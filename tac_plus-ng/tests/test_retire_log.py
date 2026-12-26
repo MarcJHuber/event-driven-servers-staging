@@ -91,6 +91,15 @@ def wait_for(condition, timeout):
     return condition()
 
 
+def take_lock(f):
+    """Take a write lock of the open file description of f on the whole file; False while another process holds one."""
+    try:
+        fcntl.fcntl(f, F_OFD_SETLK, struct.pack("hhqqi", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0))
+    except (BlockingIOError, PermissionError):     # EAGAIN, EACCES
+        return False
+    return True
+
+
 @unittest.skipUnless(LINUX, "workers through /proc, LD_PRELOAD")
 class ExitBase(DaemonTestCase):
     CONFIG = None
@@ -229,10 +238,12 @@ class ExitBase(DaemonTestCase):
         self.check_stops(log, n, d, pad)
 
     def lock(self, path):
-        """Hold a lock of the open file description on the whole file, against the F_SETLK of the worker."""
+        """Hold a lock of the open file description on the whole file, against the F_SETLK of the worker.
+
+        The worker holds its own lock while it writes a record: wait until it releases it."""
         f = open(path, "a")  # noqa: SIM115 (the lock lives until the file is closed)
         self.addCleanup(f.close)
-        fcntl.fcntl(f, F_OFD_SETLK, struct.pack("hhqqi", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0))
+        self.assertTrue(wait_for(lambda: take_lock(f), 5), "the worker did not release its lock of " + path)
         return f
 
     def stop_spawnd(self, d):
@@ -818,7 +829,7 @@ class ExitRotated(ExitBase):
 
     def read(self, d):
         out = {}
-        for p in glob.glob(os.path.join(d.tmp, "conn-*.log")):
+        for p in glob.glob(os.path.join(glob.escape(d.tmp), "conn-*.log")):
             with open(p) as f:
                 out[p] = f.read()
         return out
