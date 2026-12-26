@@ -8,6 +8,7 @@ exit within its bound also when a destination cannot take them.
 The daemons run with tactest/spawnd_hook.c (LD_PRELOAD): "in-drain" shows that the worker waits in the drain,
 "report-at" and "report-last" when it reported its first and its last loss (all CLOCK_MONOTONIC of the worker),
 so that the time of the drain does not include the stop of spawnd or the delays of this test process.
+"drain-timeout" has the timeout of the first drain wait, and "monotonic-at" stops the clock of the worker.
 """
 
 import errno
@@ -23,7 +24,7 @@ import unittest
 
 import test_radius
 from tactest import LINUX, DaemonTestCase
-from tactest.daemon import alive, proc_stat
+from tactest.daemon import alive, children, proc_stat
 from tactest.tacacs import ACCT_FLAG_START
 from test_radius_udp_queue import SpawndHook
 
@@ -198,7 +199,9 @@ class ExitBase(DaemonTestCase):
         return os.path.exists(d.hook.path("in-drain"))
 
     def check_bound(self, d, pid):
-        """From the first wait of the drain to its first and to its last loss report, on the clock of the worker."""
+        """From the first wait of the drain to its first and to its last loss report, on the clock of the worker.
+        The first wait asks for 5 ms: no busy loop and no long sleep."""
+        self.assertEqual(self.marker(d, "drain-timeout", pid), 5, "the first wait of the drain does not ask for 5 ms")
         entered = self.marker(d, "in-drain", pid)
         for name in ("report-at", "report-last"):
             t = self.marker(d, name, pid) - entered
@@ -550,6 +553,61 @@ class ExitDeadline(ExitBase):
             left = len(start) - 1 - written    # the CONN-STOP line is 1 byte shorter than the CONN-START line
             self.assertRegex(err, EXACT_REPORT % (name, re.escape(os.path.join(d.tmp, name + ".log")), left, ""))
 
+    def clock_at(self, d, ns):
+        """The CLOCK_MONOTONIC clock of the daemon stands at ns nanoseconds."""
+        path = d.hook.path("monotonic-at")
+        with open(path + ".new", "w") as f:
+            f.write("%d.%09d" % divmod(ns, 10**9))
+        os.replace(path + ".new", path)
+
+    def drain_at(self, after):
+        """The clock stands still from before the retirement: the drain takes its deadline from that time. The lock
+        goes away while the hook holds the first drain wait; then the clock moves on by after ns, and the wait goes
+        on."""
+        d, worker = self.idle_udp_contexts(1)
+        path = os.path.join(d.tmp, "connection.log")
+        lock = self.lock(path)
+        start = time.monotonic_ns() + 10**8     # a little ahead: the clock does not go back
+        self.clock_at(d, start)
+        d.hook.arm("pause-drain")
+        self.stop_spawnd(d)
+        self.paused_in_drain(d, worker)
+        before = self.read_log(d)
+        lock.close()
+        self.clock_at(d, start + after)
+        d.hook.arm("drain-go")
+        return d, path, before, self.exited(d, worker, 5)
+
+    def test_no_write_at_the_deadline(self):
+        d, path, before, err = self.drain_at(int(BOUND * 10**9))
+        self.assertEqual(self.read_log(d), before, "a write at the deadline")
+        self.assertRegex(err, EXACT_REPORT % ("connection", re.escape(path), len(before) - 1, ""))
+        self.assertEqual(err.count(LOST), 1, err)
+
+    def test_write_just_before_the_deadline(self):
+        d, path, before, err = self.drain_at(int(BOUND * 10**9) - 1)
+        self.assertNotIn(LOST, err)
+        self.check_stops(self.read_log(d), 1, d)
+
+    def test_write_error_does_not_reopen_the_file(self):
+        # the file moves to a directory (the hook knows it by its name), and its CONN-STOP write fails (ENOSPC)
+        d, worker = self.idle_udp_contexts(1)
+        path = os.path.join(d.tmp, "connection.log")
+        moved = os.path.join(d.tmp, "moved", "connection.log")
+        os.mkdir(os.path.dirname(moved))
+        start = self.read_log(d)
+        os.rename(path, moved)
+        d.hook.arm("enospc-log")
+        self.stop_spawnd(d)
+        err = self.exited(d, worker, BOUND + 8)
+        self.assertFalse(os.path.exists(d.hook.path("enospc-log")), "the hook did not fail a write")
+        self.assertFalse(os.path.exists(path), "the drain opened the file again")
+        with open(moved) as f:
+            self.assertEqual(f.read(), start)
+        enospc = ": " + re.escape(os.strerror(errno.ENOSPC))
+        self.assertRegex(err, EXACT_REPORT % ("connection", re.escape(path), len(start) - 1, enospc))
+        self.assertEqual(err.count(LOST), 1, err)
+
     def test_no_write_after_the_deadline_while_a_destination_takes_bytes(self):
         self.no_write_after_the_deadline(100)
 
@@ -703,10 +761,18 @@ class ExitCannotDrain(ExitBase):
         self.small_pipe(reader)
         self.access(d)
         time.sleep(max(0.0, started + RESPAWN + 1.5 - time.monotonic()))     # a new command would not be throttled
+        d.hook.arm("pause-report")
         self.stop_spawnd(d)
         entered = self.in_drain(d, worker)
         self.signal_reader(reader, signal.SIGKILL)
         late = self.late(entered)
+        paused = d.hook.path("report-paused")
+        self.assertTrue(wait_for(lambda: os.path.exists(paused) or not alive(worker), BOUND + 5))
+        self.assertTrue(os.path.exists(paused), "no loss report")
+        # while the hook holds the report: no child other than the command that ended
+        others = {p: st for p, st in children(worker).items() if (p, st[2]) != (reader, self.reader_start)}
+        self.assertEqual(others, {}, "the drain started the command again")
+        d.hook.arm("report-go")
         err = self.exited(d, worker, BOUND + 8)
         if late:
             self.skipTest("setup not established: the test process ended the command late in the drain")
@@ -714,6 +780,15 @@ class ExitCannotDrain(ExitBase):
         self.assertEqual(err.count(LOST), 1, err)
         with open(os.path.join(d.tmp, "reader.pid")) as f:
             self.assertEqual(f.read().strip(), str(reader), "the drain started the command again")
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "no /dev/full")
+    def test_failed_synchronous_destination_is_excluded(self):
+        # the failed writes of a synchronous destination leave their bytes in its buffer: the drain is not for them
+        d, worker = self.idle_udp_contexts(1, dest=">/dev/full", wait_written=False)
+        self.stop_spawnd(d)
+        err = self.exited(d, worker, BOUND + 8)
+        self.assertFalse(self.waited(d), "the drain waited for a synchronous destination")
+        self.assertNotIn(LOST, err)
 
     @unittest.skipUnless(os.path.exists("/dev/full"), "no /dev/full")
     def test_worker_exits_at_once_when_each_write_fails(self):

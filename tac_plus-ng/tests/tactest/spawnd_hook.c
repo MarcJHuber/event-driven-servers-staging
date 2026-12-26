@@ -18,6 +18,8 @@
  *   fail-close-cache: while it exists, close() of the temporary file of a cache or taint file write closes the file
  *       and then fails with EIO, as after a failed write-back on NFS
  *   monotonic-offset: while it exists, clock_gettime(CLOCK_MONOTONIC) adds the seconds in it (the DTLS cookie key)
+ *   monotonic-at: while it exists, clock_gettime(CLOCK_MONOTONIC) gives the time in it (seconds with up to 9
+ *       decimals), and monotonic-offset does not apply
  *   fail-sendto-N: each sendto() to IP port N fails with EACCES and creates "sendto-failed"
  *   fail-rename-taint: while it exists, renameat() to a name that ends in ".t" (a tacinfo_cache taint file) fails with
  *       ENOSPC; if the file holds a directory path, only for a directory descriptor of that path; the hook writes the
@@ -37,7 +39,8 @@
  *       if the file holds "K F", the next K calls pass and only the F calls after them fail; the hook writes the pid
  *       to "setegid-failed"
  *   drain-poll: while it exists, the first poll() with no descriptor (the log drain of a worker that exits) creates
- *       "in-drain" with the pid and the CLOCK_MONOTONIC time; the first text with "not written at exit" on stderr
+ *       "drain-timeout" with the pid and the timeout of that poll() (ms), then "in-drain" with the pid and the
+ *       CLOCK_MONOTONIC time; the first text with "not written at exit" on stderr
  *       creates "report-at" with the pid and the CLOCK_MONOTONIC time, and each such text replaces "report-last"
  *   pause-drain: (with drain-poll) that first poll() creates "drain-paused" after "in-drain" and waits up to 60 s for
  *       "drain-go"; then it removes "drain-paused" and calls poll()
@@ -213,7 +216,7 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 // write() runs in signal handlers (catchterm() of spawnd): resolve and format before, and keep that path async-signal-safe
 static ssize_t (*real_write)(int, const void *, size_t);
 static int (*real_close)(int);
-static char write_dir[4000], offset_path[4096], close_path[4096];
+static char write_dir[4000], offset_path[4096], close_path[4096], at_path[4096];
 
 __attribute__((constructor)) static void write_hook_init(void)
 {
@@ -224,6 +227,7 @@ __attribute__((constructor)) static void write_hook_init(void)
 	strcpy(write_dir, dir);
 	snprintf(offset_path, sizeof(offset_path), "%s/monotonic-offset", dir);
 	snprintf(close_path, sizeof(close_path), "%s/fail-close-cache", dir);
+	snprintf(at_path, sizeof(at_path), "%s/monotonic-at", dir);
     }
 }
 
@@ -362,7 +366,21 @@ int clock_gettime(clockid_t id, struct timespec *ts)
 	return result;
     int e = errno;
     char text[32];
-    long fd = syscall(SYS_openat, AT_FDCWD, offset_path, O_RDONLY);
+    long fd = syscall(SYS_openat, AT_FDCWD, at_path, O_RDONLY);
+    if (fd > -1) {
+	long n = syscall(SYS_read, fd, text, sizeof(text)), i = 0, scale = 100000000;
+	syscall(SYS_close, fd);
+	ts->tv_sec = 0;
+	ts->tv_nsec = 0;
+	for (; i < n && text[i] >= '0' && text[i] <= '9'; i++)
+	    ts->tv_sec = ts->tv_sec * 10 + text[i] - '0';
+	if (i < n && text[i] == '.')
+	    for (i++; i < n && scale && text[i] >= '0' && text[i] <= '9'; i++, scale /= 10)
+		ts->tv_nsec += (text[i] - '0') * scale;
+	errno = e;
+	return result;
+    }
+    fd = syscall(SYS_openat, AT_FDCWD, offset_path, O_RDONLY);
     if (fd > -1) {
 	long n = syscall(SYS_read, fd, text, sizeof(text));
 	syscall(SYS_close, fd);
@@ -713,6 +731,9 @@ int poll(struct pollfd *fds, nfds_t n, int timeout)
     static int waited;
     if (!n && !waited && drain_armed()) {
 	waited = 1;
+	char text[64];
+	snprintf(text, sizeof(text), "%d %d", (int) getpid(), timeout);
+	create(write_dir, "drain-timeout", text, 1);
 	stamp("in-drain", 1);
 	if (take(write_dir, "pause-drain"))
 	    wait_for_go(write_dir, "drain-paused", "drain-go");
