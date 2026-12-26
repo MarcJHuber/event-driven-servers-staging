@@ -186,7 +186,7 @@ class BufferLimit(DaemonTestCase):
 
     CONFIG = """
 	log stalled {
-		destination = "|exec sh -c 'while [ ! -e $tmp/go ]; do sleep 0.1; done; exec cat >> $tmp/stalled.log'"
+		destination = "|while [ ! -e '$tmp/go' ]; do sleep 0.1; done; exec cat >> '$tmp/stalled.log'"
 		buffer limit = %d
 		accounting format = "$${log-sequence}$${FS}$${cmd}"
 	}
@@ -263,7 +263,7 @@ class PipeReaderGoneAtOnce(DaemonTestCase):
     CONFIG = None
     BODY = """
 	log gone {
-		destination = "|exec sh -c 'echo $$$$ > $tmp/reader.pid; while [ ! -e $tmp/go ]; do sleep 0.05; done; exec 0<&-; touch $tmp/closed'"
+		destination = "|echo $$$$ > '$tmp/reader.pid'; while [ ! -e '$tmp/go' ]; do sleep 0.05; done; exec 0<&-; touch '$tmp/closed'"
 		accounting format = "GONE $${user} $${cmd}"
 	}
 	accounting log = gone
