@@ -481,6 +481,13 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 
     dump_av_pairs(session, avc, ">>> sent user");
     int result = mavis_send(mcx, &avc);
+    // MAVIS_IGNORE: no module sent the request, so no answer comes
+    if (result == MAVIS_IGNORE) {
+	// no answer, so no permit: also not from a password in the cache
+	session->mavisauth_res = S_deny;
+	session->mavis_unsent = 1;
+	result = MAVIS_DOWN;
+    }
 
     switch (result) {
     case MAVIS_DEFERRED:
@@ -495,15 +502,9 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 	    sr->mavis_user_requests = session;
 	}
 	break;
-    case MAVIS_IGNORE:
-	if (!request)
-	    break;
     default:
-	if (request) {
-	    if (result == MAVIS_IGNORE)
-		result = MAVIS_DOWN;
+	if (request)
 	    mavis_chpw_request_finish(request, result);
-	}
 	mavis_switch(session, avc, result);
     }
 }
@@ -1080,10 +1081,14 @@ void mavis_ctx_lookup(struct context *ctx, void (*f)(struct context *), const ch
 
     dump_av_pairs(&session, avc, ">>> sent host");
     int result = mavis_send(mcx, &avc);
+    // MAVIS_IGNORE: no module sent the request, so no answer comes; the device is refused
+    if (result == MAVIS_IGNORE) {
+	ctx->mavis_result = S_deny;
+	result = MAVIS_DOWN;
+    }
     switch (result) {
     case MAVIS_DEFERRED:
 	ctx->mavis_pending = 1;
-    case MAVIS_IGNORE:
 	break;
     default:
 	mavis_ctx_switch(ctx, avc, result);
@@ -1217,11 +1222,13 @@ void mavis_dacl_lookup(tac_session *session, void (*f)(tac_session *), const cha
 
     dump_av_pairs(session, avc, ">>> sent dacl");
     int result = mavis_send(mcx, &avc);
+    // MAVIS_IGNORE: no module sent the request, so no answer comes
+    if (result == MAVIS_IGNORE)
+	result = MAVIS_DOWN;
 
     switch (result) {
     case MAVIS_DEFERRED:
 	session->mavis_pending = 1;
-    case MAVIS_IGNORE:
 	break;
     default:
 	mavis_dacl_switch(session, avc, result);
