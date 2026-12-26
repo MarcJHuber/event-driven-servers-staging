@@ -137,7 +137,8 @@ class TakenUdpPort(DaemonTestCase):
         other.settimeout(2.0)
         port = other.getsockname()[1]
         tcp = "\tlisten { address = $address port = $port }\n"
-        udp = "\tlisten { address = 127.0.0.1 port = %d protocol = UDP }\n" % port
+        # "bind retry delay": spawnd starts without the listener (no retry within the test)
+        udp = "\tlisten { address = 127.0.0.1 port = %d protocol = UDP bind retry delay = 600 }\n" % port
         self.assertIn(tcp, config.BASE)
         # spawnd binds in the order of the configuration: the start waits for TCP, so the UDP bind comes first
         self.start_daemon(POLICY, template=config.BASE.replace(tcp, udp + tcp))
