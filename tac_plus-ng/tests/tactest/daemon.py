@@ -683,16 +683,9 @@ def _sock_diag_dump(address, port, protocol):
             parts += listed
 
 
-@functools.cache
-def netlink_missing():
-    """Why this process gets no sock_diag netlink socket (a sandbox can deny it), or None."""
-    if not LINUX:
-        return "sock_diag is Linux only"
-    try:
-        socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG).close()
-    except PermissionError as e:
-        return "netlink sock_diag is not permitted here: %s" % e
-    return None
+# the skip reason where a sandbox denies the netlink socket or the query
+DIAG_DENIED = "netlink sock_diag is not permitted here: %s"
+DIAG_CONFIG = {socket.IPPROTO_TCP: "CONFIG_INET_TCP_DIAG", socket.IPPROTO_UDP: "CONFIG_INET_UDP_DIAG"}
 
 
 @functools.cache
@@ -702,10 +695,13 @@ def sock_diag_missing(protocol):
         return "sock_diag is Linux only"
     try:
         _sock_diag_dump("127.0.0.1", 1, protocol)
+    except PermissionError as e:
+        return DIAG_DENIED % e
     except OSError as e:
         if e.errno not in (errno.ENOENT, errno.EPROTONOSUPPORT):
             raise
-        return "the kernel has no sock_diag for IP protocol %d (%s)" % (protocol, e)
+        return "the kernel has no sock_diag for IP protocol %d (%s): it needs %s" % (
+            protocol, e, DIAG_CONFIG.get(protocol, "CONFIG_INET_DIAG"))
     return None
 
 
@@ -736,11 +732,15 @@ def unix_socket(inode):
 
 def unix_diag_missing():
     """Why unix_socket() cannot find a live Unix socket here, or None if it can."""
-    if denied := netlink_missing():
-        return denied
+    if not LINUX:
+        return "sock_diag is Linux only"
     a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     with a, b:
-        if unix_socket(os.fstat(a.fileno()).st_ino) is None:
+        try:
+            found = unix_socket(os.fstat(a.fileno()).st_ino)
+        except PermissionError as e:
+            return DIAG_DENIED % e
+        if found is None:
             return "the kernel has no sock_diag for Unix sockets: it needs CONFIG_UNIX_DIAG"
     return None
 

@@ -110,10 +110,7 @@ def udp_diag_missing():
         return None
     if not LINUX:
         return "no way to list the UDP sockets of a port on %s" % sys.platform
-    if denied := daemon.netlink_missing():
-        return denied
-    missing = daemon.sock_diag_missing(socket.IPPROTO_UDP)
-    return missing and "%s: the kernel needs CONFIG_INET_UDP_DIAG" % missing
+    return daemon.sock_diag_missing(socket.IPPROTO_UDP)
 
 
 def _skip_where(missing):
@@ -145,7 +142,7 @@ def _skip_where(missing):
 
 needs_udp_diag = _skip_where(udp_diag_missing)
 # for a test that reads the receive queue of a TCP connection through daemon.sock_diag()
-needs_tcp_diag = _skip_where(lambda: daemon.netlink_missing() or daemon.sock_diag_missing(socket.IPPROTO_TCP))
+needs_tcp_diag = _skip_where(lambda: daemon.sock_diag_missing(socket.IPPROTO_TCP))
 
 
 def wchan(pid):
