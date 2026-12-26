@@ -1520,6 +1520,12 @@ static void do_enable(tac_session *session)
     if (query_mavis_info(session, do_enable, PW_LOGIN))
 	return;
 
+    // a user lookup that was not sent is not "user not found": the device enable password does not apply
+    if (!session->user && session->mavis_unsent) {
+	authen_final(session, S_deny, info, hint_backend_error, eval_log_format(session, session->ctx, NULL, li_permission_denied, io_now.tv_sec, NULL), 0, NULL, 0);
+	return;
+    }
+
     if (!session->enable)
 	cfg_get_enable(session, &session->enable);
     if (refuse_error_password(session, info, session->enable))
