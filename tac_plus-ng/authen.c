@@ -1001,6 +1001,10 @@ static void do_rad_mfa_eap(tac_session *session)
     if (query_mavis_mfa(session, do_rad_mfa_eap))
 	return;
 
+    if (session->mavisauth_res != S_permit) {
+	session->mfa_hint = (session->mavisauth_res == S_error) ? hint_backend_error : hint_failed;
+	session->mavisauth_res = S_deny;
+    }
     report_auth(session, session->mfa_info, session->mfa_hint, session->mavisauth_res);
     eap_identity_authorize_final(session);
 }
@@ -1017,10 +1021,18 @@ void eap_authorize(tac_session *session)
     char *info = "radius eap-tls login";
     enum hint_enum hint = hint_nosuchuser;
 
+    enum token mavis_res = session->mavisauth_res;	// the INFO answer: FAIL (S_deny) and ERROR (S_error) end the login
     session->mavisauth_res = lookup_and_set_user(session);
 
-    if (query_mavis_info(session, eap_authorize, PW_LOGIN))
+    if (session->mavisauth_res == S_unknown && query_mavis_info(session, eap_authorize, PW_LOGIN))
 	return;
+
+    if (mavis_res == S_deny || mavis_res == S_error) {
+	hint = (mavis_res == S_error) ? hint_backend_error : hint_failed;
+	report_auth(session, info, hint, S_deny);
+	session->mavisauth_res = S_deny;
+	goto done;
+    }
 
     if (session->mavisauth_res != S_permit) {
 	/* A host-script deny is already logged by lookup_and_set_user().
@@ -1102,6 +1114,7 @@ void eap_authorize(tac_session *session)
 	session->authfn = do_rad_mfa_eap;
 	session->mfa_info = mem_strdup(session->mem, info);
 	session->mfa_hint = hint;
+	session->mavisauth_res = S_unknown;	// only an MFA answer OK permits
 	do_rad_mfa_eap(session);
 	return;
     }

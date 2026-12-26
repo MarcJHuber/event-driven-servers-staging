@@ -1168,8 +1168,8 @@ static void dtls_timer_set(struct context *ctx)
 	&& DTLSv1_get_timeout(ctx->tls, &tv))
 	io_sched_add(ctx->io, ctx, (void *) dtls_timer, tv.tv_sec, tv.tv_usec);
 }
-    
-void fill_tls_data_fingerprint(mem_t *mem, struct tls_data *tls_data, X509 *cert)
+
+static void fill_tls_data_fingerprint(mem_t *mem, struct tls_data *tls_data, X509 *cert)
 {
     struct fingerprint *fp_sha1 = mem_alloc(mem, sizeof(struct fingerprint));
     fp_sha1->type = S_tls_peer_cert_sha1;
@@ -1216,8 +1216,8 @@ void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_to
 
 	// the first CN attribute, as eap_cert_cn() reads it, in lower case; none with a control byte
 	int idx = X509_NAME_get_index_by_NID(x, NID_commonName, -1);
-	X509_NAME_ENTRY *entry = (idx < 0) ? NULL : X509_NAME_get_entry(x, idx);
-	ASN1_STRING *data = entry ? X509_NAME_ENTRY_get_data(entry) : NULL;
+	const X509_NAME_ENTRY *entry = (idx < 0) ? NULL : X509_NAME_get_entry(x, idx);
+	const ASN1_STRING *data = entry ? X509_NAME_ENTRY_get_data(entry) : NULL;
 	u_char *utf8 = NULL;
 	int utf8_len = data ? ASN1_STRING_to_UTF8(&utf8, data) : -1;
 	for (int i = 0; i < utf8_len; i++)

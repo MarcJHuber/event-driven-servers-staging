@@ -934,7 +934,8 @@ static void eap_identity_authorize(tac_session *session, struct eap_session *es,
 	return;
     }
 
-    session->eap.session = es;
+    memcpy(session->eap.state, es->state, es->state_len);
+    session->eap.state_len = es->state_len;
     session->eap.identifier = identifier;
 
     eap_authorize(session);
@@ -942,8 +943,14 @@ static void eap_identity_authorize(tac_session *session, struct eap_session *es,
 
 void eap_identity_authorize_final(tac_session *session)
 {
-    struct eap_session *es = session->eap.session;
-    u_char identifier  = session->eap.identifier;
+    struct eap_session *es = eap_lookup(session, session->eap.state, session->eap.state_len);
+    u_char identifier = session->eap.identifier;
+
+    if (!es) {
+	report(session, LOG_WARNING, ~0, "EAP: the EAP session ended before the authorization completed");
+	eap_send_failure(session, NULL, identifier);
+	return;
+    }
 
     if (session->mavisauth_res == S_permit && session->radius_data && session->radius_data->attr_dropped) {
 	/* The profile wanted an authorization attribute that does not fit
@@ -1031,6 +1038,7 @@ void eap_identity_authorize_final(tac_session *session)
     es->profile_attrs_len = 0;
     if (session->radius_data)
 	session->radius_data->data_len = 0;
+    session->bad_backend_data = 0;	// the attributes are gone already: keep the EAP-Failure
     es->flags |= EAP_F_FAILED;
     eap_send_failure(session, es, identifier);
 }

@@ -742,7 +742,8 @@ struct tac_session {
 	};
     };
     struct {
-	struct eap_session *session;
+	u_char state[EAP_STATE_LEN];	// the eap_session can end while MAVIS answers: look it up again
+	size_t state_len;
 	u_char identifier;
 	char *identity;
 	size_t identity_len;

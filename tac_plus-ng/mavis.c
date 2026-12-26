@@ -1083,7 +1083,7 @@ void mavis_ctx_lookup(struct context *ctx, void (*f)(struct context *), const ch
     av_set(avc, AV_A_REALM, ctx->realm->name.txt);
 
 #if defined(WITH_SSL)
-    if (ctx->tls_data)
+    if (ctx->tls && ctx->tls_data)
 	set_tls_data(avc, ctx->tls_data);
 #endif
 
