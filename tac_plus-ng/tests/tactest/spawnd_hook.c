@@ -265,16 +265,21 @@ static int cache_tmp_file(int fd)
 	&& (suffix == 32 || suffix == 8) && strspn(dash + 1, hex) == suffix;
 }
 
-// A regular file named connection.log
+// A regular file named connection.log; no snprintf(): write() calls it in signal handlers
 static int connection_log(int fd)
 {
     struct stat st;
-    char link[64], target[4096];
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode))
+    char link[32] = "/proc/self/fd/", digits[16], target[4096];
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode))
 	return 0;
-    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
-    ssize_t n = readlink(link, target, sizeof(target) - 1);
-    return n > 15 && !memcmp(target + n - 15, "/connection.log", 15);
+    int n = 0, i = 14;
+    for (int v = fd; !n || v; v /= 10)
+	digits[n++] = (char) ('0' + v % 10);
+    while (n)
+	link[i++] = digits[--n];
+    link[i] = 0;
+    ssize_t len = readlink(link, target, sizeof(target) - 1);
+    return len > 15 && !memcmp(target + len - 15, "/connection.log", 15);
 }
 
 ssize_t write(int fd, const void *buf, size_t len)
@@ -286,27 +291,22 @@ ssize_t write(int fd, const void *buf, size_t len)
 	errno = ENOSYS;
 	return -1;
     }
-    if (*write_dir) {
+    if (*write_dir && connection_log(fd)) {	// a trigger file is used once: its unlink() tells that it was there
 	char path[4096];
 	strcpy(path, write_dir);
 	strcat(path, "/enospc-log");
-	if (!access(path, F_OK) && connection_log(fd) && !unlink(path)) {
+	if (!unlink(path)) {
 	    errno = ENOSPC;
 	    return -1;
 	}
-    }
-    if (*write_dir && len > 10) {
-	char path[4096];
 	strcpy(path, write_dir);
 	strcat(path, "/short-write-log");
-	if (!access(path, F_OK) && connection_log(fd)) {
-	    char offset[32] = "";
-	    int f = open(path, O_RDONLY);
-	    if (f > -1) {
-		ssize_t l = read(f, offset, sizeof(offset) - 1);
-		offset[l > 0 ? l : 0] = 0;
-		close(f);
-	    }
+	int f = len > 10 ? open(path, O_RDONLY) : -1;
+	if (f > -1) {
+	    char offset[32];
+	    ssize_t l = read(f, offset, sizeof(offset) - 1);
+	    offset[l > 0 ? l : 0] = 0;
+	    close(f);
 	    if (!unlink(path)) {
 		errno = caller_errno;
 		ssize_t result = real_write(fd, buf, 10);
