@@ -592,15 +592,18 @@ static void log_flush_sync(struct logfile *lf)
 
 #define LOGS_DRAIN_SECONDS 1	// for all destinations together
 
-// Another context of the same file is between two drain writes: the file lock of the process does not separate them.
+static int drain_wants(struct context_logfile *ctx)
+{
+    return !ctx->lf->flag_sync && ctx->fd > -1 && ctx->buf && !ctx->drain_errno;
+}
+
+// An earlier context of the same file path still has bytes: the file lock of the process does not separate them.
 static int drain_file_busy(struct context_logfile *ctx)
 {
-    struct stat st, other;
-    if (ctx->lf->flag_pipe || fstat(ctx->fd, &st))
-	return 0;
-    for (struct context_logfile * o = live_first; o; o = o->live_next)
-	if (o != ctx && o->drain_locked && !fstat(o->fd, &other) && other.st_dev == st.st_dev && other.st_ino == st.st_ino)
-	    return 1;
+    if (!ctx->lf->flag_pipe)
+	for (struct context_logfile * o = live_first; o != ctx; o = o->live_next)
+	    if (!o->lf->flag_pipe && drain_wants(o) && !strcmp(o->path, ctx->path))
+		return 1;
     return 0;
 }
 
@@ -615,7 +618,7 @@ void logs_drain(void)
     for (;;) {
 	int pending = 0, progress = 0;
 	for (struct context_logfile * ctx = live_first; ctx; ctx = ctx->live_next) {
-	    if (ctx->lf->flag_sync || ctx->fd < 0 || !ctx->buf || ctx->drain_errno)
+	    if (!drain_wants(ctx))
 		continue;
 	    if (drain_file_busy(ctx)) {
 		pending = 1;
