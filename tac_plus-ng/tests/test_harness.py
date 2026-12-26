@@ -896,32 +896,37 @@ class EpollProbe(unittest.TestCase):
     """epoll_missing() reads the imports of the daemon and of libmavis.so."""
 
     def test_imports_of_an_elf_file(self):
-        (lib,) = tactest.libmavis_files()
-        self.assertIn("malloc", tactest.elf_imports(lib))
+        self.assertIn("malloc", tactest.elf_imports(os.path.join(daemon.prefix(), "lib", "libmavis.so")))
 
-    def test_library_in_lib64(self):
-        """configure --libarchdir=<prefix>/lib64, as in test_build.py: the probe reads libmavis.so there."""
-        expected = tactest.epoll_missing()
-        (lib,) = tactest.libmavis_files()
-        with tempfile.TemporaryDirectory() as tmp:
-            for name in ("sbin", "lib64"):
-                os.mkdir(os.path.join(tmp, name))
-            os.symlink(daemon.binary(), os.path.join(tmp, "sbin", "tac_plus-ng"))
-            os.symlink(lib, os.path.join(tmp, "lib64", "libmavis.so"))
-            with mock.patch.dict(os.environ, TACTEST_PREFIX=tmp):
-                self.assertEqual(tactest.epoll_missing(), expected)
+    @staticmethod
+    def prefix(tmp, binary, libs):
+        """A test prefix in tmp: sbin/tac_plus-ng is a copy of binary, libs maps a directory to its libmavis.so."""
+        os.mkdir(os.path.join(tmp, "sbin"))
+        shutil.copy(binary, os.path.join(tmp, "sbin", "tac_plus-ng"))
+        for name, lib in libs.items():
+            os.mkdir(os.path.join(tmp, name))
+            os.symlink(lib, os.path.join(tmp, name, "libmavis.so"))
+        return mock.patch.dict(os.environ, TACTEST_PREFIX=tmp)
+
+    def test_library_of_another_directory(self):
+        """Only <prefix>/lib counts, as in test_mavis_list.py: a libmavis.so with epoll in lib64 does not."""
+        real = os.path.join(daemon.prefix(), "lib", "libmavis.so")
+        if "epoll_wait" not in tactest.elf_imports(real):
+            self.skipTest("this build has no epoll")
+        with tempfile.TemporaryDirectory() as tmp, self.prefix(tmp, "/bin/true", {"lib": "/bin/true", "lib64": real}):
+            self.assertEqual(tactest.epoll_missing(), "tac_plus-ng was built without epoll (configure --without-epoll)")
+
+    def test_no_library_in_lib(self):
+        """A test prefix without <prefix>/lib/libmavis.so fails the probe: no skip for a reason that is not true."""
+        with tempfile.TemporaryDirectory() as tmp, self.prefix(tmp, "/bin/true", {"lib64": "/bin/true"}):
+            self.assertRaises(FileNotFoundError, tactest.epoll_missing)
 
     def test_epoll_wait_that_is_no_import(self):
         """The bytes "epoll_wait" in the binary, as in the syscall hooks of a sanitizer runtime: no epoll."""
-        with tempfile.TemporaryDirectory() as tmp:
-            os.mkdir(os.path.join(tmp, "sbin"))
-            path = os.path.join(tmp, "sbin", "tac_plus-ng")
-            shutil.copy("/bin/true", path)
-            with open(path, "ab") as f:
+        with tempfile.TemporaryDirectory() as tmp, self.prefix(tmp, "/bin/true", {"lib": "/bin/true"}):
+            with open(os.path.join(tmp, "sbin", "tac_plus-ng"), "ab") as f:
                 f.write(b"__sanitizer_syscall_pre_impl_epoll_wait\0")
-            with mock.patch.dict(os.environ, TACTEST_PREFIX=tmp):
-                self.assertEqual(tactest.epoll_missing(),
-                                 "tac_plus-ng was built without epoll (configure --without-epoll)")
+            self.assertEqual(tactest.epoll_missing(), "tac_plus-ng was built without epoll (configure --without-epoll)")
 
 
 SYS_EXIT = {"x86_64": 60, "aarch64": 93}.get(SYSCALL_MACHINE)
