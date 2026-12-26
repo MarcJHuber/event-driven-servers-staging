@@ -924,10 +924,36 @@ class RewriteUserErrorIsNoError(TacPlusTestCase):
         self.assertEqual(self.bogus_continue("127.0.0.1"), "ERROR")
         self.assertEqual(self.bogus_continue("127.0.0.62"), "FAIL")
 
+    def test_correct_password(self):
+        """The local user exists, but its name did not go through the rewrite: no PASS."""
+        self.assertEqual(self.connect().ascii_login(BACKTRACK, "pw").status_name, "PASS")
+        self.assertEqual(self.connect(source="127.0.0.62").ascii_login(BACKTRACK, "pw").status_name, "FAIL")
+        self.assertEqual(self.connect().author(BACKTRACK, ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        self.assertEqual(self.connect(source="127.0.0.62").author(BACKTRACK, ["service=shell", "cmd="]).status_name, "FAIL")
+
     def test_authorization(self):
         args = ["service=shell", "cmd=", "bogus"]  # an argument without "=" or "*" gives ERROR
         self.assertEqual(self.connect().author(BACKTRACK, args).status_name, "ERROR")
         self.assertEqual(self.connect(source="127.0.0.62").author(BACKTRACK, args).status_name, "FAIL")
+
+
+@needs_loopback_net
+class RewriteUserJitStackLimit(TacPlusTestCase):
+    """A user rewrite that stops at the JIT stack limit runs again without the JIT (a user name from GETUSER can be long)."""
+
+    CONFIG = """
+	rewrite = jit { rewrite /^(a|b)+$$/ alice }
+	host = customer {
+		address = 127.0.0.62/32
+		key = tactest
+		rewrite user = jit
+	}
+	user = alice { login = clear pw }
+"""
+
+    def test_long_name(self):
+        r = self.connect(source="127.0.0.62").session().ascii_login("a" * 4000, "pw", user_in_start=False)
+        self.assertEqual(r.status_name, "PASS")
 
 
 class RegexMatchError(TacPlusTestCase):
