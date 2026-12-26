@@ -17,7 +17,7 @@ from unittest import mock
 from tactest import (GROUP_DB, LINUX, DaemonTestCase, Stub, config, crypto, features, prefix, run_with_group_db,
                      sample)
 from tactest.daemon import cpu_ns, parse_only, proc_stat, sanitizers
-from tactest.tacacs import (AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
+from tactest.tacacs import (ACCT_FLAG_STOP, AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
                             VERSION_ONE, Packet)
 from test_author import ReplyArgumentLimitTests, long_arg, many_sets
 from test_mavis import COND_DEPTH_MAX, DEEP_CONDITIONS, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET, worker_leaks
@@ -493,6 +493,63 @@ class SingleConnectionMayClose(TacPlusTestCase):
         self.assertTrue(idle.closed(timeout=5), "the idle single connection stays open")
         self.assertFalse(keep.closed(timeout=1), "the connection of the may-close = no host closes")
         self.assertEqual(keep.pap("alice", "alicepw").status_name, "PASS")
+
+
+class ExecContext(TacPlusTestCase):
+    """The CLI context of a user and port on a single connection; an accounting STOP for service=exec clears it."""
+
+    CONFIG = """
+	host = single {
+		address = 127.0.0.1/32
+		single-connection = yes
+	}
+	user = alice {
+		service = shell {
+			default cmd = permit
+			script = {
+				if (cmd =~ /^setctx/) {
+					context = FE
+					permit
+				}
+				if (cmd =~ /^clearctx/) {
+					context = ""
+					permit
+				}
+				if (cmd =~ /^check/) {
+					if (context == FE) permit
+					if (context == "") permit
+					deny
+				}
+			}
+		}
+	}
+"""
+
+    def has_context(self, c, port):
+        return c.author("alice", ["service=shell", "cmd=check"], port=port).ok
+
+    def stop(self, c, port):
+        r = c.acct("alice", ["task_id=1", "service=exec"], flags=ACCT_FLAG_STOP, port=port)
+        self.assertEqual(r.status_name, "SUCCESS", r)
+
+    def test_a_stop_for_a_port_without_a_context(self):
+        """The context cache exists, but has no entry for this port: the STOP adds no entry."""
+        with self.connect(single_connect=True) as c:
+            self.assertTrue(c.author("alice", ["service=shell", "cmd=setctx"], port="tty1").ok)
+            self.stop(c, "tty2")
+            self.assertFalse(self.has_context(c, "tty2"))
+            self.assertTrue(self.has_context(c, "tty1"))
+            self.stop(c, "tty1")
+            self.assertFalse(self.has_context(c, "tty1"))
+
+    def test_an_empty_context_for_a_port_without_a_context(self):
+        """context = "" adds no entry, as when the connection has no context cache yet."""
+        with self.connect(single_connect=True) as c:
+            self.assertTrue(c.author("alice", ["service=shell", "cmd=clearctx"], port="tty1").ok)
+            self.assertFalse(self.has_context(c, "tty1"))
+            self.assertTrue(c.author("alice", ["service=shell", "cmd=setctx"], port="tty1").ok)
+            self.assertTrue(c.author("alice", ["service=shell", "cmd=clearctx"], port="tty2").ok)
+            self.assertFalse(self.has_context(c, "tty2"))
 
 
 class ModuleScriptOnMalformedList(TacPlusTestCase):
