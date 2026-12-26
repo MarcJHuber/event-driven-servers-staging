@@ -467,6 +467,36 @@ class ExitHeldBack(ExitBase):
         with open(path) as f:
             self.assertEqual(f.read().count(user), 1, "not exactly one access record of the last request")
 
+    def test_new_file_at_the_path_of_a_moved_file_gets_its_records(self):
+        # destination "connection" opens authorization.log at CONN-START; then the file moves away and stays locked.
+        # Destination "authorization" (base configuration) opens the new file at that path: one path, two files.
+        d = self.start(log_config("$tmp/authorization.log") + test_radius.POLICY)
+        worker = self.worker_of(d)
+        path = os.path.join(d.tmp, "authorization.log")
+        moved = os.path.join(d.tmp, "moved.log")
+        user = "tactest-generation-%d" % d.generation
+        with d.connect() as c:
+            d.clients.append(c.sock.getsockname()[:2])
+            self.assertTrue(c.pap(user, "tactest").ok)
+            self.assertTrue(wait_for(lambda: records(self.read_log(d, "authorization.log"), "CONN-START"), 3))
+            self.assertNotIn(user, self.read_log(d, "authorization.log"), "destination \"authorization\" wrote early")
+            os.rename(path, moved)
+            self.lock(moved)
+            lock = self.lock(path)  # the new file
+            self.assertEqual(c.author(user, ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        self.stop_spawnd(d)
+        entered = self.in_drain(d, worker)
+        lock.close()
+        late = self.late(entered)
+        err = self.exited(d, worker, BOUND + 8)
+        if late:
+            self.skipTest("setup not established: the test process released the destination late in the drain")
+        log = self.read_log(d, "authorization.log")
+        self.assertEqual(log.count(user), 1, "the record of the new file is not written:\n" + log)
+        self.assertNotIn("CONN-", log)
+        self.assertRegex(err, TIMEOUT_REPORT % ("connection", re.escape(path)))
+        self.assertEqual(err.count(LOST), 1, err)
+
     def test_worker_exits_at_the_bound_when_the_lock_stays(self):
         d, worker, path, _lock, user = self.held_back_access_record()
         self.stop_spawnd(d)

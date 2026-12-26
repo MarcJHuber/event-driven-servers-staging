@@ -804,6 +804,7 @@ off_t lseek(int fd, off_t offset, int whence)
     return real(fd, offset, whence);
 }
 
+#ifdef __GLIBC__			// musl has no lseek64() symbol
 off64_t lseek64(int fd, off64_t offset, int whence)
 {
     static off64_t (*real)(int, off64_t, int);
@@ -814,3 +815,4 @@ off64_t lseek64(int fd, off64_t offset, int whence)
     check_seek(fd);
     return real(fd, offset, whence);
 }
+#endif
