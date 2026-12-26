@@ -916,7 +916,10 @@ static void eap_identity_authorize(tac_session *session, struct eap_session *es,
 	X509_free(cert);
     }
 
-    session->eap.identity = eap_extract_identity(session, es);
+    char *identity = eap_extract_identity(session, es);
+    session->eap.identity = identity ? mem_strdup(session->mem, identity) : NULL;
+    free(identity);
+
     if (!session->eap.identity) {
 	report(session, LOG_WARNING, ~0, "EAP: no usable client identity");
 	es->flags |= EAP_F_FAILED;
@@ -933,6 +936,8 @@ static void eap_identity_authorize(tac_session *session, struct eap_session *es,
 	eap_send_failure(session, es, identifier);
 	return;
     }
+
+    es->flags |= EAP_F_AUTHZ_PENDING;
 
     memcpy(session->eap.state, es->state, es->state_len);
     session->eap.state_len = es->state_len;
@@ -952,6 +957,7 @@ void eap_identity_authorize_final(tac_session *session)
 	return;
     }
 
+    es->flags &= ~EAP_F_AUTHZ_PENDING;
     if (session->mavisauth_res == S_permit && session->radius_data && session->radius_data->attr_dropped) {
 	/* The profile wanted an authorization attribute that does not fit
 	   the EAP Access-Accept. Do not send an Accept that silently drops
@@ -1708,6 +1714,11 @@ static void eap_tls_request(tac_session *session, struct eap_session *es,
     if (ret == 1) {
 	es->flags |= EAP_F_HANDSHAKE_DONE;
 	if (r->eap_verify_client && SSL_get_verify_result(es->ssl) != X509_V_OK) {
+	    long v = SSL_get_verify_result(es->ssl);
+	    char buf[40];
+	    snprintf(buf, sizeof(buf), "%ld", v);
+	    str_set(&session->tls_data->tls_peer_cert_verify_code, mem_strdup(session->mem, buf), 0);
+	    str_set(&session->tls_data->tls_peer_cert_verify, mem_strdup(session->mem, (char *) X509_verify_cert_error_string(v)), 0);
 	    eap_tls_fail(session, es, "client certificate verification");
 	    return;
 	}
@@ -1854,6 +1865,10 @@ void eap_radius_request(tac_session *session)
 	    return;
 	}
 	eap_update_mtu(session, es);
+	if (es->flags & EAP_F_AUTHZ_PENDING) {	// a retransmission while MAVIS answers: the answer completes the first request
+	    cleanup_session(session, 0);
+	    return;
+	}
 	es->first_type = EAP_TYPE_IDENTITY;
 	/* Set the flag before sending: an oversized first reply makes
 	   eap_send_request() drop the session, and nothing may touch it
