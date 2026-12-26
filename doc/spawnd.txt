@@ -2,7 +2,7 @@ spawnd
 
 Marc Huber
 
-   $Id: b03286f4df120cbe9a0053c22513f293e756635e $
+   $Id: 3dc06c26d393276cfdbd5ff0d54823fdc742d234 $
      __________________________________________________________
 
    Table of Contents
@@ -391,14 +391,33 @@ exec = /some/where/linux-2.3.35-i686/ftpd
           + userid = UserID
             Change UID to UserID for spawned processes.
             With userid, spawnd also removes the supplementary
-            groups of the spawned processes. If a change of the
-            user or the group fails, spawnd logs an error and
-            starts the process anyway: check the user and the
-            groups of the processes after a start. They read the
-            configuration file as this user. Use userid and
-            groupid, so that the workers do not run as root. The
-            tac_plus-ng documentation ("Running with fewer
-            privileges") has more information.
+            groups of the spawned processes. If spawnd does not
+            run as root and the first change fails (the first of
+            the calls setgroups(), setgid() and setuid(); on Linux
+            setresgid() and setresuid(), which set the real, the
+            effective and the saved id) because it has no
+            permission (for example without CAP_SETGID) or because
+            its user namespace does not map the id (the error
+            EPERM or EINVAL), the processes keep the user, the
+            group and the supplementary groups of spawnd, and log
+            this. If the first change fails with a different
+            error, or a later change fails, the process logs an
+            error and ends before it starts the program. A user or
+            a group with the id 4294967295 is not valid: the
+            process also ends. If userid is set and no group is
+            set (no groupid, and userid is a number or a user with
+            the group 0), the process does not change its group.
+            Then it also ends if its real or its effective group
+            id (from spawnd) is 0. If both are not 0, the process
+            keeps them. Set groupid in this case. A user name in
+            userid also sets the group of that user: put groupid
+            after userid. The value 0 means "not set". If no
+            process has read the configuration yet, spawnd also
+            ends (exit code 78). They read the configuration file
+            as this user. Use userid and groupid, so that the
+            workers do not run as root. The tac_plus-ng
+            documentation ("Running with fewer privileges") has
+            more information.
           + groupid = GroupID
             Change GID to GroupID for spawned processes.
           + working directory = Directory

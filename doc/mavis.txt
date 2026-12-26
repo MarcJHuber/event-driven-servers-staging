@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 15664121edd7e9b6ca78b0c5a122fe50e7aae92d $
+   $Id: 2eadffb38445c73cabee04d4909254adb4757a1f $
      __________________________________________________________
 
    Table of Contents
@@ -617,6 +617,26 @@ cache expire FTP = 0
        Set user id of child process to UserID.
      * groupid = GroupID
        Set group id of child process to GroupID.
+       With userid, the module also removes the supplementary
+       groups of the child process. If the process does not run as
+       root and the first change fails (the first of the calls
+       setgroups(), setgid() and setuid(); on Linux setresgid()
+       and setresuid()) because it has no permission (for example
+       without CAP_SETGID) or because its user namespace does not
+       map the id (the error EPERM or EINVAL), the child process
+       keeps the user id, the group id and the supplementary
+       groups of the process, and logs this. If the first change
+       fails with a different error, if a later change fails, or
+       if a user or a group has the id 4294967295 (not valid), the
+       child process logs an error and ends before it starts the
+       backend, as a backend that cannot start. If userid is set
+       and no group is set (no groupid, and userid is a number or
+       a user with the group 0), the child process does not change
+       its group. Then it also ends if its real or its effective
+       group id (from the parent process) is 0. If both are not 0,
+       the child process keeps them. Set groupid in this case. A
+       user name in userid also sets the group of that user: put
+       groupid after userid. The value 0 means "not set".
      * home = Directory
        Change to Directory before executing child process.
      * childs ( min | max ) = Number
