@@ -111,7 +111,7 @@ class LruEnd(DaemonTestCase):
                    + "\tuser backend = mavis\n\tlogin backend = mavis chpass\n\tpap backend = mavis\n" + PERMIT)
         self.stub = Stub(self.d)
         self.stub.set(users=users, hold=list(range(1, 20)), answered=True)
-        old = self.d.connect()
+        old = self.d.connect(timeout=30)    # longer than end_then() can hold the worker
         self.addCleanup(old.close)
         outcome = []
 

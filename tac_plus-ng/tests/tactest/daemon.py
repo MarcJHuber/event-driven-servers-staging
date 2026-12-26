@@ -684,6 +684,18 @@ def _sock_diag_dump(address, port, protocol):
 
 
 @functools.cache
+def netlink_missing():
+    """Why this process gets no sock_diag netlink socket (a sandbox can deny it), or None."""
+    if not LINUX:
+        return "sock_diag is Linux only"
+    try:
+        socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG).close()
+    except PermissionError as e:
+        return "netlink sock_diag is not permitted here: %s" % e
+    return None
+
+
+@functools.cache
 def sock_diag_missing(protocol):
     """Why sock_diag cannot list the sockets of the IP protocol number protocol here, or None if it can."""
     if not LINUX:
@@ -724,15 +736,11 @@ def unix_socket(inode):
 
 def unix_diag_missing():
     """Why unix_socket() cannot find a live Unix socket here, or None if it can."""
-    if not LINUX:
-        return "sock_diag is Linux only"
+    if denied := netlink_missing():
+        return denied
     a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     with a, b:
-        try:
-            found = unix_socket(os.fstat(a.fileno()).st_ino)
-        except PermissionError as e:    # a sandbox that denies netlink
-            return "sock_diag for Unix sockets is not permitted here: %s" % e
-        if found is None:
+        if unix_socket(os.fstat(a.fileno()).st_ino) is None:
             return "the kernel has no sock_diag for Unix sockets: it needs CONFIG_UNIX_DIAG"
     return None
 

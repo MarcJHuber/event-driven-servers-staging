@@ -814,13 +814,53 @@ class UnixDiagProbe(unittest.TestCase):
         self.assertEqual([reason for _, reason in result.skipped],
                          ["the kernel has no sock_diag for Unix sockets: it needs CONFIG_UNIX_DIAG"] * 2)
 
-    def test_probe_where_netlink_is_denied(self):
-        """The probe gives a reason: the namespace runner of test_reply_queue calls it before its other tests."""
-        script = UdpDiagProbe.DENIED % (daemon.TESTS, "tactest") + "print(tactest.daemon.unix_diag_missing())\n"
+
+
+@unittest.skipUnless(LINUX, "sock_diag")
+class NetlinkDenied(unittest.TestCase):
+    """Where netlink is denied, the sock_diag probes give a reason: the tests skip, and the namespace runner of
+    test_reply_queue (it calls unix_diag_missing() before its other tests) runs them."""
+
+    PROBES = """
+import unittest
+class Tcp(unittest.TestCase):
+    @tactest.needs_tcp_diag
+    def test(self):
+        pass
+result = unittest.TestResult()
+Tcp("test").run(result)
+print(tactest.udp_diag_missing())
+print(tactest.daemon.unix_diag_missing())
+print([reason for _, reason in result.skipped], len(result.errors))
+"""
+
+    def test_probes(self):
+        script = UdpDiagProbe.DENIED % (daemon.TESTS, "tactest") + self.PROBES
         p = subprocess.run([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            timeout=60, check=False)
-        self.assertEqual(p.stdout.decode("utf-8", "replace"),
-                         "sock_diag for Unix sockets is not permitted here: [Errno 1] netlink denied\n")
+        reason = "netlink sock_diag is not permitted here: [Errno 1] netlink denied"
+        self.assertEqual(p.stdout.decode("utf-8", "replace"), "%s\n%s\n[%r] 0\n" % (reason, reason, reason))
+
+
+@unittest.skipUnless(LINUX, "epoll")
+class EpollProbe(unittest.TestCase):
+    """epoll_missing() reads the imports of the daemon and of libmavis.so."""
+
+    def test_imports_of_an_elf_file(self):
+        self.assertIn("__libc_start_main", tactest.elf_imports("/bin/true"))
+        self.assertNotIn("epoll_wait", tactest.elf_imports("/bin/true"))
+
+    def test_epoll_wait_that_is_no_import(self):
+        """The bytes "epoll_wait" in the binary, as in the syscall hooks of a sanitizer runtime: no epoll."""
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, "sbin"))
+            path = os.path.join(tmp, "sbin", "tac_plus-ng")
+            shutil.copy("/bin/true", path)
+            with open(path, "ab") as f:
+                f.write(b"__sanitizer_syscall_pre_impl_epoll_wait\0")
+            with mock.patch.dict(os.environ, TACTEST_PREFIX=tmp):
+                self.assertEqual(tactest.epoll_missing(),
+                                 "tac_plus-ng was built without epoll (configure --without-epoll)")
 
 
 SYS_EXIT = {"x86_64": 60, "aarch64": 93}.get(SYSCALL_MACHINE)
