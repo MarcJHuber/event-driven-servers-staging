@@ -160,6 +160,11 @@ void send_author_reply(tac_session * session, u_char status, char *msg, char *da
 	msg = data = NULL;
 	arg_cnt = 0;
     }
+    if (session->user_rewrite_failed && status == TAC_PLUS_AUTHOR_STATUS_ERROR) {
+	report(session, LOG_ERR, ~0, "user %s: user name rewrite error, authorization fails", session->username);
+	status = TAC_PLUS_AUTHOR_STATUS_FAIL;
+	msg = data = NULL;
+    }
     if (session->regex_match_error)
 	mem_free(session->mem, &session->user_msg);	// a message of the backend does not apply to the failed request
     if (!author_args_fit(session, arg_cnt, args)) {
@@ -252,6 +257,12 @@ void send_authen_reply(tac_session * session, int status, char *msg, int msg_len
 	report(session, LOG_ERR, ~0, "user %s: regex match error, authentication fails", session->username);
 	status = TAC_PLUS_AUTHEN_STATUS_FAIL;
 	msg = NULL, msg_len = 0;	// no banner of a successful login
+	data = NULL, data_len = 0;
+    }
+    if (session->user_rewrite_failed && (status == TAC_PLUS_AUTHEN_STATUS_ERROR || status == TAC_PLUS_AUTHEN_STATUS_FOLLOW)) {
+	report(session, LOG_ERR, ~0, "user %s: user name rewrite error, authentication fails", session->username);
+	status = TAC_PLUS_AUTHEN_STATUS_FAIL;
+	msg = NULL, msg_len = 0;
 	data = NULL, data_len = 0;
     }
     if (session->regex_match_error)

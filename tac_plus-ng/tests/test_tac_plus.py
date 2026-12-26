@@ -863,6 +863,36 @@ class RewriteUserError(TacPlusTestCase):
         c = self.connect(source="127.0.0.62")
         self.assertEqual(c.author(b"bob\xff", ["service=shell", "cmd="]).status_name, "FAIL")
 
+
+class RewriteUserErrorNegatedFilter(TacPlusTestCase):
+    """A negated user filter turns the deny after a rewrite error into a permit: still no request for the name."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	regex-match-case = no
+	user backend = mavis
+	pap backend = mavis
+	acl = other { nac = 192.0.2.1 }
+	mavis user filter = not other
+	rewrite = tenant { rewrite /^.*$$/ cust1-$$0 }
+	host = customer {
+		address = 127.0.0.62/32
+		key = tactest
+		rewrite user = tenant
+	}
+"""
+    PROFILE = "{ service = shell { script = { permit } } }"
+
+    def test_no_request(self):
+        stub = Stub(self.daemon)
+        stub.set(users={"cust1-alice": {"password": "pw", "profile": self.PROFILE},
+                        "bob\udcff": {"password": "pw", "profile": self.PROFILE}}, result={"bob\udcff": "ERROR"})
+        self.assertEqual(self.connect(source="127.0.0.62").pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(self.connect(source="127.0.0.62").pap(b"bob\xff", "pw").status_name, "FAIL")
+        c = self.connect(source="127.0.0.62")
+        self.assertEqual(c.author(b"bob\xff", ["service=shell", "cmd="]).status_name, "FAIL")
+        self.assertEqual(stub.requests(user="bob\udcff"), [], "the backend got the name that the profile did not map")
+
+
 class RegexMatchError(TacPlusTestCase):
     """A PCRE2 match that stops with an error decides nothing: the request fails.
 

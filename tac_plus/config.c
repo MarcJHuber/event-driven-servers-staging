@@ -5553,22 +5553,20 @@ static enum token tac_script_eval(tac_session * session, struct node_svc *svc, c
 #ifdef WITH_PCRE2
 void tac_rewrite_user(tac_session * session)
 {
-    if (!session->username_rewritten && session->ctx->rewrite_user) {
+    if (!session->username_rewritten && !session->user_rewrite_failed && session->ctx->rewrite_user) {
 	int rc = -1;
 	tac_rewrite_expr *e = session->ctx->rewrite_user->expr;
 	for (; e && rc < 1; e = e->next) {
 	    PCRE2_SPTR replacement = e->replacement;
 	    PCRE2_UCHAR outbuf[1024];
 	    PCRE2_SIZE outlen = sizeof(outbuf);
-	    pcre2_match_data *match_data = pcre2_match_data_create_from_pattern(e->code, NULL);
-	    rc = pcre2_substitute(e->code, (PCRE2_SPTR8) session->username, PCRE2_ZERO_TERMINATED, 0, PCRE2_SUBSTITUTE_EXTENDED, match_data, NULL,
-				  replacement, PCRE2_ZERO_TERMINATED, outbuf, &outlen);
-	    pcre2_match_data_free(match_data);
+	    rc = mypcre2_substitute(e->code, (PCRE2_SPTR) session->username, strlen(session->username), PCRE2_SUBSTITUTE_EXTENDED, replacement, outbuf, &outlen);
 	    report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: '%s' <=> '%s' = %d", e->name, session->username, rc);
 	    if (rc < 0) {	// the profile cannot map the name
 		PCRE2_UCHAR buffer[256];
 		pcre2_get_error_message(rc, buffer, sizeof(buffer));
 		regex_match_error(session, e->name, (char *) buffer);
+		session->user_rewrite_failed = 1;
 		break;
 	    }
 	    if (rc > 0) {
