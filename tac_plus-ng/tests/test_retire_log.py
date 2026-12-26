@@ -556,6 +556,7 @@ class ExitDeadline(ExitBase):
         self.stop_spawnd(d)
         err = self.exited(d, worker, BOUND + 8)
         self.assertFalse(os.path.exists(d.hook.path("short-write-log")), "the hook did not shorten a write")
+        self.assertFalse(os.path.exists(d.hook.path("late-seek")), "a lock and a seek of connection2.log after the deadline")
         for name in ("connection", "connection2"):
             log = self.read_log(d, name + ".log")
             start = log.split("\n")[0] + "\n"
@@ -659,8 +660,9 @@ class ExitDeadline(ExitBase):
         self.assertEqual(err.count(LOST), 2, err)
 
     def test_two_destinations_of_one_file_do_not_mix_their_records(self):
-        # file locks do not separate the destinations of one process; each write takes 10 bytes and 300 ms
-        d, worker = self.idle_udp_contexts(1, extra=log_config(FILE, name="connection2"), wait_written=False)
+        # file locks do not separate the destinations of one process; each write takes 10 bytes and 300 ms.
+        # The second destination names the file by another path.
+        d, worker = self.idle_udp_contexts(1, extra=log_config("$tmp/./connection.log", name="connection2"), wait_written=False)
         self.assertTrue(wait_for(lambda: len(records(self.read_log(d), "CONN-START")) == 2, 3), self.read_log(d))
         start = self.read_log(d)
         d.hook.arm("slow-write-log")
@@ -683,7 +685,7 @@ class ExitDeadline(ExitBase):
         self.stop_spawnd(d)
         err = self.exited(d, worker, BOUND + 8)
         self.assertFalse(os.path.exists(d.hook.path("again-log")), "the hook did not shorten a write")
-        self.assertFalse(os.path.exists(d.hook.path("again-next")), "the hook did not fail a write with EAGAIN")
+        self.assertTrue(os.path.exists(d.hook.path("again-failed")), "the hook did not fail a write with EAGAIN")
         self.assertNotIn(LOST, err)
         log = self.read_log(d)
         self.assertEqual(len(log.split("\n")) - 1, 4, log)

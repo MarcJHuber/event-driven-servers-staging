@@ -49,7 +49,10 @@
  *   enospc-log: the next write() to a regular file named connection.log fails with ENOSPC; the hook removes
  *       "enospc-log"
  *   again-log: the next write() of more than 10 bytes to a regular file named connection.log writes 10 bytes and
- *       creates "again-next"; the next write() to that file after it fails with EAGAIN and removes "again-next"
+ *       creates "again-next"; the next write() to that file after it fails with EAGAIN, removes "again-next" and
+ *       creates "again-failed"
+ *   late-seek: the hook creates it when lseek() on a regular file named connection2.log comes while
+ *       "monotonic-offset" exists (after the deadline of the drain)
  *   slow-write-log: while it exists, each write() of more than 10 bytes to a regular file named connection.log or
  *       connection2.log writes 10 bytes and then waits 300 ms
  *   pause-report: the next text with "not written at exit" on stderr creates "report-paused" and waits up to 60 s
@@ -311,6 +314,7 @@ ssize_t write(int fd, const void *buf, size_t len)
 	strcpy(path, write_dir);
 	strcat(path, "/again-next");
 	if (!unlink(path)) {
+	    create(write_dir, "again-failed", "", 0);
 	    errno = EAGAIN;
 	    return -1;
 	}
@@ -779,4 +783,34 @@ int poll(struct pollfd *fds, nfds_t n, int timeout)
     }
     errno = e;
     return real(fds, n, timeout);
+}
+
+static void check_seek(int fd)
+{
+    int e = errno;
+    if (*write_dir && log_file(fd, "/connection2.log") && !access(offset_path, F_OK))
+	create(write_dir, "late-seek", "", 1);
+    errno = e;
+}
+
+off_t lseek(int fd, off_t offset, int whence)
+{
+    static off_t (*real)(int, off_t, int);
+    int e = errno;
+    if (!real)
+	real = (off_t (*)(int, off_t, int)) dlsym(RTLD_NEXT, "lseek");
+    errno = e;
+    check_seek(fd);
+    return real(fd, offset, whence);
+}
+
+off64_t lseek64(int fd, off64_t offset, int whence)
+{
+    static off64_t (*real)(int, off64_t, int);
+    int e = errno;
+    if (!real)
+	real = (off64_t (*)(int, off64_t, int)) dlsym(RTLD_NEXT, "lseek64");
+    errno = e;
+    check_seek(fd);
+    return real(fd, offset, whence);
 }
