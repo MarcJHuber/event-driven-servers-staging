@@ -141,6 +141,15 @@ class ListenerProtocolWarning(ProtocolProbes, DaemonTestCase):
         ports = {int(m.group(2)) for m in map(named.search, self.stderr(d).splitlines()) if m}
         self.assertEqual(len(ports - {d.port, d.ports["mixed-realm"], d.ports.get("tls"), d.ports.get("auto-split")}), 1, self.stderr(d))
 
+    def test_no_check_in_single_process_mode(self):
+        """As the manual tells: without a worker, no process gets the listeners for the check."""
+        d = self.start(spawnd="\tsingle process = yes\n", template=config.BASE)
+        with d.connect() as c:
+            self.assertTrue(c.pap("alice", "alicepw").ok)
+        self.assertTrue(d.single_process)
+        self.assertIn("login for 'alice'", self.stderr(d))     # the debug output of the daemon is there
+        self.assertEqual(self.warnings(d), [])
+
     @needs_syslog
     @unittest.skipIf(os.environ.get("TACTEST_DEBUG"), "with a debug mask, the worker logs to stderr")
     def test_warning_has_the_syslog_priority_warning(self):
