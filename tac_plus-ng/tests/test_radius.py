@@ -927,7 +927,7 @@ class ReplyCapacity(DaemonTestCase):
     Message-Authenticator, leaving 4058 attribute bytes. A profile whose
     attributes end exactly at the boundary makes a legal 4096-byte packet;
     the ">=" guard dropped its final attribute (EAP review finding 1). One
-    byte past the boundary must still be dropped.
+    byte past the boundary gives an Access-Reject.
     """
 
     CONFIG = REPLY_CAPACITY_POLICY
@@ -946,14 +946,11 @@ class ReplyCapacity(DaemonTestCase):
         self.assertEqual(len(r.raw), 4096, "the boundary reply is not exactly 4096 bytes")
         self.assertIs(r.message_authenticator, True)
 
-    def test_attribute_past_the_boundary_is_dropped(self):
+    def test_attribute_past_the_boundary_rejects(self):
+        """An Access-Accept without the last attribute is not sent (see test_radius_reply.py)."""
         r = self.radius(SECRET).access_request("overflow-user", "overflowpw",
                                                message_authenticator=True)
-        self.assertEqual(r.code_name, "Access-Accept", r)
-        self.assertEqual([len(v) for v in cisco_avpairs(r)], REPLY_OVERFLOW_VALUES[:-1],
-                         "an attribute past the 4058-byte boundary was sent")
-        self.assertEqual(len(r.raw), 20 + sum(8 + n for n in REPLY_OVERFLOW_VALUES[:-1]) + 18)
-        self.assertIs(r.message_authenticator, True)
+        self.assertEqual((r.code_name, cisco_avpairs(r)), ("Access-Reject", []), r)
 
 
 # MS-CHAPv2 appends MS-CHAP2-Success (51 bytes) after the profile attributes.

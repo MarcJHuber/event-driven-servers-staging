@@ -505,6 +505,12 @@ static int rad_send_reply(tac_session *session, u_char status)
 
 void rad_send_authen_reply(tac_session *session, u_char status, char *msg)
 {
+    if (status == RADIUS_CODE_ACCESS_ACCEPT && session->radius_data->attr_dropped) {
+	report(session, LOG_ERR, ~0, "user %s: the Access-Accept does not have all configured attributes, access is rejected",
+	       session->username.txt);
+	status = RADIUS_CODE_ACCESS_REJECT;
+	msg = NULL;
+    }
     // the profile and MS-CHAPv2 attributes are for an Access-Accept
     if (status == RADIUS_CODE_ACCESS_REJECT)
 	session->radius_data->data_len = 0;

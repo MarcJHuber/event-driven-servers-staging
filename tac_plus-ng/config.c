@@ -7260,12 +7260,10 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
     if (a->attr->dict->id > -1)
 	len += 6;
     if (data + len > data_end || len > 255) {
-#ifdef WITH_SSL
-	/* An EAP Access-Accept without an authorization attribute would
-	   silently drop policy; fail the authorization instead. */
-	if (rad_eap_request(session))
-	    session->radius_data->attr_dropped = 1;
-#endif
+	// rad_send_authen_reply() then sends an Access-Reject
+	report(session, LOG_ERR, ~0, "user %s: RADIUS attribute %s%s%s (%d bytes) does not fit the reply", session->username.txt,
+	       dict->id > -1 ? dict->name.txt : "", dict->id > -1 ? ":" : "", a->attr->name.txt, len);
+	session->radius_data->attr_dropped = 1;
 	return;
     }
 
