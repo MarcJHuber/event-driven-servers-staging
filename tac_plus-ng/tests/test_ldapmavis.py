@@ -13,6 +13,7 @@ the list format of TACMEMBER, MEMBEROF and SSHKEY.
 """
 
 import base64
+import contextlib
 import ctypes
 import ctypes.util
 import datetime
@@ -42,7 +43,7 @@ import urllib.parse
 from typing import ClassVar
 
 from tactest import LINUX, DaemonTestCase, Stub, concurrently, config, cpu_bound_connection, ipv6_available, prefix, tls
-from tactest.daemon import features, free_port, sanitizer_env, sanitizers
+from tactest.daemon import CPU_BUDGET, cpu_seconds, features, free_port, sanitizer_env, sanitizers
 from test_tac_plus import MAVIS_BACKEND, TAC_PLUS
 
 SLAPD = shutil.which("slapd") or "/usr/sbin/slapd"
@@ -77,6 +78,14 @@ READER = "cn=reader," + BASE
 STAFF = "cn=staff,ou=groups," + BASE
 NETADMINS = "cn=netadmins,ou=groups," + BASE
 WIDE = 2000                 # groups of one user, above the 1024 of the old fixed array
+WIDE_REPLY_TIMEOUT = 120.0  # the login of the user with WIDE groups: WIDE + 1 groupOfNames searches, and others
+LDAP_WAIT = "25"            # LDAP_CONNECT_TIMEOUT (ldap3: also the wait for each answer) for the tests with long waits
+FAIL_CPU = 4.0 if LINUX else 5.0  # a FAIL reply has a 1 s delay without CPU time; off Linux, the wait of the old test
+WIDE_SLAPD_CPU = 10.0       # slapd uses about 2.5 s of CPU time for them
+SLAPD_CPU = 5.0             # the CPU time of slapd for the other logins of a test
+FALLBACK_PERIOD = 60        # the default "authentication fallback period"
+# the external module starts a back-end process when all are busy (up to 20): about 0.4 s of CPU time for ldap3
+FIXED_CHILDS = "\t\tchilds min = 4\n\t\tchilds max = 4\n"
 ALICE, BOB, DAVE = (f"uid={uid},ou=people,{BASE}" for uid in ("alice", "bob", "dave"))
 QUOTE_GROUP = 'cn=q\\"r,ou=groups,' + BASE
 COMMA_GROUP = 'cn=a\\,b,ou=groups,' + BASE
@@ -1596,8 +1605,56 @@ class LdapHarness:
     SCOPES = ("sub", "one", "base")
     # the back-end gives the daemon the expiry of the password (PASSWORD_EXPIRY)
     TELLS_EXPIRY = True
+    # the reply message after the LDAP server refused the bind of the user (result 49)
+    REFUSED_BIND_MESSAGE = None
+    # module lines for concurrent logins in cpu_bound_connection(): the logins start no more back-end processes
+    # (external-mt has one back-end process)
+    FIXED_CHILDS = ""
     # with a file name, the back-end writes its stderr there (see perl_exec())
     stderr_log = None
+
+    @contextlib.contextmanager
+    def slapd_cpu(self, slapd, budget=SLAPD_CPU):
+        """slapd uses less than budget s of CPU time in the block (Linux): cpu_bound_connection() counts only the daemon."""
+        before = cpu_seconds(slapd.proc.pid) if LINUX else 0.0
+        yield
+        if LINUX:
+            used = cpu_seconds(slapd.proc.pid) - before
+            self.assertLess(used, budget, "slapd used %.2f s of CPU time" % used)
+
+    def wrong_password(self, slapd, d, user):
+        """The reply to a PAP login of user with a wrong password; slapd_cpu(), cpu_bound_connection().
+
+        slapd must refuse the bind of user (result 49), and the back-end must get that result (REFUSED_BIND_MESSAGE):
+        a FAIL for another reason, such as an LDAP timeout or a closed connection, does not count.
+        """
+        offset = os.path.getsize(slapd.log)
+        with self.slapd_cpu(slapd, FAIL_CPU), cpu_bound_connection(d, budget=FAIL_CPU) as c:
+            r = c.pap(user, "wrong")
+        self.assert_refused_bind(slapd, offset, user)
+        self.assertEqual((r.status_name, r.server_msg), ("FAIL", self.REFUSED_BIND_MESSAGE), "%s: %s" % (user, r))
+        return r
+
+    def assert_refused_bind(self, slapd, offset, user):
+        """The slapd log after offset has a bind of uid=user that slapd refused with result 49 (invalidCredentials)."""
+        deadline = time.monotonic() + 30    # slapd writes the RESULT line after it sends the result
+        while True:
+            text = slapd.log_after(offset)
+            ops = re.findall(r'conn=(\d+) op=(\d+) BIND dn="uid=%s,' % re.escape(user), text)
+            if any(re.search(r"conn=%s op=%s RESULT tag=97 err=49\b" % op, text) for op in ops):
+                return
+            if time.monotonic() >= deadline:
+                self.fail("slapd did not refuse a bind of %s (binds: %s)" % (user, ops))
+            time.sleep(0.05)
+
+    def assert_no_fallback(self, d, start):
+        """No backend error since start (time.monotonic()): the fallback-only user cannot log in.
+
+        A backend error opens the fallback for FALLBACK_PERIOD s: a later check would not see it.
+        """
+        with cpu_bound_connection(d, budget=FAIL_CPU) as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+        self.assertLess(time.monotonic() - start, FALLBACK_PERIOD, "the logins took longer than the fallback period")
 
     def ca(self):
         """A CA with a server certificate for 127.0.0.1 and a client certificate."""
@@ -2077,8 +2134,10 @@ member: cn=xylophone,ou=groups,$base
         """More groups than the old group walk array of ldapmavis-mt had, an answer above 64 KB: the last group counts."""
         ldif = "".join(f"\ndn: cn=wide-{i},ou=groups,{BASE}\nobjectClass: groupOfNames\ncn: wide-{i}\n"
                        f"member: uid=wide,ou=people,{BASE}\n" for i in range(WIDE))
-        _, d = self.start(ldif=person("wide") + ldif, LDAP_SIZELIMIT=str(2 * WIDE))
-        with d.connect(timeout=30.0) as c:
+        slapd, d = self.start(ldif=person("wide") + ldif, LDAP_SIZELIMIT=str(2 * WIDE), LDAP_CONNECT_TIMEOUT=LDAP_WAIT)
+        # under load, the reply takes much longer than the CPU time of slapd and the daemon; off Linux, 30 s
+        connection = cpu_bound_connection(d, timeout=WIDE_REPLY_TIMEOUT) if LINUX else d.connect(timeout=30.0)
+        with self.slapd_cpu(slapd, WIDE_SLAPD_CPU), connection as c:
             r = c.ascii_login("wide", "widepw")
         self.assertEqual((r.status_name, r.server_msg), ("PASS", "wide\n"), r)
 
@@ -2224,7 +2283,9 @@ member: cn=xylophone,ou=groups,$base
     def test_krb_password_expiration_format(self):
         """krbPasswordExpiration in each GeneralizedTime form of RFC 4517 3.3.13 sets the expiry.
 
-        Another value gives no expiry and a line on stderr; the back-end continues.
+        Another value gives no expiry and a line on stderr; the back-end continues. Most logins go in batches of up to
+        16 at the same time (the malformed values with the right password one after the other). Under load a reply
+        takes much longer than its CPU time: cpu_bound_connection().
         """
         now = int(time.time())
         # an hour, at :00 or :30 UTC, that started 15 to 45 minutes ago: HH.999 is in 15 to 45 minutes, HH is past
@@ -2280,18 +2341,23 @@ member: cn=xylophone,ou=groups,$base
                         for uid, days, value, _ in shadow)
         # the daemon tells the expiry that it gets from the back-end
         settings = '\tpassword expiry warning = 3d\n\tmessage PASSWORD_EXPIRES = "expires %s"\n'
-        _, d = self.start(ldif=ldif, settings=settings, access=ACCESS + "\n" + krb_schema())
-        with d.connect() as c:
+        slapd, d = self.start(ldif=ldif, settings=settings, access=ACCESS + "\n" + krb_schema(),
+                              module_config=self.FIXED_CHILDS, LDAP_CONNECT_TIMEOUT=LDAP_WAIT)
+        with self.slapd_cpu(slapd, FAIL_CPU), cpu_bound_connection(d, budget=FAIL_CPU) as c:
             expired = c.pap("zed", "zedpw")
         # the result of an expired password; it does not depend on the format
         self.assertEqual((expired.status_name, expired.server_msg), ("FAIL", "Password has expired.\n"), expired)
         def login(user):
-            uid, ascii_login = user
-            with d.connect() as c:
+            uid, ascii_login, fail = user
+            # slapd_cpu() also counts slapd for the logins that run at the same time: a stricter bound
+            with self.slapd_cpu(slapd, FAIL_CPU if fail else SLAPD_CPU), \
+                    cpu_bound_connection(d, budget=FAIL_CPU if fail else CPU_BUDGET) as c:
                 # the expiry message comes only with an ASCII login
                 return c.ascii_login(uid, uid + "pw") if ascii_login else c.pap(uid, uid + "pw")
 
-        replies = concurrently(login, [(uid, t >= now) for uid, _, t in valid] + [(uid, False) for uid, *_ in shadow])
+        users = [(uid, t >= now, t < now) for uid, _, t in valid] + [(uid, False, x) for uid, _, _, x in shadow]
+        with self.slapd_cpu(slapd):
+            replies = concurrently(login, users)
         for (uid, value, t), r in zip(valid, replies):
             with self.subTest(uid=uid, value=value):
                 if t < now:
@@ -2303,8 +2369,9 @@ member: cn=xylophone,ou=groups,$base
             with self.subTest(uid=uid):
                 self.assertEqual((r.status_name, r.server_msg),
                                  (expired.status_name, expired.server_msg) if is_expired else ("PASS", ""), r)
-        with d.connect() as c:
-            self.assertEqual(c.pap("kurt", "wrong").status_name, "FAIL")
+        start = time.monotonic()
+        self.assertEqual(self.wrong_password(slapd, d, "kurt").status_name, "FAIL")
+        self.assert_no_fallback(d, start)
         with open(log, errors="replace") as f:
             self.assertNotIn("is not a GeneralizedTime", f.read())
 
@@ -2327,12 +2394,14 @@ member: cn=xylophone,ou=groups,$base
             ldif += entry.replace(f"dn: uid=bad{i},ou=people,{BASE}", f"dn:: {base64.b64encode(dn.encode()).decode()}")
             dns.append(dn)
         # with prefetch, a PAP login is an INFO and an AUTH request: one line for the AUTH request
-        _, d = self.start(ldif=ldif, policy="\tpap backend = mavis prefetch\n",
-                          access=ACCESS + "\n" + krb_schema("1.3.6.1.4.1.1466.115.121.1.40"))
-        for i, value in enumerate(malformed):
-            with self.subTest(value=value), d.connect() as c:
-                r = c.pap(f"bad{i}", f"bad{i}pw")
-                self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
+        slapd, d = self.start(ldif=ldif, policy="\tpap backend = mavis prefetch\n",
+                              access=ACCESS + "\n" + krb_schema("1.3.6.1.4.1.1466.115.121.1.40"),
+                              module_config=self.FIXED_CHILDS, LDAP_CONNECT_TIMEOUT=LDAP_WAIT)
+        with self.slapd_cpu(slapd):
+            for i, value in enumerate(malformed):   # not in subTest(): a wrong reply ends the test at once
+                with cpu_bound_connection(d) as c:
+                    r = c.pap(f"bad{i}", f"bad{i}pw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), "%r: %s" % (value, r))
         with open(log, errors="replace") as f:
             lines = [re.sub(r"^[0-9]+: ", "", line) for line in f.read().splitlines()]  # ldapmavis-mt: "line: "
         # the back-end writes a byte that is not printable ASCII as \xHH, and only the first 64 bytes of the value
@@ -2341,17 +2410,13 @@ member: cn=xylophone,ou=groups,$base
                                            printable(dn.encode()[:1024]) + "..." * (len(dn.encode()) > 1024))
                     for value, dn in zip(malformed, dns)]
         self.assertEqual(sorted(line for line in lines if line.startswith("krbPasswordExpiration ")), sorted(expected))
-        def wrong_password(i):
-            with d.connect() as c:
-                return c.pap(f"bad{i}", "wrong")
-
-        replies = concurrently(wrong_password, range(len(malformed)))
+        start = time.monotonic()
+        with self.slapd_cpu(slapd):
+            replies = concurrently(lambda i: self.wrong_password(slapd, d, f"bad{i}"), range(len(malformed)))
         for value, r in zip(malformed, replies):
             with self.subTest(value=value, password="wrong"):
                 self.assertEqual(r.status_name, "FAIL")
-        # no backend error: the fallback-only user cannot log in
-        with d.connect() as c:
-            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+        self.assert_no_fallback(d, start)
 
 
 class LdapPosixTests:
@@ -3131,6 +3196,7 @@ class LdapMt(LdapPasswordStateTests, SameServerPasswordChangeTests, LdapComplete
     CONFIG = None
     SECOND_CONNECTION_AFTER = f"uid=pia,ou=people,{BASE}"
     TELLS_EXPIRY = False
+    REFUSED_BIND_MESSAGE = "Permission denied (Invalid credentials).\n"
     LITERAL_STAR_USER = "PASS"
     NO_CHECK = (("LDAP_OPT_X_TLS_REQUIRE_CERT", "LDAP_OPT_X_TLS_NEVER"),)
     # StartTLS is mandatory by default; None keeps the LDAP_SKIP_STARTTLS=1 of start() away
@@ -4153,6 +4219,8 @@ class LdapPerl(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTest
     COMMAND = (PERL, LDAP_PERL)
     USER_FILTER = "(&(objectClass=inetOrgPerson)(uid=%s))"
     SECOND_CONNECTION_AFTER = READER
+    REFUSED_BIND_MESSAGE = "Invalid credentials\n"
+    FIXED_CHILDS = FIXED_CHILDS
 
     def test_password_change_after_the_server_refuses_new_connections(self):
         """The server of the first connection refuses the user connection of a password change: ERROR, and the next
@@ -5419,6 +5487,8 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
     # ResourceWarning: a socket that the back-end did not close
     COMMAND = (PYTHON, "-W", "always::ResourceWarning", LDAP_PYTHON)
     USER_FILTER = "(&(objectClass=inetOrgPerson)(uid={}))"
+    REFUSED_BIND_MESSAGE = "Permission denied.\n"
+    FIXED_CHILDS = FIXED_CHILDS
     SECOND_CONNECTION_AFTER = READER
     NO_CHECK = (("TLS_OPTIONS", "validate=ssl.CERT_NONE"),)
     # StartTLS is mandatory by default; None keeps the LDAP_SKIP_STARTTLS=1 of start() away
