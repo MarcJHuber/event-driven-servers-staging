@@ -2069,15 +2069,9 @@ class ListenerAtTheStart(DaemonTestCase):
     def held(self, protocol="TCP"):
         """A test port in use (not from the ephemeral range: a test can free it, and no client takes it then)."""
         kind = socket.SOCK_DGRAM if protocol == "UDP" else socket.SOCK_STREAM
-        while True:
-            s = socket.socket(socket.AF_INET, kind)
-            self.addCleanup(s.close)
-            try:
-                s.bind(("127.0.0.1", (free_udp_port if protocol == "UDP" else free_port)("127.0.0.1")))
-                break
-            except OSError as e:   # another test run took the port after the trial bind
-                if e.errno != errno.EADDRINUSE:
-                    raise
+        s = socket.socket(socket.AF_INET, kind)
+        self.addCleanup(s.close)
+        s.bind(("127.0.0.1", (free_udp_port if protocol == "UDP" else free_port)("127.0.0.1")))
         if protocol == "TCP":
             s.listen(1)
         return s, s.getsockname()[1]

@@ -456,7 +456,7 @@ class DatagramOnTheReplySocket(DaemonTestCase):
 
     def test_reply_from_the_address_of_the_request(self):
         hook = SpawndHook(self)
-        port = free_udp_port("127.0.0.1")
+        port = free_udp_port("0.0.0.0")
         hook.start_daemon(POLICY, spawnd="\tlisten { address = 0.0.0.0 port = %d protocol = UDP }\n" % port)
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.addCleanup(s.close)

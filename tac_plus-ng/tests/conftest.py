@@ -1,31 +1,46 @@
-"""Send the selected PAM and VRF cases to their namespace runners, and give each xdist worker its port block."""
-
-import os
+"""Send the selected PAM and VRF cases to their namespace runners; report the port space of the run."""
 
 import pytest
 
-_port_blocks = {}   # on the xdist controller: the port block of each live worker
+from tactest import portspace  # the import of tactest enters the port space, before xdist starts a worker
 
 
-@pytest.hookimpl(optionalhook=True)
-def pytest_configure_node(node):
-    """Give the worker a port block that no live worker has, for example the block of a crashed worker."""
-    free = set(range(node.workerinput["workercount"])) - set(_port_blocks.values())
-    _port_blocks[node] = min(free)
-    node.workerinput["tactest_port_block"] = _port_blocks[node]
+def pytest_report_header():
+    if portspace.in_host_mode():
+        return [portspace.describe(), "host mode: other programs in this network namespace can take a port of the tests"]
+    return portspace.describe()
 
 
-@pytest.hookimpl(optionalhook=True)
-def pytest_testnodedown(node):
-    _port_blocks.pop(node, None)    # xdist reports a worker that a keyboard interrupt stopped down twice
+_relay = {}     # the session; "exit": the exit status of the relay, from the first check that saw it
 
 
-def pytest_configure(config):
-    if hasattr(config, "workerinput"):
-        if "tactest_port_block" not in config.workerinput:
-            raise pytest.UsageError("the xdist controller did not load %s: run pytest in %s or name that directory"
-                                    % (__file__, os.path.dirname(__file__)))
-        os.environ["TACTEST_PORT_BLOCK"] = str(config.workerinput["tactest_port_block"])
+def relay_exit():
+    """The exit status of the relay, or None while it runs; the check that sees the exit also fails the session.
+
+    pytest reads session.exitstatus after the terminal summary, so a check there still sets the exit status."""
+    status = _relay.get("exit")
+    if status is None:
+        status = portspace.relay_status()
+        if status is not None:
+            _relay["exit"] = status
+            session = _relay["session"]
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED if session.exitstatus == 0 else session.exitstatus
+    return status
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session):
+    _relay["session"] = session     # not at pytest_sessionstart: pytest does not call it for a conftest found late
+    relay_exit()
+
+
+def pytest_terminal_summary(terminalreporter):
+    status = relay_exit()
+    if status is not None:
+        terminalreporter.write_line("the relay of the Samba DC exited with status %d during the run" % status, red=True)
+        if portspace.relay_log() is not None:
+            with open(portspace.relay_log(), errors="replace") as f:
+                terminalreporter.write_line("its stderr (%s):\n%s" % (portspace.relay_log(), f.read()[-4000:]))
 
 
 @pytest.hookimpl(hookwrapper=True)

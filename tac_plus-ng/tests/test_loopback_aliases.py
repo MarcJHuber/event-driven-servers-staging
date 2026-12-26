@@ -146,6 +146,12 @@ class LoopbackAliases(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("fd00:7ac::6/128", self.aliases())
 
+    def test_list6_prints_the_ipv6_addresses(self):
+        """tactest/portspace.py adds the addresses of --list6 to lo of the network namespace of a run."""
+        code, out = self.run_script(args=["--list6"])
+        self.assertEqual((code, out.split()), (0, ["fd00:7ac::6"]))
+        self.assertEqual(self.aliases(), [])
+
     def test_keeps_an_ipv6_address_that_lo0_has(self):
         code, out = self.run_script(LO0 + "\n\tinet6 fd00:7ac::6 prefixlen 64")
         self.assertEqual(code, 0, out)

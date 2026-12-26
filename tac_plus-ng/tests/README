@@ -69,6 +69,40 @@ the tests:
     tac_plus-ng/tests/run-tests
     sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns="$prev"
 
+On Linux, each run of the tests has a port space of its own: the import
+of tactest puts the run into a new user and network namespace, with
+the same user ID. A run that is not root has no capabilities there; a
+run as root keeps them. The namespace has lo with
+127.0.0.0/8 and, on a kernel with IPv6, ::1 and the addresses of
+"loopback-aliases --list6".
+Other programs and other runs cannot take a port of the tests, and the
+tests cannot take theirs. free_port() and free_udp_port() give each
+port number at most once in a run, also to different workers: a
+counter file (TACTEST_PORT_COUNTER) selects the next number of
+TACTEST_PORT_RANGES, the numbers outside the ephemeral range of the
+kernel. Where the system refuses the namespaces (the AppArmor setting
+above, a container, other systems), the run stays in the network
+namespace of the host ("host mode"). In host mode, the counter still
+gives each number once, but other programs can take one: a run must
+have the network namespace alone. On Linux, a second run in the same
+namespace fails at its start. The pytest header shows the mode, for
+example "port space: private". Do not set TACTEST_PORT_SPACE yourself:
+with it, the import of tactest does not enter a new namespace.
+TACTEST_SAMBA_DC must have the form ldaps://127.0.0.1:PORT with PORT
+1-65535, as samba-dc/start writes it. The run refuses each other form at
+its start. A relay process outside the namespace gives the tests a
+connection to the DC on the same address and port. When the relay exits
+during the run, the run fails, and the terminal summary shows the stderr
+of the relay. An AD test that cannot reach the DC names the stderr file
+of the relay. In host mode, the tests connect to the DC directly. In
+both modes, the port of the DC is not a candidate.
+To examine the sockets of a run, enter its namespaces:
+
+    nsenter --user --net --preserve-credentials -t <pid of a test process> ss -ltnup
+
+test_portspace.py checks the port space: the counter, the candidate
+numbers, the namespace, host mode, a failed enter() and the relay.
+
 test_ldapmavis_ad.py tests the Active Directory code of the LDAP
 back-ends against a Samba AD DC in a Docker container. It needs Docker,
 openssl, timeout (coreutils) and ldap-utils (ldapadd, ldapdelete, ldapsearch); without TACTEST_SAMBA_DC
@@ -152,7 +186,10 @@ Layout
 
     run-tests        build + install + run, the one entry point
     tactest/         the harness
-      daemon.py        start/stop/reload the daemon, process discovery
+      daemon.py        start/stop/reload the daemon, process discovery,
+                       free_port() and free_udp_port()
+      portspace.py     the network namespace of the run, or host mode
+      relay.py         the relay of the Samba DC into that namespace
       detect.py        worker crash detectors, checked after every test
       config.py        the configuration template around a test's policy
       tacacs.py        TACACS+ client (RFC 8907): ASCII login, PAP, CHAP,

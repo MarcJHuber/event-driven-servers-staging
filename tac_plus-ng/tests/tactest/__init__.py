@@ -58,6 +58,10 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
+from . import portspace
+
+portspace.enter()   # before the first socket and the first thread of the run
+
 from . import config, daemon, detect, dns, mavis_stub, radius, sample, tacacs, tls
 from .daemon import (
     LINUX,
