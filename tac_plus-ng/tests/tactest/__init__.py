@@ -87,11 +87,11 @@ from .tacacs import Closed, Connection, Packet, ProtocolError
 
 __all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "SOURCE", "SUPPRESSIONS", "Closed", "Connection", "Daemon",
            "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "Syslog", "binary", "concurrently",
-           "config", "cpu_bound_connection", "cpu_seconds", "detect", "dns", "features", "ipv6_available",
-           "local_address", "mavis_stub", "needs_loopback_net", "needs_syslog", "needs_tcp_diag", "needs_udp_diag", "needs_unix_diag",
-           "needs_wchan", "prefix", "radius", "run_in_namespace", "run_in_pid_namespace", "run_with_group_db", "sample",
-           "sanitizers", "skip_without_namespace", "syslog_outside", "system_user", "tacacs", "tls", "udp_diag_missing",
-           "wchan", "wchan_missing"]
+           "config", "cpu_bound_connection", "cpu_seconds", "detect", "dns", "epoll_missing", "features",
+           "ipv6_available", "local_address", "mavis_stub", "needs_epoll", "needs_loopback_net", "needs_syslog",
+           "needs_tcp_diag", "needs_udp_diag", "needs_unix_diag", "needs_wchan", "prefix", "radius", "run_in_namespace",
+           "run_in_pid_namespace", "run_with_group_db", "sample", "sanitizers", "skip_without_namespace",
+           "syslog_outside", "system_user", "tacacs", "tls", "udp_diag_missing", "wchan", "wchan_missing"]
 
 # top of the source tree: the samples, the RADIUS dictionary
 SOURCE = daemon.TOP
@@ -173,6 +173,23 @@ def wchan_missing():
 needs_wchan = _skip_where(wchan_missing)
 # for a test that reads Unix sockets through daemon.unix_socket()
 needs_unix_diag = _skip_where(daemon.unix_diag_missing)
+
+
+def epoll_missing():
+    """Why the daemon has no epoll (IO_POLL_MECHANISM=4 would abort it), or None."""
+    if not LINUX:
+        return "epoll is Linux only"
+    files = [daemon.binary(), os.path.join(daemon.prefix(), "lib", "libmavis.so")]     # the event loop is in libmavis
+    for path in files:
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                if b"epoll_wait" in f.read():     # the name of the imported function
+                    return None
+    return "tac_plus-ng was built without epoll (configure --without-epoll)"
+
+
+# for a test that sets IO_POLL_MECHANISM=4: epoll gives the ready sockets in the order they got ready
+needs_epoll = _skip_where(epoll_missing)
 
 
 # set in the namespace of run_with_group_db()

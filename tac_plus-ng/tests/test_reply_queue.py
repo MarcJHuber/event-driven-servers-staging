@@ -26,10 +26,12 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import LINUX, SOURCE, DaemonTestCase, needs_loopback_net, radius, tacacs
+from tactest import LINUX, SOURCE, DaemonTestCase, epoll_missing, needs_loopback_net, radius, tacacs
 from tactest.daemon import sigstop, spawnd_queue, unix_diag_missing
 
 NETNS = "TACTEST_REPLY_QUEUE_NETNS"
+LRU_PROBLEM = "TACTEST_REPLY_QUEUE_LRU_PROBLEM"     # why the LRU end test cannot run here
+LRU_TEST = "test_ended_connection_sends_no_queued_reply_at_its_write_event"
 UNSHARE = ["unshare", "--user", "--net", "--map-root-user"]
 # min, default and max of the send buffer of each TCP socket; a small tcp_rmem makes the daemon drop requests
 TCP_WMEM = "4096 4096 4096"
@@ -102,16 +104,22 @@ def namespace_problem():
     """Why no network namespace with small TCP buffers can be made here, or None."""
     if not LINUX:
         return "Linux only"
-    for tool in ("unshare", "ip", "ss"):     # ss: the TCP queues in the LRU end test
+    for tool in ("unshare", "ip"):
         if not shutil.which(tool):
             return "no %s command" % tool
-    if unix_diag_missing():     # the spawnd queue in the LRU end test
-        return unix_diag_missing()
     p = subprocess.run(UNSHARE + ["sh", "-c", NETWORK, "sh", "true"], stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=30, check=False)
     if p.returncode:
         return "no network namespace with TCP buffers of its own: " + p.stdout.decode("utf-8", "replace").strip()
     return None
+
+
+def lru_problem():
+    """Why the LRU end test cannot run here, or None: it reads the TCP queues with ss and the spawnd queue with
+    sock_diag, and it needs epoll."""
+    if not shutil.which("ss"):
+        return "no ss command"
+    return unix_diag_missing() or epoll_missing()
 
 
 class Namespace(unittest.TestCase):
@@ -122,15 +130,25 @@ class Namespace(unittest.TestCase):
         if problem:
             self.skipTest(problem)
         selection = [arg for pattern in self.patterns for arg in ("-k", pattern)]
+        env = dict(os.environ, **{NETNS: "1"})
+        lru = lru_problem()
+        if lru:
+            env[LRU_PROBLEM] = lru
         p = subprocess.run(UNSHARE + ["sh", "-c", NETWORK, "sh", sys.executable, "-m", "unittest", "-v", *selection,
                                       MODULE],
-                           cwd=os.path.dirname(os.path.abspath(__file__)), env=dict(os.environ, **{NETNS: "1"}),
+                           cwd=os.path.dirname(os.path.abspath(__file__)), env=env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            timeout=INNER_TIMEOUT, check=False)
         out = p.stdout.decode("utf-8", "replace")
         self.assertEqual(p.returncode, 0, "reply queue tests in the namespace failed:\n" + out)
         self.assertRegex(out, r"\nRan [1-9]", out)
-        self.assertNotIn(" ... skipped ", out, out)
+        skipped = [line for line in out.splitlines() if " ... skipped " in line]
+        # only the LRU end test gets the reason in LRU_PROBLEM; unittest -v can print its docstring in the line
+        self.assertEqual(skipped, [line for line in skipped if lru and line.endswith(" ... skipped %r" % lru)], out)
+        self.assertLessEqual(len(skipped), 1, out)
+        if skipped:
+            with self.subTest(LRU_TEST):
+                self.skipTest(lru)
 
 
 class ReplyQueueLimit(DaemonTestCase):
@@ -216,6 +234,8 @@ class ReplyQueueLimit(DaemonTestCase):
     def test_ended_connection_sends_no_queued_reply_at_its_write_event(self):
         """The least recently used connection ends while its replies wait in the context and its socket is ready
         for output, in the same event batch: no byte of these replies goes out after the end."""
+        if os.environ.get(LRU_PROBLEM):
+            self.skipTest(os.environ[LRU_PROBLEM])
         with mock.patch.dict(os.environ, IO_POLL_MECHANISM="4"):    # epoll: the events in the order they came
             d = self.start_daemon("\tlast-recently-used limit = 1\n" + POLICY)
         (worker,) = d.workers()
@@ -246,6 +266,7 @@ class ReplyQueueLimit(DaemonTestCase):
                 break
             self.assertLess(sent, 4000)
         in_context = held()
+        self.assertGreater(in_context, 0, "no reply waits in the context")
         self.assertLessEqual(in_context, 64 * AUTHOR_REPLY)     # 64: the limit of that queue
         time.sleep(0.3)     # the worker waits in epoll_wait()
         sigstop(worker)

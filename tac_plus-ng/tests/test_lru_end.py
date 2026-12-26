@@ -17,7 +17,7 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import LINUX, Closed, DaemonTestCase, Stub, features, needs_unix_diag, tacacs
+from tactest import LINUX, Closed, DaemonTestCase, Stub, features, needs_epoll, needs_unix_diag, tacacs
 from tactest.daemon import sigstop, spawnd_queue
 from tactest.dns import ptr_reply
 
@@ -40,6 +40,7 @@ def tcp_receive_queue(port, peer_port):
 
 @unittest.skipUnless(LINUX and shutil.which("ss"), "the worker from /proc, the TCP queues from ss")
 @needs_unix_diag
+@needs_epoll
 class LruEnd(DaemonTestCase):
     CONFIG = None
 
