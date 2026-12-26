@@ -4505,7 +4505,7 @@ static void parse_sshkey(struct sym *sym, tac_user *user)
 }
 #endif				// WITH_SSL
 
-static void free_config_tree(void *payload)
+void free_config_tree(void *payload)
 {
     RB_tree_delete(payload);
 }

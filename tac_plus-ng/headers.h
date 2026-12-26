@@ -760,6 +760,7 @@ struct tac_session {
     char *mavis_custom_attr[S_custom_3 - S_custom_0 + 1];
     enum token attr_dflt;
     time_t password_expiry;
+    char *correlation_id;
     u_long mavis_latency;
 };
 
@@ -797,6 +798,7 @@ struct context {
     mem_t *mem;			/* memory pool */
     rb_tree_t *sessions;
     rb_tree_t *shellctxcache;
+    rb_tree_t *correlation_ids;
     tac_realm *realm;
     struct mavis_ctx_data *mavis_data;
 
@@ -1153,6 +1155,7 @@ char *check_client_bug_invalid_remote_address(tac_session *);
 int check_aggregate(tac_realm * r, struct in6_addr *, enum token);
 int check_endpoint_aggregate(tac_realm *r, char *in, size_t in_len, char *out);
 int normalize_mac(char *, size_t, char *);
+void free_config_tree(void *payload);
 
 #endif				/* __HEADERS_H_ */
 /*

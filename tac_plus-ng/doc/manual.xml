@@ -1081,6 +1081,12 @@ device router.example.com {
                 </row>
                 <row>
                   <entry>
+                    <literal>${correlation-id}</literal>
+                  </entry>
+                  <entry>An uniquely created ID for accounting logs, requires <emphasis>single-connect</emphasis> in most cases.</entry>
+                </row>
+                <row>
+                  <entry>
                     <literal>${vrf}</literal>
                   </entry>
                   <entry>Name of the current socket IPv4 vrf, supported on Linux (requires <literal>sysctl net.ipv4.tcp_l3mdev_accept=1</literal>) and possibly OpenBSD.</entry>
