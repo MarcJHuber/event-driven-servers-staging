@@ -909,14 +909,15 @@ static void mavis_ctx_callback(struct context *ctx)
 
 void dump_hex(u_char *data, size_t data_len, char **buf)
 {
+    char *b = *buf;
     static const char hex[] = "0123456789abcdef";
     for (size_t i = 0; i < data_len; i++) {
 	if (i)
-	    *(*buf)++ = ':';
-
-	*(*buf)++ = hex[data[i] >> 4];
-	*(*buf)++ = hex[data[i] & 15];
+	    *b++ = ':';
+	*b++ = hex[data[i] >> 4];
+	*b++ = hex[data[i] & 15];
     }
+    *buf = b;
 }
 
 #ifdef WITH_SSL
@@ -928,7 +929,7 @@ static void set_tls_data(av_ctx *avc, struct tls_data *tls_data)
 	av_set(avc, AV_A_CERTDATA, t);
     } else {
 	if (tls_data->tls_peer_cert_subject.txt)
-	av_set(avc, AV_A_CERTSUBJ, (char *) tls_data->tls_peer_cert_subject.txt);
+	    av_set(avc, AV_A_CERTSUBJ, (char *) tls_data->tls_peer_cert_subject.txt);
 
 #define SAN_PREFIX "san=\""
 #define SHA1_PREFIX "sha1=\""
@@ -938,7 +939,7 @@ static void set_tls_data(av_ctx *avc, struct tls_data *tls_data)
 #define SERIAL_PREFIX "serial=\""
 #define ISSUERAKI_PREFIX "issueraki=\""
 #define SEQ_SUFFIX "\","
-size_t len = 0;
+	size_t len = 1;
 
 	if (tls_data->tls_peer_cert_issuer.txt)
 	   len += sizeof(ISSUER_PREFIX) + sizeof(SEQ_SUFFIX) + tls_data->tls_peer_cert_issuer.len;
@@ -962,17 +963,19 @@ size_t len = 0;
 	    }
 	}
 
-	char *u = NULL;
-	char *t = NULL;
+        size_t la[tls_data->tls_peer_cert_san_count + 1];
 	if (tls_data->tls_peer_cert_san_count) {
-	    size_t la[tls_data->tls_peer_cert_san_count];
 	    len += tls_data->tls_peer_cert_san_count * (sizeof(SAN_PREFIX) + sizeof(SEQ_SUFFIX));
 	    for (size_t i = 0; i < tls_data->tls_peer_cert_san_count; i++) {
 		la[i] = strlen(tls_data->tls_peer_cert_san[i]);
 		len += la[i];
 	    }
-	    t = alloca(len);
-	    u = t;
+	}
+
+	char t[len];
+	char *u = t;
+
+	if (tls_data->tls_peer_cert_san_count) {
 	    for (size_t i = 0; i < tls_data->tls_peer_cert_san_count; i++) {
 		memcpy(u, SAN_PREFIX, sizeof(SAN_PREFIX) - 1);
 		u += sizeof(SAN_PREFIX) - 1;
@@ -981,11 +984,6 @@ size_t len = 0;
 		memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
 		u += sizeof(SEQ_SUFFIX) - 1;
 	    }
-	}
-
-	if (!t) {
-	    t = alloca(len);
-	    u = t;
 	}
 
 	if (tls_data->tls_peer_cert_issuer.txt) {
@@ -1044,7 +1042,7 @@ size_t len = 0;
 	u--;		// trailing comma
 	*u = 0;
 
-	if (t)
+	if (t[0])
 	    av_set(avc, AV_A_CERTDATA, t);
     }
 }
