@@ -484,8 +484,11 @@ int su_addrinfo(char *address, char *port, int protocol, int family, int count, 
 	int i;
 	struct addrinfo *r = res;
 	for (i = 0; r && (!count || count > i); r = r->ai_next, i++) {
-	    su_set_port((sockaddr_union *) r->ai_addr, p);
-	    if (!func((sockaddr_union *) r->ai_addr, data))
+	    // ai_addr has ai_addrlen bytes, but the callbacks copy a whole sockaddr_union
+	    memset(&su, 0, sizeof(su));
+	    memcpy(&su, r->ai_addr, r->ai_addrlen < sizeof(su) ? r->ai_addrlen : sizeof(su));
+	    su_set_port(&su, p);
+	    if (!func(&su, data))
 		break;
 	}
 	freeaddrinfo(res);
