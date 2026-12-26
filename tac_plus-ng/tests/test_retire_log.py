@@ -264,6 +264,11 @@ class ExitBase(DaemonTestCase):
         """The command of the pipe runs: not a later process with the same pid."""
         return alive(reader, self.reader_start)
 
+    def signal_reader(self, reader, sig):
+        """Send sig to the command of the pipe, never to a later process with the same pid."""
+        self.assertTrue(self.running(reader), "the command of the pipe ended")
+        os.kill(reader, sig)
+
     def small_pipe(self, reader):
         """The pipe of the command takes PIPE_SIZE bytes: the records of the test do not fit."""
         fd = os.open("/proc/%d/fd/0" % reader, os.O_RDONLY | os.O_NONBLOCK)
@@ -283,7 +288,7 @@ class ExitBase(DaemonTestCase):
             queued = struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0" * 4))[0]
         finally:
             os.close(fd)
-        return queued == 0 and process_state(reader) == "S"
+        return queued == 0 and process_state(reader) == "S" and self.running(reader)
 
     def output_complete(self, d, reader):
         """The command (cat >> connection.log) wrote every byte that its pipe took: two checks 50 ms apart."""
@@ -361,11 +366,11 @@ class ExitPipe(ExitBase):
         worker = self.worker_of(d)
         self.access(d)
         reader = self.reader_pid(d)
-        self.assertTrue(wait_for(lambda: process_name(reader) == "cat", 5), "the command did not start cat")
+        self.assertTrue(wait_for(lambda: process_name(reader) == "cat" and self.running(reader), 5), "the command did not start cat")
         self.small_pipe(reader)
-        os.kill(reader, signal.SIGSTOP)
+        self.signal_reader(reader, signal.SIGSTOP)
         self.addCleanup(lambda: self.running(reader) and os.kill(reader, signal.SIGCONT))
-        self.assertTrue(wait_for(lambda: process_state(reader) == "T", 2), "the command did not stop")
+        self.assertTrue(wait_for(lambda: process_state(reader) == "T" and self.running(reader), 2), "the command did not stop")
         for _ in range(n - 1):
             self.access(d)
         return d, worker, reader
@@ -375,7 +380,7 @@ class ExitPipe(ExitBase):
         d, worker, reader = self.stopped_reader()
         self.stop_spawnd(d)
         entered = self.in_drain(d, worker)
-        os.kill(reader, signal.SIGCONT)
+        self.signal_reader(reader, signal.SIGCONT)
         self.recovered(d, worker, self.late(entered))
         self.assertTrue(wait_for(lambda: not self.running(reader), 5), "the command did not get its end of file")
         self.check_complete(self.read_log(d), 15, PAD, d)
@@ -386,7 +391,7 @@ class ExitPipe(ExitBase):
         d.hook.arm("pause-drain")
         self.stop_spawnd(d)
         self.paused_in_drain(d, worker)
-        os.kill(reader, signal.SIGCONT)
+        self.signal_reader(reader, signal.SIGCONT)
         self.assertTrue(wait_for(lambda: self.output_complete(d, reader), 5), "the command did not read the pipe")
         written = self.read_log(d)
         whole = written.split("\n")[:-1]
@@ -700,7 +705,7 @@ class ExitCannotDrain(ExitBase):
         time.sleep(max(0.0, started + RESPAWN + 1.5 - time.monotonic()))     # a new command would not be throttled
         self.stop_spawnd(d)
         entered = self.in_drain(d, worker)
-        os.kill(reader, signal.SIGKILL)
+        self.signal_reader(reader, signal.SIGKILL)
         late = self.late(entered)
         err = self.exited(d, worker, BOUND + 8)
         if late:
