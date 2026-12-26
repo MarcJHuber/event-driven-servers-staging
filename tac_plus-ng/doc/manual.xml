@@ -1277,6 +1277,12 @@ device router.example.com {
                 </row>
                 <row>
                   <entry>
+                    <literal>${tls.client.cert.verify}</literal>, <literal>${tls.client.cert.verify.code}</literal>
+                  </entry>
+                  <entry>EAP-TLS client certificate verification error text and code (requires OpenSSL). Empty after a login, because a client certificate that does not verify ends the TLS handshake.</entry>
+                </row>
+                <row>
+                  <entry>
                     <literal>${tls.conn.cipher.strength}</literal>
                   </entry>
                   <entry>TLS Connection Cipher Strength (requires OpenSSL)</entry>
@@ -4202,7 +4208,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                   <literal>== != =~ !~</literal>
                 </entry>
                 <entry>String or REGEX</entry>
-                <entry>EAP-TLS specific data</entry>
+                <entry>TLS specific data</entry>
               </row>
               <row>
                 <entry>
@@ -4232,7 +4238,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                   <literal>== != =~ !~</literal>
                 </entry>
                 <entry>String or REGEX</entry>
-                <entry>TLS specific data</entry>
+                <entry>EAP-TLS specific data</entry>
               </row>
               <row>
                 <entry>
@@ -6153,7 +6159,10 @@ server: EAP-Success</screen>
       <section>
         <title>Authorization, MFA, and Accounting Behavior</title>
         <para>After the handshake completes, the certificate identity is mapped to a user and the request runs through the same host ACL, ruleset, user expiry, and profile evaluation as the password-based RADIUS path. A successful Access-Accept carries User-Name (1) with the certificate identity in lower case, as RFC 2865 5.1 recommends; Access-Reject does not carry User-Name. Profile scripts can add RADIUS attributes to the Access-Accept, including Cisco-AVPair values. EAP-TLS authorization uses both local and backend (MAVIS) user lookup. Explicit <literal>login = deny</literal> and <literal>login = error</literal> credentials are rejected; unlike the password paths, the EAP path does not send a RADIUS Protocol-Error, it sends EAP-Failure in an Access-Reject. A user with no login credential configured remains usable, because the verified client certificate is the credential for EAP-TLS. A certificate identity with no matching user is rejected with EAP-Failure and logged as an unknown user.</para>
-        <para>MFA can be challenged inside EAP-TLS.</para>
+        <para>For a user or host that requires MFA, the daemon sends an MFA request to the MAVIS backend after the TLS handshake.
+            The EAP peer gets no MFA challenge inside EAP-TLS.
+            Only an <literal>OK</literal> answer accepts the login.
+            Other answers, no answer, and a realm without a MAVIS module reject the login with EAP-Failure.</para>
         <para>The EAP path bypasses the RADIUS DACL check and the DNS reverse-mapping logic used by the password-based path. Downloadable ACLs (DACLs), CoA, and scripts that depend on <literal>nac_dns_name</literal> therefore see different behavior for EAP requests; if any of these becomes required for EAP, it needs a follow-up rather than a silent semantic change.</para>
       </section>
 

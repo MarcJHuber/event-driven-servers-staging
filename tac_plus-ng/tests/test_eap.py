@@ -3375,7 +3375,7 @@ class EapTlsAuthorization(EapTlsTestCase):
         self.assert_eap_failure(peer)
 
     def test_mfa_required_is_rejected(self):
-        """MFA cannot be challenged inside EAP-TLS, so it must not be bypassed."""
+        """mfa = yes without a MAVIS module: no MFA answer, so the login is rejected (EapTlsMavisMfa has the module)."""
         cert = self.ca.issue("mfa", "/CN=mfa-user")
         c = self.radius("radsecret")
         peer = EapTlsPeer(c, self.ca, "mfa-user", cert=cert)
@@ -6351,6 +6351,66 @@ class EapTlsCrlBackendMavisUserNoCache(EapTlsTestCase):
 
     def test_other_memberof_accepts(self):
         self.assertEqual(self.login("cn=other,dc=example"), "Access-Accept")
+
+
+EAP_MFA_USER = "\tuser mfa-user {\n\t\tmfa = yes\n\t\tprofile = eap-profile\n\t}\n"
+
+
+class EapTlsMavisMfa(EapTlsTestCase):
+    """mfa = yes: after the handshake, the daemon sends an MAVIS MFA request (no challenge inside EAP-TLS)."""
+
+    POLICY = "\tradius.access log = authentication\n" + Stub.module(childs=(1, 1)) + eap_policy(users=EAP_MFA_USER)
+
+    def login(self, result):
+        stub = Stub(self.daemon)
+        stub.set(result={"MFA": result})
+        before = len(stub.requests())
+        cert = self.ca.issue("mfa-user", "/CN=mfa-user")
+        _, reply = EapTlsPeer(self.radius("radsecret"), self.ca, "mfa-user", cert=cert).handshake_reply()
+        return reply, [r["type"] for r in stub.requests()[before:]]
+
+    def test_ack_accepts(self):
+        reply, types = self.login("ACK")
+        self.assertEqual(reply.code_name, "Access-Accept")
+        self.assertEqual(types, ["MFA"])
+
+    def test_other_answers_reject(self):
+        for result in ("NAK", "NOTFOUND", "ERROR"):
+            with self.subTest(result=result):
+                reply, types = self.login(result)
+                self.assertEqual(reply.code_name, "Access-Reject")
+                self.assertEqual(types, ["MFA"])
+
+
+class EapTlsCrlBackendMfa(EapTlsTestCase):
+    """crl backend = mavis and mfa = yes: the certificate check comes first; only an OK answer to it lets the MFA request go."""
+
+    POLICY = EapTlsMavisMfa.POLICY + "\tcrl backend = mavis\n"
+
+    def login(self, crl, mfa="ACK"):
+        stub = Stub(self.daemon)
+        stub.set(result={"CRL": crl, "MFA": mfa})
+        before = len(stub.requests())
+        cert = self.ca.issue("mfa-user", "/CN=mfa-user")
+        _, reply = EapTlsPeer(self.radius("radsecret"), self.ca, "mfa-user", cert=cert).handshake_reply()
+        return reply, [r["type"] for r in stub.requests()[before:]]
+
+    def test_ack_and_mfa_ack_accept(self):
+        reply, types = self.login("ACK")
+        self.assertEqual(reply.code_name, "Access-Accept")
+        self.assertEqual(types, ["CRL", "MFA"])
+
+    def test_mfa_nak_rejects(self):
+        reply, types = self.login("ACK", mfa="NAK")
+        self.assertEqual(reply.code_name, "Access-Reject")
+        self.assertEqual(types, ["CRL", "MFA"])
+
+    def test_certificate_refused_before_mfa(self):
+        for result in ("NAK", "NOTFOUND", "ERROR", "DOWN"):
+            with self.subTest(result=result):
+                reply, types = self.login(result)
+                self.assertEqual(reply.code_name, "Access-Reject")
+                self.assertEqual(types, ["CRL"])
 
 
 class DemoCA:
