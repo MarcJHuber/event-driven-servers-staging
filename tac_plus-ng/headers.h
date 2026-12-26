@@ -961,6 +961,7 @@ struct context_logfile {
     struct context_logfile *live_prev;	// utils.c: every live log context
     struct context_logfile *live_next;
     int drain_errno;		// logs_drain(): the write error
+    int drain_locked;		// logs_drain(): the file lock stays for the next write
     char path[1];		/* current log file name */
 };
 

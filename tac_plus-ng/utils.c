@@ -225,6 +225,7 @@ static long long nsec_left(struct timespec *deadline)
 }
 
 // Write what the destination takes now. Check the deadline (NULL: none) before each write: none after it is over.
+// With a deadline (logs_drain()): one write, and a file keeps its lock while bytes are left: no other writer gets between.
 static enum logwrite_result logwrite_some(struct context_logfile *ctx, int cur, struct timespec *deadline)
 {
     enum logwrite_result res = LOGWRITE_DONE;
@@ -232,7 +233,7 @@ static enum logwrite_result logwrite_some(struct context_logfile *ctx, int cur, 
     if (!ctx->buf)
 	return res;
     if (!ctx->lf->flag_pipe) {
-	if (tac_lockfd(cur))
+	if (!ctx->drain_locked && tac_lockfd(cur))
 	    return LOGWRITE_LOCKED;
 	lseek(cur, 0, SEEK_END);
     }
@@ -254,12 +255,17 @@ static enum logwrite_result logwrite_some(struct context_logfile *ctx, int cur, 
 	off_t o = (off_t) len;
 	logwrite_backoff_reset(ctx);
 	ctx->buf = buffer_release(ctx->buf, &o);
+	if (deadline)
+	    break;
     }
 
     if (!ctx->lf->flag_pipe) {
-	int e = errno;		// of the write, for the caller
-	tac_unlockfd(cur);
-	errno = e;
+	ctx->drain_locked = deadline && res == LOGWRITE_DONE && ctx->buf;
+	if (!ctx->drain_locked) {
+	    int e = errno;	// of the write, for the caller
+	    tac_unlockfd(cur);
+	    errno = e;
+	}
     }
     return res;
 }
@@ -614,10 +620,13 @@ void logs_drain(void)
 	    poll(NULL, 0, left < 5000000 ? (int) (left / 1000000) : 5);
     }
 
-    for (struct context_logfile * ctx = live_first; ctx; ctx = ctx->live_next)
+    for (struct context_logfile * ctx = live_first; ctx; ctx = ctx->live_next) {
+	if (ctx->drain_locked)
+	    tac_unlockfd(ctx->fd);
 	if (!ctx->lf->flag_sync && ctx->buf)
 	    report(NULL, LOG_WARNING, ~0, "log destination '%s' (%s): %zu bytes not written at exit%s%s", ctx->lf->name.txt, ctx->path,
 		   buffer_getlen(ctx->buf), ctx->drain_errno ? ": " : "", ctx->drain_errno ? strerror(ctx->drain_errno) : "");
+    }
 }
 
 struct log_item *parse_log_format(struct sym *, mem_t *);
