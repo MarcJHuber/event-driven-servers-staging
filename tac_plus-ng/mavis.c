@@ -931,8 +931,10 @@ static void mavis_ctx_switch(struct context *ctx, av_ctx *avc, int result)
     }
 }
 
-static void mavis_ctx_callback(struct context *ctx)
+// the modules call it as void (*)(void *)
+static void mavis_ctx_callback(void *arg)
 {
+    struct context *ctx = arg;
     av_ctx *avc = NULL;
     int rc = mavis_recv(ctx->mavis_data->mcx, &avc, ctx);
     mavis_ctx_switch(ctx, avc, rc);
