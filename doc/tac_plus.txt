@@ -2,7 +2,7 @@ TACACS+
 
 Marc Huber
 
-   $Id: 2b28f2072be2f7b3197cc0705e0f9c9d96317430 $
+   $Id: 67b74f5d2210018242b66463131f8251b559af27 $
      __________________________________________________________
 
    Table of Contents
@@ -3185,6 +3185,13 @@ user = admin {
    DSE. Without it, a password change gets FAIL with Password
    change is unsupported. If the user cannot read the root DSE,
    the back-end tries the extended operation.
+
+   Except for LDAP_SERVER_TYPE=microsoft, the back-end changes a
+   password only on the first server of LDAP_HOSTS, also with
+   FLAG_CACHE_CONNECTION. It also does the other steps of the
+   change on that server: the LDAP_FILTER_CHPW search, the bind
+   with the old password and the attribute checks. If that server
+   does not answer, the password change gets a backend error.
 
    If unset, and FLAG_AUTHORIZE_ONLY is also unset, the backend
    refuses a password change for a user that LDAP_FILTER_CHPW
