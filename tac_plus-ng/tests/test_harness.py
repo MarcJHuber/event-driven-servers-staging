@@ -817,9 +817,9 @@ class UnixDiagProbe(unittest.TestCase):
 
 @unittest.skipUnless(LINUX, "sock_diag")
 class NetlinkDenied(unittest.TestCase):
-    """One rule for each sock_diag probe: an OSError of its query gives a reason with the error text. The tests that
-    need sock_diag skip, and the namespace runner of test_reply_queue (it calls unix_diag_missing() before its other
-    tests) runs the others. The self-tests of the queries (UnixDiagProbe.test_probe, UdpDiagProbe) need sock_diag."""
+    """One rule for the sock_diag probes: an error of a missing kernel option or of a denied socket gives a reason
+    with the error text, and each other error of the query raises. The tests that need sock_diag skip, and the
+    namespace runner of test_reply_queue (it calls unix_diag_missing() before its other tests) runs the others."""
 
     PROBES = """
 import unittest
@@ -843,11 +843,19 @@ class Failing(socket.socket):
         super().__init__(family, *args, **kw)
     def send(self, data, *args):
         if self.failing:
-            raise OSError(errno.EPROTONOSUPPORT, "query failed")
+            raise OSError(errno.%s, "query failed")
         return super().send(data, *args)
 socket.socket = Failing
 sys.path.insert(0, %r)
 import tactest
+"""
+
+    RAISED = """
+for probe in (tactest.udp_diag_missing, tactest.daemon.unix_diag_missing):
+    try:
+        print(probe())
+    except OSError as e:
+        print(repr(e))
 """
 
     def check(self, script, error):
@@ -863,7 +871,14 @@ import tactest
                    PermissionError(errno.EPERM, "netlink denied"))
 
     def test_probes_where_the_query_fails(self):
-        self.check(self.QUERY_FAILS % daemon.TESTS + self.PROBES, OSError(errno.EPROTONOSUPPORT, "query failed"))
+        self.check(self.QUERY_FAILS % ("EPROTONOSUPPORT", daemon.TESTS) + self.PROBES,
+                   OSError(errno.EPROTONOSUPPORT, "query failed"))
+
+    def test_other_error_of_the_query_raises(self):
+        """A defect of the query (EINVAL) fails the tests that need sock_diag: no probe gives a reason for it."""
+        p = subprocess.run([sys.executable, "-c", self.QUERY_FAILS % ("EINVAL", daemon.TESTS) + self.RAISED],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
+        self.assertEqual(p.stdout.decode("utf-8", "replace"), "%r\n" % OSError(errno.EINVAL, "query failed") * 2)
 
     def test_skip_without_unix_diag_where_netlink_is_denied(self):
         """test_skip_without_unix_diag replaces unix_socket(): no other netlink access comes before it."""
@@ -881,8 +896,7 @@ class EpollProbe(unittest.TestCase):
     """epoll_missing() reads the imports of the daemon and of libmavis.so."""
 
     def test_imports_of_an_elf_file(self):
-        self.assertIn("__libc_start_main", tactest.elf_imports("/bin/true"))
-        self.assertNotIn("epoll_wait", tactest.elf_imports("/bin/true"))
+        self.assertIn("malloc", tactest.elf_imports(os.path.join(daemon.prefix(), "lib", "libmavis.so")))
 
     def test_epoll_wait_that_is_no_import(self):
         """The bytes "epoll_wait" in the binary, as in the syscall hooks of a sanitizer runtime: no epoll."""

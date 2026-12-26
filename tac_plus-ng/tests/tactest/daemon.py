@@ -686,16 +686,21 @@ def _sock_diag_dump(address, port, protocol):
 DIAG_CONFIG = {socket.IPPROTO_TCP: "CONFIG_INET_TCP_DIAG", socket.IPPROTO_UDP: "CONFIG_INET_UDP_DIAG"}
 
 
+# the errors of a sock_diag query that give a skip reason: a missing kernel option, a sandbox without netlink
+DIAG_UNAVAILABLE = (errno.ENOENT, errno.EPROTONOSUPPORT, errno.EPERM, errno.EACCES)
+
+
 def diag_failed(what, error, config):
-    """The skip reason of a probe whose sock_diag query failed: the kernel option, or a sandbox without netlink."""
+    """The skip reason of a probe whose sock_diag query failed with an error of DIAG_UNAVAILABLE; each other error
+    raises again: a defect of the query fails the tests."""
+    if error.errno not in DIAG_UNAVAILABLE:
+        raise error
     return "no sock_diag for %s here (%s): it needs %s and a netlink socket" % (what, error, config)
 
 
 @functools.cache
 def sock_diag_missing(protocol):
-    """Why sock_diag cannot list the sockets of the IP protocol number protocol here, or None if it can.
-
-    Each OSError of the query gives a reason; the self-tests in test_harness.py run the query itself."""
+    """Why sock_diag cannot list the sockets of the IP protocol number protocol here, or None if it can."""
     if not LINUX:
         return "sock_diag is Linux only"
     try:
@@ -731,8 +736,7 @@ def unix_socket(inode):
 
 
 def unix_diag_missing():
-    """Why unix_socket() cannot find a live Unix socket here, or None if it can (each OSError of the query gives a
-    reason, as in sock_diag_missing())."""
+    """Why unix_socket() cannot find a live Unix socket here, or None if it can."""
     if not LINUX:
         return "sock_diag is Linux only"
     a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
