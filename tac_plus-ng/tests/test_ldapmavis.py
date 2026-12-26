@@ -5019,6 +5019,42 @@ class LdapPerlOldChangeOrder(LdapHarness, DaemonTestCase):
         dn = f"uid=lou,ou=people,{BASE}"
         self.assertEqual((ldap_bind(first.url, dn, "loupw"), ldap_bind(first.url, dn, "Newpw123")), (True, False))
 
+    def test_password_change_filter_of_the_server_that_changes_the_password(self):
+        """FLAG_CACHE_CONNECTION keeps a connection to a second server; LDAP_FILTER_CHPW applies on the first one.
+
+        The first server of LDAP_HOSTS changes the password. It is down at the first login, so the back-end keeps
+        a connection to the second one. On the first server lou has tacacsFlag staticpasswd, which the default
+        LDAP_FILTER_CHPW of tacacs_schema excludes: the change goes to the next module, here none. kim has no flag.
+        """
+        for user, flag, status in (("lou", "tacacsFlag: staticpasswd\n", "FAIL"), ("kim", "", "PASS")):
+            with self.subTest(user=user):
+                second = self.slapd(person(user, "objectClass: tacacsAccount\n"))
+                first = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))),
+                              person(user, f"objectClass: tacacsAccount\n{flag}"))
+                self.addCleanup(first.stop)
+                # a bound socket without listen() refuses connections and keeps the port from the daemon
+                holder = socket.socket()
+                self.addCleanup(holder.close)
+                holder.bind(("127.0.0.1", 0))
+                port = holder.getsockname()[1]
+                d = self.start(second, f"ldap://127.0.0.1:{port} {second.url}", LDAP_SERVER_TYPE="tacacs_schema",
+                               FLAG_CACHE_CONNECTION="1")
+                with d.connect() as c:
+                    self.assertEqual(c.pap(user, f"{user}pw").status_name, "PASS")
+                holder.close()
+                first.start(port)
+                with d.connect() as c:
+                    r = c.ascii_login(user, "", data=[f"{user}pw", "Newpw123", "Newpw123"])
+                self.assertEqual(r.statuses[-1], status, r)
+                dn = f"uid={user},ou=people,{BASE}"
+                changed = status == "PASS"
+                self.assertEqual((ldap_bind(first.url, dn, f"{user}pw"), ldap_bind(first.url, dn, "Newpw123")),
+                                 (not changed, changed))
+                self.assertTrue(ldap_bind(second.url, dn, f"{user}pw"))
+                # no LDAP_FILTER_CHPW search on the cached connection to the second server
+                with open(second.log, errors="replace") as f:
+                    self.assertNotIn("tacacsFlag=staticpasswd", f.read())
+
     def test_refused_password_change_microsoft(self):
         """LDAP_SERVER_TYPE microsoft: a refused answer sends no modify of unicodePwd (slapd would refuse it)."""
         slapd = self.slapd()

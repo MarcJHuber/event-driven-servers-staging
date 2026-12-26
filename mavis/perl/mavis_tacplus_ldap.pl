@@ -108,6 +108,12 @@ FLAG_CHPW
 	LDAP_SERVER_TYPE=microsoft, the server must offer the password
 	modify extended operation (RFC 3062) in its root DSE. Without it,
 	a password change gets FAIL: "Password change is unsupported."
+	Except for LDAP_SERVER_TYPE=microsoft, the backend changes a
+	password only on the first server of LDAP_HOSTS, also with
+	FLAG_CACHE_CONNECTION. It also does the other steps of the change
+	on that server: the LDAP_FILTER_CHPW search, the bind with the old
+	password and the attribute checks. If that server does not answer,
+	the password change gets a backend error.
 	If unset, and FLAG_AUTHORIZE_ONLY is also unset, the backend refuses
 	a password change for a user that LDAP_FILTER_CHPW finds, with
 	"Password change is not supported.".
@@ -497,10 +503,19 @@ while ($in = <>) {
 		goto fail;
 	}
 
+	# the password change of a non-AD server runs on LDAP_MASTER: the LDAP_FILTER_CHPW search runs there too
+	my $on_master = $V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW && defined($flag_chpass) && !defined($flag_authorize_only)
+		&& $LDAP_SERVER_TYPE ne 'microsoft';
+
 	if ($ldap) {
 		# Cached LDAP connection still available?
 		my $sock = $ldap->socket();
-		if ($sock) {
+		if ($sock && $on_master && $ldap->uri ne $LDAP_MASTER) {
+			# a cached connection to another server
+			$ldap->unbind;
+			$ldap->disconnect;
+			$ldap = undef;
+		} elsif ($sock) {
 			my ($rin, $ein) = (0, 0);
 			vec($rin, fileno($sock), 1) = 1;
 			vec($ein, fileno($sock), 1) = 1;
@@ -522,7 +537,7 @@ while ($in = <>) {
   retry_once:
 
 	unless ($ldap) {
-		$ldap = ldap_connect($LDAP_HOSTS, timeout=>$LDAP_CONNECT_TIMEOUT);
+		$ldap = ldap_connect($on_master ? $LDAP_MASTER : $LDAP_HOSTS, timeout=>$LDAP_CONNECT_TIMEOUT);
 		unless ($ldap) {
 			$V[AV_A_USER_RESPONSE] = "No answer from LDAP backend.";
 			goto fatal;
@@ -615,20 +630,7 @@ while ($in = <>) {
 					goto fatal;
 				}
 			} else {
-				if (defined $ldap) {
-					$ldap->unbind;
-					$ldap->disconnect;
-					$ldap = undef;
-				}
-				$ldap = ldap_connect($LDAP_MASTER);
-				unless ($ldap) {
-					$V[AV_A_USER_RESPONSE] = "No answer from LDAP backend.";
-					goto fatal;
-				}
-				unless (starttls()) {
-					$V[AV_A_USER_RESPONSE] = "TLS negotiation failed.";
-					goto fatal;
-				}
+				# $ldap is a connection to LDAP_MASTER ($on_master)
 				$mesg =  $ldap->bind($authdn, password => $V[AV_A_PASSWORD]);
 				if ($mesg->code) {
 					$V[AV_A_USER_RESPONSE] = $mesg->error . " (" . __LINE__ . ")";
