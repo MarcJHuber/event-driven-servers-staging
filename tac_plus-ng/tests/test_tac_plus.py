@@ -938,6 +938,53 @@ class RewriteUserErrorIsNoError(TacPlusTestCase):
 
 
 @needs_loopback_net
+class RewriteUserErrorStopsTheProfile(TacPlusTestCase):
+    """After a rewrite error, no later expression of the profile rewrites the name: accounting logs the name of the client."""
+
+    CONFIG = """
+	rewrite = tenant {
+		rewrite /(a+)+$$/ x
+		rewrite /^.*$$/ cust1-$$0
+	}
+	host = customer {
+		address = 127.0.0.62/32
+		key = tactest
+		rewrite user = tenant
+	}
+"""
+
+    def test_accounting(self):
+        self.assertTrue(self.connect(source="127.0.0.62").acct("bob", ["task_id=1", "service=shell"]).ok)
+        self.wait_log("accounting", "\tcust1-bob\t")
+        self.assertTrue(self.connect(source="127.0.0.62").acct(BACKTRACK, ["task_id=2", "service=shell"]).ok)
+        self.wait_log("accounting", "\t%s\t" % BACKTRACK)
+        with open(os.path.join(self.daemon.tmp, "accounting.log")) as f:
+            self.assertNotIn("cust1-" + BACKTRACK, f.read())
+
+
+@needs_loopback_net
+class RewriteEmptyUserName(TacPlusTestCase):
+    """A rewrite profile can map the empty user name of an authorization or accounting request."""
+
+    CONFIG = """
+	rewrite = guest { rewrite /^$$/ guest }
+	host = customer {
+		address = 127.0.0.62/32
+		key = tactest
+		rewrite user = guest
+	}
+	user = guest { service = shell { set priv-lvl = 1 } }
+"""
+
+    def test_authorization(self):
+        self.assertEqual(self.connect(source="127.0.0.62").author("", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+
+    def test_accounting(self):
+        self.assertTrue(self.connect(source="127.0.0.62").acct("", ["task_id=1", "service=shell"]).ok)
+        self.wait_log("accounting", "\tguest\t")
+
+
+@needs_loopback_net
 class RewriteUserJitStackLimit(TacPlusTestCase):
     """A user rewrite that stops at the JIT stack limit runs again without the JIT (a user name from GETUSER can be long)."""
 
@@ -982,12 +1029,12 @@ class RegexMatchError(TacPlusTestCase):
 	user = bob {
 		service = shell {
 			script = {
+				if (cmd =~ /^copy .* tftp:/) deny
 				if (cmd =~ /^clear/) {
 					if (!(cmd =~ /^clear (a+)+$$/)) permit
 					deny
 				}
 				if (cmd =~ /^debug (a+)+$$/) deny
-				if (cmd =~ /^copy .* tftp:/) deny
 				if (acl == long-port) deny
 				permit
 			}
