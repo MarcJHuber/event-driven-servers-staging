@@ -8,6 +8,7 @@ import grp
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -18,7 +19,7 @@ from tactest import (GROUP_DB, LINUX, DaemonTestCase, Stub, config, crypto, feat
                      run_with_group_db, sample)
 from tactest.daemon import cpu_ns, cpu_seconds, parse_only, proc_stat, sanitizers
 from tactest.tacacs import (ACCT_FLAG_STOP, AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
-                            VERSION_ONE, Packet)
+                            VERSION_ONE, AuthenReply, Packet)
 from test_author import ReplyArgumentLimitTests, long_arg, many_sets
 from test_mavis import (COND_DEPTH_MAX, DEEP_CONDITIONS, NEST_DEPTH_MAX, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET,
                          worker_leaks)
@@ -864,6 +865,7 @@ class RewriteUserError(TacPlusTestCase):
         self.assertEqual(c.author(b"bob\xff", ["service=shell", "cmd="]).status_name, "FAIL")
 
 
+@needs_loopback_net
 class RewriteUserErrorNegatedFilter(TacPlusTestCase):
     """A negated user filter turns the deny after a rewrite error into a permit: still no request for the name."""
 
@@ -891,6 +893,41 @@ class RewriteUserErrorNegatedFilter(TacPlusTestCase):
         c = self.connect(source="127.0.0.62")
         self.assertEqual(c.author(b"bob\xff", ["service=shell", "cmd="]).status_name, "FAIL")
         self.assertEqual(stub.requests(user="bob\udcff"), [], "the backend got the name that the profile did not map")
+
+
+@needs_loopback_net
+class RewriteUserErrorIsNoError(TacPlusTestCase):
+    """After a user rewrite error, an ERROR reply becomes FAIL: the client cannot try another server with the name."""
+
+    CONFIG = """
+	rewrite = backtrack { rewrite /(a+)+$$/ x }
+	host = customer {
+		address = 127.0.0.62/32
+		key = tactest
+		rewrite user = backtrack
+	}
+	user = "%s" {
+		login = clear pw
+		service = shell { set priv-lvl = 15 }
+	}
+""" % BACKTRACK
+
+    def bogus_continue(self, source):
+        s = self.connect(source=source).session()
+        self.assertEqual(s.start(user=BACKTRACK).status_name, "GETPASS")
+        p = Packet.authen_continue(b"pw")
+        p.body = struct.pack("!HHB", 200, 0, 0) + b"pw"  # the message length is larger than the packet
+        s.send(p)
+        return AuthenReply(s.recv()).status_name
+
+    def test_authentication(self):
+        self.assertEqual(self.bogus_continue("127.0.0.1"), "ERROR")
+        self.assertEqual(self.bogus_continue("127.0.0.62"), "FAIL")
+
+    def test_authorization(self):
+        args = ["service=shell", "cmd=", "bogus"]  # an argument without "=" or "*" gives ERROR
+        self.assertEqual(self.connect().author(BACKTRACK, args).status_name, "ERROR")
+        self.assertEqual(self.connect(source="127.0.0.62").author(BACKTRACK, args).status_name, "FAIL")
 
 
 class RegexMatchError(TacPlusTestCase):

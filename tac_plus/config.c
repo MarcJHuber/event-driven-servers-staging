@@ -5565,7 +5565,8 @@ void tac_rewrite_user(tac_session * session)
 	    if (rc < 0) {	// the profile cannot map the name
 		PCRE2_UCHAR buffer[256];
 		pcre2_get_error_message(rc, buffer, sizeof(buffer));
-		regex_match_error(session, e->name, (char *) buffer);
+		report(session, LOG_ERR, ~0, "rewrite '%s': %s, the user name is not rewritten", e->name, (char *) buffer);
+		session->regex_match_error = 1;
 		session->user_rewrite_failed = 1;
 		break;
 	    }
