@@ -592,6 +592,18 @@ static void log_flush_sync(struct logfile *lf)
 
 #define LOGS_DRAIN_SECONDS 1	// for all destinations together
 
+// Another context of the same file is between two drain writes: the file lock of the process does not separate them.
+static int drain_file_busy(struct context_logfile *ctx)
+{
+    struct stat st, other;
+    if (ctx->lf->flag_pipe || fstat(ctx->fd, &st))
+	return 0;
+    for (struct context_logfile * o = live_first; o; o = o->live_next)
+	if (o != ctx && o->drain_locked && !fstat(o->fd, &other) && other.st_dev == st.st_dev && other.st_ino == st.st_ino)
+	    return 1;
+    return 0;
+}
+
 // The worker exits and its event loop does not run again: write the buffered asynchronous records now,
 // for at most LOGS_DRAIN_SECONDS. No reopen and no new pipe command. Report what is left after the last write.
 void logs_drain(void)
@@ -605,12 +617,16 @@ void logs_drain(void)
 	for (struct context_logfile * ctx = live_first; ctx; ctx = ctx->live_next) {
 	    if (ctx->lf->flag_sync || ctx->fd < 0 || !ctx->buf || ctx->drain_errno)
 		continue;
-	    size_t len = buffer_getlen(ctx->buf);
-	    if (logwrite_some(ctx, ctx->fd, &deadline) == LOGWRITE_ERROR)
+	    if (drain_file_busy(ctx)) {
+		pending = 1;
+		continue;
+	    }
+	    enum logwrite_result res = logwrite_some(ctx, ctx->fd, &deadline);
+	    if (res == LOGWRITE_ERROR)
 		ctx->drain_errno = errno ? errno : EIO;
 	    else if (ctx->buf)
 		pending = 1;
-	    if (!ctx->buf || buffer_getlen(ctx->buf) < len)
+	    if (res == LOGWRITE_DONE)	// with a deadline: one write
 		progress = 1;
 	}
 	long long left = nsec_left(&deadline);
@@ -620,13 +636,13 @@ void logs_drain(void)
 	    poll(NULL, 0, left < 5000000 ? (int) (left / 1000000) : 5);
     }
 
-    for (struct context_logfile * ctx = live_first; ctx; ctx = ctx->live_next) {
-	if (ctx->drain_locked)
+    for (struct context_logfile * ctx = live_first; ctx; ctx = ctx->live_next)
+	if (ctx->drain_locked)	// before the first report: a report can block
 	    tac_unlockfd(ctx->fd);
+    for (struct context_logfile * ctx = live_first; ctx; ctx = ctx->live_next)
 	if (!ctx->lf->flag_sync && ctx->buf)
 	    report(NULL, LOG_WARNING, ~0, "log destination '%s' (%s): %zu bytes not written at exit%s%s", ctx->lf->name.txt, ctx->path,
 		   buffer_getlen(ctx->buf), ctx->drain_errno ? ": " : "", ctx->drain_errno ? strerror(ctx->drain_errno) : "");
-    }
 }
 
 struct log_item *parse_log_format(struct sym *, mem_t *);
