@@ -86,10 +86,10 @@ from .daemon import (
 from .mavis_stub import Stub
 from .tacacs import Closed, Connection, Packet, ProtocolError
 
-__all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "SOURCE", "SUPPRESSIONS", "Closed", "Connection", "Daemon",
-           "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "Syslog", "binary", "blocked_wchan",
-           "concurrently", "config", "cpu_bound_connection", "cpu_seconds", "detect", "dns", "elf_imports",
-           "epoll_missing", "features", "ipv6_available", "local_address", "mavis_stub", "needs_epoll",
+__all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "PARSE_ERROR_FIRST_LINE", "SOURCE", "SUPPRESSIONS", "Closed",
+           "Connection", "Daemon", "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "Syslog",
+           "binary", "blocked_wchan", "concurrently", "config", "cpu_bound_connection", "cpu_seconds", "detect", "dns",
+           "elf_imports", "epoll_missing", "features", "ipv6_available", "local_address", "mavis_stub", "needs_epoll",
            "needs_loopback_net", "needs_syslog", "needs_tcp_diag", "needs_udp_diag", "needs_unix_diag", "needs_wchan",
            "prefix", "radius", "run_in_namespace", "run_in_pid_namespace", "run_with_group_db", "sample", "sanitizers",
            "skip_without_namespace", "stop_in_epoll_wait", "syslog_outside", "system_user", "tacacs", "tls",
@@ -97,6 +97,9 @@ __all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "SOURCE", "SUPPRESSIONS", "Close
 
 # top of the source tree: the samples, the RADIUS dictionary
 SOURCE = daemon.TOP
+
+# the first line of the default MAVIS_PARSE_ERROR message (config.c), which the authentication log shows
+PARSE_ERROR_FIRST_LINE = "An error occurred while parsing your user profile. Please ask your TACACS+"
 
 # for a test that binds a 127.0.0.0/8 address other than 127.0.0.1
 needs_loopback_net = unittest.skipUnless(

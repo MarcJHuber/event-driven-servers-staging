@@ -3321,6 +3321,7 @@ static void do_radius_login(tac_session *session)
 	if (res != S_permit) {
 	    report(session, LOG_DEBUG, DEBUG_AUTHOR_FLAG, "user %s realm %s denied by ACL", session->username.txt, session->ctx->realm->name.txt);
 	    res = S_deny;
+	    hint = hint_denied_by_acl;
 	    resp = eval_log_format(session, session->ctx, NULL, li_denied_by_acl, io_now.tv_sec, NULL);
 	}
     }
@@ -3513,15 +3514,17 @@ static void do_radius_dacl(tac_session *session)
 	    goto fail;
 	memcpy(&nace, val, sizeof(uint32_t));
 	nace = ntohl(nace);
+	// the State of a page names an entry that the page did not send
+	if (nace >= rd->dacl->nace)
+	    goto fail;
     }
 
-    if (rad_attr_add_dacl(session, rd->dacl, &nace))
+    // packet.c rejects the reply after malformed backend data
+    if (session->bad_backend_data || rad_attr_add_dacl(session, rd->dacl, &nace))
 	goto fail;
-    report_auth(session, info, hint_succeeded, res);
-    if (nace == rd->dacl->nace)
-	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_ACCEPT, NULL);
-    else
-	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_CHALLENGE, NULL);
+    // an Access-Challenge sends the next page of the dACL
+    report_auth(session, info, hint_succeeded, S_permit);
+    rad_send_authen_reply(session, (nace == rd->dacl->nace) ? RADIUS_CODE_ACCESS_ACCEPT : RADIUS_CODE_ACCESS_CHALLENGE, NULL);
     return;
 
   fail:
