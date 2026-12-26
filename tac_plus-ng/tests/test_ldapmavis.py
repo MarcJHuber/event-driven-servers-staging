@@ -61,9 +61,6 @@ LDAP_PYTHON = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_ldap.py")
 # the interpreter of the "#!" line of the Python back-end
 PYTHON = "/usr/bin/python3" if os.access("/usr/bin/python3", os.X_OK) else shutil.which("python3") or "python3"
 START_TIMEOUT = 10.0
-SLAPD_START_ATTEMPTS = 3
-# the slapd log line when another socket has its port
-BIND_IN_USE = re.compile(rf"daemon: bind\(\d+\) failed errno={errno.EADDRINUSE} ")
 LDAP_OPT_X_TLS_PACKAGE = 0x6011  # from ldap.h
 LDAP_OPT_PROTOCOL_VERSION = 0x0011  # from ldap.h
 LDAP_OPT_NETWORK_TIMEOUT = 0x5005  # from ldap.h
@@ -781,24 +778,18 @@ class Slapd:
         """Start slapd; a restart keeps the port.
 
         port: a port that free_port() gave before, for a slapd that starts after its clients know the URL.
-        Without a port, another process can take the port of free_port() before slapd binds it: then start()
-        tries again on a new port, up to SLAPD_START_ATTEMPTS times.
         """
-        fixed = port or self.port
-        for _ in range(1 if fixed else SLAPD_START_ATTEMPTS):
-            self.port = fixed or free_port(self.addr)
-            offset = os.path.getsize(self.log) if os.path.exists(self.log) else 0
-            with open(self.log, "ab") as log:
-                # -d keeps slapd in the foreground; 256 logs the connections and operations
-                urls = self.url + "/" + (" " + self.ldapi_url if self.ldapi_dir else "")
-                self.proc = subprocess.Popen([SLAPD, "-d", "256", "-h", urls, "-f", self.conf],
-                                             stdout=log, stderr=log, stdin=subprocess.DEVNULL)
-            if self.started(offset):
-                return
-            self.end()
-            text = self.log_after(offset)
-            if not BIND_IN_USE.search(text):
-                break
+        self.port = port or self.port or free_port(self.addr)
+        offset = os.path.getsize(self.log) if os.path.exists(self.log) else 0
+        with open(self.log, "ab") as log:
+            # -d keeps slapd in the foreground; 256 logs the connections and operations
+            urls = self.url + "/" + (" " + self.ldapi_url if self.ldapi_dir else "")
+            self.proc = subprocess.Popen([SLAPD, "-d", "256", "-h", urls, "-f", self.conf],
+                                         stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+        if self.started(offset):
+            return
+        self.end()
+        text = self.log_after(offset)
         self.stop()
         raise AssertionError(f"slapd did not start on {self.url}:\n{text[-3000:]}")
 
@@ -4081,40 +4072,6 @@ class SlapdStart(unittest.TestCase):
                 self.assertEqual(s.connect_ex(os.path.join(slapd.ldapi_dir, "s")), 0)
 
 
-    def taken_port(self, listen):
-        """[port] and a patch of free_port() for Slapd: another socket binds the first port that it gives.
-
-        listen: that socket also listens, so it accepts the connections for the port.
-        """
-        taken = []
-
-        def free_port_taken(address, exclude=(), real=free_port):
-            port = real(address, exclude)
-            if not taken:
-                holder = socket.socket()
-                self.addCleanup(holder.close)
-                holder.bind((address, port))
-                if listen:
-                    holder.listen()
-                taken.append(port)
-            return port
-        return taken, unittest.mock.patch.object(sys.modules[__name__], "free_port", free_port_taken)
-
-    def test_start_takes_a_new_port_when_the_first_one_is_taken(self):
-        """Another socket binds the port of free_port() before slapd: start() starts slapd on a new port."""
-        for listen in (False, True):
-            with self.subTest(listen=listen):
-                directory = tempfile.mkdtemp(prefix="slapd-start-")
-                self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
-                taken, patch = self.taken_port(listen)
-                with patch:
-                    slapd = Slapd(directory)
-                    self.addCleanup(slapd.stop)
-                    slapd.start()
-                self.assertNotEqual(slapd.port, taken[0])
-                self.assertIsNone(slapd.proc.poll())
-                self.assertTrue(slapd.accepts())
-
     def test_start_on_a_given_port_fails_when_it_is_taken(self):
         """start(port) cannot change the port that the clients know: a taken port fails at once, with the slapd log."""
         directory = tempfile.mkdtemp(prefix="slapd-start-")
@@ -4124,27 +4081,41 @@ class SlapdStart(unittest.TestCase):
         slapd = Slapd(directory)
         self.addCleanup(slapd.stop)
         # the errno number, not the strerror() text: musl says "Address in use", glibc "Address already in use"
-        with self.assertRaisesRegex(AssertionError, r"slapd did not start(.|\n)*" + BIND_IN_USE.pattern):
+        with self.assertRaisesRegex(AssertionError, r"slapd did not start(.|\n)*daemon: bind\(\d+\) failed errno=%d "
+                                    % errno.EADDRINUSE):
             slapd.start(holder.getsockname()[1])
         self.assertEqual(slapd.port, holder.getsockname()[1])
 
-    def test_start_does_not_retry_other_failures(self):
-        """slapd that stops for another reason than a taken port: start() fails after one try, with the slapd log."""
+    def test_start_fails_at_once_when_another_socket_takes_its_port(self):
+        """Another socket binds the port of free_port() before slapd: start() fails after one start, with the slapd log."""
+        directory = tempfile.mkdtemp(prefix="slapd-start-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        ports = []
+
+        def free_port_taken(address, *args, real=free_port):
+            ports.append(real(address, *args))
+            holder = socket.socket()
+            self.addCleanup(holder.close)
+            holder.bind((address, ports[-1]))
+            return ports[-1]
+        with unittest.mock.patch.object(sys.modules[__name__], "free_port", free_port_taken):
+            slapd = Slapd(directory)
+            self.addCleanup(slapd.stop)
+            with self.assertRaisesRegex(AssertionError, r"slapd did not start(.|\n)*daemon: bind\(\d+\) failed errno=%d "
+                                        % errno.EADDRINUSE):
+                slapd.start()
+        self.assertEqual(ports, [slapd.port])
+
+    def test_start_failure_has_the_log(self):
+        """slapd that stops at its start: start() fails with the slapd log."""
         directory = tempfile.mkdtemp(prefix="slapd-start-")
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         slapd = Slapd(directory)
         self.addCleanup(slapd.stop)
         with open(slapd.conf, "a") as f:
             f.write("no-such-directive\n")
-        ports = []
-
-        def free_port_counted(address, exclude=(), real=free_port):
-            ports.append(real(address, exclude))
-            return ports[-1]
-        patch = unittest.mock.patch.object(sys.modules[__name__], "free_port", free_port_counted)
-        with patch, self.assertRaisesRegex(AssertionError, "slapd did not start(.|\n)*no-such-directive"):
+        with self.assertRaisesRegex(AssertionError, "slapd did not start(.|\n)*no-such-directive"):
             slapd.start()
-        self.assertEqual(len(ports), 1)
 
 
 class ListenerStop(unittest.TestCase):

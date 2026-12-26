@@ -290,7 +290,7 @@ class VrfListenerUnknownVrfAtTheStart(VrfTestCase):
                               spawnd="\tlisten { address = 10.10.10.1 port = 49 vrf = vrf-none }\n")
         self.assertIn("exited with code %d" % EX_TEMPFAIL, str(e.exception))
         d = self._scratch[-1]
-        self.assertEqual(set(d.exit_codes), {EX_TEMPFAIL})
+        self.assertEqual(d.exit_code, EX_TEMPFAIL)
         with open(d.stderr_path, errors="replace") as f:
             self.assertIn('listener [10.10.10.1]:49 is not bound and has no "bind retry delay". Exiting.\n', f.read())
 

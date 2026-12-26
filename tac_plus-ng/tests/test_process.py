@@ -832,7 +832,7 @@ if ctypes.CDLL(None, use_errno=True).epoll_ctl(ep, 2, fd, None):
 
 # LD_PRELOAD for spawnd (the process that the test started) or for its workers (FAIL_IN), after FAIL_AFTER calls and
 # FAIL_TIMES times (-1: each time): no epoll watch left (ENOSPC) for each listener, pipe, UDP socket or Unix datagram
-# socket with a path, or listen() fails; FAIL_CALLS gets the CLOCK_MONOTONIC time of each listen() call
+# socket with a path, or listen() fails; FAIL_CALLS gets the CLOCK_MONOTONIC time and the fd of each listen() call
 FAILING_CALLS = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -906,11 +906,11 @@ int listen(int fd, int backlog)
         real = (int (*)(int, int)) dlsym(RTLD_NEXT, "listen");
     if (active && !strcmp(getenv("FAIL"), "listen")) {
         struct timespec now;
-        char line[32];
+        char line[48];
         int log = open(getenv("FAIL_CALLS"), O_WRONLY | O_APPEND | O_CREAT, 0600);
         clock_gettime(CLOCK_MONOTONIC, &now);
         if (log > -1) {
-            if (write(log, line, snprintf(line, sizeof(line), "%lld.%09ld\n", (long long) now.tv_sec, now.tv_nsec)) < 0) {}
+            if (write(log, line, snprintf(line, sizeof(line), "%lld.%09ld %d\n", (long long) now.tv_sec, now.tv_nsec, fd)) < 0) {}
             close(log);
         }
         if (fail()) {
@@ -992,27 +992,27 @@ def epoll_del(pid, epfd, fd):
 class FailingCalls:
     """Starts the daemon with the FAILING_CALLS wrapper; the class sets SPAWND and EPOLL."""
 
-    def start_failing(self, what, after, listen=None, body=POLICY, where="spawnd", times=-1, stdin=subprocess.DEVNULL):
-        """The daemon, in which FAILING_CALLS fails what after the first calls; the file that gets a byte per failure."""
+    def start_failing(self, what, after, listen=None, body=POLICY, where="spawnd", times=-1, stdin=subprocess.DEVNULL,
+                      may_exit=False):
+        """The daemon, in which FAILING_CALLS fails what after the first calls; the file that gets a byte per failure.
+
+        may_exit: spawnd may exit at the start (the test checks the exit code).
+        """
         cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
         if not cc:
             raise unittest.SkipTest("no C compiler for the wrapper")
-        d = Daemon(body, name=self.id().split(".")[-1], spawnd=self.SPAWND, listen=listen)
+        d = Daemon(body, name=self.id().split(".")[-1], spawnd=self.SPAWND, listen=listen, stdin=stdin)
         lib = os.path.join(d.tmp, "failing_calls.so")
         count = os.path.join(d.tmp, "failing_calls")
         with open(lib[:-3] + ".c", "w") as f:
             f.write(FAILING_CALLS)
         subprocess.run([cc, "-shared", "-fPIC", "-o", lib, lib[:-3] + ".c", "-ldl"], check=True)
-        d.port = free_port(d.address)
-        for name in d.listen:
-            d.ports[name] = free_port(d.address, {d.port, *d.ports.values()})
-        d.write_config()
-        env = {**sanitizer_env(d.tmp), **self.EPOLL, "LD_PRELOAD": lib, "FAIL": what, "FAIL_IN": where,
-               "FAIL_AFTER": str(after), "FAIL_TIMES": str(times), "FAIL_PARENT": str(os.getpid()), "FAIL_COUNT": count, "FAIL_CALLS": count + ".calls"}
-        env["ASAN_OPTIONS"] += ":verify_asan_link_order=0"     # a gcc build: the wrapper comes before libasan
-        with open(d.stderr_path, "ab") as stderr:
-            d.proc = subprocess.Popen([binary(), "-f", d.cfg], stdin=stdin, stdout=stderr, stderr=stderr, env=env)
+        d.env.update(self.EPOLL, LD_PRELOAD=lib, FAIL=what, FAIL_IN=where, FAIL_AFTER=str(after), FAIL_TIMES=str(times),
+                     FAIL_PARENT=str(os.getpid()), FAIL_COUNT=count, FAIL_CALLS=count + ".calls",
+                     # a gcc build: the wrapper comes before libasan
+                     ASAN_OPTIONS=sanitizer_env(d.tmp)["ASAN_OPTIONS"] + ":verify_asan_link_order=0")
         self.track(d)
+        d.start(may_exit=may_exit)
         return d, count
 
     def track(self, d):
@@ -1027,9 +1027,9 @@ class FailingCalls:
             return 0
 
     def listen_calls(self, count):
-        """The CLOCK_MONOTONIC times of the listen() calls (FAIL = "listen")."""
+        """[(CLOCK_MONOTONIC time, fd)] of the listen() calls (FAIL = "listen")."""
         with open(count + ".calls") as f:
-            return [float(line) for line in f]
+            return [(float(t), int(fd)) for t, fd in (line.split() for line in f)]
 
 
 @unittest.skipUnless(LINUX, "the epoll set of spawnd is read through /proc")
@@ -1130,9 +1130,9 @@ class ListenerFailure(FailingCalls, DaemonTestCase):
         d = Daemon(POLICY, name=self.id().split(".")[-1], spawnd=self.SPAWND)
         pidfile = os.path.join(d.tmp, "spawnd.pid")
         d.spawnd += '\tpidfile = "%s"\n' % pidfile
-        d.port = free_port(d.address)
+        d.port = 0     # no port that another socket can take: the test uses only the listener from inetd
         d.write_config()
-        inetd = socket.create_server((d.address, free_port(d.address)))
+        inetd = socket.create_server((d.address, 0))
         self.addCleanup(inetd.close)
         with open(d.stderr_path, "ab") as stderr:
             d.proc = subprocess.Popen([binary(), "-f", d.cfg], stdin=inetd, stdout=stderr, stderr=stderr,
@@ -1167,14 +1167,6 @@ class ListenerFailure(FailingCalls, DaemonTestCase):
     def rebind_failing(self, listen=None, what="listener", times=-1):
         """A hangup on the last listener: the registration (or listen()) of each new listener fails."""
         d, count = self.start_failing(what, 1 + len(listen or {}), listen, times=times)
-        deadline = time.monotonic() + 5
-        while True:
-            try:
-                epoll_set(d.pid)
-                break
-            except DaemonError:     # no epoll set yet
-                self.assertLess(time.monotonic(), deadline, "spawnd has no epoll set")
-                select.select([], [], [], 0.02)
         self.check_listener(d)  # the worker runs: it holds no copy of the listener from the fork
         self.hang_up(d, *listener_fds(d.pid, d.ports["other"] if listen else d.port))
         return d, count
@@ -1215,7 +1207,7 @@ class ListenerFailure(FailingCalls, DaemonTestCase):
         with d.connect(listener="other") as t:
             self.assertEqual(t.pap("alice", "alicepw").status_name, "PASS")
         self.assertEqual(self.failures(count), 1)
-        calls = self.listen_calls(count)    # two listeners at the start, the failed call, the retry
+        calls = [t for t, _ in self.listen_calls(count)]    # two listeners at the start, the failed call, the retry
         self.assertGreaterEqual(len(calls), 4)
         self.assertGreaterEqual(calls[3] - calls[2], 0.9, "spawnd calls listen() again before the bind retry delay")
 
@@ -1223,16 +1215,18 @@ class ListenerFailure(FailingCalls, DaemonTestCase):
         """spawnd cannot bind the listener from inetd again: it exits, and inetd starts it again."""
         inetd = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(inetd.close)
-        d, count = self.start_failing("listen", 0, stdin=inetd)
+        d, count = self.start_failing("listen", 0, stdin=inetd, may_exit=True)
         try:
             self.assertEqual(d.proc.wait(5), EX_TEMPFAIL, d.stderr_tail())
         except subprocess.TimeoutExpired:
             self.fail("spawnd runs on with a listener from inetd that does not listen")
         self.assertEqual(self.failures(count), 1)
+        self.assertEqual([fd for _, fd in self.listen_calls(count)], [0], "not the listener from inetd")
 
     def test_termination_pipe_registration_fails(self):
         """spawnd cannot see SIGTERM without the pipe: it exits, and does not abort in io_invalid_e()."""
-        d, count = self.start_failing("pipe", 0)
+        # the first poll finds the failed watch after spawnd forks a worker, so the exit can come after start()
+        d, count = self.start_failing("pipe", 0, may_exit=True)
         try:
             self.assertEqual(d.proc.wait(5), os.EX_OSERR, d.stderr_tail())
         except subprocess.TimeoutExpired:
