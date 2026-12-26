@@ -677,11 +677,15 @@ static int query_mavis_mschap_login(tac_session *session, void (*f)(tac_session 
 
 static int query_mavis_mfa(tac_session *session, void (*f)(tac_session *))
 {
-    int res = !session->flag_mavis_mfa && session->user;
+    if (session->flag_mavis_mfa)
+	return 0;
     session->flag_mavis_mfa = 1;
-    if (res)
-	mavis_lookup(session, f, AV_V_TACTYPE_MFA, PW_LOGIN);
-    return res;
+    // only the answer to this request counts: no answer leaves S_unknown
+    session->mavisauth_res = S_unknown;
+    if (!session->user)
+	return 0;
+    mavis_lookup(session, f, AV_V_TACTYPE_MFA, PW_LOGIN);
+    return 1;
 }
 
 int query_mavis_info(tac_session *session, void (*f)(tac_session *), enum pw_ix pw_ix)
@@ -928,13 +932,30 @@ static int init_rad_mfa_eap(tac_session *session, enum token *res, char *info, e
 }
 #endif
 
+// only an ACK of the MFA request permits
+static enum token mfa_result(tac_session *session, enum hint_enum *hint)
+{
+    switch (session->mavisauth_res) {
+    case S_permit:
+	*hint = session->mfa_hint;
+	return S_permit;
+    case S_error:
+	*hint = hint_backend_error;
+	return S_error;
+    default:
+	*hint = hint_failed;
+	return S_deny;
+    }
+}
+
 static void do_mfa(tac_session *session)
 {
     if (query_mavis_mfa(session, do_mfa))
 	return;
 
-    enum token res = session->mavisauth_res;
-    report_auth(session, session->mfa_info, session->mfa_hint, res);
+    enum hint_enum hint;
+    enum token res = mfa_result(session, &hint);
+    report_auth(session, session->mfa_info, hint, res);
 
     // the saved message and data are for a PASS
     if (res != S_permit)
@@ -949,8 +970,9 @@ static void do_rad_mfa(tac_session *session)
     if (query_mavis_mfa(session, do_rad_mfa))
 	return;
 
-    enum token res = session->mavisauth_res;
-    report_auth(session, session->mfa_info, session->mfa_hint, res);
+    enum hint_enum hint;
+    enum token res = mfa_result(session, &hint);
+    report_auth(session, session->mfa_info, hint, res);
 
     rad_send_authen_reply(session, RAD_SYM_TO_CODE(res), res == S_permit ? session->mfa_msg : NULL);
 }
