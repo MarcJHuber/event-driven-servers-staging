@@ -1901,7 +1901,7 @@ static str_t *eval_log_format_tls_client_cert_verify(tac_session *session, struc
 static str_t *eval_log_format_tls_peer_cert_verify_code(tac_session *session __attribute__((unused)), struct context *ctx, struct logfile *lf
 							__attribute__((unused)))
 {
-    if (session && session->tls_data)
+    if (ctx->tls_data)
 	return &ctx->tls_data->tls_peer_cert_verify_code;
     return NULL;
 }
