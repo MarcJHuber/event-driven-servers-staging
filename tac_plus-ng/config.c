@@ -6207,11 +6207,10 @@ static void attr_add_single(tac_session *session, char ***v, int *i, char *attr,
     if (!*v) {
 	*v = mem_alloc(session->mem, 0x100 * sizeof(char *));
 	*i = 0;
-    }
-    if (*i < 256) {
-	char *a = autonumber_attr(session, attr, attr_len);
-	(*v)[(*i)++] = a ? a : mem_strndup(session->mem, (u_char *) attr, attr_len);
-    }
+    } else if (!(*i % 0x100))	// no limit here: author_args_fit() fails a reply with too many arguments
+	*v = mem_realloc(session->mem, *v, (*i + 0x100) * sizeof(char *));
+    char *a = autonumber_attr(session, attr, attr_len);
+    (*v)[(*i)++] = a ? a : mem_strndup(session->mem, (u_char *) attr, attr_len);
 }
 
 static void attr_add_multi(tac_session *session, char ***v, int *i, char *attr, size_t attr_len)
