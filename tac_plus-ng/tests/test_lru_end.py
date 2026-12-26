@@ -17,8 +17,8 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import LINUX, Closed, DaemonTestCase, Stub, features, tacacs
-from tactest.daemon import sigstop
+from tactest import LINUX, Closed, DaemonTestCase, Stub, features, needs_unix_diag, tacacs
+from tactest.daemon import sigstop, spawnd_queue
 from tactest.dns import ptr_reply
 
 PERMIT = """
@@ -27,11 +27,6 @@ PERMIT = """
 	}
 """
 LRU = "\tlast-recently-used limit = 1\n"
-
-
-def unix_receive_queue(pid):
-    out = subprocess.run(["ss", "-xpnH"], stdout=subprocess.PIPE, text=True, check=True).stdout
-    return sum(int(line.split()[2]) for line in out.splitlines() if "pid=%d," % pid in line)
 
 
 def tcp_receive_queue(port, peer_port):
@@ -43,7 +38,8 @@ def tcp_receive_queue(port, peer_port):
     raise AssertionError("no connection %d - %d in:\n%s" % (port, peer_port, out))
 
 
-@unittest.skipUnless(LINUX and shutil.which("ss"), "the worker from /proc, its queue from ss")
+@unittest.skipUnless(LINUX and shutil.which("ss"), "the worker from /proc, the TCP queues from ss")
+@needs_unix_diag
 class LruEnd(DaemonTestCase):
     CONFIG = None
 
@@ -68,9 +64,9 @@ class LruEnd(DaemonTestCase):
             c = self.d.connect()
             self.addCleanup(c.close)
             deadline = time.monotonic() + 5
-            while not unix_receive_queue(self.worker) and time.monotonic() < deadline:
+            while not spawnd_queue(self.d.pid, self.worker) and time.monotonic() < deadline:
                 time.sleep(0.01)
-            self.assertTrue(unix_receive_queue(self.worker), "spawnd did not pass the connection to the worker")
+            self.assertTrue(spawnd_queue(self.d.pid, self.worker), "spawnd did not pass the connection to the worker")
             event()
             if ready:
                 deadline = time.monotonic() + 10
@@ -197,13 +193,21 @@ class LruEnd(DaemonTestCase):
         time.sleep(0.3)
         self.assertEqual(self.d.read_log("accounting"), "")
         dns.sendto(ptr_reply(query, "nas.example.net"), peer)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
+        received, closed = b"", False
+        old.sock.settimeout(5)
+        while not closed:
             try:
-                if not old.sock.recv(65536):
-                    break
-            except OSError:
-                break
+                data = old.sock.recv(65536)
+            except ConnectionError:
+                data = b""
+            except socket.timeout:
+                self.fail("the connection stays open after its reply queue got full")
+            received += data
+            closed = not data
+        self.assertEqual(received, b"", "the ended connection sent its queued replies")
+        deadline = time.monotonic() + 5     # the event loop writes the asynchronous accounting log
+        while len(self.d.read_log("accounting").splitlines()) < 65 and time.monotonic() < deadline:
+            time.sleep(0.05)
         time.sleep(0.5)
         self.assertEqual(len(self.d.read_log("accounting").splitlines()), 65)
 

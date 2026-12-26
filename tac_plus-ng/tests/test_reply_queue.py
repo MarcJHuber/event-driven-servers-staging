@@ -27,7 +27,7 @@ import unittest
 from unittest import mock
 
 from tactest import LINUX, SOURCE, DaemonTestCase, needs_loopback_net, radius, tacacs
-from tactest.daemon import sigstop
+from tactest.daemon import sigstop, spawnd_queue, unix_diag_missing
 
 NETNS = "TACTEST_REPLY_QUEUE_NETNS"
 UNSHARE = ["unshare", "--user", "--net", "--map-root-user"]
@@ -67,12 +67,6 @@ NETWORK = 'ip link set lo up && echo "%s" > /proc/sys/net/ipv4/tcp_wmem && exec 
 AUTHOR_REPLY = 18       # bytes of an authorization reply without arguments: the header and 6
 
 
-def unix_receive_queue(pid):
-    """The bytes in the receive queues of the unix sockets of pid (its spawnd socket), from ss."""
-    out = subprocess.run(["ss", "-xpnH"], stdout=subprocess.PIPE, text=True, check=True).stdout
-    return sum(int(line.split()[2]) for line in out.splitlines() if "pid=%d," % pid in line)
-
-
 def tcp_queues(sport, dport):
     """(Send-Q of the TCP socket with local port sport and peer port dport, Recv-Q of its peer), from ss."""
     out = subprocess.run(["ss", "-tnH"], stdout=subprocess.PIPE, text=True, check=True).stdout
@@ -108,9 +102,11 @@ def namespace_problem():
     """Why no network namespace with small TCP buffers can be made here, or None."""
     if not LINUX:
         return "Linux only"
-    for tool in ("unshare", "ip", "ss"):     # ss: the queues in the LRU end test
+    for tool in ("unshare", "ip", "ss"):     # ss: the TCP queues in the LRU end test
         if not shutil.which(tool):
             return "no %s command" % tool
+    if unix_diag_missing():     # the spawnd queue in the LRU end test
+        return unix_diag_missing()
     p = subprocess.run(UNSHARE + ["sh", "-c", NETWORK, "sh", "true"], stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=30, check=False)
     if p.returncode:
@@ -257,9 +253,9 @@ class ReplyQueueLimit(DaemonTestCase):
             b = d.connect()
             self.addCleanup(b.close)
             deadline = time.monotonic() + TIMEOUT
-            while not unix_receive_queue(worker) and time.monotonic() < deadline:
+            while not spawnd_queue(d.pid, worker) and time.monotonic() < deadline:
                 time.sleep(0.01)
-            self.assertTrue(unix_receive_queue(worker), "spawnd did not pass the connection to the worker")
+            self.assertTrue(spawnd_queue(d.pid, worker), "spawnd did not pass the connection to the worker")
             # read until the send queue of the daemon's socket is empty: the socket gets ready for output
             before = 0
             deadline = time.monotonic() + 30
