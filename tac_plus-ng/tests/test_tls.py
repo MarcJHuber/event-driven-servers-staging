@@ -6993,3 +6993,26 @@ class TlsCrlBackendNoAnswerMavisDevice(TlsCrlBackendNoAnswer):
     """As TlsCrlBackendNoAnswer, for a device with mavis backend = yes: the certificate check still needs an answer."""
 
     DEVICES = DEVICES.replace('welcome banner = "certnas\\n"', 'welcome banner = "certnas\\n"\n\t\tmavis backend = yes')
+
+
+class TlsMavisDeviceNoClientCert(TlsTestCase):
+    """mavis backend = yes, a TLS client without a certificate: the HOST request after the handshake has no CERTDATA."""
+
+    LISTEN = {"tls": "tls = yes"}  # noqa: RUF012
+    BODY = Stub.module(childs=(1, 1)) + TLS_REALM + """
+	device ipnas {
+		address = 127.0.0.9
+		key = ipkey
+		tls.peer.cert.validation = none
+		mavis backend = yes
+	}
+""" + policy(devices=("ipnas", "localhost"))
+
+    def test_host_lookup_without_certificate(self):
+        stub = Stub(self.daemon)
+        stub.set(hosts={"127.0.0.9": "{ }"})
+        c = self.connect_tls(client=None, source="127.0.0.9")
+        self.assertTrue(c.pap("alice", "alicepw").ok)
+        reqs = stub.requests(type="HOST")
+        self.assertTrue(reqs)
+        self.assertEqual([r["certdata"] for r in reqs], [None] * len(reqs))

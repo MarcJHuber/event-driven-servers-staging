@@ -1086,11 +1086,10 @@ static void set_tls_data(av_ctx *avc, struct tls_data *tls_data)
 		continue;
 	    }
 	}
-	u--;		// trailing comma
-	*u = 0;
-
-	if (t[0])
+	if (u > t) {	// no CERTDATA without a field
+	    *--u = 0;	// trailing comma
 	    av_set(avc, AV_A_CERTDATA, t);
+	}
     }
 }
 #endif
