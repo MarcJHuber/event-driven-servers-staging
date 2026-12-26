@@ -4,6 +4,8 @@ import pytest
 
 from tactest import portspace  # the import of tactest enters the port space, before xdist starts a worker
 
+collect_ignore = ["collide"]    # the scenarios of test_portspace.py name their nodes; -p '*.py' must not collect them
+
 
 def pytest_report_header():
     if portspace.in_host_mode():

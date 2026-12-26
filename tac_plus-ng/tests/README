@@ -100,8 +100,19 @@ To examine the sockets of a run, enter its namespaces:
 
     nsenter --user --net --preserve-credentials -t <pid of a test process> ss -ltnup
 
-test_portspace.py checks the port space: the counter, the candidate
-numbers, the namespace, host mode, a failed enter() and the relay.
+test_portspace.py checks the port space. Its collision tests run real
+tests in an extra namespace, where another socket takes a port of the
+test (collide/). Each runs in a port space of its own (the test
+passes) and as a negative control in host mode: the test fails, or the
+other socket gets the connection or the datagram of the test. A test
+for a defect inside one run (TakenUdpPort) has no negative control.
+TACTEST_COLLIDE_BASE=<tests directory of another tree> also runs them
+on that tree. The rows expect the tree before the port space (the
+parent of the commit that added it); another tree can fail them for
+other reasons. The rows that check the port space itself
+(Independence, MaxDgramQlen, the relay rows) run only in a port space
+of their own. Mutex runs once: its enclosure has no user namespaces,
+so its runs select host mode.
 
 test_ldapmavis_ad.py tests the Active Directory code of the LDAP
 back-ends against a Samba AD DC in a Docker container. It needs Docker,
@@ -213,6 +224,8 @@ Layout
     configs/         complete configurations for "tac_plus-ng -P":
                      good-*.cfg must parse, bad-*.cfg must be rejected
     samba-dc/        the Samba AD DC container of test_ldapmavis_ad.py
+    collide/         the collision tests of test_portspace.py: the
+                     namespace, the plugin and the test nodes
     test_*.py        the tests, one file per topic
     test_tac_plus.py the tests of the older tac_plus daemon (tac_plus/)
 
