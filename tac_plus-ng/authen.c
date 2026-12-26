@@ -1837,6 +1837,9 @@ static void do_enable(tac_session *session)
 	authen_final(session, S_deny, info, hint_backend_error, eval_log_format(session, session->ctx, NULL, li_permission_denied, io_now.tv_sec, NULL), 0, NULL, 0);
 	return;
     }
+    // a back-end error is not "user not found" either, unless the device falls back (as in do_author())
+    if (unknown_user && session->ctx->host->authfallback != TRISTATE_YES && refuse_backend_error(session, session->mavisauth_res, info, hint_backend_error))
+	return;
 
     if (!session->enable)
 	cfg_get_enable(session, &session->enable);

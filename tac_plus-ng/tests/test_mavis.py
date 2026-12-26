@@ -187,6 +187,24 @@ class BackendFailedNotAscii(DaemonTestCase):
 		enable 15 = login
 		augmented-enable = permit
 	}
+	device enabledevice {
+		address = 127.0.0.93
+		key = tactest
+		enable 15 = clear devicepw
+	}
+	device enabledevicefallback {
+		address = 127.0.0.94
+		key = tactest
+		enable 15 = clear devicepw
+		authentication fallback = permit
+	}
+	# the default enable user acl, and demo
+	acl placeholder {
+		if (user =~ "^[$$]enab..?[$$]$$") permit
+		if (user =~ ^demo$$) permit
+		deny
+	}
+	enable user acl = placeholder
 """ + PERMIT
     BACKEND_FAILED = ("ERROR", "Authentication backend failure.")
 
@@ -233,6 +251,20 @@ class BackendFailedNotAscii(DaemonTestCase):
         self.backend_error("AUTH")
         r = self.connect(source="127.0.0.92").enable("alice old", user="$enable$")
         self.assertEqual(self.answer(r), self.BACKEND_FAILED, r)
+
+    def test_enable_with_the_device_password(self):
+        """An ERROR to INFO is not "user not found": the enable password of the device applies only with the fallback."""
+        self.backend_error("INFO")
+        self.assertEqual(self.answer(self.connect(source="127.0.0.93").enable("devicepw", user="alice")), self.BACKEND_FAILED)
+        self.assertEqual(self.connect(source="127.0.0.94").enable("devicepw", user="alice").status_name, "PASS")
+
+    def test_enable_without_a_user_name(self):
+        """An ERROR to the INFO for the empty or a placeholder user name: there is no user to find, the enable password of the device decides."""
+        self.stub.set(result={"INFO": "ERROR"})
+        before = self.stub.count(type="INFO")
+        self.assertEqual(self.connect(source="127.0.0.93").enable("devicepw").status_name, "PASS")
+        self.assertEqual(self.connect(source="127.0.0.93").enable("devicepw", user="demo").status_name, "PASS")
+        self.assertEqual([(e["user"], e["result"]) for e in self.stub.requests(type="INFO")[before:]], [("", "ERROR"), ("demo", "ERROR")])
 
 
 AUGMENTED_ENABLE = Stub.module(childs=(1, 1)) + BACKEND + """
