@@ -528,8 +528,8 @@ class ExecContext(TacPlusTestCase):
     def has_context(self, c, port):
         return c.author("alice", ["service=shell", "cmd=check"], port=port).ok
 
-    def stop(self, c, port):
-        r = c.acct("alice", ["task_id=1", "service=exec"], flags=ACCT_FLAG_STOP, port=port)
+    def stop(self, c, port, args=("task_id=1", "service=exec")):
+        r = c.acct("alice", list(args), flags=ACCT_FLAG_STOP, port=port)
         self.assertEqual(r.status_name, "SUCCESS", r)
 
     def test_a_stop_for_a_port_without_a_context(self):
@@ -550,6 +550,18 @@ class ExecContext(TacPlusTestCase):
             self.assertTrue(c.author("alice", ["service=shell", "cmd=setctx"], port="tty1").ok)
             self.assertTrue(c.author("alice", ["service=shell", "cmd=clearctx"], port="tty2").ok)
             self.assertFalse(self.has_context(c, "tty2"))
+            self.assertTrue(self.has_context(c, "tty1"))
+            self.assertTrue(c.author("alice", ["service=shell", "cmd=clearctx"], port="tty1").ok)
+            self.assertFalse(self.has_context(c, "tty1"))
+
+    def test_service_exec_before_other_arguments(self):
+        """The arguments of a packet have no NUL between them: service=exec is found by its length."""
+        with self.connect(single_connect=True) as c:
+            self.assertTrue(c.author("alice", ["service=shell", "cmd=setctx"], port="tty1").ok)
+            self.stop(c, "tty1", ("service=exectra", "task_id=1"))
+            self.assertTrue(self.has_context(c, "tty1"))
+            self.stop(c, "tty1", ("service=exec", "task_id=1"))
+            self.assertFalse(self.has_context(c, "tty1"))
 
 
 class ModuleScriptOnMalformedList(TacPlusTestCase):
