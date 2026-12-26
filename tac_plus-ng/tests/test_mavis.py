@@ -51,9 +51,9 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, Syslog, concurrently, config, crypto, detect,
-                     features, needs_loopback_net, needs_syslog, prefix, run_in_pid_namespace, run_with_group_db,
-                     syslog_outside, tacacs)
+from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, Syslog, concurrently, config, cpu_bound_connection,
+                     cpu_seconds, crypto, detect, features, needs_loopback_net, needs_syslog, prefix, run_in_pid_namespace,
+                     run_with_group_db, syslog_outside, tacacs)
 from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers, scratch_dir
 from test_radius import DICTIONARY, NAS, SECRET
 from test_radius_callcheck import MAB_USER, mab
@@ -7362,9 +7362,11 @@ class ScriptNesting(DaemonTestCase):
     CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT
 
     def author(self, profile):
+        """A profile of 1 to 3 MB takes up to 2 s of CPU time in an ASan build: under load, the reply takes longer."""
         Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": profile}, "alice": {"password": "pw"}})
         with self.connect() as other:
-            r = self.connect().author("bob", ["service=shell", "cmd="])
+            with cpu_bound_connection(self.daemon) as c:
+                r = c.author("bob", ["service=shell", "cmd="])
             self.assertEqual(other.pap("alice", "pw").status_name, "PASS")
         return r.status_name, r.args
 
@@ -8221,13 +8223,6 @@ class AttributePastLastInLibrary(unittest.TestCase):
         self.lib.av_char_to_array(self.ac, ctypes.create_string_buffer(b"56 x\n"), None)
         self.assertEqual(self.cb.value, b"a\rb")
         self.assertIsNone(self.lib.av_get(self.ac, 56))
-
-
-def cpu_seconds(pid):
-    """utime + stime of a process (Linux)."""
-    with open("/proc/%d/stat" % pid) as f:
-        fields = f.read().rsplit(")", 1)[1].split()
-    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
 
 class Children(DaemonTestCase):
