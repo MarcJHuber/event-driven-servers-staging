@@ -1861,9 +1861,10 @@ static void do_enable(tac_session *session)
     if (refuse_error_password(session, info, session->enable))
 	return;
 
-    if (session->enable && session->enable_getuser && (session->enable->type == S_permit))
+    if (session->enable && session->enable_getuser && (session->enable->type == S_permit)) {
 	res = S_permit;
-    else {
+	hint = hint_permitted;
+    } else {
 	if (session->user && session->enable && (session->enable->type == S_login)) {
 	    session->authfn = do_enable_login;
 	    session->flag_mavis_auth = 0;
