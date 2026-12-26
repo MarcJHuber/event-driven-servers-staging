@@ -10,7 +10,7 @@ import time
 import unittest
 
 from tactest import DaemonTestCase
-from tactest.daemon import TCP_LISTEN, children, free_port, tcp_fds
+from tactest.daemon import TCP_LISTEN, children, free_port, proc_stat, tcp_fds
 from test_radius import NAS, SECRET
 from test_radius import POLICY as RADIUS_POLICY
 
@@ -77,6 +77,17 @@ def relay_pid():
     raise AssertionError("no relay among the children of %d" % controller)
 
 
+def ended(pid, start):
+    """True after each thread of pid exited: a leader in state Z can have threads that still hold the fds."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):     # the controller reaped it
+        return True
+    # state, num_threads (0 while the controller reaps it), starttime
+    return int(fields[19]) != start or (fields[0] in ("Z", "X") and int(fields[17]) <= 1)
+
+
 @unittest.skipUnless(os.environ.get("TACTEST_COLLIDE_DC"), "only in a relay scenario")
 class Relay(unittest.TestCase):
     def assert_refused(self):
@@ -118,18 +129,12 @@ class Relay(unittest.TestCase):
         with socket.create_connection(dc(), timeout=5):
             pass
         pid = relay_pid()
+        start = proc_stat(pid)[2]
         os.kill(pid, signal.SIGKILL)
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            try:
-                with open("/proc/%d/stat" % pid) as f:
-                    if f.read().rsplit(")", 1)[1].split()[0] == "Z":
-                        break
-            except FileNotFoundError:   # the controller reaped it
-                break
+        while not ended(pid, start):
+            self.assertLess(time.monotonic(), deadline, "relay %d is alive 5 s after SIGKILL" % pid)
             time.sleep(0.01)
-        else:
-            raise AssertionError("relay %d is alive 5 s after SIGKILL" % pid)
         status("killed", pid)
 
     def test_d_refused_after_the_relay(self):
