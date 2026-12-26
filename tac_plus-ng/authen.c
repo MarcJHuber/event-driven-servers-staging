@@ -1970,6 +1970,7 @@ static int mschap_nthash(char *password, u_char nt_hash[MSCHAP_NT_HASH_LEN])
     MD4Init(&context);
     MD4Update(&context, (u_char *) buf, buf_len);
     MD4Final(nt_hash, &context);
+    memwipe(buf, buf_len);
     free(buf);
     return 0;
 }

@@ -12,7 +12,7 @@ import sys
 import time
 import unittest
 
-from tactest import LINUX, DaemonTestCase, Stub, needs_loopback_net, tacacs
+from tactest import LINUX, DaemonTestCase, Stub, features, needs_loopback_net, tacacs
 from test_mavis_refused_answer import BACKEND, Peer, built
 from test_radius import DICTIONARY, SECRET
 
@@ -27,8 +27,8 @@ DEBUG_ACL = 1 << 9
 
 
 def copies(pid, *passwords):
-    """[(password, address)] for each copy of the last 16 bytes of a password in the writable memory of pid."""
-    needles = {p[-16:].encode(): p for p in passwords}
+    """[(password, address)] for each copy of the last 16 bytes of a password (str or bytes) in the writable memory of pid."""
+    needles = {(p if isinstance(p, bytes) else p.encode())[-16:]: p for p in passwords}
     pattern = re.compile(b"|".join(re.escape(n) for n in needles))
     found = []
     with open("/proc/%d/maps" % pid) as f:
@@ -132,6 +132,30 @@ class LocalUser(PasswordCopiesCase):
                 c.close()
                 self.assertEqual(r.code_name, "Access-Reject", r)
         self.assert_no_copies()
+
+
+@unittest.skipUnless("crypto" in features(), "MS-CHAP needs WITH_CRYPTO")
+class MsChapUser(PasswordCopiesCase):
+    """The configuration has the MS-CHAP password in clear text, so the scan looks for its UTF-16LE form only."""
+
+    CONFIG = """
+	user carol { password ms-chap = clear %s }
+	user dave { password ms-chap = clear "%s\\377" }
+	ruleset { rule { script { permit } } }
+""" % (PASSWORD, NEW_PASSWORD)
+
+    def test_nt_hash(self):
+        """mschap_nthash() converts the password to UTF-16LE for MD4."""
+        for version in (1, 2):
+            with self.subTest(version=version), self.connect() as c:
+                self.assertEqual(c.mschap("carol", PASSWORD, version=version).status_name, "PASS")
+        self.assert_no_copies(passwords=(PASSWORD.encode("utf-16-le"),))
+
+    def test_nt_hash_of_a_password_that_is_not_utf8(self):
+        """utf8_to_utf16le() stops at the byte 0xFF after it converted the start of the password."""
+        with self.connect() as c:
+            self.assertEqual(c.mschap("dave", NEW_PASSWORD).status_name, "FAIL")
+        self.assert_no_copies(passwords=(NEW_PASSWORD.encode("utf-16-le"),))
 
 
 class MavisUser(PasswordCopiesCase):
