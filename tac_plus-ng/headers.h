@@ -741,6 +741,7 @@ struct tac_session {
 	    char *mfa_msg;
 	};
     };
+#ifdef WITH_SSL
     struct {
 	u_char state[EAP_STATE_LEN];	// the eap_session can end while MAVIS answers: look it up again
 	size_t state_len;
@@ -748,6 +749,7 @@ struct tac_session {
 	char *identity;
 	size_t identity_len;
     } eap;
+#endif
     struct {
 	BISTATE(nac_addr_valid);
 	BISTATE(flag_mavis_info);
