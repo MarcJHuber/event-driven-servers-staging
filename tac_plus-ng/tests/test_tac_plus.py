@@ -837,8 +837,13 @@ class RewriteUserError(TacPlusTestCase):
 
     def setUp(self):
         super().setUp()
-        Stub(self.daemon).set(users={"cust1-alice": {"password": "pw", "profile": self.PROFILE},
-                                     "bob\udcff": {"password": "pw", "profile": self.PROFILE}})
+        self.stub = Stub(self.daemon)
+        self.stub.set(users={"cust1-alice": {"password": "pw", "profile": self.PROFILE},
+                             "bob\udcff": {"password": "pw", "profile": self.PROFILE}})
+
+    def tearDown(self):
+        self.assertEqual(self.stub.requests(user="bob\udcff"), [], "the backend got the name that the profile did not map")
+        super().tearDown()
 
     def test_login_fails(self):
         self.assertEqual(self.connect(source="127.0.0.62").pap("alice", "pw").status_name, "PASS")
@@ -847,6 +852,14 @@ class RewriteUserError(TacPlusTestCase):
     def test_authorization_fails(self):
         c = self.connect(source="127.0.0.62")
         self.assertEqual(c.author("alice", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        c = self.connect(source="127.0.0.62")
+        self.assertEqual(c.author(b"bob\xff", ["service=shell", "cmd="]).status_name, "FAIL")
+
+    def test_backend_error_is_no_reply(self):
+        """The backend does not get the request, so its ERROR cannot become the reply."""
+        self.stub.set(users={"cust1-alice": {"password": "pw", "profile": self.PROFILE},
+                             "bob\udcff": {"password": "pw", "profile": self.PROFILE}}, result={"bob\udcff": "ERROR"})
+        self.assertEqual(self.connect(source="127.0.0.62").pap(b"bob\xff", "pw").status_name, "FAIL")
         c = self.connect(source="127.0.0.62")
         self.assertEqual(c.author(b"bob\xff", ["service=shell", "cmd="]).status_name, "FAIL")
 
