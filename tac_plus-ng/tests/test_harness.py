@@ -896,7 +896,20 @@ class EpollProbe(unittest.TestCase):
     """epoll_missing() reads the imports of the daemon and of libmavis.so."""
 
     def test_imports_of_an_elf_file(self):
-        self.assertIn("malloc", tactest.elf_imports(os.path.join(daemon.prefix(), "lib", "libmavis.so")))
+        (lib,) = tactest.libmavis_files()
+        self.assertIn("malloc", tactest.elf_imports(lib))
+
+    def test_library_in_lib64(self):
+        """configure --libarchdir=<prefix>/lib64, as in test_build.py: the probe reads libmavis.so there."""
+        expected = tactest.epoll_missing()
+        (lib,) = tactest.libmavis_files()
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("sbin", "lib64"):
+                os.mkdir(os.path.join(tmp, name))
+            os.symlink(daemon.binary(), os.path.join(tmp, "sbin", "tac_plus-ng"))
+            os.symlink(lib, os.path.join(tmp, "lib64", "libmavis.so"))
+            with mock.patch.dict(os.environ, TACTEST_PREFIX=tmp):
+                self.assertEqual(tactest.epoll_missing(), expected)
 
     def test_epoll_wait_that_is_no_import(self):
         """The bytes "epoll_wait" in the binary, as in the syscall hooks of a sanitizer runtime: no epoll."""

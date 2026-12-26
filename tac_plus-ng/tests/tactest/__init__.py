@@ -44,6 +44,7 @@ Environment:
 
 import fcntl
 import functools
+import glob
 import os
 import platform
 import pwd
@@ -241,13 +242,18 @@ def elf_imports(path):
     return names
 
 
+def libmavis_files():
+    """The libmavis.so files of the test prefix: configure --libarchdir can put them in each directory of it."""
+    return glob.glob(os.path.join(daemon.prefix(), "**", "libmavis.so"), recursive=True)
+
+
 def epoll_missing():
     """Why the daemon has no epoll (IO_POLL_MECHANISM=4 would abort it), or None."""
     if not LINUX:
         return "epoll is Linux only"
-    files = [daemon.binary(), os.path.join(daemon.prefix(), "lib", "libmavis.so")]     # the event loop is in libmavis
+    files = [daemon.binary(), *libmavis_files()]     # the event loop is in libmavis
     # an import: a sanitizer runtime in the binary defines epoll_wait() and has other names that end with it
-    if any(os.path.exists(path) and "epoll_wait" in elf_imports(path) for path in files):
+    if any("epoll_wait" in elf_imports(path) for path in files):
         return None
     return "tac_plus-ng was built without epoll (configure --without-epoll)"
 
