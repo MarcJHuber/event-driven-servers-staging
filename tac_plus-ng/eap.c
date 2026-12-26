@@ -930,7 +930,6 @@ static void eap_identity_authorize(tac_session *session, struct eap_session *es,
     session->eap.identity_len = strlen(session->eap.identity);
     str_set(&session->username, mem_strdup(session->mem, session->eap.identity), 0);
     if (!session->username.txt) {
-	free(session->eap.identity);
 	report(session, LOG_ERR, ~0, "EAP: out of memory storing client identity");
 	es->flags |= EAP_F_FAILED;
 	eap_send_failure(session, es, identifier);
@@ -964,7 +963,6 @@ void eap_identity_authorize_final(tac_session *session)
 	   it; fail closed like the other encoding failures. */
 	report(session, LOG_WARNING, ~0,
 	       "EAP: Access-Accept has no room for an authorization attribute");
-	free(session->eap.identity);
 	free(es->profile_attrs);
 	es->profile_attrs = NULL;
 	es->profile_attrs_len = 0;
@@ -987,7 +985,6 @@ void eap_identity_authorize_final(tac_session *session)
 	       instead of sending an Accept without it. */
 	    report(session, LOG_WARNING, ~0,
 		   "EAP: Access-Accept has no room for User-Name");
-	    free(session->eap.identity);
 	    free(es->profile_attrs);
 	    es->profile_attrs = NULL;
 	    es->profile_attrs_len = 0;
@@ -1003,7 +1000,6 @@ void eap_identity_authorize_final(tac_session *session)
 	       closed instead of sending the first Accept. */
 	    report(session, LOG_WARNING, ~0,
 		   "EAP: out of memory caching Access-Accept profile attributes");
-	    free(session->eap.identity);
 	    free(es->profile_attrs);
 	    es->profile_attrs = NULL;
 	    es->profile_attrs_len = 0;
@@ -1018,7 +1014,6 @@ void eap_identity_authorize_final(tac_session *session)
 	    /* The profile AVPs must not ride on the Access-Reject: drop them
 	       from both the reply buffer and the replay cache, and start the
 	       failure reply from an empty attribute buffer. */
-	    free(session->eap.identity);
 	    free(es->profile_attrs);
 	    es->profile_attrs = NULL;
 	    es->profile_attrs_len = 0;
@@ -1029,12 +1024,10 @@ void eap_identity_authorize_final(tac_session *session)
 	    return;
 	}
 #endif
-	free(session->eap.identity);
 	eap_send_success(session, es, identifier);
 	return;
     }
 
-    free(session->eap.identity);
     rad_strip_eap_reply(session, RADIUS_CODE_ACCESS_REJECT);
     /* RFC 2865 5.44 lists Vendor-Specific as 0 in an Access-Reject. Drop
        the profile AVPs from this reply and free any snapshot, so neither
