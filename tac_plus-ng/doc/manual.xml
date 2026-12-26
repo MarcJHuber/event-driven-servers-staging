@@ -2147,6 +2147,14 @@ enable user acl = custom_enable_acl</screen>
                 mavis</literal>.</para>
           </listitem>
           <listitem>
+            <para>
+              <literal>crl backend = mavis</literal>
+            </para>
+            <para>Send peer or client certificate data to the MAVIS backend for validation.
+                This is standard for peers and clients handled by MAVIS, and this option enables it
+                for locally configured devices and users, too.</para>
+          </listitem>
+          <listitem>
             <para><literal>mavis module</literal><emphasis>module</emphasis><literal> { </literal> ...
                 <literal>}</literal></para>
             <para>Load MAVIS module <emphasis>module</emphasis>. See the
