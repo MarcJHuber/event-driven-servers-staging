@@ -2,7 +2,7 @@ spawnd
 
 Marc Huber
 
-   $Id: a9d2f66c92896f8cb0e14e520faddafe8a02981a $
+   $Id: b03286f4df120cbe9a0053c22513f293e756635e $
      __________________________________________________________
 
    Table of Contents
@@ -88,6 +88,36 @@ spawnd [ -b | -f ] [ -p pidfile-name ] [ -P ] [ -d level ] configuration
    like background = yes in the configuration does, but with
    higher precedence). Likewise, -f keeps the daemon from forking
    to the background.
+
+   At its start, spawnd exits with status 75 (EX_TEMPFAIL) if it
+   cannot bind a listener that has no bind retry delay. This
+   applies to a failed bind(2) or listen(2) call and to a VRF that
+   spawnd cannot set. spawnd exits before it starts a server
+   process. A listener with a bind retry delay does not cause an
+   exit: spawnd starts and tries the listener again. To start
+   without a listener whose address can be missing at start, give
+   that listener a bind retry delay. In the background, spawnd
+   binds its listeners after it forks, so the exit status does not
+   get to the command that started it. Syslog gets the error.
+
+   After a SIGHUP, the new image does not exit for a listener that
+   it cannot bind. It keeps the listeners of the old image and
+   runs on without the new listener. If the listener has a bind
+   retry delay, the new image tries it again. If the new image has
+   listeners, but none is bound and none has a bind retry delay,
+   it exits with status 75.
+
+   In the foreground, spawnd writes a line to standard error for
+   each listener whose bind(2) or listen(2) call fails at its
+   start, for example bind to [127.0.0.1]:49 failed: Address
+   already in use or listen on [127.0.0.1]:49 failed: Address
+   already in use. At the first start, before it exits, it also
+   writes listener [127.0.0.1]:49 is not bound and has no "bind
+   retry delay". Exiting. The new image after a SIGHUP writes the
+   failed calls too. spawnd does not write these lines in the
+   background or when it runs from inetd (inetd gives the listener
+   as standard error too). The retries of bind retry delay write
+   no line.
 
    The -p pidfile-name option is equivalent to the pidfile =
    pidfile-name configuration directive.
