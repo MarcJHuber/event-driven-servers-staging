@@ -1668,12 +1668,13 @@ class SigtermDuringRestart(DaemonTestCase):
 class SigtermBeforeExecv(DaemonTestCase):
     """SIGTERM to a new worker before execv(): the worker ends, and the master keeps running.
 
-    The new worker has the SIGTERM handler of the master until execv(). The namespace maps no group 54321, so setgid()
-    fails: the worker logs before execv() and waits in syslog() while the test does not read /dev/log.
+    The new worker has the SIGTERM handler of the master until execv(). The working directory does not exist, so
+    chdir() fails: the worker logs before execv() and waits in syslog() while the test does not read /dev/log.
     """
 
     CONFIG = None
-    SPAWND = "\tspawn { instances min = 1 instances max = 2 users min = 1 users max = 1 groupid = 54321 }\n"
+    SPAWND = ("\tspawn { instances min = 1 instances max = 2 users min = 1 users max = 1"
+              " working directory = /nonexistent-tactest }\n")
 
     @staticmethod
     def in_syslog(pid):
@@ -1718,6 +1719,23 @@ class SigtermBeforeExecv(DaemonTestCase):
                 pass
             self.assertLess(time.monotonic(), deadline, "no login after SIGTERM to a worker\n" + d.stderr_tail())
             select.select([], [], [], 0.1)
+
+
+class WorkingDirectory(DaemonTestCase):
+    """spawnd "working directory = <dir>": the worker starts in that directory."""
+
+    CONFIG = None
+
+    @unittest.skipUnless(LINUX, "reads the directory of the worker from /proc")
+    def test_worker_directory(self):
+        work = tempfile.mkdtemp(prefix="tactest-cwd-")
+        self.addCleanup(os.rmdir, work)
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n")
+        # after a login, the worker runs its own program
+        with self.connect(daemon=d) as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        (worker,) = d.workers()
+        self.assertEqual(os.readlink(f"/proc/{worker}/cwd"), os.path.realpath(work))
 
 
 class DoneMessagesWaitForSpawnd:

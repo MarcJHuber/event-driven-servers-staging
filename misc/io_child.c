@@ -10,6 +10,7 @@
 #include "misc/sysconf.h"
 
 #include <unistd.h>
+#include <grp.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -157,4 +158,76 @@ void io_child_closefrom(int lowfd)
 	max = (long) rlim.rlim_max;
     for (long fd = lowfd; fd < max; fd++)
 	close((int) fd);
+}
+
+#ifdef __linux__
+// all three ids, or a failure: without a capability, setgid() and setuid() change only the effective id
+static int set_gid(gid_t id)
+{
+    return setresgid(id, id, id);
+}
+
+static int set_uid(uid_t id)
+{
+    return setresuid(id, id, id);
+}
+#else
+#define set_gid setgid
+#define set_uid setuid
+#endif
+
+// EPERM or EINVAL (an id not in the user namespace) at the first change, not as root: the process keeps its ids
+static int set_ids_failed(int first)
+{
+    return (first && (errno == EPERM || errno == EINVAL) && geteuid()) ? 1 : -1;
+}
+
+// For a child before exec: all ids to uid and gid (0: not set). With a user id, the groups end empty, except on the keep path (1).
+int io_child_set_ids(uid_t uid, gid_t gid)
+{
+    // a reserved id, never a target: setresgid() and setresuid() read -1 as "no change"
+    if (uid == (uid_t) -1 || gid == (gid_t) -1) {
+	errno = EINVAL;
+	return -1;
+    }
+    if (!uid && !gid)
+	return 0;
+    // with a user id, the group id 0 (for example of root) must not stay, also not on the keep path
+    if (uid && !gid && (!getgid() || !getegid())) {
+	errno = EINVAL;
+	return -1;
+    }
+    // equal ids are no reason to skip a call: in a user namespace, each unmapped id shows as one fallback id
+    int groups = uid ? getgroups(0, NULL) : 0;
+    if (groups < 0)
+	return -1;
+    uid_t euid = geteuid();
+    // an ftpd worker can have the effective user id of a session
+    if (!getuid() && euid && seteuid(0))
+	return -1;
+    int first = 1;
+    if (groups) {
+	if (setgroups(0, NULL))
+	    return set_ids_failed(first);
+	first = 0;
+    }
+    if (gid) {
+	if (set_gid(gid))
+	    return set_ids_failed(first);
+	first = 0;
+	// the real and the effective id must both change
+	if (getgid() != gid || getegid() != gid) {
+	    errno = EPERM;
+	    return -1;
+	}
+    }
+    if (!uid)
+	return (geteuid() != euid && seteuid(euid)) ? -1 : 0;
+    if (set_uid(uid))
+	return set_ids_failed(first);
+    if (getuid() != uid || geteuid() != uid) {
+	errno = EPERM;
+	return -1;
+    }
+    return 0;
 }
