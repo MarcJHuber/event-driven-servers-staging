@@ -5910,6 +5910,21 @@ class EapTlsClientLogVariables(EapTlsTestCase):
             self.assertIn("cn=cert-user verify= code=", f.read())
 
 
+class EapTlsMavisHostPermit(EapTlsTestCase):
+    """A device script that permits is no user lookup: a user that only MAVIS knows still gets an INFO request."""
+
+    POLICY = ("\tradius.access log = authentication\n" + Stub.module(childs=(1, 1))
+              + eap_policy(users="", device="\t\tscript { permit }\n") + "\tuser backend = mavis\n")
+
+    def test_backend_user_after_a_host_permit(self):
+        stub = Stub(self.daemon)
+        stub.set(users=EAP_MAVIS_USERS)
+        cert = self.ca.issue("mavis-user", "/CN=mavis-user")
+        _, reply = EapTlsPeer(self.radius("radsecret"), self.ca, "mavis-user", cert=cert).handshake_reply()
+        self.assertEqual(reply.code_name, "Access-Accept")
+        self.assertEqual([r["type"] for r in stub.requests()], ["INFO"])
+
+
 class DemoCA:
     """The root of the shipped sample/democa CA, with the context() interface of tactest.tls.CA."""
 

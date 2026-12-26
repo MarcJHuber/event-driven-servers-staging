@@ -1048,7 +1048,9 @@ void eap_authorize(tac_session *session)
     enum token mavis_res = session->mavisauth_res;	// the INFO answer: FAIL (S_deny) and ERROR (S_error) end the login
     session->mavisauth_res = lookup_and_set_user(session);
 
-    if (session->mavisauth_res == S_unknown && query_mavis_info_eap(session, eap_authorize, PW_LOGIN))
+    // a host permit without a user is no user lookup; no INFO after a host deny or a host error
+    if ((session->mavisauth_res == S_unknown || (session->mavisauth_res == S_permit && !session->user))
+	&& query_mavis_info_eap(session, eap_authorize, PW_LOGIN))
 	return;
 
     if (mavis_res == S_deny || mavis_res == S_error) {
