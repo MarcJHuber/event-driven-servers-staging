@@ -940,9 +940,11 @@ static void eap_identity_authorize(tac_session *session, struct eap_session *es,
     eap_authorize(session);
 }
 
-void eap_identity_authorize_final(tac_session *session, struct eap_session *es,
-				  u_char identifier)
+void eap_identity_authorize_final(tac_session *session)
 {
+    struct eap_session *es = session->eap.session;
+    u_char identifier  = session->eap.identifier;
+
     if (session->mavisauth_res == S_permit && session->radius_data && session->radius_data->attr_dropped) {
 	/* The profile wanted an authorization attribute that does not fit
 	   the EAP Access-Accept. Do not send an Accept that silently drops

@@ -979,7 +979,7 @@ size_t rad_strip_user_name(tac_session *);
 size_t rad_eap_effective_payload_len(tac_session *, u_char);
 int rad_eap_reply_room(tac_session *, u_char, size_t, size_t, size_t *);
 int rad_eap_reply_fits(tac_session *, u_char, size_t, size_t);
-void eap_identity_authorize_final(tac_session *session, struct eap_session *es, u_char identifier);
+void eap_identity_authorize_final(tac_session *session);
 #endif
 
 int tac_exit(int) __attribute__((noreturn));
