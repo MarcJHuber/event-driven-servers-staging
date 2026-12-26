@@ -155,7 +155,7 @@ static tac_pak *new_rad_pak(tac_session *session, u_char code)
 	*ma++ = RADIUS_A_MESSAGE_AUTHENTICATOR;
 	*ma++ = RADIUS_MA_RESERVE;
 	struct iovec iov = {.iov_base = &pak->pak.rad,.iov_len = len };
-	hmac_md5v(ma, 16, session->ctx->key->key, session->ctx->key->len, &iov, 1);
+	hmac_md5v(ma, 16, session->radius_data->key->key, session->radius_data->key->len, &iov, 1);
 	memset(pak->pak.rad.authenticator, 0, 16);
     }
 
@@ -458,7 +458,7 @@ static void set_response_authenticator(tac_session *session, rad_pak_hdr *pak)
 	{.iov_base = pak, 4 },
 	{.iov_base = session->radius_data->pak_in->authenticator,.iov_len = 16 },
 	{.iov_base = RADIUS_DATA(pak),.iov_len = RADIUS_DATA_LEN(pak) },
-	{.iov_base = session->ctx->key->key,.iov_len = session->ctx->key->len }
+	{.iov_base = session->radius_data->key->key,.iov_len = session->radius_data->key->len }
     };
     md5v(pak->authenticator, MD5_LEN, iov, 4);
 }
@@ -1668,6 +1668,7 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_
 
 static void rad_set_fields(tac_session *session)
 {
+    session->radius_data->key = session->ctx->key;
     session->radius_data->device_dns_name = session->ctx->device_dns_name;
     session->radius_data->device_addr_ascii = session->ctx->device_addr_ascii;
     rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_USER_NAME, S_string_keyword, &session->username.txt, &session->username.len);

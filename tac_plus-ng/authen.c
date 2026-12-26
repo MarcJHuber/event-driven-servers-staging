@@ -2935,7 +2935,7 @@ static void encrypt_mppe_key(tac_session *session, u_char *plain, size_t plain_l
 
     // b(1) = MD5(Secret + Request-Authenticator + Salt)
     struct iovec iov[3] = {
-	{.iov_base = (void *) session->ctx->key->key,.iov_len = session->ctx->key->len },
+	{.iov_base = (void *) session->radius_data->key->key,.iov_len = session->radius_data->key->len },
 	{.iov_base = (void *) session->radius_data->pak_in->authenticator,.iov_len = 16 },
 	{.iov_base = salt_be,.iov_len = 2 }
     };
@@ -3005,7 +3005,7 @@ int rad_add_mppe_key(tac_session *session, const u_char *key, size_t key_len, u_
     u_char *data, *plain;
     uint16_t salt;
 
-    if (!session->ctx->key || !key_len || key_len > 255 || attr_len > 255 ||
+    if (!rd->key || !key_len || key_len > 255 || attr_len > 255 ||
 	rd->data_len + attr_len + rad_ma_reserve(session) > RADIUS_MAX_ATTRIBUTES)
 	return 0;
 
@@ -3306,7 +3306,7 @@ static void do_radius_login(tac_session *session)
 	resp = session->user_msg.txt;
 
 #ifdef WITH_CRYPTO
-    if (rd->type == S_mschap && session->mschap.version == 2 && res == S_permit && session->ctx->key && nt_hash_set) {
+    if (rd->type == S_mschap && session->mschap.version == 2 && res == S_permit && rd->key && nt_hash_set) {
 	size_t data_len = session->radius_data->data_len;
 	u_char *data = session->radius_data->data + data_len;
 	u_char *data_end = session->radius_data->data + sizeof(session->radius_data->data);
@@ -3414,7 +3414,7 @@ static void do_radius_login(tac_session *session)
 	    // Encryption (RFC 2548 style, 32 byte payload)
 	    u_char digest[MD5_LEN];
 	    struct iovec iov[2] = {
-		{.iov_base = (void *) session->ctx->key->key,.iov_len = session->ctx->key->len },
+		{.iov_base = (void *) session->radius_data->key->key,.iov_len = session->radius_data->key->len },
 		{.iov_base = (void *) session->radius_data->pak_in->authenticator,.iov_len = 16 }
 	    };
 	    md5v(digest, MD5_LEN, iov, 2);

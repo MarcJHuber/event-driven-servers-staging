@@ -567,6 +567,7 @@ struct radius_data {
     struct rad_dacl *dacl;
     rad_pak_hdr *pak_in;
     size_t pak_in_len;
+    struct tac_key *key;	/* the key that verified pak_in; ctx->key can change while the session waits */
     size_t data_len;
     int attr_dropped;	/* an authorization attribute did not fit an EAP reply */
     int message_authenticator_seen;

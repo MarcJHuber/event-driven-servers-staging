@@ -2478,6 +2478,94 @@ class MessageAuthenticatorKeyChange(DaemonTestCase):
         self.assertEqual([sent[sock] for sock in answered], [], "answered an Accounting-Request with two keys")
 
 
+@needs_loopback_net
+class KeyChangeWhileWaiting(DaemonTestCase):
+    """A request with the second radius.key comes on the connection while a request with the first key waits.
+
+    The waiting request used the key of the later request (ctx->key) for its
+    User-Password and for the Response Authenticator, Message-Authenticator
+    and MS-MPPE keys of its reply, so the NAS could not verify the reply.
+    """
+
+    CONFIG = None
+
+    def start(self, users, backend):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + backend + MessageAuthenticatorKeyChange.CONFIG, udp=True)
+        stub = Stub(d)
+        stub.set(users=users, hold=1)
+        return d, stub
+
+    def wait_and_change_key(self, d, stub, user, req):
+        """Send req with SECRET, wait until MAVIS holds it, then get an Access-Accept for alice with SECOND_SECRET."""
+        c = self.radius(SECRET, daemon=d, source=NAS, tcp=True)
+        c.send_raw(req.encode(SECRET, message_authenticator=True))
+        deadline = time.monotonic() + 10.0
+        while not stub.count(user=user):
+            self.assertLess(time.monotonic(), deadline, "the MAVIS stub got no request for %s" % user)
+            select.select([], [], [], 0.05)
+        c.secret = SECOND_SECRET.encode()
+        alice = radius.Packet(radius.ACCESS_REQUEST, identifier=2)     # another session: (code, identifier) differs
+        alice.attributes = [(radius.USER_NAME, b"alice"),
+                            (radius.USER_PASSWORD, radius.encrypt_password("alicepw", SECOND_SECRET, alice.authenticator))]
+        r = c.exchange(alice, message_authenticator=True)
+        self.assertEqual((r.code_name, r.message_authenticator), ("Access-Accept", True))
+        stub.release(1)
+        raw = c.recv_raw()
+        reply = radius.Packet.decode(raw)
+        self.assertEqual(reply.identifier, req.identifier, reply)
+        self.assertEqual(reply.authenticator, hashlib.md5(raw[:4] + req.authenticator + raw[20:] + SECRET.encode()).digest(),
+                         "the Response Authenticator does not use the key of the request")
+        self.assertIs(radius.reply_message_authenticator(raw, req.authenticator, SECRET), True,
+                      "the Message-Authenticator does not use the key of the request")
+        return reply
+
+    def test_pap_reply(self):
+        d, stub = self.start({"carol": {"password": "carolpw"}},
+                             "\tuser backend = mavis\n\tlogin backend = mavis\n\tpap backend = mavis\n")
+        req = radius.Packet(radius.ACCESS_REQUEST, identifier=1)
+        req.attributes = [(radius.USER_NAME, b"carol"),
+                          (radius.USER_PASSWORD, radius.encrypt_password("carolpw", SECRET, req.authenticator))]
+        self.assertEqual(self.wait_and_change_key(d, stub, "carol", req).code_name, "Access-Accept")
+
+    @unittest.skipUnless("ares" in features(), "the reverse lookup needs a build with c-ares")
+    def test_pap_password_after_the_reverse_lookup(self):
+        """Both requests wait for a DNS server that does not answer; the first one reads its User-Password after the second one came."""
+        dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        dns.bind(("127.0.0.1", 0))
+        self.addCleanup(dns.close)
+        d = self.start_daemon('\tdns servers = "127.0.0.1:%d"\n\tdns reverse-lookup = yes\n\tdns timeout = 1\n'
+                              % dns.getsockname()[1] + MessageAuthenticatorKeyChange.CONFIG, udp=True)
+        c = self.radius(SECRET, daemon=d, source=NAS, tcp=True)
+        sent = {}
+        for identifier, secret in ((1, SECRET), (2, SECOND_SECRET)):
+            req = radius.Packet(radius.ACCESS_REQUEST, identifier=identifier)
+            req.attributes = [(radius.USER_NAME, b"alice"), (31, b"192.0.2.7"),     # Calling-Station-Id: a reverse lookup of the session
+                              (radius.USER_PASSWORD, radius.encrypt_password("alicepw", secret, req.authenticator))]
+            c.send_raw(req.encode(secret, message_authenticator=True))
+            sent[identifier] = (req, secret)
+        for _ in range(len(sent)):
+            raw = c.recv_raw()
+            reply = radius.Packet.decode(raw)
+            req, secret = sent.pop(reply.identifier)
+            self.assertEqual(reply.authenticator, hashlib.md5(raw[:4] + req.authenticator + raw[20:] + secret.encode()).digest(),
+                             "the Response Authenticator does not use the key of request %d" % req.identifier)
+            self.assertEqual(reply.code_name, "Access-Accept", (req.identifier, reply))
+
+    @unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
+    def test_mschapv2_mppe_keys(self):
+        from test_eap import mppe_decrypt   # test_eap imports test_radius (through test_report_escape)
+        # the INFO answer gives the MS-CHAP password: the daemon checks the response itself
+        d, stub = self.start({"dave": {"profile": "{ password ms-chap = clear davepw }"}}, "\tms-chap backend = mavis\n")
+        req = mschapv2_request("dave", "davepw")
+        req.identifier = 1
+        reply = self.wait_and_change_key(d, stub, "dave", req)
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+        for attribute in (MS_MPPE_SEND_KEY, MS_MPPE_RECV_KEY):
+            (value,) = microsoft_values(reply, attribute)
+            key, _ = mppe_decrypt(value, SECRET.encode(), req.authenticator)
+            self.assertEqual(len(key), 16, attribute)
+
+
 @unittest.skipUnless("openssl3" in features(), "the OpenSSL configuration that removes MD5 needs OpenSSL 3")
 @needs_loopback_net
 class MessageAuthenticatorWithoutMd5FromOpenssl(DaemonTestCase):

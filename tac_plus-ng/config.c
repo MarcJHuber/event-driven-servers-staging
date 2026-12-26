@@ -1775,7 +1775,7 @@ int rad_get_password(tac_session *session, char **val, size_t *val_len)
     while (p < e) {
 	if (p[0] == RADIUS_A_USER_PASSWORD) {
 	    res = 1;
-	    struct tac_key *key = session->ctx->key;
+	    struct tac_key *key = session->radius_data->key;
 	    char *pass = mem_alloc(session->mem, p[1] - 1);
 	    do {
 		u_char digest[MD5_LEN];
