@@ -5884,6 +5884,32 @@ class EapTlsMavisPending(EapTlsTestCase):
         self.assertEqual(self.replies(c, 3), ["Access-Accept"])
 
 
+EAP_CLIENT_LOG_POLICY = """
+\tlog clientlog {
+\t\tdestination = "$tmp/client.log"
+\t\tradius.access format = "cn=$${tls.client.cn} verify=$${tls.client.cert.verify} code=$${tls.client.cert.verify.code}\\n"
+\t}
+\tradius.access log = clientlog
+""" + eap_policy(users=EAP_USERS)
+
+
+class EapTlsClientLogVariables(EapTlsTestCase):
+    """${tls.client.*} log variables read the EAP session data, also over RADIUS/UDP (no connection TLS data)."""
+
+    POLICY = EAP_CLIENT_LOG_POLICY
+
+    def test_client_variables_over_udp(self):
+        peer = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=self.client_cert)
+        peer.handshake()
+        self.assertEqual(peer.last_reply.code_name, "Access-Accept")
+        path = os.path.join(self.daemon.tmp, "client.log")
+        deadline = time.monotonic() + 5
+        while not (os.path.exists(path) and os.path.getsize(path)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        with open(path) as f:
+            self.assertIn("cn=cert-user verify= code=", f.read())
+
+
 class DemoCA:
     """The root of the shipped sample/democa CA, with the context() interface of tactest.tls.CA."""
 
