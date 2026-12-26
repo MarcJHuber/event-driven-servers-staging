@@ -48,6 +48,8 @@
  *       moves the text of "short-write-log" (seconds) to "monotonic-offset": the deadline of the drain is over
  *   enospc-log: the next write() to a regular file named connection.log fails with ENOSPC; the hook removes
  *       "enospc-log"
+ *   slow-write-log: while it exists, each write() of more than 10 bytes to a regular file named connection.log or
+ *       connection2.log writes 10 bytes and then waits 300 ms
  *   pause-report: the next text with "not written at exit" on stderr creates "report-paused" and waits up to 60 s
  *       for "report-go" (stdio does not call write() through the PLT: the hook takes the fprintf() family; it reads
  *       the text only while "drain-poll" exists)
@@ -265,8 +267,8 @@ static int cache_tmp_file(int fd)
 	&& (suffix == 32 || suffix == 8) && strspn(dash + 1, hex) == suffix;
 }
 
-// A regular file named connection.log; no snprintf(): write() calls it in signal handlers
-static int connection_log(int fd)
+// A regular file whose name ends with suffix; no snprintf(): write() calls it in signal handlers
+static int log_file(int fd, const char *suffix)
 {
     struct stat st;
     char link[32] = "/proc/self/fd/", digits[16], target[4096];
@@ -278,8 +280,13 @@ static int connection_log(int fd)
     while (n)
 	link[i++] = digits[--n];
     link[i] = 0;
-    ssize_t len = readlink(link, target, sizeof(target) - 1);
-    return len > 15 && !memcmp(target + len - 15, "/connection.log", 15);
+    ssize_t len = readlink(link, target, sizeof(target) - 1), n_suffix = (ssize_t) strlen(suffix);
+    return len > n_suffix && !memcmp(target + len - n_suffix, suffix, (size_t) n_suffix);
+}
+
+static int connection_log(int fd)
+{
+    return log_file(fd, "/connection.log");
 }
 
 ssize_t write(int fd, const void *buf, size_t len)
@@ -315,6 +322,20 @@ ssize_t write(int fd, const void *buf, size_t len)
 		errno = e;
 		return result;
 	    }
+	}
+    }
+    if (*write_dir && len > 10 && (connection_log(fd) || log_file(fd, "/connection2.log"))) {
+	char path[4096];
+	strcpy(path, write_dir);
+	strcat(path, "/slow-write-log");
+	if (!access(path, F_OK)) {
+	    errno = caller_errno;
+	    ssize_t result = real_write(fd, buf, 10);
+	    int e = errno;
+	    struct timespec wait = {.tv_nsec = 300000000 };
+	    nanosleep(&wait, NULL);
+	    errno = e;
+	    return result;
 	}
     }
     if (*write_dir) {

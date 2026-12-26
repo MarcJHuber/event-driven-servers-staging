@@ -625,6 +625,36 @@ class ExitDeadline(ExitBase):
     def test_no_write_after_the_deadline_after_a_stop_of_25_days(self):
         self.no_write_after_the_deadline(2147584)     # the seconds times 1000 do not fit into 32 bits
 
+    def test_each_destination_gets_a_write_in_each_pass_and_a_file_keeps_its_lock(self):
+        # each write to the two files takes 10 bytes and 300 ms: neither file takes its CONN-STOP before the deadline
+        d, worker = self.two_files()
+        start = {name: self.read_log(d, name + ".log") for name in ("connection", "connection2")}
+        d.hook.arm("slow-write-log")
+        d.hook.arm("pause-report")
+        self.stop_spawnd(d)
+        paused = d.hook.path("report-paused")
+        unlock = struct.pack("hhqqi", fcntl.F_UNLCK, os.SEEK_SET, 0, 0, 0)
+        # another writer of connection.log: it adds "X\n" each time that it gets the lock, until the first loss report
+        with open(os.path.join(d.tmp, "connection.log"), "a") as f:
+            while not os.path.exists(paused) and alive(worker):
+                if take_lock(f):
+                    f.write("X\n")
+                    f.flush()
+                    fcntl.fcntl(f, F_OFD_SETLK, unlock)
+                time.sleep(0.005)
+            self.assertTrue(os.path.exists(paused), "no loss report")
+            self.assertTrue(take_lock(f), "the worker holds the file lock while it reports")
+            fcntl.fcntl(f, F_OFD_SETLK, unlock)
+        d.hook.arm("report-go")
+        err = self.exited(d, worker, BOUND + 8)
+        for name in ("connection", "connection2"):
+            log = self.read_log(d, name + ".log")
+            m = re.fullmatch(r"(?:X\n)*([^X]*)(?:X\n)*", log[len(start[name]):])
+            self.assertIsNotNone(m, "another process wrote between two writes of the drain:\n" + log)
+            self.assertGreaterEqual(len(m.group(1)), 10, "no write of the drain to %s.log:\n%s" % (name, log))
+            self.assertRegex(err, TIMEOUT_REPORT % (name, re.escape(os.path.join(d.tmp, name + ".log"))))
+        self.assertEqual(err.count(LOST), 2, err)
+
     @unittest.skipUnless(os.path.exists("/dev/full"), "no /dev/full")
     def test_a_blocked_report_does_not_hold_back_a_write(self):
         # the first destination fails (/dev/full); the hook holds its report until the test lets it go
