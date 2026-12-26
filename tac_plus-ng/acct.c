@@ -57,10 +57,46 @@
 */
 
 #include "headers.h"
+#include "misc/mymd5.h"
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
 static void do_acct(tac_session *);
+
+struct correlation_id {
+    u_char digest[MD5_LEN];
+#define CORRELATION_ID_BYTES 4
+    char id[CORRELATION_ID_BYTES * 2 + 1];
+};
+
+static int compare_correlation_id(const void *a, const void *b)
+{
+    return memcmp(((struct correlation_id *)a)->digest, ((struct correlation_id *)b)->digest, MD5_LEN);
+}
+
+static void init_correlation(struct context *ctx)
+{
+    ctx->correlation_ids = RB_tree_new(compare_correlation_id, free);
+    mem_add_free(ctx->mem, free_config_tree, ctx->correlation_ids);
+}
+
+static void calc_correlation_hash(tac_session *session, u_char digest[MD5_LEN], int with_timestamp)
+{
+    struct iovec iov[4];
+    int iov_size = 3;
+    iov[0].iov_base = session->username.txt;
+    iov[0].iov_len = session->username.len;
+    iov[1].iov_base = session->port.txt;
+    iov[1].iov_len = session->port.len;
+    iov[2].iov_base = session->nac_addr_ascii.txt;
+    iov[2].iov_len = session->nac_addr_ascii.len;
+    if (with_timestamp) {
+        iov[3].iov_base = &io_now;
+	iov[3].iov_len = sizeof(io_now);
+	iov_size++;
+    }
+    md5v(digest, MD5_LEN, iov, iov_size);
+}
 
 #define STATICSTR(A,B) \
 static str_t acct_type_ ## A = { .txt = #A, .len = sizeof(#A) - 1 }; \
