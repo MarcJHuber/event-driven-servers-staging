@@ -48,6 +48,8 @@
  *       moves the text of "short-write-log" (seconds) to "monotonic-offset": the deadline of the drain is over
  *   enospc-log: the next write() to a regular file named connection.log fails with ENOSPC; the hook removes
  *       "enospc-log"
+ *   again-log: the next write() of more than 10 bytes to a regular file named connection.log writes 10 bytes and
+ *       creates "again-next"; the next write() to that file after it fails with EAGAIN and removes "again-next"
  *   slow-write-log: while it exists, each write() of more than 10 bytes to a regular file named connection.log or
  *       connection2.log writes 10 bytes and then waits 300 ms
  *   pause-report: the next text with "not written at exit" on stderr creates "report-paused" and waits up to 60 s
@@ -305,6 +307,22 @@ ssize_t write(int fd, const void *buf, size_t len)
 	if (!unlink(path)) {
 	    errno = ENOSPC;
 	    return -1;
+	}
+	strcpy(path, write_dir);
+	strcat(path, "/again-next");
+	if (!unlink(path)) {
+	    errno = EAGAIN;
+	    return -1;
+	}
+	strcpy(path, write_dir);
+	strcat(path, "/again-log");
+	if (len > 10 && !unlink(path)) {
+	    errno = caller_errno;
+	    ssize_t result = real_write(fd, buf, 10);
+	    int e = errno;
+	    create(write_dir, "again-next", "", 0);
+	    errno = e;
+	    return result;
 	}
 	strcpy(path, write_dir);
 	strcat(path, "/short-write-log");

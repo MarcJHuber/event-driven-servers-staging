@@ -675,6 +675,21 @@ class ExitDeadline(ExitBase):
             self.assertTrue(same, "the records of the two destinations are mixed:\n" + start + written)
         self.assertEqual(err.count(LOST), 2, err)
 
+    def test_second_destination_of_a_file_waits_while_the_first_has_bytes(self):
+        # the first CONN-STOP write takes 10 bytes, the next one gets EAGAIN: the file lock is free between them
+        d, worker = self.idle_udp_contexts(1, extra=log_config(FILE, name="connection2"), wait_written=False)
+        self.assertTrue(wait_for(lambda: len(records(self.read_log(d), "CONN-START")) == 2, 3), self.read_log(d))
+        d.hook.arm("again-log")
+        self.stop_spawnd(d)
+        err = self.exited(d, worker, BOUND + 8)
+        self.assertFalse(os.path.exists(d.hook.path("again-log")), "the hook did not shorten a write")
+        self.assertFalse(os.path.exists(d.hook.path("again-next")), "the hook did not fail a write with EAGAIN")
+        self.assertNotIn(LOST, err)
+        log = self.read_log(d)
+        self.assertEqual(len(log.split("\n")) - 1, 4, log)
+        self.check_lines(log)
+        self.assertEqual(records(log, "CONN-STOP"), records(log, "CONN-START"), log)
+
     @unittest.skipUnless(os.path.exists("/dev/full"), "no /dev/full")
     def test_a_blocked_report_does_not_hold_back_a_write(self):
         # the first destination fails (/dev/full); the hook holds its report until the test lets it go
