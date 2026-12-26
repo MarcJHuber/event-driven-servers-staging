@@ -1010,14 +1010,27 @@ static enum token check_access(tac_session *session, struct pwdat *pwdat, char *
 }
 
 #ifdef WITH_SSL
+// crl backend = mavis: the EAP-TLS client sent a certificate, so the back-end must approve it
+static int eap_crl_check_due(tac_session *session)
+{
+    return (session->ctx->realm->mavis_crl == TRISTATE_YES) && tls_data_has_cert(session->tls_data);
+}
+
 static int query_mavis_info_eap(tac_session *session, void (*f)(tac_session *), enum pw_ix pw_ix)
 {
-    const char *tactype = session->user ? AV_V_TACTYPE_CRL : AV_V_TACTYPE_INFO;
-    int res = !session->flag_mavis_info && (!session->user || (session->user && !session->user->dynamic && (session->ctx->realm->mavis_crl == TRISTATE_YES)));
-    session->flag_mavis_info = 1;
-    if (res)
-	mavis_lookup(session, f, tactype, pw_ix);
-    return res;
+    // the user lookup of a user that only the back-end knows
+    if (!session->user && !session->flag_mavis_info) {
+	session->flag_mavis_info = 1;
+	mavis_lookup(session, f, AV_V_TACTYPE_INFO, pw_ix);
+	return 1;
+    }
+    // crl backend = mavis: one CRL request checks the certificate of the user, after the INFO request
+    if (session->user && eap_crl_check_due(session) && (session->cert_check == CERT_CHECK_NONE)) {
+	session->cert_check = CERT_CHECK_SENT;
+	mavis_lookup(session, f, AV_V_TACTYPE_CRL, pw_ix);
+	return 1;
+    }
+    return 0;
 }
 
 static void do_rad_mfa_eap(tac_session *session)
@@ -1045,20 +1058,23 @@ void eap_authorize(tac_session *session)
     char *info = "radius eap-tls login";
     enum hint_enum hint = hint_nosuchuser;
 
-    enum token mavis_res = session->mavisauth_res;	// the INFO answer: FAIL (S_deny) and ERROR (S_error) end the login
-    session->mavisauth_res = lookup_and_set_user(session);
-
-    // a host permit without a user is no user lookup; no INFO after a host deny or a host error
-    if ((session->mavisauth_res == S_unknown || (session->mavisauth_res == S_permit && !session->user))
-	&& query_mavis_info_eap(session, eap_authorize, PW_LOGIN))
-	return;
-
-    if (mavis_res == S_deny || mavis_res == S_error) {
+    enum token mavis_res = session->mavisauth_res;	// the last answer: FAIL (S_deny) and ERROR (S_error) end the login
+    // a CRL request that ended without an answer (a timeout, no module, the user filter) does not pass
+    if (session->cert_check == CERT_CHECK_SENT)
+	session->cert_check = CERT_CHECK_FAILED;
+    // a failed answer ends the login before a new request: a later answer or a cached user does not change it
+    if (mavis_res == S_deny || mavis_res == S_error || session->cert_check == CERT_CHECK_FAILED) {
 	hint = (mavis_res == S_error) ? hint_backend_error : hint_failed;
 	report_auth(session, info, hint, S_deny);
 	session->mavisauth_res = S_deny;
 	goto done;
     }
+
+    session->mavisauth_res = lookup_and_set_user(session);
+
+    // S_permit: a configured or cached user, or a host permit without a user; no request after a host deny or a host error
+    if ((session->mavisauth_res == S_unknown || session->mavisauth_res == S_permit) && query_mavis_info_eap(session, eap_authorize, PW_LOGIN))
+	return;
 
     if (session->mavisauth_res != S_permit) {
 	/* A host-script deny is already logged by lookup_and_set_user().
@@ -1127,6 +1143,14 @@ void eap_authorize(tac_session *session)
 	goto done;
     default:
 	break;
+    }
+
+    // crl backend = mavis: only an OK answer to the CRL request lets the certificate pass
+    if (eap_crl_check_due(session) && (session->cert_check != CERT_CHECK_OK)) {
+	hint = hint_failed;
+	report_auth(session, info, hint, S_deny);
+	session->mavisauth_res = S_deny;
+	goto done;
     }
 
     /* EAP-TLS has no password */

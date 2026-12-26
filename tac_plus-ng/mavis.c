@@ -229,7 +229,8 @@ static void mavis_switch(tac_session *session, av_ctx *avc, int result)
 	const char *type = session->mavis_data->mavistype;
 	int keep_avc = session->user && session->user->avc
 	    && (!strcmp(type, AV_V_TACTYPE_MSCHAP) || !strcmp(type, AV_V_TACTYPE_CHAP) || !strcmp(type, AV_V_TACTYPE_MFA));
-	if (session->user && !malformed && !keep && !keep_avc) {
+	// a CRL answer has no user data
+	if (session->user && !malformed && !keep && !keep_avc && strcmp(type, AV_V_TACTYPE_CRL)) {
 	    if (session->user->avc)
 		av_free(session->user->avc);
 	    session->user->avc = avc;
@@ -570,6 +571,25 @@ static void dump_av_pairs(tac_session *session, av_ctx *avc, char *what)
     }
 }
 
+// a back-end ERROR starts the failure period (authentication fallback)
+static void mavis_backend_failed(tac_session *session, tac_realm *r)
+{
+    if (session->ctx->realm->backend_failure_file) {
+	if (utime(session->ctx->realm->backend_failure_file, NULL)) {
+	    int fd = open(session->ctx->realm->backend_failure_file, O_WRONLY | O_CREAT | O_EXCL, 0644);
+	    if (fd > -1)
+		close(fd);
+	}
+    }
+    r->last_backend_failure = io_now.tv_sec;
+}
+
+// the answer to a CRL request: only OK to a sent request gives CERT_CHECK_OK (result NULL: no valid answer)
+static void mavis_cert_check_answer(enum cert_check *state, const char *result)
+{
+    *state = (*state == CERT_CHECK_SENT && result && !strcmp(result, AV_V_RESULT_OK)) ? CERT_CHECK_OK : CERT_CHECK_FAILED;
+}
+
 static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 {
     char *t, *result = NULL;
@@ -600,6 +620,18 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     int is_mfa = !strcmp(type, AV_V_TACTYPE_MFA);
     int is_mab = !strcmp(type, AV_V_TACTYPE_MAB);
     int is_crl = !strcmp(type, AV_V_TACTYPE_CRL);
+    // crl backend = mavis: only an OK answer to the CRL request approves the certificate; the answer does not change the user
+    if (is_crl) {
+	mavis_cert_check_answer(&session->cert_check, result);
+	session->mavis_latency = timediff(&session->mavis_data->start);
+	report(session, LOG_INFO_MAVIS, ~0, "certificate check for user %s: %s [%lu ms]", session->username.txt, result ? result : "no result",
+	       session->mavis_latency);
+	if (result && !strcmp(result, AV_V_RESULT_ERROR)) {
+	    session->mavisauth_res = S_error;	// the log hint of eap_authorize()
+	    mavis_backend_failed(session, r);
+	}
+	return;
+    }
     // only an ACK permits an AUTH request: a cached hash of another login type must not decide it
     if (is_auth)
 	session->mavisauth_res = S_deny;
@@ -620,7 +652,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     int reply_inactive = 0;
     int made_user = 0;
     if (result && !strcmp(result, AV_V_RESULT_OK)) {
-	if (is_mfa || is_crl)
+	if (is_mfa)
 	    session->mavisauth_res = S_permit;
 
 	tac_user *u = session->is_callcheck ? lookup_endpoint(session) : lookup_user(session);
@@ -798,7 +830,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	    session->password_expiry = (time_t) strtol(t, NULL, 10);
 
 	// a CHAP, MS-CHAP or MFA reply for a kept user only confirms the response
-	if (u->dynamic && (made_user || !(is_chap || is_mschap || is_mfa || is_crl))) {
+	if (u->dynamic && (made_user || !(is_chap || is_mschap || is_mfa))) {
 	    // "mavis authcache" keeps the password of an AUTH or CHPW answer with PASSWORD_ONESHOT
 	    int oneshot = av_get(avc, AV_A_PASSWORD_ONESHOT) && !((is_auth || is_chpw) && r->mavis_noauthcache == TRISTATE_NO);
 	    u->passwd_oneshot = (r->mavis_noauthcache == TRISTATE_YES) || oneshot || session->passwd_oneshot || mustchange;
@@ -845,14 +877,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	}
     } else if (result && !strcmp(result, AV_V_RESULT_ERROR)) {
 	session->mavisauth_res = S_error;
-	if (session->ctx->realm->backend_failure_file) {
-	    if (utime(session->ctx->realm->backend_failure_file, NULL)) {
-		int fd = open(session->ctx->realm->backend_failure_file, O_WRONLY | O_CREAT | O_EXCL, 0644);
-		if (fd > -1)
-		    close(fd);
-	    }
-	}
-	r->last_backend_failure = io_now.tv_sec;
+	mavis_backend_failed(session, r);
 	tac_user *u = lookup_user(session);
 	if (u && u->fallback_only) {
 	    report(session, LOG_DEBUG, DEBUG_AUTHEN_FLAG, "Entering emergency mode");
@@ -1126,15 +1151,23 @@ static void mavis_ctx_lookup_final(struct context *ctx, av_ctx *avc)
     char *t, *result = NULL;
     tac_session session = {.ctx = ctx };
     dump_av_pairs(&session, avc, "<<< received host");
-    ctx->mavis_result = S_deny;
     const char *type = ctx->mavis_data->mavistype;
-    int is_host = !strcmp(type, AV_V_TACTYPE_HOST);
-    if ((t = av_get(avc, AV_A_TYPE)) && !strcmp(t, AV_V_TYPE_TACPLUS) &&		//
+    int valid = (t = av_get(avc, AV_A_TYPE)) && !strcmp(t, AV_V_TYPE_TACPLUS) &&		//
 	!strcmp(type, ctx->mavis_data->mavistype) &&					//
 	(t = av_get(avc, AV_A_USER)) && !strcmp(t, ctx->device_addr_ascii.txt) &&	//
-	(result = av_get(avc, AV_A_RESULT)) && !strcmp(result, AV_V_RESULT_OK)) {
+	(result = av_get(avc, AV_A_RESULT));
+    // crl backend = mavis: only an OK answer to the CRL request approves the certificate; the answer does not change the device
+    if (!strcmp(type, AV_V_TACTYPE_CRL)) {
+	mavis_cert_check_answer(&ctx->cert_check, valid ? result : NULL);
+	ctx->mavis_latency = timediff(&ctx->mavis_data->start);
+	report(&session, LOG_INFO_MAVIS, ~0, "certificate check for host %s: %s [%lu ms]", ctx->device_addr_ascii.txt, valid ? result : "no result",
+	       ctx->mavis_latency);
+	return;
+    }
+    ctx->mavis_result = S_deny;
+    if (valid && !strcmp(result, AV_V_RESULT_OK)) {
 
-	char *profile = is_host ? av_get(avc, AV_A_TACPROFILE) : NULL;
+	char *profile = av_get(avc, AV_A_TACPROFILE);
 	if (profile) {
 	    tac_host *h = mem_alloc(ctx->mem, sizeof(tac_host));
 	    h->mem = ctx->mem;

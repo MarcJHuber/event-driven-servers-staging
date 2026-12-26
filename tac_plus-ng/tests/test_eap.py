@@ -43,6 +43,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import threading
 import time
 import unittest
 
@@ -3685,6 +3686,24 @@ class EapTlsEapIdentityLab(EapTlsTestCase):
         self.assertEqual(cisco_avpairs(peer.last_reply), [b"shell:priv-lvl=15"])
 
 
+class EapTlsEapIdentityLabCrlBackend(EapTlsTestCase):
+    """crl backend = mavis in lab mode: a login without a client certificate gets no CRL request and passes."""
+
+    POLICY = Stub.module(childs=(1, 1)) + EAP_LAB_POLICY + "\tcrl backend = mavis\n"
+
+    @classmethod
+    def client_certificate(cls):
+        return None
+
+    def test_no_client_certificate_gets_no_request(self):
+        stub = Stub(self.daemon)
+        stub.set(result={"CRL": "NAK"})
+        peer = EapTlsPeer(self.radius("radsecret"), self.ca, "lab-user", cert=None)
+        peer.handshake()
+        self.assertEqual(peer.last_reply.code_name, "Access-Accept", peer.last_reply)
+        self.assertEqual(stub.requests(type="CRL"), [])
+
+
 def access_request(eap, state=None, user="cert-user"):
     """An Access-Request with an EAP-Message (and optional State) from the test NAS."""
     attrs = [(radius.USER_NAME, user.encode())] + radius.eap_attributes(eap)
@@ -5910,6 +5929,225 @@ class EapTlsClientLogVariables(EapTlsTestCase):
             self.assertIn("cn=cert-user verify= code=", f.read())
 
 
+EAP_CRL_POLICY = ("\tradius.access log = authentication\n" + Stub.module(childs=(1, 1)) + eap_policy(users=EAP_USERS)
+                  + "\tcrl backend = mavis\n")
+
+
+class EapTlsCrlBackend(EapTlsTestCase):
+    """crl backend = mavis: the certificate of a configured user goes to the back-end (CRL with CERTDATA).
+
+    Only OK keeps the configured user and its profile; FAIL, ERROR, NOTFOUND and an answer without a result reject.
+    """
+
+    POLICY = EAP_CRL_POLICY
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+
+    def login(self, result):
+        self.stub.set(result={"CRL": result})
+        before = len(self.stub.requests())
+        peer = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=self.client_cert)
+        _, reply = peer.handshake_reply()
+        return reply, self.stub.requests()[before:]
+
+    def test_ack_keeps_the_profile(self):
+        reply, reqs = self.login("ACK")
+        self.assertEqual(reply.code_name, "Access-Accept")
+        self.assertIn(b"shell:priv-lvl=15", cisco_avpairs(reply))
+        self.assertEqual([(r["type"], r["user"]) for r in reqs], [("CRL", "cert-user")])
+        self.assertIn("sha256=", reqs[0]["certdata"] or "")
+
+    def test_notfound_rejects(self):
+        reply, _ = self.login("NOTFOUND")
+        self.assertEqual(reply.code_name, "Access-Reject")
+
+    def test_no_result_rejects(self):
+        reply, _ = self.login("DOWN")
+        self.assertEqual(reply.code_name, "Access-Reject")
+
+    def test_fail_rejects(self):
+        reply, _ = self.login("NAK")
+        self.assertEqual(reply.code_name, "Access-Reject")
+
+    def test_error_rejects(self):
+        reply, _ = self.login("ERROR")
+        self.assertEqual(reply.code_name, "Access-Reject")
+        self.assertIn("backend error", self.wait_log("authentication", "radius eap-tls login"))
+
+
+class EapTlsCrlBackendCachedUser(EapTlsTestCase):
+    """crl backend = mavis: a user that a password login put into the MAVIS cache is checked, too."""
+
+    POLICY = EAP_MAVIS_POLICY + "\tlogin backend = mavis\n\tpap backend = mavis\n\tmavis cache timeout = 120\n\tcrl backend = mavis\n"
+
+    def test_cached_user_is_checked(self):
+        stub = Stub(self.daemon)
+        stub.set(users=EAP_MAVIS_USERS, result={"CRL": "ACK"})
+        r = self.radius("radsecret").access_request("mavis-user", "pw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept")
+        before = len(stub.requests())
+        cert = self.ca.issue("mavis-user", "/CN=mavis-user")
+        peer = EapTlsPeer(self.radius("radsecret"), self.ca, "mavis-user", cert=cert)
+        _, reply = peer.handshake_reply()
+        self.assertEqual(reply.code_name, "Access-Accept")
+        reqs = stub.requests()[before:]
+        self.assertEqual([r["type"] for r in reqs], ["CRL"])
+        self.assertIn("sha256=", reqs[0]["certdata"] or "")
+
+    def test_cached_user_fail_rejects(self):
+        stub = Stub(self.daemon)
+        stub.set(users=EAP_MAVIS_USERS)
+        r = self.radius("radsecret").access_request("mavis-user", "pw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept")
+        stub.set(users=EAP_MAVIS_USERS, result={"CRL": "NAK"})
+        cert = self.ca.issue("mavis-user", "/CN=mavis-user")
+        _, reply = EapTlsPeer(self.radius("radsecret"), self.ca, "mavis-user", cert=cert).handshake_reply()
+        self.assertEqual(reply.code_name, "Access-Reject")
+
+
+class EapTlsCrlBackendCacheExpiry(EapTlsTestCase):
+    """crl backend = mavis: the cached user leaves the cache while the certificate check is open.
+
+    The answer to the CRL request does not make the user; an INFO request then asks the back-end for it.
+    """
+
+    CACHE_TIMEOUT = 4
+    POLICY = (EAP_MAVIS_POLICY + "\tlogin backend = mavis\n\tpap backend = mavis\n"
+              f"\tmavis cache timeout = {CACHE_TIMEOUT}\n\tcrl backend = mavis\n")
+    final_ack = EapTlsMavisPending.final_ack
+    replies = EapTlsMavisPending.replies
+
+    def expire_during_the_check(self, crl_result):
+        """The CRL answer crl_result comes after the cache entry expired; the replies to the final ACK."""
+        stub = Stub(self.daemon)
+        earlier = stub.requests()
+        n = earlier[-1]["n"] if earlier else 0  # the one MAVIS child counts the requests of all tests of the class
+        # request n + 1: the PAP login; request n + 2: the certificate check
+        stub.set(users=EAP_MAVIS_USERS, result={"CRL": crl_result}, hold=n + 2)
+        cert = self.ca.issue("mavis-user", "/CN=mavis-user")
+        c = self.radius("radsecret")
+        self.assertEqual(c.access_request("mavis-user", "pw", message_authenticator=True).code_name, "Access-Accept")
+        cached = time.monotonic()
+        peer = EapTlsPeer(c, self.ca, "mavis-user", cert=cert)
+        ack_identifier = peer.handshake_to_final_ack()
+        c.send_raw(self.final_ack(peer, ack_identifier, c))
+        def crl_requests():
+            return [r for r in stub.requests()[len(earlier):] if r["type"] == "CRL"]
+        deadline = time.monotonic() + 10
+        while not crl_requests() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(crl_requests())
+        # the request must go out while the user is cached, or the test does not reach the case
+        self.assertLess(time.monotonic() - cached, self.CACHE_TIMEOUT - 1, "the handshake took longer than the cache entry lives")
+        self.assertTrue(crl_requests()[0]["certdata"])
+        time.sleep(self.CACHE_TIMEOUT + 1.5)  # the cache entry expires before the answer
+        stub.release(n + 2)
+        return self.replies(c, 5)[:1], [r["type"] for r in stub.requests()[len(earlier):]]
+
+    def test_cache_entry_expires_during_the_check(self):
+        self.assertEqual(self.expire_during_the_check("ACK"), (["Access-Accept"], ["AUTH", "CRL", "INFO"]))
+
+    def test_fail_stays_final_after_the_cache_entry_expires(self):
+        self.assertEqual(self.expire_during_the_check("NAK"), (["Access-Reject"], ["AUTH", "CRL"]))
+
+    def test_error_stays_final_after_the_cache_entry_expires(self):
+        self.assertEqual(self.expire_during_the_check("ERROR"), (["Access-Reject"], ["AUTH", "CRL"]))
+
+    def test_no_result_stays_final_after_the_cache_entry_expires(self):
+        self.assertEqual(self.expire_during_the_check("DOWN"), (["Access-Reject"], ["AUTH", "CRL"]))
+
+
+class EapTlsCrlBackendInfoFailStays(EapTlsTestCase):
+    """crl backend = mavis: a FAIL answer to the INFO request ends the login, also when a parallel login caches the user."""
+
+    POLICY = ("\tradius.access log = authentication\n" + Stub.module(childs=(2, 2)) + eap_policy(users="")
+              + "\tuser backend = mavis\n\tlogin backend = mavis\n\tpap backend = mavis\n\tmavis cache timeout = 120\n"
+              "\tcrl backend = mavis\n")
+    final_ack = EapTlsMavisPending.final_ack
+    replies = EapTlsMavisPending.replies
+
+    def test_info_fail_and_a_parallel_login(self):
+        stub = Stub(self.daemon)
+        stub.set(users=EAP_MAVIS_USERS, result={"INFO": "NAK", "CRL": "ACK"}, hold_type="INFO")
+        cert = self.ca.issue("mavis-user", "/CN=mavis-user")
+        c = self.radius("radsecret")
+        peer = EapTlsPeer(c, self.ca, "mavis-user", cert=cert)
+        ack_identifier = peer.handshake_to_final_ack()
+        c.send_raw(self.final_ack(peer, ack_identifier, c))
+        deadline = time.monotonic() + 10
+        while not stub.requests(type="INFO") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        info = stub.requests(type="INFO")
+        self.assertTrue(info)
+        # the PAP login of the other child puts the user into the cache while the INFO answer waits
+        self.assertEqual(self.radius("radsecret").access_request("mavis-user", "pw", message_authenticator=True).code_name,
+                         "Access-Accept")
+        stub.release(info[0]["n"])
+        self.assertEqual(self.replies(c, 5)[:1], ["Access-Reject"])
+        self.assertEqual([r["type"] for r in stub.requests()], ["INFO", "AUTH"])
+
+
+class EapTlsCrlBackendErrorStartsFallback(EapTlsTestCase):
+    """crl backend = mavis: an ERROR on the certificate check of a configured user starts the fallback period."""
+
+    POLICY = (EAP_CRL_POLICY + "\tauthentication fallback = permit\n"
+              "\tuser rescue {\n\t\tfallback-only\n\t\tpassword pap = clear rescuepw\n\t\tprofile = eap-profile\n\t}\n")
+
+    def test_error_starts_the_fallback_period(self):
+        stub = Stub(self.daemon)
+        c = self.radius("radsecret")
+        self.assertEqual(self.connect().pap("rescue", "rescuepw").status_name, "FAIL")
+        stub.set(result={"CRL": "ERROR"})
+        _, reply = EapTlsPeer(c, self.ca, "cert-user", cert=self.client_cert).handshake_reply()
+        self.assertEqual(reply.code_name, "Access-Reject")
+        self.assertEqual([r["type"] for r in stub.requests()], ["CRL"])
+        self.assertEqual(self.connect().pap("rescue", "rescuepw").status_name, "PASS")
+
+
+class EapTlsCrlBackendNoModule(EapTlsTestCase):
+    """crl backend = mavis without a MAVIS module: no answer approves the certificate."""
+
+    POLICY = "\tradius.access log = authentication\n" + eap_policy(users=EAP_USERS) + "\tcrl backend = mavis\n"
+
+    def test_configured_user_rejected(self):
+        _, reply = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=self.client_cert).handshake_reply()
+        self.assertEqual(reply.code_name, "Access-Reject")
+
+
+class EapTlsCrlBackendUserFilter(EapTlsTestCase):
+    """crl backend = mavis: a user name that "mavis user filter" does not permit gets no certificate check and no access."""
+
+    POLICY = (EAP_CRL_POLICY + "\tacl not-cert-user { if (user == cert-user) deny permit }\n"
+              "\tmavis user filter = not-cert-user\n")
+
+    def test_filtered_user_rejected(self):
+        stub = Stub(self.daemon)
+        stub.set(result={"CRL": "ACK"})
+        _, reply = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=self.client_cert).handshake_reply()
+        self.assertEqual(reply.code_name, "Access-Reject")
+        self.assertEqual(stub.requests(), [])
+
+
+class EapTlsCrlBackendFallback(EapTlsTestCase):
+    """crl backend = mavis: a back-end ERROR rejects a fallback-only user, too (no certificate check in emergency mode)."""
+
+    POLICY = ("\tradius.access log = authentication\n" + Stub.module(childs=(1, 1))
+              + eap_policy(users="\tuser cert-user {\n\t\tfallback-only\n\t\tprofile = eap-profile\n\t}\n")
+              + "\tauthentication fallback = permit\n\tlogin backend = mavis\n\tpap backend = mavis\n\tuser backend = mavis\n\tcrl backend = mavis\n")
+
+    def test_error_rejects_a_fallback_user(self):
+        stub = Stub(self.daemon)
+        stub.set(result={"*": "ERROR"})
+        r = self.radius("radsecret").access_request("nobody", "pw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Reject")  # the back-end error starts the fallback period
+        before = len(stub.requests())
+        _, reply = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=self.client_cert).handshake_reply()
+        self.assertEqual([q["type"] for q in stub.requests()[before:]], ["CRL"])
+        self.assertEqual(reply.code_name, "Access-Reject")
+
+
 class EapTlsMavisHostPermit(EapTlsTestCase):
     """A device script that permits is no user lookup: a user that only MAVIS knows still gets an INFO request."""
 
@@ -5923,6 +6161,157 @@ class EapTlsMavisHostPermit(EapTlsTestCase):
         _, reply = EapTlsPeer(self.radius("radsecret"), self.ca, "mavis-user", cert=cert).handshake_reply()
         self.assertEqual(reply.code_name, "Access-Accept")
         self.assertEqual([r["type"] for r in stub.requests()], ["INFO"])
+
+
+class EapTlsCrlBackendLatency(EapTlsTestCase):
+    """crl backend = mavis: ${mavis.latency} has the time of the CRL answer, also when it is the only request."""
+
+    POLICY = (Stub.module(childs=(1, 1), script='\t\tscript out { if ($$RESULT == "NAK") set $$TACTYPE = "INFO" }') + """
+\tlog latencylog {
+\t\tdestination = "$tmp/latency.log"
+\t\tradius.access format = "latency=$${mavis.latency}\\n"
+\t}
+\tradius.access log = latencylog
+""" + eap_policy(users=EAP_USERS) + "\tcrl backend = mavis\n")
+
+    def latency(self, result):
+        """The reply and the ${mavis.latency} of the login, with a CRL answer that the stub holds for 0.5 s."""
+        stub = Stub(self.daemon)
+        stub.set(result={"CRL": result}, hold_type="CRL")
+        before = len(stub.requests(type="CRL"))
+        path = os.path.join(self.daemon.tmp, "latency.log")
+        offset = os.path.getsize(path) if os.path.exists(path) else 0
+
+        def release():
+            deadline = time.monotonic() + 10
+            while len(stub.requests(type="CRL")) <= before and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.5)
+            stub.release(stub.requests(type="CRL")[before]["n"])
+
+        t = threading.Thread(target=release)
+        t.start()
+        _, reply = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=self.client_cert).handshake_reply()
+        t.join()
+        deadline = time.monotonic() + 5
+        values = []
+        while not values and time.monotonic() < deadline:
+            if os.path.exists(path):
+                with open(path) as f:
+                    f.seek(offset)
+                    values = [int(v) for v in re.findall(r"latency=(\d+)", f.read())]
+            time.sleep(0.05)
+        return reply.code_name, values
+
+    def test_latency_of_the_crl_answer(self):
+        reply, values = self.latency("ACK")
+        self.assertEqual(reply, "Access-Accept")
+        self.assertGreaterEqual(max(values, default=0), 400, values)
+
+    def test_latency_of_an_answer_without_a_valid_result(self):
+        reply, values = self.latency("NAK")  # the script out makes it an INFO answer: the CRL request gets no valid result
+        self.assertEqual(reply, "Access-Reject")
+        self.assertGreaterEqual(max(values, default=0), 400, values)
+
+
+class EapTlsCrlBackendNoAnswer(EapTlsTestCase):
+    """crl backend = mavis with a remote module that does not answer: the certificate does not pass."""
+
+    USER_BACKEND = ""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.silent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        cls.silent.bind(("127.0.0.1", 0))
+        cls.POLICY = ("\tradius.access log = authentication\n"
+                      "\tmavis module = remote {\n\t\ttimeout = 1\n\t\ttries = 2\n"
+                      "\t\tserver { address = 127.0.0.1 port = " + str(cls.silent.getsockname()[1]) + " }\n\t}\n"
+                      + eap_policy(users=EAP_USERS) + "\tcrl backend = mavis\n" + cls.USER_BACKEND)
+        super().setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        cls.silent.close()
+
+    def login(self, user, cert):
+        peer = EapTlsPeer(self.radius("radsecret"), self.ca, user, cert=cert)
+        _, reply = peer.handshake_reply()
+        return reply
+
+    def test_configured_user_is_rejected(self):
+        self.assertEqual(self.login("cert-user", self.client_cert).code_name, "Access-Reject")
+
+
+class EapTlsCrlBackendNoAnswerMavisUser(EapTlsCrlBackendNoAnswer):
+    """As EapTlsCrlBackendNoAnswer, with user backend = mavis: a back-end user without an answer is rejected, too."""
+
+    USER_BACKEND = "\tuser backend = mavis\n"
+
+    def test_backend_user_is_rejected(self):
+        cert = self.ca.issue("mavis-user", "/CN=mavis-user")
+        self.assertEqual(self.login("mavis-user", cert).code_name, "Access-Reject")
+
+
+class EapTlsCrlBackendMavisUser(EapTlsTestCase):
+    """crl backend = mavis with user backend = mavis: the user that the INFO answer makes gets a CRL request.
+
+    An OK answer to the INFO request does not let the certificate pass.
+    """
+
+    POLICY = EAP_MAVIS_POLICY + "\tcrl backend = mavis\n"
+
+    def login(self, result):
+        stub = Stub(self.daemon)
+        stub.set(users=EAP_MAVIS_USERS, result=result)
+        before = len(stub.requests())
+        cert = self.ca.issue("mavis-user", "/CN=mavis-user")
+        _, reply = EapTlsPeer(self.radius("radsecret"), self.ca, "mavis-user", cert=cert).handshake_reply()
+        return reply, stub.requests()[before:]
+
+    def test_ack_accepts(self):
+        reply, reqs = self.login({"CRL": "ACK"})
+        self.assertEqual(reply.code_name, "Access-Accept")
+        self.assertEqual([r["type"] for r in reqs], ["INFO", "CRL"])
+        self.assertIn("sha256=", reqs[1]["certdata"] or "")
+
+    def test_fail_rejects(self):
+        reply, reqs = self.login({"CRL": "NAK"})
+        self.assertEqual(reply.code_name, "Access-Reject")
+        self.assertEqual([r["type"] for r in reqs], ["INFO", "CRL"])
+
+    def test_info_ack_alone_rejects(self):
+        reply, reqs = self.login({"CRL": "NOTFOUND"})
+        self.assertEqual(reply.code_name, "Access-Reject")
+        self.assertEqual([r["type"] for r in reqs], ["INFO", "CRL"])
+
+    def test_info_fail_rejects(self):
+        reply, reqs = self.login({"INFO": "NAK", "CRL": "ACK"})
+        self.assertEqual(reply.code_name, "Access-Reject")
+        self.assertEqual([r["type"] for r in reqs], ["INFO"])
+
+
+class EapTlsCrlBackendMavisUserNoCache(EapTlsTestCase):
+    """crl backend = mavis, mavis cache timeout = 0: the CRL answer does not replace the user data of the INFO answer."""
+
+    POLICY = (EAP_MAVIS_POLICY + "\tcrl backend = mavis\n\tmavis cache timeout = 0\n"
+              '\tprofile eap-memberof {\n\t\tscript {\n\t\t\tif (memberof == "cn=blocked,dc=example") deny\n'
+              '\t\t\tset radius[Cisco:Cisco-AVPair] = "shell:priv-lvl=15"\n\t\t\tpermit\n\t\t}\n\t}\n')
+
+    def login(self, memberof):
+        stub = Stub(self.daemon)
+        stub.set(users={"mavis-user": {"profile": "{ profile = eap-memberof }", "memberof": [memberof]}}, result={"CRL": "ACK"})
+        before = len(stub.requests())
+        cert = self.ca.issue("mavis-user", "/CN=mavis-user")
+        _, reply = EapTlsPeer(self.radius("radsecret"), self.ca, "mavis-user", cert=cert).handshake_reply()
+        self.assertEqual([r["type"] for r in stub.requests()[before:]], ["INFO", "CRL"])
+        return reply.code_name
+
+    def test_memberof_of_the_info_answer_stays(self):
+        self.assertEqual(self.login("cn=blocked,dc=example"), "Access-Reject")
+
+    def test_other_memberof_accepts(self):
+        self.assertEqual(self.login("cn=other,dc=example"), "Access-Accept")
 
 
 class DemoCA:

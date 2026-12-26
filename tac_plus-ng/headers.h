@@ -661,11 +661,15 @@ struct tls_data {
 };
 #endif
 
+// crl backend = mavis: the check of a peer certificate; FAILED stays (only mavis_cert_check_answer() sets OK)
+enum cert_check { CERT_CHECK_NONE = 0, CERT_CHECK_SENT, CERT_CHECK_OK, CERT_CHECK_FAILED };
+
 struct tac_session {
     struct context *ctx;
     mem_t *mem;
     tac_user *user;
     struct held_user *held_users;	/* MAVIS users that session data can point into, the last one first */
+    enum cert_check cert_check;	/* EAP-TLS: the CRL request of this login */
     tac_host *host;
     struct in6_addr nac_address;	/* host byte order */
     str_t username;
@@ -838,6 +842,7 @@ struct context {
     rb_tree_t *correlation_ids;
     tac_realm *realm;
     struct mavis_ctx_data *mavis_data;
+    enum cert_check cert_check;	/* the CRL request for the peer certificate */
 
     str_t device_dns_name;	// device
     str_t device_addr_ascii;
@@ -1085,6 +1090,7 @@ struct log_item *parse_log_format(struct sym *, mem_t *);
 
 #ifdef WITH_SSL
 void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_too, SSL *ssl);
+int tls_data_has_cert(struct tls_data *tls_data);
 #endif
 void mavis_lookup(tac_session *, void (*)(tac_session *), const char *const, enum pw_ix);
 void mavis_session_cancel(tac_session *);

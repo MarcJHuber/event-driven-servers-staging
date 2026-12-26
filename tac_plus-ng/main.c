@@ -903,6 +903,17 @@ void reject_conn(struct context *ctx, const char *hint, const char *func, int li
 
 void complete_host(tac_host *);
 
+// crl backend = mavis: the handshake gave a peer certificate, so the back-end must approve it
+static int crl_check_due(struct context *ctx)
+{
+#if defined(WITH_SSL)
+    return (ctx->realm->mavis_crl == TRISTATE_YES) && ctx->tls && tls_data_has_cert(ctx->tls_data);
+#else
+    (void) ctx;
+    return 0;
+#endif
+}
+
 #if defined(WITH_SSL)
 static int query_mavis_host(struct context *, void (*)(struct context *));
 
@@ -911,7 +922,10 @@ static void complete_host_mavis_tls(struct context *ctx)
     if (query_mavis_host(ctx, complete_host_mavis_tls))
 	return;
 
-    if (ctx->mavis_result == S_deny) {
+    // a CRL request that ended without an answer (a timeout, no module) does not pass
+    if (ctx->cert_check == CERT_CHECK_SENT)
+	ctx->cert_check = CERT_CHECK_FAILED;
+    if (ctx->mavis_result == S_deny || (crl_check_due(ctx) && (ctx->cert_check != CERT_CHECK_OK))) {
 	ctx->hint = "by MAVIS backend";
 	reject_conn(ctx, ctx->hint, __func__, __LINE__);
 	return;
@@ -1185,6 +1199,15 @@ static void fill_tls_data_fingerprint(mem_t *mem, struct tls_data *tls_data, X50
     X509_digest(cert, EVP_sha1(), fp_sha1->hash, NULL);
     X509_digest(cert, EVP_sha256(), fp_sha256->hash, NULL);
 
+}
+
+// the peer sent an X.509 certificate (a raw public key or a PSK identity is no certificate)
+int tls_data_has_cert(struct tls_data *tls_data)
+{
+    for (struct fingerprint * fp = tls_data ? tls_data->fingerprint : NULL; fp; fp = fp->next)
+	if (fp->type == S_tls_peer_cert_sha1 || fp->type == S_tls_peer_cert_sha256)
+	    return 1;
+    return 0;
 }
 
 void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_too, SSL *ssl)
@@ -1756,7 +1779,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 
     if (ctx->host) {
 	complete_host(ctx->host);
-	if (ctx->host && (ctx->host->try_mavis == TRISTATE_YES)) {
+	if (ctx->host && ((ctx->host->try_mavis == TRISTATE_YES) || crl_check_due(ctx))) {
 	    ctx->mavis_tried = 0;
 	    complete_host_mavis_tls(ctx);
 	    return;
@@ -2296,14 +2319,15 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 
 static int query_mavis_host(struct context *ctx, void (*f)(struct context *))
 {
-    const char *tactype = (ctx->host && ((ctx->host->try_mavis == TRISTATE_YES))) ? AV_V_TACTYPE_HOST : AV_V_TACTYPE_CRL;
-    if (!ctx->mavis_tried && ctx->host && ((ctx->host->try_mavis == TRISTATE_YES)
-#ifdef WITH_SSL
-	|| (ctx->tls_data && (ctx->realm->mavis_crl == TRISTATE_YES))
-#endif
-    )) {
+    if (!ctx->mavis_tried && ctx->host && (ctx->host->try_mavis == TRISTATE_YES)) {
 	ctx->mavis_tried = 1;
-	mavis_ctx_lookup(ctx, f, tactype);
+	mavis_ctx_lookup(ctx, f, AV_V_TACTYPE_HOST);
+	return -1;
+    }
+    // crl backend = mavis: a CRL request checks the peer certificate, after the HOST request
+    if ((ctx->cert_check == CERT_CHECK_NONE) && crl_check_due(ctx) && (ctx->mavis_result != S_deny)) {
+	ctx->cert_check = CERT_CHECK_SENT;
+	mavis_ctx_lookup(ctx, f, AV_V_TACTYPE_CRL);
 	return -1;
     }
     return 0;
