@@ -683,25 +683,25 @@ def _sock_diag_dump(address, port, protocol):
             parts += listed
 
 
-# the skip reason where a sandbox denies the netlink socket or the query
-DIAG_DENIED = "netlink sock_diag is not permitted here: %s"
 DIAG_CONFIG = {socket.IPPROTO_TCP: "CONFIG_INET_TCP_DIAG", socket.IPPROTO_UDP: "CONFIG_INET_UDP_DIAG"}
+
+
+def diag_failed(what, error, config):
+    """The skip reason of a probe whose sock_diag query failed: the kernel option, or a sandbox without netlink."""
+    return "no sock_diag for %s here (%s): it needs %s and a netlink socket" % (what, error, config)
 
 
 @functools.cache
 def sock_diag_missing(protocol):
-    """Why sock_diag cannot list the sockets of the IP protocol number protocol here, or None if it can."""
+    """Why sock_diag cannot list the sockets of the IP protocol number protocol here, or None if it can.
+
+    Each OSError of the query gives a reason; the self-tests in test_harness.py run the query itself."""
     if not LINUX:
         return "sock_diag is Linux only"
     try:
         _sock_diag_dump("127.0.0.1", 1, protocol)
-    except PermissionError as e:
-        return DIAG_DENIED % e
     except OSError as e:
-        if e.errno not in (errno.ENOENT, errno.EPROTONOSUPPORT):
-            raise
-        return "the kernel has no sock_diag for IP protocol %d (%s): it needs %s" % (
-            protocol, e, DIAG_CONFIG.get(protocol, "CONFIG_INET_DIAG"))
+        return diag_failed("IP protocol %d" % protocol, e, DIAG_CONFIG.get(protocol, "CONFIG_INET_DIAG"))
     return None
 
 
@@ -731,15 +731,16 @@ def unix_socket(inode):
 
 
 def unix_diag_missing():
-    """Why unix_socket() cannot find a live Unix socket here, or None if it can."""
+    """Why unix_socket() cannot find a live Unix socket here, or None if it can (each OSError of the query gives a
+    reason, as in sock_diag_missing())."""
     if not LINUX:
         return "sock_diag is Linux only"
     a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     with a, b:
         try:
             found = unix_socket(os.fstat(a.fileno()).st_ino)
-        except PermissionError as e:
-            return DIAG_DENIED % e
+        except OSError as e:
+            return diag_failed("Unix sockets", e, "CONFIG_UNIX_DIAG")
         if found is None:
             return "the kernel has no sock_diag for Unix sockets: it needs CONFIG_UNIX_DIAG"
     return None

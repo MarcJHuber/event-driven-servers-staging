@@ -817,8 +817,9 @@ class UnixDiagProbe(unittest.TestCase):
 
 @unittest.skipUnless(LINUX, "sock_diag")
 class NetlinkDenied(unittest.TestCase):
-    """Where netlink is denied, the sock_diag probes give a reason: the tests skip, and the namespace runner of
-    test_reply_queue (it calls unix_diag_missing() before its other tests) runs them."""
+    """One rule for each sock_diag probe: an OSError of its query gives a reason with the error text. The tests that
+    need sock_diag skip, and the namespace runner of test_reply_queue (it calls unix_diag_missing() before its other
+    tests) runs the others. The self-tests of the queries (UnixDiagProbe.test_probe, UdpDiagProbe) need sock_diag."""
 
     PROBES = """
 import unittest
@@ -833,51 +834,36 @@ print(tactest.daemon.unix_diag_missing())
 print([reason for _, reason in result.skipped], len(result.errors))
 """
 
-    QUERY_DENIED = """import errno, socket, sys
-class Denied(socket.socket):
-    def send(self, data, *args):
-        if self.family == socket.AF_NETLINK:    # the socket is allowed, the query is not
-            raise PermissionError(errno.EACCES, "query denied")
-        return super().send(data, *args)
-socket.socket = Denied
-sys.path.insert(0, %r)
-import tactest
-"""
-
-    NO_SOCK_DIAG = """import errno, socket, sys
-class Missing(socket.socket):
+    QUERY_FAILS = """import errno, socket, sys
+class Failing(socket.socket):
     def __init__(self, family=-1, *args, **kw):
-        if family == socket.AF_NETLINK:     # a kernel without sock_diag
-            raise OSError(errno.EPROTONOSUPPORT, "no sock_diag")
+        self.failing = family == socket.AF_NETLINK
+        if self.failing:    # no real netlink socket: the test runs also where a sandbox denies it
+            family, args, kw = socket.AF_UNIX, (socket.SOCK_DGRAM,), {}
         super().__init__(family, *args, **kw)
-socket.socket = Missing
+    def send(self, data, *args):
+        if self.failing:
+            raise OSError(errno.EPROTONOSUPPORT, "query failed")
+        return super().send(data, *args)
+socket.socket = Failing
 sys.path.insert(0, %r)
 import tactest
 """
 
-    def run_script(self, script):
+    def check(self, script, error):
         p = subprocess.run([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            timeout=60, check=False)
-        return p.stdout.decode("utf-8", "replace")
+        reason = "no sock_diag for %s here (" + str(error) + "): it needs %s and a netlink socket"
+        tcp = reason % ("IP protocol 6", "CONFIG_INET_TCP_DIAG")
+        self.assertEqual(p.stdout.decode("utf-8", "replace"), "%s\n%s\n[%r] 0\n" % (
+            reason % ("IP protocol 17", "CONFIG_INET_UDP_DIAG"), reason % ("Unix sockets", "CONFIG_UNIX_DIAG"), tcp))
 
-    def test_probes(self):
-        reason = "netlink sock_diag is not permitted here: [Errno 1] netlink denied"
-        self.assertEqual(self.run_script(UdpDiagProbe.DENIED % (daemon.TESTS, "tactest") + self.PROBES),
-                         "%s\n%s\n[%r] 0\n" % (reason, reason, reason))
+    def test_probes_where_netlink_is_denied(self):
+        self.check(UdpDiagProbe.DENIED % (daemon.TESTS, "tactest") + self.PROBES,
+                   PermissionError(errno.EPERM, "netlink denied"))
 
-    def test_probes_where_the_query_is_denied(self):
-        reason = "netlink sock_diag is not permitted here: [Errno 13] query denied"
-        self.assertEqual(self.run_script(self.QUERY_DENIED % daemon.TESTS + self.PROBES),
-                         "%s\n%s\n[%r] 0\n" % (reason, reason, reason))
-
-    def test_ip_probes_without_sock_diag(self):
-        """A kernel without sock_diag: the TCP and UDP probes give the reason of the kernel, as before."""
-        probes = self.PROBES.replace("print(tactest.daemon.unix_diag_missing())\n", "")
-        script = self.NO_SOCK_DIAG % daemon.TESTS + probes
-        self.assertEqual(self.run_script(script),
-                         "the kernel has no sock_diag for IP protocol 17 ([Errno 93] no sock_diag): it needs "
-                         "CONFIG_INET_UDP_DIAG\n['the kernel has no sock_diag for IP protocol 6 ([Errno 93] no "
-                         "sock_diag): it needs CONFIG_INET_TCP_DIAG'] 0\n")
+    def test_probes_where_the_query_fails(self):
+        self.check(self.QUERY_FAILS % daemon.TESTS + self.PROBES, OSError(errno.EPROTONOSUPPORT, "query failed"))
 
     def test_skip_without_unix_diag_where_netlink_is_denied(self):
         """test_skip_without_unix_diag replaces unix_socket(): no other netlink access comes before it."""
@@ -885,7 +871,9 @@ import tactest
             "import unittest\nr = unittest.TestResult()\n"
             "test_harness.UnixDiagProbe('test_skip_without_unix_diag').run(r)\n"
             "print(r.wasSuccessful(), r.failures, r.errors)\n")
-        self.assertEqual(self.run_script(script), "True [] []\n")
+        p = subprocess.run([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=60, check=False)
+        self.assertEqual(p.stdout.decode("utf-8", "replace"), "True [] []\n")
 
 
 @unittest.skipUnless(LINUX, "epoll")
