@@ -635,16 +635,19 @@ class ExitDeadline(ExitBase):
         paused = d.hook.path("report-paused")
         unlock = struct.pack("hhqqi", fcntl.F_UNLCK, os.SEEK_SET, 0, 0, 0)
         # another writer of connection.log: it adds "X\n" each time that it gets the lock, until the first loss report
+        end = time.monotonic() + BOUND + 8
         with open(os.path.join(d.tmp, "connection.log"), "a") as f:
-            while not os.path.exists(paused) and alive(worker):
+            while not os.path.exists(paused) and alive(worker) and time.monotonic() < end:
                 if take_lock(f):
                     f.write("X\n")
                     f.flush()
                     fcntl.fcntl(f, F_OFD_SETLK, unlock)
                 time.sleep(0.005)
             self.assertTrue(os.path.exists(paused), "no loss report")
-            self.assertTrue(take_lock(f), "the worker holds the file lock while it reports")
-            fcntl.fcntl(f, F_OFD_SETLK, unlock)
+            with open(os.path.join(d.tmp, "connection2.log"), "a") as f2:
+                for lock in (f, f2):
+                    self.assertTrue(take_lock(lock), "the worker holds a file lock while it reports")
+                    fcntl.fcntl(lock, F_OFD_SETLK, unlock)
         d.hook.arm("report-go")
         err = self.exited(d, worker, BOUND + 8)
         for name in ("connection", "connection2"):
@@ -653,6 +656,23 @@ class ExitDeadline(ExitBase):
             self.assertIsNotNone(m, "another process wrote between two writes of the drain:\n" + log)
             self.assertGreaterEqual(len(m.group(1)), 10, "no write of the drain to %s.log:\n%s" % (name, log))
             self.assertRegex(err, TIMEOUT_REPORT % (name, re.escape(os.path.join(d.tmp, name + ".log"))))
+        self.assertEqual(err.count(LOST), 2, err)
+
+    def test_two_destinations_of_one_file_do_not_mix_their_records(self):
+        # file locks do not separate the destinations of one process; each write takes 10 bytes and 300 ms
+        d, worker = self.idle_udp_contexts(1, extra=log_config(FILE, name="connection2"), wait_written=False)
+        self.assertTrue(wait_for(lambda: len(records(self.read_log(d), "CONN-START")) == 2, 3), self.read_log(d))
+        start = self.read_log(d)
+        d.hook.arm("slow-write-log")
+        self.stop_spawnd(d)
+        err = self.exited(d, worker, BOUND + 8)
+        written = self.read_log(d)[len(start):]
+        stop = start.split("\n")[0].replace("CONN-START", "CONN-STOP") + "\n"
+        self.assertGreaterEqual(len(written), 10, "no write of the drain")
+        self.assertLess(len(written), len(stop), "the slow writes did not hold the drain to its deadline")
+        for i, c in enumerate(written):     # a part of one CONN-STOP record; the clock can give other digits
+            same = c.isdigit() if i < PREFIX and stop[i].isdigit() else c == stop[i]
+            self.assertTrue(same, "the records of the two destinations are mixed:\n" + start + written)
         self.assertEqual(err.count(LOST), 2, err)
 
     @unittest.skipUnless(os.path.exists("/dev/full"), "no /dev/full")
