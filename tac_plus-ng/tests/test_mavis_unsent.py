@@ -378,6 +378,16 @@ class DaclNameUnsent(DaclName, DaemonTestCase):
     CONFIG = NO_SERVER + POLICY + DACLS + "\tuser backend = mavis\n"
 
 
+@needs_loopback_net
+class DaclNameTimeout(SilentServer, DaclName, DaemonTestCase):
+    """The dACL request gets no answer in time: the static dACL is used."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.CONFIG = cls.silent_module() + POLICY + DACLS + "\tuser backend = mavis\n"
+        super().setUpClass()
+
+
 # the script answers the address lookup (no certificate yet) at once; from PERMITTED also the second lookup
 HOST_SCRIPT = """		script in {
 			if ($$TACTYPE == HOST && (undef($$CERTSUBJ) || $$USER == "127.0.0.75")) {

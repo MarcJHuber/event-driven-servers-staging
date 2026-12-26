@@ -1276,8 +1276,10 @@ static void mavis_dacl_switch(tac_session *session, av_ctx *avc, int result)
     }
 }
 
-static void mavis_dacl_callback(tac_session *session)
+// the modules call it as void (*)(void *)
+static void mavis_dacl_callback(void *arg)
 {
+    tac_session *session = arg;
     av_ctx *avc = NULL;
     int rc = mavis_recv(session->mavis_data->mcx, &avc, session);
     mavis_dacl_switch(session, avc, rc);
