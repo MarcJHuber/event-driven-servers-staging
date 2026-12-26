@@ -4,7 +4,7 @@ import os
 import time
 import unittest
 
-from tactest import DaemonTestCase, Syslog, features, needs_loopback_net, needs_syslog, syslog_outside
+from tactest import DaemonTestCase, Syslog, features, needs_loopback_net, needs_syslog, radius, syslog_outside
 from test_radius import DICTIONARY, NAS, SECRET
 
 CLASS = 25
@@ -40,6 +40,10 @@ POLICY = """
 			if (user == many) {
 %s				permit
 			}
+			if (user == octets) {
+				set radius[State] = "abc"
+				permit
+			}
 			permit
 		}
 	}
@@ -47,6 +51,7 @@ POLICY = """
 	user overfull { password login = clear pw profile = reply }
 	user toolong { password login = clear pw profile = reply }
 	user many { password login = clear pw profile = reply }
+	user octets { password login = clear pw profile = reply }
 """ % (DICTIONARY, SECRET, profile_sets(FULL), profile_sets(FULL + ["c"]), "d" * 254,
        profile_sets("c%d" % i for i in range(257)))
 
@@ -85,6 +90,11 @@ class ReplyAttributes(DaemonTestCase):
         r = self.radius(SECRET).access_request("toolong", "pw", message_authenticator=True)
         self.assertEqual((r.code_name, r.get(CLASS)), ("Access-Reject", []), r)
 
+    def test_attribute_of_type_octets_rejects(self):
+        """rad_attr_add() cannot encode an "octets" or "vsa" value from a profile, and skipped it."""
+        r = self.radius(SECRET).access_request("octets", "pw", message_authenticator=True)
+        self.assertEqual((r.code_name, r.get(radius.STATE)), ("Access-Reject", []), r)
+
     @needs_syslog
     @unittest.skipIf(os.environ.get("TACTEST_DEBUG"), "with a debug mask, the worker logs to stderr")
     def test_reject_is_logged(self):
@@ -93,7 +103,8 @@ class ReplyAttributes(DaemonTestCase):
         log = Syslog(self)
         d = self.start_daemon(self.CONFIG, udp=True)
         for user, text in (("overfull", b"user overfull: RADIUS attribute Class (3 bytes) does not fit the reply"),
-                           ("toolong", b"user toolong: RADIUS attribute Class (256 bytes) does not fit the reply")):
+                           ("toolong", b"user toolong: RADIUS attribute Class (256 bytes) does not fit the reply"),
+                           ("octets", b"user octets: RADIUS attribute State has type octets, which a profile cannot set")):
             r = self.radius(SECRET, daemon=d).access_request(user, "pw", message_authenticator=True)
             self.assertEqual(r.code_name, "Access-Reject", r)
             deadline = time.monotonic() + 5

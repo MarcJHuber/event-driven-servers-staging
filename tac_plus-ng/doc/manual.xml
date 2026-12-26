@@ -6153,7 +6153,7 @@ radius.dictionary cisco 9 {
     }
 </screen>
       <para>The daemon sends the attributes of the <literal>set</literal> clauses only in an Access-Accept. An Access-Reject does not contain them, also if the script sets them before <literal>deny</literal>.</para>
-      <para>An Access-Accept contains all attributes of the <literal>set</literal> clauses, or the daemon does not send it. A RADIUS packet can have at most 4096 bytes, and an attribute value can have at most 253 bytes. If an attribute does not fit, the daemon sends an Access-Reject and logs an error.</para>
+      <para>An Access-Accept contains all attributes of the <literal>set</literal> clauses, or the daemon does not send it. A RADIUS packet can have at most 4096 bytes, and an attribute value can have at most 253 bytes. If an attribute does not fit, the daemon sends an Access-Reject and logs an error. The daemon cannot set the value of an attribute of type <literal>octets</literal> or <literal>vsa</literal>. A <literal>set</literal> clause for such an attribute also gives an Access-Reject and an error in the log.</para>
     </section>
     <section>
       <title>RADIUS EAP-TLS</title>

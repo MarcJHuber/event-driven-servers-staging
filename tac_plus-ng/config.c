@@ -7252,7 +7252,10 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
 	val = &u->ipv6;
 	val_len = 16;
 	break;
-    default:			// just skip, likely OCTETS or VSA
+    default:			// octets or vsa: a profile value is text
+	report(session, LOG_ERR, ~0, "user %s: RADIUS attribute %s has type %s, which a profile cannot set", session->username.txt,
+	       a->attr->name.txt, codestring[a->attr->type].txt);
+	session->radius_data->attr_dropped = 1;
 	return;
     }
     struct rad_dict *dict = a->attr->dict;
