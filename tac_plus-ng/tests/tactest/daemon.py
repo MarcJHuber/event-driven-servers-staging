@@ -930,6 +930,7 @@ class Daemon:
         self.port = None
         self.exit_code = None       # of a start that ended before spawnd accepted connections
         self.seen = {}              # pid -> starttime of every descendant ever seen
+        self.stopped = False        # stop() ended all processes: a later stop() kills nothing (the PIDs can be reused)
 
     # configuration
 
@@ -1002,6 +1003,7 @@ class Daemon:
         if self.inherit:
             fds += (self.inherit.fileno(),)
             env["SPAWND_LISTEN_FDS"] = str(self.inherit.fileno())
+        self.stopped = False
         self.proc = subprocess.Popen(argv + ["-f", self.cfg], stderr=stderr, stdout=stderr,
                                      stdin=self.stdin, pass_fds=fds, env=env,
                                      preexec_fn=self.preexec_fn)
@@ -1215,9 +1217,9 @@ class Daemon:
         id after they were reparented away from the master.
         """
         problems = []
-        if self.proc is not None:
-            self.snapshot()
+        if self.proc is not None and not self.stopped:
             if self.proc.poll() is None:
+                self.snapshot()     # not after the reap: the PID of a reaped master can belong to another process
                 self.proc.terminate()
                 try:
                     self.proc.wait(STOP_TIMEOUT)
@@ -1246,6 +1248,7 @@ class Daemon:
                     select.select([], [], [], 0.02)
             if left:
                 problems.append("processes survived SIGKILL: %s" % [p for p, _ in left])
+            self.stopped = not left
         if remove:
             self.remove()
         return problems
