@@ -599,7 +599,8 @@ static int query_mavis_auth_login(tac_session *session, void (*f)(tac_session *)
 	mavis_lookup(session, f, AV_V_TACTYPE_AUTH, PW_LOGIN);
 	return 1;
     }
-    if (session->password_expiry > -1) {
+    // the MAVIS_PARSE_ERROR message stays
+    if (session->password_expiry > -1 && !session->bad_backend_data) {
 	char *m = NULL;
 	size_t m_len = 0;
 	if (io_now.tv_sec > session->password_expiry)
@@ -1906,6 +1907,13 @@ static void do_ascii_login(tac_session *session)
 	session->msg.txt = eval_log_format(session, session->ctx, NULL, li_username, io_now.tv_sec, &session->msg.len);
 	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_GETUSER, set_welcome_banner(session, li_user_access_verification), 0, NULL, 0, 0);
 	str_set(&session->msg, NULL, 0);
+	return;
+    }
+
+    // malformed data in the INFO or AUTH answer: no password can pass, the client gets MAVIS_PARSE_ERROR at once
+    if (session->bad_backend_data) {
+	report_auth(session, info, hint_failed, S_deny);
+	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL, session->user_msg.txt, 0, NULL, 0, 0);
 	return;
     }
 
