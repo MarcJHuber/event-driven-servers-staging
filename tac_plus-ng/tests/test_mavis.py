@@ -7444,6 +7444,9 @@ class ScriptConditionParser(DaemonTestCase):
 # NEST_DEPTH_MAX in mavis/mavis.h: script blocks (and nets of tac_plus-ng) nest at most this many levels
 NEST_DEPTH_MAX = 4096
 
+# (conditions in a list, place of the one that matches): at the edges of the room of a list as it grows
+LIST_PLACES = [(n, place) for n in (8, 9, 16, 17, 33, 1000) for place in sorted({0, 7, 8, n // 2, n - 1}) if place < n]
+
 # a script with n levels of blocks or if/else statements; "if (...) { }" is two levels
 NESTED_SCRIPTS = {
     "blocks": lambda n: "{ " * n + "set priv-lvl = 15 permit" + " }" * n,
@@ -7511,6 +7514,29 @@ class ScriptNesting(DaemonTestCase):
                 script = (statement + " ") * 100000 + "set priv-lvl = 15 permit"
                 self.assertEqual(self.author("{ profile { script { %s } } }" % script), ("PASS_ADD", ["priv-lvl=15"]))
                 self.assertEqual(self.daemon.workers(), workers)
+
+    def test_many_backend_conditions(self):
+        """Conditions take CPU time in proportion to their number, below the budget of the connection.
+
+        Before, each condition in brackets freed a node with mem_free(), and each list of more than 8 conditions grew
+        with mem_realloc(). Each of them searched all the memory of the profile: 100000 conditions in brackets took
+        about 30 s of CPU time in a gcc build, 40000 lists of 9 conditions about 10 s.
+        """
+        nine = "(" + " || ".join(["user == u%d"] * 9) + ")"
+        for condition, n in (("(user == u%d)", 100000), ("(user == u%d && user == x)", 100000), ("!(user != u%d)", 100000),
+                             (nine, 40000)):
+            with self.subTest(condition=condition):
+                script = "".join(("if %s deny " % condition) % ((i,) * condition.count("%d")) for i in range(n))
+                profile = "{ profile { script { %s set priv-lvl = 15 permit } } }" % script
+                self.assertEqual(self.author(profile), ("PASS_ADD", ["priv-lvl=15"]))
+
+    def test_long_backend_condition_list(self):
+        """Each condition of a long list stays in it as the list grows: a match at each place of the list counts."""
+        for n, place in LIST_PLACES:
+            with self.subTest(conditions=n, place=place):
+                condition = " || ".join("user == bob" if i == place else "user == u%d" % i for i in range(n))
+                profile = "{ profile { script { if (%s) { set priv-lvl = 15 permit } deny } } }" % condition
+                self.assertEqual(self.author(profile), ("PASS_ADD", ["priv-lvl=15"]))
 
     def test_nested_backend_nets(self):
         """At the limit, the nets work; one level more and 300000 levels make the profile invalid.
@@ -7636,6 +7662,13 @@ class ModuleScriptLists(DaemonTestCase):
         while not any(end in m for m in log.messages) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertIn(end + b"normally", b"".join(m for m in log.messages if end in m))
+
+    def test_long_condition_list(self):
+        """Each condition of a long list stays in it as the list grows: a match at each place of the list counts."""
+        for n, place in LIST_PLACES:
+            with self.subTest(conditions=n, place=place):
+                condition = " || ".join("$$USER == alice" if i == place else "$$USER == u%d" % i for i in range(n))
+                self.assertEqual(self.custom("if (%s) set $$CUSTOM_0 = found" % condition)[0], "found")
 
     def test_deepest_condition_in_the_deepest_block(self):
         """The limits of blocks and of conditions together fit on the stack."""

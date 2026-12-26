@@ -2011,8 +2011,19 @@ void common_usage(void)
 
 struct mavis_cond *mavis_cond_add(struct mavis_cond *a, mem_t *mem, struct mavis_cond *b)
 {
-    if (a->m.n && !(a->m.n & 7))
-	a = mem_realloc(mem, a, sizeof(struct mavis_cond) + a->m.n * sizeof(struct mavis_cond *));
+    int room = (int) (sizeof(a->m.e) / sizeof(a->m.e[0]));
+    // a full list doubles its room: at room, 2 * room, 4 * room, ... conditions
+    if (a->m.n >= room && !(a->m.n & (a->m.n - 1))) {
+	size_t used = sizeof(struct mavis_cond) + (a->m.n - room) * sizeof(struct mavis_cond *);
+	size_t len = used + a->m.n * sizeof(struct mavis_cond *);
+	if (mem) {
+	    // mem_realloc() searches all the memory of mem; the old room stays in mem until mem goes
+	    struct mavis_cond *n = mem_alloc(mem, len);
+	    memcpy(n, a, used);
+	    a = n;
+	} else
+	    a = Xrealloc(a, len);
+    }
 
     a->m.e[a->m.n] = b;
     a->m.n++;
@@ -2408,17 +2419,22 @@ static struct mavis_cond *mavis_cond_parse_r(struct sym *sym, mem_t *mem, int de
     if (depth > COND_DEPTH_MAX)
 	parse_error(sym, "Condition nested too deeply.");
     switch (sym->code) {
-    case S_leftbra:
-	sym_get(sym);
-	m = mavis_cond_add(mavis_cond_new(sym, mem, S_or), mem, mavis_cond_parse_r(sym, mem, depth + 1));
-	if (sym->code == S_and)
-	    m->type = S_and;
-	while (sym->code == S_and || sym->code == S_or) {
+    case S_leftbra:{
 	    sym_get(sym);
-	    m = mavis_cond_add(m, mem, mavis_cond_parse_r(sym, mem, depth + 1));
+	    u_int line = sym->line;
+	    m = mavis_cond_parse_r(sym, mem, depth + 1);
+	    // one condition in brackets is that condition: no list
+	    if (sym->code == S_and || sym->code == S_or) {
+		m = mavis_cond_add(mavis_cond_new(sym, mem, sym->code), mem, m);
+		m->line = line;
+	    }
+	    while (sym->code == S_and || sym->code == S_or) {
+		sym_get(sym);
+		m = mavis_cond_add(m, mem, mavis_cond_parse_r(sym, mem, depth + 1));
+	    }
+	    parse(sym, S_rightbra);
+	    return m;
 	}
-	parse(sym, S_rightbra);
-	return m;
     case S_exclmark:
 	sym_get(sym);
 	m = mavis_cond_add(mavis_cond_new(sym, mem, S_exclmark), mem, mavis_cond_parse_r(sym, mem, depth + 1));
@@ -2515,28 +2531,12 @@ static struct mavis_cond *mavis_cond_parse_r(struct sym *sym, mem_t *mem, int de
     }
 }
 
-void mavis_cond_optimize(struct mavis_cond **m, mem_t *mem)
-{
-    struct mavis_cond *p;
-    while (*m && ((*m)->type == S_or || (*m)->type == S_and)
-	   && (*m)->m.n == 1) {
-	p = *m;
-	*m = (*m)->m.e[0];
-	mem_free(mem, &p);
-    }
-    if (*m)
-	for (int i = 0; i < (*m)->m.n; i++)
-	    if ((*m)->type == S_or || (*m)->type == S_and || (*m)->type == S_exclmark)
-		mavis_cond_optimize(&(*m)->m.e[i], mem);
-}
-
 struct mavis_cond *mavis_cond_parse(struct sym *sym, mem_t *mem)
 {
     struct sym *cond_sym = NULL;
     if (sym_normalize_cond_start(sym, &cond_sym)) {
 	struct mavis_cond *m = mavis_cond_parse_r(cond_sym, mem, 0);
 	sym_child_free(cond_sym);
-	mavis_cond_optimize(&m, mem);
 	return m;
     }
     return mavis_cond_parse_r(sym, mem, 0);

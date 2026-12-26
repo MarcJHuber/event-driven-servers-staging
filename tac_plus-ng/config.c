@@ -6159,17 +6159,22 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
     if (depth > COND_DEPTH_MAX)
 	parse_error(sym, "Condition nested too deeply.");
     switch (sym->code) {
-    case S_leftbra:
-	sym_get(sym);
-	m = mavis_cond_add(mavis_cond_new(sym, mem, S_or), mem, tac_script_cond_parse_r(sym, mem, realm, user, depth + 1));
-	if (sym->code == S_and)
-	    m->type = S_and;
-	while (sym->code == S_and || sym->code == S_or) {
+    case S_leftbra:{
 	    sym_get(sym);
-	    m = mavis_cond_add(m, mem, tac_script_cond_parse_r(sym, mem, realm, user, depth + 1));
+	    u_int line = sym->line;
+	    m = tac_script_cond_parse_r(sym, mem, realm, user, depth + 1);
+	    // one condition in brackets is that condition: no list
+	    if (sym->code == S_and || sym->code == S_or) {
+		m = mavis_cond_add(mavis_cond_new(sym, mem, sym->code), mem, m);
+		m->line = line;
+	    }
+	    while (sym->code == S_and || sym->code == S_or) {
+		sym_get(sym);
+		m = mavis_cond_add(m, mem, tac_script_cond_parse_r(sym, mem, realm, user, depth + 1));
+	    }
+	    parse(sym, S_rightbra);
+	    return m;
 	}
-	parse(sym, S_rightbra);
-	return m;
     case S_exclmark:
 	sym_get(sym);
 	m = mavis_cond_add(mavis_cond_new(sym, mem, S_exclmark), mem, tac_script_cond_parse_r(sym, mem, realm, user, depth + 1));
@@ -6569,7 +6574,6 @@ static struct mavis_cond *tac_script_cond_parse(struct sym *sym, mem_t *mem, tac
 	struct mavis_cond *m = tac_script_cond_parse_r(cond_sym, mem, realm, user, 0);
 	report(NULL, LOG_DEBUG, DEBUG_PARSE_FLAG, "normalized condition: %s", cond_sym->in);
 	sym_child_free(cond_sym);
-	mavis_cond_optimize(&m, mem);	//FIXME
 	return m;
     }
     return tac_script_cond_parse_r(sym, mem, realm, user, 0);
