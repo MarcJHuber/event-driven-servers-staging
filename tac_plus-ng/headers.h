@@ -1013,6 +1013,7 @@ void rad_send_authen_reply(tac_session *, u_char, char *);
 void rad_send_acct_reply(tac_session * session);
 void rad_send_error(tac_session * session, uint32_t cause);
 size_t rad_ma_reserve(tac_session * session);
+int rad_copy_proxy_state(tac_session *, u_char *, size_t *);
 #ifdef WITH_SSL
 u_char rad_request_eap_identifier(tac_session *);
 void rad_send_eap_reply(tac_session *, u_char, const u_char *, size_t, const u_char *, size_t);

@@ -1,17 +1,24 @@
-"""RADIUS: a reply has all configured attributes, or the request fails."""
+"""RADIUS: a reply has all configured attributes and the Proxy-State of the request, or the request fails."""
 
 import os
+import struct
 import time
 import unittest
 
 from tactest import DaemonTestCase, Syslog, features, needs_loopback_net, needs_syslog, radius, syslog_outside
-from test_radius import DICTIONARY, NAS, SECRET
+from test_radius import ACCT_START, ACL_DOWNLOAD, CISCO_VENDOR, DICTIONARY, NAS, SECRET, VENDOR_SPECIFIC, dacl_ace, \
+    dacl_config, dacl_pairs
 
 CLASS = 25
+STATUS_SERVER = 12
+PROTOCOL_ERROR = 52
 # the attribute bytes of a reply: 4096 bytes less the header and, in a build with OpenSSL, the Message-Authenticator
 ROOM = 4096 - 20 - (18 if "openssl" in features() else 0)
 # 16 Class attributes of 252 bytes and a last one that ends at ROOM
 FULL = ["a" * 250] * 16 + ["b" * (ROOM - 16 * 252 - 2)]
+PROXY_STATES = [b"first", b"\x00second\xff"]
+# 40 ACEs of the largest size need 3 pages of 4096 bytes: the first reply is an Access-Challenge
+DACL_ACES = [dacl_ace(n, 247) for n in range(1, 41)]
 
 
 def profile_sets(values):
@@ -52,8 +59,10 @@ POLICY = """
 	user toolong { password login = clear pw profile = reply }
 	user many { password login = clear pw profile = reply }
 	user octets { password login = clear pw profile = reply }
+	user alice { password login = clear pw profile = reply }
+	user refused { password login = error }
 """ % (DICTIONARY, SECRET, profile_sets(FULL), profile_sets(FULL + ["c"]), "d" * 254,
-       profile_sets("c%d" % i for i in range(257)))
+       profile_sets("c%d" % i for i in range(257))) + dacl_config("bigacl", DACL_ACES)
 
 
 @needs_loopback_net
@@ -111,3 +120,69 @@ class ReplyAttributes(DaemonTestCase):
             while not any(text in m for m in log.messages) and time.monotonic() < deadline:
                 time.sleep(0.05)
             self.assertEqual(sum(text in m for m in log.messages), 1, log.messages)
+
+
+@needs_loopback_net
+class ProxyStateEcho(DaemonTestCase):
+    """RFC 2865 5.33: each reply has the Proxy-State attributes of the request, unchanged and in their order.
+
+    Only rad_send_eap_reply() copied them: the other replies had none, and a proxy could not match them.
+    """
+
+    CONFIG = POLICY
+    UDP = True
+
+    def radius(self, secret, **kw):
+        kw.setdefault("source", NAS)
+        return super().radius(secret, **kw)
+
+    def proxy(self, states=PROXY_STATES):
+        return [(radius.PROXY_STATE, s) for s in states]
+
+    def assert_echo(self, r, code, states=PROXY_STATES):
+        self.assertEqual(r.code_name, code, r)
+        self.assertEqual(r.get(radius.PROXY_STATE), list(states), r)
+        if "openssl" in features():
+            self.assertIs(r.message_authenticator, True)
+
+    def test_access_accept(self):
+        r = self.radius(SECRET).access_request("alice", "pw", self.proxy(), message_authenticator=True)
+        self.assert_echo(r, "Access-Accept")
+
+    def test_access_reject(self):
+        r = self.radius(SECRET).access_request("alice", "wrong", self.proxy(), message_authenticator=True)
+        self.assert_echo(r, "Access-Reject")
+
+    def test_accounting_response(self):
+        r = self.radius(SECRET).accounting_request(ACCT_START + self.proxy(), message_authenticator=True)
+        self.assert_echo(r, "Accounting-Response")
+
+    def test_protocol_error(self):
+        r = self.radius(SECRET).access_request("refused", "pw", self.proxy(), message_authenticator=True)
+        self.assert_echo(r, str(PROTOCOL_ERROR))
+
+    def test_status_server(self):
+        req = radius.Packet(STATUS_SERVER, attributes=self.proxy())
+        self.assert_echo(self.radius(SECRET).exchange(req, message_authenticator=True), "Access-Accept")
+
+    def test_access_challenge(self):
+        marker = struct.pack("!IBB", CISCO_VENDOR, 1, len(ACL_DOWNLOAD) + 2) + ACL_DOWNLOAD
+        attrs = [(VENDOR_SPECIFIC, marker)] + self.proxy([b"p" * 253, b"q" * 253])
+        pairs, state = [], None
+        while True:
+            r = self.radius(SECRET).access_request("#ACSACL#bigacl-00000000", "", attrs + (state or []),
+                                                   message_authenticator=True)
+            self.assertLessEqual(len(r.raw), 4096)
+            pairs += dacl_pairs(r)
+            if r.code_name != "Access-Challenge":
+                break
+            self.assert_echo(r, "Access-Challenge", [b"p" * 253, b"q" * 253])
+            state = [(radius.STATE, r.get(radius.STATE)[0])]
+        self.assert_echo(r, "Access-Accept", [b"p" * 253, b"q" * 253])
+        self.assertEqual(pairs, ["ip:inacl#%d=%s" % (n, ace) for n, ace in enumerate(DACL_ACES, 1)])
+
+    def test_no_room_for_the_proxy_state_rejects(self):
+        """The profile fills the Access-Accept: the reply is an Access-Reject with the Proxy-State."""
+        r = self.radius(SECRET).access_request("full", "pw", self.proxy(), message_authenticator=True)
+        self.assert_echo(r, "Access-Reject")
+        self.assertEqual(r.get(CLASS), [])

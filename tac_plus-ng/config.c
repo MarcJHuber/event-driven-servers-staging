@@ -7295,11 +7295,17 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
 
 int rad_attr_add_dacl(tac_session *session, struct rad_dacl *dacl, uint32_t *i)
 {
-    if (!dacl || !session->radius_data)
+    size_t proxy_len;
+    if (!dacl || !session->radius_data || !rad_copy_proxy_state(session, NULL, &proxy_len))
 	return -1;
 
+    // the header, the Message-Authenticator, the State and the Proxy-State that rad_send_authen_reply() echoes
+    size_t reserve = RADIUS_HDR_SIZE + rad_ma_reserve(session) + 6 + proxy_len;
+    if (session->radius_data->data_len + reserve > sizeof(session->radius_data->data))
+	return -1;
     u_char *data = session->radius_data->data + session->radius_data->data_len;
-    u_char *data_end = session->radius_data->data + sizeof(session->radius_data->data) - RADIUS_HDR_SIZE - rad_ma_reserve(session) /* Message Authenticator */  - 6 /* State */ ;
+    u_char *data_end = session->radius_data->data + sizeof(session->radius_data->data) - reserve;
+    uint32_t first = *i;
 
     // add_dacl() refuses an entry that does not fit in one AV pair
     while (*i < dacl->nace && data + 6 + 2 + dacl->ace[*i].iov_len + dacl->prefix.len + 16 < data_end) {
@@ -7323,6 +7329,10 @@ int rad_attr_add_dacl(tac_session *session, struct rad_dacl *dacl, uint32_t *i)
 	memcpy(data, dacl->ace[*i].iov_base, dacl->ace[*i].iov_len);
 	data += dacl->ace[*i].iov_len;
 	(*i)++;
+    }
+    if (*i == first && *i < dacl->nace) {
+	report(session, LOG_ERR, ~0, "dacl %s: entry %u does not fit the reply", dacl->key.name.txt, *i + 1);
+	return -1;
     }
     if (*i < dacl->nace) {
 	uint32_t u = htonl(*i);

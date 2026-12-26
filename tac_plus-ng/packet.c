@@ -122,11 +122,17 @@ static tac_pak *new_pak(tac_session *session, u_char type, int len)
 
 static void set_response_authenticator(tac_session * session, rad_pak_hdr * pak);
 
+// the bytes of the Message-Authenticator that new_rad_pak() adds to a reply with this code
+static size_t rad_reply_ma_reserve(tac_session *session, u_char code)
+{
+    if ((code == RADIUS_CODE_ACCOUNTING_RESPONSE) && !session->radius_data->message_authenticator_seen)
+	return 0;
+    return rad_ma_reserve(session);
+}
+
 static tac_pak *new_rad_pak(tac_session *session, u_char code)
 {
-    size_t reserve = rad_ma_reserve(session);
-    if ((code == RADIUS_CODE_ACCOUNTING_RESPONSE) && !session->radius_data->message_authenticator_seen)
-	reserve = 0;
+    size_t reserve = rad_reply_ma_reserve(session, code);
     session->radius_data->data_len += reserve;
     int len = session->radius_data->data_len + RADIUS_HDR_SIZE;
     tac_pak *pak = mem_alloc(session->ctx->mem, sizeof(struct tac_pak) + len);
@@ -465,6 +471,59 @@ static void set_response_authenticator(tac_session *session, rad_pak_hdr *pak)
 
 #define MAXIMUM_QUEUED_PACKETS 64
 
+/*
+ * RFC 2865 5.33: Proxy-State attributes are added by proxies and MUST be
+ * copied unmodified, in order, into the reply. Walk the request attributes
+ * and either measure them (*dst == NULL) or copy them to dst. Returns 0 if
+ * the request attributes are malformed, else 1 with *len set.
+ */
+int rad_copy_proxy_state(tac_session *session, u_char *dst, size_t *len)
+{
+    struct radius_data *rd = session ? session->radius_data : NULL;
+    rad_pak_hdr *pak;
+    u_char *p, *e;
+    size_t total = 0;
+
+    *len = 0;
+    if (!rd || !(pak = rd->pak_in))
+	return 1;
+    if (ntohs(pak->length) < RADIUS_HDR_SIZE)
+	return 0;
+
+    p = RADIUS_DATA(pak);
+    e = p + ntohs(pak->length) - RADIUS_HDR_SIZE;
+    while (p + 2 <= e) {
+	size_t alen = p[1];
+
+	if (alen < 2 || alen > (size_t) (e - p))
+	    return 0;
+	if (p[0] == RADIUS_A_PROXY_STATE) {
+	    if (dst)
+		memcpy(dst + total, p, alen);
+	    total += alen;
+	}
+	p += alen;
+    }
+    if (p != e)
+	return 0;
+    *len = total;
+    return 1;
+}
+
+// malformed backend data fails the request: an Access-Reject without attributes
+static u_char rad_reply_code(tac_session *session, u_char status)
+{
+    if (session->bad_backend_data && status != RADIUS_CODE_ACCESS_REJECT && status != RADIUS_CODE_ACCOUNTING_RESPONSE) {
+	report(session, LOG_ERR, ~0, "user %s: malformed backend data or a regex match error, access is rejected", session->username.txt);
+	status = RADIUS_CODE_ACCESS_REJECT;
+    }
+    if (session->bad_backend_data) {
+	memset(session->radius_data->data, 0, sizeof(session->radius_data->data));
+	session->radius_data->data_len = 0;
+    }
+    return status;
+}
+
 // sends the attributes in session->radius_data as they are
 static int rad_queue_reply(tac_session *session, u_char status)
 {
@@ -490,16 +549,41 @@ static int rad_queue_reply(tac_session *session, u_char status)
     return 0;
 }
 
+#ifdef WITH_SSL
+// for rad_send_eap_reply(), which adds the Proxy-State itself
 static int rad_send_reply(tac_session *session, u_char status)
 {
-    if (session->bad_backend_data && status != RADIUS_CODE_ACCESS_REJECT && status != RADIUS_CODE_ACCOUNTING_RESPONSE) {
-	report(session, LOG_ERR, ~0, "user %s: malformed backend data or a regex match error, access is rejected", session->username.txt);
-	status = RADIUS_CODE_ACCESS_REJECT;
+    return rad_queue_reply(session, rad_reply_code(session, status));
+}
+#endif
+
+// a reply without EAP: the Proxy-State of the request goes after the other attributes
+static int rad_send_plain_reply(tac_session *session, u_char status)
+{
+    struct radius_data *rd = session->radius_data;
+    size_t proxy_len, room;
+
+    status = rad_reply_code(session, status);
+    if (!rad_copy_proxy_state(session, NULL, &proxy_len)) {
+	report(session, LOG_ERR, ~0, "malformed request attributes, no reply");
+	cleanup_session(session, 1);
+	return 0;
     }
-    if (session->bad_backend_data) {
-	memset(session->radius_data->data, 0, sizeof(session->radius_data->data));
-	session->radius_data->data_len = 0;
+    room = RADIUS_MAX_ATTRIBUTES - rad_reply_ma_reserve(session, status);
+    if (rd->data_len + proxy_len > room) {
+	report(session, LOG_ERR, ~0, "user %s: no room for the Proxy-State of the request, the reply has no other attributes",
+	       session->username.txt);
+	if (status == RADIUS_CODE_ACCESS_ACCEPT || status == RADIUS_CODE_ACCESS_CHALLENGE)
+	    status = RADIUS_CODE_ACCESS_REJECT;
+	rd->data_len = 0;
+	if (proxy_len > room) {
+	    report(session, LOG_ERR, ~0, "no room for the Proxy-State of the request, no reply");
+	    cleanup_session(session, 1);
+	    return 0;
+	}
     }
+    rad_copy_proxy_state(session, rd->data + rd->data_len, &proxy_len);
+    rd->data_len += proxy_len;
     return rad_queue_reply(session, status);
 }
 
@@ -526,13 +610,13 @@ void rad_send_authen_reply(tac_session *session, u_char status, char *msg)
 	    session->radius_data->data_len = data_len + 2 + msg_len;
 	}
     }
-    if (rad_send_reply(session, status))
+    if (rad_send_plain_reply(session, status))
 	cleanup(session->ctx, session->ctx->sock);
 }
 
 void rad_send_acct_reply(tac_session *session)
 {
-    if (rad_send_reply(session, RADIUS_CODE_ACCOUNTING_RESPONSE))
+    if (rad_send_plain_reply(session, RADIUS_CODE_ACCOUNTING_RESPONSE))
 	cleanup(session->ctx, session->ctx->sock);
 }
 
@@ -643,45 +727,6 @@ size_t rad_eap_effective_payload_len(tac_session *session, u_char code)
 	out += len - in;	/* malformed tail, preserved by rad_strip_attribute() */
 
     return out;
-}
-
-/*
- * RFC 2865 5.33: Proxy-State attributes are added by proxies and MUST be
- * copied unmodified, in order, into the reply. Walk the request attributes
- * and either measure them (*dst == NULL) or copy them to dst. Returns 0 if
- * the request attributes are malformed, else 1 with *len set.
- */
-static int rad_copy_proxy_state(tac_session *session, u_char *dst, size_t *len)
-{
-    struct radius_data *rd = session ? session->radius_data : NULL;
-    rad_pak_hdr *pak;
-    u_char *p, *e;
-    size_t total = 0;
-
-    *len = 0;
-    if (!rd || !(pak = rd->pak_in))
-	return 1;
-    if (ntohs(pak->length) < RADIUS_HDR_SIZE)
-	return 0;
-
-    p = RADIUS_DATA(pak);
-    e = p + ntohs(pak->length) - RADIUS_HDR_SIZE;
-    while (p + 2 <= e) {
-	size_t alen = p[1];
-
-	if (alen < 2 || alen > (size_t) (e - p))
-	    return 0;
-	if (p[0] == RADIUS_A_PROXY_STATE) {
-	    if (dst)
-		memcpy(dst + total, p, alen);
-	    total += alen;
-	}
-	p += alen;
-    }
-    if (p != e)
-	return 0;
-    *len = total;
-    return 1;
 }
 
 /*
@@ -937,7 +982,7 @@ void rad_send_error(tac_session *session, uint32_t cause)
 	memcpy(data, &cause, 4);
 	session->radius_data->data_len = data_len + 6;
     }
-    if (rad_send_reply(session, RADIUS_CODE_PROTOCOL_ERROR))
+    if (rad_send_plain_reply(session, RADIUS_CODE_PROTOCOL_ERROR))
 	cleanup(session->ctx, session->ctx->sock);
 }
 
