@@ -5806,6 +5806,84 @@ class EapDnsResumeUseAfterFree(EapTlsTestCase):
         self.assertEqual(again.code_name, "Access-Challenge", again)
 
 
+EAP_MAVIS_USERS = {"mavis-user": {"password": "pw", "profile": "{ profile = eap-profile }"}}
+EAP_MAVIS_POLICY = ("\tradius.access log = authentication\n" + Stub.module(childs=(1, 1)) + eap_policy(users="")
+                    + "\tuser backend = mavis\n")
+
+
+class EapTlsMavisPendingConnectionClosed(EapTlsTestCase):
+    """RADIUS/TCP: the connection closes while MAVIS answers; the final ACK on a new connection gets an EAP-Failure, not silence."""
+
+    POLICY = EAP_MAVIS_POLICY
+
+    def final_ack(self, peer, ack_identifier, client):
+        return EapTlsMavisPending.final_ack(self, peer, ack_identifier, client)
+
+    def test_final_ack_on_a_new_connection(self):
+        stub = Stub(self.daemon)
+        stub.set(users=EAP_MAVIS_USERS, hold=1)
+        cert = self.ca.issue("mavis-user", "/CN=mavis-user")
+        c = self.radius("radsecret", tcp=True)
+        peer = EapTlsPeer(c, self.ca, "mavis-user", cert=cert)
+        ack_identifier = peer.handshake_to_final_ack()
+        c.send_raw(self.final_ack(peer, ack_identifier, c))
+        deadline = time.monotonic() + 10
+        while not stub.requests(type="INFO") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(stub.requests(type="INFO"))
+        c.close()
+        time.sleep(0.5)  # the daemon sees the closed connection
+        stub.release(1)
+        c2 = self.radius("radsecret", tcp=True)
+        c2.send_raw(self.final_ack(peer, ack_identifier, c2))
+        c2.sock.settimeout(5)
+        reply = radius.Packet.decode(c2.recv_raw())
+        self.assertEqual(reply.code_name, "Access-Reject")
+        self.assertEqual(radius.eap_from_reply(reply)[0], radius.EAP_FAILURE)
+
+
+class EapTlsMavisPending(EapTlsTestCase):
+    """A retransmitted final ACK while the MAVIS answer is open: the answer completes the first request only."""
+
+    POLICY = EAP_MAVIS_POLICY
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+        self.stub.set(users=EAP_MAVIS_USERS, hold=1)
+
+    def final_ack(self, peer, ack_identifier, client):
+        attrs = [(radius.USER_NAME, peer.identity.encode())] + radius.eap_attributes(radius.eap_tls_ack(ack_identifier))
+        attrs.append((radius.STATE, peer.state))
+        # a new Packet has a new RADIUS identifier and authenticator, as a NAS that gave up on the first one
+        return radius.Packet(radius.ACCESS_REQUEST, attributes=attrs).encode(client.secret, message_authenticator=True)
+
+    def replies(self, client, timeout):
+        codes = []
+        client.sock.settimeout(timeout)
+        try:
+            while True:
+                codes.append(radius.Packet.decode(client.recv_raw()).code_name)
+        except TimeoutError:
+            pass
+        return codes
+
+    def test_new_radius_identifier_while_pending(self):
+        cert = self.ca.issue("mavis-user", "/CN=mavis-user")
+        c = self.radius("radsecret")
+        peer = EapTlsPeer(c, self.ca, "mavis-user", cert=cert)
+        ack_identifier = peer.handshake_to_final_ack()
+        c.send_raw(self.final_ack(peer, ack_identifier, c))
+        deadline = time.monotonic() + 10
+        while not self.stub.requests(type="INFO") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(self.stub.requests(type="INFO"))
+        c.send_raw(self.final_ack(peer, ack_identifier, c))
+        self.assertEqual(self.replies(c, 1.5), [], "a retransmission got a reply while the MAVIS answer was open")
+        self.stub.release(1)
+        self.assertEqual(self.replies(c, 3), ["Access-Accept"])
+
+
 class DemoCA:
     """The root of the shipped sample/democa CA, with the context() interface of tactest.tls.CA."""
 

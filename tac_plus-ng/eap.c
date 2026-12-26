@@ -946,6 +946,14 @@ static void eap_identity_authorize(tac_session *session, struct eap_session *es,
     eap_authorize(session);
 }
 
+// the session ends before the MAVIS answer: a retransmitted final ACK gets an EAP-Failure
+void eap_authorize_cancel(tac_session *session)
+{
+    struct eap_session *es = eap_lookup(session, session->eap.state, session->eap.state_len);
+    if (es)
+	es->flags &= ~EAP_F_AUTHZ_PENDING;
+}
+
 void eap_identity_authorize_final(tac_session *session)
 {
     struct eap_session *es = eap_lookup(session, session->eap.state, session->eap.state_len);
@@ -1859,10 +1867,6 @@ void eap_radius_request(tac_session *session)
 	    return;
 	}
 	eap_update_mtu(session, es);
-	if (es->flags & EAP_F_AUTHZ_PENDING) {	// a retransmission while MAVIS answers: the answer completes the first request
-	    cleanup_session(session, 0);
-	    return;
-	}
 	es->first_type = EAP_TYPE_IDENTITY;
 	/* Set the flag before sending: an oversized first reply makes
 	   eap_send_request() drop the session, and nothing may touch it
@@ -1954,6 +1958,11 @@ void eap_radius_request(tac_session *session)
     /* A Framed-MTU in any Access-Request of the conversation may only lower
        the session's limit; keep the lowest value seen. */
     eap_update_mtu(session, es);
+
+    if (es->flags & EAP_F_AUTHZ_PENDING) {	// a retransmission while MAVIS answers: the answer completes the first request
+	cleanup_session(session, 0);
+	return;
+    }
 
     /*
      * RFC 5216 2.1.5: retransmitted fragments keep the same Identifier.
