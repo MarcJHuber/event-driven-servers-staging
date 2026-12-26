@@ -280,6 +280,13 @@ class PapChap(DaemonTestCase):
     def test_chap_wrong_password_fails(self):
         self.assertEqual(self.connect().chap("alice", "wrong").status_name, "FAIL")
 
+    def test_chap_response_with_one_wrong_byte_fails(self):
+        """The first and the last byte: a CHAP response that differs in one byte only is wrong too."""
+        for byte in (0, 15):
+            with self.subTest(byte=byte):
+                self.assertEqual(self.connect().chap("alice", "alicepw", flip=byte).status_name, "FAIL")
+        self.assertEqual(self.connect().chap("alice", "alicepw").status_name, "PASS")
+
 
 class Transport(DaemonTestCase):
     CONFIG = USERS

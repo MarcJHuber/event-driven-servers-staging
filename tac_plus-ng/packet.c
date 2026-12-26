@@ -1559,7 +1559,7 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_
 		{.iov_base = k->key,.iov_len = k->len }
 	    };
 	    md5v(digest, MD5_LEN, iov, 4);
-	    if (!memcmp(digest, pak->authenticator, 16))
+	    if (!memcmp_const_time(digest, pak->authenticator, 16))
 		break;
 	}
 	if (!k) {
@@ -1607,7 +1607,7 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_
 		 ma_calculated, &ma_calculated_len);
 	    memcpy(message_authenticator, ma_original, 16);
 	    memcpy(pak->authenticator, authenticator_original, 16);
-	    if (!memcmp(ma_original, ma_calculated, 16)) {
+	    if (!memcmp_const_time(ma_original, ma_calculated, 16)) {
 		*message_authenticator_seen = -1;
 		if (ctx->key->warn && (ctx->key->warn <= io_now.tv_sec))
 		    report(NULL, LOG_INFO_KEY, ~0, "%s uses deprecated radius key (line %d)", ctx->device_addr_ascii.txt, ctx->key->line);

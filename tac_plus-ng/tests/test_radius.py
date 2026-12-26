@@ -28,6 +28,7 @@
 
 """RADIUS: Access-Request with PAP over UDP and RADIUS/TCP."""
 
+import hashlib
 import os
 import re
 import select
@@ -539,6 +540,25 @@ class Pap(DaemonTestCase):
         r = self.radius(SECRET).access_request("alice", "alicepw", message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Accept", r)
 
+    def test_request_authenticator_with_one_wrong_byte_gets_no_answer(self):
+        """RFC 2866 3: an Accounting-Request with a wrong Request Authenticator is discarded, also with only one byte wrong."""
+        def right():
+            req = radius.Packet(radius.ACCOUNTING_REQUEST, authenticator=bytes(16), attributes=ACCT_START)
+            req.authenticator = hashlib.md5(req.encode(SECRET) + SECRET.encode()).digest()
+            return req
+
+        for byte in (0, 15):
+            with self.subTest(byte=byte):
+                req = right()
+                wrong = bytearray(req.authenticator)
+                wrong[byte] ^= 1
+                req.authenticator = bytes(wrong)
+                c = self.radius(SECRET, timeout=2.0)
+                c.send_raw(req.encode(SECRET))
+                with self.assertRaises(TimeoutError):
+                    c.recv_raw()
+        self.assertEqual(self.radius(SECRET).exchange(right()).code_name, "Accounting-Response")
+
     def test_message_authenticator_is_the_first_attribute(self):
         """radcli 1.5 refuses a reply without a Message-Authenticator as its first attribute (a build with OpenSSL)."""
         if "openssl" not in features():
@@ -958,6 +978,20 @@ class MessageAuthenticator(DaemonTestCase):
         with self.assertRaises(TimeoutError):
             c.recv_raw()
         # the same request with the right one is answered
+        r = self.radius(SECRET).exchange(self.request(), message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept")
+
+    def test_message_authenticator_with_one_wrong_byte_gets_no_answer(self):
+        """The first and the last byte: a Message-Authenticator that differs in one byte only is wrong too."""
+        for byte in (0, 15):
+            with self.subTest(byte=byte):
+                req = self.request()
+                wrong = bytearray(req.encode(SECRET, message_authenticator=True)[-16:])
+                wrong[byte] ^= 1
+                c = self.radius(SECRET, timeout=2.0)
+                c.send_raw(req.encode(SECRET, message_authenticator=bytes(wrong)))
+                with self.assertRaises(TimeoutError):
+                    c.recv_raw()
         r = self.radius(SECRET).exchange(self.request(), message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Accept")
 

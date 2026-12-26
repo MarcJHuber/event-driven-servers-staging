@@ -56,6 +56,7 @@
 #endif
 
 #ifdef WITH_SSL
+#include <openssl/crypto.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <openssl/err.h>
@@ -1261,7 +1262,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 	if (SSL_version(ctx->tls) == TLS1_3_VERSION) {
 	    unsigned char buf[ctx->host->tls_psk_key->key.len];
 	    if (ctx->host->tls_psk_key->key.len != SSL_SESSION_get_master_key(SSL_get_session(ctx->tls), buf, ctx->host->tls_psk_key->key.len)
-		|| memcmp(buf, ctx->host->tls_psk_key->key.txt, ctx->host->tls_psk_key->key.len)) {
+		|| CRYPTO_memcmp(buf, ctx->host->tls_psk_key->key.txt, ctx->host->tls_psk_key->key.len)) {
 		// OpenSSL fall-through due to wrong client psk
 		reject_conn(ctx, "PSK", __func__, __LINE__);
 		return;
