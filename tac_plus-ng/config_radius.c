@@ -346,7 +346,7 @@ int rad_attr_val_dump(mem_t *mem, u_char *data, size_t data_len, char **buf, siz
 
     int add_separator = 0;
     int cut = 0;
-    while (data < data_end - dict->type_width - dict->length_width) {
+    while (data < data_end && (size_t) (data_end - data) >= dict->type_width + dict->length_width) {
 	u_char *d_start = data;
 	ssize_t d_len = data[1];
 	struct rad_dict *cur_dict = dict;

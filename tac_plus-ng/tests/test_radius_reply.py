@@ -1,5 +1,7 @@
 """RADIUS: a reply has all configured attributes and the Proxy-State of the request, or the request fails."""
 
+import hashlib
+import hmac
 import os
 import struct
 import time
@@ -10,6 +12,7 @@ from test_radius import ACCT_START, ACL_DOWNLOAD, CISCO_VENDOR, DICTIONARY, NAS,
     dacl_config, dacl_pairs
 
 CLASS = 25
+NAS_IDENTIFIER = 32
 STATUS_SERVER = 12
 PROTOCOL_ERROR = 52
 # the attribute bytes of a reply: 4096 bytes less the header and, in a build with OpenSSL, the Message-Authenticator
@@ -186,3 +189,34 @@ class ProxyStateEcho(DaemonTestCase):
         r = self.radius(SECRET).access_request("full", "pw", self.proxy(), message_authenticator=True)
         self.assert_echo(r, "Access-Reject")
         self.assertEqual(r.get(CLASS), [])
+
+
+@needs_loopback_net
+class ZeroLengthAttributeDump(DaemonTestCase):
+    """${args} shows a last attribute of zero length (2 bytes, header only).
+
+    rad_attr_val_dump() ran while 2 or more bytes were left after the next attribute, so it stopped before it.
+    """
+
+    CONFIG = POLICY + """
+	log radargs { destination = "$tmp/radargs.log" radius.access format = "$${user} ARGS $${args} END" }
+	radius.access log = radargs
+"""
+    UDP = True
+
+    def test_last_attribute_of_zero_length(self):
+        off = self.daemon.log_size("radargs")
+        c = self.radius(SECRET, source=NAS)
+        req = radius.Packet(radius.ACCESS_REQUEST)
+        # the Message-Authenticator goes first, so that the attribute of zero length is the last one
+        req.attributes = [(radius.MESSAGE_AUTHENTICATOR, bytes(16)), (radius.USER_NAME, b"alice"),
+                          (radius.USER_PASSWORD, radius.encrypt_password("pw", SECRET, req.authenticator)),
+                          (NAS_IDENTIFIER, b"")]
+        data = req.encode()
+        data = data[:22] + hmac.new(SECRET.encode(), data, hashlib.md5).digest() + data[38:]
+        c.send_raw(data)
+        r = radius.Packet.decode(c.recv_raw())
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        log = self.daemon.wait_log("radargs", "alice ARGS", offset=off)
+        line = next(line for line in log.splitlines() if "alice ARGS" in line)
+        self.assertRegex(line, r" alice ARGS Message-Authenticator=[0-9a-f ]+ User-Name=alice NAS-Identifier= END$")
