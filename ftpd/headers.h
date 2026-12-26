@@ -668,10 +668,10 @@ struct context {
     union {
 	u_int crc32;
 	myMD5_CTX md5context;
-#ifdef WITH_SSL
-	EVP_MD_CTX *mdctx;
-#endif
     } checksum;
+#ifdef WITH_SSL
+    EVP_MD_CTX *mdctx;		/* NULL unless an EVP checksum method runs */
+#endif
     set64 requests;
     set64 requests_dunno;
     set64 requests_site;
