@@ -996,7 +996,7 @@ static enum token check_access(tac_session *session, struct pwdat *pwdat, char *
 }
 
 #ifdef WITH_SSL
-int query_mavis_info_EAP(tac_session *session, void (*f)(tac_session *), enum pw_ix pw_ix)
+static int query_mavis_info_eap(tac_session *session, void (*f)(tac_session *), enum pw_ix pw_ix)
 {
     int res = !session->flag_mavis_info && (!session->user || (session->user && !session->user->dynamic && (session->ctx->realm->mavis_crl == TRISTATE_YES)));
     session->flag_mavis_info = 1;
@@ -1033,7 +1033,7 @@ void eap_authorize(tac_session *session)
     enum token mavis_res = session->mavisauth_res;	// the INFO answer: FAIL (S_deny) and ERROR (S_error) end the login
     session->mavisauth_res = lookup_and_set_user(session);
 
-    if (session->mavisauth_res == S_unknown && query_mavis_info(session, eap_authorize, PW_LOGIN))
+    if (session->mavisauth_res == S_unknown && query_mavis_info_eap(session, eap_authorize, PW_LOGIN))
 	return;
 
     if (mavis_res == S_deny || mavis_res == S_error) {
