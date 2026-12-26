@@ -1679,12 +1679,21 @@ static void rad_set_fields(tac_session *session)
     if (!session->username.len)
 	session->username.txt = NULL;
 
+    // these end at a NUL too, so that each condition, log and address sees the same text; empty is missing
     if (!rad_get
 	(session->radius_data->pak_in, session->mem, -1, RADIUS_A_CALLING_STATION_ID, S_string_keyword, &session->nac_addr_ascii.txt,
-	 &session->nac_addr_ascii.len))
-	session->nac_addr_valid = v6_ptoh(&session->nac_address, NULL, session->nac_addr_ascii.txt) ? 0 : 1;
+	 &session->nac_addr_ascii.len)) {
+	str_set(&session->nac_addr_ascii, session->nac_addr_ascii.txt, session->nac_addr_ascii.len);
+	if (session->nac_addr_ascii.len)
+	    session->nac_addr_valid = v6_ptoh(&session->nac_address, NULL, session->nac_addr_ascii.txt) ? 0 : 1;
+	else
+	    session->nac_addr_ascii.txt = NULL;
+    }
 
-    if (rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_NAS_PORT_ID, S_string_keyword, &session->port.txt, &session->port.len)) {
+    if (!rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_NAS_PORT_ID, S_string_keyword, &session->port.txt, &session->port.len)
+	&& !str_set(&session->port, session->port.txt, session->port.len)->len)
+	session->port.txt = NULL;
+    if (!session->port.txt) {
 	u_int port_id = 0;
 	if (!rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_NAS_PORT, S_integer, &port_id, NULL)) {
 	    char port[80];
