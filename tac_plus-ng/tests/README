@@ -97,9 +97,10 @@ in a user and mount namespace of their own, with "unshare" and "mount"
 Alpine: linux-pam-dev) and the modules pam_debug, pam_exec and
 pam_permit. Without a namespace they are skipped, as the VRF tests.
 
-One test of test_process.py attaches strace to spawnd to delay its
-messages to the workers. It runs in a user and mount namespace, where
-it can trace spawnd. Without strace the test is skipped.
+One test of test_process.py attaches strace to spawnd, so that each
+hand-over of a connection to a worker fails. It runs in a user and
+mount namespace, where it can trace spawnd. Without strace the test is
+skipped.
 
 run-tests configures and builds tac_plus-ng, the tactester client
 (only with OpenSSL; without it the tactester tests are skipped) and the

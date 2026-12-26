@@ -1447,6 +1447,17 @@ class WorkerConfigurationError(DaemonTestCase):
             self.assertLess(time.monotonic(), deadline, message + "\n" + d.stderr_tail())
             select.select([], [], [], 0.1)
 
+    def login_and_wait_for_done(self, d):
+        """A login, then spawnd reads its SCM_DONE, and so the SCM_MAX that the worker sent before on that socket.
+
+        A spawnd that read no SCM_MAX stops at a worker exit with 78 ("config_read" in periodics()).
+        """
+        self.login_within(d, 10, "no login before the change")
+        with d.connect(timeout=10.0) as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+            wait_for(self, lambda: connections(d.pid) > 0, "spawnd did not count the connection")
+        wait_for(self, lambda: connections(d.pid) == 0, "spawnd did not read SCM_DONE")
+
     def write(self, path, text):
         with open(path + ".new", "w") as f:
             f.write(text)
@@ -1454,7 +1465,7 @@ class WorkerConfigurationError(DaemonTestCase):
 
     def break_and_fix(self, d, path, bad, good):
         """Write bad to path, end the workers, see the new workers fail, then write good: a new worker serves."""
-        self.login_within(d, 10, "no login before the change")
+        self.login_and_wait_for_done(d)
         self.write(path, bad)
         for pid in d.workers():
             os.kill(pid, signal.SIGKILL)
@@ -1486,8 +1497,8 @@ class WorkerConfigurationError(DaemonTestCase):
     def test_new_workers_that_exit_before_the_hand_over_do_not_stop_the_service(self):
         """spawnd exited with EX_TEMPFAIL (75) when no new worker took the connection: "Giving up".
 
-        strace delays each sendmsg() of the master, so that each new worker reads the bad file and exits first.
-        spawnd logs each such exit (exit code 78) to syslog.
+        strace makes each sendmsg() of the master fail with ECONNREFUSED, the error for a new worker that exited
+        before the hand-over. A new worker reads the bad file and exits; spawnd logs that exit (exit code 78) to syslog.
         """
         if syslog_outside(self):
             return
@@ -1495,18 +1506,18 @@ class WorkerConfigurationError(DaemonTestCase):
         addresses = self.scratch_file("addresses", "127.0.0.3\n")
         d = self.start_daemon(POLICY + '\tdevice filenas {\n\t\taddress file = "%s"\n\t\tkey = filekey\n\t}\n' % addresses,
                               check=False)
-        self.login_within(d, 10, "no login before the change")
+        self.login_and_wait_for_done(d)
         self.write(addresses, "no-address\n")
         for pid in d.workers():
             os.kill(pid, signal.SIGKILL)
         tracer = subprocess.Popen(["strace", "-o", os.devnull, "-e", "trace=sendmsg", "-e",
-                                   "inject=sendmsg:delay_enter=3s", "-p", str(d.pid)],
+                                   "inject=sendmsg:error=ECONNREFUSED", "-p", str(d.pid)],
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.addCleanup(tracer.wait)
         self.addCleanup(tracer.terminate)
         self.assertIn(b"attached", tracer.stderr.readline())
         self.assertRejected(daemon=d, timeout=15.0)
-        wait_for(self, lambda: any(b"Giving up" in m for m in log.messages), "no new worker exited first")
+        wait_for(self, lambda: any(b"Giving up" in m for m in log.messages), "spawnd did not give up on the connection")
         tracer.terminate()
         tracer.wait()
         select.select([], [], [], 0.5)  # the master exited at once after "Giving up"
