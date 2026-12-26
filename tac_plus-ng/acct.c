@@ -161,9 +161,9 @@ void accounting(tac_session *session, tac_pak_hdr *hdr)
 	get_revmap_nac(session);
 
     if (session->service.txt && !strcmp(session->service.txt, "shell")) {
+	if (!session->ctx->correlation_ids)
+	    init_correlation(session->ctx);
 	if (session->cmdline.len || (acct->flags & TAC_PLUS_ACCT_FLAG_START)) {
-	    if (!session->ctx->correlation_ids)
-		init_correlation(session->ctx);
 	    struct correlation_id c;
 	    calc_correlation_hash(session, c.digest, 0);
 	    struct correlation_id *cid = (struct correlation_id *) RB_lookup(session->ctx->correlation_ids, &c);
