@@ -6006,6 +6006,18 @@ class EapTlsCrlBackend(EapTlsTestCase):
         self.assertIn('san="cert-user.example"', certdata)
         self.assertIn("serial=", certdata)
 
+    def test_nul_in_a_san_value(self):
+        self.stub.set(result={"CRL": "ACK"})
+        before = len(self.stub.requests())
+        # DER of the SANs "a.example<NUL>.evil" and "cert-user.example"
+        san = "DER:3024820f612e6578616d706c65002e6576696c8211636572742d757365722e6578616d706c65"
+        cert = self.ca.issue("nul-user", "/CN=cert-user", san=san)
+        _, reply = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=cert).handshake_reply()
+        self.assertEqual(reply.code_name, "Access-Accept")
+        certdata = self.stub.requests()[before]["certdata"]
+        self.assertNotIn("a.example", certdata)  # the value with the NUL byte is left out, not cut short
+        self.assertIn('san="cert-user.example"', certdata)
+
     def test_fail_rejects(self):
         reply, _ = self.login("NAK")
         self.assertEqual(reply.code_name, "Access-Reject")

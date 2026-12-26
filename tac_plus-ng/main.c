@@ -1210,6 +1210,17 @@ int tls_data_has_cert(struct tls_data *tls_data)
     return 0;
 }
 
+// a DNS or email SAN value as a C string; NULL for a value with a NUL or another control byte
+static char *san_value(mem_t *mem, const ASN1_STRING *s)
+{
+    const u_char *d = ASN1_STRING_get0_data(s);
+    int len = ASN1_STRING_length(s);
+    for (int i = 0; i < len; i++)
+	if (d[i] < 0x20 || d[i] == 0x7f)
+	    return NULL;
+    return mem_strndup(mem, (u_char *) d, len);
+}
+
 void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_too, SSL *ssl)
 {
     char *hex = "0123456789abcdef";
@@ -1307,8 +1318,9 @@ void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_to
 		switch (type) {
 		case GEN_DNS:
 		case GEN_EMAIL: {
-		    char *t = (char *) ASN1_STRING_get0_data(val->d.dNSName);
-		    tls_data->tls_peer_cert_san[tls_data->tls_peer_cert_san_count++] = mem_strdup(mem, t);
+		    char *t = san_value(mem, val->d.dNSName);
+		    if (t)
+			tls_data->tls_peer_cert_san[tls_data->tls_peer_cert_san_count++] = t;
 		    continue;
 		}
 		default:
@@ -1707,8 +1719,10 @@ static void accept_control_tls(struct context *ctx, int cur)
 			case GEN_DNS:
 #define CERT_SAN_PRIO 4
 			    if (prio <= CERT_SAN_PRIO) {
-				char *t = (char *) ASN1_STRING_get0_data(val->d.dNSName);
-				ctx->tls_data->tls_peer_cert_san[ctx->tls_data->tls_peer_cert_san_count++] = mem_strdup(ctx->mem, t);
+				char *t = san_value(ctx->mem, val->d.dNSName);
+				if (!t)
+				    continue;
+				ctx->tls_data->tls_peer_cert_san[ctx->tls_data->tls_peer_cert_san_count++] = t;
 				if (set_host_by_cn(ctx, t, &current_cn_len, check_name))
 				    prio = CERT_SAN_PRIO;
 			    }
