@@ -199,6 +199,45 @@ class ClientConditions(FlagTestCase):
         self.assertIn("%s:%d: Net 'mgmt-nte' not found. No client is in it." % (url, n), out)
 
 
+class RegexConditions(FlagTestCase):
+    """"user.tag", "device" and "aaa.protocol" with a regular expression.
+
+    "user.tag" matches the tags of the user, "device" the device address text (as "nas"), "aaa.protocol"
+    the protocol name, for example "tacacs.tcp".
+    """
+
+    CONFIG = """
+	user alice {
+		password login = clear alicepw
+		tag = ops
+	}
+	user bob {
+		password login = clear bobpw
+	}
+""" + shell_profile([
+        ("utag", "user.tag =~ /^ops$$/"),
+        ("utag-not", "user.tag !~ /^ops$$/"),
+        ("utag-dev", "user.tag =~ /^dev/"),
+        ("device", "device =~ /^127[.]0[.]0[.]1$$/"),
+        ("device-not", "device !~ /^127[.]0[.]0[.]1$$/"),
+        ("device-name", "device =~ /^localhost$$/"),
+        ("aaa", "aaa.protocol =~ /^tacacs[.]/"),
+        ("aaa-not", "aaa.protocol !~ /^tacacs[.]/"),
+        ("aaa-radius", "aaa.protocol =~ /^radius/"),
+    ])
+
+    def holds_for(self, user):
+        r = self.connect().author(user, ["service=shell", "cmd="])
+        self.assertTrue(r.ok, r)
+        return names(r)
+
+    def test_user_with_the_tag(self):
+        self.assertEqual(self.holds_for("alice"), ["aaa", "device", "utag"])
+
+    def test_user_without_tags(self):
+        self.assertEqual(self.holds_for("bob"), ["aaa", "device", "utag-not"])
+
+
 VENDOR_SPECIFIC = 26
 
 
