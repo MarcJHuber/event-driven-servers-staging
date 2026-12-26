@@ -95,8 +95,32 @@ def config(module):
 	authentication log = result
 	authorization log = result
 	radius.access log = result
+	# a placeholder user name of enable requests, like the names of the default enable user acl
+	acl placeholder {{ if (user =~ ^demo$$) permit deny }}
+	enable user acl = placeholder
 	ruleset {{ rule {{ script {{ permit }} }} }}
 """
+
+
+@needs_loopback_net
+class EnableUserAclLabel(DaemonTestCase):
+    """do_enable() evaluates "enable user acl" before the device script only: a label of the script stays."""
+
+    CONFIG = f"""
+	device enable {{
+		address = {ENABLE_DEVICE}
+		key = tactest
+		enable 15 = clear devicepw
+		script {{ label = restricted }}
+	}}
+	acl placeholder {{ label = normal if (user =~ ^demo$$) permit deny }}
+	enable user acl = placeholder
+	ruleset {{ rule {{ script {{ if ("$${{label}}" == restricted) deny permit }} }} }}
+"""
+
+    def test_label_of_the_device_script(self):
+        r = self.connect(source=ENABLE_DEVICE).enable("devicepw", user="bob")
+        self.assertEqual(r.statuses, ["GETPASS", "FAIL"], r)
 
 
 class UnsentRequests:
@@ -150,6 +174,15 @@ class UnsentRequests:
         offset = self.daemon.log_size("result")
         self.assertEqual(self.connect(source=ENABLE_DEVICE).enable("devicepw", user="bob").status_name, "FAIL")
         self.logged(offset, "bob", "deny")
+
+    @needs_loopback_net
+    def test_enable_without_a_user_name(self):
+        """Without a user name, or with a placeholder name, there is no user to find: the enable password of the device decides."""
+        for user in ("", "demo"):
+            for password, status in (("devicepw", "PASS"), ("wrong", "FAIL")):
+                with self.subTest(user=user, password=password):
+                    r = self.connect(source=ENABLE_DEVICE).enable(password, user=user)
+                    self.assertEqual(r.statuses, ["GETPASS", status], r)
 
     @needs_loopback_net
     def test_mfa(self):
