@@ -841,9 +841,11 @@ class RewriteUserError(TacPlusTestCase):
         self.stub = Stub(self.daemon)
         self.stub.set(users={"cust1-alice": {"password": "pw", "profile": self.PROFILE},
                              "bob\udcff": {"password": "pw", "profile": self.PROFILE}})
+        self.journal_start = len(self.stub.requests())  # the journal of the class daemon has the requests of the earlier tests
 
     def tearDown(self):
-        self.assertEqual(self.stub.requests(user="bob\udcff"), [], "the backend got the name that the profile did not map")
+        sent = [e for e in self.stub.requests()[self.journal_start:] if e["user"] == "bob\udcff"]
+        self.assertEqual(sent, [], "the backend got the name that the profile did not map")
         super().tearDown()
 
     def test_login_fails(self):
@@ -941,7 +943,7 @@ class RewriteUserErrorIsNoError(TacPlusTestCase):
 class RewriteUserErrorStopsTheProfile(TacPlusTestCase):
     """After a rewrite error, no later expression of the profile rewrites the name: accounting logs the name of the client."""
 
-    CONFIG = """
+    BODY = """
 	rewrite = tenant {
 		rewrite /(a+)+$$/ x
 		rewrite /^.*$$/ cust1-$$0
@@ -954,12 +956,18 @@ class RewriteUserErrorStopsTheProfile(TacPlusTestCase):
 """
 
     def test_accounting(self):
-        self.assertTrue(self.connect(source="127.0.0.62").acct("bob", ["task_id=1", "service=shell"]).ok)
-        self.wait_log("accounting", "\tcust1-bob\t")
-        self.assertTrue(self.connect(source="127.0.0.62").acct(BACKTRACK, ["task_id=2", "service=shell"]).ok)
-        self.wait_log("accounting", "\t%s\t" % BACKTRACK)
-        with open(os.path.join(self.daemon.tmp, "accounting.log")) as f:
+        d = self.start_daemon(self.BODY, debug=DEBUG_AUTHEN)
+        self.assertTrue(self.connect(d, source="127.0.0.62").acct("bob", ["task_id=1", "service=shell"]).ok)
+        self.wait_log("accounting", "\tcust1-bob\t", daemon=d)
+        self.assertTrue(self.connect(d, source="127.0.0.62").acct(BACKTRACK, ["task_id=2", "service=shell"]).ok)
+        self.wait_log("accounting", "\t%s\t" % BACKTRACK, daemon=d)
+        with open(os.path.join(d.tmp, "accounting.log")) as f:
             self.assertNotIn("cust1-" + BACKTRACK, f.read())
+        deadline = time.monotonic() + 5
+        while "the user name is not rewritten" not in d.stderr_tail(200) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertIn("rewrite '(a+)+$': match limit exceeded, the user name is not rewritten", d.stderr_tail(200))
+        self.assertNotIn("the request fails", d.stderr_tail(200), "an accounting request keeps its reply")
 
 
 @needs_loopback_net
