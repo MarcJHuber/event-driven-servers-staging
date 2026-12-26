@@ -1013,7 +1013,7 @@ void eap_authorize(tac_session *session)
 
     session->mavisauth_res = lookup_and_set_user(session);
 
-    if (query_mavis_info_login(session, eap_authorize))
+    if (query_mavis_info(session, eap_authorize, PW_LOGIN))
 	return;
 
     if (session->mavisauth_res != S_permit) {
