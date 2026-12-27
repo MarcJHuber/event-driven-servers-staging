@@ -1458,7 +1458,7 @@ static void session_new_username(tac_session *session, char *txt, size_t len)
     session->flag_mavis_mfa = BISTATE_NO;
     session->want_mfa = BISTATE_NO;
     session->mavisauth_res = S_unknown;
-    session->mavis_unsent = BISTATE_NO;
+    session->mavis_noanswer = BISTATE_NO;
     session->mavis_latency = 0;
     session->bad_backend_data = BISTATE_NO;
     for (size_t i = 0; i < sizeof(session->mavis_custom_attr) / sizeof(session->mavis_custom_attr[0]); i++)
@@ -1832,8 +1832,8 @@ static void do_enable(tac_session *session)
 
     // without a user name, or with a placeholder name, there is no user to find
     int unknown_user = !session->user && session->username.txt[0] && !placeholder;
-    // a user lookup that was not sent is not "user not found": the device enable password does not apply
-    if (unknown_user && session->mavis_unsent) {
+    // a lookup without an answer is not "user not found": the device enable password does not apply
+    if (unknown_user && session->mavis_noanswer) {
 	authen_final(session, S_deny, info, hint_backend_error, eval_log_format(session, session->ctx, NULL, li_permission_denied, io_now.tv_sec, NULL), 0, NULL, 0);
 	return;
     }

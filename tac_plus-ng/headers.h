@@ -777,7 +777,7 @@ struct tac_session {
 	BISTATE(challenge_not_required);
 	BISTATE(passwd_oneshot);
 	BISTATE(flag_mavis_mfa);
-	BISTATE(mavis_unsent);	/* mavis_send() did not send a request: an unknown user is not known to be absent */
+	BISTATE(mavis_noanswer);	/* a user lookup got no answer (not sent, or timed out): an unknown user is not known to be absent */
 	BISTATE(mavis_pending);
 	BISTATE(revmap_pending);
 	BISTATE(revmap_timedout);
