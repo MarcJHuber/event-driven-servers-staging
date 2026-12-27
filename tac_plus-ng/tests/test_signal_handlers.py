@@ -1,0 +1,92 @@
+"""Signal handlers: the daemons do the work of SIGTERM and SIGHUP in the event loop, not in the handler."""
+
+import os
+import select
+import signal
+import subprocess
+import threading
+import time
+import unittest
+
+from tactest import Daemon, DaemonTestCase, Syslog, config, needs_syslog, needs_wchan, program, syslog_outside, wchan
+from tactest.daemon import catches_sigterm, prefix
+
+TAC_PLUS = os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK)
+
+POLICY = """
+	user alice { password pap = clear alicepw }
+	ruleset {
+		rule { script { permit } }
+	}
+"""
+
+
+def in_syslog(pid):
+    """True if pid waits to send to /dev/log: the queue of the socket is full."""
+    try:
+        return wchan(pid) == "unix_wait_for_peer"
+    except FileNotFoundError:
+        return False
+
+
+def voluntary_switches(pid):
+    with open("/proc/%d/status" % pid) as f:
+        return next(int(line.split()[1]) for line in f if line.startswith("voluntary_ctxt_switches:"))
+
+
+class SigtermWhileStarting(DaemonTestCase):
+    """SIGTERM while a daemon with "single process = yes" logs its start: it exits.
+
+    The test lets one message to /dev/log through at a time, until the daemon catches SIGTERM and waits in syslog().
+    A handler that logs then waits for the lock that the interrupted syslog() call holds.
+    """
+
+    CONFIG = None
+
+    def start_in_syslog(self, log, body, **kw):
+        d = Daemon(body, name=self.id().split(".")[-1], spawnd="\tsingle process = yes\n", **kw)
+        self._scratch.append(d)
+        self.addCleanup(self._finish_daemon, d, False)
+        log.pause()
+        # start() waits until the daemon catches SIGTERM; it waits in syslog() before that
+        starting = threading.Thread(target=d.start, kwargs={"may_exit": True})
+        starting.start()
+        self.addCleanup(starting.join)
+        deadline = time.monotonic() + 20
+        while d.proc is None or not in_syslog(d.pid):
+            self.assertLess(time.monotonic(), deadline, "the daemon did not wait in syslog()")
+            select.select([], [], [], 0.01)
+        while not catches_sigterm(d.pid):
+            switches = voluntary_switches(d.pid)
+            log.sock.recv(1 << 16)  # one free place in the queue: one syslog() call of the daemon goes through
+            # the daemon waits again, in its next syslog() call
+            while not (voluntary_switches(d.pid) > switches and in_syslog(d.pid)):
+                self.assertIsNone(d.proc.poll(), "the daemon exited")
+                self.assertLess(time.monotonic(), deadline, "the daemon did not wait in syslog() again")
+                select.select([], [], [], 0.01)
+        return d
+
+    def check(self, body, **kw):
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        d = self.start_in_syslog(log, body, **kw)
+        os.kill(d.pid, signal.SIGTERM)
+        select.select([], [], [], 0.2)
+        log.resume()
+        try:
+            self.assertEqual(d.proc.wait(10), 0)
+        except subprocess.TimeoutExpired:
+            self.fail("the daemon did not exit after SIGTERM (wchan %s)" % wchan(d.pid))
+
+    @needs_syslog
+    @needs_wchan
+    def test_tac_plus_ng(self):
+        self.check(POLICY)
+
+    @program("tac_plus")
+    @unittest.skipUnless(TAC_PLUS, "no tac_plus in the installation under test")
+    @needs_syslog
+    @needs_wchan
+    def test_tac_plus(self):
+        self.check("", program="tac_plus", template=config.TAC_PLUS)
