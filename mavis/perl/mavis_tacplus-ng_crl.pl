@@ -47,7 +47,7 @@ my $update = undef;
 my $openssl = "/usr/bin/openssl";
 my $ca = undef;
 
-GetOptions(
+my $options_ok = GetOptions(
 	"basedir=s" => \$BASEDIR,
 	"update" => \$update,
 	"openssl=s" => \$openssl,
@@ -58,7 +58,7 @@ $BASEDIR = $ENV{'BASEDIR'} unless defined $BASEDIR;	# --basedir first
 
 die "Usage: $0 --basedir=<dir> [--update [--openssl=<openssl_bin>] [--ca=<ca_cert_pem>] <crl_url>]\n"
 	. "(the environment variable BASEDIR can give the directory)\n"
-	if ($#ARGV != 0 && $update) || ($#ARGV > -1 && !$update) || !defined($BASEDIR) || $BASEDIR eq "";
+	if !$options_ok || ($#ARGV != 0 && $update) || ($#ARGV > -1 && !$update) || !defined($BASEDIR) || $BASEDIR eq "";
 
 if ($update) {
 	require LWP::Simple;	# only --update needs it

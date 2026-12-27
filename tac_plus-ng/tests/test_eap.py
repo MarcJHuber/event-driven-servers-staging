@@ -6617,10 +6617,12 @@ class CrlPerlModuleCertdata(unittest.TestCase):
 
     def test_lookup_needs_a_basedir(self):
         env = {k: v for k, v in os.environ.items() if k != "BASEDIR"}
-        p = subprocess.run([PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), CRL_PL], input="", capture_output=True,
-                           text=True, timeout=30, check=False, env=env)
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("Usage: ", p.stderr)
+        for args, extra in (([], {}), ([], {"BASEDIR": ""}), (["--basedir="], {"BASEDIR": "/nonexistent/crl"})):
+            with self.subTest(args=args, env=extra):
+                p = subprocess.run([PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), CRL_PL] + args, input="",
+                                   capture_output=True, text=True, timeout=30, check=False, env=dict(env, **extra))
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("Usage: ", p.stderr)
 
     def test_lookup_basedir_option_before_the_environment(self):
         with tempfile.TemporaryDirectory() as basedir:
