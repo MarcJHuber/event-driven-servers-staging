@@ -93,7 +93,7 @@ if ($update) {
 
 	while (<$chld_out>) {
 		chomp;
-		if (!defined($aki) && /X509v3 Authority Key Identifier:/) {
+		if (!defined($aki) && /^\s+X509v3 Authority Key Identifier:/) {
 			$aki = lc <$chld_out>;
 			$aki =~ s/\s+//g;
 			$aki =~ s/^keyid://;	# OpenSSL 1.1.1, or an AKI with issuer and serial
@@ -105,8 +105,14 @@ if ($update) {
 				my $err = "$!";	# -d can change $!
 				-d $d or die "Cannot make $d: $err\n";
 			}
-		} elsif (defined $dir && /Serial Number: ([0-9A-F]+)/) {
-			my $serial = lc $1;
+		} elsif (defined $dir && /^\s+Serial Number: -?([0-9A-F]+)(\\?)\s*$/) {	# the daemon sends a serial without its sign
+			my ($serial, $more) = (lc $1, $2);
+			while ($more) {	# openssl wraps a serial after 35 bytes
+				my $next = <$chld_out>;
+				die "Cannot read a serial number of the CRL\n" unless defined $next && $next =~ /^([0-9A-F]+)(\\?)\s*$/;
+				$serial .= lc $1;
+				$more = $2;
+			}
 			my $file = "$BASEDIR/$dir/$serial";
 			if (open(my $T, ">", $file)) {
 				close $T;

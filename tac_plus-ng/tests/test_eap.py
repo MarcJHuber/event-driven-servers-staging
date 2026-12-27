@@ -6277,12 +6277,13 @@ class CrlPerlModuleDocumentation(unittest.TestCase):
 class CrlPerlModuleUpdate(unittest.TestCase):
     """mavis_tacplus-ng_crl.pl --update reads a DER CRL from a file: URL and makes <basedir>/<AKI>/<serial>."""
 
-    def update(self, aki_ext="keyid:always", index_serial=None, basedir=None, prepare=None, extra_serial=None):
+    def update(self, aki_ext="keyid:always", index_serial=None, basedir=None, prepare=None, extra_serial=None,
+               ca_subject="/O=tactest/CN=tactest root"):
         """Revoke a certificate, make a CRL with aki_ext (None: no AKI), run --update.
 
         Return the finished process, the files under basedir, and the file that a revoked certificate needs.
         """
-        ca = tls.CA("crl-update")
+        ca = tls.CA("crl-update", ca_subject)
         self.addCleanup(ca.remove)
         cert = ca.issue("revoked", "/CN=revoked")
         out = subprocess.run(["openssl", "x509", "-in", cert[0], "-noout", "-serial", "-ext", "authorityKeyIdentifier"],
@@ -6338,6 +6339,23 @@ class CrlPerlModuleUpdate(unittest.TestCase):
     def test_update_with_issuer_and_serial_in_the_aki(self):
         # openssl crl -text then prints "keyid:" before the key identifier
         self.assertUpdated(*self.update("keyid:always, issuer:always"))
+
+    def test_update_with_a_negative_serial(self):
+        p, found, expected = self.update(index_serial="-01")
+        self.assertUpdated(p, found, os.path.join(os.path.dirname(expected), "01"))
+
+    def test_update_with_a_wrapped_serial(self):
+        # openssl crl -text wraps a serial after 35 bytes
+        serial = "7F" + "AB" * 39
+        p, found, expected = self.update(index_serial=serial)
+        self.assertUpdated(p, found, os.path.join(os.path.dirname(expected), serial.lower()))
+
+    def test_update_ignores_serial_number_text_in_the_issuer_name(self):
+        # the AKI with the issuer gives the line "DirName:/O=tactest/CN=Serial Number: 0A"
+        self.assertUpdated(*self.update("keyid:always, issuer:always", ca_subject="/O=tactest/CN=Serial Number: 0A"))
+
+    def test_update_ignores_aki_text_in_the_issuer_name(self):
+        self.assertUpdated(*self.update(ca_subject="/O=tactest/CN=X509v3 Authority Key Identifier: x"))
 
     def test_update_stops_without_a_key_identifier(self):
         p, found, _ = self.update("issuer:always")
