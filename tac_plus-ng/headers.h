@@ -912,6 +912,7 @@ struct context {
 	BISTATE(single_connection_did_warn);
 	BISTATE(dying);
 	BISTATE(ended);		/* cleanup() ran: no event source reaches it, only the memory is left */
+	BISTATE(close_when_idle);	/* may-close: tac_write() checks again after the replies */
 	BISTATE(udp_drain);	/* end_plain_udp_contexts(): ends after its replies (reads stopped) or its EAP hold (reads only EAP continuations) */
 	BISTATE(key_fixed);
 	BISTATE(revmap_pending);
