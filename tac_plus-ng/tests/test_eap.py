@@ -44,6 +44,9 @@ import ssl
 import struct
 import subprocess
 import threading
+
+
+import tempfile
 import time
 import unittest
 
@@ -6209,16 +6212,30 @@ CRL_PL_MODULE = ("\tmavis module = external {\n"
                  '\t\t\t\tset $$RESULT = "ACK"\n\t\t\t\treturn\n\t\t\t}\n\t\t}\n\t}\n')
 
 
-def revoke(case, cert):
-    """Mark cert as revoked: an empty file <basedir>/<AKI>/<serial>, as "mavis_tacplus-ng_crl.pl --update" makes it."""
+def crl_perl_missing():
+    """The reason why mavis_tacplus-ng_crl.pl cannot run here, or None."""
+    if subprocess.run([PERL, "-MDigest::MD5", "-e1"], capture_output=True, check=False).returncode:
+        return "mavis_tacplus-ng_crl.pl needs the Perl module Digest::MD5"
+    return None
+
+
+def revoke(case, cert, issuer=None):
+    """Mark cert as revoked: an empty file <basedir>/<AKI>/<serial>, as "mavis_tacplus-ng_crl.pl --update" makes it.
+
+    issuer: for a certificate without an AKI, the issuer as CERTDATA has it; its MD5 names the directory.
+    """
     out = subprocess.run(["openssl", "x509", "-in", cert[0], "-noout", "-serial", "-ext", "authorityKeyIdentifier"],
                          capture_output=True, text=True, check=True).stdout
     serial = re.search(r"^serial=([0-9A-F]+)$", out, re.M).group(1).lower()
-    aki = re.search(r"^\s+(?:keyid:)?([0-9A-F:]+)$", out, re.M).group(1).replace(":", "").lower()
+    if issuer:
+        aki = hashlib.md5(issuer.encode()).hexdigest()
+    else:
+        aki = re.search(r"^\s+(?:keyid:)?([0-9A-F:]+)$", out, re.M).group(1).replace(":", "").lower()
     os.makedirs(os.path.join(case.daemon.tmp, "crl", aki), exist_ok=True)
     open(os.path.join(case.daemon.tmp, "crl", aki, serial), "w").close()
 
 
+@unittest.skipIf(crl_perl_missing(), crl_perl_missing())
 class CrlPerlModuleUserBackend(EapTlsTestCase):
     """The documented script out of mavis_tacplus-ng_crl.pl with user backend = mavis: no ACK for an INFO request.
 
@@ -6252,6 +6269,7 @@ class CrlPerlModuleDocumentation(unittest.TestCase):
             self.assertIn(want.replace("&", "&amp;"), " ".join(f.read().split()))
 
 
+@unittest.skipIf(crl_perl_missing(), crl_perl_missing())
 class EapTlsCrlPerlModule(EapTlsTestCase):
     """crl backend = mavis with the shipped mavis_tacplus-ng_crl.pl: it answers the CRL request for a configured user.
 
@@ -6281,7 +6299,23 @@ class EapTlsCrlPerlModule(EapTlsTestCase):
         revoke(self, cert)
         self.assertEqual(self.login(cert).code_name, "Access-Reject")
 
+    def test_unrevoked_certificate_without_aki_passes(self):
+        reply = self.login(self.ca.issue("crl-no-aki-ok", "/CN=cert-user", aki=None))
+        self.assertEqual(reply.code_name, "Access-Accept")
 
+    def test_certificate_without_aki(self):
+        cert = self.ca.issue("crl-no-aki", "/CN=cert-user", aki=None)
+        revoke(self, cert, issuer="/O=tactest/CN=tactest root")
+        self.assertEqual(self.login(cert).code_name, "Access-Reject")
+
+    def test_issueraki_in_a_san_does_not_steer_the_check(self):
+        # a certificate without an AKI: a regex without field boundaries reads ",issuer=" from the SAN as the AKI
+        cert = self.ca.issue("crl-steer", "/CN=cert-user", san="@alt\n[alt]\nDNS.1 = x,issueraki=", aki=None)
+        revoke(self, cert, issuer="/O=tactest/CN=tactest root")
+        self.assertEqual(self.login(cert).code_name, "Access-Reject")
+
+
+@unittest.skipIf(crl_perl_missing(), crl_perl_missing())
 class EapTlsCrlPerlModuleCachedUser(EapTlsTestCase):
     """As EapTlsCrlPerlModule, for a user that a password login put into the MAVIS cache (the stub answers the password)."""
 
@@ -6309,6 +6343,72 @@ class EapTlsCrlPerlModuleCachedUser(EapTlsTestCase):
         reply, reqs = self.login(cert)
         self.assertEqual(reply.code_name, "Access-Reject")
         self.assertEqual(reqs, [], "the crl module answers the revoked certificate, the next module gets no request")
+
+
+@unittest.skipIf(crl_perl_missing(), crl_perl_missing())
+class CrlPerlModuleCertdata(unittest.TestCase):
+    """mavis_tacplus-ng_crl.pl on its own, with CERTDATA on stdin.
+
+    A certificate that the module cannot identify gets FAIL. The daemon sends "no issuer id" for a certificate without an AKI
+    key identifier (or with an empty one) whose issuer name has a quote or is empty. It does not send the other cases
+    (a second field, no serial, unreadable CERTDATA).
+    Two san fields are read. CERTDATA without serial, issuer and issueraki fields (no certificate) gets no result.
+    """
+
+    def answer(self, certdata):
+        """The result of one CRL request (None: no result) and the MAVIS code of the answer."""
+        with tempfile.TemporaryDirectory() as basedir:
+            os.makedirs(os.path.join(basedir, "ff"))
+            open(os.path.join(basedir, "ff", "0b"), "w").close()  # serial 0b of AKI ff is revoked
+            request = f"0 TACPLUS\n49 CRL\n43 {certdata}\n=\n"  # AV_A_TYPE, AV_A_TACTYPE, AV_A_CERTDATA (mavis.h)
+            out = subprocess.run([PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), CRL_PL, "--basedir=" + basedir],
+                                 input=request, capture_output=True, text=True, timeout=30, check=True).stdout
+        result = re.search(r"^6 (.*)$", out, re.M)  # AV_A_RESULT
+        return (result.group(1) if result else None), re.search(r"^=(\d+)$", out, re.M).group(1)
+
+    def test_revoked_and_not(self):
+        self.assertEqual(self.answer('issueraki="ff",serial="0b"'), ("NAK", "0"))
+        self.assertEqual(self.answer('issueraki="ff",serial="0c"'), (None, "16"))
+
+    def test_second_field_fails(self):
+        # the real field comes last: a module that keeps the first one looks in the wrong directory
+        self.assertEqual(self.answer('san="a",issueraki="aa",issueraki="ff",serial="0b"'), ("NAK", "0"))
+        # no reading of these is revoked: only the rule "a second field fails" rejects them
+        for certdata in ('issueraki="ff",issueraki="aa",serial="0c"', 'issueraki="ff",serial="0c",serial="0d"',
+                         'issuer="/CN=a",issuer="/CN=b",serial="0c"', 'issueraki="",issueraki="ff",serial="0c"'):
+            with self.subTest(certdata=certdata):
+                self.assertEqual(self.answer(certdata), ("NAK", "0"))
+
+    def test_no_issuer_id_fails(self):
+        self.assertEqual(self.answer('serial="0c"'), ("NAK", "0"))
+        self.assertEqual(self.answer('issueraki="",serial="0c"'), ("NAK", "0"))
+        self.assertEqual(self.answer('issuer="",serial="0c"'), ("NAK", "0"))
+
+    def test_empty_value_counts_as_a_field(self):
+        for certdata in ('issueraki=""', 'issuer=""', 'serial=""'):
+            with self.subTest(certdata=certdata):
+                self.assertEqual(self.answer(certdata), ("NAK", "0"))
+
+    def test_no_serial_fails(self):
+        self.assertEqual(self.answer('issueraki="ff",serial=""'), ("NAK", "0"))
+        self.assertEqual(self.answer('issueraki="ff"'), ("NAK", "0"))
+        self.assertEqual(self.answer('issuer="/CN=a"'), ("NAK", "0"))
+
+    def test_two_san_fields(self):
+        # the daemon writes one san field for each SAN value
+        self.assertEqual(self.answer('san="a",san="b",issueraki="ff",serial="0c"'), (None, "16"))
+        self.assertEqual(self.answer('san="a",san="b",issueraki="ff",serial="0b"'), ("NAK", "0"))
+
+    def test_other_field_names(self):
+        self.assertEqual(self.answer('Key_Id-2="x",issueraki="ff",serial="0c"'), (None, "16"))
+        self.assertEqual(self.answer('Key_Id-2="x",issueraki="ff",serial="0b"'), ("NAK", "0"))
+
+    def test_unreadable_certdata_fails(self):
+        self.assertEqual(self.answer('issueraki="ff" serial="0c"'), ("NAK", "0"))
+
+    def test_no_certificate_gets_no_result(self):
+        self.assertEqual(self.answer('pskid="psknas"'), (None, "16"))
+        self.assertEqual(self.answer('rpk="ab:cd"'), (None, "16"))
 
 
 class EapTlsMavisHostPermit(EapTlsTestCase):

@@ -24,6 +24,9 @@
         }
   }
 
+  # The module answers FAIL for a revoked certificate and for a certificate
+  # that it cannot identify.
+
   # or just:
 
   tls crl-dir = /var/tac_plus-ng/crl
@@ -33,6 +36,7 @@
 use lib '/usr/local/lib/mavis/';
 use strict;
 use Mavis;
+use Digest::MD5 qw(md5_hex);
 use Getopt::Long;
 use IPC::Open3;
 
@@ -140,17 +144,29 @@ while ($in = <>) {
 	goto bye if ($V[AV_A_TACTYPE] ne AV_V_TACTYPE_CRL);
 	goto bye if (!defined($V[AV_A_CERTDATA]));
 
-	my $issuer = $V[AV_A_CERTDATA];
-	unless ($issuer =~ s/^(.*,|)issueraki="([^"]+)".*$/$2/) {
-		$issuer = $V[AV_A_CERTDATA];
-		$issuer =~ s/^(.*,|)issuer="([^"]+)".*$/$2/ or goto bye;
-		$issuer = md5_hex($issuer);
+	# CERTDATA is name="value",name="value"...; a value has no quote
+	my (%cd, %seen);
+	my $certdata = $V[AV_A_CERTDATA];
+	my $unreadable = 0;
+	while ($certdata =~ /\G([A-Za-z0-9_-]+)="([^"]*)"(,|$)/gc) {
+		my ($name, $value, $sep) = ($1, $2, $3);
+		# the daemon writes each of these fields once; an empty value is no value
+		$unreadable = 1 if $seen{$name}++ && $name =~ /^(issueraki|issuer|serial)$/;
+		$cd{$name} = $value if $value ne "";
+		last if $sep eq "";
 	}
+	$unreadable = 1 if pos($certdata) != length($certdata);
 
-	my $serial = $V[AV_A_CERTDATA];
-	$serial =~ s/^(.*,|)serial="([^"]+)".*$/$2/ or goto bye;
+	# none of these fields: no certificate (for example a PSK identity or a raw public key)
+	goto bye unless $unreadable || $seen{serial} || $seen{issuer} || $seen{issueraki};
+	$unreadable = 1 unless defined $cd{serial};
 
-	if (-f "$BASEDIR/$issuer/$serial") {
+	my $issuer = $cd{issueraki};
+	$issuer = md5_hex($cd{issuer}) if !defined $issuer && defined $cd{issuer};
+	$unreadable = 1 unless defined $issuer;
+
+	# a certificate that the module cannot identify does not pass
+	if ($unreadable || -f "$BASEDIR/$issuer/$cd{serial}") {
 		$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
 		$result = MAVIS_FINAL;
 		goto bye;
