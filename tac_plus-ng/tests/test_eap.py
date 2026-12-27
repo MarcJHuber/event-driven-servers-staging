@@ -35,6 +35,7 @@ splitting at 253 bytes, State extraction, and the EAP-TLS flags.
 
 import hashlib
 import os
+import pathlib
 import re
 import shlex
 import shutil
@@ -6267,6 +6268,54 @@ class CrlPerlModuleDocumentation(unittest.TestCase):
             self.assertIn(want, " ".join(f.read().split()))
         with open(os.path.join(SOURCE, "tac_plus-ng", "doc", "manual.xml")) as f:
             self.assertIn(want.replace("&", "&amp;"), " ".join(f.read().split()))
+
+
+@unittest.skipUnless(tls.openssl_available(), "no openssl command to make certificates")
+@unittest.skipIf(crl_perl_missing(), crl_perl_missing())
+@unittest.skipIf(subprocess.run([PERL, "-MLWP::Simple", "-e1"], capture_output=True, check=False).returncode,
+                 "mavis_tacplus-ng_crl.pl --update needs the Perl module LWP::Simple")
+class CrlPerlModuleUpdate(unittest.TestCase):
+    """mavis_tacplus-ng_crl.pl --update reads a DER CRL from a file: URL and makes <basedir>/<AKI>/<serial>."""
+
+    def update(self, aki_ext):
+        """Revoke a certificate, make a CRL with aki_ext, run --update; return the files it made and the expected file."""
+        ca = tls.CA("crl-update")
+        self.addCleanup(ca.remove)
+        cert = ca.issue("revoked", "/CN=revoked")
+        out = subprocess.run(["openssl", "x509", "-in", cert[0], "-noout", "-serial", "-ext", "authorityKeyIdentifier"],
+                             capture_output=True, text=True, check=True).stdout
+        serial = re.search(r"^serial=([0-9A-F]+)$", out, re.M).group(1)
+        aki = re.search(r"^\s+(?:keyid:)?([0-9A-F:]+)$", out, re.M).group(1).replace(":", "").lower()
+        when = time.strftime("%y%m%d%H%M%SZ", time.gmtime())
+        with open(ca.path("index.txt"), "w") as f:
+            f.write(f"R\t{when}\t{when}\t{serial}\tunknown\t/CN=revoked\n")
+        with open(ca.path("crlnumber"), "w") as f:
+            f.write("01\n")
+        with open(ca.path("crl.cnf"), "w") as f:
+            f.write(f"[ca]\ndefault_ca = c\n[c]\ndatabase = {ca.path('index.txt')}\ncrlnumber = {ca.path('crlnumber')}\n"
+                    "default_md = sha256\ndefault_crl_days = 1\ncrl_extensions = crl_ext\n"
+                    f"[crl_ext]\nauthorityKeyIdentifier = {aki_ext}\n")
+        subprocess.run(["openssl", "ca", "-batch", "-config", ca.path("crl.cnf"), "-gencrl", "-keyfile", ca.key,
+                        "-cert", ca.cert, "-out", ca.path("crl.pem")], capture_output=True, check=True)
+        subprocess.run(["openssl", "crl", "-in", ca.path("crl.pem"), "-outform", "der", "-out", ca.path("crl.der")],
+                       capture_output=True, check=True)
+        # --openssl names the openssl program; the wrapper shows that the module runs it
+        self.marker = ca.path("openssl.used")
+        wrapper = ca.path("openssl.sh")
+        with open(wrapper, "w") as f:
+            f.write(f"#!/bin/sh\ntouch {shlex.quote(self.marker)}\nexec {shlex.quote(shutil.which('openssl'))} \"$@\"\n")
+        os.chmod(wrapper, 0o755)
+        basedir = ca.path("crl")
+        subprocess.run([PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), CRL_PL, "--basedir=" + basedir,
+                        "--openssl=" + wrapper, "--update", pathlib.Path(ca.path("crl.der")).as_uri()],
+                       capture_output=True, text=True, timeout=60, check=True)
+        found = sorted(os.path.join(d, n) for d, _, names in os.walk(basedir) for n in names)
+        return found, os.path.join(basedir, aki, serial.lower())
+
+    def test_update_makes_the_revocation_file(self):
+        found, expected = self.update("keyid:always")
+        self.assertEqual(found, [expected])
+        self.assertTrue(os.path.exists(self.marker), "the module did not run the program of --openssl")
 
 
 @unittest.skipIf(crl_perl_missing(), crl_perl_missing())

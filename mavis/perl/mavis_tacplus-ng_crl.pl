@@ -50,7 +50,7 @@ my $ca = undef;
 GetOptions(
 	"basedir=s" => \$BASEDIR,
 	"update" => \$update,
-	"openssl=s" => \$update,
+	"openssl=s" => \$openssl,
 	"ca=s" => \$ca,
 );
 
