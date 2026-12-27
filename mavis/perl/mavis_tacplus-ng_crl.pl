@@ -37,8 +37,8 @@
 use lib '/usr/local/lib/mavis/';
 use strict;
 use Mavis;
-use Errno qw(ENOENT);
-use Fcntl qw(O_WRONLY O_CREAT O_NOFOLLOW O_NONBLOCK);
+use Errno qw(EEXIST ENOENT);
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
 use Getopt::Long;
 use IPC::Open3;
 
@@ -120,11 +120,12 @@ if ($update) {
 				$more = $2;
 			}
 			my $file = "$BASEDIR/$dir/$serial";
-			# an existing file stays as it is; a link is an error
-			if (sysopen(my $T, $file, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0644)) {
+			# O_EXCL does not follow a link; an existing regular file stays as it is
+			if (sysopen(my $T, $file, O_WRONLY | O_CREAT | O_EXCL, 0644)) {
 				close $T;
 			} else {
-				$failed //= "Cannot make $file: $!\n";	# make the other files first
+				my ($err, $exists) = ("$!", $! == EEXIST);
+				$failed //= "Cannot make $file: $err\n" unless $exists && lstat($file) && -f _;	# make the other files first
 			}
 		}
 	}

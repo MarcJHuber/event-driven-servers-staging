@@ -6465,6 +6465,15 @@ class CrlPerlModuleUpdate(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("Cannot make " + expected, p.stderr)
 
+    @unittest.skipIf(os.geteuid() == 0, "root can write a read-only file")
+    def test_update_keeps_an_existing_read_only_file(self):
+        def prepare(path):
+            os.makedirs(os.path.dirname(path))
+            with open(path, "w") as f:
+                f.write("kept\n")
+            os.chmod(path, 0o444)
+        self.assertUpdated(*self.update(prepare=prepare))
+
     def test_update_keeps_an_existing_file(self):
         def prepare(path):
             os.makedirs(os.path.dirname(path))
