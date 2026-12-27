@@ -53,8 +53,8 @@ import unittest
 from unittest import mock
 
 from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, Syslog, concurrently, config, cpu_bound_connection,
-                     cpu_seconds, crypto, detect, features, needs_loopback_net, needs_syslog, prefix, run_in_pid_namespace,
-                     run_with_group_db, syslog_outside, tacacs)
+                     cpu_seconds, crypto, detect, features, needs_loopback_net, needs_syslog, prefix, run_in_namespace,
+                     run_in_pid_namespace, run_with_group_db, syslog_outside, tacacs)
 from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers, scratch_dir
 from test_radius import DICTIONARY, NAS, SECRET
 from test_radius_callcheck import CACHE_PERIOD, MAB_USER, TUNNEL_PRIVATE_GROUP_ID, mab, wait_until_expired
@@ -75,6 +75,10 @@ def skip_without_hook_compiler(test):
     from test_radius_udp_queue import c_compiler
     if not c_compiler():
         test.skipTest("no C compiler for the LD_PRELOAD hook")
+
+
+# set in the user and mount namespace of the test with two paths to one cache directory
+MOUNT_VIEWS = "TACTEST_MOUNT_VIEWS"
 
 
 def cache_entries(cache):
@@ -7326,9 +7330,9 @@ class TacinfoCacheUserTaint(DaemonTestCase):
             r = c.author("alice", ["service=shell", "cmd="], rem_addr=rem_addr)
         return r.status_name, r.args
 
-    def must_change(self, d, stub, rem_addr="127.0.0.1"):
+    def must_change(self, d, stub, rem_addr="127.0.0.1", listener=None):
         stub.set(users={"alice": {"password": "pw", "member": ["admins"], "mustchange": True}})
-        with d.connect() as c:
+        with d.connect(listener=listener) as c:
             self.assertEqual(c.pap("alice", "pw", rem_addr=rem_addr).status_name, "FAIL")
 
     def held_login(self, d, stub):
@@ -7674,6 +7678,38 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         # the module of lab writes the taint file that the module of the default realm could not write
         stub.set(users=self.NEW)
         self.assertEqual(self.shell(d, "lab"), ["priv-lvl=1"])
+        self.assertEqual(glob.glob(os.path.join(cache, "*", "*.t-*")), left)
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build, mount namespace")
+    def test_taint_file_that_one_mount_view_cannot_remove(self):
+        """Two realms see the directory through two paths, with another directory mounted at the taint subdirectory of
+        one path: a write of the other realm does not end the stop of the writes in the subdirectory of the first realm.
+
+        The module found a kept temporary file by the directory and the name of the subdirectory. Through the other path
+        the file was missing (ENOENT), the module forgot it, and the first realm made a new temporary file again.
+        """
+        if not os.environ.get(MOUNT_VIEWS):
+            run_in_namespace(self, self.id(), {MOUNT_VIEWS: "1"}, None)
+            return
+        cache, view, other = self.cache_dir(), self.cache_dir(), self.cache_dir()
+        subprocess.run(["mount", "--bind", cache, view], check=True)
+        self.addCleanup(subprocess.run, ["umount", "-R", view], check=True)
+        hook = self.hook()
+        d = self.start_realms(cache, view, hook)
+        stub = Stub(d)
+        self.must_change(d, stub)
+        subdir = os.path.basename(os.path.dirname(self.taint_file(cache)))
+        # the lab realm sees another, empty directory at the taint subdirectory
+        subprocess.run(["mount", "--bind", other, os.path.join(view, subdir)], check=True)
+        for fault in ("fail-rename-taint", "fail-unlink-cache-tmp"):
+            with open(hook.path(fault), "w") as f:
+                f.write(cache)
+        self.must_change(d, stub)
+        left = glob.glob(os.path.join(cache, "*", "*.t-*"))
+        self.assertEqual(len(left), 1, left)
+        self.must_change(d, stub, listener="lab")
+        self.assertEqual(len(glob.glob(os.path.join(other, "*.t"))), 1, "the lab realm did not write its taint file")
+        self.must_change(d, stub)
         self.assertEqual(glob.glob(os.path.join(cache, "*", "*.t-*")), left)
 
     def test_answer_after_the_mark_is_kept(self):

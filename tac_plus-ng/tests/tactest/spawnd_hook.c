@@ -29,7 +29,8 @@
  *   fail-unlink-probe: while it exists, unlinkat() of a name of 32 characters without "/" (the write probe of a
  *       cache module) fails with EPERM, as in a directory with the append-only attribute
  *   fail-unlink-cache-tmp: while it exists, unlinkat() of the temporary file of a cache or taint file write
- *       ("xx/<hash>[.t]-<32 hex digits>") fails with EPERM, as in a subdirectory with the append-only attribute
+ *       ("xx/<hash>[.t]-<32 hex digits>") fails with EPERM, as in a subdirectory with the append-only attribute; if
+ *       the file holds a directory path, only for a directory descriptor of that path
  *   fail-entropy: while it exists, getentropy() fails with ENOSYS (no getrandom() in the kernel) and open() of
  *       /dev/urandom fails with ENOENT (no /dev, as in a chroot); the hook writes the pid to "entropy-failed"
  *   fail-setegid: while it exists, setegid() fails with EIO (not a missing permission: mavis_ids_switch() refuses);
@@ -335,18 +336,25 @@ static int armed(const char *name, char *text, size_t size)
     return 1;
 }
 
+// 1 if only is empty or the path of the directory descriptor fd
+static int only_dir(int fd, const char *only)
+{
+    char fd_path[64], dir[4096];
+    snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(fd_path, dir, sizeof(dir) - 1);
+    dir[n > 0 ? n : 0] = 0;
+    return !*only || !strcmp(only, dir);
+}
+
 int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath)
 {
     static int (*real)(int, const char *, int, const char *);
     if (!real)
 	real = (int (*)(int, const char *, int, const char *)) dlsym(RTLD_NEXT, "renameat");
     size_t len = strlen(newpath);
-    char only[4096], fd_path[64], dir[4096];
+    char only[4096];
     if (len > 2 && !strcmp(newpath + len - 2, ".t") && armed("fail-rename-taint", only, sizeof(only))) {
-	snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", newdirfd);
-	ssize_t n = readlink(fd_path, dir, sizeof(dir) - 1);
-	dir[n > 0 ? n : 0] = 0;
-	if (!*only || !strcmp(only, dir)) {
+	if (only_dir(newdirfd, only)) {
 	    char pid[32];
 	    snprintf(pid, sizeof(pid), "%d", (int) getpid());
 	    create(getenv("TACTEST_SPAWND_HOOK"), "rename-failed", pid, 1);
@@ -387,8 +395,9 @@ int unlinkat(int dirfd, const char *path, int flags)
     static int (*real)(int, const char *, int);
     if (!real)
 	real = (int (*)(int, const char *, int)) dlsym(RTLD_NEXT, "unlinkat");
+    char only[4096];
     if ((strlen(path) == 32 && !strchr(path, '/') && armed("fail-unlink-probe", NULL, 0))
-	|| (cache_tmp_name(path) && armed("fail-unlink-cache-tmp", NULL, 0))) {
+	|| (cache_tmp_name(path) && armed("fail-unlink-cache-tmp", only, sizeof(only)) && only_dir(dirfd, only))) {
 	errno = EPERM;
 	return -1;
     }

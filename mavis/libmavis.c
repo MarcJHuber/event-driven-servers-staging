@@ -915,7 +915,7 @@ int mavis_private_probe(char *module, char *dir, int at, char **msg)
 // a temporary file that mavis_private_write() could not remove; for all modules of the process (realms can share a directory)
 struct private_left {
     struct private_left *next;
-    dev_t dev;			// of the directory
+    dev_t dev;			// of the subdirectory
     ino_t ino;
     char name[128];		// "<subdirectory>/<file>-<random>"
 };
@@ -924,14 +924,16 @@ static struct private_left *private_left = NULL;
 int mavis_private_write(char *module, char *dir, int at, char *path, char *buf, size_t len, char **msg)
 {
     char tmp[128];
+    // the subdirectory itself: another path to the directory can have another file system mounted at the subdirectory
+    char subdir[3] = { path[0], path[1], 0 };
     struct stat st;
-    if (fstat(at, &st)) {
-	private_msg(msg, errno, "module %s: can't use directory %s", module, dir);
+    if (fstatat(at, subdir, &st, AT_SYMLINK_NOFOLLOW)) {
+	private_msg(msg, errno, "module %s: can't use directory %s/%s", module, dir, subdir);
 	return -1;
     }
     // in a subdirectory where a removal failed (for example append-only), each write would keep one more file
     struct private_left **l = &private_left;
-    while (*l && ((*l)->dev != st.st_dev || (*l)->ino != st.st_ino || strncmp((*l)->name, path, 3)))
+    while (*l && ((*l)->dev != st.st_dev || (*l)->ino != st.st_ino))
 	l = &(*l)->next;
     if (*l) {
 	if (unlinkat(at, (*l)->name, 0) && errno != ENOENT) {
