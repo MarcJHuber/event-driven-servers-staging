@@ -65,7 +65,7 @@ int mavis_ids_switch(uid_t uid, gid_t gid, struct mavis_ids *saved)
 	    logmsg("The effective user and group ids stay %lu:%lu: the change to %lu:%lu failed (%s)", (u_long) saved->uid,
 		   (u_long) saved->gid, (u_long) uid, (u_long) gid, strerror(e));
 	logged = 1;
-	// the restore still runs: the work (a PAM module) can change the ids
+	// no id changed, so nothing to undo here; the caller restores after its work, because the work (a PAM module) can change the ids
 	return 0;
     }
     mavis_ids_restore(saved);
