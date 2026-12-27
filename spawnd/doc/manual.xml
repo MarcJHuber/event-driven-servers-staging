@@ -101,6 +101,9 @@ id = ftpd { }</screen>
     evaluated).</para>
     <para>All the configuration directives given below need to be enclosed in
     an appropriate <literal>id { ... }</literal> section.</para>
+    <para>A negative value of <literal>sticky cache size</literal>,
+    <literal>users</literal> or <literal>instances</literal> is a
+    configuration error.</para>
     <itemizedlist>
       <listitem>
         <para>(<literal>permit</literal> | <literal>deny</literal>) [

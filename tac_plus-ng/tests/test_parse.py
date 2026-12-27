@@ -636,6 +636,47 @@ class DeviceNameInHostsFile(unittest.TestCase):
         self.assertEqual(code, 0, out)
 
 
+class SpawndNegativeValues(unittest.TestCase):
+    """spawnd took a negative count; before, for example "instances max = -1" asked Xcalloc() for SIZE_MAX entries."""
+
+    CASES = (("users min", "listen = { port = 4949 }\nspawn { users min = %s }"),
+             ("users max", "listen = { port = 4949 }\nspawn { users max = %s }"),
+             ("instances min", "listen = { port = 4949 }\nspawn { instances min = %s }"),
+             ("instances max", "listen = { port = 4949 }\nspawn { instances max = %s }"),
+             ("sticky cache size", "sticky cache size = %s\nlisten = { port = 4949 }"),
+             ("sticky cache size", "listen = { port = 4949 sticky cache size = %s }"))
+
+    # a negative value has a meaning here: listen() takes it as the system maximum, and -1 is "not set" for tcp keepalive
+    KEPT = ("listen = { port = 4949 backlog = -1 overload backlog = -1 }",
+            "listen = { port = 4949 tcp keepalive count = -1 tcp keepalive idle = -1 tcp keepalive interval = -1 }",
+            "tcp keepalive count = -1\ntcp keepalive idle = -1\ntcp keepalive interval = -1\nlisten = { port = 4949 }")
+
+    def parse(self, spawnd):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "spawnd.cfg")
+            with open(path, "w") as f:
+                f.write("id = spawnd {\n%s\n}\nid = tac_plus-ng {\n}\n" % spawnd)
+            return check(path)
+
+    def test_values(self):
+        for what, text in self.CASES:
+            for value in ("0", "-0", "5", "0x10"):
+                with self.subTest(what=what, value=value):
+                    code, out = self.parse(text % value)
+                    self.assertEqual(code, 0, out)
+            for value in ("-1", "-0x10", "-2147483648", "-99999999999"):
+                with self.subTest(what=what, value=value):
+                    code, out = self.parse(text % value)
+                    self.assertGreater(code, 0, out)
+                    self.assertIn("'%s' must not be negative, but got '%s'" % (what, value), out)
+
+    def test_kept(self):
+        for text in self.KEPT:
+            with self.subTest(text=text):
+                code, out = self.parse(text)
+                self.assertEqual(code, 0, out)
+
+
 # runs a program, prints the peak RSS of its children in KB
 PEAK_RSS = "import resource, subprocess, sys; subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, " \
            "stderr=subprocess.DEVNULL); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)"
