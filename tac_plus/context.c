@@ -95,19 +95,18 @@ void tac_script_set_exec_context(tac_session * session, char *username, char *po
 	}
     }
 
-    if (!session->ctx->shellctxcache && (!ctxname || !*ctxname))
-	return;
-
     if (session->ctx->shellctxcache)
 	rb = tac_script_lookup_exec_context(session, username, portname);
-    else
+
+    if (!ctxname || !*ctxname) {
+	if (rb)
+	    RB_delete(session->ctx->shellctxcache, rb);
+	return;
+    }
+    if (!session->ctx->shellctxcache)
 	session->ctx->shellctxcache = RB_tree_new(shellctx_cmp, shellctx_free);
 
     if (rb) {
-	if (!ctxname || !*ctxname) {
-	    RB_delete(session->ctx->shellctxcache, rb);
-	    return;
-	}
 	sc = RB_payload(rb, struct shellctx *);
 	free(sc->ctxname);
     } else {

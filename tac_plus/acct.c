@@ -123,8 +123,9 @@ void accounting(tac_session * session, tac_pak_hdr * hdr)
 	if (acct->flags & TAC_PLUS_ACCT_FLAG_STOP) {
 	    p = (u_char *) argstart;
 	    argsizep = (u_char *) acct + TAC_ACCT_REQ_FIXED_FIELDS_SIZE;
+	    static const char exec_arg[] = "service=exec";	// the arguments have no NUL between them
 	    for (i = 0; i < (int) acct->arg_cnt; i++) {
-		if (!strcmp((char *) p, "service=exec")) {
+		if (*argsizep == sizeof(exec_arg) - 1 && !memcmp(p, exec_arg, sizeof(exec_arg) - 1)) {
 		    char *mp = alloca(acct->port_len + 1);
 		    strncpy(mp, portname, acct->port_len);
 		    mp[acct->port_len] = 0;
