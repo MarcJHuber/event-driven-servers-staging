@@ -78,8 +78,7 @@ if ($update) {
 		}
 		close $chld_err;
 		waitpid($pid, 0);
-		my $child_exit_status = $? >> 8;
-		die if $child_exit_status != 0
+		die "$openssl crl -CAfile failed\n" if $? != 0;
 	}
 
 	my $pid = open3(my $chld_in, my $chld_out, my $chld_err = gensym,
@@ -90,6 +89,7 @@ if ($update) {
 
 	my $aki = undef;
 	my $dir = undef;
+	my $failed = undef;
 
 	while (<$chld_out>) {
 		chomp;
@@ -100,12 +100,19 @@ if ($update) {
 			die "Cannot read the authority key identifier of the CRL\n" unless $aki =~ /^[0-9a-f]{2}(:[0-9a-f]{2})*$/;
 			$aki =~ s/://g;
 			$dir = $aki;
-			mkdir $BASEDIR, 0755;
-			mkdir "$BASEDIR/$dir", 0755;
+			for my $d ($BASEDIR, "$BASEDIR/$dir") {
+				next if mkdir($d, 0755);
+				my $err = "$!";	# -d can change $!
+				-d $d or die "Cannot make $d: $err\n";
+			}
 		} elsif (defined $dir && /Serial Number: ([0-9A-F]+)/) {
 			my $serial = lc $1;
-			my $T;
-			open ($T, ">$BASEDIR/$dir/$serial") && close $T;
+			my $file = "$BASEDIR/$dir/$serial";
+			if (open(my $T, ">", $file)) {
+				close $T;
+			} else {
+				$failed //= "Cannot make $file: $!\n";	# make the other files first
+			}
 		}
 	}
 	close $chld_out;
@@ -114,8 +121,9 @@ if ($update) {
 	}
 	close $chld_err;
 	waitpid($pid, 0);
-	my $child_exit_status = $? >> 8;
-	die if $child_exit_status != 0;
+	die "$openssl crl failed\n" if $? != 0;
+	die "The CRL has no authority key identifier\n" unless defined $dir;
+	die $failed if defined $failed;
 
 	exit 0;
 }

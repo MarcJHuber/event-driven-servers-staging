@@ -6277,7 +6277,7 @@ class CrlPerlModuleDocumentation(unittest.TestCase):
 class CrlPerlModuleUpdate(unittest.TestCase):
     """mavis_tacplus-ng_crl.pl --update reads a DER CRL from a file: URL and makes <basedir>/<AKI>/<serial>."""
 
-    def update(self, aki_ext="keyid:always", index_serial=None, basedir=None):
+    def update(self, aki_ext="keyid:always", index_serial=None, basedir=None, prepare=None, extra_serial=None):
         """Revoke a certificate, make a CRL with aki_ext (None: no AKI), run --update.
 
         Return the finished process, the files under basedir, and the file that a revoked certificate needs.
@@ -6293,6 +6293,8 @@ class CrlPerlModuleUpdate(unittest.TestCase):
         when = time.strftime("%y%m%d%H%M%SZ", time.gmtime())
         with open(ca.path("index.txt"), "w") as f:
             f.write(f"R\t{when}\t{when}\t{index_serial}\tunknown\t/CN=revoked\n")
+            if extra_serial:
+                f.write(f"R\t{when}\t{when}\t{extra_serial}\tunknown\t/CN=other\n")
         with open(ca.path("crlnumber"), "w") as f:
             f.write("01\n")
         with open(ca.path("crl.cnf"), "w") as f:
@@ -6311,11 +6313,14 @@ class CrlPerlModuleUpdate(unittest.TestCase):
             f.write(f"#!/bin/sh\ntouch {shlex.quote(self.marker)}\nexec {shlex.quote(shutil.which('openssl'))} \"$@\"\n")
         os.chmod(wrapper, 0o755)
         basedir = basedir or ca.path("crl")
+        expected = os.path.join(basedir, aki, serial.lower())
+        if prepare:
+            prepare(expected)
         p = subprocess.run([PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), CRL_PL, "--basedir=" + basedir,
                             "--openssl=" + wrapper, "--update", pathlib.Path(ca.path("crl.der")).as_uri()],
                            capture_output=True, text=True, timeout=60, check=False)
         found = sorted(os.path.join(d, n) for d, _, names in os.walk(basedir) for n in names)
-        return p, found, os.path.join(basedir, aki, serial.lower())
+        return p, found, expected
 
     def assertUpdated(self, p, found, expected):
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -6337,6 +6342,49 @@ class CrlPerlModuleUpdate(unittest.TestCase):
     def test_update_stops_without_a_key_identifier(self):
         p, found, _ = self.update("issuer:always")
         self.assertStopped(p, found, "Cannot read the authority key identifier of the CRL")
+
+    def test_update_stops_without_an_aki(self):
+        p, found, _ = self.update(None)
+        self.assertStopped(p, found, "The CRL has no authority key identifier")
+
+    def test_update_stops_when_it_cannot_make_a_file(self):
+        # a directory with the name of the file: open fails, also for root; the CRL lists the larger serial after it
+        other = "7F" + "FF" * 24
+        p, found, expected = self.update(prepare=os.makedirs, extra_serial=other)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("Cannot make " + expected, p.stderr)
+        self.assertEqual(found, [os.path.join(os.path.dirname(expected), other.lower())])
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write a read-only directory")
+    def test_update_error_names_the_cause(self):
+        parent = scratch_dir("crl-ro")
+        os.chmod(parent, 0o555)
+        self.addCleanup(shutil.rmtree, parent, True)
+        self.addCleanup(os.chmod, parent, 0o755)
+        p, found, _ = self.update(basedir=os.path.join(parent, "crl"))
+        self.assertStopped(p, found, f"Cannot make {os.path.join(parent, 'crl')}: Permission denied")
+
+    def test_update_error_for_a_dangling_symlink(self):
+        parent = scratch_dir("crl-link")
+        self.addCleanup(shutil.rmtree, parent, True)
+        basedir = os.path.join(parent, "crl")
+        os.symlink(os.path.join(parent, "missing"), basedir)
+        p, found, _ = self.update(basedir=basedir)
+        self.assertStopped(p, found, f"Cannot make {basedir}: File exists")
+
+    def test_update_into_an_existing_basedir(self):
+        parent = scratch_dir("crl-twice")
+        self.addCleanup(shutil.rmtree, parent, True)
+        for _ in range(2):
+            p, found, expected = self.update(basedir=os.path.join(parent, "crl"))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn(expected, found)
+
+    def test_update_stops_when_it_cannot_make_the_directory(self):
+        with tempfile.NamedTemporaryFile() as f:
+            basedir = os.path.join(f.name, "crl")  # below a file
+            p, found, _ = self.update(basedir=basedir)
+        self.assertStopped(p, found, "Cannot make " + basedir)
 
 
 @unittest.skipIf(crl_perl_missing(), crl_perl_missing())
