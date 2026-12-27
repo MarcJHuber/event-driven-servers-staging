@@ -7686,8 +7686,9 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         if os.environ.get(MOUNT_VIEWS):
             return False
         skip_without_hook_compiler(self)
-        if not shutil.which("unshare"):
-            self.skipTest("no unshare")
+        for tool in ("unshare", "mount", "umount"):
+            if not shutil.which(tool):
+                self.skipTest("no " + tool)
         run_in_namespace(self, self.id(), {MOUNT_VIEWS: "1"}, None)
         return True
 
@@ -7706,9 +7707,10 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         """
         if self.in_mount_namespace():
             return
-        cache, view, other = self.cache_dir(), self.cache_dir(), self.cache_dir()
+        # the hook compares the resolved path of the directory descriptor
+        cache, view, other = (os.path.realpath(self.cache_dir()) for _ in range(3))
         subprocess.run(["mount", "--bind", cache, view], check=True)
-        self.addCleanup(subprocess.run, ["umount", "-R", view], check=True)
+        self.addCleanup(subprocess.run, ["umount", view], check=True)
         hook = self.hook()
         d = self.start_realms(cache, view, hook)
         stub = Stub(d)
@@ -7716,6 +7718,7 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         subdir = os.path.basename(os.path.dirname(self.taint_file(cache)))
         # the lab realm sees another, empty directory at the taint subdirectory
         subprocess.run(["mount", "--bind", other, os.path.join(view, subdir)], check=True)
+        self.addCleanup(subprocess.run, ["umount", os.path.join(view, subdir)], check=True)
         for fault in ("fail-rename-taint", "fail-unlink-cache-tmp"):
             with open(hook.path(fault), "w") as f:
                 f.write(cache)
@@ -7738,7 +7741,7 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         if self.in_mount_namespace():
             return
         user = next(u for u in ("bob", "carol", "dave") if self.taint_subdir(u) != self.taint_subdir("alice"))
-        cache, view = self.cache_dir(), self.cache_dir()
+        cache, view = os.path.realpath(self.cache_dir()), os.path.realpath(self.cache_dir())
         hook = self.hook()
         d = self.start_realms(cache, view, hook)
         stub = Stub(d)
