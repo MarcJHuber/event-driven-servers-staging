@@ -6846,6 +6846,35 @@ class TlsCrlBackendMavisDevice(TlsCrlBackend):
         self.assertEqual([r["type"] for r in self.stub.requests()[before:]], ["HOST"])
 
 
+class TlsCrlBackendErrorStartsFallback(TlsTestCase):
+    """crl backend = mavis: an ERROR on the certificate check of a device starts the fallback period."""
+
+    LISTEN = {"tls": "tls = yes"}  # noqa: RUF012
+    DEVICES = DEVICES
+    LOOKUP = {}  # noqa: RUF012  (the answers to the requests before the certificate check)
+    FALLBACK = "\tauthentication fallback = permit\n\tuser rescue {\n\t\tfallback-only\n\t\tpassword pap = clear rescuepw\n\t}\n"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.BODY = Stub.module(childs=(1, 1)) + TLS_REALM + "\tcrl backend = mavis\n" + cls.FALLBACK + cls.DEVICES + policy()
+        super().setUpClass()
+
+    def test_error_starts_the_fallback_period(self):
+        stub = Stub(self.daemon)
+        self.assertEqual(self.connect().pap("rescue", "rescuepw").status_name, "FAIL")
+        stub.set(result=dict(self.LOOKUP, CRL="ERROR"))
+        self.assertRefused(lambda: self.connect_tls())
+        self.assertEqual([r["type"] for r in stub.requests()], [*self.LOOKUP, "CRL"])
+        self.assertEqual(self.connect().pap("rescue", "rescuepw").status_name, "PASS")
+
+
+class TlsCrlBackendErrorStartsFallbackMavisDevice(TlsCrlBackendErrorStartsFallback):
+    """As TlsCrlBackendErrorStartsFallback, for a device with mavis backend = yes: HOST, then CRL."""
+
+    DEVICES = DEVICES.replace('welcome banner = "certnas\\n"', 'welcome banner = "certnas\\n"\n\t\tmavis backend = yes')
+    LOOKUP = {"HOST": "ACK"}  # noqa: RUF012
+
+
 class TlsCrlBackendNoModule(TlsTestCase):
     """crl backend = mavis without a MAVIS module: no answer approves the certificate."""
 

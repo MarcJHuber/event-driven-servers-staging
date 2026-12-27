@@ -1164,6 +1164,8 @@ static void mavis_ctx_lookup_final(struct context *ctx, av_ctx *avc)
     // crl backend = mavis: only an OK answer to the CRL request approves the certificate; the answer does not change the device
     if (!strcmp(type, AV_V_TACTYPE_CRL)) {
 	mavis_cert_check_answer(&ctx->cert_check, valid ? result : NULL);
+	if (valid && !strcmp(result, AV_V_RESULT_ERROR))
+	    mavis_backend_failed(&session, ctx->realm);
 	ctx->mavis_latency = timediff(&ctx->mavis_data->start);
 	report(&session, LOG_INFO_MAVIS, ~0, "certificate check for host %s: %s [%lu ms]", ctx->device_addr_ascii.txt, valid ? result : "no result",
 	       ctx->mavis_latency);
