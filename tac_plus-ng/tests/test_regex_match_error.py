@@ -486,6 +486,35 @@ class EapMfaAcl(eap.EapTlsTestCase):
             self.assertEqual(r.code_name, "Access-Reject", r)
             self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(r)), (radius.EAP_FAILURE, identifier, 4))
             self.assertEqual(r.get(radius.PROXY_STATE), [b"proxy-1"])
+            self.assertEqual(eap.cisco_avpairs(r), [], "the profile attributes go with the Access-Reject")
+        self.assertIn("radius eap-tls login failed (denied)", self.wait_log("authentication", BACKTRACK))
+
+
+class EapMavisMfaAcl(eap.EapTlsTestCase):
+    """EAP-TLS, a user that only MAVIS knows, and a match error in the MFA ACL of the realm: Access-Reject for the request and its retransmission."""
+
+    POLICY = "\tradius.access log = authentication\n" + Stub.module(childs=(1, 1)) + eap.eap_policy(users="""
+\tacl check {
+\t\tif (user =~ /^(a+)+$$/) permit
+\t}
+\tmavis mfa acl = check
+\tuser backend = mavis
+""")
+
+    def test_reject(self):
+        """Both replies are an EAP-Failure without the profile attributes; the INFO request is the only MAVIS request."""
+        stub = Stub(self.daemon)
+        stub.set(users={BACKTRACK: {"password": "pw", "profile": "{ profile = eap-profile }"}})
+        cert = self.ca.issue("backtrack", "/CN=" + BACKTRACK)
+        c = self.radius("radsecret")
+        peer = eap.EapTlsPeer(c, self.ca, BACKTRACK, cert=cert)
+        _, reply = peer.handshake_reply()
+        identifier = radius.eap_from_reply(peer.last_request)[1]
+        for r in (reply, self.exchange_checked(c, peer.last_request)):
+            self.assertEqual(r.code_name, "Access-Reject", r)
+            self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(r)), (radius.EAP_FAILURE, identifier, 4))
+            self.assertEqual(eap.cisco_avpairs(r), [], "the profile attributes go with the Access-Reject")
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()], [("INFO", BACKTRACK)])
         self.assertIn("radius eap-tls login failed (denied)", self.wait_log("authentication", BACKTRACK))
 
 
