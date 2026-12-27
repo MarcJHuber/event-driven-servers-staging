@@ -72,6 +72,7 @@ State, all keys optional:
                 it, and journal that as result "again" (#228)
   hold          answer the n-th request of a child (or each n of a list)
                 only once the test released that request (see release)
+  hold_type     the same for each request of this type, in every child
   release       the number of the request (n in the journal) up to which a
                 child may go on with "hold", "quit" or "double_write"; Stub.release()
                 sets it. Until then the child waits, so the test decides when
@@ -97,7 +98,8 @@ children share it): pid, n (number of the request in this child), type,
 user, realm, result, caller_cap (null when absent), in_result (the result
 that the request had from an earlier module, or null), in_member (the
 TACMEMBER that it had, or null), custom (the values of CUSTOM_0 to
-CUSTOM_3, each null when absent). Never the password.
+CUSTOM_3, each null when absent), certdata (the certificate data,
+AV_A_CERTDATA, or null). Never the password.
 """
 
 import hashlib
@@ -255,7 +257,8 @@ def serve(libdir):
         entry = {"pid": os.getpid(), "n": n, "type": tactype, "user": user, "realm": realm, "result": "exit" if dying else result,
                  "caller_cap": av.get(M.AV_A_CALLER_CAP), "in_result": av.get(M.AV_A_RESULT),
                  "in_member": av.get(M.AV_A_TACMEMBER),
-                 "custom": [av.get(a) for a in (M.AV_A_CUSTOM_0, M.AV_A_CUSTOM_1, M.AV_A_CUSTOM_2, M.AV_A_CUSTOM_3)]}
+                 "custom": [av.get(a) for a in (M.AV_A_CUSTOM_0, M.AV_A_CUSTOM_1, M.AV_A_CUSTOM_2, M.AV_A_CUSTOM_3)],
+                 "certdata": av.get(M.AV_A_CERTDATA)}
         if new_ok is not None:
             entry["new_password"] = new_ok
         if state.get("env"):
@@ -268,7 +271,7 @@ def serve(libdir):
             d.set_tacprofile(host)
         if ack and dacl is not None:
             d.set_tacprofile(dacl)
-        if ack and known:
+        if ack and known and tactype != "CRL":  # a CRL answer has no user data
             member = known.get("member")
             if member:
                 d.set_tacmember(member if isinstance(member, str) else ",".join('"%s"' % m for m in member))
@@ -298,7 +301,7 @@ def serve(libdir):
         if result == "DOWN":
             code = av.get(M.AV_A_RESULT)
         hold = state.get("hold")
-        if hold == n or (isinstance(hold, list) and n in hold):
+        if hold == n or (isinstance(hold, list) and n in hold) or state.get("hold_type") == tactype:
             _wait_release(state_path, n)
         d.write(verdict, code, state.get("message"))
         if state.get("double_write"):

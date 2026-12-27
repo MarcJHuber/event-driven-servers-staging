@@ -2061,8 +2061,12 @@ void cleanup_session(tac_session *session, int may_clean_ctx)
     tac_session s = {.session_id = session->session_id };
     RB_search_and_delete(ctx->sessions, &s);
 
-    if (session->mavis_pending)
+    if (session->mavis_pending) {
+#ifdef WITH_SSL
+	eap_authorize_cancel(session);
+#endif
 	mavis_session_cancel(session);
+    }
     if (session->password)
 	cleanse_string(session->password);
     if (session->password_new)
