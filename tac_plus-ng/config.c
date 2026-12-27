@@ -7299,16 +7299,22 @@ int rad_attr_add_dacl(tac_session *session, struct rad_dacl *dacl, uint32_t *i)
     if (!dacl || !session->radius_data || !rad_copy_proxy_state(session, NULL, &proxy_len))
 	return -1;
 
-    // the header, the Message-Authenticator, the State and the Proxy-State that rad_send_authen_reply() echoes
-    size_t reserve = RADIUS_HDR_SIZE + rad_ma_reserve(session) + 6 + proxy_len;
-    if (session->radius_data->data_len + reserve > sizeof(session->radius_data->data))
-	return -1;
+    // the header, the Message-Authenticator and the Proxy-State that rad_send_authen_reply() echoes
+    size_t reserve = RADIUS_HDR_SIZE + rad_ma_reserve(session) + proxy_len;
     u_char *data = session->radius_data->data + session->radius_data->data_len;
-    u_char *data_end = session->radius_data->data + sizeof(session->radius_data->data) - reserve;
+    size_t room = 0;
+    if (session->radius_data->data_len + reserve <= sizeof(session->radius_data->data))
+	room = sizeof(session->radius_data->data) - session->radius_data->data_len - reserve;
     uint32_t first = *i;
 
     // add_dacl() refuses an entry that does not fit in one AV pair
-    while (*i < dacl->nace && data + 6 + 2 + dacl->ace[*i].iov_len + dacl->prefix.len + 16 < data_end) {
+    while (*i < dacl->nace) {
+	char dbuf[32];
+	int dlen = snprintf(dbuf, sizeof(dbuf), "#%u=", (*i) + 1);
+	size_t need = 8 + dacl->prefix.len + dlen + dacl->ace[*i].iov_len;
+	if (need + (*i + 1 < dacl->nace ? 6 /* State */ : 0) > room)
+	    break;
+	room -= need;
 	*data++ = RADIUS_A_VENDOR_SPECIFIC;
 	u_char *len = data++;
 	*data++ = (RADIUS_VID_CISCO >> 24);
@@ -7316,8 +7322,6 @@ int rad_attr_add_dacl(tac_session *session, struct rad_dacl *dacl, uint32_t *i)
 	*data++ = (RADIUS_VID_CISCO >> 8) & 0xff;
 	*data++ = (RADIUS_VID_CISCO) & 0xff;
 	*len = 6;
-	char dbuf[32];
-	int dlen = snprintf(dbuf, sizeof(dbuf), "#%u=", (*i) + 1);
 	*data++ = RADIUS_A_CISCO_AVPAIR;
 	*data = 2 + dacl->prefix.len + dlen + dacl->ace[*i].iov_len;
 	*len += *data;

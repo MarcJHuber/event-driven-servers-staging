@@ -2932,12 +2932,14 @@ class MessageAuthenticatorWithoutMd5FromOpenssl(DaemonTestCase):
 
 
 # 18 ACEs of 200 bytes and one tail ACE sized for the page budget, which
-# reserves 18 bytes for the Message-Authenticator. With the old page budget (which omitted the 20-byte
-# RADIUS header) the tail ACE would be added and the Access-Challenge would
-# exceed 4096 bytes; with the fix the tail ACE is moved to the continuation
-# page and the first reply stays within 4096 bytes.
+# reserves 18 bytes for the Message-Authenticator. The 18 AV pairs take 3951
+# bytes, and the tail AV pair (20 bytes and the ACE) is one byte too long for
+# the rest of the page. With the old page budget (which omitted the 20-byte
+# RADIUS header) the tail ACE would be added and the reply would exceed 4096
+# bytes; with the fix the tail ACE is moved to the continuation page and the
+# first reply stays within 4096 bytes.
 _BIG_ACE = "permit ip any any" + "x" * (200 - len("permit ip any any"))
-_BIG_TAIL = "permit ip any any" + "x" * (79 - len("permit ip any any"))
+_BIG_TAIL = "permit ip any any" + "x" * (4096 - 20 - 18 - 3951 - 20 + 1 - len("permit ip any any"))
 BIG_DACL = "\tdacl bigacl {\n\t\tdata = \"\n" + "\n".join(
     [_BIG_ACE] * 18 + [_BIG_TAIL]) + "\n\"\n\t}\n"
 

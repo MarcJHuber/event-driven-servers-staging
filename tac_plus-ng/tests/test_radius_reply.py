@@ -191,6 +191,30 @@ class ProxyStateEcho(DaemonTestCase):
         self.assert_echo(r, "Access-Accept", [b"p" * 253, b"q" * 253])
         self.assertEqual(pairs, ["ip:inacl#%d=%s" % (n, ace) for n, ace in enumerate(DACL_ACES, 1)])
 
+    def dacl_page(self, proxy_bytes):
+        """The first dACL page for a request with proxy_bytes bytes of Proxy-State attributes."""
+        marker = struct.pack("!IBB", CISCO_VENDOR, 1, len(ACL_DOWNLOAD) + 2) + ACL_DOWNLOAD
+        states = [bytes([n]) * 253 for n in range(proxy_bytes // 255)]
+        if proxy_bytes % 255:
+            states.append(b"z" * (proxy_bytes % 255 - 2))
+        r = self.radius(SECRET).access_request("#ACSACL#bigacl-00000000", "",
+                                               [(VENDOR_SPECIFIC, marker)] + self.proxy(states),
+                                               message_authenticator=True)
+        return r, states
+
+    def test_dacl_entry_that_fits_exactly(self):
+        """The first ACE (AV pair of 255 bytes) and the State (6 bytes) end at the last byte of the page."""
+        r, states = self.dacl_page(ROOM - 261)
+        self.assert_echo(r, "Access-Challenge", states)
+        self.assertEqual(dacl_pairs(r), ["ip:inacl#1=%s" % DACL_ACES[0]])
+        self.assertEqual(len(r.raw), 4096)
+
+    def test_no_room_for_a_dacl_entry_rejects(self):
+        """One byte less: no ACE fits the page, and the reply is an Access-Reject, not a Challenge without an ACE."""
+        r, states = self.dacl_page(ROOM - 260)
+        self.assert_echo(r, "Access-Reject", states)
+        self.assertEqual(dacl_pairs(r), [])
+
     def test_no_room_for_the_proxy_state_rejects(self):
         """The profile fills the Access-Accept: the reply is an Access-Reject with the Proxy-State."""
         off = self.daemon.log_size("result")
