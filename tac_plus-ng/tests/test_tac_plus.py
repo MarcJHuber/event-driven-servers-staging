@@ -139,7 +139,8 @@ class ReplyArgumentLimits(ReplyArgumentLimitTests, TacPlusTestCase):
         ("long255", '\t\t\tset x = "%s"\n' % long_arg(255)[2:]),
         ("long256", '\t\t\tset x = "%s"\n' % long_arg(256)[2:]),
         ("many255", many_sets(255, "\t\t\t")),
-        ("many256", many_sets(256, "\t\t\t"))))
+        ("many256", many_sets(256, "\t\t\t")),
+        ("many257", many_sets(257, "\t\t\t"))))
 
 
 @unittest.skipUnless(LINUX, "processes are found through /proc")
