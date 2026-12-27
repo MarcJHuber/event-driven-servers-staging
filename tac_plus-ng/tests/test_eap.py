@@ -6291,7 +6291,8 @@ class CrlPerlModuleDocumentation(unittest.TestCase):
 
 @unittest.skipUnless(tls.openssl_available(), "no openssl command to make certificates")
 @unittest.skipIf(crl_perl_missing(), crl_perl_missing())
-@unittest.skipIf(subprocess.run([PERL, "-MLWP::Simple", "-e1"], capture_output=True, check=False).returncode,
+@unittest.skipIf(not crl_perl_missing() and subprocess.run([PERL, "-MLWP::Simple", "-e1"], capture_output=True,
+                                                          check=False).returncode,
                  "mavis_tacplus-ng_crl.pl --update needs the Perl module LWP::Simple")
 class CrlPerlModuleUpdate(unittest.TestCase):
     """mavis_tacplus-ng_crl.pl --update reads a DER CRL from a file: URL and makes <basedir>/<AKI>/<serial>."""
