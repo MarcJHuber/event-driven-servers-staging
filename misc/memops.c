@@ -373,6 +373,10 @@ void mem_add_wipe(mem_t * m, void *p, size_t len)
     if (!m)
 	return;
     struct wipe_span *w = mem_alloc(m, sizeof(struct wipe_span));
+    if (!w) {
+	logerr("mem_alloc (%s:%d)", __FILE__, __LINE__);
+	exit(EX_OSERR);
+    }
     w->p = p;
     w->len = len;
     mem_add_free(m, wipe_span, w);
