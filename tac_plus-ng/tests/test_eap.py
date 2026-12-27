@@ -2757,6 +2757,182 @@ class EapTlsPeerAuthFailureReason(EapTlsTestCase):
                       line)
 
 
+EAP_REJECT_LOG_POLICY = """
+\tlog rejectlog {
+\t\tdestination = "$tmp/eapreject.log"
+\t\tradius.access format = "user=$${user} hint=$${hint} verify=$${tls.client.cert.verify} code=$${tls.client.cert.verify.code}"
+\t}
+\tradius.access log = rejectlog
+""" + EAP_REPORT_POLICY
+
+
+class _UserNameClient:
+    """A RADIUS client that sends the User-Name first in its first Access-Request and "nas-<n>" in request n.
+
+    With first None, no request has a User-Name. A NAS can send a User-Name
+    in a later request that is not the one of the EAP-Response/Identity;
+    a different name in each request shows which request a log entry is for.
+    """
+
+    def __init__(self, client, first):
+        self.client = client
+        self.first = first
+        self.sent = 0
+
+    def exchange(self, request, **kw):
+        self.sent += 1
+        name = self.first if self.sent == 1 or self.first is None else "nas-%d" % self.sent
+        request.attributes = [(t, v) for t, v in request.attributes if t != radius.USER_NAME]
+        if name is not None:
+            request.attributes.insert(0, (radius.USER_NAME, name.encode()))
+        return self.client.exchange(request, **kw)
+
+
+class EapTlsRejectAccessLog(EapTlsTestCase):
+    """A rejected EAP-TLS login that ends before the authorization writes one radius.access entry."""
+
+    POLICY = EAP_REJECT_LOG_POLICY
+
+    def entries(self, client):
+        """The radius.access lines of this test, up to the "succeeded" line of a later login on the same client.
+
+        The log keeps the order of the requests, so a line that a
+        retransmission or an ACK wrote comes before the line of this login.
+        """
+        peer = EapTlsPeer(client, self.ca, "cert-user", cert=self.client_cert)
+        peer.handshake()
+        self.assertEqual(peer.last_reply.code_name, "Access-Accept", peer.last_reply)
+        log = self.wait_log("eapreject", "hint=succeeded")
+        lines = [line.split(" ", 3)[3] for line in log.splitlines() if line]    # without the timestamp
+        self.assertEqual(lines[-1], "user=cert-user hint=succeeded verify= code=", log)
+        return lines[:-1]
+
+    def assert_session_kept(self):
+        """The retransmission or the ACK reached the failed session, not the unknown-State path."""
+        self.assertNotIn("unknown or expired State", self.daemon.read_log("report", self.baseline.logs.get("report", 0)))
+
+    def test_other_ca_logs_one_entry_with_the_verify_result(self):
+        other_ca = tls.CA(self.__class__.__name__ + "-other-ca")
+        self.addCleanup(other_ca.remove)
+        c = _UserNameClient(self.radius("radsecret"), "cert-user")
+        peer = EapTlsPeer(c, self.ca, "cert-user", cert=other_ca.issue("intruder", "/CN=cert-user"))
+        identifier, alert = peer.handshake_until_alert()
+        failed = "nas-%d" % c.sent    # the request that got the alert
+        self.assertEqual(alert[0], 21, "expected a TLS alert record, got %r" % alert)
+        self.wait_log("eapreject", "hint=failed [TLS handshake]")   # also if the peer never sends the ACK
+        # the ACK goes to the failed session: the alert has its State
+        state = peer.state
+        self.assertTrue(state)
+        self.assertEqual(peer.last_request.get(radius.STATE), [state])
+        # a retransmission gets the cached alert, the ACK and its retransmission get EAP-Failure
+        again = self.exchange_checked(c, peer.last_request)
+        self.assertEqual(again.code_name, "Access-Challenge", again)
+        self.assertEqual(again.get(radius.STATE), [state])
+        self.assertEqual(radius.eap_from_reply(again), radius.eap_from_reply(peer.last_reply))
+        reply = peer.send_eap(radius.eap_tls_ack(identifier))
+        self.assertEqual(reply.code_name, "Access-Reject", reply)
+        again = self.exchange_checked(c, peer.last_request)
+        self.assertEqual(again.code_name, "Access-Reject", again)
+        self.assertEqual(self.entries(c), [
+            "user=%s hint=failed [TLS handshake] verify=unable to get local issuer certificate code=20" % failed])
+        self.assert_session_kept()
+
+    def test_reject_without_user_name(self):
+        other_ca = tls.CA(self.__class__.__name__ + "-other-ca")
+        self.addCleanup(other_ca.remove)
+        c = _UserNameClient(self.radius("radsecret"), None)
+        peer = EapTlsPeer(c, self.ca, "cert-user", cert=other_ca.issue("intruder", "/CN=cert-user"))
+        identifier, alert = peer.handshake_until_alert()
+        self.assertEqual(alert[0], 21, "expected a TLS alert record, got %r" % alert)
+        self.assertEqual(peer.send_eap(radius.eap_tls_ack(identifier)).code_name, "Access-Reject")
+        self.assertEqual(self.entries(c), [
+            "user= hint=failed [TLS handshake] verify=unable to get local issuer certificate code=20"])
+        report = self.wait_log("report", "radius eap-tls login")
+        self.assertIn("radius eap-tls login failed [TLS handshake]", report)
+
+    def test_peer_alert_logs_one_entry_without_a_verify_result(self):
+        """The peer does not trust the server certificate and sends an alert: no client certificate was checked."""
+        other_ca = tls.CA(self.__class__.__name__ + "-other-ca")
+        self.addCleanup(other_ca.remove)
+        c = self.radius("radsecret")
+        peer = EapTlsPeer(c, other_ca, "cert-user", cert=self.client_cert)
+        peer.start()
+        with self.assertRaises(ssl.SSLWantReadError):
+            peer.sslobj.do_handshake()
+        reply = peer.send_eap(radius.eap_tls_packet(radius.EAP_RESPONSE, peer.identifier, 0, peer.outgoing.read()))
+        _, data = peer.receive_request(reply)
+        peer.incoming.write(data)
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            peer.sslobj.do_handshake()
+        alert = peer.outgoing.read()
+        self.assertEqual(alert[0], 21, alert[:8])
+        reply = peer.send_eap(radius.eap_tls_packet(radius.EAP_RESPONSE, peer.identifier, 0, alert))
+        self.assertEqual(reply.code_name, "Access-Reject", reply)
+        self.assertEqual(self.entries(c), ["user=cert-user hint=failed [TLS handshake] verify= code="])
+
+    def test_eku_reject_logs_one_entry(self):
+        c = _UserNameClient(self.radius("radsecret"), "cert-user")
+        peer = EapTlsPeer(c, self.ca, "cert-user", cert=self.ca.issue("no-eku", "/CN=cert-user", eku=None))
+        self.assert_eap_failure(peer)
+        failed = "nas-%d" % c.sent    # the final ACK
+        self.wait_log("eapreject", "hint=failed [client certificate EKU]")   # also if the NAS never sends the request again
+        again = self.exchange_checked(peer.client, peer.last_request)
+        self.assertEqual(again.code_name, "Access-Reject", again)
+        self.assertEqual(self.entries(c), ["user=%s hint=failed [client certificate EKU] verify= code=" % failed])
+        self.assert_session_kept()
+
+    def test_no_identity_reject_logs_one_entry(self):
+        c = _UserNameClient(self.radius("radsecret"), "no-cn")
+        peer = EapTlsPeer(c, self.ca, "no-cn", cert=self.ca.issue("no-cn", "/O=tactest"))
+        self.assert_eap_failure(peer)
+        failed = "nas-%d" % c.sent    # the final ACK
+        self.wait_log("eapreject", "hint=failed [no usable client identity]")   # also if the NAS never sends the request again
+        again = self.exchange_checked(peer.client, peer.last_request)
+        self.assertEqual(again.code_name, "Access-Reject", again)
+        self.assertEqual(self.entries(c), ["user=%s hint=failed [no usable client identity] verify= code=" % failed])
+        self.assert_session_kept()
+
+
+EAP_REJECT_REWRITE_POLICY = """
+\trewrite lowercase {
+\t\trewrite /^.*$$/ \\L$$0
+\t}
+\tlog rejectlog {
+\t\tdestination = "$tmp/eapreject.log"
+\t\tradius.access format = "user=$${user} hint=$${hint}"
+\t\tfilter { rewrite user = lowercase }
+\t}
+\tradius.access log = rejectlog
+\tdebug redirect = "$tmp/report.log"
+\tdebug = 257
+""" + eap_policy(users=EAP_USERS)
+
+
+class EapTlsRejectRewriteFilter(EapTlsTestCase):
+    """A log filter that rewrites the user name, for a rejected login without User-Name."""
+
+    POLICY = EAP_REJECT_REWRITE_POLICY
+
+    def test_reject_without_user_name(self):
+        other_ca = tls.CA(self.__class__.__name__ + "-other-ca")
+        self.addCleanup(other_ca.remove)
+        peer = EapTlsPeer(_UserNameClient(self.radius("radsecret"), None), self.ca, "cert-user",
+                          cert=other_ca.issue("intruder", "/CN=cert-user"))
+        identifier, alert = peer.handshake_until_alert()
+        self.assertEqual(alert[0], 21, "expected a TLS alert record, got %r" % alert)
+        log = self.wait_log("eapreject", "hint=failed [TLS handshake]")
+        self.assertIn(" user= hint=failed [TLS handshake]", log)
+        report = self.daemon.read_log("report", self.baseline.logs.get("report", 0))
+        self.assertNotIn("(null)", report)
+        self.assertNotIn("pcre2:", report)    # no rewrite of a missing name
+        # a login with a User-Name still gets the rewrite, with the debug line
+        peer = EapTlsPeer(self.radius("radsecret"), self.ca, "CERT-USER",
+                          cert=other_ca.issue("intruder2", "/CN=cert-user"))
+        peer.handshake_until_alert()
+        self.wait_log("eapreject", "user=cert-user hint=failed [TLS handshake]")
+        self.wait_log("report", "pcre2: '^.*$' <=> 'CERT-USER'")
+
+
 class EapFailedSessionChangedContent(EapTlsTestCase):
     """A failed session answers changed content with an uncached EAP-Failure.
 

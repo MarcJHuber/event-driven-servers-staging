@@ -7580,6 +7580,8 @@ static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int 
 #ifdef WITH_PCRE2
 void tac_rewrite_user(tac_session *session, tac_rewrite *rewrite)
 {
+    if (!session->username.txt)	// a RADIUS request without User-Name
+	return;
     if (!session->username_orig.txt)
 	session->username_orig = session->username;
 
