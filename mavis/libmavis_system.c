@@ -24,6 +24,7 @@
 #include "misc/strops.h"
 #include "misc/io.h"
 #include "groups.h"
+#include "ids.h"
 #include "misc/memops.h"
 #include "debug.h"
 #include "log.h"
@@ -293,12 +294,15 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 #ifdef HAVE_SHADOWPWD
     if (!mcx->passwordfile) {
 	struct spwd *spw;
-	uid_t uid;
+	struct mavis_ids ids;
 
-	uid = geteuid();
-	seteuid(0);
+	if (mavis_ids_switch(0, getegid(), &ids)) {
+	    av_set(*ac, AV_A_COMMENT, "can't change the effective user id");
+	    av_set(*ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+	    return MAVIS_DOWN;
+	}
 	spw = getspnam(u);
-	seteuid(uid);
+	mavis_ids_restore(&ids);
 
 	if (!spw)
 	    return MAVIS_DOWN;

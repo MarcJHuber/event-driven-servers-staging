@@ -29,6 +29,7 @@
 #include <pam/pam_appl.h>
 #endif
 #include "groups.h"
+#include "ids.h"
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
@@ -161,7 +162,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 {
     struct passwd *pw;
     char *t, *u, *p, *m;
-    uid_t uid;
+    struct mavis_ids ids;
     int res;
 
     t = av_get(*ac, AV_A_TYPE);
@@ -185,10 +186,13 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	return MAVIS_FINAL;
     }
 
-    uid = geteuid();
-    UNUSED_RESULT(seteuid(0));
+    if (mavis_ids_switch(0, getegid(), &ids)) {
+	av_set(*ac, AV_A_COMMENT, "can't change the effective user id");
+	av_set(*ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+	return MAVIS_DOWN;
+    }
     res = check_auth(mcx, u, p);
-    UNUSED_RESULT(seteuid(uid));
+    mavis_ids_restore(&ids);
 
     /* The PAM routines may have spoiled our logging identity. */
     logopen();

@@ -21,7 +21,7 @@ from tactest import (LINUX, DaemonTestCase, Stub, Syslog, concurrently, cpu_boun
                      needs_loopback_net, needs_syslog, prefix, syslog_outside, tacacs)
 from tactest.daemon import sanitizer_env, sanitizers
 import test_mavis
-from test_mavis import BACKEND, PERMIT, worker_leaks
+from test_mavis import BACKEND, PERMIT, TEE_IDS, worker_leaks
 
 # answers ACK with TACMEMBER admins and a MEMBEROF that a deny rule matches, in a form the wire format cannot
 # carry; argv[1]: "mt" for the framing of external-mt, argv[2]: the form
@@ -361,7 +361,7 @@ class ExternalMtRestartWithQueue(DaemonTestCase):
         requests = self.scratch_file("requests.log", "")
         # check=False: the first child of the backend is killed on purpose
         d = self.start_daemon(f"""
-	mavis module = tee {{ path in = "{requests}" }}
+	mavis module = tee {{ path in = "{requests}" {TEE_IDS} }}
 	mavis module = external-mt {{
 		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" "{marker}" "{self.PIPE_SIZE}"
 	}}
@@ -811,7 +811,7 @@ class ExternalThrottled(ExternalRequests):
         self.requests = self.scratch_file("requests.log", "")
         self.release = os.path.join(os.path.dirname(backend), "release")
         self.d = self.start_daemon(f"""
-	mavis module = tee {{ path in = "{self.requests}" }}
+	mavis module = tee {{ path in = "{self.requests}" {TEE_IDS} }}
 	mavis module = external {{
 		childs min = 1
 		childs max = 1
@@ -973,7 +973,7 @@ class ExternalHeld(ExternalRequests):
         self.dir = os.path.dirname(backend)
         self.requests = self.scratch_file("requests.log", "")
         self.d = self.start_daemon(f"""
-	mavis module = tee {{ path in = "{self.requests}" }}
+	mavis module = tee {{ path in = "{self.requests}" {TEE_IDS} }}
 	mavis module = external {{
 		childs min = {childs}
 		childs max = {childs}
@@ -1138,7 +1138,7 @@ class RemoteCanceled(ExternalRequests):
         self.requests = self.scratch_file("requests.log", "")
         with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "detect_leaks=1:fast_unwind_on_malloc=0"}):
             self.d = self.start_daemon(f"""
-	mavis module = tee {{ path in = "{self.requests}" }}
+	mavis module = tee {{ path in = "{self.requests}" {TEE_IDS} }}
 	mavis module = remote {{
 		server {{ address = 127.0.0.1 port = {port} }}
 		timeout = 30
