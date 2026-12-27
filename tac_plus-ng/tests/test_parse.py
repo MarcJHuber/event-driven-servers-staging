@@ -389,6 +389,47 @@ class ErrorLine(unittest.TestCase):
             code, out = check(path)
         self.assertEqual(code, 0, out)
 
+    def test_file_that_includes_itself(self):
+        """An include of a file in itself: as the first token the parser ran out of stack, later it read the file without end."""
+        for body in ("include = $TMP/self.cfg\n\tuser u { }\n", "\tretire limit = 1\n\tinclude = $TMP/self.cfg\n"):
+            with self.subTest(body=body):
+                self.assert_error_line({"main.cfg": self.HEAD + "\tinclude = $TMP/self.cfg\n}\n", "self.cfg": body},
+                                       "self.cfg", body.count("\n", 0, body.index("include")) + 1,
+                                       "Too many nested includes (more than 32)")
+
+    def test_include_depth(self):
+        """32 nested includes parse; one more is the error."""
+        for levels, ok in ((32, True), (33, False)):
+            files = {"main.cfg": self.HEAD + "\tinclude = $TMP/f1.cfg\n}\n"}
+            for i in range(1, levels):
+                files["f%d.cfg" % i] = "\tretire limit = 1\n\tinclude = $TMP/f%d.cfg\n" % (i + 1)
+            files["f%d.cfg" % levels] = "\tuser u { }\n"
+            with self.subTest(levels=levels):
+                if not ok:
+                    self.assert_error_line(files, "f32.cfg", 2, "Too many nested includes (more than 32)")
+                    continue
+                with tempfile.TemporaryDirectory() as tmp:
+                    for fname, body in files.items():
+                        with open(os.path.join(tmp, fname), "w") as f:
+                            f.write(body.replace("$TMP", tmp))
+                    code, out = check(os.path.join(tmp, "main.cfg"))
+                self.assertEqual(code, 0, out)
+
+    def test_include_depth_with_a_small_stack(self):
+        """An include as the first token of each file kept a struct sym (64 KiB) per level on the stack."""
+        import resource
+        files = {"main.cfg": self.HEAD + "\tinclude = $TMP/f1.cfg\n}\n"}
+        for i in range(1, 32):
+            files["f%d.cfg" % i] = "\tinclude = $TMP/f%d.cfg\n" % (i + 1)
+        files["f32.cfg"] = "\tuser u { }\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            for fname, body in files.items():
+                with open(os.path.join(tmp, fname), "w") as f:
+                    f.write(body.replace("$TMP", tmp))
+            code, out = parse_only(os.path.join(tmp, "main.cfg"), cwd=TOP,
+                                   preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (1 << 20, 1 << 20)))
+        self.assertEqual(code, 0, out)
+
     def test_uucp_time_with_an_empty_list_item(self):
         """strtok() skipped an empty item of a uucp list, so "Mo,,Tu" and "Mo," were taken without an error."""
         for entry in ("Mo,,Tu", "Mo,", "Mo|", "Mo|,Tu", "Wk0800-1700,,Sa"):

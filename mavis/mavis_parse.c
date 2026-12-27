@@ -673,20 +673,26 @@ static int sym_from_file(char *url, struct sym *sym)
     return 0;
 }
 
-// noescape: the first token of the file is read without escape processing
-static void sym_prepend_file(struct sym *sym, char *url, u_int noescape)
+// noescape: the first token of the file is read without escape processing; depth: the include level of the file
+static void sym_prepend_file(struct sym *sym, char *url, u_int noescape, int depth)
 {
-    struct sym nsym = {.noescape = noescape };
-    if (sym_from_file(url, &nsym))
+    // on the heap: an include as the first token of the new file comes back here before the return
+    struct sym *nsym = Xcalloc(1, sizeof(struct sym));
+    nsym->noescape = noescape;
+    nsym->include_depth = depth;
+    if (sym_from_file(url, nsym)) {
+	free(nsym);
 	return;
+    }
     // sym_from_file() already read the first token of the new file. If that was an
-    // "include", nsym.next holds the rest of the new file: append, don't overwrite.
-    struct sym **tail = &nsym.next;
+    // "include", nsym->next holds the rest of the new file: append, don't overwrite.
+    struct sym **tail = &nsym->next;
     while (*tail)
 	tail = &(*tail)->next;
-    *tail = calloc(1, sizeof(struct sym));
+    *tail = Xcalloc(1, sizeof(struct sym));
     memcpy(*tail, sym, sizeof(struct sym));
-    memcpy(sym, &nsym, sizeof(struct sym));
+    memcpy(sym, nsym, sizeof(struct sym));
+    free(nsym);
 }
 
 struct token_list {
@@ -810,6 +816,10 @@ void sym_get(struct sym *sym)
     }
     if (sym->code == S_include && !sym->flag_parse_pcre) {
 	parse_check_local_file(sym);
+	// the level of the file with the include: the read of the next token can already be in the parent file
+	int depth = sym->include_depth + 1;
+	if (depth > INCLUDE_DEPTH_MAX)
+	    parse_error(sym, "Too many nested includes (more than %d)", INCLUDE_DEPTH_MAX);
 	// a read without escape processing applies to the token after the include, not to the include itself
 	u_int noescape = sym->noescape;
 	sym->noescape = 0;
@@ -836,7 +846,7 @@ void sym_get(struct sym *sym)
 	switch (glob(sb, GLOB_ERR | GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
 	case 0:
 	    for (int i = (int)globbuf.gl_pathc - 1; i > -1; i--)
-		sym_prepend_file(sym, globbuf.gl_pathv[i], i ? 0 : noescape);
+		sym_prepend_file(sym, globbuf.gl_pathv[i], i ? 0 : noescape, depth);
 	    break;
 #ifdef GLOB_NOMATCH
 	case GLOB_NOMATCH:
@@ -845,7 +855,7 @@ void sym_get(struct sym *sym)
 #endif				/* GLOB_NOMATCH */
 	default:
 	    sym_get(sym);
-	    sym_prepend_file(sym, sb, noescape);
+	    sym_prepend_file(sym, sb, noescape, depth);
 	}
 	globfree(&globbuf);
     }
