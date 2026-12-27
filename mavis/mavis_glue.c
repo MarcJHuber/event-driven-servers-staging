@@ -205,6 +205,9 @@ static int Mavis_send(mavis_ctx * mcx, av_ctx ** ac)
 	}
     }
 #endif
+#ifdef HAVE_mavis_send_out
+    mavis_send_out(mcx);	// also after "skip" in "script interim", which keeps the answer away from mavis_recv_out()
+#endif
 
     if (result == MAVIS_DOWN)
 	result = MAVIS_FINAL;

@@ -38,7 +38,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 		char *hashfile;		\
 		char *hashfile_tmp;	\
 		int dir;		\
-		char *refusal_serial;	\
+		int refusal;		\
 		u_int blacklist_count;	\
 		time_t blacklist_period; \
 		uid_t uid;		\
@@ -206,7 +206,6 @@ static void mavis_drop_in(mavis_ctx *mcx)
     if (mcx->dir > -1)
 	close(mcx->dir);
     mcx->dir = -1;
-    Xfree(&mcx->refusal_serial);
 }
 
 static void get_hash(mavis_ctx *mcx, av_ctx *ac, char *buf)
@@ -252,7 +251,7 @@ static int refuse(mavis_ctx *mcx, av_ctx *ac, char *id)
     else
 	av_set(ac, AV_A_USER_RESPONSE, "Authentication failure (try again later)");
     av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
-    strset(&mcx->refusal_serial, av_get(ac, AV_A_SERIAL));
+    mcx->refusal = 1;
     DebugOut(DEBUG_MAVIS);
     return MAVIS_FINAL;
 }
@@ -263,8 +262,6 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     int fn;
 
     DebugIn(DEBUG_MAVIS);
-    // a refusal that "script interim" kept away from mavis_recv_out() ends with the next request
-    Xfree(&mcx->refusal_serial);
     if (!mcx->hashfile && !mcx->ids_failed)
 	return MAVIS_DOWN;
     char *t = av_get(*ac, AV_A_TYPE);
@@ -307,8 +304,7 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     if (banned) {
 	av_setf(*ac, AV_A_USER_RESPONSE, "Authentication failure (banned for another %ld seconds) [id: %s]", remaining, mcx->hashfile + 3);
 	av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
-	// the serial, not a flag: "skip" in "script interim" can keep the refusal away from mavis_recv_out()
-	strset(&mcx->refusal_serial, av_get(*ac, AV_A_SERIAL));
+	mcx->refusal = 1;
 	res = MAVIS_FINAL;
     }
 
@@ -319,9 +315,9 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 #define HAVE_mavis_recv_out
 static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 {
-    char *serial = av_get(*ac, AV_A_SERIAL);
-    if (mcx->refusal_serial && serial && !strcmp(mcx->refusal_serial, serial)) {
-	Xfree(&mcx->refusal_serial);
+    // the refusal of mavis_send_in() in this call of Mavis_send(): a flag, not SERIAL, which a script can remove
+    if (mcx->refusal) {
+	mcx->refusal = 0;
 	return MAVIS_DOWN;
     }
 
@@ -420,6 +416,13 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 
     DebugOut(DEBUG_MAVIS);
     return MAVIS_DOWN;
+}
+
+// Mavis_send() ends: a refusal that "script interim" kept away from mavis_recv_out() does not stay for the next answer
+#define HAVE_mavis_send_out
+static void mavis_send_out(mavis_ctx *mcx)
+{
+    mcx->refusal = 0;
 }
 
 #include "mavis_glue.c"

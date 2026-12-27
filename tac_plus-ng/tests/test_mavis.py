@@ -7753,6 +7753,57 @@ class TacauthLimitInterimSkip(DaemonTestCase):
             self.assertEqual(c.pap("carol", "wrong").status_name, "FAIL")
         self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("bob", "NAK"), ("carol", "NAK")])
 
+    def test_failure_after_a_skipped_refusal_and_a_skipped_check_is_counted(self):
+        """The refusal of bob that "script interim" skipped does not hide the next failed login of carol.
+
+        "script in" skips the check for carol, so mavis_send_in() does not run before her answer. A refusal mark that
+        only mavis_send_in() or mavis_recv_out() cleared was still set for her answer.
+        """
+        directory = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory)
+        d = self.start_daemon('''
+	mavis module = tacauth_limit {
+		directory = "%s"
+		blacklist count = 1
+		script in { if ($$USER == carol) skip }
+		script interim { if ($$USER_RESPONSE =~ /banned/) skip }
+	}
+''' % directory + Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": "pw"}, "carol": {"password": "pw"}})
+        for user in ("bob", "bob", "carol"):
+            with d.connect() as c:
+                self.assertEqual(c.pap(user, "wrong").status_name, "FAIL", user)
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("bob", "NAK"), ("carol", "NAK")])
+        self.assertEqual(len(glob.glob(os.path.join(glob.escape(directory), "*", "*"))), 2, "carol was not counted")
+
+    def test_refusal_without_a_serial_is_not_counted(self):
+        """A "script in" or "script interim" removes SERIAL: the refusal of the module does not count as a failed login.
+
+        The module kept the SERIAL of its refusal to find the refusal in mavis_recv_out(). Without SERIAL it did not
+        find it, so it counted its own refusal: each refused login made the count higher and started the blacklist
+        period again.
+        """
+        for script in ("in", "interim"):
+            with self.subTest(script=script):
+                directory = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
+                self.addCleanup(shutil.rmtree, directory)
+                cfg = self.scratch_file("mavistest-%s.cfg" % script, '''id = test {
+	mavis module = tacauth_limit { directory = "%s" blacklist count = 1 script %s { unset $SERIAL } }
+	mavis module = null { script in = { set $RESULT = NAK return } }
+}
+''' % (directory, script))
+                for response in (rb"\nRESULT +NAK\n", rb"\nUSER_RESPONSE +Authentication failure \(banned for another "):
+                    # mavistest writes the answer to stderr
+                    p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice", "wrong"],
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       timeout=60, env=sanitizer_env(), check=False)
+                    self.assertEqual(p.returncode, 0, p.stdout)
+                    self.assertRegex(p.stdout, response)
+                (path,) = glob.glob(os.path.join(glob.escape(directory), "*", "*"))
+                with open(path) as f:
+                    self.assertTrue(f.read().startswith("count = 1\n"), "the module counted its refusal")
+
 
 class TacauthLimitScope(DaemonTestCase):
     """The tacauth_limit paragraph of "password max-attempts" in manual.xml: which logins the module counts."""
