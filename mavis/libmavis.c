@@ -917,7 +917,7 @@ struct private_left {
     struct private_left *next;
     dev_t dev;			// of the subdirectory
     ino_t ino;
-    char name[128];		// "<subdirectory>/<file>-<random>"
+    char name[128];		// "<file>-<random>", without the subdirectory: the subdirectory can have more than one name
 };
 static struct private_left *private_left = NULL;
 
@@ -936,8 +936,10 @@ int mavis_private_write(char *module, char *dir, int at, char *path, char *buf, 
     while (*l && ((*l)->dev != st.st_dev || (*l)->ino != st.st_ino))
 	l = &(*l)->next;
     if (*l) {
-	if (unlinkat(at, (*l)->name, 0) && errno != ENOENT) {
-	    private_msg(msg, errno, "module %s: can't remove %s/%s, no write in its subdirectory", module, dir, (*l)->name);
+	char left[3 + sizeof((*l)->name)];
+	snprintf(left, sizeof(left), "%s/%s", subdir, (*l)->name);
+	if (unlinkat(at, left, 0) && errno != ENOENT) {
+	    private_msg(msg, errno, "module %s: can't remove %s/%s, no write in its subdirectory", module, dir, left);
 	    return -1;
 	}
 	struct private_left *removed = *l;
@@ -973,7 +975,7 @@ int mavis_private_write(char *module, char *dir, int at, char *path, char *buf, 
 	    exit(EX_OSERR);
 	new->dev = st.st_dev;
 	new->ino = st.st_ino;
-	strcpy(new->name, tmp);
+	strcpy(new->name, tmp + 3);
 	new->next = private_left;
 	private_left = new;
     }

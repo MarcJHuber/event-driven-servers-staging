@@ -35,6 +35,7 @@ import ctypes
 import errno
 import glob
 import grp
+import hashlib
 import json
 import os
 import pwd
@@ -7680,6 +7681,21 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         self.assertEqual(self.shell(d, "lab"), ["priv-lvl=1"])
         self.assertEqual(glob.glob(os.path.join(cache, "*", "*.t-*")), left)
 
+    def in_mount_namespace(self):
+        """Outside the namespace: run the test again in a user and mount namespace, and give True."""
+        if os.environ.get(MOUNT_VIEWS):
+            return False
+        skip_without_hook_compiler(self)
+        if not shutil.which("unshare"):
+            self.skipTest("no unshare")
+        run_in_namespace(self, self.id(), {MOUNT_VIEWS: "1"}, None)
+        return True
+
+    @staticmethod
+    def taint_subdir(user):
+        """The subdirectory of the taint file of user (libmavis_tacinfo_cache.c taint_name())."""
+        return hashlib.md5(b"tacinfo_cache taint\0" + user.encode()).hexdigest()[:2]
+
     @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build, mount namespace")
     def test_taint_file_that_one_mount_view_cannot_remove(self):
         """Two realms see the directory through two paths, with another directory mounted at the taint subdirectory of
@@ -7688,8 +7704,7 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         The module found a kept temporary file by the directory and the name of the subdirectory. Through the other path
         the file was missing (ENOENT), the module forgot it, and the first realm made a new temporary file again.
         """
-        if not os.environ.get(MOUNT_VIEWS):
-            run_in_namespace(self, self.id(), {MOUNT_VIEWS: "1"}, None)
+        if self.in_mount_namespace():
             return
         cache, view, other = self.cache_dir(), self.cache_dir(), self.cache_dir()
         subprocess.run(["mount", "--bind", cache, view], check=True)
@@ -7711,6 +7726,41 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         self.assertEqual(len(glob.glob(os.path.join(other, "*.t"))), 1, "the lab realm did not write its taint file")
         self.must_change(d, stub)
         self.assertEqual(glob.glob(os.path.join(cache, "*", "*.t-*")), left)
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build, mount namespace")
+    def test_taint_subdirectory_with_two_names(self):
+        """The lab realm sees the taint subdirectory of alice under the name of the taint subdirectory of another user:
+        a write of the lab realm removes the temporary file that the default realm could not remove.
+
+        The module kept the name with the subdirectory of the failed write. Under the other name, that path was
+        missing (ENOENT): the module forgot the file, and the default realm made a second temporary file.
+        """
+        if self.in_mount_namespace():
+            return
+        user = next(u for u in ("bob", "carol", "dave") if self.taint_subdir(u) != self.taint_subdir("alice"))
+        cache, view = self.cache_dir(), self.cache_dir()
+        hook = self.hook()
+        d = self.start_realms(cache, view, hook)
+        stub = Stub(d)
+        self.must_change(d, stub)
+        subdir = os.path.join(cache, self.taint_subdir("alice"))
+        self.assertEqual(os.path.dirname(self.taint_file(cache)), subdir)
+        mount = os.path.join(view, self.taint_subdir(user))
+        os.mkdir(mount, 0o700)
+        subprocess.run(["mount", "--bind", subdir, mount], check=True)
+        self.addCleanup(subprocess.run, ["umount", mount], check=True)
+        # only the default realm cannot rename or remove its temporary taint files
+        for fault in ("fail-rename-taint", "fail-unlink-cache-tmp"):
+            with open(hook.path(fault), "w") as f:
+                f.write(cache)
+        self.must_change(d, stub)
+        (left,) = glob.glob(os.path.join(subdir, "*.t-*"))
+        stub.set(users={user: {"password": "pw", "member": ["admins"], "mustchange": True}})
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.pap(user, "pw").status_name, "FAIL")
+        self.assertFalse(os.path.exists(left), "the lab realm did not remove the temporary file")
+        self.must_change(d, stub)
+        self.assertEqual(len(glob.glob(os.path.join(subdir, "*.t-*"))), 1)
 
     def test_answer_after_the_mark_is_kept(self):
         """A request that starts after the removal gets its answer kept."""
