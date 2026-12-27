@@ -47,6 +47,7 @@ openssl_available() and dtls_client_available() let a test skip when the
 command or its DTLS client is missing.
 """
 
+import ctypes
 import os
 import re
 import select
@@ -60,6 +61,14 @@ import threading
 import time
 
 from .daemon import free_udp_port, scratch_dir
+
+
+class _Str(ctypes.Structure):
+    _fields_ = [("txt", ctypes.c_char_p), ("len", ctypes.c_size_t)]
+
+
+# sizeof(struct tls_data) (headers.h): 15 str_t, the SAN array and its count, the fingerprint list
+TLS_DATA_SIZE = 15 * ctypes.sizeof(_Str) + 2 * ctypes.sizeof(ctypes.c_void_p) + ctypes.sizeof(ctypes.c_size_t)
 
 
 # CA.issue() default for eku: tells "no eku argument" from an explicit

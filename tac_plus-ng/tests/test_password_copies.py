@@ -9,18 +9,15 @@ the password.
 
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
-from unittest import mock
 
 from tactest import LINUX, DaemonTestCase, Stub, features, needs_loopback_net, tacacs
 from tactest.daemon import sigstop
-from test_authen import build_failing_mem_alloc
+from tactest.failing_alloc import FailingAlloc
 from test_mavis_refused_answer import BACKEND, Peer, built
 from test_radius import DICTIONARY, SECRET
 
@@ -384,20 +381,15 @@ class EchoBackend(PasswordCopiesCase):
         self.assert_login(Peer(self).module())
 
 
-@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
 class WipeRecordWithoutMemory(DaemonTestCase):
-    """Without memory for the erase record of a password copy, the worker stops with EX_OSERR, not with SIGSEGV."""
+    """Without memory for the erase record of a password copy, the worker exits with EX_OSERR; a new worker serves."""
 
     CONFIG = None
 
     def test_pap(self):
-        tmp = tempfile.mkdtemp(prefix="tactest-mem-alloc-")
-        self.addCleanup(shutil.rmtree, tmp, True)
-        env = build_failing_mem_alloc(tmp, size=16, arm=True)      # sizeof(struct wipe_span)
-        if not env:
-            self.skipTest("no C compiler for the LD_PRELOAD wrapper")
-        count, arm = env["FAIL_MEM_ALLOC_COUNT"], env["FAIL_MEM_ALLOC_ARM"]
-        with mock.patch.dict(os.environ, env):
+        alloc = FailingAlloc("calloc", 16, nth=2)      # sizeof(struct wipe_span); the 1st is the memlist_t of the session memory
+        self.addCleanup(alloc.remove)
+        with alloc.environ():
             d = self.start_daemon("""
 	user alice {
 		password login = crypt %s
@@ -405,18 +397,17 @@ class WipeRecordWithoutMemory(DaemonTestCase):
 	}
 	ruleset { rule { script { permit } } }
 """ % PASSWORD_CRYPT)
-        (worker,) = d.workers()
-        open(arm, "w").close()
+        with self.connect(daemon=d) as c:
+            self.assertEqual(c.pap("alice", PASSWORD).status_name, "PASS")     # the worker has read its configuration
+        alloc.arm()
         with self.connect(daemon=d) as c, self.assertRaises(tacacs.Closed):
             c.pap("alice", PASSWORD)
-        deadline = time.monotonic() + 5
-        while worker in d.workers() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertNotIn(worker, d.workers())
-        d.baseline.forget(worker)       # the crash detectors still see a SIGSEGV
-        self.assertEqual(os.path.getsize(count), 1, "the wrapper did not fail the allocation")
+        pid = alloc.failed()
+        d.baseline.forget(pid)
+        self.assertEqual(alloc.exit_code(pid), os.EX_OSERR)
         with self.connect(daemon=d) as c:
             self.assertEqual(c.pap("alice", PASSWORD).status_name, "PASS")
+        self.assertNotIn(pid, d.workers())
 
 
 if __name__ == "__main__":

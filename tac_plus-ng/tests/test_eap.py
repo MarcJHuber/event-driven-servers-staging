@@ -33,7 +33,6 @@ format (RFC 3748, RFC 5216 3.1/3.2): EAP header lengths, EAP-Message
 splitting at 253 bytes, State extraction, and the EAP-TLS flags.
 """
 
-import ctypes
 import hashlib
 import os
 import pathlib
@@ -51,12 +50,11 @@ import threading
 import tempfile
 import time
 import unittest
-from unittest import mock
 
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, features, needs_loopback_net, needs_syslog, radius, sample,
                      syslog_outside, tls)
 from tactest.daemon import parse_only, scratch_dir
-from test_authen import build_failing_mem_alloc
+from tactest.failing_alloc import FailingAlloc
 from test_mavis import Stub2
 from test_report_escape import Terminal
 
@@ -2920,30 +2918,17 @@ class EapTlsRejectAccessLog(_EapTlsRejectLogCase):
         self.assert_session_kept()
 
 
-class _TlsStr(ctypes.Structure):
-    _fields_ = [("txt", ctypes.c_char_p), ("len", ctypes.c_size_t)]
-
-
-# sizeof(struct tls_data) (headers.h): 15 str_t, the SAN array and its count, the fingerprint list
-TLS_DATA_SIZE = 15 * ctypes.sizeof(_TlsStr) + 2 * ctypes.sizeof(ctypes.c_void_p) + ctypes.sizeof(ctypes.c_size_t)
-
-
-@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
 class EapTlsRejectWithoutMemory(_EapTlsRejectLogCase):
-    """eap_tls_fail() gets no memory for the session tls_data: the entry has no verify values."""
+    """eap_tls_fail() gets no memory for the session tls_data: the worker exits with EX_OSERR, a new worker serves the next login."""
 
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp(prefix="tactest-eap-mem-alloc-")
+        cls.alloc = FailingAlloc("calloc", tls.TLS_DATA_SIZE)
         try:
-            env = build_failing_mem_alloc(cls.tmp, size=TLS_DATA_SIZE, arm=True)
-            if not env:
-                raise unittest.SkipTest("no C compiler for the LD_PRELOAD wrapper")
-            cls.arm, cls.count = env["FAIL_MEM_ALLOC_ARM"], env["FAIL_MEM_ALLOC_COUNT"]
-            with mock.patch.dict(os.environ, env):
+            with cls.alloc.environ():
                 super().setUpClass()
         except BaseException:
-            shutil.rmtree(cls.tmp, True)
+            cls.alloc.remove()
             raise
 
     @classmethod
@@ -2951,20 +2936,21 @@ class EapTlsRejectWithoutMemory(_EapTlsRejectLogCase):
         try:
             super().tearDownClass()
         finally:
-            shutil.rmtree(cls.tmp, True)
+            cls.alloc.remove()
 
-    def test_other_ca_logs_one_entry_without_the_verify_values(self):
+    def test_other_ca_ends_the_worker(self):
         other_ca = tls.CA(self.__class__.__name__ + "-other-ca")
         self.addCleanup(other_ca.remove)
-        c = _UserNameClient(self.radius("radsecret"), "cert-user")
+        c = _UserNameClient(self.radius("radsecret", timeout=2.0), "cert-user")
         peer = EapTlsPeer(c, self.ca, "cert-user", cert=other_ca.issue("intruder", "/CN=cert-user"))
-        open(self.arm, "w").close()
-        identifier, alert = peer.handshake_until_alert()
-        failed = "nas-%d" % c.sent    # the request that got the alert
-        self.assertEqual(alert[0], 21, "expected a TLS alert record, got %r" % alert)
-        self.assertEqual(peer.send_eap(radius.eap_tls_ack(identifier)).code_name, "Access-Reject")
-        self.assertEqual(self.entries(c), ["user=%s hint=failed [TLS handshake] verify= code=" % failed])
-        self.assertEqual(os.path.getsize(self.count), 1, "the wrapper did not fail the allocation of the tls_data")
+        self.alloc.arm()
+        with self.assertRaises(TimeoutError):   # the worker ends before it sends the alert
+            peer.handshake_until_alert()
+        pid = self.alloc.failed()
+        self.baseline.forget(pid)
+        self.assertEqual(self.alloc.exit_code(pid), os.EX_OSERR)
+        self.assertEqual(self.entries(c), [])
+        self.assertNotIn(pid, self.daemon.workers())
 
 
 EAP_REJECT_REWRITE_POLICY = """

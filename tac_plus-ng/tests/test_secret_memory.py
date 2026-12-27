@@ -11,14 +11,10 @@ so the test can read its memory.
 import base64
 import os
 import re
-import shutil
-import tempfile
-import time
 import unittest
-from unittest import mock
 
-from tactest import LINUX, DaemonTestCase, Stub, features, needs_loopback_net, tacacs
-from test_authen import build_failing_mem_alloc
+from tactest import DaemonTestCase, Stub, features, needs_loopback_net, tacacs
+from tactest.failing_alloc import FailingAlloc
 from test_password_copies import PasswordCopiesCase, copies
 from test_radius import DICTIONARY
 from test_tacng_crypt import tacng_crypt
@@ -187,36 +183,30 @@ class BackendProfile(PasswordCopiesCase):
         self.assert_no_copies(passwords=(enable,))
 
 
-@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
 class ProfileSecretWithoutMemory(DaemonTestCase):
-    """Without memory for a secret of a back-end profile, the worker stops with EX_OSERR, not with SIGSEGV."""
+    """Without memory for a secret of a back-end profile, the worker exits with EX_OSERR; a new worker serves."""
 
     CONFIG = None
 
     def test_enable_password(self):
         enable = marker("enable-" + "x" * 180)      # a length that no other allocation of the login has
-        tmp = tempfile.mkdtemp(prefix="tactest-mem-alloc-")
-        self.addCleanup(shutil.rmtree, tmp, True)
-        env = build_failing_mem_alloc(tmp, size=8 + len(enable), arm=True)      # sizeof(struct pwdat) and the password
-        if not env:
-            self.skipTest("no C compiler for the LD_PRELOAD wrapper")
-        count, arm = env["FAIL_MEM_ALLOC_COUNT"], env["FAIL_MEM_ALLOC_ARM"]
-        with mock.patch.dict(os.environ, env):
+        alloc = FailingAlloc("calloc", 8 + len(enable))     # sizeof(struct pwdat) and the password
+        self.addCleanup(alloc.remove)
+        with alloc.environ():
             d = self.start_daemon(BackendProfile.CONFIG)
         Stub(d).set(users={"bob": {"password": "bobpw", "profile": f"{{ enable 15 = clear {enable} }}"}})
-        (worker,) = d.workers()
-        open(arm, "w").close()
+        with self.connect(daemon=d) as c:
+            self.assertEqual(c.pap("bob", "bobpw").status_name, "PASS")     # the worker has read its configuration
+        alloc.arm()
         with self.connect(daemon=d) as c, self.assertRaises(tacacs.Closed):
             c.pap("bob", "bobpw")
-        deadline = time.monotonic() + 5
-        while worker in d.workers() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertNotIn(worker, d.workers())
-        d.baseline.forget(worker)       # the crash detectors still see a SIGSEGV
+        pid = alloc.failed()
+        d.baseline.forget(pid)
         d.baseline.forget_mavis_children()
-        self.assertEqual(os.path.getsize(count), 1, "the wrapper did not fail the allocation")
+        self.assertEqual(alloc.exit_code(pid), os.EX_OSERR)
         with self.connect(daemon=d) as c:
             self.assertEqual(c.pap("bob", "bobpw").status_name, "PASS")
+        self.assertNotIn(pid, d.workers())
 
 
 if __name__ == "__main__":

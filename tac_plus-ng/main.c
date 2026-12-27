@@ -1368,12 +1368,10 @@ void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_to
 	    BUF_MEM *bptr;
 	    BIO_get_mem_ptr(bio, &bptr);
 	    char *pem_str = mem_alloc(mem, bptr->length + 1);
-	    if (pem_str) {
-		memcpy(pem_str, bptr->data, bptr->length);
-		pem_str[bptr->length] = '\0';
-		tls_data->tls_peer_chain.txt = pem_str;
-		tls_data->tls_peer_chain.len = bptr->length;
-	    }
+	    memcpy(pem_str, bptr->data, bptr->length);
+	    pem_str[bptr->length] = '\0';
+	    tls_data->tls_peer_chain.txt = pem_str;
+	    tls_data->tls_peer_chain.len = bptr->length;
 	}
         BIO_free(bio);
 	bio = NULL;
