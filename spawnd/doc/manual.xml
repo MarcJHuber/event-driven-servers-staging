@@ -160,7 +160,8 @@ acl accept ::1</screen>
             </para>
             <para>On <emphasis>bind(2)</emphasis> failure, wait the specified
             number of <emphasis>Seconds</emphasis>, then try again. Default:
-            0 seconds (no retries).</para>
+            0 seconds (no retries). A negative value is a configuration
+            error.</para>
           </listitem>
           <listitem>
             <para><literal>reuse-port =</literal> ( <literal>yes</literal> | <literal>no</literal> )</para>
@@ -292,7 +293,8 @@ acl accept ::1</screen>
             </para>
             <para>On <literal>bind</literal>(2) failure, wait the specified
             number of <emphasis>Seconds</emphasis>, then try again. Defaults
-            to the global <literal>bind retry delay</literal> value.</para>
+            to the global <literal>bind retry delay</literal> value. A
+            negative value is a configuration error.</para>
           </listitem>
           <listitem>
             <para><literal>tcp keepalive</literal> ( <literal>count</literal>

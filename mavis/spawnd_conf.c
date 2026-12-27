@@ -109,6 +109,19 @@ static void parse_sticky(struct sym *sym, struct track_data *data)
     }
 }
 
+// "bind retry delay = <seconds>"
+static int parse_retry_delay(struct sym *sym)
+{
+    sym_get(sym);
+    parse(sym, S_retry);
+    parse(sym, S_delay);
+    parse(sym, S_equal);
+    int delay = parse_int(sym);
+    if (delay < 0)
+	parse_error(sym, "'bind retry delay' must not be negative, but got %d", delay);
+    return delay;
+}
+
 static void parse_listen(struct sym *sym)
 {
     char *address = NULL, *port = NULL;
@@ -322,11 +335,7 @@ static void parse_listen(struct sym *sym)
 	    ctx->overload_backlog = parse_int(sym);
 	    break;
 	case S_bind:
-	    sym_get(sym);
-	    parse(sym, S_retry);
-	    parse(sym, S_delay);
-	    parse(sym, S_equal);
-	    ctx->retry_delay = parse_int(sym);
+	    ctx->retry_delay = parse_retry_delay(sym);
 	    break;
 	case S_type:
 	    sym_get(sym);
@@ -471,11 +480,7 @@ void spawnd_parse_decls(struct sym *sym)
 		spawnd_data.background = parse_bool(sym);
 	    continue;
 	case S_bind:
-	    sym_get(sym);
-	    parse(sym, S_retry);
-	    parse(sym, S_delay);
-	    parse(sym, S_equal);
-	    spawnd_data.retry_delay = parse_int(sym);
+	    spawnd_data.retry_delay = parse_retry_delay(sym);
 	    continue;
 	case S_tcp:
 	    sym_get(sym);
