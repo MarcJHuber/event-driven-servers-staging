@@ -169,6 +169,12 @@ static void report_auth(tac_session *session, char *what, enum hint_enum hint, e
     char realm[session->ctx->realm->name.len + 40];
     tac_realm *r = session->ctx->realm;
 
+    // the reply layer refuses a PASS for a session with bad_backend_data (send_authen_reply(), rad_send_reply()); a caller
+    // can also give the hint of a PASS with another result
+    if (session->bad_backend_data && (res == S_permit || hint == hint_succeeded || hint == hint_permitted)) {
+	res = S_deny;
+	hint = hint_denied;
+    }
     session->result = &codestring[res];
 
     if (r == config.default_realm)
@@ -1169,6 +1175,9 @@ void eap_authorize(tac_session *session)
 				  session->ctx->realm->script_profile_parent_first);
 
     set_mfa(session);
+    // a regex match error or malformed backend data fails the login before an MFA request; eap.c caches the result
+    if (session->bad_backend_data)
+	session->mavisauth_res = S_deny;
     if (session->mavisauth_res == S_permit && session->want_mfa == BISTATE_YES) {
 	session->authfn = do_rad_mfa_eap;
 	session->mfa_info = mem_strdup(session->mem, info);
@@ -1397,6 +1406,13 @@ static void do_chpass(tac_session *session)
 
     if (refuse_tac_session(session, info, pw_ix))
 	return;
+
+    // the change cannot succeed (a regex match error, or malformed backend data): the backend does not get it
+    if (session->bad_backend_data && !session->flag_mavis_auth) {
+	report_auth(session, info, hint_denied, S_deny);
+	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL, NULL, 0, NULL, 0, 0);
+	return;
+    }
 
     // Send password changes for cached credentials and temporary MAVIS profiles to MAVIS.
     int mavis_cached = session->user && pwdat != &passwd_deny_dflt && pwdat == session->user->passwd[PW_MAVIS];

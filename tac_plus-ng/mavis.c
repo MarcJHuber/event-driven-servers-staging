@@ -370,6 +370,12 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
     if (session->mavis_pending)
 	return;
 
+    if (session->username_rewrite_error) {	// before the bad_backend_data check: a rewrite error sets both flags
+	report(session, LOG_ERR, ~0, "username '%s' not rewritten, no MAVIS request", session->username.txt);
+	f(session);
+	return;
+    }
+
     // the session fails, so a query cannot change its result, but a CHPW can change the password at the backend
     if (session->bad_backend_data) {
 	report(session, LOG_ERR, ~0, "user %s: malformed backend data, no MAVIS query", session->username.txt);
@@ -1277,6 +1283,12 @@ void mavis_dacl_lookup(tac_session *session, void (*f)(tac_session *), const cha
 	return;
 
     if ((session->ctx->realm->mavis_userdb != TRISTATE_YES) && !session->user) {
+	f(session);
+	return;
+    }
+
+    if (session->username_rewrite_error) {
+	report(session, LOG_ERR, ~0, "username '%s' not rewritten, no MAVIS request", session->username.txt);
 	f(session);
 	return;
     }
