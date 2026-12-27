@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 4f31cdcf7bdf49d3c648c7a91963cf45760202cd $
+   $Id: 44e029b36e4b0e4db500b25f4e6cd3efd4f7a0dd $
      __________________________________________________________
 
    Table of Contents
@@ -1156,8 +1156,10 @@ syslog filter = 46 # 2 + 4 + 8 + 32
    (requires OpenSSL)
    ${tls.client.cert.verify}, ${tls.client.cert.verify.code}
    EAP-TLS client certificate verification error text and code
-   (requires OpenSSL). Empty after a login, because a client
-   certificate that does not verify ends the TLS handshake.
+   (requires OpenSSL). They have a value only in the radius.access
+   entry of an EAP-TLS handshake that failed because the client
+   certificate did not verify. In all other entries they are
+   empty, for example after a successful login.
    ${tls.conn.cipher.strength} TLS Connection Cipher Strength
    (requires OpenSSL)
    ${tls.psk.identity} TLS PSK identity (requires OpenSSL)
@@ -5547,6 +5549,22 @@ server: EAP-Success
    credential for EAP-TLS. A certificate identity with no matching
    user is rejected with EAP-Failure and logged as an unknown
    user.
+
+   Three types of login failure before the authorization also
+   write one radius.access entry: a TLS handshake that OpenSSL
+   stops with an error, a client certificate that the EKU check
+   rejects, and a login that has no usable identity from
+   eap-identity-source. The hint is failed [TLS handshake], failed
+   [client certificate EKU] or failed [no usable client identity].
+   A retransmission, or the response of the peer to the TLS alert,
+   does not write a second entry. In this entry, ${user} is the
+   User-Name of the Access-Request, because the login has no
+   certificate identity yet. It is empty if the Access-Request has
+   no User-Name. A rewrite user action in the filter of the log
+   can change it. If the handshake failed because the client
+   certificate did not verify, ${tls.client.cert.verify} and
+   ${tls.client.cert.verify.code} show the reason, for example
+   unable to get local issuer certificate and 20.
 
    For a user or host that requires MFA, the daemon sends an MFA
    request to the MAVIS backend after the TLS handshake. The EAP
