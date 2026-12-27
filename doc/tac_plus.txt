@@ -2,7 +2,7 @@ TACACS+
 
 Marc Huber
 
-   $Id: 67b74f5d2210018242b66463131f8251b559af27 $
+   $Id: ab972c191e76554fb3787f1e543a8575291c8005 $
      __________________________________________________________
 
    Table of Contents
@@ -1700,6 +1700,12 @@ host = ... {
    processing the configured cmd statements in shell context) or
    standard ACLs (in ACL context). The assignment operations
    (context =, message =) do make sense in shell context only.
+
+   Inside a script, blocks in braces and the actions after if
+   (...) and after else can nest at most 4096 levels. Each of them
+   is one level, thus if (...) { ... } is two levels. A script
+   with more levels is a parse error. In a user profile from a
+   back-end, this parse error makes the profile invalid.
 
    Setting the context variable makes sense in shell context only.
    See the example in the corresponding section.
