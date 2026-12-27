@@ -775,6 +775,12 @@ expire FTP = 0</screen>
         application gets the request as the answer, with <literal>RESULT</literal>
         <literal>ERR</literal>. tac_plus-ng does not accept it as the answer to its request, and the login fails
         without a fallback.</para>
+        <para>The result code of an answer is the number in the line that starts with <literal>=</literal>
+        (<emphasis>external</emphasis>), or the <literal>result</literal> field of the header
+        (<emphasis>external-mt</emphasis>). It must be 0 (<literal>MAVIS_FINAL</literal>), 3
+        (<literal>MAVIS_TIMEOUT</literal>) or 16 (<literal>MAVIS_DOWN</literal>). With a different code, the module
+        uses the request as the answer, with <literal>RESULT</literal> <literal>ERR</literal>. This is a backend
+        error.</para>
         <para>When the backends of the <emphasis>external-mt</emphasis> module exit 30 times in 30 seconds, the
         module does not start a new backend for some seconds. In that time, each request gets a backend error. A
         fallback applies if it is configured.</para>

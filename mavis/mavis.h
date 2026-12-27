@@ -639,6 +639,12 @@ struct mavis_ext_hdr_v1 {
     uint32_t result;
 } __attribute__((__packed__));
 
+// the result codes of a back-end answer that the application takes; with another code a request gets no answer
+static __inline__ int mavis_ext_result_valid(long r)
+{
+    return r == MAVIS_FINAL || r == MAVIS_TIMEOUT || r == MAVIS_DOWN;
+}
+
 // The stderr pipe of a back-end child. The event loop logs each line as "<name>: <pid>: <line>" until the pipe ends,
 // also after the child ended; then the reader closes fd and frees itself. name must stay valid until then.
 struct mavis_stderr;

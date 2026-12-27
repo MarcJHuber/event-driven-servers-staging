@@ -186,6 +186,25 @@ while True:
     plain_answer(av)
 """
 
+# answers ACK with the result code that follows "code" in the user name (for example code-1), else 0
+CODE_FROM_USER = r"""
+def code(av):
+    user = av.get(b"4", b"")
+    return user[5:] if user.startswith(b"code") else b"0"
+"""
+CODE_PLAIN = START + CODE_FROM_USER + r"""
+while True:
+    av = plain_request()
+    av[b"6"] = b"ACK"
+    plain_answer(av, code(av))
+"""
+CODE_MT = START + CODE_FROM_USER + r"""
+while True:
+    av = mt_request()
+    av[b"6"] = b"ACK"
+    mt_answer(av, int(code(av)) & 0xffffffff)
+"""
+
 # a child of external-mt that ends at once: the module starts children until it throttles
 ENDS_AT_ONCE = r"""
 echo $$ >> "$1/ended"
@@ -491,6 +510,30 @@ class RequestWithoutSerial(Lifecycle):
                 self.assertEqual(c.pap("bob", "pw").status_name, "ERROR")
             open(os.path.join(self.dir, "go"), "w").close()
             self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "PASS")
+
+
+class ResultCode(Lifecycle):
+    """The result code of an answer that the application does not handle makes the answer a backend error. Before,
+    the request stayed without an answer."""
+
+    def check(self, module, script):
+        d = self.start(module, script)
+        with d.connect() as c:
+            self.assertEqual(c.pap("code-0", "pw").status_name, "PASS")
+        for code in ("1", "2", "4", "5", "-1", "17", "99999999999"):
+            if module == "external-mt" and code == "99999999999":
+                continue    # the header has 32 bits
+            with self.subTest(code=code), d.connect(timeout=5) as c:
+                self.assertEqual(c.pap("code-" + code, "pw").status_name, "ERROR")
+        # the same child answers all requests
+        self.assertEqual(len(self.pids()), 1, self.pids())
+
+    def test_external(self):
+        self.check("external", CODE_PLAIN)
+
+    @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
+    def test_external_mt(self):
+        self.check("external-mt", CODE_MT)
 
 
 @unittest.skipUnless(LINUX, "ns_last_pid is a Linux file")

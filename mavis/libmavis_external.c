@@ -495,6 +495,15 @@ static void child_timeout(struct context *ctx, int cur __attribute__((unused)))
     child_died(ctx, -1);
 }
 
+// the result code after the "=" of an answer, or -1 for a code that the application does not take
+static int result_code(char *s)
+{
+    char *end;
+    errno = 0;
+    long l = strtol(s, &end, 10);
+    return (errno || end == s || *end != '\n' || !mavis_ext_result_valid(l)) ? -1 : (int) l;
+}
+
 static void read_from_child(struct context *ctx, int cur)
 {
     ssize_t len;
@@ -583,7 +592,7 @@ static void read_from_child(struct context *ctx, int cur)
 		    *++t = 0;
 		    // av_char_to_array() skips what is not a whole attribute line: such an answer is the request, refused
 		    int bad = av_wire_to_array(ans, ctx->b_in, (size_t) (t - ctx->b_in));
-		    int result = bad ? MAVIS_FINAL : atoi(++t);
+		    int result = bad ? MAVIS_FINAL : result_code(++t);
 		    memwipe(ctx->b_in, ctx->b_in_len);
 		    if (bad && av_get(ans, AV_A_SERIAL) && !strcmp(av_get(ans, AV_A_SERIAL), serial_old)) {
 			logmsg("%s: %lu: malformed answer", ctx->mcx->argv[0], (u_long) ctx->pid);
@@ -605,7 +614,13 @@ static void read_from_child(struct context *ctx, int cur)
 			return;
 		    }
 
-		    if (!bad && ctx->mcx->io_context_parent && !mavis_av_valid(ans)) {
+		    if (result < 0) {
+			// the application would wait for an answer with this code: the request gets a backend error
+			logmsg("%s: %lu: invalid result code", ctx->mcx->argv[0], (u_long) ctx->pid);
+			av_copy(ans, ctx->ac);
+			av_set(ans, AV_A_RESULT, AV_V_RESULT_ERROR);
+			result = MAVIS_FINAL;
+		    } else if (!bad && ctx->mcx->io_context_parent && !mavis_av_valid(ans)) {
 			// mavis_send_answer() would refuse the answer: the request gets a backend error
 			logmsg("%s: %lu: invalid answer", ctx->mcx->argv[0], (u_long) ctx->pid);
 			av_copy(ans, ctx->ac);

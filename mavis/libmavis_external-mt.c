@@ -430,14 +430,19 @@ static void read_from_child(struct context *ctx, int cur)
 	free(q);
 	goto bye;
     }
-    int invalid = !bad && ctx->mcx->io_context_parent && !mavis_av_valid(ac_in);
+    int result = (int) ntohl(ctx->hdr.result);
+    int bad_code = !bad && !mavis_ext_result_valid(result);
+    int invalid = !bad && (bad_code || (ctx->mcx->io_context_parent && !mavis_av_valid(ac_in)));
     if (bad) {
 	av_copy(ac_in, q->ac);
 	av_list_set_malformed(ac_in, AV_A_MEMBEROF, ctx->mcx->identifier);
 	q_tmp.serial = av_get(ac_in, AV_A_SERIAL);
     } else if (invalid) {
-	// mavis_send_answer() would refuse the answer: the request gets a backend error
-	logmsg("%s: %lu: invalid answer", ctx->mcx->argv[0], (u_long) ctx->pid);
+	// mavis_send_answer() would refuse the answer, or the application would wait: the request gets a backend error
+	if (bad_code)
+	    logmsg("%s: %lu: invalid result code %d", ctx->mcx->argv[0], (u_long) ctx->pid, result);
+	else
+	    logmsg("%s: %lu: invalid answer", ctx->mcx->argv[0], (u_long) ctx->pid);
 	av_copy(ac_in, q->ac);
 	av_set(ac_in, AV_A_RESULT, AV_V_RESULT_ERROR);
 	q_tmp.serial = av_get(ac_in, AV_A_SERIAL);
@@ -447,7 +452,7 @@ static void read_from_child(struct context *ctx, int cur)
     av_free(q->ac);
     q->ac = ac_in;
     q->serial = q_tmp.serial;
-    q->result = (bad || invalid) ? MAVIS_FINAL : ntohl(ctx->hdr.result);
+    q->result = (bad || invalid) ? MAVIS_FINAL : result;
 
     if (q->result == MAVIS_FINAL) {
 	char *r = av_get(ac_in, AV_A_RESULT);
