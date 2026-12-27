@@ -210,6 +210,7 @@ extern struct av_char av_char[];
 #define AV_V_TACTYPE_CHAP		"CHAP"
 #define AV_V_TACTYPE_MFA		"MFA"
 #define AV_V_TACTYPE_MAB		"MAB"
+#define AV_V_TACTYPE_CRL		"CRL"
 typedef struct av_ctx av_ctx;
 
 struct av_ctx {

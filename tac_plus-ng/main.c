@@ -903,6 +903,17 @@ void reject_conn(struct context *ctx, const char *hint, const char *func, int li
 
 void complete_host(tac_host *);
 
+// crl backend = mavis: the handshake gave a peer certificate, so the back-end must approve it
+static int crl_check_due(struct context *ctx)
+{
+#if defined(WITH_SSL)
+    return (ctx->realm->mavis_crl == TRISTATE_YES) && ctx->tls && tls_data_has_cert(ctx->tls_data);
+#else
+    (void) ctx;
+    return 0;
+#endif
+}
+
 #if defined(WITH_SSL)
 static int query_mavis_host(struct context *, void (*)(struct context *));
 
@@ -911,7 +922,10 @@ static void complete_host_mavis_tls(struct context *ctx)
     if (query_mavis_host(ctx, complete_host_mavis_tls))
 	return;
 
-    if (ctx->mavis_result == S_deny) {
+    // a CRL request that ended without an answer (a timeout, no module) does not pass
+    if (ctx->cert_check == CERT_CHECK_SENT)
+	ctx->cert_check = CERT_CHECK_FAILED;
+    if (ctx->mavis_result == S_deny || (crl_check_due(ctx) && (ctx->cert_check != CERT_CHECK_OK))) {
 	ctx->hint = "by MAVIS backend";
 	reject_conn(ctx, ctx->hint, __func__, __LINE__);
 	return;
@@ -960,12 +974,12 @@ int name_selects_host(struct context *ctx, tac_host *h, int check)
 }
 
 // X509_NAME_oneline() into a buffer drops the fields that do not fit
-static char *x509_name_oneline(struct context *ctx, const X509_NAME *x)
+static char *x509_name_oneline(mem_t *mem, const X509_NAME *x)
 {
     char *t = X509_NAME_oneline(x, NULL, 0);
     if (!t)
 	return NULL;
-    char *res = mem_strdup(ctx->mem, t);
+    char *res = mem_strdup(mem, t);
     OPENSSL_free(t);
     return res;
 }
@@ -1073,6 +1087,10 @@ static void set_host_by_psk_identity(struct context *ctx, char *t, int check)
 }
 #endif
 
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+#define SSL_get1_peer_certificate SSL_get_peer_certificate
+#endif
+
 #if OPENSSL_VERSION_NUMBER >= 0x30200000
 static int check_rpk(struct context *ctx, tac_host * h);
 #endif
@@ -1104,20 +1122,20 @@ static int cert_verify(struct context *ctx);
 static void set_tls_error(struct context *ctx)
 {
     char buf[40];
-    str_set(&ctx->tls_conn_version, (char *) SSL_get_version(ctx->tls), 0);
+    str_set(&ctx->tls_data->tls_conn_version, (char *) SSL_get_version(ctx->tls), 0);
     unsigned long e = ERR_peek_error();
     if (e) {
 	const char *reason = ERR_reason_error_string(e);
 	snprintf(buf, sizeof(buf), "%08lX", e);
-	str_set(&ctx->tls_conn_error_code, mem_strdup(ctx->mem, buf), 0);
+	str_set(&ctx->tls_data->tls_conn_error_code, mem_strdup(ctx->mem, buf), 0);
 	if (reason)
-	    str_set(&ctx->tls_conn_error, mem_strdup(ctx->mem, (char *) reason), 0);
+	    str_set(&ctx->tls_data->tls_conn_error, mem_strdup(ctx->mem, (char *) reason), 0);
     }
     long v = SSL_get_verify_result(ctx->tls);
     if (v != X509_V_OK) {
 	snprintf(buf, sizeof(buf), "%ld", v);
-	str_set(&ctx->tls_peer_cert_verify_code, mem_strdup(ctx->mem, buf), 0);
-	str_set(&ctx->tls_peer_cert_verify, mem_strdup(ctx->mem, (char *) X509_verify_cert_error_string(v)), 0);
+	str_set(&ctx->tls_data->tls_peer_cert_verify_code, mem_strdup(ctx->mem, buf), 0);
+	str_set(&ctx->tls_data->tls_peer_cert_verify, mem_strdup(ctx->mem, (char *) X509_verify_cert_error_string(v)), 0);
     }
 }
 
@@ -1168,6 +1186,177 @@ static void dtls_timer_set(struct context *ctx)
 	&& io_sched_peek(ctx->io, ctx) == (void *) periodics_ctx
 	&& DTLSv1_get_timeout(ctx->tls, &tv))
 	io_sched_add(ctx->io, ctx, (void *) dtls_timer, tv.tv_sec, tv.tv_usec);
+}
+
+static void fill_tls_data_fingerprint(mem_t *mem, struct tls_data *tls_data, X509 *cert)
+{
+    struct fingerprint *fp_sha1 = mem_alloc(mem, sizeof(struct fingerprint));
+    fp_sha1->type = S_tls_peer_cert_sha1;
+    struct fingerprint *fp_sha256 = mem_alloc(mem, sizeof(struct fingerprint));
+    fp_sha256->type = S_tls_peer_cert_sha256;
+    tls_data->fingerprint = fp_sha1;
+    fp_sha1->next = fp_sha256;
+    X509_digest(cert, EVP_sha1(), fp_sha1->hash, NULL);
+    X509_digest(cert, EVP_sha256(), fp_sha256->hash, NULL);
+
+}
+
+// the peer sent an X.509 certificate (a raw public key or a PSK identity is no certificate)
+int tls_data_has_cert(struct tls_data *tls_data)
+{
+    for (struct fingerprint * fp = tls_data ? tls_data->fingerprint : NULL; fp; fp = fp->next)
+	if (fp->type == S_tls_peer_cert_sha1 || fp->type == S_tls_peer_cert_sha256)
+	    return 1;
+    return 0;
+}
+
+// a DNS or email SAN value as a C string; NULL for a value with a NUL or another control byte
+static char *san_value(mem_t *mem, const ASN1_STRING *s)
+{
+    const u_char *d = ASN1_STRING_get0_data(s);
+    int len = ASN1_STRING_length(s);
+    for (int i = 0; i < len; i++)
+	if (d[i] < 0x20 || d[i] == 0x7f)
+	    return NULL;
+    return mem_strndup(mem, (u_char *) d, len);
+}
+
+void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_too, SSL *ssl)
+{
+    char *hex = "0123456789abcdef";
+
+    char buf[512];
+
+    ASN1_INTEGER *serial_asn1 = X509_get_serialNumber(cert);
+    if (serial_asn1) {
+	char *b = buf;
+#if OPENSSL_VERSION_NUMBER < 0x40100000
+	u_char *data = serial_asn1->data;
+	int data_len = serial_asn1->length;
+#else
+	const u_char *data = ASN1_STRING_get0_data(serial_asn1);
+	int data_len = ASN1_STRING_get_length(serial_asn1);
+#endif
+	char *end = buf + sizeof(buf);
+	for (int i = 0; i < data_len && b < end - 3; i++) {
+	    *b++ = hex[data[i] >> 4];
+	    *b++ = hex[data[i] & 0xf];
+	}
+	*b = 0;
+	str_set(&tls_data->tls_peer_serial, mem_strdup(mem, buf), 0);
+    }
+
+    const X509_NAME *x;
+
+    if ((x = X509_get_subject_name(cert))) {
+	char *t = x509_name_oneline(mem, x);
+	if (t)
+	    str_set(&tls_data->tls_peer_cert_subject, t, 0);
+
+	// the first CN attribute, as eap_cert_cn() reads it, in lower case; none with a control byte
+	int idx = X509_NAME_get_index_by_NID(x, NID_commonName, -1);
+	const X509_NAME_ENTRY *entry = (idx < 0) ? NULL : X509_NAME_get_entry(x, idx);
+	const ASN1_STRING *data = entry ? X509_NAME_ENTRY_get_data(entry) : NULL;
+	u_char *utf8 = NULL;
+	int utf8_len = data ? ASN1_STRING_to_UTF8(&utf8, data) : -1;
+	for (int i = 0; i < utf8_len; i++)
+	    if (utf8[i] < 0x20 || utf8[i] == 0x7f)
+		utf8_len = -1;
+	if (utf8_len > 0) {
+	    char *cn = mem_strndup(mem, utf8, (size_t) utf8_len);
+	    for (char *l = cn; *l; l++)
+		*l = tolower((u_char) *l);
+	    str_set(&tls_data->tls_peer_cn, cn, (size_t) utf8_len);
+	}
+	OPENSSL_free(utf8);
+    }
+
+    if ((x = X509_get_issuer_name(cert))) {
+	char *t = x509_name_oneline(mem, x);
+	if (t)
+	    str_set(&tls_data->tls_peer_cert_issuer, t, 0);
+    }
+
+    AUTHORITY_KEYID *aki = (AUTHORITY_KEYID *) X509_get_ext_d2i(cert, NID_authority_key_identifier, NULL, NULL);
+    if (aki) {
+	if (aki->keyid) {
+#if OPENSSL_VERSION_NUMBER < 0x40100000
+	    u_char *data = aki->keyid->data;
+	    int data_len = aki->keyid->length;
+#else
+	    const u_char *data = ASN1_STRING_get0_data(aki->keyid);
+	    int data_len = ASN1_STRING_get_length(aki->keyid);
+#endif
+	    char *s = mem_alloc(mem, 2 * data_len + 1);
+	    char *p = s;
+
+	    for (int i = 0; i < data_len; i++) {
+		*p++ = hex[data[i] >> 4];
+		*p++ = hex[data[i] & 0xf];
+	    }
+	    str_set(&tls_data->tls_peer_cert_aki, s, 2 * data_len);
+	}
+	AUTHORITY_KEYID_free(aki);
+    }
+
+    if (!tls_data->fingerprint)
+	fill_tls_data_fingerprint(mem, tls_data, cert);
+
+    if (san_too) {
+	STACK_OF(GENERAL_NAME) * san;
+	if (cert && (san = X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL))) {
+	    int san_count = sk_GENERAL_NAME_num(san);
+	    tls_data->tls_peer_cert_san = mem_alloc(mem, san_count * sizeof(char *));
+	    for (int i = 0; i < san_count; i++) {
+		GENERAL_NAME *val = sk_GENERAL_NAME_value(san, i);
+#if OPENSSL_VERSION_NUMBER < 0x40100000
+		int type = val->type;
+#else
+		int type;
+		GENERAL_NAME_get0_value(val, &type);
+#endif
+		switch (type) {
+		case GEN_DNS:
+		case GEN_EMAIL: {
+		    char *t = san_value(mem, val->d.dNSName);
+		    if (t)
+			tls_data->tls_peer_cert_san[tls_data->tls_peer_cert_san_count++] = t;
+		    continue;
+		}
+		default:
+		    continue;
+		}
+	    }
+	    GENERAL_NAMES_free(san);
+	}
+    }
+
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (bio) {
+	if (cert) {
+	    PEM_write_bio_X509(bio, cert);
+	    STACK_OF(X509) *chain = SSL_get_peer_cert_chain(ssl);
+	    if (chain) {
+		int num = sk_X509_num(chain);
+		for (int i = 0; i < num; i++) {
+		    X509 *chain_cert = sk_X509_value(chain, i);
+		    if (X509_cmp(cert, chain_cert) != 0)
+			PEM_write_bio_X509(bio, chain_cert);
+		}
+	    }
+	    BUF_MEM *bptr;
+	    BIO_get_mem_ptr(bio, &bptr);
+	    char *pem_str = mem_alloc(mem, bptr->length + 1);
+	    if (pem_str) {
+		memcpy(pem_str, bptr->data, bptr->length);
+		pem_str[bptr->length] = '\0';
+		tls_data->tls_peer_chain.txt = pem_str;
+		tls_data->tls_peer_chain.len = bptr->length;
+	    }
+	}
+        BIO_free(bio);
+	bio = NULL;
+    }
 }
 
 static void accept_control_tls(struct context *ctx, int cur)
@@ -1229,10 +1418,10 @@ static void accept_control_tls(struct context *ctx, int cur)
     }
 
     char buf[40];
-    str_set(&ctx->tls_conn_version, (char *) SSL_get_version(ctx->tls), 0);
-    str_set(&ctx->tls_conn_cipher, (char *) SSL_get_cipher(ctx->tls), 0);
+    str_set(&ctx->tls_data->tls_conn_version, (char *) SSL_get_version(ctx->tls), 0);
+    str_set(&ctx->tls_data->tls_conn_cipher, (char *) SSL_get_cipher(ctx->tls), 0);
     snprintf(buf, sizeof(buf), "%d", SSL_get_cipher_bits(ctx->tls, NULL));
-    str_set(&ctx->tls_conn_cipher_strength, mem_strdup(ctx->mem, buf), 0);
+    str_set(&ctx->tls_data->tls_conn_cipher_strength, mem_strdup(ctx->mem, buf), 0);
 // FIXME ... eventually remember SSL_get0_group_name(ctx->tls)
 
     if (ctx->alpn_passed == TRISTATE_NO) {
@@ -1244,7 +1433,7 @@ static void accept_control_tls(struct context *ctx, int cur)
     SSL_get0_alpn_selected(ctx->tls, &alpn, &alpn_len);
     ctx->radius_1_1 = (alpn_len == sizeof(ALPN_RADIUS_1_1) - 2 && !memcmp(alpn, &ALPN_RADIUS_1_1[1], alpn_len)) ? BISTATE_YES : BISTATE_NO;
 #ifndef SSL_CLIENT_HELLO_SUCCESS	// no SSL_CTX_set_client_hello_cb() (LibreSSL, BoringSSL): refuse after the handshake
-    if (ctx->alpn_offered != BISTATE_YES && !ctx->tls_psk_identity.txt && alpn_radius_1_1_only(ctx->realm)) {
+    if (ctx->alpn_offered != BISTATE_YES && !(ctx->tls_data && ctx->tls_data->tls_psk_identity.txt) && alpn_radius_1_1_only(ctx->realm)) {
 	reject_conn(ctx, "ALPN radius/1.1 required", __func__, __LINE__);
 	return;
     }
@@ -1258,7 +1447,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 	report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Initial device: %s (%s:%d)", ctx->host->name.txt, __func__, __LINE__);
 
 #ifndef OPENSSL_NO_PSK
-    if (ctx->tls_psk_identity.txt) {
+    if (ctx->tls_data->tls_psk_identity.txt) {
 	if (SSL_version(ctx->tls) == TLS1_3_VERSION) {
 	    unsigned char buf[ctx->host->tls_psk_key->key.len];
 	    if (ctx->host->tls_psk_key->key.len != SSL_SESSION_get_master_key(SSL_get_session(ctx->tls), buf, ctx->host->tls_psk_key->key.len)
@@ -1268,7 +1457,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 		return;
 	    }
 	}
-	set_host_by_psk_identity(ctx, ctx->tls_psk_identity.txt, ctx->tls_name_check);
+	set_host_by_psk_identity(ctx, ctx->tls_data->tls_psk_identity.txt, ctx->tls_name_check);
 	goto done;
     }
 #endif
@@ -1280,11 +1469,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 
     //ctx->host = NULL;
 
-#if OPENSSL_VERSION_NUMBER < 0x30000000
-    X509 *cert = SSL_get_peer_certificate(ctx->tls);
-#else
     X509 *cert = SSL_get1_peer_certificate(ctx->tls);
-#endif
 
     char *hex = "0123456789abcdef";
 
@@ -1293,61 +1478,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 	if (SSL_get_negotiated_client_cert_type(ctx->tls) == TLSEXT_cert_type_x509)
 #endif
 	{
-	    char buf[512];
-
-	    ASN1_INTEGER *serial_asn1 = X509_get_serialNumber(cert);
-	    if (serial_asn1) {
-		char *b = buf;
-#if OPENSSL_VERSION_NUMBER < 0x40100000
-		u_char *data = serial_asn1->data;
-		int data_len = serial_asn1->length;
-#else
-		const u_char *data = ASN1_STRING_get0_data(serial_asn1);
-		int data_len = ASN1_STRING_get_length(serial_asn1);
-#endif
-		char *end = buf + sizeof(buf);
-		for (int i = 0; i < data_len && b < end - 3; i++) {
-		    *b++ = hex[data[i] >> 4];
-		    *b++ = hex[data[i] & 0xf];
-		}
-		*b = 0;
-		str_set(&ctx->tls_peer_serial, mem_strdup(ctx->mem, buf), 0);
-	    }
-
-	    const X509_NAME *x;
-
-	    if ((x = X509_get_subject_name(cert))) {
-		char *t = x509_name_oneline(ctx, x);
-		if (t)
-		    str_set(&ctx->tls_peer_cert_subject, t, 0);
-	    }
-	    if ((x = X509_get_issuer_name(cert))) {
-		char *t = x509_name_oneline(ctx, x);
-		if (t)
-		    str_set(&ctx->tls_peer_cert_issuer, t, 0);
-	    }
-
-	    AUTHORITY_KEYID *aki = (AUTHORITY_KEYID *) X509_get_ext_d2i(cert, NID_authority_key_identifier, NULL, NULL);
-	    if (aki) {
-		if (aki->keyid) {
-#if OPENSSL_VERSION_NUMBER < 0x40100000
-		    u_char *data = aki->keyid->data;
-		    int data_len = aki->keyid->length;
-#else
-		    const u_char *data = ASN1_STRING_get0_data(aki->keyid);
-		    int data_len = ASN1_STRING_get_length(aki->keyid);
-#endif
-		    char *s = mem_alloc(ctx->mem, 2 * data_len + 1);
-		    char *p = s;
-
-		    for (int i = 0; i < data_len; i++) {
-			*p++ = hex[data[i] >> 4];
-			*p++ = hex[data[i] & 0xf];
-		    }
-		    str_set(&ctx->tls_peer_cert_aki, s, 2 * data_len);
-		}
-		AUTHORITY_KEYID_free(aki);
-	    }
+	    fill_tls_data(ctx->mem, ctx->tls_data, cert, 0, ctx->tls);
 
 	    if (ctx->host->tls_peer_cert_validation == S_cert || ctx->host->tls_peer_cert_validation == S_any) {
 		time_t notafter = -1, notbefore = -1;
@@ -1429,6 +1560,8 @@ static void accept_control_tls(struct context *ctx, int cur)
 			    p += ctx->host->realm->crl_basedir.len;
 			    *p++ = '/';
 
+			    const X509_NAME *x;
+			    char buf[512];	// a full DN: without an AKI, its MD5 names the CRL directory
 			    if (common_data.debug & DEBUG_NET_FLAG) {
 				x = X509_get_subject_name(cer);
 				if (x) {
@@ -1512,22 +1645,6 @@ static void accept_control_tls(struct context *ctx, int cur)
 		}
 	    }
 
-	    if (ctx->tls_peer_cert_subject.txt) {
-		// normalize subject
-		char *subj = mem_strdup(ctx->mem, (char *) ctx->tls_peer_cert_subject.txt);
-		for (char *l = subj; *l; l++)
-		    *l = tolower((u_char) *l);
-
-		// set cn
-		char *cn = strstr(subj, "/cn=");
-		if (cn) {
-		    cn += 4;
-		    char *e = strchr(cn, '/');
-		    if (e)
-			*e = 0;
-		    str_set(&ctx->tls_peer_cn, mem_strdup(ctx->mem, cn), 0);
-		}
-	    }
 	    ctx->host = NULL;
 	    // find device object based on cert data
 	    if (ctx->fingerprint_matched == BISTATE_NO) {
@@ -1541,7 +1658,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 		    int current_dn_len = 0;
 		    int current_cn_len = 0;
 		    int san_count = sk_GENERAL_NAME_num(san);
-		    ctx->tls_peer_cert_san = mem_alloc(ctx->mem, san_count * sizeof(char *));
+		    ctx->tls_data->tls_peer_cert_san = mem_alloc(ctx->mem, san_count * sizeof(char *));
 		    for (int i = 0; i < san_count; i++) {
 			GENERAL_NAME *val = sk_GENERAL_NAME_value(san, i);
 #if OPENSSL_VERSION_NUMBER < 0x40100000
@@ -1602,8 +1719,10 @@ static void accept_control_tls(struct context *ctx, int cur)
 			case GEN_DNS:
 #define CERT_SAN_PRIO 4
 			    if (prio <= CERT_SAN_PRIO) {
-				char *t = (char *) ASN1_STRING_get0_data(val->d.dNSName);
-				ctx->tls_peer_cert_san[ctx->tls_peer_cert_san_count++] = mem_strdup(ctx->mem, t);
+				char *t = san_value(ctx->mem, val->d.dNSName);
+				if (!t)
+				    continue;
+				ctx->tls_data->tls_peer_cert_san[ctx->tls_data->tls_peer_cert_san_count++] = t;
 				if (set_host_by_cn(ctx, t, &current_cn_len, check_name))
 				    prio = CERT_SAN_PRIO;
 			    }
@@ -1612,7 +1731,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 			case GEN_DIRNAME:
 #define CERT_SAN_PRIO 2
 			    if (prio <= CERT_SAN_PRIO) {
-				char *t = x509_name_oneline(ctx, val->d.directoryName);
+				char *t = x509_name_oneline(ctx->mem, val->d.directoryName);
 				if (set_host_by_dn(ctx, t, &current_dn_len, check_name))
 				    prio = CERT_SAN_PRIO;
 			    }
@@ -1626,11 +1745,11 @@ static void accept_control_tls(struct context *ctx, int cur)
 		}
 		// check for dn match:
 		if (!ctx->host)
-		    set_host_by_dn(ctx, (char *) ctx->tls_peer_cert_subject.txt, NULL, check_name);
+		    set_host_by_dn(ctx, (char *) ctx->tls_data->tls_peer_cert_subject.txt, NULL, check_name);
 
 		// check for cn match
 		sockaddr_union su = { 0 };
-		if (!ctx->host && ctx->tls_peer_cn.txt && !su_pton(&su, ctx->tls_peer_cn.txt)) {
+		if (!ctx->host && ctx->tls_data->tls_peer_cn.txt && !su_pton(&su, ctx->tls_data->tls_peer_cn.txt)) {
 		    su_convert(&su, AF_INET);
 		    struct in6_addr addr = { };
 		    su_ptoh(&su, &addr);
@@ -1653,7 +1772,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 			report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Cert CN IP address validation not enabled, skipped.");
 		}
 		if (!ctx->host)
-		    set_host_by_cn(ctx, ctx->tls_peer_cn.txt, NULL, check_name);
+		    set_host_by_cn(ctx, ctx->tls_data->tls_peer_cn.txt, NULL, check_name);
 	    }
 	}
 	X509_free(cert);
@@ -1674,7 +1793,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 
     if (ctx->host) {
 	complete_host(ctx->host);
-	if (ctx->host && (ctx->host->try_mavis == TRISTATE_YES)) {
+	if (ctx->host && ((ctx->host->try_mavis == TRISTATE_YES) || crl_check_due(ctx))) {
 	    ctx->mavis_tried = 0;
 	    complete_host_mavis_tls(ctx);
 	    return;
@@ -1804,11 +1923,7 @@ void complete_host(tac_host *h)
 static int X509_verify_cert_post_handshake(SSL *ssl, mem_t *mem, char **reason)
 {
     *reason = NULL;
-#if OPENSSL_VERSION_NUMBER < 0x30000000
-    X509 *cert = SSL_get_peer_certificate(ssl);
-#else
     X509 *cert = SSL_get1_peer_certificate(ssl);
-#endif
     if (!cert)
 	return 0;
 
@@ -1874,23 +1989,13 @@ static int cert_verify(struct context *ctx)
     if (ctx->host->tls_peer_cert_validation == S_none)
 	return 1;
 
-#if OPENSSL_VERSION_NUMBER < 0x30000000
-    X509 *cert = SSL_get_peer_certificate(ctx->tls);
-#else
     X509 *cert = SSL_get1_peer_certificate(ctx->tls);
-#endif
     if (!cert) {
 	ctx->hint = "no cert";
 	return 0;
     }
 
-    struct fingerprint *fp_sha1 = mem_alloc(ctx->mem, sizeof(struct fingerprint));
-    fp_sha1->type = S_tls_peer_cert_sha1;
-    struct fingerprint *fp_sha256 = mem_alloc(ctx->mem, sizeof(struct fingerprint));
-    fp_sha256->type = S_tls_peer_cert_sha256;
-
-    X509_digest(cert, EVP_sha1(), fp_sha1->hash, NULL);
-    X509_digest(cert, EVP_sha256(), fp_sha256->hash, NULL);
+    fill_tls_data_fingerprint(ctx->mem, ctx->tls_data, cert);
 
     if (X509_check_purpose(cert, X509_PURPOSE_SSL_CLIENT, 0) != 1) {
 	ctx->hint = "cert purpose";
@@ -1911,11 +2016,9 @@ static int cert_verify(struct context *ctx)
     }
 
     if (ctx->host->tls_peer_cert_validation == S_hash || ctx->host->tls_peer_cert_validation == S_any) {
-	ctx->fingerprint = fp_sha1;
-	fp_sha1->next = fp_sha256;
 	if (ctx->host->mem) {	// dynamic host, compare cert fingerprint to the one supplied by MAVIS
 	    for (struct fingerprint * fp = ctx->host->fingerprint; fp; fp = fp->next)
-		if (!compare_fingerprint(fp, ctx->fingerprint)) {
+		if (!compare_fingerprint(fp, ctx->tls_data->fingerprint)) {
 		    ctx->fingerprint_matched = BISTATE_YES;
 		    X509_free(cert);
 		    return 1;
@@ -1952,8 +2055,8 @@ static int check_rpk(struct context *ctx, tac_host *h)
 	return 0;
     struct fingerprint *fp = mem_alloc(ctx->mem, sizeof(struct fingerprint));
     fp->type = S_tls_peer_cert_rpk;
-    fp->next = ctx->fingerprint;
-    ctx->fingerprint = fp;
+    fp->next = ctx->tls_data->fingerprint;
+    ctx->tls_data->fingerprint = fp;
     if (1 == EVP_PKEY_get_raw_public_key(rpk, NULL, &fp->rpk_len)) {
 	fp->rpk = mem_alloc(ctx->mem, fp->rpk_len);
 	if (1 != EVP_PKEY_get_raw_public_key(rpk, fp->rpk, &fp->rpk_len)) {
@@ -1968,7 +2071,7 @@ static int check_rpk(struct context *ctx, tac_host *h)
 
     if (h->mem) {		// dynamic host, compare rpk to the one supplied by MAVIS
 	for (struct fingerprint * fp = ctx->host->fingerprint; fp; fp = fp->next)
-	    if (!compare_fingerprint(fp, ctx->fingerprint)) {
+	    if (!compare_fingerprint(fp, ctx->tls_data->fingerprint)) {
 		ctx->fingerprint_matched = BISTATE_YES;
 		return 1;
 	    }
@@ -2230,11 +2333,15 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 
 static int query_mavis_host(struct context *ctx, void (*f)(struct context *))
 {
-    if (!ctx->host || ctx->host->try_mavis != TRISTATE_YES)
-	return 0;
-    if (!ctx->mavis_tried) {
+    if (!ctx->mavis_tried && ctx->host && (ctx->host->try_mavis == TRISTATE_YES)) {
 	ctx->mavis_tried = 1;
 	mavis_ctx_lookup(ctx, f, AV_V_TACTYPE_HOST);
+	return -1;
+    }
+    // crl backend = mavis: a CRL request checks the peer certificate, after the HOST request
+    if ((ctx->cert_check == CERT_CHECK_NONE) && crl_check_due(ctx) && (ctx->mavis_result != S_deny)) {
+	ctx->cert_check = CERT_CHECK_SENT;
+	mavis_ctx_lookup(ctx, f, AV_V_TACTYPE_CRL);
 	return -1;
     }
     return 0;
@@ -3023,13 +3130,15 @@ static void accept_control_check_tls(struct context *ctx, int cur __attribute__(
 		    identity_len = 0;
 	    if (identity_len) {
 		ctx->mavis_tried = 0;
-		str_set(&ctx->tls_psk_identity, mem_strndup(ctx->mem, (u_char *) identity, identity_len), identity_len);
+		if (!ctx->tls_data)
+		    ctx->tls_data = mem_alloc(ctx->mem, sizeof(struct tls_data));
+		str_set(&ctx->tls_data->tls_psk_identity, mem_strndup(ctx->mem, (u_char *) identity, identity_len), identity_len);
 		ctx->use_tls_psk = BISTATE_YES;
 	    }
 	}
     }
 
-    if (ctx->tls_psk_identity.len) {
+    if (ctx->tls_data && ctx->tls_data->tls_psk_identity.len) {
 	io_clr_i(ctx->io, ctx->sock);
 	complete_host_mavis_tls_psk(ctx);
     } else
@@ -3121,6 +3230,8 @@ static void accept_control_check_tls_final(struct context *ctx)
 	}
 
 	if (ctx->tls) {
+	    if (!ctx->tls_data)
+		ctx->tls_data = mem_alloc(ctx->mem, sizeof(struct tls_data));
 	    SSL_set_app_data(ctx->tls, ctx);
 	    int ver = 0, max = 0;
 	    if (ctx->udp) {
@@ -3219,6 +3330,10 @@ static void accept_control_final(struct context *ctx)
 	    tls_space = " ";
 	else
 	    tls = "";
+    }
+    if (ctx->tls_data && ctx->tls_data->tls_peer_chain.txt) {
+	mem_free(ctx->mem, &ctx->tls_data->tls_peer_chain.txt);
+	ctx->tls_data->tls_peer_chain.len = 0;
     }
 #endif
 

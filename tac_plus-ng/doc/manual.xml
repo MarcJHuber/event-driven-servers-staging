@@ -1217,6 +1217,12 @@ device router.example.com {
                 </row>
                 <row>
                   <entry>
+                    <literal>${tls.peer.cn}</literal>
+                  </entry>
+                  <entry>TLS peer certificate Common Name (requires OpenSSL)</entry>
+                </row>
+                <row>
+                  <entry>
                     <literal>${tls.peer.cert.issuer}</literal>
                   </entry>
                   <entry>TLS Peer Certificate Issuer (requires OpenSSL)</entry>
@@ -1241,15 +1247,45 @@ device router.example.com {
                 </row>
                 <row>
                   <entry>
-                    <literal>${tls.conn.cipher.strength}</literal>
+                    <literal>${tls.client.cn}</literal>
                   </entry>
-                  <entry>TLS Connection Cipher Strength (requires OpenSSL)</entry>
+                  <entry>EAP-TLS client certificate Common Name (requires OpenSSL)</entry>
                 </row>
                 <row>
                   <entry>
-                    <literal>${tls.peer.cn}</literal>
+                    <literal>${tls.client.cert.issuer}</literal>
                   </entry>
-                  <entry>TLS peer certificate Common Name (requires OpenSSL)</entry>
+                  <entry>EAP-TLS client Certificate Issuer (requires OpenSSL)</entry>
+                </row>
+                <row>
+                  <entry>
+                    <literal>${tls.client.cert.sha1}</literal>
+                  </entry>
+                  <entry>EAP-TLS client Certificate SHA1 fingerprint (requires OpenSSL)</entry>
+                </row>
+                <row>
+                  <entry>
+                    <literal>${tls.client.cert.sha256}</literal>
+                  </entry>
+                  <entry>EAP-TLS client Certificate SHA256 fingerprint (requires OpenSSL)</entry>
+                </row>
+                <row>
+                  <entry>
+                    <literal>${tls.client.cert.subject}</literal>
+                  </entry>
+                  <entry>EAP-TLS client Certificate Subject (requires OpenSSL)</entry>
+                </row>
+                <row>
+                  <entry>
+                    <literal>${tls.client.cert.verify}</literal>, <literal>${tls.client.cert.verify.code}</literal>
+                  </entry>
+                  <entry>EAP-TLS client certificate verification error text and code (requires OpenSSL). Empty after a login, because a client certificate that does not verify ends the TLS handshake.</entry>
+                </row>
+                <row>
+                  <entry>
+                    <literal>${tls.conn.cipher.strength}</literal>
+                  </entry>
+                  <entry>TLS Connection Cipher Strength (requires OpenSSL)</entry>
                 </row>
                 <row>
                   <entry>
@@ -2130,6 +2166,75 @@ enable user acl = custom_enable_acl</screen>
                 mavis</literal>.</para>
           </listitem>
           <listitem>
+            <para>
+              <literal>crl backend = mavis</literal>
+            </para>
+            <para>Send the certificate data of the peer to the MAVIS backend for validation, in a <literal>CRL</literal> request.
+                The daemon sends a <literal>CRL</literal> request only when the peer sent a certificate:</para>
+            <itemizedlist>
+              <listitem>
+                <para>For a device, after the TLS handshake. For a device with <literal>mavis backend = yes</literal>, the <literal>CRL</literal> request comes after the <literal>HOST</literal> request.
+                    A connection without a peer certificate (for example plain TCP, RADIUS/UDP or TLS-PSK) gets no request.</para>
+              </listitem>
+              <listitem>
+                <para>For an EAP-TLS login of a configured user, of a user in the MAVIS cache, or of a user that only the backend knows.
+                    For a user that only the backend knows, the <literal>CRL</literal> request comes after the <literal>INFO</literal> request that finds the user.
+                    The daemon sends the <literal>CRL</literal> request also when the realm has no <literal>user backend = mavis</literal>.</para>
+              </listitem>
+            </itemizedlist>
+            <para>Only an <literal>OK</literal> answer to the <literal>CRL</literal> request lets the certificate pass. An <literal>OK</literal> answer to a <literal>HOST</literal> or <literal>INFO</literal> request does not:</para>
+            <informaltable>
+              <tgroup cols="2">
+                <colspec colname="col1" colnum="1" colwidth="50*"/>
+                <colspec colname="col2" colnum="2" colwidth="50*"/>
+                <tbody>
+                  <row>
+                    <entry><literal>OK</literal></entry>
+                    <entry>The certificate passes. The device or the user stays as configured.</entry>
+                  </row>
+                  <row>
+                    <entry><literal>FAIL</literal>, <literal>ERROR</literal>, <literal>NOTFOUND</literal>, an answer without a result</entry>
+                    <entry>The daemon refuses the connection or rejects the login.</entry>
+                  </row>
+                  <row>
+                    <entry>No answer: a timeout of a remote module, no MAVIS module, a user name that <literal>mavis user filter</literal> does not permit, a request that is too long (see below)</entry>
+                    <entry>The daemon refuses the connection or rejects the login.</entry>
+                  </row>
+                  <row>
+                    <entry><literal>ERROR</literal> for a <literal>fallback-only</literal> user</entry>
+                    <entry>The daemon rejects the login. The fallback does not apply to the certificate check.</entry>
+                  </row>
+                </tbody>
+              </tgroup>
+            </informaltable>
+            <para>The daemon sends no MAVIS request that has certificate data and is longer than 65471 bytes (for example, with a long certificate chain), also without <literal>crl backend = mavis</literal>. It refuses the connection or rejects the login.</para>
+            <para>The answer to a <literal>CRL</literal> request does not change the device or the user. After a <literal>CRL</literal> request that did not let the certificate pass, the daemon sends no other request for this login.</para>
+            <para>An <literal>ERROR</literal> answer to the <literal>CRL</literal> request starts the fallback period, as an <literal>ERROR</literal> answer to a MAVIS request for a user does (see <literal>authentication fallback</literal>). An <literal>ERROR</literal> answer to the <literal>HOST</literal> request of a device does not start the fallback period.</para>
+            <para>The module <literal>mavis_tacplus-ng_crl.pl</literal> answers <literal>CRL</literal> requests. It looks for the files that <literal>mavis_tacplus-ng_crl.pl --update</literal> makes (see <literal>tls crl-dir</literal>). The module reads three fields of the certificate data: <literal>issueraki</literal> (the authority key identifier), <literal>issuer</literal> (the issuer name) and <literal>serial</literal> (the serial number). The module finds the file of a certificate with the <literal>issueraki</literal> and <literal>serial</literal> fields. The module answers <literal>FAIL</literal> for a revoked certificate. It also answers <literal>FAIL</literal> when it cannot check the certificate: the directory does not exist, or the module cannot search it or an <emphasis>aki</emphasis> directory in it. Thus, run the update once before the module gets requests: the update makes the directory. The update makes an <emphasis>aki</emphasis> directory for each CRL. A certificate of an issuer without an <emphasis>aki</emphasis> directory passes, as for <literal>tls crl-dir</literal>: give the module the CRL of each CA that issues client certificates. It also answers <literal>FAIL</literal> for certificate data that does not identify one certificate:</para>
+            <itemizedlist>
+              <listitem>
+                <para>The module cannot read the certificate data.</para>
+              </listitem>
+              <listitem>
+                <para>The data has two or more <literal>issueraki</literal> fields, two or more <literal>issuer</literal> fields, or two or more <literal>serial</literal> fields.</para>
+              </listitem>
+              <listitem>
+                <para>The data has one or more of these fields, but no <literal>serial</literal> field with a value.</para>
+              </listitem>
+              <listitem>
+                <para>The data has one or more of these fields, but no <literal>issueraki</literal> field with a value. The certificate has no authority key identifier with a key identifier. RFC 5280 (section 4.2.1.1) requires this key identifier in all certificates that conforming CAs issue. Only a self-signed certificate can be without it.</para>
+              </listitem>
+            </itemizedlist>
+            <para>A field with an empty value is a field, but it has no value. If the module can read the data and the data has none of these three fields, the data is not from a certificate. For example, the data is from a PSK identity or from a raw public key. The module then gives the request to the next module without a result. The module does the same for a certificate that is not revoked. Thus, give this module the <literal>script out</literal> that follows. This <literal>script out</literal> sets the result for <literal>CRL</literal> requests, if no module set a result:</para>
+            <programlisting>script out {
+	if ($TYPE == "TACPLUS" &amp;&amp; $TACTYPE == "CRL" &amp;&amp; !defined $RESULT) {
+		set $RESULT = "ACK"
+		return
+	}
+}</programlisting>
+            <para>The module gives other requests, for example <literal>INFO</literal> and <literal>HOST</literal>, to the next module without a change.</para>
+          </listitem>
+          <listitem>
             <para><literal>mavis module</literal><emphasis>module</emphasis><literal> { </literal> ...
                 <literal>}</literal></para>
             <para>Load MAVIS module <emphasis>module</emphasis>. See the
@@ -2379,7 +2484,7 @@ mavis user filter = __internal__username_acl__ </screen>
               <emphasis>directory</emphasis>
             </para>
             <para>Turns on a revocation check of client certificates. The daemon does not read CRL files. It looks for a file with the name <emphasis>directory</emphasis><literal>/</literal><emphasis>aki</emphasis><literal>/</literal><emphasis>serial</emphasis>. <emphasis>aki</emphasis> is the authority key identifier of the certificate, <emphasis>serial</emphasis> is its serial number, both in lower-case hex digits. For a certificate without an authority key identifier, <emphasis>aki</emphasis> is the MD5 hash of the issuer name. If the file exists, the daemon refuses the connection and logs <literal>peer cert revoked</literal>. The worker processes must have search access to the directories. The daemon also does this check for each CA certificate that the client sends with its certificate (<literal>ca cert revoked</literal>), but not for the CAs from <literal>tls ca-file</literal>.</para>
-            <para><literal>mavis_tacplus-ng_crl.pl --update --basedir=</literal><emphasis>directory</emphasis> <emphasis>crl-url</emphasis> gets a CRL (DER format) and makes these files. Run it regularly, for example from cron. It makes only the directories of the authority key identifiers in the CRL, not the MD5 directories. It does not remove the files of an older CRL. Make sure that the update made the files.</para>
+            <para><literal>mavis_tacplus-ng_crl.pl --update --basedir=</literal><emphasis>directory</emphasis> <emphasis>crl-url</emphasis> gets a CRL (DER format) and makes these files. Run it regularly, for example from cron. The module needs the directory, also without <literal>--update</literal>: give <literal>--basedir</literal> or the environment variable <literal>BASEDIR</literal>. If both are set, <literal>--basedir</literal> applies. Only the user of the update must have write access to this directory. The update makes each file only if it does not exist, and it does not follow a link. A link in the place of a file or of an <emphasis>aki</emphasis> directory stops the update with an error. It makes only the directories of the authority key identifiers in the CRL, not the MD5 directories. It does not remove the files of an older CRL. With <literal>--ca=</literal><emphasis>ca-certificate</emphasis> (PEM format), the update stops with an error unless <literal>openssl</literal> verifies the CRL. For this check, <literal>openssl</literal> uses this CA certificate and also its default CA certificates (for example the CA certificates of the system). The update also stops with an error if the CRL has no authority key identifier, or if that extension has no key identifier. It also stops if the module cannot make a directory or a file. Make sure that the update made the files.</para>
             <para>The check applies only with <literal>tls.peer.cert.validation</literal> <literal>cert</literal> or <literal>any</literal> (the default). A child realm without its own <literal>tls crl-dir</literal> uses the directory of its parent realm.</para>
           </listitem>
           <listitem>
@@ -4132,6 +4237,36 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                 </entry>
                 <entry>String or REGEX</entry>
                 <entry>TLS specific data</entry>
+              </row>
+              <row>
+                <entry>
+                  <literal>tls.client.cert.issuer</literal>
+                </entry>
+                <entry>
+                  <literal>== != =~ !~</literal>
+                </entry>
+                <entry>String or REGEX</entry>
+                <entry>EAP-TLS specific data</entry>
+              </row>
+              <row>
+                <entry>
+                  <literal>tls.client.cert.subject</literal>
+                </entry>
+                <entry>
+                  <literal>== != =~ !~</literal>
+                </entry>
+                <entry>String or REGEX</entry>
+                <entry>EAP-TLS specific data</entry>
+              </row>
+              <row>
+                <entry>
+                  <literal>tls.client.cn</literal>
+                </entry>
+                <entry>
+                  <literal>== != =~ !~</literal>
+                </entry>
+                <entry>String or REGEX</entry>
+                <entry>EAP-TLS specific data</entry>
               </row>
               <row>
                 <entry>
@@ -5964,7 +6099,7 @@ radius.dictionary cisco 9 {
     </section>
     <section>
       <title>RADIUS EAP-TLS</title>
-      <para><emphasis role="bold">tac_plus-ng</emphasis> can terminate EAP-TLS for RADIUS clients: the NAS forwards EAP-Message attributes in Access-Requests, the daemon runs the TLS handshake with the EAP peer, maps the peer certificate to a configured user, and returns EAP-Success or EAP-Failure together with 802.1X keying material. EAP-TLS is the only supported EAP method; EAP-MD5, EAP-PEAP, and EAP-TTLS are not implemented, and EAP is never proxied or passed through to an external EAP server. This feature requires a build with OpenSSL support.</para>
+      <para><emphasis role="bold">tac_plus-ng</emphasis> can terminate EAP-TLS for RADIUS clients: the NAS forwards EAP-Message attributes in Access-Requests, the daemon runs the TLS handshake with the EAP peer, maps the peer certificate to a known user, and returns EAP-Success or EAP-Failure together with 802.1X keying material. EAP-TLS is the only supported EAP method; EAP-MD5, EAP-PEAP, and EAP-TTLS are not implemented, and EAP is never proxied or passed through to an external EAP server. This feature requires a build with OpenSSL support.</para>
       <para>A build configured with <literal>--with-ssl --without-crypto</literal> is accepted, but the MS-MPPE key attributes are compiled out: EAP-Success will not carry MS-MPPE-Recv-Key or MS-MPPE-Send-Key, so the NAS cannot derive 802.1X session keys. A warning is logged when an EAP realm is configured in such a build. That configuration is not recommended for EAP deployments.</para>
       <para>EAP is enabled per realm with an <literal>eap</literal> block; the block is accepted at top level (the default realm) and inside <literal>realm</literal> blocks. A realm inherits the EAP settings it does not set from its parent realm, with one exception: a realm with its own <literal>eap</literal> block does not inherit <literal>verify-client</literal> or <literal>eap-identity-source</literal>, and uses the defaults (<literal>verify-client = yes</literal>, <literal>eap-identity-source = cert-cn</literal>) unless its block sets them. A lab-only parent block therefore cannot weaken a child realm that has its own EAP configuration. A child realm disables EAP inherited from its parent with <literal>eap = no</literal>.</para>
 
@@ -5995,7 +6130,7 @@ server: EAP-Success</screen>
           <listitem><para>3DES and RC4 ciphersuites are not enabled. RFC 5216 lists them, but they are deprecated by RFC 8996; the EAP-TLS context uses OpenSSL security level 2, unless the realm's <literal>tls ciphers</literal> list sets <literal>@SECLEVEL</literal>, and that list is an ECDHE-only list by default. A list that OpenSSL refuses is a setup error.</para></listitem>
           <listitem><para>No TLS compression is negotiated (RFC 5216 2.4 requires no compression).</para></listitem>
           <listitem><para>TLS session resumption, session tickets, renegotiation, and EAP fast reconnect are disabled, so the server flight is deterministic. EAP privacy (an empty EAP-Response/Identity and identity hiding) is out of scope.</para></listitem>
-          <listitem><para>Certificate revocation checking (CRL or OCSP) is out of scope (RFC 5216 5.4). A certificate is accepted when it chains to <literal>ca-file</literal>, contains an extendedKeyUsage extension, and that extension permits clientAuth (<literal>X509_PURPOSE_SSL_CLIENT</literal>); a certificate with no EKU extension is rejected.</para></listitem>
+          <listitem><para>The EAP-TLS code does no certificate revocation check (CRL or OCSP, RFC 5216 5.4). With <literal>crl backend = mavis</literal>, a MAVIS module checks the certificate after the handshake (see <literal>crl backend</literal>). A certificate is accepted when it chains to <literal>ca-file</literal>, contains an extendedKeyUsage extension, and that extension permits clientAuth (<literal>X509_PURPOSE_SSL_CLIENT</literal>); a certificate with no EKU extension is rejected.</para></listitem>
         </itemizedlist>
       </section>
 
@@ -6051,8 +6186,11 @@ server: EAP-Success</screen>
 
       <section>
         <title>Authorization, MFA, and Accounting Behavior</title>
-        <para>After the handshake completes, the certificate identity is mapped to a user and the request runs through the same host ACL, ruleset, user expiry, and profile evaluation as the password-based RADIUS path. A successful Access-Accept carries User-Name (1) with the certificate identity in lower case, as RFC 2865 5.1 recommends; Access-Reject does not carry User-Name. Profile scripts can add RADIUS attributes to the Access-Accept, including Cisco-AVPair values. EAP-TLS authorization uses local user lookup only: it does not run MAVIS authentication and does not prefetch MAVIS information. A user whose login credential is MAVIS (<literal>password login = mavis</literal>) is rejected with EAP-Failure because MAVIS cannot be challenged inside EAP-TLS. Explicit <literal>login = deny</literal> and <literal>login = error</literal> credentials are also rejected; unlike the password paths, the EAP path does not send a RADIUS Protocol-Error, it sends EAP-Failure in an Access-Reject. A user with no login credential configured remains usable, because the verified client certificate is the credential for EAP-TLS. This includes the default MAVIS placeholder that a realm with <literal>login backend = mavis</literal> gives every user without a <literal>password login</literal>; only an explicit <literal>password login = mavis</literal> is rejected. A user that MAVIS created or cached, for example after a password login, is always rejected with EAP-Failure, so the result of an EAP-TLS login does not depend on an earlier password login. A certificate identity with no matching user is rejected with EAP-Failure and logged as an unknown user.</para>
-        <para>MFA cannot be challenged inside EAP-TLS in this phase. If the selected host or user requires MFA, EAP authentication is rejected with EAP-Failure rather than silently bypassing the second factor. There is no option to disable this check.</para>
+        <para>After the handshake completes, the certificate identity is mapped to a user and the request runs through the same host ACL, ruleset, user expiry, and profile evaluation as the password-based RADIUS path. A successful Access-Accept carries User-Name (1) with the certificate identity in lower case, as RFC 2865 5.1 recommends; Access-Reject does not carry User-Name. Profile scripts can add RADIUS attributes to the Access-Accept, including Cisco-AVPair values. EAP-TLS authorization uses both local and backend (MAVIS) user lookup. Explicit <literal>login = deny</literal> and <literal>login = error</literal> credentials are rejected; unlike the password paths, the EAP path does not send a RADIUS Protocol-Error, it sends EAP-Failure in an Access-Reject. A user with no login credential configured remains usable, because the verified client certificate is the credential for EAP-TLS. A certificate identity with no matching user is rejected with EAP-Failure and logged as an unknown user.</para>
+        <para>For a user or host that requires MFA, the daemon sends an MFA request to the MAVIS backend after the TLS handshake.
+            The EAP peer gets no MFA challenge inside EAP-TLS.
+            Only an <literal>OK</literal> answer accepts the login.
+            Other answers, no answer, and a realm without a MAVIS module reject the login with EAP-Failure.</para>
         <para>The EAP path bypasses the RADIUS DACL check and the DNS reverse-mapping logic used by the password-based path. Downloadable ACLs (DACLs), CoA, and scripts that depend on <literal>nac_dns_name</literal> therefore see different behavior for EAP requests; if any of these becomes required for EAP, it needs a follow-up rather than a silent semantic change.</para>
       </section>
 

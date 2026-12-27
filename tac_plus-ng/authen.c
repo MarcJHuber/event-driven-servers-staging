@@ -1010,46 +1010,99 @@ static enum token check_access(tac_session *session, struct pwdat *pwdat, char *
 }
 
 #ifdef WITH_SSL
+// crl backend = mavis: the EAP-TLS client sent a certificate, so the back-end must approve it
+static int eap_crl_check_due(tac_session *session)
+{
+    return (session->ctx->realm->mavis_crl == TRISTATE_YES) && tls_data_has_cert(session->tls_data);
+}
+
+static int query_mavis_info_eap(tac_session *session, void (*f)(tac_session *), enum pw_ix pw_ix)
+{
+    // the user lookup of a user that only the back-end knows
+    if (!session->user && !session->flag_mavis_info) {
+	session->flag_mavis_info = 1;
+	mavis_lookup(session, f, AV_V_TACTYPE_INFO, pw_ix);
+	return 1;
+    }
+    // crl backend = mavis: one CRL request checks the certificate of the user, after the INFO request
+    if (session->user && eap_crl_check_due(session) && (session->cert_check == CERT_CHECK_NONE)) {
+	session->cert_check = CERT_CHECK_SENT;
+	mavis_lookup(session, f, AV_V_TACTYPE_CRL, pw_ix);
+	return 1;
+    }
+    return 0;
+}
+
+static void do_rad_mfa_eap(tac_session *session)
+{
+    if (query_mavis_mfa(session, do_rad_mfa_eap))
+	return;
+
+    if (session->mavisauth_res != S_permit) {
+	session->mfa_hint = (session->mavisauth_res == S_error) ? hint_backend_error : hint_failed;
+	session->mavisauth_res = S_deny;
+    }
+    report_auth(session, session->mfa_info, session->mfa_hint, session->mavisauth_res);
+    eap_identity_authorize_final(session);
+}
+
 /*
  * Authorization for a completed EAP-TLS handshake. The identity has already
  * been taken from the verified client certificate (or, in the lab-only
  * eap-identity mode, from the unauthenticated EAP-Response/Identity) and set
  * as session->username. Reuse the same host ACL, ruleset, user expiry and
  * profile logic as the password-based RADIUS path.
- *
- * MFA cannot be challenged inside EAP-TLS in this cut, so a session that
- * requires it is denied rather than silently bypassing the second factor.
  */
-enum token eap_authorize(tac_session *session, char **resp, enum hint_enum *hint)
+void eap_authorize(tac_session *session)
 {
-    enum token res = lookup_and_set_user(session);
-    if (res != S_permit) {
+    char *info = "radius eap-tls login";
+    enum hint_enum hint = hint_nosuchuser;
+
+    enum token mavis_res = session->mavisauth_res;	// the last answer: FAIL (S_deny) and ERROR (S_error) end the login
+    // a CRL request that ended without an answer (a timeout, no module, the user filter) does not pass
+    if (session->cert_check == CERT_CHECK_SENT)
+	session->cert_check = CERT_CHECK_FAILED;
+    // a failed answer ends the login before a new request: a later answer or a cached user does not change it
+    if (mavis_res == S_deny || mavis_res == S_error || session->cert_check == CERT_CHECK_FAILED) {
+	hint = (mavis_res == S_error) ? hint_backend_error : hint_failed;
+	report_auth(session, info, hint, S_deny);
+	session->mavisauth_res = S_deny;
+	goto done;
+    }
+
+    session->mavisauth_res = lookup_and_set_user(session);
+
+    // S_permit: a configured or cached user, or a host permit without a user; no request after a host deny or a host error
+    if ((session->mavisauth_res == S_unknown || session->mavisauth_res == S_permit) && query_mavis_info_eap(session, eap_authorize, PW_LOGIN))
+	return;
+
+    if (session->mavisauth_res != S_permit) {
 	/* A host-script deny is already logged by lookup_and_set_user().
 	   "No such user" and a host-script error are not, and would
 	   otherwise leave an EAP-Failure with no trace. */
-	switch (res) {
+	switch (session->mavisauth_res) {
 	case S_unknown:
-	    *hint = hint_nosuchuser;
-	    report_auth(session, "radius eap-tls login", *hint, S_deny);
-	    res = S_deny;
-	    break;
+	    hint = hint_nosuchuser;
+	    report_auth(session, info, hint, S_deny);
+	    session->mavisauth_res = S_deny;
+	    goto done;
 	case S_error:
-	    *hint = hint_error;
-	    report_auth(session, "radius eap-tls login", *hint, res);
+	    hint = hint_error;
+	    report_auth(session, info, hint, session->mavisauth_res);
 	    break;
 	default:
-	    break;
+	    goto done;
 	}
-	return res;
     }
 
     /* A host action may permit without a matching user account. Unlike the
        password paths, EAP has no credential check that would reject it, so
        deny instead of turning the host permit into an Access-Accept. */
     if (!session->user) {
-	*hint = hint_denied_by_acl;
-	report_auth(session, "radius eap-tls login", *hint, S_deny);
-	return S_deny;
+	hint = hint_denied_by_acl;
+	report_auth(session, info, hint, S_deny);
+	session->mavisauth_res = S_deny;
+	goto done;
     }
 
     /*
@@ -1064,55 +1117,61 @@ enum token eap_authorize(tac_session *session, char **resp, enum hint_enum *hint
      * is not an explicit login = deny and stays usable, since the client
      * certificate is the credential for EAP-TLS.
      */
-    /* A user cached from MAVIS is not a local user: reject it regardless of
-       the credential the cache happens to hold. The result must not depend
-       on an earlier password login having cached the user. */
-    if (session->user->dynamic) {
-	*hint = hint_backend_error;
-	report_auth(session, "radius eap-tls login", *hint, S_deny);
-	return S_deny;
-    }
 
     switch (session->user->passwd[PW_LOGIN]->type) {
     case S_deny:
 	if (session->user->passwd[PW_LOGIN] == &passwd_deny_dflt)
 	    break;
-	*hint = hint_denied;
-	report_auth(session, "radius eap-tls login", *hint, S_deny);
-	return S_deny;
+	hint = hint_denied;
+	report_auth(session, info, hint, S_deny);
+	session->mavisauth_res = S_deny;
+	goto done;
     case S_error:
-	*hint = hint_error;
-	report_auth(session, "radius eap-tls login", *hint, S_deny);
-	return S_deny;
+	hint = hint_error;
+	report_auth(session, info, hint, S_deny);
+	session->mavisauth_res = S_deny;
+	goto done;
     case S_mavis:
 	/* The default MAVIS credential of a realm with "login backend =
 	   mavis" means "no explicit login password"; the certificate is the
 	   credential. An explicit "password login = mavis" must be rejected. */
 	if (session->user->passwd[PW_LOGIN] == &passwd_mavis_dflt)
 	    break;
-	*hint = hint_backend_error;
-	report_auth(session, "radius eap-tls login", *hint, S_deny);
-	return S_deny;
+	hint = hint_backend_error;
+	report_auth(session, info, hint, S_deny);
+	session->mavisauth_res = S_deny;
+	goto done;
     default:
 	break;
     }
 
-    set_mfa(session);
-    if (session->want_mfa == BISTATE_YES) {
-	*hint = hint_denied_by_acl;
-	report_auth(session, "radius eap-tls login", *hint, S_deny);
-	return S_deny;
+    // crl backend = mavis: only an OK answer to the CRL request lets the certificate pass
+    if (eap_crl_check_due(session) && (session->cert_check != CERT_CHECK_OK)) {
+	hint = hint_failed;
+	report_auth(session, info, hint, S_deny);
+	session->mavisauth_res = S_deny;
+	goto done;
     }
 
-    /* EAP-TLS has no password and no MAVIS authentication step. */
-    session->mavisauth_res = S_permit;
-    res = check_access(session, NULL, NULL, hint, resp);
-    if (res == S_permit && session->profile)
-	res = author_eval_profile(session, session->profile,
+    /* EAP-TLS has no password */
+    session->mavisauth_res = check_access(session, NULL, NULL, &hint, NULL);
+    if (session->mavisauth_res == S_permit && session->profile)
+	session->mavisauth_res = author_eval_profile(session, session->profile,
 				  session->ctx->realm->script_profile_parent_first);
 
-    report_auth(session, "radius eap-tls login", *hint, res);
-    return res;
+    set_mfa(session);
+    if (session->mavisauth_res == S_permit && session->want_mfa == BISTATE_YES) {
+	session->authfn = do_rad_mfa_eap;
+	session->mfa_info = mem_strdup(session->mem, info);
+	session->mfa_hint = hint;
+	session->mavisauth_res = S_unknown;	// only an MFA answer OK permits
+	do_rad_mfa_eap(session);
+	return;
+    }
+
+    report_auth(session, info, hint, session->mavisauth_res);
+done:
+    eap_identity_authorize_final(session);
 }
 #endif				/* WITH_SSL */
 

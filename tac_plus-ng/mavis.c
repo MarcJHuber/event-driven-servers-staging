@@ -229,7 +229,8 @@ static void mavis_switch(tac_session *session, av_ctx *avc, int result)
 	const char *type = session->mavis_data->mavistype;
 	int keep_avc = session->user && session->user->avc
 	    && (!strcmp(type, AV_V_TACTYPE_MSCHAP) || !strcmp(type, AV_V_TACTYPE_CHAP) || !strcmp(type, AV_V_TACTYPE_MFA));
-	if (session->user && !malformed && !keep && !keep_avc) {
+	// a CRL answer has no user data
+	if (session->user && !malformed && !keep && !keep_avc && strcmp(type, AV_V_TACTYPE_CRL)) {
 	    if (session->user->avc)
 		av_free(session->user->avc);
 	    session->user->avc = avc;
@@ -336,6 +337,24 @@ void dump_hex_mschap(u_char *data, size_t data_len, char **buf)
 	*(*buf)++ = hex[data[i] >> 4];
 	*(*buf)++ = hex[data[i] & 15];
     }
+}
+
+#ifdef WITH_SSL
+static void set_tls_data(av_ctx *avc, struct tls_data *tls_data);
+#endif
+
+// 65507 bytes (one UDP datagram over IPv4), less 8 bytes of blowfish padding and 28 bytes of the SERIAL from mavis_send()
+#define MAVIS_REQUEST_MAX 65471
+
+// a request with certificate data that does not fit gets no module, as when no module sends it (MAVIS_IGNORE)
+static int mavis_send_fitting(mavis_ctx *mcx, av_ctx **avc, tac_session *session, const char *what, const char *name)
+{
+    size_t len = av_array_to_char_len(*avc);
+    if (av_get(*avc, AV_A_CERTDATA) && len > MAVIS_REQUEST_MAX) {
+	report(session, LOG_INFO, ~0, "MAVIS request for %s %s too long (%zu bytes)", what, name, len);
+	return MAVIS_IGNORE;
+    }
+    return mavis_send(mcx, avc);
 }
 
 void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *const type, enum pw_ix pw_ix)
@@ -458,6 +477,11 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 	}
     }
 
+#if defined(WITH_SSL)
+    if (session->tls_data)
+	set_tls_data(avc, session->tls_data);
+#endif
+
     if (!session->ctx->realm->caching_period && !strcmp(type, AV_V_TACTYPE_INFO) && session->author_data) {
 	struct author_data *data = session->author_data;
 	int len = 0, cnt = data->in_cnt - 1;
@@ -487,7 +511,7 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
     session->eval_log_raw = 0;
 
     dump_av_pairs(session, avc, ">>> sent user");
-    int result = mavis_send(mcx, &avc);
+    int result = mavis_send_fitting(mcx, &avc, session, "user", session->username.txt);
     // MAVIS_IGNORE: no module sent the request, so no answer comes
     if (result == MAVIS_IGNORE) {
 	// no answer, so no permit: also not from a password in the cache
@@ -568,6 +592,25 @@ static void dump_av_pairs(tac_session *session, av_ctx *avc, char *what)
     }
 }
 
+// a back-end ERROR starts the failure period (authentication fallback)
+static void mavis_backend_failed(tac_session *session, tac_realm *r)
+{
+    if (session->ctx->realm->backend_failure_file) {
+	if (utime(session->ctx->realm->backend_failure_file, NULL)) {
+	    int fd = open(session->ctx->realm->backend_failure_file, O_WRONLY | O_CREAT | O_EXCL, 0644);
+	    if (fd > -1)
+		close(fd);
+	}
+    }
+    r->last_backend_failure = io_now.tv_sec;
+}
+
+// the answer to a CRL request: only OK to a sent request gives CERT_CHECK_OK (result NULL: no valid answer)
+static void mavis_cert_check_answer(enum cert_check *state, const char *result)
+{
+    *state = (*state == CERT_CHECK_SENT && result && !strcmp(result, AV_V_RESULT_OK)) ? CERT_CHECK_OK : CERT_CHECK_FAILED;
+}
+
 static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 {
     char *t, *result = NULL;
@@ -597,6 +640,19 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     int is_chal = !strcmp(type, AV_V_TACTYPE_CHAL);
     int is_mfa = !strcmp(type, AV_V_TACTYPE_MFA);
     int is_mab = !strcmp(type, AV_V_TACTYPE_MAB);
+    int is_crl = !strcmp(type, AV_V_TACTYPE_CRL);
+    // crl backend = mavis: only an OK answer to the CRL request approves the certificate; the answer does not change the user
+    if (is_crl) {
+	mavis_cert_check_answer(&session->cert_check, result);
+	session->mavis_latency = timediff(&session->mavis_data->start);
+	report(session, LOG_INFO_MAVIS, ~0, "certificate check for user %s: %s [%lu ms]", session->username.txt, result ? result : "no result",
+	       session->mavis_latency);
+	if (result && !strcmp(result, AV_V_RESULT_ERROR)) {
+	    session->mavisauth_res = S_error;	// the log hint of eap_authorize()
+	    mavis_backend_failed(session, r);
+	}
+	return;
+    }
     // only an ACK permits an AUTH request: a cached hash of another login type must not decide it
     if (is_auth)
 	session->mavisauth_res = S_deny;
@@ -842,14 +898,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	}
     } else if (result && !strcmp(result, AV_V_RESULT_ERROR)) {
 	session->mavisauth_res = S_error;
-	if (session->ctx->realm->backend_failure_file) {
-	    if (utime(session->ctx->realm->backend_failure_file, NULL)) {
-		int fd = open(session->ctx->realm->backend_failure_file, O_WRONLY | O_CREAT | O_EXCL, 0644);
-		if (fd > -1)
-		    close(fd);
-	    }
-	}
-	r->last_backend_failure = io_now.tv_sec;
+	mavis_backend_failed(session, r);
 	tac_user *u = lookup_user(session);
 	if (u && u->fallback_only) {
 	    report(session, LOG_DEBUG, DEBUG_AUTHEN_FLAG, "Entering emergency mode");
@@ -903,8 +952,10 @@ static void mavis_ctx_switch(struct context *ctx, av_ctx *avc, int result)
     }
 }
 
-static void mavis_ctx_callback(struct context *ctx)
+// the modules call it as void (*)(void *)
+static void mavis_ctx_callback(void *arg)
 {
+    struct context *ctx = arg;
     av_ctx *avc = NULL;
     int rc = mavis_recv(ctx->mavis_data->mcx, &avc, ctx);
     mavis_ctx_switch(ctx, avc, rc);
@@ -912,15 +963,159 @@ static void mavis_ctx_callback(struct context *ctx)
 
 void dump_hex(u_char *data, size_t data_len, char **buf)
 {
+    char *b = *buf;
     static const char hex[] = "0123456789abcdef";
     for (size_t i = 0; i < data_len; i++) {
 	if (i)
-	    *(*buf)++ = ':';
+	    *b++ = ':';
+	*b++ = hex[data[i] >> 4];
+	*b++ = hex[data[i] & 15];
+    }
+    *buf = b;
+}
 
-	*(*buf)++ = hex[data[i] >> 4];
-	*(*buf)++ = hex[data[i] & 15];
+#ifdef WITH_SSL
+static void set_tls_data(av_ctx *avc, struct tls_data *tls_data)
+{
+    if (tls_data->tls_psk_identity.len) {
+	if (memchr(tls_data->tls_psk_identity.txt, '"', tls_data->tls_psk_identity.len))
+	    return;		// a quote would end the field
+	char t[40 + tls_data->tls_psk_identity.len];
+	snprintf(t, 40 + tls_data->tls_psk_identity.len, "pskid=\"%s\"", tls_data->tls_psk_identity.txt);
+	av_set(avc, AV_A_CERTDATA, t);
+    } else {
+	if (tls_data->tls_peer_cert_subject.txt)
+	    av_set(avc, AV_A_CERTSUBJ, (char *) tls_data->tls_peer_cert_subject.txt);
+
+#define SAN_PREFIX "san=\""
+#define SHA1_PREFIX "sha1=\""
+#define SHA256_PREFIX "sha256=\""
+#define RPK_PREFIX "rpk=\""
+#define ISSUER_PREFIX "issuer=\""
+#define SERIAL_PREFIX "serial=\""
+#define ISSUERAKI_PREFIX "issueraki=\""
+#define CHAIN_PREFIX "chain=\""
+#define SEQ_SUFFIX "\","
+	size_t len = 1;
+
+	if (tls_data->tls_peer_cert_issuer.txt)
+	   len += sizeof(ISSUER_PREFIX) + sizeof(SEQ_SUFFIX) + tls_data->tls_peer_cert_issuer.len;
+	if (tls_data->tls_peer_cert_aki.txt)
+	    len += sizeof(ISSUERAKI_PREFIX) + sizeof(SEQ_SUFFIX) + tls_data->tls_peer_cert_aki.len;
+	if (tls_data->tls_peer_serial.txt)
+	    len += sizeof(SERIAL_PREFIX) + sizeof(SEQ_SUFFIX) + tls_data->tls_peer_serial.len;
+	if (tls_data->tls_peer_chain.txt)
+	    len += sizeof(CHAIN_PREFIX) + sizeof(SEQ_SUFFIX) + tls_data->tls_peer_chain.len;
+
+	for (struct fingerprint * fp = tls_data->fingerprint; fp; fp = fp->next) {
+	    if (fp->type == S_tls_peer_cert_sha1) {
+		len += sizeof(SHA1_PREFIX) + sizeof(SEQ_SUFFIX) + 3 * SHA_DIGEST_LENGTH;
+		continue;
+	    }
+	    if (fp->type == S_tls_peer_cert_sha256) {
+		len += sizeof(SHA256_PREFIX) + sizeof(SEQ_SUFFIX) + 3 * SHA256_DIGEST_LENGTH;
+		continue;
+	    }
+	    if (fp->type == S_tls_peer_cert_rpk) {
+		len += sizeof(RPK_PREFIX) + sizeof(SEQ_SUFFIX) + 3 * fp->rpk_len;
+		continue;
+	    }
+	}
+
+        size_t la[tls_data->tls_peer_cert_san_count + 1];
+	if (tls_data->tls_peer_cert_san_count) {
+	    len += tls_data->tls_peer_cert_san_count * (sizeof(SAN_PREFIX) + sizeof(SEQ_SUFFIX));
+	    for (size_t i = 0; i < tls_data->tls_peer_cert_san_count; i++) {
+		la[i] = strlen(tls_data->tls_peer_cert_san[i]);
+		len += la[i];
+	    }
+	}
+
+	char t[len];
+	char *u = t;
+
+	if (tls_data->tls_peer_cert_san_count) {
+	    for (size_t i = 0; i < tls_data->tls_peer_cert_san_count; i++) {
+		if (memchr(tls_data->tls_peer_cert_san[i], '"', la[i]))
+		    continue;	// a quote would end the field: the back-end could read a part of the value as another field
+		memcpy(u, SAN_PREFIX, sizeof(SAN_PREFIX) - 1);
+		u += sizeof(SAN_PREFIX) - 1;
+		memcpy(u, tls_data->tls_peer_cert_san[i], la[i]);
+		u += la[i];
+		memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
+		u += sizeof(SEQ_SUFFIX) - 1;
+	    }
+	}
+
+	if (tls_data->tls_peer_cert_issuer.txt && !memchr(tls_data->tls_peer_cert_issuer.txt, '"', tls_data->tls_peer_cert_issuer.len)) {
+	    memcpy(u, ISSUER_PREFIX, sizeof(ISSUER_PREFIX) - 1);
+	    u += sizeof(ISSUER_PREFIX) - 1;
+	    memcpy(u, tls_data->tls_peer_cert_issuer.txt, tls_data->tls_peer_cert_issuer.len);
+	    u += tls_data->tls_peer_cert_issuer.len;
+	    memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
+	    u += sizeof(SEQ_SUFFIX) - 1;
+	}
+
+	if (tls_data->tls_peer_cert_aki.txt) {
+	    memcpy(u, ISSUERAKI_PREFIX, sizeof(ISSUERAKI_PREFIX) - 1);
+	    u += sizeof(ISSUERAKI_PREFIX) - 1;
+	    memcpy(u, tls_data->tls_peer_cert_aki.txt, tls_data->tls_peer_cert_aki.len);
+	    u += tls_data->tls_peer_cert_aki.len;
+	    memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
+	    u += sizeof(SEQ_SUFFIX) - 1;
+	}
+
+	if (tls_data->tls_peer_serial.txt) {
+	    memcpy(u, SERIAL_PREFIX, sizeof(SERIAL_PREFIX) - 1);
+	    u += sizeof(SERIAL_PREFIX) - 1;
+	    memcpy(u, tls_data->tls_peer_serial.txt, tls_data->tls_peer_serial.len);
+	    u += tls_data->tls_peer_serial.len;
+	    memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
+	    u += sizeof(SEQ_SUFFIX) - 1;
+	}
+
+	if (tls_data->tls_peer_chain.txt) {
+	    memcpy(u, CHAIN_PREFIX, sizeof(CHAIN_PREFIX) - 1);
+	    u += sizeof(CHAIN_PREFIX) - 1;
+	    memcpy(u, tls_data->tls_peer_chain.txt, tls_data->tls_peer_chain.len);
+	    u += tls_data->tls_peer_chain.len;
+	    memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
+	    u += sizeof(SEQ_SUFFIX) - 1;
+	}
+
+	for (struct fingerprint * fp = tls_data->fingerprint; fp; fp = fp->next) {
+	    if (fp->type == S_tls_peer_cert_sha1) {
+		memcpy(u, SHA1_PREFIX, sizeof(SHA1_PREFIX) - 1);
+		u += sizeof(SHA1_PREFIX) - 1;
+		dump_hex(fp->hash, SHA_DIGEST_LENGTH, &u);
+		memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
+		u += sizeof(SEQ_SUFFIX) - 1;
+		continue;
+	    }
+	    if (fp->type == S_tls_peer_cert_sha256) {
+		memcpy(u, SHA256_PREFIX, sizeof(SHA256_PREFIX) - 1);
+		u += sizeof(SHA256_PREFIX) - 1;
+		dump_hex(fp->hash, SHA256_DIGEST_LENGTH, &u);
+		memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
+		u += sizeof(SEQ_SUFFIX) - 1;
+		continue;
+	    }
+	    if (fp->type == S_tls_peer_cert_rpk) {
+		memcpy(u, RPK_PREFIX, sizeof(RPK_PREFIX) - 1);
+		u += sizeof(RPK_PREFIX) - 1;
+		dump_hex(fp->rpk, fp->rpk_len, &u);
+		memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
+		u += sizeof(SEQ_SUFFIX) - 1;
+		continue;
+	    }
+	}
+	if (u > t) {	// no CERTDATA without a field
+	    *--u = 0;	// trailing comma
+	    av_set(avc, AV_A_CERTDATA, t);
+	}
     }
 }
+#endif
 
 void mavis_ctx_lookup(struct context *ctx, void (*f)(struct context *), const char *const type)
 {
@@ -953,141 +1148,16 @@ void mavis_ctx_lookup(struct context *ctx, void (*f)(struct context *), const ch
     av_ctx *avc = av_new((void *) mavis_ctx_callback, (void *) ctx);
     av_set(avc, AV_A_TYPE, AV_V_TYPE_TACPLUS);
     av_set(avc, AV_A_USER, ctx->device_addr_ascii.txt);
-    av_set(avc, AV_A_TACTYPE, (char *) type);	// "HOST"
+    av_set(avc, AV_A_TACTYPE, (char *) type);	// HOST or CRL
     av_set(avc, AV_A_REALM, ctx->realm->name.txt);
 
 #if defined(WITH_SSL)
-    if (ctx->tls) {
-	if (ctx->tls_psk_identity.len) {
-	    char t[40 + ctx->tls_psk_identity.len];
-	    snprintf(t, 40 + ctx->tls_psk_identity.len, "pskid=\"%s\"", ctx->tls_psk_identity.txt);
-	    av_set(avc, AV_A_CERTDATA, t);
-	} else {
-	    if (ctx->tls_peer_cert_subject.txt)
-		av_set(avc, AV_A_CERTSUBJ, (char *) ctx->tls_peer_cert_subject.txt);
-
-#define SAN_PREFIX "san=\""
-#define SHA1_PREFIX "sha1=\""
-#define SHA256_PREFIX "sha256=\""
-#define RPK_PREFIX "rpk=\""
-#define ISSUER_PREFIX "issuer=\""
-#define SERIAL_PREFIX "serial=\""
-#define ISSUERAKI_PREFIX "issueraki=\""
-#define SEQ_SUFFIX "\","
-	    size_t len = 0;
-
-	    if (ctx->tls_peer_cert_issuer.txt)
-		len += sizeof(ISSUER_PREFIX) + sizeof(SEQ_SUFFIX) + ctx->tls_peer_cert_issuer.len;
-	    if (ctx->tls_peer_cert_aki.txt)
-		len += sizeof(ISSUERAKI_PREFIX) + sizeof(SEQ_SUFFIX) + ctx->tls_peer_cert_aki.len;
-	    if (ctx->tls_peer_serial.txt)
-		len += sizeof(SERIAL_PREFIX) + sizeof(SEQ_SUFFIX) + ctx->tls_peer_serial.len;
-
-	    for (struct fingerprint * fp = ctx->fingerprint; fp; fp = fp->next) {
-		if (fp->type == S_tls_peer_cert_sha1) {
-		    len += sizeof(SHA1_PREFIX) + sizeof(SEQ_SUFFIX) + 3 * SHA_DIGEST_LENGTH;
-		    continue;
-		}
-		if (fp->type == S_tls_peer_cert_sha256) {
-		    len += sizeof(SHA256_PREFIX) + sizeof(SEQ_SUFFIX) + 3 * SHA256_DIGEST_LENGTH;
-		    continue;
-		}
-		if (fp->type == S_tls_peer_cert_rpk) {
-		    len += sizeof(RPK_PREFIX) + sizeof(SEQ_SUFFIX) + 3 * fp->rpk_len;
-		    continue;
-		}
-	    }
-
-	    char *u = NULL;
-	    char *t = NULL;
-	    if (ctx->tls_peer_cert_san_count) {
-		size_t la[ctx->tls_peer_cert_san_count];
-		len += ctx->tls_peer_cert_san_count * (sizeof(SAN_PREFIX) + sizeof(SEQ_SUFFIX));
-		for (size_t i = 0; i < ctx->tls_peer_cert_san_count; i++) {
-		    la[i] = strlen(ctx->tls_peer_cert_san[i]);
-		    len += la[i];
-		}
-		t = alloca(len);
-		u = t;
-		for (size_t i = 0; i < ctx->tls_peer_cert_san_count; i++) {
-		    memcpy(u, SAN_PREFIX, sizeof(SAN_PREFIX) - 1);
-		    u += sizeof(SAN_PREFIX) - 1;
-		    memcpy(u, ctx->tls_peer_cert_san[i], la[i]);
-		    u += la[i];
-		    memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
-		    u += sizeof(SEQ_SUFFIX) - 1;
-		}
-	    }
-
-	    if (!t) {
-		t = alloca(len);
-		u = t;
-	    }
-
-	    if (ctx->tls_peer_cert_issuer.txt) {
-		memcpy(u, ISSUER_PREFIX, sizeof(ISSUER_PREFIX) - 1);
-		u += sizeof(ISSUER_PREFIX) - 1;
-		memcpy(u, ctx->tls_peer_cert_issuer.txt, ctx->tls_peer_cert_issuer.len);
-		u += ctx->tls_peer_cert_issuer.len;
-		memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
-		u += sizeof(SEQ_SUFFIX) - 1;
-	    }
-
-	    if (ctx->tls_peer_cert_aki.txt) {
-		memcpy(u, ISSUERAKI_PREFIX, sizeof(ISSUERAKI_PREFIX) - 1);
-		u += sizeof(ISSUERAKI_PREFIX) - 1;
-		memcpy(u, ctx->tls_peer_cert_aki.txt, ctx->tls_peer_cert_aki.len);
-		u += ctx->tls_peer_cert_aki.len;
-		memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
-		u += sizeof(SEQ_SUFFIX) - 1;
-	    }
-
-	    if (ctx->tls_peer_serial.txt) {
-		memcpy(u, SERIAL_PREFIX, sizeof(SERIAL_PREFIX) - 1);
-		u += sizeof(SERIAL_PREFIX) - 1;
-		memcpy(u, ctx->tls_peer_serial.txt, ctx->tls_peer_serial.len);
-		u += ctx->tls_peer_serial.len;
-		memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
-		u += sizeof(SEQ_SUFFIX) - 1;
-	    }
-
-	    for (struct fingerprint * fp = ctx->fingerprint; fp; fp = fp->next) {
-		if (fp->type == S_tls_peer_cert_sha1) {
-		    memcpy(u, SHA1_PREFIX, sizeof(SHA1_PREFIX) - 1);
-		    u += sizeof(SHA1_PREFIX) - 1;
-		    dump_hex(fp->hash, SHA_DIGEST_LENGTH, &u);
-		    memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
-		    u += sizeof(SEQ_SUFFIX) - 1;
-		    continue;
-		}
-		if (fp->type == S_tls_peer_cert_sha256) {
-		    memcpy(u, SHA256_PREFIX, sizeof(SHA256_PREFIX) - 1);
-		    u += sizeof(SHA256_PREFIX) - 1;
-		    dump_hex(fp->hash, SHA256_DIGEST_LENGTH, &u);
-		    memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
-		    u += sizeof(SEQ_SUFFIX) - 1;
-		    continue;
-		}
-		if (fp->type == S_tls_peer_cert_rpk) {
-		    memcpy(u, RPK_PREFIX, sizeof(RPK_PREFIX) - 1);
-		    u += sizeof(RPK_PREFIX) - 1;
-		    dump_hex(fp->rpk, fp->rpk_len, &u);
-		    memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
-		    u += sizeof(SEQ_SUFFIX) - 1;
-		    continue;
-		}
-	    }
-	    u--;		// trailing comma
-	    *u = 0;
-
-	    if (t)
-		av_set(avc, AV_A_CERTDATA, t);
-	}
-    }
+    if (ctx->tls && ctx->tls_data)
+	set_tls_data(avc, ctx->tls_data);
 #endif
 
     dump_av_pairs(&session, avc, ">>> sent host");
-    int result = mavis_send(mcx, &avc);
+    int result = mavis_send_fitting(mcx, &avc, &session, "host", ctx->device_addr_ascii.txt);
     // MAVIS_IGNORE: no module sent the request, so no answer comes; the device is refused
     if (result == MAVIS_IGNORE) {
 	ctx->mavis_result = S_deny;
@@ -1107,11 +1177,23 @@ static void mavis_ctx_lookup_final(struct context *ctx, av_ctx *avc)
     char *t, *result = NULL;
     tac_session session = {.ctx = ctx };
     dump_av_pairs(&session, avc, "<<< received host");
-    ctx->mavis_result = S_deny;
-    if ((t = av_get(avc, AV_A_TYPE)) && !strcmp(t, AV_V_TYPE_TACPLUS) &&	//
-	(t = av_get(avc, AV_A_TACTYPE)) && !strcmp(t, ctx->mavis_data->mavistype) &&	//
+    const char *type = ctx->mavis_data->mavistype;
+    int valid = (t = av_get(avc, AV_A_TYPE)) && !strcmp(t, AV_V_TYPE_TACPLUS) &&		//
+	(t = av_get(avc, AV_A_TACTYPE)) && !strcmp(t, type) &&				//
 	(t = av_get(avc, AV_A_USER)) && !strcmp(t, ctx->device_addr_ascii.txt) &&	//
-	(result = av_get(avc, AV_A_RESULT)) && !strcmp(result, AV_V_RESULT_OK)) {
+	(result = av_get(avc, AV_A_RESULT));
+    // crl backend = mavis: only an OK answer to the CRL request approves the certificate; the answer does not change the device
+    if (!strcmp(type, AV_V_TACTYPE_CRL)) {
+	mavis_cert_check_answer(&ctx->cert_check, valid ? result : NULL);
+	if (valid && !strcmp(result, AV_V_RESULT_ERROR))
+	    mavis_backend_failed(&session, ctx->realm);
+	ctx->mavis_latency = timediff(&ctx->mavis_data->start);
+	report(&session, LOG_INFO_MAVIS, ~0, "certificate check for host %s: %s [%lu ms]", ctx->device_addr_ascii.txt, valid ? result : "no result",
+	       ctx->mavis_latency);
+	return;
+    }
+    ctx->mavis_result = S_deny;
+    if (valid && !strcmp(result, AV_V_RESULT_OK)) {
 
 	char *profile = av_get(avc, AV_A_TACPROFILE);
 	if (profile) {

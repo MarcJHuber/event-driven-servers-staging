@@ -61,6 +61,7 @@ from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, cpu_seconds, f
                      needs_udp_diag, needs_wchan, radius, sample, syslog_outside, tacacs, tls, udp_diag_missing, wchan)
 from tactest.daemon import (alive, binary, candidate_ports, free_udp_port, parse_only, proc_stat, process_title, sigstop,
                             spawnd_queue, udp_sockets, unix_diag_missing)
+from test_eap import CRL_PL_MODULE, CrlPerlModuleBasedir, chain_file, crl_perl_missing, revoke
 from test_process import DoneMessagesWaitForSpawnd, resume
 
 TACTEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest")
@@ -6761,3 +6762,371 @@ class RecordSizeLimitDtls(RecordSizeLimitCase):
     def test_no_limit_for_dtls(self):
         self.assertEqual(self.handshake("d12", 0)["server_ext"], 0)
         self.assertEqual(self.handshake("d12", 600)["server_ext"], 0)
+
+
+class TlsCrlBackend(TlsTestCase):
+    """crl backend = mavis: the back-end gets the peer certificate after the handshake, in a CRL request.
+
+    A connection without a peer certificate (plain TCP, a TLS client without one) gets no request.
+    Only OK keeps the configured device; FAIL, ERROR, NOTFOUND and an answer without a result refuse.
+    """
+
+    LISTEN = {"tls": "tls = yes"}  # noqa: RUF012
+    BODY = Stub.module(childs=(1, 1)) + TLS_REALM + "\tcrl backend = mavis\n" + POLICY
+    LOOKUP = {}  # noqa: RUF012  (the answers to the requests before the certificate check)
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+
+    def login_tls(self, result):
+        self.stub.set(result=dict(self.LOOKUP, CRL=result))
+        try:
+            return self.connect_tls().pap("alice", "alicepw").ok
+        except (OSError, tacacs.Closed):
+            return False
+
+    def assertRefusedAfterCheck(self, result):
+        before = len(self.stub.requests())
+        self.assertFalse(self.login_tls(result))
+        reqs = self.stub.requests()[before:]
+        self.assertEqual([r["type"] for r in reqs], [*self.LOOKUP, "CRL"])
+        self.assertIn("sha256=", reqs[-1]["certdata"] or "")
+
+    def test_no_client_certificate_gets_no_request(self):
+        self.stub.set(result={"CRL": "NAK"})
+        before = len(self.stub.requests(type="CRL"))
+        self.assertTrue(self.connect_tls(client=None, source="127.0.0.9").pap("alice", "alicepw").ok)
+        self.assertEqual(self.stub.requests(type="CRL")[before:], [])
+
+    def test_plain_tcp_gets_no_request(self):
+        before = len(self.stub.requests(type="CRL"))
+        with self.daemon.connect() as c:
+            self.assertTrue(c.pap("alice", "alicepw").ok)
+        self.assertEqual(self.stub.requests(type="CRL")[before:], [])
+
+    def test_certificate_goes_to_the_backend(self):
+        before = len(self.stub.requests())
+        self.assertTrue(self.login_tls("ACK"))
+        reqs = self.stub.requests()[before:]
+        self.assertEqual([r["type"] for r in reqs], [*self.LOOKUP, "CRL"])
+        self.assertIn("sha256=", reqs[-1]["certdata"] or "")
+
+    def test_fail_refuses(self):
+        self.assertRefusedAfterCheck("NAK")
+
+    def test_error_refuses(self):
+        self.assertRefusedAfterCheck("ERROR")
+
+    def test_notfound_refuses(self):
+        self.assertRefusedAfterCheck("NOTFOUND")
+
+    def test_no_result_refuses(self):
+        self.assertRefusedAfterCheck("DOWN")
+
+
+class TlsCrlBackendMavisDevice(TlsCrlBackend):
+    """As TlsCrlBackend, for a device with mavis backend = yes: the CRL request comes after the HOST request.
+
+    An OK answer to the HOST request does not let the certificate pass.
+    """
+
+    BODY = (Stub.module(childs=(1, 1)) + TLS_REALM + "\tcrl backend = mavis\n"
+            + DEVICES.replace('welcome banner = "certnas\\n"', 'welcome banner = "certnas\\n"\n\t\tmavis backend = yes') + policy())
+    LOOKUP = {"HOST": "ACK"}  # noqa: RUF012
+
+    def test_host_fail_sends_no_crl_request(self):
+        before = len(self.stub.requests())
+        self.stub.set(result={"HOST": "NAK", "CRL": "ACK"})
+        try:
+            ok = self.connect_tls().pap("alice", "alicepw").ok
+        except (OSError, tacacs.Closed):
+            ok = False
+        self.assertFalse(ok)
+        self.assertEqual([r["type"] for r in self.stub.requests()[before:]], ["HOST"])
+
+
+class TlsCrlBackendErrorStartsFallback(TlsTestCase):
+    """crl backend = mavis: an ERROR on the certificate check of a device starts the fallback period."""
+
+    LISTEN = {"tls": "tls = yes"}  # noqa: RUF012
+    DEVICES = DEVICES
+    LOOKUP = {}  # noqa: RUF012  (the answers to the requests before the certificate check)
+    FALLBACK = "\tauthentication fallback = permit\n\tuser rescue {\n\t\tfallback-only\n\t\tpassword pap = clear rescuepw\n\t}\n"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.BODY = Stub.module(childs=(1, 1)) + TLS_REALM + "\tcrl backend = mavis\n" + cls.FALLBACK + cls.DEVICES + policy()
+        super().setUpClass()
+
+    def test_error_starts_the_fallback_period(self):
+        stub = Stub(self.daemon)
+        self.assertEqual(self.connect().pap("rescue", "rescuepw").status_name, "FAIL")
+        stub.set(result=dict(self.LOOKUP, CRL="ERROR"))
+        self.assertRefused(lambda: self.connect_tls())
+        self.assertEqual([r["type"] for r in stub.requests()], [*self.LOOKUP, "CRL"])
+        self.assertEqual(self.connect().pap("rescue", "rescuepw").status_name, "PASS")
+
+
+class TlsCrlBackendErrorStartsFallbackMavisDevice(TlsCrlBackendErrorStartsFallback):
+    """As TlsCrlBackendErrorStartsFallback, for a device with mavis backend = yes: HOST, then CRL."""
+
+    DEVICES = DEVICES.replace('welcome banner = "certnas\\n"', 'welcome banner = "certnas\\n"\n\t\tmavis backend = yes')
+    LOOKUP = {"HOST": "ACK"}  # noqa: RUF012
+
+
+class TlsCrlBackendLongChain(TlsTestCase):
+    """crl backend = mavis: a device chain too long for a MAVIS request is refused without a request."""
+
+    LISTEN = {"tls": "tls = yes"}  # noqa: RUF012
+    FALLBACK = "\tauthentication fallback = permit\n\tuser rescue {\n\t\tfallback-only\n\t\tpassword pap = clear rescuepw\n\t}\n"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.BODY = Stub.module(childs=(1, 1)) + TLS_REALM + "\tcrl backend = mavis\n" + cls.FALLBACK + DEVICES + policy()
+        super().setUpClass()
+
+    def test_chain_longer_than_half_the_buffer_passes(self):
+        stub = Stub(self.daemon)
+        stub.set(result={"CRL": "ACK"})
+        before = len(stub.requests())
+        crt, key = self.certs["certnas"]
+        self.certs["halfchain"] = (chain_file(self.ca, crt, 70), key)
+        self.assertTrue(self.connect_tls(client="halfchain").pap("alice", "alicepw").ok)
+        reqs = stub.requests()[before:]
+        self.assertEqual([r["type"] for r in reqs], ["CRL"])
+        self.assertGreater(len(reqs[0]["certdata"]), 32767)
+
+    def test_long_chain_is_refused(self):
+        stub = Stub(self.daemon)
+        stub.set(result={"CRL": "ACK"})
+        crt, key = self.certs["certnas"]
+        self.certs["longchain"] = (chain_file(self.ca, crt, 120), key)
+        before = len(stub.requests())
+        self.assertRefused(lambda: self.connect_tls(client="longchain"))
+        self.assertEqual(stub.requests()[before:], [])
+        self.assertEqual(self.connect().pap("rescue", "rescuepw").status_name, "FAIL")
+
+
+class TlsCrlBackendNoModule(TlsTestCase):
+    """crl backend = mavis without a MAVIS module: no answer approves the certificate."""
+
+    LISTEN = {"tls": "tls = yes"}  # noqa: RUF012
+    BODY = TLS_REALM + "\tcrl backend = mavis\n" + POLICY
+
+    def test_certificate_refused(self):
+        self.assertRefused(lambda: self.connect_tls())
+
+
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+class TlsCrlBackendPsk(TlsTestCase):
+    """crl backend = mavis: a TLS PSK connection has no peer certificate, so it gets no request."""
+
+    LISTEN = {"psk": "tls = yes tls psk = yes"}  # noqa: RUF012
+    BODY = Stub.module(childs=(1, 1)) + PSK + "\tcrl backend = mavis\n" + policy(("psknas", "localhost"))
+    CLIENTS = {}  # noqa: RUF012
+    connect_psk = Psk.connect_psk
+
+    def test_psk_gets_no_request(self):
+        stub = Stub(self.daemon)
+        self.assertTrue(self.connect_psk().pap("alice", "alicepw").ok)  # the stub answers NOTFOUND to a CRL request
+        self.assertEqual(stub.requests(), [])
+
+
+class TlsCrlBackendLatency(TlsTestCase):
+    """crl backend = mavis: ${mavis.latency} of a device has the time of the CRL answer."""
+
+    LISTEN = {"tls": "tls = yes"}  # noqa: RUF012
+    LATENCY_LOG = """
+\tlog latencylog {
+\t\tdestination = "$tmp/latency.log"
+\t\tconnection format = "latency=$${mavis.latency}\\n"
+\t}
+\tconnection log = latencylog
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.BODY = (Stub.module(childs=(1, 1), script='\t\tscript out { if ($$RESULT == "NAK") set $$TACTYPE = "INFO" }')
+                    + cls.LATENCY_LOG + TLS_REALM + "\tcrl backend = mavis\n" + DEVICES + policy())
+        super().setUpClass()
+
+    def latencies(self, result):
+        """The ${mavis.latency} values of the connection log, with a CRL answer that the stub holds for 0.5 s."""
+        stub = Stub(self.daemon)
+        stub.set(result={"CRL": result}, hold_type="CRL")
+        before = len(stub.requests(type="CRL"))
+        path = os.path.join(self.daemon.tmp, "latency.log")
+        offset = os.path.getsize(path) if os.path.exists(path) else 0
+
+        def release():
+            deadline = time.monotonic() + 10
+            while len(stub.requests(type="CRL")) <= before and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.5)
+            stub.release(stub.requests(type="CRL")[before]["n"])
+
+        t = threading.Thread(target=release)
+        t.start()
+        try:
+            with self.connect_tls() as c:
+                ok = c.pap("alice", "alicepw").ok
+        except (tacacs.Closed, ssl.SSLError, ConnectionError):
+            ok = False
+        t.join()
+        deadline = time.monotonic() + 5
+        values = []
+        while time.monotonic() < deadline:
+            if os.path.exists(path):
+                with open(path) as f:
+                    f.seek(offset)
+                    values = [int(v) for v in re.findall(r"latency=(\d+)", f.read())]
+            if values and max(values) >= 400:
+                break
+            time.sleep(0.05)
+        return ok, values
+
+    def test_latency_of_the_crl_answer(self):
+        ok, values = self.latencies("ACK")
+        self.assertTrue(ok)
+        self.assertGreaterEqual(max(values, default=0), 400, values)
+
+    def test_latency_of_an_answer_without_a_valid_result(self):
+        ok, values = self.latencies("NAK")  # the script out makes it an INFO answer: the CRL request gets no valid result
+        self.assertFalse(ok)
+        self.assertGreaterEqual(max(values, default=0), 400, values)
+
+
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+class TlsMavisDevicePskQuote(TlsTestCase):
+    """mavis backend = yes: a PSK identity with a quote does not go into CERTDATA (the quote would end the field).
+
+    The PSK identity selects the device by its name.
+    """
+
+    LISTEN = {"psk": "tls = yes tls psk = yes"}  # noqa: RUF012
+    BODY = (Stub.module(childs=(1, 1)) + "\ttls psk = yes\n\ttls cipher-suites = TLS_AES_128_GCM_SHA256\n"
+            "\tdevice \"q\\\"x\" {\n\t\ttls psk id = \"q\\\"x\"\n\t\ttls psk key = hex %s\n\t\tmavis backend = yes\n\t}\n"
+            "\tdevice pskp {\n\t\ttls psk id = pskp\n\t\ttls psk key = hex %s\n\t\tmavis backend = yes\n\t}\n"
+            % (PSK_KEY, PSK_KEY) + policy(("pskp", "localhost")))
+    CLIENTS = {}  # noqa: RUF012
+    connect_psk = Psk.connect_psk
+
+    def certdata(self, identity):
+        stub = Stub(self.daemon)
+        stub.set(result={"HOST": "ACK"})
+        before = len(stub.requests(type="HOST"))
+        self.assertTrue(self.connect_psk(identity=identity).pap("alice", "alicepw").ok)
+        reqs = stub.requests(type="HOST")[before:]
+        self.assertTrue(reqs, "no HOST request went out")
+        return reqs[0]["certdata"]
+
+    def test_identity_without_quote(self):
+        self.assertEqual(self.certdata("pskp"), 'pskid="pskp"')
+
+    def test_identity_with_quote(self):
+        self.assertIsNone(self.certdata('q"x'))
+
+
+@unittest.skipIf(crl_perl_missing(), crl_perl_missing())
+class TlsCrlPerlModule(CrlPerlModuleBasedir, TlsTestCase):
+    """crl backend = mavis with the shipped mavis_tacplus-ng_crl.pl: the CRL request checks the device certificate.
+
+    The device has no mavis backend = yes. The stub before the module records each request and gives it to the module
+    without a result.
+    """
+
+    LISTEN = {"tls": "tls = yes"}  # noqa: RUF012
+    BODY = Stub.module(childs=(1, 1)) + CRL_PL_MODULE + TLS_REALM + "\tcrl backend = mavis\n" + POLICY
+    CLIENTS = {"certnas": "/CN=certnas.tactest", "revoked": "/CN=certnas.tactest"}  # noqa: RUF012
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+        self.stub.set(result={"*": "DOWN"})
+
+    def crl_requests(self, before):
+        reqs = self.stub.requests()[before:]
+        self.assertEqual([r["type"] for r in reqs], ["CRL"])
+        self.assertIn("serial=", reqs[0]["certdata"] or "")
+
+    def test_unrevoked_certificate_passes(self):
+        before = len(self.stub.requests())
+        self.assertTrue(self.connect_tls().pap("alice", "alicepw").ok)
+        self.crl_requests(before)
+
+    def test_revoked_certificate_is_refused(self):
+        revoke(self, self.certs["revoked"])
+        before = len(self.stub.requests())
+        self.assertRefused(lambda: self.connect_tls(client="revoked"))
+        self.crl_requests(before)
+
+
+@unittest.skipIf(crl_perl_missing(), crl_perl_missing())
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+class TlsCrlPerlModulePsk(CrlPerlModuleBasedir, TlsTestCase):
+    """crl backend = mavis with mavis_tacplus-ng_crl.pl: a TLS PSK connection has no certificate and gets no request."""
+
+    LISTEN = {"psk": "tls = yes tls psk = yes"}  # noqa: RUF012
+    BODY = Stub.module(childs=(1, 1)) + CRL_PL_MODULE + PSK + "\tcrl backend = mavis\n" + policy(("psknas", "localhost"))
+    CLIENTS = {}  # noqa: RUF012
+    connect_psk = Psk.connect_psk
+
+    def test_psk_gets_no_request(self):
+        stub = Stub(self.daemon)
+        stub.set(result={"*": "DOWN"})
+        self.assertTrue(self.connect_psk().pap("alice", "alicepw").ok)
+        self.assertEqual(stub.requests(), [])
+
+
+class TlsCrlBackendNoAnswer(TlsTestCase):
+    """crl backend = mavis with a remote module that does not answer: the certificate does not pass."""
+
+    LISTEN = {"tls": "tls = yes"}  # noqa: RUF012
+    DEVICES = DEVICES
+
+    @classmethod
+    def setUpClass(cls):
+        cls.silent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        cls.silent.bind(("127.0.0.1", 0))
+        cls.BODY = ("\tmavis module = remote {\n\t\ttimeout = 1\n\t\ttries = 2\n"
+                    "\t\tserver { address = 127.0.0.1 port = %d }\n\t}\n" % cls.silent.getsockname()[1]
+                    + TLS_REALM + "\tcrl backend = mavis\n" + cls.DEVICES + policy())
+        super().setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        cls.silent.close()
+
+    def test_timeout_refuses_the_certificate(self):
+        self.assertRefused(lambda: self.connect_tls())
+
+
+class TlsCrlBackendNoAnswerMavisDevice(TlsCrlBackendNoAnswer):
+    """As TlsCrlBackendNoAnswer, for a device with mavis backend = yes: the certificate check still needs an answer."""
+
+    DEVICES = DEVICES.replace('welcome banner = "certnas\\n"', 'welcome banner = "certnas\\n"\n\t\tmavis backend = yes')
+
+
+class TlsMavisDeviceNoClientCert(TlsTestCase):
+    """mavis backend = yes, a TLS client without a certificate: the HOST request after the handshake has no CERTDATA."""
+
+    LISTEN = {"tls": "tls = yes"}  # noqa: RUF012
+    BODY = Stub.module(childs=(1, 1)) + TLS_REALM + """
+	device ipnas {
+		address = 127.0.0.9
+		key = ipkey
+		tls.peer.cert.validation = none
+		mavis backend = yes
+	}
+""" + policy(devices=("ipnas", "localhost"))
+
+    def test_host_lookup_without_certificate(self):
+        stub = Stub(self.daemon)
+        stub.set(hosts={"127.0.0.9": "{ }"})
+        c = self.connect_tls(client=None, source="127.0.0.9")
+        self.assertTrue(c.pap("alice", "alicepw").ok)
+        reqs = stub.requests(type="HOST")
+        self.assertTrue(reqs)
+        self.assertEqual([r["certdata"] for r in reqs], [None] * len(reqs))
