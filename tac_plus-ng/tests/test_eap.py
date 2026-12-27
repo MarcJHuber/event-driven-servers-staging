@@ -57,6 +57,7 @@ from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, features, need
                      syslog_outside, tls)
 from tactest.daemon import scratch_dir
 from test_authen import build_failing_mem_alloc
+from test_mavis import Stub2
 from test_report_escape import Terminal
 
 needs_crypto = unittest.skipUnless("crypto" in features(),
@@ -3799,6 +3800,233 @@ class EapTlsMavisRealmCredential(EapTlsTestCase):
 #        c = self.radius("radsecret")
 #        peer = EapTlsPeer(c, self.ca, self.USER, cert=cert)
 #        self.assert_eap_failure(peer)
+
+
+class EapTlsBackendAcl(EapTlsTestCase):
+    """EAP-TLS evaluates the backend ACL before the first user lookup, as the other logins do: its rewrite applies."""
+
+    POLICY = Stub.module(childs=(1, 1)) + eap_policy(users="""
+\tuser other-user {
+\t\tprofile = eap-profile
+\t}
+""") + """
+\tuser backend = mavis
+\tmavis cache timeout = 120
+\trewrite to-other {
+\t\trewrite /^cert-user/ other-user
+\t}
+\tacl rewriting { rewrite user = to-other permit }
+\tmavis backend acl = rewriting
+"""
+
+    def test_backend_acl_rewrites_the_certificate_user(self):
+        cert = self.ca.issue("cert-user", "/CN=cert-user")
+        peer = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=cert)
+        peer.handshake()
+        self.assertEqual(peer.last_reply.code_name, "Access-Accept", peer.last_reply)
+        # the configured user of the new name: no request for the certificate user
+        self.assertEqual(Stub(self.daemon).requests(), [])
+
+
+EAP_OTHER_NAS = "127.0.0.77"
+
+
+@needs_loopback_net
+class EapTlsCachedUserOfTheSelectedModule(EapTlsTestCase):
+    """EAP-TLS: a cached MAVIS user answers only for the module that "mavis backend acl" selects for the session."""
+
+    POLICY = Stub.module(childs=(1, 1)) + eap_policy(users="""
+\tdevice other {
+\t\taddress = %s
+\t\tradius.key = radsecret
+\t}
+\tacl not-other { if (device == other) deny permit }
+\tmavis backend acl = not-other
+""" % EAP_OTHER_NAS) + """
+\tuser backend = mavis
+\tmavis cache timeout = 120
+"""
+
+    def test_denied_nas_does_not_get_the_cached_user(self):
+        stub = Stub(self.daemon)
+        stub.set(users=EAP_MAVIS_USERS)
+        cert = self.ca.issue("mavis-user", "/CN=mavis-user")
+        for source, accept in (("127.0.0.6", True), (EAP_OTHER_NAS, False), ("127.0.0.6", True)):
+            with self.subTest(source=source):
+                peer = EapTlsPeer(self.radius("radsecret", source=source), self.ca, "mavis-user", cert=cert)
+                if accept:
+                    peer.handshake()
+                    self.assertEqual(peer.last_reply.code_name, "Access-Accept", peer.last_reply)
+                else:
+                    self.assert_eap_failure(peer)
+        # the first login caches the user; the denied NAS has no module, so it sends no request and gets no cached user
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()], [("INFO", "mavis-user")])
+
+
+class EapTlsModuleOfTheCertificateIdentity(EapTlsTestCase):
+    """EAP-TLS: the backend ACL selects the module for the certificate identity, once; INFO, CRL and MFA go to that module."""
+
+    POLICY = Stub.module(childs=(1, 1)) + eap_policy() + """
+\tuser backend = mavis
+\tmavis cache timeout = 120
+\trealm lab {
+\t\teap {
+\t\t\teap-method = tls
+\t\t}
+\t\tuser backend = mavis
+\t\tmavis cache timeout = 120
+\t\tcrl backend = mavis
+\t\trewrite to-mfa {
+\t\t\trewrite /^cert-user$$/ mfa-user
+\t\t}
+\t\tacl choose {
+\t\t\tif (user == mavis-user) permit
+\t\t\tif (user == cert-user) {
+\t\t\t\trewrite user = to-mfa
+\t\t\t\tpermit
+\t\t\t}
+\t\t}
+\t\tmavis backend acl = choose
+""" + Stub2.module(childs=(1, 1)) + """
+\t\tprofile lab-profile {
+\t\t\tscript {
+\t\t\t\tset radius[Cisco:Cisco-AVPair] = "shell:priv-lvl=15"
+\t\t\t\tpermit
+\t\t\t}
+\t\t}
+\t\tuser mfa-user {
+\t\t\tmfa = yes
+\t\t\tprofile = lab-profile
+\t\t}
+\t}
+"""
+    LISTEN = {"lab": "protocol = UDP realm = lab"}
+
+    def login(self, outer, cn):
+        cert = self.ca.issue(cn, "/CN=" + cn)
+        peer = EapTlsPeer(self.radius("radsecret", listener="lab"), self.ca, outer, cert=cert)
+        peer.handshake()
+        return peer.last_reply
+
+    def requests(self, stub, before):
+        return [(e["type"], e["user"]) for e in stub.requests()[before:]]
+
+    def test_user_of_the_module_gets_info_and_crl_there(self):
+        stub, stub2 = Stub(self.daemon), Stub2(self.daemon)
+        stub2.set(users={"mavis-user": {"password": "pw", "profile": "{ profile = lab-profile }"}}, result={"CRL": "ACK"})
+        before, before2 = len(stub.requests()), len(stub2.requests())
+        # the EAP-Response/Identity has another name: the ACL sees the certificate identity
+        reply = self.login("outer-name", "mavis-user")
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+        self.assertEqual(self.requests(stub2, before2), [("INFO", "mavis-user"), ("CRL", "mavis-user")])
+        self.assertEqual(self.requests(stub, before), [])
+
+    def test_rewrite_of_the_acl_keeps_the_module_for_crl_and_mfa(self):
+        stub, stub2 = Stub(self.daemon), Stub2(self.daemon)
+        stub2.set(result={"CRL": "ACK", "MFA": "ACK"})
+        before, before2 = len(stub.requests()), len(stub2.requests())
+        # a second evaluation of the ACL sees mfa-user, which it does not permit: the parent module would get the requests
+        reply = self.login("cert-user", "cert-user")
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+        self.assertEqual(self.requests(stub2, before2), [("CRL", "mfa-user"), ("MFA", "mfa-user")])
+        self.assertEqual(self.requests(stub, before), [])
+
+
+def eap_dacl_version_after_download(test, listener=None):
+    """Download demoacl (version 42) from MAVIS, then the dACL version that ${dacl:demoacl} gives the EAP-TLS profile of cert-user."""
+    stub = Stub(test.daemon)
+    stub.set(dacls={"demoacl": '{ version = 42 data = "deny ip any any" }'})
+    event = b"aaa:event=acl-download"
+    r = test.radius("radsecret", listener=listener).access_request(
+        "#ACSACL#demoacl-00000000", "", message_authenticator=True,
+        attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", VID_CISCO, CISCO_AVPAIR, len(event) + 2) + event)])
+    test.assertEqual(r.code_name, "Access-Accept", r)
+    test.assertIn(b"deny ip any any", b"".join(cisco_avpairs(r)))
+    peer = EapTlsPeer(test.radius("radsecret", listener=listener), test.ca, "cert-user", cert=test.client_cert)
+    peer.handshake()
+    reply = peer.last_reply
+    test.assertEqual(reply.code_name, "Access-Accept", reply)
+    versions = [re.fullmatch(rb"ACS:CiscoSecure-Defined-ACL=#ACSACL#demoacl-([0-9a-f]{8})", v) for v in cisco_avpairs(reply)]
+    versions = [int(m.group(1), 16) for m in versions if m]
+    test.assertEqual(len(versions), 1, cisco_avpairs(reply))
+    # cert-user is a configured user: no INFO request
+    test.assertEqual([(e["type"], e["user"], e["realm"]) for e in stub.requests()], [("DACL", "demoacl", listener or "default")])
+    return versions[0]
+
+
+class EapTlsCachedDaclVersion(EapTlsTestCase):
+    """EAP-TLS without a backend ACL: ${dacl:...} in the profile uses the dACL that the module of the realm cached."""
+
+    POLICY = Stub.module(childs=(1, 1)) + eap_policy(users="""
+\tprofile dacl-profile {
+\t\tscript {
+\t\t\tset radius[Cisco:Cisco-AVPair] = "ACS:CiscoSecure-Defined-ACL=$${dacl:demoacl}"
+\t\t\tpermit
+\t\t}
+\t}
+\tuser cert-user {
+\t\tprofile = dacl-profile
+\t}
+""") + """
+\tuser backend = mavis
+\tmavis cache timeout = 120
+"""
+
+    def test_profile_gets_the_version_of_the_cached_dacl(self):
+        self.assertEqual(eap_dacl_version_after_download(self), 42)
+
+
+class EapTlsCachedDaclBehindABackendAcl(EapTlsTestCase):
+    """EAP-TLS: behind a backend ACL that selects the module for the certificate user, ${dacl:...} uses the dACL of that module."""
+
+    POLICY = EapTlsCachedDaclVersion.POLICY + """
+\tacl all { permit }
+\tmavis backend acl = all
+"""
+
+    def test_profile_gets_the_version_of_the_cached_dacl(self):
+        self.assertEqual(eap_dacl_version_after_download(self), 42)
+
+
+class EapTlsCachedDaclWithoutAModule(EapTlsTestCase):
+    """EAP-TLS: the backend ACL gives the certificate user no module, so ${dacl:...} does not use the cached dACL of the download."""
+
+    POLICY = EapTlsCachedDaclVersion.POLICY + """
+\tacl not-cert-user { if (user == cert-user) deny permit }
+\tmavis backend acl = not-cert-user
+"""
+
+    def test_profile_does_not_get_the_version_of_the_cached_dacl(self):
+        self.assertAlmostEqual(eap_dacl_version_after_download(self), time.time(), delta=60, msg="not the current time")
+
+
+class EapTlsCachedDaclOfTheParentModule(EapTlsTestCase):
+    """EAP-TLS in a child realm without a module: ${dacl:...} uses the dACL that the module of the parent realm cached."""
+
+    POLICY = Stub.module(childs=(1, 1)) + eap_policy() + """
+\tuser backend = mavis
+\tmavis cache timeout = 120
+\trealm child {
+\t\teap {
+\t\t\teap-method = tls
+\t\t}
+\t\tuser backend = mavis
+\t\tmavis cache timeout = 120
+\t\tprofile dacl-profile {
+\t\t\tscript {
+\t\t\t\tset radius[Cisco:Cisco-AVPair] = "ACS:CiscoSecure-Defined-ACL=$${dacl:demoacl}"
+\t\t\t\tpermit
+\t\t\t}
+\t\t}
+\t\tuser cert-user {
+\t\t\tprofile = dacl-profile
+\t\t}
+\t}
+"""
+    LISTEN = {"child": "protocol = UDP realm = child"}
+
+    def test_profile_gets_the_version_of_the_cached_dacl(self):
+        self.assertEqual(eap_dacl_version_after_download(self, "child"), 42)
 
 
 class EapTlsProfileStateStripped(EapTlsTestCase):

@@ -561,7 +561,7 @@ static enum token lookup_and_set_user(tac_session *session)
     }
 
     if (session->user && session->user->rewritten_only && !session->username_rewritten) {
-	report(DEBAUTHC, "Login for user %s is prohibited", session->user->name.txt);
+	report(DEBAUTHC, "Login for user %s is prohibited", session->user->key.name.txt);
 	session->user = NULL;
 	res = S_deny;
     }
@@ -1263,13 +1263,67 @@ static char *set_motd_banner(tac_session *session)
     return session->motd;
 }
 
+// A different user name starts a new identity: no module choice, user, answer, credential or message of the earlier name stays.
+// The dialog (banner, privilege level, enable step) goes on. Users that the session holds stay held until it ends.
+static void session_new_username(tac_session *session, char *txt, size_t len)
+{
+    str_set(&session->username, txt, len);
+    str_set(&session->username_orig, NULL, 0);
+    session->username_rewritten = BISTATE_NO;
+    session->rewritten_before_lookup = BISTATE_NO;
+    session->backend_set = BISTATE_NO;
+    session->backend = NULL;
+    session->user = NULL;
+    session->user_is_session_specific = BISTATE_NO;
+    session->profile = NULL;
+    session->enable = NULL;
+    session->authorized = BISTATE_NO;
+    session->flag_mavis_info = (session->ctx->realm->mavis_userdb == TRISTATE_YES) ? 0 : 1;
+    session->flag_mavis_auth = BISTATE_NO;
+    session->flag_mavis_mfa = BISTATE_NO;
+    session->want_mfa = BISTATE_NO;
+    session->mavisauth_res = S_unknown;
+    session->mavis_unsent = BISTATE_NO;
+    session->mavis_latency = 0;
+    session->bad_backend_data = BISTATE_NO;
+    for (size_t i = 0; i < sizeof(session->mavis_custom_attr) / sizeof(session->mavis_custom_attr[0]); i++)
+	session->mavis_custom_attr[i] = NULL;
+    if (session->password)
+	cleanse_string(session->password);
+    session->password = NULL;
+    if (session->password_new)
+	cleanse_string(session->password_new);
+    session->password_new = NULL;
+    session->password_bad = BISTATE_NO;
+    session->password_bad_again = BISTATE_NO;
+    session->password_expiry = -1;
+    session->passwd_oneshot = BISTATE_NO;
+    session->passwd_mustchange = BISTATE_NO;
+    mem_free(session->mem, &session->challenge);
+    session->challenge_not_required = BISTATE_NO;
+    session->flag_chalresp = BISTATE_NO;
+    session->rulename = NULL;
+    session->result = NULL;
+    session->msgid = NULL;
+    str_set(&session->action, NULL, 0);
+    str_set(&session->hint, NULL, 0);
+    str_set(&session->message, NULL, 0);
+    str_set(&session->user_msg, NULL, 0);
+    str_set(&session->label, NULL, 0);
+    session->motd = NULL;
+    session->motd_banner = NULL;
+    session->password_prompt = NULL;
+    session->flag_rule_prompt = BISTATE_NO;
+    session->debug = session->ctx->debug;
+}
+
 static void do_chpass(tac_session *session)
 {
     char *info = "password change";
     enum hint_enum hint = hint_nosuchuser;
 
     if (!session->username.txt[0] && session->authen_data->msg) {
-	str_set(&session->username, session->authen_data->msg, session->authen_data->msg_len);
+	session_new_username(session, session->authen_data->msg, session->authen_data->msg_len);
 	session->authen_data->msg = NULL;
     }
     if (!session->username.txt[0]) {
@@ -1501,9 +1555,9 @@ static void do_enable_augmented(tac_session *session)
 	    return;
 	}
 	session->enable_augmented_line = BISTATE_YES;
-	session->username.txt = session->authen_data->msg;
-	session->username.len = u - session->authen_data->msg;
+	size_t len = u - session->authen_data->msg;
 	*u++ = 0;
+	session_new_username(session, session->authen_data->msg, len);
 	session->password = u;
 	session->authen_data->msg = NULL;
     }
@@ -1558,8 +1612,7 @@ static void do_enable(tac_session *session)
 
     if ((session->ctx->host->augmented_enable == TRISTATE_YES) && (S_permit == eval_tac_acl(session, session->ctx->realm->enable_user_acl, S_realm))
 	) {
-	session->username.txt[0] = 0;
-	session->username.len = 0;
+	session_new_username(session, "", 0);
 	session->authfn = do_enable_augmented;
 	do_enable_augmented(session);
 	return;
@@ -1568,8 +1621,7 @@ static void do_enable(tac_session *session)
     if ((!session->username.txt[0] || (S_permit == eval_tac_acl(session, session->ctx->realm->enable_user_acl, S_realm)))
 	&& !session->enable_getuser && (session->ctx->host->anon_enable == TRISTATE_NO)) {
 	session->enable_getuser = 1;
-	session->username.txt[0] = 0;
-	session->username.len = 0;
+	session_new_username(session, "", 0);
 	session->authfn = do_enable_getuser;
 	do_enable_getuser(session);
 	return;
@@ -1635,7 +1687,7 @@ static void do_ascii_login(tac_session *session)
     enum token res = S_deny;
 
     if (!session->username.txt[0] && session->authen_data->msg) {
-	str_set(&session->username, session->authen_data->msg, session->authen_data->msg_len);
+	session_new_username(session, session->authen_data->msg, session->authen_data->msg_len);
 	session->authen_data->msg = NULL;
     }
 
@@ -1750,7 +1802,7 @@ static void do_enable_getuser(tac_session *session)
     enum token res = S_deny;
 
     if (!session->username.txt[0] && session->authen_data->msg) {
-	str_set(&session->username, session->authen_data->msg, session->authen_data->msg_len);
+	session_new_username(session, session->authen_data->msg, session->authen_data->msg_len);
 	session->authen_data->msg = NULL;
     }
 
@@ -3367,6 +3419,7 @@ void rad_authen(tac_session *session)
 	    session->flag_mavis_info = (session->ctx->realm->mavis_userdb == TRISTATE_YES) ? 0 : 1;
 	}
 	if (rad_check_dacl(session)) {
+	    session->is_dacl_download = BISTATE_YES;
 	    do_radius_dacl(session);
 	    return;
 	}
