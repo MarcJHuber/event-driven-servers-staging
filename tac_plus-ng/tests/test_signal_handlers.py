@@ -11,7 +11,7 @@ import time
 import unittest
 
 from tactest import Daemon, DaemonTestCase, Syslog, config, needs_syslog, needs_wchan, program, syslog_outside, wchan
-from tactest.daemon import STOP_TIMEOUT, catches_sigterm, prefix
+from tactest.daemon import STOP_TIMEOUT, catches_sigterm, free_udp_port, prefix, sanitizer_env
 
 TAC_PLUS = os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK)
 
@@ -152,3 +152,47 @@ class SingleProcessStop(DaemonTestCase):
 
     def test_sighup(self):
         self.check(signal.SIGHUP)
+
+
+MAVISD = os.path.join(prefix(), "sbin", "mavisd")
+
+
+@unittest.skipUnless(os.path.exists(MAVISD), "no installed mavisd")
+class MavisdSigterm(DaemonTestCase):
+    """SIGTERM while mavisd logs: mavisd logs "SIGTERM: Terminating" and exits.
+
+    mavisd logs its statistics each second. The test stops reading /dev/log, so the next syslog() call of mavisd waits
+    with the lock of syslog() held, and then sends SIGTERM.
+    """
+
+    CONFIG = None
+
+    @needs_syslog
+    @needs_wchan
+    def test_sigterm_while_mavisd_logs(self):
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        cfg = self.scratch_file("mavisd.cfg", """id = mavisd {
+	listen = { address = 127.0.0.1 port = %d }
+	stat period = 1
+	mavis module = null { }
+}
+""" % free_udp_port("127.0.0.1"))
+        tmp = os.path.dirname(cfg)
+        with open(os.path.join(tmp, "mavisd.log"), "wb") as out:
+            p = subprocess.Popen([MAVISD, cfg], stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                 env=sanitizer_env(tmp))
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        wait_for(self, lambda: catches_sigterm(p.pid), "mavisd did not catch SIGTERM")
+        log.pause()
+        wait_for(self, lambda: in_syslog(p.pid), "mavisd did not wait in syslog()")
+        os.kill(p.pid, signal.SIGTERM)
+        select.select([], [], [], 0.2)
+        log.resume()
+        try:
+            self.assertEqual(p.wait(10), 0)
+        except subprocess.TimeoutExpired:
+            self.fail("mavisd did not exit after SIGTERM (wchan %s)" % wchan(p.pid))
+        wait_for(self, lambda: any(b"SIGTERM: Terminating" in m for m in log.messages), "no log line of the exit")
