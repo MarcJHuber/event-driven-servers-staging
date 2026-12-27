@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 2eadffb38445c73cabee04d4909254adb4757a1f $
+   $Id: 9b00eb7d7bf968e64c63bb47bc4708d481b00ab6 $
      __________________________________________________________
 
    Table of Contents
@@ -372,6 +372,17 @@ action not-found = continue # continue with next MAVIS module, if any
 5.2.2. The asciiftp module
 
    This module implements FTP authentication via an ASCII file.
+
+   The module reads the file with the effective user ID root. If
+   the module cannot change to root, it answers ERR and sends the
+   request to the next module. But if the first ID change fails
+   with EPERM or EINVAL and the real and the effective user ID are
+   not 0, the module does not change the IDs: it reads the file
+   with the IDs of the daemon, and the process logs this once.
+   This is normally the case for a daemon that does not run as
+   root and has no capability to change IDs, or that runs in a
+   user namespace without these IDs. If the module cannot change
+   back to the earlier IDs, the process ends.
      __________________________________________________________
 
 5.2.2.1. Configuration directives
@@ -808,6 +819,17 @@ memberof filter = /(?i)^cn=ops,dc=/
    PAMs that perform queries other than the standard
    username/password aren't supported.
 
+   The module calls PAM with the effective user ID root. If the
+   module cannot change to root, it answers ERR and sends the
+   request to the next module. But if the first ID change fails
+   with EPERM or EINVAL and the real and the effective user ID are
+   not 0, the module does not change the IDs: it calls PAM with
+   the IDs of the daemon, and the process logs this once. This is
+   normally the case for a daemon that does not run as root and
+   has no capability to change IDs, or that runs in a user
+   namespace without these IDs. If the module cannot change back
+   to the earlier IDs, the process ends.
+
    Please take care not to use PAM modules with login delays
    enabled. E.g., for the pam_unix module, configure your PAM
    subsystem to use the nodelay (or whatever it's called in your
@@ -1088,6 +1110,19 @@ mavis module = external {
    Programs utilizing this module will most likely have to run
    under the user id of root if access to the shadow password file
    is required.
+
+   A build with shadow password support reads the shadow password
+   file when no passwd file is set. The module reads the shadow
+   password file with the effective user ID root. If the module
+   cannot change to root, it answers ERR and sends the request to
+   the next module. But if the first ID change fails with EPERM or
+   EINVAL and the real and the effective user ID are not 0, the
+   module does not change the IDs: it reads the shadow password
+   file with the IDs of the daemon, and the process logs this
+   once. This is normally the case for a daemon that does not run
+   as root and has no capability to change IDs, or that runs in a
+   user namespace without these IDs. If the module cannot change
+   back to the earlier IDs, the process ends.
      __________________________________________________________
 
 5.2.14.1. Configuration directives
@@ -1221,6 +1256,17 @@ id = ftpd {
      * groupid = GroupID
      * mode = Mode
      * path ( in | out ) Path
+
+   The module opens the files with the effective user and group
+   IDs of userid and groupid. If the module cannot change to these
+   IDs, it logs an error and opens no file. But if the first ID
+   change fails with EPERM or EINVAL and the real and the
+   effective user ID are not 0, the module does not change the
+   IDs: it opens the files with the IDs of the daemon, and the
+   process logs this once. This is normally the case for a daemon
+   that does not run as root and has no capability to change IDs,
+   or that runs in a user namespace without these IDs. If the
+   module cannot change back to the earlier IDs, the process ends.
      __________________________________________________________
 
 5.2.16.2. Railroad Diagram
