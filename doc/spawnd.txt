@@ -2,7 +2,7 @@ spawnd
 
 Marc Huber
 
-   $Id: 3dc06c26d393276cfdbd5ff0d54823fdc742d234 $
+   $Id: 0d94c5cdc70476592684bef987c74de3988f0841 $
      __________________________________________________________
 
    Table of Contents
@@ -206,7 +206,7 @@ acl accept ::1
           + bind retry delay = Seconds
             On bind(2) failure, wait the specified number of
             Seconds, then try again. Default: 0 seconds (no
-            retries).
+            retries). A negative value is a configuration error.
           + reuse-port = ( yes | no )
             On Linux, FreeBSD and DragonFly: use SO_REUSEPORT to
             allow multiple spawnd instances to bind to the same
@@ -299,7 +299,8 @@ acl accept ::1
           + bind retry delay = Seconds
             On bind(2) failure, wait the specified number of
             Seconds, then try again. Defaults to the global bind
-            retry delay value.
+            retry delay value. A negative value is a configuration
+            error.
           + tcp keepalive ( count | idle | interval ) = Number
             Sets various options for TCP keepalive probes, if
             supported by the operating system.
@@ -387,7 +388,12 @@ exec = /some/where/linux-2.3.35-i686/ftpd
             The spawned processes may have their own idea about
             the maximum number of users permitted and may lower
             the specified maximum number of users to a more
-            suitable value.
+            suitable value. A worker of tac_plus-ng sets the
+            maximum to a quarter of its file descriptor limit, if
+            that is lower. Then the limit of spawnd for all users
+            is the lower maximum times instances max. In
+            single-process mode, the limit of tac_plus-ng for all
+            users is users max.
           + userid = UserID
             Change UID to UserID for spawned processes.
             With userid, spawnd also removes the supplementary
