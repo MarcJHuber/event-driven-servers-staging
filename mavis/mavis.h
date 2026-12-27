@@ -310,6 +310,8 @@ int mavis_private_write(char *, char *, int, char *, char *, size_t, char **);
 // the lock when the process ends; with F_OFD_SETLK, when the last descriptor of the open file closes, so a child from
 // fork() can keep it until its exec().
 int mavis_private_lock(char *, char *, int, struct mavis_lock_file *, off_t, char **);
+// the file "lock" below at open in l for this process, without a lock; -1 with a message
+int mavis_private_lock_open(char *, char *, int, struct mavis_lock_file *, char **);
 void mavis_private_unlock(struct mavis_lock_file *, off_t);
 void mavis_private_lock_close(struct mavis_lock_file *);
 

@@ -81,6 +81,9 @@ static int mavis_init_in(mavis_ctx *mcx)
 	mcx->dir = mavis_private_dir(MAVIS_name, mcx->hashdir, &msg);
 
 	int probe = mcx->dir > -1 ? mavis_private_probe(MAVIS_name, mcx->hashdir, mcx->dir, &msg) : -1;
+	// the lock file stays open from the start: the first count update needs no descriptor for it
+	if (probe > -1)
+	    mavis_private_lock_open(MAVIS_name, mcx->hashdir, mcx->dir, &mcx->lock, &msg);
 
 	// log after the restore: syslog() can block
 	mavis_ids_restore(&ids);

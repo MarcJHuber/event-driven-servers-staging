@@ -8438,6 +8438,18 @@ class TacauthLimitConcurrent(DaemonTestCase):
             self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
         self.assertEqual(self.count(), 2)
 
+    @unittest.skipUnless(LINUX, "/proc and prlimit()")
+    def test_first_failure_is_counted_with_one_free_descriptor(self):
+        """The first update of a worker also needs no descriptor for the lock: the module opens the lock file at its start.
+
+        The module opened the lock file at its first lock. With one free descriptor in the worker, the lock file took it,
+        and the module could not write the count file.
+        """
+        d, _ = self.start("one", hook=False)
+        with self.free_descriptors(d, 1) as c:
+            self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        self.assertEqual(self.count(), 1)
+
     @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
     def test_open_lock_file_that_other_users_can_write_to(self):
         """The module checks the mode of the lock file that it keeps open at each lock, as at the open."""

@@ -998,6 +998,19 @@ void mavis_private_lock_close(struct mavis_lock_file *l)
     l->fd = -1;
 }
 
+int mavis_private_lock_open(char *module, char *dir, int at, struct mavis_lock_file *l, char **msg)
+{
+    // a descriptor from before a fork() shares the OFD lock with the other process
+    if (l->fd > -1 && l->pid == getpid())
+	return 0;
+    mavis_private_lock_close(l);
+    l->fd = private_openat(module, dir, at, "lock", O_RDWR | O_CREAT, msg);
+    if (l->fd < 0)
+	return -1;
+    l->pid = getpid();
+    return 0;
+}
+
 int mavis_private_lock(char *module, char *dir, int at, struct mavis_lock_file *l, off_t key, char **msg)
 {
     // l_pid 0, as an OFD lock needs it
@@ -1005,14 +1018,8 @@ int mavis_private_lock(char *module, char *dir, int at, struct mavis_lock_file *
     struct timespec start, now, pause = {.tv_nsec = 1000000 };
     int waiting = 0, reopened = 0;
     for (;;) {
-	// a descriptor from before a fork() shares the OFD lock with the other process
-	if (l->fd < 0 || l->pid != getpid()) {
-	    mavis_private_lock_close(l);
-	    l->fd = private_openat(module, dir, at, "lock", O_RDWR | O_CREAT, msg);
-	    if (l->fd < 0)
-		return -1;
-	    l->pid = getpid();
-	}
+	if (mavis_private_lock_open(module, dir, at, l, msg))
+	    return -1;
 	int busy = fcntl(l->fd, PRIVATE_SETLK, &fl);
 	if (busy && errno != EAGAIN && errno != EACCES) {
 	    private_msg(msg, errno, "module %s: can't lock %s/lock", module, dir);
