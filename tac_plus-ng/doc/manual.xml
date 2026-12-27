@@ -2165,7 +2165,7 @@ enable user acl = custom_enable_acl</screen>
                 In both cases, the user also keeps the attributes of the INFO reply, for example <literal>MEMBEROF</literal>.
                 The attributes of the MSCH reply do not replace them.
                 A CHAP reply and an MFA reply also do not replace the attributes of the user.
-                A child realm takes a <literal>mavis cache timeout</literal> from 0 to 10 as no cache period.
+                A realm takes a <literal>mavis cache timeout</literal> below 11 as no cache period.
                 In both cases, the daemon checks the account validity dates in the final reply for a user from MAVIS.</para>
             <para>This directive implies <literal>user backend =
                 mavis</literal>.</para>
@@ -2263,6 +2263,7 @@ enable user acl = custom_enable_acl</screen>
                 <emphasis>s</emphasis> seconds. If <emphasis>s</emphasis> is
                 set to a value smaller than <literal>11</literal>, the dynamic
                 user object is valid for the current TACACS+ session only.
+                This also applies to a negative value and to the default realm.
                 Default is <literal>120</literal> seconds.
                 By default, the daemon does not keep the password of a user from a back-end that sends
                 <literal>PASSWORD_ONESHOT</literal>: each password login of that user goes to the back-end.
