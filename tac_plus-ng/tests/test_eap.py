@@ -6289,9 +6289,10 @@ class CrlPerlModuleUpdate(unittest.TestCase):
     """mavis_tacplus-ng_crl.pl --update reads a DER CRL from a file: URL and makes <basedir>/<AKI>/<serial>."""
 
     def update(self, aki_ext="keyid:always", index_serial=None, basedir=None, prepare=None, extra_serial=None,
-               ca_subject="/O=tactest/CN=tactest root"):
+               ca_subject="/O=tactest/CN=tactest root", option=True, env=None):
         """Revoke a certificate, make a CRL with aki_ext (None: no AKI), run --update.
 
+        option: give --basedir; env: the environment of the module (None: the one of the test without BASEDIR).
         Return the finished process, the files under basedir, and the file that a revoked certificate needs.
         """
         ca = tls.CA("crl-update", ca_subject)
@@ -6328,9 +6329,14 @@ class CrlPerlModuleUpdate(unittest.TestCase):
         expected = os.path.join(basedir, aki, serial.lower())
         if prepare:
             prepare(expected)
-        p = subprocess.run([PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), CRL_PL, "--basedir=" + basedir,
-                            "--openssl=" + wrapper, "--update", pathlib.Path(ca.path("crl.der")).as_uri()],
-                           capture_output=True, text=True, timeout=60, check=False)
+        if not option:
+            self.addCleanup(shutil.rmtree, os.path.join("/tmp", aki), True)  # the old default basedir
+        if env is None:
+            env = {k: v for k, v in os.environ.items() if k != "BASEDIR"}
+        p = subprocess.run([PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), CRL_PL]
+                           + (["--basedir=" + basedir] if option else [])
+                           + ["--openssl=" + wrapper, "--update", pathlib.Path(ca.path("crl.der")).as_uri()],
+                           capture_output=True, text=True, timeout=60, check=False, env=env)
         found = sorted(os.path.join(d, n) for d, _, names in os.walk(basedir) for n in names)
         return p, found, expected
 
@@ -6414,6 +6420,47 @@ class CrlPerlModuleUpdate(unittest.TestCase):
             basedir = os.path.join(f.name, "crl")  # below a file
             p, found, _ = self.update(basedir=basedir)
         self.assertStopped(p, found, "Cannot make " + basedir)
+
+    def test_update_needs_a_basedir(self):
+        p, found, expected = self.update(option=False)
+        self.assertStopped(p, found, "Usage: ")
+        self.assertFalse(os.path.exists(os.path.join("/tmp", os.path.basename(os.path.dirname(expected)))))
+
+    def test_update_takes_the_basedir_of_the_environment(self):
+        basedir = os.path.join(scratch_dir("crl-env"), "crl")
+        self.addCleanup(shutil.rmtree, os.path.dirname(basedir), True)
+        env = dict(os.environ, BASEDIR=basedir)
+        self.assertUpdated(*self.update(basedir=basedir, option=False, env=env))
+
+    def test_update_basedir_option_before_the_environment(self):
+        for value in ("/nonexistent/crl", ""):
+            with self.subTest(BASEDIR=value):
+                self.assertUpdated(*self.update(env=dict(os.environ, BASEDIR=value)))
+
+    def test_update_keeps_an_existing_file(self):
+        def prepare(path):
+            os.makedirs(os.path.dirname(path))
+            with open(path, "w") as f:
+                f.write("kept\n")
+        p, found, expected = self.update(prepare=prepare)
+        self.assertUpdated(p, found, expected)
+        with open(expected) as f:
+            self.assertEqual(f.read(), "kept\n")
+
+    def test_update_does_not_follow_a_link(self):
+        target = os.path.join(scratch_dir("crl-target"), "file")
+        self.addCleanup(shutil.rmtree, os.path.dirname(target), True)
+        with open(target, "w") as f:
+            f.write("kept\n")
+
+        def prepare(path):
+            os.makedirs(os.path.dirname(path))
+            os.symlink(target, path)
+        p, _, expected = self.update(prepare=prepare)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("Cannot make " + expected, p.stderr)
+        with open(target) as f:
+            self.assertEqual(f.read(), "kept\n")
 
 
 @unittest.skipIf(crl_perl_missing(), crl_perl_missing())
@@ -6555,6 +6602,33 @@ class CrlPerlModuleCertdata(unittest.TestCase):
     def test_no_certificate_gets_no_result(self):
         self.assertEqual(self.answer('pskid="psknas"'), (None, "16"))
         self.assertEqual(self.answer('rpk="ab:cd"'), (None, "16"))
+
+    def test_lookup_needs_a_basedir(self):
+        env = {k: v for k, v in os.environ.items() if k != "BASEDIR"}
+        p = subprocess.run([PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), CRL_PL], input="", capture_output=True,
+                           text=True, timeout=30, check=False, env=env)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("Usage: ", p.stderr)
+
+    def test_lookup_basedir_option_before_the_environment(self):
+        with tempfile.TemporaryDirectory() as basedir:
+            os.makedirs(os.path.join(basedir, "ff"))
+            open(os.path.join(basedir, "ff", "0b"), "w").close()
+            request = '0 TACPLUS\n49 CRL\n43 issueraki="ff",serial="0b"\n=\n'
+            out = subprocess.run([PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), CRL_PL, "--basedir=" + basedir],
+                                 input=request, capture_output=True, text=True, timeout=30, check=True,
+                                 env=dict(os.environ, BASEDIR="/nonexistent/crl")).stdout
+        self.assertIn("\n6 NAK\n", "\n" + out)
+
+    def test_lookup_takes_the_basedir_of_the_environment(self):
+        with tempfile.TemporaryDirectory() as basedir:
+            os.makedirs(os.path.join(basedir, "ff"))
+            open(os.path.join(basedir, "ff", "0b"), "w").close()
+            request = '0 TACPLUS\n49 CRL\n43 issueraki="ff",serial="0b"\n=\n'
+            out = subprocess.run([PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), CRL_PL], input=request,
+                                 capture_output=True, text=True, timeout=30, check=True,
+                                 env=dict(os.environ, BASEDIR=basedir)).stdout
+        self.assertIn("\n6 NAK\n", "\n" + out)
 
 
 class EapTlsMavisHostPermit(EapTlsTestCase):

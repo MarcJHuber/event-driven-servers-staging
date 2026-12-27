@@ -36,12 +36,13 @@
 use lib '/usr/local/lib/mavis/';
 use strict;
 use Mavis;
+use Fcntl qw(O_WRONLY O_CREAT O_NOFOLLOW O_NONBLOCK);
 use Getopt::Long;
 use IPC::Open3;
 
 $| = 1;
 
-my $BASEDIR = "/tmp";
+my $BASEDIR = undef;
 my $update = undef;
 my $openssl = "/usr/bin/openssl";
 my $ca = undef;
@@ -53,8 +54,11 @@ GetOptions(
 	"ca=s" => \$ca,
 );
 
-die "Usage: $0 [--basedir=<dir>] [ [--update [--openssl=<openssl_bin>] [--ca=<ca_cert_pem>] <crl_url> ]\n"
-	if ($#ARGV != 0 && $update) || ($#ARGV > -1 && !$update);
+$BASEDIR = $ENV{'BASEDIR'} unless defined $BASEDIR;	# --basedir first
+
+die "Usage: $0 --basedir=<dir> [--update [--openssl=<openssl_bin>] [--ca=<ca_cert_pem>] <crl_url>]\n"
+	. "(the environment variable BASEDIR can give the directory)\n"
+	if ($#ARGV != 0 && $update) || ($#ARGV > -1 && !$update) || !defined($BASEDIR) || $BASEDIR eq "";
 
 if ($update) {
 	require LWP::Simple;	# only --update needs it
@@ -113,7 +117,8 @@ if ($update) {
 				$more = $2;
 			}
 			my $file = "$BASEDIR/$dir/$serial";
-			if (open(my $T, ">", $file)) {
+			# an existing file stays as it is; a link is an error
+			if (sysopen(my $T, $file, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0644)) {
 				close $T;
 			} else {
 				$failed //= "Cannot make $file: $!\n";	# make the other files first
@@ -132,8 +137,6 @@ if ($update) {
 
 	exit 0;
 }
-
-$BASEDIR = $ENV{'BASEDIR'} if exists $ENV{'BASEDIR'};
 
 my $in;
 
