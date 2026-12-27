@@ -9,7 +9,7 @@ import sys
 import time
 import unittest
 
-from tactest import DaemonTestCase, Syslog, needs_syslog, syslog_outside
+from tactest import LINUX, DaemonTestCase, Syslog, needs_syslog, syslog_outside
 from test_mavis import BACKEND, PERMIT
 from test_mavis_backend_fds import HAS_MT
 
@@ -82,6 +82,40 @@ while True:
     answer(av)
 """
 
+# external-mt: the first child answers ACK, closes stdout and reads stdin to its end; the next child answers ACK
+CLOSES_STDOUT_MT = START + r"""
+av = mt_request()
+av[b"6"] = b"ACK"
+mt_answer(av)
+if nth == 1:
+    os.close(1)
+    while os.read(0, 4096):
+        pass
+    os._exit(0)
+while True:
+    av = mt_request()
+    av[b"6"] = b"ACK"
+    mt_answer(av)
+"""
+
+# external-mt: each answer in two writes, the header and then the body after 0.3 s
+SPLIT_ANSWER_MT = START + r"""
+while True:
+    av = mt_request()
+    av[b"6"] = b"ACK"
+    body = encode(av)
+    os.write(1, struct.pack("!III", 0x4d610001, len(body), 0))
+    time.sleep(0.3)
+    os.write(1, body)
+"""
+
+
+def cpu_ticks(pid):
+    """The user and system time of pid in clock ticks."""
+    with open("/proc/%d/stat" % pid) as f:
+        fields = f.read().rsplit(")", 1)[1].split()
+    return int(fields[11]) + int(fields[12])
+
 
 class Lifecycle(DaemonTestCase):
     CONFIG = None
@@ -139,6 +173,38 @@ class StderrAfterTheEndOfStdout(Lifecycle):
     @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
     def test_external_mt(self):
         self.check("external-mt", "mt")
+
+
+@unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
+class MtStdout(Lifecycle):
+    """external-mt reads the answers of its child as they come."""
+
+    @unittest.skipUnless(LINUX, "the test reads the CPU time of the worker from /proc")
+    def test_end_of_stdout_with_select(self):
+        """The child closes stdout and runs on: the worker starts a new child and does not read the end again and
+        again. select(2) gives the end of a pipe as readable, not as a hang-up."""
+        d = self.start("external-mt", CLOSES_STDOUT_MT, env={"IO_POLL_MECHANISM": "16"})
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        # the next child can run already
+        first = self.wait_for_pids(1)[0]
+        d.baseline.forget(first)
+        (worker,) = d.workers()
+        self.wait_for_pids(2)
+        before = cpu_ticks(worker)
+        time.sleep(1)
+        used = cpu_ticks(worker) - before
+        self.assertLess(used, os.sysconf("SC_CLK_TCK") // 4, "the worker used %d ticks in 1 s" % used)
+        with d.connect(timeout=5) as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+
+    def test_answer_in_two_writes(self):
+        """The body of an answer comes after its header: the worker waits for it and keeps the child."""
+        d = self.start("external-mt", SPLIT_ANSWER_MT)
+        for _ in range(2):
+            with d.connect(timeout=10) as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(len(self.pids()), 1, self.pids())
 
 
 if __name__ == "__main__":

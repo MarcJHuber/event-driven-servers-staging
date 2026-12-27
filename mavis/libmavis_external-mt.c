@@ -367,23 +367,16 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 }
 
 
-// assuption here was that the ctx's answer can be fully read and
-// we don't really need to care for blocking read() calls
-static void read_from_child(struct context *ctx, int cur __attribute__((unused)))
+// reads the header and then the body of an answer; each can come in parts
+static void read_from_child(struct context *ctx, int cur)
 {
-    int len = 0;
+    ssize_t len = 0;
     DebugIn(DEBUG_MAVIS);
 
     if (ctx->hdr_len < sizeof(struct mavis_ext_hdr_v1)) {
 	len = Read(ctx->fd_in, (char *) &ctx->hdr + ctx->hdr_len, sizeof(struct mavis_ext_hdr_v1) - ctx->hdr_len);
-	if (len < 0) {
-	  read_error:
-	    logmsg("%s: %lu: read error. Terminating ctx.", ctx->mcx->argv[0], (u_long) ctx->pid);
-	    kill(ctx->pid, SIGTERM);
-	    child_died(ctx, ctx->fd_in);
-	    DebugOut(DEBUG_MAVIS);
-	    return;
-	}
+	if (len <= 0)
+	    goto no_bytes;
 	ctx->hdr_len += len;
 	if (ctx->hdr_len != sizeof(struct mavis_ext_hdr_v1)) {
 	    DebugOut(DEBUG_MAVIS);
@@ -400,8 +393,8 @@ static void read_from_child(struct context *ctx, int cur __attribute__((unused))
     }
     if (ctx->b_in->len < hbl) {
 	len = Read(ctx->fd_in, ctx->b_in->buf + ctx->b_in->len, hbl - ctx->b_in->len);
-	if (len < 0)
-	    goto bye;
+	if (len <= 0)
+	    goto no_bytes;
 	ctx->b_in->len += len;
 	if (ctx->b_in->len < hbl) {
 	    DebugOut(DEBUG_MAVIS);
@@ -476,6 +469,26 @@ static void read_from_child(struct context *ctx, int cur __attribute__((unused))
     ctx->hdr_len = 0;
     free_iobuf(ctx->b_in);
     ctx->b_in = NULL;
+    DebugOut(DEBUG_MAVIS);
+    return;
+
+  no_bytes:
+    // the rest of the answer comes later
+    if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+	DebugOut(DEBUG_MAVIS);
+	return;
+    }
+    // the end of stdout: select(2) gives it as readable again and again, so the child ends here
+    if (!len) {
+	child_died(ctx, cur);
+	DebugOut(DEBUG_MAVIS);
+	return;
+    }
+
+  read_error:
+    logmsg("%s: %lu: read error. Terminating ctx.", ctx->mcx->argv[0], (u_long) ctx->pid);
+    kill(ctx->pid, SIGTERM);
+    child_died(ctx, ctx->fd_in);
     DebugOut(DEBUG_MAVIS);
 }
 
@@ -612,6 +625,7 @@ static int fork_ctx(mavis_ctx *mcx)
     io_set_cb_i(mcx->io, mcx->ctx->fd_in, (void *) read_from_child);
     io_set_cb_h(mcx->io, mcx->ctx->fd_in, (void *) child_died);
     io_set_cb_e(mcx->io, mcx->ctx->fd_in, (void *) child_died);
+    io_set_i(mcx->io, mcx->ctx->fd_in);
 
     mavis_stderr_start(mcx->io, fe[0], ctxpid, mcx->argv[0], &mcx->errpipes);
 
