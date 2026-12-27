@@ -61,6 +61,7 @@ from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, cpu_seconds, f
                      needs_udp_diag, needs_wchan, radius, sample, syslog_outside, tacacs, tls, udp_diag_missing, wchan)
 from tactest.daemon import (alive, binary, candidate_ports, free_udp_port, parse_only, proc_stat, process_title, sigstop,
                             spawnd_queue, udp_sockets, unix_diag_missing)
+from test_eap import CRL_PL_MODULE, revoke
 from test_process import DoneMessagesWaitForSpawnd, resume
 
 TACTEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest")
@@ -6963,6 +6964,55 @@ class TlsMavisDevicePskQuote(TlsTestCase):
 
     def test_identity_with_quote(self):
         self.assertIsNone(self.certdata('q"x'))
+
+
+class TlsCrlPerlModule(TlsTestCase):
+    """crl backend = mavis with the shipped mavis_tacplus-ng_crl.pl: the CRL request checks the device certificate.
+
+    The device has no mavis backend = yes. The stub before the module records each request and gives it to the module
+    without a result.
+    """
+
+    LISTEN = {"tls": "tls = yes"}  # noqa: RUF012
+    BODY = Stub.module(childs=(1, 1)) + CRL_PL_MODULE + TLS_REALM + "\tcrl backend = mavis\n" + POLICY
+    CLIENTS = {"certnas": "/CN=certnas.tactest", "revoked": "/CN=certnas.tactest"}  # noqa: RUF012
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+        self.stub.set(result={"*": "DOWN"})
+
+    def crl_requests(self, before):
+        reqs = self.stub.requests()[before:]
+        self.assertEqual([r["type"] for r in reqs], ["CRL"])
+        self.assertIn("serial=", reqs[0]["certdata"] or "")
+
+    def test_unrevoked_certificate_passes(self):
+        before = len(self.stub.requests())
+        self.assertTrue(self.connect_tls().pap("alice", "alicepw").ok)
+        self.crl_requests(before)
+
+    def test_revoked_certificate_is_refused(self):
+        revoke(self, self.certs["revoked"])
+        before = len(self.stub.requests())
+        self.assertRefused(lambda: self.connect_tls(client="revoked"))
+        self.crl_requests(before)
+
+
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+class TlsCrlPerlModulePsk(TlsTestCase):
+    """crl backend = mavis with mavis_tacplus-ng_crl.pl: a TLS PSK connection has no certificate and gets no request."""
+
+    LISTEN = {"psk": "tls = yes tls psk = yes"}  # noqa: RUF012
+    BODY = Stub.module(childs=(1, 1)) + CRL_PL_MODULE + PSK + "\tcrl backend = mavis\n" + policy(("psknas", "localhost"))
+    CLIENTS = {}  # noqa: RUF012
+    connect_psk = Psk.connect_psk
+
+    def test_psk_gets_no_request(self):
+        stub = Stub(self.daemon)
+        stub.set(result={"*": "DOWN"})
+        self.assertTrue(self.connect_psk().pap("alice", "alicepw").ok)
+        self.assertEqual(stub.requests(), [])
 
 
 class TlsCrlBackendNoAnswer(TlsTestCase):

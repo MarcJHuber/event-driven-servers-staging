@@ -17,7 +17,7 @@
   mavis module = external {
         exec = ../../mavis/perl/mavis_tacplus-ng_crl.pl mavis_tacplus-ng_crl.pl "--basedir=/var/tac_plus-ng/crl"
         script out {
-                if ($TYPE == "TACPLUS" && $TACTYPE == "HOST" && !defined $RESULT) {
+                if ($TYPE == "TACPLUS" && $TACTYPE == "CRL" && !defined $RESULT) {
                         set $RESULT = "ACK"
                         return
                 }
@@ -34,7 +34,6 @@ use lib '/usr/local/lib/mavis/';
 use strict;
 use Mavis;
 use Getopt::Long;
-use LWP::Simple;
 use IPC::Open3;
 
 $| = 1;
@@ -55,7 +54,8 @@ die "Usage: $0 [--basedir=<dir>] [ [--update [--openssl=<openssl_bin>] [--ca=<ca
 	if ($#ARGV != 0 && $update) || ($#ARGV > -1 && !$update);
 
 if ($update) {
-	my $der = get($ARGV[0]);
+	require LWP::Simple;	# only --update needs it
+	my $der = LWP::Simple::get($ARGV[0]);
 	die "Could not retrieve $ARGV[0]\n" unless defined $der;
 
 	use Symbol 'gensym';
@@ -136,7 +136,8 @@ while ($in = <>) {
 	}
 
 	goto bye if (defined $V[AV_A_TYPE] && $V[AV_A_TYPE] ne AV_V_TYPE_TACPLUS);
-	goto bye if ($V[AV_A_TACTYPE] ne AV_V_TACTYPE_HOST);
+	# crl backend = mavis sends each certificate check as a CRL request
+	goto bye if ($V[AV_A_TACTYPE] ne AV_V_TACTYPE_CRL);
 	goto bye if (!defined($V[AV_A_CERTDATA]));
 
 	my $issuer = $V[AV_A_CERTDATA];

@@ -2209,6 +2209,14 @@ enable user acl = custom_enable_acl</screen>
             </informaltable>
             <para>The answer to a <literal>CRL</literal> request does not change the device or the user. After a <literal>CRL</literal> request that did not let the certificate pass, the daemon sends no other request for this login.</para>
             <para>An <literal>ERROR</literal> answer to the certificate check starts the fallback period, as an <literal>ERROR</literal> answer to other MAVIS requests does (see <literal>authentication fallback</literal>).</para>
+            <para>The module <literal>mavis_tacplus-ng_crl.pl</literal> answers <literal>CRL</literal> requests. It looks for the files that <literal>mavis_tacplus-ng_crl.pl --update</literal> makes (see <literal>tls crl-dir</literal>). It answers <literal>FAIL</literal> for a revoked certificate. For other certificates, it gives the request to the next module without a result. Thus, give this module a <literal>script out</literal> that sets the result for <literal>CRL</literal> requests when no module set one:</para>
+            <programlisting>script out {
+	if ($TYPE == "TACPLUS" &amp;&amp; $TACTYPE == "CRL" &amp;&amp; !defined $RESULT) {
+		set $RESULT = "ACK"
+		return
+	}
+}</programlisting>
+            <para>The module gives other requests, for example <literal>INFO</literal> and <literal>HOST</literal>, to the next module without a change.</para>
           </listitem>
           <listitem>
             <para><literal>mavis module</literal><emphasis>module</emphasis><literal> { </literal> ...

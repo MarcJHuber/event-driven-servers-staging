@@ -6199,6 +6199,118 @@ class EapTlsCrlBackendFallback(EapTlsTestCase):
         self.assertEqual(reply.code_name, "Access-Reject")
 
 
+CRL_PL = os.path.join(SOURCE, "mavis", "perl", "mavis_tacplus-ng_crl.pl")
+PERL = shutil.which("perl") or "/usr/bin/perl"
+# the module and its documented "script out" (manual: crl backend), run from the source tree (it is not installed)
+CRL_PL_MODULE = ("\tmavis module = external {\n"
+                 f'\t\texec = "{PERL}" "perl" "-I{os.path.join(SOURCE, "mavis", "perl")}" "{CRL_PL}" "--basedir=$tmp/crl"\n'
+                 '\t\tscript out {\n'
+                 '\t\t\tif ($$TYPE == "TACPLUS" && $$TACTYPE == "CRL" && !defined $$RESULT) {\n'
+                 '\t\t\t\tset $$RESULT = "ACK"\n\t\t\t\treturn\n\t\t\t}\n\t\t}\n\t}\n')
+
+
+def revoke(case, cert):
+    """Mark cert as revoked: an empty file <basedir>/<AKI>/<serial>, as "mavis_tacplus-ng_crl.pl --update" makes it."""
+    out = subprocess.run(["openssl", "x509", "-in", cert[0], "-noout", "-serial", "-ext", "authorityKeyIdentifier"],
+                         capture_output=True, text=True, check=True).stdout
+    serial = re.search(r"^serial=([0-9A-F]+)$", out, re.M).group(1).lower()
+    aki = re.search(r"^\s+(?:keyid:)?([0-9A-F:]+)$", out, re.M).group(1).replace(":", "").lower()
+    os.makedirs(os.path.join(case.daemon.tmp, "crl", aki), exist_ok=True)
+    open(os.path.join(case.daemon.tmp, "crl", aki, serial), "w").close()
+
+
+class CrlPerlModuleUserBackend(EapTlsTestCase):
+    """The documented script out of mavis_tacplus-ng_crl.pl with user backend = mavis: no ACK for an INFO request.
+
+    With ACK, the daemon would make a user without a profile for each name, and the ruleset would permit it.
+    """
+
+    POLICY = ("\tradius.access log = authentication\n" + CRL_PL_MODULE + eap_policy(users=EAP_USERS)
+              + "\tuser backend = mavis\n\tcrl backend = mavis\n"
+              "\tprofile shell {\n\t\tscript { if (service == shell) permit }\n\t}\n"
+              "\truleset {\n\t\trule { script { profile = shell permit } }\n\t}\n")
+
+    def test_unknown_user_is_not_made(self):
+        r = self.connect().author("nosuchuser", ["service=shell", "cmd="])
+        self.assertEqual(r.status_name, "FAIL", r)
+
+    def test_certificate_of_a_configured_user_passes(self):
+        _, reply = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=self.client_cert).handshake_reply()
+        self.assertEqual(reply.code_name, "Access-Accept")
+        self.assertIn(b"shell:priv-lvl=15", cisco_avpairs(reply))
+
+
+class CrlPerlModuleDocumentation(unittest.TestCase):
+    """The tests use the script out that the usage text of mavis_tacplus-ng_crl.pl and the manual show."""
+
+    def test_script_out_is_the_documented_one(self):
+        block = re.search(r"script out \{.*?\n\t\t\}\n", CRL_PL_MODULE, re.S).group(0).replace("$$", "$")
+        want = " ".join(block.split())
+        with open(CRL_PL) as f:
+            self.assertIn(want, " ".join(f.read().split()))
+        with open(os.path.join(SOURCE, "tac_plus-ng", "doc", "manual.xml")) as f:
+            self.assertIn(want.replace("&", "&amp;"), " ".join(f.read().split()))
+
+
+class EapTlsCrlPerlModule(EapTlsTestCase):
+    """crl backend = mavis with the shipped mavis_tacplus-ng_crl.pl: it answers the CRL request for a configured user.
+
+    The stub before the module records each request and gives it to the module without a result.
+    """
+
+    POLICY = ("\tradius.access log = authentication\n" + Stub.module(childs=(1, 1)) + CRL_PL_MODULE + eap_policy(users=EAP_USERS)
+              + "\tcrl backend = mavis\n")
+
+    def login(self, cert):
+        stub = Stub(self.daemon)
+        stub.set(result={"*": "DOWN"})
+        before = len(stub.requests())
+        reply = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=cert).handshake_reply()[1]
+        reqs = stub.requests()[before:]
+        self.assertEqual([r["type"] for r in reqs], ["CRL"])
+        self.assertIn("serial=", reqs[0]["certdata"] or "")
+        return reply
+
+    def test_unrevoked_certificate_passes(self):
+        reply = self.login(self.ca.issue("crl-ok", "/CN=cert-user"))
+        self.assertEqual(reply.code_name, "Access-Accept")
+        self.assertIn(b"shell:priv-lvl=15", cisco_avpairs(reply))
+
+    def test_revoked_certificate_fails(self):
+        cert = self.ca.issue("crl-revoked", "/CN=cert-user")
+        revoke(self, cert)
+        self.assertEqual(self.login(cert).code_name, "Access-Reject")
+
+
+class EapTlsCrlPerlModuleCachedUser(EapTlsTestCase):
+    """As EapTlsCrlPerlModule, for a user that a password login put into the MAVIS cache (the stub answers the password)."""
+
+    POLICY = ("\tradius.access log = authentication\n" + CRL_PL_MODULE + Stub.module(childs=(1, 1)) + eap_policy(users="")
+              + "\tuser backend = mavis\n\tlogin backend = mavis\n\tpap backend = mavis\n\tmavis cache timeout = 120\n"
+              "\tcrl backend = mavis\n")
+
+    def login(self, cert):
+        stub = Stub(self.daemon)
+        stub.set(users=EAP_MAVIS_USERS, result={"CRL": "DOWN"})  # only the crl module answers the CRL request
+        c = self.radius("radsecret")
+        self.assertEqual(c.access_request("mavis-user", "pw", message_authenticator=True).code_name, "Access-Accept")
+        before = len(stub.requests())
+        reply = EapTlsPeer(c, self.ca, "mavis-user", cert=cert).handshake_reply()[1]
+        return reply, stub.requests()[before:]
+
+    def test_unrevoked_certificate_passes(self):
+        reply, reqs = self.login(self.ca.issue("crl-cached-ok", "/CN=mavis-user"))
+        self.assertEqual(reply.code_name, "Access-Accept")
+        self.assertEqual([r["type"] for r in reqs], ["CRL"])
+
+    def test_revoked_certificate_fails(self):
+        cert = self.ca.issue("crl-cached-revoked", "/CN=mavis-user")
+        revoke(self, cert)
+        reply, reqs = self.login(cert)
+        self.assertEqual(reply.code_name, "Access-Reject")
+        self.assertEqual(reqs, [], "the crl module answers the revoked certificate, the next module gets no request")
+
+
 class EapTlsMavisHostPermit(EapTlsTestCase):
     """A device script that permits is no user lookup: a user that only MAVIS knows still gets an INFO request."""
 
