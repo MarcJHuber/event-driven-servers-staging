@@ -1471,9 +1471,11 @@ static void eap_tls_fail(tac_session *session, struct eap_session *es, const cha
 	char code[24];
 	if (!session->tls_data)
 	    session->tls_data = mem_alloc(session->mem, sizeof(struct tls_data));
-	snprintf(code, sizeof(code), "%ld", v);
-	str_set(&session->tls_data->tls_peer_cert_verify_code, mem_strdup(session->mem, code), 0);
-	str_set(&session->tls_data->tls_peer_cert_verify, mem_strdup(session->mem, (char *) X509_verify_cert_error_string(v)), 0);
+	if (session->tls_data) {
+	    snprintf(code, sizeof(code), "%ld", v);
+	    str_set(&session->tls_data->tls_peer_cert_verify_code, mem_strdup(session->mem, code), 0);
+	    str_set(&session->tls_data->tls_peer_cert_verify, mem_strdup(session->mem, (char *) X509_verify_cert_error_string(v)), 0);
+	}
     }
     eap_report_reject(session, "TLS handshake");
 

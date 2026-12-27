@@ -33,6 +33,7 @@ format (RFC 3748, RFC 5216 3.1/3.2): EAP header lengths, EAP-Message
 splitting at 253 bytes, State extraction, and the EAP-TLS flags.
 """
 
+import ctypes
 import hashlib
 import os
 import pathlib
@@ -50,10 +51,12 @@ import threading
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, features, needs_loopback_net, needs_syslog, radius, sample,
                      syslog_outside, tls)
 from tactest.daemon import scratch_dir
+from test_authen import build_failing_mem_alloc
 from test_report_escape import Terminal
 
 needs_crypto = unittest.skipUnless("crypto" in features(),
@@ -2788,8 +2791,8 @@ class _UserNameClient:
         return self.client.exchange(request, **kw)
 
 
-class EapTlsRejectAccessLog(EapTlsTestCase):
-    """A rejected EAP-TLS login that ends before the authorization writes one radius.access entry."""
+class _EapTlsRejectLogCase(EapTlsTestCase):
+    """The radius.access log of EAP_REJECT_LOG_POLICY."""
 
     POLICY = EAP_REJECT_LOG_POLICY
 
@@ -2810,6 +2813,10 @@ class EapTlsRejectAccessLog(EapTlsTestCase):
     def assert_session_kept(self):
         """The retransmission or the ACK reached the failed session, not the unknown-State path."""
         self.assertNotIn("unknown or expired State", self.daemon.read_log("report", self.baseline.logs.get("report", 0)))
+
+
+class EapTlsRejectAccessLog(_EapTlsRejectLogCase):
+    """A rejected EAP-TLS login that ends before the authorization writes one radius.access entry."""
 
     def test_other_ca_logs_one_entry_with_the_verify_result(self):
         other_ca = tls.CA(self.__class__.__name__ + "-other-ca")
@@ -2891,6 +2898,57 @@ class EapTlsRejectAccessLog(EapTlsTestCase):
         self.assertEqual(again.code_name, "Access-Reject", again)
         self.assertEqual(self.entries(c), ["user=%s hint=failed [no usable client identity] verify= code=" % failed])
         self.assert_session_kept()
+
+
+class _TlsStr(ctypes.Structure):
+    _fields_ = [("txt", ctypes.c_char_p), ("len", ctypes.c_size_t)]
+
+
+# sizeof(struct tls_data) (headers.h): 15 str_t, the SAN array and its count, the fingerprint list
+TLS_DATA_SIZE = 15 * ctypes.sizeof(_TlsStr) + 2 * ctypes.sizeof(ctypes.c_void_p) + ctypes.sizeof(ctypes.c_size_t)
+
+
+@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+class EapTlsRejectWithoutMemory(_EapTlsRejectLogCase):
+    """eap_tls_fail() gets no memory for the session tls_data: the entry has no verify values."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="tactest-eap-mem-alloc-")
+        try:
+            lib = build_failing_mem_alloc(cls.tmp)
+            if not lib:
+                raise unittest.SkipTest("no C compiler for the LD_PRELOAD wrapper")
+            cls.arm = os.path.join(cls.tmp, "arm")
+            cls.count = os.path.join(cls.tmp, "failures")
+            env = {"LD_PRELOAD": lib, "FAIL_MEM_ALLOC_SIZE": str(TLS_DATA_SIZE), "FAIL_MEM_ALLOC_COUNT": cls.count,
+                   "FAIL_MEM_ALLOC_ARM": cls.arm,      # a gcc build: the wrapper comes before libasan
+                   "ASAN_OPTIONS": ":".join(filter(None, (os.environ.get("ASAN_OPTIONS"), "verify_asan_link_order=0")))}
+            with mock.patch.dict(os.environ, env):
+                super().setUpClass()
+        except BaseException:
+            shutil.rmtree(cls.tmp, True)
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            super().tearDownClass()
+        finally:
+            shutil.rmtree(cls.tmp, True)
+
+    def test_other_ca_logs_one_entry_without_the_verify_values(self):
+        other_ca = tls.CA(self.__class__.__name__ + "-other-ca")
+        self.addCleanup(other_ca.remove)
+        c = _UserNameClient(self.radius("radsecret"), "cert-user")
+        peer = EapTlsPeer(c, self.ca, "cert-user", cert=other_ca.issue("intruder", "/CN=cert-user"))
+        open(self.arm, "w").close()
+        identifier, alert = peer.handshake_until_alert()
+        failed = "nas-%d" % c.sent    # the request that got the alert
+        self.assertEqual(alert[0], 21, "expected a TLS alert record, got %r" % alert)
+        self.assertEqual(peer.send_eap(radius.eap_tls_ack(identifier)).code_name, "Access-Reject")
+        self.assertEqual(self.entries(c), ["user=%s hint=failed [TLS handshake] verify= code=" % failed])
+        self.assertEqual(os.path.getsize(self.count), 1, "the wrapper did not fail the allocation of the tls_data")
 
 
 EAP_REJECT_REWRITE_POLICY = """
