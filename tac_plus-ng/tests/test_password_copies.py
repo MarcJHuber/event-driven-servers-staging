@@ -7,12 +7,16 @@ pointers over the start of a freed block, so the tests look for the end of
 the password.
 """
 
+import os
 import re
+import signal
+import subprocess
 import sys
 import time
 import unittest
 
 from tactest import LINUX, DaemonTestCase, Stub, features, needs_loopback_net, tacacs
+from tactest.daemon import sigstop
 from test_mavis_refused_answer import BACKEND, Peer, built
 from test_radius import DICTIONARY, SECRET
 
@@ -31,21 +35,26 @@ def copies(pid, *passwords):
     needles = {(p if isinstance(p, bytes) else p.encode())[-16:]: p for p in passwords}
     pattern = re.compile(b"|".join(re.escape(n) for n in needles))
     found = []
-    with open("/proc/%d/maps" % pid) as f:
-        maps = f.read().splitlines()
-    with open("/proc/%d/mem" % pid, "rb", 0) as mem:
-        for line in maps:
-            fields = line.split(None, 5)
-            path = fields[5] if len(fields) > 5 else ""
-            start, end = (int(x, 16) for x in fields[0].split("-"))
-            # the heap, the stacks and anonymous memory; not the files, and not the large reserved areas of ASan
-            if not fields[1].startswith("rw") or path not in ("", "[heap]", "[stack]") or end - start > 1 << 28:
-                continue
-            mem.seek(start)
-            data = mem.read(end - start)
-            # a scan with a gap would find nothing there
-            assert len(data) == end - start, line
-            found += [(needles[m.group()], hex(start + m.start())) for m in pattern.finditer(data)]
+    # stopped, the process cannot unmap a region between the read of its maps and the read of the region
+    sigstop(pid)
+    try:
+        with open("/proc/%d/maps" % pid) as f:
+            maps = f.read().splitlines()
+        with open("/proc/%d/mem" % pid, "rb", 0) as mem:
+            for line in maps:
+                fields = line.split(None, 5)
+                path = fields[5] if len(fields) > 5 else ""
+                start, end = (int(x, 16) for x in fields[0].split("-"))
+                # the heap, the stacks and anonymous memory; not the files, and not the large reserved areas of ASan
+                if not fields[1].startswith("rw") or path not in ("", "[heap]", "[stack]") or end - start > 1 << 28:
+                    continue
+                mem.seek(start)
+                data = mem.read(end - start)
+                # a scan with a gap would find nothing there
+                assert len(data) == end - start, line
+                found += [(needles[m.group()], hex(start + m.start())) for m in pattern.finditer(data)]
+    finally:
+        os.kill(pid, signal.SIGCONT)
     return found
 
 
@@ -60,6 +69,42 @@ class PasswordCopiesCase(DaemonTestCase):
         while (found := copies(pid, *passwords)) and time.monotonic() < deadline:
             time.sleep(0.1)
         self.assertEqual(found, [])
+
+
+# raw mmap(2), because CPython 3.13 and later name the regions of its mmap module ("[anon:...]") and copies() skips them
+CHURN = """
+import ctypes, random, sys
+libc = ctypes.CDLL(None)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+kept = ctypes.create_string_buffer(sys.argv[1].encode(), 4096)
+sys.stdout.write("ready\\n")
+sys.stdout.flush()
+while True:
+    # PROT_READ | PROT_WRITE and PROT_READ in turn: the kernel does not merge the regions
+    regions = [libc.mmap(None, 1 << 16, 3 if i % 2 else 1, 0x22, -1, 0) for i in range(64)]
+    random.shuffle(regions)
+    for region in regions:
+        libc.munmap(region, 1 << 16)
+"""
+
+
+@unittest.skipUnless(LINUX, "/proc/<pid>/mem")
+class ScanOfAChangingProcess(unittest.TestCase):
+    def test_regions_unmapped_during_the_scan(self):
+        """A region that the process unmaps after the read of its maps gave EIO or a short read (musl unmaps freed memory)."""
+        p = subprocess.Popen([sys.executable, "-c", CHURN, PASSWORD], stdout=subprocess.PIPE)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.addCleanup(p.stdout.close)
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+        deadline = time.monotonic() + 2
+        scans = 0
+        while time.monotonic() < deadline:
+            self.assertEqual({password for password, _ in copies(p.pid, PASSWORD)}, {PASSWORD})
+            scans += 1
+        self.assertGreater(scans, 10)
 
 
 class LocalUser(PasswordCopiesCase):
