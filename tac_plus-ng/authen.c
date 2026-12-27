@@ -998,10 +998,11 @@ static enum token check_access(tac_session *session, struct pwdat *pwdat, char *
 #ifdef WITH_SSL
 static int query_mavis_info_eap(tac_session *session, void (*f)(tac_session *), enum pw_ix pw_ix)
 {
+    const char *tactype = session->user ? AV_V_TACTYPE_CRL : AV_V_TACTYPE_INFO;
     int res = !session->flag_mavis_info && (!session->user || (session->user && !session->user->dynamic && (session->ctx->realm->mavis_crl == TRISTATE_YES)));
     session->flag_mavis_info = 1;
     if (res)
-	mavis_lookup(session, f, AV_V_TACTYPE_INFO, pw_ix);
+	mavis_lookup(session, f, tactype, pw_ix);
     return res;
 }
 

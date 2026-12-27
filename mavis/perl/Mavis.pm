@@ -78,6 +78,7 @@ BEGIN {
 		AV_V_TACTYPE_CHAL
 		AV_V_TACTYPE_CHAP
 		AV_V_TACTYPE_CHPW
+		AV_V_TACTYPE_CRL
 		AV_V_TACTYPE_DACL
 		AV_V_TACTYPE_HOST
 		AV_V_TACTYPE_INFO
@@ -173,6 +174,7 @@ use constant AV_V_TACTYPE_AUTH => "AUTH";
 use constant AV_V_TACTYPE_CHAL => "CHAL";
 use constant AV_V_TACTYPE_CHAP => "CHAP";
 use constant AV_V_TACTYPE_CHPW => "CHPW";
+use constant AV_V_TACTYPE_CRL => "CRL";
 use constant AV_V_TACTYPE_DACL => "DACL";
 use constant AV_V_TACTYPE_HOST => "HOST";
 use constant AV_V_TACTYPE_INFO => "INFO";

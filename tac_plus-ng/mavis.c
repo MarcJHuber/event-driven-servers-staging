@@ -598,6 +598,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     int is_chal = !strcmp(type, AV_V_TACTYPE_CHAL);
     int is_mfa = !strcmp(type, AV_V_TACTYPE_MFA);
     int is_mab = !strcmp(type, AV_V_TACTYPE_MAB);
+    int is_crl = !strcmp(type, AV_V_TACTYPE_CRL);
     if (is_auth && (session->challenge || session->passwd_oneshot))
 	session->mavisauth_res = S_deny;
     int stale = session->mavis_data->stale;
@@ -616,8 +617,12 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
     int reply_inactive = 0;
     int made_user = 0;
-    if (result && !strcmp(result, AV_V_RESULT_OK)) {
-	if (is_mfa)
+    if (is_info && session->user && !session->user->dynamic && session->tls_data && result && !strcmp(result, AV_V_RESULT_NOTFOUND)) {
+	// crl lookup for locally defined user, but user is not known to backend, which is fine.
+	av_set(avc, AV_A_RESULT, AV_V_RESULT_OK);
+	session->mavisauth_res = S_permit;
+    } if (result && !strcmp(result, AV_V_RESULT_OK)) {
+	if (is_mfa || is_crl)
 	    session->mavisauth_res = S_permit;
 
 	tac_user *u = session->is_callcheck ? lookup_endpoint(session) : lookup_user(session);
@@ -795,7 +800,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	    session->password_expiry = (time_t) strtol(t, NULL, 10);
 
 	// a CHAP, MS-CHAP or MFA reply for a kept user only confirms the response
-	if (u->dynamic && (made_user || !(is_chap || is_mschap || is_mfa)))
+	if (u->dynamic && (made_user || !(is_chap || is_mschap || is_mfa || is_crl)))
 	    u->passwd_oneshot = (r->mavis_noauthcache == TRISTATE_YES) || av_get(avc, AV_A_PASSWORD_ONESHOT) || session->passwd_oneshot || mustchange;
 
 	if (is_auth || is_chpw) {
@@ -1105,12 +1110,14 @@ static void mavis_ctx_lookup_final(struct context *ctx, av_ctx *avc)
     tac_session session = {.ctx = ctx };
     dump_av_pairs(&session, avc, "<<< received host");
     ctx->mavis_result = S_deny;
-    if ((t = av_get(avc, AV_A_TYPE)) && !strcmp(t, AV_V_TYPE_TACPLUS) &&	//
-	(t = av_get(avc, AV_A_TACTYPE)) && !strcmp(t, ctx->mavis_data->mavistype) &&	//
+    const char *type = ctx->mavis_data->mavistype;
+    int is_host = !strcmp(type, AV_V_TACTYPE_HOST);
+    if ((t = av_get(avc, AV_A_TYPE)) && !strcmp(t, AV_V_TYPE_TACPLUS) &&		//
+	!strcmp(type, ctx->mavis_data->mavistype) &&					//
 	(t = av_get(avc, AV_A_USER)) && !strcmp(t, ctx->device_addr_ascii.txt) &&	//
 	(result = av_get(avc, AV_A_RESULT)) && !strcmp(result, AV_V_RESULT_OK)) {
 
-	char *profile = av_get(avc, AV_A_TACPROFILE);
+	char *profile = is_host ? av_get(avc, AV_A_TACPROFILE) : NULL;
 	if (profile) {
 	    tac_host *h = mem_alloc(ctx->mem, sizeof(tac_host));
 	    h->mem = ctx->mem;
