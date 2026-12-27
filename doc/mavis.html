@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">MAVIS - Modular Attribute-Value Interchange System</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: 31c046ea102a0938dc1ceab8d1aa44ab938de76e $<br></span>
+<span class="releaseinfo">$Id: 815e94fc8500c4067f984bad3a049001667b2ecc $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -171,7 +171,7 @@
 <ul>
 <li>
 <p><tt class="literal">include =</tt> <span class="emphasis"><i class="emphasis">config</i></span></p>
-<p>Evaluates configuration file <span class="emphasis"><i class="emphasis">config</i></span>. If <span class="emphasis"><i class="emphasis">config</i></span> starts with <tt class="literal">$CONFDIR/</tt> the latter will be replaced by the directory where the main configuration file is located, so a main configuration file <tt class="literal">/where/ever/main.cfg</tt> with <tt class="literal">include = "$CONFDIR/part.cfg"</tt> will look for <tt class="literal">/where/ever/part.cfg</tt></p>
+<p>Evaluates configuration file <span class="emphasis"><i class="emphasis">config</i></span>. If <span class="emphasis"><i class="emphasis">config</i></span> starts with <tt class="literal">$CONFDIR/</tt> the latter will be replaced by the directory where the main configuration file is located, so a main configuration file <tt class="literal">/where/ever/main.cfg</tt> with <tt class="literal">include = "$CONFDIR/part.cfg"</tt> will look for <tt class="literal">/where/ever/part.cfg</tt>. Included files can nest up to 32 levels. A deeper include is a parse error.</p>
 </li>
 <li>
 <p><tt class="literal">id =</tt><span class="emphasis"><i class="emphasis">ID</i></span><tt class="literal">{</tt> ... <tt class="literal">}</tt></p>

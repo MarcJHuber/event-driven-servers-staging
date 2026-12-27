@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 31c046ea102a0938dc1ceab8d1aa44ab938de76e $
+   $Id: 815e94fc8500c4067f984bad3a049001667b2ecc $
      __________________________________________________________
 
    Table of Contents
@@ -194,7 +194,9 @@ Marc Huber
        $CONFDIR/ the latter will be replaced by the directory
        where the main configuration file is located, so a main
        configuration file /where/ever/main.cfg with include =
-       "$CONFDIR/part.cfg" will look for /where/ever/part.cfg
+       "$CONFDIR/part.cfg" will look for /where/ever/part.cfg.
+       Included files can nest up to 32 levels. A deeper include
+       is a parse error.
      * id =ID{ ... }
        Defines a configuration section ID, which will be evaluated
        by a matching server process.

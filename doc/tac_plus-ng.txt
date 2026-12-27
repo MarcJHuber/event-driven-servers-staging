@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: e539eb73f63d950242bceeb8f67c3806c8ca237b $
+   $Id: ab28be701768618d9759affc469dae2281dc518a $
      __________________________________________________________
 
    Table of Contents
@@ -714,7 +714,9 @@ s too.
 
    will read and parse file. Shell wildcard patterns are expanded
    by glob(3). The include statement will be accepted virtually
-   everywhere (but not in comments or textual strings).
+   everywhere (but not in comments or textual strings). Included
+   files can nest up to 32 levels. A deeper include, for example a
+   file that includes itself, is a parse error.
 
    Only the configuration file can name a local file. A user
    profile or a host profile from a MAVIS back-end cannot use
@@ -1669,10 +1671,10 @@ login backend = mavis chalresp noecho
        the user also keeps the attributes of the INFO reply, for
        example MEMBEROF. The attributes of the MSCH reply do not
        replace them. A CHAP reply and an MFA reply also do not
-       replace the attributes of the user. A child realm takes a
-       mavis cache timeout from 0 to 10 as no cache period. In
-       both cases, the daemon checks the account validity dates in
-       the final reply for a user from MAVIS.
+       replace the attributes of the user. A realm takes a mavis
+       cache timeout below 11 as no cache period. In both cases,
+       the daemon checks the account validity dates in the final
+       reply for a user from MAVIS.
        This directive implies user backend = mavis.
      * crl backend = mavis
        Send the certificate data of the peer to the MAVIS backend
@@ -1772,13 +1774,14 @@ script out {
      * mavis cache timeout = s
        Cache MAVIS authentication data for s seconds. If s is set
        to a value smaller than 11, the dynamic user object is
-       valid for the current TACACS+ session only. Default is 120
-       seconds. By default, the daemon does not keep the password
-       of a user from a back-end that sends PASSWORD_ONESHOT: each
-       password login of that user goes to the back-end. In the
-       cache period, an empty password at an ASCII login then does
-       not start the password change dialog for that user. mavis
-       authcache changes this. ldapmavis-mt,
+       valid for the current TACACS+ session only. This also
+       applies to a negative value and to the default realm.
+       Default is 120 seconds. By default, the daemon does not
+       keep the password of a user from a back-end that sends
+       PASSWORD_ONESHOT: each password login of that user goes to
+       the back-end. In the cache period, an empty password at an
+       ASCII login then does not start the password change dialog
+       for that user. mavis authcache changes this. ldapmavis-mt,
        mavis_tacplus-ng_ldap.pl, mavis_tacplus_ldap.pl,
        mavis_tacplus_ads.pl, mavis_ldap_authonly.pl,
        mavis_tacplus_ldap.py, pammavis, pammavis-mt,
