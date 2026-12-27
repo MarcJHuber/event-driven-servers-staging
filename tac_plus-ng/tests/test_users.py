@@ -259,6 +259,17 @@ EXPIRY = """
 		key = tactest
 		target-realm = longwarn
 	}
+	realm negwarn {
+		warning period = -24856
+		user later { password login = clear pw valid until = %(later)d }
+		user soon { password login = clear pw valid until = %(soon)d }
+		ruleset { rule { script { permit } } }
+	}
+	device negwarn {
+		address = 127.0.0.42
+		key = tactest
+		target-realm = negwarn
+	}
 """ % dict(soon=NOW + 3 * DAY, later=NOW + 30 * DAY, past=NOW - 60, tomorrow=NOW + DAY)
 
 EXPIRES = "This account will expire soon.\n"
@@ -293,6 +304,14 @@ class Expiry(DaemonTestCase):
     @needs_loopback_net
     def test_warning_period_of_the_realm(self):
         self.assertEqual(self.login("later", source="127.0.0.41"), ("PASS", EXPIRES))
+
+    @needs_loopback_net
+    def test_negative_warning_period(self):
+        """A warning period from 0 to 59 is in days: -24856 was multiplied by 86400 in int too, and gave about 68 years.
+
+        A negative value is no warning period, also in a realm with a parent (-1 is "not set" there)."""
+        self.assertEqual(self.login("later", source="127.0.0.42"), ("PASS", ""))
+        self.assertEqual(self.login("soon", source="127.0.0.42"), ("PASS", ""))
 
 
 MESSAGES = """

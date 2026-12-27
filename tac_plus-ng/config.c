@@ -2156,7 +2156,10 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    parse(sym, S_period);
 	    parse(sym, S_equal);
 	    r->warning_period = parse_seconds(sym);
-	    if (r->warning_period < 60)
+	    // a negative value is no warning period, not "not set" (-1) for complete_realm()
+	    if (r->warning_period < 0)
+		r->warning_period = 0;
+	    else if (r->warning_period < 60)
 		r->warning_period *= 86400;
 	    continue;
 	case S_stateless:
