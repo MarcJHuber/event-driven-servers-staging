@@ -908,6 +908,7 @@ static void rad_accept_check(tac_session *session, enum token *res, enum hint_en
     *res = S_deny;
     *hint = hint_denied_profile;
     *resp = NULL;
+    session->radius_data->data_len = 0;	// the access log shows the attributes of the reply
 }
 
 static int init_rad_mfa(tac_session *session, enum token *res, char *info, enum hint_enum hint, char *resp)
@@ -3514,10 +3515,10 @@ static void do_radius_dacl(tac_session *session)
 	nace = ntohl(nace);
     }
 
-    report_auth(session, info, hint_succeeded, res);
     if (rad_attr_add_dacl(session, rd->dacl, &nace))
-	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
-    else if (nace == rd->dacl->nace)
+	goto fail;
+    report_auth(session, info, hint_succeeded, res);
+    if (nace == rd->dacl->nace)
 	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_ACCEPT, NULL);
     else
 	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_CHALLENGE, NULL);
