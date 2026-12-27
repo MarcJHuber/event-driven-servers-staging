@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 9b00eb7d7bf968e64c63bb47bc4708d481b00ab6 $
+   $Id: 31c046ea102a0938dc1ceab8d1aa44ab938de76e $
      __________________________________________________________
 
    Table of Contents
@@ -451,6 +451,11 @@ admin:whatever:10000:10001,10002:real:/home/customers:/admin
    for faster processing of subsequent queries for the same data.
    For most applications, it has to be loaded after the auth
    module.
+
+   The module does not keep a refused answer: a FAIL with a
+   malformed list, for example after a match error of a filter
+   regex or of a script. Thus the next request for the user goes
+   to the modules after the cache module again.
      __________________________________________________________
 
 5.2.4.1. Configuration directives
@@ -770,6 +775,13 @@ memberof filter = /(?i)^cn=ops,dc=/
 
    (regex syntax in these examples is PCRE, but standard POSIX
    will work, too.)
+
+   If the match of a filter regex stops with an error (for example
+   at the match limit of PCRE2, or with regex-match-case = no at a
+   byte that is not UTF-8), the filter cannot decide about the
+   group, and the answer fails as an answer with a malformed list:
+   also a backend error fails, and the application, the scripts
+   and the modules after it refuse the answer.
      __________________________________________________________
 
 5.2.8. The limit module
@@ -1378,6 +1390,18 @@ id = ftpd {
        can match the empty string is not permitted. A larger regex
        causes a parse error. The same limit applies to the POSIX
        regular expressions of the groups module.
+       With regex-match-case = no, a PCRE regex matches UTF-8
+       characters. If the value has a byte that is not part of a
+       UTF-8 character, the match stops with an error. If the
+       match stops with an error (for example at a byte that is
+       not UTF-8, or at the match limit of PCRE2), the script
+       cannot decide: the script stops as with return, and the
+       answer fails as an answer with a malformed list. Also a
+       backend error fails, and the application, the scripts and
+       the modules after it refuse the answer. This applies to if
+       and eval. In script interim, the module itself then
+       processes the refused answer, as without the script. For
+       example, the limit module counts it as a failed login.
      * attribute !~ regex
        No exact match.
      * defined ( attribute )
