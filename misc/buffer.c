@@ -343,30 +343,6 @@ struct buffer *buffer_printf(struct buffer *b, char *format, ...)
     return b;
 }
 
-struct buffer *buffer_truncate(struct buffer *b, size_t o)
-{
-    struct buffer *last = NULL;
-    struct buffer *first = b;
-    Debug((DEBUG_BUFFER, "buffer_truncate(%p, %d)\n", b, (int) o));
-    while (o > 0 && b && b->length - b->offset <= o) {
-	o -= b->length - b->offset;
-	last = b;
-	b = b->next;
-    }
-    if (b) {
-	b->length = b->offset + o;
-	b->next = buffer_free(b->next);
-	if (b->length == b->offset) {
-	    if (last)
-		last->next = buffer_free(last->next);
-	    else
-		first = buffer_free(first);
-	}
-    }
-
-    return first;
-}
-
 void buffer_destroy(void)
 {
     while (freelist) {

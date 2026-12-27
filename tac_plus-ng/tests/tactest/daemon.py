@@ -35,10 +35,10 @@ master's process group with setsid(), so killpg() can't reach them.
 import contextlib
 import ctypes
 import errno
+import fcntl
 import functools
 import glob
 import os
-import random
 import re
 import select
 import shutil
@@ -50,13 +50,15 @@ import sys
 import tempfile
 import time
 
-from . import config, radius
+from . import config, portspace, radius
 from .tacacs import Closed, Connection, ProtocolError
 
-EX_TEMPFAIL = 75        # spawnd: failed to bind any listener
-START_ATTEMPTS = 3
+EX_TEMPFAIL = 75        # spawnd at its start: a listener without "bind retry delay" did not bind
 READY_TIMEOUT = 30.0
 STOP_TIMEOUT = 5.0
+# cpu_bound_connection(): a long wait for a reply, and a bound for the CPU time of the daemon in its place
+REPLY_TIMEOUT = 60.0
+CPU_BUDGET = 5.0
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TESTS = os.path.dirname(HERE)
@@ -98,6 +100,9 @@ def binary(program="tac_plus-ng"):
 
 
 SUPPRESSIONS = os.path.join(TESTS, "ubsan.supp")
+# descendants() leaves out llvm-symbolizer: a sanitizer runtime starts it as a child of a process that matches a
+# suppression or writes a report, and it lives as long as that process. The name is the same for llvm-symbolizer-<N>.
+SYMBOLIZER = "llvm-symbolizer"
 
 
 def symbolizer():
@@ -180,102 +185,59 @@ def scratch_dir(name):
 
 # --- ports -------------------------------------------------------------------
 
-EPHEMERAL = "/proc/sys/net/ipv4/ip_local_port_range"
-UNPRIVILEGED = "/proc/sys/net/ipv4/ip_unprivileged_port_start"
-EPHEMERAL_SYSCTL = {"freebsd": ("net.inet.ip.portrange.first", "net.inet.ip.portrange.last"),
-                    "darwin": ("net.inet.ip.portrange.first", "net.inet.ip.portrange.last"),
-                    "openbsd": ("net.inet.ip.portfirst", "net.inet.ip.portlast")}
-FALLBACK_PORTS = range(2000, 10000)     # only when sysctl fails: below the ephemeral ranges of FreeBSD and macOS
+@functools.cache
+def candidate_ports():
+    """The port numbers of the run, in the order in which the run counter gives them (portspace.RANGES)."""
+    text = os.environ.get(portspace.RANGES)
+    if not text:
+        raise DaemonError("%s is unset (%s)" % (portspace.RANGES, portspace.describe()))
+    return tuple(port for part in text.split(",") for first, last in [map(int, part.split("-"))]
+                 for port in range(first, last + 1))
 
 
-def ephemeral_range():
-    """(first, last) of the ports that bind(0) and connect() take, or None if the kernel does not tell."""
-    try:
-        with open(EPHEMERAL) as f:
-            return tuple(map(int, f.read().split()))
-    except FileNotFoundError:
-        pass
-    names = EPHEMERAL_SYSCTL.get(re.sub(r"\d+$", "", sys.platform))
-    if names is None:
-        return None
-    try:
-        out = subprocess.run(["sysctl", "-n", *names], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             check=True, text=True).stdout
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        return None
-    return tuple(map(int, out.split()))
+class PortCounter:
+    """Gives each port number of the run at most once: the size of the run's counter file is the next index."""
 
-
-def port_block():
-    """The test ports of this process: its xdist worker's share of the ports outside the ephemeral range.
-
-    The clients and daemons of all workers get their bind(0) and connect() ports from the ephemeral
-    range, so a port from there can be taken between the pick and the bind of spawnd.
-    """
-    ephemeral = ephemeral_range()
-    if ephemeral is None:
-        ports = list(FALLBACK_PORTS)
-    else:
-        first, last = sorted(ephemeral)     # FreeBSD keeps first > last as written
-        try:
-            with open(UNPRIVILEGED) as f:
-                low = max(1024, int(f.read()))
-        except FileNotFoundError:   # Linux before 4.11, and the BSDs (1024 by default)
-            low = 1024
-        # not 65535: ldap3 2.9 refuses it (check_port() takes range(0, 65535))
-        ports = [*range(low, first), *range(max(low, last + 1), 65535)]
-        if not ports:
-            raise DaemonError("no ports for the tests outside the ephemeral range %d-%d" % (first, last))
-    block = os.environ.get("TACTEST_PORT_BLOCK")     # conftest.py sets it from the xdist controller
-    if block is None:
-        if "PYTEST_XDIST_WORKER" in os.environ:
-            raise DaemonError("xdist worker without TACTEST_PORT_BLOCK: conftest.py of %s did not run" % TESTS)
-        return ports
-    index, count = int(block), int(os.environ["PYTEST_XDIST_WORKER_COUNT"])
-    if not 0 <= index < count:
-        raise DaemonError("port block %d of %d" % (index, count))
-    size = len(ports) // count
-    if not size:
-        raise DaemonError("%d ports for the tests do not give %d port blocks" % (len(ports), count))
-    return ports[index * size:(index + 1) * size]
-
-
-class PortAllocator:
-    """Gives the ports of a block in turn, from a random start, and skips a port that a trial bind finds in use."""
-
-    def __init__(self, ports):
-        self.ports = ports
-        self.next = random.randrange(len(ports))   # other test runs on the host start elsewhere
-
-    def take(self, address, kind, exclude=()):
+    def take(self, address, kind):
+        ports = candidate_ports()
         family = socket.AF_INET6 if ":" in address else socket.AF_INET
-        for _ in range(len(self.ports)):
-            port = self.ports[self.next]
-            self.next = (self.next + 1) % len(self.ports)
-            if port in exclude:
-                continue
+        while True:
+            index = self.next_index()
+            if index >= len(ports):
+                raise DaemonError("the run took all %d port numbers (%s)" % (len(ports), portspace.describe()))
             with socket.socket(family, kind) as s:
                 try:
-                    s.bind((address, port))
-                except OSError as e:
+                    s.bind((address, ports[index]))
+                except OSError as e:    # host mode: a service of the host has it
                     if e.errno not in (errno.EADDRINUSE, errno.EACCES):
                         raise
                     continue
-            return port
-        raise DaemonError("all %d ports of the port block are in use on %s" % (len(self.ports), address))
+            return ports[index]
+
+    @staticmethod
+    def next_index():
+        path = os.environ.get(portspace.COUNTER)
+        if not path:
+            raise DaemonError("%s is unset (%s)" % (portspace.COUNTER, portspace.describe()))
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND)     # no O_CREAT: a new file would give the numbers again
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            index = os.fstat(fd).st_size
+            os.write(fd, b".")
+        finally:
+            os.close(fd)
+        return index
 
 
-@functools.cache
-def _allocator():
-    return PortAllocator(port_block())
+_counter = PortCounter()
 
 
-def free_port(address, exclude=()):
-    return _allocator().take(address, socket.SOCK_STREAM, exclude)
+def free_port(address):
+    return _counter.take(address, socket.SOCK_STREAM)
 
 
-def free_udp_port(address, exclude=()):
-    return _allocator().take(address, socket.SOCK_DGRAM, exclude)
+def free_udp_port(address):
+    return _counter.take(address, socket.SOCK_DGRAM)
 
 
 def bind_shared(sock, address, port=0, options=(socket.SO_REUSEADDR,)):
@@ -464,6 +426,30 @@ def proc_stat(pid):
     return fields[0], int(fields[1]), int(fields[19]), int(fields[3])
 
 
+def proc_name(pid):
+    """The name of the program of pid (comm in /proc/<pid>/stat, 15 characters at most), or None if pid is gone."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            data = f.read()
+    except OSError:
+        return None
+    return data[data.index("(") + 1:data.rindex(")")]
+
+
+PF_EXITING = 0x4    # include/linux/sched.h
+
+
+def exiting(pid):
+    """True if pid is gone, a zombie, or has started to exit (PF_EXITING in /proc/<pid>/stat)."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            data = f.read()
+    except OSError:
+        return True
+    fields = data[data.rindex(")") + 2:].split()
+    return fields[0] in ("Z", "X") or int(fields[6]) & PF_EXITING != 0
+
+
 def process_title(pid):
     """The process title (/proc/<pid>/cmdline): b"" after the end of the process."""
     try:
@@ -571,13 +557,21 @@ def tcp_fds(pid):
     out = []
     try:
         fds = os.listdir("/proc/%d/fd" % pid)
-    except OSError:
+    except FileNotFoundError:   # pid is gone
         return out
+    except PermissionError:     # not dumpable, or exiting: the kernel hides the fds once exit freed the memory
+        if exiting(pid):
+            return out
+        raise
     for fd in fds:
         try:
             target = os.readlink("/proc/%d/fd/%s" % (pid, fd))
-        except OSError:
+        except FileNotFoundError:   # the fd closed after the list
             continue
+        except PermissionError:     # as above, after the list
+            if exiting(pid):
+                return []
+            raise
         if target.startswith("socket:[") and target[8:-1] in table:
             out.append(table[target[8:-1]])
     return out
@@ -733,24 +727,41 @@ def unix_diag_missing():
 def socket_inodes(pid):
     """Inodes of the sockets among the open fds of pid."""
     out = set()
-    for fd in os.listdir("/proc/%d/fd" % pid):
+    try:
+        fds = os.listdir("/proc/%d/fd" % pid)
+    except FileNotFoundError:   # pid is gone
+        return out
+    except PermissionError:     # as in tcp_fds()
+        if exiting(pid):
+            return out
+        raise
+    for fd in fds:
         try:
             target = os.readlink("/proc/%d/fd/%s" % (pid, fd))
-        except OSError:
+        except FileNotFoundError:   # the fd closed after the list
             continue
+        except PermissionError:     # not dumpable, or exiting (see tcp_fds())
+            if exiting(pid):
+                return set()
+            raise
         if target.startswith("socket:["):
             out.add(int(target[8:-1]))
     return out
 
 
-def spawnd_queue(master, worker):
-    """Bytes that spawnd (the master) sent to worker and the worker did not read yet (Linux)."""
+def spawnd_socket(master, worker):
+    """(inode, receive queue) of the Unix socket of worker to spawnd (the master) (Linux)."""
     peers = socket_inodes(master)
     for inode in socket_inodes(worker):
         found = unix_socket(inode)
         if found and found[0] in peers:
-            return found[1]
+            return inode, found[1]
     raise DaemonError("worker %d has no Unix socket to spawnd %d" % (worker, master))
+
+
+def spawnd_queue(master, worker):
+    """Bytes that spawnd (the master) sent to worker and the worker did not read yet (Linux)."""
+    return spawnd_socket(master, worker)[1]
 
 
 def connections(pid):
@@ -811,6 +822,53 @@ def cpu_seconds(pid):
     return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
 
+def cpu_ns(pid):
+    """The CPU time of a process in nanoseconds, from /proc/<pid>/schedstat (Linux); cpu_seconds() counts 10 ms ticks."""
+    with open("/proc/%d/schedstat" % pid) as f:
+        return int(f.read().split()[0])
+
+
+def tree_cpu(d):
+    """{(pid, start time): utime + stime in clock ticks} of the master of d and its descendants, zombies too (Linux)."""
+    out = {}
+    # the master is a child of this process that is not waited for: its PID stays its own
+    for pid, start in {d.pid: None, **d.descendants(zombies=True)}.items():
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue        # the process exited after descendants() saw it
+        if start is None or int(fields[19]) == start:      # not another process with the PID
+            out[pid, start] = int(fields[11]) + int(fields[12])
+    return out
+
+
+@contextlib.contextmanager
+def cpu_bound_connection(d, budget=CPU_BUDGET, timeout=REPLY_TIMEOUT, **kw):
+    """A connection to d with a long wait (timeout s) for a reply, and a bound for the CPU time of the daemon.
+
+    Under load, a reply takes much longer than the CPU time it needs. While the connection is open, the master, the
+    workers and their back-ends must use less than budget s of CPU time, and neither the master nor a worker may exit.
+    Off Linux, with no CPU times, the wait for the reply is the bound: budget s.
+    """
+    if not LINUX:
+        with d.connect(timeout=budget, **kw) as c:
+            yield c
+        return
+    workers, before = d.workers(), tree_cpu(d)
+    with d.connect(timeout=timeout, **kw) as c:
+        yield c
+        after, now = tree_cpu(d), d.workers()
+    if d.proc.poll() is not None:
+        raise AssertionError("%s exited with code %s" % (d.program, d.proc.returncode))
+    if not workers.items() <= now.items():
+        raise AssertionError("a worker exited: %s, then %s" % (sorted(workers), sorted(now)))
+    # limit: a process that exits while the connection is open is not counted
+    used = sum(t - before.get(key, 0) for key, t in after.items()) / os.sysconf("SC_CLK_TCK")
+    if used >= budget:
+        raise AssertionError("the daemon and its back-ends used %.2f s of CPU time, the limit is %.1f s" % (used, budget))
+
+
 def alive(pid, starttime=None):
     """True unless the process is gone, a zombie, or a recycled PID."""
     st = proc_stat(pid)
@@ -824,7 +882,8 @@ def alive(pid, starttime=None):
 class Daemon:
     def __init__(self, body="", name="daemon", key=config.KEY, address="127.0.0.1",
                  spawnd="", top="", template=config.BASE, suppressions=SUPPRESSIONS, udp=False, listen=None,
-                 program="tac_plus-ng", debug=None, inherit=None, pass_fds=(), env=None, preexec_fn=None):
+                 program="tac_plus-ng", debug=None, inherit=None, pass_fds=(), env=None, preexec_fn=None,
+                 coredump=True, stdin=subprocess.DEVNULL):
         """program: the daemon in sbin, tac_plus-ng or tac_plus (with template=config.TAC_PLUS).
 
         udp: also listen for RADIUS on a UDP port (udp_port) of the same address.
@@ -842,6 +901,11 @@ class Daemon:
         pass_fds: more fds that spawnd gets open, as from a shell redirect or a service manager.
 
         env: more environment variables for spawnd; preexec_fn: runs in the child before spawnd starts.
+
+        stdin: the standard input of spawnd, e.g. a listening socket as from inetd.
+
+        coredump: add "coredump directory" (the scratch directory), which keeps spawnd and the workers dumpable.
+        The crash detectors and many tests read /proc/<pid>/fd, which a process that is not dumpable hides.
         """
         self.body, self.key, self.address = body, key, address
         self.debug = debug
@@ -851,19 +915,22 @@ class Daemon:
         self.pass_fds = tuple(pass_fds)
         self.env = dict(env or {})
         self.preexec_fn = preexec_fn
+        self.stdin = stdin
         self.listen = dict(listen or {})
         self.ports = {}
         self.suppressions = suppressions
         self.spawnd, self.top, self.template = spawnd, top, template
         self.program = program
+        self.coredump = coredump
         self.generation = 0
         self.tmp = scratch_dir(name)
         self.cfg = os.path.join(self.tmp, program + ".cfg")
         self.stderr_path = os.path.join(self.tmp, "stderr.log")
         self.proc = None
         self.port = None
-        self.exit_codes = []        # of failed start attempts
+        self.exit_code = None       # of a start that ended before spawnd accepted connections
         self.seen = {}              # pid -> starttime of every descendant ever seen
+        self.stopped = False        # stop() ended all processes: a later stop() kills nothing (the PIDs can be reused)
 
     # configuration
 
@@ -873,8 +940,11 @@ class Daemon:
             spawnd += "\tlisten { address = %s port = %d protocol = UDP }\n" % (self.address, self.udp_port)
         for name, options in self.listen.items():
             spawnd += "\tlisten { address = %s port = %d %s }\n" % (self.address, self.ports[name], options)
-        return config.render(self.template, tmp=self.tmp, address=self.address, port=self.port, key=self.key,
+        text = config.render(self.template, tmp=self.tmp, address=self.address, port=self.port, key=self.key,
                              generation=self.generation, spawnd=spawnd, top=self.top, body=self.body)
+        if self.coredump:   # before the "id = " sections: a process stops to read after its own section
+            text = 'coredump directory = "%s"\n' % self.tmp + text
+        return text
 
     def write_config(self):
         tmp = self.cfg + ".new"
@@ -909,48 +979,40 @@ class Daemon:
     def pid(self):
         return self.proc.pid
 
-    def start(self, ports=()):
+    def start(self, may_exit=False):
         """Start the master and wait until it accepts connections.
 
-        A listener that can't bind makes spawnd exit with EX_TEMPFAIL; that
-        is the race "port taken between picking and binding", so retry on a
-        fresh port. Any other early exit is a failure.
+        An exit before that is a failure, unless may_exit: then start()
+        returns, and the test checks exit_code.
         """
-        ports = list(ports)
-        for _ in range(START_ATTEMPTS):
-            self.port = ports.pop(0) if ports else free_port(self.address)
-            taken = {self.port}     # the allocator can come back to a port of this start before spawnd binds it
-            if self.udp:
-                self.udp_port = self.inherit.getsockname()[1] if self.inherit else free_udp_port(self.address, taken)
-                taken.add(self.udp_port)
-            for name, options in self.listen.items():
-                udp = re.search(r"protocol\s*=\s*udp", options, re.I)
-                self.ports[name] = (free_udp_port if udp else free_port)(self.address, taken)
-                taken.add(self.ports[name])
-            self.write_config()
-            stderr = open(self.stderr_path, "ab")
-            argv = [binary(self.program)]
-            debug = self.debug or os.environ.get("TACTEST_DEBUG")
-            if debug:
-                argv += ["-d", str(debug), "-D"]
-            env = sanitizer_env(self.tmp, self.suppressions)
-            env.update(self.env)
-            fds = self.pass_fds
-            if self.inherit:
-                fds += (self.inherit.fileno(),)
-                env["SPAWND_LISTEN_FDS"] = str(self.inherit.fileno())
-            self.proc = subprocess.Popen(argv + ["-f", self.cfg], stderr=stderr, stdout=stderr,
-                                         stdin=subprocess.DEVNULL, pass_fds=fds, env=env,
-                                         preexec_fn=self.preexec_fn)
-            stderr.close()
-            code = self._wait_ready()
-            if code is None:
-                return self
-            self.exit_codes.append(code)
-            if code != EX_TEMPFAIL:
-                break
-        raise DaemonError("%s exited with code %s during startup (attempts: %s)\n%s"
-                          % (self.program, self.exit_codes[-1], self.exit_codes, self.stderr_tail()))
+        self.port = free_port(self.address)
+        if self.udp:
+            self.udp_port = self.inherit.getsockname()[1] if self.inherit else free_udp_port(self.address)
+        for name, options in self.listen.items():
+            udp = re.search(r"protocol\s*=\s*udp", options, re.I)
+            self.ports[name] = (free_udp_port if udp else free_port)(self.address)
+        self.write_config()
+        stderr = open(self.stderr_path, "ab")
+        argv = [binary(self.program)]
+        debug = self.debug or os.environ.get("TACTEST_DEBUG")
+        if debug:
+            argv += ["-d", str(debug), "-D"]
+        env = sanitizer_env(self.tmp, self.suppressions)
+        env.update(self.env)
+        fds = self.pass_fds
+        if self.inherit:
+            fds += (self.inherit.fileno(),)
+            env["SPAWND_LISTEN_FDS"] = str(self.inherit.fileno())
+        self.stopped = False
+        self.proc = subprocess.Popen(argv + ["-f", self.cfg], stderr=stderr, stdout=stderr,
+                                     stdin=self.stdin, pass_fds=fds, env=env,
+                                     preexec_fn=self.preexec_fn)
+        stderr.close()
+        self.exit_code = self._wait_ready()
+        if self.exit_code is None or may_exit:
+            return self
+        raise DaemonError("%s exited with code %s during startup\n%s"
+                          % (self.program, self.exit_code, self.stderr_tail()))
 
     def _wait_ready(self):
         deadline = time.monotonic() + READY_TIMEOUT
@@ -976,14 +1038,18 @@ class Daemon:
     def _listening(self):
         # not just "something accepts on the port": the port may belong to someone else
         if LINUX:
-            return (self.port, TCP_LISTEN) in tcp_fds(self.pid)
-        try:
-            if (self.address, self.port) not in listen_addresses(self.pid):
-                return False
-        except subprocess.CalledProcessError:
-            if self.proc.poll() is not None:
-                return False    # spawnd exited: _wait_ready() takes its exit code
-            raise
+            try:
+                return (self.port, TCP_LISTEN) in tcp_fds(self.pid)
+            except PermissionError:     # coredump=False: spawnd is not dumpable; connect as on other systems
+                pass
+        else:
+            try:
+                if (self.address, self.port) not in listen_addresses(self.pid):
+                    return False
+            except subprocess.CalledProcessError:
+                if self.proc.poll() is not None:
+                    return False    # spawnd exited: _wait_ready() takes its exit code
+                raise
         # spawnd binds before it listens, and OpenBSD fstat shows no difference: connect too
         with socket.socket(socket.AF_INET6 if ":" in self.address else socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(1)
@@ -1085,8 +1151,8 @@ class Daemon:
 
     # processes
 
-    def descendants(self):
-        """{pid: starttime} of all live descendants of the master (Linux only)."""
+    def descendants(self, zombies=False):
+        """{pid: starttime} of all live descendants of the master, with zombies: also those that exited (Linux only)."""
         if not LINUX or self.proc is None:
             return {}
         # without children files, one look at every process serves the whole tree
@@ -1096,10 +1162,10 @@ class Daemon:
             for pid, (state, _, start, _) in children(todo.pop(), procs).items():
                 if pid not in seen:
                     seen.add(pid)
-                    if state not in ("Z", "X"):
+                    if state != "X" and (zombies or state != "Z"):
                         out[pid] = start
                     todo.append(pid)
-        return out
+        return {pid: start for pid, start in out.items() if proc_name(pid) != SYMBOLIZER}   # None (gone) stays
 
     def workers(self):
         """{pid: starttime} of the master's live children running the daemon program.
@@ -1109,16 +1175,9 @@ class Daemon:
         """
         if not LINUX or self.proc is None:
             return {}
-        exe = os.path.realpath(binary(self.program))
-        out = {}
-        for pid, st in children(self.pid).items():
-            if st[0] not in ("Z", "X"):
-                try:
-                    if os.path.realpath("/proc/%d/exe" % pid) == exe:
-                        out[pid] = st[2]
-                except OSError:
-                    pass
-        return out
+        # the process name, not /proc/<pid>/exe: a process that is not dumpable gives no access to its exe link
+        name = os.path.basename(binary(self.program))[:15]     # spawnd execs this path, a link too
+        return {pid: st[2] for pid, st in children(self.pid).items() if st[0] not in ("Z", "X") and proc_name(pid) == name}
 
     def users(self, pid=None):
         """The users that spawnd, or the worker pid, counts: "N connections" of the process title (Linux).
@@ -1158,9 +1217,9 @@ class Daemon:
         id after they were reparented away from the master.
         """
         problems = []
-        if self.proc is not None:
-            self.snapshot()
+        if self.proc is not None and not self.stopped:
             if self.proc.poll() is None:
+                self.snapshot()     # not after the reap: the PID of a reaped master can belong to another process
                 self.proc.terminate()
                 try:
                     self.proc.wait(STOP_TIMEOUT)
@@ -1189,6 +1248,7 @@ class Daemon:
                     select.select([], [], [], 0.02)
             if left:
                 problems.append("processes survived SIGKILL: %s" % [p for p, _ in left])
+            self.stopped = not left
         if remove:
             self.remove()
         return problems

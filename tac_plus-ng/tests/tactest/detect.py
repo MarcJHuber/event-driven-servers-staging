@@ -151,16 +151,15 @@ class Baseline:
         return out
 
     def hang(self):
-        """A fresh login of the user every configuration has (config.BASE).
+        """A fresh authorization request of the user every configuration has (config.BASE).
 
-        A successful login, because a failed one is answered only after
-        the daemon's failure delay of a second or more.
+        Not a login: a failed login is answered only after the daemon's failure delay of a second or more.
         """
         if self.daemon.proc.poll() is not None:
             return []
         try:
             with self.daemon.connect(timeout=PROBE_TIMEOUT) as c:
-                c.pap("tactest-generation-%d" % self.daemon.generation, "tactest")
+                c.author("tactest-generation-%d" % self.daemon.generation, ["service=shell", "cmd="])
         except TimeoutError:
             return ["worker hung: no reply to a fresh request within %.0f s" % PROBE_TIMEOUT]
         except Closed:

@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 1749922f19e0cbe37550f1b10f6db818946cf311 $
+   $Id: c89d70386f5bffeaca5c031097a558f2bfdcd64c $
      __________________________________________________________
 
    Table of Contents
@@ -331,10 +331,16 @@ id = spawnd {
 }
 
    spawnd then changes the user and the group of each worker, and
-   removes the supplementary groups. If a change fails, it logs an
-   error and starts the worker anyway. A worker reads the
-   configuration file, writes the log files and starts the MAVIS
-   back-ends as that user. Thus that user must be able to read the
+   removes the supplementary groups. If a change fails, the worker
+   logs an error and ends before it starts. If this occurs before
+   a worker has read the configuration, spawnd also ends. If
+   spawnd does not run as root, and the first change fails because
+   it has no permission or because its user namespace does not map
+   the id (EPERM or EINVAL), the workers start with the user, the
+   group and the supplementary groups of spawnd. The spawnd
+   documentation has the details. A worker reads the configuration
+   file, writes the log files and starts the MAVIS back-ends as
+   that user. Thus that user must be able to read the
    configuration file and the files that it includes, and to write
    to the log directories. The configuration file holds keys and
    passwords: give it the owner root, the group of the workers and
@@ -379,7 +385,14 @@ LimitCORE=0
    kernel writes to a file. Core files can hold keys and
    passwords. A kernel.core_pattern that sends cores to a program
    (for example systemd-coredump) has its own settings. Do not use
-   it together with coredump directory.
+   it together with coredump directory. The limit also applies to
+   the MAVIS back-ends and to the other programs that the daemon
+   starts. Without coredump directory, the daemon processes are
+   not dumpable (see "Process-specific options"), but the programs
+   that they start are. To limit debugger access to all processes,
+   set kernel.yama.ptrace_scope to 1 or more. The kernel can write
+   memory pages of the daemon to swap space: encrypt the swap
+   space or turn it off.
      __________________________________________________________
 
 3.4. Event mechanism selection
@@ -823,6 +836,25 @@ device router.example.com {
        with LimitCORE=infinity in a systemd unit. The kernel
        settings for core files also apply (for example
        kernel.core_pattern on Linux).
+       The memory of the daemon processes holds passwords and
+       keys. On Linux, without coredump directory, the master
+       process (spawnd), the workers and a daemon in single
+       process mode clear their dumpable flag
+       (prctl(PR_SET_DUMPABLE)) after they read the configuration.
+       Then the kernel writes no core file for them, and other
+       processes of the same user cannot read their memory (for
+       example /proc/pid/mem) or attach a debugger. Only a process
+       with CAP_SYS_PTRACE can do this. Thus the debugger
+       backtrace that the daemon starts after a crash also needs
+       CAP_SYS_PTRACE. With coredump directory, the processes keep
+       the dumpable flag that the kernel set. spawnd reads the
+       option from its own section, the workers from the id =
+       tac_plus-ng section. Put the option at the top level of the
+       configuration file, before the id sections, to set it for
+       all processes. A program that the daemon starts with exec
+       (a MAVIS back-end, a log command) gets the flag from the
+       kernel again: it is dumpable. On other systems, the daemon
+       does not change the flag.
      __________________________________________________________
 
 4.2.1.4. Railroad Diagrams
@@ -982,6 +1014,16 @@ syslog filter = 46 # 2 + 4 + 8 + 32
    Please note that filtering actual error messages is not
    supported.
 
+   The syslog messages and the debug output escape the text as the
+   log formats do: a control character becomes a backslash and
+   three octal digits (for example, \012 for a line feed), and a
+   backslash becomes two backslashes. Thus a line feed in a user
+   name does not start a new line. The TACACS+ packet dump of the
+   debug output and the EAP identity warning use C escapes, for
+   example \n for a line feed. The RADIUS packet dump uses the
+   escapes of the log formats. The color sequences of the debug
+   output to a terminal stay.
+
    Log destinations may contain strftime(3)-style character
    sequences, e.g.:
       destination = /var/log/tac_plus/%Y/%m/%d.auth
@@ -1064,6 +1106,8 @@ syslog filter = 46 # 2 + 4 + 8 + 32
    ${config-file} Configuration file name
    ${config-line} Configuration file line number
    ${context} Context variable (set via context = ...)
+   ${correlation-id} An uniquely created ID for accounting logs,
+   requires single-connect in most cases.
    ${vrf} Name of the current socket IPv4 vrf, supported on Linux
    (requires sysctl net.ipv4.tcp_l3mdev_accept=1) and possibly
    OpenBSD.
@@ -1471,6 +1515,10 @@ Password: myusername mypassword
 #
        enable [ level ] = login needs to be set in the users'
        profile for this option to take effect.
+       The daemon asks for this line one time, also when MAVIS
+       checks the password. The device script, a rewrite user and
+       the user lookup use the user name of the line. A line
+       without a user name fails.
        Default: augmented-enable = deny
        augmented-enable will only take effect if the NAS tries to
        authenticate a username matching the regex
@@ -1574,11 +1622,11 @@ login backend = mavis chalresp noecho
        current user retains its groups, profile and cached login
        password. When the session realm has no cache period, an
        MSCH reply also keeps the user of the INFO reply, with its
-       groups, profile and account validity dates. But without a
-       cache period, the attributes of the MSCH reply replace the
-       attributes of the INFO reply. Thus, when the MSCH reply has
-       no MEMBEROF, a memberof condition does not find the
-       directory groups of the INFO reply. A child realm takes a
+       groups, profile and account validity dates. In both cases,
+       the user also keeps the attributes of the INFO reply, for
+       example MEMBEROF. The attributes of the MSCH reply do not
+       replace them. A CHAP reply and an MFA reply also do not
+       replace the attributes of the user. A child realm takes a
        mavis cache timeout from 0 to 10 as no cache period. In
        both cases, the daemon checks the account validity dates in
        the final reply for a user from MAVIS.
@@ -1592,9 +1640,53 @@ login backend = mavis chalresp noecho
        Cache MAVIS authentication data for s seconds. If s is set
        to a value smaller than 11, the dynamic user object is
        valid for the current TACACS+ session only. Default is 120
-       seconds.
+       seconds. By default, the daemon does not keep the password
+       of a user from a back-end that sends PASSWORD_ONESHOT: each
+       password login of that user goes to the back-end. In the
+       cache period, an empty password at an ASCII login then does
+       not start the password change dialog for that user. mavis
+       authcache changes this. ldapmavis-mt,
+       mavis_tacplus-ng_ldap.pl, mavis_tacplus_ldap.pl,
+       mavis_tacplus_ads.pl, mavis_ldap_authonly.pl,
+       mavis_tacplus_ldap.py, pammavis, pammavis-mt,
+       mavis_tacplus_passwd.pl, mavis_tacplus_shadow.pl,
+       mavis_tacplus_opie.pl, mavis_tacplus_sms.pl, radmavis,
+       radmavis-mt and mavis_tacplus_radius.pl send it.
      * mavis noauthcache
        Disables password caching for MAVIS modules.
+     * mavis authcache
+       The daemon keeps the password of a MAVIS login for mavis
+       cache timeout, also when the AUTH or CHPW answer has
+       PASSWORD_ONESHOT. This applies to a user from the back-end
+       (user backend = mavis), not to a static user with password
+       login = mavis. In the cache period, a login of that user of
+       the same type (PAP or ASCII login) with the same password
+       then sends no AUTH request to the back-end, and a wrong
+       password fails without an AUTH request. A second factor
+       (mfa) still goes to the back-end. In the cache period, an
+       empty password at an ASCII login starts the password change
+       dialog (with login backend = mavis chpass). mavis authcache
+       does not apply to an INFO answer. Thus, for a user from an
+       INFO answer with PASSWORD_ONESHOT, an empty password does
+       not start the password change dialog. Without mavis
+       authcache (the default), the daemon keeps no password from
+       an answer with PASSWORD_ONESHOT. A child realm uses the
+       setting of its parent realm, unless it has mavis authcache
+       or mavis noauthcache. If a realm has the two keywords, the
+       last one applies.
+       The daemon still keeps no password for a challenge/response
+       login, for a password that must change, and while a
+       password change is pending. A challenge answer with
+       PASSWORD_ONESHOT and without a challenge text is a
+       challenge/response login too.
+
+       Note One-time passwords
+
+
+   Do not use mavis authcache with one-time passwords (for example
+   OPIE, SMS or RADIUS tokens). A code then logs in again during
+   the cache period. A password change, a lock or a removal of the
+   user in the back-end applies only after the cache period.
      * mavis user filter = acl
        Query MAVIS user back-end only if acl matches. The daemon
        uses the filter of the session realm, also when the module
@@ -2175,12 +2267,21 @@ id = spawnd {
 
      * haproxy auto-detect = ( yes | no )
        Enable HAProxy protocol v2 auto-detection. Defaults to no.
+       The setting of the device that the peer address selects
+       applies. For a peer of no device, the setting of the realm
+       applies.
 
    In spawnd listen context,
 
      * haproxy = ( yes | no )
-       will will tell tac_plus-ng to auto-detect that a connection
-       is proxied via HAProxy protocol 2.
+       will tell tac_plus-ng that the connections come through a
+       proxy with HAProxy protocol 2.
+       tac_plus-ng takes the source address in the header from
+       each peer of this listener. This address selects the
+       device, its key, and the device address in the logs. Make
+       sure that only the proxy can connect to this listener, for
+       example with a firewall rule or a listen address that only
+       the proxy can reach.
        A suitable HAProxy configuration could look similar to:
 frontend tacplus
     bind *:49
@@ -2268,15 +2369,18 @@ id = spawnd {
    the user enters out of the cache, but not a password in the
    profile of an answer. Then also a login with an empty password
    does not start the password change dialog for a cached user.
-   The tacinfo_cache module keeps the successful INFO answers on
-   disk. With the default hash, it also writes a successful AUTH
-   answer to the file that INFO reads. When the module sees an
-   INFO or AUTH answer that asks the user to change the password,
-   it removes that file. A password change does not remove these
-   answers. A mavis cache timeout does not apply to them, but the
-   user cache timeout of the module does (default: 120 seconds).
-   Do not put a password into the profile of an INFO or AUTH
-   answer.
+   mavis authcache keeps the password also when the AUTH or CHPW
+   answer has PASSWORD_ONESHOT. Then, after a password change in
+   the back-end, the old password can log in until the cache entry
+   expires. The tacinfo_cache module keeps the successful INFO
+   answers on disk. With the default hash, it also writes a
+   successful AUTH answer to the file that INFO reads. When the
+   module sees an INFO or AUTH answer that asks the user to change
+   the password, it removes that file. A password change does not
+   remove these answers. A mavis cache timeout does not apply to
+   them, but the user cache timeout of the module does (default:
+   120 seconds). Do not put a password into the profile of an INFO
+   or AUTH answer.
      __________________________________________________________
 
 4.10. Railroad Diagrams
@@ -4568,7 +4672,9 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
    Note for an upgrade: in earlier versions, tacinfo_cache kept a
    user answer with no time limit. A RADIUS set-up that uses the
    kept AUTH answer for later authorizations must now set user
-   cache timeout = none in the module.
+   cache timeout = none in the module. Without this setting, the
+   module logs the warning no INFO answer after the user cache
+   timeout.
      __________________________________________________________
 
 5.5.1. Sample Configuration

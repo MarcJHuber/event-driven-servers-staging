@@ -122,6 +122,7 @@ attribute			S_attr
 aaa				S_aaa
 asa				S_asa
 auth				S_auth
+authcache			S_authcache
 authenticated			S_authenticated
 authentication			S_authentication
 authentication-failures 	S_authenticationfailures
@@ -598,6 +599,7 @@ hash				S_hash
 #
 log-sequence			S_logsequence
 pid				S_pid
+correlation-id			S_correlation_id
 #
 radius				S_radius
 radius.access			S_radius_access

@@ -25,6 +25,7 @@ void h_host(struct context *ctx, char *arg)
 	reply(ctx, MSG_503_Already_logged_in);
     else {
 	strset(&ctx->vhost, arg);
+	Xfree(&ctx->uservhost);
 	reply(ctx, MSG_220_Virtual_host_set);
     }
 

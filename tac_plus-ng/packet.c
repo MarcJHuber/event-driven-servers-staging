@@ -70,6 +70,17 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 static int write_packet(struct context *, tac_pak *);
 static tac_session *new_session(struct context *, tac_pak_hdr *, rad_pak_hdr *);
 
+#define STR_TYPE(A) { A, sizeof(A) - 1}
+static str_t types[] = {
+    STR_TYPE(""),		// 0
+    STR_TYPE("authen"),		// 1, TAC_PLUS_AUTHEN
+    STR_TYPE("author"),		// 2, TAC_PLUS_AUTHOR
+    STR_TYPE("acct"),		// 3, TAC_PLUS_ACCT
+    STR_TYPE("status"),		// 4
+};
+
+#undef STR_TYPE
+
 static void md5_xor(tac_pak_hdr *hdr, char *key, int keylen)
 {
     if (key && *key) {
@@ -467,23 +478,19 @@ static int rad_send_reply(tac_session *session, u_char status)
     if ((common_data.debug | session->ctx->debug) & DEBUG_PACKET_FLAG)
 	dump_rad_pak(session, &pak->pak.rad);
 
-    if (session->authfail_delay && !(common_data.debug & DEBUG_TACTRACE_FLAG) && session->ctx->udp)
-	delay_packet(session->ctx, (tac_pak *) pak, session->authfail_delay);
-    else {
-	if (session->ctx->out) {
-	    *session->ctx->out_tail = pak;
-	    session->ctx->out_tail = &pak->next;
-	} else {
-	    session->ctx->out = pak;
-	    session->ctx->out_tail = &pak->next;
-	}
-	if (session->ctx->out_count++ >= MAXIMUM_QUEUED_PACKETS) {
-	    report(session, LOG_WARNING, ~0, "output queue full (%u packets), closing connection", session->ctx->out_count);
-	    return -1;
-	}
-
-	io_set_o(session->ctx->io, session->ctx->sock);
+    if (session->ctx->out) {
+	*session->ctx->out_tail = pak;
+	session->ctx->out_tail = &pak->next;
+    } else {
+	session->ctx->out = pak;
+	session->ctx->out_tail = &pak->next;
     }
+    if (session->ctx->out_count++ >= MAXIMUM_QUEUED_PACKETS) {
+	report(session, LOG_WARNING, ~0, "output queue full (%u packets), closing connection", session->ctx->out_count);
+	return -1;
+    }
+
+    io_set_o(session->ctx->io, session->ctx->sock);
     cleanup_session(session, 1);
     return 0;
 }
@@ -1282,6 +1289,13 @@ void tac_read(struct context *ctx, int cur)
     tac_session *session = RB_lookup_session(ctx->sessions, ctx->hdr.tac.session_id);
 
     if (session) {
+	// RFC 8907 3.5: one session is one authentication sequence, one authorization or one accounting exchange
+	if (ctx->hdr.tac.type >= TAC_PLUS_AUTHEN && ctx->hdr.tac.type <= TAC_PLUS_ACCT && session->type != &types[ctx->hdr.tac.type]) {
+	    report(session, LOG_ERR, ~0, "%s: Illegal packet type %d for %s session %.8x", ctx->device_addr_ascii.txt, (int) ctx->hdr.tac.type,
+		   session->type->txt, ntohl(ctx->hdr.tac.session_id));
+	    cleanup(ctx, cur);
+	    return;
+	}
 	// RFC 8907 4.1: a client sends odd numbers only; an even number matched while the session waited for its reply
 	if (!(ctx->hdr.tac.seq_no & 1)) {
 	    report(session, LOG_ERR, ~0, "%s: sequence number %d ends session %.8x", ctx->device_addr_ascii.txt, (int) ctx->hdr.tac.seq_no,
@@ -1545,7 +1559,7 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_
 		{.iov_base = k->key,.iov_len = k->len }
 	    };
 	    md5v(digest, MD5_LEN, iov, 4);
-	    if (!memcmp(digest, pak->authenticator, 16))
+	    if (!memcmp_const_time(digest, pak->authenticator, 16))
 		break;
 	}
 	if (!k) {
@@ -1593,7 +1607,7 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_
 		 ma_calculated, &ma_calculated_len);
 	    memcpy(message_authenticator, ma_original, 16);
 	    memcpy(pak->authenticator, authenticator_original, 16);
-	    if (!memcmp(ma_original, ma_calculated, 16)) {
+	    if (!memcmp_const_time(ma_original, ma_calculated, 16)) {
 		*message_authenticator_seen = -1;
 		if (ctx->key->warn && (ctx->key->warn <= io_now.tv_sec))
 		    report(NULL, LOG_INFO_KEY, ~0, "%s uses deprecated radius key (line %d)", ctx->device_addr_ascii.txt, ctx->key->line);
@@ -1978,17 +1992,6 @@ void tac_write(struct context *ctx, int cur)
 	cleanup(ctx, cur);
 }
 
-#define STR_TYPE(A) { A, sizeof(A) - 1}
-static str_t types[] = {
-    STR_TYPE(""),		// 0
-    STR_TYPE("authen"),		// 1, TAC_PLUS_AUTHEN
-    STR_TYPE("author"),		// 2, TAC_PLUS_AUTHOR
-    STR_TYPE("acct"),		// 3, TAC_PLUS_ACCT
-    STR_TYPE("status"),		// 4
-};
-
-#undef STR_TYPE
-
 static tac_session *new_session(struct context *ctx, tac_pak_hdr *tac_hdr, rad_pak_hdr *radhdr)
 {
     tac_session *session = mem_alloc(ctx->mem, sizeof(tac_session));
@@ -2026,8 +2029,8 @@ static tac_session *new_session(struct context *ctx, tac_pak_hdr *tac_hdr, rad_p
 	session->flag_mavis_info = 1;
 
     if (!(common_data.debug & DEBUG_TACTRACE_FLAG))
-	report(session, LOG_DEBUG, DEBUG_PACKET_FLAG, "%sNew %s session%s", common_data.font_blue, codestring[tac_hdr ? S_tacacs : S_radius].txt,
-	       common_data.font_plain);
+	report_escaped(session, LOG_DEBUG, DEBUG_PACKET_FLAG, "%sNew %s session%s", common_data.font_blue, codestring[tac_hdr ? S_tacacs : S_radius].txt,
+		       common_data.font_plain);
 
     return session;
 }

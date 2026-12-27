@@ -465,3 +465,5 @@ extern char *message[][2];
 #define MSG_HASH (message[228][ctx->lang])
 #define IDX_501_unknown_checksum_algorithm 229
 #define MSG_501_unknown_checksum_algorithm (message[229][ctx->lang])
+#define IDX_503_Login_in_progress 230
+#define MSG_503_Login_in_progress (message[230][ctx->lang])

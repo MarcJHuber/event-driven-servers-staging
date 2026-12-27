@@ -6,7 +6,8 @@ mount namespace of their own: Namespace runs this module again under
 there the PAM tests load (load_tests). In the namespace, setUpModule puts a
 directory with the service file on /etc/pam.d. The service accepts every
 password (pam_debug), and the account check reports an expired password
-(pam_debug) until a password change (pam_exec) made the flag file.
+(pam_debug) until a password change (pam_exec) made the flag file. A third
+service accepts every password until a flag file locks the account.
 
 TACTEST_REQUIRE_PAM=1 turns the skip into a failure when the namespace
 cannot be made (CI sets it, so that a skip cannot pass).
@@ -37,6 +38,9 @@ MODULE = os.path.splitext(os.path.basename(__file__))[0]
 PAM_DIR = tempfile.mkdtemp(prefix="tactest-pam-") if os.environ.get(PAMNS) else None
 CHANGED = os.path.join(PAM_DIR, "changed") if PAM_DIR else None
 CHANGED_OK = os.path.join(PAM_DIR, "changed-ok") if PAM_DIR else None
+# accepts every password until the flag file LOCKED exists
+SERVICE_LOCK = "tactest-lock"
+LOCKED = os.path.join(PAM_DIR, "locked") if PAM_DIR else None
 
 # the account check skips the expired password once the flag file exists
 SERVICE_FILE = """\
@@ -55,6 +59,9 @@ def setUpModule():
         with open(os.path.join(PAM_DIR, SERVICE_OK), "w") as f:
             f.write("auth required pam_debug.so auth=success\naccount required pam_permit.so\n"
                     f"password required pam_exec.so quiet {shutil.which('touch')} {CHANGED_OK}\n")
+        with open(os.path.join(PAM_DIR, SERVICE_LOCK), "w") as f:
+            f.write(f"auth requisite pam_exec.so quiet {shutil.which('test')} ! -e {LOCKED}\n"
+                    "auth required pam_permit.so\naccount required pam_permit.so\n")
         subprocess.run(["mount", "--bind", PAM_DIR, "/etc/pam.d"], check=True)
 
 
@@ -141,6 +148,44 @@ class ExpiredPassword(DaemonTestCase):
         self.assertFalse(os.path.exists(CHANGED))
 
 
+class LockedAccount(DaemonTestCase):
+    """The daemon keeps no password of a PAM user: after PAM locked the account, the next login fails.
+
+    The daemon keeps the user for 120 s; the logins are in that period.
+    """
+
+    namespace_runner = Namespace
+
+    CONFIG = None
+    POLICY = """
+	mavis cache timeout = 120
+	mavis module = {module} {{
+		exec = "{exe}" "{name}" "-s" "{service}"
+	}}
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	ruleset {{
+		rule {{ script {{ permit }} }}
+	}}
+"""
+
+    def test_login_after_the_lock(self):
+        for module, exe in (("external-mt", PAMMAVIS), ("external", PAMMAVIS_LEGACY)):
+            name = os.path.basename(exe)
+            if not os.path.exists(exe):
+                continue
+            with self.subTest(name):
+                if os.path.exists(LOCKED):
+                    os.unlink(LOCKED)
+                d = self.start_daemon(self.POLICY.format(module=module, exe=exe, name=name, service=SERVICE_LOCK))
+                for locked, status in ((False, "PASS"), (True, "FAIL")):
+                    if locked:
+                        open(LOCKED, "w").close()
+                    with d.connect() as c:
+                        self.assertEqual(c.pap("root", "pw").status_name, status, f"locked={locked}")
+
+
 @unittest.skipUnless(os.path.exists(PAMMAVIS_LEGACY), "the build has no pammavis")
 class LegacyRequests(unittest.TestCase):
     """pammavis with the legacy protocol, with a PAM service that accepts everything."""
@@ -193,7 +238,7 @@ class LegacyRequests(unittest.TestCase):
 
 def load_tests(loader, tests, pattern):
     """The PAM tests only in the namespace; outside it, the test that runs the selected ones there."""
-    classes = [ExpiredPassword, LegacyRequests]
+    classes = [ExpiredPassword, LockedAccount, LegacyRequests]
     if os.environ.get(PAMNS):
         return unittest.TestSuite(loader.loadTestsFromTestCase(cls) for cls in classes)
     test = Namespace("test_pam_tests_in_a_mount_namespace")

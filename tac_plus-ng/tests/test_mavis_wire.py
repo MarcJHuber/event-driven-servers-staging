@@ -17,8 +17,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from tactest import (LINUX, DaemonTestCase, Stub, Syslog, concurrently, detect, needs_loopback_net, needs_syslog,
-                     prefix, syslog_outside, tacacs)
+from tactest import (LINUX, DaemonTestCase, Stub, Syslog, concurrently, cpu_bound_connection, detect,
+                     needs_loopback_net, needs_syslog, prefix, syslog_outside, tacacs)
 from tactest.daemon import sanitizer_env, sanitizers
 import test_mavis
 from test_mavis import BACKEND, PERMIT, worker_leaks
@@ -1474,9 +1474,18 @@ class Blowfish:
 
 @needs_loopback_net
 class MalformedRemoteAnswer(DaemonTestCase):
-    """The remote module refuses a reply datagram that is not whole attribute lines, as external and external-mt do."""
+    """The remote module refuses a reply datagram that is not whole attribute lines, as external and external-mt do.
+
+    The module waits MODULE_TIMEOUT for a reply with a known serial, the client REPLY_WAIT: a reply after that wait
+    is not one that the module took at once. Under load, the first request of a daemon also waits for its worker.
+    """
 
     CONFIG = None
+    MODULE_TIMEOUT = 60
+    REPLY_WAIT = 30.0
+    # the old test required each reply within 3.5 s, and a FAIL reply has a 1 s delay without CPU time
+    CPU_BUDGET = 2.5
+    OFF_LINUX_WAIT = 3.5     # without CPU times, the wait of the old test
 
     def peer(self, last_line, result=b"ACK", first_line=b"", serial_line=None, key=None, block_end=None):
         """A MAVIS peer on UDP that answers first_line, result (None: no RESULT), TACMEMBER admins and last_line.
@@ -1525,7 +1534,7 @@ class MalformedRemoteAnswer(DaemonTestCase):
         return self.start_daemon(f"""
 	mavis module = remote {{
 		server {{ address = 127.0.0.1 port = {port} {blowfish} }}
-		timeout = 5
+		timeout = {self.MODULE_TIMEOUT}
 		tries = 1
 	}}
 """ + BACKEND + """
@@ -1536,21 +1545,28 @@ class MalformedRemoteAnswer(DaemonTestCase):
 	}
 """)
 
-    @staticmethod
-    def answer(d):
-        """The PAP status of alice and the seconds it took."""
-        with d.connect() as c:
+    def answer(self, d):
+        """The PAP status of alice, or "no reply" if the module did not take the reply before REPLY_WAIT.
+
+        The daemon must use less than CPU_BUDGET s of CPU time (cpu_bound_connection()). A reply after REPLY_WAIT
+        is "late reply" (also the FAIL of the module timeout); off Linux, after OFF_LINUX_WAIT.
+        """
+        budget = self.CPU_BUDGET if LINUX else self.OFF_LINUX_WAIT     # off Linux, budget is the wait
+        with cpu_bound_connection(d, budget=budget, timeout=self.REPLY_WAIT) as c:
             start = time.monotonic()
-            return c.pap("alice", "pw").status_name, time.monotonic() - start
+            try:
+                status = c.pap("alice", "pw").status_name
+            except TimeoutError:
+                return "no reply"
+            took = time.monotonic() - start
+        late = self.REPLY_WAIT if LINUX else self.OFF_LINUX_WAIT    # for the whole reply, not for each recv
+        return status if took < late else "late reply"
 
     def assert_answers(self, cases):
         """cases: (subtest name, daemon, status); the requests go at the same time."""
-        for (name, _, status), (got, seconds) in zip(cases, concurrently(lambda case: self.answer(case[1]), cases)):
+        for (name, _, status), got in zip(cases, concurrently(lambda case: self.answer(case[1]), cases)):
             with self.subTest(reply=name):
                 self.assertEqual(got, status)
-                # used or refused at once (a failed PAP waits 1 s); a reply without a known serial waits for the
-                # timeout (5 s)
-                self.assertLess(seconds, 3.5)
 
     def test_truncated_reply(self):
         other = b'1 "cn=other,dc=example"\n'
@@ -1647,6 +1663,60 @@ class BlowfishRequestPadding(DaemonTestCase):
             with self.subTest(user=user, length=len(bf.decrypt(data)) + 1):
                 # Blowfish.encrypt() pads with zero bytes
                 self.assertEqual(data.hex(), bf.encrypt(bf.decrypt(data)).hex())
+
+
+@needs_loopback_net
+class RemoteSocketPort(DaemonTestCase):
+    """The UDP port of the remote module is its own: another socket cannot take it and get the replies."""
+
+    CONFIG = None
+
+    def test_reply_after_another_socket_binds_the_port(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(0.2)
+        self.addCleanup(sock.close)
+        stop = threading.Event()
+        sources = []
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    data, addr = sock.recvfrom(65536)
+                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                    continue
+                sources.append(addr)
+                av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
+                av.update({b"47": b"admins", b"6": b"ACK"})
+                sock.sendto(b"".join(b"%s %s\n" % kv for kv in av.items()), addr)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(stop.set)
+        d = self.start_daemon(f"""
+	mavis module = remote {{
+		server {{ address = 127.0.0.1 port = {sock.getsockname()[1]} }}
+		timeout = 2
+		tries = 1
+	}}
+""" + BACKEND + """
+	group admins { }
+	ruleset {
+		rule admins { script { if (member == admins) { permit } } }
+	}
+""")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        # a socket with SO_REUSEADDR, as the remote module of another worker or daemon opens it
+        other = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(other.close)
+        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        with self.assertRaises(OSError):
+            other.bind(("0.0.0.0", sources[0][1]))
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(len(sources), 2)
 
 
 @needs_loopback_net

@@ -26,13 +26,12 @@ static int calculate_shape(struct context *ctx)
     return ctx->tv_shape.tv_sec > 0;
 }
 
-static void set_out(struct context *ctx, int i __attribute__((unused)))
+void set_out_d(struct context *ctx, int i __attribute__((unused)))
 {
-    Debug((DEBUG_PROC, "set_out(%d)\n", ctx->dfn));
-    if (ctx && ctx->dfn > -1) {
-	io_sched_pop(ctx->io, ctx);
+    Debug((DEBUG_PROC, "set_out_d(%d)\n", ctx->dfn));
+    io_sched_pop(ctx->io, ctx);
+    if (ctx->dfn > -1)
 	io_set_o(ctx->io, ctx->dfn);
-    }
 }
 
 void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
@@ -64,31 +63,35 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
     db = ctx->dbufi;
 
 #ifdef WITH_ZLIB
-    if (ctx->mode == 'z' && ctx->dbufi && !ctx->filename[0]) {
-	struct buffer *out, *in;
-	ctx->deflate_level = 9;
-	ctx->zstream = Xcalloc(1, sizeof(z_stream));
-	Debug((DEBUG_PROC, "deflate_level = %d\n", ctx->deflate_level));
-	if (Z_OK != deflateInit2(ctx->zstream, ctx->deflate_level, Z_DEFLATED, 15, 8, Z_DEFAULT_STRATEGY)) {
-	    deflateEnd(ctx->zstream);
-	    Xfree(&ctx->zstream);
-	    goto fatal;
+    if (ctx->mode == 'z' && !ctx->filename[0]) {
+	/* a listing: ctx->dbufi is the input, ctx->dbuf the compressed output */
+	if (ctx->dbufi && !ctx->zstream) {
+	    ctx->deflate_level = 9;
+	    ctx->zstream = Xcalloc(1, sizeof(z_stream));
+	    Debug((DEBUG_PROC, "deflate_level = %d\n", ctx->deflate_level));
+	    if (Z_OK != deflateInit2(ctx->zstream, ctx->deflate_level, Z_DEFLATED, 15, 8, Z_DEFAULT_STRATEGY)) {
+		deflateEnd(ctx->zstream);
+		Xfree(&ctx->zstream);
+		goto fatal;
+	    }
+	    ctx->zstream_inflate = 0;
+	    ctx->filesize = 0;
 	}
-	in = ctx->dbufi;
-	ctx->dbufi = NULL;
-	db = ctx->dbuf = out = buffer_get();
 
-	ctx->zstream->avail_out = out->size - out->length;
-
-	ctx->filesize = 0;
-
-	while (in) {
+	/* compress about one buffer of output for each call */
+	while (ctx->zstream && buffer_getlen(ctx->dbuf) < (size_t) bufsize) {
+	    struct buffer *out, *in;
 	    int len;
 	    int res;
 
-	    if (out->length == out->size || ctx->zstream->avail_out == 0) {
-		out = buffer_append(out, buffer_get());
-		out = out->next;
+	    while (ctx->dbufi->next && ctx->dbufi->offset == ctx->dbufi->length)
+		ctx->dbufi = buffer_free(ctx->dbufi);
+	    in = ctx->dbufi;
+
+	    for (out = ctx->dbuf; out && out->next; out = out->next);
+	    if (!out || out->length == out->size) {
+		out = buffer_get();
+		ctx->dbuf = buffer_append(ctx->dbuf, out);
 	    }
 
 	    ctx->zstream->next_in = (u_char *) in->buf + in->offset;
@@ -100,25 +103,25 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 	    res = deflate(ctx->zstream, in->next ? Z_NO_FLUSH : Z_FINISH);
 	    len = (int) ((char *) ctx->zstream->next_in - in->buf - in->offset);
 	    ctx->filesize += len;
+	    in->offset += (size_t) len;
 	    out->length = (char *) ctx->zstream->next_out - out->buf;
 	    switch (res) {
 	    case Z_OK:
 		Debug((DEBUG_PROC, "Z_OK\n"));
-		in = buffer_truncate(in, (off_t) len);
 		break;
 	    case Z_STREAM_END:
 		Debug((DEBUG_PROC, "Z_STREAM_END\n"));
-		in = buffer_free(in);
+		ctx->dbufi = buffer_free_all(ctx->dbufi);
 		deflateEnd(ctx->zstream);
 		Xfree(&ctx->zstream);
 		break;
 	    default:
-		in = buffer_free(in);
 		deflateEnd(ctx->zstream);
 		Xfree(&ctx->zstream);
 		goto fatal;
 	    }
 	}
+	db = ctx->dbuf;
     }
 #endif
 
@@ -130,6 +133,8 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 	&& !ctx->zstream
 #endif
 	) {
+	if (ctx->transfer_in_progress && ctx->filename[0])
+	    ftp_log(ctx, LOG_TRANSFER, "O");	// no data: an empty file or a restart point at the end
 	if (ctx->mode != 'z' || ctx->filesize == 0
 #ifdef WITH_ZLIB
 	    || ctx->deflate_level == 0
@@ -195,6 +200,7 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 		Xfree(&ctx->zstream);
 		goto fatal;
 	    }
+	    ctx->zstream_inflate = 0;
 	    ctx->zcrc32 = crc32(0, NULL, 0);
 	    if (ctx->mode != 'z')
 		ctx->dbuf = buffer_write(ctx->dbuf, "\037\213\010\0\0\0\0\0\0\03", 10);
@@ -349,7 +355,7 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 	cleanup_data(ctx, ctx->dfn);
     } else if (calculate_shape(ctx)) {
 	io_clr_o(ctx->io, ctx->dfn);
-	io_sched_add(ctx->io, ctx, (void *) set_out, ctx->tv_shape.tv_sec, ctx->tv_shape.tv_usec);
+	io_sched_add(ctx->io, ctx, (void *) set_out_d, ctx->tv_shape.tv_sec, ctx->tv_shape.tv_usec);
     }
 
     DebugOut(DEBUG_BUFFER);

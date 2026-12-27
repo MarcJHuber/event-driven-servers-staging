@@ -738,11 +738,20 @@ ssize_t conn_read(struct conn *conn, void *buf, size_t cnt)
 	return -1;
     }
 
-    if (conn->ssl)
-	len = SSL_read(conn->ssl, buf, cnt);
-    else
-	len = read(conn->fd, buf, cnt);
-    return len;
+    // a stream can give a message in more than one read
+    size_t got = 0;
+    do {
+	if (got && conn_update_timeout(conn))
+	    return -1;
+	if (conn->ssl)
+	    len = SSL_read(conn->ssl, (u_char *) buf + got, cnt - got);
+	else
+	    len = read(conn->fd, (u_char *) buf + got, cnt - got);
+	if (len < 1)
+	    return -1;
+	got += len;
+    } while (got < cnt && conn->socket_type == SOCK_STREAM);
+    return got;
 }
 
 

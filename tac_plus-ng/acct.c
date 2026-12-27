@@ -57,10 +57,44 @@
 */
 
 #include "headers.h"
+#include "misc/mymd5.h"
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
 static void do_acct(tac_session *);
+
+struct correlation_id {
+    u_char digest[MD5_LEN];
+#define CORRELATION_ID_BYTES 4
+    char id[CORRELATION_ID_BYTES * 2 + 1];
+};
+
+static int compare_correlation_id(const void *a, const void *b)
+{
+    return memcmp(((struct correlation_id *)a)->digest, ((struct correlation_id *)b)->digest, MD5_LEN);
+}
+
+static void init_correlation(struct context *ctx)
+{
+    ctx->correlation_ids = RB_tree_new(compare_correlation_id, free);
+    mem_add_free(ctx->mem, free_config_tree, ctx->correlation_ids);
+}
+
+static void calc_correlation_hash(tac_session *session, u_char digest[MD5_LEN], int with_timestamp)
+{
+    struct iovec iov[8] = {
+	{.iov_base = session->username.txt,.iov_len = session->username.len },
+	{.iov_base = "",.iov_len = 1 },
+	{.iov_base = session->port.txt,.iov_len = session->port.len },
+	{.iov_base = "",.iov_len = 1 },
+	{.iov_base = session->nac_addr_ascii.txt,.iov_len = session->nac_addr_ascii.len },
+	// only for the id: device and session make it differ across devices and connections
+	{.iov_base = &session->ctx->device_addr,.iov_len = sizeof(session->ctx->device_addr) },
+	{.iov_base = &session->session_id,.iov_len = sizeof(session->session_id) },
+	{.iov_base = &io_now,.iov_len = sizeof(io_now) },
+    };
+    md5v(digest, MD5_LEN, iov, with_timestamp ? 8 : 5);
+}
 
 #define STATICSTR(A,B) \
 static str_t acct_type_ ## A = { .txt = #A, .len = sizeof(#A) - 1 }; \
@@ -124,8 +158,48 @@ void accounting(tac_session *session, tac_pak_hdr *hdr)
     if (session->nac_addr_valid)
 	get_revmap_nac(session);
 
-    if (acct->flags & TAC_PLUS_ACCT_FLAG_STOP && session->service.txt && !strcmp(session->service.txt, "shell") && !session->cmdline.len)
-	tac_script_set_exec_context(session, NULL);
+    if (session->service.txt && !strcmp(session->service.txt, "shell")) {
+	if (!session->ctx->correlation_ids)
+	    init_correlation(session->ctx);
+	int is_stop = !session->cmdline.len && (acct->flags & TAC_PLUS_ACCT_FLAG_STOP);
+	int is_start = !session->cmdline.len && (acct->flags & (TAC_PLUS_ACCT_FLAG_START | TAC_PLUS_ACCT_FLAG_WATCHDOG)) == TAC_PLUS_ACCT_FLAG_START;
+	if (!is_stop && (session->cmdline.len || (acct->flags & (TAC_PLUS_ACCT_FLAG_START | TAC_PLUS_ACCT_FLAG_WATCHDOG)))) {
+	    struct correlation_id c;
+	    calc_correlation_hash(session, c.digest, 0);
+	    rb_node_t *rbn = RB_search(session->ctx->correlation_ids, &c);
+	    if (rbn && is_start) {	// a new exec session replaces an entry that got no STOP
+		RB_delete(session->ctx->correlation_ids, rbn);
+		rbn = NULL;
+	    }
+	    struct correlation_id *cid = rbn ? RB_payload(rbn, struct correlation_id *) : NULL;
+	    if (cid) {
+		session->correlation_id = mem_strdup(session->mem, cid->id);
+	    } else {
+		u_char digest[MD5_LEN];
+		calc_correlation_hash(session, digest, 1);
+		cid = Xcalloc(1, sizeof(struct correlation_id));
+		static const char hex[] = "0123456789ABCDEF";
+
+		for (size_t i = 0; i < CORRELATION_ID_BYTES; i++) {
+		    cid->id[i << 1] = hex[digest[i] >> 4];
+		    cid->id[(i << 1) | 1] = hex[digest[i] & 15];
+		}
+		session->correlation_id = mem_strdup(session->mem, cid->id);
+		memcpy(cid->digest, c.digest, MD5_LEN);
+		RB_insert(session->ctx->correlation_ids, cid);
+	    }
+	} else if (!session->cmdline.len && (acct->flags & TAC_PLUS_ACCT_FLAG_STOP)) {
+	    tac_script_set_exec_context(session, NULL);
+	    struct correlation_id c;
+	    calc_correlation_hash(session, c.digest, 0);
+	    rb_node_t *rbn = RB_search(session->ctx->correlation_ids, &c);
+	    if (rbn) {
+		struct correlation_id *cid = RB_payload(rbn, struct correlation_id *);
+		session->correlation_id = mem_strdup(session->mem, cid->id);
+		RB_delete(session->ctx->correlation_ids, rbn);
+	    }
+	}
+    }
 
 #ifdef WITH_DNS
     if ((session->ctx->host->dns_timeout > 0) && (session->revmap_pending || session->ctx->revmap_pending)) {

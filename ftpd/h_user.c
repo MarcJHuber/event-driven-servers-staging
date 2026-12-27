@@ -24,8 +24,9 @@ void h_user(struct context *ctx, char *arg)
 	host = strchr(arg, '@');
 	if (host) {
 	    *host++ = 0;
-	    strset(&ctx->vhost, host);
-	}
+	    strset(&ctx->uservhost, host);
+	} else
+	    Xfree(&ctx->uservhost);
 
 	if (!strcasecmp(arg, "ftp") || !strcasecmp(arg, "anonymous")) {
 	    reply(ctx, MSG_331_anon);

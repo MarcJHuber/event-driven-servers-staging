@@ -28,7 +28,7 @@ import urllib.parse
 from typing import ClassVar
 from unittest import mock
 
-from tactest import DaemonTestCase
+from tactest import DaemonTestCase, portspace
 from tactest.tls import CA
 from test_ldapmavis import (
     LDAP_PERL,
@@ -109,7 +109,10 @@ def ldap_tool(tool, args, stdin, ok=(0,), dn=None, password=None):
     p = subprocess.run([path, "-x", "-H", URL, "-D", bind[0], "-w", bind[1], *args], input=stdin, env=env,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False, timeout=60)
     if p.returncode not in ok:
-        raise AssertionError(f"{tool} failed ({p.returncode}):\n{p.stdout}")
+        # 255: "Can't contact LDAP server"
+        relay = (f"\n{URL} does not answer ({portspace.describe()}): in a private port space, the relay of the run "
+                 f"serves it (its stderr: {os.environ.get(portspace.RELAY_LOG, '-')})") if p.returncode == 255 else ""
+        raise AssertionError(f"{tool} failed ({p.returncode}):\n{p.stdout}{relay}")
     return p.stdout
 
 
@@ -675,10 +678,12 @@ class AdPython(AdTests, DaemonTestCase):
                 script = f'#!/bin/sh\n"{PYTHON}" "{LDAP_PYTHON}" 2>>"{log}"\necho $? >>"{status}"\n'
                 wrapper = self.scratch_file(f"python-{i}.sh", script, mode=0o755)
                 # the worker starts the back-end when it starts; check=False: the back-end exits on purpose
-                self.start(command=f'"{wrapper}" "python3"', check=False, TLS_OPTIONS=options)
+                d = self.start(command=f'"{wrapper}" "python3"', check=False, TLS_OPTIONS=options)
                 deadline = time.monotonic() + 10
                 while os.path.getsize(status) == 0 and time.monotonic() < deadline:
                     time.sleep(0.1)
+                # the module starts the back-end again after each exit: the daemon must not load the next cases
+                self.assertEqual(d.stop(remove=False), [])
                 with open(status) as f:
                     self.assertEqual(f.read().split()[:1], ["1"], "the back-end did not exit with status 1")
                 with open(log) as f:

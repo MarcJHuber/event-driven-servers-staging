@@ -59,7 +59,7 @@ from unittest import mock
 
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, cpu_seconds, features, needs_loopback_net, needs_syslog,
                      needs_udp_diag, needs_wchan, radius, sample, syslog_outside, tacacs, tls, udp_diag_missing, wchan)
-from tactest.daemon import (alive, binary, free_udp_port, parse_only, port_block, proc_stat, process_title, sigstop,
+from tactest.daemon import (alive, binary, candidate_ports, free_udp_port, parse_only, proc_stat, process_title, sigstop,
                             spawnd_queue, udp_sockets, unix_diag_missing)
 from test_process import DoneMessagesWaitForSpawnd, resume
 
@@ -1796,7 +1796,7 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
             self.assertEqual(self.dtls().access_request("alice", "alicepw").code_name, "Access-Accept")
         ports = sessions() - before
         self.assertEqual(len(ports), 2, ports)
-        self.assertEqual(ports - set(port_block()), set(), "ports outside the test ports")
+        self.assertEqual(ports - set(candidate_ports()), set(), "ports outside the test ports")
 
     def test_access_accept(self):
         r = self.dtls().access_request("alice", "alicepw")
@@ -1805,6 +1805,15 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
 
     def test_access_reject(self):
         self.assertEqual(self.dtls().access_request("alice", "wrong").code_name, "Access-Reject")
+
+    def test_rejects_in_one_session_come_at_once(self):
+        """No delay after a failed login, as for RADIUS over UDP (test_radius.RejectWithoutDelay)."""
+        c = self.dtls()
+        self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")    # after the handshake
+        start = time.monotonic()
+        for _ in range(5):
+            self.assertEqual(c.access_request("alice", "wrong").code_name, "Access-Reject")
+        self.assertLess(time.monotonic() - start, 2.5, "the rejects wait for a delay")
 
     def test_several_requests_in_one_session(self):
         c = self.dtls()

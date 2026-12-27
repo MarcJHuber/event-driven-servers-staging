@@ -319,6 +319,12 @@ static void do_author(tac_session *session)
     }
 
     session->profile = NULL;
+    // a user lookup that was not sent is not "user not found": "permit if-authenticated" does not apply
+    if (!session->user && session->mavis_unsent) {
+	report(DEBAUTHZ, "user '%s': MAVIS request not sent, denied", session->username.txt);
+	send_author_reply(session, TAC_PLUS_AUTHOR_STATUS_FAIL, session->message.txt, NULL, 0, NULL);
+	return;
+    }
     if (!session->user) {
 	// Routers don't always tell the truth regarding authentication method and type, so don't
 	// rely on that data. Just check whether the arguments resemble a shell command.

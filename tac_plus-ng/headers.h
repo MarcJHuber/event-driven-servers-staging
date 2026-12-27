@@ -452,7 +452,7 @@ struct realm {
 	TRISTATE(chpass);	/* enable password change dialogue */
 	TRISTATE(mavis_userdb);	/* use MAVIS for user authentication, too */
 	TRISTATE(mavis_endpointdb);	/* use MAVIS for MAB authentication, too */
-	TRISTATE(mavis_noauthcache);	/* don't do backend password caching */
+	TRISTATE(mavis_noauthcache);	/* YES: no backend password caching, NO: cache also with PASSWORD_ONESHOT in AUTH and CHPW answers */
 	TRISTATE(mavis_pap);
 	TRISTATE(mavis_login);
 	TRISTATE(mavis_chap);
@@ -760,10 +760,12 @@ struct tac_session {
 	BISTATE(challenge_not_required);
 	BISTATE(passwd_oneshot);
 	BISTATE(flag_mavis_mfa);
+	BISTATE(mavis_unsent);	/* mavis_send() did not send a request: an unknown user is not known to be absent */
 	BISTATE(mavis_pending);
 	BISTATE(revmap_pending);
 	BISTATE(revmap_timedout);
 	BISTATE(enable_getuser);
+	BISTATE(enable_augmented_line);	/* do_enable_augmented() read its "<user> <password>" line */
 	BISTATE(password_bad);
 	BISTATE(password_bad_again);
 	BISTATE(passwd_mustchange);
@@ -792,6 +794,7 @@ struct tac_session {
     char *mavis_custom_attr[S_custom_3 - S_custom_0 + 1];
     enum token attr_dflt;
     time_t password_expiry;
+    char *correlation_id;
     u_long mavis_latency;
 #ifdef WITH_SSL
     struct tls_data *tls_data;
@@ -832,6 +835,7 @@ struct context {
     mem_t *mem;			/* memory pool */
     rb_tree_t *sessions;
     rb_tree_t *shellctxcache;
+    rb_tree_t *correlation_ids;
     tac_realm *realm;
     struct mavis_ctx_data *mavis_data;
 
@@ -966,6 +970,8 @@ void report_string(tac_session *, int, int, char *, char *, int);
 void report_hex(tac_session *, int, int, u_char *, int);
 void report(tac_session *, int, int, char *, ...)
     __attribute__((format(printf, 4, 5)));
+void report_escaped(tac_session *, int, int, char *, ...)
+    __attribute__((format(printf, 4, 5)));
 
 /* packet.c */
 void send_authen_reply(tac_session *, int, char *, int, u_char *, int, u_char);
@@ -1072,6 +1078,7 @@ void dtls_cookie_callbacks(SSL_CTX *);
 #endif
 
 void cleanup_session(tac_session *, int);
+int memcmp_const_time(const void *, const void *, size_t);
 void cleanse_string(char *);
 struct log_item *parse_log_format(struct sym *, mem_t *);
 
@@ -1173,6 +1180,7 @@ char *check_client_bug_invalid_remote_address(tac_session *);
 int check_aggregate(tac_realm * r, struct in6_addr *, enum token);
 int check_endpoint_aggregate(tac_realm *r, char *in, size_t in_len, char *out);
 int normalize_mac(char *, size_t, char *);
+void free_config_tree(void *payload);
 
 #endif				/* __HEADERS_H_ */
 /*

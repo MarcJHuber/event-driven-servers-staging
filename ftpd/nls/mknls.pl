@@ -28,17 +28,17 @@ sub p()
 {
 	if($MSG{"EN"})
 	{
-		print C "\t{\n";
-		print C "\t\t", utf8enc($MSG{"EN"}), ",\n";
+		print C "    {\n";
+		print C "     ", utf8enc($MSG{"EN"}), ",\n";
 		if($MSG{"DE"})
 		{
-			print C "\t\t", utf8enc($MSG{"DE"}), ",\n";
+			print C "     ", utf8enc($MSG{"DE"}), ",\n";
 		}
 		else
 		{
-			print C "\t\tNULL,\n";
+			print C "     NULL,\n";
 		}
-		print C "\t},\n";
+		print C "      },\n";
 	}
 	%MSG = ();
 }
@@ -55,15 +55,13 @@ print C <<EOT
 
 #define NULL (void *) 0
 
-char *lang[] =
-{
-	"EN",
-	"DE",
-	NULL
+char *lang[] = {
+    "EN",
+    "DE",
+    NULL
 };
 
-char *message[][2] =
-{
+char *message[][2] = {
 
 EOT
 ;
@@ -108,13 +106,12 @@ print C <<EOT;
 
 void message_init(void)
 {
-  int i, j;
-  for(i = 0; i < $count; i++)
-	for(j = 1; j < 2; j++)
-		if(!message[i][j])
-			message[i][j] = message[i][0];
+    int i, j;
+    for (i = 0; i < $count; i++)
+\tfor (j = 1; j < 2; j++)
+\t    if (!message[i][j])
+\t\tmessage[i][j] = message[i][0];
 }
-
 EOT
 
 close MESS;

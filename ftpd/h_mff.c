@@ -86,17 +86,16 @@ void h_mff(struct context *ctx, char *arg)
 
 	if (flags) {
 	    struct stat st;
-	    if ((t = buildpath(ctx, arg)) && (!pickystat(ctx, &st, t))
-		&& (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
+	    char *name;
+	    int fd = -1;
+	    if ((t = buildpath(ctx, arg)) && (fd = pickyat(ctx, t, PICKY_FOLLOW, &st, &name)) > -1) {
 		if ((flags & flag_modify) && st.st_uid == ctx->uid) {
-		    struct utimbuf ut;
-		    ut.actime = st.st_atime;
-		    ut.modtime = modify;
-		    utime(t, &ut);
+		    struct timespec ts[2] = { {.tv_nsec = UTIME_OMIT }, {.tv_sec = modify } };
+		    utimensat(fd, name, ts, AT_SYMLINK_NOFOLLOW);
 		}
 
 		if (flags & ~flag_modify) {
-		    int fn = open(t, O_RDONLY | O_NOFOLLOW);
+		    int fn = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 		    if (fn > -1) {
 			if (!fstat(fn, &st) && st.st_uid == ctx->uid) {
 			    if (flags & flag_unix_group) {
@@ -115,7 +114,7 @@ void h_mff(struct context *ctx, char *arg)
 			close(fn);
 		    }
 		} else
-		    stat(t, &st);
+		    fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW);
 
 		reply(ctx, "213 ");
 		if (flags & flag_modify) {
@@ -133,6 +132,8 @@ void h_mff(struct context *ctx, char *arg)
 		replyf(ctx, " %s\r\n", arg);
 	    } else
 		reply(ctx, MSG_550_Permission_denied);
+	    if (fd > -1)
+		close(fd);
 	} else
 	    replyf(ctx, "213  %s\r\n", arg);
     } else

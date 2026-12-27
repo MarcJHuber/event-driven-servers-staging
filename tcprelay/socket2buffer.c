@@ -12,8 +12,22 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
+#ifdef WITH_SSL
+#ifndef WITH_TLS
+/* the TLS read of the client socket waits for output */
+static void ssl_read_wants_write(struct context *ctx, int cur)
+{
+    io_set_cb_o(ctx->io, cur, (void *) buffer2socket);
+    if (!ctx->bufi)
+	io_clr_o(ctx->io, cur);
+    socket2buffer(ctx, cur);
+}
+#endif
+#endif
+
 void socket2buffer(struct context *ctx, int cur)
 {
+    int retry = 0;
     int fd_out;
     ssize_t l;
     struct buffer *b;
@@ -32,12 +46,27 @@ void socket2buffer(struct context *ctx, int cur)
     else
 #else
 #ifdef WITH_SSL
-    if (cur == ctx->ifn && ctx->ssl)
+    if (cur == ctx->ifn && ctx->ssl) {
+	ERR_clear_error();	/* SSL_get_error() reads the error queue of the thread */
 	l = io_SSL_read(ctx->ssl, b->buf, b->size, ctx->io, cur, (void *) socket2buffer);
-    else
+	if (!l) {		/* SSL_ERROR_WANT_READ or SSL_ERROR_WANT_WRITE */
+	    retry = 1;
+	    if (SSL_want_write(ctx->ssl)) {
+		io_set_cb_o(ctx->io, cur, (void *) ssl_read_wants_write);
+		io_set_o(ctx->io, cur);
+	    } else
+		io_set_i(ctx->io, cur);
+	}
+    } else
 #endif
 #endif
+    {
 	l = Read(cur, b->buf, b->size);
+	if (l < 0 && (errno == EAGAIN || errno == EINTR)) {
+	    retry = 1;
+	    io_set_i(ctx->io, cur);
+	}
+    }
 
     if (l > 0) {
 	b->length = l;
@@ -50,7 +79,8 @@ void socket2buffer(struct context *ctx, int cur)
 	buffer_free(b);
 
 
-    if (l <= 0 && errno != EAGAIN && errno != EINTR)
+    /* 0 from read() is the end of the input: errno is not set */
+    if (!retry && (l == 0 || (l < 0 && errno != EAGAIN && errno != EINTR)))
 	cleanup(ctx, cur);
 
     DebugOut(DEBUG_NET);

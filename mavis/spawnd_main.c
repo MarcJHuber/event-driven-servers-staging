@@ -581,6 +581,40 @@ static void adopt_listener(struct spawnd_context *ctx)
     }
 }
 
+static int bind_errors_to_stderr = 0;	// the first binds and listens of a start in the foreground, not from inetd
+
+static void to_stderr(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static void to_stderr(const char *format, ...)
+{
+    va_list ap;
+    void (*sigpipe)(int) = signal(SIGPIPE, SIG_IGN);	// a closed stderr pipe must not end spawnd
+    va_start(ap, format);
+    vfprintf(stderr, format, ap);
+    va_end(ap);
+    fflush(stderr);		// "debug redirect" makes stderr a file with a buffer
+    signal(SIGPIPE, sigpipe);
+}
+
+// "[address]:port", or the path of a Unix socket
+static char *listener_name(struct spawnd_context *ctx, char *name, size_t len)
+{
+    char buf[INET6_ADDRSTRLEN];
+#ifdef AF_UNIX
+    if (ctx->sa.sa.sa_family == AF_UNIX)
+	snprintf(name, len, "%s", ctx->sa.sun.sun_path);
+    else
+#endif
+	snprintf(name, len, "[%s]:%d", su_ntoa(&ctx->sa, buf, (socklen_t) sizeof(buf)), su_get_port(&ctx->sa));
+    return name;
+}
+
+// call: "bind to" or "listen on"
+static void bind_error_to_stderr(struct spawnd_context *ctx, const char *call, int e)
+{
+    char name[256];
+    to_stderr("%s %s failed: %s\n", call, listener_name(ctx, name, sizeof(name)), strerror(e));
+}
+
 // an error on a listener, or an epoll change that failed for it: bind it again, as "overload = reset" does
 static void spawnd_listener_error(struct spawnd_context *ctx, int cur __attribute__((unused)))
 {
@@ -650,8 +684,11 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 #endif
 	ctx->port = su_get_port(&ctx->sa);
 	if (vrf_failed || su_bind(cur, &ctx->sa)) {
-	    if (!ctx->logged_retry && !vrf_failed)
+	    if (!ctx->logged_retry && !vrf_failed) {
 		logerr("bind (%s:%d)", __FILE__, __LINE__);
+		if (bind_errors_to_stderr)
+		    bind_error_to_stderr(ctx, "bind to", errno);
+	    }
 #ifdef AF_UNIX
 	    if (ctx->sa.sa.sa_family == AF_UNIX) {
 		if (!ctx->logged_retry) {
@@ -704,6 +741,8 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
     // at the limit of users (a retry or a listener error), as spawnd_accepted() does
     if (ctx->socktype != SOCK_DGRAM && listen(ctx->fn, spawnd_data.listeners_inactive ? ctx->overload_backlog : ctx->listen_backlog)) {
 	logerr("listen (%s:%d)", __FILE__, __LINE__);
+	if (bind_errors_to_stderr)	// another socket can bind the port with SO_REUSEADDR too, and listen first
+	    bind_error_to_stderr(ctx, "listen on", errno);
 	if (!ctx->socktype) {	// the socket from inetd, as in spawnd_listener_error()
 	    logmsg("listener from inetd failed. Exiting.");
 	    spawnd_exit(EX_TEMPFAIL);
@@ -734,6 +773,25 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
     DebugOut(DEBUG_NET);
 }
 
+// At the first start: exit if a listener without "bind retry delay" is not bound. A new image after SIGHUP runs on.
+static void spawnd_exit_if_missing(int show)
+{
+    char name[256];
+    int missing = 0;
+    for (int i = 0; i < spawnd_data.listeners_max; i++) {
+	struct spawnd_context *ctx = spawnd_data.listener_arr[i];
+	if (ctx->fn > -1 || ctx->retry_delay)
+	    continue;
+	missing++;
+	listener_name(ctx, name, sizeof(name));
+	logmsg("listener %s is not bound and has no \"bind retry delay\". Exiting.", name);
+	if (show)
+	    to_stderr("listener %s is not bound and has no \"bind retry delay\". Exiting.\n", name);
+    }
+    if (missing)
+	spawnd_exit(EX_TEMPFAIL);
+}
+
 // Call after all listeners were bound: exit if none is bound and none will try again.
 void spawnd_exit_if_unbound(void)
 {
@@ -761,8 +819,22 @@ static int fd0_socktype(int *socktype)
 
 extern char **environ;
 
+// a closed stdout or stderr: /dev/null, so that no file that spawnd opens later gets the descriptor and its output
+static void open_stdio(void)
+{
+    for (int fd = 1; fd < 3; fd++)
+	if (fcntl(fd, F_GETFD) < 0 && errno == EBADF) {
+	    int n = open("/dev/null", O_RDWR);
+	    if (n > -1 && n != fd) {
+		dup2(n, fd);
+		close(n);
+	    }
+	}
+}
+
 int spawnd_main(int argc, char **argv, char **envp, char *id)
 {
+    open_stdio();
     mavis_check_version(MAVIS_API_VERSION, MAVIS_TOKEN_VERSION);
 
     extern char *optarg;
@@ -1005,6 +1077,7 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
     Xfree(&inherited);
     inherited_cur = 0;
 
+    bind_errors_to_stderr = !spawnd_data.background && !spawnd_data.inetd;	// inetd gives the listener as descriptor 2 too
     for (i = 0; i < spawnd_data.listeners_max; i++) {
 	if (spawnd_data.listener_arr[i]->keepcnt < 0)
 	    spawnd_data.listener_arr[i]->keepcnt = spawnd_data.keepcnt;
@@ -1016,6 +1089,9 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
 	spawnd_data.listener_arr[i]->io = common_data.io;
 	spawnd_bind_listener(spawnd_data.listener_arr[i], spawnd_data.listener_arr[i]->fn);
     }
+    if (!after_sighup)
+	spawnd_exit_if_missing(bind_errors_to_stderr);
+    bind_errors_to_stderr = 0;
     spawnd_exit_if_unbound();
 
 #ifdef BROKEN_FD_PASSING
@@ -1057,6 +1133,7 @@ void scm_main(int argc, char **argv, char **envp)
     extern int optind;
     int socktype = 0, c;
 
+    open_stdio();		// before logopen()
     init_common_data();
     common_data.progname = strdup(basename(argv[0]));
     common_data.version = VERSION

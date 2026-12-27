@@ -227,7 +227,7 @@ static void mavis_switch(tac_session *session, av_ctx *avc, int result)
 	int keep = session->user && session->user->avc && session->user_is_session_specific && session->user->realm->caching_period;
 	// the user keeps the attributes of the answer that made it: these replies only confirm a response
 	const char *type = session->mavis_data->mavistype;
-	int keep_avc = session->user && session->user->avc && session->ctx->realm->caching_period
+	int keep_avc = session->user && session->user->avc
 	    && (!strcmp(type, AV_V_TACTYPE_MSCHAP) || !strcmp(type, AV_V_TACTYPE_CHAP) || !strcmp(type, AV_V_TACTYPE_MFA));
 	if (session->user && !malformed && !keep && !keep_avc) {
 	    if (session->user->avc)
@@ -490,6 +490,13 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 
     dump_av_pairs(session, avc, ">>> sent user");
     int result = mavis_send(mcx, &avc);
+    // MAVIS_IGNORE: no module sent the request, so no answer comes
+    if (result == MAVIS_IGNORE) {
+	// no answer, so no permit: also not from a password in the cache
+	session->mavisauth_res = S_deny;
+	session->mavis_unsent = 1;
+	result = MAVIS_DOWN;
+    }
 
     switch (result) {
     case MAVIS_DEFERRED:
@@ -504,15 +511,9 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 	    sr->mavis_user_requests = session;
 	}
 	break;
-    case MAVIS_IGNORE:
-	if (!request)
-	    break;
     default:
-	if (request) {
-	    if (result == MAVIS_IGNORE)
-		result = MAVIS_DOWN;
+	if (request)
 	    mavis_chpw_request_finish(request, result);
-	}
 	mavis_switch(session, avc, result);
     }
 }
@@ -599,7 +600,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     int is_mfa = !strcmp(type, AV_V_TACTYPE_MFA);
     int is_mab = !strcmp(type, AV_V_TACTYPE_MAB);
     int is_crl = !strcmp(type, AV_V_TACTYPE_CRL);
-    if (is_auth && (session->challenge || session->passwd_oneshot))
+    // only an ACK permits an AUTH request: a cached hash of another login type must not decide it
+    if (is_auth)
 	session->mavisauth_res = S_deny;
     int stale = session->mavis_data->stale;
     // an endpoint has no password to change
@@ -796,8 +798,11 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	    session->password_expiry = (time_t) strtol(t, NULL, 10);
 
 	// a CHAP, MS-CHAP or MFA reply for a kept user only confirms the response
-	if (u->dynamic && (made_user || !(is_chap || is_mschap || is_mfa || is_crl)))
-	    u->passwd_oneshot = (r->mavis_noauthcache == TRISTATE_YES) || av_get(avc, AV_A_PASSWORD_ONESHOT) || session->passwd_oneshot || mustchange;
+	if (u->dynamic && (made_user || !(is_chap || is_mschap || is_mfa || is_crl))) {
+	    // "mavis authcache" keeps the password of an AUTH or CHPW answer with PASSWORD_ONESHOT
+	    int oneshot = av_get(avc, AV_A_PASSWORD_ONESHOT) && !((is_auth || is_chpw) && r->mavis_noauthcache == TRISTATE_NO);
+	    u->passwd_oneshot = (r->mavis_noauthcache == TRISTATE_YES) || oneshot || session->passwd_oneshot || mustchange;
+	}
 
 	if (is_auth || is_chpw) {
 	    session->mavisauth_res = S_permit;
@@ -1102,10 +1107,14 @@ void mavis_ctx_lookup(struct context *ctx, void (*f)(struct context *), const ch
 
     dump_av_pairs(&session, avc, ">>> sent host");
     int result = mavis_send(mcx, &avc);
+    // MAVIS_IGNORE: no module sent the request, so no answer comes; the device is refused
+    if (result == MAVIS_IGNORE) {
+	ctx->mavis_result = S_deny;
+	result = MAVIS_DOWN;
+    }
     switch (result) {
     case MAVIS_DEFERRED:
 	ctx->mavis_pending = 1;
-    case MAVIS_IGNORE:
 	break;
     default:
 	mavis_ctx_switch(ctx, avc, result);
@@ -1241,11 +1250,13 @@ void mavis_dacl_lookup(tac_session *session, void (*f)(tac_session *), const cha
 
     dump_av_pairs(session, avc, ">>> sent dacl");
     int result = mavis_send(mcx, &avc);
+    // MAVIS_IGNORE: no module sent the request, so no answer comes
+    if (result == MAVIS_IGNORE)
+	result = MAVIS_DOWN;
 
     switch (result) {
     case MAVIS_DEFERRED:
 	session->mavis_pending = 1;
-    case MAVIS_IGNORE:
 	break;
     default:
 	mavis_dacl_switch(session, avc, result);

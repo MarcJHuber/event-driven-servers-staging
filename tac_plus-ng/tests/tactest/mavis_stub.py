@@ -56,11 +56,12 @@ State, all keys optional:
   realm_users   {realm: user table as in "users"}. Select the table by AV_A_REALM.
                 Use "users" if the realm has no table.
   hosts         {address: the host profile (AV_A_TACPROFILE) as it is}
-  result        {key: "ACK" | "NAK" | "NOTFOUND" | "ERROR" | "ACK_DOWN"}; the first of
+  result        {key: "ACK" | "NAK" | "NOTFOUND" | "ERROR" | "ACK_DOWN" | "DOWN"}; the first of
                 "<user>:<TYPE>", "<user>", "<TYPE>", "*" decides, TYPE
                 being the MAVIS request type (AUTH, INFO, CHPW, ...);
                 ACK_DOWN answers ACK and gives the request to the next
-                module (MAVIS_DOWN)
+                module (MAVIS_DOWN); DOWN gives the request to the next
+                module with the result it had, as radmavis does for INFO
   dacls         {name: profile (AV_A_TACPROFILE)}: a DACL request for name
                 is ACK with that profile
   message       the user response (AV_A_USER_RESPONSE) of every answer
@@ -105,7 +106,7 @@ import os
 import sys
 import time
 
-RESULTS = ("ACK", "NAK", "NOTFOUND", "ERROR", "ACK_DOWN")
+RESULTS = ("ACK", "NAK", "NOTFOUND", "ERROR", "ACK_DOWN", "DOWN")
 RELEASE_TIMEOUT = 60
 
 HERE = os.path.abspath(__file__)
@@ -219,6 +220,7 @@ def serve(libdir):
         "ERROR": (M.MAVIS_FINAL, M.AV_V_RESULT_ERROR),
         "NOTFOUND": (M.MAVIS_DOWN, M.AV_V_RESULT_NOTFOUND),
         "ACK_DOWN": (M.MAVIS_DOWN, M.AV_V_RESULT_OK),
+        "DOWN": (M.MAVIS_DOWN, None),
     }
     n = 0
     while True:
@@ -293,6 +295,8 @@ def serve(libdir):
             if key in non_ack:
                 d.av_pairs[attribute] = non_ack[key]
         verdict, code = answers[result]
+        if result == "DOWN":
+            code = av.get(M.AV_A_RESULT)
         hold = state.get("hold")
         if hold == n or (isinstance(hold, list) and n in hold):
             _wait_release(state_path, n)

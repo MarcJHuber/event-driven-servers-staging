@@ -768,6 +768,20 @@ cache expire FTP = 0</screen>
               </para>
               <para>Set group id of child process to
               <emphasis>GroupID</emphasis>.</para>
+              <para>With <literal>userid</literal>, the module also removes the supplementary groups of the child
+              process. If the process does not run as root and the first change fails (the first of the calls
+              <literal>setgroups()</literal>, <literal>setgid()</literal> and <literal>setuid()</literal>; on Linux
+              <literal>setresgid()</literal> and <literal>setresuid()</literal>) because it
+              has no permission (for example without <literal>CAP_SETGID</literal>) or because its user namespace does
+              not map the id (the error <literal>EPERM</literal> or <literal>EINVAL</literal>), the child process
+              keeps the user id, the group id and the supplementary groups of the process, and logs this. If the first change fails with a different error, if a
+              later change fails, or if a user or a group has the id 4294967295 (not valid), the child process logs
+              an error and ends before it starts the backend, as a backend that cannot start. If
+              <literal>userid</literal> is set and no group is set (no <literal>groupid</literal>, and
+              <literal>userid</literal> is a number or a user with the group 0), the child process does not change
+              its group. Then it also ends if its real or its effective group id (from the parent process) is 0. If
+              both are not 0, the child process keeps them. Set <literal>groupid</literal> in this case. A user name in <literal>userid</literal> also sets the group of that user: put
+              <literal>groupid</literal> after <literal>userid</literal>. The value 0 means "not set".</para>
             </listitem>
             <listitem>
               <para>
@@ -1254,6 +1268,8 @@ session  required       pam_opendirectory.so</screen>
                 <emphasis>Directory</emphasis>
               </para>
               <para>Specifies the directory to use for caching blacklist data. Please consider that the daemon will not clean up the files/directories in there.</para>
+              <para>The directory must belong to the user that the module uses for disk access. If the daemon runs as root and <literal>userid</literal> is set, this is the <literal>userid</literal> user. Else it is the user of the daemon. The group and other users must not have write permission for the directory. The directory must not be a symbolic link, and its path must not end in <literal>.</literal> or <literal>..</literal>. If the directory does not exist, the module makes it with mode 0700. If the directory is not correct, the module writes an error message to syslog and does not count failed authentications. The module checks the directory when it starts. After that it uses only this directory, also if the path changes, for example when the directory gets a new name. The subdirectories and files in the directory must also belong to this user, the group and other users must not have write permission for them, and they must not be symbolic links. The module does not use a subdirectory or file that is not correct, and it writes an error message to syslog.</para>
+              <para>If a count file is not correct, the module sends the request to the back-end. If the back-end answers with a failed authentication, the module replaces the file with a new count file, and the count starts again at 1. If a subdirectory is not correct, the module does not count failed authentications for the files in it.</para>
             </listitem>
           </itemizedlist>
         </section>
@@ -1287,6 +1303,7 @@ session  required       pam_opendirectory.so</screen>
                 <emphasis>CacheDir</emphasis>
               </para>
               <para>Specifies the directory to use for caching. Please consider that the daemon will not clean up the files/directories in there. This configuration is mandatory, there is no default. Example: <literal>directory = /tmp/tacauth</literal></para>
+              <para>The directory must belong to the user that the module uses for disk access. If the daemon runs as root and <literal>userid</literal> is set, this is the <literal>userid</literal> user. Else it is the user of the daemon. The group and other users must not have write permission for the directory. The directory must not be a symbolic link, and its path must not end in <literal>.</literal> or <literal>..</literal>. If the directory does not exist, the module makes it with mode 0700. If the directory is not correct, the module writes an error message to syslog and does not cache answers. The module checks the directory when it starts. After that it uses only this directory, also if the path changes, for example when the directory gets a new name. The subdirectories and files in the directory must also belong to this user, the group and other users must not have write permission for them, and they must not be symbolic links. The module does not use a subdirectory or file that is not correct, and it writes an error message to syslog.</para>
             </listitem>
             <listitem>
               <para>
@@ -1296,6 +1313,7 @@ session  required       pam_opendirectory.so</screen>
               <para>Sets the number of seconds that the module uses a kept user answer for INFO requests. After this time, the next INFO request goes to the backend. Default: 120s, the same as the default of <literal>mavis cache timeout</literal> in tac_plus-ng.</para>
               <para><literal>user cache timeout = none</literal> sets no limit. Then the module uses the kept answer until the next AUTH or INFO answer for the user replaces it. Use this form only for a backend that cannot answer INFO requests, for example a RADIUS backend. Such a backend gives the user data only with AUTH answers. With a time limit, the module sends the INFO requests after the limit to the backend. Then the user data of the AUTH answer is not available, and the authorizations can fail. A negative value is a configuration error. With <literal>0</literal>, the module uses a kept answer only if the modification time of the file is the current second or later, as for the other timeouts.</para>
               <para>Note for an upgrade: in earlier versions, the module used a kept user answer with no limit. A set-up that uses the kept AUTH answer for later authorizations (for example with a RADIUS backend) must now set <literal>user cache timeout = none</literal>.</para>
+              <para>If no module answers an INFO request that the module sent to the backend because of this time limit, the module logs a warning: <literal>no INFO answer after the user cache timeout</literal>. Each process logs this warning not more than one time in an hour, also with more than one <literal>tacinfo_cache</literal> module. The warning tells you to set <literal>user cache timeout = none</literal> for such a backend. An answer of the backend, for example FAIL or NOTFOUND, gives no warning.</para>
             </listitem>
             <listitem>
               <para>

@@ -931,12 +931,16 @@ char *message[][2] = {
      "501 Unknown algorithm, current selection not changed.\r\n",
      "501 Unbekannter Algorithmus, keine Änderung der aktuellen Auswahl.\r\n",
       },
+    {
+     "503 Login in progress.\r\n",
+     "503 Login nicht abgeschlossen.\r\n",
+      },
 };
 
 void message_init(void)
 {
     int i, j;
-    for (i = 0; i < 230; i++)
+    for (i = 0; i < 231; i++)
 	for (j = 1; j < 2; j++)
 	    if (!message[i][j])
 		message[i][j] = message[i][0];

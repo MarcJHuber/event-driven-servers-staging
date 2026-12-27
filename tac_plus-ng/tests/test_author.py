@@ -69,7 +69,7 @@ class Authorization(DaemonTestCase):
         r = self.connect().author("alice", ["service=shell", "cmd="])
         self.assertEqual(r.status_name, "PASS_ADD", r)
         self.assertEqual(r.args, ["priv-lvl=15"])
-        self.wait_log("authorization", "permit")
+        self.wait_log("authorization", "\talice\ttty0\t127.0.0.1\tshell\tpermit\tshell\t\n")
 
     def test_command_permitted(self):
         r = self.connect().author("alice", ["service=shell", "cmd=show", "cmd-arg=version", "cmd-arg=<cr>"])
@@ -78,7 +78,7 @@ class Authorization(DaemonTestCase):
     def test_command_denied(self):
         r = self.connect().author("alice", ["service=shell", "cmd=configure", "cmd-arg=terminal", "cmd-arg=<cr>"])
         self.assertEqual(r.status_name, "FAIL", r)
-        self.wait_log("authorization", "deny")
+        self.wait_log("authorization", "\talice\ttty0\t127.0.0.1\tshell\tdeny\tshell\tconfigure terminal <cr>\n")
 
     def test_unknown_user_denied(self):
         r = self.connect().author("nobody", ["service=shell", "cmd="])

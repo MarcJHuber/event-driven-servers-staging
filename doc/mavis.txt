@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 5670321472db994a589d45994ae85932b1efcd26 $
+   $Id: 2eadffb38445c73cabee04d4909254adb4757a1f $
      __________________________________________________________
 
    Table of Contents
@@ -617,6 +617,26 @@ cache expire FTP = 0
        Set user id of child process to UserID.
      * groupid = GroupID
        Set group id of child process to GroupID.
+       With userid, the module also removes the supplementary
+       groups of the child process. If the process does not run as
+       root and the first change fails (the first of the calls
+       setgroups(), setgid() and setuid(); on Linux setresgid()
+       and setresuid()) because it has no permission (for example
+       without CAP_SETGID) or because its user namespace does not
+       map the id (the error EPERM or EINVAL), the child process
+       keeps the user id, the group id and the supplementary
+       groups of the process, and logs this. If the first change
+       fails with a different error, if a later change fails, or
+       if a user or a group has the id 4294967295 (not valid), the
+       child process logs an error and ends before it starts the
+       backend, as a backend that cannot start. If userid is set
+       and no group is set (no groupid, and userid is a number or
+       a user with the group 0), the child process does not change
+       its group. Then it also ends if its real or its effective
+       group id (from the parent process) is 0. If both are not 0,
+       the child process keeps them. Set groupid in this case. A
+       user name in userid also sets the group of that user: put
+       groupid after userid. The value 0 means "not set".
      * home = Directory
        Change to Directory before executing child process.
      * childs ( min | max ) = Number
@@ -926,6 +946,30 @@ session  required       pam_opendirectory.so
        Specifies the directory to use for caching blacklist data.
        Please consider that the daemon will not clean up the
        files/directories in there.
+       The directory must belong to the user that the module uses
+       for disk access. If the daemon runs as root and userid is
+       set, this is the userid user. Else it is the user of the
+       daemon. The group and other users must not have write
+       permission for the directory. The directory must not be a
+       symbolic link, and its path must not end in . or ... If the
+       directory does not exist, the module makes it with mode
+       0700. If the directory is not correct, the module writes an
+       error message to syslog and does not count failed
+       authentications. The module checks the directory when it
+       starts. After that it uses only this directory, also if the
+       path changes, for example when the directory gets a new
+       name. The subdirectories and files in the directory must
+       also belong to this user, the group and other users must
+       not have write permission for them, and they must not be
+       symbolic links. The module does not use a subdirectory or
+       file that is not correct, and it writes an error message to
+       syslog.
+       If a count file is not correct, the module sends the
+       request to the back-end. If the back-end answers with a
+       failed authentication, the module replaces the file with a
+       new count file, and the count starts again at 1. If a
+       subdirectory is not correct, the module does not count
+       failed authentications for the files in it.
      __________________________________________________________
 
 5.2.13. The tacinfo_cache module
@@ -960,6 +1004,23 @@ session  required       pam_opendirectory.so
        that the daemon will not clean up the files/directories in
        there. This configuration is mandatory, there is no
        default. Example: directory = /tmp/tacauth
+       The directory must belong to the user that the module uses
+       for disk access. If the daemon runs as root and userid is
+       set, this is the userid user. Else it is the user of the
+       daemon. The group and other users must not have write
+       permission for the directory. The directory must not be a
+       symbolic link, and its path must not end in . or ... If the
+       directory does not exist, the module makes it with mode
+       0700. If the directory is not correct, the module writes an
+       error message to syslog and does not cache answers. The
+       module checks the directory when it starts. After that it
+       uses only this directory, also if the path changes, for
+       example when the directory gets a new name. The
+       subdirectories and files in the directory must also belong
+       to this user, the group and other users must not have write
+       permission for them, and they must not be symbolic links.
+       The module does not use a subdirectory or file that is not
+       correct, and it writes an error message to syslog.
      * user cache timeout = seconds
        Sets the number of seconds that the module uses a kept user
        answer for INFO requests. After this time, the next INFO
@@ -981,6 +1042,14 @@ session  required       pam_opendirectory.so
        kept user answer with no limit. A set-up that uses the kept
        AUTH answer for later authorizations (for example with a
        RADIUS backend) must now set user cache timeout = none.
+       If no module answers an INFO request that the module sent
+       to the backend because of this time limit, the module logs
+       a warning: no INFO answer after the user cache timeout.
+       Each process logs this warning not more than one time in an
+       hour, also with more than one tacinfo_cache module. The
+       warning tells you to set user cache timeout = none for such
+       a backend. An answer of the backend, for example FAIL or
+       NOTFOUND, gives no warning.
      * dacl cache timeout = seconds
        Sets the number of seconds dacl info should be cached.
        Default: 60s.

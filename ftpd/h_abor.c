@@ -23,8 +23,9 @@ void h_abor(struct context *ctx, char *arg __attribute__((unused)))
 	reply(ctx, MSG_226_ABOR_successful);
     } else
 	reply(ctx, MSG_225_ABOR_successful);
-    cleanup_data(ctx, ctx->dfn);
+    /* close the file first: cleanup_data() ends an upload with 226 Transfer complete */
     cleanup_file(ctx, ctx->ffn);
+    cleanup_data(ctx, ctx->dfn);
     ctx->dbuf = buffer_free_all(ctx->dbuf);
     DebugOut(DEBUG_COMMAND);
 }

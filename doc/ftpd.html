@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">FTP Daemon (legacy, no longer maintained)</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: d0a82768c4a845406805a72fa6285b4e25102ff0 $<br></span>
+<span class="releaseinfo">$Id: 472a86dc2bcb8e25e65d6ea7fedf60971d1ab680 $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -43,19 +43,19 @@
 <dt>4.1.1. <a class="lk" href="#AEN464">Access Control Lists</a></dt>
 </dl>
 </dd>
-<dt>4.2. <a class="lk" href="#AEN566">ACL-based Configuration</a></dt>
-<dt>4.3. <a class="lk" href="#AEN1257">Path-rewriting using PCRE</a></dt>
-<dt>4.4. <a class="lk" href="#AEN1273">TLS support</a></dt>
-<dt>4.5. <a class="lk" href="#AEN1329">MAVIS Configuration</a></dt>
+<dt>4.2. <a class="lk" href="#AEN578">ACL-based Configuration</a></dt>
+<dt>4.3. <a class="lk" href="#AEN1271">Path-rewriting using PCRE</a></dt>
+<dt>4.4. <a class="lk" href="#AEN1291">TLS support</a></dt>
+<dt>4.5. <a class="lk" href="#AEN1347">MAVIS Configuration</a></dt>
 </dl>
 </dd>
-<dt>5. <a class="lk" href="#AEN1347">Wildcard patterns</a></dt>
-<dt>6. <a class="lk" href="#AEN1371">Magic cookie substitution</a></dt>
-<dt>7. <a class="lk" href="#AEN1480">Sample configuration</a></dt>
-<dt>8. <a class="lk" href="#AEN1485">Railroad Diagrams</a></dt>
-<dt>9. <a class="lk" href="#AEN1782">Bugs</a></dt>
-<dt>10. <a class="lk" href="#AEN1800">References</a></dt>
-<dt>11. <a class="lk" href="#AEN1842">Copyrights and Acknowledgements</a></dt>
+<dt>5. <a class="lk" href="#AEN1365">Wildcard patterns</a></dt>
+<dt>6. <a class="lk" href="#AEN1389">Magic cookie substitution</a></dt>
+<dt>7. <a class="lk" href="#AEN1498">Sample configuration</a></dt>
+<dt>8. <a class="lk" href="#AEN1503">Railroad Diagrams</a></dt>
+<dt>9. <a class="lk" href="#AEN1800">Bugs</a></dt>
+<dt>10. <a class="lk" href="#AEN1818">References</a></dt>
+<dt>11. <a class="lk" href="#AEN1860">Copyrights and Acknowledgements</a></dt>
 </dl>
 </div>
 <div class="section">
@@ -501,6 +501,7 @@ timespec = example {
 <p>(matches virtual host name verbatim or as POSIX regular expression)</p>
 </li>
 </ul>
+<p>A regular expression match can stop with an error, for example at the PCRE2 match limit. Then <b class="command">ftpd</b> logs the error, and the rule cannot decide. If this occurs when the session starts (at the connection, the login or <tt class="literal">REIN</tt>), the session ends with reply 421. A match error in a <tt class="literal">readme</tt>, <tt class="literal">readme-once</tt>, <tt class="literal">readme-notify</tt>, <tt class="literal">maintainer</tt>, <tt class="literal">transmission-mode z</tt> or <tt class="literal">deflate-level</tt> rule does not end the session: these values decide no access, and the value is the one without a match. If this occurs in a <tt class="literal">binary-only</tt>, <tt class="literal">auto-conversion</tt> or <tt class="literal">umask</tt> rule of a command, the command is refused. With PCRE2 10.36 and later, a byte sequence that is not valid UTF-8 matches no pattern item and causes no error.</p>
 <p>For <tt class="literal">src</tt> and <tt class="literal">dst</tt> multiple definitions may be given within the same rule.</p>
 <p>Example:</p>
 <pre class="screen">acl rfc1918 = {
@@ -537,14 +538,14 @@ acl = login { authenticated = yes }</pre></div>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN566" id="AEN566">4.2. ACL-based Configuration</a></h3>
+<h3 class="section"><a name="AEN578" id="AEN578">4.2. ACL-based Configuration</a></h3>
 <p>The following table summarizes configuration options with</p>
 <p><span class="emphasis"><i class="emphasis">Variable</i></span> [ <tt class="literal">acl</tt> [ <tt class="literal">not</tt> ] <span class="emphasis"><i class="emphasis">AclName</i></span> ] <tt class="literal">=</tt> <span class="emphasis"><i class="emphasis">Argument</i></span></p>
 <p>syntax. Example:</p>
 <pre class="screen">access acl not someacl = permit
 access acl otheracl = permit
 access = deny</pre>
-<div class="informaltable"><a name="AEN578" id="AEN578"></a>
+<div class="informaltable"><a name="AEN590" id="AEN590"></a>
 <table border="1" class="CALSTABLE">
 <col width="1%" title="1">
 <col width="1%" title="2">
@@ -681,7 +682,7 @@ auto-conversion gzip acl may-compress = permit</pre></td>
 </tr>
 <tr>
 <td rowspan="5"><tt class="literal">binary-only</tt></td>
-<td colspan="2">Rejects non-binary file transfers. Will also be evaluated for <tt class="literal">SIZE</tt> calculations in ASCII mode.</td>
+<td colspan="2">Rejects non-binary file transfers. Will also be evaluated for <tt class="literal">SIZE</tt> calculations in ASCII mode. If no rule matches, the default value applies.</td>
 </tr>
 <tr>
 <td><span class="bold"><b class="emphasis">Type of Argument</b></span></td>
@@ -1000,6 +1001,7 @@ binary-only acl binary = permit</pre></td>
 <p><tt class="literal">real</tt> - accept symbolic links for non-anonymous users</p>
 </li>
 </ul>
+<p>The daemon applies this check to each component of a path below the session root, also to the components above the current directory. On a system without <tt class="literal">O_PATH</tt> (for example macOS, OpenBSD and NetBSD), the session user must have search permission on each directory of the path. On OpenBSD and NetBSD, the session user must also have read permission on each directory.</p>
 </td>
 </tr>
 <tr>
@@ -1112,18 +1114,19 @@ command = pass { acl not real = log permit }
 </pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN1257" id="AEN1257">4.3. Path-rewriting using PCRE</a></h3>
+<h3 class="section"><a name="AEN1271" id="AEN1271">4.3. Path-rewriting using PCRE</a></h3>
 <p>If compiled with PCRE (Perl Compatible Regular Expressions) support,</p>
 <p><tt class="literal">rewrite</tt> <span class="emphasis"><i class="emphasis">perl-regex replacement [ flags ]</i></span></p>
-<p>may be used to implement Perl-like file path rewriting rules. Valid flags are <tt class="literal">L</tt> (last), <tt class="literal">N</tt> (next) and <tt class="literal">R</tt> (reject). <tt class="literal">$n</tt> (or <tt class="literal">${n}</tt> for <tt class="literal">n</tt> &gt; 9) in <span class="emphasis"><i class="emphasis">replacement</i></span> will be substituted by the corresponding match in <span class="emphasis"><i class="emphasis">perl-regex</i></span>. This option is available only if PCRE support is compiled in. Example:</p>
-<pre class="screen">rewrite ^/ftp/mirror-(.*)$    /ftp/mirror/$1
-rewrite ^/tmp/test/(..)$      /tmp/test
-rewrite ^/tmp/test/../.*$     $0                     L
-rewrite ^/tmp/test/(..)(.*)   /tmp/gaga/${1}/${1}$2  L
-rewrite ^/tmp/test123         $0                     R</pre></div>
+<p>may be used to implement Perl-like file path rewriting rules. Valid flags are <tt class="literal">L</tt> (last), <tt class="literal">N</tt> (next) and <tt class="literal">R</tt> (reject). <tt class="literal">$n</tt> (or <tt class="literal">${n}</tt> for <tt class="literal">n</tt> &gt; 9) in <span class="emphasis"><i class="emphasis">replacement</i></span> will be substituted by the corresponding match in <span class="emphasis"><i class="emphasis">perl-regex</i></span>. This option is available only if PCRE support is compiled in.</p>
+<p>The rules apply to the full path name, with the root directory of the session. The first rule that matches applies. After a rule with the flag <tt class="literal">N</tt>, the rules apply again to the new path, at most 20 times; then the path is rejected. Put the regex and the replacement in double quotes, and the flag on the same line. If a regex does not compile, <b class="command">ftpd</b> stops with a configuration error. If a substitution stops with an error, for example at the PCRE2 match limit, <b class="command">ftpd</b> logs the error and rejects the path. Example:</p>
+<pre class="screen">rewrite "^/ftp/mirror-(.*)$"    "/ftp/mirror/$1"
+rewrite "^/tmp/test/(..)$"      "/tmp/test"
+rewrite "^/tmp/test/../.*$"     "$0"                     L
+rewrite "^/tmp/test/(..)(.*)"   "/tmp/gaga/${1}/${1}$2"  L
+rewrite "^/tmp/test123"         "$0"                     R</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN1273" id="AEN1273">4.4. TLS support</a></h3>
+<h3 class="section"><a name="AEN1291" id="AEN1291">4.4. TLS support</a></h3>
 <p>If compiled with TLS support, various TLS related parameters may be specified. Most of the options should obvious enough:</p>
 <ul>
 <li>
@@ -1164,7 +1167,7 @@ rewrite ^/tmp/test123         $0                     R</pre></div>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN1329" id="AEN1329">4.5. MAVIS Configuration</a></h3>
+<h3 class="section"><a name="AEN1347" id="AEN1347">4.5. MAVIS Configuration</a></h3>
 <p>Directives to configure the MAVIS backends are:</p>
 <ul>
 <li>
@@ -1180,7 +1183,7 @@ rewrite ^/tmp/test123         $0                     R</pre></div>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1347" id="AEN1347">5. Wildcard patterns</a></h2>
+<h2 class="section"><a name="AEN1365" id="AEN1365">5. Wildcard patterns</a></h2>
 <p>Limited file name globbing for the <tt class="literal">LIST</tt> and <tt class="literal">NLST</tt> commands is implemented for files in the current working directory.</p>
 <p>Recognized glob patterns are:</p>
 <ul>
@@ -1198,7 +1201,7 @@ rewrite ^/tmp/test123         $0                     R</pre></div>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1371" id="AEN1371">6. Magic cookie substitution</a></h2>
+<h2 class="section"><a name="AEN1389" id="AEN1389">6. Magic cookie substitution</a></h2>
 <p>The magic cookies used are partially compatible to those utilized by <span class="bold"><b class="emphasis">wu-ftpd</b></span>. Text and files specified using the configuration directives <span class="bold"><b class="emphasis">banner</b></span>, <span class="bold"><b class="emphasis">goodbye</b></span>, <span class="bold"><b class="emphasis">greeting</b></span>, <span class="bold"><b class="emphasis">readme</b></span> and <span class="bold"><b class="emphasis">welcome</b></span> are subject to cookie substitution.</p>
 <p>Available conversions are:</p>
 <ul>
@@ -1290,7 +1293,7 @@ rewrite ^/tmp/test123         $0                     R</pre></div>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1480" id="AEN1480">7. Sample configuration</a></h2>
+<h2 class="section"><a name="AEN1498" id="AEN1498">7. Sample configuration</a></h2>
 <p>This is from the <tt class="literal">ftpd/sample</tt> directory:</p>
 <pre class="screen">#!../obj.darwin-9.6.0-i386/ftpd
 id = spawnd {
@@ -1319,7 +1322,7 @@ id = ftpd {
 }</pre></div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1485" id="AEN1485">8. Railroad Diagrams</a></h2>
+<h2 class="section"><a name="AEN1503" id="AEN1503">8. Railroad Diagrams</a></h2>
 <div class="mediaobject">
 <p><img alt="" src="railroad/ftpd/AcceptExpr.svg"></p>
 <div class="caption">
@@ -1575,7 +1578,7 @@ id = ftpd {
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1782" id="AEN1782">9. Bugs</a></h2>
+<h2 class="section"><a name="AEN1800" id="AEN1800">9. Bugs</a></h2>
 <ul>
 <li>
 <p>The server doesn't perform a <tt class="literal">chroot</tt>(2).</p>
@@ -1596,7 +1599,7 @@ id = ftpd {
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1800" id="AEN1800">10. References</a></h2>
+<h2 class="section"><a name="AEN1818" id="AEN1818">10. References</a></h2>
 <p>The FTP Daemon hopefully conforms to the following standards and drafts:</p>
 <ul>
 <li>
@@ -1660,7 +1663,7 @@ id = ftpd {
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1842" id="AEN1842">11. Copyrights and Acknowledgements</a></h2>
+<h2 class="section"><a name="AEN1860" id="AEN1860">11. Copyrights and Acknowledgements</a></h2>
 <p>Please see the source for copyright and licensing information of individual files.</p>
 <ul>
 <li>
@@ -1699,7 +1702,7 @@ id = ftpd {
 </li>
 <li>
 <p>The end-user documentation included with the redistribution, if any, must include the following acknowledgment:</p>
-<a name="AEN1888" id="AEN1888"></a>
+<a name="AEN1906" id="AEN1906"></a>
 <blockquote class="BLOCKQUOTE">
 <p>This product includes software developed by Marc Huber (<code class="email">&lt;<a class="lk" href="mailto:Marc.Huber@web.de">Marc.Huber@web.de</a>&gt;</code>).</p>
 </blockquote>

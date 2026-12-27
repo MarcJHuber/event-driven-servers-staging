@@ -29,6 +29,7 @@
 """MAVIS: the external module with the stub backend (tactest/mavis_stub.py)."""
 
 import base64
+import functools
 import contextlib
 import ctypes
 import glob
@@ -40,6 +41,7 @@ import re
 import resource
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -49,8 +51,9 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, Syslog, concurrently, config, crypto, detect,
-                     features, needs_loopback_net, needs_syslog, prefix, run_with_group_db, syslog_outside, tacacs)
+from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, Syslog, concurrently, config, cpu_bound_connection,
+                     cpu_seconds, crypto, detect, features, needs_loopback_net, needs_syslog, prefix, run_in_pid_namespace,
+                     run_with_group_db, syslog_outside, tacacs)
 from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers, scratch_dir
 from test_radius import DICTIONARY, NAS, SECRET
 from test_radius_callcheck import MAB_USER, mab
@@ -206,9 +209,107 @@ class BackendFailedNotAscii(DaemonTestCase):
 
     def test_augmented_enable(self):
         self.backend_error("AUTH")
-        # two answers: after the MAVIS answer the daemon asks a MAVIS user again
-        r = self.connect(source="127.0.0.92").enable(["alice old", "alice old"], user="$enable$")
+        r = self.connect(source="127.0.0.92").enable("alice old", user="$enable$")
         self.assertEqual(self.answer(r), self.BACKEND_FAILED, r)
+
+
+AUGMENTED_ENABLE = Stub.module(childs=(1, 1)) + BACKEND + """
+	profile admins { enable 15 = login }
+	profile others { enable 15 = deny }
+	device augmented {
+		address = 127.0.0.92
+		key = tactest
+		augmented-enable = permit
+	}
+	ruleset {
+		rule { script { if (user == bob) { profile = admins permit } profile = others permit } }
+	}
+"""
+
+
+@needs_loopback_net
+class AugmentedEnableMavisUser(DaemonTestCase):
+    """"augmented-enable" reads one "<user> <password>" line, also when MAVIS checks the password.
+
+    The profile comes from the user name of the line: "bob" can enable, "alice" cannot.
+    """
+
+    CONFIG = AUGMENTED_ENABLE
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+        self.stub.set(users={"alice": {"password": "alicepw"}, "bob": {"password": "bobpw"}})
+
+    def enable(self, lines):
+        return self.connect(source="127.0.0.92").enable(lines, user="$enable$")
+
+    def test_one_line(self):
+        for line, status in (("bob bobpw", "PASS"), ("bob wrong", "FAIL"), ("alice alicepw", "FAIL"), (" bobpw", "FAIL")):
+            with self.subTest(line=line):
+                self.assertEqual(self.enable(line).statuses, ["GETPASS", status])
+
+    def test_no_second_line_after_the_backend_answer(self):
+        """A second line must not change the user after MAVIS checked the password of the first one."""
+        before = self.stub.count(type="AUTH")
+        r = self.enable(["alice alicepw", "bob wrong"])
+        self.assertEqual(r.statuses, ["GETPASS", "FAIL"], r)
+        self.assertEqual([(e["user"], e["result"]) for e in self.stub.requests(type="AUTH")[before:]], [("alice", "ACK")])
+        self.wait_log("authentication", "\talice\ttty0\t127.0.0.1\tenable login failed (denied)")
+
+
+@needs_loopback_net
+class AugmentedEnableEmptyRewrite(DaemonTestCase):
+    """A "rewrite user" of the device script that leaves an empty user name fails the line without a MAVIS request."""
+
+    CONFIG = "\trewrite names { rewrite /^ops-(.*)$$/ $$1 }\n" + AUGMENTED_ENABLE.replace(
+        "augmented-enable = permit", "augmented-enable = permit\n\t\tscript { rewrite user = names }")
+
+    def test_empty_user_name_after_the_rewrite(self):
+        stub = Stub(self.daemon)
+        stub.set(users={"bob": {"password": "bobpw"}})
+        r = self.connect(source="127.0.0.92").enable("ops- bobpw", user="$enable$")
+        self.assertEqual(r.statuses, ["GETPASS", "FAIL"], r)
+        self.assertEqual(stub.requests(), [])
+        self.assertEqual(self.connect(source="127.0.0.92").enable("ops-bob bobpw", user="$enable$").statuses, ["GETPASS", "PASS"])
+
+
+@needs_loopback_net
+class AugmentedEnableEmptyRewritePrefetch(AugmentedEnableEmptyRewrite):
+    """Also no INFO request with "login backend = mavis prefetch"."""
+
+    CONFIG = AugmentedEnableEmptyRewrite.CONFIG.replace("login backend = mavis", "login backend = mavis prefetch")
+
+
+@needs_loopback_net
+class AugmentedEnableMavisPrefetch(AugmentedEnableMavisUser):
+    """With "login backend = mavis prefetch" the INFO request waits for the user name of the line."""
+
+    CONFIG = AUGMENTED_ENABLE.replace("login backend = mavis", "login backend = mavis prefetch")
+
+    def test_info_for_the_user_of_the_line(self):
+        before = self.stub.count()
+        self.assertEqual(self.enable("bob bobpw").statuses, ["GETPASS", "PASS"])
+        self.assertEqual([(e["type"], e["user"]) for e in self.stub.requests()[before:]], [("INFO", "bob"), ("AUTH", "bob")])
+
+
+@needs_loopback_net
+class AugmentedEnableMavisPasswordAcl(DaemonTestCase):
+    """The password ACL sees the label that the device script sets for the user of the line, before any MAVIS request."""
+
+    CONFIG = AUGMENTED_ENABLE.replace("login backend = mavis", "login backend = mavis prefetch").replace(
+        "augmented-enable = permit", "augmented-enable = permit\n\t\tscript { if (user == bob) label = strict }") + (
+        '\tacl strictpw { if ("$${label}" == strict) permit deny }\n\tpassword acl = strictpw\n')
+
+    def test_label_of_the_device_script(self):
+        stub = Stub(self.daemon)
+        stub.set(users={"alice": {"password": "alicepw"}, "bob": {"password": "bobpw"}})
+        r = self.connect(source="127.0.0.92").enable("alice alicepw", user="$enable$")
+        self.assertEqual((r.statuses, r.server_msg), (["GETPASS", "FAIL"], "Password doesn't meet minimum requirements.\n"), r)
+        self.assertEqual(stub.requests(), [])
+        r = self.connect(source="127.0.0.92").enable("bob bobpw", user="$enable$")
+        self.assertEqual(r.statuses, ["GETPASS", "PASS"], r)
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()], [("INFO", "bob"), ("AUTH", "bob")])
 
 
 @needs_loopback_net
@@ -268,9 +369,8 @@ class UserFilterDenies(DaemonTestCase):
         self.assertEqual(r.statuses, ["GETPASS", "FAIL"], r)
 
     def test_augmented_enable(self):
-        # the refused lookup asks for the user again, as a MAVIS answer does (BackendFailedNotAscii)
-        r = self.connect(source="127.0.0.92").enable(["alice pw", "alice pw"], user="$enable$")
-        self.assertEqual(r.statuses, ["GETPASS", "GETPASS", "FAIL"], r)
+        r = self.connect(source="127.0.0.92").enable("alice pw", user="$enable$")
+        self.assertEqual(r.statuses, ["GETPASS", "FAIL"], r)
 
     def test_enable_that_asks_for_the_user(self):
         s = self.connect(source="127.0.0.93").session()
@@ -518,7 +618,7 @@ class TacinfoCache(DaemonTestCase):
         top = scratch_dir("tacinfo-cache")
         self.addCleanup(shutil.rmtree, top)
         cache = os.path.join(top, "a-directory-with-a-long-name")
-        os.mkdir(cache)
+        os.mkdir(cache, 0o700)
         d = self.start_daemon(self.POLICY.replace("@CACHE@", cache), udp=True)
         stub = Stub(d)
         stub.set(**state)
@@ -592,11 +692,15 @@ class TacinfoCacheUserTimeout(DaemonTestCase):
 
     CONFIG = None
 
-    def start(self, option, age):
-        """alice gets admins from the backend; then her cache file is age seconds old, and the backend no longer knows her."""
+    def start(self, option, age, modules=1, **scenario):
+        """alice gets admins from the backend; then her cache file is age seconds old, and the backend no longer knows her.
+
+        modules: the number of tacinfo_cache modules, all with the same directory.
+        scenario: the stub scenario after that, if it is not "the backend no longer knows her".
+        """
         cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
         self.addCleanup(shutil.rmtree, cache)
-        d = self.start_daemon('\tmavis module = tacinfo_cache {\n\t\tdirectory = "%s"\n\t\t%s\n\t}\n' % (cache, option)
+        d = self.start_daemon(modules * ('\tmavis module = tacinfo_cache {\n\t\tdirectory = "%s"\n\t\t%s\n\t}\n' % (cache, option))
                               + Stub.module(childs=(1, 1)) + BACKEND + SHELL_BY_GROUP)
         stub = Stub(d)
         stub.set(users={"alice": {"password": "pw", "member": ["admins"]}})
@@ -604,7 +708,7 @@ class TacinfoCacheUserTimeout(DaemonTestCase):
         (path,) = glob.glob(os.path.join(cache, "*", "*"))
         then = time.time() - age
         os.utime(path, (then, then))
-        stub.set(users={})
+        stub.set(**(scenario or {"users": {}}))
         return d, stub
 
     def author(self, d):
@@ -649,6 +753,100 @@ class TacinfoCacheUserTimeout(DaemonTestCase):
                 self.assertEqual(rc, code, out[-2000:])
                 if code:
                     self.assertIn("user cache timeout must be 0 or more seconds, or none", out)
+
+
+def with_syslog(test):
+    """Run test in the namespace of syslog_outside(), with the Syslog of the test as an argument."""
+    @needs_syslog
+    @unittest.skipIf(os.environ.get("TACTEST_DEBUG"), "with a debug mask, the worker logs to stderr")
+    @functools.wraps(test)
+    def run(self):
+        if not syslog_outside(self):
+            test(self, Syslog(self))
+    return run
+
+
+class TacinfoCacheNoInfoAnswer(DaemonTestCase):
+    """tacinfo_cache warns when no module answers an INFO request that the user cache timeout sent to the backend.
+
+    A backend that cannot answer INFO requests (RADIUS) needs "user cache timeout = none" (manual). The stub
+    result DOWN gives the INFO request to the next module, as radmavis does.
+    """
+
+    CONFIG = None
+    WARNING = b"tacinfo_cache: no INFO answer after the user cache timeout"
+    start = TacinfoCacheUserTimeout.start
+    author = TacinfoCacheUserTimeout.author
+
+    def warnings(self, log):
+        # a datagram after the reply: when the reader has it, it has all the messages of the worker before it
+        marker = b"tactest marker %d" % len(log.messages)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.sendto(marker, "/dev/log")
+        deadline = time.monotonic() + 5
+        while marker not in log.messages and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertIn(marker, log.messages)
+        return sum(self.WARNING in m for m in log.messages)
+
+    @with_syslog
+    def test_warning_once_an_hour(self, log):
+        """The first INFO request warns, the next one does not. The tests do not move the clock by an hour."""
+        d, stub = self.start("user cache timeout = 60", 90, users={}, result={"INFO": "DOWN"})
+        for _ in range(2):
+            self.assertEqual(self.author(d)[0], "FAIL")
+            self.assertEqual(self.warnings(log), 1, log.messages)
+        self.assertEqual([e["result"] for e in stub.requests()], ["ACK", "DOWN", "DOWN"])
+
+    @with_syslog
+    def test_one_warning_for_two_modules(self, log):
+        d, stub = self.start("user cache timeout = 60", 90, modules=2, users={}, result={"INFO": "DOWN"})
+        self.assertEqual(self.author(d)[0], "FAIL")
+        self.assertEqual(self.warnings(log), 1, log.messages)
+
+    @with_syslog
+    def test_entry_of_an_earlier_request(self, log):
+        """The NOTFOUND answer of the expired INFO request keeps its entry; a later AUTH request that skips the module
+        and gets no answer has another identity, and there is no warning. The AUTH session has the app_ctx of the INFO
+        session only if the allocator gives it the same address (glibc does; ASan does not, then the test checks less)."""
+        d, stub = self.start("user cache timeout = 60\n\t\tscript in { if ($$TACTYPE == AUTH) skip }", 90,
+                             users={}, result={"AUTH": "DOWN"})
+        with d.connect() as c:
+            c.single_connect = True
+            self.assertEqual(c.author("alice", ["service=shell", "cmd="]).status_name, "FAIL")
+            self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()][1:], [("INFO", "NOTFOUND"), ("AUTH", "DOWN")])
+        self.assertEqual(self.warnings(log), 0, log.messages)
+
+    @with_syslog
+    def test_answer_of_the_backend(self, log):
+        """The user is gone from the backend: the answer is NOTFOUND or a FAIL, and there is no warning."""
+        for scenario, result in (({"users": {}}, "NOTFOUND"), ({"users": {}, "result": {"INFO": "NAK"}}, "NAK")):
+            with self.subTest(result=result):
+                d, stub = self.start("user cache timeout = 60", 90, **scenario)
+                self.assertEqual(self.author(d)[0], "FAIL")
+                self.assertEqual([e["result"] for e in stub.requests()], ["ACK", result])
+                self.assertEqual(self.warnings(log), 0, log.messages)
+
+    @with_syslog
+    def test_no_timeout(self, log):
+        """The INFO request did not go to the backend because of the user cache timeout: no warning."""
+        for option, age in (("user cache timeout = 60", 30), ("user cache timeout = none", 365 * 86400)):
+            with self.subTest(option=option):
+                d, stub = self.start(option, age, users={}, result={"INFO": "DOWN"})
+                self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=15"]))
+                self.assertEqual([e["result"] for e in stub.requests()], ["ACK"])
+                self.assertEqual(self.warnings(log), 0, log.messages)
+        with self.subTest(option="no file"):
+            cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+            self.addCleanup(shutil.rmtree, cache)
+            d = self.start_daemon('\tmavis module = tacinfo_cache {\n\t\tdirectory = "%s"\n\t}\n' % cache
+                                  + Stub.module(childs=(1, 1)) + BACKEND + SHELL_BY_GROUP)
+            stub = Stub(d)
+            stub.set(users={}, result={"INFO": "DOWN"})
+            self.assertEqual(self.author(d)[0], "FAIL")
+            self.assertEqual([e["result"] for e in stub.requests()], ["DOWN"])
+            self.assertEqual(self.warnings(log), 0, log.messages)
 
 
 PERMIT_ADMIN = """
@@ -3330,11 +3528,12 @@ class CachedUserRealm(DaemonTestCase):
 """
         d = self.start_daemon(body, listen={"dev": "realm = dev"})
         stub = Stub(d)
-        # the reply keeps the INFO user and its groups, but not its attributes: MEMBEROF comes from the MSCH reply only
-        for info, profile, status in (({"memberof": ["cn=blocked,dc=example"]}, {"profile": "{ }"}, "PASS"),
+        # the reply keeps the INFO user with its groups and its attributes: MEMBEROF comes from the INFO reply
+        for info, profile, status in (({"memberof": ["cn=blocked,dc=example"]}, {"profile": "{ }"}, "FAIL"),
                                       ({"member": ["blocked"]}, {"profile": "{ }"}, "FAIL"),
                                       ({"member": ["blocked"]}, {}, "FAIL"),
-                                      ({"memberof": ["cn=blocked,dc=example"]}, {}, "PASS")):
+                                      ({"memberof": ["cn=blocked,dc=example"]}, {}, "FAIL"),
+                                      ({"memberof": ["cn=other,dc=example"]}, {}, "PASS")):
             stub.set(users={"alice": dict(password="apw", **info, **profile)}, result={"MSCH": "ACK"})
             before = stub.count()
             with d.connect(listener="dev") as c:
@@ -3914,12 +4113,12 @@ class CachedUserRealm(DaemonTestCase):
         perl = shutil.which("perl")
         if not perl or not {"crypto", "openssl"} <= features():
             self.skipTest("The MS-CHAP backend needs Perl and a build with WITH_CRYPTO and OpenSSL")
-        tests = os.path.dirname(os.path.dirname(tacacs.__file__))
+        harness = os.path.dirname(tacacs.__file__)
         helper = self.scratch_file("ntlm_auth", f"#!{sys.executable}\n" + """
 import sys
 
 sys.path.insert(0, %r)
-from tactest import crypto
+import crypto   # not the tactest package: its import enters a port space (mavis gives only the setenv variables)
 
 fields = dict(line.rstrip().split(": ", 1) for line in sys.stdin if ": " in line)
 challenge = bytes.fromhex(fields["LANMAN-Challenge"])
@@ -3930,7 +4129,7 @@ print("Authenticated: Yes" if ok else "Authenticated: No")
 if ok and fields.get("Request-User-Session-Key") == "Yes":
     print("User-Session-Key:", crypto.md4(crypto.nt_hash(password)).hex())
 print(".")
-""" % tests)
+""" % harness)
         os.chmod(helper, 0o755)
         lib = os.path.join(prefix(), "lib", "mavis")
         backend = os.path.join(lib, "mavis_tacplus-ng_ntlmauth.pl")
@@ -5661,7 +5860,7 @@ class TacinfoCacheMustChange(DaemonTestCase):
         top = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
         self.addCleanup(shutil.rmtree, top)
         cache = os.path.join(top, "a-directory-with-a-long-name")
-        os.mkdir(cache)
+        os.mkdir(cache, 0o700)
         other = (cache + "/")[:36]
         self.assertEqual(os.path.dirname(other), top)
         with open(other, "w") as f:
@@ -5753,7 +5952,7 @@ class TacauthLimitInterimSkip(DaemonTestCase):
         top = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
         self.addCleanup(shutil.rmtree, top)
         directory = os.path.join(top, "a-directory-with-a-long-name")
-        os.mkdir(directory)
+        os.mkdir(directory, 0o700)
         other = (directory + "/")[:36]
         self.assertEqual(os.path.dirname(other), top)
         with open(other, "w") as f:
@@ -5930,6 +6129,362 @@ class TacauthLimitLongFile(DaemonTestCase):
         self.assertGreaterEqual(len(content), 80)
         self.assertTrue(content.startswith("count = 12\n"), content)
         self.assertEqual([e["result"] for e in stub.requests()], ["NAK"] * 12)
+
+
+class CacheDirectory(DaemonTestCase):
+    """tacinfo_cache and tacauth_limit use only a directory of the daemon user that no other user can write to.
+
+    The modules checked only that the directory exists, so they used a directory that another user created.
+    """
+
+    CONFIG = None
+    MODULES = ("tacinfo_cache", "tacauth_limit")
+    # the probe files of test_probe_file_in_a_directory_that_the_daemon_cannot_write_to() cover the pids below
+    PROBE_PIDS = 4096
+
+    def login(self, module, directory, name, kept=True, daemon=None):
+        """A login that module writes to directory (kept), or one that it does not write; gives the daemon."""
+        d = daemon or self.start_daemon('\tmavis module = %s { directory = "%s" }\n' % (module, directory)
+                                        + Stub.module(childs=(1, 1)) + BACKEND + PERMIT, name=name)
+        stub = Stub(d)
+        if not daemon:
+            stub.set(users={"alice": {"password": "pw"}})
+        before = stub.count()
+        # tacinfo_cache writes an ACK, tacauth_limit a NAK
+        ack = (module == "tacinfo_cache") == kept
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw" if ack else "wrong").status_name, "PASS" if ack else "FAIL")
+        # the module gave the request to the backend
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()[before:]], [("AUTH", "alice")])
+        return d
+
+    @staticmethod
+    def files(directory):
+        return [os.path.join(top, f) for top, _, files in os.walk(directory) for f in files]
+
+    def assertCacheFile(self, directory):
+        """directory has one file, and it has its final name: <2 hex digits>/<MD5 that starts with them>."""
+        (path,) = self.files(directory)
+        self.assertRegex(os.path.relpath(path, directory), r"\A([0-9a-f]{2})/\1[0-9a-f]{30}\Z")
+
+    def directory(self, name, mode=None):
+        # absolute: the configuration and a symbolic link take the path as it is
+        top = os.path.abspath(scratch_dir(name))
+        self.addCleanup(shutil.rmtree, top)
+        if mode is not None:
+            os.chmod(top, mode)
+        return top
+
+    def test_directory_that_other_users_can_write_to_is_refused(self):
+        for module in self.MODULES:
+            for mode in (0o777, 0o1777, 0o720, 0o702):
+                with self.subTest(module=module, mode=oct(mode)):
+                    directory = self.directory("cache-mode", mode)
+                    self.login(module, directory, "%s-%o" % (module, mode))
+                    self.assertEqual(self.files(directory), [])
+
+    def test_symbolic_link_is_refused(self):
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                target = self.directory("cache-link")
+                link = target + ".link"
+                os.symlink(target, link)
+                self.addCleanup(os.unlink, link)
+                self.login(module, link, module)
+                self.assertEqual(self.files(target), [])
+
+    def test_path_that_ends_in_dot_is_refused(self):
+        """lstat() of "<link>/." and "<link>/.." follows the link."""
+        for module in self.MODULES:
+            for last in (".", ".."):
+                with self.subTest(module=module, last=last):
+                    target = self.directory("cache-dot")
+                    inner = os.path.join(target, "inner")
+                    os.mkdir(inner, 0o700)
+                    link = target + ".link"
+                    os.symlink(target if last == "." else inner, link)
+                    self.addCleanup(os.unlink, link)
+                    self.login(module, os.path.join(link, last), module)
+                    self.assertEqual(self.files(target), [])
+
+    def cache_daemon(self, module, directory, name):
+        """A daemon with module and directory, and its stub: alice is in the group admins."""
+        limit = "blacklist count = 2" if module == "tacauth_limit" else ""
+        d = self.start_daemon('\tmavis module = %s { directory = "%s" %s }\n' % (module, directory, limit)
+                              + Stub.module(childs=(1, 1)) + BACKEND + SHELL_BY_GROUP, name=name)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "member": ["admins"]}})
+        return d, stub
+
+    def cached(self, module, name):
+        """A daemon with module, after the request that writes one file; gives the daemon, the stub, the directory,
+        the path of the file relative to the directory, and the data of a file that changes the next answer."""
+        top = self.directory(name)
+        directory = os.path.join(top, "cache")
+        os.mkdir(directory, 0o700)
+        d, stub = self.cache_daemon(module, directory, name)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw" if module == "tacinfo_cache" else "wrong").status_name,
+                             "PASS" if module == "tacinfo_cache" else "FAIL")
+        (path,) = self.files(directory)
+        with open(path, "rb") as f:
+            data = f.read()
+        # tacinfo_cache: a profile for staff; tacauth_limit: more failed logins than the limit
+        other = data.replace(b"admins", b"staff") if module == "tacinfo_cache" else b"count = 9\n"
+        self.assertNotEqual(other, data)
+        return d, stub, directory, os.path.relpath(path, directory), other
+
+    def assertAnswerOfTheBackend(self, module, d):
+        """The next request does not use the file of cached(): tacinfo_cache gives the profile of admins,
+        tacauth_limit lets the login go to the backend."""
+        with d.connect() as c:
+            if module == "tacinfo_cache":
+                r = c.author("alice", ["service=shell", "cmd="])
+                self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]))
+            else:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+
+    def test_directory_replaced_after_the_init(self):
+        """The module keeps the directory of its init: a symbolic link that replaces it later has no effect."""
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                d, stub, directory, name, other = self.cached(module, module)
+                os.rename(directory, directory + ".old")
+                replaced = directory + ".new"
+                os.makedirs(os.path.join(replaced, os.path.dirname(name)), 0o700)
+                with open(os.path.join(replaced, name), "wb") as f:
+                    f.write(other)
+                os.symlink(replaced, directory)
+                before = stub.count()
+                self.assertAnswerOfTheBackend(module, d)
+                # tacinfo_cache: the file of the first request answers
+                types = [e["type"] for e in stub.requests()[before:]]
+                self.assertEqual(types, [] if module == "tacinfo_cache" else ["AUTH"])
+                kept = os.path.join(directory + ".old", name)
+                if module == "tacinfo_cache":
+                    # the module writes the answer again
+                    os.unlink(kept)
+                    with d.connect() as c:
+                        self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+                    self.assertTrue(os.path.exists(kept))
+                else:
+                    # the successful login removed the file
+                    self.assertFalse(os.path.exists(kept))
+                with open(os.path.join(replaced, name), "rb") as f:
+                    self.assertEqual(f.read(), other)
+                self.assertEqual(len(self.files(replaced)), 1)
+
+    def test_entry_that_other_users_can_change_is_not_used(self):
+        """A subdirectory or a file that is a symbolic link, or that the group or other users can write to.
+
+        Another user could make it while the directory was not private.
+        """
+        for module in self.MODULES:
+            for case in ("subdirectory-link", "subdirectory-mode", "file-link", "file-mode"):
+                with self.subTest(module=module, case=case):
+                    d, _, directory, name, other = self.cached(module, "%s-%s" % (module, case))
+                    path = os.path.join(directory, name)
+                    with open(path, "wb") as f:
+                        f.write(other)
+                    changed = os.path.dirname(path) if case.startswith("subdirectory") else path
+                    if case.endswith("link"):
+                        os.rename(changed, changed + ".moved")
+                        os.symlink(changed + ".moved", changed)
+                    else:
+                        os.chmod(changed, 0o777 if case.startswith("subdirectory") else 0o666)
+                    self.assertAnswerOfTheBackend(module, d)
+                    if case == "file-mode":
+                        # tacinfo_cache writes the answer again, the successful login removes the file
+                        if module == "tacinfo_cache":
+                            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+                        else:
+                            self.assertFalse(os.path.exists(path))
+                    else:
+                        # no write or removal through the link or in the subdirectory
+                        moved = os.path.join(changed + ".moved", os.path.basename(path)) if case == "subdirectory-link" \
+                            else changed + ".moved" if case == "file-link" else path
+                        with open(moved, "rb") as f:
+                            self.assertEqual(f.read(), other)
+
+    def test_count_file_that_is_not_correct(self):
+        """tacauth_limit: a failed login with a count file that is not correct starts a new count; in a subdirectory
+        that is not correct, the module does not count."""
+        for case in ("file-mode", "subdirectory-mode"):
+            with self.subTest(case=case):
+                d, stub, directory, name, other = self.cached("tacauth_limit", "tacauth_limit-count-" + case)
+                path = os.path.join(directory, name)
+                with open(path, "wb") as f:
+                    f.write(other)
+                os.chmod(os.path.dirname(path) if case == "subdirectory-mode" else path, 0o777)
+                before = stub.count()
+                # blacklist count = 2: the third failed login gets the refusal of the module
+                for _ in range(3):
+                    with d.connect() as c:
+                        self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+                backend = [e["type"] for e in stub.requests()[before:]]
+                if case == "file-mode":
+                    self.assertEqual(backend, ["AUTH", "AUTH"])
+                    self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+                    with open(path, "rb") as f:
+                        self.assertTrue(f.read().startswith(b"count = 2\n"))
+                else:
+                    self.assertEqual(backend, ["AUTH", "AUTH", "AUTH"])
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), other)
+
+    @unittest.skipUnless(LINUX, "the name of the temporary file has the pid of the worker")
+    def test_file_with_the_temporary_name_is_not_used(self):
+        """A file that is already there keeps its mode: the module makes a new temporary file."""
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                d, stub, directory, name, _ = self.cached(module, module + "-tmp")
+                path = os.path.join(directory, name)
+                for pid in d.workers():
+                    tmp = "%s-%s" % (path, struct.pack("=i", pid).hex())
+                    with open(tmp, "wb") as f:
+                        f.write(b"count = 0\n" + b"x" * 100)
+                    os.chmod(tmp, 0o666)
+                if module == "tacinfo_cache":
+                    # the next request needs the second write
+                    os.unlink(path)
+                before = stub.count()
+                with d.connect() as c:
+                    # the second write of the file
+                    self.assertEqual(c.pap("alice", "pw" if module == "tacinfo_cache" else "wrong").status_name,
+                                     "PASS" if module == "tacinfo_cache" else "FAIL")
+                self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+                with d.connect() as c:
+                    if module == "tacinfo_cache":
+                        r = c.author("alice", ["service=shell", "cmd="])
+                        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]))
+                    else:
+                        # the second failed login reached "blacklist count = 2"
+                        self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+                self.assertEqual([e["type"] for e in stub.requests()[before:]], ["AUTH"])
+
+    def test_directory_of_the_daemon_user_is_used(self):
+        for module in self.MODULES:
+            for mode in (0o700, 0o755):
+                with self.subTest(module=module, mode=oct(mode)):
+                    directory = self.directory("cache-used", mode)
+                    self.login(module, directory, "%s-%o" % (module, mode))
+                    self.assertCacheFile(directory)
+
+    @unittest.skipUnless(LINUX, "search-only access needs O_SEARCH or O_PATH; the test knows O_PATH only on Linux")
+    def test_directory_without_read_permission_is_used(self):
+        """Mode 0300: the module searches and writes the directory, it does not list it."""
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                directory = self.directory("cache-noread", 0o300)
+                self.addCleanup(os.chmod, directory, 0o700)
+                self.login(module, directory, module)
+                # os.walk() needs read permission
+                os.chmod(directory, 0o700)
+                self.assertCacheFile(directory)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write to a directory with mode 0500")
+    def test_directory_that_the_daemon_cannot_write_to(self):
+        """The directory passes the checks, but the write probe fails: the module is off, the login works (#145)."""
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                directory = self.directory("cache-readonly", 0o500)
+                d = self.login(module, directory, module, kept=False)
+                workers = d.workers()
+                # after the init the module could write: it stays off
+                os.chmod(directory, 0o700)
+                self.login(module, directory, module, daemon=d)
+                self.assertEqual(d.workers(), workers, "a new worker did the second login")
+                self.assertEqual(self.files(directory), [])
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user and pid namespace (Linux, unshare)")
+    @unittest.skipIf(os.geteuid() == 0, "root can write to a directory with mode 0500")
+    def test_probe_file_in_a_directory_that_the_daemon_cannot_write_to(self):
+        """A file with the name of the write probe opens also in a mode 0500 directory: the module stays off.
+
+        The name has the pid of the worker. In a new pid namespace the worker has one of the first pids.
+        """
+        if run_in_pid_namespace(self):
+            return
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                _, _, directory, name, other = self.cached(module, module + "-probe")
+                with open(os.path.join(directory, name), "wb") as f:
+                    f.write(other)
+                for pid in range(1, self.PROBE_PIDS):
+                    with open(os.path.join(directory, struct.pack("=i", pid).hex()), "wb"):
+                        pass
+                os.chmod(directory, 0o500)
+                self.addCleanup(os.chmod, directory, 0o700)
+                d, _ = self.cache_daemon(module, directory, module + "-probe-off")
+                workers = d.workers()
+                self.assertTrue(workers and max(workers) < self.PROBE_PIDS, workers)
+                self.assertAnswerOfTheBackend(module, d)
+
+    def test_missing_directory_is_created(self):
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                directory = os.path.join(self.directory("cache-missing"), "cache")
+                self.login(module, directory, module)
+                # a setgid parent gives its bit to the new directory
+                self.assertEqual(os.lstat(directory).st_mode & 0o777, 0o700)
+                self.assertCacheFile(directory)
+
+    @needs_syslog
+    def test_refusal_is_logged(self):
+        """In the namespace the test user is uid 0, and /tmp belongs to an unmapped uid."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        writable = self.directory("cache-log", 0o777)
+        target = self.directory("cache-log")
+        link = target + ".link"
+        os.symlink(target, link)
+        self.addCleanup(os.unlink, link)
+        cases = [(writable, "group or other users can write to directory %s" % writable),
+                 (link, "directory %s is a symbolic link" % link),
+                 (link + "/.", "directory %s/. ends in ." % link)]
+        owner = os.lstat("/tmp").st_uid
+        if owner != os.geteuid():
+            cases.append(("/tmp", "directory /tmp belongs to uid %d, not to uid %d" % (owner, os.geteuid())))
+        for module in self.MODULES:
+            for i, (directory, text) in enumerate(cases):
+                with self.subTest(module=module, directory=directory):
+                    # a login that the module does not write: without the check it writes nothing to /tmp
+                    self.login(module, directory, "%s-%d" % (module, i), kept=False)
+                    self.assertLogged(log, "module %s: %s" % (module, text))
+
+    def assertLogged(self, log, text):
+        text = text.encode()
+        deadline = time.monotonic() + 5
+        while not any(text in m for m in log.messages) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(any(text in m for m in log.messages), log.messages)
+
+    @needs_syslog
+    def test_entry_refusal_is_logged(self):
+        """A subdirectory that is a symbolic link; in the namespace, a file of an unmapped uid (a bind mount)."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        owner = os.lstat("/etc/passwd").st_uid
+        for module in self.MODULES:
+            for case in ("subdirectory-link", "file-owner"):
+                if case == "file-owner" and owner == os.geteuid():
+                    continue
+                with self.subTest(module=module, case=case):
+                    d, _, directory, name, _ = self.cached(module, "%s-%s-log" % (module, case))
+                    path = os.path.join(directory, name)
+                    if case == "subdirectory-link":
+                        subdirectory = os.path.dirname(path)
+                        os.rename(subdirectory, subdirectory + ".moved")
+                        os.symlink(subdirectory + ".moved", subdirectory)
+                        text = "directory %s is a symbolic link" % subdirectory
+                    else:
+                        subprocess.run(["mount", "--bind", "/etc/passwd", path], check=True)
+                        self.addCleanup(subprocess.run, ["umount", path], check=True)
+                        text = "file %s belongs to uid %d, not to uid %d" % (path, owner, os.geteuid())
+                    self.assertAnswerOfTheBackend(module, d)
+                    self.assertLogged(log, "module %s: %s" % (module, text))
 
 
 class InterimReturn(DaemonTestCase):
@@ -6217,6 +6772,56 @@ class TacinfoCacheRequestName(DaemonTestCase):
         self.scenario(d, lambda: open(flag, "w").close())
         with open(log) as f:
             self.assertEqual(f.read().split(), ["INFO", "AUTH", "INFO"])
+
+
+class CacheFileNameFields(DaemonTestCase):
+    """tacinfo_cache and tacauth_limit give two requests the same file only if each hash attribute is the same.
+
+    get_hash() joined the values with a space and left out a missing
+    attribute. The user "alice 10.1.2.3" without IPADDR (the client address
+    of the device is no IP address) then got the file of "alice" with
+    IPADDR 10.1.2.3.
+    """
+
+    CONFIG = None
+
+    def start(self, module, policy):
+        directory = tempfile.mkdtemp(prefix="cache-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory)
+        return self.start_daemon(module % directory + Stub.module(childs=(1, 1)) + BACKEND + policy)
+
+    def test_tacinfo_cache(self):
+        d = self.start('\tmavis module = tacinfo_cache { directory = "%s" }\n', SHELL_BY_GROUP)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "member": ["admins"]}})
+        with d.connect() as c:
+            r = c.author("alice", ["service=shell", "cmd="], rem_addr="10.1.2.3")
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]))
+        with d.connect() as c:
+            self.assertEqual(c.author("alice 10.1.2.3", ["service=shell", "cmd="], rem_addr="async").status_name, "FAIL")
+        with d.connect() as c:
+            r = c.author("alice", ["service=shell", "cmd="], rem_addr="10.1.2.3")
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]), "the file of alice")
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests()],
+                         [("alice", "ACK"), ("alice 10.1.2.3", "NOTFOUND")])
+
+    def test_tacauth_limit(self):
+        d = self.start("""
+	mavis module = tacauth_limit {
+		directory = "%s"
+		blacklist count = 1
+	}
+""", PERMIT)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw"}, "alice 10.1.2.3": {"password": "pw"}})
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "wrong", rem_addr="10.1.2.3").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice 10.1.2.3", "pw", rem_addr="async").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw", rem_addr="10.1.2.3").status_name, "FAIL", "the file of alice")
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests()],
+                         [("alice", "NAK"), ("alice 10.1.2.3", "ACK")])
 
 
 class SessionUserAttributes(DaemonTestCase):
@@ -6807,9 +7412,11 @@ class ScriptNesting(DaemonTestCase):
     CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT
 
     def author(self, profile):
+        """A profile of 1 to 3 MB takes up to 2 s of CPU time in an ASan build: under load, the reply takes longer."""
         Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": profile}, "alice": {"password": "pw"}})
         with self.connect() as other:
-            r = self.connect().author("bob", ["service=shell", "cmd="])
+            with cpu_bound_connection(self.daemon) as c:
+                r = c.author("bob", ["service=shell", "cmd="])
             self.assertEqual(other.pap("alice", "pw").status_name, "PASS")
         return r.status_name, r.args
 
@@ -7155,6 +7762,63 @@ class UncachedReplyProfile(DaemonTestCase):
     @unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
     def test_mschap_reply_expiry_applies(self):
         self.assertEqual(self.login("mschap", "{ valid until = 2001-01-01 }"), "FAIL")
+
+
+class UncachedReplyAttributes(DaemonTestCase):
+    """Without a cache period, a CHAP, MS-CHAP or MFA reply keeps the attributes of the answer that made the user."""
+
+    CONFIG = None
+
+    DENY_BLOCKED = """
+	ruleset { rule { script { if (memberof == "cn=blocked,dc=example") { deny } permit } } }
+"""
+
+    def login(self, method, info_memberof, reply):
+        """reply: the script out action for the final reply, for example "unset $$MEMBEROF"."""
+        tactype = {"chap": "CHAP", "mschap": "MSCH"}[method]
+        module = Stub.module(childs=(1, 1), script="""
+        script out {
+            if ($$TACTYPE == %s) { %s }
+        }
+""" % (tactype, reply))
+        backend = "\t%s backend = mavis prefetch\n" % {"chap": "chap", "mschap": "ms-chap"}[method]
+        d = self.start_daemon(module + BACKEND + backend + self.DENY_BLOCKED)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw", "memberof": [info_memberof]}}, result={"MSCH": "ACK"})
+        with d.connect() as c:
+            status = getattr(c, method)("alice", "apw").status_name
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", tactype])
+        return status
+
+    def check(self, method):
+        for info, reply, status in (("cn=blocked,dc=example", "unset $$MEMBEROF", "FAIL"),
+                                    ("cn=blocked,dc=example", 'set $$MEMBEROF = "\\"cn=other,dc=example\\""', "FAIL"),
+                                    ("cn=other,dc=example", "unset $$MEMBEROF", "PASS")):
+            with self.subTest(info=info, reply=reply):
+                self.assertEqual(self.login(method, info, reply), status)
+
+    def test_chap_reply_keeps_the_info_memberof(self):
+        self.check("chap")
+
+    @unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
+    def test_mschap_reply_keeps_the_info_memberof(self):
+        self.check("mschap")
+
+    def test_mfa_reply_keeps_the_memberof_of_the_auth_answer(self):
+        module = Stub.module(childs=(1, 1), script="""
+        script out {
+            if ($$TACTYPE == MFA) { unset $$MEMBEROF }
+        }
+""")
+        log = 'log memberof { destination = "$tmp/memberof.log" authentication format = "$${user} memberof=[$${memberof}]" }\n'
+        d = self.start_daemon(module + BACKEND + "\tmavis mfa = yes\n" + log + "\tauthentication log = memberof\n" + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw", "memberof": ["cn=staff,dc=example"]}}, result={"MFA": "ACK"})
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "MFA"])
+        line = d.wait_log("memberof", "alice memberof=").splitlines()[-1]
+        self.assertTrue(line.endswith(' alice memberof=["cn=staff,dc=example"]'), line)
 
 @unittest.skipUnless(shutil.which("perl"), "the backend is a Perl script")
 class ShadowPasswordSalt(DaemonTestCase):
@@ -7609,13 +8273,6 @@ class AttributePastLastInLibrary(unittest.TestCase):
         self.lib.av_char_to_array(self.ac, ctypes.create_string_buffer(b"56 x\n"), None)
         self.assertEqual(self.cb.value, b"a\rb")
         self.assertIsNone(self.lib.av_get(self.ac, 56))
-
-
-def cpu_seconds(pid):
-    """utime + stime of a process (Linux)."""
-    with open("/proc/%d/stat" % pid) as f:
-        fields = f.read().rsplit(")", 1)[1].split()
-    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
 
 class Children(DaemonTestCase):

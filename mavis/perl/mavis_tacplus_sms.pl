@@ -253,6 +253,8 @@ while ($in = <>) {
 				$result = MAVIS_FINAL;
 		    } else {
 				$V[AV_A_RESULT] = AV_V_RESULT_OK;
+				# a one-time password must not get into the cache of the daemon
+				$V[AV_A_PASSWORD_ONESHOT] = "1";
 				$V[AV_A_PASSWORD] = $secret;
 				$result = MAVIS_DOWN;
 		    }

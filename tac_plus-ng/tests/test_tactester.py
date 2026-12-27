@@ -342,11 +342,13 @@ class MalformedReply(unittest.TestCase):
 
     ADDRESS = "127.0.0.1"
 
-    def serve(self, attributes, trailer):
-        """Answer one Access-Request with an Access-Accept: attributes, Message-Authenticator, trailer.
+    def serve(self, attributes, trailer, wrong=None, code=ACCESS_ACCEPT):
+        """Answer one request with a reply of code (default Access-Accept): attributes, Message-Authenticator, trailer.
 
         tactester looks for the Message-Authenticator before it dumps the
-        reply, so a malformed attribute must come after it.
+        reply, so a malformed attribute must come after it. wrong: ("ra", i)
+        changes byte i of the Response Authenticator, ("ma", i) byte i of
+        the Message-Authenticator before the Response Authenticator is computed.
         """
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.addCleanup(sock.close)
@@ -359,12 +361,16 @@ class MalformedReply(unittest.TestCase):
             identifier, request_authenticator = req[1], req[4:20]
             ma = len(attributes) + 2
             attrs = attributes + bytes([radius.MESSAGE_AUTHENTICATOR, 18]) + bytes(16) + trailer
-            head = struct.pack("!BBH", ACCESS_ACCEPT, identifier, radius.HEADER_LEN + len(attrs))
-            mac = hmac.new(SECRET.encode(), head + request_authenticator + attrs, hashlib.md5).digest()
-            attrs = attrs[:ma] + mac + attrs[ma + 16:]
+            head = struct.pack("!BBH", code, identifier, radius.HEADER_LEN + len(attrs))
+            mac = bytearray(hmac.new(SECRET.encode(), head + request_authenticator + attrs, hashlib.md5).digest())
+            if wrong and wrong[0] == "ma":
+                mac[wrong[1]] ^= 1
+            attrs = attrs[:ma] + bytes(mac) + attrs[ma + 16:]
             # RFC 2865 3: MD5(Code + Identifier + Length + Request Authenticator + Attributes + secret)
-            auth = hashlib.md5(head + request_authenticator + attrs + SECRET.encode()).digest()
-            sock.sendto(head + auth + attrs, peer)
+            auth = bytearray(hashlib.md5(head + request_authenticator + attrs + SECRET.encode()).digest())
+            if wrong and wrong[0] == "ra":
+                auth[wrong[1]] ^= 1
+            sock.sendto(head + bytes(auth) + attrs, peer)
 
         t = threading.Thread(target=answer, daemon=True)
         t.start()
@@ -380,12 +386,181 @@ class MalformedReply(unittest.TestCase):
                     lines = run_tactester(self, tmp, self.ADDRESS, port, "-m", "authc", "-u", "alice", "-p", "alicepw")
                 self.assertEqual(lines, ["authc ack", "Reply-Message=ok", "Message-Authenticator=..."])
 
+    def test_reply_with_one_wrong_byte_is_refused(self):
+        """The first and the last byte of the Response Authenticator and of the Message-Authenticator."""
+        for mode, code, args in (("authc", ACCESS_ACCEPT, ("-p", "alicepw")),
+                                 ("acct", ACCOUNTING_RESPONSE, ("Acct-Status-Type=Start",))):
+            for wrong in (("ra", 0), ("ra", 15), ("ma", 0), ("ma", 15), None):
+                with self.subTest(mode=mode, wrong=wrong):
+                    port = self.serve(bytes([radius.REPLY_MESSAGE, 4]) + b"ok", b"", wrong=wrong, code=code)
+                    with tempfile.TemporaryDirectory() as tmp:
+                        lines = run_tactester(self, tmp, self.ADDRESS, port, "-m", mode, "-u", "alice", *args)
+                    if wrong:
+                        self.assertEqual(lines, [mode + " nak"])
+                    else:
+                        self.assertEqual(lines, [mode + " ack", "Reply-Message=ok", "Message-Authenticator=..."])
+
     def test_two_byte_attribute_at_the_end(self):
         """An attribute of only type and length is valid at the end of the packet too."""
         port = self.serve(b"", bytes([radius.REPLY_MESSAGE, 2]))
         with tempfile.TemporaryDirectory() as tmp:
             lines = run_tactester(self, tmp, self.ADDRESS, port, "-m", "authc", "-u", "alice", "-p", "alicepw")
         self.assertEqual(lines, ["authc ack", "Message-Authenticator=...", "Reply-Message="])
+
+
+def authen_reply(status, msg=b"", data=b""):
+    return struct.pack("!BBHH", status, 0, len(msg), len(data)) + msg + data
+
+
+def author_reply(status, args=(), msg=b"", data=b""):
+    """RFC 8907 6.2: the fixed fields, the argument lengths, the server message, the data, the arguments."""
+    return (struct.pack("!BBHH", status, len(args), len(msg), len(data)) + bytes(len(a) for a in args) + msg + data
+            + b"".join(args))
+
+
+def acct_reply(status, msg=b"", data=b""):
+    return struct.pack("!HHB", len(msg), len(data), status) + msg + data
+
+
+AUTHEN_PASS, AUTHEN_GETPASS, AUTHOR_PASS_ADD, ACCT_SUCCESS = 1, 5, 1, 1
+
+
+@unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
+class TacacsReply(unittest.TestCase):
+    """A TACACS+ server whose replies have a length that no valid reply has, or arguments after a server message."""
+
+    ADDRESS = "127.0.0.1"
+    CLIENT = """
+id = tactester {
+	server tacacs.tcp {
+		protocol = tacacs.tcp
+		destination address = @ADDRESS@
+		destination port = @PORT@
+		timeout = 60
+		retry = 0
+	}
+}
+"""
+    # longer than the 30 s of run_tactester(): a client that waits for a reply body that does not come fails the test
+    # TACACS+ modes of tactester, and the replies before the reply of the test
+    MODES = {"authc pap": (["-m", "authc", "-A", "pap"], []),
+             "authc ascii": (["-m", "authc"], []),
+             "authc ascii, second reply": (["-m", "authc"], [authen_reply(AUTHEN_GETPASS, b"Password: ")]),
+             "authz": (["-m", "authz"], []),
+             "acct": (["-m", "acct"], [])}
+
+    def serve(self, replies, length=None, split=False):
+        """Answer each packet of one connection with the next reply; length: the header length of the last reply.
+
+        split: send the first half of each reply, wait, then the rest, so that the client gets it in two reads.
+        """
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(srv.close)
+        srv.bind((self.ADDRESS, 0))
+        srv.listen(1)
+        srv.settimeout(30)
+
+        def exact(conn, n):
+            data = b""
+            while len(data) < n:
+                chunk = conn.recv(n - len(data))
+                if not chunk:
+                    raise EOFError
+                data += chunk
+            return data
+
+        def answer():
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.settimeout(30)
+                    for i, body in enumerate(replies):
+                        hdr = exact(conn, 12)
+                        exact(conn, struct.unpack("!I", hdr[8:12])[0])
+                        n = length if length is not None and i == len(replies) - 1 else len(body)
+                        # the version and session of the request, the next sequence number, TAC_PLUS_UNENCRYPTED_FLAG
+                        reply = hdr[:2] + bytes([hdr[2] + 1, 1]) + hdr[4:8] + struct.pack("!I", n) + body
+                        if split:
+                            conn.sendall(reply[:len(reply) // 2])
+                            time.sleep(0.5)
+                            reply = reply[len(reply) // 2:]
+                        conn.sendall(reply)
+                        sent.append(i)
+                    conn.recv(1)
+            except Exception as e:
+                errors.append(e)
+
+        sent, errors = [], []
+        t = threading.Thread(target=answer, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 30)
+        self.server = (t, sent, errors, len(replies))
+        return srv.getsockname()[1]
+
+    def client(self, port, *args):
+        """The output lines of tactester; the server of serve() must have sent each reply."""
+        with tempfile.TemporaryDirectory() as tmp:
+            lines = run_tactester(self, tmp, self.ADDRESS, port, "-u", "alice", "-p", "alicepw", *args,
+                                  client=self.CLIENT, server="tacacs.tcp")
+        t, sent, errors, n = self.server
+        t.join(30)
+        self.assertEqual((len(sent), errors), (n, []), "the server did not send each reply")
+        return lines
+
+    def test_reply_longer_than_any_valid_reply(self):
+        """A reply length of almost 2 GB (no body follows) is a failed request, not a buffer of that size."""
+        for name, (args, before) in self.MODES.items():
+            with self.subTest(name):
+                port = self.serve(before + [b""], length=0x7FFFFF00)
+                self.assertEqual(self.client(port, *args), [args[1] + " nak"])
+
+    def test_reply_shorter_than_its_fixed_fields(self):
+        for name, (args, before) in self.MODES.items():
+            with self.subTest(name):
+                # no body follows: a client that accepts the length waits for it
+                port = self.serve(before + [b""], length=2)
+                self.assertEqual(self.client(port, *args), [args[1] + " nak"])
+
+    def test_reply_length_limits(self):
+        """The fixed fields alone pass; one byte less, or one byte more than the largest valid reply, fails."""
+        cases = {"authc pap": (authen_reply(AUTHEN_PASS), 6 + 2 * 0xFFFF),
+                 "authz": (author_reply(AUTHOR_PASS_ADD), 6 + 2 * 0xFFFF + 255 * 256),
+                 "acct": (acct_reply(ACCT_SUCCESS), 5 + 2 * 0xFFFF)}
+        for name, (fixed, largest) in cases.items():
+            args = self.MODES[name][0]
+            with self.subTest(name, length=len(fixed)):
+                self.assertEqual(self.client(self.serve([fixed]), *args), [args[1] + " ack"])
+            # no body follows: a client that accepts the length waits for it
+            for length in (len(fixed) - 1, largest + 1):
+                with self.subTest(name, length=length):
+                    self.assertEqual(self.client(self.serve([b""], length=length), *args), [args[1] + " nak"])
+
+    def test_valid_replies(self):
+        replies = {"authc pap": [authen_reply(AUTHEN_PASS, b"welcome")],
+                   "authc ascii": [authen_reply(AUTHEN_GETPASS, b"Password: "), authen_reply(AUTHEN_PASS, b"welcome")],
+                   "acct": [acct_reply(ACCT_SUCCESS, b"recorded", b"data")],
+                   # the largest replies: a stream gives them in more than one read
+                   "largest authc pap": [authen_reply(AUTHEN_PASS, b"m" * 0xFFFF, b"d" * 0xFFFF)],
+                   "largest acct": [acct_reply(ACCT_SUCCESS, b"m" * 0xFFFF, b"d" * 0xFFFF)]}
+        for name, body in replies.items():
+            with self.subTest(name):
+                args = self.MODES[name.replace("largest ", "")][0]
+                port = self.serve(body, split=name.startswith("largest"))
+                self.assertEqual(self.client(port, *args), [args[1] + " ack"])
+
+    def test_authorization_arguments_after_a_server_message(self):
+        args = [b"priv-lvl=15", b"cmd=show"]
+        for name, msg, data in (("no message", b"", b""), ("message", b"hello", b""),
+                                ("message and data", b"hello", b"some data")):
+            with self.subTest(name):
+                port = self.serve([author_reply(AUTHOR_PASS_ADD, args, msg, data)])
+                self.assertEqual(self.client(port, "-m", "authz"), ["authz ack", "priv-lvl=15", "cmd=show"])
+
+    def test_largest_authorization_reply(self):
+        """255 arguments of 255 bytes, a server message and data of 65535 bytes each; tactester keeps 64 arguments."""
+        args = [b"a%03d=" % i + b"x" * 250 for i in range(255)]
+        port = self.serve([author_reply(AUTHOR_PASS_ADD, args, b"m" * 0xFFFF, b"d" * 0xFFFF)], split=True)
+        self.assertEqual(self.client(port, "-m", "authz"), ["authz ack"] + [a.decode() for a in args[:64]])
 
 
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
@@ -833,12 +1008,14 @@ class RequestSize(unittest.TestCase):
         sock.bind((self.ADDRESS, 0))
         sock.settimeout(5)
         sizes = []
+        done = threading.Event()
 
         def answer():
-            try:
-                req, peer = sock.recvfrom(65536)
-            except socket.timeout:
-                return
+            # until tactester exits: a request comes before that, or never
+            while not select.select([sock], [], [], 0.05)[0]:
+                if done.is_set():
+                    return
+            req, peer = sock.recvfrom(65536)
             sizes.append(len(req))
             if requests is not None:
                 requests.append(req)
@@ -853,10 +1030,13 @@ class RequestSize(unittest.TestCase):
         t = threading.Thread(target=answer, daemon=True)
         t.start()
         args = ["-m", mode, "-u", "alice"] + (["-p", "alicepw"] if mode == "authc" else []) + attributes
-        with tempfile.TemporaryDirectory() as tmp:
-            lines = run_tactester(self, tmp, self.ADDRESS, sock.getsockname()[1], *args, client=client,
-                                  returncode=returncode)
-        t.join(10)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                lines = run_tactester(self, tmp, self.ADDRESS, sock.getsockname()[1], *args, client=client,
+                                      returncode=returncode)
+        finally:    # also when run_tactester() fails: the thread must stop before cleanup closes sock
+            done.set()
+            t.join(10)
         sock.setblocking(False)
         try:    # a request that came after answer() stopped waiting
             sizes.append(len(sock.recv(65536)))
@@ -949,6 +1129,13 @@ class RequestSize(unittest.TestCase):
                 lines, sizes = self.send(mode, ["NAS-Port=1"] * 65, returncode=255)
                 self.assertEqual(sizes, [], lines)
                 self.assertIn("more than 64 attributes", lines)
+
+    def test_server_stops_when_tactester_fails(self):
+        """A failed run_tactester() left answer() polling a socket that cleanup closes: a ValueError in the thread."""
+        before = set(threading.enumerate())
+        with self.assertRaises(AssertionError):
+            self.send("authc", ["NAS-Port=1"] * 65)     # tactester exits with 255, no request
+        self.assertEqual([t for t in threading.enumerate() if t not in before], [])
 
     def test_attribute_type_without_an_encoder(self):
         """An octets attribute: tactester wrote a Vendor-Specific attribute with no sub-attribute and sent it."""

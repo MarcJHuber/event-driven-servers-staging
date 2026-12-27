@@ -293,6 +293,25 @@ class TaggedAttributes(CallCheckCase):
 
 
 @needs_loopback_net
+class TaggedAttributeDebug(CallCheckCase):
+    """The ACL debug output gives the tag of a string attribute once escaped, as rad_attr_val_dump() does."""
+
+    CONFIG = '\tdebug redirect = "$tmp/report.log"\n\tdebug = ACL\n' + TaggedAttributes.CONFIG
+
+    def test_tag_in_the_debug_output(self):
+        self.assertEqual(mab(self.radius(SECRET)).code_name, "Access-Accept")
+        path = os.path.join(self.daemon.tmp, "report.log")
+        deadline = time.monotonic() + 5
+        while True:
+            with open(path, errors="replace") as f:
+                content = f.read()
+            if "Tunnel-Private-Group-ID" in content or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        self.assertIn("set 'Tunnel-Private-Group-ID=\\0011234'", content)
+
+
+@needs_loopback_net
 class CallCheckLog(CallCheckCase):
     """The authentication log gives the result of a MAB request: the answer of the backend or the deny of the profile."""
 

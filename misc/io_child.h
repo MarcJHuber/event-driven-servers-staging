@@ -19,5 +19,7 @@ void io_child_set(pid_t, void (*)(pid_t, void *, int), void *);
 void io_child_reap(void);
 void io_child_ign(pid_t);
 void io_child_closefrom(int);
+// 0: done, or nothing to do; 1: the process may not change ids (EPERM, EINVAL) and keeps them and its groups; -1: a change failed, no exec
+int io_child_set_ids(uid_t, gid_t);
 
 #endif

@@ -181,6 +181,9 @@ while ($in = <>) {
 		if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_INFO || (!$authorize_only && ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH
 			|| $V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW || $V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHAL))) {
 			$V[AV_A_RESULT] = AV_V_RESULT_OK;
+			# the back-end checks each password: the daemon must not keep a hash of it
+			$V[AV_A_PASSWORD_ONESHOT] = "1"
+				if !$authorize_only && grep { $_ eq $V[AV_A_TACTYPE] } (AV_V_TACTYPE_AUTH, AV_V_TACTYPE_CHPW);
 			$result = MAVIS_FINAL;
 		} else {
 			# this module does not check CHAP, MS-CHAP or MFA: the next module, if any, does; the result stays

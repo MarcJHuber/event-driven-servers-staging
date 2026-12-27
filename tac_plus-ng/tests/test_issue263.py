@@ -79,6 +79,15 @@ class MsChap(DaemonTestCase):
         """The v2 crash came before the user lookup, so an unknown user crashed the worker too."""
         self.assertEqual(self.login(2, "whatever", user="ghost"), "FAIL")
 
+    def test_nt_response_with_one_wrong_byte_fails(self):
+        """The first and the last byte: an NT response that differs in one byte only is wrong too."""
+        for version in (1, 2):
+            for byte in (0, 23):
+                with self.subTest(version=version, byte=byte):
+                    self.assertEqual(self.connect().mschap("alice", "alicepw", version=version, flip=byte).status_name,
+                                     "FAIL")
+            self.assertEqual(self.login(version, "alicepw"), "PASS")
+
 
 if __name__ == "__main__":
     unittest.main()

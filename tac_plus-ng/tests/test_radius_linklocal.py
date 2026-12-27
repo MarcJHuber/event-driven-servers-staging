@@ -190,7 +190,7 @@ class LinkLocalQueue(LinkLocalBase):
     def start(self):
         port = free_udp_port("::1")
         self.daemon = self.start_daemon(POLICY, spawnd="\tlisten { address = :: port = %d protocol = UDP }\n" % port)
-        return port, free_udp_port("::1", {port})
+        return port, free_udp_port("::1")
 
     def test_same_link_local_client_on_two_links(self):
         """The clients differ only in the scope of their address (fe80::1 on each link, to one fd00: server address)."""
@@ -225,7 +225,7 @@ class LinkLocalReplySocket(LinkLocalBase):
         port = free_udp_port("::1")
         hook.start_daemon(POLICY, spawnd="\tlisten { address = :: port = %d protocol = UDP }\n"
                           "\tspawn { instances min = 1 instances max = 1 }\n" % port)
-        cport = free_udp_port("::1", {port})
+        cport = free_udp_port("::1")
         a, b = [self.link_local_client(device, cport) for device in DEVICES]
         hook.arm("pause-before")
         a.sendto(link_local_request(1), (GLOBAL_SERVER, port))

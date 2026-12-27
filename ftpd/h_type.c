@@ -17,6 +17,12 @@ void h_type(struct context *ctx, char *arg)
 {
     DebugIn(DEBUG_COMMAND);
 
+    if (ctx->transfer_in_progress) {
+	reply(ctx, MSG_501_Transfer_in_progress);
+	DebugOut(DEBUG_COMMAND);
+	return;
+    }
+
     ctx->use_ascii = tolower((int) *arg) == 'a';
     replyf(ctx, MSG_200_transfer_type, ctx->use_ascii ? "ASCII" : "BINARY");
 

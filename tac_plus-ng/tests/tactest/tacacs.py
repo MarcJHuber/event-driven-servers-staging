@@ -132,6 +132,15 @@ def _b(value):
     return str(value).encode()
 
 
+def _flip(value, index):
+    """value with byte index changed (index None: value unchanged)."""
+    if index is None:
+        return value
+    b = bytearray(value)
+    b[index] ^= 1
+    return bytes(b)
+
+
 def _args(args):
     """AV pairs as a list of bytes; str items are UTF-8 encoded."""
     out = [_b(a) for a in args]
@@ -627,31 +636,34 @@ class Session:
         kw.setdefault("version", VERSION_ONE)
         return Dialog([self.start(user=user, data=password, authen_type=AUTHEN_TYPE_PAP, **kw)])
 
-    def chap(self, user, password, challenge=None, ppp_id=1, **kw):
-        """CHAP (RFC 8907 5.4.2.3): id, challenge and MD5(id + secret + challenge) in START."""
+    def chap(self, user, password, challenge=None, ppp_id=1, flip=None, **kw):
+        """CHAP (RFC 8907 5.4.2.3): id, challenge and MD5(id + secret + challenge) in START.
+
+        flip: the index of a response byte to change.
+        """
         if challenge is None:
             challenge = os.urandom(16)
-        response = hashlib.md5(bytes([ppp_id]) + _b(password) + challenge).digest()
+        response = _flip(hashlib.md5(bytes([ppp_id]) + _b(password) + challenge).digest(), flip)
         kw.setdefault("version", VERSION_ONE)
         return Dialog([self.start(user=user, data=bytes([ppp_id]) + challenge + response,
                                   authen_type=AUTHEN_TYPE_CHAP, service=AUTHEN_SVC_PPP, **kw)])
 
-    def mschap(self, user, password, version=2, ppp_id=1, **kw):
+    def mschap(self, user, password, version=2, ppp_id=1, flip=None, **kw):
         """MS-CHAP v1 (RFC 2433) or v2 (RFC 2759), as RFC 8907 5.4.2.4/5 puts them in START.
 
         v1: id, 8-byte challenge, LM response (zeros), NT response, flags.
         v2: id, 16-byte authenticator challenge, peer challenge, 8 reserved
-        bytes, NT response, flags.
+        bytes, NT response, flags. flip: the index of an NT response byte to change.
         """
         nt = crypto.nt_hash(password)
         if version == 1:
             challenge = os.urandom(8)
-            response = bytes(24) + crypto.challenge_response(challenge, nt) + b"\x01"
+            response = bytes(24) + _flip(crypto.challenge_response(challenge, nt), flip) + b"\x01"
             authen_type = AUTHEN_TYPE_MSCHAP
         else:
             challenge, peer = os.urandom(16), os.urandom(16)
             hashed = crypto.mschapv2_challenge_hash(peer, challenge, _b(user))
-            response = peer + bytes(8) + crypto.challenge_response(hashed, nt) + b"\x00"
+            response = peer + bytes(8) + _flip(crypto.challenge_response(hashed, nt), flip) + b"\x00"
             authen_type = AUTHEN_TYPE_MSCHAPV2
         kw.setdefault("version", VERSION_ONE)
         return Dialog([self.start(user=user, data=bytes([ppp_id]) + challenge + response,

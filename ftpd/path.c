@@ -69,6 +69,22 @@ char *parsepath(struct context *ctx, char *path)
     return tmp;
 }
 
+#ifdef WITH_PCRE2
+/* a "." or ".." component, or a dotfile when they are not allowed: a capture can copy them from the client path */
+static int dot_component(const char *p, int allow_dotfiles)
+{
+    while (*p) {
+	size_t l;
+	p += strspn(p, "/");
+	l = strcspn(p, "/");
+	if (*p == '.' && (!allow_dotfiles || l == 1 || (l == 2 && p[1] == '.')))
+	    return -1;
+	p += l;
+    }
+    return 0;
+}
+#endif				/* WITH_PCRE2 */
+
 char *buildpath(struct context *ctx, char *path)
 {
     static char tmp[PATH_MAX + 1];
@@ -109,39 +125,51 @@ char *buildpath(struct context *ctx, char *path)
     }
 #ifdef WITH_PCRE2
     if (t && PCRE_exec(t, pcretmp, sizeof(pcretmp)))
-	t = *pcretmp ? pcretmp : NULL;
+	t = (*pcretmp && !dot_component(pcretmp, ctx->allow_dotfiles)) ? pcretmp : NULL;
 #endif				/* WITH_PCRE2 */
     Debug((DEBUG_PATH, "- %s = %s\n", __func__, t ? t : "NULL"));
     return t;
 }
 
-/* check_incoming: returns TRUE if valid upload path */
+/* is_incoming: returns TRUE if valid upload path, st describes its directory; changes no ids */
 
-int check_incoming(struct context *ctx, char *path, u_int mask)
+int is_incoming(struct context *ctx, char *path, struct stat *st)
 {
-    char *t;
-    struct stat st;
-    Debug((DEBUG_PATH, "  check_incoming %s\n", path));
-    Debug((DEBUG_PATH, "  test1 %d\n", ctx->incoming ? 1 : 0));
-    Debug((DEBUG_PATH, "  test2 %s\n", strrchr(path, '/')));
+    struct stat root;
+    int res;
+    Debug((DEBUG_PATH, "  is_incoming %s\n", path));
 
-    if (!ctx->incoming || !(t = strrchr(path, '/')) || regexec(ctx->incoming, path, 0, NULL, 0))
+    if (!ctx->incoming || !strchr(path, '/'))
 	return 0;
-    *t = 0;
-    Debug((DEBUG_PATH, "  regex passed"));
-    if (stat(path, &st)) {
-	*t = '/';
+    if ((res = regexec(ctx->incoming, path, 0, NULL, 0))) {
+	if (res != REG_NOMATCH) {
+	    char buf[160];
+	    regerror(res, ctx->incoming, buf, sizeof(buf));
+	    logmsg("%s: match error for the upload regex: %s", ctx->user, buf);
+	}
 	return 0;
     }
-    *t = '/';
+    // never the directory "/": its owner is not an upload directory owner
+    if (stat("/", &root) || (root.st_dev == st->st_dev && root.st_ino == st->st_ino))
+	return 0;
+    Debug((DEBUG_PATH, "  regex passed"));
+    return -1;
+}
+
+/* check_incoming: as is_incoming(), then acts as the owner of the upload directory */
+
+int check_incoming(struct context *ctx, char *path, struct stat *st, u_int mask)
+{
+    if (!is_incoming(ctx, path, st))
+	return 0;
     UNUSED_RESULT(seteuid(0));
     setgroups(0, NULL);
-    UNUSED_RESULT(setegid(st.st_gid));
-    UNUSED_RESULT(seteuid(st.st_uid));
-    current_uid = st.st_uid;
-    current_gid = st.st_gid;
+    UNUSED_RESULT(setegid(st->st_gid));
+    UNUSED_RESULT(seteuid(st->st_uid));
+    current_uid = st->st_uid;
+    current_gid = st->st_gid;
     update_ids = -1;
-    ctx->umask = mask ? mask : (u_int) (~(st.st_mode & 0777) | 022);
+    ctx->umask = mask ? mask : (u_int) (~(st->st_mode & 0777) | 022);
     Debug((DEBUG_PATH, "  umask set to %.4o\n", ctx->umask));
     return -1;
 }

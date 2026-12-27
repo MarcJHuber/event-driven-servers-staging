@@ -371,10 +371,6 @@ class ScriptOrder(DaemonTestCase):
 		rule parent-realm {
 			script { if (user == realm) { profile = parent-realm permit } }
 		}
-		# the harness logs in as this user after each test; a failed login costs the failure delay
-		rule probe {
-			script { if (user =~ /^tactest-generation-/) permit }
-		}
 	}
 	realm bottomup {
 %s	}

@@ -337,6 +337,8 @@ while ($in = <>) {
 	}
 
 	$V[AV_A_RESULT] = AV_V_RESULT_OK;
+	# the back-end checks each password: the daemon must not keep a hash of it
+	$V[AV_A_PASSWORD_ONESHOT] = "1";
 
 	$result = MAVIS_FINAL;
 	goto bye;

@@ -135,6 +135,7 @@ void socket2buffer(struct context *ctx, int cur __attribute__((unused)))
 		    Debug((DEBUG_PROC, "- %s: inflateEnd\n", __func__));
 		    return;
 		}
+		ctx->zstream_inflate = 1;
 		ctx->filesize = 0;
 	    }
 	    do {

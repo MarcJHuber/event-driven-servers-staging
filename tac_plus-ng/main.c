@@ -56,6 +56,7 @@
 #endif
 
 #ifdef WITH_SSL
+#include <openssl/crypto.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <openssl/err.h>
@@ -735,7 +736,7 @@ static int haproxy_autodetect(int s, struct scm_data_accept_ext *sd_ext)
 	    h = sd_ext->realm->default_host;
 	return (h->haproxy_autodetect == TRISTATE_YES);
     }
-    return 1;
+    return (sd_ext->realm->default_host->haproxy_autodetect == TRISTATE_YES);
 }
 
 static void accept_control_singleprocess(int s, struct scm_data_accept *sd)
@@ -1415,7 +1416,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 	if (SSL_version(ctx->tls) == TLS1_3_VERSION) {
 	    unsigned char buf[ctx->host->tls_psk_key->key.len];
 	    if (ctx->host->tls_psk_key->key.len != SSL_SESSION_get_master_key(SSL_get_session(ctx->tls), buf, ctx->host->tls_psk_key->key.len)
-		|| memcmp(buf, ctx->host->tls_psk_key->key.txt, ctx->host->tls_psk_key->key.len)) {
+		|| CRYPTO_memcmp(buf, ctx->host->tls_psk_key->key.txt, ctx->host->tls_psk_key->key.len)) {
 		// OpenSSL fall-through due to wrong client psk
 		reject_conn(ctx, "PSK", __func__, __LINE__);
 		return;

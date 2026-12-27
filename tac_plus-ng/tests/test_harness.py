@@ -38,6 +38,7 @@ import errno
 import glob
 import io
 import os
+import re
 import resource
 import select
 import shlex
@@ -141,9 +142,9 @@ def suppressions(path=SUPPRESSIONS):
 class Harness(DaemonTestCase):
     CONFIG = None       # every test starts and breaks its own daemon
 
-    def start(self, body=POLICY, ports=(), **kw):
+    def start(self, body=POLICY, **kw):
         """A daemon this test is about to break: no crash detectors at the end, but no leftovers either."""
-        d = self.start_daemon(body, check=False, ports=ports, **kw)
+        d = self.start_daemon(body, check=False, **kw)
         with d.connect() as c:          # make sure a worker serves this daemon
             self.assertTrue(c.pap("alice", "alicepw").ok)
         return d
@@ -245,6 +246,28 @@ class Harness(DaemonTestCase):
         second.check()
         self.assertEqual(detect.Baseline(d, since=second).marker(), [], "reported twice")
 
+    @unittest.skipUnless(LINUX, "worker discovery needs /proc")
+    def test_harness_finds_the_workers_of_a_program_that_is_a_link(self):
+        """sbin/<program> links to a file of another name: spawnd execs the link, so the workers have its name."""
+        real = daemon.binary(self.PROGRAM)
+        top = daemon.scratch_dir("link-prefix")
+        self.addCleanup(shutil.rmtree, top)
+        os.makedirs(os.path.join(top, "prefix", "sbin"))
+        os.makedirs(os.path.join(top, "other"))
+        for name in os.listdir(daemon.prefix()):
+            if name != "sbin":
+                os.symlink(os.path.join(daemon.prefix(), name), os.path.join(top, "prefix", name))
+        for name in os.listdir(os.path.dirname(real)):
+            os.symlink(os.path.join(os.path.dirname(real), name), os.path.join(top, "prefix", "sbin", name))
+        os.unlink(os.path.join(top, "prefix", "sbin", self.PROGRAM))
+        shutil.copy2(real, os.path.join(top, "other", "other-name"))
+        os.symlink(os.path.join(top, "other", "other-name"), os.path.join(top, "prefix", "sbin", self.PROGRAM))
+        env = mock.patch.dict(os.environ, {"TACTEST_PREFIX": os.path.join(top, "prefix")})
+        env.start()
+        self.addCleanup(env.stop)
+        d = self.start()
+        self.assertEqual(len(d.workers()), 1, d.descendants())
+
     @unittest.skipUnless(LINUX, "process discovery needs /proc")
     def test_harness_descendants_without_children_files(self):
         """Without children files (no CONFIG_PROC_CHILDREN), descendants() reads all of /proc once and finds the same tree."""
@@ -267,6 +290,36 @@ class Harness(DaemonTestCase):
         with mock.patch.object(daemon, "PROC_CHILDREN", False), mock.patch.object(daemon, "all_processes", counted):
             self.assertEqual(d.descendants(), tree)
         self.assertEqual(len(scans), 1)
+
+    @unittest.skipUnless(LINUX, "process discovery needs /proc")
+    def test_harness_census_leaves_out_llvm_symbolizer(self):
+        """A sanitizer runtime starts llvm-symbolizer as a child of a worker; it ends with the worker. Not a crash.
+
+        A MAVIS child with that name stands in for it; a MAVIS child with another name that dies is still reported.
+        The stand-in is a link with that name to Python, which reads its input to the end: the worker keeps the pipe
+        open. Not a link to sleep: a multi-call coreutils (uutils) exits at once when it does not know the name.
+        """
+        links = daemon.scratch_dir("symbolizer")
+        self.addCleanup(shutil.rmtree, links)
+        script = os.path.join(links, "read-input.py")
+        with open(script, "w") as f:
+            f.write("import sys\nsys.stdin.buffer.read()\n")
+        for name in ("llvm-symbolizer", "other"):
+            with self.subTest(name=name):
+                path = os.path.join(links, name)
+                os.symlink(sys.executable, path)
+                # argv[0] is the path of the Python of the tests: Python finds its library from it
+                d = self.start(POLICY + "\tmavis module = external {\n\t\texec = \"%s\" \"%s\" \"%s\"\n"
+                               "\t\tchilds min = 1\n\t\tchilds max = 1\n\t}\n"
+                               % tuple(p.replace("$", "$$") for p in (path, sys.executable, script)))
+                worker = self.only_worker(d)
+                child = poll(lambda: [p for p in daemon.children(worker) if daemon.proc_name(p) == name], 5)
+                self.assertTrue(child, "no MAVIS child %s" % name)
+                base = detect.Baseline(d)
+                os.kill(child[0], signal.SIGKILL)
+                self.assertTrue(poll(lambda: not detect.alive(child[0]), 10), "the MAVIS child did not exit")
+                died = ["process %d below the master died during the test" % child[0]]
+                self.assertEqual(base.census(), [] if name == "llvm-symbolizer" else died)
 
     def test_harness_teardown_kills_detached_processes(self):
         """Workers setsid() and spawn MAVIS children: all must be gone after stop()."""
@@ -296,16 +349,6 @@ class Harness(DaemonTestCase):
         self.assertEqual(d.stop(remove=False), [])
         survivors = [p for p, s in procs.items() if detect.alive(p, s)]
         self.assertEqual(survivors, [])
-
-    def test_harness_retries_port_on_exit_75(self):
-        """spawnd exits with EX_TEMPFAIL if it can't bind; start() then picks a new port."""
-        with socket.socket() as busy:
-            busy.bind(("127.0.0.1", 0))
-            busy.listen(1)
-            taken = busy.getsockname()[1]
-            d = self.start(ports=[taken])
-        self.assertEqual(d.exit_codes, [75])
-        self.assertNotEqual(d.port, taken)
 
     def test_harness_reload_waits_for_new_generation(self):
         d = self.start()
@@ -428,214 +471,84 @@ class ListenerPorts(DaemonTestCase):
         self.assertEqual(len(set(tcp)), len(tcp), tcp)
         self.assertEqual(len(set(udp)), len(udp), udp)
 
-    def test_distinct_ports_when_the_block_wraps(self):
-        """UDP is held on the first 4 ports of the block and TCP on the last 3, so the allocator comes back to the first port."""
-        both = set()
-        for _ in range(20):     # the test holds UDP on some of these ports, so they must be free for UDP too
-            port = daemon.free_port("127.0.0.1")
-            with contextlib.suppress(daemon.DaemonError):
-                both.add(daemon.PortAllocator([port]).take("127.0.0.1", socket.SOCK_DGRAM))
-        block = sorted(both)[:7]
-        self.assertEqual(len(block), 7, block)
-        allocator = daemon.PortAllocator(block)
-        allocator.next = 0
-        with contextlib.ExitStack() as held:
-            for kind, ports in ((socket.SOCK_DGRAM, block[:4]), (socket.SOCK_STREAM, block[4:])):
-                for port in ports:
-                    s = held.enter_context(socket.socket(socket.AF_INET, kind))
-                    s.bind(("127.0.0.1", port))
-            with mock.patch.object(daemon, "_allocator", lambda: allocator):
-                d = self.start_daemon(POLICY, udp=True, listen={"a": ""})
-        self.assertEqual((d.port, d.udp_port, d.ports["a"], d.exit_codes), (block[0], block[4], block[1], []))
+    def unbound_only(self):
+        """The template with its listener on an address that is not local (EADDRNOTAVAIL).
 
-
-class TestPorts(unittest.TestCase):
-    """free_port() and free_udp_port() give ports that the kernel does not give to bind(0) or connect().
-
-    Each pytest-xdist worker has a block of its own, so the workers cannot take each other's ports either.
-    """
-
-    WORKERS = 4
-    COUNT = 50
-
-    def ports_of(self, worker, ephemeral=None, unprivileged=None):
-        """COUNT TCP and COUNT UDP ports, in the order that the xdist worker with port block <worker> gets them.
-
-        worker None is a run without xdist.
-
-        A small block gives fewer ports, at least 1: they fill at most half of it, so held ports do not make them repeat.
-        ephemeral replaces the ephemeral range of the kernel, for example "1024 60999", and unprivileged
-        the first port that a process without privileges can bind.
+        spawnd binds all listeners before it exits: no listener may bind, or the readiness check can see it first.
         """
-        env = dict(os.environ, TACTEST_PORT_BLOCK=str(worker), PYTEST_XDIST_WORKER_COUNT=str(self.WORKERS))
-        if worker is None:
-            for name in ("TACTEST_PORT_BLOCK", "PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT"):
-                env.pop(name, None)
-        with tempfile.TemporaryDirectory() as tmp:
-            code = "from tactest import daemon\n"
-            for name, value in (("EPHEMERAL", ephemeral), ("UNPRIVILEGED", unprivileged)):
-                if value:
-                    with open(os.path.join(tmp, name), "w") as f:
-                        f.write(value + "\n")
-                    code += "daemon.%s = %r\n" % (name, f.name)
-            code += ("count = min(%d, max(1, len(daemon.port_block()) // 4))\n"
-                     "print(*[get('127.0.0.1') for get in (daemon.free_port, daemon.free_udp_port) for _ in range(count)])"
-                     % self.COUNT)
-            out = subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(os.path.abspath(__file__)), env=env,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True,
-                                 timeout=60).stdout
-        ports = [int(port) for port in out.split()]
-        self.assertTrue(ports, "port block %s gave no ports" % worker)
-        return ports
+        if daemon.local_address("192.0.2.1"):    # an address of the host, or ip_nonlocal_bind
+            self.skipTest("192.0.2.1 can bind on this host")
+        first = "\tlisten { address = $address port = $port }\n"
+        self.assertIn(first, config.BASE)
+        return config.BASE.replace(first, "\tlisten { address = 192.0.2.1 port = $port }\n")
 
-    def assert_outside(self, ephemeral):
-        first, last = sorted(map(int, ephemeral.split()))
-        for worker in (*range(self.WORKERS), None):     # None: a run without xdist
-            inside = [port for port in self.ports_of(worker, ephemeral) if first <= port <= last]
-            self.assertEqual(inside, [], "block %s: ports in the ephemeral range %d-%d" % (worker, first, last))
+    def test_may_exit(self):
+        """may_exit: start() returns a spawnd that exited at its start, with its exit code."""
+        d = Daemon(POLICY, name=self.id().split(".")[-1], template=self.unbound_only())
+        self._scratch.append(d)
+        self.addCleanup(self._finish_daemon, d, False)
+        d.start(may_exit=True)
+        self.assertEqual((d.proc.returncode, d.exit_code), (daemon.EX_TEMPFAIL, daemon.EX_TEMPFAIL))
 
-    @unittest.skipUnless(daemon.ephemeral_range(), "the kernel does not tell its ephemeral range")
-    def test_outside_the_ephemeral_range(self):
-        self.assert_outside("%d %d" % daemon.ephemeral_range())
+    def test_exit_at_the_start_fails(self):
+        """Without may_exit, an exit at the start is a DaemonError with the bind error of one start, and exit_code has the code."""
+        with self.assertRaisesRegex(daemon.DaemonError, "exited with code %d during startup" % daemon.EX_TEMPFAIL) as e:
+            self.start_daemon(POLICY, template=self.unbound_only())
+        d = self._scratch[-1]
+        self.assertEqual(d.exit_code, daemon.EX_TEMPFAIL)
+        with open(d.stderr_path, errors="replace") as f:
+            binds = re.findall(r"bind to \[192\.0\.2\.1\]:\d+ failed: .*", f.read())
+        self.assertEqual(len(binds), 1, binds)     # one start of spawnd
+        self.assertIn(binds[0], str(e.exception))
 
-    SYSCTL = """#!/bin/sh
-printf "%s " "$@" > "$0.args"
-[ "$2" = net.inet.ip.portrange.first ] || [ "$2" = net.inet.ip.portfirst ] || exit 1
-printf '%s\\n%s\\n' 10000 65535
-"""
-
-    def sysctl_range(self, platform, script=SYSCTL):
-        """ephemeral_range() and the arguments of sysctl, with no EPHEMERAL file and a fake sysctl."""
-        with tempfile.TemporaryDirectory() as tmp:
-            sysctl = os.path.join(tmp, "sysctl")
-            with open(sysctl, "w") as f:
-                f.write(script)
-            os.chmod(sysctl, 0o755)
-            with mock.patch.object(daemon, "EPHEMERAL", os.path.join(tmp, "none")), \
-                    mock.patch.object(sys, "platform", platform), \
-                    mock.patch.dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]):
-                found = daemon.ephemeral_range()
-            with contextlib.suppress(FileNotFoundError), open(sysctl + ".args") as f:
-                return found, f.read().split()
-            return found, None
-
-    def test_ephemeral_range_from_sysctl(self):
-        """Off Linux, the range comes from sysctl: net.inet.ip.portrange on FreeBSD and macOS, portfirst on OpenBSD."""
-        for platform, names in (("freebsd14", ["net.inet.ip.portrange.first", "net.inet.ip.portrange.last"]),
-                                ("darwin", ["net.inet.ip.portrange.first", "net.inet.ip.portrange.last"]),
-                                ("openbsd7", ["net.inet.ip.portfirst", "net.inet.ip.portlast"])):
-            with self.subTest(platform=platform):
-                self.assertEqual(self.sysctl_range(platform), ((10000, 65535), ["-n"] + names))
-
-    def test_ephemeral_range_without_sysctl(self):
-        """When sysctl fails, or the system has no known sysctl names, port_block() uses FALLBACK_PORTS."""
-        self.assertEqual(self.sysctl_range("freebsd14", "#!/bin/sh\nexit 1\n")[0], None)
-        self.assertEqual(self.sysctl_range("sunos5"), (None, None))
-
-    def test_ephemeral_range_from_1024(self):
-        """With no ports below the ephemeral range, the tests take the ports above it."""
-        self.assert_outside("1024 60999")
-
-    def test_reversed_ephemeral_range(self):
-        """FreeBSD keeps a first port above the last port, and takes the ports between the two."""
-        self.assert_outside("60000 10000")
-
-    def test_no_privileged_ports(self):
-        """The tests run without privileges too, so they take no port that only a privileged process can bind."""
-        for worker in range(self.WORKERS):
-            low = [port for port in self.ports_of(worker, "32768 60999", "32768") if port < 32768]
-            self.assertEqual(low, [], "gw%d: privileged ports" % worker)
-
-    def test_no_ports_outside_the_ephemeral_range(self):
-        with self.assertRaises(subprocess.CalledProcessError) as raised:
-            self.ports_of(None, "1024 65535")
-        self.assertIn("DaemonError", raised.exception.stderr)
-
-    def test_no_port_65535(self):
-        """No block has port 65535: ldap3 refuses it, so a slapd there fails each login through the Python back-end."""
-        with tempfile.NamedTemporaryFile("w") as ephemeral, tempfile.NamedTemporaryFile("w") as unprivileged:
-            ephemeral.write("32768 60999\n")
-            unprivileged.write("1024\n")
-            ephemeral.flush()
-            unprivileged.flush()
-            for worker in (*range(self.WORKERS), None):
-                env = {"TACTEST_PORT_BLOCK": str(worker), "PYTEST_XDIST_WORKER_COUNT": str(self.WORKERS)}
-                with self.subTest(worker=worker), mock.patch.object(daemon, "EPHEMERAL", ephemeral.name), \
-                        mock.patch.object(daemon, "UNPRIVILEGED", unprivileged.name), mock.patch.dict(os.environ, env):
-                    if worker is None:
-                        os.environ.pop("TACTEST_PORT_BLOCK")
-                        os.environ.pop("PYTEST_XDIST_WORKER", None)
-                    self.assertNotIn(65535, daemon.port_block())
-
-    def test_workers_get_disjoint_ports(self):
-        self.assert_disjoint()
-
-    def test_workers_get_disjoint_ports_of_a_small_range(self):
-        """176 ports above the ephemeral range give each of the 4 workers 44 ports."""
-        self.assert_disjoint("1024 65358")
-
-    def test_workers_get_disjoint_ports_of_a_tiny_range(self):
-        """8 ports above the ephemeral range give each of the 4 workers 2 ports, and each worker samples both."""
-        self.assert_disjoint("1024 65526")
-
-    def assert_disjoint(self, ephemeral=None):
-        seen = {}
-        for worker in range(self.WORKERS):
-            ports = self.ports_of(worker, ephemeral)
-            for sample in (ports[:len(ports) // 2], ports[len(ports) // 2:]):    # TCP, UDP
-                self.assertEqual(len(set(sample)), len(sample), "gw%d gave a port twice: %s" % (worker, sample))
-            for port in ports:
-                self.assertEqual(seen.setdefault(port, worker), worker, "gw%d and gw%d got port %d"
-                                 % (seen[port], worker, port))
-
-    CRASH = """import os
-import time
-
-from tactest.daemon import free_port
-
-open("collected-" + os.environ["PYTEST_XDIST_WORKER"], "w").close()
+    @unittest.skipUnless(LINUX, "reads /proc/<pid>/fd")
+    def test_stdin_goes_to_spawnd(self):
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        d = self.start_daemon(POLICY, stdin=r)
+        self.assertEqual(os.stat("/proc/%d/fd/0" % d.pid).st_ino, os.fstat(r).st_ino)
 
 
-def test_crash():
-    worker = os.environ["PYTEST_XDIST_WORKER"]
-    if worker == "gw1":
-        os._exit(1)
-    deadline = time.monotonic() + 60
-    while worker == "gw0" and not os.path.exists("collected-gw2") and time.monotonic() < deadline:
-        time.sleep(0.1)     # gw0 lives until the replacement of gw1 has its port block
+def process_with_a_child(test):
+    """(pid, child pid, start time of the child): a shell with a child, a new process with a reused PID in the tests."""
+    other = subprocess.Popen(["sh", "-c", "sleep 60 & echo $!; wait"], stdout=subprocess.PIPE, text=True)
+    test.addCleanup(other.wait)     # the shell reaps its child and exits
+    test.addCleanup(other.stdout.close)
+    child = int(other.stdout.readline())
+    start = daemon.proc_stat(child)[2]
+    test.addCleanup(lambda: daemon.alive(child, start) and os.kill(child, signal.SIGKILL))
+    return other.pid, child, start
 
 
-def test_port():
-    free_port("127.0.0.1")
-    with open(os.environ["PYTEST_XDIST_WORKER"], "w") as f:
-        f.write(os.environ["TACTEST_PORT_BLOCK"])
-"""
+@unittest.skipUnless(LINUX, "Daemon.descendants() reads /proc")
+class StopAfterReap(DaemonTestCase):
+    """Daemon.stop() kills no process through a PID that it saw before the reap of the master: the PID can be reused."""
 
-    def test_replacement_worker_gets_ports(self):
-        """xdist replaces crashed gw1 with gw2: gw2 gets the port block of gw1, not the block of gw0, which still runs."""
-        here = os.path.dirname(os.path.abspath(__file__))
-        with tempfile.TemporaryDirectory() as tmp:
-            with open(os.path.join(tmp, "test_crash.py"), "w") as f:
-                f.write(self.CRASH)
-            env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, (here, os.environ.get("PYTHONPATH")))))
-            for name in ("PYTEST_ADDOPTS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD"):    # -k deselects, no autoload drops xdist
-                env.pop(name, None)
-            subprocess.run([sys.executable, "-m", "pytest", "-n", "2", "--dist", "each", "-p", "conftest",
-                            "-p", "no:cacheprovider", "test_crash.py"], cwd=tmp, env=env,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
-            blocks = {}
-            for worker in ("gw0", "gw1", "gw2"):
-                with contextlib.suppress(FileNotFoundError), open(os.path.join(tmp, worker)) as f:
-                    blocks[worker] = f.read()
-        self.assertEqual(blocks, {"gw0": "0", "gw2": "1"})
+    CONFIG = None
 
-    def test_held_port_is_skipped(self):
-        for kind, get in ((socket.SOCK_STREAM, daemon.free_port), (socket.SOCK_DGRAM, daemon.free_udp_port)):
-            with self.subTest(kind=kind.name), socket.socket(socket.AF_INET, kind) as held:
-                held.bind(("127.0.0.1", get("127.0.0.1")))
-                free = get("127.0.0.1")
-                ports = daemon.PortAllocator([held.getsockname()[1], free])
-                self.assertEqual([ports.take("127.0.0.1", kind) for _ in range(3)], [free] * 3)
+    def test_no_kill_in_a_second_stop(self):
+        """A test can stop its daemon before the cleanup stops it again; the second stop() kills nothing."""
+        d = self.start_daemon(POLICY, check=False)     # check=False: the test stops the daemon
+        self.assertEqual(d.stop(remove=False), [])
+        pid, child, start = process_with_a_child(self)
+        # new processes with the PID of the master and of a worker
+        d.proc.pid = pid
+        d.seen[child] = start
+        self.assertEqual(d.stop(remove=False), [])
+        self.assertTrue(daemon.alive(child, start), "the second stop() killed a process with a reused PID")
+
+    def test_no_search_below_a_reaped_master(self):
+        """stop() does not look for descendants of a master that start() reaped: its PID can name another process now."""
+        d = Daemon(POLICY, name=self.id().split(".")[-1], template=ListenerPorts.unbound_only(self))
+        self._scratch.append(d)
+        self.addCleanup(self._finish_daemon, d, False)
+        d.start(may_exit=True)
+        self.assertEqual(d.proc.returncode, daemon.EX_TEMPFAIL)
+        pid, child, start = process_with_a_child(self)
+        d.proc.pid = pid
+        self.assertEqual(d.stop(remove=False), [])
+        self.assertTrue(daemon.alive(child, start), "stop() killed a child of the new process with the PID of the master")
 
 
 @needs_udp_diag
@@ -1536,6 +1449,217 @@ class Children(unittest.TestCase):
         self.assertIn(child.pid, found)
 
 
+# clears its dumpable flag (prctl(PR_SET_DUMPABLE, 0)) for each line it reads, then writes "x" ("e" if the flag stays
+# set); it listens on a TCP port
+NOT_DUMPABLE_ON_REQUEST = """
+import ctypes, socket, sys
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen()
+sys.stdout.write("x")
+sys.stdout.flush()
+libc = ctypes.CDLL(None)
+for line in sys.stdin:
+    libc.prctl(4, 0, 0, 0, 0)
+    sys.stdout.write("e" if libc.prctl(3, 0, 0, 0, 0) else "x")
+    sys.stdout.flush()
+"""
+
+SPLICE_LEN = 0x5EED     # finds the splice() of PipeMutex in /proc/<tid>/syscall
+
+
+class PipeMutex:
+    """A thread holds the mutex of a pipe: splice() from an empty socket keeps it until the socket gets EOF.
+
+    A process with the last reference to the read end then stops in its exit, in pipe_release(), after exit released
+    its memory and closed its fds and before the zombie: state D, PF_EXITING, and /proc/<pid>/fd belongs to root.
+    """
+
+    def __init__(self):
+        self.r, self.w = os.pipe()
+        self.sock, self.peer = socket.socketpair()
+        self.tid = None
+        self.thread = threading.Thread(target=self._splice, daemon=True)
+
+    def _splice(self):
+        self.tid = threading.get_native_id()
+        with contextlib.suppress(OSError):
+            os.splice(self.sock.fileno(), self.w, SPLICE_LEN)
+
+    def _asleep_in_splice(self):
+        if self.tid is None:
+            return False
+        with open("/proc/self/task/%d/syscall" % self.tid) as f:
+            call = f.read().split()     # number, 6 arguments, sp, pc; or "running"
+        return (proc_stat(self.tid)[0] == "S" and len(call) > 5
+                and [int(call[i], 16) for i in (1, 3, 5)] == [self.sock.fileno(), self.w, SPLICE_LEN])
+
+    def hold(self):
+        self.thread.start()
+        if not poll(self._asleep_in_splice, 10):
+            raise AssertionError("the thread does not sleep in splice()")
+
+    def release(self):
+        self.peer.close()       # EOF: splice() returns and unlocks the pipe
+        if self.thread.ident is not None:
+            self.thread.join()
+        self.sock.close()
+        for fd in (self.r, self.w):
+            if fd is not None:
+                os.close(fd)
+        self.r = self.w = None
+
+
+def in_its_exit(pid):
+    """pid sleeps in its exit after exit released its memory: state D, PF_EXITING, and vsize 0."""
+    with open("/proc/%d/stat" % pid) as f:
+        data = f.read()
+    fields = data[data.rindex(")") + 2:].split()
+    return fields[0] == "D" and bool(int(fields[6]) & daemon.PF_EXITING) and fields[20] == "0"
+
+
+@unittest.skipUnless(LINUX, "/proc/<pid>/fd")
+class TcpFds(unittest.TestCase):
+    """tcp_fds() and socket_inodes() raise for a live process whose fds they cannot read, not for a process in its exit.
+
+    PipeMutex holds a child in its exit. A live child clears its dumpable flag, which gives the same EACCES. A test
+    skips where /proc/<pid>/fd stays readable then, for example for root.
+    """
+
+    def skip_where_fds_readable(self, child):
+        try:
+            os.readlink("/proc/%d/fd/0" % child.pid)
+        except PermissionError:
+            return
+        except FileNotFoundError:   # in its exit: fd 0 is closed, but this user can search /proc/<pid>/fd
+            pass
+        self.skipTest("this user reads /proc/<pid>/fd of a process that is not dumpable or in its exit")
+
+    def child(self):
+        child = subprocess.Popen([sys.executable, "-c", NOT_DUMPABLE_ON_REQUEST],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.addCleanup(child.stdin.close)
+        self.addCleanup(child.stdout.close)
+        self.assertEqual(child.stdout.read(1), b"x")
+        self.assertEqual(len(daemon.tcp_fds(child.pid)), 1, "no TCP socket in the child while it is dumpable")
+        return child
+
+    def not_dumpable(self, child):
+        child.stdin.write(b"\n")
+        child.stdin.flush()
+        self.assertEqual(child.stdout.read(1), b"x")
+        self.skip_where_fds_readable(child)
+
+    def held_child(self):
+        """(a child with the last reference to the read end of a pipe, the PipeMutex of that pipe)."""
+        mutex = PipeMutex()
+        child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"], pass_fds=(mutex.r,))
+        os.close(mutex.r)
+        mutex.r = None
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.addCleanup(mutex.release)      # first: the child cannot end its exit before
+        mutex.hold()
+        return child, mutex
+
+    def stop_in_its_exit(self, child):
+        child.kill()
+        self.assertTrue(poll(lambda: in_its_exit(child.pid), 10), "the child does not sleep in its exit")
+        self.skip_where_fds_readable(child)
+
+    def hidden_after_the_list(self, child, hide):
+        """os.listdir() of /proc/<pid>/fd of child succeeds, then hide(child) runs before the readlink()."""
+        path, real = "/proc/%d/fd" % child.pid, os.listdir
+
+        def listdir(name):
+            out = real(name)
+            if name == path:
+                hide(child)
+            return out
+        return mock.patch.object(daemon.os, "listdir", listdir)
+
+    def test_live_process_that_is_not_dumpable(self):
+        child = self.child()
+        self.not_dumpable(child)
+        with self.assertRaises(PermissionError):
+            daemon.tcp_fds(child.pid)
+
+    def test_process_in_its_exit(self):
+        child, mutex = self.held_child()
+        self.stop_in_its_exit(child)
+        self.assertEqual(daemon.tcp_fds(child.pid), [])
+        self.assertTrue(in_its_exit(child.pid), "the child left the state during the call")
+        mutex.release()
+        self.assertEqual(child.wait(10), -signal.SIGKILL)
+
+    def test_live_process_that_hides_its_fds_after_the_list(self):
+        for function in (daemon.tcp_fds, daemon.socket_inodes):
+            with self.subTest(function=function.__name__):
+                child = self.child()
+                with self.hidden_after_the_list(child, self.not_dumpable), self.assertRaises(PermissionError):
+                    function(child.pid)
+
+    def test_process_that_enters_its_exit_after_the_list(self):
+        for function in (daemon.tcp_fds, daemon.socket_inodes):
+            with self.subTest(function=function.__name__):
+                child, mutex = self.held_child()
+                with self.hidden_after_the_list(child, self.stop_in_its_exit):
+                    self.assertFalse(function(child.pid))
+                self.assertTrue(in_its_exit(child.pid), "the child left the state during the call")
+                mutex.release()
+                self.assertEqual(child.wait(10), -signal.SIGKILL)
+
+
+# loads every test module of the directory argv[1] and writes the load errors
+LOAD_ALL_MODULES = """
+import sys, unittest
+loader = unittest.TestLoader()
+loader.discover(sys.argv[1])
+sys.stdout.write("".join(loader.errors))
+sys.exit(1 if loader.errors else 0)
+"""
+
+
+class ModuleLoad(unittest.TestCase):
+    """The test modules load where /proc has not all Linux files.
+
+    A tmpfs on /proc holds no files (LINUX is false, as on FreeBSD and OpenBSD), or only self/task (LINUX is true,
+    and /proc/self/uid_map is absent, as on a kernel without CONFIG_USER_NS).
+    """
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare") and shutil.which("mount"),
+                         "a user and mount namespace (Linux, unshare, mount)")
+    @unittest.skipIf("address" in daemon.sanitizers("tac_plus-ng"),
+                     "the modules run tac_plus-ng when they load, and AddressSanitizer needs /proc")
+    def test_tmpfs_proc(self):
+        tactest.skip_without_namespace(self)
+        for setup in ("mount -t tmpfs none /proc", "mount -t tmpfs none /proc && mkdir -p /proc/self/task"):
+            with self.subTest(setup=setup):
+                p = subprocess.run(tactest.UNSHARE + ["sh", "-c", setup + ' && exec "$@"', "sh",
+                                                      sys.executable, "-c", LOAD_ALL_MODULES,
+                                                      os.path.dirname(os.path.abspath(__file__))],
+                                   env={**os.environ, "TACTEST_PREFIX": daemon.prefix()}, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300, check=False)
+                self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
+
+
+class TcpFdsInANamespace(unittest.TestCase):
+    """A TcpFds test that runs for the test user also runs for uid 0 of a namespace that maps to the test user."""
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user namespace (Linux, unshare)")
+    def test_process_in_its_exit_in_a_nested_namespace(self):
+        """The map of the inner namespace is 0 0 1, and uid 0 of the parent is the test user."""
+        result = unittest.TestResult()
+        TcpFds("test_process_in_its_exit").run(result)
+        self.assertEqual(result.failures + result.errors, [])
+        if result.skipped:
+            self.skipTest(result.skipped[0][1])
+        tactest.run_in_namespace(self, "test_harness.TcpFds.test_process_in_its_exit", {}, None,
+                                 unshare=tactest.UNSHARE + ["unshare", "--user", "--map-root-user"])
+
+
 @unittest.skipUnless(LINUX, "process state from /proc")
 class Sigstop(unittest.TestCase):
     """sigstop() returns only when the process is stopped, and fails for a process that is gone."""
@@ -1689,9 +1813,53 @@ class NamespaceCollection(unittest.TestCase):
         self.assertEqual(nodes, ["test_vrf.py::Namespace::test_vrf_tests_in_a_network_namespace"])
 
     def test_excluding_all_inner_cases_leaves_no_namespace_runner(self):
-        proc = self.collect("test_pammavis.py", "not ascii and not pap and not LegacyRequests")
+        proc = self.collect("test_pammavis.py", "not ascii and not pap and not LegacyRequests and not LockedAccount")
         self.assertEqual(proc.returncode, 5, proc.stdout + proc.stderr)
         self.assertNotIn("::Namespace::", proc.stdout)
+
+
+class NamespaceRunner(unittest.TestCase):
+    """tactest.run_in_namespace(): the runs of run_in_pid_namespace() and syslog_outside()."""
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user and pid namespace (Linux, unshare)")
+    def test_pid_namespace_ends_with_unshare(self):
+        """A timeout kills unshare: the processes in its pid namespace end too."""
+        tactest.skip_without_namespace(self, tactest.UNSHARE_PID)
+        r, w = os.pipe()
+        try:
+            # sleep keeps w open while it runs
+            with self.assertRaises(subprocess.TimeoutExpired):
+                subprocess.run(tactest.UNSHARE_PID + ["sleep", "60"], pass_fds=(w,), stdin=subprocess.DEVNULL,
+                               timeout=1)
+            os.close(w)
+            w = -1
+            self.assertEqual(select.select([r], [], [], 10)[0], [r], "a process in the namespace still runs")
+            self.assertEqual(os.read(r, 1), b"")
+        finally:
+            os.close(r)
+            if w > -1:
+                os.close(w)
+
+    def run_script(self, test):
+        """"python test_mavis.py <test>": the namespace gets the test by the name of its module, not __main__."""
+        p = subprocess.run([sys.executable, "test_mavis.py", "-v", test],
+                           cwd=os.path.dirname(os.path.abspath(__file__)),
+                           env=dict(os.environ, TACTEST_PREFIX=daemon.prefix()), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300, check=False)
+        out = p.stdout.decode("utf-8", "replace")
+        self.assertEqual(p.returncode, 0, out)
+        self.assertRegex(out, r"\nRan 1 test in [^\n]+\n\nOK\s*\Z", out)
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user and pid namespace (Linux, unshare)")
+    @unittest.skipIf(os.geteuid() == 0, "the test skips as root")
+    def test_pid_namespace_test_run_as_a_script(self):
+        tactest.skip_without_namespace(self, tactest.UNSHARE_PID)
+        self.run_script("CacheDirectory.test_probe_file_in_a_directory_that_the_daemon_cannot_write_to")
+
+    @needs_syslog
+    def test_syslog_test_run_as_a_script(self):
+        tactest.skip_without_namespace(self)
+        self.run_script("CacheDirectory.test_refusal_is_logged")
 
 
 class SambaDcStart(unittest.TestCase):
@@ -1845,6 +2013,118 @@ class SambaDcStart(unittest.TestCase):
                                      ["samba-dc", "samba-dc.env", "samba-dc.log", "samba-dc.rc"])
                     with open(os.path.join(tmp, "ci", "build", "samba-dc.rc")) as f:
                         self.assertEqual(f.read(), "3\n")
+
+# An external MAVIS back-end that answers ACK. For the first request, a child of it uses argv[1] s of CPU time and
+# stays (with argv[3] "zombie": exits, and the back-end does not wait for it); for the next request, the back-end
+# stops the child and uses argv[2] s itself. With no arguments, it only answers.
+CHILD_WORK_BACKEND = r"""
+import os, signal, sys, time
+
+
+def proc_state(pid):
+    with open("/proc/%d/stat" % pid) as f:
+        return f.read().rsplit(")", 1)[1].split()[0]
+
+
+def burn(seconds):
+    end = time.process_time() + seconds
+    while time.process_time() < end:
+        pass
+
+
+lines, child, zombie = [], None, sys.argv[3:] == ["zombie"]
+if not zombie:
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+for line in sys.stdin.buffer:
+    if line != b"=\n":
+        lines.append(line.rstrip(b"\n"))
+        continue
+    av = dict(a.split(b" ", 1) for a in lines if b" " in a)
+    lines = []
+    if len(sys.argv) == 1:
+        pass
+    elif child is None:
+        r, w = os.pipe()
+        child = os.fork()
+        if child == 0:
+            burn(float(sys.argv[1]))
+            os.write(w, b"x")
+            os._exit(0) if zombie else signal.pause()
+        os.read(r, 1)
+        while zombie and proc_state(child) != "Z":
+            time.sleep(0.01)
+    else:
+        os.kill(child, signal.SIGKILL)
+        while os.path.exists("/proc/%d" % child):
+            time.sleep(0.01)
+        burn(float(sys.argv[2]))
+    av[b"6"] = b"ACK"
+    sys.stdout.buffer.write(b"".join(b"%s %s\n" % kv for kv in av.items()) + b"=0\n")
+    sys.stdout.buffer.flush()
+"""
+
+
+class CpuBoundConnection(DaemonTestCase):
+    CONFIG = None
+    POLICY = "\tuser backend = mavis\n\tpap backend = mavis\n\truleset {\n\t\trule { script { permit } }\n\t}\n"
+
+    def child_work_daemon(self, *args):
+        backend = self.scratch_file("backend.py", CHILD_WORK_BACKEND)
+        argv = " ".join('"%s"' % a for a in (sys.executable, sys.executable, "-u", backend) + args)
+        return self.start_daemon("\tmavis module = external {\n\t\texec = %s\n\t}\n" % argv + self.POLICY)
+
+    @unittest.skipUnless(LINUX, "CPU time from /proc")
+    def test_cpu_time_of_the_back_ends(self):
+        """A new process counts from 0; a process that exits counts neither its earlier time nor its time after."""
+        d = self.child_work_daemon(1.0, 0.6)
+        # utime and stime are cut to clock ticks apart: 1 s can read as 0.99 s
+        with self.assertRaisesRegex(AssertionError, r"used (0\.9|1\.)\d+ s of CPU time, the limit is 0\.5 s"):
+            with tactest.cpu_bound_connection(d, budget=0.5) as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        with self.assertRaisesRegex(AssertionError, r"used 0\.[5-9]\d+ s of CPU time, the limit is 0\.5 s"):
+            with tactest.cpu_bound_connection(d, budget=0.5) as c:
+                self.assertEqual(c.pap("bob", "pw").status_name, "PASS")
+
+    @unittest.skipUnless(LINUX, "CPU time from /proc")
+    def test_cpu_time_of_a_zombie(self):
+        """A child that exited and that its parent did not wait for yet counts until the parent waits for it."""
+        d = self.child_work_daemon(1.0, 0, "zombie")
+        with self.assertRaisesRegex(AssertionError, r"used (0\.9|1\.)\d+ s of CPU time, the limit is 0\.5 s"):
+            with tactest.cpu_bound_connection(d, budget=0.5) as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+
+    @unittest.skipUnless(LINUX, "CPU time from /proc")
+    def test_cpu_time_of_a_single_process(self):
+        """With "single process = yes", the master does the work of a worker: its CPU time counts."""
+        d = self.start_daemon("\truleset {\n\t\trule { script { permit } }\n\t}\n", spawnd="\tsingle process = yes\n")
+        user = "tactest-generation-%d" % d.generation
+        # logins that pass have no delay: enough of them use some clock ticks of the master
+        deadline = time.monotonic() + 30
+        while daemon.cpu_seconds(d.pid) < 0.05 and time.monotonic() < deadline:
+            with d.connect() as c:
+                self.assertEqual(c.pap(user, "tactest").status_name, "PASS")
+        master = daemon.cpu_seconds(d.pid)
+        self.assertGreaterEqual(master, 0.05)
+        self.assertGreaterEqual(daemon.tree_cpu(d)[d.pid, None] / os.sysconf("SC_CLK_TCK"), master)
+
+    @unittest.skipUnless(LINUX, "processes are found through /proc")
+    def test_exit_of_a_single_process(self):
+        """With "single process = yes", there is no worker: the exit of the master fails the check."""
+        # check=False: the test stops the master
+        d = self.start_daemon(spawnd="\tsingle process = yes\n", check=False)
+        with self.assertRaisesRegex(AssertionError, "tac_plus-ng exited with code -9"):
+            with tactest.cpu_bound_connection(d) as c:
+                c.pap("nobody", "x")
+                os.kill(d.pid, signal.SIGKILL)
+                while proc_stat(d.pid)[0] != "Z":
+                    time.sleep(0.01)
+
+    def test_wait_is_the_bound_without_cpu_time(self):
+        """Without CPU times (off Linux), the bound is the wait for the reply."""
+        d = self.child_work_daemon()
+        with mock.patch.object(daemon, "LINUX", False), tactest.cpu_bound_connection(d, budget=2.5) as c:
+            self.assertEqual(c.timeout, 2.5)
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,6 +30,9 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 #ifdef HAVE_EXECINFO_H
 #include <execinfo.h>
 #endif
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 static char *coredumpdir = NULL;
 static char *gcorecmd = NULL;
@@ -142,6 +145,11 @@ void setup_sig_segv(char *coredump_dir, char *gcore_cmd, char *debug_cmd)
 
     if (coredump_dir)
 	coredumpdir = Xstrdup(coredump_dir);
+#ifdef PR_SET_DUMPABLE
+    // no core file and no debugger access by other processes of the user: memory holds passwords and keys
+    else if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0))
+	logerr("prctl(PR_SET_DUMPABLE) (%s:%d)", __FILE__, __LINE__);
+#endif
     if (gcore_cmd)
 	gcorecmd = Xstrdup(gcore_cmd);
     if (debug_cmd)

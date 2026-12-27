@@ -51,7 +51,10 @@ import unittest.mock
 from tactest import (LINUX, SOURCE, Closed, Daemon, DaemonTestCase, Packet, ProtocolError, Syslog, detect, needs_loopback_net,
                      needs_syslog, needs_unix_diag, needs_wchan, radius, syslog_outside, wchan)
 from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, binary, connections, cpu_seconds,
-                            free_port, proc_stat, sanitizer_env, signal_masks, sigstop, spawnd_queue, tcp_fds, tcp_table)
+                            free_port, free_udp_port, proc_stat, sanitizer_env, signal_masks, sigstop, spawnd_queue,
+                            spawnd_socket, tcp_fds, tcp_table, unix_socket)
+from tactest.daemon import _sock_diag_dump, sock_diag_missing
+from tactest.daemon import socket_inodes as daemon_socket_inodes
 from tactest.tacacs import HEADER_LEN
 from test_radius import NAS
 from test_radius import POLICY as RADIUS_POLICY
@@ -526,6 +529,33 @@ class ReloadKeepsListeners(DaemonTestCase):
             d.connect(timeout=2.0, listener="old").close()
         self.settle(d)
 
+    def test_sighup_runs_on_when_a_new_listener_does_not_bind(self):
+        """The new image does not exit for a new listener that does not bind: the old listeners stay.
+
+        It writes the failed bind() to stderr, as the first image does, and gives up the listener.
+        """
+        d = self.start_daemon(POLICY)
+        pid, before = d.pid, listeners(d.pid)
+        with d.connect() as c:  # the worker has read the first configuration: only the new image sees the next one
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        held = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(held.close)
+        line = "bind to [127.0.0.1]:%d failed: %s\n" % (held.getsockname()[1], os.strerror(errno.EADDRINUSE))
+        d.spawnd = "\tlisten { address = 127.0.0.1 port = %d }\n" % held.getsockname()[1]
+        with open(d.stderr_path, "rb") as f:   # not the lines of a failed start attempt
+            offset = f.seek(0, os.SEEK_END)
+        d.reload()
+        with open(d.stderr_path, "rb") as f:
+            f.seek(offset)
+            text = f.read().decode(errors="replace")
+        self.assertIn(line, text)
+        self.assertNotIn("is not bound and has no", text)
+        self.settle(d)
+        self.assertEqual((d.pid, d.proc.poll()), (pid, None))
+        self.assertEqual(listeners(d.pid), before, "the kept listener was replaced")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+
     @needs_unix_diag
     def test_sighup_keeps_the_connections_queued_for_a_slow_worker(self):
         """The old worker reads its spawnd socket only after the new image started.
@@ -802,7 +832,7 @@ if ctypes.CDLL(None, use_errno=True).epoll_ctl(ep, 2, fd, None):
 
 # LD_PRELOAD for spawnd (the process that the test started) or for its workers (FAIL_IN), after FAIL_AFTER calls and
 # FAIL_TIMES times (-1: each time): no epoll watch left (ENOSPC) for each listener, pipe, UDP socket or Unix datagram
-# socket with a path, or listen() fails; FAIL_CALLS gets the CLOCK_MONOTONIC time of each listen() call
+# socket with a path, or listen() fails; FAIL_CALLS gets the CLOCK_MONOTONIC time and the fd of each listen() call
 FAILING_CALLS = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -876,11 +906,11 @@ int listen(int fd, int backlog)
         real = (int (*)(int, int)) dlsym(RTLD_NEXT, "listen");
     if (active && !strcmp(getenv("FAIL"), "listen")) {
         struct timespec now;
-        char line[32];
+        char line[48];
         int log = open(getenv("FAIL_CALLS"), O_WRONLY | O_APPEND | O_CREAT, 0600);
         clock_gettime(CLOCK_MONOTONIC, &now);
         if (log > -1) {
-            if (write(log, line, snprintf(line, sizeof(line), "%lld.%09ld\n", (long long) now.tv_sec, now.tv_nsec)) < 0) {}
+            if (write(log, line, snprintf(line, sizeof(line), "%lld.%09ld %d\n", (long long) now.tv_sec, now.tv_nsec, fd)) < 0) {}
             close(log);
         }
         if (fail()) {
@@ -962,27 +992,27 @@ def epoll_del(pid, epfd, fd):
 class FailingCalls:
     """Starts the daemon with the FAILING_CALLS wrapper; the class sets SPAWND and EPOLL."""
 
-    def start_failing(self, what, after, listen=None, body=POLICY, where="spawnd", times=-1, stdin=subprocess.DEVNULL):
-        """The daemon, in which FAILING_CALLS fails what after the first calls; the file that gets a byte per failure."""
+    def start_failing(self, what, after, listen=None, body=POLICY, where="spawnd", times=-1, stdin=subprocess.DEVNULL,
+                      may_exit=False):
+        """The daemon, in which FAILING_CALLS fails what after the first calls; the file that gets a byte per failure.
+
+        may_exit: spawnd may exit at the start (the test checks the exit code).
+        """
         cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
         if not cc:
             raise unittest.SkipTest("no C compiler for the wrapper")
-        d = Daemon(body, name=self.id().split(".")[-1], spawnd=self.SPAWND, listen=listen)
+        d = Daemon(body, name=self.id().split(".")[-1], spawnd=self.SPAWND, listen=listen, stdin=stdin)
         lib = os.path.join(d.tmp, "failing_calls.so")
         count = os.path.join(d.tmp, "failing_calls")
         with open(lib[:-3] + ".c", "w") as f:
             f.write(FAILING_CALLS)
         subprocess.run([cc, "-shared", "-fPIC", "-o", lib, lib[:-3] + ".c", "-ldl"], check=True)
-        d.port = free_port(d.address)
-        for name in d.listen:
-            d.ports[name] = free_port(d.address, {d.port, *d.ports.values()})
-        d.write_config()
-        env = {**sanitizer_env(d.tmp), **self.EPOLL, "LD_PRELOAD": lib, "FAIL": what, "FAIL_IN": where,
-               "FAIL_AFTER": str(after), "FAIL_TIMES": str(times), "FAIL_PARENT": str(os.getpid()), "FAIL_COUNT": count, "FAIL_CALLS": count + ".calls"}
-        env["ASAN_OPTIONS"] += ":verify_asan_link_order=0"     # a gcc build: the wrapper comes before libasan
-        with open(d.stderr_path, "ab") as stderr:
-            d.proc = subprocess.Popen([binary(), "-f", d.cfg], stdin=stdin, stdout=stderr, stderr=stderr, env=env)
+        d.env.update(self.EPOLL, LD_PRELOAD=lib, FAIL=what, FAIL_IN=where, FAIL_AFTER=str(after), FAIL_TIMES=str(times),
+                     FAIL_PARENT=str(os.getpid()), FAIL_COUNT=count, FAIL_CALLS=count + ".calls",
+                     # a gcc build: the wrapper comes before libasan
+                     ASAN_OPTIONS=sanitizer_env(d.tmp)["ASAN_OPTIONS"] + ":verify_asan_link_order=0")
         self.track(d)
+        d.start(may_exit=may_exit)
         return d, count
 
     def track(self, d):
@@ -997,9 +1027,9 @@ class FailingCalls:
             return 0
 
     def listen_calls(self, count):
-        """The CLOCK_MONOTONIC times of the listen() calls (FAIL = "listen")."""
+        """[(CLOCK_MONOTONIC time, fd)] of the listen() calls (FAIL = "listen")."""
         with open(count + ".calls") as f:
-            return [float(line) for line in f]
+            return [(float(t), int(fd)) for t, fd in (line.split() for line in f)]
 
 
 @unittest.skipUnless(LINUX, "the epoll set of spawnd is read through /proc")
@@ -1100,9 +1130,9 @@ class ListenerFailure(FailingCalls, DaemonTestCase):
         d = Daemon(POLICY, name=self.id().split(".")[-1], spawnd=self.SPAWND)
         pidfile = os.path.join(d.tmp, "spawnd.pid")
         d.spawnd += '\tpidfile = "%s"\n' % pidfile
-        d.port = free_port(d.address)
+        d.port = 0     # no port that another socket can take: the test uses only the listener from inetd
         d.write_config()
-        inetd = socket.create_server((d.address, free_port(d.address)))
+        inetd = socket.create_server((d.address, 0))
         self.addCleanup(inetd.close)
         with open(d.stderr_path, "ab") as stderr:
             d.proc = subprocess.Popen([binary(), "-f", d.cfg], stdin=inetd, stdout=stderr, stderr=stderr,
@@ -1137,14 +1167,6 @@ class ListenerFailure(FailingCalls, DaemonTestCase):
     def rebind_failing(self, listen=None, what="listener", times=-1):
         """A hangup on the last listener: the registration (or listen()) of each new listener fails."""
         d, count = self.start_failing(what, 1 + len(listen or {}), listen, times=times)
-        deadline = time.monotonic() + 5
-        while True:
-            try:
-                epoll_set(d.pid)
-                break
-            except DaemonError:     # no epoll set yet
-                self.assertLess(time.monotonic(), deadline, "spawnd has no epoll set")
-                select.select([], [], [], 0.02)
         self.check_listener(d)  # the worker runs: it holds no copy of the listener from the fork
         self.hang_up(d, *listener_fds(d.pid, d.ports["other"] if listen else d.port))
         return d, count
@@ -1185,7 +1207,7 @@ class ListenerFailure(FailingCalls, DaemonTestCase):
         with d.connect(listener="other") as t:
             self.assertEqual(t.pap("alice", "alicepw").status_name, "PASS")
         self.assertEqual(self.failures(count), 1)
-        calls = self.listen_calls(count)    # two listeners at the start, the failed call, the retry
+        calls = [t for t, _ in self.listen_calls(count)]    # two listeners at the start, the failed call, the retry
         self.assertGreaterEqual(len(calls), 4)
         self.assertGreaterEqual(calls[3] - calls[2], 0.9, "spawnd calls listen() again before the bind retry delay")
 
@@ -1193,16 +1215,18 @@ class ListenerFailure(FailingCalls, DaemonTestCase):
         """spawnd cannot bind the listener from inetd again: it exits, and inetd starts it again."""
         inetd = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(inetd.close)
-        d, count = self.start_failing("listen", 0, stdin=inetd)
+        d, count = self.start_failing("listen", 0, stdin=inetd, may_exit=True)
         try:
             self.assertEqual(d.proc.wait(5), EX_TEMPFAIL, d.stderr_tail())
         except subprocess.TimeoutExpired:
             self.fail("spawnd runs on with a listener from inetd that does not listen")
         self.assertEqual(self.failures(count), 1)
+        self.assertEqual([fd for _, fd in self.listen_calls(count)], [0], "not the listener from inetd")
 
     def test_termination_pipe_registration_fails(self):
         """spawnd cannot see SIGTERM without the pipe: it exits, and does not abort in io_invalid_e()."""
-        d, count = self.start_failing("pipe", 0)
+        # the first poll finds the failed watch after spawnd forks a worker, so the exit can come after start()
+        d, count = self.start_failing("pipe", 0, may_exit=True)
         try:
             self.assertEqual(d.proc.wait(5), os.EX_OSERR, d.stderr_tail())
         except subprocess.TimeoutExpired:
@@ -1423,6 +1447,17 @@ class WorkerConfigurationError(DaemonTestCase):
             self.assertLess(time.monotonic(), deadline, message + "\n" + d.stderr_tail())
             select.select([], [], [], 0.1)
 
+    def login_and_wait_for_done(self, d):
+        """A login, then spawnd reads its SCM_DONE, and so the SCM_MAX that the worker sent before on that socket.
+
+        A spawnd that read no SCM_MAX stops at a worker exit with 78 ("config_read" in periodics()).
+        """
+        self.login_within(d, 10, "no login before the change")
+        with d.connect(timeout=10.0) as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+            wait_for(self, lambda: connections(d.pid) > 0, "spawnd did not count the connection")
+        wait_for(self, lambda: connections(d.pid) == 0, "spawnd did not read SCM_DONE")
+
     def write(self, path, text):
         with open(path + ".new", "w") as f:
             f.write(text)
@@ -1430,7 +1465,7 @@ class WorkerConfigurationError(DaemonTestCase):
 
     def break_and_fix(self, d, path, bad, good):
         """Write bad to path, end the workers, see the new workers fail, then write good: a new worker serves."""
-        self.login_within(d, 10, "no login before the change")
+        self.login_and_wait_for_done(d)
         self.write(path, bad)
         for pid in d.workers():
             os.kill(pid, signal.SIGKILL)
@@ -1462,8 +1497,8 @@ class WorkerConfigurationError(DaemonTestCase):
     def test_new_workers_that_exit_before_the_hand_over_do_not_stop_the_service(self):
         """spawnd exited with EX_TEMPFAIL (75) when no new worker took the connection: "Giving up".
 
-        strace delays each sendmsg() of the master, so that each new worker reads the bad file and exits first.
-        spawnd logs each such exit (exit code 78) to syslog.
+        strace makes each sendmsg() of the master fail with ECONNREFUSED, the error for a new worker that exited
+        before the hand-over. A new worker reads the bad file and exits; spawnd logs that exit (exit code 78) to syslog.
         """
         if syslog_outside(self):
             return
@@ -1471,18 +1506,18 @@ class WorkerConfigurationError(DaemonTestCase):
         addresses = self.scratch_file("addresses", "127.0.0.3\n")
         d = self.start_daemon(POLICY + '\tdevice filenas {\n\t\taddress file = "%s"\n\t\tkey = filekey\n\t}\n' % addresses,
                               check=False)
-        self.login_within(d, 10, "no login before the change")
+        self.login_and_wait_for_done(d)
         self.write(addresses, "no-address\n")
         for pid in d.workers():
             os.kill(pid, signal.SIGKILL)
         tracer = subprocess.Popen(["strace", "-o", os.devnull, "-e", "trace=sendmsg", "-e",
-                                   "inject=sendmsg:delay_enter=3s", "-p", str(d.pid)],
+                                   "inject=sendmsg:error=ECONNREFUSED", "-p", str(d.pid)],
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.addCleanup(tracer.wait)
         self.addCleanup(tracer.terminate)
         self.assertIn(b"attached", tracer.stderr.readline())
         self.assertRejected(daemon=d, timeout=15.0)
-        wait_for(self, lambda: any(b"Giving up" in m for m in log.messages), "no new worker exited first")
+        wait_for(self, lambda: any(b"Giving up" in m for m in log.messages), "spawnd did not give up on the connection")
         tracer.terminate()
         tracer.wait()
         select.select([], [], [], 0.5)  # the master exited at once after "Giving up"
@@ -1644,12 +1679,13 @@ class SigtermDuringRestart(DaemonTestCase):
 class SigtermBeforeExecv(DaemonTestCase):
     """SIGTERM to a new worker before execv(): the worker ends, and the master keeps running.
 
-    The new worker has the SIGTERM handler of the master until execv(). The namespace maps no group 54321, so setgid()
-    fails: the worker logs before execv() and waits in syslog() while the test does not read /dev/log.
+    The new worker has the SIGTERM handler of the master until execv(). The working directory does not exist, so
+    chdir() fails: the worker logs before execv() and waits in syslog() while the test does not read /dev/log.
     """
 
     CONFIG = None
-    SPAWND = "\tspawn { instances min = 1 instances max = 2 users min = 1 users max = 1 groupid = 54321 }\n"
+    SPAWND = ("\tspawn { instances min = 1 instances max = 2 users min = 1 users max = 1"
+              " working directory = /nonexistent-tactest }\n")
 
     @staticmethod
     def in_syslog(pid):
@@ -1694,6 +1730,23 @@ class SigtermBeforeExecv(DaemonTestCase):
                 pass
             self.assertLess(time.monotonic(), deadline, "no login after SIGTERM to a worker\n" + d.stderr_tail())
             select.select([], [], [], 0.1)
+
+
+class WorkingDirectory(DaemonTestCase):
+    """spawnd "working directory = <dir>": the worker starts in that directory."""
+
+    CONFIG = None
+
+    @unittest.skipUnless(LINUX, "reads the directory of the worker from /proc")
+    def test_worker_directory(self):
+        work = tempfile.mkdtemp(prefix="tactest-cwd-")
+        self.addCleanup(os.rmdir, work)
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n")
+        # after a login, the worker runs its own program
+        with self.connect(daemon=d) as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        (worker,) = d.workers()
+        self.assertEqual(os.readlink(f"/proc/{worker}/cwd"), os.path.realpath(work))
 
 
 class DoneMessagesWaitForSpawnd:
@@ -1794,18 +1847,22 @@ class DoneMessagesWaitForSpawnd:
         conn.close()
         self.assertFalse(self.wait_exit(worker, 5.0), "a waiting SCM_DYING kept the idle worker alive")
 
+    @needs_unix_diag
     def test_connection_passed_before_scm_dying_is_served(self):
         # the last user ends while a connection that spawnd passed before it read SCM_DYING is still unread
+        missing = sock_diag_missing(socket.IPPROTO_TCP)
+        if missing:
+            self.skipTest(missing)
         d, worker, conn = self.retire_while_spawnd_stopped()
         sigstop(worker)
         self.addCleanup(resume, worker)
+        scm, before = spawnd_socket(d.pid, worker)  # by inode: spawnd closes its end at SCM_DYING of the worker
         conn.close()
         os.kill(d.pid, signal.SIGCONT)
-        select.select([], [], [], 2.0)  # spawnd reads the SCM_DONE messages in the socket
-        count = d.users(d.pid)
         late = socket.create_connection(d.addr)
         self.addCleanup(late.close)
-        self.assertEqual(self.wait_count(d, d.pid, count + 1, 5.0), count + 1, "spawnd did not pass the connection")
+        # the stopped worker reads nothing: the connection of spawnd waits in its socket
+        wait_for(self, lambda: unix_socket(scm)[1] > before, "spawnd did not pass the connection")
         os.kill(worker, signal.SIGCONT)
         late.settimeout(3.0)
         late.sendall(b"x")  # a part of a header: a worker that has the connection waits for the rest
@@ -1815,6 +1872,18 @@ class DoneMessagesWaitForSpawnd:
             self.fail("the connection was reset")
         except socket.timeout:
             pass
+        # the worker has the connection among its fds and read the message (MSG_PEEK shows the fd before that)
+        found, _ = _sock_diag_dump(d.address, d.port, socket.IPPROTO_TCP)
+        (inode,) = [inode for remote, _, inode in found if remote == late.getsockname()]
+
+        def read():
+            queue = unix_socket(scm)  # None: the worker closed its end
+            return inode in daemon_socket_inodes(worker) and (queue is None or queue[1] <= before)
+
+        wait_for(self, read, "the worker did not read the connection")
+        late.settimeout(0.5)
+        with self.assertRaises(socket.timeout, msg="the worker closed the connection"):
+            late.recv(1)
 
     def test_sighup_tells_spawnd(self):
         # at SIGHUP the worker sends SCM_DYING, also when it has to wait, so that spawnd drops it and its users
@@ -1835,21 +1904,33 @@ class DoneMessagesWaitForSpawnd:
 class DoneMessages(DoneMessagesWaitForSpawnd, DaemonTestCase):
     CONFIG = POLICY
 
+    @needs_unix_diag
     def test_retired_worker_exits_after_a_dropped_datagram(self):
         # the last user ends while a datagram that the worker drops waits: no RADIUS dictionary here.
         # "cleanup interval": the retire tick is at 15 s, the next one is later than the end of the test.
         d, worker, conn = self.retire_while_spawnd_stopped("\tcleanup interval = 15\n", udp=True)
+        # the next tick also ends an idle retired worker: 15 s after the retire tick, 30 s after the start or later
+        while True:  # CLOCK_BOOTTIME (starttime) less monotonic: from reads with no pause between them
+            first = time.monotonic()
+            boot, now = time.clock_gettime(time.CLOCK_BOOTTIME), time.monotonic()
+            if now - first < 0.01:
+                break
+        next_tick = now + proc_stat(worker)[2] / os.sysconf("SC_CLK_TCK") - boot + 2 * 15 - 0.5
         sigstop(worker)
         self.addCleanup(resume, worker)
         conn.close()
         os.kill(d.pid, signal.SIGCONT)
-        select.select([], [], [], 2.0)  # spawnd reads the SCM_DONE messages in the socket
-        count = d.users(d.pid)
+        before = spawnd_queue(d.pid, worker)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
             u.sendto(b"\x01\x01\x00\x14" + bytes(16), d.udp_addr)
-            self.assertEqual(self.wait_count(d, d.pid, count + 1, 5.0), count + 1, "spawnd did not pass the datagram")
+            left = next_tick - 4 - time.monotonic()
+            if left < 1:
+                self.skipTest("the retire tick came late: no time for the datagram before the next cleanup tick")
+            wait_for(self, lambda: spawnd_queue(d.pid, worker) > before, "spawnd did not pass the datagram", left)
         os.kill(worker, signal.SIGCONT)
-        self.assertFalse(self.wait_exit(worker, 3.0), "the retired worker did not exit after the dropped datagram")
+        wait_for(self, lambda: not alive(worker), "the retired worker did not exit after the dropped datagram",
+                 next_tick - time.monotonic())
+        self.assertLess(time.monotonic(), next_tick, "the exit came after the time of the next cleanup tick")
 
 
 class RetiringWorkerTests:
@@ -1931,15 +2012,6 @@ class OverloadReset(DaemonTestCase):
     SPAWND = "\toverload = reset\n\tspawn { users max = 1 }\n"
     CYCLES = 3
 
-    def held(self, protocol="TCP"):
-        """A port that this test keeps in use."""
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if protocol == "UDP" else socket.SOCK_STREAM)
-        self.addCleanup(s.close)
-        s.bind(("127.0.0.1", 0))
-        if protocol == "TCP":
-            s.listen(1)
-        return s.getsockname()[1]
-
     def wait_listening(self, d, listening, port=None):
         deadline = time.monotonic() + 5
         while ((port or d.port, TCP_LISTEN) in tcp_fds(d.pid)) != listening:
@@ -1954,33 +2026,27 @@ class OverloadReset(DaemonTestCase):
         self.wait_listening(d, True)
 
     def test_a_listener_in_use_does_not_stop_spawnd(self):
-        for protocol in ("TCP", "UDP"):
+        """Another socket takes the port of the second listener at "users max": each re-bind fails for it."""
+        for protocol, kind in (("TCP", socket.SOCK_STREAM), ("UDP", socket.SOCK_DGRAM)):
             with self.subTest(held=protocol):
-                extra = "\tlisten { address = 127.0.0.1 port = %d protocol = %s }\n" % (self.held(protocol), protocol)
-                d = self.start_daemon(POLICY, spawnd=self.SPAWND + extra, name="held-" + protocol)
+                d = self.start_daemon(POLICY, spawnd=self.SPAWND, listen={"held": "protocol = " + protocol},
+                                      name="held-" + protocol)
+                self.take_ports(d, [d.ports["held"]], kind)
+                self.wait_listening(d, True)
                 for _ in range(self.CYCLES):
                     self.overload(d)
 
-    def test_spawnd_exits_at_the_start_only_if_no_listener_binds(self):
-        """The first start has both ports in use: exit code 75. The second has a free port for the first listener."""
-        extra = "\tlisten { address = 127.0.0.1 port = %d }\n" % self.held()
-        d = self.start_daemon(POLICY, ports=[self.held()], spawnd=extra)
-        # a later attempt can also find its new port taken
-        self.assertEqual(d.exit_codes[:1], [EX_TEMPFAIL])
-        with d.connect() as c:
-            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
-
-    def take_ports(self, d, ports):
+    def take_ports(self, d, ports, kind=socket.SOCK_STREAM):
         """Overload d, then let other sockets take ports before the user leaves."""
         others = []
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
             for port in ports:
-                self.wait_listening(d, False, port)
-                other = socket.socket()
+                self.wait_listening(d, False, port if kind == socket.SOCK_STREAM else None)    # spawnd closes all at once
+                other = socket.socket(socket.AF_INET, kind)
                 self.addCleanup(other.close)
-                # the connection of c still uses the port of the first listener
-                other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if kind == socket.SOCK_STREAM:  # the connection of c still uses the port of the first listener
+                    other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 deadline = time.monotonic() + 5
                 while True:
                     try:
@@ -1991,7 +2057,8 @@ class OverloadReset(DaemonTestCase):
                         if e.errno != errno.EADDRINUSE or time.monotonic() > deadline:
                             raise
                         select.select([], [], [], 0.02)
-                other.listen(1)
+                if kind == socket.SOCK_STREAM:
+                    other.listen(1)
                 others.append(other)
         return others
 
@@ -2016,3 +2083,200 @@ class OverloadReset(DaemonTestCase):
         self.wait_listening(d, True, d.ports["retry"])
         with d.connect(listener="retry") as c:
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+
+
+class ListenerAtTheStart(DaemonTestCase):
+    """At its first start, spawnd exits with EX_TEMPFAIL if a listener without "bind retry delay" is not bound.
+
+    Before, spawnd ran on without the listener and wrote the error only to syslog. In the foreground (not from inetd)
+    it now also writes the failed bind() or listen() and the exit to stderr. A listener with "bind retry delay" keeps
+    spawnd running, and a new image after SIGHUP runs on without a new listener that does not bind.
+    """
+
+    CONFIG = None
+
+    def held(self, protocol="TCP"):
+        """A test port in use (not from the ephemeral range: a test can free it, and no client takes it then)."""
+        kind = socket.SOCK_DGRAM if protocol == "UDP" else socket.SOCK_STREAM
+        s = socket.socket(socket.AF_INET, kind)
+        self.addCleanup(s.close)
+        s.bind(("127.0.0.1", (free_udp_port if protocol == "UDP" else free_port)("127.0.0.1")))
+        if protocol == "TCP":
+            s.listen(1)
+        return s, s.getsockname()[1]
+
+    def line(self, port, call="bind to"):
+        return "%s [127.0.0.1]:%d failed: %s\n" % (call, port, os.strerror(errno.EADDRINUSE))
+
+    def exit_line(self, port):
+        return 'listener [127.0.0.1]:%d is not bound and has no "bind retry delay". Exiting.\n' % port
+
+    def text(self, path):
+        with open(path, errors="replace") as f:
+            return f.read()
+
+    def wait_line(self, d, line, path=None):
+        """Off Linux, start() can return before spawnd tried the later listeners."""
+        path = path or d.stderr_path
+        wait_for(self, lambda: line in self.text(path), "%r not in %s:\n%s" % (line, path, self.text(path)))
+
+    def spawn(self, listener, port=0, stdin=subprocess.DEVNULL, stderr=None, preexec_fn=None, env=None, asan_options="",
+              extra=""):
+        """spawnd with a listener on port (0: any free port) and the listener text, started here; its stdout file.
+
+        Returns when spawnd has a worker (it bound its listeners) or has exited.
+        """
+        d = Daemon(POLICY, name=self.id().split(".")[-1], spawnd=extra + "\tlisten { address = 127.0.0.1 %s }\n" % listener)
+        d.port = port
+        d.write_config()
+        stdout = os.path.join(d.tmp, "stdout.log")
+        with open(d.stderr_path, "ab") as f, open(stdout, "ab") as out:
+            env = {**sanitizer_env(d.tmp), **(env or {})}
+            env["ASAN_OPTIONS"] += asan_options
+            d.proc = subprocess.Popen([binary(), "-f", d.cfg], stdin=stdin, stdout=out, stderr=f if stderr is None else stderr,
+                                      env=env, preexec_fn=preexec_fn)
+        self._scratch.append(d)
+        self.addCleanup(self._finish_daemon, d, False)
+        wait_for(self, lambda: d.workers() or d.proc.poll() is not None, "spawnd did not start a worker or exit")
+        return d, stdout
+
+    def wrapper(self, source):
+        """An LD_PRELOAD library made from source."""
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if not cc:
+            raise unittest.SkipTest("no C compiler for the wrapper")
+        lib = os.path.join(tempfile.mkdtemp(prefix="tactest-wrapper-", dir=os.environ.get("TACTEST_WORKDIR")), "wrapper.so")
+        self.addCleanup(shutil.rmtree, os.path.dirname(lib))
+        with open(lib[:-3] + ".c", "w") as f:
+            f.write(source)
+        subprocess.run([cc, "-shared", "-fPIC", "-o", lib, lib[:-3] + ".c", "-ldl"], check=True)
+        return lib
+
+    def assert_exit(self, d):
+        try:
+            self.assertEqual(d.proc.wait(10), EX_TEMPFAIL, self.text(d.stderr_path))
+        except subprocess.TimeoutExpired:
+            self.fail("spawnd runs on without the listener:\n" + self.text(d.stderr_path))
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; the wrapper links libdl")
+    def test_exit_when_a_listener_does_not_bind(self):
+        """spawnd exits before it forks a worker (FORK_LOG gets a byte for each fork() of spawnd)."""
+        lib = self.wrapper(FORK_LOG)
+        for protocol in ("TCP", "UDP"):
+            with self.subTest(held=protocol):
+                _, port = self.held(protocol)
+                log = os.path.join(os.path.dirname(lib), "forks-" + protocol)
+                # a gcc build: the wrapper comes before libasan
+                d, stdout = self.spawn("port = %d protocol = %s" % (port, protocol), env={"LD_PRELOAD": lib, "FORK_LOG": log},
+                                       asan_options=":verify_asan_link_order=0")
+                self.assert_exit(d)
+                self.assertFalse(os.path.exists(log), "spawnd forked before it exited")
+                self.assertIn(self.line(port) + self.exit_line(port), self.text(d.stderr_path))
+                self.assertEqual(self.text(stdout), "")
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; the wrapper links libdl")
+    def test_exit_when_listen_fails(self):
+        """Another socket with SO_REUSEADDR can bind the port too and listen first: listen() of spawnd fails."""
+        lib = self.wrapper(LISTEN_FAILS)
+        # the second listen() fails; a gcc build: the wrapper comes before libasan
+        d, _ = self.spawn("port = 0", env={"LD_PRELOAD": lib, "LISTEN_FAILS": "2"}, asan_options=":verify_asan_link_order=0")
+        self.assert_exit(d)
+        self.assertIn(self.line(0, "listen on") + self.exit_line(0), self.text(d.stderr_path))
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+    def test_closed_stderr_pipe(self):
+        """No reader on the stderr pipe: the lines do not end spawnd by SIGPIPE, it exits with EX_TEMPFAIL."""
+        _, port = self.held()
+        r, w = os.pipe()
+        os.close(r)
+        try:
+            d, _ = self.spawn("port = %d" % port, stderr=w)
+        finally:
+            os.close(w)
+        self.assert_exit(d)
+
+    @unittest.skipUnless(LINUX, "reads /proc/<pid>/fd")
+    def test_closed_stderr_at_the_start(self):
+        """A closed descriptor 2 gets /dev/null: no file that spawnd opens later (syslog, pid file) gets the line."""
+        _, port = self.held()
+        d, _ = self.spawn("port = %d bind retry delay = 1" % port, preexec_fn=lambda: os.close(2))
+        self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+        self.assertEqual(os.readlink("/proc/%d/fd/2" % d.pid), os.devnull)
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+    def test_debug_redirect_file(self):
+        """"debug redirect" makes stderr a file with a buffer: the line is in the file while spawnd runs."""
+        _, port = self.held()
+        tmp = tempfile.mkdtemp(prefix="tactest-redirect-", dir=os.environ.get("TACTEST_WORKDIR"))
+        self.addCleanup(shutil.rmtree, tmp)
+        redirect = os.path.join(tmp, "redirect.log")
+        # port 0 for the first listener: Daemon.start() cannot see a taken port in the redirect file
+        d, _ = self.spawn("port = %d bind retry delay = 1" % port, extra='\tdebug redirect = "%s"\n' % redirect)
+        self.wait_line(d, self.line(port), redirect)
+        self.assertIsNone(d.proc.poll())
+
+    @unittest.skipUnless(LINUX, "tcp_fds() reads /proc")
+    def test_bind_retry_delay_keeps_spawnd(self):
+        """The retries of "bind retry delay" write nothing to stderr, and the listener binds when the port is free."""
+        s, port = self.held()
+        d = self.start_daemon(POLICY, spawnd="\tlisten { address = 127.0.0.1 port = %d bind retry delay = 1 }\n" % port)
+        select.select([], [], [], 2.5)
+        self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+        last = lambda: self.text(d.stderr_path).rsplit("Exiting.\n", 1)[-1]  # noqa: E731 (not a failed start attempt)
+        self.assertEqual(last().count(self.line(port)), 1, self.text(d.stderr_path))
+        s.close()
+        wait_for(self, lambda: (port, TCP_LISTEN) in tcp_fds(d.pid), "spawnd did not bind the port when it was free")
+        self.assertEqual(last().count(self.line(port)), 1, self.text(d.stderr_path))
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+    def test_from_inetd(self):
+        """The same exit from inetd, but no line: inetd gives the listener as descriptors 0, 1 and 2."""
+        _, port = self.held()
+        inetd = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(inetd.close)
+        d, stdout = self.spawn("port = %d" % port, stdin=inetd)
+        self.assert_exit(d)
+        self.assertEqual(self.text(d.stderr_path) + self.text(stdout), "")
+
+
+# LD_PRELOAD: each fork() in the parent appends a byte to the file FORK_LOG
+FORK_LOG = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+pid_t fork(void)
+{
+    pid_t pid = ((pid_t (*)(void)) dlsym(RTLD_NEXT, "fork"))();
+    const char *log = getenv("FORK_LOG");
+    if (pid > 0 && log) {
+        int fd = open(log, O_WRONLY | O_APPEND | O_CREAT, 0600);
+        if (fd > -1) {
+            if (write(fd, "f", 1) < 0) {}
+            close(fd);
+        }
+    }
+    return pid;
+}
+"""
+
+# LD_PRELOAD: call number LISTEN_FAILS of listen() fails with EADDRINUSE
+LISTEN_FAILS = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdlib.h>
+
+int listen(int fd, int backlog)
+{
+    static int calls;
+    const char *n = getenv("LISTEN_FAILS");
+    if (n && ++calls == atoi(n)) {
+        errno = EADDRINUSE;
+        return -1;
+    }
+    return ((int (*)(int, int)) dlsym(RTLD_NEXT, "listen"))(fd, backlog);
+}
+"""

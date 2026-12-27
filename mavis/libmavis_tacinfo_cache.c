@@ -40,7 +40,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 		char *hashdir;		\
 		char *hashfile;		\
 		char *hashfile_tmp;	\
-		off_t hashfile_offset;	\
+		int dir;		\
 		rb_tree_t *pending;	\
 		struct pending *pending_first;	\
 		struct pending *pending_last;	\
@@ -66,6 +66,7 @@ struct pending {
     uintptr_t app_ctx;		// an integer: the app_ctx can be gone
     char *identity[IDENTITY_COUNT];
     char hash[33];
+    int user_expired;		// an INFO request with a user file older than "user cache timeout"
     struct pending *prev;
     struct pending *next;
 };
@@ -107,7 +108,7 @@ static struct pending *pending_lookup(mavis_ctx *mcx, void *app_ctx)
     return RB_lookup(mcx->pending, &key);
 }
 
-static void pending_add(mavis_ctx *mcx, av_ctx *ac, char *hash)
+static struct pending *pending_add(mavis_ctx *mcx, av_ctx *ac, char *hash)
 {
     if (mcx->pending_count >= PENDING_MAX)
 	pending_remove(mcx, mcx->pending_first);
@@ -125,22 +126,30 @@ static void pending_add(mavis_ctx *mcx, av_ctx *ac, char *hash)
     mcx->pending_last = p;
     mcx->pending_count++;
     RB_insert(mcx->pending, p);
+    return p;
 }
 
 enum pending_match { PENDING_NONE, PENDING_OTHER, PENDING_SAME };
+
+static enum pending_match pending_match(struct pending *p, av_ctx *ac)
+{
+    if (!p)
+	return PENDING_NONE;
+    for (size_t i = 0; i < IDENTITY_COUNT; i++) {
+	char *a = av_get(ac, identity[i]);
+	if ((a || p->identity[i]) && (!a || !p->identity[i] || strcmp(a, p->identity[i])))
+	    return PENDING_OTHER;
+    }
+    return PENDING_SAME;
+}
 
 // the file name of the request of this app_ctx, into hash; PENDING_OTHER if the answer differs in its identity
 static enum pending_match pending_take(mavis_ctx *mcx, av_ctx *ac, char *hash)
 {
     struct pending *p = pending_lookup(mcx, ac->app_ctx);
-    if (!p)
-	return PENDING_NONE;
-    enum pending_match match = PENDING_SAME;
-    for (size_t i = 0; i < IDENTITY_COUNT; i++) {
-	char *a = av_get(ac, identity[i]);
-	if ((a || p->identity[i]) && (!a || !p->identity[i] || strcmp(a, p->identity[i])))
-	    match = PENDING_OTHER;
-    }
+    enum pending_match match = pending_match(p, ac);
+    if (match == PENDING_NONE)
+	return match;
     memcpy(hash, p->hash, 32);
     pending_remove(mcx, p);
     return match;
@@ -153,6 +162,12 @@ static int mavis_cancel_in(mavis_ctx *mcx, void *app_ctx)
     if (p)
 	pending_remove(mcx, p);
     return MAVIS_DOWN;
+}
+
+#define HAVE_mavis_new
+static void mavis_new(mavis_ctx *mcx)
+{
+    mcx->dir = -1;
 }
 
 #define HAVE_mavis_init_in
@@ -174,7 +189,6 @@ static int mavis_init_in(mavis_ctx *mcx)
     else {
 	int fn;
 	pid_t pid;
-	struct stat st;
 	size_t dirlen = strlen(mcx->hashdir);
 	while (dirlen > 1 && mcx->hashdir[dirlen - 1] == '/')
 	    dirlen--;
@@ -183,42 +197,39 @@ static int mavis_init_in(mavis_ctx *mcx)
 	UNUSED_RESULT(setegid(mcx->gid));
 	UNUSED_RESULT(seteuid(mcx->uid));
 
-	if (stat(mcx->hashdir, &st))
-	    mkdir(mcx->hashdir, 0700);
+	// the module uses the directory of this check: the file names are relative to mcx->dir
+	mcx->dir = mavis_private_dir(MAVIS_name, mcx->hashdir);
 
-	if (stat(mcx->hashdir, &st) && (!mkdir(mcx->hashdir, 0700) && errno != EEXIST))
-	    UNUSED_RESULT(chown(mcx->hashdir, mcx->uid, mcx->gid));
-
-	if (stat(mcx->hashdir, &st) || !S_ISDIR(st.st_mode))
-	    logerr("module %s: directory %s doesn not exist", MAVIS_name, mcx->hashdir);
-
-	mcx->hashfile_tmp = calloc(1, dirlen + 39 + 1 + 2 * sizeof(pid) + 10 /* safety margin in case I've messed up counting characters */ );
-	strncpy(mcx->hashfile_tmp, mcx->hashdir, dirlen);
-	mcx->hashfile_tmp[dirlen++] = '/';
+	mcx->hashfile_tmp = calloc(1, 39 + 1 + 2 * sizeof(pid) + 10 /* safety margin in case I've messed up counting characters */ );
 	pid = getpid();
-	mcx->hashfile_tmp[dirlen + 35] = '-';
-	tohex((u_char *) & pid, sizeof(pid), mcx->hashfile_tmp + dirlen + 36);
-	memcpy(mcx->hashfile_tmp + dirlen, mcx->hashfile_tmp + dirlen + 36, 8);
-	fn = open(mcx->hashfile_tmp, O_CREAT | O_WRONLY, 0600);
+	mcx->hashfile_tmp[35] = '-';
+	tohex((u_char *) & pid, sizeof(pid), mcx->hashfile_tmp + 36);
+	memcpy(mcx->hashfile_tmp, mcx->hashfile_tmp + 36, 8);
+	fn = mcx->dir > -1 ? openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_WRONLY | O_NOFOLLOW | O_NONBLOCK, 0600) : -1;
 	if (fn > -1) {
 	    close(fn);
-	    unlink(mcx->hashfile_tmp);
-	} else {
-	    logerr("module %s: can't write to directory %s", MAVIS_name, mcx->hashdir);
-	    free(mcx->hashdir);
-	    mcx->hashdir = NULL;
-	    free(mcx->hashfile_tmp);
-	    mcx->hashfile_tmp = NULL;
-	    DebugOut(DEBUG_MAVIS);
-	    return MAVIS_INIT_ERR;
+	    // without O_EXCL a file that is there opens also in a directory that the module cannot write to
+	    if (unlinkat(mcx->dir, mcx->hashfile_tmp, 0) && errno != ENOENT)
+		fn = -1;
 	}
+	if (fn < 0 && mcx->dir > -1)
+	    logerr("module %s: can't write to directory %s", MAVIS_name, mcx->hashdir);
 
 	UNUSED_RESULT(setegid(mcx->egid));
 	UNUSED_RESULT(seteuid(mcx->euid));
-	mcx->hashfile_tmp[dirlen + 2] = '/';
-	mcx->hashfile = calloc(1, dirlen + 39 + 10 /* safety margin, see above */ );
-	memcpy(mcx->hashfile, mcx->hashfile_tmp, dirlen + 3);
-	mcx->hashfile_offset = dirlen;
+
+	if (fn < 0) {
+	    if (mcx->dir > -1)
+		close(mcx->dir);
+	    mcx->dir = -1;
+	    Xfree(&mcx->hashdir);
+	    Xfree(&mcx->hashfile_tmp);
+	    DebugOut(DEBUG_MAVIS);
+	    return MAVIS_INIT_ERR;
+	}
+	mcx->hashfile_tmp[2] = '/';
+	mcx->hashfile = calloc(1, 39 + 10 /* safety margin, see above */ );
+	memcpy(mcx->hashfile, mcx->hashfile_tmp, 3);
     }
 
     DebugOut(DEBUG_MAVIS);
@@ -322,6 +333,9 @@ static void mavis_drop_in(mavis_ctx *mcx)
     Xfree(&mcx->hashdir);
     Xfree(&mcx->hashfile);
     Xfree(&mcx->hashfile_tmp);
+    if (mcx->dir > -1)
+	close(mcx->dir);
+    mcx->dir = -1;
     if (mcx->pending)
 	RB_tree_delete(mcx->pending);
     mcx->pending = NULL;
@@ -336,14 +350,16 @@ static void get_hash(mavis_ctx *mcx, av_ctx *ac, char *buf)
     DebugIn(DEBUG_MAVIS);
     myMD5Init(&m);
     // the NUL is part of the salt; no C string key field of an older version gives this MD5 input
-    static const char salt[] = "tacinfo_cache 2";
+    static const char salt[] = "tacinfo_cache 3";
     myMD5Update(&m, (u_char *) salt, sizeof(salt));
     uint64_t hashbits = mcx->hashbits;
     for (int i = 0; i < AV_A_ARRAYSIZE; i++) {
-	char *t;
-	if ((hashbits & 1) && (t = av_get(ac, i))) {
-	    myMD5Update(&m, (u_char *) t, strlen(t));
-	    myMD5Update(&m, (u_char *) " ", 1);
+	if (hashbits & 1) {
+	    // a tag, and a value with its NUL: a missing attribute or a space in a value gives another input
+	    char *t = av_get(ac, i);
+	    myMD5Update(&m, (u_char *) (t ? "+" : "-"), 1);
+	    if (t)
+		myMD5Update(&m, (u_char *) t, strlen(t) + 1);
 	}
 	hashbits >>= 1;
     }
@@ -419,32 +435,35 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     if (!t || (strcmp(t, AV_V_TACTYPE_AUTH) && strcmp(t, AV_V_TACTYPE_INFO) && strcmp(t, AV_V_TACTYPE_HOST) && strcmp(t, AV_V_TACTYPE_DACL) && strcmp(t, AV_V_TACTYPE_MAB)))
 	return MAVIS_DOWN;
 
-    get_hash(mcx, *ac, mcx->hashfile + mcx->hashfile_offset + 3);
+    get_hash(mcx, *ac, mcx->hashfile + 3);
     if (!strcmp(t, AV_V_TACTYPE_AUTH)) {
 	// AUTH reads no file, but mavis_recv_out() writes its answer
-	pending_add(mcx, *ac, mcx->hashfile + mcx->hashfile_offset + 3);
+	pending_add(mcx, *ac, mcx->hashfile + 3);
 	DebugOut(DEBUG_MAVIS);
 	return MAVIS_DOWN;
     }
-    mcx->hashfile[mcx->hashfile_offset] = mcx->hashfile[mcx->hashfile_offset + 3];
-    mcx->hashfile[mcx->hashfile_offset + 1] = mcx->hashfile[mcx->hashfile_offset + 4];
+    mcx->hashfile[0] = mcx->hashfile[3];
+    mcx->hashfile[1] = mcx->hashfile[4];
     UNUSED_RESULT(setegid(mcx->gid));
     UNUSED_RESULT(seteuid(mcx->uid));
-    fn = open(mcx->hashfile, O_RDONLY);
+    fn = mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile);
     UNUSED_RESULT(seteuid(mcx->euid));
     UNUSED_RESULT(setegid(mcx->egid));
     if (fn > -1) {
 	struct stat st = { 0 };
 	av_ctx *a = NULL;
-	if (!fstat(fn, &st)
-	    && !(!strcmp(t, AV_V_TACTYPE_INFO) && mcx->user_cache_timeout > -1 && (io_now.tv_sec - st.st_mtime > mcx->user_cache_timeout))
-	    && !(!strcmp(t, AV_V_TACTYPE_HOST) && (st.st_mtime + mcx->device_cache_timeout < io_now.tv_sec))
-	    && !(!strcmp(t, AV_V_TACTYPE_DACL) && (st.st_mtime + mcx->dacl_cache_timeout < io_now.tv_sec))
-	    && !(!strcmp(t, AV_V_TACTYPE_MAB) && (st.st_mtime + mcx->mab_cache_timeout < io_now.tv_sec)))
-	    a = read_entry(fn, st.st_size);
+	int user_expired = 0;
+	if (!fstat(fn, &st)) {
+	    user_expired = !strcmp(t, AV_V_TACTYPE_INFO) && mcx->user_cache_timeout > -1 && (io_now.tv_sec - st.st_mtime > mcx->user_cache_timeout);
+	    if (!user_expired
+		&& !(!strcmp(t, AV_V_TACTYPE_HOST) && (st.st_mtime + mcx->device_cache_timeout < io_now.tv_sec))
+		&& !(!strcmp(t, AV_V_TACTYPE_DACL) && (st.st_mtime + mcx->dacl_cache_timeout < io_now.tv_sec))
+		&& !(!strcmp(t, AV_V_TACTYPE_MAB) && (st.st_mtime + mcx->mab_cache_timeout < io_now.tv_sec)))
+		a = read_entry(fn, st.st_size);
+	}
 	close(fn);
 	if (!a) {
-	    pending_add(mcx, *ac, mcx->hashfile + mcx->hashfile_offset + 3);
+	    pending_add(mcx, *ac, mcx->hashfile + 3)->user_expired = user_expired;
 	    DebugOut(DEBUG_MAVIS);
 	    return MAVIS_DOWN;
 	}
@@ -457,9 +476,25 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	return MAVIS_FINAL;
     }
 
-    pending_add(mcx, *ac, mcx->hashfile + mcx->hashfile_offset + 3);
+    pending_add(mcx, *ac, mcx->hashfile + 3);
     DebugOut(DEBUG_MAVIS);
     return MAVIS_DOWN;
+}
+
+// no module answered an INFO request that the user cache timeout sent down the chain; once an hour per process
+static void warn_no_info_answer(mavis_ctx *mcx, av_ctx *ac)
+{
+    static int warned;		// all instances of the module: they log the same text
+    static time_t warned_at;
+    struct pending *p = pending_lookup(mcx, ac->app_ctx);
+    // io_now is the wall clock: after it goes back, warn again
+    if (pending_match(p, ac) == PENDING_SAME && p->user_expired
+	&& (!warned || io_now.tv_sec - warned_at >= 3600 || io_now.tv_sec < warned_at)) {
+	warned = 1;
+	warned_at = io_now.tv_sec;
+	logmsg("Warning: %s: no INFO answer after the user cache timeout. "
+	       "A backend that cannot answer INFO requests (for example RADIUS) needs \"user cache timeout = none\".", MAVIS_name);
+    }
 }
 
 #define HAVE_mavis_recv_out
@@ -473,19 +508,20 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     // the file name comes from the request: the answer can lack or change a hash attribute, but not its app_ctx
     // after NOTFOUND or ERROR the request can go on to the next module: keep its entry for that answer
     char *t = av_get(*ac, AV_A_RESULT);
+    if (!t)
+	warn_no_info_answer(mcx, *ac);
     if (!t || strcmp(t, AV_V_RESULT_OK))
 	return MAVIS_DOWN;
     // the entry stands for a TACPLUS request of a type that the module caches
-    enum pending_match match = pending_take(mcx, *ac, mcx->hashfile + mcx->hashfile_offset + 3);
+    enum pending_match match = pending_take(mcx, *ac, mcx->hashfile + 3);
     if (match == PENDING_NONE)
 	return MAVIS_DOWN;
 
-    mcx->hashfile[mcx->hashfile_offset] = mcx->hashfile[mcx->hashfile_offset + 3];
-    mcx->hashfile[mcx->hashfile_offset + 1] = mcx->hashfile[mcx->hashfile_offset + 4];
-    mcx->hashfile_tmp[mcx->hashfile_offset] = mcx->hashfile[mcx->hashfile_offset + 3];
-    mcx->hashfile_tmp[mcx->hashfile_offset + 1] = mcx->hashfile[mcx->hashfile_offset + 4];
-    memcpy(mcx->hashfile_tmp + mcx->hashfile_offset + 3, mcx->hashfile + mcx->hashfile_offset + 3, 32);
-    mcx->hashfile_tmp[mcx->hashfile_offset + 3] = 0;
+    mcx->hashfile[0] = mcx->hashfile[3];
+    mcx->hashfile[1] = mcx->hashfile[4];
+    mcx->hashfile_tmp[0] = mcx->hashfile[3];
+    mcx->hashfile_tmp[1] = mcx->hashfile[4];
+    memcpy(mcx->hashfile_tmp + 3, mcx->hashfile + 3, 32);
 
     UNUSED_RESULT(setegid(mcx->gid));
     UNUSED_RESULT(seteuid(mcx->uid));
@@ -496,13 +532,12 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     // a removal only costs a backend request, so it does not need the identity of the request
     if (av_get(*ac, AV_A_PASSWORD_MUSTCHANGE) || match == PENDING_OTHER || mab_verdict) {
 	// the next INFO asks the backend
-	if (unlink(mcx->hashfile) && errno != ENOENT)
-	    logerr("module %s: can't remove %s", MAVIS_name, mcx->hashfile);
-    } else if (match == PENDING_SAME) {
-	mkdir(mcx->hashfile_tmp, 0700);
-	mcx->hashfile_tmp[mcx->hashfile_offset + 3] = '/';
-
-	int fn = open(mcx->hashfile_tmp, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+	if (!mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 0) && unlinkat(mcx->dir, mcx->hashfile, 0) && errno != ENOENT)
+	    logerr("module %s: can't remove %s/%s", MAVIS_name, mcx->hashdir, mcx->hashfile);
+    } else if (match == PENDING_SAME && !mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 1)) {
+	// a file that is already there keeps its owner and mode
+	unlinkat(mcx->dir, mcx->hashfile_tmp, 0);
+	int fn = openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_EXCL | O_WRONLY, 0600);
 	if (fn > -1) {
 	    // av_array_to_char() writes a LF of a value as CR, av_char_to_array() reads it back as LF
 	    fd_set set;
@@ -519,9 +554,9 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 	    free(buf);
 	    res |= (-1 == close(fn));
 	    if (res)
-		unlink(mcx->hashfile_tmp);
+		unlinkat(mcx->dir, mcx->hashfile_tmp, 0);
 	    else
-		rename(mcx->hashfile_tmp, mcx->hashfile);
+		renameat(mcx->dir, mcx->hashfile_tmp, mcx->dir, mcx->hashfile);
 	}
     }
 

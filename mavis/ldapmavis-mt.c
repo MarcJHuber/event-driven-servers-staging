@@ -1055,6 +1055,11 @@ static void av_write(av_ctx *ac, uint32_t result)
     if (!answer || strcmp(answer, AV_V_RESULT_OK)) {
 	av_unset(ac, AV_A_PASSWORD_MUSTCHANGE);
 	av_unset(ac, AV_A_PASSWORD_EXPIRY);
+    } else {
+	// the directory checks each password: the daemon must not keep a hash of it
+	char *tactype = av_get(ac, AV_A_TACTYPE);
+	if (tactype && (!strcmp(tactype, AV_V_TACTYPE_AUTH) || !strcmp(tactype, AV_V_TACTYPE_CHPW)))
+	    av_set(ac, AV_A_PASSWORD_ONESHOT, "1");
     }
     size_t len = av_array_to_char_len(ac);
     char *buf = Xcalloc(1, len + sizeof(struct mavis_ext_hdr_v1));
