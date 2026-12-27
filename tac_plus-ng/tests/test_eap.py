@@ -6437,6 +6437,18 @@ class CrlPerlModuleUpdate(unittest.TestCase):
             with self.subTest(BASEDIR=value):
                 self.assertUpdated(*self.update(env=dict(os.environ, BASEDIR=value)))
 
+    def test_update_does_not_follow_a_link_to_the_aki_directory(self):
+        other = scratch_dir("crl-other")
+        self.addCleanup(shutil.rmtree, other, True)
+
+        def prepare(path):
+            os.makedirs(os.path.dirname(os.path.dirname(path)))
+            os.symlink(other, os.path.dirname(path))
+        p, _, expected = self.update(prepare=prepare)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("Cannot make " + os.path.dirname(expected), p.stderr)
+        self.assertEqual(os.listdir(other), [])
+
     def test_update_keeps_an_existing_file(self):
         def prepare(path):
             os.makedirs(os.path.dirname(path))

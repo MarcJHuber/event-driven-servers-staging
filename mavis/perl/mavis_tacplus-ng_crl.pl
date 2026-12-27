@@ -104,6 +104,7 @@ if ($update) {
 			$aki =~ s/://g;
 			$dir = $aki;
 			for my $d ($BASEDIR, "$BASEDIR/$dir") {
+				die "Cannot make $d: it is a link\n" if $d ne $BASEDIR && -l $d;
 				next if mkdir($d, 0755);
 				my $err = "$!";	# -d can change $!
 				-d $d or die "Cannot make $d: $err\n";
