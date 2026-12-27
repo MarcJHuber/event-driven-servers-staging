@@ -1269,35 +1269,34 @@ u_int parse_uint(struct sym *sym)
 
 int parse_seconds(struct sym *sym)
 {
-    int i;
-    char c;
-
-    switch (sscanf(sym->buf, "%d%c", &i, &c)) {
-    case 2:
-	switch (c) {
-	default:
-	    goto bye;
+    char *end;
+    errno = 0;
+    long long v = strtoll(sym->buf, &end, 10);
+    long long unit = 1;
+    if (end > sym->buf)
+	switch (*end) {
 	case 'd':
 	case 'D':
-	    i *= 24;
+	    unit *= 24;
+	    /* FALLTHROUGH */
 	case 'h':
 	case 'H':
-	    i *= 60;
+	    unit *= 60;
+	    /* FALLTHROUGH */
 	case 'm':
 	case 'M':
-	    i *= 60;
+	    unit *= 60;
+	    /* FALLTHROUGH */
 	case 's':
 	case 'S':
-	    ;
+	    end++;
 	}
-    case 1:
-	sym_get(sym);
-	return i;
-    default:
-      bye:
-	parse_error(sym, "expected an integer, but got '%s'", sym->buf);
-	return -1;
-    }
+    if (end == sym->buf || *end)
+	parse_error(sym, "expected a number of seconds, but got '%s'", sym->buf);
+    if (errno == ERANGE || v > INT_MAX / unit || v < INT_MIN / unit)
+	parse_error(sym, "time value too large: '%s'", sym->buf);
+    sym_get(sym);
+    return (int) (v * unit);
 }
 
 void sym_init(struct sym *sym)

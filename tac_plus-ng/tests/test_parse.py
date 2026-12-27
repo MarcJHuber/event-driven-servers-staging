@@ -505,6 +505,46 @@ class NulEscape(unittest.TestCase):
 C7 = b"dsfd;kfoA,.iyewrkldJKDHSUBsgvca69834ncxv9873254k;fg87"
 
 
+class SecondsValues(unittest.TestCase):
+    """parse_seconds(): before, "1ms" was 60 s (the text after the first suffix character was not read),
+    and "50000d" was multiplied in int without a range check."""
+
+    def parse(self, value):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "seconds.cfg")
+            with open(path, "w") as f:
+                f.write("id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n"
+                        "\tdevice d { address = 10.0.0.1 key = k connection timeout = %s }\n}\n" % value)
+            return check(path)
+
+    def test_accepted(self):
+        for value in ("0", "10", "+10", "10s", "10S", "2m", "2M", "1h", "1H", "1d", "1D", "-5",
+                      "2147483647", "2147483647s", "35791394m", "596523h", "24855d", "-24855d"):
+            with self.subTest(value=value):
+                code, out = self.parse(value)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(sanitizer_findings(out), [], out)
+
+    def test_refused(self):
+        for value, text in (("1ms", "expected a number of seconds, but got '1ms'"),
+                            ("10sx", "expected a number of seconds, but got '10sx'"),
+                            ("10x", "expected a number of seconds, but got '10x'"),
+                            ("d", "expected a number of seconds, but got 'd'"),
+                            ("0x10", "expected a number of seconds, but got '0x10'"),
+                            ("2147483648", "time value too large: '2147483648'"),
+                            ("35791395m", "time value too large: '35791395m'"),
+                            ("596524h", "time value too large: '596524h'"),
+                            ("24856d", "time value too large: '24856d'"),
+                            ("50000d", "time value too large: '50000d'"),
+                            ("-50000d", "time value too large: '-50000d'"),
+                            ("99999999999999999999", "time value too large: '99999999999999999999'")):
+            with self.subTest(value=value):
+                code, out = self.parse(value)
+                self.assertGreater(code, 0, out)
+                self.assertIn(text, out)
+                self.assertEqual(sanitizer_findings(out), [], out)
+
+
 def type7(text, seed=2):
     """The Cisco type 7 form of text, as c7decode() in config.c reads it."""
     return "%02d" % seed + "".join("%02X" % (ord(c) ^ C7[(seed + i) % len(C7)]) for i, c in enumerate(text))
