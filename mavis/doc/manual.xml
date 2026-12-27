@@ -1426,6 +1426,12 @@ mavis module = external {
               UNIX accounts are used. On *BSD systems you may wish to set
               <emphasis>path</emphasis> to
               <literal>/etc/master.passwd</literal>.</para>
+              <para>Without this directive, on Linux and Solaris the module
+              reads the password from the shadow password file with
+              <literal>getspnam(3)</literal>, with the user IDs that the
+              start of the module section gives. If the user is not in that
+              file, the module does not answer. On other systems, set this
+              directive.</para>
             </listitem>
             <listitem>
               <para>

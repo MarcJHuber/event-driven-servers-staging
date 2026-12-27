@@ -1,12 +1,13 @@
 """MAVIS modules and scripts for FTP requests (ftpd, mavisd): mavistest gives the requests to the modules."""
 
 import os
+import pwd
 import re
 import shutil
 import subprocess
 import unittest
 
-from tactest import DaemonTestCase
+from tactest import DaemonTestCase, run_in_namespace
 from tactest.crypto import crypt
 from tactest.daemon import prefix, sanitizer_env
 
@@ -158,6 +159,35 @@ class CryptNull(MavisTestCase):
         self.check(f'\tmavis module = userdb {{\n\t\tuser = alice {{ password = crypt "{alice}" }}\n'
                    '\t\tuser = locked { password = crypt "*" }\n\t}\n',
                    (("alice", "alicepw", True), ("alice", "wrong", False), ("locked", "x", False)))
+
+
+# set in the namespace where /etc/shadow is the file of SystemShadow
+SHADOW_USER = "TACTEST_SHADOW_USER"
+
+
+class SystemShadow(MavisTestCase):
+    """system without "passwd file" checks the password in the shadow password file."""
+
+    def test_shadow(self):
+        if not os.path.exists("/etc/shadow"):
+            self.skipTest("no /etc/shadow to mount on")
+        user = pwd.getpwuid(os.getuid()).pw_name
+        shadow = self.scratch_file("shadow", f"{user}:{password_hash('alicepw')}:19000:0:99999:7:::\n")
+        run_in_namespace(self, "test_ftp_mavis_modules.SystemShadowInNamespace", {SHADOW_USER: user},
+                         (shadow, "/etc/shadow"))
+
+
+@unittest.skipUnless(os.environ.get(SHADOW_USER), "runs in the namespace of SystemShadow")
+class SystemShadowInNamespace(MavisTestCase):
+    def test_login(self):
+        user = os.environ[SHADOW_USER]
+        modules = "\tmavis module = system { }\n"
+        (answer,) = self.answers(modules, user, "alicepw")
+        self.assertEqual(answer.get("DBPASSWORD"), "alicepw", answer)
+        self.assertEqual(answer.get("UID"), str(pwd.getpwnam(user).pw_uid), answer)
+        (answer,) = self.answers(modules, user, "wrong")
+        self.assertNotIn("DBPASSWORD", answer)
+        self.assertEqual(answer.get("COMMENT"), "password mismatch", answer)
 
 
 class LongLines(MavisTestCase):

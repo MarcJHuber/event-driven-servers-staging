@@ -270,7 +270,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
 	return MAVIS_FINAL;
     }
-#ifdef HAVE_SHADOWPWD
+#ifdef WITH_SHADOWPWD
     if (!mcx->passwordfile) {
 	struct spwd *spw;
 	struct mavis_ids ids;
@@ -300,7 +300,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	    return MAVIS_FINAL;
 	}
     } else
-#endif				/* HAVE_SHADOWPWD */
+#endif				/* WITH_SHADOWPWD */
     {
 	int f;
 
