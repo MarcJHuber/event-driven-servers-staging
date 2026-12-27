@@ -7546,6 +7546,104 @@ class ScriptNesting(DaemonTestCase):
                     self.assertIn("Nets nested too deeply." if name == "net" else "Script blocks nested too deeply.", out)
 
 
+# a module script with n levels of blocks or if/else statements, as NESTED_SCRIPTS
+NESTED_MODULE_SCRIPTS = {
+    "blocks": lambda n: "{ " * n + "set $$CUSTOM_0 = deep" + " }" * n,
+    "if": lambda n: "if ($$USER == alice) " * n + "set $$CUSTOM_0 = deep",
+    "if with block": lambda n: ("if ($$USER == alice) { " * (n // 2) + "{ " * (n % 2) + "set $$CUSTOM_0 = deep"
+                                + " }" * (n % 2) + " }" * (n // 2)),
+    "else": lambda n: "if ($$USER == bob) skip else " * n + "set $$CUSTOM_0 = deep",
+}
+
+
+@unittest.skipUnless(LINUX, "processes are found through /proc")
+class ModuleScriptLists(DaemonTestCase):
+    """The parser of a module script reads lists of statements in a loop, and blocks nest at most NEST_DEPTH_MAX levels.
+
+    Before, mavis_script_parse_r() called itself once for each statement and each level: 200000 statements or
+    300000 levels stopped "tac_plus-ng -P" (SIGSEGV). After a block, it set the next statement of the first statement
+    of the block, so the other statements of the block were lost. After an empty block, it stopped (SIGSEGV).
+    """
+
+    CONFIG = None
+
+    def parse(self, script):
+        body = Stub.module(script="\t\tscript in { %s }" % script) + BACKEND + PERMIT
+        return parse_only(self.scratch_file("module.cfg", config.render(body=body)))
+
+    def custom(self, script, user="alice"):
+        """The CUSTOM_0 to CUSTOM_3 that the stub gets after the script in, for a PAP login."""
+        d = self.start_daemon(Stub.module(childs=(1, 1), script="\t\tscript in { %s }" % script) + BACKEND + PERMIT)
+        stub = Stub(d)
+        stub.set(users={user: {"password": "pw"}})
+        with cpu_bound_connection(d) as c:
+            self.assertEqual(c.pap(user, "pw").status_name, "PASS")
+        return stub.requests(type="AUTH")[-1]["custom"]
+
+    def test_nested_script(self):
+        """At the limit, the script parses; one level more and 300000 levels are a parse error."""
+        for name, script in NESTED_MODULE_SCRIPTS.items():
+            for n in (NEST_DEPTH_MAX, NEST_DEPTH_MAX + 1, 300000):
+                with self.subTest(name=name, levels=n):
+                    code, out = self.parse(script(n))
+                    if n <= NEST_DEPTH_MAX:
+                        self.assertEqual(code, 0, out[-2000:])
+                    else:
+                        self.assertEqual(code, 78, out[-2000:])
+                        self.assertIn("Script blocks nested too deeply.", out)
+
+    def test_long_script_and_empty_blocks_parse(self):
+        for script in ("set $$CUSTOM_0 = x " * 200000, "{ } set $$CUSTOM_0 = x", "{ { } } { } set $$CUSTOM_0 = x",
+                       "if ($$USER == alice) { } else { } set $$CUSTOM_0 = x", "{ }"):
+            with self.subTest(script=script[:40]):
+                code, out = self.parse(script)
+                self.assertEqual(code, 0, out[-2000:])
+
+    def test_statements_after_a_block_run(self):
+        script = "{ set $$CUSTOM_0 = a set $$CUSTOM_1 = b } set $$CUSTOM_2 = c { { set $$CUSTOM_3 = d } }"
+        self.assertEqual(self.custom(script), ["a", "b", "c", "d"])
+
+    def test_statements_after_an_empty_block_run(self):
+        self.assertEqual(self.custom("{ } set $$CUSTOM_0 = a { { } } set $$CUSTOM_1 = b"), ["a", "b", None, None])
+
+    def test_statements_in_the_script_out_after_a_block_run(self):
+        """The stub refuses the login; the script out sets the message that the client gets."""
+        script = "\t\tscript out { { set $$USER_RESPONSE = one set $$USER_RESPONSE = two } eval $$USER == x }"
+        d = self.start_daemon(Stub.module(childs=(1, 1), script=script) + BACKEND + PERMIT)
+        Stub(d).set(users={"alice": {"password": "pw"}}, result={"*": "NAK"}, message="stub")
+        with d.connect() as c:
+            r = c.pap("alice", "pw")
+        self.assertEqual((r.status_name, r.server_msg.strip()), ("FAIL", "two"), r)
+
+    @with_syslog
+    def test_long_script_runs_and_is_freed(self, log):
+        """600000 statements run at a login, and the worker frees them when it exits."""
+        # "retire limit = 1": the worker exits when its first user ends; a long "cleanup interval" keeps it until then
+        script = "\t\tscript in { %s }" % ("set $$CUSTOM_0 = x " * 599999 + "set $$CUSTOM_1 = last")
+        d = self.start_daemon("\tcleanup interval = 60\n\tretire limit = 1\n" + Stub.module(childs=(1, 1), script=script)
+                              + BACKEND + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw"}})
+        with cpu_bound_connection(d) as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+            ((worker, start),) = d.workers().items()
+            d.baseline.forget(worker)
+            d.baseline.forget_mavis_children()
+        self.assertEqual(stub.requests(type="AUTH")[-1]["custom"], ["x", "last", None, None])
+        # the SIGSEGV handler of the worker cannot run when the stack is full: only spawnd sees the signal
+        end = b"child (pid %d) terminated " % worker
+        deadline = time.monotonic() + 30
+        while not any(end in m for m in log.messages) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIn(end + b"normally", b"".join(m for m in log.messages if end in m))
+
+    def test_deepest_condition_in_the_deepest_block(self):
+        """The limits of blocks and of conditions together fit on the stack."""
+        condition = "! " * COND_DEPTH_MAX + "$$USER == alice"
+        script = "if ($$USER == alice) " * (NEST_DEPTH_MAX - 1) + "if %s set $$CUSTOM_0 = deep" % condition
+        self.assertEqual(self.custom(script)[0], "deep")
+
+
 @unittest.skipUnless(LINUX, "processes are found through /proc")
 class ModuleScriptAtExit(DaemonTestCase):
     """A worker that exits frees the script of its MAVIS module, with each type of condition.

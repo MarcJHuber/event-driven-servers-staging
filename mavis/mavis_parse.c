@@ -2671,9 +2671,11 @@ static void mavis_cond_drop(struct mavis_cond **m)
     *m = NULL;
 }
 
+// a loop over the list, not a recursion: the list can be long
 void mavis_script_drop(struct mavis_action **m)
 {
-    if (*m) {
+    while (*m) {
+	struct mavis_action *n = (*m)->n;
 	switch ((*m)->code) {
 	case S_if:
 	    mavis_cond_drop(&(*m)->a.c);
@@ -2687,10 +2689,8 @@ void mavis_script_drop(struct mavis_action **m)
 	    free((*m)->b.v);
 	default:;
 	}
-	if ((*m)->n)
-	    mavis_script_drop(&(*m)->n);
 	free(*m);
-	*m = NULL;
+	*m = n;
     }
 }
 
@@ -2704,6 +2704,8 @@ static enum token mavis_script_eval_r(mavis_ctx *mcx, av_ctx *ac, struct mavis_a
 {
     enum token r;
 
+    // a loop over the list, not a recursion: the list can be long
+  next:
     if (!m)
 	return S_unknown;
 
@@ -2839,7 +2841,8 @@ static enum token mavis_script_eval_r(mavis_ctx *mcx, av_ctx *ac, struct mavis_a
     default:
 	return S_unknown;
     }
-    return m->n ? mavis_script_eval_r(mcx, ac, m->n) : S_unknown;
+    m = m->n;
+    goto next;
 }
 
 struct mavis_action *mavis_action_new(struct sym *sym, mem_t *mem)
@@ -2852,7 +2855,10 @@ struct mavis_action *mavis_action_new(struct sym *sym, mem_t *mem)
     return m;
 }
 
-static struct mavis_action *mavis_script_parse_r(mavis_ctx *mcx, mem_t *mem, struct sym *sym, int section)
+static struct mavis_action **mavis_script_parse_r(mavis_ctx *, mem_t *, struct sym *, struct mavis_action **, int, int);
+
+// one statement at *tail; a block in braces gives its statements, maybe none; returns the new end of the list
+static struct mavis_action **mavis_script_statement_parse(mavis_ctx *mcx, mem_t *mem, struct sym *sym, struct mavis_action **tail, int depth)
 {
     struct mavis_action *m = NULL;
 
@@ -2860,12 +2866,12 @@ static struct mavis_action *mavis_script_parse_r(mavis_ctx *mcx, mem_t *mem, str
     case S_eof:
 	parse_error(sym, "EOF unexpected");
     case S_closebra:
-	return NULL;
+	return tail;
     case S_openbra:
 	sym_get(sym);
-	m = mavis_script_parse_r(mcx, mem, sym, 1);
+	tail = mavis_script_parse_r(mcx, mem, sym, tail, 1, depth + 1);
 	parse(sym, S_closebra);
-	break;
+	return tail;
     case S_return:
     case S_continue:
     case S_skip:
@@ -2896,18 +2902,28 @@ static struct mavis_action *mavis_script_parse_r(mavis_ctx *mcx, mem_t *mem, str
 #ifdef MAVIS_COND_DUMP
 	mavis_cond_dump(m->a.c);
 #endif
-	m->b.a = mavis_script_parse_r(mcx, mem, sym, 0);
+	mavis_script_parse_r(mcx, mem, sym, &m->b.a, 0, depth + 1);
 	if (sym->code == S_else) {
 	    sym_get(sym);
-	    m->c.a = mavis_script_parse_r(mcx, mem, sym, 0);
+	    mavis_script_parse_r(mcx, mem, sym, &m->c.a, 0, depth + 1);
 	}
 	break;
     default:
 	parse_error_expect(sym, S_if, S_unset, S_set, S_skip, S_toupper, S_tolower, S_return, S_continue, S_openbra, S_unknown);
     }
-    if (section && sym->code != S_closebra && sym->code != S_eof)
-	m->n = mavis_script_parse_r(mcx, mem, sym, section);
-    return m;
+    *tail = m;
+    return &m->n;
+}
+
+// a section is a list of statements, else one statement; a loop, not a recursion: the list can be long
+static struct mavis_action **mavis_script_parse_r(mavis_ctx *mcx, mem_t *mem, struct sym *sym, struct mavis_action **tail, int section, int depth)
+{
+    if (depth > NEST_DEPTH_MAX)
+	parse_error(sym, "Script blocks nested too deeply.");
+    do
+	tail = mavis_script_statement_parse(mcx, mem, sym, tail, depth);
+    while (section && sym->code != S_closebra && sym->code != S_eof);
+    return tail;
 }
 
 void mavis_script_parse(mavis_ctx *mcx, mem_t *mem, struct sym *sym)
@@ -2938,7 +2954,7 @@ void mavis_script_parse(mavis_ctx *mcx, mem_t *mem, struct sym *sym)
     if (sym->code == S_equal)
 	sym_get(sym);
     parse(sym, S_openbra);
-    *m = mavis_script_parse_r(mcx, mem, sym, 1);
+    mavis_script_parse_r(mcx, mem, sym, m, 1, 0);
 
     parse(sym, S_closebra);
 }

@@ -1742,6 +1742,10 @@ id = ftpd {
           the <emphasis>action</emphasis>s, if any.</para>
         </listitem>
       </itemizedlist>
+      <para>Blocks in braces and the actions after <literal>if (...)</literal>
+      and after <literal>else</literal> can nest at most 4096 levels. Each of
+      them is one level, thus <literal>if (...) { ... }</literal> is two
+      levels. A script with more levels is a parse error.</para>
       <para>Syntax for <emphasis>condition</emphasis>:</para>
       <itemizedlist>
         <listitem>
