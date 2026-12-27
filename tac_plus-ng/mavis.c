@@ -939,6 +939,7 @@ static void set_tls_data(av_ctx *avc, struct tls_data *tls_data)
 #define ISSUER_PREFIX "issuer=\""
 #define SERIAL_PREFIX "serial=\""
 #define ISSUERAKI_PREFIX "issueraki=\""
+#define CHAIN_PREFIX "chain=\""
 #define SEQ_SUFFIX "\","
 	size_t len = 1;
 
@@ -948,6 +949,8 @@ static void set_tls_data(av_ctx *avc, struct tls_data *tls_data)
 	    len += sizeof(ISSUERAKI_PREFIX) + sizeof(SEQ_SUFFIX) + tls_data->tls_peer_cert_aki.len;
 	if (tls_data->tls_peer_serial.txt)
 	    len += sizeof(SERIAL_PREFIX) + sizeof(SEQ_SUFFIX) + tls_data->tls_peer_serial.len;
+	if (tls_data->tls_peer_chain.txt)
+	    len += sizeof(CHAIN_PREFIX) + sizeof(SEQ_SUFFIX) + tls_data->tls_peer_chain.len;
 
 	for (struct fingerprint * fp = tls_data->fingerprint; fp; fp = fp->next) {
 	    if (fp->type == S_tls_peer_cert_sha1) {
@@ -1010,6 +1013,15 @@ static void set_tls_data(av_ctx *avc, struct tls_data *tls_data)
 	    u += sizeof(SERIAL_PREFIX) - 1;
 	    memcpy(u, tls_data->tls_peer_serial.txt, tls_data->tls_peer_serial.len);
 	    u += tls_data->tls_peer_serial.len;
+	    memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
+	    u += sizeof(SEQ_SUFFIX) - 1;
+	}
+
+	if (tls_data->tls_peer_chain.txt) {
+	    memcpy(u, CHAIN_PREFIX, sizeof(CHAIN_PREFIX) - 1);
+	    u += sizeof(CHAIN_PREFIX) - 1;
+	    memcpy(u, tls_data->tls_peer_chain.txt, tls_data->tls_peer_chain.len);
+	    u += tls_data->tls_peer_chain.len;
 	    memcpy(u, SEQ_SUFFIX, sizeof(SEQ_SUFFIX) - 1);
 	    u += sizeof(SEQ_SUFFIX) - 1;
 	}

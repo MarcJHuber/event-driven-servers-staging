@@ -912,7 +912,7 @@ static void eap_identity_authorize(tac_session *session, struct eap_session *es,
     if (cert) {
 	if (!session->tls_data)
 	    session->tls_data = mem_alloc(session->mem, sizeof(struct tls_data));
-	fill_tls_data(session->mem, session->tls_data, cert, -1);
+	fill_tls_data(session->mem, session->tls_data, cert, -1, es->ssl);
 	X509_free(cert);
     }
 

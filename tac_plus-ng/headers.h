@@ -654,6 +654,7 @@ struct tls_data {
     str_t tls_conn_error_code;
     str_t tls_peer_cert_verify;
     str_t tls_peer_cert_verify_code;
+    str_t tls_peer_chain;
     char **tls_peer_cert_san;
     size_t tls_peer_cert_san_count;
     struct fingerprint *fingerprint;
@@ -1075,7 +1076,7 @@ void cleanse_string(char *);
 struct log_item *parse_log_format(struct sym *, mem_t *);
 
 #ifdef WITH_SSL
-void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_too);
+void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_too, SSL *ssl);
 #endif
 void mavis_lookup(tac_session *, void (*)(tac_session *), const char *const, enum pw_ix);
 void mavis_session_cancel(tac_session *);

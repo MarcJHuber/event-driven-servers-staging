@@ -1072,6 +1072,10 @@ static void set_host_by_psk_identity(struct context *ctx, char *t, int check)
 }
 #endif
 
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+#define SSL_get1_peer_certificate SSL_get_peer_certificate
+#endif
+
 #if OPENSSL_VERSION_NUMBER >= 0x30200000
 static int check_rpk(struct context *ctx, tac_host * h);
 #endif
@@ -1182,7 +1186,7 @@ static void fill_tls_data_fingerprint(mem_t *mem, struct tls_data *tls_data, X50
 
 }
 
-void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_too)
+void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_too, SSL *ssl)
 {
     char *hex = "0123456789abcdef";
 
@@ -1289,6 +1293,33 @@ void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_to
 	    }
 	    GENERAL_NAMES_free(san);
 	}
+    }
+
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (bio) {
+	if (cert) {
+	    PEM_write_bio_X509(bio, cert);
+	    STACK_OF(X509) *chain = SSL_get_peer_cert_chain(ssl);
+	    if (chain) {
+		int num = sk_X509_num(chain);
+		for (int i = 0; i < num; i++) {
+		    X509 *chain_cert = sk_X509_value(chain, i);
+		    if (X509_cmp(cert, chain_cert) != 0)
+			PEM_write_bio_X509(bio, chain_cert);
+		}
+	    }
+	    BUF_MEM *bptr;
+	    BIO_get_mem_ptr(bio, &bptr);
+	    char *pem_str = mem_alloc(mem, bptr->length + 1);
+	    if (pem_str) {
+		memcpy(pem_str, bptr->data, bptr->length);
+		pem_str[bptr->length] = '\0';
+		tls_data->tls_peer_chain.txt = pem_str;
+		tls_data->tls_peer_chain.len = bptr->length;
+	    }
+	}
+        BIO_free(bio);
+	bio = NULL;
     }
 }
 
@@ -1402,11 +1433,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 
     //ctx->host = NULL;
 
-#if OPENSSL_VERSION_NUMBER < 0x30000000
-    X509 *cert = SSL_get_peer_certificate(ctx->tls);
-#else
     X509 *cert = SSL_get1_peer_certificate(ctx->tls);
-#endif
 
     char *hex = "0123456789abcdef";
 
@@ -1415,7 +1442,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 	if (SSL_get_negotiated_client_cert_type(ctx->tls) == TLSEXT_cert_type_x509)
 #endif
 	{
-	    fill_tls_data(ctx->mem, ctx->tls_data, cert, 0);
+	    fill_tls_data(ctx->mem, ctx->tls_data, cert, 0, ctx->tls);
 
 	    if (ctx->host->tls_peer_cert_validation == S_cert || ctx->host->tls_peer_cert_validation == S_any) {
 		time_t notafter = -1, notbefore = -1;
@@ -1858,11 +1885,7 @@ void complete_host(tac_host *h)
 static int X509_verify_cert_post_handshake(SSL *ssl, mem_t *mem, char **reason)
 {
     *reason = NULL;
-#if OPENSSL_VERSION_NUMBER < 0x30000000
-    X509 *cert = SSL_get_peer_certificate(ssl);
-#else
     X509 *cert = SSL_get1_peer_certificate(ssl);
-#endif
     if (!cert)
 	return 0;
 
@@ -1928,11 +1951,7 @@ static int cert_verify(struct context *ctx)
     if (ctx->host->tls_peer_cert_validation == S_none)
 	return 1;
 
-#if OPENSSL_VERSION_NUMBER < 0x30000000
-    X509 *cert = SSL_get_peer_certificate(ctx->tls);
-#else
     X509 *cert = SSL_get1_peer_certificate(ctx->tls);
-#endif
     if (!cert) {
 	ctx->hint = "no cert";
 	return 0;
@@ -3272,6 +3291,10 @@ static void accept_control_final(struct context *ctx)
 	    tls_space = " ";
 	else
 	    tls = "";
+    }
+    if (ctx->tls_data && ctx->tls_data->tls_peer_chain.txt) {
+	mem_free(ctx->mem, &ctx->tls_data->tls_peer_chain.txt);
+	ctx->tls_data->tls_peer_chain.len = 0;
     }
 #endif
 
