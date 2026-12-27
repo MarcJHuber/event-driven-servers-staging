@@ -78,12 +78,15 @@ if ($update) {
 			print $_;
 		}
 		close $chld_out;
+		my $verified = 0;
 		while (<$chld_err>) {
 			print STDERR $_;
+			$verified = 1 if /^verify OK$/;
 		}
 		close $chld_err;
 		waitpid($pid, 0);
-		die "$openssl crl -CAfile failed\n" if $? != 0;
+		# OpenSSL 3.0 prints "verify failure" and exits with 0
+		die "$ca does not verify the CRL\n" if $? != 0 || !$verified;
 	}
 
 	my $pid = open3(my $chld_in, my $chld_out, my $chld_err = gensym,

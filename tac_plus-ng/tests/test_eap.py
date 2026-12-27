@@ -6298,10 +6298,12 @@ class CrlPerlModuleUpdate(unittest.TestCase):
     """mavis_tacplus-ng_crl.pl --update reads a DER CRL from a file: URL and makes <basedir>/<AKI>/<serial>."""
 
     def update(self, aki_ext="keyid:always", index_serial=None, basedir=None, prepare=None, extra_serial=None,
-               ca_subject="/O=tactest/CN=tactest root", option=True, env=None):
+               ca_subject="/O=tactest/CN=tactest root", option=True, env=None, check_ca=None, as_openssl_30=False):
         """Revoke a certificate, make a CRL with aki_ext (None: no AKI), run --update.
 
         option: give --basedir; env: the environment of the module (None: the one of the test without BASEDIR).
+        check_ca: None: no --ca; "issuer": --ca with the CA of the CRL; "same name": --ca with another key and the
+        same subject; "other": --ca with another CA. as_openssl_30: openssl crl -CAfile exits with 0 after "verify failure".
         Return the finished process, the files under basedir, and the file that a revoked certificate needs.
         """
         ca = tls.CA("crl-update", ca_subject)
@@ -6331,8 +6333,14 @@ class CrlPerlModuleUpdate(unittest.TestCase):
         # --openssl names the openssl program; the wrapper shows that the module runs it
         self.marker = ca.path("openssl.used")
         wrapper = ca.path("openssl.sh")
+        real = shlex.quote(shutil.which("openssl"))
         with open(wrapper, "w") as f:
-            f.write(f"#!/bin/sh\ntouch {shlex.quote(self.marker)}\nexec {shlex.quote(shutil.which('openssl'))} \"$@\"\n")
+            f.write(f"#!/bin/sh\ntouch {shlex.quote(self.marker)}\n")
+            if as_openssl_30:
+                err = shlex.quote(ca.path("verify.err"))
+                f.write(f'case " $* " in *" -CAfile "*)\n\t{real} "$@" 2>{err}; rc=$?; cat {err} >&2\n'
+                        f'\tgrep -qx "verify failure" {err} && rc=0\n\texit $rc;;\nesac\n')
+            f.write(f'exec {real} "$@"\n')
         os.chmod(wrapper, 0o755)
         basedir = basedir or ca.path("crl")
         expected = os.path.join(basedir, aki, serial.lower())
@@ -6342,8 +6350,15 @@ class CrlPerlModuleUpdate(unittest.TestCase):
             self.addCleanup(shutil.rmtree, os.path.join("/tmp", aki), True)  # the old default basedir
         if env is None:
             env = {k: v for k, v in os.environ.items() if k != "BASEDIR"}
+        ca_option = []
+        if check_ca:
+            other = None if check_ca == "issuer" else tls.CA("crl-update-other",
+                                                             ca_subject if check_ca == "same name" else "/CN=other")
+            if other:
+                self.addCleanup(other.remove)
+            ca_option = ["--ca=" + (other or ca).cert]
         p = subprocess.run([PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), CRL_PL]
-                           + (["--basedir=" + basedir] if option else [])
+                           + (["--basedir=" + basedir] if option else []) + ca_option
                            + ["--openssl=" + wrapper, "--update", pathlib.Path(ca.path("crl.der")).as_uri()],
                            capture_output=True, text=True, timeout=60, check=False, env=env)
         found = sorted(os.path.join(d, n) for d, _, names in os.walk(basedir) for n in names)
@@ -6357,6 +6372,27 @@ class CrlPerlModuleUpdate(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0)
         self.assertIn(error, p.stderr)
         self.assertEqual(found, [])
+
+    def test_update_with_the_ca_of_the_crl(self):
+        self.assertUpdated(*self.update(check_ca="issuer"))
+
+    def test_update_stops_when_the_ca_does_not_verify_the_crl(self):
+        """Another key with the same subject: OpenSSL 3.0 prints "verify failure" and exits with 0."""
+        p, found, _ = self.update(check_ca="same name")
+        self.assertStopped(p, found, "does not verify the CRL")
+
+    def test_update_stops_when_openssl_exits_with_0_after_verify_failure(self):
+        """The exit status of OpenSSL 3.0, also with the openssl command of this host."""
+        p, found, _ = self.update(check_ca="same name", as_openssl_30=True)
+        self.assertIn("verify failure", p.stderr)
+        self.assertStopped(p, found, "does not verify the CRL")
+
+    def test_update_with_the_ca_of_the_crl_as_openssl_30(self):
+        self.assertUpdated(*self.update(check_ca="issuer", as_openssl_30=True))
+
+    def test_update_stops_for_the_crl_of_another_ca(self):
+        p, found, _ = self.update(check_ca="other")
+        self.assertStopped(p, found, "does not verify the CRL")
 
     def test_update_makes_the_revocation_file(self):
         self.assertUpdated(*self.update())
