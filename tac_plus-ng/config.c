@@ -7191,6 +7191,10 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
     if (!session->radius_data)
 	return;
 
+    // a reply has only the Proxy-State of the request (RFC 2865 5.33)
+    if (a->attr->dict && a->attr->dict->id == -1 && a->attr->id == RADIUS_A_PROXY_STATE)
+	return;
+
 #ifdef WITH_SSL
     /* These attributes are removed by rad_strip_eap_reply() (or replaced
        by the EAP reply writer), so adding them only wastes room and can
@@ -7199,7 +7203,6 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
 	(a->attr->id == RADIUS_A_REPLY_MESSAGE ||
 	 a->attr->id == RADIUS_A_EAP_MESSAGE ||
 	 a->attr->id == RADIUS_A_STATE ||
-	 a->attr->id == RADIUS_A_PROXY_STATE ||
 	 a->attr->id == RADIUS_A_MESSAGE_AUTHENTICATOR))
 	return;
 #endif

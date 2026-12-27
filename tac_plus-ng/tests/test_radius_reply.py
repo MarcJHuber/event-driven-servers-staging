@@ -29,6 +29,9 @@ def profile_sets(values):
 
 
 POLICY = """
+	radius.dictionary {
+		attribute Proxy-State 33 string
+	}
 	include = "%s"
 	device radius-nas {
 		address = 127.0.0.6
@@ -50,6 +53,10 @@ POLICY = """
 			if (user == many) {
 %s				permit
 			}
+			if (user == proxied) {
+				set radius[Proxy-State] = "profile"
+				permit
+			}
 			if (user == octets) {
 				set radius[State] = "abc"
 				permit
@@ -62,6 +69,7 @@ POLICY = """
 	user toolong { password login = clear pw profile = reply }
 	user many { password login = clear pw profile = reply }
 	user octets { password login = clear pw profile = reply }
+	user proxied { password login = clear pw profile = reply }
 	user alice { password login = clear pw profile = reply }
 	user refused { password login = error }
 	log result { destination = "$tmp/result.log" radius.access format = "$${user} $${result} $${hint} [$${rargs}]\n" }
@@ -159,6 +167,10 @@ class ProxyStateEcho(DaemonTestCase):
 
     def test_access_accept(self):
         r = self.radius(SECRET).access_request("alice", "pw", self.proxy(), message_authenticator=True)
+        self.assert_echo(r, "Access-Accept")
+
+    def test_proxy_state_of_a_profile_is_ignored(self):
+        r = self.radius(SECRET).access_request("proxied", "pw", self.proxy(), message_authenticator=True)
         self.assert_echo(r, "Access-Accept")
 
     def test_access_reject(self):
