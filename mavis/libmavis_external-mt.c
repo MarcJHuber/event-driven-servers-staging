@@ -267,11 +267,10 @@ static void mavis_drop_in(mavis_ctx *mcx)
     Xfree(&mcx->argv);
 
     if (mcx->ctx) {
-	if (mcx->ctx->fd_in > -1)
+	// child_died() closed both pipes: the child ended, and its pid can belong to another process now
+	if (mcx->ctx->fd_in > -1) {
 	    io_close(mcx->io, mcx->ctx->fd_in);
-	if (mcx->ctx->fd_out > -1)
 	    io_close(mcx->io, mcx->ctx->fd_out);
-	if (mcx->ctx) {
 	    kill(mcx->ctx->pid, SIGTERM);
 	}
 

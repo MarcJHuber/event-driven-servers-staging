@@ -155,6 +155,11 @@ answer(av)
 os._exit(0)
 """
 
+# a child of external-mt that ends at once: the module starts children until it throttles
+ENDS_AT_ONCE = r"""
+echo $$ >> "$1/ended"
+"""
+
 # root in a new user namespace with a new pid namespace: the test can choose the next pid (ns_last_pid)
 UNSHARE_ROOT_PID = ["unshare", "--user", "--map-root-user", "--pid", "--fork", "--kill-child", "--mount-proc"]
 ROOT_PID_NAMESPACE = "TACTEST_ROOT_PID_NAMESPACE"
@@ -392,6 +397,28 @@ class NoSignalToAnEndedChild(Lifecycle):
         while len(self.pids()) < 2 and time.monotonic() < deadline:
             time.sleep(0.02)
         self.stop(d, self.reuse(first))
+
+    @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
+    def test_external_mt_throttled(self):
+        """external-mt: the last child ended, and the throttle let no new child start."""
+        if self.outside():
+            return
+        path = self.scratch_file("backend.sh", ENDS_AT_ONCE)
+        work = os.path.dirname(path)
+        d = self.start_daemon(f"""
+	mavis module = external-mt {{
+		exec = "/bin/sh" "sh" "{path}" "{work}"
+	}}
+""" + BACKEND + PERMIT, check=False)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "ERROR")
+        with open(os.path.join(work, "ended")) as f:
+            last = int(f.read().split()[-1])
+        deadline = time.monotonic() + 10
+        while os.path.exists("/proc/%d" % last):
+            self.assertLess(time.monotonic(), deadline, "the child did not end")
+            time.sleep(0.02)
+        self.stop(d, self.reuse(last))
 
 
 if __name__ == "__main__":
