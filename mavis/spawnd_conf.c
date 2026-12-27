@@ -89,6 +89,15 @@ int spawnd_acl_check(sockaddr_union *su)
     return S_permit == eval_acl(&a);
 }
 
+// parse_int() for a count or a time; the check is first, as parse_int() reads the next token
+static int parse_int_not_negative(struct sym *sym, char *what)
+{
+    char *s = sym->buf + 1;
+    if (sym->buf[0] == '-' && strtoull(s, NULL, (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) ? 16 : 10))
+	parse_error(sym, "'%s' must not be negative, but got '%s'", what, sym->buf);
+    return parse_int(sym);
+}
+
 static void parse_sticky(struct sym *sym, struct track_data *data)
 {
     sym_get(sym);
@@ -102,7 +111,7 @@ static void parse_sticky(struct sym *sym, struct track_data *data)
     case S_size:
 	sym_get(sym);
 	parse(sym, S_equal);
-	data->tracking_size = parse_int(sym);
+	data->tracking_size = parse_int_not_negative(sym, "sticky cache size");
 	break;
     default:
 	parse_error_expect(sym, S_period, S_size, S_unknown);
@@ -116,10 +125,7 @@ static int parse_retry_delay(struct sym *sym)
     parse(sym, S_retry);
     parse(sym, S_delay);
     parse(sym, S_equal);
-    int delay = parse_int(sym);
-    if (delay < 0)
-	parse_error(sym, "'bind retry delay' must not be negative, but got %d", delay);
-    return delay;
+    return parse_int_not_negative(sym, "bind retry delay");
 }
 
 static void parse_listen(struct sym *sym)
@@ -580,12 +586,12 @@ void spawnd_parse_decls(struct sym *sym)
 		    case S_min:
 			sym_get(sym);
 			parse(sym, S_equal);
-			common_data.servers_min = parse_int(sym);
+			common_data.servers_min = parse_int_not_negative(sym, "instances min");
 			break;
 		    case S_max:
 			sym_get(sym);
 			parse(sym, S_equal);
-			common_data.servers_max = parse_int(sym);
+			common_data.servers_max = parse_int_not_negative(sym, "instances max");
 			break;
 		    default:
 			parse_error_expect(sym, S_min, S_max, S_unknown);
@@ -605,12 +611,12 @@ void spawnd_parse_decls(struct sym *sym)
 		    case S_min:
 			sym_get(sym);
 			parse(sym, S_equal);
-			common_data.users_min = parse_int(sym);
+			common_data.users_min = parse_int_not_negative(sym, "users min");
 			break;
 		    case S_max:
 			sym_get(sym);
 			parse(sym, S_equal);
-			common_data.users_max = parse_int(sym);
+			common_data.users_max = parse_int_not_negative(sym, "users max");
 			break;
 		    default:
 			parse_error_expect(sym, S_min, S_max, S_unknown);
