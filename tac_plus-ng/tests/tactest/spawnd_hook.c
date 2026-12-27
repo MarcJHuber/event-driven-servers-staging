@@ -9,6 +9,7 @@
  *   full-send-N: while it exists, sendmsg() of type N fails with EAGAIN, as on a full socket (also in the workers);
  *       the hook writes the pid of the process to "full-sent-N"
  *   fail-send-N: as full-send-N, but with EPIPE, as after the end of spawnd; the pid goes to "fail-sent-N"
+ *   nomem-send-N: as full-send-N, but with ENOMEM, a temporary error; the pid goes to "nomem-sent-N"
  *   full-write-udp: while it exists, write() on a UDP socket fails with EAGAIN, as on a full socket (the DTLS records
  *       of a worker); the hook writes the pid of the process and the CLOCK_MONOTONIC time of the first such write
  *       to "full-written-udp"
@@ -136,7 +137,7 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 	static const struct {
 	    const char *send, *sent;
 	    int error;
-	} modes[] = { { "full-send", "full-sent", EAGAIN }, { "fail-send", "fail-sent", EPIPE } };
+	} modes[] = { { "full-send", "full-sent", EAGAIN }, { "fail-send", "fail-sent", EPIPE }, { "nomem-send", "nomem-sent", ENOMEM } };
 	for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
 	    char path[4096];
 	    snprintf(path, sizeof(path), "%s/%s-%d", dir, modes[i].send, type);

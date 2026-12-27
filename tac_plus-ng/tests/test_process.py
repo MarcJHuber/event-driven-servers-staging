@@ -51,7 +51,7 @@ import unittest.mock
 from tactest import (LINUX, SOURCE, Closed, Daemon, DaemonTestCase, Packet, ProtocolError, Syslog, detect, needs_loopback_net,
                      needs_syslog, needs_unix_diag, needs_wchan, radius, syslog_outside, wchan)
 from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, binary, connections, cpu_seconds,
-                            free_port, free_udp_port, proc_stat, sanitizer_env, signal_masks, sigstop, spawnd_queue,
+                            free_port, free_udp_port, proc_stat, process_title, sanitizer_env, signal_masks, sigstop, spawnd_queue,
                             spawnd_socket, tcp_fds, tcp_table, unix_socket)
 from tactest.daemon import _sock_diag_dump, sock_diag_missing
 from tactest.daemon import socket_inodes as daemon_socket_inodes
@@ -2237,6 +2237,173 @@ class ListenerAtTheStart(DaemonTestCase):
         d, stdout = self.spawn("port = %d" % port, stdin=inetd)
         self.assert_exit(d)
         self.assertEqual(self.text(d.stderr_path) + self.text(stdout), "")
+
+
+SCM_DONE, SCM_KEEPALIVE, SCM_DYING, SCM_MAX = 0, 1, 3, 5  # enum scm_token in mavis/scm.h
+
+
+def low_descriptor_limit():
+    """spawnd and its workers get 40 descriptors: a worker takes a quarter of them as users (SCM_MAX of 10)."""
+    resource.setrlimit(resource.RLIMIT_NOFILE, (40, 40))
+
+
+@unittest.skipUnless(LINUX, "the process titles are read through /proc")
+class WorkerLowersTheUserLimit(DaemonTestCase):
+    """A worker with fewer than 240 descriptors lowers "users max" (SCM_MAX), and with it the user limit of spawnd.
+
+    spawnd lowered "users max", but kept its total limit. When all workers had the lower number of users, spawnd took
+    one more connection, found no worker for it and stopped ("BUG"). At the limit, its title said "accepting".
+    """
+
+    def wait_title(self, d, text):
+        wait_for(self, lambda: text in process_title(d.pid), "%r not in the title of spawnd: %r" % (text, process_title(d.pid)))
+
+    def test_spawnd_stops_accepting_at_the_lower_limit(self):
+        d = self.start_daemon(POLICY, preexec_fn=low_descriptor_limit,
+                              spawnd="\tspawn { instances min = 1 instances max = 2 users max = 60 }\n")
+        conns = []
+        for _ in range(20):
+            conns.append(socket.create_connection(d.addr))
+            self.addCleanup(conns[-1].close)
+        wait_for(self, lambda: d.users() == 20, "spawnd does not count 20 users")
+        late = self.connect(daemon=d, timeout=10.0)
+        select.select([], [], [], 1.0)
+        self.assertIsNone(d.proc.poll(), "spawnd stopped:\n" + d.stderr_tail())
+        self.assertIn(b"20 connections, queueing new ones", process_title(d.pid))
+        conns.pop().close()
+        self.assertEqual(late.pap("alice", "alicepw").status_name, "PASS")
+        late.close()
+        conns.pop().close()
+        self.wait_title(d, b"18 connections, accepting up to 2 more")
+
+    def test_title_when_the_limit_is_lowered_at_the_limit(self):
+        """spawnd passes "users max" connections to a worker that holds its SCM_MAX."""
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        hook.arm("pause-send-%d" % SCM_MAX)  # in the worker: spawnd sends no SCM_MAX
+        d = hook.start_daemon(POLICY, preexec_fn=low_descriptor_limit,
+                              spawnd="\tspawn { instances min = 1 instances max = 1 users max = 12 }\n")
+        hook.wait(True)
+        conns = []
+        for _ in range(12):
+            conns.append(socket.create_connection(d.addr))
+            self.addCleanup(conns[-1].close)
+        self.wait_title(d, b"12 connections, queueing new ones")
+        hook.go()
+        conns[0].close()  # spawnd reads its SCM_DONE after SCM_MAX
+        wait_for(self, lambda: d.users() == 11, "spawnd did not count the end of a user")
+        self.assertIn(b"11 connections, queueing new ones", process_title(d.pid))
+        for c in conns[1:3]:
+            c.close()
+        self.wait_title(d, b"9 connections, accepting up to 1 more")
+
+
+@unittest.skipUnless(LINUX, "the process titles are read through /proc")
+class SingleProcessUserLimit(DaemonTestCase):
+    """"single process = yes": the user limit of spawnd is "users max".
+
+    spawnd computed its limit as "users max" times "instances max" before it set one instance for this mode.
+    """
+
+    def test_limit(self):
+        d = self.start_daemon(POLICY, spawnd="\tsingle process = yes\n\toverload = close\n"
+                              "\tspawn { instances max = 4 users max = 2 }\n")
+        wait_for(self, lambda: b"accepting up to 2 more" in process_title(d.pid),
+                 "the title of spawnd: %r" % process_title(d.pid))
+        held = [self.connect(daemon=d, timeout=5.0) for _ in range(2)]
+        for c in held:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        third = self.connect(daemon=d, timeout=5.0)
+        with self.assertRaises((OSError, Closed, ProtocolError), msg="spawnd took a third user"):
+            third.pap("alice", "alicepw")
+        held[0].close()
+        wait_for(self, lambda: d.users() == 1, "spawnd still counts the user that ended")
+        self.assertEqual(self.connect(daemon=d, timeout=5.0).pap("alice", "alicepw").status_name, "PASS")
+
+
+@unittest.skipUnless(LINUX, "processes are found through /proc")
+class SendErrorRetiresTheWorker(DaemonTestCase):
+    """A send to spawnd that fails with an error other than a full socket: the worker retires with SCM_DYING.
+
+    The count of spawnd for the worker was then wrong. After a temporary error, the SCM_DONE count that waited was
+    lost and the worker did not retire; after a failed SCM_DONE or SCM_KEEPALIVE, the worker retired, but sent no
+    SCM_DYING, so spawnd counted its users until it exited.
+    """
+
+    def start(self, hook):
+        d = hook.start_daemon(POLICY, check=False, spawnd="\tspawn { instances min = 1 instances max = 1 }\n")
+        (worker,) = d.workers()
+        d.baseline = None
+        conns = [socket.create_connection(d.addr) for _ in range(2)]
+        for c in conns:
+            self.addCleanup(c.close)
+        wait_for(self, lambda: d.users() == 2 and d.users(worker) == 2, "spawnd or the worker does not count 2 users")
+        return d, worker, conns
+
+    def sent(self, hook, name, worker):
+        wait_for(self, lambda: os.path.exists(hook.path(name)), "no %s" % name)
+        with open(hook.path(name)) as f:
+            self.assertEqual(f.read(), str(worker), "%s of another process" % name)
+
+    def retired(self, d, worker, conn):
+        """spawnd counts no user of the worker (SCM_DYING); the worker retires, exits when idle, and a new one serves."""
+        wait_for(self, lambda: d.users() == 0, "spawnd still counts the users of the worker", 5)
+        wait_for(self, lambda: b"dying when idle" in process_title(worker), "the worker did not retire", 5)
+        conn.close()
+        wait_for(self, lambda: not alive(worker), "the retired worker did not exit when idle", 5)
+        with self.connect(daemon=d, timeout=5.0) as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+
+    def test_error_after_a_full_socket(self):
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        d, worker, conns = self.start(hook)
+        hook.arm("full-send-%d" % SCM_DONE)
+        conns[1].close()
+        self.sent(hook, "full-sent-%d" % SCM_DONE, worker)
+        hook.arm("nomem-send-%d" % SCM_DONE)
+        os.unlink(hook.path("full-send-%d" % SCM_DONE))  # full-send-N comes first in the hook
+        self.sent(hook, "nomem-sent-%d" % SCM_DONE, worker)  # retry_waiting()
+        os.unlink(hook.path("nomem-send-%d" % SCM_DONE))
+        self.retired(d, worker, conns[0])
+
+    def test_failed_done(self):
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        d, worker, conns = self.start(hook)
+        hook.arm("nomem-send-%d" % SCM_DONE)
+        conns[1].close()
+        self.sent(hook, "nomem-sent-%d" % SCM_DONE, worker)
+        os.unlink(hook.path("nomem-send-%d" % SCM_DONE))
+        self.retired(d, worker, conns[0])
+
+    def test_no_retry_after_the_end_of_spawnd(self):
+        """EPIPE, as after the end of spawnd: no SCM_DYING waits (each retry would fail, and log a line)."""
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        d, worker, conns = self.start(hook)
+        hook.arm("fail-send-%d" % SCM_DONE)
+        hook.arm("fail-send-%d" % SCM_DYING)
+        conns[1].close()
+        self.sent(hook, "fail-sent-%d" % SCM_DONE, worker)
+        wait_for(self, lambda: b"dying when idle" in process_title(worker), "the worker did not retire", 5)
+        select.select([], [], [], 2.5)  # more than two retries
+        self.assertFalse(os.path.exists(hook.path("fail-sent-%d" % SCM_DYING)), "the worker tried to send SCM_DYING")
+        os.unlink(hook.path("fail-send-%d" % SCM_DONE))
+        os.unlink(hook.path("fail-send-%d" % SCM_DYING))
+        conns[0].close()
+        wait_for(self, lambda: not alive(worker), "the retired worker did not exit when idle", 5)
+
+    def test_failed_keepalive(self):
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        d, worker, conns = self.start(hook)
+        conns[1].close()
+        wait_for(self, lambda: d.users() == 1, "spawnd still counts the user that ended")
+        hook.arm("nomem-send-%d" % SCM_KEEPALIVE)
+        self.sent(hook, "nomem-sent-%d" % SCM_KEEPALIVE, worker)  # each "cleanup interval" (2 s)
+        os.unlink(hook.path("nomem-send-%d" % SCM_KEEPALIVE))
+        self.retired(d, worker, conns[0])
 
 
 # LD_PRELOAD: each fork() in the parent appends a byte to the file FORK_LOG

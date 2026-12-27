@@ -443,6 +443,30 @@ class IntegerValues(unittest.TestCase):
                 self.assertIn(text, out)
 
 
+class BindRetryDelay(unittest.TestCase):
+    """A negative "bind retry delay" (global or of a listener) is a parse error; before, each retry came at once."""
+
+    def parse(self, spawnd):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "delay.cfg")
+            with open(path, "w") as f:
+                f.write("id = spawnd {\n%s\n}\nid = tac_plus-ng {\n}\n" % spawnd)
+            return check(path)
+
+    def test_values(self):
+        for where, text in (("global", "bind retry delay = %s\nlisten = { port = 4949 }"),
+                            ("listener", "listen = { port = 4949 bind retry delay = %s }")):
+            for value in ("0", "-0", "5"):
+                with self.subTest(where=where, value=value):
+                    code, out = self.parse(text % value)
+                    self.assertEqual(code, 0, out)
+            for value in ("-1", "-2147483648"):
+                with self.subTest(where=where, value=value):
+                    code, out = self.parse(text % value)
+                    self.assertGreater(code, 0, out)
+                    self.assertIn("'bind retry delay' must not be negative", out)
+
+
 class NulEscape(unittest.TestCase):
     """A NUL byte in the configuration (also from an escape) is a parse error: options used only the text before it."""
 
