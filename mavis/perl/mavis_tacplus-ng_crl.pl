@@ -96,6 +96,8 @@ if ($update) {
 		if (!defined($aki) && /X509v3 Authority Key Identifier:/) {
 			$aki = lc <$chld_out>;
 			$aki =~ s/\s+//g;
+			$aki =~ s/^keyid://;	# OpenSSL 1.1.1, or an AKI with issuer and serial
+			die "Cannot read the authority key identifier of the CRL\n" unless $aki =~ /^[0-9a-f]{2}(:[0-9a-f]{2})*$/;
 			$aki =~ s/://g;
 			$dir = $aki;
 			mkdir $BASEDIR, 0755;

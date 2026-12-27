@@ -6277,24 +6277,29 @@ class CrlPerlModuleDocumentation(unittest.TestCase):
 class CrlPerlModuleUpdate(unittest.TestCase):
     """mavis_tacplus-ng_crl.pl --update reads a DER CRL from a file: URL and makes <basedir>/<AKI>/<serial>."""
 
-    def update(self, aki_ext):
-        """Revoke a certificate, make a CRL with aki_ext, run --update; return the files it made and the expected file."""
+    def update(self, aki_ext="keyid:always", index_serial=None, basedir=None):
+        """Revoke a certificate, make a CRL with aki_ext (None: no AKI), run --update.
+
+        Return the finished process, the files under basedir, and the file that a revoked certificate needs.
+        """
         ca = tls.CA("crl-update")
         self.addCleanup(ca.remove)
         cert = ca.issue("revoked", "/CN=revoked")
         out = subprocess.run(["openssl", "x509", "-in", cert[0], "-noout", "-serial", "-ext", "authorityKeyIdentifier"],
                              capture_output=True, text=True, check=True).stdout
         serial = re.search(r"^serial=([0-9A-F]+)$", out, re.M).group(1)
+        index_serial = index_serial or serial
         aki = re.search(r"^\s+(?:keyid:)?([0-9A-F:]+)$", out, re.M).group(1).replace(":", "").lower()
         when = time.strftime("%y%m%d%H%M%SZ", time.gmtime())
         with open(ca.path("index.txt"), "w") as f:
-            f.write(f"R\t{when}\t{when}\t{serial}\tunknown\t/CN=revoked\n")
+            f.write(f"R\t{when}\t{when}\t{index_serial}\tunknown\t/CN=revoked\n")
         with open(ca.path("crlnumber"), "w") as f:
             f.write("01\n")
         with open(ca.path("crl.cnf"), "w") as f:
             f.write(f"[ca]\ndefault_ca = c\n[c]\ndatabase = {ca.path('index.txt')}\ncrlnumber = {ca.path('crlnumber')}\n"
-                    "default_md = sha256\ndefault_crl_days = 1\ncrl_extensions = crl_ext\n"
-                    f"[crl_ext]\nauthorityKeyIdentifier = {aki_ext}\n")
+                    "default_md = sha256\ndefault_crl_days = 1\n")
+            if aki_ext:
+                f.write(f"crl_extensions = crl_ext\n[crl_ext]\nauthorityKeyIdentifier = {aki_ext}\n")
         subprocess.run(["openssl", "ca", "-batch", "-config", ca.path("crl.cnf"), "-gencrl", "-keyfile", ca.key,
                         "-cert", ca.cert, "-out", ca.path("crl.pem")], capture_output=True, check=True)
         subprocess.run(["openssl", "crl", "-in", ca.path("crl.pem"), "-outform", "der", "-out", ca.path("crl.der")],
@@ -6305,17 +6310,33 @@ class CrlPerlModuleUpdate(unittest.TestCase):
         with open(wrapper, "w") as f:
             f.write(f"#!/bin/sh\ntouch {shlex.quote(self.marker)}\nexec {shlex.quote(shutil.which('openssl'))} \"$@\"\n")
         os.chmod(wrapper, 0o755)
-        basedir = ca.path("crl")
-        subprocess.run([PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), CRL_PL, "--basedir=" + basedir,
-                        "--openssl=" + wrapper, "--update", pathlib.Path(ca.path("crl.der")).as_uri()],
-                       capture_output=True, text=True, timeout=60, check=True)
+        basedir = basedir or ca.path("crl")
+        p = subprocess.run([PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), CRL_PL, "--basedir=" + basedir,
+                            "--openssl=" + wrapper, "--update", pathlib.Path(ca.path("crl.der")).as_uri()],
+                           capture_output=True, text=True, timeout=60, check=False)
         found = sorted(os.path.join(d, n) for d, _, names in os.walk(basedir) for n in names)
-        return found, os.path.join(basedir, aki, serial.lower())
+        return p, found, os.path.join(basedir, aki, serial.lower())
+
+    def assertUpdated(self, p, found, expected):
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(found, [expected])
+
+    def assertStopped(self, p, found, error):
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn(error, p.stderr)
+        self.assertEqual(found, [])
 
     def test_update_makes_the_revocation_file(self):
-        found, expected = self.update("keyid:always")
-        self.assertEqual(found, [expected])
+        self.assertUpdated(*self.update())
         self.assertTrue(os.path.exists(self.marker), "the module did not run the program of --openssl")
+
+    def test_update_with_issuer_and_serial_in_the_aki(self):
+        # openssl crl -text then prints "keyid:" before the key identifier
+        self.assertUpdated(*self.update("keyid:always, issuer:always"))
+
+    def test_update_stops_without_a_key_identifier(self):
+        p, found, _ = self.update("issuer:always")
+        self.assertStopped(p, found, "Cannot read the authority key identifier of the CRL")
 
 
 @unittest.skipIf(crl_perl_missing(), crl_perl_missing())
