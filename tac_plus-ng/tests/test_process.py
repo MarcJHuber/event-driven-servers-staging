@@ -51,7 +51,7 @@ import unittest.mock
 from tactest import (LINUX, SOURCE, Closed, Daemon, DaemonTestCase, Packet, ProtocolError, Syslog, detect, needs_loopback_net,
                      needs_syslog, needs_unix_diag, needs_wchan, radius, syslog_outside, wchan)
 from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, binary, connections, cpu_seconds,
-                            free_port, free_udp_port, proc_stat, sanitizer_env, signal_masks, sigstop, spawnd_queue,
+                            free_port, free_udp_port, proc_stat, process_title, sanitizer_env, signal_masks, sigstop, spawnd_queue,
                             spawnd_socket, tcp_fds, tcp_table, unix_socket)
 from tactest.daemon import _sock_diag_dump, sock_diag_missing
 from tactest.daemon import socket_inodes as daemon_socket_inodes
@@ -2237,6 +2237,88 @@ class ListenerAtTheStart(DaemonTestCase):
         d, stdout = self.spawn("port = %d" % port, stdin=inetd)
         self.assert_exit(d)
         self.assertEqual(self.text(d.stderr_path) + self.text(stdout), "")
+
+
+SCM_DONE, SCM_KEEPALIVE, SCM_DYING, SCM_MAX = 0, 1, 3, 5  # enum scm_token in mavis/scm.h
+
+
+def low_descriptor_limit():
+    """spawnd and its workers get 40 descriptors: a worker takes a quarter of them as users (SCM_MAX of 10)."""
+    resource.setrlimit(resource.RLIMIT_NOFILE, (40, 40))
+
+
+@unittest.skipUnless(LINUX, "the process titles are read through /proc")
+class WorkerLowersTheUserLimit(DaemonTestCase):
+    """A worker with fewer than 240 descriptors lowers "users max" (SCM_MAX), and with it the user limit of spawnd.
+
+    spawnd lowered "users max", but kept its total limit. When all workers had the lower number of users, spawnd took
+    one more connection, found no worker for it and stopped ("BUG"). At the limit, its title said "accepting".
+    """
+
+    def wait_title(self, d, text):
+        wait_for(self, lambda: text in process_title(d.pid), "%r not in the title of spawnd: %r" % (text, process_title(d.pid)))
+
+    def test_spawnd_stops_accepting_at_the_lower_limit(self):
+        d = self.start_daemon(POLICY, preexec_fn=low_descriptor_limit,
+                              spawnd="\tspawn { instances min = 1 instances max = 2 users max = 60 }\n")
+        conns = []
+        for _ in range(20):
+            conns.append(socket.create_connection(d.addr))
+            self.addCleanup(conns[-1].close)
+        wait_for(self, lambda: d.users() == 20, "spawnd does not count 20 users")
+        late = self.connect(daemon=d, timeout=10.0)
+        select.select([], [], [], 1.0)
+        self.assertIsNone(d.proc.poll(), "spawnd stopped:\n" + d.stderr_tail())
+        self.assertIn(b"20 connections, queueing new ones", process_title(d.pid))
+        conns.pop().close()
+        self.assertEqual(late.pap("alice", "alicepw").status_name, "PASS")
+        late.close()
+        conns.pop().close()
+        self.wait_title(d, b"18 connections, accepting up to 2 more")
+
+    def test_title_when_the_limit_is_lowered_at_the_limit(self):
+        """spawnd passes "users max" connections to a worker that holds its SCM_MAX."""
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        hook.arm("pause-send-%d" % SCM_MAX)  # in the worker: spawnd sends no SCM_MAX
+        d = hook.start_daemon(POLICY, preexec_fn=low_descriptor_limit,
+                              spawnd="\tspawn { instances min = 1 instances max = 1 users max = 12 }\n")
+        hook.wait(True)
+        conns = []
+        for _ in range(12):
+            conns.append(socket.create_connection(d.addr))
+            self.addCleanup(conns[-1].close)
+        self.wait_title(d, b"12 connections, queueing new ones")
+        hook.go()
+        conns[0].close()  # spawnd reads its SCM_DONE after SCM_MAX
+        wait_for(self, lambda: d.users() == 11, "spawnd did not count the end of a user")
+        self.assertIn(b"11 connections, queueing new ones", process_title(d.pid))
+        for c in conns[1:3]:
+            c.close()
+        self.wait_title(d, b"9 connections, accepting up to 1 more")
+
+
+@unittest.skipUnless(LINUX, "the process titles are read through /proc")
+class SingleProcessUserLimit(DaemonTestCase):
+    """"single process = yes": the user limit of spawnd is "users max".
+
+    spawnd computed its limit as "users max" times "instances max" before it set one instance for this mode.
+    """
+
+    def test_limit(self):
+        d = self.start_daemon(POLICY, spawnd="\tsingle process = yes\n\toverload = close\n"
+                              "\tspawn { instances max = 4 users max = 2 }\n")
+        wait_for(self, lambda: b"accepting up to 2 more" in process_title(d.pid),
+                 "the title of spawnd: %r" % process_title(d.pid))
+        held = [self.connect(daemon=d, timeout=5.0) for _ in range(2)]
+        for c in held:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        third = self.connect(daemon=d, timeout=5.0)
+        with self.assertRaises((OSError, Closed, ProtocolError), msg="spawnd took a third user"):
+            third.pap("alice", "alicepw")
+        held[0].close()
+        wait_for(self, lambda: d.users() == 1, "spawnd still counts the user that ended")
+        self.assertEqual(self.connect(daemon=d, timeout=5.0).pap("alice", "alicepw").status_name, "PASS")
 
 
 # LD_PRELOAD: each fork() in the parent appends a byte to the file FORK_LOG

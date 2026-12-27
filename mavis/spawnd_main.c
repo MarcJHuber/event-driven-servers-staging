@@ -1106,6 +1106,7 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
 	retired_cur = 0;
 	common_data.servers_min = 1;
 	common_data.servers_max = 1;
+	common_data.users_max_total = common_data.users_max;	// the total above is for "instances max" processes
 	common_data.scm_send_msg = fakescm_send_msg;
 	common_data.scm_recv_msg = fakescm_recv_msg;
 	return 0;

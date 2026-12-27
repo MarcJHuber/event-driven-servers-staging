@@ -436,7 +436,14 @@ acl accept ::1</screen>
             reasonable limit.</para>
             <para>The spawned processes may have their own idea about the
             maximum number of users permitted and may lower the specified
-            maximum number of users to a more suitable value.</para>
+            maximum number of users to a more suitable value. A worker of
+            <emphasis role="bold">tac_plus-ng</emphasis> sets the maximum to a
+            quarter of its file descriptor limit, if that is lower. Then the
+            limit of <emphasis role="bold">spawnd</emphasis> for all users is
+            the lower maximum times <literal>instances max</literal>. In
+            single-process mode, the limit of
+            <emphasis role="bold">tac_plus-ng</emphasis> for all users is
+            <literal>users max</literal>.</para>
           </listitem>
           <listitem>
             <para><literal>userid =</literal> UserID</para>

@@ -205,8 +205,9 @@ static void recv_childmsg(struct spawnd_context *ctx, int cur)
 	    max = ((struct scm_data *) sd)->count;
 	    if (common_data.users_max > max) {
 		common_data.users_max = max;
+		common_data.users_max_total = common_data.users_max * common_data.servers_max;
 		logmsg("child limits maximum number of users to %d", common_data.users_max);
-		set_proctitle(ACCEPT);
+		spawnd_users_limit();	// the title, and the listeners stop if the users are at the lower limit
 	    }
 	    break;
 	case SCM_KEEPALIVE:
