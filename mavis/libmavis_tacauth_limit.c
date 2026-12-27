@@ -20,6 +20,7 @@
 #include <signal.h>
 #include <dlfcn.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "misc/io.h"
@@ -245,6 +246,13 @@ static off_t lock_key(mavis_ctx *mcx)
     return (off_t) strtol(digits, NULL, 16);
 }
 
+// the seconds of the blacklist period of the count file st that are left, negative after its end; the current time, not
+// io_now: a wait for the lock, also in an earlier callback of this loop pass, can take 1 s
+static time_t count_left(mavis_ctx *mcx, struct stat *st)
+{
+    return st->st_mtime + mcx->blacklist_period - time(NULL);
+}
+
 #define HAVE_mavis_send_in
 static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 {
@@ -273,13 +281,15 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     fn = mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, &msg);
     int res = MAVIS_DOWN;
     int banned = 0;
-    long remaining = 0;
+    time_t remaining = 0;
     if (fn > -1) {
-	struct stat st = { 0 };
+	struct stat st;
+	int failed = fstat(fn, &st);
+	time_t left = failed ? 0 : count_left(mcx, &st);
 	// after the blacklist period the count is not valid; mavis_recv_out() starts a new one
-	if ((fstat(fn, &st) || st.st_mtime + mcx->blacklist_period >= io_now.tv_sec) && read_count(fn) >= mcx->blacklist_count) {
+	if ((failed || left >= 0) && read_count(fn) >= mcx->blacklist_count) {
 	    banned = 1;
-	    remaining = (long) (st.st_mtime + mcx->blacklist_period - io_now.tv_sec);
+	    remaining = left;
 	}
 	close(fn);
     }
@@ -290,7 +300,8 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     }
     // the av_*() calls after the restore: they can write debug output
     if (banned) {
-	av_setf(*ac, AV_A_USER_RESPONSE, "Authentication failure (banned for another %ld seconds) [id: %s]", remaining, mcx->hashfile + 3);
+	av_setf(*ac, AV_A_USER_RESPONSE, "Authentication failure (banned for another %lld seconds) [id: %s]", (long long) remaining,
+		mcx->hashfile + 3);
 	av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
 	mcx->refusal = 1;
 	res = MAVIS_FINAL;
@@ -378,7 +389,7 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     int fn = private ? mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, &msg) : -1;
     uint32_t i = 0;
     struct stat st;
-    if (fn > -1 && (fstat(fn, &st) || st.st_mtime + mcx->blacklist_period >= io_now.tv_sec))
+    if (fn > -1 && (fstat(fn, &st) || count_left(mcx, &st) >= 0))
 	i = read_count(fn);
     if (fn > -1)
 	close(fn);

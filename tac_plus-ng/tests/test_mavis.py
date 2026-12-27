@@ -8048,6 +8048,40 @@ class TacauthLimitInterimSkip(DaemonTestCase):
                 with open(path) as f:
                     self.assertTrue(f.read().startswith("count = 1\n"), "the module counted its refusal")
 
+    def mavistest(self, cfg, response):
+        """mavistest gives an AUTH request of alice with a wrong password to the modules of cfg; its answer has response."""
+        # mavistest writes the answer to stderr
+        p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice", "wrong"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+                           env=sanitizer_env(), check=False)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertRegex(p.stdout, response)
+        return p.stdout
+
+    def test_count_after_the_blacklist_period_without_an_event_loop(self):
+        """mavistest has no event loop: the module compares the file time with the current time.
+
+        The module compared the file time with io_now, which only the event loop sets. Without it, io_now was 0, and
+        each count stayed valid for ever.
+        """
+        directory = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory)
+        cfg = self.scratch_file("mavistest.cfg", '''id = test {
+	mavis module = tacauth_limit { directory = "%s" blacklist count = 1 }
+	mavis module = null { script in = { set $RESULT = NAK return } }
+}
+''' % directory)
+        self.mavistest(cfg, rb"\nRESULT +NAK\n")
+        (path,) = glob.glob(os.path.join(glob.escape(directory), "*", "*"))
+        old = time.time() - 1000
+        # after the blacklist period (900 s)
+        os.utime(path, (old, old))
+        out = self.mavistest(cfg, rb"\nRESULT +NAK\n")
+        self.assertNotIn(b"banned", out)
+        with open(path) as f:
+            self.assertTrue(f.read().startswith("count = 1\n"), "the module did not start a new count")
+        self.assertGreater(os.stat(path).st_mtime, old + 900)
+
 
 class TacauthLimitScope(DaemonTestCase):
     """The tacauth_limit paragraph of "password max-attempts" in manual.xml: which logins the module counts."""
@@ -8437,6 +8471,34 @@ class TacauthLimitConcurrent(DaemonTestCase):
         with self.free_descriptors(d, 1) as c:
             self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
         self.assertEqual(self.count(), 2)
+
+    @unittest.skipUnless(LINUX, "the record lock of the test and the OFD lock of the module exclude each other")
+    def test_count_that_ends_during_the_wait_for_the_lock(self):
+        """The blacklist period of the count ends while the module waits for the lock: the module starts a new count.
+
+        The module compared the file time with the time of the event loop from before the wait. It took the count of
+        the old period, and wrote it again with a new file time.
+        """
+        d, _ = self.start("one", hook=False)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        path = self.path()
+        # the middle of a second: the module reads the count before its end; time() and file times can be some ms late
+        while not 0.4 < time.time() % 1 < 0.6:
+            time.sleep(0.005)
+        now = int(time.time())
+        # the blacklist period (900 s) of the count ends at the end of this second, during the wait of 1 s
+        os.utime(path, (now - 900, now - 900))
+        fd = os.open(os.path.join(self.dir, "lock"), os.O_RDWR)
+        try:
+            # the byte of the lock: the first 7 hex digits of the count file name; the module waits 1 s
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, int(os.path.basename(path)[:7], 16))
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        finally:
+            os.close(fd)
+        self.assertEqual(self.count(), 1, "the count of the old blacklist period continued")
+        self.assertGreaterEqual(os.stat(path).st_mtime, now, "no new blacklist period")
 
     @unittest.skipUnless(LINUX, "/proc and prlimit()")
     def test_first_failure_is_counted_with_one_free_descriptor(self):
