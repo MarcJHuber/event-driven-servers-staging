@@ -272,6 +272,7 @@ static void mavis_drop_in(mavis_ctx *mcx)
 	    io_close(mcx->io, mcx->ctx->fd_in);
 	    io_close(mcx->io, mcx->ctx->fd_out);
 	    kill(mcx->ctx->pid, SIGTERM);
+	    io_child_ign(mcx->ctx->pid);
 	}
 
 	free_iobufs(mcx->ctx);
@@ -323,7 +324,8 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 
 	ctx->counter = 0;
 
-	io_child_set(ctx->pid, NULL, NULL);
+	// the worker ignores SIGCHLD: io_child_reap() never removes the entry
+	io_child_ign(ctx->pid);
 
 	if (ctx->fd_in > -1) {
 	    io_close(ctx->mcx->io, ctx->fd_in);

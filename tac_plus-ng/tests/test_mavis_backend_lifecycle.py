@@ -3,17 +3,21 @@
 Each back-end is a real Python program that the worker starts. It writes its pid to <dir>/pid.<pid> when it starts.
 """
 
+import ctypes
 import os
 import re
+import shutil
 import signal
+import struct
 import subprocess
 import sys
 import time
 import unittest
 
-from tactest import LINUX, DaemonTestCase, Syslog, needs_syslog, run_in_namespace, syslog_outside, tacacs
-from tactest.daemon import STOP_TIMEOUT
+from tactest import LINUX, DaemonTestCase, Syslog, needs_syslog, prefix, run_in_namespace, syslog_outside, tacacs
+from tactest.daemon import STOP_TIMEOUT, sigstop
 from test_mavis import BACKEND, CONNECTION_LOG, PERMIT
+from test_core_files import ptrace_scope
 from test_mavis_backend_fds import HAS_MT
 from test_mavis_wire import wait_read
 
@@ -534,6 +538,67 @@ class ResultCode(Lifecycle):
     @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
     def test_external_mt(self):
         self.check("external-mt", CODE_MT)
+
+
+def io_child_list(pid):
+    """The pids in the child list of misc/io_child.c in process pid, read from its memory (Linux)."""
+    lib = os.path.realpath(os.path.join(prefix(), "lib", "libmavis.so"))
+    out = subprocess.run(["readelf", "-sW", lib], stdout=subprocess.PIPE, check=True, text=True).stdout
+    # the local symbols of a source file come after its FILE symbol
+    after = out.split(" io_child.c\n", 1)
+    match = re.search(r"^\s*\d+: ([0-9a-f]+)\s+\d+ OBJECT\s+LOCAL\s+\S+\s+\d+ list$", after[-1], re.M)
+    if len(after) < 2 or not match:
+        raise unittest.SkipTest("no symbol of the list in %s" % lib)
+    with open("/proc/%d/maps" % pid) as f:
+        base = min(int(line.split("-")[0], 16) for line in f if line.rstrip().endswith(lib))
+    ptr = ctypes.sizeof(ctypes.c_void_p)
+    fmt = "Q" if ptr == 8 else "I"
+    pids = []
+    with open("/proc/%d/mem" % pid, "rb") as mem:
+        def word(addr, size=ptr, f=fmt):
+            mem.seek(addr)
+            return struct.unpack(f, mem.read(size))[0]
+        entry = word(base + int(match.group(1), 16))
+        while entry:
+            # struct io_child_struct: pid, fun, ctx, next
+            pids.append(word(entry, 4, "i"))
+            entry = word(entry + 3 * ptr)
+            if len(pids) > 1000:
+                raise AssertionError("no end of the list")
+    return pids
+
+
+# Yama ptrace_scope 2 and 3 refuse the open of /proc/<pid>/mem
+@unittest.skipUnless(LINUX and shutil.which("readelf") and ptrace_scope() < 2, "the test reads the memory of the "
+                     "worker through /proc, and the address of the list with readelf")
+class ChildList(Lifecycle):
+    """The worker ignores SIGCHLD, so io_child_reap() never removes an entry: the module removes the entry of a child
+    that ended."""
+
+    def check(self, module, mode):
+        d = self.start(module, ENDS_AFTER_ANSWER, mode)
+        for _ in range(4):
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        # the last child ends after its answer: wait until the worker started the next one, which runs
+        ended = self.wait_for_pids(5)[:4]
+        for pid in ended:
+            d.baseline.forget(pid)
+        (worker,) = d.workers()
+        sigstop(worker)
+        try:
+            listed = io_child_list(worker)
+        finally:
+            os.kill(worker, signal.SIGCONT)
+        self.assertEqual(sorted(set(listed) & set(ended)), [])
+        self.assertEqual(len(listed), 1, listed)
+
+    def test_external(self):
+        self.check("external", "plain")
+
+    @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
+    def test_external_mt(self):
+        self.check("external-mt", "mt")
 
 
 @unittest.skipUnless(LINUX, "ns_last_pid is a Linux file")

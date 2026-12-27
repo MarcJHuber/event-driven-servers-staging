@@ -337,6 +337,7 @@ static void mavis_drop_in(mavis_ctx *mcx)
 	if (mcx->cx[i]) {
 	    io_sched_drop(mcx->io, mcx->cx[i]);
 	    kill(mcx->cx[i]->pid, SIGTERM);
+	    io_child_ign(mcx->cx[i]->pid);
 	    av_free(mcx->cx[i]->ac);
 	    free_context(mcx->cx[i]);
 	}
@@ -439,7 +440,8 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
     } else
 	logmsg("%s: %lu: terminated after processing %llu requests", mcx->argv[0], (u_long) ctx->pid, ctx->counter);
 
-    io_child_set(ctx->pid, NULL, NULL);
+    // the worker ignores SIGCHLD: io_child_reap() never removes the entry
+    io_child_ign(ctx->pid);
 
     mcx->cx[i] = NULL;
     mcx->child_cur--;
