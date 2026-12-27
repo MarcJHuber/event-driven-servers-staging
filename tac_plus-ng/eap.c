@@ -905,6 +905,7 @@ static void eap_identity_authorize(tac_session *session, struct eap_session *es,
        check accepts a certificate without an EKU extension, so enforce the
        extension explicitly before any identity is used. */
     if (!eap_peer_cert_eku_ok(session, es)) {
+	eap_report_reject(session, "client certificate EKU");
 	es->flags |= EAP_F_FAILED;
 	eap_send_failure(session, es, identifier);
 	return;
@@ -923,6 +924,7 @@ static void eap_identity_authorize(tac_session *session, struct eap_session *es,
 
     if (!session->eap.identity) {
 	report(session, LOG_WARNING, ~0, "EAP: no usable client identity");
+	eap_report_reject(session, "no usable client identity");
 	es->flags |= EAP_F_FAILED;
 	eap_send_failure(session, es, identifier);
 	return;
@@ -1463,6 +1465,19 @@ static void eap_tls_fail(tac_session *session, struct eap_session *es, const cha
 	       reason, ERR_error_string(err, ebuf), vbuf);
     } else
 	report(session, LOG_ERR, ~0, "EAP-TLS handshake failed: %s%s", reason, vbuf);
+
+    // only the log entry below reads these values: the session ends with this reply
+    if (v != X509_V_OK) {
+	char code[24];
+	if (!session->tls_data)
+	    session->tls_data = mem_alloc(session->mem, sizeof(struct tls_data));
+	if (session->tls_data) {
+	    snprintf(code, sizeof(code), "%ld", v);
+	    str_set(&session->tls_data->tls_peer_cert_verify_code, mem_strdup(session->mem, code), 0);
+	    str_set(&session->tls_data->tls_peer_cert_verify, mem_strdup(session->mem, (char *) X509_verify_cert_error_string(v)), 0);
+	}
+    }
+    eap_report_reject(session, "TLS handshake");
 
     if (eap_tls_drain(es, &buf, &len) && len && eap_tls_has_alert(buf, len)) {
 	es->tls_state = EAP_TLS_ALERT_SENT;

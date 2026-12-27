@@ -192,7 +192,7 @@ static void report_auth(tac_session *session, char *what, enum hint_enum hint, e
     report(session, LOG_INFO_AUTH, ~0,
 	   "%s%s%s%s%s%s%s%s%s%s%s%s%s%s",
 	   what,
-	   IS_SET(session->username.txt) ? " for '" : "", session->username.txt,
+	   IS_SET(session->username.txt) ? " for '" : "", IS_SET(session->username.txt) ? session->username.txt : "",
 	   IS_SET(session->username.txt) ? "'" : "", realm,
 	   IS_SET(from) ? " from " : "",
 	   IS_SET(from) ? from : "",
@@ -1046,6 +1046,15 @@ static void do_rad_mfa_eap(tac_session *session)
     eap_identity_authorize_final(session);
 }
 
+static char eap_info[] = "radius eap-tls login";
+
+// a rejected EAP-TLS login that ends before eap_authorize(): one radius.access entry, the reason in the hint
+void eap_report_reject(tac_session *session, const char *reason)
+{
+    str_set(&session->user_msg, (char *) reason, 0);
+    report_auth(session, eap_info, hint_failed, S_deny);
+}
+
 /*
  * Authorization for a completed EAP-TLS handshake. The identity has already
  * been taken from the verified client certificate (or, in the lab-only
@@ -1055,7 +1064,7 @@ static void do_rad_mfa_eap(tac_session *session)
  */
 void eap_authorize(tac_session *session)
 {
-    char *info = "radius eap-tls login";
+    char *info = eap_info;
     enum hint_enum hint = hint_nosuchuser;
 
     enum token mavis_res = session->mavisauth_res;	// the last answer: FAIL (S_deny) and ERROR (S_error) end the login

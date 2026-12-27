@@ -143,7 +143,8 @@ class AbortTrailingBytes(DaemonTestCase):
         self.assertNotIn("TRAILER", log)
 
 
-# LD_PRELOAD for the daemon: mem_alloc() of libmavis returns NULL for FAIL_MEM_ALLOC_SIZE bytes; FAIL_MEM_ALLOC_COUNT gets a byte per failure
+# LD_PRELOAD for the daemon: mem_alloc() of libmavis returns NULL for FAIL_MEM_ALLOC_SIZE bytes; FAIL_MEM_ALLOC_COUNT gets a byte per failure.
+# With FAIL_MEM_ALLOC_ARM, only the first such call after the test creates that file fails.
 FAILING_MEM_ALLOC = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -156,7 +157,8 @@ void *mem_alloc(void *m, size_t size)
     static void *(*real)(void *, size_t);
     if (!real)
         real = (void *(*)(void *, size_t)) dlsym(RTLD_NEXT, "mem_alloc");
-    if (size == strtoul(getenv("FAIL_MEM_ALLOC_SIZE"), NULL, 10)) {
+    const char *arm = getenv("FAIL_MEM_ALLOC_ARM");
+    if (size == strtoul(getenv("FAIL_MEM_ALLOC_SIZE"), NULL, 10) && (!arm || !unlink(arm))) {
         int log = open(getenv("FAIL_MEM_ALLOC_COUNT"), O_WRONLY | O_APPEND | O_CREAT, 0600);
         if (log > -1) {
             if (write(log, "x", 1) < 0) {}
@@ -169,6 +171,19 @@ void *mem_alloc(void *m, size_t size)
 """
 
 
+def build_failing_mem_alloc(tmp):
+    """Build FAILING_MEM_ALLOC in the directory tmp. Returns the path of the library, or None without a C compiler."""
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if not cc:
+        return None
+    lib = os.path.join(tmp, "failing_mem_alloc.so")
+    with open(lib[:-3] + ".c", "w") as f:
+        f.write(FAILING_MEM_ALLOC)
+    subprocess.run([cc, "-shared", "-fPIC", "-o", lib, lib[:-3] + ".c", "-ldl"], check=True, timeout=120,
+                   stdin=subprocess.DEVNULL, capture_output=True)
+    return lib
+
+
 @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
 class AbortTextWithoutMemory(DaemonTestCase):
     """The abort log line keeps the stock text when the daemon gets no memory for the user data."""
@@ -176,17 +191,12 @@ class AbortTextWithoutMemory(DaemonTestCase):
     CONFIG = None
 
     def test_abort_logs_the_stock_text(self):
-        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-        if not cc:
-            self.skipTest("no C compiler for the LD_PRELOAD wrapper")
         tmp = tempfile.mkdtemp(prefix="tactest-mem-alloc-")
         self.addCleanup(shutil.rmtree, tmp, True)
-        lib = os.path.join(tmp, "failing_mem_alloc.so")
+        lib = build_failing_mem_alloc(tmp)
+        if not lib:
+            self.skipTest("no C compiler for the LD_PRELOAD wrapper")
         count = os.path.join(tmp, "failures")
-        with open(lib[:-3] + ".c", "w") as f:
-            f.write(FAILING_MEM_ALLOC)
-        subprocess.run([cc, "-shared", "-fPIC", "-o", lib, lib[:-3] + ".c", "-ldl"], check=True, timeout=120,
-                       stdin=subprocess.DEVNULL, capture_output=True)
         data = b"z" * 777
         size = len("aborted by request") + len(data) + 4      # the abort text: hint, " (", user data, ")", NUL
         env = {"LD_PRELOAD": lib, "FAIL_MEM_ALLOC_SIZE": str(size), "FAIL_MEM_ALLOC_COUNT": count,      # a gcc build: the wrapper comes before libasan

@@ -1017,6 +1017,7 @@ void rad_authen(tac_session *);
 void authen_init(void);
 #ifdef WITH_SSL
 void eap_authorize(tac_session * session);
+void eap_report_reject(tac_session * session, const char *reason);
 #endif
 #ifdef WITH_CRYPTO
 int rad_add_mppe_key(tac_session * session, const u_char * key, size_t key_len, u_char attribute);
