@@ -6449,6 +6449,14 @@ class CrlPerlModuleUpdate(unittest.TestCase):
         self.assertIn("Cannot make " + os.path.dirname(expected), p.stderr)
         self.assertEqual(os.listdir(other), [])
 
+    def test_update_stops_at_a_fifo(self):
+        def prepare(path):
+            os.makedirs(os.path.dirname(path))
+            os.mkfifo(path)
+        p, _, expected = self.update(prepare=prepare)  # a blocking open waits for a reader until the timeout
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("Cannot make " + expected, p.stderr)
+
     def test_update_keeps_an_existing_file(self):
         def prepare(path):
             os.makedirs(os.path.dirname(path))
