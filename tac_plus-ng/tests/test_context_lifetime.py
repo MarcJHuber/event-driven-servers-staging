@@ -3,7 +3,7 @@
 A RADIUS client sends its requests in one UDP context. "single-connection may-close = yes" ends the context when it
 is unused: not while a request of the context waits for MAVIS. A context that waits for its MAVIS device lookup has
 a timer, so the connection timeout ends it when the back-end does not answer. A client that resets its connection
-before the worker takes it does not stop the worker.
+before the worker takes it, or while its device lookup waits, does not stop the worker.
 """
 import os
 import socket
@@ -11,7 +11,7 @@ import struct
 import time
 import unittest
 
-from tactest import LINUX, DaemonTestCase, Stub, config, needs_loopback_net, radius
+from tactest import LINUX, DaemonTestCase, Stub, config, needs_epoll, needs_loopback_net, radius
 from tactest.daemon import prefix
 from test_radius import DICTIONARY, NAS, SECRET
 from test_radius_udp_queue import SpawndHook, access_request, replies, udp_client
@@ -138,6 +138,57 @@ class DeviceLookupWithoutAnswer(DaemonTestCase):
         self.assertFalse(self.closed(2), "may-close ended the context during its device lookup")
         self.after(d, 700)
         self.assertTrue(self.closed(10), "the context that waits for its device lookup stays")
+
+
+@unittest.skipUnless(LINUX, "the worker pids come from /proc")
+@needs_loopback_net
+class ClientResetDuringDeviceLookup(DaemonTestCase):
+    """The client resets the connection while its MAVIS device lookup waits.
+
+    accept_control_common() registered the socket without error and hang-up callbacks. The event of the reset went
+    to io_invalid_e() of the event loop, which stopped the worker with abort().
+    """
+
+    CONFIG = None
+    ENV = {"IO_POLL_MECHANISM": "8"}    # poll(2); select(2) does not report a reset as an exception
+
+    def test_worker_stays(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + f"""
+	ruleset {{ rule {{ script {{ permit }} }} }}
+	device mavisnas {{
+		address = {NAS}
+		key = tactest
+		mavis backend = yes
+	}}
+""", env=self.ENV)
+        stub = Stub(d)
+        stub.set(hosts={NAS: "{ }"}, hold=1)
+        self.addCleanup(stub.release, 100)
+        with d.connect() as c:          # the worker runs
+            self.assertEqual(c.pap("alice", "x").status_name, "FAIL")
+        workers = d.workers()
+        gone = socket.create_connection((d.address, d.port), source_address=(NAS, 0))
+        self.addCleanup(gone.close)
+        self.assertTrue(wait_for(lambda: stub.count("HOST") == 1, 5.0), stub.requests())
+        gone.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        gone.close()                    # RST while the device lookup waits
+        with d.connect() as c:          # the second request needs a poll round after the reset
+            self.assertEqual(c.pap("alice", "x").status_name, "FAIL")
+            self.assertEqual(c.pap("alice", "x").status_name, "FAIL", d.stderr_tail())
+        # the reset ended the context, the answer of its lookup still waits
+        self.assertTrue(wait_for(lambda: d.users(next(iter(workers))) == 0, 5.0), d.stderr_tail())
+        stub.release(1)
+        with d.connect(source=NAS) as c:    # the single MAVIS child answers this lookup after the late answer
+            self.assertEqual(c.pap("alice", "x").status_name, "FAIL")
+        self.assertEqual(stub.count("HOST"), 2, stub.requests())
+        self.assertEqual(d.workers(), workers, d.stderr_tail())
+
+
+@needs_epoll
+class ClientResetDuringDeviceLookupEpoll(ClientResetDuringDeviceLookup):
+    """The same with epoll: it also reports the reset of a socket that waits for no event."""
+
+    ENV = {"IO_POLL_MECHANISM": "4"}
 
 
 @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
