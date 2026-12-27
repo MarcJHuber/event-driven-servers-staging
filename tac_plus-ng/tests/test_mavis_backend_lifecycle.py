@@ -11,10 +11,11 @@ import sys
 import time
 import unittest
 
-from tactest import LINUX, DaemonTestCase, Syslog, needs_syslog, run_in_namespace, syslog_outside
+from tactest import LINUX, DaemonTestCase, Syslog, needs_syslog, run_in_namespace, syslog_outside, tacacs
 from tactest.daemon import STOP_TIMEOUT
-from test_mavis import BACKEND, PERMIT
+from test_mavis import BACKEND, CONNECTION_LOG, PERMIT
 from test_mavis_backend_fds import HAS_MT
+from test_mavis_wire import wait_read
 
 # the start of each back-end: writes its pid to <argv[1]>/pid.<pid>; nth: the number of this child (1, 2, ...)
 START = r"""
@@ -155,6 +156,25 @@ answer(av)
 os._exit(0)
 """
 
+# writes "<pid> <user>" to <argv[1]>/journal for each request; the first child ends without an answer when the test
+# created <argv[1]>/go, later children answer ACK
+JOURNAL = r"""
+def journal(av):
+    fd = os.open(os.path.join(d, "journal"), os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+    os.write(fd, b"%d %s\n" % (pid, av[b"4"]))
+    os.close(fd)
+"""
+ENDS_WITHOUT_ANSWER_PLAIN = START + JOURNAL + r"""
+while True:
+    av = plain_request()
+    journal(av)
+    if nth == 1:
+        wait_for("go")
+        os._exit(0)
+    av[b"6"] = b"ACK"
+    plain_answer(av)
+"""
+
 # a child of external-mt that ends at once: the module starts children until it throttles
 ENDS_AT_ONCE = r"""
 echo $$ >> "$1/ended"
@@ -172,19 +192,29 @@ def cpu_ticks(pid):
     return int(fields[11]) + int(fields[12])
 
 
+def pap_start(conn, user, password):
+    """Send the START of a PAP login and do not wait for the reply; the session."""
+    s = conn.session()
+    s.send(tacacs.Packet.authen_start(user=user, data=password, authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                      version=tacacs.VERSION_ONE))
+    return s
+
+
 class Lifecycle(DaemonTestCase):
     CONFIG = None
 
-    def start(self, module, script, mode="", body="", **kw):
+    def start(self, module, script, mode="", body="", backend=BACKEND, options=None, **kw):
         path = self.scratch_file("backend.py", script)
         self.dir = os.path.dirname(path)
-        childs = "\n\t\tchilds min = 1\n\t\tchilds max = 1" if module == "external" else ""
+        if options is None:
+            options = "childs min = 1\n\t\tchilds max = 1" if module == "external" else ""
         # Python needs its path in argv[0] to find its library
         return self.start_daemon(f"""
 	mavis module = {module} {{
-		exec = "{sys.executable}" "{sys.executable}" "-I" "{path}" "{self.dir}" "{mode}"{childs}
+		exec = "{sys.executable}" "{sys.executable}" "-I" "{path}" "{self.dir}" "{mode}"
+		{options}
 	}}
-""" + BACKEND + PERMIT + body, **kw)
+""" + backend + PERMIT + body, **kw)
 
     def pids(self):
         """The pids of the back-ends, in the order of their start."""
@@ -197,6 +227,26 @@ class Lifecycle(DaemonTestCase):
             self.assertLess(time.monotonic(), deadline, "no back-end %d started: %s" % (n, self.pids()))
             time.sleep(0.02)
         return self.pids()
+
+    def journal(self, count=None, timeout=10):
+        """[(pid, user)] of the requests that the back-ends got, when there are count of them."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                with open(os.path.join(self.dir, "journal")) as f:
+                    entries = [(int(p), u) for p, u in (line.split() for line in f)]
+            except FileNotFoundError:
+                entries = []
+            if count is None or len(entries) >= count:
+                return entries
+            self.assertLess(time.monotonic(), deadline, entries)
+            time.sleep(0.02)
+
+    def end_connection(self, d, c):
+        """Close c and wait until the worker ends the connection and its sessions (needs CONNECTION_LOG)."""
+        port = c.sock.getsockname()[1]
+        c.close()
+        d.wait_log("connection", "CONN-STOP %d\n" % port, timeout=10)
 
     def wait_for_file(self, name, timeout=10):
         deadline = time.monotonic() + timeout
@@ -348,6 +398,62 @@ class AnswerThenEnd(Lifecycle):
                 self.assertEqual(c.pap("alice", "pw").status_name, "PASS", n)
             # the child ended without a request: wait for the next one
             d.baseline.forget(self.wait_for_pids(n + 2)[n])
+
+
+class CanceledRequest(Lifecycle):
+    """The client ends the connection while the back-end works on its request: no back-end gets it again."""
+
+    def test_external_child_ends(self):
+        d = self.start("external", ENDS_WITHOUT_ANSWER_PLAIN, body=CONNECTION_LOG)
+        c = d.connect()
+        pap_start(c, "alice", "pw")
+        ((first, _),) = self.journal(1)
+        self.end_connection(d, c)
+        d.baseline.forget(first)
+        open(os.path.join(self.dir, "go"), "w").close()
+        # the next request goes to the new child after a request that child_died() gave it
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", "pw").status_name, "PASS")
+        self.assertEqual([u for _, u in self.journal()], ["alice", "bob"])
+
+    @unittest.skipUnless(LINUX, "the TCP queues of the worker from /proc")
+    def test_external_backlog(self):
+        """The child of a canceled request ends while a request waits in the backlog: a new child takes it, also
+        with "childs min = 0"."""
+        d = self.start("external", ENDS_WITHOUT_ANSWER_PLAIN, body=CONNECTION_LOG,
+                       options="childs min = 0\n\t\tchilds max = 1")
+        c = d.connect()
+        pap_start(c, "alice", "pw")
+        ((first, _),) = self.journal(1)
+        queued = d.connect(timeout=10)
+        self.addCleanup(queued.close)
+        s = pap_start(queued, "bob", "pw")
+        # the request of bob is in the backlog
+        wait_read(self, queued)
+        self.end_connection(d, c)
+        d.baseline.forget(first)
+        open(os.path.join(self.dir, "go"), "w").close()
+        self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "PASS")
+        self.assertEqual([u for _, u in self.journal()], ["alice", "bob"])
+
+
+# reads requests and answers none
+NO_ANSWER = START + r"""
+while True:
+    plain_request()
+"""
+
+
+class TimedOutChild(Lifecycle):
+    """external: the module replaces a child that did not answer in time at once, also with "childs min = 0"."""
+
+    def test_external(self):
+        d = self.start("external", NO_ANSWER, options="childs min = 0\n\t\tchilds max = 1\n\t\ttimeout = 1")
+        with d.connect(timeout=10) as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+        # the next child can run already
+        d.baseline.forget(self.pids()[0])
+        self.wait_for_pids(2)
 
 
 @unittest.skipUnless(LINUX, "ns_last_pid is a Linux file")

@@ -444,13 +444,15 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
     mcx->cx[i] = NULL;
     mcx->child_cur--;
 
-    // a new child for the request, or for "childs min"
+    // a new child for a child that had a request, or for "childs min"
     if (ctx->ac || mcx->child_cur < mcx->child_min)
 	fork_child(mcx, i);
 
-    if (ctx->ac && mcx->cx[i] && !ctx->once && !ctx->timedout) {
+    // the new child gets the request again, unless its session ended or the request went to no child
+    int again = ctx->ac && !ctx->canceled && !ctx->once && !ctx->timedout;
+
+    if (again && mcx->cx[i]) {
 	mcx->cx[i]->ac = ctx->ac;
-	mcx->cx[i]->canceled = ctx->canceled;
 	ctx->ac = NULL;
 
 	mcx->cx_stat[i].counter++;
