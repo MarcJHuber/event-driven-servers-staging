@@ -36,7 +36,6 @@
 use lib '/usr/local/lib/mavis/';
 use strict;
 use Mavis;
-use Digest::MD5 qw(md5_hex);
 use Getopt::Long;
 use IPC::Open3;
 
@@ -177,12 +176,11 @@ while ($in = <>) {
 	goto bye unless $unreadable || $seen{serial} || $seen{issuer} || $seen{issueraki};
 	$unreadable = 1 unless defined $cd{serial};
 
-	my $issuer = $cd{issueraki};
-	$issuer = md5_hex($cd{issuer}) if !defined $issuer && defined $cd{issuer};
-	$unreadable = 1 unless defined $issuer;
+	# RFC 5280 4.2.1.1: conforming CAs put the AKI key identifier into the certificates that they issue
+	$unreadable = 1 unless defined $cd{issueraki};
 
 	# a certificate that the module cannot identify does not pass
-	if ($unreadable || -f "$BASEDIR/$issuer/$cd{serial}") {
+	if ($unreadable || -f "$BASEDIR/$cd{issueraki}/$cd{serial}") {
 		$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
 		$result = MAVIS_FINAL;
 		goto bye;

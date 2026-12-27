@@ -6232,23 +6232,17 @@ CRL_PL_MODULE = ("\tmavis module = external {\n"
 
 def crl_perl_missing():
     """The reason why mavis_tacplus-ng_crl.pl cannot run here, or None."""
-    if subprocess.run([PERL, "-MDigest::MD5", "-e1"], capture_output=True, check=False).returncode:
-        return "mavis_tacplus-ng_crl.pl needs the Perl module Digest::MD5"
+    if not shutil.which("perl"):
+        return "mavis_tacplus-ng_crl.pl needs perl"
     return None
 
 
-def revoke(case, cert, issuer=None):
-    """Mark cert as revoked: an empty file <basedir>/<AKI>/<serial>, as "mavis_tacplus-ng_crl.pl --update" makes it.
-
-    issuer: for a certificate without an AKI, the issuer as CERTDATA has it; its MD5 names the directory.
-    """
+def revoke(case, cert):
+    """Mark cert as revoked: an empty file <basedir>/<AKI>/<serial>, as "mavis_tacplus-ng_crl.pl --update" makes it."""
     out = subprocess.run(["openssl", "x509", "-in", cert[0], "-noout", "-serial", "-ext", "authorityKeyIdentifier"],
                          capture_output=True, text=True, check=True).stdout
     serial = re.search(r"^serial=([0-9A-F]+)$", out, re.M).group(1).lower()
-    if issuer:
-        aki = hashlib.md5(issuer.encode()).hexdigest()
-    else:
-        aki = re.search(r"^\s+(?:keyid:)?([0-9A-F:]+)$", out, re.M).group(1).replace(":", "").lower()
+    aki = re.search(r"^\s+(?:keyid:)?([0-9A-F:]+)$", out, re.M).group(1).replace(":", "").lower()
     os.makedirs(os.path.join(case.daemon.tmp, "crl", aki), exist_ok=True)
     open(os.path.join(case.daemon.tmp, "crl", aki, serial), "w").close()
 
@@ -6452,19 +6446,14 @@ class EapTlsCrlPerlModule(EapTlsTestCase):
         revoke(self, cert)
         self.assertEqual(self.login(cert).code_name, "Access-Reject")
 
-    def test_unrevoked_certificate_without_aki_passes(self):
-        reply = self.login(self.ca.issue("crl-no-aki-ok", "/CN=cert-user", aki=None))
-        self.assertEqual(reply.code_name, "Access-Accept")
-
-    def test_certificate_without_aki(self):
-        cert = self.ca.issue("crl-no-aki", "/CN=cert-user", aki=None)
-        revoke(self, cert, issuer="/O=tactest/CN=tactest root")
-        self.assertEqual(self.login(cert).code_name, "Access-Reject")
+    def test_certificate_without_aki_fails(self):
+        # RFC 5280 4.2.1.1: a conforming CA puts the AKI key identifier into each certificate that it issues
+        reply = self.login(self.ca.issue("crl-no-aki", "/CN=cert-user", aki=None))
+        self.assertEqual(reply.code_name, "Access-Reject")
 
     def test_issueraki_in_a_san_does_not_steer_the_check(self):
-        # a certificate without an AKI: a regex without field boundaries reads ",issuer=" from the SAN as the AKI
+        # a certificate without an AKI: a regex without field boundaries reads ",issueraki=" from the SAN as the AKI
         cert = self.ca.issue("crl-steer", "/CN=cert-user", san="@alt\n[alt]\nDNS.1 = x,issueraki=", aki=None)
-        revoke(self, cert, issuer="/O=tactest/CN=tactest root")
         self.assertEqual(self.login(cert).code_name, "Access-Reject")
 
 
@@ -6502,9 +6491,8 @@ class EapTlsCrlPerlModuleCachedUser(EapTlsTestCase):
 class CrlPerlModuleCertdata(unittest.TestCase):
     """mavis_tacplus-ng_crl.pl on its own, with CERTDATA on stdin.
 
-    A certificate that the module cannot identify gets FAIL. The daemon sends "no issuer id" for a certificate without an AKI
-    key identifier (or with an empty one) whose issuer name has a quote or is empty. It does not send the other cases
-    (a second field, no serial, unreadable CERTDATA).
+    A certificate that the module cannot identify gets FAIL. The daemon sends no issueraki field for a certificate without an
+    AKI key identifier. It does not send the other cases (a second field, no serial, unreadable CERTDATA).
     Two san fields are read. CERTDATA without serial, issuer and issueraki fields (no certificate) gets no result.
     """
 
@@ -6536,6 +6524,11 @@ class CrlPerlModuleCertdata(unittest.TestCase):
         self.assertEqual(self.answer('serial="0c"'), ("NAK", "0"))
         self.assertEqual(self.answer('issueraki="",serial="0c"'), ("NAK", "0"))
         self.assertEqual(self.answer('issuer="",serial="0c"'), ("NAK", "0"))
+
+    def test_issuer_without_issueraki_fails(self):
+        # the issuer name does not find the revocation files of a certificate without an AKI
+        self.assertEqual(self.answer('issuer="/CN=a",serial="0c"'), ("NAK", "0"))
+        self.assertEqual(self.answer('issueraki="",issuer="/CN=a",serial="0c"'), ("NAK", "0"))
 
     def test_empty_value_counts_as_a_field(self):
         for certdata in ('issueraki=""', 'issuer=""', 'serial=""'):
