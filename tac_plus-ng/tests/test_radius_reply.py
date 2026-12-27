@@ -54,7 +54,8 @@ POLICY = """
 %s				permit
 			}
 			if (user == proxied) {
-				set radius[Proxy-State] = "profile"
+				set radius[Proxy-State] = "ip:inacl#%%%%d=profile"
+				set radius[Cisco:Cisco-AVPair] = "ip:inacl#%%%%d=permit ip any any"
 				permit
 			}
 			if (user == octets) {
@@ -170,8 +171,10 @@ class ProxyStateEcho(DaemonTestCase):
         self.assert_echo(r, "Access-Accept")
 
     def test_proxy_state_of_a_profile_is_ignored(self):
+        """The ignored value does not take a number of %d either."""
         r = self.radius(SECRET).access_request("proxied", "pw", self.proxy(), message_authenticator=True)
         self.assert_echo(r, "Access-Accept")
+        self.assertEqual(dacl_pairs(r), ["ip:inacl#1=permit ip any any"])
 
     def test_access_reject(self):
         r = self.radius(SECRET).access_request("alice", "wrong", self.proxy(), message_authenticator=True)

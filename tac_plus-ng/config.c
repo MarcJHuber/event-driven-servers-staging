@@ -7186,26 +7186,32 @@ static int rad_eap_request(tac_session *session)
 }
 #endif
 
-static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_action_union *u, char *code, unsigned int line)
+// a set clause that the reply does not use; the caller checks it before autonumber_attr()
+static int rad_attr_ignored(tac_session *session, struct rad_action *a)
 {
-    if (!session->radius_data)
-	return;
-
+    if (!session->radius_data || !a->attr->dict || a->attr->dict->id != -1)
+	return 0;
     // a reply has only the Proxy-State of the request (RFC 2865 5.33)
-    if (a->attr->dict && a->attr->dict->id == -1 && a->attr->id == RADIUS_A_PROXY_STATE)
-	return;
-
+    if (a->attr->id == RADIUS_A_PROXY_STATE)
+	return 1;
 #ifdef WITH_SSL
     /* These attributes are removed by rad_strip_eap_reply() (or replaced
        by the EAP reply writer), so adding them only wastes room and can
        crowd out an authorization attribute that follows. */
-    if (rad_eap_request(session) && a->attr->dict && a->attr->dict->id == -1 &&
+    if (rad_eap_request(session) &&
 	(a->attr->id == RADIUS_A_REPLY_MESSAGE ||
 	 a->attr->id == RADIUS_A_EAP_MESSAGE ||
 	 a->attr->id == RADIUS_A_STATE ||
 	 a->attr->id == RADIUS_A_MESSAGE_AUTHENTICATOR))
-	return;
+	return 1;
 #endif
+    return 0;
+}
+
+static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_action_union *u, char *code, unsigned int line)
+{
+    if (!session->radius_data)
+	return;
 
     size_t data_len = session->radius_data->data_len;
     size_t data_len_orig = data_len;
@@ -7449,7 +7455,7 @@ enum token tac_script_eval_r(tac_session *session, struct mavis_action *m, enum 
     case S_radius:
 	if (level != S_profile && level != S_user)
 	    report(DEBACL, " line %u: '%s' will be ignored here.", m->line, codestring[m->code].txt);
-	else {
+	else if (!rad_attr_ignored(session, (struct rad_action *) m->b.v)) {
 	    struct rad_action *a = (struct rad_action *) m->b.v;
 	    union rad_action_union u;
 	    memcpy(&u, &a->u, sizeof(u));
