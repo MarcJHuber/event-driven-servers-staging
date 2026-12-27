@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: c89d70386f5bffeaca5c031097a558f2bfdcd64c $
+   $Id: 41d4ee241ac89f456f0acd3deaa6fbc0f5c5e792 $
      __________________________________________________________
 
    Table of Contents
@@ -1695,6 +1695,14 @@ login backend = mavis chalresp noecho
 acl __internal__username_acl__ { if (user =~ "[]<>/()|=[]+") deny permit
  }
 mavis user filter = __internal__username_acl__
+       After an answer with malformed data (for example a
+       malformed list), the session sends no more queries, also
+       when the filter permits. A later password or password
+       change in that session fails without a query, so the
+       backend does not change the password. An ERROR answer with
+       malformed data is different: it stays a backend error, and
+       the usual error handling and fallback apply. The session
+       can send more queries after such an answer.
      * mavis format attribute = string
        Valid attributes are custom_0 to custom_3. The
        corresponding MAVIS attributes will be set for MAVIS
