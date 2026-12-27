@@ -2218,6 +2218,10 @@ enable user acl = custom_enable_acl</screen>
                 A realm without a filter uses the filter of its parent realm. Defaults to:</para>
             <screen xml:space="preserve">acl __internal__username_acl__ { if (user =~ "[]&lt;&gt;/()|=[]+") deny permit }
 mavis user filter = __internal__username_acl__ </screen>
+            <para>After an answer with malformed data (for example a malformed list), the session sends no more queries, also when the filter permits.
+                A later password or password change in that session fails without a query, so the backend does not change the password.
+                An ERROR answer with malformed data is different: it stays a backend error, and the usual error handling and fallback apply.
+                The session can send more queries after such an answer.</para>
           </listitem>
           <listitem>
             <para>

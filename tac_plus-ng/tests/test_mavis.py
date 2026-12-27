@@ -5690,6 +5690,46 @@ class PasswordChange(DaemonTestCase):
         self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "FAIL"], r)
         self.assertEqual(r.server_msg, "Passwords do not match.\n", r)
 
+    def test_no_query_after_a_malformed_answer(self):
+        """After a malformed answer, the backend does not change the password in a login that fails.
+
+        The condition of the default "mavis user filter" denies in such a session. A filter without a
+        condition let the next attempt send AUTH, and the change dialog send CHPW.
+        """
+        user = {"password": "old", "new_password": "new", "non_ack": {"member": '"ops",'}}
+        for chpass in (False, True):
+            for user_filter in ("", "\tacl all { permit }\n\tmavis user filter = all\n"):
+                with self.subTest(chpass=chpass, user_filter=user_filter):
+                    backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass") if chpass else BACKEND
+                    d = self.start_daemon(Stub.module(childs=(1, 1)) + backend + user_filter
+                                          + "\tpassword max-attempts = 3\n" + PERMIT)
+                    stub = Stub(d)
+                    stub.set(users={"alice": dict(user, mustchange=not chpass)})
+                    with d.connect() as c:
+                        if chpass:
+                            # the empty password starts the change dialog
+                            r = c.ascii_login("alice", ["wrong", ""], data=["old", "new", "new"])
+                        else:
+                            r = c.ascii_login("alice", ["wrong", "old", "old"], data=["new", "new"])
+                    self.assertEqual(r.status_name, "FAIL", r)
+                    self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "NAK")])
+
+    def test_queries_after_a_malformed_error_answer(self):
+        """An ERROR answer with malformed data stays a backend error: the session sends more queries.
+
+        A NAK answer with the same list stops the queries of the session.
+        """
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chalresp")
+        user = {"password": "pw", "challenge": "otp 1", "non_ack": {"member": '"ops",'}}
+        for result, status, requests in (("ERROR", "PASS", [("CHAL", "ERROR"), ("AUTH", "ACK")]), ("NAK", "FAIL", [("CHAL", "NAK")])):
+            with self.subTest(result=result):
+                d = self.start_daemon(Stub.module(childs=(1, 1)) + backend + PERMIT)
+                stub = Stub(d)
+                stub.set(users={"alice": user}, result={"alice:CHAL": result})
+                r = d.connect().ascii_login("alice", "pw")
+                self.assertEqual(r.status_name, status, r)
+                self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], requests)
+
 
 class MustChangeNotCached(DaemonTestCase):
     """An INFO answer that tells that the password must change does not go into the MAVIS cache.
