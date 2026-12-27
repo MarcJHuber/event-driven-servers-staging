@@ -64,6 +64,8 @@ POLICY = """
 	user octets { password login = clear pw profile = reply }
 	user alice { password login = clear pw profile = reply }
 	user refused { password login = error }
+	log result { destination = "$tmp/result.log" radius.access format = "$${user} $${result} $${hint}\n" }
+	radius.access log = result
 """ % (DICTIONARY, SECRET, profile_sets(FULL), profile_sets(FULL + ["c"]), "d" * 254,
        profile_sets("c%d" % i for i in range(257))) + dacl_config("bigacl", DACL_ACES)
 
@@ -106,6 +108,11 @@ class ReplyAttributes(DaemonTestCase):
         """rad_attr_add() cannot encode an "octets" or "vsa" value from a profile, and skipped it."""
         r = self.radius(SECRET).access_request("octets", "pw", message_authenticator=True)
         self.assertEqual((r.code_name, r.get(radius.STATE)), ("Access-Reject", []), r)
+
+    def test_access_log_shows_the_reject(self):
+        off = self.daemon.log_size("result")
+        self.radius(SECRET).access_request("overfull", "pw", message_authenticator=True)
+        self.assertIn(" overfull deny denied by user profile\n", self.daemon.wait_log("result", "overfull", offset=off))
 
     @needs_syslog
     @unittest.skipIf(os.environ.get("TACTEST_DEBUG"), "with a debug mask, the worker logs to stderr")
@@ -186,9 +193,11 @@ class ProxyStateEcho(DaemonTestCase):
 
     def test_no_room_for_the_proxy_state_rejects(self):
         """The profile fills the Access-Accept: the reply is an Access-Reject with the Proxy-State."""
+        off = self.daemon.log_size("result")
         r = self.radius(SECRET).access_request("full", "pw", self.proxy(), message_authenticator=True)
         self.assert_echo(r, "Access-Reject")
         self.assertEqual(r.get(CLASS), [])
+        self.assertIn(" full deny denied by user profile\n", self.daemon.wait_log("result", "full", offset=off))
 
 
 @needs_loopback_net

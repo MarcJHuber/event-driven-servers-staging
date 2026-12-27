@@ -557,6 +557,14 @@ static int rad_send_reply(tac_session *session, u_char status)
 }
 #endif
 
+// the attributes so far and the Proxy-State of the request fit an Access-Accept
+int rad_accept_fits(tac_session *session)
+{
+    size_t proxy_len;
+    return rad_copy_proxy_state(session, NULL, &proxy_len)
+	&& session->radius_data->data_len + proxy_len + rad_reply_ma_reserve(session, RADIUS_CODE_ACCESS_ACCEPT) <= RADIUS_MAX_ATTRIBUTES;
+}
+
 // a reply without EAP: the Proxy-State of the request goes after the other attributes
 static int rad_send_plain_reply(tac_session *session, u_char status)
 {
@@ -589,20 +597,17 @@ static int rad_send_plain_reply(tac_session *session, u_char status)
 
 void rad_send_authen_reply(tac_session *session, u_char status, char *msg)
 {
-    if (status == RADIUS_CODE_ACCESS_ACCEPT && session->radius_data->attr_dropped) {
-	report(session, LOG_ERR, ~0, "user %s: the Access-Accept does not have all configured attributes, access is rejected",
-	       session->username.txt);
-	status = RADIUS_CODE_ACCESS_REJECT;
-	msg = NULL;
-    }
     // the profile and MS-CHAPv2 attributes are for an Access-Accept
     if (status == RADIUS_CODE_ACCESS_REJECT)
 	session->radius_data->data_len = 0;
     if (msg && *msg) {
 	size_t msg_len = strlen(msg);
 	size_t data_len = session->radius_data->data_len;
+	size_t proxy_len;
 
-	if ((data_len + 2 + msg_len + RADIUS_HDR_SIZE + rad_ma_reserve(session) <= sizeof(session->radius_data->data)) && (msg_len + 2 < 256)) {
+	rad_copy_proxy_state(session, NULL, &proxy_len);	// for rad_send_plain_reply()
+	if ((data_len + 2 + msg_len + proxy_len + RADIUS_HDR_SIZE + rad_ma_reserve(session) <= sizeof(session->radius_data->data))
+	    && (msg_len + 2 < 256)) {
 	    u_char *data = session->radius_data->data + data_len;
 	    *data++ = RADIUS_A_REPLY_MESSAGE;
 	    *data++ = (u_char) msg_len + 2;
@@ -963,9 +968,11 @@ best_effort:
 void rad_send_error(tac_session *session, uint32_t cause)
 {
     size_t data_len = session->radius_data->data_len;
+    size_t proxy_len;
 
+    rad_copy_proxy_state(session, NULL, &proxy_len);	// for rad_send_plain_reply()
     if (session->message.len &&
-	(data_len + 2 + session->message.len + RADIUS_HDR_SIZE + rad_ma_reserve(session) <= sizeof(session->radius_data->data)) &&
+	(data_len + 2 + session->message.len + proxy_len + RADIUS_HDR_SIZE + rad_ma_reserve(session) <= sizeof(session->radius_data->data)) &&
 	(session->message.len + 2 < 256)) {
 	u_char *data = session->radius_data->data + data_len;
 	*data++ = RADIUS_A_REPLY_MESSAGE;
@@ -974,7 +981,7 @@ void rad_send_error(tac_session *session, uint32_t cause)
 	data_len += 2 + session->message.len;
 	session->radius_data->data_len = data_len;
     }
-    if (data_len + 6 + RADIUS_HDR_SIZE + rad_ma_reserve(session) <= sizeof(session->radius_data->data)) {
+    if (data_len + 6 + proxy_len + RADIUS_HDR_SIZE + rad_ma_reserve(session) <= sizeof(session->radius_data->data)) {
 	u_char *data = session->radius_data->data + data_len;
 	*data++ = RADIUS_A_ERROR_CAUSE;
 	*data++ = 6;

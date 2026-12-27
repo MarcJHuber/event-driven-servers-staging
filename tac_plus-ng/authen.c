@@ -892,6 +892,24 @@ static int authen_final(tac_session *session, enum token res, char *info, enum h
     return 0;
 }
 
+// no Access-Accept without all configured attributes and the Proxy-State of the request
+static void rad_accept_check(tac_session *session, enum token *res, enum hint_enum *hint, char **resp)
+{
+    if (*res != S_permit)
+	return;
+    if (session->radius_data->attr_dropped)
+	report(session, LOG_ERR, ~0, "user %s: the Access-Accept does not have all configured attributes, access is rejected",
+	       session->username.txt);
+    else if (!rad_accept_fits(session))
+	report(session, LOG_ERR, ~0, "user %s: no room for the Proxy-State of the request in the Access-Accept, access is rejected",
+	       session->username.txt);
+    else
+	return;
+    *res = S_deny;
+    *hint = hint_denied_profile;
+    *resp = NULL;
+}
+
 static int init_rad_mfa(tac_session *session, enum token *res, char *info, enum hint_enum hint, char *resp)
 {
     if (session->bad_backend_data)
@@ -3453,6 +3471,7 @@ static void do_radius_login(tac_session *session)
     }
 #endif
 
+    rad_accept_check(session, &res, &hint, &resp);
     if (rd->type != S_authorization && init_rad_mfa(session, &res, info, hint, resp))
 	return;
 
@@ -3597,6 +3616,7 @@ static void do_radius_callcheck(tac_session *session)
     if (!resp)
 	resp = session->user_msg.txt;
 
+    rad_accept_check(session, &res, &hint, &resp);
     report_auth(session, info, hint, res);
 
     rad_send_authen_reply(session, RAD_SYM_TO_CODE(res), resp);
