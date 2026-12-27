@@ -2277,7 +2277,11 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 static int query_mavis_host(struct context *ctx, void (*f)(struct context *))
 {
     const char *tactype = (ctx->host && ((ctx->host->try_mavis == TRISTATE_YES))) ? AV_V_TACTYPE_HOST : AV_V_TACTYPE_CRL;
-    if (!ctx->mavis_tried && ctx->host && ((ctx->host->try_mavis == TRISTATE_YES) || (ctx->tls_data && (ctx->realm->mavis_crl == TRISTATE_YES)))) {
+    if (!ctx->mavis_tried && ctx->host && ((ctx->host->try_mavis == TRISTATE_YES)
+#ifdef WITH_SSL
+	|| (ctx->tls_data && (ctx->realm->mavis_crl == TRISTATE_YES))
+#endif
+    )) {
 	ctx->mavis_tried = 1;
 	mavis_ctx_lookup(ctx, f, tactype);
 	return -1;

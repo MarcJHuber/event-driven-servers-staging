@@ -617,11 +617,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
     int reply_inactive = 0;
     int made_user = 0;
-    if (is_info && session->user && !session->user->dynamic && session->tls_data && result && !strcmp(result, AV_V_RESULT_NOTFOUND)) {
-	// crl lookup for locally defined user, but user is not known to backend, which is fine.
-	av_set(avc, AV_A_RESULT, AV_V_RESULT_OK);
-	session->mavisauth_res = S_permit;
-    } if (result && !strcmp(result, AV_V_RESULT_OK)) {
+    if (result && !strcmp(result, AV_V_RESULT_OK)) {
 	if (is_mfa || is_crl)
 	    session->mavisauth_res = S_permit;
 
