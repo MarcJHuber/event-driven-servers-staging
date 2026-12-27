@@ -17,6 +17,8 @@ import test_eap as eap
 from tactest import DaemonTestCase, Stub, needs_loopback_net, radius
 from tactest.daemon import prefix, sanitizer_env
 
+DEBUG_MAVIS = 1 << 19
+
 
 def mavistest_outputs(cfg, user, loop=1):
     """The dump of each answer of mavistest to loop FTP requests of user, in one process."""
@@ -945,6 +947,18 @@ class RewriteUserInMfaAcl(DaemonTestCase):
         self.stub.set(users={"cust1-alice": {"password": "pw"}, "bob\udcff": {"password": "pw"}},
                       result={"bob\udcff": "ERROR"})
         self.assertEqual(self.connect(source="127.0.0.62").pap(b"bob\xff", "pw").status_name, "FAIL")
+
+    def test_log_names_the_rewrite_error(self):
+        """The log gives the rewrite error, not malformed backend data, as the reason for no MAVIS request."""
+        d = self.start_daemon(self.CONFIG, debug=DEBUG_MAVIS)
+        stub = Stub(d)
+        stub.set(users={"bob\udcff": {"password": "pw"}})
+        self.assertEqual(self.connect(d, source="127.0.0.62").pap(b"bob\xff", "pw").status_name, "FAIL")
+        with open(d.stderr_path, errors="replace") as f:
+            text = f.read()
+        self.assertIn("not rewritten, no MAVIS request", text)
+        self.assertNotIn("malformed backend data, no MAVIS query", text)
+        self.assertEqual(stub.requests(user="bob\udcff"), [])
 
 
 class RewriteUserInLogFilter(DaemonTestCase):
