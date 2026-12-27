@@ -3261,16 +3261,13 @@ enum token eval_tac_acl(tac_session * session, char *cmd, struct tac_acl *acl)
 	    (*tc)->result = S_unknown;
 
 	    if (acl->action) {
-		struct mavis_action *action = acl->action;
-		while (action)
-		    switch ((res = tac_script_eval_r(session, cmd, action, NULL))) {
-		    case S_permit:
-		    case S_deny:
-			(*tc)->result = res;
-			return res;
-		    default:
-			action = action->n;
-		    }
+		// the script runs once; "return" and its end go on with the ACL entries
+		res = tac_script_eval_r(session, cmd, acl->action, NULL);
+		if (res == S_permit || res == S_deny) {
+		    (*tc)->result = res;
+		    return res;
+		}
+		res = S_deny;
 	    }
 
 	    for (r = acl->expr; r; r = r->next) {
@@ -3772,7 +3769,7 @@ static void parse_tac_acl_expr(struct sym *sym, struct tac_acl_expr **e, int neg
     }
 }
 
-static struct mavis_action *tac_script_parse_r(tac_user *, struct sym *, int);
+static struct mavis_action **tac_script_parse_r(tac_user *, struct sym *, int, int, struct mavis_action **);
 
 // acl = <name> [(permit|deny)] { ... }
 static void parse_tac_acl(struct sym *sym)
@@ -3816,7 +3813,7 @@ static void parse_tac_acl(struct sym *sym)
 	while (*p)
 	    p = &(*p)->n;
 
-	*p = tac_script_parse_r(NULL, sym, 1);
+	tac_script_parse_r(NULL, sym, 1, 0, p);
     } else {
 	struct tac_acl_expr **e = &a->expr;
 	while (*e)
@@ -5390,6 +5387,8 @@ static enum token tac_script_eval_r(tac_session * session, char *cmd, struct mav
 {
     enum token r;
 
+    // a loop over the list, not a recursion: the list can be long
+  next:
     if (!m)
 	return S_unknown;
     switch (m->code) {
@@ -5418,10 +5417,12 @@ static enum token tac_script_eval_r(tac_session * session, char *cmd, struct mav
     default:
 	return S_unknown;
     }
-    return m->n ? tac_script_eval_r(session, cmd, m->n, format) : S_unknown;
+    m = m->n;
+    goto next;
 }
 
-static struct mavis_action *tac_script_parse_r(tac_user * u, struct sym *sym, int section)
+// one statement, appended at *tail (a block in braces gives a list, maybe empty); the new end of the list
+static struct mavis_action **tac_script_statement_parse(tac_user * u, struct sym *sym, int depth, struct mavis_action **tail)
 {
     struct mavis_action *m = NULL;
     mem_t *mem = u ? u->mem : NULL;
@@ -5430,12 +5431,12 @@ static struct mavis_action *tac_script_parse_r(tac_user * u, struct sym *sym, in
     case S_eof:
 	parse_error(sym, "EOF unexpected");
     case S_closebra:
-	return NULL;
+	return tail;
     case S_openbra:
 	tac_sym_get(sym);
-	m = tac_script_parse_r(u, sym, 1);
+	tail = tac_script_parse_r(u, sym, 1, depth + 1, tail);
 	parse(sym, S_closebra);
-	break;
+	return tail;
     case S_return:
     case S_permit:
     case S_deny:
@@ -5451,18 +5452,29 @@ static struct mavis_action *tac_script_parse_r(tac_user * u, struct sym *sym, in
     case S_if:
 	m = mavis_action_new(sym, mem);
 	m->a.c = tac_script_cond_parse(u, sym);
-	m->b.a = tac_script_parse_r(u, sym, 0);
+	tac_script_parse_r(u, sym, 0, depth + 1, &m->b.a);
 	if (sym->code == S_else) {
 	    tac_sym_get(sym);
-	    m->c.a = tac_script_parse_r(u, sym, 0);
+	    tac_script_parse_r(u, sym, 0, depth + 1, &m->c.a);
 	}
 	break;
     default:
 	parse_error_expect(sym, S_openbra, S_closebra, S_return, S_permit, S_deny, S_context, S_message, S_if, S_unknown);
     }
-    if (section && sym->code != S_closebra && sym->code != S_eof)
-	m->n = tac_script_parse_r(u, sym, section);
-    return m;
+    *tail = m;
+    return &m->n;
+}
+
+// a section is a list of statements, else one statement, appended at *tail; the new end of the list.
+// A loop, not a recursion: the list can be long
+static struct mavis_action **tac_script_parse_r(tac_user * u, struct sym *sym, int section, int depth, struct mavis_action **tail)
+{
+    if (depth > NEST_DEPTH_MAX)
+	parse_error(sym, "Script blocks nested too deeply.");
+    do
+	tail = tac_script_statement_parse(u, sym, depth, tail);
+    while (section && sym->code != S_closebra && sym->code != S_eof);
+    return tail;
 }
 
 static void tac_script_parse(tac_user * u, struct node_svc *shell, struct sym *sym)
@@ -5475,7 +5487,7 @@ static void tac_script_parse(tac_user * u, struct node_svc *shell, struct sym *s
     tac_sym_get(sym);
     parse(sym, S_equal);
     parse(sym, S_openbra);
-    *p = tac_script_parse_r(u, sym, 1);
+    tac_script_parse_r(u, sym, 1, 0, p);
     parse(sym, S_closebra);
 }
 

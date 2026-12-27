@@ -2210,6 +2210,12 @@ host = ... {
           operations (<literal>context =</literal>, <literal>message
           =</literal>) do make sense in <literal>shell</literal> context
           only.</para>
+          <para>Inside a script, blocks in braces and the actions after
+          <literal>if (...)</literal> and after <literal>else</literal> can
+          nest at most 4096 levels. Each of them is one level, thus
+          <literal>if (...) { ... }</literal> is two levels. A script with
+          more levels is a parse error. In a user profile from a back-end,
+          this parse error makes the profile invalid.</para>
           <para>Setting the <literal>context</literal> variable makes sense in
           <literal>shell</literal> context only. See the example in the
           corresponding section.</para>

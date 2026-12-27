@@ -526,6 +526,8 @@ int sym_normalize_cond_start(struct sym *, struct sym **);
 void sym_child_free(struct sym *);
 // the condition parsers recurse at most this many levels
 #define COND_DEPTH_MAX 4096
+// script blocks (and nets of tac_plus-ng) nest at most this many levels: their parsers recurse once per level
+#define NEST_DEPTH_MAX 4096
 
 #define REGEX_POSIX_SIZE_MAX 1000
 #define REGEX_POSIX_BUDGET (4 * REGEX_POSIX_SIZE_MAX * REGEX_POSIX_SIZE_MAX)

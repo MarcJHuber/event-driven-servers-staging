@@ -112,9 +112,6 @@ struct tac_tag;
 typedef struct tac_tag tac_tag;
 
 static void parse_host(struct sym *, tac_realm *, tac_host *);
-// script blocks and nets nest at most this many levels: their parsers recurse once per level
-#define NEST_DEPTH_MAX 4096
-
 static void parse_net(struct sym *, tac_realm *, tac_user *, tac_net *, int);
 static void parse_user(struct sym *, tac_realm *);
 static void parse_endpoint(struct sym *, tac_realm *);
