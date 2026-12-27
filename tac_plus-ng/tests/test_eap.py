@@ -6547,7 +6547,7 @@ class EapTlsCrlBackendCacheExpiry(EapTlsTestCase):
     The answer to the CRL request does not make the user; an INFO request then asks the back-end for it.
     """
 
-    CACHE_TIMEOUT = 4
+    CACHE_TIMEOUT = 11  # the shortest cache period: a shorter value turns the cache off
     POLICY = (EAP_MAVIS_POLICY + "\tlogin backend = mavis\n\tpap backend = mavis\n"
               f"\tmavis cache timeout = {CACHE_TIMEOUT}\n\tcrl backend = mavis\n")
     final_ack = EapTlsMavisPending.final_ack

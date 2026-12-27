@@ -247,3 +247,38 @@ class RefusedAuthAfterACachedHash(DaemonTestCase):
         self.assertEqual(reply.code, 3, reply)
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("AUTH", "NOTFOUND")])
 
+
+
+class CacheTimeoutBelowEleven(DaemonTestCase):
+    """A "mavis cache timeout" below 11 keeps the user for the session only (manual), also in the default realm.
+
+    Before, only a realm with a parent changed such a value to 0. In the default realm a value from 1 to 10 was
+    a short cache period, and a negative value stayed. In a child realm a negative value took the value of the parent.
+    """
+
+    CONFIG = None
+
+    def logins(self, default, dev=None):
+        """The back-end requests of two PAP logins, in the default realm, or in realm "dev" with dev."""
+        body = "\tmavis cache timeout = %s\n" % default + Stub.module(childs=(1, 1)) + BACKEND + PERMIT
+        kw = {}
+        if dev is not None:
+            body += "\trealm dev {\n\t\tmavis cache timeout = %s\n\t}\n" % dev
+            kw["listen"] = {"dev": "realm = dev"}
+        d = self.start_daemon(body, **kw)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        for _ in range(2):
+            with d.connect(listener="dev" if dev is not None else None) as c:
+                self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        return [e["type"] for e in stub.requests()]
+
+    def test_default_realm(self):
+        for value, types in (("5", ["AUTH", "AUTH"]), ("-5", ["AUTH", "AUTH"]), ("0", ["AUTH", "AUTH"]), ("11", ["AUTH"])):
+            with self.subTest(value=value):
+                self.assertEqual(self.logins(value), types)
+
+    def test_child_realm(self):
+        for value, types in (("5", ["AUTH", "AUTH"]), ("-5", ["AUTH", "AUTH"]), ("11", ["AUTH"])):
+            with self.subTest(value=value):
+                self.assertEqual(self.logins("120", value), types)

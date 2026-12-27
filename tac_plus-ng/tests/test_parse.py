@@ -389,6 +389,70 @@ class ErrorLine(unittest.TestCase):
             code, out = check(path)
         self.assertEqual(code, 0, out)
 
+    def test_file_that_includes_itself(self):
+        """An include of a file in itself: as the first token the parser ran out of stack, later it read the file without end."""
+        for body in ("include = $TMP/self.cfg\n\tuser u { }\n", "\tretire limit = 1\n\tinclude = $TMP/self.cfg\n"):
+            with self.subTest(body=body):
+                self.assert_error_line({"main.cfg": self.HEAD + "\tinclude = $TMP/self.cfg\n}\n", "self.cfg": body},
+                                       "self.cfg", body.count("\n", 0, body.index("include")) + 1,
+                                       "Too many nested includes (more than 32)")
+
+    def test_include_depth(self):
+        """32 nested includes parse; one more is the error."""
+        for levels, ok in ((32, True), (33, False)):
+            files = {"main.cfg": self.HEAD + "\tinclude = $TMP/f1.cfg\n}\n"}
+            for i in range(1, levels):
+                files["f%d.cfg" % i] = "\tretire limit = 1\n\tinclude = $TMP/f%d.cfg\n" % (i + 1)
+            files["f%d.cfg" % levels] = "\tuser u { }\n"
+            with self.subTest(levels=levels):
+                if not ok:
+                    self.assert_error_line(files, "f32.cfg", 2, "Too many nested includes (more than 32)")
+                    continue
+                with tempfile.TemporaryDirectory() as tmp:
+                    for fname, body in files.items():
+                        with open(os.path.join(tmp, fname), "w") as f:
+                            f.write(body.replace("$TMP", tmp))
+                    code, out = check(os.path.join(tmp, "main.cfg"))
+                self.assertEqual(code, 0, out)
+
+    def test_include_depth_with_a_small_stack(self):
+        """An include as the first token of each file kept a struct sym (64 KiB) per level on the stack."""
+        import resource
+        files = {"main.cfg": self.HEAD + "\tinclude = $TMP/f1.cfg\n}\n"}
+        for i in range(1, 32):
+            files["f%d.cfg" % i] = "\tinclude = $TMP/f%d.cfg\n" % (i + 1)
+        files["f32.cfg"] = "\tuser u { }\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            for fname, body in files.items():
+                with open(os.path.join(tmp, fname), "w") as f:
+                    f.write(body.replace("$TMP", tmp))
+            code, out = parse_only(os.path.join(tmp, "main.cfg"), cwd=TOP,
+                                   preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (1 << 20, 1 << 20)))
+        self.assertEqual(code, 0, out)
+
+    def test_uucp_time_with_an_empty_list_item(self):
+        """strtok() skipped an empty item of a uucp list, so "Mo,,Tu" and "Mo," were taken without an error."""
+        for entry in ("Mo,,Tu", "Mo,", "Mo|", "Mo|,Tu", "Wk0800-1700,,Sa"):
+            with self.subTest(entry=entry):
+                self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { \"%s\" }\n}\n" % entry},
+                                       "main.cfg", 4, "Unrecognized 'uucp' style time specification '%s'" % entry)
+
+    def test_unquoted_uucp_time_with_an_empty_list_item(self):
+        """Without quotes, each comma is a token of its own: a comma that is not between two entries was skipped."""
+        for entry, text in (("Mo,,Tu", "Expected a time entry, but got ','"), (",Mo", "Expected a time entry, but got ','"),
+                            ("Mo,", "Expected a time entry after ',', but got '}'")):
+            with self.subTest(entry=entry):
+                self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { %s }\n}\n" % entry}, "main.cfg", 4, text)
+
+    def test_uucp_time_lists(self):
+        for entry in ('"Mo,Tu"', '"Wk0800-1700|Sa"', '"Mo|Tu,We"', "Mo,Tu", "Mo , Tu", "Mo,\n\t\tTu"):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "main.cfg")
+                with open(path, "w") as f:
+                    f.write(self.HEAD + "\ttime t { %s }\n}\n" % entry)
+                code, out = check(path)
+                self.assertEqual(code, 0, out)
+
     def test_radius_attribute_without_a_dictionary(self):
         """The lookup of a radius[] attribute read through a NULL dictionary when no RADIUS dictionary was loaded."""
         for script in ("if (radius[User-Name] == x) permit", "set radius[User-Name] = x permit",
@@ -503,6 +567,81 @@ class NulEscape(unittest.TestCase):
 
 
 C7 = b"dsfd;kfoA,.iyewrkldJKDHSUBsgvca69834ncxv9873254k;fg87"
+
+
+class SecondsValues(unittest.TestCase):
+    """parse_seconds(): before, "1ms" was 60 s (the text after the first suffix character was not read),
+    and "50000d" was multiplied in int without a range check."""
+
+    def parse(self, value):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "seconds.cfg")
+            with open(path, "w") as f:
+                f.write("id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n"
+                        "\tdevice d { address = 10.0.0.1 key = k connection timeout = %s }\n}\n" % value)
+            return check(path)
+
+    def test_accepted(self):
+        for value in ("0", "10", "+10", "10s", "10S", "2m", "2M", "1h", "1H", "1d", "1D", "-5",
+                      "2147483647", "2147483647s", "35791394m", "596523h", "24855d", "-24855d"):
+            with self.subTest(value=value):
+                code, out = self.parse(value)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(sanitizer_findings(out), [], out)
+
+    def test_refused(self):
+        for value, text in (("1ms", "expected a number of seconds, but got '1ms'"),
+                            ("10sx", "expected a number of seconds, but got '10sx'"),
+                            ("10x", "expected a number of seconds, but got '10x'"),
+                            ("d", "expected a number of seconds, but got 'd'"),
+                            ("0x10", "expected a number of seconds, but got '0x10'"),
+                            ("2147483648", "time value too large: '2147483648'"),
+                            ("35791395m", "time value too large: '35791395m'"),
+                            ("596524h", "time value too large: '596524h'"),
+                            ("24856d", "time value too large: '24856d'"),
+                            ("50000d", "time value too large: '50000d'"),
+                            ("-50000d", "time value too large: '-50000d'"),
+                            ("99999999999999999999", "time value too large: '99999999999999999999'")):
+            with self.subTest(value=value):
+                code, out = self.parse(value)
+                self.assertGreater(code, 0, out)
+                self.assertIn(text, out)
+                self.assertEqual(sanitizer_findings(out), [], out)
+
+
+class NumericIds(unittest.TestCase):
+    """parse_userid() and parse_groupid() read a numeric id with parse_int(), so an id above INT_MAX was "too large"."""
+
+    def parse(self, value, where):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ids.cfg")
+            with open(path, "w") as f:
+                if where == "spawnd":
+                    f.write("id = spawnd { listen = { port = 4949 } spawn { %s } }\nid = tac_plus-ng {\n}\n" % value)
+                else:
+                    f.write("id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n"
+                            "\tmavis module = tacinfo_cache { directory = %s %s }\n\tuser backend = mavis\n}\n" % (tmp, value))
+            return check(path)
+
+    def test_accepted(self):
+        for where in ("spawnd", "mavis module"):
+            for value in ("0", "1000", "2147483647", "2147483648", "3000000000", "4294967294", "0x80000000"):
+                for keyword in ("userid", "groupid"):
+                    with self.subTest(where=where, keyword=keyword, value=value):
+                        code, out = self.parse("%s = %s" % (keyword, value), where)
+                        self.assertEqual(code, 0, out)
+
+    def test_refused(self):
+        for where in ("spawnd", "mavis module"):
+            for keyword, name in (("userid", "user"), ("groupid", "group")):
+                for value, text in (("4294967295", "%s id 4294967295 is not valid" % name),
+                                    ("0xffffffff", "%s id 4294967295 is not valid" % name),
+                                    ("4294967296", "expected an unsigned integer from 0 to 4294967295, but got '4294967296'"),
+                                    ("12abc", "expected an unsigned integer from 0 to 4294967295, but got '12abc'")):
+                    with self.subTest(where=where, keyword=keyword, value=value):
+                        code, out = self.parse("%s = %s" % (keyword, value), where)
+                        self.assertGreater(code, 0, out)
+                        self.assertIn(text, out)
 
 
 def type7(text, seed=2):

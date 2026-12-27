@@ -673,20 +673,26 @@ static int sym_from_file(char *url, struct sym *sym)
     return 0;
 }
 
-// noescape: the first token of the file is read without escape processing
-static void sym_prepend_file(struct sym *sym, char *url, u_int noescape)
+// noescape: the first token of the file is read without escape processing; depth: the include level of the file
+static void sym_prepend_file(struct sym *sym, char *url, u_int noescape, int depth)
 {
-    struct sym nsym = {.noescape = noescape };
-    if (sym_from_file(url, &nsym))
+    // on the heap: an include as the first token of the new file comes back here before the return
+    struct sym *nsym = Xcalloc(1, sizeof(struct sym));
+    nsym->noescape = noescape;
+    nsym->include_depth = depth;
+    if (sym_from_file(url, nsym)) {
+	free(nsym);
 	return;
+    }
     // sym_from_file() already read the first token of the new file. If that was an
-    // "include", nsym.next holds the rest of the new file: append, don't overwrite.
-    struct sym **tail = &nsym.next;
+    // "include", nsym->next holds the rest of the new file: append, don't overwrite.
+    struct sym **tail = &nsym->next;
     while (*tail)
 	tail = &(*tail)->next;
-    *tail = calloc(1, sizeof(struct sym));
+    *tail = Xcalloc(1, sizeof(struct sym));
     memcpy(*tail, sym, sizeof(struct sym));
-    memcpy(sym, &nsym, sizeof(struct sym));
+    memcpy(sym, nsym, sizeof(struct sym));
+    free(nsym);
 }
 
 struct token_list {
@@ -810,6 +816,10 @@ void sym_get(struct sym *sym)
     }
     if (sym->code == S_include && !sym->flag_parse_pcre) {
 	parse_check_local_file(sym);
+	// the level of the file with the include: the read of the next token can already be in the parent file
+	int depth = sym->include_depth + 1;
+	if (depth > INCLUDE_DEPTH_MAX)
+	    parse_error(sym, "Too many nested includes (more than %d)", INCLUDE_DEPTH_MAX);
 	// a read without escape processing applies to the token after the include, not to the include itself
 	u_int noescape = sym->noescape;
 	sym->noescape = 0;
@@ -836,7 +846,7 @@ void sym_get(struct sym *sym)
 	switch (glob(sb, GLOB_ERR | GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
 	case 0:
 	    for (int i = (int)globbuf.gl_pathc - 1; i > -1; i--)
-		sym_prepend_file(sym, globbuf.gl_pathv[i], i ? 0 : noescape);
+		sym_prepend_file(sym, globbuf.gl_pathv[i], i ? 0 : noescape, depth);
 	    break;
 #ifdef GLOB_NOMATCH
 	case GLOB_NOMATCH:
@@ -845,7 +855,7 @@ void sym_get(struct sym *sym)
 #endif				/* GLOB_NOMATCH */
 	default:
 	    sym_get(sym);
-	    sym_prepend_file(sym, sb, noescape);
+	    sym_prepend_file(sym, sb, noescape, depth);
 	}
 	globfree(&globbuf);
     }
@@ -1269,35 +1279,34 @@ u_int parse_uint(struct sym *sym)
 
 int parse_seconds(struct sym *sym)
 {
-    int i;
-    char c;
-
-    switch (sscanf(sym->buf, "%d%c", &i, &c)) {
-    case 2:
-	switch (c) {
-	default:
-	    goto bye;
+    char *end;
+    errno = 0;
+    long long v = strtoll(sym->buf, &end, 10);
+    long long unit = 1;
+    if (end > sym->buf)
+	switch (*end) {
 	case 'd':
 	case 'D':
-	    i *= 24;
+	    unit *= 24;
+	    /* FALLTHROUGH */
 	case 'h':
 	case 'H':
-	    i *= 60;
+	    unit *= 60;
+	    /* FALLTHROUGH */
 	case 'm':
 	case 'M':
-	    i *= 60;
+	    unit *= 60;
+	    /* FALLTHROUGH */
 	case 's':
 	case 'S':
-	    ;
+	    end++;
 	}
-    case 1:
-	sym_get(sym);
-	return i;
-    default:
-      bye:
-	parse_error(sym, "expected an integer, but got '%s'", sym->buf);
-	return -1;
-    }
+    if (end == sym->buf || *end)
+	parse_error(sym, "expected a number of seconds, but got '%s'", sym->buf);
+    if (errno == ERANGE || v > INT_MAX / unit || v < INT_MIN / unit)
+	parse_error(sym, "time value too large: '%s'", sym->buf);
+    sym_get(sym);
+    return (int) (v * unit);
 }
 
 void sym_init(struct sym *sym)
@@ -1602,12 +1611,24 @@ int parse_mavismodule(mavis_ctx **mcx, struct io_context *ioctx, struct sym *sym
     return 0;
 }
 
+// a numeric user or group id: -1 means "no change" to setegid(), seteuid() and chown()
+static u_int parse_id(struct sym *sym, char *what)
+{
+    // before parse_uint(): it reads the next token
+    char *end;
+    int base = (sym->buf[0] == '0' && (sym->buf[1] == 'x' || sym->buf[1] == 'X')) ? 16 : 10;
+    errno = 0;
+    if (strtoull(sym->buf, &end, base) == UINT_MAX && !errno && !*end)
+	parse_error(sym, "%s id %u is not valid", what, UINT_MAX);
+    return parse_uint(sym);
+}
+
 void parse_userid(struct sym *sym, uid_t *uid, gid_t *gid)
 {
     sym_get(sym);
     parse(sym, S_equal);
     if (isdigit((int) (sym->buf[0])))
-	*uid = (uid_t) parse_int(sym);
+	*uid = (uid_t) parse_id(sym, "user");
     else {
 	struct passwd *pw = getpwnam(sym->buf);
 	if (!pw)
@@ -1624,7 +1645,7 @@ void parse_groupid(struct sym *sym, gid_t *gid)
     sym_get(sym);
     parse(sym, S_equal);
     if (isdigit((int) (sym->buf[0])))
-	*gid = (gid_t) parse_int(sym);
+	*gid = (gid_t) parse_id(sym, "group");
     else {
 	struct group *gr = getgrnam(sym->buf);
 	if (!gr)
@@ -3220,17 +3241,25 @@ void parse_timespec(rb_tree_t *timespectable, struct sym *sym)
     sym_get(sym);
     parse(sym, S_openbra);
 
+    // 0: no entry yet, 1: after an entry, 2: after a comma
+    int state = 0;
     while (1)
 	switch (sym->code) {
 	case S_eof:
 	    parse_error(sym, "EOF unexpected");
 	case S_closebra:
+	    if (state == 2)
+		parse_error(sym, "Expected a time entry after ',', but got '%s'", sym->buf);
 	    sym_get(sym);
 	    return;
 	case S_comma:		// an unquoted uucp list ("Wk2305-0855,Sa") comes as one token per entry
+	    if (state != 1)
+		parse_error(sym, "Expected a time entry, but got '%s'", sym->buf);
+	    state = 2;
 	    sym_get(sym);
 	    continue;
 	default:{
+		state = 1;
 		struct mavis_tm **tm = &ts->tm;
 		while (*tm)
 		    tm = &(*tm)->next;
@@ -3307,9 +3336,13 @@ static void uucptime2cron(struct mavis_tm ***tail, char *string, int from, int t
 static int parse_uucptime(struct mavis_tm ***tail, char *in)
 {
     char buf[strlen(in) + 1];
-    char *uucptime, *next = strcpy(buf, in);
-    while ((uucptime = strtok(next, ",|"))) {
-	next = NULL;
+    char *next = strcpy(buf, in);
+    while (next) {
+	// not strtok(): it skips an empty item
+	char *uucptime = next;
+	next = strpbrk(next, ",|");
+	if (next)
+	    *next++ = 0;
 	char *dow = uucpdow2n(&uucptime);
 	if (!dow)
 	    return -1;

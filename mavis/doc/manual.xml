@@ -169,7 +169,7 @@
             <emphasis>config</emphasis>
           </para>
           <para>Evaluates configuration file
-          <emphasis>config</emphasis>. If <emphasis>config</emphasis> starts with <literal>$CONFDIR/</literal> the latter will be replaced by the directory where the main configuration file is located, so a main configuration file <literal>/where/ever/main.cfg</literal> with <literal>include = "$CONFDIR/part.cfg"</literal> will look for <literal>/where/ever/part.cfg</literal></para>
+          <emphasis>config</emphasis>. If <emphasis>config</emphasis> starts with <literal>$CONFDIR/</literal> the latter will be replaced by the directory where the main configuration file is located, so a main configuration file <literal>/where/ever/main.cfg</literal> with <literal>include = "$CONFDIR/part.cfg"</literal> will look for <literal>/where/ever/part.cfg</literal>. Included files can nest up to 32 levels. A deeper include is a parse error.</para>
         </listitem>
         <listitem>
           <para><literal>id =</literal><emphasis>ID</emphasis><literal>{</literal> ...

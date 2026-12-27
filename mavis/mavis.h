@@ -347,6 +347,7 @@ int av_attr_token_to_i(struct sym *);
 char *av_addserial(av_ctx *);
 
 #define MAX_INPUT_LINE_LEN 0xffff
+#define INCLUDE_DEPTH_MAX 32
 
 struct token_chain;
 
@@ -372,6 +373,7 @@ struct sym {
     int tlen;			/* length of remaining input buffer */
     jmp_buf env;		/* jump target of parse errors: only the function that starts the parse sets it */
     int env_valid;
+    int include_depth;		/* the include level of the file */
     struct token_chain *token_chain;
     struct sym *next;
     struct sym *parent;		/* a parser for text that parent read: parse errors go to parent */

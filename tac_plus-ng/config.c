@@ -508,8 +508,6 @@ void complete_realm(tac_realm *r)
 
 	if (r->mavis_userdb != TRISTATE_YES)
 	    r->mavis_pap_prefetch = TRISTATE_NO;
-	if (r->caching_period < 11)
-	    r->caching_period = 0;
 	if (r->dns_caching_period < 10)
 	    r->dns_caching_period = 10;
 
@@ -1964,6 +1962,13 @@ int check_endpoint_aggregate(tac_realm *r, char *in, size_t in_len, char *out)
     return 0;
 }
 
+// "mavis cache timeout": below 11, the user is for the session only
+static int parse_caching_period(struct sym *sym)
+{
+    int period = parse_seconds(sym);
+    return period < 11 ? 0 : period;
+}
+
 void parse_decls_real(struct sym *sym, tac_realm *r)
 {
     /* Top level of parser */
@@ -2151,7 +2156,10 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    parse(sym, S_period);
 	    parse(sym, S_equal);
 	    r->warning_period = parse_seconds(sym);
-	    if (r->warning_period < 60)
+	    // a negative value is no warning period, not "not set" (-1) for complete_realm()
+	    if (r->warning_period < 0)
+		r->warning_period = 0;
+	    else if (r->warning_period < 60)
 		r->warning_period *= 86400;
 	    continue;
 	case S_stateless:
@@ -2261,7 +2269,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    sym_get(sym);
 	    parse(sym, S_timeout);
 	    parse(sym, S_equal);
-	    r->caching_period = parse_seconds(sym);
+	    r->caching_period = parse_caching_period(sym);
 	    continue;
 	case S_log:
 	    sym_get(sym);
@@ -2352,7 +2360,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		sym_get(sym);
 		parse(sym, S_timeout);
 		parse(sym, S_equal);
-		r->caching_period = parse_seconds(sym);
+		r->caching_period = parse_caching_period(sym);
 		continue;
 	    case S_noauthcache:
 		sym_get(sym);
