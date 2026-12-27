@@ -6653,6 +6653,24 @@ class EapTlsCrlPerlModuleCachedUser(CrlPerlModuleBasedir, EapTlsTestCase):
 
 
 @unittest.skipIf(crl_perl_missing(), crl_perl_missing())
+class CrlPerlModuleOtherRequests(unittest.TestCase):
+    """mavis_tacplus-ng_crl.pl on its own: a HOST or INFO request with the CERTDATA of a revoked certificate goes on unchanged."""
+
+    def test_host_and_info_go_on_unchanged(self):
+        with tempfile.TemporaryDirectory() as basedir:
+            os.makedirs(os.path.join(basedir, "ff"))
+            open(os.path.join(basedir, "ff", "0b"), "w").close()  # serial 0b of AKI ff is revoked
+            for tactype in ("HOST", "INFO"):
+                with self.subTest(tactype=tactype):
+                    lines = ["0 TACPLUS", "43 issueraki=\"ff\",serial=\"0b\"", "49 " + tactype]  # AV_A_TYPE, AV_A_CERTDATA, AV_A_TACTYPE
+                    out = subprocess.run([PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), CRL_PL, "--basedir=" + basedir],
+                                         input="\n".join(lines) + "\n=\n", capture_output=True, text=True, timeout=30,
+                                         check=True).stdout.splitlines()
+                    self.assertEqual(out[-1], "=16")  # MAVIS_DOWN: the next module gets the request
+                    self.assertEqual(sorted(out[:-1]), sorted(lines))
+
+
+@unittest.skipIf(crl_perl_missing(), crl_perl_missing())
 class CrlPerlModuleCertdata(unittest.TestCase):
     """mavis_tacplus-ng_crl.pl on its own, with CERTDATA on stdin.
 
