@@ -8479,7 +8479,7 @@ class TacauthLimitConcurrent(DaemonTestCase):
         The module compared the file time with the time of the event loop from before the wait. It took the count of
         the old period, and wrote it again with a new file time.
         """
-        d, _ = self.start("one", hook=False)
+        d, _ = self.start("one")
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
         path = self.path()
@@ -8499,6 +8499,8 @@ class TacauthLimitConcurrent(DaemonTestCase):
             os.close(fd)
         self.assertEqual(self.count(), 1, "the count of the old blacklist period continued")
         self.assertGreaterEqual(os.stat(path).st_mtime, now, "no new blacklist period")
+        # the hook writes "lock-busy" at the first busy lock request: the wait started before the end of the period
+        self.assertLess(os.stat(self.hook.path("lock-busy")).st_mtime, now + 1, "the wait started after the period")
 
     @unittest.skipUnless(LINUX, "/proc and prlimit()")
     def test_first_failure_is_counted_with_one_free_descriptor(self):
