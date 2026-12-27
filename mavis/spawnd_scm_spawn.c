@@ -263,6 +263,7 @@ void spawnd_add_child()
 	pid_t pid;
 	int cur = spawnd_spawn_child(&pid);
 	if (cur > -1) {
+	    spawnd_remember_worker(pid);
 	    struct spawnd_context *ctx = spawnd_new_context(common_data.io);
 	    ctx->pid = pid;
 	    ctx->fn = cur;

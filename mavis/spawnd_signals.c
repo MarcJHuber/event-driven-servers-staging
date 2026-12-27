@@ -146,7 +146,6 @@ void spawnd_setup_signals()
     io_set_i(common_data.io, ctx->fn);
 
     signal(SIGPIPE, SIG_IGN);
-//    signal(SIGCHLD, SIG_IGN);
     // no catchhup() before the write: execve() would lose the byte
     sigfillset(&sa.sa_mask);
     sa.sa_handler = catchterm;

@@ -1633,6 +1633,229 @@ class WorkerConfigurationError(DaemonTestCase):
         self.break_and_fix(d, log, d.cfg, good.replace("ruleset {", "no such directive\n\truleset {", 1), good, bad_cfg=True)
 
 
+SCM_ACCEPT = 6       # enum scm_token in mavis/scm.h
+
+
+@unittest.skipUnless(LINUX, "the process states are read from /proc")
+@needs_syslog
+class ConfigurationErrorBeforeTheFirstWorker(DaemonTestCase):
+    """Before the first SCM_MAX, only a worker of this spawnd image that exits with 78 stops spawnd.
+
+    periodics() in mavis/spawnd_main.c stopped spawnd at any child that exited with 78 before a worker had read
+    the configuration. After a SIGHUP, that was also a worker of the earlier image, which the new image did not
+    start. The new image remembers the workers that it starts before the first SCM_MAX until it reaps them.
+    "instances min = 0": the new image starts no worker of its own, so no SCM_MAX can come first.
+    """
+
+    CONFIG = None
+    hook = None
+
+    def script(self, name, text):
+        return self.scratch_file(name, "#!/bin/sh\n" + text, 0o755)
+
+    def messages(self):
+        return b"\n".join(self.log.messages).decode("utf-8", "replace")
+
+    def logged(self, text):
+        return any(text.encode() in m for m in self.log.messages)
+
+    def wait_logged(self, d, text):
+        wait_for(self, lambda: self.logged(text) or d.proc.poll() is not None, "spawnd did not log: " + text)
+        self.assertTrue(self.logged(text), "spawnd exited with code %s before it logged: %s\n%s"
+                        % (d.proc.returncode, text, self.messages()))
+
+    def counted_worker(self, code):
+        """A worker program that writes its pid to <files>/run-N (N = 0 for the first run), waits for its connection
+        (SCM_ACCEPT), and exits with the value of the Python expression code, for example "78 if n == 0 else 71".
+
+        The wait makes each hand-over succeed: spawnd starts exactly one worker for each connection.
+        """
+        files = os.path.dirname(self.scratch_file("placeholder", ""))
+        program = self.scratch_file("worker.py", (
+            "import os, socket, struct\n"
+            "files, n = %r, 0\n"
+            "while True:\n"
+            "    try:\n"
+            "        os.mkdir('%%s/run-%%d.d' %% (files, n))\n"
+            "        break\n"
+            "    except FileExistsError:\n"
+            "        n += 1\n"
+            "with open('%%s/run-%%d.new' %% (files, n), 'w') as f:\n"
+            "    f.write('%%d\\n' %% os.getpid())\n"
+            "os.rename('%%s/run-%%d.new' %% (files, n), '%%s/run-%%d' %% (files, n))\n"
+            "s = socket.socket(fileno=0)\n"
+            "s.settimeout(30)\n"
+            "while True:\n"
+            "    data, ancillary = s.recvmsg(8192, socket.CMSG_SPACE(64))[:2]\n"
+            "    for level, kind, fds in ancillary:\n"
+            "        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:\n"
+            "            for i in range(0, len(fds) - len(fds) %% 4, 4):\n"
+            "                os.close(struct.unpack('i', fds[i:i + 4])[0])\n"
+            "    if not data or struct.unpack('i', data[:4])[0] == %d:\n"
+            "        break\n"
+            "os._exit(%s)\n" % (files, SCM_ACCEPT, code)))
+        path = self.script("worker.sh", "exec %s -I %s\n" % (shlex.quote(sys.executable), shlex.quote(program)))
+        return files, path
+
+    def needs_hook(self):
+        """Skip without a C compiler for the hook, before syslog_outside(): a skip in the namespace is a failure."""
+        from test_radius_udp_queue import c_compiler
+        if not c_compiler():
+            self.skipTest("no C compiler for the LD_PRELOAD hook")
+
+    def start_held(self, script, instances_max=2, **kw):
+        """spawnd with the waitpid() hold: it reaps no child until release_reap()."""
+        from test_radius_udp_queue import SpawndHook
+        self.hook = SpawndHook(self)
+        spawnd = '\tspawn { instances min = 0 instances max = %d exec = "%s" }\n' % (instances_max, script)
+        d = self.hook.start_daemon(POLICY, check=False, first_worker=False, spawnd=spawnd, **kw)
+        with open(self.hook.path("hold-waitpid"), "w") as f:
+            f.write("%d\n" % d.pid)
+        self.addCleanup(self.release_reap)
+        return d
+
+    def release_reap(self):
+        if self.hook and os.path.exists(self.hook.path("hold-waitpid")):
+            os.remove(self.hook.path("hold-waitpid"))
+
+    def zombie(self, d, files, n, code):
+        """The pid of run n of the worker, after it has exited with code and spawnd did not reap it."""
+        pid_file = os.path.join(files, "run-%d" % n)
+        wait_for(self, lambda: os.path.exists(pid_file) or d.proc.poll() is not None, "spawnd did not start run %d" % n)
+        self.assertIsNone(d.proc.poll(), "spawnd exited:\n" + self.messages())
+        with open(pid_file) as f:
+            pid = int(f.read())
+        self.assertEqual(proc_stat(pid)[1], d.pid)
+        wait_for(self, lambda: (proc_stat(pid) or ("X",))[0] in ("Z", "X"), "worker %d did not exit" % pid)
+        wait_for(self, lambda: os.path.exists(self.hook.path("waitpid-held")), "the hook did not hold a reap")
+        self.assertEqual((proc_stat(pid) or ("X",))[0], "Z", "spawnd reaped worker %d" % pid)
+        with open("/proc/%d/stat" % pid) as f:      # field 52: the exit status of the zombie, as waitpid() gives it
+            status = int(f.read().rsplit(")", 1)[1].split()[49])
+        self.assertEqual(os.waitstatus_to_exitcode(status), code, "exit code of run %d" % n)
+        return pid
+
+    def assert_exit_for(self, d, pid):
+        self.release_reap()
+        try:
+            self.assertEqual(d.proc.wait(timeout=10), 78, self.messages())
+        except subprocess.TimeoutExpired:
+            self.fail("spawnd did not exit after the reap of worker %d:\n%s" % (pid, self.messages()))
+        line = "child (pid %d) terminated with to a configuration error, terminating too." % pid
+        wait_for(self, lambda: self.logged(line), "spawnd did not log: " + line)
+        self.assertIn(line.encode(), self.log.messages[-1])
+
+    def restart(self, d):
+        """SIGHUP with a new pid file: wait for that file of the new image, without a connection."""
+        pid_file = os.path.join(d.tmp, "image2.pid")
+        d.spawnd += '\tpid-file = "%s"\n' % pid_file
+        d.write_config()
+        hup = 1 << (signal.SIGHUP - 1)      # caught and blocked: spawnd_setup_signals() ran, periodics() takes it
+        wait_for(self, lambda: signal_masks(d.pid)["SigCgt"] & signal_masks(d.pid)["SigBlk"] & hup, "no SIGHUP handler")
+        os.kill(d.pid, signal.SIGHUP)
+        wait_for(self, lambda: os.path.exists(pid_file) or d.proc.poll() is not None, "no new image", timeout=20)
+        self.assertIsNone(d.proc.poll(), "spawnd exited after SIGHUP:\n" + self.messages())
+
+    def test_worker_of_the_earlier_image_does_not_stop_spawnd(self):
+        """A worker of image 1 reads a bad configuration after the SIGHUP: image 2 logs its exit and serves."""
+        if syslog_outside(self):
+            return
+        self.log = Syslog(self)
+        files = os.path.dirname(self.scratch_file("include.cfg", "\tuser alice { password pap = clear alicepw }\n"))
+        include = os.path.join(files, "include.cfg")
+        # the first worker of image 1 waits for "release" before it runs the daemon
+        script = self.script("worker.sh", 'cd %s || exit 1\nif mkdir first 2>/dev/null; then\n'
+                             '\techo $$ > held.new && mv held.new held.pid\n'
+                             '\twhile [ ! -e release ]; do sleep 0.05; done\n'
+                             'fi\nexec %s "$@"\n' % (shlex.quote(files), shlex.quote(binary())))
+        body = '\tinclude = "%s"\n\truleset {\n\t\trule { script { permit } }\n\t}\n' % include
+        d = self.start_daemon(body, check=False, first_worker=False,
+                              spawnd='\tspawn { instances min = 0 instances max = 2 exec = "%s" }\n' % script)
+        self.addCleanup(lambda: open(os.path.join(files, "release"), "w").close())     # before the stop of spawnd
+        with d.connect(timeout=10.0):       # spawnd starts the first worker for it
+            wait_for(self, lambda: os.path.exists(os.path.join(files, "held.pid")), "spawnd did not start a worker")
+        with open(os.path.join(files, "held.pid")) as f:
+            held = int(f.read())
+
+        self.restart(d)
+        self.assertEqual(proc_stat(held)[1], d.pid, "the worker of image 1 is not a child of image 2")
+
+        self.scratch_file("include.cfg", "\tno such directive\n")
+        open(os.path.join(files, "release"), "w").close()
+        self.wait_logged(d, "child (pid %d) terminated with a configuration error (exit code 78)" % held)
+        self.assertIsNone(d.proc.poll(), "spawnd exited:\n" + self.messages())
+
+        self.scratch_file("include.cfg", "\tuser alice { password pap = clear alicepw }\n")
+        with d.connect(timeout=10.0) as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+
+    def test_worker_of_the_new_image_stops_spawnd(self):
+        """After the SIGHUP, the first worker of image 2 exits with 78: spawnd exits 78."""
+        self.needs_hook()
+        if syslog_outside(self):
+            return
+        self.log = Syslog(self)
+        files, script = self.counted_worker("78")
+        d = self.start_held(script)
+        self.restart(d)
+        with d.connect(timeout=10.0):
+            pid = self.zombie(d, files, 0, 78)
+        self.assert_exit_for(d, pid)
+
+    def test_worker_whose_socket_spawnd_closed_still_stops_spawnd(self):
+        """Worker A exits with 78; a send to it fails and spawnd drops its context before the reap: spawnd exits 78."""
+        self.needs_hook()
+        if syslog_outside(self):
+            return
+        self.log = Syslog(self)
+        files, script = self.counted_worker("78 if n == 0 else 71")
+        d = self.start_held(script)
+        with d.connect(timeout=10.0):
+            a = self.zombie(d, files, 0, 78)
+        self.assertFalse(self.logged("Connection refused"), self.messages())
+        with d.connect(timeout=10.0):       # spawnd sends to A, drops its context and starts B
+            self.wait_logged(d, "pid: %d: Connection refused" % a)
+            self.zombie(d, files, 1, 71)
+        self.assertIsNone(d.proc.poll(), "spawnd did not wait for the reap:\n" + self.messages())
+        self.assert_exit_for(d, a)
+
+    def more_workers_than_instances_max(self, fatal):
+        """10 workers exit before a reap, run fatal with 78, the others with 71: spawnd still knows run fatal."""
+        self.needs_hook()
+        if syslog_outside(self):
+            return
+        self.log = Syslog(self)
+        files, script = self.counted_worker("78 if n == %d else 71" % fatal)
+        d = self.start_held(script, instances_max=2)
+        pids = []
+        for n in range(10):     # more than the 8 pids that the set has room for at first
+            with d.connect(timeout=10.0):
+                pids.append(self.zombie(d, files, n, 78 if n == fatal else 71))
+        self.assertEqual([proc_stat(pid)[0] for pid in pids], ["Z"] * 10, "spawnd reaped a worker")
+        self.assertIsNone(d.proc.poll(), "spawnd did not wait for the reap:\n" + self.messages())
+        self.assert_exit_for(d, pids[fatal])
+
+    def test_more_workers_than_instances_max_the_first_exits_78(self):
+        self.more_workers_than_instances_max(0)
+
+    def test_more_workers_than_instances_max_the_last_exits_78(self):
+        self.more_workers_than_instances_max(9)
+
+    def test_ignored_sigchld_of_the_caller(self):
+        """spawnd starts with SIGCHLD ignored: it still reaps its workers, and the exit with 78 stops it."""
+        self.needs_hook()
+        if syslog_outside(self):
+            return
+        self.log = Syslog(self)
+        files, script = self.counted_worker("78")
+        d = self.start_held(script, preexec_fn=lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN))
+        with open("/proc/%d/status" % d.pid) as f:      # the mask of ignored signals: SIGCHLD again by default
+            ignored = int(next(line for line in f if line.startswith("SigIgn:")).split()[1], 16)
+        self.assertFalse(ignored & (1 << (signal.SIGCHLD - 1)), "spawnd ignores SIGCHLD")
+        with d.connect(timeout=10.0):
+            pid = self.zombie(d, files, 0, 78)
+        self.assert_exit_for(d, pid)
+
+
 def pending(pid):
     return signal_masks(pid)["ShdPnd"]
 

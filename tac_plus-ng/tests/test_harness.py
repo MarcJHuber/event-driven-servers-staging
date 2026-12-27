@@ -1328,6 +1328,68 @@ class SpawndHookMarker(unittest.TestCase):
         self.assertEqual(returncode, 0, err)
         self.assertEqual(sorted(os.listdir(hook.dir)), ["paused", "spawnd_hook.so"])
 
+    def test_waitpid_hold_acts_on_the_named_process_only(self):
+        """hold-waitpid with the pid of the process: waitpid(-1, ..., WNOHANG) gives 0 and leaves the zombie.
+
+        A blocking waitpid() still reaps, and so does WNOHANG while the file holds another pid.
+        """
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        code = ("import os, time\n"
+                "def zombie():\n"
+                "    pid = os.fork()\n"
+                "    if not pid:\n"
+                "        os._exit(3)\n"
+                "    while open('/proc/%%d/stat' %% pid).read().rsplit(')', 1)[1].split()[0] != 'Z':\n"
+                "        time.sleep(0.01)\n"
+                "    return pid\n"
+                "def hold(pid):\n"
+                "    with open(%r, 'w') as f:\n"
+                "        f.write('%%d\\n' %% pid)\n"
+                "def check(result, expected, message):\n"
+                "    if result != expected:\n"
+                "        raise SystemExit('%%s: %%r' %% (message, result))\n"
+                "pid = zombie()\n"
+                "hold(os.getpid())\n"
+                "check(os.waitpid(-1, os.WNOHANG), (0, 0), 'WNOHANG reaped')\n"
+                "check(os.path.exists(%r), True, 'no waitpid-held')\n"
+                "check(os.waitpid(-1, 0), (pid, 3 << 8), 'the blocking call did not reap')\n"
+                "pid = zombie()\n"
+                "hold(os.getpid() + 1)\n"
+                "check(os.waitpid(-1, os.WNOHANG), (pid, 3 << 8), 'WNOHANG did not reap for another pid')\n"
+                % (hook.path("hold-waitpid"), hook.path("waitpid-held")))
+        returncode, err = self.run_child(hook, code)[1:]
+        self.assertEqual(returncode, 0, err)
+
+    def test_waitpid_hold_does_not_block_on_a_fifo(self):
+        """A FIFO without a peer as hold-waitpid (not held) or as waitpid-held (held) does not block waitpid()."""
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        code = ("import os, time\n"
+                "def zombie():\n"
+                "    pid = os.fork()\n"
+                "    if not pid:\n"
+                "        os._exit(3)\n"
+                "    while open('/proc/%%d/stat' %% pid).read().rsplit(')', 1)[1].split()[0] != 'Z':\n"
+                "        time.sleep(0.01)\n"
+                "    return pid\n"
+                "def check(result, expected, message):\n"
+                "    if result != expected:\n"
+                "        raise SystemExit('%%s: %%r' %% (message, result))\n"
+                "os.mkfifo(%r)\n"
+                "pid = zombie()\n"
+                "check(os.waitpid(-1, os.WNOHANG), (pid, 3 << 8), 'a FIFO as hold-waitpid held the reap')\n"
+                "os.remove(%r)\n"
+                "with open(%r, 'w') as f:\n"
+                "    f.write('%%d\\n' %% os.getpid())\n"
+                "os.mkfifo(%r)\n"
+                "pid = zombie()\n"
+                "check(os.waitpid(-1, os.WNOHANG), (0, 0), 'WNOHANG reaped')\n"
+                "check(os.waitpid(-1, 0), (pid, 3 << 8), 'the blocking call did not reap')\n"
+                % ((hook.path("hold-waitpid"),) * 3 + (hook.path("waitpid-held"),)))
+        returncode, err = self.run_child(hook, code)[1:]
+        self.assertEqual(returncode, 0, err)
+
 
 class WchanProbe(unittest.TestCase):
     """The tests that read where a process waits skip where the kernel gives no function names."""

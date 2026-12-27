@@ -46,6 +46,35 @@ struct spawnd_data spawnd_data = { 0 };	/* configuration data */
 
 static void check_retired(void);
 
+// the workers that this image started before the first SCM_MAX, until their reap
+static struct {
+    pid_t *pid;
+    int cur;
+    int max;
+} early_workers = { 0 };
+
+void spawnd_remember_worker(pid_t pid)
+{
+    if (spawnd_data.config_read)
+	return;
+    if (early_workers.cur == early_workers.max) {
+	early_workers.max = early_workers.max ? 2 * early_workers.max : 8;
+	early_workers.pid = Xrealloc(early_workers.pid, early_workers.max * sizeof(pid_t));
+    }
+    early_workers.pid[early_workers.cur++] = pid;
+}
+
+// 1 if this image started the child before the first SCM_MAX
+static int forget_worker(pid_t pid)
+{
+    for (int i = 0; i < early_workers.cur; i++)
+	if (early_workers.pid[i] == pid) {
+	    early_workers.pid[i] = early_workers.pid[--early_workers.cur];
+	    return 1;
+	}
+    return 0;
+}
+
 static void periodics(struct spawnd_context *ctx, int cur __attribute__((unused)))
 {
     pid_t deadpid = -1;
@@ -57,6 +86,7 @@ static void periodics(struct spawnd_context *ctx, int cur __attribute__((unused)
 
     while (0 < (deadpid = waitpid(-1, &status, WNOHANG))) {
 	int sig = 0;
+	int early = forget_worker(deadpid);
 
 	if (!WIFEXITED(status) && WIFSIGNALED(status))
 	    sig = WTERMSIG(status);
@@ -66,7 +96,8 @@ static void periodics(struct spawnd_context *ctx, int cur __attribute__((unused)
 	if (sig)
 	    logmsg("child (pid %u) terminated abnormally (signal %d)", (u_int) deadpid, sig);
 	else {
-	    if (WEXITSTATUS(status) == EX_CONFIG && !spawnd_data.config_read) {	// no worker read this configuration: the start fails
+	    // a worker of this image before the first SCM_MAX: the start fails; a worker of an earlier image does not count
+	    if (WEXITSTATUS(status) == EX_CONFIG && early && !spawnd_data.config_read) {
 		logmsg("child (pid %u) terminated with to a configuration error, terminating too.", (u_int) deadpid);
 		exit(EX_CONFIG);
 	    }
@@ -887,6 +918,7 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
 #endif
 	;
     logopen();
+    signal(SIGCHLD, SIG_DFL);	// an ignored SIGCHLD of the caller: the kernel would reap the workers, not periodics()
 
     get_exec_path(&spawnd_data.child_path, argv[0]);
     spawnd_data.overload = S_queue;

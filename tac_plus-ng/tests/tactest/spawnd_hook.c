@@ -1,4 +1,5 @@
-/* LD_PRELOAD for spawnd: holds or fails connect() of a UDP reply socket (bound before connect()), holds sendmsg(), or fails sendto().
+/* LD_PRELOAD for spawnd: holds or fails connect() of a UDP reply socket (bound before connect()), holds sendmsg(),
+ * fails sendto(), or holds the reap of the workers.
  *
  * TACTEST_SPAWND_HOOK names a directory. The test creates one of these files in it:
  *   pause-before, pause-after: the next such connect() creates "paused" before (or after) the connect and waits up
@@ -67,6 +68,9 @@
  *   fail-read-count: while it exists, read() of a cache file "xx/<32 hex digits>" fails with EIO
  *   fail-read-count-once: the next read() of such a file fails with EIO
  *   go-on-lock-busy: the next lock request that fails because another process holds the lock creates "go"
+ *   hold-waitpid: while it exists and holds the pid of the process, waitpid(-1, ..., WNOHANG) returns 0, as with no child
+ *       that ended (the children stay zombies); a held call creates "waitpid-held". A blocking waitpid() and
+ *       the other processes (the workers) are not affected.
  * Without a file of the test, a lock request (F_SETLK, F_OFD_SETLK) that fails because another process holds the lock
  * writes the pid to "lock-busy"; the next write lock of that process on the same byte writes the pid to
  * "lock-after-busy".
@@ -85,6 +89,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -236,12 +241,14 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 // write() runs in signal handlers (catchterm() of spawnd): resolve and format before, and keep that path async-signal-safe
 static ssize_t (*real_write)(int, const void *, size_t);
 static int (*real_close)(int);
+static pid_t (*real_waitpid)(pid_t, int *, int);
 static char write_dir[4000], offset_path[4096], close_path[4096], at_path[4096], realtime_path[4096];
 
 __attribute__((constructor)) static void write_hook_init(void)
 {
     real_write = (ssize_t (*)(int, const void *, size_t)) dlsym(RTLD_NEXT, "write");
     real_close = (int (*)(int)) dlsym(RTLD_NEXT, "close");
+    real_waitpid = (pid_t (*)(pid_t, int *, int)) dlsym(RTLD_NEXT, "waitpid");
     const char *dir = getenv("TACTEST_SPAWND_HOOK");
     if (dir && strlen(dir) < sizeof(write_dir)) {
 	strcpy(write_dir, dir);
@@ -975,3 +982,39 @@ ssize_t __read_chk(int fd, void *buf, size_t len, size_t size)
     return read_fails(fd) ? -1 : real(fd, buf, len, size);
 }
 #endif
+
+// Raw system calls only, as in clock_gettime(): a worker can reap its children in a signal handler; never blocks
+pid_t waitpid(pid_t pid, int *status, int options)
+{
+    if (!real_waitpid)		// a call before the constructor ran
+	write_hook_init();
+    if (!real_waitpid) {
+	errno = ENOSYS;
+	return -1;
+    }
+    if (pid == -1 && (options & WNOHANG) && *write_dir) {
+	int e = errno;
+	char path[4096], text[32];
+	strcpy(path, write_dir);
+	strcat(path, "/hold-waitpid");
+	long fd = syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd > -1) {
+	    long n = syscall(SYS_read, fd, text, sizeof(text));
+	    syscall(SYS_close, fd);
+	    long held = 0;
+	    for (long i = 0; i < n && text[i] >= '0' && text[i] <= '9'; i++)
+		held = held * 10 + text[i] - '0';
+	    if (n > 0 && held == (long) getpid()) {
+		strcpy(path, write_dir);
+		strcat(path, "/waitpid-held");
+		fd = syscall(SYS_openat, AT_FDCWD, path, O_CREAT | O_EXCL | O_WRONLY | O_NONBLOCK | O_CLOEXEC, 0600);
+		if (fd > -1)
+		    syscall(SYS_close, fd);
+		errno = e;
+		return 0;
+	    }
+	}
+	errno = e;
+    }
+    return real_waitpid(pid, status, options);
+}
