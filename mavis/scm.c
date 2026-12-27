@@ -88,7 +88,7 @@ static int is_full(void)
     return errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS;
 }
 
-// 0: all sent, or the socket is full. -1: spawnd is gone.
+// 0: all sent, or the socket is full. -1: another error.
 static int send_waiting(void)
 {
     // spawnd drops all users of a worker at SCM_DYING: the SCM_DONE count is then of no use
@@ -113,14 +113,42 @@ void scm_spawnd_closed(void)
     waiting.closed = 1;
 }
 
+// After a send error other than a full socket. spawnd gone: nothing waits. Else the counts of spawnd for this worker
+// can be wrong: SCM_DYING waits, and drops them.
+static void send_error(void)
+{
+    if (errno == ECONNREFUSED || errno == ECONNRESET || errno == EPIPE || errno == ENOTCONN)
+	forget_waiting();
+    else
+	waiting.dying = 1;
+}
+
 static void retry_waiting(void *key, int cur __attribute__((unused)))
 {
-    if (waiting.sock < 0 || send_waiting() || !(waiting.done || waiting.dying)) {
+    if (waiting.sock > -1 && send_waiting())
+	send_error();		// scm_send_keepalive() then retires the worker
+    if (waiting.sock < 0 || !(waiting.done || waiting.dying)) {
 	forget_waiting();
 	io_sched_pop(common_data.io, key);
 	waiting.scheduled = 0;
     } else
 	io_sched_renew_proc(common_data.io, key, (void *) retry_waiting);
+}
+
+static void schedule_waiting(void)
+{
+    if ((waiting.done || waiting.dying) && !waiting.scheduled) {
+	io_sched_add(common_data.io, &waiting, (void *) retry_waiting, RETRY_SECONDS, 0);
+	waiting.scheduled = 1;
+    }
+}
+
+static int send_failed(int sock)
+{
+    waiting.sock = sock;
+    send_error();
+    schedule_waiting();
+    return -1;
 }
 
 static int send_counted(int sock, int done, int dying)
@@ -132,23 +160,18 @@ static int send_counted(int sock, int done, int dying)
     waiting.sock = sock;
     waiting.done += done;
     waiting.dying |= dying;
-    if (send_waiting()) {
-	forget_waiting();
-	return -1;
-    }
-    if ((waiting.done || waiting.dying) && !waiting.scheduled) {
-	io_sched_add(common_data.io, &waiting, (void *) retry_waiting, RETRY_SECONDS, 0);
-	waiting.scheduled = 1;
-    }
+    if (send_waiting())
+	return send_failed(sock);
+    schedule_waiting();
     return 0;
 }
 
 int scm_send_keepalive(int sock)
 {
-    if (waiting.closed)
+    if (waiting.closed || waiting.dying || waiting.dying_sent)	// SCM_DYING after an error of retry_waiting()
 	return -1;
     struct scm_data sd = {.type = SCM_KEEPALIVE };
-    return (common_data.scm_send_msg(sock, &sd, -1) && !is_full()) ? -1 : 0;
+    return (common_data.scm_send_msg(sock, &sd, -1) && !is_full()) ? send_failed(sock) : 0;
 }
 
 int scm_send_done(int sock)
@@ -165,10 +188,8 @@ int scm_send_after_waiting(int sock, struct scm_data *sd)
 {
     if (waiting.closed || waiting.dying || waiting.dying_sent)
 	return 1;
-    if (waiting.done && send_waiting()) {
-	forget_waiting();
-	return -1;
-    }
+    if (waiting.done && send_waiting())
+	return send_failed(sock);
     if (waiting.done)
 	return 1;
     if (common_data.scm_send_msg(sock, sd, -1))

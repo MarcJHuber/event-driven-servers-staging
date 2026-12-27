@@ -2321,6 +2321,91 @@ class SingleProcessUserLimit(DaemonTestCase):
         self.assertEqual(self.connect(daemon=d, timeout=5.0).pap("alice", "alicepw").status_name, "PASS")
 
 
+@unittest.skipUnless(LINUX, "processes are found through /proc")
+class SendErrorRetiresTheWorker(DaemonTestCase):
+    """A send to spawnd that fails with an error other than a full socket: the worker retires with SCM_DYING.
+
+    The count of spawnd for the worker was then wrong. After a temporary error, the SCM_DONE count that waited was
+    lost and the worker did not retire; after a failed SCM_DONE or SCM_KEEPALIVE, the worker retired, but sent no
+    SCM_DYING, so spawnd counted its users until it exited.
+    """
+
+    def start(self, hook):
+        d = hook.start_daemon(POLICY, check=False, spawnd="\tspawn { instances min = 1 instances max = 1 }\n")
+        (worker,) = d.workers()
+        d.baseline = None
+        conns = [socket.create_connection(d.addr) for _ in range(2)]
+        for c in conns:
+            self.addCleanup(c.close)
+        wait_for(self, lambda: d.users() == 2 and d.users(worker) == 2, "spawnd or the worker does not count 2 users")
+        return d, worker, conns
+
+    def sent(self, hook, name, worker):
+        wait_for(self, lambda: os.path.exists(hook.path(name)), "no %s" % name)
+        with open(hook.path(name)) as f:
+            self.assertEqual(f.read(), str(worker), "%s of another process" % name)
+
+    def retired(self, d, worker, conn):
+        """spawnd counts no user of the worker (SCM_DYING); the worker retires, exits when idle, and a new one serves."""
+        wait_for(self, lambda: d.users() == 0, "spawnd still counts the users of the worker", 5)
+        wait_for(self, lambda: b"dying when idle" in process_title(worker), "the worker did not retire", 5)
+        conn.close()
+        wait_for(self, lambda: not alive(worker), "the retired worker did not exit when idle", 5)
+        with self.connect(daemon=d, timeout=5.0) as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+
+    def test_error_after_a_full_socket(self):
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        d, worker, conns = self.start(hook)
+        hook.arm("full-send-%d" % SCM_DONE)
+        conns[1].close()
+        self.sent(hook, "full-sent-%d" % SCM_DONE, worker)
+        hook.arm("nomem-send-%d" % SCM_DONE)
+        os.unlink(hook.path("full-send-%d" % SCM_DONE))  # full-send-N comes first in the hook
+        self.sent(hook, "nomem-sent-%d" % SCM_DONE, worker)  # retry_waiting()
+        os.unlink(hook.path("nomem-send-%d" % SCM_DONE))
+        self.retired(d, worker, conns[0])
+
+    def test_failed_done(self):
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        d, worker, conns = self.start(hook)
+        hook.arm("nomem-send-%d" % SCM_DONE)
+        conns[1].close()
+        self.sent(hook, "nomem-sent-%d" % SCM_DONE, worker)
+        os.unlink(hook.path("nomem-send-%d" % SCM_DONE))
+        self.retired(d, worker, conns[0])
+
+    def test_no_retry_after_the_end_of_spawnd(self):
+        """EPIPE, as after the end of spawnd: no SCM_DYING waits (each retry would fail, and log a line)."""
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        d, worker, conns = self.start(hook)
+        hook.arm("fail-send-%d" % SCM_DONE)
+        hook.arm("fail-send-%d" % SCM_DYING)
+        conns[1].close()
+        self.sent(hook, "fail-sent-%d" % SCM_DONE, worker)
+        wait_for(self, lambda: b"dying when idle" in process_title(worker), "the worker did not retire", 5)
+        select.select([], [], [], 2.5)  # more than two retries
+        self.assertFalse(os.path.exists(hook.path("fail-sent-%d" % SCM_DYING)), "the worker tried to send SCM_DYING")
+        os.unlink(hook.path("fail-send-%d" % SCM_DONE))
+        os.unlink(hook.path("fail-send-%d" % SCM_DYING))
+        conns[0].close()
+        wait_for(self, lambda: not alive(worker), "the retired worker did not exit when idle", 5)
+
+    def test_failed_keepalive(self):
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        d, worker, conns = self.start(hook)
+        conns[1].close()
+        wait_for(self, lambda: d.users() == 1, "spawnd still counts the user that ended")
+        hook.arm("nomem-send-%d" % SCM_KEEPALIVE)
+        self.sent(hook, "nomem-sent-%d" % SCM_KEEPALIVE, worker)  # each "cleanup interval" (2 s)
+        os.unlink(hook.path("nomem-send-%d" % SCM_KEEPALIVE))
+        self.retired(d, worker, conns[0])
+
+
 # LD_PRELOAD: each fork() in the parent appends a byte to the file FORK_LOG
 FORK_LOG = r"""
 #define _GNU_SOURCE
