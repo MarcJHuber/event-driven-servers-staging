@@ -343,6 +343,20 @@ void dump_hex_mschap(u_char *data, size_t data_len, char **buf)
 static void set_tls_data(av_ctx *avc, struct tls_data *tls_data);
 #endif
 
+// 65507 bytes (one UDP datagram over IPv4), less 8 bytes of blowfish padding and 28 bytes of the SERIAL from mavis_send()
+#define MAVIS_REQUEST_MAX 65471
+
+// a request with certificate data that does not fit gets no module, as when no module sends it (MAVIS_IGNORE)
+static int mavis_send_fitting(mavis_ctx *mcx, av_ctx **avc, tac_session *session, const char *what, const char *name)
+{
+    size_t len = av_array_to_char_len(*avc);
+    if (av_get(*avc, AV_A_CERTDATA) && len > MAVIS_REQUEST_MAX) {
+	report(session, LOG_INFO, ~0, "MAVIS request for %s %s too long (%zu bytes)", what, name, len);
+	return MAVIS_IGNORE;
+    }
+    return mavis_send(mcx, avc);
+}
+
 void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *const type, enum pw_ix pw_ix)
 {
     mavis_ctx *mcx = NULL;
@@ -490,7 +504,7 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
     session->eval_log_raw = 0;
 
     dump_av_pairs(session, avc, ">>> sent user");
-    int result = mavis_send(mcx, &avc);
+    int result = mavis_send_fitting(mcx, &avc, session, "user", session->username.txt);
     // MAVIS_IGNORE: no module sent the request, so no answer comes
     if (result == MAVIS_IGNORE) {
 	// no answer, so no permit: also not from a password in the cache
@@ -1136,7 +1150,7 @@ void mavis_ctx_lookup(struct context *ctx, void (*f)(struct context *), const ch
 #endif
 
     dump_av_pairs(&session, avc, ">>> sent host");
-    int result = mavis_send(mcx, &avc);
+    int result = mavis_send_fitting(mcx, &avc, &session, "host", ctx->device_addr_ascii.txt);
     // MAVIS_IGNORE: no module sent the request, so no answer comes; the device is refused
     if (result == MAVIS_IGNORE) {
 	ctx->mavis_result = S_deny;

@@ -6178,6 +6178,50 @@ class EapTlsCrlBackendErrorStartsFallback(EapTlsTestCase):
         self.assertEqual(self.connect().pap("rescue", "rescuepw").status_name, "PASS")
 
 
+def chain_file(ca, crt, copies):
+    """A certificate file with crt and copies of the root certificate: the client sends them all as its chain."""
+    path = crt[:-len(".crt")] + "-chain%d.crt" % copies
+    with open(path, "w") as f, open(crt) as c, open(ca.cert) as r:
+        f.write(c.read() + r.read() * copies)
+    return path
+
+
+class EapTlsCrlBackendChain(EapTlsTestCase):
+    """crl backend = mavis: the CERTDATA chain field of an EAP-TLS login, and a chain too long for a request."""
+
+    POLICY = (EAP_CRL_POLICY + "\tauthentication fallback = permit\n"
+              "\tuser rescue {\n\t\tfallback-only\n\t\tpassword pap = clear rescuepw\n\t\tprofile = eap-profile\n\t}\n")
+
+    def login(self, copies):
+        stub = Stub(self.daemon)
+        stub.set(result={"CRL": "ACK"})
+        before = len(stub.requests())
+        crt, key = self.ca.issue("chain-user", "/CN=cert-user")
+        _, reply = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user",
+                              cert=(chain_file(self.ca, crt, copies), key)).handshake_reply()
+        return reply.code_name, stub.requests()[before:]
+
+    def test_chain_lines_stay_in_one_field(self):
+        reply, reqs = self.login(1)
+        self.assertEqual(reply, "Access-Accept")
+        self.assertEqual([r["type"] for r in reqs], ["CRL"])
+        certdata = reqs[0]["certdata"]
+        self.assertEqual(certdata.count("-----BEGIN CERTIFICATE-----"), 2)
+        self.assertIn("sha256=", certdata.split('chain="', 1)[1])  # the fields after the chain are still there
+
+    def test_chain_longer_than_half_the_buffer_passes(self):
+        reply, reqs = self.login(70)  # about 43000 bytes of CERTDATA: the request fits one MAVIS datagram
+        self.assertEqual(reply, "Access-Accept")
+        self.assertEqual([r["type"] for r in reqs], ["CRL"])
+        self.assertGreater(len(reqs[0]["certdata"]), 32767)
+
+    def test_chain_too_long_for_a_request_is_rejected(self):
+        reply, reqs = self.login(120)
+        self.assertEqual(reply, "Access-Reject")
+        self.assertEqual(reqs, [])
+        self.assertEqual(self.connect().pap("rescue", "rescuepw").status_name, "FAIL")
+
+
 class EapTlsCrlBackendNoModule(EapTlsTestCase):
     """crl backend = mavis without a MAVIS module: no answer approves the certificate."""
 

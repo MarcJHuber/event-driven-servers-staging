@@ -2197,7 +2197,7 @@ enable user acl = custom_enable_acl</screen>
                     <entry>The daemon refuses the connection or rejects the login.</entry>
                   </row>
                   <row>
-                    <entry>No answer: a timeout of a remote module, no MAVIS module, a user name that <literal>mavis user filter</literal> does not permit</entry>
+                    <entry>No answer: a timeout of a remote module, no MAVIS module, a user name that <literal>mavis user filter</literal> does not permit, a request that is too long (see below)</entry>
                     <entry>The daemon refuses the connection or rejects the login.</entry>
                   </row>
                   <row>
@@ -2207,6 +2207,7 @@ enable user acl = custom_enable_acl</screen>
                 </tbody>
               </tgroup>
             </informaltable>
+            <para>The daemon sends no MAVIS request that has certificate data and is longer than 65471 bytes (for example, with a long certificate chain), also without <literal>crl backend = mavis</literal>. It refuses the connection or rejects the login.</para>
             <para>The answer to a <literal>CRL</literal> request does not change the device or the user. After a <literal>CRL</literal> request that did not let the certificate pass, the daemon sends no other request for this login.</para>
             <para>An <literal>ERROR</literal> answer to the <literal>CRL</literal> request starts the fallback period, as an <literal>ERROR</literal> answer to a MAVIS request for a user does (see <literal>authentication fallback</literal>). An <literal>ERROR</literal> answer to the <literal>HOST</literal> request of a device does not start the fallback period.</para>
             <para>The module <literal>mavis_tacplus-ng_crl.pl</literal> answers <literal>CRL</literal> requests. It looks for the files that <literal>mavis_tacplus-ng_crl.pl --update</literal> makes (see <literal>tls crl-dir</literal>). The module reads three fields of the certificate data: <literal>issueraki</literal> (the authority key identifier), <literal>issuer</literal> (the issuer name) and <literal>serial</literal> (the serial number). The module finds the file of a certificate with the <literal>issueraki</literal> and <literal>serial</literal> fields. The module answers <literal>FAIL</literal> for a revoked certificate. It also answers <literal>FAIL</literal> when it cannot check the certificate: the directory does not exist, or the module cannot search it or an <emphasis>aki</emphasis> directory in it. Thus, run the update once before the module gets requests: the update makes the directory. The update makes an <emphasis>aki</emphasis> directory for each CRL. A certificate of an issuer without an <emphasis>aki</emphasis> directory passes, as for <literal>tls crl-dir</literal>: give the module the CRL of each CA that issues client certificates. It also answers <literal>FAIL</literal> for certificate data that does not identify one certificate:</para>

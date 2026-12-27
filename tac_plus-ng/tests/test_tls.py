@@ -61,7 +61,7 @@ from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, cpu_seconds, f
                      needs_udp_diag, needs_wchan, radius, sample, syslog_outside, tacacs, tls, udp_diag_missing, wchan)
 from tactest.daemon import (alive, binary, candidate_ports, free_udp_port, parse_only, proc_stat, process_title, sigstop,
                             spawnd_queue, udp_sockets, unix_diag_missing)
-from test_eap import CRL_PL_MODULE, CrlPerlModuleBasedir, crl_perl_missing, revoke
+from test_eap import CRL_PL_MODULE, CrlPerlModuleBasedir, chain_file, crl_perl_missing, revoke
 from test_process import DoneMessagesWaitForSpawnd, resume
 
 TACTEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest")
@@ -6873,6 +6873,39 @@ class TlsCrlBackendErrorStartsFallbackMavisDevice(TlsCrlBackendErrorStartsFallba
 
     DEVICES = DEVICES.replace('welcome banner = "certnas\\n"', 'welcome banner = "certnas\\n"\n\t\tmavis backend = yes')
     LOOKUP = {"HOST": "ACK"}  # noqa: RUF012
+
+
+class TlsCrlBackendLongChain(TlsTestCase):
+    """crl backend = mavis: a device chain too long for a MAVIS request is refused without a request."""
+
+    LISTEN = {"tls": "tls = yes"}  # noqa: RUF012
+    FALLBACK = "\tauthentication fallback = permit\n\tuser rescue {\n\t\tfallback-only\n\t\tpassword pap = clear rescuepw\n\t}\n"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.BODY = Stub.module(childs=(1, 1)) + TLS_REALM + "\tcrl backend = mavis\n" + cls.FALLBACK + DEVICES + policy()
+        super().setUpClass()
+
+    def test_chain_longer_than_half_the_buffer_passes(self):
+        stub = Stub(self.daemon)
+        stub.set(result={"CRL": "ACK"})
+        before = len(stub.requests())
+        crt, key = self.certs["certnas"]
+        self.certs["halfchain"] = (chain_file(self.ca, crt, 70), key)
+        self.assertTrue(self.connect_tls(client="halfchain").pap("alice", "alicepw").ok)
+        reqs = stub.requests()[before:]
+        self.assertEqual([r["type"] for r in reqs], ["CRL"])
+        self.assertGreater(len(reqs[0]["certdata"]), 32767)
+
+    def test_long_chain_is_refused(self):
+        stub = Stub(self.daemon)
+        stub.set(result={"CRL": "ACK"})
+        crt, key = self.certs["certnas"]
+        self.certs["longchain"] = (chain_file(self.ca, crt, 120), key)
+        before = len(stub.requests())
+        self.assertRefused(lambda: self.connect_tls(client="longchain"))
+        self.assertEqual(stub.requests()[before:], [])
+        self.assertEqual(self.connect().pap("rescue", "rescuepw").status_name, "FAIL")
 
 
 class TlsCrlBackendNoModule(TlsTestCase):
