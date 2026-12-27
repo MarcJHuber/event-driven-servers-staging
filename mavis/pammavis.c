@@ -198,11 +198,15 @@ int main(int argc, char **argv)
 		char gids_buf[2048];
 		int res = check_auth(user, pass, 0, &pamerr);
 		struct passwd *pw;
-		// the group list before the password change, so that a FAIL leaves the password as it is
-		if ((res == PAM_SUCCESS || res == PAM_AUTHTOK_EXPIRED) && tact_chpw && pass_new && (pw = getpwnam(user))
-		    && !(gids = groups_getlist(pw->pw_name, pw->pw_gid, gids_buf, sizeof(gids_buf)))) {
-		    pamerr = GROUPS_INCOMPLETE;
-		    res = PAM_AUTH_ERR;
+		// the passwd entry and the group list before the password change, so that a FAIL leaves the password as it is
+		if ((res == PAM_SUCCESS || res == PAM_AUTHTOK_EXPIRED) && tact_chpw && pass_new) {
+		    if (!(pw = getpwnam(user))) {
+			pamerr = "passwd entry changed";
+			res = PAM_AUTH_ERR;
+		    } else if (!(gids = groups_getlist(pw->pw_name, pw->pw_gid, gids_buf, sizeof(gids_buf)))) {
+			pamerr = GROUPS_INCOMPLETE;
+			res = PAM_AUTH_ERR;
+		    }
 		}
 		if ((res == PAM_SUCCESS || res == PAM_AUTHTOK_EXPIRED) && tact_chpw && pass_new) {
 		    free(pass);

@@ -112,6 +112,60 @@ int getgrouplist(const char *user, gid_t group, gid_t *groups, int *ngroups)
 }
 """
 
+# LD_PRELOAD: only the first passwd lookup of the process finds the user
+GETPWNAM_ONCE = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <pwd.h>
+#include <stddef.h>
+
+static int calls;
+
+struct passwd *getpwnam(const char *name)
+{
+    struct passwd *(*real)(const char *) = (struct passwd *(*)(const char *)) dlsym(RTLD_NEXT, "getpwnam");
+    if (calls++) {
+        errno = 0;
+        return NULL;
+    }
+    return real(name);
+}
+
+int getpwnam_r(const char *name, struct passwd *pwd, char *buf, size_t len, struct passwd **result)
+{
+    int (*real)(const char *, struct passwd *, char *, size_t, struct passwd **) =
+        (int (*)(const char *, struct passwd *, char *, size_t, struct passwd **)) dlsym(RTLD_NEXT, "getpwnam_r");
+    if (calls++) {
+        *result = NULL;
+        return 0;
+    }
+    return real(name, pwd, buf, len, result);
+}
+"""
+
+
+def compile_library(test, tmp, name, source, *libs):
+    """Build source into tmp/name (a shared library); skips without a C compiler."""
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if not cc:
+        test.skipTest("no C compiler for the test library")
+    lib = os.path.join(tmp, name)
+    with open(lib[:-3] + ".c", "w") as f:
+        f.write(source)
+    p = subprocess.run([cc, "-shared", "-fPIC", "-o", lib, lib[:-3] + ".c", *libs], timeout=120,
+                       stdin=subprocess.DEVNULL, capture_output=True, check=False)
+    test.assertEqual(p.returncode, 0, p.stderr.decode(errors="replace"))
+    return lib
+
+
+def preload_env(lib, **values):
+    """sanitizer_env() with lib in LD_PRELOAD and the values."""
+    env = sanitizer_env()
+    env.update(LD_PRELOAD=lib, **values,      # a gcc build: the wrapper comes before libasan
+               ASAN_OPTIONS=":".join(filter(None, (env.get("ASAN_OPTIONS"), "verify_asan_link_order=0"))))
+    return env
+
 
 class Namespace(unittest.TestCase):
     patterns = ()
@@ -328,21 +382,21 @@ class LegacyRequests(unittest.TestCase):
                     self.assertEqual((result, pairs.get("17"), verdict), ("NAK", "group list incomplete", "=0"))
                     self.assertFalse(os.path.exists(CHANGED_OK), "PAM changed the password")
 
+    def test_no_password_change_when_the_passwd_entry_goes(self):
+        """CHPW: pammavis does not change the password when the passwd entry is gone after PAM accepted the old one."""
+        tmp = tempfile.mkdtemp(prefix="tactest-getpwnam-")
+        self.addCleanup(shutil.rmtree, tmp)
+        env = preload_env(compile_library(self, tmp, "getpwnam_once.so", GETPWNAM_ONCE, "-ldl"))
+        result, pairs, verdict = self.answer("49 CHPW\n8 old\n50 new\n", "NFD", env=env)
+        self.assertFalse(os.path.exists(CHANGED_OK), "PAM changed the password")
+        self.assertEqual((result, pairs.get("17"), verdict), ("NAK", "passwd entry changed", "=0"))
+        self.assertNotIn("24", pairs)
+
     def test_group_lookup_error(self):
         """The PAM back-ends answer FAIL when getgrouplist() fails."""
-        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-        if not cc:
-            self.skipTest("no C compiler for the LD_PRELOAD wrapper")
         tmp = tempfile.mkdtemp(prefix="tactest-getgrouplist-")
         self.addCleanup(shutil.rmtree, tmp)
-        lib = os.path.join(tmp, "failing_getgrouplist.so")
-        with open(lib[:-3] + ".c", "w") as f:
-            f.write(FAILING_GETGROUPLIST)
-        subprocess.run([cc, "-shared", "-fPIC", "-o", lib, lib[:-3] + ".c"], check=True, timeout=120,
-                       stdin=subprocess.DEVNULL, capture_output=True)
-        env = sanitizer_env()
-        env.update(LD_PRELOAD=lib,      # a gcc build: the wrapper comes before libasan
-                   ASAN_OPTIONS=":".join(filter(None, (env.get("ASAN_OPTIONS"), "verify_asan_link_order=0"))))
+        env = preload_env(compile_library(self, tmp, "failing_getgrouplist.so", FAILING_GETGROUPLIST))
         for backend in (PAMMAVIS_LEGACY, PAMMAVIS):
             if os.path.exists(backend):
                 with self.subTest(os.path.basename(backend)):
