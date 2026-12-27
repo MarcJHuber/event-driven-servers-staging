@@ -356,7 +356,7 @@ static int udp_idle(struct context *ctx)
 static void periodics_ctx(struct context *ctx, int cur __attribute__((unused)))
 {
     if (ctx->dtls_pending) {	// DTLS_PENDING_SECONDS after the last event, no ClientHello with the cookie
-	if (ctx->mavis_pending && !die_when_idle) {	// no time limit for the device lookup, as for other contexts; a full table ends the oldest
+	if (ctx->mavis_pending && !die_when_idle) {	// no time limit for the device lookup: a full table ends the oldest
 	    io_sched_renew_proc(ctx->io, ctx, (void *) periodics_ctx);
 	    return;
 	}
@@ -393,7 +393,7 @@ static void periodics_ctx(struct context *ctx, int cur __attribute__((unused)))
 
     if (ctx->udp_drain && !ctx->out && !ctx->delayed && !RB_first(ctx->sessions) && ctx->eap_hold_until < io_now.tv_sec)	// the last session expired
 	cleanup(ctx, ctx->sock);
-    else if ((ctx->host->cleanup_when_idle == TRISTATE_YES) && !ctx->out && !ctx->delayed &&
+    else if ((ctx->host->cleanup_when_idle == TRISTATE_YES) && !ctx->out && !ctx->delayed && !ctx->mavis_pending &&	// not while the device lookup waits
 	!RB_first(ctx->sessions) && !RB_first(ctx->shellctxcache) &&
 	ctx->eap_hold_until < io_now.tv_sec)
 	cleanup(ctx, ctx->sock);
@@ -2354,6 +2354,8 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 	return;
     }
 
+    if (!ctx->dtls_pending)	// the connection timeouts apply while the device lookup waits
+	io_sched_add(ctx->io, ctx, (void *) periodics_ctx, 60, 0);
     complete_host_mavis(ctx);
 }
 

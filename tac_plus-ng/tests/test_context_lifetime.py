@@ -1,15 +1,17 @@
 """The end of a context.
 
 A RADIUS client sends its requests in one UDP context. "single-connection may-close = yes" ends the context when it
-is unused: not while a request of the context waits for MAVIS.
+is unused: not while a request of the context waits for MAVIS. A context that waits for its MAVIS device lookup has
+a timer, so the connection timeout ends it when the back-end does not answer.
 """
-
+import os
+import socket
 import time
 import unittest
 
-from tactest import DaemonTestCase, Stub, needs_loopback_net, radius
+from tactest import LINUX, DaemonTestCase, Stub, needs_loopback_net, radius
 from test_radius import DICTIONARY, NAS, SECRET
-from test_radius_udp_queue import access_request, replies, udp_client
+from test_radius_udp_queue import SpawndHook, access_request, replies, udp_client
 
 
 def wait_for(condition, timeout):
@@ -65,6 +67,74 @@ class MayCloseWhileARequestWaitsForMavis(DaemonTestCase):
         self.assertEqual(replies(s, 1, 5.0), {2})
         stub.release(1)
         self.assertEqual(replies(s, 1, 5.0), {1}, d.stderr_tail())
+
+
+@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+@needs_loopback_net
+class DeviceLookupWithoutAnswer(DaemonTestCase):
+    """A new context that waits for its MAVIS device lookup had no timer: periodics_ctx() came after the answer.
+
+    A lookup that the back-end never answered kept the context and its connection. The hook sets the clock of the
+    daemon; a new connection wakes the worker, which then runs its timers.
+    """
+
+    CONFIG = None
+
+    def start(self, device):
+        self.hook = SpawndHook(self)
+        d = self.hook.start_daemon(Stub.module(childs=(1, 1)) + f"""
+	ruleset {{ rule {{ script {{ permit }} }} }}
+	device mavisnas {{
+		address = {NAS}
+		key = tactest
+		mavis backend = yes
+{device}	}}
+""")
+        at = self.hook.path("realtime-at")
+        self.addCleanup(lambda: os.path.exists(at) and os.unlink(at))
+        self.stub = Stub(d)
+        self.stub.set(hosts={NAS: "{ }"}, hold=1)
+        self.addCleanup(self.stub.release, 100)
+        self.waiting = self.connection(d)
+        self.assertTrue(wait_for(lambda: self.stub.count("HOST") == 1, 5.0), self.stub.requests())
+        self.start_time = time.time()
+        return d
+
+    def connection(self, d):
+        s = socket.create_connection((d.address, d.port), source_address=(NAS, 0))
+        self.addCleanup(s.close)
+        return s
+
+    def after(self, d, seconds):
+        """Set the clock of the daemon to seconds after the start of the lookup, and wake the worker."""
+        at = self.hook.path("realtime-at")
+        with open(at + ".new", "w") as f:
+            f.write(str(int((self.start_time + seconds) * 1e6)))
+        os.replace(at + ".new", at)
+        self.connection(d)
+
+    def closed(self, timeout):
+        """True if the daemon closed the connection that waits for the lookup within timeout, False if it stays."""
+        self.waiting.settimeout(timeout)
+        try:
+            return self.waiting.recv(1) == b""
+        except ConnectionResetError:
+            return True
+        except TimeoutError:
+            return False
+
+    def test_connection_timeout_ends_the_context(self):
+        d = self.start("\t\tconnection timeout = 10\n")
+        self.after(d, 120)      # two periods of periodics_ctx() and more than the connection timeout
+        self.assertTrue(self.closed(10), "the context that waits for its device lookup stays")
+
+    def test_may_close_waits_for_the_lookup(self):
+        """"single-connection may-close = yes" does not end a context while its device lookup waits."""
+        d = self.start("\t\tsingle-connection may-close = yes\n")
+        self.after(d, 65)       # one period of periodics_ctx(), less than the connection timeout (600 s)
+        self.assertFalse(self.closed(2), "may-close ended the context during its device lookup")
+        self.after(d, 700)
+        self.assertTrue(self.closed(10), "the context that waits for its device lookup stays")
 
 
 if __name__ == "__main__":
