@@ -76,6 +76,8 @@ void spawnd_udp_return(struct scm_data_udpreturn *);
 void spawnd_resume_listeners(void);
 // The title, and at the limit of users the listeners stop: also for a user that a worker adds (SCM_UDPUSER).
 void spawnd_users_limit(void);
+// Single process: the daemon retires (SCM_DYING). The listeners close, and stay closed.
+void spawnd_close_listeners(void);
 
 int scm_send_msg(int, struct scm_data *, int);
 // SCM_DONE (one user ended) and SCM_DYING. When the socket is full, they wait and a timer sends them. 0: sent or waiting.

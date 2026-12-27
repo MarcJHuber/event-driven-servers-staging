@@ -76,6 +76,7 @@ struct spawnd_data {
     int pidfile_lock;
     int listeners_max;
     int listeners_inactive;
+    int listeners_closed;	// single process: the daemon retires, and the listeners do not open again
     enum token overload;
     char *overload_hint;
     struct spawnd_context **listener_arr;

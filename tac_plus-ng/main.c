@@ -696,6 +696,9 @@ static void catchhup(int i __attribute__((unused)))
     if (ctx_spawnd) {
 	scm_send_dying(ctx_spawnd->sock);	// spawnd drops this worker and its users
 	retire_spawnd();
+    } else if (common_data.singleprocess) {	// spawnd in this process closes its listeners
+	struct scm_data sd = {.type = SCM_DYING };
+	common_data.scm_send_msg(-1, &sd, -1);
     }
     die_when_idle = -1;
     report(NULL, LOG_INFO, ~0, "SIGHUP: No longer accepting new connections.");

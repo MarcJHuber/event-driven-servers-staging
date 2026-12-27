@@ -1,15 +1,17 @@
 """Signal handlers: the daemons do the work of SIGTERM and SIGHUP in the event loop, not in the handler."""
 
+import errno
 import os
 import select
 import signal
+import socket
 import subprocess
 import threading
 import time
 import unittest
 
 from tactest import Daemon, DaemonTestCase, Syslog, config, needs_syslog, needs_wchan, program, syslog_outside, wchan
-from tactest.daemon import catches_sigterm, prefix
+from tactest.daemon import STOP_TIMEOUT, catches_sigterm, prefix
 
 TAC_PLUS = os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK)
 
@@ -19,6 +21,13 @@ POLICY = """
 		rule { script { permit } }
 	}
 """
+
+
+def wait_for(test, condition, message, timeout=10):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        test.assertLess(time.monotonic(), deadline, message)
+        select.select([], [], [], 0.02)
 
 
 def in_syslog(pid):
@@ -90,3 +99,56 @@ class SigtermWhileStarting(DaemonTestCase):
     @needs_wchan
     def test_tac_plus(self):
         self.check("", program="tac_plus", template=config.TAC_PLUS)
+
+
+def refuses(address):
+    """True if a TCP connect to address is refused: nothing listens there."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(2)
+        try:
+            s.connect(address)
+        except ConnectionRefusedError:
+            return True
+        return False
+
+
+def udp_free(address):
+    """True if this test can bind address: no UDP socket of the daemon holds it."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.bind(address)
+        except OSError as e:
+            if e.errno == errno.EADDRINUSE:
+                return False
+            raise
+        return True
+
+
+class SingleProcessStop(DaemonTestCase):
+    """SIGTERM or SIGHUP to a daemon with "single process = yes": it closes its listeners, ends the connections that
+    it has, and then exits."""
+
+    CONFIG = None
+    SPAWND = "\tsingle process = yes\n"
+
+    def check(self, signum):
+        d = self.start_daemon(POLICY, spawnd=self.SPAWND, udp=True, check=False)  # the daemon exits
+        held = self.connect(daemon=d)
+        self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+        os.kill(d.pid, signum)
+        # the daemon takes the signal in periodics(), each 2 s
+        # spawnd_close_listeners() closes one listener after the other
+        wait_for(self, lambda: refuses(d.addr) and udp_free(d.udp_addr), "a listener is still open after the signal")
+        self.assertIsNone(d.proc.poll(), "the daemon exited before its last connection ended")
+        self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS", "the held connection ended")
+        held.close()
+        try:
+            self.assertEqual(d.proc.wait(STOP_TIMEOUT), 0)
+        except subprocess.TimeoutExpired:
+            self.fail("the daemon did not exit after its last connection ended")
+
+    def test_sigterm(self):
+        self.check(signal.SIGTERM)
+
+    def test_sighup(self):
+        self.check(signal.SIGHUP)
