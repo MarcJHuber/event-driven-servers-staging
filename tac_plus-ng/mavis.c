@@ -1122,7 +1122,7 @@ void mavis_ctx_lookup(struct context *ctx, void (*f)(struct context *), const ch
     av_ctx *avc = av_new((void *) mavis_ctx_callback, (void *) ctx);
     av_set(avc, AV_A_TYPE, AV_V_TYPE_TACPLUS);
     av_set(avc, AV_A_USER, ctx->device_addr_ascii.txt);
-    av_set(avc, AV_A_TACTYPE, (char *) type);	// "HOST"
+    av_set(avc, AV_A_TACTYPE, (char *) type);	// HOST or CRL
     av_set(avc, AV_A_REALM, ctx->realm->name.txt);
 
 #if defined(WITH_SSL)
@@ -1153,7 +1153,7 @@ static void mavis_ctx_lookup_final(struct context *ctx, av_ctx *avc)
     dump_av_pairs(&session, avc, "<<< received host");
     const char *type = ctx->mavis_data->mavistype;
     int valid = (t = av_get(avc, AV_A_TYPE)) && !strcmp(t, AV_V_TYPE_TACPLUS) &&		//
-	!strcmp(type, ctx->mavis_data->mavistype) &&					//
+	(t = av_get(avc, AV_A_TACTYPE)) && !strcmp(t, type) &&				//
 	(t = av_get(avc, AV_A_USER)) && !strcmp(t, ctx->device_addr_ascii.txt) &&	//
 	(result = av_get(avc, AV_A_RESULT));
     // crl backend = mavis: only an OK answer to the CRL request approves the certificate; the answer does not change the device

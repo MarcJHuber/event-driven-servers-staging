@@ -4395,6 +4395,29 @@ class HostLookupWithoutBackendAcl(DaemonTestCase):
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
         self.assertEqual([e["result"] for e in stub.requests(type="HOST")], ["ACK"])
 
+
+@needs_loopback_net
+class HostAnswerOfAnotherType(DaemonTestCase):
+    """An OK answer to a HOST request with another TACTYPE does not permit the device."""
+
+    CONFIG = Stub.module(childs=(1, 1), script='\t\tscript out { if ($$TACTYPE == "HOST") set $$TACTYPE = "INFO" }') + PERMIT + """
+	device mavis6 {
+		address = 127.0.0.6
+		mavis backend = yes
+	}
+	user alice {
+		password pap = clear alicepw
+	}
+"""
+
+    def test_answer_of_another_type_refuses_the_device(self):
+        stub = Stub(self.daemon)
+        stub.set(hosts={"127.0.0.6": "{ key = hostkey }"})
+        with self.assertRaises((tacacs.Closed, ConnectionError)):
+            with self.daemon.connect(source="127.0.0.6", key="hostkey") as c:
+                c.pap("alice", "alicepw")
+        self.assertEqual([e["result"] for e in stub.requests(type="HOST")], ["ACK"])
+
 @needs_loopback_net
 class MavisDaclInTheSessionRealm(DaemonTestCase):
     """A MAVIS dACL goes to the session realm and leaves a static dACL of a parent realm alone."""
