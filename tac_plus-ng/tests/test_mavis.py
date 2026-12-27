@@ -7657,6 +7657,25 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         self.assertEqual(self.shell(d, "lab"), ["priv-lvl=1"], "the old answer in lab")
         self.failed(hook, "fail-rename-taint", cache, generation)
 
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_taint_file_that_no_realm_can_remove(self):
+        """Two realms with their own module share a directory: after a temporary taint file that the module of one realm
+        cannot remove, the module of the other realm makes no new temporary file in that subdirectory."""
+        cache = self.cache_dir()
+        hook = self.hook()
+        d = self.start_realms(cache, cache, hook)
+        stub = Stub(d)
+        self.must_change(d, stub)
+        hook.arm("fail-rename-taint")
+        hook.arm("fail-unlink-cache-tmp")
+        self.must_change(d, stub)
+        left = glob.glob(os.path.join(cache, "*", "*.t-*"))
+        self.assertEqual(len(left), 1, left)
+        # the module of lab writes the taint file that the module of the default realm could not write
+        stub.set(users=self.NEW)
+        self.assertEqual(self.shell(d, "lab"), ["priv-lvl=1"])
+        self.assertEqual(glob.glob(os.path.join(cache, "*", "*.t-*")), left)
+
     def test_answer_after_the_mark_is_kept(self):
         """A request that starts after the removal gets its answer kept."""
         cache = self.cache_dir()
@@ -8343,6 +8362,41 @@ class CacheDirectory(DaemonTestCase):
                 files = self.files(directory)
                 self.assertTrue(files, "no probe file")
                 self.assertEqual([f for f in files if os.path.dirname(f) != directory], [], "a cache file")
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_temporary_file_that_the_module_cannot_remove(self):
+        """The rename and the removal of a temporary file fail, as in a subdirectory with the append-only attribute:
+        the module makes no other temporary file there until the removal works again.
+
+        The module made a temporary file with a new random name for each write, and kept each of them.
+        """
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                hook = self.hook()
+                d, stub, directory, name, _ = self.cached(module, module + "-left", hook)
+                path = os.path.join(directory, name)
+                if module == "tacinfo_cache":
+                    # each login writes the file again
+                    os.unlink(path)
+                hook.arm("fail-rename-cache")
+                hook.arm("fail-unlink-cache-tmp")
+                before = stub.count()
+                for _ in range(3):
+                    with d.connect() as c:
+                        self.assertEqual(c.pap("alice", "pw" if module == "tacinfo_cache" else "wrong").status_name,
+                                         "PASS" if module == "tacinfo_cache" else "FAIL")
+                self.assertEqual(stub.count() - before, 3)
+                left = [f for f in self.files(directory) if f != path]
+                self.assertEqual(len(left), 1, left)
+                os.unlink(hook.path("fail-unlink-cache-tmp"))
+                os.unlink(hook.path("fail-rename-cache"))
+                with d.connect() as c:
+                    self.assertEqual(c.pap("alice", "pw" if module == "tacinfo_cache" else "wrong").status_name,
+                                     "PASS" if module == "tacinfo_cache" else "FAIL")
+                self.assertEqual(self.files(directory), [path])
+                if module == "tacauth_limit":
+                    with open(path, "rb") as f:
+                        self.assertTrue(f.read().startswith(b"count = 2\n"), "the write after the removal did not count")
 
     @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
     def test_failed_write_keeps_no_temporary_file(self):

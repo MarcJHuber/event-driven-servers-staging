@@ -912,9 +912,36 @@ int mavis_private_probe(char *module, char *dir, int at, char **msg)
     return 0;
 }
 
+// a temporary file that mavis_private_write() could not remove; for all modules of the process (realms can share a directory)
+struct private_left {
+    struct private_left *next;
+    dev_t dev;			// of the directory
+    ino_t ino;
+    char name[128];		// "<subdirectory>/<file>-<random>"
+};
+static struct private_left *private_left = NULL;
+
 int mavis_private_write(char *module, char *dir, int at, char *path, char *buf, size_t len, char **msg)
 {
     char tmp[128];
+    struct stat st;
+    if (fstat(at, &st)) {
+	private_msg(msg, errno, "module %s: can't use directory %s", module, dir);
+	return -1;
+    }
+    // in a subdirectory where a removal failed (for example append-only), each write would keep one more file
+    struct private_left **l = &private_left;
+    while (*l && ((*l)->dev != st.st_dev || (*l)->ino != st.st_ino || strncmp((*l)->name, path, 3)))
+	l = &(*l)->next;
+    if (*l) {
+	if (unlinkat(at, (*l)->name, 0) && errno != ENOENT) {
+	    private_msg(msg, errno, "module %s: can't remove %s/%s, no write in its subdirectory", module, dir, (*l)->name);
+	    return -1;
+	}
+	struct private_left *removed = *l;
+	*l = removed->next;
+	free(removed);
+    }
     int fd = private_tmp_open(module, dir, at, path, tmp, sizeof(tmp), msg);
     if (fd < 0)
 	return -1;
@@ -938,6 +965,15 @@ int mavis_private_write(char *module, char *dir, int at, char *path, char *buf, 
 	*msg = NULL;
 	private_msg(msg, e, "%s; module %s: can't remove %s/%s", cause, module, dir, tmp);
 	free(cause);
+	// not Xcalloc(): its logerr() would run with the ids of the module user
+	struct private_left *new = calloc(1, sizeof(struct private_left));
+	if (!new)
+	    exit(EX_OSERR);
+	new->dev = st.st_dev;
+	new->ino = st.st_ino;
+	strcpy(new->name, tmp);
+	new->next = private_left;
+	private_left = new;
     }
     return -1;
 }

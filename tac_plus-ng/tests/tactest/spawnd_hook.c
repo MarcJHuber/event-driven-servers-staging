@@ -28,6 +28,8 @@
  *       the new name to "rename-failed"
  *   fail-unlink-probe: while it exists, unlinkat() of a name of 32 characters without "/" (the write probe of a
  *       cache module) fails with EPERM, as in a directory with the append-only attribute
+ *   fail-unlink-cache-tmp: while it exists, unlinkat() of the temporary file of a cache or taint file write
+ *       ("xx/<hash>[.t]-<32 hex digits>") fails with EPERM, as in a subdirectory with the append-only attribute
  *   fail-entropy: while it exists, getentropy() fails with ENOSYS (no getrandom() in the kernel) and open() of
  *       /dev/urandom fails with ENOENT (no /dev, as in a chroot); the hook writes the pid to "entropy-failed"
  *   fail-setegid: while it exists, setegid() fails with EIO (not a missing permission: mavis_ids_switch() refuses);
@@ -367,13 +369,26 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpat
     return real(olddirfd, oldpath, newdirfd, newpath);
 }
 
+// path is the temporary file "xx/<32 hex digits>[.t]-<32 hex digits>" of a cache or taint file write
+static int cache_tmp_name(const char *path)
+{
+    const char *hex = "0123456789abcdef";
+    if (strlen(path) < 35 || strspn(path, hex) != 2 || path[2] != '/' || strspn(path + 3, hex) != 32)
+	return 0;
+    const char *rest = path + 35;
+    if (!strncmp(rest, ".t", 2))
+	rest += 2;
+    return rest[0] == '-' && strlen(rest + 1) == 32 && strspn(rest + 1, hex) == 32;
+}
+
 // the write probe of a cache module: "<32 hex digits>" in the cache directory
 int unlinkat(int dirfd, const char *path, int flags)
 {
     static int (*real)(int, const char *, int);
     if (!real)
 	real = (int (*)(int, const char *, int)) dlsym(RTLD_NEXT, "unlinkat");
-    if (strlen(path) == 32 && !strchr(path, '/') && armed("fail-unlink-probe", NULL, 0)) {
+    if ((strlen(path) == 32 && !strchr(path, '/') && armed("fail-unlink-probe", NULL, 0))
+	|| (cache_tmp_name(path) && armed("fail-unlink-cache-tmp", NULL, 0))) {
 	errno = EPERM;
 	return -1;
     }
