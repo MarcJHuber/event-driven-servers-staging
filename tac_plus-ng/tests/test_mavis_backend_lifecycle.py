@@ -5,11 +5,14 @@ Each back-end is a real Python program that the worker starts. It writes its pid
 
 import os
 import re
+import signal
+import subprocess
 import sys
 import time
 import unittest
 
-from tactest import LINUX, DaemonTestCase, Syslog, needs_syslog, syslog_outside
+from tactest import LINUX, DaemonTestCase, Syslog, needs_syslog, run_in_namespace, syslog_outside
+from tactest.daemon import STOP_TIMEOUT
 from test_mavis import BACKEND, PERMIT
 from test_mavis_backend_fds import HAS_MT
 
@@ -109,6 +112,53 @@ while True:
     os.write(1, body)
 """
 
+# external: answers each request ACK
+ACK_PLAIN = START + r"""
+while True:
+    av = plain_request()
+    av[b"6"] = b"ACK"
+    plain_answer(av)
+"""
+
+# the first child ends at once; later children answer ACK (mode "mt": external-mt, else external)
+ENDS_FIRST = START + r"""
+if nth == 1:
+    os._exit(0)
+while True:
+    av = mt_request() if mode == "mt" else plain_request()
+    av[b"6"] = b"ACK"
+    mt_answer(av) if mode == "mt" else plain_answer(av)
+"""
+
+# external: answers request n ACK; when the test created <argv[1]>/extra.<n>, answers it 3 times more, 0.1 s apart,
+# and creates <argv[1]>/quiet.<n>
+ANSWERS_AGAIN_PLAIN = START + r"""
+n = 0
+while True:
+    av = plain_request()
+    av[b"6"] = b"ACK"
+    plain_answer(av)
+    wait_for("extra.%d" % (n + 1))
+    for _ in range(3):
+        time.sleep(0.1)
+        plain_answer(av)
+    n += 1
+    open(os.path.join(d, "quiet.%d" % n), "w").close()
+"""
+
+# answers ACK and ends after the answer
+ENDS_AFTER_ANSWER = START + r"""
+request, answer = (mt_request, mt_answer) if mode == "mt" else (plain_request, plain_answer)
+av = request()
+av[b"6"] = b"ACK"
+answer(av)
+os._exit(0)
+"""
+
+# root in a new user namespace with a new pid namespace: the test can choose the next pid (ns_last_pid)
+UNSHARE_ROOT_PID = ["unshare", "--user", "--map-root-user", "--pid", "--fork", "--kill-child", "--mount-proc"]
+ROOT_PID_NAMESPACE = "TACTEST_ROOT_PID_NAMESPACE"
+
 
 def cpu_ticks(pid):
     """The user and system time of pid in clock ticks."""
@@ -142,6 +192,12 @@ class Lifecycle(DaemonTestCase):
             self.assertLess(time.monotonic(), deadline, "no back-end %d started: %s" % (n, self.pids()))
             time.sleep(0.02)
         return self.pids()
+
+    def wait_for_file(self, name, timeout=10):
+        deadline = time.monotonic() + timeout
+        while not os.path.exists(os.path.join(self.dir, name)):
+            self.assertLess(time.monotonic(), deadline, "no file %s" % name)
+            time.sleep(0.02)
 
     def wait_for_message(self, log, pattern, timeout=10):
         deadline = time.monotonic() + timeout
@@ -205,6 +261,137 @@ class MtStdout(Lifecycle):
             with d.connect(timeout=10) as c:
                 self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
         self.assertEqual(len(self.pids()), 1, self.pids())
+
+
+class IdleChildEnds(Lifecycle):
+    """external: a child that ends while it has no request is replaced at once, as "childs min" asks."""
+
+    def check(self, env=None):
+        d = self.start("external", ACK_PLAIN, env=env)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        (first,) = self.wait_for_pids(1)
+        d.baseline.forget(first)
+        os.kill(first, signal.SIGKILL)
+        self.wait_for_pids(2)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(len(self.pids()), 2, self.pids())
+
+    def test_epoll(self):
+        self.check()
+
+    def test_select(self):
+        self.check({"IO_POLL_MECHANISM": "16"})
+
+
+class EndBeforeFirstRequest(Lifecycle):
+    """A child that ends before its first request is replaced at once, also with select(2), which gives the end of
+    stdout only to a reader."""
+
+    def check(self, module, mode):
+        d = self.start(module, ENDS_FIRST, mode, env={"IO_POLL_MECHANISM": "16"})
+        first, _ = self.wait_for_pids(2)
+        d.baseline.forget(first)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+
+    def test_external(self):
+        self.check("external", "plain")
+
+    @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
+    def test_external_mt(self):
+        self.check("external-mt", "mt")
+
+
+class IdleOutput(Lifecycle):
+    """external: the module drops output of a child that has no request, and logs it once for each child; the child
+    goes on."""
+
+    @needs_syslog
+    def test_external(self):
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        d = self.start("external", ANSWERS_AGAIN_PLAIN)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        # the extra answers come after the worker read the answer
+        open(os.path.join(self.dir, "extra.1"), "w").close()
+        (pid,) = self.pids()
+        dropped = re.compile(rb": %s: %d: output without a request, dropped\Z" % (re.escape(sys.executable.encode()), pid))
+        self.wait_for_message(log, dropped)
+        # an extra answer to alice while the request of bob runs is out of sync
+        self.wait_for_file("quiet.1")
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", "pw").status_name, "PASS")
+        open(os.path.join(self.dir, "extra.2"), "w").close()
+        self.wait_for_file("quiet.2")
+        self.assertEqual(self.pids(), [pid])
+        self.assertEqual(len([m for m in list(log.messages) if dropped.search(m)]), 1)
+
+
+class AnswerThenEnd(Lifecycle):
+    """external: a child that answers and then ends while it has no request is no early exit: the respawn throttle
+    does not count it."""
+
+    def test_external(self):
+        d = self.start("external", ENDS_AFTER_ANSWER)
+        # more ends than the throttle takes in 30 seconds
+        for n in range(32):
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS", n)
+            # the child ended without a request: wait for the next one
+            d.baseline.forget(self.wait_for_pids(n + 2)[n])
+
+
+@unittest.skipUnless(LINUX, "ns_last_pid is a Linux file")
+class NoSignalToAnEndedChild(Lifecycle):
+    """When the worker ends, the module sends SIGTERM only to its children that run. The pid of a child that ended
+    can belong to another process then.
+
+    The test runs again in a pid namespace where it is root, and gives the pid of the ended child to a new process.
+    """
+
+    def outside(self):
+        if os.environ.get(ROOT_PID_NAMESPACE):
+            return False
+        run_in_namespace(self, self.id(), {ROOT_PID_NAMESPACE: "1"}, None, unshare=UNSHARE_ROOT_PID)
+        return True
+
+    def reuse(self, pid):
+        """A process with pid pid, which must be free."""
+        with open("/proc/sys/kernel/ns_last_pid", "w") as f:
+            f.write(str(pid - 1))
+        p = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.assertEqual(p.pid, pid, "another process took the pid first")
+        return p
+
+    def stop(self, d, p):
+        d.proc.terminate()
+        self.assertEqual(d.proc.wait(STOP_TIMEOUT), 0)
+        time.sleep(0.5)
+        self.assertIsNone(p.poll(), "the process with the pid of the ended child got signal %s" % p.returncode)
+
+    def test_external_idle_child(self):
+        if self.outside():
+            return
+        d = self.start("external", ACK_PLAIN, check=False)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        (first,) = self.wait_for_pids(1)
+        os.kill(first, signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while os.path.exists("/proc/%d" % first):
+            self.assertLess(time.monotonic(), deadline, "the child did not end")
+            time.sleep(0.02)
+        # the next child, if the module starts one, must not take the pid after the reuse
+        deadline = time.monotonic() + 2
+        while len(self.pids()) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.stop(d, self.reuse(first))
 
 
 if __name__ == "__main__":

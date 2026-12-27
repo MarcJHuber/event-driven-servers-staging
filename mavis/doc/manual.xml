@@ -759,6 +759,9 @@ expire FTP = 0</screen>
             it exits. The <emphasis>remote</emphasis> module ignores the answer, as if no answer comes.</para>
           </listitem>
         </itemizedlist>
+        <para>The <emphasis>external</emphasis> module also reads the output of a backend that has no request, so
+        that it sees the end of the backend at once. It drops this output and logs it once for each backend. The
+        backend goes on. The restarts above apply to an answer that comes while the backend has a request.</para>
         <para>An answer must also have the attributes that libmavis checks in a request: <literal>TYPE</literal>,
         and for the type <literal>TACPLUS</literal> also <literal>USER</literal> and <literal>TACTYPE</literal>.
         For the type <literal>FTP</literal>, the attributes are <literal>USER</literal>,
