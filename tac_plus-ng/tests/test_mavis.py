@@ -8483,8 +8483,8 @@ class TacauthLimitConcurrent(DaemonTestCase):
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
         path = self.path()
-        # the middle of a second: the module reads the count before its end; time() and file times can be some ms late
-        while not 0.4 < time.time() % 1 < 0.6:
+        # early in a second: the request has 0.8 s to reach the lock; time() and file times can be some ms late
+        while not 0.1 < time.time() % 1 < 0.2:
             time.sleep(0.005)
         now = int(time.time())
         # the blacklist period (900 s) of the count ends at the end of this second, during the wait of 1 s
