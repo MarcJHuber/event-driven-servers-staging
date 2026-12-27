@@ -2,7 +2,7 @@ spawnd
 
 Marc Huber
 
-   $Id: 0d94c5cdc70476592684bef987c74de3988f0841 $
+   $Id: c74815a199406f033a1f5a7e0118fe069550e877 $
      __________________________________________________________
 
    Table of Contents
@@ -168,6 +168,9 @@ id = ftpd { }
 
    All the configuration directives given below need to be
    enclosed in an appropriate id { ... } section.
+
+   A negative value of sticky cache size, users or instances is a
+   configuration error.
 
      * (permit | deny) [ not ] cidr
        Accept or reject request from specific IP address ranges.
