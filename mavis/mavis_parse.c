@@ -3193,7 +3193,7 @@ static __inline__ int check_cron(struct mavis_tm *tm, struct tm *loc)
 
 int eval_timespec(struct mavis_timespec *ts, char **s)
 {
-    if (ts->valid_until < (time_t) io_now.tv_sec) {
+    if (ts->valid_until <= (time_t) io_now.tv_sec) {	// valid_until is the first second of the next minute
 	time_t dummy = (time_t) io_now.tv_sec;
 	struct tm *loc = localtime(&dummy);
 

@@ -20,6 +20,8 @@
  *   monotonic-offset: while it exists, clock_gettime(CLOCK_MONOTONIC) adds the seconds in it (the DTLS cookie key)
  *   monotonic-at: while it exists, clock_gettime(CLOCK_MONOTONIC) gives the time in it (seconds with up to 9
  *       decimals), and monotonic-offset does not apply
+ *   realtime-at: while it exists, gettimeofday() gives the time in it (microseconds since the epoch): the clock of the
+ *       timers and of io_now stands still
  *   fail-sendto-N: each sendto() to IP port N fails with EACCES and creates "sendto-failed"
  *   fail-rename-taint: while it exists, renameat() to a name that ends in ".t" (a tacinfo_cache taint file) fails with
  *       ENOSPC; if the file holds a directory path, only for a directory descriptor of that path; the hook writes the
@@ -80,6 +82,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -231,7 +234,7 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 // write() runs in signal handlers (catchterm() of spawnd): resolve and format before, and keep that path async-signal-safe
 static ssize_t (*real_write)(int, const void *, size_t);
 static int (*real_close)(int);
-static char write_dir[4000], offset_path[4096], close_path[4096], at_path[4096];
+static char write_dir[4000], offset_path[4096], close_path[4096], at_path[4096], realtime_path[4096];
 
 __attribute__((constructor)) static void write_hook_init(void)
 {
@@ -243,6 +246,7 @@ __attribute__((constructor)) static void write_hook_init(void)
 	snprintf(offset_path, sizeof(offset_path), "%s/monotonic-offset", dir);
 	snprintf(close_path, sizeof(close_path), "%s/fail-close-cache", dir);
 	snprintf(at_path, sizeof(at_path), "%s/monotonic-at", dir);
+	snprintf(realtime_path, sizeof(realtime_path), "%s/realtime-at", dir);
     }
 }
 
@@ -449,6 +453,28 @@ int clock_gettime(clockid_t id, struct timespec *ts)
 	for (long i = 0; i < n && text[i] >= '0' && text[i] <= '9'; i++)
 	    offset = offset * 10 + text[i] - '0';
 	ts->tv_sec += offset;
+    }
+    errno = e;
+    return result;
+}
+
+// Raw system calls only, as clock_gettime(); the type of tz as in glibc 2.31 and later
+int gettimeofday(struct timeval *restrict tv, void *restrict tz)
+{
+    int result = (int) syscall(SYS_gettimeofday, tv, tz);
+    if (result || !*realtime_path)
+	return result;
+    int e = errno;
+    char text[32];
+    long fd = syscall(SYS_openat, AT_FDCWD, realtime_path, O_RDONLY);
+    if (fd > -1) {
+	long n = syscall(SYS_read, fd, text, sizeof(text));
+	syscall(SYS_close, fd);
+	long long usec = 0;
+	for (long i = 0; i < n && text[i] >= '0' && text[i] <= '9'; i++)
+	    usec = usec * 10 + text[i] - '0';
+	tv->tv_sec = (time_t) (usec / 1000000);
+	tv->tv_usec = (suseconds_t) (usec % 1000000);
     }
     errno = e;
     return result;
