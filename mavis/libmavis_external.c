@@ -871,6 +871,10 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	mcx->lastdump = io_now.tv_sec;
 
 	res = MAVIS_DOWN;
+    } else if (!av_get(*ac, AV_A_SERIAL)) {
+	// a script can unset SERIAL; read_from_child() finds the request of an answer by it
+	av_set(*ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+	res = MAVIS_FINAL;
     } else if (mcx->usage == mcx->child_max) {
 	struct query *q = Xcalloc(1, sizeof(struct query));
 	char *serial = av_get(*ac, AV_A_SERIAL);

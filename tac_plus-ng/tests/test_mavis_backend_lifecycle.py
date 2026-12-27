@@ -175,6 +175,17 @@ while True:
     plain_answer(av)
 """
 
+# external: holds the request of alice until the test created <argv[1]>/go, answers ACK
+HOLDS_ALICE_PLAIN = START + r"""
+while True:
+    av = plain_request()
+    if av.get(b"4") == b"alice":
+        open(os.path.join(d, "alice"), "w").close()
+        wait_for("go")
+    av[b"6"] = b"ACK"
+    plain_answer(av)
+"""
+
 # a child of external-mt that ends at once: the module starts children until it throttles
 ENDS_AT_ONCE = r"""
 echo $$ >> "$1/ended"
@@ -454,6 +465,32 @@ class TimedOutChild(Lifecycle):
         # the next child can run already
         d.baseline.forget(self.pids()[0])
         self.wait_for_pids(2)
+
+
+class RequestWithoutSerial(Lifecycle):
+    """A "script in" can unset SERIAL. The module finds the answer of a child by it, so the request is an error."""
+
+    def test_external(self):
+        path = self.scratch_file("backend.py", HOLDS_ALICE_PLAIN)
+        self.dir = os.path.dirname(path)
+        d = self.start_daemon(f"""
+	mavis module = external {{
+		script in {{ if ($$USER == bob) {{ unset $$SERIAL }} }}
+		exec = "{sys.executable}" "{sys.executable}" "-I" "{path}" "{self.dir}"
+		childs min = 1
+		childs max = 1
+	}}
+""" + BACKEND + PERMIT)
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", "pw").status_name, "ERROR")
+        # the only child holds the request of alice, so the next request goes to the backlog
+        with d.connect() as held:
+            s = pap_start(held, "alice", "pw")
+            self.wait_for_file("alice")
+            with d.connect() as c:
+                self.assertEqual(c.pap("bob", "pw").status_name, "ERROR")
+            open(os.path.join(self.dir, "go"), "w").close()
+            self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "PASS")
 
 
 @unittest.skipUnless(LINUX, "ns_last_pid is a Linux file")
