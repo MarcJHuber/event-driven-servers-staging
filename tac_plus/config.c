@@ -3224,8 +3224,15 @@ static void parse_proto(struct sym *sym, tac_user * user, struct node_svc *svcp)
 struct tac_acl_cache {
     struct tac_acl_cache *next;
     struct tac_acl *acl;
+    char *cmd;
     enum token result;
 };
+
+// NULL (no command) and "" are different keys
+static int acl_cache_cmd_differs(char *a, char *b)
+{
+    return (a && b) ? strcmp(a, b) : a != b;
+}
 
 static enum token tac_script_eval_r(tac_session *, char *, struct mavis_action *, char **);
 
@@ -3238,7 +3245,7 @@ enum token eval_tac_acl(tac_session * session, char *cmd, struct tac_acl *acl)
 	struct tac_acl_expr *r;
 	enum token res = S_deny;
 	struct tac_acl_cache **tc = &session->tac_acl_cache;
-	while (*tc && (*tc)->acl != acl)
+	while (*tc && ((*tc)->acl != acl || acl_cache_cmd_differs((*tc)->cmd, cmd)))
 	    tc = &(*tc)->next;
 
 	if (*tc) {
@@ -3250,6 +3257,7 @@ enum token eval_tac_acl(tac_session * session, char *cmd, struct tac_acl *acl)
 	} else {
 	    *tc = mem_alloc(session->mem, sizeof(struct tac_acl_cache));
 	    (*tc)->acl = acl;
+	    (*tc)->cmd = cmd ? mem_strdup(session->mem, cmd) : NULL;
 	    (*tc)->result = S_unknown;
 
 	    if (acl->action) {
@@ -3258,8 +3266,6 @@ enum token eval_tac_acl(tac_session * session, char *cmd, struct tac_acl *acl)
 		    switch ((res = tac_script_eval_r(session, cmd, action, NULL))) {
 		    case S_permit:
 		    case S_deny:
-			*tc = mem_alloc(session->mem, sizeof(struct tac_acl_cache));
-			(*tc)->acl = acl;
 			(*tc)->result = res;
 			return res;
 		    default:

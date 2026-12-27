@@ -682,6 +682,52 @@ class DocScriptExample(TacPlusTestCase):
         self.assertTrue(self.connect().author("joe", ["service=shell", "cmd="], rem_addr="127.0.8.1").ok)
 
 
+def acl_cache_user(name, svc_acl, acl):
+    """A shell user: the service ACL (if any) is evaluated without the command, the script ACL with it."""
+    svc = f"acl {svc_acl}" if svc_acl else ""
+    return f'\tuser = {name} {{ service {svc} = shell {{ script = {{ if (acl == {acl}) permit deny }} }} }}\n'
+
+
+class AclCacheKeepsTheCommand(TacPlusTestCase):
+    """One command authorization evaluates an ACL as service ACL without the command, then in the script with it.
+
+    The ACL result cache gave the script the result without the command.
+    """
+
+    CONFIG = """
+	acl script = no_reload { if (cmd =~ "^reload") deny permit }
+	acl script = no_empty { if (cmd == "") deny permit }
+	acl = site { nac = 127.0.0.0/8 acl = no_reload }
+	acl = any_nac { nac = 127.0.0.0/8 }
+	acl script = loop { if (acl == loop) deny permit }
+""" + acl_cache_user("control", None, "no_reload") + acl_cache_user("svcacl", "no_reload", "no_reload") \
+        + acl_cache_user("nested", "site", "no_reload") + acl_cache_user("unrelated", "any_nac", "no_reload") \
+        + acl_cache_user("emptycmd", "no_empty", "no_empty") + acl_cache_user("loop", "loop", "loop")
+
+    def test_script_acl_sees_the_command(self):
+        c = self.connect()
+        for user in ("control", "svcacl", "nested", "unrelated"):
+            with self.subTest(user=user):
+                self.assertEqual(c.author(user, ["service=shell", "cmd=show", "cmd-arg=version"]).status_name, "PASS_ADD")
+                self.assertEqual(c.author(user, ["service=shell", "cmd=reload"]).status_name, "FAIL")
+                self.assertEqual(c.author(user, ["service=shell", "cmd=reload", "cmd-arg=in", "cmd-arg=5"]).status_name, "FAIL")
+
+    def test_no_command_and_an_empty_command_are_different(self):
+        c = self.connect()
+        self.assertEqual(c.author("emptycmd", ["service=shell", "cmd=show"]).status_name, "PASS_ADD")
+        self.assertEqual(c.author("emptycmd", ["service=shell", "cmd="]).status_name, "FAIL")
+
+    def test_recursion_is_detected_with_and_without_the_command(self):
+        d = self.start_daemon(self.CONFIG, debug=DEBUG_ACL)
+        # the inner "acl == loop" is a recursion and does not match, so the ACL permits
+        self.assertEqual(self.connect(d).author("loop", ["service=shell", "cmd=show"]).status_name, "PASS_ADD")
+        line = "ACL loop: no match (recursion detected)"
+        deadline = time.monotonic() + 5
+        while d.stderr_tail(400).count(line) < 2 and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(d.stderr_tail(400).count(line), 2)
+
+
 class RealmSingleConnectionMayClose(TacPlusTestCase):
     """single-connection may-close set on the realm, not on a host, must reach the context.
 
