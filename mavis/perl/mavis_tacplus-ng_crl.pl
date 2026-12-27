@@ -24,8 +24,9 @@
         }
   }
 
-  # The module answers FAIL for a revoked certificate and for a certificate
-  # that it cannot identify.
+  # The module answers FAIL for a revoked certificate, for a certificate
+  # that it cannot identify, and for each certificate when it cannot use
+  # the directory. A certificate of an issuer without an update passes.
 
   # or just:
 
