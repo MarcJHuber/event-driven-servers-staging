@@ -132,11 +132,13 @@ class ReplyAttributes(DaemonTestCase):
             self.assertEqual(sum(text in m for m in log.messages), 1, log.messages)
 
 
+@unittest.skipUnless("openssl" in features(), "a build without OpenSSL adds no Message-Authenticator and echoes no Proxy-State")
 @needs_loopback_net
 class ProxyStateEcho(DaemonTestCase):
-    """RFC 2865 5.33: each reply has the Proxy-State attributes of the request, unchanged and in their order.
+    """RFC 2865 5.33: a reply has the Proxy-State attributes of the request, unchanged and in their order.
 
     Only rad_send_eap_reply() copied them: the other replies had none, and a proxy could not match them.
+    The daemon echoes them only in a reply that has a Message-Authenticator as its first attribute.
     """
 
     CONFIG = POLICY
@@ -152,8 +154,8 @@ class ProxyStateEcho(DaemonTestCase):
     def assert_echo(self, r, code, states=PROXY_STATES):
         self.assertEqual(r.code_name, code, r)
         self.assertEqual(r.get(radius.PROXY_STATE), list(states), r)
-        if "openssl" in features():
-            self.assertIs(r.message_authenticator, True)
+        self.assertEqual(r.attributes[0][0], radius.MESSAGE_AUTHENTICATOR, r)
+        self.assertIs(r.message_authenticator, True)
 
     def test_access_accept(self):
         r = self.radius(SECRET).access_request("alice", "pw", self.proxy(), message_authenticator=True)
@@ -224,6 +226,30 @@ class ProxyStateEcho(DaemonTestCase):
         self.assert_echo(r, "Access-Reject")
         self.assertEqual(r.get(CLASS), [])
         self.assertIn(" full deny denied by user profile []\n", self.daemon.wait_log("result", "full", offset=off))
+
+
+@needs_loopback_net
+class ProxyStateNotEchoed(DaemonTestCase):
+    """A reply without a Message-Authenticator does not echo the Proxy-State of the request."""
+
+    CONFIG = POLICY
+    UDP = True
+
+    def radius(self, secret, **kw):
+        kw.setdefault("source", NAS)
+        return super().radius(secret, **kw)
+
+    def test_accounting_response_to_a_request_without_message_authenticator(self):
+        r = self.radius(SECRET).accounting_request(ACCT_START + [(radius.PROXY_STATE, b"first")])
+        self.assertEqual((r.code_name, r.get(radius.PROXY_STATE), r.message_authenticator),
+                         ("Accounting-Response", [], None), r)
+
+    @unittest.skipIf("openssl" in features(), "a build with OpenSSL adds a Message-Authenticator")
+    def test_access_accept_of_a_build_without_openssl(self):
+        r = self.radius(SECRET).access_request("alice", "pw", [(radius.PROXY_STATE, b"first")],
+                                               message_authenticator=True)
+        self.assertEqual((r.code_name, r.get(radius.PROXY_STATE), r.message_authenticator),
+                         ("Access-Accept", [], None), r)
 
 
 @needs_loopback_net

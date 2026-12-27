@@ -7296,7 +7296,7 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
 int rad_attr_add_dacl(tac_session *session, struct rad_dacl *dacl, uint32_t *i)
 {
     size_t proxy_len;
-    if (!dacl || !session->radius_data || !rad_copy_proxy_state(session, NULL, &proxy_len))
+    if (!dacl || !session->radius_data || !rad_echo_proxy_state_len(session, RADIUS_CODE_ACCESS_CHALLENGE, &proxy_len))
 	return -1;
 
     // the header, the Message-Authenticator and the Proxy-State that rad_send_authen_reply() echoes
