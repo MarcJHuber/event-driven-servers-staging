@@ -1922,6 +1922,58 @@ class MustChangeWithoutDialog(TacPlusTestCase):
             self.assertEqual(c.pap("alice", "new").status_name, "PASS")
 
 
+class CachedUserInUse(TacPlusTestCase):
+    """An enable dialog keeps the enable password of the cached MAVIS user, also when the cache removes or replaces that user.
+
+    One single connection: all sessions are in one worker, which has one user cache.
+    """
+
+    CONFIG = None
+
+    def daemon_and_stub(self, cache=""):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + cache + MAVIS_BACKEND)
+        stub = Stub(d)
+        self.set_enable(stub, "secret")
+        return d, stub
+
+    @staticmethod
+    def set_enable(stub, password):
+        stub.set(users={"alice": {"password": "pw", "profile": "{ enable = clear %s }" % password}})
+
+    def enable_dialog(self, c):
+        s = c.session()
+        r = s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII, service=AUTHEN_SVC_ENABLE, priv_lvl=15)
+        self.assertEqual(r.status_name, "GETPASS", r)
+        return s
+
+    def test_another_answer_replaces_the_user(self):
+        d, stub = self.daemon_and_stub()
+        with d.connect(single_connect=True) as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+            s = self.enable_dialog(c)
+            self.set_enable(stub, "other")
+            self.assertEqual(c.ascii_login("alice", "pw").status_name, "PASS")
+            self.assertEqual(s.cont(user_msg="secret").status_name, "PASS")
+            self.assertEqual(self.enable_dialog(c).cont(user_msg="secret").status_name, "FAIL")
+            self.assertEqual(self.enable_dialog(c).cont(user_msg="other").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "AUTH"])
+
+    def test_the_cache_period_ends(self):
+        """main.c sets a "cache timeout" below 11 to 0; the periodic task of the worker (every 2 s) removes the user."""
+        d, stub = self.daemon_and_stub("\tcache timeout = 11\n")
+        with d.connect(single_connect=True) as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+            cached = time.monotonic()
+            s = self.enable_dialog(c)
+            self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"], "the dialog did not start with the cached user")
+            time.sleep(max(0.0, cached + 14.5 - time.monotonic()))
+            self.assertEqual(s.cont(user_msg="secret").status_name, "PASS")
+            self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"])
+            # a new dialog finds no cached user: the user expired
+            self.assertEqual(self.enable_dialog(c).cont(user_msg="secret").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "INFO"])
+
+
 class RefusedAuthAfterACachedPassword(TacPlusTestCase):
     """After a password is in the cache, a login of another type sends AUTH: only an ACK answer permits it.
 

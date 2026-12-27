@@ -283,6 +283,7 @@ static void mavis_lookup_final(tac_session * session, av_ctx * avc)
 
 		parse_user_final(u);
 		session->user = u;
+		hold_session_user(session);
 		pp = (eval_passwd_acl(session))->passwd;
 
 		if (strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO) && pp[session->mavis_data->pw_ix])
@@ -316,6 +317,7 @@ static void mavis_lookup_final(tac_session * session, av_ctx * avc)
 	}
 
 	session->user = u;
+	hold_session_user(session);
 	if (!pp)
 	    pp = (eval_passwd_acl(session))->passwd;
 

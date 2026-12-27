@@ -545,8 +545,10 @@ static void do_author(tac_session * session)
     if (!session->user && session->username[0]) {
 	session->user = lookup_user(session->ctx->aaa_realm->usertable, session->username);
 
-	if (session->user)
+	if (session->user) {
+	    hold_session_user(session);
 	    cfg_get_debug(session, &session->debug);
+	}
 	if (query_mavis_info(session, do_author, PW_LOGIN))
 	    return;
     }

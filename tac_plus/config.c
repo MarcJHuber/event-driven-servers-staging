@@ -1142,6 +1142,11 @@ static time_t parse_date(struct sym *sym, time_t offset)
 
 void free_user(tac_user * user)
 {
+    // a session still points into it: the last release frees it
+    if (user->holders) {
+	user->dropped = 1;
+	return;
+    }
     struct tac_acllist **aclgrp = &user->nas_member_acl;
     while (*aclgrp) {
 	radix_drop(&(*aclgrp)->u.rt, NULL);
@@ -1151,6 +1156,28 @@ void free_user(tac_user * user)
     RB_tree_delete(user->svcs);
     RB_tree_delete(user->svc_prohibit);
     mem_destroy(user->mem);
+}
+
+// the session keeps each MAVIS user it uses until it ends: session data (the enable password, for example) can
+// point into it, also after the cache period of the user ended or another answer replaced it
+void hold_session_user(tac_session * session)
+{
+    tac_user *u = session->user;
+    if (!u || !u->dynamic || (session->held_users && session->held_users->user == u))
+	return;
+    struct held_user *h = mem_alloc(session->mem, sizeof(struct held_user));
+    h->user = u;
+    h->next = session->held_users;
+    session->held_users = h;
+    u->holders++;
+}
+
+void release_session_users(tac_session * session)
+{
+    for (struct held_user *h = session->held_users; h; h = h->next)
+	if (!--h->user->holders && h->user->dropped)
+	    free_user(h->user);
+    session->held_users = NULL;
 }
 
 struct groups_s;

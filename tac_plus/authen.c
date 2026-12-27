@@ -291,6 +291,7 @@ static tac_user *lookup_and_set_user(tac_session *session)
     }
 
     if (session->user) {
+	hold_session_user(session);
 	cfg_get_debug(session, &session->debug);
 	session->passwdp = eval_passwd_acl(session);
     }
