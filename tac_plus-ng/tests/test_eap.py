@@ -2740,6 +2740,23 @@ class EapTlsPeerAuthFailure(EapTlsTestCase):
                          (radius.EAP_FAILURE, identifier, 4))
 
 
+class EapTlsPeerAuthFailureReason(EapTlsTestCase):
+    """A client certificate that does not verify: the log line of the failed handshake has the X.509 verify reason."""
+
+    POLICY = EAP_REPORT_POLICY
+
+    def test_other_ca_logs_the_verify_reason(self):
+        other_ca = tls.CA(self.__class__.__name__ + "-other-ca")
+        self.addCleanup(other_ca.remove)
+        peer = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=other_ca.issue("intruder", "/CN=cert-user"))
+        identifier, alert = peer.handshake_until_alert()
+        self.assertEqual(alert[0], 21, "expected a TLS alert record, got %r" % alert)
+        log = self.wait_log("report", "EAP-TLS handshake failed")
+        line = [x for x in log.splitlines() if "EAP-TLS handshake failed" in x][0]
+        self.assertIn("certificate verify failed (client certificate verification: 20: unable to get local issuer certificate)",
+                      line)
+
+
 class EapFailedSessionChangedContent(EapTlsTestCase):
     """A failed session answers changed content with an uncached EAP-Failure.
 

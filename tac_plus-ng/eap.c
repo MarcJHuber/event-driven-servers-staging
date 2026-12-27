@@ -1453,12 +1453,16 @@ static void eap_tls_fail(tac_session *session, struct eap_session *es, const cha
     unsigned long err = ERR_get_error();
 
     es->flags |= EAP_F_FAILED;
+    char vbuf[160] = "";
+    long v = es->ssl ? SSL_get_verify_result(es->ssl) : X509_V_OK;
+    if (v != X509_V_OK)
+	snprintf(vbuf, sizeof(vbuf), " (client certificate verification: %ld: %s)", v, X509_verify_cert_error_string(v));
     if (err) {
 	char ebuf[256];
-	report(session, LOG_ERR, ~0, "EAP-TLS handshake failed: %s: %s",
-	       reason, ERR_error_string(err, ebuf));
+	report(session, LOG_ERR, ~0, "EAP-TLS handshake failed: %s: %s%s",
+	       reason, ERR_error_string(err, ebuf), vbuf);
     } else
-	report(session, LOG_ERR, ~0, "EAP-TLS handshake failed: %s", reason);
+	report(session, LOG_ERR, ~0, "EAP-TLS handshake failed: %s%s", reason, vbuf);
 
     if (eap_tls_drain(es, &buf, &len) && len && eap_tls_has_alert(buf, len)) {
 	es->tls_state = EAP_TLS_ALERT_SENT;
@@ -1717,15 +1721,6 @@ static void eap_tls_request(tac_session *session, struct eap_session *es,
     ret = SSL_do_handshake(es->ssl);
     if (ret == 1) {
 	es->flags |= EAP_F_HANDSHAKE_DONE;
-	if (r->eap_verify_client && SSL_get_verify_result(es->ssl) != X509_V_OK) {
-	    long v = SSL_get_verify_result(es->ssl);
-	    char buf[40];
-	    snprintf(buf, sizeof(buf), "%ld", v);
-	    str_set(&session->tls_data->tls_peer_cert_verify_code, mem_strdup(session->mem, buf), 0);
-	    str_set(&session->tls_data->tls_peer_cert_verify, mem_strdup(session->mem, (char *) X509_verify_cert_error_string(v)), 0);
-	    eap_tls_fail(session, es, "client certificate verification");
-	    return;
-	}
 	if (!eap_derive_keys(session, es))
 	    return;
     } else {
