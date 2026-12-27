@@ -2224,7 +2224,7 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
     if (getpeername(s, &peer.sa, &peer_len)) {
 	// error path
 	report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "getpeername: %s", strerror(errno));
-	io_close(common_data.io, s);
+	close(s);		// not registered with the event loop yet
 	free_inject_list(inject_buf);
 
 	if (first != DTLS_FIRST_PENDING)

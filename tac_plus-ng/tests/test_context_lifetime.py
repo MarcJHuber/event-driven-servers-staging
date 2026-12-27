@@ -2,14 +2,17 @@
 
 A RADIUS client sends its requests in one UDP context. "single-connection may-close = yes" ends the context when it
 is unused: not while a request of the context waits for MAVIS. A context that waits for its MAVIS device lookup has
-a timer, so the connection timeout ends it when the back-end does not answer.
+a timer, so the connection timeout ends it when the back-end does not answer. A client that resets its connection
+before the worker takes it does not stop the worker.
 """
 import os
 import socket
+import struct
 import time
 import unittest
 
-from tactest import LINUX, DaemonTestCase, Stub, needs_loopback_net, radius
+from tactest import LINUX, DaemonTestCase, Stub, config, needs_loopback_net, radius
+from tactest.daemon import prefix
 from test_radius import DICTIONARY, NAS, SECRET
 from test_radius_udp_queue import SpawndHook, access_request, replies, udp_client
 
@@ -135,6 +138,49 @@ class DeviceLookupWithoutAnswer(DaemonTestCase):
         self.assertFalse(self.closed(2), "may-close ended the context during its device lookup")
         self.after(d, 700)
         self.assertTrue(self.closed(10), "the context that waits for its device lookup stays")
+
+
+@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+@needs_loopback_net
+class ClientGoneBeforeTheWorker(DaemonTestCase):
+    """The client resets the connection before the worker takes it: getpeername() fails in the worker.
+
+    accept_control_common() gave the socket to io_close() before io_register(). The poll back end then found no
+    entry for it and stopped the worker with abort().
+    """
+
+    CONFIG = None
+    SCM_ACCEPT = 6      # enum scm_token in mavis/scm.h
+    POLL = "8"          # IO_POLL_MECHANISM: poll(2)
+    BODY = "\truleset { rule { script { permit } } }\n"
+
+    def test_worker_stays(self):
+        hook = SpawndHook(self)
+        d = hook.start_daemon(self.BODY, env={"IO_POLL_MECHANISM": self.POLL})
+        with d.connect() as c:          # the worker runs
+            self.assertEqual(c.pap("alice", "x").status_name, "FAIL")
+        workers = d.workers()
+        hook.arm(f"pause-send-{self.SCM_ACCEPT}")
+        gone = socket.create_connection((d.address, d.port))
+        self.assertTrue(wait_for(lambda: os.path.exists(hook.path("paused")), 5.0), "spawnd does not pass the connection")
+        gone.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        gone.close()                    # RST: getpeername() of the worker fails with ENOTCONN
+        hook.arm("go")
+        self.assertTrue(wait_for(lambda: not os.path.exists(hook.path("paused")), 5.0))
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "x").status_name, "FAIL")
+        self.assertEqual(d.workers(), workers, d.stderr_tail())
+        with open(d.stderr_path) as f:
+            self.assertNotIn("Ooops", f.read())
+
+
+@unittest.skipUnless(os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK), "no tac_plus in the installation under test")
+class TacPlusClientGoneBeforeTheWorker(ClientGoneBeforeTheWorker):
+    """tac_plus: accept_control() gave the socket to io_close() before io_register(), as tac_plus-ng did."""
+
+    PROGRAM = "tac_plus"
+    TEMPLATE = config.TAC_PLUS
+    BODY = ""
 
 
 if __name__ == "__main__":
