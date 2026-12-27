@@ -639,6 +639,13 @@ struct mavis_ext_hdr_v1 {
     uint32_t result;
 } __attribute__((__packed__));
 
+// The stderr pipe of a back-end child. The event loop logs each line as "<name>: <pid>: <line>" until the pipe ends,
+// also after the child ended; then the reader closes fd and frees itself. name must stay valid until then.
+struct mavis_stderr;
+void mavis_stderr_start(struct io_context *, int fd, pid_t, const char *name, struct mavis_stderr **list);
+// Logs the bytes that are in the pipes of the list now, then closes them: no event loop reads them later.
+void mavis_stderr_drain(struct mavis_stderr **list);
+
 #if defined(MAVIS_name) && defined(DEBUG)
 #undef DebugIn
 #undef DebugOut

@@ -58,7 +58,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
   rb_tree_t *backlog_fifo;			\
   rb_tree_t *backlog_app_ctx;			\
   rb_tree_t *outgoing;				\
-  rb_tree_t *junkcontexts;			\
+  struct mavis_stderr *errpipes;		\
   time_t lastdump;				\
   u_long backlog_cur;				\
   u_long backlog_max;				\
@@ -80,17 +80,13 @@ struct context {
     pid_t pid;
     char *b_in;
     char b_out[66536];
-    char b_err[8192];
     size_t b_in_size;
     size_t b_in_len;
     size_t b_out_len;
-    size_t b_err_len;
-    int b_err_skip;
     size_t b_in_off;
     size_t b_out_off;
     int fd_in;
     int fd_out;
-    int fd_err;
     u_int in_use:1;
     u_int canceled:1;
     u_int once:1;		// a new child does not get the request again
@@ -148,15 +144,6 @@ static int compare_app_ctx(const void *v1, const void *v2)
     return 0;
 }
 
-static int compare_ctx(const void *v1, const void *v2)
-{
-    if (v1 < v2)
-	return -1;
-    if (v1 > v2)
-	return +1;
-    return 0;
-}
-
 static void free_payload(void *p)
 {
     av_free(((struct query *) p)->ac);
@@ -173,12 +160,8 @@ static void free_context_memory(struct context *ctx)
     free(ctx);
 }
 
-static void free_context(void *c)
+static void free_context(struct context *ctx)
 {
-    struct context *ctx = (struct context *) c;
-
-    if (ctx->fd_err > -1)
-	io_close(ctx->mcx->io, ctx->fd_err);
     if (ctx->fd_in > -1)
 	io_close(ctx->mcx->io, ctx->fd_in);
     if (ctx->fd_out > -1)
@@ -217,7 +200,6 @@ static int mavis_init_in(mavis_ctx *mcx)
     mcx->backlog_app_ctx = RB_tree_new(compare_app_ctx, NULL);
     mcx->backlog_fifo = RB_tree_new(compare_fifo, free_payload);
     mcx->outgoing = RB_tree_new(compare_app_ctx, free_payload);
-    mcx->junkcontexts = RB_tree_new(compare_ctx, free_context);
 
     DebugOut(DEBUG_MAVIS);
     return MAVIS_INIT_OK;
@@ -339,21 +321,11 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
     }
 }
 
-static void drain_stderr(struct context *);
-
 #define HAVE_mavis_drop_in
 static void mavis_drop_in(mavis_ctx *mcx)
 {
     // no event loop reads the stderr pipes any more: log what is in them (an exec error) while argv[0] is set
-    for (int i = 0; i < mcx->child_max; i++)
-	if (mcx->cx[i])
-	    drain_stderr(mcx->cx[i]);
-    for (rb_node_t * rbn; (rbn = RB_first(mcx->junkcontexts));) {
-	struct context *ctx = RB_payload(rbn, struct context *);
-	RB_delete_but_keep_data(mcx->junkcontexts, rbn);
-	drain_stderr(ctx);
-	free_context(ctx);
-    }
+    mavis_stderr_drain(&mcx->errpipes);
 
     free(mcx->path);
 
@@ -363,22 +335,10 @@ static void mavis_drop_in(mavis_ctx *mcx)
     for (int i = 0; i < mcx->child_max; i++)
 	if (mcx->cx[i]) {
 	    io_sched_drop(mcx->io, mcx->cx[i]);
-	    if (mcx->cx[i]->fd_in > -1)
-		io_close(mcx->io, mcx->cx[i]->fd_in);
-	    if (mcx->cx[i]->fd_out > -1)
-		io_close(mcx->io, mcx->cx[i]->fd_out);
-	    if (mcx->cx[i]->fd_err > -1)
-		io_close(mcx->io, mcx->cx[i]->fd_err);
-	    if (mcx->cx[i]) {
-		kill(mcx->cx[i]->pid, SIGTERM);
-	    }
-
+	    kill(mcx->cx[i]->pid, SIGTERM);
 	    av_free(mcx->cx[i]->ac);
-
-	    free_context_memory(mcx->cx[i]);
+	    free_context(mcx->cx[i]);
 	}
-
-    RB_tree_delete(mcx->junkcontexts);
 
     RB_tree_delete(mcx->backlog_app_ctx);
     RB_tree_delete(mcx->backlog_fifo);
@@ -396,19 +356,6 @@ static void mavis_drop_in(mavis_ctx *mcx)
     free(mcx->cx_stat);
 
     io_destroy(mcx->io_context_local, NULL);
-}
-
-static void child_closed_stderr(struct context *ctx, int cur __attribute__((unused)))
-{
-    if (ctx->b_err_len) {
-	logmsg("%s: %lu: %s", ctx->mcx->argv[0], (u_long) ctx->pid, ctx->b_err);
-	ctx->b_err_len = 0;
-    }
-    ctx->b_err_skip = 0;
-    if (ctx->fd_err > -1)
-	io_close(ctx->mcx->io, ctx->fd_err);
-    ctx->fd_err = -1;
-    RB_search_and_delete(ctx->mcx->junkcontexts, ctx);
 }
 
 static void write_to_child(struct context *, int);
@@ -498,13 +445,6 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 
 	ctx->index = -1;
 
-	if (ctx->fd_err > -1)
-	    RB_insert(ctx->mcx->junkcontexts, ctx);
-
-#ifdef DEBUG_RB
-	fprintf(stderr, "EXT insert junkcontexts %p\n", ctx);
-#endif
-
 	ctx->mcx->cx[i] = NULL;
 	ctx->mcx->child_cur--;
 
@@ -542,8 +482,7 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 	    }
 	}
 
-	if (ctx->fd_err < 0)
-	    free_context_memory(ctx);
+	free_context(ctx);
 
 	DebugOut(DEBUG_PROC);
     }
@@ -731,67 +670,6 @@ static void write_to_child(struct context *ctx, int cur)
     DebugOut(DEBUG_PROC);
 }
 
-static void read_err_from_child(struct context *ctx, int cur __attribute__((unused)))
-{
-    ssize_t len;
-
-    DebugIn(DEBUG_PROC);
-
-    len = Read(ctx->fd_err, ctx->b_err + ctx->b_err_len, sizeof(ctx->b_err) - ctx->b_err_len - 1);
-
-    Debug((DEBUG_PROC, " fd %d: read %d bytes (errno: %d, pid: %d\n", cur, (int) len, errno, (int) ctx->pid));
-
-    Debug((DEBUG_ALL, ">>>%.*s<<<\n", (int) len, ctx->b_err + ctx->b_err_len));
-
-    if (len > 0) {
-	char *linestart = ctx->b_err;
-	char *lineend;
-	size_t off;
-
-	ctx->b_err_len += len;
-	ctx->b_err[ctx->b_err_len] = 0;
-
-	// drop the rest of a line that was logged truncated
-	if (ctx->b_err_skip) {
-	    lineend = memchr(linestart, '\n', ctx->b_err_len);
-	    ctx->b_err_skip = !lineend;
-	    linestart = lineend ? lineend + 1 : linestart + ctx->b_err_len;
-	}
-
-	// memchr(): a NUL in a line does not hide the line end
-	while ((lineend = memchr(linestart, '\n', ctx->b_err + ctx->b_err_len - linestart))) {
-	    *lineend = 0;
-	    logmsg("%s: %lu: %s", ctx->mcx->argv[0], (u_long) ctx->pid, linestart);
-	    linestart = lineend + 1;
-	}
-
-	off = linestart - ctx->b_err;
-	if (off)
-	    memmove(ctx->b_err, linestart, ctx->b_err_len - off + 1);
-	ctx->b_err_len -= off;
-
-	// a full buffer without a line end: a read of 0 bytes would look like EOF
-	if (ctx->b_err_len == sizeof(ctx->b_err) - 1) {
-	    logmsg("%s: %lu: [truncated] %s", ctx->mcx->argv[0], (u_long) ctx->pid, ctx->b_err);
-	    ctx->b_err_len = 0;
-	    ctx->b_err_skip = 1;
-	}
-    } else			//if (errno != EAGAIN)
-	child_closed_stderr(ctx, cur);
-
-    DebugOut(DEBUG_PROC);
-}
-
-// Logs the stderr bytes of a child that are in the pipe; fd_err is non-blocking. ctx must not be in junkcontexts.
-static void drain_stderr(struct context *ctx)
-{
-    // 256 reads cover 1 MiB, the default largest pipe of an unprivileged process (Linux)
-    for (int i = 0; i < 256 && ctx->fd_err > -1; i++)
-	read_err_from_child(ctx, ctx->fd_err);
-    if (ctx->fd_err > -1)
-	child_closed_stderr(ctx, -1);
-}
-
 static int fork_child(mavis_ctx *mcx, int i)
 {
     int fi[2], fo[2], fe[2];
@@ -899,7 +777,6 @@ static int fork_child(mavis_ctx *mcx, int i)
     mcx->cx[i]->pid = childpid;
     mcx->cx[i]->fd_out = fi[1];
     mcx->cx[i]->fd_in = fo[0];
-    mcx->cx[i]->fd_err = fe[0];
 
     mcx->child_cur++;
 
@@ -915,12 +792,7 @@ static int fork_child(mavis_ctx *mcx, int i)
     io_set_cb_h(mcx->io, mcx->cx[i]->fd_in, (void *) child_died);
     io_set_cb_e(mcx->io, mcx->cx[i]->fd_in, (void *) child_died);
 
-    io_register(mcx->io, mcx->cx[i]->fd_err, mcx->cx[i]);
-    io_clr_cb_o(mcx->io, mcx->cx[i]->fd_err);
-    io_set_cb_i(mcx->io, mcx->cx[i]->fd_err, (void *) read_err_from_child);
-    io_set_cb_h(mcx->io, mcx->cx[i]->fd_err, (void *) child_closed_stderr);
-    io_set_cb_e(mcx->io, mcx->cx[i]->fd_err, (void *) child_closed_stderr);
-    io_set_i(mcx->io, mcx->cx[i]->fd_err);
+    mavis_stderr_start(mcx->io, fe[0], childpid, mcx->argv[0], &mcx->errpipes);
     mcx->cx_stat[i].startup++;
     mcx->cx_stat[i].startup_p++;
 

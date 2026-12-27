@@ -1250,3 +1250,107 @@ char *escape_string(char *in, size_t inlen, char *out, size_t *outlen)
     *outlen = len;
     return out;
 }
+
+struct mavis_stderr {
+    struct io_context *io;
+    const char *name;
+    struct mavis_stderr *next;
+    struct mavis_stderr **prev;
+    pid_t pid;
+    int fd;
+    int skip;			// the rest of a line that was logged truncated is still to come
+    size_t len;
+    char buf[8192];
+};
+
+static void stderr_end(struct mavis_stderr *e, int cur __attribute__((unused)))
+{
+    if (e->len)
+	logmsg("%s: %lu: %s", e->name, (u_long) e->pid, e->buf);
+    io_close(e->io, e->fd);
+    *e->prev = e->next;
+    if (e->next)
+	e->next->prev = e->prev;
+    free(e);
+}
+
+// 1: bytes read; 0: no bytes in the pipe now (the pipe is non-blocking); -1: the pipe ended
+static int stderr_read(struct mavis_stderr *e)
+{
+    ssize_t len = Read(e->fd, e->buf + e->len, sizeof(e->buf) - e->len - 1);
+
+    Debug((DEBUG_PROC, " fd %d: read %d bytes (errno: %d, pid: %d\n", e->fd, (int) len, errno, (int) e->pid));
+
+    if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+	return 0;
+    if (len <= 0)
+	return -1;
+
+    char *linestart = e->buf;
+    char *lineend;
+
+    e->len += len;
+    e->buf[e->len] = 0;
+
+    // drop the rest of a line that was logged truncated
+    if (e->skip) {
+	lineend = memchr(linestart, '\n', e->len);
+	e->skip = !lineend;
+	linestart = lineend ? lineend + 1 : linestart + e->len;
+    }
+    // memchr(): a NUL in a line does not hide the line end
+    while ((lineend = memchr(linestart, '\n', e->buf + e->len - linestart))) {
+	*lineend = 0;
+	logmsg("%s: %lu: %s", e->name, (u_long) e->pid, linestart);
+	linestart = lineend + 1;
+    }
+
+    size_t off = linestart - e->buf;
+    if (off)
+	memmove(e->buf, linestart, e->len - off + 1);
+    e->len -= off;
+
+    // a full buffer without a line end: a read of 0 bytes would look like the end of the pipe
+    if (e->len == sizeof(e->buf) - 1) {
+	logmsg("%s: %lu: [truncated] %s", e->name, (u_long) e->pid, e->buf);
+	e->len = 0;
+	e->skip = 1;
+    }
+    return 1;
+}
+
+static void stderr_input(struct mavis_stderr *e, int cur)
+{
+    if (stderr_read(e) < 0)
+	stderr_end(e, cur);
+}
+
+void mavis_stderr_start(struct io_context *io, int fd, pid_t pid, const char *name, struct mavis_stderr **list)
+{
+    struct mavis_stderr *e = Xcalloc(1, sizeof(struct mavis_stderr));
+    e->io = io;
+    e->fd = fd;
+    e->pid = pid;
+    e->name = name;
+    e->next = *list;
+    if (e->next)
+	e->next->prev = &e->next;
+    e->prev = list;
+    *list = e;
+    io_register(io, fd, e);
+    io_clr_cb_o(io, fd);
+    io_set_cb_i(io, fd, (void *) stderr_input);
+    io_set_cb_h(io, fd, (void *) stderr_end);
+    io_set_cb_e(io, fd, (void *) stderr_end);
+    io_set_i(io, fd);
+}
+
+void mavis_stderr_drain(struct mavis_stderr **list)
+{
+    while (*list) {
+	struct mavis_stderr *e = *list;
+	// 256 reads cover 1 MiB, the default largest pipe of an unprivileged process (Linux)
+	for (int i = 0; i < 256 && stderr_read(e) > 0; i++);
+	stderr_end(e, -1);
+    }
+}
