@@ -465,8 +465,6 @@ struct common_data {
     char *font_white;
     char *font_plain;
     char *font_bold;
-    u_long ipc_key;
-    char *ipc_url;
     char **argv;
     char **envp;
     struct pidfile *pidfile;
@@ -572,8 +570,6 @@ void mavis_cond_optimize(struct mavis_cond **, mem_t *);
 
 int cfg_open_and_read(char *, char **, int *);
 int cfg_close(char *, char *, int);
-int ipc_create(char *, int);
-void ipc_delete(void);
 
 int mavis_check_version(char *, char *);
 

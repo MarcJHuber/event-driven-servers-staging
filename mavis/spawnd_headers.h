@@ -60,7 +60,6 @@ struct track_data {
 };
 
 struct spawnd_data {
-    char *conffile;
     char *child_id;
     char *child_config;
     char *child_path;

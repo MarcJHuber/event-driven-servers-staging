@@ -869,74 +869,6 @@ void sym_get(struct sym *sym)
     }
 }
 
-#ifdef WITH_IPC
-#include <sys/ipc.h>
-#include <sys/shm.h>
-
-void ipc_delete(void)
-{
-    if (common_data.ipc_key) {
-	int id = shmget((key_t) common_data.ipc_key, 0, 0);
-	if (id != -1)
-	    shmctl(id, IPC_RMID, NULL);
-    }
-}
-
-int ipc_create(char *buf, int buflen)
-{
-    int id;
-    char *s;
-    char u[80];
-
-    if (!common_data.ipc_key)
-	return -1;
-
-    id = shmget((key_t) common_data.ipc_key, 0, 0);
-    if (id != -1)
-	shmctl(id, IPC_RMID, NULL);
-
-    id = shmget((key_t) common_data.ipc_key, (size_t) buflen, IPC_CREAT | 0600);
-    if (id < 0)
-	return -1;
-
-    s = shmat(id, NULL, 0);
-    if (s == (char *) -1)
-	return -1;
-
-    memcpy(s, buf, buflen);
-    s[buflen] = 0;
-    snprintf(u, sizeof(u), "ipc://%lu/%lu", (u_long) common_data.ipc_key, (u_long) buflen);
-    common_data.ipc_url = strdup(u);
-    return 0;
-}
-
-static int ipc_open_and_read(char *url, char **buf, int *buflen)
-{
-    int id;
-    char *s;
-    u_long key;
-    u_long len;
-
-    if (2 != sscanf(url, "ipc://%lu/%lu", &key, &len)) {
-	errno = ENOENT;
-	return -1;
-    }
-
-    id = shmget((key_t) key, (size_t) len, 0400);
-    if (id < 0)
-	return -1;
-
-    s = shmat(id, NULL, 0);
-    if (s == (char *) -1)
-	return -1;
-
-    *buf = s;
-    *buflen = (int) len;
-
-    return 0;
-}
-#endif
-
 #ifdef WITH_CURL
 #include <curl/curl.h>
 
@@ -1012,74 +944,22 @@ static int mmap_open_and_read(char *url, char **buf, int *buflen)
 
 int cfg_open_and_read(char *url, char **buf, int *buflen)
 {
-#define CFG_FILE 0
-#define CFG_IPC 1
-#define CFG_CURL 2
-    int cfgloc = CFG_FILE;
-
-#ifdef WITH_IPC
-    if (!strncmp(url, "ipc://", 6))
-	cfgloc = CFG_IPC;
-#endif
 #ifdef WITH_CURL
-#ifdef WITH_IPC
-    else
-#endif
     if (strstr(url, "://"))
-	cfgloc = CFG_CURL;
+	return curl_open_and_read(url, buf, buflen) ? -1 : 0;
 #endif
-
-    switch (cfgloc) {
-#ifdef WITH_IPC
-    case CFG_IPC:
-	if (!ipc_open_and_read(url, buf, buflen))
-	    return 0;
-	break;
-#endif
-#ifdef WITH_CURL
-    case CFG_CURL:
-	if (!curl_open_and_read(url, buf, buflen))
-	    return 0;
-	break;
-#endif
-    case CFG_FILE:
-	if (!mmap_open_and_read(url, buf, buflen))
-	    return 0;
-	break;
-    }
-    return -1;
+    return mmap_open_and_read(url, buf, buflen);
 }
 
 int cfg_close(char *url __attribute__((unused)), char *buf, int buflen)
 {
-    int cfgloc = CFG_FILE;
-
-#ifdef WITH_IPC
-    if (!strncmp(url, "ipc://", 6))
-	cfgloc = CFG_IPC;
-#endif
 #ifdef WITH_CURL
-#ifdef WITH_IPC
-    else
-#endif
-    if (strstr(url, "://"))
-	cfgloc = CFG_CURL;
-#endif
-
-    switch (cfgloc) {
-#ifdef WITH_IPC
-    case CFG_IPC:
-	return shmdt(buf);
-#endif
-#ifdef WITH_CURL
-    case CFG_CURL:
+    if (strstr(url, "://")) {
 	free(buf);
 	return 0;
-#endif
-    case CFG_FILE:
-	return munmap(buf, (size_t) buflen);
     }
-    return -1;
+#endif
+    return munmap(buf, (size_t) buflen);
 }
 
 static void clear_alias(void);

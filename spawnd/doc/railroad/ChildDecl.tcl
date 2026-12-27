@@ -47,9 +47,6 @@ set all_graphs {
             }
           }
         }
-        {line
-          'ipc 'key '= number
-        }
       }
     }
     '}
