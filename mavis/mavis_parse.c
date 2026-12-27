@@ -1611,12 +1611,24 @@ int parse_mavismodule(mavis_ctx **mcx, struct io_context *ioctx, struct sym *sym
     return 0;
 }
 
+// a numeric user or group id: -1 means "no change" to setegid(), seteuid() and chown()
+static u_int parse_id(struct sym *sym, char *what)
+{
+    // before parse_uint(): it reads the next token
+    char *end;
+    int base = (sym->buf[0] == '0' && (sym->buf[1] == 'x' || sym->buf[1] == 'X')) ? 16 : 10;
+    errno = 0;
+    if (strtoull(sym->buf, &end, base) == UINT_MAX && !errno && !*end)
+	parse_error(sym, "%s id %u is not valid", what, UINT_MAX);
+    return parse_uint(sym);
+}
+
 void parse_userid(struct sym *sym, uid_t *uid, gid_t *gid)
 {
     sym_get(sym);
     parse(sym, S_equal);
     if (isdigit((int) (sym->buf[0])))
-	*uid = (uid_t) parse_int(sym);
+	*uid = (uid_t) parse_id(sym, "user");
     else {
 	struct passwd *pw = getpwnam(sym->buf);
 	if (!pw)
@@ -1633,7 +1645,7 @@ void parse_groupid(struct sym *sym, gid_t *gid)
     sym_get(sym);
     parse(sym, S_equal);
     if (isdigit((int) (sym->buf[0])))
-	*gid = (gid_t) parse_int(sym);
+	*gid = (gid_t) parse_id(sym, "group");
     else {
 	struct group *gr = getgrnam(sym->buf);
 	if (!gr)

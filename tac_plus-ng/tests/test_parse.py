@@ -609,6 +609,41 @@ class SecondsValues(unittest.TestCase):
                 self.assertEqual(sanitizer_findings(out), [], out)
 
 
+class NumericIds(unittest.TestCase):
+    """parse_userid() and parse_groupid() read a numeric id with parse_int(), so an id above INT_MAX was "too large"."""
+
+    def parse(self, value, where):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ids.cfg")
+            with open(path, "w") as f:
+                if where == "spawnd":
+                    f.write("id = spawnd { listen = { port = 4949 } spawn { %s } }\nid = tac_plus-ng {\n}\n" % value)
+                else:
+                    f.write("id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n"
+                            "\tmavis module = tacinfo_cache { directory = %s %s }\n\tuser backend = mavis\n}\n" % (tmp, value))
+            return check(path)
+
+    def test_accepted(self):
+        for where in ("spawnd", "mavis module"):
+            for value in ("0", "1000", "2147483647", "2147483648", "3000000000", "4294967294", "0x80000000"):
+                for keyword in ("userid", "groupid"):
+                    with self.subTest(where=where, keyword=keyword, value=value):
+                        code, out = self.parse("%s = %s" % (keyword, value), where)
+                        self.assertEqual(code, 0, out)
+
+    def test_refused(self):
+        for where in ("spawnd", "mavis module"):
+            for keyword, name in (("userid", "user"), ("groupid", "group")):
+                for value, text in (("4294967295", "%s id 4294967295 is not valid" % name),
+                                    ("0xffffffff", "%s id 4294967295 is not valid" % name),
+                                    ("4294967296", "expected an unsigned integer from 0 to 4294967295, but got '4294967296'"),
+                                    ("12abc", "expected an unsigned integer from 0 to 4294967295, but got '12abc'")):
+                    with self.subTest(where=where, keyword=keyword, value=value):
+                        code, out = self.parse("%s = %s" % (keyword, value), where)
+                        self.assertGreater(code, 0, out)
+                        self.assertIn(text, out)
+
+
 def type7(text, seed=2):
     """The Cisco type 7 form of text, as c7decode() in config.c reads it."""
     return "%02d" % seed + "".join("%02X" % (ord(c) ^ C7[(seed + i) % len(C7)]) for i, c in enumerate(text))
