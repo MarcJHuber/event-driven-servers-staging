@@ -36,6 +36,7 @@ import platform
 import re
 import resource
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -1555,9 +1556,11 @@ def pending(pid):
 
 
 def wait_for(test, condition, message, timeout=10):
+    """message: a text, or a function that gives the text at the end of the wait."""
     deadline = time.monotonic() + timeout
     while not condition():
-        test.assertLess(time.monotonic(), deadline, message)
+        if time.monotonic() >= deadline:
+            test.fail(message() if callable(message) else message)
         select.select([], [], [], 0.02)
 
 
@@ -2118,7 +2121,7 @@ class ListenerAtTheStart(DaemonTestCase):
     def wait_line(self, d, line, path=None):
         """Off Linux, start() can return before spawnd tried the later listeners."""
         path = path or d.stderr_path
-        wait_for(self, lambda: line in self.text(path), "%r not in %s:\n%s" % (line, path, self.text(path)))
+        wait_for(self, lambda: line in self.text(path), lambda: "%r not in %s:\n%s" % (line, path, self.text(path)))
 
     def spawn(self, listener, port=0, stdin=subprocess.DEVNULL, stderr=None, preexec_fn=None, env=None, asan_options="",
               extra=""):
@@ -2242,11 +2245,6 @@ class ListenerAtTheStart(DaemonTestCase):
 SCM_DONE, SCM_KEEPALIVE, SCM_DYING, SCM_MAX = 0, 1, 3, 5  # enum scm_token in mavis/scm.h
 
 
-def low_descriptor_limit():
-    """spawnd and its workers get 40 descriptors: a worker takes a quarter of them as users (SCM_MAX of 10)."""
-    resource.setrlimit(resource.RLIMIT_NOFILE, (40, 40))
-
-
 @unittest.skipUnless(LINUX, "the process titles are read through /proc")
 class WorkerLowersTheUserLimit(DaemonTestCase):
     """A worker with fewer than 240 descriptors lowers "users max" (SCM_MAX), and with it the user limit of spawnd.
@@ -2255,34 +2253,93 @@ class WorkerLowersTheUserLimit(DaemonTestCase):
     one more connection, found no worker for it and stopped ("BUG"). At the limit, its title said "accepting".
     """
 
+    def low_descriptor_spawn(self, spawn):
+        """The workers get 40 descriptors: a worker takes a quarter of them as users (SCM_MAX of 10).
+
+        Not spawnd: Linux compares the descriptors in flight of all processes of the user with the limit of the sender.
+        """
+        wrapper = self.scratch_file("worker", "#!/bin/sh\nulimit -n 40\nexec %s \"$@\"\n" % shlex.quote(binary()))
+        os.chmod(wrapper, 0o755)
+        return '\tspawn { exec = "%s" %s }\n' % (wrapper.replace("%", "%%"), spawn)  # ostypef() reads "%" in the path
+
     def wait_title(self, d, text):
-        wait_for(self, lambda: text in process_title(d.pid), "%r not in the title of spawnd: %r" % (text, process_title(d.pid)))
+        wait_for(self, lambda: text in process_title(d.pid), lambda: "%r not in the title of spawnd: %r" % (text, process_title(d.pid)))
+
+    def worker_users(self, d):
+        """The user counts in the titles of the workers; -1 for a worker that has not set its title yet."""
+        counts = [re.search(rb": (\d+) connection", process_title(pid)) for pid in d.workers()]
+        return sorted(int(m.group(1)) if m else -1 for m in counts)
+
+    def wait_worker_users(self, d, want):
+        wait_for(self, lambda: self.worker_users(d) == want, lambda: "the users of the workers: %r" % self.worker_users(d))
+
+    def forget_workers(self, d):
+        """Before the closes of the cleanup, after which spawnd may retire any worker above "instances min"."""
+        for pid in d.workers():
+            d.baseline.forget(pid)
 
     def test_spawnd_stops_accepting_at_the_lower_limit(self):
-        d = self.start_daemon(POLICY, preexec_fn=low_descriptor_limit,
-                              spawnd="\tspawn { instances min = 1 instances max = 2 users max = 60 }\n")
-        conns = []
-        for _ in range(20):
-            conns.append(socket.create_connection(d.addr))
+        d = self.start_daemon(POLICY, spawnd=self.low_descriptor_spawn("instances min = 1 instances max = 2 users max = 60"))
+        try:
+            self.wait_title(d, b"0 connections, accepting up to 20 more")  # spawnd read SCM_MAX of the first worker
+            conns = []
+            for _ in range(20):
+                conns.append(socket.create_connection(d.addr))
+                self.addCleanup(conns[-1].close)
+            wait_for(self, lambda: d.users() == 20, "spawnd does not count 20 users")
+            late = self.connect(daemon=d, timeout=10.0)
+            select.select([], [], [], 1.0)
+            self.assertIsNone(d.proc.poll(), "spawnd stopped:\n" + d.stderr_tail())
+            self.assertIn(b"20 connections, queueing new ones", process_title(d.pid))
+            conns.pop().close()
+            self.assertEqual(late.pap("alice", "alicepw").status_name, "PASS")
+            late.close()
+            conns.pop().close()
+            self.wait_title(d, b"18 connections, accepting up to 2 more")
+        finally:
+            self.forget_workers(d)
+
+    def test_scm_max_after_more_users_than_the_lower_limit(self):
+        """SCM_MAX comes after spawnd passed more users than the new limit: no new user goes to the full worker."""
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        hook.arm("pause-send-%d" % SCM_MAX)  # the first worker holds its SCM_MAX
+        d = hook.start_daemon(POLICY, spawnd=self.low_descriptor_spawn("instances min = 1 instances max = 2 users max = 60"))
+        try:
+            hook.wait(True)
+            conns = []
+            for _ in range(20):
+                conns.append(socket.create_connection(d.addr))
+                self.addCleanup(conns[-1].close)
+            self.wait_title(d, b"20 connections, accepting up to 100 more")
+            conns.append(socket.create_connection(d.addr))  # to a second worker, which sends SCM_MAX of 10
             self.addCleanup(conns[-1].close)
-        wait_for(self, lambda: d.users() == 20, "spawnd does not count 20 users")
-        late = self.connect(daemon=d, timeout=10.0)
-        select.select([], [], [], 1.0)
-        self.assertIsNone(d.proc.poll(), "spawnd stopped:\n" + d.stderr_tail())
-        self.assertIn(b"20 connections, queueing new ones", process_title(d.pid))
-        conns.pop().close()
-        self.assertEqual(late.pap("alice", "alicepw").status_name, "PASS")
-        late.close()
-        conns.pop().close()
-        self.wait_title(d, b"18 connections, accepting up to 2 more")
+            self.wait_title(d, b"21 connections, queueing new ones")
+            hook.go()
+            self.wait_worker_users(d, [1, 20])
+            late = self.connect(daemon=d, timeout=10.0)
+            select.select([], [], [], 1.0)
+            self.assertIsNone(d.proc.poll(), "spawnd stopped:\n" + d.stderr_tail())
+            self.assertIn(b"21 connections, queueing new ones", process_title(d.pid))
+            conns[0].close()  # 20 users: spawnd stays at the limit
+            self.wait_title(d, b"20 connections, queueing new ones")
+            self.wait_worker_users(d, [1, 19])
+            select.select([], [], [], 1.0)
+            self.assertEqual((self.worker_users(d), d.users()), ([1, 19], 20))
+            conns[1].close()  # the first worker: 18 users, above its limit of 10
+            self.assertEqual(late.pap("alice", "alicepw").status_name, "PASS")
+            self.wait_worker_users(d, [2, 18])
+            self.wait_title(d, b"20 connections, queueing new ones")
+            self.assertIsNone(d.proc.poll(), "spawnd stopped:\n" + d.stderr_tail())
+        finally:
+            self.forget_workers(d)
 
     def test_title_when_the_limit_is_lowered_at_the_limit(self):
         """spawnd passes "users max" connections to a worker that holds its SCM_MAX."""
         from test_radius_udp_queue import SpawndHook
         hook = SpawndHook(self)
         hook.arm("pause-send-%d" % SCM_MAX)  # in the worker: spawnd sends no SCM_MAX
-        d = hook.start_daemon(POLICY, preexec_fn=low_descriptor_limit,
-                              spawnd="\tspawn { instances min = 1 instances max = 1 users max = 12 }\n")
+        d = hook.start_daemon(POLICY, spawnd=self.low_descriptor_spawn("instances min = 1 instances max = 1 users max = 12"))
         hook.wait(True)
         conns = []
         for _ in range(12):
