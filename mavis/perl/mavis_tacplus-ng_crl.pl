@@ -36,6 +36,7 @@
 use lib '/usr/local/lib/mavis/';
 use strict;
 use Mavis;
+use Errno qw(ENOENT);
 use Fcntl qw(O_WRONLY O_CREAT O_NOFOLLOW O_NONBLOCK);
 use Getopt::Long;
 use IPC::Open3;
@@ -183,8 +184,8 @@ while ($in = <>) {
 	# RFC 5280 4.2.1.1: conforming CAs put the AKI key identifier into the certificates that they issue
 	$unreadable = 1 unless defined $cd{issueraki};
 
-	# a certificate that the module cannot identify does not pass
-	if ($unreadable || -f "$BASEDIR/$cd{issueraki}/$cd{serial}") {
+	# a certificate that the module cannot identify or check does not pass; ENOENT: no revocation file
+	if ($unreadable || !-d $BASEDIR || -e "$BASEDIR/$cd{issueraki}/$cd{serial}" || $! != ENOENT) {
 		$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
 		$result = MAVIS_FINAL;
 		goto bye;

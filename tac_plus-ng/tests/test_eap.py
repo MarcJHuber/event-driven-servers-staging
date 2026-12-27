@@ -6247,8 +6247,16 @@ def revoke(case, cert):
     open(os.path.join(case.daemon.tmp, "crl", aki, serial), "w").close()
 
 
+class CrlPerlModuleBasedir:
+    """The base directory of CRL_PL_MODULE, as "mavis_tacplus-ng_crl.pl --update" makes it; without it the module answers FAIL."""
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.path.join(self.daemon.tmp, "crl"), exist_ok=True)
+
+
 @unittest.skipIf(crl_perl_missing(), crl_perl_missing())
-class CrlPerlModuleUserBackend(EapTlsTestCase):
+class CrlPerlModuleUserBackend(CrlPerlModuleBasedir, EapTlsTestCase):
     """The documented script out of mavis_tacplus-ng_crl.pl with user backend = mavis: no ACK for an INFO request.
 
     With ACK, the daemon would make a user without a profile for each name, and the ruleset would permit it.
@@ -6484,7 +6492,7 @@ class CrlPerlModuleUpdate(unittest.TestCase):
 
 
 @unittest.skipIf(crl_perl_missing(), crl_perl_missing())
-class EapTlsCrlPerlModule(EapTlsTestCase):
+class EapTlsCrlPerlModule(CrlPerlModuleBasedir, EapTlsTestCase):
     """crl backend = mavis with the shipped mavis_tacplus-ng_crl.pl: it answers the CRL request for a configured user.
 
     The stub before the module records each request and gives it to the module without a result.
@@ -6525,7 +6533,7 @@ class EapTlsCrlPerlModule(EapTlsTestCase):
 
 
 @unittest.skipIf(crl_perl_missing(), crl_perl_missing())
-class EapTlsCrlPerlModuleCachedUser(EapTlsTestCase):
+class EapTlsCrlPerlModuleCachedUser(CrlPerlModuleBasedir, EapTlsTestCase):
     """As EapTlsCrlPerlModule, for a user that a password login put into the MAVIS cache (the stub answers the password)."""
 
     POLICY = ("\tradius.access log = authentication\n" + CRL_PL_MODULE + Stub.module(childs=(1, 1)) + eap_policy(users="")
@@ -6623,6 +6631,33 @@ class CrlPerlModuleCertdata(unittest.TestCase):
         self.assertEqual(self.answer('pskid="psknas"'), (None, "16"))
         self.assertEqual(self.answer('rpk="ab:cd"'), (None, "16"))
 
+    def answer_in(self, basedir, certdata='issueraki="ff",serial="0b"'):
+        """The result of one CRL request to the module with --basedir=basedir (None: no result)."""
+        request = f"0 TACPLUS\n49 CRL\n43 {certdata}\n=\n"
+        out = subprocess.run([PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), CRL_PL, "--basedir=" + basedir],
+                             input=request, capture_output=True, text=True, timeout=30, check=True).stdout
+        result = re.search(r"^6 (.*)$", out, re.M)
+        return result.group(1) if result else None
+
+    def test_basedir_that_does_not_exist_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.answer_in(os.path.join(tmp, "missing")), "NAK")
+
+    def test_aki_path_that_is_a_file_fails(self):
+        with tempfile.TemporaryDirectory() as basedir:
+            open(os.path.join(basedir, "ff"), "w").close()
+            self.assertEqual(self.answer_in(basedir), "NAK")
+
+    @unittest.skipIf(os.geteuid() == 0, "root can search any directory")
+    def test_basedir_without_search_access_fails(self):
+        with tempfile.TemporaryDirectory() as basedir:
+            os.makedirs(os.path.join(basedir, "ff"))
+            os.chmod(basedir, 0o600)
+            try:
+                self.assertEqual(self.answer_in(basedir), "NAK")
+            finally:
+                os.chmod(basedir, 0o700)
+
     def test_lookup_needs_a_basedir(self):
         env = {k: v for k, v in os.environ.items() if k != "BASEDIR"}
         for args, extra in (([], {}), ([], {"BASEDIR": ""}), (["--basedir="], {"BASEDIR": "/nonexistent/crl"})):
@@ -6633,13 +6668,14 @@ class CrlPerlModuleCertdata(unittest.TestCase):
                 self.assertIn("Usage: ", p.stderr)
 
     def test_lookup_basedir_option_before_the_environment(self):
-        with tempfile.TemporaryDirectory() as basedir:
+        # BASEDIR is a directory without the revocation file: with it, the certificate would get no result
+        with tempfile.TemporaryDirectory() as basedir, tempfile.TemporaryDirectory() as other:
             os.makedirs(os.path.join(basedir, "ff"))
             open(os.path.join(basedir, "ff", "0b"), "w").close()
             request = '0 TACPLUS\n49 CRL\n43 issueraki="ff",serial="0b"\n=\n'
             out = subprocess.run([PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), CRL_PL, "--basedir=" + basedir],
                                  input=request, capture_output=True, text=True, timeout=30, check=True,
-                                 env=dict(os.environ, BASEDIR="/nonexistent/crl")).stdout
+                                 env=dict(os.environ, BASEDIR=other)).stdout
         self.assertIn("\n6 NAK\n", "\n" + out)
 
     def test_lookup_takes_the_basedir_of_the_environment(self):

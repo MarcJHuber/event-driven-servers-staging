@@ -61,7 +61,7 @@ from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, cpu_seconds, f
                      needs_udp_diag, needs_wchan, radius, sample, syslog_outside, tacacs, tls, udp_diag_missing, wchan)
 from tactest.daemon import (alive, binary, candidate_ports, free_udp_port, parse_only, proc_stat, process_title, sigstop,
                             spawnd_queue, udp_sockets, unix_diag_missing)
-from test_eap import CRL_PL_MODULE, revoke
+from test_eap import CRL_PL_MODULE, CrlPerlModuleBasedir, crl_perl_missing, revoke
 from test_process import DoneMessagesWaitForSpawnd, resume
 
 TACTEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest")
@@ -6995,7 +6995,8 @@ class TlsMavisDevicePskQuote(TlsTestCase):
         self.assertIsNone(self.certdata('q"x'))
 
 
-class TlsCrlPerlModule(TlsTestCase):
+@unittest.skipIf(crl_perl_missing(), crl_perl_missing())
+class TlsCrlPerlModule(CrlPerlModuleBasedir, TlsTestCase):
     """crl backend = mavis with the shipped mavis_tacplus-ng_crl.pl: the CRL request checks the device certificate.
 
     The device has no mavis backend = yes. The stub before the module records each request and gives it to the module
@@ -7028,8 +7029,9 @@ class TlsCrlPerlModule(TlsTestCase):
         self.crl_requests(before)
 
 
+@unittest.skipIf(crl_perl_missing(), crl_perl_missing())
 @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
-class TlsCrlPerlModulePsk(TlsTestCase):
+class TlsCrlPerlModulePsk(CrlPerlModuleBasedir, TlsTestCase):
     """crl backend = mavis with mavis_tacplus-ng_crl.pl: a TLS PSK connection has no certificate and gets no request."""
 
     LISTEN = {"psk": "tls = yes tls psk = yes"}  # noqa: RUF012
