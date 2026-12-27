@@ -850,6 +850,10 @@ static void wipe_span(void *p)
 static void wipe_at_end(tac_session *session, void *p, size_t len)
 {
     struct wipe_span *w = mem_alloc(session->mem, sizeof(struct wipe_span));
+    if (!w) {
+	report(session, LOG_ERR, ~0, "mem_alloc (%s:%d)", __FILE__, __LINE__);
+	tac_exit(EX_OSERR);
+    }
     w->p = p;
     w->len = len;
     mem_add_free(session->mem, wipe_span, w);
