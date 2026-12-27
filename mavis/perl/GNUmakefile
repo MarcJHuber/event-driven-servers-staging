@@ -17,6 +17,7 @@ BACKENDS +=	tacplus_radius tacplus_sms tacplus_shadow
 BACKENDS +=	tacplus-ng_ldap
 BACKENDS +=	tacplus-ng-demo-host
 BACKENDS +=	tacplus-ng_ntlmauth
+BACKENDS +=	tacplus-ng_crl
 
 BI = $(patsubst %,$(M)/mavis_%.$(SUF), $(BACKENDS))
 

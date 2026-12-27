@@ -15,7 +15,7 @@
   # Usage:
 
   mavis module = external {
-        exec = ../../mavis/perl/mavis_tacplus-ng_crl.pl mavis_tacplus-ng_crl.pl "--basedir=/var/tac_plus-ng/crl"
+        exec = /usr/local/lib/mavis/mavis_tacplus-ng_crl.pl mavis_tacplus-ng_crl.pl "--basedir=/var/tac_plus-ng/crl"
         script out {
                 if ($TYPE == "TACPLUS" && $TACTYPE == "CRL" && !defined $RESULT) {
                         set $RESULT = "ACK"
