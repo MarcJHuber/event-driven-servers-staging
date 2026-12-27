@@ -350,14 +350,16 @@ static void get_hash(mavis_ctx *mcx, av_ctx *ac, char *buf)
     DebugIn(DEBUG_MAVIS);
     myMD5Init(&m);
     // the NUL is part of the salt; no C string key field of an older version gives this MD5 input
-    static const char salt[] = "tacinfo_cache 2";
+    static const char salt[] = "tacinfo_cache 3";
     myMD5Update(&m, (u_char *) salt, sizeof(salt));
     uint64_t hashbits = mcx->hashbits;
     for (int i = 0; i < AV_A_ARRAYSIZE; i++) {
-	char *t;
-	if ((hashbits & 1) && (t = av_get(ac, i))) {
-	    myMD5Update(&m, (u_char *) t, strlen(t));
-	    myMD5Update(&m, (u_char *) " ", 1);
+	if (hashbits & 1) {
+	    // a tag, and a value with its NUL: a missing attribute or a space in a value gives another input
+	    char *t = av_get(ac, i);
+	    myMD5Update(&m, (u_char *) (t ? "+" : "-"), 1);
+	    if (t)
+		myMD5Update(&m, (u_char *) t, strlen(t) + 1);
 	}
 	hashbits >>= 1;
     }

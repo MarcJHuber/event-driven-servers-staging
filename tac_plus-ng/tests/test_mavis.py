@@ -6774,6 +6774,56 @@ class TacinfoCacheRequestName(DaemonTestCase):
             self.assertEqual(f.read().split(), ["INFO", "AUTH", "INFO"])
 
 
+class CacheFileNameFields(DaemonTestCase):
+    """tacinfo_cache and tacauth_limit give two requests the same file only if each hash attribute is the same.
+
+    get_hash() joined the values with a space and left out a missing
+    attribute. The user "alice 10.1.2.3" without IPADDR (the client address
+    of the device is no IP address) then got the file of "alice" with
+    IPADDR 10.1.2.3.
+    """
+
+    CONFIG = None
+
+    def start(self, module, policy):
+        directory = tempfile.mkdtemp(prefix="cache-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory)
+        return self.start_daemon(module % directory + Stub.module(childs=(1, 1)) + BACKEND + policy)
+
+    def test_tacinfo_cache(self):
+        d = self.start('\tmavis module = tacinfo_cache { directory = "%s" }\n', SHELL_BY_GROUP)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "member": ["admins"]}})
+        with d.connect() as c:
+            r = c.author("alice", ["service=shell", "cmd="], rem_addr="10.1.2.3")
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]))
+        with d.connect() as c:
+            self.assertEqual(c.author("alice 10.1.2.3", ["service=shell", "cmd="], rem_addr="async").status_name, "FAIL")
+        with d.connect() as c:
+            r = c.author("alice", ["service=shell", "cmd="], rem_addr="10.1.2.3")
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]), "the file of alice")
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests()],
+                         [("alice", "ACK"), ("alice 10.1.2.3", "NOTFOUND")])
+
+    def test_tacauth_limit(self):
+        d = self.start("""
+	mavis module = tacauth_limit {
+		directory = "%s"
+		blacklist count = 1
+	}
+""", PERMIT)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw"}, "alice 10.1.2.3": {"password": "pw"}})
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "wrong", rem_addr="10.1.2.3").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice 10.1.2.3", "pw", rem_addr="async").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw", rem_addr="10.1.2.3").status_name, "FAIL", "the file of alice")
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests()],
+                         [("alice", "NAK"), ("alice 10.1.2.3", "ACK")])
+
+
 class SessionUserAttributes(DaemonTestCase):
     """The attributes (av_ctx) of the MAVIS answers that a session-specific user keeps."""
 
