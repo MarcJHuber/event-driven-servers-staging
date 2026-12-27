@@ -389,6 +389,29 @@ class ErrorLine(unittest.TestCase):
             code, out = check(path)
         self.assertEqual(code, 0, out)
 
+    def test_uucp_time_with_an_empty_list_item(self):
+        """strtok() skipped an empty item of a uucp list, so "Mo,,Tu" and "Mo," were taken without an error."""
+        for entry in ("Mo,,Tu", "Mo,", "Mo|", "Mo|,Tu", "Wk0800-1700,,Sa"):
+            with self.subTest(entry=entry):
+                self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { \"%s\" }\n}\n" % entry},
+                                       "main.cfg", 4, "Unrecognized 'uucp' style time specification '%s'" % entry)
+
+    def test_unquoted_uucp_time_with_an_empty_list_item(self):
+        """Without quotes, each comma is a token of its own: a comma that is not between two entries was skipped."""
+        for entry, text in (("Mo,,Tu", "Expected a time entry, but got ','"), (",Mo", "Expected a time entry, but got ','"),
+                            ("Mo,", "Expected a time entry after ',', but got '}'")):
+            with self.subTest(entry=entry):
+                self.assert_error_line({"main.cfg": self.HEAD + "\n\ttime t { %s }\n}\n" % entry}, "main.cfg", 4, text)
+
+    def test_uucp_time_lists(self):
+        for entry in ('"Mo,Tu"', '"Wk0800-1700|Sa"', '"Mo|Tu,We"', "Mo,Tu", "Mo , Tu", "Mo,\n\t\tTu"):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "main.cfg")
+                with open(path, "w") as f:
+                    f.write(self.HEAD + "\ttime t { %s }\n}\n" % entry)
+                code, out = check(path)
+                self.assertEqual(code, 0, out)
+
     def test_radius_attribute_without_a_dictionary(self):
         """The lookup of a radius[] attribute read through a NULL dictionary when no RADIUS dictionary was loaded."""
         for script in ("if (radius[User-Name] == x) permit", "set radius[User-Name] = x permit",

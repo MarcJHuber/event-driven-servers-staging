@@ -3219,17 +3219,25 @@ void parse_timespec(rb_tree_t *timespectable, struct sym *sym)
     sym_get(sym);
     parse(sym, S_openbra);
 
+    // 0: no entry yet, 1: after an entry, 2: after a comma
+    int state = 0;
     while (1)
 	switch (sym->code) {
 	case S_eof:
 	    parse_error(sym, "EOF unexpected");
 	case S_closebra:
+	    if (state == 2)
+		parse_error(sym, "Expected a time entry after ',', but got '%s'", sym->buf);
 	    sym_get(sym);
 	    return;
 	case S_comma:		// an unquoted uucp list ("Wk2305-0855,Sa") comes as one token per entry
+	    if (state != 1)
+		parse_error(sym, "Expected a time entry, but got '%s'", sym->buf);
+	    state = 2;
 	    sym_get(sym);
 	    continue;
 	default:{
+		state = 1;
 		struct mavis_tm **tm = &ts->tm;
 		while (*tm)
 		    tm = &(*tm)->next;
@@ -3306,9 +3314,13 @@ static void uucptime2cron(struct mavis_tm ***tail, char *string, int from, int t
 static int parse_uucptime(struct mavis_tm ***tail, char *in)
 {
     char buf[strlen(in) + 1];
-    char *uucptime, *next = strcpy(buf, in);
-    while ((uucptime = strtok(next, ",|"))) {
-	next = NULL;
+    char *next = strcpy(buf, in);
+    while (next) {
+	// not strtok(): it skips an empty item
+	char *uucptime = next;
+	next = strpbrk(next, ",|");
+	if (next)
+	    *next++ = 0;
 	char *dow = uucpdow2n(&uucptime);
 	if (!dow)
 	    return -1;
