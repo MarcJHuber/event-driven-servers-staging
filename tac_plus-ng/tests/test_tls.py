@@ -1331,7 +1331,7 @@ class RadiusOverTls11(TlsTestCase):
 
     new_rad_pak() adds the 18-byte attribute only for RADIUS/1.0. A profile
     whose attributes end exactly at the 4076-byte limit makes a legal
-    4096-byte packet; one byte past the limit must still be dropped.
+    4096-byte packet; one byte past the limit gives an Access-Reject.
     """
 
     LISTEN = {"tls": "tls = yes"}
@@ -1342,7 +1342,7 @@ class RadiusOverTls11(TlsTestCase):
         attrs = bytes([1, len(user) + 2]) + user.encode() + bytes([2, len(password) + 2]) + password.encode()
         return bytes([1, 0]) + struct.pack("!H", 20 + len(attrs)) + token + bytes(12) + attrs
 
-    def exchange11(self, user, password):
+    def exchange11(self, user, password, code=2):
         token = struct.pack("!I", 0x51ad1e55)
         request = self.request11(user, password, token)
 
@@ -1352,7 +1352,7 @@ class RadiusOverTls11(TlsTestCase):
         c.send_raw(request)
         raw = c.recv_raw()
 
-        self.assertEqual(raw[0], 2, "expected Access-Accept, got code %d" % raw[0])
+        self.assertEqual(raw[0], code, "expected code %d, got code %d" % (code, raw[0]))
         self.assertEqual(raw[4:8], token, "the reply token does not echo the request token")
         self.assertEqual(struct.unpack("!H", raw[2:4])[0], len(raw), "the reply length field is wrong")
         return raw
@@ -1388,11 +1388,10 @@ class RadiusOverTls11(TlsTestCase):
                          "the second reply does not start at the boundary; an extra byte followed the first reply")
         self.assertEqual(struct.unpack("!H", raw2[2:4])[0], len(raw2), "the second reply length field is wrong")
 
-    def test_attribute_past_the_boundary_is_dropped(self):
-        raw = self.exchange11("overflow-user", "overflowpw")
-        self.assertEqual([len(v) for v in radius11_avpairs(raw)], RADIUS11_OVERFLOW_VALUES[:-1],
-                         "an attribute past the 4076-byte boundary was sent")
-        self.assertEqual(len(raw), 20 + sum(8 + n for n in RADIUS11_OVERFLOW_VALUES[:-1]))
+    def test_attribute_past_the_boundary_rejects(self):
+        raw = self.exchange11("overflow-user", "overflowpw", code=3)
+        self.assertEqual(radius11_avpairs(raw), [], "an Access-Reject carries profile attributes")
+        self.assertEqual(len(raw), 20)
 
 
 class ListenerAaaProtocol(TlsTestCase):
