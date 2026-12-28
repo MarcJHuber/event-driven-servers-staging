@@ -1320,12 +1320,20 @@ class RegexMatchError(TacPlusTestCase):
 
 
 def follow_build():
-    """True for a tac_plus built with SUPPORT_FOLLOW (configure --with-cc="cc -DSUPPORT_FOLLOW"): only it parses "follow" in a host."""
+    """True for a tac_plus built with SUPPORT_FOLLOW (configure --with-cc="cc -DSUPPORT_FOLLOW"): only it parses "follow" in a host.
+
+    False for the parse error of a build without it; AssertionError for other answers.
+    """
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "follow.cfg")
         with open(path, "w") as f:
             f.write(config.render(config.TAC_PLUS, body="\thost = probe { address = 192.0.2.1/32 follow = 192.0.2.2 }\n"))
-        return parse_only(path, program="tac_plus")[0] == 0
+        code, out = parse_only(path, program="tac_plus")
+    if code == 0:
+        return True
+    if "Unrecognized keyword 'follow'" in out:
+        return False
+    raise AssertionError("the follow probe: exit code %d\n%s" % (code, out[-2000:]))
 
 
 class RegexMatchErrorFollow(TacPlusTestCase):
