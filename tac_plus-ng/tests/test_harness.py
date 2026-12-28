@@ -839,19 +839,24 @@ class ProcessTitle(unittest.TestCase):
 class Exiting(unittest.TestCase):
     """exiting(pid, starttime) is True only for a process that is not the one with this pid and starttime any more."""
 
+    @staticmethod
+    def environ(pid):
+        with open("/proc/%d/environ" % pid, "rb") as f:
+            return f.read()
+
     def process(self):
         p = subprocess.Popen(["sleep", "30"], env={"TACTEST": "1"})
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
+        # Popen() returns when execve() closes the close-on-exec fds, before create_elf_tables() sets the environment
+        self.assertEqual(poll(lambda: self.environ(p.pid), 5), b"TACTEST=1\0")
         return p, proc_stat(p.pid)[2]
 
     @unittest.skipUnless(LINUX, "/proc")
     @unittest.skipIf(os.geteuid() == 0, "root opens the /proc files of each process")
     def test_zombie(self):
         """Root owns the /proc files of a zombie, so the open of its environ gets EACCES: exiting() is True."""
-        p, start = self.process()
-        with open("/proc/%d/environ" % p.pid, "rb") as f:
-            self.assertEqual(f.read(), b"TACTEST=1\0")
+        p, start = self.process()     # process() read its environ
         self.assertFalse(daemon.exiting(p.pid, start))
         os.kill(p.pid, signal.SIGKILL)      # not reaped: a zombie
         self.assertTrue(poll(lambda: proc_stat(p.pid)[0] == "Z", 5))
