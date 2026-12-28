@@ -2514,6 +2514,9 @@ SSL_CTX *eap_ssl_init(tac_realm *r)
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
     SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET | SSL_OP_NO_RENEGOTIATION |
 			     SSL_OP_NO_COMPRESSION);
+#ifdef SSL_OP_CLEANSE_PLAINTEXT
+    SSL_CTX_set_options(ctx, SSL_OP_CLEANSE_PLAINTEXT);	// as the transport contexts in config.c:ssl_init()
+#endif
 
     /* Require the clientAuth EKU on peer certificates. */
     SSL_CTX_set_purpose(ctx, X509_PURPOSE_SSL_CLIENT);
