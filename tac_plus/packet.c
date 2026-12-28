@@ -253,13 +253,13 @@ static void delay_packet(struct context *, tac_pak *, int);
 
 void send_authen_reply(tac_session * session, int status, char *msg, int msg_len, u_char * data, int data_len, u_char flags)
 {
-    if (session->regex_match_error && status == TAC_PLUS_AUTHEN_STATUS_PASS) {
+    if (session->regex_match_error && (status == TAC_PLUS_AUTHEN_STATUS_PASS || status == TAC_PLUS_AUTHEN_STATUS_FOLLOW)) {
 	report(session, LOG_ERR, ~0, "user %s: regex match error, authentication fails", session->username);
 	status = TAC_PLUS_AUTHEN_STATUS_FAIL;
 	msg = NULL, msg_len = 0;	// no banner of a successful login
 	data = NULL, data_len = 0;
     }
-    if (session->user_rewrite_failed && (status == TAC_PLUS_AUTHEN_STATUS_ERROR || status == TAC_PLUS_AUTHEN_STATUS_FOLLOW)) {
+    if (session->user_rewrite_failed && status == TAC_PLUS_AUTHEN_STATUS_ERROR) {
 	report(session, LOG_ERR, ~0, "user %s: user name rewrite error, authentication fails", session->username);
 	status = TAC_PLUS_AUTHEN_STATUS_FAIL;
 	msg = NULL, msg_len = 0;

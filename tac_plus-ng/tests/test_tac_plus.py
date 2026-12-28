@@ -11,6 +11,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest import mock
@@ -1283,6 +1284,44 @@ class RegexMatchError(TacPlusTestCase):
                              {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
                 self.assertEqual((r.statuses[-1], "Welcome" in r.server_msg), (status, status == "PASS"), r)
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "ACK")])
+
+
+def follow_build():
+    """True for a tac_plus built with SUPPORT_FOLLOW (configure --with-cc="cc -DSUPPORT_FOLLOW"): only it parses "follow" in a host."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "follow.cfg")
+        with open(path, "w") as f:
+            f.write(config.render(config.TAC_PLUS, body="\thost = probe { address = 192.0.2.1/32 follow = 192.0.2.2 }\n"))
+        return parse_only(path, program="tac_plus")[0] == 0
+
+
+class RegexMatchErrorFollow(TacPlusTestCase):
+    """In a build with SUPPORT_FOLLOW, a match error makes the FOLLOW reply of a "follow" password a FAIL."""
+
+    CONFIG = """
+	acl = long-port { port =~ /^(a+)+$$/ }
+	user = alice {
+		login = follow 192.0.2.2
+		enable = follow 192.0.2.2
+		tag acl long-port = slow
+	}
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        if TAC_PLUS and not follow_build():
+            raise unittest.SkipTest("tac_plus without SUPPORT_FOLLOW")
+        super().setUpClass()
+
+    def test_login(self):
+        self.assertEqual(self.connect().ascii_login("alice", "pw", port=BACKTRACK).status_name, "FAIL")
+        self.assertEqual(self.connect().ascii_login("alice", "pw", port="tty0").status_name, "FOLLOW")
+
+    def test_enable(self):
+        """The log of the FAIL does not say "delegated"."""
+        self.assertEqual(self.connect().enable("", user="alice", port=BACKTRACK).status_name, "FAIL")
+        self.assertNotIn("delegated", self.wait_log("authentication", "enable 15"))
+        self.assertEqual(self.connect().enable("", user="alice", port="tty0").status_name, "FOLLOW")
 
 
 class LongBackendProfile(TacPlusTestCase):
