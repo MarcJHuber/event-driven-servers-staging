@@ -400,6 +400,7 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 
 
 static void acl_conf_copy(struct context *);
+static void acl_conf_hostname(struct context *);
 
 /* the commands that the session may use; "dunno": decided with the argument and path of the command */
 static void calc_requests(struct context *ctx, struct service_req *cmds, struct acl_set **as, set64 *req, set64 *dunno, set64 *log)
@@ -436,6 +437,8 @@ static void calc_all_requests(struct context *ctx)
 int acl_calc_requests(struct context *ctx)
 {
     ctx->regex_error = 0;
+    // a host element of a command rule compares the hostname value, which can depend on the user and TLS
+    acl_conf_hostname(ctx);
     calc_all_requests(ctx);
     return ctx->regex_error;
 }
@@ -676,6 +679,11 @@ void acl_set_deflate_level(struct context *ctx)
 }
 #endif
 
+static void acl_conf_hostname(struct context *ctx)
+{
+    ctx->hostname = acl_conv_eval_s(ctx, &hostname, NULL, NULL);
+}
+
 static void acl_conf_copy(struct context *ctx)
 {
     acl_conf_readme(ctx);
@@ -714,7 +722,7 @@ static void acl_conf_copy(struct context *ctx)
     ctx->loglevel = acl_conv_eval_ul(ctx, &loglevel, NULL, NULL);
     ctx->accept = acl_conv_eval_ui(ctx, &accept_conn, NULL, NULL);
     ctx->goodbye = acl_conv_eval_s(ctx, &goodbye, NULL, NULL);
-    ctx->hostname = acl_conv_eval_s(ctx, &hostname, NULL, NULL);
+    acl_conf_hostname(ctx);
     ctx->address_mismatch = acl_conv_eval_ui(ctx, &address_mismatch, NULL, NULL);
     ctx->ident_query = acl_conv_eval_ui(ctx, &ident_query, NULL, NULL);
     ctx->ascii_size_limit = acl_conv_eval_ll(ctx, &ascii_size_limit, NULL, NULL);
