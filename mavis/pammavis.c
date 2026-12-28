@@ -100,26 +100,42 @@ static int check_auth(char *user, char *pass, int chpass, const char **pamerr)
     return res;
 }
 
-// 0: printed; -1: no passwd entry; 1: the group list is not complete, printed the FAIL result; gids: NULL or read before
-static int print_credentials(char *user, const char *gids)
+struct credentials {
+    uid_t uid;
+    gid_t gid;
+    char *dir, *shell;
+    char gids[2048];
+};
+
+// 0: read; -1: no passwd entry; 1: the group list is not complete
+static int read_credentials(char *user, struct credentials *c)
 {
     struct passwd *pw = getpwnam(user);
-    if (pw) {
-	char buf[2048];
-	if (!gids && !(gids = groups_getlist(pw->pw_name, pw->pw_gid, buf, sizeof(buf)))) {
-	    printf("%d %s\n%d %s\n", AV_A_COMMENT, GROUPS_INCOMPLETE, AV_A_RESULT, AV_V_RESULT_FAIL);
-	    return 1;
-	}
-	printf("%d %lu\n", AV_A_UID, (u_long) pw->pw_uid);
-	printf("%d %lu\n", AV_A_GID, (u_long) pw->pw_gid);
-	printf("%d %s\n", AV_A_GIDS, gids);
-	if (pw->pw_dir)
-	    printf("%d %s\n", AV_A_HOME, pw->pw_dir);
-	if (pw->pw_shell)
-	    printf("%d %s\n", AV_A_SHELL, pw->pw_shell);
-	return 0;
+    if (!pw)
+	return -1;
+    if (!groups_getlist(pw->pw_name, pw->pw_gid, c->gids, sizeof(c->gids)))
+	return 1;
+    c->uid = pw->pw_uid;
+    c->gid = pw->pw_gid;
+    c->dir = pw->pw_dir ? Xstrdup(pw->pw_dir) : NULL;
+    c->shell = pw->pw_shell ? Xstrdup(pw->pw_shell) : NULL;
+    return 0;
+}
+
+// r: the result of read_credentials(); 1 prints the FAIL result
+static void print_credentials(int r, struct credentials *c)
+{
+    if (r) {
+	printf("%d %s\n%d %s\n", AV_A_COMMENT, GROUPS_INCOMPLETE, AV_A_RESULT, AV_V_RESULT_FAIL);
+	return;
     }
-    return -1;
+    printf("%d %lu\n", AV_A_UID, (u_long) c->uid);
+    printf("%d %lu\n", AV_A_GID, (u_long) c->gid);
+    printf("%d %s\n", AV_A_GIDS, c->gids);
+    if (c->dir)
+	printf("%d %s\n", AV_A_HOME, c->dir);
+    if (c->shell)
+	printf("%d %s\n", AV_A_SHELL, c->shell);
 }
 
 int main(int argc, char **argv)
@@ -128,7 +144,7 @@ int main(int argc, char **argv)
     extern int optind;
     int c;
 
-    char buf[4096], *user = NULL, *pass = NULL, *pass_new = NULL;
+    char buf[4096], *user = NULL, *pass = NULL, *pass_new = NULL, *gids_line = NULL;
     int tact_auth = 0;
     int tact_info = 0;
     int tact_chpw = 0;
@@ -162,7 +178,11 @@ int main(int argc, char **argv)
 	int mavis_attr;
 	char mavis_val[4096];
 	if (2 == sscanf(buf, "%d%[^\n]\n", &mavis_attr, mavis_val) && *mavis_val) {
-	    printf("%s", buf);
+	    if (mavis_attr == AV_A_GIDS) {	// printed with the answer, see keep_gids
+		free(gids_line);
+		gids_line = Xstrdup(buf);
+	    } else
+		printf("%s", buf);
 	    switch (mavis_attr) {
 	    case AV_A_USER:
 		user = strdup(mavis_val + 1);
@@ -185,28 +205,26 @@ int main(int argc, char **argv)
 	    default:;
 	    }
 	} else if (!strcmp(buf, "=\n")) {
+	    struct credentials cr = { 0 };
+	    int r = -2;		// -2: read_credentials() not called
+	    int result = MAVIS_FINAL;
+	    int keep_gids = 1;	// 0: the answer has the GIDS of this program, or none
 	    *buf = 0;
 
 	    if (tact_other)	// this program checks only AUTH and CHPW and answers INFO: the next module, if any, decides
-		printf("=%d\n", MAVIS_DOWN);	// the echo above keeps the result
+		result = MAVIS_DOWN;	// the echo above keeps the result
 	    else if (!user || !getpwnam(user))	// as in pammavis-mt: the next module decides
-		printf("=%d\n", MAVIS_DOWN);
+		result = MAVIS_DOWN;
 	    else if ((tact_auth && !pass) || (tact_chpw && (!pass || !pass_new)))	// a password is missing, as in pammavis-mt
-		printf("%d %s\n=%d\n", AV_A_RESULT, AV_V_RESULT_FAIL, MAVIS_FINAL);
+		printf("%d %s\n", AV_A_RESULT, AV_V_RESULT_FAIL);
 	    else if (pass) {
-		const char *pamerr = NULL, *gids = NULL;
-		char gids_buf[2048];
+		const char *pamerr = NULL;
 		int res = check_auth(user, pass, 0, &pamerr);
-		struct passwd *pw;
-		// the passwd entry and the group list before the password change, so that a FAIL leaves the password as it is
-		if ((res == PAM_SUCCESS || res == PAM_AUTHTOK_EXPIRED) && tact_chpw && pass_new) {
-		    if (!(pw = getpwnam(user))) {
-			pamerr = "passwd entry changed";
-			res = PAM_AUTH_ERR;
-		    } else if (!(gids = groups_getlist(pw->pw_name, pw->pw_gid, gids_buf, sizeof(gids_buf)))) {
-			pamerr = GROUPS_INCOMPLETE;
-			res = PAM_AUTH_ERR;
-		    }
+		// the passwd entry and the group list of the answer before the password change, so that a FAIL leaves the password as it is
+		if ((res == PAM_SUCCESS || res == PAM_AUTHTOK_EXPIRED) && tact_chpw && pass_new && (r = read_credentials(user, &cr))) {
+		    pamerr = r < 0 ? "passwd entry changed" : GROUPS_INCOMPLETE;
+		    res = PAM_AUTH_ERR;
+		    keep_gids = 0;
 		}
 		if ((res == PAM_SUCCESS || res == PAM_AUTHTOK_EXPIRED) && tact_chpw && pass_new) {
 		    free(pass);
@@ -217,43 +235,47 @@ int main(int argc, char **argv)
 
 		switch (res) {
 		case PAM_SUCCESS:
-		    switch (print_credentials(user, gids)) {
-		    case -1:	// not found by getpwnam()
-			printf("=%d\n", MAVIS_DOWN);
-			break;
-		    case 0:	// PAM checks each password: the daemon must not keep a hash of it
-			printf("%d %s\n%d %s\n%d 1\n=%d\n", AV_A_RESULT, AV_V_RESULT_OK, AV_A_DBPASSWORD, pass,
-			       AV_A_PASSWORD_ONESHOT, MAVIS_FINAL);
-			break;
-		    default:
-			printf("=%d\n", MAVIS_FINAL);
+		    if (r == -2)
+			r = read_credentials(user, &cr);
+		    if (r < 0)	// not found by getpwnam()
+			result = MAVIS_DOWN;
+		    else {
+			print_credentials(r, &cr);
+			keep_gids = 0;
+			if (!r)	// PAM checks each password: the daemon must not keep a hash of it
+			    printf("%d %s\n%d %s\n%d 1\n", AV_A_RESULT, AV_V_RESULT_OK, AV_A_DBPASSWORD, pass, AV_A_PASSWORD_ONESHOT);
 		    }
 		    break;
 		case PAM_USER_UNKNOWN:
-		    printf("=%d\n", MAVIS_DOWN);
+		    result = MAVIS_DOWN;
 		    break;
 		case PAM_AUTHTOK_EXPIRED:
 		    if (caller_cap_chpw) {
-			printf("%d %s\n%d %s\n%d 1\n=%d\n", AV_A_RESULT, AV_V_RESULT_OK, AV_A_DBPASSWORD, pass, AV_A_PASSWORD_MUSTCHANGE, MAVIS_FINAL);
+			printf("%d %s\n%d %s\n%d 1\n", AV_A_RESULT, AV_V_RESULT_OK, AV_A_DBPASSWORD, pass, AV_A_PASSWORD_MUSTCHANGE);
 			break;
 		    }
 		default:
 		    if (pamerr)
 			printf("%d %s\n", AV_A_COMMENT, pamerr);
-		    printf("%d %s\n=%d\n", AV_A_RESULT, AV_V_RESULT_FAIL, MAVIS_FINAL);
+		    printf("%d %s\n", AV_A_RESULT, AV_V_RESULT_FAIL);
 		    break;
 		}
-	    } else {
-		int r = print_credentials(user, NULL);
-		if (r < 0)
-		    printf("=%d\n", MAVIS_DOWN);
-		else {
-		    if (tact_info && !r)
-			printf("%d %s\n", AV_A_RESULT, AV_V_RESULT_OK);
-
-		    printf("=%d\n", MAVIS_FINAL);
-		}
+	    } else if ((r = read_credentials(user, &cr)) < 0)
+		result = MAVIS_DOWN;
+	    else {
+		print_credentials(r, &cr);
+		keep_gids = 0;
+		if (tact_info && !r)
+		    printf("%d %s\n", AV_A_RESULT, AV_V_RESULT_OK);
 	    }
+
+	    if (keep_gids && gids_line)
+		printf("%s", gids_line);
+	    printf("=%d\n", result);
+	    free(cr.dir);
+	    free(cr.shell);
+	    free(gids_line);
+	    gids_line = NULL;
 
 	    fflush(stdout);
 

@@ -14,6 +14,7 @@ cannot be made (CI sets it, so that a skip cannot pass).
 """
 
 import os
+import pwd
 import shutil
 import subprocess
 import sys
@@ -141,6 +142,48 @@ int getpwnam_r(const char *name, struct passwd *pwd, char *buf, size_t len, stru
         return 0;
     }
     return real(name, pwd, buf, len, result);
+}
+"""
+
+# LD_PRELOAD: the passwd entry has other ids and another home directory once pam_chauthtok() starts
+PASSWD_CHANGES_IN_CHAUTHTOK = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pwd.h>
+#include <stddef.h>
+
+static int changed;
+
+int pam_chauthtok(void *ph, int flags)
+{
+    int (*real)(void *, int) = (int (*)(void *, int)) dlsym(RTLD_NEXT, "pam_chauthtok");
+    changed = 1;
+    return real(ph, flags);
+}
+
+static struct passwd *change(struct passwd *pw)
+{
+    if (pw && changed) {
+        pw->pw_uid = 4242;
+        pw->pw_gid = 4242;
+        pw->pw_dir = "/changed";
+    }
+    return pw;
+}
+
+struct passwd *getpwnam(const char *name)
+{
+    struct passwd *(*real)(const char *) = (struct passwd *(*)(const char *)) dlsym(RTLD_NEXT, "getpwnam");
+    return change(real(name));
+}
+
+int getpwnam_r(const char *name, struct passwd *pwd, char *buf, size_t len, struct passwd **result)
+{
+    int (*real)(const char *, struct passwd *, char *, size_t, struct passwd **) =
+        (int (*)(const char *, struct passwd *, char *, size_t, struct passwd **)) dlsym(RTLD_NEXT, "getpwnam_r");
+    int r = real(name, pwd, buf, len, result);
+    change(*result);
+    return r;
 }
 """
 
@@ -342,15 +385,12 @@ class LegacyRequests(unittest.TestCase):
         tmp = mount_many_groups(self)
         for backend in (PAMMAVIS_LEGACY, PAMMAVIS):
             for name, request in (("INFO", "49 INFO\n"), ("AUTH", "49 AUTH\n8 pw\n")):
-                if os.path.exists(backend):
-                    with self.subTest(os.path.basename(backend), request=name):
-                        result, pairs, verdict = self.answer(request, "NFD", backend)
-                        self.assertEqual((result, pairs.get("17"), verdict), ("NAK", "group list incomplete", "=0"))
-                        self.assertNotIn("24", pairs)
-        with self.subTest("pammavis-mt", request="AUTH with GIDS"):     # pammavis echoes the request lines
-            result, pairs, verdict = self.answer("49 AUTH\n8 pw\n24 99\n", "NFD", PAMMAVIS)
-            self.assertEqual((result, pairs.get("17"), verdict), ("NAK", "group list incomplete", "=0"))
-            self.assertNotIn("24", pairs)
+                for gids in ("", "24 99\n"):     # the back-ends echo the request lines
+                    if os.path.exists(backend):
+                        with self.subTest(os.path.basename(backend), request=name, gids=gids):
+                            result, pairs, verdict = self.answer(request + gids, "NFD", backend)
+                            self.assertEqual((result, pairs.get("17"), verdict), ("NAK", "group list incomplete", "=0"))
+                            self.assertNotIn("24", pairs)
         cfg = os.path.join(tmp, "mavistest.cfg")
         with open(cfg, "w") as f:
             # the asciiftp module after it would set GIDS if the pam module did not end the request
@@ -378,8 +418,9 @@ class LegacyRequests(unittest.TestCase):
                 with self.subTest(os.path.basename(backend)):
                     if os.path.exists(CHANGED_OK):
                         os.unlink(CHANGED_OK)
-                    result, pairs, verdict = self.answer("49 CHPW\n8 old\n50 new\n", "NFD", backend)
+                    result, pairs, verdict = self.answer("49 CHPW\n8 old\n50 new\n24 99\n", "NFD", backend)
                     self.assertEqual((result, pairs.get("17"), verdict), ("NAK", "group list incomplete", "=0"))
+                    self.assertNotIn("24", pairs)
                     self.assertFalse(os.path.exists(CHANGED_OK), "PAM changed the password")
 
     def test_no_password_change_when_the_passwd_entry_goes(self):
@@ -387,10 +428,36 @@ class LegacyRequests(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="tactest-getpwnam-")
         self.addCleanup(shutil.rmtree, tmp)
         env = preload_env(compile_library(self, tmp, "getpwnam_once.so", GETPWNAM_ONCE, "-ldl"))
-        result, pairs, verdict = self.answer("49 CHPW\n8 old\n50 new\n", "NFD", env=env)
+        result, pairs, verdict = self.answer("49 CHPW\n8 old\n50 new\n24 99\n", "NFD", env=env)
         self.assertFalse(os.path.exists(CHANGED_OK), "PAM changed the password")
         self.assertEqual((result, pairs.get("17"), verdict), ("NAK", "passwd entry changed", "=0"))
         self.assertNotIn("24", pairs)
+
+    def test_password_change_answers_the_entry_from_before_the_change(self):
+        """CHPW: UID, GID, HOME and GIDS of the answer come from one passwd entry, read before PAM changes the password."""
+        tmp = tempfile.mkdtemp(prefix="tactest-chauthtok-")
+        self.addCleanup(shutil.rmtree, tmp)
+        env = preload_env(compile_library(self, tmp, "passwd_changes.so", PASSWD_CHANGES_IN_CHAUTHTOK, "-ldl"))
+        root = pwd.getpwnam("root")
+        for backend in (PAMMAVIS_LEGACY, PAMMAVIS):
+            if os.path.exists(backend):
+                with self.subTest(os.path.basename(backend)):
+                    if os.path.exists(CHANGED_OK):
+                        os.unlink(CHANGED_OK)
+                    result, pairs, verdict = self.answer("49 CHPW\n8 old\n50 new\n", "NFD", backend, env=env)
+                    self.assertTrue(os.path.exists(CHANGED_OK), "PAM did not change the password")
+                    self.assertEqual((result, verdict), ("ACK", "=0"))
+                    self.assertEqual((pairs.get("9"), pairs.get("10"), pairs.get("19")),
+                                     (str(root.pw_uid), str(root.pw_gid), root.pw_dir))
+                    self.assertEqual(pairs.get("24", "").split(",")[0], str(root.pw_gid))
+
+    def test_request_gids_stays_in_an_answer_without_credentials(self):
+        """The GIDS of the request stays when the back-end leaves the user to the next module."""
+        for backend in (PAMMAVIS_LEGACY, PAMMAVIS):
+            if os.path.exists(backend):
+                with self.subTest(os.path.basename(backend)):
+                    result, pairs, verdict = self.answer("49 AUTH\n8 pw\n24 99\n", "ACK", backend, "nosuchuser")
+                    self.assertEqual((result, pairs.get("24"), verdict), ("ACK", "99", "=16"))
 
     def test_group_lookup_error(self):
         """The PAM back-ends answer FAIL when getgrouplist() fails."""
