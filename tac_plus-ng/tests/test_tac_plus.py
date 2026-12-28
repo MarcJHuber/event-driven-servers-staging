@@ -2303,6 +2303,20 @@ class PasswordChangeAccess(TacPlusTestCase):
         self.assertEqual(self.chpass(d, "bob").statuses[-1], "FAIL")
         self.assertEqual(stub.requests(type="CHPW"), [])
 
+    def test_expired_user_after_a_match_error(self):
+        """An expired user whose tag ACL stops with a match error: the log of the early FAIL keeps the reason "expired"."""
+        d = self.start_daemon("\tacl = long-port { port =~ /^(a+)+$$/ }\n\tuser = bob { login = mavis valid until = 2000-01-01 tag acl long-port = x }\n"
+                              + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": "pw", "new_password": "new"}})
+        with d.connect() as c:
+            s = c.session()
+            r = s.dialog(s.start(user="bob", action=2, authen_type=AUTHEN_TYPE_ASCII, port=BACKTRACK, rem_addr="192.0.2.1"),
+                         {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        self.wait_log("authentication", "\tbob\t%s\t192.0.2.1\tpassword change failed (expired)" % BACKTRACK, daemon=d)
+        self.assertEqual(stub.requests(), [])
+
     def test_prefetched_user(self):
         """The profile of the INFO answer has the ACL."""
         d, stub = self.daemon_and_stub("", MAVIS_BACKEND.replace("mavis chpass", "mavis prefetch chpass"))
@@ -2351,6 +2365,31 @@ class PasswordChangeAccess(TacPlusTestCase):
                         self.wait_log("authentication", "\talice\t%s\t192.0.2.1\tpassword change %s" % (port, result), daemon=d)
                         self.assertEqual([e["type"] for e in stub.requests() if e["type"] == "CHPW"], ["CHPW"] if status == "PASS" else [])
                 self.assertEqual([e["type"] for e in stub.requests()], before + ["CHPW"])
+
+    def test_match_error_in_the_debug_lookup_comes_before_the_password_change(self):
+        """The debug lookup after the CHPW answer has the tag of the user and reaches a tag ACL with a match error: FAIL, and no CHPW request."""
+        # the first debug lookup has no tag and goes to the group plain; with the tag "t", the member chain goes to the group t
+        groups = """
+	acl = long-port { port =~ /^(a+)+$$/ }
+	acl = all-nas { nas = 0.0.0.0/0 }
+	group = plain { }
+	group = t { tag acl long-port = x }
+	group = mid { member = plain/t }
+	host = local { address = 127.0.0.1/32 motd banner = "Welcome" }
+"""
+        d = self.start_daemon(groups + "\tuser = alice { login = mavis mavis realm = default client = permit 0.0.0.0/0 server = permit 0.0.0.0/0"
+                              " acl = all-nas hushlogin = no message = hi tag = t member = mid }\n" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}})
+        for port, status, result in ((BACKTRACK, "FAIL", "failed (denied)"), ("tty0", "PASS", "succeeded")):
+            with self.subTest(port=port), d.connect() as c:
+                s = c.session()
+                r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port=port, rem_addr="192.0.2.1"),
+                             {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
+                self.assertEqual((r.statuses[-1], "Welcome" in r.server_msg), (status, status == "PASS"), r)
+                self.wait_log("authentication", "\talice\t%s\t192.0.2.1\tpassword change %s" % (port, result), daemon=d)
+                # after an ACK, the static user keeps the new password in its password data, and a later change sends no CHPW request
+                self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "ACK")] if status == "PASS" else [])
 
     def time_window_daemon(self):
         """A daemon whose ACL permits alice only before a minute boundary, and that boundary.

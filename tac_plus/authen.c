@@ -819,11 +819,14 @@ static void do_chpass(tac_session *session)
 	// the reply of a wrong old password: no reject banner before the backend checks the password
 	if (session->user) {
 	    char *umsg;
+	    u_int debug;
 	    session->access_precheck = 1;
 	    res = cfg_get_access(session, &hint);
-	    motd_lookups(session, &umsg);	// they can reach a tag ACL that the access checks did not reach
+	    // the walks of the member chain after the answer: they can reach a tag ACL that the access checks did not reach
+	    cfg_get_debug(session, &debug);	// lookup_and_set_user() after the answer has the tag of set_taglist()
+	    motd_lookups(session, &umsg);
 	    session->access_precheck = 0;
-	    if (res != TAC_PLUS_AUTHEN_STATUS_PASS || session->regex_match_error || user_invalid(session->user, &hint) != TAC_PLUS_AUTHEN_STATUS_PASS) {
+	    if (res != TAC_PLUS_AUTHEN_STATUS_PASS || user_invalid(session->user, &hint) != TAC_PLUS_AUTHEN_STATUS_PASS || session->regex_match_error) {
 		report_auth(session, "password change", hint);
 		mem_free(session->mem, &session->password_bad);	// the delay of a wrong old password, as in check_access()
 		session->password_bad = session->password;
