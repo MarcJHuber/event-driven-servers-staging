@@ -880,6 +880,7 @@ static int init_rad_mfa(tac_session *session, enum token *res, char *info, enum 
     return 0;
 }
 
+#ifdef WITH_SSL
 static void do_rad_mfa_eap(tac_session *session);
 
 static int init_rad_mfa_eap(tac_session *session, enum token *res, char *info, enum hint_enum hint, char *resp)
@@ -897,6 +898,7 @@ static int init_rad_mfa_eap(tac_session *session, enum token *res, char *info, e
     }
     return 0;
 }
+#endif
 
 static void do_mfa(tac_session *session)
 {
@@ -1167,6 +1169,7 @@ static int query_mavis_info_eap(tac_session *session, void (*f)(tac_session *), 
     return 0;
 }
 
+#ifdef WITH_SSL
 static void do_rad_mfa_eap(tac_session *session)
 {
     if (query_mavis_mfa(session, do_rad_mfa_eap))
@@ -1179,6 +1182,7 @@ static void do_rad_mfa_eap(tac_session *session)
     report_auth(session, session->mfa_info, session->mfa_hint, session->mavisauth_res);
     eap_identity_authorize_final(session);
 }
+#endif
 
 static char eap_info[] = "radius eap-tls login";
 
