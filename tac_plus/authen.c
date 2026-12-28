@@ -1123,7 +1123,9 @@ static void do_ascii_login(tac_session *session)
 	hint = hint_failed_password_retry;
 	session->password_bad_again = 1;
     } else {
+	session->access_precheck = session->passwd_mustchange;	// the login succeeds only with the password change
 	res = check_access(session, pwdat, session->password, &hint, &resp, &follow);
+	session->access_precheck = 0;
 	session->password_bad_again = 0;
     }
 

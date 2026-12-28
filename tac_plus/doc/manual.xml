@@ -1243,6 +1243,16 @@ enable user acl = custom_enable_acl</screen>
               request (for example, a tag ACL, the password ACL or the
               <literal>mavis user filter</literal>) sets its context at that
               time.</para>
+              <para>A login that must change the password does its access
+              checks in the same way: a <literal>context</literal> that these
+              checks set takes effect when MAVIS accepts the change in the
+              password change dialog. If the login fails, or the dialog ends
+              without a change, the context of the connection does not
+              change. If the profile of a user from
+              <literal>prefetch</literal> requires a password change, but the
+              login password of the user does not come from MAVIS, tac_plus
+              sends no password change to MAVIS, and the context of the
+              login checks does not take effect.</para>
               <para>After MAVIS accepts the change, the reply can still be
               FAIL. tac_plus checks <literal>valid from</literal> and
               <literal>valid until</literal> of the user and of its groups

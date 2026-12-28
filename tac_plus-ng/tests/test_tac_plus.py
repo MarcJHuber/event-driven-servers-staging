@@ -2620,6 +2620,56 @@ class PasswordChangeContext(TacPlusTestCase):
             time.sleep(0.5)
             self.assertEqual(self.shell(c), "FAIL")
 
+    def must_change_login(self, c, port="tty0"):
+        """An ASCII login that MAVIS accepts with PASSWORD_MUSTCHANGE: the session and the prompt for the old password."""
+        s = c.session()
+        self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII, port=port).status_name, "GETPASS")
+        first = s.cont("pw")
+        self.assertEqual(first.status_name, "GETDATA", first)
+        return s, first
+
+    def test_refused_change_in_a_must_change_dialog(self):
+        """The backend refuses the change of a login that must change the password: the login sets no context."""
+        d, stub = self.mark_daemon(user={"mustchange": True})
+        with d.connect() as c:
+            s, first = self.must_change_login(c)
+            r = s.dialog(first, {"GETDATA": ["bad", "new", "new"]})
+            self.assertEqual(r.statuses[-1], "FAIL", r)
+            self.assertEqual(self.shell(c), "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("CHPW", "NAK")])
+
+    def test_successful_change_in_a_must_change_dialog(self):
+        """The context of a login that must change the password takes effect on the CHPW ACK of its dialog."""
+        d, stub = self.mark_daemon(user={"mustchange": True})
+        with d.connect() as c:
+            s, first = self.must_change_login(c)
+            r = s.dialog(first, {"GETDATA": ["pw", "new", "new"]})
+            self.assertEqual(r.statuses[-1], "PASS", r)
+            self.assertEqual(self.shell(c), "PASS_ADD")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("CHPW", "ACK")])
+
+    def test_aborted_must_change_dialog_sets_no_context(self):
+        """A login that must change the password and stops the dialog sets no context."""
+        d, stub = self.mark_daemon(user={"mustchange": True})
+        with d.connect() as c:
+            s, first = self.must_change_login(c)
+            self.assertEqual(s.cont("").status_name, "FAIL")
+            self.assertEqual(self.shell(c), "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK")])
+
+    def test_denied_must_change_login_sets_no_context(self):
+        """A login that must change the password and that the access checks deny sets no context."""
+        d = self.start_daemon(self.MARK.replace("acl script = mark { context = changed permit }",
+                                                "acl = port9 { port = tty9 }\n\tacl script = mark { context = changed if (acl == port9) deny permit }")
+                              + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new", "mustchange": True}})
+        with d.connect() as c:
+            r = c.ascii_login("alice", "pw", port="tty9")
+            self.assertEqual(r.status_name, "FAIL", r)
+            self.assertEqual(self.shell(c, port="tty9"), "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK")])
+
 
 class MavisListValues(TacPlusTestCase):
     """TACMEMBER and TACCLIENT of a backend: the list values of that one attribute, taken literally."""
