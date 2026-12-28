@@ -8086,6 +8086,26 @@ class EapMd5Parse(unittest.TestCase):
             ca.remove()
 
     @unittest.skipUnless("openssl" in features(), "EAP needs a build with OpenSSL")
+    def test_child_block_without_method_keeps_parent_methods(self):
+        """A child eap {} block that only sets a limit keeps the md5 method of its parent."""
+        code, out = self.parse("\teap {\n\t\teap-method = md5\n\t}\n"
+                               "\trealm lab {\n\t\teap {\n\t\t\ttimeout = 30\n\t\t}\n\t}\n")
+        self.assertEqual(code, 0, out)
+
+    @unittest.skipUnless("openssl" in features(), "EAP needs a build with OpenSSL")
+    @unittest.skipUnless(tls.openssl_available(), "no openssl command to make certificates")
+    def test_eap_yes_below_eap_no(self):
+        """"eap = yes" below a realm with "eap = no" parses again (exit 70 before); -P does not show which methods it has."""
+        ca = tls.CA("eap-md5-parse-ca")
+        try:
+            files = '\t\tcert-file = "%s"\n\t\tkey-file = "%s"\n\t\tca-file = "%s"\n' % (ca.server[0], ca.server[1], ca.cert)
+            code, out = self.parse("\teap {\n\t\teap-method = tls,md5\n" + files + "\t}\n"
+                                   "\trealm mid {\n\t\teap = no\n\t\trealm lab {\n\t\t\teap = yes\n\t\t}\n\t}\n")
+            self.assertEqual(code, 0, out)
+        finally:
+            ca.remove()
+
+    @unittest.skipUnless("openssl" in features(), "EAP needs a build with OpenSSL")
     def test_child_eap_no(self):
         """A child realm with "eap = no" under an md5 parent parses (no runtime check)."""
         code, out = self.parse("\teap {\n\t\teap-method = md5\n\t}\n\trealm lab {\n\t\teap = no\n\t}\n")

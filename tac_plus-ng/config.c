@@ -571,7 +571,12 @@ void complete_realm(tac_realm *r)
 	if (!has_key)		// a child without a certificate of its own takes the TLS setup error of its parent
 	    r->tls_failed |= rp->tls_failed;
     }
-    if (r->eap_tls_ok == TRISTATE_YES || r->eap_md5_ok == TRISTATE_YES) {
+    // without eap-method in this realm or a parent, EAP means EAP-TLS
+    if (r->eap == TRISTATE_YES && r->eap_tls_ok == TRISTATE_DUNNO && r->eap_md5_ok == TRISTATE_DUNNO)
+	r->eap_tls_ok = TRISTATE_YES;
+    // "eap = no" keeps the methods for the child realms, but this realm does not set up EAP
+    int eap_tls = r->eap == TRISTATE_YES && r->eap_tls_ok == TRISTATE_YES;
+    if (eap_tls || (r->eap == TRISTATE_YES && r->eap_md5_ok == TRISTATE_YES)) {
 	if (r->eap_verify_client < 0)
 	    r->eap_verify_client = 1;
 	if (r->eap_identity_source == S_unknown)
@@ -592,7 +597,7 @@ void complete_realm(tac_realm *r)
 	}
     }
 #ifndef WITH_CRYPTO
-    if (r->eap_tls_ok == TRISTATE_YES) {
+    if (eap_tls) {
 	/* eap_add_mppe() is compiled out without crypto, so the success
 	   path cannot attach MS-MPPE-Recv-Key/Send-Key. Accept the build,
 	   but make the limitation visible at startup and with -P. */
@@ -601,7 +606,7 @@ void complete_realm(tac_realm *r)
 		   common_data.conffile, r->name.txt);
     }
 #endif
-    if (r->eap_tls_ok == TRISTATE_YES) {
+    if (eap_tls) {
 	if (!r->eap_cert || !r->eap_key) {
 	    report_cfg_error(LOG_ERR, ~0,
 			   "%s: realm %s: EAP requires cert-file and key-file",
@@ -2621,16 +2626,11 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    if (sym->code == S_equal) {
 		sym_get(sym);
 		r->eap = parse_bool(sym) ? TRISTATE_YES : TRISTATE_NO;
-		if (r->eap == TRISTATE_NO) {
-		    r->eap_tls_ok = TRISTATE_NO;
-		    r->eap_md5_ok = TRISTATE_NO;
-		}
 		continue;
 	    }
 	    parse(sym, S_openbra);
 	    r->eap = TRISTATE_YES;
 	    r->eap_config = 1;
-	    r->eap_tls_ok = TRISTATE_YES;
 	    while (sym->code != S_closebra) {
 		switch (sym->code) {
 		case S_eap_method:
