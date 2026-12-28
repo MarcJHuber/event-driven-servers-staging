@@ -2628,6 +2628,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    parse(sym, S_openbra);
 	    r->eap = TRISTATE_YES;
 	    r->eap_config = 1;
+	    r->eap_tls_ok = TRISTATE_YES;
 	    while (sym->code != S_closebra) {
 		switch (sym->code) {
 		case S_eap_method:
