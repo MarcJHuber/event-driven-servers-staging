@@ -647,7 +647,8 @@ void complete_realm(tac_realm *r)
 	}
     }
     if (r->eap == TRISTATE_YES && r->eap_tls_ok != TRISTATE_YES && r->eap_md5_ok != TRISTATE_YES) {
-	report(NULL, LOG_ERR, ~0, "realm %s: EAP enabled without any EAP method", r->name.txt);
+	report_cfg_error(LOG_ERR, ~0, "%s: realm %s: EAP enabled without any EAP method", common_data.conffile, r->name.txt);
+	exit(EX_SOFTWARE);
     }
 #endif
     if (r->realms) {
