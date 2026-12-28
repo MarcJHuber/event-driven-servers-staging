@@ -151,6 +151,8 @@ def sanitizer_findings(out):
 class Samples(unittest.TestCase):
     def test_samples_parse(self):
         for name in samples():
+            if name in NEEDS_OPENSSL and "openssl" not in features():
+                continue
             if name in SAMPLE_EXCLUDED:
                 continue
             with self.subTest(sample=name):
