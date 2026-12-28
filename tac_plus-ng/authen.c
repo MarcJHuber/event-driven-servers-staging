@@ -1058,7 +1058,6 @@ static void do_mab_eap(tac_session *session)
     }
 
     if (!session->user && (S_deny == lookup_and_set_endpoint(session))) {
-	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
 	res = S_deny;
 	goto done;
     }
