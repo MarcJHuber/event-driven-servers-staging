@@ -98,6 +98,7 @@ NEEDS_OPENSSL = {
     "sample/tac_plus-ng-radsec.cfg": "but got 'tls'",
     "sample/tls-fingerprint-demo/tac_plus-ng-fingerprint.cfg": "but got 'tls'",
     "sample/tac_plus-ng-eap.cfg": "but got 'eap'",
+    "sample/tac_plus-ng-eap-md5.cfg": "but got 'eap'",
 }
 
 # These exercise the realm eap block, which only exists in OpenSSL builds.
