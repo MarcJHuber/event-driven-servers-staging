@@ -1038,13 +1038,12 @@ device router.example.com {
                   <entry>
                     <literal>${authen-type}</literal>
                   </entry>
-                  <entry>For TACACS+: <literal>ascii</literal><literal>ascii</literal>/<literal>pap</literal>/<literal>chap</literal>/<literal>mschap</literal>/<literal>mschapv2</literal>, 
-                    for RADIUS: <literal>pap</literal><literal>chap</literal>/<literal>ms-chap</literal>/<literal>authorization</literal>/<literal>eap-tls</literal>/<literal>eap-md5</literal>/<literal>mab-eap</literal>/<literal>call-check</literal>/<literal>dacl</literal></entry> 
                 </row>
                 <row>
                   <entry>
                     <literal>${authen-service}</literal>
                   </entry>
+                  <entry><literal>ascii</literal><literal>ascii</literal>/<literal>pap</literal>/<literal>chap</literal>/<literal>mschap</literal>/<literal>mschapv2</literal></entry>
                   <entry>TACACS+ <literal>login</literal><literal>enable</literal>/<literal>ppp</literal>/<literal>arap</literal>/<literal>pt</literal>/<literal>rcmd</literal>/<literal>x25</literal>/<literal>nasi</literal>/<literal>fwproxy</literal></entry>
                 </row>
                 <row>
@@ -1052,6 +1051,19 @@ device router.example.com {
                     <literal>${authen-method}</literal>
                   </entry>
                   <entry>Authentication packet type, e.g.  <literal>AUTHEN/PASS</literal>, <literal>AUTHEN/FAIL</literal></entry>
+                  <entry>For TACACS+: <literal>ascii</literal>/<literal>pap</literal>/<literal>chap</literal>/<literal>mschap</literal>/<literal>mschapv2</literal>,
+                    for RADIUS: <literal>pap</literal>/<literal>chap</literal>/<literal>ms-chap</literal>/<literal>authorization</literal>/<literal>eap-tls</literal>/<literal>eap-md5</literal>/<literal>mab-eap</literal>/<literal>call-check</literal>/<literal>dacl</literal></entry>
+                </row>
+                <row>
+                  <entry>
+                    <literal>${authen-service}</literal>
+                  </entry>
+                  <entry>TACACS+ <literal>login</literal>/<literal>enable</literal>/<literal>ppp</literal>/<literal>arap</literal>/<literal>pt</literal>/<literal>rcmd</literal>/<literal>x25</literal>/<literal>nasi</literal>/<literal>fwproxy</literal></entry>
+                </row>
+                <row>
+                  <entry>
+                    <literal>${authen-method}</literal>
+                  </entry>
                   <entry><literal>krb5</literal>/<literal>line</literal>/<literal>enable</literal>/<literal>local</literal>/<literal>tacacs+</literal>/<literal>guest</literal>/<literal>radius</literal>/<literal>krb4</literal>/<literal>rcmd</literal></entry>
                 </row>
                 <row>
