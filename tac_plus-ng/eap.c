@@ -2172,6 +2172,7 @@ void eap_radius_request(tac_session *session)
 	session->chap.challenge = mem_copy(session->mem, es->md5_challenge, EAP_MD5_CHALLENGE_LEN);
 	session->chap.challenge_len = EAP_MD5_CHALLENGE_LEN;
 	session->chap.pppid = es->md5_challenge_id;
+	es->flags |= EAP_F_AUTHZ_PENDING;	// eap_identity_authorize_final() clears it
 	eap_md5_authorize(session);
 	return;
     case EAP_TYPE_TLS:

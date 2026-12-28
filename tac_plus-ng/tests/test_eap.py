@@ -7943,6 +7943,33 @@ class EapMd5MavisUser(EapMd5TestCase):
         self.assert_reject(reply, identifier)
 
 
+class EapMd5MavisPending(EapMd5TestCase):
+    """The MD5 response again, in a new Access-Request, while the MAVIS answer is open: only the first request gets a reply."""
+
+    POLICY = EapMd5MavisUser.POLICY
+    replies = EapTlsMavisPending.replies
+
+    def test_new_radius_identifier_while_pending(self):
+        stub = Stub(self.daemon)
+        stub.set(users=EAP_MD5_MAVIS_USERS, hold_type="CHAP")
+        peer = self.peer("mavis-user")
+        identifier, challenge = peer.challenge(peer.identity_response())
+        eap = radius.eap_packet(radius.EAP_RESPONSE, identifier, EAP_TYPE_MD5,
+                                eap_md5_value(identifier, b"md5-secret", challenge))
+        c = peer.client
+        # each Packet has a new RADIUS identifier and authenticator, as from a NAS that gave up on the first one
+        c.send_raw(peer.request(eap).encode(c.secret, message_authenticator=True))
+        deadline = time.monotonic() + 10
+        while not stub.requests(type="CHAP") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(stub.requests(type="CHAP"))
+        c.send_raw(peer.request(eap).encode(c.secret, message_authenticator=True))
+        self.assertEqual(self.replies(c, 1.5), [], "a second request got a reply while the MAVIS answer was open")
+        stub.release(1000)
+        self.assertEqual(self.replies(c, 3), ["Access-Accept"])
+        self.assertEqual(len(stub.requests(type="CHAP")), 1, stub.requests())
+
+
 class EapMd5MavisMfa(EapMd5TestCase):
     """mfa = yes: after the password check, the daemon sends an MAVIS MFA request."""
 
