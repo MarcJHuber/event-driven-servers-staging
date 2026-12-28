@@ -37,6 +37,7 @@ import contextlib
 import errno
 import glob
 import io
+import json
 import os
 import re
 import resource
@@ -1676,6 +1677,38 @@ class Sigstop(unittest.TestCase):
         p.wait()
         with self.assertRaises(ProcessLookupError):
             daemon.sigstop(p.pid)
+
+
+class PartialLastLine(unittest.TestCase):
+    """A reader of a file that another process appends to sees only the lines that end with a line feed."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="tactest-partial-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.daemon = Daemon.__new__(Daemon)    # only the methods that read the files of tmp
+        self.daemon.tmp = self.tmp
+
+    def append(self, name, text):
+        with open(os.path.join(self.tmp, name), "a") as f:
+            f.write(text)
+
+    def test_stub_journal(self):
+        stub = mavis_stub.Stub(self.daemon)
+        first = {"pid": 1, "n": 8, "type": "CRL", "user": "mavis-user", "result": "ACK"}
+        self.append("stub.log", json.dumps(first) + "\n" + '{"pid": 1, "n": 9, "type": "CRL", "user": "mavis-user", "')
+        self.assertEqual(stub.requests(), [first])
+        self.append("stub.log", 'result": "NAK"}\n')
+        self.assertEqual([e["n"] for e in stub.requests(type="CRL")], [8, 9])
+
+    def test_wait_log(self):
+        d = self.daemon
+        self.append("masked.log", "first line\n\tusername secret 0 *** xx")
+        with self.assertRaises(AssertionError):
+            d.wait_log("masked", "\tusername secret 0 ***", timeout=0.1)
+        self.assertTrue(d.wait_log("masked", "\tusername secret 0 ***", timeout=0.1, whole_lines=False).endswith("xx"))
+        self.append("masked.log", "x end\n")
+        self.assertEqual(d.wait_log("masked", "\tusername secret 0 ***", timeout=0.1),
+                         "first line\n\tusername secret 0 *** xxx end\n")
 
 
 class ScratchFiles(unittest.TestCase):

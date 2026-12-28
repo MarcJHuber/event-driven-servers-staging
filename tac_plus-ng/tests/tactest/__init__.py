@@ -553,8 +553,8 @@ class DaemonTestCase(unittest.TestCase):
                 self.fail("worker %d did not stop after %.0f s" % (pid, timeout))
             select.select([], [], [], 0.01)
 
-    def wait_log(self, name, text, timeout=5.0, daemon=None):
+    def wait_log(self, name, text, timeout=5.0, daemon=None, whole_lines=True):
         """Daemon.wait_log() on what the test itself caused: from the size the log had at its start."""
         d = daemon or self.daemon
         base = d.baseline if daemon is not None else self.baseline
-        return d.wait_log(name, text, timeout, offset=base.logs.get(name, 0) if base else 0)
+        return d.wait_log(name, text, timeout, offset=base.logs.get(name, 0) if base else 0, whole_lines=whole_lines)

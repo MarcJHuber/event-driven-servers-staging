@@ -59,8 +59,8 @@ from unittest import mock
 
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, cpu_seconds, features, needs_loopback_net, needs_syslog,
                      needs_udp_diag, needs_wchan, radius, sample, syslog_outside, tacacs, tls, udp_diag_missing, wchan)
-from tactest.daemon import (alive, binary, candidate_ports, free_udp_port, parse_only, proc_stat, process_title, sigstop,
-                            spawnd_queue, udp_sockets, unix_diag_missing)
+from tactest.daemon import (alive, binary, candidate_ports, complete_lines, free_udp_port, parse_only, proc_stat, process_title,
+                            sigstop, spawnd_queue, udp_sockets, unix_diag_missing)
 from test_eap import CRL_PL_MODULE, CrlPerlModuleBasedir, chain_file, crl_perl_missing, revoke
 from test_process import DoneMessagesWaitForSpawnd, resume
 
@@ -5455,7 +5455,7 @@ class PeerCertIntermediateCa(TlsTestCase):
         """(msgid, verify code) of the CONN-START or CONN-REJECT of the client port, from offset on."""
         deadline = time.monotonic() + 10.0
         while True:
-            for line in d.read_log("connection", offset).split("\n")[:-1]:     # the last line can be incomplete
+            for line in complete_lines(d.read_log("connection", offset)).splitlines():
                 head, peer_port, verify_code = line.split("\t")
                 msgid = head.rsplit(" ", 1)[1]
                 if msgid in ("CONN-START", "CONN-REJECT") and int(peer_port) == port:

@@ -742,9 +742,9 @@ class LogRewrite(DaemonTestCase):
         r = self.connect().author("alice", ["service=shell", "cmd=username"] + list(args))
         self.assertEqual(r.status_name, "PASS_ADD")
 
-    def line(self, name, text):
+    def line(self, name, text, whole_lines=True):
         """The first line of the log with text; the tests of the class share the logs, so each test checks its own line."""
-        return [l for l in self.wait_log(name, text).splitlines(keepends=True) if text in l][0]
+        return [l for l in self.wait_log(name, text, whole_lines=whole_lines).splitlines(keepends=True) if text in l][0]
 
     def test_bytes_that_are_not_utf8(self):
         """An overlong form, a surrogate, a code point above U+10FFFF and a single byte: each one is escaped."""
@@ -784,7 +784,7 @@ class LogRewrite(DaemonTestCase):
         self.assertNotIn("hunter2", self.line("masked_eol", "alice username dup " + "z" * 200))
         self.author("cmd-arg=next")
         self.assertNotIn("dup", self.line("masked_lf", "alice username next\n"))
-        self.assertNotIn("dup", self.line("masked_eol", "alice username next"))
+        self.assertNotIn("dup", self.line("masked_eol", "alice username next", whole_lines=False))
 
     def test_result_cut_at_a_character_boundary(self):
         """A rewrite result larger than a log line is cut before a UTF-8 character, not in it."""
@@ -812,7 +812,7 @@ class LogRewrite(DaemonTestCase):
         self.assertEqual(s.author("alice", ["service=shell", "cmd=debug", "cmd-arg=" + BACKTRACK]).status_name, "PASS_ADD")
         self.wait_log("masked_eol", "(log rewrite error: device 127.0.0.1 session %.8x)\n" % s.session_id)
         self.author("cmd-arg=after")
-        self.line("masked_eol", "alice username after")
+        self.line("masked_eol", "alice username after", whole_lines=False)
         self.assertRegex(self.daemon.read_log("masked_eol"), r"session %.8x\)\n\S+ \S+ \S+ alice username after" % s.session_id)
 
     def test_user_response_with_bytes_that_are_not_utf8(self):
