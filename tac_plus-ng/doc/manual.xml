@@ -6186,7 +6186,7 @@ server: EAP-Success</screen>
         max-sessions = 4096
     }</screen>
         <itemizedlist>
-          <listitem><para><literal>eap-method</literal>: accepted values are <literal>tls</literal>, <literal>md5</literal> and <literal>none</literal>. Multiple values can be set by using a comma as separator (e.g.: <literal>tls,md5</literal>).</para></listitem>
+          <listitem><para><literal>eap-method</literal>: accepted values are <literal>tls</literal>, <literal>md5</literal> and <literal>none</literal>. Multiple values can be set by using a comma as separator (e.g.: <literal>tls,md5</literal>). Default is <literal>tls</literal></para></listitem>
           <listitem><para><literal>cert-file</literal>: the EAP-TLS server certificate chain (PEM), required. <literal>key-file</literal> defaults to the same path when it is not set.</para></listitem>
           <listitem><para><literal>ca-file</literal>: the CA bundle used to verify the peer certificate, required when <literal>verify-client = yes</literal>.</para></listitem>
           <listitem><para><literal>passphrase</literal>: optional passphrase for an encrypted private key.</para></listitem>
