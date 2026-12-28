@@ -7794,6 +7794,20 @@ class EapMd5Login(EapMd5TestCase):
         self.assert_accept(reply, identifier)
         self.assertEqual(cisco_avpairs(reply), [b"shell:priv-lvl=15"])
 
+    def test_other_response_after_success_keeps_the_cached_accept(self):
+        """After EAP-Success, other content on the State gets EAP-Failure; the retransmission still gets the full Accept."""
+        peer = self.peer()
+        identifier, challenge, reply = peer.login("md5-secret")
+        self.assert_accept(reply, identifier)
+        # the right value with a Name is other content: the conversation is over, so it gets EAP-Failure
+        good = eap_md5_value(identifier, b"md5-secret", challenge)
+        self.assert_reject(peer.md5_response(identifier, good + b"md5-user"), identifier)
+        self.assert_reject(peer.md5_response(identifier, eap_md5_value(identifier, b"wrong", challenge)), identifier)
+        reply = peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge))
+        self.assert_accept(reply, identifier)
+        self.assertEqual(cisco_avpairs(reply), [b"shell:priv-lvl=15"])
+        self.assertEqual(reply.get(radius.USER_NAME), [b"md5-user"])
+
     def test_new_challenge_for_each_conversation(self):
         challenges = {self.peer().challenge(self.peer().identity_response())[1] for _ in range(4)}
         self.assertEqual(len(challenges), 4, challenges)

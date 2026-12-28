@@ -1037,6 +1037,11 @@ void eap_identity_authorize_final(tac_session *session)
 	    return;
 	}
 #endif
+	if (es->flags & EAP_F_MD5) {	// as the EAP-TLS final ACK: other content on this State gets an uncached EAP-Failure
+	    es->flags |= EAP_F_COMPLETED;
+	    es->expires = io_now.tv_sec + EAP_COMPLETED_GRACE;
+	    eap_hold_context(session, es);
+	}
 	eap_send_success(session, es, identifier);
 	return;
     }
