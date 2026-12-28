@@ -1251,6 +1251,21 @@ class RegexMatchError(TacPlusTestCase):
         log = d.stderr_tail(400)
         self.assertEqual(log.count("ACL mixed: match"), 1, log)
 
+    def test_acl_with_a_match_error_before_an_empty_block(self):
+        """A negated condition with a match error before an empty block does not make the script ACL match."""
+        d = self.start_daemon("""
+	acl script = mixed { if (!(cmd =~ /^show (a+)+$$/)) {} }
+	acl = mixed { nas = 127.0.0.1 }
+	user = erin { service = shell { script = { if (acl == mixed) permit deny } } }
+""", debug=DEBUG_ACL)
+        self.assertEqual(self.connect(d).author("erin", ["service=shell", "cmd=show", "cmd-arg=" + BACKTRACK]).status_name, "FAIL")
+        self.assertEqual(self.connect(d).author("erin", ["service=shell", "cmd=show", "cmd-arg=version"]).status_name, "PASS_ADD")
+        deadline = time.monotonic() + 5
+        while "ACL mixed: match" not in d.stderr_tail(400) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        log = d.stderr_tail(400)
+        self.assertEqual(log.count("ACL mixed: match"), 1, log)
+
 
 class LongBackendProfile(TacPlusTestCase):
     """A back-end profile longer than 2 * MAX_INPUT_LINE_LEN parses as a short one."""

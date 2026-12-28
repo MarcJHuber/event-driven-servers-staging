@@ -5418,10 +5418,10 @@ static enum token tac_script_eval_r(tac_session * session, char *cmd, struct mav
 
     // a loop over the list, not a recursion: the list can be long
   next:
+    if (session->regex_match_error)	// a condition cannot decide: no more statement runs, also after an empty block or the last statement
+	return S_deny;
     if (!m)
 	return S_unknown;
-    if (session->regex_match_error)	// a condition cannot decide: no more statement runs
-	return S_deny;
     switch (m->code) {
     case S_return:
     case S_permit:
@@ -5439,9 +5439,7 @@ static enum token tac_script_eval_r(tac_session * session, char *cmd, struct mav
 	    r = tac_script_eval_r(session, cmd, m->b.a, format);
 	    if (r != S_unknown)
 		return r;
-	} else if (session->regex_match_error)	// also in the last statement of a script
-	    return S_deny;
-	else if (m->c.a) {
+	} else if (m->c.a) {
 	    r = tac_script_eval_r(session, cmd, m->c.a, format);
 	    if (r != S_unknown)
 		return r;
