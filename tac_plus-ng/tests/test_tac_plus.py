@@ -1348,21 +1348,37 @@ class RegexMatchError(TacPlusTestCase):
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "ACK")])
 
 
-def follow_build():
-    """True for a tac_plus built with SUPPORT_FOLLOW (configure --with-cc="cc -DSUPPORT_FOLLOW"): only it parses "follow" in a host.
+def follow_probe(code, out):
+    """True for the parse of "follow" in a host, False for the configuration error of a build without SUPPORT_FOLLOW.
 
-    False for the parse error of a build without it; AssertionError for other answers.
+    AssertionError for other answers, for example a parser that a signal stopped after the error message.
     """
+    if code == 0:
+        return True
+    if code == os.EX_CONFIG and "Unrecognized keyword 'follow'" in out:
+        return False
+    raise AssertionError("the follow probe: exit code %d\n%s" % (code, out[-2000:]))
+
+
+def follow_build():
+    """follow_probe() for the tac_plus under test: True for a build with SUPPORT_FOLLOW (configure --with-cc="cc -DSUPPORT_FOLLOW")."""
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "follow.cfg")
         with open(path, "w") as f:
             f.write(config.render(config.TAC_PLUS, body="\thost = probe { address = 192.0.2.1/32 follow = 192.0.2.2 }\n"))
-        code, out = parse_only(path, program="tac_plus")
-    if code == 0:
-        return True
-    if "Unrecognized keyword 'follow'" in out:
-        return False
-    raise AssertionError("the follow probe: exit code %d\n%s" % (code, out[-2000:]))
+        return follow_probe(*parse_only(path, program="tac_plus"))
+
+
+class FollowProbe(unittest.TestCase):
+    """Only the configuration error of a build without SUPPORT_FOLLOW skips the FOLLOW tests."""
+
+    def test_answers(self):
+        error = "tac_plus.cfg:25: Unrecognized keyword 'follow'\nDetected fatal configuration error. Exiting.\n"
+        self.assertTrue(follow_probe(0, ""))
+        self.assertFalse(follow_probe(78, error))
+        for code in (-11, 1):
+            with self.subTest(code=code), self.assertRaises(AssertionError):
+                follow_probe(code, error)
 
 
 class RegexMatchErrorFollow(TacPlusTestCase):
