@@ -7,7 +7,7 @@ import struct
 import time
 import unittest
 
-from tactest import DaemonTestCase, Syslog, features, needs_loopback_net, needs_syslog, radius, syslog_outside
+from tactest import DaemonTestCase, Syslog, needs_loopback_net, needs_syslog, radius, syslog_outside
 from test_radius import ACCT_START, ACL_DOWNLOAD, CISCO_VENDOR, DICTIONARY, NAS, SECRET, VENDOR_SPECIFIC, dacl_ace, \
     dacl_config, dacl_pairs
 
@@ -15,8 +15,8 @@ CLASS = 25
 NAS_IDENTIFIER = 32
 STATUS_SERVER = 12
 PROTOCOL_ERROR = 52
-# the attribute bytes of a reply: 4096 bytes less the header and, in a build with OpenSSL, the Message-Authenticator
-ROOM = 4096 - 20 - (18 if "openssl" in features() else 0)
+# the attribute bytes of a reply: 4096 bytes less the header and the Message-Authenticator
+ROOM = 4096 - 20 - 18
 # 16 Class attributes of 252 bytes and a last one that ends at ROOM
 FULL = ["a" * 250] * 16 + ["b" * (ROOM - 16 * 252 - 2)]
 PROXY_STATES = [b"first", b"\x00second\xff"]
@@ -141,7 +141,6 @@ class ReplyAttributes(DaemonTestCase):
             self.assertEqual(sum(text in m for m in log.messages), 1, log.messages)
 
 
-@unittest.skipUnless("openssl" in features(), "a build without OpenSSL adds no Message-Authenticator and echoes no Proxy-State")
 @needs_loopback_net
 class ProxyStateEcho(DaemonTestCase):
     """RFC 2865 5.33: a reply has the Proxy-State attributes of the request, unchanged and in their order.
@@ -258,13 +257,6 @@ class ProxyStateNotEchoed(DaemonTestCase):
         r = self.radius(SECRET).accounting_request(ACCT_START + [(radius.PROXY_STATE, b"first")])
         self.assertEqual((r.code_name, r.get(radius.PROXY_STATE), r.message_authenticator),
                          ("Accounting-Response", [], None), r)
-
-    @unittest.skipIf("openssl" in features(), "a build with OpenSSL adds a Message-Authenticator")
-    def test_access_accept_of_a_build_without_openssl(self):
-        r = self.radius(SECRET).access_request("alice", "pw", [(radius.PROXY_STATE, b"first")],
-                                               message_authenticator=True)
-        self.assertEqual((r.code_name, r.get(radius.PROXY_STATE), r.message_authenticator),
-                         ("Access-Accept", [], None), r)
 
 
 @needs_loopback_net
