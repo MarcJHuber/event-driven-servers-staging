@@ -146,7 +146,7 @@ int getpwnam_r(const char *name, struct passwd *pwd, char *buf, size_t len, stru
 """
 
 # LD_PRELOAD: the passwd entry has other ids and another home directory once pam_chauthtok() starts
-PASSWD_CHANGES_IN_CHAUTHTOK = r"""
+ENTRY_CHANGES_IN_CHAUTHTOK = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <pwd.h>
@@ -437,7 +437,7 @@ class LegacyRequests(unittest.TestCase):
         """CHPW: UID, GID, HOME and GIDS of the answer come from one passwd entry, read before PAM changes the password."""
         tmp = tempfile.mkdtemp(prefix="tactest-chauthtok-")
         self.addCleanup(shutil.rmtree, tmp)
-        env = preload_env(compile_library(self, tmp, "passwd_changes.so", PASSWD_CHANGES_IN_CHAUTHTOK, "-ldl"))
+        env = preload_env(compile_library(self, tmp, "entry_changes.so", ENTRY_CHANGES_IN_CHAUTHTOK, "-ldl"))
         root = pwd.getpwnam("root")
         for backend in (PAMMAVIS_LEGACY, PAMMAVIS):
             if os.path.exists(backend):
