@@ -179,7 +179,8 @@ int main(int argc, char **argv)
 
     while ((len = getline(&line, &size, stdin)) > 0) {	// a whole line, of any length
 	char *mavis_val;
-	int mavis_attr = (int) strtol(line, &mavis_val, 10);
+	long l = strtol(line, &mavis_val, 10);
+	int mavis_attr = l < 0 || l >= AV_A_ARRAYSIZE ? -1 : (int) l;	// -1: no attribute of this program
 	if (memchr(line, 0, (size_t) len)) {
 	    fprintf(stderr, "%s: Protocol violation. Exiting.\n", argv[0]);
 	    exit(-1);

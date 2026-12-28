@@ -485,6 +485,18 @@ class LegacyRequests(unittest.TestCase):
             result, pairs, verdict = self.answer(f"49 CHPW\n8 old\n50 {password}\n", "NFD")
             self.assertEqual((result, pairs.get("36"), verdict), ("ACK", password, "=0"))
 
+    def test_attribute_number_out_of_range(self):
+        """pammavis: a number out of the attribute range is no GIDS line."""
+        result, pairs, verdict = self.answer("49 INFO\n24 99\n4294967320 other\n", "ACK", user="nosuchuser")
+        self.assertEqual((result, pairs.get("24"), pairs.get("4294967320"), verdict), ("ACK", "99", "other", "=16"))
+
+    def test_nul_byte_is_a_protocol_violation(self):
+        """pammavis: a request line with a NUL byte gets no answer."""
+        p = subprocess.run([PAMMAVIS_LEGACY, "-s", SERVICE_OK], capture_output=True, timeout=30, check=False,
+                           env=sanitizer_env(), input=b"0 TACPLUS\n4 root\n49 INFO\n17 a\0b\n6 NFD\n=\n")
+        self.assertEqual((p.returncode, p.stdout), (255, b"0 TACPLUS\n4 root\n49 INFO\n"))
+        self.assertIn(b"Protocol violation", p.stderr)
+
     def test_group_lookup_error(self):
         """The PAM back-ends answer FAIL when getgrouplist() fails."""
         tmp = tempfile.mkdtemp(prefix="tactest-getgrouplist-")
