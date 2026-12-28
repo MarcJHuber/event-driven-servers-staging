@@ -1115,6 +1115,7 @@ void eap_md5_authorize(tac_session *session)
 	    if (!memcmp_const_time(digest, session->chap.response, MD5_LEN)) {
 		rd->type = S_mab_eap;
 		session->is_callcheck = BISTATE_YES;
+		session->flag_mavis_info = (session->ctx->realm->mavis_endpointdb == TRISTATE_YES) ? 0 : 1;	// as rad_authen() for Call-Check
 		do_mab_eap(session);
 		return;
 	    }

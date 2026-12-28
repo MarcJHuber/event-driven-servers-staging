@@ -7962,6 +7962,31 @@ class EapMd5MabBackendAclError(EapMd5TestCase):
             self.assertEqual(reply.get(81), [], "the endpoint profile goes with the Access-Reject")
 
 
+class EapMd5MabEndpointBackend(EapMd5TestCase):
+    """mab-eap and "endpoint backend = mavis" without a user back-end: the back-end decides on the endpoint."""
+
+    POLICY = Stub.module(childs=(1, 1)) + eap_md5_policy(extra="\t\tmab-eap = yes\n", users="") + """
+\tendpoint backend = mavis
+\truleset {
+\t\trule { script { permit } }
+\t}
+"""
+
+    def test_backend_ack_accepts(self):
+        stub = Stub(self.daemon)
+        stub.set(result={"MAB": "ACK"})
+        identifier, challenge, reply = self.peer("0011223344aa", "00:11:22:33:44:aa").login("0011223344aa")
+        self.assert_accept(reply, identifier)
+        self.assertEqual([e["type"] for e in stub.requests(user="0011223344aa")], ["MAB"])
+
+    def test_backend_nak_rejects(self):
+        stub = Stub(self.daemon)
+        stub.set(result={"MAB": "NAK"})
+        identifier, challenge, reply = self.peer("0011223344bb", "00:11:22:33:44:bb").login("0011223344bb")
+        self.assert_reject(reply, identifier)
+        self.assertEqual([e["type"] for e in stub.requests(user="0011223344bb")], ["MAB"])
+
+
 EAP_MD5_MAVIS_USERS = {"mavis-user": {"password": "md5-secret", "profile": "{ profile = eap-profile }"}}
 
 
