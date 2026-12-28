@@ -2173,7 +2173,7 @@ void eap_radius_request(tac_session *session)
 	eap_md5_authorize(session);
 	return;
     case EAP_TYPE_TLS:
-	if (!r->eap_tls || !r->eap_tls_ok || (es->flags & EAP_F_MD5)) {
+	if (!r->eap_tls || r->eap_tls_ok != TRISTATE_YES || (es->flags & EAP_F_MD5)) {
 	    eap_send_failure(session, es, identifier);
 	    return;
 	}
