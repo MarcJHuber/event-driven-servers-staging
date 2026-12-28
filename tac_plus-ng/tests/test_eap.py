@@ -7867,6 +7867,19 @@ class EapMd5Nak(EapInitialDuplicateHelpers, EapMd5TestCase):
     def test_nak_without_state_proposing_tls_gets_failure(self):
         self.assert_reject(self.peer().nak(5, radius.EAP_TYPE_TLS), 5)
 
+    def test_retransmitted_nak_without_state_gets_the_same_identity_request(self):
+        """RFC 5080 2.2.2: the NAS resends the first Access-Request when its reply is lost."""
+        peer = self.peer()
+        request = peer.request(radius.eap_packet(radius.EAP_RESPONSE, 1, radius.EAP_TYPE_NAK,
+                                                 bytes([EAP_TYPE_MD5])))
+        replies = self.send_identical(peer.client, request)
+        for reply in replies:
+            self.assertEqual(reply.code_name, "Access-Challenge", reply)
+        eap1, eap2 = (radius.eap_from_reply(r) for r in replies)
+        self.assertEqual((eap1[0], eap1[4]), (radius.EAP_REQUEST, radius.EAP_TYPE_IDENTITY), eap1)
+        self.assertEqual(eap2, eap1, "the retransmission got another EAP-Request")
+        self.assertEqual(replies[0].get(radius.STATE), replies[1].get(radius.STATE))
+
 
 EAP_MD5_DEVICE_DENY_POLICY = eap_md5_policy(extra="\t\tmab-eap = yes\n", device="\t\tscript { deny }\n")
 

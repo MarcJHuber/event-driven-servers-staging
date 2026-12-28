@@ -1984,6 +1984,7 @@ void eap_radius_request(tac_session *session)
 		eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 0);
 		return;
 	    } else if (r->eap_md5_ok == TRISTATE_YES) {
+		es->first_type = EAP_TYPE_IDENTITY;	// eap_resend_first() answers a retransmission
 		es->flags |= EAP_F_IDENTITY_REQUESTED;
 		eap_send_request(session, es, EAP_TYPE_IDENTITY, 0, NULL, 0, 0);
 		return;
