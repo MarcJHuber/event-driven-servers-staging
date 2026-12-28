@@ -444,15 +444,19 @@ def proc_name(pid):
 PF_EXITING = 0x4    # include/linux/sched.h
 
 
-def exiting(pid):
-    """True if pid is gone, a zombie, or has started to exit (PF_EXITING in /proc/<pid>/stat)."""
+def exiting(pid, starttime=None):
+    """True if pid is gone, a zombie, has started to exit (PF_EXITING in /proc/<pid>/stat), or has not this starttime.
+
+    Root owns the /proc files of a process past exit_mm() (task_dump_owner()): the open of a 0400 file gets EACCES.
+    """
     try:
         with open("/proc/%d/stat" % pid) as f:
             data = f.read()
     except OSError:
         return True
     fields = data[data.rindex(")") + 2:].split()
-    return fields[0] in ("Z", "X") or int(fields[6]) & PF_EXITING != 0
+    return (fields[0] in ("Z", "X") or int(fields[6]) & PF_EXITING != 0
+            or starttime is not None and int(fields[19]) != starttime)
 
 
 def process_title(pid):
