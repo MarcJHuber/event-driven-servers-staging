@@ -1040,6 +1040,23 @@ class RewriteUserLongName(TacPlusTestCase):
         r = self.connect(source="127.0.0.62").session().ascii_login("b" * 1100, "pw", user_in_start=False)
         self.assertEqual(r.status_name, "PASS")
 
+    def test_result_longer_than_a_user_name(self):
+        """A result of more than 65535 bytes (the longest user name of a packet) is a rewrite error."""
+        d = self.start_daemon("""
+	rewrite = tenant { rewrite /^c+$$/ %s }
+	host = customer {
+		address = 127.0.0.62/32
+		key = tactest
+		rewrite user = tenant
+	}
+""" % ("$$0" * 60), debug=DEBUG_AUTHEN)
+        r = self.connect(d, source="127.0.0.62").session().ascii_login("c" * 1100, "pw", user_in_start=False)
+        self.assertEqual(r.status_name, "FAIL")
+        deadline = time.monotonic() + 5
+        while "the user name is not rewritten" not in d.stderr_tail(200) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertIn("rewrite '^c+$': no more memory, the user name is not rewritten", d.stderr_tail(200))
+
 
 @needs_loopback_net
 @unittest.skipUnless(LINUX, "VmRSS of /proc/<pid>/status")

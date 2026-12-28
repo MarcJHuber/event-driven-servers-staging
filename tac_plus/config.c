@@ -5548,6 +5548,8 @@ static enum token tac_script_eval(tac_session * session, struct node_svc *svc, c
 }
 
 #ifdef WITH_PCRE2
+#define REWRITE_USER_RESULT_MAX 65535	// the longest user name of a packet: a longer rewrite result is an error
+
 void tac_rewrite_user(tac_session * session)
 {
     if (!session->username_rewritten && !session->user_rewrite_failed && session->ctx->rewrite_user) {
@@ -5558,7 +5560,7 @@ void tac_rewrite_user(tac_session * session)
 	    PCRE2_UCHAR sbuf[1024], *outbuf = sbuf;
 	    PCRE2_SIZE outlen = sizeof(sbuf);
 	    rc = mypcre2_substitute(e->code, (PCRE2_SPTR) session->username, strlen(session->username), options, e->replacement, outbuf, &outlen);
-	    if (rc == PCRE2_ERROR_NOMEMORY && outlen > sizeof(sbuf)) {	// outlen is the size that the result needs, also the unchanged name after no match
+	    if (rc == PCRE2_ERROR_NOMEMORY && outlen > sizeof(sbuf) && outlen <= REWRITE_USER_RESULT_MAX + 1) {	// outlen is the size that the result needs, also the unchanged name after no match
 		outbuf = malloc(outlen);
 		rc = outbuf ? mypcre2_substitute(e->code, (PCRE2_SPTR) session->username, strlen(session->username), options, e->replacement, outbuf, &outlen) : PCRE2_ERROR_NOMEMORY;
 	    }
