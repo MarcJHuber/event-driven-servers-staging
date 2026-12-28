@@ -2332,6 +2332,26 @@ class PasswordChangeAccess(TacPlusTestCase):
                 self.assertGreaterEqual(time.monotonic() - start, 1.5)
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "NAK")])
 
+    def test_match_error_in_the_banner_lookups_comes_before_the_password_change(self):
+        """Only the banner lookups reach a tag ACL that stops with a match error: FAIL, and no CHPW request."""
+        stops = RegexMatchError.STOPS_AT_THE_USER
+        # the MAVIS realm lookup stops at the static user; a user from MAVIS does not do this lookup
+        for name, user, backend, before in (("static", "\tuser = alice { login = mavis mavis realm = default %s }\n" % stops, MAVIS_BACKEND, []),
+                                            ("prefetched", "", MAVIS_BACKEND.replace("mavis chpass", "mavis prefetch chpass"), ["INFO"])):
+            with self.subTest(user=name):
+                d = self.start_daemon(RegexMatchError.BANNER_TAG_ERROR + user + Stub.module(childs=(1, 1)) + backend)
+                stub = Stub(d)
+                stub.set(users={"alice": {"password": "pw", "new_password": "new", "profile": "{ %s }" % stops}})
+                for port, status, result in ((BACKTRACK, "FAIL", "failed (denied)"), ("tty0", "PASS", "succeeded")):
+                    with d.connect() as c:
+                        s = c.session()
+                        r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port=port, rem_addr="192.0.2.1"),
+                                     {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
+                        self.assertEqual((r.statuses[-1], "Welcome" in r.server_msg), (status, status == "PASS"), r)
+                        self.wait_log("authentication", "\talice\t%s\t192.0.2.1\tpassword change %s" % (port, result), daemon=d)
+                        self.assertEqual([e["type"] for e in stub.requests() if e["type"] == "CHPW"], ["CHPW"] if status == "PASS" else [])
+                self.assertEqual([e["type"] for e in stub.requests()], before + ["CHPW"])
+
     def time_window_daemon(self):
         """A daemon whose ACL permits alice only before a minute boundary, and that boundary.
 
@@ -2550,6 +2570,31 @@ class PasswordChangeContext(TacPlusTestCase):
             self.assertEqual(r.statuses[-1], "FAIL", r)
             self.assertEqual(self.shell(c), "FAIL")
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "NAK")])
+
+    def test_banner_lookup_script_sets_its_context_on_the_ack(self):
+        """A tag ACL script that only the banner lookups reach runs once: a refused change sets no context, an accepted change sets it."""
+        d = self.start_daemon("""
+	acl script = stage { if (context == pending) { context = approved permit } context = pending permit }
+	acl = all-nas { nas = 0.0.0.0/0 }
+	group = banner-tag { tag acl stage = t }
+	user = alice {
+		login = mavis
+		mavis realm = default debug = NONE client = permit 0.0.0.0/0 server = permit 0.0.0.0/0 acl = all-nas member = banner-tag
+		service = shell { script = { if (context == pending) permit deny } }
+	}
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}})
+        with d.connect() as c:
+            for old, status, author in (("bad", "FAIL", "FAIL"), ("pw", "PASS", "PASS_ADD")):
+                with self.subTest(old=old):
+                    s = c.session()
+                    r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port="tty0"),
+                                 {"GETDATA": [old], "GETPASS": ["new", "new"]})
+                    self.assertEqual(r.statuses[-1], status, r)
+                    self.assertEqual(self.shell(c), author)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "NAK"), ("CHPW", "ACK")])
 
     def test_pending_change_keeps_its_decision(self):
         """Another session sets the context while the CHPW request is pending: the reply after the ACK is PASS."""

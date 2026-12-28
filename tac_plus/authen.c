@@ -717,15 +717,23 @@ static char *set_welcome_banner(tac_session *session, char *fmt_dflt, char *msg)
     return (session->welcome_banner = subst_magic(session, fmt, msg, NULL));
 }
 
+// the hushlogin and message lookups of the MOTD banner; 0: no banner
+static int motd_lookups(tac_session *session, char **umsg)
+{
+    *umsg = NULL;
+    if (session->motd || (cfg_get_hushlogin(session) == TRISTATE_YES))
+	return 0;
+    cfg_get_message(session, umsg);
+    return 1;
+}
+
 static char *set_motd_banner(tac_session *session, char *msg)
 {
-    char *umsg = NULL;
+    char *umsg;
     char *motd = session->ctx->motd;
 
-    if (session->motd || (cfg_get_hushlogin(session) == TRISTATE_YES))
+    if (!motd_lookups(session, &umsg))
 	return NULL;
-
-    cfg_get_message(session, &umsg);
 
     if (session->regex_match_error)	// the request fails: no banner of a successful login, also in a FAIL
 	return NULL;
@@ -810,10 +818,12 @@ static void do_chpass(tac_session *session)
     if (!session->flag_mavis_auth && ((!session->ctx->aaa_realm->mavis_login_prefetch && !session->user) || (session->user && pw_ix == PW_MAVIS))) {
 	// the reply of a wrong old password: no reject banner before the backend checks the password
 	if (session->user) {
+	    char *umsg;
 	    session->access_precheck = 1;
 	    res = cfg_get_access(session, &hint);
+	    motd_lookups(session, &umsg);	// they can reach a tag ACL that the access checks did not reach
 	    session->access_precheck = 0;
-	    if (res != TAC_PLUS_AUTHEN_STATUS_PASS || user_invalid(session->user, &hint) != TAC_PLUS_AUTHEN_STATUS_PASS) {
+	    if (res != TAC_PLUS_AUTHEN_STATUS_PASS || session->regex_match_error || user_invalid(session->user, &hint) != TAC_PLUS_AUTHEN_STATUS_PASS) {
 		report_auth(session, "password change", hint);
 		mem_free(session->mem, &session->password_bad);	// the delay of a wrong old password, as in check_access()
 		session->password_bad = session->password;
