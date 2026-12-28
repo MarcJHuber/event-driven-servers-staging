@@ -1408,10 +1408,10 @@ class DyingWorker(DaemonTestCase):
         while alive(idle) and time.monotonic() < deadline:
             select.select([], [], [], 0.05)
         self.assertFalse(alive(idle), "the idle worker was not told it may die")
-        # with the connections closed, spawnd may retire any worker above "instances min"
         d.baseline = detect.Baseline(d, since=d.baseline)
-        for pid in d.workers():
-            d.baseline.forget(pid)
+        full.close()
+        c.close()
+        retire_idle_workers(self, d)
 
 
 def ptrace_allowed():
@@ -1562,6 +1562,25 @@ def wait_for(test, condition, message, timeout=10):
         if time.monotonic() >= deadline:
             test.fail(message() if callable(message) else message)
         select.select([], [], [], 0.02)
+
+
+def retire_idle_workers(test, d):
+    """spawnd retires idle workers down to "instances min" (1): only the workers that go in this wait leave the census.
+
+    The census cannot tell this retirement from a kill in the same wait.
+    """
+    if d.proc.poll() is not None:
+        return
+    live = d.workers()
+    d.baseline.processes.update(live)  # the census also checks the workers that started after the baseline
+    before = set(d.baseline.workers) | set(live)
+    wait_for(test, lambda: d.users() == 0 and len(d.workers()) == 1,
+             lambda: "spawnd did not retire the idle workers: %d users, workers %r" % (d.users(), sorted(d.workers())),
+             timeout=20)  # periodics() retires a worker each 8 s
+    gone = before - set(d.workers())
+    test.assertLessEqual(len(gone), len(before) - 1, "more workers went than spawnd retires: %r" % sorted(gone))
+    for pid in gone:
+        d.baseline.forget(pid)
 
 
 class SignalWhileLogging(DaemonTestCase):
@@ -2273,66 +2292,61 @@ class WorkerLowersTheUserLimit(DaemonTestCase):
     def wait_worker_users(self, d, want):
         wait_for(self, lambda: self.worker_users(d) == want, lambda: "the users of the workers: %r" % self.worker_users(d))
 
-    def forget_workers(self, d):
-        """Before the closes of the cleanup, after which spawnd may retire any worker above "instances min"."""
-        for pid in d.workers():
-            d.baseline.forget(pid)
+    def start_two_workers(self, start_daemon):
+        """A daemon with "instances min = 1 instances max = 2", and a cleanup for the retirement after the test."""
+        d = start_daemon(POLICY, spawnd=self.low_descriptor_spawn("instances min = 1 instances max = 2 users max = 60"))
+        self.addCleanup(retire_idle_workers, self, d)  # runs after the closes of the connections
+        return d
 
     def test_spawnd_stops_accepting_at_the_lower_limit(self):
-        d = self.start_daemon(POLICY, spawnd=self.low_descriptor_spawn("instances min = 1 instances max = 2 users max = 60"))
-        try:
-            self.wait_title(d, b"0 connections, accepting up to 20 more")  # spawnd read SCM_MAX of the first worker
-            conns = []
-            for _ in range(20):
-                conns.append(socket.create_connection(d.addr))
-                self.addCleanup(conns[-1].close)
-            wait_for(self, lambda: d.users() == 20, "spawnd does not count 20 users")
-            late = self.connect(daemon=d, timeout=10.0)
-            select.select([], [], [], 1.0)
-            self.assertIsNone(d.proc.poll(), "spawnd stopped:\n" + d.stderr_tail())
-            self.assertIn(b"20 connections, queueing new ones", process_title(d.pid))
-            conns.pop().close()
-            self.assertEqual(late.pap("alice", "alicepw").status_name, "PASS")
-            late.close()
-            conns.pop().close()
-            self.wait_title(d, b"18 connections, accepting up to 2 more")
-        finally:
-            self.forget_workers(d)
+        d = self.start_two_workers(self.start_daemon)
+        self.wait_title(d, b"0 connections, accepting up to 20 more")  # spawnd read SCM_MAX of the first worker
+        conns = []
+        for _ in range(20):
+            conns.append(socket.create_connection(d.addr))
+            self.addCleanup(conns[-1].close)
+        wait_for(self, lambda: d.users() == 20, "spawnd does not count 20 users")
+        late = self.connect(daemon=d, timeout=10.0)
+        select.select([], [], [], 1.0)
+        self.assertIsNone(d.proc.poll(), "spawnd stopped:\n" + d.stderr_tail())
+        self.assertIn(b"20 connections, queueing new ones", process_title(d.pid))
+        conns.pop().close()
+        self.assertEqual(late.pap("alice", "alicepw").status_name, "PASS")
+        late.close()
+        conns.pop().close()
+        self.wait_title(d, b"18 connections, accepting up to 2 more")
 
     def test_scm_max_after_more_users_than_the_lower_limit(self):
         """SCM_MAX comes after spawnd passed more users than the new limit: no new user goes to the full worker."""
         from test_radius_udp_queue import SpawndHook
         hook = SpawndHook(self)
         hook.arm("pause-send-%d" % SCM_MAX)  # the first worker holds its SCM_MAX
-        d = hook.start_daemon(POLICY, spawnd=self.low_descriptor_spawn("instances min = 1 instances max = 2 users max = 60"))
-        try:
-            hook.wait(True)
-            conns = []
-            for _ in range(20):
-                conns.append(socket.create_connection(d.addr))
-                self.addCleanup(conns[-1].close)
-            self.wait_title(d, b"20 connections, accepting up to 100 more")
-            conns.append(socket.create_connection(d.addr))  # to a second worker, which sends SCM_MAX of 10
+        d = self.start_two_workers(hook.start_daemon)
+        hook.wait(True)
+        conns = []
+        for _ in range(20):
+            conns.append(socket.create_connection(d.addr))
             self.addCleanup(conns[-1].close)
-            self.wait_title(d, b"21 connections, queueing new ones")
-            hook.go()
-            self.wait_worker_users(d, [1, 20])
-            late = self.connect(daemon=d, timeout=10.0)
-            select.select([], [], [], 1.0)
-            self.assertIsNone(d.proc.poll(), "spawnd stopped:\n" + d.stderr_tail())
-            self.assertIn(b"21 connections, queueing new ones", process_title(d.pid))
-            conns[0].close()  # 20 users: spawnd stays at the limit
-            self.wait_title(d, b"20 connections, queueing new ones")
-            self.wait_worker_users(d, [1, 19])
-            select.select([], [], [], 1.0)
-            self.assertEqual((self.worker_users(d), d.users()), ([1, 19], 20))
-            conns[1].close()  # the first worker: 18 users, above its limit of 10
-            self.assertEqual(late.pap("alice", "alicepw").status_name, "PASS")
-            self.wait_worker_users(d, [2, 18])
-            self.wait_title(d, b"20 connections, queueing new ones")
-            self.assertIsNone(d.proc.poll(), "spawnd stopped:\n" + d.stderr_tail())
-        finally:
-            self.forget_workers(d)
+        self.wait_title(d, b"20 connections, accepting up to 100 more")
+        conns.append(socket.create_connection(d.addr))  # to a second worker, which sends SCM_MAX of 10
+        self.addCleanup(conns[-1].close)
+        self.wait_title(d, b"21 connections, queueing new ones")
+        hook.go()
+        self.wait_worker_users(d, [1, 20])
+        late = self.connect(daemon=d, timeout=10.0)
+        select.select([], [], [], 1.0)
+        self.assertIsNone(d.proc.poll(), "spawnd stopped:\n" + d.stderr_tail())
+        self.assertIn(b"21 connections, queueing new ones", process_title(d.pid))
+        conns[0].close()  # 20 users: spawnd stays at the limit
+        self.wait_title(d, b"20 connections, queueing new ones")
+        self.wait_worker_users(d, [1, 19])
+        select.select([], [], [], 1.0)
+        self.assertEqual((self.worker_users(d), d.users()), ([1, 19], 20))
+        conns[1].close()  # the first worker: 18 users, above its limit of 10
+        self.assertEqual(late.pap("alice", "alicepw").status_name, "PASS")
+        self.wait_worker_users(d, [2, 18])
+        self.wait_title(d, b"20 connections, queueing new ones")
+        self.assertIsNone(d.proc.poll(), "spawnd stopped:\n" + d.stderr_tail())
 
     def test_title_when_the_limit_is_lowered_at_the_limit(self):
         """spawnd passes "users max" connections to a worker that holds its SCM_MAX."""
