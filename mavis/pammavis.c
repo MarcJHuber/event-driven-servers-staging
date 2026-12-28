@@ -6,6 +6,7 @@
 
 #include "misc/sysconf.h"
 #include <string.h>
+#include <ctype.h>
 #include "mavis.h"
 #include "misc/memops.h"
 #include <pwd.h>
@@ -185,7 +186,7 @@ int main(int argc, char **argv)
 	    fprintf(stderr, "%s: Protocol violation. Exiting.\n", argv[0]);
 	    exit(-1);
 	}
-	if (mavis_val > line && *mavis_val && *mavis_val != '\n') {
+	if (isdigit((unsigned char) *line) && *mavis_val == ' ') {	// "<attribute> <value>", as the parent writes it
 	    if (mavis_attr == AV_A_GIDS) {	// printed with the answer, see keep_gids
 		free(gids_line);
 		gids_line = Xstrdup(line);
