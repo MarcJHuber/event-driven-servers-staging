@@ -1038,19 +1038,6 @@ device router.example.com {
                   <entry>
                     <literal>${authen-type}</literal>
                   </entry>
-                </row>
-                <row>
-                  <entry>
-                    <literal>${authen-service}</literal>
-                  </entry>
-                  <entry><literal>ascii</literal><literal>ascii</literal>/<literal>pap</literal>/<literal>chap</literal>/<literal>mschap</literal>/<literal>mschapv2</literal></entry>
-                  <entry>TACACS+ <literal>login</literal><literal>enable</literal>/<literal>ppp</literal>/<literal>arap</literal>/<literal>pt</literal>/<literal>rcmd</literal>/<literal>x25</literal>/<literal>nasi</literal>/<literal>fwproxy</literal></entry>
-                </row>
-                <row>
-                  <entry>
-                    <literal>${authen-method}</literal>
-                  </entry>
-                  <entry>Authentication packet type, e.g.  <literal>AUTHEN/PASS</literal>, <literal>AUTHEN/FAIL</literal></entry>
                   <entry>For TACACS+: <literal>ascii</literal>/<literal>pap</literal>/<literal>chap</literal>/<literal>mschap</literal>/<literal>mschapv2</literal>,
                     for RADIUS: <literal>pap</literal>/<literal>chap</literal>/<literal>ms-chap</literal>/<literal>authorization</literal>/<literal>eap-tls</literal>/<literal>eap-md5</literal>/<literal>mab-eap</literal>/<literal>call-check</literal>/<literal>dacl</literal></entry>
                 </row>
@@ -6198,7 +6185,7 @@ server: EAP-Success</screen>
         max-sessions = 4096
     }</screen>
         <itemizedlist>
-          <listitem><para><literal>eap-method</literal>: accepted values are <literal>tls</literal>, <literal>md5</literal> and <literal>none</literal>. Multiple values can be set by using a comma as separator (e.g.: <literal>tls,md5</literal>). <literal>none</literal> clears the methods that come before it in the list. EAP-MD5 checks the response against the clear-text <literal>password chap</literal> of the user. For a user that only the MAVIS back-end knows, set <literal>chap backend = mavis</literal>: the back-end then checks the response. Default is <literal>tls</literal>. A child realm without <literal>eap-method</literal> uses the methods of its parent, also when it has an <literal>eap</literal> block of its own.</para></listitem>
+          <listitem><para><literal>eap-method</literal>: accepted values are <literal>tls</literal>, <literal>md5</literal> and <literal>none</literal>. Multiple values can be set by using a comma as separator (e.g.: <literal>tls,md5</literal>). <literal>none</literal> clears the methods that come before it in the list. At least one method must stay enabled. EAP-MD5 checks the response against the clear-text <literal>password chap</literal> of the user. For a user that only the MAVIS back-end knows, set <literal>chap backend = mavis</literal>: the back-end then checks the response. Default is <literal>tls</literal>. A child realm without <literal>eap-method</literal> uses the methods of its parent, also when it has an <literal>eap</literal> block of its own.</para></listitem>
           <listitem><para><literal>cert-file</literal>: the EAP-TLS server certificate chain (PEM), required. <literal>key-file</literal> defaults to the same path when it is not set.</para></listitem>
           <listitem><para><literal>ca-file</literal>: the CA bundle used to verify the peer certificate, required when <literal>verify-client = yes</literal>.</para></listitem>
           <listitem><para><literal>passphrase</literal>: optional passphrase for an encrypted private key.</para></listitem>
