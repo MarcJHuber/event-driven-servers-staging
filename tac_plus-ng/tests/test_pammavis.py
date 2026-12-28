@@ -459,6 +459,17 @@ class LegacyRequests(unittest.TestCase):
                     result, pairs, verdict = self.answer("49 AUTH\n8 pw\n24 99\n", "ACK", backend, "nosuchuser")
                     self.assertEqual((result, pairs.get("24"), verdict), ("ACK", "99", "=16"))
 
+    def test_long_request_gids(self):
+        """pammavis: a GIDS line of the request longer than the 4096-byte read buffer stays one line in the answer."""
+        gids = ",".join(str(n) for n in range(10000, 10682)) + ",1,2"     # pammavis-mt refuses a line this long
+        with self.subTest(user="nosuchuser"):
+            result, pairs, verdict = self.answer(f"49 INFO\n24 {gids}\n", "ACK", user="nosuchuser")
+            self.assertEqual((result, pairs.get("24"), verdict), ("ACK", gids, "=16"))
+        with self.subTest(user="root"):
+            result, pairs, verdict = self.answer(f"49 INFO\n24 {gids}\n", "NFD")
+            self.assertEqual((result, pairs.get("9"), verdict), ("ACK", "0", "=0"))
+            self.assertNotEqual(pairs.get("24"), gids)
+
     def test_group_lookup_error(self):
         """The PAM back-ends answer FAIL when getgrouplist() fails."""
         tmp = tempfile.mkdtemp(prefix="tactest-getgrouplist-")

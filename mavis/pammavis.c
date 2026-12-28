@@ -150,6 +150,7 @@ int main(int argc, char **argv)
     int tact_chpw = 0;
     int tact_other = 0;
     int caller_cap_chpw = 0;
+    int gids_more = 0;		// 1: gids_line has no LF yet
 
     while ((c = getopt(argc, argv, "s:")) != EOF)
 	switch (c) {
@@ -177,10 +178,15 @@ int main(int argc, char **argv)
     while (fgets(buf, sizeof(buf), stdin)) {
 	int mavis_attr;
 	char mavis_val[4096];
-	if (2 == sscanf(buf, "%d%[^\n]\n", &mavis_attr, mavis_val) && *mavis_val) {
+	if (gids_more) {	// the rest of a GIDS line longer than buf
+	    gids_line = Xrealloc(gids_line, strlen(gids_line) + strlen(buf) + 1);
+	    strcat(gids_line, buf);
+	    gids_more = !strchr(buf, '\n');
+	} else if (2 == sscanf(buf, "%d%[^\n]\n", &mavis_attr, mavis_val) && *mavis_val) {
 	    if (mavis_attr == AV_A_GIDS) {	// printed with the answer, see keep_gids
 		free(gids_line);
 		gids_line = Xstrdup(buf);
+		gids_more = !strchr(buf, '\n');
 	    } else
 		printf("%s", buf);
 	    switch (mavis_attr) {
