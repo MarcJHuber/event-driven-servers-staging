@@ -1272,6 +1272,19 @@ class RegexMatchError(TacPlusTestCase):
         self.assertEqual(r.status_name, "FAIL", r.statuses)
         self.assertEqual([e["type"] for e in stub.requests()], ["CHAL"])
 
+    def test_password_change_of_a_static_user_after_a_backend_error_fails(self):
+        """A static user and the default MAVIS user filter: the withheld CHPW request gives FAIL, not the ERROR of the CHAL request."""
+        d = self.start_daemon("""
+	acl = long-port { port =~ /^(a+)+$$/ }
+	password acl = not long-port
+	user = alice { login = mavis }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND.replace("mavis chpass", "mavis chalresp chpass"))
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}}, result={"alice:CHAL": "ERROR"})
+        r = self.connect(d).ascii_login("alice", "", data=["pw", "new", "new"], port=BACKTRACK)
+        self.assertEqual(r.status_name, "FAIL", r.statuses)
+        self.assertEqual([e["type"] for e in stub.requests()], ["CHAL"])
+
     def test_error_is_logged(self):
         """The log names the pattern, also in an ACL script."""
         d = self.start_daemon("""
