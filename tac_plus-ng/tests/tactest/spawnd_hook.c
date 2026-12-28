@@ -15,12 +15,18 @@
  *       to "full-written-udp"
  *   monotonic-offset: while it exists, clock_gettime(CLOCK_MONOTONIC) adds the seconds in it (the DTLS cookie key)
  *   fail-sendto-N: each sendto() to IP port N fails with EACCES and creates "sendto-failed"
+ *   fail-rename-taint: while it exists, renameat() to a name that ends in ".t" (a tacinfo_cache taint file) fails with
+ *       ENOSPC; if the file holds a directory path, only for a directory descriptor of that path; the hook writes the
+ *       pid to "rename-failed"
+ *   fail-entropy: while it exists, getentropy() fails with ENOSYS (no getrandom() in the kernel) and open() of
+ *       /dev/urandom fails with ENOENT (no /dev, as in a chroot); the hook writes the pid to "entropy-failed"
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -247,3 +253,124 @@ ssize_t sendto(int fd, const void *buf, size_t len, int flags, const struct sock
     }
     return real(fd, buf, len, flags, sa, sa_len);
 }
+
+static int armed(const char *name, char *text, size_t size)
+{
+    const char *dir = getenv("TACTEST_SPAWND_HOOK");
+    char path[4096];
+    if (!dir)
+	return 0;
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    int fd = (int) syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+	return 0;
+    ssize_t n = text ? read(fd, text, size - 1) : 0;
+    if (text)
+	text[n > 0 ? n : 0] = 0;
+    close(fd);
+    return 1;
+}
+
+int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath)
+{
+    static int (*real)(int, const char *, int, const char *);
+    if (!real)
+	real = (int (*)(int, const char *, int, const char *)) dlsym(RTLD_NEXT, "renameat");
+    size_t len = strlen(newpath);
+    char only[4096], fd_path[64], dir[4096];
+    if (len > 2 && !strcmp(newpath + len - 2, ".t") && armed("fail-rename-taint", only, sizeof(only))) {
+	snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", newdirfd);
+	ssize_t n = readlink(fd_path, dir, sizeof(dir) - 1);
+	dir[n > 0 ? n : 0] = 0;
+	if (!*only || !strcmp(only, dir)) {
+	    char pid[32];
+	    snprintf(pid, sizeof(pid), "%d", (int) getpid());
+	    create(getenv("TACTEST_SPAWND_HOOK"), "rename-failed", pid, 1);
+	    errno = ENOSPC;
+	    return -1;
+	}
+    }
+    return real(olddirfd, oldpath, newdirfd, newpath);
+}
+
+static int no_entropy(void)
+{
+    if (!armed("fail-entropy", NULL, 0))
+	return 0;
+    char pid[32];
+    snprintf(pid, sizeof(pid), "%d", (int) getpid());
+    create(getenv("TACTEST_SPAWND_HOOK"), "entropy-failed", pid, 1);
+    return 1;
+}
+
+int getentropy(void *buf, size_t len)
+{
+    static int (*real)(void *, size_t);
+    if (!real)
+	real = (int (*)(void *, size_t)) dlsym(RTLD_NEXT, "getentropy");
+    if (no_entropy() || !real) {
+	errno = ENOSYS;
+	return -1;
+    }
+    return real(buf, len);
+}
+
+static int open_hooked(const char *name, const char *path, int flags, va_list ap)
+{
+    int (*real)(const char *, int, ...) = (int (*)(const char *, int, ...)) dlsym(RTLD_NEXT, name);
+    mode_t mode = (flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE ? (mode_t) va_arg(ap, int) : 0;
+    if (!strcmp(path, "/dev/urandom") && no_entropy()) {
+	errno = ENOENT;
+	return -1;
+    }
+    if (!real) {
+	errno = ENOSYS;
+	return -1;
+    }
+    return real(path, flags, mode);
+}
+
+int open(const char *path, int flags, ...)
+{
+    va_list ap;
+    va_start(ap, flags);
+    int fd = open_hooked("open", path, flags, ap);
+    va_end(ap);
+    return fd;
+}
+
+#ifdef __GLIBC__
+// -D_FILE_OFFSET_BITS=64 makes open() of the daemon a call of open64(), _FORTIFY_SOURCE a call of __open64_2()
+int open64(const char *path, int flags, ...)
+{
+    va_list ap;
+    va_start(ap, flags);
+    int fd = open_hooked("open64", path, flags, ap);
+    va_end(ap);
+    return fd;
+}
+
+static int open_2_hooked(const char *name, const char *path, int flags)
+{
+    int (*real)(const char *, int) = (int (*)(const char *, int)) dlsym(RTLD_NEXT, name);
+    if (!strcmp(path, "/dev/urandom") && no_entropy()) {
+	errno = ENOENT;
+	return -1;
+    }
+    if (!real) {
+	errno = ENOSYS;
+	return -1;
+    }
+    return real(path, flags);
+}
+
+int __open_2(const char *path, int flags)
+{
+    return open_2_hooked("__open_2", path, flags);
+}
+
+int __open64_2(const char *path, int flags)
+{
+    return open_2_hooked("__open64_2", path, flags);
+}
+#endif
