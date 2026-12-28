@@ -1058,7 +1058,6 @@ static void do_mab_eap(tac_session *session)
     }
 
     if (!session->user && (S_deny == lookup_and_set_endpoint(session))) {
-	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
 	res = S_deny;
 	goto done;
     }
@@ -1125,8 +1124,11 @@ void eap_md5_authorize(tac_session *session)
         res = S_deny;
 	goto done;
     }
-    if (set_rad_user(session, info))
-	return;
+    if (S_deny == lookup_and_set_user(session)) {
+	report_auth(session, info, hint_denied_by_acl, S_deny);
+	goto done;
+    }
+    set_mfa(session);
     if (query_mavis_info_chap(session, eap_md5_authorize))
 	return;
     if (query_mavis_chap_login(session, eap_md5_authorize, PW_CHAP))
@@ -1136,6 +1138,15 @@ void eap_md5_authorize(tac_session *session)
 
     char *resp = NULL;
     chap_helper(session, &res, &hint, &resp);
+
+    if (res == S_permit && session->profile) {
+	session->debug |= session->profile->debug;
+	res = author_eval_profile(session, session->profile, session->ctx->realm->script_profile_parent_first);
+	if (res != S_permit) {
+	    res = S_deny;
+	    hint = hint_denied_by_acl;
+	}
+    }
 
     if (init_rad_mfa_eap(session, &res, info, hint, resp))
 	return;
