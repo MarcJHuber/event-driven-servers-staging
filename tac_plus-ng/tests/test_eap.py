@@ -7630,6 +7630,11 @@ EAP_MD5_USERS = """
 \t\tmfa = yes
 \t\tprofile = eap-profile
 \t}
+\tuser fallback-user {
+\t\tfallback-only
+\t\tpassword chap = clear md5-secret
+\t\tprofile = eap-profile
+\t}
 \tendpoint %s {
 \t\tprofile {
 \t\t\tscript {
@@ -7824,6 +7829,14 @@ class EapMd5Login(EapMd5TestCase):
     def test_profile_deny_gets_reject(self):
         identifier, challenge, reply = self.peer("deny-user").login("md5-secret")
         self.assert_reject(reply, identifier)
+
+    def test_fallback_only_user_gets_reject_and_one_log_line(self):
+        """Without a back-end failure, a fallback-only user is denied, and the deny is in the access log."""
+        identifier, challenge, reply = self.peer("fallback-user").login("md5-secret")
+        self.assert_reject(reply, identifier)
+        time.sleep(0.5)
+        log = self.wait_log("authentication", "fallback-user")
+        self.assertEqual(len([line for line in log.splitlines() if "\tfallback-user\t" in line]), 1, log)
 
     def test_mfa_user_without_mfa_backend_gets_reject(self):
         identifier, challenge, reply = self.peer("mfa-user").login("md5-secret")
