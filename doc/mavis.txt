@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 815e94fc8500c4067f984bad3a049001667b2ecc $
+   $Id: 3b1bd349abc2c9ddb800fccf09df80a5bbc2cf2e $
      __________________________________________________________
 
    Table of Contents
@@ -1602,8 +1602,8 @@ LUS joe p4ssw0rd
 filename = "${HOME}/log.txt"
 
    The braces are required. This applies to the configuration file
-   only: tac_plus-ng does not replace environment variables in a
-   user profile or other text from a backend.
+   only: tac_plus and tac_plus-ng do not replace environment
+   variables in a user profile or other text from a backend.
      __________________________________________________________
 
 8. Copyrights and Acknowledgements
