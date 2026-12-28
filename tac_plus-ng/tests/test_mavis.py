@@ -8593,6 +8593,32 @@ class TacauthLimitConcurrent(DaemonTestCase):
         """
         self.check_unreadable_count({"carol": "read-error", "dave": "read-error-once"}, hook=True)
 
+    def test_count_file_without_a_count_fails_the_login(self):
+        """A count file whose first line is not "count = N" is a count that the module cannot read.
+
+        The module took such a file as count 0: the login went to the backend without the limit.
+        """
+        d, stub = self.start("one", hook=False)
+        cases = {"alice": b"", "bob": b"user = bob\n"}
+        stub.set(users={user: {"password": "pw"} for user in cases})
+        for user, content in cases.items():
+            with self.subTest(content=content):
+                files = set(self.count_files())
+                with d.connect() as c:
+                    self.assertEqual(c.pap(user, "wrong").status_name, "FAIL")
+                (path,) = set(self.count_files()) - files
+                with open(path, "r+b") as f:
+                    f.write(content)
+                    f.truncate()
+                st = os.stat(path)
+                before = stub.count()
+                with d.connect() as c:
+                    r = c.pap(user, "pw")
+                self.assertEqual((r.status_name, stub.requests()[before:]), ("FAIL", []))
+                self.assertIn("try again later", r.server_msg)
+                now = os.stat(path)
+                self.assertEqual((now.st_ino, now.st_mtime_ns, now.st_size), (st.st_ino, st.st_mtime_ns, len(content)))
+
     def check_count_unreadable_at_the_backend_answer(self, case):
         """The backend answers FAIL after the module made the count unreadable (case): the count file stays."""
         d, stub = self.start("one", hook=case == "read-error")
@@ -8612,6 +8638,13 @@ class TacauthLimitConcurrent(DaemonTestCase):
                 time.sleep(0.01)
             if case == "no-read-permission":
                 os.chmod(self.path(), 0)
+            elif case == "no-count":
+                f.seek(0)
+                with open(self.path(), "r+b") as g:
+                    g.write(b"user = alice\n")
+                    g.truncate()
+                data = f.read()
+                st = os.fstat(f.fileno())
             else:
                 self.hook.arm("fail-read-count")
             try:
@@ -8620,13 +8653,14 @@ class TacauthLimitConcurrent(DaemonTestCase):
             finally:
                 if case == "no-read-permission":
                     os.chmod(self.path(), 0o600)
-                else:
+                elif case == "read-error":
                     os.unlink(self.hook.path("fail-read-count"))
             now = os.stat(self.path())
             self.assertEqual((now.st_ino, now.st_mtime_ns), (st.st_ino, st.st_mtime_ns))
             f.seek(0)
             self.assertEqual(f.read(), data)
-        self.assertEqual(self.count(), 1)
+        if case != "no-count":
+            self.assertEqual(self.count(), 1)
 
     @unittest.skipIf(os.geteuid() == 0, "root reads a file with mode 0")
     def test_count_without_read_permission_at_the_backend_answer(self):
@@ -8640,6 +8674,13 @@ class TacauthLimitConcurrent(DaemonTestCase):
     def test_read_error_of_the_count_at_the_backend_answer(self):
         """A count that the module cannot read when the backend answers FAIL stays as it is."""
         self.check_count_unreadable_at_the_backend_answer("read-error")
+
+    def test_count_file_without_a_count_at_the_backend_answer(self):
+        """A count file without "count = N" when the backend answers FAIL stays as it is.
+
+        The module took the count as 0 and wrote a new count file with count 1.
+        """
+        self.check_count_unreadable_at_the_backend_answer("no-count")
 
     @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
     def test_unreadable_count_after_an_interim_script(self):

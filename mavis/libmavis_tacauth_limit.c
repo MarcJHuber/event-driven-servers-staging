@@ -211,7 +211,8 @@ static void get_hash(mavis_ctx *mcx, av_ctx *ac, char *buf)
     DebugOut(DEBUG_MAVIS);
 }
 
-// The count is on the first line; the attribute lines after it can make the file longer than buf. -1: a read error
+// The count is on the first line; the attribute lines after it can make the file longer than buf.
+// -1: a read error (errno), -2: the file does not start with "count = N"
 static int read_count(int fn, uint32_t *count)
 {
     char buf[80];
@@ -220,8 +221,7 @@ static int read_count(int fn, uint32_t *count)
     if (len < 0)
 	return -1;
     buf[len] = 0;
-    sscanf(buf, "count = %u", count);
-    return 0;
+    return sscanf(buf, "count = %u", count) == 1 ? 0 : -2;
 }
 
 // the module cannot read the count: the limit cannot apply, so the login fails, and mavis_recv_out() does not count it
@@ -283,7 +283,7 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     int banned = 0;
     time_t remaining = 0;
     // an error of the open (-2), of fstat() or of read(): the module cannot read the count
-    int unreadable = fn == -2, read_errno = 0;
+    int unreadable = fn == -2, read_errno = 0, no_count = 0;
     if (fn > -1) {
 	struct stat st;
 	time_t left = 0;
@@ -293,7 +293,9 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	} else if ((left = count_left(mcx, &st)) >= 0) {
 	    // after the blacklist period the count is not valid; mavis_recv_out() starts a new one
 	    uint32_t i;
-	    if (read_count(fn, &i)) {
+	    int r = read_count(fn, &i);
+	    if (r) {
+		no_count = r == -2;
 		read_errno = errno;
 		unreadable = 1;
 	    } else if (i >= mcx->blacklist_count) {
@@ -309,7 +311,9 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	free(msg);
     }
     // the log and the av_*() calls after the restore: syslog() can block, and the av_*() calls can write debug output
-    if (unreadable && fn > -1) {
+    if (unreadable && no_count)
+	logmsg("module %s: %s/%s has no count", MAVIS_name, mcx->hashdir, mcx->hashfile);
+    else if (unreadable && fn > -1) {
 	errno = read_errno;
 	logerr("module %s: can't read %s/%s", MAVIS_name, mcx->hashdir, mcx->hashfile);
     }
