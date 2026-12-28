@@ -1033,6 +1033,10 @@ class RegexMatchError(TacPlusTestCase):
 				message permit = "Allowed"
 				message deny = "Denied"
 			}
+			cmd = trace {
+				deny /^(a+)+$$/
+				message deny = "Denied"
+			}
 		}
 	}
 	user = bob {
@@ -1121,6 +1125,13 @@ class RegexMatchError(TacPlusTestCase):
         self.wait_log("authorization", "deny")
         r = self.connect().author("alice", ["service=shell", "cmd=debug", "cmd-arg=all"])
         self.assertEqual((r.status_name, r.server_msg), ("PASS_ADD", "Allowed"), r)
+
+    def test_command_deny_text_without_a_later_rule(self):
+        """No rule after the pattern with the match error matches: the FAIL has the message deny text."""
+        for arg in (BACKTRACK, "aaa"):
+            with self.subTest(arg=arg):
+                r = self.connect().author("alice", ["service=shell", "cmd=trace", "cmd-arg=" + arg])
+                self.assertEqual((r.status_name, r.server_msg), ("FAIL", "Denied"), r)
 
     def test_script_deny_at_the_match_limit(self):
         self.assertEqual(self.author("bob", "cmd=debug", "cmd-arg=" + BACKTRACK), "FAIL")

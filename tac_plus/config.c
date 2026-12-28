@@ -4997,8 +4997,7 @@ enum token cfg_get_cmd_node(tac_session * session, char *cmdname, char *args, ch
     if (session->user)
 	cfg_get(session, get_cmd_node_func);
     if (session->regex_match_error) {
-	if (C.result == S_permit)
-	    C.result = S_deny;
+	C.result = S_deny;	// also when no rule matched: the reply gets the message deny text
 	C.format = NULL;	// a script message set before the error does not apply
     }
     *format = C.format;
