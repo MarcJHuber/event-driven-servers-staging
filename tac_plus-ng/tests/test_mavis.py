@@ -7296,8 +7296,8 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         self.addCleanup(shutil.rmtree, cache)
         return cache
 
-    def start(self, cache, childs=(1, 1), hook=None):
-        return (hook or self).start_daemon('\tmavis module = tacinfo_cache { directory = "%s" }\n' % cache
+    def start(self, cache, childs=(1, 1), hook=None, options=""):
+        return (hook or self).start_daemon('\tmavis module = tacinfo_cache { directory = "%s" %s }\n' % (cache, options)
                                            + Stub.module(childs=childs) + BACKEND + SHELL_BY_GROUP)
 
     def hook(self):
@@ -7635,6 +7635,74 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         for _ in range(2):
             self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=1"]))
         self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "INFO"])
+
+    def other_ids(self):
+        """Module ids with a group that the daemon cannot change to: without the hook, the module keeps the ids of the daemon."""
+        from test_exec_ids import skip_with_permission
+        skip_with_permission(self)
+        # mavis_ids_switch() calls setegid() only for another group
+        gid = 54321 if os.getegid() != 54321 else 54322
+        return "userid = %d groupid = %d" % (gid, gid)
+
+    def failed_id_change(self, hook, skip):
+        """The hook fails the id change after skip changes, once."""
+        with open(hook.path("fail-setegid"), "w") as f:
+            f.write("%d 1\n" % skip)
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_failed_id_change_for_the_taint_read(self):
+        """The id change for the taint file read fails: the module does not use the answer from before the first removal,
+        and keeps no answer for the request."""
+        cache = self.cache_dir()
+        hook = self.hook()
+        d = self.start(cache, hook=hook, options=self.other_ids())
+        stub = Stub(d)
+        stub.set(users=self.OLD)
+        # a name without a generation: the user has no taint file yet
+        self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=15"]))
+        self.must_change(d, stub, "10.1.1.1")
+        self.taint_file(cache)
+        stub.set(users=self.NEW)
+        files = self.snapshot(cache)
+        self.assertEqual(len(files), 1, "no kept answer from before the removal")
+        # the first id change of the request is the one for the taint file read
+        self.failed_id_change(hook, 0)
+        self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=1"]), "the module used the old answer")
+        self.assertTrue(os.path.exists(hook.path("setegid-failed")), "the fault did not happen")
+        self.assertEqual(self.snapshot(cache), files, "the module kept the answer")
+        self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=1"]))
+        self.assertEqual(len(cache_entries(cache)), len(files) + 1)
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "AUTH", "INFO", "INFO"])
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_failed_id_change_for_the_taint_write(self):
+        """The id change for the taint file write of a removal fails: as for a failed write, the module does not use the
+        old answer, and the next request writes the taint file."""
+        cache = self.cache_dir()
+        hook = self.hook()
+        d = self.start(cache, hook=hook, options=self.other_ids())
+        stub = Stub(d)
+        self.must_change(d, stub, "10.1.1.1")
+        stub.set(users=self.OLD)
+        self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=15"]))
+        self.assertEqual(len(cache_entries(cache)), 1, "no kept answer")
+        with open(self.taint_file(cache), "rb") as f:
+            generation = f.read()
+        # the login: the id change for the taint file read passes, the one for the taint file write fails
+        self.failed_id_change(hook, 1)
+        self.must_change(d, stub, "10.1.1.1")
+        self.assertTrue(os.path.exists(hook.path("setegid-failed")), "the fault did not happen")
+        with open(self.taint_file(cache), "rb") as f:
+            self.assertEqual(f.read(), generation, "a new generation")
+        stub.set(users=self.NEW)
+        self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=1"]), "the module used the old answer")
+        with open(self.taint_file(cache), "rb") as f:
+            new = f.read()
+        self.assertNotEqual(new, generation, "the next request did not write the taint file")
+        self.assertRegex(new, rb"\A[0-9a-f]{32}\Z")
+        # the cache works again: the answer of the new generation is kept
+        self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=1"]))
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "INFO", "AUTH", "INFO"])
 
 
 class TacinfoCacheInterimSkip(DaemonTestCase):
