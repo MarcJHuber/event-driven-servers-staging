@@ -2619,7 +2619,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    if (sym->code == S_equal) {
 		sym_get(sym);
 		r->eap = parse_bool(sym) ? TRISTATE_YES : TRISTATE_NO;
-		if (!r->eap) {
+		if (r->eap == TRISTATE_NO) {
 		    r->eap_tls_ok = TRISTATE_NO;
 		    r->eap_md5_ok = TRISTATE_NO;
 		}
