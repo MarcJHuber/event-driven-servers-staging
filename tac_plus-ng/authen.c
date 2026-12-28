@@ -1083,6 +1083,8 @@ static void do_mab_eap(tac_session *session)
 	    hint = hint_denied_by_acl;
 	}
     }
+    if (session->bad_backend_data)	// as init_rad_mfa_eap(): the cached reply must not be an Access-Accept
+	res = S_deny;
 
     report_auth(session, info, hint, res);
 done:

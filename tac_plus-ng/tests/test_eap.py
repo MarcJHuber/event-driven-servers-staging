@@ -7933,6 +7933,35 @@ class EapMd5Mab(EapMd5TestCase):
         self.assert_accept(reply, identifier)
 
 
+class EapMd5MabBackendAclError(EapMd5TestCase):
+    """mab-eap and a match error in the MAVIS backend ACL: Access-Reject, also for the retransmitted request."""
+
+    POLICY = Stub.module(childs=(1, 1)) + eap_md5_policy(extra="\t\tmab-eap = yes\n") + """
+\tacl check {
+\t\tif (radius[Called-Station-Id] =~ /^(a+)+$$/) permit
+\t}
+\tmavis backend acl = check
+"""
+
+    def test_reject_and_retransmission(self):
+        Stub(self.daemon).set(users={})
+        peer = self.peer(MAB_USER, MAB_MAC)
+        plain_request = peer.request
+
+        def request(eap, state=None):
+            packet = plain_request(eap, state)
+            # Called-Station-Id: the regex stops with a match error (match limit)
+            packet.attributes.append((30, b"a" * 40 + b"!"))
+            return packet
+        peer.request = request
+        identifier, challenge = peer.challenge(peer.identity_response())
+        data = eap_md5_value(identifier, MAB_USER.encode(), challenge)
+        for _ in range(2):
+            reply = peer.md5_response(identifier, data)
+            self.assert_reject(reply, identifier)
+            self.assertEqual(reply.get(81), [], "the endpoint profile goes with the Access-Reject")
+
+
 EAP_MD5_MAVIS_USERS = {"mavis-user": {"password": "md5-secret", "profile": "{ profile = eap-profile }"}}
 
 
