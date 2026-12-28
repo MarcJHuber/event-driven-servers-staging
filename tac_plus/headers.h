@@ -187,7 +187,7 @@ enum pw_ix { PW_LOGIN = 0, PW_PAP,
 #ifdef SUPPORT_ARAP
     PW_ARAP,
 #endif
-#ifdef SUPPORT_OPAP
+#ifdef SUPPORT_SENDAUTH
     PW_OPAP,
 #endif
     PW_CHAP, PW_MSCHAP, PW_MAVIS

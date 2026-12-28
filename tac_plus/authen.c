@@ -492,11 +492,11 @@ static void do_chap_out(tac_session *session)
 	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS) {
 		myMD5_CTX mdcontext;
 
-		MD5Init(&mdcontext);
-		MD5Update(&mdcontext, session->authen_data->data, (size_t) 1);
-		MD5Update(&mdcontext, (u_char *) session->passwdp->passwd[PW_CHAP]->value, strlen(session->passwdp->passwd[PW_CHAP]->value));
-		MD5Update(&mdcontext, session->authen_data->data + 1, (size_t) (session->authen_data->data_len - 1));
-		MD5Final(digest, &mdcontext);
+		myMD5Init(&mdcontext);
+		myMD5Update(&mdcontext, session->authen_data->data, (size_t) 1);
+		myMD5Update(&mdcontext, (u_char *) session->passwdp->passwd[PW_CHAP]->value, strlen(session->passwdp->passwd[PW_CHAP]->value));
+		myMD5Update(&mdcontext, session->authen_data->data + 1, (size_t) (session->authen_data->data_len - 1));
+		myMD5Final(digest, &mdcontext);
 	    }
 
 	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
@@ -1447,7 +1447,7 @@ static void do_mschapv2(tac_session *session)
 }
 #endif
 
-#ifdef SUPPORT_SENDAUTH
+#if defined(SUPPORT_SENDAUTH) && defined(WITH_CRYPTO)
 static void do_mschap_out(tac_session *session)
 {
     int res = TAC_PLUS_AUTHEN_STATUS_FAIL, data_len = 0;
@@ -1829,10 +1829,12 @@ void authen(tac_session *session, tac_pak_hdr *hdr)
 		if (hdr->version == TAC_PLUS_VER_ONE)
 		    session->authen_data->authfn = do_chap_out;
 		break;
+#ifdef WITH_CRYPTO
 	    case TAC_PLUS_AUTHEN_TYPE_MSCHAP:
 		if (hdr->version == TAC_PLUS_VER_ONE)
 		    session->authen_data->authfn = do_mschap_out;
 		break;
+#endif
 	    }
 	    break;
 #endif
