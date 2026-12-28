@@ -4165,7 +4165,8 @@ class Radius11OverDtls(TlsTestCase):
 class LossyRelay:
     """A UDP relay to server for one client; drop(datagram, from_server) is true for a datagram to drop.
 
-    sent(datagram) runs after the relay sent a datagram of the client to server.
+    sent(datagram) runs after the relay sent a datagram of the client to server. close() first relays the datagrams
+    that wait in its sockets.
     """
 
     def __init__(self, server, drop, sent=None):
@@ -4183,8 +4184,12 @@ class LossyRelay:
 
     def run(self):
         client = None
-        while self.running:
-            for s in select.select([self.front, self.back], [], [], 0.1)[0]:
+        while True:
+            running = self.running     # after close(), one more pass without a wait reads what the socket buffers hold
+            ready = select.select([self.front, self.back], [], [], 0.1 if running else 0)[0]
+            if not running and not ready:
+                return
+            for s in ready:
                 try:
                     if s is self.front:
                         data, client = self.front.recvfrom(65536)
@@ -4421,6 +4426,7 @@ class DtlsHelloInFragments(DtlsCookie, TlsTestCase):
     def login(self, version, options, stopped=False, d=None):
         """Access-Request through a relay that keeps the datagrams: the reply code, and [(from the daemon, datagram)].
 
+        The list holds each datagram of the client up to the end of s_client.
         stopped: spawnd is stopped until the relay has sent a fragment of the first ClientHello after the first one.
         The relay then drops a resend of the first ClientHello.
         """
@@ -4458,6 +4464,8 @@ class DtlsHelloInFragments(DtlsCookie, TlsTestCase):
             code = r.code_name
         except (TimeoutError, ConnectionError) as e:
             code = repr(e)[:300]
+        sock.close()    # s_client can send after it gets the reply: its last datagrams wait in the relay socket
+        relay.close()
         return code, list(seen)
 
     def assertCookieFirst(self, seen):
