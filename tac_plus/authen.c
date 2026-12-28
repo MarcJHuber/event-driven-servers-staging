@@ -162,6 +162,8 @@ static void report_auth(tac_session *session, char *what, enum hint_enum hint)
 	strcat(nacrealm, ")");
     }
 
+    if (session->regex_match_error && (hint == hint_succeeded || hint == hint_permitted || hint == hint_default || hint == hint_delegated))
+	hint = hint_denied;	// send_authen_reply() fails the reply
     hint_augmented = get_hint(session, hint);
 
     report(session, LOG_INFO, ~0,
@@ -725,6 +727,9 @@ static char *set_motd_banner(tac_session *session, char *msg)
 
     cfg_get_message(session, &umsg);
 
+    if (session->regex_match_error)	// the request fails: no banner of a successful login, also in a FAIL
+	return NULL;
+
     if (!msg && !umsg && !motd)
 	return NULL;
 
@@ -813,9 +818,12 @@ static void do_chpass(tac_session *session)
     if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
 	session->passwd_mustchange = 0;
 
+    if (!resp)
+	resp = set_motd_banner(session, NULL);	// before the log: the banner lookups can record a regex match error
+
     report_auth(session, "password change", hint);
 
-    send_authen_reply(session, res, resp ? resp : set_motd_banner(session, NULL), 0, (u_char *) follow, 0, 0);
+    send_authen_reply(session, res, resp, 0, (u_char *) follow, 0, 0);
 }
 
 static void send_password_prompt(tac_session *session, enum pw_ix pw_ix, void (*f)(tac_session *))
@@ -1098,6 +1106,14 @@ static void do_ascii_login(tac_session *session)
 
     mem_free(session->mem, &session->challenge);
 
+    char *motd = NULL;
+    if (res == TAC_PLUS_AUTHEN_STATUS_PASS && !session->passwd_mustchange) {
+	char *m = NULL;
+	if (session->user->valid_until && session->user->valid_until < io_now.tv_sec + session->ctx->aaa_realm->warning_period)
+	    m = "\nThis account will expire soon.\n";
+	motd = set_motd_banner(session, m);	// before the log: the banner lookups can record a regex match error
+    }
+
     report_auth(session, "shell login", hint);
 
     switch (res) {
@@ -1110,21 +1126,14 @@ static void do_ascii_login(tac_session *session)
 	send_authen_error(session, "Authentication backend failure.");
 	return;
     case TAC_PLUS_AUTHEN_STATUS_PASS:
-	{
-	    char *m = NULL;
-
-	    if (session->passwd_mustchange) {
-		session->flag_mavis_auth = 0;
-		session->authen_data->authfn = do_chpass;
-		do_chpass(session);
-		return;
-	    }
-
-	    if (session->user->valid_until && session->user->valid_until < io_now.tv_sec + session->ctx->aaa_realm->warning_period)
-		m = "\nThis account will expire soon.\n";
-	    send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_PASS, set_motd_banner(session, m), 0, NULL, 0, 0);
+	if (session->passwd_mustchange) {
+	    session->flag_mavis_auth = 0;
+	    session->authen_data->authfn = do_chpass;
+	    do_chpass(session);
 	    return;
 	}
+	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_PASS, motd, 0, NULL, 0, 0);
+	return;
     case TAC_PLUS_AUTHEN_STATUS_FAIL:
 	if (resp) {
 	    send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL, resp, 0, NULL, 0, 0);
