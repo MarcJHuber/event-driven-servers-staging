@@ -389,14 +389,16 @@ static void parse_key(struct sym *sym, struct tac_key **tk)
 	tac_sym_get(sym);
 	if (sym->code == S_equal)
 	    warn = io_now.tv_sec - 1;
-	else
+	else {
+	    sym_secret(sym);	// the key, if "=" is missing
 	    warn = parse_date(sym, 0);
+	}
     }
 
     while (*tk)
 	tk = &(*tk)->next;
 
-    parse(sym, S_equal);
+    parse_secret(sym, S_equal);
     keylen = strlen(sym->buf);
 
     *tk = calloc(1, sizeof(struct tac_key) + keylen);
@@ -1390,7 +1392,7 @@ static struct pwdat *parse_pw(struct sym *sym, mem_t * mem, int cry)
     struct pwdat *pp = NULL;
     enum token sc;
     int c7 = 0;
-    parse(sym, S_equal);
+    parse_secret(sym, S_equal);
 
     switch (sym->code) {
     case S_mavis:
@@ -1420,7 +1422,7 @@ static struct pwdat *parse_pw(struct sym *sym, mem_t * mem, int cry)
     }
 
     sc = sym->code;
-    tac_sym_get(sym);
+    sym_get_secret(sym);
 
     if (c7 && c7decode(sym->buf))
 	parse_error(sym, "type 7 password is malformed");
@@ -1839,6 +1841,7 @@ static void parse_enable(struct sym *sym, mem_t * mem, struct pwdat **enable, ch
 
     tac_sym_get(sym);
     if (1 == sscanf(sym->buf, "%d", &level)) {
+	sym_secret(sym);	// "%d" also reads the start of a password that has no "=" before it
 	if (level < TAC_PLUS_PRIV_LVL_MIN)
 	    level = TAC_PLUS_PRIV_LVL_MIN;
 	else if (level > TAC_PLUS_PRIV_LVL_MAX)

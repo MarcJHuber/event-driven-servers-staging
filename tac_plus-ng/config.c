@@ -1203,30 +1203,32 @@ static void parse_key(struct sym *sym, tac_host *host)
 	sym_get(sym);
 	if (sym->code == S_equal)
 	    warn = io_now.tv_sec - 1;
-	else
+	else {
+	    sym_secret(sym);	// the key, if "=" is missing
 	    warn = parse_date(sym, 0);
+	}
     }
 
     while (*tk)
 	tk = &(*tk)->next;
 
-    parse(sym, S_equal);
+    parse_secret(sym, S_equal);
 
 #ifdef WITH_SSL
     enum token scheme = S_unknown;
 #endif
 
     if (sym->code == S_clear) {
-	sym_get(sym);
+	sym_get_secret(sym);
     } else if (sym->code == S_7) {
-	sym_get(sym);
+	sym_get_secret(sym);
 	c7decode(sym->buf);
     }
 #ifdef WITH_SSL
     else if (sym->code == S_6 || sym->code == S_tacng) {
 	scheme = sym->code;
 	sym->noescape = (scheme == S_6);
-	sym_get(sym);
+	sym_get_secret(sym);
     }
 #endif
 
@@ -1472,13 +1474,13 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
     host->tls_psk_key = mem_alloc(host->mem, sizeof(struct tls_psk_key));
     switch (sym->code) {
     case S_clear:
-	sym_get(sym);
+	sym_get_secret(sym);
 	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
 	psk_check_length(sym, host->tls_psk_key->key.len);
 	sym_get(sym);
 	return;
     case S_7:
-	sym_get(sym);
+	sym_get_secret(sym);
 	if (c7decode(sym->buf))
 	    parse_error(sym, "type 7 psk is malformed");
 	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
@@ -1487,20 +1489,20 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
 	return;
     case S_6:
 	sym->noescape = 1;
-	sym_get(sym);
+	sym_get_secret(sym);
 	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
 	decrypt_add(sym, host, TYPE6_PSK, S_6, host->tls_psk_key);
 	sym->noescape = 0;
 	sym_get(sym);
 	return;
     case S_tacng:
-	sym_get(sym);
+	sym_get_secret(sym);
 	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
 	decrypt_add(sym, host, TYPE6_PSK, S_tacng, host->tls_psk_key);
 	sym_get(sym);
 	return;
     case S_base64:{
-	    sym_get(sym);
+	    sym_get_secret(sym);
 	    size_t len = strlen(sym->buf);
 	    size_t buflen = len * 3 / 4 + 1;
 	    char buf[buflen];
@@ -1514,7 +1516,7 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
 	    return;
 	}
     case S_hex:
-	sym_get(sym);
+	sym_get_secret(sym);
 	break;
     case S_string:
 	break;
@@ -2445,8 +2447,10 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		    int dummy;
 		    if (!r->default_host->enable)
 			r->default_host->enable = calloc(TAC_PLUS_PRIV_LVL_MAX + 1, sizeof(struct pwdat *));
-		    if (sym->code != S_equal && 1 != sscanf(sym->buf, "%d", &dummy))
+		    if (sym->code != S_equal && 1 != sscanf(sym->buf, "%d", &dummy)) {
+			sym_secret(sym);	// can be the password, without "="
 			parse_error(sym, "Expected '=', 'user' or a privilege level, but got '%s'", sym->buf);
+		    }
 		    parse_enable(sym, NULL, r->default_host->enable, r->default_host);
 		}
 	    }
@@ -2647,7 +2651,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		    break;
 		case S_passphrase:
 		    sym_get(sym);
-		    parse(sym, S_equal);
+		    parse_secret(sym, S_equal);
 		    r->eap_pass = strdup(sym->buf);
 		    sym_get(sym);
 		    break;
@@ -2754,7 +2758,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		    break;
 		case S_key:
 		    sym_get(sym);
-		    parse(sym, S_equal);
+		    parse_secret(sym, S_equal);
 		    parse_tls_psk_key(sym, r->default_host);
 		    break;
 		case S_key_exchange:
@@ -2820,7 +2824,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		continue;
 	    case S_passphrase:
 		sym_get(sym);
-		parse(sym, S_equal);
+		parse_secret(sym, S_equal);
 		r->tls_pass = strdup(sym->buf);
 		sym_get(sym);
 		continue;
@@ -4028,7 +4032,7 @@ static int c7decode(char *in)
 static struct pwdat *parse_pw(struct sym *sym, mem_t *mem, int cry, tac_host *decrypt_host __attribute__((unused)))
 {
     int c7 = 0;
-    parse(sym, S_equal);
+    parse_secret(sym, S_equal);
 
     switch (sym->code) {
     case S_mavis:
@@ -4059,7 +4063,7 @@ static struct pwdat *parse_pw(struct sym *sym, mem_t *mem, int cry, tac_host *de
 	if (cry)
 	    break;
 	// hashed passwords aren't possible for CHAP/MSCHAP
-	sym_get(sym);
+	sym_get_secret(sym);
 	sym_get(sym);
 	return &passwd_deny;
 #ifdef WITH_SSL
@@ -4082,7 +4086,7 @@ static struct pwdat *parse_pw(struct sym *sym, mem_t *mem, int cry, tac_host *de
     }
 
     enum token sc = sym->code;
-    sym_get(sym);
+    sym_get_secret(sym);
     sym->noescape = 0;
 
     if (c7 && c7decode(sym->buf))
@@ -4209,6 +4213,7 @@ static void parse_enable(struct sym *sym, mem_t *mem, struct pwdat **enable, tac
     int level = TAC_PLUS_PRIV_LVL_MAX;
 
     if (1 == sscanf(sym->buf, "%d", &level)) {
+	sym_secret(sym);	// "%d" also reads the start of a password that has no "=" before it
 	if (level < TAC_PLUS_PRIV_LVL_MIN)
 	    level = TAC_PLUS_PRIV_LVL_MIN;
 	else if (level > TAC_PLUS_PRIV_LVL_MAX)
@@ -5550,7 +5555,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	    break;
 	case S_key:
 	    sym_get(sym);
-	    parse(sym, S_equal);
+	    parse_secret(sym, S_equal);
 	    parse_tls_psk_key(sym, host);
 	    break;
 	default:
@@ -5718,13 +5723,13 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 #endif
     case S_type6key:
 	sym_get(sym);
-	parse(sym, S_equal);
+	parse_secret(sym, S_equal);
 	host->type6key = mem_strdup(host->mem, sym->buf);
 	sym_get(sym);
 	break;
     case S_tacngkey:
 	sym_get(sym);
-	parse(sym, S_equal);
+	parse_secret(sym, S_equal);
 	host->tacngkey = mem_strdup(host->mem, sym->buf);
 	sym_get(sym);
 	break;
@@ -8206,21 +8211,15 @@ static char *tls_error(void)
     return e;
 }
 
-#define PKCS11_PREFIX "pkcs11:"
-#define PKCS11_PREFIX_LEN (sizeof(PKCS11_PREFIX) - 1)
-
 static int is_pkcs11_uri(const char *v)
 {
     return v && !strncasecmp(v, PKCS11_PREFIX, PKCS11_PREFIX_LEN);	// a URI scheme is case-insensitive (RFC 3986 3.1)
 }
 
-// The text of a TLS value for a message: a "pkcs11:" URI can hold a "pin-value" (RFC 7512), on every build.
+// The text of a TLS value for a message, on every build.
 static const char *tls_location(const char *v)
 {
-    for (const char *p = v; p && *p; p++)
-	if (is_pkcs11_uri(p))	// also inside a list, e.g. of "tls ciphers"
-	    return PKCS11_PREFIX "...";
-    return v;
+    return text_has_pkcs11_uri(v) ? PKCS11_PREFIX "..." : v;
 }
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
