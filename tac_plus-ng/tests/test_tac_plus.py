@@ -2797,6 +2797,54 @@ class PasswordChangeContext(TacPlusTestCase):
             self.assertEqual(self.shell(c, port="tty9"), "FAIL")
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("AUTH", "NAK"), ("AUTH", "ACK")])
 
+    def test_denied_must_change_login_then_accepted_change_sets_no_context_of_the_denied_try(self):
+        """A must-change login that the access checks deny, then a retry that passes and changes the password: the denied try sets no context."""
+        d = self.start_daemon("""
+	password max-attempts = 3
+	acl script = mark { context = changed deny }
+	acl = open { nas = 0.0.0.0/0 }
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        shell = "service = shell { script = { if (context == changed) permit deny } }"
+        stub.set(users={"alice": {"password": "pw", "new_password": "new", "mustchange": True, "profile": "{ acl = mark %s }" % shell}})
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII, port="tty0").status_name, "GETPASS")
+            self.assertEqual(s.cont("pw").status_name, "GETPASS")    # must change, and the access ACL sets the context and denies
+            # the next AUTH answer has a profile whose access ACL permits and sets no context
+            stub.set(users={"alice": {"password": "pw", "new_password": "new", "mustchange": True, "profile": "{ acl = open %s }" % shell}})
+            first = s.cont("pw")
+            self.assertEqual(first.status_name, "GETDATA", first)
+            r = s.dialog(first, {"GETDATA": ["pw", "new", "new"]})
+            self.assertEqual(r.statuses[-1], "PASS", r)
+            self.assertEqual(self.shell(c), "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("AUTH", "ACK"), ("CHPW", "ACK")])
+
+    def test_dialog_after_a_denied_must_change_try_sets_no_context_of_that_try(self):
+        """A must-change try that the access checks deny, then an empty password that starts the dialog: the CHPW ACK does not apply the context of the denied try."""
+        d = self.start_daemon("""
+	password max-attempts = 3
+	acl = port9 { port = tty9 }
+	acl script = mark { context = changed if (acl == port9) deny permit }
+	acl = open { nas = 0.0.0.0/0 }
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + "\tcache timeout = 11\n" + MAVIS_BACKEND)
+        stub = Stub(d)
+        shell = "service = shell { script = { if (context == changed) permit deny } }"
+        stub.set(users={"alice": {"password": "pw", "mustchange": True, "profile": "{ acl = mark %s }" % shell}})
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII, port="tty9").status_name, "GETPASS")
+            self.assertEqual(s.cont("pw").status_name, "GETPASS")    # must change, and the access ACL sets the context and denies
+            stub.set(users={"alice": {"password": "pw", "new_password": "new", "profile": "{ acl = open %s }" % shell}})
+            time.sleep(12.5)    # the user leaves the cache (11 s is the shortest), so an empty password starts the dialog
+            r = s.cont("")
+            self.assertEqual(r.status_name, "GETDATA", r)
+            r = s.dialog(r, {"GETDATA": ["pw", "new", "new"]})
+            self.assertEqual((r.statuses[-1], self.shell(c, port="tty9")), ("PASS", "FAIL"), r)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("CHPW", "ACK")])
+
     def test_chpw_without_an_answer_after_a_retry_sets_no_context(self):
         """A CHPW request without an answer: an AUTH PASS of an earlier step of the login does not apply the context."""
         silent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

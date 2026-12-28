@@ -1142,6 +1142,8 @@ static void do_ascii_login(tac_session *session)
 	session->access_precheck = session->passwd_mustchange;	// the login succeeds only with the password change
 	res = check_access(session, pwdat, session->password, &hint, &resp, &follow);
 	session->access_precheck = 0;
+	if (res != TAC_PLUS_AUTHEN_STATUS_PASS)	// no later try or dialog of this login applies the context of a denied try
+	    tac_script_drop_exec_context(session);
 	session->password_bad_again = 0;
     }
 

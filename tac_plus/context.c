@@ -145,13 +145,18 @@ char *tac_script_get_exec_context(tac_session * session, char *username, char *p
     return NULL;
 }
 
+void tac_script_drop_exec_context(tac_session * session)
+{
+    session->precheck_context_set = BISTATE_NO;
+    mem_free(session->mem, &session->precheck_context);
+}
+
 // the backend accepted the password change: the context of the access checks before CHPW takes effect
 void tac_script_commit_exec_context(tac_session * session)
 {
     if (session->precheck_context_set) {
-	session->precheck_context_set = BISTATE_NO;
 	tac_script_set_exec_context(session, session->username, session->nas_port, session->precheck_context);
-	mem_free(session->mem, &session->precheck_context);
+	tac_script_drop_exec_context(session);
     }
 }
 
