@@ -3593,5 +3593,3 @@ void rad_authen(tac_session *session)
     }
     cleanup_session(session, 0);
 }
-
-#undef rd

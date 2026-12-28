@@ -590,15 +590,17 @@ void complete_realm(tac_realm *r)
 		   common_data.conffile, r->name.txt);
 	    exit(EX_SOFTWARE);
 	}
+    }
 #ifndef WITH_CRYPTO
+    if (r->eap_tls_ok == TRISTATE_YES) {
 	/* eap_add_mppe() is compiled out without crypto, so the success
 	   path cannot attach MS-MPPE-Recv-Key/Send-Key. Accept the build,
 	   but make the limitation visible at startup and with -P. */
 	report_cfg_error(LOG_WARNING, ~0,
 		   "%s: realm %s: EAP configured without crypto support; EAP-Success will not carry MS-MPPE keys (not recommended)",
 		   common_data.conffile, r->name.txt);
-#endif
     }
+#endif
     if (r->eap_tls_ok == TRISTATE_YES) {
 	if (!r->eap_cert || !r->eap_key) {
 	    report_cfg_error(LOG_ERR, ~0,
@@ -2761,7 +2763,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		    parse_error_expect(sym, S_eap_method, S_cert_file, S_key_file,
 				       S_cafile, S_passphrase, S_verify_client,
 				       S_eap_identity_source, S_timeout,
-				       S_max_message, S_max_sessions,
+				       S_max_message, S_max_sessions, S_mab_eap,
 				       S_unknown);
 		}
 	    }
