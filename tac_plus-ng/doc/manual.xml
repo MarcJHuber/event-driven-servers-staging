@@ -3866,7 +3866,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                   <literal>== != =~ !~</literal>
                 </entry>
                 <entry>String or REGEX</entry>
-                <entry>TACACS+: ascii, pap, chap, mschap, mschapv2, sshkey, sshcer, RADIUS: pap, chap, ms-chap, authorization, eap-tls, eap-md5, mab-eap,, call-check, dacl</entry>
+                <entry>TACACS+: ascii, pap, chap, mschap, mschapv2, sshkey, sshcer, RADIUS: pap, chap, ms-chap, authorization, eap-tls, eap-md5, mab-eap, call-check, dacl</entry>
               </row>
               <row>
                 <entry>
