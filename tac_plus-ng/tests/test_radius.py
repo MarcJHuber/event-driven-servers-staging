@@ -2585,7 +2585,7 @@ class KeyFallbackWithoutMessageAuthenticator(DaemonTestCase):
         for n in range(256):
             authenticator = bytes([n]) * 16
             password = radius.encrypt_password("alicepw", SECOND_SECRET, authenticator)
-            plain = bytes(a ^ b for a, b in zip(password, hashlib.md5(SECRET.encode() + authenticator).digest())).split(b"\0")[0]
+            plain = radius.encrypt_password(password, SECRET, authenticator).split(b"\0")[0]     # one block: XOR again decodes it
             if any(ch < 0x20 or ch > 0x7e for ch in plain):
                 break
         req = radius.Packet(radius.ACCESS_REQUEST, identifier=identifier, authenticator=authenticator)
@@ -2599,8 +2599,8 @@ class KeyFallbackWithoutMessageAuthenticator(DaemonTestCase):
             reply = radius.Packet.decode(raw)
             req = sent.pop(reply.identifier)
             self.assertEqual(reply.code_name, "Access-Accept", (req.identifier, reply))
-            self.assertEqual(reply.authenticator, hashlib.md5(raw[:4] + req.authenticator + raw[20:] + SECOND_SECRET.encode()).digest(),
-                             "the Response Authenticator of request %d does not use the key of its User-Password" % req.identifier)
+            self.assertTrue(answers(reply, req, SECOND_SECRET.encode()),
+                            "the Response Authenticator of request %d does not use the key of its User-Password" % req.identifier)
             self.assertIs(radius.reply_message_authenticator(raw, req.authenticator, SECOND_SECRET), True,
                           "the Message-Authenticator of request %d does not use the key of its User-Password" % req.identifier)
 
