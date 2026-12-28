@@ -150,7 +150,8 @@ int main(int argc, char **argv)
     int tact_chpw = 0;
     int tact_other = 0;
     int caller_cap_chpw = 0;
-    int gids_more = 0;		// 1: gids_line has no LF yet
+    int more = 0;		// 1: the next read goes on with the line of buf
+    int in_gids = 0;		// 1: that line is the GIDS line of the request
 
     while ((c = getopt(argc, argv, "s:")) != EOF)
 	switch (c) {
@@ -178,15 +179,19 @@ int main(int argc, char **argv)
     while (fgets(buf, sizeof(buf), stdin)) {
 	int mavis_attr;
 	char mavis_val[4096];
-	if (gids_more) {	// the rest of a GIDS line longer than buf
-	    gids_line = Xrealloc(gids_line, strlen(gids_line) + strlen(buf) + 1);
-	    strcat(gids_line, buf);
-	    gids_more = !strchr(buf, '\n');
+	int rest = more;
+	more = !strchr(buf, '\n');
+	if (rest) {		// the rest of a line longer than buf: no attribute line of its own
+	    if (in_gids) {
+		gids_line = Xrealloc(gids_line, strlen(gids_line) + strlen(buf) + 1);
+		strcat(gids_line, buf);
+	    } else
+		printf("%s", buf);
 	} else if (2 == sscanf(buf, "%d%[^\n]\n", &mavis_attr, mavis_val) && *mavis_val) {
-	    if (mavis_attr == AV_A_GIDS) {	// printed with the answer, see keep_gids
+	    in_gids = mavis_attr == AV_A_GIDS;
+	    if (in_gids) {	// printed with the answer, see keep_gids
 		free(gids_line);
 		gids_line = Xstrdup(buf);
-		gids_more = !strchr(buf, '\n');
 	    } else
 		printf("%s", buf);
 	    switch (mavis_attr) {

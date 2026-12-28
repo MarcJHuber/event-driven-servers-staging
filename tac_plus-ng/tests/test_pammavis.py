@@ -459,16 +459,27 @@ class LegacyRequests(unittest.TestCase):
                     result, pairs, verdict = self.answer("49 AUTH\n8 pw\n24 99\n", "ACK", backend, "nosuchuser")
                     self.assertEqual((result, pairs.get("24"), verdict), ("ACK", "99", "=16"))
 
-    def test_long_request_gids(self):
-        """pammavis: a GIDS line of the request longer than the 4096-byte read buffer stays one line in the answer."""
+    def test_long_request_lines(self):
+        """pammavis: a request line longer than the 4096-byte read buffer stays one line, and its rest is no attribute."""
         gids = ",".join(str(n) for n in range(10000, 10682)) + ",1,2"     # pammavis-mt refuses a line this long
-        with self.subTest(user="nosuchuser"):
+        with self.subTest("GIDS", user="nosuchuser"):
             result, pairs, verdict = self.answer(f"49 INFO\n24 {gids}\n", "ACK", user="nosuchuser")
             self.assertEqual((result, pairs.get("24"), verdict), ("ACK", gids, "=16"))
-        with self.subTest(user="root"):
-            result, pairs, verdict = self.answer(f"49 INFO\n24 {gids}\n", "NFD")
-            self.assertEqual((result, pairs.get("9"), verdict), ("ACK", "0", "=0"))
-            self.assertNotEqual(pairs.get("24"), gids)
+        with self.subTest("GIDS", user="root"):     # one GIDS line: the group list of root
+            p = subprocess.run([PAMMAVIS_LEGACY, "-s", SERVICE_OK], capture_output=True, timeout=30, check=False,
+                               env=sanitizer_env(), input=f"0 TACPLUS\n4 root\n49 INFO\n24 {gids}\n=\n".encode())
+            lines = p.stdout.decode().splitlines()
+            self.assertEqual(lines[-1], "=0", lines)
+            own = ",".join(str(g) for g in os.getgrouplist("root", pwd.getpwnam("root").pw_gid))
+            self.assertEqual([line for line in lines if line.startswith("24 ")], ["24 " + own])
+        comment = "x" * 4092 + "24 99"     # the rest of the line starts with "24 "
+        with self.subTest("COMMENT"):
+            result, pairs, verdict = self.answer(f"49 INFO\n17 {comment}\n", "ACK", user="nosuchuser")
+            self.assertEqual((result, pairs.get("17"), pairs.get("24"), verdict), ("ACK", comment, None, "=16"))
+        password = "x" * 4092 + "4 nosuchuser"     # the rest of the line starts with "4 "
+        with self.subTest("PASSWORD"):
+            result, pairs, verdict = self.answer(f"49 AUTH\n8 {password}\n", "NFD")
+            self.assertEqual((result, pairs.get("4"), pairs.get("9"), verdict), ("ACK", "root", "0", "=0"))
 
     def test_group_lookup_error(self):
         """The PAM back-ends answer FAIL when getgrouplist() fails."""
