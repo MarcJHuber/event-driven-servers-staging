@@ -2191,7 +2191,7 @@ void eap_radius_request(tac_session *session)
 	   it must fail the conversation, not move the identifier on while the
 	   SSL object or a partial ClientHello stays. */
 	if (r->eap_tls_ok == TRISTATE_YES && eap_nak_proposes(&parsed, EAP_TYPE_TLS) && es->tls_state == EAP_TLS_NONE &&
-	    !es->tls_len && !es->tls_total)
+	    !es->tls_len && !es->tls_total && !(es->flags & EAP_F_MD5))
 	    eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 1);
 	else if (r->eap_md5_ok == TRISTATE_YES && eap_nak_proposes(&parsed, EAP_TYPE_MD5) && es->tls_state == EAP_TLS_NONE &&
 	    !es->tls_len && !es->tls_total && (es->flags & EAP_F_IDENTITY_SEEN))

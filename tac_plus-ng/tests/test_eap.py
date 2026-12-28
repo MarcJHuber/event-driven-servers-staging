@@ -8013,6 +8013,16 @@ class EapTlsAndMd5(EapTlsTestCase):
         reply = peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge))
         self.assertEqual(reply.code_name, "Access-Accept", reply)
 
+    def test_nak_tls_to_md5_challenge_gets_failure(self):
+        """After the MD5-Challenge the session is an MD5 session: a TLS Start there cannot succeed."""
+        peer = self.md5_peer()
+        eap = radius.eap_from_reply(peer.identity_response())
+        identifier, challenge = peer.challenge(peer.nak(eap[1], EAP_TYPE_MD5))
+        reply = peer.nak(identifier, radius.EAP_TYPE_TLS)
+        self.assertEqual(reply.code_name, "Access-Reject", reply)
+        self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(reply)),
+                         (radius.EAP_FAILURE, identifier, 4))
+
 
 class EapMd5Parse(unittest.TestCase):
     """The eap-method list, its default and its inheritance, with -P."""
