@@ -728,6 +728,9 @@ static char *set_motd_banner(tac_session *session, char *msg)
 
     cfg_get_message(session, &umsg);
 
+    if (session->regex_match_error)	// the request fails: no banner of a successful login, also in a FAIL
+	return NULL;
+
     if (!msg && !umsg && !motd)
 	return NULL;
 

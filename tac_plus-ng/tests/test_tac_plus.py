@@ -1266,6 +1266,24 @@ class RegexMatchError(TacPlusTestCase):
         log = d.stderr_tail(400)
         self.assertEqual(log.count("ACL mixed: match"), 1, log)
 
+    def test_password_change_fail_has_no_banner(self):
+        """The FAIL of a withheld password change after a match error has no banner of a successful login."""
+        d = self.start_daemon("""
+	acl = long-port { port =~ /^(a+)+$$/ }
+	acl = from-localhost { nas = 127.0.0.1 }
+	password acl = not long-port
+	host = local { address = 127.0.0.1/32 motd banner = "Welcome" }
+""" + Stub.module(childs=(1, 1)) + "\tmavis user filter = from-localhost\n" + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}})
+        for port, status in ((BACKTRACK, "FAIL"), ("tty0", "PASS")):
+            with self.subTest(port=port), d.connect() as c:
+                s = c.session()
+                r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port=port),
+                             {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
+                self.assertEqual((r.statuses[-1], "Welcome" in r.server_msg), (status, status == "PASS"), r)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "ACK")])
+
 
 class LongBackendProfile(TacPlusTestCase):
     """A back-end profile longer than 2 * MAX_INPUT_LINE_LEN parses as a short one."""
