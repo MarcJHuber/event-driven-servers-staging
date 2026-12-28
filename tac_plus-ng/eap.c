@@ -781,7 +781,7 @@ static int eap_add_mppe(tac_session *session, struct eap_session *es)
     struct radius_data *rd = session->radius_data;
     size_t room;
 
-    if ((!(es->flags & EAP_F_HANDSHAKE_DONE) && !(es->flags & EAP_F_MD5)) || !rd)
+    if (!(es->flags & EAP_F_HANDSHAKE_DONE) || !rd)
 	return 0;
 
     /* No RADIUS secret means no keying material is requested. */
