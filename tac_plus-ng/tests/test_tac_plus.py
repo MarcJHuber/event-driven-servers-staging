@@ -1034,6 +1034,35 @@ class RewriteUserLongNameNoMatch(TacPlusTestCase):
         self.assertEqual(r.status_name, "PASS")
 
 
+@needs_loopback_net
+@unittest.skipUnless(LINUX, "VmRSS of /proc/<pid>/status")
+class RewriteUserLongNameKeepsNoCopies(TacPlusTestCase):
+    """The copies of a long user name for the expressions that do not match it do not stay in the session."""
+
+    CONFIG = None
+
+    def test_memory(self):
+        if "address" in sanitizers("tac_plus"):
+            self.skipTest("the ASan quarantine keeps the memory that the worker frees")
+        exprs = "".join("\t\trewrite /^x%d$$/ y\n" % n for n in range(200))
+        d = self.start_daemon("\trewrite = tenant {\n" + exprs + "\t}\n"
+                              "\thost = customer { address = 127.0.0.62/32 key = tactest rewrite user = tenant }\n")
+        (worker,) = d.workers()
+
+        def rss():
+            with open("/proc/%d/status" % worker) as f:
+                return int(re.search(r"^VmRSS:\s+(\d+) kB", f.read(), re.M).group(1))
+
+        with d.connect(source="127.0.0.62") as c:
+            s = c.session()
+            self.assertEqual(s.start(user="", authen_type=AUTHEN_TYPE_ASCII).status_name, "GETUSER")
+            before = rss()
+            self.assertEqual(s.cont("a" * 60000).status_name, "GETPASS")
+            grown = rss() - before
+        # 200 copies of 60000 bytes are 12 MB
+        self.assertLess(grown, 4096, "the worker grew by %d kB" % grown)
+
+
 class RegexMatchError(TacPlusTestCase):
     """A PCRE2 match that stops with an error decides nothing: the request fails.
 

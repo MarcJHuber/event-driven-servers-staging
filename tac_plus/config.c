@@ -5558,11 +5558,18 @@ void tac_rewrite_user(tac_session * session)
 	    PCRE2_UCHAR sbuf[1024], *outbuf = sbuf;
 	    PCRE2_SIZE outlen = sizeof(sbuf);
 	    rc = mypcre2_substitute(e->code, (PCRE2_SPTR) session->username, strlen(session->username), options, e->replacement, outbuf, &outlen);
-	    if (rc == PCRE2_ERROR_NOMEMORY) {	// outlen is the size that the result needs, also the unchanged name after no match
-		outbuf = mem_alloc(session->mem, outlen);
-		rc = mypcre2_substitute(e->code, (PCRE2_SPTR) session->username, strlen(session->username), options, e->replacement, outbuf, &outlen);
+	    if (rc == PCRE2_ERROR_NOMEMORY && outlen > sizeof(sbuf)) {	// outlen is the size that the result needs, also the unchanged name after no match
+		outbuf = malloc(outlen);
+		rc = outbuf ? mypcre2_substitute(e->code, (PCRE2_SPTR) session->username, strlen(session->username), options, e->replacement, outbuf, &outlen) : PCRE2_ERROR_NOMEMORY;
 	    }
 	    report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: '%s' <=> '%s' = %d", e->name, session->username, rc);
+	    if (rc > 0) {
+		session->username = mem_strndup(session->mem, outbuf, outlen);
+		session->username_rewritten = 1;
+		report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: setting username to '%s'", session->username);
+	    }
+	    if (outbuf != sbuf)
+		free(outbuf);	// no copy of a long name stays in the session for each expression
 	    if (rc < 0) {	// the profile cannot map the name
 		PCRE2_UCHAR buffer[256];
 		pcre2_get_error_message(rc, buffer, sizeof(buffer));
@@ -5570,11 +5577,6 @@ void tac_rewrite_user(tac_session * session)
 		session->regex_match_error = 1;
 		session->user_rewrite_failed = 1;
 		break;
-	    }
-	    if (rc > 0) {
-		session->username = mem_strndup(session->mem, outbuf, outlen);
-		session->username_rewritten = 1;
-		report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: setting username to '%s'", session->username);
 	    }
 	}
     }
