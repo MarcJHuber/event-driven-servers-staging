@@ -49,6 +49,7 @@ import time
 import unittest
 
 from tactest import DaemonTestCase, needs_loopback_net, tacacs
+from tactest.daemon import complete_lines
 from test_tls import DEVICES, TLS_REALM, TlsTestCase, policy
 
 CONNECTION_LOG = """
@@ -128,7 +129,7 @@ class HintMixin:
                 error = e
         deadline = time.monotonic() + timeout
         while True:
-            lines = self.daemon.read_log("connection", offset).split("\n")[:-1]    # the last line can be incomplete
+            lines = complete_lines(self.daemon.read_log("connection", offset)).splitlines()
             found = [m.groups() for m in map(RECORD.search, lines) if m and int(m.group(3)) in self._ports]
             found = [(msgid, hint) for msgid, hint, _ in found]
             if any(msgid == last for msgid, _ in found):
