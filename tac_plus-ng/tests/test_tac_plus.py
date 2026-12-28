@@ -1013,13 +1013,14 @@ class RewriteUserJitStackLimit(TacPlusTestCase):
 
 
 @needs_loopback_net
-class RewriteUserLongNameNoMatch(TacPlusTestCase):
-    """An expression that does not match a long user name gives it to the next expression of the profile."""
+class RewriteUserLongName(TacPlusTestCase):
+    """A rewrite profile and a user name of more than 1023 bytes from GETUSER: a result of that size fits."""
 
     CONFIG = """
 	rewrite = tenant {
 		rewrite /^bob$$/ alice
 		rewrite /^a+$$/ alice
+		rewrite /^b+$$/ x$$0
 	}
 	host = customer {
 		address = 127.0.0.62/32
@@ -1027,10 +1028,16 @@ class RewriteUserLongNameNoMatch(TacPlusTestCase):
 		rewrite user = tenant
 	}
 	user = alice { login = clear pw }
-"""
+	user = x%s { login = clear pw }
+""" % ("b" * 1100)
 
-    def test_long_name(self):
+    def test_no_match(self):
+        """An expression that does not match the name gives it to the next expression of the profile."""
         r = self.connect(source="127.0.0.62").session().ascii_login("a" * 1100, "pw", user_in_start=False)
+        self.assertEqual(r.status_name, "PASS")
+
+    def test_long_result(self):
+        r = self.connect(source="127.0.0.62").session().ascii_login("b" * 1100, "pw", user_in_start=False)
         self.assertEqual(r.status_name, "PASS")
 
 
