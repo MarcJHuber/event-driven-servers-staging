@@ -155,7 +155,7 @@ void checkcmd(struct context *ctx, char *cmd)
     if (SET64_ISSET(i, req_dunno)) {
 	int res = 0, rule_log;
 	size_t n;
-	char *path = NULL;
+	char *path = NULL, *home;
 	char *t = (arg && *arg) ? arg : NULL;
 	// the path that the handler acts on: CDUP and STOU ignore the argument, a listing without one lists "."
 	if (cmds[i].handler == h_cdup)
@@ -173,10 +173,17 @@ void checkcmd(struct context *ctx, char *cmd)
 		if (site)
 		    for (; *t && isspace((int) *t); t++);
 	    }
-	    path = buildpath(ctx, t);
+	    path = (cmds[i].handler == h_cwd || cmds[i].handler == h_cdup) ? cwd_path(ctx, t) : buildpath(ctx, t);
 	}
 
 	res = eval_acl_set(ctx, ras[i], arg, path, 0, &rule_log);
+
+	// CWD "~" enters the path below the home directory if the literal path does not exist: the rules must permit both
+	if (res == S_permit && cmds[i].handler == h_cwd && t && (home = cwd_home_arg(ctx, t)) && (path = buildpath(ctx, home))) {
+	    int home_log;
+	    res = eval_acl_set(ctx, ras[i], arg, path, 0, &home_log);
+	    rule_log |= home_log;
+	}
 
 	// RETR can send a conversion of the path without its suffix (convstat()): the rules must permit that path too
 	if (res == S_permit && cmds[i].handler == h_retr && path && (n = conv_suffix_len(path))) {

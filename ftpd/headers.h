@@ -332,6 +332,8 @@ void h_rang(struct context *, char *);
 void h_rest(struct context *, char *);
 void h_abor(struct context *, char *);
 void h_cwd(struct context *, char *);
+char *cwd_path(struct context *, char *);
+char *cwd_home_arg(struct context *, char *);
 void h_pwd(struct context *, char *);
 void h_syst(struct context *, char *);
 void h_stat(struct context *, char *);
