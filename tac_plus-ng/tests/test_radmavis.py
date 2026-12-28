@@ -437,6 +437,23 @@ class RadiusTests(FailedLogin):
         p = exchange(self.BACKEND, self.radcli_conf(b.udp_port), b"0 TACPLUS\n4 bob\n8 bobpw\n49 CHPW\n49 AUTH\n")
         self.assertEqual(reply_pairs(p).get("6"), "ACK", p)
 
+    def test_reply_message_with_a_line_feed(self):
+        """The text of the Reply-Message attributes stays in COMMENT: a line feed starts no line of the answer.
+
+        radmavis printed the text as it was. The text after a line feed was a line of the answer: an attribute line
+        added that attribute (here a group), and other text made the answer malformed (a failed login).
+        """
+        for messages in ((b'welcome\n47 "netadmins"',), (b"welcome", b"to the lab")):
+            with self.subTest(messages=messages):
+                r = self.responder((ACCESS_ACCEPT, [(radius.REPLY_MESSAGE, m) for m in messages]))
+                with self.start_client(r.port).connect() as c:
+                    reply = c.ascii_login("alice", "alicepw")
+                    self.assertEqual((reply.status_name, reply.server_msg), ("PASS", ""), reply)
+                # radcli ends each message with a LF; the answer carries each LF as a CR
+                p = exchange(self.BACKEND, self.radcli_conf(r.port), b"0 TACPLUS\n4 alice\n8 alicepw\n49 AUTH\n")
+                comments = [line for line in p.stdout.split(b"\n") if line.startswith(b"17 ")]
+                self.assertEqual(comments, [b"17 " + b"".join(m.replace(b"\n", b"\r") + b"\r" for m in messages)], p)
+
     def test_unknown_user(self):
         _, a = self.start_pair()
         with a.connect() as c:

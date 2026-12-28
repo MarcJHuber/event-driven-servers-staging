@@ -243,8 +243,13 @@ int main(int argc, char **argv)
 		else if (result != OK_RC && result != REJECT_RC)
 		    result = BADRESP_RC;	// a server sent a challenge: the TIMEOUT_RC of the next server is no backend failure
 #endif
-		if (*buf)
+		if (*buf) {
+		    // a LF would end the line of the answer; the reader turns a CR back into a LF, as for radmavis-mt
+		    for (char *t = buf; *t; t++)
+			if (*t == '\n')
+			    *t = '\r';
 		    printf("%d %s\n", AV_A_COMMENT, buf);
+		}
 		if (received && !mfa && (group_attribute_name || group_attribute > -1)) {
 		    // check for group attributes
 		    av_ctx *ac = av_new(NULL, NULL);

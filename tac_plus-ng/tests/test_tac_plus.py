@@ -834,6 +834,43 @@ class LongBackendProfile(TacPlusTestCase):
         self.assertEqual(self.author("bob", long_profile), ("PASS_ADD", ["priv-lvl=15"]))
 
 
+class BackendTextLiteral(TacPlusTestCase):
+    """A back-end profile keeps a ${VAR}: the daemon does not put its environment there; the configuration file does.
+
+    The tac_plus-ng counterpart is MavisTextLiteral in test_mavis.py.
+    """
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	user backend = mavis
+	pap backend = mavis
+	user = carol { service = shell { default command = permit set x = "$${TACTEST_ENV_VALUE}" } }
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        # the daemon gets the environment of the tests
+        for name, value in (("TACTEST_ENV_VALUE", "from-the-environment"), ("TACTEST_ENV_USER", "bob")):
+            os.environ[name] = value
+            cls.addClassCleanup(os.environ.pop, name)
+        super().setUpClass()
+
+    def author(self, user, profile):
+        Stub(self.daemon).set(users={user: {"password": "pw", "profile": profile}})
+        r = self.connect().author(user, ["service=shell", "cmd="])
+        return r.status_name, r.args
+
+    def test_no_environment_variables(self):
+        self.assertEqual(self.author("alice", '{ service = shell { default command = permit set x = "${TACTEST_ENV_VALUE}" } }'),
+                         ("PASS_ADD", ["x=${TACTEST_ENV_VALUE}"]))
+        # a script condition goes through a second parser
+        self.assertEqual(self.author("bob", '{ service = shell { script = { if (user == "${TACTEST_ENV_USER}") deny permit } } }'),
+                         ("PASS_ADD", []))
+
+    def test_configuration_file(self):
+        r = self.connect().author("carol", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["x=from-the-environment"]))
+
+
 BACKSLASH_GID = 4243
 
 
