@@ -465,6 +465,10 @@ void complete_realm(tac_realm *r)
 	RS(eap_max_message, -1);
 	RS(eap_max_sessions, -1);
 
+	RS(eap_tls_ok, TRISTATE_DUNNO);
+	RS(eap_md5_ok, TRISTATE_DUNNO);
+	RS(eap_mab_ok, TRISTATE_DUNNO);
+
 	if (!r->crl_basedir.txt) {
 	    r->crl_basedir.txt = rp->crl_basedir.txt;
 	    r->crl_basedir.len = rp->crl_basedir.len;
@@ -567,7 +571,7 @@ void complete_realm(tac_realm *r)
 	if (!has_key)		// a child without a certificate of its own takes the TLS setup error of its parent
 	    r->tls_failed |= rp->tls_failed;
     }
-    if (r->eap == TRISTATE_YES) {
+    if (r->eap_tls_ok == TRISTATE_YES || r->eap_md5_ok == TRISTATE_YES) {
 	if (r->eap_verify_client < 0)
 	    r->eap_verify_client = 1;
 	if (r->eap_identity_source == S_unknown)
@@ -594,6 +598,8 @@ void complete_realm(tac_realm *r)
 		   "%s: realm %s: EAP configured without crypto support; EAP-Success will not carry MS-MPPE keys (not recommended)",
 		   common_data.conffile, r->name.txt);
 #endif
+    }
+    if (r->eap_tls_ok == TRISTATE_YES) {
 	if (!r->eap_cert || !r->eap_key) {
 	    report_cfg_error(LOG_ERR, ~0,
 			   "%s: realm %s: EAP requires cert-file and key-file",
@@ -631,18 +637,16 @@ void complete_realm(tac_realm *r)
 	if (!r->eap_sessions)
 	    r->eap_sessions = RB_tree_new(eap_session_cmp, eap_session_free);
 
-	/* Parse-only validates syntax, not certificate files: the EAP sample
-	   and good-eap.cfg must pass -P without generated certificates.
-	   Production startup fails fatally when the SSL_CTX cannot be made. */
-	if (!common_data.parse_only) {
-	    r->eap_tls = eap_ssl_init(r);
-	    if (!r->eap_tls) {
-		report_cfg_error(LOG_ERR, ~0,
-			   "%s: realm %s: EAP TLS initialization failed",
-			   common_data.conffile, r->name.txt);
-		exit(EX_SOFTWARE);
-	    }
+	r->eap_tls = eap_ssl_init(r);
+	if (!r->eap_tls) {
+	    report_cfg_error(LOG_ERR, ~0,
+			     "%s: realm %s: EAP TLS initialization failed",
+			     common_data.conffile, r->name.txt);
+	    exit(EX_SOFTWARE);
 	}
+    }
+    if (r->eap_tls_ok != TRISTATE_YES && r->eap_md5_ok != TRISTATE_YES) {
+	report(NULL, LOG_ERR, ~0, "realm %s: EAP enabled without any EAP method", r->name.txt);
     }
 #endif
     if (r->realms) {
@@ -2613,6 +2617,10 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    if (sym->code == S_equal) {
 		sym_get(sym);
 		r->eap = parse_bool(sym) ? TRISTATE_YES : TRISTATE_NO;
+		if (!r->eap) {
+		    r->eap_tls_ok = TRISTATE_NO;
+		    r->eap_md5_ok = TRISTATE_NO;
+		}
 		continue;
 	    }
 	    parse(sym, S_openbra);
@@ -2622,8 +2630,38 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		switch (sym->code) {
 		case S_eap_method:
 		    sym_get(sym);
+		    r->eap_tls_ok = TRISTATE_NO;
+		    r->eap_md5_ok = TRISTATE_NO;
+		    if (sym->code != S_equal)
+			parse_error_expect(sym, S_equal, S_unknown);
+		    do {
+			sym_get(sym);
+			switch (sym->code) {
+			case S_tls:
+			    r->eap_tls_ok = TRISTATE_YES;
+			    sym_get(sym);
+			    break;
+			case S_md5:
+			    r->eap_md5_ok = TRISTATE_YES;
+			    sym_get(sym);
+			    break;
+			case S_none:
+			    r->eap_tls_ok = TRISTATE_NO;
+			    r->eap_md5_ok = TRISTATE_NO;
+			    sym_get(sym);
+			    break;
+			case S_comma:
+			    break;
+			default:
+			    parse_error_expect(sym, S_tls, S_md5, S_none, S_comma, S_unknown);
+			}
+		    } while (sym->code == S_comma);
+		    break;
+		case S_mab_eap:
+		    // Note: this requires eap_md5_ok to be set to TRISTATE_YES and doesn't enable it on purpose.
+		    sym_get(sym);
 		    parse(sym, S_equal);
-		    parse(sym, S_tls);
+		    r->eap_mab_ok = parse_bool(sym) ? TRISTATE_YES : TRISTATE_NO;
 		    break;
 		case S_cert_file:
 		    sym_get(sym);
@@ -6855,7 +6893,9 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 		v = session->authen_action;
 	    break;
 	case S_authen_type:
-	    if (session->authen_type)
+	    if (session->radius_data && session->radius_data && session->radius_data->type)
+		v = &codestring[session->radius_data->type];
+	    else if (session->authen_type)
 		v = session->authen_type;
 	    break;
 	case S_authen_service:

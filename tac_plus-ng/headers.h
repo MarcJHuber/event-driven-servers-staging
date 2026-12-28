@@ -487,6 +487,9 @@ struct realm {
 	TRISTATE(tls_sni_required);
 	BISTATE(tls_failed);	// a certificate setup error: no certificate TLS and DTLS for this realm
 	TRISTATE(eap);
+	TRISTATE(eap_tls_ok);
+	TRISTATE(eap_md5_ok);
+	TRISTATE(eap_mab_ok);
 #endif
     } __attribute__((__packed__));
     int dns_caching_period;	/* dns caching period */
@@ -1028,6 +1031,7 @@ void rad_authen(tac_session *);
 void authen_init(void);
 #ifdef WITH_SSL
 void eap_authorize(tac_session * session);
+void eap_md5_authorize(tac_session *session);
 void eap_report_reject(tac_session * session, const char *reason);
 #endif
 #ifdef WITH_CRYPTO

@@ -1184,8 +1184,11 @@ static str_t *eval_log_format_authen_action(tac_session *session, struct context
 
 static str_t *eval_log_format_authen_type(tac_session *session, struct context *ctx __attribute__((unused)), struct logfile *lf __attribute__((unused)))
 {
-    if (session)
+    if (session) {
+	if (session->radius_data && session->radius_data->type)
+	    return &codestring[session->radius_data->type];
 	return session->authen_type;
+    }
     return NULL;
 }
 

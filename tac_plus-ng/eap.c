@@ -351,12 +351,12 @@ static int eap_store_identity(struct eap_session *es, const struct eap_parsed *p
     return 1;
 }
 
-static int eap_nak_proposes_tls(const struct eap_parsed *parsed)
+static int eap_nak_proposes(const struct eap_parsed *parsed, u_char method)
 {
     size_t i;
 
     for (i = 0; i < parsed->data_len; i++)
-	if (parsed->data[i] == EAP_TYPE_TLS)
+	if (parsed->data[i] == method)
 	    return 1;
     return 0;
 }
@@ -781,7 +781,7 @@ static int eap_add_mppe(tac_session *session, struct eap_session *es)
     struct radius_data *rd = session->radius_data;
     size_t room;
 
-    if (!(es->flags & EAP_F_HANDSHAKE_DONE) || !rd)
+    if ((!(es->flags & EAP_F_HANDSHAKE_DONE) && !(es->flags & EAP_F_MD5)) || !rd)
 	return 0;
 
     /* No RADIUS secret means no keying material is requested. */
@@ -858,7 +858,7 @@ static int eap_cache_profile_attrs(struct eap_session *es, tac_session *session)
  * cannot be encoded or does not fit; the caller fails closed rather than send
  * an Access-Accept without the required User-Name.
  */
-static int eap_add_user_name(tac_session *session, const char *identity, size_t len)
+static int eap_add_user_name(tac_session *session, struct eap_session *es, const char *identity, size_t len)
 {
     struct radius_data *rd = session->radius_data;
     size_t mppe = 0, room;
@@ -869,7 +869,7 @@ static int eap_add_user_name(tac_session *session, const char *identity, size_t 
 #ifdef WITH_CRYPTO
     /* eap_add_mppe() adds the keys after User-Name; reserve their room and
        only the default policy attributes that are actually missing. */
-    if (session->ctx->key) {
+    if (session->ctx->key && !(es && (es->flags & EAP_F_MD5))) {
 	mppe = 2 * 58;
 	if (!rad_mppe_attr_present(session, RADIUS_A_MS_MPPE_ENCRYPTION_TYPES))
 	    mppe += 12;
@@ -993,7 +993,7 @@ void eap_identity_authorize_final(tac_session *session)
 	   rewritten session->username, is the one to send. */
 	rad_strip_eap_reply(session, RADIUS_CODE_ACCESS_ACCEPT);
 	rad_strip_user_name(session);
-	if (!eap_add_user_name(session, session->eap.identity, session->eap.identity_len)) {
+	if (!eap_add_user_name(session, es, session->eap.identity, session->eap.identity_len)) {
 	    /* RFC 3579 3 requires User-Name in an Access-Accept. Fail closed
 	       instead of sending an Accept without it. */
 	    report(session, LOG_WARNING, ~0,
@@ -1023,7 +1023,7 @@ void eap_identity_authorize_final(tac_session *session)
 	    return;
 	}
 #ifdef WITH_CRYPTO
-	if (!eap_add_mppe(session, es)) {
+	if (!(es->flags & EAP_F_MD5) && !eap_add_mppe(session, es)) {
 	    /* The profile AVPs must not ride on the Access-Reject: drop them
 	       from both the reply buffer and the replay cache, and start the
 	       failure reply from an empty attribute buffer. */
@@ -1140,8 +1140,34 @@ static void eap_send_request(tac_session *session, struct eap_session *es,
 static void eap_resend_first(tac_session *session, struct eap_session *es)
 {
     es->identifier--;
+    if (es->first_type == EAP_TYPE_MD5) {
+	u_char payload[1 + EAP_MD5_CHALLENGE_LEN];
+	payload[0] = EAP_MD5_CHALLENGE_LEN;
+	memcpy(payload + 1, es->md5_challenge, EAP_MD5_CHALLENGE_LEN);
+	eap_send_request(session, es, EAP_TYPE_MD5, 0, payload, sizeof(payload), 0);
+	return;
+    }
     eap_send_request(session, es, es->first_type,
 		     es->first_type == EAP_TYPE_TLS ? EAP_TLS_FLAG_S : 0, NULL, 0, 0);
+}
+
+static void eap_send_md5_challenge(tac_session *session, struct eap_session *es, int cache)
+{
+    u_char payload[1 + EAP_MD5_CHALLENGE_LEN];
+
+    if (RAND_bytes(es->md5_challenge, EAP_MD5_CHALLENGE_LEN) != 1) {
+	eap_send_failure(session, es, es->client_identifier);
+	return;
+    }
+
+    es->flags |= EAP_F_MD5;
+    es->first_type = EAP_TYPE_MD5;
+    es->md5_challenge_id = (u_char) (es->identifier + 1);
+
+    payload[0] = EAP_MD5_CHALLENGE_LEN;
+    memcpy(payload + 1, es->md5_challenge, EAP_MD5_CHALLENGE_LEN);
+
+    eap_send_request(session, es, EAP_TYPE_MD5, 0, payload, sizeof(payload), cache);
 }
 
 /*
@@ -1153,7 +1179,7 @@ static int eap_tls_start(struct eap_session *es, tac_realm *r)
 {
     if (es->ssl)
 	return 1;
-    if (!r->eap_tls)
+    if (!r->eap_tls || (r->eap_tls_ok != TRISTATE_YES))
 	return 0;
 
     es->ssl = SSL_new(r->eap_tls);
@@ -1928,11 +1954,19 @@ void eap_radius_request(tac_session *session)
 	    es->success_identifier = identifier;
 	    es->identifier = identifier;	/* TLS Start is identifier + 1 */
 	    es->flags |= EAP_F_IDENTITY_SEEN;
-	    es->first_type = EAP_TYPE_TLS;
-	    eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 0);
+	    if (r->eap_tls_ok == TRISTATE_YES) {
+		es->first_type = EAP_TYPE_TLS;
+		eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 0);
+	    } else if (r->eap_md5_ok == TRISTATE_YES) {
+		eap_send_md5_challenge(session, es, 0);
+	    } else {
+		eap_drop_session(r, es);
+		eap_send_failure(session, NULL, identifier);
+	    }
 	    return;
 	case EAP_TYPE_NAK:
-	    if (!eap_nak_proposes_tls(&parsed)) {
+	    if ((!r->eap_tls || !eap_nak_proposes(&parsed, EAP_TYPE_TLS)) &&
+		(r->eap_md5_ok != TRISTATE_YES || !eap_nak_proposes(&parsed, EAP_TYPE_MD5))) {
 		eap_send_failure(session, NULL, identifier);
 		return;
 	    }
@@ -1945,9 +1979,14 @@ void eap_radius_request(tac_session *session)
 	    es->client_identifier = identifier;
 	    es->success_identifier = identifier;
 	    es->identifier = identifier;	/* TLS Start is identifier + 1 */
-	    es->first_type = EAP_TYPE_TLS;
-	    eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 0);
-	    return;
+	    if (r->eap_tls && (r->eap_tls_ok == TRISTATE_YES) && eap_nak_proposes(&parsed, EAP_TYPE_TLS)) {
+		es->first_type = EAP_TYPE_TLS;
+		eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 0);
+		return;
+	    } else if (r->eap_md5_ok == TRISTATE_YES) {
+		eap_send_md5_challenge(session, es, 0);
+		return;
+	    }
 	default:
 	    eap_send_failure(session, NULL, identifier);
 	    return;
@@ -2017,7 +2056,7 @@ void eap_radius_request(tac_session *session)
 	/* The reply cache holds EAP/State only; the MSK is retained in the
 	   completed eap_session and must be re-encrypted with the new
 	   Request Authenticator (RFC 2548 2.4.2). */
-	if (cached->code == RADIUS_CODE_ACCESS_ACCEPT && !eap_add_mppe(session, es)) {
+	if (cached->code == RADIUS_CODE_ACCESS_ACCEPT && !(es->flags & EAP_F_MD5) && !eap_add_mppe(session, es)) {
 	    /* The current request's Proxy-State leaves no room for the keys.
 	       Answer this request with an uncached EAP-Failure, but keep the
 	       cached Accept, the profile snapshot and the session flags: a
@@ -2098,12 +2137,46 @@ void eap_radius_request(tac_session *session)
 	    /* Cache the TLS Start under the Identity identifier: a lost
 	       Access-Challenge is retransmitted by the NAS with the same
 	       State and identifier, and must get the cached Start. */
-	    eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 1);
+	    if (r->eap_tls && r->eap_tls_ok == TRISTATE_YES) {
+		eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 1);
+	    } else if (r->eap_md5_ok == TRISTATE_YES) {
+		eap_send_md5_challenge(session, es, 1);
+	    } else {
+		eap_drop_session(r, es);
+		eap_send_failure(session, NULL, identifier);
+	    }
 	    return;
 	}
 	eap_send_failure(session, es, identifier);
 	return;
+    case EAP_TYPE_MD5:
+	if (!(es->flags & EAP_F_MD5) || !(es->flags & EAP_F_IDENTITY_SEEN) ||
+	    parsed.data_len < 1 + MD5_LEN || parsed.data[0] != MD5_LEN) {
+	    eap_send_failure(session, es, identifier);
+	    return;
+	}
+	str_set(&session->username, mem_strdup(session->mem, es->identity.txt), es->identity.len);
+	if (!session->username.txt) {
+	    eap_send_failure(session, es, identifier);
+	    return;
+	}
+	session->eap.identity = session->username.txt;
+	session->eap.identity_len = session->username.len;
+	memcpy(session->eap.state, es->state, es->state_len);
+	session->eap.state_len = es->state_len;
+	session->eap.identifier = identifier;
+	session->chap.response = mem_copy(session->mem, (void *) parsed.data + 1, MD5_LEN);
+	session->chap.response_len = MD5_LEN;
+	session->chap.challenge = mem_copy(session->mem, es->md5_challenge, EAP_MD5_CHALLENGE_LEN);
+	session->chap.challenge_len = EAP_MD5_CHALLENGE_LEN;
+	session->chap.pppid = es->md5_challenge_id;
+	eap_md5_authorize(session);
+	return;
     case EAP_TYPE_TLS:
+	if (!r->eap_tls || !r->eap_tls_ok || (es->flags & EAP_F_MD5)) {
+	    eap_send_failure(session, es, identifier);
+	    return;
+	}
 	/* TLS data before the Identity response means the EAP-Start exchange
 	   is over; a later Identity must not restart it. */
 	es->flags &= ~EAP_F_IDENTITY_REQUESTED;
@@ -2115,9 +2188,12 @@ void eap_radius_request(tac_session *session)
 	   TLS has not started and no client fragment is pending; afterwards
 	   it must fail the conversation, not move the identifier on while the
 	   SSL object or a partial ClientHello stays. */
-	if (eap_nak_proposes_tls(&parsed) && es->tls_state == EAP_TLS_NONE &&
+	if (r->eap_tls_ok == TRISTATE_YES && eap_nak_proposes(&parsed, EAP_TYPE_TLS) && es->tls_state == EAP_TLS_NONE &&
 	    !es->tls_len && !es->tls_total)
 	    eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 1);
+	else if (r->eap_md5_ok == TRISTATE_YES && eap_nak_proposes(&parsed, EAP_TYPE_MD5) && es->tls_state == EAP_TLS_NONE &&
+	    !es->tls_len && !es->tls_total && (es->flags & EAP_F_IDENTITY_SEEN))
+	    eap_send_md5_challenge(session, es, 1);
 	else
 	    eap_send_failure(session, es, identifier);
 	return;

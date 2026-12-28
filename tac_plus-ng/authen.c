@@ -864,17 +864,35 @@ static int authen_final(tac_session *session, enum token res, char *info, enum h
     return 0;
 }
 
-static int init_rad_mfa(tac_session *session, enum token res, char *info, enum hint_enum hint, char *resp)
+static int init_rad_mfa(tac_session *session, enum token *res, char *info, enum hint_enum hint, char *resp)
 {
     if (session->bad_backend_data)
-	res = S_deny;
-    if (res == S_permit && session->want_mfa == BISTATE_YES) {
+	*res = S_deny;
+    if (*res == S_permit && session->want_mfa == BISTATE_YES) {
 	session->authfn = do_rad_mfa;
 	session->mfa_info = mem_strdup(session->mem, info);
 	session->mfa_hint = hint;
-
 	session->mfa_msg = resp;
+	session->mavisauth_res = S_unknown;
 	do_rad_mfa(session);
+	return -1;
+    }
+    return 0;
+}
+
+static void do_rad_mfa_eap(tac_session *session);
+
+static int init_rad_mfa_eap(tac_session *session, enum token *res, char *info, enum hint_enum hint, char *resp)
+{
+    if (session->bad_backend_data)
+	*res = S_deny;
+    if (*res == S_permit && session->want_mfa == BISTATE_YES) {
+	session->authfn = do_rad_mfa_eap;
+	session->mfa_info = mem_strdup(session->mem, info);
+	session->mfa_hint = hint;
+	session->mfa_msg = resp;
+	session->mavisauth_res = S_unknown;
+	do_rad_mfa_eap(session);
 	return -1;
     }
     return 0;
@@ -1016,6 +1034,116 @@ static enum token check_access(tac_session *session, struct pwdat *pwdat, char *
 }
 
 #ifdef WITH_SSL
+static enum token lookup_and_set_endpoint(tac_session *session);
+
+static void do_mab_eap(tac_session *session)
+{
+    enum token res = S_deny;
+    enum hint_enum hint = hint_nosuchuser;
+    char *info = "radius mab-eap";
+
+    if (session->mavisauth_res == S_error) {
+	// Backend failure.
+	report_auth(session, info, hint_backend_error, S_error);
+	res = S_deny;
+	goto done;
+    }
+
+    if (session->mavisauth_res == S_deny) {
+	report_auth(session, info, hint_failed, res);
+	res = S_deny;
+	goto done;
+    }
+
+    if (!session->user && (S_deny == lookup_and_set_endpoint(session))) {
+	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
+	res = S_deny;
+	goto done;
+    }
+
+    if (query_mavis_mab(session, do_mab_eap, PW_LOGIN))
+	return;
+
+    char *resp = NULL;
+
+    if (session->user) {
+	session->mavisauth_res = S_permit;
+	res = check_access(session, NULL, NULL, &hint, &resp);
+	user_expiry_check(&res, session->user, &hint);
+    }
+
+    if (res == S_permit && session->profile) {
+	session->debug |= session->profile->debug;
+	res = author_eval_profile(session, session->profile, session->ctx->realm->script_profile_parent_first);
+
+	if (res != S_permit) {
+	    report(session, LOG_DEBUG, DEBUG_AUTHOR_FLAG, "endpoint %s@%s realm %s denied by ACL", session->nac_addr_ascii.txt, session->ctx->device_addr_ascii.txt, session->ctx->realm->name.txt);
+	    res = S_deny;
+	    hint = hint_denied_by_acl;
+	}
+    }
+
+    report_auth(session, info, hint, res);
+done:
+    session->mavisauth_res = res;
+    eap_identity_authorize_final(session);
+}
+
+void eap_md5_authorize(tac_session *session)
+{
+    char *info = "radius eap-md5 login";
+    struct radius_data *rd = session->radius_data;
+    enum token res = S_deny;
+
+    if (session->ctx->realm->eap_mab_ok != TRISTATE_YES)
+	rd->type = S_eap_md5;
+
+    if (rd->type == S_unknown) {
+	rd->type = S_eap_md5;
+	char mac[13];
+	if (normalize_mac(session->nac_addr_ascii.txt, session->nac_addr_ascii.len, mac) && !strcmp(session->username.txt, mac)) {
+	    struct iovec iov[3] = {
+		{.iov_base = &session->chap.pppid, .iov_len = 1 },
+		{.iov_base = session->username.txt, .iov_len = session->username.len },
+		{.iov_base = session->chap.challenge, .iov_len = session->chap.challenge_len }
+	    };
+	    u_char digest[MD5_LEN];
+	    md5v(digest, MD5_LEN, iov, 3);
+	    if (!memcmp_const_time(digest, session->chap.response, MD5_LEN)) {
+		rd->type = S_mab_eap;
+		session->is_callcheck = BISTATE_YES;
+		do_mab_eap(session);
+		return;
+	    }
+	}
+    }
+
+    if (!session->username.txt) {
+	report_auth(session, info, hint_denied, res);
+        res = S_deny;
+	goto done;
+    }
+    if (set_rad_user(session, info))
+	return;
+    if (query_mavis_info_chap(session, eap_md5_authorize))
+	return;
+    if (query_mavis_chap_login(session, eap_md5_authorize, PW_CHAP))
+	return;
+
+    enum hint_enum hint = hint_nosuchuser;
+
+    char *resp = NULL;
+    chap_helper(session, &res, &hint, &resp);
+
+    if (init_rad_mfa_eap(session, &res, info, hint, resp))
+	return;
+
+    report_auth(session, info, hint, res);
+done:
+    session->mavisauth_res = res;
+    eap_identity_authorize_final(session);
+}
+
 // crl backend = mavis: the EAP-TLS client sent a certificate, so the back-end must approve it
 static int eap_crl_check_due(tac_session *session)
 {
@@ -1072,6 +1200,7 @@ void eap_authorize(tac_session *session)
 {
     char *info = eap_info;
     enum hint_enum hint = hint_nosuchuser;
+    session->radius_data->type = S_eap_tls;
 
     enum token mavis_res = session->mavisauth_res;	// the last answer: FAIL (S_deny) and ERROR (S_error) end the login
     // a CRL request that ended without an answer (a timeout, no module, the user filter) does not pass
@@ -1176,16 +1305,8 @@ void eap_authorize(tac_session *session)
 
     set_mfa(session);
     // a regex match error or malformed backend data fails the login before an MFA request; eap.c caches the result
-    if (session->bad_backend_data)
-	session->mavisauth_res = S_deny;
-    if (session->mavisauth_res == S_permit && session->want_mfa == BISTATE_YES) {
-	session->authfn = do_rad_mfa_eap;
-	session->mfa_info = mem_strdup(session->mem, info);
-	session->mfa_hint = hint;
-	session->mavisauth_res = S_unknown;	// only an MFA answer OK permits
-	do_rad_mfa_eap(session);
+    if (init_rad_mfa_eap(session, &session->mavisauth_res, info, hint, NULL))
 	return;
-    }
 
     report_auth(session, info, hint, session->mavisauth_res);
 done:
@@ -2966,13 +3087,13 @@ static void do_radius_login(tac_session *session)
     enum token res = S_deny;
     enum hint_enum hint = hint_nosuchuser;
     char *info = "radius login";
-#define rd session->radius_data
 
     if (!session->username.txt) {
 	report_auth(session, info, hint_denied, res);
 	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
 	return;
     }
+    struct radius_data *rd = session->radius_data;
     if (rd->type == S_unknown) {
 	int pw_res = (session->ctx->radius_1_1 ? rad_get(rd->pak_in, session->mem, -1, RADIUS_A_USER_PASSWORD, S_string_keyword, &session->password,
 							 NULL) : rad_get_password(session, &session->password, NULL));
@@ -3272,7 +3393,7 @@ static void do_radius_login(tac_session *session)
     }
 #endif
 
-    if (rd->type != S_authorization && init_rad_mfa(session, res, info, hint, resp))
+    if (rd->type != S_authorization && init_rad_mfa(session, &res, info, hint, resp))
 	return;
 
     report_auth(session, info, hint, res);
@@ -3284,6 +3405,7 @@ static void do_radius_dacl(tac_session *session)
 {
     char *info = "dacl request";
     enum token res = S_deny;
+    struct radius_data *rd = session->radius_data;
     if (!rd->dacl) {
 	if (!session->username.txt)
 	    goto fail;
@@ -3366,7 +3488,6 @@ static void do_radius_callcheck(tac_session *session)
     enum token res = S_deny;
     enum hint_enum hint = hint_nosuchuser;
     char *info = "radius call check";
-#define rd session->radius_data
 
     if (session->mavisauth_res == S_error) {
 	// Backend failure.
@@ -3386,10 +3507,10 @@ static void do_radius_callcheck(tac_session *session)
 	return;
     }
 
-    char *resp = NULL;
-
     if (query_mavis_mab(session, do_radius_callcheck, PW_LOGIN))
 	return;
+
+    char *resp = NULL;
 
     if (session->user) {
 	session->mavisauth_res = S_permit;
@@ -3419,6 +3540,7 @@ static void do_radius_callcheck(tac_session *session)
 
 void rad_authen(tac_session *session)
 {
+    struct radius_data *rd = session->radius_data;
     if (rd->pak_in->code == RADIUS_CODE_ACCESS_REQUEST) {
 	if (session->ctx->realm->do_callcheck == BISTATE_YES && session->service_type == RADIUS_V_SERVICE_TYPE_CALL_CHECK) {
 	    session->is_callcheck = BISTATE_YES;
@@ -3427,6 +3549,7 @@ void rad_authen(tac_session *session)
 	    if (normalize_mac(session->nac_addr_ascii.txt, session->nac_addr_ascii.len, mac)) {
 		session->username_orig = session->username;
 		str_set(&session->username, mac, 12);
+		session->radius_data->type = S_call_check;
 		do_radius_callcheck(session);
 		return;
 	    }
@@ -3436,6 +3559,7 @@ void rad_authen(tac_session *session)
 	}
 	if (rad_check_dacl(session)) {
 	    session->is_dacl_download = BISTATE_YES;
+	    session->radius_data->type = S_dacl;
 	    do_radius_dacl(session);
 	    return;
 	}
