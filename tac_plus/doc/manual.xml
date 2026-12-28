@@ -1221,7 +1221,9 @@ enable user acl = custom_enable_acl</screen>
               requires appropriate support in the MAVIS backend
               modules.</para>
               <para>For a user that tac_plus knows before the password change
-              (a static user, or a user from <literal>prefetch</literal>),
+              (a static user, a user from <literal>prefetch</literal>, or a
+              user that tac_plus keeps in its user cache from an earlier MAVIS
+              answer),
               tac_plus does the access checks of the user (ACL, NAS and NAC
               restrictions, <literal>valid from</literal> and
               <literal>valid until</literal>) before it sends the password
