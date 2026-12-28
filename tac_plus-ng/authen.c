@@ -1124,8 +1124,11 @@ void eap_md5_authorize(tac_session *session)
         res = S_deny;
 	goto done;
     }
-    if (set_rad_user(session, info))
-	return;
+    if (S_deny == lookup_and_set_user(session)) {
+	report_auth(session, info, hint_denied_by_acl, S_deny);
+	goto done;
+    }
+    set_mfa(session);
     if (query_mavis_info_chap(session, eap_md5_authorize))
 	return;
     if (query_mavis_chap_login(session, eap_md5_authorize, PW_CHAP))
