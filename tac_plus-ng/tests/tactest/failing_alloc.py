@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 
-from .daemon import LINUX, binary, sanitizers
+from .daemon import LINUX, binary, complete_lines, sanitizers
 
 SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "failing_alloc.c")
 
@@ -84,7 +84,7 @@ class FailingAlloc:
     def lines(self):
         try:
             with open(self.log) as f:
-                return f.read().splitlines()
+                return complete_lines(f.read()).splitlines()
         except FileNotFoundError:
             return []
 
