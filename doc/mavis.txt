@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 3b1bd349abc2c9ddb800fccf09df80a5bbc2cf2e $
+   $Id: cbfa0201eb359901373d4a6724cd2111ac9bb39c $
      __________________________________________________________
 
    Table of Contents
@@ -1027,6 +1027,29 @@ session  required       pam_opendirectory.so
    VERDICT, and this answer removes the kept answer with the same
    cache file name. The next MAB request for the MAC goes to the
    backend.
+
+   Each such removal also makes all kept answers for the same user
+   name (for a MAB request: the MAC address) old, also the answers
+   for other devices or client addresses, and also in other
+   processes that use the same cache directory. For this, the
+   module writes a new random value into the file xx/<hash of the
+   user name>.t in the cache directory. This value is a part of
+   the names of the cache files of the user. Thus an answer to a
+   request that started before the removal gets a file name that
+   no later request uses. The next answer for the user, to a
+   request that started after the removal, is kept again. If the
+   module cannot read a .t file, it does not use the cache for
+   this user. If the module cannot write a .t file (or gets no
+   random value for it), only this process stops to use the cache
+   for this user, until a later write of the file is successful.
+   If a process has more than 16384 such failures at the same time
+   (each for one user name and one cache directory), it does not
+   use the cache for any user until it ends. Other processes that
+   use the same cache directory do not see this removal: they
+   continue to use the kept answers of the user. The module does
+   not remove old cache files. You can remove cache files at any
+   time, but do not remove the .t files: without its .t file, the
+   old answers of a user before the first removal are valid again.
      __________________________________________________________
 
 5.2.13.1. Configuration directives
