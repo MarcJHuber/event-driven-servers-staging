@@ -836,6 +836,37 @@ class ProcessTitle(unittest.TestCase):
             self.assertEqual(daemon.process_title(p.pid), b"")
 
 
+class Exiting(unittest.TestCase):
+    """exiting(pid, starttime) is True only for a process that is not the one with this pid and starttime any more."""
+
+    def process(self):
+        p = subprocess.Popen(["sleep", "30"], env={"TACTEST": "1"})
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p, proc_stat(p.pid)[2]
+
+    @unittest.skipUnless(LINUX, "/proc")
+    @unittest.skipIf(os.geteuid() == 0, "root opens the /proc files of each process")
+    def test_zombie(self):
+        """Root owns the /proc files of a zombie, so the open of its environ gets EACCES: exiting() is True."""
+        p, start = self.process()
+        with open("/proc/%d/environ" % p.pid, "rb") as f:
+            self.assertEqual(f.read(), b"TACTEST=1\0")
+        self.assertFalse(daemon.exiting(p.pid, start))
+        os.kill(p.pid, signal.SIGKILL)      # not reaped: a zombie
+        self.assertTrue(poll(lambda: proc_stat(p.pid)[0] == "Z", 5))
+        with self.assertRaises(PermissionError):
+            open("/proc/%d/environ" % p.pid, "rb").close()
+        self.assertTrue(daemon.exiting(p.pid, start))
+
+    @unittest.skipUnless(LINUX, "/proc")
+    def test_other_starttime(self):
+        """A live process with another starttime has a reused pid."""
+        p, start = self.process()
+        self.assertFalse(daemon.exiting(p.pid, start))
+        self.assertTrue(daemon.exiting(p.pid, start + 1))
+
+
 class SigStop(unittest.TestCase):
     """sigstop() of a process that it does not see stop."""
 

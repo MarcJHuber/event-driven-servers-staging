@@ -9903,13 +9903,14 @@ class MavisAnswerFreed(DaemonTestCase):
                     self.assertEqual(self.leaked_answers(d, worker, "add_dacl"), [])
 
 
-def resident_bytes(pid):
-    """VmRSS of a process (Linux)."""
-    with open("/proc/%d/status" % pid) as f:
-        for line in f:
-            if line.startswith("VmRSS:"):
-                return int(line.split()[1]) * 1024
-    raise AssertionError("no VmRSS for process %d" % pid)
+def anonymous_bytes(pid):
+    """The anonymous memory of a process, also the swapped part, from its page tables (Linux).
+
+    Not VmRSS: VmRSS also counts the file pages of the program and its libraries, which the kernel can drop.
+    """
+    with open("/proc/%d/smaps_rollup" % pid) as f:
+        fields = dict(line.split()[:2] for line in f if line.endswith(" kB\n"))
+    return (int(fields["Anonymous:"]) + int(fields["Swap:"])) * 1024
 
 
 @needs_loopback_net
@@ -9918,13 +9919,15 @@ class BackendAnswerMemory(DaemonTestCase):
     """The worker does not grow with each MAVIS host answer with banners and each MAVIS DACL answer.
 
     The appended banner end and each dynamic DACL had memory that nothing freed.
-    The growth is measured after a warm-up, so the caches of the allocator are full.
+    After a warm-up, two equal batches of answers follow: a kept answer makes each batch grow,
+    a step of the allocator comes in one batch only. Thus the smaller growth counts.
     """
 
     CONFIG = None
     WARMUP = 1000
     ROUNDS = 1000
-    LIMIT = 512 * 1024      # each answer kept 2 KB (DACL) to 13 KB (BANNER_PROFILE): 2 MB or more in ROUNDS answers
+    # each answer kept 2 KB (DACL) to 13 KB (BANNER_PROFILE): 2 MB or more in ROUNDS answers; without, 48 KB at most
+    LIMIT = 512 * 1024
 
     def start(self, policy):
         # without the quarantine of AddressSanitizer, freed memory is used again at once
@@ -9935,12 +9938,15 @@ class BackendAnswerMemory(DaemonTestCase):
         """answers(self, d, *args, n) gives n MAVIS answers of tactype to the one worker of d."""
         (worker,) = d.workers().items()
         answers(self, d, *args, self.WARMUP)
-        before = resident_bytes(worker[0])
-        answers(self, d, *args, self.ROUNDS)
-        growth = resident_bytes(worker[0]) - before
+        growth = []
+        for _ in range(2):
+            before = anonymous_bytes(worker[0])
+            answers(self, d, *args, self.ROUNDS)
+            growth.append(anonymous_bytes(worker[0]) - before)
         self.assertEqual(d.workers(), dict([worker]))
-        self.assertEqual([e["result"] for e in Stub(d).requests(type=tactype)], ["ACK"] * (self.WARMUP + self.ROUNDS))
-        self.assertLess(growth, self.LIMIT, "the worker grew by %d bytes in %d answers" % (growth, self.ROUNDS))
+        results = [e["result"] for e in Stub(d).requests(type=tactype)]
+        self.assertEqual(results, ["ACK"] * (self.WARMUP + 2 * self.ROUNDS))
+        self.assertLess(min(growth), self.LIMIT, "the worker grew by %s bytes in %d answers" % (growth, self.ROUNDS))
 
     def test_host_answers_with_banners(self):
         d = self.start(BANNER_POLICY)
