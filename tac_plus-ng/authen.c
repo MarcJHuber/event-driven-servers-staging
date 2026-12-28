@@ -1139,6 +1139,15 @@ void eap_md5_authorize(tac_session *session)
     char *resp = NULL;
     chap_helper(session, &res, &hint, &resp);
 
+    if (res == S_permit && session->profile) {
+	session->debug |= session->profile->debug;
+	res = author_eval_profile(session, session->profile, session->ctx->realm->script_profile_parent_first);
+	if (res != S_permit) {
+	    res = S_deny;
+	    hint = hint_denied_by_acl;
+	}
+    }
+
     if (init_rad_mfa_eap(session, &res, info, hint, resp))
 	return;
 
