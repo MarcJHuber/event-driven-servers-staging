@@ -1669,6 +1669,7 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_
 static void rad_set_fields(tac_session *session)
 {
     session->radius_data->key = session->ctx->key;
+    session->radius_data->key_fixed = session->ctx->key_fixed;
     session->radius_data->device_dns_name = session->ctx->device_dns_name;
     session->radius_data->device_addr_ascii = session->ctx->device_addr_ascii;
     rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_USER_NAME, S_string_keyword, &session->username.txt, &session->username.len);

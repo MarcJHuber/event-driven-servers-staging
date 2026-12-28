@@ -1789,7 +1789,8 @@ int rad_get_password(tac_session *session, char **val, size_t *val_len)
 		    }
 		    pass[i] = digest[i & 0xf] ^ p[i + 2];
 		}
-		if ((session->ctx->key_fixed == BISTATE_YES) || password_is_printable(pass)) {
+		if ((session->radius_data->key_fixed == BISTATE_YES) || password_is_printable(pass)) {
+		    session->radius_data->key = key;	// the reply uses the key of the User-Password
 		    *val = pass;
 		    if (val_len)
 			*val_len = p[1] - 2;	// all decoded bytes, also after a NUL
@@ -1797,7 +1798,7 @@ int rad_get_password(tac_session *session, char **val, size_t *val_len)
 		}
 		memset(pass, 0, p[1] - 1);
 		key = key->next;
-	    } while (key && (session->ctx->key_fixed == BISTATE_NO));
+	    } while (key && (session->radius_data->key_fixed == BISTATE_NO));
 	    break;
 	}
 	p += p[1];

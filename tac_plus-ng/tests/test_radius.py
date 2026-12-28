@@ -2566,6 +2566,70 @@ class KeyChangeWhileWaiting(DaemonTestCase):
             self.assertEqual(len(key), 16, attribute)
 
 
+@needs_loopback_net
+class KeyFallbackWithoutMessageAuthenticator(DaemonTestCase):
+    """Bug compatibility 32: the User-Password of a request without Message-Authenticator selects its radius.key.
+
+    rad_get_password() tried the next key, but the reply kept the first key.
+    A signed request with the second key that came while the unsigned request
+    waited for a reverse lookup stopped that fallback: the waiting request
+    read its User-Password with the first key.
+    """
+
+    CONFIG = MessageAuthenticatorKeyChange.CONFIG.replace("\t\tradius.key = %s\n" % SECOND_SECRET,
+                                                          "\t\tradius.key = %s\n\t\tbug compatibility = 32\n" % SECOND_SECRET)
+
+    @staticmethod
+    def unsigned_request(identifier, attributes=()):
+        """An Access-Request for alice with SECOND_SECRET whose User-Password is not printable with SECRET (password_is_printable())."""
+        for n in range(256):
+            authenticator = bytes([n]) * 16
+            password = radius.encrypt_password("alicepw", SECOND_SECRET, authenticator)
+            plain = bytes(a ^ b for a, b in zip(password, hashlib.md5(SECRET.encode() + authenticator).digest())).split(b"\0")[0]
+            if any(ch < 0x20 or ch > 0x7e for ch in plain):
+                break
+        req = radius.Packet(radius.ACCESS_REQUEST, identifier=identifier, authenticator=authenticator)
+        req.attributes = [(radius.USER_NAME, b"alice"), *attributes, (radius.USER_PASSWORD, password)]
+        return req
+
+    def check_replies(self, c, sent):
+        """Each reply is an Access-Accept signed with SECOND_SECRET."""
+        for _ in range(len(sent)):
+            raw = c.recv_raw()
+            reply = radius.Packet.decode(raw)
+            req = sent.pop(reply.identifier)
+            self.assertEqual(reply.code_name, "Access-Accept", (req.identifier, reply))
+            self.assertEqual(reply.authenticator, hashlib.md5(raw[:4] + req.authenticator + raw[20:] + SECOND_SECRET.encode()).digest(),
+                             "the Response Authenticator of request %d does not use the key of its User-Password" % req.identifier)
+            self.assertIs(radius.reply_message_authenticator(raw, req.authenticator, SECOND_SECRET), True,
+                          "the Message-Authenticator of request %d does not use the key of its User-Password" % req.identifier)
+
+    def test_reply_uses_the_key_of_the_user_password(self):
+        d = self.start_daemon(self.CONFIG, udp=True)
+        c = self.radius(SECOND_SECRET, daemon=d, source=NAS, tcp=True)
+        req = self.unsigned_request(1)
+        c.send_raw(req.encode(SECOND_SECRET))
+        self.check_replies(c, {1: req})
+
+    @unittest.skipUnless("ares" in features(), "the reverse lookup needs a build with c-ares")
+    def test_signed_request_while_the_unsigned_request_waits(self):
+        """Both requests wait for a DNS server that does not answer; the signed one fixes the key of the connection."""
+        dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        dns.bind(("127.0.0.1", 0))
+        self.addCleanup(dns.close)
+        d = self.start_daemon('\tdns servers = "127.0.0.1:%d"\n\tdns reverse-lookup = yes\n\tdns timeout = 1\n'
+                              % dns.getsockname()[1] + self.CONFIG, udp=True)
+        c = self.radius(SECOND_SECRET, daemon=d, source=NAS, tcp=True)
+        calling_station = (31, b"192.0.2.7")     # Calling-Station-Id: a reverse lookup of the session
+        unsigned = self.unsigned_request(1, [calling_station])
+        c.send_raw(unsigned.encode(SECOND_SECRET))
+        signed = radius.Packet(radius.ACCESS_REQUEST, identifier=2)
+        signed.attributes = [(radius.USER_NAME, b"alice"), calling_station,
+                             (radius.USER_PASSWORD, radius.encrypt_password("alicepw", SECOND_SECRET, signed.authenticator))]
+        c.send_raw(signed.encode(SECOND_SECRET, message_authenticator=True))
+        self.check_replies(c, {1: unsigned, 2: signed})
+
+
 @unittest.skipUnless("openssl3" in features(), "the OpenSSL configuration that removes MD5 needs OpenSSL 3")
 @needs_loopback_net
 class MessageAuthenticatorWithoutMd5FromOpenssl(DaemonTestCase):
