@@ -808,6 +808,17 @@ static void do_chpass(tac_session *session)
     set_taglist(session);
 
     if (!session->flag_mavis_auth && ((!session->ctx->aaa_realm->mavis_login_prefetch && !session->user) || (session->user && pw_ix == PW_MAVIS))) {
+	// the reply of a wrong old password: no reject banner before the backend checks the password
+	if (session->user) {
+	    session->access_precheck = 1;
+	    res = cfg_get_access(session, &hint);
+	    session->access_precheck = 0;
+	    if (res != TAC_PLUS_AUTHEN_STATUS_PASS || user_invalid(session->user, &hint) != TAC_PLUS_AUTHEN_STATUS_PASS) {
+		report_auth(session, "password change", hint);
+		send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL, set_motd_banner(session, NULL), 0, NULL, 0, 0);
+		return;
+	    }
+	}
 	session->flag_mavis_auth = 1;
 	session->mavisauth_res = 0;	// only the answer to this request counts
 	mavis_lookup(session, do_chpass, AV_V_TACTYPE_CHPW, PW_LOGIN);
@@ -818,6 +829,9 @@ static void do_chpass(tac_session *session)
     if (session->flag_mavis_auth && !session->mavisauth_res)
 	session->mavisauth_res = TAC_PLUS_AUTHEN_STATUS_FAIL;
 
+    // the ACL cache keeps the results of the checks before CHPW, so check_access() runs no ACL script again
+    if (session->mavisauth_res == TAC_PLUS_AUTHEN_STATUS_PASS && !session->regex_match_error)
+	tac_script_commit_exec_context(session);
     res = check_access(session, pwdat, session->password_new, &hint, &resp, &follow);
 
     if (res == TAC_PLUS_AUTHEN_STATUS_PASS)

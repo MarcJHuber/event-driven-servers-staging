@@ -87,6 +87,13 @@ void tac_script_set_exec_context(tac_session * session, char *username, char *po
     rb_node_t *rb = NULL;
     struct shellctx *sc;
 
+    if (session->access_precheck) {	// the backend can still refuse the password change: keep the context in the session
+	mem_free(session->mem, &session->precheck_context);
+	session->precheck_context = (ctxname && *ctxname) ? mem_strdup(session->mem, ctxname) : NULL;
+	session->precheck_context_set = BISTATE_YES;
+	return;
+    }
+
     if (!session->ctx->single_connection_flag) {
 	if (!session->ctx->single_connection_did_warn) {
 	    session->ctx->single_connection_did_warn = BISTATE_YES;
@@ -126,12 +133,26 @@ void tac_script_set_exec_context(tac_session * session, char *username, char *po
 
 char *tac_script_get_exec_context(tac_session * session, char *username, char *portname)
 {
-    rb_node_t *rb = tac_script_lookup_exec_context(session, username, portname);
+    rb_node_t *rb;
+    if (session->access_precheck && session->precheck_context_set)
+	return session->precheck_context;
+    rb = tac_script_lookup_exec_context(session, username, portname);
     if (rb) {
-	RB_payload(rb, struct shellctx *)->expires = io_now.tv_sec + session->ctx->aaa_realm->shellctx_expire;
+	if (!session->access_precheck)	// the access checks before CHPW do not renew the context
+	    RB_payload(rb, struct shellctx *)->expires = io_now.tv_sec + session->ctx->aaa_realm->shellctx_expire;
 	return RB_payload(rb, struct shellctx *)->ctxname;
     }
     return NULL;
+}
+
+// the backend accepted the password change: the context of the access checks before CHPW takes effect
+void tac_script_commit_exec_context(tac_session * session)
+{
+    if (session->precheck_context_set) {
+	session->precheck_context_set = BISTATE_NO;
+	tac_script_set_exec_context(session, session->username, session->nas_port, session->precheck_context);
+	mem_free(session->mem, &session->precheck_context);
+    }
 }
 
 void tac_script_expire_exec_context(struct context *ctx)

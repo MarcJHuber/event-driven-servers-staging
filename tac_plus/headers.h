@@ -571,6 +571,7 @@ struct tac_session {
     char *challenge;
     char *motd;
     char *welcome_banner;
+    char *precheck_context;	/* the context that the access checks before CHPW set; NULL deletes it */
     int priv_lvl;		/* requested privilege level */
     int session_id;
     time_t timeout;
@@ -603,6 +604,8 @@ struct tac_session {
      BISTATE(chpass);
      BISTATE(regex_match_error);	/* a regex match stopped with an error: no reply permits */
      BISTATE(user_rewrite_failed);	/* a user rewrite stopped with an error: no MAVIS request, no ERROR reply */
+     BISTATE(access_precheck);	/* the access checks before CHPW: a context goes to precheck_context */
+     BISTATE(precheck_context_set);	/* precheck_context is valid */
     u_int bug_compatibility;
     u_int mavisauth_res;
     u_int client_bug;
@@ -780,6 +783,7 @@ void resume_session(tac_session *, int);
 void tac_script_expire_exec_context(struct context *);
 void tac_script_set_exec_context(tac_session *, char *, char *, char *);
 char *tac_script_get_exec_context(tac_session *, char *, char *);
+void tac_script_commit_exec_context(tac_session *);
 enum token eval_tac_acl(tac_session *, char *, struct tac_acl *);
 
 int query_mavis_info(tac_session *, void (*)(tac_session *), enum pw_ix);
