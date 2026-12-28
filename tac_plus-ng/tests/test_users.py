@@ -184,6 +184,8 @@ class PasswordTypes(DaemonTestCase):
 
 
 PBKDF2_MAX = 1000000    # the highest iteration count of a pbkdf2 hash (doc: "Password Hashes")
+# client timeout for one PBKDF2_MAX check: 50 us per iteration, 100 times the time on an idle CPU
+PBKDF2_MAX_TIMEOUT = PBKDF2_MAX * 50e-6
 
 
 def asa_pbkdf2(password, count, rounds=None):
@@ -219,13 +221,13 @@ class Pbkdf2Input(DaemonTestCase):
 
     CONFIG = PBKDF2_INPUT
 
-    def login(self, user):
-        return self.connect().ascii_login(user, "cisco").status_name
+    def login(self, user, **kw):
+        return self.connect(**kw).ascii_login(user, "cisco").status_name
 
     def test_hash_up_to_the_limit_passes(self):
-        for user in ("normal", "atlimit"):
+        for user, kw in (("normal", {}), ("atlimit", {"timeout": PBKDF2_MAX_TIMEOUT})):
             with self.subTest(user=user):
-                self.assertEqual(self.login(user), "PASS")
+                self.assertEqual(self.login(user, **kw), "PASS")
 
     def test_count_above_the_limit_fails(self):
         """A count above the limit or above INT_MAX fails at once, also when the password is right; no count wraps."""
