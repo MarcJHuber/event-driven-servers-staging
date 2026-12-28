@@ -460,7 +460,7 @@ class LegacyRequests(unittest.TestCase):
                     self.assertEqual((result, pairs.get("24"), verdict), ("ACK", "99", "=16"))
 
     def test_long_request_lines(self):
-        """pammavis: a request line longer than the 4096-byte read buffer stays one line, and its rest is no attribute."""
+        """pammavis: a request line longer than 4096 bytes stays one line, is read whole, and its rest is no attribute."""
         gids = ",".join(str(n) for n in range(10000, 10682)) + ",1,2"     # pammavis-mt refuses a line this long
         with self.subTest("GIDS", user="nosuchuser"):
             result, pairs, verdict = self.answer(f"49 INFO\n24 {gids}\n", "ACK", user="nosuchuser")
@@ -476,10 +476,14 @@ class LegacyRequests(unittest.TestCase):
         with self.subTest("COMMENT"):
             result, pairs, verdict = self.answer(f"49 INFO\n17 {comment}\n", "ACK", user="nosuchuser")
             self.assertEqual((result, pairs.get("17"), pairs.get("24"), verdict), ("ACK", comment, None, "=16"))
-        password = "x" * 4092 + "4 nosuchuser"     # the rest of the line starts with "4 "
+        password = "x" * 4093 + "4 nosuchuser"     # the rest of the line starts with "4 "
         with self.subTest("PASSWORD"):
             result, pairs, verdict = self.answer(f"49 AUTH\n8 {password}\n", "NFD")
             self.assertEqual((result, pairs.get("4"), pairs.get("9"), verdict), ("ACK", "root", "0", "=0"))
+            self.assertEqual(pairs.get("36"), password)     # the password that PAM got
+        with self.subTest("PASSWORD_NEW"):
+            result, pairs, verdict = self.answer(f"49 CHPW\n8 old\n50 {password}\n", "NFD")
+            self.assertEqual((result, pairs.get("36"), verdict), ("ACK", password, "=0"))
 
     def test_group_lookup_error(self):
         """The PAM back-ends answer FAIL when getgrouplist() fails."""
