@@ -833,8 +833,8 @@ static void do_chpass(tac_session *session)
 	session->mavisauth_res = TAC_PLUS_AUTHEN_STATUS_FAIL;
 
     // the ACL cache keeps the results of the checks before CHPW, so check_access() runs no ACL script again
-    if (session->mavisauth_res == TAC_PLUS_AUTHEN_STATUS_PASS && !session->regex_match_error)
-	tac_script_commit_exec_context(session);
+    if (session->flag_mavis_auth && session->mavisauth_res == TAC_PLUS_AUTHEN_STATUS_PASS && !session->regex_match_error)
+	tac_script_commit_exec_context(session);	// only the ACK of the CHPW request of this dialog
     res = check_access(session, pwdat, session->password_new, &hint, &resp, &follow);
 
     if (res == TAC_PLUS_AUTHEN_STATUS_PASS)

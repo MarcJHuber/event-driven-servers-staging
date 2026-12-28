@@ -2690,6 +2690,77 @@ class PasswordChangeContext(TacPlusTestCase):
             self.assertEqual(self.shell(c, port="tty9"), "FAIL")
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK")])
 
+    def test_dialog_without_chpw_after_a_denied_must_change_login_sets_no_context(self):
+        """The context of a denied must-change login does not take effect in a later dialog that sends no CHPW request."""
+        d = self.start_daemon("\tpassword max-attempts = 3\n" + self.MARK.replace(
+            "acl script = mark { context = changed permit }",
+            "acl = port9 { port = tty9 }\n\tacl script = mark { context = changed if (acl == port9) deny permit }")
+            + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw1", "mustchange": True}})
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII, port="tty9").status_name, "GETPASS")
+            self.assertEqual(s.cont("pw1").status_name, "GETPASS")    # must change, and the access ACL denies
+            stub.set(users={"alice": {"password": "other"}})
+            self.assertEqual(s.cont("pw2").status_name, "GETPASS")
+            stub.set(users={"alice": {"password": "pw2", "new_password": "new"}})
+            self.assertEqual(s.cont("pw2").status_name, "GETPASS")    # AUTH ACK, but the retry of a bad password fails
+            r = s.cont("")
+            self.assertEqual(r.status_name, "GETDATA", r)
+            r = s.dialog(r, {"GETDATA": ["wrong-old", "new", "new"]})
+            self.assertEqual(r.statuses[-1], "FAIL", r)
+            self.assertEqual(self.shell(c, port="tty9"), "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("AUTH", "NAK"), ("AUTH", "ACK")])
+
+    def test_match_error_after_the_answer_sets_no_context(self):
+        """A regex match error in the profile of the CHPW answer: the reply is FAIL, and the context of the early check does not take effect."""
+        shell = "service = shell { script = { if (cmd =~ /^set/) { context = changed permit } if (context == changed) permit deny } }"
+        for tag, status, author in (("tag acl bad = t ", "FAIL", "FAIL"), ("", "PASS", "PASS_ADD")):
+            with self.subTest(error=bool(tag)):
+                d = self.start_daemon("""
+	acl script = mark { context = changed permit }
+	acl script = bad { if (password =~ /^(a+)+$$/) permit deny }
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND.replace("mavis chpass", "mavis prefetch chpass"))
+                stub = Stub(d)
+                user = {"password": "pw", "new_password": BACKTRACK}
+                with d.connect() as c:
+                    stub.set(users={"alice": {**user, "profile": "{ acl = mark " + shell + " }"}})
+                    self.assertEqual(self.shell(c), "FAIL")    # the INFO profile goes to the user cache
+                    stub.set(users={"alice": {**user, "profile": "{ acl = mark " + tag + shell + " }"}})
+                    s = c.session()
+                    r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port="tty0"),
+                                 {"GETDATA": ["pw"], "GETPASS": [BACKTRACK, BACKTRACK]})
+                    self.assertEqual(r.statuses[-1], status, r)
+                    self.assertEqual(self.shell(c), author)
+                    self.assertEqual((self.shell(c, "set"), self.shell(c)), ("PASS_ADD", "PASS_ADD"))
+                self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("INFO", "ACK"), ("CHPW", "ACK")])
+
+    def test_checks_before_chpw_delete_the_context(self):
+        """A script of the early check that deletes the context: a refused change keeps the context, an accepted change deletes it."""
+        d = self.start_daemon("""
+	acl script = wipe { context = "" permit }
+	user = alice {
+		login = mavis
+		acl = wipe
+		service = shell { script = { if (cmd =~ /^set/) { context = set permit } if (context == set) permit deny } }
+	}
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}})
+        with d.connect() as c:
+            self.assertEqual(self.shell(c, "set"), "PASS_ADD")
+            for old, status, author in (("bad", "FAIL", "PASS_ADD"), ("pw", "PASS", "FAIL")):
+                with self.subTest(old=old):
+                    s = c.session()
+                    r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port="tty0"),
+                                 {"GETDATA": [old], "GETPASS": ["new", "new"]})
+                    self.assertEqual(r.statuses[-1], status, r)
+                    self.assertEqual(self.shell(c), author)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "NAK"), ("CHPW", "ACK")])
+
 
 class MavisListValues(TacPlusTestCase):
     """TACMEMBER and TACCLIENT of a backend: the list values of that one attribute, taken literally."""
