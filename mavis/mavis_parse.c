@@ -710,8 +710,6 @@ struct token_chain {
 
 struct alias {
     struct token_list *list;
-    char *filename;
-    int line;
     char name[1];
 };
 
@@ -869,13 +867,6 @@ void sym_get(struct sym *sym)
 	sym->next = nsym->next;
 	free(nsym);
     }
-}
-
-enum token sym_peek(struct sym *sym)
-{
-    struct sym mysym = *sym;
-    sym_get(&mysym);
-    return mysym.code;
 }
 
 #ifdef WITH_IPC
@@ -1823,16 +1814,18 @@ static void parse_syslog(struct sym *sym)
 
 void add_token_to_alias(struct token_list **p, struct sym *sym)
 {
-    struct token_list *n;
-    int len;
     while (*p)
 	p = &(*p)->next;
-    len = strlen(sym->buf);
-    n = calloc(1, sizeof(struct token_list) + len);
+    size_t len = strlen(sym->buf) + 1;
+    size_t flen = sym->filename ? strlen(sym->filename) + 1 : 0;
+    size_t size = sizeof(struct token_list) + len + flen;
+    struct token_list *n = calloc(1, size);
     n->code = sym->code;
-    memcpy(n->buf, sym->buf, len + 1);
+    memcpy(n->buf, sym->buf, len);
     n->line = sym->line;
-    n->filename = sym->filename;
+    // keep a copy: sym_get() frees the name of an included file at its end, the alias lives longer
+    if (sym->filename)
+	n->filename = memcpy(n->buf + len, sym->filename, flen);
     *p = n;
 }
 
@@ -3217,28 +3210,25 @@ static int add_cron(struct mavis_tm ***tail, char *string, char *cron)
     return parse_cron(tm, cron);
 }
 
-void parse_timespec(rb_tree_t *timespectable, struct sym *sym)
+// sym is at the token after the name of the time range
+void parse_timespec_named(rb_tree_t *timespectable, struct sym *sym, char *name)
 {
-    sym_get(sym);
-    if (sym->code == S_equal)
-	sym_get(sym);
-    size_t l = strlen(sym->buf);
+    size_t l = strlen(name);
 
     char _ts[sizeof(struct mavis_timespec) + l];
     struct mavis_timespec *ts = (struct mavis_timespec *) _ts;
-    memcpy(ts->name, sym->buf, l);
+    memcpy(ts->name, name, l);
     ts->name[l] = 0;
 
     ts = RB_lookup(timespectable, (void *) ts);
     if (!ts) {
 	ts = (struct mavis_timespec *) calloc(1, sizeof(struct mavis_timespec)
 					      + l);
-	memcpy(ts->name, sym->buf, l);
+	memcpy(ts->name, name, l);
 	ts->name[l] = 0;
 	RB_insert(timespectable, ts);
     }
 
-    sym_get(sym);
     parse(sym, S_openbra);
 
     // 0: no entry yet, 1: after an entry, 2: after a comma
@@ -3271,6 +3261,24 @@ void parse_timespec(rb_tree_t *timespectable, struct sym *sym)
 		sym_get(sym);
 	    }
 	}
+}
+
+// sym is at the token after "time"
+void parse_timespec_value(rb_tree_t *timespectable, struct sym *sym)
+{
+    if (sym->code == S_equal)
+	sym_get(sym);
+    size_t l = strlen(sym->buf);
+    char name[l + 1];
+    memcpy(name, sym->buf, l + 1);
+    sym_get(sym);
+    parse_timespec_named(timespectable, sym, name);
+}
+
+void parse_timespec(rb_tree_t *timespectable, struct sym *sym)
+{
+    sym_get(sym);
+    parse_timespec_value(timespectable, sym);
 }
 
 struct mavis_timespec *find_timespec(rb_tree_t *timespectable, char *s)

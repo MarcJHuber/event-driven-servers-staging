@@ -154,5 +154,14 @@ class TimeRanges(PolicyTestCase):
             d.baseline.forget(pid)
 
 
+class TimeRangeFromAlias(PolicyTestCase):
+    """A time range with "time" and its name from an alias: the parser keeps the tokens of the alias."""
+
+    CONFIG = USER + '\ttime zone = UTC\n\talias t { time always }\n\tt { "* * * * *" }\n' + shell_profile([("always", "time == always")])
+
+    def test_time_range_holds(self):
+        self.assertEqual(self.holds(), ["always"])
+
+
 if __name__ == "__main__":
     unittest.main()

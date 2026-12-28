@@ -993,6 +993,106 @@ class PosixRegexSize(unittest.TestCase):
                 self.assertEqual(code, 0, out[-2000:])
 
 
+class RealmBody(unittest.TestCase):
+    HEAD = "id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n"
+
+    def assert_parses(self, body, **files):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                with open(os.path.join(tmp, name), "w") as f:
+                    f.write(text)
+            path = os.path.join(tmp, "main.cfg")
+            with open(path, "w") as f:
+                f.write(self.HEAD + body.replace("$TMP", tmp) + "}\n")
+            code, out = check(path)
+            self.assertEqual(sanitizer_findings(out), [], out)
+            self.assertEqual(code, 0, out)
+
+
+class ScriptKeyword(RealmBody):
+    """A realm "script" with "{", "=" or a name after it, also with tokens of an alias or at the end of an included file."""
+
+    def test_forms(self):
+        for body in ("\tscript { permit }\n", "\tacl a { permit }\n\tscript = a\n", "\tscript a { permit }\n"):
+            with self.subTest(body=body):
+                self.assert_parses(body)
+
+    def test_forms_with_an_alias(self):
+        for alias, use in (("script { permit }", "p"),
+                           ("script a", "p { permit }"),
+                           ("script", "p a { permit }"),
+                           ("{ permit }", "script p"),
+                           ("a", "script p { permit }"),
+                           ("script =", "acl a { permit }\n\tp a")):
+            with self.subTest(alias=alias, use=use):
+                self.assert_parses("\talias p { %s }\n\t%s\n" % (alias, use))
+
+    def test_script_at_the_end_of_an_included_file(self):
+        self.assert_parses("\tinclude = $TMP/inc.cfg\n\t{ permit }\n", **{"inc.cfg": "\tscript"})
+
+
+class TimeKeyword(RealmBody):
+    """A realm "time" with "zone =" or a time range after it, also with tokens of an alias or at the end of an included file."""
+
+    def test_forms(self):
+        for body in ("\ttime zone = UTC\n", '\ttime x { "Any" }\n', '\ttime = x { "Any" }\n', '\ttime zone { "Any" }\n'):
+            with self.subTest(body=body):
+                self.assert_parses(body)
+
+    def test_forms_with_an_alias(self):
+        for alias, use in (('time x { "Any" }', "t"),
+                           ("time x", 't { "Any" }'),
+                           ("time zone", 't { "Any" }'),
+                           ("time zone", "t = UTC"),
+                           ("time", 't x { "Any" }'),
+                           ("zone = UTC", "time t")):
+            with self.subTest(alias=alias, use=use):
+                self.assert_parses("\talias t { %s }\n\t%s\n" % (alias, use))
+
+    def test_time_at_the_end_of_an_included_file(self):
+        self.assert_parses('\tinclude = $TMP/inc.cfg\n\tx { "Any" }\n', **{"inc.cfg": "\ttime"})
+
+
+class AliasFromAnIncludedFile(unittest.TestCase):
+    """An alias from an included file, used after the parser has closed that file, with and without "-d 1".
+
+    "-D" sends the debug output to stderr; without it the parser formats the debug output for syslog.
+    """
+
+    OPTIONS = ((), ("-d", "1"), ("-d", "1", "-D"))
+
+    HEAD = "id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n\tinclude = $TMP/aliases.cfg\n"
+
+    def run_parser(self, aliases, body, options):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "aliases.cfg"), "w") as f:
+                f.write(aliases)
+            path = os.path.join(tmp, "main.cfg")
+            with open(path, "w") as f:
+                f.write(self.HEAD.replace("$TMP", tmp) + body + "}\n")
+            code, out = parse_only(path, cwd=TOP, options=options)
+        self.assertEqual(sanitizer_findings(out), [], out)
+        return code, out
+
+    def test_alias_tokens_name_the_included_file(self):
+        for options in self.OPTIONS:
+            with self.subTest(options=options):
+                code, out = self.run_parser("alias p { script { permit } }\n", "\tprofile pp {\n\t\tp\n\t}\n", options)
+                self.assertEqual(code, 0, out)
+                if "-D" in options:
+                    self.assertRegex(out, r"file=\S*/aliases\.cfg line=1 sym=\[permit\] buf='permit' \(alias\)")
+
+    def test_parse_error_in_the_alias(self):
+        for options in self.OPTIONS:
+            with self.subTest(options=options):
+                code, out = self.run_parser("# 1\nalias p {\n\tscript { bogus }\n}\n", "\tprofile pp {\n\t\tp\n\t}\n", options)
+                self.assertGreater(code, 0, out)
+                # the error names the line that uses the alias
+                self.assertRegex(out, r"/main\.cfg:5: .*but got 'bogus'")
+                if "-D" in options:
+                    self.assertRegex(out, r"file=\S*/aliases\.cfg line=3 sym=\[\S+\] buf='bogus' \(alias\)")
+
+
 class OwnConfigs(unittest.TestCase):
     def test_good_configs_parse(self):
         good = sorted(glob.glob(os.path.join(CONFIGS, "good-*.cfg")))

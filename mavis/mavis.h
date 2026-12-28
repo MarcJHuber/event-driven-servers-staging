@@ -394,7 +394,6 @@ u_int parse_bool(struct sym *);
 void parse(struct sym *, enum token);
 void sym_get(struct sym *);
 void sym_free_alias_cursors(struct sym *);
-enum token sym_peek(struct sym *);
 void cfg_read_config(char *, void (*)(struct sym *), char *);
 enum token keycode(char *);
 int parse_int(struct sym *);
@@ -521,6 +520,8 @@ int eval_timespec(struct mavis_timespec *, char **);
 
 int parse_cron(struct mavis_tm *, char *);
 void parse_timespec(rb_tree_t *, struct sym *);
+void parse_timespec_value(rb_tree_t *, struct sym *);
+void parse_timespec_named(rb_tree_t *, struct sym *, char *);
 struct mavis_timespec *find_timespec(rb_tree_t *, char *);
 rb_tree_t *init_timespec(void);
 
