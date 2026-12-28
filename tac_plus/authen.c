@@ -815,6 +815,9 @@ static void do_chpass(tac_session *session)
 	    session->access_precheck = 0;
 	    if (res != TAC_PLUS_AUTHEN_STATUS_PASS || user_invalid(session->user, &hint) != TAC_PLUS_AUTHEN_STATUS_PASS) {
 		report_auth(session, "password change", hint);
+		mem_free(session->mem, &session->password_bad);	// the delay of a wrong old password, as in check_access()
+		session->password_bad = session->password;
+		session->password = NULL;
 		send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL, set_motd_banner(session, NULL), 0, NULL, 0, 0);
 		return;
 	    }

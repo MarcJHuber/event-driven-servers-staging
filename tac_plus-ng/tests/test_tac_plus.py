@@ -2312,6 +2312,26 @@ class PasswordChangeAccess(TacPlusTestCase):
         self.assertEqual(self.chpass(d, "carol").statuses[-1], "PASS")
         self.assertEqual([e["type"] for e in stub.requests(type="CHPW")], ["CHPW"])
 
+    def test_early_fail_has_the_delay_of_a_wrong_old_password(self):
+        """With "password backoff", the FAIL of the early check comes after the delay of a wrong old password."""
+        d = self.start_daemon("""
+	acl = port9 { port = tty9 }
+	user = alice { login = mavis acl = not port9 }
+	host = local { address = 127.0.0.1/32 password backoff = 2 }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}})
+        for port, old in (("tty0", "bad"), ("tty9", "pw")):
+            with self.subTest(port=port), d.connect() as c:
+                s = c.session()
+                self.assertEqual(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port=port).status_name, "GETDATA")
+                self.assertEqual(s.cont(old).status_name, "GETPASS")
+                self.assertEqual(s.cont("new").status_name, "GETPASS")
+                start = time.monotonic()
+                self.assertEqual(s.cont("new").status_name, "FAIL")
+                self.assertGreaterEqual(time.monotonic() - start, 1.5)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "NAK")])
+
     def time_window_daemon(self):
         """A daemon whose ACL permits alice only before a minute boundary, and that boundary.
 
