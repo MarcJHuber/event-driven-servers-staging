@@ -642,7 +642,8 @@ void complete_realm(tac_realm *r)
 	    report_cfg_error(LOG_ERR, ~0,
 			     "%s: realm %s: EAP TLS initialization failed",
 			     common_data.conffile, r->name.txt);
-	    exit(EX_SOFTWARE);
+	    if (!common_data.parse_only) // FIXME, the daemon should error out here, even in parse-only mode
+		exit(EX_SOFTWARE);
 	}
     }
     if (r->eap == TRISTATE_YES && r->eap_tls_ok != TRISTATE_YES && r->eap_md5_ok != TRISTATE_YES) {
