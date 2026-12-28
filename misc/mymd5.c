@@ -34,6 +34,7 @@
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
 #include "misc/mymd5.h"
+#include "misc/memops.h"
 #include <string.h>
 
 /* Constants for MD5Transform routine.
@@ -61,7 +62,6 @@ static void Encode(u_char *, u_int *, u_int);
 static void Decode(u_int *, u_char *, u_int);
 
 #define myMD5_memcpy memcpy
-#define myMD5_memset memset
 
 static u_char PADDING[64] = {
     0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -180,7 +180,7 @@ void myMD5Final(u_char digest[16], myMD5_CTX *context)
 
     /* Zeroize sensitive information.
      */
-    myMD5_memset((u_char *) context, 0, sizeof(*context));
+    memwipe(context, sizeof(*context));
 }
 
 /* MD5 basic transformation. Transforms state based on block.
@@ -270,7 +270,7 @@ static void myMD5Transform(u_int state[4], u_char block[64])
 
     /* Zeroize sensitive information.
      */
-    myMD5_memset((u_char *) x, 0, sizeof(x));
+    memwipe(x, sizeof(x));
 }
 
 /* Encodes input (u_int) into output (u_char). Assumes len is

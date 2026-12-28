@@ -2917,14 +2917,10 @@ class EapTlsRejectWithoutMemory(_EapTlsRejectLogCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="tactest-eap-mem-alloc-")
         try:
-            lib = build_failing_mem_alloc(cls.tmp)
-            if not lib:
+            env = build_failing_mem_alloc(cls.tmp, size=TLS_DATA_SIZE, arm=True)
+            if not env:
                 raise unittest.SkipTest("no C compiler for the LD_PRELOAD wrapper")
-            cls.arm = os.path.join(cls.tmp, "arm")
-            cls.count = os.path.join(cls.tmp, "failures")
-            env = {"LD_PRELOAD": lib, "FAIL_MEM_ALLOC_SIZE": str(TLS_DATA_SIZE), "FAIL_MEM_ALLOC_COUNT": cls.count,
-                   "FAIL_MEM_ALLOC_ARM": cls.arm,      # a gcc build: the wrapper comes before libasan
-                   "ASAN_OPTIONS": ":".join(filter(None, (os.environ.get("ASAN_OPTIONS"), "verify_asan_link_order=0")))}
+            cls.arm, cls.count = env["FAIL_MEM_ALLOC_ARM"], env["FAIL_MEM_ALLOC_COUNT"]
             with mock.patch.dict(os.environ, env):
                 super().setUpClass()
         except BaseException:

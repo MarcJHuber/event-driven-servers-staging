@@ -401,12 +401,7 @@ static int verify_cisco_asa_md5(const char *username, const char *password, cons
 
 void cleanse_string(char *s)
 {
-#ifdef WITH_SSL
-    OPENSSL_cleanse(s, strlen(s));
-#else
-    for (volatile char *v = s; *v; v++)
-	*v = 0;
-#endif
+    memwipe(s, strlen(s));
 }
 
 // 0 if a and b are equal. The time does not depend on the data.
@@ -839,6 +834,37 @@ static void chap_helper(tac_session *session, enum token *res, enum hint_enum *h
 
 static void do_mfa(tac_session * session);
 static void do_rad_mfa(tac_session * session);
+
+struct wipe_span {
+    void *p;
+    size_t len;
+};
+
+static void wipe_span(void *p)
+{
+    struct wipe_span *w = p;
+    memwipe(w->p, w->len);
+}
+
+// Packet data can hold a password, also after a NUL: the session erases all len bytes when it ends.
+static void wipe_at_end(tac_session *session, void *p, size_t len)
+{
+    struct wipe_span *w = mem_alloc(session->mem, sizeof(struct wipe_span));
+    if (!w) {
+	report(session, LOG_ERR, ~0, "mem_alloc (%s:%d)", __FILE__, __LINE__);
+	tac_exit(EX_OSERR);
+    }
+    w->p = p;
+    w->len = len;
+    mem_add_free(session->mem, wipe_span, w);
+}
+
+static void *mem_copy_wiped(tac_session *session, void *p, size_t len)
+{
+    void *c = mem_copy(session->mem, p, len);
+    wipe_at_end(session, c, len);
+    return c;
+}
 
 static int authen_final(tac_session *session, enum token res, char *info, enum hint_enum hint, char *msg, int msg_len, u_char *data, int data_len)
 {
@@ -1384,7 +1410,13 @@ static void do_chpass(tac_session *session)
 	return;
     }
 
-    if (strcmp(session->authen_data->msg, session->password_new)) {
+    int nomatch = strcmp(session->authen_data->msg, session->password_new);
+    // the confirmation is a copy of the new password: erase it; a MAVIS answer runs this function again
+    if (session->authen_data->msg != session->password_new) {
+	memwipe(session->authen_data->msg, session->authen_data->msg_len);
+	session->authen_data->msg = nomatch ? NULL : session->password_new;
+    }
+    if (nomatch) {
 	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL,
 			  eval_log_format(session, session->ctx, NULL, li_password_nomatch, io_now.tv_sec, NULL), 0, NULL, 0, 0);
 	return;
@@ -1744,7 +1776,7 @@ static void do_ascii_login(tac_session *session)
 	if ((session->ctx->realm->chpass == TRISTATE_YES) && !session->challenge && !session->passwd_oneshot
 	    && (!session->user || ((session->user->chalresp != TRISTATE_YES) && !session->user->passwd_oneshot))
 	    && (!session->password[0] && (pw_ix == PW_MAVIS || (session->ctx->realm->mavis_userdb == TRISTATE_YES)))) {
-	    mem_free(session->mem, &session->password);
+	    // the session erases the copy when it ends
 	    session->password = NULL;
 	    session->authfn = do_chpass;
 	    session->flag_mavis_auth = 0;
@@ -1942,6 +1974,7 @@ static int mschap_nthash(char *password, u_char nt_hash[MSCHAP_NT_HASH_LEN])
     MD4Init(&context);
     MD4Update(&context, (u_char *) buf, buf_len);
     MD4Final(nt_hash, &context);
+    memwipe(buf, buf_len);
     free(buf);
     return 0;
 }
@@ -2698,7 +2731,8 @@ void authen(tac_session *session, tac_pak_hdr *hdr)
 	    if (session->nac_addr_valid)
 		get_revmap_nac(session);
 	    p += start->rem_addr_len;
-	    session->authen_data->data = (u_char *) mem_copy(session->mem, p, start->data_len);
+	    // PAP: the data is the password, and an error reply can come before do_pap() takes it
+	    session->authen_data->data = (u_char *) mem_copy_wiped(session, p, start->data_len);
 	    session->authen_data->data_len = start->data_len;
 
 	    session->priv_lvl = start->priv_lvl;
@@ -2725,10 +2759,10 @@ void authen(tac_session *session, tac_pak_hdr *hdr)
 	username_required = 0;
 	session->authen_data->msg_len = ntohs(cont->user_msg_len);
 	session->authen_data->data_len = ntohs(cont->user_data_len);
-	session->authen_data->msg = mem_copy(session->mem, (u_char *) cont + TAC_AUTHEN_CONT_FIXED_FIELDS_SIZE, session->authen_data->msg_len);
+	session->authen_data->msg = mem_copy_wiped(session, (u_char *) cont + TAC_AUTHEN_CONT_FIXED_FIELDS_SIZE, session->authen_data->msg_len);
 	session->authen_data->data =
-	    (u_char *) mem_copy(session->mem, (u_char *) cont + TAC_AUTHEN_CONT_FIXED_FIELDS_SIZE + session->authen_data->msg_len,
-				session->authen_data->data_len);
+	    (u_char *) mem_copy_wiped(session, (u_char *) cont + TAC_AUTHEN_CONT_FIXED_FIELDS_SIZE + session->authen_data->msg_len,
+				      session->authen_data->data_len);
     }
 
     if (session->authfn) {
@@ -2974,14 +3008,17 @@ static void do_radius_login(tac_session *session)
 	return;
     }
     if (rd->type == S_unknown) {
+	size_t pw_len = 0;
 	int pw_res = (session->ctx->radius_1_1 ? rad_get(rd->pak_in, session->mem, -1, RADIUS_A_USER_PASSWORD, S_string_keyword, &session->password,
-							 NULL) : rad_get_password(session, &session->password, NULL));
+							 &pw_len) : rad_get_password(session, &session->password, &pw_len));
 	if (pw_res < 0)
 	    hint = hint_nopass;
 	else if (pw_res > 0)
 	    hint = hint_badsecret;
-	else
+	else {
+	    wipe_at_end(session, session->password, pw_len);
 	    rd->type = S_pap;
+	}
     }
 
     if (rd->type == S_unknown) {

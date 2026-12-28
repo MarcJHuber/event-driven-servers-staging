@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include "misc/sysconf.h"
 #include "misc/utf.h"
+#include "misc/memops.h"
 
 // the code point of the RFC 3629 UTF-8 sequence at in[*i], or -1 for an invalid or cut sequence
 static long utf8_next(const u_char *in, size_t len, size_t *i)
@@ -58,6 +59,8 @@ int utf8_to_utf16le(char *in, size_t inlen, char **out, size_t *outlen)
     for (size_t i = 0; i < inlen;) {
 	long cp = utf8_next((u_char *) in, inlen, &i);
 	if (cp < 0) {
+	    // the converted start can be a password
+	    memwipe(a, (size_t) (o - a));
 	    free(a);
 	    return -1;
 	}

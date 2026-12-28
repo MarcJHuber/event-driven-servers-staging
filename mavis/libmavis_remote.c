@@ -138,6 +138,8 @@ static struct remote_addr_s *av_recv(mavis_ctx * mcx, av_ctx * ac, int sock, soc
 	    }
 	    *bad = av_wire_to_array(ac, av_buffer->s, len);
 	}
+	// the answer can hold a password
+	memwipe(av_buffer, (size_t) buflen);
     }
     DebugOut(DEBUG_MAVIS);
     return ra;

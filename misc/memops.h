@@ -30,6 +30,13 @@ void *XXrealloc(void *, size_t, char *, int);
  */
 int vsnprintf_buf(char **out, char *buf, size_t buf_len, const char *fmt, va_list ap);
 
+// zero len bytes at p; volatile, so the compiler does not drop the stores before a free()
+static __inline__ void memwipe(void *p, size_t len)
+{
+    for (volatile unsigned char *v = p; len; len--)
+	*v++ = 0;
+}
+
 static __inline__ void Xfree(void *pa)
 {
     void **m = pa;
