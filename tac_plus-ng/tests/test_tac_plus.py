@@ -1384,6 +1384,38 @@ class RegexMatchError(TacPlusTestCase):
                 self.assertEqual((r.statuses[-1], "Welcome" in r.server_msg), (status, status == "PASS"), r)
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "ACK")])
 
+    # the access checks stop at the user; only the hushlogin and message lookups of the banner reach the tag ACL of the group
+    BANNER_TAG_ERROR = """
+	acl = long-port { port =~ /^(a+)+$$/ }
+	acl = all-nas { nas = 0.0.0.0/0 }
+	group = hush-tag { tag acl long-port = x }
+	host = local { address = 127.0.0.1/32 motd banner = "Welcome" }
+"""
+    STOPS_AT_THE_USER = "debug = NONE client = permit 0.0.0.0/0 server = permit 0.0.0.0/0 acl = all-nas member = hush-tag"
+
+    def test_login_log_after_a_match_error_in_the_banner_selection(self):
+        """The first match error comes in the banner selection after the access checks: the log has the FAIL."""
+        d = self.start_daemon(self.BANNER_TAG_ERROR + "\tuser = hank { login = clear hankpw %s }\n" % self.STOPS_AT_THE_USER)
+        r = self.connect(d).ascii_login("hank", "hankpw", port="tty0", rem_addr="192.0.2.1")
+        self.assertEqual((r.status_name, "Welcome" in r.server_msg), ("PASS", True), r.statuses)
+        self.wait_log("authentication", "\thank\ttty0\t192.0.2.1\tshell login succeeded", daemon=d)
+        r = self.connect(d).ascii_login("hank", "hankpw", port=BACKTRACK, rem_addr="192.0.2.1")
+        self.assertEqual((r.status_name, "Welcome" in r.server_msg), ("FAIL", False), r.statuses)
+        self.wait_log("authentication", "\thank\t%s\t192.0.2.1\tshell login failed (denied)" % BACKTRACK, daemon=d)
+
+    def test_password_change_log_after_a_match_error_in_the_banner_selection(self):
+        """The same for the log of a password change."""
+        d = self.start_daemon(self.BANNER_TAG_ERROR + "\tuser = alice { login = mavis %s }\n" % self.STOPS_AT_THE_USER
+                              + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        Stub(d).set(users={"alice": {"password": "pw", "new_password": "new"}})
+        for port, status, result in (("tty0", "PASS", "succeeded"), (BACKTRACK, "FAIL", "failed (denied)")):
+            with self.subTest(port=port), d.connect() as c:
+                s = c.session()
+                r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port=port, rem_addr="192.0.2.1"),
+                             {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
+                self.assertEqual((r.statuses[-1], "Welcome" in r.server_msg), (status, status == "PASS"), r)
+                self.wait_log("authentication", "\talice\t%s\t192.0.2.1\tpassword change %s" % (port, result), daemon=d)
+
 
 def follow_probe(code, out):
     """True for the parse of "follow" in a host, False for the configuration error of a build without SUPPORT_FOLLOW.
