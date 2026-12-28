@@ -1383,9 +1383,9 @@ class FollowProbe(unittest.TestCase):
         error = "tac_plus.cfg:25: Unrecognized keyword 'follow'\nDetected fatal configuration error. Exiting.\n"
         self.assertTrue(follow_probe(0, ""))
         self.assertFalse(follow_probe(78, error))
-        for code in (-11, 1):
-            with self.subTest(code=code), self.assertRaises(AssertionError):
-                follow_probe(code, error)
+        for code, out in ((-11, error), (1, error), (78, "tac_plus.cfg:25: Unrecognized keyword 'other'\n")):
+            with self.subTest(code=code, out=out), self.assertRaises(AssertionError):
+                follow_probe(code, out)
 
 
 class RegexMatchErrorFollow(TacPlusTestCase):
