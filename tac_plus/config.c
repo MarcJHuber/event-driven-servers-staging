@@ -5554,10 +5554,14 @@ void tac_rewrite_user(tac_session * session)
 	int rc = -1;
 	tac_rewrite_expr *e = session->ctx->rewrite_user->expr;
 	for (; e && rc < 1; e = e->next) {
-	    PCRE2_SPTR replacement = e->replacement;
-	    PCRE2_UCHAR outbuf[1024];
-	    PCRE2_SIZE outlen = sizeof(outbuf);
-	    rc = mypcre2_substitute(e->code, (PCRE2_SPTR) session->username, strlen(session->username), PCRE2_SUBSTITUTE_EXTENDED, replacement, outbuf, &outlen);
+	    uint32_t options = PCRE2_SUBSTITUTE_EXTENDED | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH;
+	    PCRE2_UCHAR sbuf[1024], *outbuf = sbuf;
+	    PCRE2_SIZE outlen = sizeof(sbuf);
+	    rc = mypcre2_substitute(e->code, (PCRE2_SPTR) session->username, strlen(session->username), options, e->replacement, outbuf, &outlen);
+	    if (rc == PCRE2_ERROR_NOMEMORY) {	// outlen is the size that the result needs, also the unchanged name after no match
+		outbuf = mem_alloc(session->mem, outlen);
+		rc = mypcre2_substitute(e->code, (PCRE2_SPTR) session->username, strlen(session->username), options, e->replacement, outbuf, &outlen);
+	    }
 	    report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: '%s' <=> '%s' = %d", e->name, session->username, rc);
 	    if (rc < 0) {	// the profile cannot map the name
 		PCRE2_UCHAR buffer[256];

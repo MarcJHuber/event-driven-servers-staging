@@ -1012,6 +1012,28 @@ class RewriteUserJitStackLimit(TacPlusTestCase):
         self.assertEqual(r.status_name, "PASS")
 
 
+@needs_loopback_net
+class RewriteUserLongNameNoMatch(TacPlusTestCase):
+    """An expression that does not match a long user name gives it to the next expression of the profile."""
+
+    CONFIG = """
+	rewrite = tenant {
+		rewrite /^bob$$/ alice
+		rewrite /^a+$$/ alice
+	}
+	host = customer {
+		address = 127.0.0.62/32
+		key = tactest
+		rewrite user = tenant
+	}
+	user = alice { login = clear pw }
+"""
+
+    def test_long_name(self):
+        r = self.connect(source="127.0.0.62").session().ascii_login("a" * 1100, "pw", user_in_start=False)
+        self.assertEqual(r.status_name, "PASS")
+
+
 class RegexMatchError(TacPlusTestCase):
     """A PCRE2 match that stops with an error decides nothing: the request fails.
 
