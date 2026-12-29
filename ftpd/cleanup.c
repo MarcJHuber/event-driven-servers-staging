@@ -30,9 +30,15 @@ static void cleanup_control_finish(struct context *ctx, int cur)
 void cleanup_control_ssl_error(struct context *ctx, int cur)
 {
 #ifdef WITH_SSL
+    // an error or hangup during the waiting TLS shutdown of the session end: cleanup_control() would keep it
+    int pending = cleanup_control_pending(ctx);
     if (ctx->ssl_c) {
 	SSL_free(ctx->ssl_c);
 	ctx->ssl_c = NULL;
+    }
+    if (pending) {
+	cleanup_control_finish(ctx, ctx->cfn);	// it frees ctx
+	return;
     }
 #endif
     cleanup_control(ctx, cur);
