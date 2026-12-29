@@ -1887,6 +1887,37 @@ class NamespaceCollection(unittest.TestCase):
         self.assertNotIn("::Namespace::", proc.stdout)
 
 
+class ShardCollection(unittest.TestCase):
+    """run-tests --shard K/N (conftest.py): the shards of a selection hold each test once."""
+
+    def collect(self, *args):
+        runner = os.path.join(os.path.dirname(__file__), "run-tests")
+        with tempfile.TemporaryDirectory() as workdir:
+            env = dict(os.environ, TACTEST_PREFIX=daemon.prefix(), TACTEST_WORKDIR=workdir, PYTEST_ADDOPTS="")
+            return subprocess.run([runner, *args, "--collect-only", "-qq"],
+                                  env=env, capture_output=True, text=True, timeout=120, check=False)
+
+    def nodes(self, *args):
+        proc = self.collect(*args)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return [line for line in proc.stdout.splitlines() if "::" in line]
+
+    def test_two_shards_hold_the_whole_suite_once(self):
+        full = self.nodes()
+        shards = [self.nodes("--shard", f"{k}/2") for k in (1, 2)]
+        self.assertEqual(sorted(shards[0] + shards[1]), sorted(full))
+        files = [{node.split("::")[0] for node in shard} for shard in shards]
+        self.assertEqual(files[0] & files[1], set())
+        self.assertNotEqual("test_ldapmavis.py" in files[0], "test_mavis.py" in files[0], "the 2 slowest files share a shard")
+
+    def test_a_shard_outside_the_range_stops_the_run(self):
+        for value in ("3/2", "0/2", "1"):
+            with self.subTest(value=value):
+                proc = self.collect("--shard", value, "test_time.py")
+                self.assertEqual(proc.returncode, 4, proc.stdout + proc.stderr)
+                self.assertIn("use K/N with 1 <= K <= N", proc.stderr)
+
+
 class NamespaceRunner(unittest.TestCase):
     """tactest.run_in_namespace(): the runs of run_in_pid_namespace() and syslog_outside()."""
 

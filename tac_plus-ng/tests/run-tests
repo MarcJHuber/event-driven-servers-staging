@@ -33,6 +33,7 @@
 #   run-tests                     build, install, run everything
 #   run-tests -k issue132         run the tests whose name contains issue132
 #   run-tests --build-only        build and install only
+#   run-tests --shard 1/2         run the first of 2 parts of the tests (see README)
 #
 # Environment:
 #   TACTEST_PREFIX     test an existing installation instead of building one
