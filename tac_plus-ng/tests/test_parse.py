@@ -1322,16 +1322,37 @@ class AliasInItsOwnDefinition(RealmBody):
         for body, files in (("\talias x { a b x }\n", {}),
                             ("\talias y { x }\n\talias x { a b y }\n", {}),
                             ("\talias x { a x }\n", {}),
-                            ("\talias x { a b\n\tinclude = $TMP/inc.cfg\n\t}\n", {"inc.cfg": "x\n"})):
+                            ("\talias x { a b\n\tinclude = $TMP/inc.cfg\n\t}\n", {"inc.cfg": "x\n"}),
+                            ("\talias x {\n\tinclude = $TMP/p-*.cfg\n", {"p-1.cfg": "a b\n", "p-2.cfg": "x }\n"})):
             with self.subTest(body=body):
                 code, out = self.parse(body, **files)
                 self.assertGreater(code, 0, out)
-                self.assertRegex(out, r"/(main|inc)\.cfg:\d+: Alias 'x' is used in its own definition")
+                self.assertRegex(out, r"/(main|inc|p-2)\.cfg:\d+: Alias 'x' is used in its own definition")
 
     def test_empty_definition_and_other_aliases(self):
         # an empty alias adds no token, so it can name itself
         self.assert_parses("\talias x { x }\n\tx\n")
         self.assert_parses("\talias y { permit }\n\talias x { script { y } }\n\tx\n")
+
+    def test_definition_ends_in_an_included_file(self):
+        # the token after the include comes after the included file, so the alias is complete
+        self.assert_parses("\talias x { script { permit } include = \"$TMP/close.cfg\"\n\tx\n", **{"close.cfg": "}\n"})
+        self.assert_parses("\talias x { script { permit\n\tinclude = \"$TMP/close.cfg\"\n\tx\n", **{"close.cfg": "} }\n"})
+        # each file of a glob is read after the file before it
+        self.assert_parses("\talias x { script { permit } include = \"$TMP/part-*.cfg\"\n", **{"part-1.cfg": "}\n", "part-2.cfg": "x\n"})
+
+
+class TokenAfterAnInclude(RealmBody):
+    """The token after an include is read after the included files, with the mode of the parser, and only once."""
+
+    def test_regex_after_an_include(self):
+        if "pcre2" not in features():
+            self.skipTest("needs PCRE2")
+        self.assert_parses("\trewrite foo {\n\tinclude = \"$TMP/inc.cfg\"\n\t/abc/ xyz\n\t}\n", **{"inc.cfg": "rewrite\n"})
+
+    def test_glob_error(self):
+        # glob() fails for the missing directory; the include reports it, and the parse goes on with "user"
+        self.assert_parses("\tinclude = \"$TMP/absent/*.cfg\"\n\tuser dave { }\n")
 
 
 class OwnConfigs(unittest.TestCase):

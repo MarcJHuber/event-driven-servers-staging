@@ -767,31 +767,40 @@ static int sym_from_file(char *url, struct sym *sym)
     sym->line = 1;
     sym->tlen = sym->len = buflen;
     sym->tin = sym->in = buf;
-
-    sym_init(sym);
     return 0;
 }
 
-// noescape: the first token of the file is read without escape processing; depth: the include level of the file
-static void sym_prepend_file(struct sym *sym, char *url, u_int noescape, int depth)
+// noescape: the first token of the file is read without escape processing; depth: the include level of the file;
+// parent: sym is at the include, and reads the token after it at the end of the file.
+// The first token of the new file is not read yet (read_first).
+static int sym_prepend_file(struct sym *sym, char *url, u_int noescape, int depth, u_int parent)
 {
-    // on the heap: an include as the first token of the new file comes back here before the return
     struct sym *nsym = Xcalloc(1, sizeof(struct sym));
     nsym->noescape = noescape;
     nsym->include_depth = depth;
     if (sym_from_file(url, nsym)) {
 	free(nsym);
-	return;
+	return 0;
     }
-    // sym_from_file() already read the first token of the new file. If that was an
-    // "include", nsym->next holds the rest of the new file: append, don't overwrite.
-    struct sym **tail = &nsym->next;
-    while (*tail)
-	tail = &(*tail)->next;
-    *tail = Xcalloc(1, sizeof(struct sym));
-    memcpy(*tail, sym, sizeof(struct sym));
+    nsym->read_first = 1;
+    nsym->next = Xcalloc(1, sizeof(struct sym));
+    memcpy(nsym->next, sym, sizeof(struct sym));
+    nsym->next->read_next = parent;
     memcpy(sym, nsym, sizeof(struct sym));
     free(nsym);
+    return 1;
+}
+
+// the first token of an included file, or the token after the include
+static void sym_resume(struct sym *sym)
+{
+    if (sym->read_first) {
+	sym->read_first = 0;
+	sym_init(sym);
+    } else if (sym->read_next) {
+	sym->read_next = 0;
+	sym_get(sym);
+    }
 }
 
 struct token_list {
@@ -945,13 +954,13 @@ static void sym_get_end(struct sym *sym)
 	    memcpy(sb, sym->buf, sb_len);
 	    sb[sb_len] = 0;
 	}
-	sym_get(sym);
 	globerror_sym = sym;
 	glob_t globbuf = { 0 };
+	int prepended = 0;
 	switch (glob(sb, GLOB_ERR | GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
 	case 0:
 	    for (int i = (int)globbuf.gl_pathc - 1; i > -1; i--)
-		sym_prepend_file(sym, globbuf.gl_pathv[i], i ? 0 : noescape, depth);
+		prepended |= sym_prepend_file(sym, globbuf.gl_pathv[i], i ? 0 : noescape, depth, !prepended);
 	    break;
 #ifdef GLOB_NOMATCH
 	case GLOB_NOMATCH:
@@ -959,13 +968,20 @@ static void sym_get_end(struct sym *sym)
 	    break;
 #endif				/* GLOB_NOMATCH */
 	default:
-	    sym_get(sym);
-	    sym_prepend_file(sym, sb, noescape, depth);
+	    prepended = sym_prepend_file(sym, sb, noescape, depth, 1);
 	}
 	globfree(&globbuf);
+	// each file and the token after the include are read after the file before: its tokens can end an alias definition
+	if (prepended)
+	    sym_resume(sym);
+	else
+	    sym_get(sym);
+	return;
     }
     while (sym->code == S_eof && sym->next) {
 	struct sym *nsym = sym->next;
+	// the parser set these for its next read, which now is in the next file
+	u_int flag_parse_pcre = sym->flag_parse_pcre, noescape = sym->noescape;
 	if (sym->filename) {
 	    cfg_close(sym->filename, sym->in, sym->len);
 	    free(sym->filename);
@@ -973,6 +989,12 @@ static void sym_get_end(struct sym *sym)
 	memcpy(sym, sym->next, sizeof(struct sym));
 	sym->next = nsym->next;
 	free(nsym);
+	if (sym->read_first || sym->read_next) {
+	    sym->flag_parse_pcre = flag_parse_pcre;
+	    sym->noescape = noescape;
+	    sym_resume(sym);
+	    return;
+	}
     }
 }
 
@@ -990,10 +1012,15 @@ void sym_get(struct sym *sym)
 	    parse_error_expect(sym, S_equal, S_unknown);
 	sym_get_token(sym);
 	u_int b = bool_value(sym);
-	// the first setting of a series applies, after the scope change of the next token
+	// the first setting of a series applies
 	if (match_case < 0)
 	    match_case = b;
 	sym_get_token(sym);
+    }
+    // a brace changes the scope before the setting; an included file and the end of a file come after it
+    if (match_case > -1 && sym->code != S_openbra && sym->code != S_closebra) {
+	set_regex_match_case(match_case);
+	match_case = -1;
     }
     sym_get_end(sym);
     if (match_case > -1)

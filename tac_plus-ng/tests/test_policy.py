@@ -569,5 +569,26 @@ class RegexMatchCaseScope(PolicyTestCase):
     def test_case_sensitive_after_the_realm(self):
         self.assertEqual(self.holds(), ["lower"])
 
+
+class RegexMatchCaseAndInclude(PolicyTestCase):
+    """A "regex-match-case" setting applies in the order of the text, also before, in and after an included file."""
+
+    CONFIG = None
+    RULES = shell_profile([("upper", 'user =~ "^ALICE"'), ("lower", 'user =~ "^alice"')])
+
+    def test_order(self):
+        for name, body, inc, holds in (
+                ("setting before the include", 'regex-match-case = yes include = "%s"\n',
+                 "regex-match-case = no\n" + self.RULES, ["lower", "upper"]),
+                ("other setting before the include", 'regex-match-case = no include = "%s"\n',
+                 "regex-match-case = yes\n" + self.RULES, ["lower"]),
+                ("setting after the include", 'regex-match-case = yes\n\tinclude = "%s"\n\tregex-match-case = no\n' + self.RULES,
+                 "# empty\n", ["lower", "upper"]),
+                ("setting at the end of the included file", 'include = "%s"\n\tregex-match-case = yes\n' + self.RULES,
+                 "regex-match-case = no\n", ["lower"])):
+            with self.subTest(name):
+                self.daemon = self.start_daemon(USER + "\t" + body % self.scratch_file(name.replace(" ", "-") + ".cfg", inc))
+                self.assertEqual(self.holds(), holds)
+
 if __name__ == "__main__":
     unittest.main()
