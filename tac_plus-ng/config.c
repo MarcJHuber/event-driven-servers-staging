@@ -593,7 +593,7 @@ void complete_realm(tac_realm *r)
 	    report_cfg_error(LOG_ERR, ~0,
 		   "%s: realm %s: invalid EAP timeout/max-message/max-sessions",
 		   common_data.conffile, r->name.txt);
-	    exit(EX_SOFTWARE);
+	    exit(EX_CONFIG);
 	}
     }
 #ifndef WITH_CRYPTO
@@ -611,26 +611,26 @@ void complete_realm(tac_realm *r)
 	    report_cfg_error(LOG_ERR, ~0,
 			   "%s: realm %s: EAP requires cert-file and key-file",
 			   common_data.conffile, r->name.txt);
-	    exit(EX_SOFTWARE);
+	    exit(EX_CONFIG);
 	}
 	if (r->eap_verify_client && !r->eap_cafile) {
 	    report_cfg_error(LOG_ERR, ~0,
 			   "%s: realm %s: EAP verify-client requires ca-file",
 			   common_data.conffile, r->name.txt);
-	    exit(EX_SOFTWARE);
+	    exit(EX_CONFIG);
 	}
 	if (r->eap_verify_client && r->eap_identity_source == S_eap_identity) {
 	    report_cfg_error(LOG_ERR, ~0,
 		   "%s: realm %s: eap-identity-source = eap-identity requires verify-client = no (RFC 5216 2.2)",
 		   common_data.conffile, r->name.txt);
-	    exit(EX_SOFTWARE);
+	    exit(EX_CONFIG);
 	}
 	if (!r->eap_verify_client &&
 	    r->eap_identity_source != S_eap_identity) {
 	    report_cfg_error(LOG_ERR, ~0,
 		   "%s: realm %s: EAP verify-client = no requires eap-identity-source = eap-identity",
 		   common_data.conffile, r->name.txt);
-	    exit(EX_SOFTWARE);
+	    exit(EX_CONFIG);
 	}
 	if (!r->eap_verify_client)
 	    report_cfg_error(LOG_WARNING, ~0,
@@ -654,7 +654,7 @@ void complete_realm(tac_realm *r)
     }
     if (r->eap == TRISTATE_YES && r->eap_tls_ok != TRISTATE_YES && r->eap_md5_ok != TRISTATE_YES) {
 	report_cfg_error(LOG_ERR, ~0, "%s: realm %s: EAP enabled without any EAP method", common_data.conffile, r->name.txt);
-	exit(EX_SOFTWARE);
+	exit(EX_CONFIG);
     }
 #endif
     if (r->realms) {
