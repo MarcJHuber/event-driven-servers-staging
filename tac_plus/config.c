@@ -2549,7 +2549,7 @@ static void parse_rewrite(struct sym *sym, tac_realm * r)
 	if (sym->code == S_slash) {
 	    PCRE2_SIZE erroffset;
 	    (*e)->code =
-		mypcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_MULTILINE | common_data.regex_pcre_flags, &errcode, &erroffset, NULL);
+		mypcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_DOLLAR_ENDONLY | common_data.regex_pcre_flags, &errcode, &erroffset, NULL);
 	    if (!(*e)->code) {
 		PCRE2_UCHAR buffer[256];
 		pcre2_get_error_message(errcode, buffer, sizeof(buffer));
@@ -3884,7 +3884,7 @@ static enum tac_acl_type parse_regex(struct sym *sym, tac_user * user, void **rp
     if (sym->code == S_slash) {
 #ifdef WITH_PCRE2
 	PCRE2_SIZE erroffset;
-	*rptr = mypcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_MULTILINE | common_data.regex_pcre_flags, &errcode, &erroffset, NULL);
+	*rptr = mypcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_DOLLAR_ENDONLY | common_data.regex_pcre_flags, &errcode, &erroffset, NULL);
 	if (*rptr) {
 	    mem_add_free(user->mem, free_pcre2_code, *rptr);
 	} else {
@@ -3899,7 +3899,7 @@ static enum tac_acl_type parse_regex(struct sym *sym, tac_user * user, void **rp
 #endif
     }
     *rptr = mem_alloc(user->mem, sizeof(regex_t));
-    parse_regcomp(sym, (regex_t *) * rptr, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
+    parse_regcomp(sym, (regex_t *) * rptr, REG_EXTENDED | REG_NOSUB | common_data.regex_posix_flags);
     mem_add_free(user->mem, free_regex, *rptr);
     tac_sym_get(sym);
     return T_regex_posix;
@@ -3911,7 +3911,7 @@ static enum tac_acl_type parse_aclregex(struct sym *sym, struct acl_element *ae)
     if (sym->code == S_slash) {
 #ifdef WITH_PCRE2
 	PCRE2_SIZE erroffset;
-	ae->blob.p = mypcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_MULTILINE | common_data.regex_pcre_flags, &errcode, &erroffset, NULL);
+	ae->blob.p = mypcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_DOLLAR_ENDONLY | common_data.regex_pcre_flags, &errcode, &erroffset, NULL);
 	if (!ae->blob.p) {
 	    PCRE2_UCHAR buffer[256];
 	    pcre2_get_error_message(errcode, buffer, sizeof(buffer));
@@ -3924,7 +3924,7 @@ static enum tac_acl_type parse_aclregex(struct sym *sym, struct acl_element *ae)
 #endif
     }
     ae->blob.r = calloc(1, sizeof(regex_t));
-    parse_regcomp(sym, ae->blob.r, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
+    parse_regcomp(sym, ae->blob.r, REG_EXTENDED | REG_NOSUB | common_data.regex_posix_flags);
     tac_sym_get(sym);
     return T_regex_posix;
 }
@@ -5199,7 +5199,7 @@ static struct mavis_cond *tac_script_cond_parse_r(tac_user * u, struct sym *sym,
 		PCRE2_SIZE erroffset;
 		m->type = S_slash;
 		m->s.rhs =
-		    pcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_MULTILINE | common_data.regex_pcre_flags, &errcode, &erroffset, NULL);
+		    pcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_DOLLAR_ENDONLY | common_data.regex_pcre_flags, &errcode, &erroffset, NULL);
 		if (u)
 		    mem_add_free(u->mem, free_pcre2_code, m->s.rhs);
 		m->s.rhs_txt = mem_strdup(mem, sym->buf);
@@ -5217,7 +5217,7 @@ static struct mavis_cond *tac_script_cond_parse_r(tac_user * u, struct sym *sym,
 #endif
 	    }
 	    m->s.rhs = mem_alloc(mem, sizeof(regex_t));
-	    parse_regcomp(sym, (regex_t *) m->s.rhs, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
+	    parse_regcomp(sym, (regex_t *) m->s.rhs, REG_EXTENDED | REG_NOSUB | common_data.regex_posix_flags);
 	    if (u)
 		mem_add_free(u->mem, free_regex, m->s.rhs);
 	    m->s.rhs_txt = mem_strdup(mem, sym->buf);
