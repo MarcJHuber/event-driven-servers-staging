@@ -60,7 +60,8 @@ class SmsOneTimePassword(DaemonTestCase):
         wrapper = self.scratch_file("sms.sh", f'#!/bin/sh\n{setup}exec {command}"{PERL}" "{SMS_PL}" 2>>"{self.stderr}"\n', mode=0o755)
         sms = ("\tmavis module = external {\n"
                f'\t\tsetenv SMS_OTP_DIR = "{otp_dir}"\n'
-               f'\t\tsetenv SENDMAIL = "{self.sendmail}"\n'
+               # the script gives SENDMAIL to the shell: quotes for a scratch directory with a space
+               f'\t\tsetenv SENDMAIL = "\'{self.sendmail}\'"\n'
                "\t\tchilds min = 2\n\t\tchilds max = 2\n"
                f'\t\texec = "{wrapper}" "sms.sh"\n\t}}\n')
         self.d = self.start_daemon(sms + Stub.module(childs=(1, 1))
@@ -190,7 +191,8 @@ class SmsOneTimePassword(DaemonTestCase):
                 if "->" not in w or not w[w.index("->") + 5].endswith(f":{st.st_ino}"):
                     continue
                 fds = f"/proc/{w[w.index('->') + 4]}/fd"
-                with contextlib.suppress(FileNotFoundError):  # the waiter can end meanwhile
+                # the waiter can end meanwhile; the file descriptors of another user are closed to the test
+                with contextlib.suppress(FileNotFoundError, PermissionError):
                     n += any(os.path.samestat(os.stat(os.path.join(fds, fd)), st) for fd in os.listdir(fds))
         return n
 
@@ -366,6 +368,33 @@ class SmsOneTimePassword(DaemonTestCase):
         r = self.login(code + PIN)
         self.assert_used(r, code, 2, "the code passed after a failed write of its count and a failed unlink")
 
+    @needs_proc_locks
+    @unittest.skipUnless(shutil.which("prlimit"), "no prlimit")
+    def test_failed_write_of_the_challenge_and_failed_unlink(self):
+        """The write of the code file of a challenge fails after 70 bytes, and the unlink fails too.
+
+        The part keeps expires, hash and a part of the serial: the next challenge must not show it, but send a new code.
+        """
+        self.start_sms(self.otp_dir, "trap '' XFSZ\n", f'"{shutil.which("prlimit")}" --fsize=70: ')
+        self.scratch_file("sendmail.sh", f'#!/bin/sh\nulimit -S -f "$(ulimit -H -f)"\ncat >> "{self.mail}"\n', mode=0o755)
+        with self.d.connect() as c:
+            address = c.sock.getsockname()[0]
+        os.makedirs(self.otp_dir, 0o700, exist_ok=True)
+        # an empty code file: the test holds its lock until the challenge waits for it
+        open(os.path.join(self.otp_dir, "".join(hashlib.md5(t.encode()).hexdigest() for t in ("alice", address))), "w").close()
+        with self.d.connect() as c, ThreadPoolExecutor(1) as pool:
+            s = c.session()
+            with self.code_file_locked(lambda: pool.submit(s.start, user="alice", authen_type=AUTHEN_TYPE_ASCII), 1) as prompt:
+                # the script has the code file open: its unlink of the path finds no file
+                os.rename(self.otp_dir, self.otp_dir + "-real")
+                os.mkdir(self.otp_dir, 0o700)
+            prompt.result()
+        os.rmdir(self.otp_dir)
+        os.rename(self.otp_dir + "-real", self.otp_dir)
+        self.assertEqual(len(self.codes()), 1, "the mail program did not get the code")
+        r = self.login("x")
+        self.assertEqual(len(self.codes()), 2, f"no new code at the next challenge: {r.prompts}")
+
     @unittest.skipUnless(shutil.which("setfacl"), "no setfacl")
     def test_default_acl_without_write(self):
         """A default ACL of the code directory without the write bit: the code file still gets mode 0600."""
@@ -417,6 +446,18 @@ class SmsOneTimePassword(DaemonTestCase):
             self.skipTest("the kernel does not keep the setgid bit for the group of the directory")
         r = self.login(code + PIN)
         self.assertEqual(r.status_name, "PASS", "a code failed from a directory with mode 2700")
+
+    def test_directory_that_is_a_symbolic_link_with_a_slash(self):
+        """SMS_OTP_DIR with a slash at the end, as the default /tmp/sms-otp/: a symbolic link is refused too."""
+        os.mkdir(self.otp_dir + "-real", 0o700)
+        os.symlink(self.otp_dir + "-real", self.otp_dir)
+        self.start_sms(self.otp_dir + "/")
+        self.otp_dir = self.otp_dir.rstrip("/")
+        r = self.login("x")
+        self.assertEqual(r.status_name, "FAIL", r)
+        self.assertFalse(self.challenged(r), "a challenge for a directory behind a symbolic link")
+        self.assert_refused()
+        self.assertEqual(self.codes(), [], "a code was sent for a directory behind a symbolic link")
 
     def test_directory_that_is_a_symbolic_link(self):
         code = self.first_code()

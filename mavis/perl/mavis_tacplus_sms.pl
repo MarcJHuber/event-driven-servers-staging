@@ -177,7 +177,10 @@ sub get_otp_serial($$) {
 
 	my $sent = sms_send($user, $serial, $secret)
 		&& write_code_file($F, serial => $serial, hash => md5_hex($secret), expires => time + $otp_window);
-	unlink $file unless $sent;
+	unless ($sent) {
+		write_code_file($F);	# a failed write can leave a part of the record
+		unlink $file;
+	}
 	close $F;
 
 	return $sent ? $serial : undef;
