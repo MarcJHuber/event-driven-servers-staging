@@ -55,7 +55,7 @@ from unittest import mock
 
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, features, needs_loopback_net, needs_syslog, radius, sample,
                      syslog_outside, tls)
-from tactest.daemon import scratch_dir
+from tactest.daemon import parse_only, scratch_dir
 from test_authen import build_failing_mem_alloc
 from test_mavis import Stub2
 from test_report_escape import Terminal
@@ -7596,3 +7596,604 @@ class EapSample(DaemonTestCase):
         self.assertEqual(peer.last_reply.code_name, "Access-Accept", peer.last_reply)
         self.assertEqual(peer.last_reply.get(radius.USER_NAME), [b"client.demo.local"])
         self.assertEqual(cisco_avpairs(peer.last_reply), [b"shell:priv-lvl=15"])
+
+
+# EAP-MD5 (RFC 3748 5.4): the response is MD5(identifier || password || challenge).
+EAP_TYPE_MD5 = 4
+EAP_MD5_LEN = 16
+CALLING_STATION_ID = 31
+MAB_MAC = "00:11:22:33:44:55"
+MAB_USER = "001122334455"
+
+EAP_MD5_USERS = """
+\tprofile eap-deny {
+\t\tscript { deny }
+\t}
+\tuser md5-user {
+\t\tpassword chap = clear md5-secret
+\t\tprofile = eap-profile
+\t}
+\tuser login-only-user {
+\t\tpassword login = clear md5-secret
+\t\tprofile = eap-profile
+\t}
+\tuser crypt-user {
+\t\tpassword chap = crypt $$1$$abcdefgh$$7sAZnSr.AsCw4zN0LOFZC0
+\t\tprofile = eap-profile
+\t}
+\tuser deny-user {
+\t\tpassword chap = clear md5-secret
+\t\tprofile = eap-deny
+\t}
+\tuser mfa-user {
+\t\tpassword chap = clear md5-secret
+\t\tmfa = yes
+\t\tprofile = eap-profile
+\t}
+\tuser fallback-user {
+\t\tfallback-only
+\t\tpassword chap = clear md5-secret
+\t\tprofile = eap-profile
+\t}
+\tendpoint %s {
+\t\tprofile {
+\t\t\tscript {
+\t\t\t\tset radius[Tunnel-Private-Group-ID] = "25"
+\t\t\t\tpermit
+\t\t\t}
+\t\t}
+\t}
+""" % MAB_MAC
+
+
+def eap_md5_policy(methods="md5", extra="", device="", users=EAP_MD5_USERS):
+    """An EAP realm without certificates; methods is the eap-method list."""
+    return """
+\tradius.access log = authentication
+\tinclude = "%s"
+\teap {
+\t\teap-method = %s
+%s\t}
+\tdevice radius-nas {
+\t\taddress = 127.0.0.6
+\t\tkey = tactest
+\t\tradius.key = radsecret
+%s\t}
+\tprofile eap-profile {
+\t\tscript {
+\t\t\tset radius[Cisco:Cisco-AVPair] = "shell:priv-lvl=15"
+\t\t\tpermit
+\t\t}
+\t}
+%s""" % (DICTIONARY, methods, extra, device, users)
+
+
+def eap_md5_digest(identifier, password, challenge):
+    return hashlib.md5(bytes([identifier]) + password + challenge).digest()
+
+
+def eap_md5_value(identifier, password, challenge):
+    """The Type-Data of an EAP-Response/MD5-Challenge: Value-Size, Value."""
+    return bytes([EAP_MD5_LEN]) + eap_md5_digest(identifier, password, challenge)
+
+
+class EapMd5Peer:
+    """A RADIUS client that speaks EAP-MD5; the replies are not interpreted."""
+
+    def __init__(self, case, client, identity, calling_station=None):
+        self.case = case
+        self.client = client
+        self.identity = identity
+        self.calling_station = calling_station
+        self.state = None
+
+    def request(self, eap, state=None):
+        attrs = [(radius.USER_NAME, self.identity.encode())] + radius.eap_attributes(eap)
+        state = self.state if state is None else state
+        if state:
+            attrs.append((radius.STATE, state))
+        if self.calling_station:
+            attrs.append((CALLING_STATION_ID, self.calling_station.encode()))
+        return radius.Packet(radius.ACCESS_REQUEST, attributes=attrs)
+
+    def send(self, eap, state=None):
+        reply = self.case.exchange_checked(self.client, self.request(eap, state))
+        if reply.get(radius.STATE):
+            self.state = reply.get(radius.STATE)[0]
+        return reply
+
+    def identity_response(self, identifier=1):
+        return self.send(radius.eap_packet(radius.EAP_RESPONSE, identifier,
+                                           radius.EAP_TYPE_IDENTITY, self.identity.encode()))
+
+    def nak(self, identifier, *types):
+        return self.send(radius.eap_packet(radius.EAP_RESPONSE, identifier,
+                                           radius.EAP_TYPE_NAK, bytes(types)))
+
+    def md5_response(self, identifier, data):
+        return self.send(radius.eap_packet(radius.EAP_RESPONSE, identifier, EAP_TYPE_MD5, data))
+
+    def challenge(self, reply):
+        """(identifier, challenge) of an Access-Challenge with an EAP-Request/MD5-Challenge."""
+        self.case.assertEqual(reply.code_name, "Access-Challenge", reply)
+        eap = radius.eap_from_reply(reply)
+        code, identifier, length = struct.unpack("!BBH", eap[:4])
+        self.case.assertEqual((code, length), (radius.EAP_REQUEST, len(eap)), eap)
+        self.case.assertEqual(eap[4], EAP_TYPE_MD5, eap)
+        self.case.assertEqual(eap[5], EAP_MD5_LEN, eap)
+        self.case.assertEqual(len(eap), 6 + EAP_MD5_LEN, eap)
+        return identifier, eap[6:]
+
+    def login(self, password, data=None):
+        """Identity, MD5-Challenge, MD5 response: (identifier, challenge, final reply)."""
+        identifier, challenge = self.challenge(self.identity_response())
+        if data is None:
+            data = eap_md5_value(identifier, password.encode(), challenge)
+        return identifier, challenge, self.md5_response(identifier, data)
+
+
+@unittest.skipUnless("openssl" in features(), "EAP needs a build with OpenSSL")
+@needs_loopback_net
+class EapMd5TestCase(DaemonTestCase):
+    """An EAP realm with EAP-MD5 only: no certificates."""
+
+    UDP = True
+    POLICY = eap_md5_policy()
+
+    @classmethod
+    def setUpClass(cls):
+        cls.CONFIG = cls.POLICY
+        super().setUpClass()
+
+    def radius(self, secret, **kw):
+        kw.setdefault("source", "127.0.0.6")
+        return super().radius(secret, **kw)
+
+    exchange_checked = EapTlsTestCase.exchange_checked
+
+    def peer(self, identity="md5-user", calling_station=None):
+        return EapMd5Peer(self, self.radius("radsecret"), identity, calling_station)
+
+    def assert_eap_code(self, reply, radius_code, eap_code, identifier):
+        self.assertEqual(reply.code_name, radius_code, reply)
+        self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(reply)), (eap_code, identifier, 4))
+
+    def assert_accept(self, reply, identifier):
+        self.assert_eap_code(reply, "Access-Accept", radius.EAP_SUCCESS, identifier)
+
+    def assert_reject(self, reply, identifier):
+        self.assert_eap_code(reply, "Access-Reject", radius.EAP_FAILURE, identifier)
+
+
+class EapMd5Login(EapMd5TestCase):
+    """EAP-MD5 against the clear-text "password chap" of a local user."""
+
+    def test_right_password_gets_accept_with_profile(self):
+        identifier, challenge, reply = self.peer().login("md5-secret")
+        self.assert_accept(reply, identifier)
+        self.assertEqual(cisco_avpairs(reply), [b"shell:priv-lvl=15"])
+        self.assertEqual(reply.get(radius.USER_NAME), [b"md5-user"])
+        # EAP-MD5 derives no keys (RFC 3748 7.2.1).
+        self.assertEqual(mppe_vsa_values(reply, MS_MPPE_RECV_KEY), [])
+        self.assertEqual(mppe_vsa_values(reply, MS_MPPE_SEND_KEY), [])
+
+    def test_wrong_password_gets_reject(self):
+        peer = self.peer()
+        identifier, challenge, reply = peer.login("wrong")
+        self.assert_reject(reply, identifier)
+        self.assertEqual(cisco_avpairs(reply), [])
+        # the right response on the failed State does not start a second try
+        reply = peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge))
+        self.assertEqual(reply.code_name, "Access-Reject", reply)
+
+    def test_retransmitted_response_gets_cached_accept(self):
+        peer = self.peer()
+        identifier, challenge, reply = peer.login("md5-secret")
+        self.assert_accept(reply, identifier)
+        reply = peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge))
+        self.assert_accept(reply, identifier)
+        self.assertEqual(cisco_avpairs(reply), [b"shell:priv-lvl=15"])
+
+    def test_other_response_after_success_keeps_the_cached_accept(self):
+        """After EAP-Success, other content on the State gets EAP-Failure; the retransmission still gets the full Accept."""
+        peer = self.peer()
+        identifier, challenge, reply = peer.login("md5-secret")
+        self.assert_accept(reply, identifier)
+        # the right value with a Name is other content: the conversation is over, so it gets EAP-Failure
+        good = eap_md5_value(identifier, b"md5-secret", challenge)
+        self.assert_reject(peer.md5_response(identifier, good + b"md5-user"), identifier)
+        self.assert_reject(peer.md5_response(identifier, eap_md5_value(identifier, b"wrong", challenge)), identifier)
+        reply = peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge))
+        self.assert_accept(reply, identifier)
+        self.assertEqual(cisco_avpairs(reply), [b"shell:priv-lvl=15"])
+        self.assertEqual(reply.get(radius.USER_NAME), [b"md5-user"])
+
+    def test_new_challenge_for_each_conversation(self):
+        challenges = {self.peer().challenge(self.peer().identity_response())[1] for _ in range(4)}
+        self.assertEqual(len(challenges), 4, challenges)
+
+    def test_malformed_response_gets_reject(self):
+        digest = bytes(EAP_MD5_LEN)
+        for data in (b"", bytes([0]), bytes([EAP_MD5_LEN]), bytes([EAP_MD5_LEN]) + digest[:15],
+                     bytes([15]) + digest[:15], bytes([17]) + digest + b"x", bytes([255]) + digest):
+            with self.subTest(data=data):
+                identifier, challenge, reply = self.peer().login("md5-secret", data=data)
+                self.assert_reject(reply, identifier)
+
+    def test_response_with_name_is_checked(self):
+        """RFC 3748 5.4: a Name after the Value is allowed and not part of the digest."""
+        peer = self.peer()
+        identifier, challenge = peer.challenge(peer.identity_response())
+        reply = peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge) + b"md5-user")
+        self.assert_accept(reply, identifier)
+
+    def test_response_with_other_identifier_gets_reject(self):
+        peer = self.peer()
+        identifier, challenge = peer.challenge(peer.identity_response())
+        other = (identifier + 1) & 0xff
+        reply = peer.md5_response(other, eap_md5_value(other, b"md5-secret", challenge))
+        self.assertEqual(reply.code_name, "Access-Reject", reply)
+
+    def test_user_without_clear_chap_password_gets_reject(self):
+        for user in ("login-only-user", "crypt-user", "no-such-user"):
+            with self.subTest(user=user):
+                identifier, challenge, reply = self.peer(user).login("md5-secret")
+                self.assert_reject(reply, identifier)
+
+    def test_profile_deny_gets_reject(self):
+        identifier, challenge, reply = self.peer("deny-user").login("md5-secret")
+        self.assert_reject(reply, identifier)
+
+    def test_fallback_only_user_gets_reject_and_one_log_line(self):
+        """Without a back-end failure, a fallback-only user is denied, and the deny is in the access log."""
+        identifier, challenge, reply = self.peer("fallback-user").login("md5-secret")
+        self.assert_reject(reply, identifier)
+        time.sleep(0.5)
+        log = self.wait_log("authentication", "fallback-user")
+        self.assertEqual(len([line for line in log.splitlines() if "\tfallback-user\t" in line]), 1, log)
+
+    def test_mfa_user_without_mfa_backend_gets_reject(self):
+        identifier, challenge, reply = self.peer("mfa-user").login("md5-secret")
+        self.assert_reject(reply, identifier)
+
+    def test_tls_response_gets_reject(self):
+        peer = self.peer()
+        identifier, challenge = peer.challenge(peer.identity_response())
+        reply = peer.send(radius.eap_tls_packet(radius.EAP_RESPONSE, identifier, 0, b"\x16\x03\x01"))
+        self.assert_reject(reply, identifier)
+
+
+class EapMd5Nak(EapInitialDuplicateHelpers, EapMd5TestCase):
+    """RFC 3748 5.3.1: a Nak to the MD5-Challenge or as the first request."""
+
+    def test_nak_md5_gets_new_challenge(self):
+        peer = self.peer()
+        identifier, challenge = peer.challenge(peer.identity_response())
+        identifier2, challenge2 = peer.challenge(peer.nak(identifier, EAP_TYPE_MD5))
+        self.assertNotEqual(challenge, challenge2)
+        reply = peer.md5_response(identifier2, eap_md5_value(identifier2, b"md5-secret", challenge2))
+        self.assert_accept(reply, identifier2)
+
+    def test_nak_unsupported_method_gets_failure(self):
+        for types in ((radius.EAP_TYPE_TLS,), (26,), (0,)):
+            with self.subTest(types=types):
+                peer = self.peer()
+                identifier, challenge = peer.challenge(peer.identity_response())
+                self.assert_reject(peer.nak(identifier, *types), identifier)
+
+    def test_nak_without_state_gets_identity_request(self):
+        peer = self.peer()
+        reply = peer.nak(1, EAP_TYPE_MD5)
+        self.assertEqual(reply.code_name, "Access-Challenge", reply)
+        eap = radius.eap_from_reply(reply)
+        self.assertEqual((eap[0], eap[4]), (radius.EAP_REQUEST, radius.EAP_TYPE_IDENTITY), eap)
+        identifier, challenge = peer.challenge(peer.identity_response(eap[1]))
+        reply = peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge))
+        self.assert_accept(reply, identifier)
+
+    def test_nak_without_state_proposing_tls_gets_failure(self):
+        self.assert_reject(self.peer().nak(5, radius.EAP_TYPE_TLS), 5)
+
+    def test_retransmitted_nak_without_state_gets_the_same_identity_request(self):
+        """RFC 5080 2.2.2: the NAS resends the first Access-Request when its reply is lost."""
+        peer = self.peer()
+        request = peer.request(radius.eap_packet(radius.EAP_RESPONSE, 1, radius.EAP_TYPE_NAK,
+                                                 bytes([EAP_TYPE_MD5])))
+        replies = self.send_identical(peer.client, request)
+        for reply in replies:
+            self.assertEqual(reply.code_name, "Access-Challenge", reply)
+        eap1, eap2 = (radius.eap_from_reply(r) for r in replies)
+        self.assertEqual((eap1[0], eap1[4]), (radius.EAP_REQUEST, radius.EAP_TYPE_IDENTITY), eap1)
+        self.assertEqual(eap2, eap1, "the retransmission got another EAP-Request")
+        self.assertEqual(replies[0].get(radius.STATE), replies[1].get(radius.STATE))
+
+
+EAP_MD5_DEVICE_DENY_POLICY = eap_md5_policy(extra="\t\tmab-eap = yes\n", device="\t\tscript { deny }\n")
+
+
+class EapMd5DeviceDeny(EapMd5TestCase):
+    """A device script deny: an Access-Reject with EAP-Failure, on the user and the MAB path."""
+
+    POLICY = EAP_MD5_DEVICE_DENY_POLICY
+
+    def test_user_login_gets_eap_failure(self):
+        identifier, challenge, reply = self.peer().login("md5-secret")
+        self.assert_reject(reply, identifier)
+
+    def test_mab_login_gets_eap_failure(self):
+        identifier, challenge, reply = self.peer(MAB_USER, MAB_MAC).login(MAB_USER)
+        self.assert_reject(reply, identifier)
+        # the worker is still alive and answers the next login
+        identifier, challenge, reply = self.peer().login("md5-secret")
+        self.assert_reject(reply, identifier)
+
+
+class EapMd5Mab(EapMd5TestCase):
+    """mab-eap = yes: a MAC address as identity and password authenticates the endpoint."""
+
+    POLICY = eap_md5_policy(extra="\t\tmab-eap = yes\n")
+
+    def test_mab_login_gets_endpoint_profile(self):
+        identifier, challenge, reply = self.peer(MAB_USER, MAB_MAC).login(MAB_USER)
+        self.assert_accept(reply, identifier)
+        self.assertEqual(reply.get(81), [b"25"], reply)  # Tunnel-Private-Group-ID
+
+    def test_mab_wrong_password_gets_reject(self):
+        identifier, challenge, reply = self.peer(MAB_USER, MAB_MAC).login("wrong")
+        self.assert_reject(reply, identifier)
+
+    def test_user_login_still_works(self):
+        identifier, challenge, reply = self.peer().login("md5-secret")
+        self.assert_accept(reply, identifier)
+
+
+class EapMd5MabBackendAclError(EapMd5TestCase):
+    """mab-eap and a match error in the MAVIS backend ACL: Access-Reject, also for the retransmitted request."""
+
+    POLICY = Stub.module(childs=(1, 1)) + eap_md5_policy(extra="\t\tmab-eap = yes\n") + """
+\tacl check {
+\t\tif (radius[Called-Station-Id] =~ /^(a+)+$$/) permit
+\t}
+\tmavis backend acl = check
+"""
+
+    def test_reject_and_retransmission(self):
+        Stub(self.daemon).set(users={})
+        peer = self.peer(MAB_USER, MAB_MAC)
+        plain_request = peer.request
+
+        def request(eap, state=None):
+            packet = plain_request(eap, state)
+            # Called-Station-Id: the regex stops with a match error (match limit)
+            packet.attributes.append((30, b"a" * 40 + b"!"))
+            return packet
+        peer.request = request
+        identifier, challenge = peer.challenge(peer.identity_response())
+        data = eap_md5_value(identifier, MAB_USER.encode(), challenge)
+        for _ in range(2):
+            reply = peer.md5_response(identifier, data)
+            self.assert_reject(reply, identifier)
+            self.assertEqual(reply.get(81), [], "the endpoint profile goes with the Access-Reject")
+
+
+class EapMd5MabEndpointBackend(EapMd5TestCase):
+    """mab-eap and "endpoint backend = mavis" without a user back-end: the back-end decides on the endpoint."""
+
+    POLICY = Stub.module(childs=(1, 1)) + eap_md5_policy(extra="\t\tmab-eap = yes\n", users="") + """
+\tendpoint backend = mavis
+\truleset {
+\t\trule { script { permit } }
+\t}
+"""
+
+    def test_backend_ack_accepts(self):
+        stub = Stub(self.daemon)
+        stub.set(result={"MAB": "ACK"})
+        identifier, challenge, reply = self.peer("0011223344aa", "00:11:22:33:44:aa").login("0011223344aa")
+        self.assert_accept(reply, identifier)
+        self.assertEqual([e["type"] for e in stub.requests(user="0011223344aa")], ["MAB"])
+
+    def test_backend_nak_rejects(self):
+        stub = Stub(self.daemon)
+        stub.set(result={"MAB": "NAK"})
+        identifier, challenge, reply = self.peer("0011223344bb", "00:11:22:33:44:bb").login("0011223344bb")
+        self.assert_reject(reply, identifier)
+        self.assertEqual([e["type"] for e in stub.requests(user="0011223344bb")], ["MAB"])
+
+
+EAP_MD5_MAVIS_USERS = {"mavis-user": {"password": "md5-secret", "profile": "{ profile = eap-profile }"}}
+
+
+class EapMd5MavisUser(EapMd5TestCase):
+    """A user that only the MAVIS back-end knows: the back-end checks the CHAP response."""
+
+    POLICY = Stub.module(childs=(1, 1)) + eap_md5_policy(users="") + "\tuser backend = mavis\n\tchap backend = mavis\n"
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+        self.stub.set(users=EAP_MD5_MAVIS_USERS)
+
+    def test_right_password_gets_accept(self):
+        identifier, challenge, reply = self.peer("mavis-user").login("md5-secret")
+        self.assert_accept(reply, identifier)
+        self.assertEqual(cisco_avpairs(reply), [b"shell:priv-lvl=15"])
+
+    def test_wrong_password_gets_reject(self):
+        identifier, challenge, reply = self.peer("mavis-user").login("wrong")
+        self.assert_reject(reply, identifier)
+
+
+class EapMd5MavisPending(EapMd5TestCase):
+    """The MD5 response again, in a new Access-Request, while the MAVIS answer is open: only the first request gets a reply."""
+
+    POLICY = EapMd5MavisUser.POLICY
+    replies = EapTlsMavisPending.replies
+
+    def test_new_radius_identifier_while_pending(self):
+        stub = Stub(self.daemon)
+        stub.set(users=EAP_MD5_MAVIS_USERS, hold_type="CHAP")
+        peer = self.peer("mavis-user")
+        identifier, challenge = peer.challenge(peer.identity_response())
+        eap = radius.eap_packet(radius.EAP_RESPONSE, identifier, EAP_TYPE_MD5,
+                                eap_md5_value(identifier, b"md5-secret", challenge))
+        c = peer.client
+        # each Packet has a new RADIUS identifier and authenticator, as from a NAS that gave up on the first one
+        c.send_raw(peer.request(eap).encode(c.secret, message_authenticator=True))
+        deadline = time.monotonic() + 10
+        while not stub.requests(type="CHAP") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(stub.requests(type="CHAP"))
+        c.send_raw(peer.request(eap).encode(c.secret, message_authenticator=True))
+        self.assertEqual(self.replies(c, 1.5), [], "a second request got a reply while the MAVIS answer was open")
+        stub.release(1000)
+        self.assertEqual(self.replies(c, 3), ["Access-Accept"])
+        self.assertEqual(len(stub.requests(type="CHAP")), 1, stub.requests())
+
+
+class EapMd5MavisMfa(EapMd5TestCase):
+    """mfa = yes: after the password check, the daemon sends an MAVIS MFA request."""
+
+    POLICY = Stub.module(childs=(1, 1)) + eap_md5_policy()
+
+    def login(self, result, password="md5-secret"):
+        stub = Stub(self.daemon)
+        stub.set(result={"MFA": result})
+        before = len(stub.requests())
+        identifier, challenge, reply = self.peer("mfa-user").login(password)
+        return identifier, reply, [r["type"] for r in stub.requests()[before:]]
+
+    def test_ack_accepts(self):
+        identifier, reply, types = self.login("ACK")
+        self.assert_accept(reply, identifier)
+        self.assertEqual(types, ["MFA"])
+
+    def test_other_answers_reject(self):
+        for result in ("NAK", "NOTFOUND", "ERROR"):
+            with self.subTest(result=result):
+                identifier, reply, types = self.login(result)
+                self.assert_reject(reply, identifier)
+                self.assertEqual(types, ["MFA"])
+
+    def test_wrong_password_sends_no_mfa_request(self):
+        identifier, reply, types = self.login("ACK", password="wrong")
+        self.assert_reject(reply, identifier)
+        self.assertEqual(types, [])
+
+
+EAP_TLS_MD5_POLICY = eap_policy(users=EAP_USERS + """
+\tuser md5-user {
+\t\tpassword chap = clear md5-secret
+\t\tprofile = eap-profile
+\t}
+""").replace("eap-method = tls", "eap-method = tls,md5")
+
+
+class EapTlsAndMd5(EapTlsTestCase):
+    """eap-method = tls,md5: TLS first, MD5 after a Nak."""
+
+    POLICY = EAP_TLS_MD5_POLICY
+
+    def md5_peer(self):
+        return EapMd5Peer(self, self.radius("radsecret"), "md5-user")
+
+    def test_tls_login(self):
+        peer = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=self.client_cert)
+        peer.handshake()
+        self.assertEqual(peer.last_reply.code_name, "Access-Accept", peer.last_reply)
+
+    def test_nak_md5_to_tls_start_gets_md5_login(self):
+        peer = self.md5_peer()
+        eap = radius.eap_from_reply(peer.identity_response())
+        self.assertEqual(eap[4], radius.EAP_TYPE_TLS, eap)
+        identifier, challenge = peer.challenge(peer.nak(eap[1], EAP_TYPE_MD5))
+        reply = peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge))
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+
+    def test_nak_without_state_gets_md5_login(self):
+        peer = self.md5_peer()
+        eap = radius.eap_from_reply(peer.nak(1, EAP_TYPE_MD5))
+        self.assertEqual(eap[4], radius.EAP_TYPE_IDENTITY, eap)
+        eap = radius.eap_from_reply(peer.identity_response(eap[1]))
+        # the Identity response gets TLS first, as without the Nak; the peer asks for MD5 again
+        self.assertEqual(eap[4], radius.EAP_TYPE_TLS, eap)
+        identifier, challenge = peer.challenge(peer.nak(eap[1], EAP_TYPE_MD5))
+        reply = peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge))
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+
+    def test_nak_tls_to_md5_challenge_gets_failure(self):
+        """After the MD5-Challenge the session is an MD5 session: a TLS Start there cannot succeed."""
+        peer = self.md5_peer()
+        eap = radius.eap_from_reply(peer.identity_response())
+        identifier, challenge = peer.challenge(peer.nak(eap[1], EAP_TYPE_MD5))
+        reply = peer.nak(identifier, radius.EAP_TYPE_TLS)
+        self.assertEqual(reply.code_name, "Access-Reject", reply)
+        self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(reply)),
+                         (radius.EAP_FAILURE, identifier, 4))
+
+
+class EapMd5Parse(unittest.TestCase):
+    """The eap-method list, its default and its inheritance, with -P."""
+
+    def parse(self, body):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "eap.cfg")
+            with open(path, "w") as f:
+                f.write("id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n" + body + "}\n")
+            return parse_only(path)
+
+    @unittest.skipUnless("openssl" in features(), "EAP needs a build with OpenSSL")
+    def test_method_lists(self):
+        no_method = "EAP enabled without any EAP method"
+        for methods, ok in (("md5", True), ("none,md5", True), ("md5,none", False), ("none", False)):
+            with self.subTest(methods=methods):
+                code, out = self.parse("\teap {\n\t\teap-method = %s\n\t}\n" % methods)
+                self.assertEqual(code == 0, ok, out)
+                self.assertEqual(no_method in out, not ok, out)
+
+    @unittest.skipUnless("openssl" in features(), "EAP needs a build with OpenSSL")
+    @unittest.skipUnless(tls.openssl_available(), "no openssl command to make certificates")
+    def test_block_without_method_is_tls(self):
+        ca = tls.CA("eap-md5-parse-ca")
+        try:
+            files = '\t\tcert-file = "%s"\n\t\tkey-file = "%s"\n\t\tca-file = "%s"\n' % (ca.server[0], ca.server[1], ca.cert)
+            code, out = self.parse("\teap {\n" + files + "\t}\n")
+            self.assertEqual(code, 0, out)
+            # without certificates, the default TLS method needs them
+            code, out = self.parse("\teap {\n\t\ttimeout = 30\n\t}\n")
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("EAP requires cert-file and key-file", out)
+        finally:
+            ca.remove()
+
+    @unittest.skipUnless("openssl" in features(), "EAP needs a build with OpenSSL")
+    def test_child_block_without_method_keeps_parent_methods(self):
+        """A child eap {} block that only sets a limit keeps the md5 method of its parent."""
+        code, out = self.parse("\teap {\n\t\teap-method = md5\n\t}\n"
+                               "\trealm lab {\n\t\teap {\n\t\t\ttimeout = 30\n\t\t}\n\t}\n")
+        self.assertEqual(code, 0, out)
+
+    @unittest.skipUnless("openssl" in features(), "EAP needs a build with OpenSSL")
+    @unittest.skipUnless(tls.openssl_available(), "no openssl command to make certificates")
+    def test_eap_yes_below_eap_no(self):
+        """"eap = yes" below a realm with "eap = no" parses again (exit 70 before); -P does not show which methods it has."""
+        ca = tls.CA("eap-md5-parse-ca")
+        try:
+            files = '\t\tcert-file = "%s"\n\t\tkey-file = "%s"\n\t\tca-file = "%s"\n' % (ca.server[0], ca.server[1], ca.cert)
+            code, out = self.parse("\teap {\n\t\teap-method = tls,md5\n" + files + "\t}\n"
+                                   "\trealm mid {\n\t\teap = no\n\t\trealm lab {\n\t\t\teap = yes\n\t\t}\n\t}\n")
+            self.assertEqual(code, 0, out)
+        finally:
+            ca.remove()
+
+    @unittest.skipUnless("openssl" in features(), "EAP needs a build with OpenSSL")
+    def test_child_eap_no(self):
+        """A child realm with "eap = no" under an md5 parent parses (no runtime check)."""
+        code, out = self.parse("\teap {\n\t\teap-method = md5\n\t}\n\trealm lab {\n\t\teap = no\n\t}\n")
+        self.assertEqual(code, 0, out)
+
+    @unittest.skipIf("openssl" in features(), "a build with OpenSSL has EAP")
+    def test_build_without_openssl_refuses_eap(self):
+        code, out = self.parse("\teap {\n\t\teap-method = md5\n\t}\n")
+        self.assertGreater(code, 0, out)
+        self.assertIn("eap", out)

@@ -1037,6 +1037,11 @@ void eap_identity_authorize_final(tac_session *session)
 	    return;
 	}
 #endif
+	if (es->flags & EAP_F_MD5) {	// as the EAP-TLS final ACK: other content on this State gets an uncached EAP-Failure
+	    es->flags |= EAP_F_COMPLETED;
+	    es->expires = io_now.tv_sec + EAP_COMPLETED_GRACE;
+	    eap_hold_context(session, es);
+	}
 	eap_send_success(session, es, identifier);
 	return;
     }
@@ -1984,6 +1989,7 @@ void eap_radius_request(tac_session *session)
 		eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 0);
 		return;
 	    } else if (r->eap_md5_ok == TRISTATE_YES) {
+		es->first_type = EAP_TYPE_IDENTITY;	// eap_resend_first() answers a retransmission
 		es->flags |= EAP_F_IDENTITY_REQUESTED;
 		eap_send_request(session, es, EAP_TYPE_IDENTITY, 0, NULL, 0, 0);
 		return;
@@ -2171,6 +2177,7 @@ void eap_radius_request(tac_session *session)
 	session->chap.challenge = mem_copy(session->mem, es->md5_challenge, EAP_MD5_CHALLENGE_LEN);
 	session->chap.challenge_len = EAP_MD5_CHALLENGE_LEN;
 	session->chap.pppid = es->md5_challenge_id;
+	es->flags |= EAP_F_AUTHZ_PENDING;	// eap_identity_authorize_final() clears it
 	eap_md5_authorize(session);
 	return;
     case EAP_TYPE_TLS:
@@ -2190,7 +2197,7 @@ void eap_radius_request(tac_session *session)
 	   it must fail the conversation, not move the identifier on while the
 	   SSL object or a partial ClientHello stays. */
 	if (r->eap_tls_ok == TRISTATE_YES && eap_nak_proposes(&parsed, EAP_TYPE_TLS) && es->tls_state == EAP_TLS_NONE &&
-	    !es->tls_len && !es->tls_total)
+	    !es->tls_len && !es->tls_total && !(es->flags & EAP_F_MD5))
 	    eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 1);
 	else if (r->eap_md5_ok == TRISTATE_YES && eap_nak_proposes(&parsed, EAP_TYPE_MD5) && es->tls_state == EAP_TLS_NONE &&
 	    !es->tls_len && !es->tls_total && (es->flags & EAP_F_IDENTITY_SEEN))

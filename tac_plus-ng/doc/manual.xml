@@ -166,6 +166,13 @@
       Plain TACACS+ and RADIUS keep working.
       Use <literal>-P</literal> before a start or a reload to find such an
       error.</para>
+      <para>For a realm with EAP-TLS, <literal>-P</literal> also loads the
+      <literal>cert-file</literal>, <literal>key-file</literal> and
+      <literal>ca-file</literal> of the <literal>eap</literal> block.
+      If one of them does not load, <literal>-P</literal> prints the realm
+      and the OpenSSL reason on standard error and exits with code 70
+      (<literal>EX_SOFTWARE</literal>). A worker process that reads such a
+      configuration logs the error and exits with code 70.</para>
       <para>The <literal>-d</literal> switch enables debugging. You most
       likely don't want to use this. Read the source if you need to.</para>
       <para>The <literal>-i</literal> option is only honoured if the build-in
@@ -1038,19 +1045,6 @@ device router.example.com {
                   <entry>
                     <literal>${authen-type}</literal>
                   </entry>
-                </row>
-                <row>
-                  <entry>
-                    <literal>${authen-service}</literal>
-                  </entry>
-                  <entry><literal>ascii</literal><literal>ascii</literal>/<literal>pap</literal>/<literal>chap</literal>/<literal>mschap</literal>/<literal>mschapv2</literal></entry>
-                  <entry>TACACS+ <literal>login</literal><literal>enable</literal>/<literal>ppp</literal>/<literal>arap</literal>/<literal>pt</literal>/<literal>rcmd</literal>/<literal>x25</literal>/<literal>nasi</literal>/<literal>fwproxy</literal></entry>
-                </row>
-                <row>
-                  <entry>
-                    <literal>${authen-method}</literal>
-                  </entry>
-                  <entry>Authentication packet type, e.g.  <literal>AUTHEN/PASS</literal>, <literal>AUTHEN/FAIL</literal></entry>
                   <entry>For TACACS+: <literal>ascii</literal>/<literal>pap</literal>/<literal>chap</literal>/<literal>mschap</literal>/<literal>mschapv2</literal>,
                     for RADIUS: <literal>pap</literal>/<literal>chap</literal>/<literal>ms-chap</literal>/<literal>authorization</literal>/<literal>eap-tls</literal>/<literal>eap-md5</literal>/<literal>mab-eap</literal>/<literal>call-check</literal>/<literal>dacl</literal></entry>
                 </row>
@@ -6198,7 +6192,7 @@ server: EAP-Success</screen>
         max-sessions = 4096
     }</screen>
         <itemizedlist>
-          <listitem><para><literal>eap-method</literal>: accepted values are <literal>tls</literal>, <literal>md5</literal> and <literal>none</literal>. Multiple values can be set by using a comma as separator (e.g.: <literal>tls,md5</literal>). <literal>none</literal> clears the methods that come before it in the list. EAP-MD5 checks the response against the clear-text <literal>password chap</literal> of the user. Default is <literal>tls</literal>.</para></listitem>
+          <listitem><para><literal>eap-method</literal>: accepted values are <literal>tls</literal>, <literal>md5</literal> and <literal>none</literal>. Multiple values can be set by using a comma as separator (e.g.: <literal>tls,md5</literal>). <literal>none</literal> clears the methods that come before it in the list. At least one method must stay enabled. EAP-MD5 checks the response against the clear-text <literal>password chap</literal> of the user. For a user that only the MAVIS back-end knows, set <literal>chap backend = mavis</literal>: the back-end then checks the response. Default is <literal>tls</literal>. A child realm without <literal>eap-method</literal> uses the methods of its parent, also when it has an <literal>eap</literal> block of its own.</para></listitem>
           <listitem><para><literal>cert-file</literal>: the EAP-TLS server certificate chain (PEM), required. <literal>key-file</literal> defaults to the same path when it is not set.</para></listitem>
           <listitem><para><literal>ca-file</literal>: the CA bundle used to verify the peer certificate, required when <literal>verify-client = yes</literal>.</para></listitem>
           <listitem><para><literal>passphrase</literal>: optional passphrase for an encrypted private key.</para></listitem>
@@ -6210,7 +6204,7 @@ server: EAP-Success</screen>
           <listitem><para><literal>mab-eap</literal>: <literal>no</literal> by default. Enabling it with <literal>yes</literal> to support MAB via EAP-MD5 requires the <literal>md5</literal> EAP method to be enabled via <literal>eap-method</literal>.</para></listitem>
         </itemizedlist>
         <para>The default limits are sized for large deployments. Each EAP session can grow its reassembly buffers up to <literal>max-message</literal> bytes (65535, roughly 64 KiB), so <literal>max-sessions = 4096</literal> with <literal>max-message = 65535</literal> allows roughly 4096 x 64 KiB, about 256 MiB per worker, plus per-session and TLS overhead. The limits apply per realm and per worker. Lower <literal>max-sessions</literal> and/or <literal>max-message</literal> for memory-constrained deployments.</para>
-        <para><literal>eap = no</literal> is also accepted as a realm-level directive so a child realm can disable EAP inherited from its parent.</para>
+        <para><literal>eap = no</literal> is also accepted as a realm-level directive so a child realm can disable EAP inherited from its parent. A child realm of that realm can enable EAP again with <literal>eap = yes</literal>.</para>
       </section>
 
       <section>
