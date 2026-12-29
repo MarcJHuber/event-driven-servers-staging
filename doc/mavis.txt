@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: e83af5a7661362b7b9dfef22b7527b545c04b9c9 $
+   $Id: 35c0878ac792760b63dfead2d469de67c956745a $
      __________________________________________________________
 
    Table of Contents
@@ -479,14 +479,14 @@ admin:whatever:10000:10001,10002:real:/home/customers:/admin
      * expire [ Type ] = Seconds
        Specifies the caching period for requests of type Type (or
        of all requests, if no type is given). No caching will be
-       performed unless this directive is given. Valid values for
-       Type are: FTP, TACPLUS.
+       performed unless this directive is given. The only valid
+       value for Type is FTP.
        Example:
 # cache everything 100 seconds by default:
 expire = 100
 # Don't cache FTP requests:
-cache expire FTP = 0
-     * purge-outdated = Seconds
+expire FTP = 0
+     * purge period = Seconds
        Periodically, outdated entries have to be removed from the
        cache. By default, this happens every 300 seconds, but you
        may specify a different garbage collection interval.
@@ -814,7 +814,7 @@ memberof filter = /(?i)^cn=ops,dc=/
        per client IP address to Count per Seconds interval.
        Subsequent requests from the same client IP address will be
        rejected. This is disabled by default.
-     * purge-outdated = Seconds
+     * purge period = Seconds
        Periodically, the module will start a garbage collection
        run in order to remove outdated data from its internal data
        structures. This directive sets the garbage-collection
