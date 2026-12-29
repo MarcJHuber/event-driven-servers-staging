@@ -27,6 +27,14 @@ SMS_PL = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_sms.pl")
 PERL = shutil.which("perl") or "/usr/bin/perl"
 PIN = "pin4711"
 needs_proc_locks = unittest.skipUnless(os.path.exists("/proc/locks"), "no /proc/locks")
+STRACE = shutil.which("strace")
+# strace makes each chmod call of the script wait 0.5 s
+STRACE_DELAY = f'"{STRACE}" -f -qq -o /dev/null -e trace=chmod,fchmod,fchmodat -e inject=chmod,fchmod,fchmodat:delay_enter=500000 '
+
+
+def strace_works():
+    """True if STRACE_DELAY can run a program here (Yama or a sandbox can refuse ptrace)."""
+    return bool(STRACE) and subprocess.run(f"{STRACE_DELAY} true", shell=True, capture_output=True, check=False).returncode == 0
 
 
 @unittest.skipUnless(os.path.isfile(SMS_PL), "the installation has no Perl back-ends")
@@ -169,13 +177,22 @@ class SmsOneTimePassword(DaemonTestCase):
         self.assertEqual(r.status_name, "PASS", r)
 
     def lock_waiters(self, f):
-        """The number of processes that wait for the lock of the open file f (/proc/locks: "->" before such a lock).
+        """The number of processes that wait for the lock of the open file f.
 
-        Only the inode number is compared: on a Btrfs subvolume, fstat() and /proc/locks give different devices.
+        /proc/locks has "->" before such a lock, then the type, the pid and "major:minor:inode". On a Btrfs
+        subvolume the device is not the one of fstat(), so the waiter counts if it has the file open.
         """
-        ino = f":{os.fstat(f.fileno()).st_ino}"
+        st = os.fstat(f.fileno())
+        n = 0
         with open("/proc/locks") as locks:
-            return sum("->" in line and any(w.endswith(ino) for w in line.split()) for line in locks)
+            for line in locks:
+                w = line.split()
+                if "->" not in w or not w[w.index("->") + 5].endswith(f":{st.st_ino}"):
+                    continue
+                fds = f"/proc/{w[w.index('->') + 4]}/fd"
+                with contextlib.suppress(FileNotFoundError):  # the waiter can end meanwhile
+                    n += any(os.path.samestat(os.stat(os.path.join(fds, fd)), st) for fd in os.listdir(fds))
+        return n
 
     @contextlib.contextmanager
     def code_file_locked(self, start, waiters):
@@ -306,32 +323,61 @@ class SmsOneTimePassword(DaemonTestCase):
         r = self.login(code + PIN)
         self.assertEqual(r.status_name, "PASS", r)
 
-    @unittest.skipUnless(shutil.which("strace"), "no strace")
+    @unittest.skipUnless(strace_works(), "no strace, or no ptrace")
     def test_two_first_challenges_with_umask_777(self):
         """Two challenges at the same time make the code directory and the code file, with umask 0777: both pass.
 
         strace makes each chmod call wait 0.5 s: a script that sets the mode after it made the directory or the file
         shows them with mode 0000 to the other challenge meanwhile.
         """
-        self.start_sms(self.otp_dir, "umask 0777\n", f'"{shutil.which("strace")}" -f -qq -o /dev/null'
-                       " -e trace=chmod,fchmod,fchmodat -e inject=chmod,fchmod,fchmodat:delay_enter=500000 ")
+        self.start_sms(self.otp_dir, "umask 0777\n", STRACE_DELAY)
         with ThreadPoolExecutor(2) as pool:
             results = list(pool.map(lambda _: self.login("x"), range(2)))
         self.assertEqual([self.challenged(r) for r in results], [True, True], [r.prompts for r in results])
 
-    @unittest.skipUnless(shutil.which("prlimit"), "no prlimit")
-    def test_failed_write_of_the_wrong_code_count(self):
-        """The script cannot write the count of wrong codes: it removes the code, so the count cannot start again."""
-        # a file size limit of 79 bytes: the code file of the challenge fits, the count makes it 87 bytes
+    def first_code_with_a_size_limit(self):
+        """first_code() with a file size limit of 79 bytes for the script.
+
+        The code file of the challenge fits; the count of wrong codes makes it 87 bytes, so its write fails after 79.
+        """
         self.start_sms(self.otp_dir, "trap '' XFSZ\n", f'"{shutil.which("prlimit")}" --fsize=79: ')
         self.scratch_file("sendmail.sh", f'#!/bin/sh\nulimit -S -f "$(ulimit -H -f)"\ncat >> "{self.mail}"\n', mode=0o755)
         code = self.first_code()
         (name,) = self.code_files()
         self.assertEqual(os.path.getsize(os.path.join(self.otp_dir, name)), 79, "the code file of the challenge")
+        return code
+
+    @unittest.skipUnless(shutil.which("prlimit"), "no prlimit")
+    def test_failed_write_of_the_wrong_code_count(self):
+        """The script cannot write the count of wrong codes: it removes the code, so the count cannot start again."""
+        code = self.first_code_with_a_size_limit()
         r = self.login(self.wrong(code, 1) + PIN)
         self.assertEqual(r.status_name, "FAIL", r)
         r = self.login(code + PIN)
         self.assert_used(r, code, 2, "the code passed after the script could not write its count of wrong codes")
+
+    @needs_proc_locks
+    @unittest.skipUnless(shutil.which("prlimit"), "no prlimit")
+    def test_failed_write_of_the_wrong_code_count_and_failed_unlink(self):
+        """The write of the count fails after 79 bytes, and the unlink fails too: the code is gone all the same."""
+        code = self.first_code_with_a_size_limit()
+        r = self.check_with_failed_unlink(self.wrong(code, 1) + PIN)
+        self.assertEqual(r.status_name, "FAIL", r)
+        r = self.login(code + PIN)
+        self.assert_used(r, code, 2, "the code passed after a failed write of its count and a failed unlink")
+
+    @unittest.skipUnless(shutil.which("setfacl"), "no setfacl")
+    def test_default_acl_without_write(self):
+        """A default ACL of the code directory without the write bit: the code file still gets mode 0600."""
+        os.makedirs(self.otp_dir, 0o700, exist_ok=True)
+        acl = subprocess.run(["setfacl", "-d", "-m", "u::r-x,g::---,o::---", self.otp_dir], capture_output=True, check=False)
+        if acl.returncode:
+            self.skipTest(f"no default ACL here: {acl.stderr.decode().strip()}")
+        code = self.first_code()
+        (name,) = self.code_files()
+        self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(self.otp_dir, name)).st_mode), 0o600)
+        r = self.login(code + PIN)
+        self.assertEqual(r.status_name, "PASS", r)
 
     def test_code_file_that_cannot_be_opened(self):
         """A directory has the name of the code file: the challenge fails before it sends a code."""

@@ -110,6 +110,7 @@ sub open_code_file($$;$) {
 	for (1 .. 5) {
 		my $F;
 		sysopen($F, $file, O_RDWR | ($create ? O_CREAT : 0), 0600) or return undef;
+		chmod(0600, $F) if $create;	# also with a default ACL that takes the write bit
 		return $F if flock($F, LOCK_EX | ($nowait ? LOCK_NB : 0)) && (stat($F))[3];
 		close $F;
 	}
@@ -202,6 +203,7 @@ sub sms_verify($$$){
 			my $last = $ok || ++$v{tries} >= $otp_tries;
 			# the last check empties the file with the lock held: the code is gone also if unlink fails
 			my $saved = write_code_file($F, $last ? () : %v);
+			write_code_file($F) unless $saved;	# a failed write can leave a part of the record
 			unlink $file if $last || !$saved;
 			close $F;
 			return 0 if $ok && $saved;
