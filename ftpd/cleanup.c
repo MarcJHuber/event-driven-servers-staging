@@ -53,6 +53,11 @@ static void ssl_upload_unfinished(struct context *ctx)
 void cleanup_data_ssl_error(struct context *ctx, int cur)
 {
 #ifdef WITH_SSL
+    // an error or hangup during a waiting TLS shutdown: cleanup_data() would keep the connection and its events
+    if (cleanup_data_pending(ctx)) {
+	cleanup_data_pending_end(ctx);	// last: it can free ctx
+	return;
+    }
     ssl_upload_unfinished(ctx);
     if (ctx->ssl_d) {
 	SSL_free(ctx->ssl_d);
