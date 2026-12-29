@@ -14,6 +14,7 @@ import os
 import re
 import stat
 import shutil
+import subprocess
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -36,13 +37,13 @@ class SmsOneTimePassword(DaemonTestCase):
         self.mail = self.scratch_file("mail", "")
         self.start_sms(os.path.join(os.path.dirname(self.mail), "otp"))
 
-    def start_sms(self, otp_dir):
-        """A daemon with the script as the first module for the code directory otp_dir."""
+    def start_sms(self, otp_dir, setup=""):
+        """A daemon with the script as the first module for the code directory otp_dir; setup: shell lines before it."""
         self.otp_dir = otp_dir
         self.sendmail = self.scratch_file("sendmail.sh", f'#!/bin/sh\ncat >> "{self.mail}"\n', mode=0o755)
         # the stderr of the script, which MAVIS gives to syslog only
         self.stderr = os.path.join(os.path.dirname(self.mail), "stderr")
-        wrapper = self.scratch_file("sms.sh", f'#!/bin/sh\nexec "{PERL}" "{SMS_PL}" 2>>"{self.stderr}"\n', mode=0o755)
+        wrapper = self.scratch_file("sms.sh", f'#!/bin/sh\n{setup}exec "{PERL}" "{SMS_PL}" 2>>"{self.stderr}"\n', mode=0o755)
         sms = ("\tmavis module = external {\n"
                f'\t\tsetenv SMS_OTP_DIR = "{otp_dir}"\n'
                f'\t\tsetenv SENDMAIL = "{self.sendmail}"\n'
@@ -67,12 +68,14 @@ class SmsOneTimePassword(DaemonTestCase):
     def assert_used(self, r, code, n, msg):
         """r is a login with the used code: its challenge sent the n-th code, and the used code failed.
 
-        The new code is equal to the used code with a chance of 1 in 1,000,000: then the login passes, as it must.
+        The new code is equal to the used code with a chance of 1 in 1,000,000: then the login passes, as it must,
+        and the test cannot go on.
         """
         codes = self.codes()
         self.assertEqual(len(codes), n, "no new code at the challenge after the code was used")
-        if codes[-1] != code:
-            self.assertEqual(r.status_name, "FAIL", msg)
+        if codes[-1] == code:
+            self.skipTest("the new code is equal to the used code")
+        self.assertEqual(r.status_name, "FAIL", msg)
         return codes
 
     @staticmethod
@@ -224,6 +227,48 @@ class SmsOneTimePassword(DaemonTestCase):
         self.assertFalse(self.challenged(r), "a challenge after the mail program failed")
         self.assertEqual(len(self.codes()), 1, "the mail program did not get the code")
         self.assertEqual(self.code_files(), [], "a code file after the mail program failed")
+
+    def test_failed_write_of_the_code_file(self):
+        """The mail program sent the code, but the script cannot write the code file: the challenge fails, no code is kept."""
+        # a file size limit of 0 for the script (writes fail with EFBIG), not for the mail program
+        self.start_sms(self.otp_dir, "trap '' XFSZ\nulimit -S -f 0\n")
+        self.scratch_file("sendmail.sh", f'#!/bin/sh\nulimit -S -f unlimited\ncat >> "{self.mail}"\n', mode=0o755)
+        r = self.login("x")
+        self.assertEqual(r.status_name, "FAIL", r)
+        self.assertFalse(self.challenged(r), "a challenge for a code that the script did not write")
+        self.assertEqual(len(self.codes()), 1, "the mail program did not get the code")
+        self.assertEqual(self.code_files(), [], "a code file that the script did not write")
+
+    @needs_proc_locks
+    def test_challenge_waits_for_a_check_that_removes_the_code(self):
+        """A check removes the code file while a challenge waits for its lock: the challenge makes a new code file."""
+        code = self.first_code()
+        (name,) = self.code_files()
+        with self.d.connect() as c, ThreadPoolExecutor(1) as pool:
+            s = c.session()
+            with self.code_file_locked(lambda: pool.submit(s.start, user="alice", authen_type=AUTHEN_TYPE_ASCII), 1) as prompt:
+                # as a check of the right code does, with the lock held
+                os.truncate(os.path.join(self.otp_dir, name), 0)
+                os.unlink(os.path.join(self.otp_dir, name))
+            self.assertEqual(prompt.result().status_name, "GETPASS")
+            codes = self.codes()
+            self.assertEqual(len(codes), 2, "no new code at the challenge")
+            r = s.cont(codes[1] + PIN)
+        self.assertEqual(r.status_name, "PASS", f"the new code of the challenge failed (the first code was {code})")
+
+    def test_cleanup_skips_a_locked_file(self):
+        """At its end the script removes the expired code files, but not one that another process holds locked."""
+        os.makedirs(self.otp_dir, 0o700, exist_ok=True)
+        locked, free = (os.path.join(self.otp_dir, c * 64) for c in "ab")
+        for path in (locked, free):
+            with open(path, "w") as f:
+                f.write("serial=1\n")
+            os.utime(path, (time.time() - 3600,) * 2)
+        with open(locked, "r+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            subprocess.run([PERL, SMS_PL], input=b"", timeout=30, check=True, env=dict(os.environ, SMS_OTP_DIR=self.otp_dir))
+        self.assertTrue(os.path.exists(locked), "the script removed a locked code file")
+        self.assertFalse(os.path.exists(free), "the script did not remove an expired code file")
 
     def assert_refused(self):
         with open(self.stderr) as f:
