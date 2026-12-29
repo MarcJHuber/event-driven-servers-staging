@@ -17,9 +17,11 @@ void h_abor(struct context *ctx, char *arg __attribute__((unused)))
     DebugIn(DEBUG_COMMAND);
 
     if (ctx->dfn > -1) {
-	ftp_log(ctx, LOG_TRANSFER, "X");
-	if (ctx->transfer_in_progress)
+	// without a transfer, the file name and the byte count are of an earlier transfer
+	if (ctx->transfer_in_progress) {
+	    ftp_log(ctx, LOG_TRANSFER, "X");
 	    reply(ctx, MSG_426_Transfer_aborted);
+	}
 	reply(ctx, MSG_226_ABOR_successful);
     } else
 	reply(ctx, MSG_225_ABOR_successful);
