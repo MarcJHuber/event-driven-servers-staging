@@ -1994,6 +1994,16 @@ rewrite "^/tmp/test/(..)$"      "/tmp/test"
 rewrite "^/tmp/test/../.*$"     "$0"                     L
 rewrite "^/tmp/test/(..)(.*)"   "/tmp/gaga/${1}/${1}$2"  L
 rewrite "^/tmp/test123"         "$0"                     R</screen>
+      <para>For the <literal>Perm</literal> facts <literal>c</literal> and
+      <literal>m</literal> of a directory entry other than
+      <literal>.</literal>, <literal>MLSD</literal> applies the rules to the
+      listed directory (the path after the rules) and the name of the entry.
+      If the path of the listed directory is absolute, this is the path that
+      the name gets after <literal>CWD</literal> into the directory. Thus a
+      rule that matches its own result applies again to the path of the
+      entry, as it does for <literal>MLST</literal> of the name after
+      <literal>CWD</literal>. The entry <literal>.</literal> gets the facts
+      of <literal>MLST</literal> of the listed directory.</para>
     </section>
     <section>
       <title>TLS support</title>

@@ -249,7 +249,8 @@ static char *init_permtable(void)
     return permtable;
 }
 
-/* the full path of the entry name of the listed directory */
+/* the path of an entry of the listed directory: the path that the name gets after CWD into it (ctx->cwd holds the
+ * path after the rewrite rules), with the rewrite rules; NULL if it is not valid */
 static char *list_entry_path(struct context *ctx, char *name)
 {
     static char path[PATH_MAX + 1];
@@ -260,18 +261,18 @@ static char *list_entry_path(struct context *ctx, char *name)
     while (len > 1 && ctx->list_path[len - 1] == '/')
 	len--;
     if (len >= sizeof(path))
-	return "";
+	return NULL;
     memcpy(path, ctx->list_path, len);
     path[len] = 0;
     char *t = strrchr(path, '/');
     if (t && !strcmp(name, "..")) {
 	*(t == path ? t + 1 : t) = 0;
-	return path;
+	return rewritepath(ctx, path);
     }
     // a rewrite rule can give a relative path ("d", "."), which has no "/" for the parent
     if ((size_t) snprintf(path + len, sizeof(path) - len, "%s%s", (len && path[len - 1] != '/') ? "/" : "", name) >= sizeof(path) - len)
-	return "";
-    return path;
+	return NULL;
+    return rewritepath(ctx, path);
 }
 
 static char *list_one(struct context *ctx, char *filename, enum list_mode mode, char *buffer, size_t buflen)
@@ -377,7 +378,8 @@ static char *list_one(struct context *ctx, char *filename, enum list_mode mode, 
 
 	    if (S_ISDIR(st.st_mode)) {
 		if (ctx->anonymous) {
-		    if (is_incoming(ctx, mode == List_mlsd ? list_entry_path(ctx, filename) : filename, &st)) {
+		    // no upload regex: no entry path to build
+		    if (ctx->incoming && is_incoming(ctx, mode == List_mlsd ? list_entry_path(ctx, filename) : filename, &st)) {
 			*t++ = 'c';	/* file creation should succeed */
 			*t++ = 'm';	/* directory creation should succeed */
 		    }
