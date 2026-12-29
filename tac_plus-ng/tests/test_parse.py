@@ -435,7 +435,7 @@ class ErrorLine(unittest.TestCase):
                 with open(os.path.join(tmp, fname), "w") as f:
                     f.write(body.replace("$TMP", tmp))
             code, out = parse_only(os.path.join(tmp, "main.cfg"), cwd=TOP,
-                                   preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (1 << 20, 1 << 20)))
+                                   preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (768 << 10, 768 << 10)))
         self.assertEqual(code, 0, out)
 
     def test_uucp_time_with_an_empty_list_item(self):
@@ -1354,14 +1354,14 @@ class TokenAfterAnInclude(RealmBody):
                            **{"a.cfg": "rewrite /abc/ xyz\n", "b.cfg": "rewrite /def/ uvw\n"})
 
     def test_many_empty_files(self):
-        # a loop, not a recursion: each empty file of a glob took a stack frame (5000 files needed about 2 MB)
+        # a loop, not a recursion: each empty file of a glob took a stack frame (5000 files needed about 1.1 MB)
         with tempfile.TemporaryDirectory() as tmp:
             for i in range(5000):
                 open(os.path.join(tmp, "e-%04d.cfg" % i), "w").close()
             path = os.path.join(tmp, "main.cfg")
             with open(path, "w") as f:
                 f.write(self.HEAD + "\tinclude = \"%s/e-*.cfg\"\n\tuser dave { }\n}\n" % tmp)
-            code, out = parse_only(path, cwd=TOP, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (1 << 20, 1 << 20)))
+            code, out = parse_only(path, cwd=TOP, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (768 << 10, 768 << 10)))
         self.assertEqual(sanitizer_findings(out), [], out)
         self.assertEqual(code, 0, out)
 
