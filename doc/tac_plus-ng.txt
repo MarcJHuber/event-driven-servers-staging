@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: b2ee7475e4238b149d79c80d7f7cb6a8373b8fd4 $
+   $Id: 761b7001500a1f5d070310d5f7b42d903f3d4b42 $
      __________________________________________________________
 
    Table of Contents
@@ -2477,18 +2477,46 @@ id = spawnd {
        The setting of the device that the peer address selects
        applies. For a peer of no device, the setting of the realm
        applies.
+       A device with haproxy auto-detect = yes is a trusted proxy.
+       A connection from a trusted proxy can start with a header.
+       Then the source address in the header selects the device. A
+       connection without a header is a connection of the trusted
+       proxy itself. A listener with haproxy = yes takes
+       connections from trusted proxies only (see below).
 
    In spawnd listen context,
 
      * haproxy = ( yes | no )
        will tell tac_plus-ng that the connections come through a
        proxy with HAProxy protocol 2.
-       tac_plus-ng takes the source address in the header from
-       each peer of this listener. This address selects the
-       device, its key, and the device address in the logs. Make
-       sure that only the proxy can connect to this listener, for
-       example with a firewall rule or a listen address that only
-       the proxy can reach.
+       A TCP listener with this option takes connections from
+       trusted proxies only. A trusted proxy is a peer for which
+       haproxy auto-detect = yes applies (see above): the setting
+       of the device that the peer address selects in the realm of
+       the listener, or the setting of that realm for a peer of no
+       device. The source address in the header then selects the
+       device, its key, and the device address in the logs. The
+       peer of a Unix socket (a listener with path) is always a
+       trusted proxy, because it has no address for a device.
+       tac_plus-ng rejects the connection of each other peer, with
+       or without a header. The log message of the reject has the
+       address of the peer and the hint peer without haproxy
+       auto-detect = yes. A connection log has the hint in
+       ${hint}. By default, no peer is a trusted proxy.
+       Upgrade step: earlier versions took the header from each
+       peer of this listener. For each address that a proxy
+       connects from, give the device of this address the setting
+       haproxy auto-detect = yes. Use a device for the proxy
+       address only: each peer that selects a device with the
+       setting is a trusted proxy. Keep the proxy address out of
+       aggregate rules. Do not add the first device to a realm
+       without devices: then the devices of its parent realm no
+       longer apply to that realm. For the HAProxy configuration
+       below, the proxy connects from 127.0.0.1:
+device localhost {
+    address = 127.0.0.1
+    haproxy auto-detect = yes
+}
        A suitable HAProxy configuration could look similar to:
 frontend tacplus
     bind *:49
@@ -6165,7 +6193,15 @@ id = spawnd {
 }
 
    tac_plus-ng will then take the NAD IP from the HAProxy protocol
-   v2 header.
+   v2 header. The HAProxy instance of each realm must be a trusted
+   proxy, else the listener rejects its connections (see the
+   haproxy option of spawnd listen). For example, give it a device
+   next to the devices of the customer:
+realm customer1 {
+    device lb1 { address = 192.0.2.10 haproxy auto-detect = yes }
+    device nads { address = 10.1.0.0/16 key = customer1key }
+    ...
+}
 
    Otherwise, the "listen" directive can be limite to your locally
    defined VRFs:
