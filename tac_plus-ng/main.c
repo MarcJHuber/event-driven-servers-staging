@@ -203,6 +203,7 @@ static void end_plain_udp_contexts(void)
 
 struct scm_data_accept_ext {
     tac_realm *realm;
+    BISTATE(haproxy_untrusted);	// accept_control_tcp(): a peer of a "haproxy = yes" listener that is no trusted proxy
     time_t dtls_cookie_at;	// dtls_hello_check(): the time of the cookie check
     size_t vrf_len;
     char vrf[IFNAMSIZ + 1];
@@ -742,15 +743,32 @@ static int haproxy_autodetect(int s, struct scm_data_accept_ext *sd_ext)
     return (sd_ext->realm->default_host->haproxy_autodetect == TRISTATE_YES);
 }
 
+// The peer of a Unix socket (tactrace.pl, a spawnd listener with a path) has no address for a device lookup.
+static int unix_peer(int s)
+{
+    sockaddr_union peer = { 0 };
+    socklen_t peer_len = sizeof(peer);
+    return !getpeername(s, &peer.sa, &peer_len) && peer.sa.sa_family == AF_UNIX;
+}
+
+// A device with "haproxy auto-detect = yes" is a trusted proxy. A "haproxy = yes" listener takes no other peer.
+static void accept_control_tcp(int s, struct scm_data_accept_ext *sd_ext)
+{
+    int haproxy = (sd_ext->sd.flags & SCM_FLAG_HAPROXY) ? 1 : 0;
+    if ((haproxy && unix_peer(s)) || haproxy_autodetect(s, sd_ext))
+	accept_control_px(s, sd_ext);
+    else {
+	sd_ext->haproxy_untrusted = haproxy ? BISTATE_YES : BISTATE_NO;
+	accept_control_raw(s, sd_ext);
+    }
+}
+
 static void accept_control_singleprocess(int s, struct scm_data_accept *sd)
 {
     struct scm_data_accept_ext sd_ext = {.sd = *sd };
-    set_sd_realm(-1, &sd_ext);
+    set_sd_realm(s, &sd_ext);	// with the VRF of the socket, as accept_control_common() takes it
     users_inc();
-    if ((sd->flags & SCM_FLAG_HAPROXY) || haproxy_autodetect(s, &sd_ext))
-	accept_control_px(s, &sd_ext);
-    else
-	accept_control_raw(s, &sd_ext);
+    accept_control_tcp(s, &sd_ext);
 }
 
 static void free_inject_list(struct inject_buffer *b)
@@ -2246,7 +2264,8 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
     if (h) {
 	complete_host(h);
 
-	if (h->target_realm && r != h->target_realm) {
+	// a peer that is not a trusted proxy is rejected below, in the realm of the listener
+	if (h->target_realm && r != h->target_realm && !sd_ext->haproxy_untrusted) {
 	    r = h->target_realm;
 	    ctx->realm = r;
 	    rxt = lookup_hosttree(r);
@@ -2325,6 +2344,11 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
     ctx->host = h;
 
     set_ctx_info(ctx, sd_ext);
+
+    if (sd_ext->haproxy_untrusted) {
+	reject_conn(ctx, "peer without haproxy auto-detect = yes", __func__, __LINE__);
+	return;
+    }
 
     if (!h) {
 	reject_conn(ctx, "host unknown", __func__, __LINE__);
@@ -3637,10 +3661,7 @@ static void accept_control(struct context *ctx, int cur)
 	setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (char *) &one, (socklen_t) sizeof(one));
 	setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char *) &one, (socklen_t) sizeof(one));
 	set_sd_realm(s, &sd_ext);
-	if ((sd_ext.sd.flags & SCM_FLAG_HAPROXY) || haproxy_autodetect(s, &sd_ext))
-	    accept_control_px(s, &sd_ext);
-	else
-	    accept_control_raw(s, &sd_ext);
+	accept_control_tcp(s, &sd_ext);
 	return;
     default:
 	if (s > -1)

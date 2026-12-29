@@ -258,6 +258,80 @@ PLAIN = """
 """ + POLICY
 
 
+# only the device tree of the realm vrf-blue has the trusted proxy (the client in the VRF) and the device of the header
+HAPROXY_REALMS = """
+	realm vrf-blue {
+		device proxy {
+			address = 10.10.10.0/24
+			key = bluekey
+			haproxy auto-detect = yes
+		}
+		device proxied {
+			address = 10.1.2.0/24
+			key = proxiedkey
+		}
+		user alice {
+			password pap = clear bluepw
+		}
+""" + POLICY + """
+	}
+	realm tenant {
+		log connection {
+			destination = "$tmp/connection.log"
+			connection format = "$${msgid} $${peer.address} $${hint}"
+		}
+		connection log = connection
+		device tenant {
+			address = 10.10.10.0/24
+			key = tenantkey
+		}
+		device proxied {
+			address = 10.1.2.0/24
+			key = proxiedkey
+		}
+	}
+"""
+
+
+class VrfHaproxyListener(VrfTestCase):
+    """A "haproxy = yes" listener in a VRF: the realm of the VRF name decides which peer is a trusted proxy."""
+
+    SPAWND = """
+	listen { address = 10.10.10.1 port = 49 vrf = vrf-blue haproxy = yes }
+	listen { address = 10.10.10.1 port = 50 vrf = vrf-blue realm = tenant haproxy = yes }
+"""
+    CONFIG = HAPROXY_REALMS
+
+    def proxied(self, port):
+        c = tacacs.Connection((ADDRESS, port), "proxiedkey", timeout=5.0, device=VRF,
+                              proxy=tacacs.proxy_v2("10.1.2.3", "10.0.0.1", 40000, 49))
+        self.addCleanup(c.close)
+        return c
+
+    def test_trusted_proxy_of_the_realm_of_the_vrf(self):
+        c = self.proxied(49)
+        self.assertEqual(c.pap("alice", "bluepw").status_name, "PASS")
+        self.assertEqual(self.seen(c), ["tactest-in-vrf=yes", "tactest-realm=" + VRF, "tactest-vrf=" + VRF])
+
+    def test_device_of_the_realm_of_the_listener_is_no_proxy(self):
+        """The listener on port 50 has the realm tenant, where the device of the client has no "haproxy auto-detect".
+
+        The realm has a device for the address in the header too: only the check of the proxy refuses the connection.
+        """
+        try:
+            c = self.proxied(50)
+            self.assertTrue(c.closed(), "the daemon kept the connection open")
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        self.wait_log("connection", "CONN-REJECT 10.10.10.1 peer without haproxy auto-detect = yes\n")
+
+
+class VrfHaproxyListenerSingleProcess(VrfHaproxyListener):
+    """The same with "single process = yes": the worker took the default realm for the check of the proxy."""
+
+    SPAWND = VrfHaproxyListener.SPAWND + "\tsingle process = yes\n"
+
+
 class VrfListenerUnknownVrf(VrfTestCase):
     """A listener whose VRF does not exist is not bound: it does not take the clients of the default VRF.
 
@@ -533,9 +607,9 @@ class DnsServersUnknownVrf(DnsTestCase):
 
 def load_tests(loader, tests, pattern):
     """The VRF tests only in the namespace; outside it, the test that runs the selected ones there."""
-    classes = [VrfListener, VrfUdpListener, VrfListenerUnknownVrf, VrfListenerUnknownVrfAtTheStart, VrfListenerLateVrf,
-               L3mdevAccept, DnsServersVrf, DnsServersVrfChildRealm, DnsServersVrfChildRealmDevice, DnsServersVrfTwice,
-               DnsServersUnknownVrf]
+    classes = [VrfListener, VrfUdpListener, VrfHaproxyListener, VrfHaproxyListenerSingleProcess, VrfListenerUnknownVrf,
+               VrfListenerUnknownVrfAtTheStart, VrfListenerLateVrf, L3mdevAccept, DnsServersVrf,
+               DnsServersVrfChildRealm, DnsServersVrfChildRealmDevice, DnsServersVrfTwice, DnsServersUnknownVrf]
     if os.environ.get(NETNS):
         return unittest.TestSuite(loader.loadTestsFromTestCase(cls) for cls in classes)
     test = Namespace("test_vrf_tests_in_a_network_namespace")
