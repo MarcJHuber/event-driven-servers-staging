@@ -1646,7 +1646,7 @@ void parse_decls(struct sym *sym)
 	    case S_auth:
 		sym_get(sym);
 		parse(sym, S_equal);
-		ssl_auth = S_permit == parse_bool(sym);
+		ssl_auth = parse_bool(sym);
 		continue;
 	    case S_cafile:
 		sym_get(sym);
@@ -1663,7 +1663,7 @@ void parse_decls(struct sym *sym)
 	    case S_required:
 		sym_get(sym);
 		parse(sym, S_equal);
-		ssl_auth_req = S_permit == parse_bool(sym);
+		ssl_auth_req = parse_bool(sym);
 		continue;
 	    case S_depth:
 		sym_get(sym);
@@ -1679,7 +1679,7 @@ void parse_decls(struct sym *sym)
 	    case S_olddraft:
 		sym_get(sym);
 		parse(sym, S_equal);
-		ssl_old_draft = S_permit == parse_bool(sym);
+		ssl_old_draft = parse_bool(sym);
 		continue;
 	    default:
 		parse_error_expect(sym, S_certfile, S_keyfile,
