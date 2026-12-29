@@ -6261,7 +6261,7 @@ server: EAP-Success</screen>
 
       <section>
         <title>Unsupported Features</title>
-        <para>EAP-MD5, EAP-PEAP, and EAP-TTLS are not implemented, nor is RADIUS proxy or pass-through of EAP to an external server. EAP is not supported over RADIUS/1.1: a client that negotiates <literal>radius/1.1</literal> gets EAP-Failure for every EAP request, so EAP clients must use RADIUS/1.0 over RadSec. EAP-TLS 1.3 and RFC 9190 key derivation are a follow-up. EAP privacy and fast reconnect are out of scope, as are CRL and OCSP certificate revocation checks. TACACS+ has no standard EAP extension (RFC 8907 does not define one), so EAP is RADIUS-only.</para>
+        <para>EAP-PEAP and EAP-TTLS are not implemented, nor is RADIUS proxy or pass-through of EAP to an external server. EAP is not supported over RADIUS/1.1: a client that negotiates <literal>radius/1.1</literal> gets EAP-Failure for every EAP request, so EAP clients must use RADIUS/1.0 over RadSec. EAP-TLS 1.3 and RFC 9190 key derivation are a follow-up. EAP privacy and fast reconnect are out of scope, as are CRL and OCSP certificate revocation checks. TACACS+ has no standard EAP extension (RFC 8907 does not define one), so EAP is RADIUS-only.</para>
       </section>
     </section>
     <section>
