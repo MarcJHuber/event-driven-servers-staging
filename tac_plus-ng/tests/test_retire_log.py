@@ -722,6 +722,25 @@ class ExitDeadline(ExitBase):
         self.check_lines(log)
         self.assertEqual(records(log, "CONN-STOP"), records(log, "CONN-START"), log)
 
+    def test_second_destination_of_a_file_does_not_write_after_a_write_error_of_the_first(self):
+        # the first CONN-STOP write takes 10 bytes, the next one fails (ENOSPC): those 10 bytes are an unfinished record
+        d, worker = self.idle_udp_contexts(1, extra=log_config(FILE, name="connection2"), wait_written=False)
+        self.assertTrue(wait_for(lambda: len(records(self.read_log(d), "CONN-START")) == 2, 3), self.read_log(d))
+        start = self.read_log(d)
+        d.hook.arm("enospc-next-log")
+        self.stop_spawnd(d)
+        err = self.exited(d, worker, BOUND + 8)
+        self.assertFalse(os.path.exists(d.hook.path("enospc-next-log")), "the hook did not shorten a write")
+        self.assertFalse(os.path.exists(d.hook.path("enospc-log")), "the hook did not fail a write")
+        written = self.read_log(d)[len(start):]
+        self.assertEqual(len(written), 10, "a write after the unfinished record:\n" + start + written)
+        self.assertNotIn("\n", written)
+        enospc = re.escape(os.strerror(errno.ENOSPC))
+        for name in ("connection", "connection2"):
+            self.assertRegex(err, ERROR_REPORT % (name, re.escape(os.path.join(d.tmp, "connection.log")), enospc))
+        self.assertEqual(err.count(LOST), 2, err)
+        self.assertFalse(self.waited(d), "the drain waited for a destination that cannot write")
+
     @unittest.skipUnless(os.path.exists("/dev/full"), "no /dev/full")
     def test_a_blocked_report_does_not_hold_back_a_write(self):
         # the first destination fails (/dev/full); the hook holds its report until the test lets it go

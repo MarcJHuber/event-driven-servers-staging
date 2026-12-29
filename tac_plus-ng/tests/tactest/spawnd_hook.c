@@ -51,6 +51,8 @@
  *   again-log: the next write() of more than 10 bytes to a regular file named connection.log writes 10 bytes and
  *       creates "again-next"; the next write() to that file after it fails with EAGAIN, removes "again-next" and
  *       creates "again-failed"
+ *   enospc-next-log: the next write() of more than 10 bytes to a regular file named connection.log writes 10 bytes
+ *       and creates "enospc-log": the next write() to that file after it fails with ENOSPC
  *   late-seek: the hook creates it when lseek() on a regular file named connection2.log comes while
  *       "monotonic-offset" exists (after the deadline of the drain)
  *   slow-write-log: while it exists, each write() of more than 10 bytes to a regular file named connection.log or
@@ -325,6 +327,16 @@ ssize_t write(int fd, const void *buf, size_t len)
 	    ssize_t result = real_write(fd, buf, 10);
 	    int e = errno;
 	    create(write_dir, "again-next", "", 0);
+	    errno = e;
+	    return result;
+	}
+	strcpy(path, write_dir);
+	strcat(path, "/enospc-next-log");
+	if (len > 10 && !unlink(path)) {
+	    errno = caller_errno;
+	    ssize_t result = real_write(fd, buf, 10);
+	    int e = errno;
+	    create(write_dir, "enospc-log", "", 0);
 	    errno = e;
 	    return result;
 	}
