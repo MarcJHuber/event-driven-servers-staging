@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import unittest
 
-from tactest import GROUP_DB, LINUX, DaemonTestCase, run_in_namespace, run_with_group_db, system_user
+from tactest import GROUP_DB, LINUX, DaemonTestCase, run_in_namespace, run_with_group_db, sample, system_user
 from tactest.crypto import crypt
 from tactest.daemon import prefix, sanitizer_env
 
@@ -444,6 +444,17 @@ class CacheKeepsNoFailure(MavisTestCase):
         self.assertEqual(first.get("RESULT"), "ACK", first)
         self.assertEqual(second.get("RESULT"), "ACK", second)
         self.assertEqual(second.get("COMMENT"), "cached", second)
+
+
+class CacheManualExample(MavisTestCase):
+    """The cache module example of the manual."""
+
+    def test_expire_type(self):
+        """The example of the manual parses and keeps nothing."""
+        example = sample.manual_screen("mavis", "Don't cache FTP requests")
+        _, second = self.answers(CacheKeepsNoFailure.modules().replace("expire = 60", "\n" + example), loops=2)
+        self.assertEqual(second.get("RESULT"), "ACK", second)
+        self.assertNotEqual(second.get("COMMENT"), "cached", second)
 
 
 if __name__ == "__main__":

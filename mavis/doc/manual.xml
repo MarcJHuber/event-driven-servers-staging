@@ -606,17 +606,17 @@ admin:whatever:10000:10001,10002:real:/home/customers:/admin</screen>
               <para>Specifies the caching period for requests of type
               <emphasis>Type</emphasis> (or of all requests, if no type is
               given). No caching will be performed unless this directive is
-              given. Valid values for <emphasis>Type</emphasis> are:
-              <literal>FTP</literal>, <literal>TACPLUS</literal>.</para>
+              given. The only valid value for <emphasis>Type</emphasis> is
+              <literal>FTP</literal>.</para>
               <para>Example:</para>
               <screen xml:space="preserve"># cache everything 100 seconds by default:
 expire = 100
 # Don't cache FTP requests:
-cache expire FTP = 0</screen>
+expire FTP = 0</screen>
             </listitem>
             <listitem>
               <para>
-                <literal>purge-outdated =</literal>
+                <literal>purge period =</literal>
                 <emphasis>Seconds</emphasis>
               </para>
               <para>Periodically, outdated entries have to be removed from the
@@ -1035,7 +1035,7 @@ cache expire FTP = 0</screen>
             </listitem>
             <listitem>
               <para>
-                <literal>purge-outdated =</literal>
+                <literal>purge period =</literal>
                 <emphasis>Seconds</emphasis>
               </para>
               <para>Periodically, the module will start a garbage collection
