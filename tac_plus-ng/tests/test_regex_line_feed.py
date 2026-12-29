@@ -233,6 +233,69 @@ class MavisArgsLines(DaemonTestCase):
         self.assertEqual(entries[0]["custom"], ["pcre2 lines", "posix lines", None, None])
 
 
+class MavisArgsWithLineFeed(DaemonTestCase):
+    """A refused request does not go to MAVIS, and ARGS has no bytes after the NUL of an argument."""
+
+    CONFIG = Stub.module(childs=(1, 1), script="""		script in {
+			if ($$ARGS =~ "reload") set $$CUSTOM_0 = "reload"
+		}""") + """
+	user backend = mavis
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+        self.stub.set(users={"alice": {"password": "pw"}})
+
+    def test_refused_request_does_not_go_to_mavis(self):
+        before = self.stub.count(type="INFO")
+        self.assertEqual(self.connect().author("alice", ["service=shell", "cmd=show", "cmd-arg=x\nreload"]).status_name, "FAIL")
+        # the stub writes its journal before it answers, and the reply comes after the answer
+        self.assertEqual(self.stub.count(type="INFO"), before)
+        self.connect().author("alice", ["service=shell", "cmd=show", "cmd-arg=x"])
+        self.assertEqual(self.stub.count(type="INFO"), before + 1)
+
+    def test_bytes_after_a_nul_are_not_in_args(self):
+        before = self.stub.count(type="INFO")
+        self.connect().author("alice", ["service=shell", "cmd=show", "cmd-arg=version\x00\nreload"])
+        self.connect().author("alice", ["service=shell", "cmd=show", "cmd-arg=reload"])
+        entries = self.stub.requests(type="INFO")[before:]
+        self.assertEqual([e["custom"][0] for e in entries], [None, "reload"], entries)
+
+
+class PosixDotWithLineFeed(DaemonTestCase):
+    """In a POSIX REGEX, . and a bracket expression match a line feed; [^\\n] does not."""
+
+    CONFIG = """
+	user dot { password login = clear pw }
+	user bracket { password login = clear pw }
+	user notlf { password login = clear pw }
+	profile lf {
+		script {
+			if (service == shell) {
+				if (user == dot) { if (port =~ "^a.b$$") permit }
+				if (user == bracket) { if (port =~ "^a[^,]b$$") permit }
+				if (user == notlf) { if (port =~ "^a[^\\n]b$$") permit }
+			}
+			deny
+		}
+	}
+	ruleset {
+		rule { script { profile = lf permit } }
+	}
+"""
+
+    def statuses(self, port):
+        c = self.connect()
+        return {user: c.author(user, ["service=shell", "cmd="], port=port).status_name for user in ("dot", "bracket", "notlf")}
+
+    def test_port_with_a_line_feed(self):
+        self.assertEqual(self.statuses("a\nb"), {"dot": "PASS_ADD", "bracket": "PASS_ADD", "notlf": "FAIL"})
+
+    def test_port_without_line_feed(self):
+        self.assertEqual(self.statuses("axb"), {"dot": "PASS_ADD", "bracket": "PASS_ADD", "notlf": "PASS_ADD"})
+
+
 class GroupsFilterLastNewline(DaemonTestCase):
     """A PCRE2 groups module filter with $ does not match before a last newline character.
 

@@ -2539,6 +2539,37 @@ class CommandWithLineFeed(TacPlusTestCase):
         self.assertEqual(self.statuses("tty1"), self.ALL_FAIL)
 
 
+class ClientRegexWithLineFeed(TacPlusTestCase):
+    """tac_plus: a client regex applies to the full NAC address; with a line feed, the result is that of an address that does not match."""
+
+    CONFIG = """
+	user = posix {
+		pap = clear pw
+		client regex = deny "^console$$"
+		client regex = permit "."
+	}
+	user = pcre2 {
+		pap = clear pw
+		client regex = deny /^console$$/
+		client regex = permit /./
+	}
+"""
+
+    def statuses(self, rem_addr):
+        return {user: self.connect().pap(user, "pw", rem_addr=rem_addr).status_name for user in ("posix", "pcre2")}
+
+    def test_second_line(self):
+        self.assertEqual(self.statuses("tty1\nconsole"), self.statuses("tty1"))
+
+    def test_last_line_feed(self):
+        self.assertEqual(self.statuses("console\n"), self.statuses("tty1"))
+
+    def test_the_regex_decides(self):
+        console, tty1 = self.statuses("console"), self.statuses("tty1")
+        for user in console:
+            self.assertNotEqual(console[user], tty1[user], user)
+
+
 class RewriteWithLineFeed(TacPlusTestCase):
     """tac_plus: a rewrite regex with ^ and $ does not match one line of a user name with a line feed."""
 
