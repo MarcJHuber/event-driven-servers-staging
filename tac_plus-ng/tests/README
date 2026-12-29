@@ -178,9 +178,22 @@ test. A new test file goes into a shard without a change to the table.
 Use "--program tac_plus" or "--program tac_plus-ng" to leave out the
 tests of the other daemon. A test belongs to the daemon in the PROGRAM
 attribute of its class (DaemonTestCase) or of the test itself. Mark a
-test that starts the other daemon with @tactest.program("tac_plus");
-start_daemon() stops an unmarked test. Tests without a PROGRAM (the
-harness, the build, tactester) run in both selections. For a pull
+test that starts the other daemon with @tactest.program("tac_plus").
+A test that starts a daemon other than its PROGRAM fails. The check
+sees each process that the test process, or a Python process of the
+test that imports tactest (a namespace runner), starts from Python with
+a path to the daemon as its executable: start_daemon(), a Daemon,
+parse_only(), subprocess, os.posix_spawn(), os.exec*(). It does not see
+a daemon that the PATH search finds for a name, that a shell or another
+program starts, or that starts after the test ended. A Python process
+of the test must keep TACTEST_STARTS in its environment. The
+setup and teardown use the PROGRAM of the class, because they start and
+stop the class daemon; a namespace runner starts the class daemon in
+the test, so the test can also start the daemon of its class. The runs
+of features() ("-v" and the "-P" probe for TLS PSK) are not starts.
+Tests without a PROGRAM (the build, most tactester and harness tests) run
+in both selections and can start both daemons; set PROGRAM = None on a
+test method of a daemon class that starts both. For a pull
 request, the CI jobs get the value from program_of_change.py: only
 tac_plus files (or test_tac_plus.py) changed gives tac_plus, only tac_plus-ng files outside
 tests/ gives tac_plus-ng, each other change gives all.
