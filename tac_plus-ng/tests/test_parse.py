@@ -43,6 +43,7 @@ import glob
 import os
 import pty
 import re
+import resource
 import select
 import subprocess
 import sys
@@ -1353,8 +1354,16 @@ class TokenAfterAnInclude(RealmBody):
                            **{"a.cfg": "rewrite /abc/ xyz\n", "b.cfg": "rewrite /def/ uvw\n"})
 
     def test_many_empty_files(self):
-        # a loop, not a recursion: each empty file of a glob took a stack frame
-        self.assert_parses("\tinclude = \"$TMP/e-*.cfg\"\n\tuser dave { }\n", **{"e-%05d.cfg" % i: "" for i in range(50000)})
+        # a loop, not a recursion: each empty file of a glob took a stack frame (5000 files needed about 2 MB)
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(5000):
+                open(os.path.join(tmp, "e-%04d.cfg" % i), "w").close()
+            path = os.path.join(tmp, "main.cfg")
+            with open(path, "w") as f:
+                f.write(self.HEAD + "\tinclude = \"%s/e-*.cfg\"\n\tuser dave { }\n}\n" % tmp)
+            code, out = parse_only(path, cwd=TOP, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (1 << 20, 1 << 20)))
+        self.assertEqual(sanitizer_findings(out), [], out)
+        self.assertEqual(code, 0, out)
 
     def test_glob_error(self):
         # glob() fails for the missing directory; the include reports it, and the parse goes on with "user"
