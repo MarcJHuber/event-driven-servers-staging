@@ -144,7 +144,7 @@ void cleanup_data_pending_end(struct context *ctx __attribute__((unused)))
 }
 
 /* the TLS shutdown of the session end waits for the socket */
-int cleanup_control_pending(struct context *ctx)
+int cleanup_control_pending(struct context *ctx __attribute__((unused)))
 {
 #ifdef WITH_SSL
     return ctx->cfn > -1 && io_get_cb_i(ctx->io, ctx->cfn) == (void *) ssl_cleanup_control;

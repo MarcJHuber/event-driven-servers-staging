@@ -55,7 +55,7 @@ void buffer2file(struct context *ctx, int cur __attribute__((unused)))
 	}
 	ctx->bytecount += len;
     }
-    if (ctx->dfn < 0) {		/* socket is closed */
+    if (ctx->dfn < 0 || cleanup_data_pending(ctx)) {	// the data connection is closed, or its TLS shutdown waits
 	if (ctx->cfn < 0) {	/* control connection not available */
 	    ftp_log(ctx, LOG_TRANSFER, "I");
 	    cleanup_file(ctx, ctx->ffn);
