@@ -11,6 +11,16 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
+/* close the file, then the data connection; with ctx->dfn closed, cleanup_file() can free ctx */
+static void end_upload(struct context *ctx)
+{
+    int dfn = ctx->dfn;
+
+    cleanup_file(ctx, ctx->ffn);
+    if (dfn > -1)
+	cleanup_data(ctx, dfn);
+}
+
 void buffer2file(struct context *ctx, int cur __attribute__((unused)))
 {
     ssize_t l = 0, len = 0;
@@ -37,8 +47,7 @@ void buffer2file(struct context *ctx, int cur __attribute__((unused)))
 	    logmsg("%s: quota limit reached", ctx->user);
 
 	    ftp_log(ctx, LOG_TRANSFER, "i");
-	    cleanup_file(ctx, ctx->ffn);
-	    cleanup_data(ctx, ctx->dfn);
+	    end_upload(ctx);
 	    Debug((DEBUG_PROC, "- %s: quota exceeded\n", __func__));
 	    return;
 	}
@@ -47,8 +56,7 @@ void buffer2file(struct context *ctx, int cur __attribute__((unused)))
 		reply(ctx, MSG_451_Transfer_incomplete);
 
 		ftp_log(ctx, LOG_TRANSFER, "i");
-		cleanup_file(ctx, ctx->ffn);
-		cleanup_data(ctx, ctx->dfn);
+		end_upload(ctx);
 	    }
 	    Debug((DEBUG_BUFFER, "- %s FAILURE transfer incomplete\n", __func__));
 	    return;
