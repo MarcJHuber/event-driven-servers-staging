@@ -1577,6 +1577,8 @@ class ResolvedGroupNameWithBackslash(unittest.TestCase):
     name.
     """
 
+    PROGRAM = "tac_plus"    # for run-tests --program: the class runs tac_plus only
+
     def test_member(self):
         run_with_group_db(self, "ops\\team:x:%d:\n" % BACKSLASH_GID, "test_tac_plus.ResolvedGroupNameInNamespace")
 

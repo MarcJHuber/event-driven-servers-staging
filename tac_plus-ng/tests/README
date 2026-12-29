@@ -175,6 +175,16 @@ test. A new test file goes into a shard without a change to the table.
 
     tac_plus-ng/tests/run-tests --shard 1/2     # the first of 2 shards
 
+Use "--program tac_plus" or "--program tac_plus-ng" to leave out the
+tests of the other daemon. A test belongs to the daemon in the PROGRAM
+attribute of its class (DaemonTestCase) or of the test itself. Mark a
+test that starts the other daemon with @tactest.program("tac_plus");
+start_daemon() stops an unmarked test. Tests without a PROGRAM (the
+harness, the build, tactester) run in both selections. For a pull
+request, the CI jobs get the value from program_of_change.py: only
+tac_plus files (or test_tac_plus.py) changed gives tac_plus, only tac_plus-ng files outside
+tests/ gives tac_plus-ng, each other change gives all.
+
 The PAM and VRF tests each run the selected cases as one group in their
 namespace. Use -k to select an individual case in either group.
 

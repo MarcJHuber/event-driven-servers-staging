@@ -43,7 +43,7 @@ import urllib.parse
 from typing import ClassVar
 
 from tactest import (LINUX, DaemonTestCase, Stub, concurrently, config, cpu_bound_connection, ipv6_available, portspace,
-                     prefix, tls)
+                     prefix, program, tls)
 from tactest.daemon import CPU_BUDGET, candidate_ports, cpu_seconds, features, free_port, sanitizer_env, sanitizers
 from test_tac_plus import MAVIS_BACKEND, TAC_PLUS
 
@@ -3236,6 +3236,7 @@ class LdapMt(LdapPasswordStateTests, SameServerPasswordChangeTests, LdapComplete
         return super().start(ldif, policy, tls, starttls, **env)
 
     @unittest.skipUnless(TAC_PLUS, "no tac_plus in the installation under test")
+    @program("tac_plus")
     def test_legacy_password_change_with_an_expired_ldap_password(self):
         slapd = self.slapd()
         env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"}  # slapd without TLS, as in start()

@@ -98,11 +98,17 @@ jobs:
       TACTEST_TIMEOUT: 2400
     steps:
       # apk has no retry option: try 3 times, 10 s apart
-      - run: for i in 1 2 3; do apk add --no-cache gcc musl-dev make perl openssl-dev pcre2-dev linux-headers python3 openssl linux-pam-dev openldap-dev radcli-dev c-ares-dev openldap openldap-back-mdb perl-ldap perl-io-socket-ssl perl-authen-radius py3-ldap3 py3-pytest-xdist && break; [ $i = 3 ] && exit 1; sleep 10; done
+      # git: without it actions/checkout downloads the files only, with no commits for program_of_change.py
+      - run: for i in 1 2 3; do apk add --no-cache gcc musl-dev make perl openssl-dev pcre2-dev linux-headers python3 openssl linux-pam-dev openldap-dev radcli-dev c-ares-dev openldap openldap-back-mdb perl-ldap perl-io-socket-ssl perl-authen-radius py3-ldap3 py3-pytest-xdist git && break; [ $i = 3 ] && exit 1; sleep 10; done
       - uses: actions/checkout@v7
+        with:
+          # the merge commit and its first parent, for program_of_change.py
+          fetch-depth: 2
+      # the tests of one daemon only, for a pull request that changes only its files (see tac_plus-ng/tests/README)
+      - run: p=$(python3 tac_plus-ng/tests/program_of_change.py); echo "TESTS_PROGRAM=$p" | tee -a "$GITHUB_ENV"
       # test_vrf.py skips: the container cannot make namespaces; the Ubuntu jobs run it
       # no Docker in this container: test_ldapmavis_ad.py skips (no TACTEST_SAMBA_DC)
-      - run: tac_plus-ng/tests/run-tests --shard ${{ matrix.shard }}/2
+      - run: tac_plus-ng/tests/run-tests --shard ${{ matrix.shard }}/2 --program "$TESTS_PROGRAM"
       # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
       - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/radmavis-mt build/*/tests-prefix/sbin/radmavis build/*/tests-prefix/sbin/tac_plus
       - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -MAuthen::Radius -e 1 && /usr/bin/python3 -c 'import ldap3'
@@ -130,6 +136,11 @@ jobs:
       # test_vrf.py: a VRF device in an unprivileged user namespace; test_pammavis.py: a user namespace
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 && sudo modprobe vrf
       - uses: actions/checkout@v7
+        with:
+          # the merge commit and its first parent, for program_of_change.py
+          fetch-depth: 2
+      # the tests of one daemon only, for a pull request that changes only its files (see tac_plus-ng/tests/README)
+      - run: p=$(python3 tac_plus-ng/tests/program_of_change.py); echo "TESTS_PROGRAM=$p" | tee -a "$GITHUB_ENV"
       # the second local IPv6 address of the tests (test_radius.PapOverIpv6)
       - run: sudo sh tac_plus-ng/tests/loopback-aliases
       # the Samba AD DC of test_ldapmavis_ad.py builds and provisions in the background; "wait for the DC" reads the result
@@ -142,7 +153,7 @@ jobs:
       # with TACTEST_SAMBA_* in the environment, the AD tests cannot skip
       - name: wait for the DC
         run: until [ -f build/samba-dc.rc ]; do sleep 1; done; cat build/samba-dc.log; [ "$(cat build/samba-dc.rc)" = 0 ] && cat build/samba-dc.env >> "$GITHUB_ENV"
-      - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests
+      - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests --program "$TESTS_PROGRAM"
       # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
       - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/radmavis-mt build/*/tests-prefix/sbin/radmavis build/*/tests-prefix/sbin/tac_plus
       - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -MAuthen::Radius -e 1 && /usr/bin/python3 -c 'import ldap3'
@@ -176,6 +187,11 @@ jobs:
       # test_vrf.py: a VRF device in an unprivileged user namespace; test_pammavis.py: a user namespace
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 && sudo modprobe vrf
       - uses: actions/checkout@v7
+        with:
+          # the merge commit and its first parent, for program_of_change.py
+          fetch-depth: 2
+      # the tests of one daemon only, for a pull request that changes only its files (see tac_plus-ng/tests/README)
+      - run: p=$(python3 tac_plus-ng/tests/program_of_change.py); echo "TESTS_PROGRAM=$p" | tee -a "$GITHUB_ENV"
       # the Samba AD DC of test_ldapmavis_ad.py builds and provisions in the background; "wait for the DC" reads the result
       # timeout: the one deadline for the image build and the LDAPS probe, so the wait step has no deadline of its own
       - run: mkdir -p build && (set +e; timeout -k 10 480 tac_plus-ng/tests/samba-dc/start > build/samba-dc.env; echo $? > build/samba-dc.rc.tmp; mv build/samba-dc.rc.tmp build/samba-dc.rc) > build/samba-dc.log 2>&1 < /dev/null &
@@ -232,7 +248,7 @@ jobs:
       # with TACTEST_SAMBA_* in the environment, the AD tests cannot skip
       - name: wait for the DC
         run: until [ -f build/samba-dc.rc ]; do sleep 1; done; cat build/samba-dc.log; [ "$(cat build/samba-dc.rc)" = 0 ] && cat build/samba-dc.env >> "$GITHUB_ENV"
-      - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests
+      - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests --program "$TESTS_PROGRAM"
       # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
       - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/radmavis-mt build/*/tests-prefix/sbin/radmavis build/*/tests-prefix/sbin/tac_plus
       - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -MAuthen::Radius -e 1 && /usr/bin/python3 -c 'import ldap3'
@@ -303,6 +319,11 @@ jobs:
         -fsanitize-ignorelist=${{ github.workspace }}/tac_plus-ng/tests/sanitizer-ignorelist.txt
     steps:
       - uses: actions/checkout@v7
+        with:
+          # the merge commit and its first parent, for program_of_change.py
+          fetch-depth: 2
+      # the tests of one daemon only, for a pull request that changes only its files (see tac_plus-ng/tests/README)
+      - run: p=$(python3 tac_plus-ng/tests/program_of_change.py); echo "TESTS_PROGRAM=$p" | tee -a "$GITHUB_ENV"
       # the Samba AD DC of test_ldapmavis_ad.py builds and provisions in the background; "wait for the DC" reads the result
       # timeout: the one deadline for the image build and the LDAPS probe, so the wait step has no deadline of its own
       - run: mkdir -p build && (set +e; timeout -k 10 480 tac_plus-ng/tests/samba-dc/start > build/samba-dc.env; echo $? > build/samba-dc.rc.tmp; mv build/samba-dc.rc.tmp build/samba-dc.rc) > build/samba-dc.log 2>&1 < /dev/null &
@@ -318,7 +339,7 @@ jobs:
       # with TACTEST_SAMBA_* in the environment, the AD tests cannot skip
       - name: wait for the DC
         run: until [ -f build/samba-dc.rc ]; do sleep 1; done; cat build/samba-dc.log; [ "$(cat build/samba-dc.rc)" = 0 ] && cat build/samba-dc.env >> "$GITHUB_ENV"
-      - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests
+      - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests --program "$TESTS_PROGRAM"
       # the TLS tests skip in a build without OpenSSL, the DTLS tests also if s_client has no DTLS
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /OpenSSL
       - run: test -x build/*/tests-prefix/sbin/tactester
@@ -351,6 +372,11 @@ jobs:
       # test_vrf.py: a VRF device in an unprivileged user namespace; test_pammavis.py: a user namespace
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 && sudo modprobe vrf
       - uses: actions/checkout@v7
+        with:
+          # the merge commit and its first parent, for program_of_change.py
+          fetch-depth: 2
+      # the tests of one daemon only, for a pull request that changes only its files (see tac_plus-ng/tests/README)
+      - run: p=$(python3 tac_plus-ng/tests/program_of_change.py); echo "TESTS_PROGRAM=$p" | tee -a "$GITHUB_ENV"
       # the Samba AD DC of test_ldapmavis_ad.py builds and provisions in the background; "wait for the DC" reads the result
       # timeout: the one deadline for the image build and the LDAPS probe, so the wait step has no deadline of its own
       - run: mkdir -p build && (set +e; timeout -k 10 480 tac_plus-ng/tests/samba-dc/start > build/samba-dc.env; echo $? > build/samba-dc.rc.tmp; mv build/samba-dc.rc.tmp build/samba-dc.rc) > build/samba-dc.log 2>&1 < /dev/null &
@@ -362,7 +388,7 @@ jobs:
       # with TACTEST_SAMBA_* in the environment, the AD tests cannot skip
       - name: wait for the DC
         run: until [ -f build/samba-dc.rc ]; do sleep 1; done; cat build/samba-dc.log; [ "$(cat build/samba-dc.rc)" = 0 ] && cat build/samba-dc.env >> "$GITHUB_ENV"
-      - run: tac_plus-ng/tests/run-tests
+      - run: tac_plus-ng/tests/run-tests --program "$TESTS_PROGRAM"
         env:
           CC: ${{ matrix.cc }}
           TACTEST_CONFIGURE: --debug --minimum

@@ -1,4 +1,4 @@
-"""Send the selected PAM and VRF cases to their namespace runners; split the run into shards; report the port space."""
+"""Send the selected PAM and VRF cases to their namespace runners; select by program and shard; report the port space."""
 
 import re
 
@@ -17,6 +17,8 @@ SHARD = pytest.StashKey()     # (K - 1, N) of --shard, or None
 
 def pytest_addoption(parser):
     parser.addoption("--shard", metavar="K/N", help="run only shard K of N; each test file goes to one shard")
+    parser.addoption("--program", choices=("all", "tac_plus", "tac_plus-ng"), default="all",
+                     help="leave out the tests of the other daemon (PROGRAM of the test or class); tests without one stay")
 
 
 def pytest_configure(config):
@@ -39,6 +41,19 @@ def shard_of_files(counts, shards):
         result[path] = k
         load[k] += weight[path]
     return result
+
+
+def program_of(item):
+    """The PROGRAM of the test or else of its class (DaemonTestCase); None for a test that does not set one."""
+    return getattr(item.obj, "PROGRAM", None) or getattr(getattr(item, "cls", None), "PROGRAM", None)
+
+
+def keep_program(config, items):
+    program = config.getoption("program")
+    if program == "all":
+        return
+    config.hook.pytest_deselected(items=[item for item in items if program_of(item) not in (None, program)])
+    items[:] = [item for item in items if program_of(item) in (None, program)]
 
 
 def keep_shard(config, items):
@@ -116,4 +131,5 @@ def pytest_collection_modifyitems(config, items):
     for runner, patterns in selected.items():
         runner.patterns = patterns
         items.append(wrappers[runner])
+    keep_program(config, items)
     keep_shard(config, items)
