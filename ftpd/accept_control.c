@@ -38,8 +38,8 @@ void print_banner(struct context *ctx)
 /* reply 421, then end the session when the output is sent */
 void logout_421(struct context *ctx)
 {
-    // a waiting PASV listener would keep the session, as in h_quit()
-    if (ctx->dfn > -1 && io_get_cb_i(ctx->io, ctx->dfn) == (void *) accept_data)
+    // a PASV listener or a data connection without a transfer (ESTA, ESTP) would keep the session
+    if (ctx->dfn > -1 && (!ctx->transfer_in_progress || io_get_cb_i(ctx->io, ctx->dfn) == (void *) accept_data))
 	cleanup_data(ctx, ctx->dfn);
     io_set_cb_o(ctx->io, ctx->cfn, (void *) control2socket);
     io_clr_cb_i(ctx->io, ctx->cfn);
