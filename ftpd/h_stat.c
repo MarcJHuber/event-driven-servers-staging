@@ -40,7 +40,7 @@ void h_stat(struct context *ctx, char *arg)
 	reply(ctx, MSG_211_Server_status);
 	replyf(ctx, MSG_Transfer_type, ctx->use_ascii ? "ASCII" : "BINARY");
 #ifdef WITH_ZLIB
-	replyf(ctx, MSG_Transfer_mode, ctx->mode == 'Z' ? "DEFLATE" : "STREAM");
+	replyf(ctx, MSG_Transfer_mode, ctx->mode == 'z' ? "DEFLATE" : "STREAM");
 #endif
 
 #ifdef WITH_SSL
