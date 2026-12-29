@@ -48,6 +48,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from . import config, portspace, radius
@@ -102,6 +103,71 @@ def binary(program="tac_plus-ng"):
     if not os.access(path, os.X_OK):
         raise DaemonError("%s not found; run tac_plus-ng/tests/run-tests or set TACTEST_PREFIX" % path)
     return path
+
+
+# the daemons of run-tests --program; conftest.py gives each phase of a test a file of the daemons that it starts
+PROGRAMS = ("tac_plus", "tac_plus-ng")
+STARTS = "TACTEST_STARTS"       # the file, for the Python processes that the test starts
+_starts = os.environ.get(STARTS)    # the file, for this process: a test can change os.environ
+_probe = threading.local()      # set while features() runs a daemon only to read its build options
+
+
+def record_starts(path):
+    """From now on, write the daemons that a process start runs to path; None: stop."""
+    global _starts
+    _starts = path
+    if path is None:
+        os.environ.pop(STARTS, None)
+    else:
+        os.environ[STARTS] = path
+
+
+def program_name(path):
+    """The one of PROGRAMS that the executable file path is: the last such name on its chain of links; or None."""
+    names = [os.path.basename(path)]
+    try:
+        for _ in range(40):
+            if not os.path.islink(path):
+                break
+            path = os.path.join(os.path.dirname(path), os.readlink(path))
+            names.append(os.path.basename(path))
+        names.append(os.path.basename(os.path.realpath(path)))
+    except OSError:     # the start can still work, e.g. relative to a removed working directory
+        pass
+    found = [name for name in names if name in PROGRAMS]
+    return found[-1] if found else None
+
+
+def program_of_executable(executable, cwd):
+    """The one of PROGRAMS that a process start runs by a path, or None; the tests do not start a daemon by its name."""
+    if isinstance(executable, int):     # os.execve() of a file descriptor
+        executable = f"/proc/self/fd/{executable}"
+    executable = os.fsdecode(executable)
+    if os.sep not in executable:
+        return None
+    if cwd is not None:
+        executable = os.path.join(os.fsdecode(cwd), executable)
+    if not (os.path.isfile(executable) and os.access(executable, os.X_OK)):
+        return None
+    return program_name(executable)
+
+
+def record_start(event, args):
+    """Audit hook: write the daemon that a new process runs to the file of record_starts()."""
+    if not _starts or getattr(_probe, "active", False):
+        return
+    if event == "subprocess.Popen":     # executable, args, cwd, env
+        program = program_of_executable(args[0], args[2])
+    elif event in ("os.exec", "os.posix_spawn"):    # path, argv, env; os.execvp() gives each path of its search
+        program = program_of_executable(args[0], None)
+    else:
+        return
+    if program is not None:
+        with open(_starts, "a") as f:
+            f.write(program + "\n")
+
+
+sys.addaudithook(record_start)
 
 
 SUPPRESSIONS = os.path.join(TESTS, "ubsan.supp")
@@ -317,11 +383,15 @@ def features(program="tac_plus-ng"):
     """
     path = binary(program)
     if path not in _features:
-        out = subprocess.run([path, "-v"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             env=sanitizer_env()).stdout.decode("utf-8", "replace")
-        found = features_from_output(out)
-        if program == "tac_plus-ng" and "openssl" in found and _psk_probe():
-            found.add("psk")
+        _probe.active = True
+        try:
+            out = subprocess.run([path, "-v"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 env=sanitizer_env()).stdout.decode("utf-8", "replace")
+            found = features_from_output(out)
+            if program == "tac_plus-ng" and "openssl" in found and _psk_probe():
+                found.add("psk")
+        finally:
+            _probe.active = False
         _features[path] = found
     return _features[path]
 

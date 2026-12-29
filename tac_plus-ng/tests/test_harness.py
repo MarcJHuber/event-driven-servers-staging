@@ -49,10 +49,12 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
 from unittest import mock
+from xml.etree import ElementTree
 
 import program_of_change
 import tactest
@@ -1941,25 +1943,432 @@ class ProgramSelection(RunTestsCollection, unittest.TestCase):
         shards = [self.nodes("--program", "tac_plus-ng", "--shard", f"{k}/2") for k in (1, 2)]
         self.assertEqual(sorted(shards[0] + shards[1]), sorted(ng))
 
-    def test_a_test_that_starts_the_other_daemon_needs_a_mark(self):
-        cases = """\
-from tactest import DaemonTestCase, config
 
-class Unmarked(DaemonTestCase):
+# each way of the tests to start a daemon, unmarked (test_<way>) and marked (test_<way>_marked)
+PROGRAM_GUARD_CASES = r"""
+import os
+import subprocess
+import sys
+import threading
+import unittest
+from unittest import mock
+
+import tactest
+from tactest import DaemonTestCase, config, daemon, program
+from tactest.daemon import Daemon, binary, features, parse_only, prefix, sanitizer_env
+
+TAC_PLUS = dict(program="tac_plus", template=config.TAC_PLUS)
+
+
+def version(path):
+    p = subprocess.run([path, "-v"], env=sanitizer_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+    return p.returncode
+
+
+class Ways:
+    def start_daemon_(self):
+        self.start_daemon("", **TAC_PLUS)
+
+    def daemon_start(self):
+        d = Daemon("", name=self.id().split(".")[-1], **TAC_PLUS)
+        self._scratch.append(d)
+        self.addCleanup(d.stop, remove=False)
+        d.start()
+
+    def parse_only_(self):
+        code, out = parse_only(self.scratch_file("tac_plus.cfg", config.render(config.TAC_PLUS)), program="tac_plus")
+        self.assertEqual(code, 0, out)
+
+    def built_path(self):
+        self.assertEqual(version(os.path.join(prefix(), "sbin", "tac_plus")), 0)
+
+    def python_child(self, start):  # a Python process of the test that imports tactest and clears its environment
+        script = ("import os, subprocess\nfrom tactest.daemon import binary, sanitizer_env\n"
+                  "path, env = binary('tac_plus'), sanitizer_env()\nos.environ.clear()\n" + start)
+        p = subprocess.run([sys.executable, "-c", script], cwd=os.path.dirname(os.path.dirname(tactest.__file__)),
+                           capture_output=True, text=True, check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def child_with_a_cleared_environment(self):
+        self.python_child("subprocess.run([path, '-v'], env=env, capture_output=True, check=True)\n")
+
+    def exec_of_a_descriptor(self):
+        self.python_child("os.dup2(os.open(os.devnull, os.O_WRONLY), 1)\n"
+                          "os.execve(os.open(path, os.O_RDONLY), ['tac_plus', '-v'], env)\n")
+
+    def link_of_another_name(self):
+        link = os.path.join(os.path.dirname(self.scratch_file("x", "")), "alias")
+        os.symlink(binary("tac_plus"), link)
+        self.assertEqual(version(link), 0)
+
+    def posix_spawn(self):
+        pid = os.posix_spawn(binary("tac_plus"), [binary("tac_plus"), "-v"], sanitizer_env(),
+                             file_actions=[(os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0)])
+        self.assertEqual(os.waitpid(pid, 0)[1], 0)
+
+    def thread(self):
+        errors = []
+
+        def run():
+            try:
+                self.parse_only_()
+            except Exception as e:
+                errors.append(e)
+        t = threading.Thread(target=run)
+        t.start()
+        t.join()
+        self.assertEqual(errors, [])
+
+    def namespace(self):
+        if tactest.run_in_pid_namespace(self):
+            return
+        self.parse_only_()
+
+    def skip_after_the_start(self):
+        self.parse_only_()
+        self.skipTest("after the start")
+
+    def cleared_environment(self):
+        path, env = binary("tac_plus"), sanitizer_env()
+        with mock.patch.dict(os.environ, clear=True):
+            p = subprocess.run([path, "-v"], env=env, capture_output=True, check=False)
+        self.assertEqual(p.returncode, 0)
+
+
+class Starts(DaemonTestCase, Ways):
     CONFIG = None
 
-    def test_tac_plus(self):
-        self.start_daemon("", program="tac_plus", template=config.TAC_PLUS)
+
+for way in ("start_daemon_", "daemon_start", "parse_only_", "built_path", "link_of_another_name",
+            "posix_spawn", "thread", "namespace", "skip_after_the_start", "cleared_environment",
+            "child_with_a_cleared_environment", "exec_of_a_descriptor"):
+    name = "test_" + way.rstrip("_")
+    setattr(Starts, name, lambda self, way=way: getattr(self, way)())
+    setattr(Starts, name + "_marked", program("tac_plus")(lambda self, way=way: getattr(self, way)()))
+
+
+class ClassSetup(DaemonTestCase):
+    CONFIG = None
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        version(binary("tac_plus"))
+
+    @program("tac_plus")    # the setup of the class daemon uses the PROGRAM of the class, not of the test
+    def test_class(self):
+        pass
+
+
+class ClassSetupMarked(ClassSetup):
+    PROGRAM = "tac_plus"
+
+
+class ClassSetupOfBoth(DaemonTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        version(binary("tac_plus"))
+
+    def test_class(self):
+        pass
+
+
+class ClassSetupOfBothWithoutProgram(DaemonTestCase):
+    PROGRAM = None
+    CONFIG = None
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        for program in ("tac_plus", "tac_plus-ng"):
+            version(binary(program))
+
+    def test_class(self):
+        pass
+
+
+class ClassTeardown(DaemonTestCase):
+    CONFIG = None
+
+    @classmethod
+    def tearDownClass(cls):
+        version(binary("tac_plus"))
+        super().tearDownClass()
+
+    @program("tac_plus")
+    def test_class(self):
+        pass
+
+
+class ClassTeardownMarked(ClassTeardown):
+    PROGRAM = "tac_plus"
+
+
+class MarkedTestOfAClassDaemon(DaemonTestCase):
+    @program("tac_plus")
+    def test_marked(self):
+        self.assertIsNone(self.daemon.proc.poll())
+        self.start_daemon("", **TAC_PLUS)
+
+
+class MarkWithoutAClassProgram(unittest.TestCase):
+    @program("tac_plus-ng")
+    def test_marked(self):
+        self.assertEqual(version(binary("tac_plus")), 0)
+
+
+class MarkedInANamespace(DaemonTestCase):
+    @program("tac_plus")
+    def test_marked(self):
+        if tactest.run_in_pid_namespace(self):
+            return
+        self.start_daemon("", **TAC_PLUS)
+
+
+class Both(DaemonTestCase):
+    CONFIG = None
+
+    def test_both(self):
+        self.start_daemon("")
+        self.start_daemon("", **TAC_PLUS)
+
+
+class BothWithoutProgram(DaemonTestCase):
+    CONFIG = None
+
+    def test_both(self):
+        self.start_daemon("")
+        self.start_daemon("", **TAC_PLUS)
+
+    test_both.PROGRAM = None
+
+
+class SubTests(unittest.TestCase):
+    PROGRAM = "tac_plus-ng"
+
+    def test_start_in_the_first_subtest(self):
+        for i in range(2):
+            with self.subTest(i=i):
+                if i == 0:
+                    version(binary("tac_plus"))
+
+
+class NoStartInATestOfTacPlus(unittest.TestCase):
+    PROGRAM = "tac_plus"
+
+    def test_features(self):     # "-v" and, with OpenSSL, the "-P" probe for TLS PSK
+        daemon._features.pop(binary("tac_plus-ng"), None)
+        features("tac_plus-ng")
+
+
+class NoStart(unittest.TestCase):
+    PROGRAM = "tac_plus-ng"
+
+    def test_features(self):
+        daemon._features.pop(binary("tac_plus"), None)
+        features("tac_plus")
+
+    def test_path_as_an_argument(self):
+        self.assertEqual(subprocess.run(["test", "-x", binary("tac_plus")], check=False).returncode, 0)
+
+    def test_missing_executable(self):
+        with self.assertRaises(FileNotFoundError):
+            subprocess.run([os.path.join(os.path.dirname(binary("tac_plus")), "missing", "tac_plus"), "-v"])
 """
+
+
+@unittest.skipUnless(os.access(os.path.join(daemon.prefix(), "sbin", "tac_plus"), os.X_OK), "no tac_plus")
+class ProgramGuard(unittest.TestCase):
+    """A test that starts a daemon other than its PROGRAM fails, whatever way it starts it (conftest.py)."""
+
+    @staticmethod
+    def pytest(tmp, *args, cases=PROGRAM_GUARD_CASES):
+        """pytest with conftest.py on a module of cases in tmp; a namespace of a case can import that module too."""
+        shutil.copy(os.path.join(os.path.dirname(__file__), "conftest.py"), tmp)
+        module = os.path.join(tmp, "test_program_guard_cases.py")
+        with open(module, "w") as f:
+            f.write(cases)
+        env = dict(os.environ, TACTEST_WORKDIR=tmp, TACTEST_KEEP="", PYTEST_ADDOPTS="", TACTEST_PREFIX=daemon.prefix(),
+                   PYTHONPATH=os.pathsep.join([tmp, os.path.dirname(os.path.abspath(__file__))]
+                                              + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]))
+        return subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--color=no", "--confcutdir", tmp,
+                               module, *args],
+                              cwd=os.path.dirname(__file__), env=env, capture_output=True, text=True, timeout=300,
+                              check=False)
+
+    @classmethod
+    def setUpClass(cls):
         with tempfile.TemporaryDirectory() as tmp:
-            module = os.path.join(tmp, "test_unmarked_probe.py")
-            with open(module, "w") as f:
-                f.write(cases)
-            env = dict(os.environ, TACTEST_WORKDIR=tmp, TACTEST_KEEP="", PYTEST_ADDOPTS="")
-            proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", module],
-                                  cwd=os.path.dirname(__file__), env=env, capture_output=True, text=True, timeout=30, check=False)
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertIn("the test starts tac_plus, not tac_plus-ng: mark it with @tactest.program('tac_plus')", proc.stdout)
+            report = os.path.join(tmp, "report.xml")
+            cls.proc = cls.pytest(tmp, "-q", "--junitxml", report)
+            cls.results = {}
+            if os.path.exists(report):
+                for case in ElementTree.parse(report).iter("testcase"):
+                    outcomes = [(e.tag, e.get("message", "")) for e in case if e.tag in ("failure", "error", "skipped")]
+                    cls.results[case.get("classname").split(".")[-1] + "." + case.get("name")] = outcomes
+
+    def result(self, name):
+        self.assertIn(name, self.results, self.proc.stdout + self.proc.stderr)
+        return self.results[name]
+
+    def assertFails(self, name, kind="failure", phase="call", fix="mark the test with @tactest.program('tac_plus')"):
+        [(found, message)] = self.result(name)
+        self.assertEqual(found, kind, message)
+        self.assertIn(f"the {phase} of the test starts tac_plus, not only tac_plus-ng: {fix}", message)
+
+    def assertPasses(self, name):
+        self.assertEqual(self.result(name), [])
+
+    def check_way(self, way, marked=()):
+        """The unmarked case fails, the marked case has the outcomes marked (none: it passes)."""
+        self.assertFails(f"Starts.test_{way}")
+        self.assertEqual(self.result(f"Starts.test_{way}_marked"), list(marked))
+
+    def test_start_daemon(self):
+        self.check_way("start_daemon")
+
+    def test_daemon_start(self):
+        self.check_way("daemon_start")
+
+    def test_parse_only(self):
+        self.check_way("parse_only")
+
+    def test_path_built_by_the_test(self):
+        self.check_way("built_path")
+
+    def test_link_of_another_name(self):
+        self.check_way("link_of_another_name")
+
+    def test_posix_spawn(self):
+        self.check_way("posix_spawn")
+
+    def test_thread(self):
+        """A start in a thread fails the test too, also when the test does not wait for the thread to succeed."""
+        self.check_way("thread")
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user and pid namespace (Linux, unshare)")
+    def test_namespace_runner(self):
+        """run_in_namespace() runs the test in another process: its starts count for the test outside."""
+        tactest.skip_without_namespace(self, tactest.UNSHARE_PID)
+        self.check_way("namespace")
+
+    def test_skip_after_the_start(self):
+        """A test that skips after the start fails: the selection of the other daemon leaves it out too."""
+        self.check_way("skip_after_the_start", [("skipped", "after the start")])
+
+    def test_cleared_environment(self):
+        """A test that clears os.environ does not stop the record of its process."""
+        self.check_way("cleared_environment")
+
+    def test_python_child_with_a_cleared_environment(self):
+        self.check_way("child_with_a_cleared_environment")
+
+    @unittest.skipUnless(LINUX and os.execve in os.supports_fd, "os.execve() of a descriptor, /proc/self/fd (Linux)")
+    @unittest.skipUnless(os.path.basename(os.path.realpath(os.path.join(daemon.prefix(), "sbin", "tac_plus"))) == "tac_plus",
+                         "the descriptor gives only the name of the file that sbin/tac_plus links to")
+    def test_exec_of_a_file_descriptor(self):
+        self.check_way("exec_of_a_descriptor")
+
+    def test_subtests(self):
+        """The report of the test fails once, not the report of each subtest after the start."""
+        self.assertFails("SubTests.test_start_in_the_first_subtest")
+        self.assertIn("_ SubTests.test_start_in_the_first_subtest _", self.proc.stdout)
+        self.assertNotIn("SubTests.test_start_in_the_first_subtest (i=", self.proc.stdout)
+
+    def test_mark_of_a_test_in_a_class_without_program(self):
+        self.assertFails("MarkWithoutAClassProgram.test_marked")
+
+    def test_class_setup(self):
+        self.assertFails("ClassSetup.test_class", "error", "setup", "set PROGRAM = 'tac_plus' in the class")
+        self.assertPasses("ClassSetupMarked.test_class")
+
+    def test_class_setup_of_both_daemons(self):
+        [(found, message)] = self.result("ClassSetupOfBoth.test_class")
+        self.assertEqual(found, "error", message)
+        self.assertIn("the setup of the test starts tac_plus and tac_plus-ng, not only tac_plus-ng: a class that starts"
+                      " both daemons needs PROGRAM = None, and CONFIG = None in a DaemonTestCase", message)
+        self.assertPasses("ClassSetupOfBothWithoutProgram.test_class")
+
+    def test_class_teardown(self):
+        self.assertFails("ClassTeardown.test_class", "error", "teardown", "set PROGRAM = 'tac_plus' in the class")
+        self.assertPasses("ClassTeardownMarked.test_class")
+
+    def test_marked_test_of_a_class_with_a_daemon(self):
+        """The setup of the test starts the class daemon: the PROGRAM of the class counts, not the mark."""
+        self.assertPasses("MarkedTestOfAClassDaemon.test_marked")
+
+    def test_both_daemons(self):
+        [(found, message)] = self.result("Both.test_both")
+        self.assertEqual(found, "failure", message)
+        self.assertIn("the call of the test starts tac_plus and tac_plus-ng, not only tac_plus-ng: a test that starts"
+                      " both daemons needs PROGRAM = None on the test method", message)
+        self.assertPasses("BothWithoutProgram.test_both")
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user and pid namespace (Linux, unshare)")
+    def test_marked_test_of_a_class_with_a_daemon_in_a_namespace(self):
+        """The namespace runner starts the class daemon in the call: the PROGRAM of the class counts there too."""
+        tactest.skip_without_namespace(self, tactest.UNSHARE_PID)
+        self.assertPasses("MarkedInANamespace.test_marked")
+
+    def test_features_is_no_start(self):
+        """features() runs a daemon only to read its build options: a test of the other daemon can read them."""
+        self.assertPasses("NoStart.test_features")
+        self.assertPasses("NoStartInATestOfTacPlus.test_features")
+
+    def test_path_as_an_argument_is_no_start(self):
+        self.assertPasses("NoStart.test_path_as_an_argument")
+
+    def test_failed_start_is_no_start(self):
+        self.assertPasses("NoStart.test_missing_executable")
+
+    def test_unknown_program(self):
+        """A PROGRAM that is not a daemon: each selection keeps the test, and the test fails, also with xdist."""
+        cases = textwrap.dedent("""\
+            import unittest
+            from tactest import program
+
+
+            class Typo(unittest.TestCase):
+                PROGRAM = "tac_plus_ng"
+
+                def test_typo(self):
+                    pass
+
+
+            class List(unittest.TestCase):
+                PROGRAM = ["tac_plus"]
+
+                def test_list(self):
+                    pass
+
+
+            class TypoWithAMark(unittest.TestCase):
+                PROGRAM = "tac_plus_ng"
+
+                @program("tac_plus")
+                def test_marked(self):
+                    pass
+
+
+            class EmptyMark(unittest.TestCase):
+                PROGRAM = "tac_plus-ng"
+
+                def test_empty(self):
+                    pass
+
+                test_empty.PROGRAM = ""
+            """)
+        for selection in ("all", "tac_plus", "tac_plus-ng"):
+            with self.subTest(selection=selection), tempfile.TemporaryDirectory() as tmp:
+                proc = self.pytest(tmp, "-n", "2", "--program", selection, cases=cases)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                for name, program in (("Typo.test_typo", repr("tac_plus_ng")), ("List.test_list", "of type list"),
+                                      ("TypoWithAMark.test_marked", "'tac_plus_ng'"), ("EmptyMark.test_empty", "''")):
+                    self.assertRegex(proc.stdout, f"ERROR at setup of {re.escape(name)} _+\n.*\nPROGRAM {re.escape(program)}"
+                                     r" is not one of \('tac_plus', 'tac_plus-ng'\)\n", proc.stdout)
+        with self.assertRaisesRegex(ValueError, r"program\('tac_plus_ng'\): not one of \('tac_plus', 'tac_plus-ng'\)"):
+            tactest.program("tac_plus_ng")
 
 
 class ProgramOfChange(unittest.TestCase):
