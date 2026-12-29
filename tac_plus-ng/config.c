@@ -468,6 +468,7 @@ void complete_realm(tac_realm *r)
 	RS(eap_tls_ok, TRISTATE_DUNNO);
 	RS(eap_md5_ok, TRISTATE_DUNNO);
 	RS(eap_mab_ok, TRISTATE_DUNNO);
+	RS(eap_first_method, S_unknown);
 
 	if (!r->crl_basedir.txt) {
 	    r->crl_basedir.txt = rp->crl_basedir.txt;
@@ -2639,11 +2640,14 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		case S_eap_method:
 		    sym_get(sym);
 		    r->eap_tls_ok = TRISTATE_NO;
+		    r->eap_first_method = S_unknown;
 		    r->eap_md5_ok = TRISTATE_NO;
 		    if (sym->code != S_equal)
 			parse_error_expect(sym, S_equal, S_unknown);
 		    do {
 			sym_get(sym);
+			if (r->eap_first_method == S_unknown)
+			    r->eap_first_method = sym->code;
 			switch (sym->code) {
 			case S_tls:
 			    r->eap_tls_ok = TRISTATE_YES;

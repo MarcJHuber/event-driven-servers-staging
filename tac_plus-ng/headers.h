@@ -490,6 +490,7 @@ struct realm {
 	TRISTATE(eap_tls_ok);
 	TRISTATE(eap_md5_ok);
 	TRISTATE(eap_mab_ok);
+	enum token eap_first_method;
 #endif
     } __attribute__((__packed__));
     int dns_caching_period;	/* dns caching period */

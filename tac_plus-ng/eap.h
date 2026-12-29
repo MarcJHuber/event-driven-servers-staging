@@ -136,6 +136,8 @@ struct eap_session {
 #define EAP_F_NAS_80211     0x200	/* NAS-Port-Type 19: IEEE 802.11 */
 #define EAP_F_AUTHZ_PENDING 0x400
 #define EAP_F_MD5           0x800
+#define EAP_F_NAK_PROPOSED_TLS 0x1000
+#define EAP_F_NAK_PROPOSED_MD5 0x2000
 
     enum eap_tls_state tls_state;
     str_t identity;		/* EAP-Response/Identity, unauthenticated */
