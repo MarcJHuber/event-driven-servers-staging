@@ -21,7 +21,7 @@ import time
 import unittest
 
 from tactest import LINUX, SOURCE, DaemonTestCase, dns, features, radius, tacacs
-from tactest.daemon import EX_TEMPFAIL, Daemon, DaemonError, binary, free_port, sanitizer_env
+from tactest.daemon import EX_TEMPFAIL, DaemonError
 
 NETNS = "TACTEST_NETNS"
 REQUIRE = "TACTEST_REQUIRE_VRF"
@@ -551,22 +551,8 @@ class VrfListenerProtocolWarning(VrfTestCase):
         inetd.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, VRF.encode())
         inetd.bind((ADDRESS, 52))
         inetd.listen()
-        d = Daemon(self.BODY, name=self.id().split(".")[-1], debug=1 << 14)
-        d.port = free_port(d.address)
-        d.write_config()
-        self._scratch.append(d)
-        self.addCleanup(self._finish_daemon, d, False)
-        with open(d.stderr_path, "ab") as stderr:
-            d.proc = subprocess.Popen([binary(), "-d", str(1 << 14), "-D", "-f", d.cfg], stdin=inetd, stdout=stderr, stderr=stderr,
-                                      env=sanitizer_env(d.tmp))
-        deadline = time.monotonic() + 10
-        while True:     # spawnd binds the listener of its configuration, then starts the worker
-            try:
-                self.assertEqual(self.warned(d), [(ADDRESS, "52")])
-                return
-            except ConnectionRefusedError:
-                self.assertLess(time.monotonic(), deadline, "the daemon does not accept connections")
-                time.sleep(0.05)
+        d = self.start_daemon(self.BODY, stdin=inetd, debug=1 << 14)
+        self.assertEqual(self.warned(d), [(ADDRESS, "52")])
 
 
 DNS_POLICY = """
