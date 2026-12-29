@@ -2,7 +2,7 @@ FTP Daemon (legacy, no longer maintained)
 
 Marc Huber
 
-   $Id: 472a86dc2bcb8e25e65d6ea7fedf60971d1ab680 $
+   $Id: 297ae577add8f4a893ea21905a6f492316b7f86a $
      __________________________________________________________
 
    Table of Contents
@@ -348,8 +348,9 @@ timespec = example {
    A regular expression match can stop with an error, for example
    at the PCRE2 match limit. Then ftpd logs the error, and the
    rule cannot decide. If this occurs when the session starts (at
-   the connection, the login or REIN), the session ends with reply
-   421. A match error in a readme, readme-once, readme-notify,
+   the connection, the login or REIN), after USER, or when TLS
+   starts or ends (AUTH, CCC), the session ends with reply 421. A
+   match error in a readme, readme-once, readme-notify,
    maintainer, transmission-mode z or deflate-level rule does not
    end the session: these values decide no access, and the value
    is the one without a match. If this occurs in a binary-only,
@@ -628,8 +629,24 @@ symlinks = root same real
    permit | deny ) )* }
 
    Example:
-command = site chmod { acl connect = log permit }
+command = site chmod { acl real = log permit }
 command = pass { acl not real = log permit }
+
+   The rules of a command apply in their order. A rule applies if
+   its ACL matches, or with not, if its ACL does not match. The
+   first rule that applies permits or denies the command. If no
+   rule applies, the command is denied. A command without command
+   rules uses its built-in ACL (for example real for DELE). A
+   command with a built-in ACL other than connect is denied before
+   the login, whatever its rules say. For RETR of a name that ends
+   with a conversion suffix (for example .gz or .md5), the rules
+   must also permit the path without the suffix. Argument rules
+   see the argument as the client sent it. A denied command gets
+   reply 502. A rule that needs the path, the argument or the time
+   is decided with the command, and a command that it denies gets
+   reply 504. Before USER, a denied command gets reply 530. With
+   log = command, ftpd also logs a denied command and a command
+   without its necessary argument.
      __________________________________________________________
 
 4.3. Path-rewriting using PCRE
