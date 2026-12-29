@@ -1333,6 +1333,9 @@ class AliasInItsOwnDefinition(RealmBody):
         # an empty alias adds no token, so it can name itself
         self.assert_parses("\talias x { x }\n\tx\n")
         self.assert_parses("\talias nothing { }\n\talias x { nothing x }\n\tx\n")
+        # sym_get() reads a directive before the alias stores a token, so the alias is still empty
+        self.assert_parses("\talias x { regex-match-case = yes x }\n\tx\n")
+        self.assert_parses("\talias x { include = \"$TMP/empty.cfg\" x }\n\tx\n", **{"empty.cfg": ""})
         self.assert_parses("\talias y { permit }\n\talias x { script { y } }\n\tx\n")
 
     def test_definition_ends_in_an_included_file(self):
