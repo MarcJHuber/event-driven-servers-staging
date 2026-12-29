@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 0de11ca38e5fdc1ee441d2a794b3737d1cf51b9d $
+   $Id: d9480998b0c6b707d6201c2f245570e57a50281c $
      __________________________________________________________
 
    Table of Contents
@@ -5541,12 +5541,23 @@ server: EAP-Success
    bit MUST NOT appear in an EAP-Response; a response that sets it
    is rejected. An EAP-Request from a NAS is treated as RADIUS
    role reversal (RFC 3579 2.6.2) and answered with an
-   Access-Reject carrying EAP-Response/Nak proposing EAP-TLS. A
-   Nak whose list contains EAP-TLS causes the server to resend
-   EAP-Request/EAP-TLS Start while TLS has not started and no
-   client fragment is pending; a Nak after the handshake started,
-   or while a fragmented ClientHello is being reassembled, fails
-   the conversation. A Nak that does not list EAP-TLS fails the
+   Access-Reject carrying EAP-Response/Nak proposing EAP-TLS. Each
+   EAP conversation has a list of the enabled methods in the order
+   of eap-method. The server offers the first method of the list
+   and removes it from the list. A Nak selects the first method in
+   its list that is still in the server list. The server removes
+   that method from the server list and offers it. A Nak that
+   selects no method, or that contains type 0, fails the
+   conversation. Thus a Nak that proposes only the method that the
+   server offered fails, and a method is offered one time only. A
+   Nak after the TLS handshake started, or while a fragmented
+   ClientHello is being reassembled, fails the conversation (RFC
+   3748 2.1). EAP-MD5 needs the EAP-Response/Identity. When a Nak
+   in the first Access-Request selects EAP-MD5, the server sends
+   EAP-Request/Identity, and EAP-MD5 stays first in the server
+   list. The EAP-Response/Identity then gets the MD5-Challenge,
+   and the server removes EAP-MD5 from the list. A later Nak that
+   selects EAP-MD5 before the EAP-Response/Identity fails the
    conversation.
 
    Retransmissions are handled by a small reply cache keyed by the
@@ -5893,15 +5904,15 @@ server: EAP-Success
 
 6.6.11. Unsupported Features
 
-   EAP-MD5, EAP-PEAP, and EAP-TTLS are not implemented, nor is
-   RADIUS proxy or pass-through of EAP to an external server. EAP
-   is not supported over RADIUS/1.1: a client that negotiates
-   radius/1.1 gets EAP-Failure for every EAP request, so EAP
-   clients must use RADIUS/1.0 over RadSec. EAP-TLS 1.3 and RFC
-   9190 key derivation are a follow-up. EAP privacy and fast
-   reconnect are out of scope, as are CRL and OCSP certificate
-   revocation checks. TACACS+ has no standard EAP extension (RFC
-   8907 does not define one), so EAP is RADIUS-only.
+   EAP-PEAP and EAP-TTLS are not implemented, nor is RADIUS proxy
+   or pass-through of EAP to an external server. EAP is not
+   supported over RADIUS/1.1: a client that negotiates radius/1.1
+   gets EAP-Failure for every EAP request, so EAP clients must use
+   RADIUS/1.0 over RadSec. EAP-TLS 1.3 and RFC 9190 key derivation
+   are a follow-up. EAP privacy and fast reconnect are out of
+   scope, as are CRL and OCSP certificate revocation checks.
+   TACACS+ has no standard EAP extension (RFC 8907 does not define
+   one), so EAP is RADIUS-only.
      __________________________________________________________
 
 6.7. RADIUS Logging
