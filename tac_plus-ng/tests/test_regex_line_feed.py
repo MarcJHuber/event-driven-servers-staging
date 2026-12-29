@@ -296,6 +296,42 @@ class PosixDotWithLineFeed(DaemonTestCase):
         self.assertEqual(self.statuses("axb"), {"dot": "PASS_ADD", "bracket": "PASS_ADD", "notlf": "PASS_ADD"})
 
 
+class LogRewriteLineFeedInFormat(DaemonTestCase):
+    """A log rewrite sees the line without the postfix: a LF at the end of the format is in the line, and $ does not match before it."""
+
+    CONFIG = """
+	rewrite tail {
+		rewrite /marker$$/ end
+		rewrite /marker(?=\\n$$)/ lf
+	}
+	log lf {
+		destination = "$tmp/lf.log"
+		rewrite = tail
+		authorization format = "$${user} $${cmd}\\n"
+		postfix = ""
+	}
+	log post {
+		destination = "$tmp/post.log"
+		rewrite = tail
+		authorization format = "$${user} $${cmd}"
+	}
+	authorization log = lf
+	authorization log = post
+""" + SHELL
+
+    def test_line_feed_in_the_format(self):
+        """(?=\\n$) matches before the LF and keeps it: the next record starts a new line."""
+        c = self.connect()
+        for _ in range(2):
+            self.assertEqual(c.author("alice", ["service=shell", "cmd=ping", "cmd-arg=marker"]).status_name, "PASS_ADD")
+        deadline = time.monotonic() + 5
+        while self.daemon.read_log("lf").count("alice ping lf\n") < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        log = self.daemon.read_log("lf")
+        self.assertEqual((log.count("alice ping lf\n"), len(log.splitlines())), (2, 2), log)
+        self.assertIn("alice ping end\n", self.wait_log("post", "alice ping "))
+
+
 class GroupsFilterLastNewline(DaemonTestCase):
     """A PCRE2 groups module filter with $ does not match before a last newline character.
 
