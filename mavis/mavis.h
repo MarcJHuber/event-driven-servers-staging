@@ -374,7 +374,6 @@ struct sym {
     jmp_buf env;		/* jump target of parse errors: only the function that starts the parse sets it */
     int env_valid;
     int include_depth;		/* the include level of the file */
-    u_int read_next:1;		/* at the end of the included file, read the token after the include */
     u_int read_first:1;		/* an included file: its first token is not read yet */
     struct token_chain *token_chain;
     struct sym *next;

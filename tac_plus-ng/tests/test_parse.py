@@ -1344,12 +1344,17 @@ class AliasInItsOwnDefinition(RealmBody):
 
 
 class TokenAfterAnInclude(RealmBody):
-    """The token after an include is read after the included files, with the mode of the parser, and only once."""
+    """The token after an include is read after the included files, in the mode of the include, and only once."""
 
-    def test_regex_after_an_include(self):
+    def test_include_after_an_included_rewrite_rule(self):
         if "pcre2" not in features():
             self.skipTest("needs PCRE2")
-        self.assert_parses("\trewrite foo {\n\tinclude = \"$TMP/inc.cfg\"\n\t/abc/ xyz\n\t}\n", **{"inc.cfg": "rewrite\n"})
+        self.assert_parses("\trewrite foo { include = \"$TMP/a.cfg\" include = \"$TMP/b.cfg\" }\n",
+                           **{"a.cfg": "rewrite /abc/ xyz\n", "b.cfg": "rewrite /def/ uvw\n"})
+
+    def test_many_empty_files(self):
+        # a loop, not a recursion: each empty file of a glob took a stack frame
+        self.assert_parses("\tinclude = \"$TMP/e-*.cfg\"\n\tuser dave { }\n", **{"e-%05d.cfg" % i: "" for i in range(50000)})
 
     def test_glob_error(self):
         # glob() fails for the missing directory; the include reports it, and the parse goes on with "user"

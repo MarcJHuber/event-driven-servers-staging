@@ -770,37 +770,22 @@ static int sym_from_file(char *url, struct sym *sym)
     return 0;
 }
 
-// noescape: the first token of the file is read without escape processing; depth: the include level of the file;
-// parent: sym is at the include, and reads the token after it at the end of the file.
-// The first token of the new file is not read yet (read_first).
-static int sym_prepend_file(struct sym *sym, char *url, u_int noescape, int depth, u_int parent)
+// noescape: the first token of the file is read without escape processing; depth: the include level of the file.
+// sym_get() reads the first token of the new file (read_first), and at its end the next token of sym.
+static void sym_prepend_file(struct sym *sym, char *url, u_int noescape, int depth)
 {
     struct sym *nsym = Xcalloc(1, sizeof(struct sym));
     nsym->noescape = noescape;
     nsym->include_depth = depth;
     if (sym_from_file(url, nsym)) {
 	free(nsym);
-	return 0;
+	return;
     }
     nsym->read_first = 1;
     nsym->next = Xcalloc(1, sizeof(struct sym));
     memcpy(nsym->next, sym, sizeof(struct sym));
-    nsym->next->read_next = parent;
     memcpy(sym, nsym, sizeof(struct sym));
     free(nsym);
-    return 1;
-}
-
-// the first token of an included file, or the token after the include
-static void sym_resume(struct sym *sym)
-{
-    if (sym->read_first) {
-	sym->read_first = 0;
-	sym_init(sym);
-    } else if (sym->read_next) {
-	sym->read_next = 0;
-	sym_get(sym);
-    }
 }
 
 struct token_list {
@@ -904,14 +889,14 @@ static void set_regex_match_case(u_int b)
     }
 }
 
-// the braces, an include and the end of an included file
-static void sym_get_end(struct sym *sym)
+// the braces, an include and the end of an included file; 1: sym_get() reads the next token
+static int sym_get_end(struct sym *sym)
 {
     if (sym->code == S_openbra) {
 	long long b = common_data.regex_match_case & 1LL;
 	common_data.regex_match_case <<= 1;
 	common_data.regex_match_case |= b;
-	return;
+	return 0;
     }
     if (sym->code == S_closebra) {
 	common_data.regex_match_case >>= 1;
@@ -926,7 +911,7 @@ static void sym_get_end(struct sym *sym)
 #endif
 	    common_data.regex_posix_flags = 0;
 	}
-	return;
+	return 0;
     }
     if (sym->code == S_include && !sym->flag_parse_pcre) {
 	parse_check_local_file(sym);
@@ -956,11 +941,10 @@ static void sym_get_end(struct sym *sym)
 	}
 	globerror_sym = sym;
 	glob_t globbuf = { 0 };
-	int prepended = 0;
 	switch (glob(sb, GLOB_ERR | GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
 	case 0:
 	    for (int i = (int)globbuf.gl_pathc - 1; i > -1; i--)
-		prepended |= sym_prepend_file(sym, globbuf.gl_pathv[i], i ? 0 : noescape, depth, !prepended);
+		sym_prepend_file(sym, globbuf.gl_pathv[i], i ? 0 : noescape, depth);
 	    break;
 #ifdef GLOB_NOMATCH
 	case GLOB_NOMATCH:
@@ -968,20 +952,15 @@ static void sym_get_end(struct sym *sym)
 	    break;
 #endif				/* GLOB_NOMATCH */
 	default:
-	    prepended = sym_prepend_file(sym, sb, noescape, depth, 1);
+	    sym_prepend_file(sym, sb, noescape, depth);
 	}
 	globfree(&globbuf);
 	// each file and the token after the include are read after the file before: its tokens can end an alias definition
-	if (prepended)
-	    sym_resume(sym);
-	else
-	    sym_get(sym);
-	return;
+	return 1;
     }
-    while (sym->code == S_eof && sym->next) {
+    // the next file, or the file with the include: sym_get() reads its next token
+    if (sym->code == S_eof && sym->next) {
 	struct sym *nsym = sym->next;
-	// the parser set these for its next read, which now is in the next file
-	u_int flag_parse_pcre = sym->flag_parse_pcre, noescape = sym->noescape;
 	if (sym->filename) {
 	    cfg_close(sym->filename, sym->in, sym->len);
 	    free(sym->filename);
@@ -989,13 +968,9 @@ static void sym_get_end(struct sym *sym)
 	memcpy(sym, sym->next, sizeof(struct sym));
 	sym->next = nsym->next;
 	free(nsym);
-	if (sym->read_first || sym->read_next) {
-	    sym->flag_parse_pcre = flag_parse_pcre;
-	    sym->noescape = noescape;
-	    sym_resume(sym);
-	    return;
-	}
+	return 1;
     }
+    return 0;
 }
 
 void sym_get(struct sym *sym)
@@ -1003,28 +978,36 @@ void sym_get(struct sym *sym)
     // the mark goes to the token after an include or a directive, not to the include or the directive
     u_int secret_next = sym->secret_next;
     sym->secret_next = 0;
-    int match_case = -1;
-    sym_get_token(sym);
-    // a loop, not a recursion: back-end text can repeat the setting many times
-    while (sym->code == S_regex_match_case) {
+    // a loop, not a recursion: a glob can include many empty files
+    int again;
+    do {
+	int match_case = -1;
+	if (sym->read_first) {	// an included file, before its first character
+	    sym->read_first = 0;
+	    sym_getchar(sym);
+	}
 	sym_get_token(sym);
-	if (sym->code != S_equal)
-	    parse_error_expect(sym, S_equal, S_unknown);
-	sym_get_token(sym);
-	u_int b = bool_value(sym);
-	// the first setting of a series applies
-	if (match_case < 0)
-	    match_case = b;
-	sym_get_token(sym);
-    }
-    // a brace changes the scope before the setting; an included file and the end of a file come after it
-    if (match_case > -1 && sym->code != S_openbra && sym->code != S_closebra) {
-	set_regex_match_case(match_case);
-	match_case = -1;
-    }
-    sym_get_end(sym);
-    if (match_case > -1)
-	set_regex_match_case(match_case);
+	// a loop, not a recursion: back-end text can repeat the setting many times
+	while (sym->code == S_regex_match_case) {
+	    sym_get_token(sym);
+	    if (sym->code != S_equal)
+		parse_error_expect(sym, S_equal, S_unknown);
+	    sym_get_token(sym);
+	    u_int b = bool_value(sym);
+	    // the first setting of a series applies
+	    if (match_case < 0)
+		match_case = b;
+	    sym_get_token(sym);
+	}
+	// a brace changes the scope before the setting; an included file and the end of a file come after it
+	if (match_case > -1 && sym->code != S_openbra && sym->code != S_closebra) {
+	    set_regex_match_case(match_case);
+	    match_case = -1;
+	}
+	again = sym_get_end(sym);
+	if (match_case > -1)
+	    set_regex_match_case(match_case);
+    } while (again);
     sym_secret_mark(sym, secret_next);
 }
 
