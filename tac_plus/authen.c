@@ -809,9 +809,14 @@ static void do_chpass(tac_session *session)
 
     if (!session->flag_mavis_auth && ((!session->ctx->aaa_realm->mavis_login_prefetch && !session->user) || (session->user && pw_ix == PW_MAVIS))) {
 	session->flag_mavis_auth = 1;
+	session->mavisauth_res = 0;	// only the answer to this request counts
 	mavis_lookup(session, do_chpass, AV_V_TACTYPE_CHPW, PW_LOGIN);
 	return;
     }
+
+    // a change that went to the back-end needs an ACK answer (no answer, NOTFOUND or no result give FAIL)
+    if (session->flag_mavis_auth && !session->mavisauth_res)
+	session->mavisauth_res = TAC_PLUS_AUTHEN_STATUS_FAIL;
 
     res = check_access(session, pwdat, session->password_new, &hint, &resp, &follow);
 
@@ -1144,6 +1149,7 @@ static void do_ascii_login(tac_session *session)
     if (++session->authen_data->iterations <= session->ctx->authen_max_attempts) {
 	char *m = (session->user && (session->user->chalresp == TRISTATE_YES)) ? "Response incorrect.\nResponse: " : "Password incorrect.\nPassword: ";
 	session->flag_mavis_auth = 0;
+	session->mavisauth_res = 0;	// the retry safeguard does not read the answer: it must not decide the next attempt
 	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_GETPASS, m, 0, NULL, 0, TAC_PLUS_REPLY_FLAG_NOECHO);
     } else {
 	char *m = subst_magic(session,
@@ -1545,23 +1551,23 @@ static void do_pap(tac_session *session)
 	return;
     }
 
-    if (session->password)
-	mem_free(session->mem, &session->password);
-
     if (session->version != TAC_PLUS_VER_ONE && session->seq_no == 1) {
 	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_GETPASS, "Password: ", 0, NULL, 0, TAC_PLUS_REPLY_FLAG_NOECHO);
 	return;
     }
 
-    if (session->version == TAC_PLUS_VER_ONE) {
-	session->password = (char *) session->authen_data->data;
-	session->authen_data->data = NULL;
-    } else {
-	session->password = (char *) session->authen_data->msg;
-	session->authen_data->msg = NULL;
+    // a MAVIS answer calls this function again: the packet has no password then
+    if (!session->password) {
+	if (session->version == TAC_PLUS_VER_ONE) {
+	    session->password = (char *) session->authen_data->data;
+	    session->authen_data->data = NULL;
+	} else {
+	    session->password = (char *) session->authen_data->msg;
+	    session->authen_data->msg = NULL;
+	}
+	if (password_requirements_failed(session, "pap login"))
+	    return;
     }
-    if (password_requirements_failed(session, "pap login"))
-	return;
 
     lookup_and_set_user(session);
     if (query_mavis_info_pap(session, do_pap))

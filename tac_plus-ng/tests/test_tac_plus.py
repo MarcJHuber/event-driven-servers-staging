@@ -8,10 +8,12 @@ import grp
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -22,6 +24,7 @@ from tactest.daemon import cpu_ns, cpu_seconds, parse_only, proc_stat, sanitizer
 from tactest.tacacs import (ACCT_FLAG_STOP, AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
                             VERSION_ONE, AuthenReply, Packet)
 from test_author import ReplyArgumentLimitTests, long_arg, many_sets
+import test_mavis
 from test_mavis import (COND_DEPTH_MAX, DEEP_CONDITIONS, NEST_DEPTH_MAX, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET,
                          worker_leaks)
 from test_process import DoneMessagesWaitForSpawnd, RetiringWorkerTests
@@ -1917,6 +1920,189 @@ class MustChangeWithoutDialog(TacPlusTestCase):
         self.assertEqual(r.statuses, ["GETDATA", "GETPASS", "GETPASS", "PASS"], r)
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "new").status_name, "PASS")
+
+
+class RefusedAuthAfterACachedPassword(TacPlusTestCase):
+    """After a password is in the cache, a login of another type sends AUTH: only an ACK answer permits it.
+
+    The cached password of a PAP login also answered an ASCII login (and the reverse) that the back-end answered
+    NOTFOUND. The same for a password change (CHPW) to the cached password. The tac_plus-ng counterpart is
+    RefusedAuthAfterACachedHash in test_mavis_authcache.py.
+    """
+
+    CONFIG = None
+
+    def daemon_and_stub(self, profile=None):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw", **({"profile": profile} if profile else {})}})
+        return d, stub
+
+    def assert_refused_after(self, first, second, result="NOTFOUND", profile=None, request="AUTH"):
+        d, stub = self.daemon_and_stub(profile)
+        with d.connect() as c:
+            self.assertEqual(first(c).status_name, "PASS")
+        stub.set(users={}, result={request: result})
+        with d.connect() as c:
+            self.assertEqual(second(c).status_name, "FAIL")
+        return [(e["type"], e["result"]) for e in stub.requests()]
+
+    def test_ascii_login_after_pap(self):
+        requests = self.assert_refused_after(lambda c: c.pap("alice", "apw"), lambda c: c.ascii_login("alice", "apw"))
+        self.assertEqual(requests, [("AUTH", "ACK"), ("AUTH", "NOTFOUND")])
+
+    def test_pap_after_ascii_login(self):
+        requests = self.assert_refused_after(lambda c: c.ascii_login("alice", "apw"), lambda c: c.pap("alice", "apw"))
+        self.assertEqual(requests, [("AUTH", "ACK"), ("AUTH", "NOTFOUND")])
+
+    def test_ascii_login_with_the_password_in_start_after_pap(self):
+        """The PAP-like ASCII login of IOS-XR (user and password in START)."""
+        requests = self.assert_refused_after(
+            lambda c: c.pap("alice", "apw"), lambda c: c.session().start(user="alice", data="apw", authen_type=AUTHEN_TYPE_ASCII))
+        self.assertEqual(requests, [("AUTH", "ACK"), ("AUTH", "NOTFOUND")])
+
+    def test_enable_after_pap(self):
+        """"enable = login" checks the login password, so it sends AUTH after a PAP login."""
+        requests = self.assert_refused_after(lambda c: c.pap("alice", "apw"), lambda c: c.enable("apw", user="alice"),
+                                             profile="{ enable = login }")
+        self.assertEqual(requests, [("AUTH", "ACK"), ("AUTH", "NOTFOUND")])
+
+    def test_an_answer_with_no_result(self):
+        """The back-end gives the request on with no result: the end of the module chain has no answer either."""
+        requests = self.assert_refused_after(lambda c: c.pap("alice", "apw"), lambda c: c.ascii_login("alice", "apw"),
+                                             result="DOWN")
+        self.assertEqual(requests, [("AUTH", "ACK"), ("AUTH", "DOWN")])
+
+    def test_ascii_login_after_pap_with_a_nak(self):
+        """The control: a NAK answer already failed the login."""
+        d, stub = self.daemon_and_stub()
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        stub.set(users={"alice": {"password": "new"}})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("AUTH", "NAK")])
+
+    def test_a_second_pap_login_uses_the_cache(self):
+        """The control: a login of the same type uses the cached password and sends no request."""
+        d, stub = self.daemon_and_stub()
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK")])
+
+    def test_a_refused_repeated_password_is_not_kept_for_the_next_attempt(self):
+        """The retry safeguard refuses a repeated password without check_access(): its FAIL does not decide the next attempt.
+
+        Another session puts the login password in the cache, so the next attempt sends no AUTH request.
+        """
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + MAVIS_BACKEND + "\tpassword max-attempts = 5\n")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII).status_name, "GETPASS")
+            self.assertEqual(s.cont(user_msg="wrong").status_name, "GETPASS")
+            stub.set(users={}, result={"AUTH": "NOTFOUND"})
+            self.assertEqual(s.cont(user_msg="wrong").status_name, "GETPASS")
+            stub.set(users={"alice": {"password": "apw"}})
+            with d.connect() as other:
+                self.assertEqual(other.ascii_login("alice", "apw").status_name, "PASS")
+            self.assertEqual(s.cont(user_msg="apw").status_name, "PASS")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()],
+                         [("AUTH", "ACK"), ("AUTH", "NAK"), ("AUTH", "NOTFOUND"), ("AUTH", "ACK")])
+
+    def change_to_the_cached_password(self, c):
+        return c.ascii_login("alice", "", data=["apw", "apw", "apw"])
+
+    def test_password_change_after_pap(self):
+        """The new password is the cached password: a NOTFOUND answer to CHPW does not change it."""
+        for result in ("NOTFOUND", "DOWN"):
+            with self.subTest(result=result):
+                requests = self.assert_refused_after(lambda c: c.pap("alice", "apw"), self.change_to_the_cached_password,
+                                                     result=result, request="CHPW")
+                self.assertEqual(requests, [("AUTH", "ACK"), ("CHPW", result)])
+
+    def test_password_change_after_pap_without_an_answer(self):
+        """The remote module gives up on the CHPW request (MAVIS_TIMEOUT): tac_plus-ng answers FAIL too."""
+        module, requests = test_mavis.TimedOutPasswordChange.remote_peer(self, {"password": b"apw"})
+        d = self.start_daemon(module + MAVIS_BACKEND)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(self.change_to_the_cached_password(c).status_name, "FAIL")
+        self.assertEqual(requests, ["AUTH", "CHPW"])
+
+    def test_password_change_after_pap_with_an_ack(self):
+        """The control: an ACK answer to CHPW changes the password."""
+        d, stub = self.daemon_and_stub()
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["apw", "new", "new"]).status_name, "PASS")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("CHPW", "ACK")])
+
+
+def remote_peer_that_stops(test, answers):
+    """A "remote" MAVIS peer that answers the first `answers` requests with ACK and no request after them."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(0.1)
+    stop = threading.Event()
+    requests = []
+
+    def serve():
+        while not stop.is_set():
+            try:
+                data, addr = sock.recvfrom(65536)
+            except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                continue
+            av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
+            requests.append(av[b"49"].decode())
+            if len(requests) <= answers:
+                av.pop(b"8", None)
+                av[b"6"] = b"ACK"
+                sock.sendto(b"".join(b"%s %s\n" % item for item in av.items()), addr)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    test.addCleanup(sock.close)
+    test.addCleanup(thread.join)
+    test.addCleanup(stop.set)
+    return """
+	mavis module = remote {
+		server { address = 127.0.0.1 port = %d }
+		timeout = 1
+		tries = 1
+	}
+""" % sock.getsockname()[1], requests
+
+
+class PapPasswordAfterAMavisAnswer(TacPlusTestCase):
+    """After a MAVIS answer, do_pap() runs again: it keeps the password of the packet."""
+
+    CONFIG = None
+
+    def test_pap_with_prefetch(self):
+        """The AUTH request after the INFO answer of "pap backend = mavis prefetch" has the password."""
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tuser backend = mavis\n\tpap backend = mavis prefetch\n")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("INFO", "ACK"), ("AUTH", "ACK")])
+
+    def test_pap_after_ascii_login_without_an_answer(self):
+        """The remote module gives up on the AUTH request of a cached user: a wrong password gets FAIL."""
+        module, requests = remote_peer_that_stops(self, 1)
+        d = self.start_daemon(module + MAVIS_BACKEND)
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        self.assertEqual(requests, ["AUTH", "AUTH"])
 
 
 def crypt_md5(test, password):
