@@ -539,6 +539,8 @@ class SecretValues(unittest.TestCase):
             ("\tmavis module = userdb { user = alice { set DBPASSWORD SECRET-U3 } }\n", "Expected '=', but got '***'"),
             ("\tmavis module = userdb { script in { set $PASSWORD SECRET-U4 } }\n", "Expected '=', but got '***'"),
             ("\tmavis module = userdb { script in { set $password-new SECRET-U5 } }\n", "Expected '=', but got '***'"),
+            ("\talias \"pkcs11:pin-value=SECRET-A1\" { a \"pkcs11:pin-value=SECRET-A1\" }\n",
+             "Alias '***' is used in its own definition"),
         ]
         if "openssl" in features():
             cases.append(("\ttls cert-file \"pkcs11:token=t;object=o;pin-value=SECRET-PIN\"\n", "Expected '=', but got '***'"))

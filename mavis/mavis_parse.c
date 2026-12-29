@@ -862,8 +862,10 @@ static void sym_get_token(struct sym *sym)
 	if (!a)
 	    break;
 	// the expansion would read the tokens that parse_alias() adds
-	if (a->list && &a->list == alias_body)
-	    parse_error(sym, "Alias '%s' is used in its own definition", a->name);
+	if (a->list && &a->list == alias_body) {
+	    sym_secret_mark(sym, 0);
+	    parse_error(sym, "Alias '%s' is used in its own definition", sym->buf);
+	}
 	// an empty alias adds no chain, the loop reads the token after it
 	if (a->list) {
 	    struct token_chain *chain = calloc(1, sizeof(struct token_chain));
