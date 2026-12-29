@@ -91,7 +91,7 @@ my @ALLDIRS = qw(mavis spawnd mavisd tac_plus tac_plus-ng tactester ftpd tcprela
 my $DIRS_DEFAULT = join(" ", @DIRS_DEFAULT);
 my $ALLDIRS = join(" ", @ALLDIRS);
 
-my @options = qw(pcre2 ssl zlib freeradius_client pam execinfo sctp curl ipc ares crypto ldap radcli doc);
+my @options = qw(pcre2 ssl zlib freeradius_client pam execinfo sctp curl ares crypto ldap radcli doc);
 my %COMMENT;
 
 my $sbin = "sbin";
@@ -129,10 +129,6 @@ $COMMENT{"pam"} =
 
 $COMMENT{"curl"} =
 "If you have the curl libraries installed, you may use URLs to refer to configuration files.
-";
-
-$COMMENT{"ipc"} =
-"If SYS-V IPC is available, configuration files may be cached in shared memory.
 ";
 
 $COMMENT{"crypto"} =
@@ -822,8 +818,6 @@ if ($sysname eq "sunos") {
 
 my $USRINCLUDESYS = "/usr/include/sys";
 $USRINCLUDESYS = "/usr/include/$machine-linux-gnu/sys" if -d "/usr/include/$machine-linux-gnu/sys";
-$DEFS{"WITH_IPC"} = 1 if -f "/usr/include/sys/ipc.h";
-$DEFS{"WITH_IPC"} = 1 if -f "$USRINCLUDESYS/ipc.h";
 
 my $mech_found;
 
@@ -854,7 +848,7 @@ unless ($mech_found) {
 	exit(-1);
 }
 
-foreach my $m ("PORT", "DEVPOLL", "EPOLL", "KQUEUE", "POLL", "SELECT", "IPC") {
+foreach my $m ("PORT", "DEVPOLL", "EPOLL", "KQUEUE", "POLL", "SELECT") {
 	$DEFS{"DEF"} .= " -DWITH_$m" if exists $DEFS{"WITH_$m"} && $DEFS{"WITH_$m"} == 1;
 }
 

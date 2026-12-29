@@ -466,14 +466,6 @@ acl accept ::1</screen>
             <para>Change directory to <emphasis>Directory</emphasis> for
             spawned processes.</para>
           </listitem>
-          <listitem>
-            <para><literal>ipc key =</literal> Number</para>
-            <para>If this is set and the program was compiled with IPC
-            support, then the configuration file will be cached in a shared
-            memory segment and will only be loaded once. This may be of
-            advantage if the configuration file given as an URL that will be
-            retrieved using CURL.</para>
-          </listitem>
         </itemizedlist>
       </listitem>
       <listitem>

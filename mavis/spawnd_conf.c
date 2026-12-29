@@ -597,14 +597,8 @@ void spawnd_parse_decls(struct sym *sym)
 			parse_error_expect(sym, S_min, S_max, S_unknown);
 		    }
 		    break;
-#ifdef WITH_IPC
 		case S_ipc:
-		    sym_get(sym);
-		    parse(sym, S_key);
-		    parse(sym, S_equal);
-		    common_data.ipc_key = parse_int(sym);
-		    break;
-#endif
+		    parse_error(sym, "'ipc key' was removed. Remove it from the configuration.");
 		case S_users:
 		    sym_get(sym);
 		    switch (sym->code) {
@@ -639,34 +633,10 @@ void spawnd_parse_decls(struct sym *sym)
 		    parse_sticky(sym, &spawnd_data.track_data);
 		    break;
 		default:
-		    parse_error_expect(sym, S_exec, S_id, S_config, S_instances, S_users, S_userid, S_groupid, S_ipc, S_unknown);
+		    parse_error_expect(sym, S_exec, S_id, S_config, S_instances, S_users, S_userid, S_groupid, S_unknown);
 		}
 	    }
 	    parse(sym, S_closebra);
-#ifdef WITH_IPC
-	    if (!common_data.parse_only && common_data.ipc_key) {
-		if (spawnd_data.gid)
-		    UNUSED_RESULT(setegid(spawnd_data.gid));
-		if (spawnd_data.uid)
-		    UNUSED_RESULT(seteuid(spawnd_data.uid));
-		if (strcmp(spawnd_data.conffile, spawnd_data.child_config)) {
-		    char *buf;
-		    int buflen;
-		    if (!cfg_open_and_read(spawnd_data.conffile, &buf, &buflen)) {
-			if (!ipc_create(buf, buflen))
-			    strset(&spawnd_data.child_config, common_data.ipc_url);
-			cfg_close(spawnd_data.conffile, buf, buflen);
-		    }
-		} else {
-		    if (!ipc_create(sym->in, sym->len))
-			strset(&spawnd_data.child_config, common_data.ipc_url);
-		}
-		if (spawnd_data.gid)
-		    UNUSED_RESULT(setegid(getgid()));
-		if (spawnd_data.uid)
-		    UNUSED_RESULT(seteuid(getuid()));
-	    }
-#endif
 	    continue;
 	case S_sticky:
 	    parse_sticky(sym, &spawnd_data.track_data);
