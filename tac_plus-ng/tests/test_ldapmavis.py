@@ -1056,7 +1056,8 @@ class AdPeer:
     DSE lists StartTLS. ops lists the tag of each request.
     filters: the filter (BER) of each search. answers: for a search whose filter contains a key, the entries and the
     result code of the value. reader_binds: the number of binds as the reader that succeed, then busy (None: all).
-    modifies: the protocol op (BER) of each modify request.
+    modifies: the protocol op (BER) of each modify request. users: {login (bytes): entry} for a sAMAccountName search
+    with that login; other logins find ALICE.
     """
 
     CAPABILITIES = ber(0x30, ber(0x04, b"supportedCapabilities"), ber(0x31, ber(0x04, b"1.2.840.113556.1.4.800")))
@@ -1074,6 +1075,7 @@ class AdPeer:
         self.filters = []
         self.modifies = []
         self.answers = {}
+        self.users = {}
         self.reader_binds = None
         self.passwords = {b"readerpw", b"alicepw"}
         self.bind_errors = {}
@@ -1134,7 +1136,8 @@ class AdPeer:
                     if self.offer and (not attributes or b"supportedextension" in attributes):
                         found.append(self.OFFER)
                     root_dse = ber(0x64, ber(0x04), ber(0x30, *found))
-                    entry = root_dse if not fields[0] else self.ALICE if b"sAMAccountName" in fields[6] else b""
+                    entry = (root_dse if not fields[0] else b"" if b"sAMAccountName" not in fields[6] else
+                             next((e for login, e in self.users.items() if ber(0x04, login) in fields[6]), self.ALICE))
                     entries, code = next((a for key, a in self.answers.items() if key in fields[6]),
                                          ((entry,) if entry else (), b"\0"))
                     conn.sendall(b"".join(ber(0x30, msgid, e) for e in entries) +
@@ -1148,6 +1151,15 @@ class AdPeer:
 
     def stop(self):
         stop_listener(self.sock, self.thread)
+
+
+def uid_entry(rdn, login, uids):
+    """The search result entry (BER) for AdPeer with the sAMAccountName login and the uid values uids. The DN is rdn
+    (bytes) with ",cn=users,<base>" after it, unless rdn ends with a backslash."""
+    dn = rdn if rdn.endswith(b"\\") else rdn + b",cn=users," + BASE.encode()
+    return ber(0x64, ber(0x04, dn),
+               ber(0x30, ber(0x30, ber(0x04, b"sAMAccountName"), ber(0x31, ber(0x04, login.encode()))),
+                   ber(0x30, ber(0x04, b"uid"), ber(0x31, *(ber(0x04, u) for u in uids)))))
 
 
 def recv_exact(sock, n):
@@ -2563,7 +2575,7 @@ memberUid: pat
         backslash at the end of the DN is not part of the value.
 
         Each case: the DN (with ",cn=users,<base>" after it unless it ends with a backslash), the uid values of alice,
-        the memberUid value of the search (None: no search)."""
+        the memberUid value of the search (None: no search). One daemon for all cases; case i logs in as alice<i>."""
         cases = (("OID", b"0.9.2342.19200300.100.1.1=a1", (b"a1",), b"a1"),
                  ("userid", b"UserID=a1", (b"a1",), b"a1"),
                  ("UTF8String", b"uid=#0C026131", (b"a1",), b"a1"),
@@ -2586,33 +2598,31 @@ memberUid: pat
                  ("NUL", b"uid=#0c03610062", (b"a\0b",), b"a\0b"),
                  ("NUL, differs after it", b"uid=#0c03610062", (b"a\0c",), None),
                  ("backslash at the end of the DN", b"uid=#0c0161\\", (b"a",), b"a"))
-        for case, dn, uids, value in cases:
+        peer = AdPeer()
+        self.addCleanup(peer.stop)
+        peer.down = False
+        log = self.capture_stderr("rdn")
+        env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1", "LDAP_SKIP_POSIXGROUP": "0"}
+        module = self.module(peer.url, setenv(env)).replace("(uid=%s)", "(sAMAccountName=%s)")
+        gids = 'log gids { destination = "$tmp/gids.log" authentication format = "$${user} gids=$${gids}" }\n'
+        d = self.start_daemon(gids + "authentication log = gids\n"
+                              + POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+        for i, (case, dn, uids, value) in enumerate(cases):
             with self.subTest(case=case):
-                peer = AdPeer()
-                self.addCleanup(peer.stop)
-                peer.down = False
-                dn += b"" if dn.endswith(b"\\") else b",cn=users," + BASE.encode()
-                peer.ALICE = ber(0x64, ber(0x04, dn),
-                                 ber(0x30, ber(0x30, ber(0x04, b"sAMAccountName"), ber(0x31, ber(0x04, b"alice"))),
-                                     ber(0x30, ber(0x04, b"uid"), ber(0x31, *(ber(0x04, u) for u in uids)))))
-                log = self.capture_stderr("rdn-" + re.sub(r"\W+", "-", case))
-                env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1",
-                       "LDAP_SKIP_POSIXGROUP": "0"}
-                module = self.module(peer.url, setenv(env)).replace("(uid=%s)", "(sAMAccountName=%s)")
-                gids = 'log gids { destination = "$tmp/gids.log" authentication format = "$${user} gids=$${gids}" }\n'
-                d = self.start_daemon(gids + "authentication log = gids\n"
-                                      + POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+                user = f"alice{i}"
+                peer.users[user.encode()] = uid_entry(dn, user, uids)
+                offset, first = d.log_size("gids"), len(peer.filters)
                 with d.connect() as c:
-                    self.assertEqual(c.ascii_login("alice", "alicepw").status_name, "PASS")
-                self.assertIn("alice gids=\n", d.wait_log("gids", "alice gids="))
-                searched = [f for f in peer.filters if b"memberUid" in f]
+                    self.assertEqual(c.ascii_login(user, "alicepw").status_name, "PASS")
+                self.assertIn(f"{user} gids=\n", d.wait_log("gids", f"{user} gids=", offset=offset))
+                searched = [f for f in peer.filters[first:] if b"memberUid" in f]
                 if value is not None:
-                    self.assertEqual(len(searched), 1, peer.filters)
+                    self.assertEqual(len(searched), 1, peer.filters[first:])
                     self.assertIn(ber(0xA3, ber(0x04, b"memberUid"), ber(0x04, value)), searched[0])
                 else:
                     self.assertEqual(searched, [])
                     with open(log, errors="replace") as f:
-                        self.assertIn("user alice: no uid value of the entry", f.read())
+                        self.assertIn(f"user {user}: no uid value of the entry", f.read())
 
     def test_posix_primary_gid_of_two_groups(self):
         """Two posixGroups have the primary gid of rex: both count with each name, as the system gives the gid all."""
@@ -4868,30 +4878,38 @@ class PasswordChangeFlag(LdapHarness):
             s = c.session()
             return s.dialog(s.start(user=user, action=2), {"GETDATA": [old], "GETPASS": ["Newpw123", "Newpw123"]})
 
-    def assert_password(self, d, password):
-        for pw, status in ((password, "PASS"), ({"carolpw": "Newpw123"}.get(password, "carolpw"), "FAIL")):
+    def assert_password(self, d, password, user):
+        """user logs in with password only: not with Newpw123 or <user>pw, whichever password is not."""
+        for pw, status in ((password, "PASS"), ({f"{user}pw": "Newpw123"}.get(password, f"{user}pw"), "FAIL")):
             with d.connect() as c:
-                self.assertEqual(c.pap("carol", pw).status_name, status, pw)
+                self.assertEqual(c.pap(user, pw).status_name, status, pw)
 
     def test_without_flag_chpw(self):
-        """The change request fails with a message, also with the right old password, and the password stays."""
-        for action in ("login", "chpass"):
-            for old in ("wrongpw", "carolpw"):
-                with self.subTest(action=action, old=old):
-                    d = self.start(flag_chpw=False)
-                    r = self.change(d, old, action)
-                    self.assertEqual(r.status_name, "FAIL", r)
-                    self.assertIn("Password change is not supported.", r.server_msg)
-                    self.assert_password(d, "carolpw")
+        """The change request fails with a message, also with the right old password, and the password stays.
+
+        One daemon for all cases; case i changes the password of carol<i> (carolpw in a label is carol<i>pw)."""
+        cases = [(action, old) for action in ("login", "chpass") for old in ("wrongpw", "carolpw")]
+        users = [f"carol{i}" for i in range(len(cases))]
+        d = self.start(flag_chpw=False, ldif="".join(map(person, users)))
+        for user, (action, old) in zip(users, cases):
+            with self.subTest(action=action, old=old):
+                r = self.change(d, old.replace("carol", user), action, user=user)
+                self.assertEqual(r.status_name, "FAIL", r)
+                self.assertIn("Password change is not supported.", r.server_msg)
+                self.assert_password(d, f"{user}pw", user)
 
     def test_with_flag_chpw(self):
-        """FLAG_CHPW = 1: a wrong old password fails, the right one changes the password."""
-        for action in ("login", "chpass"):
-            for old, status, password in (("wrongpw", "FAIL", "carolpw"), ("carolpw", "PASS", "Newpw123")):
-                with self.subTest(action=action, old=old):
-                    d = self.start(flag_chpw=True)
-                    self.assertEqual(self.change(d, old, action).status_name, status)
-                    self.assert_password(d, password)
+        """FLAG_CHPW = 1: a wrong old password fails, the right one changes the password.
+
+        One daemon for all cases; case i changes the password of carol<i> (carolpw in a label is carol<i>pw)."""
+        cases = [(action, *case) for action in ("login", "chpass")
+                 for case in (("wrongpw", "FAIL", "carolpw"), ("carolpw", "PASS", "Newpw123"))]
+        users = [f"carol{i}" for i in range(len(cases))]
+        d = self.start(flag_chpw=True, ldif="".join(map(person, users)))
+        for user, (action, old, status, password) in zip(users, cases):
+            with self.subTest(action=action, old=old):
+                self.assertEqual(self.change(d, old.replace("carol", user), action, user=user).status_name, status)
+                self.assert_password(d, password.replace("carol", user), user)
 
     def next_module(self, d, user, action):
         """The stub changes the password of user: the change request goes to the stub and the LDAP password stays.
@@ -6018,7 +6036,8 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
     def test_group_search_size_limit(self):
         """A group search that stops at the size limit fails the answer, not fewer groups.
 
-        The number of groups of one user is no fault of the server: the fallback-only user cannot log in.
+        The number of groups of one user is no fault of the server: the fallback-only user cannot log in. One daemon
+        for all users.
         """
         ldif = person("sam") + "".join(f"\ndn: cn={g},ou=groups,{BASE}\nobjectClass: groupOfNames\ncn: {g}\n"
                                        f"member: uid=sam,ou=people,{BASE}\n" for g in ("sz-a", "sz-b"))
@@ -6029,10 +6048,10 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
         ldif += person("max", "objectClass: posixAccount\nuidNumber: 2003\ngidNumber: 1100\nhomeDirectory: /home/max\n")
         ldif += "".join(f"\ndn: cn={g},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {g}\ngidNumber: {n}\n"
                         f"memberUid: max\n" for g, n in (("pm-a", 1101), ("pm-b", 1102)))
+        log = self.capture_stderr("size-limit")
+        _, d = self.start(ldif=ldif, access=ACCESS + "\nsizelimit 1")
         for name, user in (("groupOfNames", "sam"), ("primary posixGroup", "pia"), ("memberUid posixGroup", "max")):
             with self.subTest(name):
-                log = self.capture_stderr(user)
-                _, d = self.start(ldif=ldif, access=ACCESS + "\nsizelimit 1")
                 self.assert_answer(d, user, fallback=False)
                 self.assert_user_fault(log, user)
 
@@ -6189,16 +6208,14 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
         with open(slapd.log, errors="replace") as f:
             self.assertRegex(f.read(), r"(?i)memberUid=nb\\c2\\a0\)")
 
-    def start_peer(self, name, rdn, uids):
-        """An AdPeer with alice at rdn (bytes; the whole DN if it ends with a backslash), with the uid values uids, and the
+    def start_peer(self, name, rdn=None, uids=()):
+        """An AdPeer with alice at rdn (see uid_entry(); None: the ALICE of AdPeer), with the uid values uids, and the
         daemon; returns (peer, daemon, log)."""
         peer = AdPeer()
         self.addCleanup(peer.stop)
         peer.down = False
-        dn = rdn if rdn.endswith(b"\\") else rdn + b",cn=users," + BASE.encode()
-        peer.ALICE = ber(0x64, ber(0x04, dn),
-                         ber(0x30, ber(0x30, ber(0x04, b"sAMAccountName"), ber(0x31, ber(0x04, b"alice"))),
-                             ber(0x30, ber(0x04, b"uid"), ber(0x31, *(ber(0x04, u) for u in uids)))))
+        if rdn is not None:
+            peer.ALICE = uid_entry(rdn, "alice", uids)
         log = self.capture_stderr(name)
         env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1", "LDAP_SKIP_POSIXGROUP": "0"}
         module = self.module(peer.url, setenv(env)).replace("(uid={})", "(sAMAccountName={})")
@@ -6225,8 +6242,9 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
         valid in its type, cut short, too long, with an indefinite length, a length field of more than 4 bytes or
         bytes after it is no uid: no memberUid search, and the back-end continues. A NUL in the value counts. A
         backslash at the end of the DN is not part of the value. Each case: the RDN, the uid values of alice, the
-        memberUid value (None: no search)."""
-        for case, rdn, uids, value in (
+        memberUid value (None: no search). One daemon for all cases; case i logs in as alice<i>."""
+        peer, d, log = self.start_peer("rdn")
+        for i, (case, rdn, uids, value) in enumerate((
                 ("OID", b"0.9.2342.19200300.100.1.1=a1", (b"a1",), b"a1"),
                 ("userid", b"UserID=a1", (b"a1",), b"a1"),
                 ("dotless i", "u\u0131d=a1".encode(), (b"a1",), None),
@@ -6259,16 +6277,19 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
                 ("empty, indefinite length", b"uid=#0c800000", (b"",), None),
                 ("SET, length field of 5 bytes", b"uid=#31850000000006310011000080", (b"a",), None),
                 ("constructed BIT STRING", b"uid=#2330e90000d8", (b"a",), None),
-                ("backslash at the end of the DN", b"uid=#0c0161\\", (b"a",), b"a")):
+                ("backslash at the end of the DN", b"uid=#0c0161\\", (b"a",), b"a"))):
             with self.subTest(case=case):
-                peer, d, log = self.start_peer("rdn-" + re.sub(r"\W+", "-", case), rdn, uids)
-                self.assert_gids(d, "alice", "")
-                searched = [f for f in peer.filters if b"memberUid" in f]
+                user = f"alice{i}"
+                peer.users[user.encode()] = uid_entry(rdn, user, uids)
+                peer.passwords.add(f"{user}pw".encode())
+                first = len(peer.filters)
+                self.assert_gids(d, user, "")
+                searched = [f for f in peer.filters[first:] if b"memberUid" in f]
                 if value is None:
                     self.assertEqual(searched, [])
-                    self.assertIn("user alice: no uid value of the entry", self.stderr(log, "user alice: "))
+                    self.assertIn(f"user {user}: no uid value of the entry", self.stderr(log, f"user {user}: "))
                 else:
-                    self.assertEqual(len(searched), 1, peer.filters)
+                    self.assertEqual(len(searched), 1, peer.filters[first:])
                     self.assertIn(ber(0xA3, ber(0x04, b"memberUid"), ber(0x04, value)), searched[0])
 
     def test_posix_primary_gid_of_two_groups(self):
@@ -6343,7 +6364,7 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
 
         LDAP_NESTED_GROUP_DEPTH=2: gone is a direct group and the parent of mo-a.
         LDAP_NESTED_GROUP_DEPTH=3: mo-b is a direct group and the parent of mo-a; gone is the parent of mo-b.
-        The order of the memberOf values does not change the answer: FAIL.
+        The order of the memberOf values does not change the answer: FAIL. One daemon for each depth.
         """
         mo_a, mo_b, gone = (f"cn={g},ou=groups,{BASE}" for g in ("mo-a", "mo-b", "gone"))
 
@@ -6354,10 +6375,10 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
             ldif = group(mo_a, parent) + group(mo_b, gone)
             ldif += person("via", f"objectClass: extensibleObject\nmemberOf: {mo_a}\nmemberOf: {other}\n")
             ldif += person("vib", f"objectClass: extensibleObject\nmemberOf: {other}\nmemberOf: {mo_a}\n")
+            log = self.capture_stderr(f"depth-{depth}")
+            _, d = self.start(ldif=ldif, LDAP_NESTED_GROUP_DEPTH=depth)
             for user in ("via", "vib"):
                 with self.subTest(depth=depth, user=user):
-                    log = self.capture_stderr(f"{user}-{depth}")
-                    _, d = self.start(ldif=ldif, LDAP_NESTED_GROUP_DEPTH=depth)
                     self.assert_answer(d, user, fallback=False)
                     self.assert_user_fault(log, user)
 
