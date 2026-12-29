@@ -1226,7 +1226,7 @@ binary-only acl binary = permit</screen>
             </row>
             <row>
               <entry morerows="2">
-                <literal>dotfiles</literal>
+                <literal>allow-dotfiles</literal>
               </entry>
               <entry nameend="3" namest="2">Permit or deny access to files
               starting with a dot.</entry>
@@ -1968,13 +1968,13 @@ rewrite "^/tmp/test123"         "$0"                     R</screen>
         </listitem>
         <listitem>
           <para>
-            <literal>tls cafile =</literal>
+            <literal>tls ca-file =</literal>
             <emphasis>CAFile</emphasis>
           </para>
         </listitem>
         <listitem>
           <para>
-            <literal>tls capath =</literal>
+            <literal>tls ca-path =</literal>
             <emphasis>CAPath</emphasis>
           </para>
           <para>
@@ -2007,7 +2007,7 @@ rewrite "^/tmp/test123"         "$0"                     R</screen>
       the <literal>auth</literal> MAVIS module. Certificate based
       authentication will require at least OpenSSL version 0.9.7.</para>
       <para>If <literal>old-draft</literal> is specified, the daemon responds
-      with a <literal>234</literal> instead of a <literal>334</literal>
+      with a <literal>334</literal> instead of a <literal>234</literal>
       message after successfully negotiating TLS. This enables use of clients
       conforming to older versions of
       <literal>draft-murray-auth-ftp-ssl</literal>. It is recommended not to

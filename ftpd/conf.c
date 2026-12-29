@@ -1173,7 +1173,7 @@ void parse_decls(struct sym *sym)
 	    parse_aclconf(sym, ARG_BOOL, &resolve_ids, NULL);
 	    continue;
 	case S_allowdotfiles:
-	    // dotfiles [ acl [not] <aclname> ] = (permit|deny)
+	    // allow-dotfiles [ acl [not] <aclname> ] = (permit|deny)
 	    parse_aclconf(sym, ARG_BOOL, &allow_dotfiles, NULL);
 	    continue;
 	case S_authenticationfailures:
