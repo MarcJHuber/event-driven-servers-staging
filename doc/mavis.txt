@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: cbfa0201eb359901373d4a6724cd2111ac9bb39c $
+   $Id: 44c6b4988d80c2aba3423fa458cf7d94548c75b5 $
      __________________________________________________________
 
    Table of Contents
@@ -962,6 +962,26 @@ session  required       pam_opendirectory.so
    This module implements limitations on the number of failed
    authentications per IP address. That information is kept on
    disk and is shared between worker instances.
+
+   The module makes its directory, and reads, writes and removes
+   the count files, with the effective user and group IDs of
+   userid and groupid. If the module cannot change to these IDs at
+   the start, it logs an error and uses no directory. Then the
+   module refuses each request of the type AUTH (the requests that
+   it counts, for example ASCII and PAP logins), and such a
+   request does not go to the backend: without its directory, the
+   module cannot apply the limit. Other requests go to the next
+   module. If it cannot change to these IDs for a login, the login
+   fails and the request does not go to the backend. If it cannot
+   change to these IDs after a login, the count does not change.
+   But if the first ID change fails with EPERM or EINVAL and the
+   real and the effective user ID are not 0, the module does not
+   change the IDs: it uses the directory with the IDs of the
+   daemon, and the process logs this once. This is normally the
+   case for a daemon that does not run as root and has no
+   capability to change IDs, or that runs in a user namespace
+   without these IDs. If the module cannot change back to the
+   earlier IDs, the process ends.
      __________________________________________________________
 
 5.2.12.1. Configuration directives
@@ -1050,6 +1070,24 @@ session  required       pam_opendirectory.so
    not remove old cache files. You can remove cache files at any
    time, but do not remove the .t files: without its .t file, the
    old answers of a user before the first removal are valid again.
+
+   The module uses its directory with the effective user and group
+   IDs of userid and groupid. If the module cannot change to these
+   IDs at the start, it logs an error and uses no directory. If it
+   cannot change to these IDs to read a cache file, the request
+   goes to the backend. If it cannot change to these IDs to read a
+   .t file, the request goes to the backend, and the module does
+   not keep the answer. If it cannot change to these IDs to write
+   or remove a cache file, the file does not change. If it cannot
+   change to these IDs to write a .t file, this is a failed write
+   of the .t file. But if the first ID change fails with EPERM or
+   EINVAL and the real and the effective user ID are not 0, the
+   module does not change the IDs: it uses the directory with the
+   IDs of the daemon, and the process logs this once. This is
+   normally the case for a daemon that does not run as root and
+   has no capability to change IDs, or that runs in a user
+   namespace without these IDs. If the module cannot change back
+   to the earlier IDs, the process ends.
      __________________________________________________________
 
 5.2.13.1. Configuration directives
