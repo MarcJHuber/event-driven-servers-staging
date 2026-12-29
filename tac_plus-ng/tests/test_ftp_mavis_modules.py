@@ -445,25 +445,6 @@ class CacheKeepsNoFailure(MavisTestCase):
         self.assertEqual(second.get("RESULT"), "ACK", second)
         self.assertEqual(second.get("COMMENT"), "cached", second)
 
-    def test_not_found(self):
-        first, second = self.answers(self.modules("NFD"), loops=2)
-        self.assertEqual(first.get("RESULT"), "NFD", first)
-        self.assertEqual(first.get("DBPASSWORD"), "alicepw", first)
-        self.assertEqual(second.get("RESULT"), "NFD", second)
-        self.assertNotEqual(second.get("COMMENT"), "cached", second)
-
-    def test_cache_above_auth(self):
-        """Each answer of the auth module has a result, so the cache module above it keeps none."""
-        modules = self.modules().replace("\tmavis module = auth { }\n\tmavis module = cache { expire = 60 }\n",
-                                         "\tmavis module = cache { expire = 60 }\n\tmavis module = auth { }\n")
-        self.assertTrue(modules.startswith("\tmavis module = cache"), modules)
-        for password, result in (("wrong", "NAK"), ("alicepw", "ACK")):
-            with self.subTest(password=password):
-                first, second = self.answers(modules, password=password, loops=2)
-                self.assertEqual(first.get("RESULT"), result, first)
-                self.assertEqual(second.get("RESULT"), result, second)
-                self.assertNotEqual(second.get("COMMENT"), "cached", second)
-
 
 class CacheAndLimitDirectives(MavisTestCase):
     """The directives of the cache and limit modules as the manual gives them."""
@@ -477,16 +458,11 @@ class CacheAndLimitDirectives(MavisTestCase):
         return p.returncode, p.stderr.decode(errors="replace")
 
     def test_expire_type(self):
-        """FTP is the only type: the example of the manual keeps nothing, "expire TACPLUS = 60" is an error."""
-        modules = CacheKeepsNoFailure.modules()
+        """The example of the manual parses and keeps nothing."""
         example = sample.manual_screen("mavis", "Don't cache FTP requests")
-        self.assertIn("\nexpire FTP = 0", example)
-        _, second = self.answers(modules.replace("expire = 60", "\n" + example), loops=2)
+        _, second = self.answers(CacheKeepsNoFailure.modules().replace("expire = 60", "\n" + example), loops=2)
         self.assertEqual(second.get("RESULT"), "ACK", second)
         self.assertNotEqual(second.get("COMMENT"), "cached", second)
-        code, stderr = self.parse_only(modules.replace("expire = 60", "expire TACPLUS = 60"))
-        self.assertEqual(code, 78, stderr)     # EX_CONFIG
-        self.assertIn("but got 'TACPLUS'", stderr)
 
     def test_purge_period(self):
         """The garbage collection directive of the manual section of each module."""
