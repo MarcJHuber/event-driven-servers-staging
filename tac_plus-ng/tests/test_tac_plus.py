@@ -100,6 +100,31 @@ class Smoke(TacPlusTestCase):
         self.assertTrue(self.connect().acct("alice", ["task_id=1", "service=shell"]).ok)
 
 
+class ServiceCmd(TacPlusTestCase):
+    """service=cmd is no command authorization: it fails as a request without a known service."""
+
+    CONFIG = """
+	user = alice {
+		default service = permit
+		service = shell {
+			default command = permit
+			cmd = show { message permit = "%c" }
+		}
+	}
+"""
+
+    def test_service_cmd_fails(self):
+        for args in (["service=cmd", "x=1"], ["service=cmd"], ["service=cmd", "cmd=show"]):
+            with self.subTest(args=args):
+                r = self.connect().author("alice", args)
+                self.assertEqual((r.status_name, r.data), ("FAIL", b"No known service/protocol in authorization request"))
+
+    def test_command_authorization_still_passes(self):
+        """The message shows that authorize_cmd() got the command name."""
+        r = self.connect().author("alice", ["service=shell", "cmd=show"])
+        self.assertEqual((r.status_name, r.server_msg), ("PASS_ADD", "show"))
+
+
 class ReplyArgumentLimits(ReplyArgumentLimitTests, TacPlusTestCase):
     CONFIG = "".join("""
 	user = %s {
