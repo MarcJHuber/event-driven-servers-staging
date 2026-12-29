@@ -310,13 +310,15 @@ class DatagramsOfOneSourcePort(DaemonTestCase):
         return udp_client(self, d)
 
     def test_request_after_a_datagram_that_is_no_packet(self):
+        """One daemon for all cases; each case sends from a port of its own."""
+        d = self.start_daemon(POLICY, udp=True, spawnd=self.SPAWND)
         for name, bad in (("1 byte", b"\x01"), ("19 bytes", access_request(2)[:19]),
                           ("Length 200", with_length(access_request(2), 200)),
                           ("Length 10", with_length(access_request(2), 10)),
                           ("larger than RFC 2865 3 allows", large_request(2, 4500)),
                           ("code 38, Length below the size", DTLS13_RECORD)):
             with self.subTest(name):
-                s = self.client()
+                s = udp_client(self, d)
                 s.send(access_request(1))
                 self.assertEqual(replies(s, 1, 5.0), {1})
                 s.send(bad)
