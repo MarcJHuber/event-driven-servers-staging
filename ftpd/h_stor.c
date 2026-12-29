@@ -208,7 +208,7 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
 	    if (stou)
 		replyf(ctx, "125 FILE: %s\r\n", ctx->filename + ctx->rootlen);
 	    else
-		replyf(ctx, MSG_125_Starting_dc, ctx->use_ascii ? "ASCII" : "BINARY", ctx->use_tls_d ? "TLS " : "");
+		replyf(ctx, MSG_125_Starting_dc, ctx->use_ascii ? "ASCII" : "BINARY", open_data_tls(ctx));
 	} else {
 	    if (stou)
 		replyf(ctx, "150 FILE: %s\r\n", ctx->filename + ctx->rootlen);

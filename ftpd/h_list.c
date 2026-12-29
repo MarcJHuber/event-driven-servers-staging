@@ -82,7 +82,7 @@ void xlist_done(struct context *ctx, int cur __attribute__((unused)))
     }
 
     if (io_get_cb_o(ctx->io, ctx->dfn) == (void *) buffer2socket || is_connected(ctx->dfn))
-	replyf(ctx, MSG_125_Starting_dc, "ASCII", ctx->use_tls_d ? "TLS " : "");
+	replyf(ctx, MSG_125_Starting_dc, "ASCII", open_data_tls(ctx));
     else
 	replyf(ctx, MSG_150_Opening_dc, "ASCII", ctx->use_tls_d ? "TLS " : "");
 

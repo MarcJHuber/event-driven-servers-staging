@@ -373,6 +373,18 @@ void data_protection_set(struct context *ctx, int use_tls)
 #endif
 }
 
+/* "TLS " in a 125 reply: a set-up data connection keeps the TLS state of its start, a new one gets PROT */
+const char *open_data_tls(struct context *ctx __attribute__((unused)))
+{
+#ifdef WITH_SSL
+    if (ctx->ssl_d || (ctx->use_tls_d && io_get_cb_o(ctx->io, ctx->dfn) == (void *) connect_data))
+	return "TLS ";
+    return "";
+#else
+    return "";
+#endif
+}
+
 int cleanup_file(struct context *ctx, int cur __attribute__((unused)))
 {
     int result = 0;

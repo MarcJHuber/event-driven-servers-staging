@@ -51,19 +51,18 @@ void h_stat(struct context *ctx, char *arg)
 	    reply(ctx, MSG_unprotected);
 
 	reply(ctx, MSG_Protection_data);
-	if (ctx->use_tls_d) {
-	    if (ctx->ssl_d) {
-		const char *ci = SSL_get_cipher(ctx->ssl_d);
-		int bi = SSL_get_cipher_bits(ctx->ssl_d, NULL);
-		const char *ve = SSL_get_cipher_version(ctx->ssl_d);
+	if (ctx->ssl_d) {	// an open TLS data connection stays TLS after PROT C
+	    const char *ci = SSL_get_cipher(ctx->ssl_d);
+	    int bi = SSL_get_cipher_bits(ctx->ssl_d, NULL);
+	    const char *ve = SSL_get_cipher_version(ctx->ssl_d);
 
-		if (ci && bi && ve)
-		    replyf(ctx, MSG_protected_cipher, ci, bi, ve);
-		else
-		    reply(ctx, MSG_handshake);
-	    } else
-		reply(ctx, MSG_protected);
-	} else
+	    if (ci && bi && ve)
+		replyf(ctx, MSG_protected_cipher, ci, bi, ve);
+	    else
+		reply(ctx, MSG_handshake);
+	} else if (ctx->use_tls_d)
+	    reply(ctx, MSG_protected);
+	else
 	    reply(ctx, MSG_unprotected);
 #endif				/* WITH_SSL */
 

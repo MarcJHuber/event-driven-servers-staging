@@ -123,12 +123,12 @@ void h_retr(struct context *ctx, char *arg)
 	     * For ASCII and on-the-fly conversions we don't know transfer sizes.
 	     */
 	    if (ctx->use_ascii)
-		replyf(ctx, MSG_125_Starting_dc, "ASCII", ctx->use_tls_d ? "TLS " : "");
+		replyf(ctx, MSG_125_Starting_dc, "ASCII", open_data_tls(ctx));
 	    else if (ctx->conversion == CONV_NONE)
 		replyf(ctx, MSG_125_Starting_dc_bytes,
-		       ctx->use_tls_d ? "TLS " : "", (unsigned long long) ctx->remaining - (unsigned long long) ctx->io_offset);
+		       open_data_tls(ctx), (unsigned long long) ctx->remaining - (unsigned long long) ctx->io_offset);
 	    else
-		replyf(ctx, MSG_125_Starting_dc, "Binary", ctx->use_tls_d ? "TLS " : "");
+		replyf(ctx, MSG_125_Starting_dc, "Binary", open_data_tls(ctx));
 	} else {
 	    if (ctx->use_ascii)
 		replyf(ctx, MSG_150_Opening_dc, "ASCII", ctx->use_tls_d ? "TLS " : "");
