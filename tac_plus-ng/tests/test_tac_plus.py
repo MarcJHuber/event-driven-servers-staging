@@ -18,8 +18,8 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import (GROUP_DB, LINUX, DaemonTestCase, Stub, config, crypto, features, needs_loopback_net, prefix,
-                     run_with_group_db, sample)
+from tactest import (GROUP_DB, LINUX, DaemonTestCase, Stub, Syslog, config, crypto, features, needs_loopback_net, needs_syslog,
+                     prefix, run_with_group_db, sample, syslog_outside)
 from tactest.daemon import cpu_ns, cpu_seconds, parse_only, proc_stat, sanitizers
 from tactest.tacacs import (ACCT_FLAG_STOP, AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
                             VERSION_ONE, AuthenReply, Packet)
@@ -2485,6 +2485,10 @@ class CommandWithLineFeed(TacPlusTestCase):
     def test_pcre2_rule_with_any_newline_does_not_match_before_a_last_newline(self):
         self.assertEqual(self.author("cmd=dir", "cmd-arg=flash:\x0b"), "FAIL")
 
+    def test_vertical_tab_reaches_the_command_rules(self):
+        """The check refuses only LF and CR: /^x/ permits a value with a VT."""
+        self.assertEqual(self.author("cmd=ping", "cmd-arg=x\x0btest"), "PASS_ADD")
+
     def test_line_feed_after_a_permitted_prefix(self):
         """/^x/ matches the first line; only the refusal of the LF stops the second one."""
         self.assertEqual(self.author("cmd=ping", "cmd-arg=x\nreload"), "FAIL")
@@ -2494,6 +2498,22 @@ class CommandWithLineFeed(TacPlusTestCase):
 
     def test_line_feed_in_another_argument(self):
         self.assertEqual(self.author("cmd=ping", "cmd-arg=x", "x=1\ny=2"), "FAIL")
+
+    @needs_syslog
+    @unittest.skipIf(os.environ.get("TACTEST_DEBUG"), "with a debug mask, the worker logs to stderr")
+    def test_refusal_is_logged(self):
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        d = self.start_daemon(self.CONFIG)
+        with d.connect() as c:
+            self.assertEqual(c.author("alice", ["service=shell", "cmd=show", "cmd-arg=running-config\nversion"]).status_name, "FAIL")
+        text = b"Illegal arg from NAS: argument 3 has a line feed or carriage return"
+        # the daemon logs before it sends the reply
+        deadline = time.monotonic() + 5
+        while not any(text in m for m in log.messages) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(any(text in m for m in log.messages), log.messages)
 
     def test_refused_command_is_in_the_authorization_log(self):
         """The log record has the escaped arguments, also for a user that is not in the configuration."""
