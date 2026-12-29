@@ -2186,10 +2186,6 @@ void eap_radius_request(tac_session *session)
 	    return;
 	}
 	str_set(&session->username, mem_strdup(session->mem, es->identity.txt), es->identity.len);
-	if (!session->username.txt) {
-	    eap_send_failure(session, es, identifier);
-	    return;
-	}
 	session->eap.identity = session->username.txt;
 	session->eap.identity_len = session->username.len;
 	memcpy(session->eap.state, es->state, es->state_len);
