@@ -115,7 +115,7 @@ NEEDS_OPENSSL_CONFIGS = (
     "bad-eap-cert-file.cfg",
 )
 
-# bad config: text its error output must contain
+# bad config: text its error output must contain, or a tuple of texts that it must all contain
 BAD_CONFIG_ERRORS = {
     "bad-cron-day-name.cfg": "Unrecognized 'cron' style time specification '* * * * Xyz'",
     "bad-cron-day-of-month-32.cfg": "Unrecognized 'cron' style time specification '* * 32 * *'",
@@ -125,7 +125,8 @@ BAD_CONFIG_ERRORS = {
     "bad-cron-month-13.cfg": "Unrecognized 'cron' style time specification '* * * 13 *'",
     "bad-cron-month-name.cfg": "Unrecognized 'cron' style time specification '* * * Foo *'",
     "bad-cron-month-zero.cfg": "Unrecognized 'cron' style time specification '* * * 0 *'",
-    "bad-eap-cert-file.cfg": "realm default: EAP TLS initialization failed",
+    "bad-eap-cert-file.cfg": ("EAP TLS configuration failed", "No such file or directory",
+                              "realm default: EAP TLS initialization failed"),
     "bad-eap-identity-source.cfg": "Expected cert-cn, cert-san, or eap-identity",
     "bad-eap-identity-verify.cfg": "eap-identity-source = eap-identity requires verify-client = no",
     "bad-eap-max-message-high.cfg": "EAP max-message must be between 4 and 65535",
@@ -1124,8 +1125,8 @@ class AliasFromAnIncludedFile(unittest.TestCase):
 
 
 class OwnConfigs(unittest.TestCase):
-    def own_config(self, path, tmp):
-        """The file for -P: for a config that names $tmp, a copy in tmp with the files of a test CA in tmp/ca."""
+    def own_config(self, path, tmp, with_ca):
+        """The file for -P: for a config that names $tmp, a copy in tmp; with_ca puts the files of a test CA in tmp/ca."""
         name = os.path.basename(path)
         if name in NEEDS_OPENSSL_CONFIGS and "openssl" not in features():
             self.skipTest("needs an OpenSSL build")
@@ -1133,10 +1134,10 @@ class OwnConfigs(unittest.TestCase):
             text = f.read()
         if "$tmp" not in text:
             return path
-        if not tls.openssl_available():
-            self.skipTest("no openssl command to make certificates")
         ca_dir = os.path.join(tmp, "ca")
-        if not os.path.isdir(ca_dir):
+        if with_ca and not os.path.isdir(ca_dir):
+            if not tls.openssl_available():
+                self.skipTest("no openssl command to make certificates")
             ca = tls.CA("parse-own-configs-ca")
             try:
                 os.mkdir(ca_dir)
@@ -1156,7 +1157,7 @@ class OwnConfigs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             for path in good:
                 with self.subTest(config=os.path.basename(path)):
-                    code, out = check(self.own_config(path, tmp))
+                    code, out = check(self.own_config(path, tmp, with_ca=True))
                     self.assertEqual(code, 0, out)
 
     def test_bad_configs_are_rejected(self):
@@ -1166,11 +1167,14 @@ class OwnConfigs(unittest.TestCase):
             for path in bad:
                 name = os.path.basename(path)
                 with self.subTest(config=name):
-                    code, out = check(self.own_config(path, tmp))
+                    # without the CA files: each bad config must fail before it loads them, or on a missing file
+                    code, out = check(self.own_config(path, tmp, with_ca=False))
                     self.assertGreater(code, 0, out)
                     self.assertEqual(sanitizer_findings(out), [], out)
                     self.assertIn(name, out, "the error doesn't name the file")
-                    self.assertIn(BAD_CONFIG_ERRORS[name], out)
+                    texts = BAD_CONFIG_ERRORS[name]
+                    for text in (texts,) if isinstance(texts, str) else texts:
+                        self.assertIn(text, out)
 
     def test_harness_base_config_parses(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -147,13 +147,7 @@
       so <literal>-P</literal> does not load it.
       A file that does not load is a configuration error: <literal>-P</literal>
       prints the realm, the directive, the file and the OpenSSL reason on
-      standard error and exits with code 78 (<literal>EX_CONFIG</literal>).
-      For a realm with EAP-TLS, <literal>-P</literal> also loads the
-      <literal>cert-file</literal>, <literal>key-file</literal> and
-      <literal>ca-file</literal> of the <literal>eap</literal> block.
-      If one of them does not load, <literal>-P</literal> prints the realm
-      and the OpenSSL reason and exits with code 70
-      (<literal>EX_SOFTWARE</literal>).</para>
+      standard error and exits with code 78 (<literal>EX_CONFIG</literal>).</para>
       <para>The running daemon does not stop for such an error. Each worker
       process reads the configuration when it starts. If a TLS file of a
       realm does not load, the worker logs the error with the realm, the
@@ -172,6 +166,13 @@
       Plain TACACS+ and RADIUS keep working.
       Use <literal>-P</literal> before a start or a reload to find such an
       error.</para>
+      <para>For a realm with EAP-TLS, <literal>-P</literal> also loads the
+      <literal>cert-file</literal>, <literal>key-file</literal> and
+      <literal>ca-file</literal> of the <literal>eap</literal> block.
+      If one of them does not load, <literal>-P</literal> prints the realm
+      and the OpenSSL reason on standard error and exits with code 70
+      (<literal>EX_SOFTWARE</literal>). A worker process that reads such a
+      configuration logs the error and exits with code 70.</para>
       <para>The <literal>-d</literal> switch enables debugging. You most
       likely don't want to use this. Read the source if you need to.</para>
       <para>The <literal>-i</literal> option is only honoured if the build-in
