@@ -191,6 +191,14 @@ static void buffer2socket_mapped(struct context *ctx, int cur __attribute__((unu
 	    Debug((DEBUG_BUFFER, "- %s: sendfile fallback\n", __func__));
 	    return;
 	}
+	if (l == 0 && min > 0) {	// nothing sent: at the end of a file that became shorter, else a BSD EAGAIN
+	    struct stat st;
+	    if (fstat(ctx->ffn, &st) || st.st_size <= ctx->offset) {
+		data_failed(ctx, ctx->dfn);
+		Debug((DEBUG_BUFFER, "- %s: file shorter\n", __func__));
+		return;
+	    }
+	}
 	ctx->iomode_fixed = 1, ctx->remaining -= l;
     }				/* IOMODE_sendfile */
     else
