@@ -2169,8 +2169,8 @@ class StringWithNul(DaemonTestCase):
 			if (client.address =~ /^abc$$/) set radius[Reply-Message] = "client pcre"
 			if (client.address =~ "^abc$$") set radius[Reply-Message] = "client posix"
 			if (device.port =~ /^port42$$/) set radius[Reply-Message] = "port pcre"
-			if (radius[Calling-Station-Id] != "") set radius[Reply-Message] = "attribute not empty"
-			if (client.address != "") set radius[Reply-Message] = "client not empty"
+			if (radius[Calling-Station-Id] != "") set radius[Reply-Message] = "attribute not equal to empty"
+			if (client.address != "") set radius[Reply-Message] = "client not equal to empty"
 			if (device.port == "5") set radius[Reply-Message] = "port number"
 			permit
 		}
@@ -2191,7 +2191,7 @@ class StringWithNul(DaemonTestCase):
         self.assertEqual(r.code_name, "Access-Accept", r)
         return r.get(radius.REPLY_MESSAGE)
 
-    ALL = [b"equal", b"posix", b"pcre", b"client pcre", b"client posix", b"port pcre", b"attribute not empty", b"client not empty"]
+    ALL = [b"equal", b"posix", b"pcre", b"client pcre", b"client posix", b"port pcre", b"attribute not equal to empty", b"client not equal to empty"]
 
     def test_without_nul(self):
         self.assertEqual(self.messages(b"abc"), self.ALL)
@@ -2201,7 +2201,7 @@ class StringWithNul(DaemonTestCase):
 
     def test_leading_nul_is_a_missing_value(self):
         """Nothing before the NUL: the value is missing, as for User-Name, so "!=" holds for both spellings."""
-        self.assertEqual(self.messages(b"\0suffix"), [b"not equal", b"port pcre", b"attribute not empty", b"client not empty"])
+        self.assertEqual(self.messages(b"\0suffix"), [b"not equal", b"port pcre", b"attribute not equal to empty", b"client not equal to empty"])
 
     def test_nas_port_for_a_nas_port_id_with_no_text(self):
         """As for a missing NAS-Port-Id, NAS-Port gives the port."""
