@@ -59,8 +59,8 @@ from unittest import mock
 
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, cpu_seconds, features, needs_loopback_net, needs_syslog,
                      needs_udp_diag, needs_wchan, radius, sample, syslog_outside, tacacs, tls, udp_diag_missing, wchan)
-from tactest.daemon import (alive, binary, candidate_ports, free_udp_port, parse_only, proc_stat, process_title, sigstop,
-                            spawnd_queue, udp_sockets, unix_diag_missing)
+from tactest.daemon import (alive, binary, candidate_ports, complete_lines, exiting, free_udp_port, parse_only, proc_stat,
+                            process_title, sigstop, spawnd_queue, udp_sockets, unix_diag_missing)
 from test_eap import CRL_PL_MODULE, CrlPerlModuleBasedir, chain_file, crl_perl_missing, revoke
 from test_process import DoneMessagesWaitForSpawnd, resume
 
@@ -1961,12 +1961,16 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
             d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, check=False,  # the old workers end
                                   spawnd='\tspawn { exec = "%s" }\n' % wrapper)
 
-        def environ(pid):
+        def environ(pid, starttime):
             try:
                 with open("/proc/%d/environ" % pid, "rb") as f:
                     return f.read()
             except FileNotFoundError:   # an old worker that ended
                 return b""
+            except PermissionError:     # an old worker that exits, or a new process with its pid (see exiting())
+                if exiting(pid, starttime):
+                    return b""
+                raise
 
         # the first worker has its configuration: only a worker of the new image can answer the probe of d.reload()
         with d.connect() as c:
@@ -1974,9 +1978,9 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
         for when in ("start", "reload"):
             if when == "reload":
                 d.reload()
-            for pid in [d.pid, *d.workers()]:
+            for pid, starttime in [(d.pid, None), *d.workers().items()]:
                 with self.subTest(when=when, pid=pid):
-                    names = [entry.split(b"=", 1)[0] for entry in environ(pid).split(b"\0")]
+                    names = [entry.split(b"=", 1)[0] for entry in environ(pid, starttime).split(b"\0")]
                     self.assertNotIn(b"SPAWND_SECRET", names)
         directory = os.path.dirname(wrapper)
         started = [os.path.join(directory, n) for n in os.listdir(directory) if n.startswith("worker.env.")]
@@ -4161,7 +4165,8 @@ class Radius11OverDtls(TlsTestCase):
 class LossyRelay:
     """A UDP relay to server for one client; drop(datagram, from_server) is true for a datagram to drop.
 
-    sent(datagram) runs after the relay sent a datagram of the client to server.
+    sent(datagram) runs after the relay sent a datagram of the client to server. close() first relays the datagrams
+    that wait in its sockets.
     """
 
     def __init__(self, server, drop, sent=None):
@@ -4179,8 +4184,12 @@ class LossyRelay:
 
     def run(self):
         client = None
-        while self.running:
-            for s in select.select([self.front, self.back], [], [], 0.1)[0]:
+        while True:
+            running = self.running     # after close(), one more pass without a wait reads what the socket buffers hold
+            ready = select.select([self.front, self.back], [], [], 0.1 if running else 0)[0]
+            if not running and not ready:
+                return
+            for s in ready:
                 try:
                     if s is self.front:
                         data, client = self.front.recvfrom(65536)
@@ -4417,6 +4426,7 @@ class DtlsHelloInFragments(DtlsCookie, TlsTestCase):
     def login(self, version, options, stopped=False, d=None):
         """Access-Request through a relay that keeps the datagrams: the reply code, and [(from the daemon, datagram)].
 
+        The list holds each datagram of the client up to the end of s_client.
         stopped: spawnd is stopped until the relay has sent a fragment of the first ClientHello after the first one.
         The relay then drops a resend of the first ClientHello.
         """
@@ -4454,6 +4464,8 @@ class DtlsHelloInFragments(DtlsCookie, TlsTestCase):
             code = r.code_name
         except (TimeoutError, ConnectionError) as e:
             code = repr(e)[:300]
+        sock.close()    # s_client can send after it gets the reply: its last datagrams wait in the relay socket
+        relay.close()
         return code, list(seen)
 
     def assertCookieFirst(self, seen):
@@ -5455,7 +5467,7 @@ class PeerCertIntermediateCa(TlsTestCase):
         """(msgid, verify code) of the CONN-START or CONN-REJECT of the client port, from offset on."""
         deadline = time.monotonic() + 10.0
         while True:
-            for line in d.read_log("connection", offset).split("\n")[:-1]:     # the last line can be incomplete
+            for line in complete_lines(d.read_log("connection", offset)).splitlines():
                 head, peer_port, verify_code = line.split("\t")
                 msgid = head.rsplit(" ", 1)[1]
                 if msgid in ("CONN-START", "CONN-REJECT") and int(peer_port) == port:

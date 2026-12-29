@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: cbfa0201eb359901373d4a6724cd2111ac9bb39c $
+   $Id: a9a72e7503b834ac90f7a676cf591a68d903d419 $
      __________________________________________________________
 
    Table of Contents
@@ -206,7 +206,12 @@ Marc Huber
 
      * alias =name{ ... }
        Defines an alias for the configuration directives inside
-       the curly brackets.
+       the curly brackets. Do not use the name of the alias inside
+       its own curly brackets after a token that the alias stores:
+       this gives a parse error. The alias stores a token from
+       another alias or from an included file. An empty alias
+       gives no token. The alias does not store the include and
+       regex-match-case directives, so they give no token.
      * debug =Level ...
        Level can be either a integer value or a sequence of
        debugging keywords, each of which may, optionally, start
@@ -399,6 +404,8 @@ customer2:whatever:10000:10002:anon:/home/customers/customer2:/:/C=DE/ST
 =...
 admin:whatever:10000:10001,10002:real:/home/customers:/admin
        This configuration directive is mandatory.
+       A line of 8191 bytes or more, or a line with a NUL byte, is
+       logged and skipped.
      * userid ( min | max ) UserID
        This directive specifies upper and lower UID limits.
      * groupid ( min | max ) GroupID
@@ -453,6 +460,11 @@ admin:whatever:10000:10001,10002:real:/home/customers:/admin
    for faster processing of subsequent queries for the same data.
    For most applications, it has to be loaded after the auth
    module.
+
+   The module keeps only an answer that has a DBPASSWORD and no
+   result, because it keeps no result. It does not keep an answer
+   with a result, for example ACK, ERR or NAK, or an answer
+   without a DBPASSWORD, for example from the anonftp module.
 
    The module does not keep a refused answer: a FAIL with a
    malformed list, for example after a match error of a filter
@@ -844,6 +856,11 @@ memberof filter = /(?i)^cn=ops,dc=/
    namespace without these IDs. If the module cannot change back
    to the earlier IDs, the process ends.
 
+   The GIDS attribute gets the group ids of the user. When they do
+   not fit into 1024 bytes (2048 bytes for pammavis, 4096 bytes
+   for pammavis-mt), the answer is NAK (a failure, not a back-end
+   error) with the comment group list incomplete.
+
    Please take care not to use PAM modules with login delays
    enabled. E.g., for the pam_unix module, configure your PAM
    subsystem to use the nodelay (or whatever it's called in your
@@ -962,6 +979,26 @@ session  required       pam_opendirectory.so
    This module implements limitations on the number of failed
    authentications per IP address. That information is kept on
    disk and is shared between worker instances.
+
+   The module makes its directory, and reads, writes and removes
+   the count files, with the effective user and group IDs of
+   userid and groupid. If the module cannot change to these IDs at
+   the start, it logs an error and uses no directory. Then the
+   module refuses each request of the type AUTH (the requests that
+   it counts, for example ASCII and PAP logins), and such a
+   request does not go to the backend: without its directory, the
+   module cannot apply the limit. Other requests go to the next
+   module. If it cannot change to these IDs for a login, the login
+   fails and the request does not go to the backend. If it cannot
+   change to these IDs after a login, the count does not change.
+   But if the first ID change fails with EPERM or EINVAL and the
+   real and the effective user ID are not 0, the module does not
+   change the IDs: it uses the directory with the IDs of the
+   daemon, and the process logs this once. This is normally the
+   case for a daemon that does not run as root and has no
+   capability to change IDs, or that runs in a user namespace
+   without these IDs. If the module cannot change back to the
+   earlier IDs, the process ends.
      __________________________________________________________
 
 5.2.12.1. Configuration directives
@@ -1050,6 +1087,24 @@ session  required       pam_opendirectory.so
    not remove old cache files. You can remove cache files at any
    time, but do not remove the .t files: without its .t file, the
    old answers of a user before the first removal are valid again.
+
+   The module uses its directory with the effective user and group
+   IDs of userid and groupid. If the module cannot change to these
+   IDs at the start, it logs an error and uses no directory. If it
+   cannot change to these IDs to read a cache file, the request
+   goes to the backend. If it cannot change to these IDs to read a
+   .t file, the request goes to the backend, and the module does
+   not keep the answer. If it cannot change to these IDs to write
+   or remove a cache file, the file does not change. If it cannot
+   change to these IDs to write a .t file, this is a failed write
+   of the .t file. But if the first ID change fails with EPERM or
+   EINVAL and the real and the effective user ID are not 0, the
+   module does not change the IDs: it uses the directory with the
+   IDs of the daemon, and the process logs this once. This is
+   normally the case for a daemon that does not run as root and
+   has no capability to change IDs, or that runs in a user
+   namespace without these IDs. If the module cannot change back
+   to the earlier IDs, the process ends.
      __________________________________________________________
 
 5.2.13.1. Configuration directives
@@ -1160,6 +1215,15 @@ mavis module = external {
    as root and has no capability to change IDs, or that runs in a
    user namespace without these IDs. If the module cannot change
    back to the earlier IDs, the process ends.
+
+   A line of a password, ftpusers, shells or sslusers file that
+   does not fit into the read buffer (16383 bytes for the password
+   file, 8191 bytes for the others) is logged and skipped. A line
+   with a NUL byte is also skipped. The lines after it are read.
+
+   The GIDS attribute gets the group ids of the user. When they do
+   not fit into 1024 bytes, the module answers NAK (a failure, not
+   a back-end error) with the comment group list incomplete.
      __________________________________________________________
 
 5.2.14.1. Configuration directives
@@ -1176,6 +1240,11 @@ mavis module = external {
        Select UNIX password file. If this is omitted, the systems
        UNIX accounts are used. On *BSD systems you may wish to set
        path to /etc/master.passwd.
+       Without this directive, on Linux and Solaris the module
+       reads the password from the shadow password file with
+       getspnam(3), with the user IDs that the start of the module
+       section gives. If the user is not in that file, the module
+       does not answer. On other systems, set this directive.
      * shells file = Path
        Select shells file (default: /etc/shells).
      * sslusers file = Path

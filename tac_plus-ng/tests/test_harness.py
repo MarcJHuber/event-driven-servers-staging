@@ -37,6 +37,7 @@ import contextlib
 import errno
 import glob
 import io
+import json
 import os
 import re
 import resource
@@ -833,6 +834,42 @@ class ProcessTitle(unittest.TestCase):
 
         with mock.patch("builtins.open", open_then_reap):
             self.assertEqual(daemon.process_title(p.pid), b"")
+
+
+class Exiting(unittest.TestCase):
+    """exiting(pid, starttime) is True only for a process that is not the one with this pid and starttime any more."""
+
+    @staticmethod
+    def environ(pid):
+        with open("/proc/%d/environ" % pid, "rb") as f:
+            return f.read()
+
+    def process(self):
+        p = subprocess.Popen(["sleep", "30"], env={"TACTEST": "1"})
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        # Popen() returns when execve() closes the close-on-exec fds, before create_elf_tables() sets the environment
+        self.assertEqual(poll(lambda: self.environ(p.pid), 5), b"TACTEST=1\0")
+        return p, proc_stat(p.pid)[2]
+
+    @unittest.skipUnless(LINUX, "/proc")
+    @unittest.skipIf(os.geteuid() == 0, "root opens the /proc files of each process")
+    def test_zombie(self):
+        """Root owns the /proc files of a zombie, so the open of its environ gets EACCES: exiting() is True."""
+        p, start = self.process()     # process() read its environ
+        self.assertFalse(daemon.exiting(p.pid, start))
+        os.kill(p.pid, signal.SIGKILL)      # not reaped: a zombie
+        self.assertTrue(poll(lambda: proc_stat(p.pid)[0] == "Z", 5))
+        with self.assertRaises(PermissionError):
+            open("/proc/%d/environ" % p.pid, "rb").close()
+        self.assertTrue(daemon.exiting(p.pid, start))
+
+    @unittest.skipUnless(LINUX, "/proc")
+    def test_other_starttime(self):
+        """A live process with another starttime has a reused pid."""
+        p, start = self.process()
+        self.assertFalse(daemon.exiting(p.pid, start))
+        self.assertTrue(daemon.exiting(p.pid, start + 1))
 
 
 class SigStop(unittest.TestCase):
@@ -1676,6 +1713,38 @@ class Sigstop(unittest.TestCase):
         p.wait()
         with self.assertRaises(ProcessLookupError):
             daemon.sigstop(p.pid)
+
+
+class PartialLastLine(unittest.TestCase):
+    """A reader of a file that another process appends to sees only the lines that end with a line feed."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="tactest-partial-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.daemon = Daemon.__new__(Daemon)    # only the methods that read the files of tmp
+        self.daemon.tmp = self.tmp
+
+    def append(self, name, text):
+        with open(os.path.join(self.tmp, name), "a") as f:
+            f.write(text)
+
+    def test_stub_journal(self):
+        stub = mavis_stub.Stub(self.daemon)
+        first = {"pid": 1, "n": 8, "type": "CRL", "user": "mavis-user", "result": "ACK"}
+        self.append("stub.log", json.dumps(first) + "\n" + '{"pid": 1, "n": 9, "type": "CRL", "user": "mavis-user", "')
+        self.assertEqual(stub.requests(), [first])
+        self.append("stub.log", 'result": "NAK"}\n')
+        self.assertEqual([e["n"] for e in stub.requests(type="CRL")], [8, 9])
+
+    def test_wait_log(self):
+        d = self.daemon
+        self.append("masked.log", "first line\n\tusername secret 0 *** xx")
+        with self.assertRaises(AssertionError):
+            d.wait_log("masked", "\tusername secret 0 ***", timeout=0.1)
+        self.assertTrue(d.wait_log("masked", "\tusername secret 0 ***", timeout=0.1, whole_lines=False).endswith("xx"))
+        self.append("masked.log", "x end\n")
+        self.assertEqual(d.wait_log("masked", "\tusername secret 0 ***", timeout=0.1),
+                         "first line\n\tusername secret 0 *** xxx end\n")
 
 
 class ScratchFiles(unittest.TestCase):

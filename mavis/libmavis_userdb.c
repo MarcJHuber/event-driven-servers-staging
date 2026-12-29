@@ -62,7 +62,7 @@ static int mavis_parse_in(mavis_ctx * mcx, struct sym *sym)
 		switch (sym->code) {
 		case S_password:
 		    sym_get(sym);
-		    parse(sym, S_equal);
+		    parse_secret(sym, S_equal);
 		    switch (sym->code) {
 		    case S_mavis:
 		    case S_clear:
@@ -72,7 +72,10 @@ static int mavis_parse_in(mavis_ctx * mcx, struct sym *sym)
 			parse_error_expect(sym, S_clear, S_crypt, S_mavis, S_unknown);
 		    }
 		    u->passwd_type = sym->code;
-		    sym_get(sym);
+		    if (u->passwd_type == S_mavis)
+			sym_get(sym);
+		    else
+			sym_get_secret(sym);
 		    if (u->passwd_type != S_mavis) {
 			strset(&u->passwd, sym->buf);
 			sym_get(sym);
@@ -121,7 +124,10 @@ static int mavis_parse_in(mavis_ctx * mcx, struct sym *sym)
 			if (attr < 0)
 			    parse_error(sym, "Unknown attribute '%s'", sym->buf);
 			sym_get(sym);
-			parse(sym, S_equal);
+			if (av_attribute_is_secret(attr))
+			    parse_secret(sym, S_equal);
+			else
+			    parse(sym, S_equal);
 			av_set(u->ac, attr, sym->buf);
 			sym_get(sym);
 			break;
@@ -180,8 +186,11 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
     else if (!strncmp(u->passwd, "$1$", 3)) {
 	if (!strcmp(u->passwd, md5crypt(p, u->passwd)))
 	    av_set(*ac, AV_A_DBPASSWORD, p);
-    } else if (!strcmp(u->passwd, crypt(p, u->passwd)))
-	av_set(*ac, AV_A_DBPASSWORD, p);
+    } else {
+	char *c = crypt(p, u->passwd);	// NULL: a hash that crypt(3) does not know
+	if (c && !strcmp(u->passwd, c))
+	    av_set(*ac, AV_A_DBPASSWORD, p);
+    }
 
     av_merge(*ac, u->ac);
 

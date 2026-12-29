@@ -46,6 +46,8 @@ import fcntl
 import functools
 import os
 import platform
+import pwd
+import re
 import select
 import shutil
 import signal
@@ -88,8 +90,8 @@ __all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "SOURCE", "SUPPRESSIONS", "Close
            "config", "cpu_bound_connection", "cpu_seconds", "detect", "dns", "features", "ipv6_available",
            "local_address", "mavis_stub", "needs_loopback_net", "needs_syslog", "needs_udp_diag", "needs_unix_diag",
            "needs_wchan", "prefix", "radius", "run_in_namespace", "run_in_pid_namespace", "run_with_group_db", "sample",
-           "sanitizers", "skip_without_namespace", "syslog_outside", "tacacs", "tls", "udp_diag_missing", "wchan",
-           "wchan_missing"]
+           "sanitizers", "skip_without_namespace", "syslog_outside", "system_user", "tacacs", "tls", "udp_diag_missing",
+           "wchan", "wchan_missing"]
 
 # top of the source tree: the samples, the RADIUS dictionary
 SOURCE = daemon.TOP
@@ -230,6 +232,15 @@ def run_with_group_db(test, lines, name):
     with open("/etc/group") as f, open(db, "w") as g:
         g.write(f.read() + lines)
     run_in_namespace(test, name, {GROUP_DB: "1"}, (db, "/etc/group"))
+
+
+def system_user():
+    """The user that runs the tests, if it has a passwd entry and its name fits into the configuration."""
+    try:
+        name = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return None
+    return name if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name) else None
 
 
 # set in the namespace where /dev/log is a socket of the test
@@ -553,8 +564,8 @@ class DaemonTestCase(unittest.TestCase):
                 self.fail("worker %d did not stop after %.0f s" % (pid, timeout))
             select.select([], [], [], 0.01)
 
-    def wait_log(self, name, text, timeout=5.0, daemon=None):
+    def wait_log(self, name, text, timeout=5.0, daemon=None, whole_lines=True):
         """Daemon.wait_log() on what the test itself caused: from the size the log had at its start."""
         d = daemon or self.daemon
         base = d.baseline if daemon is not None else self.baseline
-        return d.wait_log(name, text, timeout, offset=base.logs.get(name, 0) if base else 0)
+        return d.wait_log(name, text, timeout, offset=base.logs.get(name, 0) if base else 0, whole_lines=whole_lines)

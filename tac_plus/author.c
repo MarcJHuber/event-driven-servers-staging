@@ -223,6 +223,9 @@ static enum token get_nas_svc(struct author_data *data, char **cmdname, char **p
 #else
 		return S_unknown;
 #endif
+	    case S_cmd:
+		// S_cmd is the return value for a shell command, which has a command name
+		return S_unknown;
 	    default:
 		for (i = 0; i < data->in_cnt; i++)
 		    if (!strcmp_a(data->in_args[i], "protocol=")) {
@@ -301,7 +304,7 @@ static void authorize_cmd(tac_session * session, char *cmd)
 
     if (format) {
 	int l = 1;
-	int cmdlen = cmd ? (int) strlen(cmd) : 0;
+	int cmdlen = (int) strlen(cmd);
 	int argslen = (int) strlen(args);
 	char *q, *p = format;
 	char *exec_context = "";

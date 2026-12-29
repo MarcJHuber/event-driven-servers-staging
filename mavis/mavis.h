@@ -196,6 +196,8 @@ extern struct av_char av_char[];
 #define AV_V_TYPE_LOGSTATS		"PRIV_LOGSTATS"
 #define AV_V_BOOL_TRUE          	"TRUE"
 #define AV_V_BOOL_FALSE         	"FALSE"
+/* between the subjects of AV_A_DBCERTSUBJ: the attribute encoding keeps a LF, but makes a CR a LF */
+#define AV_V_DBCERTSUBJ_SEPARATOR	"\n"
 #define AV_V_RESULT_OK          	"ACK"
 #define AV_V_RESULT_FAIL        	"NAK"
 #define AV_V_RESULT_ERROR       	"ERR"
@@ -282,14 +284,16 @@ int mavis_av_valid(av_ctx *);
 int mavis_send_answer(mavis_ctx *, av_ctx **);
 // -1: an FTP or TACPLUS request without an attribute of its type gets RESULT ERROR
 int mavis_av_refuse_incomplete(av_ctx *);
+// last char ** of mavis_private_*(): a failed check puts an allocated message there; the caller logs it after the restore of its ids
+// (syslog() can block), then frees it
 // a descriptor of path: a directory of the effective uid that no other user can write to, else -1; creates a missing one (mode 0700)
-int mavis_private_dir(char *, char *);
+int mavis_private_dir(char *, char *, char **);
 // for the files "<2 characters>/<name>" (path) below directory descriptor at: the checks of mavis_private_dir() also for the
 // subdirectory and the file; a missing one gives -1 without a message; messages show dir/path
 // 0 if the subdirectory passes, create: make a missing one (mode 0700)
-int mavis_private_subdir(char *, char *, int, char *, int);
+int mavis_private_subdir(char *, char *, int, char *, int, char **);
 // a descriptor of the file for reading, else -1
-int mavis_private_file(char *, char *, int, char *);
+int mavis_private_file(char *, char *, int, char *, char **);
 
 int get_syslog_level(char *);
 int get_syslog_facility(char *);
@@ -374,11 +378,17 @@ struct sym {
     jmp_buf env;		/* jump target of parse errors: only the function that starts the parse sets it */
     int env_valid;
     int include_depth;		/* the include level of the file */
+    u_int read_first:1;		/* an included file: its first token is not read yet */
     struct token_chain *token_chain;
     struct sym *next;
     struct sym *parent;		/* a parser for text that parent read: parse errors go to parent */
     size_t regex_budget;	/* for the POSIX regexes of a backend answer; 0: no limit */
     size_t regex_used;
+    u_int secret:1;		/* buf is a secret value: parse errors do not show it */
+    u_int secret_next:1;	/* the next token is a secret value */
+    u_int lexing:1;		/* in getsym(): buf is a part of a token, maybe of a secret value */
+    int secret_from;		/* offsets in "in" of the secret values of the last line that has one */
+    int secret_to;		/* 0: none */
 };
 
 void parse_error(struct sym *, char *, ...)
@@ -394,6 +404,13 @@ u_int parse_bool(struct sym *);
 void parse(struct sym *, enum token);
 void sym_get(struct sym *);
 void sym_free_alias_cursors(struct sym *);
+#define PKCS11_PREFIX "pkcs11:"
+#define PKCS11_PREFIX_LEN (sizeof(PKCS11_PREFIX) - 1)
+int text_has_pkcs11_uri(const char *);
+void sym_secret(struct sym *);	/* the current token is a secret value */
+void sym_get_secret(struct sym *);	/* sym_get(), the new token is a secret value */
+void parse_secret(struct sym *, enum token);	/* parse() before a secret value; without sc, the token is the value */
+int av_attribute_is_secret(int);
 void cfg_read_config(char *, void (*)(struct sym *), char *);
 enum token keycode(char *);
 int parse_int(struct sym *);

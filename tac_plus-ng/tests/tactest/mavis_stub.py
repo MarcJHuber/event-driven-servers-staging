@@ -161,9 +161,10 @@ class Stub:
 
     def requests(self, type=None, user=None):
         """Journal entries so far, optionally only of one request type and/or user."""
+        from .daemon import complete_lines
         try:
             with open(self.log_path) as f:
-                entries = [json.loads(line) for line in f if line.strip()]
+                entries = [json.loads(line) for line in complete_lines(f.read()).splitlines() if line.strip()]
         except FileNotFoundError:
             return []
         return [e for e in entries if (type is None or e["type"] == type) and (user is None or e["user"] == user)]

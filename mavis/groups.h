@@ -14,5 +14,7 @@
 char *groups_list2ascii(size_t, gid_t *, char *, size_t);
 void groups_ascii2list(char *, int *, gid_t *);
 char *groups_getlist(char *, gid_t, char *, size_t);
+// the COMMENT of an answer where groups_getlist() gives NULL
+#define GROUPS_INCOMPLETE "group list incomplete"
 
 #endif				/* __GROUPS_H_ */

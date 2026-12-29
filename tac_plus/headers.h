@@ -187,7 +187,7 @@ enum pw_ix { PW_LOGIN = 0, PW_PAP,
 #ifdef SUPPORT_ARAP
     PW_ARAP,
 #endif
-#ifdef SUPPORT_OPAP
+#ifdef SUPPORT_SENDAUTH
     PW_OPAP,
 #endif
     PW_CHAP, PW_MSCHAP, PW_MAVIS
@@ -600,6 +600,8 @@ struct tac_session {
      BISTATE(user_is_session_specific);
      BISTATE(username_rewritten);
      BISTATE(chpass);
+     BISTATE(regex_match_error);	/* a regex match stopped with an error: no reply permits */
+     BISTATE(user_rewrite_failed);	/* a user rewrite stopped with an error: no MAVIS request, no ERROR reply */
     u_int bug_compatibility;
     u_int mavisauth_res;
     u_int client_bug;

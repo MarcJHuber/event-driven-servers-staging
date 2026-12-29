@@ -156,14 +156,54 @@ void init_common_data(void)
     logopen();
 }
 
+#define SECRET_MASK "***"
+
+// a "pkcs11:" URI can hold the PIN in a "pin-value" (RFC 7512), also inside a list
+int text_has_pkcs11_uri(const char *s)
+{
+    for (; s && *s; s++)
+	if (!strncasecmp(s, PKCS11_PREFIX, PKCS11_PREFIX_LEN))
+	    return 1;
+    return 0;
+}
+
+// the end of the current token: sym->tin is after the next character
+static const char *sym_token_end(struct sym *sym)
+{
+    return sym->tin - (*sym->ch == CHAREOF ? 0 : sym->chlen);
+}
+
+// The line of the parse error, up to the error. A secret value and the text after it show as SECRET_MASK.
+static void parse_error_context(struct sym *sym)
+{
+    const char *end = sym_token_end(sym), *cut = end, *start;
+    if (sym->lexing && sym->raw >= sym->in && sym->raw < cut)
+	cut = sym->raw;
+    for (start = cut; start > sym->in && start[-1] != '\n'; start--);
+    if (sym->secret_to && sym->in + sym->secret_to > start && sym->in + sym->secret_from < cut) {
+	cut = sym->in + sym->secret_from;
+	for (start = cut; start > sym->in && start[-1] != '\n'; start--);
+    }
+    fprintf(stderr, "%.*s%s\n", (int) (cut - start), start, cut < end ? SECRET_MASK : "");
+}
+
 static void parse_error_report(struct sym *sym, char *fmt, va_list ap)
 {
     char msg[2 * MAX_INPUT_LINE_LEN];
 
-    vsnprintf(msg, sizeof(msg), fmt, ap);
+    if (sym->secret || sym->lexing) {	// the message gets the token as sym->buf
+	char token[sizeof(sym->buf)];
+	memcpy(token, sym->buf, sizeof(token));
+	strcpy(sym->buf, SECRET_MASK);
+	vsnprintf(msg, sizeof(msg), fmt, ap);
+	memcpy(sym->buf, token, sizeof(token));
+    } else
+	vsnprintf(msg, sizeof(msg), fmt, ap);
 
-    if (common_data.debugtty || common_data.debugstderr)
-	fprintf(stderr, "%.*s\n%s:%u: %s\n", sym->len - sym->tlen, sym->in, sym->filename, sym->line, msg);
+    if (common_data.debugtty || common_data.debugstderr) {
+	parse_error_context(sym);
+	fprintf(stderr, "%s:%u: %s\n", sym->filename, sym->line, msg);
+    }
     report_cfg_error(LOG_ERR, ~0, "%s:%u: %s", sym->filename, sym->line, msg);
 }
 
@@ -176,6 +216,8 @@ void parse_error_continue(struct sym *sym, char *fmt, ...)
     va_end(ap);
 }
 
+static struct token_list **alias_body = NULL;	// the tokens of the alias that parse_alias() reads
+
 void parse_error(struct sym *sym, char *fmt, ...)
 {
     va_list ap;
@@ -184,6 +226,7 @@ void parse_error(struct sym *sym, char *fmt, ...)
     parse_error_report(sym, fmt, ap);
     va_end(ap);
 
+    alias_body = NULL;
     for (;;) {
 	while (sym->next)
 	    sym = sym->next;
@@ -270,7 +313,8 @@ enum token parse_permission(struct sym *sym)
     }
 }
 
-u_int parse_bool(struct sym *sym)
+// the value of the current token, without a read of the next one
+static u_int bool_value(struct sym *sym)
 {
     // a quoted keyword is an S_string
     enum token sc = (sym->code == S_string) ? keycode(sym->buf) : sym->code;
@@ -281,14 +325,19 @@ u_int parse_bool(struct sym *sym)
     case S_yes:
     case S_permit:
     case S_true:
-	sym_get(sym);
 	return 1;
     case S_no:
     case S_deny:
     case S_false:
-	sym_get(sym);
 	return 0;
     }
+}
+
+u_int parse_bool(struct sym *sym)
+{
+    u_int b = bool_value(sym);
+    sym_get(sym);
+    return b;
 }
 
 int parse_comma(struct sym *sym)
@@ -403,12 +452,62 @@ static void substitute_envvar(struct sym *sym)
     }
 }
 
+// parse errors show SECRET_MASK for the current token, and the terminal line ends at it
+void sym_secret(struct sym *sym)
+{
+    sym->secret = 1;
+    if (!sym->in || sym->raw < sym->in || sym->raw > sym->tin)
+	return;
+    int from = sym->raw - sym->in;
+    int to = sym_token_end(sym) - sym->in;
+    while (from < to && isspace((u_char) sym->in[from]))	// raw of a one-character token is before the space
+	from++;
+    if (!sym->secret_to || (from >= sym->secret_to && memchr(sym->in + sym->secret_to, '\n', from - sym->secret_to)))
+	sym->secret_from = from;
+    else if (from < sym->secret_from)
+	sym->secret_from = from;
+    if (to > sym->secret_to)
+	sym->secret_to = to;
+    if (sym->secret_to <= sym->secret_from)
+	sym->secret_to = sym->secret_from + 1;
+}
+
+void sym_get_secret(struct sym *sym)
+{
+    sym->secret_next = 1;
+    sym_get(sym);
+}
+
+void parse_secret(struct sym *sym, enum token sc)
+{
+    if (sym->code != sc) {
+	sym_secret(sym);
+	parse_error_expect(sym, sc, S_unknown);
+    }
+    sym_get_secret(sym);
+}
+
+int av_attribute_is_secret(int a)
+{
+    return a == AV_A_PASSWORD || a == AV_A_DBPASSWORD || a == AV_A_PASSWORD_NEW;
+}
+
+// a "pkcs11:" URI can hold the PIN, in every value
+static void sym_secret_mark(struct sym *sym, u_int secret_next)
+{
+    sym->secret = 0;
+    sym->lexing = 0;
+    if (secret_next || ((sym->code == S_string || sym->code == S_slash) && text_has_pkcs11_uri(sym->buf)))
+	sym_secret(sym);
+}
+
 static void buf_add(struct sym *, char);
 
 static void getsym(struct sym *sym)
 {
     char quote;
     *sym->buf = 0;
+    sym->lexing = 1;
     sym->quoted = 0;
     sym->raw = sym->start;
     while (1)
@@ -502,6 +601,8 @@ static void getsym(struct sym *sym)
 		    char scc, sc = 0;
 		    sym_getchar(sym);
 		    scc = *sym->ch;
+		    if (scc == '\n')
+			sym->line++;
 		    sym_getchar(sym);
 		    switch (scc) {
 		    case 'a':
@@ -557,7 +658,7 @@ static void getsym(struct sym *sym)
 			break;
 		    default:
 			if (!sym->nowarn)
-			    report_cfg_error(LOG_INFO, ~0, "Unknown escape sequence '\\%c'", scc);
+			    report_cfg_error(LOG_INFO, ~0, "%s:%u: Unknown escape sequence", sym->filename, sym->line);	// the character can be a part of a key
 			continue;
 		    }
 		    if (!sc)
@@ -640,9 +741,7 @@ static void buf_add(struct sym *sym, char c)
 {
     if (sym->pos >= (int) sizeof(sym->buf)) {
 	sym->buf[sizeof(sym->buf) - 1] = '\0';
-	parse_error(sym, "Line too long: sym=[%s%s%s] buf='%s%.*s%s'",
-		    common_data.font_red, codestring[sym->code].txt, common_data.font_plain,
-		    common_data.font_blue, sym->pos, sym->buf, common_data.font_plain);
+	parse_error(sym, "Line too long: buf='%s%.*s%s'", common_data.font_blue, sym->pos, sym->buf, common_data.font_plain);
     }
     sym->buf[sym->pos++] = c;
 }
@@ -668,15 +767,13 @@ static int sym_from_file(char *url, struct sym *sym)
     sym->line = 1;
     sym->tlen = sym->len = buflen;
     sym->tin = sym->in = buf;
-
-    sym_init(sym);
     return 0;
 }
 
-// noescape: the first token of the file is read without escape processing; depth: the include level of the file
+// noescape: the first token of the file is read without escape processing; depth: the include level of the file.
+// sym_get() reads the first token of the new file (read_first), and at its end the next token of sym.
 static void sym_prepend_file(struct sym *sym, char *url, u_int noescape, int depth)
 {
-    // on the heap: an include as the first token of the new file comes back here before the return
     struct sym *nsym = Xcalloc(1, sizeof(struct sym));
     nsym->noescape = noescape;
     nsym->include_depth = depth;
@@ -684,13 +781,9 @@ static void sym_prepend_file(struct sym *sym, char *url, u_int noescape, int dep
 	free(nsym);
 	return;
     }
-    // sym_from_file() already read the first token of the new file. If that was an
-    // "include", nsym->next holds the rest of the new file: append, don't overwrite.
-    struct sym **tail = &nsym->next;
-    while (*tail)
-	tail = &(*tail)->next;
-    *tail = Xcalloc(1, sizeof(struct sym));
-    memcpy(*tail, sym, sizeof(struct sym));
+    nsym->read_first = 1;
+    nsym->next = Xcalloc(1, sizeof(struct sym));
+    memcpy(nsym->next, sym, sizeof(struct sym));
     memcpy(sym, nsym, sizeof(struct sym));
     free(nsym);
 }
@@ -724,60 +817,86 @@ void sym_free_alias_cursors(struct sym *sym)
     }
 }
 
-void sym_get(struct sym *sym)
+// the next token, with the aliases expanded
+static void sym_get_token(struct sym *sym)
 {
-    if (sym->token_chain) {
-	struct token_list *token_list = sym->token_chain->list;
-	if (!token_list) { /* empty alias: pop the chain */
-	    struct token_chain *chain = sym->token_chain->next;
-	    free(sym->token_chain);
-	    sym->token_chain = chain;
-	    sym_get(sym);
-	    return;
+    // a loop, not a recursion: back-end text can repeat the name of an empty alias many times
+    for (;;) {
+	if (sym->token_chain) {
+	    struct token_list *token_list = sym->token_chain->list;
+	    strncpy(sym->buf, token_list->buf, sizeof(sym->buf));
+	    sym->code = token_list->code;
+	    report_cfg_error(LOG_DEBUG, DEBUG_PARSE_FLAG,
+			     "file=%s line=%u sym=[%s%s%s] buf='%s%s%s' (alias)",
+			     token_list->filename ? token_list->filename : "(unset)", token_list->line,
+			     common_data.font_red, codestring[sym->code].txt, common_data.font_plain, common_data.font_blue, token_list->buf,
+			     common_data.font_plain);
+	    sym->token_chain->list = sym->token_chain->list->next;
+	    if (!sym->token_chain->list) {
+		struct token_chain *chain = sym->token_chain->next;
+		free(sym->token_chain);
+		sym->token_chain = chain;
+	    }
+	} else {
+	    getsym(sym);
+	    report_cfg_error(LOG_DEBUG, DEBUG_PARSE_FLAG,
+			     "file=%s line=%u sym=[%s%s%s] buf='%s%s%s'",
+			     sym->filename ? sym->filename : "(unset)",
+			     sym->line, common_data.font_red,
+			     codestring[sym->code].txt, common_data.font_plain, common_data.font_blue, sym->buf, common_data.font_plain);
 	}
-	strncpy(sym->buf, token_list->buf, sizeof(sym->buf));
-	sym->code = token_list->code;
-	report_cfg_error(LOG_DEBUG, DEBUG_PARSE_FLAG,
-			 "file=%s line=%u sym=[%s%s%s] buf='%s%s%s' (alias)",
-			 token_list->filename ? token_list->filename : "(unset)", token_list->line,
-			 common_data.font_red, codestring[sym->code].txt, common_data.font_plain, common_data.font_blue, token_list->buf,
-			 common_data.font_plain);
-	sym->token_chain->list = sym->token_chain->list->next;
-	if (!sym->token_chain->list) {
-	    struct token_chain *chain = sym->token_chain->next;
-	    free(sym->token_chain);
-	    sym->token_chain = chain;
-	}
-    } else {
-	getsym(sym);
-	report_cfg_error(LOG_DEBUG, DEBUG_PARSE_FLAG,
-			 "file=%s line=%u sym=[%s%s%s] buf='%s%s%s'",
-			 sym->filename ? sym->filename : "(unset)",
-			 sym->line, common_data.font_red,
-			 codestring[sym->code].txt, common_data.font_plain, common_data.font_blue, sym->buf, common_data.font_plain);
-    }
 
-    if (aliastable && sym->code == S_string) {
+	if (!aliastable || sym->code != S_string)
+	    break;
 	int len = strlen(sym->buf);
 	char _a[sizeof(struct alias) + len];
 	struct alias *a = (struct alias *) _a;
 	memcpy(a->name, sym->buf, len + 1);
 	a = RB_lookup(aliastable, (void *) a);
-	if (a) {
+	if (!a)
+	    break;
+	// the expansion would read the tokens that parse_alias() adds
+	if (a->list && &a->list == alias_body) {
+	    sym_secret_mark(sym, 0);
+	    parse_error(sym, "Alias '%s' is used in its own definition", sym->buf);
+	}
+	// an empty alias adds no chain, the loop reads the token after it
+	if (a->list) {
 	    struct token_chain *chain = calloc(1, sizeof(struct token_chain));
 	    chain->list = a->list;
 	    chain->next = sym->token_chain;
 	    sym->token_chain = chain;
-	    sym_get(sym);
-	    return;
 	}
     }
+    // sym_get() marks the token after the include and the directives again
+    sym_secret_mark(sym, 0);
+}
 
+static void set_regex_match_case(u_int b)
+{
+    if (b) {
+	common_data.regex_match_case &= ~1LL;
+#ifdef WITH_PCRE2
+	common_data.regex_pcre_flags = 0;
+#endif
+	common_data.regex_posix_flags = 0;
+    } else {
+	common_data.regex_match_case |= 1UL;
+#ifdef WITH_PCRE2
+	common_data.regex_pcre_flags = REGEX_PCRE_FLAGS_CASELESS;
+#endif
+	common_data.regex_posix_flags = REG_ICASE;
+    }
+}
+
+// the braces, an include and the end of an included file; 1: sym_get() reads the next token
+static int sym_get_end(struct sym *sym)
+{
     if (sym->code == S_openbra) {
 	long long b = common_data.regex_match_case & 1LL;
 	common_data.regex_match_case <<= 1;
 	common_data.regex_match_case |= b;
-	return;
+	return 0;
     }
     if (sym->code == S_closebra) {
 	common_data.regex_match_case >>= 1;
@@ -792,25 +911,7 @@ void sym_get(struct sym *sym)
 #endif
 	    common_data.regex_posix_flags = 0;
 	}
-	return;
-    }
-    if (sym->code == S_regex_match_case) {
-	sym_get(sym);
-	parse(sym, S_equal);
-	int b = parse_bool(sym);
-	if (b) {
-	    common_data.regex_match_case &= ~1LL;
-#ifdef WITH_PCRE2
-	    common_data.regex_pcre_flags = 0;
-#endif
-	    common_data.regex_posix_flags = 0;
-	} else {
-	    common_data.regex_match_case |= 1UL;
-#ifdef WITH_PCRE2
-	    common_data.regex_pcre_flags = REGEX_PCRE_FLAGS_CASELESS;
-#endif
-	    common_data.regex_posix_flags = REG_ICASE;
-	}
+	return 0;
     }
     if (sym->code == S_include && !sym->flag_parse_pcre) {
 	parse_check_local_file(sym);
@@ -838,7 +939,6 @@ void sym_get(struct sym *sym)
 	    memcpy(sb, sym->buf, sb_len);
 	    sb[sb_len] = 0;
 	}
-	sym_get(sym);
 	globerror_sym = sym;
 	glob_t globbuf = { 0 };
 	switch (glob(sb, GLOB_ERR | GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
@@ -852,12 +952,14 @@ void sym_get(struct sym *sym)
 	    break;
 #endif				/* GLOB_NOMATCH */
 	default:
-	    sym_get(sym);
 	    sym_prepend_file(sym, sb, noescape, depth);
 	}
 	globfree(&globbuf);
+	// each file and the token after the include are read after the file before: its tokens can end an alias definition
+	return 1;
     }
-    while (sym->code == S_eof && sym->next) {
+    // the next file, or the file with the include: sym_get() reads its next token
+    if (sym->code == S_eof && sym->next) {
 	struct sym *nsym = sym->next;
 	if (sym->filename) {
 	    cfg_close(sym->filename, sym->in, sym->len);
@@ -866,7 +968,47 @@ void sym_get(struct sym *sym)
 	memcpy(sym, sym->next, sizeof(struct sym));
 	sym->next = nsym->next;
 	free(nsym);
+	return 1;
     }
+    return 0;
+}
+
+void sym_get(struct sym *sym)
+{
+    // the mark goes to the token after an include or a directive, not to the include or the directive
+    u_int secret_next = sym->secret_next;
+    sym->secret_next = 0;
+    // a loop, not a recursion: a glob can include many empty files
+    int again;
+    do {
+	int match_case = -1;
+	if (sym->read_first) {	// an included file, before its first character
+	    sym->read_first = 0;
+	    sym_getchar(sym);
+	}
+	sym_get_token(sym);
+	// a loop, not a recursion: back-end text can repeat the setting many times
+	while (sym->code == S_regex_match_case) {
+	    sym_get_token(sym);
+	    if (sym->code != S_equal)
+		parse_error_expect(sym, S_equal, S_unknown);
+	    sym_get_token(sym);
+	    u_int b = bool_value(sym);
+	    // the first setting of a series applies
+	    if (match_case < 0)
+		match_case = b;
+	    sym_get_token(sym);
+	}
+	// a brace changes the scope before the setting; an included file and the end of a file come after it
+	if (match_case > -1 && sym->code != S_openbra && sym->code != S_closebra) {
+	    set_regex_match_case(match_case);
+	    match_case = -1;
+	}
+	again = sym_get_end(sym);
+	if (match_case > -1)
+	    set_regex_match_case(match_case);
+    } while (again);
+    sym_secret_mark(sym, secret_next);
 }
 
 #ifdef WITH_IPC
@@ -1870,6 +2012,7 @@ static void parse_alias(struct sym *sym)
     if (sym->code == S_equal)
 	sym_get(sym);
     p = add_alias(sym->buf);
+    alias_body = p;
     sym_get(sym);
     parse(sym, S_openbra);
     while (bc && sym->code != S_eof) {
@@ -1884,8 +2027,11 @@ static void parse_alias(struct sym *sym)
 	}
 	if (bc)
 	    add_token_to_alias(p, sym);
+	else
+	    alias_body = NULL;	// the token after the definition can use the alias
 	sym_get(sym);
     }
+    alias_body = NULL;
 }
 
 void parse_common(struct sym *sym)
@@ -1963,7 +2109,9 @@ void parse_common(struct sym *sym)
 	    e[sb_len] = 0;
 	    sym_get(sym);
 	    if (sym->code == S_equal)
-		sym_get(sym);
+		sym_get_secret(sym);
+	    else
+		sym_secret(sym);
 	    setenv(e, sym->buf, 1);
 	    sym_get(sym);
 	    break;
@@ -2827,11 +2975,15 @@ static enum token mavis_script_eval_r(mavis_ctx *mcx, av_ctx *ac, struct mavis_a
 	    if (common_data.debug & DEBUG_ACL_FLAG) {
 		size_t len = strlen(s);
 		size_t olen = len * 4 + 1;
-		char *out = Xcalloc(1, olen);
+		size_t out_len = olen;
+		char *out = Xcalloc(1, out_len);
 		fprintf(stderr, "%s/line %u: [%s] %s = \"%s\"\n", mcx->identity_source_name, m->line, codestring[m->code].txt, av_char[m->a.a].name,
 			escape_string(s, len, out, &olen));
+		memwipe(out, out_len);
 		free(out);
 	    }
+	    // the value can be a password
+	    memwipe(s, s_len);
 	    free(s);
 	}
 	break;
@@ -2925,7 +3077,10 @@ static struct mavis_action *mavis_script_parse_r(mavis_ctx *mcx, mem_t *mem, str
 	    parse_error(sym, "'%s' is not a recognized attribute", sym->buf);
 	sym_get(sym);
 	if (m->code == S_set) {
-	    parse(sym, S_equal);
+	    if (av_attribute_is_secret(m->a.a))
+		parse_secret(sym, S_equal);
+	    else
+		parse(sym, S_equal);
 	    m->b.v = strdup(sym->buf);
 	    sym_get(sym);
 	}
@@ -3462,11 +3617,10 @@ static char *mavis_decrypt_type6_or_tacng(const char *in)
     return mavis_decrypt_type6(in);
 }
 
-// a decrypted value: libmavis does not link the TLS library, so no OPENSSL_cleanse()
+// a decrypted value
 static void wipe_free(char *s)
 {
-    for (volatile char *v = s; *v; v++)
-	*v = 0;
+    memwipe(s, strlen(s));
     free(s);
 }
 
@@ -3551,7 +3705,9 @@ void mavis_setenv_parse(struct sym *sym, struct mavis_setenv **in, int *count)
     }
     sym_get(sym);
     if (sym->code == S_equal)
-	sym_get(sym);
+	sym_get_secret(sym);
+    else
+	sym_secret(sym);
     // a read that ends at an escaped quote is no type 6 value; an alias has only the tokens as the parser read them
     int same_end = raw && sym->tin - sym->in == raw_offset && !strcmp(sym->filename ? sym->filename : "", raw_file);
     mavis_setenv_add(in, count, sym, name, alias ? sym->buf : same_end ? raw : NULL);

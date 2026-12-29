@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: ab28be701768618d9759affc469dae2281dc518a $
+   $Id: 2a66362abc1233f08295bbe457960ceb933f2ae1 $
      __________________________________________________________
 
    Table of Contents
@@ -5868,6 +5868,25 @@ tac_plus -P config-file
 
    will syntax check the configuration file, load the TLS files of
    each realm, and print any error messages on the terminal.
+
+   On a terminal, the message of a syntax error comes after the
+   line where the parser stopped, up to that point. An error
+   message does not show the value of a key, a password, a PSK, a
+   passphrase, a setenv statement or a password attribute that a
+   MAVIS module sets, or a text that has a pkcs11: URI. It shows
+   *** in its place. On the line of the error, *** also replaces
+   the text that follows such a value. An error in a token that
+   the parser could not read to its end (for example a string
+   without its closing quote) shows *** in place of that token.
+
+   The parser marks a value where a statement reads it as a key or
+   a password. These values have no mark: a value in an alias
+   definition, a value in an id section that the parser skips, and
+   a value that a statement gets through ${VAR}. Such a value can
+   show in an error message, and on a terminal it shows when an
+   error comes later on the same line. This also applies to an
+   error after a key that uses the alias, for example alias k {
+   secret } ... key = k bogus on one line.
      __________________________________________________________
 
 7.2. Trace Options

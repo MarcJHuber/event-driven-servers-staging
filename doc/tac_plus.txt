@@ -2,7 +2,7 @@ TACACS+
 
 Marc Huber
 
-   $Id: ab972c191e76554fb3787f1e543a8575291c8005 $
+   $Id: 0ccb436451e0ff788b88589e2d7dcdc194c4e00e $
      __________________________________________________________
 
    Table of Contents
@@ -1661,6 +1661,15 @@ host = ... {
     ...
 }
 
+   If a rewrite expression stops with an error, the profile cannot
+   rewrite the user name, and the request fails. An accounting
+   request keeps its reply. tac_plus sends no MAVIS request for
+   the user name that the profile did not rewrite, also with a
+   negated mavis user filter, and an ERROR reply becomes a FAIL.
+   For example, with regex-match-case = no, the match stops with
+   an error at a user name with a byte that is not part of a UTF-8
+   character. tac_plus logs the error.
+
    Please keep in mind that this is experimental ...
      __________________________________________________________
 
@@ -2612,6 +2621,20 @@ regex-match-case = yes
    sizes of its POSIX patterns must not be more than 4000000 (for
    example, 4 patterns of the size 1000). A larger profile causes
    a parse error. PCRE patterns do not have these limits.
+
+   If the match of a pattern stops with an error, the pattern
+   cannot decide, and the request fails. This applies to command
+   arguments, ACLs and scripts, also to a condition with ! or not.
+   For example, PCRE2 stops at its match limit. With
+   regex-match-case = no, PCRE2 also stops at a byte that is not
+   part of a UTF-8 character. After a match error, a script
+   denies, and no more statement of a script runs for the request
+   (for example, no context is set). The FAIL reply has no message
+   or banner of a successful request, and no message from MAVIS. A
+   denied command gets the message deny text, not a script message
+   from before the error. After a match error before the password
+   change request, tac_plus sends no password change to MAVIS.
+   tac_plus logs the error.
 
    The following configuration example permits user Fred to run
    the following commands:

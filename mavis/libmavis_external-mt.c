@@ -210,19 +210,25 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
     }
 }
 
+// a request or an answer can hold a password: erase it before the free()
+static void free_iobuf(struct iobuf *b)
+{
+    memwipe(b->buf, b->len);
+    free(b->buf);
+    free(b);
+}
+
 // The partial answer and the unwritten requests of a child; the requests stay in by_serial
 static void free_iobufs(struct context *ctx)
 {
     if (ctx->b_in) {
-	free(ctx->b_in->buf);
-	free(ctx->b_in);
+	free_iobuf(ctx->b_in);
 	ctx->b_in = NULL;
     }
     ctx->hdr_len = 0;
     while (ctx->b_out) {
 	struct iobuf *next = ctx->b_out->next;
-	free(ctx->b_out->buf);
-	free(ctx->b_out);
+	free_iobuf(ctx->b_out);
 	ctx->b_out = next;
     }
     ctx->b_out_last = NULL;
@@ -478,8 +484,7 @@ static void read_from_child(struct context *ctx, int cur __attribute__((unused))
 
   bye:
     ctx->hdr_len = 0;
-    free(ctx->b_in->buf);
-    free(ctx->b_in);
+    free_iobuf(ctx->b_in);
     ctx->b_in = NULL;
     DebugOut(DEBUG_MAVIS);
 }
@@ -497,8 +502,7 @@ static void write_to_child(struct context *ctx, int cur)
 	ctx->b_out->off += len;
 	if (ctx->b_out->len == ctx->b_out->off) {
 	    struct iobuf *next = ctx->b_out->next;
-	    free(ctx->b_out->buf);
-	    free(ctx->b_out);
+	    free_iobuf(ctx->b_out);
 	    ctx->b_out = next;
 	    if (!ctx->b_out)
 		io_clr_o(ctx->mcx->io, ctx->fd_out);

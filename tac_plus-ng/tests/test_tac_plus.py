@@ -8,17 +8,19 @@ import grp
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest import mock
 
-from tactest import (GROUP_DB, LINUX, DaemonTestCase, Stub, config, crypto, features, prefix, run_with_group_db,
-                     sample)
+from tactest import (GROUP_DB, LINUX, DaemonTestCase, Stub, config, crypto, features, needs_loopback_net, prefix,
+                     run_with_group_db, sample)
 from tactest.daemon import cpu_ns, cpu_seconds, parse_only, proc_stat, sanitizers
 from tactest.tacacs import (ACCT_FLAG_STOP, AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
-                            VERSION_ONE, Packet)
+                            VERSION_ONE, AuthenReply, Packet)
 from test_author import ReplyArgumentLimitTests, long_arg, many_sets
 from test_mavis import (COND_DEPTH_MAX, DEEP_CONDITIONS, NEST_DEPTH_MAX, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET,
                          worker_leaks)
@@ -96,6 +98,31 @@ class Smoke(TacPlusTestCase):
 
     def test_acct(self):
         self.assertTrue(self.connect().acct("alice", ["task_id=1", "service=shell"]).ok)
+
+
+class ServiceCmd(TacPlusTestCase):
+    """service=cmd is no command authorization: it fails as a request without a known service."""
+
+    CONFIG = """
+	user = alice {
+		default service = permit
+		service = shell {
+			default command = permit
+			cmd = show { message permit = "%c" }
+		}
+	}
+"""
+
+    def test_service_cmd_fails(self):
+        for args in (["service=cmd", "x=1"], ["service=cmd"], ["service=cmd", "cmd=show"]):
+            with self.subTest(args=args):
+                r = self.connect().author("alice", args)
+                self.assertEqual((r.status_name, r.data), ("FAIL", b"No known service/protocol in authorization request"))
+
+    def test_command_authorization_still_passes(self):
+        """The message shows that authorize_cmd() got the command name."""
+        r = self.connect().author("alice", ["service=shell", "cmd=show"])
+        self.assertEqual((r.status_name, r.server_msg), ("PASS_ADD", "show"))
 
 
 class ReplyArgumentLimits(ReplyArgumentLimitTests, TacPlusTestCase):
@@ -811,6 +838,670 @@ class GroupsFilterOnMalformedList(TacPlusTestCase):
         r = self.connect().pap("erin", "pw")
         # an ACK answer with a malformed list is an ERROR too, with this message
         self.assertEqual((r.status_name, r.server_msg.find("parsing your user profile")), ("ERROR", -1), r)
+
+
+# (a+)+$ backtracks without end on a long run of "a" with another character after it: pcre2_match()
+# stops at the match limit
+BACKTRACK = "a" * 40 + "!"
+
+
+@needs_loopback_net
+class RewriteUserError(TacPlusTestCase):
+    """A user rewrite that stops with an error cannot map the name: the request fails, with no other user."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	regex-match-case = no
+	user backend = mavis
+	pap backend = mavis
+	rewrite = tenant { rewrite /^.*$$/ cust1-$$0 }
+	host = customer {
+		address = 127.0.0.62/32
+		key = tactest
+		rewrite user = tenant
+	}
+"""
+    PROFILE = "{ service = shell { script = { permit } } }"
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+        self.stub.set(users={"cust1-alice": {"password": "pw", "profile": self.PROFILE},
+                             "bob\udcff": {"password": "pw", "profile": self.PROFILE}})
+        self.journal_start = len(self.stub.requests())  # the journal of the class daemon has the requests of the earlier tests
+
+    def tearDown(self):
+        sent = [e for e in self.stub.requests()[self.journal_start:] if e["user"] == "bob\udcff"]
+        self.assertEqual(sent, [], "the backend got the name that the profile did not map")
+        super().tearDown()
+
+    def test_login_fails(self):
+        self.assertEqual(self.connect(source="127.0.0.62").pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(self.connect(source="127.0.0.62").pap(b"bob\xff", "pw").status_name, "FAIL")
+
+    def test_authorization_fails(self):
+        c = self.connect(source="127.0.0.62")
+        self.assertEqual(c.author("alice", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        c = self.connect(source="127.0.0.62")
+        self.assertEqual(c.author(b"bob\xff", ["service=shell", "cmd="]).status_name, "FAIL")
+
+    def test_backend_error_is_no_reply(self):
+        """The backend does not get the request, so its ERROR cannot become the reply."""
+        self.stub.set(users={"cust1-alice": {"password": "pw", "profile": self.PROFILE},
+                             "bob\udcff": {"password": "pw", "profile": self.PROFILE}}, result={"bob\udcff": "ERROR"})
+        self.assertEqual(self.connect(source="127.0.0.62").pap(b"bob\xff", "pw").status_name, "FAIL")
+        c = self.connect(source="127.0.0.62")
+        self.assertEqual(c.author(b"bob\xff", ["service=shell", "cmd="]).status_name, "FAIL")
+
+
+@needs_loopback_net
+class RewriteUserErrorNegatedFilter(TacPlusTestCase):
+    """A negated user filter turns the deny after a rewrite error into a permit: still no request for the name."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	regex-match-case = no
+	user backend = mavis
+	pap backend = mavis
+	acl = other { nac = 192.0.2.1 }
+	mavis user filter = not other
+	rewrite = tenant { rewrite /^.*$$/ cust1-$$0 }
+	host = customer {
+		address = 127.0.0.62/32
+		key = tactest
+		rewrite user = tenant
+	}
+"""
+    PROFILE = "{ service = shell { script = { permit } } }"
+
+    def test_no_request(self):
+        stub = Stub(self.daemon)
+        stub.set(users={"cust1-alice": {"password": "pw", "profile": self.PROFILE},
+                        "bob\udcff": {"password": "pw", "profile": self.PROFILE}}, result={"bob\udcff": "ERROR"})
+        self.assertEqual(self.connect(source="127.0.0.62").pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(self.connect(source="127.0.0.62").pap(b"bob\xff", "pw").status_name, "FAIL")
+        c = self.connect(source="127.0.0.62")
+        self.assertEqual(c.author(b"bob\xff", ["service=shell", "cmd="]).status_name, "FAIL")
+        self.assertEqual(stub.requests(user="bob\udcff"), [], "the backend got the name that the profile did not map")
+
+
+@needs_loopback_net
+class RewriteUserErrorIsNoError(TacPlusTestCase):
+    """After a user rewrite error, an ERROR reply becomes FAIL: the client cannot try another server with the name."""
+
+    CONFIG = """
+	rewrite = backtrack { rewrite /(a+)+$$/ x }
+	host = customer {
+		address = 127.0.0.62/32
+		key = tactest
+		rewrite user = backtrack
+	}
+	user = "%s" {
+		login = clear pw
+		service = shell { set priv-lvl = 15 }
+	}
+""" % BACKTRACK
+
+    def bogus_continue(self, source):
+        s = self.connect(source=source).session()
+        self.assertEqual(s.start(user=BACKTRACK).status_name, "GETPASS")
+        p = Packet.authen_continue(b"pw")
+        p.body = struct.pack("!HHB", 200, 0, 0) + b"pw"  # the message length is larger than the packet
+        s.send(p)
+        return AuthenReply(s.recv()).status_name
+
+    def test_authentication(self):
+        self.assertEqual(self.bogus_continue("127.0.0.1"), "ERROR")
+        self.assertEqual(self.bogus_continue("127.0.0.62"), "FAIL")
+
+    def test_correct_password(self):
+        """The local user exists, but its name did not go through the rewrite: no PASS."""
+        self.assertEqual(self.connect().ascii_login(BACKTRACK, "pw").status_name, "PASS")
+        self.assertEqual(self.connect(source="127.0.0.62").ascii_login(BACKTRACK, "pw").status_name, "FAIL")
+        self.assertEqual(self.connect().author(BACKTRACK, ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        self.assertEqual(self.connect(source="127.0.0.62").author(BACKTRACK, ["service=shell", "cmd="]).status_name, "FAIL")
+
+    def test_authorization(self):
+        args = ["service=shell", "cmd=", "bogus"]  # an argument without "=" or "*" gives ERROR
+        self.assertEqual(self.connect().author(BACKTRACK, args).status_name, "ERROR")
+        self.assertEqual(self.connect(source="127.0.0.62").author(BACKTRACK, args).status_name, "FAIL")
+
+
+@needs_loopback_net
+class RewriteUserErrorStopsTheProfile(TacPlusTestCase):
+    """After a rewrite error, no later expression of the profile rewrites the name: accounting logs the name of the client."""
+
+    BODY = """
+	rewrite = tenant {
+		rewrite /(a+)+$$/ x
+		rewrite /^.*$$/ cust1-$$0
+	}
+	host = customer {
+		address = 127.0.0.62/32
+		key = tactest
+		rewrite user = tenant
+	}
+"""
+
+    def test_accounting(self):
+        d = self.start_daemon(self.BODY, debug=DEBUG_AUTHEN)
+        self.assertTrue(self.connect(d, source="127.0.0.62").acct("bob", ["task_id=1", "service=shell"]).ok)
+        self.wait_log("accounting", "\tcust1-bob\t", daemon=d)
+        self.assertTrue(self.connect(d, source="127.0.0.62").acct(BACKTRACK, ["task_id=2", "service=shell"]).ok)
+        self.wait_log("accounting", "\t%s\t" % BACKTRACK, daemon=d)
+        with open(os.path.join(d.tmp, "accounting.log")) as f:
+            self.assertNotIn("cust1-" + BACKTRACK, f.read())
+        deadline = time.monotonic() + 5
+        while "the user name is not rewritten" not in d.stderr_tail(200) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertIn("rewrite '(a+)+$': match limit exceeded, the user name is not rewritten", d.stderr_tail(200))
+        self.assertNotIn("the request fails", d.stderr_tail(200), "an accounting request keeps its reply")
+
+
+@needs_loopback_net
+class RewriteEmptyUserName(TacPlusTestCase):
+    """A rewrite profile can map the empty user name of an authorization or accounting request."""
+
+    CONFIG = """
+	rewrite = guest { rewrite /^$$/ guest }
+	host = customer {
+		address = 127.0.0.62/32
+		key = tactest
+		rewrite user = guest
+	}
+	user = guest { service = shell { set priv-lvl = 1 } }
+"""
+
+    def test_authorization(self):
+        self.assertEqual(self.connect(source="127.0.0.62").author("", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+
+    def test_accounting(self):
+        self.assertTrue(self.connect(source="127.0.0.62").acct("", ["task_id=1", "service=shell"]).ok)
+        self.wait_log("accounting", "\tguest\t")
+
+
+@needs_loopback_net
+class RewriteUserJitStackLimit(TacPlusTestCase):
+    """A user rewrite that stops at the JIT stack limit runs again without the JIT (a user name from GETUSER can be long)."""
+
+    CONFIG = """
+	rewrite = jit { rewrite /^(a|b)+$$/ alice }
+	host = customer {
+		address = 127.0.0.62/32
+		key = tactest
+		rewrite user = jit
+	}
+	user = alice { login = clear pw }
+"""
+
+    def test_long_name(self):
+        r = self.connect(source="127.0.0.62").session().ascii_login("a" * 4000, "pw", user_in_start=False)
+        self.assertEqual(r.status_name, "PASS")
+
+
+@needs_loopback_net
+class RewriteUserLongName(TacPlusTestCase):
+    """A rewrite profile and a user name of more than 1023 bytes from GETUSER: a result of that size fits."""
+
+    CONFIG = """
+	rewrite = tenant {
+		rewrite /^bob$$/ alice
+		rewrite /^a+$$/ alice
+		rewrite /^b+$$/ x$$0
+	}
+	host = customer {
+		address = 127.0.0.62/32
+		key = tactest
+		rewrite user = tenant
+	}
+	user = alice { login = clear pw }
+	user = x%s { login = clear pw }
+""" % ("b" * 1100)
+
+    def test_no_match(self):
+        """An expression that does not match the name gives it to the next expression of the profile."""
+        r = self.connect(source="127.0.0.62").session().ascii_login("a" * 1100, "pw", user_in_start=False)
+        self.assertEqual(r.status_name, "PASS")
+
+    def test_long_result(self):
+        r = self.connect(source="127.0.0.62").session().ascii_login("b" * 1100, "pw", user_in_start=False)
+        self.assertEqual(r.status_name, "PASS")
+
+    def test_result_longer_than_a_user_name(self):
+        """A result of more than 65535 bytes (the longest user name of a packet) is a rewrite error."""
+        d = self.start_daemon("""
+	rewrite = tenant { rewrite /^c+$$/ %s }
+	host = customer {
+		address = 127.0.0.62/32
+		key = tactest
+		rewrite user = tenant
+	}
+""" % ("$$0" * 60), debug=DEBUG_AUTHEN)
+        r = self.connect(d, source="127.0.0.62").session().ascii_login("c" * 1100, "pw", user_in_start=False)
+        self.assertEqual(r.status_name, "FAIL")
+        deadline = time.monotonic() + 5
+        while "the user name is not rewritten" not in d.stderr_tail(200) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertIn("rewrite '^c+$': no more memory, the user name is not rewritten", d.stderr_tail(200))
+
+
+@needs_loopback_net
+@unittest.skipUnless(LINUX, "VmRSS of /proc/<pid>/status")
+class RewriteUserLongNameKeepsNoCopies(TacPlusTestCase):
+    """The copies of a long user name for the expressions that do not match it do not stay in the session."""
+
+    CONFIG = None
+
+    def test_memory(self):
+        if "address" in sanitizers("tac_plus"):
+            self.skipTest("the ASan quarantine keeps the memory that the worker frees")
+        exprs = "".join("\t\trewrite /^x%d$$/ y\n" % n for n in range(200))
+        d = self.start_daemon("\trewrite = tenant {\n" + exprs + "\t}\n"
+                              "\thost = customer { address = 127.0.0.62/32 key = tactest rewrite user = tenant }\n")
+        (worker,) = d.workers()
+
+        def rss():
+            with open("/proc/%d/status" % worker) as f:
+                return int(re.search(r"^VmRSS:\s+(\d+) kB", f.read(), re.M).group(1))
+
+        with d.connect(source="127.0.0.62") as c:
+            s = c.session()
+            self.assertEqual(s.start(user="", authen_type=AUTHEN_TYPE_ASCII).status_name, "GETUSER")
+            before = rss()
+            self.assertEqual(s.cont("a" * 60000).status_name, "GETPASS")
+            grown = rss() - before
+        # 200 copies of 60000 bytes are 12 MB
+        self.assertLess(grown, 4096, "the worker grew by %d kB" % grown)
+
+
+class RegexMatchError(TacPlusTestCase):
+    """A PCRE2 match that stops with an error decides nothing: the request fails.
+
+    "regex-match-case = no" compiles with PCRE2_UTF, so a byte that is not UTF-8 stops the match
+    with an error, as the match limit does. The error was "no match", so a deny rule did not apply.
+    """
+
+    CONFIG = """
+	regex-match-case = no
+	acl = long-port { port =~ /^(a+)+$$/ }
+	user = alice {
+		pap = clear alicepw
+		service = shell {
+			cmd = reload { deny /^in/ permit ".*" }
+			cmd = copy { deny /^running .* tftp:/ permit ".*" }
+			cmd = debug {
+				deny /^(a+)+$$/
+				permit ".*"
+				message permit = "Allowed"
+				message deny = "Denied"
+			}
+			cmd = trace {
+				deny /^(a+)+$$/
+				message deny = "Denied"
+			}
+		}
+	}
+	user = bob {
+		service = shell {
+			script = {
+				if (cmd =~ /^copy .* tftp:/) deny
+				if (cmd =~ /^clear/) {
+					if (!(cmd =~ /^clear (a+)+$$/)) permit
+					deny
+				}
+				if (cmd =~ /^debug (a+)+$$/) deny
+				if (acl == long-port) deny
+				permit
+			}
+		}
+	}
+	user = carol {
+		pap = clear carolpw
+		login = clear carolpw
+		acl = not long-port
+	}
+	user = dave {
+		service = shell {
+			script = {
+				if (cmd =~ /^clear/) {
+					if (cmd =~ /^clear (a+)+$$/) deny
+					context = cleared
+					permit
+				}
+				if (context == cleared) permit
+				deny
+			}
+		}
+	}
+	group = staff {
+		service = shell {
+			script = {
+				context = observed
+				deny
+			}
+		}
+	}
+	user = gina {
+		service = shell {
+			message deny = "Denied"
+			script = {
+				message = "Noted"
+				if (cmd =~ /^debug (a+)+$$/) deny
+				permit
+			}
+		}
+	}
+	user = frank {
+		member = staff
+		service = shell {
+			script = { if (context == observed) permit }
+			cmd = debug { deny /^(a+)+$$/ }
+		}
+	}
+	host = single {
+		address = 127.0.0.1/32
+		single-connection = yes
+		motd banner = "Welcome"
+	}
+"""
+
+    def author(self, user, *args, port="tty0"):
+        return self.connect().author(user, ["service=shell"] + list(args), port=port).status_name
+
+    def test_command_deny_and_a_byte_that_is_not_utf8(self):
+        self.assertEqual(self.author("alice", "cmd=reload", b"cmd-arg=in\xff"), "FAIL")
+        self.assertEqual(self.author("alice", "cmd=reload", "cmd-arg=in"), "FAIL")
+        self.assertEqual(self.author("alice", "cmd=reload", "cmd-arg=now"), "PASS_ADD")
+
+    def test_deny_across_a_byte_that_is_not_utf8(self):
+        """The "." of the deny pattern must not stop at the byte: the request fails."""
+        for user in ("alice", "bob"):
+            with self.subTest(user=user):
+                self.assertEqual(self.author(user, "cmd=copy", "cmd-arg=running", b"cmd-arg=\xff", "cmd-arg=tftp:"), "FAIL")
+                self.assertEqual(self.author(user, "cmd=copy", "cmd-arg=running", "cmd-arg=config", "cmd-arg=tftp:"), "FAIL")
+                self.assertEqual(self.author(user, "cmd=copy", "cmd-arg=running", "cmd-arg=flash:"), "PASS_ADD")
+
+    def test_command_deny_at_the_match_limit(self):
+        r = self.connect().author("alice", ["service=shell", "cmd=debug", "cmd-arg=" + BACKTRACK])
+        self.assertEqual((r.status_name, r.server_msg), ("FAIL", "Denied"), r)
+        self.wait_log("authorization", "deny")
+        r = self.connect().author("alice", ["service=shell", "cmd=debug", "cmd-arg=all"])
+        self.assertEqual((r.status_name, r.server_msg), ("PASS_ADD", "Allowed"), r)
+
+    def test_command_deny_text_without_a_later_rule(self):
+        """No rule after the pattern with the match error matches: the FAIL has the message deny text."""
+        for arg in (BACKTRACK, "aaa"):
+            with self.subTest(arg=arg):
+                r = self.connect().author("alice", ["service=shell", "cmd=trace", "cmd-arg=" + arg])
+                self.assertEqual((r.status_name, r.server_msg), ("FAIL", "Denied"), r)
+
+    def test_script_deny_at_the_match_limit(self):
+        self.assertEqual(self.author("bob", "cmd=debug", "cmd-arg=" + BACKTRACK), "FAIL")
+        self.assertEqual(self.author("bob", "cmd=debug", "cmd-arg=all"), "PASS_ADD")
+
+    def test_script_negation_at_the_match_limit(self):
+        """The negation of a condition that cannot decide does not hold either."""
+        self.assertEqual(self.author("bob", "cmd=clear", "cmd-arg=" + BACKTRACK), "FAIL")
+        self.assertEqual(self.author("bob", "cmd=clear", "cmd-arg=counters"), "PASS_ADD")
+
+    def test_acl_at_the_match_limit(self):
+        self.assertEqual(self.author("bob", "cmd=show", port=BACKTRACK), "FAIL")
+        self.assertEqual(self.author("bob", "cmd=show", port="tty0"), "PASS_ADD")
+
+    def test_login_acl_at_the_match_limit(self):
+        self.assertEqual(self.connect().pap("carol", "carolpw", port=BACKTRACK).status_name, "FAIL")
+        self.wait_log("authentication", "failed (denied)")
+        self.assertEqual(self.connect().pap("carol", "carolpw", port="tty0").status_name, "PASS")
+
+    def test_ascii_login_fail_has_no_banner(self):
+        """The FAIL has no banner of a successful login."""
+        r = self.connect().ascii_login("carol", "carolpw", port=BACKTRACK)
+        self.assertEqual(r.status_name, "FAIL", r.statuses)
+        self.assertNotIn("Welcome", r.server_msg)
+        r = self.connect().ascii_login("carol", "carolpw", port="tty0")
+        self.assertEqual(r.status_name, "PASS", r.statuses)
+        self.assertIn("Welcome", r.server_msg)
+
+    def test_script_message_before_the_match_error(self):
+        """The FAIL has the deny message of the service, not the message of the script before the error."""
+        r = self.connect().author("gina", ["service=shell", "cmd=debug", "cmd-arg=" + BACKTRACK])
+        self.assertEqual((r.status_name, r.server_msg), ("FAIL", "Denied"), r)
+        r = self.connect().author("gina", ["service=shell", "cmd=debug", "cmd-arg=all"])
+        self.assertEqual((r.status_name, r.server_msg), ("PASS_ADD", "Noted"), r)
+
+    def test_later_script_sets_no_context(self):
+        """After a match error, the script of a group that runs later sets no context either."""
+        with self.connect() as c:
+            self.assertEqual(c.author("frank", ["service=shell", "cmd=debug", "cmd-arg=" + BACKTRACK]).status_name, "FAIL")
+            self.assertEqual(c.author("frank", ["service=shell", "cmd=show"]).status_name, "FAIL")
+            self.assertEqual(c.author("frank", ["service=shell", "cmd=show"]).status_name, "PASS_ADD")
+
+    def test_script_stops_at_the_match_error(self):
+        """The script sets no context after a condition that cannot decide; the context stays for the connection."""
+        with self.connect() as c:
+            self.assertEqual(c.author("dave", ["service=shell", "cmd=show"]).status_name, "FAIL")
+            self.assertEqual(c.author("dave", ["service=shell", "cmd=clear", "cmd-arg=" + BACKTRACK]).status_name, "FAIL")
+            self.assertEqual(c.author("dave", ["service=shell", "cmd=show"]).status_name, "FAIL")
+            self.assertEqual(c.author("dave", ["service=shell", "cmd=clear", "cmd-arg=counters"]).status_name, "PASS_ADD")
+            self.assertEqual(c.author("dave", ["service=shell", "cmd=show"]).status_name, "PASS_ADD")
+
+    def test_password_change_after_a_backend_error_fails(self):
+        """The skipped CHPW request gives FAIL, not the ERROR of the CHAL request before it."""
+        d = self.start_daemon("""
+	acl = long-port { port =~ /^(a+)+$$/ }
+	acl = from-localhost { nas = 127.0.0.1 }
+	password acl = not long-port
+""" + Stub.module(childs=(1, 1)) + "\tmavis user filter = from-localhost\n"
+            + MAVIS_BACKEND.replace("mavis chpass", "mavis chalresp chpass"))
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}}, result={"alice:CHAL": "ERROR"})
+        r = self.connect(d).ascii_login("alice", "", data=["pw", "new", "new"], port=BACKTRACK)
+        self.assertEqual(r.status_name, "FAIL", r.statuses)
+        self.assertEqual([e["type"] for e in stub.requests()], ["CHAL"])
+
+    def test_password_change_of_a_static_user_after_a_backend_error_fails(self):
+        """A static user and the default MAVIS user filter: the withheld CHPW request gives FAIL, not the ERROR of the CHAL request."""
+        d = self.start_daemon("""
+	acl = long-port { port =~ /^(a+)+$$/ }
+	password acl = not long-port
+	user = alice { login = mavis }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND.replace("mavis chpass", "mavis chalresp chpass"))
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}}, result={"alice:CHAL": "ERROR"})
+        r = self.connect(d).ascii_login("alice", "", data=["pw", "new", "new"], port=BACKTRACK)
+        self.assertEqual(r.status_name, "FAIL", r.statuses)
+        self.assertEqual([e["type"] for e in stub.requests()], ["CHAL"])
+
+    def test_error_is_logged(self):
+        """The log names the pattern, also in an ACL script."""
+        d = self.start_daemon("""
+	regex-match-case = no
+	acl script = long-cmd { if (cmd =~ /^show (a+)+$$/) deny permit }
+	user = erin { service = shell { script = { if (acl == long-cmd) permit deny } } }
+""", debug=DEBUG_AUTHEN)
+        r = self.connect(d).author("erin", ["service=shell", "cmd=show", "cmd-arg=" + BACKTRACK])
+        self.assertEqual(r.status_name, "FAIL")
+        self.assertEqual(self.connect(d).author("erin", ["service=shell", "cmd=show", "cmd-arg=version"]).status_name, "PASS_ADD")
+        deadline = time.monotonic() + 5
+        while "regex '^show (a+)+$': " not in d.stderr_tail(200) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertIn("regex '^show (a+)+$': ", d.stderr_tail(200))
+
+    def test_no_password_change_after_a_match_error(self):
+        """The CHPW request does not go to the backend: the reply fails."""
+        d = self.start_daemon("""
+	acl = long-port { port =~ /^(a+)+$$/ }
+	acl = from-localhost { nas = 127.0.0.1 }
+	password acl = not long-port
+""" + Stub.module(childs=(1, 1)) + "\tmavis user filter = from-localhost\n" + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={user: {"password": "pw", "new_password": "new"} for user in ("alice", "bob")})
+        for user, port, status in (("alice", BACKTRACK, "FAIL"), ("bob", "tty0", "PASS")):
+            with self.subTest(port=port), d.connect() as c:
+                s = c.session()
+                r = s.dialog(s.start(user=user, action=2, authen_type=AUTHEN_TYPE_ASCII, port=port),
+                             {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
+                self.assertEqual(r.statuses[-1], status, r)
+        self.assertEqual([e["user"] for e in stub.requests(type="CHPW")], ["bob"])
+
+    def test_fail_has_no_backend_message(self):
+        """The FAIL after a match error has no user response of the backend."""
+        d = self.start_daemon("""
+	acl = long-port { port =~ /^(a+)+$$/ }
+	user = carol { login = mavis acl = not long-port }
+	user = dave { login = mavis acl = not long-port }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        profile = "{ service = shell { script = { if (acl == long-port) deny permit } } }"
+        Stub(d).set(users={user: {"password": "pw", "profile": profile} for user in ("carol", "dave", "erin", "frank")},
+                    message="Backend note")
+        for login, author, port, status in (("carol", "erin", BACKTRACK, "FAIL"), ("dave", "frank", "tty0", "PASS")):
+            with self.subTest(port=port):
+                r = self.connect(d).ascii_login(login, "pw", port=port)
+                self.assertEqual(r.status_name, status, r.statuses)
+                self.assertEqual("Backend note" in r.server_msg, status == "PASS", r.server_msg)
+                r = self.connect(d).author(author, ["service=shell", "cmd=show"], port=port)
+                self.assertEqual(r.status_name, status if status == "FAIL" else "PASS_ADD", r)
+                self.assertEqual("Backend note" in r.server_msg, status == "PASS", r.server_msg)
+
+    def test_acl_with_a_match_error_at_the_end_of_its_script(self):
+        """A script ACL that stops with a match error in its last statement does not match, also with expressions."""
+        d = self.start_daemon("""
+	acl script = mixed { if (cmd =~ /^show (a+)+$$/) deny }
+	acl = mixed { nas = 127.0.0.1 }
+	user = erin { service = shell { script = { if (acl == mixed) permit deny } } }
+""", debug=DEBUG_ACL)
+        self.assertEqual(self.connect(d).author("erin", ["service=shell", "cmd=show", "cmd-arg=" + BACKTRACK]).status_name, "FAIL")
+        self.assertEqual(self.connect(d).author("erin", ["service=shell", "cmd=show", "cmd-arg=version"]).status_name, "PASS_ADD")
+        deadline = time.monotonic() + 5
+        while "ACL mixed: match" not in d.stderr_tail(400) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        log = d.stderr_tail(400)
+        self.assertEqual(log.count("ACL mixed: match"), 1, log)
+
+    def test_acl_with_a_match_error_before_an_empty_block(self):
+        """A negated condition with a match error before an empty block does not make the script ACL match."""
+        d = self.start_daemon("""
+	acl script = mixed { if (!(cmd =~ /^show (a+)+$$/)) {} }
+	acl = mixed { nas = 127.0.0.1 }
+	user = erin { service = shell { script = { if (acl == mixed) permit deny } } }
+""", debug=DEBUG_ACL)
+        self.assertEqual(self.connect(d).author("erin", ["service=shell", "cmd=show", "cmd-arg=" + BACKTRACK]).status_name, "FAIL")
+        self.assertEqual(self.connect(d).author("erin", ["service=shell", "cmd=show", "cmd-arg=version"]).status_name, "PASS_ADD")
+        deadline = time.monotonic() + 5
+        while "ACL mixed: match" not in d.stderr_tail(400) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        log = d.stderr_tail(400)
+        self.assertEqual(log.count("ACL mixed: match"), 1, log)
+
+    def test_password_change_fail_has_no_banner(self):
+        """The FAIL of a withheld password change after a match error has no banner of a successful login."""
+        d = self.start_daemon("""
+	acl = long-port { port =~ /^(a+)+$$/ }
+	acl = from-localhost { nas = 127.0.0.1 }
+	password acl = not long-port
+	host = local { address = 127.0.0.1/32 motd banner = "Welcome" }
+""" + Stub.module(childs=(1, 1)) + "\tmavis user filter = from-localhost\n" + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}})
+        for port, status in ((BACKTRACK, "FAIL"), ("tty0", "PASS")):
+            with self.subTest(port=port), d.connect() as c:
+                s = c.session()
+                r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port=port),
+                             {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
+                self.assertEqual((r.statuses[-1], "Welcome" in r.server_msg), (status, status == "PASS"), r)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "ACK")])
+
+    # the access checks stop at the user; only the hushlogin and message lookups of the banner reach the tag ACL of the group
+    BANNER_TAG_ERROR = """
+	acl = long-port { port =~ /^(a+)+$$/ }
+	acl = all-nas { nas = 0.0.0.0/0 }
+	group = hush-tag { tag acl long-port = x }
+	host = local { address = 127.0.0.1/32 motd banner = "Welcome" }
+"""
+    STOPS_AT_THE_USER = "debug = NONE client = permit 0.0.0.0/0 server = permit 0.0.0.0/0 acl = all-nas member = hush-tag"
+
+    def test_login_log_after_a_match_error_in_the_banner_selection(self):
+        """The first match error comes in the banner selection after the access checks: the log has the FAIL."""
+        d = self.start_daemon(self.BANNER_TAG_ERROR + "\tuser = hank { login = clear hankpw %s }\n" % self.STOPS_AT_THE_USER)
+        r = self.connect(d).ascii_login("hank", "hankpw", port="tty0", rem_addr="192.0.2.1")
+        self.assertEqual((r.status_name, "Welcome" in r.server_msg), ("PASS", True), r.statuses)
+        self.wait_log("authentication", "\thank\ttty0\t192.0.2.1\tshell login succeeded", daemon=d)
+        r = self.connect(d).ascii_login("hank", "hankpw", port=BACKTRACK, rem_addr="192.0.2.1")
+        self.assertEqual((r.status_name, "Welcome" in r.server_msg), ("FAIL", False), r.statuses)
+        self.wait_log("authentication", "\thank\t%s\t192.0.2.1\tshell login failed (denied)" % BACKTRACK, daemon=d)
+
+    def test_password_change_log_after_a_match_error_in_the_banner_selection(self):
+        """The same for the log of a password change."""
+        d = self.start_daemon(self.BANNER_TAG_ERROR + "\tuser = alice { login = mavis %s }\n" % self.STOPS_AT_THE_USER
+                              + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        Stub(d).set(users={"alice": {"password": "pw", "new_password": "new"}})
+        for port, status, result in (("tty0", "PASS", "succeeded"), (BACKTRACK, "FAIL", "failed (denied)")):
+            with self.subTest(port=port), d.connect() as c:
+                s = c.session()
+                r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port=port, rem_addr="192.0.2.1"),
+                             {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
+                self.assertEqual((r.statuses[-1], "Welcome" in r.server_msg), (status, status == "PASS"), r)
+                self.wait_log("authentication", "\talice\t%s\t192.0.2.1\tpassword change %s" % (port, result), daemon=d)
+
+
+def follow_probe(code, out):
+    """True for the parse of "follow" in a host, False for the configuration error of a build without SUPPORT_FOLLOW.
+
+    AssertionError for other answers, for example a parser that a signal stopped after the error message.
+    """
+    if code == 0:
+        return True
+    if code == os.EX_CONFIG and "Unrecognized keyword 'follow'" in out:
+        return False
+    raise AssertionError("the follow probe: exit code %d\n%s" % (code, out[-2000:]))
+
+
+def follow_build():
+    """follow_probe() for the tac_plus under test: True for a build with SUPPORT_FOLLOW (configure --with-cc="cc -DSUPPORT_FOLLOW")."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "follow.cfg")
+        with open(path, "w") as f:
+            f.write(config.render(config.TAC_PLUS, body="\thost = probe { address = 192.0.2.1/32 follow = 192.0.2.2 }\n"))
+        return follow_probe(*parse_only(path, program="tac_plus"))
+
+
+class FollowProbe(unittest.TestCase):
+    """Only the configuration error of a build without SUPPORT_FOLLOW skips the FOLLOW tests."""
+
+    def test_answers(self):
+        error = "tac_plus.cfg:25: Unrecognized keyword 'follow'\nDetected fatal configuration error. Exiting.\n"
+        self.assertTrue(follow_probe(0, ""))
+        self.assertFalse(follow_probe(78, error))
+        for code, out in ((-11, error), (1, error), (78, "tac_plus.cfg:25: Unrecognized keyword 'other'\n")):
+            with self.subTest(code=code, out=out), self.assertRaises(AssertionError):
+                follow_probe(code, out)
+
+
+class RegexMatchErrorFollow(TacPlusTestCase):
+    """In a build with SUPPORT_FOLLOW, a match error makes the FOLLOW reply of a "follow" password a FAIL."""
+
+    CONFIG = """
+	acl = long-port { port =~ /^(a+)+$$/ }
+	user = alice {
+		login = follow 192.0.2.2
+		enable = follow 192.0.2.2
+		tag acl long-port = slow
+	}
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        if TAC_PLUS and not follow_build():
+            raise unittest.SkipTest("tac_plus without SUPPORT_FOLLOW")
+        super().setUpClass()
+
+    def test_login(self):
+        self.assertEqual(self.connect().ascii_login("alice", "pw", port=BACKTRACK).status_name, "FAIL")
+        self.assertEqual(self.connect().ascii_login("alice", "pw", port="tty0").status_name, "FOLLOW")
+
+    def test_enable(self):
+        """The log of the FAIL does not say "delegated"."""
+        self.assertEqual(self.connect().enable("", user="alice", port=BACKTRACK).status_name, "FAIL")
+        self.assertNotIn("delegated", self.wait_log("authentication", "enable 15"))
+        self.assertEqual(self.connect().enable("", user="alice", port="tty0").status_name, "FOLLOW")
 
 
 class LongBackendProfile(TacPlusTestCase):

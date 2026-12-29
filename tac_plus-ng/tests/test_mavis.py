@@ -6386,6 +6386,38 @@ class ProfileRegexCase(DaemonTestCase):
         self.assertEqual(self.daemon.workers(), workers)
 
 
+class ProfileTokenSeries(DaemonTestCase):
+    """A MAVIS profile with a long series of empty alias names or "regex-match-case" settings parses.
+
+    The tokenizer called itself once for each item of the series, and the stack of the worker ran out (from
+    about 10000 items with ASan, 45000 without).
+    """
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + "\talias nothing { }\n"
+    ITEMS = 100000
+    RULE = 'profile { script { if (user =~ "%s") { set priv-lvl = 15 permit } permit } }'
+
+    def test_series(self):
+        workers = self.daemon.workers()
+        stub = Stub(self.daemon)
+        # the regex after "regex-match-case = no" matches without case; the first setting of a series applies
+        for first, item, regex, args in (("", "nothing ", "^alice$", ["priv-lvl=15"]),
+                                         ("", "regex-match-case = no ", "^ALICE$", ["priv-lvl=15"]),
+                                         ("regex-match-case = no ", "regex-match-case = yes ", "^ALICE$", ["priv-lvl=15"]),
+                                         ("regex-match-case = yes ", "regex-match-case = no ", "^ALICE$", [])):
+            with self.subTest(first=first, item=item):
+                profile = "{ %s%s%s }" % (first, item * self.ITEMS, self.RULE % regex)
+                stub.set(users={"alice": {"password": "pw", "profile": profile}})
+                r = self.connect().author("alice", ["service=shell", "cmd="])
+                self.assertEqual((r.status_name, r.args), ("PASS_ADD", args))
+        # the "=" and the value follow "regex-match-case" directly
+        for profile in ("{ %s= yes }" % ("regex-match-case " * self.ITEMS), "{ regex-match-case regex-match-case = yes = no }"):
+            with self.subTest(profile=profile[-40:]):
+                stub.set(users={"alice": {"password": "pw", "profile": profile}})
+                self.assertEqual(self.connect().pap("alice", "pw").status_name, "FAIL")
+        self.assertEqual(self.daemon.workers(), workers)
+
+
 # "naskey" and "enablepw", encrypted with the type6-key "demo"
 NASKEY_6 = r"KIXTPG^HRJ]FIdaO\IN]fRbFKaTAAB"
 ENABLEPW_6 = r"JGRZhS_TGAab^`ZXC]XKadGG]ihdiNAAB"
@@ -7296,8 +7328,8 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         self.addCleanup(shutil.rmtree, cache)
         return cache
 
-    def start(self, cache, childs=(1, 1), hook=None):
-        return (hook or self).start_daemon('\tmavis module = tacinfo_cache { directory = "%s" }\n' % cache
+    def start(self, cache, childs=(1, 1), hook=None, options=""):
+        return (hook or self).start_daemon('\tmavis module = tacinfo_cache { directory = "%s" %s }\n' % (cache, options)
                                            + Stub.module(childs=childs) + BACKEND + SHELL_BY_GROUP)
 
     def hook(self):
@@ -7636,6 +7668,74 @@ class TacinfoCacheUserTaint(DaemonTestCase):
             self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=1"]))
         self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "INFO"])
 
+    def other_ids(self):
+        """Module ids with a group that the daemon cannot change to: without the hook, the module keeps the ids of the daemon."""
+        from test_exec_ids import skip_with_permission
+        skip_with_permission(self)
+        # mavis_ids_switch() calls setegid() only for another group
+        gid = 54321 if os.getegid() != 54321 else 54322
+        return "userid = %d groupid = %d" % (gid, gid)
+
+    def failed_id_change(self, hook, skip):
+        """The hook fails the id change after skip changes, once."""
+        with open(hook.path("fail-setegid"), "w") as f:
+            f.write("%d 1\n" % skip)
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_failed_id_change_for_the_taint_read(self):
+        """The id change for the taint file read fails: the module does not use the answer from before the first removal,
+        and keeps no answer for the request."""
+        cache = self.cache_dir()
+        hook = self.hook()
+        d = self.start(cache, hook=hook, options=self.other_ids())
+        stub = Stub(d)
+        stub.set(users=self.OLD)
+        # a name without a generation: the user has no taint file yet
+        self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=15"]))
+        self.must_change(d, stub, "10.1.1.1")
+        self.taint_file(cache)
+        stub.set(users=self.NEW)
+        files = self.snapshot(cache)
+        self.assertEqual(len(files), 1, "no kept answer from before the removal")
+        # the first id change of the request is the one for the taint file read
+        self.failed_id_change(hook, 0)
+        self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=1"]), "the module used the old answer")
+        self.assertTrue(os.path.exists(hook.path("setegid-failed")), "the fault did not happen")
+        self.assertEqual(self.snapshot(cache), files, "the module kept the answer")
+        self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=1"]))
+        self.assertEqual(len(cache_entries(cache)), len(files) + 1)
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "AUTH", "INFO", "INFO"])
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_failed_id_change_for_the_taint_write(self):
+        """The id change for the taint file write of a removal fails: as for a failed write, the module does not use the
+        old answer, and the next request writes the taint file."""
+        cache = self.cache_dir()
+        hook = self.hook()
+        d = self.start(cache, hook=hook, options=self.other_ids())
+        stub = Stub(d)
+        self.must_change(d, stub, "10.1.1.1")
+        stub.set(users=self.OLD)
+        self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=15"]))
+        self.assertEqual(len(cache_entries(cache)), 1, "no kept answer")
+        with open(self.taint_file(cache), "rb") as f:
+            generation = f.read()
+        # the login: the id change for the taint file read passes, the one for the taint file write fails
+        self.failed_id_change(hook, 1)
+        self.must_change(d, stub, "10.1.1.1")
+        self.assertTrue(os.path.exists(hook.path("setegid-failed")), "the fault did not happen")
+        with open(self.taint_file(cache), "rb") as f:
+            self.assertEqual(f.read(), generation, "a new generation")
+        stub.set(users=self.NEW)
+        self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=1"]), "the module used the old answer")
+        with open(self.taint_file(cache), "rb") as f:
+            new = f.read()
+        self.assertNotEqual(new, generation, "the next request did not write the taint file")
+        self.assertRegex(new, rb"\A[0-9a-f]{32}\Z")
+        # the cache works again: the answer of the new generation is kept
+        self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=1"]))
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "INFO", "AUTH", "INFO"])
+
 
 class TacinfoCacheInterimSkip(DaemonTestCase):
     """tacinfo_cache writes the next answer after a cache hit that "script interim" skipped.
@@ -7752,6 +7852,57 @@ class TacauthLimitInterimSkip(DaemonTestCase):
         with d.connect() as c:
             self.assertEqual(c.pap("carol", "wrong").status_name, "FAIL")
         self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("bob", "NAK"), ("carol", "NAK")])
+
+    def test_failure_after_a_skipped_refusal_and_a_skipped_check_is_counted(self):
+        """The refusal of bob that "script interim" skipped does not hide the next failed login of carol.
+
+        "script in" skips the check for carol, so mavis_send_in() does not run before her answer. A refusal mark that
+        only mavis_send_in() or mavis_recv_out() cleared was still set for her answer.
+        """
+        directory = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory)
+        d = self.start_daemon('''
+	mavis module = tacauth_limit {
+		directory = "%s"
+		blacklist count = 1
+		script in { if ($$USER == carol) skip }
+		script interim { if ($$USER_RESPONSE =~ /banned/) skip }
+	}
+''' % directory + Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": "pw"}, "carol": {"password": "pw"}})
+        for user in ("bob", "bob", "carol"):
+            with d.connect() as c:
+                self.assertEqual(c.pap(user, "wrong").status_name, "FAIL", user)
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("bob", "NAK"), ("carol", "NAK")])
+        self.assertEqual(len(glob.glob(os.path.join(glob.escape(directory), "*", "*"))), 2, "carol was not counted")
+
+    def test_refusal_without_a_serial_is_not_counted(self):
+        """A "script in" or "script interim" removes SERIAL: the refusal of the module does not count as a failed login.
+
+        The module kept the SERIAL of its refusal to find the refusal in mavis_recv_out(). Without SERIAL it did not
+        find it, so it counted its own refusal: each refused login made the count higher and started the blacklist
+        period again.
+        """
+        for script in ("in", "interim"):
+            with self.subTest(script=script):
+                directory = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
+                self.addCleanup(shutil.rmtree, directory)
+                cfg = self.scratch_file("mavistest-%s.cfg" % script, '''id = test {
+	mavis module = tacauth_limit { directory = "%s" blacklist count = 1 script %s { unset $SERIAL } }
+	mavis module = null { script in = { set $RESULT = NAK return } }
+}
+''' % (directory, script))
+                for response in (rb"\nRESULT +NAK\n", rb"\nUSER_RESPONSE +Authentication failure \(banned for another "):
+                    # mavistest writes the answer to stderr
+                    p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice", "wrong"],
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       timeout=60, env=sanitizer_env(), check=False)
+                    self.assertEqual(p.returncode, 0, p.stdout)
+                    self.assertRegex(p.stdout, response)
+                (path,) = glob.glob(os.path.join(glob.escape(directory), "*", "*"))
+                with open(path) as f:
+                    self.assertTrue(f.read().startswith("count = 1\n"), "the module counted its refusal")
 
 
 class TacauthLimitScope(DaemonTestCase):
@@ -9903,13 +10054,14 @@ class MavisAnswerFreed(DaemonTestCase):
                     self.assertEqual(self.leaked_answers(d, worker, "add_dacl"), [])
 
 
-def resident_bytes(pid):
-    """VmRSS of a process (Linux)."""
-    with open("/proc/%d/status" % pid) as f:
-        for line in f:
-            if line.startswith("VmRSS:"):
-                return int(line.split()[1]) * 1024
-    raise AssertionError("no VmRSS for process %d" % pid)
+def anonymous_bytes(pid):
+    """The anonymous memory of a process, also the swapped part, from its page tables (Linux).
+
+    Not VmRSS: VmRSS also counts the file pages of the program and its libraries, which the kernel can drop.
+    """
+    with open("/proc/%d/smaps_rollup" % pid) as f:
+        fields = dict(line.split()[:2] for line in f if line.endswith(" kB\n"))
+    return (int(fields["Anonymous:"]) + int(fields["Swap:"])) * 1024
 
 
 @needs_loopback_net
@@ -9918,13 +10070,15 @@ class BackendAnswerMemory(DaemonTestCase):
     """The worker does not grow with each MAVIS host answer with banners and each MAVIS DACL answer.
 
     The appended banner end and each dynamic DACL had memory that nothing freed.
-    The growth is measured after a warm-up, so the caches of the allocator are full.
+    After a warm-up, two equal batches of answers follow: a kept answer makes each batch grow,
+    a step of the allocator comes in one batch only. Thus the smaller growth counts.
     """
 
     CONFIG = None
     WARMUP = 1000
     ROUNDS = 1000
-    LIMIT = 512 * 1024      # each answer kept 2 KB (DACL) to 13 KB (BANNER_PROFILE): 2 MB or more in ROUNDS answers
+    # each answer kept 2 KB (DACL) to 13 KB (BANNER_PROFILE): 2 MB or more in ROUNDS answers; without, 48 KB at most
+    LIMIT = 512 * 1024
 
     def start(self, policy):
         # without the quarantine of AddressSanitizer, freed memory is used again at once
@@ -9935,12 +10089,15 @@ class BackendAnswerMemory(DaemonTestCase):
         """answers(self, d, *args, n) gives n MAVIS answers of tactype to the one worker of d."""
         (worker,) = d.workers().items()
         answers(self, d, *args, self.WARMUP)
-        before = resident_bytes(worker[0])
-        answers(self, d, *args, self.ROUNDS)
-        growth = resident_bytes(worker[0]) - before
+        growth = []
+        for _ in range(2):
+            before = anonymous_bytes(worker[0])
+            answers(self, d, *args, self.ROUNDS)
+            growth.append(anonymous_bytes(worker[0]) - before)
         self.assertEqual(d.workers(), dict([worker]))
-        self.assertEqual([e["result"] for e in Stub(d).requests(type=tactype)], ["ACK"] * (self.WARMUP + self.ROUNDS))
-        self.assertLess(growth, self.LIMIT, "the worker grew by %d bytes in %d answers" % (growth, self.ROUNDS))
+        results = [e["result"] for e in Stub(d).requests(type=tactype)]
+        self.assertEqual(results, ["ACK"] * (self.WARMUP + 2 * self.ROUNDS))
+        self.assertLess(min(growth), self.LIMIT, "the worker grew by %s bytes in %d answers" % (growth, self.ROUNDS))
 
     def test_host_answers_with_banners(self):
         d = self.start(BANNER_POLICY)

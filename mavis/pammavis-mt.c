@@ -324,6 +324,7 @@ int main(int argc, char **argv)
 	    exit(-1);
 	}
 	struct passwd *pw = NULL;
+	char gids[4096];
 	char *tactype = av_get(ac, AV_A_TACTYPE);
 	if (!tactype) {
 	    av_write(ac, MAVIS_DOWN);
@@ -338,13 +339,15 @@ int main(int argc, char **argv)
 	} else if ((!av_get(ac, AV_A_PASSWORD) || !av_get(ac, AV_A_PASSWORD_NEW)) && !strcmp(tactype, AV_V_TACTYPE_CHPW)) {
 	    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
 	    av_write(ac, MAVIS_FINAL);
+	} else if (!groups_getlist(pw->pw_name, pw->pw_gid, gids, sizeof(gids))) {
+	    av_unset(ac, AV_A_GIDS);
+	    av_set(ac, AV_A_COMMENT, GROUPS_INCOMPLETE);
+	    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+	    av_write(ac, MAVIS_FINAL);
 	} else {
 	    av_setf(ac, AV_A_UID, "%lu", (u_long) pw->pw_uid);
 	    av_setf(ac, AV_A_GID, "%lu", (u_long) pw->pw_gid);
-	    {
-		char buf[4096];
-		av_set(ac, AV_A_GIDS, groups_getlist(pw->pw_name, pw->pw_gid, buf, sizeof(buf)));
-	    }
+	    av_set(ac, AV_A_GIDS, gids);
 	    if (pw->pw_dir)
 		av_set(ac, AV_A_HOME, pw->pw_dir);
 	    if (pw->pw_shell)

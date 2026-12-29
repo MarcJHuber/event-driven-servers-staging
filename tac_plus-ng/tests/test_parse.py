@@ -41,8 +41,11 @@ show that a configuration -P accepts is also the one that runs.
 import base64
 import glob
 import os
+import pty
 import re
 import shutil
+import resource
+import select
 import subprocess
 import sys
 import tempfile
@@ -282,6 +285,11 @@ class ErrorLine(unittest.TestCase):
         self.assert_error_line({"main.cfg": self.HEAD + "\twelcome banner = \"a\nb\"\n\tnet n { address = nonsense }\n}\n"},
                                "main.cfg", 5, "but got 'nonsense'")
 
+    def test_bad_value_after_a_string_with_an_escaped_line_feed(self):
+        """A backslash before a line feed in a string kept the line count one line short after it."""
+        self.assert_error_line({"main.cfg": self.HEAD + "\twelcome banner = \"a\\\nb\"\n\tnet n { address = nonsense }\n}\n"},
+                               "main.cfg", 5, "but got 'nonsense'")
+
     def test_duplicate_names_both_lines(self):
         self.assert_error_line({"main.cfg": self.HEAD + "\tprofile p { }\n\tprofile p { }\n}\n"},
                                "main.cfg", 4, "already defined at line 3")
@@ -448,7 +456,6 @@ class ErrorLine(unittest.TestCase):
 
     def test_include_depth_with_a_small_stack(self):
         """An include as the first token of each file kept a struct sym (64 KiB) per level on the stack."""
-        import resource
         files = {"main.cfg": self.HEAD + "\tinclude = $TMP/f1.cfg\n}\n"}
         for i in range(1, 32):
             files["f%d.cfg" % i] = "\tinclude = $TMP/f%d.cfg\n" % (i + 1)
@@ -506,6 +513,206 @@ class ErrorLine(unittest.TestCase):
                 f.write(head + "\tprofile p { script { if (radius[cisco-avpair] == x) permit } }\n}\n")
             code, out = check(path)
         self.assertEqual(code, 0, out)
+
+
+def parse_on_a_terminal(path, timeout=30):
+    """tac_plus-ng -P path with stderr on a terminal: (exit code, output with "\\n" line ends)."""
+    master, slave = pty.openpty()
+    with subprocess.Popen([binary("tac_plus-ng"), "-P", path], stdin=subprocess.DEVNULL, stdout=slave, stderr=slave,
+                          cwd=TOP, env=sanitizer_env()) as p:
+        os.close(slave)
+        chunks = []
+        try:
+            while select.select([master], [], [], timeout)[0]:
+                try:
+                    data = os.read(master, 4096)
+                except OSError:  # Linux: EIO when the other side is closed
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+            else:
+                p.kill()
+            code = p.wait(timeout=timeout)
+        finally:
+            os.close(master)
+    out = b"".join(chunks).decode("utf-8", "replace").replace("\r\n", "\n")
+    return (128 - code if code >= 128 else code), out  # as parse_only()
+
+
+class SecretValues(unittest.TestCase):
+    """A parse error shows no key, password or "pkcs11:" URI, but keeps the line and the position of the error."""
+
+    HEAD = "id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n"
+
+    def write(self, tmp, body, top=""):
+        path = os.path.join(tmp, "main.cfg")
+        with open(path, "w") as f:
+            f.write(top + self.HEAD + body + "}\n")
+        return path
+
+    def assert_hidden(self, out, *secrets):
+        for secret in secrets:
+            self.assertNotIn(secret, out)
+
+    def test_token_of_the_error(self):
+        cases = [
+            ("\tdevice d { address = 10.0.0.1 key \"SECRET-K1\" }\n", "Expected '=', but got '***'"),
+            ("\tdevice d { address = 10.0.0.1 key warn 2030-01-01 SECRET-K2 }\n", "Expected '=', but got '***'"),
+            ("\tuser u { password login = \"SECRET-P1\" }\n", "Expected '"),
+            ("\tuser u { password { pap = clear x login SECRET-P2 } }\n", "Expected '=', but got '***'"),
+            ("\tuser u { enable 15 SECRET-E1 }\n", "Expected '=', but got '***'"),
+            ("\tuser u { enable \"123SECRET-E2\" }\n", "Expected '=', but got '***'"),
+            ("\tdevice d { key warn \"SECRET-K3\" }\n", "Unrecognized date '***'"),
+            ("\tdevice d { key = \"" + "SECRET-K4" * 8000 + "\" }\n", "Line too long: "),  # more than MAX_INPUT_LINE_LEN
+            ("\tmavis module = userdb { user = alice { password SECRET-U1 } }\n", "Expected '=', but got '***'"),
+            ("\tmavis module = userdb { user = alice { password = SECRET-U2 } }\n", "Expected 'clear', 'crypt' or 'mavis', but got '***'"),
+            ("\tmavis module = userdb { user = alice { set DBPASSWORD SECRET-U3 } }\n", "Expected '=', but got '***'"),
+            ("\tmavis module = userdb { script in { set $PASSWORD SECRET-U4 } }\n", "Expected '=', but got '***'"),
+            ("\tmavis module = userdb { script in { set $password-new SECRET-U5 } }\n", "Expected '=', but got '***'"),
+            ("\talias \"pkcs11:pin-value=SECRET-A1\" { a \"pkcs11:pin-value=SECRET-A1\" }\n",
+             "Alias '***' is used in its own definition"),
+        ]
+        if "openssl" in features():
+            cases.append(("\ttls cert-file \"pkcs11:token=t;object=o;pin-value=SECRET-PIN\"\n", "Expected '=', but got '***'"))
+        for body, text in cases:
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
+                code, out = check(self.write(tmp, body))
+                self.assertGreater(code, 0, out)
+                self.assertEqual(sanitizer_findings(out), [], out)
+                self.assertIn("main.cfg:3: " + text, out)
+                self.assertIn("'***'", out)
+                self.assert_hidden(out, "SECRET")
+
+    def test_value_after_an_include_or_a_directive(self):
+        """The mark went to the include or regex-match-case token, not to the value that the statement got."""
+        for inc, body in [("SECRET-I1\n", "\tuser u { password login = include = \"%s\" }\n"),
+                          ("# empty\n", "\tuser u { password login = include = \"%s\" SECRET-I2 }\n"),
+                          ("", "\tuser u { password login = regex-match-case = yes SECRET-I3 }\n"),
+                          ("", "\talias nothing { }\n\tuser u { password login = nothing regex-match-case = no"
+                               " nothing regex-match-case = yes nothing SECRET-I4 }\n"),
+                          ("", "\tuser u { password login = regex-match-case = \"pkcs11:pin-value=SECRET-I5\" }\n"),
+                          ("", "\tuser u { password login = regex-match-case \"pkcs11:pin-value=SECRET-I6\" }\n")]:
+            with self.subTest(inc=inc, body=body), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "inc.cfg")
+                with open(path, "w") as f:
+                    f.write(inc)
+                code, out = check(self.write(tmp, body.replace("%s", path)))
+                self.assertGreater(code, 0, out)
+                self.assertIn("but got '***'", out)
+                self.assert_hidden(out, "SECRET")
+
+    def test_terminal_hides_a_key_from_an_include_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "inc.cfg")
+            with open(path, "w") as f:
+                f.write("\"SECRET-I1\" bogus\n")
+            code, out = parse_on_a_terminal(self.write(tmp, "\tdevice d { address = 10.0.0.1 key = include = \"%s\" }\n" % path))
+        self.assertGreater(code, 0, out)
+        self.assertIn("***\n" + path + ":1: ", out)
+        self.assertIn("'bogus'", out)
+        self.assert_hidden(out, "SECRET")
+
+    def test_unknown_escape_in_a_key(self):
+        """The warning showed the character after the backslash, a character of the key text."""
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out = check(self.write(tmp, "\tdevice d { address = 10.0.0.1 key = \"ab\\Zcd\" }\n"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("main.cfg:3: Unknown escape sequence", out)
+        warnings = [line for line in out.splitlines() if "Unknown escape sequence" in line]
+        self.assertEqual([line.endswith("main.cfg:3: Unknown escape sequence") for line in warnings], [True], out)
+
+    def test_long_token_after_a_key(self):
+        """The message of a long token named the code of the token before it, here a key that is a keyword."""
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out = check(self.write(tmp, "\tdevice d { key = deny \"" + "X" * 70000 + "\" }\n"))
+        self.assertGreater(code, 0, out)
+        self.assertIn("main.cfg:3: Line too long: buf='***'", out)
+        self.assert_hidden(out, "deny", "XXXX")
+
+    def test_short_and_empty_values(self):
+        """Only the token is replaced, not the same text in the rest of the message."""
+        for body, text in [("\tdevice d { key \"e\" }\n", "main.cfg:3: Expected '=', but got '***'"),
+                           ("\tdevice d { key \"\" }\n", "main.cfg:3: Expected '=', but got '***'"),
+                           ("\tuser u { password login = \"clear\" }\n", "'clear', 'crypt', ")]:
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
+                code, out = check(self.write(tmp, body))
+                self.assertGreater(code, 0, out)
+                self.assertIn(text, out)
+                self.assertIn("but got '***'", out)
+
+    def test_other_tokens_are_still_shown(self):
+        """A token that is not a value of a key or a password shows in the message, also next to one."""
+        cases = [  # (top, body, line of the error)
+            ("", "\tdevice d { key = SECRET-K1 adress = 10.0.0.1 }\n", 3),
+            ("", "\tuser u { password pap = login\n\tadress = 1 }\n", 4),
+            ("", "\tdevice d { password adress = 3 }\n", 3),
+            ("", "\tlogin adress = mavis\n", 3),
+            ("setenv SAMPLE SECRET-S1\nadress = 1\n", "", 2),
+            ("setenv SAMPLE = SECRET-S1\nadress = 1\n", "", 2),
+            ("", "\tmavis module = userdb { user = alice { password = mavis adress } }\n", 3),
+            ("", "\tmavis module = userdb { user = alice { set GID = 1 adress } }\n", 3),
+        ]
+        for top, body, line in cases:
+            with self.subTest(top=top, body=body), tempfile.TemporaryDirectory() as tmp:
+                code, out = check(self.write(tmp, body, top))
+                self.assertGreater(code, 0, out)
+                self.assertIn("main.cfg:%d: " % line, out)
+                self.assertIn("but got 'adress'", out)
+                self.assert_hidden(out, "SECRET")
+
+    def test_terminal_shows_only_the_line_of_the_error(self):
+        """On a terminal, the parser printed all the configuration text before the error."""
+        body = ("\tdevice d1 { address = 10.0.0.1 key = SECRET-K1 }\n"
+                "\tuser u { password { login = clear SECRET-P1 pap = clear SECRET-P2 } }\n")
+        if "openssl" in features():
+            body += "\ttls cert-file = \"pkcs11:token=t;object=o;pin-value=SECRET-PIN\"\n"
+        d2 = "\tdevice d2 { address = 10.0.0.2 "
+        errors = [  # (text after d2, the context line, the error, lines after the line of d2)
+            ("bogus }\n", d2 + "bogus\n", "but got 'bogus'", 0),
+            ("key = SECRET-K2 bogus }\n", d2 + "key = ***\n", "but got 'bogus'", 0),
+            ("key =\n\t! bogus }\n", "\t***\n", "but got 'bogus'", 1),  # a key of one character
+            ("key SECRET-K2 }\n", d2 + "key ***\n", "Expected '=', but got '***'", 0),
+            ("key = deny bogus }\n", d2 + "key = ***\n", "but got 'bogus'", 0),  # a key that is a keyword
+            ("key warn 2030-01-01 = SECRET-K2 bogus }\n", d2 + "key warn ***\n", "but got 'bogus'", 0),
+            ("key = SECRET-K2 key \"pkcs11:pin-value=SECRET-K3\" }\n", d2 + "key = ***\n", "Expected '=', but got '***'", 0),
+            ("key = SECRET-K2 key = \"SECRET-K3\n", d2 + "key = ***\n", "EOF unexpected", 2),
+            ("key \"SECRET-K2\x00\" }\n", d2 + "key ***\n", "NUL byte", 0),
+            ("enable \"123SECRET-E1\" }\n", d2 + "enable ***\n", "Expected '=', but got '***'", 0),
+            ("key = clear SECRET-K2 bogus }\n", d2 + "key = ***\n", "but got 'bogus'", 0),
+            ("key = \"SECRET-K2\nSECRET-K3\" bogus }\n", d2 + "key = ***\n", "but got 'bogus'", 1),
+            ("key = \"SECRET-K2\n", d2 + "key = ***\n", "EOF unexpected", 2),  # and the "}\\n" of write()
+        ]
+        for error, context, text, more in errors:
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as tmp:
+                code, out = parse_on_a_terminal(self.write(tmp, body + d2 + error, "setenv SAMPLE = SECRET-S1\n"))
+                self.assertGreater(code, 0, out)
+                self.assertEqual(sanitizer_findings(out), [], out)
+                line = body.count("\n") + 4 + more
+                self.assertIn(context + os.path.join(tmp, "main.cfg") + ":%d: " % line, out)
+                self.assertIn(text, out)
+                self.assertNotIn("device d1", out)
+                self.assert_hidden(out, "SECRET")
+
+
+    def test_terminal_hides_a_setenv_value(self):
+        for setenv in ("setenv SAMPLE = SECRET-S1", "setenv SAMPLE SECRET-S1"):
+            with self.subTest(setenv=setenv), tempfile.TemporaryDirectory() as tmp:
+                code, out = parse_on_a_terminal(self.write(tmp, "", setenv + " bogus\n"))
+                self.assertGreater(code, 0, out)
+                self.assertIn(setenv.replace("SECRET-S1", "***\n") + os.path.join(tmp, "main.cfg") + ":1: ", out)
+                self.assertIn("but got 'bogus'", out)
+                self.assert_hidden(out, "SECRET")
+
+    def test_terminal_hides_a_setenv_value_of_a_module(self):
+        for setenv in ("setenv SAMPLE = SECRET-M1", "setenv SAMPLE SECRET-M1"):
+            with self.subTest(setenv=setenv), tempfile.TemporaryDirectory() as tmp:
+                line = "\tmavis module = external { %s bogus }\n" % setenv
+                code, out = parse_on_a_terminal(self.write(tmp, line))
+                self.assertGreater(code, 0, out)
+                self.assertIn(line.replace("SECRET-M1 bogus }\n", "***\n") + os.path.join(tmp, "main.cfg") + ":3: ", out)
+                self.assertIn("but got 'bogus'", out)
+                self.assert_hidden(out, "SECRET")
 
 
 class IntegerValues(unittest.TestCase):
@@ -1122,6 +1329,81 @@ class AliasFromAnIncludedFile(unittest.TestCase):
                 self.assertRegex(out, r"/main\.cfg:5: .*but got 'bogus'")
                 if "-D" in options:
                     self.assertRegex(out, r"file=\S*/aliases\.cfg line=3 sym=\[\S+\] buf='bogus' \(alias\)")
+
+
+class AliasInItsOwnDefinition(RealmBody):
+    """An alias that expands into its own definition: a parse error, not a parser that does not stop."""
+
+    def parse(self, body, **files):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                with open(os.path.join(tmp, name), "w") as f:
+                    f.write(text)
+            path = os.path.join(tmp, "main.cfg")
+            with open(path, "w") as f:
+                f.write(self.HEAD + body.replace("$TMP", tmp) + "}\n")
+            try:
+                code, out = parse_only(path, cwd=TOP, timeout=10)
+            except subprocess.TimeoutExpired:
+                self.fail("the parser did not stop")
+        self.assertEqual(sanitizer_findings(out), [], out)
+        return code, out
+
+    def test_parse_error(self):
+        for body, files in (("\talias x { a b x }\n", {}),
+                            ("\talias y { x }\n\talias x { a b y }\n", {}),
+                            ("\talias x { a x }\n", {}),
+                            ("\talias x { a b\n\tinclude = $TMP/inc.cfg\n\t}\n", {"inc.cfg": "x\n"}),
+                            ("\talias x {\n\tinclude = $TMP/p-*.cfg\n", {"p-1.cfg": "a b\n", "p-2.cfg": "x }\n"})):
+            with self.subTest(body=body):
+                code, out = self.parse(body, **files)
+                self.assertGreater(code, 0, out)
+                self.assertRegex(out, r"/(main|inc|p-2)\.cfg:\d+: Alias 'x' is used in its own definition")
+
+    def test_empty_definition_and_other_aliases(self):
+        # an empty alias adds no token, so it can name itself
+        self.assert_parses("\talias x { x }\n\tx\n")
+        self.assert_parses("\talias nothing { }\n\talias x { nothing x }\n\tx\n")
+        # sym_get() reads a directive before the alias stores a token, so the alias is still empty
+        self.assert_parses("\talias x { regex-match-case = yes x }\n\tx\n")
+        self.assert_parses("\talias x { include = \"$TMP/empty.cfg\" x }\n\tx\n", **{"empty.cfg": ""})
+        self.assert_parses("\talias y { permit }\n\talias x { script { y } }\n\tx\n")
+
+    def test_definition_ends_in_an_included_file(self):
+        # the token after the include comes after the included file, so the alias is complete
+        self.assert_parses("\talias x { script { permit } include = \"$TMP/close.cfg\"\n\tx\n", **{"close.cfg": "}\n"})
+        self.assert_parses("\talias x { script { permit\n\tinclude = \"$TMP/close.cfg\"\n\tx\n", **{"close.cfg": "} }\n"})
+        # each file of a glob is read after the file before it
+        self.assert_parses("\talias x { script { permit } include = \"$TMP/part-*.cfg\"\n", **{"part-1.cfg": "}\n", "part-2.cfg": "x\n"})
+
+
+class TokenAfterAnInclude(RealmBody):
+    """The token after an include is read after the included files, in the mode of the include, and only once."""
+
+    def test_include_after_an_included_rewrite_rule(self):
+        if "pcre2" not in features():
+            self.skipTest("needs PCRE2")
+        self.assert_parses("\trewrite foo { include = \"$TMP/a.cfg\" include = \"$TMP/b.cfg\" }\n",
+                           **{"a.cfg": "rewrite /abc/ xyz\n", "b.cfg": "rewrite /def/ uvw\n"})
+
+    def test_many_empty_files(self):
+        # sym_get() reads the next file in a loop: main took a stack frame for each include in a row
+        for name, text in (("a glob of 5000 empty files", '\tinclude = "%s/e-*.cfg"\n'),
+                           ("5000 includes of an empty file", '\tinclude = "%s/e-0000.cfg"\n' * 5000)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                for i in range(5000):
+                    open(os.path.join(tmp, "e-%04d.cfg" % i), "w").close()
+                path = os.path.join(tmp, "main.cfg")
+                with open(path, "w") as f:
+                    f.write(self.HEAD + text.replace("%s", tmp) + "\tuser dave { }\n}\n")
+                code, out = parse_only(path, cwd=TOP,
+                                       preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (768 << 10, 768 << 10)))
+                self.assertEqual(sanitizer_findings(out), [], out)
+                self.assertEqual(code, 0, out)
+
+    def test_glob_error(self):
+        # glob() fails for the missing directory; the include reports it, and the parse goes on with "user"
+        self.assert_parses("\tinclude = \"$TMP/absent/*.cfg\"\n\tuser dave { }\n")
 
 
 class OwnConfigs(unittest.TestCase):

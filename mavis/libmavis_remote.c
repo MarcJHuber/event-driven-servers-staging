@@ -138,6 +138,8 @@ static struct remote_addr_s *av_recv(mavis_ctx * mcx, av_ctx * ac, int sock, soc
 	    }
 	    *bad = av_wire_to_array(ac, av_buffer->s, len);
 	}
+	// the answer can hold a password
+	memwipe(av_buffer, (size_t) buflen);
     }
     DebugOut(DEBUG_MAVIS);
     return ra;
@@ -329,7 +331,7 @@ static int mavis_parse_in(mavis_ctx * mcx, struct sym *sym)
 			switch (sym->code) {
 			case S_key:
 			    sym_get(sym);
-			    parse(sym, S_equal);
+			    parse_secret(sym, S_equal);
 			    strncpy(blowfish_key, sym->buf, 72);
 			    blowfish_key[72] = 0;
 			    blowfish_key_len = strlen(blowfish_key);

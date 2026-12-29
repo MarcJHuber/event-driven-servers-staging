@@ -69,6 +69,11 @@ LINUX = os.path.isdir("/proc/self/task")
 SYSCALL_MACHINE = os.uname().machine if ctypes.sizeof(ctypes.c_void_p) == 8 else None
 
 
+def complete_lines(text):
+    """The lines of text that end with a line feed: a writer can still be in the middle of the last line."""
+    return text[:text.rfind("\n") + 1]
+
+
 class DaemonError(Exception):
     pass
 
@@ -439,15 +444,19 @@ def proc_name(pid):
 PF_EXITING = 0x4    # include/linux/sched.h
 
 
-def exiting(pid):
-    """True if pid is gone, a zombie, or has started to exit (PF_EXITING in /proc/<pid>/stat)."""
+def exiting(pid, starttime=None):
+    """True if pid is gone, a zombie, has started to exit (PF_EXITING in /proc/<pid>/stat), or has not this starttime.
+
+    Root owns the /proc files of a process past exit_mm() (task_dump_owner()): the open of a 0400 file gets EACCES.
+    """
     try:
         with open("/proc/%d/stat" % pid) as f:
             data = f.read()
     except OSError:
         return True
     fields = data[data.rindex(")") + 2:].split()
-    return fields[0] in ("Z", "X") or int(fields[6]) & PF_EXITING != 0
+    return (fields[0] in ("Z", "X") or int(fields[6]) & PF_EXITING != 0
+            or starttime is not None and int(fields[19]) != starttime)
 
 
 def process_title(pid):
@@ -1078,21 +1087,23 @@ class Daemon:
         except FileNotFoundError:
             return ""
 
-    def wait_log(self, name, text, timeout=5.0, offset=0):
+    def wait_log(self, name, text, timeout=5.0, offset=0, whole_lines=True):
         """Wait until log <name> (authentication, authorization, accounting) contains text.
 
         Only the part from byte offset on is searched; DaemonTestCase.wait_log()
         passes the size the log had when the test started. The worker writes
         log lines after it sent the reply, so a log is never checked right
-        after the answer arrived.
+        after the answer arrived. Only complete lines are searched and returned;
+        whole_lines=False is for a log whose format writes no line feed.
         """
         deadline = time.monotonic() + timeout
         while True:
-            content = self.read_log(name, offset)
+            raw = self.read_log(name, offset)
+            content = complete_lines(raw) if whole_lines else raw
             if text in content:
                 return content
             if time.monotonic() > deadline:
-                raise AssertionError("%r not in %s.log within %.0f s:\n%s" % (text, name, timeout, content[-2000:]))
+                raise AssertionError("%r not in %s.log within %.0f s:\n%s" % (text, name, timeout, raw[-2000:]))
             select.select([], [], [], 0.02)
 
     def connect(self, listener=None, **kw):

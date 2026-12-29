@@ -126,7 +126,7 @@ ifeq ($(WITH_DNS), 1)
 endif
 
 $(LIBMAVISOBJS): mavis.h
-ids.o libmavis_asciiftp.o libmavis_pam.o libmavis_system.o libmavis_tee.o: ids.h
+ids.o libmavis_asciiftp.o libmavis_pam.o libmavis_system.o libmavis_tacauth_limit.o libmavis_tacinfo_cache.o libmavis_tee.o: ids.h
 
 mavis_parse.o set_proctitle.o spawnd_accepted.o spawnd_conf.o spawnd_main.o spawnd_scm_spawn.o spawnd_signals.o: spawnd_headers.h
 
@@ -160,7 +160,7 @@ $(MAVIS_LIB): $(MAVIS_LIB).$(LIBVER_MAJOR)
   endif
 endif
 
-libmavis_system.o: libmavis_system.c mavis_glue.c
+libmavis_system.o: libmavis_system.c mavis_glue.c read_lines.h
 
 libmavis_system.so: libmavis_system.o $(MAVIS_LIB)
 	$(LD_SHARED) -o $@ $^ $(LIB_CRYPT) $(LD_SHARED_APPEND)
@@ -220,7 +220,7 @@ libmavis_cache.o: libmavis_cache.c mavis_glue.c
 libmavis_cache.so: libmavis_cache.o $(MAVIS_LIB)
 	$(LD_SHARED) -o $@ $^ $(LD_SHARED_APPEND)
 
-libmavis_asciiftp.o: libmavis_asciiftp.c mavis_glue.c
+libmavis_asciiftp.o: libmavis_asciiftp.c mavis_glue.c read_lines.h
 
 libmavis_asciiftp.so: libmavis_asciiftp.o $(MAVIS_LIB)
 	$(LD_SHARED) -o $@ $^ $(LD_SHARED_APPEND)

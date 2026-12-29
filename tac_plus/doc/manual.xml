@@ -2158,6 +2158,7 @@ host = ... {
     rewrite user = rewriteRule
     ...
 }</screen>
+        <para>If a rewrite expression stops with an error, the profile cannot rewrite the user name, and the request fails. An accounting request keeps its reply. tac_plus sends no MAVIS request for the user name that the profile did not rewrite, also with a negated <literal>mavis user filter</literal>, and an ERROR reply becomes a FAIL. For example, with <literal>regex-match-case = no</literal>, the match stops with an error at a user name with a byte that is not part of a UTF-8 character. tac_plus logs the error.</para>
         <para>Please keep in mind that this is experimental ...</para>
       </section>
       <section>
@@ -3392,6 +3393,21 @@ aaa authentication login default group tacacs+ local</screen>
           patterns must not be more than 4000000 (for example, 4 patterns of
           the size 1000). A larger profile causes a parse error. PCRE
           patterns do not have these limits.</para>
+          <para>If the match of a pattern stops with an error, the pattern
+          cannot decide, and the request fails. This applies to command
+          arguments, ACLs and scripts, also to a condition with
+          <literal>!</literal> or <literal>not</literal>. For example, PCRE2
+          stops at its match limit. With
+          <literal>regex-match-case = no</literal>, PCRE2 also stops at a
+          byte that is not part of a UTF-8 character. After a match error, a
+          script denies, and no more statement of a script runs for the
+          request (for example, no <literal>context</literal> is set). The
+          FAIL reply has no message or banner of a successful request, and
+          no message from MAVIS. A denied command gets the
+          <literal>message deny</literal> text, not a script
+          <literal>message</literal> from before the error. After a match
+          error before the password change request, tac_plus sends no
+          password change to MAVIS. tac_plus logs the error.</para>
           <para>The following configuration example permits user Fred to run
           the following commands:</para>
           <screen xml:space="preserve">telnet 131.108.13.<emphasis>any_number</emphasis>

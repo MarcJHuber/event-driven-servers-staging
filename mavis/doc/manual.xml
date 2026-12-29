@@ -183,7 +183,10 @@
       <itemizedlist>
         <listitem>
           <para><literal>alias =</literal><emphasis>name</emphasis><literal>{</literal> ... <literal>}</literal></para>
-          <para>Defines an alias for the configuration directives inside the curly brackets.</para>
+          <para>Defines an alias for the configuration directives inside the curly brackets.
+          Do not use the name of the alias inside its own curly brackets after a token that the alias stores: this gives a parse error.
+          The alias stores a token from another alias or from an included file. An empty alias gives no token.
+          The alias does not store the <literal>include</literal> and <literal>regex-match-case</literal> directives, so they give no token.</para>
         </listitem>
         <listitem>
           <para><literal>debug =</literal><emphasis>Level</emphasis>
@@ -497,6 +500,8 @@ action not-found = continue # continue with next MAVIS module, if any</screen>
 customer2:whatever:10000:10002:anon:/home/customers/customer2:/:/C=DE/ST=...
 admin:whatever:10000:10001,10002:real:/home/customers:/admin</screen>
               <para>This configuration directive is mandatory.</para>
+              <para>A line of 8191 bytes or more, or a line with a NUL byte,
+              is logged and skipped.</para>
             </listitem>
             <listitem>
               <para><literal>userid</literal> ( <literal>min</literal> |
@@ -580,6 +585,13 @@ admin:whatever:10000:10001,10002:real:/home/customers:/admin</screen>
         faster processing of subsequent queries for the same data. For most
         applications, it has to be loaded <emphasis>after</emphasis> the auth
         module.</para>
+        <para>The module keeps only an answer that has a
+        <literal>DBPASSWORD</literal> and no result, because it keeps no
+        result. It does not keep an answer with a result, for example
+        <literal>ACK</literal>, <literal>ERR</literal> or
+        <literal>NAK</literal>, or an answer without a
+        <literal>DBPASSWORD</literal>, for example from the
+        <literal>anonftp</literal> module.</para>
         <para>The module does not keep a refused answer: a FAIL with a
         malformed list, for example after a match error of a filter
         <emphasis>regex</emphasis> or of a script. Thus the next request for
@@ -1065,6 +1077,12 @@ cache expire FTP = 0</screen>
         <para>PAMs that perform queries other than the standard
         username/password aren't supported.</para>
         <para>The module calls PAM with the effective user ID root. If the module cannot change to root, it answers <literal>ERR</literal> and sends the request to the next module. But if the first ID change fails with <literal>EPERM</literal> or <literal>EINVAL</literal> and the real and the effective user ID are not 0, the module does not change the IDs: it calls PAM with the IDs of the daemon, and the process logs this once. This is normally the case for a daemon that does not run as root and has no capability to change IDs, or that runs in a user namespace without these IDs. If the module cannot change back to the earlier IDs, the process ends.</para>
+        <para>The <literal>GIDS</literal> attribute gets the group ids of
+        the user. When they do not fit into 1024 bytes (2048 bytes for
+        <literal>pammavis</literal>, 4096 bytes for
+        <literal>pammavis-mt</literal>), the answer is
+        <literal>NAK</literal> (a failure, not a back-end error) with the
+        comment <literal>group list incomplete</literal>.</para>
         <para>Please take care not to use PAM modules with login delays
         enabled. E.g., for the <literal>pam_unix</literal> module, configure
         your PAM subsystem to use the <literal>nodelay</literal> (or whatever
@@ -1250,6 +1268,7 @@ session  required       pam_opendirectory.so</screen>
         <title>The <emphasis>tacauth_limit</emphasis> module</title>
         <para>This module implements limitations on the number of failed
         authentications per IP address. That information is kept on disk and is shared between worker instances.</para>
+        <para>The module makes its directory, and reads, writes and removes the count files, with the effective user and group IDs of <literal>userid</literal> and <literal>groupid</literal>. If the module cannot change to these IDs at the start, it logs an error and uses no directory. Then the module refuses each request of the type <literal>AUTH</literal> (the requests that it counts, for example ASCII and PAP logins), and such a request does not go to the backend: without its directory, the module cannot apply the limit. Other requests go to the next module. If it cannot change to these IDs for a login, the login fails and the request does not go to the backend. If it cannot change to these IDs after a login, the count does not change. But if the first ID change fails with <literal>EPERM</literal> or <literal>EINVAL</literal> and the real and the effective user ID are not 0, the module does not change the IDs: it uses the directory with the IDs of the daemon, and the process logs this once. This is normally the case for a daemon that does not run as root and has no capability to change IDs, or that runs in a user namespace without these IDs. If the module cannot change back to the earlier IDs, the process ends.</para>
         <section>
           <title>Configuration directives</title>
           <para>Available configuration directives are:</para>
@@ -1294,6 +1313,7 @@ session  required       pam_opendirectory.so</screen>
         <para>The module does not keep an answer that tells that the user must change the password. Such an answer also removes the kept answer with the same cache file name. Thus the next INFO request goes to the backend. A later answer without this flag is kept again.</para>
         <para>A cache file does not keep the <literal>VERDICT</literal> attribute. Thus the module does not keep an ACK answer to a MAB request with <literal>VERDICT</literal>, and this answer removes the kept answer with the same cache file name. The next MAB request for the MAC goes to the backend.</para>
         <para>Each such removal also makes all kept answers for the same user name (for a MAB request: the MAC address) old, also the answers for other devices or client addresses, and also in other processes that use the same cache directory. For this, the module writes a new random value into the file <literal>xx/&lt;hash of the user name&gt;.t</literal> in the cache directory. This value is a part of the names of the cache files of the user. Thus an answer to a request that started before the removal gets a file name that no later request uses. The next answer for the user, to a request that started after the removal, is kept again. If the module cannot read a <literal>.t</literal> file, it does not use the cache for this user. If the module cannot write a <literal>.t</literal> file (or gets no random value for it), only this process stops to use the cache for this user, until a later write of the file is successful. If a process has more than 16384 such failures at the same time (each for one user name and one cache directory), it does not use the cache for any user until it ends. Other processes that use the same cache directory do not see this removal: they continue to use the kept answers of the user. The module does not remove old cache files. You can remove cache files at any time, but do not remove the <literal>.t</literal> files: without its <literal>.t</literal> file, the old answers of a user before the first removal are valid again.</para>
+        <para>The module uses its directory with the effective user and group IDs of <literal>userid</literal> and <literal>groupid</literal>. If the module cannot change to these IDs at the start, it logs an error and uses no directory. If it cannot change to these IDs to read a cache file, the request goes to the backend. If it cannot change to these IDs to read a <literal>.t</literal> file, the request goes to the backend, and the module does not keep the answer. If it cannot change to these IDs to write or remove a cache file, the file does not change. If it cannot change to these IDs to write a <literal>.t</literal> file, this is a failed write of the <literal>.t</literal> file. But if the first ID change fails with <literal>EPERM</literal> or <literal>EINVAL</literal> and the real and the effective user ID are not 0, the module does not change the IDs: it uses the directory with the IDs of the daemon, and the process logs this once. This is normally the case for a daemon that does not run as root and has no capability to change IDs, or that runs in a user namespace without these IDs. If the module cannot change back to the earlier IDs, the process ends.</para>
         <section>
           <title>Configuration directives</title>
           <para/>
@@ -1383,6 +1403,15 @@ mavis module = external {
         under the user id of root if access to the shadow password file is
         required.</para>
         <para>A build with shadow password support reads the shadow password file when no <literal>passwd file</literal> is set. The module reads the shadow password file with the effective user ID root. If the module cannot change to root, it answers <literal>ERR</literal> and sends the request to the next module. But if the first ID change fails with <literal>EPERM</literal> or <literal>EINVAL</literal> and the real and the effective user ID are not 0, the module does not change the IDs: it reads the shadow password file with the IDs of the daemon, and the process logs this once. This is normally the case for a daemon that does not run as root and has no capability to change IDs, or that runs in a user namespace without these IDs. If the module cannot change back to the earlier IDs, the process ends.</para>
+        <para>A line of a password, <literal>ftpusers</literal>,
+        <literal>shells</literal> or <literal>sslusers</literal> file that
+        does not fit into the read buffer (16383 bytes for the password file,
+        8191 bytes for the others) is logged and skipped. A line with a NUL
+        byte is also skipped. The lines after it are read.</para>
+        <para>The <literal>GIDS</literal> attribute gets the group ids of
+        the user. When they do not fit into 1024 bytes, the module answers
+        <literal>NAK</literal> (a failure, not a back-end error) with the
+        comment <literal>group list incomplete</literal>.</para>
         <section>
           <title>Configuration directives</title>
           <para/>
@@ -1413,6 +1442,12 @@ mavis module = external {
               UNIX accounts are used. On *BSD systems you may wish to set
               <emphasis>path</emphasis> to
               <literal>/etc/master.passwd</literal>.</para>
+              <para>Without this directive, on Linux and Solaris the module
+              reads the password from the shadow password file with
+              <literal>getspnam(3)</literal>, with the user IDs that the
+              start of the module section gives. If the user is not in that
+              file, the module does not answer. On other systems, set this
+              directive.</para>
             </listitem>
             <listitem>
               <para>

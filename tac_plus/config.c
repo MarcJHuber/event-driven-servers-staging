@@ -389,14 +389,16 @@ static void parse_key(struct sym *sym, struct tac_key **tk)
 	tac_sym_get(sym);
 	if (sym->code == S_equal)
 	    warn = io_now.tv_sec - 1;
-	else
+	else {
+	    sym_secret(sym);	// the key, if "=" is missing
 	    warn = parse_date(sym, 0);
+	}
     }
 
     while (*tk)
 	tk = &(*tk)->next;
 
-    parse(sym, S_equal);
+    parse_secret(sym, S_equal);
     keylen = strlen(sym->buf);
 
     *tk = calloc(1, sizeof(struct tac_key) + keylen);
@@ -1390,7 +1392,7 @@ static struct pwdat *parse_pw(struct sym *sym, mem_t * mem, int cry)
     struct pwdat *pp = NULL;
     enum token sc;
     int c7 = 0;
-    parse(sym, S_equal);
+    parse_secret(sym, S_equal);
 
     switch (sym->code) {
     case S_mavis:
@@ -1420,7 +1422,7 @@ static struct pwdat *parse_pw(struct sym *sym, mem_t * mem, int cry)
     }
 
     sc = sym->code;
-    tac_sym_get(sym);
+    sym_get_secret(sym);
 
     if (c7 && c7decode(sym->buf))
 	parse_error(sym, "type 7 password is malformed");
@@ -1839,6 +1841,7 @@ static void parse_enable(struct sym *sym, mem_t * mem, struct pwdat **enable, ch
 
     tac_sym_get(sym);
     if (1 == sscanf(sym->buf, "%d", &level)) {
+	sym_secret(sym);	// "%d" also reads the start of a password that has no "=" before it
 	if (level < TAC_PLUS_PRIV_LVL_MIN)
 	    level = TAC_PLUS_PRIV_LVL_MIN;
 	else if (level > TAC_PLUS_PRIV_LVL_MAX)
@@ -4548,6 +4551,13 @@ int cfg_get_client_bug(tac_session * session, u_int * i)
 
 #undef C
 
+// a regex that stops with an error cannot decide: the reply of the session fails
+static void regex_match_error(tac_session *session, char *pattern, char *error)
+{
+    report(session, LOG_ERR, ~0, "regex '%s': %s, the request fails", pattern, error);
+    session->regex_match_error = 1;
+}
+
 #ifdef WITH_PCRE2
 static pcre2_match_data *pcre2_session_match_data(tac_session *session)
 {
@@ -4560,23 +4570,37 @@ static pcre2_match_data *pcre2_session_match_data(tac_session *session)
     return session->pcre2_match_data;
 }
 
-static int pcre2_session_match(tac_session *session, pcre2_code *code, char *txt)
+static int pcre2_session_match(tac_session *session, pcre2_code *code, char *txt, char *pattern)
 {
     pcre2_match_data *match_data = pcre2_session_match_data(session);
-    int res;
-    if (!match_data)
-	return PCRE2_ERROR_NOMEMORY;
-    if (!session->mem) {
-	/* transient sessions (lookup keys etc.) do not own the cached match_data */
+    int res = PCRE2_ERROR_NOMEMORY;
+    if (match_data) {
 	res = mypcre2_match(code, (PCRE2_SPTR) txt, PCRE2_ZERO_TERMINATED, 0, 0, match_data, NULL);
-	pcre2_match_data_free(match_data);
-	session->pcre2_match_data = NULL;
-	return res;
+	if (!session->mem) {
+	    /* transient sessions (lookup keys etc.) do not own the cached match_data */
+	    pcre2_match_data_free(match_data);
+	    session->pcre2_match_data = NULL;
+	}
     }
-    res = mypcre2_match(code, (PCRE2_SPTR) txt, PCRE2_ZERO_TERMINATED, 0, 0, match_data, NULL);
+    if (res < 0 && res != PCRE2_ERROR_NOMATCH) {
+	PCRE2_UCHAR buffer[256];
+	pcre2_get_error_message(res, buffer, sizeof(buffer));
+	regex_match_error(session, pattern, (char *) buffer);
+    }
     return res;
 }
 #endif
+
+static int posix_session_match(tac_session *session, regex_t *reg, char *txt, char *pattern)
+{
+    int res = regexec(reg, txt, 0, NULL, 0);
+    if (res && res != REG_NOMATCH) {
+	char buffer[256];
+	regerror(res, reg, buffer, sizeof(buffer));
+	regex_match_error(session, pattern, buffer);
+    }
+    return res;
+}
 
 // 0: no match
 static int match_regex(tac_session * session, void *reg, char *txt, enum tac_acl_type tat, char *string)
@@ -4584,13 +4608,13 @@ static int match_regex(tac_session * session, void *reg, char *txt, enum tac_acl
     int res = -1;
     switch (tat) {
     case T_regex_posix:
-	res = regexec((regex_t *) reg, txt, 0, NULL, 0);
+	res = posix_session_match(session, (regex_t *) reg, txt, string);
 	report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "regex: '%s' <=> '%s' = %d", string, txt, res);
 	return 0 == res;
     case T_regex_pcre:
 #ifdef WITH_PCRE2
 	{
-	    res = pcre2_session_match(session, (pcre2_code *) reg, txt);
+	    res = pcre2_session_match(session, (pcre2_code *) reg, txt, string);
 	    report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: '%s' <=> '%s' = %d", string, txt, res);
 	}
 #endif
@@ -4972,6 +4996,10 @@ enum token cfg_get_cmd_node(tac_session * session, char *cmdname, char *args, ch
     C.node = NULL;
     if (session->user)
 	cfg_get(session, get_cmd_node_func);
+    if (session->regex_match_error) {
+	C.result = S_deny;	// also when no rule matched: the reply gets the message deny text
+	C.format = NULL;	// a script message set before the error does not apply
+    }
     *format = C.format;
 
     if (!*format) {
@@ -5172,10 +5200,9 @@ static struct mavis_cond *tac_script_cond_parse_r(tac_user * u, struct sym *sym,
 		m->type = S_slash;
 		m->s.rhs =
 		    pcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_MULTILINE | common_data.regex_pcre_flags, &errcode, &erroffset, NULL);
-		if (u) {
+		if (u)
 		    mem_add_free(u->mem, free_pcre2_code, m->s.rhs);
-		    m->s.rhs_txt = mem_strdup(u->mem, sym->buf);
-		}
+		m->s.rhs_txt = mem_strdup(mem, sym->buf);
 
 		if (!m->s.rhs) {
 		    PCRE2_UCHAR buffer[256];
@@ -5193,6 +5220,7 @@ static struct mavis_cond *tac_script_cond_parse_r(tac_user * u, struct sym *sym,
 	    parse_regcomp(sym, (regex_t *) m->s.rhs, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | common_data.regex_posix_flags);
 	    if (u)
 		mem_add_free(u->mem, free_regex, m->s.rhs);
+	    m->s.rhs_txt = mem_strdup(mem, sym->buf);
 	    tac_sym_get(sym);
 	    return p ? p : m;
 	}
@@ -5372,12 +5400,12 @@ static int tac_script_cond_eval(tac_session * session, char *cmd, struct mavis_c
 	if (m->type == S_slash) {
 	    int res = -1;
 #ifdef WITH_PCRE2
-	    res = pcre2_session_match(session, (pcre2_code *) m->s.rhs, v);
+	    res = pcre2_session_match(session, (pcre2_code *) m->s.rhs, v, m->s.rhs_txt);
 	    report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: '%s' <=> '%s' = %d", m->s.rhs_txt, v, res);
 #endif
 	    return -1 < res;
 	}
-	return !regexec((regex_t *) m->s.rhs, v, 0, NULL, 0);
+	return !posix_session_match(session, (regex_t *) m->s.rhs, v, m->s.rhs_txt);
     default:;
     }
     return 0;
@@ -5389,6 +5417,8 @@ static enum token tac_script_eval_r(tac_session * session, char *cmd, struct mav
 
     // a loop over the list, not a recursion: the list can be long
   next:
+    if (session->regex_match_error)	// a condition cannot decide: no more statement runs, also after an empty block or the last statement
+	return S_deny;
     if (!m)
 	return S_unknown;
     switch (m->code) {
@@ -5518,24 +5548,37 @@ static enum token tac_script_eval(tac_session * session, struct node_svc *svc, c
 }
 
 #ifdef WITH_PCRE2
+#define REWRITE_USER_RESULT_MAX 65535	// the longest user name of a packet: a longer rewrite result is an error
+
 void tac_rewrite_user(tac_session * session)
 {
-    if (!session->username_rewritten && session->ctx->rewrite_user) {
+    if (!session->username_rewritten && !session->user_rewrite_failed && session->ctx->rewrite_user) {
 	int rc = -1;
 	tac_rewrite_expr *e = session->ctx->rewrite_user->expr;
 	for (; e && rc < 1; e = e->next) {
-	    PCRE2_SPTR replacement = e->replacement;
-	    PCRE2_UCHAR outbuf[1024];
-	    PCRE2_SIZE outlen = sizeof(outbuf);
-	    pcre2_match_data *match_data = pcre2_match_data_create_from_pattern(e->code, NULL);
-	    rc = pcre2_substitute(e->code, (PCRE2_SPTR8) session->username, PCRE2_ZERO_TERMINATED, 0, PCRE2_SUBSTITUTE_EXTENDED, match_data, NULL,
-				  replacement, PCRE2_ZERO_TERMINATED, outbuf, &outlen);
-	    pcre2_match_data_free(match_data);
+	    uint32_t options = PCRE2_SUBSTITUTE_EXTENDED | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH;
+	    PCRE2_UCHAR sbuf[1024], *outbuf = sbuf;
+	    PCRE2_SIZE outlen = sizeof(sbuf);
+	    rc = mypcre2_substitute(e->code, (PCRE2_SPTR) session->username, strlen(session->username), options, e->replacement, outbuf, &outlen);
+	    if (rc == PCRE2_ERROR_NOMEMORY && outlen > sizeof(sbuf) && outlen <= REWRITE_USER_RESULT_MAX + 1) {	// outlen is the size that the result needs, also the unchanged name after no match
+		outbuf = malloc(outlen);
+		rc = outbuf ? mypcre2_substitute(e->code, (PCRE2_SPTR) session->username, strlen(session->username), options, e->replacement, outbuf, &outlen) : PCRE2_ERROR_NOMEMORY;
+	    }
 	    report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: '%s' <=> '%s' = %d", e->name, session->username, rc);
 	    if (rc > 0) {
 		session->username = mem_strndup(session->mem, outbuf, outlen);
 		session->username_rewritten = 1;
 		report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: setting username to '%s'", session->username);
+	    }
+	    if (outbuf != sbuf)
+		free(outbuf);	// no copy of a long name stays in the session for each expression
+	    if (rc < 0) {	// the profile cannot map the name
+		PCRE2_UCHAR buffer[256];
+		pcre2_get_error_message(rc, buffer, sizeof(buffer));
+		report(session, LOG_ERR, ~0, "rewrite '%s': %s, the user name is not rewritten", e->name, (char *) buffer);
+		session->regex_match_error = 1;
+		session->user_rewrite_failed = 1;
+		break;
 	    }
 	}
     }

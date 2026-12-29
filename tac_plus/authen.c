@@ -162,6 +162,8 @@ static void report_auth(tac_session *session, char *what, enum hint_enum hint)
 	strcat(nacrealm, ")");
     }
 
+    if (session->regex_match_error && (hint == hint_succeeded || hint == hint_permitted || hint == hint_default || hint == hint_delegated))
+	hint = hint_denied;	// send_authen_reply() fails the reply
     hint_augmented = get_hint(session, hint);
 
     report(session, LOG_INFO, ~0,
@@ -487,16 +489,16 @@ static void do_chap_out(tac_session *session)
 
 	if (session->passwdp->passwd[PW_CHAP]->type != S_clear)
 	    hint = hint_no_cleartext;
-	else if (session->authen_data->data_len > 0) {
+	else if (session->authen_data->data_len > 1 /* PPP id */) {
 	    res = user_invalid(session->user, &hint);
 	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS) {
 		myMD5_CTX mdcontext;
 
-		MD5Init(&mdcontext);
-		MD5Update(&mdcontext, session->authen_data->data, (size_t) 1);
-		MD5Update(&mdcontext, (u_char *) session->passwdp->passwd[PW_CHAP]->value, strlen(session->passwdp->passwd[PW_CHAP]->value));
-		MD5Update(&mdcontext, session->authen_data->data + 1, (size_t) (session->authen_data->data_len - 1));
-		MD5Final(digest, &mdcontext);
+		myMD5Init(&mdcontext);
+		myMD5Update(&mdcontext, session->authen_data->data, (size_t) 1);
+		myMD5Update(&mdcontext, (u_char *) session->passwdp->passwd[PW_CHAP]->value, strlen(session->passwdp->passwd[PW_CHAP]->value));
+		myMD5Update(&mdcontext, session->authen_data->data + 1, (size_t) (session->authen_data->data_len - 1));
+		myMD5Final(digest, &mdcontext);
 	    }
 
 	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
@@ -505,7 +507,8 @@ static void do_chap_out(tac_session *session)
 		res = cfg_get_access_acl(session, &hint);
 	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
 		data = digest, data_len = MD5_LEN;
-	}
+	} else
+	    hint = hint_invalid_challenge_length;
     }
 
     report_auth(session, "outbound chap request", hint);
@@ -724,6 +727,9 @@ static char *set_motd_banner(tac_session *session, char *msg)
 
     cfg_get_message(session, &umsg);
 
+    if (session->regex_match_error)	// the request fails: no banner of a successful login, also in a FAIL
+	return NULL;
+
     if (!msg && !umsg && !motd)
 	return NULL;
 
@@ -812,9 +818,12 @@ static void do_chpass(tac_session *session)
     if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
 	session->passwd_mustchange = 0;
 
+    if (!resp)
+	resp = set_motd_banner(session, NULL);	// before the log: the banner lookups can record a regex match error
+
     report_auth(session, "password change", hint);
 
-    send_authen_reply(session, res, resp ? resp : set_motd_banner(session, NULL), 0, (u_char *) follow, 0, 0);
+    send_authen_reply(session, res, resp, 0, (u_char *) follow, 0, 0);
 }
 
 static void send_password_prompt(tac_session *session, enum pw_ix pw_ix, void (*f)(tac_session *))
@@ -1097,6 +1106,14 @@ static void do_ascii_login(tac_session *session)
 
     mem_free(session->mem, &session->challenge);
 
+    char *motd = NULL;
+    if (res == TAC_PLUS_AUTHEN_STATUS_PASS && !session->passwd_mustchange) {
+	char *m = NULL;
+	if (session->user->valid_until && session->user->valid_until < io_now.tv_sec + session->ctx->aaa_realm->warning_period)
+	    m = "\nThis account will expire soon.\n";
+	motd = set_motd_banner(session, m);	// before the log: the banner lookups can record a regex match error
+    }
+
     report_auth(session, "shell login", hint);
 
     switch (res) {
@@ -1109,21 +1126,14 @@ static void do_ascii_login(tac_session *session)
 	send_authen_error(session, "Authentication backend failure.");
 	return;
     case TAC_PLUS_AUTHEN_STATUS_PASS:
-	{
-	    char *m = NULL;
-
-	    if (session->passwd_mustchange) {
-		session->flag_mavis_auth = 0;
-		session->authen_data->authfn = do_chpass;
-		do_chpass(session);
-		return;
-	    }
-
-	    if (session->user->valid_until && session->user->valid_until < io_now.tv_sec + session->ctx->aaa_realm->warning_period)
-		m = "\nThis account will expire soon.\n";
-	    send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_PASS, set_motd_banner(session, m), 0, NULL, 0, 0);
+	if (session->passwd_mustchange) {
+	    session->flag_mavis_auth = 0;
+	    session->authen_data->authfn = do_chpass;
+	    do_chpass(session);
 	    return;
 	}
+	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_PASS, motd, 0, NULL, 0, 0);
+	return;
     case TAC_PLUS_AUTHEN_STATUS_FAIL:
 	if (resp) {
 	    send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL, resp, 0, NULL, 0, 0);
@@ -1447,7 +1457,7 @@ static void do_mschapv2(tac_session *session)
 }
 #endif
 
-#ifdef SUPPORT_SENDAUTH
+#if defined(SUPPORT_SENDAUTH) && defined(WITH_CRYPTO)
 static void do_mschap_out(tac_session *session)
 {
     int res = TAC_PLUS_AUTHEN_STATUS_FAIL, data_len = 0;
@@ -1461,7 +1471,7 @@ static void do_mschap_out(tac_session *session)
     if (session->user) {
 	if (session->passwdp->passwd[PW_MSCHAP]->type != S_clear)
 	    hint = hint_no_cleartext;
-	else if (session->authen_data->data_len > 0) {
+	else if (session->authen_data->data_len == 1 /* PPP id */  + 8 /* challenge length */) {
 
 	    set_taglist(session);
 	    res = user_invalid(session->user, &hint);
@@ -1478,7 +1488,8 @@ static void do_mschap_out(tac_session *session)
 		} else
 		    digest[MSCHAP_DIGEST_LEN - 1] = 1;
 	    }
-	}
+	} else
+	    hint = hint_invalid_challenge_length;
 
 	if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
 	    data = digest, data_len = MSCHAP_DIGEST_LEN;
@@ -1583,13 +1594,14 @@ static void do_pap_out(tac_session *session)
 	set_taglist(session);
 	if (session->passwdp->passwd[PW_OPAP]->type != S_clear)
 	    hint = hint_no_cleartext;
-	else if (TAC_PLUS_AUTHEN_STATUS_PASS == (res = user_invalid(session->user, &hint))) {
-	    data = (u_char *) session->passwdp->passwd[PW_OPAP]->value;
-
+	else {
+	    res = user_invalid(session->user, &hint);
 	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
 		res = cfg_get_access_nas(session, &hint);
 	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
 		res = cfg_get_access_acl(session, &hint);
+	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
+		data = (u_char *) session->passwdp->passwd[PW_OPAP]->value;
 	}
     }
 
@@ -1829,10 +1841,12 @@ void authen(tac_session *session, tac_pak_hdr *hdr)
 		if (hdr->version == TAC_PLUS_VER_ONE)
 		    session->authen_data->authfn = do_chap_out;
 		break;
+#ifdef WITH_CRYPTO
 	    case TAC_PLUS_AUTHEN_TYPE_MSCHAP:
 		if (hdr->version == TAC_PLUS_VER_ONE)
 		    session->authen_data->authfn = do_mschap_out;
 		break;
+#endif
 	    }
 	    break;
 #endif
