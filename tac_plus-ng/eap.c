@@ -351,14 +351,50 @@ static int eap_store_identity(struct eap_session *es, const struct eap_parsed *p
     return 1;
 }
 
-static int eap_nak_proposes(const struct eap_parsed *parsed, u_char method)
+/* The enabled methods of the realm in server order: the first one of eap-method comes first. */
+static void eap_methods_init(tac_realm *r, struct eap_methods *m)
+{
+    int tls = r->eap_tls && r->eap_tls_ok == TRISTATE_YES;
+
+    m->count = 0;
+    if (tls && r->eap_first_method != S_md5)
+	m->type[m->count++] = EAP_TYPE_TLS;
+    if (r->eap_md5_ok == TRISTATE_YES)
+	m->type[m->count++] = EAP_TYPE_MD5;
+    if (tls && r->eap_first_method == S_md5)
+	m->type[m->count++] = EAP_TYPE_TLS;
+}
+
+/* Move the first Nak type that is still in the list to the front; no match or a type 0 entry (RFC 3748 5.3.1) fails. */
+static int eap_nak_select(struct eap_methods *m, const struct eap_parsed *nak)
 {
     size_t i;
+    u_char j;
 
-    for (i = 0; i < parsed->data_len; i++)
-	if (parsed->data[i] == method)
-	    return 1;
+    for (i = 0; i < nak->data_len; i++)
+	if (!nak->data[i])
+	    return 0;
+    for (i = 0; i < nak->data_len; i++)
+	for (j = 0; j < m->count; j++)
+	    if (m->type[j] == nak->data[i]) {
+		memmove(m->type + 1, m->type, j);
+		m->type[0] = nak->data[i];
+		return 1;
+	    }
     return 0;
+}
+
+/* Remove the first method from the list and return it; 0 if the list is empty. */
+static u_char eap_method_take(struct eap_methods *m)
+{
+    u_char type;
+
+    if (!m->count)
+	return 0;
+    type = m->type[0];
+    m->count--;
+    memmove(m->type, m->type + 1, m->count);
+    return type;
 }
 
 /*
@@ -1175,6 +1211,27 @@ static void eap_send_md5_challenge(tac_session *session, struct eap_session *es,
     eap_send_request(session, es, EAP_TYPE_MD5, 0, payload, sizeof(payload), cache);
 }
 
+/* Offer the first method of the list. With an empty list, drop the session and send EAP-Failure. */
+static void eap_offer_method(tac_session *session, struct eap_session *es, int cache)
+{
+    u_char fail_id;
+
+    switch (eap_method_take(&es->methods)) {
+    case EAP_TYPE_TLS:
+	es->flags &= ~(EAP_F_MD5 | EAP_F_IDENTITY_REQUESTED);	// after the TLS Start, an Identity response is invalid
+	es->first_type = EAP_TYPE_TLS;
+	eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, cache);
+	return;
+    case EAP_TYPE_MD5:
+	eap_send_md5_challenge(session, es, cache);
+	return;
+    default:
+	fail_id = es->client_identifier;
+	eap_drop_session(session->ctx->realm, es);
+	eap_send_failure(session, NULL, fail_id);
+    }
+}
+
 /*
  * Lazily create the server SSL object for an EAP session. SSL_set_bio()
  * hands the memory BIOs to the SSL object; eap_session_free() frees them
@@ -1959,19 +2016,13 @@ void eap_radius_request(tac_session *session)
 	    es->success_identifier = identifier;
 	    es->identifier = identifier;	/* TLS Start is identifier + 1 */
 	    es->flags |= EAP_F_IDENTITY_SEEN;
-	    if ((r->eap_tls_ok == TRISTATE_YES) && (r->eap_first_method == S_unknown || r->eap_first_method == S_tls)) {
-		es->first_type = EAP_TYPE_TLS;
-		eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 0);
-	    } else if ((r->eap_md5_ok == TRISTATE_YES) && (r->eap_first_method == S_unknown || r->eap_first_method == S_md5)) {
-		eap_send_md5_challenge(session, es, 0);
-	    } else {
-		eap_drop_session(r, es);
-		eap_send_failure(session, NULL, identifier);
-	    }
+	    eap_offer_method(session, es, 0);
 	    return;
-	case EAP_TYPE_NAK:
-	    if (!((r->eap_tls && (r->eap_tls_ok == TRISTATE_YES) && eap_nak_proposes(&parsed, EAP_TYPE_TLS)) ||
-		 ((r->eap_md5_ok == TRISTATE_YES) && eap_nak_proposes(&parsed, EAP_TYPE_MD5)))) {
+	case EAP_TYPE_NAK:{
+	    struct eap_methods methods;
+
+	    eap_methods_init(r, &methods);
+	    if (!eap_nak_select(&methods, &parsed)) {
 		eap_send_failure(session, NULL, identifier);
 		return;
 	    }
@@ -1981,23 +2032,18 @@ void eap_radius_request(tac_session *session)
 		return;
 	    }
 	    eap_update_mtu(session, es);
+	    es->methods = methods;
 	    es->client_identifier = identifier;
 	    es->success_identifier = identifier;
 	    es->identifier = identifier;	/* TLS Start is identifier + 1 */
-	    if (r->eap_tls && (r->eap_tls_ok == TRISTATE_YES) && eap_nak_proposes(&parsed, EAP_TYPE_TLS)) {
-		es->first_type = EAP_TYPE_TLS;
-		es->flags |= EAP_F_NAK_PROPOSED_TLS;
-		es->flags &= ~EAP_F_NAK_PROPOSED_MD5;
-		eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 0);
-		return;
-	    } else if (r->eap_md5_ok == TRISTATE_YES && eap_nak_proposes(&parsed, EAP_TYPE_MD5)) {
-		es->flags |= EAP_F_NAK_PROPOSED_MD5;
-		es->flags &= ~EAP_F_NAK_PROPOSED_TLS;
+	    if (methods.type[0] == EAP_TYPE_MD5) {	// EAP-MD5 needs the identity: the Identity response takes MD5 from the list
 		es->first_type = EAP_TYPE_IDENTITY;	// eap_resend_first() answers a retransmission
 		es->flags |= EAP_F_IDENTITY_REQUESTED;
 		eap_send_request(session, es, EAP_TYPE_IDENTITY, 0, NULL, 0, 0);
-		return;
-	    }
+	    } else
+		eap_offer_method(session, es, 0);
+	    return;
+	}
 	default:
 	    eap_send_failure(session, NULL, identifier);
 	    return;
@@ -2145,18 +2191,10 @@ void eap_radius_request(tac_session *session)
 	    es->identifier = identifier;	/* TLS Start is identifier + 1 */
 	    es->flags |= EAP_F_IDENTITY_SEEN;
 	    es->flags &= ~EAP_F_IDENTITY_REQUESTED;
-	    /* Cache the TLS Start under the Identity identifier: a lost
+	    /* Cache the first offer under the Identity identifier: a lost
 	       Access-Challenge is retransmitted by the NAS with the same
-	       State and identifier, and must get the cached Start. */
-	    int want_md5 = (es->flags & EAP_F_NAK_PROPOSED_MD5) || (!(es->flags & EAP_F_NAK_PROPOSED_TLS) && (r->eap_first_method == S_md5 || r->eap_tls_ok != TRISTATE_YES));
-	    if (!want_md5 && r->eap_tls && (r->eap_tls_ok == TRISTATE_YES)) {
-		eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 1);
-	    } else if (want_md5 && r->eap_md5_ok == TRISTATE_YES) {
-		eap_send_md5_challenge(session, es, 1);
-	    } else {
-		eap_drop_session(r, es);
-		eap_send_failure(session, NULL, identifier);
-	    }
+	       State and identifier, and must get the cached offer. */
+	    eap_offer_method(session, es, 1);
 	    return;
 	}
 	eap_send_failure(session, es, identifier);
@@ -2196,25 +2234,14 @@ void eap_radius_request(tac_session *session)
 	eap_tls_request(session, es, &parsed);
 	return;
     case EAP_TYPE_NAK:
-	/* RFC 3748 5.3.1: a Nak is only valid before a non-Nak Response.
-	   A Nak that proposes EAP-TLS restarts the TLS Start exchange while
-	   TLS has not started and no client fragment is pending; afterwards
-	   it must fail the conversation, not move the identifier on while the
-	   SSL object or a partial ClientHello stays. */
-	if (r->eap_tls_ok == TRISTATE_YES && eap_nak_proposes(&parsed, EAP_TYPE_TLS) && es->tls_state == EAP_TLS_NONE &&
-	    !es->tls_len && !es->tls_total && !(es->flags & EAP_F_NAK_PROPOSED_MD5)) {
-	    es->flags &= ~EAP_F_MD5;
-	    es->flags |= EAP_F_NAK_PROPOSED_TLS;
-	    es->flags &= ~EAP_F_NAK_PROPOSED_MD5;
-	    eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 1);
-	} else if (r->eap_md5_ok == TRISTATE_YES && eap_nak_proposes(&parsed, EAP_TYPE_MD5) && es->tls_state == EAP_TLS_NONE &&
-	    !es->tls_len && !es->tls_total && (es->flags & EAP_F_IDENTITY_SEEN)) {
-	    es->flags |= EAP_F_NAK_PROPOSED_MD5;
-	    es->flags &= ~EAP_F_NAK_PROPOSED_TLS;
-	    eap_send_md5_challenge(session, es, 1);
-	}
-	else
+	/* RFC 3748 2.1: a Nak is only valid before a non-Nak Response, so it
+	   fails once TLS started or a client fragment is pending (the SSL
+	   object or a partial ClientHello stays). EAP-MD5 needs the identity. */
+	if (es->tls_state != EAP_TLS_NONE || es->tls_len || es->tls_total || !eap_nak_select(&es->methods, &parsed) ||
+	    (es->methods.type[0] == EAP_TYPE_MD5 && !(es->flags & EAP_F_IDENTITY_SEEN)))
 	    eap_send_failure(session, es, identifier);
+	else
+	    eap_offer_method(session, es, 1);
 	return;
     default:
 	eap_send_failure(session, es, identifier);
@@ -2401,6 +2428,7 @@ static struct eap_session *eap_new_session(tac_session *session)
     e->peer_addr = session->ctx->device_addr;
     e->transport = session->ctx->aaa_protocol;
     e->identifier = 1;
+    eap_methods_init(r, &e->methods);
     e->mtu = EAP_DEFAULT_MTU;
     e->expires = io_now.tv_sec + r->eap_timeout;
     e->last_activity = io_now.tv_sec;
