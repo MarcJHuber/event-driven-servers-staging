@@ -2180,6 +2180,63 @@ def crypt_md5(test, password):
     return hashed
 
 
+class AugmentedEnableBackendLogin(TacPlusTestCase):
+    """"augmented-enable" reads one "<user> <password>" line, also when the MAVIS backend checks the password.
+
+    "alice", "carol" and "dave" are backend users, "bob" is a local user.
+    Each test uses its own backend user: the cache of an earlier test would
+    check the password without a backend request, and a log line of an
+    earlier test could arrive late. The tac_plus-ng counterpart is
+    AugmentedEnableMavisUser in test_mavis.py.
+    """
+
+    CONFIG = Stub.module(childs=(1, 1)) + "\taugmented-enable = permit\n" + MAVIS_BACKEND + """
+	user = bob {
+		login = clear bobpw
+		enable = login
+	}
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+        profile = "{ enable = login }"
+        self.stub.set(users={name: {"password": name + "pw", "profile": profile} for name in ("alice", "carol", "dave")})
+
+    def enable(self, lines):
+        with self.daemon.connect() as c:
+            return c.enable(lines, user="$enable$")
+
+    def auth_requests(self, before):
+        return [(e["user"], e["result"]) for e in self.stub.requests(type="AUTH")[before:]]
+
+    def test_one_line(self):
+        for line, status in (("carol carolpw", "PASS"), ("carol wrong", "FAIL"), ("bob bobpw", "PASS"), ("bob wrong", "FAIL")):
+            with self.subTest(line=line):
+                self.assertEqual(self.enable(line).statuses, ["GETPASS", status])
+
+    def test_no_second_line_after_the_backend_answer(self):
+        """Only one line is read: the backend answer for the first line decides the enable request."""
+        before = self.stub.count(type="AUTH")
+        r = self.enable(["alice alicepw", "bob wrong"])
+        self.assertEqual(r.statuses, ["GETPASS", "PASS"], r)
+        self.assertEqual(self.auth_requests(before), [("alice", "ACK")])
+        self.wait_log("authentication", "\talice\ttty0\t127.0.0.1\tenable login succeeded")
+
+
+class AugmentedEnableBackendLoginNoCache(AugmentedEnableBackendLogin):
+    """The same with "cache timeout = 0": the profile of the backend answer belongs to the session only."""
+
+    CONFIG = "\tcache timeout = 0\n" + AugmentedEnableBackendLogin.CONFIG
+
+    def test_backend_request_for_each_line(self):
+        before = self.stub.count(type="AUTH")
+        for line, status in (("dave davepw", "PASS"), ("dave wrong", "FAIL"), ("dave davepw", "PASS")):
+            with self.subTest(line=line):
+                self.assertEqual(self.enable(line).statuses, ["GETPASS", status])
+        self.assertEqual(self.auth_requests(before), [("dave", "ACK"), ("dave", "NAK"), ("dave", "ACK")])
+
+
 class MavisListValues(TacPlusTestCase):
     """TACMEMBER and TACCLIENT of a backend: the list values of that one attribute, taken literally."""
 
