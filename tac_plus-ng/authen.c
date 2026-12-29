@@ -523,8 +523,10 @@ static enum token compare_pwdat(struct pwdat *a, char *username, char *b, enum h
     return S_permit;
 }
 
-static enum token lookup_and_set_user(tac_session *session)
+static enum token lookup_and_set_user(tac_session *session, char *info)
 {
+    if (!info)
+	info = "session";
     enum token res = S_unknown;
     tac_host *h = session->ctx->host;
     while (res != S_permit && res != S_deny && h) {
@@ -533,7 +535,7 @@ static enum token lookup_and_set_user(tac_session *session)
 	    switch (res) {
 	    case S_deny:
 		report(DEBAUTHC, "user %s realm %s denied by ACL", session->username.txt, session->ctx->realm->name.txt);
-		report_auth(session, "session", hint_denied_by_acl, S_deny);
+		report_auth(session, info, hint_denied_by_acl, S_deny);
 		return S_deny;
 	    default:
 		break;
@@ -574,6 +576,8 @@ static enum token lookup_and_set_user(tac_session *session)
 	res = S_permit;
     }
 
+    if (res == S_deny)
+	report_auth(session, info, hint_denied_by_acl, S_deny);
     report(DEBAUTHC, "user lookup %s", (res == S_permit) ? "succeded" : "failed");
     return res;
 }
@@ -775,8 +779,7 @@ static void set_mfa(tac_session *session)
 
 static int set_tac_user(tac_session *session, char *info)
 {
-    if (S_deny == lookup_and_set_user(session)) {
-	report_auth(session, info, hint_denied_by_acl, S_deny);
+    if (S_deny == lookup_and_set_user(session, info)) {
 	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL, NULL, 0, NULL, 0, 0);
 	return -1;
     }
@@ -786,8 +789,7 @@ static int set_tac_user(tac_session *session, char *info)
 
 static int set_rad_user(tac_session *session, char *info)
 {
-    if (S_deny == lookup_and_set_user(session)) {
-	report_auth(session, info, hint_denied_by_acl, S_deny);
+    if (S_deny == lookup_and_set_user(session, info)) {
 	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
 	return -1;
     }
@@ -1062,7 +1064,7 @@ static enum token check_access(tac_session *session, struct pwdat *pwdat, char *
 }
 
 #ifdef WITH_SSL
-static enum token lookup_and_set_endpoint(tac_session *session);
+static enum token lookup_and_set_endpoint(tac_session *session, char *info);
 
 static void do_mab_eap(tac_session *session)
 {
@@ -1083,7 +1085,7 @@ static void do_mab_eap(tac_session *session)
 	goto done;
     }
 
-    if (!session->user && (S_deny == lookup_and_set_endpoint(session))) {
+    if (!session->user && (S_deny == lookup_and_set_endpoint(session, info))) {
 	res = S_deny;
 	goto done;
     }
@@ -1153,10 +1155,9 @@ void eap_md5_authorize(tac_session *session)
         res = S_deny;
 	goto done;
     }
-    if (S_deny == lookup_and_set_user(session)) {
-	report_auth(session, info, hint_denied_by_acl, S_deny);
+    if (S_deny == lookup_and_set_user(session, info))
 	goto done;
-    }
+
     set_mfa(session);
     if (query_mavis_info_chap(session, eap_md5_authorize))
 	return;
@@ -1258,7 +1259,7 @@ void eap_authorize(tac_session *session)
 	goto done;
     }
 
-    session->mavisauth_res = lookup_and_set_user(session);
+    session->mavisauth_res = lookup_and_set_user(session, info);
 
     // S_permit: a configured or cached user, or a host permit without a user; no request after a host deny or a host error
     if ((session->mavisauth_res == S_unknown || session->mavisauth_res == S_permit) && query_mavis_info_eap(session, eap_authorize, PW_LOGIN))
@@ -3504,8 +3505,10 @@ static void do_radius_dacl(tac_session *session)
     rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
 }
 
-static enum token lookup_and_set_endpoint(tac_session *session)
+static enum token lookup_and_set_endpoint(tac_session *session, char *info)
 {
+    if (!info)
+	info = "session";
     enum token res = S_unknown;
     tac_host *h = session->ctx->host;
     while (res != S_permit && res != S_deny && h) {
@@ -3514,7 +3517,7 @@ static enum token lookup_and_set_endpoint(tac_session *session)
 	    switch (res) {
 	    case S_deny:
 		report(DEBAUTHC, "endpoint %s@%s realm %s denied by ACL", session->username.txt, session->ctx->device_addr_ascii.txt, session->ctx->realm->name.txt);
-		report_auth(session, "session", hint_denied_by_acl, S_deny);
+		report_auth(session, info, hint_denied_by_acl, S_deny);
 		return S_deny;
 	    default:
 		break;
@@ -3534,6 +3537,8 @@ static enum token lookup_and_set_endpoint(tac_session *session)
 	res = S_permit;
     }
 
+    if (res == S_deny)
+	report_auth(session, info, hint_denied_by_acl, S_deny);
     report(DEBAUTHC, "endpoint lookup %s", (res == S_permit) ? "succeded" : "failed");
     return res;
 }
@@ -3557,7 +3562,7 @@ static void do_radius_callcheck(tac_session *session)
 	return;
     }
 
-    if (!session->user && (S_deny == lookup_and_set_endpoint(session))) {
+    if (!session->user && (S_deny == lookup_and_set_endpoint(session, info))) {
 	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
 	return;
     }
