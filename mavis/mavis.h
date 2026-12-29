@@ -224,6 +224,12 @@ struct av_ctx {
 typedef struct mavis_ctx mavis_ctx;
 struct sym;
 
+// the file of mavis_private_lock() in process pid; fd -1: not open
+struct mavis_lock_file {
+    int fd;
+    pid_t pid;
+};
+
 struct mavis_action {
     enum token code;
     u_int line;
@@ -299,6 +305,13 @@ int mavis_private_probe(char *, char *, int, char **);
 // buf (len bytes) as the file path ("<2 characters>/<name>") below at: a new temporary file with a random name, then a
 // rename; -1 with a message; no new temporary file in a subdirectory where the process could not remove one
 int mavis_private_write(char *, char *, int, char *, char *, size_t, char **);
+// 0 with a write lock (fcntl()) on byte key of the file "lock" below at; -1 with a message after an error or a wait of
+// more than 1 s for another process. The file stays open in l for the next calls of the process. The system releases
+// the lock when the process ends; with F_OFD_SETLK, when the last descriptor of the open file closes, so a child from
+// fork() can keep it until its exec().
+int mavis_private_lock(char *, char *, int, struct mavis_lock_file *, off_t, char **);
+void mavis_private_unlock(struct mavis_lock_file *, off_t);
+void mavis_private_lock_close(struct mavis_lock_file *);
 
 int get_syslog_level(char *);
 int get_syslog_facility(char *);

@@ -33,6 +33,7 @@ import functools
 import contextlib
 import ctypes
 import errno
+import fcntl
 import glob
 import grp
 import hashlib
@@ -56,7 +57,7 @@ from unittest import mock
 from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, Syslog, concurrently, config, cpu_bound_connection,
                      cpu_seconds, crypto, detect, features, needs_loopback_net, needs_syslog, prefix, run_in_namespace,
                      run_in_pid_namespace, run_with_group_db, syslog_outside, tacacs)
-from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers, scratch_dir
+from tactest.daemon import DaemonError, alive as daemon_alive, parse_only, sanitizer_env, sanitizers, scratch_dir
 from test_radius import DICTIONARY, NAS, SECRET
 from test_radius_callcheck import CACHE_PERIOD, MAB_USER, TUNNEL_PRIVATE_GROUP_ID, mab, wait_until_expired
 from test_random import mschapv2_request
@@ -8173,6 +8174,445 @@ class TacauthLimitLongFile(DaemonTestCase):
         self.assertEqual([e["result"] for e in stub.requests()], ["NAK"] * 12)
 
 
+class TacauthLimitConcurrent(DaemonTestCase):
+    """Two daemons with the same tacauth_limit directory count each failed login of the same user.
+
+    mavis_recv_out() read the count and wrote the count + 1 to a new file. Two processes that did this at the same
+    time for the same user both wrote the same count, so more failed logins went to the backend than "blacklist
+    count" lets through. tactest/spawnd_hook.c holds the first daemon in its write, before the rename.
+    """
+
+    CONFIG = None
+    LOCK_WAIT = 1.0         # the limit of the wait for the lock of another process
+
+    def setUp(self):
+        self._hook = None
+        self.dir = os.path.abspath(scratch_dir("tacauth-concurrent"))
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    @property
+    def hook(self):
+        """tactest/spawnd_hook.c (LD_PRELOAD of a Linux build) in the daemons that start() starts after the first use."""
+        if not self._hook:
+            from test_radius_udp_queue import SpawndHook
+            self._hook = SpawndHook(self)
+        return self._hook
+
+    def start(self, name, check=True, hook=True):
+        d = (self.hook if hook else self).start_daemon('\tmavis module = tacauth_limit { directory = "%s" blacklist count = 2 }\n'
+                                   % self.dir + Stub.module(childs=(1, 1)) + BACKEND + PERMIT, name=name, check=check)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw"}})
+        return d, stub
+
+    def count_files(self):
+        """The count files in the directory, without temporary files."""
+        return [p for p in glob.glob(os.path.join(glob.escape(self.dir), "*", "*")) if "-" not in os.path.basename(p)]
+
+    def count(self):
+        """The count of the count file of alice; 0 without the file."""
+        paths = self.count_files()
+        if not paths:
+            return 0
+        (path,) = paths
+        with open(path) as f:
+            return int(re.match(r"count = (\d+)\n", f.read()).group(1))
+
+    def held_failure(self, d):
+        """A failed login of alice to d, held before the rename of its count file; gives the connection, the session
+        and the pid of the worker."""
+        self.hook.arm("pause-rename-cache")
+        c = self.connect(d)
+        s = c.session()
+        s.send(tacacs.Packet.authen_start(user="alice", data="wrong", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                          version=tacacs.VERSION_ONE))
+        self.hook.wait(True, timeout=10)
+        with open(self.hook.path("paused")) as f:
+            pid, self.held_name = f.read().split()
+        return c, s, int(pid)
+
+    def locked(self, path=None):
+        """True if another process holds the lock of the count file of held_failure() in path (default: the file lock)."""
+        fd = os.open(path or os.path.join(self.dir, "lock"), os.O_RDWR)
+        try:
+            # the byte of the lock: the first 7 hex digits of the count file name
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, int(os.path.basename(self.held_name)[:7], 16))
+        except OSError as e:
+            if e.errno not in (errno.EAGAIN, errno.EACCES):
+                raise
+            return True
+        finally:
+            os.close(fd)        # also releases a lock of the test
+        return False
+
+    def background_failure(self, d):
+        """A failed login of alice to d in a thread; gives the thread and a list that gets the status."""
+        result = []
+        c = self.connect(d)
+
+        def run():
+            result.append(c.pap("alice", "wrong").status_name)
+        t = threading.Thread(target=run)
+        t.start()
+        self.addCleanup(t.join, 30)
+        return t, result
+
+    def wait_count(self, count, start, timeout):
+        """The seconds from start (time.monotonic()) until the count file has count."""
+        deadline = start + timeout
+        while self.count() != count and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(self.count(), count)
+        return time.monotonic() - start
+
+    def assertLimitReached(self, d, stub):
+        """The login with the right password after the limit does not go to the backend."""
+        before = stub.count()
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+        self.assertEqual(stub.requests()[before:], [])
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_concurrent_failures_are_both_counted(self):
+        d1, _ = self.start("first")
+        d2, stub2 = self.start("second")
+        c, s, _ = self.held_failure(d1)
+        # the hook lets the first daemon continue when the lock request of the second one fails, not the test:
+        # a late test would make the second daemon stop its wait
+        self.hook.arm("go-on-lock-busy")
+        t, result = self.background_failure(d2)
+        deadline = time.monotonic() + 10
+        while t.is_alive() and os.path.exists(self.hook.path("paused")) and time.monotonic() < deadline:
+            time.sleep(0.005)
+        if os.path.exists(self.hook.path("paused")):
+            # without a lock the second daemon did not wait
+            self.hook.go()
+        self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "FAIL")
+        t.join(10)
+        self.assertEqual(result, ["FAIL"])
+        self.assertEqual(self.count(), 2)
+        self.assertTrue(os.path.exists(self.hook.path("lock-busy")), "the second daemon did not wait for the lock")
+        self.assertTrue(os.path.exists(self.hook.path("lock-after-busy")), "the second daemon did not get the lock")
+        self.assertFalse(self.locked(), "a daemon kept the lock after its update")
+        self.assertLimitReached(d2, stub2)
+
+    def path(self):
+        (path,) = self.count_files()
+        return path
+
+    def age(self):
+        """The count file of alice gets a time before the blacklist period (900 s)."""
+        old = time.time() - 1000
+        os.utime(self.path(), (old, old))
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_failure_during_the_check_of_an_old_count(self):
+        """A failure in one daemon while the other one finds the count file of alice after the blacklist period.
+
+        mavis_send_in() removed such a file. Between its check of the file time and the removal, the other daemon
+        could write a new count file: mavis_send_in() then removed the new count.
+        """
+        d1, _ = self.start("first")
+        d2, stub2 = self.start("second")
+        for _ in range(2):
+            with d2.connect() as c:
+                self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        self.age()
+        self.hook.arm("pause-unlink-cache")
+        t, result = self.background_failure(d1)
+        deadline = time.monotonic() + 10
+        while t.is_alive() and not os.path.exists(self.hook.path("paused")) and time.monotonic() < deadline:
+            time.sleep(0.005)
+        with d2.connect() as c:
+            self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        if os.path.exists(self.hook.path("paused")):
+            self.hook.go()
+        elif os.path.exists(self.hook.path("pause-unlink-cache")):
+            os.unlink(self.hook.path("pause-unlink-cache"))
+        t.join(10)
+        self.assertEqual(result, ["FAIL"])
+        # the count of the old file does not continue: 1 for each daemon
+        self.assertEqual(self.count(), 2)
+        self.assertLimitReached(d2, stub2)
+
+    def test_success_and_the_blacklist_period_end_the_count(self):
+        d, stub = self.start("one", hook=False)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        self.assertEqual(self.count(), 1)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(self.count(), 0)
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        self.assertLimitReached(d, stub)
+        self.age()
+        before = stub.count()
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        self.assertEqual([e["user"] for e in stub.requests()[before:]], ["alice"])
+        self.assertEqual(self.count(), 0)
+        self.assertEqual(os.lstat(os.path.join(self.dir, "lock")).st_mode & 0o7777, 0o600)
+
+    def test_failure_is_counted_without_the_lock_file(self):
+        """The module does not use a lock file that is a symbolic link; it counts the failure without the lock.
+
+        The link points to a missing file: an open that follows the link makes the file.
+        """
+        target = os.path.join(self.dir, "target")
+        os.symlink(target, os.path.join(self.dir, "lock"))
+        d, stub = self.start("one", hook=False)
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        self.assertEqual(self.count(), 2)
+        self.assertLimitReached(d, stub)
+        self.assertFalse(os.path.lexists(target), "the module followed the link")
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    @needs_syslog
+    def test_long_wait_for_the_lock_is_logged(self):
+        from test_radius_udp_queue import c_compiler
+        if not c_compiler():
+            self.skipTest("no C compiler for the LD_PRELOAD hook")
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        d1, _ = self.start("first")
+        d2, _ = self.start("second")
+        c, s, _ = self.held_failure(d1)
+        with d2.connect() as c2:
+            self.assertEqual(c2.pap("alice", "wrong").status_name, "FAIL")
+        self.hook.go()
+        self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "FAIL")
+        text = ("module tacauth_limit: another process holds the lock in %s/lock for more than 1000 ms"
+                % self.dir).encode()
+        deadline = time.monotonic() + 5
+        while not any(text in m for m in log.messages) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(any(text in m for m in log.messages), log.messages)
+
+    @contextlib.contextmanager
+    def free_descriptors(self, d, count):
+        """A connection to d; while it is used, the worker has count free descriptors (prlimit())."""
+        (worker,) = d.workers()
+        deadline = time.monotonic() + 10
+
+        def users():
+            # None before the worker writes its first count, at the end of its start
+            try:
+                return d.users(worker)
+            except DaemonError:
+                return None
+        # the worker can close an earlier connection after the client got its reply
+        while users() != 0:
+            self.assertLess(time.monotonic(), deadline, "the worker did not close the earlier connections")
+            time.sleep(0.01)
+        c = self.connect(d)
+        # the worker counts the connection after it has its descriptor
+        while d.users(worker) < 1:
+            self.assertLess(time.monotonic(), deadline, "the worker did not get the connection")
+            time.sleep(0.01)
+        used = {int(fd) for fd in os.listdir("/proc/%d/fd" % worker)}
+        free = min(set(range(len(used) + 1)) - used)
+        limits = resource.prlimit(worker, resource.RLIMIT_NOFILE)
+        resource.prlimit(worker, resource.RLIMIT_NOFILE, (free + count, limits[1]))
+        try:
+            yield c
+        finally:
+            resource.prlimit(worker, resource.RLIMIT_NOFILE, limits)
+            c.close()
+
+    @unittest.skipUnless(LINUX, "/proc and prlimit()")
+    def test_failure_is_counted_with_one_free_descriptor(self):
+        """The lock needs no descriptor for an update: the module keeps the lock file open.
+
+        The module opened the lock file for each update. With one free descriptor in the worker, the lock file took it,
+        and the module could not read or write the count file.
+        """
+        d, _ = self.start("one", hook=False)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        with self.free_descriptors(d, 1) as c:
+            self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        self.assertEqual(self.count(), 2)
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_open_lock_file_that_other_users_can_write_to(self):
+        """The module checks the mode of the lock file that it keeps open at each lock, as at the open."""
+        d, stub = self.start("one")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        os.chmod(os.path.join(self.dir, "lock"), 0o660)
+        c, s, _ = self.held_failure(d)
+        self.assertFalse(self.locked(), "the module locked a file that the group can write to")
+        self.hook.go()
+        self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "FAIL")
+        # without the lock the module counts as before
+        self.assertEqual(self.count(), 2)
+        self.assertLimitReached(d, stub)
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_busy_lock_file_that_other_users_can_write_to(self):
+        """The module checks the mode of its open lock file also when another process holds the byte: it does not wait.
+
+        The module checked the mode only after a lock, so it waited for a lock in a file that it then refused.
+        """
+        d1, _ = self.start("first")
+        d2, stub2 = self.start("second")
+        stub2.set(users={"alice": {"password": "pw"}, "bob": {"password": "pw"}})
+        # the second daemon opens the lock file (another key)
+        with d2.connect() as c:
+            self.assertEqual(c.pap("bob", "wrong").status_name, "FAIL")
+        c, s, _ = self.held_failure(d1)
+        os.chmod(os.path.join(self.dir, "lock"), 0o660)
+        # a wait lets the held daemon continue; then the waiting daemon would get the byte
+        self.hook.arm("go-on-lock-busy")
+        t, result = self.background_failure(d2)
+        t.join(10)
+        self.assertEqual(result, ["FAIL"])
+        self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "FAIL")
+        self.assertTrue(os.path.exists(self.hook.path("lock-busy")), "the second daemon did not find the byte busy")
+        self.assertFalse(os.path.exists(self.hook.path("lock-after-busy")), "the second daemon waited for the byte")
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_removed_lock_file(self):
+        """A process that kept the removed lock file open uses the new file, as a process that starts later."""
+        d1, _ = self.start("first")
+        with d1.connect() as c:
+            self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        os.unlink(os.path.join(self.dir, "lock"))
+        d2, _ = self.start("second")
+        c, s, _ = self.held_failure(d1)
+        self.hook.arm("go-on-lock-busy")
+        t, result = self.background_failure(d2)
+        deadline = time.monotonic() + 10
+        while t.is_alive() and os.path.exists(self.hook.path("paused")) and time.monotonic() < deadline:
+            time.sleep(0.005)
+        if os.path.exists(self.hook.path("paused")):
+            self.hook.go()
+        self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "FAIL")
+        t.join(10)
+        self.assertEqual(result, ["FAIL"])
+        self.assertEqual(self.count(), 3)
+        self.assertTrue(os.path.exists(self.hook.path("lock-busy")), "the processes used different lock files")
+        self.assertTrue(os.path.exists(self.hook.path("lock-after-busy")), "the second daemon did not get the lock")
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_removed_lock_file_that_another_process_holds(self):
+        """A process that finds its open lock file busy and removed locks the new file: it does not wait for LOCK_WAIT.
+
+        The module compared the open file with the directory entry only after a lock. While another process held the
+        removed file, the module waited for LOCK_WAIT at each update. The held process keeps the old byte until the
+        end, so a lock after the busy result is a lock of the new file.
+        """
+        d1, _ = self.start("first")
+        d2, _ = self.start("second")
+        with d2.connect() as c:
+            self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        c, s, _ = self.held_failure(d1)
+        # a rename: the test can still open the old file
+        old = os.path.join(self.dir, "lock.old")
+        os.rename(os.path.join(self.dir, "lock"), old)
+        t, result = self.background_failure(d2)
+        self.wait_count(2, time.monotonic(), self.LOCK_WAIT + 10)
+        t.join(10)
+        self.assertEqual(result, ["FAIL"])
+        self.assertTrue(os.path.exists(self.hook.path("lock-busy")), "the second daemon did not try the old file")
+        self.assertTrue(os.path.exists(self.hook.path("lock-after-busy")), "the second daemon did not lock the new file")
+        self.assertTrue(self.locked(old), "the held process lost the lock of the old file")
+        self.hook.go()
+        self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "FAIL")
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_failure_after_a_killed_lock_holder_is_counted(self):
+        """The system releases the lock of a worker that ends while it holds it: the next failure does not wait."""
+        d1, _ = self.start("first", check=False)
+        d2, stub2 = self.start("second")
+        c, _, pid = self.held_failure(d1)
+        self.assertTrue(self.locked(), "the held worker has no lock")
+        os.kill(pid, signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while daemon_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(daemon_alive(pid))
+        self.assertFalse(self.locked(), "the lock of the ended worker stayed")
+        os.unlink(self.hook.path("paused"))
+        c.close()
+        with d2.connect() as c2:
+            self.assertEqual(c2.pap("alice", "wrong").status_name, "FAIL")
+        # no lock request of the second daemon had to wait
+        self.assertFalse(os.path.exists(self.hook.path("lock-busy")), "the lock of the ended worker stayed")
+        self.assertEqual(self.count(), 1)
+        with d2.connect() as c2:
+            self.assertEqual(c2.pap("alice", "wrong").status_name, "FAIL")
+        self.assertEqual(self.count(), 2)
+        self.assertLimitReached(d2, stub2)
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_lock_holder_that_does_not_continue(self):
+        """After LOCK_WAIT the other process counts its failure without the lock, as before the lock.
+
+        The held process then writes the count that it read before: the count of the other process is lost.
+        """
+        d1, _ = self.start("first")
+        d2, _ = self.start("second")
+        c, s, _ = self.held_failure(d1)
+        start = time.monotonic()
+        t, result = self.background_failure(d2)
+        elapsed = self.wait_count(1, start, self.LOCK_WAIT + 4)
+        self.assertTrue(os.path.exists(self.hook.path("lock-busy")))
+        self.assertFalse(os.path.exists(self.hook.path("lock-after-busy")), "the second daemon got a held lock")
+        self.assertGreaterEqual(elapsed, self.LOCK_WAIT)
+        self.assertLess(elapsed, self.LOCK_WAIT + 4)
+        t.join(10)
+        self.assertEqual(result, ["FAIL"])
+        written = os.stat(self.path()).st_ino
+        self.hook.go()
+        self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "FAIL")
+        self.assertEqual(self.count(), 1)
+        self.assertNotEqual(os.stat(self.path()).st_ino, written, "the held process did not write its count")
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_success_removes_the_count_under_the_lock(self):
+        """A successful login holds the lock while it removes the count file."""
+        d, _ = self.start("one")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        self.held_name = self.path()
+        self.hook.arm("pause-unlink-cache")
+        c = self.connect(d)
+        result = []
+        t = threading.Thread(target=lambda: result.append(c.pap("alice", "pw").status_name))
+        t.start()
+        self.hook.wait(True, timeout=10)
+        self.assertTrue(self.locked(), "the successful login removes the count without the lock")
+        self.hook.go()
+        t.join(10)
+        self.assertEqual(result, ["PASS"])
+        self.assertEqual(self.count(), 0)
+        self.assertFalse(self.locked(), "the successful login kept the lock")
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_success_during_a_failure_ends_the_count(self):
+        """A successful login waits for the update of a failure in the other daemon, then removes the count."""
+        d1, _ = self.start("first")
+        d2, stub2 = self.start("second")
+        c, s, _ = self.held_failure(d1)
+        self.hook.arm("go-on-lock-busy")
+        with d2.connect() as c2:
+            self.assertEqual(c2.pap("alice", "pw").status_name, "PASS")
+        if os.path.exists(self.hook.path("paused")):
+            # without a lock the successful login did not wait
+            self.hook.go()
+        self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "FAIL")
+        self.assertEqual(self.count(), 0)
+        self.assertTrue(os.path.exists(self.hook.path("lock-busy")), "the successful login did not wait for the lock")
+        self.assertTrue(os.path.exists(self.hook.path("lock-after-busy")), "the successful login did not get the lock")
+        self.assertFalse(self.locked(), "a daemon kept the lock after its update")
+
+
 class CacheDirectory(DaemonTestCase):
     """tacinfo_cache and tacauth_limit use only a directory of the daemon user that no other user can write to.
 
@@ -8201,8 +8641,14 @@ class CacheDirectory(DaemonTestCase):
         return d
 
     @staticmethod
-    def files(directory):
+    def all_files(directory):
+        """The files below directory."""
         return [os.path.join(top, f) for top, _, files in os.walk(directory) for f in files]
+
+    @staticmethod
+    def files(directory):
+        """The files below directory, without the lock file of tacauth_limit."""
+        return [p for p in CacheDirectory.all_files(directory) if p != os.path.join(directory, "lock")]
 
     def assertCacheFile(self, directory):
         """directory has one file, and it has its final name: <2 hex digits>/<MD5 that starts with them>."""
@@ -8223,7 +8669,7 @@ class CacheDirectory(DaemonTestCase):
                 with self.subTest(module=module, mode=oct(mode)):
                     directory = self.directory("cache-mode", mode)
                     self.login(module, directory, "%s-%o" % (module, mode))
-                    self.assertEqual(self.files(directory), [])
+                    self.assertEqual(self.all_files(directory), [])
 
     def test_symbolic_link_is_refused(self):
         for module in self.MODULES:
@@ -8233,7 +8679,7 @@ class CacheDirectory(DaemonTestCase):
                 os.symlink(target, link)
                 self.addCleanup(os.unlink, link)
                 self.login(module, link, module)
-                self.assertEqual(self.files(target), [])
+                self.assertEqual(self.all_files(target), [])
 
     def test_path_that_ends_in_dot_is_refused(self):
         """lstat() of "<link>/." and "<link>/.." follows the link."""
@@ -8247,7 +8693,7 @@ class CacheDirectory(DaemonTestCase):
                     os.symlink(target if last == "." else inner, link)
                     self.addCleanup(os.unlink, link)
                     self.login(module, os.path.join(link, last), module)
-                    self.assertEqual(self.files(target), [])
+                    self.assertEqual(self.all_files(target), [])
 
     def cache_daemon(self, module, directory, name, hook=None):
         """A daemon with module and directory, and its stub: alice is in the group admins."""

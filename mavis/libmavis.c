@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <time.h>
 #include "misc/io.h"
 #include "misc/io_sched.h"
 #include "misc/memops.h"
@@ -812,13 +813,13 @@ static int private_check(char *module, char *dir, char *name, struct stat *st, i
 #endif
 
 // a descriptor of name below at after private_check(); O_DIRECTORY in flags for a directory, O_CREAT makes a missing one
-// without O_CREAT a missing name gives -1 without a message
+// (a file with mode 0600); without O_CREAT a missing name gives -1 without a message
 static int private_openat(char *module, char *dir, int at, char *name, int flags, char **msg)
 {
     struct stat st;
     int directory = flags & O_DIRECTORY;
-    int open_flags = (flags & ~O_CREAT) | (directory ? PRIVATE_DIR_ACCESS : 0) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
-    int fd = openat(at, name, open_flags);
+    int open_flags = (directory ? (flags & ~O_CREAT) | PRIVATE_DIR_ACCESS : flags) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+    int fd = openat(at, name, open_flags, 0600);
     if (fd < 0 && errno == ENOENT && directory && (flags & O_CREAT) && (!mkdirat(at, name, 0700) || errno == EEXIST))
 	fd = openat(at, name, open_flags);
     if (fd < 0) {
@@ -980,6 +981,87 @@ int mavis_private_write(char *module, char *dir, int at, char *path, char *buf, 
 	private_left = new;
     }
     return -1;
+}
+
+#ifdef F_OFD_SETLK
+#define PRIVATE_SETLK F_OFD_SETLK
+#else
+#define PRIVATE_SETLK F_SETLK
+#endif
+#define PRIVATE_LOCK_WAIT_MS 1000
+#define PRIVATE_LOCK_REOPEN_MAX 10
+
+void mavis_private_lock_close(struct mavis_lock_file *l)
+{
+    if (l->fd > -1)
+	close(l->fd);
+    l->fd = -1;
+}
+
+int mavis_private_lock(char *module, char *dir, int at, struct mavis_lock_file *l, off_t key, char **msg)
+{
+    // l_pid 0, as an OFD lock needs it
+    struct flock fl = {.l_type = F_WRLCK,.l_whence = SEEK_SET,.l_start = key,.l_len = 1 };
+    struct timespec start, now, pause = {.tv_nsec = 1000000 };
+    int waiting = 0, reopened = 0;
+    for (;;) {
+	// a descriptor from before a fork() shares the OFD lock with the other process
+	if (l->fd < 0 || l->pid != getpid()) {
+	    mavis_private_lock_close(l);
+	    l->fd = private_openat(module, dir, at, "lock", O_RDWR | O_CREAT, msg);
+	    if (l->fd < 0)
+		return -1;
+	    l->pid = getpid();
+	}
+	int busy = fcntl(l->fd, PRIVATE_SETLK, &fl);
+	if (busy && errno != EAGAIN && errno != EACCES) {
+	    private_msg(msg, errno, "module %s: can't lock %s/lock", module, dir);
+	    mavis_private_lock_close(l);
+	    return -1;
+	}
+	struct stat st, path_st;
+	int removed = 0;
+	if (fstat(l->fd, &st) || (fstatat(at, "lock", &path_st, AT_SYMLINK_NOFOLLOW) && !(removed = errno == ENOENT))) {
+	    private_msg(msg, errno, "module %s: can't stat %s/lock", module, dir);
+	    mavis_private_lock_close(l);
+	    return -1;
+	}
+	// after a removal or a replacement of the file, other processes lock the new file
+	if (removed || st.st_ino != path_st.st_ino || st.st_dev != path_st.st_dev) {
+	    mavis_private_lock_close(l);
+	    if (++reopened > PRIVATE_LOCK_REOPEN_MAX) {
+		private_msg(msg, 0, "module %s: %s/lock changed %d times during one lock", module, dir, PRIVATE_LOCK_REOPEN_MAX);
+		return -1;
+	    }
+	    continue;
+	}
+	// the open file can have a new owner or mode since the open
+	if (private_check(module, dir, "lock", &st, 0, msg)) {
+	    mavis_private_lock_close(l);
+	    return -1;
+	}
+	if (!busy)
+	    return 0;
+	if (clock_gettime(CLOCK_MONOTONIC, waiting ? &now : &start)) {
+	    private_msg(msg, errno, "module %s: clock_gettime", module);
+	    return -1;
+	}
+	if (waiting && (now.tv_sec - start.tv_sec) * 1000000000LL + (now.tv_nsec - start.tv_nsec) >= PRIVATE_LOCK_WAIT_MS * 1000000LL) {
+	    private_msg(msg, 0, "module %s: another process holds the lock in %s/lock for more than %d ms", module, dir,
+			PRIVATE_LOCK_WAIT_MS);
+	    return -1;
+	}
+	waiting = 1;
+	nanosleep(&pause, NULL);
+    }
+}
+
+void mavis_private_unlock(struct mavis_lock_file *l, off_t key)
+{
+    struct flock fl = {.l_type = F_UNLCK,.l_whence = SEEK_SET,.l_start = key,.l_len = 1 };
+    // the close() releases the lock too, if no child process has the open file
+    if (fcntl(l->fd, PRIVATE_SETLK, &fl))
+	mavis_private_lock_close(l);
 }
 
 int mavis_check_version(char *version, char *token_version)
