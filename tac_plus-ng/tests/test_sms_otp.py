@@ -258,7 +258,7 @@ class SmsOneTimePassword(DaemonTestCase):
     def test_failed_write_of_the_code_file(self):
         """The mail program sent the code, but the script cannot write the code file: the challenge fails, no code is kept."""
         # a file size limit of 0 for the script (writes fail with EFBIG), not for the mail program
-        self.start_sms(self.otp_dir, "trap '' XFSZ\nulimit -S -f 0\n")
+        self.start_sms(self.otp_dir, "ulimit -S -f 0\n")
         self.scratch_file("sendmail.sh", f'#!/bin/sh\nulimit -S -f "$(ulimit -H -f)"\ncat >> "{self.mail}"\n', mode=0o755)
         r = self.login("x")
         self.assertEqual(r.status_name, "FAIL", r)
@@ -344,12 +344,25 @@ class SmsOneTimePassword(DaemonTestCase):
             results = list(pool.map(lambda _: self.login("x"), range(2)))
         self.assertEqual([self.challenged(r) for r in results], [True, True], [r.prompts for r in results])
 
+    def test_two_first_challenges_send_one_code(self):
+        """Two challenges at the same time while the mail program is slow: one code, which passes.
+
+        The first challenge holds the lock until it has written the code file, so the second shows the same code.
+        """
+        self.scratch_file("sendmail.sh", f'#!/bin/sh\nsleep 1\ncat >> "{self.mail}"\n', mode=0o755)
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda _: self.login("x"), range(2)))
+        self.assertEqual([self.challenged(r) for r in results], [True, True], [r.prompts for r in results])
+        (code,) = self.codes()
+        r = self.login(code + PIN)
+        self.assertEqual(r.status_name, "PASS", r)
+
     def first_code_with_a_size_limit(self):
         """first_code() with a file size limit of 79 bytes for the script.
 
         The code file of the challenge fits; the count of wrong codes makes it 87 bytes, so its write fails after 79.
         """
-        self.start_sms(self.otp_dir, "trap '' XFSZ\n", f'"{shutil.which("prlimit")}" --fsize=79: ')
+        self.start_sms(self.otp_dir, "", f'"{shutil.which("prlimit")}" --fsize=79: ')
         self.scratch_file("sendmail.sh", f'#!/bin/sh\nulimit -S -f "$(ulimit -H -f)"\ncat >> "{self.mail}"\n', mode=0o755)
         code = self.first_code()
         (name,) = self.code_files()
@@ -382,7 +395,7 @@ class SmsOneTimePassword(DaemonTestCase):
 
         The part keeps expires, hash and a part of the serial: the next challenge must not show it, but send a new code.
         """
-        self.start_sms(self.otp_dir, "trap '' XFSZ\n", f'"{shutil.which("prlimit")}" --fsize=70: ')
+        self.start_sms(self.otp_dir, "", f'"{shutil.which("prlimit")}" --fsize=70: ')
         self.scratch_file("sendmail.sh", f'#!/bin/sh\nulimit -S -f "$(ulimit -H -f)"\ncat >> "{self.mail}"\n', mode=0o755)
         # an empty code file: the test holds its lock until the challenge waits for it
         open(self.code_file_path(), "w").close()

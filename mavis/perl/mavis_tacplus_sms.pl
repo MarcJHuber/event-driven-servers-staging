@@ -33,6 +33,8 @@ use Fcntl qw(:mode :flock O_RDWR O_CREAT);
 
 # the code directory and the code files get their modes when they are made, also if the parent has umask 0777
 umask(077);
+# over the file size limit a write fails and the script empties the code file: no signal ends it before that
+$SIG{XFSZ} = 'IGNORE';
 
 # This is where OTP data is stored. Please use a safer location:
 my $base = "/tmp/sms-otp/"; # FIXME
