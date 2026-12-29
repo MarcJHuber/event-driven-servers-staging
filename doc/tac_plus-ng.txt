@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 761b7001500a1f5d070310d5f7b42d903f3d4b42 $
+   $Id: 0de11ca38e5fdc1ee441d2a794b3737d1cf51b9d $
      __________________________________________________________
 
    Table of Contents
@@ -3534,6 +3534,28 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"
    writes the line, and the request keeps its result. In the pass
    of the ruleset that selects the password prompt, a match error
    selects no prompt, and the request keeps its result.
+
+   In a REGEX, ^ matches only at the start of the value, and $
+   matches only at the end of the value, also if the value has a
+   line feed. In a POSIX REGEX, . and a bracket expression such as
+   [^a] also match a line feed. To make ^ and $ match at each line
+   of a PCRE2 REGEX, start it with (?m). In a POSIX REGEX, match
+   the line feed itself, for example "(^|\n)admin(\n|$)", and use
+   [^\n] in place of . to stay in one line. This also applies to
+   the REGEX of a rewrite and of a MAVIS script. A log rewrite
+   sees the log line without its prefix and postfix. If the format
+   of a log with an empty postfix ends with a line feed, the line
+   ends with this line feed, and a $ at the end of a REGEX does
+   not match before it. Write (?=\n$) in its place: this matches
+   before the line feed and keeps it in the line.
+
+   An authorization request with a line feed or a carriage return
+   before the first NUL of an attribute-value pair fails, and the
+   daemon writes the message Illegal arg from NAS: argument n has
+   a line feed or carriage return to the log. bug compatibility
+   256 does not change this. Bytes after a NUL are not part of the
+   value (see above), and a line feed there does not make the
+   request fail.
 
    Railroad diagrams for conditions:
 

@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 445ababe0b96f31c6b4a7e624e5ac1d2d1c9a2b5 $
+   $Id: e83af5a7661362b7b9dfef22b7527b545c04b9c9 $
      __________________________________________________________
 
    Table of Contents
@@ -1510,7 +1510,17 @@ id = ftpd {
      * attribute!= ( attribute | value )
        No exact match.
      * attribute =~ regex
-       Exact match. Enclose regex in / for PCRE.
+       Regular expression match: the regex can match a part of the
+       value. Enclose regex in / for PCRE.
+       ^ matches only at the start of the value, and $ matches
+       only at the end of the value, also for a value with line
+       feeds (for example ARGS or TACPROFILE). In a POSIX regex, .
+       and a bracket expression such as [^,] also match a line
+       feed. To make ^ and $ match at each line with PCRE, start
+       the regex with (?m). With POSIX, match the line feed
+       itself, for example "(^|\n)cmd=show(\n|$)", and use [^\n]
+       in place of . to stay in one line. The same applies to the
+       regular expressions of the groups module.
        A POSIX regex has a size limit of 1000 and at most 100
        levels of groups. Each character, bracket expression and |
        has the size 1. An empty group (()) has the size 2. A
@@ -1539,7 +1549,7 @@ id = ftpd {
        processes the refused answer, as without the script. For
        example, the limit module counts it as a failed login.
      * attribute !~ regex
-       No exact match.
+       No regular expression match.
      * defined ( attribute )
        TRUE if attribute is set, false else.
      * undef ( attribute )

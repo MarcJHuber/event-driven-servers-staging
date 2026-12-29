@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">MAVIS - Modular Attribute-Value Interchange System</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: 445ababe0b96f31c6b4a7e624e5ac1d2d1c9a2b5 $<br></span>
+<span class="releaseinfo">$Id: e83af5a7661362b7b9dfef22b7527b545c04b9c9 $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -58,9 +58,9 @@
 <dt>5.3. <a class="lk" href="#AEN1318">MAVIS Scripting Language</a></dt>
 </dl>
 </dd>
-<dt>6. <a class="lk" href="#AEN1567">Testing your MAVIS configuration</a></dt>
-<dt>7. <a class="lk" href="#AEN1576">Environmental Variables</a></dt>
-<dt>8. <a class="lk" href="#AEN1581">Copyrights and Acknowledgements</a></dt>
+<dt>6. <a class="lk" href="#AEN1584">Testing your MAVIS configuration</a></dt>
+<dt>7. <a class="lk" href="#AEN1593">Environmental Variables</a></dt>
+<dt>8. <a class="lk" href="#AEN1598">Copyrights and Acknowledgements</a></dt>
 </dl>
 </div>
 <div class="section">
@@ -1206,13 +1206,14 @@ id = ftpd {
 </li>
 <li>
 <p><span class="emphasis"><i class="emphasis">attribute</i></span> <tt class="literal">=~</tt> <span class="emphasis"><i class="emphasis">regex</i></span></p>
-<p>Exact match. Enclose <span class="emphasis"><i class="emphasis">regex</i></span> in <tt class="literal">/</tt> for PCRE.</p>
+<p>Regular expression match: the <span class="emphasis"><i class="emphasis">regex</i></span> can match a part of the value. Enclose <span class="emphasis"><i class="emphasis">regex</i></span> in <tt class="literal">/</tt> for PCRE.</p>
+<p><tt class="literal">^</tt> matches only at the start of the value, and <tt class="literal">$</tt> matches only at the end of the value, also for a value with line feeds (for example <tt class="literal">ARGS</tt> or <tt class="literal">TACPROFILE</tt>). In a POSIX <span class="emphasis"><i class="emphasis">regex</i></span>, <tt class="literal">.</tt> and a bracket expression such as <tt class="literal">[^,]</tt> also match a line feed. To make <tt class="literal">^</tt> and <tt class="literal">$</tt> match at each line with PCRE, start the <span class="emphasis"><i class="emphasis">regex</i></span> with <tt class="literal">(?m)</tt>. With POSIX, match the line feed itself, for example <tt class="literal">"(^|\n)cmd=show(\n|$)"</tt>, and use <tt class="literal">[^\n]</tt> in place of <tt class="literal">.</tt> to stay in one line. The same applies to the regular expressions of the <tt class="literal">groups</tt> module.</p>
 <p>A POSIX <span class="emphasis"><i class="emphasis">regex</i></span> has a size limit of 1000 and at most 100 levels of groups. Each character, bracket expression and <tt class="literal">|</tt> has the size 1. An empty group (<tt class="literal">()</tt>) has the size 2. A repetition multiplies the size of the item before it: <tt class="literal">?</tt>, <tt class="literal">*</tt> and <tt class="literal">+</tt> by 2, <tt class="literal">{</tt><span class="emphasis"><i class="emphasis">n</i></span><tt class="literal">,</tt><span class="emphasis"><i class="emphasis">m</i></span><tt class="literal">}</tt> by <span class="emphasis"><i class="emphasis">m</i></span>, but by 2 at least. Assertions (<tt class="literal">^</tt>, <tt class="literal">$</tt>, <tt class="literal">\b</tt>, <tt class="literal">\B</tt>, <tt class="literal">\&lt;</tt>, <tt class="literal">\&gt;</tt>, <tt class="literal">\`</tt> and <tt class="literal">\'</tt>) have one more limit. For each assertion, the parser counts the assertion itself and the assertions and empty choices (choices of two ways that can both match the empty string) that it can reach with no character between them. <tt class="literal">\b</tt> and <tt class="literal">\B</tt> count 2, the others count 1, and the count must not be more than 16. A repetition with no upper limit of a group that has an assertion and can match the empty string is not permitted. A larger <span class="emphasis"><i class="emphasis">regex</i></span> causes a parse error. The same limit applies to the POSIX regular expressions of the <tt class="literal">groups</tt> module.</p>
 <p>With <tt class="literal">regex-match-case = no</tt>, a PCRE <span class="emphasis"><i class="emphasis">regex</i></span> matches UTF-8 characters. If the value has a byte that is not part of a UTF-8 character, the match stops with an error. If the match stops with an error (for example at a byte that is not UTF-8, or at the match limit of PCRE2), the script cannot decide: the script stops as with <tt class="literal">return</tt>, and the answer fails as an answer with a malformed list. Also a backend error fails, and the application, the scripts and the modules after it refuse the answer. This applies to <tt class="literal">if</tt> and <tt class="literal">eval</tt>. In <tt class="literal">script interim</tt>, the module itself then processes the refused answer, as without the script. For example, the <span class="emphasis"><i class="emphasis">limit</i></span> module counts it as a failed login.</p>
 </li>
 <li>
 <p><span class="emphasis"><i class="emphasis">attribute</i></span> <tt class="literal">!~</tt> <span class="emphasis"><i class="emphasis">regex</i></span></p>
-<p>No exact match.</p>
+<p>No regular expression match.</p>
 </li>
 <li>
 <p><tt class="literal">defined (</tt> <span class="emphasis"><i class="emphasis">attribute</i></span> <tt class="literal">)</tt></p>
@@ -1380,7 +1381,7 @@ id = tac_plus {
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1567" id="AEN1567">6. Testing your MAVIS configuration</a></h2>
+<h2 class="section"><a name="AEN1584" id="AEN1584">6. Testing your MAVIS configuration</a></h2>
 <p>You'll almost certainly want to validate that your backend configuration behaves as expected. You can do so using the <tt class="literal">mavistest</tt> binary. Syntax is:</p>
 <pre class="screen">mavistest [options] &lt;config&gt; &lt;id&gt; &lt;type&gt; &lt;user&gt; [&lt;password&gt;]
 
@@ -1405,14 +1406,14 @@ Sample usage: mavistest -d -1  /usr/local/etc/tac_plus.cfg tac_plus TACPLUS joe 
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1576" id="AEN1576">7. Environmental Variables</a></h2>
+<h2 class="section"><a name="AEN1593" id="AEN1593">7. Environmental Variables</a></h2>
 <p>Text enclosed in double quotes may make use of environment variables, e.g.:</p>
 <pre class="screen">filename = "${HOME}/log.txt"</pre>
 <p>The braces are required. This applies to the configuration file only: tac_plus and tac_plus-ng do not replace environment variables in a user profile or other text from a backend.</p>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1581" id="AEN1581">8. Copyrights and Acknowledgements</a></h2>
+<h2 class="section"><a name="AEN1598" id="AEN1598">8. Copyrights and Acknowledgements</a></h2>
 <p>Please see the source for copyright and licensing information of individual files.</p>
 <ul>
 <li>
@@ -1460,7 +1461,7 @@ this stuff is worth it, you can buy me a beer in return.   Poul-Henning Kamp
 </li>
 <li>
 <p>The end-user documentation included with the redistribution, if any, must include the following acknowledgment:</p>
-<a name="AEN1630" id="AEN1630"></a>
+<a name="AEN1647" id="AEN1647"></a>
 <blockquote class="BLOCKQUOTE">
 <p>This product includes software developed by Marc Huber (<code class="email">&lt;<a class="lk" href="mailto:Marc.Huber@web.de">Marc.Huber@web.de</a>&gt;</code>).</p>
 </blockquote>

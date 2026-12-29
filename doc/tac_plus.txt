@@ -2,7 +2,7 @@ TACACS+
 
 Marc Huber
 
-   $Id: 2e40ea335a743b8d2982344031b4f69ab4901b9b $
+   $Id: 7dedf24419091118cb457681d0fe1b8d91f3e530 $
      __________________________________________________________
 
    Table of Contents
@@ -2591,6 +2591,21 @@ regex-match-case = yes
    particular, the backslash \ needs to be escaped as \\. PCRE
    patterns need to be enclosed in slashes (/pattern/). Both POSIX
    and PCRE syntax may be used in the same configuration file.
+
+   In a pattern, ^ matches only at the start of the value, and $
+   matches only at the end of the value, also if the value has a
+   line feed. In a POSIX pattern, . and a bracket expression such
+   as [^,] also match a line feed. To make ^ and $ match at each
+   line of a PCRE pattern, start it with (?m). In a POSIX pattern,
+   match the line feed itself, for example "(^|\n)console(\n|$)",
+   and use [^\n] in place of . to stay in one line. This applies
+   to command arguments, client regex, ACLs, scripts and rewrite
+   rules. An authorization request with a line feed or a carriage
+   return before the first NUL of an attribute-value pair fails,
+   and the daemon writes the message Illegal arg from NAS to the
+   log. For a command, the authorization log also gets a deny
+   record. Bytes after a NUL are not part of the value, and a line
+   feed there does not make the request fail.
 
    A POSIX pattern has a size limit. This applies to command
    arguments, ACLs and scripts. The C library makes a copy of the
