@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: a9a72e7503b834ac90f7a676cf591a68d903d419 $
+   $Id: 445ababe0b96f31c6b4a7e624e5ac1d2d1c9a2b5 $
      __________________________________________________________
 
    Table of Contents
@@ -1043,6 +1043,27 @@ session  required       pam_opendirectory.so
        new count file, and the count starts again at 1. If a
        subdirectory is not correct, the module does not count
        failed authentications for the files in it.
+       The module writes a file to a new temporary file that has a
+       random name, and then it renames the temporary file. Thus
+       two processes that use the same directory do not write to
+       the same temporary file, also if they have the same process
+       ID in different PID namespaces. If the module gets no
+       random value for the name, it does not write the file, and
+       it writes an error message to syslog. Thus it does not
+       count this failed authentication.
+       If the module cannot write or rename a temporary file, it
+       removes the temporary file. If it cannot remove the
+       temporary file, it writes an error message to syslog, and
+       the process does not write files in that subdirectory until
+       it can remove that temporary file. Thus it does not count
+       these failed authentications. A process that stops during a
+       write keeps its temporary file. The name of a temporary
+       file is the file name, a hyphen and 32 hexadecimal digits.
+       The write test at the start of the module makes a temporary
+       file in the directory: its name is 32 hexadecimal digits.
+       Remove these files only when no process uses the directory:
+       if you remove the temporary file of a write that runs, the
+       write fails.
      __________________________________________________________
 
 5.2.13. The tacinfo_cache module
@@ -1135,6 +1156,27 @@ session  required       pam_opendirectory.so
        permission for them, and they must not be symbolic links.
        The module does not use a subdirectory or file that is not
        correct, and it writes an error message to syslog.
+       The module writes a file to a new temporary file that has a
+       random name, and then it renames the temporary file. Thus
+       two processes that use the same directory do not write to
+       the same temporary file, also if they have the same process
+       ID in different PID namespaces. If the module gets no
+       random value for the name, it does not write the file, and
+       it writes an error message to syslog. Thus it does not keep
+       this answer.
+       If the module cannot write or rename a temporary file, it
+       removes the temporary file. If it cannot remove the
+       temporary file, it writes an error message to syslog, and
+       the process does not write files in that subdirectory until
+       it can remove that temporary file. Thus it does not keep
+       these answers. A process that stops during a write keeps
+       its temporary file. The name of a temporary file is the
+       file name, a hyphen and 32 hexadecimal digits. The write
+       test at the start of the module makes a temporary file in
+       the directory: its name is 32 hexadecimal digits. Remove
+       these files only when no process uses the directory: if you
+       remove the temporary file of a write that runs, the write
+       fails.
      * user cache timeout = seconds
        Sets the number of seconds that the module uses a kept user
        answer for INFO requests. After this time, the next INFO
