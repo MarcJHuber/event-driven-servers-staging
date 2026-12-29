@@ -29,6 +29,23 @@ static char *subst_delim(char *text, int sub)
     return text;
 }
 
+/* append at t, cut at tmax (the place of the terminating NUL); return the new end */
+static char *cook_add(char *t, char *tmax, const char *format, ...) __attribute__((format(printf, 3, 4)));
+static char *cook_add(char *t, char *tmax, const char *format, ...)
+{
+    va_list ap;
+    int n;
+
+    va_start(ap, format);
+    n = vsnprintf(t, (size_t) (tmax - t + 1), format, ap);
+    va_end(ap);
+    if (n < 0) {
+	*t = 0;
+	return t;
+    }
+    return t + MIN((size_t) n, (size_t) (tmax - t));
+}
+
 /* magic cookie substitution */
 char *cook(struct context *ctx, char *format, char *direction, char *command, int sub)
 {
@@ -42,86 +59,87 @@ char *cook(struct context *ctx, char *format, char *direction, char *command, in
 	if (*format == '%')
 	    switch (*++format) {
 	    case 'A':
-		t += snprintf(t, (size_t) (tmax - t), "%d", ctx->count_total);
+		t = cook_add(t, tmax, "%d", ctx->count_total);
 		break;
 	    case 'B':
-		t += snprintf(t, (size_t) (tmax - t), "%s", subst_delim(__DATE__ " " __TIME__, sub));
+		t = cook_add(t, tmax, "%s", subst_delim(__DATE__ " " __TIME__, sub));
 		break;
 	    case 'C':
-		t += snprintf(t, (size_t) (tmax - t), "%s", (ctx->cwdlen == ctx->rootlen)
-			      ? "/" : ctx->cwd + ctx->rootlen);
+		t = cook_add(t, tmax, "%s", (ctx->cwdlen == ctx->rootlen)
+			     ? "/" : ctx->cwd + ctx->rootlen);
 		break;
 	    case 'D':
-		t += snprintf(t, (size_t) (tmax - t), "%lu", (u_long) (io_now.tv_sec - ctx->transferstart));
+		t = cook_add(t, tmax, "%lu", (u_long) (io_now.tv_sec - ctx->transferstart));
 		break;
 	    case 'E':
 		if (ctx->maintainer)
-		    t += snprintf(t, (size_t) (tmax - t), "%s", subst_delim(ctx->maintainer, sub));
+		    t = cook_add(t, tmax, "%s", subst_delim(ctx->maintainer, sub));
 		break;
 	    case 'F':
-		t += snprintf(t, (size_t) (tmax - t), "%d", ctx->count_files);
+		t = cook_add(t, tmax, "%d", ctx->count_files);
 		break;
 	    case 'H':
 		if (ctx->uservhost || ctx->vhost) {
-		    t += snprintf(t, (size_t) (tmax - t), "%s", subst_delim(ctx->uservhost ? ctx->uservhost : ctx->vhost, sub));
+		    t = cook_add(t, tmax, "%s", subst_delim(ctx->uservhost ? ctx->uservhost : ctx->vhost, sub));
 		    break;
 		}
 	    case 'L':
 		if (ctx->hostname)
-		    t += snprintf(t, (size_t) (tmax - t), "%s", subst_delim(ctx->hostname, sub));
+		    t = cook_add(t, tmax, "%s", subst_delim(ctx->hostname, sub));
 		break;
 	    case 'I':
-		t += snprintf(t, (size_t) (tmax - t), "%s", ctx->anonymous ? (ctx->email ? ctx->email : "")
-			      : (ctx->user ? ctx->user : ""));
+		t = cook_add(t, tmax, "%s", ctx->anonymous ? (ctx->email ? ctx->email : "")
+			     : (ctx->user ? ctx->user : ""));
 		break;
 	    case 'P':
 		if (ctx->anonymous && ctx->email)
-		    t += snprintf(t, (size_t) (tmax - t), "%s", subst_delim(ctx->email, sub));
+		    t = cook_add(t, tmax, "%s", subst_delim(ctx->email, sub));
 		break;
 	    case 'R':
 #ifdef WITH_DNS
 		if (ctx->reverse)
-		    t += snprintf(t, (size_t) (tmax - t), "%s", subst_delim(ctx->reverse, sub));
+		    t = cook_add(t, tmax, "%s", subst_delim(ctx->reverse, sub));
 		else
 #endif				/* WITH_DNS */
-		    t += snprintf(t, (size_t) (tmax - t), "[%s]", subst_delim(su_ntoa(&ctx->sa_c_remote, buf, (socklen_t) sizeof(buf)), sub));
+		    t = cook_add(t, tmax, "[%s]", subst_delim(su_ntoa(&ctx->sa_c_remote, buf, (socklen_t) sizeof(buf)), sub));
 		break;
 	    case 'T':
 		{
 		    time_t tt = (time_t) (io_now.tv_sec);
-		    t += strftime(t, (size_t) (tmax - t), "%a %b %d %T %Z %Y", localtime(&tt));
+		    /* strftime() returns 0 if the text does not fit */
+		    t += strftime(t, (size_t) (tmax - t + 1), "%a %b %d %T %Z %Y", localtime(&tt));
 		}
 		break;
 	    case 'U':
 		if (ctx->user)
-		    t += snprintf(t, (size_t) (tmax - t), "%s", subst_delim(ctx->user, sub));
+		    t = cook_add(t, tmax, "%s", subst_delim(ctx->user, sub));
 		break;
 	    case 'V':
-		t += snprintf(t, (size_t) (tmax - t), "%s", subst_delim(VERSION, sub));
+		t = cook_add(t, tmax, "%s", subst_delim(VERSION, sub));
 		break;
 	    case 'a':
-		t += snprintf(t, (size_t) (tmax - t), "%llu", (unsigned long long) ctx->traffic_total);
+		t = cook_add(t, tmax, "%llu", (unsigned long long) ctx->traffic_total);
 		break;
 	    case 'b':
-		t += snprintf(t, (size_t) (tmax - t), "%llu", (unsigned long long) ctx->bytecount);
+		t = cook_add(t, tmax, "%llu", (unsigned long long) ctx->bytecount);
 		break;
 	    case 'c':
 		if (command)
-		    t += snprintf(t, (size_t) (tmax - t), "%s", subst_delim(command, sub));
+		    t = cook_add(t, tmax, "%s", subst_delim(command, sub));
 		break;
 	    case 'd':
 	    case 'e':
 		if (direction)
-		    t += snprintf(t, (size_t) (tmax - t), "%s", direction);
+		    t = cook_add(t, tmax, "%s", direction);
 		break;
 	    case 'f':
-		t += snprintf(t, (size_t) (tmax - t), "%lld", ctx->traffic_files);
+		t = cook_add(t, tmax, "%lld", ctx->traffic_files);
 		break;
 	    case 'i':
-		t += snprintf(t, (size_t) (tmax - t), "%.8lx", ctx->id);
+		t = cook_add(t, tmax, "%.8lx", ctx->id);
 		break;
 	    case 'l':
-		t += snprintf(t, (size_t) (tmax - t), "%s", subst_delim(su_ntoa(&ctx->sa_c_local, buf, (socklen_t) sizeof(buf)), sub));
+		t = cook_add(t, tmax, "%s", subst_delim(su_ntoa(&ctx->sa_c_local, buf, (socklen_t) sizeof(buf)), sub));
 		break;
 	    case 'm':
 		if (t < tmax) {
@@ -132,10 +150,10 @@ char *cook(struct context *ctx, char *format, char *direction, char *command, in
 		}
 		break;
 	    case 'r':
-		t += snprintf(t, (size_t) (tmax - t), "%s", subst_delim((char *) su_ntoa(&ctx->sa_c_remote, buf, (socklen_t) sizeof(buf)), sub));
+		t = cook_add(t, tmax, "%s", subst_delim((char *) su_ntoa(&ctx->sa_c_remote, buf, (socklen_t) sizeof(buf)), sub));
 		break;
 	    case 's':
-		t += snprintf(t, (size_t) (tmax - t), "%llu", (unsigned long long) ctx->filesize);
+		t = cook_add(t, tmax, "%llu", (unsigned long long) ctx->filesize);
 		break;
 	    case 't':
 		if (t < tmax) {
@@ -149,7 +167,7 @@ char *cook(struct context *ctx, char *format, char *direction, char *command, in
 		break;
 	    case 'u':
 		if (ctx->ident_user)
-		    t += snprintf(t, (size_t) (tmax - t), "%s", subst_delim(ctx->ident_user, sub));
+		    t = cook_add(t, tmax, "%s", subst_delim(ctx->ident_user, sub));
 		break;
 	    case '%':
 		if (t < tmax)
