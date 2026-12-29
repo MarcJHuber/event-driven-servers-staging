@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">TACACS+ NG</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: d9480998b0c6b707d6201c2f245570e57a50281c $<br></span>
+<span class="releaseinfo">$Id: 853ec1ec948a376ac893e6e3106e3ef370acad92 $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -4402,7 +4402,7 @@ mavis module = external {
 <hr>
 <h2 class="section"><a name="AEN4837" id="AEN4837">6. RADIUS</a></h2>
 <p><span class="bold"><b class="emphasis">tac_plus-ng</b></span> comes with RADIUS support: PAP/CHAP/MSCHAPv1/MSCHAPv2 authentications, accounting, Downloadable ACLs and Call-Check (MAB/MAC Authentication Bypass) are supported. This should be sufficient for handling administrative access, and it obviously provides a common configuration for both <span class="emphasis"><i class="emphasis">TACACS+</i></span> and <span class="emphasis"><i class="emphasis">RADIUS</i></span></p>
-<p>If you don't care about <span class="emphasis"><i class="emphasis">RADIUS</i></span>: That functionality will not be available unless a <span class="emphasis"><i class="emphasis">RADIUS dictionary</i></span> (see below) is configured, and TLS/DTLS/Message-Signing absolutely requires building with <span class="emphasis"><i class="emphasis">OpenSSL</i></span> support.</p>
+<p>If you don't care about <span class="emphasis"><i class="emphasis">RADIUS</i></span>: That functionality will not be available unless a <span class="emphasis"><i class="emphasis">RADIUS dictionary</i></span> (see below) is configured, and TLS/DTLS absolutely requires building with <span class="emphasis"><i class="emphasis">OpenSSL</i></span> support. A build without OpenSSL also computes and checks the Message-Authenticator.</p>
 <p>Also, you can selectively disable the protocols you want to be supported on a per-realm basis:</p>
 <pre class="screen">   aaa.protocol.allowed = tacacs,tacacs.tcp,tacacs.tls,radius,radius.udp,radius.tls,radius.dtls
     # Actually "tacacs" covers both "tacacs.tcp" (plain TACACS+) and "tacacs.tls" (Secure TACACS+").

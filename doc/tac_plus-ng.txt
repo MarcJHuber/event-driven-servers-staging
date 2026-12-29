@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: d9480998b0c6b707d6201c2f245570e57a50281c $
+   $Id: 853ec1ec948a376ac893e6e3106e3ef370acad92 $
      __________________________________________________________
 
    Table of Contents
@@ -5061,8 +5061,9 @@ ntly enabled.\n"
 
    If you don't care about RADIUS: That functionality will not be
    available unless a RADIUS dictionary (see below) is configured,
-   and TLS/DTLS/Message-Signing absolutely requires building with
-   OpenSSL support.
+   and TLS/DTLS absolutely requires building with OpenSSL support.
+   A build without OpenSSL also computes and checks the
+   Message-Authenticator.
 
    Also, you can selectively disable the protocols you want to be
    supported on a per-realm basis:
