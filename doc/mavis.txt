@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 9af941124e16d5ced9866ef4de5209c78349ef58 $
+   $Id: a9a72e7503b834ac90f7a676cf591a68d903d419 $
      __________________________________________________________
 
    Table of Contents
@@ -206,7 +206,12 @@ Marc Huber
 
      * alias =name{ ... }
        Defines an alias for the configuration directives inside
-       the curly brackets.
+       the curly brackets. Do not use the name of the alias inside
+       its own curly brackets after a token that the alias stores:
+       this gives a parse error. The alias stores a token from
+       another alias or from an included file. An empty alias
+       gives no token. The alias does not store the include and
+       regex-match-case directives, so they give no token.
      * debug =Level ...
        Level can be either a integer value or a sequence of
        debugging keywords, each of which may, optionally, start
