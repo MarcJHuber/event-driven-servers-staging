@@ -118,6 +118,9 @@ void h_rein(struct context *ctx, char *arg __attribute__((unused)))
 
     ctx->pst_valid = 0;
     ctx->mode = 's';
+    // the data connection settings of a new connection: no EPSV ALL, and the default data port
+    ctx->epsv_all = 0;
+    ctx->sa_d_remote = ctx->sa_c_remote;
 
     ctx->md_method_hash = ctx->md_method_checksum = md_method_find(md_methods, "SHA-1");
     if (!ctx->md_method_hash)
@@ -129,6 +132,9 @@ void h_rein(struct context *ctx, char *arg __attribute__((unused)))
     if (!ctx->ssl_c || ctx->use_tls_c) {	/* no TLS or implicit TLS via port */
 	if (!ctx->ssl_c) {	// after CCC: no data protection, as after desslify()
 	    data_protection_set(ctx, 0);
+	    ctx->protected_buffer_size = -1;
+	} else {		// implicit TLS: the data protection of the connection start
+	    data_protection_set(ctx, 1);
 	    ctx->protected_buffer_size = -1;
 	}
 	print_banner(ctx);
