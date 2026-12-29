@@ -1353,7 +1353,7 @@ class TokenAfterAnInclude(RealmBody):
                            **{"a.cfg": "rewrite /abc/ xyz\n", "b.cfg": "rewrite /def/ uvw\n"})
 
     def test_many_empty_files(self):
-        # a loop, not a recursion: each empty file of a glob, and each include after an include, took a stack frame
+        # sym_get() reads the next file in a loop: main took a stack frame for each include in a row
         for name, text in (("a glob of 5000 empty files", '\tinclude = "%s/e-*.cfg"\n'),
                            ("5000 includes of an empty file", '\tinclude = "%s/e-0000.cfg"\n' * 5000)):
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
