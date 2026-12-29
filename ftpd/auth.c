@@ -253,8 +253,9 @@ static void auth_mavis_sync(struct context *ctx, av_ctx * avc)
     strcpy(ctx->home, ctx->cwd);
     ctx->homelen = ctx->cwdlen;
 
+    // a home equal to the root has no part below it: hd would point after the end of cwd
     hd = ctx->cwd + ctx->rootlen + 1;
-    if (*hd && chdir(hd)) {
+    if (ctx->cwdlen > ctx->rootlen && *hd && chdir(hd)) {
 	logerr("chdir: %s (%s)", hd, ctx->user);
 	reply(ctx, MSG_550_No_access_to_homedir);
 	ctx->state = ST_conn;
