@@ -1970,8 +1970,8 @@ void eap_radius_request(tac_session *session)
 	    }
 	    return;
 	case EAP_TYPE_NAK:
-	    if ((!r->eap_tls || !eap_nak_proposes(&parsed, EAP_TYPE_TLS)) &&
-		(r->eap_md5_ok != TRISTATE_YES || !eap_nak_proposes(&parsed, EAP_TYPE_MD5))) {
+	    if (!((r->eap_tls && (r->eap_tls_ok == TRISTATE_YES) && eap_nak_proposes(&parsed, EAP_TYPE_TLS)) ||
+		 ((r->eap_md5_ok == TRISTATE_YES) && eap_nak_proposes(&parsed, EAP_TYPE_MD5)))) {
 		eap_send_failure(session, NULL, identifier);
 		return;
 	    }
@@ -1988,7 +1988,7 @@ void eap_radius_request(tac_session *session)
 		es->first_type = EAP_TYPE_TLS;
 		eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 0);
 		return;
-	    } else if (r->eap_md5_ok == TRISTATE_YES) {
+	    } else if (r->eap_md5_ok == TRISTATE_YES && eap_nak_proposes(&parsed, EAP_TYPE_MD5)) {
 		es->first_type = EAP_TYPE_IDENTITY;	// eap_resend_first() answers a retransmission
 		es->flags |= EAP_F_IDENTITY_REQUESTED;
 		eap_send_request(session, es, EAP_TYPE_IDENTITY, 0, NULL, 0, 0);
@@ -2144,7 +2144,7 @@ void eap_radius_request(tac_session *session)
 	    /* Cache the TLS Start under the Identity identifier: a lost
 	       Access-Challenge is retransmitted by the NAS with the same
 	       State and identifier, and must get the cached Start. */
-	    if (r->eap_tls && r->eap_tls_ok == TRISTATE_YES) {
+	    if (r->eap_tls && (r->eap_tls_ok == TRISTATE_YES)) {
 		eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 1);
 	    } else if (r->eap_md5_ok == TRISTATE_YES) {
 		eap_send_md5_challenge(session, es, 1);
