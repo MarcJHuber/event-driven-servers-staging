@@ -597,14 +597,14 @@ static int drain_wants(struct context_logfile *ctx)
     return !ctx->lf->flag_sync && ctx->fd > -1 && ctx->buf && !ctx->drain_errno;
 }
 
-// An earlier context of the same file still has bytes: the file lock of the process does not separate them.
-static int drain_file_busy(struct context_logfile *ctx)
+// An earlier context of the same file still has bytes (also after its write error): the file lock of the process does not separate them.
+static struct context_logfile *drain_file_busy(struct context_logfile *ctx)
 {
     if (!ctx->lf->flag_pipe)
 	for (struct context_logfile * o = live_first; o != ctx; o = o->live_next)
-	    if (!o->lf->flag_pipe && drain_wants(o) && o->drain_known && o->drain_dev == ctx->drain_dev && o->drain_ino == ctx->drain_ino)
-		return 1;
-    return 0;
+	    if (!o->lf->flag_pipe && o->buf && o->drain_known && o->drain_dev == ctx->drain_dev && o->drain_ino == ctx->drain_ino)
+		return o;
+    return NULL;
 }
 
 // The worker exits and its event loop does not run again: write the buffered asynchronous records now,
@@ -634,8 +634,12 @@ void logs_drain(void)
 		ctx->drain_ino = st.st_ino;
 		ctx->drain_known = 1;
 	    }
-	    if (drain_file_busy(ctx)) {
-		pending = 1;
+	    struct context_logfile *busy = drain_file_busy(ctx);
+	    if (busy) {
+		if (busy->drain_errno)	// its unfinished record stays at the end of the file: no write after it
+		    ctx->drain_errno = busy->drain_errno;
+		else
+		    pending = 1;
 		continue;
 	    }
 	    enum logwrite_result res = logwrite_some(ctx, ctx->fd, &deadline);
