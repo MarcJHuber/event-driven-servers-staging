@@ -142,7 +142,10 @@ STAT, STOR, STOU, SYST, TYPE, USER, XCUP, XCWD, XMKD, XPWD, XRMD
       </listitem>
       <listitem>
         <para><literal>SITE UMASK</literal> displays or changes the current
-        <emphasis role="bold">umask</emphasis>.</para>
+        <emphasis role="bold">umask</emphasis>. The change applies until the
+        end of the login. After <literal>REIN</literal>, the next login gets
+        the umask of its <emphasis role="bold">MAVIS</emphasis> answer or of
+        the configuration.</para>
       </listitem>
       <listitem>
         <para><literal>SITE CHECKMETHOD</literal> selects a checksum method

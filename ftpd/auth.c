@@ -152,6 +152,7 @@ void login_clear(struct context *ctx)
     Xfree(&ctx->quota_path);	// the quota of the next user comes from its own MAVIS answer
     ctx->quota_limit = 0;
     ctx->quota_ondisk = 0;
+    ctx->umask_set = 0;	// the next login gets the umask of its answer or of the configuration
     if (ctx->incoming) {
 	regfree(ctx->incoming);
 	free(ctx->incoming);
