@@ -32,8 +32,10 @@ import base64
 import functools
 import contextlib
 import ctypes
+import errno
 import glob
 import grp
+import hashlib
 import json
 import os
 import pwd
@@ -52,8 +54,8 @@ import unittest
 from unittest import mock
 
 from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, Syslog, concurrently, config, cpu_bound_connection,
-                     cpu_seconds, crypto, detect, features, needs_loopback_net, needs_syslog, prefix, run_in_pid_namespace,
-                     run_with_group_db, syslog_outside, tacacs)
+                     cpu_seconds, crypto, detect, features, needs_loopback_net, needs_syslog, prefix, run_in_namespace,
+                     run_in_pid_namespace, run_with_group_db, syslog_outside, tacacs)
 from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers, scratch_dir
 from test_radius import DICTIONARY, NAS, SECRET
 from test_radius_callcheck import CACHE_PERIOD, MAB_USER, TUNNEL_PRIVATE_GROUP_ID, mab, wait_until_expired
@@ -67,6 +69,17 @@ BACKEND = """
 
 # tee opens its files with the ids of the test: no id change, also for a test with a capability to change ids
 TEE_IDS = f"userid = {os.geteuid()} groupid = {os.getegid()}"
+
+
+def skip_without_hook_compiler(test):
+    """Before syslog_outside(): a skip in its namespace fails the outer test."""
+    from test_radius_udp_queue import c_compiler
+    if not c_compiler():
+        test.skipTest("no C compiler for the LD_PRELOAD hook")
+
+
+# set in the user and mount namespace of the test with two paths to one cache directory
+MOUNT_VIEWS = "TACTEST_MOUNT_VIEWS"
 
 
 def cache_entries(cache):
@@ -7350,9 +7363,9 @@ class TacinfoCacheUserTaint(DaemonTestCase):
             r = c.author("alice", ["service=shell", "cmd="], rem_addr=rem_addr)
         return r.status_name, r.args
 
-    def must_change(self, d, stub, rem_addr="127.0.0.1"):
+    def must_change(self, d, stub, rem_addr="127.0.0.1", listener=None):
         stub.set(users={"alice": {"password": "pw", "member": ["admins"], "mustchange": True}})
-        with d.connect() as c:
+        with d.connect(listener=listener) as c:
             self.assertEqual(c.pap("alice", "pw", rem_addr=rem_addr).status_name, "FAIL")
 
     def held_login(self, d, stub):
@@ -7498,7 +7511,7 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         self.assertEqual(self.snapshot(cache), files, "no cache write")
         with open(taint, "rb") as f:
             self.assertEqual(f.read(), generation)
-        self.assertEqual(glob.glob(taint[:-2] + "-*"), [], "a temporary file stays")
+        self.assertEqual(glob.glob(taint + "-*"), [], "a temporary file stays")
         os.unlink(hook.path(fault))
         for _ in range(2):
             self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=1"]))
@@ -7536,6 +7549,31 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         for path in others:
             with open(path) as f:
                 self.assertEqual(f.read(), "other\n", path)
+
+    @needs_syslog
+    def test_short_taint_file_write_is_logged(self):
+        """A short write of a taint file: the message of the module has no error text, as a short write sets no errno.
+
+        The message showed the error of an earlier call.
+        """
+        skip_without_hook_compiler(self)
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        cache = self.cache_dir()
+        hook = self.hook()
+        d = self.start(cache, hook=hook)
+        stub = Stub(d)
+        hook.arm("fail-write-cache")
+        self.must_change(d, stub)
+        taint = re.escape(cache) + "/[0-9a-f]{2}/[0-9a-f]{32}\\.t"
+        text = "module tacinfo_cache: can't write %s, no cache for its user in this process" % taint
+        pattern = re.compile((text + "[\\s\\x00]*\\Z").encode())
+        deadline = time.monotonic() + 5
+        while not any(pattern.search(m) for m in log.messages) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(any(pattern.search(m) for m in log.messages), (pattern, log.messages))
+        self.assertEqual(glob.glob(os.path.join(cache, "*", "*.t*")), [], "a taint file or a temporary file")
 
     @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
     def test_failed_taint_write_stays_in_its_process(self):
@@ -7655,6 +7693,109 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         stub.set(users=self.NEW)
         self.assertEqual(self.shell(d, "lab"), ["priv-lvl=1"], "the old answer in lab")
         self.failed(hook, "fail-rename-taint", cache, generation)
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_taint_file_that_no_realm_can_remove(self):
+        """Two realms with their own module share a directory: after a temporary taint file that the module of one realm
+        cannot remove, the module of the other realm makes no new temporary file in that subdirectory."""
+        cache = self.cache_dir()
+        hook = self.hook()
+        d = self.start_realms(cache, cache, hook)
+        stub = Stub(d)
+        self.must_change(d, stub)
+        hook.arm("fail-rename-taint")
+        hook.arm("fail-unlink-cache-tmp")
+        self.must_change(d, stub)
+        left = glob.glob(os.path.join(cache, "*", "*.t-*"))
+        self.assertEqual(len(left), 1, left)
+        # the module of lab writes the taint file that the module of the default realm could not write
+        stub.set(users=self.NEW)
+        self.assertEqual(self.shell(d, "lab"), ["priv-lvl=1"])
+        self.assertEqual(glob.glob(os.path.join(cache, "*", "*.t-*")), left)
+
+    def in_mount_namespace(self):
+        """Outside the namespace: run the test again in a user and mount namespace, and give True."""
+        if os.environ.get(MOUNT_VIEWS):
+            return False
+        skip_without_hook_compiler(self)
+        for tool in ("unshare", "mount", "umount"):
+            if not shutil.which(tool):
+                self.skipTest("no " + tool)
+        run_in_namespace(self, self.id(), {MOUNT_VIEWS: "1"}, None)
+        return True
+
+    @staticmethod
+    def taint_subdir(user):
+        """The subdirectory of the taint file of user (libmavis_tacinfo_cache.c taint_name())."""
+        return hashlib.md5(b"tacinfo_cache taint\0" + user.encode()).hexdigest()[:2]
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build, mount namespace")
+    def test_taint_file_that_one_mount_view_cannot_remove(self):
+        """Two realms see the directory through two paths, with another directory mounted at the taint subdirectory of
+        one path: a write of the other realm does not end the stop of the writes in the subdirectory of the first realm.
+
+        The module found a kept temporary file by the directory and the name of the subdirectory. Through the other path
+        the file was missing (ENOENT), the module forgot it, and the first realm made a new temporary file again.
+        """
+        if self.in_mount_namespace():
+            return
+        # the hook compares the resolved path of the directory descriptor
+        cache, view, other = (os.path.realpath(self.cache_dir()) for _ in range(3))
+        subprocess.run(["mount", "--bind", cache, view], check=True)
+        self.addCleanup(subprocess.run, ["umount", view], check=True)
+        hook = self.hook()
+        d = self.start_realms(cache, view, hook)
+        stub = Stub(d)
+        self.must_change(d, stub)
+        subdir = os.path.basename(os.path.dirname(self.taint_file(cache)))
+        # the lab realm sees another, empty directory at the taint subdirectory
+        subprocess.run(["mount", "--bind", other, os.path.join(view, subdir)], check=True)
+        self.addCleanup(subprocess.run, ["umount", os.path.join(view, subdir)], check=True)
+        for fault in ("fail-rename-taint", "fail-unlink-cache-tmp"):
+            with open(hook.path(fault), "w") as f:
+                f.write(cache)
+        self.must_change(d, stub)
+        left = glob.glob(os.path.join(cache, "*", "*.t-*"))
+        self.assertEqual(len(left), 1, left)
+        self.must_change(d, stub, listener="lab")
+        self.assertEqual(len(glob.glob(os.path.join(other, "*.t"))), 1, "the lab realm did not write its taint file")
+        self.must_change(d, stub)
+        self.assertEqual(glob.glob(os.path.join(cache, "*", "*.t-*")), left)
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build, mount namespace")
+    def test_taint_subdirectory_with_two_names(self):
+        """The lab realm sees the taint subdirectory of alice under the name of the taint subdirectory of another user:
+        a write of the lab realm removes the temporary file that the default realm could not remove.
+
+        The module kept the name with the subdirectory of the failed write. Under the other name, that path was
+        missing (ENOENT): the module forgot the file, and the default realm made a second temporary file.
+        """
+        if self.in_mount_namespace():
+            return
+        user = next(u for u in ("bob", "carol", "dave") if self.taint_subdir(u) != self.taint_subdir("alice"))
+        cache, view = os.path.realpath(self.cache_dir()), os.path.realpath(self.cache_dir())
+        hook = self.hook()
+        d = self.start_realms(cache, view, hook)
+        stub = Stub(d)
+        self.must_change(d, stub)
+        subdir = os.path.join(cache, self.taint_subdir("alice"))
+        self.assertEqual(os.path.dirname(self.taint_file(cache)), subdir)
+        mount = os.path.join(view, self.taint_subdir(user))
+        os.mkdir(mount, 0o700)
+        subprocess.run(["mount", "--bind", subdir, mount], check=True)
+        self.addCleanup(subprocess.run, ["umount", mount], check=True)
+        # only the default realm cannot rename or remove its temporary taint files
+        for fault in ("fail-rename-taint", "fail-unlink-cache-tmp"):
+            with open(hook.path(fault), "w") as f:
+                f.write(cache)
+        self.must_change(d, stub)
+        (left,) = glob.glob(os.path.join(subdir, "*.t-*"))
+        stub.set(users={user: {"password": "pw", "member": ["admins"], "mustchange": True}})
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.pap(user, "pw").status_name, "FAIL")
+        self.assertFalse(os.path.exists(left), "the lab realm did not remove the temporary file")
+        self.must_change(d, stub)
+        self.assertEqual(len(glob.glob(os.path.join(subdir, "*.t-*"))), 1)
 
     def test_answer_after_the_mark_is_kept(self):
         """A request that starts after the removal gets its answer kept."""
@@ -8041,9 +8182,9 @@ class CacheDirectory(DaemonTestCase):
     # the probe files of test_probe_file_in_a_directory_that_the_daemon_cannot_write_to() cover the pids below
     PROBE_PIDS = 4096
 
-    def login(self, module, directory, name, kept=True, daemon=None):
+    def login(self, module, directory, name, kept=True, daemon=None, hook=None):
         """A login that module writes to directory (kept), or one that it does not write; gives the daemon."""
-        d = daemon or self.start_daemon('\tmavis module = %s { directory = "%s" }\n' % (module, directory)
+        d = daemon or (hook or self).start_daemon('\tmavis module = %s { directory = "%s" }\n' % (module, directory)
                                         + Stub.module(childs=(1, 1)) + BACKEND + PERMIT, name=name)
         stub = Stub(d)
         if not daemon:
@@ -8106,22 +8247,22 @@ class CacheDirectory(DaemonTestCase):
                     self.login(module, os.path.join(link, last), module)
                     self.assertEqual(self.files(target), [])
 
-    def cache_daemon(self, module, directory, name):
+    def cache_daemon(self, module, directory, name, hook=None):
         """A daemon with module and directory, and its stub: alice is in the group admins."""
         limit = "blacklist count = 2" if module == "tacauth_limit" else ""
-        d = self.start_daemon('\tmavis module = %s { directory = "%s" %s }\n' % (module, directory, limit)
-                              + Stub.module(childs=(1, 1)) + BACKEND + SHELL_BY_GROUP, name=name)
+        d = (hook or self).start_daemon('\tmavis module = %s { directory = "%s" %s }\n' % (module, directory, limit)
+                                        + Stub.module(childs=(1, 1)) + BACKEND + SHELL_BY_GROUP, name=name)
         stub = Stub(d)
         stub.set(users={"alice": {"password": "pw", "member": ["admins"]}})
         return d, stub
 
-    def cached(self, module, name):
+    def cached(self, module, name, hook=None):
         """A daemon with module, after the request that writes one file; gives the daemon, the stub, the directory,
         the path of the file relative to the directory, and the data of a file that changes the next answer."""
         top = self.directory(name)
         directory = os.path.join(top, "cache")
         os.mkdir(directory, 0o700)
-        d, stub = self.cache_daemon(module, directory, name)
+        d, stub = self.cache_daemon(module, directory, name, hook)
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "pw" if module == "tacinfo_cache" else "wrong").status_name,
                              "PASS" if module == "tacinfo_cache" else "FAIL")
@@ -8231,15 +8372,19 @@ class CacheDirectory(DaemonTestCase):
                     with open(path, "rb") as f:
                         self.assertEqual(f.read(), other)
 
-    @unittest.skipUnless(LINUX, "the name of the temporary file has the pid of the worker")
-    def test_file_with_the_temporary_name_is_not_used(self):
-        """A file that is already there keeps its mode: the module makes a new temporary file."""
+    @unittest.skipUnless(LINUX, "/proc")
+    def test_file_with_the_old_temporary_name_is_kept(self):
+        """A file at the old temporary name "<cache file>-<pid of the worker>" stays; the module writes its own file.
+
+        The temporary name of a cache file write ended in the process ID. A process with the same ID in another PID
+        namespace and the same cache directory has its temporary file at this name. The module removed it.
+        """
         for module in self.MODULES:
             with self.subTest(module=module):
                 d, stub, directory, name, _ = self.cached(module, module + "-tmp")
                 path = os.path.join(directory, name)
-                for pid in d.workers():
-                    tmp = "%s-%s" % (path, struct.pack("=i", pid).hex())
+                others = ["%s-%s" % (path, struct.pack("=i", pid).hex()) for pid in d.workers()]
+                for tmp in others:
                     with open(tmp, "wb") as f:
                         f.write(b"count = 0\n" + b"x" * 100)
                     os.chmod(tmp, 0o666)
@@ -8260,6 +8405,245 @@ class CacheDirectory(DaemonTestCase):
                         # the second failed login reached "blacklist count = 2"
                         self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
                 self.assertEqual([e["type"] for e in stub.requests()[before:]], ["AUTH"])
+                for tmp in others:
+                    with open(tmp, "rb") as f:
+                        self.assertEqual(f.read(), b"count = 0\n" + b"x" * 100, tmp)
+
+    def hook(self):
+        """tactest/spawnd_hook.c in the daemon: "pause-rename-cache" holds a cache file write before its rename,
+        "fail-entropy" fails each random value."""
+        from test_radius_udp_queue import SpawndHook
+        return SpawndHook(self)
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_temporary_file_of_another_process_is_not_renamed(self):
+        """A process with the same pid writes the same cache file while the module holds its write before the rename.
+
+        The other process, in another PID namespace with the same cache directory, removes the file at the old
+        temporary name "<cache file>-<pid>" and makes its own there. The module renamed this file of the other
+        process into place: tacinfo_cache gave the profile of the other answer, and tacauth_limit read an empty
+        file as no failed login, so the login after the limit went to the backend.
+        """
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                hook = self.hook()
+                d, stub, directory, name, other = self.cached(module, module + "-pause", hook)
+                path = os.path.join(directory, name)
+                if module == "tacinfo_cache":
+                    # the next request needs the second write
+                    os.unlink(path)
+                else:
+                    # the other process has made its file, but has not written it yet
+                    other = b""
+                hook.arm("pause-rename-cache")
+                c = self.connect(d)
+                s = c.session()
+                s.send(tacacs.Packet.authen_start(user="alice", data="pw" if module == "tacinfo_cache" else "wrong",
+                                                  authen_type=tacacs.AUTHEN_TYPE_PAP, version=tacacs.VERSION_ONE))
+                hook.wait(True, timeout=10)
+                with open(hook.path("paused")) as f:
+                    pid, held = f.read().split()
+                self.assertEqual(held, name)
+                tmp = "%s-%s" % (path, struct.pack("=i", int(pid)).hex())
+                # the steps of the other process: remove a file at its temporary name, then make its own
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+                fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.write(fd, other)
+                os.close(fd)
+                hook.go()
+                self.assertEqual(tacacs.AuthenReply(s.recv()).status_name,
+                                 "PASS" if module == "tacinfo_cache" else "FAIL")
+                c.close()
+                before = stub.count()
+                with d.connect() as c:
+                    if module == "tacinfo_cache":
+                        r = c.author("alice", ["service=shell", "cmd="])
+                        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]),
+                                         "the answer of the other process")
+                    else:
+                        self.assertEqual(c.pap("alice", "pw").status_name, "FAIL", "the count of the other process")
+                self.assertEqual(stub.requests()[before:], [])
+                with open(tmp, "rb") as f:
+                    self.assertEqual(f.read(), other, "the file of the other process changed")
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_probe_file_that_the_module_cannot_remove(self):
+        """The module can make a file in the directory, but not remove it: the module is off, the login works.
+
+        Each failed write would keep its temporary file with a new random name.
+        """
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                hook = self.hook()
+                hook.arm("fail-unlink-probe")
+                directory = self.directory("cache-unlink")
+                # a login that the module writes when it is on
+                self.login(module, directory, module, hook=hook)
+                files = self.files(directory)
+                self.assertTrue(files, "no probe file")
+                self.assertEqual([f for f in files if os.path.dirname(f) != directory], [], "a cache file")
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_temporary_file_that_the_module_cannot_remove(self):
+        """The rename and the removal of a temporary file fail, as in a subdirectory with the append-only attribute:
+        the module makes no other temporary file there until the removal works again.
+
+        The module made a temporary file with a new random name for each write, and kept each of them.
+        """
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                hook = self.hook()
+                d, stub, directory, name, _ = self.cached(module, module + "-left", hook)
+                path = os.path.join(directory, name)
+                if module == "tacinfo_cache":
+                    # each login writes the file again
+                    os.unlink(path)
+                hook.arm("fail-rename-cache")
+                hook.arm("fail-unlink-cache-tmp")
+                before = stub.count()
+                for _ in range(3):
+                    with d.connect() as c:
+                        self.assertEqual(c.pap("alice", "pw" if module == "tacinfo_cache" else "wrong").status_name,
+                                         "PASS" if module == "tacinfo_cache" else "FAIL")
+                self.assertEqual(stub.count() - before, 3)
+                left = [f for f in self.files(directory) if f != path]
+                self.assertEqual(len(left), 1, left)
+                os.unlink(hook.path("fail-unlink-cache-tmp"))
+                os.unlink(hook.path("fail-rename-cache"))
+                with d.connect() as c:
+                    self.assertEqual(c.pap("alice", "pw" if module == "tacinfo_cache" else "wrong").status_name,
+                                     "PASS" if module == "tacinfo_cache" else "FAIL")
+                self.assertEqual(self.files(directory), [path])
+                if module == "tacauth_limit":
+                    with open(path, "rb") as f:
+                        self.assertTrue(f.read().startswith(b"count = 2\n"), "the write after the removal did not count")
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_failed_write_keeps_no_temporary_file(self):
+        """The write, the close or the rename of a cache file fails: the module removes its temporary file, the old
+        file stays.
+
+        tacinfo_cache did not check the rename, and tacauth_limit did not check the write, the close or the rename:
+        the temporary file of each failed write stayed in the directory, and tacauth_limit renamed a short file or a
+        file after a failed close into place.
+        """
+        faults = ("fail-rename-cache", "fail-write-cache", "fail-close-cache")
+        for module, fault in [(m, f) for m in self.MODULES for f in faults]:
+            with self.subTest(module=module, fault=fault):
+                hook = self.hook()
+                d, stub, directory, name, _ = self.cached(module, "%s-%s" % (module, fault), hook)
+                path = os.path.join(directory, name)
+                with open(path, "rb") as f:
+                    data = f.read()
+                if module == "tacinfo_cache":
+                    os.unlink(path)
+                hook.arm(fault)
+                with d.connect() as c:
+                    self.assertEqual(c.pap("alice", "pw" if module == "tacinfo_cache" else "wrong").status_name,
+                                     "PASS" if module == "tacinfo_cache" else "FAIL")
+                if fault == "fail-rename-cache":
+                    self.assertTrue(os.path.exists(hook.path("rename-failed")), "the fault did not happen")
+                self.assertEqual(self.files(directory), [] if module == "tacinfo_cache" else [path])
+                if module == "tacauth_limit":
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), data)
+                os.unlink(hook.path(fault))
+                with d.connect() as c:
+                    self.assertEqual(c.pap("alice", "pw" if module == "tacinfo_cache" else "wrong").status_name,
+                                     "PASS" if module == "tacinfo_cache" else "FAIL")
+                self.assertEqual(self.files(directory), [path])
+                if module == "tacauth_limit":
+                    with open(path, "rb") as f:
+                        self.assertTrue(f.read().startswith(b"count = 2\n"), "the next write did not count")
+
+    @needs_syslog
+    def test_failed_write_is_logged(self):
+        """A short write, a failed close, a failed rename and no random bytes for a cache file write give a message
+        with their cause.
+
+        A short write sets no errno: the message showed the error of an earlier call.
+        """
+        skip_without_hook_compiler(self)
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        for module in self.MODULES:
+            for fault in ("fail-write-cache", "fail-close-cache", "fail-rename-cache", "fail-entropy"):
+                with self.subTest(module=module, fault=fault):
+                    hook = self.hook()
+                    d, _, directory, name, _ = self.cached(module, "%s-%s-log" % (module, fault), hook)
+                    if module == "tacinfo_cache":
+                        os.unlink(os.path.join(directory, name))
+                    tmp = re.escape(os.path.join(directory, name)) + "-[0-9a-f]{32}"
+                    # the short write: no error text, as it sets no errno
+                    text = {"fail-write-cache": r"can't write %s: \d+ of \d+ bytes written[\s\x00]*\Z" % tmp,
+                            "fail-close-cache": "can't write %s: %s" % (tmp, re.escape(os.strerror(errno.EIO))),
+                            "fail-rename-cache": "can't rename %s to %s: " % (tmp, re.escape(name)),
+                            "fail-entropy": "no random bytes for a temporary file name in %s: " % re.escape(directory)
+                            }[fault]
+                    pattern = re.compile(("module %s: %s" % (module, text)).encode())
+                    hook.arm(fault)
+                    with d.connect() as c:
+                        if (module, fault) == ("tacinfo_cache", "fail-entropy"):
+                            # a successful login takes a random salt for the password cache
+                            self.assertEqual(c.author("alice", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+                        else:
+                            self.assertEqual(c.pap("alice", "pw" if module == "tacinfo_cache" else "wrong").status_name,
+                                             "PASS" if module == "tacinfo_cache" else "FAIL")
+                    deadline = time.monotonic() + 5
+                    while not any(pattern.search(m) for m in log.messages) and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue(any(pattern.search(m) for m in log.messages), (pattern, log.messages))
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_no_random_bytes_for_the_temporary_name(self):
+        """Without random bytes for a temporary name, the module does not write the file; the worker continues.
+
+        tacauth_limit does not count the failed login. A later write, with random bytes, is successful.
+        """
+        for module in self.MODULES:
+            with self.subTest(module=module):
+                hook = self.hook()
+                d, stub, directory, name, _ = self.cached(module, module + "-entropy", hook)
+                path = os.path.join(directory, name)
+                workers = d.workers()
+                if module == "tacinfo_cache":
+                    os.unlink(path)
+                hook.arm("fail-entropy")
+                with d.connect() as c:
+                    # tacinfo_cache: an INFO request; a successful login takes a random salt for the password cache
+                    if module == "tacinfo_cache":
+                        r = c.author("alice", ["service=shell", "cmd="])
+                        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]))
+                    else:
+                        self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+                self.assertTrue(os.path.exists(hook.path("entropy-failed")), "the fault did not happen")
+                if module == "tacinfo_cache":
+                    self.assertEqual(self.files(directory), [], "a cache file without random bytes")
+                else:
+                    with open(path, "rb") as f:
+                        self.assertTrue(f.read().startswith(b"count = 1\n"), "a count without random bytes")
+                os.unlink(hook.path("fail-entropy"))
+                self.assertEqual(d.workers(), workers, "the worker stopped")
+                before = stub.count()
+                with d.connect() as c:
+                    if module == "tacinfo_cache":
+                        r = c.author("alice", ["service=shell", "cmd="])
+                        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]))
+                    else:
+                        # the second counted failed login reaches "blacklist count = 2"
+                        self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+                with d.connect() as c:
+                    if module == "tacinfo_cache":
+                        # the answer of the INFO request is in the cache now
+                        r = c.author("alice", ["service=shell", "cmd="])
+                        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]))
+                    else:
+                        self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
+                self.assertEqual([e["type"] for e in stub.requests()[before:]],
+                                 ["INFO"] if module == "tacinfo_cache" else ["AUTH"])
+                self.assertEqual(d.workers(), workers, "the worker stopped")
 
     def test_directory_of_the_daemon_user_is_used(self):
         for module in self.MODULES:

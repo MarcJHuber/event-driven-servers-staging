@@ -13,11 +13,24 @@
  *   full-write-udp: while it exists, write() on a UDP socket fails with EAGAIN, as on a full socket (the DTLS records
  *       of a worker); the hook writes the pid of the process and the CLOCK_MONOTONIC time of the first such write
  *       to "full-written-udp"
+ *   fail-write-cache: while it exists, write() to the temporary file of a cache or taint file write
+ *       ("xx/<hash>[.t]-<32 or 8 hex digits>") writes only half of the data, as on a full file system
+ *   fail-close-cache: while it exists, close() of the temporary file of a cache or taint file write closes the file
+ *       and then fails with EIO, as after a failed write-back on NFS
  *   monotonic-offset: while it exists, clock_gettime(CLOCK_MONOTONIC) adds the seconds in it (the DTLS cookie key)
  *   fail-sendto-N: each sendto() to IP port N fails with EACCES and creates "sendto-failed"
  *   fail-rename-taint: while it exists, renameat() to a name that ends in ".t" (a tacinfo_cache taint file) fails with
  *       ENOSPC; if the file holds a directory path, only for a directory descriptor of that path; the hook writes the
  *       pid to "rename-failed"
+ *   pause-rename-cache: the next renameat() to a cache file name "xx/<32 hex digits>" waits as above; "paused" has
+ *       the pid and the new name
+ *   fail-rename-cache: while it exists, renameat() to a cache file name fails with ENOSPC; the hook writes the pid and
+ *       the new name to "rename-failed"
+ *   fail-unlink-probe: while it exists, unlinkat() of a name of 32 characters without "/" (the write probe of a
+ *       cache module) fails with EPERM, as in a directory with the append-only attribute
+ *   fail-unlink-cache-tmp: while it exists, unlinkat() of the temporary file of a cache or taint file write
+ *       ("xx/<hash>[.t]-<32 hex digits>") fails with EPERM, as in a subdirectory with the append-only attribute; if
+ *       the file holds a directory path, only for a directory descriptor of that path
  *   fail-entropy: while it exists, getentropy() fails with ENOSYS (no getrandom() in the kernel) and open() of
  *       /dev/urandom fails with ENOENT (no /dev, as in a chroot); the hook writes the pid to "entropy-failed"
  *   fail-setegid: while it exists, setegid() fails with EIO (not a missing permission: mavis_ids_switch() refuses);
@@ -75,18 +88,23 @@ static int create(const char *dir, const char *name, const char *text, int keep)
     return published;
 }
 
-static void hold(const char *dir, int fd)
+static void hold_text(const char *dir, const char *text)
 {
-    struct stat st = { 0 };
-    char text[64];
-    fstat(fd, &st);
-    snprintf(text, sizeof(text), "%lu\n", (unsigned long) st.st_ino);
     if (!create(dir, "paused", text, 0))	// the test waits for "paused" before it sends "go"
 	return;
     struct timespec ms = {.tv_nsec = 1000000 };
     for (int i = 0; i < 60000 && !take(dir, "go"); i++)
 	nanosleep(&ms, NULL);
     take(dir, "paused");
+}
+
+static void hold(const char *dir, int fd)
+{
+    struct stat st = { 0 };
+    char text[64];
+    fstat(fd, &st);
+    snprintf(text, sizeof(text), "%lu\n", (unsigned long) st.st_ino);
+    hold_text(dir, text);
 }
 
 static int family(int fd)
@@ -165,15 +183,18 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 
 // write() runs in signal handlers (catchterm() of spawnd): resolve and format before, and keep that path async-signal-safe
 static ssize_t (*real_write)(int, const void *, size_t);
-static char write_dir[4000], offset_path[4096];
+static int (*real_close)(int);
+static char write_dir[4000], offset_path[4096], close_path[4096];
 
 __attribute__((constructor)) static void write_hook_init(void)
 {
     real_write = (ssize_t (*)(int, const void *, size_t)) dlsym(RTLD_NEXT, "write");
+    real_close = (int (*)(int)) dlsym(RTLD_NEXT, "close");
     const char *dir = getenv("TACTEST_SPAWND_HOOK");
     if (dir && strlen(dir) < sizeof(write_dir)) {
 	strcpy(write_dir, dir);
 	snprintf(offset_path, sizeof(offset_path), "%s/monotonic-offset", dir);
+	snprintf(close_path, sizeof(close_path), "%s/fail-close-cache", dir);
     }
 }
 
@@ -185,6 +206,30 @@ static int udp_socket(int fd)
 	return 0;
     len = sizeof(protocol);
     return !getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &len) && protocol == IPPROTO_UDP;
+}
+
+// fd is a temporary file "xx/<32 hex digits>[.t]-<32 or 8 hex digits>" of a cache or taint file write
+// (8: the old pid name); async-signal-safe
+static int cache_tmp_file(int fd)
+{
+    char fd_path[32] = "/proc/self/fd/", digits[16], name[4096];
+    int n = 0;
+    do
+	digits[n++] = (char) ('0' + fd % 10);
+    while ((fd /= 10) && n < (int) sizeof(digits));
+    size_t len = strlen(fd_path);
+    while (n)
+	fd_path[len++] = digits[--n];
+    fd_path[len] = 0;
+    ssize_t l = readlink(fd_path, name, sizeof(name) - 1);
+    if (l < 0)
+	return 0;
+    name[l] = 0;
+    const char *hex = "0123456789abcdef", *dash = strrchr(name, '-'), *slash = strrchr(name, '/');
+    size_t suffix = dash ? strlen(dash + 1) : 0;
+    return dash && slash && slash - name >= 3 && slash[-3] == '/' && strspn(slash + 1, hex) == 32
+	&& (dash - slash == 33 || (dash - slash == 35 && !strncmp(slash + 33, ".t", 2)))
+	&& (suffix == 32 || suffix == 8) && strspn(dash + 1, hex) == suffix;
 }
 
 ssize_t write(int fd, const void *buf, size_t len)
@@ -212,8 +257,25 @@ ssize_t write(int fd, const void *buf, size_t len)
 	    errno = EAGAIN;
 	    return -1;
 	}
+	strcpy(path, write_dir);
+	strcat(path, "/fail-write-cache");
+	if (len > 1 && !access(path, F_OK) && cache_tmp_file(fd))
+	    return real_write(fd, buf, len / 2);
     }
     return real_write(fd, buf, len);
+}
+
+// also in signal handlers: async-signal-safe as write() above
+int close(int fd)
+{
+    if (!real_close)		// a close before the constructor ran
+	return (int) syscall(SYS_close, fd);
+    if (*close_path && !access(close_path, F_OK) && cache_tmp_file(fd)) {
+	real_close(fd);
+	errno = EIO;
+	return -1;
+    }
+    return real_close(fd);
 }
 
 // Raw system calls only: write() above calls it in signal handlers, and the allocator of ASan calls it (no dlsym())
@@ -274,18 +336,25 @@ static int armed(const char *name, char *text, size_t size)
     return 1;
 }
 
+// 1 if only is empty or the path of the directory descriptor fd
+static int only_dir(int fd, const char *only)
+{
+    char fd_path[64], dir[4096];
+    snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(fd_path, dir, sizeof(dir) - 1);
+    dir[n > 0 ? n : 0] = 0;
+    return !*only || !strcmp(only, dir);
+}
+
 int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath)
 {
     static int (*real)(int, const char *, int, const char *);
     if (!real)
 	real = (int (*)(int, const char *, int, const char *)) dlsym(RTLD_NEXT, "renameat");
     size_t len = strlen(newpath);
-    char only[4096], fd_path[64], dir[4096];
+    char only[4096];
     if (len > 2 && !strcmp(newpath + len - 2, ".t") && armed("fail-rename-taint", only, sizeof(only))) {
-	snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", newdirfd);
-	ssize_t n = readlink(fd_path, dir, sizeof(dir) - 1);
-	dir[n > 0 ? n : 0] = 0;
-	if (!*only || !strcmp(only, dir)) {
+	if (only_dir(newdirfd, only)) {
 	    char pid[32];
 	    snprintf(pid, sizeof(pid), "%d", (int) getpid());
 	    create(getenv("TACTEST_SPAWND_HOOK"), "rename-failed", pid, 1);
@@ -293,7 +362,46 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpat
 	    return -1;
 	}
     }
+    // a cache file name "xx/<32 hex digits>" of tacinfo_cache or tacauth_limit
+    if (len == 35 && newpath[2] == '/' && getenv("TACTEST_SPAWND_HOOK")) {
+	char text[64];
+	snprintf(text, sizeof(text), "%d %s\n", (int) getpid(), newpath);
+	if (take(getenv("TACTEST_SPAWND_HOOK"), "pause-rename-cache"))
+	    hold_text(getenv("TACTEST_SPAWND_HOOK"), text);
+	if (armed("fail-rename-cache", NULL, 0)) {
+	    create(getenv("TACTEST_SPAWND_HOOK"), "rename-failed", text, 1);
+	    errno = ENOSPC;
+	    return -1;
+	}
+    }
     return real(olddirfd, oldpath, newdirfd, newpath);
+}
+
+// path is the temporary file "xx/<32 hex digits>[.t]-<32 hex digits>" of a cache or taint file write
+static int cache_tmp_name(const char *path)
+{
+    const char *hex = "0123456789abcdef";
+    if (strlen(path) < 35 || strspn(path, hex) != 2 || path[2] != '/' || strspn(path + 3, hex) != 32)
+	return 0;
+    const char *rest = path + 35;
+    if (!strncmp(rest, ".t", 2))
+	rest += 2;
+    return rest[0] == '-' && strlen(rest + 1) == 32 && strspn(rest + 1, hex) == 32;
+}
+
+// the write probe of a cache module: "<32 hex digits>" in the cache directory
+int unlinkat(int dirfd, const char *path, int flags)
+{
+    static int (*real)(int, const char *, int);
+    if (!real)
+	real = (int (*)(int, const char *, int)) dlsym(RTLD_NEXT, "unlinkat");
+    char only[4096];
+    if ((strlen(path) == 32 && !strchr(path, '/') && armed("fail-unlink-probe", NULL, 0))
+	|| (cache_tmp_name(path) && armed("fail-unlink-cache-tmp", only, sizeof(only)) && only_dir(dirfd, only))) {
+	errno = EPERM;
+	return -1;
+    }
+    return real(dirfd, path, flags);
 }
 
 static int no_entropy(void)

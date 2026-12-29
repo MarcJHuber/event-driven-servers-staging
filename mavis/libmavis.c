@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include "misc/io.h"
 #include "misc/io_sched.h"
 #include "misc/memops.h"
 #include "misc/mymd5.h"
@@ -867,6 +868,118 @@ int mavis_private_file(char *module, char *dir, int at, char *path, char **msg)
 {
     // no other user can change the checked subdirectory: at is private
     return mavis_private_subdir(module, dir, at, path, 0, msg) ? -1 : private_openat(module, dir, at, path, O_RDONLY, msg);
+}
+
+// "<path>-<32 random hex digits>" (an empty path: without "<path>-") below at, made with O_EXCL: no other process has the name
+static int private_tmp_open(char *module, char *dir, int at, char *path, char *tmp, size_t size, char **msg)
+{
+    u_char r[16];
+    if (random_bytes(r, sizeof(r))) {
+	private_msg(msg, errno, "module %s: no random bytes for a temporary file name in %s", module, dir);
+	return -1;
+    }
+    size_t len = strlen(path);
+    if (len + 2 + 2 * sizeof(r) > size) {
+	private_msg(msg, 0, "module %s: file name %s/%s is too long", module, dir, path);
+	return -1;
+    }
+    memcpy(tmp, path, len);
+    if (len)
+	tmp[len++] = '-';
+    for (size_t i = 0; i < sizeof(r); i++) {
+	tmp[len++] = "0123456789abcdef"[r[i] >> 4];
+	tmp[len++] = "0123456789abcdef"[r[i] & 15];
+    }
+    tmp[len] = 0;
+    int fd = openat(at, tmp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    if (fd < 0)
+	private_msg(msg, errno, "module %s: can't write to directory %s", module, dir);
+    return fd;
+}
+
+int mavis_private_probe(char *module, char *dir, int at, char **msg)
+{
+    char tmp[64];
+    int fd = private_tmp_open(module, dir, at, "", tmp, sizeof(tmp), msg);
+    if (fd < 0)
+	return -1;
+    close(fd);
+    // a directory where the module cannot remove its files would keep each failed temporary file
+    if (unlinkat(at, tmp, 0)) {
+	private_msg(msg, errno, "module %s: can't remove %s/%s", module, dir, tmp);
+	return -1;
+    }
+    return 0;
+}
+
+// a temporary file that mavis_private_write() could not remove; for all modules of the process (realms can share a directory)
+struct private_left {
+    struct private_left *next;
+    dev_t dev;			// of the subdirectory
+    ino_t ino;
+    char name[128];		// "<file>-<random>", without the subdirectory: the subdirectory can have more than one name
+};
+static struct private_left *private_left = NULL;
+
+int mavis_private_write(char *module, char *dir, int at, char *path, char *buf, size_t len, char **msg)
+{
+    char tmp[128];
+    // the subdirectory itself: another path to the directory can have another file system mounted at the subdirectory
+    char subdir[3] = { path[0], path[1], 0 };
+    struct stat st;
+    if (fstatat(at, subdir, &st, AT_SYMLINK_NOFOLLOW)) {
+	private_msg(msg, errno, "module %s: can't use directory %s/%s", module, dir, subdir);
+	return -1;
+    }
+    // in a subdirectory where a removal failed (for example append-only), each write would keep one more file
+    struct private_left **l = &private_left;
+    while (*l && ((*l)->dev != st.st_dev || (*l)->ino != st.st_ino))
+	l = &(*l)->next;
+    if (*l) {
+	char left[3 + sizeof((*l)->name)];
+	snprintf(left, sizeof(left), "%s/%s", subdir, (*l)->name);
+	if (unlinkat(at, left, 0) && errno != ENOENT) {
+	    private_msg(msg, errno, "module %s: can't remove %s/%s, no write in its subdirectory", module, dir, left);
+	    return -1;
+	}
+	struct private_left *removed = *l;
+	*l = removed->next;
+	free(removed);
+    }
+    int fd = private_tmp_open(module, dir, at, path, tmp, sizeof(tmp), msg);
+    if (fd < 0)
+	return -1;
+    ssize_t n = Write(fd, buf, len);
+    if ((size_t) n != len) {
+	if (n < 0)
+	    private_msg(msg, errno, "module %s: can't write %s/%s", module, dir, tmp);
+	else			// no errno: the cause comes with the next write
+	    private_msg(msg, 0, "module %s: can't write %s/%s: %zd of %zu bytes written", module, dir, tmp, n, len);
+	close(fd);
+    } else if (close(fd))
+	private_msg(msg, errno, "module %s: can't write %s/%s", module, dir, tmp);
+    else if (renameat(at, tmp, at, path))
+	private_msg(msg, errno, "module %s: can't rename %s/%s to %s", module, dir, tmp, path);
+    else
+	return 0;
+    if (unlinkat(at, tmp, 0)) {
+	// the message keeps the cause of the failed write
+	int e = errno;
+	char *cause = *msg;
+	*msg = NULL;
+	private_msg(msg, e, "%s; module %s: can't remove %s/%s", cause, module, dir, tmp);
+	free(cause);
+	// not Xcalloc(): its logerr() would run with the ids of the module user
+	struct private_left *new = calloc(1, sizeof(struct private_left));
+	if (!new)
+	    exit(EX_OSERR);
+	new->dev = st.st_dev;
+	new->ino = st.st_ino;
+	strcpy(new->name, tmp + 3);
+	new->next = private_left;
+	private_left = new;
+    }
+    return -1;
 }
 
 int mavis_check_version(char *version, char *token_version)

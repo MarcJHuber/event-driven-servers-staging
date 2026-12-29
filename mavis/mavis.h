@@ -294,6 +294,11 @@ int mavis_private_dir(char *, char *, char **);
 int mavis_private_subdir(char *, char *, int, char *, int, char **);
 // a descriptor of the file for reading, else -1
 int mavis_private_file(char *, char *, int, char *, char **);
+// 0 if the module can make a file in directory descriptor at; -1 with a message
+int mavis_private_probe(char *, char *, int, char **);
+// buf (len bytes) as the file path ("<2 characters>/<name>") below at: a new temporary file with a random name, then a
+// rename; -1 with a message; no new temporary file in a subdirectory where the process could not remove one
+int mavis_private_write(char *, char *, int, char *, char *, size_t, char **);
 
 int get_syslog_level(char *);
 int get_syslog_facility(char *);
