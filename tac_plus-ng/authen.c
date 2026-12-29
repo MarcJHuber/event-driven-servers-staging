@@ -1806,7 +1806,9 @@ static void do_enable(tac_session *session)
 	return;
     }
 
-    if ((!session->username.txt[0] || (S_permit == eval_tac_acl(session, session->ctx->realm->enable_user_acl, S_realm)))
+    // a placeholder user name (enable user acl) stands for no user; the ACL can set a label, so evaluate it once here
+    int placeholder = session->username.txt[0] && S_permit == eval_tac_acl(session, session->ctx->realm->enable_user_acl, S_realm);
+    if ((!session->username.txt[0] || placeholder)
 	&& !session->enable_getuser && (session->ctx->host->anon_enable == TRISTATE_NO)) {
 	session->enable_getuser = 1;
 	session_new_username(session, "", 0);
@@ -1828,8 +1830,10 @@ static void do_enable(tac_session *session)
     if (query_mavis_info(session, do_enable, PW_LOGIN))
 	return;
 
+    // without a user name, or with a placeholder name, there is no user to find
+    int unknown_user = !session->user && session->username.txt[0] && !placeholder;
     // a user lookup that was not sent is not "user not found": the device enable password does not apply
-    if (!session->user && session->mavis_unsent) {
+    if (unknown_user && session->mavis_unsent) {
 	authen_final(session, S_deny, info, hint_backend_error, eval_log_format(session, session->ctx, NULL, li_permission_denied, io_now.tv_sec, NULL), 0, NULL, 0);
 	return;
     }
