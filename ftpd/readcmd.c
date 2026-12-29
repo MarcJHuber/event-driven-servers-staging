@@ -22,7 +22,7 @@ static void parsecmd(struct context *, int);
 
 void readcmd(struct context *ctx, int cur __attribute__((unused)))
 {
-    int iac_state;
+    int iac_state, retry;
     ssize_t i;
     size_t start;
     char *t, *u;
@@ -43,14 +43,22 @@ void readcmd(struct context *ctx, int cur __attribute__((unused)))
 	ctx->cbufi = b = buffer_get();
 
 #ifdef WITH_SSL
-    if (ctx->ssl_c)
-	i = io_SSL_read(ctx->ssl_c, b->buf + b->length, b->size - b->length, ctx->io, ctx->cfn, (void *) readcmd);
-    else
+    if (ctx->ssl_c) {
+	enum io_status status;
+
+	i = io_SSL_read_ex(ctx->ssl_c, b->buf + b->length, b->size - b->length, ctx->io, ctx->cfn, (void *) readcmd, &status);
+	retry = (status == io_status_retry);
+    } else
 #endif
+    {
 	i = Read(ctx->cfn, b->buf + b->length, b->size - b->length);
+	retry = (i < 0 && errno == EAGAIN);
+    }
 
     if (i <= 0) {
-	if (i != -1 || errno != EAGAIN)
+	if (retry)
+	    io_set_i(ctx->io, ctx->cfn);	// for example a part of a TLS record: wait for the rest
+	else
 	    cleanup(ctx, ctx->cfn);
 
 	Debug((DEBUG_PROC, "- %s (<= 0)\n", __func__));
