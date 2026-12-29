@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 2a66362abc1233f08295bbe457960ceb933f2ae1 $
+   $Id: b2ee7475e4238b149d79c80d7f7cb6a8373b8fd4 $
      __________________________________________________________
 
    Table of Contents
@@ -177,8 +177,8 @@ Marc Huber
      * Supports (non-standard) SSH Public Key Authentication (see
        the Wiki for reference)
      * Implements and auto-detects legacy RADIUS (UDP and TCP),
-       RADSEC (TLS) and RADIUS/DTLS (with PAP, CHAP, MSCHAPv1 and
-       MSCHAPv2 authentication).
+       RADSEC (TLS) and RADIUS/DTLS (with PAP, CHAP, MSCHAPv1,
+       MSCHAPv2, EAP-TLS and EAP-MD5 authentication).
      * Supports RADIUS Downloadable ACLs.
      __________________________________________________________
 
@@ -269,6 +269,12 @@ tac_plus-ng [ -P ] [ -d level ] [ -i child_id ] configuration-file [ id
    succeeds. An error in the TLS-PSK setup turns off TLS-PSK for
    the realm only. Plain TACACS+ and RADIUS keep working. Use -P
    before a start or a reload to find such an error.
+
+   For a realm with EAP-TLS, -P also loads the cert-file, key-file
+   and ca-file of the eap block. If one of them does not load, -P
+   prints the realm and the OpenSSL reason on standard error and
+   exits with code 70 (EX_SOFTWARE). A worker process that reads
+   such a configuration logs the error and exits with code 70.
 
    The -d switch enables debugging. You most likely don't want to
    use this. Read the source if you need to.
@@ -1120,9 +1126,12 @@ syslog filter = 46 # 2 + 4 + 8 + 32
    ${action} authentication info (e.g. pap login)
    ${privlvl} privilege level
    ${authen-action} login or chpass
-   ${authen-type} Authentication packet type, e.g. AUTHEN/PASS,
-   AUTHEN/FAIL
-   ${authen-service} asciiascii/pap/chap/mschap/mschapv2
+   ${authen-type} For TACACS+: ascii/pap/chap/mschap/mschapv2, for
+   RADIUS:
+   pap/chap/ms-chap/authorization/eap-tls/eap-md5/mab-eap/call-che
+   ck/dacl
+   ${authen-service} TACACS+
+   login/enable/ppp/arap/pt/rcmd/x25/nasi/fwproxy
    ${authen-method}
    krb5/line/enable/local/tacacs+/guest/radius/krb4/rcmd
    ${rule} Name of the matching rule.
@@ -3395,8 +3404,10 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"
    authen-method == != =~ !~ String or REGEX login, enable, ppp
    authen-service == != =~ !~ String or REGEX none, line, enable,
    local, tacacs+
-   authen-type == != =~ !~ String or REGEX ascii, pap, chap,
-   mschap, mschapv2, sshkey, sshcer
+   authen-type == != =~ !~ String or REGEX TACACS+: ascii, pap,
+   chap, mschap, mschapv2, sshkey, sshcer, RADIUS: pap, chap,
+   ms-chap, authorization, eap-tls, eap-md5, mab-eap, call-check,
+   dacl
    client == != =~ !~ Net object name or IP address or string. Net
    incl. parents
    client.name == != Net object name Client remote address
@@ -5329,11 +5340,11 @@ tes
    forwards EAP-Message attributes in Access-Requests, the daemon
    runs the TLS handshake with the EAP peer, maps the peer
    certificate to a known user, and returns EAP-Success or
-   EAP-Failure together with 802.1X keying material. EAP-TLS is
-   the only supported EAP method; EAP-MD5, EAP-PEAP, and EAP-TTLS
-   are not implemented, and EAP is never proxied or passed through
-   to an external EAP server. This feature requires a build with
-   OpenSSL support.
+   EAP-Failure together with 802.1X keying material. EAP-TLS and
+   EAP-MD5 are the only supported EAP methods; EAP-PEAP, and
+   EAP-TTLS are not implemented, and EAP is never proxied or
+   passed through to an external EAP server. This feature requires
+   a build with OpenSSL support.
 
    A build configured with --with-ssl --without-crypto is
    accepted, but the MS-MPPE key attributes are compiled out:
@@ -5510,8 +5521,18 @@ server: EAP-Success
         max-sessions = 4096
     }
 
-     * eap-method: tls is the only accepted value; other method
-       names are a parse error.
+     * eap-method: accepted values are tls, md5 and none. Multiple
+       values can be set by using a comma as separator (e.g.:
+       tls,md5), and the first one will then be the preferred EAP
+       protocol. none clears the methods that come before it in
+       the list. Without an enabled method, the daemon logs a
+       warning and EAP is off in that realm. EAP-MD5 checks the
+       response against the clear-text password chap of the user.
+       For a user that only the MAVIS back-end knows, set chap
+       backend = mavis: the back-end then checks the response.
+       Default is tls. A child realm without eap-method uses the
+       methods of its parent, also when it has an eap block of its
+       own.
      * cert-file: the EAP-TLS server certificate chain (PEM),
        required. key-file defaults to the same path when it is not
        set.
@@ -5554,6 +5575,9 @@ server: EAP-Success
        NASes of the same realm on the same worker get EAP-Failure
        until a slot is freed. Must be positive; explicit zero or
        negative values are parse errors.
+     * mab-eap: no by default. Enabling it with yes to support MAB
+       via EAP-MD5 requires the md5 EAP method to be enabled via
+       eap-method.
 
    The default limits are sized for large deployments. Each EAP
    session can grow its reassembly buffers up to max-message bytes
@@ -5564,7 +5588,8 @@ server: EAP-Success
    for memory-constrained deployments.
 
    eap = no is also accepted as a realm-level directive so a child
-   realm can disable EAP inherited from its parent.
+   realm can disable EAP inherited from its parent. A child realm
+   of that realm can enable EAP again with eap = yes.
      __________________________________________________________
 
 6.6.5. Certificates and Identity Mapping
