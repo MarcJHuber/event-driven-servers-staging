@@ -145,8 +145,6 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 	&& !ctx->zstream
 #endif
 	) {
-	if (ctx->transfer_in_progress && ctx->filename[0])
-	    ftp_log(ctx, LOG_TRANSFER, "O");	// no data: an empty file or a restart point at the end
 	if (ctx->mode != 'z' || ctx->filesize == 0
 #ifdef WITH_ZLIB
 	    || ctx->deflate_level == 0
@@ -155,6 +153,8 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 	    reply(ctx, MSG_226_Transfer_complete);
 	else
 	    replyf(ctx, MSG_226_Transfer_completeZ, (int) (100 * ctx->bytecount / ctx->filesize), ctx->filesize - ctx->bytecount);
+	if (ctx->transfer_in_progress && ctx->filename[0])
+	    ftp_log(ctx, LOG_TRANSFER, "O");	// no data: an empty file or a restart point at the end
 
 	cleanup_file(ctx, ctx->ffn);
 	cleanup_data(ctx, ctx->dfn);
@@ -353,8 +353,6 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 	&& !ctx->zstream
 #endif
 	) {
-	if (ctx->filename[0])
-	    ftp_log(ctx, LOG_TRANSFER, "O");
 	if (ctx->mode != 'z' || ctx->filesize == 0
 #ifdef WITH_ZLIB
 	    || ctx->deflate_level == 0
@@ -363,6 +361,8 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 	    reply(ctx, MSG_226_Transfer_complete);
 	else
 	    replyf(ctx, MSG_226_Transfer_completeZ, (int) (100 * ctx->bytecount / ctx->filesize), ctx->filesize - ctx->bytecount);
+	if (ctx->filename[0])
+	    ftp_log(ctx, LOG_TRANSFER, "O");	// after the 226 Z reply: ftp_log() resets bytecount
 	ctx->bytecount = 0;
 	cleanup_data(ctx, ctx->dfn);
     } else if (calculate_shape(ctx)) {
