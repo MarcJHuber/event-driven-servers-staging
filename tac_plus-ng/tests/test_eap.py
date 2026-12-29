@@ -6196,7 +6196,7 @@ class EapHostDeny(EapTlsTestCase):
         c = self.radius("radsecret")
         peer = EapTlsPeer(c, self.ca, "cert-user", cert=self.client_cert)
         self.assert_eap_failure(peer)
-        log = self.wait_log("authentication", "session denied by ACL")
+        log = self.wait_log("authentication", "radius eap-tls login denied by ACL")
         self.assertIn("cert-user", log)
         self.assertEqual(log.count("denied by ACL"), 1, log)
 
@@ -8110,10 +8110,10 @@ class EapTlsAndMd5(EapTlsTestCase):
         peer = self.md5_peer()
         eap = radius.eap_from_reply(peer.nak(1, EAP_TYPE_MD5))
         self.assertEqual(eap[4], radius.EAP_TYPE_IDENTITY, eap)
-        eap = radius.eap_from_reply(peer.identity_response(eap[1]))
-        # the Identity response gets TLS first, as without the Nak; the peer asks for MD5 again
-        self.assertEqual(eap[4], radius.EAP_TYPE_TLS, eap)
-        identifier, challenge = peer.challenge(peer.nak(eap[1], EAP_TYPE_MD5))
+        reply = peer.identity_response(eap[1])
+        # the session keeps the Nak: the Identity response gets the MD5-Challenge, no second Nak
+        self.assertEqual(radius.eap_from_reply(reply)[4], EAP_TYPE_MD5, reply)
+        identifier, challenge = peer.challenge(reply)
         reply = peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge))
         self.assertEqual(reply.code_name, "Access-Accept", reply)
 
@@ -8141,11 +8141,12 @@ class EapMd5Parse(unittest.TestCase):
     @unittest.skipUnless("openssl" in features(), "EAP needs a build with OpenSSL")
     def test_method_lists(self):
         no_method = "EAP enabled without any EAP method"
-        for methods, ok in (("md5", True), ("none,md5", True), ("md5,none", False), ("none", False)):
+        # without a method the realm parses: a warning, and EAP is off in that realm
+        for methods, warns in (("md5", False), ("none,md5", False), ("md5,none", True), ("none", True)):
             with self.subTest(methods=methods):
                 code, out = self.parse("\teap {\n\t\teap-method = %s\n\t}\n" % methods)
-                self.assertEqual(code == 0, ok, out)
-                self.assertEqual(no_method in out, not ok, out)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(no_method in out, warns, out)
 
     @unittest.skipUnless("openssl" in features(), "EAP needs a build with OpenSSL")
     @unittest.skipUnless(tls.openssl_available(), "no openssl command to make certificates")
