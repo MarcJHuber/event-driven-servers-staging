@@ -106,7 +106,7 @@ void checkcmd(struct context *ctx, char *cmd)
 	idx_mff = get_request_index(requests, "mff");
 	idx_mfmt = get_request_index(requests, "mfmt");
 	idx_chmod = get_request_index(requests_site, "chmod");
-	idx_hash = get_request_index(requests_site, "hash");
+	idx_hash = get_request_index(requests, "hash");
     }
 
     if (!site && i != idx_rnto)
@@ -201,7 +201,7 @@ void checkcmd(struct context *ctx, char *cmd)
 		end_restart(ctx);
 	    if (ctx->state == ST_conn)
 		reply(ctx, MSG_530_Not_logged_in);
-	    else if (i == idx_hash)
+	    else if (!site && i == idx_hash)
 		reply(ctx, MSG_556_Not_hashable);
 	    else
 		reply(ctx, MSG_504_Command_not_implemented);
