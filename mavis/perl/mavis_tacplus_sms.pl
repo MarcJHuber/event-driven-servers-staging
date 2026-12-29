@@ -31,6 +31,9 @@ use Digest::MD5 qw(md5_hex);
 use POSIX qw(strftime);
 use Fcntl qw(:mode :flock O_RDWR O_CREAT);
 
+# the code directory and the code files get their modes when they are made, also if the parent has umask 0777
+umask(077);
+
 # This is where OTP data is stored. Please use a safer location:
 my $base = "/tmp/sms-otp/"; # FIXME
 $base = $ENV{'SMS_OTP_DIR'} if exists $ENV{'SMS_OTP_DIR'};
@@ -87,14 +90,15 @@ EOT
 	1;	# undef: failure, defined: success
 }
 
-# The code directory: made with mode 0700, and refused unless the back-end user owns it with mode 0700.
+# The code directory: made with mode 0700, and refused unless the back-end user owns it with mode 0700 (and maybe the
+# setgid bit, which a new directory can get from its parent: it gives no access).
 # A symbolic link is refused too.
 sub otp_dir_ok () {
 	(my $dir = $base) =~ s{/+$}{};
 	$dir = "/" if $dir eq "";
 	chmod(0700, $dir) if !-e $dir && !-l $dir && mkdir($dir, 0700);
 	my @st = lstat($dir);
-	return 1 if @st && S_ISDIR($st[2]) && $st[4] == $> && S_IMODE($st[2]) == 0700;
+	return 1 if @st && S_ISDIR($st[2]) && $st[4] == $> && (S_IMODE($st[2]) & ~S_ISGID) == 0700;
 	print STDERR "mavis_tacplus_sms.pl: $dir is not a directory of uid $> with mode 0700\n";
 	return 0;
 }
@@ -106,7 +110,6 @@ sub open_code_file($$;$) {
 	for (1 .. 5) {
 		my $F;
 		sysopen($F, $file, O_RDWR | ($create ? O_CREAT : 0), 0600) or return undef;
-		chmod(0600, $F) if $create;	# also with a umask that takes the write bit
 		return $F if flock($F, LOCK_EX | ($nowait ? LOCK_NB : 0)) && (stat($F))[3];
 		close $F;
 	}

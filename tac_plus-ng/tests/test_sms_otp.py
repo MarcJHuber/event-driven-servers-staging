@@ -38,13 +38,18 @@ class SmsOneTimePassword(DaemonTestCase):
         self.mail = self.scratch_file("mail", "")
         self.start_sms(os.path.join(os.path.dirname(self.mail), "otp"))
 
-    def start_sms(self, otp_dir, setup=""):
-        """A daemon with the script as the first module for the code directory otp_dir; setup: shell lines before it."""
+    def start_sms(self, otp_dir, setup="", command=""):
+        """A daemon with the script as the first module for the code directory otp_dir.
+
+        setup: shell lines before the script; command: a command that runs the script.
+        """
         self.otp_dir = otp_dir
         self.sendmail = self.scratch_file("sendmail.sh", f'#!/bin/sh\ncat >> "{self.mail}"\n', mode=0o755)
         # the stderr of the script, which MAVIS gives to syslog only
         self.stderr = os.path.join(os.path.dirname(self.mail), "stderr")
-        wrapper = self.scratch_file("sms.sh", f'#!/bin/sh\n{setup}exec "{PERL}" "{SMS_PL}" 2>>"{self.stderr}"\n', mode=0o755)
+        # made here: a child with the umask of setup would make it with mode 0000
+        open(self.stderr, "a").close()
+        wrapper = self.scratch_file("sms.sh", f'#!/bin/sh\n{setup}exec {command}"{PERL}" "{SMS_PL}" 2>>"{self.stderr}"\n', mode=0o755)
         sms = ("\tmavis module = external {\n"
                f'\t\tsetenv SMS_OTP_DIR = "{otp_dir}"\n'
                f'\t\tsetenv SENDMAIL = "{self.sendmail}"\n'
@@ -164,11 +169,13 @@ class SmsOneTimePassword(DaemonTestCase):
         self.assertEqual(r.status_name, "PASS", r)
 
     def lock_waiters(self, f):
-        """The number of processes that wait for the lock of the open file f (/proc/locks: "->" before such a lock)."""
-        st = os.fstat(f.fileno())
-        dev = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+        """The number of processes that wait for the lock of the open file f (/proc/locks: "->" before such a lock).
+
+        Only the inode number is compared: on a Btrfs subvolume, fstat() and /proc/locks give different devices.
+        """
+        ino = f":{os.fstat(f.fileno()).st_ino}"
         with open("/proc/locks") as locks:
-            return sum("->" in line and dev in line.split() for line in locks)
+            return sum("->" in line and any(w.endswith(ino) for w in line.split()) for line in locks)
 
     @contextlib.contextmanager
     def code_file_locked(self, start, waiters):
@@ -260,7 +267,7 @@ class SmsOneTimePassword(DaemonTestCase):
     def expired_code_files(self, mode, *names):
         """The code directory with mode, and an expired code file for each name; the paths of the files."""
         os.makedirs(self.otp_dir, exist_ok=True)
-        os.chmod(self.otp_dir, mode)  # also without the setgid bit of a parent directory
+        os.chmod(self.otp_dir, mode)
         paths = [os.path.join(self.otp_dir, name * 64) for name in names]
         for path in paths:
             with open(path, "w") as f:
@@ -299,12 +306,38 @@ class SmsOneTimePassword(DaemonTestCase):
         r = self.login(code + PIN)
         self.assertEqual(r.status_name, "PASS", r)
 
+    @unittest.skipUnless(shutil.which("strace"), "no strace")
+    def test_two_first_challenges_with_umask_777(self):
+        """Two challenges at the same time make the code directory and the code file, with umask 0777: both pass.
+
+        strace makes each chmod call wait 0.5 s: a script that sets the mode after it made the directory or the file
+        shows them with mode 0000 to the other challenge meanwhile.
+        """
+        self.start_sms(self.otp_dir, "umask 0777\n", f'"{shutil.which("strace")}" -f -qq -o /dev/null'
+                       " -e trace=chmod,fchmod,fchmodat -e inject=chmod,fchmod,fchmodat:delay_enter=500000 ")
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda _: self.login("x"), range(2)))
+        self.assertEqual([self.challenged(r) for r in results], [True, True], [r.prompts for r in results])
+
+    @unittest.skipUnless(shutil.which("prlimit"), "no prlimit")
+    def test_failed_write_of_the_wrong_code_count(self):
+        """The script cannot write the count of wrong codes: it removes the code, so the count cannot start again."""
+        # a file size limit of 79 bytes: the code file of the challenge fits, the count makes it 87 bytes
+        self.start_sms(self.otp_dir, "trap '' XFSZ\n", f'"{shutil.which("prlimit")}" --fsize=79: ')
+        self.scratch_file("sendmail.sh", f'#!/bin/sh\nulimit -S -f "$(ulimit -H -f)"\ncat >> "{self.mail}"\n', mode=0o755)
+        code = self.first_code()
+        (name,) = self.code_files()
+        self.assertEqual(os.path.getsize(os.path.join(self.otp_dir, name)), 79, "the code file of the challenge")
+        r = self.login(self.wrong(code, 1) + PIN)
+        self.assertEqual(r.status_name, "FAIL", r)
+        r = self.login(code + PIN)
+        self.assert_used(r, code, 2, "the code passed after the script could not write its count of wrong codes")
+
     def test_code_file_that_cannot_be_opened(self):
         """A directory has the name of the code file: the challenge fails before it sends a code."""
         with self.d.connect() as c:
             address = c.sock.getsockname()[0]
-        os.makedirs(self.otp_dir, exist_ok=True)
-        os.chmod(self.otp_dir, 0o700)
+        os.makedirs(self.otp_dir, 0o700, exist_ok=True)
         os.mkdir(os.path.join(self.otp_dir, "".join(hashlib.md5(t.encode()).hexdigest() for t in ("alice", address))))
         r = self.login("x")
         self.assertEqual(r.status_name, "FAIL", r)
@@ -329,6 +362,15 @@ class SmsOneTimePassword(DaemonTestCase):
         os.chmod(self.otp_dir, 0o700)
         r = self.login(code + PIN)
         self.assertEqual(r.status_name, "PASS", r)
+
+    def test_directory_with_the_setgid_bit(self):
+        """A new directory can get the setgid bit from its parent: mode 2700 is good too."""
+        code = self.first_code()
+        os.chmod(self.otp_dir, 0o2700)
+        if stat.S_IMODE(os.lstat(self.otp_dir).st_mode) != 0o2700:
+            self.skipTest("the kernel does not keep the setgid bit for the group of the directory")
+        r = self.login(code + PIN)
+        self.assertEqual(r.status_name, "PASS", "a code failed from a directory with mode 2700")
 
     def test_directory_that_is_a_symbolic_link(self):
         code = self.first_code()
