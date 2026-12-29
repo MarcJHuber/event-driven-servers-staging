@@ -196,9 +196,12 @@ sub sms_verify($$$){
 		if ($F) {
 			my %v = read_code_file($F);
 			my $ok = defined($v{expires}) && ($v{expires} >= time) && defined($v{hash}) && (md5_hex($pin) eq $v{hash});
-			unlink $file if $ok || ++$v{tries} >= $otp_tries || !write_code_file($F, %v);
+			my $last = $ok || ++$v{tries} >= $otp_tries;
+			# the last check empties the file with the lock held: the code is gone also if unlink fails
+			my $saved = write_code_file($F, $last ? () : %v);
+			unlink $file if $last || !$saved;
 			close $F;
-			return 0 if $ok;
+			return 0 if $ok && $saved;
 		}
 	}
 	return 1;

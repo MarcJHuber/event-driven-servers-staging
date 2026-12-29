@@ -8,11 +8,14 @@ to a file (SENDMAIL), and the codes are in a directory of the test
 (SMS_OTP_DIR).
 """
 
+import fcntl
 import os
 import re
 import stat
 import shutil
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 from tactest import DaemonTestCase, Stub, concurrently, prefix
 from tactest.tacacs import AUTHEN_TYPE_ASCII
@@ -128,6 +131,55 @@ class SmsOneTimePassword(DaemonTestCase):
         self.assertEqual(r.status_name, "FAIL", "the code passed after 3 wrong codes")
         r = self.login(codes[1] + PIN)
         self.assertEqual(r.status_name, "PASS", r)
+
+    def lock_waiter(self, path):
+        """True if a process waits for the lock of the file (/proc/locks: "->" before the lock it waits for)."""
+        st = os.stat(path)
+        dev = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+        with open("/proc/locks") as f:
+            return any("->" in line and dev in line.split() for line in f)
+
+    def check_with_failed_unlink(self, password):
+        """The script checks the password while the code file is in another directory, so its unlink fails."""
+        (name,) = [f for f in os.listdir(self.otp_dir) if len(f) == 64]
+        path = os.path.join(self.otp_dir, name)
+        with self.d.connect() as c, ThreadPoolExecutor(1) as pool:
+            s = c.session()
+            prompt = s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII)
+            self.assertEqual(prompt.status_name, "GETPASS", prompt)
+            with open(path, "r+") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                reply = pool.submit(s.cont, password)
+                deadline = time.monotonic() + 10
+                while not self.lock_waiter(path):
+                    self.assertLess(time.monotonic(), deadline, "the script does not wait for the lock of the code file")
+                    time.sleep(0.02)
+                # the script has the code file open: its unlink of the path finds no file
+                os.rename(self.otp_dir, self.otp_dir + "-real")
+                os.mkdir(self.otp_dir, 0o700)
+            r = reply.result()
+        os.rmdir(self.otp_dir)
+        os.rename(self.otp_dir + "-real", self.otp_dir)
+        return r
+
+    @unittest.skipUnless(os.path.exists("/proc/locks"), "no /proc/locks")
+    def test_code_is_used_also_if_unlink_fails(self):
+        code = self.first_code()
+        r = self.check_with_failed_unlink(code + PIN)
+        self.assertEqual(r.status_name, "PASS", r)
+        r = self.login(code + PIN)
+        self.assertEqual(r.status_name, "FAIL", "the same code passed a second login after its unlink failed")
+
+    @unittest.skipUnless(os.path.exists("/proc/locks"), "no /proc/locks")
+    def test_wrong_codes_at_the_limit_also_if_unlink_fails(self):
+        code = self.first_code()
+        for n in (1, 2):
+            r = self.login(self.wrong(code, n) + PIN)
+            self.assertEqual(r.status_name, "FAIL", r)
+        r = self.check_with_failed_unlink(self.wrong(code, 3) + PIN)
+        self.assertEqual(r.status_name, "FAIL", r)
+        r = self.login(code + PIN)
+        self.assertEqual(r.status_name, "FAIL", "the code passed after 3 wrong codes and a failed unlink")
 
     def assert_refused(self):
         with open(self.stderr) as f:
