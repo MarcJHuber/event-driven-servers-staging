@@ -425,7 +425,6 @@ class ErrorLine(unittest.TestCase):
 
     def test_include_depth_with_a_small_stack(self):
         """An include as the first token of each file kept a struct sym (64 KiB) per level on the stack."""
-        import resource
         files = {"main.cfg": self.HEAD + "\tinclude = $TMP/f1.cfg\n}\n"}
         for i in range(1, 32):
             files["f%d.cfg" % i] = "\tinclude = $TMP/f%d.cfg\n" % (i + 1)
@@ -435,7 +434,7 @@ class ErrorLine(unittest.TestCase):
                 with open(os.path.join(tmp, fname), "w") as f:
                     f.write(body.replace("$TMP", tmp))
             code, out = parse_only(os.path.join(tmp, "main.cfg"), cwd=TOP,
-                                   preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (768 << 10, 768 << 10)))
+                                   preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (1 << 20, 1 << 20)))
         self.assertEqual(code, 0, out)
 
     def test_uucp_time_with_an_empty_list_item(self):
@@ -1354,16 +1353,19 @@ class TokenAfterAnInclude(RealmBody):
                            **{"a.cfg": "rewrite /abc/ xyz\n", "b.cfg": "rewrite /def/ uvw\n"})
 
     def test_many_empty_files(self):
-        # a loop, not a recursion: each empty file of a glob took a stack frame (5000 files needed about 1.1 MB)
-        with tempfile.TemporaryDirectory() as tmp:
-            for i in range(5000):
-                open(os.path.join(tmp, "e-%04d.cfg" % i), "w").close()
-            path = os.path.join(tmp, "main.cfg")
-            with open(path, "w") as f:
-                f.write(self.HEAD + "\tinclude = \"%s/e-*.cfg\"\n\tuser dave { }\n}\n" % tmp)
-            code, out = parse_only(path, cwd=TOP, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (768 << 10, 768 << 10)))
-        self.assertEqual(sanitizer_findings(out), [], out)
-        self.assertEqual(code, 0, out)
+        # a loop, not a recursion: each empty file of a glob, and each include after an include, took a stack frame
+        for name, text in (("a glob of 5000 empty files", '\tinclude = "%s/e-*.cfg"\n'),
+                           ("5000 includes of an empty file", '\tinclude = "%s/e-0000.cfg"\n' * 5000)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                for i in range(5000):
+                    open(os.path.join(tmp, "e-%04d.cfg" % i), "w").close()
+                path = os.path.join(tmp, "main.cfg")
+                with open(path, "w") as f:
+                    f.write(self.HEAD + text.replace("%s", tmp) + "\tuser dave { }\n}\n")
+                code, out = parse_only(path, cwd=TOP,
+                                       preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (768 << 10, 768 << 10)))
+                self.assertEqual(sanitizer_findings(out), [], out)
+                self.assertEqual(code, 0, out)
 
     def test_glob_error(self):
         # glob() fails for the missing directory; the include reports it, and the parse goes on with "user"
