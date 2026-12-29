@@ -90,7 +90,7 @@ void buffer2file(struct context *ctx, int cur __attribute__((unused)))
 
 void socket2buffer(struct context *ctx, int cur __attribute__((unused)))
 {
-    int thats_all = 0, retry = 0;
+    int thats_all = 0, retry = 0, failed = 0;
     ssize_t l;
     struct buffer *b = NULL;
 
@@ -114,24 +114,26 @@ void socket2buffer(struct context *ctx, int cur __attribute__((unused)))
 
 	l = io_SSL_read_ex(ctx->ssl_d, b->buf + b->length, b->size - b->length, ctx->io, ctx->dfn, (void *) socket2buffer, &status);
 	retry = (status == io_status_retry);	// a part of a TLS record: wait for the rest
+	failed = (status == io_status_error);	// also an end without close_notify
     } else
 #endif
     {
 	l = Read(ctx->dfn, b->buf + b->length, b->size - b->length);
 	retry = (l < 0 && errno == EAGAIN);
+	failed = (l < 0 && !retry);	// for example a reset
     }
 
-    if (retry) {
+    if (retry || failed) {
 	if (b != ctx->dbuf)
 	    buffer_free(b);
-	Debug((DEBUG_PROC, "- %s: retry\n", __func__));
+	if (failed)
+	    data_failed(ctx, ctx->dfn);	// it can free ctx
+	Debug((DEBUG_PROC, "- %s: %s\n", __func__, failed ? "failed" : "retry"));
 	return;
     }
 
     if (l > 0)
 	ctx->traffic_total += l, ctx->traffic_files += l;
-    else
-	l = 0;			// the end of the stream, or an error: the end of the upload
 
     thats_all = (l == 0);
 

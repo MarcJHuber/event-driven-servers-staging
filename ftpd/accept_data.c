@@ -40,8 +40,8 @@ void connect_data(struct context *ctx, int cur __attribute__((unused)))
 
     DebugIn(DEBUG_NET);
 
-    io_set_cb_e(ctx->io, ctx->dfn, (void *) cleanup_data);
-    io_set_cb_h(ctx->io, ctx->dfn, (void *) cleanup_data);
+    io_set_cb_e(ctx->io, ctx->dfn, (void *) data_failed);
+    io_set_cb_h(ctx->io, ctx->dfn, (void *) data_failed);
 
     io_sched_del(ctx->io, ctx, (void *) data_open_failed);
     fcntl(ctx->dfn, F_SETFL, O_NONBLOCK);
@@ -243,7 +243,6 @@ void connect_port(struct context *ctx)
 	/* connected */
 	ctx->dfn = s;
 	io_register(ctx->io, s, ctx);
-	io_set_cb_h(ctx->io, s, (void *) cleanup_data);
 	connect_data(ctx, s);
     }
     DebugOut(DEBUG_COMMAND);

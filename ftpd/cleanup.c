@@ -50,7 +50,8 @@ static void ssl_upload_unfinished(struct context *ctx)
 }
 #endif
 
-void cleanup_data_ssl_error(struct context *ctx, int cur)
+/* an error or hangup of an open data connection, or a failed read of an upload: a running transfer is not complete */
+void data_failed(struct context *ctx, int cur)
 {
 #ifdef WITH_SSL
     // an error or hangup during a waiting TLS shutdown: cleanup_data() would keep the connection and its events
@@ -59,7 +60,18 @@ void cleanup_data_ssl_error(struct context *ctx, int cur)
 	return;
     }
     ssl_upload_unfinished(ctx);
-    if (ctx->ssl_d) {
+#endif
+    // else cleanup_data() ends an upload with 226, and a download without a final reply
+    if (ctx->transfer_in_progress && (ctx->ffn > -1 || ctx->outgoing_data)) {
+	if (ctx->filename[0])
+	    ftp_log(ctx, LOG_TRANSFER, ctx->outgoing_data ? "o" : "i");
+	reply(ctx, MSG_451_Transfer_incomplete);
+	if (!ctx->list_to_cc)
+	    list_end(ctx);	// the 451 is the final reply of a LIST, NLST or MLSD
+	cleanup_file(ctx, ctx->ffn);
+    }
+#ifdef WITH_SSL
+    if (ctx->ssl_d) {		// no TLS shutdown on a failed connection
 	SSL_free(ctx->ssl_d);
 	ctx->ssl_d = NULL;
     }

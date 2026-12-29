@@ -150,8 +150,8 @@ void sslify_d(struct context *ctx, int cur)
 {
     Debug((DEBUG_NET, "%s.\n", __func__));
     if (!ctx->ssl_d) {
-	io_set_cb_e(ctx->io, cur, (void *) cleanup_data_ssl_error);
-	io_set_cb_h(ctx->io, cur, (void *) cleanup_data_ssl_error);
+	io_set_cb_e(ctx->io, cur, (void *) data_failed);
+	io_set_cb_h(ctx->io, cur, (void *) data_failed);
 	if (ssl_auth)
 	    ssl_set_verify(ssl_ctx, ctx);
 	ctx->ssl_d = SSL_new(ssl_ctx);
