@@ -20,14 +20,9 @@ static char *modelist[] = { "PORT", "LPRT", "EPRT" };
 static void do_port(int mode, struct context *ctx, char *arg)
 {
     int af_d;
+    sockaddr_union su = ctx->sa_d_remote;
 
     DebugIn(DEBUG_COMMAND);
-
-    // a pending LIST with PORT has no data connection yet, but uses the old address
-    if (ctx->dfn > -1 || (ctx->listing && !ctx->list_to_cc)) {
-	transfer_abort(ctx);
-	cleanup_data(ctx, ctx->dfn);
-    }
 
     if (ctx->epsv_all) {
 	reply(ctx, MSG_500_EPSV_only);
@@ -37,15 +32,16 @@ static void do_port(int mode, struct context *ctx, char *arg)
 
     switch (mode) {
     case MODE_LPRT:
-	af_d = foobar_eval(&ctx->sa_d_remote, arg);
+	af_d = foobar_eval(&su, arg);
 	break;
     case MODE_EPRT:
-	af_d = rfc2428_eval(&ctx->sa_d_remote, arg);
+	af_d = rfc2428_eval(&su, arg);
 	break;
     default:
-	af_d = rfc959_eval(&ctx->sa_d_remote, arg);
+	af_d = rfc959_eval(&su, arg);
     }
 
+    // a refused address changes nothing: no later transfer connects to it, and a pending one goes on
     if (af_d == -2) {
 	char buf[160];
 	switch (mode) {
@@ -55,20 +51,22 @@ static void do_port(int mode, struct context *ctx, char *arg)
 	case MODE_EPRT:
 	    replyf(ctx, MSG_522_Supported_AF, print_rfc2428_families(buf, sizeof(buf)));
 	}
-	DebugOut(DEBUG_COMMAND);
-	return;
-    }
-
-    if (af_d < 0)
+    } else if (af_d < 0)
 	reply(ctx, MSG_501_Syntax_error);
     /* rfc2577 suggests to deny connections to reserved ports: */
-    else if (su_get_port(&ctx->sa_d_remote) < IPPORT_RESERVED) {
-	ctx->sa_d_remote = ctx->sa_c_remote;
+    else if (su_get_port(&su) < IPPORT_RESERVED)
 	reply(ctx, MSG_504_Command_not_implemented);
-    } else if (!ctx->address_mismatch && !su_equal_addr(&ctx->sa_d_remote, &ctx->sa_c_remote))
+    else if (!ctx->address_mismatch && !su_equal_addr(&su, &ctx->sa_c_remote))
 	replyf(ctx, MSG_501_port_denied, modelist[mode]);
-    else
+    else {
+	// a pending LIST with PORT has no data connection yet, but uses the old address
+	if (ctx->dfn > -1 || (ctx->listing && !ctx->list_to_cc)) {
+	    transfer_abort(ctx);
+	    cleanup_data(ctx, ctx->dfn);	// it sets the remote data address to the one of the control connection
+	}
+	ctx->sa_d_remote = su;
 	replyf(ctx, MSG_200_port_successful, modelist[mode]);
+    }
 
     DebugOut(DEBUG_COMMAND);
 }
