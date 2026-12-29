@@ -196,7 +196,8 @@ void socket2buffer(struct context *ctx, int cur __attribute__((unused)))
 	    l = ctx->dbuf->length;
 	}
 
-	while (ctx->dbuf && (thats_all || (ctx->dbuf->length >= (ctx->dbuf->size >> 2) * 3))) {
+	// once: cleanup_data() and buffer2file() can free ctx
+	if (ctx->dbuf && (thats_all || (ctx->dbuf->length >= (ctx->dbuf->size >> 2) * 3))) {
 	    if (l > 0 && ctx->use_ascii) {
 		char lastchar = ctx->lastchar;
 		char *t = (char *) ctx->dbuf->buf + ctx->dbuf->offset;
@@ -220,8 +221,6 @@ void socket2buffer(struct context *ctx, int cur __attribute__((unused)))
 		cleanup_data(ctx, ctx->dfn);
 	    else
 		buffer2file(ctx, ctx->ffn);
-
-	    thats_all = 0;
 	}
     }
     DebugOut(DEBUG_NET);
