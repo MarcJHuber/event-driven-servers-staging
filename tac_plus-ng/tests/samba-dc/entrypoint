@@ -15,10 +15,12 @@ if [ ! -f /var/lib/samba/private/sam.ldb ]; then
 	chmod 600 $tls/key.pem
 	rm -f /etc/samba/smb.conf
 	# user.NTACL: the default security.NTACL xattr needs CAP_SYS_ADMIN, which a container lacks
+	# ldb:nosync: no disk sync (fdatasync, msync) at a database commit, for example after a wrong password of a user with a lockout policy; on a busy disk the sync stalls the LDAP requests that need the database, for seconds
 	samba-tool domain provision --realm=TACTEST.EXAMPLE --domain=TACTEST --server-role=dc \
 		--dns-backend=SAMBA_INTERNAL --adminpass="$ADMIN_PASSWORD" \
 		--option="tls keyfile = $tls/key.pem" --option="tls certfile = $tls/cert.pem" \
-		--option="tls cafile = $tls/ca.pem" --option="acl_xattr:security_acl_name = user.NTACL"
+		--option="tls cafile = $tls/ca.pem" --option="acl_xattr:security_acl_name = user.NTACL" \
+		--option="ldb:nosync = true"
 fi
 # the tests change passwords right after they set them, and repeat them; at each start, so a restart after a partial first start applies it
 samba-tool domain passwordsettings set --complexity=off --min-pwd-length=1 --min-pwd-age=0 \
