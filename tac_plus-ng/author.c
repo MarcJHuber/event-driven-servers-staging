@@ -185,14 +185,15 @@ static int strcmp_a(char *a, char *b)
 
 static int bad_nas_args(tac_session *session, struct author_data *data)
 {
+    // a rule regex sees a LF as the start of a new line, and MAVIS gets the arguments as the lines of ARGS
+    for (int i = 0; i < data->in_cnt; i++)
+	if (strpbrk(data->in_args[i], "\n\r")) {
+	    report(session, LOG_ERR, ~0, "Illegal arg from NAS: argument %d has a line feed or carriage return", i + 1);
+	    return -1;
+	}
     /* Check the nas args for well-formedness */
     for (int i = 0; i < data->in_cnt; i++) {
 	if (*(data->in_args[i])) {
-	    // a rule regex sees a LF as the start of a new line, and MAVIS gets the arguments as the lines of ARGS
-	    if (strpbrk(data->in_args[i], "\n\r")) {
-		report(session, LOG_ERR, ~0, "Illegal arg from NAS: argument %d has a line feed or carriage return", i + 1);
-		return -1;
-	    }
 	    size_t k = strcspn(data->in_args[i], "=*");
 	    if (!k || !data->in_args[i][k]) {
 		char buf[MAX_INPUT_LINE_LEN];

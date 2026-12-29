@@ -80,18 +80,21 @@ class CommandWithLineFeed(DaemonTestCase):
     @needs_syslog
     @unittest.skipIf(os.environ.get("TACTEST_DEBUG"), "with a debug mask, the worker logs to stderr")
     def test_refusal_is_logged(self):
+        """Also after a malformed argument: the check of the LF comes first."""
         if syslog_outside(self):
             return
         log = Syslog(self)
         d = self.start_daemon(self.CONFIG)
-        with d.connect() as c:
-            self.assertEqual(c.author("alice", ["service=shell", "cmd=ping", "cmd-arg=x\nreload"]).status_name, "FAIL")
-        text = b" Error: Illegal arg from NAS: argument 3 has a line feed or carriage return"
-        # the daemon logs before it sends the reply
-        deadline = time.monotonic() + 5
-        while not any(text in m for m in log.messages) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertTrue(any(text in m for m in log.messages), log.messages)
+        for args, n in ((["service=shell", "cmd=ping", "cmd-arg=x\nreload"], 3),
+                        (["service=shell", "malformed", "cmd=ping", "cmd-arg=x\nreload"], 4)):
+            with self.subTest(args=args), d.connect() as c:
+                self.assertEqual(c.author("alice", args).status_name, "FAIL")
+                text = b" Error: Illegal arg from NAS: argument %d has a line feed or carriage return" % n
+                # the daemon logs before it sends the reply
+                deadline = time.monotonic() + 5
+                while not any(text in m for m in log.messages) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(any(text in m for m in log.messages), log.messages)
 
 
 @needs_loopback_net
