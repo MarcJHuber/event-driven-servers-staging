@@ -26,6 +26,7 @@
 #include "misc/io.h"
 #include "debug.h"
 #include "log.h"
+#include "ids.h"
 #include "misc/strops.h"
 #include "misc/tohex.h"
 #include "misc/mymd5.h"
@@ -37,13 +38,12 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 		char *hashfile;		\
 		char *hashfile_tmp;	\
 		int dir;		\
-		char *refusal_serial;	\
+		int refusal;		\
 		u_int blacklist_count;	\
 		time_t blacklist_period; \
 		uid_t uid;		\
 		gid_t gid;		\
-		uid_t euid;		\
-		gid_t egid;		\
+		int ids_failed;		\
 		uint64_t hashbits;
 
 #include "mavis.h"
@@ -59,42 +59,57 @@ static int mavis_init_in(mavis_ctx *mcx)
 {
     DebugIn(DEBUG_MAVIS);
 
-    mcx->euid = geteuid();
-    mcx->egid = getegid();
-
     if (!mcx->hashdir)
 	logmsg("Warning: %s module lacks directory definition", MAVIS_name);
     else {
 	int fn;
 	pid_t pid;
+	struct mavis_ids ids;
+	char *msg = NULL;
 	size_t dirlen = strlen(mcx->hashdir);
 	while (dirlen > 1 && mcx->hashdir[dirlen - 1] == '/')
 	    dirlen--;
 	mcx->hashdir[dirlen] = 0;
 
-	UNUSED_RESULT(setegid(mcx->gid));
-	UNUSED_RESULT(seteuid(mcx->uid));
-
-	// the module uses the directory of this check: the file names are relative to mcx->dir
-	mcx->dir = mavis_private_dir(MAVIS_name, mcx->hashdir);
-
-	mcx->hashfile_tmp = calloc(1, 39 + 1 + 2 * sizeof(pid) + 10 /* safety margin in case I've messed up counting characters */ );
+	// the name of the probe file before the id change: Xcalloc() can log
+	mcx->hashfile_tmp = Xcalloc(1, 39 + 1 + 2 * sizeof(pid) + 10 /* safety margin in case I've messed up counting characters */ );
 	pid = getpid();
 	mcx->hashfile_tmp[35] = '-';
 	tohex((u_char *) & pid, sizeof(pid), mcx->hashfile_tmp + 36);
 	memcpy(mcx->hashfile_tmp, mcx->hashfile_tmp + 36, 8);
+
+	if (mavis_ids_switch(mcx->uid, mcx->gid, &ids)) {
+	    logmsg("Warning: %s module uses no directory and refuses each AUTH request", MAVIS_name);
+	    mcx->ids_failed = 1;
+	    Xfree(&mcx->hashdir);
+	    Xfree(&mcx->hashfile_tmp);
+	    DebugOut(DEBUG_MAVIS);
+	    return MAVIS_INIT_ERR;
+	}
+
+	// the module uses the directory of this check: the file names are relative to mcx->dir
+	mcx->dir = mavis_private_dir(MAVIS_name, mcx->hashdir, &msg);
+
 	fn = mcx->dir > -1 ? openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_WRONLY | O_NOFOLLOW | O_NONBLOCK, 0600) : -1;
+	int err_write = errno;
 	if (fn > -1) {
 	    close(fn);
 	    // without O_EXCL a file that is there opens also in a directory that the module cannot write to
-	    if (unlinkat(mcx->dir, mcx->hashfile_tmp, 0) && errno != ENOENT)
+	    if (unlinkat(mcx->dir, mcx->hashfile_tmp, 0) && errno != ENOENT) {
+		err_write = errno;
 		fn = -1;
+	    }
 	}
-	if (fn < 0 && mcx->dir > -1)
+	// log after the restore: syslog() can block
+	mavis_ids_restore(&ids);
+	if (msg) {
+	    logmsg("%s", msg);
+	    free(msg);
+	}
+	if (fn < 0 && mcx->dir > -1) {
+	    errno = err_write;
 	    logerr("module %s: can't write to directory %s", MAVIS_name, mcx->hashdir);
-
-	UNUSED_RESULT(setegid(mcx->egid));
-	UNUSED_RESULT(seteuid(mcx->euid));
+	}
 
 	if (fn < 0) {
 	    if (mcx->dir > -1)
@@ -191,7 +206,6 @@ static void mavis_drop_in(mavis_ctx *mcx)
     if (mcx->dir > -1)
 	close(mcx->dir);
     mcx->dir = -1;
-    Xfree(&mcx->refusal_serial);
 }
 
 static void get_hash(mavis_ctx *mcx, av_ctx *ac, char *buf)
@@ -229,15 +243,26 @@ static uint32_t read_count(int fn)
     return i;
 }
 
+// the module cannot read the count: the limit cannot apply, so the login fails, and mavis_recv_out() does not count it
+static int refuse(mavis_ctx *mcx, av_ctx *ac, char *id)
+{
+    if (id)
+	av_setf(ac, AV_A_USER_RESPONSE, "Authentication failure (try again later) [id: %s]", id);
+    else
+	av_set(ac, AV_A_USER_RESPONSE, "Authentication failure (try again later)");
+    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+    mcx->refusal = 1;
+    DebugOut(DEBUG_MAVIS);
+    return MAVIS_FINAL;
+}
+
 #define HAVE_mavis_send_in
 static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 {
     int fn;
 
     DebugIn(DEBUG_MAVIS);
-    // a refusal that "script interim" kept away from mavis_recv_out() ends with the next request
-    Xfree(&mcx->refusal_serial);
-    if (!mcx->hashfile)
+    if (!mcx->hashfile && !mcx->ids_failed)
 	return MAVIS_DOWN;
     char *t = av_get(*ac, AV_A_TYPE);
     if (!t || strcmp(t, AV_V_TYPE_TACPLUS))
@@ -245,32 +270,43 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     t = av_get(*ac, AV_A_TACTYPE);
     if (!t || strcmp(t, AV_V_TACTYPE_AUTH))
 	return MAVIS_DOWN;
+    // the init could not change to the ids of the module user
+    if (mcx->ids_failed)
+	return refuse(mcx, *ac, NULL);
 
     get_hash(mcx, *ac, mcx->hashfile + 3);
     mcx->hashfile[0] = mcx->hashfile[3];
     mcx->hashfile[1] = mcx->hashfile[4];
-    UNUSED_RESULT(setegid(mcx->gid));
-    UNUSED_RESULT(seteuid(mcx->uid));
-    fn = mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile);
+    struct mavis_ids ids;
+    char *msg = NULL;
+    if (mavis_ids_switch(mcx->uid, mcx->gid, &ids))
+	return refuse(mcx, *ac, mcx->hashfile + 3);
+    fn = mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, &msg);
     int res = MAVIS_DOWN;
+    int banned = 0;
+    long remaining = 0;
     if (fn > -1) {
 	struct stat st = { 0 };
 	if (!fstat(fn, &st) && (st.st_mtime + mcx->blacklist_period < io_now.tv_sec)) {
 	    unlinkat(mcx->dir, mcx->hashfile, 0);	// blacklist period expired
-	} else {
-	    if (read_count(fn) >= mcx->blacklist_count) {
-		av_setf(*ac, AV_A_USER_RESPONSE, "Authentication failure (banned for another %ld seconds) [id: %s]",
-			(long) (st.st_mtime + mcx->blacklist_period - io_now.tv_sec), mcx->hashfile + 3);
-		av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
-		// the serial, not a flag: "skip" in "script interim" can keep the refusal away from mavis_recv_out()
-		strset(&mcx->refusal_serial, av_get(*ac, AV_A_SERIAL));
-		res = MAVIS_FINAL;
-	    }
+	} else if (read_count(fn) >= mcx->blacklist_count) {
+	    banned = 1;
+	    remaining = (long) (st.st_mtime + mcx->blacklist_period - io_now.tv_sec);
 	}
 	close(fn);
     }
-    UNUSED_RESULT(seteuid(mcx->euid));
-    UNUSED_RESULT(setegid(mcx->egid));
+    mavis_ids_restore(&ids);
+    if (msg) {
+	logmsg("%s", msg);
+	free(msg);
+    }
+    // the av_*() calls after the restore: they can write debug output
+    if (banned) {
+	av_setf(*ac, AV_A_USER_RESPONSE, "Authentication failure (banned for another %ld seconds) [id: %s]", remaining, mcx->hashfile + 3);
+	av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+	mcx->refusal = 1;
+	res = MAVIS_FINAL;
+    }
 
     DebugOut(DEBUG_MAVIS);
     return res;
@@ -279,9 +315,9 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 #define HAVE_mavis_recv_out
 static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 {
-    char *serial = av_get(*ac, AV_A_SERIAL);
-    if (mcx->refusal_serial && serial && !strcmp(mcx->refusal_serial, serial)) {
-	Xfree(&mcx->refusal_serial);
+    // the refusal of mavis_send_in() in this call of Mavis_send(): a flag, not SERIAL, which a script can remove
+    if (mcx->refusal) {
+	mcx->refusal = 0;
 	return MAVIS_DOWN;
     }
 
@@ -306,13 +342,18 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 	return MAVIS_DOWN;
 
     if (!strcmp(t, AV_V_RESULT_OK)) {
-	// the checks compare with the effective uid
-	UNUSED_RESULT(setegid(mcx->gid));
-	UNUSED_RESULT(seteuid(mcx->uid));
-	if (!mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 0))
-	    unlinkat(mcx->dir, mcx->hashfile, 0);
-	UNUSED_RESULT(seteuid(mcx->euid));
-	UNUSED_RESULT(setegid(mcx->egid));
+	struct mavis_ids ids;
+	char *msg = NULL;
+	// the checks compare with the effective uid; without the ids of the module user, the count stays
+	if (!mavis_ids_switch(mcx->uid, mcx->gid, &ids)) {
+	    if (!mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 0, &msg))
+		unlinkat(mcx->dir, mcx->hashfile, 0);
+	    mavis_ids_restore(&ids);
+	    if (msg) {
+		logmsg("%s", msg);
+		free(msg);
+	    }
+	}
 	return MAVIS_DOWN;
     }
 
@@ -323,11 +364,22 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     mcx->hashfile_tmp[1] = mcx->hashfile[4];
     memcpy(mcx->hashfile_tmp + 3, mcx->hashfile + 3, 32);
 
-    UNUSED_RESULT(setegid(mcx->gid));
-    UNUSED_RESULT(seteuid(mcx->uid));
+    // the values before the switch: av_get() can write debug output
+    char *val[AV_A_ARRAYSIZE];
+    uint64_t hashbits = mcx->hashbits;
+    for (int j = 0; j < AV_A_ARRAYSIZE; j++, hashbits >>= 1)
+	val[j] = (hashbits & 1) ? av_get(*ac, j) : NULL;
 
-    int private = !mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 1);
-    int fn = private ? mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile) : -1;
+    struct mavis_ids ids;
+    char *msg = NULL;
+    // without the ids of the module user, the count does not change
+    if (mavis_ids_switch(mcx->uid, mcx->gid, &ids)) {
+	DebugOut(DEBUG_MAVIS);
+	return MAVIS_DOWN;
+    }
+
+    int private = !mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 1, &msg);
+    int fn = private ? mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, &msg) : -1;
     uint32_t i = 0;
     if (fn > -1) {
 	i = read_count(fn);
@@ -342,29 +394,35 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 	char buf[80];
 	int len = snprintf(buf, sizeof(buf), "count = %u\n", i);
 	UNUSED_RESULT(Write(fn, buf, len));
-	uint64_t hashbits = mcx->hashbits;
-	for (int j = 0; j < AV_A_ARRAYSIZE; j++) {
-	    char *t;
-	    if ((hashbits & 1) && (t = av_get(*ac, j))) {
+	for (int j = 0; j < AV_A_ARRAYSIZE; j++)
+	    if (val[j]) {
 		struct iovec iov[4] = {
 		    {.iov_base = av_char[j].name,.iov_len = strlen(av_char[j].name) },
 		    {.iov_base = " = ",.iov_len = 3 },
-		    {.iov_base = t,.iov_len = strlen(t) },
+		    {.iov_base = val[j],.iov_len = strlen(val[j]) },
 		    {.iov_base = "\n",.iov_len = 1 }
 		};
 		UNUSED_RESULT(Writev(fn, iov, 4));
 	    }
-	    hashbits >>= 1;
-	}
 	close(fn);
 	renameat(mcx->dir, mcx->hashfile_tmp, mcx->dir, mcx->hashfile);
     }
 
-    UNUSED_RESULT(seteuid(mcx->euid));
-    UNUSED_RESULT(setegid(mcx->egid));
+    mavis_ids_restore(&ids);
+    if (msg) {
+	logmsg("%s", msg);
+	free(msg);
+    }
 
     DebugOut(DEBUG_MAVIS);
     return MAVIS_DOWN;
+}
+
+// Mavis_send() ends: a refusal that "script interim" kept away from mavis_recv_out() does not stay for the next answer
+#define HAVE_mavis_send_out
+static void mavis_send_out(mavis_ctx *mcx)
+{
+    mcx->refusal = 0;
 }
 
 #include "mavis_glue.c"

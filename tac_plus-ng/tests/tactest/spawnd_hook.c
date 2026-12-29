@@ -20,6 +20,9 @@
  *       pid to "rename-failed"
  *   fail-entropy: while it exists, getentropy() fails with ENOSYS (no getrandom() in the kernel) and open() of
  *       /dev/urandom fails with ENOENT (no /dev, as in a chroot); the hook writes the pid to "entropy-failed"
+ *   fail-setegid: while it exists, setegid() fails with EIO (not a missing permission: mavis_ids_switch() refuses);
+ *       if the file holds "K F", the next K calls pass and only the F calls after them fail; the hook writes the pid
+ *       to "setegid-failed"
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -374,3 +377,41 @@ int __open64_2(const char *path, int flags)
     return open_2_hooked("__open64_2", path, flags);
 }
 #endif
+
+// "K F" in fail-setegid: 1 if this call fails; the file keeps the counts of the calls that come after it
+static int setegid_fails(void)
+{
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/fail-setegid", getenv("TACTEST_SPAWND_HOOK"));
+    int fd = (int) syscall(SYS_openat, AT_FDCWD, path, O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+	return 1;
+    char text[64];
+    ssize_t n = pread(fd, text, sizeof(text) - 1, 0);
+    text[n > 0 ? n : 0] = 0;
+    int skip, fail, fails = 1;
+    if (sscanf(text, "%d %d", &skip, &fail) == 2) {
+	fails = !skip && fail > 0;
+	int len = snprintf(text, sizeof(text), "%d %d\n", skip ? skip - 1 : 0, skip || !fail ? fail : fail - 1);
+	// a count that the file does not keep: the call fails, and the test sees a failure that it did not set
+	if (pwrite(fd, text, (size_t) len, 0) != len || ftruncate(fd, (off_t) len))
+	    fails = 1;
+    }
+    close(fd);
+    return fails;
+}
+
+int setegid(gid_t gid)
+{
+    static int (*real)(gid_t);
+    if (!real)
+	real = (int (*)(gid_t)) dlsym(RTLD_NEXT, "setegid");
+    if (armed("fail-setegid", NULL, 0) && setegid_fails()) {
+	char pid[32];
+	snprintf(pid, sizeof(pid), "%d", (int) getpid());
+	create(getenv("TACTEST_SPAWND_HOOK"), "setegid-failed", pid, 1);
+	errno = EIO;
+	return -1;
+    }
+    return real(gid);
+}
