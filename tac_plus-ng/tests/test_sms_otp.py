@@ -10,6 +10,7 @@ to a file (SENDMAIL), and the codes are in a directory of the test
 
 import contextlib
 import fcntl
+import hashlib
 import os
 import re
 import stat
@@ -232,7 +233,7 @@ class SmsOneTimePassword(DaemonTestCase):
         """The mail program sent the code, but the script cannot write the code file: the challenge fails, no code is kept."""
         # a file size limit of 0 for the script (writes fail with EFBIG), not for the mail program
         self.start_sms(self.otp_dir, "trap '' XFSZ\nulimit -S -f 0\n")
-        self.scratch_file("sendmail.sh", f'#!/bin/sh\nulimit -S -f unlimited\ncat >> "{self.mail}"\n', mode=0o755)
+        self.scratch_file("sendmail.sh", f'#!/bin/sh\nulimit -S -f "$(ulimit -H -f)"\ncat >> "{self.mail}"\n', mode=0o755)
         r = self.login("x")
         self.assertEqual(r.status_name, "FAIL", r)
         self.assertFalse(self.challenged(r), "a challenge for a code that the script did not write")
@@ -256,19 +257,59 @@ class SmsOneTimePassword(DaemonTestCase):
             r = s.cont(codes[1] + PIN)
         self.assertEqual(r.status_name, "PASS", f"the new code of the challenge failed (the first code was {code})")
 
-    def test_cleanup_skips_a_locked_file(self):
-        """At its end the script removes the expired code files, but not one that another process holds locked."""
-        os.makedirs(self.otp_dir, 0o700, exist_ok=True)
-        locked, free = (os.path.join(self.otp_dir, c * 64) for c in "ab")
-        for path in (locked, free):
+    def expired_code_files(self, mode, *names):
+        """The code directory with mode, and an expired code file for each name; the paths of the files."""
+        os.makedirs(self.otp_dir, exist_ok=True)
+        os.chmod(self.otp_dir, mode)  # also without the setgid bit of a parent directory
+        paths = [os.path.join(self.otp_dir, name * 64) for name in names]
+        for path in paths:
             with open(path, "w") as f:
                 f.write("serial=1\n")
             os.utime(path, (time.time() - 3600,) * 2)
+        return paths
+
+    def run_to_end(self):
+        """The script with no request: it cleans up at its end."""
+        with open(self.stderr, "a") as err:
+            subprocess.run([PERL, SMS_PL], input=b"", stderr=err, timeout=30, check=True, env=dict(os.environ, SMS_OTP_DIR=self.otp_dir))
+
+    def test_cleanup_skips_a_locked_file(self):
+        """At its end the script removes the expired code files, but not one that another process holds locked."""
+        locked, free = self.expired_code_files(0o700, "a", "b")
         with open(locked, "r+") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
-            subprocess.run([PERL, SMS_PL], input=b"", timeout=30, check=True, env=dict(os.environ, SMS_OTP_DIR=self.otp_dir))
+            self.run_to_end()
         self.assertTrue(os.path.exists(locked), "the script removed a locked code file")
         self.assertFalse(os.path.exists(free), "the script did not remove an expired code file")
+
+    def test_cleanup_in_a_refused_directory(self):
+        """The script does not clean up a code directory that it refuses (here mode 0755)."""
+        (expired,) = self.expired_code_files(0o755, "a")
+        self.run_to_end()
+        self.assertTrue(os.path.exists(expired), "the script removed a file from a directory with mode 0755")
+        self.assert_refused()
+
+    def test_umask_777(self):
+        """With umask 0777 the script still makes its directory with mode 0700 and its code file with mode 0600."""
+        self.start_sms(self.otp_dir, "umask 0777\n")
+        code = self.first_code()
+        self.assertEqual(stat.S_IMODE(os.lstat(self.otp_dir).st_mode), 0o700)
+        (name,) = self.code_files()
+        self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(self.otp_dir, name)).st_mode), 0o600)
+        r = self.login(code + PIN)
+        self.assertEqual(r.status_name, "PASS", r)
+
+    def test_code_file_that_cannot_be_opened(self):
+        """A directory has the name of the code file: the challenge fails before it sends a code."""
+        with self.d.connect() as c:
+            address = c.sock.getsockname()[0]
+        os.makedirs(self.otp_dir, exist_ok=True)
+        os.chmod(self.otp_dir, 0o700)
+        os.mkdir(os.path.join(self.otp_dir, "".join(hashlib.md5(t.encode()).hexdigest() for t in ("alice", address))))
+        r = self.login("x")
+        self.assertEqual(r.status_name, "FAIL", r)
+        self.assertFalse(self.challenged(r), "a challenge for a code file that the script cannot open")
+        self.assertEqual(self.codes(), [], "a code was sent that the script cannot keep")
 
     def assert_refused(self):
         with open(self.stderr) as f:

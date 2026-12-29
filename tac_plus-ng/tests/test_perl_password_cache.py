@@ -189,7 +189,8 @@ class Sms(DaemonTestCase):
 
     def test_expired_one_time_password(self):
         otp_dir = os.path.join(os.path.dirname(self.scratch_file("x", "")), "otp")
-        os.mkdir(otp_dir, 0o700)
+        os.mkdir(otp_dir)
+        os.chmod(otp_dir, 0o700)  # also without the setgid bit of a parent directory
         user = "smstest"
         d = self.start_daemon(f"""
 	mavis cache timeout = 120
