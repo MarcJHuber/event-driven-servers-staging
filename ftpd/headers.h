@@ -256,6 +256,8 @@ void cleanup(struct context *, int);
 void cleanup_data(struct context *, int);
 void cleanup_data_reuse(struct context *, int);
 void cleanup_control(struct context *, int);
+int cleanup_data_pending(struct context *);
+void cleanup_data_pending_end(struct context *);
 int cleanup_control_pending(struct context *);
 void cleanup_data_ssl_error(struct context *, int);
 void cleanup_control_ssl_error(struct context *, int);

@@ -121,6 +121,28 @@ void cleanup_ident(struct context *ctx, int cur __attribute__((unused)))
     DebugOut(DEBUG_PROC);
 }
 
+/* the TLS shutdown of the data connection waits for the socket */
+int cleanup_data_pending(struct context *ctx __attribute__((unused)))
+{
+#ifdef WITH_SSL
+    return ctx->dfn > -1 && io_get_cb_i(ctx->io, ctx->dfn) == (void *) ssl_cleanup_data;
+#else
+    return 0;
+#endif
+}
+
+/* ends a TLS shutdown of the data connection that still waits: free its SSL object and close it */
+void cleanup_data_pending_end(struct context *ctx __attribute__((unused)))
+{
+#ifdef WITH_SSL
+    if (cleanup_data_pending(ctx)) {
+	SSL_free(ctx->ssl_d);
+	ctx->ssl_d = NULL;
+	cleanup_data_finish(ctx, ctx->dfn);
+    }
+#endif
+}
+
 /* the TLS shutdown of the session end waits for the socket */
 int cleanup_control_pending(struct context *ctx)
 {
@@ -218,12 +240,10 @@ void cleanup_data(struct context *ctx, int cur __attribute__((unused)))
 
     if (ctx->dfn > -1) {
 	ctx->iomode = IOMODE_dunno, ctx->iomode_fixed = 0;
-#ifdef WITH_SSL
-	if (io_get_cb_i(ctx->io, ctx->dfn) == (void *) ssl_cleanup_data) {
+	if (cleanup_data_pending(ctx)) {
 	    Debug((DEBUG_PROC, "- %s #C\n", __func__));
 	    return;
 	}
-#endif
 
 	if (io_sched_del(ctx->io, ctx, (void *) cleanup_data)) {
 	    if (io_get_cb_i(ctx->io, ctx->dfn) == (void *) connect_data)
