@@ -155,6 +155,20 @@ class BackendProfile(PasswordCopiesCase):
             self.assertEqual(c.pap("bob", "bobpw").status_name, "PASS")
         self.assert_no_copies(passwords=(key,))
 
+    @unittest.skipUnless(PSK, "a build without TLS-PSK")
+    @needs_loopback_net
+    def test_rejected_base64_psk(self):
+        """The base64 PSK parse erases its decode buffer also when the PSK is malformed or too long."""
+        for name, tail in (("malformed", "."), ("too-long", "")):
+            with self.subTest(name):
+                psk = marker("profile-psk-" + name).encode()
+                # a length of 3n, so no "=" ends the decode; the start of a large stack buffer stays longest
+                value = base64.b64encode(psk + b"p" * (3000 - len(psk))).decode() + tail
+                Stub(self.daemon).set(users={"bob": {"password": "bobpw"}},
+                                      hosts={self.HOST: f'{{ tls psk key = base64 "{value}" }}'})
+                self.assertRejected(source=self.HOST, msg="the daemon accepted the host")
+                self.assert_no_copies(passwords=(psk,))
+
     def test_enable_password(self):
         enable = marker("profile-enable")
         Stub(self.daemon).set(users={"bob": {"password": "bobpw", "profile": f"{{ enable 15 = clear {enable} }}"}})

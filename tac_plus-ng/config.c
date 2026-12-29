@@ -1542,13 +1542,16 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
 	    size_t len = strlen(sym->buf);
 	    size_t bufsize = len * 3 / 4 + 1, buflen = bufsize;
 	    char buf[bufsize];
-	    if (base64dec(sym->buf, len, buf, &buflen))
-		parse_error(sym, "Base64 PSK is malformed");
-	    psk_check_length(sym, buflen);
-	    host->tls_psk_key->key.txt = alloc_secret(sym, host->mem, buflen);
-	    host->tls_psk_key->key.len = buflen;
-	    memcpy(host->tls_psk_key->key.txt, buf, buflen);
+	    // parse_error() does not return: erase buf first
+	    char *error = base64dec(sym->buf, len, buf, &buflen) ? "Base64 PSK is malformed" : psk_length_error(buflen);
+	    if (!error) {
+		host->tls_psk_key->key.txt = alloc_secret(sym, host->mem, buflen);
+		host->tls_psk_key->key.len = buflen;
+		memcpy(host->tls_psk_key->key.txt, buf, buflen);
+	    }
 	    memwipe(buf, bufsize);
+	    if (error)
+		parse_error(sym, "%s", error);
 	    sym_get(sym);
 	    return;
 	}
