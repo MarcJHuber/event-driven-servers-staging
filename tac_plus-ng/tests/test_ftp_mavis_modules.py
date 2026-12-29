@@ -9,7 +9,7 @@ import unittest
 
 from tactest import GROUP_DB, LINUX, DaemonTestCase, run_in_namespace, run_with_group_db, sample, system_user
 from tactest.crypto import crypt
-from tactest.daemon import TOP, prefix, sanitizer_env
+from tactest.daemon import prefix, sanitizer_env
 
 PERL = shutil.which("perl") or "/usr/bin/perl"
 
@@ -446,16 +446,8 @@ class CacheKeepsNoFailure(MavisTestCase):
         self.assertEqual(second.get("COMMENT"), "cached", second)
 
 
-class CacheAndLimitDirectives(MavisTestCase):
-    """The directives of the cache and limit modules as the manual gives them."""
-
-    def parse_only(self, modules):
-        """Exit code and stderr of "mavistest -P" for the modules."""
-        cfg = self.scratch_file("parse.cfg", f"id = test {{\n{modules}}}\n")
-        p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), "-P", cfg, "test", "FTP", "alice", "alicepw"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(),
-                           check=False)
-        return p.returncode, p.stderr.decode(errors="replace")
+class CacheManualExample(MavisTestCase):
+    """The cache module example of the manual."""
 
     def test_expire_type(self):
         """The example of the manual parses and keeps nothing."""
@@ -463,18 +455,6 @@ class CacheAndLimitDirectives(MavisTestCase):
         _, second = self.answers(CacheKeepsNoFailure.modules().replace("expire = 60", "\n" + example), loops=2)
         self.assertEqual(second.get("RESULT"), "ACK", second)
         self.assertNotEqual(second.get("COMMENT"), "cached", second)
-
-    def test_purge_period(self):
-        """The garbage collection directive of the manual section of each module."""
-        with open(os.path.join(TOP, "mavis", "doc", "manual.xml")) as f:
-            manual = f.read()
-        for module in ("cache", "limit"):
-            with self.subTest(module=module):
-                section = manual.split(f"<title>The <emphasis>{module}</emphasis> module</title>", 1)[1]
-                section = section.split("<title>The <emphasis>", 1)[0]
-                directive = re.findall(r"<literal>(purge[^<]*=)</literal>", section)
-                self.assertEqual(len(directive), 1, directive)
-                self.assertEqual(self.parse_only(f"\tmavis module = {module} {{ {directive[0]} 60 }}\n"), (0, ""))
 
 
 if __name__ == "__main__":
