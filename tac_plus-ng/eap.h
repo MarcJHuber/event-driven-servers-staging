@@ -106,6 +106,12 @@ struct eap_cached_reply {
     size_t state_len;
 };
 
+/* EAP methods that are still available, in server order (eap-method). */
+struct eap_methods {
+    u_char type[2];		/* EAP_TYPE_TLS, EAP_TYPE_MD5 */
+    u_char count;
+};
+
 struct eap_session {
     u_char state[EAP_STATE_LEN];
     size_t state_len;
@@ -120,7 +126,7 @@ struct eap_session {
     u_char success_identifier;	/* identifier for EAP-Success/Failure */
     u_char first_rad_id;	/* RADIUS identifier of the creating request */
     u_char first_rad_auth[16];	/* its Request Authenticator */
-    u_char first_type;		/* EAP_TYPE_IDENTITY or EAP_TYPE_TLS */
+    u_char first_type;		/* EAP_TYPE_IDENTITY, EAP_TYPE_TLS or EAP_TYPE_MD5 */
     u_short mtu;		/* largest EAP packet to send to the peer */
     u_short framed_mtu;	/* lowest valid Framed-MTU seen, 0 if none */
     int invalid;		/* invalid packets seen */
@@ -136,8 +142,7 @@ struct eap_session {
 #define EAP_F_NAS_80211     0x200	/* NAS-Port-Type 19: IEEE 802.11 */
 #define EAP_F_AUTHZ_PENDING 0x400
 #define EAP_F_MD5           0x800
-#define EAP_F_NAK_PROPOSED_TLS 0x1000
-#define EAP_F_NAK_PROPOSED_MD5 0x2000
+    struct eap_methods methods;	/* methods not offered yet */
 
     enum eap_tls_state tls_state;
     str_t identity;		/* EAP-Response/Identity, unauthenticated */

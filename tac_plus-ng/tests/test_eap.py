@@ -1768,6 +1768,25 @@ class EapTlsTestCase(DaemonTestCase):
         assert_reply_message_authenticator(reply, expected)
         return reply
 
+    def client_hello_reply(self, client, state, identifier):
+        """Answer the TLS Start (identifier) on the State with a ClientHello; return the reply."""
+        peer = EapTlsPeer(client, self.ca, "cert-user", cert=self.client_cert)
+        peer.state = state
+        try:
+            peer.sslobj.do_handshake()
+        except ssl.SSLWantReadError:
+            pass
+        hello = peer.outgoing.read()
+        self.assertTrue(hello, "no ClientHello produced")
+        return peer.send_eap(radius.eap_tls_packet(radius.EAP_RESPONSE, identifier, 0, hello))
+
+    def assert_server_flight(self, reply):
+        """The reply to a ClientHello carries the server flight: a TLS handshake record."""
+        self.assertEqual(reply.code_name, "Access-Challenge", reply)
+        _, _, data, _ = EapTlsPeer.parse_request(radius.eap_from_reply(reply))
+        self.assertTrue(data, "server sent no TLS data")
+        self.assertEqual(data[0], 22, "expected a TLS handshake record, got %r" % data[:8])
+
     def assert_eap_failure(self, peer):
         """The final ACK gets an Access-Reject carrying EAP-Failure and its identifier."""
         ack_identifier, reply = peer.handshake_reply()
@@ -3054,27 +3073,25 @@ class EapFailedSessionMalformedRequest(EapTlsTestCase):
         self.assertEqual(start[4], radius.EAP_TYPE_TLS, start)
         return state, start[1]
 
-    def assert_failure_then_failed(self, c, state, failure_identifier, nak_identifier, malformed):
-        """The malformed request fails, and a valid Nak on that State fails too.
+    def assert_failure_then_failed(self, c, state, failure_identifier, start_identifier, malformed):
+        """The malformed request fails, and a valid ClientHello on that State fails too.
 
         failure_identifier is the identifier of the malformed request (0 for
-        EAP-Start); nak_identifier is the outstanding identifier of the TLS
-        Start, so the Nak fails at the failed-session guard, not at the
-        identifier check.
+        EAP-Start); start_identifier is the outstanding identifier of the TLS
+        Start, so the ClientHello fails at the failed-session guard, not at
+        the identifier check.
         """
         r = self.exchange_checked(c, malformed)
         self.assertEqual(r.code_name, "Access-Reject", r)
         self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(r)),
                          (radius.EAP_FAILURE, failure_identifier, 4))
 
-        # The session is over: a Nak that would otherwise get a TLS Start
-        # must get EAP-Failure instead.
-        nak = radius.eap_packet(radius.EAP_RESPONSE, nak_identifier, radius.EAP_TYPE_NAK,
-                                bytes([radius.EAP_TYPE_TLS]))
-        r = self.exchange_checked(c, access_request(nak, state))
+        # The session is over: a ClientHello that would otherwise get the
+        # server flight must get EAP-Failure instead.
+        r = self.client_hello_reply(c, state, start_identifier)
         self.assertEqual(r.code_name, "Access-Reject", r)
         self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(r)),
-                         (radius.EAP_FAILURE, nak_identifier, 4))
+                         (radius.EAP_FAILURE, start_identifier, 4))
 
     def test_malformed_eap_length_ends_the_session(self):
         c = self.radius("radsecret")
@@ -3102,7 +3119,7 @@ class EapFailedSessionMalformedRequest(EapTlsTestCase):
             (radius.USER_NAME, b"cert-user"),
             (radius.EAP_MESSAGE, b""),
             (radius.STATE, state)])
-        # EAP-Start carries no EAP identifier; the Nak uses the Start's.
+        # EAP-Start carries no EAP identifier; the ClientHello uses the Start's.
         self.assert_failure_then_failed(c, state, 0, identifier, malformed)
 
 
@@ -3192,57 +3209,6 @@ class EapCacheDigestPaddingLarge(EapTlsTestCase):
         self.assertEqual(reply.code_name, "Access-Accept", reply)
         self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(reply)),
                          (radius.EAP_SUCCESS, ack_eap[1], 4))
-
-
-class EapNakDuringTlsFlight(EapTlsTestCase):
-    """A Nak after TLS started, or during ClientHello reassembly, fails."""
-
-    def client_hello(self, peer):
-        try:
-            peer.sslobj.do_handshake()
-        except ssl.SSLWantReadError:
-            hello = peer.outgoing.read()
-        else:
-            raise AssertionError("handshake completed without a client flight")
-        self.assertTrue(hello, "no ClientHello produced")
-        return hello
-
-    def test_nak_after_the_handshake_started_fails(self):
-        c = self.radius("radsecret")
-        peer = EapTlsPeer(c, self.ca, "cert-user", cert=self.client_cert)
-        peer.start()
-        hello = self.client_hello(peer)
-        reply = peer.send_eap(radius.eap_tls_packet(radius.EAP_RESPONSE,
-                                                    peer.identifier, 0, hello))
-        self.assertEqual(reply.code_name, "Access-Challenge", reply)
-        identifier, _, _, _ = peer.parse_request(radius.eap_from_reply(reply))
-
-        nak = radius.eap_packet(radius.EAP_RESPONSE, identifier, radius.EAP_TYPE_NAK,
-                                bytes([radius.EAP_TYPE_TLS]))
-        reply = peer.send_eap(nak)
-        self.assertEqual(reply.code_name, "Access-Reject", reply)
-        self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(reply)),
-                         (radius.EAP_FAILURE, identifier, 4))
-
-    def test_nak_during_client_hello_reassembly_fails(self):
-        c = self.radius("radsecret")
-        peer = EapTlsPeer(c, self.ca, "cert-user", cert=self.client_cert)
-        peer.start()
-        hello = self.client_hello(peer)
-        self.assertGreater(len(hello), 10)
-
-        first = radius.eap_tls_packet(radius.EAP_RESPONSE, peer.identifier,
-                                      radius.EAP_TLS_L | radius.EAP_TLS_M,
-                                      hello[:10], total=len(hello))
-        reply = peer.send_eap(first)
-        peer.expect_fragment_ack(reply)
-
-        nak = radius.eap_packet(radius.EAP_RESPONSE, peer.identifier,
-                                radius.EAP_TYPE_NAK, bytes([radius.EAP_TYPE_TLS]))
-        reply = peer.send_eap(nak)
-        self.assertEqual(reply.code_name, "Access-Reject", reply)
-        self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(reply)),
-                         (radius.EAP_FAILURE, peer.identifier, 4))
 
 
 class EapCompletedSessionCacheSurvivesMalformed(EapTlsTestCase):
@@ -4719,9 +4685,7 @@ class EapExpiredState(EapTlsTestCase):
 
         time.sleep(3.0)     # timeout = 1, the periodic handler runs every 2 s
 
-        nak = radius.eap_packet(radius.EAP_RESPONSE, identifier, radius.EAP_TYPE_NAK,
-                                bytes([radius.EAP_TYPE_TLS]))
-        reply = self.exchange_checked(c, access_request(nak, state))
+        reply = self.client_hello_reply(c, state, identifier)
         self.assertEqual(reply.code_name, "Access-Reject", reply)
         self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(reply)),
                          (radius.EAP_FAILURE, identifier, 4))
@@ -4737,11 +4701,6 @@ class EapSessionCap(EapTlsTestCase):
         r = self.exchange_checked(c, access_request(eap))
         self.assertEqual(r.code_name, "Access-Challenge", r)
         return radius.eap_from_reply(r)[1], (r.get(radius.STATE) or [None])[0]
-
-    def nak(self, c, identifier, state):
-        eap = radius.eap_packet(radius.EAP_RESPONSE, identifier, radius.EAP_TYPE_NAK,
-                                bytes([radius.EAP_TYPE_TLS]))
-        return self.exchange_checked(c, access_request(eap, state))
 
     def test_active_sessions_are_not_evicted_at_cap(self):
         """RFC 5080 2.2.2: a retransmitted initial request must not evict a
@@ -4760,13 +4719,9 @@ class EapSessionCap(EapTlsTestCase):
         self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(reply)),
                          (radius.EAP_FAILURE, 1, 4))
 
-        # Neither active session was evicted: both answer a Nak with TLS Start.
+        # Neither active session was evicted: both answer a ClientHello with the server flight.
         for identifier, state in ((ident1, state1), (ident2, state2)):
-            reply = self.nak(c, identifier, state)
-            self.assertEqual(reply.code_name, "Access-Challenge", reply)
-            eap = radius.eap_from_reply(reply)
-            self.assertEqual(eap[4], radius.EAP_TYPE_TLS, eap)
-            self.assertTrue(eap[5] & radius.EAP_TLS_S, eap)
+            self.assert_server_flight(self.client_hello_reply(c, state, identifier))
 
 
 class EapSessionCapExpiry(EapTlsTestCase):
@@ -4780,11 +4735,6 @@ class EapSessionCapExpiry(EapTlsTestCase):
         self.assertEqual(r.code_name, "Access-Challenge", r)
         return radius.eap_from_reply(r)[1], (r.get(radius.STATE) or [None])[0]
 
-    def nak(self, c, identifier, state):
-        eap = radius.eap_packet(radius.EAP_RESPONSE, identifier, radius.EAP_TYPE_NAK,
-                                bytes([radius.EAP_TYPE_TLS]))
-        return self.exchange_checked(c, access_request(eap, state))
-
     def test_expired_session_is_evicted_for_a_new_initial_request(self):
         c = self.radius("radsecret")
         ident1, state1 = self.identity(c)
@@ -4794,14 +4744,12 @@ class EapSessionCapExpiry(EapTlsTestCase):
         self.assertTrue(state2)
         self.assertNotEqual(state1, state2)
 
-        # The expired State is gone; the new session answers a Nak.
-        reply = self.nak(c, ident1, state1)
+        # The expired State is gone; the new session answers a ClientHello.
+        reply = self.client_hello_reply(c, state1, ident1)
         self.assertEqual(reply.code_name, "Access-Reject", reply)
         self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(reply)),
                          (radius.EAP_FAILURE, ident1, 4))
-        reply = self.nak(c, ident2, state2)
-        self.assertEqual(reply.code_name, "Access-Challenge", reply)
-        self.assertEqual(radius.eap_from_reply(reply)[4], radius.EAP_TYPE_TLS, reply)
+        self.assert_server_flight(self.client_hello_reply(c, state2, ident2))
 
 
 @needs_crypto
@@ -5039,13 +4987,50 @@ class EapOversizedFirstReply(EapTlsTestCase):
     POLICY = EAP_ONE_MAX_SESSION_POLICY
 
     def test_oversized_first_reply_does_not_hold_the_only_slot(self):
+        self.assert_oversized_first_reply_frees_the_slot(
+            radius.eap_packet(radius.EAP_RESPONSE, 1, radius.EAP_TYPE_IDENTITY, b"cert-user"))
+
+    def test_oversized_reply_to_a_nak_does_not_hold_the_only_slot(self):
+        self.assert_oversized_first_reply_frees_the_slot(
+            radius.eap_packet(radius.EAP_RESPONSE, 1, radius.EAP_TYPE_NAK, bytes([radius.EAP_TYPE_TLS])))
+
+    def md5_tls_policy(self):
+        policy = EAP_MD5_TLS_POLICY.replace("\t\teap-method = md5,tls\n",
+                                            "\t\teap-method = md5,tls\n\t\tmax-sessions = 1\n")
+        self.assertIn("max-sessions = 1", policy)
+        return policy
+
+    def test_oversized_md5_challenge_does_not_hold_the_only_slot(self):
+        self.assert_oversized_first_reply_frees_the_slot(
+            radius.eap_packet(radius.EAP_RESPONSE, 1, radius.EAP_TYPE_IDENTITY, b"cert-user"),
+            self.md5_tls_policy(), EAP_TYPE_MD5)
+
+    def test_oversized_identity_request_to_a_nak_md5_does_not_hold_the_only_slot(self):
+        self.assert_oversized_first_reply_frees_the_slot(
+            radius.eap_packet(radius.EAP_RESPONSE, 1, radius.EAP_TYPE_NAK, bytes([EAP_TYPE_MD5])),
+            self.md5_tls_policy(), EAP_TYPE_MD5)
+
+    def test_rejected_nak_does_not_hold_the_only_slot(self):
         server = self.server_certificate()
-        body = self.POLICY % (server[0], server[1], self.ca.cert)
+        d = self.start_daemon(self.POLICY % (server[0], server[1], self.ca.cert), udp=True)
+        c = self.radius("radsecret", daemon=d)
+        for types in ((EAP_TYPE_MD5,), (0,), (26,)):
+            with self.subTest(types=types):
+                peer = EapMd5Peer(self, c, "cert-user")
+                reply = peer.nak(1, *types)
+                self.assertEqual(reply.code_name, "Access-Reject", reply)
+                self.assertFalse(reply.get(radius.STATE), reply.get(radius.STATE))
+        reply = EapMd5Peer(self, c, "cert-user").identity_response()
+        self.assertEqual(reply.code_name, "Access-Challenge", reply)
+        self.assertEqual(radius.eap_from_reply(reply)[4], radius.EAP_TYPE_TLS, radius.eap_from_reply(reply))
+
+    def assert_oversized_first_reply_frees_the_slot(self, eap, policy=None, offer=radius.EAP_TYPE_TLS):
+        server = self.server_certificate()
+        body = (policy or self.POLICY) % (server[0], server[1], self.ca.cert)
         d = self.start_daemon(body, udp=True)
         c = self.radius("radsecret", daemon=d)
 
         values = [b"p" * 253] * 15 + [b"p" * 212]
-        eap = radius.eap_packet(radius.EAP_RESPONSE, 1, radius.EAP_TYPE_IDENTITY, b"cert-user")
         request = radius.Packet(radius.ACCESS_REQUEST, identifier=24,
                                 attributes=radius.eap_attributes(eap) +
                                            [(radius.PROXY_STATE, v) for v in values])
@@ -5061,8 +5046,7 @@ class EapOversizedFirstReply(EapTlsTestCase):
                                             radius.eap_attributes(eap2))
         reply2 = self.exchange_checked(c, request2)
         self.assertEqual(reply2.code_name, "Access-Challenge", reply2)
-        self.assertEqual(radius.eap_from_reply(reply2)[4], radius.EAP_TYPE_TLS,
-                         radius.eap_from_reply(reply2))
+        self.assertEqual(radius.eap_from_reply(reply2)[4], offer, radius.eap_from_reply(reply2))
 
     def test_oversized_eap_start_reply_does_not_touch_a_freed_session(self):
         """EAP-Start's oversized first reply must not set a flag after free.
@@ -5120,27 +5104,28 @@ class EapInitialDuplicateNegative(EapInitialDuplicateHelpers, EapTlsTestCase):
 
     def test_replayed_initial_request_after_advance_is_a_new_session(self):
         c = self.radius("radsecret")
-        request = self.identity_request(23, os.urandom(16))
+        request = radius.Packet(radius.ACCESS_REQUEST, identifier=23, authenticator=os.urandom(16),
+                                attributes=[(radius.USER_NAME, b"cert-user"), (radius.EAP_MESSAGE, b"")])
         raw = request.encode(c.secret, message_authenticator=True)
 
         c.send_raw(raw)
         first = self.recv_checked(c, request)
-        eap1 = self.assert_tls_start(first)
+        eap1 = self.assert_identity_request(first)
         state1 = (first.get(radius.STATE) or [None])[0]
         self.assertTrue(state1)
 
-        # Advance the conversation: the State-bearing Nak is accepted,
+        # Advance the conversation: the State-bearing Identity is accepted,
         # refreshes expires and clears EAP_F_FIRST_PENDING.
-        nak = radius.eap_packet(radius.EAP_RESPONSE, eap1[1],
-                                radius.EAP_TYPE_NAK, bytes([radius.EAP_TYPE_TLS]))
-        advanced = self.exchange_checked(c, access_request(nak, state1))
+        identity = radius.eap_packet(radius.EAP_RESPONSE, eap1[1],
+                                     radius.EAP_TYPE_IDENTITY, b"cert-user")
+        advanced = self.exchange_checked(c, access_request(identity, state1))
         eap_advanced = self.assert_tls_start(advanced)
         self.assertEqual(advanced.get(radius.STATE), [state1])
 
         # The original no-State request is now a new conversation.
         c.send_raw(raw)
         replay = self.recv_checked(c, request)
-        self.assert_tls_start(replay)
+        self.assert_identity_request(replay)
         state2 = (replay.get(radius.STATE) or [None])[0]
         self.assertTrue(state2)
         self.assertNotEqual(state1, state2)
@@ -5526,6 +5511,18 @@ class EapProtocol(EapTlsTestCase):
         self.assertEqual(r.code_name, "Access-Reject", r)
         self.assertEqual(radius.eap_from_reply(r),
                          struct.pack("!BBH", radius.EAP_RESPONSE, 7, 6) + bytes([3, 13]))
+
+    def test_nak_tls_to_tls_start_gets_failure(self):
+        """The TLS Start took TLS from the list: a Nak(TLS) gets EAP-Failure, no second TLS Start."""
+        c = self.radius("radsecret")
+        eap = radius.eap_packet(radius.EAP_RESPONSE, 1, radius.EAP_TYPE_IDENTITY, b"cert-user")
+        r = self.exchange_checked(c, access_request(eap))
+        self.assertEqual(r.code_name, "Access-Challenge", r)
+        identifier = radius.eap_from_reply(r)[1]
+        nak = radius.eap_packet(radius.EAP_RESPONSE, identifier, radius.EAP_TYPE_NAK, bytes([radius.EAP_TYPE_TLS]))
+        r = self.exchange_checked(c, access_request(nak, r.get(radius.STATE)[0]))
+        self.assertEqual(r.code_name, "Access-Reject", r)
+        self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(r)), (radius.EAP_FAILURE, identifier, 4))
 
     def test_nak_without_tls_gets_failure(self):
         c = self.radius("radsecret")
@@ -7862,13 +7859,11 @@ class EapMd5Login(EapMd5TestCase):
 class EapMd5Nak(EapInitialDuplicateHelpers, EapMd5TestCase):
     """RFC 3748 5.3.1: a Nak to the MD5-Challenge or as the first request."""
 
-    def test_nak_md5_gets_new_challenge(self):
+    def test_nak_md5_to_md5_challenge_gets_failure(self):
+        """The MD5-Challenge took MD5 from the list: a Nak(MD5) gets EAP-Failure, no new challenge."""
         peer = self.peer()
         identifier, challenge = peer.challenge(peer.identity_response())
-        identifier2, challenge2 = peer.challenge(peer.nak(identifier, EAP_TYPE_MD5))
-        self.assertNotEqual(challenge, challenge2)
-        reply = peer.md5_response(identifier2, eap_md5_value(identifier2, b"md5-secret", challenge2))
-        self.assert_accept(reply, identifier2)
+        self.assert_reject(peer.nak(identifier, EAP_TYPE_MD5), identifier)
 
     def test_nak_unsupported_method_gets_failure(self):
         for types in ((radius.EAP_TYPE_TLS,), (26,), (0,)):
@@ -8085,13 +8080,22 @@ EAP_TLS_MD5_POLICY = eap_policy(users=EAP_USERS + """
 """).replace("eap-method = tls", "eap-method = tls,md5")
 
 
-class EapTlsAndMd5(EapTlsTestCase):
+class EapTlsAndMd5(EapInitialDuplicateHelpers, EapTlsTestCase):
     """eap-method = tls,md5: TLS first, MD5 after a Nak."""
 
     POLICY = EAP_TLS_MD5_POLICY
 
     def md5_peer(self):
         return EapMd5Peer(self, self.radius("radsecret"), "md5-user")
+
+    def assert_failure(self, reply, identifier):
+        self.assertEqual(reply.code_name, "Access-Reject", reply)
+        self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(reply)),
+                         (radius.EAP_FAILURE, identifier, 4))
+
+    def md5_login(self, peer, identifier, challenge):
+        reply = peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge))
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
 
     def test_tls_login(self):
         peer = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=self.client_cert)
@@ -8103,8 +8107,7 @@ class EapTlsAndMd5(EapTlsTestCase):
         eap = radius.eap_from_reply(peer.identity_response())
         self.assertEqual(eap[4], radius.EAP_TYPE_TLS, eap)
         identifier, challenge = peer.challenge(peer.nak(eap[1], EAP_TYPE_MD5))
-        reply = peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge))
-        self.assertEqual(reply.code_name, "Access-Accept", reply)
+        self.md5_login(peer, identifier, challenge)
 
     def test_nak_without_state_gets_md5_login(self):
         peer = self.md5_peer()
@@ -8114,18 +8117,324 @@ class EapTlsAndMd5(EapTlsTestCase):
         # the session keeps the Nak: the Identity response gets the MD5-Challenge, no second Nak
         self.assertEqual(radius.eap_from_reply(reply)[4], EAP_TYPE_MD5, reply)
         identifier, challenge = peer.challenge(reply)
-        reply = peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge))
-        self.assertEqual(reply.code_name, "Access-Accept", reply)
+        # a retransmitted Identity response gets the same MD5-Challenge from the reply cache
+        again = peer.identity_response(eap[1])
+        self.assertEqual(peer.challenge(again), (identifier, challenge))
+        self.assertEqual(again.get(radius.STATE), reply.get(radius.STATE))
+        self.assertTrue(reply.get(radius.STATE), reply)
+        self.md5_login(peer, identifier, challenge)
+
+    def test_nak_without_state_takes_the_first_client_method(self):
+        """The first method of the Nak that the server has wins, not the server order."""
+        peer = self.md5_peer()
+        eap = self.assert_identity_request(peer.nak(1, EAP_TYPE_MD5, radius.EAP_TYPE_TLS))
+        identifier, challenge = peer.challenge(peer.identity_response(eap[1]))
+        self.md5_login(peer, identifier, challenge)
+        self.assert_tls_start(self.md5_peer().nak(1, radius.EAP_TYPE_TLS, EAP_TYPE_MD5))
+        # unknown types before the known ones are skipped
+        peer = self.md5_peer()
+        eap = self.assert_identity_request(peer.nak(1, 26, 99, EAP_TYPE_MD5, radius.EAP_TYPE_TLS))
+        identifier, challenge = peer.challenge(peer.identity_response(eap[1]))
+        self.md5_login(peer, identifier, challenge)
+        # a Nak with more than 255 types
+        self.assert_identity_request(self.md5_peer().nak(1, *([26] * 300 + [EAP_TYPE_MD5])))
+
+    def test_nak_md5_and_tls_without_state_keeps_tls_for_a_later_nak(self):
+        """The Nak moved MD5 to the front and kept TLS: a Nak(TLS) to the MD5-Challenge gets TLS."""
+        peer = EapMd5Peer(self, self.radius("radsecret"), "cert-user")
+        eap = self.assert_identity_request(peer.nak(1, EAP_TYPE_MD5, radius.EAP_TYPE_TLS))
+        identifier, challenge = peer.challenge(peer.identity_response(eap[1]))
+        eap = self.assert_tls_start(peer.nak(identifier, radius.EAP_TYPE_TLS))
+        self.complete_handshake(peer.client, peer.state, eap[1])
+
+    def test_nak_tls_to_the_identity_request_of_a_nak_md5_gets_tls(self):
+        """A Nak(MD5) without State does not offer MD5 yet: a Nak(TLS) to its Identity request gets TLS."""
+        peer = EapMd5Peer(self, self.radius("radsecret"), "cert-user")
+        eap = self.assert_identity_request(peer.nak(1, EAP_TYPE_MD5))
+        first = peer.nak(eap[1], radius.EAP_TYPE_TLS)
+        # a retransmitted Nak(TLS) gets the same TLS Start from the reply cache
+        again = peer.nak(eap[1], radius.EAP_TYPE_TLS)
+        self.assertEqual(radius.eap_from_reply(again), radius.eap_from_reply(first))
+        self.assertEqual(again.get(radius.STATE), first.get(radius.STATE))
+        eap = self.assert_tls_start(again)
+        self.complete_handshake(peer.client, peer.state, eap[1])
+
+    def test_nak_after_a_failed_request_fails(self):
+        """A malformed request ends the session: a Nak(MD5), with MD5 still in the list, gets EAP-Failure."""
+        peer = self.md5_peer()
+        eap = self.assert_tls_start(peer.identity_response())
+        malformed = struct.pack("!BBH", radius.EAP_RESPONSE, eap[1], 3) + bytes([radius.EAP_TYPE_TLS, 0])
+        self.assert_failure(peer.send(malformed), eap[1])
+        self.assert_failure(peer.nak(eap[1], EAP_TYPE_MD5), eap[1])
+
+    def test_retransmitted_nak_gets_the_same_challenge(self):
+        """The reply cache answers the same Nak again: the retransmission is not a second Nak."""
+        peer = self.md5_peer()
+        start = peer.identity_response()
+        eap = self.assert_tls_start(start)
+        self.assertTrue(start.get(radius.STATE), start)
+        first = peer.nak(eap[1], EAP_TYPE_MD5)
+        again = peer.nak(eap[1], EAP_TYPE_MD5)
+        self.assertEqual(peer.challenge(again), peer.challenge(first))
+        self.assertEqual(first.get(radius.STATE), start.get(radius.STATE))
+        self.assertEqual(again.get(radius.STATE), start.get(radius.STATE))
+        identifier, challenge = peer.challenge(first)
+        self.md5_login(peer, identifier, challenge)
+
+    def test_nak_tls_and_md5_to_tls_start_gets_md5_login(self):
+        """The TLS Start took TLS from the list: Nak(TLS, MD5) gets the MD5-Challenge, not a second TLS Start."""
+        peer = self.md5_peer()
+        eap = self.assert_tls_start(peer.identity_response())
+        identifier, challenge = peer.challenge(peer.nak(eap[1], radius.EAP_TYPE_TLS, EAP_TYPE_MD5))
+        self.md5_login(peer, identifier, challenge)
+
+    def test_nak_tls_to_tls_start_gets_failure(self):
+        """The failure ends the session: a later Nak(MD5) fails too, though MD5 was never offered."""
+        peer = self.md5_peer()
+        eap = self.assert_tls_start(peer.identity_response())
+        self.assert_failure(peer.nak(eap[1], radius.EAP_TYPE_TLS), eap[1])
+        self.assert_failure(peer.nak(eap[1], EAP_TYPE_MD5), eap[1])
+
+    def test_nak_without_state_advances_the_identifier(self):
+        """RFC 3748 4.1: the reply to a Nak without State has the next identifier."""
+        for identifier in (7, 255):
+            with self.subTest(identifier=identifier):
+                peer = self.md5_peer()
+                eap = self.assert_tls_start(peer.nak(identifier, radius.EAP_TYPE_TLS))
+                self.assertEqual(eap[1], (identifier + 1) & 0xff, eap)
+                # the TLS Start took TLS from the list: a second Nak(TLS) fails
+                self.assert_failure(peer.nak(eap[1], radius.EAP_TYPE_TLS), eap[1])
+                eap = self.assert_identity_request(self.md5_peer().nak(identifier, EAP_TYPE_MD5))
+                self.assertEqual(eap[1], (identifier + 1) & 0xff, eap)
+
+    def test_repeated_nak_md5_gets_failure(self):
+        """The MD5-Challenge took MD5 from the list: a second Nak(MD5) gets no new challenge."""
+        peer = self.md5_peer()
+        eap = self.assert_tls_start(peer.identity_response())
+        identifier, challenge = peer.challenge(peer.nak(eap[1], EAP_TYPE_MD5))
+        self.assert_failure(peer.nak(identifier, EAP_TYPE_MD5), identifier)
 
     def test_nak_tls_to_md5_challenge_gets_failure(self):
-        """After the MD5-Challenge the session is an MD5 session: a TLS Start there cannot succeed."""
+        """The TLS Start took TLS from the list: a Nak(TLS) to the MD5-Challenge fails."""
         peer = self.md5_peer()
         eap = radius.eap_from_reply(peer.identity_response())
         identifier, challenge = peer.challenge(peer.nak(eap[1], EAP_TYPE_MD5))
-        reply = peer.nak(identifier, radius.EAP_TYPE_TLS)
+        self.assert_failure(peer.nak(identifier, radius.EAP_TYPE_TLS), identifier)
+
+    def test_nak_with_type_zero_or_no_known_type_gets_failure(self):
+        """RFC 3748 5.3.1: type 0 means no viable alternatives, also next to a method that the server has."""
+        for types in ((), (0,), (0, EAP_TYPE_MD5), (EAP_TYPE_MD5, 0), (EAP_TYPE_MD5, 0, radius.EAP_TYPE_TLS),
+                      (EAP_TYPE_MD5, radius.EAP_TYPE_TLS, 0), (26,), (26, 99)):
+            with self.subTest(types=types):
+                peer = self.md5_peer()
+                eap = self.assert_tls_start(peer.identity_response())
+                self.assert_failure(peer.nak(eap[1], *types), eap[1])
+                self.assert_failure(self.md5_peer().nak(7, *types), 7)
+
+
+class EapNakDuringTlsFlight(EapTlsTestCase):
+    """A Nak after TLS started, or during ClientHello reassembly, fails, also for MD5 that is still in the list."""
+
+    POLICY = EAP_TLS_MD5_POLICY
+
+    def client_hello(self, peer):
+        try:
+            peer.sslobj.do_handshake()
+        except ssl.SSLWantReadError:
+            hello = peer.outgoing.read()
+        else:
+            raise AssertionError("handshake completed without a client flight")
+        self.assertTrue(hello, "no ClientHello produced")
+        return hello
+
+    def test_nak_after_the_handshake_started_fails(self):
+        c = self.radius("radsecret")
+        peer = EapTlsPeer(c, self.ca, "cert-user", cert=self.client_cert)
+        peer.start()
+        hello = self.client_hello(peer)
+        reply = peer.send_eap(radius.eap_tls_packet(radius.EAP_RESPONSE,
+                                                    peer.identifier, 0, hello))
+        self.assertEqual(reply.code_name, "Access-Challenge", reply)
+        identifier, _, _, _ = peer.parse_request(radius.eap_from_reply(reply))
+
+        nak = radius.eap_packet(radius.EAP_RESPONSE, identifier, radius.EAP_TYPE_NAK,
+                                bytes([EAP_TYPE_MD5]))
+        reply = peer.send_eap(nak)
         self.assertEqual(reply.code_name, "Access-Reject", reply)
         self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(reply)),
                          (radius.EAP_FAILURE, identifier, 4))
+
+    def test_nak_before_the_final_ack_fails(self):
+        peer = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=self.client_cert)
+        identifier = peer.handshake_to_final_ack()
+        reply = peer.send_eap(radius.eap_packet(radius.EAP_RESPONSE, identifier, radius.EAP_TYPE_NAK,
+                                                bytes([EAP_TYPE_MD5])))
+        self.assertEqual(reply.code_name, "Access-Reject", reply)
+        self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(reply)),
+                         (radius.EAP_FAILURE, identifier, 4))
+
+    def test_nak_during_client_hello_reassembly_fails(self):
+        c = self.radius("radsecret")
+        peer = EapTlsPeer(c, self.ca, "cert-user", cert=self.client_cert)
+        peer.start()
+        hello = self.client_hello(peer)
+        self.assertGreater(len(hello), 10)
+
+        first = radius.eap_tls_packet(radius.EAP_RESPONSE, peer.identifier,
+                                      radius.EAP_TLS_L | radius.EAP_TLS_M,
+                                      hello[:10], total=len(hello))
+        reply = peer.send_eap(first)
+        peer.expect_fragment_ack(reply)
+
+        nak = radius.eap_packet(radius.EAP_RESPONSE, peer.identifier,
+                                radius.EAP_TYPE_NAK, bytes([EAP_TYPE_MD5]))
+        reply = peer.send_eap(nak)
+        self.assertEqual(reply.code_name, "Access-Reject", reply)
+        self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(reply)),
+                         (radius.EAP_FAILURE, peer.identifier, 4))
+
+
+EAP_MD5_TLS_POLICY = EAP_TLS_MD5_POLICY.replace("eap-method = tls,md5", "eap-method = md5,tls")
+
+
+class EapMd5AndTls(EapInitialDuplicateHelpers, EapTlsTestCase):
+    """eap-method = md5,tls: MD5 first, TLS after a Nak."""
+
+    POLICY = EAP_MD5_TLS_POLICY
+
+    def md5_peer(self, identity="md5-user"):
+        return EapMd5Peer(self, self.radius("radsecret"), identity)
+
+    def eap_start(self, peer):
+        """EAP-Start: the EAP-Request/Identity with State."""
+        request = radius.Packet(radius.ACCESS_REQUEST, attributes=[(radius.USER_NAME, peer.identity.encode()),
+                                                                   (radius.EAP_MESSAGE, b"")])
+        reply = self.exchange_checked(peer.client, request)
+        peer.state = reply.get(radius.STATE)[0]
+        return self.assert_identity_request(reply)
+
+    def assert_failure(self, reply, identifier):
+        self.assertEqual(reply.code_name, "Access-Reject", reply)
+        self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(reply)),
+                         (radius.EAP_FAILURE, identifier, 4))
+
+    def test_identity_gets_md5_login(self):
+        peer = self.md5_peer()
+        identifier, challenge, reply = peer.login("md5-secret")
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+
+    def test_retransmitted_identity_gets_the_same_challenge(self):
+        """RFC 5080 2.2.2: a retransmitted first Access-Request gets the same MD5-Challenge."""
+        peer = self.md5_peer()
+        request = peer.request(radius.eap_packet(radius.EAP_RESPONSE, 1, radius.EAP_TYPE_IDENTITY,
+                                                 peer.identity.encode()))
+        first, again = self.send_identical(peer.client, request)
+        self.assertEqual(radius.eap_from_reply(again), radius.eap_from_reply(first))
+        self.assertEqual(again.get(radius.STATE), first.get(radius.STATE))
+        peer.state = first.get(radius.STATE)[0]
+        identifier, challenge = peer.challenge(first)
+        reply = peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge))
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+
+    def test_eap_start_identity_gets_md5_login(self):
+        peer = self.md5_peer()
+        eap = self.eap_start(peer)
+        identifier, challenge = peer.challenge(peer.identity_response(eap[1]))
+        reply = peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge))
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+
+    def test_eap_start_identity_takes_md5(self):
+        """The MD5-Challenge took MD5 from the list: Nak(MD5, TLS) to it gets TLS."""
+        peer = self.md5_peer("cert-user")
+        eap = self.eap_start(peer)
+        identifier, _ = peer.challenge(peer.identity_response(eap[1]))
+        eap = self.assert_tls_start(peer.nak(identifier, EAP_TYPE_MD5, radius.EAP_TYPE_TLS))
+        self.complete_handshake(peer.client, peer.state, eap[1])
+
+    def test_second_nak_tls_on_a_state_gets_failure(self):
+        """The Nak(TLS) to the MD5-Challenge took TLS: a Nak(TLS) to the TLS Start fails."""
+        peer = self.md5_peer("cert-user")
+        identifier, _ = peer.challenge(peer.identity_response())
+        eap = self.assert_tls_start(peer.nak(identifier, radius.EAP_TYPE_TLS))
+        self.assert_failure(peer.nak(eap[1], radius.EAP_TYPE_TLS), eap[1])
+
+    def test_nak_tls_to_md5_challenge_gets_tls_login(self):
+        peer = self.md5_peer("cert-user")
+        identifier, challenge = peer.challenge(peer.identity_response())
+        eap = self.assert_tls_start(peer.nak(identifier, radius.EAP_TYPE_TLS))
+        self.complete_handshake(peer.client, peer.state, eap[1])
+
+    def test_nak_without_state_takes_the_first_client_method(self):
+        """The first method of the Nak that the server has wins, not the server order."""
+        peer = self.md5_peer("cert-user")
+        eap = self.assert_tls_start(peer.nak(1, radius.EAP_TYPE_TLS, EAP_TYPE_MD5))
+        self.complete_handshake(peer.client, peer.state, eap[1])
+        peer = self.md5_peer()
+        eap = self.assert_identity_request(peer.nak(1, EAP_TYPE_MD5, radius.EAP_TYPE_TLS))
+        identifier, challenge = peer.challenge(peer.identity_response(eap[1]))
+        reply = peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge))
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+
+    def test_eap_start_nak_tls_and_md5_gets_tls_login(self):
+        """The client order wins also on a State: Nak(TLS, MD5) to the Identity request gets TLS, not MD5."""
+        peer = self.md5_peer("cert-user")
+        eap = self.eap_start(peer)
+        eap = self.assert_tls_start(peer.nak(eap[1], radius.EAP_TYPE_TLS, EAP_TYPE_MD5))
+        self.complete_handshake(peer.client, peer.state, eap[1])
+
+    def test_nak_md5_before_the_identity_gets_failure(self):
+        """EAP-MD5 needs the Identity response: a Nak on a State that selects MD5 before it fails."""
+        for types in ((EAP_TYPE_MD5,), (EAP_TYPE_MD5, radius.EAP_TYPE_TLS), (26, EAP_TYPE_MD5, radius.EAP_TYPE_TLS)):
+            with self.subTest(types=types, first="EAP-Start"):
+                peer = self.md5_peer("cert-user")
+                eap = self.eap_start(peer)
+                self.assert_failure(peer.nak(eap[1], *types), eap[1])
+            with self.subTest(types=types, first="Nak(MD5)"):
+                peer = self.md5_peer("cert-user")
+                eap = self.assert_identity_request(peer.nak(1, EAP_TYPE_MD5))
+                self.assert_failure(peer.nak(eap[1], *types), eap[1])
+            with self.subTest(types=types, first="Nak(TLS)"):
+                peer = self.md5_peer("cert-user")
+                eap = self.assert_tls_start(peer.nak(1, radius.EAP_TYPE_TLS))
+                self.assert_failure(peer.nak(eap[1], *types), eap[1])
+            with self.subTest(types=types, first="EAP-Start, Nak(TLS)"):
+                peer = self.md5_peer("cert-user")
+                eap = self.eap_start(peer)
+                eap = self.assert_tls_start(peer.nak(eap[1], radius.EAP_TYPE_TLS))
+                self.assert_failure(peer.nak(eap[1], *types), eap[1])
+
+    def test_identity_after_eap_start_nak_tls_gets_failure(self):
+        """The TLS Start answers the Nak(TLS) and ends the Identity exchange: a later Identity response fails."""
+        peer = self.md5_peer("cert-user")
+        eap = self.eap_start(peer)
+        eap = self.assert_tls_start(peer.nak(eap[1], radius.EAP_TYPE_TLS))
+        self.assert_failure(peer.identity_response(eap[1]), eap[1])
+
+    def test_nak_md5_after_nak_tls_gets_failure(self):
+        """MD5-Challenge, Nak(TLS), TLS Start: both methods left the list, so a Nak(MD5) fails."""
+        peer = self.md5_peer()
+        identifier, challenge = peer.challenge(peer.identity_response())
+        eap = self.assert_tls_start(peer.nak(identifier, radius.EAP_TYPE_TLS))
+        self.assert_failure(peer.nak(eap[1], EAP_TYPE_MD5), eap[1])
+
+
+class EapDefaultMethod(EapTlsTestCase):
+    """Without eap-method the list has EAP-TLS only."""
+
+    POLICY = EAP_POLICY.replace("\t\teap-method = tls\n", "")
+
+    def test_identity_gets_tls_start_and_nak_md5_fails(self):
+        self.assertNotIn("eap-method", self.POLICY)
+        c = self.radius("radsecret")
+        eap = radius.eap_packet(radius.EAP_RESPONSE, 1, radius.EAP_TYPE_IDENTITY, b"cert-user")
+        r = self.exchange_checked(c, access_request(eap))
+        self.assertEqual(r.code_name, "Access-Challenge", r)
+        start = radius.eap_from_reply(r)
+        self.assertEqual((start[4], start[5] & radius.EAP_TLS_S), (radius.EAP_TYPE_TLS, radius.EAP_TLS_S), start)
+        nak = radius.eap_packet(radius.EAP_RESPONSE, start[1], radius.EAP_TYPE_NAK, bytes([EAP_TYPE_MD5]))
+        r = self.exchange_checked(c, access_request(nak, r.get(radius.STATE)[0]))
+        self.assertEqual(r.code_name, "Access-Reject", r)
+        self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(r)), (radius.EAP_FAILURE, start[1], 4))
 
 
 class EapMd5Parse(unittest.TestCase):
