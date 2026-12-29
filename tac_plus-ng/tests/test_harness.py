@@ -54,6 +54,7 @@ import time
 import unittest
 from unittest import mock
 
+import program_of_change
 import tactest
 from tactest import (LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError, Syslog, config, detect,
                      needs_loopback_net, needs_syslog, needs_udp_diag, needs_unix_diag, needs_wchan, sanitizers,
@@ -1887,8 +1888,8 @@ class NamespaceCollection(unittest.TestCase):
         self.assertNotIn("::Namespace::", proc.stdout)
 
 
-class ShardCollection(unittest.TestCase):
-    """run-tests --shard K/N (conftest.py): the shards of a selection hold each test once."""
+class RunTestsCollection:
+    """Collect through run-tests with the arguments of a test."""
 
     def collect(self, *args):
         runner = os.path.join(os.path.dirname(__file__), "run-tests")
@@ -1901,6 +1902,10 @@ class ShardCollection(unittest.TestCase):
         proc = self.collect(*args)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return [line for line in proc.stdout.splitlines() if "::" in line]
+
+
+class ShardCollection(RunTestsCollection, unittest.TestCase):
+    """run-tests --shard K/N (conftest.py): the shards of a selection hold each test once."""
 
     def test_two_shards_hold_the_whole_suite_once(self):
         full = self.nodes()
@@ -1916,6 +1921,88 @@ class ShardCollection(unittest.TestCase):
                 proc = self.collect("--shard", value, "test_time.py")
                 self.assertEqual(proc.returncode, 4, proc.stdout + proc.stderr)
                 self.assertIn("use K/N with 1 <= K <= N", proc.stderr)
+
+
+class ProgramSelection(RunTestsCollection, unittest.TestCase):
+    """run-tests --program (conftest.py): each selection leaves out the tests of the other daemon only."""
+
+    def test_the_selections_hold_the_whole_suite(self):
+        full = self.nodes()
+        tac_plus = self.nodes("--program", "tac_plus")
+        ng = self.nodes("--program", "tac_plus-ng")
+        self.assertEqual(sorted(set(tac_plus) | set(ng)), sorted(full))
+        self.assertEqual(len(set(full)), len(full))
+        marked = "test_ldapmavis.py::LdapMt::test_legacy_password_change_with_an_expired_ldap_password"
+        self.assertIn(marked, tac_plus)
+        self.assertNotIn(marked, ng)
+        self.assertIn("test_ldapmavis.py::LdapMt::test_ad_filter_after_a_failed_start", ng)
+        self.assertNotIn("test_ldapmavis.py::LdapMt::test_ad_filter_after_a_failed_start", tac_plus)
+        self.assertEqual([n for n in ng if n.startswith("test_tac_plus.py::")], ["test_tac_plus.py::FollowProbe::test_answers"])
+        shards = [self.nodes("--program", "tac_plus-ng", "--shard", f"{k}/2") for k in (1, 2)]
+        self.assertEqual(sorted(shards[0] + shards[1]), sorted(ng))
+
+    def test_a_test_that_starts_the_other_daemon_needs_a_mark(self):
+        cases = """\
+from tactest import DaemonTestCase, config
+
+class Unmarked(DaemonTestCase):
+    CONFIG = None
+
+    def test_tac_plus(self):
+        self.start_daemon("", program="tac_plus", template=config.TAC_PLUS)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            module = os.path.join(tmp, "test_unmarked_probe.py")
+            with open(module, "w") as f:
+                f.write(cases)
+            env = dict(os.environ, TACTEST_WORKDIR=tmp, TACTEST_KEEP="", PYTEST_ADDOPTS="")
+            proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", module],
+                                  cwd=os.path.dirname(__file__), env=env, capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("the test starts tac_plus, not tac_plus-ng: mark it with @tactest.program('tac_plus')", proc.stdout)
+
+
+class ProgramOfChange(unittest.TestCase):
+    """program_of_change.py: the --program value of the CI jobs for the paths of a pull request."""
+
+    def test_paths(self):
+        for paths, expected in (
+                ([], "all"),
+                (["tac_plus/main.c"], "tac_plus"),
+                (["tac_plus/main.c", "tac_plus/doc/manual.xml", "tac_plus-ng/tests/test_tac_plus.py"], "tac_plus"),
+                (["tac_plus-ng/main.c", "tac_plus-ng/doc/manual.xml"], "tac_plus-ng"),
+                (["tac_plus-ng/main.c", "tac_plus/main.c"], "all"),
+                (["tac_plus-ng/main.c", "tac_plus-ng/tests/test_mavis.py"], "all"),
+                (["tac_plus-ng/tests/tactest/daemon.py"], "all"),
+                (["tac_plus-ng/tests/conftest.py"], "all"),
+                (["tac_plus-ng/tests/run-tests"], "all"),
+                (["mavis/mavis.h"], "all"),
+                (["misc/net.c", "tac_plus-ng/main.c"], "all"),
+                (["tactester/main.c"], "all"),
+                (["configure"], "all"),
+                ([".github/workflows/tac_plus-ng.yml"], "all")):
+            with self.subTest(paths=paths):
+                self.assertEqual(program_of_change.program(paths), expected)
+
+    @unittest.skipUnless(shutil.which("git"), "no git")
+    def test_pull_request_against_the_first_parent(self):
+        script = os.path.join(os.path.dirname(__file__), "program_of_change.py")
+        with tempfile.TemporaryDirectory() as repo:
+            def git(*args):
+                subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True,
+                               capture_output=True, timeout=30)
+            git("init", "-q")
+            for name, text in (("tac_plus-ng/main.c", "1"), ("tac_plus/main.c", "1"), ("tac_plus/main.c", "2")):
+                os.makedirs(os.path.join(repo, os.path.dirname(name)), exist_ok=True)
+                with open(os.path.join(repo, name), "w") as f:
+                    f.write(text)
+                git("add", "-A")
+                git("commit", "-q", "-m", name)
+            for event, expected in (("pull_request", "tac_plus"), ("push", "all"), ("workflow_dispatch", "all")):
+                with self.subTest(event=event):
+                    proc = subprocess.run([sys.executable, script], cwd=repo, env=dict(os.environ, GITHUB_EVENT_NAME=event),
+                                          capture_output=True, text=True, timeout=30, check=True)
+                    self.assertEqual(proc.stdout, expected + "\n")
 
 
 class NamespaceRunner(unittest.TestCase):

@@ -375,6 +375,14 @@ class TrackingResult:
         self.result.addSubTest(test, subtest, err)
 
 
+def program(name):
+    """Decorator for a test that starts the daemon name, not the PROGRAM of its class; run-tests --program reads it."""
+    def mark(test):
+        test.PROGRAM = name
+        return test
+    return mark
+
+
 class DaemonTestCase(unittest.TestCase):
     """A test class with a daemon per class (CONFIG) or per test (start_daemon).
 
@@ -495,6 +503,9 @@ class DaemonTestCase(unittest.TestCase):
         kw.setdefault("name", self.id().split(".")[-1])
         kw.setdefault("program", self.PROGRAM)
         kw.setdefault("template", self.TEMPLATE)
+        test_program = getattr(getattr(self, self._testMethodName), "PROGRAM", self.PROGRAM)
+        if kw["program"] != test_program:
+            self.fail(f"the test starts {kw['program']}, not {test_program}: mark it with @tactest.program({kw['program']!r})")
         d = Daemon(body, **kw)
         d.baseline = None
         self._scratch.append(d)
