@@ -387,6 +387,7 @@ void logout_421(struct context *);
 int is_connected(int);
 void connect_port(struct context *);
 void do_accept_c(struct context *, int);
+void ssl_set_certsubj(struct context *);
 void accept_data(struct context *, int);
 void connect_data(struct context *, int);
 void accept_control(struct context *, int);
@@ -681,8 +682,6 @@ struct context {
     regex_t *incoming;
 #ifdef WITH_SSL
     char *certsubj;		/* authenticated certificate subject */
-    char *certsubjaltname;	/* authenticated subject alternative name */
-    int certdepth;
     SSL *ssl_c;			/* control connection TLS context */
     SSL *ssl_d;			/* data connection TLS context */
 #endif				/* WITH_SSL */

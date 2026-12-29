@@ -26,6 +26,7 @@ static void do_shutdown(struct context *ctx, int cur)
 
     SSL_free(ctx->ssl_c);
     ctx->ssl_c = NULL;
+    Xfree(&ctx->certsubj);	// the certificate belongs to the TLS session that ended
 
     ctx->use_tls_d = 0;
     ctx->protected_buffer_size = -1;

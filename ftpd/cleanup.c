@@ -435,7 +435,6 @@ static void cleanup_context(struct context *ctx, int cur __attribute__((unused))
 
 #ifdef WITH_SSL
     Xfree(&ctx->certsubj);
-    Xfree(&ctx->certsubjaltname);
 #endif
 
     ctx->pst_valid = 0;

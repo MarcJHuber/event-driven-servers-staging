@@ -51,6 +51,7 @@ void do_accept_c(struct context *ctx, int cur)
 	cleanup(ctx, cur);
 	break;
     case 1:			/* completed */
+	ssl_set_certsubj(ctx);
 	// the commands of a rule with "protected" now apply; a match error ends the session
 	if (acl_calc_requests(ctx) && !ctx->use_tls_c)
 	    logout_421(ctx);
@@ -137,8 +138,6 @@ void sslify_c(struct context *ctx, int cur)
 	else {
 	    io_set_cb_e(ctx->io, cur, (void *) cleanup_control_ssl_error);
 	    io_set_cb_h(ctx->io, cur, (void *) cleanup_control_ssl_error);
-	    if (ssl_auth)
-		ssl_set_verify(ssl_ctx, ctx);
 	    ctx->ssl_c = SSL_new(ssl_ctx);
 	    SSL_set_fd(ctx->ssl_c, ctx->cfn);
 	    do_accept_c(ctx, cur);
@@ -152,8 +151,6 @@ void sslify_d(struct context *ctx, int cur)
     if (!ctx->ssl_d) {
 	io_set_cb_e(ctx->io, cur, (void *) data_failed);
 	io_set_cb_h(ctx->io, cur, (void *) data_failed);
-	if (ssl_auth)
-	    ssl_set_verify(ssl_ctx, ctx);
 	ctx->ssl_d = SSL_new(ssl_ctx);
 #if 0
 	/* doesn't work as expected */

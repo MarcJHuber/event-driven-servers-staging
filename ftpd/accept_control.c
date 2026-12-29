@@ -152,8 +152,6 @@ void accept_control_raw(int s, struct scm_data_accept *sd)
 #ifdef WITH_SSL
     if (sd->tls_versions) {
 	ctx->use_tls_c = ctx->use_tls_d = 1;
-	if (ssl_auth)
-	    ssl_set_verify(ssl_ctx, ctx);
 	ctx->ssl_c = SSL_new(ssl_ctx);
 	SSL_set_fd(ctx->ssl_c, s);
 	do_accept_c(ctx, s);

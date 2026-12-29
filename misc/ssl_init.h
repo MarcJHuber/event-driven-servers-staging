@@ -9,5 +9,4 @@
 #include <openssl/ssl.h>
 SSL_CTX *ssl_init(char *, char *, char *, char *);
 SSL_CTX *ssl_init_verify(SSL_CTX *, int, char *, char *);
-void ssl_set_verify(SSL_CTX *, void *);
 #endif				/* __SSL_INIT_H__ */

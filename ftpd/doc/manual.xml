@@ -1977,6 +1977,11 @@ rewrite "^/tmp/test123"         "$0"                     R</screen>
             <literal>tls capath =</literal>
             <emphasis>CAPath</emphasis>
           </para>
+          <para>
+            CAPath is one directory, or a list of directories with a colon between them.
+            With <literal>tls auth</literal>, ftpd stops at startup when CAFile and CAPath are not set,
+            when it cannot load CAFile, or when an entry of CAPath is not a directory.
+          </para>
         </listitem>
         <listitem>
           <para>
