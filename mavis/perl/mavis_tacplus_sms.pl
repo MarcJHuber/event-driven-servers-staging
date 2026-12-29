@@ -141,7 +141,7 @@ sub cleanup () {
 	return unless otp_dir_ok();
 	my $DIR;
 	opendir($DIR, $base) || die;
-	my @entries = grep { /^[0-9a-f]{64}$/ } readdir($DIR);
+	my @entries = grep { /^[0-9a-f]{64}\z/ } readdir($DIR);	# \z: no newline at the end
 	closedir($DIR);
 
 	my $now = time;

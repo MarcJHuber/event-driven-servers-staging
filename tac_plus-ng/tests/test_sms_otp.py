@@ -308,6 +308,13 @@ class SmsOneTimePassword(DaemonTestCase):
         self.assertTrue(os.path.exists(locked), "the script removed a locked code file")
         self.assertFalse(os.path.exists(free), "the script did not remove an expired code file")
 
+    def test_cleanup_keeps_other_files(self):
+        """The script removes only expired files whose name is 64 hexadecimal digits, not one with a newline after them."""
+        (other,) = self.expired_code_files(0o700, "a")
+        os.rename(other, other + "\n")
+        self.run_to_end()
+        self.assertTrue(os.path.exists(other + "\n"), "the script removed a file that is not a code file")
+
     def test_cleanup_in_a_refused_directory(self):
         """The script does not clean up a code directory that it refuses (here mode 0755)."""
         (expired,) = self.expired_code_files(0o755, "a")
@@ -377,11 +384,8 @@ class SmsOneTimePassword(DaemonTestCase):
         """
         self.start_sms(self.otp_dir, "trap '' XFSZ\n", f'"{shutil.which("prlimit")}" --fsize=70: ')
         self.scratch_file("sendmail.sh", f'#!/bin/sh\nulimit -S -f "$(ulimit -H -f)"\ncat >> "{self.mail}"\n', mode=0o755)
-        with self.d.connect() as c:
-            address = c.sock.getsockname()[0]
-        os.makedirs(self.otp_dir, 0o700, exist_ok=True)
         # an empty code file: the test holds its lock until the challenge waits for it
-        open(os.path.join(self.otp_dir, "".join(hashlib.md5(t.encode()).hexdigest() for t in ("alice", address))), "w").close()
+        open(self.code_file_path(), "w").close()
         with self.d.connect() as c, ThreadPoolExecutor(1) as pool:
             s = c.session()
             with self.code_file_locked(lambda: pool.submit(s.start, user="alice", authen_type=AUTHEN_TYPE_ASCII), 1) as prompt:
@@ -408,12 +412,24 @@ class SmsOneTimePassword(DaemonTestCase):
         r = self.login(code + PIN)
         self.assertEqual(r.status_name, "PASS", r)
 
-    def test_code_file_that_cannot_be_opened(self):
-        """A directory has the name of the code file: the challenge fails before it sends a code."""
+    def code_file_path(self):
+        """The path of the code file of alice and the address of the test."""
         with self.d.connect() as c:
             address = c.sock.getsockname()[0]
         os.makedirs(self.otp_dir, 0o700, exist_ok=True)
-        os.mkdir(os.path.join(self.otp_dir, "".join(hashlib.md5(t.encode()).hexdigest() for t in ("alice", address))))
+        return os.path.join(self.otp_dir, "".join(hashlib.md5(t.encode()).hexdigest() for t in ("alice", address)))
+
+    def test_record_without_hash(self):
+        """A code file that has not expired, with a serial but no hash: the challenge sends a new code."""
+        with open(self.code_file_path(), "w") as f:
+            f.write(f"expires={int(time.time()) + 100}\nserial=1\n")
+        code = self.first_code()
+        r = self.login(code + PIN)
+        self.assertEqual(r.status_name, "PASS", r)
+
+    def test_code_file_that_cannot_be_opened(self):
+        """A directory has the name of the code file: the challenge fails before it sends a code."""
+        os.mkdir(self.code_file_path())
         r = self.login("x")
         self.assertEqual(r.status_name, "FAIL", r)
         self.assertFalse(self.challenged(r), "a challenge for a code file that the script cannot open")
