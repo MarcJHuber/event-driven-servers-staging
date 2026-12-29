@@ -2713,6 +2713,37 @@ class PasswordChangeContext(TacPlusTestCase):
             self.assertEqual(self.shell(c, port="tty9"), "FAIL")
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("AUTH", "NAK"), ("AUTH", "ACK")])
 
+    def test_chpw_without_an_answer_after_a_retry_sets_no_context(self):
+        """A CHPW request without an answer: an AUTH PASS of an earlier step of the login does not apply the context."""
+        silent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        silent.bind(("127.0.0.1", 0))
+        self.addCleanup(silent.close)
+        remote = "\tmavis module = remote { server { address = 127.0.0.1 port = %d } timeout = 1 tries = 1 }\n" % silent.getsockname()[1]
+        d = self.start_daemon("""
+	password max-attempts = 5
+	acl = port9 { port = tty9 }
+	acl script = mark { context = changed if (acl == port9) deny permit }
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + remote + "\tcache timeout = 11\n" + MAVIS_BACKEND)
+        stub = Stub(d)
+        profile = "{ acl = mark service = shell { script = { if (context == changed) permit deny } } }"
+        stub.set(users={"alice": {"password": "pw1", "mustchange": True, "profile": profile}})
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII, port="tty9").status_name, "GETPASS")
+            self.assertEqual(s.cont("pw1").status_name, "GETPASS")    # must change, and the access ACL denies
+            stub.set(users={"alice": {"password": "other", "profile": profile}})
+            self.assertEqual(s.cont("pw2").status_name, "GETPASS")
+            stub.set(users={"alice": {"password": "pw2", "profile": profile}}, result={"CHPW": "DOWN"})
+            self.assertEqual(s.cont("pw2").status_name, "GETPASS")    # AUTH ACK, but the retry of a bad password fails
+            time.sleep(12.5)    # the user leaves the cache (11 s is the shortest), so the dialog sends CHPW; the remote module does not answer
+            r = s.cont("")
+            self.assertEqual(r.status_name, "GETDATA", r)
+            r = s.dialog(r, {"GETDATA": ["wrong-old", "new", "new"]})
+            self.assertEqual((r.statuses[-1], self.shell(c, port="tty9")), ("FAIL", "FAIL"), r)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()],
+                         [("AUTH", "ACK"), ("AUTH", "NAK"), ("AUTH", "ACK"), ("CHPW", "DOWN"), ("INFO", "ACK")])
+
     def test_match_error_after_the_answer_sets_no_context(self):
         """A regex match error in the profile of the CHPW answer: the reply is FAIL, and the context of the early check does not take effect."""
         shell = "service = shell { script = { if (cmd =~ /^set/) { context = changed permit } if (context == changed) permit deny } }"
