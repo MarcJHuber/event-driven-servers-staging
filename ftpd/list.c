@@ -695,17 +695,9 @@ static void list_dir_details(struct context *ctx, int cur __attribute__((unused)
 
     DebugIn(DEBUG_PROC);
 
-    if ((ctx->uid != (uid_t) - 1) && (current_uid != ctx->uid || current_gid != ctx->gid || update_ids)) {
-	UNUSED_RESULT(seteuid(0));
-	setgroups(ctx->gids_size, ctx->gids);
-	UNUSED_RESULT(setegid(ctx->gid));
-	UNUSED_RESULT(seteuid(ctx->uid));
-	current_gid = ctx->gid;
-	current_uid = ctx->uid;
-	update_ids = 0;
-    }
-
     // no session ids (no login): no file system work
+    if (ctx->uid != (uid_t) - 1 && ctx->dirfn > -1)
+	ids_session(ctx);
     if (ctx->uid == (uid_t) - 1 || ctx->dirfn < 0 || fchdir(ctx->dirfn)) {
 	list_dir_end(ctx);
 	DebugOut(DEBUG_PROC);

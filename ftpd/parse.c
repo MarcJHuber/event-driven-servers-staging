@@ -160,6 +160,10 @@ void checkcmd(struct context *ctx, char *cmd)
 	return;
     }
 
+    // each command of a logged-in session runs with its ids
+    if (!site && ctx->state == ST_pass)
+	ids_session(ctx);
+
     if (SET64_ISSET(i, req_dunno)) {
 	int res = 0, rule_log;
 	size_t n;
@@ -234,16 +238,6 @@ void checkcmd(struct context *ctx, char *cmd)
 	arg = NULL;
 	if (cmd)
 	    goto try_site;
-    }
-
-    if (cmds[i].changeuid && (current_uid != ctx->uid || current_gid != ctx->gid || update_ids)) {
-	UNUSED_RESULT(seteuid(0));
-	setgroups(ctx->gids_size, ctx->gids);
-	UNUSED_RESULT(setegid(ctx->gid));
-	UNUSED_RESULT(seteuid(ctx->uid));
-	current_gid = ctx->gid;
-	current_uid = ctx->uid;
-	update_ids = 0;
     }
 
     ftp_log(ctx, LOG_COMMAND | ((do_log || SET64_ISSET(i, req_log)) ? LOG_OVERRIDE : 0), (!site && (i == idx_pass)

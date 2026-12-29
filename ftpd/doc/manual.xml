@@ -126,7 +126,7 @@ STAT, STOR, STOU, SYST, TYPE, USER, XCUP, XCWD, XMKD, XPWD, XRMD
       </listitem>
       <listitem>
         <para><literal>SITE GROUP</literal> may be used to switch to another
-        group id.</para>
+        group id of the session. The group id 0 is not permitted.</para>
       </listitem>
       <listitem>
         <para><literal>SITE GROUPS</literal> displays the available group ids
@@ -219,6 +219,59 @@ STAT, STOR, STOU, SYST, TYPE, USER, XCUP, XCWD, XMKD, XPWD, XRMD
           idle.</para>
         </listitem>
       </itemizedlist>
+    </section>
+    <section>
+      <title>User and group ids</title>
+      <para>One <emphasis role="bold">ftpd</emphasis> process serves many
+      sessions. Before each command of a logged-in session, the process sets
+      its effective user id, group id and supplementary groups to those of the
+      session. It does this also before each part of a directory listing and
+      before each write of upload data.</para>
+      <para>The <emphasis role="bold">MAVIS</emphasis> answer gives the ids:
+      <literal>UID</literal>, <literal>GID</literal> and the optional
+      <literal>GIDS</literal> list. The login is refused (530) if the user id
+      or the group id is 0, is not a decimal number, or is too large. The
+      largest value of the id type (-1, 4294967295 on most systems) is too
+      large. The login is also refused if an entry of
+      <literal>GIDS</literal> is not a decimal number or is too large, or if
+      <literal>GIDS</literal> has more entries than the system permits.
+      Blanks before and after a number are permitted. The group 0 is
+      permitted in <literal>GIDS</literal>. Without <literal>GIDS</literal>,
+      or with an empty <literal>GIDS</literal>, the session has no
+      supplementary groups.</para>
+      <para>A <literal>HOME</literal> without a leading <literal>/</literal>
+      starts at the root directory of the session.</para>
+      <para>Only a process with the effective user id 0 can set the ids. A
+      process that cannot set them accepts only a login with its own user id,
+      group id and groups. This is a process of another user, or a process
+      with the effective user id 0 in a user namespace that does not permit
+      <literal>setgroups</literal>(2). The process writes a log message at
+      start and at each refused login. A process with the effective user id 0
+      in such a namespace refuses every login, because the user id 0 is not
+      permitted for a session.</para>
+      <para>If the process cannot set the ids of a login, the login is refused
+      (530). If it cannot set the group that <literal>SITE GROUP</literal>
+      selects, the command fails (550). If it cannot set the ids of a session
+      again, or its own ids, it writes a log message and stops. Its other
+      sessions end. The master process starts a new process for new
+      connections. In single-process mode, the daemon stops.</para>
+      <para>Some steps use the ids of the process at its start, without
+      supplementary groups: the bind of an active data connection to the port
+      below 1024, the quota file, the banner and goodbye files before the
+      login, and the directory of <literal>tls ca-path</literal> in a TLS
+      handshake. Keep these files in directories that users cannot
+      write.</para>
+      <para>An anonymous upload creates the file or the directory with the ids
+      of the owner of the upload directory. An upload directory that belongs
+      to the user id 0 is refused (550, log message), and its
+      <literal>Perm</literal> fact has no <literal>c</literal> and no
+      <literal>m</literal>. The group id 0 is permitted. If the process
+      cannot set the ids of the owner, the command fails (550). A process that
+      cannot set ids accepts only upload directories with its own user id
+      and group id.</para>
+      <para><literal>MFF</literal> changes <literal>UNIX.group</literal> with
+      the ids of the session. If the change of <literal>UNIX.group</literal>
+      or <literal>UNIX.mode</literal> fails, the reply is 550.</para>
     </section>
     <section>
       <title>Event mechanism selection</title>

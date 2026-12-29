@@ -131,9 +131,8 @@ char *buildpath(struct context *ctx, char *path)
     return t;
 }
 
-/* is_incoming: returns TRUE if valid upload path, st describes its directory; changes no ids */
-
-int is_incoming(struct context *ctx, char *path, struct stat *st)
+/* the upload regex matches path, and st (its directory) is not "/" */
+static int incoming_path(struct context *ctx, char *path, struct stat *st)
 {
     struct stat root;
     int res;
@@ -156,19 +155,21 @@ int is_incoming(struct context *ctx, char *path, struct stat *st)
     return -1;
 }
 
-/* check_incoming: as is_incoming(), then acts as the owner of the upload directory */
+/* is_incoming: returns TRUE if valid upload path whose owner the worker can act as, st describes its directory; changes no ids */
+int is_incoming(struct context *ctx, char *path, struct stat *st)
+{
+    return incoming_path(ctx, path, st) && ids_incoming_ok(st);
+}
 
+/* check_incoming: as is_incoming(), logs a refused owner, sets the umask of the upload; changes no ids */
 int check_incoming(struct context *ctx, char *path, struct stat *st, u_int mask)
 {
-    if (!is_incoming(ctx, path, st))
+    if (!incoming_path(ctx, path, st))
 	return 0;
-    UNUSED_RESULT(seteuid(0));
-    setgroups(0, NULL);
-    UNUSED_RESULT(setegid(st->st_gid));
-    UNUSED_RESULT(seteuid(st->st_uid));
-    current_uid = st->st_uid;
-    current_gid = st->st_gid;
-    update_ids = -1;
+    if (!ids_incoming_ok(st)) {
+	logmsg("%s: upload directory %s refused: owned by uid %lu, gid %lu", ctx->user, path, (u_long) st->st_uid, (u_long) st->st_gid);
+	return 0;
+    }
     ctx->umask = mask ? mask : (u_int) (~(st->st_mode & 0777) | 022);
     Debug((DEBUG_PATH, "  umask set to %.4o\n", ctx->umask));
     return -1;

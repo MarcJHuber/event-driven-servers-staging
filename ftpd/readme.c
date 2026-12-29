@@ -76,6 +76,9 @@ void file2control(struct context *ctx, char *arg, char *file)
 	}
 
 	if (is_banner) {
+	    // before the login a configured file is worker work, not work with the ids of another session
+	    if (ctx->state != ST_pass)
+		ids_worker();
 	    i = open(path, O_RDONLY);
 	    if (i < 0 && strstr(form, "%s")) {
 		if (sizeof(path) <= (size_t) snprintf(path, sizeof(path), form, "")) {

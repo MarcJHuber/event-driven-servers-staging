@@ -87,7 +87,7 @@ void h_mff(struct context *ctx, char *arg)
 	if (flags) {
 	    struct stat st;
 	    char *name;
-	    int fd = -1;
+	    int fd = -1, failed = 0;
 	    if ((t = buildpath(ctx, arg)) && (fd = pickyat(ctx, t, PICKY_FOLLOW, &st, &name)) > -1) {
 		if ((flags & flag_modify) && st.st_uid == ctx->uid) {
 		    struct timespec ts[2] = { {.tv_nsec = UTIME_OMIT }, {.tv_sec = modify } };
@@ -97,39 +97,36 @@ void h_mff(struct context *ctx, char *arg)
 		if (flags & ~flag_modify) {
 		    int fn = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 		    if (fn > -1) {
-			if (!fstat(fn, &st) && st.st_uid == ctx->uid) {
-			    if (flags & flag_unix_group) {
-				UNUSED_RESULT(seteuid(0));
-				if (fchown(fn, (uid_t) - 1, unix_group)) {
-				    // FIXME
-				}
-				UNUSED_RESULT(seteuid(ctx->uid));
-			    }
-			    if (flags & flag_unix_mode)
-				fchmod(fn, unix_mode | (S_ISDIR(st.st_mode)
-							? ctx->chmod_dirmask : ctx->chmod_filemask));
-			    fstat(fn, &st);
-
-			}
+			// the owner changes the group to one of its own groups: no root step
+			if (!fstat(fn, &st) && st.st_uid == ctx->uid
+			    && (((flags & flag_unix_group) && fchown(fn, (uid_t) - 1, unix_group))
+				|| ((flags & flag_unix_mode)
+				    && fchmod(fn, unix_mode | (S_ISDIR(st.st_mode) ? ctx->chmod_dirmask : ctx->chmod_filemask)))))
+			    failed = 1;
+			fstat(fn, &st);
 			close(fn);
 		    }
 		} else
 		    fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW);
 
-		reply(ctx, "213 ");
-		if (flags & flag_modify) {
-		    char s[30];
-		    strftime(s, sizeof(s), "%Y%m%d%H%M%S", gmtime(&st.st_mtime));
-		    replyf(ctx, "Modify=%s;", s);
+		if (failed)
+		    reply(ctx, MSG_550_Permission_denied);
+		else {
+		    reply(ctx, "213 ");
+		    if (flags & flag_modify) {
+			char s[30];
+			strftime(s, sizeof(s), "%Y%m%d%H%M%S", gmtime(&st.st_mtime));
+			replyf(ctx, "Modify=%s;", s);
+		    }
+
+		    if (flags & flag_unix_mode)
+			replyf(ctx, "UNIX.mode=0%o;", 0777 & (u_int) st.st_mode);
+
+		    if (flags & flag_unix_group)
+			replyf(ctx, "UNIX.group=%s;", lookup_gid(ctx, st.st_gid));
+
+		    replyf(ctx, " %s\r\n", arg);
 		}
-
-		if (flags & flag_unix_mode)
-		    replyf(ctx, "UNIX.mode=0%o;", 0777 & (u_int) st.st_mode);
-
-		if (flags & flag_unix_group)
-		    replyf(ctx, "UNIX.group=%s;", lookup_gid(ctx, st.st_gid));
-
-		replyf(ctx, " %s\r\n", arg);
 	    } else
 		reply(ctx, MSG_550_Permission_denied);
 	    if (fd > -1)

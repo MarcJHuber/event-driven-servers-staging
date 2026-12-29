@@ -109,6 +109,24 @@ static int myopen(int dirfd, char *pathname, int flags, mode_t mode, int stou)
     return openat(dirfd, pathname, flags, mode);
 }
 
+/* the open of an upload; an anonymous upload creates as the owner of the upload directory, and only the create */
+static int open_upload(struct context *ctx, char *path, int dirfd, char *name, struct stat *st, int flags, int stou)
+{
+    int f, e;
+
+    if (!ctx->anonymous)
+	return myopen(dirfd, name, flags, ctx->chmod_filemask | (0644 & ~ctx->umask), stou);
+    if (!check_incoming(ctx, path, st, 077) || ids_owner(ctx, st)) {
+	errno = EACCES;
+	return -1;
+    }
+    f = myopen(dirfd, name, flags, ctx->chmod_filemask | (0644 & ~ctx->umask), stou);
+    e = errno;
+    ids_session(ctx);
+    errno = e;
+    return f;
+}
+
 static void h_xstor(struct context *ctx, char *arg, int flags)
 {
     char *t, *name;
@@ -163,8 +181,7 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
 	flags |= O_EXCL;
 
     if (t && (dirfd = pickyat(ctx, t, PICKY_PARENT, &st, &name)) > -1 &&
-	(!ctx->anonymous || check_incoming(ctx, t, &st, 077)) &&
-	(f = myopen(dirfd, name, O_RDWR | O_CREAT | O_LARGEFILE | O_NOFOLLOW | (flags & ~O_TRUNC), ctx->chmod_filemask | (0644 & ~ctx->umask), stou)) > -1) {
+	(f = open_upload(ctx, t, dirfd, name, &st, O_RDWR | O_CREAT | O_LARGEFILE | O_NOFOLLOW | (flags & ~O_TRUNC), stou)) > -1) {
 
 	close(dirfd);
 	fcntl(f, F_SETFD, FD_CLOEXEC);

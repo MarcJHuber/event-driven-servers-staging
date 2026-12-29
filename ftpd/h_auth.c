@@ -24,6 +24,7 @@ void do_accept_c(struct context *ctx, int cur)
     io_clr_i(ctx->io, ctx->cfn);
     io_clr_o(ctx->io, ctx->cfn);
 
+    ids_worker();		// the handshake reads "tls ca-path" (server chain, client certificate check): worker work
     switch ((res = SSL_accept(ctx->ssl_c))) {
     default:			/* not completed */
 	r = 0;
@@ -79,6 +80,7 @@ static void do_accept_d(struct context *ctx, int cur)
     io_clr_i(ctx->io, cur);
     io_clr_o(ctx->io, cur);
 
+    ids_worker();		// as in do_accept_c(); the next work of the session sets its own ids again
     switch ((res = SSL_accept(ctx->ssl_d))) {
     default:			/* not completed */
 	err = SSL_get_error(ctx->ssl_d, res);
