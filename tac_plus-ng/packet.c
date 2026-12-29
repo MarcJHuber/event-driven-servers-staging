@@ -58,10 +58,6 @@
 
 #include "headers.h"
 #include "misc/mymd5.h"
-#ifdef WITH_SSL
-#include <openssl/hmac.h>
-#include <openssl/evp.h>
-#endif
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
@@ -145,9 +141,8 @@ static tac_pak *new_rad_pak(tac_session *session, u_char code)
     // the Message-Authenticator goes first: radcli 1.5 refuses a reply that has it elsewhere
     memcpy(data + reserve, session->radius_data->data, session->radius_data->data_len - reserve);
 
-#ifdef WITH_SSL
     if (reserve) {
-	// an Accounting-Response signs a zero vector, unless it answers a Status-Server (RFC 5997 3)
+	// legacy accounting bug compatibility: an Accounting-Response signs a zero vector, unless it answers a Status-Server (RFC 5997 3)
 	if ((session->ctx->host->bug_compatibility & CLIENT_BUG_RADIUS_ACCT_MA_LEGACY) &&
 	    (code == RADIUS_CODE_ACCOUNTING_RESPONSE) &&
 	    (session->radius_data->pak_in->code != RADIUS_CODE_STATUS_SERVER))
@@ -159,11 +154,10 @@ static tac_pak *new_rad_pak(tac_session *session, u_char code)
 	memset(ma + 2, 0, 16);
 	*ma++ = RADIUS_A_MESSAGE_AUTHENTICATOR;
 	*ma++ = RADIUS_MA_RESERVE;
-	u_int ma_len = 16;
-	HMAC(EVP_md5(), session->ctx->key->key, session->ctx->key->len, (const unsigned char *) &pak->pak.rad, len, ma, &ma_len);
+	struct iovec iov = {.iov_base = &pak->pak.rad,.iov_len = len };
+	hmac_md5v(ma, 16, session->radius_data->key->key, session->radius_data->key->len, &iov, 1);
 	memset(pak->pak.rad.authenticator, 0, 16);
     }
-#endif
 
     if (session->ctx->radius_1_1 == BISTATE_NO)
 	set_response_authenticator(session, &pak->pak.rad);
@@ -172,16 +166,14 @@ static tac_pak *new_rad_pak(tac_session *session, u_char code)
 }
 
 /*
- * Bytes new_rad_pak() adds for the Message-Authenticator. RADIUS/1.1
- * carries the authenticator in the token field instead, so only RADIUS/1.0
- * replies from a build with TLS support need the 18-byte attribute.
+ * Bytes new_rad_pak() adds for the Message-Authenticator. RADIUS/1.1 has
+ * no Message-Authenticator, so only RADIUS/1.0 replies need the 18-byte
+ * attribute.
  */
-size_t rad_ma_reserve(tac_session *session __attribute__((unused)))
+size_t rad_ma_reserve(tac_session *session)
 {
-#ifdef WITH_SSL
     if (session && session->ctx && session->ctx->radius_1_1 == BISTATE_NO)
 	return RADIUS_MA_RESERVE;
-#endif
     return 0;
 }
 
@@ -466,7 +458,7 @@ static void set_response_authenticator(tac_session *session, rad_pak_hdr *pak)
 	{.iov_base = pak, 4 },
 	{.iov_base = session->radius_data->pak_in->authenticator,.iov_len = 16 },
 	{.iov_base = RADIUS_DATA(pak),.iov_len = RADIUS_DATA_LEN(pak) },
-	{.iov_base = session->ctx->key->key,.iov_len = session->ctx->key->len }
+	{.iov_base = session->radius_data->key->key,.iov_len = session->radius_data->key->len }
     };
     md5v(pak->authenticator, MD5_LEN, iov, 4);
 }
@@ -1538,15 +1530,13 @@ void tac_read(struct context *ctx, int cur)
     ctx->hdroff = 0;
 }
 
-static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_authenticator_seen __attribute__((unused)))
+static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_authenticator_seen)
 {
     u_char *p = RADIUS_DATA(pak);
     u_char *e = p + RADIUS_DATA_LEN(pak);
 // Consistency check: Do the attribute lengths sum up exactly?
-#ifdef WITH_SSL
     u_char *message_authenticator = NULL;
     int eap_message = 0;
-#endif
     while (p < e) {
 	if (p + 1 == e || p[1] < 2)
 	    break;
@@ -1565,12 +1555,10 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_
 		if (pv != ev)
 		    break;
 	    }
-#ifdef WITH_SSL
 	} else if (p[0] == RADIUS_A_MESSAGE_AUTHENTICATOR && p[1] == 18) {
 	    message_authenticator = p + 2;
 	} else if (p[0] == RADIUS_A_EAP_MESSAGE) {
 	    eap_message = 1;
-#endif
 	}
 	p += p[1];
     }
@@ -1617,7 +1605,6 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_
 	ctx->key = k;
 	ctx->key_fixed = BISTATE_YES;
     }
-#ifdef WITH_SSL
 // The Message-Authenticator attribute is mandatory for RADIUS BLAST mitigation (but optional with TLS/DTLS)
     int message_authenticator_required = ctx->aaa_protocol != S_radius_dtls && ctx->aaa_protocol != S_radius_tls &&
 	(pak->code == RADIUS_CODE_ACCESS_REQUEST || pak->code == RADIUS_CODE_ACCESS_ACCEPT || pak->code == RADIUS_CODE_ACCESS_REJECT
@@ -1639,16 +1626,15 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_
 	int zero_authenticator = (pak->code == RADIUS_CODE_ACCOUNTING_REQUEST);
 	u_char authenticator_original[16];
 	memcpy(authenticator_original, pak->authenticator, 16);
-	for (; ctx->key; ctx->key = ctx->key->next) {
+	while (ctx->key) {
 	    u_char ma_original[16];
 	    u_char ma_calculated[16];
 	    memcpy(ma_original, message_authenticator, 16);
 	    memset(message_authenticator, 0, 16);
 	    if (zero_authenticator)
 		memset(pak->authenticator, 0, 16);
-	    u_int ma_calculated_len = sizeof(ma_calculated);
-	    HMAC(EVP_md5(), ctx->key->key, ctx->key->len, (const unsigned char *) &ctx->in->pak.uchar, ntohs(ctx->in->pak.rad.length),
-		 ma_calculated, &ma_calculated_len);
+	    struct iovec iov = {.iov_base = &ctx->in->pak.uchar,.iov_len = ntohs(ctx->in->pak.rad.length) };
+	    hmac_md5v(ma_calculated, sizeof(ma_calculated), ctx->key->key, ctx->key->len, &iov, 1);
 	    memcpy(message_authenticator, ma_original, 16);
 	    memcpy(pak->authenticator, authenticator_original, 16);
 	    if (!memcmp_const_time(ma_original, ma_calculated, 16)) {
@@ -1658,23 +1644,32 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_
 		ctx->key_fixed = BISTATE_YES;
 		return 0;
 	    }
+	    // an Accounting-Request: the Request Authenticator (or the TLS/DTLS connection) selected the one key
+	    if (pak->code == RADIUS_CODE_ACCOUNTING_REQUEST)
+		break;
 	    // Check for key change within existing connection. This is unlikely to happen, and won't happen for (D)TLS.
-	    if (!ctx->tls && ctx->key_fixed && ctx->host->radius_key && ctx->host->radius_key->next) {
+	    if (
+#ifdef WITH_SSL
+		   !ctx->tls &&
+#endif
+		   ctx->key_fixed && ctx->host->radius_key && ctx->host->radius_key->next) {
 		ctx->key_fixed = BISTATE_NO;
 		ctx->key = ctx->host->radius_key;
-	    }
+	    } else
+		ctx->key = ctx->key->next;
 	}
 	report(NULL, LOG_INFO_KEY, ~0, "%s uses unknown radius key", ctx->device_addr_ascii.txt);
 	ctx->reset_tcp = BISTATE_YES;
 	cleanup(ctx, -1);
 	return -1;
     }
-#endif
     return 0;
 }
 
 static void rad_set_fields(tac_session *session)
 {
+    session->radius_data->key = session->ctx->key;
+    session->radius_data->key_fixed = session->ctx->key_fixed;
     session->radius_data->device_dns_name = session->ctx->device_dns_name;
     session->radius_data->device_addr_ascii = session->ctx->device_addr_ascii;
     rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_USER_NAME, S_string_keyword, &session->username.txt, &session->username.len);

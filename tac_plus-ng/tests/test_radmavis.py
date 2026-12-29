@@ -533,8 +533,7 @@ class RadiusTests(FailedLogin):
     def test_access_accept_without_attributes(self):
         """B adds no attribute for carol, and radcli keeps no Message-Authenticator: the back-end gets no pairs.
 
-        radcli drops the attributes that its dictionary does not have. A
-        build of B without OpenSSL sends no Message-Authenticator at all.
+        radcli drops the attributes that its dictionary does not have.
         """
         with open(RADCLI_DICTIONARY) as f:
             lines = [line for line in f if "Message-Authenticator" not in line]

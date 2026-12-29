@@ -245,11 +245,9 @@ class RadiusSample(DaemonTestCase):
     def test_wrong_password_rejects(self):
         self.assertEqual(self.access("demo", "wrong").code_name, "Access-Reject")
 
-    @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
     def test_reply_has_a_message_authenticator(self):
         self.assertTrue(self.access("demo", "demo").message_authenticator, "no valid Message-Authenticator in the reply")
 
-    @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
     def test_request_without_message_authenticator_gets_no_answer(self):
         """No "bug compatibility = 32" in the sample: the BLAST attack mitigation is on."""
         with self.assertRaises(TimeoutError):

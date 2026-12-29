@@ -313,3 +313,35 @@ int md5v(u_char *digest, size_t digest_len, const struct iovec *iov, int iovcnt)
 	myMD5Final(digest, &ctx);
 	return 0;
 }
+
+/* HMAC-MD5 (RFC 2104) of the iov data. */
+int hmac_md5v(u_char *digest, size_t digest_len, const void *key, size_t key_len, const struct iovec *iov, int iovcnt)
+{
+	if (!digest || digest_len != 16)
+		return -1;
+
+	u_char k[64] = { 0 };
+	if (key_len > sizeof(k)) {
+		struct iovec kv = {.iov_base = (void *) key,.iov_len = key_len };
+		md5v(k, 16, &kv, 1);
+	} else if (key_len)
+		memcpy(k, key, key_len);
+
+	u_char pad[64];
+	myMD5_CTX ctx;
+	for (size_t i = 0; i < sizeof(pad); i++)
+		pad[i] = k[i] ^ 0x36;
+	myMD5Init(&ctx);
+	myMD5Update(&ctx, pad, sizeof(pad));
+	for (int i = 0; i < iovcnt; i++)
+		myMD5Update(&ctx, iov[i].iov_base, iov[i].iov_len);
+	myMD5Final(digest, &ctx);
+
+	for (size_t i = 0; i < sizeof(pad); i++)
+		pad[i] = k[i] ^ 0x5c;
+	myMD5Init(&ctx);
+	myMD5Update(&ctx, pad, sizeof(pad));
+	myMD5Update(&ctx, digest, 16);
+	myMD5Final(digest, &ctx);
+	return 0;
+}

@@ -1741,7 +1741,6 @@ class CachedUserRealm(DaemonTestCase):
                         self.assertEqual([(e["realm"], e["result"]) for e in stub.requests(type=request)], [("dev", "ERROR")])
 
     @needs_loopback_net
-    @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
     def test_radius_chap_backend_error_ignores_authentication_fallback(self):
         from tactest import radius
         import hashlib
@@ -1773,6 +1772,7 @@ class CachedUserRealm(DaemonTestCase):
                         reply = client.exchange(request_packet(), message_authenticator=True)
                     self.assertEqual(reply.code, 52, reply)
                     self.assertEqual(reply.get(101), [struct.pack("!I", 506)])
+                    self.assertIs(reply.message_authenticator, True)
 
     def test_password_change_with_noauthcache_rejects_a_conflicting_profile(self):
         """A CHPW answer whose profile has another login password does not log in with that password."""

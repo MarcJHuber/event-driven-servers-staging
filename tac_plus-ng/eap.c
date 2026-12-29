@@ -821,7 +821,7 @@ static int eap_add_mppe(tac_session *session, struct eap_session *es)
 	return 0;
 
     /* No RADIUS secret means no keying material is requested. */
-    if (!session->ctx->key)
+    if (!rd->key)
 	return 1;
 
     /* The profile may have filled the buffer with attributes that the EAP
@@ -905,7 +905,7 @@ static int eap_add_user_name(tac_session *session, struct eap_session *es, const
 #ifdef WITH_CRYPTO
     /* eap_add_mppe() adds the keys after User-Name; reserve their room and
        only the default policy attributes that are actually missing. */
-    if (session->ctx->key && !(es && (es->flags & EAP_F_MD5))) {
+    if (rd->key && !(es && (es->flags & EAP_F_MD5))) {
 	mppe = 2 * 58;
 	if (!rad_mppe_attr_present(session, RADIUS_A_MS_MPPE_ENCRYPTION_TYPES))
 	    mppe += 12;
