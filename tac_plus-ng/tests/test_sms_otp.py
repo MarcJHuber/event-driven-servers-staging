@@ -309,11 +309,16 @@ class SmsOneTimePassword(DaemonTestCase):
         self.assertFalse(os.path.exists(free), "the script did not remove an expired code file")
 
     def test_cleanup_keeps_other_files(self):
-        """The script removes only expired files whose name is 64 hexadecimal digits, not one with a newline after them."""
-        (other,) = self.expired_code_files(0o700, "a")
-        os.rename(other, other + "\n")
+        """The script removes only expired files whose name is 64 lowercase hexadecimal digits.
+
+        It keeps 64 other letters, and 64 hexadecimal digits with a newline after them.
+        """
+        code, newline, *others = self.expired_code_files(0o700, "a", "b", "g", "A")
+        os.rename(newline, newline + "\n")
         self.run_to_end()
-        self.assertTrue(os.path.exists(other + "\n"), "the script removed a file that is not a code file")
+        self.assertFalse(os.path.exists(code), "the script did not remove an expired code file")
+        for path in [newline + "\n"] + others:
+            self.assertTrue(os.path.exists(path), f"the script removed {os.path.basename(path)!r}, which is not a code file")
 
     def test_cleanup_in_a_refused_directory(self):
         """The script does not clean up a code directory that it refuses (here mode 0755)."""
@@ -344,14 +349,29 @@ class SmsOneTimePassword(DaemonTestCase):
             results = list(pool.map(lambda _: self.login("x"), range(2)))
         self.assertEqual([self.challenged(r) for r in results], [True, True], [r.prompts for r in results])
 
+    @needs_proc_locks
     def test_two_first_challenges_send_one_code(self):
-        """Two challenges at the same time while the mail program is slow: one code, which passes.
+        """Two challenges at the same time: the second waits for the lock while the first sends the code. One code, which passes.
 
-        The first challenge holds the lock until it has written the code file, so the second shows the same code.
+        The mail program of the first challenge waits until the second script waits for the lock of the code file.
         """
-        self.scratch_file("sendmail.sh", f'#!/bin/sh\nsleep 1\ncat >> "{self.mail}"\n', mode=0o755)
+        go = os.path.join(os.path.dirname(self.mail), "go")
+        self.scratch_file("sendmail.sh", f'#!/bin/sh\ncat >> "{self.mail}"\nwhile [ ! -e "{go}" ]; do sleep 0.05; done\n', mode=0o755)
         with ThreadPoolExecutor(2) as pool:
-            results = list(pool.map(lambda _: self.login("x"), range(2)))
+            replies = [pool.submit(self.login, "x") for _ in range(2)]
+            try:
+                deadline = time.monotonic() + 10
+                # the first challenge makes the code directory too
+                while not (os.path.isdir(self.otp_dir) and self.code_files()):
+                    self.assertLess(time.monotonic(), deadline, "no challenge made the code file")
+                    time.sleep(0.02)
+                with open(os.path.join(self.otp_dir, self.code_files()[0])) as f:
+                    while self.lock_waiters(f) < 1:
+                        self.assertLess(time.monotonic(), deadline, "the second challenge does not wait for the lock of the code file")
+                        time.sleep(0.02)
+            finally:
+                open(go, "w").close()
+            results = [reply.result() for reply in replies]
         self.assertEqual([self.challenged(r) for r in results], [True, True], [r.prompts for r in results])
         (code,) = self.codes()
         r = self.login(code + PIN)
@@ -436,6 +456,14 @@ class SmsOneTimePassword(DaemonTestCase):
         """A code file that has not expired, with a serial but no hash: the challenge sends a new code."""
         with open(self.code_file_path(), "w") as f:
             f.write(f"expires={int(time.time()) + 100}\nserial=1\n")
+        code = self.first_code()
+        r = self.login(code + PIN)
+        self.assertEqual(r.status_name, "PASS", r)
+
+    def test_record_with_an_empty_serial(self):
+        """A code file that has not expired, with a hash but an empty serial: the challenge sends a new code."""
+        with open(self.code_file_path(), "w") as f:
+            f.write(f"expires={int(time.time()) + 100}\nhash={hashlib.md5(b'123456').hexdigest()}\nserial=\n")
         code = self.first_code()
         r = self.login(code + PIN)
         self.assertEqual(r.status_name, "PASS", r)
