@@ -8,6 +8,7 @@ to a file (SENDMAIL), and the codes are in a directory of the test
 (SMS_OTP_DIR).
 """
 
+import contextlib
 import fcntl
 import os
 import re
@@ -17,12 +18,13 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from tactest import DaemonTestCase, Stub, concurrently, prefix
+from tactest import DaemonTestCase, Stub, prefix
 from tactest.tacacs import AUTHEN_TYPE_ASCII
 
 SMS_PL = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_sms.pl")
 PERL = shutil.which("perl") or "/usr/bin/perl"
 PIN = "pin4711"
+needs_proc_locks = unittest.skipUnless(os.path.exists("/proc/locks"), "no /proc/locks")
 
 
 @unittest.skipUnless(os.path.isfile(SMS_PL), "the installation has no Perl back-ends")
@@ -32,14 +34,18 @@ class SmsOneTimePassword(DaemonTestCase):
     def setUp(self):
         super().setUp()
         self.mail = self.scratch_file("mail", "")
-        sendmail = self.scratch_file("sendmail.sh", f'#!/bin/sh\ncat >> "{self.mail}"\n', mode=0o755)
-        otp_dir = self.otp_dir = os.path.join(os.path.dirname(self.mail), "otp")
+        self.start_sms(os.path.join(os.path.dirname(self.mail), "otp"))
+
+    def start_sms(self, otp_dir):
+        """A daemon with the script as the first module for the code directory otp_dir."""
+        self.otp_dir = otp_dir
+        self.sendmail = self.scratch_file("sendmail.sh", f'#!/bin/sh\ncat >> "{self.mail}"\n', mode=0o755)
         # the stderr of the script, which MAVIS gives to syslog only
         self.stderr = os.path.join(os.path.dirname(self.mail), "stderr")
         wrapper = self.scratch_file("sms.sh", f'#!/bin/sh\nexec "{PERL}" "{SMS_PL}" 2>>"{self.stderr}"\n', mode=0o755)
         sms = ("\tmavis module = external {\n"
                f'\t\tsetenv SMS_OTP_DIR = "{otp_dir}"\n'
-               f'\t\tsetenv SENDMAIL = "{sendmail}"\n'
+               f'\t\tsetenv SENDMAIL = "{self.sendmail}"\n'
                "\t\tchilds min = 2\n\t\tchilds max = 2\n"
                f'\t\texec = "{wrapper}" "sms.sh"\n\t}}\n')
         self.d = self.start_daemon(sms + Stub.module(childs=(1, 1))
@@ -54,6 +60,20 @@ class SmsOneTimePassword(DaemonTestCase):
     def codes(self):
         with open(self.mail) as f:
             return re.findall(r"^OTP: (\d{6})$", f.read(), re.M)
+
+    def code_files(self):
+        return [f for f in os.listdir(self.otp_dir) if len(f) == 64]
+
+    def assert_used(self, r, code, n, msg):
+        """r is a login with the used code: its challenge sent the n-th code, and the used code failed.
+
+        The new code is equal to the used code with a chance of 1 in 1,000,000: then the login passes, as it must.
+        """
+        codes = self.codes()
+        self.assertEqual(len(codes), n, "no new code at the challenge after the code was used")
+        if codes[-1] != code:
+            self.assertEqual(r.status_name, "FAIL", msg)
+        return codes
 
     @staticmethod
     def challenged(r):
@@ -73,10 +93,8 @@ class SmsOneTimePassword(DaemonTestCase):
         r = self.login(code + PIN)
         self.assertEqual(r.status_name, "PASS", r)
         r = self.login(code + PIN)
-        self.assertEqual(r.status_name, "FAIL", "the same code passed a second login")
-        # the challenge of that login sent a new code, and it passes
-        codes = self.codes()
-        self.assertEqual(len(codes), 2, "no new code after the code was used")
+        codes = self.assert_used(r, code, 2, "the same code passed a second login")
+        # the new code of that challenge passes
         r = self.login(codes[1] + PIN)
         self.assertEqual(r.status_name, "PASS", r)
 
@@ -94,12 +112,21 @@ class SmsOneTimePassword(DaemonTestCase):
         r = self.login(code + "wrong")
         self.assertEqual(r.status_name, "FAIL", r)
         r = self.login(code + PIN)
-        self.assertEqual(r.status_name, "FAIL", "the code passed after it was used")
+        self.assert_used(r, code, 2, "the code passed after it was used")
 
+    @needs_proc_locks
     def test_two_logins_with_one_code_at_the_same_time(self):
+        """Both checks wait for the lock of the code file at the same time; then only one passes."""
         code = self.first_code()
-        results = concurrently(lambda _: self.login(code + PIN).status_name, range(2))
-        self.assertEqual(sorted(results), ["FAIL", "PASS"])
+        with self.d.connect() as c1, self.d.connect() as c2, ThreadPoolExecutor(2) as pool:
+            sessions = [c1.session(), c2.session()]
+            for s in sessions:
+                prompt = s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII)
+                self.assertEqual(prompt.status_name, "GETPASS", prompt)
+            with self.code_file_locked(lambda: [pool.submit(s.cont, code + PIN) for s in sessions], 2) as replies:
+                pass  # the end of the block frees the lock
+            results = sorted(f.result().status_name for f in replies)
+        self.assertEqual(results, ["FAIL", "PASS"])
 
     def wrong(self, code, n):
         return f"{(int(code) + n) % 1000000:06d}"
@@ -119,7 +146,7 @@ class SmsOneTimePassword(DaemonTestCase):
             r = self.login(self.wrong(code, n) + PIN)
             self.assertEqual(r.status_name, "FAIL", r)
         self.assertEqual(self.codes(), [code], "a new code before the next challenge")
-        self.assertEqual([f for f in os.listdir(self.otp_dir) if len(f) == 64], [], "the code file is still there")
+        self.assertEqual(self.code_files(), [], "the code file is still there")
         with self.d.connect() as c:
             s = c.session()
             prompt = s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII)
@@ -128,32 +155,40 @@ class SmsOneTimePassword(DaemonTestCase):
             codes = self.codes()
             self.assertEqual(len(codes), 2, "no new code at the challenge after 3 wrong codes")
             r = s.cont(code + PIN)
-        self.assertEqual(r.status_name, "FAIL", "the code passed after 3 wrong codes")
+        self.assert_used(r, code, 2, "the code passed after 3 wrong codes")
         r = self.login(codes[1] + PIN)
         self.assertEqual(r.status_name, "PASS", r)
 
-    def lock_waiter(self, path):
-        """True if a process waits for the lock of the file (/proc/locks: "->" before the lock it waits for)."""
-        st = os.stat(path)
+    def lock_waiters(self, f):
+        """The number of processes that wait for the lock of the open file f (/proc/locks: "->" before such a lock)."""
+        st = os.fstat(f.fileno())
         dev = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
-        with open("/proc/locks") as f:
-            return any("->" in line and dev in line.split() for line in f)
+        with open("/proc/locks") as locks:
+            return sum("->" in line and dev in line.split() for line in locks)
+
+    @contextlib.contextmanager
+    def code_file_locked(self, start, waiters):
+        """Hold the lock of the code file, call start(), and give its result when waiters scripts wait for the lock.
+
+        The lock is free after the with block.
+        """
+        (name,) = self.code_files()
+        with open(os.path.join(self.otp_dir, name), "r+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            result = start()
+            deadline = time.monotonic() + 10
+            while self.lock_waiters(held) < waiters:
+                self.assertLess(time.monotonic(), deadline, f"not {waiters} scripts wait for the lock of the code file")
+                time.sleep(0.02)
+            yield result
 
     def check_with_failed_unlink(self, password):
         """The script checks the password while the code file is in another directory, so its unlink fails."""
-        (name,) = [f for f in os.listdir(self.otp_dir) if len(f) == 64]
-        path = os.path.join(self.otp_dir, name)
         with self.d.connect() as c, ThreadPoolExecutor(1) as pool:
             s = c.session()
             prompt = s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII)
             self.assertEqual(prompt.status_name, "GETPASS", prompt)
-            with open(path, "r+") as held:
-                fcntl.flock(held, fcntl.LOCK_EX)
-                reply = pool.submit(s.cont, password)
-                deadline = time.monotonic() + 10
-                while not self.lock_waiter(path):
-                    self.assertLess(time.monotonic(), deadline, "the script does not wait for the lock of the code file")
-                    time.sleep(0.02)
+            with self.code_file_locked(lambda: pool.submit(s.cont, password), 1) as reply:
                 # the script has the code file open: its unlink of the path finds no file
                 os.rename(self.otp_dir, self.otp_dir + "-real")
                 os.mkdir(self.otp_dir, 0o700)
@@ -162,15 +197,15 @@ class SmsOneTimePassword(DaemonTestCase):
         os.rename(self.otp_dir + "-real", self.otp_dir)
         return r
 
-    @unittest.skipUnless(os.path.exists("/proc/locks"), "no /proc/locks")
+    @needs_proc_locks
     def test_code_is_used_also_if_unlink_fails(self):
         code = self.first_code()
         r = self.check_with_failed_unlink(code + PIN)
         self.assertEqual(r.status_name, "PASS", r)
         r = self.login(code + PIN)
-        self.assertEqual(r.status_name, "FAIL", "the same code passed a second login after its unlink failed")
+        self.assert_used(r, code, 2, "the same code passed a second login after its unlink failed")
 
-    @unittest.skipUnless(os.path.exists("/proc/locks"), "no /proc/locks")
+    @needs_proc_locks
     def test_wrong_codes_at_the_limit_also_if_unlink_fails(self):
         code = self.first_code()
         for n in (1, 2):
@@ -179,7 +214,16 @@ class SmsOneTimePassword(DaemonTestCase):
         r = self.check_with_failed_unlink(self.wrong(code, 3) + PIN)
         self.assertEqual(r.status_name, "FAIL", r)
         r = self.login(code + PIN)
-        self.assertEqual(r.status_name, "FAIL", "the code passed after 3 wrong codes and a failed unlink")
+        self.assert_used(r, code, 2, "the code passed after 3 wrong codes and a failed unlink")
+
+    def test_failed_mail(self):
+        """A mail program that fails: the challenge fails and keeps no code."""
+        self.scratch_file("sendmail.sh", f'#!/bin/sh\ncat >> "{self.mail}"\nexit 1\n', mode=0o755)
+        r = self.login("x")
+        self.assertEqual(r.status_name, "FAIL", r)
+        self.assertFalse(self.challenged(r), "a challenge after the mail program failed")
+        self.assertEqual(len(self.codes()), 1, "the mail program did not get the code")
+        self.assertEqual(self.code_files(), [], "a code file after the mail program failed")
 
     def assert_refused(self):
         with open(self.stderr) as f:
@@ -209,3 +253,15 @@ class SmsOneTimePassword(DaemonTestCase):
         self.assertFalse(self.challenged(r), "a challenge for a directory behind a symbolic link")
         self.assert_refused()
         self.assertEqual(self.codes(), [code], "a code was sent for a directory behind a symbolic link")
+
+    def test_directory_of_another_user(self):
+        """A directory with mode 0700 that another user owns (here /root): the script refuses it."""
+        st = os.lstat("/root") if os.path.lexists("/root") else None
+        if not st or not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700 or st.st_uid == os.geteuid():
+            self.skipTest("/root is not a directory of another user with mode 0700")
+        self.start_sms("/root")
+        r = self.login("x")
+        self.assertEqual(r.status_name, "FAIL", r)
+        self.assertFalse(self.challenged(r), "a challenge for a directory of another user")
+        self.assert_refused()
+        self.assertEqual(self.codes(), [], "a code was sent for a directory of another user")
