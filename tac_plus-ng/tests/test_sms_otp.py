@@ -111,6 +111,7 @@ class SmsOneTimePassword(DaemonTestCase):
         code = self.first_code()
         r = self.login(code + PIN)
         self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual(self.code_files(), [], "the code file is still there after the login")
         r = self.login(code + PIN)
         codes = self.assert_used(r, code, 2, "the same code passed a second login")
         # the new code of that challenge passes
