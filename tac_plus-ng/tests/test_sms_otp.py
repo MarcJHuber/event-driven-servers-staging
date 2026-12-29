@@ -425,6 +425,7 @@ class SmsOneTimePassword(DaemonTestCase):
         code = self.first_code_with_a_size_limit()
         r = self.login(self.wrong(code, 1) + PIN)
         self.assertEqual(r.status_name, "FAIL", r)
+        self.assertEqual(self.code_files(), [], "the code file is still there after a failed write")
         r = self.login(code + PIN)
         self.assert_used(r, code, 2, "the code passed after the script could not write its count of wrong codes")
 
