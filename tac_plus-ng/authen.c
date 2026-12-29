@@ -943,7 +943,7 @@ static enum token mfa_result(tac_session *session, enum hint_enum *hint)
 	*hint = hint_backend_error;
 	return S_error;
     default:
-	*hint = hint_failed;
+	*hint = session->bad_backend_data ? hint_denied : hint_failed;	// a regex match error logs "denied", as report_auth() does
 	return S_deny;
     }
 }
