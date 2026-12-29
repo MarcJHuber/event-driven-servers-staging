@@ -1,10 +1,56 @@
-"""Send the selected PAM and VRF cases to their namespace runners; report the port space of the run."""
+"""Send the selected PAM and VRF cases to their namespace runners; split the run into shards; report the port space."""
+
+import re
 
 import pytest
 
 from tactest import portspace  # the import of tactest enters the port space, before xdist starts a worker
 
 collect_ignore = ["collide"]    # the scenarios of test_portspace.py name their nodes; -p '*.py' must not collect them
+
+# worker seconds per file in one full run (2026-12); each other file counts 1 s per test
+SHARD_WEIGHTS = {"test_ldapmavis.py": 2386, "test_mavis.py": 1598, "test_mavis_type_matrix.py": 1506, "test_tls.py": 899}
+
+
+SHARD = pytest.StashKey()     # (K - 1, N) of --shard, or None
+
+
+def pytest_addoption(parser):
+    parser.addoption("--shard", metavar="K/N", help="run only shard K of N; each test file goes to one shard")
+
+
+def pytest_configure(config):
+    value = config.getoption("shard")
+    config.stash[SHARD] = None
+    if value is not None:
+        m = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", value)
+        if m is None or int(m[1]) > int(m[2]):
+            raise pytest.UsageError(f"--shard {value}: use K/N with 1 <= K <= N")
+        config.stash[SHARD] = (int(m[1]) - 1, int(m[2]))
+
+
+def shard_of_files(counts, shards):
+    """Give each file a shard: the heaviest file first, each one to the shard with the least weight."""
+    weight = {path: SHARD_WEIGHTS.get(path.name, n) for path, n in counts.items()}
+    load = [0] * shards
+    result = {}
+    for path in sorted(weight, key=lambda p: (-weight[p], str(p))):
+        k = load.index(min(load))
+        result[path] = k
+        load[k] += weight[path]
+    return result
+
+
+def keep_shard(config, items):
+    if config.stash[SHARD] is None:
+        return
+    keep, shards = config.stash[SHARD]
+    counts = {}
+    for item in items:
+        counts[item.path] = counts.get(item.path, 0) + 1
+    shard = shard_of_files(counts, shards)
+    config.hook.pytest_deselected(items=[item for item in items if shard[item.path] != keep])
+    items[:] = [item for item in items if shard[item.path] == keep]
 
 
 def pytest_report_header():
@@ -46,7 +92,7 @@ def pytest_terminal_summary(terminalreporter):
 
 
 @pytest.hookimpl(hookwrapper=True)
-def pytest_collection_modifyitems(items):
+def pytest_collection_modifyitems(config, items):
     def namespace_runner(item):
         return getattr(getattr(item, "cls", None), "namespace_runner", None)
 
@@ -70,3 +116,4 @@ def pytest_collection_modifyitems(items):
     for runner, patterns in selected.items():
         runner.patterns = patterns
         items.append(wrappers[runner])
+    keep_shard(config, items)

@@ -166,6 +166,15 @@ To match more than one keyword, use one expression such as -k "pap or chap".
     tac_plus-ng/tests/run-tests -n 0            # run without workers
     tac_plus-ng/tests/run-tests --build-only    # build and install only
 
+Use "--shard K/N" to run one part of the selected tests, for example in
+parallel CI jobs. The option puts each test file into one of N shards and
+runs shard K. The shards of one selection hold each test exactly once.
+SHARD_WEIGHTS in conftest.py gives the run time of the slowest files, so
+that the shards take about the same time. Each other file counts 1 s per
+test. A new test file goes into a shard without a change to the table.
+
+    tac_plus-ng/tests/run-tests --shard 1/2     # the first of 2 shards
+
 The PAM and VRF tests each run the selected cases as one group in their
 namespace. Use -k to select an individual case in either group.
 

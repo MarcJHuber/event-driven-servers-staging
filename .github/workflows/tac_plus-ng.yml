@@ -85,9 +85,15 @@ env:
 jobs:
   alpine-gcc:
     # musl, the package list of a typical container build, plus the libraries of the -mt backends and c-ares
+    # 2 shards: the suite runs longer on musl than in the Ubuntu jobs (see --shard in tac_plus-ng/tests/README)
+    name: alpine-gcc (${{ matrix.shard }}/2)
     runs-on: ubuntu-26.04
     container: alpine:3.25
     timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     env:
       TACTEST_TIMEOUT: 2400
     steps:
@@ -96,7 +102,7 @@ jobs:
       - uses: actions/checkout@v7
       # test_vrf.py skips: the container cannot make namespaces; the Ubuntu jobs run it
       # no Docker in this container: test_ldapmavis_ad.py skips (no TACTEST_SAMBA_DC)
-      - run: tac_plus-ng/tests/run-tests
+      - run: tac_plus-ng/tests/run-tests --shard ${{ matrix.shard }}/2
       # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
       - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/radmavis-mt build/*/tests-prefix/sbin/radmavis build/*/tests-prefix/sbin/tac_plus
       - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -MAuthen::Radius -e 1 && /usr/bin/python3 -c 'import ldap3'
@@ -108,7 +114,7 @@ jobs:
       - if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: tests-work-alpine-gcc
+          name: tests-work-alpine-gcc-${{ matrix.shard }}
           path: build/tests-work
           if-no-files-found: ignore
 
