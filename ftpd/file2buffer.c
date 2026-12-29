@@ -17,12 +17,11 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
  * but not compatible enough to be merged.
  */
 
-void file2buffer(struct context *ctx, int cur __attribute__((unused)))
+static void file2buffer_mapped(struct context *ctx, int cur __attribute__((unused)))
 {
     ssize_t len = 0;
     DebugIn(DEBUG_BUFFER);
 
-    sigbus_cur = ctx->cfn;
 
     if (chunk_get(ctx, NULL)) {
 	io_sched_pop(ctx->io, ctx);
@@ -72,3 +71,5 @@ void file2buffer(struct context *ctx, int cur __attribute__((unused)))
     }
     DebugOut(DEBUG_BUFFER);
 }
+
+SIGBUS_GUARD(file2buffer, file2buffer_mapped)

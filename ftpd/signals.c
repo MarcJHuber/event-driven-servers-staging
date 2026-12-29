@@ -39,6 +39,7 @@ void setup_signals()
     signal(SIGALRM, catchalrm);
     sigfillset(&master_set);
     sigdelset(&master_set, SIGSEGV);
+    sigdelset(&master_set, SIGBUS);	// a blocked SIGBUS ends the process: catchbus() handles it
     sigprocmask(SIG_SETMASK, &master_set, NULL);
 }
 

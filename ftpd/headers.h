@@ -135,8 +135,8 @@ WHERE int nlst_files_only INITVAL(0);
 WHERE int hide_version INITVAL(0);
 WHERE u_long id_max INITVAL(0);
 WHERE mavis_ctx *mcx INITVAL(NULL);
-WHERE int sigbus_cur INITVAL(-1);
-WHERE jmp_buf sigbus_jmpbuf;
+WHERE struct context *volatile sigbus_ctx;	/* the session of the running SIGBUS_GUARD() read */
+WHERE sigjmp_buf sigbus_jmpbuf;
 WHERE struct context *ctx_spawnd INITVAL(NULL);
 WHERE struct io_context *io INITVAL(NULL);
 WHERE int nfds_max;
@@ -289,6 +289,20 @@ char *cook(struct context *cur, char *, char *, char *, int);
 void catchhup(int);
 
 void setup_sig_bus(void);
+void sigbus_end(struct context *);
+/* fn calls body; a SIGBUS in a mapped file comes back here (catchbus()), and sigbus_end() ends the file work */
+#define SIGBUS_GUARD(fn, body) \
+void fn(struct context *ctx, int cur) \
+{ \
+    if (sigsetjmp(sigbus_jmpbuf, 1)) { \
+	sigbus_ctx = NULL; \
+	sigbus_end(ctx); \
+	return; \
+    } \
+    sigbus_ctx = ctx; \
+    body(ctx, cur); \
+    sigbus_ctx = NULL; \
+}
 
 int chunk_get(struct context *, off_t *);
 int chunk_release(struct context *, off_t);
@@ -396,7 +410,7 @@ void buffer2socket(struct context *, int);
 void set_out_d(struct context *, int);
 void socket2buffer(struct context *, int);
 void file2buffer(struct context *, int);
-void getchecksum(struct context *);
+void getchecksum(struct context *, int);
 void getasciisize(struct context *, int);
 void skipbytes(struct context *, int);
 void buffer2file(struct context *, int);

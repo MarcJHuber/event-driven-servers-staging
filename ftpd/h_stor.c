@@ -11,13 +11,12 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
-void skipbytes(struct context *ctx, int cur __attribute__((unused)))
+static void skipbytes_mapped(struct context *ctx, int cur __attribute__((unused)))
 {
     off_t ro = ctx->io_offset, off = 0, pos = ctx->offset;
 
     DebugIn(DEBUG_BUFFER);
 
-    sigbus_cur = ctx->cfn;
 
     ctx->rest_scan = 0;	// each exit below ends the scan; the renewal sets it again
     if (chunk_get(ctx, NULL)) {
@@ -76,6 +75,8 @@ void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 
     DebugOut(DEBUG_BUFFER);
 }
+
+SIGBUS_GUARD(skipbytes, skipbytes_mapped)
 
 static void strrandom(char *s, int len)
 {

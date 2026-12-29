@@ -11,11 +11,10 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
-void getasciisize(struct context *ctx, int cur __attribute__((unused)))
+static void getasciisize_mapped(struct context *ctx, int cur __attribute__((unused)))
 {
     DebugIn(DEBUG_BUFFER);
 
-    sigbus_cur = ctx->cfn;
     if (chunk_get(ctx, NULL)) {
 	reply(ctx, MSG_451_Internal_error);
 	goto bye;
@@ -49,6 +48,8 @@ void getasciisize(struct context *ctx, int cur __attribute__((unused)))
 
     DebugOut(DEBUG_BUFFER);
 }
+
+SIGBUS_GUARD(getasciisize, getasciisize_mapped)
 
 static int ascii_size_exceeded(struct context *ctx, struct stat *st)
 {

@@ -34,7 +34,7 @@ void set_out_d(struct context *ctx, int i __attribute__((unused)))
 	io_set_o(ctx->io, ctx->dfn);
 }
 
-void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
+static void buffer2socket_mapped(struct context *ctx, int cur __attribute__((unused)))
 {
     ssize_t l = -1;
     struct buffer *db;
@@ -43,7 +43,6 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 
     io_sched_renew_proc(ctx->io, ctx, (void *) cleanup);
 
-    sigbus_cur = ctx->ffn;
 
     ctx->buffer_filled = 0;
 
@@ -372,3 +371,5 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 
     DebugOut(DEBUG_BUFFER);
 }
+
+SIGBUS_GUARD(buffer2socket, buffer2socket_mapped)

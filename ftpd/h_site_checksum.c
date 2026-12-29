@@ -104,14 +104,13 @@ static void md_evp_init(struct context *ctx)
 }
 #endif
 
-void getchecksum(struct context *ctx)
+static void getchecksum_mapped(struct context *ctx, int cur __attribute__((unused)))
 {
     size_t len;
     struct md_method *m = ctx->md_running;	// OPTS HASH or SITE CHECKMETHOD can change the selection meanwhile
 
     DebugIn(DEBUG_BUFFER);
 
-    sigbus_cur = ctx->cfn;
 
     if (chunk_get(ctx, &ctx->io_offset)) {
 	reply(ctx, MSG_451_Internal_error);
@@ -151,6 +150,8 @@ void getchecksum(struct context *ctx)
 
     DebugOut(DEBUG_BUFFER);
 }
+
+SIGBUS_GUARD(getchecksum, getchecksum_mapped)
 
 struct md_method *md_method_find(struct md_method *m, char *s)
 {
