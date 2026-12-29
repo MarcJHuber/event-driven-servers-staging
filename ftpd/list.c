@@ -441,9 +441,100 @@ static char *list_one(struct context *ctx, char *filename, enum list_mode mode, 
     return buffer;
 }
 
-void list_stat(struct context *ctx, char *path)
+enum list_kind { LT_none, LT_dir, LT_file };
+
+/* what a LIST, NLST, MLSD or STAT command lists: checkcmd() sets it, the rules check it, the handler takes it */
+static struct list_target {
+    enum list_kind kind;
+    char path[PATH_MAX + 1];	// the path that the handler lists
+    char *filter;		// glob for the entries of path, or NULL
+    int valid;			// set by list_target_set(), cleared by list_target_take()
+} target;
+
+/* the path of a client path; -1 if it is not valid */
+static int list_target_path(struct context *ctx, char *arg)
 {
-    char *t, *u;
+    char *t = buildpath(ctx, arg);
+    if (!t || strlen(t) >= sizeof(target.path))
+	return -1;
+    strcpy(target.path, t);
+    return 0;
+}
+
+/* checkcmd(), with the ids of the session: the target of LIST, NLST, MLSD (mode) or STAT <arg> (is_stat); lookups only.
+ * Returns the path to list if it is not the path of the argument (the rules must permit it too), else NULL. */
+char *list_target_set(struct context *ctx, enum list_mode mode, int is_stat, char *arg)
+{
+    struct stat st;
+    int fd;
+
+    target.kind = LT_none;
+    target.filter = NULL;
+    target.valid = 1;
+    if (!arg || !*arg)
+	arg = NULL;
+    if (list_target_path(ctx, arg ? arg : "."))
+	return NULL;
+    if (mode == List_mlsd) {
+	target.kind = LT_dir;	// errors of list_dir() give no listing (501)
+	return NULL;
+    }
+    if ((fd = pickyopen(ctx, target.path, O_RDONLY | O_DIRECTORY, &st)) > -1) {
+	close(fd);
+	target.kind = LT_dir;
+	return NULL;
+    }
+    // a name that is refused (a FIFO, an unsafe symbolic link, a directory that cannot be read): no other listing
+    if (!is_stat && errno != ENOENT && errno != ENOTDIR)
+	return NULL;
+    if (!pickystat(ctx, &st, target.path)) {
+	target.kind = LT_file;
+	return NULL;
+    }
+    if (!arg || strchr(arg, '/'))
+	return NULL;
+    // an option or a pattern: the directory that LIST without an argument lists
+    if (list_target_path(ctx, "."))
+	return NULL;
+    target.kind = LT_dir;
+    if (is_stat || arg[0] != '-')
+	target.filter = arg;
+    return target.path;
+}
+
+/* checkcmd(), first: a target is valid only for the command that set it */
+void list_target_clear(void)
+{
+    target.valid = 0;
+}
+
+/* the handler: the target that checkcmd() set for this command, or NULL (an internal error) */
+struct list_target *list_target_take(void)
+{
+    if (!target.valid) {
+	logerr("%s: no listing target (internal error)", __func__);
+	return NULL;
+    }
+    target.valid = 0;
+    return &target;
+}
+
+/* the row of one object in the listing buffer (LIST, NLST) */
+static void list_one_line(struct context *ctx, char *path, enum list_mode mode)
+{
+    char *u, buffer[1024];
+    if ((u = list_one(ctx, path, mode, buffer, sizeof(buffer)))) {
+	if (mode != List_nlst)
+	    ctx->dbufi = buffer_write(ctx->dbufi, u, strlen(u));
+	path = list_basename(path);
+	ctx->dbufi = buffer_write(ctx->dbufi, path, strlen(path));
+	ctx->dbufi = buffer_write(ctx->dbufi, "\r\n", 2);
+    }
+}
+
+void list_stat(struct context *ctx, struct list_target *lt, char *arg)
+{
+    char *u, buffer[1024];
 
     DebugIn(DEBUG_PROC);
 
@@ -451,24 +542,16 @@ void list_stat(struct context *ctx, char *path)
     ctx->list_mode = List_list;
     ctx->stat_reply = MSG_550_No_such_file_or_directory;
 
-    if ((t = buildpath(ctx, (path && *path) ? path : "."))) {
-	char buffer[1024];
-	if (!list_dir(ctx, t, NULL)) {
-	    replyf(ctx, MSG_212_status_of, path);
-	    ctx->stat_reply = MSG_212_status_end;
-	    io_sched_add(ctx->io, ctx, (void *) list_dir_details, 0, 0);
-	    io_clr_o(ctx->io, ctx->cfn);
-	} else if ((u = list_one(ctx, t, List_list, buffer, sizeof(buffer)))) {
-	    replyf(ctx, MSG_213_status_of, path);
-	    ctx->stat_reply = MSG_213_status_end;
-	    replyf(ctx, "%s%s\r\n", u, list_basename(t));
-	} else if (path && !strchr(path, '/')
-		   && !list_dir(ctx, ctx->cwd, path)) {
-	    replyf(ctx, MSG_212_status_of, path);
-	    ctx->stat_reply = MSG_212_status_end;
-	    io_sched_add(ctx->io, ctx, (void *) list_dir_details, 0, 0);
-	    io_clr_o(ctx->io, ctx->cfn);
-	}
+    if (lt->kind == LT_dir && !list_dir(ctx, lt->path, lt->filter)) {
+	replyf(ctx, MSG_212_status_of, arg);
+	ctx->stat_reply = MSG_212_status_end;
+	io_sched_add(ctx->io, ctx, (void *) list_dir_details, 0, 0);
+	io_clr_o(ctx->io, ctx->cfn);
+    } else if (lt->kind != LT_none && !lt->filter && (u = list_one(ctx, lt->path, List_list, buffer, sizeof(buffer)))) {
+	// a file, or a directory that gives no listing (empty, or unreadable): its row, as for a file
+	replyf(ctx, MSG_213_status_of, arg);
+	ctx->stat_reply = MSG_213_status_end;
+	replyf(ctx, "%s%s\r\n", u, list_basename(lt->path));
     }
     DebugOut(DEBUG_PROC);
 }
@@ -510,9 +593,9 @@ void h_mlst(struct context *ctx, char *path)
     DebugOut(DEBUG_PROC);
 }
 
-void list(struct context *ctx, char *path, enum list_mode mode)
+void list(struct context *ctx, struct list_target *lt, enum list_mode mode)
 {
-    char *t, *u;
+    int res;
 
     DebugIn(DEBUG_PROC);
 
@@ -520,36 +603,14 @@ void list(struct context *ctx, char *path, enum list_mode mode)
     ctx->buffer_filled = 1;
     ctx->list_mode = mode;
 
-    if ((t = buildpath(ctx, (path && *path) ? path : ".")))
-	switch (list_dir(ctx, t, NULL)) {
-	case 0:
+    if (lt->kind == LT_dir) {
+	if (!(res = list_dir(ctx, lt->path, lt->filter))) {
 	    io_sched_add(ctx->io, ctx, (void *) list_dir_details, 0, 0);
 	    io_clr_o(ctx->io, ctx->cfn);
-	case EPERM:
-	    break;
-	default:
-	    if (mode != List_mlsd) {
-		char buffer[1024];
-
-		/* t is a single file */
-		if ((u = list_one(ctx, t, mode, buffer, sizeof(buffer)))) {
-		    if (mode != List_nlst)
-			ctx->dbufi = buffer_write(ctx->dbufi, u, strlen(u));
-		    t = list_basename(t);
-		    ctx->dbufi = buffer_write(ctx->dbufi, t, strlen(t));
-		    ctx->dbufi = buffer_write(ctx->dbufi, "\r\n", 2);
-		}
-		/* Workaround for UNIX guys. And for broken clients. */
-		else if (mode != List_mlsd && mode != List_mlst && path && !strchr(path, '/')) {
-		    if (path[0] == '-')
-			list(ctx, ".", List_list);
-		    else if (!list_dir(ctx, ctx->cwd, path)) {
-			io_sched_add(ctx->io, ctx, (void *) list_dir_details, 0, 0);
-			io_clr_o(ctx->io, ctx->cfn);
-		    }
-		}
-	    }
-	}
+	} else if (res == ENOENT && !lt->filter && mode != List_mlsd)
+	    list_one_line(ctx, lt->path, mode);	// a directory without listed entries: its own row
+    } else if (lt->kind == LT_file)
+	list_one_line(ctx, lt->path, mode);
     DebugOut(DEBUG_PROC);
 }
 

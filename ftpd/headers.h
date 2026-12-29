@@ -441,8 +441,12 @@ enum list_mode {
     List_nlst, List_list, List_mlsd, List_mlst
 };
 
-void list(struct context *, char *, enum list_mode);
-void list_stat(struct context *, char *);
+struct list_target;
+void list_target_clear(void);
+char *list_target_set(struct context *, enum list_mode, int, char *);
+struct list_target *list_target_take(void);
+void list(struct context *, struct list_target *, enum list_mode);
+void list_stat(struct context *, struct list_target *, char *);
 void list_mlst(struct context *, char *);
 void checksum_free(struct context *);
 

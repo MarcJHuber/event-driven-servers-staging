@@ -2103,9 +2103,19 @@ rewrite "^/tmp/test123"         "$0"                     R</screen>
   </section>
   <section>
     <title>Wildcard patterns</title>
-    <para>Limited file name globbing for the <literal>LIST</literal> and
-    <literal>NLST</literal> commands is implemented for files in the current
-    working directory.</para>
+    <para>Limited file name globbing for the <literal>LIST</literal>,
+    <literal>NLST</literal> and <literal>STAT</literal> commands is
+    implemented for files in the current working directory.</para>
+    <para>An argument that names a file or a directory lists that object,
+    also if the name looks like a pattern or an option. Else, an argument
+    without a <literal>/</literal> is a pattern, or for
+    <literal>LIST</literal> and <literal>NLST</literal> an option if it
+    starts with <literal>-</literal>. A pattern selects entries of the
+    directory that <literal>LIST</literal> without an argument lists, after
+    the rewrite rules. An option lists that directory, and
+    <literal>NLST</literal> keeps its format and the
+    <literal>nlst = files-only</literal> setting. The command rules must
+    permit the argument and that directory.</para>
     <para>Recognized glob patterns are:</para>
     <itemizedlist>
       <listitem>

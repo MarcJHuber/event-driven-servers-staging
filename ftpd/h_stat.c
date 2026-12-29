@@ -28,13 +28,18 @@ void h_stat(struct context *ctx, char *arg)
     if ((ctx->state == ST_pass) && arg && *arg && ctx->listing)
 	reply(ctx, MSG_452_Command_not_during_transfers);	// a pending listing holds the directory state
     else if ((ctx->state == ST_pass) && arg && *arg) {
-	ctx->listing = 1;
-	io_sched_add(ctx->io, ctx, (void *) stat_list_done, 0, 0);
-	list_stat(ctx, arg);
-	if (ctx->dirfn < 0) {	// a file or no match: no listing steps, so the final line comes now
-	    io_sched_del(ctx->io, ctx, (void *) stat_list_done);
-	    ctx->listing = 0;
-	    reply(ctx, ctx->stat_reply);
+	struct list_target *lt = list_target_take();
+	if (!lt)
+	    reply(ctx, MSG_551_Internal_error);
+	else {
+	    ctx->listing = 1;
+	    io_sched_add(ctx->io, ctx, (void *) stat_list_done, 0, 0);
+	    list_stat(ctx, lt, arg);
+	    if (ctx->dirfn < 0) {	// a file or no match: no listing steps, so the final line comes now
+		io_sched_del(ctx->io, ctx, (void *) stat_list_done);
+		ctx->listing = 0;
+		reply(ctx, ctx->stat_reply);
+	    }
 	}
     } else {
 	reply(ctx, MSG_211_Server_status);

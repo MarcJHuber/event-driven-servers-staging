@@ -10,13 +10,18 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
-static void xlist(struct context *ctx, char *arg, enum list_mode mode)
+/* the target comes from checkcmd() (list_target_set()) */
+static void xlist(struct context *ctx, enum list_mode mode)
 {
+    struct list_target *lt;
+
     DebugIn(DEBUG_COMMAND);
 
     // a pending STAT listing, HASH or SIZE holds the directory or file state of the context
     if (FILE_STATE_BUSY(ctx) || ctx->listing)
 	reply(ctx, MSG_501_Transfer_in_progress);
+    else if (!(lt = list_target_take()))
+	reply(ctx, MSG_551_Internal_error);
     else {
 	ctx->transfer_in_progress = 1;
 	ctx->conversion = CONV_NONE;
@@ -31,7 +36,7 @@ static void xlist(struct context *ctx, char *arg, enum list_mode mode)
 
 	ctx->listing = 1;
 	io_sched_add(ctx->io, ctx, (void *) xlist_done, (time_t) 0, (suseconds_t) 0);
-	list(ctx, arg, mode);
+	list(ctx, lt, mode);
     }
     DebugOut(DEBUG_COMMAND);
 }
@@ -89,23 +94,23 @@ void xlist_done(struct context *ctx, int cur __attribute__((unused)))
     DebugOut(DEBUG_COMMAND);
 }
 
-void h_list(struct context *ctx, char *arg)
+void h_list(struct context *ctx, char *arg __attribute__((unused)))
 {
     DebugIn(DEBUG_COMMAND);
-    xlist(ctx, arg, List_list);
+    xlist(ctx, List_list);
     DebugOut(DEBUG_COMMAND);
 }
 
-void h_nlst(struct context *ctx, char *arg)
+void h_nlst(struct context *ctx, char *arg __attribute__((unused)))
 {
     DebugIn(DEBUG_COMMAND);
-    xlist(ctx, arg, List_nlst);
+    xlist(ctx, List_nlst);
     DebugOut(DEBUG_COMMAND);
 }
 
-void h_mlsd(struct context *ctx, char *arg)
+void h_mlsd(struct context *ctx, char *arg __attribute__((unused)))
 {
     DebugIn(DEBUG_COMMAND);
-    xlist(ctx, arg, List_mlsd);
+    xlist(ctx, List_mlsd);
     DebugOut(DEBUG_COMMAND);
 }
