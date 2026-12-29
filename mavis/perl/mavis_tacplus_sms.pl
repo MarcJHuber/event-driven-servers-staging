@@ -32,7 +32,7 @@ use POSIX qw(strftime);
 use Fcntl qw(:mode :flock O_RDWR O_CREAT);
 
 # the code directory and the code files get their modes when they are made, also if the parent has umask 0777
-umask(077);
+my $umask = umask(077);
 # over the file size limit a write fails and the script empties the code file: no signal ends it before that
 $SIG{XFSZ} = 'IGNORE';
 
@@ -78,7 +78,11 @@ sub sms_send($$$) {
 # FIXME: For testing, but possibly reusable:
 
 	my $SM;
-	open ($SM, "|$sendmail -t") or return undef;
+	umask($umask);	# the mail program gets the umask of the parent
+	# its output goes to stderr: stdout of the script is for MAVIS answers
+	my $opened = open($SM, "|exec >&2; $sendmail -t");
+	umask(077);
+	$opened or return undef;
 	print $SM <<EOT;
 From: root\@localhost
 To: root\@localhost

@@ -246,6 +246,22 @@ class SmsOneTimePassword(DaemonTestCase):
         r = self.login(code + PIN)
         self.assert_used(r, code, 2, "the code passed after 3 wrong codes and a failed unlink")
 
+    def test_mail_program_with_output(self):
+        """The output of the mail program goes to stderr, not into the answer of the script to MAVIS."""
+        self.scratch_file("sendmail.sh", f'#!/bin/sh\ncat >> "{self.mail}"\necho queued\n', mode=0o755)
+        code = self.first_code()
+        r = self.login(code + PIN)
+        self.assertEqual(r.status_name, "PASS", r)
+
+    def test_mail_program_gets_the_umask_of_the_parent(self):
+        """The script makes its files with umask 077, but the mail program gets the umask of the parent."""
+        self.start_sms(self.otp_dir, "umask 022\n")
+        umask = os.path.join(os.path.dirname(self.mail), "umask")
+        self.scratch_file("sendmail.sh", f'#!/bin/sh\numask > "{umask}"\ncat >> "{self.mail}"\n', mode=0o755)
+        self.first_code()
+        with open(umask) as f:
+            self.assertEqual(f.read().strip(), "0022")
+
     def test_failed_mail(self):
         """A mail program that fails: the challenge fails and keeps no code."""
         self.scratch_file("sendmail.sh", f'#!/bin/sh\ncat >> "{self.mail}"\nexit 1\n', mode=0o755)
@@ -311,13 +327,15 @@ class SmsOneTimePassword(DaemonTestCase):
     def test_cleanup_keeps_other_files(self):
         """The script removes only expired files whose name is 64 lowercase hexadecimal digits.
 
-        It keeps 64 other letters, and 64 hexadecimal digits with a newline after them.
+        It keeps a code file that has not expired, 64 other letters, and 64 hexadecimal digits with a newline after them.
         """
-        code, newline, *others = self.expired_code_files(0o700, "a", "b", "g", "A")
+        code, newline, fresh, other = self.expired_code_files(0o700, "a", "b", "c", "g")
         os.rename(newline, newline + "\n")
+        os.utime(fresh)
         self.run_to_end()
         self.assertFalse(os.path.exists(code), "the script did not remove an expired code file")
-        for path in [newline + "\n"] + others:
+        self.assertTrue(os.path.exists(fresh), "the script removed a code file that has not expired")
+        for path in (newline + "\n", other):
             self.assertTrue(os.path.exists(path), f"the script removed {os.path.basename(path)!r}, which is not a code file")
 
     def test_cleanup_in_a_refused_directory(self):
@@ -362,7 +380,8 @@ class SmsOneTimePassword(DaemonTestCase):
             try:
                 deadline = time.monotonic() + 10
                 # the first challenge makes the code directory too
-                while not (os.path.isdir(self.otp_dir) and self.code_files()):
+                # the mail of the first challenge is written: its mail program runs
+                while not (os.path.isdir(self.otp_dir) and self.code_files() and self.codes()):
                     self.assertLess(time.monotonic(), deadline, "no challenge made the code file")
                     time.sleep(0.02)
                 with open(os.path.join(self.otp_dir, self.code_files()[0])) as f:
@@ -458,6 +477,17 @@ class SmsOneTimePassword(DaemonTestCase):
             f.write(f"expires={int(time.time()) + 100}\nserial=1\n")
         code = self.first_code()
         r = self.login(code + PIN)
+        self.assertEqual(r.status_name, "PASS", r)
+
+    def test_expired_record(self):
+        """A complete code file that has expired: the challenge sends a new code, and the old code fails."""
+        with open(self.code_file_path(), "w") as f:
+            f.write(f"expires={int(time.time()) - 1}\nhash={hashlib.md5(b'123456').hexdigest()}\nserial=1\n")
+        code = self.first_code()
+        if code != "123456":
+            r = self.login("123456" + PIN)
+            self.assertEqual(r.status_name, "FAIL", r)
+        r = self.login(self.codes()[-1] + PIN)
         self.assertEqual(r.status_name, "PASS", r)
 
     def test_record_with_an_empty_serial(self):
