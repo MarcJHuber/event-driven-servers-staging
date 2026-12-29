@@ -13,8 +13,9 @@ import fcntl
 import hashlib
 import os
 import re
-import stat
 import shutil
+import signal
+import stat
 import subprocess
 import time
 import unittest
@@ -262,6 +263,16 @@ class SmsOneTimePassword(DaemonTestCase):
         with open(umask) as f:
             self.assertEqual(f.read().strip(), "0022")
 
+    @unittest.skipUnless(os.path.exists("/proc/self/status"), "no /proc/<pid>/status")
+    def test_mail_program_gets_the_sigxfsz_action_of_the_parent(self):
+        """The script ignores SIGXFSZ, but the mail program gets the default action from MAVIS."""
+        status = os.path.join(os.path.dirname(self.mail), "status")
+        self.scratch_file("sendmail.sh", f'#!/bin/sh\ncat /proc/$$/status > "{status}"\ncat >> "{self.mail}"\n', mode=0o755)
+        self.first_code()
+        with open(status) as f:
+            ignored = int(re.search(r"^SigIgn:\s*([0-9a-f]+)$", f.read(), re.M)[1], 16)
+        self.assertFalse(ignored >> (signal.SIGXFSZ - 1) & 1, "the mail program ignores SIGXFSZ")
+
     def test_failed_mail(self):
         """A mail program that fails: the challenge fails and keeps no code."""
         self.scratch_file("sendmail.sh", f'#!/bin/sh\ncat >> "{self.mail}"\nexit 1\n', mode=0o755)
@@ -329,13 +340,13 @@ class SmsOneTimePassword(DaemonTestCase):
 
         It keeps a code file that has not expired, 64 other letters, and 64 hexadecimal digits with a newline after them.
         """
-        code, newline, fresh, other = self.expired_code_files(0o700, "a", "b", "c", "g")
+        code, newline, fresh, *others = self.expired_code_files(0o700, "a", "b", "c", "g", "D")
         os.rename(newline, newline + "\n")
         os.utime(fresh)
         self.run_to_end()
         self.assertFalse(os.path.exists(code), "the script did not remove an expired code file")
         self.assertTrue(os.path.exists(fresh), "the script removed a code file that has not expired")
-        for path in (newline + "\n", other):
+        for path in [newline + "\n"] + others:
             self.assertTrue(os.path.exists(path), f"the script removed {os.path.basename(path)!r}, which is not a code file")
 
     def test_cleanup_in_a_refused_directory(self):
@@ -464,6 +475,20 @@ class SmsOneTimePassword(DaemonTestCase):
         r = self.login(code + PIN)
         self.assertEqual(r.status_name, "PASS", r)
 
+    @unittest.skipUnless(shutil.which("setfacl"), "no setfacl")
+    def test_new_directory_under_a_default_acl_without_write(self):
+        """A default ACL of the parent without the write bit: the script still makes the code directory with mode 0700."""
+        parent = os.path.join(os.path.dirname(self.mail), "acl")
+        os.mkdir(parent, 0o700)
+        acl = subprocess.run(["setfacl", "-d", "-m", "u::r-x,g::---,o::---", parent], capture_output=True, check=False)
+        if acl.returncode:
+            self.skipTest(f"no default ACL here: {acl.stderr.decode().strip()}")
+        self.start_sms(os.path.join(parent, "otp"))
+        code = self.first_code()
+        self.assertEqual(stat.S_IMODE(os.lstat(self.otp_dir).st_mode), 0o700)
+        r = self.login(code + PIN)
+        self.assertEqual(r.status_name, "PASS", r)
+
     def code_file_path(self):
         """The path of the code file of alice and the address of the test."""
         with self.d.connect() as c:
@@ -482,7 +507,8 @@ class SmsOneTimePassword(DaemonTestCase):
     def test_expired_record(self):
         """A complete code file that has expired: the challenge sends a new code, and the old code fails."""
         with open(self.code_file_path(), "w") as f:
-            f.write(f"expires={int(time.time()) - 1}\nhash={hashlib.md5(b'123456').hexdigest()}\nserial=1\n")
+            # 60 s: time(NULL) of glibc in Perl can lag some milliseconds behind time.time()
+            f.write(f"expires={int(time.time()) - 60}\nhash={hashlib.md5(b'123456').hexdigest()}\nserial=1\n")
         code = self.first_code()
         if code != "123456":
             r = self.login("123456" + PIN)

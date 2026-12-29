@@ -34,6 +34,7 @@ use Fcntl qw(:mode :flock O_RDWR O_CREAT);
 # the code directory and the code files get their modes when they are made, also if the parent has umask 0777
 my $umask = umask(077);
 # over the file size limit a write fails and the script empties the code file: no signal ends it before that
+my $xfsz = $SIG{XFSZ} // 'DEFAULT';
 $SIG{XFSZ} = 'IGNORE';
 
 # This is where OTP data is stored. Please use a safer location:
@@ -78,7 +79,9 @@ sub sms_send($$$) {
 # FIXME: For testing, but possibly reusable:
 
 	my $SM;
-	umask($umask);	# the mail program gets the umask of the parent
+	# the mail program gets the umask and the SIGXFSZ action of the parent
+	umask($umask);
+	local $SIG{XFSZ} = $xfsz;
 	# its output goes to stderr: stdout of the script is for MAVIS answers
 	my $opened = open($SM, "|exec >&2; $sendmail -t");
 	umask(077);
