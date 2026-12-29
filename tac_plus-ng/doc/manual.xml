@@ -147,7 +147,13 @@
       so <literal>-P</literal> does not load it.
       A file that does not load is a configuration error: <literal>-P</literal>
       prints the realm, the directive, the file and the OpenSSL reason on
-      standard error and exits with code 78 (<literal>EX_CONFIG</literal>).</para>
+      standard error and exits with code 78 (<literal>EX_CONFIG</literal>).
+      For a realm with EAP-TLS, <literal>-P</literal> also loads the
+      <literal>cert-file</literal>, <literal>key-file</literal> and
+      <literal>ca-file</literal> of the <literal>eap</literal> block.
+      If one of them does not load, <literal>-P</literal> prints the realm
+      and the OpenSSL reason and exits with code 70
+      (<literal>EX_SOFTWARE</literal>).</para>
       <para>The running daemon does not stop for such an error. Each worker
       process reads the configuration when it starts. If a TLS file of a
       realm does not load, the worker logs the error with the realm, the
