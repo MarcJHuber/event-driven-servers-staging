@@ -150,7 +150,12 @@ STAT, STOR, STOU, SYST, TYPE, USER, XCUP, XCWD, XMKD, XPWD, XRMD
       </listitem>
       <listitem>
         <para><literal>SITE CHECKSUM</literal> calculates and displays
-        checksum values, as does <literal>HASH</literal>. The
+        checksum values, as does <literal>HASH</literal>.
+        <literal>HASH</literal> needs a login. Before
+        <literal>USER</literal>, the reply is 530. Between
+        <literal>USER</literal> and <literal>PASS</literal>, the reply is
+        502. Before the login, <literal>HELP</literal> does not show
+        <literal>HASH</literal>. <literal>FEAT</literal> shows it. The
         <literal>RANG</literal> command for specifying byte ranges is
         supported. <emphasis role="bold">wu-ftpd</emphasis>-like file
         conversions for <literal>.md5</literal> and <literal>.crc</literal>
