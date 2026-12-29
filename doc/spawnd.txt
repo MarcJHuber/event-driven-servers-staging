@@ -2,7 +2,7 @@ spawnd
 
 Marc Huber
 
-   $Id: c74815a199406f033a1f5a7e0118fe069550e877 $
+   $Id: ed6a9ae32af9bc1b83a15319b9ab00cc4583695c $
      __________________________________________________________
 
    Table of Contents
@@ -431,12 +431,6 @@ exec = /some/where/linux-2.3.35-i686/ftpd
             Change GID to GroupID for spawned processes.
           + working directory = Directory
             Change directory to Directory for spawned processes.
-          + ipc key = Number
-            If this is set and the program was compiled with IPC
-            support, then the configuration file will be cached in
-            a shared memory segment and will only be loaded once.
-            This may be of advantage if the configuration file
-            given as an URL that will be retrieved using CURL.
      * overload = ( close | queue | reset)
        If the maximum number of users is reached, either close,
        reset or queue new connections. The latter is the default.
