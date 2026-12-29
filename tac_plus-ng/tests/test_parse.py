@@ -43,6 +43,7 @@ import glob
 import os
 import pty
 import re
+import resource
 import select
 import subprocess
 import sys
@@ -424,7 +425,6 @@ class ErrorLine(unittest.TestCase):
 
     def test_include_depth_with_a_small_stack(self):
         """An include as the first token of each file kept a struct sym (64 KiB) per level on the stack."""
-        import resource
         files = {"main.cfg": self.HEAD + "\tinclude = $TMP/f1.cfg\n}\n"}
         for i in range(1, 32):
             files["f%d.cfg" % i] = "\tinclude = $TMP/f%d.cfg\n" % (i + 1)
@@ -539,6 +539,8 @@ class SecretValues(unittest.TestCase):
             ("\tmavis module = userdb { user = alice { set DBPASSWORD SECRET-U3 } }\n", "Expected '=', but got '***'"),
             ("\tmavis module = userdb { script in { set $PASSWORD SECRET-U4 } }\n", "Expected '=', but got '***'"),
             ("\tmavis module = userdb { script in { set $password-new SECRET-U5 } }\n", "Expected '=', but got '***'"),
+            ("\talias \"pkcs11:pin-value=SECRET-A1\" { a \"pkcs11:pin-value=SECRET-A1\" }\n",
+             "Alias '***' is used in its own definition"),
         ]
         if "openssl" in features():
             cases.append(("\ttls cert-file \"pkcs11:token=t;object=o;pin-value=SECRET-PIN\"\n", "Expected '=', but got '***'"))
@@ -555,7 +557,11 @@ class SecretValues(unittest.TestCase):
         """The mark went to the include or regex-match-case token, not to the value that the statement got."""
         for inc, body in [("SECRET-I1\n", "\tuser u { password login = include = \"%s\" }\n"),
                           ("# empty\n", "\tuser u { password login = include = \"%s\" SECRET-I2 }\n"),
-                          ("", "\tuser u { password login = regex-match-case = yes SECRET-I3 }\n")]:
+                          ("", "\tuser u { password login = regex-match-case = yes SECRET-I3 }\n"),
+                          ("", "\talias nothing { }\n\tuser u { password login = nothing regex-match-case = no"
+                               " nothing regex-match-case = yes nothing SECRET-I4 }\n"),
+                          ("", "\tuser u { password login = regex-match-case = \"pkcs11:pin-value=SECRET-I5\" }\n"),
+                          ("", "\tuser u { password login = regex-match-case \"pkcs11:pin-value=SECRET-I6\" }\n")]:
             with self.subTest(inc=inc, body=body), tempfile.TemporaryDirectory() as tmp:
                 path = os.path.join(tmp, "inc.cfg")
                 with open(path, "w") as f:
@@ -1292,6 +1298,81 @@ class AliasFromAnIncludedFile(unittest.TestCase):
                 self.assertRegex(out, r"/main\.cfg:5: .*but got 'bogus'")
                 if "-D" in options:
                     self.assertRegex(out, r"file=\S*/aliases\.cfg line=3 sym=\[\S+\] buf='bogus' \(alias\)")
+
+
+class AliasInItsOwnDefinition(RealmBody):
+    """An alias that expands into its own definition: a parse error, not a parser that does not stop."""
+
+    def parse(self, body, **files):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                with open(os.path.join(tmp, name), "w") as f:
+                    f.write(text)
+            path = os.path.join(tmp, "main.cfg")
+            with open(path, "w") as f:
+                f.write(self.HEAD + body.replace("$TMP", tmp) + "}\n")
+            try:
+                code, out = parse_only(path, cwd=TOP, timeout=10)
+            except subprocess.TimeoutExpired:
+                self.fail("the parser did not stop")
+        self.assertEqual(sanitizer_findings(out), [], out)
+        return code, out
+
+    def test_parse_error(self):
+        for body, files in (("\talias x { a b x }\n", {}),
+                            ("\talias y { x }\n\talias x { a b y }\n", {}),
+                            ("\talias x { a x }\n", {}),
+                            ("\talias x { a b\n\tinclude = $TMP/inc.cfg\n\t}\n", {"inc.cfg": "x\n"}),
+                            ("\talias x {\n\tinclude = $TMP/p-*.cfg\n", {"p-1.cfg": "a b\n", "p-2.cfg": "x }\n"})):
+            with self.subTest(body=body):
+                code, out = self.parse(body, **files)
+                self.assertGreater(code, 0, out)
+                self.assertRegex(out, r"/(main|inc|p-2)\.cfg:\d+: Alias 'x' is used in its own definition")
+
+    def test_empty_definition_and_other_aliases(self):
+        # an empty alias adds no token, so it can name itself
+        self.assert_parses("\talias x { x }\n\tx\n")
+        self.assert_parses("\talias nothing { }\n\talias x { nothing x }\n\tx\n")
+        # sym_get() reads a directive before the alias stores a token, so the alias is still empty
+        self.assert_parses("\talias x { regex-match-case = yes x }\n\tx\n")
+        self.assert_parses("\talias x { include = \"$TMP/empty.cfg\" x }\n\tx\n", **{"empty.cfg": ""})
+        self.assert_parses("\talias y { permit }\n\talias x { script { y } }\n\tx\n")
+
+    def test_definition_ends_in_an_included_file(self):
+        # the token after the include comes after the included file, so the alias is complete
+        self.assert_parses("\talias x { script { permit } include = \"$TMP/close.cfg\"\n\tx\n", **{"close.cfg": "}\n"})
+        self.assert_parses("\talias x { script { permit\n\tinclude = \"$TMP/close.cfg\"\n\tx\n", **{"close.cfg": "} }\n"})
+        # each file of a glob is read after the file before it
+        self.assert_parses("\talias x { script { permit } include = \"$TMP/part-*.cfg\"\n", **{"part-1.cfg": "}\n", "part-2.cfg": "x\n"})
+
+
+class TokenAfterAnInclude(RealmBody):
+    """The token after an include is read after the included files, in the mode of the include, and only once."""
+
+    def test_include_after_an_included_rewrite_rule(self):
+        if "pcre2" not in features():
+            self.skipTest("needs PCRE2")
+        self.assert_parses("\trewrite foo { include = \"$TMP/a.cfg\" include = \"$TMP/b.cfg\" }\n",
+                           **{"a.cfg": "rewrite /abc/ xyz\n", "b.cfg": "rewrite /def/ uvw\n"})
+
+    def test_many_empty_files(self):
+        # sym_get() reads the next file in a loop: main took a stack frame for each include in a row
+        for name, text in (("a glob of 5000 empty files", '\tinclude = "%s/e-*.cfg"\n'),
+                           ("5000 includes of an empty file", '\tinclude = "%s/e-0000.cfg"\n' * 5000)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                for i in range(5000):
+                    open(os.path.join(tmp, "e-%04d.cfg" % i), "w").close()
+                path = os.path.join(tmp, "main.cfg")
+                with open(path, "w") as f:
+                    f.write(self.HEAD + text.replace("%s", tmp) + "\tuser dave { }\n}\n")
+                code, out = parse_only(path, cwd=TOP,
+                                       preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (768 << 10, 768 << 10)))
+                self.assertEqual(sanitizer_findings(out), [], out)
+                self.assertEqual(code, 0, out)
+
+    def test_glob_error(self):
+        # glob() fails for the missing directory; the include reports it, and the parse goes on with "user"
+        self.assert_parses("\tinclude = \"$TMP/absent/*.cfg\"\n\tuser dave { }\n")
 
 
 class OwnConfigs(unittest.TestCase):
