@@ -23,7 +23,7 @@ void h_rang(struct context *ctx, char *arg)
 	reply(ctx, MSG_501_Transfer_in_progress);
     else if (ctx->use_ascii) {
 	reply(ctx, MSG_452_Command_not_for_ascii);
-    } else if (2 == sscanf(arg, "%llu %llu", &off_start, &off_end)) {
+    } else if (!strchr(arg, '-') && 2 == sscanf(arg, "%llu %llu", &off_start, &off_end) && off_start < LLONG_MAX && off_end < LLONG_MAX) {	// as in h_rest(); off_t also holds the end + 1
 	if (off_start == 1 && off_end == 0) {
 	    ctx->io_offset = 0;
 	    ctx->io_offset_start = 0;
