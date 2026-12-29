@@ -1385,7 +1385,8 @@ class DroppedDatagram(DaemonTestCase):
     @needs_loopback_net
     def test_accepted_request_does_not_end_its_own_context(self):
         """A connection that waits for its PROXY header is a user, but not in the LRU list."""
-        d = self.start_daemon(POLICY + "\tlast-recently-used limit = 1\n", udp=True, listen={"proxy": "haproxy = yes"})
+        proxy = "\tdevice proxy {\n\t\taddress = 127.0.0.1\n\t\tkey = tactest\n\t\thaproxy auto-detect = yes\n\t}\n"    # a trusted proxy
+        d = self.start_daemon(POLICY + proxy + "\tlast-recently-used limit = 1\n", udp=True, listen={"proxy": "haproxy = yes"})
         before = self.fds(d)
         self.connect(daemon=d, listener="proxy")
         self.wait_fds_above(before, d)
