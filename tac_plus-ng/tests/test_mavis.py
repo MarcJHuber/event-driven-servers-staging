@@ -8646,25 +8646,50 @@ class TacauthLimitConcurrent(DaemonTestCase):
         """A refusal for an unreadable count that "script interim" changes does not replace the count file.
 
         Without its serial the refusal came back to mavis_recv_out() as a failed authentication. The module could not
-        read the count, and wrote a new count file with count 1.
+        read the count, and wrote a new count file with count 1. "read-error-once": the read of mavis_recv_out()
+        worked, and the module wrote count 3.
         """
         d = self.hook.start_daemon('\tmavis module = tacauth_limit { directory = "%s" blacklist count = 3\n'
                                    '\t\tscript interim { unset $$SERIAL }\n\t}\n' % self.dir
                                    + Stub.module(childs=(1, 1)) + BACKEND + PERMIT, name="interim")
         stub = Stub(d)
         stub.set(users={"alice": {"password": "pw"}})
-        for _ in range(2):
-            with d.connect() as c:
-                self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
-        with open(self.path(), "rb") as f:
-            st = os.fstat(f.fileno())
-            with self.unreadable(d, "read-error", self.path()) as c:
-                r = c.pap("alice", "pw")
-            self.assertEqual(r.status_name, "FAIL")
-            self.assertIn("try again later", r.server_msg)
-            now = os.stat(self.path())
-            self.assertEqual((now.st_ino, now.st_mtime_ns), (st.st_ino, st.st_mtime_ns))
-        self.assertEqual(self.count(), 2)
+        for case in ("read-error", "read-error-once"):
+            with self.subTest(case=case):
+                for path in self.count_files():
+                    os.unlink(path)
+                for _ in range(2):
+                    with d.connect() as c:
+                        self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+                with open(self.path(), "rb") as f:
+                    st = os.fstat(f.fileno())
+                    with self.unreadable(d, case, self.path()) as c:
+                        r = c.pap("alice", "pw")
+                    self.assertEqual(r.status_name, "FAIL")
+                    self.assertIn("try again later", r.server_msg)
+                    now = os.stat(self.path())
+                    self.assertEqual((now.st_ino, now.st_mtime_ns), (st.st_ino, st.st_mtime_ns))
+                self.assertEqual(self.count(), 2)
+
+    @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+    def test_unreadable_count_after_a_script_that_removes_the_serial(self):
+        """A refusal for an unreadable count after "script in" removed SERIAL does not count as a failed login.
+
+        The module kept no serial for the refusal. The refusal came back to mavis_recv_out() as a failed
+        authentication, the read worked there, and the count went up.
+        """
+        d1, _ = self.start("first", hook=False)
+        with d1.connect() as c:
+            self.assertEqual(c.pap("alice", "wrong").status_name, "FAIL")
+        # the request goes to no backend: the module refuses it
+        d2 = self.hook.start_daemon('\tmavis module = tacauth_limit { directory = "%s" blacklist count = 2\n'
+                                    '\t\tscript in { unset $$SERIAL }\n\t}\n' % self.dir
+                                    + Stub.module(childs=(1, 1)) + BACKEND + PERMIT, name="script")
+        with self.unreadable(d2, "read-error-once", self.path()) as c:
+            r = c.pap("alice", "pw")
+        self.assertEqual(r.status_name, "FAIL")
+        self.assertIn("try again later", r.server_msg)
+        self.assertEqual(self.count(), 1, "the module counted its refusal")
 
     @unittest.skipUnless(LINUX, "/proc and prlimit()")
     def test_missing_count_without_a_free_descriptor(self):
