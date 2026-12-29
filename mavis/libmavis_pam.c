@@ -200,17 +200,19 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
     if (res) {
 	char buf[1024];
 
+	if (!groups_getlist(pw->pw_name, pw->pw_gid, buf, sizeof(buf))) {
+	    av_unset(*ac, AV_A_GIDS);
+	    av_set(*ac, AV_A_COMMENT, GROUPS_INCOMPLETE);
+	    av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+	    return MAVIS_FINAL;
+	}
 	av_set(*ac, AV_A_DBPASSWORD, p);
 
 	av_setf(*ac, AV_A_UID, "%lu", (u_long) pw->pw_uid);
 	av_setf(*ac, AV_A_GID, "%lu", (u_long) pw->pw_gid);
-	av_set(*ac, AV_A_GIDS, groups_getlist(pw->pw_name, pw->pw_gid, buf, sizeof(buf)));
+	av_set(*ac, AV_A_GIDS, buf);
 	if (pw->pw_shell)
 	    av_set(*ac, AV_A_SHELL, pw->pw_shell);
-
-	/* attempt to get supplemental groups */
-
-	av_set(*ac, AV_A_GIDS, groups_getlist(pw->pw_name, pw->pw_gid, buf, sizeof(buf)));
 
 	if (mcx->ftp_chroot) {
 	    t = strstr(pw->pw_dir, "/./");

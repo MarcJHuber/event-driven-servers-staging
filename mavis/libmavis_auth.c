@@ -61,12 +61,12 @@ static int mavis_recv_out(mavis_ctx * mcx, av_ctx ** ac)
 	    size_t in_certsubj_len = strlen(in_certsubj);
 	    int found = 0;
 
-	    // in_dbcertsubj is a list of subjects, separated by "\r"
+	    // in_dbcertsubj is a list of subjects; also CR: the separator before LF, still in userdb and script configurations; the cache makes it LF
 	    for (char *t = in_dbcertsubj; *t && !found;) {
-		size_t l = strcspn(t, "\r");
+		size_t l = strcspn(t, "\r" AV_V_DBCERTSUBJ_SEPARATOR);
 		found = l && l == in_certsubj_len && !strncasecmp(in_certsubj, t, l);
 		t += l;
-		t += strspn(t, "\r");
+		t += strspn(t, "\r" AV_V_DBCERTSUBJ_SEPARATOR);
 	    }
 
 	    if (!found) {

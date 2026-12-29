@@ -28,6 +28,7 @@
 #include "misc/memops.h"
 #include "debug.h"
 #include "log.h"
+#include "read_lines.h"
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
@@ -232,39 +233,17 @@ static struct passwd *parse_pwent(mavis_ctx * mcx, char *s)
     return &mcx->pw;
 }
 
+/* the line of the user: "<name>:..." */
+static int match_user(char *line, void *user)
+{
+    size_t len = strlen(user);
+    return !strncmp(user, line, len) && line[len] == ':';
+}
+
 static struct passwd *get_pwent(mavis_ctx * mcx, int fn, char *s)
 {
-    size_t offset = 0;
-    ssize_t inlength;
-    char *linestart = mcx->inbuf;
-    char *lineend;
-    ssize_t slen = strlen(s);
-    s[slen++] = ':';		/* replace terminating \0 with : */
-
-    while ((inlength = Read(fn, mcx->inbuf + offset, sizeof(mcx->inbuf) - 1 - offset)) > 0) {
-	inlength += offset;
-	mcx->inbuf[inlength] = 0;
-	linestart = mcx->inbuf;
-
-	while ((lineend = strchr(linestart, '\n'))) {
-	    *lineend = 0;
-
-	    if (!strncmp(s, linestart, slen)) {
-		struct passwd *pw = parse_pwent(mcx, linestart);
-		s[slen - 1] = 0;
-		return pw;
-	    }
-
-	    linestart = lineend + 1;
-	}
-
-	offset = mcx->inbuf + inlength - linestart;
-	if (offset)
-	    memmove(mcx->inbuf, linestart, offset);
-    }
-
-    s[slen - 1] = 0;
-    return NULL;
+    char *line = read_lines(fn, mcx->inbuf, sizeof(mcx->inbuf), mcx->passwordfile, match_user, s);
+    return line ? parse_pwent(mcx, line) : NULL;
 }
 
 #define HAVE_mavis_send_in
@@ -291,7 +270,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
 	return MAVIS_FINAL;
     }
-#ifdef HAVE_SHADOWPWD
+#ifdef WITH_SHADOWPWD
     if (!mcx->passwordfile) {
 	struct spwd *spw;
 	struct mavis_ids ids;
@@ -307,7 +286,8 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	if (!spw)
 	    return MAVIS_DOWN;
 
-	if (strcmp(spw->sp_pwdp, mcx->crypt(p, spw->sp_pwdp))) {
+	char *c = mcx->crypt(p, spw->sp_pwdp);	// NULL: a field that crypt(3) does not know
+	if (!c || strcmp(spw->sp_pwdp, c)) {
 	    av_set(*ac, AV_A_COMMENT, "password mismatch");
 	    av_unset(*ac, AV_A_DBPASSWORD);
 	} else
@@ -320,7 +300,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	    return MAVIS_FINAL;
 	}
     } else
-#endif				/* HAVE_SHADOWPWD */
+#endif				/* WITH_SHADOWPWD */
     {
 	int f;
 
@@ -336,7 +316,8 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	if (!pw)
 	    return MAVIS_DOWN;
 #undef crypt			/* may be set by openssl include stuff */
-	if (strcmp(pw->pw_passwd, mcx->crypt(p, pw->pw_passwd))) {
+	char *c = mcx->crypt(p, pw->pw_passwd);	// NULL: a field that crypt(3) does not know
+	if (!c || strcmp(pw->pw_passwd, c)) {
 	    av_set(*ac, AV_A_COMMENT, "password mismatch");
 	    av_unset(*ac, AV_A_DBPASSWORD);
 	} else
@@ -357,9 +338,13 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
     av_setf(*ac, AV_A_UID, "%lu", (u_long) pw->pw_uid);
     av_setf(*ac, AV_A_GID, "%lu", (u_long) pw->pw_gid);
 
-    /* attempt to get supplemental groups */
-
-    av_set(*ac, AV_A_GIDS, groups_getlist(pw->pw_name, pw->pw_gid, buf, sizeof(buf)));
+    if (!groups_getlist(pw->pw_name, pw->pw_gid, buf, sizeof(buf))) {
+	av_unset(*ac, AV_A_GIDS);
+	av_set(*ac, AV_A_COMMENT, GROUPS_INCOMPLETE);
+	av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+	return MAVIS_FINAL;
+    }
+    av_set(*ac, AV_A_GIDS, buf);
 
     if (mcx->ftp_chroot) {
 	char *tp = strstr(pw->pw_dir, "/./");
@@ -380,76 +365,49 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
     return MAVIS_FINAL;
 }
 
-static int find_line(int fn, char *s)
+static int match_line(char *line, void *s)
+{
+    return !strcmp(s, line);
+}
+
+/* TRUE if file fn has the line s */
+static int find_line(int fn, char *file, char *s)
 {
     char inbuf[8192];
-    size_t offset = 0;
-    ssize_t inlength;
-    char *linestart = inbuf;
-    char *lineend;
+    return read_lines(fn, inbuf, sizeof(inbuf), file, match_line, s) != NULL;
+}
 
-    while ((inlength = Read(fn, inbuf + offset, sizeof(inbuf) - 1 - offset)) > 0) {
-	inlength += offset;
-	inbuf[inlength] = 0;
-	linestart = inbuf;
+struct ssluser {
+    av_ctx *ac;
+    char *user;
+};
 
-	while ((lineend = strchr(linestart, '\n'))) {
-	    *lineend = 0;
-
-	    if (!strcmp(s, linestart))
-		return -1;
-
-	    linestart = lineend + 1;
+/* adds the subject of a line of the user to AV_A_DBCERTSUBJ; never stops the read */
+static int add_ssluser(char *line, void *data)
+{
+    struct ssluser *su = data;
+    char *subj;
+    if (*line == '#' || !(subj = strchr(line, ':')))
+	return 0;
+    *subj++ = 0;
+    subj[strcspn(subj, "\r")] = 0;	// the line end of a file with CRLF line ends
+    for (char *t = strtok(line, ","); t; t = strtok(NULL, ","))
+	if (!strcmp(su->user, t)) {
+	    char *a = av_get(su->ac, AV_A_DBCERTSUBJ);
+	    if (a)
+		av_setf(su->ac, AV_A_DBCERTSUBJ, "%s" AV_V_DBCERTSUBJ_SEPARATOR "%s", a, subj);
+	    else
+		av_set(su->ac, AV_A_DBCERTSUBJ, subj);
+	    break;
 	}
-
-	offset = inbuf + inlength - linestart;
-	if (offset)
-	    memmove(inbuf, linestart, offset);
-    }
-
     return 0;
 }
 
-static void find_ssluser(av_ctx * ac, int fn, char *user)
+static void find_ssluser(av_ctx * ac, int fn, char *file, char *user)
 {
     char inbuf[8192];
-    size_t offset = 0;
-    ssize_t inlength;
-    char *linestart = inbuf;
-    char *lineend;
-
-    while ((inlength = Read(fn, inbuf + offset, sizeof(inbuf) - 1 - offset)) > 0) {
-	inlength += offset;
-	inbuf[inlength] = 0;
-	linestart = inbuf;
-
-	while ((lineend = strchr(linestart, '\n'))) {
-	    *lineend = 0;
-
-	    if (*linestart != '#') {
-		char *subj = strchr(linestart, ':');
-		if (subj) {
-		    char *s = linestart;
-		    *subj++ = 0;
-		    for (char *t = strtok(s, ","); t; t = strtok(NULL, ","))
-			if (!strcmp(user, t)) {
-			    char *a = av_get(ac, AV_A_DBCERTSUBJ);
-			    if (a)
-				av_setf(ac, AV_A_DBCERTSUBJ, "%s\r%s", a, subj);
-			    else
-				av_set(ac, AV_A_DBCERTSUBJ, subj);
-			    break /* out of for-loop */ ;
-			}
-		}
-	    }
-
-	    linestart = lineend + 1;
-	}
-
-	offset = inbuf + inlength - linestart;
-	if (offset)
-	    memmove(inbuf, linestart, offset);
-    }
+    struct ssluser su = { .ac = ac, .user = user };
+    read_lines(fn, inbuf, sizeof(inbuf), file, add_ssluser, &su);
 }
 
 /* set AV_A_DBCERTSUBJ if user found */
@@ -457,7 +415,7 @@ static void lookup_ssluser(mavis_ctx * mcx, av_ctx * ac, char *user)
 {
     int fn = open(mcx->ssluserspath, O_RDONLY);
     if (fn > -1) {
-	find_ssluser(ac, fn, user);
+	find_ssluser(ac, fn, mcx->ssluserspath, user);
 	close(fn);
     } else
 	logerr("Warning: open(%s)", mcx->ssluserspath);
@@ -471,7 +429,7 @@ static int valid_user(mavis_ctx * mcx, char *user)
     fn = open(mcx->ftpuserspath, O_RDONLY);
     if (fn < 0)
 	return (errno == ENOENT);
-    found = find_line(fn, user);
+    found = find_line(fn, mcx->ftpuserspath, user);
     close(fn);
 
     return !found;
@@ -485,7 +443,7 @@ static int valid_shell(mavis_ctx * mcx, char *shell)
     fn = open(mcx->shellpath, O_RDONLY);
     if (fn < 0)
 	return (errno == ENOENT);
-    found = find_line(fn, shell);
+    found = find_line(fn, mcx->shellpath, shell);
     close(fn);
 
     return found;
