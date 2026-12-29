@@ -174,7 +174,8 @@ void checkcmd(struct context *ctx, char *cmd)
 		    for (; *t && isspace((int) *t); t++);
 	    }
 	    path = (cmds[i].handler == h_cwd || cmds[i].handler == h_cdup) ? cwd_path(ctx, t) : buildpath(ctx, t);
-	}
+	} else if (!arg && ctx->filename[0] && (cmds[i].handler == h_hash || cmds[i].handler == h_site_checksum))
+	    path = ctx->filename;	// without an argument they use the file of the last transfer or checksum (checksum_start())
 
 	res = eval_acl_set(ctx, ras[i], arg, path, 0, &rule_log);
 
