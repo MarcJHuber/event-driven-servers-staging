@@ -1959,7 +1959,6 @@ void eap_radius_request(tac_session *session)
 	    es->success_identifier = identifier;
 	    es->identifier = identifier;	/* TLS Start is identifier + 1 */
 	    es->flags |= EAP_F_IDENTITY_SEEN;
-fprintf(stderr, "primary EAP protocol = %s\n", codestring[r->eap_first_method].txt);
 	    if ((r->eap_tls_ok == TRISTATE_YES) && (r->eap_first_method == S_unknown || r->eap_first_method == S_tls)) {
 		es->first_type = EAP_TYPE_TLS;
 		eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 0);
@@ -1973,7 +1972,6 @@ fprintf(stderr, "primary EAP protocol = %s\n", codestring[r->eap_first_method].t
 	case EAP_TYPE_NAK:
 	    if (!((r->eap_tls && (r->eap_tls_ok == TRISTATE_YES) && eap_nak_proposes(&parsed, EAP_TYPE_TLS)) ||
 		 ((r->eap_md5_ok == TRISTATE_YES) && eap_nak_proposes(&parsed, EAP_TYPE_MD5)))) {
-		es->flags |= EAP_F_NAK_PROPOSED_TLS;
 		eap_send_failure(session, NULL, identifier);
 		return;
 	    }
@@ -2148,9 +2146,10 @@ fprintf(stderr, "primary EAP protocol = %s\n", codestring[r->eap_first_method].t
 	    /* Cache the TLS Start under the Identity identifier: a lost
 	       Access-Challenge is retransmitted by the NAS with the same
 	       State and identifier, and must get the cached Start. */
-	    if (r->eap_tls && (r->eap_tls_ok == TRISTATE_YES) && (es->flags & EAP_F_NAK_PROPOSED_TLS)) {
+	    int want_md5 = (es->flags & EAP_F_NAK_PROPOSED_MD5) || (!(es->flags & EAP_F_NAK_PROPOSED_TLS) && (r->eap_first_method == S_md5 || r->eap_tls_ok != TRISTATE_YES));
+	    if (!want_md5 && r->eap_tls && (r->eap_tls_ok == TRISTATE_YES)) {
 		eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 1);
-	    } else if (r->eap_md5_ok == TRISTATE_YES && (es->flags & EAP_F_NAK_PROPOSED_MD5)) {
+	    } else if (want_md5 && r->eap_md5_ok == TRISTATE_YES) {
 		eap_send_md5_challenge(session, es, 1);
 	    } else {
 		eap_drop_session(r, es);
@@ -2201,7 +2200,8 @@ fprintf(stderr, "primary EAP protocol = %s\n", codestring[r->eap_first_method].t
 	   it must fail the conversation, not move the identifier on while the
 	   SSL object or a partial ClientHello stays. */
 	if (r->eap_tls_ok == TRISTATE_YES && eap_nak_proposes(&parsed, EAP_TYPE_TLS) && es->tls_state == EAP_TLS_NONE &&
-	    !es->tls_len && !es->tls_total && !(es->flags & EAP_F_MD5)) {
+	    !es->tls_len && !es->tls_total && !(es->flags & EAP_F_NAK_PROPOSED_MD5)) {
+	    es->flags &= ~EAP_F_MD5;
 	    es->flags |= EAP_F_NAK_PROPOSED_TLS;
 	    eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 1);
 	} else if (r->eap_md5_ok == TRISTATE_YES && eap_nak_proposes(&parsed, EAP_TYPE_MD5) && es->tls_state == EAP_TLS_NONE &&

@@ -650,7 +650,7 @@ void complete_realm(tac_realm *r)
 	    report_cfg_error(LOG_ERR, ~0,
 			     "%s: realm %s: EAP TLS initialization failed",
 			     common_data.conffile, r->name.txt);
-	    exit(EX_SOFTWARE);
+	    exit(EX_CONFIG);
 	}
     }
     if (r->eap == TRISTATE_YES && r->eap_tls_ok != TRISTATE_YES && r->eap_md5_ok != TRISTATE_YES) {
@@ -2646,18 +2646,21 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 			parse_error_expect(sym, S_equal, S_unknown);
 		    do {
 			sym_get(sym);
-			if (r->eap_first_method == S_unknown)
-			    r->eap_first_method = sym->code;
 			switch (sym->code) {
 			case S_tls:
+			    if (r->eap_first_method == S_unknown)
+				r->eap_first_method = S_tls;
 			    r->eap_tls_ok = TRISTATE_YES;
 			    sym_get(sym);
 			    break;
 			case S_md5:
+			    if (r->eap_first_method == S_unknown)
+				r->eap_first_method = S_md5;
 			    r->eap_md5_ok = TRISTATE_YES;
 			    sym_get(sym);
 			    break;
 			case S_none:
+			    r->eap_first_method = S_unknown;
 			    r->eap_tls_ok = TRISTATE_NO;
 			    r->eap_md5_ok = TRISTATE_NO;
 			    sym_get(sym);
