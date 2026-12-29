@@ -1332,6 +1332,7 @@ class AliasInItsOwnDefinition(RealmBody):
     def test_empty_definition_and_other_aliases(self):
         # an empty alias adds no token, so it can name itself
         self.assert_parses("\talias x { x }\n\tx\n")
+        self.assert_parses("\talias nothing { }\n\talias x { nothing x }\n\tx\n")
         self.assert_parses("\talias y { permit }\n\talias x { script { y } }\n\tx\n")
 
     def test_definition_ends_in_an_included_file(self):
