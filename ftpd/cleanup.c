@@ -413,6 +413,8 @@ void cleanup(struct context *ctx, int cur __attribute__((unused)))
 
     if (dfn > -1 && io_get_ctx(io, dfn))
 	cleanup_data(ctx, dfn);
+    if (dfn > -1 && io_get_ctx(io, dfn))	// ctx still has its data connection: a TLS shutdown waits
+	cleanup_data_pending_end(ctx);
     if (ffn > -1 && io_get_ctx(io, ffn))
 	cleanup_file(ctx, ffn);
     if (cfn > -1 && io_get_ctx(io, cfn))
