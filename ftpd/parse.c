@@ -56,6 +56,14 @@ static int is_transfer(struct service_req *c)
 	|| c->handler == h_list || c->handler == h_nlst || c->handler == h_mlsd;
 }
 
+/* the commands that open, use or end a data connection: they end a TLS shutdown that still waits */
+static int uses_data(struct service_req *c)
+{
+    return is_transfer(c) || c->handler == h_pasv || c->handler == h_epsv || c->handler == h_lpsv || c->handler == h_port
+	|| c->handler == h_eprt || c->handler == h_lprt || c->handler == h_esta || c->handler == h_estp || c->handler == h_abor
+	|| c->handler == h_rein || c->handler == h_quit;
+}
+
 /* REST and RANG apply only to the transfer command after them, also if it is refused; a pending transfer or HASH keeps its own */
 static void end_restart(struct context *ctx)
 {
@@ -244,6 +252,8 @@ void checkcmd(struct context *ctx, char *cmd)
     if (i != idx_noop)
 	io_sched_renew_proc(ctx->io, ctx, (void *) cleanup);
 
+    if (cmds == requests && uses_data(cmds + i))
+	cleanup_data_pending_end(ctx);	// no new data connection or transfer may share ctx->dfn and ctx->ssl_d with it
     cmds[i].handler(ctx, arg);
 
     if (transfer)

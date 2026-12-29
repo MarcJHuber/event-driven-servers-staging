@@ -59,6 +59,7 @@ static void do_passive(int mode, struct context *ctx, char *arg)
     // a transfer or LIST that waits for this data connection, or uses it, ends here
     transfer_abort(ctx);
     cleanup_data(ctx, ctx->dfn);
+    cleanup_data_pending_end(ctx);	// the new listener replaces ctx->dfn
     cleanup_file(ctx, ctx->ffn);
 
     sin = ctx->sa_c_local;
