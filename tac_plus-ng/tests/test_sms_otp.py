@@ -21,7 +21,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from tactest import DaemonTestCase, Stub, prefix
+from tactest import LINUX, DaemonTestCase, Stub, prefix
 from tactest.tacacs import AUTHEN_TYPE_ASCII
 
 SMS_PL = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_sms.pl")
@@ -264,7 +264,7 @@ class SmsOneTimePassword(DaemonTestCase):
         with open(umask) as f:
             self.assertEqual(f.read().strip(), "0022")
 
-    @unittest.skipUnless(os.path.exists("/proc/self/status"), "no /proc/<pid>/status")
+    @unittest.skipUnless(LINUX, "SigIgn in /proc/<pid>/status is Linux only")
     def test_mail_program_gets_the_sigxfsz_action_of_the_parent(self):
         """The script ignores SIGXFSZ, but the mail program gets the default action from MAVIS."""
         status = os.path.join(os.path.dirname(self.mail), "status")
