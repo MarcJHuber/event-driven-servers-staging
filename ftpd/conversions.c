@@ -30,18 +30,29 @@ static struct conv_table conv_table[] = {
     { CONV_NONE, NULL, 0 }
 };
 
+/* the conversion table entry of the suffix that path ends with, NULL if none */
+static struct conv_table *conv_lookup(char *path)
+{
+    size_t len = strlen(path);
+    for (struct conv_table *ct = conv_table; ct->ext; ct++)
+	if ((size_t) ct->len < len && !strcmp(path + len - ct->len, ct->ext))
+	    return ct;
+    return NULL;
+}
+
+size_t conv_suffix_len(char *path)
+{
+    struct conv_table *ct = conv_lookup(path);
+    return ct ? (size_t) ct->len : 0;
+}
+
 int convstat(struct context *ctx, struct stat *st, char *path)
 {
-    struct conv_table *ct = conv_table;
-    char conv = CONV_NONE;
-    ssize_t len;
+    struct conv_table *ct = conv_lookup(path);
+    char conv = ct ? ct->conv : CONV_NONE;
+    ssize_t len = strlen(path);
 
     DebugIn(DEBUG_PROC);
-
-    len = strlen(path);
-    for (ct = conv_table; ct->ext && conv == CONV_NONE; ct++)
-	if (ct->len < len && !strcmp(path + len - ct->len, ct->ext))
-	    conv = ct->conv;
 
     ctx->conversion = CONV_NONE;
 

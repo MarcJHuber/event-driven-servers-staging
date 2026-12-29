@@ -49,9 +49,26 @@ int get_request_index(struct service_req *cmds, char *cmd)
     return -1;
 }
 
+/* the commands that use a REST or RANG restart point */
+static int is_transfer(struct service_req *c)
+{
+    return c->handler == h_retr || c->handler == h_stor || c->handler == h_appe || c->handler == h_stou
+	|| c->handler == h_list || c->handler == h_nlst || c->handler == h_mlsd;
+}
+
+/* REST and RANG apply only to the transfer command after them, also if it is refused; a pending transfer or HASH keeps its own */
+static void end_restart(struct context *ctx)
+{
+    if (!ctx->transfer_in_progress && ctx->ffn < 0) {
+	ctx->io_offset = 0;
+	ctx->io_offset_start = 0;
+	ctx->io_offset_end = -1;
+    }
+}
+
 void checkcmd(struct context *ctx, char *cmd)
 {
-    int i, do_log = 0;
+    int i, do_log = 0, transfer = 0;
     static int idx_site = -1, idx_rnto, idx_chmod, idx_pass, idx_noop, idx_mff, idx_mfmt, idx_hash;
     struct service_req *cmds = requests;
     set64 req = ctx->requests, req_dunno = ctx->requests_dunno, req_log = ctx->requests_log;
@@ -96,12 +113,20 @@ void checkcmd(struct context *ctx, char *cmd)
 	ctx->last_command_was_rnfr = 0;
 
     if (i < 0) {
+	if (do_log)
+	    ftp_log(ctx, LOG_COMMAND | LOG_OVERRIDE, cpy);
 	reply(ctx, MSG_500_Syntax_cmd_unrec);
 	Debug((DEBUG_COMMAND, "- %s (command unrecognized)\n", __func__));
 	return;
     }
 
+    transfer = cmds == requests && is_transfer(cmds + i);
+
     if (!SET64_ISSET(i, req)) {
+	ftp_log(ctx, LOG_COMMAND | ((do_log || SET64_ISSET(i, req_log)) ? LOG_OVERRIDE : 0),
+		(!site && (i == idx_pass) && !ctx->anonymous) ? "PASS ???" : cpy);
+	if (transfer)
+	    end_restart(ctx);
 	if (ctx->state == ST_conn)
 	    reply(ctx, MSG_530_Not_logged_in);
 	else
@@ -111,12 +136,86 @@ void checkcmd(struct context *ctx, char *cmd)
     }
 
     if (!arg && cmds[i].arg_needed) {
+	int rule_log = 0;
+	// an undecided command: a rule that needs no argument or path (a time element) gives the log flag
+	if (SET64_ISSET(i, req_dunno)) {
+	    enum token res = eval_acl_set(ctx, ras[i], NULL, NULL, 0, &rule_log);
+	    if (res != S_permit && res != S_deny)
+		rule_log = 0;
+	}
+	ftp_log(ctx, LOG_COMMAND | ((do_log || rule_log || SET64_ISSET(i, req_log)) ? LOG_OVERRIDE : 0),
+		(!site && (i == idx_pass) && !ctx->anonymous) ? "PASS ???" : cpy);
+	if (transfer)
+	    end_restart(ctx);
 	reply(ctx, MSG_501_Syntax_error_arg_req);
 	Debug((DEBUG_COMMAND, "- %s (syntax error)\n", __func__));
 	return;
     }
 
+    if (SET64_ISSET(i, req_dunno)) {
+	int res = 0, rule_log;
+	size_t n;
+	char *path = NULL, *home;
+	char *t = (arg && *arg) ? arg : NULL;
+	// the path that the handler acts on: CDUP and STOU ignore the argument, a listing without one lists "."
+	if (cmds[i].handler == h_cdup)
+	    t = "..";
+	else if (cmds[i].handler == h_stou)
+	    t = ".";
+	else if (!t && (cmds[i].handler == h_list || cmds[i].handler == h_nlst || cmds[i].handler == h_mlsd || cmds[i].handler == h_mlst))
+	    t = ".";
+	if (t && cmds[i].buildpath) {
+	    if ((!site && (i == idx_mff || i == idx_mfmt)) || (site && (i == idx_chmod))) {
+		for (; *t && !isspace((int) *t); t++);
+		// MFF and MFMT take the name after one space, SITE CHMOD after all spaces
+		if (*t)
+		    t++;
+		if (site)
+		    for (; *t && isspace((int) *t); t++);
+	    }
+	    path = (cmds[i].handler == h_cwd || cmds[i].handler == h_cdup) ? cwd_path(ctx, t) : buildpath(ctx, t);
+	} else if (!arg && ctx->filename[0] && (cmds[i].handler == h_hash || cmds[i].handler == h_site_checksum))
+	    path = ctx->filename;	// without an argument they use the file of the last transfer or checksum (checksum_start())
+
+	res = eval_acl_set(ctx, ras[i], arg, path, 0, &rule_log);
+
+	// CWD "~" enters the path below the home directory if the literal path does not exist: the rules must permit both
+	if (res == S_permit && cmds[i].handler == h_cwd && t && (home = cwd_home_arg(ctx, t)) && (path = buildpath(ctx, home))) {
+	    int home_log;
+	    res = eval_acl_set(ctx, ras[i], arg, path, 0, &home_log);
+	    rule_log |= home_log;
+	}
+
+	// RETR can send a conversion of the path without its suffix (convstat()): the rules must permit that path too
+	if (res == S_permit && cmds[i].handler == h_retr && path && (n = conv_suffix_len(path))) {
+	    int conv_log;
+	    path[strlen(path) - n] = 0;
+	    res = eval_acl_set(ctx, ras[i], arg, path, 0, &conv_log);
+	    rule_log |= conv_log;
+	}
+
+	if (res != S_permit) {
+	    ftp_log(ctx, LOG_COMMAND | ((do_log || rule_log) ? LOG_OVERRIDE : 0),
+		    (!site && (i == idx_pass) && !ctx->anonymous) ? "PASS ???" : cpy);
+	    if (transfer)
+		end_restart(ctx);
+	    if (ctx->state == ST_conn)
+		reply(ctx, MSG_530_Not_logged_in);
+	    else if (i == idx_hash)
+		reply(ctx, MSG_556_Not_hashable);
+	    else
+		reply(ctx, MSG_504_Command_not_implemented);
+	    Debug((DEBUG_COMMAND, "- %s (not for this parameter)\n", __func__));
+	    return;
+	}
+	if (rule_log)
+	    do_log = 1;
+    }
+
+    // the SITE rules first, then the rules of the SITE command
     if (!site && i == idx_site) {
+	if (SET64_ISSET(i, req_log))
+	    do_log = 1;
 	site = "site ";
 	cmds = requests_site;
 	req = ctx->requests_site;
@@ -127,46 +226,6 @@ void checkcmd(struct context *ctx, char *cmd)
 	arg = NULL;
 	if (cmd)
 	    goto try_site;
-    }
-
-    if (SET64_ISSET(i, req_dunno)) {
-	int res = 0;
-	char *path = NULL;
-	if (arg && *arg && cmds[i].buildpath) {
-	    char *t = arg;
-	    if ((!site && (i == idx_mff || i == idx_mfmt)) || (site && (i == idx_chmod))) {
-		for (; *t && !isspace((int) *t); t++);
-		for (; *t && isspace((int) *t); t++);
-	    }
-	    path = buildpath(ctx, t);
-	}
-
-	res = eval_ftp_acl(ctx, ras[i]->acl, arg, path);	// S_permit: acl matched
-
-	switch (res) {
-	case S_permit:
-	    res = (!ras[i]->negate || !ras[i]->permit) ? S_permit : S_deny;
-	    break;
-	case S_error:
-	    res = S_deny;
-	    break;
-	default:
-	    res = (ras[i]->negate && !ras[i]->permit) ? S_permit : S_deny;
-	    break;
-	}
-
-	if (res != S_permit) {
-	    if (ctx->state == ST_conn)
-		reply(ctx, MSG_530_Not_logged_in);
-	    else if (i == idx_hash)
-		reply(ctx, MSG_556_Not_hashable);
-	    else
-		reply(ctx, MSG_504_Command_not_implemented);
-	    Debug((DEBUG_COMMAND, "- %s (not for this parameter)\n", __func__));
-	    return;
-	}
-	if (requests_aclset[i]->log)
-	    do_log = 1;
     }
 
     if (cmds[i].changeuid && (current_uid != ctx->uid || current_gid != ctx->gid || update_ids)) {
@@ -186,5 +245,8 @@ void checkcmd(struct context *ctx, char *cmd)
 	io_sched_renew_proc(ctx->io, ctx, (void *) cleanup);
 
     cmds[i].handler(ctx, arg);
+
+    if (transfer)
+	end_restart(ctx);
     DebugOut(DEBUG_COMMAND);
 }

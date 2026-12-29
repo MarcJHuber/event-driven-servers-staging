@@ -35,6 +35,20 @@ void print_banner(struct context *ctx)
     }
 }
 
+/* reply 421, then end the session when the output is sent */
+void logout_421(struct context *ctx)
+{
+    // a PASV listener or a data connection without a transfer (ESTA, ESTP) would keep the session
+    if (ctx->dfn > -1 && (!ctx->transfer_in_progress || io_get_cb_i(ctx->io, ctx->dfn) == (void *) accept_data)) {
+	cleanup_data(ctx, ctx->dfn);
+	cleanup_data_pending_end(ctx);	// control2socket() keeps the control connection while ctx->dfn is open
+    }
+    io_set_cb_o(ctx->io, ctx->cfn, (void *) control2socket);
+    io_clr_cb_i(ctx->io, ctx->cfn);
+    io_clr_i(ctx->io, ctx->cfn);
+    reply(ctx, MSG_421_Service_not_available);
+}
+
 #ifdef WITH_DNS
 static void set_reverse(void *app_ctx, char *hostname, int ttl __attribute__((unused)))
 {

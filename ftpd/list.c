@@ -249,6 +249,31 @@ static char *init_permtable(void)
     return permtable;
 }
 
+/* the full path of the entry name of the listed directory */
+static char *list_entry_path(struct context *ctx, char *name)
+{
+    static char path[PATH_MAX + 1];
+    size_t len = strlen(ctx->list_path);
+    if (!strcmp(name, "."))
+	return ctx->list_path;	// as MLST of the directory
+    // a rewrite rule can give the directory a trailing "/"
+    while (len > 1 && ctx->list_path[len - 1] == '/')
+	len--;
+    if (len >= sizeof(path))
+	return "";
+    memcpy(path, ctx->list_path, len);
+    path[len] = 0;
+    char *t = strrchr(path, '/');
+    if (t && !strcmp(name, "..")) {
+	*(t == path ? t + 1 : t) = 0;
+	return path;
+    }
+    // a rewrite rule can give a relative path ("d", "."), which has no "/" for the parent
+    if ((size_t) snprintf(path + len, sizeof(path) - len, "%s%s", (len && path[len - 1] != '/') ? "/" : "", name) >= sizeof(path) - len)
+	return "";
+    return path;
+}
+
 static char *list_one(struct context *ctx, char *filename, enum list_mode mode, char *buffer, size_t buflen)
 {
     int l;
@@ -352,7 +377,7 @@ static char *list_one(struct context *ctx, char *filename, enum list_mode mode, 
 
 	    if (S_ISDIR(st.st_mode)) {
 		if (ctx->anonymous) {
-		    if (is_incoming(ctx, filename, &st)) {
+		    if (is_incoming(ctx, mode == List_mlsd ? list_entry_path(ctx, filename) : filename, &st)) {
 			*t++ = 'c';	/* file creation should succeed */
 			*t++ = 'm';	/* directory creation should succeed */
 		    }
@@ -613,6 +638,7 @@ static int list_dir(struct context *ctx, char *dirname, char *filter)
 	return ENOENT;
     }
     ctx->dirfn = dfd;
+    strset(&ctx->list_path, dirname);
 
     fcntl(ctx->dirfn, F_SETFD, FD_CLOEXEC);
 
@@ -625,6 +651,7 @@ static void list_dir_end(struct context *ctx)
     io_sched_pop(ctx->io, ctx);
     RB_tree_delete(ctx->filelist);
     ctx->filelist = NULL;
+    Xfree(&ctx->list_path);
     if (ctx->dirfn > -1)
 	close(ctx->dirfn);
     ctx->dirfn = -1;

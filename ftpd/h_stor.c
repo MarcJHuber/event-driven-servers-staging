@@ -13,7 +13,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 
 static void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 {
-    off_t ro = ctx->io_offset, off = 0;
+    off_t ro = ctx->io_offset, off = 0, pos = ctx->offset;
 
     DebugIn(DEBUG_BUFFER);
 
@@ -34,10 +34,18 @@ static void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 	    char *ul = u + len;
 
 	    for (off = 0; ro && u < ul; ro--, off++, lastchar = *u++)
-		if (*u == '\n' && lastchar != '\r')
+		if (*u == '\n' && lastchar != '\r') {
+		    // the restart point is between the CR and the LF of the line end: the upload starts with the LF
+		    if (ro == 1) {
+			ro = 0;
+			break;
+		    }
 		    ro--;
+		}
 
 	    ctx->lastchar = lastchar;
+	    // ctx->offset is the file offset after the data that was read
+	    pos = ctx->offset - (off_t) buffer_getlen(ctx->dbufi) + off;
 	    chunk_release(ctx, len);
 	}
 
@@ -46,7 +54,9 @@ static void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 
 	if (!ro) {
 	    ctx->dbufi = buffer_free_all(ctx->dbufi);
-	    lseek(ctx->ffn, ctx->offset + off, SEEK_SET);
+	    lseek(ctx->ffn, pos, SEEK_SET);
+	    // the upload decoder has read no byte yet: a CR in the file is no CR of the upload
+	    ctx->lastchar = 0;
 	    ctx->remaining = 0, ctx->offset = 0;
 
 	    if (io_get_cb_i(ctx->io, ctx->dfn) == (void *) socket2buffer) {
@@ -70,7 +80,7 @@ static void strrandom(char *s, int len)
     int i;
 
     for (i = 0; i < len - 1; i++)
-	s[i] = c[rand() % (sizeof(c) - 1)];
+	s[i] = c[arc4random_uniform(sizeof(c) - 1)];
     s[len - 1] = 0;
 }
 
@@ -83,7 +93,7 @@ static int myopen(int dirfd, char *pathname, int flags, mode_t mode, int stou)
 	if (p - pathname > 5) {
 	    p -= 6;
 	    do {
-		strrandom(p, 6);
+		strrandom(p, 7);	// the six X of "stou.XXXXXX"
 		fn = openat(dirfd, pathname, flags, mode);
 		if (fn > -1)
 		    return fn;

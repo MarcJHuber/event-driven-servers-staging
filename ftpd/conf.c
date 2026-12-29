@@ -116,17 +116,35 @@ void acl_finish()
     int i;
     struct service_req *cmds = requests;
 
-    for (i = 0; cmds->cmd; i++, cmds++) {
-	requests_aclset[i] = Xcalloc(1, sizeof(struct acl_set));
-	requests_aclset[i]->acl = lookup_acl(NULL, cmds->acl_default_name);
-	requests_aclset[i]->permit = 1;
-    }
+    // the built-in ACL only for a command without "command =" rules
+    for (i = 0; cmds->cmd; i++, cmds++)
+	if (!requests_aclset[i]) {
+	    requests_aclset[i] = Xcalloc(1, sizeof(struct acl_set));
+	    requests_aclset[i]->acl = lookup_acl(NULL, cmds->acl_default_name);
+	    requests_aclset[i]->permit = 1;
+	}
 
-    for (cmds = requests_site, i = 0; cmds->cmd; i++, cmds++) {
-	requests_site_aclset[i] = Xcalloc(1, sizeof(struct acl_set));
-	requests_site_aclset[i]->acl = lookup_acl(NULL, cmds->acl_default_name);
-	requests_site_aclset[i]->permit = 1;
+    for (cmds = requests_site, i = 0; cmds->cmd; i++, cmds++)
+	if (!requests_site_aclset[i]) {
+	    requests_site_aclset[i] = Xcalloc(1, sizeof(struct acl_set));
+	    requests_site_aclset[i]->acl = lookup_acl(NULL, cmds->acl_default_name);
+	    requests_site_aclset[i]->permit = 1;
+	}
+}
+
+/* the first rule of a command that applies decides, else S_deny; S_error, or S_unknown if a rule needs arg, path or (defer_time) the time */
+enum token eval_acl_set(struct context *ctx, struct acl_set *a, char *arg, char *path, int defer_time, int *log)
+{
+    for (; a; a = a->next) {
+	enum token res = eval_ftp_acl(ctx, a->acl, arg, path, defer_time);
+	*log = a->log;
+	if (res != S_permit && res != S_deny)
+	    return res;
+	if ((res == S_permit) != a->negate)
+	    return a->permit ? S_permit : S_deny;
     }
+    *log = 0;
+    return S_deny;
 }
 
 /* 1: match, 0: no match, -1: the match stopped with an error (logged) */
@@ -164,45 +182,35 @@ static int match_regex(struct ftp_acl *acl, struct acl_element *e, char *txt)
     }
 }
 
-enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, char *path)
+enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, char *path, int defer_time)
 {
     if (acl) {
 	Debug((DEBUG_ACL, "+ %s(%s)\n", __func__, acl ? acl->name : "???"));
 	struct ftp_acl_expr *r;
 	enum token res = S_deny;
 
+	// USER sets ctx->anonymous before the login
+	int authenticated = ctx->state == ST_pass;
+#ifdef WITH_SSL
+	int secure = ctx->ssl_c != NULL;
+#else
+	int secure = 0;
+#endif
+
 	for (r = acl->expr; r; r = r->next) {
 	    int match = 0;
 
 	    if (r->state_authen_check) {
-		if (r->state_authen && (!ctx->real && !ctx->anonymous))
-		    continue;
-		if (!r->state_authen && (ctx->real || !ctx->anonymous))
+		if (r->state_authen != authenticated)
 		    continue;
 	    } else {
-
-		if (r->state_anon_check) {
-		    if (r->state_anon && !ctx->anonymous)
-			continue;
-		    if (!r->state_anon && ctx->anonymous)
-			continue;
-		}
-
-		if (r->state_real_check) {
-		    if (r->state_real && !ctx->real)
-			continue;
-		    if (!r->state_real && ctx->real)
-			continue;
-		}
-	    }
-#ifdef WITH_SSL
-	    if (r->state_secure_check) {
-		if (r->state_secure && !ctx->ssl_c)
+		if (r->state_anon_check && r->state_anon != (authenticated && ctx->anonymous))
 		    continue;
-		if (!r->state_secure && ctx->ssl_c)
+		if (r->state_real_check && r->state_real != (authenticated && ctx->real))
 		    continue;
 	    }
-#endif
+	    if (r->state_secure_check && r->state_secure != secure)
+		continue;
 
 	    match = 0;
 
@@ -236,7 +244,7 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 		while (e) {
 		    switch (e->type) {
 		    case T_cidr:
-			match = v6_contains(&e->blob.c->addr, e->blob.c->mask, &ctx->in6_remote);
+			match = v6_contains(&e->blob.c->addr, e->blob.c->mask, &ctx->in6_local);
 			break;
 		    default:
 			;
@@ -287,7 +295,7 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 		    return S_unknown;
 		while (e) {
 		    if (e->type == T_string)
-			match = !strcmp(path, e->string);
+			match = !(e->caseless ? strcasecmp(path, e->string) : strcmp(path, e->string));
 		    else
 			match = match_regex(acl, e, path);
 		    if (match < 0) {
@@ -313,7 +321,7 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 		struct acl_element *e = r->arg;
 		while (e) {
 		    if (e->type == T_string)
-			match = !strcmp(arg, e->string);
+			match = !(e->caseless ? strcasecmp(arg, e->string) : strcmp(arg, e->string));
 		    else
 			match = match_regex(acl, e, arg);
 		    if (match < 0) {
@@ -339,7 +347,7 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 		    return S_unknown;
 		while (e) {
 		    if (e->type == T_string)
-			match = !strcmp(ctx->hostname, e->string);
+			match = !(e->caseless ? strcasecmp(ctx->hostname, e->string) : strcmp(ctx->hostname, e->string));
 		    else
 			match = match_regex(acl, e, ctx->hostname);
 		    if (match < 0) {
@@ -361,6 +369,8 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 
 	    if (r->time) {
 		struct acl_element *e = r->time;
+		if (defer_time)
+		    return S_unknown;
 
 		while (e) {
 		    match = eval_timespec((struct mavis_timespec *) (e->blob.t), NULL);
@@ -390,77 +400,55 @@ enum token eval_ftp_acl(struct context *ctx, struct ftp_acl *acl, char *arg, cha
 
 
 static void acl_conf_copy(struct context *);
+static void acl_conf_hostname(struct context *);
 
-void acl_calc(struct context *ctx)
+/* the commands that the session may use; "dunno": decided with the argument and path of the command */
+static void calc_requests(struct context *ctx, struct service_req *cmds, struct acl_set **as, set64 *req, set64 *dunno, set64 *log)
 {
-    int i;
-    struct service_req *cmds = requests;
+    for (int i = 0; cmds->cmd; i++, cmds++) {
+	int do_log;
+	enum token res = eval_acl_set(ctx, as[i], NULL, NULL, 1, &do_log);
+	// the log flag of an undecided command comes from the rule that decides it in checkcmd()
+	if (do_log && (res == S_permit || res == S_deny))
+	    SET64_SET(i, *log);
+	// a command with a built-in ACL other than "connect" needs a login, whatever its rules say
+	if (res == S_deny || res == S_error || (ctx->state != ST_pass && strcmp(cmds->acl_default_name, ACL_CONNECT)))
+	    continue;
+	if (res != S_permit)
+	    SET64_SET(i, *dunno);
+	SET64_SET(i, *req);
+    }
+}
+
+static void calc_all_requests(struct context *ctx)
+{
     SET64_ZERO(ctx->requests);
     SET64_ZERO(ctx->requests_dunno);
     SET64_ZERO(ctx->requests_site);
     SET64_ZERO(ctx->requests_site_dunno);
     SET64_ZERO(ctx->requests_log);
     SET64_ZERO(ctx->requests_site_log);
+
+    calc_requests(ctx, requests, requests_aclset, &ctx->requests, &ctx->requests_dunno, &ctx->requests_log);
+    calc_requests(ctx, requests_site, requests_site_aclset, &ctx->requests_site, &ctx->requests_site_dunno, &ctx->requests_site_log);
+}
+
+/* the command rules again, after USER or a change of the TLS state; 1: a match error, the caller ends the session */
+int acl_calc_requests(struct context *ctx)
+{
     ctx->regex_error = 0;
+    // a host element of a command rule compares the hostname value, which can depend on the user and TLS
+    acl_conf_hostname(ctx);
+    calc_all_requests(ctx);
+    return ctx->regex_error;
+}
 
-    for (i = 0; cmds->cmd; i++, cmds++)
-	switch (eval_ftp_acl(ctx, requests_aclset[i]->acl, NULL, NULL)) {
-	case S_error:
-	    break;
-	case S_permit:
-	    if (!requests_aclset[i]->negate || !requests_aclset[i]->permit) {
-		SET64_SET(i, ctx->requests);
-		if (requests_aclset[i]->log)
-		    SET64_SET(i, ctx->requests_log);
-	    }
-	    break;
-	case S_deny:
-	    if (requests_aclset[i]->negate && !requests_aclset[i]->permit) {
-		SET64_SET(i, ctx->requests);
-		if (requests_aclset[i]->log)
-		    SET64_SET(i, ctx->requests_log);
-	    }
-	    break;
-	default:
-	    {
-		SET64_SET(i, ctx->requests);
-		SET64_SET(i, ctx->requests_dunno);
-		if (requests_aclset[i]->log)
-		    SET64_SET(i, ctx->requests_log);
-	    }
-	}
-
-    cmds = requests_site;
-    for (i = 0; cmds->cmd; i++, cmds++)
-	switch (eval_ftp_acl(ctx, requests_site_aclset[i]->acl, NULL, NULL)) {
-	case S_error:
-	    break;
-	case S_permit:
-	    if (!requests_site_aclset[i]->negate || !requests_site_aclset[i]->permit) {
-		SET64_SET(i, ctx->requests_site);
-		if (requests_aclset[i]->log)
-		    SET64_SET(i, ctx->requests_site_log);
-	    }
-	    break;
-	case S_deny:
-	    if (requests_site_aclset[i]->negate && !requests_site_aclset[i]->permit) {
-		SET64_SET(i, ctx->requests_site);
-		if (requests_aclset[i]->log)
-		    SET64_SET(i, ctx->requests_site_log);
-	    }
-	    break;
-	default:
-	    {
-		SET64_SET(i, ctx->requests_site);
-		SET64_SET(i, ctx->requests_site_dunno);
-		if (requests_aclset[i]->log)
-		    SET64_SET(i, ctx->requests_site_log);
-	    }
-	}
-
+void acl_calc(struct context *ctx)
+{
+    ctx->regex_error = 0;
+    // the values first: a host element of a command rule compares the hostname value
     acl_conf_copy(ctx);
-
-    // a match error ends the session as a logout action does
+    calc_all_requests(ctx);
     if (ctx->regex_error)
 	ctx->banner_bye = ctx->welcome_bye = 1;
 }
@@ -548,7 +536,7 @@ static union whatever *acl_conv_match(struct context *ctx, struct acl_conf *a, c
 	enum token match;
 	Debug((DEBUG_ACL, "acl_conv_eval ACL: %s\n", a ? a->name : "unknown!?"));
 
-	match = eval_ftp_acl(ctx, a->acl, arg, path);
+	match = eval_ftp_acl(ctx, a->acl, arg, path, 0);
 
 	switch (match) {
 	case S_permit:
@@ -691,6 +679,11 @@ void acl_set_deflate_level(struct context *ctx)
 }
 #endif
 
+static void acl_conf_hostname(struct context *ctx)
+{
+    ctx->hostname = acl_conv_eval_s(ctx, &hostname, NULL, NULL);
+}
+
 static void acl_conf_copy(struct context *ctx)
 {
     acl_conf_readme(ctx);
@@ -729,7 +722,7 @@ static void acl_conf_copy(struct context *ctx)
     ctx->loglevel = acl_conv_eval_ul(ctx, &loglevel, NULL, NULL);
     ctx->accept = acl_conv_eval_ui(ctx, &accept_conn, NULL, NULL);
     ctx->goodbye = acl_conv_eval_s(ctx, &goodbye, NULL, NULL);
-    ctx->hostname = acl_conv_eval_s(ctx, &hostname, NULL, NULL);
+    acl_conf_hostname(ctx);
     ctx->address_mismatch = acl_conv_eval_ui(ctx, &address_mismatch, NULL, NULL);
     ctx->ident_query = acl_conv_eval_ui(ctx, &ident_query, NULL, NULL);
     ctx->ascii_size_limit = acl_conv_eval_ll(ctx, &ascii_size_limit, NULL, NULL);
@@ -982,7 +975,6 @@ static void parse_ftp_acl_expr(struct sym *sym, struct ftp_acl_expr **e)
 	    default:
 		r = &(*e)->host;
 	    }
-	    sym->flag_parse_pcre = 1;
 	    sym_get(sym);
 	    while (*r)
 		r = &(*r)->next;
@@ -993,12 +985,15 @@ static void parse_ftp_acl_expr(struct sym *sym, struct ftp_acl_expr **e)
 		(*r)->negate = 1;
 		sym_get(sym);
 	    }
+	    // "/.../" is PCRE2 syntax only after "regex"; a plain string can start with "/"
 	    if (sym->code == S_regex) {
+		sym->flag_parse_pcre = 1;
 		sym_get(sym);
 		if (sym->code == S_caseless) {
 		    (*r)->caseless = 1;
 		    sym_get(sym);
 		}
+		sym->flag_parse_pcre = 0;
 		(*r)->string = strdup(sym->buf);
 		(*r)->type = parse_aclregex(sym, *r, (*r)->caseless);
 	    } else {
@@ -1008,8 +1003,8 @@ static void parse_ftp_acl_expr(struct sym *sym, struct ftp_acl_expr **e)
 		}
 		(*r)->string = strdup(sym->buf);
 		(*r)->type = T_string;
+		sym_get(sym);
 	    }
-	    sym->flag_parse_pcre = 0;
 	    break;
 	case S_time:{
 		struct mavis_timespec *ts;

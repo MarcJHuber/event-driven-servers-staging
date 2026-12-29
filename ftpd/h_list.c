@@ -23,6 +23,8 @@ static void xlist(struct context *ctx, char *arg, enum list_mode mode)
 	ctx->conversion = CONV_NONE;
 	ctx->filename[0] = 0;
 	ctx->io_offset = 0;
+	ctx->io_offset_start = 0;
+	ctx->io_offset_end = -1;
 	ctx->bytecount = 0;
 	ctx->filesize = 0;
 	ctx->outgoing_data = 1;

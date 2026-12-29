@@ -10,6 +10,40 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
+/* the end of the parent directory in ctx->cwd for "..", or NULL at the root */
+static char *parent_end(struct context *ctx)
+{
+    char *u;
+    for (u = ctx->cwd + ctx->cwdlen; u > ctx->cwd + ctx->rootlen && *u != '/'; u--);
+    return (*u == '/') ? u : NULL;
+}
+
+/* the directory that CWD enters, for the command rules: ".." is the parent of the current directory, without a rewrite */
+char *cwd_path(struct context *ctx, char *arg)
+{
+    static char parent[PATH_MAX + 1];
+    char *u;
+
+    if (arg[0] == '.' && arg[1] == '.' && !arg[2] && (u = parent_end(ctx))) {
+	// the empty cwd of a parent "/" below a root "/" is the path "/"
+	snprintf(parent, sizeof(parent), "%.*s", (int) (u > ctx->cwd ? u - ctx->cwd : 1), ctx->cwd);
+	return parent;
+    }
+    return buildpath(ctx, arg);
+}
+
+/* the argument below the home directory that CWD tries for "~" or "~/..." if the path does not exist, else NULL */
+char *cwd_home_arg(struct context *ctx, char *arg)
+{
+    static char home[PATH_MAX + 1];
+
+    if (arg[0] != '~' || (arg[1] != '/' && arg[1]))
+	return NULL;
+    if ((size_t) snprintf(home, sizeof(home), "/%s/%s", ctx->home + ctx->rootlen, arg + 1) >= sizeof(home))
+	return NULL;
+    return home;
+}
+
 void h_cwd(struct context *ctx, char *arg)
 {
     char *t = NULL, *u = NULL;
@@ -18,11 +52,8 @@ void h_cwd(struct context *ctx, char *arg)
 
     Debug((DEBUG_COMMAND, "+ %s %s\n", __func__, arg));
 
-    if (arg[0] == '.' && arg[1] == '.' && !arg[2]) {
-	for (u = ctx->cwd + ctx->cwdlen; u > ctx->cwd + ctx->rootlen && *u != '/'; u--);
-	if (*u != '/')
-	    u = NULL;
-    }
+    if (arg[0] == '.' && arg[1] == '.' && !arg[2])
+	u = parent_end(ctx);
 
   again:
 
@@ -50,16 +81,8 @@ void h_cwd(struct context *ctx, char *arg)
 	} else
 	    reply(ctx, MSG_550_Permission_denied);
     } else {
-	if (r && (arg[0] == '~') && (arg[1] == '/' || !arg[1])) {
-	    char *c = alloca(ctx->homelen - ctx->rootlen + strlen(arg) + 3);
-
-	    strcpy(c, "/");
-	    strcat(c, ctx->home + ctx->rootlen);
-	    strcat(c, "/");
-	    strcat(c, arg + 1);
-	    arg = c;
+	if (r && (arg = cwd_home_arg(ctx, arg)))
 	    goto again;
-	}
 
 	reply(ctx, MSG_501_No_such_dir);
     }

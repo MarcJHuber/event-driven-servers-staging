@@ -743,7 +743,9 @@ timespec = example {
         example at the PCRE2 match limit. Then <command>ftpd</command> logs
         the error, and the rule cannot decide. If this occurs when the
         session starts (at the connection, the login or
-        <literal>REIN</literal>), the session ends with reply 421. A match
+        <literal>REIN</literal>), after <literal>USER</literal>, or when
+        TLS starts or ends (<literal>AUTH</literal>,
+        <literal>CCC</literal>), the session ends with reply 421. A match
         error in a <literal>readme</literal>, <literal>readme-once</literal>,
         <literal>readme-notify</literal>, <literal>maintainer</literal>,
         <literal>transmission-mode z</literal> or
@@ -1875,9 +1877,27 @@ binary-only acl binary = permit</screen>
       <literal>log</literal> ] ( <literal>permit</literal> |
       <literal>deny</literal> ) )* <literal>}</literal></para>
       <para>Example:</para>
-      <screen xml:space="preserve">command = site chmod { acl connect = log permit }
+      <screen xml:space="preserve">command = site chmod { acl real = log permit }
 command = pass { acl not real = log permit }
 </screen>
+      <para>The rules of a command apply in their order. A rule applies
+      if its ACL matches, or with <literal>not</literal>, if its ACL does
+      not match. The first rule that applies permits or denies the command.
+      If no rule applies, the command is denied. A command without
+      <literal>command</literal> rules uses its built-in ACL (for example
+      <literal>real</literal> for <literal>DELE</literal>). A command with
+      a built-in ACL other than <literal>connect</literal> is denied
+      before the login, whatever its rules say. For
+      <literal>RETR</literal> of a name that ends with a conversion suffix
+      (for example <literal>.gz</literal> or <literal>.md5</literal>),
+      the rules must also permit the path without the suffix. Argument
+      rules see the argument as the client sent it. A denied command
+      gets reply 502. A rule that needs the path, the argument or the
+      time is decided with the command, and a command that it denies gets
+      reply 504. Before
+      <literal>USER</literal>, a denied command gets reply 530. With
+      <literal>log = command</literal>, <command>ftpd</command> also logs
+      a denied command and a command without its necessary argument.</para>
     </section>
     <section>
       <title>Path-rewriting using PCRE</title>

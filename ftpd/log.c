@@ -196,6 +196,7 @@ void ftp_log(struct context *ctx, u_int loglevel, char *arg)
     switch (loglevel) {
     case LOG_TRANSFER:
 	logmsg("%s", cook(ctx, logformat_transfer, arg, ctx->filename, 1));
+	ctx->bytecount = 0;
 	break;
     case LOG_COMMAND:
 	logmsg("%s", cook(ctx, logformat_command, ":", arg, 1));
@@ -204,5 +205,4 @@ void ftp_log(struct context *ctx, u_int loglevel, char *arg)
 	logmsg("%s", cook(ctx, logformat_event, arg, "", 1));
 	break;
     }
-    ctx->bytecount = 0;
 }

@@ -33,6 +33,11 @@ static void do_shutdown(struct context *ctx, int cur)
     io_set_cb_e(ctx->io, cur, (void *) cleanup_control);
     io_set_cb_h(ctx->io, cur, (void *) cleanup_control);
 
+    // h_rein() computed the rules with TLS: compute them again without it, and keep a logout of that computation
+    u_int bye = ctx->banner_bye;
+    acl_calc(ctx);
+    if (bye)
+	ctx->banner_bye = 1;
     print_banner(ctx);
 }
 

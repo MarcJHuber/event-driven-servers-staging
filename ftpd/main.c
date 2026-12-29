@@ -77,8 +77,6 @@ int main(int argc, char **argv, char **envp)
     real_gid = getgid();
     common_data.pid = getpid();
 
-    srand((u_int) common_data.pid);
-
 
 #ifdef WITH_SSL
     if (ssl_cert) {
