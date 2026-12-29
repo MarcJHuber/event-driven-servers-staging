@@ -1987,10 +1987,12 @@ void eap_radius_request(tac_session *session)
 	    if (r->eap_tls && (r->eap_tls_ok == TRISTATE_YES) && eap_nak_proposes(&parsed, EAP_TYPE_TLS)) {
 		es->first_type = EAP_TYPE_TLS;
 		es->flags |= EAP_F_NAK_PROPOSED_TLS;
+		es->flags &= ~EAP_F_NAK_PROPOSED_MD5;
 		eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 0);
 		return;
 	    } else if (r->eap_md5_ok == TRISTATE_YES && eap_nak_proposes(&parsed, EAP_TYPE_MD5)) {
 		es->flags |= EAP_F_NAK_PROPOSED_MD5;
+		es->flags &= ~EAP_F_NAK_PROPOSED_TLS;
 		es->first_type = EAP_TYPE_IDENTITY;	// eap_resend_first() answers a retransmission
 		es->flags |= EAP_F_IDENTITY_REQUESTED;
 		eap_send_request(session, es, EAP_TYPE_IDENTITY, 0, NULL, 0, 0);
@@ -2203,10 +2205,12 @@ void eap_radius_request(tac_session *session)
 	    !es->tls_len && !es->tls_total && !(es->flags & EAP_F_NAK_PROPOSED_MD5)) {
 	    es->flags &= ~EAP_F_MD5;
 	    es->flags |= EAP_F_NAK_PROPOSED_TLS;
+	    es->flags &= ~EAP_F_NAK_PROPOSED_MD5;
 	    eap_send_request(session, es, EAP_TYPE_TLS, EAP_TLS_FLAG_S, NULL, 0, 1);
 	} else if (r->eap_md5_ok == TRISTATE_YES && eap_nak_proposes(&parsed, EAP_TYPE_MD5) && es->tls_state == EAP_TLS_NONE &&
 	    !es->tls_len && !es->tls_total && (es->flags & EAP_F_IDENTITY_SEEN)) {
 	    es->flags |= EAP_F_NAK_PROPOSED_MD5;
+	    es->flags &= ~EAP_F_NAK_PROPOSED_TLS;
 	    eap_send_md5_challenge(session, es, 1);
 	}
 	else
