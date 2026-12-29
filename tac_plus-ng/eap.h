@@ -51,8 +51,10 @@
 #define EAP_TYPE_IDENTITY   1
 #define EAP_TYPE_NOTIFICATION 2
 #define EAP_TYPE_NAK        3
+#define EAP_TYPE_MD5        4
 #define EAP_TYPE_TLS        13
 
+#define EAP_MD5_CHALLENGE_LEN 16
 #define EAP_TLS_FLAG_L      0x80
 #define EAP_TLS_FLAG_M      0x40
 #define EAP_TLS_FLAG_S      0x20
@@ -133,6 +135,9 @@ struct eap_session {
 #define EAP_F_FIRST_PENDING 0x100	/* no State-bearing request seen yet */
 #define EAP_F_NAS_80211     0x200	/* NAS-Port-Type 19: IEEE 802.11 */
 #define EAP_F_AUTHZ_PENDING 0x400
+#define EAP_F_MD5           0x800
+#define EAP_F_NAK_PROPOSED_TLS 0x1000
+#define EAP_F_NAK_PROPOSED_MD5 0x2000
 
     enum eap_tls_state tls_state;
     str_t identity;		/* EAP-Response/Identity, unauthenticated */
@@ -158,6 +163,9 @@ struct eap_session {
 
     u_char *profile_attrs;	/* profile/authorization AVPs for replay */
     size_t profile_attrs_len;
+
+    u_char md5_challenge[EAP_MD5_CHALLENGE_LEN];
+    u_char md5_challenge_id;      /* EAP identifier of the sent MD5-Challenge */
 
     u_char msk[64];
     u_char emsk[64];

@@ -63,7 +63,7 @@
         <para>Supports (non-standard) SSH Public Key Authentication (see <ulink url="https://github.com/tacplus-ng/event-driven-servers/wiki/TACACS_PLUS---SSH-Public-Key-Authentication">the Wiki</ulink> for reference)</para>
       </listitem>
       <listitem>
-        <para>Implements and auto-detects legacy RADIUS (UDP and TCP), RADSEC (TLS) and RADIUS/DTLS (with PAP, CHAP, MSCHAPv1 and MSCHAPv2 authentication).</para>
+        <para>Implements and auto-detects legacy RADIUS (UDP and TCP), RADSEC (TLS) and RADIUS/DTLS (with PAP, CHAP, MSCHAPv1, MSCHAPv2, EAP-TLS and EAP-MD5 authentication).</para>
       </listitem>
       <listitem>
         <para>Supports RADIUS Downloadable ACLs.</para>
@@ -166,6 +166,13 @@
       Plain TACACS+ and RADIUS keep working.
       Use <literal>-P</literal> before a start or a reload to find such an
       error.</para>
+      <para>For a realm with EAP-TLS, <literal>-P</literal> also loads the
+      <literal>cert-file</literal>, <literal>key-file</literal> and
+      <literal>ca-file</literal> of the <literal>eap</literal> block.
+      If one of them does not load, <literal>-P</literal> prints the realm
+      and the OpenSSL reason on standard error and exits with code 70
+      (<literal>EX_SOFTWARE</literal>). A worker process that reads such a
+      configuration logs the error and exits with code 70.</para>
       <para>The <literal>-d</literal> switch enables debugging. You most
       likely don't want to use this. Read the source if you need to.</para>
       <para>The <literal>-i</literal> option is only honoured if the build-in
@@ -1038,13 +1045,14 @@ device router.example.com {
                   <entry>
                     <literal>${authen-type}</literal>
                   </entry>
-                  <entry>Authentication packet type, e.g.  <literal>AUTHEN/PASS</literal>, <literal>AUTHEN/FAIL</literal></entry>
+                  <entry>For TACACS+: <literal>ascii</literal>/<literal>pap</literal>/<literal>chap</literal>/<literal>mschap</literal>/<literal>mschapv2</literal>,
+                    for RADIUS: <literal>pap</literal>/<literal>chap</literal>/<literal>ms-chap</literal>/<literal>authorization</literal>/<literal>eap-tls</literal>/<literal>eap-md5</literal>/<literal>mab-eap</literal>/<literal>call-check</literal>/<literal>dacl</literal></entry>
                 </row>
                 <row>
                   <entry>
                     <literal>${authen-service}</literal>
                   </entry>
-                  <entry><literal>ascii</literal><literal>ascii</literal>/<literal>pap</literal>/<literal>chap</literal>/<literal>mschap</literal>/<literal>mschapv2</literal></entry>
+                  <entry>TACACS+ <literal>login</literal>/<literal>enable</literal>/<literal>ppp</literal>/<literal>arap</literal>/<literal>pt</literal>/<literal>rcmd</literal>/<literal>x25</literal>/<literal>nasi</literal>/<literal>fwproxy</literal></entry>
                 </row>
                 <row>
                   <entry>
@@ -3864,7 +3872,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                   <literal>== != =~ !~</literal>
                 </entry>
                 <entry>String or REGEX</entry>
-                <entry>ascii, pap, chap, mschap, mschapv2, sshkey, sshcer</entry>
+                <entry>TACACS+: ascii, pap, chap, mschap, mschapv2, sshkey, sshcer, RADIUS: pap, chap, ms-chap, authorization, eap-tls, eap-md5, mab-eap, call-check, dacl</entry>
               </row>
               <row>
                 <entry>
@@ -6127,7 +6135,7 @@ radius.dictionary cisco 9 {
     </section>
     <section>
       <title>RADIUS EAP-TLS</title>
-      <para><emphasis role="bold">tac_plus-ng</emphasis> can terminate EAP-TLS for RADIUS clients: the NAS forwards EAP-Message attributes in Access-Requests, the daemon runs the TLS handshake with the EAP peer, maps the peer certificate to a known user, and returns EAP-Success or EAP-Failure together with 802.1X keying material. EAP-TLS is the only supported EAP method; EAP-MD5, EAP-PEAP, and EAP-TTLS are not implemented, and EAP is never proxied or passed through to an external EAP server. This feature requires a build with OpenSSL support.</para>
+      <para><emphasis role="bold">tac_plus-ng</emphasis> can terminate EAP-TLS for RADIUS clients: the NAS forwards EAP-Message attributes in Access-Requests, the daemon runs the TLS handshake with the EAP peer, maps the peer certificate to a known user, and returns EAP-Success or EAP-Failure together with 802.1X keying material. EAP-TLS and EAP-MD5 are the only supported EAP methods; EAP-PEAP, and EAP-TTLS are not implemented, and EAP is never proxied or passed through to an external EAP server. This feature requires a build with OpenSSL support.</para>
       <para>A build configured with <literal>--with-ssl --without-crypto</literal> is accepted, but the MS-MPPE key attributes are compiled out: EAP-Success will not carry MS-MPPE-Recv-Key or MS-MPPE-Send-Key, so the NAS cannot derive 802.1X session keys. A warning is logged when an EAP realm is configured in such a build. That configuration is not recommended for EAP deployments.</para>
       <para>EAP is enabled per realm with an <literal>eap</literal> block; the block is accepted at top level (the default realm) and inside <literal>realm</literal> blocks. A realm inherits the EAP settings it does not set from its parent realm, with one exception: a realm with its own <literal>eap</literal> block does not inherit <literal>verify-client</literal> or <literal>eap-identity-source</literal>, and uses the defaults (<literal>verify-client = yes</literal>, <literal>eap-identity-source = cert-cn</literal>) unless its block sets them. A lab-only parent block therefore cannot weaken a child realm that has its own EAP configuration. A child realm disables EAP inherited from its parent with <literal>eap = no</literal>.</para>
 
@@ -6184,7 +6192,7 @@ server: EAP-Success</screen>
         max-sessions = 4096
     }</screen>
         <itemizedlist>
-          <listitem><para><literal>eap-method</literal>: <literal>tls</literal> is the only accepted value; other method names are a parse error.</para></listitem>
+          <listitem><para><literal>eap-method</literal>: accepted values are <literal>tls</literal>, <literal>md5</literal> and <literal>none</literal>. Multiple values can be set by using a comma as separator (e.g.: <literal>tls,md5</literal>), and the first one will then be the preferred EAP protocol. <literal>none</literal> clears the methods that come before it in the list. Without an enabled method, the daemon logs a warning and EAP is off in that realm. EAP-MD5 checks the response against the clear-text <literal>password chap</literal> of the user. For a user that only the MAVIS back-end knows, set <literal>chap backend = mavis</literal>: the back-end then checks the response. Default is <literal>tls</literal>. A child realm without <literal>eap-method</literal> uses the methods of its parent, also when it has an <literal>eap</literal> block of its own.</para></listitem>
           <listitem><para><literal>cert-file</literal>: the EAP-TLS server certificate chain (PEM), required. <literal>key-file</literal> defaults to the same path when it is not set.</para></listitem>
           <listitem><para><literal>ca-file</literal>: the CA bundle used to verify the peer certificate, required when <literal>verify-client = yes</literal>.</para></listitem>
           <listitem><para><literal>passphrase</literal>: optional passphrase for an encrypted private key.</para></listitem>
@@ -6193,9 +6201,10 @@ server: EAP-Success</screen>
           <listitem><para><literal>timeout</literal>: seconds of inactivity before an EAP session/State entry expires; 60 by default and refreshed on every valid packet that advances the conversation. A cached retransmission does not extend it. The value must be at least 1 second; the usual <literal>s</literal>, <literal>m</literal>, <literal>h</literal>, and <literal>d</literal> suffixes are accepted. Explicit zero or negative values are parse errors.</para></listitem>
           <listitem><para><literal>max-message</literal>: hard cap for EAP-TLS data in bytes, including fragmented reassembly and unfragmented messages; 65535 by default. The valid range is 4 through 65535, because the EAP Length field is 16-bit and the code needs room for the EAP-TLS header; explicit values outside that range are parse errors.</para></listitem>
           <listitem><para><literal>max-sessions</literal>: maximum number of concurrent EAP sessions per realm and per worker, 4096 by default. When the cap is reached, a session that has expired is evicted; if every session is still active, an initial request that does not match an existing session fails closed with EAP-Failure instead of evicting an active conversation, and a retransmitted initial request is answered from its existing session without consuming another slot (RFC 5080 2.2.2). The cap is not per client: one NAS, or the supplicants behind it, can occupy every slot, and an abandoned conversation keeps its slot until <literal>timeout</literal> expires, so other NASes of the same realm on the same worker get EAP-Failure until a slot is freed. Must be positive; explicit zero or negative values are parse errors.</para></listitem>
+          <listitem><para><literal>mab-eap</literal>: <literal>no</literal> by default. Enabling it with <literal>yes</literal> to support MAB via EAP-MD5 requires the <literal>md5</literal> EAP method to be enabled via <literal>eap-method</literal>.</para></listitem>
         </itemizedlist>
         <para>The default limits are sized for large deployments. Each EAP session can grow its reassembly buffers up to <literal>max-message</literal> bytes (65535, roughly 64 KiB), so <literal>max-sessions = 4096</literal> with <literal>max-message = 65535</literal> allows roughly 4096 x 64 KiB, about 256 MiB per worker, plus per-session and TLS overhead. The limits apply per realm and per worker. Lower <literal>max-sessions</literal> and/or <literal>max-message</literal> for memory-constrained deployments.</para>
-        <para><literal>eap = no</literal> is also accepted as a realm-level directive so a child realm can disable EAP inherited from its parent.</para>
+        <para><literal>eap = no</literal> is also accepted as a realm-level directive so a child realm can disable EAP inherited from its parent. A child realm of that realm can enable EAP again with <literal>eap = yes</literal>.</para>
       </section>
 
       <section>

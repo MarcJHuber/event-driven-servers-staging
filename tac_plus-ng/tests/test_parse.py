@@ -43,6 +43,7 @@ import glob
 import os
 import pty
 import re
+import shutil
 import resource
 import select
 import subprocess
@@ -50,7 +51,7 @@ import sys
 import tempfile
 import unittest
 
-from tactest import DaemonTestCase, config, features
+from tactest import DaemonTestCase, config, features, tls
 from tactest.daemon import binary, parse_only, sanitizer_env, sanitizers
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
@@ -101,6 +102,7 @@ NEEDS_OPENSSL = {
     "sample/tac_plus-ng-radsec.cfg": "but got 'tls'",
     "sample/tls-fingerprint-demo/tac_plus-ng-fingerprint.cfg": "but got 'tls'",
     "sample/tac_plus-ng-eap.cfg": "but got 'eap'",
+    "sample/tac_plus-ng-eap-md5.cfg": "but got 'eap'",
 }
 
 # These exercise the realm eap block, which only exists in OpenSSL builds.
@@ -113,7 +115,34 @@ NEEDS_OPENSSL_CONFIGS = (
     "bad-eap-identity-source.cfg", "bad-eap-identity-verify.cfg",
     "bad-eap-timeout.cfg", "bad-eap-max-message-low.cfg",
     "bad-eap-max-message-high.cfg", "bad-eap-max-sessions.cfg",
+    "bad-eap-cert-file.cfg",
 )
+
+# bad config: text its error output must contain, or a tuple of texts that it must all contain
+BAD_CONFIG_ERRORS = {
+    "bad-cron-day-name.cfg": "Unrecognized 'cron' style time specification '* * * * Xyz'",
+    "bad-cron-day-of-month-32.cfg": "Unrecognized 'cron' style time specification '* * 32 * *'",
+    "bad-cron-day-of-week-8.cfg": "Unrecognized 'cron' style time specification '* * * * 8'",
+    "bad-cron-hour-24.cfg": "Unrecognized 'cron' style time specification '* 24 * * *'",
+    "bad-cron-minute-60.cfg": "Unrecognized 'cron' style time specification '60 * * * *'",
+    "bad-cron-month-13.cfg": "Unrecognized 'cron' style time specification '* * * 13 *'",
+    "bad-cron-month-name.cfg": "Unrecognized 'cron' style time specification '* * * Foo *'",
+    "bad-cron-month-zero.cfg": "Unrecognized 'cron' style time specification '* * * 0 *'",
+    "bad-eap-cert-file.cfg": ("EAP TLS configuration failed", "No such file or directory",
+                              "realm default: EAP TLS initialization failed"),
+    "bad-eap-identity-source.cfg": "Expected cert-cn, cert-san, or eap-identity",
+    "bad-eap-identity-verify.cfg": "eap-identity-source = eap-identity requires verify-client = no",
+    "bad-eap-max-message-high.cfg": "EAP max-message must be between 4 and 65535",
+    "bad-eap-max-message-low.cfg": "EAP max-message must be between 4 and 65535",
+    "bad-eap-max-sessions.cfg": "EAP max-sessions must be positive",
+    "bad-eap-method.cfg": "Expected ',', 'md5', 'none' or 'tls', but got 'teap'",
+    "bad-eap-timeout.cfg": "EAP timeout must be at least 1 second",
+    "bad-eap-verify-client.cfg": "EAP verify-client = no requires eap-identity-source = eap-identity",
+    "bad-prefix-length-empty.cfg": "Expected an IP address or network in CIDR notation, but got '10.0.0.0/'.",
+    "bad-prefix-length-text.cfg": "Expected an IP address or network in CIDR notation, but got '10.0.0.0/8 x'.",
+    "bad-unclosed-block.cfg": "but got 'ruleset'",
+    "bad-unknown-keyword.cfg": "but got 'pasword'",
+}
 
 # without TLS PSK this stops at "tls psk = yes"; the list of keywords names no 'psk' then
 NEEDS_PSK = ("sample/tac_plus-ng-tls.cfg",)
@@ -153,6 +182,8 @@ def sanitizer_findings(out):
 class Samples(unittest.TestCase):
     def test_samples_parse(self):
         for name in samples():
+            if name in NEEDS_OPENSSL and "openssl" not in features():
+                continue
             if name in SAMPLE_EXCLUDED:
                 continue
             with self.subTest(sample=name):
@@ -1376,29 +1407,56 @@ class TokenAfterAnInclude(RealmBody):
 
 
 class OwnConfigs(unittest.TestCase):
+    def own_config(self, path, tmp, with_ca):
+        """The file for -P: for a config that names $tmp, a copy in tmp; with_ca puts the files of a test CA in tmp/ca."""
+        name = os.path.basename(path)
+        if name in NEEDS_OPENSSL_CONFIGS and "openssl" not in features():
+            self.skipTest("needs an OpenSSL build")
+        with open(path) as f:
+            text = f.read()
+        if "$tmp" not in text:
+            return path
+        ca_dir = os.path.join(tmp, "ca")
+        if with_ca and not os.path.isdir(ca_dir):
+            if not tls.openssl_available():
+                self.skipTest("no openssl command to make certificates")
+            ca = tls.CA("parse-own-configs-ca")
+            try:
+                os.mkdir(ca_dir)
+                shutil.copy(ca.server[0], os.path.join(ca_dir, "server-chain.pem"))
+                shutil.copy(ca.server[1], os.path.join(ca_dir, "server.key"))
+                shutil.copy(ca.cert, os.path.join(ca_dir, "root.crt"))
+            finally:
+                ca.remove()
+        copy = os.path.join(tmp, name)
+        with open(copy, "w") as f:
+            f.write(text.replace("$tmp", tmp))
+        return copy
+
     def test_good_configs_parse(self):
         good = sorted(glob.glob(os.path.join(CONFIGS, "good-*.cfg")))
         self.assertTrue(good)
-        for path in good:
-            name = os.path.basename(path)
-            with self.subTest(config=name):
-                if name in NEEDS_OPENSSL_CONFIGS and "openssl" not in features():
-                    self.skipTest("needs an OpenSSL build")
-                code, out = check(path)
-                self.assertEqual(code, 0, out)
+        with tempfile.TemporaryDirectory() as tmp:
+            for path in good:
+                with self.subTest(config=os.path.basename(path)):
+                    code, out = check(self.own_config(path, tmp, with_ca=True))
+                    self.assertEqual(code, 0, out)
 
     def test_bad_configs_are_rejected(self):
         bad = sorted(glob.glob(os.path.join(CONFIGS, "bad-*.cfg")))
-        self.assertTrue(bad)
-        for path in bad:
-            name = os.path.basename(path)
-            with self.subTest(config=name):
-                if name in NEEDS_OPENSSL_CONFIGS and "openssl" not in features():
-                    self.skipTest("needs an OpenSSL build")
-                code, out = check(path)
-                self.assertGreater(code, 0, out)
-                self.assertEqual(sanitizer_findings(out), [], out)
-                self.assertIn(name, out, "the error doesn't name the file")
+        self.assertEqual(sorted(os.path.basename(p) for p in bad), sorted(BAD_CONFIG_ERRORS))
+        with tempfile.TemporaryDirectory() as tmp:
+            for path in bad:
+                name = os.path.basename(path)
+                with self.subTest(config=name):
+                    # without the CA files: each bad config must fail before it loads them, or on a missing file
+                    code, out = check(self.own_config(path, tmp, with_ca=False))
+                    self.assertGreater(code, 0, out)
+                    self.assertEqual(sanitizer_findings(out), [], out)
+                    self.assertIn(name, out, "the error doesn't name the file")
+                    texts = BAD_CONFIG_ERRORS[name]
+                    for text in (texts,) if isinstance(texts, str) else texts:
+                        self.assertIn(text, out)
 
     def test_harness_base_config_parses(self):
         with tempfile.TemporaryDirectory() as tmp:
