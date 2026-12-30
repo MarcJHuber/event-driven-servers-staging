@@ -105,7 +105,8 @@ void h_mff(struct context *ctx, char *arg)
 			    failed = 1;
 			fstat(fn, &st);
 			close(fn);
-		    }
+		    } else if (st.st_uid == ctx->uid)	// st: the target, from pickyat()
+			failed = 1;
 		} else
 		    fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW);
 

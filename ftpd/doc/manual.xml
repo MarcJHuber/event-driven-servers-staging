@@ -273,9 +273,11 @@ STAT, STOR, STOU, SYST, TYPE, USER, XCUP, XCWD, XMKD, XPWD, XRMD
       cannot set the ids of the owner, the command fails (550). A process that
       cannot set ids accepts only upload directories with its own user id
       and group id.</para>
-      <para><literal>MFF</literal> changes <literal>UNIX.group</literal> with
-      the ids of the session. If the change of <literal>UNIX.group</literal>
-      or <literal>UNIX.mode</literal> fails, the reply is 550.</para>
+      <para><literal>MFF</literal> changes <literal>UNIX.group</literal> and
+      <literal>UNIX.mode</literal> only on a file of the session user. It
+      changes <literal>UNIX.group</literal> with the ids of the session. The
+      reply is 550 if the process cannot open such a file (for example, a
+      file with the mode 0200), or if the change fails.</para>
     </section>
     <section>
       <title>Event mechanism selection</title>
