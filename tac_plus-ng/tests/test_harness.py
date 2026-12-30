@@ -374,12 +374,13 @@ class Harness(DaemonTestCase):
         """A MAVIS child starts a chain: each process forks and exits at once. stop() ends the chain.
 
         A process of the chain lives for one fork, so a look at /proc rarely sees it, and a kill by PID after a look
-        comes too late. Each process adds a byte to a file; the chain ends by itself after 20 s if stop() misses it.
+        comes too late. Each process adds a byte to a file; the chain ends by itself after 300 s if stop() misses it.
+        After stop(), no process of the session of the MAVIS child may be left, also not a stopped one.
         """
         count = self.scratch_file("chain.count", "")
         script = self.scratch_file("chain.py", textwrap.dedent("""\
             import os, sys, time
-            end = time.monotonic() + 20
+            end = time.monotonic() + 300
             if os.fork() == 0:
                 fd = os.open(%r, os.O_WRONLY | os.O_APPEND)
                 while time.monotonic() < end:
@@ -393,10 +394,15 @@ class Harness(DaemonTestCase):
                        "\t\tchilds min = 1\n\t\tchilds max = 1\n\t}\n"
                        % tuple(p.replace("$", "$$") for p in (sys.executable, sys.executable, script)))
         self.assertTrue(poll(lambda: os.path.getsize(count) > 100, 10), "the chain did not start")
+        (child,) = [pid for pid in d.descendants() if (proc_stat(pid) or ("X", 0))[1] in d.workers()]
+        session = proc_stat(child)[3]
         self.assertEqual(d.stop(remove=False), [])
         size = os.path.getsize(count)
         time.sleep(1)
         self.assertEqual(os.path.getsize(count), size, "the chain survived stop()")
+        left = [pid for pid, (state, _, _, sid) in daemon.all_processes().items()
+                if sid == session and state not in ("Z", "X")]
+        self.assertEqual(left, [], "processes of the session of the MAVIS child after stop()")
 
     def test_harness_reload_waits_for_new_generation(self):
         d = self.start()
