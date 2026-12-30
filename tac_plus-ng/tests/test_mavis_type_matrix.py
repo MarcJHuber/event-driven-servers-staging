@@ -77,6 +77,7 @@ UNKNOWN = "nosuchuser"
 BAD_NAME = ",&."
 PASSWD_PL = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_passwd.pl")
 OPIE_PL = os.path.join(prefix(), "lib", "mavis", "mavis_tacplus_opie.pl")
+OPIE_RESPONSE = "opieresponse"
 PAM_SERVICE = "tactest-matrix"
 # the password check of the PAM service: pam_exec writes the password and a NUL byte to stdin
 PAM_CHECK = "#!/bin/sh\n[ \"$(tr -d '\\000')\" = {password} ]\n"
@@ -169,13 +170,14 @@ def passwd_module(case, script):
 
 
 def opie_module(case, script):
-    """The Authen::OPIE module is a fake: opie_verify() refuses every response, so only the system password counts."""
+    """The Authen::OPIE module is a fake: opie_verify() accepts only OPIE_RESPONSE as the one-time password."""
     lib = os.path.join(os.path.dirname(case.scratch_file("opie-fake", "")), "perl5")
     os.makedirs(os.path.join(lib, "Authen"), exist_ok=True)
     # replaced, not rewritten: a back-end of an earlier daemon of the test can still be loading it
     case.scratch_file(os.path.join("perl5", "Authen", "OPIE.pm"),
                       "package Authen::OPIE;\nuse Exporter 'import';\nour @EXPORT_OK = qw(opie_challenge opie_verify);\n"
-                      "sub opie_challenge { 'otp-md5 99 fake' }\nsub opie_verify { 1 }\n1;\n")
+                      "sub opie_challenge { 'otp-md5 99 fake' }\n"
+                      f"sub opie_verify {{ $_[1] eq '{OPIE_RESPONSE}' ? 0 : 1 }}\n1;\n")
     return (f'\tmavis module = external {{\n\t\tsetenv PERL5LIB = "{lib}"\n'
             f'{script}\t\texec = "{test_ldapmavis.PERL}" "perl" "{OPIE_PL}"\n\t}}\n')
 
@@ -284,9 +286,9 @@ BACKENDS = (
     Backend("mavis_tacplus_passwd.pl", passwd_module, AUTH_CHPW, INFO_CHAL,
             denied="Permission denied.", unknown_result="NFD", bad_name_result="NFD",
             problem=system_user_problem),
-    Backend("mavis_tacplus_opie.pl", opie_module, AUTH_CHPW, INFO_CHAL,
-            denied="Permission denied.", unknown_result="NFD", bad_name_result="NFD",
-            problem=system_user_problem),
+    # it refuses a password change only after the right password
+    Backend("mavis_tacplus_opie.pl", opie_module, frozenset({"AUTH"}), INFO_CHAL, refuses={"CHPW": "Not implemented."},
+            password=OPIE_RESPONSE, unknown_result="NFD", bad_name_result="NFD", problem=system_user_problem),
     Backend("mavis_tacplus_shadow.pl", shadow_module, AUTH_CHPW, NONE, user="carol", password="carolpw",
             problem=shadow_problem),
     Backend("pammavis-mt", PAM_MT[0], AUTH_CHPW, INFO, user="root", password="pampw",
