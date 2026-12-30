@@ -55,7 +55,7 @@ import unittest
 from unittest import mock
 
 from tactest import (GROUP_DB, LINUX, PARSE_ERROR_FIRST_LINE, SOURCE, DaemonTestCase, Stub, Syslog, concurrently, config,
-                     cpu_bound_connection, cpu_seconds, crypto, detect, features, needs_loopback_net, needs_syslog, prefix,
+                     cpu_bound_connection, cpu_seconds, crypto, features, needs_loopback_net, needs_syslog, prefix,
                      run_in_namespace, run_in_pid_namespace, run_with_group_db, syslog_outside, tacacs)
 from tactest.daemon import DaemonError, alive as daemon_alive, parse_only, sanitizer_env, sanitizers, scratch_dir
 from test_radius import DICTIONARY, NAS, SECRET
@@ -11262,17 +11262,13 @@ class Children(DaemonTestCase):
         stub.set(users={"alice": {"password": "pw"}}, **state)
         return d, stub
 
-    def forget_children(self, d):
-        """The test killed MAVIS children on purpose: take the process set anew, keep the rest of the checks."""
-        d.baseline = detect.Baseline(d, since=d.baseline)
-
     def test_child_exits_on_the_second_request(self):
         """The request a dying child took is sent to a new child."""
         d, stub = self.daemon_and_stub(exit=2)
         for _ in range(3):
             with d.connect() as c:
                 self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
-        self.forget_children(d)
+        d.baseline.forget_mavis_children()     # the children exit on purpose
         children = [(e["n"], e["result"]) for e in stub.requests()]
         self.assertEqual(children, [(1, "ACK"), (2, "exit"), (1, "ACK"), (2, "exit"), (1, "ACK")])
         self.assertEqual(len({e["pid"] for e in stub.requests()}), 3)
@@ -11299,7 +11295,7 @@ class Children(DaemonTestCase):
         while daemon_alive(child) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertFalse(daemon_alive(child), "the child didn't quit")
-        self.forget_children(d)
+        d.baseline.forget_mavis_children()     # the children exit on purpose
         before = cpu_seconds(worker)
         time.sleep(2)
         self.assertLess(cpu_seconds(worker) - before, 0.5)
