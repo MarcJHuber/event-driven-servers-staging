@@ -224,6 +224,9 @@ def sanitizer_env(tmp=None, suppressions=SUPPRESSIONS):
     if tmp:
         asan.append("log_path=" + _quote(os.path.join(tmp, "asan")))
         ubsan.append("log_path=" + _quote(os.path.join(tmp, "ubsan")))
+    else:
+        asan.append("log_path=stderr")
+        ubsan.append("log_path=stderr")
     env["ASAN_OPTIONS"] = ":".join(asan)
     env["UBSAN_OPTIONS"] = ":".join(ubsan)
     return env

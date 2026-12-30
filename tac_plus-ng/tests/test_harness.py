@@ -2102,6 +2102,34 @@ class RunTestsCollection:
         return [line for line in proc.stdout.splitlines() if "::" in line]
 
 
+
+class SanitizerEnv(unittest.TestCase):
+    """sanitizer_env() without tmp sends the reports to stderr, also when the environment sets log_path."""
+
+    def env(self, tmp):
+        asan, ubsan = (daemon._quote(os.path.join(tmp, name)) for name in ("asan", "ubsan"))
+        with mock.patch.dict(os.environ, ASAN_OPTIONS="verbosity=1:log_path=" + asan, UBSAN_OPTIONS="log_path=" + ubsan):
+            return daemon.sanitizer_env()
+
+    def test_last_log_path_is_stderr(self):
+        """The sanitizer runtimes use the last value of an option."""
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TACTEST_WORKDIR")) as tmp:
+            env = self.env(tmp)
+        for name in ("ASAN_OPTIONS", "UBSAN_OPTIONS"):
+            with self.subTest(name):
+                self.assertEqual(re.findall(r"(?:^|:)log_path=([^:]*)", env[name])[-1], "stderr", env[name])
+
+    @unittest.skipUnless("address" in sanitizers("tac_plus-ng"), "a build without AddressSanitizer")
+    def test_output_goes_to_stderr(self):
+        """With verbosity=1, AddressSanitizer writes lines that start with ==<pid>== to its log."""
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TACTEST_WORKDIR")) as tmp:
+            p = subprocess.run([daemon.binary(), "-v"], env=self.env(tmp), stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, timeout=60, check=False)
+            files = os.listdir(tmp)
+        self.assertEqual(files, [])
+        self.assertRegex(p.stderr.decode(errors="replace"), r"(?m)^==\d+==")
+
+
 class ShardCollection(RunTestsCollection, unittest.TestCase):
     """run-tests --shard K/N (conftest.py): the shards of a selection hold each test once."""
 
