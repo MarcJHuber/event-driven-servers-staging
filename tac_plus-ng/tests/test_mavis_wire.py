@@ -209,7 +209,8 @@ class MalformedAnswer(DaemonTestCase):
         d = self.start("external", "plain", "nul", options="\n\t\tscript in { set $$RESULT = ERR }")
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
-        r = d.connect(source="127.0.10.1").author("alice", ["service=shell", "cmd="], authen_method=5)
+        with d.connect(source="127.0.10.1") as c:
+            r = c.author("alice", ["service=shell", "cmd="], authen_method=5)
         self.assertEqual(r.status_name, "FAIL")
 
     def stale_serial(self, module, mode, options="", check=True):

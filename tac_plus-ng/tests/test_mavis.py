@@ -6837,7 +6837,8 @@ class MalformedListOfANonAckAnswer(DaemonTestCase):
                 with d.connect() as c:
                     self.assertEqual(c.ascii_login("alice", "pw").status_name, "ERROR")
                 # only the result of the answer applies: an authorization reply starts with the user response
-                r = d.connect().author("alice", ["service=shell", "cmd="])
+                with d.connect() as c:
+                    r = c.author("alice", ["service=shell", "cmd="])
                 self.assertEqual(r.status_name, "ERROR", r)
                 self.assertNotIn("from the answer", r.server_msg)
 
@@ -6863,7 +6864,8 @@ class MalformedListOfANonAckAnswer(DaemonTestCase):
         d = self.start_daemon(module + FAIL_CLOSED_POLICY)
         stub = Stub(d)
         stub.set(users={"bob": {"password": "pw", "non_ack": self.MALFORMED[0]}}, result={"bob": "ERROR"})
-        r = d.connect(source="127.0.10.1").author("bob", ["service=shell", "cmd="], authen_method=5)
+        with d.connect(source="127.0.10.1") as c:
+            r = c.author("bob", ["service=shell", "cmd="], authen_method=5)
         self.assertEqual(r.status_name, "FAIL")
         self.assertEqual([e["result"] for e in stub.requests()], ["ERROR"])
 
@@ -6928,7 +6930,8 @@ class LibmavisRefusesAMalformedList(DaemonTestCase):
                 with d.connect() as c:
                     self.assertEqual(c.ascii_login("alice", "pw").status_name, "ERROR")
                 # an authorization reply starts with the user response
-                r = d.connect().author("alice", ["service=shell", "cmd="])
+                with d.connect() as c:
+                    r = c.author("alice", ["service=shell", "cmd="])
                 self.assertEqual(r.status_name, "ERROR", r)
                 self.assertNotIn("from the answer", r.server_msg)
 
@@ -6961,12 +6964,15 @@ class LibmavisRefusesAMalformedList(DaemonTestCase):
                                       + FAIL_CLOSED_POLICY)
                 stub = Stub(d)
                 # it applies to a user that the backend does not know
-                self.assertEqual(d.connect(source="127.0.10.1").author("nobody", ["service=shell", "cmd="],
-                                                                      authen_method=5).status_name, "PASS_ADD")
+                with d.connect(source="127.0.10.1") as c:
+                    r = c.author("nobody", ["service=shell", "cmd="], authen_method=5)
+                self.assertEqual(r.status_name, "PASS_ADD")
                 for attributes in self.MALFORMED:
                     stub.set(users={"bob": dict(password="pw", **attributes)})
-                    self.assertEqual(d.connect().ascii_login("bob", "pw").status_name, "FAIL")
-                    r = d.connect(source="127.0.10.1").author("bob", ["service=shell", "cmd="], authen_method=5)
+                    with d.connect() as c:
+                        self.assertEqual(c.ascii_login("bob", "pw").status_name, "FAIL")
+                    with d.connect(source="127.0.10.1") as c:
+                        r = c.author("bob", ["service=shell", "cmd="], authen_method=5)
                     self.assertEqual(r.status_name, "FAIL", attributes)
                 self.assertEqual([f for _, _, files in os.walk(cache) for f in files], [])
 
@@ -7155,7 +7161,8 @@ class PasswordChange(DaemonTestCase):
                 d = self.start_daemon(Stub.module(childs=(1, 1)) + backend + PERMIT)
                 stub = Stub(d)
                 stub.set(users={"alice": user}, result={"alice:CHAL": result})
-                r = d.connect().ascii_login("alice", "pw")
+                with d.connect() as c:
+                    r = c.ascii_login("alice", "pw")
                 self.assertEqual(r.status_name, status, r)
                 self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], requests)
 

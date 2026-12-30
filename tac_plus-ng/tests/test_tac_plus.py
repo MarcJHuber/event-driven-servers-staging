@@ -809,8 +809,8 @@ class RefusedAnswerOnTrustingHost(TacPlusTestCase):
 
     def author(self, d, user):
         # authen_method LOCAL (5): the device authenticated the user itself
-        r = d.connect().author(user, ["service=shell", "cmd="], authen_method=5)
-        return r.status_name
+        with d.connect() as c:
+            return c.author(user, ["service=shell", "cmd="], authen_method=5).status_name
 
     def test_groups_filter(self):
         """av_list_refuse(): the FAIL answer keeps the malformed TACMEMBER."""
