@@ -5994,6 +5994,33 @@ class TlsSetupError(TlsTestCase):
         self.assertEqual(code, 78, out)
         self.assertIn(self.MISSING_KEY, out)
 
+    def test_parse_only_does_not_print_a_file_name_with_a_uri(self):
+        """A file name that holds "pkcs11:" prints as "pkcs11:...", as a "pkcs11:" URI does in a build without PKCS#11.
+
+        Before OpenSSL 3, ssl_init() gives a "pkcs11:" URI to the file functions, and their messages use tls_location().
+        """
+        secret = self.ca.path("pkcs11:pin-value=SECRETPIN")
+        missing = os.path.join(secret, "missing.pem")
+        for directive, name in (("key", "tls key-file"), ("cert", "tls cert-file"), ("ca", "tls ca-file"),
+                                ("chain", "tls cert-chain")):
+            with self.subTest(directive=directive):
+                kw = dict(cert=self.ca.server[0], key=self.ca.server[1])
+                kw[directive] = missing
+                code, out = parse_realm(self.ca, tls_realm(**kw))
+                self.assertEqual(code, 78, out)
+                self.assertIn('realm default: %s "pkcs11:..."' % name, out)
+                self.assertNotIn("SECRETPIN", out)
+        os.makedirs(secret, exist_ok=True)
+        other = self.ca.issue("other-key", "/CN=other.tactest")
+        cert, key = shutil.copy(self.ca.server[0], secret), shutil.copy(other[1], secret)
+        for kw, text in ((dict(cert=cert, key=key), 'tls cert-file "pkcs11:..." and tls key-file "pkcs11:..."'),
+                         (dict(cert=cert, key=other[1]), 'tls cert-file "pkcs11:..." and tls key-file "%s"' % other[1])):
+            with self.subTest(**kw):
+                code, out = parse_realm(self.ca, tls_realm(**kw))
+                self.assertEqual(code, 78, out)
+                self.assertIn("realm default: %s: SSL_CTX_check_private_key: " % text, out)
+                self.assertNotIn("SECRETPIN", out)
+
     def test_parse_only_names_the_certificate_file_that_holds_the_key(self):
         """Without "tls key-file", the key comes from "tls cert-file"; the message named "tls key-file"."""
         code, out = parse_realm(self.ca, tls_realm(cert="/nonexistent/server.pem"))
