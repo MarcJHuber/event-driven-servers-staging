@@ -110,7 +110,7 @@ token.o: $(BASE)/build/$(OS)$(GITBRANCH_EXT)/mavis/token.c $(BASE)/build/$(OS)$(
 	$(CC) $(CPPFLAGS) $(BUILD_CPPFLAGS) $(CFLAGS_PIE) $(CFLAGS) -c -o $@ $<
 
 LIBMAVISOBJS	+= libmavis.o log.o debug.o blowfish.o radix.o
-LIBMAVISOBJS	+= net.o scm.o groups.o rbtree.o crc32.o tokenize.o base64.o
+LIBMAVISOBJS	+= net.o scm.o groups.o syscred.o rbtree.o crc32.o tokenize.o base64.o
 LIBMAVISOBJS	+= memops.o ostype.o io_sched.o mavis_parse.o token.o
 LIBMAVISOBJS	+= setproctitle.o mymd5.o mymd4.o io_child.o set_proctitle.o
 LIBMAVISOBJS	+= spawnd_accepted.o spawnd_conf.o spawnd_main.o
@@ -127,6 +127,7 @@ endif
 
 $(LIBMAVISOBJS): mavis.h
 ids.o libmavis_asciiftp.o libmavis_pam.o libmavis_system.o libmavis_tacauth_limit.o libmavis_tacinfo_cache.o libmavis_tee.o: ids.h
+syscred.o pammavis.o pammavis-mt.o libmavis_pam.o: syscred.h
 
 mavis_parse.o set_proctitle.o spawnd_accepted.o spawnd_conf.o spawnd_main.o spawnd_scm_spawn.o spawnd_signals.o: spawnd_headers.h
 

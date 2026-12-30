@@ -28,7 +28,6 @@
 #else
 #include <pam/pam_appl.h>
 #endif
-#include "groups.h"
 #include "ids.h"
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
@@ -39,6 +38,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 	char *service;
 
 #include "mavis.h"
+#include "syscred.h"
 
 struct appdata {
     char *user;
@@ -73,7 +73,14 @@ static int pam_conv(int num_msg, PAM_CONV_ARG2_TYPE ** msg, struct pam_response 
     return PAM_SUCCESS;
 }
 
-static int check_auth(mavis_ctx * mcx, char *user, char *pass)
+static char *pam_user_copy(pam_handle_t *ph)
+{
+    const void *item = NULL;
+    return pam_get_item(ph, PAM_USER, (void *) &item) == PAM_SUCCESS && item ? Xstrdup((char *) item) : NULL;
+}
+
+// pam_user: copies of PAM_USER after each step (a PAM module can change it)
+static int check_auth(mavis_ctx * mcx, char *user, char *pass, struct syscred_pam *pam_user)
 {
     struct pam_conv pc = { 0 };
     struct appdata ad;
@@ -91,10 +98,13 @@ static int check_auth(mavis_ctx * mcx, char *user, char *pass)
 	return 0;
 
     res = pam_authenticate(ph, PAM_SILENT);
+    pam_user->name[pam_user->steps++] = pam_user_copy(ph);
 
     /* check whether user account is to be considered healthy */
-    if (res == PAM_SUCCESS)
+    if (res == PAM_SUCCESS) {
 	res = pam_acct_mgmt(ph, PAM_SILENT);
+	pam_user->name[pam_user->steps++] = pam_user_copy(ph);
+    }
 
     pam_end(ph, res);
 
@@ -160,8 +170,10 @@ static void mavis_drop_in(mavis_ctx * mcx)
 #define HAVE_mavis_send_in
 static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 {
-    struct passwd *pw;
+    struct syscred c;
+    enum syscred_status status;
     char *t, *u, *p, *m;
+    struct syscred_pam pam_user = { 0 };
     struct mavis_ids ids;
     int res;
 
@@ -177,57 +189,70 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
     if (m && !strcmp(m, AV_V_BOOL_TRUE))
 	return MAVIS_DOWN;
 
-    if (!(pw = getpwnam(u)))
-	return MAVIS_DOWN;
+    // a copy: a PAM module that calls getpwnam() does not change it
+    if ((status = syscred_passwd(u, &c)) != SYSCRED_OK)
+	return syscred_refuse(*ac, &c, status);
 
-    if (!pw->pw_dir) {
+    if (!c.pw.pw_dir) {
+	syscred_free(&c);
+	syscred_unset(*ac);
 	av_set(*ac, AV_A_COMMENT, "home dir not set");
 	av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
 	return MAVIS_FINAL;
     }
 
     if (mavis_ids_switch(0, getegid(), &ids)) {
+	syscred_free(&c);
 	av_set(*ac, AV_A_COMMENT, "can't change the effective user id");
 	av_set(*ac, AV_A_RESULT, AV_V_RESULT_ERROR);
 	return MAVIS_DOWN;
     }
-    res = check_auth(mcx, u, p);
+    res = check_auth(mcx, u, p, &pam_user);
     mavis_ids_restore(&ids);
 
     /* The PAM routines may have spoiled our logging identity. */
     logopen();
 
-    if (res) {
-	char buf[1024];
-
-	if (!groups_getlist(pw->pw_name, pw->pw_gid, buf, sizeof(buf))) {
-	    av_unset(*ac, AV_A_GIDS);
-	    av_set(*ac, AV_A_COMMENT, GROUPS_INCOMPLETE);
-	    av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
-	    return MAVIS_FINAL;
-	}
-	av_set(*ac, AV_A_DBPASSWORD, p);
-
-	av_setf(*ac, AV_A_UID, "%lu", (u_long) pw->pw_uid);
-	av_setf(*ac, AV_A_GID, "%lu", (u_long) pw->pw_gid);
-	av_set(*ac, AV_A_GIDS, buf);
-	if (pw->pw_shell)
-	    av_set(*ac, AV_A_SHELL, pw->pw_shell);
-
-	if (mcx->ftp_chroot) {
-	    t = strstr(pw->pw_dir, "/./");
-	    if (t) {
-		*t = 0;
-		av_set(*ac, AV_A_HOME, t + 2);
-	    } else
-		av_set(*ac, AV_A_HOME, "/");
-	    av_set(*ac, AV_A_ROOT, pw->pw_dir);
-	} else {
-	    av_set(*ac, AV_A_HOME, pw->pw_dir);
-	    av_set(*ac, AV_A_ROOT, "/");
-	}
-    } else
+    if (!res) {
+	syscred_pam_free(&pam_user);
+	syscred_free(&c);
+	syscred_unset(*ac);
 	av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+	return MAVIS_FINAL;
+    }
+
+    // the entry of the user that PAM accepted, and its groups
+    status = syscred_recheck(u, &c);
+    if (status == SYSCRED_OK)
+	status = syscred_pam_user(&pam_user, u, &c);
+    syscred_pam_free(&pam_user);
+    if (status == SYSCRED_OK && !c.pw.pw_dir) {
+	status = SYSCRED_FAIL;
+	c.comment = "home dir not set";
+    }
+    if (status == SYSCRED_OK)
+	status = syscred_groups(&c, 1024);
+    if (status != SYSCRED_OK) {
+	int result = syscred_refuse(*ac, &c, status);
+	syscred_free(&c);
+	return result;
+    }
+
+    syscred_accept(*ac, &c);	// no RESULT: the auth module compares DBPASSWORD
+    av_set(*ac, AV_A_DBPASSWORD, p);
+    if (mcx->ftp_chroot) {
+	t = strstr(c.pw.pw_dir, "/./");
+	if (t) {
+	    *t = 0;
+	    av_set(*ac, AV_A_HOME, t + 2);
+	} else
+	    av_set(*ac, AV_A_HOME, "/");
+	av_set(*ac, AV_A_ROOT, c.pw.pw_dir);
+    } else {
+	av_set(*ac, AV_A_HOME, c.pw.pw_dir);
+	av_set(*ac, AV_A_ROOT, "/");
+    }
+    syscred_free(&c);
     return MAVIS_FINAL;
 }
 
