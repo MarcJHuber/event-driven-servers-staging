@@ -40,9 +40,10 @@ MAB is a RADIUS Call-Check request for the MAC of an endpoint (a lookup):
 a back-end that answers it gives the endpoint profile, the other ones
 give it on with the result of the earlier module.
 
-HOST and DACL requests look up a device address or an ACL name. The C
-back-ends and mavis_tacplus-ng_ldap.pl give them on in the same branch
-as CHAL; the matrix does not send them.
+HOST and DACL requests look up a device address or an ACL name, as MAB
+does: a back-end that answers them gives the device profile or the ACL,
+the other ones give them on with the result of the earlier module, or
+with their "user not found" (unknown_result).
 
 The rows use the fixtures of test_ldapmavis, test_pammavis, test_radmavis
 and test_shadowmavis. A new back-end needs one more row.
@@ -66,7 +67,7 @@ import test_ldapmavis
 import test_pammavis
 import test_radmavis
 import test_shadowmavis
-from tactest import LOOPBACK_NET, SOURCE, DaemonTestCase, Stub, concurrently, features, prefix, system_user
+from tactest import LOOPBACK_NET, SOURCE, DaemonTestCase, Stub, concurrently, features, prefix, system_user, tacacs
 
 WRONG = "wrongpw"
 NEW = "Newpw123"
@@ -127,6 +128,7 @@ class Backend:
     bad_name_lookup_result: str | None = None
     expired: str | None = None
     unknown_result: str | None = None
+    host_key: str | None = None
     required: Callable[[], bool] = lambda: False
 
 
@@ -290,13 +292,14 @@ BACKENDS = (
     Backend("pammavis-mt", PAM_MT[0], AUTH_CHPW, INFO, user="root", password="pampw",
             problem=PAM_MT[1], required=PAM_MT[2]),
     Backend("pammavis", PAM[0], AUTH_CHPW, INFO, user="root", password="pampw", problem=PAM[1], required=PAM[2]),
-    Backend("mavis_tacplus-ng-demo-database.pl", demo_perl_module, frozenset({"AUTH"}), INFO | {"MAB"}, refuses=CHPW_REFUSED,
-            user="demo", password="demo", any_user=True, unknown_nak=True, problem=lambda: None),
+    Backend("mavis_tacplus-ng-demo-database.pl", demo_perl_module, frozenset({"AUTH"}), INFO | {"MAB", "HOST", "DACL"},
+            refuses=CHPW_REFUSED, user="demo", password="demo", any_user=True, unknown_nak=True, host_key="demo",
+            problem=lambda: None),
     Backend("mavis_tacplus_demo.py", demo_python_module("mavis_tacplus_demo.py"), frozenset({"AUTH"}), INFO,
             refuses=CHPW_REFUSED, user="demo", password="demo", gives_on={"AUTH": "NFD"}, problem=lambda: None),
     Backend("mavis_tacplus_demo_database.py", demo_python_module("mavis_tacplus_demo_database.py"), frozenset({"AUTH"}),
-            INFO, refuses=CHPW_REFUSED, user="demo", password="demo", gives_on={"AUTH": "NFD"}, any_user=True,
-            problem=lambda: None),
+            INFO | {"HOST", "DACL"}, refuses=CHPW_REFUSED, user="demo", password="demo", gives_on={"AUTH": "NFD"},
+            any_user=True, host_key="demo", problem=lambda: None),
     Backend("radmavis-mt", radius_module(test_radmavis.RADMAVIS_MT, "external-mt"), frozenset({"AUTH", "MFA"}), NONE,
             refuses=CHPW_REFUSED, user="bob", password="bobpw", unknown_nak=True, problem=radius_problem(test_radmavis.RADMAVIS_MT)),
     Backend("radmavis", radius_module(test_radmavis.RADMAVIS, "external"), frozenset({"AUTH", "MFA"}), NONE,
@@ -339,8 +342,18 @@ NFD_BEFORE = "\tmavis module = null {{\n" + NFD_SCRIPT + "\t}}\n"
 
 # MAB: a RADIUS Call-Check request (Service-Type 10) from the NAS, with the MAC in Calling-Station-Id
 MAB_MAC = "11:22:33:44:55:66"
-MAB_COMMON = (f'\tinclude = "{test_radmavis.DICTIONARY}"\n\tendpoint backend = mavis\n'
+RADIUS_NAS = (f'\tinclude = "{test_radmavis.DICTIONARY}"\n'
               f"\tdevice radius-nas {{\n\t\taddress = {test_radmavis.NAS}\n\t\tradius.key = {test_radmavis.SECRET}\n\t}}\n")
+MAB_COMMON = RADIUS_NAS + "\tendpoint backend = mavis\n"
+# HOST: a device address that only MAVIS knows; the stub gives it STUB_HOST_KEY, a back-end that answers HOST its own key
+HOST_ADDRESS = "127.0.0.66"
+STUB_HOST_KEY = "stubhostkey"
+HOST_COMMON = (f"\tdevice mavis-host {{\n\t\taddress = {HOST_ADDRESS}\n\t\tmavis backend = yes\n\t}}\n"
+               "\tuser alice {\n\t\tpassword pap = clear alicepw\n\t}\n")
+# DACL: a Cisco dACL download (aaa:event=acl-download) of DACL_NAME
+DACL_NAME = "demoacl"
+DACL_ACE = "permit ip host 192.0.2.1 any"
+DACL_COMMON = RADIUS_NAS + "\tuser backend = mavis\n"
 
 
 # client inputs that no back-end may answer with ERROR; None: as long as the protocol permits (CLIENT_PROTOCOLS)
@@ -520,6 +533,53 @@ class Matrix:
                 self.assertEqual(r.code_name, "Access-Reject", r)
                 self.assertEqual([e["in_result"] for e in entries], [self.row.unknown_result or earlier],
                                  "not the result of the earlier module")
+
+    def host(self, key, script=""):
+        """Start the daemon and log in from HOST_ADDRESS with key: the status (None: the daemon closed the connection),
+        and the HOST entries of the stub."""
+        d = self.start(HOST_COMMON, script=script)
+        Stub(d).set(hosts={HOST_ADDRESS: "{ key = %s }" % STUB_HOST_KEY})
+        try:
+            with d.connect(source=HOST_ADDRESS, key=key) as c:
+                status = c.pap("alice", "alicepw").status_name
+        except (tacacs.Closed, ConnectionError):
+            status = None
+        return status, Stub(d).requests(type="HOST")
+
+    def test_host(self):
+        if not LOOPBACK_NET:
+            self.skipTest("not all 127.0.0.0/8 addresses of the tests are local (see needs_loopback_net)")
+        if "HOST" in self.row.lookups:  # the device profile of the back-end: the next module is not asked
+            self.assertEqual(self.host(self.row.host_key), ("PASS", []))
+            return
+        for script, earlier in (("", None), (ACK_BEFORE.format("HOST"), "ACK")):
+            status, entries = self.host(STUB_HOST_KEY, script)
+            with self.subTest(earlier=earlier):
+                self.assertEqual((status, [e["in_result"] for e in entries]), ("PASS", [self.row.unknown_result or earlier]))
+
+    def dacl(self, script=""):
+        """Start the daemon and download DACL_NAME: the RADIUS code, the Cisco AV pairs, and the DACL entries of the stub."""
+        d = self.start(DACL_COMMON, script=script)
+        Stub(d).set(dacls={DACL_NAME: '{ data = "%s" }' % DACL_ACE})
+        event = b"aaa:event=acl-download"
+        c = self.radius(test_radmavis.SECRET, daemon=d, source=test_radmavis.NAS, tcp=True)
+        r = c.access_request(f"#ACSACL#{DACL_NAME}-00000000", "", message_authenticator=True,
+                             attributes=[(26, struct.pack("!IBB", 9, 1, len(event) + 2) + event)])
+        return r.code_name, b"".join(r.get(26) or []), Stub(d).requests(type="DACL")
+
+    def test_dacl(self):
+        if not LOOPBACK_NET:
+            self.skipTest("not all 127.0.0.0/8 addresses of the tests are local (see needs_loopback_net)")
+        if "DACL" in self.row.lookups:  # the ACL of the back-end: the next module is not asked
+            code, avpairs, entries = self.dacl()
+            self.assertEqual((code, entries), ("Access-Accept", []))
+            self.assertIn(b"ip:inacl#", avpairs)
+            return
+        for script, earlier in (("", None), (ACK_BEFORE.format("DACL"), "ACK")):
+            code, avpairs, entries = self.dacl(script)
+            with self.subTest(earlier=earlier):
+                self.assertEqual((code, [e["in_result"] for e in entries]), ("Access-Accept", [self.row.unknown_result or earlier]))
+                self.assertIn(DACL_ACE.encode(), avpairs)
 
     def test_bad_name(self):
         """BAD_NAME: the next module decides; its ACK passes, its NAK fails."""
