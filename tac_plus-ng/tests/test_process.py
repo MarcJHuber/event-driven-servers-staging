@@ -50,8 +50,9 @@ import time
 import unittest
 import unittest.mock
 
-from tactest import (LINUX, SOURCE, Closed, Daemon, DaemonTestCase, Packet, ProtocolError, Syslog, detect, needs_loopback_net,
-                     needs_epoll, needs_syslog, needs_unix_diag, needs_wchan, radius, syslog_outside, wchan)
+from tactest import (LINUX, SOURCE, Closed, Connection, Daemon, DaemonTestCase, Packet, ProtocolError, Syslog, detect,
+                     needs_loopback_net, needs_epoll, needs_syslog, needs_unix_diag, needs_wchan, radius, stop_in_epoll_wait,
+                     syslog_outside, wchan)
 from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, binary, connections, cpu_seconds,
                             free_port, free_udp_port, proc_stat, process_title, sanitizer_env, signal_masks, sigstop, spawnd_queue,
                             spawnd_socket, tcp_fds, tcp_table, unix_socket)
@@ -1128,6 +1129,35 @@ class ListenerFailure(FailingCalls, DaemonTestCase):
         waiting.close()
         self.check_listener(d)
 
+    @needs_wchan
+    def test_bind_retry_at_the_user_limit(self):
+        """A listener that binds in a "bind retry delay" retry at the limit takes no connections before a user slot is free."""
+        other = socket.create_server(("127.0.0.1", free_port("127.0.0.1")))
+        self.addCleanup(other.close)
+        port = other.getsockname()[1]
+        retry = "\tlisten { address = 127.0.0.1 port = %d bind retry delay = 1 }\n" % port
+        with unittest.mock.patch.dict(os.environ, self.EPOLL):
+            d = self.start_daemon(POLICY, spawnd=self.SPAWND + retry)
+        held, _, _ = self.at_the_limit(d)
+        other.close()
+        wait_for(self, lambda: listener_fds(d.pid, port), "spawnd did not bind the free port again")
+        waiting = Connection((d.address, port), d.key, timeout=5.0)
+        self.addCleanup(waiting.close)
+        # in epoll_wait(), spawnd has made each change of its epoll set
+        stop_in_epoll_wait(d.pid)
+        try:
+            _, targets = epoll_set(d.pid)
+            (listener,) = listener_fds(d.pid, port)
+        finally:
+            os.kill(d.pid, signal.SIGCONT)
+        self.assertIn(listener, targets, "the new listener is not in the epoll set")
+        self.assertFalse(targets[listener] & EPOLLIN, "spawnd reads the new listener at the user limit")
+        held.close()
+        self.assertEqual(waiting.pap("alice", "alicepw").status_name, "PASS")
+        waiting.close()
+        with Connection((d.address, port), d.key, timeout=5.0) as t:
+            self.assertEqual(t.pap("alice", "alicepw").status_name, "PASS")
+
     def test_listener_from_inetd_fails(self):
         """spawnd cannot bind the listener from inetd again: it exits, and inetd starts it again."""
         d = Daemon(POLICY, name=self.id().split(".")[-1], spawnd=self.SPAWND)
@@ -2145,6 +2175,24 @@ class OverloadReset(DaemonTestCase):
         self.wait_listening(d, True, d.ports["retry"])
         with d.connect(listener="retry") as c:
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+
+    def test_bind_retry_at_the_user_limit(self):
+        """A "bind retry delay" retry at the limit binds nothing: spawnd binds the listener when the user leaves."""
+        other = socket.create_server(("127.0.0.1", free_port("127.0.0.1")))
+        self.addCleanup(other.close)
+        port = other.getsockname()[1]
+        retry = "\tlisten { address = 127.0.0.1 port = %d bind retry delay = 1 }\n" % port
+        d = self.start_daemon(POLICY, spawnd=self.SPAWND + retry)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+            self.wait_listening(d, False)
+            other.close()
+            select.select([], [], [], 2.5)  # no trace of a retry that binds nothing: wait for two of them
+            self.assertNotIn((port, TCP_LISTEN), tcp_fds(d.pid), "a retry bound the listener at the user limit")
+        self.wait_listening(d, True, port)
+        with Connection((d.address, port), d.key, timeout=5.0) as t:
+            self.assertEqual(t.pap("alice", "alicepw").status_name, "PASS")
+        self.wait_listening(d, True)    # this user filled the limit again
 
 
 class ListenerAtTheStart(DaemonTestCase):
