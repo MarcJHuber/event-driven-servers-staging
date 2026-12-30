@@ -1464,34 +1464,49 @@ class WorkerConfigurationError(DaemonTestCase):
             f.write(text)
         os.replace(path + ".new", path)
 
-    def break_and_fix(self, d, path, bad, good):
-        """Write bad to path, end the workers, see the new workers fail, then write good: a new worker serves."""
+    def break_and_fix(self, d, log, path, bad, good, bad_cfg=False):
+        """Write bad to path and end the workers. The new workers read bad and exit with 78: spawnd must log such an
+        exit, and with bad_cfg the SCM_BAD_CFG of a worker, and run on. Then write good: a new worker serves.
+
+        A connection only makes spawnd start a new worker: a reply timeout does not show that a worker read bad, and
+        periodics() can reap a worker before spawnd reads its SCM_BAD_CFG.
+        """
         self.login_and_wait_for_done(d)
         self.write(path, bad)
         for pid in d.workers():
             os.kill(pid, signal.SIGKILL)
-        failed = 0
-        deadline = time.monotonic() + 10
-        while failed < 2:       # the new workers read the file that does not parse
-            self.assertIsNone(d.proc.poll(), "the master exited:\n" + d.stderr_tail())
-            self.assertLess(time.monotonic(), deadline, "no failed login\n" + d.stderr_tail())
+        wanted = [b"terminated with a configuration error (exit code 78)"]
+        if bad_cfg:
+            wanted.append(b"Child reported fatal configuration problem.")
+        deadline = time.monotonic() + 20
+        while not all(any(w in m for m in log.messages) for w in wanted):
+            self.assertIsNone(d.proc.poll(), "the master exited:\n" + self.messages(log))
+            self.assertLess(time.monotonic(), deadline, "spawnd did not log %r:\n%s" % (wanted, self.messages(log)))
             try:
                 with d.connect(timeout=2.0) as c:
-                    c.pap("alice", "alicepw")
+                    self.assertNotEqual(c.pap("alice", "alicepw").status_name, "PASS", "a worker served with bad")
             except (OSError, Closed, ProtocolError):
-                failed += 1
+                pass
             select.select([], [], [], 0.5)
-        select.select([], [], [], 1.5)  # periodics() of spawnd sees the exit of the last worker
-        self.assertIsNone(d.proc.poll(), "the master exited:\n" + d.stderr_tail())
         self.write(path, good)
         self.login_within(d, 10, "no login after the file was fixed")
+        select.select([], [], [], 1.5)  # periodics() of spawnd reaps the last workers that read bad
+        self.assertIsNone(d.proc.poll(), "the master exited:\n" + self.messages(log))
 
+    @staticmethod
+    def messages(log):
+        return b"\n".join(log.messages).decode("utf-8", "replace")
+
+    @needs_syslog
     def test_worker_with_a_configuration_error_does_not_stop_the_service(self):
         """parse_file() exits with EX_CONFIG and sends nothing to spawnd."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
         addresses = self.scratch_file("addresses", "127.0.0.3\n")
         d = self.start_daemon(POLICY + '\tdevice filenas {\n\t\taddress file = "%s"\n\t\tkey = filekey\n\t}\n' % addresses,
                               check=False)
-        self.break_and_fix(d, addresses, "no-address\n", "127.0.0.3\n")
+        self.break_and_fix(d, log, addresses, "no-address\n", "127.0.0.3\n")
 
     @needs_syslog
     @unittest.skipUnless(shutil.which("strace") and ptrace_allowed(), "strace, and ptrace that Yama allows")
@@ -1544,11 +1559,15 @@ class WorkerConfigurationError(DaemonTestCase):
                 except subprocess.TimeoutExpired:
                     self.fail("the master did not exit\n" + d.stderr_tail())
 
+    @needs_syslog
     def test_worker_with_a_syntax_error_does_not_stop_the_service(self):
         """cfg_read_config() sends SCM_BAD_CFG to spawnd before it exits with EX_CONFIG."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
         d = self.start_daemon(POLICY, check=False)
         good = d.config_text()
-        self.break_and_fix(d, d.cfg, good.replace("ruleset {", "no such directive\n\truleset {", 1), good)
+        self.break_and_fix(d, log, d.cfg, good.replace("ruleset {", "no such directive\n\truleset {", 1), good, bad_cfg=True)
 
 
 def pending(pid):
