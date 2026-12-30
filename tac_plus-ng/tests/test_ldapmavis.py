@@ -42,10 +42,10 @@ import unittest.mock
 import urllib.parse
 from typing import ClassVar
 
-from tactest import (LINUX, PARSE_ERROR_FIRST_LINE, DaemonTestCase, Stub, concurrently, config, cpu_bound_connection,
-                     ipv6_available, portspace, prefix, program, tls)
-from tactest.daemon import (CPU_BUDGET, candidate_ports, cpu_seconds, features, free_port, sanitizer_env, sanitizers,
-                            socket_inodes)
+from tactest import (LINUX, PARSE_ERROR_FIRST_LINE, DaemonTestCase, Stub, concurrently, config, cpu_bound,
+                     cpu_bound_connection, ipv6_available, portspace, prefix, program, tls)
+from tactest.daemon import (CPU_BUDGET, REPLY_TIMEOUT, candidate_ports, cpu_seconds, features, free_port, sanitizer_env,
+                            sanitizers, socket_inodes)
 from test_tac_plus import MAVIS_BACKEND, TAC_PLUS
 
 SLAPD = shutil.which("slapd") or "/usr/sbin/slapd"
@@ -1723,15 +1723,20 @@ class LdapHarness:
         sent = sum(results[op] for op in started)
         self.assertLessEqual(sent, entries, "slapd sent %d entries" % sent)
 
-    def wrong_password(self, slapd, d, user):
+    def wrong_password(self, slapd, d, user, batch=False):
         """The reply to a PAP login of user with a wrong password; slapd_cpu(), cpu_bound_connection().
 
         slapd must refuse the bind of user (result 49), and the back-end must get that result (REFUSED_BIND_MESSAGE):
-        a FAIL for another reason, such as an LDAP timeout or a closed connection, does not count.
+        a FAIL for another reason, such as an LDAP timeout or a closed connection, does not count. batch: one login of
+        logins at the same time, which the caller bounds as a whole (off Linux, the wait for the reply is the bound).
         """
         offset = os.path.getsize(slapd.log)
-        with self.slapd_cpu(slapd, FAIL_CPU), cpu_bound_connection(d, budget=FAIL_CPU) as c:
-            r = c.pap(user, "wrong")
+        if batch:
+            with d.connect(timeout=REPLY_TIMEOUT if LINUX else FAIL_CPU) as c:
+                r = c.pap(user, "wrong")
+        else:
+            with self.slapd_cpu(slapd, FAIL_CPU), cpu_bound_connection(d, budget=FAIL_CPU) as c:
+                r = c.pap(user, "wrong")
         self.assert_refused_bind(slapd, offset, user)
         self.assertEqual((r.status_name, r.server_msg), ("FAIL", self.REFUSED_BIND_MESSAGE), "%s: %s" % (user, r))
         return r
@@ -2387,7 +2392,9 @@ member: cn=xylophone,ou=groups,$base
 
         Another value gives no expiry and a line on stderr; the back-end continues. Most logins go in batches of up to
         16 at the same time (the malformed values with the right password one after the other). Under load a reply
-        takes much longer than its CPU time: cpu_bound_connection().
+        takes much longer than its CPU time: cpu_bound_connection(). For a batch, cpu_bound() bounds the whole batch
+        with the sum of the budgets of its logins: the CPU time while one login of a batch waits for its reply is also
+        the CPU time of the other logins.
         """
         now = int(time.time())
         # an hour, at :00 or :30 UTC, that started 15 to 45 minutes ago: HH.999 is in 15 to 45 minutes, HH is past
@@ -2451,14 +2458,16 @@ member: cn=xylophone,ou=groups,$base
         self.assertEqual((expired.status_name, expired.server_msg), ("FAIL", "Password has expired.\n"), expired)
         def login(user):
             uid, ascii_login, fail = user
-            # slapd_cpu() also counts slapd for the logins that run at the same time: a stricter bound
-            with self.slapd_cpu(slapd, FAIL_CPU if fail else SLAPD_CPU), \
-                    cpu_bound_connection(d, budget=FAIL_CPU if fail else CPU_BUDGET) as c:
+            # off Linux, the wait for the reply is the bound
+            with d.connect(timeout=REPLY_TIMEOUT if LINUX else budget(fail)) as c:
                 # the expiry message comes only with an ASCII login
                 return c.ascii_login(uid, uid + "pw") if ascii_login else c.pap(uid, uid + "pw")
 
+        def budget(fail):
+            return FAIL_CPU if fail else CPU_BUDGET
+
         users = [(uid, t >= now, t < now) for uid, _, t in valid] + [(uid, False, x) for uid, _, _, x in shadow]
-        with self.slapd_cpu(slapd):
+        with self.slapd_cpu(slapd), cpu_bound(d, sum(budget(fail) for _, _, fail in users)):
             replies = concurrently(login, users)
         for (uid, value, t), r in zip(valid, replies):
             with self.subTest(uid=uid, value=value):
@@ -2513,8 +2522,9 @@ member: cn=xylophone,ou=groups,$base
                     for value, dn in zip(malformed, dns)]
         self.assertEqual(sorted(line for line in lines if line.startswith("krbPasswordExpiration ")), sorted(expected))
         start = time.monotonic()
-        with self.slapd_cpu(slapd):
-            replies = concurrently(lambda i: self.wrong_password(slapd, d, f"bad{i}"), range(len(malformed)))
+        with self.slapd_cpu(slapd), cpu_bound(d, len(malformed) * FAIL_CPU):
+            replies = concurrently(lambda i: self.wrong_password(slapd, d, f"bad{i}", batch=True),
+                                   range(len(malformed)))
         for value, r in zip(malformed, replies):
             with self.subTest(value=value, password="wrong"):
                 self.assertEqual(r.status_name, "FAIL")

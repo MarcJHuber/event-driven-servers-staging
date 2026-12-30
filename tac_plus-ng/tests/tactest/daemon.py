@@ -969,29 +969,46 @@ def tree_cpu(d):
 
 
 @contextlib.contextmanager
-def cpu_bound_connection(d, budget=CPU_BUDGET, timeout=REPLY_TIMEOUT, **kw):
-    """A connection to d with a long wait (timeout s) for a reply, and a bound for the CPU time of the daemon.
+def cpu_bound(d, budget=CPU_BUDGET):
+    """A bound for the CPU time of the daemon d in the block (Linux); off Linux, no bound.
 
-    Under load, a reply takes much longer than the CPU time it needs. While the connection is open, the master, the
-    workers and their back-ends must use less than budget s of CPU time, and neither the master nor a worker may exit.
-    Off Linux, with no CPU times, the wait for the reply is the bound: budget s.
+    In the block, the master, the workers and their back-ends must use less than budget s of CPU time, and neither
+    the master nor a worker may exit. Limit: a process that exits in the block is not counted.
+    """
+    if not LINUX:
+        yield
+        return
+    workers, before = d.workers(), tree_cpu(d)
+    yield
+    after, now = tree_cpu(d), d.workers()
+    if d.proc.poll() is not None:
+        raise AssertionError("%s exited with code %s" % (d.program, d.proc.returncode))
+    if not workers.items() <= now.items():
+        raise AssertionError("a worker exited: %s, then %s" % (sorted(workers), sorted(now)))
+    used = sum(t - before.get(key, 0) for key, t in after.items())
+    if used >= budget:
+        raise AssertionError("the daemon and its back-ends used %.2f s of CPU time, the limit is %.1f s" % (used, budget))
+
+
+@contextlib.contextmanager
+def cpu_bound_connection(d, budget=CPU_BUDGET, timeout=REPLY_TIMEOUT, **kw):
+    """A connection to d with a long wait (timeout s) for a reply, and cpu_bound(d, budget) while it is open.
+
+    Under load, a reply takes much longer than the CPU time it needs. Off Linux, with no CPU times, the wait for the
+    reply is the bound: budget s.
     """
     if not LINUX:
         with d.connect(timeout=budget, **kw) as c:
             yield c
         return
-    workers, before = d.workers(), tree_cpu(d)
-    with d.connect(timeout=timeout, **kw) as c:
-        yield c
-        after, now = tree_cpu(d), d.workers()
-    if d.proc.poll() is not None:
-        raise AssertionError("%s exited with code %s" % (d.program, d.proc.returncode))
-    if not workers.items() <= now.items():
-        raise AssertionError("a worker exited: %s, then %s" % (sorted(workers), sorted(now)))
-    # limit: a process that exits while the connection is open is not counted
-    used = sum(t - before.get(key, 0) for key, t in after.items())
-    if used >= budget:
-        raise AssertionError("the daemon and its back-ends used %.2f s of CPU time, the limit is %.1f s" % (used, budget))
+    c = None
+    try:
+        with cpu_bound(d, budget):     # the CPU time is read before the connection closes
+            c = d.connect(timeout=timeout, **kw)
+            yield c
+    finally:
+        if c is not None:
+            c.close()
 
 
 def alive(pid, starttime=None):
