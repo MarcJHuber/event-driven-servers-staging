@@ -155,6 +155,14 @@ class BackendProfile(PasswordCopiesCase):
             self.assertEqual(c.pap("bob", "bobpw").status_name, "PASS")
         self.assert_no_copies(passwords=(key,))
 
+    @needs_loopback_net
+    def test_rejected_device_key(self):
+        """A host profile with a parse error after the key leaves no copy of the key in the parse buffer."""
+        key = marker("profile-key")
+        Stub(self.daemon).set(users={"bob": {"password": "bobpw"}}, hosts={self.HOST: f"{{ key = {key} bogus }}"})
+        self.assertRejected(source=self.HOST, msg="the daemon accepted the host")
+        self.assert_no_copies(passwords=(key,))
+
     @unittest.skipUnless(PSK, "a build without TLS-PSK")
     @needs_loopback_net
     def test_rejected_base64_psk(self):

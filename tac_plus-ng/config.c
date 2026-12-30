@@ -3960,6 +3960,7 @@ int parse_host_profile(struct sym *sym, tac_realm *r, tac_host *host)
     if (setjmp(sym->env)) {
 	regex_scope_restore(&scope);
 	decrypt_free_values();
+	memwipe(sym->buf, sizeof(sym->buf));	// a profile can hold a device key, also in the last token
 	return -1;
     }
     sym_init(sym);
@@ -3970,6 +3971,7 @@ int parse_host_profile(struct sym *sym, tac_realm *r, tac_host *host)
     if (sym->code != S_eof)
 	parse_error_expect(sym, S_eof, S_unknown);
     regex_scope_restore(&scope);
+    memwipe(sym->buf, sizeof(sym->buf));
     return get_decrypt_values();
 }
 
