@@ -3627,6 +3627,9 @@ static enum cond_class cond_class(struct mavis_cond *m)
 	case S_tls_conn_cipher_strength:
 	case S_tls_peer_cn:
 	case S_tls_psk_identity:
+	case S_tls_client_cn:
+	case S_tls_client_cert_issuer:
+	case S_tls_client_cert_subject:
 #endif
 	case S_conn_protocol:
 	case S_conn_transport:
