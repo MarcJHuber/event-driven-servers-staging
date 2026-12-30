@@ -150,7 +150,7 @@ class Harness(DaemonTestCase):
     def start(self, body=POLICY, **kw):
         """A daemon this test is about to break: no crash detectors at the end, but no leftovers either."""
         d = self.start_daemon(body, check=False, **kw)
-        with d.connect() as c:          # make sure a worker serves this daemon
+        with daemon.cpu_bound_connection(d) as c:     # a worker serves this daemon; the reply can be slow under load
             self.assertTrue(c.pap("alice", "alicepw").ok)
         return d
 
