@@ -20,7 +20,7 @@ void h_retr(struct context *ctx, char *arg)
 
     DebugIn(DEBUG_COMMAND);
 
-    if (ctx->transfer_in_progress) {
+    if (FILE_STATE_BUSY(ctx)) {
 	reply(ctx, MSG_501_Transfer_in_progress);
 	DebugOut(DEBUG_COMMAND);
 	return;
@@ -30,8 +30,8 @@ void h_retr(struct context *ctx, char *arg)
     if (ctx->dfn > -1 && io_get_cb_i(ctx->io, ctx->dfn) == (void *) accept_data) {
 	io_set_i(ctx->io, ctx->dfn);
 	io_clr_o(ctx->io, ctx->dfn);
-	io_set_cb_e(ctx->io, ctx->dfn, (void *) cleanup_data);
-	io_set_cb_h(ctx->io, ctx->dfn, (void *) cleanup_data);
+	io_set_cb_e(ctx->io, ctx->dfn, (void *) data_open_failed);
+	io_set_cb_h(ctx->io, ctx->dfn, (void *) data_open_failed);
     }
 
     ctx->quota_update_on_close = 0;
@@ -123,12 +123,12 @@ void h_retr(struct context *ctx, char *arg)
 	     * For ASCII and on-the-fly conversions we don't know transfer sizes.
 	     */
 	    if (ctx->use_ascii)
-		replyf(ctx, MSG_125_Starting_dc, "ASCII", ctx->use_tls_d ? "TLS " : "");
+		replyf(ctx, MSG_125_Starting_dc, "ASCII", open_data_tls(ctx));
 	    else if (ctx->conversion == CONV_NONE)
 		replyf(ctx, MSG_125_Starting_dc_bytes,
-		       ctx->use_tls_d ? "TLS " : "", (unsigned long long) ctx->remaining - (unsigned long long) ctx->io_offset);
+		       open_data_tls(ctx), (unsigned long long) ctx->remaining - (unsigned long long) ctx->io_offset);
 	    else
-		replyf(ctx, MSG_125_Starting_dc, "Binary", ctx->use_tls_d ? "TLS " : "");
+		replyf(ctx, MSG_125_Starting_dc, "Binary", open_data_tls(ctx));
 	} else {
 	    if (ctx->use_ascii)
 		replyf(ctx, MSG_150_Opening_dc, "ASCII", ctx->use_tls_d ? "TLS " : "");

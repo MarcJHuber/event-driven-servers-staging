@@ -12,10 +12,11 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
-static void stat_list_done(struct context *ctx)
+void stat_list_done(struct context *ctx)
 {
     DebugIn(DEBUG_COMMAND);
     io_sched_pop(ctx->io, ctx);
+    ctx->listing = 0;
     reply(ctx, ctx->stat_reply);
     DebugOut(DEBUG_COMMAND);
 }
@@ -24,14 +25,22 @@ void h_stat(struct context *ctx, char *arg)
 {
     DebugIn(DEBUG_COMMAND);
 
-    if ((ctx->state == ST_pass) && arg && *arg) {
+    if ((ctx->state == ST_pass) && arg && *arg && ctx->listing)
+	reply(ctx, MSG_452_Command_not_during_transfers);	// a pending listing holds the directory state
+    else if ((ctx->state == ST_pass) && arg && *arg) {
+	ctx->listing = 1;
 	io_sched_add(ctx->io, ctx, (void *) stat_list_done, 0, 0);
 	list_stat(ctx, arg);
+	if (ctx->dirfn < 0) {	// a file or no match: no listing steps, so the final line comes now
+	    io_sched_del(ctx->io, ctx, (void *) stat_list_done);
+	    ctx->listing = 0;
+	    reply(ctx, ctx->stat_reply);
+	}
     } else {
 	reply(ctx, MSG_211_Server_status);
 	replyf(ctx, MSG_Transfer_type, ctx->use_ascii ? "ASCII" : "BINARY");
 #ifdef WITH_ZLIB
-	replyf(ctx, MSG_Transfer_mode, ctx->mode == 'Z' ? "DEFLATE" : "STREAM");
+	replyf(ctx, MSG_Transfer_mode, ctx->mode == 'z' ? "DEFLATE" : "STREAM");
 #endif
 
 #ifdef WITH_SSL
@@ -42,19 +51,18 @@ void h_stat(struct context *ctx, char *arg)
 	    reply(ctx, MSG_unprotected);
 
 	reply(ctx, MSG_Protection_data);
-	if (ctx->use_tls_d) {
-	    if (ctx->ssl_d) {
-		const char *ci = SSL_get_cipher(ctx->ssl_d);
-		int bi = SSL_get_cipher_bits(ctx->ssl_d, NULL);
-		const char *ve = SSL_get_cipher_version(ctx->ssl_d);
+	if (ctx->ssl_d) {	// an open TLS data connection stays TLS after PROT C
+	    const char *ci = SSL_get_cipher(ctx->ssl_d);
+	    int bi = SSL_get_cipher_bits(ctx->ssl_d, NULL);
+	    const char *ve = SSL_get_cipher_version(ctx->ssl_d);
 
-		if (ci && bi && ve)
-		    replyf(ctx, MSG_protected_cipher, ci, bi, ve);
-		else
-		    reply(ctx, MSG_handshake);
-	    } else
-		reply(ctx, MSG_protected);
-	} else
+	    if (ci && bi && ve)
+		replyf(ctx, MSG_protected_cipher, ci, bi, ve);
+	    else
+		reply(ctx, MSG_handshake);
+	} else if (ctx->use_tls_d)
+	    reply(ctx, MSG_protected);
+	else
 	    reply(ctx, MSG_unprotected);
 #endif				/* WITH_SSL */
 

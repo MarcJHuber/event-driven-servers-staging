@@ -51,6 +51,7 @@ void do_accept_c(struct context *ctx, int cur)
 	cleanup(ctx, cur);
 	break;
     case 1:			/* completed */
+	ssl_set_certsubj(ctx);
 	// the commands of a rule with "protected" now apply; a match error ends the session
 	if (acl_calc_requests(ctx) && !ctx->use_tls_c)
 	    logout_421(ctx);
@@ -137,8 +138,6 @@ void sslify_c(struct context *ctx, int cur)
 	else {
 	    io_set_cb_e(ctx->io, cur, (void *) cleanup_control_ssl_error);
 	    io_set_cb_h(ctx->io, cur, (void *) cleanup_control_ssl_error);
-	    if (ssl_auth)
-		ssl_set_verify(ssl_ctx, ctx);
 	    ctx->ssl_c = SSL_new(ssl_ctx);
 	    SSL_set_fd(ctx->ssl_c, ctx->cfn);
 	    do_accept_c(ctx, cur);
@@ -150,10 +149,8 @@ void sslify_d(struct context *ctx, int cur)
 {
     Debug((DEBUG_NET, "%s.\n", __func__));
     if (!ctx->ssl_d) {
-	io_set_cb_e(ctx->io, cur, (void *) cleanup_data_ssl_error);
-	io_set_cb_h(ctx->io, cur, (void *) cleanup_data_ssl_error);
-	if (ssl_auth)
-	    ssl_set_verify(ssl_ctx, ctx);
+	io_set_cb_e(ctx->io, cur, (void *) data_failed);
+	io_set_cb_h(ctx->io, cur, (void *) data_failed);
 	ctx->ssl_d = SSL_new(ssl_ctx);
 #if 0
 	/* doesn't work as expected */
@@ -178,17 +175,19 @@ void h_auth(struct context *ctx, char *arg)
 	reply(ctx, MSG_501_AUTH_SSL_already_active);
     else if (ctx->auth_in_progress)	/* the answer to PASS goes out without TLS */
 	reply(ctx, MSG_503_Login_in_progress);
+    else if (ctx->transfer_in_progress)	/* AUTH sets the data protection: the transfer keeps the one of its 150 reply */
+	reply(ctx, MSG_501_Transfer_in_progress);
     else if (!strcasecmp(arg, "ssl")) {
-	ctx->protected_buffer_size = 0,	/* PBSZ 0 */
-	    ctx->use_tls_d = 1;	/* PROT P */
+	ctx->protected_buffer_size = 0;	/* PBSZ 0 */
+	data_protection_set(ctx, 1);	/* PROT P */
 	reply(ctx, ssl_old_draft ? MSG_334_AUTH_SSL_OK : MSG_234_AUTH_SSL_OK);
 	sslify_c(ctx, ctx->cfn);
     } else if (!strcasecmp(arg, "tls-p")) {
-	ctx->use_tls_d = 1;	/* PROT P */
+	data_protection_set(ctx, 1);	/* PROT P */
 	reply(ctx, ssl_old_draft ? MSG_334_AUTH_SSL_OK : MSG_234_AUTH_SSL_OK);
 	sslify_c(ctx, ctx->cfn);
     } else if (!strcasecmp(arg, "tls") || !strcasecmp(arg, "tls-c")) {
-	ctx->use_tls_d = 0;	/* PROT C */
+	data_protection_set(ctx, 0);	/* PROT C */
 	reply(ctx, ssl_old_draft ? MSG_334_AUTH_SSL_OK : MSG_234_AUTH_SSL_OK);
 	sslify_c(ctx, ctx->cfn);
     } else

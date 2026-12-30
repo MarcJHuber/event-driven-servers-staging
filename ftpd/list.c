@@ -646,9 +646,8 @@ static int list_dir(struct context *ctx, char *dirname, char *filter)
     return 0;
 }
 
-static void list_dir_end(struct context *ctx)
+static void list_dir_free(struct context *ctx)
 {
-    io_sched_pop(ctx->io, ctx);
     RB_tree_delete(ctx->filelist);
     ctx->filelist = NULL;
     Xfree(&ctx->list_path);
@@ -656,6 +655,35 @@ static void list_dir_end(struct context *ctx)
 	close(ctx->dirfn);
     ctx->dirfn = -1;
     ctx->pst_valid = 0;
+}
+
+static void list_dir_end(struct context *ctx)
+{
+    io_sched_pop(ctx->io, ctx);
+    list_dir_free(ctx);
+}
+
+/* ends the pending listings of the session: LIST_END_DATA (LIST, NLST, MLSD) and LIST_END_STAT bits */
+int list_end(struct context *ctx)
+{
+    int result = 0;
+
+    if (io_sched_del(ctx->io, ctx, (void *) list_dir_details)) {
+	while (io_sched_del(ctx->io, ctx, (void *) list_dir_details));
+	list_dir_free(ctx);
+    }
+    while (io_sched_del(ctx->io, ctx, (void *) xlist_done))
+	result |= LIST_END_DATA;
+    while (io_sched_del(ctx->io, ctx, (void *) stat_list_done))
+	result |= LIST_END_STAT;
+    if (result)
+	ctx->listing = 0;
+    if (result & LIST_END_DATA) {
+	ctx->dbufi = buffer_free_all(ctx->dbufi);
+	// with PORT there is no data connection whose end resets these
+	ctx->ascii_in_buffer = ctx->buffer_filled = 0;
+    }
+    return result;
 }
 
 static void list_dir_details(struct context *ctx, int cur __attribute__((unused)))
@@ -677,7 +705,8 @@ static void list_dir_details(struct context *ctx, int cur __attribute__((unused)
 	update_ids = 0;
     }
 
-    if (ctx->dirfn < 0 || fchdir(ctx->dirfn)) {
+    // no session ids (no login): no file system work
+    if (ctx->uid == (uid_t) - 1 || ctx->dirfn < 0 || fchdir(ctx->dirfn)) {
 	list_dir_end(ctx);
 	DebugOut(DEBUG_PROC);
 	return;

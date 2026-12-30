@@ -23,11 +23,15 @@ int is_connected(int sock)
     return !getpeername(sock, &su.sa, &salen);
 }
 
-static void connect_data_failed(struct context *ctx, int cur __attribute__((unused)))
+/* the data connection did not open: connect() failed, or the connect or accept timer ran out */
+void data_open_failed(struct context *ctx, int cur __attribute__((unused)))
 {
-    reply(ctx, MSG_431_Opening_datacon_failed);
+    if (ctx->transfer_in_progress)	// else no command waits for a reply (PASV, PORT or ESTA alone)
+	reply(ctx, MSG_431_Opening_datacon_failed);
+    if (!ctx->list_to_cc)
+	list_end(ctx);		// the 431 is the final reply of a pending LIST, NLST or MLSD; STAT goes on
     ctx->dbuf = buffer_free_all(ctx->dbuf);
-    cleanup_data(ctx, cur);
+    cleanup_data(ctx, ctx->dfn);
 }
 
 void connect_data(struct context *ctx, int cur __attribute__((unused)))
@@ -36,15 +40,16 @@ void connect_data(struct context *ctx, int cur __attribute__((unused)))
 
     DebugIn(DEBUG_NET);
 
-    io_set_cb_e(ctx->io, ctx->dfn, (void *) cleanup_data);
+    io_set_cb_e(ctx->io, ctx->dfn, (void *) data_failed);
+    io_set_cb_h(ctx->io, ctx->dfn, (void *) data_failed);
 
-    io_sched_del(ctx->io, ctx, (void *) cleanup_data);
+    io_sched_del(ctx->io, ctx, (void *) data_open_failed);
     fcntl(ctx->dfn, F_SETFL, O_NONBLOCK);
 
     setsockopt(ctx->dfn, SOL_SOCKET, ctx->outgoing_data ? SO_SNDBUF : SO_RCVBUF, (char *) &bs, (socklen_t) sizeof(bs));
 
 #ifdef WITH_SSL
-    if (ctx->use_tls_d && ctx->ssl_c) {
+    if (ctx->use_tls_d) {
 	Debug((DEBUG_NET, "sslify_d\n"));
 	sslify_d(ctx, ctx->dfn);
     } else
@@ -55,22 +60,52 @@ void connect_data(struct context *ctx, int cur __attribute__((unused)))
     DebugOut(DEBUG_NET);
 }
 
+/* errors of one queued connection, not of the listener (accept(2) on Linux lists the network errors) */
+static int accept_retry(int e)
+{
+    switch (e) {
+    case EINTR:
+    case ECONNABORTED:
+    case EPROTO:
+    case ENOPROTOOPT:
+    case ENETDOWN:
+    case ENETUNREACH:
+    case EHOSTDOWN:
+    case EHOSTUNREACH:
+    case EOPNOTSUPP:
+#ifdef ENONET
+    case ENONET:
+#endif
+	return -1;
+    default:
+	return 0;
+    }
+}
+
 void accept_data(struct context *ctx, int cur __attribute__((unused)))
 {
-    int s, failure;
+    int s, failure, retries = 0;
     sockaddr_union su = { 0 };
     socklen_t sulen = (socklen_t) sizeof(su);
 
     DebugIn(DEBUG_NET);
 
-    io_sched_del(ctx->io, ctx, (void *) cleanup_data);
-
+    // connect_data() removes the accept timer: until then, the listener waits for the client
     do {
 	failure = 0;
+	sulen = (socklen_t) sizeof(su);
 
 	if (0 > (s = accept(ctx->dfn, &su.sa, &sulen))) {
+	    if (accept_retry(errno) && retries++ < 16) {
+		failure = -1;	// try the next connection in the queue
+		continue;
+	    }
+	    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+		Debug((DEBUG_NET, "- %s: no connection yet\n", __func__));
+		return;
+	    }
 	    logerr("accept (%s:%d)", __FILE__, __LINE__);
-	    cleanup_data(ctx, ctx->dfn);
+	    data_open_failed(ctx, ctx->dfn);
 	    Debug((DEBUG_NET, "- %s: FAILURE accept < 0\n", __func__));
 	    return;
 	}
@@ -109,16 +144,23 @@ void do_connect_d(struct context *ctx, int cur __attribute__((unused)))
 
     io_clr_o(ctx->io, ctx->dfn);
 
-    if (ctx->estp) {
+    // a connection without a transfer (ESTA, ESTP, or one that completes during HASH or SIZE) waits for the transfer command, which enables the I/O
+    if (!ctx->transfer_in_progress) {
+	io_clr_i(ctx->io, ctx->dfn);	// an accepted socket has the input state of the listener
 	io_set_cb_o(ctx->io, ctx->dfn, (void *) buffer2socket);
 	io_set_cb_i(ctx->io, ctx->dfn, (void *) socket2buffer);
     } else if (ctx->outgoing_data) {
-	if ((ctx->conversion != CONV_MD5 && ctx->conversion != CONV_CRC) || ctx->buffer_filled)
+	// a pending listing owns the buffers: xlist_done() enables the output
+	if (!(ctx->listing && !ctx->list_to_cc) && ((ctx->conversion != CONV_MD5 && ctx->conversion != CONV_CRC) || ctx->buffer_filled))
 	    io_set_o(ctx->io, ctx->dfn);
 	io_set_cb_o(ctx->io, ctx->dfn, (void *) buffer2socket);
 	io_clr_cb_i(ctx->io, ctx->dfn);
     } else {
-	io_set_i(ctx->io, ctx->dfn);
+	// during the ASCII restart scan, skipbytes() enables the input (an accepted socket has the listener's state)
+	if (ctx->rest_scan)
+	    io_clr_i(ctx->io, ctx->dfn);
+	else
+	    io_set_i(ctx->io, ctx->dfn);
 	io_set_cb_i(ctx->io, ctx->dfn, (void *) socket2buffer);
 	io_clr_cb_o(ctx->io, ctx->dfn);
     }
@@ -186,10 +228,10 @@ void connect_port(struct context *ctx)
 	    io_register(ctx->io, s, ctx);
 	    io_set_cb_o(ctx->io, s, (void *) connect_data);
 	    io_clr_cb_i(ctx->io, s);
-	    io_set_cb_e(ctx->io, s, (void *) connect_data_failed);
-	    io_set_cb_h(ctx->io, s, (void *) cleanup_data);
+	    io_set_cb_e(ctx->io, s, (void *) data_open_failed);
+	    io_set_cb_h(ctx->io, s, (void *) data_open_failed);	// kqueue reports a failed connect() as EV_EOF
 	    ctx->dfn = s;
-	    io_sched_add(ctx->io, ctx, (void *) cleanup_data, ctx->conn_timeout, 0);
+	    io_sched_add(ctx->io, ctx, (void *) data_open_failed, ctx->conn_timeout, 0);
 	    io_clr_i(ctx->io, s);
 	    io_set_o(ctx->io, s);
 	    break;
@@ -201,7 +243,6 @@ void connect_port(struct context *ctx)
 	/* connected */
 	ctx->dfn = s;
 	io_register(ctx->io, s, ctx);
-	io_set_cb_h(ctx->io, s, (void *) cleanup_data);
 	connect_data(ctx, s);
     }
     DebugOut(DEBUG_COMMAND);

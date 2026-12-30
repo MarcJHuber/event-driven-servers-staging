@@ -56,7 +56,10 @@ static void do_passive(int mode, struct context *ctx, char *arg)
 	return;
     }
 
+    // a transfer or LIST that waits for this data connection, or uses it, ends here
+    transfer_abort(ctx);
     cleanup_data(ctx, ctx->dfn);
+    cleanup_data_pending_end(ctx);	// the new listener replaces ctx->dfn
     cleanup_file(ctx, ctx->ffn);
 
     sin = ctx->sa_c_local;
@@ -106,10 +109,10 @@ static void do_passive(int mode, struct context *ctx, char *arg)
     io_register(ctx->io, s, ctx);
     io_set_cb_i(ctx->io, s, (void *) accept_data);
     io_clr_cb_o(ctx->io, s);
-    io_set_cb_e(ctx->io, s, (void *) cleanup_data);
-    io_set_cb_h(ctx->io, s, (void *) cleanup_data);
+    io_set_cb_e(ctx->io, s, (void *) data_open_failed);	// 431 for a waiting transfer
+    io_set_cb_h(ctx->io, s, (void *) data_open_failed);
     ctx->dfn = s;
-    io_sched_add(ctx->io, ctx, (void *) cleanup_data, ctx->accept_timeout, 0);
+    io_sched_add(ctx->io, ctx, (void *) data_open_failed, ctx->accept_timeout, 0);
 
     if (ctx->passive_addr)
 	su_copy_addr(&sin, ctx->passive_addr);

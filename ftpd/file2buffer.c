@@ -17,22 +17,21 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
  * but not compatible enough to be merged.
  */
 
-void file2buffer(struct context *ctx, int cur __attribute__((unused)))
+static void file2buffer_mapped(struct context *ctx, int cur __attribute__((unused)))
 {
     ssize_t len = 0;
     DebugIn(DEBUG_BUFFER);
 
-    sigbus_cur = ctx->cfn;
 
     if (chunk_get(ctx, NULL)) {
-	cleanup_file(ctx, ctx->ffn);
-	cleanup_data(ctx, ctx->dfn);
 	io_sched_pop(ctx->io, ctx);
 	ctx->iomode = IOMODE_dunno;
 	ctx->chunk_start = NULL;
 	ctx->chunk_length = 0;
 	ctx->buffer_filled = 0;
 	reply(ctx, MSG_451_Transfer_incomplete);
+	cleanup_file(ctx, ctx->ffn);
+	cleanup_data(ctx, ctx->dfn);	// last: it can free ctx
     } else {
 	if (chunk_remaining(ctx)) {
 	    len = MIN(ctx->chunk_length, (size_t) bufsize);
@@ -64,11 +63,13 @@ void file2buffer(struct context *ctx, int cur __attribute__((unused)))
 	    ctx->offset = 0, ctx->remaining = 0, ctx->conversion = CONV_NONE;
 	    if (ctx->dfn > -1 && io_get_cb_o(ctx->io, ctx->dfn) == (void *) buffer2socket)
 		io_set_o(ctx->io, ctx->dfn);
-	    cleanup_file(ctx, ctx->ffn);
 	    ctx->chunk_start = ctx->dbufi->buf;
 	    ctx->chunk_length = ctx->dbufi->length;
 	    ctx->buffer_filled = 1;
+	    cleanup_file(ctx, ctx->ffn);	// last: it can free ctx
 	}
     }
     DebugOut(DEBUG_BUFFER);
 }
+
+SIGBUS_GUARD(file2buffer, file2buffer_mapped)

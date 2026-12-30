@@ -11,6 +11,16 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
+/* close the file, then the data connection; with ctx->dfn closed, cleanup_file() can free ctx */
+static void end_upload(struct context *ctx)
+{
+    int dfn = ctx->dfn;
+
+    cleanup_file(ctx, ctx->ffn);
+    if (dfn > -1)
+	cleanup_data(ctx, dfn);
+}
+
 void buffer2file(struct context *ctx, int cur __attribute__((unused)))
 {
     ssize_t l = 0, len = 0;
@@ -37,8 +47,7 @@ void buffer2file(struct context *ctx, int cur __attribute__((unused)))
 	    logmsg("%s: quota limit reached", ctx->user);
 
 	    ftp_log(ctx, LOG_TRANSFER, "i");
-	    cleanup_file(ctx, ctx->ffn);
-	    cleanup_data(ctx, ctx->dfn);
+	    end_upload(ctx);
 	    Debug((DEBUG_PROC, "- %s: quota exceeded\n", __func__));
 	    return;
 	}
@@ -47,15 +56,14 @@ void buffer2file(struct context *ctx, int cur __attribute__((unused)))
 		reply(ctx, MSG_451_Transfer_incomplete);
 
 		ftp_log(ctx, LOG_TRANSFER, "i");
-		cleanup_file(ctx, ctx->ffn);
-		cleanup_data(ctx, ctx->dfn);
+		end_upload(ctx);
 	    }
 	    Debug((DEBUG_BUFFER, "- %s FAILURE transfer incomplete\n", __func__));
 	    return;
 	}
 	ctx->bytecount += len;
     }
-    if (ctx->dfn < 0) {		/* socket is closed */
+    if (ctx->dfn < 0 || cleanup_data_pending(ctx)) {	// the data connection is closed, or its TLS shutdown waits
 	if (ctx->cfn < 0) {	/* control connection not available */
 	    ftp_log(ctx, LOG_TRANSFER, "I");
 	    cleanup_file(ctx, ctx->ffn);
@@ -82,7 +90,7 @@ void buffer2file(struct context *ctx, int cur __attribute__((unused)))
 
 void socket2buffer(struct context *ctx, int cur __attribute__((unused)))
 {
-    int thats_all = 0;
+    int thats_all = 0, retry = 0, failed = 0;
     ssize_t l;
     struct buffer *b = NULL;
 
@@ -101,128 +109,142 @@ void socket2buffer(struct context *ctx, int cur __attribute__((unused)))
 	b = ctx->dbuf;
 
 #ifdef WITH_SSL
-    if (ctx->ssl_d)
-	l = io_SSL_read(ctx->ssl_d, b->buf + b->length, b->size - b->length, ctx->io, ctx->dfn, (void *) socket2buffer);
-    else
+    if (ctx->ssl_d) {
+	enum io_status status;
+
+	l = io_SSL_read_ex(ctx->ssl_d, b->buf + b->length, b->size - b->length, ctx->io, ctx->dfn, (void *) socket2buffer, &status);
+	retry = (status == io_status_retry);	// a part of a TLS record: wait for the rest
+	failed = (status == io_status_error);	// also an end without close_notify
+    } else
 #endif
+    {
 	l = Read(ctx->dfn, b->buf + b->length, b->size - b->length);
+	retry = (l < 0 && errno == EAGAIN);
+	failed = (l < 0 && !retry);	// for example a reset
+    }
+
+    if (retry || failed) {
+	if (b != ctx->dbuf)
+	    buffer_free(b);
+	if (failed)
+	    data_failed(ctx, ctx->dfn);	// it can free ctx
+	Debug((DEBUG_PROC, "- %s: %s\n", __func__, failed ? "failed" : "retry"));
+	return;
+    }
 
     if (l > 0)
 	ctx->traffic_total += l, ctx->traffic_files += l;
 
-    thats_all = (l <= 0);
+    thats_all = (l == 0);
 
-    if (!(l == -1 && errno == EAGAIN)) {
 #ifdef WITH_ZLIB
-	if (ctx->mode == 'z') {
-	    struct buffer *out = ctx->dbuf;
-	    b->length = l;
-	    b->offset = 0;
-	    l = 0;
+    if (ctx->mode == 'z') {
+	struct buffer *out = ctx->dbuf;
+	b->length = l;
+	b->offset = 0;
+	l = 0;
 
-	    if (!ctx->zstream) {
-		ctx->zstream = Xcalloc(1, sizeof(z_stream));
-		ctx->zstream->next_in = (u_char *) b->buf + b->offset;
-		ctx->zstream->avail_in = b->length - b->offset;
-		if (Z_OK != inflateInit(ctx->zstream)) {
+	if (!ctx->zstream) {
+	    ctx->zstream = Xcalloc(1, sizeof(z_stream));
+	    ctx->zstream->next_in = (u_char *) b->buf + b->offset;
+	    ctx->zstream->avail_in = b->length - b->offset;
+	    if (Z_OK != inflateInit(ctx->zstream)) {
+		Xfree(&ctx->zstream);
+
+		reply(ctx, MSG_451_Internal_error);
+		logmsg("%s: inflateInit failed", ctx->user);
+		ftp_log(ctx, LOG_TRANSFER, "i");
+		cleanup_file(ctx, ctx->ffn);
+		cleanup_data(ctx, ctx->dfn);
+		Debug((DEBUG_PROC, "- %s: inflateEnd\n", __func__));
+		return;
+	    }
+	    ctx->zstream_inflate = 1;
+	    ctx->filesize = 0;
+	}
+	do {
+	    int res;
+	    off_t decomp;
+
+	    if (out->length == out->size) {
+		out->next = buffer_get();
+		out = out->next;
+	    }
+	    ctx->zstream->next_in = (u_char *) b->buf + b->offset;
+	    ctx->zstream->avail_in = b->length - b->offset;
+	    ctx->zstream->next_out = (u_char *) out->buf + out->length;
+	    ctx->zstream->avail_out = out->size - out->length;
+
+	    res = inflate(ctx->zstream, Z_NO_FLUSH);
+	    decomp = (char *) ctx->zstream->next_in - b->buf - b->offset;
+	    ctx->filesize += decomp;
+	    Debug((DEBUG_PROC, "inflate returns %d\n", res));
+	    switch (res) {
+	    case Z_OK:
+		Debug((DEBUG_PROC, "Z_OK\n"));
+		l += decomp;
+		b = buffer_release(b, &decomp);
+		out->length = out->size - ctx->zstream->avail_out;
+		break;
+	    case Z_STREAM_END:
+		Debug((DEBUG_PROC, "Z_STREAM_END\n"));
+		b = buffer_free(b);
+		ctx->dbuf->length = ctx->dbuf->size - ctx->zstream->avail_out;
+		if (Z_OK != inflateEnd(ctx->zstream)) {
+		    logmsg("%s: inflateEnd", ctx->user);
+		  bye:
+		    buffer_free(b);
 		    Xfree(&ctx->zstream);
-
 		    reply(ctx, MSG_451_Internal_error);
-		    logmsg("%s: inflateInit failed", ctx->user);
 		    ftp_log(ctx, LOG_TRANSFER, "i");
 		    cleanup_file(ctx, ctx->ffn);
 		    cleanup_data(ctx, ctx->dfn);
 		    Debug((DEBUG_PROC, "- %s: inflateEnd\n", __func__));
 		    return;
 		}
-		ctx->zstream_inflate = 1;
-		ctx->filesize = 0;
+		Xfree(&ctx->zstream);
+		thats_all = 1;
+		break;
+	    default:
+		inflateEnd(ctx->zstream);
+		logmsg("%s: inflate returned %d", ctx->user, res);
+		goto bye;
 	    }
-	    do {
-		int res;
-		off_t decomp;
-
-		if (out->length == out->size) {
-		    out->next = buffer_get();
-		    out = out->next;
-		}
-		ctx->zstream->next_in = (u_char *) b->buf + b->offset;
-		ctx->zstream->avail_in = b->length - b->offset;
-		ctx->zstream->next_out = (u_char *) out->buf + out->length;
-		ctx->zstream->avail_out = out->size - out->length;
-
-		res = inflate(ctx->zstream, Z_NO_FLUSH);
-		decomp = (char *) ctx->zstream->next_in - b->buf - b->offset;
-		ctx->filesize += decomp;
-		Debug((DEBUG_PROC, "inflate returns %d\n", res));
-		switch (res) {
-		case Z_OK:
-		    Debug((DEBUG_PROC, "Z_OK\n"));
-		    l += decomp;
-		    b = buffer_release(b, &decomp);
-		    out->length = out->size - ctx->zstream->avail_out;
-		    break;
-		case Z_STREAM_END:
-		    Debug((DEBUG_PROC, "Z_STREAM_END\n"));
-		    b = buffer_free(b);
-		    ctx->dbuf->length = ctx->dbuf->size - ctx->zstream->avail_out;
-		    if (Z_OK != inflateEnd(ctx->zstream)) {
-			logmsg("%s: inflateEnd", ctx->user);
-		      bye:
-			buffer_free(b);
-			Xfree(&ctx->zstream);
-			reply(ctx, MSG_451_Internal_error);
-			ftp_log(ctx, LOG_TRANSFER, "i");
-			cleanup_file(ctx, ctx->ffn);
-			cleanup_data(ctx, ctx->dfn);
-			Debug((DEBUG_PROC, "- %s: inflateEnd\n", __func__));
-			return;
-		    }
-		    Xfree(&ctx->zstream);
-		    thats_all = 1;
-		    break;
-		default:
-		    inflateEnd(ctx->zstream);
-		    logmsg("%s: inflate returned %d", ctx->user, res);
-		    goto bye;
-		}
-	    }
-	    while (b);
-	} else
+	}
+	while (b);
+    } else
 #endif				/* WITH_ZLIB */
-	{
-	    if (l > 0)
-		ctx->dbuf->length += l;
-	    l = ctx->dbuf->length;
+    {
+	if (l > 0)
+	    ctx->dbuf->length += l;
+	l = ctx->dbuf->length;
+    }
+
+    // once: cleanup_data() and buffer2file() can free ctx
+    if (ctx->dbuf && (thats_all || (ctx->dbuf->length >= (ctx->dbuf->size >> 2) * 3))) {
+	if (l > 0 && ctx->use_ascii) {
+	    char lastchar = ctx->lastchar;
+	    char *t = (char *) ctx->dbuf->buf + ctx->dbuf->offset;
+	    char *u = t;
+	    char *ul = u + ctx->dbuf->length;
+
+	    for (; u < ul; u++)
+		if (*u == '\r') {
+		    lastchar = '\r';
+		    *t++ = '\n';
+		} else {
+		    if (*u != '\n' || lastchar != '\r')
+			*t++ = *u;
+		    lastchar = *u;
+		}
+
+	    ctx->lastchar = lastchar;
+	    ctx->dbuf->length = (size_t) (t - ctx->dbuf->buf);
 	}
-
-	while (ctx->dbuf && (thats_all || (ctx->dbuf->length >= (ctx->dbuf->size >> 2) * 3))) {
-	    if (l > 0 && ctx->use_ascii) {
-		char lastchar = ctx->lastchar;
-		char *t = (char *) ctx->dbuf->buf + ctx->dbuf->offset;
-		char *u = t;
-		char *ul = u + ctx->dbuf->length;
-
-		for (; u < ul; u++)
-		    if (*u == '\r') {
-			lastchar = '\r';
-			*t++ = '\n';
-		    } else {
-			if (*u != '\n' || lastchar != '\r')
-			    *t++ = *u;
-			lastchar = *u;
-		    }
-
-		ctx->lastchar = lastchar;
-		ctx->dbuf->length = (size_t) (t - ctx->dbuf->buf);
-	    }
-	    if (thats_all)
-		cleanup_data(ctx, ctx->dfn);
-	    else
-		buffer2file(ctx, ctx->ffn);
-
-	    thats_all = 0;
-	}
+	if (thats_all)
+	    cleanup_data(ctx, ctx->dfn);
+	else
+	    buffer2file(ctx, ctx->ffn);
     }
     DebugOut(DEBUG_NET);
 }

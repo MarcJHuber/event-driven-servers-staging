@@ -25,7 +25,7 @@ static void md_md5_update(struct context *ctx, u_char * s, size_t len)
     myMD5Update(&ctx->checksum.md5context, s, len);
 }
 
-static void checksum_free(struct context *ctx __attribute__((unused)))
+void checksum_free(struct context *ctx __attribute__((unused)))
 {
 #ifdef WITH_SSL
     if (ctx->mdctx) {
@@ -89,7 +89,7 @@ static void md_md5_init(struct context *ctx)
 #ifdef WITH_SSL
 static void md_evp_init(struct context *ctx)
 {
-    struct md_method *m = ctx->md_hash ? ctx->md_method_hash : ctx->md_method_checksum;
+    struct md_method *m = ctx->md_running;
     checksum_free(ctx);
 #if OPENSSL_VERSION_NUMBER < 0x10100000
     ctx->mdctx = EVP_MD_CTX_create();
@@ -104,14 +104,13 @@ static void md_evp_init(struct context *ctx)
 }
 #endif
 
-static void getchecksum(struct context *ctx)
+static void getchecksum_mapped(struct context *ctx, int cur __attribute__((unused)))
 {
     size_t len;
-    struct md_method *m = ctx->md_hash ? ctx->md_method_hash : ctx->md_method_checksum;
+    struct md_method *m = ctx->md_running;	// OPTS HASH or SITE CHECKMETHOD can change the selection meanwhile
 
     DebugIn(DEBUG_BUFFER);
 
-    sigbus_cur = ctx->cfn;
 
     if (chunk_get(ctx, &ctx->io_offset)) {
 	reply(ctx, MSG_451_Internal_error);
@@ -151,6 +150,8 @@ static void getchecksum(struct context *ctx)
 
     DebugOut(DEBUG_BUFFER);
 }
+
+SIGBUS_GUARD(getchecksum, getchecksum_mapped)
 
 struct md_method *md_method_find(struct md_method *m, char *s)
 {
@@ -211,6 +212,7 @@ static void checksum_start(struct context *ctx, char *arg)
 	fcntl(ctx->ffn, F_SETFD, FD_CLOEXEC);
 	if (t != ctx->filename)
 	    strcpy(ctx->filename, t);
+	ctx->md_running = m;
 	m->init(ctx);
 
 #ifdef WITH_MMAP
@@ -239,7 +241,7 @@ static void checksum_start(struct context *ctx, char *arg)
 /* the file is read through the data buffer, and the transfer keeps its offsets */
 static int checksum_busy(struct context *ctx)
 {
-    if (ctx->ffn > -1 || ctx->transfer_in_progress) {
+    if (FILE_STATE_BUSY(ctx) || ctx->listing) {
 	reply(ctx, MSG_452_Command_not_during_transfers);
 	return -1;
     }

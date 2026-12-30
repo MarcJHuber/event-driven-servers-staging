@@ -2384,7 +2384,9 @@ int io_TLS_shutdown(struct tls *ssl, struct io_context *io, int fd, void *cb)
 #endif
 #ifdef WITH_SSL
 #include <openssl/ssl.h>
+#include <openssl/err.h>
 
+// each wrapper clears the error queue first: SSL_get_error() reads it, so an old entry would turn a retry into an error
 static ssize_t io_SSL_rw(SSL *ssl __attribute__((unused)), struct io_context *io, int fd, void *cb, int res, enum io_status *status)
 {
     DebugIn(DEBUG_PROC | DEBUG_NET);
@@ -2449,6 +2451,7 @@ static __inline__ int SSL_read_ex(SSL *ssl, void *buf, size_t num, size_t *readb
 ssize_t io_SSL_read(SSL *ssl, void *buf, size_t num, struct io_context *io, int fd, void *cb)
 {
     size_t readbytes = 0;
+    ERR_clear_error();
     int res = SSL_read_ex(ssl, buf, (int) num, &readbytes);
     if (!res)
 	switch (SSL_get_error(ssl, res)) {
@@ -2468,6 +2471,7 @@ ssize_t io_SSL_read(SSL *ssl, void *buf, size_t num, struct io_context *io, int 
 ssize_t io_SSL_write(SSL *ssl, void *buf, size_t num, struct io_context *io, int fd, void *cb)
 {
     size_t writebytes = 0;
+    ERR_clear_error();
     int res = SSL_write_ex(ssl, buf, (int) num, &writebytes);
     if (!res)
 	switch (SSL_get_error(ssl, res)) {
@@ -2488,6 +2492,7 @@ ssize_t io_SSL_read_ex(SSL *ssl, void *buf, size_t num, struct io_context *io, i
 {
     *status = io_status_ok;
     size_t readbytes = 0;
+    ERR_clear_error();
     int res = SSL_read_ex(ssl, buf, (int) num, &readbytes);
     if (!res)
 	switch (SSL_get_error(ssl, res)) {
@@ -2509,6 +2514,7 @@ ssize_t io_SSL_write_ex(SSL *ssl, void *buf, size_t num, struct io_context *io, 
 {
     *status = io_status_ok;
     size_t writebytes = 0;
+    ERR_clear_error();
     int res = SSL_write_ex(ssl, buf, (int) num, &writebytes);
     if (!res)
 	switch (SSL_get_error(ssl, res)) {
@@ -2529,6 +2535,7 @@ ssize_t io_SSL_write_ex(SSL *ssl, void *buf, size_t num, struct io_context *io, 
 int io_SSL_shutdown(SSL *ssl, struct io_context *io, int fd, void *cb)
 {
     Debug((DEBUG_PROC | DEBUG_NET, "%s\n", __func__));
+    ERR_clear_error();
     int res = SSL_shutdown(ssl);
     Debug((DEBUG_PROC | DEBUG_NET, "SSL_shutdown = %d\n", res));
     if (res < 1)

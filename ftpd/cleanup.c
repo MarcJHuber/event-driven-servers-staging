@@ -30,9 +30,15 @@ static void cleanup_control_finish(struct context *ctx, int cur)
 void cleanup_control_ssl_error(struct context *ctx, int cur)
 {
 #ifdef WITH_SSL
+    // an error or hangup during the waiting TLS shutdown of the session end: cleanup_control() would keep it
+    int pending = cleanup_control_pending(ctx);
     if (ctx->ssl_c) {
 	SSL_free(ctx->ssl_c);
 	ctx->ssl_c = NULL;
+    }
+    if (pending) {
+	cleanup_control_finish(ctx, ctx->cfn);	// it frees ctx
+	return;
     }
 #endif
     cleanup_control(ctx, cur);
@@ -42,7 +48,7 @@ void cleanup_control_ssl_error(struct context *ctx, int cur)
 /* an upload whose data connection ends before the TLS handshake got no data: it is not complete */
 static void ssl_upload_unfinished(struct context *ctx)
 {
-    if (ctx->ssl_d && !SSL_is_init_finished(ctx->ssl_d) && ctx->ffn > -1 && !ctx->outgoing_data) {
+    if (ctx->ssl_d && !SSL_is_init_finished(ctx->ssl_d) && ctx->transfer_in_progress && ctx->ffn > -1 && !ctx->outgoing_data) {
 	cleanup_file(ctx, ctx->ffn);
 	ftp_log(ctx, LOG_TRANSFER, "i");
 	reply(ctx, MSG_451_Transfer_incomplete);
@@ -50,11 +56,28 @@ static void ssl_upload_unfinished(struct context *ctx)
 }
 #endif
 
-void cleanup_data_ssl_error(struct context *ctx, int cur)
+/* an error or hangup of an open data connection, or a failed read of an upload: a running transfer is not complete */
+void data_failed(struct context *ctx, int cur)
 {
 #ifdef WITH_SSL
+    // an error or hangup during a waiting TLS shutdown: cleanup_data() would keep the connection and its events
+    if (cleanup_data_pending(ctx)) {
+	cleanup_data_pending_end(ctx);	// last: it can free ctx
+	return;
+    }
     ssl_upload_unfinished(ctx);
-    if (ctx->ssl_d) {
+#endif
+    // else cleanup_data() ends an upload with 226, and a download without a final reply
+    if (ctx->transfer_in_progress && (ctx->ffn > -1 || ctx->outgoing_data)) {
+	if (ctx->filename[0])
+	    ftp_log(ctx, LOG_TRANSFER, ctx->outgoing_data ? "o" : "i");
+	reply(ctx, MSG_451_Transfer_incomplete);
+	if (!ctx->list_to_cc)
+	    list_end(ctx);	// the 451 is the final reply of a LIST, NLST or MLSD
+	cleanup_file(ctx, ctx->ffn);
+    }
+#ifdef WITH_SSL
+    if (ctx->ssl_d) {		// no TLS shutdown on a failed connection
 	SSL_free(ctx->ssl_d);
 	ctx->ssl_d = NULL;
     }
@@ -144,7 +167,7 @@ void cleanup_data_pending_end(struct context *ctx __attribute__((unused)))
 }
 
 /* the TLS shutdown of the session end waits for the socket */
-int cleanup_control_pending(struct context *ctx)
+int cleanup_control_pending(struct context *ctx __attribute__((unused)))
 {
 #ifdef WITH_SSL
     return ctx->cfn > -1 && io_get_cb_i(ctx->io, ctx->cfn) == (void *) ssl_cleanup_control;
@@ -168,6 +191,13 @@ void cleanup_control(struct context *ctx, int cur __attribute__((unused)))
 	ftp_log(ctx, LOG_EVENT, ctx->login_logged ? "logout" : "reject");
 
 	if (ctx->ffn < 0 && ctx->dbuf)
+	    cleanup_data(ctx, ctx->dfn);
+
+	// HASH, SITE CHECKSUM or ASCII SIZE: no transfer whose end closes the file
+	if (!ctx->transfer_in_progress && ctx->ffn > -1)
+	    cleanup_file(ctx, ctx->ffn);	// it ends only the file work: the idle and data timers stay
+	// a pending listing sent no data yet; it, a PASV listener and a data connection without a transfer end with the session
+	if ((list_end(ctx) & LIST_END_DATA) || (!ctx->transfer_in_progress && ctx->dfn > -1))
 	    cleanup_data(ctx, ctx->dfn);
 
 #ifdef WITH_SSL
@@ -220,6 +250,9 @@ void cleanup_data(struct context *ctx, int cur __attribute__((unused)))
 #ifdef WITH_SSL
     ssl_upload_unfinished(ctx);
 #endif
+    // HASH or SIZE uses the file and buffer state that the data cleanup resets: it ends here with its 451
+    if (!ctx->transfer_in_progress && ctx->ffn > -1)
+	cleanup_file(ctx, ctx->ffn);
     int ffn = ctx->ffn;
     int outgoing_data = ctx->outgoing_data;
 
@@ -238,6 +271,10 @@ void cleanup_data(struct context *ctx, int cur __attribute__((unused)))
     // the TYPE A line end state of this transfer must not apply to the next one
     ctx->lastchar = 0;
 
+    // a LIST, NLST or MLSD whose data connection (PASV) or address (PORT) ends before xlist_done() sent the listing
+    if (!ctx->list_to_cc && (list_end(ctx) & LIST_END_DATA))
+	reply(ctx, MSG_426_Transfer_aborted);
+
     if (ctx->dfn > -1) {
 	ctx->iomode = IOMODE_dunno, ctx->iomode_fixed = 0;
 	if (cleanup_data_pending(ctx)) {
@@ -245,14 +282,14 @@ void cleanup_data(struct context *ctx, int cur __attribute__((unused)))
 	    return;
 	}
 
-	if (io_sched_del(ctx->io, ctx, (void *) cleanup_data)) {
-	    if (io_get_cb_i(ctx->io, ctx->dfn) == (void *) connect_data)
-		reply(ctx, MSG_431_Opening_datacon_failed);
+	// the accept or connect timer of a data connection that did not open
+	if (io_sched_del(ctx->io, ctx, (void *) data_open_failed)) {
 	    ctx->dbufi = buffer_free_all(ctx->dbufi);
 	    if (ctx->ffn < 0 || io_get_cb_i(ctx->io, ctx->dfn) != (void *) socket2buffer) {
 		ctx->dbuf = buffer_free_all(ctx->dbuf);
 		if (ctx->ffn > -1)
 		    cleanup_file(ctx, ctx->ffn);
+		ffn = -1;	// no transfer to complete below
 	    }
 	}
 
@@ -288,11 +325,75 @@ void cleanup_data(struct context *ctx, int cur __attribute__((unused)))
     DebugOut(DEBUG_PROC | DEBUG_NET);
 }
 
+/* ends the scheduled file work of the session; -1: HASH, SITE CHECKSUM or ASCII SIZE ended before its reply */
+int file_work_end(struct context *ctx)
+{
+    int result = 0, ended = 0;
+
+    // io_sched_del() removes only the top event when it matches
+    while (io_sched_del(ctx->io, ctx, (void *) getchecksum))
+	result = -1;
+    while (io_sched_del(ctx->io, ctx, (void *) getasciisize))
+	result = -1, ctx->lastchar = 0, ctx->bytecount = 0;	// the next ASCII transfer starts without them
+    while (io_sched_del(ctx->io, ctx, (void *) file2buffer))
+	ended = 1;
+    while (io_sched_del(ctx->io, ctx, (void *) skipbytes))
+	ended = 1;
+    if (result)
+	checksum_free(ctx);
+    if (ended)
+	ctx->rest_scan = 0;
+    if (result || ended) {
+	ctx->dbufi = buffer_free_all(ctx->dbufi);
+	ctx->remaining = 0, ctx->offset = 0;
+    }
+    return result;
+}
+
+/* a transfer or LIST that waits for the data connection, or uses it, gets 426 before cleanup_data() */
+void transfer_abort(struct context *ctx)
+{
+    if (!ctx->transfer_in_progress)
+	return;
+    ftp_log(ctx, LOG_TRANSFER, "X");	// as in h_abor()
+    if (!ctx->list_to_cc)
+	list_end(ctx);
+    reply(ctx, MSG_426_Transfer_aborted);
+    cleanup_file(ctx, ctx->ffn);	// first, as in h_abor(): cleanup_data() ends an upload with 226
+}
+
+/* a plain data connection that is open does not get TLS later: it ends when PROT P or AUTH sets TLS for data */
+void data_protection_set(struct context *ctx, int use_tls)
+{
+    ctx->use_tls_d = use_tls;
+#ifdef WITH_SSL
+    if (use_tls && ctx->dfn > -1 && !ctx->ssl_d && io_get_cb_i(ctx->io, ctx->dfn) != (void *) accept_data
+	&& io_get_cb_o(ctx->io, ctx->dfn) != (void *) connect_data)
+	cleanup_data(ctx, ctx->dfn);
+#endif
+}
+
+/* "TLS " in a 125 reply: a set-up data connection keeps the TLS state of its start, a new one gets PROT */
+const char *open_data_tls(struct context *ctx __attribute__((unused)))
+{
+#ifdef WITH_SSL
+    if (ctx->ssl_d || (ctx->use_tls_d && io_get_cb_o(ctx->io, ctx->dfn) == (void *) connect_data))
+	return "TLS ";
+    return "";
+#else
+    return "";
+#endif
+}
+
 int cleanup_file(struct context *ctx, int cur __attribute__((unused)))
 {
     int result = 0;
 
     DebugIn(DEBUG_PROC);
+
+    // no chunk callback may outlive its file; a pending HASH or SIZE gets its final reply here
+    if (ctx->ffn > -1 && file_work_end(ctx))
+	reply(ctx, MSG_451_Command_ended);
 
     if (ctx->ffn > -1) {
 	Debug((DEBUG_PROC, "  ctx->ffn: %d\n", ctx->ffn));
@@ -352,7 +453,6 @@ static void cleanup_context(struct context *ctx, int cur __attribute__((unused))
 
 #ifdef WITH_SSL
     Xfree(&ctx->certsubj);
-    Xfree(&ctx->certsubjaltname);
 #endif
 
     ctx->pst_valid = 0;
@@ -390,6 +490,7 @@ static void cleanup_context(struct context *ctx, int cur __attribute__((unused))
     buffer_free_all(ctx->cbufo);
     buffer_free_all(ctx->dbuf);
     buffer_free_all(ctx->dbufi);
+    checksum_free(ctx);
     free(ctx);
 
     set_proctitle(die_when_idle ? ACCEPT_NEVER : ACCEPT_YES);
@@ -402,7 +503,6 @@ void cleanup(struct context *ctx, int cur __attribute__((unused)))
     struct io_context *io = ctx->io;
     int cfn = ctx->cfn;
     int dfn = ctx->dfn;
-    int ffn = ctx->ffn;
 
     Debug((DEBUG_PROC, "+ %s(%d)\n", __func__, cur));
 
@@ -415,8 +515,6 @@ void cleanup(struct context *ctx, int cur __attribute__((unused)))
 	cleanup_data(ctx, dfn);
     if (dfn > -1 && io_get_ctx(io, dfn))	// ctx still has its data connection: a TLS shutdown waits
 	cleanup_data_pending_end(ctx);
-    if (ffn > -1 && io_get_ctx(io, ffn))
-	cleanup_file(ctx, ffn);
     if (cfn > -1 && io_get_ctx(io, cfn))
 	cleanup_control(ctx, cfn);
 

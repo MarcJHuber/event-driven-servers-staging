@@ -10,13 +10,12 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
-static void xlist_done(struct context *ctx, int);
-
 static void xlist(struct context *ctx, char *arg, enum list_mode mode)
 {
     DebugIn(DEBUG_COMMAND);
 
-    if (ctx->transfer_in_progress)
+    // a pending STAT listing, HASH or SIZE holds the directory or file state of the context
+    if (FILE_STATE_BUSY(ctx) || ctx->listing)
 	reply(ctx, MSG_501_Transfer_in_progress);
     else {
 	ctx->transfer_in_progress = 1;
@@ -30,17 +29,19 @@ static void xlist(struct context *ctx, char *arg, enum list_mode mode)
 	ctx->outgoing_data = 1;
 	ctx->ascii_in_buffer = 1;
 
+	ctx->listing = 1;
 	io_sched_add(ctx->io, ctx, (void *) xlist_done, (time_t) 0, (suseconds_t) 0);
 	list(ctx, arg, mode);
     }
     DebugOut(DEBUG_COMMAND);
 }
 
-static void xlist_done(struct context *ctx, int cur __attribute__((unused)))
+void xlist_done(struct context *ctx, int cur __attribute__((unused)))
 {
     DebugIn(DEBUG_COMMAND);
 
     io_sched_pop(ctx->io, ctx);
+    ctx->listing = 0;
 
     if (!ctx->dbufi && ctx->list_mode == List_mlsd) {
 	reply(ctx, MSG_501_No_such_dir);
@@ -69,8 +70,8 @@ static void xlist_done(struct context *ctx, int cur __attribute__((unused)))
     if (io_get_cb_i(ctx->io, ctx->dfn) == (void *) accept_data) {
 	io_set_i(ctx->io, ctx->dfn);
 	io_clr_o(ctx->io, ctx->dfn);
-	io_set_cb_e(ctx->io, ctx->dfn, (void *) cleanup_data);
-	io_set_cb_h(ctx->io, ctx->dfn, (void *) cleanup_data);
+	io_set_cb_e(ctx->io, ctx->dfn, (void *) data_open_failed);
+	io_set_cb_h(ctx->io, ctx->dfn, (void *) data_open_failed);
     }
 
     if (io_get_cb_o(ctx->io, ctx->dfn) == (void *) buffer2socket) {
@@ -81,7 +82,7 @@ static void xlist_done(struct context *ctx, int cur __attribute__((unused)))
     }
 
     if (io_get_cb_o(ctx->io, ctx->dfn) == (void *) buffer2socket || is_connected(ctx->dfn))
-	replyf(ctx, MSG_125_Starting_dc, "ASCII", ctx->use_tls_d ? "TLS " : "");
+	replyf(ctx, MSG_125_Starting_dc, "ASCII", open_data_tls(ctx));
     else
 	replyf(ctx, MSG_150_Opening_dc, "ASCII", ctx->use_tls_d ? "TLS " : "");
 

@@ -34,7 +34,7 @@ void set_out_d(struct context *ctx, int i __attribute__((unused)))
 	io_set_o(ctx->io, ctx->dfn);
 }
 
-void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
+static void buffer2socket_mapped(struct context *ctx, int cur __attribute__((unused)))
 {
     ssize_t l = -1;
     struct buffer *db;
@@ -43,9 +43,20 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 
     io_sched_renew_proc(ctx->io, ctx, (void *) cleanup);
 
-    sigbus_cur = ctx->ffn;
 
     ctx->buffer_filled = 0;
+
+#if defined(WITH_SENDFILE) && defined(WITH_SSL)
+    // sendfile() writes past TLS: an ESTA or ESTP connection keeps the TLS of its start after PROT C and RETR
+    if (ctx->iomode == IOMODE_sendfile && ctx->ssl_d) {
+#ifdef WITH_MMAP
+	if (use_mmap)
+	    ctx->iomode = IOMODE_mmap, ctx->iomode_fixed = 0;
+	else
+#endif				/* WITH_MMAP */
+	    ctx->iomode = IOMODE_read, ctx->iomode_fixed = 1;
+    }
+#endif
 
     if (ctx->iomode == IOMODE_read
 #ifdef WITH_MMAP
@@ -133,8 +144,6 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 	&& !ctx->zstream
 #endif
 	) {
-	if (ctx->transfer_in_progress && ctx->filename[0])
-	    ftp_log(ctx, LOG_TRANSFER, "O");	// no data: an empty file or a restart point at the end
 	if (ctx->mode != 'z' || ctx->filesize == 0
 #ifdef WITH_ZLIB
 	    || ctx->deflate_level == 0
@@ -143,6 +152,8 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 	    reply(ctx, MSG_226_Transfer_complete);
 	else
 	    replyf(ctx, MSG_226_Transfer_completeZ, (int) (100 * ctx->bytecount / ctx->filesize), ctx->filesize - ctx->bytecount);
+	if (ctx->transfer_in_progress && ctx->filename[0])
+	    ftp_log(ctx, LOG_TRANSFER, "O");	// no data: an empty file or a restart point at the end
 
 	cleanup_file(ctx, ctx->ffn);
 	cleanup_data(ctx, ctx->dfn);
@@ -179,6 +190,14 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 	    ctx->offset = 0;
 	    Debug((DEBUG_BUFFER, "- %s: sendfile fallback\n", __func__));
 	    return;
+	}
+	if (l == 0 && min > 0) {	// nothing sent: at the end of a file that became shorter, else a BSD EAGAIN
+	    struct stat st;
+	    if (fstat(ctx->ffn, &st) || st.st_size <= ctx->offset) {
+		data_failed(ctx, ctx->dfn);
+		Debug((DEBUG_BUFFER, "- %s: file shorter\n", __func__));
+		return;
+	    }
 	}
 	ctx->iomode_fixed = 1, ctx->remaining -= l;
     }				/* IOMODE_sendfile */
@@ -341,8 +360,6 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 	&& !ctx->zstream
 #endif
 	) {
-	if (ctx->filename[0])
-	    ftp_log(ctx, LOG_TRANSFER, "O");
 	if (ctx->mode != 'z' || ctx->filesize == 0
 #ifdef WITH_ZLIB
 	    || ctx->deflate_level == 0
@@ -351,6 +368,8 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 	    reply(ctx, MSG_226_Transfer_complete);
 	else
 	    replyf(ctx, MSG_226_Transfer_completeZ, (int) (100 * ctx->bytecount / ctx->filesize), ctx->filesize - ctx->bytecount);
+	if (ctx->filename[0])
+	    ftp_log(ctx, LOG_TRANSFER, "O");	// after the 226 Z reply: ftp_log() resets bytecount
 	ctx->bytecount = 0;
 	cleanup_data(ctx, ctx->dfn);
     } else if (calculate_shape(ctx)) {
@@ -360,3 +379,5 @@ void buffer2socket(struct context *ctx, int cur __attribute__((unused)))
 
     DebugOut(DEBUG_BUFFER);
 }
+
+SIGBUS_GUARD(buffer2socket, buffer2socket_mapped)

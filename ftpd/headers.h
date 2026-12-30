@@ -135,8 +135,8 @@ WHERE int nlst_files_only INITVAL(0);
 WHERE int hide_version INITVAL(0);
 WHERE u_long id_max INITVAL(0);
 WHERE mavis_ctx *mcx INITVAL(NULL);
-WHERE int sigbus_cur INITVAL(-1);
-WHERE jmp_buf sigbus_jmpbuf;
+WHERE struct context *volatile sigbus_ctx;	/* the session of the running SIGBUS_GUARD() read */
+WHERE sigjmp_buf sigbus_jmpbuf;
 WHERE struct context *ctx_spawnd INITVAL(NULL);
 WHERE struct io_context *io INITVAL(NULL);
 WHERE int nfds_max;
@@ -259,11 +259,26 @@ void cleanup_control(struct context *, int);
 int cleanup_data_pending(struct context *);
 void cleanup_data_pending_end(struct context *);
 int cleanup_control_pending(struct context *);
-void cleanup_data_ssl_error(struct context *, int);
+void data_failed(struct context *, int);
+const char *open_data_tls(struct context *);
 void cleanup_control_ssl_error(struct context *, int);
 void cleanup_ident(struct context *, int);
 void cleanup_spawnd(struct context *, int);
 int cleanup_file(struct context *, int);
+int auth_cancel(struct context *);
+void auth_failure_delay(struct context *);
+void data_open_failed(struct context *, int);
+void transfer_abort(struct context *);
+void data_protection_set(struct context *, int);
+#define FILE_STATE_BUSY(ctx) ((ctx)->transfer_in_progress || (ctx)->ffn > -1)	/* a transfer, HASH or SIZE */
+/* HASH, SIZE or a data listing: a data connection would use their file or buffer state */
+#define DATA_STATE_BUSY(ctx) (((ctx)->ffn > -1 && !(ctx)->transfer_in_progress) || ((ctx)->listing && !(ctx)->list_to_cc))
+#define LIST_END_DATA 1
+#define LIST_END_STAT 2
+int list_end(struct context *);
+void xlist_done(struct context *, int);
+void stat_list_done(struct context *);
+int file_work_end(struct context *);
 
 void ident_init(void);
 void ident_out(struct context *);
@@ -274,6 +289,20 @@ char *cook(struct context *cur, char *, char *, char *, int);
 void catchhup(int);
 
 void setup_sig_bus(void);
+void sigbus_end(struct context *);
+/* fn calls body; a SIGBUS in a mapped file comes back here (catchbus()), and sigbus_end() ends the file work */
+#define SIGBUS_GUARD(fn, body) \
+void fn(struct context *ctx, int cur) \
+{ \
+    if (sigsetjmp(sigbus_jmpbuf, 1)) { \
+	sigbus_ctx = NULL; \
+	sigbus_end(ctx); \
+	return; \
+    } \
+    sigbus_ctx = ctx; \
+    body(ctx, cur); \
+    sigbus_ctx = NULL; \
+}
 
 int chunk_get(struct context *, off_t *);
 int chunk_release(struct context *, off_t);
@@ -373,6 +402,7 @@ void logout_421(struct context *);
 int is_connected(int);
 void connect_port(struct context *);
 void do_accept_c(struct context *, int);
+void ssl_set_certsubj(struct context *);
 void accept_data(struct context *, int);
 void connect_data(struct context *, int);
 void accept_control(struct context *, int);
@@ -380,6 +410,9 @@ void buffer2socket(struct context *, int);
 void set_out_d(struct context *, int);
 void socket2buffer(struct context *, int);
 void file2buffer(struct context *, int);
+void getchecksum(struct context *, int);
+void getasciisize(struct context *, int);
+void skipbytes(struct context *, int);
 void buffer2file(struct context *, int);
 void socket2control(struct context *, int);
 void control2socket(struct context *, int);
@@ -405,6 +438,7 @@ enum list_mode {
 void list(struct context *, char *, enum list_mode);
 void list_stat(struct context *, char *);
 void list_mlst(struct context *, char *);
+void checksum_free(struct context *);
 
 #define CONV_NONE	0
 #define CONV_MD5	1
@@ -552,6 +586,8 @@ struct context {
     u_int passive_transfer:1;
     u_int epsv_all:1;
     u_int transfer_in_progress:1;
+    u_int listing:1;		/* xlist_done() or stat_list_done() is scheduled */
+    u_int rest_scan:1;		/* skipbytes() searches the ASCII restart point: no upload input yet */
     u_int outgoing_data:1;
     u_int use_ascii:1;
     u_int list_to_cc:1;
@@ -661,8 +697,6 @@ struct context {
     regex_t *incoming;
 #ifdef WITH_SSL
     char *certsubj;		/* authenticated certificate subject */
-    char *certsubjaltname;	/* authenticated subject alternative name */
-    int certdepth;
     SSL *ssl_c;			/* control connection TLS context */
     SSL *ssl_d;			/* data connection TLS context */
 #endif				/* WITH_SSL */
@@ -678,6 +712,7 @@ struct context {
 	u_int crc32;
 	myMD5_CTX md5context;
     } checksum;
+    struct md_method *md_running;	/* the method of the pending HASH or SITE CHECKSUM */
 #ifdef WITH_SSL
     EVP_MD_CTX *mdctx;		/* NULL unless an EVP checksum method runs */
 #endif
@@ -731,7 +766,6 @@ struct service_req requests[] = {
     { "ESTP", h_estp, 0, 0, 0, IDX_ESTP, ACL_LOGIN, },
     { "FEAT", h_feat, 0, 0, 0, IDX_FEAT, ACL_CONNECT, },
     { "HASH", h_hash, 0, 0, 1, IDX_HASH, ACL_CONNECT, },
-    { "HELP", h_hash, 0, 0, 0, IDX_HASH, ACL_CONNECT, },
     { "HELP", h_help, 0, 0, 0, IDX_HELP, ACL_CONNECT, },
     { "HOST", h_host, 1, 0, 0, IDX_HOST, ACL_CONNECT, },
     { "LANG", h_lang, 0, 0, 0, IDX_LANG, ACL_CONNECT, },

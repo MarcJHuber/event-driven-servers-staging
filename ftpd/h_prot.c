@@ -19,14 +19,16 @@ void h_prot(struct context *ctx, char *arg)
 
     if (ctx->protected_buffer_size)
 	reply(ctx, MSG_503_PBSZ_INCOMPLETE);
+    else if (ctx->transfer_in_progress)	// the transfer keeps the protection of its 150 reply
+	reply(ctx, MSG_501_Transfer_in_progress);
     else
 	switch (tolower((int) *arg)) {
 	case 'c':
-	    ctx->use_tls_d = 0;
+	    data_protection_set(ctx, 0);
 	    reply(ctx, MSG_200_PROT_C_APPLIED);
 	    break;
 	case 'p':
-	    ctx->use_tls_d = 1;
+	    data_protection_set(ctx, 1);
 	    reply(ctx, MSG_200_PROT_P_APPLIED);
 	    break;
 	default:

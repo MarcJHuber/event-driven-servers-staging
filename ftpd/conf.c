@@ -889,7 +889,7 @@ static enum ftp_acl_type parse_aclregex(struct sym *sym, struct acl_element *ae,
 #ifdef WITH_PCRE2
 	PCRE2_SIZE erroffset;
 	ae->blob.p =
-	    pcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_MULTILINE | FTPD_PCRE2_UTF | (ic ? PCRE2_CASELESS : 0), &errcode, &erroffset, NULL);
+	    pcre2_compile((PCRE2_SPTR8) sym->buf, PCRE2_ZERO_TERMINATED, PCRE2_DOLLAR_ENDONLY | PCRE2_DOTALL | FTPD_PCRE2_UTF | (ic ? PCRE2_CASELESS : 0), &errcode, &erroffset, NULL);
 	if (!ae->blob.p) {
 	    PCRE2_UCHAR buffer[256];
 	    pcre2_get_error_message(errcode, buffer, sizeof(buffer));
@@ -902,7 +902,7 @@ static enum ftp_acl_type parse_aclregex(struct sym *sym, struct acl_element *ae,
 #endif
     }
     ae->blob.r = calloc(1, sizeof(regex_t));
-    errcode = regcomp(ae->blob.r, sym->buf, REG_EXTENDED | REG_NOSUB | REG_NEWLINE | (ic ? REG_ICASE : 0));
+    errcode = regcomp(ae->blob.r, sym->buf, REG_EXTENDED | REG_NOSUB | (ic ? REG_ICASE : 0));
     if (errcode) {
 	char e[160];
 	regerror(errcode, ae->blob.r, e, sizeof(e));
@@ -1173,7 +1173,7 @@ void parse_decls(struct sym *sym)
 	    parse_aclconf(sym, ARG_BOOL, &resolve_ids, NULL);
 	    continue;
 	case S_allowdotfiles:
-	    // dotfiles [ acl [not] <aclname> ] = (permit|deny)
+	    // allow-dotfiles [ acl [not] <aclname> ] = (permit|deny)
 	    parse_aclconf(sym, ARG_BOOL, &allow_dotfiles, NULL);
 	    continue;
 	case S_authenticationfailures:
@@ -1646,7 +1646,7 @@ void parse_decls(struct sym *sym)
 	    case S_auth:
 		sym_get(sym);
 		parse(sym, S_equal);
-		ssl_auth = S_permit == parse_bool(sym);
+		ssl_auth = parse_bool(sym);
 		continue;
 	    case S_cafile:
 		sym_get(sym);
@@ -1663,7 +1663,7 @@ void parse_decls(struct sym *sym)
 	    case S_required:
 		sym_get(sym);
 		parse(sym, S_equal);
-		ssl_auth_req = S_permit == parse_bool(sym);
+		ssl_auth_req = parse_bool(sym);
 		continue;
 	    case S_depth:
 		sym_get(sym);
@@ -1679,7 +1679,7 @@ void parse_decls(struct sym *sym)
 	    case S_olddraft:
 		sym_get(sym);
 		parse(sym, S_equal);
-		ssl_old_draft = S_permit == parse_bool(sym);
+		ssl_old_draft = parse_bool(sym);
 		continue;
 	    default:
 		parse_error_expect(sym, S_certfile, S_keyfile,

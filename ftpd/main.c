@@ -136,7 +136,6 @@ int main(int argc, char **argv, char **envp)
 
     mavis_init(mcx, MAVIS_API_VERSION, MAVIS_TOKEN_VERSION);
 
-    setjmp(sigbus_jmpbuf);
 
     io_main(io);
 }
