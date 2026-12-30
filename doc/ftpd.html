@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">FTP Daemon (legacy, no longer maintained)</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: 297ae577add8f4a893ea21905a6f492316b7f86a $<br></span>
+<span class="releaseinfo">$Id: e4166820b883fca12fdd0c0bba54979880ce2962 $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -46,16 +46,16 @@
 <dt>4.2. <a class="lk" href="#AEN581">ACL-based Configuration</a></dt>
 <dt>4.3. <a class="lk" href="#AEN1286">Path-rewriting using PCRE</a></dt>
 <dt>4.4. <a class="lk" href="#AEN1306">TLS support</a></dt>
-<dt>4.5. <a class="lk" href="#AEN1362">MAVIS Configuration</a></dt>
+<dt>4.5. <a class="lk" href="#AEN1364">MAVIS Configuration</a></dt>
 </dl>
 </dd>
-<dt>5. <a class="lk" href="#AEN1380">Wildcard patterns</a></dt>
-<dt>6. <a class="lk" href="#AEN1404">Magic cookie substitution</a></dt>
-<dt>7. <a class="lk" href="#AEN1513">Sample configuration</a></dt>
-<dt>8. <a class="lk" href="#AEN1518">Railroad Diagrams</a></dt>
-<dt>9. <a class="lk" href="#AEN1815">Bugs</a></dt>
-<dt>10. <a class="lk" href="#AEN1833">References</a></dt>
-<dt>11. <a class="lk" href="#AEN1875">Copyrights and Acknowledgements</a></dt>
+<dt>5. <a class="lk" href="#AEN1382">Wildcard patterns</a></dt>
+<dt>6. <a class="lk" href="#AEN1406">Magic cookie substitution</a></dt>
+<dt>7. <a class="lk" href="#AEN1515">Sample configuration</a></dt>
+<dt>8. <a class="lk" href="#AEN1520">Railroad Diagrams</a></dt>
+<dt>9. <a class="lk" href="#AEN1817">Bugs</a></dt>
+<dt>10. <a class="lk" href="#AEN1835">References</a></dt>
+<dt>11. <a class="lk" href="#AEN1877">Copyrights and Acknowledgements</a></dt>
 </dl>
 </div>
 <div class="section">
@@ -775,7 +775,7 @@ binary-only acl binary = permit</pre></td>
 <pre class="screen">deflate-level default = 7</pre></td>
 </tr>
 <tr>
-<td rowspan="3"><tt class="literal">dotfiles</tt></td>
+<td rowspan="3"><tt class="literal">allow-dotfiles</tt></td>
 <td colspan="2">Permit or deny access to files starting with a dot.</td>
 </tr>
 <tr>
@@ -1147,10 +1147,11 @@ rewrite "^/tmp/test123"         "$0"                     R</pre></div>
 <p><tt class="literal">tls required =</tt> <span class="emphasis"><i class="emphasis">Boolean</i></span></p>
 </li>
 <li>
-<p><tt class="literal">tls cafile =</tt> <span class="emphasis"><i class="emphasis">CAFile</i></span></p>
+<p><tt class="literal">tls ca-file =</tt> <span class="emphasis"><i class="emphasis">CAFile</i></span></p>
 </li>
 <li>
-<p><tt class="literal">tls capath =</tt> <span class="emphasis"><i class="emphasis">CAPath</i></span></p>
+<p><tt class="literal">tls ca-path =</tt> <span class="emphasis"><i class="emphasis">CAPath</i></span></p>
+<p>CAPath is one directory, or a list of directories with a colon between them. With <tt class="literal">tls auth</tt>, ftpd stops at startup when CAFile and CAPath are not set, when it cannot load CAFile, or when an entry of CAPath is not a directory.</p>
 </li>
 <li>
 <p><tt class="literal">tls depth =</tt> <span class="emphasis"><i class="emphasis">Depth</i></span></p>
@@ -1163,13 +1164,13 @@ rewrite "^/tmp/test123"         "$0"                     R</pre></div>
 </li>
 </ul>
 <p>The <tt class="literal">auth</tt> keyword enables client certificate based authentication. This requires some further configuration within the <tt class="literal">auth</tt> MAVIS module. Certificate based authentication will require at least OpenSSL version 0.9.7.</p>
-<p>If <tt class="literal">old-draft</tt> is specified, the daemon responds with a <tt class="literal">234</tt> instead of a <tt class="literal">334</tt> message after successfully negotiating TLS. This enables use of clients conforming to older versions of <tt class="literal">draft-murray-auth-ftp-ssl</tt>. It is recommended not to use that option, but to fix the client.</p>
+<p>If <tt class="literal">old-draft</tt> is specified, the daemon responds with a <tt class="literal">334</tt> instead of a <tt class="literal">234</tt> message after successfully negotiating TLS. This enables use of clients conforming to older versions of <tt class="literal">draft-murray-auth-ftp-ssl</tt>. It is recommended not to use that option, but to fix the client.</p>
 <p><tt class="literal">keyfile</tt> may be omitted, it defaults to <span class="emphasis"><i class="emphasis">CertFile</i></span>.</p>
 <p>All this is unset by default.</p>
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN1362" id="AEN1362">4.5. MAVIS Configuration</a></h3>
+<h3 class="section"><a name="AEN1364" id="AEN1364">4.5. MAVIS Configuration</a></h3>
 <p>Directives to configure the MAVIS backends are:</p>
 <ul>
 <li>
@@ -1185,7 +1186,7 @@ rewrite "^/tmp/test123"         "$0"                     R</pre></div>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1380" id="AEN1380">5. Wildcard patterns</a></h2>
+<h2 class="section"><a name="AEN1382" id="AEN1382">5. Wildcard patterns</a></h2>
 <p>Limited file name globbing for the <tt class="literal">LIST</tt> and <tt class="literal">NLST</tt> commands is implemented for files in the current working directory.</p>
 <p>Recognized glob patterns are:</p>
 <ul>
@@ -1203,7 +1204,7 @@ rewrite "^/tmp/test123"         "$0"                     R</pre></div>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1404" id="AEN1404">6. Magic cookie substitution</a></h2>
+<h2 class="section"><a name="AEN1406" id="AEN1406">6. Magic cookie substitution</a></h2>
 <p>The magic cookies used are partially compatible to those utilized by <span class="bold"><b class="emphasis">wu-ftpd</b></span>. Text and files specified using the configuration directives <span class="bold"><b class="emphasis">banner</b></span>, <span class="bold"><b class="emphasis">goodbye</b></span>, <span class="bold"><b class="emphasis">greeting</b></span>, <span class="bold"><b class="emphasis">readme</b></span> and <span class="bold"><b class="emphasis">welcome</b></span> are subject to cookie substitution.</p>
 <p>Available conversions are:</p>
 <ul>
@@ -1295,7 +1296,7 @@ rewrite "^/tmp/test123"         "$0"                     R</pre></div>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1513" id="AEN1513">7. Sample configuration</a></h2>
+<h2 class="section"><a name="AEN1515" id="AEN1515">7. Sample configuration</a></h2>
 <p>This is from the <tt class="literal">ftpd/sample</tt> directory:</p>
 <pre class="screen">#!../obj.darwin-9.6.0-i386/ftpd
 id = spawnd {
@@ -1324,7 +1325,7 @@ id = ftpd {
 }</pre></div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1518" id="AEN1518">8. Railroad Diagrams</a></h2>
+<h2 class="section"><a name="AEN1520" id="AEN1520">8. Railroad Diagrams</a></h2>
 <div class="mediaobject">
 <p><img alt="" src="railroad/ftpd/AcceptExpr.svg"></p>
 <div class="caption">
@@ -1580,7 +1581,7 @@ id = ftpd {
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1815" id="AEN1815">9. Bugs</a></h2>
+<h2 class="section"><a name="AEN1817" id="AEN1817">9. Bugs</a></h2>
 <ul>
 <li>
 <p>The server doesn't perform a <tt class="literal">chroot</tt>(2).</p>
@@ -1601,7 +1602,7 @@ id = ftpd {
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1833" id="AEN1833">10. References</a></h2>
+<h2 class="section"><a name="AEN1835" id="AEN1835">10. References</a></h2>
 <p>The FTP Daemon hopefully conforms to the following standards and drafts:</p>
 <ul>
 <li>
@@ -1665,7 +1666,7 @@ id = ftpd {
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1875" id="AEN1875">11. Copyrights and Acknowledgements</a></h2>
+<h2 class="section"><a name="AEN1877" id="AEN1877">11. Copyrights and Acknowledgements</a></h2>
 <p>Please see the source for copyright and licensing information of individual files.</p>
 <ul>
 <li>
@@ -1704,7 +1705,7 @@ id = ftpd {
 </li>
 <li>
 <p>The end-user documentation included with the redistribution, if any, must include the following acknowledgment:</p>
-<a name="AEN1921" id="AEN1921"></a>
+<a name="AEN1923" id="AEN1923"></a>
 <blockquote class="BLOCKQUOTE">
 <p>This product includes software developed by Marc Huber (<code class="email">&lt;<a class="lk" href="mailto:Marc.Huber@web.de">Marc.Huber@web.de</a>&gt;</code>).</p>
 </blockquote>

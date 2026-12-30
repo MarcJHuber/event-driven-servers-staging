@@ -2,7 +2,7 @@ FTP Daemon (legacy, no longer maintained)
 
 Marc Huber
 
-   $Id: 297ae577add8f4a893ea21905a6f492316b7f86a $
+   $Id: e4166820b883fca12fdd0c0bba54979880ce2962 $
      __________________________________________________________
 
    Table of Contents
@@ -489,7 +489,8 @@ chmod-mask file = 0600
    Example:
 deflate-level default = 7
 
-   dotfiles Permit or deny access to files starting with a dot.
+   allow-dotfiles Permit or deny access to files starting with a
+   dot.
    Type of Argument Boolean
    Default Value deny
    fake-group Sets the group name to display in directory listings
@@ -688,8 +689,12 @@ rewrite "^/tmp/test123"         "$0"                     R
      * tls passphrase = PassPhrase
      * tls auth = Boolean
      * tls required = Boolean
-     * tls cafile = CAFile
-     * tls capath = CAPath
+     * tls ca-file = CAFile
+     * tls ca-path = CAPath
+       CAPath is one directory, or a list of directories with a
+       colon between them. With tls auth, ftpd stops at startup
+       when CAFile and CAPath are not set, when it cannot load
+       CAFile, or when an entry of CAPath is not a directory.
      * tls depth = Depth
      * tls ciphers = Ciphers
      * tls old-draft = Boolean
@@ -699,8 +704,8 @@ rewrite "^/tmp/test123"         "$0"                     R
    the auth MAVIS module. Certificate based authentication will
    require at least OpenSSL version 0.9.7.
 
-   If old-draft is specified, the daemon responds with a 234
-   instead of a 334 message after successfully negotiating TLS.
+   If old-draft is specified, the daemon responds with a 334
+   instead of a 234 message after successfully negotiating TLS.
    This enables use of clients conforming to older versions of
    draft-murray-auth-ftp-ssl. It is recommended not to use that
    option, but to fix the client.
