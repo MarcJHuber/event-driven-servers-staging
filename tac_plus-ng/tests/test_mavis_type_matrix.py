@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import os
+import secrets
 import shutil
 import string
 import struct
@@ -268,8 +269,8 @@ def system_user_problem():
 
 CHPW_REFUSED = {"CHPW": "Password change is not supported."}
 # mavis_tacplus-ng-demo-mfa.pl accepts the second factor of user U once /tmp/mfa-U-succeeded is there (it waits up to
-# 10 s for it), and removes the file; one user name for each test process
-MFA_DEMO_USER = f"mfademo{os.getpid()}"
+# 10 s for it), and removes the file; a random part keeps a file of an earlier run with the same PID from a match
+MFA_DEMO_USER = f"mfademo{os.getpid()}x{secrets.token_hex(4)}"
 PAM_MT = pam_module("pammavis-mt", "external-mt")
 PAM = pam_module("pammavis", "external")
 AUTH_CHPW = frozenset({"AUTH", "CHPW"})
