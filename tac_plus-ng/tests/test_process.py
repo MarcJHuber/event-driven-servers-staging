@@ -2142,14 +2142,17 @@ class ListenerAtTheStart(DaemonTestCase):
         path = path or d.stderr_path
         wait_for(self, lambda: line in self.text(path), lambda: "%r not in %s:\n%s" % (line, path, self.text(path)))
 
-    def spawn(self, listener, port=0, stdin=subprocess.DEVNULL, stderr=None, preexec_fn=None, env=None, asan_options="",
-              extra=""):
-        """spawnd with a listener on port (0: any free port) and the listener text, started here; its stdout file.
+    def spawn(self, listener, stdin=subprocess.DEVNULL, stderr=None, preexec_fn=None, env=None, asan_options="",
+              extra="", check=True):
+        """spawnd with a listener of the listener text on 127.0.0.1, started here; its stdout file.
 
-        Returns when spawnd has a worker (it bound its listeners) or has exited.
+        Returns when spawnd has a worker (it bound its listeners) or has exited. check=False: spawnd exits on purpose,
+        so the crash detectors do not run at the end (as start_daemon()). Else the first listener of the template gets
+        a free port, for the probe of the crash detectors; with check=False it has port 0.
         """
         d = Daemon(POLICY, name=self.id().split(".")[-1], spawnd=extra + "\tlisten { address = 127.0.0.1 %s }\n" % listener)
-        d.port = port
+        d.port = free_port("127.0.0.1") if check else 0
+        d.baseline = None
         d.write_config()
         stdout = os.path.join(d.tmp, "stdout.log")
         with open(d.stderr_path, "ab") as f, open(stdout, "ab") as out:
@@ -2158,8 +2161,10 @@ class ListenerAtTheStart(DaemonTestCase):
             d.proc = subprocess.Popen([binary(), "-f", d.cfg], stdin=stdin, stdout=out, stderr=f if stderr is None else stderr,
                                       env=env, preexec_fn=preexec_fn)
         self._scratch.append(d)
-        self.addCleanup(self._finish_daemon, d, False)
+        self.addCleanup(self._finish_daemon, d, check)
         wait_for(self, lambda: d.workers() or d.proc.poll() is not None, "spawnd did not start a worker or exit")
+        if check:
+            d.baseline = detect.Baseline(d)
         return d, stdout
 
     def wrapper(self, source):
@@ -2190,7 +2195,7 @@ class ListenerAtTheStart(DaemonTestCase):
                 log = os.path.join(os.path.dirname(lib), "forks-" + protocol)
                 # a gcc build: the wrapper comes before libasan
                 d, stdout = self.spawn("port = %d protocol = %s" % (port, protocol), env={"LD_PRELOAD": lib, "FORK_LOG": log},
-                                       asan_options=":verify_asan_link_order=0")
+                                       asan_options=":verify_asan_link_order=0", check=False)
                 self.assert_exit(d)
                 self.assertFalse(os.path.exists(log), "spawnd forked before it exited")
                 self.assertIn(self.line(port) + self.exit_line(port), self.text(d.stderr_path))
@@ -2201,7 +2206,8 @@ class ListenerAtTheStart(DaemonTestCase):
         """Another socket with SO_REUSEADDR can bind the port too and listen first: listen() of spawnd fails."""
         lib = self.wrapper(LISTEN_FAILS)
         # the second listen() fails; a gcc build: the wrapper comes before libasan
-        d, _ = self.spawn("port = 0", env={"LD_PRELOAD": lib, "LISTEN_FAILS": "2"}, asan_options=":verify_asan_link_order=0")
+        d, _ = self.spawn("port = 0", env={"LD_PRELOAD": lib, "LISTEN_FAILS": "2"}, asan_options=":verify_asan_link_order=0",
+                          check=False)
         self.assert_exit(d)
         self.assertIn(self.line(0, "listen on") + self.exit_line(0), self.text(d.stderr_path))
 
@@ -2212,7 +2218,7 @@ class ListenerAtTheStart(DaemonTestCase):
         r, w = os.pipe()
         os.close(r)
         try:
-            d, _ = self.spawn("port = %d" % port, stderr=w)
+            d, _ = self.spawn("port = %d" % port, stderr=w, check=False)
         finally:
             os.close(w)
         self.assert_exit(d)
@@ -2256,7 +2262,7 @@ class ListenerAtTheStart(DaemonTestCase):
         _, port = self.held()
         inetd = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(inetd.close)
-        d, stdout = self.spawn("port = %d" % port, stdin=inetd)
+        d, stdout = self.spawn("port = %d" % port, stdin=inetd, check=False)
         self.assert_exit(d)
         self.assertEqual(self.text(d.stderr_path) + self.text(stdout), "")
 
