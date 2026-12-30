@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: a9656e6a351332311968cbdbbf4b4b876768e96b $
+   $Id: 450843a24af3cf494c24c594f7f4e2f01afcca6a $
      __________________________________________________________
 
    Table of Contents
@@ -3549,7 +3549,9 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"
    If the left-hand side of a string or REGEX condition has no
    value (for example user.original before a rewrite, or vrf on
    Linux without a VRF), a condition with == is false, and a
-   condition with != is true.
+   condition with != is true. This also applies to a radius[attr]
+   condition on a missing attribute, or on an attribute that the
+   daemon cannot read as its dictionary type.
 
    On the left-hand side of a condition, a TACACS+ value with a
    NUL byte ends at the first NUL (for example user, port, service
@@ -3558,6 +3560,15 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"
    variables ${cmd} and ${args} continue after a NUL and show it
    as \000. This also applies to a string with log variables on
    the left-hand side of a condition.
+
+   A RADIUS text value with a NUL byte also ends at the first NUL:
+   User-Name, Calling-Station-Id (client.address), NAS-Port-Id
+   (device.port) and a text attribute in radius[attr]. This also
+   applies to a PCRE2 REGEX. If no text is before the NUL, the
+   value is missing. If NAS-Port-Id is missing, NAS-Port gives
+   device.port. The log variables ${cmd}, ${args} and ${rargs} of
+   a RADIUS request continue after a NUL and show it as \000,
+   within the length limits of the log.
 
    With regex-match-case = no, a PCRE2 regular expression matches
    UTF-8 characters. If the value has a byte that is not part of a
