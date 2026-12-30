@@ -536,7 +536,7 @@ id = tactester {
                     conn.settimeout(30)
                     for i, body in enumerate(replies):
                         hdr = exact(conn, 12)
-                        exact(conn, struct.unpack("!I", hdr[8:12])[0])
+                        requests.append(exact(conn, struct.unpack("!I", hdr[8:12])[0]))
                         n = length if length is not None and i == len(replies) - 1 else len(body)
                         # the version and session of the request, the next sequence number, TAC_PLUS_UNENCRYPTED_FLAG
                         reply = hdr[:2] + bytes([hdr[2] + 1, 1]) + hdr[4:8] + struct.pack("!I", n) + body
@@ -550,11 +550,12 @@ id = tactester {
             except Exception as e:
                 errors.append(e)
 
-        sent, errors = [], []
+        sent, errors, requests = [], [], []
         t = threading.Thread(target=answer, daemon=True)
         t.start()
         self.addCleanup(t.join, 30)
         self.server = (t, sent, errors, len(replies))
+        self.requests = requests    # the body of each request
         return srv.getsockname()[1]
 
     def client(self, port, *args):
@@ -607,6 +608,33 @@ id = tactester {
                 args = self.MODES[name.replace("largest ", "")][0]
                 port = self.serve(body, split=name.startswith("largest"))
                 self.assertEqual(self.client(port, *args), [args[1] + " ack"])
+
+    def test_authen_method(self):
+        """-M sets authen_method in the authorization and the accounting request (RFC 8907 6.1, 7.1); tacplus is the
+        default."""
+        methods = {"none": 0x01, "line": 0x03, "enable": 0x04, "local": 0x05, "tacplus": 0x06, "radius": 0x10}
+        for mode, reply, offset in (("authz", author_reply(AUTHOR_PASS_ADD), 0), ("acct", acct_reply(ACCT_SUCCESS), 1)):
+            for name, method in [(None, 0x06)] + list(methods.items()):
+                with self.subTest(mode=mode, method=name):
+                    port = self.serve([reply])
+                    args = ["-M", name] if name else []
+                    self.assertEqual(self.client(port, "-m", mode, *args), [mode + " ack"])
+                    self.assertEqual(self.requests[0][offset], method)
+
+    def test_unknown_authen_method(self):
+        p = subprocess.run([tactester.binary(), "-M", "krb5"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           stdin=subprocess.DEVNULL, timeout=30, env=sanitizer_env(), check=False)
+        self.assertEqual((p.returncode, p.stdout.decode()),
+                         (255, 'Unknown TACACS+ authentication method "krb5", recognized methods are: none line enable '
+                               'local tacplus radius\n'))
+
+    def test_usage_lists_each_option_once(self):
+        p = subprocess.run([tactester.binary(), "-x"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           stdin=subprocess.DEVNULL, timeout=30, env=sanitizer_env(), check=False)
+        options = re.findall(r"(?m)^  (-\w)", p.stdout.decode())
+        self.assertEqual((p.returncode, len(options), sorted(set(options))),
+                         (255, len(set(options)), ["-A", "-C", "-I", "-M", "-P", "-R", "-S", "-T", "-d", "-m", "-p",
+                                                   "-s", "-u"]))
 
     def test_authorization_arguments_after_a_server_message(self):
         args = [b"priv-lvl=15", b"cmd=show"]

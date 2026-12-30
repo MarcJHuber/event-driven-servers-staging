@@ -369,14 +369,13 @@ static void usage()
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -P                  parse only\n");
     fprintf(stderr, "  -d <debuglevel>     (set debug level)\n");
-    fprintf(stderr, "  -A <attribute>      attributes for acct/authz\n");
     fprintf(stderr, "  -u <user>           user name [%s]\n", arg_user);
     fprintf(stderr, "  -p <password>       user password [%s]\n", arg_pass);
     fprintf(stderr, "  -m <mode>           (authc, authz, acct) [authz]\n");
     fprintf(stderr, "  -R <client_ip>      remote client ip [127.0.0.1]\n");
     fprintf(stderr, "  -T <tty_port>       tty name [%s]\n", arg_tty);
     fprintf(stderr, "  -A <authen_type>    TACACS+ authen_type (ascii, pap) [ascii]\n");
-    fprintf(stderr, "  -M <authen_method>  [tacacsplus]\n");
+    fprintf(stderr, "  -M <authen_method>  TACACS+ authen_method (none, line, enable, local, tacplus, radius) [tacplus]\n");
     fprintf(stderr, "  -S <authen_service> TACACS+ authen_service (login, enable) [login]\n");
     fprintf(stderr, "  -C <config_file>    [%s]\n", arg_config);
     fprintf(stderr, "  -I <config_id>      [%s]\n", arg_config_id);
@@ -446,7 +445,7 @@ int main(int argc, char *argv[])
 	    else if (!strcmp(optarg, "acct"))
 		mode = AAA_ACCT;
 	    else {
-		fprintf(stderr, "Unknown mode \"%s\"s, recognized modes are: authc authz acct\n", optarg);
+		fprintf(stderr, "Unknown mode \"%s\", recognized modes are: authc authz acct\n", optarg);
 		exit(-1);
 	    }
 	    break;
@@ -456,12 +455,13 @@ int main(int argc, char *argv[])
 	    else if (!strcmp(optarg, "ascii"))
 		tac_authen_pap = 0;
 	    else {
-		fprintf(stderr, "Unknown TACACS+ authentication mode \"%s\"s, recognized modes are: ascii pap\n", optarg);
+		fprintf(stderr, "Unknown TACACS+ authentication mode \"%s\", recognized modes are: ascii pap\n", optarg);
 		exit(-1);
 	    }
 	    break;
+	case 'M':
 	    if (!strcmp(optarg, "none"))
-		tac_authen_meth = 1;
+		tac_authen_meth = TAC_PLUS_AUTHEN_METH_NONE;
 	    else if (!strcmp(optarg, "line"))
 		tac_authen_meth = TAC_PLUS_AUTHEN_METH_LINE;
 	    else if (!strcmp(optarg, "enable"))
@@ -473,7 +473,7 @@ int main(int argc, char *argv[])
 	    else if (!strcmp(optarg, "radius"))
 		tac_authen_meth = TAC_PLUS_AUTHEN_METH_RADIUS;
 	    else {
-		fprintf(stderr, "Unknown TACACS+ authentication mode \"%s\"s, recognized modes are: ascii pap\n", optarg);
+		fprintf(stderr, "Unknown TACACS+ authentication method \"%s\", recognized methods are: none line enable local tacplus radius\n", optarg);
 		exit(-1);
 	    }
 	    break;
