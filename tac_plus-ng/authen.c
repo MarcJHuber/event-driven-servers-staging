@@ -1549,6 +1549,13 @@ enum token eap_ttls_authorize(tac_session *session, const char *username,
     // as in eap_authorize(): a regex match error or malformed backend data fails the login; eap.c caches the result
     if (session->bad_backend_data)
 	res = S_deny;
+    // as in eap_identity_authorize_final(): the reply has all configured attributes
+    if (res == S_permit && session->radius_data && session->radius_data->attr_dropped) {
+	report(session, LOG_ERR, ~0, "user %s: the Access-Accept does not have all configured attributes, access is rejected",
+	       session->username.txt);
+	*hint = hint_denied_profile;
+	res = S_deny;
+    }
 
     report_auth(session, "radius eap-ttls pap login", *hint, res);
     return res;

@@ -2303,6 +2303,11 @@ static void eap_ttls_phase2_fail(tac_session *session, struct eap_session *es,
     report(session, LOG_WARNING, ~0, "EAP-TTLS: %s", reason);
     es->flags |= EAP_F_FAILED;
     eap_ttls_avp_reset(es);
+    free(es->profile_attrs);
+    es->profile_attrs = NULL;
+    es->profile_attrs_len = 0;
+    if (session->radius_data)
+	session->radius_data->data_len = 0;	// no profile attributes in an Access-Reject
     eap_send_failure(session, es, identifier);
 }
 
@@ -2515,7 +2520,11 @@ static void eap_ttls_phase2_request(tac_session *session, struct eap_session *es
 	}
     }
 
-    eap_cache_profile_attrs(es, session);
+    if (!eap_cache_profile_attrs(es, session)) {	// a retransmission would get an Access-Accept without them
+	eap_ttls_phase2_fail(session, es, parsed->identifier,
+			     "out of memory caching Access-Accept profile attributes");
+	return;
+    }
 #ifdef WITH_CRYPTO
     if (!eap_add_mppe(session, es)) {
 	/* Never send an Access-Accept without keys. The profile AVPs must not
