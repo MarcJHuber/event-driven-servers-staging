@@ -615,6 +615,60 @@ def stop_listener(sock, thread):
     sock.close()
 
 
+def shut(*socks):
+    """shutdown(SHUT_RDWR) of each socket: a recv() or send() on it in another thread returns at once."""
+    for sock in socks:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass    # not connected (a reset)
+
+
+class Relay:
+    """The two threads of one connection of a proxy: to_server() and to_client(), each a function without arguments.
+
+    The threads shut a socket down, they do not close it: the other thread can still use it, and a new socket can get
+    the same descriptor number after a close. The thread that ends last closes both sockets.
+    """
+
+    def __init__(self, client, server, to_server, to_client):
+        self.socks = (client, server)
+        self.running = 2
+        self.lock = threading.Lock()
+        self.threads = [threading.Thread(target=self.run, args=(f,), name="relay", daemon=True)
+                        for f in (to_server, to_client)]
+        for t in self.threads:
+            t.start()
+
+    def run(self, copy):
+        try:
+            copy()
+        except BaseException as e:
+            self.shut()     # the other thread can wait in recv() for ever
+            if not isinstance(e, OSError):  # a reset, or a send after a shutdown
+                raise
+        finally:
+            with self.lock:     # shut() of another thread must not get a closed descriptor
+                self.running -= 1
+                if not self.running:
+                    for sock in self.socks:
+                        sock.close()
+
+    def shut(self):
+        """Shut both sockets down, if the threads did not close them yet; for each thread but the two of the relay."""
+        with self.lock:
+            if self.running:
+                shut(*self.socks)
+
+    def stop(self):
+        """End the connection: shut both sockets down, and wait for both threads."""
+        self.shut()
+        for t in self.threads:
+            t.join(10)
+            if t.is_alive():
+                raise AssertionError("a relay thread did not end after shutdown()")
+
+
 class Timeval(ctypes.Structure):
     _fields_ = (("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_long))
 
@@ -1178,8 +1232,14 @@ def ldap_message(sock):
     head = recv_exact(sock, 2)
     if len(head) < 2:
         return None
-    length = recv_exact(sock, head[1] & 0x7f) if head[1] & 0x80 else b""
-    body = recv_exact(sock, int.from_bytes(length, "big") if length else head[1])
+    long_form = head[1] & 0x80
+    length = recv_exact(sock, head[1] & 0x7f) if long_form else b""
+    if long_form and len(length) < head[1] & 0x7f:
+        return None     # the stream ended in the message
+    size = int.from_bytes(length, "big") if long_form else head[1]
+    body = recv_exact(sock, size)
+    if len(body) < size or size < 3 or size < 3 + body[1]:
+        return None     # the stream ended in the message, or the message has no message ID and protocol op
     id_len = body[1]
     return head + length + body, int.from_bytes(body[2:2 + id_len], "big"), body[2 + id_len]
 
@@ -1216,8 +1276,8 @@ class HoldingProxy:
                 return
             server = socket.create_connection(self.upstream)
             state = {"ids": set(), "lock": threading.Lock()}
-            threading.Thread(target=self.to_server, args=(client, server, state), daemon=True).start()
-            threading.Thread(target=self.to_client, args=(server, client, state), daemon=True).start()
+            Relay(client, server, lambda c=client, s=server, st=state: self.to_server(c, s, st),
+                  lambda c=client, s=server, st=state: self.to_client(s, c, st))
 
     def to_server(self, client, server, state):
         while (m := ldap_message(client)) is not None:
@@ -1228,7 +1288,7 @@ class HoldingProxy:
                 elif op == 0x50 and abandoned_id(data) in state["ids"]:     # AbandonRequest
                     self.abandoned.set()
             server.sendall(data)
-        server.close()
+        shut(server)
 
     def to_client(self, server, client, state):
         while (m := ldap_message(server)) is not None:
@@ -1236,7 +1296,7 @@ class HoldingProxy:
             with state["lock"]:
                 if msgid not in state["ids"]:
                     client.sendall(data)
-        client.close()
+        shut(client)
 
 
 class BindProxy:
@@ -1265,17 +1325,20 @@ class BindProxy:
             except OSError:
                 return
             server = socket.create_connection(self.upstream)
-            threading.Thread(target=self.to_server, args=(client, server), daemon=True).start()
-            threading.Thread(target=StartTlsProxy.copy, args=(server, client), daemon=True).start()
+            Relay(client, server, lambda c=client, s=server: self.to_server(c, s),
+                  lambda c=client, s=server: StartTlsProxy.copy(s, c))
 
     def to_server(self, client, server):
         while (m := ldap_message(client)) is not None:
             data, _, op = m
             if op == 0x60 and self.dn in data and self.before:     # BindRequest
-                self.before()
+                try:
+                    self.before()
+                except OSError as e:    # Relay.run() ends the thread quietly for an OSError of a socket
+                    raise AssertionError("before() failed") from e
                 self.before = None
             server.sendall(data)
-        server.close()
+        shut(server)
 
 
 class StartTlsProxy:
@@ -1311,17 +1374,15 @@ class StartTlsProxy:
             server = socket.create_connection(self.upstream)
             state = {"ops": [], "starttls": None, "lock": threading.Lock()}
             self.ops.append(state["ops"])
-            threading.Thread(target=self.to_server, args=(client, server, state), daemon=True).start()
-            threading.Thread(target=self.to_client, args=(server, client, state), daemon=True).start()
+            Relay(client, server, lambda c=client, s=server, st=state: self.to_server(c, s, st),
+                  lambda c=client, s=server, st=state: self.to_client(s, c, st))
 
     @staticmethod
     def copy(source, destination):
-        try:
-            while chunk := source.recv(65536):
-                destination.sendall(chunk)
-            destination.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
+        """Copy until the end of the stream; an OSError goes to Relay.run(), which shuts both sockets down."""
+        while chunk := source.recv(65536):
+            destination.sendall(chunk)
+        destination.shutdown(socket.SHUT_WR)
 
     def to_server(self, client, server, state):
         while (m := ldap_message(client)) is not None:
@@ -1364,7 +1425,7 @@ class DropProxy:
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.url = "ldap://127.0.0.1:%d" % self.sock.getsockname()[1]
         self.port = None
-        self.conns = []
+        self.relays = []
         self.clients = []
         self.dropped = False
         self.lock = threading.Lock()
@@ -1378,17 +1439,8 @@ class DropProxy:
                 return
             server = socket.create_connection(("127.0.0.1", self.port))
             with self.lock:
-                self.conns.append((client, server))
-            threading.Thread(target=self.pump, args=(client, server, True), daemon=True).start()
-            threading.Thread(target=self.pump, args=(server, client, False), daemon=True).start()
-
-    @staticmethod
-    def close(*socks):
-        for s in socks:
-            try:
-                s.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+                self.relays.append(Relay(client, server, lambda c=client, s=server: self.pump(c, s, True),
+                                         lambda c=client, s=server: self.pump(s, c, False)))
 
     def pump(self, src, dst, client):
         while True:
@@ -1396,14 +1448,15 @@ class DropProxy:
                 data = src.recv(65536)
             except OSError:
                 data = b""
-            with self.lock:
-                if data and client and (src, dst) not in self.clients:
-                    self.clients.append((src, dst))
-                if data and client and self.clients[0] == (src, dst) and len(self.clients) > 1 and not self.dropped:
+            with self.lock:     # accept() adds the relay of src under the lock
+                relay = next(r for r in self.relays if src in r.socks)
+                if data and client and relay not in self.clients:
+                    self.clients.append(relay)
+                if data and client and self.clients[0] is relay and len(self.clients) > 1 and not self.dropped:
                     self.dropped = True
-                    self.close(*self.clients[1])
+                    self.clients[1].shut()
             if not data:
-                self.close(src, dst)
+                shut(src, dst)
                 return
             try:
                 dst.sendall(data)
@@ -1412,10 +1465,10 @@ class DropProxy:
 
     def stop(self):
         stop_listener(self.sock, self.thread)
-        self.close(*(s for pair in self.conns for s in pair))
-        for pair in self.conns:
-            for s in pair:
-                s.close()
+        with self.lock:
+            relays = list(self.relays)
+        for relay in relays:
+            relay.stop()
 
 
 class SecondBoundaryProxy:
@@ -1432,7 +1485,7 @@ class SecondBoundaryProxy:
         self.upstream = ("127.0.0.1", port)
         self.limit = limit
         self.forced = 0
-        self.conns = []
+        self.relays = []
         self.lock = threading.Lock()
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
@@ -1445,11 +1498,11 @@ class SecondBoundaryProxy:
             except OSError:
                 return
             server = socket.create_connection(self.upstream)
-            with self.lock:
-                self.conns.append((client, server))
             state = {"hello": None, "answered": False, "flight": False, "held": False}
-            threading.Thread(target=self.to_server, args=(client, server, state), daemon=True).start()
-            threading.Thread(target=self.to_client, args=(server, client, state), daemon=True).start()
+            with self.lock:
+                self.relays.append(Relay(client, server,
+                                         lambda c=client, s=server, st=state: self.to_server(c, s, st),
+                                         lambda c=client, s=server, st=state: self.to_client(s, c, st)))
 
     @staticmethod
     def to_server(client, server, state):
@@ -1462,7 +1515,7 @@ class SecondBoundaryProxy:
                 server.sendall(data)
         except OSError:
             pass
-        DropProxy.close(client, server)
+        shut(client, server)
 
     def to_client(self, server, client, state):
         try:
@@ -1475,7 +1528,7 @@ class SecondBoundaryProxy:
                 client.sendall(data)
         except OSError:
             pass
-        DropProxy.close(client, server)
+        shut(client, server)
 
     def hold(self, hello):
         """Wait until after the next full second, if it is not too far; True if the proxy held the answer."""
@@ -1489,11 +1542,9 @@ class SecondBoundaryProxy:
 
     def drop(self):
         with self.lock:
-            conns, self.conns = self.conns, []
-        for pair in conns:
-            DropProxy.close(*pair)
-            for s in pair:
-                s.close()
+            relays, self.relays = self.relays, []
+        for relay in relays:
+            relay.stop()
 
     def stop(self):
         stop_listener(self.sock, self.thread)
@@ -4186,6 +4237,179 @@ class ListenerStop(unittest.TestCase):
                     getattr(listener, stop)()
                 self.assertEqual(alive_at_close[:1], [False])
                 self.assertEqual(listener.sock.fileno(), -1)
+
+
+
+class ProxyConnectionEnd(unittest.TestCase):
+    """A thread of a proxy closed a socket while the other thread of the connection still waited in recv() on it.
+
+    The kernel keeps such a socket open until that recv() returns: the peer got no end of the stream, and the next
+    recv() of the thread failed with EBADF.
+    """
+
+    def setUp(self):
+        """An exception in a thread of a proxy fails the test (tearDown())."""
+        self.errors = []
+        hook, threading.excepthook = threading.excepthook, lambda args: self.errors.append(args.exc_value)
+        self.addCleanup(setattr, threading, "excepthook", hook)
+
+    def tearDown(self):
+        self.assertEqual(self.errors, [], "exceptions in the threads of the proxies")
+
+    def upstream(self, keep):
+        """A server on a free port of 127.0.0.1 that closes each connection at once, or with keep holds it in self.held;
+        its port."""
+        server = socket.create_server(("127.0.0.1", 0))
+        held = self.held = []
+
+        def accept():
+            while True:
+                try:
+                    conn, _ = server.accept()
+                except OSError:
+                    return
+                held.append(conn) if keep else conn.close()
+        thread = accept_thread(accept)
+        self.addCleanup(lambda: [conn.close() for conn in held])
+        self.addCleanup(stop_listener, server, thread)
+        return server.getsockname()[1]
+
+    @staticmethod
+    def threads(before):
+        """The threads that started after before, without the accept() threads."""
+        return [t for t in set(threading.enumerate()) - before if not t.name.endswith("(accept)")]
+
+    def test_end_from_the_server(self):
+        """The server closes: the client gets the end of the stream, and the threads end after the client closes."""
+        from test_ldapmavis_ou import DnProxy
+        port = self.upstream(keep=False)
+        for name, make in (("HoldingProxy", lambda: HoldingProxy(port, "x")),
+                           ("BindProxy", lambda: BindProxy(port, READER, None)),
+                           ("StartTlsProxy", lambda: StartTlsProxy(port)), ("DnProxy", lambda: DnProxy(port))):
+            with self.subTest(name):
+                before = set(threading.enumerate())
+                proxy = make()
+                self.addCleanup(proxy.close)
+                with socket.create_connection(proxy.sock.getsockname(), timeout=5) as c:
+                    self.assertEqual(c.recv(1), b"", "data from the proxy")
+                deadline = time.monotonic() + 10
+                while any(t.is_alive() for t in self.threads(before)):
+                    self.assertLess(time.monotonic(), deadline, "a thread of the connection did not end")
+                    time.sleep(0.01)
+
+    def test_reset_from_the_client(self):
+        """A reset of the client ends the connection to the server too: a recv() error in one thread of the relay shuts
+        the sockets of the other thread down."""
+        from test_ldapmavis_ou import DnProxy
+        port = self.upstream(keep=True)
+
+        def drop_proxy():
+            proxy = DropProxy()
+            proxy.port = port
+            return proxy
+        for name, make in (("HoldingProxy", lambda: HoldingProxy(port, "x")),
+                           ("BindProxy", lambda: BindProxy(port, READER, None)),
+                           ("StartTlsProxy", lambda: StartTlsProxy(port)), ("DnProxy", lambda: DnProxy(port)),
+                           ("DropProxy", drop_proxy), ("SecondBoundaryProxy", lambda: SecondBoundaryProxy(port, 1))):
+            with self.subTest(name):
+                before = set(threading.enumerate())
+                proxy = make()
+                self.addCleanup(proxy.stop if hasattr(proxy, "stop") else proxy.close)
+                held = len(self.held)
+                c = socket.create_connection(proxy.sock.getsockname(), timeout=5)
+                deadline = time.monotonic() + 10
+                while len(self.held) == held or len(self.threads(before)) < 2:
+                    self.assertLess(time.monotonic(), deadline, "the proxy did not connect to the server")
+                    time.sleep(0.01)
+                c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                c.close()
+                server = self.held[held]
+                server.settimeout(10)
+                self.assertEqual(server.recv(1), b"", "data from the proxy")
+                while any(t.is_alive() for t in self.threads(before)):
+                    self.assertLess(time.monotonic(), deadline, "a thread of the connection did not end")
+                    time.sleep(0.01)
+
+    def test_reset_from_the_server(self):
+        """A reset of the server ends the connection to the client too."""
+        from test_ldapmavis_ou import DnProxy
+        port = self.upstream(keep=True)
+
+        def drop_proxy():
+            proxy = DropProxy()
+            proxy.port = port
+            return proxy
+        for name, make in (("HoldingProxy", lambda: HoldingProxy(port, "x")),
+                           ("BindProxy", lambda: BindProxy(port, READER, None)),
+                           ("StartTlsProxy", lambda: StartTlsProxy(port)), ("DnProxy", lambda: DnProxy(port)),
+                           ("DropProxy", drop_proxy), ("SecondBoundaryProxy", lambda: SecondBoundaryProxy(port, 1))):
+            with self.subTest(name):
+                before = set(threading.enumerate())
+                proxy = make()
+                self.addCleanup(proxy.stop if hasattr(proxy, "stop") else proxy.close)
+                held = len(self.held)
+                with socket.create_connection(proxy.sock.getsockname(), timeout=10) as c:
+                    deadline = time.monotonic() + 10
+                    # a reset before connect() of the proxy returns can make connect() fail
+                    while len(self.held) == held or len(self.threads(before)) < 2:
+                        self.assertLess(time.monotonic(), deadline, "the proxy did not connect to the server")
+                        time.sleep(0.01)
+                    self.held[held].setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.held[held].close()
+                    self.assertEqual(c.recv(1), b"", "data from the proxy")
+                while any(t.is_alive() for t in self.threads(before)):
+                    self.assertLess(time.monotonic(), deadline, "a thread of the connection did not end")
+                    time.sleep(0.01)
+
+    def test_message_cut_by_the_end_of_the_stream(self):
+        """A client that ends its stream in an LDAP message: the proxy ends the stream to the server too."""
+        port = self.upstream(keep=True)
+        for name, make in (("HoldingProxy", lambda: HoldingProxy(port, "x")),
+                           ("BindProxy", lambda: BindProxy(port, READER, None)),
+                           ("StartTlsProxy", lambda: StartTlsProxy(port))):
+            with self.subTest(name):
+                before = set(threading.enumerate())
+                proxy = make()
+                self.addCleanup(proxy.close)
+                held = len(self.held)
+                with socket.create_connection(proxy.sock.getsockname(), timeout=10) as c:
+                    c.sendall(b"\x30\x0c\x02\x01")  # 4 of 14 bytes
+                    c.shutdown(socket.SHUT_WR)
+                    deadline = time.monotonic() + 10
+                    while len(self.held) == held:
+                        self.assertLess(time.monotonic(), deadline, "the proxy did not connect to the server")
+                        time.sleep(0.01)
+                    server = self.held[held]
+                    server.settimeout(10)
+                    self.assertEqual(server.recv(1), b"", "data from the proxy")
+                    server.close()
+                    self.assertEqual(c.recv(1), b"", "data from the proxy")
+                while any(t.is_alive() for t in self.threads(before)):
+                    self.assertLess(time.monotonic(), deadline, "a thread of the connection did not end")
+                    time.sleep(0.01)
+
+    def test_stop_ends_the_connections(self):
+        """stop() ends each connection: its threads end before stop() returns, and the client gets the end of the
+        stream."""
+        port = self.upstream(keep=True)
+
+        def drop_proxy():
+            proxy = DropProxy()
+            proxy.port = port
+            return proxy
+        for name, make in (("DropProxy", drop_proxy), ("SecondBoundaryProxy", lambda: SecondBoundaryProxy(port, 1))):
+            with self.subTest(name):
+                before = set(threading.enumerate())
+                proxy = make()
+                with socket.create_connection(proxy.sock.getsockname(), timeout=5) as c:
+                    deadline = time.monotonic() + 10
+                    while len(self.threads(before)) < 2:
+                        self.assertLess(time.monotonic(), deadline, "the proxy did not accept the connection")
+                        time.sleep(0.01)
+                    threads = self.threads(before)
+                    proxy.stop()
+                    self.assertEqual([t for t in threads if t.is_alive()], [])
+                    self.assertEqual(c.recv(1), b"", "data from the proxy")
 
 
 class ExternalAsk:

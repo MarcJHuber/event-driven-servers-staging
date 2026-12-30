@@ -3,12 +3,11 @@
 import os
 import socket
 import tempfile
-import threading
 import unittest
 
 from tactest import DaemonTestCase
-from test_ldapmavis import (BASE, LDAP_PERL, LDAPMAVIS, MODULE, READER, SLAPD, Slapd, accept_thread, ber, ber_split,
-                            perl_exec, perl_ldap, setenv, slapd_arg, stop_listener)
+from test_ldapmavis import (BASE, LDAP_PERL, LDAPMAVIS, MODULE, READER, SLAPD, Relay, Slapd, accept_thread, ber,
+                            ber_split, perl_exec, perl_ldap, setenv, shut, slapd_arg, stop_listener)
 
 READER_ENV = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw"}
 
@@ -35,8 +34,8 @@ class DnProxy:
             except OSError:
                 return
             server = socket.create_connection(self.upstream)
-            threading.Thread(target=self.copy, args=(client, server, False), daemon=True).start()
-            threading.Thread(target=self.copy, args=(server, client, True), daemon=True).start()
+            Relay(client, server, lambda c=client, s=server: self.copy(c, s, False),
+                  lambda c=client, s=server: self.copy(s, c, True))
 
     @staticmethod
     def rewrite(message):
@@ -54,13 +53,7 @@ class DnProxy:
         try:
             self.forward(src, dst, from_server)
         finally:
-            # the other direction blocks in recv() until its socket shuts down
-            for sock in (src, dst):
-                try:
-                    sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                sock.close()
+            shut(src, dst)      # the other direction blocks in recv() until its socket shuts down
 
     def forward(self, src, dst, from_server):
         data = b""
