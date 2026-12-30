@@ -29,6 +29,7 @@
 """spawnd and the workers: signals, connection life time."""
 
 import collections
+import contextlib
 import ctypes
 import errno
 import os
@@ -1362,15 +1363,17 @@ class DyingWorker(DaemonTestCase):
 
     @staticmethod
     def after_next_tick(margin=2):
-        """Wait until margin seconds after the next time spawnd flags idle workers dying.
+        """Wait until margin seconds after the next time spawnd flags idle workers dying; the time of the flag after it.
 
         periodics() in mavis/spawnd_main.c runs once a second and flags them only in a
         second that is a multiple of 8, so the flag comes up to 1 s after that boundary.
         Each run starts 1 s after the start of the last run, so a late run can skip that
-        second: then the flag comes 8 s later.
+        second: then the flag comes 8 s later. No flag comes before the next boundary.
         """
         now = time.time()
-        select.select([], [], [], (int(now) // 8 + 1) * 8 + margin - now)
+        tick = (int(now) // 8 + 1) * 8
+        select.select([], [], [], tick + margin - now)
+        return tick + 8
 
     def wait_for(self, condition, timeout, message):
         deadline = time.monotonic() + timeout
@@ -1378,22 +1381,38 @@ class DyingWorker(DaemonTestCase):
             self.assertLess(time.monotonic(), deadline, message)
             select.select([], [], [], 0.02)
 
+    def stop_idle_worker(self, d, first):
+        """A second worker, stopped with no connection before spawnd can flag it dying; None if the stop came too late."""
+        # the open connection keeps spawnd from a flag while the new worker starts
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+            # until spawnd counts this connection, its title shows 1 too: only a 1 after the 2 comes from SCM_DONE
+            self.wait_for(lambda: connections(d.pid) == 2, 5, "spawnd did not count the connection")
+            (idle,) = set(d.workers()) - {first}
+            flag = self.after_next_tick()
+        # spawnd flags only a worker whose SCM_DONE it has read
+        self.wait_for(lambda: connections(d.pid) == 1, 5, "spawnd did not count the closed connection")
+        with contextlib.suppress(ProcessLookupError):  # a flag can have retired it already
+            os.kill(idle, signal.SIGSTOP)
+        if time.time() < flag:  # the SIGSTOP came before the flag
+            sigstop(idle)
+            self.addCleanup(resume, idle)
+            return idle
+        resume(idle)    # a flag can have come first: let the worker go, as spawnd retires it at a later flag anyway
+        self.wait_for(lambda: not alive(idle), 20, "spawnd did not retire the idle worker")
+        return None
+
     def test_connection_while_the_free_worker_may_die(self):
         d = self.start_daemon(POLICY, spawnd=self.SPAWND)
         (first,) = d.workers()
         full = self.connect(daemon=d)
         self.assertEqual(full.pap("alice", "alicepw").status_name, "PASS")
-        # the second worker must stop before spawnd can flag it: start right after a flag run
-        self.after_next_tick()
-        with d.connect() as c:
-            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
-            # until spawnd counts this connection, its title shows 1 too: only a 1 after the 2 comes from SCM_DONE
-            self.wait_for(lambda: connections(d.pid) == 2, 5, "spawnd did not count the connection")
-        (idle,) = set(d.workers()) - {first}
-        # spawnd flags only a worker whose SCM_DONE it has read
-        self.wait_for(lambda: connections(d.pid) == 1, 5, "spawnd did not count the closed connection")
-        sigstop(idle)
-        self.addCleanup(resume, idle)
+        for _ in range(3):
+            idle = self.stop_idle_worker(d, first)
+            if idle:
+                break
+        else:
+            self.fail("the test did not stop the idle worker before spawnd flagged it, in 3 tries")
 
         self.wait_for(lambda: spawnd_queue(d.pid, idle), 20, "spawnd did not send SCM_MAY_DIE to the idle worker")
 
