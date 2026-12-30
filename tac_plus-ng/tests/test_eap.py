@@ -863,6 +863,19 @@ def assert_reply_message_authenticator(reply, expected: object = True):
             % (reply.code_name, verdict, expected))
 
 
+def client_hello(peer):
+    """The first TLS flight (the ClientHello) of an EapTlsPeer."""
+    try:
+        peer.sslobj.do_handshake()
+    except ssl.SSLWantReadError:
+        hello = peer.outgoing.read()
+    else:
+        raise AssertionError("handshake completed without a client flight")
+    if not hello:
+        raise AssertionError("no ClientHello produced")
+    return hello
+
+
 class EapTlsPeer:
     """An EAP-TLS peer over ssl.SSLObject and memory BIOs (TLS 1.2 only).
 
@@ -3180,16 +3193,6 @@ class EapFailureEndsConversation(EapTlsTestCase):
     handshake and the final ACK got Access-Accept.
     """
 
-    def client_hello(self, peer):
-        try:
-            peer.sslobj.do_handshake()
-        except ssl.SSLWantReadError:
-            hello = peer.outgoing.read()
-        else:
-            raise AssertionError("handshake completed without a client flight")
-        self.assertTrue(hello, "no ClientHello produced")
-        return hello
-
     def test_client_hello_after_failure_gets_failure(self):
         c = self.radius("radsecret")
         peer = EapTlsPeer(c, self.ca, "cert-user", cert=self.client_cert)
@@ -3205,7 +3208,7 @@ class EapFailureEndsConversation(EapTlsTestCase):
         self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(reply)),
                          (radius.EAP_FAILURE, identifier, 4))
 
-        hello = self.client_hello(peer)
+        hello = client_hello(peer)
         reply = peer.send_eap_state(radius.eap_tls_packet(radius.EAP_RESPONSE,
                                                           identifier, 0, hello), state)
         self.assertEqual(reply.code_name, "Access-Reject", reply)
@@ -8262,6 +8265,16 @@ class EapTlsAndMd5(EapInitialDuplicateHelpers, EapTlsTestCase):
         identifier, challenge = peer.challenge(peer.nak(eap[1], EAP_TYPE_MD5))
         self.assert_failure(peer.nak(identifier, EAP_TYPE_MD5), identifier)
 
+    def test_client_hello_to_md5_challenge_gets_failure(self):
+        """The MD5-Challenge ends TLS for the session: a ClientHello to it gets EAP-Failure, not a ServerHello."""
+        peer = self.md5_peer()
+        eap = self.assert_tls_start(peer.identity_response())
+        identifier, challenge = peer.challenge(peer.nak(eap[1], EAP_TYPE_MD5))
+        hello = client_hello(EapTlsPeer(peer.client, self.ca, "md5-user", cert=self.client_cert))
+        self.assert_failure(peer.send(radius.eap_tls_packet(radius.EAP_RESPONSE, identifier, 0, hello)), identifier)
+        # the failure ends the session: the MD5 response fails too
+        self.assert_failure(peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge)), identifier)
+
     def test_nak_tls_to_md5_challenge_gets_failure(self):
         """The TLS Start took TLS from the list: a Nak(TLS) to the MD5-Challenge fails."""
         peer = self.md5_peer()
@@ -8285,21 +8298,11 @@ class EapNakDuringTlsFlight(EapTlsTestCase):
 
     POLICY = EAP_TLS_MD5_POLICY
 
-    def client_hello(self, peer):
-        try:
-            peer.sslobj.do_handshake()
-        except ssl.SSLWantReadError:
-            hello = peer.outgoing.read()
-        else:
-            raise AssertionError("handshake completed without a client flight")
-        self.assertTrue(hello, "no ClientHello produced")
-        return hello
-
     def test_nak_after_the_handshake_started_fails(self):
         c = self.radius("radsecret")
         peer = EapTlsPeer(c, self.ca, "cert-user", cert=self.client_cert)
         peer.start()
-        hello = self.client_hello(peer)
+        hello = client_hello(peer)
         reply = peer.send_eap(radius.eap_tls_packet(radius.EAP_RESPONSE,
                                                     peer.identifier, 0, hello))
         self.assertEqual(reply.code_name, "Access-Challenge", reply)
@@ -8325,7 +8328,7 @@ class EapNakDuringTlsFlight(EapTlsTestCase):
         c = self.radius("radsecret")
         peer = EapTlsPeer(c, self.ca, "cert-user", cert=self.client_cert)
         peer.start()
-        hello = self.client_hello(peer)
+        hello = client_hello(peer)
         self.assertGreater(len(hello), 10)
 
         first = radius.eap_tls_packet(radius.EAP_RESPONSE, peer.identifier,
