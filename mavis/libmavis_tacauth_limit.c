@@ -20,6 +20,7 @@
 #include <signal.h>
 #include <dlfcn.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "misc/io.h"
@@ -42,6 +43,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 		uid_t uid;		\
 		gid_t gid;		\
 		int ids_failed;		\
+		struct mavis_lock_file lock; \
 		uint64_t hashbits;
 
 #include "mavis.h"
@@ -50,6 +52,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 static void mavis_new(mavis_ctx *mcx)
 {
     mcx->dir = -1;
+    mcx->lock.fd = -1;
 }
 
 #define HAVE_mavis_init_in
@@ -79,6 +82,9 @@ static int mavis_init_in(mavis_ctx *mcx)
 	mcx->dir = mavis_private_dir(MAVIS_name, mcx->hashdir, &msg);
 
 	int probe = mcx->dir > -1 ? mavis_private_probe(MAVIS_name, mcx->hashdir, mcx->dir, &msg) : -1;
+	// the lock file stays open from the start: the first count update needs no descriptor for it
+	if (probe > -1)
+	    mavis_private_lock_open(MAVIS_name, mcx->hashdir, mcx->dir, &mcx->lock, &msg);
 
 	// log after the restore: syslog() can block
 	mavis_ids_restore(&ids);
@@ -180,6 +186,7 @@ static void mavis_drop_in(mavis_ctx *mcx)
     if (mcx->dir > -1)
 	close(mcx->dir);
     mcx->dir = -1;
+    mavis_private_lock_close(&mcx->lock);
 }
 
 static void get_hash(mavis_ctx *mcx, av_ctx *ac, char *buf)
@@ -230,6 +237,22 @@ static int refuse(mavis_ctx *mcx, av_ctx *ac, char *id)
     return MAVIS_FINAL;
 }
 
+// the byte of the lock file for the count file: its first 7 hex digits, below 2^31 also for a 32-bit off_t
+static off_t lock_key(mavis_ctx *mcx)
+{
+    char digits[8];
+    memcpy(digits, mcx->hashfile + 3, 7);
+    digits[7] = 0;
+    return (off_t) strtol(digits, NULL, 16);
+}
+
+// the seconds of the blacklist period of the count file st that are left, negative after its end; the current time, not
+// io_now: a wait for the lock, also in an earlier callback of this loop pass, can take 1 s
+static time_t count_left(mavis_ctx *mcx, struct stat *st)
+{
+    return st->st_mtime + mcx->blacklist_period - time(NULL);
+}
+
 #define HAVE_mavis_send_in
 static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 {
@@ -258,14 +281,15 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     fn = mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, &msg);
     int res = MAVIS_DOWN;
     int banned = 0;
-    long remaining = 0;
+    time_t remaining = 0;
     if (fn > -1) {
-	struct stat st = { 0 };
-	if (!fstat(fn, &st) && (st.st_mtime + mcx->blacklist_period < io_now.tv_sec)) {
-	    unlinkat(mcx->dir, mcx->hashfile, 0);	// blacklist period expired
-	} else if (read_count(fn) >= mcx->blacklist_count) {
+	struct stat st;
+	int failed = fstat(fn, &st);
+	time_t left = failed ? 0 : count_left(mcx, &st);
+	// after the blacklist period the count is not valid; mavis_recv_out() starts a new one
+	if ((failed || left >= 0) && read_count(fn) >= mcx->blacklist_count) {
 	    banned = 1;
-	    remaining = (long) (st.st_mtime + mcx->blacklist_period - io_now.tv_sec);
+	    remaining = left;
 	}
 	close(fn);
     }
@@ -276,7 +300,8 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     }
     // the av_*() calls after the restore: they can write debug output
     if (banned) {
-	av_setf(*ac, AV_A_USER_RESPONSE, "Authentication failure (banned for another %ld seconds) [id: %s]", remaining, mcx->hashfile + 3);
+	av_setf(*ac, AV_A_USER_RESPONSE, "Authentication failure (banned for another %lld seconds) [id: %s]", (long long) remaining,
+		mcx->hashfile + 3);
 	av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
 	mcx->refusal = 1;
 	res = MAVIS_FINAL;
@@ -320,8 +345,13 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 	char *msg = NULL;
 	// the checks compare with the effective uid; without the ids of the module user, the count stays
 	if (!mavis_ids_switch(mcx->uid, mcx->gid, &ids)) {
-	    if (!mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 0, &msg))
+	    if (!mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 0, &msg)) {
+		off_t key = lock_key(mcx);
+		int locked = !mavis_private_lock(MAVIS_name, mcx->hashdir, mcx->dir, &mcx->lock, key, &msg);
 		unlinkat(mcx->dir, mcx->hashfile, 0);
+		if (locked)
+		    mavis_private_unlock(&mcx->lock, key);
+	    }
 	    mavis_ids_restore(&ids);
 	    if (msg) {
 		logmsg("%s", msg);
@@ -344,7 +374,7 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     char *buf = Xcalloc(1, size);
 
     struct mavis_ids ids;
-    char *msg = NULL, *write_msg = NULL;
+    char *msg = NULL, *lock_msg = NULL, *write_msg = NULL;
     // without the ids of the module user, the count does not change
     if (mavis_ids_switch(mcx->uid, mcx->gid, &ids)) {
 	free(buf);
@@ -353,12 +383,16 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     }
 
     int private = !mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 1, &msg);
+    // without the lock (an error, or a wait that is too long) the update continues
+    off_t key = lock_key(mcx);
+    int locked = private && !mavis_private_lock(MAVIS_name, mcx->hashdir, mcx->dir, &mcx->lock, key, &lock_msg);
     int fn = private ? mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, &msg) : -1;
     uint32_t i = 0;
-    if (fn > -1) {
+    struct stat st;
+    if (fn > -1 && (fstat(fn, &st) || count_left(mcx, &st) >= 0))
 	i = read_count(fn);
+    if (fn > -1)
 	close(fn);
-    }
     if (private) {
 	char *b = buf + snprintf(buf, size, "count = %u\n", i + 1);
 	for (int j = 0; j < AV_A_ARRAYSIZE; j++)
@@ -366,9 +400,15 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 		b += snprintf(b, size - (size_t) (b - buf), "%s = %s\n", av_char[j].name, val[j]);
 	mavis_private_write(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, buf, (size_t) (b - buf), &write_msg);
     }
+    if (locked)
+	mavis_private_unlock(&mcx->lock, key);
 
     mavis_ids_restore(&ids);
     free(buf);
+    if (lock_msg) {
+	logmsg("%s", lock_msg);
+	free(lock_msg);
+    }
     if (msg) {
 	logmsg("%s", msg);
 	free(msg);
