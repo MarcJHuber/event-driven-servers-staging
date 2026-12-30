@@ -158,7 +158,7 @@ class ClientConditions(FlagTestCase):
         self.assertEqual(got, sorted(want), out)
 
     def test_parser_reports_the_line_of_the_condition(self):
-        """The line and the file of the "(": conditions on more lines, with a quoted newline, and in includes."""
+        """The line and the file of the "(": conditions on more lines, with a quoted newline (also after a backslash), and in includes."""
         cfg = os.path.join(self.daemon.tmp, "lines.cfg")
         action = os.path.join(self.daemon.tmp, "action.cfg")
         start = os.path.join(self.daemon.tmp, "start.cfg")
@@ -168,7 +168,7 @@ class ClientConditions(FlagTestCase):
             g.write("\nif (client.name == later-net")  # no newline at the end
         with open(self.daemon.cfg) as f, open(cfg, "w") as g:
             g.write(f.read().replace("if (client.name == mgmt-nte) set tactest-name-typo = yes", 'if (client.name == mgmt-nte) include = "%s"' % action)
-                    .replace("if (client.name != mgmt-nte) set", 'if (client == "tty\n7"\n && client.name != mgmt-nte)\n\n set')
+                    .replace("if (client.name != mgmt-nte) set", 'if (client == "tty\n7"\n && client == "tty\\\n7"\n && client.name != mgmt-nte)\n\n set')
                     .replace("if (client.name == 10.1.2.3) set", "if (client.name # the address\n == 10.1.2.3) set")
                     .replace("if (client.name == later-net) set", 'include = "%s"\n) set' % start))
         with open(cfg) as f:

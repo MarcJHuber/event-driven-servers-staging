@@ -602,7 +602,7 @@ static void getsym(struct sym *sym)
 		    sym_getchar(sym);
 		    scc = *sym->ch;
 		    if (scc == '\n')
-			sym->line++;
+			sym->line += !sym->line_fixed;
 		    sym_getchar(sym);
 		    switch (scc) {
 		    case 'a':
