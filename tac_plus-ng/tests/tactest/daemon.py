@@ -1436,7 +1436,7 @@ class Daemon:
         own = (os.getpgrp(), os.getsid(0))
         deadline = time.monotonic() + STOP_TIMEOUT
         while True:
-            # a session or group leader we saw, unless its PID now belongs to someone else
+            # a leader we saw, unless a live process with another start time has its PID; the group of a gone leader can live on
             leaders = {pid: start for pid, start in self.seen.items()
                        if pid not in own and (proc_stat(pid) or (0, 0, start))[2] == start}
             live = {pid: start for pid, start in self.seen.items() if alive(pid, start)}
