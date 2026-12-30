@@ -575,18 +575,22 @@ class SmsOneTimePassword(DaemonTestCase):
             answer += chunk
         return re.search(rb"^6 (\w+)$", answer, re.M)[1].decode()
 
-    def test_utf8_user_name_in_the_mail(self):
-        """PERL_UNICODE gives STDIN the :utf8 layer: the mail has the bytes of a user name that is not ASCII."""
+    def test_utf8_user_name(self):
+        """PERL_UNICODE gives STDIN the :utf8 layer: a user name that is not Latin-1 gets its code, in the bytes of the request."""
         env = dict(os.environ, SMS_OTP_DIR=self.otp_dir, SENDMAIL=f"'{self.sendmail}'", PERL_UNICODE="SDA")
+        request = STDIN_REQUEST("{}").replace("4 alice", "4 \u0142ukasz").format
         with open(self.stderr, "a") as err, subprocess.Popen([PERL, SMS_PL], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                               stderr=err, env=env) as p:
             try:
-                result = self.script_answer(p, STDIN_REQUEST("49 CHAL\n").replace("4 alice", "4 j\u00fcrgen"))
+                challenge = self.script_answer(p, request("49 CHAL\n"))
+                with open(self.mail, "rb") as f:
+                    mail = f.read()
+                login = self.script_answer(p, request(f"8 {self.codes()[0]}{PIN}\n49 AUTH\n")) if challenge == "ACK" else None
             finally:
                 p.kill()
-        self.assertEqual(result, "ACK")
-        with open(self.mail, "rb") as f:
-            self.assertIn("Subject: OTP for user j\u00fcrgen\n".encode(), f.read())
+        self.assertEqual(challenge, "ACK")
+        self.assertIn("Subject: OTP for user \u0142ukasz\n".encode(), mail)
+        self.assertEqual(login, "ACK", "the code of the user failed")
 
     def test_mail_larger_than_the_pipe_to_a_child_that_does_not_read(self):
         """A child of the mail program keeps the pipe and does not read: the time limit also ends the write of the mail."""
@@ -640,8 +644,9 @@ class SmsOneTimePassword(DaemonTestCase):
                                                               stderr=err, env=env) as p:
             try:
                 time.sleep(0.5)  # perl compiles the script
-                # the request at 0.85 s into a second of the system time: a limit in whole seconds would end after 9.15 s
-                time.sleep((0.85 - time.time() % 1) % 1)
+                # the request at 0.55 s into a second of the system time: a limit in whole seconds would end after 9.45 s or
+                # less, also if the script reads the clock up to 0.45 s later
+                time.sleep((0.55 - time.time() % 1) % 1)
                 result = self.script_answer(p, BIG_CHAL)
             finally:
                 p.kill()

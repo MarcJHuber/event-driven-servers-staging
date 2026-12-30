@@ -91,8 +91,6 @@ Subject: OTP for user $user
 Serial: $serial
 OTP: $secret
 EOT
-	# the user name from a :utf8 STDIN (PERL_UNICODE): write the bytes of the request
-	utf8::encode($mail) if utf8::is_utf8($mail);
 	# its output goes to stderr: stdout of the script is for MAVIS answers
 	# exec: the pid is the one of the mail program, which the time limit ends
 	my $pid = open(my $SM, "|exec >&2; exec $sendmail -t") or return undef;
@@ -283,6 +281,9 @@ sub sms_verify($$$){
 }
 
 $| = 1;
+# requests and answers are bytes, also when PERL_UNICODE gives STDIN and STDOUT the :utf8 layer
+binmode(STDIN);
+binmode(STDOUT);
 
 my ($in);
 
