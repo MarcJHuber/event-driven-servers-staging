@@ -4070,7 +4070,7 @@ class Radius11OverTls(TlsTestCase):
 
         daemon has PROTOCOL_LOG: its CONN-REJECT record gives the reason.
         """
-        offset = len(daemon.read_log("connection").encode())
+        offset = daemon.log_end("connection")
         if "libressl" not in features():
             self.assertAlert120([], tls12=tls12, listener=listener, daemon=daemon, server_hostname=server_hostname)
         else:
@@ -4175,7 +4175,7 @@ class Radius11OverDtls(TlsTestCase):
 
         daemon has PROTOCOL_LOG: its CONN-REJECT record gives the reason, after the handshake for LibreSSL.
         """
-        offset = len(daemon.read_log("connection").encode())
+        offset = daemon.log_end("connection")
         if "libressl" not in features():
             self.assertAlert120([], version=version, daemon=daemon)
         else:
@@ -5506,7 +5506,7 @@ class PeerCertIntermediateCa(TlsTestCase):
 
     def outcome(self, d, client):
         """"PASS", or (where the client saw the refusal, the TLS alert, ${tls.peer.cert.verify.code} of the CONN-REJECT)."""
-        offset = len(d.read_log("connection").encode())
+        offset = d.log_end("connection")
         sock = socket.create_connection((d.address, d.ports["tls"]), timeout=10.0)
         self.addCleanup(sock.close)
         port = sock.getsockname()[1]    # before the handshake: after a reset, OpenBSD has no local address

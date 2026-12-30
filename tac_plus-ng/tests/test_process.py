@@ -268,7 +268,7 @@ class ConnectionTimeouts(DaemonTestCase):
         return r
 
     def test_timeouts_close_the_right_connections(self):
-        log_offset = self.daemon.log_size("connection")
+        log_offset = self.daemon.log_end("connection")
         start = time.monotonic()
         tcp = {
             "idle, connection timeout 600": (self.complete("127.0.0.4"), False),
@@ -311,7 +311,7 @@ class ConnectionTimeouts(DaemonTestCase):
             got.update({name: peer_closed(c.sock) for name, (c, _) in drip.items()})
             log = self.daemon.read_log("connection", log_offset)
             for name, (r, _) in udp.items():
-                got[name] = "CONN-STOP %s %d" % r.sock.getsockname()[:2] in log
+                got[name] = "CONN-STOP %s %d\n" % r.sock.getsockname()[:2] in log    # the port ends the record
             return got, log
 
         # wait for the expected closures and for the first check of the busy connection; the margin lets late checks run

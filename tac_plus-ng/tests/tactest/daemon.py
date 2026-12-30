@@ -1226,6 +1226,21 @@ class Daemon:
         except OSError:
             return 0
 
+    def log_end(self, name, timeout=5.0):
+        """The size of log <name> once it ends with a line feed: an offset for the lines that come after it."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                with open(os.path.join(self.tmp, name + ".log"), "rb") as f:
+                    data = f.read()
+            except FileNotFoundError:
+                return 0
+            if data.endswith(b"\n") or not data:
+                return len(data)
+            if time.monotonic() > deadline:
+                raise AssertionError("%s.log ends inside a line after %.0f s: %r" % (name, timeout, data[-200:]))
+            select.select([], [], [], 0.02)
+
     def read_log(self, name, offset=0):
         try:
             with open(os.path.join(self.tmp, name + ".log"), "rb") as f:
