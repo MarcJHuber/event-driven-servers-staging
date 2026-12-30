@@ -238,6 +238,20 @@ class Harness(DaemonTestCase):
         c.close()
         self.assertEqual(base.sockets_held(), [])
 
+    def test_harness_reads_the_findings_of_the_start(self):
+        """A crash marker and a sanitizer report that the daemon writes during its start are findings of the test."""
+        def write_findings():   # in spawnd before its execve(); start_daemon() adds the daemon to _scratch first
+            tmp = self._scratch[-1].tmp
+            with open(os.path.join(tmp, detect.CRASH_FILE), "a") as f:
+                f.write("4242\n")
+            with open(os.path.join(tmp, "ubsan.4242"), "a") as f:
+                f.write("runtime error: during the start\n")
+        d = self.start_daemon(POLICY, preexec_fn=write_findings)
+        marker, sanitizer = d.baseline.marker(), d.baseline.sanitizer()
+        d.baseline = None       # the findings are the subject of this test, not a failure of it
+        self.assertEqual(marker, ["worker crashed (SIGSEGV handler ran for pid 4242)"])
+        self.assertEqual([p.splitlines()[0] for p in sanitizer], ["sanitizer report ubsan.4242:"])
+
     def test_harness_detects_report_between_tests(self):
         """A report written after one test's check is the next test's finding, not lost."""
         d = self.start()

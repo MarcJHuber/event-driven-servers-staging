@@ -2176,6 +2176,7 @@ class ListenerAtTheStart(DaemonTestCase):
         d.baseline = None
         d.write_config()
         stdout = os.path.join(d.tmp, "stdout.log")
+        start = detect.Position(d)
         with open(d.stderr_path, "ab") as f, open(stdout, "ab") as out:
             env = {**sanitizer_env(d.tmp), **(env or {})}
             env["ASAN_OPTIONS"] += asan_options
@@ -2185,7 +2186,7 @@ class ListenerAtTheStart(DaemonTestCase):
         self.addCleanup(self._finish_daemon, d, check)
         wait_for(self, lambda: d.workers() or d.proc.poll() is not None, "spawnd did not start a worker or exit")
         if check:
-            d.baseline = detect.Baseline(d)
+            d.baseline = detect.Baseline(d, since=start)
         return d, stdout
 
     def wrapper(self, source):

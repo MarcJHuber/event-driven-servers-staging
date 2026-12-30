@@ -54,6 +54,7 @@ from .tacacs import Closed, ProtocolError
 PROBE_TIMEOUT = 5.0
 SOCKET_SETTLE = 3.0
 REPORT_LIMIT = 4000
+CRASH_FILE = "crash.pids"   # config.py: debug-cmd
 
 
 def _read_from(path, offset):
@@ -82,21 +83,31 @@ def tcp_sockets(pid):
     return len(tcp_fds(pid))
 
 
+class Position:
+    """Where the crash markers and the sanitizer reports in the scratch directory of daemon end now.
+
+    Take it before the start: a Baseline since it reads what the start writes.
+    """
+
+    def __init__(self, daemon):
+        self.crash_offset = _size(os.path.join(daemon.tmp, CRASH_FILE))
+        self.reports = sanitizer_reports(daemon.tmp)
+
+
 class Baseline:
     """State before a test; check() compares against it.
 
-    since: the Baseline of the previous test on the same daemon. Crash
-    markers and sanitizer reports are then read from where its check()
-    stopped, so nothing written between two tests is lost; check() moves
-    that position forward over what it reported.
+    since: the Baseline of the previous test on the same daemon, or the
+    Position before the start of the daemon. Crash markers and sanitizer
+    reports are then read from there, so nothing written between two tests
+    or during the start is lost; check() moves that position forward over
+    what it reported. Without since, they are read from their end now.
     """
 
     def __init__(self, daemon, since=None):
         self.daemon = daemon
-        if since is not None:
-            self.crash_offset, self.reports = since.crash_offset, dict(since.reports)
-        else:
-            self.crash_offset, self.reports = _size(self._crash_file), sanitizer_reports(daemon.tmp)
+        since = since or Position(daemon)
+        self.crash_offset, self.reports = since.crash_offset, dict(since.reports)
         self._read = (self.crash_offset, dict(self.reports))
         self.processes = daemon.snapshot()
         self.workers = set(daemon.workers())
@@ -109,7 +120,7 @@ class Baseline:
 
     @property
     def _crash_file(self):
-        return os.path.join(self.daemon.tmp, "crash.pids")
+        return os.path.join(self.daemon.tmp, CRASH_FILE)
 
     def forget(self, pid):
         """The test killed or retired this process on purpose."""

@@ -507,13 +507,14 @@ class DaemonTestCase(unittest.TestCase):
         cls.daemon = Daemon(cls.CONFIG, name=cls.__name__, address=cls.ADDRESS, spawnd=cls.SPAWND, top=cls.TOP,
                             udp=cls.UDP, listen=cls.LISTEN, program=cls.PROGRAM, template=cls.TEMPLATE,
                             key=cls.KEY)
+        start = detect.Position(cls.daemon)
         try:
             cls.daemon.start()
         except Exception:
             cls.daemon.stop(remove=False)
             print(f"\nkept {cls.daemon.tmp}", file=sys.stderr)
             raise
-        cls._last = detect.Baseline(cls.daemon)
+        cls._last = detect.Baseline(cls.daemon, since=start)
 
     @classmethod
     def tearDownClass(cls):
@@ -601,9 +602,10 @@ class DaemonTestCase(unittest.TestCase):
         d.baseline = None
         self._scratch.append(d)
         self.addCleanup(self._finish_daemon, d, check)
+        start = detect.Position(d)
         d.start()
         if check:
-            d.baseline = detect.Baseline(d)
+            d.baseline = detect.Baseline(d, since=start)
         return d
 
     def _finish_daemon(self, d, check):
