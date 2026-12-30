@@ -17,7 +17,7 @@ import time
 import unittest
 import unittest.mock
 
-from tactest import (LINUX, DaemonTestCase, blocked_wchan, features, needs_loopback_net, needs_udp_diag,
+from tactest import (LINUX, DaemonTestCase, blocked_wchan, features, needs_epoll, needs_loopback_net, needs_udp_diag,
                      needs_unix_diag, needs_wchan, radius, tls, wchan)
 from tactest.daemon import (READY_TIMEOUT, cpu_seconds, free_udp_port, sanitizers, sigstop,
                             udp_queues_by_inode, udp_sockets, unix_socket)
@@ -615,6 +615,7 @@ class UserLimit(DaemonTestCase):
         before, after = self.served_after_the_worker_ends(d, clients)
         self.assertEqual((before, after, d.proc.poll()), (2, [{0}, {1}, {2}, {3}], None))
 
+    @needs_epoll
     def test_no_slot_at_all(self):
         """"users max = 0": spawnd turns the UDP listener off (epoll) and does not read it again and again."""
         with unittest.mock.patch.dict(os.environ, {"IO_POLL_MECHANISM": "4"}):

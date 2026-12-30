@@ -50,7 +50,7 @@ import unittest
 import unittest.mock
 
 from tactest import (LINUX, SOURCE, Closed, Daemon, DaemonTestCase, Packet, ProtocolError, Syslog, detect, needs_loopback_net,
-                     needs_syslog, needs_unix_diag, needs_wchan, radius, syslog_outside, wchan)
+                     needs_epoll, needs_syslog, needs_unix_diag, needs_wchan, radius, syslog_outside, wchan)
 from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, binary, connections, cpu_seconds,
                             free_port, free_udp_port, proc_stat, process_title, sanitizer_env, signal_masks, sigstop, spawnd_queue,
                             spawnd_socket, tcp_fds, tcp_table, unix_socket)
@@ -1034,6 +1034,7 @@ class FailingCalls:
 
 
 @unittest.skipUnless(LINUX, "the epoll set of spawnd is read through /proc")
+@needs_epoll
 class ListenerFailure(FailingCalls, DaemonTestCase):
     """spawnd binds a listener again after an error on it.
 
@@ -1236,6 +1237,7 @@ class ListenerFailure(FailingCalls, DaemonTestCase):
 
 
 @unittest.skipUnless(LINUX, "the wrapper of epoll_ctl() is for Linux")
+@needs_epoll
 class RemoteWatchFailure(FailingCalls, DaemonTestCase):
     """The remote MAVIS module opens a new UDP socket after io_poll() could not watch its socket.
 

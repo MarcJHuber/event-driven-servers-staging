@@ -57,8 +57,9 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, cpu_seconds, features, needs_loopback_net, needs_syslog,
-                     needs_udp_diag, needs_wchan, radius, sample, syslog_outside, tacacs, tls, udp_diag_missing, wchan)
+from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, cpu_seconds, features, needs_epoll, needs_loopback_net,
+                     needs_syslog, needs_udp_diag, needs_wchan, radius, sample, syslog_outside, tacacs, tls, udp_diag_missing,
+                     wchan)
 from tactest.daemon import (alive, binary, candidate_ports, complete_lines, exiting, forked, free_udp_port, parse_only,
                             proc_stat, process_title, sigstop, spawnd_queue, udp_sockets, unix_diag_missing)
 from tactest.failing_alloc import FailingAlloc, cannot_fail_alloc
@@ -4911,6 +4912,7 @@ class DtlsHandshakeTimer(TlsTestCase):
                 self.assertEqual(server_hellos(datagrams), 2, "flights")
 
     @unittest.skipUnless(LINUX, "the worker from /proc")
+    @needs_epoll
     def test_evicted_context_in_the_handshake_ends(self):
         """users_inc() queues cleanup() of the least recently used context: the DTLS timer must not go above it.
 
