@@ -601,7 +601,8 @@ class SmsOneTimePassword(DaemonTestCase):
     def test_utf8_directory_name_in_the_message(self):
         """PERL_UNICODE gives STDERR the :utf8 layer: the message for a refused directory has the bytes of its name."""
         otp_dir = os.path.join(os.path.dirname(self.mail), "\u0142otp")
-        os.mkdir(otp_dir, 0o755)
+        os.mkdir(otp_dir)
+        os.chmod(otp_dir, 0o755)
         env = dict(os.environ, SMS_OTP_DIR=otp_dir, SENDMAIL=f"'{self.sendmail}'", PERL_UNICODE="SDA")
         with subprocess.Popen([PERL, SMS_PL], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as p:
             try:
@@ -655,6 +656,20 @@ class SmsOneTimePassword(DaemonTestCase):
         self.assertEqual(result, "NAK")
         self.assertLess(elapsed, 5, "the script did not stop the mail program after the failed write")
         self.assertEqual(self.code_files() + self.private_files(), [], "a file of the code after the mail program failed")
+
+    def test_mail_program_that_ends_before_it_reads(self):
+        """A mail program that ends with status 0 before it reads a mail larger than a pipe: the challenge fails and keeps
+        no code."""
+        self.scratch_file("sendmail.sh", "#!/bin/sh\nexit 0\n", mode=0o755)
+        env = dict(os.environ, SMS_OTP_DIR=self.otp_dir, SENDMAIL=f"'{self.sendmail}'")
+        with open(self.stderr, "a") as err, subprocess.Popen([PERL, SMS_PL], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                              stderr=err, env=env) as p:
+            try:
+                result = self.script_answer(p, BIG_CHAL)
+            finally:
+                p.kill()
+        self.assertEqual(result, "NAK")
+        self.assertEqual(self.code_files() + self.private_files(), [], "a code for a mail that the mail program did not read")
 
     def test_mail_program_that_takes_the_mail_after_9_5_s(self):
         """The time limit of the write is 10 s from its start, not from the start of a whole second of the system time."""
