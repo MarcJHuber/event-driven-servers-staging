@@ -440,6 +440,9 @@ class TrackingResult:
     def __init__(self, result):
         self.result = result
         self.failed = False
+        # unittest runs subtests on their own only with a result that has addSubTest()
+        if hasattr(result, "addSubTest"):
+            self.addSubTest = self._add_sub_test
 
     def __getattr__(self, name):
         return getattr(self.result, name)
@@ -456,7 +459,7 @@ class TrackingResult:
         self.failed = True
         self.result.addUnexpectedSuccess(test)
 
-    def addSubTest(self, test, subtest, err):
+    def _add_sub_test(self, test, subtest, err):
         if err is not None:
             self.failed = True
         self.result.addSubTest(test, subtest, err)

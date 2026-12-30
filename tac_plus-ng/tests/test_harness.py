@@ -1915,6 +1915,55 @@ class ScratchFiles(unittest.TestCase):
         self.assertEqual(len(out.failures), 1)
         self.assertTrue(os.path.exists(paths[0]), "run() removed the files of a failed test")
 
+    def test_result_without_subtests(self):
+        """A result without addSubTest() (pytest before 9 without pytest-subtests): unittest runs the subtests in the
+        test, a failed subtest fails the test, and the test keeps its files."""
+        paths = []
+
+        class Subtests(DaemonTestCase):
+            CONFIG = None
+
+            def test_fails(self):
+                paths.append(self.scratch_file("hosts", "127.0.0.9 nas\n"))
+                with self.subTest(case="passing"):
+                    pass
+                with self.subTest(case="failing"):
+                    self.fail("on purpose")
+
+        class Result:
+            """A result with the methods of the result of pytest before 9 for a unittest test."""
+
+            def __init__(self):
+                self.calls = []
+
+            def startTest(self, test):
+                pass
+
+            def stopTest(self, test):
+                pass
+
+            def addSuccess(self, test):
+                self.calls.append(("addSuccess", None))
+
+            def addDuration(self, test, elapsed):
+                pass
+
+            def addFailure(self, test, err):
+                self.calls.append(("addFailure", str(err[1])))
+
+            def addError(self, test, err):
+                self.calls.append(("addError", repr(err[1])))
+
+            def addSkip(self, test, reason):
+                self.calls.append(("addSkip", reason))
+
+        result = Result()
+        with contextlib.redirect_stderr(io.StringIO()):
+            Subtests("test_fails").run(result)
+        self.addCleanup(shutil.rmtree, os.path.dirname(paths[0]), True)
+        self.assertEqual(result.calls, [("addFailure", "on purpose")])
+        self.assertTrue(os.path.exists(paths[0]), "run() removed the files of a failed test")
+
 
     def test_pytest_keeps_only_the_failed_tests_scratch_files(self):
         cases = """\
