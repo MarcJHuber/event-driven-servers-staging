@@ -56,7 +56,7 @@ my $otp_tries = 3;
 my $sendmail = "/usr/sbin/sendmail";
 $sendmail = $ENV{'SENDMAIL'} if exists $ENV{'SENDMAIL'};
 
-# The mail program must end within this number of seconds: meanwhile all requests wait for the code directory.
+# The mail program must read the mail and end within this number of seconds: meanwhile all requests wait for the code directory.
 my $send_timeout = 10;
 
 # Random bytes from the kernel. Perl's rand() is no source for one-time codes or salts:
@@ -82,14 +82,7 @@ sub sms_send($$$) {
 
 # FIXME: For testing, but possibly reusable:
 
-	my $SM;
-	# its output goes to stderr: stdout of the script is for MAVIS answers
-	# exec: the pid is the one of the mail program, which the time limit ends
-	my $pid = open($SM, "|exec >&2; exec $sendmail -t") or return undef;
-	# set after the fork: the mail program keeps the SIGALRM action of the parent
-	local $SIG{ALRM} = sub { kill('KILL', $pid); };
-	alarm($send_timeout);
-	print $SM <<EOT;
+	my $mail = <<EOT;
 From: root\@localhost
 To: root\@localhost
 Subject: OTP for user $user
@@ -97,7 +90,29 @@ Subject: OTP for user $user
 Serial: $serial
 OTP: $secret
 EOT
-	my $sent = close($SM);
+	# the user name from a :utf8 STDIN (PERL_UNICODE): write the bytes of the request
+	utf8::encode($mail) if utf8::is_utf8($mail);
+	# its output goes to stderr: stdout of the script is for MAVIS answers
+	# exec: the pid is the one of the mail program, which the time limit ends
+	my $pid = open(my $SM, "|exec >&2; exec $sendmail -t") or return undef;
+	# set after the fork: the mail program keeps the SIGALRM and SIGPIPE actions of the parent
+	local $SIG{ALRM} = sub { kill('KILL', $pid); };
+	local $SIG{PIPE} = 'IGNORE';	# a mail program that ends before it reads all: EPIPE
+	alarm($send_timeout);
+	# no blocking write: a child of the mail program can keep the pipe after the end of the mail program
+	my $done = 0;
+	if (binmode($SM) && defined($SM->blocking(0))) {
+		my $end = time + $send_timeout;
+		while ($done < length($mail) && (my $wait = $end - time) > 0) {
+			vec(my $ready = '', fileno($SM), 1) = 1;
+			next unless select(undef, $ready, undef, $wait) > 0;
+			my $n = syswrite($SM, $mail, length($mail) - $done, $done);
+			last unless defined($n) || $!{EAGAIN};
+			$done += $n // 0;
+		}
+	}
+	kill('KILL', $pid) if $done < length($mail);
+	my $sent = close($SM) && $done == length($mail);
 	alarm(0);
 
 	$sent ? 1 : undef;	# undef: failure, defined: success

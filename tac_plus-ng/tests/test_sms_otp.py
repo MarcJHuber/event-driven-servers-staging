@@ -559,6 +559,72 @@ class SmsOneTimePassword(DaemonTestCase):
         r = self.login(code + PIN)
         self.assert_used(r, code, 2, "the code of the ended mail program passed")
 
+    def script_answer(self, p, request):
+        """The answer of the script p (run without the daemon) to the request, within 30 s."""
+        p.stdin.write(request.encode())
+        p.stdin.flush()
+        answer, deadline = b"", time.monotonic() + 30
+        while not re.search(rb"\n=\d+\n\Z", answer):
+            if not select.select([p.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                self.fail(f"no answer within 30 s: {answer[-40:]!r}")
+            chunk = os.read(p.stdout.fileno(), 65536)
+            if not chunk:
+                self.fail(f"the script ended: {p.wait(10)}")
+            answer += chunk
+        return answer
+
+    def test_utf8_user_name_in_the_mail(self):
+        """PERL_UNICODE gives STDIN the :utf8 layer: the mail has the bytes of a user name that is not ASCII."""
+        env = dict(os.environ, SMS_OTP_DIR=self.otp_dir, SENDMAIL=f"'{self.sendmail}'", PERL_UNICODE="SDA")
+        with open(self.stderr, "a") as err, subprocess.Popen([PERL, SMS_PL], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                              stderr=err, env=env) as p:
+            try:
+                answer = self.script_answer(p, STDIN_REQUEST("49 CHAL\n").replace("4 alice", "4 j\u00fcrgen"))
+            finally:
+                p.kill()
+        self.assertIn(b"\n6 ACK\n", answer)
+        with open(self.mail, "rb") as f:
+            self.assertIn("Subject: OTP for user j\u00fcrgen\n".encode(), f.read())
+
+    def test_mail_larger_than_the_pipe_to_a_child_that_does_not_read(self):
+        """A child of the mail program keeps the pipe and does not read: the time limit also ends the write of the mail."""
+        go, pid = (os.path.join(os.path.dirname(self.mail), name) for name in ("go", "pid"))
+        # the background child of a shell without job control reads /dev/null: fd 3 gives it the pipe
+        self.scratch_file("sendmail.sh", f'#!/bin/sh\nexec 3<&0\n(while [ ! -e "{go}" ]; do sleep 0.1; done) <&3 &\n'
+                          f'echo $! > "{pid}"\nwait\n', mode=0o755)
+        env = dict(os.environ, SMS_OTP_DIR=self.otp_dir, SENDMAIL=f"'{self.sendmail}'")
+        # the mail has the user name: more than the 64 KiB of a Linux pipe
+        request = STDIN_REQUEST("49 CHAL\n").replace("4 alice", "4 " + "a" * 200000)
+        try:
+            with open(self.stderr, "a") as err, subprocess.Popen([PERL, SMS_PL], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                                  stderr=err, env=env) as p:
+                try:
+                    start = time.monotonic()
+                    answer = self.script_answer(p, request)
+                    elapsed = time.monotonic() - start
+                    with open(pid) as f:
+                        os.kill(int(f.read()), 0)  # the child still has the pipe
+                finally:
+                    p.kill()
+        finally:
+            open(go, "w").close()
+        self.assertIn(b"\n6 NAK\n", answer)
+        self.assertLess(elapsed, 15, "the write of the mail did not end at the time limit")
+        self.assertEqual(self.code_files() + self.private_files(), [], "a file of the code after the mail program was ended")
+
+    def test_mail_program_that_closes_its_input(self):
+        """A mail program that closes stdin before it reads a mail larger than a pipe: the challenge fails, the script lives."""
+        self.scratch_file("sendmail.sh", "#!/bin/sh\nexec 0<&-\nsleep 1\n", mode=0o755)
+        env = dict(os.environ, SMS_OTP_DIR=self.otp_dir, SENDMAIL=f"'{self.sendmail}'")
+        with open(self.stderr, "a") as err, subprocess.Popen([PERL, SMS_PL], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                              stderr=err, env=env) as p:
+            try:
+                answer = self.script_answer(p, STDIN_REQUEST("49 CHAL\n").replace("4 alice", "4 " + "a" * 200000))
+            finally:
+                p.kill()
+        self.assertIn(b"\n6 NAK\n", answer)
+        self.assertEqual(self.code_files() + self.private_files(), [], "a file of the code after the mail program failed")
+
     def test_failed_write_of_the_code_file(self):
         """The script cannot write the record of a new code: the challenge fails before the mail."""
         # a file size limit of 0 for the script (writes fail with EFBIG), not for the mail program

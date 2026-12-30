@@ -5928,7 +5928,7 @@ mavis module = external {
         The script locks the directory, so one request at a time uses it.
         <literal>SENDMAIL</literal> names the command that sends the code, with its arguments
         (default <literal>/usr/sbin/sendmail</literal>).
-        If this command does not end within 10 seconds, the script stops it with SIGKILL, and the challenge fails.
+        If this command does not read the mail and end within 10 seconds, the script stops it with SIGKILL, and the challenge fails.
         Processes that the command started can continue.
         The user can get a code that the script does not accept.
         While the command runs, all other SMS requests wait.
