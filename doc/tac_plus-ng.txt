@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 853ec1ec948a376ac893e6e3106e3ef370acad92 $
+   $Id: e55c17c40b54baa0d1b9ede699420a6b709f8ecb $
      __________________________________________________________
 
    Table of Contents
@@ -4831,6 +4831,15 @@ id = tac_plus {
    do not check CHAP, MS-CHAP or MFA requests. They give them to
    the next MAVIS module and keep the result of an earlier module.
    If no module checks them, the login fails.
+
+   A final answer of pammavis or pammavis-mt has the UID, GID,
+   GIDS, HOME and SHELL attributes only when it accepts the user.
+   After PAM accepts the password, they read the passwd entry
+   again, check that PAM did not change the user name to another
+   account, then read the group list. They do this before a
+   password change. For an INFO request, they read the passwd
+   entry and the group list without PAM. The MAVIS manual gives
+   the details.
      __________________________________________________________
 
 5.3. System Password Backends

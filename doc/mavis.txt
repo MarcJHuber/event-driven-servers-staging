@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 35c0878ac792760b63dfead2d469de67c956745a $
+   $Id: 2e3bda4d88b2afbf1628f8b77655a224ed87ba53 $
      __________________________________________________________
 
    Table of Contents
@@ -842,6 +842,15 @@ memberof filter = /(?i)^cn=ops,dc=/
    the external module in conjunction with the pammavis program,
    giving you parallelism and a lot more flexibility for free.
 
+   A final answer of pammavis or pammavis-mt has no ROOT
+   attribute, also when the request has one. pammavis-mt does not
+   answer FTP requests: they have no TACTYPE attribute, and
+   pammavis-mt gives such a request to the next module. For FTP
+   through pammavis, set ROOT after the answer, for example with
+   script out { if ($RESULT == ACK && undef($ROOT)) set $ROOT =
+   "/" } in the external module block. This keeps the ROOT of a
+   later module.
+
    PAMs that perform queries other than the standard
    username/password aren't supported.
 
@@ -860,6 +869,54 @@ memberof filter = /(?i)^cn=ops,dc=/
    not fit into 1024 bytes (2048 bytes for pammavis, 4096 bytes
    for pammavis-mt), the answer is NAK (a failure, not a back-end
    error) with the comment group list incomplete.
+
+   The module, pammavis and pammavis-mt read the passwd entry of
+   the user before PAM checks the password, and again after PAM
+   accepts it. Then they read the group list. For a password
+   change, they do this before the change. The module answers only
+   FTP requests. For an INFO request, pammavis and pammavis-mt
+   have no PAM step: they read the passwd entry and the group list
+   only. A final answer has the UID, GID, GIDS, HOME and SHELL
+   attributes (and ROOT from the module) only when it accepts the
+   user. Each other final answer has none of them, also none from
+   the request. When a program or the module gives the request to
+   the next MAVIS module (a DOWN answer), the request does not
+   change. An action setting that continues after an ERR answer
+   gives the changed request to the next module. The answers are:
+
+     * No passwd entry before PAM: a DOWN answer. The next MAVIS
+       module decides, unless an action setting changes this. The
+       lookup errors ENOENT, ESRCH, EBADF and EPERM also count as
+       no passwd entry, before and after PAM.
+     * The passwd entry is gone after PAM, or it has a different
+       uid or name: NAK with the comment passwd entry changed.
+     * A PAM module changes the user name (PAM_USER), and the new
+       name does not give the same passwd entry (name and uid):
+       NAK with the comment PAM user changed. A different spelling
+       that gives the same entry is accepted. This check applies
+       when PAM accepts the password, and when PAM reports an
+       expired password for an AUTH request that can start the
+       change dialog, or for the old password of a password
+       change. After the change, the check applies only when the
+       change and the account check succeed. For each other PAM
+       result, the answer is the PAM refusal (NAK). One exception:
+       when the authentication of pammavis gives PAM_USER_UNKNOWN,
+       the answer is DOWN. pammavis-mt and the module answer NAK,
+       and so do both programs for PAM_USER_UNKNOWN in the
+       password change. When a PAM module changes the name during
+       the password change, the change is already done when this
+       answer comes.
+     * The passwd database gives an error: ERR (a back-end error),
+       with the comment getpwnam_r(): error and the error number.
+       An error that can come from the user name or from one entry
+       (EINVAL, ENAMETOOLONG, EOVERFLOW) is NAK with the comment
+       passwd lookup failed. A passwd entry larger than 1 MiB is
+       NAK with the comment passwd entry too large.
+
+   These are the answers of the module and the programs. When the
+   auth module is before the pam module, it changes each NAK or
+   ERR answer of the pam module to NFD. The FTP login fails also
+   then.
 
    Please take care not to use PAM modules with login delays
    enabled. E.g., for the pam_unix module, configure your PAM
