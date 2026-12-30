@@ -3,7 +3,9 @@
 Each back-end is one row of BACKENDS. A row names the credential types
 (AUTH, CHPW, CHAP, MSCH, MFA; MFA also from the authorization script,
 without a password) that the back-end checks, the ones it
-refuses, and the lookups (INFO, CHAL) that it answers. The real
+refuses, and the lookups (INFO, CHAL, MAB, HOST, DACL) that it answers.
+Most rows check AUTH; the CHAP, MFA and HOST demos check or answer only
+that one type. The real
 back-end runs in tac_plus-ng with the stub back-end as the next module,
 and the journal of the stub shows the result that the back-end gave on:
 
@@ -109,6 +111,8 @@ class Backend:
     expired: a user whose account the back-end refuses before it gives a
     request on, so the next module is not asked. unknown_result: the result that the back-end gives on for a user
     that it does not know ("NFD": user not found; None: it gives the request on before it looks for the user).
+    host_key: the device key of the HOST answer of the back-end. wait: how long a client waits for an answer (None:
+    the default of the tests).
     problem(): why the row cannot run here, or None.
     required(): the row must run, a problem fails it (as TACTEST_REQUIRE_PAM does for test_pammavis).
     """
@@ -130,6 +134,7 @@ class Backend:
     expired: str | None = None
     unknown_result: str | None = None
     host_key: str | None = None
+    wait: float | None = None
     required: Callable[[], bool] = lambda: False
 
 
@@ -226,11 +231,13 @@ def radius_problem(path):
     return problem
 
 
-def demo_perl_module(case, script):
-    """The demo database back-end, run from the source tree (it is not installed); its profiles need the dictionary."""
-    return (f'\tinclude = "{test_radmavis.DICTIONARY}"\n\tmavis module = external {{\n{script}'
-            f'\t\texec = "{test_ldapmavis.PERL}" "perl" "-I{os.path.join(SOURCE, "mavis", "perl")}" "-MMavis" '
-            f'"{os.path.join(SOURCE, "mavis", "perl", "mavis_tacplus-ng-demo-database.pl")}"\n\t}}\n')
+def demo_perl_module(name):
+    """A Perl demo back-end, run from the source tree (most are not installed); the database profiles need the dictionary."""
+    def module(case, script):
+        return (f'\tinclude = "{test_radmavis.DICTIONARY}"\n\tmavis module = external {{\n{script}'
+                f'\t\texec = "{test_ldapmavis.PERL}" "perl" "-I{os.path.join(SOURCE, "mavis", "perl")}" "-MMavis" '
+                f'"{os.path.join(SOURCE, "mavis", "perl", name)}"\n\t}}\n')
+    return module
 
 
 def demo_python_module(name):
@@ -260,6 +267,9 @@ def system_user_problem():
 
 
 CHPW_REFUSED = {"CHPW": "Password change is not supported."}
+# mavis_tacplus-ng-demo-mfa.pl accepts the second factor of user U once /tmp/mfa-U-succeeded is there (it waits up to
+# 10 s for it), and removes the file; one user name for each test process
+MFA_DEMO_USER = f"mfademo{os.getpid()}"
 PAM_MT = pam_module("pammavis-mt", "external-mt")
 PAM = pam_module("pammavis", "external")
 AUTH_CHPW = frozenset({"AUTH", "CHPW"})
@@ -294,7 +304,7 @@ BACKENDS = (
     Backend("pammavis-mt", PAM_MT[0], AUTH_CHPW, INFO, user="root", password="pampw",
             problem=PAM_MT[1], required=PAM_MT[2]),
     Backend("pammavis", PAM[0], AUTH_CHPW, INFO, user="root", password="pampw", problem=PAM[1], required=PAM[2]),
-    Backend("mavis_tacplus-ng-demo-database.pl", demo_perl_module, frozenset({"AUTH"}), INFO | {"MAB", "HOST", "DACL"},
+    Backend("mavis_tacplus-ng-demo-database.pl", demo_perl_module("mavis_tacplus-ng-demo-database.pl"), frozenset({"AUTH"}), INFO | {"MAB", "HOST", "DACL"},
             refuses=CHPW_REFUSED, user="demo", password="demo", any_user=True, unknown_nak=True, host_key="demo",
             problem=lambda: None),
     Backend("mavis_tacplus_demo.py", demo_python_module("mavis_tacplus_demo.py"), frozenset({"AUTH"}), INFO,
@@ -302,6 +312,13 @@ BACKENDS = (
     Backend("mavis_tacplus_demo_database.py", demo_python_module("mavis_tacplus_demo_database.py"), frozenset({"AUTH"}),
             INFO | {"HOST", "DACL"}, refuses=CHPW_REFUSED, user="demo", password="demo", gives_on={"AUTH": "NFD"},
             any_user=True, host_key="demo", problem=lambda: None),
+    # the demos that check or answer one request type; every password is "demo"
+    Backend("mavis_tacplus-ng-demo-chap.pl", demo_perl_module("mavis_tacplus-ng-demo-chap.pl"), frozenset({"CHAP"}), NONE,
+            user="demo", password="demo", problem=lambda: None),
+    Backend("mavis_tacplus-ng-demo-mfa.pl", demo_perl_module("mavis_tacplus-ng-demo-mfa.pl"), frozenset({"MFA"}), NONE,
+            user=MFA_DEMO_USER, password="firstpw", wait=20, problem=lambda: None),
+    Backend("mavis_tacplus-ng-demo-host.pl", demo_perl_module("mavis_tacplus-ng-demo-host.pl"), NONE, frozenset({"HOST"}),
+            user="demo", host_key="demo", problem=lambda: None),
     Backend("radmavis-mt", radius_module(test_radmavis.RADMAVIS_MT, "external-mt"), frozenset({"AUTH", "MFA"}), NONE,
             refuses=CHPW_REFUSED, user="bob", password="bobpw", unknown_nak=True, problem=radius_problem(test_radmavis.RADMAVIS_MT)),
     Backend("radmavis", radius_module(test_radmavis.RADMAVIS, "external"), frozenset({"AUTH", "MFA"}), NONE,
@@ -320,16 +337,17 @@ REQUESTS = {
     # the first factor is local; the MFA request has its password
     "MFA": ("", "\tuser \"{user}\" {{\n\t\tpassword pap = clear {pw}\n\t\tmfa = yes\n\t}}\n",
             lambda c, user, pw: c.pap(user, pw)),
-    # the second factor in the authorization script: the MFA request has no password
+    # the second factor in the authorization script: the MFA request has no password; only the users of the test
+    # have the profile, so the hang check of the harness gets no MFA request
     "MFA authorization": ("\tprofile mfa { script { if (service == shell) { mfa = yes permit } } }\n",
-                          "\tuser \"{user}\" {{ password pap = clear {pw} }}\n",
+                          "\tuser \"{user}\" {{\n\t\tpassword pap = clear {pw}\n\t\tprofile = mfa\n\t}}\n",
                           lambda c, user, pw: c.author(user, ["service=shell", "cmd="])),
     "INFO": ("\tuser backend = mavis\n\tprofile shell { script { if (service == shell) permit } }\n", "",
              lambda c, user, pw: c.author(user, ["service=shell", "cmd="])),
     "CHAL": ("\tuser backend = mavis\n\tlogin backend = mavis chalresp\n", "",
              lambda c, user, pw: c.ascii_login(user, pw)),
 }
-RULES = {"MFA authorization": "profile = mfa permit", "INFO": "profile = shell permit"}
+RULES = {"INFO": "profile = shell permit"}
 # a local user that can log in only in the fallback period, which a back-end ERROR starts
 FALLBACK_USER = "\tauthentication fallback = permit\n\tuser rescue {\n\t\tfallback-only\n\t\tpassword pap = clear rescuepw\n\t}\n"
 # on the back-end: a result NFD that it gives on ends the chain with NAK
@@ -416,7 +434,7 @@ class Matrix:
         start = Stub(d).count()
 
         def request(user):
-            with d.connect() as c:
+            with d.connect(**({"timeout": self.row.wait} if self.row.wait else {})) as c:
                 return login(c, user, pw)
 
         replies = concurrently(request, users)
@@ -596,7 +614,22 @@ class Matrix:
                 self.assertEqual((r.status_name, asked), ("FAIL", 0) if self.row.unknown_nak else (status, 1), r)
 
     def test_backend_answers(self):
-        """The row works: the back-end accepts its password, or checks the password of the system user."""
+        """The row works: the back-end accepts its password, checks the password of the system user, or checks or
+        answers its one request type."""
+        if self.row.checks and "AUTH" not in self.row.checks:
+            (tactype,) = self.row.checks
+            if tactype == "MFA":
+                path = f"/tmp/mfa-{self.user}-succeeded"
+                open(path, "w").close()
+                self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+            ((_, r, _),) = self.send(tactype, [self.user], self.row.password, stub=False)
+            self.assertEqual(r.status_name, "PASS", r)
+            return
+        if not self.row.checks:
+            if not LOOPBACK_NET:
+                self.skipTest("not all 127.0.0.0/8 addresses of the tests are local (see needs_loopback_net)")
+            self.assertEqual(self.host(self.row.host_key)[0], "PASS")
+            return
         d = self.start(REQUESTS["AUTH"][0], stub=False)
         with d.connect() as c:
             if self.row.password:
