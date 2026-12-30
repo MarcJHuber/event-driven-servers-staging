@@ -2142,7 +2142,7 @@ class EqualOnIpv6Address(DaemonTestCase):
 
 @needs_loopback_net
 class StringWithNul(DaemonTestCase):
-    """A string attribute "abc\\0suffix" compared equal to "abc": strcmp() and regexec() stop at the NUL."""
+    """A RADIUS text value ends at its first NUL, as a TACACS+ value and User-Name do: "abc\\0suffix" is "abc"."""
 
     CALLING_STATION_ID = 31
     CONFIG = """
@@ -2163,6 +2163,12 @@ class StringWithNul(DaemonTestCase):
 			if (radius[Calling-Station-Id] =~ "^abc$$") set radius[Reply-Message] = "posix"
 			if (radius[Calling-Station-Id] =~ /^abc$$/) set radius[Reply-Message] = "pcre"
 			if (radius[Calling-Station-Id] =~ /suffix$$/) set radius[Reply-Message] = "pcre suffix"
+			if (client.address =~ /^abc$$/) set radius[Reply-Message] = "client pcre"
+			if (client.address =~ "^abc$$") set radius[Reply-Message] = "client posix"
+			if (device.port =~ /^port42$$/) set radius[Reply-Message] = "port pcre"
+			if (radius[Calling-Station-Id] != "") set radius[Reply-Message] = "attribute not equal to empty"
+			if (client.address != "") set radius[Reply-Message] = "client not equal to empty"
+			if (device.port == "5") set radius[Reply-Message] = "port number"
 			permit
 		}
 	}
@@ -2172,18 +2178,34 @@ class StringWithNul(DaemonTestCase):
 """ % (DICTIONARY, SECRET)
     UDP = True
 
-    def messages(self, value):
+    NAS_PORT = 5
+    NAS_PORT_ID = 87
+
+    def messages(self, value, port=b"port42", *extra):
         r = self.radius(SECRET, source=NAS).access_request("alice", "alicepw",
-                                                           attributes=[(self.CALLING_STATION_ID, value)],
+                                                           attributes=[(self.CALLING_STATION_ID, value), (self.NAS_PORT_ID, port), *extra],
                                                            message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Accept", r)
         return r.get(radius.REPLY_MESSAGE)
 
+    ALL = [b"equal", b"posix", b"pcre", b"client pcre", b"client posix", b"port pcre", b"attribute not equal to empty", b"client not equal to empty"]
+
     def test_without_nul(self):
-        self.assertEqual(self.messages(b"abc"), [b"equal", b"posix", b"pcre"])
+        self.assertEqual(self.messages(b"abc"), self.ALL)
 
     def test_with_nul(self):
-        self.assertEqual(self.messages(b"abc\0suffix"), [b"not equal", b"pcre suffix"])
+        self.assertEqual(self.messages(b"abc\0suffix", b"port42\0x"), self.ALL)
+
+    def test_leading_nul_is_a_missing_value(self):
+        """Nothing before the NUL: the value is missing, as for User-Name, so "!=" holds for both spellings."""
+        self.assertEqual(self.messages(b"\0suffix"), [b"not equal", b"port pcre", b"attribute not equal to empty", b"client not equal to empty"])
+
+    def test_nas_port_for_a_nas_port_id_with_no_text(self):
+        """As for a missing NAS-Port-Id, NAS-Port gives the port."""
+        nas_port = (self.NAS_PORT, struct.pack("!I", 5))
+        self.assertEqual(self.messages(b"abc", b"\0x", nas_port)[-1], b"port number")
+        self.assertEqual(self.messages(b"abc", b"port42", nas_port), self.ALL)
+
 
 
 class ConditionOnOctetsOrVsa(unittest.TestCase):

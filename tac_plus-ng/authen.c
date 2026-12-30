@@ -3630,8 +3630,11 @@ void rad_authen(tac_session *session)
 	if (session->ctx->realm->do_callcheck == BISTATE_YES && session->service_type == RADIUS_V_SERVICE_TYPE_CALL_CHECK) {
 	    session->is_callcheck = BISTATE_YES;
 	    session->flag_mavis_info = (session->ctx->realm->mavis_endpointdb == TRISTATE_YES) ? 0 : 1;
-	    char *mac = mem_alloc(session->mem, 13);
-	    if (normalize_mac(session->nac_addr_ascii.txt, session->nac_addr_ascii.len, mac)) {
+	    char *mac = mem_alloc(session->mem, 13), *csid = NULL;
+	    size_t csid_len = 0;
+	    // the whole attribute: a Calling-Station-Id with a NUL is no MAC
+	    rad_get(rd->pak_in, session->mem, -1, RADIUS_A_CALLING_STATION_ID, S_string_keyword, &csid, &csid_len);
+	    if (normalize_mac(csid, csid_len, mac)) {
 		session->username_orig = session->username;
 		str_set(&session->username, mac, 12);
 		session->radius_data->type = S_call_check;
