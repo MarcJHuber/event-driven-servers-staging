@@ -44,7 +44,8 @@ from typing import ClassVar
 
 from tactest import (LINUX, PARSE_ERROR_FIRST_LINE, DaemonTestCase, Stub, concurrently, config, cpu_bound_connection,
                      ipv6_available, portspace, prefix, program, tls)
-from tactest.daemon import CPU_BUDGET, candidate_ports, cpu_seconds, features, free_port, sanitizer_env, sanitizers
+from tactest.daemon import (CPU_BUDGET, candidate_ports, cpu_seconds, features, free_port, sanitizer_env, sanitizers,
+                            socket_inodes)
 from test_tac_plus import MAVIS_BACKEND, TAC_PLUS
 
 SLAPD = shutil.which("slapd") or "/usr/sbin/slapd"
@@ -510,16 +511,25 @@ def modules():
     return ""
 
 
-def backend_pid(d, program):
-    """The process ID of the back-end process of daemon d that runs program (executable or script)."""
+def backend_pids(d, program):
+    """The process IDs of the back-end processes of daemon d that run program (executable or script)."""
+    pids = []
     for pid in d.descendants():
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
                 if program.encode() in f.read().split(b"\0"):
-                    return pid
+                    pids.append(pid)
         except OSError:
             continue
-    raise AssertionError(f"no process of {program}")
+    return pids
+
+
+def backend_pid(d, program):
+    """The process ID of the back-end process of daemon d that runs program (executable or script)."""
+    pids = backend_pids(d, program)
+    if not pids:
+        raise AssertionError(f"no process of {program}")
+    return pids[0]
 
 
 def backend_fds(d, program):
@@ -6056,14 +6066,27 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
     @unittest.skipUnless(LINUX, "the open files of the back-end are found through /proc")
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_failed_starttls_closes_the_connection(self):
-        """Each login after a failed StartTLS tries a new connection; the back-end must close the old socket."""
-        ca = self.ca()
-        _, d = self.start(tls=self.ldaps(ca), starttls=True)
-        self.assertEqual(self.login(d), "FAIL")
-        before = backend_fds(d, LDAP_PYTHON)
-        for _ in range(10):
-            self.assertEqual(self.login(d), "FAIL")
-        self.assertEqual(backend_fds(d, LDAP_PYTHON), before)
+        """Each login after a failed StartTLS tries a new connection; the back-end has no socket at the FAIL reply.
+
+        The ssl module closes the socket after a failed handshake. After a refused StartTLS, the garbage collector of
+        Python also closes it, but later: a count of the open files after more logins does not see the difference.
+        Limit: tac_plus-ng sends a FAIL 1 s late, so a close in that second also passes.
+        """
+        for case in ("failed handshake", "no StartTLS on the server"):
+            with self.subTest(case):
+                log = self.capture_stderr(case.replace(" ", "-"))
+                if case == "failed handshake":
+                    _, d = self.start(tls=self.ldaps(self.ca()), starttls=True)
+                else:
+                    _, d = self.start(starttls_default=True)
+                for i in range(10):
+                    self.assertEqual(self.login(d), "FAIL")
+                    self.assertEqual(self.stderr(log).count("StartTLS: "), i + 1, "StartTLS errors of the back-end")
+                    pids = backend_pids(d, LDAP_PYTHON)
+                    self.assertTrue(pids, "no back-end process")
+                    # also a socket after shutdown(): a closed TCP connection leaves /proc/net/tcp
+                    self.assertEqual({pid: socket_inodes(pid) for pid in pids}, dict.fromkeys(pids, set()),
+                                     "sockets of the back-end")
 
     @unittest.skipUnless(LINUX, "the back-end process is found through /proc")
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
