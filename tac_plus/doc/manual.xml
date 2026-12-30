@@ -1220,6 +1220,58 @@ enable user acl = custom_enable_acl</screen>
               login, the user is given the option to change his password. This
               requires appropriate support in the MAVIS backend
               modules.</para>
+              <para>For a user that tac_plus knows before the password change
+              (a static user, a user from <literal>prefetch</literal>, or a
+              user that tac_plus keeps in its user cache from an earlier MAVIS
+              answer),
+              tac_plus does the access checks of the user (ACL, NAS and NAC
+              restrictions, <literal>valid from</literal> and
+              <literal>valid until</literal>) before it sends the password
+              change to MAVIS. At that time, tac_plus also finds the
+              <literal>debug</literal> setting of the user and the
+              <literal>hushlogin</literal> and <literal>message</literal>
+              settings for the <literal>motd banner</literal>, with the tag
+              of the user. These lookups come again after the change, and a
+              regex match error in them fails the request. If a check
+              fails, the password change fails and MAVIS does not get it.
+              The reply is the same as the reply to a wrong old password,
+              without the <literal>reject banner</literal>, because no one
+              checked the old password. For
+              a user that comes from the MAVIS reply to the password change,
+              the access checks come after the change.</para>
+              <para>In a session, an ACL keeps the result of its first
+              evaluation, and the script of the ACL sets its
+              <literal>context</literal> at that time. The checks after the
+              MAVIS answer use the results of the access checks and these
+              lookups before the change, so the scripts of these ACLs do not
+              run again. A <literal>context</literal> that the access checks
+              and these lookups before the change set takes effect when MAVIS
+              accepts the change. These checks and lookups do not renew the
+              lifetime of a context that they read. An ACL that tac_plus
+              first evaluates in another step of the request (for example,
+              the tag ACL of the user, the password ACL or the
+              <literal>mavis user filter</literal>) sets its context at that
+              time.</para>
+              <para>A login that must change the password does its access
+              checks in the same way: a <literal>context</literal> that these
+              checks set takes effect when MAVIS accepts the change in the
+              password change dialog. If the login fails, or the dialog ends
+              without a change, the context of the connection does not
+              change. If the profile of a user from
+              <literal>prefetch</literal> requires a password change, but the
+              login password of the user does not come from MAVIS, tac_plus
+              sends no password change to MAVIS, and the context of the
+              login checks does not take effect.</para>
+              <para>After MAVIS accepts the change, the reply can still be
+              FAIL. tac_plus checks <literal>valid from</literal> and
+              <literal>valid until</literal> of the user and of its groups
+              again. It also evaluates the ACLs that only the profile of the
+              MAVIS answer has, and a regex match error in an ACL that
+              tac_plus first evaluates after the answer gives FAIL. A profile
+              in the MAVIS answer that does not use MAVIS for the login
+              password gives FAIL. A profile in the MAVIS answer that does not
+              parse gives ERROR with the default <literal>authentication
+              fallback</literal>.</para>
             </listitem>
             <listitem>
               <para><literal>mavis module =</literal><emphasis>module</emphasis><literal> { </literal> ...
@@ -3428,7 +3480,14 @@ aaa authentication login default group tacacs+ local</screen>
           <literal>message deny</literal> text, not a script
           <literal>message</literal> from before the error. After a match
           error before the password change request, tac_plus sends no
-          password change to MAVIS. tac_plus logs the error.</para>
+          password change to MAVIS. For a user that tac_plus knows before
+          the request, the access checks come before the password change
+          request (see <literal>login backend</literal>), and also the
+          lookups of the <literal>debug</literal> and
+          <literal>motd banner</literal> settings. For a user that
+          comes from the MAVIS reply to the password change, a match error
+          in the access checks comes after the change. tac_plus logs the
+          error.</para>
           <para>The following configuration example permits user Fred to run
           the following commands:</para>
           <screen xml:space="preserve">telnet 131.108.13.<emphasis>any_number</emphasis>

@@ -1345,6 +1345,23 @@ class RegexMatchError(TacPlusTestCase):
                 self.assertEqual(r.statuses[-1], status, r)
         self.assertEqual([e["user"] for e in stub.requests(type="CHPW")], ["bob"])
 
+    def test_no_password_change_after_a_match_error_in_the_user_acl(self):
+        """The ACL of a static MAVIS user stops with an error: the CHPW request does not go to the backend."""
+        d = self.start_daemon("""
+	acl = long-port { port =~ /^(a+)+$$/ }
+	user = alice { login = mavis acl = not long-port }
+	user = bob { login = mavis acl = not long-port }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={user: {"password": "pw", "new_password": "new"} for user in ("alice", "bob")})
+        for user, port, status in (("alice", BACKTRACK, "FAIL"), ("bob", "tty0", "PASS")):
+            with self.subTest(port=port), d.connect() as c:
+                s = c.session()
+                r = s.dialog(s.start(user=user, action=2, authen_type=AUTHEN_TYPE_ASCII, port=port),
+                             {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
+                self.assertEqual(r.statuses[-1], status, r)
+        self.assertEqual([e["user"] for e in stub.requests(type="CHPW")], ["bob"])
+
     def test_fail_has_no_backend_message(self):
         """The FAIL after a match error has no user response of the backend."""
         d = self.start_daemon("""
@@ -2237,6 +2254,677 @@ class AugmentedEnableBackendLoginNoCache(AugmentedEnableBackendLogin):
             with self.subTest(line=line):
                 self.assertEqual(self.enable(line).statuses, ["GETPASS", status])
         self.assertEqual(self.auth_requests(before), [("dave", "ACK"), ("dave", "NAK"), ("dave", "ACK")])
+
+
+class PasswordChangeAccess(TacPlusTestCase):
+    """The access checks of a known user come before the backend changes the password."""
+
+    CONFIG = None
+    BANNER = "Rejected by policy."
+
+    def daemon_and_stub(self, users, backend=MAVIS_BACKEND):
+        d = self.start_daemon(f"""
+	host = reject {{ address = 127.0.0.1/32 reject banner = "{self.BANNER}" }}
+	acl = port9 {{ port = tty9 }}
+""" + users + Stub.module(childs=(1, 1)) + backend)
+        stub = Stub(d)
+        return d, stub
+
+    def chpass(self, d, user, port="tty0", old="pw"):
+        with d.connect() as c:
+            s = c.session()
+            return s.dialog(s.start(user=user, action=2, authen_type=AUTHEN_TYPE_ASCII, port=port),
+                            {"GETDATA": [old], "GETPASS": ["new", "new"]})
+
+    def test_acl_denies_before_the_password_change(self):
+        d, stub = self.daemon_and_stub("\tuser = alice { login = mavis acl = not port9 }\n")
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}})
+        denied = self.chpass(d, "alice", port="tty9")
+        self.assertEqual(denied.statuses, ["GETDATA", "GETPASS", "GETPASS", "FAIL"], denied)
+        self.assertEqual(stub.requests(type="CHPW"), [])
+        with d.connect() as c:
+            r = c.ascii_login("alice", "", data=["pw", "new", "new"], port="tty9")
+        self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "FAIL"], r)
+        self.assertEqual(stub.requests(type="CHPW"), [])
+        # the same reply as for a wrong old password: no reject banner before the backend checks the password
+        wrong = self.chpass(d, "alice", old="bad")
+        self.assertEqual((wrong.statuses[-1], wrong.replies[-1].server_msg), ("FAIL", denied.replies[-1].server_msg))
+        self.assertNotIn(self.BANNER, denied.replies[-1].server_msg)
+        self.assertEqual(self.chpass(d, "alice").statuses[-1], "PASS")
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests(type="CHPW")], [("alice", "NAK"), ("alice", "ACK")])
+        # a login with the right password gets the reject banner
+        stub.set(users={"alice": {"password": "new"}})
+        with d.connect() as c:
+            r = c.ascii_login("alice", "new", port="tty9")
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        self.assertIn(self.BANNER, r.replies[-1].server_msg)
+
+    def test_expired_user(self):
+        d, stub = self.daemon_and_stub("\tuser = bob { login = mavis valid until = 2000-01-01 }\n")
+        stub.set(users={"bob": {"password": "pw", "new_password": "new"}})
+        self.assertEqual(self.chpass(d, "bob").statuses[-1], "FAIL")
+        self.assertEqual(stub.requests(type="CHPW"), [])
+
+    def test_expired_user_after_a_match_error(self):
+        """An expired user whose tag ACL stops with a match error: the log of the early FAIL keeps the reason "expired"."""
+        d = self.start_daemon("\tacl = long-port { port =~ /^(a+)+$$/ }\n\tuser = bob { login = mavis valid until = 2000-01-01 tag acl long-port = x }\n"
+                              + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": "pw", "new_password": "new"}})
+        with d.connect() as c:
+            s = c.session()
+            r = s.dialog(s.start(user="bob", action=2, authen_type=AUTHEN_TYPE_ASCII, port=BACKTRACK, rem_addr="192.0.2.1"),
+                         {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        self.wait_log("authentication", "\tbob\t%s\t192.0.2.1\tpassword change failed (expired)" % BACKTRACK, daemon=d)
+        self.assertEqual(stub.requests(), [])
+
+    def test_prefetched_user(self):
+        """The profile of the INFO answer has the ACL."""
+        d, stub = self.daemon_and_stub("", MAVIS_BACKEND.replace("mavis chpass", "mavis prefetch chpass"))
+        stub.set(users={"carol": {"password": "pw", "new_password": "new", "profile": "{ acl = not port9 }"}})
+        self.assertEqual(self.chpass(d, "carol", port="tty9").statuses[-1], "FAIL")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
+        self.assertEqual(self.chpass(d, "carol").statuses[-1], "PASS")
+        self.assertEqual([e["type"] for e in stub.requests(type="CHPW")], ["CHPW"])
+
+    def test_early_fail_has_the_delay_of_a_wrong_old_password(self):
+        """With "password backoff", the FAIL of the early check comes after the delay of a wrong old password."""
+        d = self.start_daemon("""
+	acl = port9 { port = tty9 }
+	user = alice { login = mavis acl = not port9 }
+	host = local { address = 127.0.0.1/32 password backoff = 2 }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}})
+        for port, old in (("tty0", "bad"), ("tty9", "pw")):
+            with self.subTest(port=port), d.connect() as c:
+                s = c.session()
+                self.assertEqual(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port=port).status_name, "GETDATA")
+                self.assertEqual(s.cont(old).status_name, "GETPASS")
+                self.assertEqual(s.cont("new").status_name, "GETPASS")
+                start = time.monotonic()
+                self.assertEqual(s.cont("new").status_name, "FAIL")
+                self.assertGreaterEqual(time.monotonic() - start, 1.5)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "NAK")])
+
+    def test_match_error_in_the_banner_lookups_comes_before_the_password_change(self):
+        """Only the banner lookups reach a tag ACL that stops with a match error: FAIL, and no CHPW request."""
+        stops = RegexMatchError.STOPS_AT_THE_USER
+        # the MAVIS realm lookup stops at the static user; a user from MAVIS does not do this lookup
+        for name, user, backend, before in (("static", "\tuser = alice { login = mavis mavis realm = default %s }\n" % stops, MAVIS_BACKEND, []),
+                                            ("prefetched", "", MAVIS_BACKEND.replace("mavis chpass", "mavis prefetch chpass"), ["INFO"])):
+            with self.subTest(user=name):
+                d = self.start_daemon(RegexMatchError.BANNER_TAG_ERROR + user + Stub.module(childs=(1, 1)) + backend)
+                stub = Stub(d)
+                stub.set(users={"alice": {"password": "pw", "new_password": "new", "profile": "{ %s }" % stops}})
+                for port, status, result in ((BACKTRACK, "FAIL", "failed (denied)"), ("tty0", "PASS", "succeeded")):
+                    with d.connect() as c:
+                        s = c.session()
+                        r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port=port, rem_addr="192.0.2.1"),
+                                     {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
+                        self.assertEqual((r.statuses[-1], "Welcome" in r.server_msg), (status, status == "PASS"), r)
+                        self.wait_log("authentication", "\talice\t%s\t192.0.2.1\tpassword change %s" % (port, result), daemon=d)
+                        self.assertEqual([e["type"] for e in stub.requests() if e["type"] == "CHPW"], ["CHPW"] if status == "PASS" else [])
+                self.assertEqual([e["type"] for e in stub.requests()], before + ["CHPW"])
+
+    def test_match_error_in_the_debug_lookup_comes_before_the_password_change(self):
+        """The debug lookup after the CHPW answer has the tag of the user and reaches a tag ACL with a match error: FAIL, and no CHPW request."""
+        # the first debug lookup has no tag and goes to the group plain; with the tag "t", the member chain goes to the group t
+        groups = """
+	acl = long-port { port =~ /^(a+)+$$/ }
+	acl = all-nas { nas = 0.0.0.0/0 }
+	group = plain { }
+	group = t { tag acl long-port = x }
+	group = mid { member = plain/t }
+	host = local { address = 127.0.0.1/32 motd banner = "Welcome" }
+"""
+        d = self.start_daemon(groups + "\tuser = alice { login = mavis mavis realm = default client = permit 0.0.0.0/0 server = permit 0.0.0.0/0"
+                              " acl = all-nas hushlogin = no message = hi tag = t member = mid }\n" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}})
+        for port, status, result in ((BACKTRACK, "FAIL", "failed (denied)"), ("tty0", "PASS", "succeeded")):
+            with self.subTest(port=port), d.connect() as c:
+                s = c.session()
+                r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port=port, rem_addr="192.0.2.1"),
+                             {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
+                self.assertEqual((r.statuses[-1], "Welcome" in r.server_msg), (status, status == "PASS"), r)
+                self.wait_log("authentication", "\talice\t%s\t192.0.2.1\tpassword change %s" % (port, result), daemon=d)
+                # after an ACK, the static user keeps the new password in its password data, and a later change sends no CHPW request
+                self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "ACK")] if status == "PASS" else [])
+
+    def time_window_daemon(self):
+        """A daemon whose ACL permits alice only before a minute boundary, and that boundary.
+
+        None if the daemon came up too late: the dialog starts 5 s before the boundary.
+        """
+        # the first minute that starts 10 s or more from now: 4 s to start the daemon, 5 s before the boundary for the dialog
+        start = (int(time.time() + 10) // 60 + 1) * 60
+        minute = time.gmtime(start).tm_min
+        d, stub = self.daemon_and_stub(
+            '\ttime zone = UTC\n\ttimespec = before-start { "%d,%d * * * *" }\n' % ((minute - 2) % 60, (minute - 1) % 60)
+            + "\tacl = in-time { time = before-start }\n\tuser = alice { login = mavis acl = in-time }\n")
+        if time.time() > start - 5:
+            return None
+        time.sleep(start - 5 - time.time())
+        return d, stub, start
+
+    @staticmethod
+    def wait_after(start):
+        # eval_timespec() keeps its result until the second 1 of the next minute
+        while time.time() < start + 1:
+            time.sleep(max(0.0, min(1.0, start + 1 - time.time())))
+
+    def test_time_acl_ends_during_the_password_change(self):
+        """The checks after the backend answer use the ACL result of the early check: the change and the reply agree."""
+        for _ in range(3):
+            started = self.time_window_daemon()
+            if not started:
+                continue
+            d, stub, start = started
+            # the stub holds an answer for 60 s at most (RELEASE_TIMEOUT): the dialog starts shortly before the boundary
+            stub.set(users={"alice": {"password": "pw", "new_password": "new"}}, hold=1)
+            with d.connect() as c:
+                s = c.session()
+                self.assertEqual(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII).status_name, "GETDATA")
+                self.assertEqual(s.cont("pw").status_name, "GETPASS")
+                self.assertEqual(s.cont("new").status_name, "GETPASS")
+                s.send(Packet.authen_continue(user_msg="new"))
+                deadline = time.monotonic() + 5
+                while not stub.requests() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                # a CHPW request shows that the early check passed, before the start of the minute
+                if stub.requests():
+                    self.wait_after(start)
+                    self.assertTrue(c.silent(0.1), "the stub answered before the release")
+                    stub.release(1)
+                    final = AuthenReply(s.recv())
+                    break
+                self.assertEqual(AuthenReply(s.recv()).status_name, "FAIL")
+        else:
+            self.fail("no early check before the minute of its configuration")
+        self.assertEqual(final.status_name, "PASS", final)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "ACK")])
+
+    def test_time_acl_ends_after_the_login(self):
+        """The early check uses the ACL result of the login check: the ACL script of the login does not run again."""
+        for _ in range(3):
+            started = self.time_window_daemon()
+            if not started:
+                continue
+            d, stub, start = started
+            stub.set(users={"alice": {"password": "pw", "new_password": "new", "mustchange": True}})
+            with d.connect() as c:
+                s = c.session()
+                self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII).status_name, "GETPASS")
+                first = s.cont("pw")
+                # GETDATA for the old password shows that the login check passed, before the start of the minute
+                if first.status_name == "GETDATA":
+                    self.wait_after(start)
+                    r = s.dialog(first, {"GETDATA": ["pw", "new", "new"]})
+                    break
+                self.assertEqual(first.status_name, "FAIL", first)
+        else:
+            self.fail("no login check before the minute of its configuration")
+        self.assertEqual(r.statuses[-1], "PASS", r)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("CHPW", "ACK")])
+
+
+class PasswordChangeContext(TacPlusTestCase):
+    """The access checks before CHPW run once per session: the context that they set takes effect on the CHPW ACK."""
+
+    CONFIG = None
+    # the access ACL sets "changed"; a command "other" sets "other"; a command is permitted only in the context "changed"
+    MARK = """
+	acl script = mark { context = changed permit }
+	user = alice {
+		login = mavis
+		acl = mark
+		service = shell { script = {
+			if (cmd =~ /^other/) { context = other permit }
+			if (context == changed) permit
+			deny
+		} }
+	}
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+"""
+    # a context "trap" makes the access ACL stop with a match error on a long port
+    TRAP = """
+	acl = long-port { port =~ /^(a+)+$$/ }
+	acl script = trap { if (context == trap) { if (acl == long-port) deny } permit }
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+"""
+    TRAP_SHELL = "service = shell { script = { if (cmd =~ /^trap/) { context = trap permit } permit } }"
+
+    def mark_daemon(self, user=None, **scenario):
+        d = self.start_daemon(self.MARK + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new", **(user or {})}}, **scenario)
+        return d, stub
+
+    @staticmethod
+    def shell(c, cmd="show", port="tty0"):
+        return c.author("alice", ["service=shell", "cmd=" + cmd], port=port).status_name
+
+    def pending_chpass(self, c, stub, port="tty0"):
+        """Send the last packet of a password change and wait for the CHPW request that the stub holds."""
+        s = c.session()
+        self.assertEqual(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port=port).status_name, "GETDATA")
+        self.assertEqual(s.cont("pw").status_name, "GETPASS")
+        self.assertEqual(s.cont("new").status_name, "GETPASS")
+        s.send(Packet.authen_continue(user_msg="new"))
+        deadline = time.monotonic() + 5
+        while not stub.requests(type="CHPW") and time.monotonic() < deadline:
+            time.sleep(0.02)
+        chpw = stub.requests(type="CHPW")
+        self.assertEqual(len(chpw), 1)
+        return s, chpw[0]["n"]
+
+    def test_context_only_after_a_password_change(self):
+        """The access checks before CHPW keep their context in the session: only a successful change sets it."""
+        d = self.start_daemon("""
+	acl script = mark { context = changed permit }
+	user = alice {
+		login = mavis
+		acl = mark
+		service = shell { script = { if (context == changed) permit deny } }
+	}
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        Stub(d).set(users={"alice": {"password": "pw", "new_password": "new"}})
+        with d.connect() as c:
+            for old, status, author in (("bad", "FAIL", "FAIL"), ("pw", "PASS", "PASS_ADD")):
+                with self.subTest(old=old):
+                    s = c.session()
+                    r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port="tty0"),
+                                 {"GETDATA": [old], "GETPASS": ["new", "new"]})
+                    self.assertEqual(r.statuses[-1], status, r)
+                    self.assertEqual(self.shell(c), author)
+
+    @unittest.skipUnless(os.environ.get("TACTEST_SLOW"), "slow test: set TACTEST_SLOW=1; waits past a 60 s periodics_ctx() tick")
+    def test_checks_before_chpw_keep_the_context_expiry(self):
+        """A password change with a wrong old password does not renew the lifetime of the script context."""
+        d = self.start_daemon("""
+	context timeout = 40
+	acl script = seen { if (context == set) permit permit }
+	user = alice {
+		login = mavis
+		acl = seen
+		service = shell { script = { if (cmd =~ /^clear/) { context = set permit } if (context == set) permit deny } }
+	}
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        Stub(d).set(users={"alice": {"password": "pw", "new_password": "new"}})
+        with d.connect() as c:
+            start = time.monotonic()    # the first periodics_ctx() tick of the connection comes 60 s later
+            self.assertEqual(self.shell(c, "clear"), "PASS_ADD")
+            time.sleep(max(0.0, start + 25 - time.monotonic()))
+            s = c.session()
+            r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port="tty0"),
+                         {"GETDATA": ["bad"], "GETPASS": ["new", "new"]})
+            self.assertEqual(r.statuses[-1], "FAIL", r)
+            time.sleep(max(0.0, start + 63 - time.monotonic()))
+            self.assertEqual(self.shell(c), "FAIL")
+
+    def test_checks_before_chpw_read_the_context_that_they_set(self):
+        """The access checks before CHPW read the context that their script set, as the checks after the change do."""
+        d = self.start_daemon("""
+	acl = long-port { port =~ /^(a+)+$$/ }
+	acl script = fresh { context = fresh if (context == fresh) { if (acl == long-port) deny } permit }
+	user = alice { login = mavis acl = fresh }
+	user = bob { login = mavis acl = fresh }
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={user: {"password": "pw", "new_password": "new"} for user in ("alice", "bob")})
+        for user, port, status in (("alice", BACKTRACK, "FAIL"), ("bob", "tty0", "PASS")):
+            with self.subTest(port=port), d.connect() as c:
+                s = c.session()
+                r = s.dialog(s.start(user=user, action=2, authen_type=AUTHEN_TYPE_ASCII, port=port),
+                             {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
+                self.assertEqual(r.statuses[-1], status, r)
+        self.assertEqual([e["user"] for e in stub.requests(type="CHPW")], ["bob"])
+
+    def test_tag_script_runs_once(self):
+        """A tag ACL script runs once in a password change: a refused change leaves the context of its first run."""
+        d = self.start_daemon("""
+	acl script = stage {
+		if (password =~ /./) {
+			if (context == pending) { context = approved permit }
+			context = pending
+		}
+		permit
+	}
+	user = alice {
+		login = mavis
+		tag acl stage = t
+		service = shell { script = { if (context == approved) permit deny } }
+	}
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}})
+        with d.connect() as c:
+            s = c.session()
+            r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port="tty0"),
+                         {"GETDATA": ["bad"], "GETPASS": ["new", "new"]})
+            self.assertEqual(r.statuses[-1], "FAIL", r)
+            self.assertEqual(self.shell(c), "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "NAK")])
+
+    def test_banner_lookup_script_sets_its_context_on_the_ack(self):
+        """A tag ACL script that only the banner lookups reach runs once: a refused change sets no context, an accepted change sets it."""
+        d = self.start_daemon("""
+	acl script = stage { if (context == pending) { context = approved permit } context = pending permit }
+	acl = all-nas { nas = 0.0.0.0/0 }
+	group = banner-tag { tag acl stage = t }
+	user = alice {
+		login = mavis
+		mavis realm = default debug = NONE client = permit 0.0.0.0/0 server = permit 0.0.0.0/0 acl = all-nas member = banner-tag
+		service = shell { script = { if (context == pending) permit deny } }
+	}
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}})
+        with d.connect() as c:
+            for old, status, author in (("bad", "FAIL", "FAIL"), ("pw", "PASS", "PASS_ADD")):
+                with self.subTest(old=old):
+                    s = c.session()
+                    r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port="tty0"),
+                                 {"GETDATA": [old], "GETPASS": ["new", "new"]})
+                    self.assertEqual(r.statuses[-1], status, r)
+                    self.assertEqual(self.shell(c), author)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "NAK"), ("CHPW", "ACK")])
+
+    def test_pending_change_keeps_its_decision(self):
+        """Another session sets the context while the CHPW request is pending: the reply after the ACK is PASS."""
+        d = self.start_daemon(self.TRAP + "\tuser = alice { login = mavis acl = trap " + self.TRAP_SHELL + " }\n"
+                              + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}}, hold=1)
+        with d.connect() as c:
+            s, n = self.pending_chpass(c, stub, port=BACKTRACK)
+            self.assertEqual(self.shell(c, "trap", port=BACKTRACK), "PASS_ADD")
+            stub.release(n)
+            final = AuthenReply(s.recv())
+        self.assertEqual(final.status_name, "PASS", final)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "ACK")])
+
+    def test_pending_change_with_a_rebuilt_profile(self):
+        """The CHPW answer of a prefetched user builds a new user object: the decision of the early check stays."""
+        profile = "{ acl = trap " + self.TRAP_SHELL + " }"
+        for cache in ("\tcache timeout = 0\n", ""):
+            with self.subTest(cache=cache.strip() or "default"):
+                d = self.start_daemon(cache + self.TRAP + Stub.module(childs=(2, 2))
+                                      + MAVIS_BACKEND.replace("mavis chpass", "mavis prefetch chpass"))
+                stub = Stub(d)
+                stub.set(users={"alice": {"password": "pw", "new_password": "new", "profile": profile}}, hold_type="CHPW")
+                with d.connect() as c:
+                    s, n = self.pending_chpass(c, stub, port=BACKTRACK)
+                    self.assertEqual(self.shell(c, "trap", port=BACKTRACK), "PASS_ADD")
+                    stub.release(n)
+                    final = AuthenReply(s.recv())
+                self.assertEqual(final.status_name, "PASS", final)
+                self.assertEqual([(e["type"], e["result"]) for e in stub.requests(type="CHPW")], [("CHPW", "ACK")])
+
+    def test_login_script_does_not_run_again_in_the_dialog(self):
+        """The access ACL script of a login that must change the password runs once: the dialog uses its result."""
+        d = self.start_daemon("""
+	acl script = step { if (context == one) { context = two permit } context = one permit }
+	user = alice {
+		login = mavis
+		acl = step
+		service = shell { script = { if (context == one) permit deny } }
+	}
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new", "mustchange": True}})
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII, port="tty0").status_name, "GETPASS")
+            first = s.cont("pw")
+            self.assertEqual(first.status_name, "GETDATA", first)
+            r = s.dialog(first, {"GETDATA": ["pw", "new", "new"]})
+            self.assertEqual(r.statuses[-1], "PASS", r)
+            self.assertEqual(self.shell(c), "PASS_ADD")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("CHPW", "ACK")])
+
+    def test_pending_context_is_private_and_replaces_at_the_ack(self):
+        """While the CHPW request is pending, the context of the early check is not visible; the ACK sets it."""
+        d, stub = self.mark_daemon(hold=1)
+        with d.connect() as c:
+            s, n = self.pending_chpass(c, stub)
+            self.assertEqual(self.shell(c), "FAIL")
+            self.assertEqual(self.shell(c, "other"), "PASS_ADD")
+            self.assertEqual(self.shell(c), "FAIL")
+            stub.release(n)
+            self.assertEqual(AuthenReply(s.recv()).status_name, "PASS")
+            self.assertEqual(self.shell(c), "PASS_ADD")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "ACK")])
+
+    def test_nothing_is_applied_after_a_backend_error(self):
+        """A CHPW request that the backend answers with an error sets no context."""
+        d, stub = self.mark_daemon(result={"CHPW": "ERROR"})
+        with d.connect() as c:
+            s = c.session()
+            r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port="tty0"),
+                         {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
+            self.assertEqual(r.statuses[-1], "ERROR", r)
+            self.assertEqual(self.shell(c), "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "ERROR")])
+
+    def test_nothing_is_applied_when_the_session_ends_while_pending(self):
+        """A session that ends while its CHPW request is pending sets no context, also after a late ACK."""
+        d, stub = self.mark_daemon(hold=1)
+        with d.connect() as c:
+            s, n = self.pending_chpass(c, stub)
+            s.send(Packet.authen_continue(user_msg="new"))
+            time.sleep(0.5)
+            stub.release(n)
+            time.sleep(0.5)
+            self.assertEqual(self.shell(c), "FAIL")
+
+    def must_change_login(self, c, port="tty0"):
+        """An ASCII login that MAVIS accepts with PASSWORD_MUSTCHANGE: the session and the prompt for the old password."""
+        s = c.session()
+        self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII, port=port).status_name, "GETPASS")
+        first = s.cont("pw")
+        self.assertEqual(first.status_name, "GETDATA", first)
+        return s, first
+
+    def test_refused_change_in_a_must_change_dialog(self):
+        """The backend refuses the change of a login that must change the password: the login sets no context."""
+        d, stub = self.mark_daemon(user={"mustchange": True})
+        with d.connect() as c:
+            s, first = self.must_change_login(c)
+            r = s.dialog(first, {"GETDATA": ["bad", "new", "new"]})
+            self.assertEqual(r.statuses[-1], "FAIL", r)
+            self.assertEqual(self.shell(c), "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("CHPW", "NAK")])
+
+    def test_successful_change_in_a_must_change_dialog(self):
+        """The context of a login that must change the password takes effect on the CHPW ACK of its dialog."""
+        d, stub = self.mark_daemon(user={"mustchange": True})
+        with d.connect() as c:
+            s, first = self.must_change_login(c)
+            r = s.dialog(first, {"GETDATA": ["pw", "new", "new"]})
+            self.assertEqual(r.statuses[-1], "PASS", r)
+            self.assertEqual(self.shell(c), "PASS_ADD")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("CHPW", "ACK")])
+
+    def test_aborted_must_change_dialog_sets_no_context(self):
+        """A login that must change the password and stops the dialog sets no context."""
+        d, stub = self.mark_daemon(user={"mustchange": True})
+        with d.connect() as c:
+            s, first = self.must_change_login(c)
+            self.assertEqual(s.cont("").status_name, "FAIL")
+            self.assertEqual(self.shell(c), "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK")])
+
+    def test_denied_must_change_login_sets_no_context(self):
+        """A login that must change the password and that the access checks deny sets no context."""
+        d = self.start_daemon(self.MARK.replace("acl script = mark { context = changed permit }",
+                                                "acl = port9 { port = tty9 }\n\tacl script = mark { context = changed if (acl == port9) deny permit }")
+                              + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new", "mustchange": True}})
+        with d.connect() as c:
+            r = c.ascii_login("alice", "pw", port="tty9")
+            self.assertEqual(r.status_name, "FAIL", r)
+            self.assertEqual(self.shell(c, port="tty9"), "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK")])
+
+    def test_dialog_without_chpw_after_a_denied_must_change_login_sets_no_context(self):
+        """The context of a denied must-change login does not take effect in a later dialog that sends no CHPW request."""
+        d = self.start_daemon("\tpassword max-attempts = 3\n" + self.MARK.replace(
+            "acl script = mark { context = changed permit }",
+            "acl = port9 { port = tty9 }\n\tacl script = mark { context = changed if (acl == port9) deny permit }")
+            + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw1", "mustchange": True}})
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII, port="tty9").status_name, "GETPASS")
+            self.assertEqual(s.cont("pw1").status_name, "GETPASS")    # must change, and the access ACL denies
+            stub.set(users={"alice": {"password": "other"}})
+            self.assertEqual(s.cont("pw2").status_name, "GETPASS")
+            stub.set(users={"alice": {"password": "pw2", "new_password": "new"}})
+            self.assertEqual(s.cont("pw2").status_name, "GETPASS")    # AUTH ACK, but the retry of a bad password fails
+            r = s.cont("")
+            self.assertEqual(r.status_name, "GETDATA", r)
+            r = s.dialog(r, {"GETDATA": ["wrong-old", "new", "new"]})
+            self.assertEqual(r.statuses[-1], "FAIL", r)
+            self.assertEqual(self.shell(c, port="tty9"), "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("AUTH", "NAK"), ("AUTH", "ACK")])
+
+    def test_denied_must_change_login_then_accepted_change_sets_no_context_of_the_denied_try(self):
+        """A must-change login that the access checks deny, then a retry that passes and changes the password: the denied try sets no context."""
+        d = self.start_daemon("""
+	password max-attempts = 3
+	acl script = mark { context = changed deny }
+	acl = open { nas = 0.0.0.0/0 }
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        shell = "service = shell { script = { if (context == changed) permit deny } }"
+        stub.set(users={"alice": {"password": "pw", "new_password": "new", "mustchange": True, "profile": "{ acl = mark %s }" % shell}})
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII, port="tty0").status_name, "GETPASS")
+            self.assertEqual(s.cont("pw").status_name, "GETPASS")    # must change, and the access ACL sets the context and denies
+            # the next AUTH answer has a profile whose access ACL permits and sets no context
+            stub.set(users={"alice": {"password": "pw", "new_password": "new", "mustchange": True, "profile": "{ acl = open %s }" % shell}})
+            first = s.cont("pw")
+            self.assertEqual(first.status_name, "GETDATA", first)
+            r = s.dialog(first, {"GETDATA": ["pw", "new", "new"]})
+            self.assertEqual(r.statuses[-1], "PASS", r)
+            self.assertEqual(self.shell(c), "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("AUTH", "ACK"), ("CHPW", "ACK")])
+
+    def test_dialog_after_a_denied_must_change_try_sets_no_context_of_that_try(self):
+        """A must-change try that the access checks deny, then an empty password that starts the dialog: the CHPW ACK does not apply the context of the denied try."""
+        d = self.start_daemon("""
+	password max-attempts = 3
+	acl = port9 { port = tty9 }
+	acl script = mark { context = changed if (acl == port9) deny permit }
+	acl = open { nas = 0.0.0.0/0 }
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + "\tcache timeout = 11\n" + MAVIS_BACKEND)
+        stub = Stub(d)
+        shell = "service = shell { script = { if (context == changed) permit deny } }"
+        stub.set(users={"alice": {"password": "pw", "mustchange": True, "profile": "{ acl = mark %s }" % shell}})
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII, port="tty9").status_name, "GETPASS")
+            self.assertEqual(s.cont("pw").status_name, "GETPASS")    # must change, and the access ACL sets the context and denies
+            stub.set(users={"alice": {"password": "pw", "new_password": "new", "profile": "{ acl = open %s }" % shell}})
+            time.sleep(12.5)    # the user leaves the cache (11 s is the shortest), so an empty password starts the dialog
+            r = s.cont("")
+            self.assertEqual(r.status_name, "GETDATA", r)
+            r = s.dialog(r, {"GETDATA": ["pw", "new", "new"]})
+            self.assertEqual((r.statuses[-1], self.shell(c, port="tty9")), ("PASS", "FAIL"), r)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK"), ("CHPW", "ACK")])
+
+    def test_chpw_without_an_answer_after_a_retry_sets_no_context(self):
+        """A CHPW request without an answer: an AUTH PASS of an earlier step of the login does not apply the context."""
+        silent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        silent.bind(("127.0.0.1", 0))
+        self.addCleanup(silent.close)
+        remote = "\tmavis module = remote { server { address = 127.0.0.1 port = %d } timeout = 1 tries = 1 }\n" % silent.getsockname()[1]
+        d = self.start_daemon("""
+	password max-attempts = 5
+	acl = port9 { port = tty9 }
+	acl script = mark { context = changed if (acl == port9) deny permit }
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + remote + "\tcache timeout = 11\n" + MAVIS_BACKEND)
+        stub = Stub(d)
+        profile = "{ acl = mark service = shell { script = { if (context == changed) permit deny } } }"
+        stub.set(users={"alice": {"password": "pw1", "mustchange": True, "profile": profile}})
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII, port="tty9").status_name, "GETPASS")
+            self.assertEqual(s.cont("pw1").status_name, "GETPASS")    # must change, and the access ACL denies
+            stub.set(users={"alice": {"password": "other", "profile": profile}})
+            self.assertEqual(s.cont("pw2").status_name, "GETPASS")
+            stub.set(users={"alice": {"password": "pw2", "profile": profile}}, result={"CHPW": "DOWN"})
+            self.assertEqual(s.cont("pw2").status_name, "GETPASS")    # AUTH ACK, but the retry of a bad password fails
+            time.sleep(12.5)    # the user leaves the cache (11 s is the shortest), so the dialog sends CHPW; the remote module does not answer
+            r = s.cont("")
+            self.assertEqual(r.status_name, "GETDATA", r)
+            r = s.dialog(r, {"GETDATA": ["wrong-old", "new", "new"]})
+            self.assertEqual((r.statuses[-1], self.shell(c, port="tty9")), ("FAIL", "FAIL"), r)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()],
+                         [("AUTH", "ACK"), ("AUTH", "NAK"), ("AUTH", "ACK"), ("CHPW", "DOWN"), ("INFO", "ACK")])
+
+    def test_match_error_after_the_answer_sets_no_context(self):
+        """A regex match error in the profile of the CHPW answer: the reply is FAIL, and the context of the early check does not take effect."""
+        shell = "service = shell { script = { if (cmd =~ /^set/) { context = changed permit } if (context == changed) permit deny } }"
+        for tag, status, author in (("tag acl bad = t ", "FAIL", "FAIL"), ("", "PASS", "PASS_ADD")):
+            with self.subTest(error=bool(tag)):
+                d = self.start_daemon("""
+	acl script = mark { context = changed permit }
+	acl script = bad { if (password =~ /^(a+)+$$/) permit deny }
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND.replace("mavis chpass", "mavis prefetch chpass"))
+                stub = Stub(d)
+                user = {"password": "pw", "new_password": BACKTRACK}
+                with d.connect() as c:
+                    stub.set(users={"alice": {**user, "profile": "{ acl = mark " + shell + " }"}})
+                    self.assertEqual(self.shell(c), "FAIL")    # the INFO profile goes to the user cache
+                    stub.set(users={"alice": {**user, "profile": "{ acl = mark " + tag + shell + " }"}})
+                    s = c.session()
+                    r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port="tty0"),
+                                 {"GETDATA": ["pw"], "GETPASS": [BACKTRACK, BACKTRACK]})
+                    self.assertEqual(r.statuses[-1], status, r)
+                    self.assertEqual(self.shell(c), author)
+                    self.assertEqual((self.shell(c, "set"), self.shell(c)), ("PASS_ADD", "PASS_ADD"))
+                self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("INFO", "ACK"), ("CHPW", "ACK")])
+
+    def test_checks_before_chpw_delete_the_context(self):
+        """A script of the early check that deletes the context: a refused change keeps the context, an accepted change deletes it."""
+        d = self.start_daemon("""
+	acl script = wipe { context = "" permit }
+	user = alice {
+		login = mavis
+		acl = wipe
+		service = shell { script = { if (cmd =~ /^set/) { context = set permit } if (context == set) permit deny } }
+	}
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}})
+        with d.connect() as c:
+            self.assertEqual(self.shell(c, "set"), "PASS_ADD")
+            for old, status, author in (("bad", "FAIL", "PASS_ADD"), ("pw", "PASS", "FAIL")):
+                with self.subTest(old=old):
+                    s = c.session()
+                    r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port="tty0"),
+                                 {"GETDATA": [old], "GETPASS": ["new", "new"]})
+                    self.assertEqual(r.statuses[-1], status, r)
+                    self.assertEqual(self.shell(c), author)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "NAK"), ("CHPW", "ACK")])
 
 
 class MavisListValues(TacPlusTestCase):
