@@ -10,6 +10,7 @@ the password.
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -139,6 +140,20 @@ class LocalUser(PasswordCopiesCase):
                 with self.connect() as c:
                     self.assertEqual(c.pap(user, PASSWORD, **kw).status_name, "ERROR")
                 self.assert_no_copies()
+
+    def test_packet_cut_off_by_the_close(self):
+        """The client closes the connection inside a packet: the end of the connection erases the bytes read so far."""
+        start = tacacs.Packet.authen_start(user="alice", authen_type=tacacs.AUTHEN_TYPE_PAP, data=PASSWORD,
+                                           flags=tacacs.FLAG_UNENCRYPTED)
+        with self.connect() as c:
+            c.send_raw(start.encode("", length=len(start.body) + 100))
+            c.sock.shutdown(socket.SHUT_WR)
+            # the daemon closes its end in cleanup(); the erase follows in context_free()
+            try:
+                self.assertEqual(c.sock.recv(1), b"")
+            except ConnectionResetError:
+                pass
+        self.assert_no_copies()
 
     def test_ascii_login(self):
         """The password is in a CONTINUE packet; the first password is wrong."""
