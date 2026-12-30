@@ -352,7 +352,7 @@ class SClientSocket:
         if not self.peeked:
             r, _, _ = select.select([self.out], [], [], self.timeout)
             if not r:
-                raise socket.timeout("timed out")
+                raise TimeoutError("timed out")
             self.peeked = os.read(self.out, 65536)
         data = self.peeked[:n]
         if not flags & socket.MSG_PEEK:

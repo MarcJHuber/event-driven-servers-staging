@@ -2102,7 +2102,7 @@ def remote_peer_that_stops(test, answers):
         while not stop.is_set():
             try:
                 data, addr = sock.recvfrom(65536)
-            except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+            except TimeoutError:
                 continue
             av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
             requests.append(av[b"49"].decode())

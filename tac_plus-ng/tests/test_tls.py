@@ -462,7 +462,7 @@ class AutoDetectRecordVersion(TlsTestCase):
             s.sendall(client_hello(record_version))
             try:
                 return s.recv(5)
-            except (ConnectionError, socket.timeout):
+            except (ConnectionError, TimeoutError):
                 return b""
 
     def test_record_versions(self):
@@ -1253,7 +1253,7 @@ class PskHelloTimer(TlsTestCase):
         s.sendall(PskHelloWait.HELLO_START)
         time.sleep(62)
         s.settimeout(0.5)
-        with self.assertRaises(socket.timeout, msg="the daemon closed the connection of the device"):
+        with self.assertRaises(TimeoutError, msg="the daemon closed the connection of the device"):
             s.recv(1)
 
 
@@ -6178,7 +6178,7 @@ class TlsSetupError(TlsTestCase):
         self.addCleanup(sock.close)
         try:
             self.assertEqual(sock.recv(1), b"")     # the worker drops it: s_client ends, or no answer
-        except (socket.timeout, ConnectionError):
+        except (TimeoutError, ConnectionError):
             pass
         self.assertFalse(c.closed(timeout=2.0), "a refused DTLS-PSK datagram evicted the TACACS+ connection")
         self.assertTrue(c.pap("alice", "alicepw").status_name)
@@ -6194,7 +6194,7 @@ class TlsSetupError(TlsTestCase):
         self.assertEqual(plain.access_request("alice", "alicepw", message_authenticator=True).code_name, "Access-Accept")
         sock = tls.DtlsSocket((d.address, d.ports["dtls"]), self.ca.cert, self.certs["certnas"], timeout=2.0)
         self.addCleanup(sock.close)
-        with self.assertRaises((socket.timeout, ConnectionError)):     # the worker still drops it
+        with self.assertRaises((TimeoutError, ConnectionError)):     # the worker still drops it
             sock.recv(1)
         text = "DTLS detected but realm default has no certificate TLS after a TLS setup error"
         deadline = time.monotonic() + 10
@@ -6474,7 +6474,7 @@ def server_hello_extensions(sock):
     while len(data) < 5 or len(data) < 5 + struct.unpack("!H", data[3:5])[0]:
         try:
             chunk = sock.recv(4096)
-        except (ConnectionError, socket.timeout):
+        except (ConnectionError, TimeoutError):
             return None
         if not chunk:
             return None

@@ -2547,7 +2547,7 @@ class CachedUserRealm(DaemonTestCase):
             while not stop.is_set():
                 try:
                     data, addr = sock.recvfrom(65536)
-                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                except TimeoutError:
                     continue
                 av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
                 request = av[b"49"].decode()
@@ -2816,7 +2816,7 @@ class CachedUserRealm(DaemonTestCase):
             while not stop.is_set():
                 try:
                     data, addr = sock.recvfrom(65536)
-                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                except TimeoutError:
                     continue
                 av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
                 user = av[b"4"].decode()
@@ -9743,7 +9743,7 @@ class TimedOutPasswordChange(DaemonTestCase):
             while not stop.is_set():
                 try:
                     data, addr = sock.recvfrom(65536)
-                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                except TimeoutError:
                     continue
                 av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
                 request = av[b"49"].decode()

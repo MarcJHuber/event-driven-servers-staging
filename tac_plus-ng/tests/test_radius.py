@@ -191,7 +191,7 @@ class TakenUdpPort(DaemonTestCase):
                 c.sendto(b"datagram %d" % i, ("127.0.0.1", port))
                 try:
                     data = other.recv(64)
-                except socket.timeout:
+                except TimeoutError:
                     self.fail("datagram %d did not come to the socket that held the port first" % i)
                 self.assertEqual(data, b"datagram %d" % i)
         # some systems give all these datagrams to the first socket: a bind without SO_REUSEPORT fails if spawnd holds the port
@@ -261,7 +261,7 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
                 c.sock.settimeout(left)
                 try:
                     reply = radius.Packet.decode(c.sock.recv(65535))
-                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                except TimeoutError:
                     return None
                 if answers(reply, req, c.secret):
                     return reply

@@ -1898,7 +1898,7 @@ class EapFullOutputQueue(EapTlsTestCase):
                 c.send_raw(data * 100)
             except (BrokenPipeError, ConnectionResetError):
                 closed = True
-            except socket.timeout:
+            except TimeoutError:
                 break
 
         # The client reads no reply before the report line: a reply read
@@ -1915,7 +1915,7 @@ class EapFullOutputQueue(EapTlsTestCase):
                         break
             except ConnectionResetError:
                 closed = True
-            except socket.timeout:
+            except TimeoutError:
                 pass
         self.assertTrue(closed, "the daemon kept the connection open after a full output queue")
 

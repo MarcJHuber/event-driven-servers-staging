@@ -1259,7 +1259,7 @@ class RemoteWatchFailure(FailingCalls, DaemonTestCase):
             while not stop.is_set():
                 try:
                     data, addr = sock.recvfrom(65536)
-                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                except TimeoutError:
                     continue
                 av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
                 av[b"6"] = b"ACK"
@@ -1892,7 +1892,7 @@ class DoneMessagesWaitForSpawnd:
             self.assertNotEqual(late.recv(1), b"", "the connection was closed")
         except ConnectionResetError:
             self.fail("the connection was reset")
-        except socket.timeout:
+        except TimeoutError:
             pass
         # the worker has the connection among its fds and read the message (MSG_PEEK shows the fd before that)
         found, _ = _sock_diag_dump(d.address, d.port, socket.IPPROTO_TCP)
@@ -1904,7 +1904,7 @@ class DoneMessagesWaitForSpawnd:
 
         wait_for(self, read, "the worker did not read the connection")
         late.settimeout(0.5)
-        with self.assertRaises(socket.timeout, msg="the worker closed the connection"):
+        with self.assertRaises(TimeoutError, msg="the worker closed the connection"):
             late.recv(1)
 
     def test_sighup_tells_spawnd(self):
