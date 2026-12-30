@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 450843a24af3cf494c24c594f7f4e2f01afcca6a $
+   $Id: cd26e626ebe9c92bfd3aee30fbc3d1cbfede29a6 $
      __________________________________________________________
 
    Table of Contents
@@ -5056,7 +5056,34 @@ authserver=1.2.3.4:1812:mysecret"
 5.6. Experimental Backends
 
    mavis_tacplus_sms.pl is a sample (skeleton) script to send
-   One-Time Passwords via a SMS back-end.
+   One-Time Passwords via a SMS back-end. A one-time password is
+   good for one login only: after a correct code, the next
+   challenge sends a new code. After 3 wrong codes, the script
+   removes the code, and the next challenge sends a new code. The
+   script keeps the codes in the directory that SMS_OTP_DIR names
+   (default /tmp/sms-otp/). If the directory does not exist, the
+   script makes it with mode 0700. If the directory is a symbolic
+   link, or if the user of the back-end does not own it, or if its
+   mode is not 0700 or 2700 (with the setgid bit), the script
+   writes a message to its standard error, sends no code and
+   accepts no code: the login fails. The directory must be on a
+   local file system. Make sure that no other user can rename or
+   remove the code directory: put it in a directory that only the
+   user of the back-end can change, or in a directory with the
+   sticky bit, such as /tmp. The script locks the directory, so
+   one request at a time uses it. SENDMAIL names the command that
+   sends the code, with its arguments (default
+   /usr/sbin/sendmail). If the script cannot write all of the mail
+   to the input of this command within 10 seconds, or the command
+   does not end within 10 seconds, the script stops it with
+   SIGKILL, and the challenge fails. Processes that the command
+   started can continue. The user can get a code that the script
+   does not accept. While the command runs, all other SMS requests
+   wait. Thus, if the command does not end, a request can wait 10
+   seconds for each challenge before it. If the script stops while
+   it makes the code directory, a directory can stay in the parent
+   directory. Its name is the name of the code directory, a dot
+   and 16 hexadecimal digits. You can remove it.
      __________________________________________________________
 
 5.7. Error Handling
