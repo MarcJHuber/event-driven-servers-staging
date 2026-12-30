@@ -115,8 +115,9 @@ static void cleanup_spawnd(struct context *ctx __attribute__((unused)), int cur 
     }
     end_plain_udp_contexts();
 
-    if (common_data.users_cur == 0 && !dtls_pending_count() /*&& logs_flushed(config.default_realm) FIXME */ ) {
+    if (common_data.users_cur == 0 && !dtls_pending_count()) {
 	drop_mcx(config.default_realm);
+	logs_drain();		// the event loop does not run again: write the buffered records now
 	if (!(common_data.debug & DEBUG_TACTRACE_FLAG))
 	    report(NULL, LOG_INFO, ~0, "Exiting.");
 	tac_exit(EX_OK);

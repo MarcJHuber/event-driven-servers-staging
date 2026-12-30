@@ -42,6 +42,7 @@
 #ifdef WITH_PCRE2
 #include "misc/mypcre2.h"
 #endif
+#include <poll.h>
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
@@ -128,6 +129,27 @@ static void logwrite_backoff_reset(struct context_logfile *ctx)
     ctx->logwrite_retry_usec = LOGWRITE_RETRY_INITIAL_USEC;
 }
 
+// Every live log context, the oldest first: also the rotated-out ones, which no logfile points to.
+static struct context_logfile *live_first = NULL, *live_last = NULL;
+
+static void free_context_logfile(struct context_logfile *ctx)
+{
+    if (ctx->live_prev)
+	ctx->live_prev->live_next = ctx->live_next;
+    else
+	live_first = ctx->live_next;
+    if (ctx->live_next)
+	ctx->live_next->live_prev = ctx->live_prev;
+    else
+	live_last = ctx->live_prev;
+    io_child_ign(ctx->pid);	// pid 0 (a file): no-op
+    if (ctx->buf)		// a failed reopen; a rotated-out pipe whose command ended
+	report(NULL, LOG_WARNING, ~0, "log destination '%s' (%s): %zu bytes dropped", ctx->lf->name.txt, ctx->path,
+	       buffer_getlen(ctx->buf));
+    ctx->buf = buffer_free_all(ctx->buf);
+    free(ctx);
+}
+
 static void logdied(pid_t pid __attribute__((unused)), struct context_logfile *ctx, int status __attribute__((unused)))
 {
     if (ctx) {
@@ -143,8 +165,7 @@ static void logdied(pid_t pid __attribute__((unused)), struct context_logfile *c
 	if (ctx->dying) {
 	    /* Rotated-out pipe: its reader is gone, so records still pending
 	       for the old path cannot be delivered anymore. */
-	    ctx->buf = buffer_free_all(ctx->buf);
-	    free(ctx);
+	    free_context_logfile(ctx);
 	    return;
 	}
 
@@ -155,7 +176,7 @@ static void logdied(pid_t pid __attribute__((unused)), struct context_logfile *c
 	if (ctx->lf->ctx == ctx)
 	    io_set_o(common_data.io, ctx->fd);
 	else
-	    free(ctx);
+	    free_context_logfile(ctx);
     }
 }
 
@@ -193,61 +214,85 @@ static void logwrite_schedule_retry(struct context_logfile *ctx, int cur)
 	ctx->logwrite_retry_usec = LOGWRITE_RETRY_MAX_USEC;
 }
 
+enum logwrite_result { LOGWRITE_DONE, LOGWRITE_AGAIN, LOGWRITE_LOCKED, LOGWRITE_ERROR };
+
+// Nanoseconds until the deadline (CLOCK_MONOTONIC); 0 or less: the deadline is over.
+static long long nsec_left(struct timespec *deadline)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long) (deadline->tv_sec - now.tv_sec) * 1000000000LL + (deadline->tv_nsec - now.tv_nsec);
+}
+
+// Write what the destination takes now. Check the deadline (NULL: none) before each write: none after it is over.
+// With a deadline (logs_drain()): one write, and a file keeps its lock while bytes are left: no other writer gets between.
+static enum logwrite_result logwrite_some(struct context_logfile *ctx, int cur, struct timespec *deadline)
+{
+    enum logwrite_result res = LOGWRITE_DONE;
+
+    if (!ctx->buf)
+	return res;
+    if (!ctx->lf->flag_pipe) {
+	if (!ctx->drain_locked && tac_lockfd(cur))
+	    return LOGWRITE_LOCKED;
+	lseek(cur, 0, SEEK_END);
+    }
+
+    for (struct buffer * b = ctx->buf; b; b = ctx->buf) {
+	if (deadline && nsec_left(deadline) <= 0) {
+	    res = LOGWRITE_AGAIN;
+	    break;
+	}
+	ssize_t len = Write(cur, b->buf + b->offset, b->length - b->offset);
+	if ((len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) || (!len && b->length > b->offset)) {
+	    res = LOGWRITE_AGAIN;
+	    break;
+	}
+	if (len < 0) {
+	    res = LOGWRITE_ERROR;
+	    break;
+	}
+	off_t o = (off_t) len;
+	logwrite_backoff_reset(ctx);
+	ctx->buf = buffer_release(ctx->buf, &o);
+	if (deadline)
+	    break;
+    }
+
+    if (!ctx->lf->flag_pipe) {
+	ctx->drain_locked = deadline && res == LOGWRITE_DONE && ctx->buf;
+	if (!ctx->drain_locked) {
+	    int e = errno;	// of the write, for the caller
+	    tac_unlockfd(cur);
+	    errno = e;
+	}
+    }
+    return res;
+}
+
 static void logwrite(struct context_logfile *ctx, int cur)
 {
-    struct buffer *b = ctx->buf;
-    if (b) {
-	if (!ctx->lf->flag_pipe && tac_lockfd(cur)) {
-	    logwrite_schedule_retry(ctx, cur);
-	    return;
-	}
-
-	if (!ctx->lf->flag_pipe)
-	    lseek(cur, 0, SEEK_END);
-
-	while (b) {
-	    ssize_t len = Write(cur, b->buf + b->offset,
-				b->length - b->offset);
-	    if ((len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) ||
-		(!len && b->length > b->offset)) {
-		if (!ctx->lf->flag_pipe)
-		    tac_unlockfd(cur);
-		logwrite_schedule_retry(ctx, cur);
-		return;
-	    }
-	    if (len < 0) {
-		if (!ctx->lf->flag_pipe)
-		    tac_unlockfd(cur);
-		logdied_handler(ctx, cur);
-		/* fd torn down by logdied(); in the rotated-out (dying) case
-		   ctx has already been freed here. */
-		return;
-	    } else {
-		off_t o = (off_t) len;
-		logwrite_backoff_reset(ctx);
-		ctx->buf = buffer_release(ctx->buf, &o);
-		if (!ctx->buf && ctx->dying) {
-		    if (!ctx->lf->flag_pipe)
-			tac_unlockfd(cur);
-		    io_clr_o(common_data.io, cur);
-		    if (ctx->lf->flag_pipe)
-			io_child_ign(ctx->pid);
-		    io_close(common_data.io, cur);
-		    if (ctx->logwrite_retry_scheduled)
-			io_sched_del(common_data.io, ctx, (void *) logwrite_retry);
-		    if (ctx->lf->ctx == ctx)
-			ctx->lf->ctx = NULL;
-		    free(ctx);
-		    return;
-		}
-	    }
-	    b = ctx->buf;
-	}
-
-	if (!ctx->lf->flag_pipe)
-	    tac_unlockfd(cur);
+    switch (logwrite_some(ctx, cur, NULL)) {
+    case LOGWRITE_LOCKED:
+    case LOGWRITE_AGAIN:
+	logwrite_schedule_retry(ctx, cur);
+	return;
+    case LOGWRITE_ERROR:
+	logdied_handler(ctx, cur);	// in the rotated-out (dying) case ctx is freed here
+	return;
+    case LOGWRITE_DONE:
+	break;
     }
+
     io_clr_o(common_data.io, cur);
+    if (ctx->dying) {
+	io_close(common_data.io, cur);
+	if (ctx->logwrite_retry_scheduled)
+	    io_sched_del(common_data.io, ctx, (void *) logwrite_retry);
+	if (ctx->lf->ctx == ctx)
+	    ctx->lf->ctx = NULL;
+	free_context_logfile(ctx);
+    }
 }
 
 static void logwrite_sync(struct context_logfile *ctx, int cur)
@@ -278,6 +323,12 @@ static struct context_logfile *new_context_logfile(char *path)
     ctx = calloc(1, sizeof(struct context_logfile) + len);
     logwrite_backoff_reset(ctx);
     memcpy(ctx->path, path, len);
+    ctx->live_prev = live_last;
+    if (live_last)
+	live_last->live_next = ctx;
+    else
+	live_first = ctx;
+    live_last = ctx;
     return ctx;
 }
 
@@ -316,7 +367,7 @@ static void log_start(struct logfile *lf, struct context_logfile *deadctx)
 		    close(lf->ctx->fd);
 		    if (lf->ctx->logwrite_retry_scheduled)
 			io_sched_del(common_data.io, lf->ctx, (void *) logwrite_retry);
-		    free(lf->ctx);
+		    free_context_logfile(lf->ctx);
 		    lf->ctx = NULL;
 		} else {
 		    if (lf->ctx->buf == NULL) {
@@ -324,7 +375,7 @@ static void log_start(struct logfile *lf, struct context_logfile *deadctx)
 			    io_close(common_data.io, lf->ctx->fd);
 			if (lf->ctx->logwrite_retry_scheduled)
 			    io_sched_del(common_data.io, lf->ctx, (void *) logwrite_retry);
-			free(lf->ctx);
+			free_context_logfile(lf->ctx);
 			lf->ctx = NULL;
 		    } else {
 			lf->ctx->dying = 1;
@@ -434,8 +485,10 @@ static void log_start(struct logfile *lf, struct context_logfile *deadctx)
 static void log_write_async(struct logfile *lf, char *buf, size_t len)
 {
     if (lf->ctx) {
-	lf->ctx->buf = buffer_write(lf->ctx->buf, buf, len);
-	io_set_o(common_data.io, lf->ctx->fd);
+	if (len)		// buffer_write() makes an empty buffer for 0 bytes: logs_drain() would wait for it
+	    lf->ctx->buf = buffer_write(lf->ctx->buf, buf, len);
+	if (lf->ctx->buf)	// also the bytes of a prefix
+	    io_set_o(common_data.io, lf->ctx->fd);
     }
 }
 
@@ -537,22 +590,80 @@ static void log_flush_sync(struct logfile *lf)
     logwrite_sync(lf->ctx, lf->ctx->fd);
 }
 
-int logs_flushed(tac_realm *r)
+#define LOGS_DRAIN_SECONDS 1	// for all destinations together
+
+static int drain_wants(struct context_logfile *ctx)
 {
-    if (r->logdestinations) {
-	for (rb_node_t * rbn = RB_first(r->logdestinations); rbn; rbn = RB_next(rbn)) {
-	    struct logfile *lf = RB_payload(rbn, struct logfile *);
-	    if (!lf->flag_pipe && !lf->flag_sync && lf->ctx && buffer_getlen(lf->ctx->buf))
-		return 0;
+    return !ctx->lf->flag_sync && ctx->fd > -1 && ctx->buf && !ctx->drain_errno;
+}
+
+// An earlier context of the same file still has bytes (also after its write error): the file lock of the process does not separate them.
+static struct context_logfile *drain_file_busy(struct context_logfile *ctx)
+{
+    if (!ctx->lf->flag_pipe)
+	for (struct context_logfile * o = live_first; o != ctx; o = o->live_next)
+	    if (!o->lf->flag_pipe && o->buf && o->drain_known && o->drain_dev == ctx->drain_dev && o->drain_ino == ctx->drain_ino)
+		return o;
+    return NULL;
+}
+
+// The worker exits and its event loop does not run again: write the buffered asynchronous records now,
+// for at most LOGS_DRAIN_SECONDS. No reopen and no new pipe command. Report what is left after the last write.
+void logs_drain(void)
+{
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += LOGS_DRAIN_SECONDS;
+
+    for (;;) {
+	int pending = 0, progress = 0;
+	for (struct context_logfile * ctx = live_first; ctx; ctx = ctx->live_next) {
+	    if (!drain_wants(ctx))
+		continue;
+	    if (nsec_left(&deadline) <= 0) {	// no lock and no seek after the deadline
+		pending = 1;
+		break;
+	    }
+	    if (!ctx->lf->flag_pipe && !ctx->drain_known) {	// at its first turn, after the writes of the earlier contexts
+		struct stat st;
+		if (fstat(ctx->fd, &st)) {
+		    ctx->drain_errno = errno;	// the file is not known: no write
+		    continue;
+		}
+		ctx->drain_dev = st.st_dev;
+		ctx->drain_ino = st.st_ino;
+		ctx->drain_known = 1;
+	    }
+	    struct context_logfile *busy = drain_file_busy(ctx);
+	    if (busy) {
+		if (busy->drain_errno)	// its unfinished record stays at the end of the file: no write after it
+		    ctx->drain_errno = busy->drain_errno;
+		else
+		    pending = 1;
+		continue;
+	    }
+	    enum logwrite_result res = logwrite_some(ctx, ctx->fd, &deadline);
+	    if (res == LOGWRITE_ERROR)
+		ctx->drain_errno = errno ? errno : EIO;
+	    else if (ctx->buf)
+		pending = 1;
+	    if (res == LOGWRITE_DONE)	// with a deadline: one write
+		progress = 1;
 	}
+	long long left = nsec_left(&deadline);
+	if (!pending || left <= 0)
+	    break;
+	if (!progress)		// a file lock that another process holds, a full pipe: 5 ms, but not past the deadline
+	    poll(NULL, 0, left < 5000000 ? (int) (left / 1000000) : 5);
     }
-    if (r->realms) {
-	for (rb_node_t * rbn = RB_first(r->realms); rbn; rbn = RB_next(rbn)) {
-	    if (!logs_flushed(RB_payload(rbn, tac_realm *)))
-		return 0;
-	}
-    }
-    return -1;
+
+    for (struct context_logfile * ctx = live_first; ctx; ctx = ctx->live_next)
+	if (ctx->drain_locked)	// before the first report: a report can block
+	    tac_unlockfd(ctx->fd);
+    for (struct context_logfile * ctx = live_first; ctx; ctx = ctx->live_next)
+	if (!ctx->lf->flag_sync && ctx->buf)
+	    report(NULL, LOG_WARNING, ~0, "log destination '%s' (%s): %zu bytes not written at exit%s%s", ctx->lf->name.txt, ctx->path,
+		   buffer_getlen(ctx->buf), ctx->drain_errno ? ": " : "", ctx->drain_errno ? strerror(ctx->drain_errno) : "");
 }
 
 struct log_item *parse_log_format(struct sym *, mem_t *);

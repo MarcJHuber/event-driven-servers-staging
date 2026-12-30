@@ -960,6 +960,13 @@ struct context_logfile {
     int logwrite_retry_scheduled;
     suseconds_t logwrite_retry_usec;
     struct logfile *lf;
+    struct context_logfile *live_prev;	// utils.c: every live log context
+    struct context_logfile *live_next;
+    int drain_errno;		// logs_drain(): the write error
+    int drain_locked;		// logs_drain(): the file lock stays for the next write
+    int drain_known;		// logs_drain(): drain_dev and drain_ino are the file of fd
+    dev_t drain_dev;
+    ino_t drain_ino;
     char path[1];		/* current log file name */
 };
 
@@ -1020,7 +1027,7 @@ int tac_exit(int) __attribute__((noreturn));
 
 void log_exec(tac_session *, struct context *, enum token, time_t);
 void log_add(struct sym *, rb_tree_t **, char *, tac_realm *);
-int logs_flushed(tac_realm *);
+void logs_drain(void);
 
 /* dump.c */
 char *summarise_outgoing_packet_type(tac_pak_hdr *);
