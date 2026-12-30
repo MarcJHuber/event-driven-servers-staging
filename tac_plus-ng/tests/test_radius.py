@@ -927,7 +927,7 @@ class ReplyCapacity(DaemonTestCase):
     Message-Authenticator, leaving 4058 attribute bytes. A profile whose
     attributes end exactly at the boundary makes a legal 4096-byte packet;
     the ">=" guard dropped its final attribute (EAP review finding 1). One
-    byte past the boundary must still be dropped.
+    byte past the boundary gives an Access-Reject.
     """
 
     CONFIG = REPLY_CAPACITY_POLICY
@@ -946,14 +946,11 @@ class ReplyCapacity(DaemonTestCase):
         self.assertEqual(len(r.raw), 4096, "the boundary reply is not exactly 4096 bytes")
         self.assertIs(r.message_authenticator, True)
 
-    def test_attribute_past_the_boundary_is_dropped(self):
+    def test_attribute_past_the_boundary_rejects(self):
+        """An Access-Accept without the last attribute is not sent (see test_radius_reply.py)."""
         r = self.radius(SECRET).access_request("overflow-user", "overflowpw",
                                                message_authenticator=True)
-        self.assertEqual(r.code_name, "Access-Accept", r)
-        self.assertEqual([len(v) for v in cisco_avpairs(r)], REPLY_OVERFLOW_VALUES[:-1],
-                         "an attribute past the 4058-byte boundary was sent")
-        self.assertEqual(len(r.raw), 20 + sum(8 + n for n in REPLY_OVERFLOW_VALUES[:-1]) + 18)
-        self.assertIs(r.message_authenticator, True)
+        self.assertEqual((r.code_name, cisco_avpairs(r)), ("Access-Reject", []), r)
 
 
 # MS-CHAPv2 appends MS-CHAP2-Success (51 bytes) after the profile attributes.
@@ -2935,12 +2932,14 @@ class MessageAuthenticatorWithoutMd5FromOpenssl(DaemonTestCase):
 
 
 # 18 ACEs of 200 bytes and one tail ACE sized for the page budget, which
-# reserves 18 bytes for the Message-Authenticator. With the old page budget (which omitted the 20-byte
-# RADIUS header) the tail ACE would be added and the Access-Challenge would
-# exceed 4096 bytes; with the fix the tail ACE is moved to the continuation
-# page and the first reply stays within 4096 bytes.
+# reserves 18 bytes for the Message-Authenticator. The 18 AV pairs take 3951
+# bytes, and the tail AV pair (20 bytes and the ACE) is one byte too long for
+# the rest of the page. With the old page budget (which omitted the 20-byte
+# RADIUS header) the tail ACE would be added and the reply would exceed 4096
+# bytes; with the fix the tail ACE is moved to the continuation page and the
+# first reply stays within 4096 bytes.
 _BIG_ACE = "permit ip any any" + "x" * (200 - len("permit ip any any"))
-_BIG_TAIL = "permit ip any any" + "x" * (79 - len("permit ip any any"))
+_BIG_TAIL = "permit ip any any" + "x" * (4096 - 20 - 18 - 3951 - 20 + 1 - len("permit ip any any"))
 BIG_DACL = "\tdacl bigacl {\n\t\tdata = \"\n" + "\n".join(
     [_BIG_ACE] * 18 + [_BIG_TAIL]) + "\n\"\n\t}\n"
 

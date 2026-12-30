@@ -570,7 +570,7 @@ struct radius_data {
     struct tac_key *key;	/* the key of pak_in (its check or its User-Password); ctx->key can change while the session waits */
     BISTATE(key_fixed);	/* ctx->key_fixed for pak_in: no other key may decode its User-Password */
     size_t data_len;
-    int attr_dropped;	/* an authorization attribute did not fit an EAP reply */
+    int attr_dropped;	/* a configured attribute did not fit the reply */
     int message_authenticator_seen;
     union {
 	rad_pak_hdr pak;
@@ -1013,6 +1013,8 @@ void rad_send_authen_reply(tac_session *, u_char, char *);
 void rad_send_acct_reply(tac_session * session);
 void rad_send_error(tac_session * session, uint32_t cause);
 size_t rad_ma_reserve(tac_session * session);
+int rad_echo_proxy_state_len(tac_session *, u_char, size_t *);
+int rad_accept_fits(tac_session *);
 #ifdef WITH_SSL
 u_char rad_request_eap_identifier(tac_session *);
 void rad_send_eap_reply(tac_session *, u_char, const u_char *, size_t, const u_char *, size_t);

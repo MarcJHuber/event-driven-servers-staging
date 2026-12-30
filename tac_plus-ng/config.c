@@ -6207,11 +6207,10 @@ static void attr_add_single(tac_session *session, char ***v, int *i, char *attr,
     if (!*v) {
 	*v = mem_alloc(session->mem, 0x100 * sizeof(char *));
 	*i = 0;
-    }
-    if (*i < 256) {
-	char *a = autonumber_attr(session, attr, attr_len);
-	(*v)[(*i)++] = a ? a : mem_strndup(session->mem, (u_char *) attr, attr_len);
-    }
+    } else if (!(*i % 0x100))	// no limit here: author_args_fit() fails a reply with too many arguments
+	*v = mem_realloc(session->mem, *v, (*i + 0x100) * sizeof(char *));
+    char *a = autonumber_attr(session, attr, attr_len);
+    (*v)[(*i)++] = a ? a : mem_strndup(session->mem, (u_char *) attr, attr_len);
 }
 
 static void attr_add_multi(tac_session *session, char ***v, int *i, char *attr, size_t attr_len)
@@ -7187,23 +7186,32 @@ static int rad_eap_request(tac_session *session)
 }
 #endif
 
-static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_action_union *u, char *code, unsigned int line)
+// a set clause that the reply does not use; the caller checks it before autonumber_attr()
+static int rad_attr_ignored(tac_session *session, struct rad_action *a)
 {
-    if (!session->radius_data)
-	return;
-
+    if (!session->radius_data || !a->attr->dict || a->attr->dict->id != -1)
+	return 0;
+    // a reply has only the Proxy-State of the request (RFC 2865 5.33)
+    if (a->attr->id == RADIUS_A_PROXY_STATE)
+	return 1;
 #ifdef WITH_SSL
     /* These attributes are removed by rad_strip_eap_reply() (or replaced
        by the EAP reply writer), so adding them only wastes room and can
        crowd out an authorization attribute that follows. */
-    if (rad_eap_request(session) && a->attr->dict && a->attr->dict->id == -1 &&
+    if (rad_eap_request(session) &&
 	(a->attr->id == RADIUS_A_REPLY_MESSAGE ||
 	 a->attr->id == RADIUS_A_EAP_MESSAGE ||
 	 a->attr->id == RADIUS_A_STATE ||
-	 a->attr->id == RADIUS_A_PROXY_STATE ||
 	 a->attr->id == RADIUS_A_MESSAGE_AUTHENTICATOR))
-	return;
+	return 1;
 #endif
+    return 0;
+}
+
+static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_action_union *u, char *code, unsigned int line)
+{
+    if (!session->radius_data)
+	return;
 
     size_t data_len = session->radius_data->data_len;
     size_t data_len_orig = data_len;
@@ -7253,7 +7261,10 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
 	val = &u->ipv6;
 	val_len = 16;
 	break;
-    default:			// just skip, likely OCTETS or VSA
+    default:			// octets or vsa: a profile value is text
+	report(session, LOG_ERR, ~0, "user %s: RADIUS attribute %s has type %s, which a profile cannot set", session->username.txt,
+	       a->attr->name.txt, codestring[a->attr->type].txt);
+	session->radius_data->attr_dropped = 1;
 	return;
     }
     struct rad_dict *dict = a->attr->dict;
@@ -7261,12 +7272,10 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
     if (a->attr->dict->id > -1)
 	len += 6;
     if (data + len > data_end || len > 255) {
-#ifdef WITH_SSL
-	/* An EAP Access-Accept without an authorization attribute would
-	   silently drop policy; fail the authorization instead. */
-	if (rad_eap_request(session))
-	    session->radius_data->attr_dropped = 1;
-#endif
+	// rad_send_authen_reply() then sends an Access-Reject
+	report(session, LOG_ERR, ~0, "user %s: RADIUS attribute %s%s%s (%d bytes) does not fit the reply", session->username.txt,
+	       dict->id > -1 ? dict->name.txt : "", dict->id > -1 ? ":" : "", a->attr->name.txt, len);
+	session->radius_data->attr_dropped = 1;
 	return;
     }
 
@@ -7295,14 +7304,26 @@ static void rad_attr_add(tac_session *session, struct rad_action *a, union rad_a
 
 int rad_attr_add_dacl(tac_session *session, struct rad_dacl *dacl, uint32_t *i)
 {
-    if (!dacl || !session->radius_data)
+    size_t proxy_len;
+    if (!dacl || !session->radius_data || !rad_echo_proxy_state_len(session, RADIUS_CODE_ACCESS_CHALLENGE, &proxy_len))
 	return -1;
 
+    // the header, the Message-Authenticator and the Proxy-State that rad_send_authen_reply() echoes
+    size_t reserve = RADIUS_HDR_SIZE + rad_ma_reserve(session) + proxy_len;
     u_char *data = session->radius_data->data + session->radius_data->data_len;
-    u_char *data_end = session->radius_data->data + sizeof(session->radius_data->data) - RADIUS_HDR_SIZE - rad_ma_reserve(session) /* Message Authenticator */  - 6 /* State */ ;
+    size_t room = 0;
+    if (session->radius_data->data_len + reserve <= sizeof(session->radius_data->data))
+	room = sizeof(session->radius_data->data) - session->radius_data->data_len - reserve;
+    uint32_t first = *i;
 
     // add_dacl() refuses an entry that does not fit in one AV pair
-    while (*i < dacl->nace && data + 6 + 2 + dacl->ace[*i].iov_len + dacl->prefix.len + 16 < data_end) {
+    while (*i < dacl->nace) {
+	char dbuf[32];
+	int dlen = snprintf(dbuf, sizeof(dbuf), "#%u=", (*i) + 1);
+	size_t need = 8 + dacl->prefix.len + dlen + dacl->ace[*i].iov_len;
+	if (need + (*i + 1 < dacl->nace ? 6 /* State */ : 0) > room)
+	    break;
+	room -= need;
 	*data++ = RADIUS_A_VENDOR_SPECIFIC;
 	u_char *len = data++;
 	*data++ = (RADIUS_VID_CISCO >> 24);
@@ -7310,8 +7331,6 @@ int rad_attr_add_dacl(tac_session *session, struct rad_dacl *dacl, uint32_t *i)
 	*data++ = (RADIUS_VID_CISCO >> 8) & 0xff;
 	*data++ = (RADIUS_VID_CISCO) & 0xff;
 	*len = 6;
-	char dbuf[32];
-	int dlen = snprintf(dbuf, sizeof(dbuf), "#%u=", (*i) + 1);
 	*data++ = RADIUS_A_CISCO_AVPAIR;
 	*data = 2 + dacl->prefix.len + dlen + dacl->ace[*i].iov_len;
 	*len += *data;
@@ -7323,6 +7342,10 @@ int rad_attr_add_dacl(tac_session *session, struct rad_dacl *dacl, uint32_t *i)
 	memcpy(data, dacl->ace[*i].iov_base, dacl->ace[*i].iov_len);
 	data += dacl->ace[*i].iov_len;
 	(*i)++;
+    }
+    if (*i == first && *i < dacl->nace) {
+	report(session, LOG_ERR, ~0, "dacl %s: entry %u does not fit the reply", dacl->key.name.txt, *i + 1);
+	return -1;
     }
     if (*i < dacl->nace) {
 	uint32_t u = htonl(*i);
@@ -7432,7 +7455,7 @@ enum token tac_script_eval_r(tac_session *session, struct mavis_action *m, enum 
     case S_radius:
 	if (level != S_profile && level != S_user)
 	    report(DEBACL, " line %u: '%s' will be ignored here.", m->line, codestring[m->code].txt);
-	else {
+	else if (!rad_attr_ignored(session, (struct rad_action *) m->b.v)) {
 	    struct rad_action *a = (struct rad_action *) m->b.v;
 	    union rad_action_union u;
 	    memcpy(&u, &a->u, sizeof(u));

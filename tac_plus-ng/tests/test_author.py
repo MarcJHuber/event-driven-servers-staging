@@ -154,6 +154,11 @@ class ReplyArgumentLimitTests:
         r = self.author("many256")
         self.assertEqual((r.status_name, r.args), ("FAIL", []))
 
+    def test_257_set_lines_with_one_from_the_nas_fail(self):
+        """attr_add_single() kept 256 entries: the 257th "set" was dropped, and 255 added arguments fit the reply."""
+        r = self.author("many257", "a0=v")
+        self.assertEqual((r.status_name, r.args), ("FAIL", []))
+
     @needs_syslog
     @unittest.skipIf(os.environ.get("TACTEST_DEBUG"), "with a debug mask, the worker logs to stderr")
     def test_error_is_logged_once(self):
@@ -190,6 +195,9 @@ class ReplyArgumentLimits(ReplyArgumentLimitTests, DaemonTestCase):
 				if (user == many256) {
 %s					permit
 				}
+				if (user == many257) {
+%s					permit
+				}
 			}
 		}
 	}
@@ -197,8 +205,10 @@ class ReplyArgumentLimits(ReplyArgumentLimitTests, DaemonTestCase):
 	user long256 { password login = clear pw }
 	user many255 { password login = clear pw }
 	user many256 { password login = clear pw }
+	user many257 { password login = clear pw }
 	ruleset { rule { script { profile = limits permit } } }
-""" % (long_arg(255)[2:], long_arg(256)[2:], many_sets(255, "\t" * 5), many_sets(256, "\t" * 5))
+""" % (long_arg(255)[2:], long_arg(256)[2:], many_sets(255, "\t" * 5), many_sets(256, "\t" * 5),
+       many_sets(257, "\t" * 5))
 
     def test_authorization_log_shows_the_fail(self):
         for user, logged in (("long255", "permit [x=A"), ("long256", "deny []"), ("many256", "deny []")):
