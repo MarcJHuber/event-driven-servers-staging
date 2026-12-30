@@ -563,6 +563,10 @@ class SmsOneTimePassword(DaemonTestCase):
 
     def script_answer(self, p, request):
         """The result (ACK, NAK, ...) of the answer of the script p (run without the daemon) to the request, within 30 s."""
+        return re.search(rb"^6 (\w+)$", self.script_reply(p, request), re.M)[1].decode()
+
+    def script_reply(self, p, request):
+        """The answer of the script p (run without the daemon) to the request, within 30 s."""
         p.stdin.write(request.encode())
         p.stdin.flush()
         answer, deadline = b"", time.monotonic() + 30
@@ -573,24 +577,40 @@ class SmsOneTimePassword(DaemonTestCase):
             if not chunk:
                 self.fail(f"the script ended: {p.wait(10)}")
             answer += chunk
-        return re.search(rb"^6 (\w+)$", answer, re.M)[1].decode()
+        return answer
 
     def test_utf8_user_name(self):
-        """PERL_UNICODE gives STDIN the :utf8 layer: a user name that is not Latin-1 gets its code, in the bytes of the request."""
+        """PERL_UNICODE gives the standard handles the :utf8 layer: a user name and a PIN that are not Latin-1 keep the
+        bytes of the request in the code, the mail and the answers."""
         env = dict(os.environ, SMS_OTP_DIR=self.otp_dir, SENDMAIL=f"'{self.sendmail}'", PERL_UNICODE="SDA")
         request = STDIN_REQUEST("{}").replace("4 alice", "4 \u0142ukasz").format
         with open(self.stderr, "a") as err, subprocess.Popen([PERL, SMS_PL], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                               stderr=err, env=env) as p:
             try:
-                challenge = self.script_answer(p, request("49 CHAL\n"))
+                challenge = self.script_reply(p, request("49 CHAL\n"))
                 with open(self.mail, "rb") as f:
                     mail = f.read()
-                login = self.script_answer(p, request(f"8 {self.codes()[0]}{PIN}\n49 AUTH\n")) if challenge == "ACK" else None
+                login = self.script_reply(p, request(f"8 {self.codes()[0]}p\u0119n\n49 AUTH\n")) if b"\n6 ACK\n" in challenge else b""
             finally:
                 p.kill()
-        self.assertEqual(challenge, "ACK")
+        self.assertIn("\n4 \u0142ukasz\n6 ACK\n".encode(), challenge)
         self.assertIn("Subject: OTP for user \u0142ukasz\n".encode(), mail)
-        self.assertEqual(login, "ACK", "the code of the user failed")
+        # the rest of the password goes to the next module
+        self.assertIn("\n4 \u0142ukasz\n6 ACK\n8 p\u0119n\n".encode(), login, "the code of the user failed")
+
+    def test_utf8_directory_name_in_the_message(self):
+        """PERL_UNICODE gives STDERR the :utf8 layer: the message for a refused directory has the bytes of its name."""
+        otp_dir = os.path.join(os.path.dirname(self.mail), "\u0142otp")
+        os.mkdir(otp_dir, 0o755)
+        env = dict(os.environ, SMS_OTP_DIR=otp_dir, SENDMAIL=f"'{self.sendmail}'", PERL_UNICODE="SDA")
+        with subprocess.Popen([PERL, SMS_PL], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as p:
+            try:
+                result = self.script_answer(p, STDIN_REQUEST("49 CHAL\n"))
+            finally:
+                p.kill()
+            message = p.stderr.read()
+        self.assertEqual(result, "NAK")
+        self.assertIn(f"{otp_dir} is not a directory of uid {os.geteuid()} with mode 0700".encode(), message)
 
     def test_mail_larger_than_the_pipe_to_a_child_that_does_not_read(self):
         """A child of the mail program keeps the pipe and does not read: the time limit also ends the write of the mail."""

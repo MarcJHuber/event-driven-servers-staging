@@ -281,9 +281,10 @@ sub sms_verify($$$){
 }
 
 $| = 1;
-# requests and answers are bytes, also when PERL_UNICODE gives STDIN and STDOUT the :utf8 layer
+# requests, answers and messages are bytes, also when PERL_UNICODE gives the standard handles the :utf8 layer
 binmode(STDIN);
 binmode(STDOUT);
+binmode(STDERR);
 
 my ($in);
 
