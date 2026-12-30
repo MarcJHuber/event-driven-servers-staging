@@ -2643,10 +2643,8 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		    r->eap_tls_ok = TRISTATE_NO;
 		    r->eap_first_method = S_unknown;
 		    r->eap_md5_ok = TRISTATE_NO;
-		    if (sym->code != S_equal)
-			parse_error_expect(sym, S_equal, S_unknown);
+		    parse(sym, S_equal);
 		    do {
-			sym_get(sym);
 			switch (sym->code) {
 			case S_tls:
 			    if (r->eap_first_method == S_unknown)
@@ -2671,7 +2669,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 			default:
 			    parse_error_expect(sym, S_tls, S_md5, S_none, S_comma, S_unknown);
 			}
-		    } while (sym->code == S_comma);
+		    } while (parse_comma(sym));
 		    break;
 		case S_mab_eap:
 		    // Note: this requires eap_md5_ok to be set to TRISTATE_YES and doesn't enable it on purpose.
@@ -3296,10 +3294,10 @@ static void parse_endpoint_group(struct sym *sym, tac_group *g, tac_realm *r)
     sym_get(sym);
     switch (sym->code) {
 	case S_equal:
+	    sym_get(sym);
 	    do {
-		sym_get(sym);
 		add_mac(sym, g, r);
-	    } while (sym->code == S_comma);
+	    } while (parse_comma(sym));
 
 	    break;
 	case S_file: {
