@@ -182,7 +182,7 @@ class ListenerProtocolWarning(ProtocolProbes, DaemonTestCase):
         hook = SpawndHook(self)
         hook.arm("pause-send-%d" % SCM_MAX)
         many = {"l%d" % i: "" for i in range(16)}
-        d = self.start(start=hook.start_daemon, listen=many, spawnd="\ttcp bufsize = 2048\n", check=False)
+        d = self.start(start=hook.start_daemon, listen=many, spawnd="\ttcp bufsize = 2048\n")
         hook.wait(True)
         deadline = time.monotonic() + 5
         while len(d.workers()) < 2 and time.monotonic() < deadline:
