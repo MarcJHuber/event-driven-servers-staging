@@ -954,6 +954,26 @@ class ProcessTitle(unittest.TestCase):
         with mock.patch("builtins.open", open_then_reap):
             self.assertEqual(daemon.process_title(p.pid), b"")
 
+    @unittest.skipUnless(LINUX, "/proc")
+    def test_child_before_its_execve(self):
+        """A child before its execve() has the title of its parent: process_title() gives b"" until the new image."""
+        # a child of a helper: fork() in this process, which has threads, gives a DeprecationWarning
+        code = ("import os\npid = os.fork()\n"
+                "if pid == 0:\n    os.read(0, 1)\n    os.execv('/bin/sleep', ['sleep', '30'])\n"
+                "print(pid, flush=True)\nos.waitpid(pid, 0)\n")
+        helper = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(helper.wait)
+        self.addCleanup(helper.stdout.close)
+        self.addCleanup(helper.stdin.close)
+        pid = int(helper.stdout.readline())
+        self.addCleanup(os.kill, pid, signal.SIGKILL)
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            self.assertEqual(f.read(), daemon.process_title(helper.pid))
+        self.assertEqual(daemon.process_title(pid), b"")
+        helper.stdin.write(b"x")    # the child calls execve()
+        helper.stdin.flush()
+        self.assertEqual(poll(lambda: daemon.process_title(pid), 5), b"sleep\x0030\x00")
+
 
 class Exiting(unittest.TestCase):
     """exiting(pid, starttime) is True only for a process that is not the one with this pid and starttime any more."""
@@ -967,8 +987,9 @@ class Exiting(unittest.TestCase):
         p = subprocess.Popen(["sleep", "30"], env={"TACTEST": "1"})
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
-        # Popen() returns when execve() closes the close-on-exec fds, before create_elf_tables() sets the environment
-        self.assertEqual(poll(lambda: self.environ(p.pid), 5), b"TACTEST=1\0")
+        # a read during execve() can give b"", or the environment of this process before the new memory map
+        poll(lambda: self.environ(p.pid) == b"TACTEST=1\0", 5)
+        self.assertEqual(self.environ(p.pid), b"TACTEST=1\0")
         return p, proc_stat(p.pid)[2]
 
     @unittest.skipUnless(LINUX, "/proc")

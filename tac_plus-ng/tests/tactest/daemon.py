@@ -490,14 +490,21 @@ LOOPBACK_NET = all(local_address(a) for a in loopback_addresses())
 
 # --- /proc ------------------------------------------------------------------
 
-def proc_stat(pid):
-    """(state, ppid, starttime, session id) or None if the process is gone."""
+def stat_fields(pid):
+    """The fields of /proc/<pid>/stat after the name (the state is fields[0]), or None if the process is gone."""
     try:
         with open("/proc/%d/stat" % pid) as f:
             data = f.read()
     except OSError:
         return None
-    fields = data[data.rindex(")") + 2:].split()
+    return data[data.rindex(")") + 2:].split()
+
+
+def proc_stat(pid):
+    """(state, ppid, starttime, session id) or None if the process is gone."""
+    fields = stat_fields(pid)
+    if fields is None:
+        return None
     return fields[0], int(fields[1]), int(fields[19]), int(fields[3])
 
 
@@ -512,6 +519,7 @@ def proc_name(pid):
 
 
 PF_EXITING = 0x4    # include/linux/sched.h
+PF_FORKNOEXEC = 0x40
 
 
 def exiting(pid, starttime=None):
@@ -519,18 +527,26 @@ def exiting(pid, starttime=None):
 
     Root owns the /proc files of a process past exit_mm() (task_dump_owner()): the open of a 0400 file gets EACCES.
     """
-    try:
-        with open("/proc/%d/stat" % pid) as f:
-            data = f.read()
-    except OSError:
+    fields = stat_fields(pid)
+    if fields is None:
         return True
-    fields = data[data.rindex(")") + 2:].split()
     return (fields[0] in ("Z", "X") or int(fields[6]) & PF_EXITING != 0
             or starttime is not None and int(fields[19]) != starttime)
 
 
+def forked(pid):
+    """True while pid has not called execve() since its fork() (PF_FORKNOEXEC): its /proc files show its parent.
+
+    execve() clears it after the new memory map: a later read gives the new image, or b"" before create_elf_tables().
+    """
+    fields = stat_fields(pid)
+    return fields is not None and int(fields[6]) & PF_FORKNOEXEC != 0
+
+
 def process_title(pid):
-    """The process title (/proc/<pid>/cmdline): b"" after the end of the process."""
+    """The process title (/proc/<pid>/cmdline): b"" after the end of the process, and before its execve() (forked())."""
+    if forked(pid):     # a worker before its execve() shows the title of spawnd
+        return b""
     try:
         with open("/proc/%d/cmdline" % pid, "rb") as f:
             return f.read()
@@ -864,8 +880,7 @@ def connections(pid):
     """The connection count in the process title of spawnd or a worker."""
     deadline = time.monotonic() + 1
     while True:
-        with open("/proc/%d/cmdline" % pid, "rb") as f:
-            title = f.read()
+        title = process_title(pid)
         m = re.search(rb": (\d+) connections?\b", title)
         if m:
             return int(m.group(1))
@@ -1283,8 +1298,7 @@ class Daemon:
         setproctitle() writes the title in place, so a read can see it half written: read it again.
         """
         for _ in range(100):
-            with open("/proc/%d/cmdline" % (pid or self.pid), "rb") as f:
-                m = re.search(rb": (-?\d+) connection", f.read())
+            m = re.search(rb": (-?\d+) connection", process_title(pid or self.pid))
             if m:
                 return int(m.group(1))
             select.select([], [], [], 0.01)
