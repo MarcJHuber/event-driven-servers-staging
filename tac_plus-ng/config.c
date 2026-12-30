@@ -1573,8 +1573,8 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
     if (l & 1)
 	parse_error(sym, "Illegal hex sequence (odd number of characters)");
     l >>= 1;
-    host->tls_psk_key->key.txt = alloc_secret(sym, host->mem, l);
     psk_check_length(sym, l);
+    host->tls_psk_key->key.txt = alloc_secret(sym, host->mem, l);
     host->tls_psk_key->key.len = l;
     for (size_t i = 0; i < l; i++) {
 	if (!isxdigit(*t) || !isxdigit(*(t + 1)))
