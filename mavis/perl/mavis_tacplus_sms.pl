@@ -31,6 +31,7 @@ use Digest::MD5 qw(md5_hex);
 use POSIX qw(strftime);
 use Fcntl qw(:DEFAULT :flock :mode);
 use IO::Handle;
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
 
 # This is where OTP data is stored. Please use a safer location:
 my $base = "/tmp/sms-otp/"; # FIXME
@@ -56,7 +57,7 @@ my $otp_tries = 3;
 my $sendmail = "/usr/sbin/sendmail";
 $sendmail = $ENV{'SENDMAIL'} if exists $ENV{'SENDMAIL'};
 
-# The mail program must read the mail and end within this number of seconds: meanwhile all requests wait for the code directory.
+# The mail program must take all of the mail on its input and end within this number of seconds: meanwhile all requests wait for the code directory.
 my $send_timeout = 10;
 
 # Random bytes from the kernel. Perl's rand() is no source for one-time codes or salts:
@@ -102,8 +103,9 @@ EOT
 	# no blocking write: a child of the mail program can keep the pipe after the end of the mail program
 	my $done = 0;
 	if (binmode($SM) && defined($SM->blocking(0))) {
-		my $end = time + $send_timeout;
-		while ($done < length($mail) && (my $wait = $end - time) > 0) {
+		# monotonic, in fractions of a second: a change of the system time does not move the end
+		my $end = clock_gettime(CLOCK_MONOTONIC) + $send_timeout;
+		while ($done < length($mail) && (my $wait = $end - clock_gettime(CLOCK_MONOTONIC)) > 0) {
 			vec(my $ready = '', fileno($SM), 1) = 1;
 			next unless select(undef, $ready, undef, $wait) > 0;
 			my $n = syswrite($SM, $mail, length($mail) - $done, $done);

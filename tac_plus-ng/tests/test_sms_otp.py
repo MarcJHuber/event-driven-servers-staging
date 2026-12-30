@@ -36,6 +36,8 @@ STRACE = shutil.which("strace")
 FAKEROOT = shutil.which("fakeroot")
 # a request to the script on stdin, without the daemon
 STDIN_REQUEST = "0 TACPLUS\n4 alice\n14 192.0.2.1\n{}=\n".format
+# a CHAL request whose mail is larger than a pipe can hold (Linux: at most fs.pipe-max-size, 1 MiB by default)
+BIG_CHAL = STDIN_REQUEST("49 CHAL\n").replace("4 alice", "4 " + "a" * (2 << 20))
 # strace makes each chmod call of the script wait 0.5 s
 STRACE_DELAY = f'"{STRACE}" -f -qq -o /dev/null -e trace=chmod,fchmod,fchmodat -e inject=chmod,fchmod,fchmodat:delay_enter=500000 '
 
@@ -560,7 +562,7 @@ class SmsOneTimePassword(DaemonTestCase):
         self.assert_used(r, code, 2, "the code of the ended mail program passed")
 
     def script_answer(self, p, request):
-        """The answer of the script p (run without the daemon) to the request, within 30 s."""
+        """The result (ACK, NAK, ...) of the answer of the script p (run without the daemon) to the request, within 30 s."""
         p.stdin.write(request.encode())
         p.stdin.flush()
         answer, deadline = b"", time.monotonic() + 30
@@ -571,7 +573,7 @@ class SmsOneTimePassword(DaemonTestCase):
             if not chunk:
                 self.fail(f"the script ended: {p.wait(10)}")
             answer += chunk
-        return answer
+        return re.search(rb"^6 (\w+)$", answer, re.M)[1].decode()
 
     def test_utf8_user_name_in_the_mail(self):
         """PERL_UNICODE gives STDIN the :utf8 layer: the mail has the bytes of a user name that is not ASCII."""
@@ -579,10 +581,10 @@ class SmsOneTimePassword(DaemonTestCase):
         with open(self.stderr, "a") as err, subprocess.Popen([PERL, SMS_PL], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                               stderr=err, env=env) as p:
             try:
-                answer = self.script_answer(p, STDIN_REQUEST("49 CHAL\n").replace("4 alice", "4 j\u00fcrgen"))
+                result = self.script_answer(p, STDIN_REQUEST("49 CHAL\n").replace("4 alice", "4 j\u00fcrgen"))
             finally:
                 p.kill()
-        self.assertIn(b"\n6 ACK\n", answer)
+        self.assertEqual(result, "ACK")
         with open(self.mail, "rb") as f:
             self.assertIn("Subject: OTP for user j\u00fcrgen\n".encode(), f.read())
 
@@ -593,14 +595,12 @@ class SmsOneTimePassword(DaemonTestCase):
         self.scratch_file("sendmail.sh", f'#!/bin/sh\nexec 3<&0\n(while [ ! -e "{go}" ]; do sleep 0.1; done) <&3 &\n'
                           f'echo $! > "{pid}"\nwait\n', mode=0o755)
         env = dict(os.environ, SMS_OTP_DIR=self.otp_dir, SENDMAIL=f"'{self.sendmail}'")
-        # the mail has the user name: more than the 64 KiB of a Linux pipe
-        request = STDIN_REQUEST("49 CHAL\n").replace("4 alice", "4 " + "a" * 200000)
         try:
             with open(self.stderr, "a") as err, subprocess.Popen([PERL, SMS_PL], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                                   stderr=err, env=env) as p:
                 try:
                     start = time.monotonic()
-                    answer = self.script_answer(p, request)
+                    result = self.script_answer(p, BIG_CHAL)
                     elapsed = time.monotonic() - start
                     with open(pid) as f:
                         os.kill(int(f.read()), 0)  # the child still has the pipe
@@ -608,22 +608,45 @@ class SmsOneTimePassword(DaemonTestCase):
                     p.kill()
         finally:
             open(go, "w").close()
-        self.assertIn(b"\n6 NAK\n", answer)
+            # also if the scratch directory is removed before the child sees "go"
+            with contextlib.suppress(OSError, ValueError), open(pid) as f:
+                os.kill(int(f.read()), signal.SIGKILL)
+        self.assertEqual(result, "NAK")
         self.assertLess(elapsed, 15, "the write of the mail did not end at the time limit")
         self.assertEqual(self.code_files() + self.private_files(), [], "a file of the code after the mail program was ended")
 
     def test_mail_program_that_closes_its_input(self):
-        """A mail program that closes stdin before it reads a mail larger than a pipe: the challenge fails, the script lives."""
-        self.scratch_file("sendmail.sh", "#!/bin/sh\nexec 0<&-\nsleep 1\n", mode=0o755)
+        """A mail program that closes stdin before it reads a mail larger than a pipe: the script lives, and the challenge
+        fails at once, not at the time limit."""
+        self.scratch_file("sendmail.sh", "#!/bin/sh\nexec 0<&-\nexec sleep 30\n", mode=0o755)
         env = dict(os.environ, SMS_OTP_DIR=self.otp_dir, SENDMAIL=f"'{self.sendmail}'")
         with open(self.stderr, "a") as err, subprocess.Popen([PERL, SMS_PL], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                               stderr=err, env=env) as p:
             try:
-                answer = self.script_answer(p, STDIN_REQUEST("49 CHAL\n").replace("4 alice", "4 " + "a" * 200000))
+                start = time.monotonic()
+                result = self.script_answer(p, BIG_CHAL)
+                elapsed = time.monotonic() - start
             finally:
                 p.kill()
-        self.assertIn(b"\n6 NAK\n", answer)
+        self.assertEqual(result, "NAK")
+        self.assertLess(elapsed, 5, "the script did not stop the mail program after the failed write")
         self.assertEqual(self.code_files() + self.private_files(), [], "a file of the code after the mail program failed")
+
+    def test_mail_program_that_takes_the_mail_after_9_5_s(self):
+        """The time limit of the write is 10 s from its start, not from the start of a whole second of the system time."""
+        self.scratch_file("sendmail.sh", f'#!/bin/sh\nsleep 9.5\ncat >> "{self.mail}"\n', mode=0o755)
+        env = dict(os.environ, SMS_OTP_DIR=self.otp_dir, SENDMAIL=f"'{self.sendmail}'")
+        with open(self.stderr, "a") as err, subprocess.Popen([PERL, SMS_PL], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                              stderr=err, env=env) as p:
+            try:
+                time.sleep(0.5)  # perl compiles the script
+                # the request at 0.85 s into a second of the system time: a limit in whole seconds would end after 9.15 s
+                time.sleep((0.85 - time.time() % 1) % 1)
+                result = self.script_answer(p, BIG_CHAL)
+            finally:
+                p.kill()
+        self.assertEqual(result, "ACK")
+        self.assertEqual(len(self.codes()), 1, "the mail program did not get the code")
 
     def test_failed_write_of_the_code_file(self):
         """The script cannot write the record of a new code: the challenge fails before the mail."""
