@@ -258,12 +258,13 @@ STAT, STOR, STOU, SYST, TYPE, USER, XCUP, XCWD, XMKD, XPWD, XRMD
       again, or its own ids, it writes a log message and stops. Its other
       sessions end. The master process starts a new process for new
       connections. In single-process mode, the daemon stops.</para>
-      <para>Some steps use the ids of the process at its start, without
-      supplementary groups: the bind of an active data connection to the port
-      below 1024, the quota file, the banner and goodbye files before the
-      login, and the directory of <literal>tls ca-path</literal> in a TLS
-      handshake. Keep these files in directories that users cannot
-      write.</para>
+      <para>Some steps use the ids of the process at its start: the bind of an
+      active data connection to the port below 1024, the quota file, the
+      banner and goodbye files before the login, and the directory of
+      <literal>tls ca-path</literal> in a TLS handshake. A process that can
+      set ids uses no supplementary groups for these steps. A process that
+      cannot set ids keeps the groups that it had at its start. Keep these
+      files in directories that users cannot write.</para>
       <para>An anonymous upload creates the file or the directory with the ids
       of the owner of the upload directory. An upload directory that belongs
       to the user id 0 is refused (550, log message), and its
