@@ -85,8 +85,9 @@ id = tactester {
 """
 
 
-def run_tactester(test, tmp, address, port, *args, client=CLIENT, server="radius.udp", returncode=0):
-    """tactester as client of address:port, by default RADIUS/UDP: its output lines."""
+def run_tactester(test, tmp, address, port, *args, client=CLIENT, server="radius.udp", returncode=0, mask=True):
+    """tactester as client of address:port, by default RADIUS/UDP: its output lines; mask: without the value of the
+    Message-Authenticator."""
     cfg = os.path.join(tmp, "tactester.cfg")
     text = client
     for key, value in (("@DICTIONARY@", DICTIONARY), ("@ADDRESS@", address), ("@PORT@", str(port)),
@@ -99,6 +100,8 @@ def run_tactester(test, tmp, address, port, *args, client=CLIENT, server="radius
                        check=False)
     out = p.stdout.decode("utf-8", "replace")
     test.assertEqual(p.returncode, returncode, out)
+    if not mask:
+        return out.splitlines()
     # the Message-Authenticator differs for each reply
     return [re.sub(r"^Message-Authenticator=.*", "Message-Authenticator=...", line) for line in out.splitlines()]
 
@@ -342,35 +345,46 @@ class MalformedReply(unittest.TestCase):
 
     ADDRESS = "127.0.0.1"
 
-    def serve(self, attributes, trailer, wrong=None, code=ACCESS_ACCEPT):
+    def serve(self, attributes, trailer, wrong=None, code=ACCESS_ACCEPT, ma_length=18):
         """Answer one request with a reply of code (default Access-Accept): attributes, Message-Authenticator, trailer.
 
         tactester looks for the Message-Authenticator before it dumps the
         reply, so a malformed attribute must come after it. wrong: ("ra", i)
         changes byte i of the Response Authenticator, ("ma", i) byte i of
         the Message-Authenticator before the Response Authenticator is computed.
+        ma_length: the length field of the Message-Authenticator; its 16 bytes of HMAC follow the length field. None:
+        the packet ends with the type of the Message-Authenticator. self.sent is set after the reply is sent;
+        self.sent_at is the time.monotonic() just before the send.
         """
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.addCleanup(sock.close)
         sock.bind((self.ADDRESS, 0))
         port = sock.getsockname()[1]
         sock.settimeout(30)
+        self.sent = threading.Event()
 
         def answer():
             req, peer = sock.recvfrom(4096)
             identifier, request_authenticator = req[1], req[4:20]
             ma = len(attributes) + 2
-            attrs = attributes + bytes([radius.MESSAGE_AUTHENTICATOR, 18]) + bytes(16) + trailer
+            if ma_length is None:
+                attrs = attributes + bytes([radius.MESSAGE_AUTHENTICATOR]) + trailer
+            else:
+                attrs = attributes + bytes([radius.MESSAGE_AUTHENTICATOR, ma_length]) + bytes(16) + trailer
             head = struct.pack("!BBH", code, identifier, radius.HEADER_LEN + len(attrs))
-            mac = bytearray(hmac.new(SECRET.encode(), head + request_authenticator + attrs, hashlib.md5).digest())
-            if wrong and wrong[0] == "ma":
-                mac[wrong[1]] ^= 1
-            attrs = attrs[:ma] + bytes(mac) + attrs[ma + 16:]
+            if ma_length is not None:
+                mac = bytearray(hmac.new(SECRET.encode(), head + request_authenticator + attrs, hashlib.md5).digest())
+                if wrong and wrong[0] == "ma":
+                    mac[wrong[1]] ^= 1
+                attrs = attrs[:ma] + bytes(mac) + attrs[ma + 16:]
+                self.mac = bytes(mac)
             # RFC 2865 3: MD5(Code + Identifier + Length + Request Authenticator + Attributes + secret)
             auth = bytearray(hashlib.md5(head + request_authenticator + attrs + SECRET.encode()).digest())
             if wrong and wrong[0] == "ra":
                 auth[wrong[1]] ^= 1
+            self.sent_at = time.monotonic()     # before sendto(): tactester can end before sendto() returns
             sock.sendto(head + bytes(auth) + attrs, peer)
+            self.sent.set()
 
         t = threading.Thread(target=answer, daemon=True)
         t.start()
@@ -399,6 +413,52 @@ class MalformedReply(unittest.TestCase):
                         self.assertEqual(lines, [mode + " nak"])
                     else:
                         self.assertEqual(lines, [mode + " ack", "Reply-Message=ok", "Message-Authenticator=..."])
+
+    def test_message_authenticator_of_another_length_is_refused(self):
+        """RFC 3579 3.2: the Message-Authenticator has a length of 18. Another length fails, also with a correct HMAC
+        in the 16 bytes after the length field, and so does a packet that ends after its type."""
+        for mode, code, args in (("authc", ACCESS_ACCEPT, ("-p", "alicepw")),
+                                 ("acct", ACCOUNTING_RESPONSE, ("Acct-Status-Type=Start",))):
+            for length, trailer in ((2, b""), (17, b""), (19, b"x"), (None, b"")):
+                with self.subTest(mode=mode, length=length):
+                    port = self.serve(bytes([radius.REPLY_MESSAGE, 4]) + b"ok", trailer, code=code, ma_length=length)
+                    self.assertEqual(self.refused(port, mode, args), [mode + " nak"])
+
+    def test_second_message_authenticator_is_refused(self):
+        """RFC 3579 3.2: a packet has at most one Message-Authenticator; here the second one has the length 2."""
+        for mode, code, args in (("authc", ACCESS_ACCEPT, ("-p", "alicepw")),
+                                 ("acct", ACCOUNTING_RESPONSE, ("Acct-Status-Type=Start",))):
+            with self.subTest(mode=mode):
+                port = self.serve(bytes([radius.REPLY_MESSAGE, 4]) + b"ok", bytes([radius.MESSAGE_AUTHENTICATOR, 2]),
+                                  code=code)
+                self.assertEqual(self.refused(port, mode, args), [mode + " nak"])
+
+    def refused(self, port, mode, args):
+        """The output of tactester for a reply of serve(); the reply must come before tactester ends (no timeout)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            lines = run_tactester(self, tmp, self.ADDRESS, port, "-m", mode, "-u", "alice", *args)
+        end = time.monotonic()
+        self.assertTrue(self.sent.wait(10), "the server sent no reply")
+        self.assertLess(self.sent_at, end, "the server sent the reply after tactester ended (a timeout)")
+        return lines
+
+    def test_message_authenticator_as_received(self):
+        """tactester zeroes the Message-Authenticator for its HMAC: it prints the received value again, also in a reply
+        of almost the largest size with a last attribute longer than the rest of the packet."""
+        long = (bytes([radius.REPLY_MESSAGE, 255]) + bytes(253)) * 15 + bytes([radius.REPLY_MESSAGE, 202]) + bytes(200)
+        for mode, code, args in (("authc", ACCESS_ACCEPT, ("-p", "alicepw")),
+                                 ("acct", ACCOUNTING_RESPONSE, ("Acct-Status-Type=Start",))):
+            for name, attributes, trailer in (("short reply", bytes([radius.REPLY_MESSAGE, 4]) + b"ok", b""),
+                                              ("long reply", long, bytes([radius.REPLY_MESSAGE, 255]))):  # 4067 bytes
+                with self.subTest(mode=mode, reply=name):
+                    port = self.serve(attributes, trailer, code=code)
+                    with tempfile.TemporaryDirectory() as tmp:
+                        lines = run_tactester(self, tmp, self.ADDRESS, port, "-m", mode, "-u", "alice", *args,
+                                              mask=False)
+                    self.assertEqual(lines[0], mode + " ack")
+                    values = [line for line in lines if line.startswith("Message-Authenticator=")]
+                    self.assertEqual(len(values), 1, lines)
+                    self.assertIn(self.mac.hex(), values[0].replace(" ", "").replace(":", "").lower(), values[0])
 
     def test_two_byte_attribute_at_the_end(self):
         """An attribute of only type and length is valid at the end of the packet too."""
