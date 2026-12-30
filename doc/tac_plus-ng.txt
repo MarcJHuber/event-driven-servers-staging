@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 398c3d52bed160c6f764f5127718e444587adc3b $
+   $Id: 3e2e49133163ff3b5c00bc84f943fad3131ce4e9 $
      __________________________________________________________
 
    Table of Contents
@@ -761,7 +761,17 @@ s too.
        adding a connection exceeds a total of n connections then
        the least recently used connection will be closed. Set this
        somewhat lower than the users max parameter in the spawnd
-       section to have any impact.
+       section to have any impact. A new RADIUS/UDP client closes
+       a connection only at its first request that passes the
+       checks that apply to it: a known device, an allowed
+       protocol, and the RADIUS key checks. An Access-Request must
+       have a correct Message-Authenticator, unless bug
+       compatibility includes 32 (see its exceptions) or
+       tac_plus-ng is built without OpenSSL. An Accounting-Request
+       needs no Message-Authenticator, but its Request
+       Authenticator must agree with a RADIUS key of the device.
+       The source address of a datagram does not prove who sent
+       it.
        Default: unset
      * cleanup interval = s
        Each worker process does its periodic tasks every s
