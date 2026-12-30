@@ -59,8 +59,8 @@ from unittest import mock
 
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, cpu_seconds, features, needs_loopback_net, needs_syslog,
                      needs_udp_diag, needs_wchan, radius, sample, syslog_outside, tacacs, tls, udp_diag_missing, wchan)
-from tactest.daemon import (alive, binary, candidate_ports, complete_lines, exiting, free_udp_port, parse_only, proc_stat,
-                            process_title, sigstop, spawnd_queue, udp_sockets, unix_diag_missing)
+from tactest.daemon import (alive, binary, candidate_ports, complete_lines, exiting, forked, free_udp_port, parse_only,
+                            proc_stat, process_title, sigstop, spawnd_queue, udp_sockets, unix_diag_missing)
 from test_eap import CRL_PL_MODULE, CrlPerlModuleBasedir, chain_file, crl_perl_missing, revoke
 from test_process import DoneMessagesWaitForSpawnd, resume
 
@@ -1961,15 +1961,25 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
                                   spawnd='\tspawn { exec = "%s" }\n' % wrapper)
 
         def environ(pid, starttime):
-            try:
-                with open("/proc/%d/environ" % pid, "rb") as f:
-                    return f.read()
-            except FileNotFoundError:   # an old worker that ended
-                return b""
-            except PermissionError:     # an old worker that exits, or a new process with its pid (see exiting())
-                if exiting(pid, starttime):
-                    return b""
-                raise
+            """The environment of pid after its execve(), or None for an old worker that ended or exits."""
+            deadline = time.monotonic() + 5
+            while not exiting(pid, starttime):
+                if not forked(pid):     # before its execve(), a worker shows the environment of spawnd
+                    try:
+                        with open("/proc/%d/environ" % pid, "rb") as f:
+                            data = f.read()
+                    except FileNotFoundError:   # an old worker that ended
+                        return None
+                    except PermissionError:     # an old worker that exits, or a new process with its pid
+                        if exiting(pid, starttime):
+                            return None
+                        raise
+                    if data:    # b"" during execve() and after exit_mm()
+                        return data
+                if time.monotonic() > deadline:
+                    self.fail("process %d has no environment" % pid)
+                time.sleep(0.01)
+            return None
 
         # the first worker has its configuration: only a worker of the new image can answer the probe of d.reload()
         with d.connect() as c:
@@ -1977,10 +1987,16 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
         for when in ("start", "reload"):
             if when == "reload":
                 d.reload()
+            read = []
             for pid, starttime in [(d.pid, None), *d.workers().items()]:
+                env = environ(pid, starttime)
+                if env is None:
+                    continue
+                read.append(pid)
                 with self.subTest(when=when, pid=pid):
-                    names = [entry.split(b"=", 1)[0] for entry in environ(pid, starttime).split(b"\0")]
-                    self.assertNotIn(b"SPAWND_SECRET", names)
+                    self.assertNotIn(b"SPAWND_SECRET", [entry.split(b"=", 1)[0] for entry in env.split(b"\0")])
+            self.assertIn(d.pid, read, "the environment of spawnd (%s)" % when)
+            self.assertGreaterEqual(len(read), 2, "the environment of a worker (%s)" % when)
         directory = os.path.dirname(wrapper)
         started = [os.path.join(directory, n) for n in os.listdir(directory) if n.startswith("worker.env.")]
         self.assertGreaterEqual(len(started), 2, "a worker of each image of spawnd")
