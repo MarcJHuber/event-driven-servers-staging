@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 2e3bda4d88b2afbf1628f8b77655a224ed87ba53 $
+   $Id: f6007925d2890d440ed2e3dcf886237c9182bc93 $
      __________________________________________________________
 
    Table of Contents
@@ -1062,13 +1062,17 @@ session  required       pam_opendirectory.so
 
    Available configuration directives are:
 
-     * blacklist period = Seconds
+     * blacklist time = Seconds
        blacklist count = Count
        This limits the number of failed authentication requests
        per client IP address to Count per Seconds interval.
        Subsequent requests from the same combination of client IP
-       and user will be rejected. Defaults: blacklist period =
-       900, blacklist count = 5.
+       and user will be rejected. Defaults: blacklist time = 900,
+       blacklist count = 5.
+       The interval starts again at each failed authentication.
+       After the interval, the module does not use the count, and
+       the next failed authentication starts a new count. A
+       successful authentication removes the count.
      * hash = MAVIS_Attributes
        Specifies the MAVIS attributes used for calculating the
        backlist file names. Default: hash = USER,IPADDR,REALM
@@ -1121,6 +1125,32 @@ session  required       pam_opendirectory.so
        Remove these files only when no process uses the directory:
        if you remove the temporary file of a write that runs, the
        write fails.
+       Before the module changes a count file, it locks the count
+       file with a record lock (fcntl()) in the file lock in the
+       directory. Thus processes that use the same directory
+       change a count file one after the other, and each failed
+       authentication is counted. The module makes the file lock
+       with mode 0600, and each process keeps it open. Do not
+       remove this file while a process uses the directory. If the
+       file is removed or replaced, a process uses the new file
+       when it finds the change at its next lock. When a process
+       ends, the system releases its lock. On systems with open
+       file description locks (F_OFD_SETLK, for example Linux), a
+       child process that still has the open file keeps the lock
+       (for example a child process that did not start its program
+       yet). If the module cannot get the lock in 1 second, or if
+       the lock operation fails, the module writes a message to
+       syslog and changes the count file without the lock. Then
+       the count of a process that changes the same count file at
+       the same time can be lost. The 1 second limit applies only
+       to the wait for a lock that another process holds. It does
+       not limit a file operation that blocks, for example on an
+       NFS server that does not answer.
+       The lock keeps the counts correct for all processes on one
+       host that use the same directory on a local file system.
+       Processes on different hosts that use the same directory on
+       NFS can still lose counts, because an NFS client can keep
+       old information about the count files.
      __________________________________________________________
 
 5.2.13. The tacinfo_cache module
