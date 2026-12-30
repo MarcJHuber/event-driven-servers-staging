@@ -360,6 +360,8 @@ static int mavis_send_fitting(mavis_ctx *mcx, av_ctx **avc, tac_session *session
 
 void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *const type, enum pw_ix pw_ix)
 {
+    if (session->ctx->ended)	// a caller on the stack: no request and no continuation for an ended connection
+	return;
     mavis_ctx *mcx = session_backend(session);
 
     if (!mcx) {
@@ -925,7 +927,7 @@ static void mavis_ctx_lookup_final(struct context *, av_ctx *);
 
 static void mavis_ctx_switch(struct context *ctx, av_ctx *avc, int result)
 {
-    if (ctx->dying && result != MAVIS_DEFERRED && result != MAVIS_IGNORE) {	// cleanup_later() ran: do not read from the socket again
+    if (ctx->dying && result != MAVIS_DEFERRED && result != MAVIS_IGNORE) {	// the connection closes after its output: do not read from the socket again
 	ctx->mavis_pending = 0;
 	av_free(avc);
 	return;
@@ -1126,6 +1128,8 @@ static void set_tls_data(av_ctx *avc, struct tls_data *tls_data)
 
 void mavis_ctx_lookup(struct context *ctx, void (*f)(struct context *), const char *const type)
 {
+    if (ctx->ended)
+	return;
     tac_session session = {.ctx = ctx };
     mavis_ctx *mcx = NULL;
     if (ctx->mavis_data)
@@ -1278,6 +1282,8 @@ static void mavis_dacl_callback(tac_session *session)
 
 void mavis_dacl_lookup(tac_session *session, void (*f)(tac_session *), const char *const type)
 {
+    if (session->ctx->ended)
+	return;
     mavis_ctx *mcx = session_backend(session);
 
     if (!mcx) {

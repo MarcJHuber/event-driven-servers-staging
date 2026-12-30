@@ -720,7 +720,7 @@ class Denied(socket.socket):
         super().__init__(family, *args, **kw)
 socket.socket = Denied
 sys.path.insert(0, %r)
-import tactest
+import %s
 """
 
     FULL_PORT = """import socket, sys
@@ -736,9 +736,11 @@ print(daemon.sock_diag_missing(socket.IPPROTO_UDP))
 """
 
     def test_import_without_netlink(self):
-        p = subprocess.run([sys.executable, "-c", self.DENIED % daemon.TESTS], stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, timeout=60, check=False)
-        self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
+        for module in ("tactest", "test_radius"):    # test_radius: the sock_diag decorators of its tests
+            with self.subTest(module=module):
+                p = subprocess.run([sys.executable, "-c", self.DENIED % (daemon.TESTS, module)], stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, timeout=60, check=False)
+                self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
 
     def test_skip_without_udp_diag(self):
         """needs_udp_diag skips a test method and a test class where the kernel has no UDP sock_diag."""
@@ -759,8 +761,7 @@ print(daemon.sock_diag_missing(socket.IPPROTO_UDP))
         with mock.patch.object(daemon, "sock_diag_missing", lambda protocol: no_handler):
             unittest.TestSuite([Method("test"), Class("test")]).run(result)
         self.assertEqual(ran, [])
-        self.assertEqual([reason for _, reason in result.skipped],
-                         ["%s: the kernel needs CONFIG_INET_UDP_DIAG" % no_handler] * 2)
+        self.assertEqual([reason for _, reason in result.skipped], [no_handler] * 2)
 
     @unittest.skipUnless(shutil.which("unshare"), "no unshare(1)")
     def test_probe_of_a_full_port(self):
@@ -813,6 +814,121 @@ class UnixDiagProbe(unittest.TestCase):
         self.assertEqual(result.failures + result.errors, [])
         self.assertEqual([reason for _, reason in result.skipped],
                          ["the kernel has no sock_diag for Unix sockets: it needs CONFIG_UNIX_DIAG"] * 2)
+
+
+
+@unittest.skipUnless(LINUX, "sock_diag")
+class NetlinkDenied(unittest.TestCase):
+    """One rule for the sock_diag probes: an error of a missing kernel option or of a denied socket gives a reason
+    with the error text, and each other error of the query raises. The tests that need sock_diag skip, and the
+    namespace runner of test_reply_queue (it calls unix_diag_missing() before its other tests) runs the others."""
+
+    PROBES = """
+import unittest
+class Tcp(unittest.TestCase):
+    @tactest.needs_tcp_diag
+    def test(self):
+        pass
+result = unittest.TestResult()
+Tcp("test").run(result)
+print(tactest.udp_diag_missing())
+print(tactest.daemon.unix_diag_missing())
+print([reason for _, reason in result.skipped], len(result.errors))
+"""
+
+    QUERY_FAILS = """import errno, socket, sys
+class Failing(socket.socket):
+    def __init__(self, family=-1, *args, **kw):
+        self.failing = family == socket.AF_NETLINK
+        if self.failing:    # no real netlink socket: the test runs also where a sandbox denies it
+            family, args, kw = socket.AF_UNIX, (socket.SOCK_DGRAM,), {}
+        super().__init__(family, *args, **kw)
+    def send(self, data, *args):
+        if self.failing:
+            raise OSError(errno.%s, "query failed")
+        return super().send(data, *args)
+socket.socket = Failing
+sys.path.insert(0, %r)
+import tactest
+"""
+
+    RAISED = """
+for probe in (tactest.udp_diag_missing, tactest.daemon.unix_diag_missing):
+    try:
+        print(probe())
+    except OSError as e:
+        print(repr(e))
+"""
+
+    def check(self, script, error):
+        p = subprocess.run([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=60, check=False)
+        reason = "no sock_diag for %s here (" + str(error) + "): it needs %s and a netlink socket"
+        tcp = reason % ("IP protocol 6", "CONFIG_INET_TCP_DIAG")
+        self.assertEqual(p.stdout.decode("utf-8", "replace"), "%s\n%s\n[%r] 0\n" % (
+            reason % ("IP protocol 17", "CONFIG_INET_UDP_DIAG"), reason % ("Unix sockets", "CONFIG_UNIX_DIAG"), tcp))
+
+    def test_probes_where_netlink_is_denied(self):
+        self.check(UdpDiagProbe.DENIED % (daemon.TESTS, "tactest") + self.PROBES,
+                   PermissionError(errno.EPERM, "netlink denied"))
+
+    def test_probes_where_the_query_fails(self):
+        self.check(self.QUERY_FAILS % ("EPROTONOSUPPORT", daemon.TESTS) + self.PROBES,
+                   OSError(errno.EPROTONOSUPPORT, "query failed"))
+
+    def test_other_error_of_the_query_raises(self):
+        """A defect of the query (EINVAL) fails the tests that need sock_diag: no probe gives a reason for it."""
+        p = subprocess.run([sys.executable, "-c", self.QUERY_FAILS % ("EINVAL", daemon.TESTS) + self.RAISED],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
+        self.assertEqual(p.stdout.decode("utf-8", "replace"), "%r\n" % OSError(errno.EINVAL, "query failed") * 2)
+
+    def test_skip_without_unix_diag_where_netlink_is_denied(self):
+        """test_skip_without_unix_diag replaces unix_socket(): no other netlink access comes before it."""
+        script = UdpDiagProbe.DENIED % (daemon.TESTS, "test_harness") + (
+            "import unittest\nr = unittest.TestResult()\n"
+            "test_harness.UnixDiagProbe('test_skip_without_unix_diag').run(r)\n"
+            "print(r.wasSuccessful(), r.failures, r.errors)\n")
+        p = subprocess.run([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=60, check=False)
+        self.assertEqual(p.stdout.decode("utf-8", "replace"), "True [] []\n")
+
+
+@unittest.skipUnless(LINUX, "epoll")
+class EpollProbe(unittest.TestCase):
+    """epoll_missing() reads the imports of the daemon and of libmavis.so."""
+
+    def test_imports_of_an_elf_file(self):
+        self.assertIn("malloc", tactest.elf_imports(os.path.join(daemon.prefix(), "lib", "libmavis.so")))
+
+    @staticmethod
+    def prefix(tmp, binary, libs):
+        """A test prefix in tmp: sbin/tac_plus-ng is a copy of binary, libs maps a directory to its libmavis.so."""
+        os.mkdir(os.path.join(tmp, "sbin"))
+        shutil.copy(binary, os.path.join(tmp, "sbin", "tac_plus-ng"))
+        for name, lib in libs.items():
+            os.mkdir(os.path.join(tmp, name))
+            os.symlink(lib, os.path.join(tmp, name, "libmavis.so"))
+        return mock.patch.dict(os.environ, TACTEST_PREFIX=tmp)
+
+    def test_library_of_another_directory(self):
+        """Only <prefix>/lib counts, as in test_mavis_list.py: a libmavis.so with epoll in lib64 does not."""
+        real = os.path.join(daemon.prefix(), "lib", "libmavis.so")
+        if "epoll_wait" not in tactest.elf_imports(real):
+            self.skipTest("this build has no epoll")
+        with tempfile.TemporaryDirectory() as tmp, self.prefix(tmp, "/bin/true", {"lib": "/bin/true", "lib64": real}):
+            self.assertEqual(tactest.epoll_missing(), "tac_plus-ng was built without epoll (configure --without-epoll)")
+
+    def test_no_library_in_lib(self):
+        """A test prefix without <prefix>/lib/libmavis.so fails the probe: no skip for a reason that is not true."""
+        with tempfile.TemporaryDirectory() as tmp, self.prefix(tmp, "/bin/true", {"lib64": "/bin/true"}):
+            self.assertRaises(FileNotFoundError, tactest.epoll_missing)
+
+    def test_epoll_wait_that_is_no_import(self):
+        """The bytes "epoll_wait" in the binary, as in the syscall hooks of a sanitizer runtime: no epoll."""
+        with tempfile.TemporaryDirectory() as tmp, self.prefix(tmp, "/bin/true", {"lib": "/bin/true"}):
+            with open(os.path.join(tmp, "sbin", "tac_plus-ng"), "ab") as f:
+                f.write(b"__sanitizer_syscall_pre_impl_epoll_wait\0")
+            self.assertEqual(tactest.epoll_missing(), "tac_plus-ng was built without epoll (configure --without-epoll)")
 
 
 SYS_EXIT = {"x86_64": 60, "aarch64": 93}.get(SYSCALL_MACHINE)

@@ -78,6 +78,8 @@ State, all keys optional:
                 sets it. Until then the child waits, so the test decides when
                 the child acts -- after the client got the first answer --
                 instead of a pause that a loaded host may stretch.
+  answered      journal each answer again once it is written, with result
+                "answered": the daemon can then read it
   env           names of environment variables that the stub writes into
                 each journal entry as "env": {name: value or null}; for
                 test-only variables (Stub.module(setenv=...)), never a password
@@ -305,6 +307,8 @@ def serve(libdir):
         if hold == n or (isinstance(hold, list) and n in hold) or state.get("hold_type") == tactype:
             _wait_release(state_path, n)
         d.write(verdict, code, state.get("message"))
+        if state.get("answered"):
+            os.write(journal, (json.dumps(dict(entry, result="answered")) + "\n").encode())
         if state.get("double_write"):
             _wait_release(state_path, n)
             d.write(verdict, code, state.get("message"))

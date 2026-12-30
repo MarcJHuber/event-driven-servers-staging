@@ -11,16 +11,15 @@ import shutil
 import signal
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import time
 import unittest
 import unittest.mock
 
-from tactest import (LINUX, DaemonTestCase, features, needs_loopback_net, needs_udp_diag, needs_unix_diag, needs_wchan,
-                     radius, tls, wchan)
-from tactest.daemon import (READY_TIMEOUT, cpu_seconds, free_udp_port, proc_stat, sanitizers, sigstop,
+from tactest import (LINUX, DaemonTestCase, blocked_wchan, features, needs_loopback_net, needs_udp_diag,
+                     needs_unix_diag, needs_wchan, radius, tls, wchan)
+from tactest.daemon import (READY_TIMEOUT, cpu_seconds, free_udp_port, sanitizers, sigstop,
                             udp_queues_by_inode, udp_sockets, unix_socket)
 import test_tls
 from test_process import epoll_set, wait_for
@@ -61,26 +60,6 @@ def socket_fds(pid):
         if target.startswith("socket:["):
             out[int(name)] = int(target[8:-1])
     return out
-
-
-def poll_wchan():
-    """The wchan of a process that waits in poll(): the name differs between kernel builds (inlined functions)."""
-    script = "import select, sys\np = select.poll()\nsys.stdout.write('ready\\n')\nsys.stdout.flush()\np.poll()\n"
-    with subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE) as p:
-        try:
-            p.stdout.readline()
-            deadline = time.monotonic() + 5
-            names = []
-            # the same name twice in interruptible sleep: the helper is in poll(), not in a page fault on its way there
-            while len(names) < 2 or names[-1] != names[-2] or names[-1] == "0":
-                if time.monotonic() > deadline:
-                    raise AssertionError("no wchan of a process in poll(): %s" % names)
-                name = wchan(p.pid)
-                names.append(name if proc_stat(p.pid)[0] == "S" else "0")
-                select.select([], [], [], 0.02)
-            return names[-1]
-        finally:
-            p.kill()
 
 
 def follower_read_tried(master_end, worker, poll_name):
@@ -485,7 +464,7 @@ class FollowerAfterTheWorkerRead(DaemonTestCase):
     SPAWND = "\tspawn { instances min = 1 instances max = 1 }\n"
 
     def test_worker_waits_for_the_next_datagram(self):
-        poll_name = poll_wchan()
+        poll_name = blocked_wchan("select.poll().poll()")
         hook = SpawndHook(self)
         d = hook.start_daemon(POLICY, udp=True, spawnd=self.SPAWND)
         (worker,) = d.workers()

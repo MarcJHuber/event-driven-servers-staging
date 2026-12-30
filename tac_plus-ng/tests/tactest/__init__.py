@@ -52,6 +52,7 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -86,12 +87,13 @@ from .mavis_stub import Stub
 from .tacacs import Closed, Connection, Packet, ProtocolError
 
 __all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "SOURCE", "SUPPRESSIONS", "Closed", "Connection", "Daemon",
-           "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "Syslog", "binary", "concurrently",
-           "config", "cpu_bound_connection", "cpu_seconds", "detect", "dns", "features", "ipv6_available",
-           "local_address", "mavis_stub", "needs_loopback_net", "needs_syslog", "needs_udp_diag", "needs_unix_diag",
-           "needs_wchan", "prefix", "radius", "run_in_namespace", "run_in_pid_namespace", "run_with_group_db", "sample",
-           "sanitizers", "skip_without_namespace", "syslog_outside", "system_user", "tacacs", "tls", "udp_diag_missing",
-           "wchan", "wchan_missing"]
+           "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "Syslog", "binary", "blocked_wchan",
+           "concurrently", "config", "cpu_bound_connection", "cpu_seconds", "detect", "dns", "elf_imports",
+           "epoll_missing", "features", "ipv6_available", "local_address", "mavis_stub", "needs_epoll",
+           "needs_loopback_net", "needs_syslog", "needs_tcp_diag", "needs_udp_diag", "needs_unix_diag", "needs_wchan",
+           "prefix", "radius", "run_in_namespace", "run_in_pid_namespace", "run_with_group_db", "sample", "sanitizers",
+           "skip_without_namespace", "stop_in_epoll_wait", "syslog_outside", "system_user", "tacacs", "tls",
+           "udp_diag_missing", "wchan", "wchan_missing"]
 
 # top of the source tree: the samples, the RADIUS dictionary
 SOURCE = daemon.TOP
@@ -108,8 +110,7 @@ def udp_diag_missing():
         return None
     if not LINUX:
         return "no way to list the UDP sockets of a port on %s" % sys.platform
-    missing = daemon.sock_diag_missing(socket.IPPROTO_UDP)
-    return missing and "%s: the kernel needs CONFIG_INET_UDP_DIAG" % missing
+    return daemon.sock_diag_missing(socket.IPPROTO_UDP)
 
 
 def _skip_where(missing):
@@ -140,6 +141,8 @@ def _skip_where(missing):
 
 
 needs_udp_diag = _skip_where(udp_diag_missing)
+# for a test that reads the receive queue of a TCP connection through daemon.sock_diag()
+needs_tcp_diag = _skip_where(lambda: daemon.sock_diag_missing(socket.IPPROTO_TCP))
 
 
 def wchan(pid):
@@ -167,10 +170,91 @@ def wchan_missing():
     return None if name != "0" else "/proc/<pid>/wchan gives no function names: no access to the kernel symbols"
 
 
+def blocked_wchan(statement):
+    """The wchan of a Python process that waits in statement: the name differs between kernel builds (inlined
+    functions)."""
+    script = "import select, sys\nsys.stdout.write('ready\\n')\nsys.stdout.flush()\n%s\n" % statement
+    with subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE) as p:
+        try:
+            p.stdout.readline()
+            deadline = time.monotonic() + 5
+            names = []
+            # the same name twice in interruptible sleep: the helper waits there, not in a page fault on its way
+            while len(names) < 2 or names[-1] != names[-2] or names[-1] == "0":
+                if time.monotonic() > deadline:
+                    raise AssertionError("no wchan of a process in %s: %s" % (statement, names))
+                name = wchan(p.pid)
+                names.append(name if proc_stat(p.pid)[0] == "S" else "0")
+                select.select([], [], [], 0.02)
+            return names[-1]
+        finally:
+            p.kill()
+
+
+def stop_in_epoll_wait(pid, timeout=5):
+    """Wait until pid waits in epoll_wait(), then SIGSTOP it (Linux).
+
+    A process that waits in epoll_wait() has an empty ready list, so the sockets that get ready after this come in
+    the order they got ready. A wake-up by a timer only does not add sockets to the ready list.
+    """
+    name = blocked_wchan("select.epoll().poll()")
+    deadline = time.monotonic() + timeout
+    while not (proc_stat(pid)[0] == "S" and wchan(pid) == name):
+        if time.monotonic() > deadline:
+            raise AssertionError("process %d does not wait in epoll_wait() (%s): %s" % (pid, name, wchan(pid)))
+        select.select([], [], [], 0.01)
+    daemon.sigstop(pid)
+
+
 # for a test that reads where a process waits through wchan()
 needs_wchan = _skip_where(wchan_missing)
 # for a test that reads Unix sockets through daemon.unix_socket()
 needs_unix_diag = _skip_where(daemon.unix_diag_missing)
+
+
+def elf_imports(path):
+    """The names of the undefined symbols in the dynamic symbol table of the ELF file path."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:4] != b"\x7fELF":
+        return set()
+    order = "<" if data[5] == 1 else ">"
+    if data[4] == 2:    # ELF64; section header: name, type, flags, addr, offset, size, link, ...
+        shoff, = struct.unpack_from(order + "Q", data, 0x28)
+        shentsize, shnum = struct.unpack_from(order + "HH", data, 0x3A)
+        header, sym, symsize, shndx = order + "IIQQQQII", order + "IBBH", 24, 3
+    else:
+        shoff, = struct.unpack_from(order + "I", data, 0x20)
+        shentsize, shnum = struct.unpack_from(order + "HH", data, 0x2E)
+        header, sym, symsize, shndx = order + "IIIIIIII", order + "IIIBBH", 16, 5
+    sections = [struct.unpack_from(header, data, shoff + i * shentsize) for i in range(shnum)]
+    names = set()
+    for _, kind, _, _, offset, size, link, _ in sections:
+        if kind != 11:      # SHT_DYNSYM
+            continue
+        strings = sections[link][4]
+        for entry in range(offset, offset + size, symsize):
+            fields = struct.unpack_from(sym, data, entry)
+            if fields[0] and fields[shndx] == 0:    # SHN_UNDEF: an import
+                start = strings + fields[0]
+                names.add(data[start:data.index(b"\0", start)].decode("ascii", "replace"))
+    return names
+
+
+def epoll_missing():
+    """Why the daemon has no epoll (IO_POLL_MECHANISM=4 would abort it), or None."""
+    if not LINUX:
+        return "epoll is Linux only"
+    # the event loop is in libmavis; run-tests installs it in <prefix>/lib, as test_mavis_list.py expects
+    files = [daemon.binary(), os.path.join(daemon.prefix(), "lib", "libmavis.so")]
+    # an import: a sanitizer runtime in the binary defines epoll_wait() and has other names that end with it
+    if any("epoll_wait" in elf_imports(path) for path in files):
+        return None
+    return "tac_plus-ng was built without epoll (configure --without-epoll)"
+
+
+# for a test that sets IO_POLL_MECHANISM=4: epoll gives the ready sockets in the order they got ready
+needs_epoll = _skip_where(epoll_missing)
 
 
 # set in the namespace of run_with_group_db()

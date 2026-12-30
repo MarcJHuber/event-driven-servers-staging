@@ -168,6 +168,8 @@ static void context_lru_remove(struct context *ctx)
 
 void context_lru_append(struct context *ctx)
 {
+    if (ctx->ended)		// a caller on the stack: an ended context is in no list
+	return;
     if (ctx == ctx_lru_first || ctx->lru_prev)
 	context_lru_remove(ctx);
     ctx->lru_prev = ctx_lru_last;
@@ -182,7 +184,8 @@ void context_lru_append(struct context *ctx)
 // The kernel gives the connected socket of a UDP client its datagrams while the context lives: end it, so the next one goes to spawnd.
 static void end_plain_udp_contexts(void)
 {
-    for (struct context * ctx = ctx_lru_first; ctx; ctx = ctx->lru_next) {
+    for (struct context * next, *ctx = ctx_lru_first; ctx; ctx = next) {
+	next = ctx->lru_next;	// cleanup() takes ctx out of the list
 #ifdef WITH_SSL
 	if (ctx->tls || ctx->use_dtls)	// a session, as TCP
 	    continue;
@@ -198,7 +201,7 @@ static void end_plain_udp_contexts(void)
 	    ctx->dying = 1;
 	    ctx->udp_drain = 1;
 	} else
-	    cleanup_later(ctx);
+	    cleanup(ctx, ctx->sock);
     }
 }
 
@@ -218,69 +221,30 @@ struct context_px {
     int sock;			/* socket for this connection */
     int type;
     io_context_t *io;
-    time_t last_io;
-    struct context_px *lru_prev;
-    struct context_px *lru_next;
     struct scm_data_accept_ext sd;
 };
 
 static void cleanup_px(struct context_px *, int);
 
-static struct context_px *ctx_px_lru_first = NULL;
-static struct context_px *ctx_px_lru_last = NULL;
-
-static void context_px_lru_remove(struct context_px *ctx)
+// At "last-recently-used limit", end the least recently used context other than self. users_cur counts the new user.
+void users_make_room(struct context *self)
 {
-    if (ctx->lru_prev)
-	ctx->lru_prev->lru_next = ctx->lru_next;
-
-    if (ctx->lru_next)
-	ctx->lru_next->lru_prev = ctx->lru_prev;
-
-    if (ctx == ctx_px_lru_first)
-	ctx_px_lru_first = ctx->lru_next;
-
-    if (ctx == ctx_px_lru_last)
-	ctx_px_lru_last = ctx->lru_prev;
-
-    ctx->lru_prev = ctx->lru_next = NULL;
+    struct context *oldest = (self && ctx_lru_first == self) ? self->lru_next : ctx_lru_first;
+    // cleanup() counts the ended user down at once: the new user takes its slot
+    if (oldest && config.ctx_lru_threshold && (common_data.users_cur > config.ctx_lru_threshold))
+	cleanup(oldest, oldest->sock);
 }
 
-void context_px_lru_append(struct context_px *ctx)
+static void users_add(void)
 {
-    if (ctx == ctx_px_lru_first || ctx->lru_prev)
-	context_px_lru_remove(ctx);
-    ctx->lru_prev = ctx_px_lru_last;
-    if (ctx_px_lru_last)
-	ctx_px_lru_last->lru_next = ctx;
-    if (!ctx_px_lru_first)
-	ctx_px_lru_first = ctx;
-    ctx_px_lru_last = ctx;
-    ctx->lru_next = NULL;
+    common_data.users_cur++;
+    set_proctitle(die_when_idle ? ACCEPT_NEVER : ACCEPT_YES);
 }
 
 static void users_inc(void)
 {
-    // ">=": a loop turn can add more than one user (DTLS handshakes after the cookie) before the cleanup() of this one
-    if ((ctx_lru_first || ctx_px_lru_first) && config.ctx_lru_threshold && (common_data.users_cur >= config.ctx_lru_threshold)) {
-	time_t last = 0, last_px = 0;
-	if (ctx_lru_first)
-	    last = ctx_lru_first->last_io;
-	if (ctx_px_lru_first)
-	    last_px = ctx_px_lru_first->last_io;
-
-	if ((last && (last < last_px)) || !ctx_px_lru_first) {
-	    struct context *ctx = ctx_lru_first;
-	    context_lru_remove(ctx);
-	    io_sched_add(common_data.io, ctx, (void *) cleanup, 0, 0);
-	} else {
-	    struct context_px *ctx = ctx_px_lru_first;
-	    context_px_lru_remove(ctx);
-	    io_sched_add(common_data.io, ctx, (void *) cleanup_px, 0, 0);
-	}
-    }
-    common_data.users_cur++;
-    set_proctitle(die_when_idle ? ACCEPT_NEVER : ACCEPT_YES);
+    users_add();
+    users_make_room(NULL);
 }
 
 // Tell spawnd that a passed connection or datagram is done.
@@ -558,14 +522,39 @@ ssize_t update_bio(struct context *ctx)
 }
 #endif
 
-void cleanup(struct context *ctx, int cur __attribute__((unused)))
+// Take ctx and its sessions out of every event source but the socket: timers, DNS, MAVIS. Safe to call again.
+static void context_detach(struct context *ctx)
 {
-    // a packet that a session took is erased with the session
-    if (mem_contains(ctx->mem, ctx->in))
-	wipe_in(ctx->in);
+    io_sched_drop(ctx->io, ctx);
+
+    for (rb_node_t * t = RB_first(ctx->sessions); t; t = RB_next(t))
+	session_detach(RB_payload(t, tac_session *));
+
+#ifdef WITH_DNS
+    if (ctx->revmap_pending) {
+	tac_realm *r = ctx->realm;
+	while (r && !r->idc)
+	    r = r->parent;
+	if (r)
+	    io_dns_cancel(r->idc, ctx);
+	ctx->revmap_pending = 0;
+    }
+#endif
+    if (ctx->mavis_pending && ctx->mavis_data && ctx->mavis_data->mcx)
+	mavis_cancel(ctx->mavis_data->mcx, ctx);
+    ctx->mavis_pending = 0;
+}
+
+// End the connection now: no event, timer or answer reaches ctx or its sessions again. 0: it was ended before.
+static int context_end(struct context *ctx)
+{
+    if (ctx->ended)
+	return 0;
+    ctx->ended = 1;
+
 #ifdef WITH_SSL
     if (ctx->tls) {
-	update_bio(ctx);
+	update_bio(ctx);	// recv_udp() gives the datagrams of other clients back to spawnd
 	SSL_shutdown(ctx->tls);
 	SSL_free(ctx->tls);
 	ctx->tls = NULL;
@@ -584,13 +573,33 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
 
     log_exec(NULL, ctx, S_connection, io_now.tv_sec);
 
-    io_sched_drop(ctx->io, ctx);
     if (ctx->reset_tcp) {
 	struct linger linger = {.l_onoff = 1 };;
 	setsockopt(ctx->sock, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
     }
     io_close(ctx->io, ctx->sock);
     ctx->sock = -1;
+
+    context_detach(ctx);
+
+#ifdef DTLS_PENDING
+    if (ctx->dtls_pending)
+	dtls_pending_remove(ctx);
+    else
+#endif
+	users_dec();
+    context_lru_remove(ctx);
+    return 1;
+}
+
+// No frame of ctx is on the stack: free_ended() runs from io_sched_exec().
+static void context_free(struct context *ctx)
+{
+    context_detach(ctx);	// what a caller on the stack added after the end
+
+    // a packet that a session took is erased with the session
+    if (mem_contains(ctx->mem, ctx->in))
+	wipe_in(ctx->in);
 
     for (rb_node_t * u, *t = RB_first(ctx->sessions); t; t = u) {
 	u = RB_next(t);
@@ -603,25 +612,6 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
     if (ctx->shellctxcache)
 	RB_tree_delete(ctx->shellctxcache);
 
-#ifdef WITH_DNS
-    if (ctx->revmap_pending) {
-	tac_realm *r = ctx->realm;
-	while (r && !r->idc)
-	    r = r->parent;
-	if (r)
-	    io_dns_cancel(r->idc, ctx);
-    }
-#endif
-    if (ctx->mavis_pending && ctx->mavis_data && ctx->mavis_data->mcx)
-	mavis_cancel(ctx->mavis_data->mcx, ctx);
-
-#ifdef DTLS_PENDING
-    if (ctx->dtls_pending)
-	dtls_pending_remove(ctx);
-    else
-#endif
-	users_dec();
-    context_lru_remove(ctx);
     release_user_profile_cache(ctx);
     mem_destroy(ctx->mem);
 
@@ -632,16 +622,27 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
 	retire_spawnd();
 }
 
-// Drop the connection from the event loop: the caller can still use ctx (tac_read() after a reply).
-void cleanup_later(struct context *ctx)
+static struct context *ctx_ended = NULL;
+
+static void free_ended(void *data __attribute__((unused)), int cur __attribute__((unused)))
 {
-    if (ctx->sock > -1) {
-	io_clr_i(ctx->io, ctx->sock);
-	io_clr_o(ctx->io, ctx->sock);
+    while (ctx_ended) {
+	struct context *ctx = ctx_ended;
+	ctx_ended = ctx->ended_next;
+	context_free(ctx);
     }
-    ctx->dying = 1;
-    io_sched_del(ctx->io, ctx, (void *) cleanup);
-    io_sched_add(ctx->io, ctx, (void *) cleanup, 0, 0);
+    io_sched_drop(common_data.io, &ctx_ended);
+}
+
+// End the connection now, free it from the event loop: the callers on the stack can still read ctx and its sessions.
+void cleanup(struct context *ctx, int cur __attribute__((unused)))
+{
+    if (!context_end(ctx))
+	return;
+    if (!ctx_ended)
+	io_sched_add(common_data.io, &ctx_ended, (void *) free_ended, 0, 0);
+    ctx->ended_next = ctx_ended;
+    ctx_ended = ctx;
 }
 
 // Proxy structs from Willy Tarreau/HAProxy Technologies
@@ -682,7 +683,6 @@ static void cleanup_px(struct context_px *ctx, int cur __attribute__((unused)))
     ctx->sock = -1;
 
     users_dec();
-    context_px_lru_remove(ctx);
     free(ctx);
 
     if (ctx_spawnd && die_when_idle)
@@ -838,7 +838,6 @@ static void read_px(struct context_px *ctx, int cur)
     struct proxy_hdr_v2 *hdr = (struct proxy_hdr_v2 *) tmp;
     union proxy_addr *addr = (union proxy_addr *) &tmp[sizeof(struct proxy_hdr_v2)];
     ssize_t len = Recv(cur, &tmp, sizeof(tmp), MSG_PEEK);
-    ctx->last_io = io_now.tv_sec;
     uint16_t hlen;
     if ((len < (ssize_t) sizeof(struct proxy_hdr_v2))
 	|| ((hdr->ver_cmd >> 4) != 2)
@@ -1200,7 +1199,7 @@ static void dtls_timer_set(struct context *ctx)
 {
     struct timeval tv;
     io_sched_del(ctx->io, ctx, (void *) dtls_timer);
-    // not above another event, e.g. a cleanup() of users_inc(), or the end of a handshake that waits (its client sends again)
+    // not above another event, e.g. the end of a handshake that waits (its client sends again)
     if (ctx->udp && !ctx->dtls_pending
 #ifdef OPENSSL_IS_BORINGSSL
 	&& !ctx->dtls_retransmitted
@@ -2321,6 +2320,7 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 #endif
     if (inject_buf) {
 	ctx->udp = BISTATE_YES;
+	ctx->lru_room_due = (first == DTLS_FIRST_NONE);	// users_add() in udp_accept()
 	ctx->udp_peer = udp_peer;
 	ctx->udp_listener = sd_ext->sd_udp.listener;
 	ctx->inject_buf = inject_buf;
@@ -3593,7 +3593,9 @@ static void udp_accept(int s, struct scm_data_accept_ext *sd_ext, tac_realm *r, 
 		retire_spawnd();
 	    return;
 	}
-    } else
+    } else if (first == DTLS_FIRST_NONE)
+	users_add();		// plain RADIUS: any source address, so rad_read() makes room only for a request that passes its checks
+    else
 	users_inc();
     accept_control_common(s, sd_ext, NULL, b, first);
 }

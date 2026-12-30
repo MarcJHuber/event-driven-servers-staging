@@ -911,6 +911,7 @@ struct context {
 	BISTATE(single_connection_test);	/* single-connection capable, but not telling? */
 	BISTATE(single_connection_did_warn);
 	BISTATE(dying);
+	BISTATE(ended);		/* cleanup() ran: no event source reaches it, only the memory is left */
 	BISTATE(udp_drain);	/* end_plain_udp_contexts(): ends after its replies (reads stopped) or its EAP hold (reads only EAP continuations) */
 	BISTATE(key_fixed);
 	BISTATE(revmap_pending);
@@ -931,6 +932,7 @@ struct context {
 	BISTATE(use_tls_psk);
 	BISTATE(tls_name_check);	/* tls.peer.cert.name.validation of the device of the peer address, before the handshake */
 	BISTATE(tacacs_seen);	/* an earlier packet was TACACS+ */
+	BISTATE(lru_room_due);	/* plain RADIUS over UDP: the first request that passes the checks calls users_make_room() */
 	TRISTATE(tls_autodetect);
     } __attribute__((__packed__));
     enum token mavis_result;
@@ -947,6 +949,7 @@ struct context {
     struct context *lru_next;
     struct context *dtls_pending_prev;	// the handshakes that wait for their cookie, the oldest first
     struct context *dtls_pending_next;
+    struct context *ended_next;	// cleanup(): the next context that free_ended() frees
 };
 
 struct logfile;
@@ -971,7 +974,6 @@ struct context_logfile {
 };
 
 void cleanup(struct context *, int);
-void cleanup_later(struct context *);
 void reject_conn(struct context *ctx, const char *hint, const char *func, int line);
 int tls_min_version(struct context *, tac_realm *);
 int name_selects_host(struct context *, tac_host *, int);
@@ -1112,6 +1114,7 @@ void dtls_cookie_callbacks(SSL_CTX *);
 
 void cleanup_session(tac_session *, int);
 int memcmp_const_time(const void *, const void *, size_t);
+void session_detach(tac_session *);
 void cleanse_string(char *);
 void wipe_in(void *);
 struct log_item *parse_log_format(struct sym *, mem_t *);
@@ -1185,6 +1188,7 @@ void init_host(tac_host *, tac_host *, tac_realm *, int);
 void context_lru_append(struct context *);
 
 void users_dec(void);
+void users_make_room(struct context *);
 
 ssize_t update_bio(struct context *);
 
