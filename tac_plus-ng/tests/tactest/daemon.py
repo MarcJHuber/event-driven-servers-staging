@@ -926,31 +926,42 @@ def listen_addresses(pid):
     raise DaemonError("no way to find the listening sockets of a process on %s" % sys.platform)
 
 
+_libc = ctypes.CDLL(None)
+
+
 def cpu_seconds(pid):
-    """utime + stime of a process (Linux)."""
-    with open("/proc/%d/stat" % pid) as f:
-        fields = f.read().rsplit(")", 1)[1].split()
-    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    """The CPU time in s of process pid, all its threads (also the ones that ended), and of a zombie (Linux).
 
-
-def cpu_ns(pid):
-    """The CPU time of a process in nanoseconds, from /proc/<pid>/schedstat (Linux); cpu_seconds() counts 10 ms ticks."""
-    with open("/proc/%d/schedstat" % pid) as f:
-        return int(f.read().split()[0])
+    It reads the CPU-time clock of the process, which counts in ns. /proc/<pid>/stat counts in clock ticks (10 ms),
+    and /proc/<pid>/schedstat counts only the main thread. ProcessLookupError: pid is gone, or its parent waited for it.
+    """
+    clock = ctypes.c_int()
+    rc = _libc.clock_getcpuclockid(pid, ctypes.byref(clock))
+    if rc == errno.ESRCH:
+        raise ProcessLookupError(rc, os.strerror(rc), pid)
+    if rc:      # for example EPERM in a sandbox: not a process that is gone
+        raise OSError(rc, os.strerror(rc), pid)
+    try:
+        return time.clock_gettime_ns(clock.value) / 1e9
+    except OSError as e:
+        if e.errno != errno.EINVAL:     # the parent waited for pid after clock_getcpuclockid()
+            raise
+        raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH), pid) from e
 
 
 def tree_cpu(d):
-    """{(pid, start time): utime + stime in clock ticks} of the master of d and its descendants, zombies too (Linux)."""
+    """{(pid, start time): CPU time in s} of the master of d and its descendants, zombies too (Linux)."""
     out = {}
     # the master is a child of this process that is not waited for: its PID stays its own
     for pid, start in {d.pid: None, **d.descendants(zombies=True)}.items():
         try:
-            with open("/proc/%d/stat" % pid) as f:
-                fields = f.read().rsplit(")", 1)[1].split()
-        except (FileNotFoundError, ProcessLookupError):
-            continue        # the process exited after descendants() saw it
-        if start is None or int(fields[19]) == start:      # not another process with the PID
-            out[pid, start] = int(fields[11]) + int(fields[12])
+            used = cpu_seconds(pid)
+        except ProcessLookupError:
+            continue
+        stat = proc_stat(pid)   # after the clock: the PID was not used again before the clock was read
+        if stat is None or start is not None and stat[2] != start:
+            continue        # the process exited after descendants() saw it, or another process has the PID
+        out[pid, start] = used
     return out
 
 
@@ -975,7 +986,7 @@ def cpu_bound_connection(d, budget=CPU_BUDGET, timeout=REPLY_TIMEOUT, **kw):
     if not workers.items() <= now.items():
         raise AssertionError("a worker exited: %s, then %s" % (sorted(workers), sorted(now)))
     # limit: a process that exits while the connection is open is not counted
-    used = sum(t - before.get(key, 0) for key, t in after.items()) / os.sysconf("SC_CLK_TCK")
+    used = sum(t - before.get(key, 0) for key, t in after.items())
     if used >= budget:
         raise AssertionError("the daemon and its back-ends used %.2f s of CPU time, the limit is %.1f s" % (used, budget))
 

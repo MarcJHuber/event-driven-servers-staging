@@ -2807,6 +2807,32 @@ for line in sys.stdin.buffer:
 """
 
 
+@unittest.skipUnless(LINUX, "the CPU-time clock of another process")
+class CpuSeconds(unittest.TestCase):
+    BURN = ("import threading, time\n"
+            "def burn(seconds):\n"
+            "    end = time.thread_time() + seconds\n"
+            "    while time.thread_time() < end:\n"
+            "        pass\n"
+            "t = threading.Thread(target=burn, args=(0.2,))\n"
+            "t.start()\n"
+            "t.join()\n"
+            "burn(0.2)\n")
+
+    def test_zombie_counts_the_threads_that_ended(self):
+        """cpu_seconds() of a zombie: its main thread and a thread that ended; after the wait, ProcessLookupError."""
+        p = subprocess.Popen([sys.executable, "-c", self.BURN])
+        deadline = time.monotonic() + 30
+        while proc_stat(p.pid)[0] != "Z":
+            self.assertLess(time.monotonic(), deadline, "the child did not exit")
+            time.sleep(0.01)
+        used = daemon.cpu_seconds(p.pid)
+        p.wait()
+        self.assertGreaterEqual(used, 0.4)
+        with self.assertRaises(ProcessLookupError):
+            daemon.cpu_seconds(p.pid)
+
+
 class CpuBoundConnection(DaemonTestCase):
     CONFIG = None
     POLICY = "\tuser backend = mavis\n\tpap backend = mavis\n\truleset {\n\t\trule { script { permit } }\n\t}\n"
@@ -2820,8 +2846,7 @@ class CpuBoundConnection(DaemonTestCase):
     def test_cpu_time_of_the_back_ends(self):
         """A new process counts from 0; a process that exits counts neither its earlier time nor its time after."""
         d = self.child_work_daemon(1.0, 0.6)
-        # utime and stime are cut to clock ticks apart: 1 s can read as 0.99 s
-        with self.assertRaisesRegex(AssertionError, r"used (0\.9|1\.)\d+ s of CPU time, the limit is 0\.5 s"):
+        with self.assertRaisesRegex(AssertionError, r"used 1\.\d+ s of CPU time, the limit is 0\.5 s"):
             with tactest.cpu_bound_connection(d, budget=0.5) as c:
                 self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
         with self.assertRaisesRegex(AssertionError, r"used 0\.[5-9]\d+ s of CPU time, the limit is 0\.5 s"):
@@ -2832,7 +2857,7 @@ class CpuBoundConnection(DaemonTestCase):
     def test_cpu_time_of_a_zombie(self):
         """A child that exited and that its parent did not wait for yet counts until the parent waits for it."""
         d = self.child_work_daemon(1.0, 0, "zombie")
-        with self.assertRaisesRegex(AssertionError, r"used (0\.9|1\.)\d+ s of CPU time, the limit is 0\.5 s"):
+        with self.assertRaisesRegex(AssertionError, r"used 1\.\d+ s of CPU time, the limit is 0\.5 s"):
             with tactest.cpu_bound_connection(d, budget=0.5) as c:
                 self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
 
@@ -2848,7 +2873,7 @@ class CpuBoundConnection(DaemonTestCase):
                 self.assertEqual(c.pap(user, "tactest").status_name, "PASS")
         master = daemon.cpu_seconds(d.pid)
         self.assertGreaterEqual(master, 0.05)
-        self.assertGreaterEqual(daemon.tree_cpu(d)[d.pid, None] / os.sysconf("SC_CLK_TCK"), master)
+        self.assertGreaterEqual(daemon.tree_cpu(d)[d.pid, None], master)
 
     @unittest.skipUnless(LINUX, "processes are found through /proc")
     def test_exit_of_a_single_process(self):

@@ -71,11 +71,12 @@ def daemon_cpu(d):
     for pid in children(d.pid):
         try:
             used += cpu_seconds(pid)
-        except (FileNotFoundError, ProcessLookupError):
+        except ProcessLookupError:
             pass    # the master waited for it: in its cutime
+    # the CPU time of the children that the master waited for is only in /proc/<pid>/stat
     with open("/proc/%d/stat" % d.pid) as f:
         fields = f.read().rsplit(")", 1)[1].split()
-    return used + sum(int(t) for t in fields[11:15]) / os.sysconf("SC_CLK_TCK")    # utime stime cutime cstime
+    return used + cpu_seconds(d.pid) + sum(int(t) for t in fields[13:15]) / os.sysconf("SC_CLK_TCK")    # cutime cstime
 
 
 def answers(reply, request, secret):
