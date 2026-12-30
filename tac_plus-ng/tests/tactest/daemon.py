@@ -1011,6 +1011,20 @@ def cpu_bound_connection(d, budget=CPU_BUDGET, timeout=REPLY_TIMEOUT, **kw):
             c.close()
 
 
+def stopped_or_gone(pid, starttime):
+    """True if pid is stopped (SIGSTOP), a zombie, gone, or a recycled PID."""
+    st = proc_stat(pid)
+    return st is None or st[2] != starttime or st[0] in ("T", "t", "Z", "X")
+
+
+def _signal(send, target, sig):
+    """send(target, sig) (os.kill or os.killpg); a target that is gone is not an error."""
+    try:
+        send(target, sig)
+    except ProcessLookupError:
+        pass
+
+
 def alive(pid, starttime=None):
     """True unless the process is gone, a zombie, or a recycled PID."""
     st = proc_stat(pid)
@@ -1357,7 +1371,8 @@ class Daemon:
         Every PID ever seen below the master is killed by PID. So is every
         process in the session of a worker seen: a worker calls setsid(), so
         the MAVIS children of a worker that died are found by their session
-        id after they were reparented away from the master.
+        id after they were reparented away from the master. _freeze() stops
+        them all before the kill, so no process forks a child that the kill misses.
         """
         problems = []
         if self.proc is not None and not self.stopped:
@@ -1375,14 +1390,12 @@ class Daemon:
                         problems.append("master %d ignored SIGTERM for %.0f s" % (self.pid, STOP_TIMEOUT))
                     self.proc.kill()
                     self.proc.wait()
-            self._sweep_sessions()
-            for pid, start in self.seen.items():
-                if alive(pid, start):
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except OSError as e:
-                        if e.errno != errno.ESRCH:
-                            raise
+            try:
+                self._freeze()
+            finally:
+                for pid, start in self.seen.items():
+                    if alive(pid, start):
+                        _signal(os.kill, pid, signal.SIGKILL)
             deadline = time.monotonic() + STOP_TIMEOUT
             left = list(self.seen.items())
             while left and time.monotonic() < deadline:
@@ -1396,16 +1409,34 @@ class Daemon:
             self.remove()
         return problems
 
-    def _sweep_sessions(self):
+    def _freeze(self):
+        """SIGSTOP the processes seen and their process groups; add and stop the processes of their sessions and
+        their children, until a look at /proc finds no new process.
+
+        A stopped process cannot fork: after the last look, no process of the daemon starts. A process group gets the
+        signal as a whole, so a child that a member forks in the meantime stops too.
+        """
         if not LINUX:
             return
-        procs = all_processes()
-        # a session leader we saw, unless its PID now belongs to someone else
-        sessions = {pid: start for pid, start in self.seen.items()
-                    if pid != os.getsid(0) and (pid not in procs or procs[pid][2] == start)}
-        for pid, (state, _, start, sid) in procs.items():
-            if sid in sessions and start >= sessions[sid] and state not in ("Z", "X"):
-                self.seen.setdefault(pid, start)
+        own = (os.getpgrp(), os.getsid(0))
+        deadline = time.monotonic() + STOP_TIMEOUT
+        while True:
+            # a session or group leader we saw, unless its PID now belongs to someone else
+            leaders = {pid: start for pid, start in self.seen.items()
+                       if pid not in own and (proc_stat(pid) or (0, 0, start))[2] == start}
+            live = {pid: start for pid, start in self.seen.items() if alive(pid, start)}
+            for pid in leaders:
+                _signal(os.killpg, pid, signal.SIGSTOP)
+            for pid in live:
+                _signal(os.kill, pid, signal.SIGSTOP)
+            while time.monotonic() < deadline and not all(stopped_or_gone(p, s) for p, s in live.items()):
+                select.select([], [], [], 0.01)
+            new = {pid: start for pid, (state, ppid, start, sid) in all_processes().items()
+                   if self.seen.get(pid) != start and state not in ("Z", "X")
+                   and (sid in leaders and start >= leaders[sid] or ppid in live and start >= live[ppid])}
+            self.seen.update(new)
+            if not new or time.monotonic() >= deadline:
+                return
 
     def remove(self):
         """Delete the scratch directory, unless TACTEST_KEEP is set."""

@@ -355,6 +355,35 @@ class Harness(DaemonTestCase):
         survivors = [p for p, s in procs.items() if detect.alive(p, s)]
         self.assertEqual(survivors, [])
 
+    @unittest.skipUnless(LINUX, "process discovery needs /proc")
+    def test_harness_teardown_kills_a_process_that_forks_all_the_time(self):
+        """A MAVIS child starts a chain: each process forks and exits at once. stop() ends the chain.
+
+        A process of the chain lives for one fork, so a look at /proc rarely sees it, and a kill by PID after a look
+        comes too late. Each process adds a byte to a file; the chain ends by itself after 20 s if stop() misses it.
+        """
+        count = self.scratch_file("chain.count", "")
+        script = self.scratch_file("chain.py", textwrap.dedent("""\
+            import os, sys, time
+            end = time.monotonic() + 20
+            if os.fork() == 0:
+                fd = os.open(%r, os.O_WRONLY | os.O_APPEND)
+                while time.monotonic() < end:
+                    os.write(fd, b".")
+                    if os.fork():
+                        os._exit(0)
+                os._exit(0)
+            sys.stdin.buffer.read()
+            """ % count))
+        d = self.start(POLICY + "\tmavis module = external {\n\t\texec = \"%s\" \"%s\" \"%s\"\n"
+                       "\t\tchilds min = 1\n\t\tchilds max = 1\n\t}\n"
+                       % tuple(p.replace("$", "$$") for p in (sys.executable, sys.executable, script)))
+        self.assertTrue(poll(lambda: os.path.getsize(count) > 100, 10), "the chain did not start")
+        self.assertEqual(d.stop(remove=False), [])
+        size = os.path.getsize(count)
+        time.sleep(1)
+        self.assertEqual(os.path.getsize(count), size, "the chain survived stop()")
+
     def test_harness_reload_waits_for_new_generation(self):
         d = self.start()
         d.reload(POLICY.replace("alicepw", "newpw"))
