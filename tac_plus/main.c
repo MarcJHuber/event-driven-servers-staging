@@ -520,7 +520,7 @@ static void accept_control_common(int s, struct scm_data_accept *sd, sockaddr_un
 
     if (getpeername(s, &from.sa, &from_len)) {
 	report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "getpeername: %s", strerror(errno));
-	io_close(common_data.io, s);
+	close(s);		// not registered with the event loop yet
 
 	users_dec();
 	return;

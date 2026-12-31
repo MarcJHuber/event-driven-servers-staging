@@ -51,9 +51,9 @@ import tempfile
 import time
 import unittest
 
-from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, features, needs_loopback_net, needs_syslog, radius, sample,
-                     syslog_outside, tls)
-from tactest.daemon import parse_only, scratch_dir
+from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, features, needs_loopback_net, needs_syslog, needs_udp_diag,
+                     radius, sample, syslog_outside, tls)
+from tactest.daemon import parse_only, scratch_dir, udp_sockets
 from tactest.failing_alloc import FailingAlloc
 from test_mavis import Stub2
 from test_report_escape import Terminal
@@ -2091,6 +2091,68 @@ class EapWorkerRetirement(EapTlsTestCase):
         peer = EapTlsPeer(c, self.ca, "cert-user", cert=self.client_cert)
         peer.handshake()
         self.assert_access_accept_with_mppe_keys(peer)
+
+
+@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+@needs_loopback_net
+@needs_udp_diag
+@needs_crypto
+class EapHoldAfterMayClose(EapTlsTestCase):
+    """"single-connection may-close = yes" ended a UDP context after its replies also while an EAP hold kept it open.
+
+    cleanup_session() marked the context to end when a reply waited for the socket. An EAP conversation that started
+    on the context before that reply went out set the hold, but tac_write() ended the context after the replies, and
+    the next EAP message found no state. The hook keeps both replies in the queue of the worker until the worker has
+    read the EAP message.
+    """
+
+    CONFIG = None
+
+    def test_conversation_goes_on(self):
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        server = self.server_certificate()
+        policy = eap_policy(users=EAP_USERS, device="\t\tsingle-connection may-close = yes\n")
+        d = hook.start_daemon(policy % (server[0], server[1], self.ca.cert), udp=True)
+        c = self.radius("radsecret", daemon=d)
+        peer = EapTlsPeer(c, self.ca, "cert-user", cert=self.client_cert)
+        hook.arm("full-write-udp")
+        pap = radius.Packet(radius.ACCESS_REQUEST, identifier=1)
+        pap.attributes = [(radius.USER_NAME, b"nobody"),
+                          (radius.USER_PASSWORD, radius.encrypt_password("x", c.secret, pap.authenticator))]
+        c.send_raw(pap.encode(c.secret, message_authenticator=True))
+        deadline = time.monotonic() + 5
+        while not os.path.exists(hook.path("full-written-udp")):
+            self.assertLess(time.monotonic(), deadline, "no reply to the PAP request")
+            time.sleep(0.02)
+        identity = radius.Packet(radius.ACCESS_REQUEST, identifier=2, attributes=[
+            (radius.USER_NAME, b"cert-user"),
+            *radius.eap_attributes(radius.eap_packet(radius.EAP_RESPONSE, 1, radius.EAP_TYPE_IDENTITY, b"cert-user"))])
+        c.send_raw(identity.encode(c.secret, message_authenticator=True))
+        local = c.sock.getsockname()
+
+        def context_queues():
+            """The receive queues of the connected sockets of the worker for this client: one while the context lives."""
+            return [queue for remote, queue in udp_sockets(d.address, d.udp_port) if remote and remote[1] == local[1]]
+
+        deadline = time.monotonic() + 5
+        while any(context_queues()):
+            self.assertLess(time.monotonic(), deadline, "the worker does not read the EAP message")
+            time.sleep(0.02)
+        time.sleep(0.2)     # the worker answers the EAP message in the same call as its read
+        os.unlink(hook.path("full-write-udp"))
+        got = {}
+        for _ in range(2):
+            reply = radius.Packet.decode(c.recv_raw())
+            got[reply.identifier] = reply
+        self.assertEqual(got[1].code_name, "Access-Reject")
+        time.sleep(0.2)     # tac_write() ends the context, if it does, right after the last reply
+        self.assertEqual(context_queues(), [0], "the context of the EAP conversation ended")
+        peer.state = (got[2].get(radius.STATE) or [None])[0]
+        peer.expect_start(got[2])
+        ack_identifier = peer.handshake_after_start()
+        reply = peer.send_eap(radius.eap_tls_ack(ack_identifier))
+        peer.expect_success(reply, ack_identifier)
 
 
 @unittest.skipUnless(LINUX, "workers through /proc")
