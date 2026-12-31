@@ -275,7 +275,7 @@ int dtls12_listener(u_int versions)
 // only the SSL object that sent the HelloRetryRequest can go on (RFC 9147 5.1). Else a first ClientHello of DTLS 1.2
 // gets a HelloVerifyRequest (RFC 6347 4.2.1). The first fragment of the first ClientHello (no cookie) can offer
 // DTLS 1.3 after its end: it also waits for its cookie, and OpenSSL puts the fragments together. A listener without
-// DTLS 1.3 sends the HelloVerifyRequest for it. A datagram that waits has only ClientHello records (dtls_hello_only()).
+// DTLS 1.3 sends the HelloVerifyRequest for it. A datagram with other records (dtls_hello_only()) does not wait.
 // hello and parsed are the result of dtls_hello_parse().
 enum dtls_hello_next dtls_hello_classify(const u_char *data, size_t len, u_int versions,
 					 int (*cookie_valid)(void *arg, const u_char *cookie, size_t len),
@@ -297,9 +297,7 @@ enum dtls_hello_next dtls_hello_classify(const u_char *data, size_t len, u_int v
     for (u_int v = versions; v; v >>= 8)
 	listener13 |= (v & 0xff) == (DTLS1_3_VERSION & 0xff);
     if (listener13 && (hello->dtls13 || *parsed == 2) && !hello->msg_seq) {	// a second ClientHello needs the SSL object of its HelloRetryRequest
-	if (!dtls_hello_only(data, len))	// the SSL object would read each record of the datagram
-	    return DTLS_HELLO_NONE;
-	if (can_wait(arg, dtls12 && listener12))
+	if (dtls_hello_only(data, len) && can_wait(arg, dtls12 && listener12))	// the SSL object reads each record of the datagram
 	    return DTLS_HELLO_PENDING;
 	if (*parsed == 2)
 	    return DTLS_HELLO_NONE;

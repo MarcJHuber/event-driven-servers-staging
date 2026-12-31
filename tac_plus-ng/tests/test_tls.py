@@ -2955,7 +2955,8 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
 
     @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
     def test_hello_with_later_records_gets_nothing(self):
-        """A first ClientHello with other records in its datagram gets no HelloRetryRequest, and nothing stays."""
+        """A first ClientHello of DTLS 1.3 only with other records in its datagram does not wait: it gets no
+        HelloRetryRequest, and nothing stays."""
         hello = self.hello13()
         datagram = hello + later_messages(int.from_bytes(hello[5:11], "big") + 1, 1400 - len(hello))[0]
         before = self.daemon.users()
@@ -3043,12 +3044,12 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
     def test_later_messages_before_the_cookie_take_no_memory(self):
         """Before the cookie, OpenSSL gets only the records of a ClientHello.
 
-        OpenSSL keeps a buffer for each later handshake message of which a fragment comes (up to 10 messages of up to
-        100 KB each). These fragments made 8 handshakes that wait grow by about 8 MB.
+        OpenSSL keeps a buffer for each later handshake message of which a fragment comes (up to 10 messages). These
+        fragments of 16 KB messages made 16 handshakes that wait grow by about 2.5 MB.
         """
         d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP)
         hello, socks = self.hello13(), []
-        for _ in range(8):
+        for _ in range(16):
             socks.append(self.client(d))
             seq = self.hello_retry_request(socks[-1], hello)
         workers = d.workers()
@@ -4101,9 +4102,10 @@ def dtls_fragment(msg_type, msg_seq, msg_len, offset, data):
 
 
 def later_messages(seq, size=1400):
-    """Datagrams of up to size bytes with one-byte fragments of 10 Certificate messages of 100000 bytes (message
-    sequence 2 to 11), one fragment for each page of each message, in records from record sequence number seq up."""
-    fragments = [dtls_fragment(11, m, 100000, off, b"\0") for m in range(2, 12) for off in range(0, 100000, 4096)]
+    """Datagrams of up to size bytes with one-byte fragments of 10 Certificate messages of 16384 bytes (message
+    sequence 2 to 11, not above the limit before the cookie), one fragment for each page of each message, in records
+    from record sequence number seq up."""
+    fragments = [dtls_fragment(11, m, 16384, off, b"\0") for m in range(2, 12) for off in range(0, 16384, 4096)]
     records = [dtls_record(22, f, seq + i) for i, f in enumerate(fragments)]
     out = [b""]
     for r in records:

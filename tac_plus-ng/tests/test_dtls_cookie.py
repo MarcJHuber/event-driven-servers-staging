@@ -302,10 +302,17 @@ class HelloClassify(unittest.TestCase):
         self.assertEqual(self.classify(data, self.V12, valid=True), (self.COOKIE, [], 1))
         self.assertEqual(self.classify(data, self.V13, valid=True), (self.NO_HVR, [], 0), "no cookie check for DTLS 1.2 on a DTLS 1.3 listener")
 
-    def test_hello_with_later_records_gets_nothing(self):
+    def test_hello_with_later_records_does_not_wait(self):
+        """As a ClientHello that cannot wait: the HelloVerifyRequest if it offers DTLS 1.2 too, else nothing."""
         self.needs_dtls13()
-        data = client_hello() + record(fragment(11, bytes(8), 8, 0, msg_seq=2))
-        self.assertEqual(self.classify(data, self.V12_13, wait=1)[:2], (self.NONE, []))
+        later = record(fragment(11, bytes(8), 8, 0, msg_seq=2))
+        for name, data, versions, result in (
+                ("DTLS 1.2 and 1.3", client_hello() + later, self.V12_13, self.HVR),
+                ("DTLS 1.3 only", client_hello(versions=(0xfefc,)) + later, self.V12_13, self.NO_HVR),
+                ("DTLS 1.3 listener", client_hello() + later, self.V13, self.NO_HVR),
+                ("first fragment", client_hello(cut=40) + later, self.V12_13, self.NONE)):
+            with self.subTest(name):
+                self.assertEqual(self.classify(data, versions, wait=1)[:2], (result, []))
 
     def test_later_fragment_or_cookie_in_a_fragment_gets_nothing(self):
         for name, data in (("message sequence 1", client_hello(cut=40, msg_seq=1)),
