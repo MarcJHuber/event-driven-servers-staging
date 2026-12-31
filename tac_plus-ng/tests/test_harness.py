@@ -2227,6 +2227,50 @@ class ScratchPathCharacters(DaemonTestCase):
         self.assertEqual(os.listdir(cwd), [])
 
 
+class FailedReadiness(DaemonTestCase):
+    """A readiness check of start() fails after spawnd has a child: stop() still ends that child."""
+
+    CONFIG = None
+
+    def _start_with_detached_child(self, listening, error):
+        tmp = daemon.scratch_dir("failed-readiness")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        pidfile = os.path.join(tmp, "child.pid")
+
+        def fork_child():   # in spawnd before its execve(): the child stays in a session of its own when spawnd dies
+            pid = os.fork()
+            if pid == 0:
+                os.setsid()
+                os.execvp("sleep", ["sleep", "300"])
+            with open(pidfile, "w") as f:
+                f.write(str(pid))
+
+        class Probe(daemon.Daemon):
+            def _listening(self):
+                return listening()
+
+        d = Probe(POLICY, name="failed-readiness", preexec_fn=fork_child)
+        self.addCleanup(d.stop)
+        with self.assertRaisesRegex(daemon.DaemonError, error):
+            d.start()
+        child = int(open(pidfile).read())
+        start = daemon.proc_stat(child)[2]
+        self.addCleanup(lambda: daemon.alive(child, start) and os.kill(child, signal.SIGKILL))
+        self.assertEqual(d.stop(remove=False), [])
+        self.assertFalse(daemon.alive(child, start), "a child of spawnd outlived stop() after a failed start()")
+
+    def test_error_of_a_readiness_check(self):
+        """A readiness check raises."""
+        def listening():
+            raise daemon.DaemonError("probe: the readiness check fails")
+        self._start_with_detached_child(listening, "probe: the readiness check fails")
+
+    def test_readiness_timeout(self):
+        """spawnd does not get ready within READY_TIMEOUT."""
+        with mock.patch.object(daemon, "READY_TIMEOUT", 1.0):
+            self._start_with_detached_child(lambda: False, "did not accept connections")
+
+
 # argv: script, "opened" marker, "release" FIFO, python, directory of mavis.py; only shell builtins, so no
 # process of the wrapper dies during the test
 SLOW_START = """\

@@ -1332,8 +1332,11 @@ class Daemon:
             return self._wait_ready_loop()
         except BaseException:   # also an error of a readiness check: no daemon may stay after a failed start()
             if self.proc.poll() is None:
-                self.proc.kill()
-                self.proc.wait()
+                try:
+                    self.snapshot()     # before the reap: stop() finds the descendants only in seen
+                finally:
+                    self.proc.kill()
+                    self.proc.wait()
             raise
 
     def _wait_ready_loop(self):
@@ -1354,8 +1357,6 @@ class Daemon:
                 self.snapshot()
                 return None
             select.select([], [], [], 0.02)
-        self.proc.kill()
-        self.proc.wait()
         raise DaemonError("%s did not accept connections within %.0f s\n%s"
                           % (self.program, READY_TIMEOUT, self.stderr_tail()))
 
