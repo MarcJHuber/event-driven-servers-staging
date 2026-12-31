@@ -592,6 +592,26 @@ class ChildThatClosedStdout(Lifecycle):
         self.check("external-mt", "mt", "")
 
 
+@unittest.skipUnless(has_pidfd(), "pidfd_open(2) and waitid(P_PIDFD) are Linux 5.4 calls")
+class ChildPidfd(unittest.TestCase):
+    """mavis_child_pidfd() gives a pidfd only of a child of the caller that runs. The worker ignores SIGCHLD, so the
+    pid of a child that ended at once can belong to another process before the call."""
+
+    def test_only_a_child(self):
+        try:
+            lib = ctypes.CDLL(os.path.join(prefix(), "lib", "libmavis.so"))
+        except OSError as e:
+            raise unittest.SkipTest("a sanitizer build loads only after its runtime: %s" % e) from None
+        p = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        fd = lib.mavis_child_pidfd(p.pid)
+        self.assertGreater(fd, -1)
+        os.close(fd)
+        # a process that runs, but is not a child
+        self.assertEqual(lib.mavis_child_pidfd(os.getppid()), -1)
+
+
 def io_child_list(pid):
     """The pids in the child list of misc/io_child.c in process pid, read from its memory (Linux)."""
     lib = os.path.realpath(os.path.join(prefix(), "lib", "libmavis.so"))

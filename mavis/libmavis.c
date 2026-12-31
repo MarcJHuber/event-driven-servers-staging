@@ -1385,6 +1385,12 @@ struct mavis_retired {
 
 void mavis_child_retire(int pidfd, struct mavis_retired **list)
 {
+    if (pidfd > -1) {
+	struct mavis_retired *r = Xcalloc(1, sizeof(struct mavis_retired));
+	r->pidfd = pidfd;
+	r->next = *list;
+	*list = r;
+    }
     // a pidfd is readable when its child ended
     for (struct mavis_retired ** r = list; *r;) {
 	struct pollfd p = {.fd = (*r)->pidfd,.events = POLLIN };
@@ -1396,12 +1402,6 @@ void mavis_child_retire(int pidfd, struct mavis_retired **list)
 	    close(t->pidfd);
 	    free(t);
 	}
-    }
-    if (pidfd > -1) {
-	struct mavis_retired *r = Xcalloc(1, sizeof(struct mavis_retired));
-	r->pidfd = pidfd;
-	r->next = *list;
-	*list = r;
     }
 }
 

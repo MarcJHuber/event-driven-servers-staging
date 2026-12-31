@@ -654,8 +654,8 @@ void mavis_stderr_drain(struct mavis_stderr **list);
 
 // A pidfd of a back-end child (Linux), opened at once after fork(); -1 without pidfds or when the child ended.
 int mavis_child_pidfd(pid_t);
-// A child that the module no longer uses can still run (it closed stdout). The list keeps its pidfd (if > -1) and
-// closes the pidfds of the children in it that ended.
+// A child that the module no longer uses can still run (it closed stdout). The list keeps its pidfd (if > -1), and
+// closes the pidfds of the children in it that ended, this one too.
 struct mavis_retired;
 void mavis_child_retire(int pidfd, struct mavis_retired **list);
 // Sends SIGTERM to each child of the list that still runs, and closes the pidfds.
