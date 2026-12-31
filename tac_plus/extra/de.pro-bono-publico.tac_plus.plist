@@ -24,6 +24,10 @@
 
    The Core resource limits are 0, because core files can hold keys and
    passwords. For "coredump directory", set higher limits.
+
+   launchd has no capability sets. To start the daemon without root, add the
+   keys UserName and GroupName (see "Running with fewer privileges" in the
+   tac_plus-ng manual).
 -->
 <dict>
     <key>Label</key>
