@@ -7,7 +7,8 @@ import unittest
 
 from tactest import DaemonTestCase
 from test_ldapmavis import (BASE, LDAP_PERL, LDAPMAVIS, MODULE, READER, SLAPD, Relay, Slapd, accept_thread, ber,
-                            ber_split, perl_exec, perl_ldap, setenv, shut, slapd_arg, stop_listener)
+                            ber_split, fail_on_thread_exceptions, perl_exec, perl_ldap, setenv, shut, slapd_arg,
+                            stop_listener)
 
 READER_ENV = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw"}
 
@@ -114,6 +115,10 @@ userPassword: wespw
 
 class OuMappingTests:
     """The tests for both back-ends; a subclass sets module(url) to its "mavis module" block."""
+
+    def setUp(self):
+        super().setUp()
+        fail_on_thread_exceptions(self)
 
     def start(self, url, groups, condition):
         """The daemon with the back-end on url; groups: the names of the groups, condition: the rule that permits."""

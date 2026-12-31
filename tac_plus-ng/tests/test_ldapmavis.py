@@ -36,6 +36,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import types
 import unittest
 import unittest.mock
@@ -691,6 +692,29 @@ class Relay:
                 raise AssertionError("a relay thread did not end after shutdown()")
 
 
+def fail_on_thread_exceptions(case):
+    """An exception in a thread (a relay, a proxy, a peer) fails test case. Call it in setUp(): the check is the last
+    cleanup, after the daemons and servers of the test stopped. It waits for the relay and peer connection threads that
+    the test started: such a thread often fails at the end of its connection."""
+    errors, before = [], set(threading.enumerate())
+    hook = threading.excepthook
+    threading.excepthook = lambda args: errors.append(f"thread {args.thread.name if args.thread else '?'}: "
+                                                      + "".join(traceback.format_exception(args.exc_value)))
+
+    def check():
+        try:
+            for t in set(threading.enumerate()) - before:
+                if t.name in ("relay", "peer"):
+                    t.join(10)
+                    if t.is_alive():
+                        errors.append(f"a {t.name} thread did not end after the test")
+        finally:
+            threading.excepthook = hook
+        if errors:
+            case.fail("exceptions in the threads of the test:\n" + "\n".join(errors))
+    case.addCleanup(check)
+
+
 class Timeval(ctypes.Structure):
     _fields_ = (("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_long))
 
@@ -998,11 +1022,11 @@ class StartTlsPeer:
                 conn, _ = self.sock.accept()
             except OSError:
                 return
-            threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
+            threading.Thread(target=self.serve, args=(conn,), name="peer", daemon=True).start()
 
     def serve(self, conn):
         data, failed = b"", False
-        with conn:
+        with conn, contextlib.suppress(OSError):    # the client closed or reset: end quietly, as Relay.run()
             while True:
                 size = 5 + int.from_bytes(data[3:5], "big") if len(data) >= 5 else None
                 if data[:1] in (b"\x15", b"\x16") and size and len(data) >= size:
@@ -1017,10 +1041,7 @@ class StartTlsPeer:
                     data = b""
                 element = ber_split(data) if data[:1] == b"\x30" else None
                 if element is None:
-                    try:
-                        chunk = conn.recv(65536)
-                    except OSError:
-                        return
+                    chunk = conn.recv(65536)
                     if not chunk:
                         return
                     data += chunk
@@ -1076,7 +1097,7 @@ class DropPeer:
                 conn, _ = self.sock.accept()
             except OSError:
                 return
-            threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
+            threading.Thread(target=self.serve, args=(conn,), name="peer", daemon=True).start()
 
     def serve(self, conn):
         data, over_tls = b"", False
@@ -1166,18 +1187,15 @@ class AdPeer:
             if self.down:
                 conn.close()
             else:
-                threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
+                threading.Thread(target=self.serve, args=(conn,), name="peer", daemon=True).start()
 
     def serve(self, conn):
         data = b""
-        with conn:
+        with conn, contextlib.suppress(OSError):    # the client closed or reset: end quietly, as Relay.run()
             while True:
                 element = ber_split(data)
                 if element is None:
-                    try:
-                        chunk = conn.recv(65536)
-                    except OSError:
-                        return
+                    chunk = conn.recv(65536)
                     if not chunk:
                         return
                     data += chunk
@@ -1705,6 +1723,10 @@ class LdapHarness:
     FIXED_CHILDS = ""
     # with a file name, the back-end writes its stderr there (see perl_exec())
     stderr_log = None
+
+    def setUp(self):
+        super().setUp()
+        fail_on_thread_exceptions(self)
 
     @contextlib.contextmanager
     def slapd_cpu(self, slapd, budget=SLAPD_CPU):
@@ -4242,6 +4264,9 @@ class SlapdStart(unittest.TestCase):
 
 
 class ListenerStop(unittest.TestCase):
+    def setUp(self):
+        fail_on_thread_exceptions(self)
+
     def test_accept_thread_ends_before_the_listener_closes(self):
         """stop() of a peer or proxy closes its listening socket only after its accept() thread ended. Else that thread
         can accept on a new listener with the same descriptor number, and serve its connections as the old peer."""
@@ -4283,13 +4308,7 @@ class ProxyConnectionEnd(unittest.TestCase):
     """
 
     def setUp(self):
-        """An exception in a thread of a proxy fails the test (tearDown())."""
-        self.errors = []
-        hook, threading.excepthook = threading.excepthook, lambda args: self.errors.append(args.exc_value)
-        self.addCleanup(setattr, threading, "excepthook", hook)
-
-    def tearDown(self):
-        self.assertEqual(self.errors, [], "exceptions in the threads of the proxies")
+        fail_on_thread_exceptions(self)
 
     def upstream(self, keep):
         """A server on a free port of 127.0.0.1 that closes each connection at once, or with keep holds it in self.held;
