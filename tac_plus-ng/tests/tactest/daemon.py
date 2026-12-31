@@ -271,6 +271,13 @@ def sanitizers(name):
 
 def scratch_dir(name):
     base = os.environ.get("TACTEST_WORKDIR")
+    top = os.path.abspath(base or tempfile.gettempdir())
+    path = os.path.join(top, name)
+    # string.Template reads "$" in the test bodies that hold scratch paths; config.BASE puts $tmp into configuration
+    # strings without escapes, so the directory of all scratch paths must not have a '"' or a "\\"
+    if "$" in path or any(c in top for c in '"\\'):
+        raise DaemonError('a scratch directory path must not contain "$", and its directory no \'"\' or "\\": %s'
+                          % path)
     if base:
         os.makedirs(base, exist_ok=True)
     return tempfile.mkdtemp(prefix="tactest-%s-" % name, dir=base or None)

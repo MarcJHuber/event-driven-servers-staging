@@ -39,7 +39,9 @@ string.Template placeholders:
   $body       the policy, written by the test itself
 
 A literal "$" in a test body must be written as "$$". Paths built from
-$tmp are quoted, so a scratch directory may contain spaces.
+$tmp are quoted, so a scratch directory may contain spaces. scratch_dir()
+refuses "$" (a test body can hold a scratch path) and the '"' and "\\" of
+a configuration string.
 
 "mavis cache timeout = 0" because the daemon otherwise caches MAVIS answers
 for 120 seconds, hiding any change of the stub scenario within a test.

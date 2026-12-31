@@ -37,7 +37,7 @@ test ends.
 
 Environment:
   TACTEST_PREFIX   install prefix of the daemon under test
-  TACTEST_WORKDIR  where scratch directories go (default: system temp)
+  TACTEST_WORKDIR  where scratch directories go (default: system temp); no "$", '"' or "\\" in it
   TACTEST_KEEP     keep scratch directories even if the tests pass
   TACTEST_DEBUG    debug mask, passed as "-d <mask> -D"
 """

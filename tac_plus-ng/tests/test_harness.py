@@ -2182,6 +2182,28 @@ class ScratchPathCharacters(DaemonTestCase):
         self.assertIn("[x]", d.tmp)
         self.assertEqual([p.splitlines()[0] for p in sanitizer], ["sanitizer report ubsan.4242:"])
 
+    def test_template_and_string_characters_are_refused(self):
+        """A "$", '"' or "\\" in TACTEST_WORKDIR, or a "$" in the name: scratch_dir() fails before it makes a directory.
+        A name may have the others: the tests that take such a path escape it."""
+        base = daemon.scratch_dir("refused")
+        self.addCleanup(shutil.rmtree, base)
+        cases = [(workdir, "probe") for c in '$"\\' for workdir in (os.path.join(base, "work" + c), "work" + c)]
+        for workdir, name in cases + [(base, "probe$x")]:
+            with self.subTest(workdir=workdir, name=name), mock.patch.dict(os.environ, TACTEST_WORKDIR=workdir), \
+                    self.assertRaisesRegex(daemon.DaemonError, "must not contain"):
+                daemon.scratch_dir(name)
+            self.assertEqual(os.listdir(base), [])
+        with mock.patch.dict(os.environ, TACTEST_WORKDIR=base):
+            os.rmdir(daemon.scratch_dir('probe"\\x'))     # a name may have them
+        # a relative TACTEST_WORKDIR in a current directory with a "$"
+        cwd = os.path.join(base, "cwd$x")
+        os.mkdir(cwd)
+        proc = subprocess.run([sys.executable, "-c", "from tactest import daemon; daemon.scratch_dir('probe')"],
+                              cwd=cwd, env=dict(os.environ, TACTEST_WORKDIR="work", PYTHONPATH=os.path.dirname(os.path.abspath(__file__))),
+                              capture_output=True, text=True, timeout=30, check=False)
+        self.assertIn("must not contain", proc.stderr)
+        self.assertEqual(os.listdir(cwd), [])
+
 
 # argv: script, "opened" marker, "release" FIFO, python, directory of mavis.py; only shell builtins, so no
 # process of the wrapper dies during the test
