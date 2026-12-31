@@ -4,6 +4,7 @@ Each back-end is a real Python program that the worker starts. It writes its pid
 """
 
 import ctypes
+import functools
 import os
 import re
 import shutil
@@ -11,6 +12,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 
@@ -20,6 +22,7 @@ from test_mavis import BACKEND, CONNECTION_LOG, PERMIT
 from test_core_files import ptrace_scope
 from test_mavis_backend_fds import HAS_MT
 from test_mavis_wire import wait_read
+from test_radius_udp_queue import c_compiler
 
 # the start of each back-end: writes its pid to <argv[1]>/pid.<pid>; nth: the number of this child (1, 2, ...)
 START = r"""
@@ -559,10 +562,21 @@ def wait_gone(test, pids, what, timeout=10):
         time.sleep(0.02)
 
 
+@functools.lru_cache(maxsize=None)
+def headers_have_pidfd_open():
+    """SYS_pidfd_open in the headers of the C compiler: libmavis and tactest/pidfd_hook.c call pidfd_open() only then."""
+    cc = c_compiler()
+    if not cc:
+        return True
+    out = subprocess.run([cc, "-dM", "-E", "-include", "sys/syscall.h", "-x", "c", os.devnull], stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, check=True, text=True, timeout=60).stdout
+    return "SYS_pidfd_open" in out
+
+
 def has_pidfd():
-    """pidfd_open(2): Linux 5.3."""
+    """pidfd_open(2): Linux 5.3, and SYS_pidfd_open in the headers of the build."""
     release = re.match(r"(\d+)\.(\d+)", os.uname().release)
-    return LINUX and bool(release) and tuple(map(int, release.groups())) >= (5, 3)
+    return LINUX and bool(release) and tuple(map(int, release.groups())) >= (5, 3) and headers_have_pidfd_open()
 
 
 @unittest.skipUnless(has_pidfd(), "the module ends a child that it no longer uses through a Linux pidfd here")
@@ -592,31 +606,45 @@ class ChildThatClosedStdout(Lifecycle):
         self.check("external-mt", "mt", "")
 
 
-class WithoutPidfd:
-    """pidfd_open(2) fails with ENOSYS, as on a system without pidfds, or with the errno in PIDFD_ERRNO."""
+PIDFD_HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest", "pidfd_hook.c")
 
-    PIDFD_ERRNO = ""
-    hook = None
-    in_hook = False
+
+class WithoutPidfd:
+    """tactest/pidfd_hook.c (LD_PRELOAD): pidfd_open(2) fails with ENOSYS, as on a system without pidfds, or with the
+    errno in PIDFD_ERRNO."""
+
+    PIDFD_ERRNO = "ENOSYS"
+
+    def setUp(self):
+        # before NoSignalToAnEndedChild enters its namespace: a skip there fails the test outside it
+        if not c_compiler():
+            self.skipTest("no C compiler for the LD_PRELOAD hook")
+        super().setUp()
 
     def start_daemon(self, *args, **kw):
-        # SpawndHook.start_daemon() calls this method again, with LD_PRELOAD set
-        if self.in_hook:
-            return super().start_daemon(*args, **kw)
-        from test_radius_udp_queue import SpawndHook
-        self.hook = SpawndHook(self)
-        with open(self.hook.path("fail-pidfd"), "w") as f:
-            f.write(self.PIDFD_ERRNO)
-        self.in_hook = True
+        work = tempfile.mkdtemp(prefix="tactest-pidfd-hook-")
+        self.addCleanup(shutil.rmtree, work, True)
+        lib = os.path.join(work, "pidfd_hook.so")
+        subprocess.run([c_compiler(), "-shared", "-fPIC", "-o", lib, PIDFD_HOOK, "-ldl"], check=True, timeout=120,
+                       stdin=subprocess.DEVNULL, capture_output=True)
+        self.pidfd_log = os.path.join(work, "failed")
+        env = {"LD_PRELOAD": lib, "FAIL_PIDFD_ERRNO": self.PIDFD_ERRNO, "FAIL_PIDFD_LOG": self.pidfd_log,
+               # a gcc build: the hook comes before libasan
+               "ASAN_OPTIONS": ":".join(filter(None, (os.environ.get("ASAN_OPTIONS"), "verify_asan_link_order=0")))}
+        saved = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
         try:
-            return self.hook.start_daemon(*args, **kw)
+            return super().start_daemon(*args, **kw)
         finally:
-            self.in_hook = False
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k)
+                else:
+                    os.environ[k] = v
 
     def assert_no_pidfd(self):
-        # without SYS_pidfd_open in the headers, libmavis and the hook have no pidfd_open()
-        if hasattr(ctypes.CDLL(self.hook.lib), "tactest_hook_pidfd_open"):
-            self.assertTrue(os.path.exists(self.hook.path("pidfd-failed")), "the module opened a pidfd")
+        if headers_have_pidfd_open():
+            self.assertTrue(os.path.exists(self.pidfd_log), "the module opened a pidfd")
 
 
 @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
@@ -651,7 +679,7 @@ class Retired(ctypes.Structure):
 Retired._fields_ = [("next", ctypes.POINTER(Retired)), ("pid", ctypes.c_int), ("pidfd", ctypes.c_int)]
 
 
-@unittest.skipUnless(has_pidfd(), "pidfd_open(2) is a Linux 5.3 call")
+@unittest.skipUnless(has_pidfd(), "pidfd_open(2) is a Linux 5.3 call, and needs SYS_pidfd_open in the headers")
 @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
 @unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers("lib/libmavis.so"),
                  "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; the daemon tests use it")
@@ -747,6 +775,24 @@ class ChildPidfd(unittest.TestCase):
         self.assertGreater(retired.contents.pidfd, -1)
         self.assertFalse(retired.contents.next, "the list has the pid twice")
         self.lib.mavis_child_retired_end(ctypes.cast(ctypes.byref(retired), ctypes.POINTER(ctypes.c_void_p)))
+
+    def test_late_retire(self):
+        """A child that ended and retires after a child that runs got its pid leaves the entry of that child."""
+        retired = ctypes.POINTER(Retired)()
+        ref = ctypes.cast(ctypes.byref(retired), ctypes.POINTER(ctypes.c_void_p))
+        runs, ended = self.child(), self.child()
+        fd = self.lib.mavis_child_pidfd(ended.pid)
+        ended.kill()
+        ended.wait()
+        self.lib.mavis_child_retire(runs.pid, NO_PIDFD, ref)
+        # the ended child, with a pidfd and without one, as if runs had its pid now
+        self.lib.mavis_child_retire(runs.pid, fd, ref)
+        self.lib.mavis_child_retire(runs.pid, -1, ref)
+        self.assertTrue(retired, "the list dropped the child that runs")
+        self.assertEqual((retired.contents.pid, retired.contents.pidfd), (runs.pid, NO_PIDFD))
+        self.assertFalse(retired.contents.next)
+        self.lib.mavis_child_retired_end(ref)
+        self.assertEqual(runs.wait(10), -signal.SIGTERM)
 
 
 def io_child_list(pid):
