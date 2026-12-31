@@ -123,6 +123,7 @@ static void parse_server(struct sym *sym, int skip)
     parse(sym, S_openbra);
     char *d_port = NULL;
     char *d_addr = NULL;
+    int s_port = 0;
     while (1) {
 	switch (sym->code) {
 	case S_eof:
@@ -139,6 +140,8 @@ static void parse_server(struct sym *sym, int skip)
 	    strcat(d_addr, d_port);
 	    if (conn_set_peer(conn, d_addr))
 		parse_error(sym, "Destination %s not parsable\n", d_addr);
+	    if (s_port && su_set_port(&conn->su_local, (uint16_t) s_port))
+		parse_error(sym, "Source port needs a source address\n");
 	    return;
 	case S_protocol:
 	    sym_get(sym);
@@ -189,11 +192,24 @@ static void parse_server(struct sym *sym, int skip)
 	    continue;
 	case S_source:
 	    sym_get(sym);
-	    parse(sym, S_address);
-	    parse(sym, S_equal);
-	    if (!skip && conn_set_local(conn, sym->buf))
-		parse_error(sym, "Source address %s not parseable\n", sym->buf);
-	    sym_get(sym);
+	    switch (sym->code) {
+	    case S_address:
+		sym_get(sym);
+		parse(sym, S_equal);
+		if (!skip && conn_set_local(conn, sym->buf))
+		    parse_error(sym, "Source address %s not parseable\n", sym->buf);
+		sym_get(sym);
+		continue;
+	    case S_port:
+		sym_get(sym);
+		parse(sym, S_equal);
+		s_port = parse_int(sym);
+		if (s_port < 1 || s_port > 65535)
+		    parse_error(sym, "Source port %d is not in the range 1 to 65535\n", s_port);
+		continue;
+	    default:
+		parse_error_expect(sym, S_address, S_port, S_unknown);
+	    }
 	    continue;
 	case S_tls:
 	    sym_get(sym);

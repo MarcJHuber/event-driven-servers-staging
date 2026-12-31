@@ -33,7 +33,7 @@ from tactest import (
     tactester,
     tls,
 )
-from tactest.daemon import binary, sanitizer_env
+from tactest.daemon import binary, free_udp_port, sanitizer_env
 from test_tls import PSK as TLS_PSK
 from test_tls import RADIUS_DEVICES, RADSEC, TLS_REALM, TlsTestCase, policy
 
@@ -87,9 +87,11 @@ id = tactester {
 
 def run_tactester(test, tmp, address, port, *args, client=CLIENT, server="radius.udp", returncode=0, mask=True):
     """tactester as client of address:port, by default RADIUS/UDP: its output lines; mask: without the value of the
-    Message-Authenticator."""
+    Message-Authenticator. @SOURCE_PORT@ in client: a UDP port of the test, not one of the ephemeral range."""
     cfg = os.path.join(tmp, "tactester.cfg")
     text = client
+    if "@SOURCE_PORT@" in text:
+        text = text.replace("@SOURCE_PORT@", str(free_udp_port(address)))
     for key, value in (("@DICTIONARY@", DICTIONARY), ("@ADDRESS@", address), ("@PORT@", str(port)),
                        ("@NAS@", NAS), ("@SECRET@", SECRET)):
         text = text.replace(key, value)
@@ -229,13 +231,18 @@ class RadiusVendorFormat(DaemonTestCase):
 
 PSK_KEY = "0123456789abcdef0123456789abcdef"
 
+# a DTLS client binds a port of the test: the daemon ignores a new handshake from the port of a session it still has
+TEST_SOURCE = """
+		source address = @ADDRESS@
+		source port = @SOURCE_PORT@"""
+
 DTLS_PSK_CLIENT = """
 id = tactester {
 	include = "@DICTIONARY@"
 	server radius.dtls {
 		protocol = radius.dtls
 		destination address = @ADDRESS@
-		destination port = @PORT@
+		destination port = @PORT@""" + TEST_SOURCE + """
 		tls psk id = psknas
 		tls psk key = hex @PSK_KEY@
 		timeout = 5
@@ -254,6 +261,7 @@ class DropFirstDatagram:
         test.addCleanup(self.front.close)
         test.addCleanup(self.back.close)
         self.front.bind((server[0], 0))
+        self.back.bind((server[0], free_udp_port(server[0])))  # not the port of a session that the daemon still has
         self.back.connect(server)
         self.port = self.front.getsockname()[1]
         self.dropped = 0
@@ -1016,7 +1024,7 @@ id = tactester {
 	server s {
 		protocol = @PROTOCOL@
 		destination address = @ADDRESS@
-		destination port = @PORT@
+		destination port = @PORT@@SOURCE@
 		tls cert-file = "%s"
 		tls key-file = "%s"
 		tls ca-file = "%s"
@@ -1030,6 +1038,7 @@ id = tactester {
     def login(self, protocol, alpn):
         client = self.CLIENT % (self.certs["certnas"][0], self.certs["certnas"][1], self.ca.cert)
         client = client.replace("@PROTOCOL@", protocol).replace("@ALPN@", "\n\t\ttls alpn = radius/1.1" if alpn else "")
+        client = client.replace("@SOURCE@", TEST_SOURCE if protocol == "radius.dtls" else "")
         port = self.daemon.ports["tls" if protocol == "radius.tls" else "dtls"]
         return run_tactester(self, self.daemon.tmp, self.daemon.address, port, "-m", "authc", "-u", "alice",
                              "-p", "alicepw", client=client, server="s")
@@ -1098,6 +1107,43 @@ id = tactester {
         self.assertEqual(p.returncode, 255, out)
         self.assertIn("Connection setup failed", out)
         self.assertNotRegex(out, r"Sanitizer|runtime error:")
+
+
+@unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
+class SourcePort(unittest.TestCase):
+    """"source port" binds the client socket to that port of the source address."""
+
+    ADDRESS = "127.0.0.1"
+    CLIENT = """
+id = tactester {
+	server u {
+		protocol = radius.udp
+		destination address = @ADDRESS@
+		destination port = @PORT@@SOURCE@
+		key = @SECRET@
+		timeout = 1
+		retry = 0
+	}
+}
+"""
+
+    def test_request_comes_from_the_source_port(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server, tempfile.TemporaryDirectory() as tmp:
+            server.bind((self.ADDRESS, free_udp_port(self.ADDRESS)))
+            port = free_udp_port(self.ADDRESS)
+            client = self.CLIENT.replace("@SOURCE@", TEST_SOURCE.replace("@SOURCE_PORT@", str(port)))
+            # the server does not answer: tactester gives up after its timeout
+            self.assertEqual(run_tactester(self, tmp, self.ADDRESS, server.getsockname()[1], "-m", "authc", "-u",
+                                           "alice", "-p", "alicepw", client=client, server="u"), ["authc nak"])
+            server.settimeout(5)
+            _, source = server.recvfrom(4096)
+        self.assertEqual(source, (self.ADDRESS, port))
+
+    def test_source_port_needs_a_source_address(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = run_tactester(self, tmp, self.ADDRESS, 1812, "-P", client=self.CLIENT.replace(
+                "@SOURCE@", "\n\t\tsource port = 1813"), server="u", returncode=78)
+        self.assertIn("Source port needs a source address", "\n".join(out))
 
 
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
