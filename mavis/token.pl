@@ -244,6 +244,7 @@ mmap-size			S_mmapsize
 mode				S_mode
 module				S_module
 ms-chap				S_mschap
+ms-chapv2			S_mschapv2
 nac				S_nac
 nac-name			S_nacname
 name				S_name
@@ -678,4 +679,7 @@ max-sessions		S_max_sessions
 ttls			S_ttls
 inner-identity		S_inner_identity
 eap-inner-method	S_eap_inner_method
+eap-ttls-pap		S_eap_ttls_pap
+eap-ttls-chap		S_eap_ttls_chap
+eap-ttls-ms_chap	S_eap_ttls_ms_chap
 #
