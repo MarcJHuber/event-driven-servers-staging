@@ -40,6 +40,7 @@ import functools
 import glob
 import os
 import re
+import resource
 import select
 import shutil
 import signal
@@ -50,6 +51,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 from . import config, portspace, radius
 from .tacacs import Closed, Connection, ProtocolError
@@ -452,13 +454,82 @@ def parse_only(path, cwd=None, timeout=30, program="tac_plus-ng", options=(), pr
     options go before "-P", e.g. ("-d", "1", "-D") for the messages of ssl_init().
     preexec_fn runs in the child before the exec, e.g. to set a resource limit.
     """
-    p = subprocess.run([binary(program)] + list(options) + ["-P", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       stdin=subprocess.DEVNULL, timeout=timeout, cwd=cwd, env=sanitizer_env(), preexec_fn=preexec_fn)
-    code = p.returncode
-    out = p.stdout.decode("utf-8", "replace")
+    code, out = run_marked([binary(program)] + list(options) + ["-P", path], timeout, sanitizer_env(),
+                           stderr=subprocess.STDOUT, cwd=cwd, preexec_fn=preexec_fn)
+    out = out.decode("utf-8", "replace")
     if code >= 128:
         return 128 - code, out
     return code, out
+
+
+MARK = "TACTEST_MARK"   # in the environment of the processes of run_marked(), also of those that they fork
+
+
+def marked_env(env):
+    """(env with a new mark, the mark) for the processes that end_marked() ends."""
+    mark = uuid.uuid4().hex
+    return {**env, MARK: mark}, mark
+
+
+def end_marked(proc, mark):
+    """SIGKILL proc and its descendants, and each process with mark in its environment (Linux: also after the end of
+    its parent). The descendants: also those whose environment cannot be read (not dumpable, or just after execve())."""
+    if proc.returncode is None:
+        tree, todo = [], [proc.pid] if LINUX else []
+        while todo:
+            found = list(children(todo.pop()))
+            tree += found
+            todo += found
+        for pid in [proc.pid] + tree:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+    if not LINUX:
+        return
+    entry = ("%s=%s" % (MARK, mark)).encode()
+    found, deadline = True, time.monotonic() + STOP_TIMEOUT
+    while found:    # a process that a found one forked before its end comes in the next pass
+        if time.monotonic() > deadline:
+            raise DaemonError("a process with %s=%s did not end after SIGKILL" % (MARK, mark))
+        found = False
+        for name in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                with open("/proc/%s/environ" % name, "rb") as f:
+                    if entry not in f.read().split(b"\0"):
+                        continue
+            except OSError:     # gone, a zombie, or a process of another user
+                continue
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(name), signal.SIGKILL)
+                found = True
+        if found:
+            time.sleep(0.01)
+
+
+def run_marked(argv, timeout, env, preexec_fn=None, **kw):
+    """(exit code, stdout) of argv; SIGKILL ends all its processes on each path that can leave one behind.
+
+    "-P" forks the parser: a kill of the parent only left a parser that did not end. The processes stay in the
+    process group of the caller, which timeout(1) of run-tests ends. The CPU time limit ends a parse that loops,
+    also after an end of the caller without its cleanup. kw: more arguments for subprocess.Popen().
+    """
+    env, mark = marked_env(env)
+
+    def setup():
+        hard = resource.getrlimit(resource.RLIMIT_CPU)[1]
+        limit = int(timeout) + 1 if hard == resource.RLIM_INFINITY else min(int(timeout) + 1, hard)
+        resource.setrlimit(resource.RLIMIT_CPU, (limit, limit))    # at the hard limit: SIGKILL, not SIGXCPU
+        if preexec_fn is not None:
+            preexec_fn()
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, env=env, preexec_fn=setup,
+                          **kw) as p:
+        try:
+            out, _ = p.communicate(timeout=timeout)
+        except BaseException:
+            end_marked(p, mark)
+            raise
+        if p.returncode < 0:    # the parent ended by a signal: a process that it forked can still run
+            end_marked(p, mark)
+    return p.returncode, out
 
 
 def ipv6_available():

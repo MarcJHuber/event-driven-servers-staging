@@ -1062,6 +1062,123 @@ class Exiting(unittest.TestCase):
         self.assertTrue(daemon.exiting(p.pid, start + 1))
 
 
+@unittest.skipUnless(LINUX, "the processes are found through /proc")
+class ParseOnlyEnd(unittest.TestCase):
+    """parse_only() ends the parser that "-P" forks on each path: a parse that does not end left it running."""
+
+    def config(self):
+        """A configuration whose parse waits without end: the include of a FIFO without a writer."""
+        tmp = tempfile.mkdtemp(prefix="tactest-parse-end-")
+        self.addCleanup(shutil.rmtree, tmp)
+        os.mkfifo(os.path.join(tmp, "fifo"))
+        path = os.path.join(tmp, "main.cfg")
+        with open(path, "w") as f:
+            f.write('id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n\tinclude = "%s/fifo"\n}\n' % tmp)
+        self.addCleanup(self.kill_left, path)
+        return path
+
+    @staticmethod
+    def parsers(path):
+        """The pids of the processes with "-P" and path in their arguments; also those that forked without execve()."""
+        found = []
+        for pid in daemon.all_processes():
+            try:
+                with open("/proc/%d/cmdline" % pid, "rb") as f:
+                    args = f.read().split(b"\0")
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if path.encode() in args and b"-P" in args and not daemon.exiting(pid):
+                found.append(pid)
+        return found
+
+    def kill_left(self, path):
+        for pid in self.parsers(path):    # a failed test must not leave a parser behind
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+    def assert_no_parser(self, path):
+        poll(lambda: not self.parsers(path), 5)
+        self.assertEqual(self.parsers(path), [], "the parser of -P runs on after parse_only()")
+
+    def test_timeout(self):
+        path = self.config()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            daemon.parse_only(path, timeout=1)
+        self.assert_no_parser(path)
+
+    @unittest.skipUnless(threading.current_thread() is threading.main_thread(), "signal handlers need the main thread")
+    def test_exception(self):
+        """An exception in the wait, as from a failed test or a KeyboardInterrupt."""
+        class Interrupted(Exception):
+            pass
+        path = self.config()
+
+        def waits(frame):     # in the communicate() of run_marked(), inside its try
+            inside = False
+            while frame is not None:
+                if frame.f_code.co_name == "communicate" and frame.f_globals.get("__name__") == "subprocess":
+                    inside = True
+                elif frame.f_code.co_name == "run_marked":
+                    return inside
+                frame = frame.f_back
+            return False
+
+        def interrupt(signum, frame):
+            if self.parsers(path) and waits(frame):
+                raise Interrupted
+            signal.setitimer(signal.ITIMER_REAL, 0.05)     # not yet forked, or not yet in the wait: once more
+        old = signal.signal(signal.SIGALRM, interrupt)
+        self.addCleanup(signal.signal, signal.SIGALRM, old)
+        self.addCleanup(signal.setitimer, signal.ITIMER_REAL, 0)
+        signal.setitimer(signal.ITIMER_REAL, 0.2)
+        with self.assertRaises(Interrupted):
+            daemon.parse_only(path, timeout=30)
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        self.assert_no_parser(path)
+
+    def test_not_dumpable(self):
+        """A daemon file without read access gives a process that is not dumpable: its environment cannot be read."""
+        path = self.config()
+        program = os.path.join(os.path.dirname(path), "tac_plus-ng")
+        shutil.copy(daemon.binary(), program)
+        os.chmod(program, 0o111)
+        code = ("import subprocess, sys\nfrom tactest import daemon\ntry:\n"
+                "    daemon.run_marked([sys.argv[1], '-P', sys.argv[2]], 1, daemon.sanitizer_env())\n"
+                "except subprocess.TimeoutExpired:\n    print('timeout')\n")
+        p = subprocess.run([sys.executable, "-c", code, program, path], cwd=os.path.dirname(os.path.abspath(__file__)),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                           timeout=30)
+        self.assertEqual(p.stdout, "timeout\n")
+        self.assert_no_parser(path)
+
+    def test_group_end(self):
+        """run-tests ends the test run through the process group (timeout(1)): the parser is in that group too."""
+        path = self.config()
+        code = "import sys\nfrom tactest import daemon\ndaemon.parse_only(sys.argv[1], timeout=60)\n"
+        p = subprocess.Popen([sys.executable, "-c", code, path], cwd=os.path.dirname(os.path.abspath(__file__)),
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(lambda: p.returncode is None and p.kill())
+        self.assertTrue(poll(lambda: self.parsers(path), 30), "no parser")
+        os.killpg(p.pid, signal.SIGTERM)
+        p.wait(10)
+        self.assert_no_parser(path)
+
+    def test_lower_cpu_limit(self):
+        """A hard CPU time limit below the timeout stays: an unprivileged process cannot raise it."""
+        tmp = tempfile.mkdtemp(prefix="tactest-parse-end-")
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, "main.cfg")
+        with open(path, "w") as f:
+            f.write("id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n}\n")
+        code = ("import resource, sys\nresource.setrlimit(resource.RLIMIT_CPU, (20, 20))\nfrom tactest import daemon\n"
+                "print(*daemon.parse_only(sys.argv[1], timeout=30))\n")
+        p = subprocess.run([sys.executable, "-c", code, path], cwd=os.path.dirname(os.path.abspath(__file__)),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                           timeout=60)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "0"), p.stdout)
+
+
 class SigStop(unittest.TestCase):
     """sigstop() of a process that it does not see stop."""
 
