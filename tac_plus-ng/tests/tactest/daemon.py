@@ -586,6 +586,65 @@ def catches_sigterm(pid):
         return False
 
 
+def blocked_syscall(statement):
+    """The number of the system call in which a Python process waits in statement (Linux)."""
+    script = "import select, sys\nsys.stdout.write('ready\\n')\nsys.stdout.flush()\n%s\n" % statement
+    with subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE) as p:
+        try:
+            deadline = time.monotonic() + 5
+            if not select.select([p.stdout], [], [], 5)[0]:
+                raise AssertionError("the helper for %s did not start within 5 s" % statement)
+            p.stdout.readline()
+            numbers = []
+            # the same number twice in interruptible sleep: the helper waits there, not in a page fault on its way
+            while len(numbers) < 2 or numbers[-1] != numbers[-2] or numbers[-1] is None:
+                if time.monotonic() > deadline:
+                    raise AssertionError("no system call of a process in %s: %s" % (statement, numbers))
+                number = waiting_syscall(p.pid)
+                numbers.append(number if proc_stat(p.pid)[0] == "S" else None)
+                select.select([], [], [], 0.02)
+            return numbers[-1]
+        finally:
+            p.kill()
+
+
+def waiting_syscall(pid):
+    """The number of the system call of pid from /proc/<pid>/syscall, or None while pid runs or is gone."""
+    try:
+        with open("/proc/%d/syscall" % pid) as f:
+            field = f.read().split(" ", 1)[0]
+    except (FileNotFoundError, ProcessLookupError):
+        if not os.path.exists("/proc/self/syscall"):
+            raise RuntimeError("no /proc/<pid>/syscall: the kernel needs CONFIG_HAVE_ARCH_TRACEHOOK") from None
+        return None
+    return int(field) if field.lstrip("-").isdigit() else None
+
+
+@functools.cache
+def event_loop_waits():
+    """The system calls in which the event loop of the daemon waits: epoll_wait(), poll() and select() of the C
+    library, as their numbers differ between architectures and C libraries (Linux). None where the host denies the
+    read of /proc/<pid>/syscall of a child (kernel.yama.ptrace_scope 2 or 3): then there is no such check."""
+    try:
+        return frozenset(blocked_syscall(s) for s in ("select.epoll().poll()", "select.poll().poll()",
+                                                      "select.select([], [], [])"))
+    except PermissionError:
+        return None
+
+
+def in_event_loop(pid):
+    """True while pid waits in the event loop: its start is over, and the first poll found no failed watch (Linux).
+
+    A failed watch makes the next poll use the timeout 0, so the process does not sleep there. Also True where
+    event_loop_waits() is None.
+    """
+    waits = event_loop_waits()
+    if waits is None:
+        return True
+    first = waiting_syscall(pid)
+    return (first in waits and (proc_stat(pid) or ("gone",))[0] == "S" and waiting_syscall(pid) == first)
+
+
 def all_processes():
     out = {}
     for name in os.listdir("/proc"):
@@ -1171,6 +1230,15 @@ class Daemon:
                           % (self.program, self.exit_code, self.stderr_tail()))
 
     def _wait_ready(self):
+        try:
+            return self._wait_ready_loop()
+        except BaseException:   # also an error of a readiness check: no daemon may stay after a failed start()
+            if self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait()
+            raise
+
+    def _wait_ready_loop(self):
         deadline = time.monotonic() + READY_TIMEOUT
         while time.monotonic() < deadline:
             code = self.proc.poll()
@@ -1181,8 +1249,10 @@ class Daemon:
             # is no worker child to wait for. That process listens before it
             # reads the configuration and sets its SIGTERM handler: a stop()
             # in between ends it by the default action, so wait for the handler.
-            if self._listening() and (not LINUX or self.workers()
-                                      or (self.single_process and catches_sigterm(self.pid))):
+            # The first turn of the event loop can still exit (a failed watch): wait for the loop too.
+            if self._listening() and (not LINUX or (self.workers()
+                                                    or (self.single_process and catches_sigterm(self.pid)))
+                                      and self._in_event_loop()):
                 self.snapshot()
                 return None
             select.select([], [], [], 0.02)
@@ -1190,6 +1260,17 @@ class Daemon:
         self.proc.wait()
         raise DaemonError("%s did not accept connections within %.0f s\n%s"
                           % (self.program, READY_TIMEOUT, self.stderr_tail()))
+
+    def _in_event_loop(self):
+        try:
+            return in_event_loop(self.pid)
+        except PermissionError as e:
+            if exiting(self.pid):   # past exit_mm(): _wait_ready() takes the exit code
+                return False
+            if not self.coredump:   # spawnd is not dumpable: the check stops at the workers
+                return True
+            raise DaemonError("cannot read /proc/%d/syscall (%s): start() needs it to see the event loop of spawnd"
+                              % (self.pid, e.strerror)) from None
 
     def _listening(self):
         # not just "something accepts on the port": the port may belong to someone else

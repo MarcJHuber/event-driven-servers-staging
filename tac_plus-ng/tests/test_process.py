@@ -57,6 +57,7 @@ from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, 
                             free_port, free_udp_port, proc_stat, process_title, sanitizer_env, signal_masks, sigstop, spawnd_queue,
                             spawnd_socket, tcp_fds, tcp_table, unix_socket)
 from tactest.daemon import _sock_diag_dump, sock_diag_missing
+from tactest.daemon import event_loop_waits as daemon_event_loop_waits
 from tactest.daemon import socket_inodes as daemon_socket_inodes
 from tactest.tacacs import HEADER_LEN
 from test_radius import NAS
@@ -835,7 +836,8 @@ if ctypes.CDLL(None, use_errno=True).epoll_ctl(ep, 2, fd, None):
 
 # LD_PRELOAD for spawnd (the process that the test started) or for its workers (FAIL_IN), after FAIL_AFTER calls and
 # FAIL_TIMES times (-1: each time): no epoll watch left (ENOSPC) for each listener, pipe, UDP socket or Unix datagram
-# socket with a path, or listen() fails; FAIL_CALLS gets the CLOCK_MONOTONIC time and the fd of each listen() call
+# socket with a path, or listen() fails; FAIL_CALLS gets the CLOCK_MONOTONIC time and the fd of each listen() call;
+# FAIL_MOD_DELAY: the milliseconds that each epoll_ctl(EPOLL_CTL_MOD) for a pipe (FAIL = "pipe") waits first
 FAILING_CALLS = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -851,7 +853,7 @@ FAILING_CALLS = r"""
 #include <time.h>
 #include <unistd.h>
 
-static int active, after, times;
+static int active, after, times, mod_delay;
 
 __attribute__((constructor)) static void init(void)
 {
@@ -860,6 +862,7 @@ __attribute__((constructor)) static void init(void)
     active = strcmp(getenv("FAIL_IN"), "worker") ? spawnd : !spawnd;
     after = atoi(getenv("FAIL_AFTER"));
     times = atoi(getenv("FAIL_TIMES"));
+    mod_delay = atoi(getenv("FAIL_MOD_DELAY"));
 }
 
 static int fail(void)
@@ -881,11 +884,16 @@ int epoll_ctl(int ep, int op, int fd, struct epoll_event *e)
     static int (*real)(int, int, int, struct epoll_event *);
     if (!real)
         real = (int (*)(int, int, int, struct epoll_event *)) dlsym(RTLD_NEXT, "epoll_ctl");
+    struct stat st;
+    if (active && op == EPOLL_CTL_MOD && mod_delay && !strcmp(getenv("FAIL"), "pipe") && !fstat(fd, &st)
+        && S_ISFIFO(st.st_mode)) {
+        struct timespec ts = { mod_delay / 1000, (mod_delay % 1000) * 1000000L };
+        nanosleep(&ts, NULL);
+    }
     if (active && op == EPOLL_CTL_ADD) {
         const char *what = getenv("FAIL");
         int on = 0;
         socklen_t len = sizeof(on);
-        struct stat st;
         struct sockaddr_un sa;
         socklen_t sa_len = sizeof(sa);
         if (((!strcmp(what, "listener") && !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &on, &len) && on)
@@ -996,10 +1004,10 @@ class FailingCalls:
     """Starts the daemon with the FAILING_CALLS wrapper; the class sets SPAWND and EPOLL."""
 
     def start_failing(self, what, after, listen=None, body=POLICY, where="spawnd", times=-1, stdin=subprocess.DEVNULL,
-                      may_exit=False):
+                      may_exit=False, mod_delay=0):
         """The daemon, in which FAILING_CALLS fails what after the first calls; the file that gets a byte per failure.
 
-        may_exit: spawnd may exit at the start (the test checks the exit code).
+        may_exit: spawnd may exit at the start (the test checks the exit code). mod_delay: FAIL_MOD_DELAY.
         """
         cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
         if not cc:
@@ -1011,7 +1019,8 @@ class FailingCalls:
             f.write(FAILING_CALLS)
         subprocess.run([cc, "-shared", "-fPIC", "-o", lib, lib[:-3] + ".c", "-ldl"], check=True)
         d.env.update(self.EPOLL, LD_PRELOAD=lib, FAIL=what, FAIL_IN=where, FAIL_AFTER=str(after), FAIL_TIMES=str(times),
-                     FAIL_PARENT=str(os.getpid()), FAIL_COUNT=count, FAIL_CALLS=count + ".calls",
+                     FAIL_MOD_DELAY=str(mod_delay), FAIL_PARENT=str(os.getpid()), FAIL_COUNT=count,
+                     FAIL_CALLS=count + ".calls",
                      # a gcc build: the wrapper comes before libasan
                      ASAN_OPTIONS=sanitizer_env(d.tmp)["ASAN_OPTIONS"] + ":verify_asan_link_order=0")
         self.track(d)
@@ -1257,13 +1266,16 @@ class ListenerFailure(FailingCalls, DaemonTestCase):
         self.assertEqual([fd for _, fd in self.listen_calls(count)], [0], "not the listener from inetd")
 
     def test_termination_pipe_registration_fails(self):
-        """spawnd cannot see SIGTERM without the pipe: it exits, and does not abort in io_invalid_e()."""
-        # the first poll finds the failed watch after spawnd forks a worker, so the exit can come after start()
-        d, count = self.start_failing("pipe", 0, may_exit=True)
-        try:
-            self.assertEqual(d.proc.wait(5), os.EX_OSERR, d.stderr_tail())
-        except subprocess.TimeoutExpired:
-            self.fail("spawnd runs on without its termination pipe")
+        """spawnd cannot see SIGTERM without the pipe: it exits, and does not abort in io_invalid_e().
+
+        The first poll finds the failed watch after spawnd forked a worker: start() waits for the event loop, so it
+        sees the exit.
+        """
+        if daemon_event_loop_waits() is None:
+            self.skipTest("the host denies the read of /proc/<pid>/syscall: start() cannot wait for the event loop")
+        # the delay holds spawnd before that poll, after its worker started
+        d, count = self.start_failing("pipe", 0, may_exit=True, mod_delay=500)
+        self.assertEqual(d.exit_code, os.EX_OSERR, d.stderr_tail())
         self.assertEqual(self.failures(count), 1)
 
 
