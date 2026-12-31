@@ -1591,12 +1591,20 @@ class SecondBoundaryProxy:
         self.drop()
 
 
-MODULE = string.Template("""
+class ModuleTemplate(string.Template):
+    """A string.Template whose substitute() also fills $sanitizer with backend_sanitizer()."""
+
+    def substitute(self, **kws):
+        return super().substitute(kws, sanitizer=backend_sanitizer())
+
+
+# the last setenv line of a name wins: the lines of the test (extra) come after the sanitizer lines
+MODULE = ModuleTemplate("""
 	mavis module = $module {
 		setenv LDAP_HOSTS = "$url"
 		setenv LDAP_BASE = "$base"
 		setenv LDAP_FILTER = "(&(objectClass=inetOrgPerson)(uid=$uid))"
-$extra		exec = $exec
+$sanitizer$extra		exec = $exec
 	}
 """)
 
@@ -1696,6 +1704,14 @@ $module
 def setenv(env):
     """The setenv lines of a "mavis module" block; a value None sets nothing."""
     return "".join(f"\t\tsetenv {name} = {slapd_arg(value)}\n" for name, value in env.items() if value is not None)
+
+
+def backend_sanitizer():
+    """The setenv lines with the sanitizer options of a back-end, as setenv lines replace its environment. The reports
+    go to $tmp, the scratch directory of the daemon (config.render() fills it in), where the crash detectors read them."""
+    mark = "\0tmp\0"
+    lines = setenv({k: v for k, v in sanitizer_env(mark).items() if k in ("ASAN_OPTIONS", "UBSAN_OPTIONS")})
+    return lines.replace("$", "$$").replace(mark, "$tmp")     # an inherited option can have a "$"
 
 
 def assert_user_name_is_a_filter_value(case, d):
@@ -3571,6 +3587,32 @@ class LdapMt(LdapPasswordStateTests, SameServerPasswordChangeTests, LdapComplete
             self.assertEqual(self.login(d), "FAIL")
         self.assertEqual(backend_fds(d, "ldapmavis-mt"), before)
 
+    @unittest.skipUnless(LINUX, "the environment of the back-end is read through /proc")
+    def test_backend_gets_the_sanitizer_options(self):
+        """The setenv lines of start() replace the environment of ldapmavis-mt: it still gets the sanitizer options,
+        and writes its reports into the scratch directory of the daemon, where the crash detectors read them."""
+        _, d = self.start()
+        self.assertEqual(self.login(d), "PASS")
+        with open(f"/proc/{backend_pid(d, 'ldapmavis-mt')}/environ", "rb") as f:
+            env = dict(v.split(b"=", 1) for v in f.read().split(b"\0") if v)
+        expected = sanitizer_env(d.tmp)
+        for name in ("ASAN_OPTIONS", "UBSAN_OPTIONS"):
+            self.assertEqual(env.get(name.encode(), b"").decode(), expected[name])
+
+    @unittest.skipUnless(LINUX, "the environment of the back-end is read through /proc")
+    def test_backend_sanitizer_options_with_a_dollar_and_of_the_test(self):
+        """An inherited sanitizer option with a "$" reaches ldapmavis-mt as it is, and a setenv line of the test wins."""
+        inherited = ":".join(filter(None, (os.environ.get("ASAN_OPTIONS"), "strip_path_prefix=/a$b/")))
+        with unittest.mock.patch.dict(os.environ, ASAN_OPTIONS=inherited):
+            _, d = self.start(UBSAN_OPTIONS="print_stacktrace=1")
+            expected = sanitizer_env(d.tmp)["ASAN_OPTIONS"]
+        self.assertEqual(self.login(d), "PASS")
+        with open(f"/proc/{backend_pid(d, 'ldapmavis-mt')}/environ", "rb") as f:
+            env = dict(v.decode().split("=", 1) for v in f.read().split(b"\0") if v)
+        self.assertIn("strip_path_prefix=/a$b/", env["ASAN_OPTIONS"])
+        self.assertEqual(env["ASAN_OPTIONS"], expected)
+        self.assertEqual(env["UBSAN_OPTIONS"], "print_stacktrace=1")
+
     def test_group_search_timeout(self):
         """A group search that times out (LDAP_TIMEOUT) is a backend error, not an answer without that group.
 
@@ -4046,7 +4088,7 @@ echo $? >status.$$ && mv status.$$ exited.$$
                 module = (f'\tmavis module = external-mt {{\n\t\tsetenv LDAP_HOSTS = "{peer.url}"\n'
                           f'\t\tsetenv LDAP_BASE = "{BASE}"\n\t\tsetenv LDAP_USER = "{READER}"\n'
                           f'\t\tsetenv LDAP_PASSWD = "readerpw"\n\t\tsetenv LDAP_SKIP_STARTTLS = "1"\n'
-                          f'{env}\t\texec = "{LDAPMAVIS}" "ldapmavis-mt"\n\t}}\n')
+                          f'{backend_sanitizer()}{env}\t\texec = "{LDAPMAVIS}" "ldapmavis-mt"\n\t}}\n')
                 # no authentication fallback: the backend error is an ERROR, and the next login asks the backend again
                 d = self.start_daemon(module + "\tuser backend = mavis\n\tpap backend = mavis\n"
                                                "\truleset { rule everyone { script { permit } } }\n")
