@@ -44,9 +44,10 @@ import urllib.parse
 from typing import ClassVar
 
 from tactest import (LINUX, PARSE_ERROR_FIRST_LINE, DaemonTestCase, Stub, concurrently, config, cpu_bound,
-                     cpu_bound_connection, ipv6_available, portspace, prefix, program, tls)
+                     cpu_bound_connection, detect, ipv6_available, portspace, prefix, program, tls)
 from tactest.daemon import (CPU_BUDGET, REPLY_TIMEOUT, candidate_ports, cpu_seconds, features, free_port, line_end,
                             sanitizer_env, sanitizers, socket_inodes)
+from test_core_files import check_backends, known_limits
 from test_tac_plus import MAVIS_BACKEND, TAC_PLUS
 
 SLAPD = shutil.which("slapd") or "/usr/sbin/slapd"
@@ -3369,6 +3370,22 @@ class LdapMt(LdapPasswordStateTests, SameServerPasswordChangeTests, LdapComplete
         if not tls:
             env.setdefault("LDAP_SKIP_STARTTLS", "1")
         return super().start(ldif, policy, tls, starttls, **env)
+
+    @unittest.skipUnless(LINUX, "prctl(PR_SET_DUMPABLE) and /proc are Linux only")
+    def test_backend_core_files(self):
+        """Without "coredump directory", ldapmavis-mt has a core file size limit of 0 and is not dumpable."""
+        slapd = self.slapd()
+        # the setenv lines replace the environment: the back-end gets the sanitizer settings here, with its own reports
+        reports = os.path.dirname(self.scratch_file("reports", ""))
+        self.addCleanup(lambda: self.assertFalse({p: n for p, n in detect.sanitizer_reports(reports).items() if n}))
+        with known_limits(kw := {}):
+            san = {k: v for k, v in sanitizer_env(reports).items() if k in ("ASAN_OPTIONS", "UBSAN_OPTIONS")}
+            extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1", **san})
+            # the worker is not dumpable: its /proc/<pid>/fd is not readable
+            d = self.start_daemon(POLICY.substitute(module=self.module(slapd.url, extra), staff=STAFF, base=BASE,
+                                                    last=WIDE - 1), sockets=False, coredump=False, **kw)
+        self.assertEqual(self.login(d), "PASS")
+        check_backends(self, d, "ldapmavis-mt", False)
 
     @unittest.skipUnless(TAC_PLUS, "no tac_plus in the installation under test")
     @program("tac_plus")

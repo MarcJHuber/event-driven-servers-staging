@@ -630,6 +630,9 @@ void mavis_setenv_parse(struct sym *sym, struct mavis_setenv **in, int *count);
 void mavis_setenv_init(char ***env, struct mavis_setenv *in, int count);
 void mavis_setenv_free(struct mavis_setenv *in, int count);
 
+/* set by the external modules without "coredump directory": the back-end clears its dumpable flag */
+#define MAVIS_NODUMP_ENV "MAVIS_NODUMP"
+
 #define MAVIS_EXT_MAGIC_V1 0x4d610001
 struct mavis_ext_hdr_v1 {
     uint32_t magic;
