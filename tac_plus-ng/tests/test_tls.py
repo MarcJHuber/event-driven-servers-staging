@@ -3699,6 +3699,47 @@ class RadiusDtlsRealmAutoDetectOff(RadiusOverDtls):
     BODY = RadiusOverDtls.BODY + "\ttls auto-detect = no\n"
 
 
+class ListenerAaaProtocolDtls(TlsTestCase):
+    """aaa.protocol on a "protocol = UDP tls = yes" listener: radius.dtls answers RADIUS over DTLS, another value refuses it."""
+
+    UDP = True
+    LISTEN = {"radius-dtls": "protocol = UDP tls = yes aaa.protocol = radius.dtls",
+              "radius-udp-on-dtls": "protocol = UDP tls = yes aaa.protocol = radius.udp",
+              "radius-tls-on-dtls": "protocol = UDP tls = yes aaa.protocol = radius.tls"}
+    BODY = TLS_REALM + RADIUS_DEVICES + RADSEC + """
+	log connection {
+		destination = "$tmp/connection.log"
+		connection format = "$${msgid}$${FS}$${hint}"
+	}
+	connection log = connection
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        if not tls.dtls_client_available():
+            raise unittest.SkipTest("openssl s_client has no DTLS or no -bind")
+        super().setUpClass()
+
+    def request(self, listener, timeout=10.0):
+        sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports[listener]), self.ca.cert, self.certs["certnas"],
+                              timeout=timeout)
+        return self.radius("radius/dtls", listener=listener, sock=sock, timeout=timeout).access_request("alice", "alicepw")
+
+    def assert_refused(self, listener):
+        with self.assertRaises((TimeoutError, ConnectionError)):
+            self.request(listener, timeout=3.0)
+        self.wait_log("connection", "CONN-REJECT\tradius.dtls is not the aaa.protocol of the listener\n")
+
+    def test_radius_dtls(self):
+        self.assertEqual(self.request("radius-dtls").code_name, "Access-Accept")
+
+    def test_radius_udp_listener_refuses_dtls(self):
+        self.assert_refused("radius-udp-on-dtls")
+
+    def test_radius_tls_listener_refuses_dtls(self):
+        self.assert_refused("radius-tls-on-dtls")
+
+
 class DtlsTargetRealmOfTheDevice(TlsTestCase):
     """DTLS on a "tls = auto" listener whose realm has no certificate, for a device whose target-realm has one."""
 
