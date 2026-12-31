@@ -54,9 +54,9 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, Syslog, concurrently, config, cpu_bound_connection,
-                     cpu_seconds, crypto, detect, features, needs_loopback_net, needs_syslog, prefix, run_in_namespace,
-                     run_in_pid_namespace, run_with_group_db, syslog_outside, tacacs)
+from tactest import (GROUP_DB, LINUX, PARSE_ERROR_FIRST_LINE, SOURCE, DaemonTestCase, Stub, Syslog, concurrently, config,
+                     cpu_bound_connection, cpu_seconds, crypto, detect, features, needs_loopback_net, needs_syslog, prefix,
+                     run_in_namespace, run_in_pid_namespace, run_with_group_db, syslog_outside, tacacs)
 from tactest.daemon import DaemonError, alive as daemon_alive, parse_only, sanitizer_env, sanitizers, scratch_dir
 from test_radius import DICTIONARY, NAS, SECRET
 from test_radius_callcheck import CACHE_PERIOD, MAB_USER, TUNNEL_PRIVATE_GROUP_ID, mab, wait_until_expired
@@ -10097,19 +10097,111 @@ class ProfileParserInput(DaemonTestCase):
         self.assertEqual(self.connect(source="127.0.0.6", key="hostkey").pap("alice", "pw").status_name, "PASS")
 
 
-class ProfileParseError(DaemonTestCase):
-    """A backend profile that does not parse: a PAP client gets the default MAVIS_PARSE_ERROR message."""
+PARSE_ERROR_MESSAGE = (r"\AAn error occurred while parsing your user profile\. Please ask your TACACS\+\n"
+                       r"administrator to have a look at the TACACS\+ logs, providing the following\ninformation:\n\n"
+                       r"        Device: 127\.0\.0\.1\n        User:   bob\n"
+                       r"        Date:   \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\n\Z")
 
-    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT
+
+class ProfileParseError(DaemonTestCase):
+    """A backend profile that does not parse: the client gets the default MAVIS_PARSE_ERROR message, the log its first line."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	password max-attempts = 3
+	log result {
+		destination = "$tmp/result.log"
+		authentication format = "$${user} $${result} $${hint}"
+	}
+	authentication log = result
+"""
+
+    def setUp(self):
+        super().setUp()
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ nonsense }"}})
+
+    def logged(self, offset):
+        log = self.daemon.wait_log("result", " bob ", offset=offset)
+        # after the time stamp
+        self.assertEqual([line.split(" ", 3)[3] for line in log.splitlines()],
+                         ["bob deny failed [%s]" % PARSE_ERROR_FIRST_LINE])
 
     def test_whole_message(self):
-        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ nonsense }"}})
+        offset = self.daemon.log_size("result")
         r = self.connect().pap("bob", "pw")
         self.assertEqual(r.status_name, "FAIL", r)
-        self.assertRegex(r.server_msg, r"\A\n\nAn error occurred while parsing your user profile\. Please ask your TACACS\+\n"
-                         r"administrator to have a look at the TACACS\+ logs, providing the following\ninformation:\n\n"
-                         r"        Device: 127\.0\.0\.1\n        User:   bob\n"
-                         r"        Date:   \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\n\Z")
+        self.assertRegex(r.server_msg, PARSE_ERROR_MESSAGE)
+        self.logged(offset)
+
+    def test_ascii_login(self):
+        """The interactive login gets the message at once, not "Password incorrect." and a new password prompt."""
+        offset = self.daemon.log_size("result")
+        r = self.connect().ascii_login("bob", ["pw", "pw", "pw"])
+        self.assertEqual(r.statuses, ["GETPASS", "FAIL"], r)
+        self.assertRegex(r.server_msg, PARSE_ERROR_MESSAGE)
+        self.logged(offset)
+
+
+class ProfileParseErrorAfterInfo(DaemonTestCase):
+    """With prefetch, the INFO or the AUTH answer does not parse: the client gets MAVIS_PARSE_ERROR."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	user backend = mavis
+	login backend = mavis prefetch chpass chalresp
+	pap backend = mavis prefetch
+	pap password mapping = login
+	password max-attempts = 3
+	password expiry warning = 86400
+""" + PERMIT
+
+    def ascii_login(self, passwords, stub, change):
+        """An ASCII login of bob; change(stub) runs before the last password."""
+        s = self.connect().session()
+        r = s.start(user="bob", authen_type=tacacs.AUTHEN_TYPE_ASCII)
+        for password in passwords[:-1]:
+            self.assertEqual(r.status_name, "GETPASS", r)
+            r = s.cont(password)
+        self.assertEqual(r.status_name, "GETPASS", r)
+        change(stub)
+        r = s.cont(passwords[-1])
+        self.assertEqual(r.status_name, "FAIL", r)
+        self.assertRegex(r.server_msg, PARSE_ERROR_MESSAGE)
+
+    def test_info_answer(self):
+        """The login ends before the password prompt, also before the password change dialog."""
+        stub = Stub(self.daemon)
+        stub.set(users={"bob": {"password": "pw", "profile": "{ nonsense }"}})
+        before = len(stub.requests())
+        r = self.connect().ascii_login("bob", ["", "pw"], data=["pw", "new", "new"])
+        self.assertEqual(r.statuses, ["FAIL"], r)
+        self.assertRegex(r.server_msg, PARSE_ERROR_MESSAGE)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()[before:]], [("INFO", "ACK")])
+
+    def test_password_expiry_of_the_info_answer(self):
+        """The password expiry message of the INFO answer does not replace the message."""
+        stub = Stub(self.daemon)
+        user = {"password": "pw", "expiry": int(time.time()) + 3600, "non_ack": {"member": '"ops",'}}
+        stub.set(users={"bob": user})
+        r = self.connect().pap("bob", "wrong")
+        self.assertEqual(r.status_name, "FAIL", r)
+        self.assertRegex(r.server_msg, PARSE_ERROR_MESSAGE)
+        self.ascii_login(["wrong"], stub, lambda s: None)
+
+    def test_same_wrong_password_again(self):
+        """The check of a repeated wrong password does not replace the message with "Password incorrect."."""
+        stub = Stub(self.daemon)
+        stub.set(users={"bob": {"password": "pw"}})
+        self.ascii_login(["wrong", "wrong"], stub, lambda s: s.set(users={"bob": {"password": "pw", "non_ack": {"member": '"ops",'}}}))
+
+    def test_challenge_answer(self):
+        """A CHAL answer that does not parse ends the login: no AUTH, and no password change after it."""
+        stub = Stub(self.daemon)
+        stub.set(users={"bob": {"password": "pw", "challenge": "otp 1", "mustchange": True, "non_ack": {"member": '"ops",'}}},
+                 result={"bob:CHAL": "NAK"})
+        before = len(stub.requests())
+        r = self.connect().ascii_login("bob", ["pw", "pw"], data=["new", "new"])
+        self.assertEqual(r.statuses, ["FAIL"], r)
+        self.assertRegex(r.server_msg, PARSE_ERROR_MESSAGE)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()[before:]], [("INFO", "ACK"), ("CHAL", "NAK")])
 
 
 # COND_DEPTH_MAX in mavis/mavis.h: the condition parsers recurse at most this many levels

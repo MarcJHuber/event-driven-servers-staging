@@ -599,7 +599,8 @@ static int query_mavis_auth_login(tac_session *session, void (*f)(tac_session *)
 	mavis_lookup(session, f, AV_V_TACTYPE_AUTH, PW_LOGIN);
 	return 1;
     }
-    if (session->password_expiry > -1) {
+    // the MAVIS_PARSE_ERROR message stays
+    if (session->password_expiry > -1 && !session->bad_backend_data) {
 	char *m = NULL;
 	size_t m_len = 0;
 	if (io_now.tv_sec > session->password_expiry)
@@ -1932,6 +1933,13 @@ static void do_ascii_login(tac_session *session)
 	session->msg.txt = eval_log_format(session, session->ctx, NULL, li_username, io_now.tv_sec, &session->msg.len);
 	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_GETUSER, set_welcome_banner(session, li_user_access_verification), 0, NULL, 0, 0);
 	str_set(&session->msg, NULL, 0);
+	return;
+    }
+
+    // malformed data in the INFO or AUTH answer: no password can pass, the client gets MAVIS_PARSE_ERROR at once
+    if (session->bad_backend_data) {
+	report_auth(session, info, hint_failed, S_deny);
+	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL, session->user_msg.txt, 0, NULL, 0, 0);
 	return;
     }
 
@@ -3347,6 +3355,7 @@ static void do_radius_login(tac_session *session)
 	if (res != S_permit) {
 	    report(session, LOG_DEBUG, DEBUG_AUTHOR_FLAG, "user %s realm %s denied by ACL", session->username.txt, session->ctx->realm->name.txt);
 	    res = S_deny;
+	    hint = hint_denied_by_acl;
 	    resp = eval_log_format(session, session->ctx, NULL, li_denied_by_acl, io_now.tv_sec, NULL);
 	}
     }
@@ -3539,15 +3548,17 @@ static void do_radius_dacl(tac_session *session)
 	    goto fail;
 	memcpy(&nace, val, sizeof(uint32_t));
 	nace = ntohl(nace);
+	// the State of a page names an entry that the page did not send
+	if (nace >= rd->dacl->nace)
+	    goto fail;
     }
 
-    if (rad_attr_add_dacl(session, rd->dacl, &nace))
+    // packet.c rejects the reply after malformed backend data
+    if (session->bad_backend_data || rad_attr_add_dacl(session, rd->dacl, &nace))
 	goto fail;
-    report_auth(session, info, hint_succeeded, res);
-    if (nace == rd->dacl->nace)
-	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_ACCEPT, NULL);
-    else
-	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_CHALLENGE, NULL);
+    // an Access-Challenge sends the next page of the dACL
+    report_auth(session, info, hint_succeeded, S_permit);
+    rad_send_authen_reply(session, (nace == rd->dacl->nace) ? RADIUS_CODE_ACCESS_ACCEPT : RADIUS_CODE_ACCESS_CHALLENGE, NULL);
     return;
 
   fail:

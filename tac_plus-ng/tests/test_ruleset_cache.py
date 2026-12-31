@@ -103,7 +103,10 @@ class TacacsField(DaemonTestCase):
             self.assertEqual(f.read().count("cached: permit (profile: ok)"), 1)
 
     def test_malformed_answer_of_an_earlier_attempt(self):
-        """A malformed backend answer fails each rule of its session; a later session with a good answer is not denied."""
+        """A malformed backend answer ends its session; a later session on the connection with a good answer passes.
+
+        "password max-attempts = 2": the session ends at the malformed answer, without a second prompt.
+        """
         d = self.start_daemon(Stub.module(childs=(1, 1)) + """
 	user backend = mavis
 	login backend = mavis
@@ -119,16 +122,14 @@ class TacacsField(DaemonTestCase):
         s = c.session()
         stub.set(users={"alice": {"password": "pw", "memberof": '"cn=staff,dc=example" "cn=x,dc=example"'}})
         self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII).status_name, "GETPASS")
-        self.assertEqual(s.cont("pw").status_name, "GETPASS")
-        # another password: the daemon refuses a password that failed before
+        self.assertEqual(s.cont("pw").status_name, "FAIL")
         stub.set(users={"alice": {"password": "pw2"}})
-        self.assertEqual(s.cont("pw2").status_name, "FAIL")
         s = c.session()
         self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII).status_name, "GETPASS")
         self.assertEqual(s.cont("pw2").status_name, "PASS")
 
     def test_malformed_answer_after_a_cached_permit(self):
-        """A session with a malformed backend answer does not take a cached permit and its MOTD."""
+        """A session with a malformed backend answer after a cached permit ends with FAIL, without the MOTD of the permit."""
         d = self.start_daemon(Stub.module(childs=(1, 1)) + """
 	login backend = mavis
 	password max-attempts = 2
@@ -145,9 +146,7 @@ class TacacsField(DaemonTestCase):
         s = c.session()
         stub.set(users={"alice": {"password": "pw", "memberof": '"cn=staff,dc=example" "cn=x,dc=example"'}})
         self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII).status_name, "GETPASS")
-        self.assertEqual(s.cont("pw").status_name, "GETPASS")
-        stub.set(users={"alice": {"password": "pw2"}})
-        r = s.cont("pw2")
+        r = s.cont("pw")
         self.assertEqual(r.status_name, "FAIL")
         self.assertNotIn("welcome", r.server_msg)
 
