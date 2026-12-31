@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 5420406011a7edbbbce7e1691a71aaab409085f5 $
+   $Id: 44ed497fc347f32baac39d50e7a3c3bef0baf460 $
      __________________________________________________________
 
    Table of Contents
@@ -1809,7 +1809,10 @@ script out {
        to a value smaller than 11, the dynamic user object is
        valid for the current TACACS+ session only. This also
        applies to a negative value and to the default realm.
-       Default is 120 seconds. By default, the daemon does not
+       Default is 120 seconds. For each module chain, the cache
+       keeps one answer for a user for all devices of the realm.
+       For a back-end whose answer depends on the device, see the
+       section Realm Inheritance. By default, the daemon does not
        keep the password of a user from a back-end that sends
        PASSWORD_ONESHOT: each password login of that user goes to
        the back-end. In the cache period, an empty password at an
@@ -2657,6 +2660,47 @@ id = spawnd {
    them, but the user cache timeout of the module does (default:
    120 seconds). Do not put a password into the profile of an INFO
    or AUTH answer.
+
+   The key of a cached MAVIS user is the user name and the module
+   chain. The key does not include the device. A new INFO or AUTH
+   answer for the user that the daemon caches, for example the
+   answer of a login on another device, replaces the cached entry.
+   With mavis authcache, a login that the cache answers sends no
+   AUTH query: the login then also gets the cached answer. Some
+   back-ends give an answer that depends on the device: they read
+   the device address (SERVERIP) of the query. Examples are
+   mavis_tacplus_radius.pl with the Authen::Radius Perl module and
+   a RADIUS server that has a policy for each NAS (the script then
+   sends an IPv4 device address as NAS-IP-Address), and a script
+   back-end that reads the device address. For such a back-end,
+   set mavis cache timeout = 0 in all realms that use the
+   back-end, also in a child realm that sets its own mavis cache
+   timeout. Else, in the cache period, a device can get the answer
+   that another device got at the last login of the user, for
+   example another profile. To keep a cache for such a back-end,
+   use the tacinfo_cache module with its default hash. Do this
+   only if all requests with the same hash need the same answer,
+   and if the kept answer is sufficient for each later
+   authorization. The module answers an authorization from the
+   kept user attributes. It does not keep the command (ARGS),
+   VERDICT or RARGS, and the default hash does not include the
+   CUSTOM attributes. This hash includes the device address, thus
+   the module keeps an answer for each device. The default hash
+   also includes the client address (IPADDR) and the certificate
+   data. The daemon sends IPADDR only if it accepts the client
+   address of the request as valid. It sends the text that the
+   device sent. If IPADDR in the authorization is different from
+   the login (another text, or no IPADDR), the hash is different.
+   If the module has no file for this hash, or only an expired
+   file, the INFO query goes to the back-end. A RADIUS back-end
+   cannot answer it. If the module has a file for this hash from
+   an earlier login that is not expired, it gives the answer of
+   that login. If the client address and the certificate do not
+   change the answer, hash = USER,REALM,SERVERIP keeps one answer
+   for each device. radmavis and radmavis-mt do not send the
+   device address to the RADIUS server, and the LDAP back-ends do
+   not read the device address or the client address: their answer
+   does not depend on the device.
      __________________________________________________________
 
 4.10. Railroad Diagrams
@@ -5034,12 +5078,33 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
        seconds, the module sends the INFO requests after this time
        to the RADIUS backend. Then the user data of the AUTH
        answer is not available, and the authorizations can fail.
+       With mavis_tacplus_radius.pl, also set mavis cache timeout
+       = 0 in the realm, as the sample does. With Authen::Radius,
+       the script sends an IPv4 device address as NAS-IP-Address,
+       thus a RADIUS server with a policy for each NAS can give an
+       answer for each device. The realm cache keeps one answer
+       for a user for all devices. With the realm cache, a device
+       can get the answer of the last login of the user on another
+       device. The default hash of tacinfo_cache includes the
+       device address, thus the module keeps an answer for each
+       device. It also includes the client address: see the
+       section Realm Inheritance.
 
    or
 
      * single-connection is used and
      * mavis cache timeout is set to a sufficiently high value
        that covers the user's (expected) maximum login time.
+
+   This second choice is correct only if the RADIUS server gives
+   the same answer for the user on all devices that use the same
+   realm and module chain. In a worker process, the realm cache
+   keeps one answer for the user for all these devices. Each AUTH
+   answer for the user that the daemon caches replaces this
+   answer. Each worker process has its own cache. After a new
+   connection, the requests can go to another worker process that
+   has no cached answer for the user. Then the user is unknown for
+   the authorizations.
 
    Alternatively to mavis_tacplus_radius.pl the pamradius program
    may called by the external module. Results should be roughly
@@ -5067,7 +5132,13 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
 
 ## Use tacinfo_cache to cache authorization data to disk.
 ## RADIUS cannot answer INFO requests, so keep the AUTH answer with no t
-ime limit:
+ime limit.
+## The answer of mavis_tacplus_radius.pl can depend on the device. The d
+efault
+## hash keeps an answer for each device, but the realm cache keeps one a
+nswer
+## for all devices, so switch the realm cache off:
+mavis cache timeout = 0
 mavis module = tacinfo_cache {
     directory = /tmp/tacinfo
     user cache timeout = none
