@@ -22,6 +22,10 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <signal.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include "misc/io.h"
 #include "misc/io_sched.h"
 #include "misc/memops.h"
@@ -1352,5 +1356,63 @@ void mavis_stderr_drain(struct mavis_stderr **list)
 	// 256 reads cover 1 MiB, the default largest pipe of an unprivileged process (Linux)
 	for (int i = 0; i < 256 && stderr_read(e) > 0; i++);
 	stderr_end(e, -1);
+    }
+}
+
+int mavis_child_pidfd(pid_t pid)
+{
+#ifdef SYS_pidfd_open
+    // close-on-exec is the default of pidfd_open(2)
+    return (int) syscall(SYS_pidfd_open, pid, 0);
+#else
+    return -1;
+#endif
+}
+
+struct mavis_retired {
+    struct io_context *io;
+    struct mavis_retired *next;
+    struct mavis_retired **prev;
+    int pidfd;
+};
+
+// the pidfd is readable when the child ended
+static void retired_end(struct mavis_retired *r, int cur __attribute__((unused)))
+{
+    io_close(r->io, r->pidfd);
+    *r->prev = r->next;
+    if (r->next)
+	r->next->prev = r->prev;
+    free(r);
+}
+
+void mavis_child_retire(struct io_context *io, int pidfd, struct mavis_retired **list)
+{
+    if (pidfd < 0)
+	return;
+    struct mavis_retired *r = Xcalloc(1, sizeof(struct mavis_retired));
+    r->io = io;
+    r->pidfd = pidfd;
+    r->next = *list;
+    if (r->next)
+	r->next->prev = &r->next;
+    r->prev = list;
+    *list = r;
+    io_register(io, pidfd, r);
+    io_clr_cb_o(io, pidfd);
+    io_set_cb_i(io, pidfd, (void *) retired_end);
+    io_set_cb_h(io, pidfd, (void *) retired_end);
+    io_set_cb_e(io, pidfd, (void *) retired_end);
+    io_set_i(io, pidfd);
+}
+
+void mavis_child_retired_end(struct mavis_retired **list)
+{
+    while (*list) {
+#ifdef SYS_pidfd_send_signal
+	// a child that ended gets no signal (ESRCH), also when another process has its pid now
+	syscall(SYS_pidfd_send_signal, (*list)->pidfd, SIGTERM, NULL, 0);
+#endif
+	retired_end(*list, -1);
     }
 }

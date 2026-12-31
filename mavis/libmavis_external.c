@@ -59,6 +59,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
   rb_tree_t *backlog_app_ctx;			\
   rb_tree_t *outgoing;				\
   struct mavis_stderr *errpipes;		\
+  struct mavis_retired *retired;		\
   time_t lastdump;				\
   u_long backlog_cur;				\
   u_long backlog_max;				\
@@ -87,6 +88,7 @@ struct context {
     size_t b_out_off;
     int fd_in;
     int fd_out;
+    int pidfd;
     u_int in_use:1;
     u_int canceled:1;
     u_int once:1;		// a new child does not get the request again
@@ -167,6 +169,8 @@ static void free_context(struct context *ctx)
 	io_close(ctx->mcx->io, ctx->fd_in);
     if (ctx->fd_out > -1)
 	io_close(ctx->mcx->io, ctx->fd_out);
+    if (ctx->pidfd > -1)
+	close(ctx->pidfd);
     free_context_memory(ctx);
 }
 
@@ -341,6 +345,7 @@ static void mavis_drop_in(mavis_ctx *mcx)
 	    av_free(mcx->cx[i]->ac);
 	    free_context(mcx->cx[i]);
 	}
+    mavis_child_retired_end(&mcx->retired);
 
     RB_tree_delete(mcx->backlog_app_ctx);
     RB_tree_delete(mcx->backlog_fifo);
@@ -483,6 +488,9 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 	}
     }
 
+    // the child can still run after the end of stdout: mavis_drop_in() ends it
+    mavis_child_retire(mcx->io, ctx->pidfd, &mcx->retired);
+    ctx->pidfd = -1;
     free_context(ctx);
 
     DebugOut(DEBUG_PROC);
@@ -797,6 +805,7 @@ static int fork_child(mavis_ctx *mcx, int i)
     mcx->cx[i]->mcx = mcx;
     mcx->cx[i]->index = i;
     mcx->cx[i]->pid = childpid;
+    mcx->cx[i]->pidfd = mavis_child_pidfd(childpid);
     mcx->cx[i]->fd_out = fi[1];
     mcx->cx[i]->fd_in = fo[0];
 

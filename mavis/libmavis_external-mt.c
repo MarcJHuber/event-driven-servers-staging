@@ -50,6 +50,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
   int timeout;					\
   struct context *ctx;				\
   struct mavis_stderr *errpipes;		\
+  struct mavis_retired *retired;		\
   rb_tree_t *by_serial;				\
   rb_tree_t *by_app_ctx;			\
   int envcount;					\
@@ -82,6 +83,7 @@ struct context {
     struct iobuf *b_out_last;
     int fd_in;
     int fd_out;
+    int pidfd;
     int result;
     unsigned long long counter;
 };
@@ -267,18 +269,21 @@ static void mavis_drop_in(mavis_ctx *mcx)
     Xfree(&mcx->argv);
 
     if (mcx->ctx) {
-	// child_died() closed both pipes: the child ended, and its pid can belong to another process now
+	// child_died() closed both pipes: the pid can belong to another process now, the retired list ends the child
 	if (mcx->ctx->fd_in > -1) {
 	    io_close(mcx->io, mcx->ctx->fd_in);
 	    io_close(mcx->io, mcx->ctx->fd_out);
 	    kill(mcx->ctx->pid, SIGTERM);
 	    io_child_ign(mcx->ctx->pid);
 	}
+	if (mcx->ctx->pidfd > -1)
+	    close(mcx->ctx->pidfd);
 
 	free_iobufs(mcx->ctx);
 	free(mcx->ctx);
 	mcx->ctx = NULL;
     }
+    mavis_child_retired_end(&mcx->retired);
 
     if (mcx->env) {
 	for (i = 0; i < mcx->envcount; i++)
@@ -326,6 +331,9 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 
 	// the worker ignores SIGCHLD: io_child_reap() never removes the entry
 	io_child_ign(ctx->pid);
+	// the child can still run after the end of stdout: mavis_drop_in() ends it
+	mavis_child_retire(ctx->mcx->io, ctx->pidfd, &ctx->mcx->retired);
+	ctx->pidfd = -1;
 
 	if (ctx->fd_in > -1) {
 	    io_close(ctx->mcx->io, ctx->fd_in);
@@ -617,6 +625,7 @@ static int fork_ctx(mavis_ctx *mcx)
 	mcx->ctx = Xcalloc(1, sizeof(struct context));
     mcx->ctx->mcx = mcx;
     mcx->ctx->pid = ctxpid;
+    mcx->ctx->pidfd = mavis_child_pidfd(ctxpid);
     mcx->ctx->fd_out = fi[1];
     mcx->ctx->fd_in = fo[0];
 

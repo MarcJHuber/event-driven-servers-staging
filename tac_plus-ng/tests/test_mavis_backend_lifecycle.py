@@ -15,7 +15,7 @@ import time
 import unittest
 
 from tactest import LINUX, DaemonTestCase, Syslog, needs_syslog, prefix, run_in_namespace, syslog_outside, tacacs
-from tactest.daemon import STOP_TIMEOUT, sigstop
+from tactest.daemon import STOP_TIMEOUT, alive, sigstop
 from test_mavis import BACKEND, CONNECTION_LOG, PERMIT
 from test_core_files import ptrace_scope
 from test_mavis_backend_fds import HAS_MT
@@ -104,6 +104,18 @@ while True:
     av = mt_request()
     av[b"6"] = b"ACK"
     mt_answer(av)
+"""
+
+# answers ACK, closes stdout and runs on without a read of stdin; creates <argv[1]>/closed.<pid>
+CLOSES_STDOUT_RUNS_ON = START + r"""
+request, answer = (mt_request, mt_answer) if mode == "mt" else (plain_request, plain_answer)
+av = request()
+av[b"6"] = b"ACK"
+answer(av)
+os.close(1)
+open(os.path.join(d, "closed.%d" % pid), "w").close()
+while True:
+    time.sleep(1)
 """
 
 # external-mt: each answer in two writes, the header and then the body after 0.3 s
@@ -540,6 +552,40 @@ class ResultCode(Lifecycle):
         self.check("external-mt", CODE_MT)
 
 
+def wait_gone(test, pids, what, timeout=10):
+    deadline = time.monotonic() + timeout
+    while [p for p in pids if alive(p)]:
+        test.assertLess(time.monotonic(), deadline, "%s %s still run" % (what, [p for p in pids if alive(p)]))
+        time.sleep(0.02)
+
+
+@unittest.skipUnless(LINUX, "the module identifies a child that it no longer uses only with a Linux pidfd")
+class ChildThatClosedStdout(Lifecycle):
+    """A child closes stdout and runs on without a read of stdin. The module no longer uses it, but it ends the child
+    when the worker ends."""
+
+    def check(self, module, mode, options):
+        d = self.start(module, CLOSES_STDOUT_RUNS_ON, mode, options=options, check=False)
+        for user in ("alice", "bob"):
+            with d.connect(timeout=10) as c:
+                self.assertEqual(c.pap(user, "pw").status_name, "PASS")
+        pids = self.wait_for_pids(2)
+        self.wait_for_file("closed.%d" % pids[0])
+        workers = d.workers()
+        d.proc.terminate()
+        self.assertEqual(d.proc.wait(STOP_TIMEOUT), 0)
+        wait_gone(self, workers, "workers")
+        wait_gone(self, pids, "back-ends")
+
+    def test_external(self):
+        # the second request needs a new child: the module took the first one out of its only slot
+        self.check("external", "plain", "childs min = 0\n\t\tchilds max = 1")
+
+    @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
+    def test_external_mt(self):
+        self.check("external-mt", "mt", "")
+
+
 def io_child_list(pid):
     """The pids in the child list of misc/io_child.c in process pid, read from its memory (Linux)."""
     lib = os.path.realpath(os.path.join(prefix(), "lib", "libmavis.so"))
@@ -647,6 +693,19 @@ class NoSignalToAnEndedChild(Lifecycle):
         deadline = time.monotonic() + 2
         while len(self.pids()) < 2 and time.monotonic() < deadline:
             time.sleep(0.02)
+        self.stop(d, self.reuse(first))
+
+    def test_external_child_that_closed_stdout(self):
+        """The child closed stdout and ended later, while the module no longer used it."""
+        if self.outside():
+            return
+        d = self.start("external", CLOSES_STDOUT_RUNS_ON, "plain", check=False)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        # "childs min = 1": the module starts the next child when it sees the end of stdout
+        first, _ = self.wait_for_pids(2)
+        os.kill(first, signal.SIGKILL)
+        wait_gone(self, [first], "the child")
         self.stop(d, self.reuse(first))
 
     @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")

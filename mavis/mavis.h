@@ -652,6 +652,15 @@ void mavis_stderr_start(struct io_context *, int fd, pid_t, const char *name, st
 // Logs the bytes that are in the pipes of the list now, then closes them: no event loop reads them later.
 void mavis_stderr_drain(struct mavis_stderr **list);
 
+// A pidfd of a back-end child (Linux), opened at once after fork(); else -1.
+int mavis_child_pidfd(pid_t);
+// A child that the module no longer uses can still run (it closed stdout). The list keeps its pidfd until the event
+// loop sees the end of the child. A pidfd < 0 is not kept.
+struct mavis_retired;
+void mavis_child_retire(struct io_context *, int pidfd, struct mavis_retired **list);
+// Sends SIGTERM to each child of the list that still runs, and closes the pidfds.
+void mavis_child_retired_end(struct mavis_retired **list);
+
 #if defined(MAVIS_name) && defined(DEBUG)
 #undef DebugIn
 #undef DebugOut
