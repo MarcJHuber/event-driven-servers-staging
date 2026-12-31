@@ -3931,6 +3931,7 @@ int parse_host_profile(struct sym *sym, tac_realm *r, tac_host *host)
     struct regex_scope scope = regex_scope_save();
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
+	sym_free_alias_cursors(sym);
 	regex_scope_restore(&scope);
 	decrypt_free_values();
 	return -1;
@@ -3951,6 +3952,7 @@ int parse_user_profile(struct sym *sym, tac_user *user)
     struct regex_scope scope = regex_scope_save();
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
+	sym_free_alias_cursors(sym);
 	regex_scope_restore(&scope);
 	decrypt_free_values();
 	return -1;
@@ -6547,17 +6549,18 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 		if (np) {
 		    m->type = S_net;
 		    m->s.rhs = np;
-		} else if (m->s.token == S_client || m->s.token == S_clientaddress) {
-		    struct in6_cidr *c = mem_alloc(mem, sizeof(struct in6_cidr));
-		    m->s.rhs = c;
-		    if (!v6_ptoh(&c->addr, &c->mask, sym->buf)) {
+		} else if (m->s.token == S_clientname) {
+		    parse_error_continue(sym, "Net '%s' not found. No client is in it.", sym->buf);
+		    m->type = S_false;
+		} else {
+		    struct in6_cidr c;
+		    if (v6_ptoh(&c.addr, &c.mask, sym->buf))
+			m->s.rhs = m->s.rhs_txt;	// text, compared with the client address text
+		    else {
 			m->type = S_address;
-			sym_get(sym);
-			return p ? p : m;
+			m->s.rhs = mem_copy(mem, &c, sizeof(c));
 		    }
 		}
-		if (!m->s.rhs)
-		    m->s.rhs = m->s.rhs_txt;
 		sym_get(sym);
 		return p ? p : m;
 	    }
@@ -6858,6 +6861,8 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
     case S_time:
 	res = eval_timespec((struct mavis_timespec *) m->s.rhs, NULL);
 	return tac_script_cond_eval_res(session, m, res);
+    case S_false:
+	return tac_script_cond_eval_res(session, m, 0);
     case S_member:
 	if (session->user)
 	    res = tac_group_check(m->s.rhs, session->user->groups, NULL);
@@ -6995,6 +7000,7 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 	    v = &session->cmdline;
 	    break;
 	case S_nac:
+	case S_client:
 	case S_clientaddress:
 	    v = &session->nac_addr_ascii;
 	    break;

@@ -108,6 +108,12 @@ class BackendFileForms(DaemonTestCase):
         self.assertEqual(self.user_login('{ include = "%s" }' % self.files["profile.cfg"]), ("FAIL", True))
         self.assertIn("'include' " + REFUSED, self.log())
 
+    def test_user_profile_include_after_a_condition(self):
+        """The parser reads the token after the ")" of a condition before it parses the condition."""
+        profile = '{ profile { script { if (service == shell) include = "%s" permit } } }' % self.files["profile.cfg"]
+        self.assertEqual(self.user_login(profile), ("FAIL", True))
+        self.assertIn("'include' " + REFUSED, self.log())
+
     def form(self, kind):
         """A "file" form of upstream 650 for addresses.txt: a keyword, a file:// URL, another URL or a pattern."""
         path = self.files["addresses.txt"]

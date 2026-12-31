@@ -388,6 +388,7 @@ struct sym {
     u_int quoted:1;
     u_int noescape:1;
     u_int nowarn:1;
+    u_int line_fixed:1;		/* newlines do not count: the parser of a condition, see sym_normalize_cond_start() */
     char ch[4];			/* current parse character */
     char chlen;			/* current parse character length */
     enum token code;		/* parser output */

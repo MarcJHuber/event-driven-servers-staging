@@ -517,7 +517,7 @@ static void getsym(struct sym *sym)
 	    sym->code = S_eof;
 	    return;
 	case '\n':
-	    sym->line++;
+	    sym->line += !sym->line_fixed;
 	case '\r':
 	case '\t':
 	case ' ':
@@ -596,13 +596,13 @@ static void getsym(struct sym *sym)
 		if (*sym->ch == (char) EOF)
 		    parse_error(sym, "EOF unexpected");
 		if (*sym->ch == '\n')
-		    sym->line++;
+		    sym->line += !sym->line_fixed;
 		if (!sym->noescape && *sym->ch == '\\') {
 		    char scc, sc = 0;
 		    sym_getchar(sym);
 		    scc = *sym->ch;
 		    if (scc == '\n')
-			sym->line++;
+			sym->line += !sym->line_fixed;
 		    sym_getchar(sym);
 		    switch (scc) {
 		    case 'a':
@@ -2074,13 +2074,14 @@ struct mavis_cond *mavis_cond_new(struct sym *sym, mem_t *mem, enum token type)
     return m;
 }
 
-// A parser for text that parent read: it has the restrictions of parent, and
+// A parser for text that parent read, which all is at filename and line: it has the restrictions of parent, and
 // parse_error() frees it and goes on with the error handling of parent.
-static struct sym *sym_child_new(struct sym *parent, char *in, size_t len)
+static struct sym *sym_child_new(struct sym *parent, char *in, size_t len, char *filename, u_int line)
 {
     struct sym *sym = Xcalloc(1, sizeof(struct sym));
-    sym->filename = Xstrdup(parent->filename);
-    sym->line = parent->line;
+    sym->filename = Xstrdup(filename);
+    sym->line = line;
+    sym->line_fixed = 1;
     sym->in = sym->tin = Xcalloc(1, len + 1);
     memcpy(sym->in, in, len);
     sym->len = sym->tlen = (int) len;
@@ -2332,6 +2333,11 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 	enum token prev = S_unknown;
 #define EC_MAX 1024
 	int e[EC_MAX], ec = 0;
+	// the place of the '(': an include can end before the ')' and free sym->filename
+	size_t filename_size = strlen(sym->filename) + 1;
+	char filename[filename_size];
+	memcpy(filename, sym->filename, filename_size);
+	u_int line = sym->line;
 
 	sym_get(sym);		// S_leftbra
 
@@ -2420,7 +2426,8 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 	    prev = sym->code;
 	    *b++ = ' ';
 
-	    ptrdiff_t raw_len = sym->tin - 1 - sym->raw;
+	    // the token ends where the character after it starts; at the end of the text no character follows
+	    ptrdiff_t raw_len = (*sym->ch == CHAREOF ? sym->tin : sym->start) - sym->raw;
 	    if (raw_len > be - b)
 		parse_error(sym, "Condition too long.");
 	    if (raw_len > 0) {
@@ -2431,7 +2438,7 @@ int sym_normalize_cond_start(struct sym *sym, struct sym **mysym)
 	    sym->flag_parse_pcre = 0;
 	}
 
-	*mysym = sym_child_new(sym, buf, b - buf);
+	*mysym = sym_child_new(sym, buf, b - buf, filename, line);
 	return -1;
     }
     return 0;
