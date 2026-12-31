@@ -10460,7 +10460,7 @@ class ModuleScriptAtExit(DaemonTestCase):
         with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "detect_leaks=1:fast_unwind_on_malloc=0"}):
             d, worker = self.retire(check=False)
         report = ""
-        for path in glob.glob(os.path.join(d.tmp, "*san.%d" % worker)):
+        for path in glob.glob(os.path.join(glob.escape(d.tmp), "*san.%d" % worker)):
             with open(path) as f:
                 report += f.read()
         # the configuration pools always leak: a complete, symbolized report has them
@@ -10901,7 +10901,7 @@ def worker_leaks(test, d, worker):
         time.sleep(0.1)
     test.assertFalse(daemon_alive(pid, start), "worker %d did not exit" % pid)
     report = ""
-    for path in glob.glob(os.path.join(d.tmp, "*san.%d" % pid)):
+    for path in glob.glob(os.path.join(glob.escape(d.tmp), "*san.%d" % pid)):
         with open(path) as f:
             report += f.read()
     # the configuration pools always leak: a complete, symbolized report has them

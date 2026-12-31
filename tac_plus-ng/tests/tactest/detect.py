@@ -76,7 +76,10 @@ def _size(path):
 
 
 def sanitizer_reports(tmp):
-    return {p: _size(p) for p in glob.glob(os.path.join(tmp, "asan.*")) + glob.glob(os.path.join(tmp, "ubsan.*"))}
+    found = []
+    for kind in ("asan", "ubsan"):
+        found += glob.glob(os.path.join(glob.escape(tmp), kind + ".*"))
+    return {p: _size(p) for p in found}
 
 
 def tcp_sockets(pid):
@@ -115,7 +118,7 @@ class Baseline:
         self.mavis_children = {pid for pid, start in self.processes.items()
                                if pid not in self.workers and alive(pid, start)}
         self.sockets = {pid: tcp_sockets(pid) for pid in self.workers} if LINUX else {}
-        names = set(daemon.LOGS) | {os.path.basename(p)[:-4] for p in glob.glob(os.path.join(daemon.tmp, "*.log"))}
+        names = set(daemon.LOGS) | {os.path.basename(p)[:-4] for p in glob.glob(os.path.join(glob.escape(daemon.tmp), "*.log"))}
         self.logs = {name: daemon.log_size(name) for name in names}
 
     @property

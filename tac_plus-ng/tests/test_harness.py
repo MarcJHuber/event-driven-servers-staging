@@ -2166,6 +2166,23 @@ class ScratchProbe(DaemonTestCase):
                              ["failed", "subtest"], proc.stdout)
 
 
+class ScratchPathCharacters(DaemonTestCase):
+    """A scratch directory path with a character that glob or string.Template reads as syntax."""
+
+    CONFIG = None
+
+    def test_sanitizer_report_in_a_path_with_glob_characters(self):
+        """The crash detectors find a sanitizer report in a scratch directory that has "[" in its path."""
+        def write_report():     # in spawnd before its execve(); start_daemon() adds the daemon to _scratch first
+            with open(os.path.join(self._scratch[-1].tmp, "ubsan.4242"), "a") as f:
+                f.write("runtime error: during the start\n")
+        d = self.start_daemon(POLICY, name="glob-[x]", preexec_fn=write_report)
+        sanitizer = d.baseline.sanitizer()
+        d.baseline = None       # the report is the subject of this test, not a failure of it
+        self.assertIn("[x]", d.tmp)
+        self.assertEqual([p.splitlines()[0] for p in sanitizer], ["sanitizer report ubsan.4242:"])
+
+
 # argv: script, "opened" marker, "release" FIFO, python, directory of mavis.py; only shell builtins, so no
 # process of the wrapper dies during the test
 SLOW_START = """\
