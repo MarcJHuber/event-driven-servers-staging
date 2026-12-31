@@ -844,14 +844,17 @@ class Slapd:
     """slapd on 127.0.0.1, configuration and database in directory/"slapd data" (the blank tests the quoting)."""
 
     def __init__(self, directory, entries="", tls="", starttls=False, root_dse="by * read", access=ACCESS, *, acl="",
-                 sizelimit="unlimited", addr="127.0.0.1", database="", modules_more="", ldapi=False, port=None):
+                 sizelimit="unlimited", addr="127.0.0.1", database="", modules_more="", ldapi=False, port=None,
+                 program=SLAPD):
         """entries: more LDIF entries; tls: TLS lines for slapd.conf, with them slapd listens on ldaps:// only, or on
         ldap:// for StartTLS; root_dse: the "by" clauses of the root DSE.
 
         access: the global access lines of slapd.conf; acl, sizelimit: see slapd.conf. addr: the server address.
         database: more lines for the database section, for example limits; modules_more: more module lines.
         ldapi: also listen on a Unix socket. port: the port of url (default: from free_port()), also before start().
+        program: the slapd executable.
         """
+        self.program = program
         self.scheme = "ldaps" if tls and not starttls else "ldap"
         self.addr = addr
         self.port = port or free_port(addr)     # before the directories: a failed pick leaves none
@@ -881,7 +884,7 @@ class Slapd:
         ldif = os.path.join(directory, "data.ldif")
         with open(ldif, "w") as f:
             f.write(LDIF + entries)
-        p = subprocess.run([SLAPD, "-T", "add", "-f", self.conf, "-l", ldif], stdout=subprocess.PIPE,
+        p = subprocess.run([program, "-T", "add", "-f", self.conf, "-l", ldif], stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, check=False)
         if p.returncode:
             raise AssertionError("slapadd failed:\n" + p.stdout.decode("utf-8", "replace"))
@@ -901,7 +904,7 @@ class Slapd:
         with open(self.log, "ab") as log:
             # -d keeps slapd in the foreground; 256 logs the connections and operations
             urls = self.url + "/" + (" " + self.ldapi_url if self.ldapi_dir else "")
-            self.proc = subprocess.Popen([SLAPD, "-d", "256", "-h", urls, "-f", self.conf],
+            self.proc = subprocess.Popen([self.program, "-d", "256", "-h", urls, "-f", self.conf],
                                          stdout=log, stderr=log, stdin=subprocess.DEVNULL)
         if self.started(offset):
             return
@@ -4249,12 +4252,11 @@ class SlapdStart(unittest.TestCase):
         with open(fake, "w") as f:
             f.write(f"#!{sys.executable}\nREAL = {SLAPD!r}\n" + LATE_LDAPI_SLAPD)
         os.chmod(fake, 0o755)
-        with unittest.mock.patch.object(sys.modules[__name__], "SLAPD", fake):
-            slapd = Slapd(directory, ldapi=True)
-            self.addCleanup(slapd.stop)
-            slapd.start()
-            with socket.socket(socket.AF_UNIX) as s:
-                self.assertEqual(s.connect_ex(os.path.join(slapd.ldapi_dir, "s")), 0)
+        slapd = Slapd(directory, ldapi=True, program=fake)
+        self.addCleanup(slapd.stop)
+        slapd.start()
+        with socket.socket(socket.AF_UNIX) as s:
+            self.assertEqual(s.connect_ex(os.path.join(slapd.ldapi_dir, "s")), 0)
 
 
     def test_start_on_a_given_port_fails_when_it_is_taken(self):
@@ -4275,21 +4277,17 @@ class SlapdStart(unittest.TestCase):
         """Another socket binds the port of free_port() before slapd: start() fails after one start, with the slapd log."""
         directory = tempfile.mkdtemp(prefix="slapd-start-")
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
-        ports = []
-
-        def free_port_taken(address, *args, real=free_port):
-            ports.append(real(address, *args))
-            holder = socket.socket()
-            self.addCleanup(holder.close)
-            holder.bind((address, ports[-1]))
-            return ports[-1]
-        with unittest.mock.patch.object(sys.modules[__name__], "free_port", free_port_taken):
-            slapd = Slapd(directory)
-            self.addCleanup(slapd.stop)
-            with self.assertRaisesRegex(AssertionError, r"slapd did not start(.|\n)*daemon: bind\(\d+\) failed errno=%d "
-                                        % errno.EADDRINUSE):
-                slapd.start()
-        self.assertEqual(ports, [slapd.port])
+        slapd = Slapd(directory)
+        self.addCleanup(slapd.stop)
+        port = slapd.port
+        holder = socket.socket()
+        self.addCleanup(holder.close)
+        holder.bind(("127.0.0.1", port))
+        bind_failed = r"daemon: bind\(\d+\) failed errno=%d " % errno.EADDRINUSE
+        with self.assertRaisesRegex(AssertionError, r"slapd did not start(.|\n)*" + bind_failed):
+            slapd.start()
+        self.assertEqual(slapd.port, port)
+        self.assertEqual(len(re.findall(bind_failed, slapd.log_after(0))), 1, "more than one start")
 
     def test_start_failure_has_the_log(self):
         """slapd that stops at its start: start() fails with the slapd log."""
@@ -4321,7 +4319,6 @@ class ListenerStop(unittest.TestCase):
                  ("BindProxy", lambda: BindProxy(port, READER, None), "close"),
                  ("StartTlsProxy", lambda: StartTlsProxy(port), "close"), ("DropProxy", DropProxy, "stop"),
                  ("SecondBoundaryProxy", lambda: SecondBoundaryProxy(port, 1), "stop"))
-        real_close = socket.socket.close
         for name, make, stop in cases:
             with self.subTest(name):
                 before = set(threading.enumerate())
@@ -4329,12 +4326,15 @@ class ListenerStop(unittest.TestCase):
                 (thread,) = [t for t in set(threading.enumerate()) - before if t.name.endswith("(accept)")]
                 alive_at_close = []
 
-                def close(sock, listener=listener, thread=thread, alive_at_close=alive_at_close):
-                    if sock is listener.sock:
+                class Recording(socket.socket):
+                    """The listener itself, with a close() that records if its accept() thread still runs."""
+                    __slots__ = ()
+
+                    def close(self, thread=thread, alive_at_close=alive_at_close):
                         alive_at_close.append(thread.is_alive())
-                    real_close(sock)
-                with unittest.mock.patch.object(socket.socket, "close", close):
-                    getattr(listener, stop)()
+                        super().close()
+                listener.sock.__class__ = Recording
+                getattr(listener, stop)()
                 self.assertEqual(alive_at_close[:1], [False])
                 self.assertEqual(listener.sock.fileno(), -1)
 
