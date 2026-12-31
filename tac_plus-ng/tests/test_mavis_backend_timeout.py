@@ -110,10 +110,11 @@ class ExternalTimeout(DaemonTestCase):
         self.assertEqual([user for _, user in self.requests()], ["hang", "alice"])
 
     def test_late_answer(self):
-        """The ACK that comes after the timeout does not apply to the next request (NAK)."""
+        """The NAK that comes after the timeout does not apply to the next request: bob gets the ACK of his own
+        answer before his timeout."""
         self.assertEqual(self.pap("late")[0], "FAIL")
         self.forget_stopped("late")
-        self.assertEqual(self.pap("bob")[0], "FAIL")
+        self.assertEqual(self.pap("bob")[0], "PASS")
         self.assertEqual(self.pap("alice")[0], "PASS")
         self.check_late_child()
 
@@ -142,7 +143,7 @@ class ExternalMtTimeout(ExternalTimeout):
         """external-mt does not stop its back-end."""
 
     def check_late_child(self):
-        """external-mt: the back-end sent the late ACK while it had the request of bob, and it stays."""
+        """external-mt: the back-end sent the late NAK while it had the request of bob, and it stays."""
         self.assertTrue(os.path.exists(self.journal + ".late"))
         self.assertEqual(len({pid for pid, _ in self.requests()}), 1)
 
@@ -175,7 +176,7 @@ class ExternalMtQueuedRequestTimeout(DaemonTestCase):
             self.assertLess(time.monotonic(), deadline, "no request in the pipe to the back-end")
             time.sleep(0.02)
         with d.connect(timeout=TIMEOUT + 8) as c:
-            self.assertEqual(c.pap("bob", "pw").status_name, "FAIL")
+            self.assertEqual(c.pap("dave", "pw").status_name, "FAIL")
         self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "FAIL")
         open(path + ".go", "w").close()
         with d.connect(timeout=TIMEOUT + 8) as c:

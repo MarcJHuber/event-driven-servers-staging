@@ -9,7 +9,7 @@ Each request becomes one JSON line in <journal>: pid, and av, the attributes but
 <journal>.ready exists), and the back-end reads nothing until <journal>.go exists (<journal>.level has the bytes in
 the pipe); then as "users".
 "users": the user name decides. User "hang" gets no answer, "slow" gets ACK after
-SLOW seconds, "late" gets ACK after LATE seconds (then <journal>.late exists), "bob" gets NAK (with "mt" only after
+SLOW seconds, "late" gets NAK after LATE seconds (then <journal>.late exists), "bob" gets ACK (with "mt" only after
 <journal>.late exists), "deaf" ("plain" only) ignores SIGTERM and gets no answer (the process blocks for DEAF seconds),
 each other user gets ACK.
 """
@@ -25,7 +25,7 @@ import threading
 import time
 
 SLOW = 1
-LATE = 4
+LATE = 3
 DEAF = 60
 MT_MAGIC = 0x4d610001       # MAVIS_EXT_MAGIC_V1, mavis/mavis.h
 F_SETPIPE_SZ = 1031
@@ -63,14 +63,14 @@ def main(mode, behaviour, journal):
             time.sleep(SLOW)
         if user == "late":
             time.sleep(LATE)
-            reply(av, b"ACK")
+            reply(av, b"NAK")
             open(late, "w").close()
             return
         if user == "bob":
             deadline = time.monotonic() + 10
             while mode == "mt" and not os.path.exists(late) and time.monotonic() < deadline:
                 time.sleep(0.02)
-            reply(av, b"NAK")
+            reply(av, b"ACK")
             return
         reply(av, b"ACK")
 
