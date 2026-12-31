@@ -150,7 +150,8 @@ acl accept ::1</screen>
             </para>
             <para>This is optional; by default the daemon listens on all
             available IP addresses, both v4 and v6.
-            If the system sets <literal>IPV6_V6ONLY</literal> by default (Linux with <literal>net.ipv6.bindv6only = 1</literal>, OpenBSD), a listener without an address takes IPv6 connections only. The log line of the bind tells which addresses it takes.</para>
+            If the system sets <literal>IPV6_V6ONLY</literal> by default (Linux with <literal>net.ipv6.bindv6only = 1</literal>, OpenBSD), a listener without an address takes IPv6 connections only. The log line of the bind tells which addresses it takes.
+            At its first bind, a listener without an address also logs a warning (syslog severity <literal>WARNING</literal>), for example <literal>listener [::]:49 (tcp) has no address and takes connections on all IPv6 and IPv4 addresses; set "address" to the management address</literal>. In the foreground (not from inetd), the warning of a bind at the start or in the new image after a SIGHUP also goes to standard error. To keep a listener on all addresses without the warning, set the wildcard address of its bind line explicitly, for example <literal>address = ::</literal>. <literal>address = 0.0.0.0</literal> takes IPv4 connections only.</para>
             <para>Set the address of the management network of the host, so that the daemon does not take connections on its other addresses.</para>
           </listitem>
           <listitem>

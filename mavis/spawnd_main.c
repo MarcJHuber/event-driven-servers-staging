@@ -608,6 +608,7 @@ static void adopt_listener(struct spawnd_context *ctx)
 	ctx->fn = fd;
 	ctx->port = su_get_port(&ctx->sa);
 	ctx->inherited = 1;
+	ctx->warn_no_address = 0;	// it warned in an earlier image
 	return;
     }
 }
@@ -711,9 +712,18 @@ static void log_bind_succeeded(struct spawnd_context *ctx, int inherited)
 	snprintf(vrf, sizeof(vrf), "%d", ctx->vrf_id);
 #endif
     // the realm comes last: it can hold ", " or ")"
-    snprintf(facts, sizeof(facts), "%s%s%s%s%s%s%s%s", listener_protocol(ctx), listener_scope(ctx, &sa), tls ? (dgram ? ", dtls" : ", tls") : "",
+    const char *scope = listener_scope(ctx, &sa);
+    snprintf(facts, sizeof(facts), "%s%s%s%s%s%s%s%s", listener_protocol(ctx), scope, tls ? (dgram ? ", dtls" : ", tls") : "",
 	     (*vrf_name || *vrf) ? ", vrf " : "", vrf_name, vrf, ctx->tag_len ? ", realm " : "", ctx->tag);
     const char *address = su_ntoa(&sa, buf, (socklen_t) sizeof(buf));
+    if (ctx->warn_no_address) {	// once: not at a retry, a rebind or in the next image; before the bind line
+	snprintf(line, sizeof(line), "listener [%s]:%s (%s) has no address and takes connections on %s; set \"address\" to the management address",
+		 address ? address : "?", port, listener_protocol(ctx), *scope ? scope + 2 : "all addresses");
+	logwarn("%s", line);
+	if (bind_errors_to_stderr)
+	    to_stderr("%s\n", line);
+	ctx->warn_no_address = 0;
+    }
     snprintf(line, sizeof(line), "bind to [%s]:%s succeeded%s (%s)", address ? address : "?", port,
 	     inherited ? " (kept across restart)" : (ctx->socktype ? "" : " (via inetd)"), facts);
     for (char *c = line; *c; c++)	// a path, a realm or a VRF can hold a line feed

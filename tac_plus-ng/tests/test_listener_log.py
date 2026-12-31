@@ -19,7 +19,8 @@ from tactest.daemon import TCP_LISTEN, features, free_port, sanitizer_env, tcp_f
 from test_process import LISTEN_FAILS, POLICY, wait_for
 
 INFO = syslog.LOG_INFO
-# getsockopt(IPV6_V6ONLY) and getsockname() of a listening socket fail, as under a system call filter
+WARNING = syslog.LOG_WARNING
+# the first getsockopt(IPV6_V6ONLY) and each getsockname() of a listening socket fail, as under a system call filter
 QUERIES_FAIL = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -34,7 +35,8 @@ static int real_getsockopt(int fd, int level, int name, void *value, socklen_t *
 
 int getsockopt(int fd, int level, int name, void *value, socklen_t *len)
 {
-    if (level == IPPROTO_IPV6 && name == IPV6_V6ONLY) {
+    static int v6only_calls;
+    if (level == IPPROTO_IPV6 && name == IPV6_V6ONLY && !v6only_calls++) {   // a second query would answer
         errno = EPERM;
         return -1;
     }
@@ -78,6 +80,11 @@ INETD = " (via inetd)"
 def bind_line(address, port, facts, how=""):
     """The line of main ("bind to [address]:port succeeded" and its suffix), then the new facts in parentheses."""
     return "bind to [%s]:%s succeeded%s (%s)" % (address, port, how, facts)
+
+
+def no_address_warning(address, port, scope, protocol="tcp"):
+    return 'listener [%s]:%s (%s) has no address and takes connections on %s; set "address" to the management address' % (
+        address, port, protocol, scope)
 
 
 def wildcard_scope():
@@ -140,6 +147,10 @@ class ListenerLog(DaemonTestCase):
         """The "bind to ... succeeded" syslog lines."""
         return [(p, t) for p, t in self.messages() if re.match(r"bind to \S+ succeeded", t)]
 
+    def warnings(self):
+        """(priority, text) of the syslog warnings about a listener without an address."""
+        return [(p, t) for p, t in self.messages() if " has no address " in t]
+
     def wait_lines(self, count):
         wait_for(self, lambda: len(self.listener_lines()) >= count,
                  lambda: "fewer than %d listener lines: %r" % (count, self.messages()))
@@ -176,12 +187,14 @@ class ListenerLines(ListenerLog):
     def start(self):
         self.log = Syslog(self)
         self.wild = free_port(wildcard_scope()[0])
+        self.explicit = free_port(wildcard_scope()[0])     # the wildcard written out: no warning
         # "port = 0": the line has the port that the kernel gave
         d = self.start_daemon(POLICY, check=False, udp=True, listen=self.LISTEN,
-                              spawnd="\tlisten { port = %d }\n\tlisten { address = 127.0.0.1 port = 0 }\n%s"
-                              % (self.wild, self.mapped_line()))
+                              spawnd="\tlisten { port = %d }\n\tlisten { address = 127.0.0.1 port = 0 }\n"
+                                     "\tlisten { address = %s port = %d }\n%s"
+                              % (self.wild, wildcard_scope()[0], self.explicit, self.mapped_line()))
         wait_for(self, lambda: len(d.workers()) == 3, lambda: "not three workers: %s" % d.workers())
-        known = {d.port, self.wild, self.mapped} | {p for name, p in d.ports.items() if name != "dtls"}
+        known = {d.port, self.wild, self.explicit, self.mapped} | {p for name, p in d.ports.items() if name != "dtls"}
         (self.zero,) = {port for port, state in tcp_fds(d.pid) if state == TCP_LISTEN} - known
         self.count = len(self.expected(d))
         return d
@@ -202,6 +215,7 @@ class ListenerLines(ListenerLog):
             "linefeed": bind_line("127.0.0.1", d.ports["linefeed"], "tcp, realm a?b", how),
             "delimiters": bind_line("127.0.0.1", d.ports["delimiters"], "tcp, realm a, vrf b) (c", how),
             "wildcard": bind_line(address, self.wild, "tcp, " + scope, how),
+            "explicit wildcard": bind_line(address, self.explicit, "tcp, " + scope, how),
             "port 0": bind_line("127.0.0.1", self.zero, "tcp", how),
         }
         if self.mapped:
@@ -228,6 +242,13 @@ class ListenerLines(ListenerLog):
         self.assertEqual({p for p, _ in lines}, {INFO}, lines)
         self.assertOncePerListener([t for _, t in lines], self.expected(d), "syslog")
         self.assertOncePerListener(self.stderr_lines(d), self.expected(d), "stderr")
+        address, scope = wildcard_scope()
+        warning = no_address_warning(address, self.wild, scope)
+        self.assertEqual(self.warnings(), [(WARNING, warning)])
+        self.assertEqual([line for line in self.stderr(d).splitlines() if " has no address " in line], [warning])
+        # the warning comes first: a test that sees the bind line knows that a warning of the same bind is queued
+        texts = [t for _, t in self.messages()]
+        self.assertLess(texts.index(warning), texts.index(self.expected(d)["wildcard"]), texts)
 
     def test_no_line_for_a_new_worker(self):
         """A worker that spawnd starts after a kill gets its connections from spawnd: no bind, no line."""
@@ -256,29 +277,40 @@ class ListenerLines(ListenerLog):
         wait_for(self, new_worker_serves, "the new worker served no connection", timeout=20)
         self.flush_syslog()
         self.assertOncePerListener([t for _, t in self.listener_lines()], self.expected(d), "syslog")
+        self.assertEqual(len(self.warnings()), 1, self.warnings())
 
     def test_sighup(self):
-        """The new image takes over each listener (one "kept across restart" line) and binds a new one (one line)."""
+        """The new image takes over each listener (one "kept across restart" line) and binds new ones (one line each).
+
+        A listener without an address warns at its first bind only: the one that the new image takes over does not warn again.
+        """
         if syslog_outside(self):
             return
         d = self.start()
         first = len(self.wait_lines(self.count))
+        warned = len(self.warnings())
+        address, scope = wildcard_scope()
         new = free_port("127.0.0.1")
-        d.spawnd += "\tlisten { address = 127.0.0.1 port = %d }\n" % new
+        new_wild = free_port(address)
+        d.spawnd += "\tlisten { address = 127.0.0.1 port = %d }\n\tlisten { port = %d }\n" % (new, new_wild)
         before = len(self.stderr(d))
         d.reload()
         expected = self.expected(d, RESTART)
         expected["new"] = bind_line("127.0.0.1", new, "tcp")
+        expected["new wildcard"] = bind_line(address, new_wild, "tcp, " + scope)
         wait_for(self, lambda: len(self.listener_lines()) >= first + len(expected),
                  lambda: "the new image did not log its listeners: %r" % self.messages())
         wait_for(self, lambda: len(d.workers()) == 3, lambda: "not three workers: %s" % d.workers())
         self.flush_syslog()
         # "port = 0" is not the address of the old socket: the new image closes it and binds a new port
-        known = {d.port, self.wild, self.mapped, new} | {p for name, p in d.ports.items() if name != "dtls"}
+        known = {d.port, self.wild, self.explicit, self.mapped, new, new_wild} | {p for name, p in d.ports.items() if name != "dtls"}
         (self.zero,) = {port for port, state in tcp_fds(d.pid) if state == TCP_LISTEN} - known
         expected["port 0"] = bind_line("127.0.0.1", self.zero, "tcp")
         self.assertOncePerListener([t for _, t in self.listener_lines()[first:]], expected, "syslog after SIGHUP")
         self.assertOncePerListener(self.stderr_lines(d, before), expected, "stderr after SIGHUP")
+        warning = no_address_warning(address, new_wild, scope)
+        self.assertEqual(self.warnings()[warned:], [(WARNING, warning)])
+        self.assertEqual([line for line in self.stderr(d)[before:].splitlines() if " has no address " in line], [warning])
 
 
 @needs_syslog
@@ -309,6 +341,52 @@ class ListenerLineWithWrapper(ListenerLog):
         self.assertGreater(texts.index(line), failed[0], texts)
         self.assertNotIn(line, self.stderr(d))
 
+    def test_no_second_warning_after_a_rebind(self):
+        """"overload = reset" closes the listeners and binds them again: a second bind line, but no second warning."""
+        if syslog_outside(self):
+            return
+        self.log = Syslog(self)
+        address, scope = wildcard_scope()
+        wild = free_port(address)
+        d = Daemon(POLICY, name=self.id().split(".")[-1],
+                   spawnd="\toverload = reset\n\tspawn { users max = 1 }\n\tlisten { port = %d }\n" % wild)
+        self._scratch.append(d)
+        self.addCleanup(self._finish_daemon, d, False)
+        d.start()
+
+        def listening(state):
+            wait_for(self, lambda: ((wild, TCP_LISTEN) in tcp_fds(d.pid)) == state, "the listener did not change its state")
+        listening(True)
+        with d.connect() as c:     # "users max = 1": spawnd closes the listeners
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+            listening(False)
+        listening(True)
+        line = bind_line(address, wild, "tcp, " + scope)
+        wait_for(self, lambda: [t for _, t in self.listener_lines()].count(line) == 2, lambda: "no rebind: %r" % self.messages())
+        self.flush_syslog()
+        self.assertEqual(self.warnings(), [(WARNING, no_address_warning(address, wild, scope))])
+
+    def test_no_second_warning_after_sighup_and_a_failed_listen(self):
+        """The new image takes over the listener, but its listen() fails: the retry binds it again without a warning."""
+        need_compiler()
+        if syslog_outside(self):
+            return
+        self.log = Syslog(self)
+        address, scope = wildcard_scope()
+        wild = free_port(address)
+        d = Daemon(POLICY, name=self.id().split(".")[-1], spawnd="\tlisten { port = %d bind retry delay = 1 }\n" % wild)
+        # the second listen() of each image fails: the one of the listener without an address
+        start_wrapped(self, d, LISTEN_FAILS, LISTEN_FAILS="2")
+        line = bind_line(address, wild, "tcp, " + scope)
+        wait_for(self, lambda: line in [t for _, t in self.listener_lines()], lambda: "no line after the retry: %r" % self.messages())
+        d.reload()
+        wait_for(self, lambda: [t for _, t in self.listener_lines()].count(line) == 2,
+                 lambda: "no line after the retry of the new image: %r" % self.messages())
+        self.flush_syslog()
+        texts = [t for _, t in self.messages()]
+        self.assertEqual(len([t for t in texts if t.startswith("listen (")]), 2, texts)
+        self.assertEqual(self.warnings(), [(WARNING, no_address_warning(address, wild, scope))])
+
     def test_failed_queries(self):
         """getsockname() and getsockopt(IPV6_V6ONLY) fail: the line claims no port and no IPv4 that spawnd did not read."""
         need_compiler()
@@ -327,6 +405,7 @@ class ListenerLineWithWrapper(ListenerLog):
             bind_line("::", wild, "tcp, all IPv6 addresses and maybe IPv4"),
             bind_line("127.0.0.1", "unknown", "tcp"),
         ]))
+        self.assertEqual(self.warnings(), [(WARNING, no_address_warning("::", wild, "all IPv6 addresses and maybe IPv4"))])
 
     def test_unknown_protocol_from_inetd(self):
         """getsockopt(SO_PROTOCOL) fails: the socket from inetd is a stream socket, nothing more is known."""
@@ -363,6 +442,7 @@ class InetdListenerLine(ListenerLog):
         ]))
         self.assertEqual({p for p, _ in lines}, {INFO}, lines)
         self.assertNotIn("succeeded", self.stderr(d))
+        self.assertEqual(self.warnings(), [], "a socket from inetd has no configuration to warn about")
 
     def test_sctp(self):
         """"protocol = SCTP": the socket type is SOCK_STREAM, the line says sctp; the SCTP socket from inetd too."""

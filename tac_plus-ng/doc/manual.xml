@@ -335,7 +335,7 @@ LimitCORE=0</screen>
     #
     # See the spawnd configuration guide for further configuration options.
 }</screen>
-      <para>The master process logs one line for each listener that it binds, for example <literal>bind to [10.0.0.1]:4951 succeeded (tcp, realm customer2)</literal> or <literal>bind to [::]:49 succeeded (tcp, all IPv6 and IPv4 addresses)</literal> (see the <emphasis role="bold">spawnd</emphasis> documentation).</para>
+      <para>The master process logs one line for each listener that it binds, for example <literal>bind to [10.0.0.1]:4951 succeeded (tcp, realm customer2)</literal> or <literal>bind to [::]:49 succeeded (tcp, all IPv6 and IPv4 addresses)</literal> (see the <emphasis role="bold">spawnd</emphasis> documentation). For a listener without <literal>address</literal>, it also logs a warning at the first bind. An explicit wildcard address (<literal>address = ::</literal>) gives no warning.</para>
       <para>The thing that needs some explanation here is
       <emphasis>realms</emphasis>. A <emphasis>realm</emphasis> in <emphasis role="bold">tac_plus-ng</emphasis> summarizes a set of configuration
       options. Realms inherit configurations from their parent realm, including the parent ruleset, which will be evaluated if the local ruleset doesn't exist or doesn't return a verdict.</para>
