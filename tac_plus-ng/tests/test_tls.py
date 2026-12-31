@@ -6554,6 +6554,80 @@ class CrlDirPathBuffer(TlsTestCase):
                          {"tactest-device": "certnas", "tactest-transport": "tls"})
 
 
+class CrlDirEmptyName(TlsTestCase):
+    """tls crl-dir with a chain certificate that has an empty subject or issuer name.
+
+    X509_NAME_print_ex() prints nothing for an empty name, and BIO_read()
+    then returns -1. accept_control_tls() kept this in a size_t: it wrote
+    the string end before its name buffer and, without an AKI, gave md5v()
+    a length of SIZE_MAX. Without an AKI and without an issuer name, no CRL
+    directory applies: the daemon refuses the connection.
+    """
+
+    LISTEN = {"tls": "tls = yes"}
+    BODY = None
+    REFUSED = "cert issuer name not printable"
+
+    @classmethod
+    def empty_name_cert(cls, name, aki):
+        """A self-signed CA certificate with an empty subject and issuer name; aki: with an AKI keyIdentifier."""
+        key, crt, cnf = (cls.ca.path(name + ext) for ext in (".key", ".crt", ".cnf"))
+        with open(cnf, "w") as f:
+            f.write("[req]\ndistinguished_name = dn\n[dn]\n[v3]\nbasicConstraints = critical, CA:true\n"
+                    + ("subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always\n" if aki else
+                       "subjectKeyIdentifier = none\nauthorityKeyIdentifier = none\n"))
+        tls._openssl("req", "-batch", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                     "-sha256", "-days", "2", "-subj", "/", "-config", cnf, "-extensions", "v3",
+                     "-keyout", key, "-out", crt)
+        return crt
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.empty_issuer = cls.empty_name_cert("empty-issuer", aki=False)
+        cls.empty_issuer_aki = cls.empty_name_cert("empty-issuer-aki", aki=True)
+        cls.empty_subject = cls.ca.issue("empty-subject", "/")[0]
+
+    def start(self, debug=1 << 14):     # "cert subject" and the refusal to stderr
+        return self.start_daemon(TLS_REALM % self.paths + '\ttls crl-dir = "$tmp/crl"\n' + POLICY,
+                                 listen=self.LISTEN, debug=debug)
+
+    def connect_with(self, d, extra):
+        """certnas, with extra as a second certificate of its chain."""
+        crt, key = self.certs["certnas"]
+        chain = crt[:-len(".crt")] + "-" + os.path.basename(extra)
+        with open(chain, "w") as f, open(crt) as c, open(extra) as e:
+            f.write(c.read() + e.read())
+        return self.connect(daemon=d, listener="tls", tls=self.ca.context((chain, key)), server_hostname="localhost",
+                            timeout=10.0)
+
+    def stderr(self, d):
+        with open(d.stderr_path, errors="replace") as f:
+            return f.read()
+
+    def test_empty_issuer_name_without_aki_is_refused(self):
+        d = self.start(debug=None)      # no "cert subject": only the issuer name is read
+        self.assertRefused(lambda: self.connect_with(d, self.empty_issuer))
+        self.assertTrue(self.connect(daemon=d).pap("alice", "alicepw").ok)
+
+    def test_refusal_is_logged(self):
+        d = self.start()
+        self.assertRefused(lambda: self.connect_with(d, self.empty_issuer))
+        self.assertIn("rejected (%s)" % self.REFUSED, self.stderr(d))
+
+    def test_empty_issuer_name_with_aki(self):
+        """With an AKI, the issuer name is only logged: the revocation path does not need it."""
+        d = self.start()
+        self.assertEqual(self.device_and_transport(self.connect_with(d, self.empty_issuer_aki)),
+                         {"tactest-device": "certnas", "tactest-transport": "tls"})
+        self.assertNotIn(self.REFUSED, self.stderr(d))
+
+    def test_empty_subject_name(self):
+        d = self.start()
+        self.assertEqual(self.device_and_transport(self.connect_with(d, self.empty_subject)),
+                         {"tactest-device": "certnas", "tactest-transport": "tls"})
+
+
 def _hkdf_expand_label(secret, label, context, length=32):
     """RFC 8446 7.1 HKDF-Expand-Label with SHA-256, for at most one hash length."""
     full = b"tls13 " + label
