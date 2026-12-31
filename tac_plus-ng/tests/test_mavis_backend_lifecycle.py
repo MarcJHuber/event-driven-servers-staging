@@ -15,7 +15,7 @@ import time
 import unittest
 
 from tactest import LINUX, DaemonTestCase, Syslog, needs_syslog, prefix, run_in_namespace, syslog_outside, tacacs
-from tactest.daemon import STOP_TIMEOUT, alive, sigstop
+from tactest.daemon import STOP_TIMEOUT, alive, sanitizers, sigstop
 from test_mavis import BACKEND, CONNECTION_LOG, PERMIT
 from test_core_files import ptrace_scope
 from test_mavis_backend_fds import HAS_MT
@@ -592,17 +592,20 @@ class ChildThatClosedStdout(Lifecycle):
         self.check("external-mt", "mt", "")
 
 
+LIBMAVIS = os.path.join(prefix(), "lib", "libmavis.so")
+
+
 @unittest.skipUnless(has_pidfd(), "pidfd_open(2) and waitid(P_PIDFD) are Linux 5.4 calls")
+@unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
+@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers("lib/libmavis.so"),
+                 "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; the daemon tests use it")
 class ChildPidfd(unittest.TestCase):
     """mavis_child_pidfd() gives a pidfd only of a child of the caller that runs. The worker ignores SIGCHLD, so the
     pid of a child that ended at once can belong to another process before the call. The list of retired children
     keeps the pidfds of the children that run."""
 
     def setUp(self):
-        try:
-            self.lib = ctypes.CDLL(os.path.join(prefix(), "lib", "libmavis.so"))
-        except OSError as e:
-            raise unittest.SkipTest("a sanitizer build loads only after its runtime: %s" % e) from None
+        self.lib = ctypes.CDLL(LIBMAVIS)
         self.lib.mavis_child_retire.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
         self.lib.mavis_child_retired_end.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
 
@@ -774,7 +777,10 @@ class NoSignalToAnEndedChild(Lifecycle):
         # "childs min = 1": the module starts the next child when it sees the end of stdout
         first, _ = self.wait_for_pids(2)
         os.kill(first, signal.SIGKILL)
-        wait_gone(self, [first], "the child")
+        deadline = time.monotonic() + 10
+        while os.path.exists("/proc/%d" % first):
+            self.assertLess(time.monotonic(), deadline, "the child did not end")
+            time.sleep(0.02)
         self.stop(d, self.reuse(first))
 
     @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
