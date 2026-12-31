@@ -3073,6 +3073,15 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
             time.sleep(0.5)
         self.assertHandshakeEnds(self.daemon, s, 0.2)
 
+    @needs_udp_diag
+    def test_long_client_hello_before_the_cookie_ends_the_handshake(self):
+        """Before the cookie, OpenSSL keeps no handshake message above about 17 KB: a fragment of a ClientHello that
+        declares 100000 bytes ends the handshake, and OpenSSL keeps no buffer of that size."""
+        s = self.client()
+        seq = self.hello_retry_request(s, self.hello13())
+        s.send(dtls_record(22, dtls_fragment(1, 1, 100000, 4096, b"\0"), seq))
+        self.assertHandshakeEnds(self.daemon, s, 1.0)
+
     def test_handshake_takes_only_client_hello_records_before_the_cookie(self):
         """Before the cookie, a datagram with a record that is not a ClientHello fragment of message sequence 0 or 1
         is dropped (debug log). The ClientHello with the cookie then completes the handshake."""
