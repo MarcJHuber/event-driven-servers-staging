@@ -484,11 +484,12 @@ int main(int argc, char **argv, char **envp)
 }
 
 #ifdef WITH_SSL
-// 1: a handshake that waits for its cookie drops the datagram, before OpenSSL reads it
+// 1: a handshake that waits for its cookie drops the datagram, before OpenSSL reads it. OpenSSL reads the memory BIO in
+// pieces of its read buffer (more than 16384 bytes), and reads the bytes after a cut inside a record as new records.
 static int dtls_pending_drop(struct context *ctx __attribute__((unused)), const u_char *data __attribute__((unused)), size_t len __attribute__((unused)))
 {
 #ifdef DTLS_PENDING
-    if (ctx->dtls_pending && !dtls_hello_only(data, len)) {
+    if (ctx->dtls_pending && (!dtls_hello_only(data, len) || BIO_ctrl_pending(ctx->rbio) + len > SSL3_RT_MAX_PLAIN_LENGTH)) {
 	report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "DTLS handshake of %s: a datagram of %zu bytes dropped before the cookie", ctx->peer_addr_ascii.txt, len);
 	return 1;
     }

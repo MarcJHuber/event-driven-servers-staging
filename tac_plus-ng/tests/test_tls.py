@@ -3082,6 +3082,40 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
         s.send(dtls_record(22, dtls_fragment(1, 1, 100000, 4096, b"\0"), seq))
         self.assertHandshakeEnds(self.daemon, s, 1.0)
 
+    @needs_udp_diag
+    def test_first_datagrams_above_the_read_buffer(self):
+        """The datagrams that come before the worker takes the handshake go into its read BIO together. OpenSSL reads
+        the BIO in pieces of its read buffer (more than 16384 bytes), and reads the bytes after a cut inside a record
+        as new records. Alert records in the body of a ClientHello fragment after 16 KB must not end the handshake:
+        a datagram above 16384 bytes in the BIO is dropped (debug log). spawnd stops while the datagrams come, so
+        it gives them to the worker in one batch."""
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, debug=1 << 5)     # DEBUG_PACKET_FLAG
+        hello = self.hello13()
+        seq = int.from_bytes(hello[5:11], "big") + 1
+        size = 4000     # spawnd passes datagrams up to 4096 bytes
+        datagrams, total = [hello], len(hello)
+        while total + size < 16500:
+            datagrams.append(dtls_record(22, dtls_fragment(1, 0, 65000, total, bytes(size - 25)), seq + len(datagrams)))
+            total += size
+        alerts = b"".join(dtls_record(21, b"\x02\x28", seq + 1000 + i) for i in range(size // 15))
+        datagrams.append(dtls_record(22, dtls_fragment(1, 0, 65000, total, alerts[:size - 25]), seq + len(datagrams)))
+        s = self.client(d)
+        with open(d.stderr_path) as f:
+            f.seek(0, os.SEEK_END)
+            sigstop(d.pid)
+            try:
+                for datagram in datagrams:
+                    s.send(datagram)
+            finally:
+                os.kill(d.pid, signal.SIGCONT)
+            self.assertEqual(select.select([s], [], [], 5)[0], [s], "no HelloRetryRequest")
+            self.assertHelloRetryRequest(s.recv(65535))
+            time.sleep(0.5)
+            self.assertIn(s.getsockname(), [remote for remote, _ in udp_sockets(d.address, d.ports["dtls"])],
+                          "the handshake ended")
+            log = f.read()
+        self.assertIn("DTLS handshake of 127.0.0.1: a datagram of %d bytes dropped before the cookie" % len(datagrams[-1]), log)
+
     def test_handshake_takes_only_client_hello_records_before_the_cookie(self):
         """Before the cookie, a datagram with a record that is not a ClientHello fragment of message sequence 0 or 1
         is dropped (debug log). The ClientHello with the cookie then completes the handshake."""
