@@ -1,5 +1,7 @@
 #!/usr/local/sbin/tac_plus
 id = spawnd {
+	# Bind each listener to the management address of this host ("address" of "listen" in the spawnd manual):
+	# listen = { address = 192.0.2.10 port = 49 }
 	listen = { port = 49 }
 	spawn = {
 		instances min = 1
@@ -27,6 +29,7 @@ id = tac_plus {
 	pap backend = mavis
 
 	host = world {
+		# Narrow this range to the networks of the devices, for example 192.0.2.0/24 and 2001:db8::/48.
 		address = ::/0
 		prompt = "Welcome\n"
 		enable 15 = clear secret
