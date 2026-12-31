@@ -119,7 +119,7 @@ case "$1" in
 			case "`setpriv --help 2>&1`" in
 			    *--bounding-set*)
 				RUN="setpriv --inh-caps=-all --bounding-set=-all,+`echo $CAPS | sed 's/,/,+/g'` --"
-				$RUN true || exit 1
+				$RUN true || { echo "setpriv cannot apply CAPS. Correct CAPS, or set CAPS=all (for example in a container without CAP_SETPCAP)." ; exit 1 ; }
 				;;
 			esac
 		fi
