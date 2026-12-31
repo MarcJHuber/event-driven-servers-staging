@@ -30,6 +30,8 @@ CapabilityBoundingSet=CAP_NET_RAW
 CapabilityBoundingSet=CAP_DAC_OVERRIDE
 # Password change with pam_unix (group of the new /etc/shadow), UNIX socket listener with userid or groupid:
 CapabilityBoundingSet=CAP_CHOWN
+# Audit records of PAM:
+CapabilityBoundingSet=CAP_AUDIT_WRITE
 # To start the daemon without root, set these and remove userid and groupid (see the same manual section):
 #User=tacacs
 #Group=tacacs

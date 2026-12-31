@@ -105,19 +105,22 @@ case "$1" in
 	    *) echo "CORELIMIT must be 0 or unlimited, not \"$CORELIMIT\"." ; exit 1 ;;
 	esac
 	ulimit -c "$CORELIMIT" || exit 1
-	case "$CAPS" in
-	    all) ;;
-	    ''|,*|*,|*,,*|*[!a-z_,]*|all,*|*,all|*,all,*) echo "CAPS must be all or a list such as net_bind_service,setuid, not \"$CAPS\"." ; exit 1 ;;
-	esac
 	RUN=
-	# only root can limit the bounding set; setpriv of BusyBox has no --bounding-set
-	if [ "$CAPS" != all ] && [ "`id -u`" = 0 ] && setpriv --help 2>&1 | grep -q -e --bounding-set
+	if [ "$1" = "start" ]
 	then
-		RUN="setpriv --bounding-set=-all,+`echo $CAPS | sed 's/,/,+/g'` --"
-		# a wrong name must not stop a running daemon
-		$RUN true || exit 1
+		case "$CAPS" in
+		    all) ;;
+		    ''|,*|*,|*,,*|*[!a-z_,]*|all,*|*,all|*,all,*) echo "CAPS must be all or a list such as net_bind_service,setuid, not \"$CAPS\"." ; exit 1 ;;
+		esac
+		# only root can limit the bounding set; setpriv of BusyBox has no --bounding-set
+		if [ "$CAPS" != all ] && [ "`id -u`" = 0 ] && setpriv --help 2>&1 | grep -q -e --bounding-set
+		then
+			RUN="setpriv --bounding-set=-all,+`echo $CAPS | sed 's/,/,+/g'` --"
+			$RUN true || exit 1
+		fi
 	fi
-	if $PROG -P $CONF ;then
+	# the check runs with the capabilities of the new daemon, before the stop of the old one
+	if $RUN $PROG -P $CONF ;then
 		if [ "$1" = "start" ]
 		then
 			stop 2>/dev/null >&2
