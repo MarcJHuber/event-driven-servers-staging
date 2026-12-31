@@ -20,7 +20,7 @@ from unittest import mock
 
 from tactest import (GROUP_DB, LINUX, DaemonTestCase, Stub, Syslog, config, crypto, features, needs_loopback_net, needs_syslog,
                      prefix, run_with_group_db, sample, syslog_outside)
-from tactest.daemon import cpu_ns, cpu_seconds, parse_only, proc_stat, sanitizers
+from tactest.daemon import cpu_seconds, parse_only, proc_stat, sanitizers
 from tactest.failing_alloc import FailingAlloc
 from tactest.tacacs import (ACCT_FLAG_STOP, AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
                             VERSION_ONE, AuthenReply, Closed, Packet)
@@ -809,8 +809,8 @@ class RefusedAnswerOnTrustingHost(TacPlusTestCase):
 
     def author(self, d, user):
         # authen_method LOCAL (5): the device authenticated the user itself
-        r = d.connect().author(user, ["service=shell", "cmd="], authen_method=5)
-        return r.status_name
+        with d.connect() as c:
+            return c.author(user, ["service=shell", "cmd="], authen_method=5).status_name
 
     def test_groups_filter(self):
         """av_list_refuse(): the FAIL answer keeps the malformed TACMEMBER."""
@@ -1773,6 +1773,7 @@ class SequenceNumber(TacPlusTestCase):
             s = c.session()
             r = s.start(authen_type=AUTHEN_TYPE_ASCII)
             while s.seq_no < 254:
+                self.assertEqual(r.status_name, "GETUSER", r)
                 r = s.cont()
             s.send(Packet.authen_continue())
             self.assertTrue(c.closed(), "the daemon answered packet 255")
@@ -1782,6 +1783,7 @@ class SequenceNumber(TacPlusTestCase):
             s = c.session()
             r = s.start(authen_type=AUTHEN_TYPE_ASCII)
             while s.seq_no < 254:
+                self.assertEqual(r.status_name, "GETUSER", r)
                 r = s.cont()
             s.send(Packet.authen_continue())
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
@@ -2102,7 +2104,7 @@ def remote_peer_that_stops(test, answers):
         while not stop.is_set():
             try:
                 data, addr = sock.recvfrom(65536)
-            except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+            except TimeoutError:
                 continue
             av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
             requests.append(av[b"49"].decode())
@@ -3213,8 +3215,7 @@ class ProfileScriptFreed(TacPlusTestCase):
         self.assertEqual([b for b in worker_leaks(self, d, worker) if re.search(r" in mavis_action_new ", b)], [])
 
 
-@unittest.skipUnless(LINUX and os.path.exists("/proc/self/schedstat"),
-                     "CPU time from /proc/<pid>/schedstat (CONFIG_SCHED_INFO)")
+@unittest.skipUnless(LINUX, "CPU time of the worker")
 class ProfileTags(TacPlusTestCase):
     """parse_tag() went through the whole tag list for each "tag" statement: N statements took N * N / 2 steps."""
 
@@ -3222,8 +3223,6 @@ class ProfileTags(TacPlusTestCase):
     LOGINS = 15
 
     def test_parse_time_grows_linearly(self):
-        if not cpu_ns(os.getpid()):
-            self.skipTest("/proc/<pid>/schedstat gives no CPU time (sched_info off)")
         # no cache: each login parses the profile again
         d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tcache timeout = 0\n" + MAVIS_BACKEND)
         stub = Stub(d)
@@ -3232,22 +3231,22 @@ class ProfileTags(TacPlusTestCase):
 
         def login(user):
             """The CPU time of the worker for a login of user, until the worker waits again with no user."""
-            before = cpu_ns(worker)
+            before = cpu_seconds(worker)
             with d.connect() as c:
                 self.assertEqual(c.pap(user, "pw").status_name, "PASS")
             deadline = time.monotonic() + 10
-            # the count falls before mem_destroy() of the context, and schedstat omits the time slice of a running task
+            # the count falls before mem_destroy() of the context
             while d.users(worker) or proc_stat(worker)[0] != "S":
                 self.assertLess(time.monotonic(), deadline, "the worker still counts the user or runs")
                 time.sleep(0.001)
-            return cpu_ns(worker) - before
+            return cpu_seconds(worker) - before
 
         # the two sizes take turns, and the least time of each counts: other load on the host only adds time
         times = {5000: [], 20000: []}
         for _ in range(self.LOGINS):
             for n, spent in times.items():
                 spent.append(login(f"u{n}"))
-        small, large = min(times[5000]) / 1e6, min(times[20000]) / 1e6
+        small, large = min(times[5000]) * 1e3, min(times[20000]) * 1e3
         # 20000 statements fit in 2 * MAX_INPUT_LINE_LEN bytes; 4 * N takes 16 times as long with N * N steps, else 4 to 6
         self.assertLess(large, 8 * small,
                         f"least time of {self.LOGINS} logins: {small:.2f} ms for 5000 tags, {large:.2f} ms for 20000")
@@ -3357,7 +3356,7 @@ class CommandWithLineFeed(TacPlusTestCase):
         """The log record has the escaped arguments, also for a user that is not in the configuration."""
         for user in ("alice", "nobody"):
             with self.subTest(user=user):
-                offset = self.daemon.log_size("authorization")
+                offset = self.daemon.log_end("authorization")
                 r = self.connect().author(user, ["service=shell", "cmd=show", "cmd-arg=running-config\nversion"])
                 self.assertEqual(r.status_name, "FAIL", r)
                 log = self.daemon.wait_log("authorization", "running-config\\012version", offset=offset)
@@ -3365,7 +3364,7 @@ class CommandWithLineFeed(TacPlusTestCase):
 
     def test_service_cmd_with_a_line_feed(self):
         """service=cmd has no command name, so the refusal writes no log record."""
-        offset = self.daemon.log_size("authorization")
+        offset = self.daemon.log_end("authorization")
         c = self.connect()
         r = c.author("alice", ["service=cmd", "x=1\ny=2"])
         self.assertEqual(r.status_name, "FAIL")
@@ -3443,7 +3442,7 @@ class RewriteWithLineFeed(TacPlusTestCase):
 
     def logged_user(self, user):
         from tactest.tacacs import ACCT_FLAG_START
-        offset = self.daemon.log_size("accounting")
+        offset = self.daemon.log_end("accounting")
         r = self.connect().acct(user, ["task_id=1", "service=shell", "cmd=marker"], flags=ACCT_FLAG_START)
         self.assertEqual(r.status_name, "SUCCESS", r)
         return self.daemon.wait_log("accounting", "marker", offset=offset)

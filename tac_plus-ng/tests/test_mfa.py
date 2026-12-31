@@ -240,7 +240,7 @@ class EnableWithTheSecondFactor(DaemonTestCase):
             with self.subTest(result=result):
                 stub.set(result={"MFA": result})
                 before = stub.count(type="MFA")
-                offset = self.daemon.log_size("authentication")
+                offset = self.daemon.log_end("authentication")
                 r = self.connect().enable(password, user=user)
                 self.assertEqual(r.statuses, [*prompts, status], r)
                 self.assertEqual([e["user"] for e in stub.requests(type="MFA")[before:]], [user])
@@ -467,7 +467,7 @@ class LoginsWithTheSecondFactor:
 
     def assertLogin(self, d, kind, user, password, ok, log, marked=False):
         """marked: from marked-dev (TACACS+) or marked-nas (RADIUS)."""
-        offset = d.log_size("result")
+        offset = d.log_end("result")
         if kind == "radius":
             r = self.radius(SECRET, daemon=d, source=MARKED_NAS if marked else NAS).access_request(
                 user, password, message_authenticator=True)

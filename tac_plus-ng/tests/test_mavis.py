@@ -55,7 +55,7 @@ import unittest
 from unittest import mock
 
 from tactest import (GROUP_DB, LINUX, PARSE_ERROR_FIRST_LINE, SOURCE, DaemonTestCase, Stub, Syslog, concurrently, config,
-                     cpu_bound_connection, cpu_seconds, crypto, detect, features, needs_loopback_net, needs_syslog, prefix,
+                     cpu_bound_connection, cpu_seconds, crypto, features, needs_loopback_net, needs_syslog, prefix,
                      run_in_namespace, run_in_pid_namespace, run_with_group_db, syslog_outside, tacacs)
 from tactest.daemon import DaemonError, alive as daemon_alive, parse_only, sanitizer_env, sanitizers, scratch_dir
 from test_radius import DICTIONARY, NAS, SECRET
@@ -2547,7 +2547,7 @@ class CachedUserRealm(DaemonTestCase):
             while not stop.is_set():
                 try:
                     data, addr = sock.recvfrom(65536)
-                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                except TimeoutError:
                     continue
                 av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
                 request = av[b"49"].decode()
@@ -2816,7 +2816,7 @@ class CachedUserRealm(DaemonTestCase):
             while not stop.is_set():
                 try:
                     data, addr = sock.recvfrom(65536)
-                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                except TimeoutError:
                     continue
                 av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
                 user = av[b"4"].decode()
@@ -6837,7 +6837,8 @@ class MalformedListOfANonAckAnswer(DaemonTestCase):
                 with d.connect() as c:
                     self.assertEqual(c.ascii_login("alice", "pw").status_name, "ERROR")
                 # only the result of the answer applies: an authorization reply starts with the user response
-                r = d.connect().author("alice", ["service=shell", "cmd="])
+                with d.connect() as c:
+                    r = c.author("alice", ["service=shell", "cmd="])
                 self.assertEqual(r.status_name, "ERROR", r)
                 self.assertNotIn("from the answer", r.server_msg)
 
@@ -6863,7 +6864,8 @@ class MalformedListOfANonAckAnswer(DaemonTestCase):
         d = self.start_daemon(module + FAIL_CLOSED_POLICY)
         stub = Stub(d)
         stub.set(users={"bob": {"password": "pw", "non_ack": self.MALFORMED[0]}}, result={"bob": "ERROR"})
-        r = d.connect(source="127.0.10.1").author("bob", ["service=shell", "cmd="], authen_method=5)
+        with d.connect(source="127.0.10.1") as c:
+            r = c.author("bob", ["service=shell", "cmd="], authen_method=5)
         self.assertEqual(r.status_name, "FAIL")
         self.assertEqual([e["result"] for e in stub.requests()], ["ERROR"])
 
@@ -6928,7 +6930,8 @@ class LibmavisRefusesAMalformedList(DaemonTestCase):
                 with d.connect() as c:
                     self.assertEqual(c.ascii_login("alice", "pw").status_name, "ERROR")
                 # an authorization reply starts with the user response
-                r = d.connect().author("alice", ["service=shell", "cmd="])
+                with d.connect() as c:
+                    r = c.author("alice", ["service=shell", "cmd="])
                 self.assertEqual(r.status_name, "ERROR", r)
                 self.assertNotIn("from the answer", r.server_msg)
 
@@ -6961,12 +6964,15 @@ class LibmavisRefusesAMalformedList(DaemonTestCase):
                                       + FAIL_CLOSED_POLICY)
                 stub = Stub(d)
                 # it applies to a user that the backend does not know
-                self.assertEqual(d.connect(source="127.0.10.1").author("nobody", ["service=shell", "cmd="],
-                                                                      authen_method=5).status_name, "PASS_ADD")
+                with d.connect(source="127.0.10.1") as c:
+                    r = c.author("nobody", ["service=shell", "cmd="], authen_method=5)
+                self.assertEqual(r.status_name, "PASS_ADD")
                 for attributes in self.MALFORMED:
                     stub.set(users={"bob": dict(password="pw", **attributes)})
-                    self.assertEqual(d.connect().ascii_login("bob", "pw").status_name, "FAIL")
-                    r = d.connect(source="127.0.10.1").author("bob", ["service=shell", "cmd="], authen_method=5)
+                    with d.connect() as c:
+                        self.assertEqual(c.ascii_login("bob", "pw").status_name, "FAIL")
+                    with d.connect(source="127.0.10.1") as c:
+                        r = c.author("bob", ["service=shell", "cmd="], authen_method=5)
                     self.assertEqual(r.status_name, "FAIL", attributes)
                 self.assertEqual([f for _, _, files in os.walk(cache) for f in files], [])
 
@@ -7155,7 +7161,8 @@ class PasswordChange(DaemonTestCase):
                 d = self.start_daemon(Stub.module(childs=(1, 1)) + backend + PERMIT)
                 stub = Stub(d)
                 stub.set(users={"alice": user}, result={"alice:CHAL": result})
-                r = d.connect().ascii_login("alice", "pw")
+                with d.connect() as c:
+                    r = c.ascii_login("alice", "pw")
                 self.assertEqual(r.status_name, status, r)
                 self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], requests)
 
@@ -9743,7 +9750,7 @@ class TimedOutPasswordChange(DaemonTestCase):
             while not stop.is_set():
                 try:
                     data, addr = sock.recvfrom(65536)
-                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                except TimeoutError:
                     continue
                 av = dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)
                 request = av[b"49"].decode()
@@ -10126,7 +10133,7 @@ class ProfileParseError(DaemonTestCase):
                          ["bob deny failed [%s]" % PARSE_ERROR_FIRST_LINE])
 
     def test_whole_message(self):
-        offset = self.daemon.log_size("result")
+        offset = self.daemon.log_end("result")
         r = self.connect().pap("bob", "pw")
         self.assertEqual(r.status_name, "FAIL", r)
         self.assertRegex(r.server_msg, PARSE_ERROR_MESSAGE)
@@ -10134,7 +10141,7 @@ class ProfileParseError(DaemonTestCase):
 
     def test_ascii_login(self):
         """The interactive login gets the message at once, not "Password incorrect." and a new password prompt."""
-        offset = self.daemon.log_size("result")
+        offset = self.daemon.log_end("result")
         r = self.connect().ascii_login("bob", ["pw", "pw", "pw"])
         self.assertEqual(r.statuses, ["GETPASS", "FAIL"], r)
         self.assertRegex(r.server_msg, PARSE_ERROR_MESSAGE)
@@ -10453,7 +10460,7 @@ class ModuleScriptAtExit(DaemonTestCase):
         with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "detect_leaks=1:fast_unwind_on_malloc=0"}):
             d, worker = self.retire(check=False)
         report = ""
-        for path in glob.glob(os.path.join(d.tmp, "*san.%d" % worker)):
+        for path in glob.glob(os.path.join(glob.escape(d.tmp), "*san.%d" % worker)):
             with open(path) as f:
                 report += f.read()
         # the configuration pools always leak: a complete, symbolized report has them
@@ -10654,7 +10661,7 @@ class ChapBackend(DaemonTestCase):
         """START data of the id and a 15-byte or 16-byte response: no challenge, no MAVIS query."""
         for length in (16, 17):
             with self.subTest(length=length):
-                offset = self.daemon.log_size("authentication")
+                offset = self.daemon.log_end("authentication")
                 r = self.connect().session().start(user="alice", data=bytes(length), authen_type=tacacs.AUTHEN_TYPE_CHAP,
                                                    service=tacacs.AUTHEN_SVC_PPP, version=tacacs.VERSION_ONE)
                 self.assertEqual(r.status_name, "FAIL")
@@ -10894,7 +10901,7 @@ def worker_leaks(test, d, worker):
         time.sleep(0.1)
     test.assertFalse(daemon_alive(pid, start), "worker %d did not exit" % pid)
     report = ""
-    for path in glob.glob(os.path.join(d.tmp, "*san.%d" % pid)):
+    for path in glob.glob(os.path.join(glob.escape(d.tmp), "*san.%d" % pid)):
         with open(path) as f:
             report += f.read()
     # the configuration pools always leak: a complete, symbolized report has them
@@ -11255,17 +11262,13 @@ class Children(DaemonTestCase):
         stub.set(users={"alice": {"password": "pw"}}, **state)
         return d, stub
 
-    def forget_children(self, d):
-        """The test killed MAVIS children on purpose: take the process set anew, keep the rest of the checks."""
-        d.baseline = detect.Baseline(d, since=d.baseline)
-
     def test_child_exits_on_the_second_request(self):
         """The request a dying child took is sent to a new child."""
         d, stub = self.daemon_and_stub(exit=2)
         for _ in range(3):
             with d.connect() as c:
                 self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
-        self.forget_children(d)
+        d.baseline.forget_mavis_children()     # the children exit on purpose
         children = [(e["n"], e["result"]) for e in stub.requests()]
         self.assertEqual(children, [(1, "ACK"), (2, "exit"), (1, "ACK"), (2, "exit"), (1, "ACK")])
         self.assertEqual(len({e["pid"] for e in stub.requests()}), 3)
@@ -11292,7 +11295,7 @@ class Children(DaemonTestCase):
         while daemon_alive(child) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertFalse(daemon_alive(child), "the child didn't quit")
-        self.forget_children(d)
+        d.baseline.forget_mavis_children()     # the children exit on purpose
         before = cpu_seconds(worker)
         time.sleep(2)
         self.assertLess(cpu_seconds(worker) - before, 0.5)

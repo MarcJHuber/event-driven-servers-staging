@@ -91,7 +91,7 @@ class SmsOneTimePassword(DaemonTestCase):
             while sum(proc_name(pid) == "perl" for pid in self.d.descendants()) < 2:
                 self.assertLess(time.monotonic(), deadline, "the scripts under strace did not start")
                 time.sleep(0.02)
-            self.d.baseline = detect.Baseline(self.d)
+            self.d.baseline = detect.Baseline(self.d, since=self.d.baseline)
 
     def login(self, password):
         with self.d.connect() as c:

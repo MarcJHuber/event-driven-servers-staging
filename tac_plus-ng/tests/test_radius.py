@@ -71,11 +71,12 @@ def daemon_cpu(d):
     for pid in children(d.pid):
         try:
             used += cpu_seconds(pid)
-        except (FileNotFoundError, ProcessLookupError):
+        except ProcessLookupError:
             pass    # the master waited for it: in its cutime
+    # the CPU time of the children that the master waited for is only in /proc/<pid>/stat
     with open("/proc/%d/stat" % d.pid) as f:
         fields = f.read().rsplit(")", 1)[1].split()
-    return used + sum(int(t) for t in fields[11:15]) / os.sysconf("SC_CLK_TCK")    # utime stime cutime cstime
+    return used + cpu_seconds(d.pid) + sum(int(t) for t in fields[13:15]) / os.sysconf("SC_CLK_TCK")    # cutime cstime
 
 
 def answers(reply, request, secret):
@@ -190,7 +191,7 @@ class TakenUdpPort(DaemonTestCase):
                 c.sendto(b"datagram %d" % i, ("127.0.0.1", port))
                 try:
                     data = other.recv(64)
-                except socket.timeout:
+                except TimeoutError:
                     self.fail("datagram %d did not come to the socket that held the port first" % i)
                 self.assertEqual(data, b"datagram %d" % i)
         # some systems give all these datagrams to the first socket: a bind without SO_REUSEPORT fails if spawnd holds the port
@@ -260,7 +261,7 @@ class UdpClientOfAnOldWorker(DaemonTestCase):
                 c.sock.settimeout(left)
                 try:
                     reply = radius.Packet.decode(c.sock.recv(65535))
-                except socket.timeout:  # noqa: UP041  Required on Python 3.8 and 3.9.
+                except TimeoutError:
                     return None
                 if answers(reply, req, c.secret):
                     return reply
@@ -2623,7 +2624,7 @@ class DaclName:
     UDP = True
 
     def download(self, user, name):
-        off = self.daemon.log_size("rad-access")
+        off = self.daemon.log_end("rad-access")
         r = self.radius(SECRET, source=NAS).access_request(
             user, "", message_authenticator=True,
             attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", CISCO_VENDOR, 1, len(ACL_DOWNLOAD) + 2) + ACL_DOWNLOAD)])
@@ -3079,7 +3080,7 @@ class AccessLogResult(DaemonTestCase):
                               ("chap", lambda c: c.chap_request("bob", "bobpw", message_authenticator=True)),
                               ("authorize-only", lambda c: c.exchange(authorize_only, message_authenticator=True))):
             with self.subTest(what=what):
-                offset = self.daemon.log_size("result")
+                offset = self.daemon.log_end("result")
                 r = request(self.radius(SECRET, source=NAS))
                 self.assertEqual(r.code_name, "Access-Reject", r)
                 self.assertEqual(self.logged(offset, "bob"), ["bob deny denied by ACL"])
@@ -3089,13 +3090,13 @@ class AccessLogResult(DaemonTestCase):
         for user, name, code in (("#ACSACL#acl-voice-00000000", "acl-voice", "Access-Accept"),
                                  ("#ACSACL#bigacl-00000000", "bigacl", "Access-Challenge")):
             with self.subTest(user=user):
-                offset = self.daemon.log_size("result")
+                offset = self.daemon.log_end("result")
                 r = dacl_download(self, user)
                 self.assertEqual(r.code_name, code, r)
                 self.assertEqual(self.logged(offset, name), [name + " permit succeeded"])
 
     def test_unknown_dacl(self):
-        offset = self.daemon.log_size("result")
+        offset = self.daemon.log_end("result")
         r = dacl_download(self, "#ACSACL#missing-00000000")
         self.assertEqual(r.code_name, "Access-Reject", r)
         self.assertEqual(self.logged(offset, "missing"), ["missing deny failed"])
@@ -3105,7 +3106,7 @@ class AccessLogResult(DaemonTestCase):
         marker = struct.pack("!IBB", CISCO_VENDOR, 1, len(ACL_DOWNLOAD) + 2) + ACL_DOWNLOAD
         for state in (1, 99):
             with self.subTest(state=state):
-                offset = self.daemon.log_size("result")
+                offset = self.daemon.log_end("result")
                 r = self.radius(SECRET, source=NAS).access_request("#ACSACL#acl-voice-00000000", "", message_authenticator=True,
                                                                    attributes=[(VENDOR_SPECIFIC, marker),
                                                                                (radius.STATE, struct.pack("!I", state))])
@@ -3122,7 +3123,7 @@ class AccessLogResultMalformedDacl(DaemonTestCase):
 
     def test_static_dacl(self):
         Stub(self.daemon).set(users={"acl-voice": {"non_ack": {"member": '"ops",'}}}, result={"acl-voice:DACL": "NAK"})
-        offset = self.daemon.log_size("result")
+        offset = self.daemon.log_end("result")
         r = dacl_download(self, "#ACSACL#acl-voice-00000000")
         self.assertEqual(r.code_name, "Access-Reject", r)
         self.assertEqual(AccessLogResult.logged(self, offset, "acl-voice"),

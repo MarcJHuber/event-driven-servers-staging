@@ -10,6 +10,7 @@ the password.
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -20,6 +21,7 @@ from tactest.daemon import sigstop
 from tactest.failing_alloc import FailingAlloc
 from test_mavis_refused_answer import BACKEND, Peer, built
 from test_radius import DICTIONARY, SECRET
+from test_shadowmavis import sha512
 
 PASSWORD = "Qx7mZp2Kd9LwR4tVy8NcB3hJ5gFe1sAa"
 # the password above, crypt(3) SHA-512: the configuration holds no copy of it
@@ -27,6 +29,7 @@ PASSWORD_CRYPT = "$$6$$tactestsalt$$QlYgLtuidkP12O.p29VeMPevmUZk495Q.I0fbjR4xnrd
 NEW_PASSWORD = "Dq7Qzy6jjKnNX0CPg4dDUPfLtOYwVm3o"
 WRONG_PASSWORD = "Wz3Hq8Lk2Np6Rt9Vx4Bc7Df1Gh5Jm0Ks"
 NAS = "127.0.0.6"
+SHA512_CRYPT = re.compile(rb"\$6\$[./0-9A-Za-z]{16}\$[./0-9A-Za-z]{86}")
 SCAN_TIMEOUT = 5.0
 DEBUG_ACL = 1 << 9
 
@@ -35,6 +38,11 @@ def copies(pid, *passwords):
     """[(password, address)] for each copy of the last 16 bytes of a password (str or bytes) in the writable memory of pid."""
     needles = {(p if isinstance(p, bytes) else p.encode())[-16:]: p for p in passwords}
     pattern = re.compile(b"|".join(re.escape(n) for n in needles))
+    return [(needles[match], address) for match, address in scan(pid, pattern)]
+
+
+def scan(pid, pattern):
+    """[(match, address)] for each match of the bytes pattern in the writable memory of pid."""
     found = []
     # stopped, the process cannot unmap a region between the read of its maps and the read of the region
     sigstop(pid)
@@ -53,7 +61,7 @@ def copies(pid, *passwords):
                 data = mem.read(end - start)
                 # a scan with a gap would find nothing there
                 assert len(data) == end - start, line
-                found += [(needles[m.group()], hex(start + m.start())) for m in pattern.finditer(data)]
+                found += [(m.group(), hex(start + m.start())) for m in pattern.finditer(data)]
     finally:
         os.kill(pid, signal.SIGCONT)
     return found
@@ -139,6 +147,20 @@ class LocalUser(PasswordCopiesCase):
                 with self.connect() as c:
                     self.assertEqual(c.pap(user, PASSWORD, **kw).status_name, "ERROR")
                 self.assert_no_copies()
+
+    def test_packet_cut_off_by_the_close(self):
+        """The client closes the connection inside a packet: the end of the connection erases the bytes read so far."""
+        start = tacacs.Packet.authen_start(user="alice", authen_type=tacacs.AUTHEN_TYPE_PAP, data=PASSWORD,
+                                           flags=tacacs.FLAG_UNENCRYPTED)
+        with self.connect() as c:
+            c.send_raw(start.encode("", length=len(start.body) + 100))
+            c.sock.shutdown(socket.SHUT_WR)
+            # the daemon closes its end in cleanup(); the erase follows in context_free()
+            try:
+                self.assertEqual(c.sock.recv(1), b"")
+            except ConnectionResetError:
+                pass
+        self.assert_no_copies()
 
     def test_ascii_login(self):
         """The password is in a CONTINUE packet; the first password is wrong."""
@@ -226,6 +248,19 @@ class MavisUser(PasswordCopiesCase):
             with self.subTest(user=user, password=password), d.connect() as c:
                 self.assertEqual(c.pap(user, password).status_name, status)
         self.assert_no_copies(d)
+
+    @unittest.skipUnless(sha512("x", "$6$tactest$").startswith("$6$"), "the crypt() of the C library has no SHA-512")
+    def test_cache_keeps_a_sha512_hash(self):
+        """mavis_lookup_final() keeps a crypt() hash with a "$6$" salt of the password for "mavis cache timeout"."""
+        d = self.start("\tmavis cache timeout = 120\n")
+        for password, status in ((PASSWORD, "PASS"), (PASSWORD, "PASS"), (WRONG_PASSWORD, "FAIL")):
+            with self.subTest(password=password), d.connect() as c:
+                self.assertEqual(c.pap("bob", password).status_name, status)
+        self.assertEqual([e["type"] for e in Stub(d).requests()], ["AUTH"], "the cache did not answer")
+        self.assert_no_copies(d)
+        (pid,) = d.workers()
+        hashes = {h.decode() for h, _ in scan(pid, SHA512_CRYPT)}
+        self.assertTrue([h for h in hashes if sha512(PASSWORD, h[:20]) == h], hashes)
 
     def assert_script_set(self, debug=None):
         d = self.start(script='\t\tscript in { if ($$PASSWORD =~ /^(.*)$$/) set $$PASSWORD = "$$1" }', debug=debug)

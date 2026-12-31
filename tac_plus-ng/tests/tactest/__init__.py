@@ -37,7 +37,7 @@ test ends.
 
 Environment:
   TACTEST_PREFIX   install prefix of the daemon under test
-  TACTEST_WORKDIR  where scratch directories go (default: system temp)
+  TACTEST_WORKDIR  where scratch directories go (default: system temp); no "$", '"' or "\\" in it
   TACTEST_KEEP     keep scratch directories even if the tests pass
   TACTEST_DEBUG    debug mask, passed as "-d <mask> -D"
 """
@@ -49,6 +49,7 @@ import platform
 import pwd
 import re
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -73,6 +74,7 @@ from .daemon import (
     Daemon,
     DaemonError,
     binary,
+    cpu_bound,
     cpu_bound_connection,
     cpu_seconds,
     features,
@@ -88,12 +90,12 @@ from .tacacs import Closed, Connection, Packet, ProtocolError
 
 __all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "PARSE_ERROR_FIRST_LINE", "SOURCE", "SUPPRESSIONS", "Closed",
            "Connection", "Daemon", "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "Syslog",
-           "binary", "blocked_wchan", "concurrently", "config", "cpu_bound_connection", "cpu_seconds", "detect", "dns",
-           "elf_imports", "epoll_missing", "features", "ipv6_available", "local_address", "mavis_stub", "needs_epoll",
-           "needs_loopback_net", "needs_syslog", "needs_tcp_diag", "needs_udp_diag", "needs_unix_diag", "needs_wchan",
-           "prefix", "radius", "run_in_namespace", "run_in_pid_namespace", "run_with_group_db", "sample", "sanitizers",
-           "skip_without_namespace", "stop_in_epoll_wait", "syslog_outside", "system_user", "tacacs", "tls",
-           "udp_diag_missing", "wchan", "wchan_missing"]
+           "binary", "blocked_wchan", "concurrently", "config", "cpu_bound", "cpu_bound_connection", "cpu_seconds",
+           "detect", "dns", "elf_imports", "epoll_missing", "features", "ipv6_available", "local_address", "mavis_stub",
+           "needs_epoll", "needs_loopback_net", "needs_syslog", "needs_tcp_diag", "needs_udp_diag", "needs_unix_diag",
+           "needs_wchan", "prefix", "radius", "run_in_namespace", "run_in_pid_namespace", "run_with_group_db", "sample",
+           "sanitizers", "skip_without_namespace", "stop_in_epoll_wait", "syslog_outside", "system_user", "tacacs",
+           "tls", "udp_diag_missing", "wchan", "wchan_missing"]
 
 # top of the source tree: the samples, the RADIUS dictionary
 SOURCE = daemon.TOP
@@ -262,6 +264,7 @@ needs_epoll = _skip_where(epoll_missing)
 
 # set in the namespace of run_with_group_db()
 GROUP_DB = "TACTEST_GROUP_DB"
+NSCD_DIRS = ("/var/run/nscd", "/run/nscd")     # the socket of nscd: glibc has the first path
 UNSHARE = ["unshare", "--user", "--mount", "--map-root-user"]
 # the test user keeps its uid, and the processes get the first pids of a new pid namespace; they end with unshare
 UNSHARE_PID = ["unshare", "--user", "--map-current-user", "--pid", "--fork", "--kill-child", "--mount-proc"]
@@ -277,19 +280,22 @@ def skip_without_namespace(test, unshare=UNSHARE):
         test.skipTest("%s fails here: %s" % (" ".join(unshare), probe.stdout.decode("utf-8", "replace").strip()))
 
 
-def run_in_namespace(test, name, env, mount, pass_fds=(), unshare=UNSHARE):
+def run_in_namespace(test, name, env, mount, pass_fds=(), unshare=UNSHARE, hide=()):
     """Run the test name ("module.Class" or "module.Class.test") in the namespaces of unshare, with env set.
 
-    mount: (source, target) of a bind mount in the namespace, or None. The run must have one test, and that test
-    must pass: a skip fails. test skips where no such namespace can be made.
+    mount: (source, target) of a bind mount in the namespace, or None. hide: directories that an empty tmpfs covers in
+    the namespace. The run must have one test, and that test must pass: a skip fails. test skips where no such
+    namespace can be made.
     """
     skip_without_namespace(test, unshare)
     if name.startswith("__main__."):
         # "python test_x.py": the namespace imports the module by its name
         name = os.path.splitext(os.path.basename(sys.modules["__main__"].__file__))[0] + name[len("__main__"):]
     command = [sys.executable, "-m", "unittest", "-v", name]
-    if mount:
-        command = ["sh", "-c", 'mount --bind "$0" "$1" && shift && exec "$@"', *mount] + command
+    steps = ["mount --bind %s %s" % tuple(map(shlex.quote, mount))] if mount else []
+    steps += ["mount -t tmpfs -o mode=0755 tactest %s" % shlex.quote(path) for path in hide]
+    if steps:
+        command = ["sh", "-c", " && ".join(steps) + ' && exec "$@"', "sh"] + command
     p = subprocess.run(unshare + command,
                        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                        env={**os.environ, **env, "TACTEST_PREFIX": prefix()}, stdin=subprocess.DEVNULL,
@@ -318,7 +324,9 @@ def run_with_group_db(test, lines, name):
     db = os.path.join(tmp, "group")
     with open("/etc/group") as f, open(db, "w") as g:
         g.write(f.read() + lines)
-    run_in_namespace(test, name, {GROUP_DB: "1"}, (db, "/etc/group"))
+    # glibc asks nscd first, and nscd answers from the /etc/group of the host
+    nscd = sorted({os.path.realpath(path) for path in NSCD_DIRS if os.path.isdir(path)})
+    run_in_namespace(test, name, {GROUP_DB: "1"}, (db, "/etc/group"), hide=nscd)
 
 
 def system_user():
@@ -440,6 +448,9 @@ class TrackingResult:
     def __init__(self, result):
         self.result = result
         self.failed = False
+        # unittest runs subtests on their own only with a result that has addSubTest()
+        if hasattr(result, "addSubTest"):
+            self.addSubTest = self._add_sub_test
 
     def __getattr__(self, name):
         return getattr(self.result, name)
@@ -456,7 +467,7 @@ class TrackingResult:
         self.failed = True
         self.result.addUnexpectedSuccess(test)
 
-    def addSubTest(self, test, subtest, err):
+    def _add_sub_test(self, test, subtest, err):
         if err is not None:
             self.failed = True
         self.result.addSubTest(test, subtest, err)
@@ -489,6 +500,7 @@ class DaemonTestCase(unittest.TestCase):
     KEY = config.KEY        # key of the TACACS+ clients
     LISTEN = None           # more listeners, {name: options}; see Daemon
     PROGRAM = "tac_plus-ng"     # or "tac_plus", with TEMPLATE = config.TAC_PLUS
+    UNTERMINATED = ()       # logs of the class daemon whose format writes no line feed (Daemon unterminated)
 
     daemon = None
     _failed = False
@@ -502,14 +514,15 @@ class DaemonTestCase(unittest.TestCase):
             return
         cls.daemon = Daemon(cls.CONFIG, name=cls.__name__, address=cls.ADDRESS, spawnd=cls.SPAWND, top=cls.TOP,
                             udp=cls.UDP, listen=cls.LISTEN, program=cls.PROGRAM, template=cls.TEMPLATE,
-                            key=cls.KEY)
+                            key=cls.KEY, unterminated=cls.UNTERMINATED)
+        start = detect.Position(cls.daemon)
         try:
             cls.daemon.start()
+            cls._last = detect.Baseline(cls.daemon, since=start)   # it can fail: log_end() of a log
         except Exception:
             cls.daemon.stop(remove=False)
             print(f"\nkept {cls.daemon.tmp}", file=sys.stderr)
             raise
-        cls._last = detect.Baseline(cls.daemon)
 
     @classmethod
     def tearDownClass(cls):
@@ -569,9 +582,9 @@ class DaemonTestCase(unittest.TestCase):
 
     def setUp(self):
         if self.daemon is not None:
+            self.rebaseline()
             # registered first, so it runs last: after every connection is closed
             self.addCleanup(self._check_daemon)
-            self.rebaseline()
 
     def _check_daemon(self):
         problems = self.baseline.check()
@@ -597,9 +610,10 @@ class DaemonTestCase(unittest.TestCase):
         d.baseline = None
         self._scratch.append(d)
         self.addCleanup(self._finish_daemon, d, check)
+        start = detect.Position(d)
         d.start()
         if check:
-            d.baseline = detect.Baseline(d)
+            d.baseline = detect.Baseline(d, since=start)
         return d
 
     def _finish_daemon(self, d, check):
@@ -663,7 +677,7 @@ class DaemonTestCase(unittest.TestCase):
             select.select([], [], [], 0.01)
 
     def wait_log(self, name, text, timeout=5.0, daemon=None, whole_lines=True):
-        """Daemon.wait_log() on what the test itself caused: from the size the log had at its start."""
+        """Daemon.wait_log() on what the test itself caused: from log_offset() at its start."""
         d = daemon or self.daemon
         base = d.baseline if daemon is not None else self.baseline
         return d.wait_log(name, text, timeout, offset=base.logs.get(name, 0) if base else 0, whole_lines=whole_lines)
