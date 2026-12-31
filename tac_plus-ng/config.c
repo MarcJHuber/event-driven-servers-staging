@@ -2723,7 +2723,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		case S_passphrase:
 		    sym_get(sym);
 		    parse_secret(sym, S_equal);
-		    r->eap_pass = strdup(sym->buf);
+		    r->eap_pass = strdup_secret(sym, r->default_host->mem, sym->buf);
 		    sym_get(sym);
 		    break;
 		case S_verify_client:
@@ -2896,7 +2896,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    case S_passphrase:
 		sym_get(sym);
 		parse_secret(sym, S_equal);
-		r->tls_pass = strdup(sym->buf);
+		r->tls_pass = strdup_secret(sym, r->default_host->mem, sym->buf);
 		sym_get(sym);
 		continue;
 	    case S_ciphers:

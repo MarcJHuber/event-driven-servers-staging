@@ -11,13 +11,16 @@ so the test can read its memory.
 import base64
 import os
 import re
+import subprocess
 import unittest
 
 from tactest import DaemonTestCase, Stub, features, needs_loopback_net, tacacs
 from tactest.failing_alloc import FailingAlloc
+from test_eap import EAP_USERS, EapTlsPeer, EapTlsTestCase, eap_policy
 from test_password_copies import PasswordCopiesCase, copies
 from test_radius import DICTIONARY
 from test_tacng_crypt import tacng_crypt
+from test_tls import POLICY, TlsTestCase, tls_realm
 
 C7 = b"dsfd;kfoA,.iyewrkldJKDHSUBsgvca69834ncxv9873254k;fg87"
 TYPE6 = "openssl" in features()
@@ -46,6 +49,24 @@ def dontdump_regions(pid):
             elif line.startswith("VmFlags:") and " dd" in line:
                 regions.append((start, end))
     return regions
+
+
+def assert_not_in_a_core_dump(test, pid, *secrets, kept=True):
+    """Each copy of a secret in pid is in a "dd" region; with kept, the scan must see each secret."""
+    dd = dontdump_regions(pid)
+    found = copies(pid, *secrets)
+    if kept:
+        test.assertEqual({secret for secret, _ in found}, set(secrets), "the scan does not see each secret")
+    test.assertEqual([(secret, at) for secret, at in found if not any(s <= int(at, 16) < e for s, e in dd)], [],
+                     "a core dump has secrets of the configuration")
+
+
+def encrypted_key(ca, key, passphrase):
+    """A copy of the PEM private key file key, encrypted with passphrase."""
+    path = ca.path(f"encrypted-{os.path.basename(key)}")
+    subprocess.run(["openssl", "pkey", "-in", key, "-out", path, "-aes256", "-passout", "pass:" + passphrase],
+                   check=True, stdout=subprocess.DEVNULL)
+    return path
 
 
 # in the body, where the test expands $tmp
@@ -120,11 +141,45 @@ class ConfigSecrets(PasswordCopiesCase):
                          "Access-Accept")
         c.close()
         (pid,) = self.daemon.workers()
-        dd = dontdump_regions(pid)
-        found = copies(pid, *self.secrets())
-        self.assertEqual({secret for secret, _ in found}, set(self.secrets()), "the scan does not see each secret")
-        self.assertEqual([(secret, at) for secret, at in found if not any(s <= int(at, 16) < e for s, e in dd)], [],
-                         "a core dump has secrets of the configuration")
+        assert_not_in_a_core_dump(self, pid, *self.secrets())
+
+
+@unittest.skipUnless(os.path.exists("/proc/self/smaps"), "the kernel has no /proc/<pid>/smaps")
+class TlsPassphrase(TlsTestCase):
+    """The passphrase of the TLS private key ("tls passphrase") is a configuration secret; the realm erases it after use."""
+
+    BODY = None
+
+    def test_not_in_a_core_dump(self):
+        """Also the value of an earlier "tls passphrase" in the realm, which the next one replaces."""
+        earlier, passphrase = marker("tls-passphrase-earlier"), marker("tls-passphrase")
+        key = encrypted_key(self.ca, self.paths["server_key"], passphrase)
+        d = self.start_daemon(DUMPABLE + tls_realm(passphrase=earlier)
+                              + tls_realm(cert=self.paths["server_crt"], key=key, ca=self.paths["ca"], passphrase=passphrase)
+                              + POLICY, listen={"tls": "tls = yes"})
+        self.assertTrue(self.connect_tls(daemon=d).pap("alice", "alicepw").ok, "the key did not open")
+        (pid,) = d.workers()
+        assert_not_in_a_core_dump(self, pid, earlier, passphrase, kept=False)
+
+
+@unittest.skipUnless(os.path.exists("/proc/self/smaps"), "the kernel has no /proc/<pid>/smaps")
+class EapPassphrase(EapTlsTestCase):
+    """The passphrase of the EAP-TLS private key ("passphrase" in "eap {}") is a configuration secret."""
+
+    PASSPHRASE = marker("eap-passphrase")
+    POLICY = DUMPABLE + eap_policy(users=EAP_USERS, extra=f'\t\tpassphrase = "{PASSPHRASE}"\n')
+
+    @classmethod
+    def server_certificate(cls):
+        cert, key = cls.ca.server
+        return cert, encrypted_key(cls.ca, key, cls.PASSPHRASE)
+
+    @needs_loopback_net
+    def test_not_in_a_core_dump(self):
+        peer = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=self.client_cert)
+        self.assertGreater(peer.handshake(), 0, "the key did not open")
+        (pid,) = self.daemon.workers()
+        assert_not_in_a_core_dump(self, pid, self.PASSPHRASE)
 
 
 class BackendProfile(PasswordCopiesCase):
