@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 7683078d06bc0b7ab662f04711e962febe06726a $
+   $Id: f20931ddcf82e580be140f913ed116d72cb72337 $
      __________________________________________________________
 
    Table of Contents
@@ -3495,11 +3495,20 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"
    chap, mschap, mschapv2, sshkey, sshcer, RADIUS: pap, chap,
    ms-chap, authorization, eap-tls, eap-md5, mab-eap, call-check,
    dacl
-   client == != =~ !~ Net object name or IP address or string. Net
-   incl. parents
-   client.name == != Net object name Client remote address
-   client.address == != =~ !~ String or REGEX TACACS+ client
-   remote address or RADIUS Calling-Station-Id, if available
+   client == != =~ !~ Net object name, IP address or prefix, text,
+   or REGEX Net incl. parents. The net must come before the
+   condition in the configuration. A value that is not a known net
+   and not an address is text: the condition compares it with the
+   client address text, as client.address does. A REGEX also
+   compares with the client address text.
+   client.name == != Net object name Net incl. parents. The net
+   must come before the condition in the configuration. For a net
+   that the parser does not know, it reports an error and
+   continues: no client is in that net.
+   client.address == != =~ !~ IP address or prefix, text, or REGEX
+   TACACS+ client remote address or RADIUS Calling-Station-Id, if
+   available. A value that is not an address is text: the
+   condition compares it with the client address text.
    client.dnsname == != =~ !~ Client DNS PTR record
    cmd == != =~ !~ String or REGEX shell command line
    conn.protocol == != Protocol tcp, udp
