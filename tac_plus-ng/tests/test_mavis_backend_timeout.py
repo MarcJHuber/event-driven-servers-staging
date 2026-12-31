@@ -213,8 +213,9 @@ class SilentBackend:
     def setUp(self):
         self.seen = 0
         super().setUp()
-        # external stops the children of the requests
-        self.baseline.forget_mavis_children()
+        # external stops the children of the requests; the back-end of external-mt stays
+        if self.MODULE == "external":
+            self.baseline.forget_mavis_children()
 
     def requests(self):
         """The requests since the last call, as {attribute number: value}."""
