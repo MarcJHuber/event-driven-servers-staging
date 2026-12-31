@@ -228,6 +228,27 @@ class EapPassphrase(EapTlsTestCase):
         assert_not_in_a_core_dump(self, pid, self.PASSPHRASE)
 
 
+@unittest.skipUnless(os.path.exists("/proc/self/smaps"), "the kernel has no /proc/<pid>/smaps")
+@unittest.skipUnless("openssl3" in features(), "before OpenSSL 3, the realm gives each URI to OpenSSL as a file name")
+class Pkcs11Pin(TlsTestCase):
+    """A "pkcs11:" URI can hold the PIN in a "pin-value" (RFC 7512): the realm keeps each URI as a configuration secret.
+
+    Without "tls passphrase", the realm refuses TLS before OpenSSL opens a URI, so the scan sees only the copies of
+    tac_plus-ng. OpenSSL keeps copies of a URI that it opens, which the daemon cannot erase.
+    """
+
+    BODY = None
+
+    def test_not_in_a_core_dump(self):
+        pins = {name: marker(f"{name}-pin") for name in ("cert", "chain", "key", "ca")}
+        uris = {name: f"pkcs11:token=t;object={name};pin-value={pin}" for name, pin in pins.items()}
+        d = self.start_daemon(DUMPABLE + tls_realm(**uris) + POLICY)
+        with self.connect(daemon=d) as c:
+            self.assertTrue(c.pap("alice", "alicepw").ok)
+        (pid,) = d.workers()
+        assert_not_in_a_core_dump(self, pid, *pins.values())
+
+
 class BackendProfile(PasswordCopiesCase):
     """A back-end profile lives as long as the MAVIS user or the connection of its device: its secrets go with it."""
 
