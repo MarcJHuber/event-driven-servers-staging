@@ -148,15 +148,19 @@ class ExternalMtTimeout(ExternalTimeout):
         self.assertEqual(len({pid for pid, _ in self.requests()}), 1)
 
 
+LARGE_REQUEST = 5000        # bytes of a custom attribute; more than 8000 give an empty value (LOG_LINE_MAX)
+
+
 @MT_ONLY
 @unittest.skipUnless(sys.platform.startswith("linux"), "F_SETPIPE_SZ and FIONREAD of a pipe")
+@unittest.skipUnless(os.sysconf("SC_PAGE_SIZE") < LARGE_REQUEST, "the one-page pipe must be smaller than a request")
 class ExternalMtQueuedRequestTimeout(DaemonTestCase):
     """external-mt: a request that times out while it waits in the output queue of the worker does not go to the
     back-end later. A request that the back-end got a part of goes on, so that the stream stays whole."""
 
     CONFIG = None
-    # each request is larger than the one-page pipe of the stalled back-end
-    LARGE = '\tmavis format custom_0 = "%s"\n' % ("x" * 5000)
+    # each request is larger than the one-page pipe of the stalled back-end, so that the pipe takes only a part of it
+    LARGE = '\tmavis format custom_0 = "%s"\n' % ("x" * LARGE_REQUEST)
 
     def test_queued_request(self):
         path = os.path.join(os.path.dirname(self.scratch_file("x", "")), "journal")
