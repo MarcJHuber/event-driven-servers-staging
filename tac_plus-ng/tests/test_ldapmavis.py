@@ -546,6 +546,18 @@ def perl_ldap():
         return False
 
 
+def perl_resolves(address):
+    """True if IO::Socket::IP of the Perl back-ends resolves address: it asks getaddrinfo() with AI_ADDRCONFIG.
+
+    glibc then skips IPv6 if the host has an IPv4 address other than 127.0.0.1 and no IPv6 address other than ::1.
+    """
+    try:
+        socket.getaddrinfo(address, None, type=socket.SOCK_STREAM, flags=socket.AI_ADDRCONFIG)
+    except socket.gaierror:
+        return False
+    return True
+
+
 def python_ldap3():
     """The Python back-end needs the ldap3 module."""
     try:
@@ -1815,8 +1827,11 @@ class LdapHarness:
                  ("verify none", slapd, "verify => 'none'", True, None),
                  ("-verify none", slapd, "-verify => 'none'", True, None),
                  ("verify none, other name", other_name, "verify => 'none'", True, None)]
-        if ipv6_available():  # the URL has the address in brackets, the certificate names ::1
+        if ipv6_available() and perl_resolves("::1"):  # the URL has the address in brackets, the certificate names ::1
             cases.append(("IPv6", self.slapd(tls=self.ldaps(ca), starttls=starttls, addr="::1"), cafile, True, None))
+        elif ipv6_available():
+            with self.subTest(starttls=starttls, case="IPv6"):
+                self.skipTest("getaddrinfo() with AI_ADDRCONFIG does not resolve ::1: no IPv6 address other than ::1")
         return cases
 
     def slapd(self, ldif="", tls="", starttls=False, root_dse="by * read", access=ACCESS, *, acl="",
