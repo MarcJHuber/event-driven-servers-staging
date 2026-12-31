@@ -54,15 +54,16 @@ and test_shadowmavis. A new back-end needs one more row.
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import os
 import secrets
 import shutil
 import string
 import struct
+import subprocess
 import sys
 import time
 import unittest
-import unittest.mock
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -70,7 +71,8 @@ import test_ldapmavis
 import test_pammavis
 import test_radmavis
 import test_shadowmavis
-from tactest import LOOPBACK_NET, SOURCE, DaemonTestCase, Stub, concurrently, features, prefix, system_user, tacacs
+from tactest import (LINUX, LOOPBACK_NET, SOURCE, DaemonTestCase, Stub, concurrently, features, prefix, system_user,
+                     tacacs)
 
 WRONG = "wrongpw"
 NEW = "Newpw123"
@@ -807,14 +809,31 @@ class RejectAfterAnEarlierNotFound(DaemonTestCase):
 
 
 class RadiusRows(unittest.TestCase):
+    @unittest.skipUnless(LINUX and shutil.which("unshare") and shutil.which("ip"),
+                         "a network namespace (Linux, unshare, ip)")
     def test_need_the_loopback_addresses(self):
-        """The RADIUS client of the rows binds 127.0.0.6, as in test_radmavis (needs_loopback_net)."""
-        rows = [row for row in BACKENDS if row.name.startswith("radmavis")]
-        with unittest.mock.patch(f"{__name__}.LOOPBACK_NET", False):
-            for row in rows:
-                with self.subTest(row.name):
-                    self.assertRegex(row.problem() or "", "127.0.0.0/8|the build has no")
-        self.assertEqual(len(rows), 2)
+        """The RADIUS client of the rows binds 127.0.0.6, as in test_radmavis (needs_loopback_net): in a network
+        namespace where lo has only 127.0.0.1/32, 127.0.0.6 is not local, and the rows cannot run."""
+        code = ("import json, test_mavis_type_matrix as m\n"
+                "rows = {r.name: r.problem() for r in m.BACKENDS if r.name.startswith('radmavis')}\n"
+                "print(json.dumps([m.LOOPBACK_NET, rows]))")
+        # lo must be up: a new namespace with lo down has no local table, and there each bind passes
+        network = ('ip link set lo up && ip addr del 127.0.0.1/8 dev lo && ip addr add 127.0.0.1/32 dev lo'
+                   ' && exec "$0" -c "$1"')
+        p = subprocess.run(["unshare", "--user", "--net", "--map-root-user", "sh", "-c", network, sys.executable, code],
+                           cwd=os.path.dirname(os.path.abspath(__file__)), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=120, check=False)
+        err = p.stderr.decode("utf-8", "replace")
+        if p.returncode and err.startswith("unshare:"):
+            self.skipTest("no user and network namespace: " + err.strip())
+        self.assertEqual(p.returncode, 0, err)
+        loopback, problems = json.loads(p.stdout.splitlines()[-1])
+        self.assertFalse(loopback)
+        paths = {"radmavis-mt": test_radmavis.RADMAVIS_MT, "radmavis": test_radmavis.RADMAVIS}
+        self.assertEqual(problems.keys(), paths.keys())
+        for name, problem in problems.items():
+            with self.subTest(name):
+                self.assertRegex(problem or "", "127.0.0.0/8" if os.path.exists(paths[name]) else "the build has no")
 
 
 if __name__ == "__main__":
