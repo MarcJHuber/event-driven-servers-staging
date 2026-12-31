@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 SPACE = "TACTEST_PORT_SPACE"        # "private" or "host: <reason>"; the children inherit it
@@ -41,6 +42,7 @@ IFF_UP = 0x1
 # unshare() errors that mean "the system gives no namespaces here"
 UNSHARE_UNAVAILABLE = {errno.EPERM, errno.EINVAL, errno.ENOSPC, errno.EUSERS, errno.ENOSYS}
 RELAY_WAIT = 5.0
+FREE_WAIT = 30.0    # the kernel frees the namespaces of the ended probe child later; at the limit, unshare() waits
 
 _keep = []          # host mode: the mutex socket of the controller, or the socket with the name of a process of the run
 _relay = None       # the relay of the Samba DC: (Popen, control socket, pid of the owner, path of its stderr)
@@ -119,14 +121,21 @@ class Unavailable(Exception):
     """The system refuses a step of the namespace setup."""
 
 
-def _setup(qlen, aliases, reserved):
-    """unshare() and the network of the new namespace; Unavailable if the system refuses a step."""
+def _setup(qlen, aliases, reserved, wait=0.0):
+    """unshare() and the network of the new namespace; Unavailable if the system refuses a step.
+
+    wait: the seconds that unshare() tries again after ENOSPC (the limit of user namespaces).
+    """
     uid, gid = os.geteuid(), os.getegid()
     libc = ctypes.CDLL(None, use_errno=True)
-    if libc.unshare(CLONE_NEWUSER | CLONE_NEWNET):
+    deadline = time.monotonic() + wait
+    while libc.unshare(CLONE_NEWUSER | CLONE_NEWNET):
         e = ctypes.get_errno()
+        if e == errno.ENOSPC and time.monotonic() < deadline:
+            time.sleep(0.01)
+            continue
         if e in UNSHARE_UNAVAILABLE:
-            raise Unavailable("unshare(): %s" % os.strerror(e))
+            raise Unavailable("unshare(): %s%s" % (os.strerror(e), " (also after %.0f s)" % wait if wait else ""))
         raise OSError(e, "unshare()")
     steps = [("setgroups", lambda: _write("/proc/self/setgroups", "deny")),
              ("uid_map", lambda: _write("/proc/self/uid_map", "%d %d 1" % (uid, uid))),
@@ -291,7 +300,7 @@ def _private(target):
     if target:
         _start_relay()
     try:
-        _setup(qlen, aliases, reserved)
+        _setup(qlen, aliases, reserved, FREE_WAIT)
         if target:
             _hand_over(*target)
     finally:

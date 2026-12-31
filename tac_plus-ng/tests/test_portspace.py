@@ -660,6 +660,26 @@ class AbstractNames(unittest.TestCase):
             self.assertEqual(portspace._abstract_names().get(b"@" + name), os.fstat(s.fileno()).st_ino)
 
 
+@unittest.skipUnless(LINUX and shutil.which("unshare"), "user namespaces are for Linux; unshare")
+class UserNamespaceLimit(unittest.TestCase):
+    def enter(self, limit):
+        """The port space of a new run in a user namespace with this limit of user namespaces."""
+        code = LOAD_PORTSPACE + "portspace.enter()\nprint(os.environ[portspace.SPACE])\n"
+        p = subprocess.run(["unshare", "--user", "--map-root-user", "sh", "-c",
+                            'echo %d > /proc/sys/user/max_user_namespaces && exec "$@"' % limit, "sh",
+                            sys.executable, "-c", code], cwd=HERE, env=new_run_env(TACTEST_SAMBA_DC=None),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        return p.returncode, p.stdout
+
+    def test_one_free_namespace(self):
+        """At the limit of user namespaces with one free namespace, the run waits until the kernel freed the namespace
+        of the probe child, and then makes its own."""
+        free = self.enter(10)
+        if free != (0, "private\n"):
+            self.skipTest("no private port space in a user namespace with a limit of its own: %s" % (free,))
+        self.assertEqual(self.enter(1), (0, "private\n"))
+
+
 ENTER_FAILS = """import os
 import sys
 try:
