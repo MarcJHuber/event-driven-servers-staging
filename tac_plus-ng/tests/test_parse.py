@@ -930,6 +930,18 @@ class PskMinimumLength(unittest.TestCase):
                 self.assertGreater(code, 0, out)
                 self.assertIn(self.TOO_SHORT, out)
 
+    def test_empty_hex_key_as_the_first_secret(self):
+        """No secret before it: the length check comes before the storage of the key."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "psk.cfg")
+            with open(path, "w") as f:
+                f.write("id = spawnd { listen = { port = 4949 tls = yes tls psk = yes } }\n"
+                        "id = tac_plus-ng {\n\ttls psk = yes\n"
+                        "\tdevice psknas {\n\t\ttls psk id = psknas\n\t\ttls psk key = hex \"\"\n\t}\n}\n")
+            code, out = check(path)
+        self.assertGreater(code, 0, out)
+        self.assertIn(self.TOO_SHORT, out)
+
     def test_short_tacng_value_is_refused(self):
         for value in ("$tacng$", "$tacng$1", "$tacng$1$"):
             with self.subTest(value=value):

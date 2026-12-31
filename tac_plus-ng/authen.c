@@ -842,34 +842,11 @@ static void chap_helper(tac_session *session, enum token *res, enum hint_enum *h
 static void do_mfa(tac_session * session);
 static void do_rad_mfa(tac_session * session);
 
-struct wipe_span {
-    void *p;
-    size_t len;
-};
-
-static void wipe_span(void *p)
-{
-    struct wipe_span *w = p;
-    memwipe(w->p, w->len);
-}
-
-// Packet data can hold a password, also after a NUL: the session erases all len bytes when it ends.
-static void wipe_at_end(tac_session *session, void *p, size_t len)
-{
-    struct wipe_span *w = mem_alloc(session->mem, sizeof(struct wipe_span));
-    if (!w) {
-	report(session, LOG_ERR, ~0, "mem_alloc (%s:%d)", __FILE__, __LINE__);
-	tac_exit(EX_OSERR);
-    }
-    w->p = p;
-    w->len = len;
-    mem_add_free(session->mem, wipe_span, w);
-}
-
+// A copy of packet data can hold a password, also after a NUL: the session erases all len bytes when it ends.
 static void *mem_copy_wiped(tac_session *session, void *p, size_t len)
 {
     void *c = mem_copy(session->mem, p, len);
-    wipe_at_end(session, c, len);
+    mem_add_wipe(session->mem, c, len);
     return c;
 }
 
@@ -3213,7 +3190,7 @@ static void do_radius_login(tac_session *session)
 	else if (pw_res > 0)
 	    hint = hint_badsecret;
 	else {
-	    wipe_at_end(session, session->password, pw_len);
+	    mem_add_wipe(session->mem, session->password, pw_len);
 	    rd->type = S_pap;
 	}
     }
