@@ -21,8 +21,9 @@ from unittest import mock
 from tactest import (GROUP_DB, LINUX, DaemonTestCase, Stub, Syslog, config, crypto, features, needs_loopback_net, needs_syslog,
                      prefix, run_with_group_db, sample, syslog_outside)
 from tactest.daemon import cpu_ns, cpu_seconds, parse_only, proc_stat, sanitizers
+from tactest.failing_alloc import FailingAlloc
 from tactest.tacacs import (ACCT_FLAG_STOP, AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
-                            VERSION_ONE, AuthenReply, Packet)
+                            VERSION_ONE, AuthenReply, Closed, Packet)
 from test_author import ReplyArgumentLimitTests, long_arg, many_sets
 import test_mavis
 from test_mavis import (COND_DEPTH_MAX, DEEP_CONDITIONS, NEST_DEPTH_MAX, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET,
@@ -126,6 +127,30 @@ class ServiceCmd(TacPlusTestCase):
         """The message shows that authorize_cmd() got the command name."""
         r = self.connect().author("alice", ["service=shell", "cmd=show"])
         self.assertEqual((r.status_name, r.server_msg), ("PASS_ADD", "show"))
+
+
+class AuthorArgumentWithoutMemory(TacPlusTestCase):
+    """The worker gets no memory for an argument of an authorization request: it exits with EX_OSERR.
+
+    spawnd starts a new worker, which serves the next request.
+    """
+
+    def test_worker_exits_and_a_new_one_serves(self):
+        arg = "cmd-arg=" + "z" * 230
+        alloc = FailingAlloc("calloc", len(arg) + 1, program="tac_plus")   # mem_strndup() adds the NUL
+        self.addCleanup(alloc.remove)
+        with alloc.environ():
+            d = self.start_daemon(Smoke.CONFIG)
+        c = self.connect(daemon=d)
+        self.assertTrue(c.pap("alice", "alicepw").ok)      # the worker has read its configuration
+        alloc.arm()
+        with self.assertRaises((Closed, ConnectionError)):
+            c.author("alice", ["service=shell", "cmd=show", arg])
+        pid = alloc.failed()
+        d.baseline.forget(pid)
+        self.assertEqual(alloc.exit_code(pid), os.EX_OSERR)
+        self.assertEqual(self.connect(daemon=d).author("alice", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        self.assertNotIn(pid, d.workers())
 
 
 class ReplyArgumentLimits(ReplyArgumentLimitTests, TacPlusTestCase):

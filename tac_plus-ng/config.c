@@ -1209,10 +1209,6 @@ static void *alloc_secret(struct sym *sym, mem_t *mem, size_t len)
     if (!sym->flag_prohibit_envvar)
 	return mem_alloc_nodump(len);
     void *p = mem_alloc(mem, len);
-    if (!p) {
-	report(NULL, LOG_ERR, ~0, "mem_alloc (%s:%d)", __FILE__, __LINE__);
-	tac_exit(EX_OSERR);
-    }
     mem_add_wipe(mem, p, len);
     return p;
 }

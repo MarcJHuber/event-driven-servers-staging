@@ -1833,8 +1833,6 @@ static int rad_eap_read(struct context *ctx, rad_pak_hdr *pak)
 	cleanup_session(old, 0);
 
     tac_session *session = new_session(ctx, NULL, pak);
-    if (!session)
-	return 0;
 
     attach_in(session, ctx);
     ctx->in = NULL;

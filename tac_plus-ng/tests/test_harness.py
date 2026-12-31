@@ -63,6 +63,7 @@ from tactest import (LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError,
                      syslog_outside, tls, wchan)
 from tactest import daemon, mavis_stub
 from tactest.daemon import SYSCALL_MACHINE, Daemon, endpoint, features_from_output, fstat_bound, proc_stat, sockstat_listening
+from tactest.failing_alloc import FailingAlloc
 import test_process
 
 POLICY = """
@@ -1885,6 +1886,14 @@ class PartialLastLine(unittest.TestCase):
         self.append("masked.log", "x end\n")
         self.assertEqual(d.wait_log("masked", "\tusername secret 0 ***", timeout=0.1),
                          "first line\n\tusername secret 0 *** xxx end\n")
+
+    def test_failing_alloc_log(self):
+        alloc = FailingAlloc.__new__(FailingAlloc)  # only the reader of the wrapper log
+        alloc.log = os.path.join(self.tmp, "alloc.log")
+        self.append("alloc.log", "fail 1234\nexit 12")
+        self.assertEqual(alloc.lines(), ["fail 1234"])
+        self.append("alloc.log", "34 71\n")
+        self.assertEqual(alloc.lines(), ["fail 1234", "exit 1234 71"])
 
 
 class ScratchFiles(unittest.TestCase):

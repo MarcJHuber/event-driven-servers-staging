@@ -61,6 +61,7 @@ from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, cpu_seconds, f
                      needs_udp_diag, needs_wchan, radius, sample, syslog_outside, tacacs, tls, udp_diag_missing, wchan)
 from tactest.daemon import (alive, binary, candidate_ports, complete_lines, exiting, forked, free_udp_port, parse_only,
                             proc_stat, process_title, sigstop, spawnd_queue, udp_sockets, unix_diag_missing)
+from tactest.failing_alloc import FailingAlloc, cannot_fail_alloc
 from test_eap import CRL_PL_MODULE, CrlPerlModuleBasedir, chain_file, crl_perl_missing, revoke
 from test_process import DoneMessagesWaitForSpawnd, resume
 
@@ -289,6 +290,50 @@ class TacacsOverTls(TlsTestCase):
     def test_plain_listener_still_plain(self):
         self.assertEqual(self.device_and_transport(self.connect()),
                          {"tactest-device": "localhost", "tactest-transport": "tcp"})
+
+
+class TlsDataWithoutMemory(TlsTestCase):
+    """The worker gets no memory for the tls_data of a TLS connection: it logs that and exits with EX_OSERR.
+
+    spawnd starts a new worker, which serves the next connection.
+    """
+
+    LISTEN = {"tls": "tls = yes"}
+    BODY = None
+
+    def fail_one_connection(self):
+        alloc = FailingAlloc("calloc", tls.TLS_DATA_SIZE)
+        self.addCleanup(alloc.remove)
+        with alloc.environ():
+            d = self.start_daemon((TLS_REALM + POLICY) % self.paths, listen=self.LISTEN)
+        self.assertTrue(self.connect_tls(daemon=d).pap("alice", "alicepw").ok)    # the worker has read its configuration
+        alloc.arm()
+        with self.assertRaises((tacacs.Closed, ssl.SSLError, ConnectionError)):
+            self.connect_tls(daemon=d).pap("alice", "alicepw")
+        pid = alloc.failed()
+        d.baseline.forget(pid)
+        self.assertEqual(alloc.exit_code(pid), os.EX_OSERR)
+        self.assertTrue(self.connect_tls(daemon=d).pap("alice", "alicepw").ok)
+        self.assertNotIn(pid, d.workers())
+
+    def test_worker_exits_and_a_new_one_serves(self):
+        self.fail_one_connection()
+
+    @needs_syslog
+    @unittest.skipIf(os.environ.get("TACTEST_DEBUG"), "with a debug mask, the worker logs to stderr")
+    def test_worker_logs_the_failure(self):
+        why = cannot_fail_alloc("tac_plus-ng")
+        if why:     # before syslog_outside(): a skip in the namespace run fails the outer test
+            self.skipTest(why)
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        self.fail_one_connection()
+        text = re.compile(rb"calloc \(\S*memops\.c:\d+\): Cannot allocate memory")
+        deadline = time.monotonic() + 5
+        while not any(text.search(m) for m in log.messages) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(len([m for m in log.messages if text.search(m)]), 1, log.messages)
 
 
 @needs_loopback_net

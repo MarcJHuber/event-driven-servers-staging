@@ -153,8 +153,6 @@ static int eap_collect(tac_session *session, u_char **eap, size_t *eap_len)
 	return 1;		/* EAP-Start */
 
     *eap = mem_alloc(session->mem, total);
-    if (!*eap)
-	return 0;
 
     p = RADIUS_DATA(rd->pak_in);
     while (p + 2 <= e) {
@@ -968,12 +966,6 @@ static void eap_identity_authorize(tac_session *session, struct eap_session *es,
 
     session->eap.identity_len = strlen(session->eap.identity);
     str_set(&session->username, mem_strdup(session->mem, session->eap.identity), 0);
-    if (!session->username.txt) {
-	report(session, LOG_ERR, ~0, "EAP: out of memory storing client identity");
-	es->flags |= EAP_F_FAILED;
-	eap_send_failure(session, es, identifier);
-	return;
-    }
 
     es->flags |= EAP_F_AUTHZ_PENDING;
 
@@ -1146,11 +1138,6 @@ static void eap_send_request(tac_session *session, struct eap_session *es,
     }
 
     pkt = mem_alloc(session->mem, len);
-    if (!pkt) {
-	/* The peer's response identifier keys the reply cache. */
-	eap_send_failure(session, es, es->client_identifier);
-	return;
-    }
 
     struct eap_hdr hdr = { EAP_CODE_REQUEST, identifier, htons((u_short) len) };
     memcpy(pkt, &hdr, sizeof(hdr));
@@ -1478,11 +1465,6 @@ static int eap_tls_send_fragment(tac_session *session, struct eap_session *es)
     len = fixed + chunk;
 
     pkt = mem_alloc(session->mem, len);
-    if (!pkt) {
-	/* The peer's response identifier keys the reply cache. */
-	eap_send_failure(session, es, es->client_identifier);
-	return -1;
-    }
 
     struct eap_hdr hdr = { EAP_CODE_REQUEST, identifier, htons((u_short) len) };
     memcpy(pkt, &hdr, sizeof(hdr));
@@ -1559,11 +1541,9 @@ static void eap_tls_fail(tac_session *session, struct eap_session *es, const cha
 	char code[24];
 	if (!session->tls_data)
 	    session->tls_data = mem_alloc(session->mem, sizeof(struct tls_data));
-	if (session->tls_data) {
-	    snprintf(code, sizeof(code), "%ld", v);
-	    str_set(&session->tls_data->tls_peer_cert_verify_code, mem_strdup(session->mem, code), 0);
-	    str_set(&session->tls_data->tls_peer_cert_verify, mem_strdup(session->mem, (char *) X509_verify_cert_error_string(v)), 0);
-	}
+	snprintf(code, sizeof(code), "%ld", v);
+	str_set(&session->tls_data->tls_peer_cert_verify_code, mem_strdup(session->mem, code), 0);
+	str_set(&session->tls_data->tls_peer_cert_verify, mem_strdup(session->mem, (char *) X509_verify_cert_error_string(v)), 0);
     }
     eap_report_reject(session, "TLS handshake");
 
@@ -2206,10 +2186,6 @@ void eap_radius_request(tac_session *session)
 	    return;
 	}
 	str_set(&session->username, mem_strdup(session->mem, es->identity.txt), es->identity.len);
-	if (!session->username.txt) {
-	    eap_send_failure(session, es, identifier);
-	    return;
-	}
 	session->eap.identity = session->username.txt;
 	session->eap.identity_len = session->username.len;
 	memcpy(session->eap.state, es->state, es->state_len);
