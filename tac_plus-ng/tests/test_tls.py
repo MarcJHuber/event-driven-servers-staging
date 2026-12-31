@@ -2962,6 +2962,37 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
             self.skipTest("the HelloRetryRequest is not larger than the ClientHello of these options")
 
     @needs_udp_diag
+    def test_hello_retry_request_above_the_hello_is_not_sent(self):
+        """One ClientHello, then nothing for some seconds. A HelloRetryRequest not larger than the ClientHello goes out
+        once. One that is larger is lost, and the debug log tells it. In both cases the handshake ends."""
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, debug=1 << 5)     # DEBUG_PACKET_FLAG
+        small = ["-groups", "X25519", "-ciphersuites", "TLS_AES_128_GCM_SHA256", "-no_ticket", "-sigalgs",
+                 "ECDSA+SHA256", "-noservername"]
+        for name, options in (("one key share", ["-groups", "X25519"]), ("smallest", small)):
+            with self.subTest(name):
+                hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_3", options=options)
+                with open(d.stderr_path) as f:
+                    f.seek(0, os.SEEK_END)
+                    s = self.client(d)
+                    replies = self.replies(hello, s, wait=self.PENDING_SECONDS)
+                    self.assertHandshakeEnds(d, s, self.PENDING_LATE)
+                    log = f.read()
+                if name == "one key share":
+                    self.assertEqual(len(replies), 1, [len(r) for r in replies])
+                    self.assertHelloRetryRequest(replies[0])
+                    self.assertLessEqual(len(replies[0]), len(hello))
+                    self.assertNotIn("bytes not sent before the cookie", log)
+                    continue
+                if replies:
+                    self.assertEqual(len(replies), 1, [len(r) for r in replies])
+                    self.assertHelloRetryRequest(replies[0])
+                    self.assertLessEqual(len(replies[0]), len(hello), "a HelloRetryRequest larger than the ClientHello")
+                    self.skipTest("the HelloRetryRequest is not larger than the ClientHello of these options")
+                dropped = re.search(r"DTLS handshake of 127\.0\.0\.1: (\d+) bytes not sent before the cookie", log)
+                self.assertTrue(dropped, log)
+                self.assertGreater(int(dropped.group(1)), len(hello))
+
+    @needs_udp_diag
     def test_handshake_without_the_cookie_ends(self):
         """A handshake that gets no ClientHello with the cookie ends after some seconds, and its socket closes."""
         with self.client() as s:
