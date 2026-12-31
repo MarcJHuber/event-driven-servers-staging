@@ -54,9 +54,11 @@ a new connection sees the new configuration rather than the old one.
 import string
 
 KEY = "tactest"
+CRASH_FILE = "crash.pids"   # detect.py reads it
+# the SIGSEGV handler of each process runs it
+DEBUG_CMD = "debug-cmd = \"echo $$CRASHPID >> '$tmp/%s'\"\n" % CRASH_FILE
 
-BASE = """\
-debug-cmd = "echo $$CRASHPID >> '$tmp/crash.pids'"
+BASE = DEBUG_CMD + """\
 $top
 id = spawnd {
 	background = no
@@ -91,8 +93,7 @@ $body
 
 
 # the older tac_plus daemon (directory tac_plus/), in its own syntax
-TAC_PLUS = """\
-debug-cmd = "echo $$CRASHPID >> '$tmp/crash.pids'"
+TAC_PLUS = DEBUG_CMD + """\
 $top
 id = spawnd {
 	background = no

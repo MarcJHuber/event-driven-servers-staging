@@ -48,13 +48,13 @@ import os
 import select
 import time
 
+from .config import CRASH_FILE
 from .daemon import LINUX, alive, tcp_fds
 from .tacacs import Closed, ProtocolError
 
 PROBE_TIMEOUT = 5.0
 SOCKET_SETTLE = 3.0
 REPORT_LIMIT = 4000
-CRASH_FILE = "crash.pids"   # config.py: debug-cmd
 
 
 def _read_from(path, offset):

@@ -257,7 +257,7 @@ class Harness(DaemonTestCase):
         d = self.start()
         first = detect.Baseline(d)
         self.assertEqual(first.check(), [])
-        with open(os.path.join(d.tmp, "crash.pids"), "a") as f:
+        with open(os.path.join(d.tmp, detect.CRASH_FILE), "a") as f:
             f.write("4242\n")
         second = detect.Baseline(d, since=first)
         self.assertEqual(len(second.marker()), 1, "lost between two tests")
