@@ -633,6 +633,18 @@ class ChildPidfd(unittest.TestCase):
         with self.assertRaises(OSError):
             os.fstat(fd)
 
+    def test_ended_child(self):
+        """A child that ended before it retires keeps no pidfd open."""
+        retired = ctypes.c_void_p()
+        p = self.child()
+        fd = self.lib.mavis_child_pidfd(p.pid)
+        p.kill()
+        p.wait()
+        self.lib.mavis_child_retire(fd, ctypes.byref(retired))
+        self.assertIsNone(retired.value)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+
     def test_end_of_the_list(self):
         """mavis_child_retired_end() sends SIGTERM to a retired child that runs."""
         retired = ctypes.c_void_p()
