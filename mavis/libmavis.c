@@ -1361,7 +1361,7 @@ void mavis_stderr_drain(struct mavis_stderr **list)
     }
 }
 
-int mavis_child_pidfd(pid_t pid)
+int mavis_child_pidfd(pid_t pid __attribute__((unused)))
 {
 #if defined(SYS_pidfd_open) && defined(SYS_waitid)
     // close-on-exec is the default of pidfd_open(2)

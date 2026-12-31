@@ -595,21 +595,52 @@ class ChildThatClosedStdout(Lifecycle):
 @unittest.skipUnless(has_pidfd(), "pidfd_open(2) and waitid(P_PIDFD) are Linux 5.4 calls")
 class ChildPidfd(unittest.TestCase):
     """mavis_child_pidfd() gives a pidfd only of a child of the caller that runs. The worker ignores SIGCHLD, so the
-    pid of a child that ended at once can belong to another process before the call."""
+    pid of a child that ended at once can belong to another process before the call. The list of retired children
+    keeps the pidfds of the children that run."""
 
-    def test_only_a_child(self):
+    def setUp(self):
         try:
-            lib = ctypes.CDLL(os.path.join(prefix(), "lib", "libmavis.so"))
+            self.lib = ctypes.CDLL(os.path.join(prefix(), "lib", "libmavis.so"))
         except OSError as e:
             raise unittest.SkipTest("a sanitizer build loads only after its runtime: %s" % e) from None
+        self.lib.mavis_child_retire.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+        self.lib.mavis_child_retired_end.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+
+    def child(self):
         p = subprocess.Popen(["sleep", "60"])
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
-        fd = lib.mavis_child_pidfd(p.pid)
+        return p
+
+    def test_only_a_child(self):
+        fd = self.lib.mavis_child_pidfd(self.child().pid)
         self.assertGreater(fd, -1)
         os.close(fd)
         # a process that runs, but is not a child
-        self.assertEqual(lib.mavis_child_pidfd(os.getppid()), -1)
+        self.assertEqual(self.lib.mavis_child_pidfd(os.getpid()), -1)
+
+    def test_retired_child_ends(self):
+        """The list closes the pidfd of a child that ended when the next child retires."""
+        retired = ctypes.c_void_p()
+        p = self.child()
+        fd = self.lib.mavis_child_pidfd(p.pid)
+        self.lib.mavis_child_retire(fd, ctypes.byref(retired))
+        self.assertIsNotNone(retired.value, "the list did not keep the child that runs")
+        p.kill()
+        p.wait()
+        self.lib.mavis_child_retire(-1, ctypes.byref(retired))
+        self.assertIsNone(retired.value)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+
+    def test_end_of_the_list(self):
+        """mavis_child_retired_end() sends SIGTERM to a retired child that runs."""
+        retired = ctypes.c_void_p()
+        p = self.child()
+        self.lib.mavis_child_retire(self.lib.mavis_child_pidfd(p.pid), ctypes.byref(retired))
+        self.lib.mavis_child_retired_end(ctypes.byref(retired))
+        self.assertIsNone(retired.value)
+        self.assertEqual(p.wait(10), -signal.SIGTERM)
 
 
 def io_child_list(pid):
