@@ -825,6 +825,7 @@ class TlsRejectReason(TlsTestCase):
         cls.other = tls.CA(cls.__name__ + "-other")
         cls.certs["untrusted"] = cls.other.issue("untrusted", "/CN=certnas.tactest")
         cls.certs["expired"] = cls.ca.issue("expired", "/CN=certnas.tactest", expired=True)
+        cls.certs["rsa1024"] = cls.ca.issue("rsa1024", "/CN=certnas.tactest", rsa_bits=1024)
 
     @classmethod
     def tearDownClass(cls):
@@ -834,9 +835,9 @@ class TlsRejectReason(TlsTestCase):
             if not cls._failed:
                 cls.other.remove()
 
-    def record(self, client, msgid="CONN-REJECT"):
-        """Run client(daemon) against a daemon of this test; the fields of the first msgid record."""
-        d = self.start_daemon(TLS_REALM % self.paths + REJECT_LOG + POLICY, listen={"tls": "tls = yes"})
+    def record(self, client, msgid="CONN-REJECT", realm="", **kw):
+        """Run client(daemon) against a daemon of this test (realm: more realm settings); the fields of the first msgid record."""
+        d = self.start_daemon(TLS_REALM % self.paths + realm + REJECT_LOG + POLICY, listen={"tls": "tls = yes"}, **kw)
         try:
             client(d)
         except (OSError, ssl.SSLError, tacacs.Closed):
@@ -846,9 +847,9 @@ class TlsRejectReason(TlsTestCase):
             if fields[0].endswith(" " + msgid):
                 return dict(zip(REJECT_LOG_FIELDS, fields[1:]))
 
-    def tls_client(self, ctx):
+    def tls_client(self, ctx, **kw):
         def client(d):
-            c = self.connect(daemon=d, listener="tls", tls=ctx, server_hostname="localhost", timeout=10.0)
+            c = self.connect(daemon=d, listener="tls", tls=ctx, server_hostname="localhost", timeout=10.0, **kw)
             c.pap("alice", "alicepw")   # TLS 1.3: a refused client certificate shows up after the handshake
         return client
 
@@ -892,6 +893,40 @@ class TlsRejectReason(TlsTestCase):
     def test_expired_client_certificate(self):
         r = self.record(self.tls_client(self.context("expired")))
         self.assertRejected(r, "0A000086", "certificate verify failed", "10", "certificate has expired")
+
+    def weak_client(self, cert):
+        return self.tls_client(self.ca.context(cert, ciphers=tls.SECLEVEL_0))
+
+    def level_0_env(self):
+        """The OpenSSL default level is 2 on many hosts: with level 0 there, only ssl_init() sets level 2."""
+        return {"OPENSSL_CONF": self.scratch_file("openssl.cnf", tls.SECLEVEL_0_CNF)}
+
+    def test_sha1_signed_client_certificate(self):
+        """SSL_CTX_set_security_level(ctx, 2) in ssl_init(): no SHA-1 signature."""
+        cert = tls.issue_sha1(self.ca, "sha1", "/CN=certnas.tactest")
+        r = self.record(self.weak_client(cert), env=self.level_0_env())
+        self.assertRejected(r, "0A000086", "certificate verify failed", "68", "CA signature digest algorithm too weak")
+
+    def test_client_key_below_security_level_2(self):
+        """Level 2 needs 112 bits; RSA 1024 has 80."""
+        r = self.record(self.weak_client(self.certs["rsa1024"]), env=self.level_0_env())
+        self.assertRejected(r, "0A000086", "certificate verify failed", "66", "EE certificate key too weak")
+
+    def test_security_level_of_the_cipher_list(self):
+        """"@SECLEVEL" in tls ciphers comes after the level of ssl_init(), so it can also lower the level."""
+        cert = tls.issue_sha1(self.ca, "sha1", "/CN=certnas.tactest")
+        r = self.record(self.weak_client(cert), "CONN-START", realm='\ttls ciphers = "%s"\n' % tls.SECLEVEL_0)
+        self.assertEqual(r, dict(version="TLSv1.3", error_code="", error="", verify_code="", verify="", hint=""))
+
+    @needs_loopback_net
+    def test_client_of_no_device(self):
+        """accept_control_common() rejects a client from an address of no device before the handshake.
+
+        The certificate names device certnas.tactest, but only a device of the address starts TLS.
+        """
+        template = self.TEMPLATE.replace("address = 127.0.0.0/8", "address = 127.0.0.1/32")   # 127.0.0.77: no device
+        r = self.record(self.tls_client(self.context("certnas"), source="127.0.0.77"), template=template)
+        self.assertEqual(r, dict(version="", error_code="", error="", verify_code="", verify="", hint="host unknown"))
 
     def test_no_client_certificate(self):
         """The handshake succeeds, the daemon refuses afterwards: no OpenSSL error, the reason is in ${hint}."""
@@ -1549,6 +1584,26 @@ class TlsMinVersionBugCompatibility(TlsMinVersionCase):
                          server_hostname="localhost", timeout=10.0)
         self.assertEqual(c.sock.version(), "TLSv1.2")
         self.assertTrue(c.pap("alice", "alicepw").ok)
+
+
+class TlsDefaultCiphers(TlsTestCase):
+    """Without "tls ciphers", TLS 1.2 takes the ECDHE list of new_realm(), not the OpenSSL default."""
+
+    LISTEN = {"radius-tls": "tls = yes aaa.protocol = radius.tls"}
+    BODY = TLS_REALM + DEVICES + RADSEC
+
+    def radsec12(self, cipher):
+        ctx = self.context("certnas", minimum=TLS12, maximum=TLS12, ciphers=cipher)
+        return self.radius("radsec", listener="radius-tls", tls=ctx, timeout=5.0).access_request("alice", "alicepw")
+
+    def test_cipher_of_the_default_list(self):
+        self.assertEqual(self.radsec12("ECDHE-ECDSA-AES128-GCM-SHA256").code_name, "Access-Accept")
+
+    def test_cipher_outside_the_default_list_is_refused(self):
+        """OpenSSL 3.0 and later have ECDHE-ECDSA-AES128-SHA in their default list; the daemon does not."""
+        with self.assertRaises(ssl.SSLError) as cm:
+            self.radsec12("ECDHE-ECDSA-AES128-SHA")
+        self.assertEqual(cm.exception.reason, "SSLV3_ALERT_HANDSHAKE_FAILURE", cm.exception)
 
 
 class TlsMinVersionSniCase(TlsTestCase):
@@ -3799,7 +3854,7 @@ class DtlsMinimumVersion(TlsTestCase):
 
     UDP = True
     LISTEN = {"dtls": "protocol = UDP tls = yes", "auto": "protocol = UDP tls = auto", "plain": "protocol = UDP"}
-    WEAK = "DEFAULT:@SECLEVEL=0"
+    WEAK = tls.SECLEVEL_0
     BODY = (TLS_REALM + '\ttls ciphers = "%s"\n' % WEAK
             + DEVICES.replace("key = ipkey", "key = ipkey\n\t\tradius.key = radsecret") + RADSEC)
 

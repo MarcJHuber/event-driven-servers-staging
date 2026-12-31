@@ -905,9 +905,7 @@ class EapTlsPeer:
         self.outgoing = ssl.MemoryBIO()
         if versions is None:
             versions = (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_2)
-        self.ctx = ca.context(cert=cert, minimum=versions[0], maximum=versions[1])
-        if ciphers:
-            self.ctx.set_ciphers(ciphers)
+        self.ctx = ca.context(cert=cert, minimum=versions[0], maximum=versions[1], ciphers=ciphers)
         self.message_authenticator = message_authenticator
         self.sslobj = self.ctx.wrap_bio(self.incoming, self.outgoing,
                                         server_hostname=server_hostname)
@@ -2851,6 +2849,42 @@ class EapTlsPeerAuthFailureReason(EapTlsTestCase):
         line = [x for x in log.splitlines() if "EAP-TLS handshake failed" in x][0]
         self.assertIn("certificate verify failed (client certificate verification: 20: unable to get local issuer certificate)",
                       line)
+
+
+class EapTlsSecurityLevel(EapTlsTestCase):
+    """SSL_CTX_set_security_level(ctx, 2) in eap_ssl_init(): no SHA-1 signature, 112 bits for the client key."""
+
+    CONFIG = None
+
+    def assert_verify_reason(self, cert, reason):
+        """The daemon runs with level 0 as the OpenSSL default, so only eap_ssl_init() sets level 2."""
+        server = self.server_certificate()
+        d = self.start_daemon(EAP_REPORT_POLICY % (server[0], server[1], self.ca.cert), udp=True,
+                              env={"OPENSSL_CONF": self.scratch_file("openssl.cnf", tls.SECLEVEL_0_CNF)})
+        peer = EapTlsPeer(self.radius("radsecret", daemon=d), self.ca, "cert-user", cert=cert, ciphers=tls.SECLEVEL_0)
+        identifier, alert = peer.handshake_until_alert()
+        self.assertEqual(alert[0], 21, "expected a TLS alert record, got %r" % alert)
+        log = self.wait_log("report", "EAP-TLS handshake failed", daemon=d)
+        line = [x for x in log.splitlines() if "EAP-TLS handshake failed" in x][0]
+        self.assertIn("(client certificate verification: %s)" % reason, line)
+
+    def test_sha1_signed_client_certificate(self):
+        self.assert_verify_reason(tls.issue_sha1(self.ca, "sha1", "/CN=cert-user"), "68: CA signature digest algorithm too weak")
+
+    def test_client_key_below_security_level_2(self):
+        self.assert_verify_reason(self.ca.issue("rsa1024", "/CN=cert-user", rsa_bits=1024), "66: EE certificate key too weak")
+
+
+class EapTlsCipherListSecurityLevel(EapTlsTestCase):
+    """"@SECLEVEL" in tls ciphers comes after the level of eap_ssl_init(), so it can also lower the level."""
+
+    POLICY = '\ttls ciphers = "%s"\n' % tls.SECLEVEL_0 + EAP_POLICY
+
+    def test_sha1_signed_client_certificate(self):
+        cert = tls.issue_sha1(self.ca, "sha1", "/CN=cert-user")
+        peer = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=cert, ciphers=tls.SECLEVEL_0)
+        peer.handshake()
+        self.assertEqual(peer.sslobj.version(), "TLSv1.2")
 
 
 EAP_REJECT_LOG_POLICY = """
@@ -7535,15 +7569,7 @@ class DemoCA:
     def __init__(self, directory):
         self.cert = os.path.join(directory, "root.crt")
 
-    def context(self, cert=None, minimum=ssl.TLSVersion.TLSv1_3, maximum=None):
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.minimum_version = minimum
-        if maximum is not None:
-            ctx.maximum_version = maximum
-        ctx.load_verify_locations(self.cert)
-        if cert:
-            ctx.load_cert_chain(*cert)
-        return ctx
+    context = tls.CA.context   # it needs only self.cert
 
 
 @unittest.skipUnless("openssl" in features(), "EAP needs a build with OpenSSL")

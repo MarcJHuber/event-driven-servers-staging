@@ -59,6 +59,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import unittest
 
 from .daemon import free_udp_port, scratch_dir
 
@@ -109,6 +110,23 @@ def _openssl(*args, cwd=None):
     return p.stdout
 
 
+# a cipher list at OpenSSL level 0 ("@SECLEVEL=0"): a client context with it takes a SHA-1 or RSA 1024 certificate
+SECLEVEL_0 = "DEFAULT:@SECLEVEL=0"
+# an OPENSSL_CONF that sets level 0 at SSL_CTX_new(): only an explicit level of the daemon refuses a weak certificate
+SECLEVEL_0_CNF = ("openssl_conf = init\n[init]\nssl_conf = ssl\n[ssl]\nsystem_default = system\n"
+                  "[system]\nCipherString = %s\n" % SECLEVEL_0)
+
+
+def issue_sha1(ca, name, subject):
+    """ca.issue() with a SHA-1 signature; SkipTest where the crypto policy of the host refuses SHA-1 signatures."""
+    try:
+        return ca.issue(name, subject, digest="sha1")
+    except RuntimeError as e:
+        if "invalid digest" not in str(e):
+            raise
+        raise unittest.SkipTest("the OpenSSL of the host refuses SHA-1 signatures") from e
+
+
 class CA:
     """A root CA in its own scratch directory; issue() makes certificates signed by it.
 
@@ -151,7 +169,7 @@ class CA:
                                     "subjectKeyIdentifier = hash\n")
 
     def issue(self, name, subject, server=False, san=None, days=2, expired=False, aki="keyid",
-              issuer=None, ca=False, rsa_bits=None, eku=_EKU_DEFAULT, string_mask=None):
+              issuer=None, ca=False, rsa_bits=None, eku=_EKU_DEFAULT, string_mask=None, digest="sha256"):
         """(certificate, key) for subject, e.g. "/CN=nas1"; san e.g. "DNS:nas1, IP:127.0.0.5".
 
         expired: valid for one day in 2020. "openssl x509 -req" takes no
@@ -166,6 +184,7 @@ class CA:
         issuer: (certificate, key) of an intermediate CA to sign with
         instead of the root. ca: make an intermediate CA certificate.
         rsa_bits: an RSA key of this size instead of EC P-256, e.g. 1024.
+        digest: the digest of the signature, e.g. "sha1".
 
         eku is the extendedKeyUsage value. When it is not given, it is
         "clientAuth" for a client certificate and "serverAuth" for
@@ -207,22 +226,28 @@ class CA:
             with open(os.path.join(db, "serial"), "w") as f:
                 f.write("01\n")
             cnf = self._ext(name + ".ca.cnf", "[ca]\ndefault_ca = c\n[c]\ndatabase = %s/index.txt\nserial = %s/serial\n"
-                                              "new_certs_dir = %s\ndefault_md = sha256\npolicy = p\n"
-                                              "unique_subject = no\n[p]\ncommonName = optional\n" % (db, db, db))
+                                              "new_certs_dir = %s\ndefault_md = %s\npolicy = p\n"
+                                              "unique_subject = no\n[p]\ncommonName = optional\n"
+                                              % (db, db, db, digest))
             _openssl("ca", "-batch", "-notext", "-config", cnf, "-cert", ca_cert, "-keyfile", ca_key,
                      "-in", csr, "-extfile", ext, "-startdate", "20200101000000Z", "-enddate", "20200102000000Z",
                      "-out", crt)
         else:
             _openssl("x509", "-req", "-in", csr, "-CA", ca_cert, "-CAkey", ca_key, "-CAcreateserial",
-                     "-days", str(days), "-sha256", "-extfile", ext, "-out", crt)
+                     "-days", str(days), "-" + digest, "-extfile", ext, "-out", crt)
         return crt, key
 
-    def context(self, cert=None, minimum=ssl.TLSVersion.TLSv1_3, maximum=None):
-        """A client context that trusts this CA; cert = (certificate, key) to present."""
+    def context(self, cert=None, minimum=ssl.TLSVersion.TLSv1_3, maximum=None, ciphers=None):
+        """A client context that trusts this CA; cert = (certificate, key) to present.
+
+        ciphers: the TLS 1.2 cipher list, set before the certificate, so "@SECLEVEL=0" lets in a weak one.
+        """
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.minimum_version = minimum
         if maximum is not None:
             ctx.maximum_version = maximum
+        if ciphers is not None:
+            ctx.set_ciphers(ciphers)
         ctx.load_verify_locations(self.cert)
         if cert:
             ctx.load_cert_chain(*cert)
