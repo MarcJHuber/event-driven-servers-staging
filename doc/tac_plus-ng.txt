@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: cd26e626ebe9c92bfd3aee30fbc3d1cbfede29a6 $
+   $Id: 7683078d06bc0b7ab662f04711e962febe06726a $
      __________________________________________________________
 
    Table of Contents
@@ -2905,6 +2905,18 @@ key = ""
        to its local enable password.
        Enable passwords specified at device level have a lower
        precedence as those defined at user or profile level.
+       If the enable request has a user name and the user stays
+       unknown after a MAVIS user lookup without an answer (the
+       module cannot send the request, or the request times out),
+       the enable password of the device does not apply, and the
+       enable attempt fails. This is also true with authentication
+       fallback = permit. If the MAVIS user lookup gets an ERR
+       answer and the user stays unknown, the enable attempt gets
+       a TACACS+ error status. With authentication fallback =
+       permit, the enable password of the device decides instead.
+       These rules do not apply to an enable request without a
+       user name, or with a user name that enable user acl permits
+       (for example $enab15$).
 
        Note Password Hashes
 
@@ -3036,6 +3048,13 @@ aaa authentication enable default group tacacs+ enable
      * mavis backend = (yes|no)
        Setting this to yes will enables MAVIS host lookups.
        Defaults to no, and it's not inherited from parent hosts.
+       If the realm of the device, or a parent realm, has a MAVIS
+       module, only an ACK answer permits the connection. If a
+       host lookup gets no answer (the module cannot send the
+       request, or the request times out), the daemon refuses the
+       connection. A TLS connection can have a second host lookup,
+       with the client certificate. That lookup also needs an ACK:
+       the answer to the first lookup does not apply.
      __________________________________________________________
 
 4.12.3. Authorization
@@ -3050,6 +3069,10 @@ aaa authentication enable default group tacacs+ enable
        is down or while initially configuring TACACS+ support and
        messing up). You can also assign a profile to these users.
        This also enables the feature.
+       If the MAVIS user lookup gets no answer (the module cannot
+       send the request, or the request times out) and the user
+       stays unknown, authorization fails. A user in the MAVIS
+       cache needs no lookup.
        This configuration will be accepted at realm level, too.
      __________________________________________________________
 
