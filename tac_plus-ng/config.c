@@ -7036,8 +7036,12 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 	    v = &session->nac_addr_ascii;
 	    break;
 	case S_nas:
+	case S_device:
 	case S_deviceaddress:
 	    v = &session->ctx->device_addr_ascii;
+	    break;
+	case S_aaa_protocol:
+	    v = &codestring[session->ctx->aaa_protocol];
 	    break;
 	case S_clientdns:
 	case S_nacname:
@@ -7104,6 +7108,10 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 	case S_devicetag:
 	    for (tac_host * h = session->host; !res && h; h = h->parent)
 		res = tac_tag_regex_check(session, m, h->tags);
+	    return tac_script_cond_eval_res(session, m, res);
+	case S_usertag:
+	    if (session->user)
+		res = tac_tag_regex_check(session, m, session->user->tags);
 	    return tac_script_cond_eval_res(session, m, res);
 	case S_devicename:
 	case S_host:

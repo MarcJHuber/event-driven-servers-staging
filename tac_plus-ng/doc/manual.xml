@@ -3819,13 +3819,13 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
               </row>
               <row>
                 <entry>
-                  <literal>aaa.protocol.allowed</literal>
+                  <literal>aaa.protocol</literal>
                 </entry>
                 <entry>
-                  <literal>== !=</literal>
+                  <literal>== != =~ !~</literal>
                 </entry>
-                <entry>one (or more, comma-separated) of <literal>radius</literal> (covers all RADIUS transports), <literal>radius.udp</literal>, <literal>radius.tcp</literal>, <literal>radius.dtls</literal>, <literal>radius.tls</literal>, <literal>tacacs</literal> (covers all TACACS+ transports), <literal>tacacs.tcp</literal>, <literal>tacacs.tls</literal></entry>
-                <entry/>
+                <entry>One of <literal>radius</literal> (covers all RADIUS transports), <literal>radius.udp</literal>, <literal>radius.tcp</literal>, <literal>radius.dtls</literal>, <literal>radius.tls</literal>, <literal>tacacs</literal> (covers all TACACS+ transports), <literal>tacacs.tcp</literal>, <literal>tacacs.tls</literal>, or REGEX</entry>
+                <entry>A REGEX compares with the protocol name of the request, for example <literal>tacacs.tcp</literal>.</entry>
               </row>
               <row>
                 <entry>
@@ -3974,10 +3974,10 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                   <literal>device</literal>
                 </entry>
                 <entry>
-                  <literal>== !=</literal>
+                  <literal>== != =~ !~</literal>
                 </entry>
-                <entry>Device (host) object name, net object name or device address</entry>
-                <entry>incl. parents</entry>
+                <entry>Device (host) object name, net object name, device address, or REGEX</entry>
+                <entry>incl. parents. A REGEX compares with the device address text, as <literal>device.address</literal> does. For the device name, use <literal>device.name</literal>.</entry>
               </row>
               <row>
                 <entry>
@@ -4360,8 +4360,8 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                 <entry>
                   <literal>== != =~ !~</literal>
                 </entry>
-                <entry>tagName</entry>
-                <entry/>
+                <entry>tagName or REGEX</entry>
+                <entry>A REGEX is true if it matches a tag of the user.</entry>
               </row>
               <row>
                 <entry>
