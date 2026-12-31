@@ -58,11 +58,14 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 
 #include "mavis.h"
 
+// b_out holds the bytes of a request and a copy of its serial: no pointer to the query, which can end first
 struct iobuf {
     char *buf;
     size_t len;
     size_t off;
     struct iobuf *next;
+    char *serial;
+    uint32_t serial_crc;
 };
 
 struct context {
@@ -227,6 +230,7 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
 static void free_iobuf(struct iobuf *b)
 {
     memwipe(b->buf, b->len);
+    free(b->serial);
     free(b->buf);
     free(b);
 }
@@ -717,6 +721,8 @@ static void start_query(struct context *ctx, av_ctx *ac)
     hdr->magic = htonl(MAVIS_EXT_MAGIC_V1);
     hdr->body_len = htonl((uint32_t) o->len);
     o->len += sizeof(struct mavis_ext_hdr_v1);
+    o->serial = Xstrdup(av_get(ac, AV_A_SERIAL));
+    o->serial_crc = crc32_update(INITCRC32, (u_char *) o->serial, strlen(o->serial));
     if (ctx->b_out) {
 	ctx->b_out_last->next = o;
 	ctx->b_out_last = o;
@@ -727,11 +733,37 @@ static void start_query(struct context *ctx, av_ctx *ac)
     }
 }
 
-// the back-end did not answer in time: the request gets MAVIS_TIMEOUT, read_from_child() drops a late answer
+// removes each frame of q of which no byte went to the child; a partly written frame stays and finishes without q
+static int frame_drop_unwritten(struct context *ctx, struct query *q)
+{
+    int n = 0;
+    if (!ctx || ctx->fd_out < 0)
+	return 0;
+    struct iobuf **o = &ctx->b_out, *prev = NULL;
+    while (*o) {
+	struct iobuf *f = *o;
+	if (!f->off && f->serial_crc == q->serial_crc && !strcmp(f->serial, q->serial)) {
+	    *o = f->next;
+	    if (ctx->b_out_last == f)
+		ctx->b_out_last = prev;
+	    free_iobuf(f);
+	    n++;
+	} else {
+	    prev = f;
+	    o = &f->next;
+	}
+    }
+    if (n && !ctx->b_out)
+	io_clr_o(ctx->mcx->io, ctx->fd_out);
+    return n;
+}
+
+// the back-end did not answer in time: the request gets MAVIS_TIMEOUT, no child gets an unwritten copy, read_from_child() drops a late answer
 static void query_timeout(struct query *q, int cur __attribute__((unused)))
 {
     mavis_ctx *mcx = q->mcx;
     io_sched_drop(mcx->io, q);
+    frame_drop_unwritten(mcx->ctx, q);
     RB_search_and_delete(mcx->by_serial, q);
     if (q->canceled) {
 	av_free(q->ac);

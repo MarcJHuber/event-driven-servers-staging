@@ -147,6 +147,51 @@ class ExternalMtTimeout(ExternalTimeout):
         self.assertEqual(len({pid for pid, _ in self.requests()}), 1)
 
 
+@MT_ONLY
+@unittest.skipUnless(sys.platform.startswith("linux"), "F_SETPIPE_SZ and FIONREAD of a pipe")
+class ExternalMtQueuedRequestTimeout(DaemonTestCase):
+    """external-mt: a request that times out while it waits in the output queue of the worker does not go to the
+    back-end later. A request that the back-end got a part of goes on, so that the stream stays whole."""
+
+    CONFIG = None
+    # each request is larger than the one-page pipe of the stalled back-end
+    LARGE = '\tmavis format custom_0 = "%s"\n' % ("x" * 5000)
+
+    def test_queued_request(self):
+        path = os.path.join(os.path.dirname(self.scratch_file("x", "")), "journal")
+        d = self.start_daemon(module("external-mt", "stall", path, TIMEOUT) + BACKEND + PERMIT + self.LARGE)
+        plug = d.connect(timeout=TIMEOUT + 8)
+        self.addCleanup(plug.close)
+        # the connection starts the worker and its back-end: the pipe must be small before the first request
+        deadline = time.monotonic() + 10
+        while not os.path.exists(path + ".ready"):
+            self.assertLess(time.monotonic(), deadline, "the back-end did not start")
+            time.sleep(0.02)
+        s = plug.session()
+        s.send(tacacs.Packet.authen_start(user="plug", data="pw", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                          version=tacacs.VERSION_ONE))
+        deadline = time.monotonic() + 10
+        while not self.level(path):
+            self.assertLess(time.monotonic(), deadline, "no request in the pipe to the back-end")
+            time.sleep(0.02)
+        with d.connect(timeout=TIMEOUT + 8) as c:
+            self.assertEqual(c.pap("bob", "pw").status_name, "FAIL")
+        self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "FAIL")
+        open(path + ".go", "w").close()
+        with d.connect(timeout=TIMEOUT + 8) as c:
+            self.assertEqual(c.pap("carol", "pw").status_name, "PASS")
+        self.assertEqual([av.get("4") for _, av in journal(path)], ["plug", "carol"])
+
+    @staticmethod
+    def level(path):
+        """The bytes in the stdin pipe of the stalled back-end."""
+        try:
+            with open(path + ".level") as f:
+                return int(f.read() or 0)
+        except FileNotFoundError:
+            return 0
+
+
 class StoppedChildrenAreNotThrottled(DaemonTestCase):
     """external starts no new child for some seconds after 30 children ended at their first request in 30 seconds.
     A child that the module stopped after the timeout does not count, so a request after many timeouts gets a child."""
