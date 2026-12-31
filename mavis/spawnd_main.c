@@ -1061,8 +1061,13 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
     debug_setpid();
 #endif				/* DEBUG */
 
-    if (spawnd_data.pidfile && !(common_data.pidfile = pid_write(spawnd_data.pidfile)))
-	logerr("pid_write(%s) (%s:%d)", spawnd_data.pidfile, __FILE__, __LINE__);
+    int pid_locked;
+    if (spawnd_data.pidfile && !(common_data.pidfile = pid_write(spawnd_data.pidfile, &pid_locked))) {
+	if (pid_locked)
+	    logmsg("pid_write(%s): another process holds the lock, the file stays as it is", spawnd_data.pidfile);
+	else
+	    logerr("pid_write(%s) (%s:%d)", spawnd_data.pidfile, __FILE__, __LINE__);
+    }
 
     common_data.io = io_init();
 
