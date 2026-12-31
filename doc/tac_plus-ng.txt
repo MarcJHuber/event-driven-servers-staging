@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 44ed497fc347f32baac39d50e7a3c3bef0baf460 $
+   $Id: 9a78c7d5dacfcdaaf262205d1c9ccaaac2688b25 $
      __________________________________________________________
 
    Table of Contents
@@ -347,15 +347,21 @@ id = spawnd {
    documentation has the details. A worker reads the configuration
    file, writes the log files and starts the MAVIS back-ends as
    that user. Thus that user must be able to read the
-   configuration file and the files that it includes, and to write
-   to the log directories. The configuration file holds keys and
-   passwords: give it the owner root, the group of the workers and
-   mode 0640. The master process also reads the file. Without
-   CAP_DAC_OVERRIDE (see the systemd example below), it cannot
-   read a file that only the user of the workers can read. After a
-   start, make sure that the workers run with that user and group
-   and without supplementary groups (for example with ps -o
-   user,group,supgrp).
+   configuration file, the files that it includes, the TLS files
+   of the realms (tls cert-file, tls key-file, tls cert-chain and
+   tls ca-file) and the files of the eap blocks (cert-file,
+   key-file and ca-file). If that user cannot read them, the realm
+   has no certificate TLS and an EAP-TLS worker ends. A -P check
+   as root does not find this error. With tls crl-dir, that user
+   must be able to search the directory and its subdirectories.
+   That user must also be able to write to the log directories.
+   The configuration file holds keys and passwords: give it the
+   owner root, the group of the workers and mode 0640. The master
+   process also reads the file. Without CAP_DAC_OVERRIDE (see the
+   systemd example below), it cannot read a file that only the
+   user of the workers can read. After a start, make sure that the
+   workers run with that user and group and without supplementary
+   groups (for example with ps -o user,group,supgrp).
 
    Some functions need more privileges in the worker: source
    spoofing of syslog packets needs root privileges or
@@ -367,24 +373,100 @@ id = spawnd {
    (see "RADIUS"). Without address, a listener takes connections
    on all addresses of the host.
 
-   With systemd, more options of the unit limit the master
-   process. An example, to add to the [Service] section of the
-   unit:
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID
+   The systemd units in tac_plus-ng/extra/ and tac_plus/extra/
+   start the daemon as root, but limit its capabilities with
+   CapabilityBoundingSet=. The master process, the workers and the
+   programs that they start can have only these capabilities. A
+   worker with userid has none of them: the kernel clears the
+   capabilities when the worker changes its user ID. Thus a
+   function of a worker that needs a capability (for example
+   source spoofing) needs a worker that runs as root.
+
+     * CAP_NET_BIND_SERVICE: listeners on ports below 1024.
+     * CAP_SETUID and CAP_SETGID: userid and groupid in the spawn
+       section and in MAVIS modules.
+     * CAP_NET_RAW: source spoofing of syslog packets, and on
+       Linux before version 5.7 also listeners with vrf and dns
+       servers vrf.
+     * CAP_DAC_OVERRIDE: files with a mode that does not let root
+       read or write them. Examples are a configuration file that
+       only the worker user can read, and /etc/shadow with mode
+       0000 for a PAM back-end.
+     * CAP_CHOWN: a password change with pam_unix, which gives the
+       new /etc/shadow the group of the old file.
+     * CAP_AUDIT_WRITE: the audit records of PAM. Without it, PAM
+       logins work, but the kernel audit log gets no records of
+       them.
+
+   Some functions need more capabilities:
+
+     * CAP_FOWNER: a PID file that another user than root owns.
+       Without it, the master process cannot change the mode of
+       the file, and it removes the file.
+     * CAP_KILL: a MAVIS module of the type external with userid,
+       in a worker that runs as root. Without it, the worker
+       cannot stop the back-end processes.
+     * CAP_SYS_ADMIN: a log pipe that runs ip netns exec, for
+       example the one in tac_plus-ng/extra/tacspooflog-ng.README.
+     * CAP_SYS_PTRACE: the debugger backtrace that the daemon
+       starts after a crash. This backtrace is on by default. It
+       needs CAP_SYS_PTRACE if the daemon is not dumpable (without
+       coredump directory) or if kernel.yama.ptrace_scope is 1 or
+       2. The capability has an effect only in a process that runs
+       as root (not in a worker with userid). With
+       kernel.yama.ptrace_scope 3, the backtrace never works.
+
+   To add a capability, add a CapabilityBoundingSet= line with it,
+   for example in a drop-in file (systemctl edit
+   tac_plus-ng.service). A PAM back-end that checks local
+   passwords (pam_unix) works when the workers run as root,
+   because CAP_DAC_OVERRIDE lets them read /etc/shadow. With
+   userid, pam_unix uses its helper program unix_chkpwd, which
+   checks only the password of the user that starts it. Thus the
+   logins of all other users fail.
+
+   The init scripts in tac_plus-ng/extra/ and tac_plus/extra/
+   start the daemon with setpriv --bounding-set and the same
+   capabilities, if they run as root and the setpriv program of
+   util-linux is available. The variable CAPS sets the
+   capabilities (see the spawnd documentation). The setpriv
+   program of BusyBox cannot do this: then the script starts the
+   daemon without this limit.
+
+   To start the daemon without root, use the lines User=, Group=
+   and AmbientCapabilities=CAP_NET_BIND_SERVICE of the systemd
+   unit (they are comments). For source spoofing, or for vrf on
+   Linux before version 5.7, also add CAP_NET_RAW to
+   AmbientCapabilities=. The ambient capabilities also go to the
+   workers, to the MAVIS back-ends and to the other programs that
+   the daemon starts. The user must be able to read the
+   configuration file and the other files that the workers read
+   (see the start of this section), and to write to the log
+   directories. spawnd cannot change the user of the workers:
+   remove userid and groupid from the spawn section, because a
+   change that fails can stop spawnd. A PAM back-end that checks
+   local passwords does not work, because unix_chkpwd checks only
+   the password of that user. On macOS, launchd has no capability
+   sets: use the keys UserName and GroupName for a start without
+   root, and a PID file in a directory that this user can write
+   to.
+
+   More options of the systemd unit limit the daemon. The shipped
+   units have them as comments, because they depend on the site.
+   An example, with the lines of the shipped unit:
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_NET
+_RAW CAP_DAC_OVERRIDE CAP_CHOWN CAP_AUDIT_WRITE
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/log/tac_plus-ng /run
 LimitCORE=0
 
-   Adapt this example to the site. CapabilityBoundingSet= keeps
-   only the capabilities that the master process needs for the
-   ports and for userid and groupid. A listener with vrf can also
-   need CAP_NET_RAW. With NoNewPrivileges=, set-user-ID and
-   set-group-ID programs run without their extra privileges. For
-   example, sudo in a log pipe and the password helper of pam_unix
-   do not work. ProtectSystem=strict makes the file system
-   read-only for the daemon: ReadWritePaths= must name the log
-   directories, the directory of the PID file and the other
+   Adapt this example to the site. With NoNewPrivileges=,
+   set-user-ID and set-group-ID programs run without their extra
+   rights. For example, sudo in a log pipe and the password helper
+   of pam_unix do not work. ProtectSystem=strict makes the file
+   system read-only for the daemon: ReadWritePaths= must name the
+   log directories, the directory of the PID file and the other
    directories that the daemon writes to. Make these directories
    before the start, and give the worker user write access to the
    log directories. LimitCORE=0 stops the core files that the
@@ -399,6 +481,13 @@ LimitCORE=0
    set kernel.yama.ptrace_scope to 1 or more. The kernel can write
    memory pages of the daemon to swap space: encrypt the swap
    space or turn it off.
+
+   The service files in tac_plus-ng/extra/ set the core file limit
+   to 0: LimitCORE=0 in the systemd unit, ulimit -c with the
+   variable CORELIMIT in the init script and the Core resource
+   limits in the launchd file. If you set coredump directory,
+   change the limit in the service file (see "Process-specific
+   options").
      __________________________________________________________
 
 3.4. Event mechanism selection
