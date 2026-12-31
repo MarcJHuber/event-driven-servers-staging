@@ -29,7 +29,7 @@ NAME=tac_plus
 # Core files can hold keys and passwords. For "coredump directory", set CORELIMIT=unlimited in $DEFAULT.
 CORELIMIT=0
 # Capabilities of the daemon, with setpriv from util-linux. CAPS=all does not limit them.
-CAPS=net_bind_service,setuid,setgid,net_raw,dac_override
+CAPS=net_bind_service,setuid,setgid,net_raw,dac_override,chown
 
 [ -f "$DEFAULT" ] && . "$DEFAULT"
 
@@ -47,17 +47,12 @@ fi
 
 start () {
 	/bin/echo -n "Starting $NAME: "
-	RUN=
-	# only root can limit the bounding set; setpriv of BusyBox has no --bounding-set
-	if [ "$CAPS" != all ] && [ "`id -u`" = 0 ] && setpriv --help 2>&1 | grep -q -e --bounding-set
-	then
-		RUN="setpriv --bounding-set=-all,+`echo $CAPS | sed 's/,/,+/g'` --"
-	fi
 	if $RUN $PROG -bp $PIDFILE $CONF
 	then
 		echo "done."
 	else
 		echo "failed."
+		exit 1
 	fi
 }
 
@@ -112,8 +107,16 @@ case "$1" in
 	ulimit -c "$CORELIMIT" || exit 1
 	case "$CAPS" in
 	    all) ;;
-	    ''|,*|*,|*,,*|*[!a-z_,]*) echo "CAPS must be all or a list such as net_bind_service,setuid, not \"$CAPS\"." ; exit 1 ;;
+	    ''|,*|*,|*,,*|*[!a-z_,]*|all,*|*,all|*,all,*) echo "CAPS must be all or a list such as net_bind_service,setuid, not \"$CAPS\"." ; exit 1 ;;
 	esac
+	RUN=
+	# only root can limit the bounding set; setpriv of BusyBox has no --bounding-set
+	if [ "$CAPS" != all ] && [ "`id -u`" = 0 ] && setpriv --help 2>&1 | grep -q -e --bounding-set
+	then
+		RUN="setpriv --bounding-set=-all,+`echo $CAPS | sed 's/,/,+/g'` --"
+		# a wrong name must not stop a running daemon
+		$RUN true || exit 1
+	fi
 	if $PROG -P $CONF ;then
 		if [ "$1" = "start" ]
 		then

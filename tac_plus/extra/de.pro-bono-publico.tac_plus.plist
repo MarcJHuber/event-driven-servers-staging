@@ -26,7 +26,8 @@
    passwords. For "coredump directory", set higher limits.
 
    launchd has no capability sets. To start the daemon without root, add the
-   keys UserName and GroupName (see "Running with fewer privileges" in the
+   keys UserName and GroupName, and give -p a PID file in a directory that
+   this user can write to (see "Running with fewer privileges" in the
    tac_plus-ng manual).
 -->
 <dict>

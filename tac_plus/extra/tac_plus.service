@@ -28,7 +28,9 @@ CapabilityBoundingSet=CAP_SETUID CAP_SETGID
 CapabilityBoundingSet=CAP_NET_RAW
 # Files with a mode that does not let root read them (a file of the worker user, /etc/shadow with mode 0000):
 CapabilityBoundingSet=CAP_DAC_OVERRIDE
-# To start the daemon without root, set these (see the same manual section):
+# Password change with pam_unix (group of the new /etc/shadow), UNIX socket listener with userid or groupid:
+CapabilityBoundingSet=CAP_CHOWN
+# To start the daemon without root, set these and remove userid and groupid (see the same manual section):
 #User=tacacs
 #Group=tacacs
 #AmbientCapabilities=CAP_NET_BIND_SERVICE

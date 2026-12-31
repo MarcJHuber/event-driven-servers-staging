@@ -235,24 +235,27 @@
         <listitem>
           <para><literal>CAP_DAC_OVERRIDE</literal>: files with a mode that does not let root read or write them. Examples are a configuration file that only the worker user can read, and <literal>/etc/shadow</literal> with mode 0000 for a PAM back-end.</para>
         </listitem>
-      </itemizedlist>
-      <para>Some functions that are off by default need more capabilities:</para>
-      <itemizedlist>
         <listitem>
-          <para><literal>CAP_CHOWN</literal>: a UNIX domain socket listener with <literal>userid</literal> or <literal>groupid</literal>.</para>
+          <para><literal>CAP_CHOWN</literal>: a password change with <literal>pam_unix</literal>, which gives the new <literal>/etc/shadow</literal> the group of the old file, and a UNIX domain socket listener with <literal>userid</literal> or <literal>groupid</literal>.</para>
         </listitem>
+      </itemizedlist>
+      <para>Some functions need more capabilities:</para>
+      <itemizedlist>
         <listitem>
           <para><literal>CAP_KILL</literal>: a MAVIS module of the type <literal>external</literal> with <literal>userid</literal>, in a worker that runs as root. Without it, the worker cannot stop the back-end processes.</para>
         </listitem>
         <listitem>
-          <para><literal>CAP_SYS_PTRACE</literal>: the debugger backtrace that the daemon starts after a crash.</para>
+          <para><literal>CAP_SYS_ADMIN</literal>: a log pipe that runs <literal>ip netns exec</literal>, for example the one in <literal>tac_plus-ng/extra/tacspooflog-ng.README</literal>.</para>
+        </listitem>
+        <listitem>
+          <para><literal>CAP_SYS_PTRACE</literal>: the debugger backtrace that the daemon starts after a crash. This backtrace is on by default. Without <literal>CAP_SYS_PTRACE</literal>, the log has no debugger backtrace after a crash.</para>
         </listitem>
       </itemizedlist>
       <para>To add a capability, add a <literal>CapabilityBoundingSet=</literal> line with it, for example in a drop-in file (<literal>systemctl edit tac_plus-ng.service</literal>). A PAM back-end that checks local passwords (<literal>pam_unix</literal>) works when the workers run as root, because <literal>CAP_DAC_OVERRIDE</literal> lets them read <literal>/etc/shadow</literal>. With <literal>userid</literal>, <literal>pam_unix</literal> uses its helper program <literal>unix_chkpwd</literal>, which checks only the password of the user that starts it. Thus the logins of all other users fail.</para>
       <para>The init scripts in <literal>tac_plus-ng/extra/</literal> and <literal>tac_plus/extra/</literal> start the daemon with <literal>setpriv --bounding-set</literal> and the same capabilities, if they run as root and the <literal>setpriv</literal> program of util-linux is available. The variable <literal>CAPS</literal> sets the capabilities (see the <literal>spawnd</literal> documentation). The <literal>setpriv</literal> program of BusyBox cannot do this: then the script starts the daemon without this limit.</para>
-      <para>To start the daemon without root, use the lines <literal>User=</literal>, <literal>Group=</literal> and <literal>AmbientCapabilities=CAP_NET_BIND_SERVICE</literal> of the systemd unit (they are comments). For <literal>source spoofing</literal>, or for <literal>vrf</literal> on Linux before version 5.7, also add <literal>CAP_NET_RAW</literal> to <literal>AmbientCapabilities=</literal>. The ambient capabilities also go to the workers, to the MAVIS back-ends and to the other programs that the daemon starts. The user must be able to read the configuration file and to write to the log directories. Then <literal>spawnd</literal> cannot change the user of the workers. If <literal>userid</literal> or <literal>groupid</literal> is set, the first change fails with <literal>EPERM</literal>, the workers keep the user and the group of <literal>spawnd</literal>, and <literal>spawnd</literal> logs this (see above). A PAM back-end that checks local passwords does not work, because <literal>unix_chkpwd</literal> checks only the password of that user. On macOS, <literal>launchd</literal> has no capability sets: use the keys <literal>UserName</literal> and <literal>GroupName</literal> for a start without root.</para>
+      <para>To start the daemon without root, use the lines <literal>User=</literal>, <literal>Group=</literal> and <literal>AmbientCapabilities=CAP_NET_BIND_SERVICE</literal> of the systemd unit (they are comments). For <literal>source spoofing</literal>, or for <literal>vrf</literal> on Linux before version 5.7, also add <literal>CAP_NET_RAW</literal> to <literal>AmbientCapabilities=</literal>. The ambient capabilities also go to the workers, to the MAVIS back-ends and to the other programs that the daemon starts. The user must be able to read the configuration file and to write to the log directories. <literal>spawnd</literal> cannot change the user of the workers: remove <literal>userid</literal> and <literal>groupid</literal> from the <literal>spawn</literal> section, because a change that fails can stop <literal>spawnd</literal>. A PAM back-end that checks local passwords does not work, because <literal>unix_chkpwd</literal> checks only the password of that user. On macOS, <literal>launchd</literal> has no capability sets: use the keys <literal>UserName</literal> and <literal>GroupName</literal> for a start without root, and a PID file in a directory that this user can write to.</para>
       <para>More options of the systemd unit limit the daemon. The shipped units have them as comments, because they depend on the site. An example, with the lines of the shipped unit:</para>
-      <screen xml:space="preserve">CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_NET_RAW CAP_DAC_OVERRIDE
+      <screen xml:space="preserve">CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_NET_RAW CAP_DAC_OVERRIDE CAP_CHOWN
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/log/tac_plus-ng /run
