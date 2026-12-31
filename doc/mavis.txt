@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: f6007925d2890d440ed2e3dcf886237c9182bc93 $
+   $Id: 46f087e9687a17d1afd828640e0ccc2b8b3c625d $
      __________________________________________________________
 
    Table of Contents
@@ -634,9 +634,10 @@ expire FTP = 0
    fallback applies if it is configured.
 
    The external module does the same when 30 of its backends exit
-   in 30 seconds before they finish their first request. Its other
-   backends continue to answer requests: only a request that needs
-   a new backend gets a backend error.
+   in 30 seconds before they finish their first request. A backend
+   that the module stops because it does not answer in time does
+   not count. Its other backends continue to answer requests: only
+   a request that needs a new backend gets a backend error.
      __________________________________________________________
 
 5.2.5.1. Configuration directives
@@ -672,6 +673,18 @@ expire FTP = 0
      * childs ( min | max ) = Number
        Set the minimum or maximum number of child processes
        (defaults: 4, 20).
+     * timeout = Seconds
+       Set the time that a child process has to answer a request.
+       The default is 60 seconds. The minimum is 1 second. The
+       time starts when the module gives the request to the child
+       process. If no answer comes in this time, the module stops
+       the child process (SIGKILL, which the back-end cannot
+       ignore) and starts a new one. The new child process does
+       not get the request again. The application gets the result
+       MAVIS_TIMEOUT for the request, as from the remote module
+       when no answer comes. If the back-end waits for the user
+       (for example, for the approval of a push notification), set
+       a time that is longer than this wait.
      * setenv Variable = Value
        Set environment variables.
        If you set a variable more than once, the last value
@@ -717,6 +730,18 @@ ename"
 
    The following configuration directives are available:
 
+     * timeout = Seconds
+       Set the time that the back-end has to answer a request. The
+       default is 60 seconds. The minimum is 1 second. The time
+       starts when the module gets the request. If no answer comes
+       in this time, the application gets the result MAVIS_TIMEOUT
+       for the request, as from the remote module when no answer
+       comes. The back-end continues to run, and the module
+       ignores an answer that comes after this time. If the
+       back-end did not get a byte of the request in this time,
+       the request does not go to the back-end. If the back-end
+       waits for the user (for example, for the approval of a push
+       notification), set a time that is longer than this wait.
      * setenv Variable = Value
        Set environment variables.
        If you set a variable more than once, the last value
