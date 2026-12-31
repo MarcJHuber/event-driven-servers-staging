@@ -592,28 +592,47 @@ class ChildThatClosedStdout(Lifecycle):
         self.check("external-mt", "mt", "")
 
 
-@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
-class ChildThatClosedStdoutWithoutPidfd(Lifecycle):
-    """As ChildThatClosedStdout, but pidfd_open(2) fails with ENOSYS, as on a system without pidfds. The module then
-    sends SIGTERM to the pid of the child."""
+class WithoutPidfd:
+    """pidfd_open(2) fails with ENOSYS, as on a system without pidfds, or with the errno in PIDFD_ERRNO."""
 
+    PIDFD_ERRNO = ""
     hook = None
+    in_hook = False
 
     def start_daemon(self, *args, **kw):
         # SpawndHook.start_daemon() calls this method again, with LD_PRELOAD set
-        if not self.hook:
+        if self.in_hook:
             return super().start_daemon(*args, **kw)
-        hook, self.hook = self.hook, None
-        return hook.start_daemon(*args, **kw)
+        from test_radius_udp_queue import SpawndHook
+        self.hook = SpawndHook(self)
+        with open(self.hook.path("fail-pidfd"), "w") as f:
+            f.write(self.PIDFD_ERRNO)
+        self.in_hook = True
+        try:
+            return self.hook.start_daemon(*args, **kw)
+        finally:
+            self.in_hook = False
+
+    def assert_no_pidfd(self):
+        # os.pidfd_open: Python saw SYS_pidfd_open in the headers; without it, libmavis and the hook have no pidfd_open
+        if hasattr(os, "pidfd_open"):
+            self.assertTrue(os.path.exists(self.hook.path("pidfd-failed")), "the module opened a pidfd")
+
+
+@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+class ChildThatClosedStdoutWithoutPidfd(WithoutPidfd, Lifecycle):
+    """As ChildThatClosedStdout without a pidfd: the module sends SIGTERM to the pid of the child."""
 
     def check(self, module, mode, options):
-        from test_radius_udp_queue import SpawndHook
-        hook = self.hook = SpawndHook(self)
-        hook.arm("fail-pidfd")
         ChildThatClosedStdout.check(self, module, mode, options)
-        self.assertTrue(os.path.exists(hook.path("pidfd-failed")), "the module opened a pidfd")
+        self.assert_no_pidfd()
 
     def test_external(self):
+        self.check("external", "plain", "childs min = 0\n\t\tchilds max = 1")
+
+    def test_external_emfile(self):
+        """No free descriptor for the pidfd: the child can still run."""
+        self.PIDFD_ERRNO = "EMFILE"
         self.check("external", "plain", "childs min = 0\n\t\tchilds max = 1")
 
     @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
@@ -623,6 +642,13 @@ class ChildThatClosedStdoutWithoutPidfd(Lifecycle):
 
 LIBMAVIS = os.path.join(prefix(), "lib", "libmavis.so")
 NO_PIDFD = -2   # MAVIS_CHILD_NO_PIDFD of mavis.h
+
+
+class Retired(ctypes.Structure):
+    """struct mavis_retired of libmavis.c"""
+
+
+Retired._fields_ = [("next", ctypes.POINTER(Retired)), ("pid", ctypes.c_int), ("pidfd", ctypes.c_int)]
 
 
 @unittest.skipUnless(has_pidfd(), "pidfd_open(2) and waitid(P_PIDFD) are Linux 5.4 calls")
@@ -705,6 +731,17 @@ class ChildPidfd(unittest.TestCase):
         self.lib.mavis_child_retired_end(ctypes.byref(retired))
         self.assertIsNone(retired.value)
         self.assertEqual(runs.wait(10), -signal.SIGTERM)
+
+    def test_pid_once(self):
+        """Without a pidfd, a pid goes into the list once: a new child can have the pid of a retired child."""
+        retired = ctypes.POINTER(Retired)()
+        runs = self.child()
+        for _ in range(3):
+            self.lib.mavis_child_retire(runs.pid, NO_PIDFD, ctypes.cast(ctypes.byref(retired),
+                                                                        ctypes.POINTER(ctypes.c_void_p)))
+        self.assertEqual(retired.contents.pid, runs.pid)
+        self.assertFalse(retired.contents.next, "the list has the pid twice")
+        self.lib.mavis_child_retired_end(ctypes.cast(ctypes.byref(retired), ctypes.POINTER(ctypes.c_void_p)))
 
 
 def io_child_list(pid):
@@ -853,6 +890,16 @@ class NoSignalToAnEndedChild(Lifecycle):
             self.assertLess(time.monotonic(), deadline, "the child did not end")
             time.sleep(0.02)
         self.stop(d, self.reuse(last))
+
+
+@unittest.skipUnless(LINUX, "ns_last_pid is a Linux file; LD_PRELOAD of a Linux build")
+class NoSignalToAnEndedChildWithoutPidfd(WithoutPidfd, NoSignalToAnEndedChild):
+    """As NoSignalToAnEndedChild without a pidfd: the module sends SIGTERM to a pid only while it is a child of the
+    worker that runs."""
+
+    def stop(self, d, p):
+        super().stop(d, p)
+        self.assert_no_pidfd()
 
 
 if __name__ == "__main__":

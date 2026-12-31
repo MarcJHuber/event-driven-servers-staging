@@ -661,7 +661,7 @@ int mavis_child_pidfd(pid_t);
 struct mavis_retired;
 void mavis_child_retire(pid_t, int pidfd, struct mavis_retired **list);
 // Sends SIGTERM to each child of the list that still runs, and closes the pidfds. Without a pidfd, the signal goes
-// to the pid, which can belong to another process now.
+// to the pid if it is a child of the caller that runs: another child of the caller can have the pid now.
 void mavis_child_retired_end(struct mavis_retired **list);
 
 #if defined(MAVIS_name) && defined(DEBUG)
