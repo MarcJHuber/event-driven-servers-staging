@@ -484,6 +484,18 @@ int main(int argc, char **argv, char **envp)
 }
 
 #ifdef WITH_SSL
+// 1: a handshake that waits for its cookie drops the datagram, before OpenSSL reads it
+static int dtls_pending_drop(struct context *ctx __attribute__((unused)), const u_char *data __attribute__((unused)), size_t len __attribute__((unused)))
+{
+#ifdef DTLS_PENDING
+    if (ctx->dtls_pending && !dtls_hello_only(data, len)) {
+	report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "DTLS handshake of %s: a datagram of %zu bytes dropped before the cookie", ctx->peer_addr_ascii.txt, len);
+	return 1;
+    }
+#endif
+    return 0;
+}
+
 ssize_t update_bio(struct context *ctx)
 {
     ssize_t len = 0;
@@ -493,13 +505,17 @@ ssize_t update_bio(struct context *ctx)
 	    while (ctx->inject_buf) {	// all datagrams that came from spawnd, in their order
 		struct inject_buffer *b = ctx->inject_buf;
 		ctx->inject_buf = b->next;
-		BIO_write(ctx->rbio, b->data, (int) b->len);
-		len += b->len;
+		if (!dtls_pending_drop(ctx, b->data, b->len)) {
+		    BIO_write(ctx->rbio, b->data, (int) b->len);
+		    len += b->len;
+		}
 		mem_free(ctx->mem, &b);
 	    }
 	} else {
 	    char buf[8192];
 	    len = recv_udp(ctx, buf, sizeof(buf));
+	    if (len > 0 && dtls_pending_drop(ctx, (u_char *) buf, (size_t) len))
+		len = 0;
 	    if (len > 0)
 		BIO_write(ctx->rbio, buf, len);
 	}
@@ -2567,6 +2583,7 @@ static int dtls_pending_promote(struct context *ctx)
 	io_sched_pop(ctx->io, ctx);
     dtls_pending_remove(ctx);
     ctx->dtls_pending = BISTATE_NO;
+    SSL_set_max_cert_list(ctx->tls, SSL_CTX_get_max_cert_list(SSL_get_SSL_CTX(ctx->tls)));
     users_inc();
     if (common_data.singleprocess)	// spawnd in this process stops its listeners at the limit
 	common_data.scm_send_msg(-1, &sd, -1);
@@ -2969,6 +2986,7 @@ static void accept_control_check_tls_final(struct context *ctx)
 #ifdef DTLS_PENDING
 		if (ctx->dtls_pending) {	// the HelloRetryRequest with the cookie, then the second ClientHello: one SSL object
 		    SSL_set_options(ctx->tls, SSL_OP_COOKIE_EXCHANGE);
+		    SSL_set_max_cert_list(ctx->tls, DTLS_PENDING_MESSAGE_MAX);	// dtls_pending_promote() sets the value of the SSL_CTX again
 		    ctx->dtls_gate.closed = dtls_gate_closed;
 		    ctx->dtls_gate.dropped = dtls_gate_dropped;
 		    ctx->dtls_gate.arg = ctx;

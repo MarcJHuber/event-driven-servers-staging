@@ -13,6 +13,7 @@
 #if defined(DTLS1_3_VERSION) && !defined(OPENSSL_IS_BORINGSSL)
 #define DTLS_PENDING		// a DTLS 1.3 handshake, or one of a ClientHello in fragments, waits for the ClientHello with the cookie in its worker
 #define DTLS_PENDING_MAX 256	// as the DTLS listener of OpenSSL, and at most a quarter of the descriptors
+#define DTLS_PENDING_MESSAGE_MAX 16384	// SSL_set_max_cert_list() before the cookie: OpenSSL keeps no handshake message above its smallest limit (about 17 KB)
 #endif
 
 u_int dtls_default_versions(void);
@@ -54,6 +55,7 @@ time_t dtls_cookie_now(void);
 int dtls_cookie_make(const struct dtls_cookie_input *in, time_t at, int age, u_char *cookie);
 int dtls_cookie_check(const struct dtls_cookie_input *in, time_t at, const u_char *cookie, size_t len);
 int dtls_make_hvr(const struct dtls_cookie_input *in, time_t at, const u_char *hello, size_t len, u_char *hvr);
+int dtls_hello_only(const u_char *data, size_t len);
 
 // The decision for the first datagram of a new client (dtls_hello_classify())
 enum dtls_hello_next {

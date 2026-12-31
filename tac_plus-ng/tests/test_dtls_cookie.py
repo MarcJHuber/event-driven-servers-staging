@@ -1,5 +1,5 @@
 """The DTLS cookie, HelloVerifyRequest and first-datagram decision of libmavis (dtls_cookie_make, dtls_cookie_check,
-dtls_make_hvr, dtls_hello_classify), called in the installed libmavis.so.
+dtls_make_hvr, dtls_hello_classify, dtls_hello_only), called in the installed libmavis.so.
 
 The cookie (RFC 6347 4.2.1) is an HMAC-SHA256 of the address and port of the peer and of the local socket. Its key is
 an HMAC-SHA256 of the 60-second period of the time, with the secret as the key. The tests compute the same values with
@@ -95,6 +95,7 @@ def library():
     lib.dtls_cookie_make.argtypes = (cookie_input, time_t, ctypes.c_int, ctypes.c_char_p)
     lib.dtls_cookie_check.argtypes = (cookie_input, time_t, ctypes.c_char_p, ctypes.c_size_t)
     lib.dtls_make_hvr.argtypes = (cookie_input, time_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p)
+    lib.dtls_hello_only.argtypes = (ctypes.c_char_p, ctypes.c_size_t)
     lib.dtls_hello_classify.argtypes = (ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint, COOKIE_VALID, CAN_WAIT, ctypes.c_void_p,
                                         ctypes.POINTER(DtlsHello), ctypes.POINTER(ctypes.c_int))
     return lib
@@ -301,9 +302,72 @@ class HelloClassify(unittest.TestCase):
         self.assertEqual(self.classify(data, self.V12, valid=True), (self.COOKIE, [], 1))
         self.assertEqual(self.classify(data, self.V13, valid=True), (self.NO_HVR, [], 0), "no cookie check for DTLS 1.2 on a DTLS 1.3 listener")
 
+    def test_hello_with_later_records_gets_nothing(self):
+        self.needs_dtls13()
+        data = client_hello() + record(fragment(11, bytes(8), 8, 0, msg_seq=2))
+        self.assertEqual(self.classify(data, self.V12_13, wait=1)[:2], (self.NONE, []))
+
     def test_later_fragment_or_cookie_in_a_fragment_gets_nothing(self):
         for name, data in (("message sequence 1", client_hello(cut=40, msg_seq=1)),
                            ("cookie", client_hello(cookie=bytes(COOKIE_LEN), cut=80))):
             for versions in (self.V12, self.V12_13) if self.dtls13 else (self.V12,):
                 with self.subTest(name, versions=hex(versions)):
                     self.assertEqual(self.classify(data, versions, wait=1)[:2], (self.NONE, []))
+
+
+def fragment(msg_type, data, msg_len, offset, msg_seq=0):
+    """A DTLS handshake fragment (RFC 6347 4.2.2): data at offset of a message of msg_len bytes."""
+    return (bytes([msg_type]) + msg_len.to_bytes(3, "big") + struct.pack("!H", msg_seq) + offset.to_bytes(3, "big")
+            + len(data).to_bytes(3, "big") + data)
+
+
+def record(body, content_type=22, epoch=0, version=b"\xfe\xfd"):
+    """A DTLS 1.2 record (RFC 6347 4.1)."""
+    return bytes([content_type]) + version + struct.pack("!H", epoch) + bytes(6) + struct.pack("!H", len(body)) + body
+
+
+class HelloOnly(unittest.TestCase):
+    """dtls_hello_only(): each record of a datagram has only fragments of a ClientHello of message sequence 0 or 1."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.lib = library()
+
+    def only(self, data):
+        return self.lib.dtls_hello_only(data, len(data))
+
+    def body(self, msg_seq=0):
+        """The body of the ClientHello of client_hello(), and the record of it."""
+        data = client_hello(msg_seq=msg_seq)
+        return data[25:], data
+
+    def test_client_hello_records(self):
+        body, whole = self.body()
+        n = len(body)
+        first, rest = fragment(1, body[:40], n, 0), fragment(1, body[40:], n, 40)
+        for name, data in (("whole", whole), ("message sequence 1", self.body(1)[1]), ("first fragment", client_hello(cut=40)),
+                           ("later fragment", record(rest)), ("two records", record(first) + record(rest)),
+                           ("two fragments in one record", record(first + rest)),
+                           ("record version DTLS 1.0", record(first, version=b"\xfe\xff"))):
+            with self.subTest(name):
+                self.assertEqual(self.only(data), 1)
+
+    def test_other_records(self):
+        body, whole = self.body()
+        n = len(body)
+        later = record(fragment(11, bytes(8), 8, 0, msg_seq=2))
+        rest = body[40:]
+        for name, data in (("empty", b""), ("message sequence 2", record(fragment(1, rest, n, 40, msg_seq=2))),
+                           ("Certificate", later), ("epoch 1", record(fragment(1, rest, n, 40), epoch=1)),
+                           ("alert", record(b"\x02\x28", content_type=21)),
+                           ("application data", record(bytes(32), content_type=23)),
+                           ("DTLS 1.3 header", b"\x2c\x00\x07\x00\x20" + bytes(32)),
+                           ("ClientHello and Certificate", whole + later),
+                           ("ClientHello and Certificate in one record", record(fragment(1, body, n, 0) + fragment(11, bytes(8), 8, 0, 2))),
+                           ("record longer than the datagram", whole[:-1]), ("bytes after the records", whole + bytes(5)),
+                           ("fragment beyond the message", record(fragment(1, rest, n, n - len(rest) + 1))),
+                           ("fragment longer than the record", record(fragment(1, rest, n, 40)[:-1])),
+                           ("empty fragment", record(fragment(1, b"", n, 40))),
+                           ("first fragment that does not parse", record(fragment(1, b"\x03\x03" + body[2:40], n, 0)))):
+            with self.subTest(name):
+                self.assertEqual(self.only(data), 0)

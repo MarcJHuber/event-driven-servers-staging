@@ -162,24 +162,77 @@ int dtls_cookie_check(const struct dtls_cookie_input *in, time_t at, const u_cha
     return 0;
 }
 
+// the header of a DTLS handshake fragment (RFC 6347 4.2.2)
+struct dtls_fragment {
+    size_t msg_len;
+    size_t msg_seq;
+    size_t frag_off;
+    size_t frag_len;
+};
+
+static void dtls_fragment_header(const u_char *h, struct dtls_fragment *f)
+{
+    f->msg_len = ((size_t) h[1] << 16) | ((size_t) h[2] << 8) | h[3];
+    f->msg_seq = ((size_t) h[4] << 8) | h[5];
+    f->frag_off = ((size_t) h[6] << 16) | ((size_t) h[7] << 8) | h[8];
+    f->frag_len = ((size_t) h[9] << 16) | ((size_t) h[10] << 8) | h[11];
+}
+
+// the header of a DTLS 1.2 record of epoch 0 with handshake messages (a ClientHello is never in a DTLS 1.3 header)
+static int dtls_hello_record(const u_char *data, size_t len)
+{
+    return len >= DTLS1_RT_HEADER_LENGTH && data[0] == SSL3_RT_HANDSHAKE && data[1] == 0xfe && !data[3] && !data[4];
+}
+
 // A ClientHello in one record of epoch 0 (1), or its first fragment (2, only msg_seq, and the cookie if it is in it). 0: none
 static int dtls_hello_parse(const u_char *data, size_t len, struct dtls_hello *hello)
 {
-    if (len < DTLS1_RT_HEADER_LENGTH + DTLS1_HM_HEADER_LENGTH || data[0] != SSL3_RT_HANDSHAKE || data[1] != 0xfe || data[3] || data[4])
+    if (len < DTLS1_RT_HEADER_LENGTH + DTLS1_HM_HEADER_LENGTH || !dtls_hello_record(data, len))
 	return 0;
     const u_char *h = data + DTLS1_RT_HEADER_LENGTH;
     if (h[0] != SSL3_MT_CLIENT_HELLO)
 	return 0;
     size_t record_len = ((size_t) data[11] << 8) | data[12];
-    size_t msg_len = ((size_t) h[1] << 16) | ((size_t) h[2] << 8) | h[3];
-    size_t frag_off = ((size_t) h[6] << 16) | ((size_t) h[7] << 8) | h[8];
-    size_t frag_len = ((size_t) h[9] << 16) | ((size_t) h[10] << 8) | h[11];
-    size_t msg_seq = ((size_t) h[4] << 8) | h[5];
+    struct dtls_fragment f;
+    dtls_fragment_header(h, &f);
     // a message from offset 0 that fills its record, with message sequence 0 or 1, as DTLSv1_listen() wants it
-    if (record_len > len - DTLS1_RT_HEADER_LENGTH || frag_off || record_len != DTLS1_HM_HEADER_LENGTH + frag_len || msg_seq > 1)
+    if (record_len > len - DTLS1_RT_HEADER_LENGTH || f.frag_off || record_len != DTLS1_HM_HEADER_LENGTH + f.frag_len || f.msg_seq > 1)
 	return 0;
-    hello->msg_seq = msg_seq;
-    return dtls_hello_body(h + DTLS1_HM_HEADER_LENGTH, frag_len, msg_len, hello);
+    hello->msg_seq = f.msg_seq;
+    return dtls_hello_body(h + DTLS1_HM_HEADER_LENGTH, f.frag_len, f.msg_len, hello);
+}
+
+// 1: each record of the datagram has only fragments of a ClientHello of message sequence 0 or 1 in epoch 0. Before its
+// cookie, a handshake can take no other record (RFC 6347 4.2.1, RFC 9147 5.1). A first fragment must parse.
+int dtls_hello_only(const u_char *data, size_t len)
+{
+    if (!len)
+	return 0;
+    while (len) {
+	if (!dtls_hello_record(data, len))
+	    return 0;
+	size_t record_len = ((size_t) data[11] << 8) | data[12];
+	if (!record_len || record_len > len - DTLS1_RT_HEADER_LENGTH)
+	    return 0;
+	const u_char *h = data + DTLS1_RT_HEADER_LENGTH;
+	data = h + record_len;
+	len -= DTLS1_RT_HEADER_LENGTH + record_len;
+	while (record_len) {
+	    if (record_len < DTLS1_HM_HEADER_LENGTH || h[0] != SSL3_MT_CLIENT_HELLO)
+		return 0;
+	    struct dtls_fragment f;
+	    dtls_fragment_header(h, &f);
+	    if (f.msg_seq > 1 || !f.frag_len || f.frag_len > record_len - DTLS1_HM_HEADER_LENGTH || f.frag_off > f.msg_len
+		|| f.frag_len > f.msg_len - f.frag_off)
+		return 0;
+	    struct dtls_hello hello;
+	    if (!f.frag_off && !dtls_hello_body(h + DTLS1_HM_HEADER_LENGTH, f.frag_len, f.msg_len, &hello))
+		return 0;
+	    h += DTLS1_HM_HEADER_LENGTH + f.frag_len;
+	    record_len -= DTLS1_HM_HEADER_LENGTH + f.frag_len;
+	}
+    }
+    return 1;
 }
 
 // RFC 6347 4.2.1: the HelloVerifyRequest for the ClientHello data of len bytes, with the cookie of in at the time at.
@@ -222,7 +275,8 @@ int dtls12_listener(u_int versions)
 // only the SSL object that sent the HelloRetryRequest can go on (RFC 9147 5.1). Else a first ClientHello of DTLS 1.2
 // gets a HelloVerifyRequest (RFC 6347 4.2.1). The first fragment of the first ClientHello (no cookie) can offer
 // DTLS 1.3 after its end: it also waits for its cookie, and OpenSSL puts the fragments together. A listener without
-// DTLS 1.3 sends the HelloVerifyRequest for it. hello and parsed are the result of dtls_hello_parse().
+// DTLS 1.3 sends the HelloVerifyRequest for it. A datagram that waits has only ClientHello records (dtls_hello_only()).
+// hello and parsed are the result of dtls_hello_parse().
 enum dtls_hello_next dtls_hello_classify(const u_char *data, size_t len, u_int versions,
 					 int (*cookie_valid)(void *arg, const u_char *cookie, size_t len),
 					 int (*can_wait)(void *arg, int hvr_alternative) __attribute__((unused)), void *arg,
@@ -243,6 +297,8 @@ enum dtls_hello_next dtls_hello_classify(const u_char *data, size_t len, u_int v
     for (u_int v = versions; v; v >>= 8)
 	listener13 |= (v & 0xff) == (DTLS1_3_VERSION & 0xff);
     if (listener13 && (hello->dtls13 || *parsed == 2) && !hello->msg_seq) {	// a second ClientHello needs the SSL object of its HelloRetryRequest
+	if (!dtls_hello_only(data, len))	// the SSL object would read each record of the datagram
+	    return DTLS_HELLO_NONE;
 	if (can_wait(arg, dtls12 && listener12))
 	    return DTLS_HELLO_PENDING;
 	if (*parsed == 2)

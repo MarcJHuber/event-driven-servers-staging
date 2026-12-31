@@ -65,6 +65,7 @@ from tactest.daemon import (alive, binary, candidate_ports, complete_lines, exit
                             proc_stat, process_title, sigstop, spawnd_queue, udp_sockets, unix_diag_missing)
 from tactest.failing_alloc import FailingAlloc, cannot_fail_alloc
 from test_eap import CRL_PL_MODULE, CrlPerlModuleBasedir, chain_file, crl_names, crl_perl_missing, revoke
+from test_mavis import anonymous_bytes
 from test_process import DoneMessagesWaitForSpawnd, resume
 
 TACTEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest")
@@ -2642,6 +2643,18 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
         r = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
         self.assertEqual(r.code_name, "Access-Accept", r)
 
+    def test_long_client_chain_after_the_cookie(self):
+        """Before the cookie, OpenSSL keeps handshake messages up to about 17 KB only. After it, a client chain of more
+        than that passes."""
+        crt, key = self.certs["certnas"]
+        chain = chain_file(self.ca, crt, 60)
+        with open(self.ca.cert) as f:
+            self.assertGreater(60 * len(ssl.PEM_cert_to_DER_cert(f.read())), 20000, "the bytes of the chain")
+        sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports["dtls"]), self.ca.cert, (crt, key), timeout=10.0,
+                              version="-dtls1_3", options=["-cert_chain", chain])
+        r = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
     @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
     def test_handshake_is_a_user_after_the_cookie(self):
         """spawnd counts no user for a handshake before the cookie, and one after it (SCM_UDPUSER), for one handshake.
@@ -2940,6 +2953,15 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
                 self.assertHelloRetryRequest(replies[0])
                 self.assertLessEqual(len(replies[0]), len(hello))
 
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_hello_with_later_records_gets_nothing(self):
+        """A first ClientHello with other records in its datagram gets no HelloRetryRequest, and nothing stays."""
+        hello = self.hello13()
+        datagram = hello + later_messages(int.from_bytes(hello[5:11], "big") + 1, 1400 - len(hello))[0]
+        before = self.daemon.users()
+        self.assertEqual(self.replies(datagram, wait=1.0), [])
+        self.assertNoNewUser(before)
+
     def test_no_more_bytes_than_the_hello_before_the_cookie(self):
         """Before the cookie, the bytes to the address stay at most the bytes from it, for all datagrams together.
 
@@ -3009,6 +3031,73 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
             while waiting() and time.monotonic() < deadline:
                 time.sleep(0.1)
             self.assertFalse(waiting(), "the socket of the handshake is still open")
+
+    def hello_retry_request(self, s, hello):
+        """Send hello from s, and receive the HelloRetryRequest. The record sequence number after the one of hello."""
+        s.send(hello)
+        self.assertEqual(select.select([s], [], [], 5)[0], [s], "no HelloRetryRequest")
+        self.assertHelloRetryRequest(s.recv(65535))
+        return int.from_bytes(hello[5:11], "big") + 1
+
+    @unittest.skipUnless(LINUX, "the memory of the workers is read from /proc")
+    def test_later_messages_before_the_cookie_take_no_memory(self):
+        """Before the cookie, OpenSSL gets only the records of a ClientHello.
+
+        OpenSSL keeps a buffer for each later handshake message of which a fragment comes (up to 10 messages of up to
+        100 KB each). These fragments made 8 handshakes that wait grow by about 8 MB.
+        """
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP)
+        hello, socks = self.hello13(), []
+        for _ in range(8):
+            socks.append(self.client(d))
+            seq = self.hello_retry_request(socks[-1], hello)
+        workers = d.workers()
+        before = sum(anonymous_bytes(pid) for pid in workers)
+        for s in socks:
+            for datagram in later_messages(seq):
+                s.send(datagram)
+        time.sleep(1)
+        grown = sum(anonymous_bytes(pid) for pid in workers) - before
+        self.assertLess(grown, 1 << 20, "the workers grew by %d kB" % (grown >> 10))
+
+    @needs_udp_diag
+    def test_later_messages_before_the_cookie_do_not_keep_the_handshake(self):
+        """Only a ClientHello keeps a handshake that waits for its cookie, not other datagrams of its client."""
+        s = self.client()
+        seq = self.hello_retry_request(s, self.hello13())
+        deadline = time.monotonic() + self.PENDING_SECONDS + self.PENDING_LATE
+        while time.monotonic() < deadline:
+            s.send(later_messages(seq)[0])
+            seq += 1000
+            time.sleep(0.5)
+        self.assertHandshakeEnds(self.daemon, s, 0.2)
+
+    def test_handshake_takes_only_client_hello_records_before_the_cookie(self):
+        """Before the cookie, a datagram with a record that is not a ClientHello fragment of message sequence 0 or 1
+        is dropped (debug log). The ClientHello with the cookie then completes the handshake."""
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, debug=1 << 5)     # DEBUG_PACKET_FLAG
+        relay, sock, held = self.held_cookie(d)
+        hello = held[0]
+        seq = int.from_bytes(hello[5:11], "big") + 100
+        later = dtls_record(22, dtls_fragment(11, 2, 100, 0, bytes(100)), seq)
+        datagrams = {
+            "a later handshake message": later,
+            "a ClientHello of message sequence 2": hello[:17] + (2).to_bytes(2, "big") + hello[19:],
+            "a ClientHello of epoch 1": hello[:3] + (1).to_bytes(2, "big") + hello[5:],
+            "an alert": dtls_record(21, b"\x02\x28", seq + 1),
+            "application data": dtls_record(23, bytes(32), seq + 2),
+            "a DTLS 1.3 record": b"\x2c" + (7).to_bytes(2, "big") + (32).to_bytes(2, "big") + bytes(32),
+            "a ClientHello and a later message": hello + later,
+            "a record longer than the datagram": hello[:-1],
+        }
+        with open(d.stderr_path) as f:
+            f.seek(0, os.SEEK_END)
+            for datagram in datagrams.values():
+                relay.back.send(datagram)
+            self.release_cookie(d, relay, sock, held)
+            log = f.read()
+        dropped = re.findall(r"DTLS handshake of 127\.0\.0\.1: a datagram of (\d+) bytes dropped before the cookie", log)
+        self.assertEqual(dropped, [str(len(x)) for x in datagrams.values()], log)
 
     def assertHandshakeEnds(self, d, s, seconds, msg="the socket of the handshake is still open"):
         """The socket of the worker for s closes within seconds."""
@@ -3997,6 +4086,31 @@ def dtls_handshake(d):
         if d[p] == 22 and d[p + 3:p + 5] == b"\0\0" and len(body) >= 12:     # epoch 0: not encrypted
             yield body[0], int.from_bytes(body[4:6], "big"), int.from_bytes(body[6:9], "big")
         p += 13 + len(body)
+
+
+def dtls_record(content_type, body, seq, epoch=0):
+    """A DTLS 1.2 record (RFC 6347 4.1) with record sequence number seq."""
+    return (bytes([content_type]) + b"\xfe\xfd" + epoch.to_bytes(2, "big") + seq.to_bytes(6, "big") + len(body).to_bytes(2, "big")
+            + body)
+
+
+def dtls_fragment(msg_type, msg_seq, msg_len, offset, data):
+    """A DTLS handshake fragment (RFC 6347 4.2.2): data at offset of a message of msg_len bytes."""
+    return (bytes([msg_type]) + msg_len.to_bytes(3, "big") + msg_seq.to_bytes(2, "big") + offset.to_bytes(3, "big")
+            + len(data).to_bytes(3, "big") + data)
+
+
+def later_messages(seq, size=1400):
+    """Datagrams of up to size bytes with one-byte fragments of 10 Certificate messages of 100000 bytes (message
+    sequence 2 to 11), one fragment for each page of each message, in records from record sequence number seq up."""
+    fragments = [dtls_fragment(11, m, 100000, off, b"\0") for m in range(2, 12) for off in range(0, 100000, 4096)]
+    records = [dtls_record(22, f, seq + i) for i, f in enumerate(fragments)]
+    out = [b""]
+    for r in records:
+        if len(out[-1]) + len(r) > size:
+            out.append(b"")
+        out[-1] += r
+    return out
 
 
 def dtls_message(datagrams, msg_type, seq):
