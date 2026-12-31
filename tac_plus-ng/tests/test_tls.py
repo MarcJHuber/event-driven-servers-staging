@@ -3041,11 +3041,10 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
         return int.from_bytes(hello[5:11], "big") + 1
 
     @unittest.skipUnless(LINUX, "the memory of the workers is read from /proc")
-    def test_later_messages_before_the_cookie_take_no_memory(self):
+    def test_later_messages_before_the_cookie_are_not_kept(self):
         """Before the cookie, OpenSSL gets only the records of a ClientHello.
 
-        OpenSSL keeps a buffer for each later handshake message of which a fragment comes (up to 10 messages). These
-        fragments of 16 KB messages made 16 handshakes that wait grow by about 2.5 MB.
+        OpenSSL keeps the fragments of each later handshake message (up to 10 messages): the workers grew with them.
         """
         d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP)
         hello, socks = self.hello13(), []
