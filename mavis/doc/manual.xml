@@ -823,8 +823,8 @@ expire FTP = 0</screen>
               </para>
               <para>Set the time that a child process has to answer a request. The default is 60 seconds. The
               minimum is 1 second. The time starts when the module gives the request to the child process. If no
-              answer comes in this time, the module stops the child process (<literal>SIGTERM</literal>) and starts
-              a new one. The new child process does not get the request again. The application gets the result
+              answer comes in this time, the module stops the child process (<literal>SIGKILL</literal>, which the
+              back-end cannot ignore) and starts a new one. The new child process does not get the request again. The application gets the result
               <literal>MAVIS_TIMEOUT</literal> for the request, as from the <emphasis>remote</emphasis> module when no
               answer comes. If the back-end waits for the user (for example, for the approval of a push
               notification), set a time that is longer than this wait.</para>

@@ -7,6 +7,7 @@ starts a new one; the external-mt module drops a late answer. tac_plus-ng handle
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -166,6 +167,46 @@ class StoppedChildrenAreNotThrottled(DaemonTestCase):
         self.assertEqual(concurrently(hang, range(self.STOPPED)), ["FAIL"] * self.STOPPED)
         for pid, _ in journal(path):
             d.baseline.forget(pid)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+
+
+def running(pid):
+    """The back-end process pid has not ended (the worker ignores SIGCHLD, so no zombie stays)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+class StoppedChildEnds(DaemonTestCase):
+    """external stops a child that does not answer in time with SIGKILL. A back-end that ignores SIGTERM ends too, so
+    the children that time out do not add up next to the children of "childs max"."""
+
+    CONFIG = None
+
+    def test_child_that_ignores_sigterm(self):
+        path = os.path.join(os.path.dirname(self.scratch_file("x", "")), "journal")
+        childs = "\t\tchilds min = 1\n\t\tchilds max = 1\n"
+        d = self.start_daemon(module("external", "users", path, 1, childs) + BACKEND + PERMIT)
+        for _ in range(3):
+            with d.connect(timeout=10) as c:
+                self.assertEqual(c.pap("deaf", "pw").status_name, "FAIL")
+        pids = [pid for pid, _ in journal(path)]
+        self.assertEqual(len(pids), 3)
+        live = pids
+        try:
+            deadline = time.monotonic() + 5
+            while live and time.monotonic() < deadline:
+                time.sleep(0.05)
+                live = [pid for pid in live if running(pid)]
+            self.assertEqual(live, [])
+        finally:
+            for pid in pids:
+                d.baseline.forget(pid)
+            for pid in live:
+                os.kill(pid, signal.SIGKILL)
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
 

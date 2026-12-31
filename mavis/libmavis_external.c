@@ -552,7 +552,8 @@ static void child_timeout(struct context *ctx, int cur __attribute__((unused)))
 {
     logmsg("%s: %lu: no answer in %d seconds. Terminating.", ctx->mcx->argv[0], (u_long) ctx->pid, ctx->mcx->timeout);
     ctx->timedout = 1;
-    kill(ctx->pid, SIGTERM);
+    // SIGKILL: a back-end that ignores SIGTERM would stay next to its replacement
+    kill(ctx->pid, SIGKILL);
     child_died(ctx, -1);
 }
 

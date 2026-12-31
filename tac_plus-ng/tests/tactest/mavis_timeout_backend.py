@@ -7,11 +7,13 @@ Each request becomes one JSON line in <journal>: pid, and av, the attributes but
 
 "silent": no request gets an answer. "users": the user name decides. User "hang" gets no answer, "slow" gets ACK after
 SLOW seconds, "late" gets ACK after LATE seconds (then <journal>.late exists), "bob" gets NAK (with "mt" only after
-<journal>.late exists), each other user gets ACK.
+<journal>.late exists), "deaf" ("plain" only) ignores SIGTERM and gets no answer (the process blocks for DEAF seconds),
+each other user gets ACK.
 """
 
 import json
 import os
+import signal
 import struct
 import sys
 import threading
@@ -19,6 +21,7 @@ import time
 
 SLOW = 1
 LATE = 4
+DEAF = 60
 MT_MAGIC = 0x4d610001       # MAVIS_EXT_MAGIC_V1, mavis/mavis.h
 
 
@@ -45,6 +48,10 @@ def main(mode, behaviour, journal):
             with open(journal, "a") as f:
                 f.write(entry)
         if behaviour == "silent" or user == "hang":
+            return
+        if user == "deaf":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            time.sleep(DEAF)
             return
         if user == "slow":
             time.sleep(SLOW)
