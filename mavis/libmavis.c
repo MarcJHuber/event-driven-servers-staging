@@ -1392,11 +1392,15 @@ struct mavis_retired {
 
 void mavis_child_retire(pid_t pid, int pidfd, struct mavis_retired **list)
 {
-    int known = 0;
-    // a new child can have the pid of a retired child that ended
-    for (struct mavis_retired * r = *list; r; r = r->next)
-	known |= r->pidfd < 0 && r->pid == pid;
-    if (pidfd > -1 || (pidfd == MAVIS_CHILD_NO_PIDFD && !known)) {
+    // a new child can have the pid of a retired child that ended: an entry without a pidfd names this child now
+    for (struct mavis_retired ** r = list; *r;)
+	if ((*r)->pidfd < 0 && (*r)->pid == pid) {
+	    struct mavis_retired *t = *r;
+	    *r = t->next;
+	    free(t);
+	} else
+	    r = &(*r)->next;
+    if (pidfd > -1 || pidfd == MAVIS_CHILD_NO_PIDFD) {
 	struct mavis_retired *r = Xcalloc(1, sizeof(struct mavis_retired));
 	r->pid = pid;
 	r->pidfd = pidfd;

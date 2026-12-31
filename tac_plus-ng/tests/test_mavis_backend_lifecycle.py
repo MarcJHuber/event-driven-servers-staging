@@ -560,12 +560,12 @@ def wait_gone(test, pids, what, timeout=10):
 
 
 def has_pidfd():
-    """pidfd_open(2) and waitid(P_PIDFD): Linux 5.4."""
+    """pidfd_open(2): Linux 5.3."""
     release = re.match(r"(\d+)\.(\d+)", os.uname().release)
-    return LINUX and bool(release) and tuple(map(int, release.groups())) >= (5, 4)
+    return LINUX and bool(release) and tuple(map(int, release.groups())) >= (5, 3)
 
 
-@unittest.skipUnless(has_pidfd(), "the module identifies a child that it no longer uses only with a Linux pidfd")
+@unittest.skipUnless(has_pidfd(), "the module ends a child that it no longer uses through a Linux pidfd here")
 class ChildThatClosedStdout(Lifecycle):
     """A child closes stdout and runs on without a read of stdin. The module no longer uses it, but it ends the child
     when the worker ends."""
@@ -614,8 +614,8 @@ class WithoutPidfd:
             self.in_hook = False
 
     def assert_no_pidfd(self):
-        # os.pidfd_open: Python saw SYS_pidfd_open in the headers; without it, libmavis and the hook have no pidfd_open
-        if hasattr(os, "pidfd_open"):
+        # without SYS_pidfd_open in the headers, libmavis and the hook have no pidfd_open()
+        if hasattr(ctypes.CDLL(self.hook.lib), "tactest_hook_pidfd_open"):
             self.assertTrue(os.path.exists(self.hook.path("pidfd-failed")), "the module opened a pidfd")
 
 
@@ -651,7 +651,7 @@ class Retired(ctypes.Structure):
 Retired._fields_ = [("next", ctypes.POINTER(Retired)), ("pid", ctypes.c_int), ("pidfd", ctypes.c_int)]
 
 
-@unittest.skipUnless(has_pidfd(), "pidfd_open(2) and waitid(P_PIDFD) are Linux 5.4 calls")
+@unittest.skipUnless(has_pidfd(), "pidfd_open(2) is a Linux 5.3 call")
 @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
 @unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers("lib/libmavis.so"),
                  "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; the daemon tests use it")
@@ -733,13 +733,18 @@ class ChildPidfd(unittest.TestCase):
         self.assertEqual(runs.wait(10), -signal.SIGTERM)
 
     def test_pid_once(self):
-        """Without a pidfd, a pid goes into the list once: a new child can have the pid of a retired child."""
+        """A pid goes into the list once: a new child can have the pid of a retired child."""
         retired = ctypes.POINTER(Retired)()
         runs = self.child()
         for _ in range(3):
             self.lib.mavis_child_retire(runs.pid, NO_PIDFD, ctypes.cast(ctypes.byref(retired),
                                                                         ctypes.POINTER(ctypes.c_void_p)))
         self.assertEqual(retired.contents.pid, runs.pid)
+        self.assertFalse(retired.contents.next, "the list has the pid twice")
+        # the same pid with a pidfd: the entry without a pidfd goes
+        self.lib.mavis_child_retire(runs.pid, self.lib.mavis_child_pidfd(runs.pid),
+                                    ctypes.cast(ctypes.byref(retired), ctypes.POINTER(ctypes.c_void_p)))
+        self.assertGreater(retired.contents.pidfd, -1)
         self.assertFalse(retired.contents.next, "the list has the pid twice")
         self.lib.mavis_child_retired_end(ctypes.cast(ctypes.byref(retired), ctypes.POINTER(ctypes.c_void_p)))
 

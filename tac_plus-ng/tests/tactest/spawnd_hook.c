@@ -1022,6 +1022,8 @@ pid_t waitpid(pid_t pid, int *status, int options)
 }
 
 #ifdef SYS_pidfd_open
+int tactest_hook_pidfd_open = 1;	// the tests check "pidfd-failed" only with this symbol
+
 // libmavis calls pidfd_open(2) through syscall(): the hook passes the other calls on with six arguments, as glibc reads them
 long syscall(long number, ...)
 {
