@@ -230,7 +230,7 @@
           <para><literal>CAP_SETUID</literal> and <literal>CAP_SETGID</literal>: <literal>userid</literal> and <literal>groupid</literal> in the <literal>spawn</literal> section and in MAVIS modules.</para>
         </listitem>
         <listitem>
-          <para><literal>CAP_NET_RAW</literal>: <literal>source spoofing</literal> of syslog packets, and listeners with <literal>vrf</literal> on Linux before version 5.7.</para>
+          <para><literal>CAP_NET_RAW</literal>: <literal>source spoofing</literal> of syslog packets, and on Linux before version 5.7 also listeners with <literal>vrf</literal> and <literal>dns servers vrf</literal>.</para>
         </listitem>
         <listitem>
           <para><literal>CAP_DAC_OVERRIDE</literal>: files with a mode that does not let root read or write them. Examples are a configuration file that only the worker user can read, and <literal>/etc/shadow</literal> with mode 0000 for a PAM back-end.</para>
@@ -254,7 +254,7 @@
           <para><literal>CAP_SYS_ADMIN</literal>: a log pipe that runs <literal>ip netns exec</literal>, for example the one in <literal>tac_plus-ng/extra/tacspooflog-ng.README</literal>.</para>
         </listitem>
         <listitem>
-          <para><literal>CAP_SYS_PTRACE</literal>: the debugger backtrace that the daemon starts after a crash. This backtrace is on by default. Without <literal>CAP_SYS_PTRACE</literal>, the log has no debugger backtrace after a crash.</para>
+          <para><literal>CAP_SYS_PTRACE</literal>: the debugger backtrace that the daemon starts after a crash. This backtrace is on by default. Without <literal>CAP_SYS_PTRACE</literal> and without <literal>coredump directory</literal> (then the daemon is not dumpable), the log has no debugger backtrace after a crash.</para>
         </listitem>
       </itemizedlist>
       <para>To add a capability, add a <literal>CapabilityBoundingSet=</literal> line with it, for example in a drop-in file (<literal>systemctl edit tac_plus-ng.service</literal>). A PAM back-end that checks local passwords (<literal>pam_unix</literal>) works when the workers run as root, because <literal>CAP_DAC_OVERRIDE</literal> lets them read <literal>/etc/shadow</literal>. With <literal>userid</literal>, <literal>pam_unix</literal> uses its helper program <literal>unix_chkpwd</literal>, which checks only the password of the user that starts it. Thus the logins of all other users fail.</para>
