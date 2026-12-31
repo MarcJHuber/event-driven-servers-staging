@@ -1219,6 +1219,17 @@ static char *strdup_secret(struct sym *sym, mem_t *mem, char *s)
     size_t len = strlen(s) + 1;
     return memcpy(alloc_secret(sym, mem, len), s, len);
 }
+
+static int is_pkcs11_uri(const char *v)
+{
+    return v && !strncasecmp(v, PKCS11_PREFIX, PKCS11_PREFIX_LEN);	// a URI scheme is case-insensitive (RFC 3986 3.1)
+}
+
+// a "pkcs11:" URI can hold the PIN in a "pin-value" (RFC 7512)
+static char *tls_location_strdup(struct sym *sym, tac_realm *r)
+{
+    return is_pkcs11_uri(sym->buf) ? strdup_secret(sym, r->default_host->mem, sym->buf) : confdir_strdup(sym->buf);
+}
 #endif
 
 static void parse_key(struct sym *sym, tac_host *host)
@@ -2723,7 +2734,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		case S_passphrase:
 		    sym_get(sym);
 		    parse_secret(sym, S_equal);
-		    r->eap_pass = strdup(sym->buf);
+		    r->eap_pass = strdup_secret(sym, r->default_host->mem, sym->buf);
 		    sym_get(sym);
 		    break;
 		case S_verify_client:
@@ -2870,7 +2881,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    case S_cert_file:
 		sym_get(sym);
 		parse(sym, S_equal);
-		r->tls_cert = confdir_strdup(sym->buf);
+		r->tls_cert = tls_location_strdup(sym, r);
 		if (!r->tls_key)
 		    r->tls_key = r->tls_cert;
 		sym_get(sym);
@@ -2878,25 +2889,25 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    case S_cert_chain:
 		sym_get(sym);
 		parse(sym, S_equal);
-		r->tls_cert_chain = confdir_strdup(sym->buf);
+		r->tls_cert_chain = tls_location_strdup(sym, r);
 		sym_get(sym);
 		continue;
 	    case S_key_file:
 		sym_get(sym);
 		parse(sym, S_equal);
-		r->tls_key = confdir_strdup(sym->buf);
+		r->tls_key = tls_location_strdup(sym, r);
 		sym_get(sym);
 		continue;
 	    case S_cafile:
 		sym_get(sym);
 		parse(sym, S_equal);
-		r->tls_cafile = confdir_strdup(sym->buf);
+		r->tls_cafile = tls_location_strdup(sym, r);
 		sym_get(sym);
 		continue;
 	    case S_passphrase:
 		sym_get(sym);
 		parse_secret(sym, S_equal);
-		r->tls_pass = strdup(sym->buf);
+		r->tls_pass = strdup_secret(sym, r->default_host->mem, sym->buf);
 		sym_get(sym);
 		continue;
 	    case S_ciphers:
@@ -8321,11 +8332,6 @@ static char *tls_error(void)
     char *e = ERR_error_string(ERR_get_error(), NULL);
     ERR_clear_error();		// the other errors of this failure must not show up in the next message
     return e;
-}
-
-static int is_pkcs11_uri(const char *v)
-{
-    return v && !strncasecmp(v, PKCS11_PREFIX, PKCS11_PREFIX_LEN);	// a URI scheme is case-insensitive (RFC 3986 3.1)
 }
 
 // The text of a TLS value for a message, on every build.
