@@ -332,7 +332,7 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 	// the worker ignores SIGCHLD: io_child_reap() never removes the entry
 	io_child_ign(ctx->pid);
 	// the child can still run after the end of stdout: mavis_drop_in() ends it
-	mavis_child_retire(ctx->mcx->io, ctx->pidfd, &ctx->mcx->retired);
+	mavis_child_retire(ctx->pidfd, &ctx->mcx->retired);
 	ctx->pidfd = -1;
 
 	if (ctx->fd_in > -1) {

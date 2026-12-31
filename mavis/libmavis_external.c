@@ -489,7 +489,7 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
     }
 
     // the child can still run after the end of stdout: mavis_drop_in() ends it
-    mavis_child_retire(mcx->io, ctx->pidfd, &mcx->retired);
+    mavis_child_retire(ctx->pidfd, &mcx->retired);
     ctx->pidfd = -1;
     free_context(ctx);
 

@@ -559,7 +559,13 @@ def wait_gone(test, pids, what, timeout=10):
         time.sleep(0.02)
 
 
-@unittest.skipUnless(LINUX, "the module identifies a child that it no longer uses only with a Linux pidfd")
+def has_pidfd():
+    """pidfd_open(2) and waitid(P_PIDFD): Linux 5.4."""
+    release = re.match(r"(\d+)\.(\d+)", os.uname().release)
+    return LINUX and bool(release) and tuple(map(int, release.groups())) >= (5, 4)
+
+
+@unittest.skipUnless(has_pidfd(), "the module identifies a child that it no longer uses only with a Linux pidfd")
 class ChildThatClosedStdout(Lifecycle):
     """A child closes stdout and runs on without a read of stdin. The module no longer uses it, but it ends the child
     when the worker ends."""
