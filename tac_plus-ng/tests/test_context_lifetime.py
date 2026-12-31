@@ -85,7 +85,8 @@ class DeviceLookupWithoutAnswer(DaemonTestCase):
 
     def start(self, device):
         self.hook = SpawndHook(self)
-        d = self.hook.start_daemon(Stub.module(childs=(1, 1)) + f"""
+        # the module timeout (default 60 s) would end the lookup when after() moves the clock
+        d = self.hook.start_daemon(Stub.module(childs=(1, 1), script="\t\ttimeout = 3600") + f"""
 	ruleset {{ rule {{ script {{ permit }} }} }}
 	device mavisnas {{
 		address = {NAS}
