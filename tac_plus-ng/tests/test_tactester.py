@@ -842,6 +842,26 @@ class Radius11DtlsPsk(unittest.TestCase):
         """psk_use_session_cb() gave the DTLS 1.3 offer a TLS 1.3 session: OpenSSL stopped with "bad psk"."""
         self.assertIn("CIPHER is ECDHE-PSK-CHACHA20-POLY1305", self.handshake("-dtls1_2", options=DTLS12_PSK_CIPHER))
 
+    @unittest.skipUnless("-dtls1" in S_SERVER_OPTIONS, "openssl s_server has no DTLS 1.0")
+    def test_dtls10_server_is_refused(self):
+        """DTLS 1.2 is the minimum, also with radius/1.1; @SECLEVEL=0 on both sides lets only the version refuse it."""
+        weak = "PSK-AES128-CBC-SHA:@SECLEVEL=0"
+        for alpn in (False, True):
+            with self.subTest(alpn=alpn):
+                server = SServer(self, self.ADDRESS, ["-dtls1", "-nocert", "-psk_identity", "psknas", "-psk", PSK_KEY,
+                                                      "-alpn", "radius/1.1", "-cipher", weak])
+                client = DTLS_PSK_CLIENT.replace("timeout = 5", "timeout = 1").replace(
+                    "\t\tretry = 0\n", '\t\tretry = 0\n\t\ttls ciphers = "%s"\n' % weak
+                    + ("\t\ttls alpn = radius/1.1\n" if alpn else ""))
+                with tempfile.TemporaryDirectory() as tmp:
+                    lines = run_tactester(self, tmp, self.ADDRESS, server.port, "-m", "authc", "-u", "alice", "-p",
+                                          "alicepw", client=client, server="radius.dtls", returncode=255)
+                self.assertEqual(lines, ["Connection setup failed"])
+                out = server.output(rb"(CIPHER is .*|ERROR\n.*)\n")
+                self.assertNotIn("CIPHER is", out)
+                # the alert of tactester (OpenSSL 3), or s_server refuses the version of the ClientHello (OpenSSL 4)
+                self.assertRegex(out, "alert protocol version|unsupported protocol")
+
     @unittest.skipUnless("-dtls1_3" in S_SERVER_OPTIONS and OPENSSL_VERSION >= (4, 1),
                          "openssl s_server or tactester has no DTLS 1.3 (OpenSSL 4.1)")
     def test_dtls13_server(self):
