@@ -1330,10 +1330,12 @@ class Daemon:
     def _wait_ready(self):
         try:
             return self._wait_ready_loop()
-        except BaseException:   # also an error of a readiness check: no daemon may stay after a failed start()
+        except BaseException as e:  # also an error of a readiness check: no daemon may stay after a failed start()
             if self.proc.poll() is None:
                 try:
                     self.snapshot()     # before the reap: stop() finds the descendants only in seen
+                except Exception as snap:   # start() raises the readiness error, with this one as a note
+                    e.add_note("snapshot() before the kill of spawnd failed: %r" % snap)
                 finally:
                     self.proc.kill()
                     self.proc.wait()

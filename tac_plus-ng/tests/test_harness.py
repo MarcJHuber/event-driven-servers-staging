@@ -2270,6 +2270,22 @@ class FailedReadiness(DaemonTestCase):
         with mock.patch.object(daemon, "READY_TIMEOUT", 1.0):
             self._start_with_detached_child(lambda: False, "did not accept connections")
 
+    def test_snapshot_error_keeps_the_readiness_error(self):
+        """snapshot() raises in the error path: start() raises the readiness error, and spawnd is reaped."""
+        class Probe(daemon.Daemon):
+            def _listening(self):
+                raise daemon.DaemonError("probe: the readiness check fails")
+
+            def snapshot(self):
+                raise OSError("probe: the snapshot fails")
+
+        d = Probe(POLICY, name="failed-readiness")
+        self.addCleanup(d.stop)
+        with self.assertRaisesRegex(daemon.DaemonError, "probe: the readiness check fails") as cm:
+            d.start()
+        self.assertIn("probe: the snapshot fails", "\n".join(getattr(cm.exception, "__notes__", [])))
+        self.assertIsNotNone(d.proc.returncode, "spawnd was not reaped")
+
 
 # argv: script, "opened" marker, "release" FIFO, python, directory of mavis.py; only shell builtins, so no
 # process of the wrapper dies during the test
