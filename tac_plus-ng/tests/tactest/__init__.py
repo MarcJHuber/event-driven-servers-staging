@@ -500,6 +500,7 @@ class DaemonTestCase(unittest.TestCase):
     KEY = config.KEY        # key of the TACACS+ clients
     LISTEN = None           # more listeners, {name: options}; see Daemon
     PROGRAM = "tac_plus-ng"     # or "tac_plus", with TEMPLATE = config.TAC_PLUS
+    UNTERMINATED = ()       # logs of the class daemon whose format writes no line feed (Daemon unterminated)
 
     daemon = None
     _failed = False
@@ -513,15 +514,15 @@ class DaemonTestCase(unittest.TestCase):
             return
         cls.daemon = Daemon(cls.CONFIG, name=cls.__name__, address=cls.ADDRESS, spawnd=cls.SPAWND, top=cls.TOP,
                             udp=cls.UDP, listen=cls.LISTEN, program=cls.PROGRAM, template=cls.TEMPLATE,
-                            key=cls.KEY)
+                            key=cls.KEY, unterminated=cls.UNTERMINATED)
         start = detect.Position(cls.daemon)
         try:
             cls.daemon.start()
+            cls._last = detect.Baseline(cls.daemon, since=start)   # it can fail: log_end() of a log
         except Exception:
             cls.daemon.stop(remove=False)
             print(f"\nkept {cls.daemon.tmp}", file=sys.stderr)
             raise
-        cls._last = detect.Baseline(cls.daemon, since=start)
 
     @classmethod
     def tearDownClass(cls):
@@ -581,9 +582,9 @@ class DaemonTestCase(unittest.TestCase):
 
     def setUp(self):
         if self.daemon is not None:
+            self.rebaseline()
             # registered first, so it runs last: after every connection is closed
             self.addCleanup(self._check_daemon)
-            self.rebaseline()
 
     def _check_daemon(self):
         problems = self.baseline.check()
@@ -676,7 +677,7 @@ class DaemonTestCase(unittest.TestCase):
             select.select([], [], [], 0.01)
 
     def wait_log(self, name, text, timeout=5.0, daemon=None, whole_lines=True):
-        """Daemon.wait_log() on what the test itself caused: from the size the log had at its start."""
+        """Daemon.wait_log() on what the test itself caused: from log_offset() at its start."""
         d = daemon or self.daemon
         base = d.baseline if daemon is not None else self.baseline
         return d.wait_log(name, text, timeout, offset=base.logs.get(name, 0) if base else 0, whole_lines=whole_lines)

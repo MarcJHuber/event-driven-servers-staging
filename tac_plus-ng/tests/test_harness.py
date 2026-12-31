@@ -252,6 +252,28 @@ class Harness(DaemonTestCase):
         self.assertEqual(marker, ["worker crashed (SIGSEGV handler ran for pid 4242)"])
         self.assertEqual([p.splitlines()[0] for p in sanitizer], ["sanitizer report ubsan.4242:"])
 
+    def test_harness_log_offset_after_a_record_in_progress(self):
+        """A record that is not complete when a test starts belongs to the earlier test: the log offset of the Baseline
+        is after its line feed. A log in Daemon unterminated (its format writes no line feed) gets its size."""
+        d = self.start_daemon(POLICY, unterminated=("eol",))
+        path, eol = os.path.join(d.tmp, "authorization.log"), os.path.join(d.tmp, "eol.log")
+        for name, text in ((path, "earlier line\nhalf of a rec"), (eol, "record without a line feed")):
+            with open(name, "a") as f:
+                f.write(text)
+
+        def complete():
+            with open(path, "a") as f:
+                f.write("ord\n")
+        writer = threading.Timer(0.5, complete)
+        writer.start()
+        self.addCleanup(writer.join)
+        base = detect.Baseline(d, since=d.baseline)
+        writer.join()
+        with open(path, "a") as f:
+            f.write("line of the test\n")
+        self.assertEqual(d.read_log("authorization", base.logs["authorization"]), "line of the test\n")
+        self.assertEqual(base.logs["eol"], os.path.getsize(eol))
+
     def test_harness_detects_report_between_tests(self):
         """A report written after one test's check is the next test's finding, not lost."""
         d = self.start()

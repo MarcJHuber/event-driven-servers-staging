@@ -1193,7 +1193,7 @@ class Daemon:
     def __init__(self, body="", name="daemon", key=config.KEY, address="127.0.0.1",
                  spawnd="", top="", template=config.BASE, suppressions=SUPPRESSIONS, udp=False, listen=None,
                  program="tac_plus-ng", debug=None, inherit=None, pass_fds=(), env=None, preexec_fn=None,
-                 coredump=True, stdin=subprocess.DEVNULL):
+                 coredump=True, stdin=subprocess.DEVNULL, unterminated=()):
         """program: the daemon in sbin, tac_plus-ng or tac_plus (with template=config.TAC_PLUS).
 
         udp: also listen for RADIUS on a UDP port (udp_port) of the same address.
@@ -1216,8 +1216,11 @@ class Daemon:
 
         coredump: add "coredump directory" (the scratch directory), which keeps spawnd and the workers dumpable.
         The crash detectors and many tests read /proc/<pid>/fd, which a process that is not dumpable hides.
+
+        unterminated: the names of the logs whose format writes no line feed at the end of a record (log_offset()).
         """
         self.body, self.key, self.address = body, key, address
+        self.unterminated = frozenset(unterminated)
         self.debug = debug
         self.udp = udp
         self.udp_port = None
@@ -1406,6 +1409,10 @@ class Daemon:
         """line_end() of log <name>."""
         return line_end(os.path.join(self.tmp, name + ".log"), timeout)
 
+    def log_offset(self, name):
+        """The offset of log <name> for the checks of a test: log_end(), or the size for a log in unterminated."""
+        return self.log_size(name) if name in self.unterminated else self.log_end(name)
+
     def read_log(self, name, offset=0):
         try:
             with open(os.path.join(self.tmp, name + ".log"), "rb") as f:
@@ -1418,7 +1425,7 @@ class Daemon:
         """Wait until log <name> (authentication, authorization, accounting) contains text.
 
         Only the part from byte offset on is searched; DaemonTestCase.wait_log()
-        passes the size the log had when the test started. The worker writes
+        passes log_offset() of the start of the test. The worker writes
         log lines after it sent the reply, so a log is never checked right
         after the answer arrived. Only complete lines are searched and returned;
         whole_lines=False is for a log whose format writes no line feed.
