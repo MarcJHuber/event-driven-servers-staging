@@ -592,7 +592,37 @@ class ChildThatClosedStdout(Lifecycle):
         self.check("external-mt", "mt", "")
 
 
+@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+class ChildThatClosedStdoutWithoutPidfd(Lifecycle):
+    """As ChildThatClosedStdout, but pidfd_open(2) fails with ENOSYS, as on a system without pidfds. The module then
+    sends SIGTERM to the pid of the child."""
+
+    hook = None
+
+    def start_daemon(self, *args, **kw):
+        # SpawndHook.start_daemon() calls this method again, with LD_PRELOAD set
+        if not self.hook:
+            return super().start_daemon(*args, **kw)
+        hook, self.hook = self.hook, None
+        return hook.start_daemon(*args, **kw)
+
+    def check(self, module, mode, options):
+        from test_radius_udp_queue import SpawndHook
+        hook = self.hook = SpawndHook(self)
+        hook.arm("fail-pidfd")
+        ChildThatClosedStdout.check(self, module, mode, options)
+        self.assertTrue(os.path.exists(hook.path("pidfd-failed")), "the module opened a pidfd")
+
+    def test_external(self):
+        self.check("external", "plain", "childs min = 0\n\t\tchilds max = 1")
+
+    @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
+    def test_external_mt(self):
+        self.check("external-mt", "mt", "")
+
+
 LIBMAVIS = os.path.join(prefix(), "lib", "libmavis.so")
+NO_PIDFD = -2   # MAVIS_CHILD_NO_PIDFD of mavis.h
 
 
 @unittest.skipUnless(has_pidfd(), "pidfd_open(2) and waitid(P_PIDFD) are Linux 5.4 calls")
@@ -606,7 +636,7 @@ class ChildPidfd(unittest.TestCase):
 
     def setUp(self):
         self.lib = ctypes.CDLL(LIBMAVIS)
-        self.lib.mavis_child_retire.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+        self.lib.mavis_child_retire.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
         self.lib.mavis_child_retired_end.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
 
     def child(self):
@@ -627,11 +657,11 @@ class ChildPidfd(unittest.TestCase):
         retired = ctypes.c_void_p()
         p = self.child()
         fd = self.lib.mavis_child_pidfd(p.pid)
-        self.lib.mavis_child_retire(fd, ctypes.byref(retired))
+        self.lib.mavis_child_retire(p.pid, fd, ctypes.byref(retired))
         self.assertIsNotNone(retired.value, "the list did not keep the child that runs")
         p.kill()
         p.wait()
-        self.lib.mavis_child_retire(-1, ctypes.byref(retired))
+        self.lib.mavis_child_retire(0, -1, ctypes.byref(retired))
         self.assertIsNone(retired.value)
         with self.assertRaises(OSError):
             os.fstat(fd)
@@ -643,7 +673,7 @@ class ChildPidfd(unittest.TestCase):
         fd = self.lib.mavis_child_pidfd(p.pid)
         p.kill()
         p.wait()
-        self.lib.mavis_child_retire(fd, ctypes.byref(retired))
+        self.lib.mavis_child_retire(p.pid, fd, ctypes.byref(retired))
         self.assertIsNone(retired.value)
         with self.assertRaises(OSError):
             os.fstat(fd)
@@ -652,10 +682,29 @@ class ChildPidfd(unittest.TestCase):
         """mavis_child_retired_end() sends SIGTERM to a retired child that runs."""
         retired = ctypes.c_void_p()
         p = self.child()
-        self.lib.mavis_child_retire(self.lib.mavis_child_pidfd(p.pid), ctypes.byref(retired))
+        self.lib.mavis_child_retire(p.pid, self.lib.mavis_child_pidfd(p.pid), ctypes.byref(retired))
         self.lib.mavis_child_retired_end(ctypes.byref(retired))
         self.assertIsNone(retired.value)
         self.assertEqual(p.wait(10), -signal.SIGTERM)
+
+    def test_without_pidfd(self):
+        """Without a pidfd, the list keeps the pid: it drops the child when the pid is free, else it sends SIGTERM to
+        the pid at the end."""
+        retired = ctypes.c_void_p()
+        ended = self.child()
+        self.lib.mavis_child_retire(ended.pid, NO_PIDFD, ctypes.byref(retired))
+        self.assertIsNotNone(retired.value, "the list did not keep the child that runs")
+        ended.kill()
+        ended.wait()
+        self.lib.mavis_child_retire(0, -1, ctypes.byref(retired))
+        self.assertIsNone(retired.value, "the list kept the pid of a child that ended")
+        runs = self.child()
+        self.lib.mavis_child_retire(runs.pid, NO_PIDFD, ctypes.byref(retired))
+        self.lib.mavis_child_retire(0, -1, ctypes.byref(retired))
+        self.assertIsNotNone(retired.value, "the list did not keep the child that runs")
+        self.lib.mavis_child_retired_end(ctypes.byref(retired))
+        self.assertIsNone(retired.value)
+        self.assertEqual(runs.wait(10), -signal.SIGTERM)
 
 
 def io_child_list(pid):

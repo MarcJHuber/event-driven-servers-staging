@@ -43,6 +43,8 @@
  *   fail-setegid: while it exists, setegid() fails with EIO (not a missing permission: mavis_ids_switch() refuses);
  *       if the file holds "K F", the next K calls pass and only the F calls after them fail; the hook writes the pid
  *       to "setegid-failed"
+ *   fail-pidfd: while it exists, syscall(SYS_pidfd_open) fails with ENOSYS, as on Linux before 5.3; the hook writes
+ *       the pid to "pidfd-failed"
  *   drain-poll: while it exists, the first poll() with no descriptor (the log drain of a worker that exits) creates
  *       "drain-timeout" with the pid and the timeout of that poll() (ms), then "in-drain" with the pid and the
  *       CLOCK_MONOTONIC time; the first text with "not written at exit" on stderr
@@ -1017,4 +1019,28 @@ pid_t waitpid(pid_t pid, int *status, int options)
 	errno = e;
     }
     return real_waitpid(pid, status, options);
+}
+
+// libmavis calls pidfd_open(2) through syscall(): the hook passes the other calls on with six arguments
+long syscall(long number, ...)
+{
+    static long (*real)(long, ...);
+    if (!real)
+	real = (long (*)(long, ...)) dlsym(RTLD_NEXT, "syscall");
+    va_list ap;
+    va_start(ap, number);
+    long a[6];
+    for (int i = 0; i < 6; i++)
+	a[i] = va_arg(ap, long);
+    va_end(ap);
+#ifdef SYS_pidfd_open
+    if (number == SYS_pidfd_open && armed("fail-pidfd", NULL, 0)) {
+	char pid[32];
+	snprintf(pid, sizeof(pid), "%d", (int) getpid());
+	create(getenv("TACTEST_SPAWND_HOOK"), "pidfd-failed", pid, 1);
+	errno = ENOSYS;
+	return -1;
+    }
+#endif
+    return real(number, a[0], a[1], a[2], a[3], a[4], a[5]);
 }
