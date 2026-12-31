@@ -612,7 +612,7 @@ static void adopt_listener(struct spawnd_context *ctx)
     }
 }
 
-static int bind_errors_to_stderr = 0;	// the first binds and listens of a start in the foreground, not from inetd
+static int bind_errors_to_stderr = 0;	// the first binds and listens of a start in the foreground, not from inetd; also the "succeeded" lines
 
 static void to_stderr(const char *format, ...) __attribute__((format(printf, 1, 2)));
 static void to_stderr(const char *format, ...)
@@ -637,6 +637,91 @@ static char *listener_name(struct spawnd_context *ctx, char *name, size_t len)
 #endif
 	snprintf(name, len, "[%s]:%d", su_ntoa(&ctx->sa, buf, (socklen_t) sizeof(buf)), su_get_port(&ctx->sa));
     return name;
+}
+
+static const char *listener_protocol(struct spawnd_context *ctx)
+{
+#ifdef AF_UNIX
+    if (ctx->sa.sa.sa_family == AF_UNIX)
+	return "unix";
+#endif
+    if (!ctx->socktype) {	// the socket from inetd: a SOCK_STREAM socket, see fd0_socktype()
+#ifdef SO_PROTOCOL
+	int protocol = -1;
+	socklen_t len = (socklen_t) sizeof(protocol);
+	if (!getsockopt(ctx->fn, SOL_SOCKET, SO_PROTOCOL, &protocol, &len)) {
+	    if (protocol == IPPROTO_TCP)
+		return "tcp";
+#ifdef IPPROTO_SCTP
+	    if (protocol == IPPROTO_SCTP)
+		return "sctp";
+#endif
+	}
+#endif
+	return "stream";
+    }
+#ifdef IPPROTO_SCTP
+    if (ctx->protocol == IPPROTO_SCTP)
+	return "sctp";
+#endif
+    return ctx->socktype == SOCK_DGRAM ? "udp" : "tcp";
+}
+
+// what a wildcard address takes, else ""
+static const char *listener_scope(struct spawnd_context *ctx, sockaddr_union *sa)
+{
+    if (sa->sa.sa_family == AF_INET && sa->sin.sin_addr.s_addr == htonl(INADDR_ANY))
+	return ", all IPv4 addresses";
+#ifdef AF_INET6
+    if (sa->sa.sa_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED(&sa->sin6.sin6_addr)) {
+#ifdef IPV6_V6ONLY
+	int v6only = 0;
+	socklen_t len = (socklen_t) sizeof(v6only);
+	if (!getsockopt(ctx->fn, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &len))
+	    return v6only ? ", all IPv6 addresses" : ", all IPv6 and IPv4 addresses";
+#endif
+	return ", all IPv6 addresses and maybe IPv4";
+    }
+#endif
+    return "";
+}
+
+// After listen(): the real port of "port = 0", then the protocol, the wildcard scope, tls, vrf and realm
+static void log_bind_succeeded(struct spawnd_context *ctx, int inherited)
+{
+    char buf[sizeof(sockaddr_union) + INET6_ADDRSTRLEN], port[12] = "unknown", vrf[24] = "", facts[SCM_REALM_SIZE + 300], line[1024];
+    const char *vrf_name = "";
+    int dgram = ctx->socktype == SOCK_DGRAM, tls = dgram ? !!ctx->dtls_versions : !!ctx->tls_versions;
+    sockaddr_union sa = ctx->sa;
+    socklen_t sa_len = (socklen_t) sizeof(sa);
+
+    int known = 1;		// the port that "port = 0" got
+    if ((sa.sa.sa_family == AF_INET || sa.sa.sa_family == AF_INET6) && getsockname(ctx->fn, &sa.sa, &sa_len)) {
+	sa = ctx->sa;
+	known = 0;
+    }
+    if (known || su_get_port(&sa))
+	snprintf(port, sizeof(port), "%d", su_get_port(&sa));
+#ifdef VRF_BINDTODEVICE
+    if (ctx->vrf)
+	vrf_name = ctx->vrf;
+#endif
+#if defined(VRF_RTABLE) || defined(VRF_SETFIB)
+    if (ctx->vrf_id > -1)
+	snprintf(vrf, sizeof(vrf), "%d", ctx->vrf_id);
+#endif
+    // the realm comes last: it can hold ", " or ")"
+    snprintf(facts, sizeof(facts), "%s%s%s%s%s%s%s%s", listener_protocol(ctx), listener_scope(ctx, &sa), tls ? (dgram ? ", dtls" : ", tls") : "",
+	     (*vrf_name || *vrf) ? ", vrf " : "", vrf_name, vrf, ctx->tag_len ? ", realm " : "", ctx->tag);
+    const char *address = su_ntoa(&sa, buf, (socklen_t) sizeof(buf));
+    snprintf(line, sizeof(line), "bind to [%s]:%s succeeded%s (%s)", address ? address : "?", port,
+	     inherited ? " (kept across restart)" : (ctx->socktype ? "" : " (via inetd)"), facts);
+    for (char *c = line; *c; c++)	// a path, a realm or a VRF can hold a line feed
+	if ((u_char) *c < ' ' || *c == 0x7f)
+	    *c = '?';
+    logmsg("%s", line);
+    if (bind_errors_to_stderr)
+	to_stderr("%s\n", line);
 }
 
 // call: "bind to" or "listen on"
@@ -765,8 +850,7 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 #endif				/* AF_UNIX */
     }
 
-    logmsg("bind to [%s]:%d succeeded%s", su_ntoa(&ctx->sa, buf, (socklen_t) sizeof(buf)), su_get_port(&ctx->sa),
-	   ctx->inherited ? " (kept across restart)" : (ctx->fn ? "" : " (via inetd)"));
+    int inherited = ctx->inherited;
     ctx->inherited = 0;
 
     // at the limit of users (a retry or a listener error), as spawnd_accepted() does
@@ -786,6 +870,8 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	Debug((DEBUG_NET, "- %s (listen error)\n", __func__));
 	return;
     }
+
+    log_bind_succeeded(ctx, inherited);
 
     ctx->io = common_data.io;
     io_register(common_data.io, ctx->fn, ctx);
@@ -1018,6 +1104,9 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
 	ctx = spawnd_new_context(NULL);
 	ctx->fn = 0;
 	ctx->listen_backlog = 128;
+#if defined(VRF_RTABLE) || defined(VRF_SETFIB)
+	ctx->vrf_id = -1;	// no "vrf", as parse_listen() sets it
+#endif
 	setsockopt(0, SOL_SOCKET, SO_REUSEADDR, (char *) &one, (socklen_t) sizeof(one));
 	fcntl(ctx->fn, F_SETFD, fcntl(ctx->fn, F_GETFD, 0) | FD_CLOEXEC);
 	fcntl(ctx->fn, F_SETFL, O_NONBLOCK);

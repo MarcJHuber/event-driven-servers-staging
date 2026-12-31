@@ -174,6 +174,13 @@ class VrfListener(VrfTestCase):
         with self.assertRaises(ConnectionRefusedError):
             self.connect_vrf(49, "bluekey")
 
+    def test_one_line_for_each_listener_with_its_vrf(self):
+        with open(self.daemon.stderr_path, errors="replace") as f:
+            text = f.read()
+        for line in ("bind to [10.10.10.1]:49 succeeded (tcp, vrf vrf-blue)\n",
+                     "bind to [10.10.10.1]:50 succeeded (tcp, vrf vrf-blue, realm tenant)\n"):
+            self.assertEqual(text.count(line), 1, text)
+
 
 # the Reply-Message tells the realm and the VRF of the request
 RADIUS_POLICY = """
