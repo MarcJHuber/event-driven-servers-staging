@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: f20931ddcf82e580be140f913ed116d72cb72337 $
+   $Id: 5420406011a7edbbbce7e1691a71aaab409085f5 $
      __________________________________________________________
 
    Table of Contents
@@ -3480,10 +3480,11 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"
    Left-hand side Operators Right-hand side Comment
    " string " == != =~ !~ String or REGEX Log variable
    substitutions will apply
-   aaa.protocol.allowed == != one (or more, comma-separated) of
-   radius (covers all RADIUS transports), radius.udp, radius.tcp,
-   radius.dtls, radius.tls, tacacs (covers all TACACS+
-   transports), tacacs.tcp, tacacs.tls
+   aaa.protocol == != =~ !~ One of radius (covers all RADIUS
+   transports), radius.udp, radius.tcp, radius.dtls, radius.tls,
+   tacacs (covers all TACACS+ transports), tacacs.tcp, tacacs.tls,
+   or REGEX A REGEX compares with the protocol name of the
+   request, for example tacacs.tcp.
    acl == != ACL object name
    arg[ attr ] == != =~ !~ String or REGEX arg[protocol],
    arg[service], ...
@@ -3514,8 +3515,10 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"
    conn.protocol == != Protocol tcp, udp
    conn.transport == != Transport tls, dtls, tcp, udp
    context == != =~ !~ String or REGEX current exec context
-   device == != Device (host) object name, net object name or
-   device address incl. parents
+   device == != =~ !~ Device (host) object name, net object name,
+   device address, or REGEX incl. parents. A REGEX compares with
+   the device address text, as device.address does. For the device
+   name, use device.name.
    device.name == != =~ !~ Device (host) or net object name incl.
    parents
    device.address == != =~ !~ Device (host) address
@@ -3571,7 +3574,8 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"
    user.original == != =~ !~ String or REGEX The user name before
    a rewrite user action of a script (see "Rewriting User Names").
    Before such an action, the value is not set.
-   user.tag == != =~ !~ tagName
+   user.tag == != =~ !~ tagName or REGEX A REGEX is true if it
+   matches a tag of the user.
    user.tag == != device.tag False if no match, true else.
    vrf == != =~ !~ String or REGEX The VRF of the connection
    socket, as ${vrf}: the VRF name on Linux, the routing table
