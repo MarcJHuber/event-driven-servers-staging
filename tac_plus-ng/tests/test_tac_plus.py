@@ -1773,6 +1773,7 @@ class SequenceNumber(TacPlusTestCase):
             s = c.session()
             r = s.start(authen_type=AUTHEN_TYPE_ASCII)
             while s.seq_no < 254:
+                self.assertEqual(r.status_name, "GETUSER", r)
                 r = s.cont()
             s.send(Packet.authen_continue())
             self.assertTrue(c.closed(), "the daemon answered packet 255")
@@ -1782,6 +1783,7 @@ class SequenceNumber(TacPlusTestCase):
             s = c.session()
             r = s.start(authen_type=AUTHEN_TYPE_ASCII)
             while s.seq_no < 254:
+                self.assertEqual(r.status_name, "GETUSER", r)
                 r = s.cont()
             s.send(Packet.authen_continue())
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
