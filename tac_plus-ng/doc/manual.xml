@@ -2274,6 +2274,8 @@ enable user acl = custom_enable_acl</screen>
                 user object is valid for the current TACACS+ session only.
                 This also applies to a negative value and to the default realm.
                 Default is <literal>120</literal> seconds.
+                For each module chain, the cache keeps one answer for a user for all devices of the realm.
+                For a back-end whose answer depends on the device, see the section <emphasis>Realm Inheritance</emphasis>.
                 By default, the daemon does not keep the password of a user from a back-end that sends
                 <literal>PASSWORD_ONESHOT</literal>: each password login of that user goes to the back-end.
                 In the cache period, an empty password at an ASCII login then does not start the password change
@@ -2800,6 +2802,32 @@ backend backendtacplus
         A password change does not remove these answers. A <literal>mavis cache timeout</literal> does not apply to them,
         but the <literal>user cache timeout</literal> of the module does (default: 120 seconds).
         Do not put a password into the profile of an INFO or AUTH answer.</para>
+      <para>The key of a cached MAVIS user is the user name and the module chain. The key does not include the device.
+        A new <literal>INFO</literal> or <literal>AUTH</literal> answer for the user that the daemon caches, for example the answer of a login on another device,
+        replaces the cached entry.
+        With <literal>mavis authcache</literal>, a login that the cache answers sends no <literal>AUTH</literal> query:
+        the login then also gets the cached answer.
+        Some back-ends give an answer that depends on the device: they read the device address (<literal>SERVERIP</literal>) of the query.
+        Examples are <literal>mavis_tacplus_radius.pl</literal> with the <literal>Authen::Radius</literal> Perl module and a RADIUS server
+        that has a policy for each NAS (the script then sends an IPv4 device address as <literal>NAS-IP-Address</literal>),
+        and a script back-end that reads the device address.
+        For such a back-end, set <literal>mavis cache timeout = 0</literal> in all realms that use the back-end, also in a child realm
+        that sets its own <literal>mavis cache timeout</literal>.
+        Else, in the cache period, a device can get the answer that another device got at the last login of the user, for example another profile.
+        To keep a cache for such a back-end, use the <literal>tacinfo_cache</literal> module with its default <literal>hash</literal>.
+        Do this only if all requests with the same hash need the same answer, and if the kept answer is sufficient for each later authorization.
+        The module answers an authorization from the kept user attributes. It does not keep the command (<literal>ARGS</literal>),
+        <literal>VERDICT</literal> or <literal>RARGS</literal>, and the default hash does not include the <literal>CUSTOM</literal> attributes.
+        This hash includes the device address, thus the module keeps an answer for each device.
+        The default hash also includes the client address (<literal>IPADDR</literal>) and the certificate data.
+        The daemon sends <literal>IPADDR</literal> only if it accepts the client address of the request as valid. It sends the text that the device sent.
+        If <literal>IPADDR</literal> in the authorization is different from the login (another text, or no <literal>IPADDR</literal>), the hash is different.
+        If the module has no file for this hash, or only an expired file, the INFO query goes to the back-end. A RADIUS back-end cannot answer it.
+        If the module has a file for this hash from an earlier login that is not expired, it gives the answer of that login.
+        If the client address and the certificate do not change the answer, <literal>hash = USER,REALM,SERVERIP</literal>
+        keeps one answer for each device.
+        <literal>radmavis</literal> and <literal>radmavis-mt</literal> do not send the device address to the RADIUS server,
+        and the LDAP back-ends do not read the device address or the client address: their answer does not depend on the device.</para>
     </section>
     <section>
       <title>Railroad Diagrams</title>
@@ -5862,7 +5890,15 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
             in the module: a RADIUS server cannot answer INFO requests, so the module must keep the
             AUTH answer for the full session. With the default time limit of 120 seconds, the module
             sends the INFO requests after this time to the RADIUS backend. Then the user data of the AUTH answer
-            is not available, and the authorizations can fail.</para>
+            is not available, and the authorizations can fail.
+            With <literal>mavis_tacplus_radius.pl</literal>, also set <literal>mavis cache timeout = 0</literal>
+            in the realm, as the sample does. With <literal>Authen::Radius</literal>, the script sends an IPv4 device address as
+            <literal>NAS-IP-Address</literal>, thus a RADIUS server with a policy for each NAS can give an answer for each device.
+            The realm cache keeps one answer for a user for all devices. With the realm cache, a device can get the
+            answer of the last login of the user on another device.
+            The default <literal>hash</literal> of <literal>tacinfo_cache</literal> includes the device address,
+            thus the module keeps an answer for each device. It also includes the client address: see the section
+            <emphasis>Realm Inheritance</emphasis>.</para>
         </listitem>
       </itemizedlist>
       <para>or</para>
@@ -5876,6 +5912,12 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
             login time.</para>
         </listitem>
       </itemizedlist>
+      <para>This second choice is correct only if the RADIUS server gives the same answer for the user on all devices
+        that use the same realm and module chain.
+        In a worker process, the realm cache keeps one answer for the user for all these devices.
+        Each <literal>AUTH</literal> answer for the user that the daemon caches replaces this answer.
+        Each worker process has its own cache. After a new connection, the requests can go to another worker process
+        that has no cached answer for the user. Then the user is unknown for the authorizations.</para>
       <para>Alternatively to <literal>mavis_tacplus_radius.pl</literal> the
         <literal>pamradius</literal> program may called by the
         <literal>external</literal> module. Results should be roughly
@@ -5893,7 +5935,11 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
       <section>
         <title>Sample Configuration</title>
         <screen xml:space="preserve">## Use tacinfo_cache to cache authorization data to disk.
-## RADIUS cannot answer INFO requests, so keep the AUTH answer with no time limit:
+## RADIUS cannot answer INFO requests, so keep the AUTH answer with no time limit.
+## The answer of mavis_tacplus_radius.pl can depend on the device. The default
+## hash keeps an answer for each device, but the realm cache keeps one answer
+## for all devices, so switch the realm cache off:
+mavis cache timeout = 0
 mavis module = tacinfo_cache {
     directory = /tmp/tacinfo
     user cache timeout = none
