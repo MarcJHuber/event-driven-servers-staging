@@ -26,6 +26,8 @@ PROG=/usr/local/sbin/tcprelay
 CONF=/usr/local/etc/tcprelay.cfg
 PIDFILE=/var/run/tcprelay.pid
 NAME=tcprelay
+# Core files can hold keys and passwords. For "coredump directory", set CORELIMIT=unlimited in $DEFAULT.
+CORELIMIT=0
 
 [ -f "$DEFAULT" ] && . "$DEFAULT"
 
@@ -95,6 +97,11 @@ case "$1" in
 	echo "$NAME ($PID) is not running but pid file exists."
 	;;
     start|restart|force-reload|reload)
+	case "$CORELIMIT" in
+	    0|unlimited) ;;
+	    *) echo "CORELIMIT must be 0 or unlimited, not \"$CORELIMIT\"." ; exit 1 ;;
+	esac
+	ulimit -c "$CORELIMIT" || exit 1
 	if $PROG -P $CONF ;then
 		if [ "$1" = "start" ]
 		then

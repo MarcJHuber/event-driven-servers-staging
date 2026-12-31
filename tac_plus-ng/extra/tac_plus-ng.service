@@ -16,6 +16,13 @@ ExecStart=/usr/local/sbin/tac_plus-ng -f /usr/local/etc/tac_plus-ng.cfg
 KillMode=process
 Restart=always
 ExecReload=/bin/kill -HUP $MAINPID
+# Core files can hold keys and passwords. For "coredump directory", set LimitCORE=infinity.
+LimitCORE=0
+# More limits, to adapt to the site: see "Running with fewer privileges" in the tac_plus-ng manual.
+#CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID
+#NoNewPrivileges=yes
+#ProtectSystem=strict
+#ReadWritePaths=/var/log/tac_plus-ng /run
 
 [Install]
 WantedBy=multi-user.target
