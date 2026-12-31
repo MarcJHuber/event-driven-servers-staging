@@ -49,6 +49,7 @@ import platform
 import pwd
 import re
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -263,6 +264,7 @@ needs_epoll = _skip_where(epoll_missing)
 
 # set in the namespace of run_with_group_db()
 GROUP_DB = "TACTEST_GROUP_DB"
+NSCD_DIRS = ("/var/run/nscd", "/run/nscd")     # the socket of nscd: glibc has the first path
 UNSHARE = ["unshare", "--user", "--mount", "--map-root-user"]
 # the test user keeps its uid, and the processes get the first pids of a new pid namespace; they end with unshare
 UNSHARE_PID = ["unshare", "--user", "--map-current-user", "--pid", "--fork", "--kill-child", "--mount-proc"]
@@ -278,19 +280,22 @@ def skip_without_namespace(test, unshare=UNSHARE):
         test.skipTest("%s fails here: %s" % (" ".join(unshare), probe.stdout.decode("utf-8", "replace").strip()))
 
 
-def run_in_namespace(test, name, env, mount, pass_fds=(), unshare=UNSHARE):
+def run_in_namespace(test, name, env, mount, pass_fds=(), unshare=UNSHARE, hide=()):
     """Run the test name ("module.Class" or "module.Class.test") in the namespaces of unshare, with env set.
 
-    mount: (source, target) of a bind mount in the namespace, or None. The run must have one test, and that test
-    must pass: a skip fails. test skips where no such namespace can be made.
+    mount: (source, target) of a bind mount in the namespace, or None. hide: directories that an empty tmpfs covers in
+    the namespace. The run must have one test, and that test must pass: a skip fails. test skips where no such
+    namespace can be made.
     """
     skip_without_namespace(test, unshare)
     if name.startswith("__main__."):
         # "python test_x.py": the namespace imports the module by its name
         name = os.path.splitext(os.path.basename(sys.modules["__main__"].__file__))[0] + name[len("__main__"):]
     command = [sys.executable, "-m", "unittest", "-v", name]
-    if mount:
-        command = ["sh", "-c", 'mount --bind "$0" "$1" && shift && exec "$@"', *mount] + command
+    steps = ["mount --bind %s %s" % tuple(map(shlex.quote, mount))] if mount else []
+    steps += ["mount -t tmpfs -o mode=0755 tactest %s" % shlex.quote(path) for path in hide]
+    if steps:
+        command = ["sh", "-c", " && ".join(steps) + ' && exec "$@"', "sh"] + command
     p = subprocess.run(unshare + command,
                        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                        env={**os.environ, **env, "TACTEST_PREFIX": prefix()}, stdin=subprocess.DEVNULL,
@@ -319,7 +324,9 @@ def run_with_group_db(test, lines, name):
     db = os.path.join(tmp, "group")
     with open("/etc/group") as f, open(db, "w") as g:
         g.write(f.read() + lines)
-    run_in_namespace(test, name, {GROUP_DB: "1"}, (db, "/etc/group"))
+    # glibc asks nscd first, and nscd answers from the /etc/group of the host
+    nscd = sorted({os.path.realpath(path) for path in NSCD_DIRS if os.path.isdir(path)})
+    run_in_namespace(test, name, {GROUP_DB: "1"}, (db, "/etc/group"), hide=nscd)
 
 
 def system_user():

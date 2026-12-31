@@ -2848,6 +2848,36 @@ class NamespaceRunner(unittest.TestCase):
         self.run_script("CacheDirectory.test_refusal_is_logged")
 
 
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user and mount namespace (Linux, unshare)")
+    def test_bind_mount_and_hidden_directory(self):
+        """run_in_namespace() with a bind mount and a hidden directory (run_with_group_db() hides the nscd socket)."""
+        tactest.skip_without_namespace(self)
+        tmp = tempfile.mkdtemp(prefix="tactest-hide-")
+        self.addCleanup(shutil.rmtree, tmp)
+        hidden, source, target = (os.path.join(tmp, name) for name in ("nscd", "source", "target"))
+        os.mkdir(hidden)
+        open(os.path.join(hidden, "socket"), "w").close()
+        for path, text in ((source, "from the test\n"), (target, "")):
+            with open(path, "w") as f:
+                f.write(text)
+        tactest.run_in_namespace(self, "test_harness.HiddenInNamespace.test_mounts",
+                                 {HiddenInNamespace.ENV: hidden, HiddenInNamespace.TARGET: target}, (source, target),
+                                 hide=[hidden])
+        self.assertEqual(os.listdir(hidden), ["socket"])
+
+
+@unittest.skipUnless(os.environ.get("TACTEST_HIDE_CHECK"), "runs in the namespace of NamespaceRunner")
+class HiddenInNamespace(unittest.TestCase):
+    ENV = "TACTEST_HIDE_CHECK"
+    TARGET = "TACTEST_HIDE_TARGET"
+
+    def test_mounts(self):
+        hidden, target = os.environ[self.ENV], os.environ[self.TARGET]
+        self.assertEqual(os.listdir(hidden), [])
+        with open(target) as f:
+            self.assertEqual(f.read(), "from the test\n")
+
+
 class SambaDcStart(unittest.TestCase):
     """samba-dc/start, its README commands and its CI steps, with stand-ins for docker and openssl."""
 
