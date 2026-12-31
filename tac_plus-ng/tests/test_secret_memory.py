@@ -145,6 +145,41 @@ class ConfigSecrets(PasswordCopiesCase):
 
 
 @unittest.skipUnless(os.path.exists("/proc/self/smaps"), "the kernel has no /proc/<pid>/smaps")
+class AliasSecrets(PasswordCopiesCase):
+    """An alias keeps its tokens until the process ends: back-end text can use it. Any token can be a secret."""
+
+    KEY = marker("alias-key")
+    CONFIG = DUMPABLE + f"""
+	alias nas-key {{ {KEY} }}
+	device alias-nas {{
+		address = {NAS}
+		key = nas-key
+	}}
+	user alice {{
+		password login = clear alicepw
+	}}
+	ruleset {{ rule {{ script {{ permit }} }} }}
+"""
+
+    @needs_loopback_net
+    def test_device_key(self):
+        with self.connect(source=NAS, key=self.KEY) as c:
+            self.assertEqual(c.ascii_login("alice", "alicepw").status_name, "PASS")
+        (pid,) = self.daemon.workers()
+        assert_not_in_a_core_dump(self, pid, self.KEY)
+
+    @needs_loopback_net
+    def test_single_process(self):
+        """With "single process", one process reads the configuration two times: the second read drops the first aliases."""
+        key = marker("alias-key-top")
+        d = self.start_daemon(self.CONFIG.replace("key = nas-key", "key = top-key"), top=f"alias top-key {{ {key} }}\n",
+                              spawnd="\tsingle process = yes\n")
+        with self.connect(daemon=d, source=NAS, key=key) as c:
+            self.assertEqual(c.ascii_login("alice", "alicepw").status_name, "PASS")
+        assert_not_in_a_core_dump(self, d.pid, key)
+
+
+@unittest.skipUnless(os.path.exists("/proc/self/smaps"), "the kernel has no /proc/<pid>/smaps")
 class TlsPassphrase(TlsTestCase):
     """The passphrase of the TLS private key ("tls passphrase") is a configuration secret; the realm erases it after use."""
 
@@ -160,6 +195,17 @@ class TlsPassphrase(TlsTestCase):
         self.assertTrue(self.connect_tls(daemon=d).pap("alice", "alicepw").ok, "the key did not open")
         (pid,) = d.workers()
         assert_not_in_a_core_dump(self, pid, earlier, passphrase, kept=False)
+
+    def test_alias(self):
+        """The alias keeps its copy of the passphrase, after the erase of the realm value."""
+        passphrase = marker("tls-passphrase-alias")
+        key = encrypted_key(self.ca, self.paths["server_key"], passphrase)
+        d = self.start_daemon(DUMPABLE + f"\talias tls-pass {{ {passphrase} }}\n\ttls passphrase = tls-pass\n"
+                              + tls_realm(cert=self.paths["server_crt"], key=key, ca=self.paths["ca"]) + POLICY,
+                              listen={"tls": "tls = yes"})
+        self.assertTrue(self.connect_tls(daemon=d).pap("alice", "alicepw").ok, "the key did not open")
+        (pid,) = d.workers()
+        assert_not_in_a_core_dump(self, pid, passphrase)
 
 
 @unittest.skipUnless(os.path.exists("/proc/self/smaps"), "the kernel has no /proc/<pid>/smaps")

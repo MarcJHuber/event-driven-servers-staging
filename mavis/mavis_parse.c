@@ -1841,7 +1841,7 @@ void add_token_to_alias(struct token_list **p, struct sym *sym)
     size_t len = strlen(sym->buf) + 1;
     size_t flen = sym->filename ? strlen(sym->filename) + 1 : 0;
     size_t size = sizeof(struct token_list) + len + flen;
-    struct token_list *n = calloc(1, size);
+    struct token_list *n = mem_alloc_nodump(size);	// a token can be a secret; zeroed, never freed
     n->code = sym->code;
     memcpy(n->buf, sym->buf, len);
     n->line = sym->line;
@@ -1856,14 +1856,9 @@ static int compare_alias(const void *a, const void *b)
     return strcmp(((struct alias *) a)->name, ((struct alias *) b)->name);
 }
 
+// the tokens stay: add_token_to_alias() takes them from memory that is never freed
 static void free_alias(void *p)
 {
-    struct token_list *n = ((struct alias *) p)->list;
-    while (n) {
-	struct token_list *m = n->next;
-	free(n);
-	n = m;
-    }
     free(p);
 }
 
