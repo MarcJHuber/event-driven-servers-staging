@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: 46f087e9687a17d1afd828640e0ccc2b8b3c625d $
+   $Id: e3919ba32ce6955f30c34063430af7b163106f62 $
      __________________________________________________________
 
    Table of Contents
@@ -525,6 +525,22 @@ expire FTP = 0
    custom modules, as external authentication programs may be
    implemented as easy-to-deploy Perl programs. Plus, you're
    likely to get get parallelism for free.
+
+   The memory of a backend holds passwords. Without coredump
+   directory in the configuration of the daemon, the module starts
+   each backend with a core file size limit (RLIMIT_CORE) of 0,
+   for the soft limit and for the hard limit, and with the
+   environment variable MAVIS_NODUMP=1. On Linux, with this
+   variable, the C backends (ldapmavis-mt, pammavis, pammavis-mt,
+   radmavis, radmavis-mt) and the Python backends (mavis.py) clear
+   their dumpable flag (prctl(PR_SET_DUMPABLE)) at their start.
+   The Python backends need the ctypes module for this. Then the
+   kernel writes no core file for them, also not to a program in
+   kernel.core_pattern. Other processes of the same user cannot
+   read their memory. The Perl backends keep the flag. With
+   coredump directory, a backend gets the limits of the daemon
+   process, no MAVIS_NODUMP, and keeps the flag. The external-mt
+   module does the same.
 
    A program writes the list attributes (TACMEMBER, MEMBEROF,
    SSHKEY, SSHKEYHASH and SSHKEYID) as a comma separated list of

@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 9a78c7d5dacfcdaaf262205d1c9ccaaac2688b25 $
+   $Id: 5b5f930f505a39e56b49589603c584fc031d7bd1 $
      __________________________________________________________
 
    Table of Contents
@@ -476,9 +476,11 @@ LimitCORE=0
    it together with coredump directory. The limit also applies to
    the MAVIS back-ends and to the other programs that the daemon
    starts. Without coredump directory, the daemon processes are
-   not dumpable (see "Process-specific options"), but the programs
-   that they start are. To limit debugger access to all processes,
-   set kernel.yama.ptrace_scope to 1 or more. The kernel can write
+   not dumpable (see "Process-specific options"). The C back-ends
+   and the Python back-ends of MAVIS are not dumpable either. The
+   Perl back-ends and the other programs that the daemon starts
+   are dumpable. To limit debugger access to all processes, set
+   kernel.yama.ptrace_scope to 1 or more. The kernel can write
    memory pages of the daemon to swap space: encrypt the swap
    space or turn it off.
 
@@ -943,6 +945,11 @@ device router.example.com {
        with LimitCORE=infinity in a systemd unit. The kernel
        settings for core files also apply (for example
        kernel.core_pattern on Linux).
+       Without coredump directory, the MAVIS modules external and
+       external-mt start each back-end with a core file size limit
+       of 0, for the soft limit and for the hard limit. With
+       coredump directory, a back-end gets the limits of the
+       worker.
        The memory of the daemon processes holds passwords and
        keys. On Linux, without coredump directory, the master
        process (spawnd), the workers and a daemon in single
@@ -960,8 +967,15 @@ device router.example.com {
        configuration file, before the id sections, to set it for
        all processes. A program that the daemon starts with exec
        (a MAVIS back-end, a log command) gets the flag from the
-       kernel again: it is dumpable. On other systems, the daemon
-       does not change the flag.
+       kernel again: it is dumpable. Thus the external and
+       external-mt modules start each back-end with the
+       environment variable MAVIS_NODUMP=1 when coredump directory
+       is not set. With this variable, the C back-ends
+       (ldapmavis-mt, pammavis, pammavis-mt, radmavis,
+       radmavis-mt) and the Python back-ends (mavis.py) clear the
+       flag at their start. The Perl back-ends and a log command
+       keep the flag. On other systems, the daemon and the
+       back-ends do not change the flag.
      __________________________________________________________
 
 4.2.1.4. Railroad Diagrams
