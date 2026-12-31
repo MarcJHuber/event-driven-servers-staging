@@ -183,7 +183,7 @@ class UnsentRequests:
 
     def test_local_user(self):
         """carol has a local password: her login needs no MAVIS request and passes."""
-        offset = self.daemon.log_size("result")
+        offset = self.daemon.log_end("result")
         self.assertEqual(self.connect().pap("carol", "carolpw").status_name, "PASS")
         self.logged(offset, "carol", "permit")
 
@@ -191,20 +191,20 @@ class UnsentRequests:
         """bob is a user of the backend: TACACS+ PAP and ASCII login send AUTH."""
         for kind in ("pap", "ascii_login"):
             with self.subTest(kind=kind):
-                offset = self.daemon.log_size("result")
+                offset = self.daemon.log_end("result")
                 self.assertEqual(getattr(self.connect(), kind)("bob", "bobpw").status_name, "FAIL")
                 self.logged(offset, "bob", "deny")
 
     @needs_loopback_net
     def test_radius_auth(self):
-        offset = self.daemon.log_size("result")
+        offset = self.daemon.log_end("result")
         r = self.radius(SECRET, source=NAS).access_request("bob", "bobpw", message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Reject", r)
         self.logged(offset, "bob", "deny")
 
     def test_info(self):
         """Authorization for a user of the backend sends INFO."""
-        offset = self.daemon.log_size("result")
+        offset = self.daemon.log_end("result")
         self.assertEqual(self.connect().author("bob", ["service=shell", "cmd="]).status_name, "FAIL")
         self.logged(offset, "bob", "deny")
 
@@ -213,7 +213,7 @@ class UnsentRequests:
         """"permit if-authenticated" is for a user that the backend does not know, not for a lookup without an answer."""
         for source in (AUTHZ_DEVICE, AUTHZ_FALLBACK_DEVICE):
             with self.subTest(source=source):
-                offset = self.daemon.log_size("result")
+                offset = self.daemon.log_end("result")
                 self.assertEqual(self.connect(source=source).author("bob", ["service=shell", "cmd="]).status_name, "FAIL")
                 self.logged(offset, "bob", "deny")
                 self.assertAsked(("INFO", "bob"))
@@ -221,7 +221,7 @@ class UnsentRequests:
     @needs_loopback_net
     def test_enable_with_the_device_password(self):
         """The enable password of the device is for a user that the backend does not know."""
-        offset = self.daemon.log_size("result")
+        offset = self.daemon.log_end("result")
         self.assertEqual(self.connect(source=ENABLE_DEVICE).enable("devicepw", user="bob").status_name, "FAIL")
         self.logged(offset, "bob", "deny")
         self.assertAsked(("INFO", "bob"))
@@ -241,7 +241,7 @@ class UnsentRequests:
         """alice has a local password and MFA: the MFA request gets no answer."""
         for kind in ("pap", "ascii_login", "radius"):
             with self.subTest(kind=kind):
-                offset = self.daemon.log_size("result")
+                offset = self.daemon.log_end("result")
                 if kind == "radius":
                     r = self.radius(SECRET, source=NAS).access_request("alice", "alicepw", message_authenticator=True)
                     self.assertEqual(r.code_name, "Access-Reject", r)
@@ -253,7 +253,7 @@ class UnsentRequests:
     @needs_loopback_net
     def test_host_lookup(self):
         """A device with "mavis backend = yes": a host lookup without an answer refuses the connection."""
-        offset = self.daemon.log_size("connection")
+        offset = self.daemon.log_end("connection")
         self.assertRejected(source=HOST_DEVICE)
         self.daemon.wait_log("connection", "CONN-REJECT by MAVIS backend\n", offset=offset)
         self.assertAsked(("HOST", HOST_DEVICE))
@@ -427,7 +427,7 @@ class HostLookupAfterAPermit(TlsTestCase):
     def test_second_lookup_without_an_answer(self):
         self.assertEqual(self.connect_tls(client="nobody", source=self.PERMITTED).pap("alice", "alicepw").status_name,
                          "PASS")
-        offset = self.daemon.log_size("connection")
+        offset = self.daemon.log_end("connection")
         # the handshake ends, so the address lookup permitted; the daemon refuses after the second lookup
         c = self.connect_tls(client="nobody", source=self.NO_ANSWER)
         with self.assertRaises((Closed, ssl.SSLError, ConnectionError)):

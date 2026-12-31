@@ -520,7 +520,7 @@ class Enable(DaemonTestCase):
 
     def test_anonymous_enable_deny_logs_the_permit(self):
         """"enable = permit" after the user and the login password: the log line says "succeeded (permitted)", as without the user prompt."""
-        offset = self.daemon.log_size("authentication")
+        offset = self.daemon.log_end("authentication")
         r = self.anonymous("127.0.0.51", "logpermit", ["loginpw"])
         self.assertEqual(r.statuses, ["GETUSER", "GETPASS", "PASS"], r)
         content = self.daemon.wait_log("authentication", "\tlogpermit\ttty0\t127.0.0.1\tenable 15 succeeded (permitted)\n", offset=offset)

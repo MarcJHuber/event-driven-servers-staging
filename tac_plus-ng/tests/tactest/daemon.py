@@ -72,6 +72,23 @@ LINUX = os.path.isdir("/proc/self/task")
 SYSCALL_MACHINE = os.uname().machine if ctypes.sizeof(ctypes.c_void_p) == 8 else None
 
 
+def line_end(path, timeout=5.0):
+    """The size of file path (0 if it does not exist) once it ends with a line feed: an offset for the lines that come
+    after it. A writer can still be in the middle of a line when the size is read."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except FileNotFoundError:
+            return 0
+        if data.endswith(b"\n") or not data:
+            return len(data)
+        if time.monotonic() > deadline:
+            raise AssertionError("%s ends inside a line after %.0f s: %r" % (path, timeout, data[-200:]))
+        select.select([], [], [], 0.02)
+
+
 def complete_lines(text):
     """The lines of text that end with a line feed: a writer can still be in the middle of the last line."""
     return text[:text.rfind("\n") + 1]
@@ -1379,19 +1396,8 @@ class Daemon:
             return 0
 
     def log_end(self, name, timeout=5.0):
-        """The size of log <name> once it ends with a line feed: an offset for the lines that come after it."""
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                with open(os.path.join(self.tmp, name + ".log"), "rb") as f:
-                    data = f.read()
-            except FileNotFoundError:
-                return 0
-            if data.endswith(b"\n") or not data:
-                return len(data)
-            if time.monotonic() > deadline:
-                raise AssertionError("%s.log ends inside a line after %.0f s: %r" % (name, timeout, data[-200:]))
-            select.select([], [], [], 0.02)
+        """line_end() of log <name>."""
+        return line_end(os.path.join(self.tmp, name + ".log"), timeout)
 
     def read_log(self, name, offset=0):
         try:

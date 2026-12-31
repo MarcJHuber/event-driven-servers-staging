@@ -202,7 +202,7 @@ class RadiusVendorFormat(DaemonTestCase):
     def assert_sent(self, attribute, logged=None):
         for mode in ("authc", "acct"):
             with self.subTest(mode=mode):
-                offset = self.daemon.log_size("radargs")
+                offset = self.daemon.log_end("radargs")
                 lines = self.client(mode, attribute)
                 self.assertEqual(lines[0], mode + " ack", lines)
                 if mode == "authc":

@@ -3354,7 +3354,7 @@ class CommandWithLineFeed(TacPlusTestCase):
         """The log record has the escaped arguments, also for a user that is not in the configuration."""
         for user in ("alice", "nobody"):
             with self.subTest(user=user):
-                offset = self.daemon.log_size("authorization")
+                offset = self.daemon.log_end("authorization")
                 r = self.connect().author(user, ["service=shell", "cmd=show", "cmd-arg=running-config\nversion"])
                 self.assertEqual(r.status_name, "FAIL", r)
                 log = self.daemon.wait_log("authorization", "running-config\\012version", offset=offset)
@@ -3362,7 +3362,7 @@ class CommandWithLineFeed(TacPlusTestCase):
 
     def test_service_cmd_with_a_line_feed(self):
         """service=cmd has no command name, so the refusal writes no log record."""
-        offset = self.daemon.log_size("authorization")
+        offset = self.daemon.log_end("authorization")
         c = self.connect()
         r = c.author("alice", ["service=cmd", "x=1\ny=2"])
         self.assertEqual(r.status_name, "FAIL")
@@ -3440,7 +3440,7 @@ class RewriteWithLineFeed(TacPlusTestCase):
 
     def logged_user(self, user):
         from tactest.tacacs import ACCT_FLAG_START
-        offset = self.daemon.log_size("accounting")
+        offset = self.daemon.log_end("accounting")
         r = self.connect().acct(user, ["task_id=1", "service=shell", "cmd=marker"], flags=ACCT_FLAG_START)
         self.assertEqual(r.status_name, "SUCCESS", r)
         return self.daemon.wait_log("accounting", "marker", offset=offset)

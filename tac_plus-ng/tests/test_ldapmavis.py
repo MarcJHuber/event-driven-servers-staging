@@ -45,8 +45,8 @@ from typing import ClassVar
 
 from tactest import (LINUX, PARSE_ERROR_FIRST_LINE, DaemonTestCase, Stub, concurrently, config, cpu_bound,
                      cpu_bound_connection, ipv6_available, portspace, prefix, program, tls)
-from tactest.daemon import (CPU_BUDGET, REPLY_TIMEOUT, candidate_ports, cpu_seconds, features, free_port, sanitizer_env,
-                            sanitizers, socket_inodes)
+from tactest.daemon import (CPU_BUDGET, REPLY_TIMEOUT, candidate_ports, cpu_seconds, features, free_port, line_end,
+                            sanitizer_env, sanitizers, socket_inodes)
 from test_tac_plus import MAVIS_BACKEND, TAC_PLUS
 
 SLAPD = shutil.which("slapd") or "/usr/sbin/slapd"
@@ -1740,7 +1740,7 @@ class LdapHarness:
     @contextlib.contextmanager
     def slapd_searches(self, slapd, searches, entries):
         """slapd starts at most searches searches and sends at most entries entries in the block, from its log."""
-        offset = os.path.getsize(slapd.log)
+        offset = line_end(slapd.log)
         yield
         deadline = time.monotonic() + 30    # slapd writes the RESULT line after it sends the result
         while True:
@@ -1764,7 +1764,7 @@ class LdapHarness:
         a FAIL for another reason, such as an LDAP timeout or a closed connection, does not count. batch: one login of
         logins at the same time, which the caller bounds as a whole (off Linux, the wait for the reply is the bound).
         """
-        offset = os.path.getsize(slapd.log)
+        offset = line_end(slapd.log)
         if batch:
             with d.connect(timeout=REPLY_TIMEOUT if LINUX else FAIL_CPU) as c:
                 r = c.pap(user, "wrong")
@@ -2719,7 +2719,7 @@ memberUid: pat
             with self.subTest(case=case):
                 user = f"alice{i}"
                 peer.users[user.encode()] = uid_entry(dn, user, uids)
-                offset, first = d.log_size("gids"), len(peer.filters)
+                offset, first = d.log_end("gids"), len(peer.filters)
                 with d.connect() as c:
                     self.assertEqual(c.ascii_login(user, "alicepw").status_name, "PASS")
                 self.assertIn(f"{user} gids=\n", d.wait_log("gids", f"{user} gids=", offset=offset))
@@ -2898,16 +2898,14 @@ memberUid: pat
         pat = f"cn=pat,ou=people,{BASE}".lower()
         for case, password, data in (("login", "patpw", ()), ("password change", "", ["patpw", "newpw", "newpw"])):
             with self.subTest(case=case):
-                with open(slapd.log, errors="replace") as f:
-                    start = len(f.read())
+                start = line_end(slapd.log)
                 with d.connect() as c:
                     self.assertEqual(c.ascii_login("pat", password, data=data).statuses[-1], "PASS")
                 binds = [dn.lower() for dn, _ in slapd.binds()]
                 last = len(binds) - 1 - binds[::-1].index(pat)
                 self.assertNotIn(READER.lower(), binds[last:], binds)
                 # also no search on a connection that is bound already (as pat, or as LDAP_USER for the change)
-                with open(slapd.log, errors="replace") as f:
-                    log = f.read()[start:]
+                log = slapd.log_after(start)
                 self.assertIsNone(re.search(r'filter="[^"]*posixgroup', log.lower()), log)
 
     def test_posix_primary_group_of_a_truncated_search(self):
@@ -6435,7 +6433,7 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
 
     def assert_gids(self, d, user, gids):
         """The login of user (password <user>pw) passes with gids."""
-        offset = d.log_size("gids")
+        offset = d.log_end("gids")
         with d.connect() as c:
             self.assertEqual(c.ascii_login(user, user + "pw").status_name, "PASS")
         self.assertIn(f"{user} gids={gids}\n", d.wait_log("gids", f"{user} gids=", offset=offset))

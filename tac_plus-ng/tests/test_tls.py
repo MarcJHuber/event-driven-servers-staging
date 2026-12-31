@@ -7154,7 +7154,7 @@ class TlsCrlBackendLatency(TlsTestCase):
         stub.set(result={"CRL": result}, hold_type="CRL")
         before = len(stub.requests(type="CRL"))
         path = os.path.join(self.daemon.tmp, "latency.log")
-        offset = os.path.getsize(path) if os.path.exists(path) else 0
+        offset = self.daemon.log_end("latency")
 
         def release():
             deadline = time.monotonic() + 10

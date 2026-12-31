@@ -134,7 +134,7 @@ class LargeBackendValues(Backend, DaemonTestCase):
         """
         def cpu(d, size):
             (worker,) = d.workers()
-            offset, before = os.path.getsize(d.stderr_path), cpu_seconds(worker)
+            offset, before = daemon.line_end(d.stderr_path), cpu_seconds(worker)
             self.login(d)
             used = cpu_seconds(worker) - before
             self.assertTrue(profile_line(size) in self.stderr(d, offset), "no debug line with the profile")

@@ -10133,7 +10133,7 @@ class ProfileParseError(DaemonTestCase):
                          ["bob deny failed [%s]" % PARSE_ERROR_FIRST_LINE])
 
     def test_whole_message(self):
-        offset = self.daemon.log_size("result")
+        offset = self.daemon.log_end("result")
         r = self.connect().pap("bob", "pw")
         self.assertEqual(r.status_name, "FAIL", r)
         self.assertRegex(r.server_msg, PARSE_ERROR_MESSAGE)
@@ -10141,7 +10141,7 @@ class ProfileParseError(DaemonTestCase):
 
     def test_ascii_login(self):
         """The interactive login gets the message at once, not "Password incorrect." and a new password prompt."""
-        offset = self.daemon.log_size("result")
+        offset = self.daemon.log_end("result")
         r = self.connect().ascii_login("bob", ["pw", "pw", "pw"])
         self.assertEqual(r.statuses, ["GETPASS", "FAIL"], r)
         self.assertRegex(r.server_msg, PARSE_ERROR_MESSAGE)
@@ -10661,7 +10661,7 @@ class ChapBackend(DaemonTestCase):
         """START data of the id and a 15-byte or 16-byte response: no challenge, no MAVIS query."""
         for length in (16, 17):
             with self.subTest(length=length):
-                offset = self.daemon.log_size("authentication")
+                offset = self.daemon.log_end("authentication")
                 r = self.connect().session().start(user="alice", data=bytes(length), authen_type=tacacs.AUTHEN_TYPE_CHAP,
                                                    service=tacacs.AUTHEN_SVC_PPP, version=tacacs.VERSION_ONE)
                 self.assertEqual(r.status_name, "FAIL")
