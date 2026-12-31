@@ -221,7 +221,7 @@
       <para><emphasis role="bold">spawnd</emphasis> then changes the user and the group of each worker, and removes the supplementary groups. If a change fails, the worker logs an error and ends before it starts. If this occurs before a worker has read the configuration, <emphasis role="bold">spawnd</emphasis> also ends. If <emphasis role="bold">spawnd</emphasis> does not run as root, and the first change fails because it has no permission or because its user namespace does not map the id (<literal>EPERM</literal> or <literal>EINVAL</literal>), the workers start with the user, the group and the supplementary groups of <emphasis role="bold">spawnd</emphasis>. The <emphasis role="bold">spawnd</emphasis> documentation has the details. A worker reads the configuration file, writes the log files and starts the MAVIS back-ends as that user. Thus that user must be able to read the configuration file and the files that it includes, and to write to the log directories. The configuration file holds keys and passwords: give it the owner root, the group of the workers and mode 0640. The master process also reads the file. Without <literal>CAP_DAC_OVERRIDE</literal> (see the systemd example below), it cannot read a file that only the user of the workers can read. After a start, make sure that the workers run with that user and group and without supplementary groups (for example with <literal>ps -o user,group,supgrp</literal>).</para>
       <para>Some functions need more privileges in the worker: <literal>source spoofing</literal> of syslog packets needs root privileges or <literal>CAP_NET_RAW</literal>, and a PAM back-end that checks local passwords can need root privileges.</para>
       <para>Bind each listener to the address of the management network (<literal>address</literal> in <literal>listen</literal>), and set <literal>aaa.protocol</literal> for each listener (see "RADIUS"). Without <literal>address</literal>, a listener takes connections on all addresses of the host.</para>
-      <para>The systemd units in <literal>tac_plus-ng/extra/</literal> and <literal>tac_plus/extra/</literal> start the daemon as root, but limit its capabilities with <literal>CapabilityBoundingSet=</literal>. The master process, the workers and the programs that they start keep only these capabilities:</para>
+      <para>The systemd units in <literal>tac_plus-ng/extra/</literal> and <literal>tac_plus/extra/</literal> start the daemon as root, but limit its capabilities with <literal>CapabilityBoundingSet=</literal>. The master process, the workers and the programs that they start can have only these capabilities. A worker with <literal>userid</literal> has none of them: the kernel clears the capabilities when the worker changes its user ID. Thus a function of a worker that needs a capability (for example <literal>source spoofing</literal>) needs a worker that runs as root.</para>
       <itemizedlist>
         <listitem>
           <para><literal>CAP_NET_BIND_SERVICE</literal>: listeners on ports below 1024.</para>
@@ -236,7 +236,7 @@
           <para><literal>CAP_DAC_OVERRIDE</literal>: files with a mode that does not let root read or write them. Examples are a configuration file that only the worker user can read, and <literal>/etc/shadow</literal> with mode 0000 for a PAM back-end.</para>
         </listitem>
         <listitem>
-          <para><literal>CAP_CHOWN</literal>: a password change with <literal>pam_unix</literal>, which gives the new <literal>/etc/shadow</literal> the group of the old file, and a UNIX domain socket listener with <literal>userid</literal> or <literal>groupid</literal>.</para>
+          <para><literal>CAP_CHOWN</literal>: a password change with <literal>pam_unix</literal>, which gives the new <literal>/etc/shadow</literal> the group of the old file.</para>
         </listitem>
         <listitem>
           <para><literal>CAP_AUDIT_WRITE</literal>: the audit records of PAM. Without it, PAM logins work, but the kernel audit log gets no records of them.</para>
@@ -244,6 +244,9 @@
       </itemizedlist>
       <para>Some functions need more capabilities:</para>
       <itemizedlist>
+        <listitem>
+          <para><literal>CAP_FOWNER</literal>: a PID file that another user than root owns. Without it, the master process cannot change the mode of the file, and it removes the file.</para>
+        </listitem>
         <listitem>
           <para><literal>CAP_KILL</literal>: a MAVIS module of the type <literal>external</literal> with <literal>userid</literal>, in a worker that runs as root. Without it, the worker cannot stop the back-end processes.</para>
         </listitem>

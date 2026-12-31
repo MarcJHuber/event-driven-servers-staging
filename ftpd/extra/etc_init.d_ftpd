@@ -115,7 +115,7 @@ case "$1" in
 		# only root can limit the bounding set; setpriv of BusyBox has no --bounding-set
 		if [ "$CAPS" != all ] && [ "`id -u`" = 0 ] && setpriv --help 2>&1 | grep -q -e --bounding-set
 		then
-			RUN="setpriv --bounding-set=-all,+`echo $CAPS | sed 's/,/,+/g'` --"
+			RUN="setpriv --inh-caps=-all --bounding-set=-all,+`echo $CAPS | sed 's/,/,+/g'` --"
 			$RUN true || exit 1
 		fi
 	fi
