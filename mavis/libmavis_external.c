@@ -32,6 +32,7 @@
 #include "misc/io.h"
 #include "misc/io_sched.h"
 #include "misc/io_child.h"
+#include "misc/sig_segv.h"
 #include "misc/ostype.h"
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
@@ -827,6 +828,8 @@ static int fork_child(mavis_ctx *mcx, int i)
     fflush(stderr);
 #endif
 
+    // before fork(): the child does not allocate the environment
+    char **env = backend_env(mcx->env, common_data.coredumpdir);
     switch ((childpid = io_child_fork(NULL, NULL))) {
     case 0:
 	close(fi[1]);
@@ -850,15 +853,13 @@ static int fork_child(mavis_ctx *mcx, int i)
 	    dprintf(2, "The user and group ids stay %lu:%lu: the change to %lu:%lu failed (%s)\n", (u_long) geteuid(), (u_long) getegid(),
 		    (u_long) mcx->uid, (u_long) mcx->gid, strerror(errno));
 
-	if (mcx->env)
-	    execve(mcx->path, mcx->argv, mcx->env);
-	else
-	    execv(mcx->path, mcx->argv);
+	child_exec_backend(mcx->path, mcx->argv, env, common_data.coredumpdir);
 
 	// the worker logs each stderr line of the child; syslog() of the worker is not safe here
 	dprintf(2, "exec (%s): %s\n", mcx->path, strerror(errno));
 	exit(0);
     case -1:
+	free(env);
 	logerr("fork (%s:%d)", __FILE__, __LINE__);
 	close(fi[0]);
 	close(fo[0]);
@@ -868,6 +869,7 @@ static int fork_child(mavis_ctx *mcx, int i)
 	close(fe[1]);
 	return -1;
     }
+    free(env);
     signal(SIGCHLD, SIG_IGN);
 
     close(fi[0]);

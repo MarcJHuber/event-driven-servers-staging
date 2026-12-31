@@ -100,6 +100,7 @@ class Position:
 class Baseline:
     """State before a test; check() compares against it.
 
+    sockets=False: no TCP socket count (/proc/<pid>/fd of a worker that is not dumpable is not readable).
     since: the Baseline of the previous test on the same daemon, or the
     Position before the start of the daemon. Crash markers and sanitizer
     reports are then read from there, so nothing written between two tests
@@ -107,8 +108,9 @@ class Baseline:
     what it reported. Without since, they are read from their end now.
     """
 
-    def __init__(self, daemon, since=None):
+    def __init__(self, daemon, since=None, sockets=True):
         self.daemon = daemon
+        self.count_sockets = LINUX and sockets
         since = since or Position(daemon)
         self.crash_offset, self.reports = since.crash_offset, dict(since.reports)
         self._read = (self.crash_offset, dict(self.reports))
@@ -117,7 +119,7 @@ class Baseline:
         # a process that exited before workers() read it can be a worker: it is not a MAVIS child
         self.mavis_children = {pid for pid, start in self.processes.items()
                                if pid not in self.workers and alive(pid, start)}
-        self.sockets = {pid: tcp_sockets(pid) for pid in self.workers} if LINUX else {}
+        self.sockets = {pid: tcp_sockets(pid) for pid in self.workers} if self.count_sockets else {}
         names = set(daemon.LOGS) | {os.path.basename(p)[:-4] for p in glob.glob(os.path.join(glob.escape(daemon.tmp), "*.log"))}
         self.logs = {name: daemon.log_offset(name) for name in names}
 
@@ -185,7 +187,7 @@ class Baseline:
         return []
 
     def sockets_held(self):
-        if not LINUX:
+        if not self.count_sockets:
             return []
         deadline = time.monotonic() + SOCKET_SETTLE
         while True:

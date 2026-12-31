@@ -668,6 +668,18 @@ expire FTP = 0</screen>
         writing custom modules, as external authentication programs may be
         implemented as easy-to-deploy Perl programs. Plus, you're likely to
         get get parallelism for free.</para>
+        <para>The memory of a backend holds passwords. Without <literal>coredump directory</literal> in the
+        configuration of the daemon, the module starts each backend with a core file size limit
+        (<literal>RLIMIT_CORE</literal>) of 0, for the soft limit and for the hard limit, and with the environment
+        variable <literal>MAVIS_NODUMP=1</literal>. On Linux, with this variable, the C backends
+        (<literal>ldapmavis-mt</literal>, <literal>pammavis</literal>, <literal>pammavis-mt</literal>,
+        <literal>radmavis</literal>, <literal>radmavis-mt</literal>) and the Python backends
+        (<literal>mavis.py</literal>) clear their dumpable flag (<literal>prctl(PR_SET_DUMPABLE)</literal>) at their
+        start. The Python backends need the <literal>ctypes</literal> module for this. Then the kernel writes no core
+        file for them, also not to a program in <literal>kernel.core_pattern</literal>. Other processes of the same
+        user cannot read their memory. The Perl backends keep the flag. With <literal>coredump directory</literal>, a
+        backend gets the limits of the daemon process, no <literal>MAVIS_NODUMP</literal>, and keeps the flag. The
+        <emphasis>external-mt</emphasis> module does the same.</para>
         <para>A program writes the list attributes (<literal>TACMEMBER</literal>, <literal>MEMBEROF</literal>,
         <literal>SSHKEY</literal>, <literal>SSHKEYHASH</literal> and <literal>SSHKEYID</literal>) as a comma separated
         list of values in double quotes, e.g. <literal>"admins","a \"quoted\" name"</literal>. In the quotes, put a
