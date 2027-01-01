@@ -5,10 +5,14 @@ test certificates. TLS 1.2 goes through RADIUS over TLS (TACACS+ over TLS
 needs TLS 1.3), TLS 1.3 through TACACS+ and "openssl s_client".
 """
 
+import os
 import ssl
+import tempfile
 import unittest
+from unittest import mock
 
-from tactest import radius, tls
+from tactest import LINUX, radius, tls
+from tactest.daemon import parse_only, sanitizers
 from test_eap import EAP_CHILD_REALM_POLICY, EapTlsPeer, EapTlsTestCase
 from test_tls import DEVICES, RADIUS_DEVICES, RADSEC, TLS_REALM, TlsTestCase, parse_realm
 
@@ -169,3 +173,24 @@ class EapTlsCiphersOfTheChildRealm(EapTlsCiphers):
 
     def test_child_realm_list(self):
         self.assertEqual(self.cipher(PARENT_CIPHER + ":" + OTHER_CIPHER), OTHER_CIPHER)
+
+
+@unittest.skipUnless(LINUX and "address" in sanitizers("tac_plus-ng"), "LeakSanitizer needs an AddressSanitizer build on Linux")
+class SecondCipherLine(unittest.TestCase):
+    """A second "tls ciphers" or "tls cipher-suites" line in one realm dropped the value of the first without free()."""
+
+    def test_first_value_is_freed(self):
+        # values of a length that no other allocation of the parse has
+        first = {"ciphers": ":".join([PARENT_CIPHER] * 31), "cipher-suites": ":".join([PARENT_SUITE] * 43)}
+        body = "".join('\ttls %s = "%s"\n\ttls %s = "%s"\n' % (k, v, k, v) for k, v in first.items())
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "leak.cfg")
+        with open(path, "w") as f:
+            f.write("id = spawnd { listen = { port = 4949 } }\nid = tac_plus-ng {\n" + body + "}\n")
+        with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "detect_leaks=1:fast_unwind_on_malloc=0"}):
+            code, out = parse_only(path)
+        self.assertIn("ERROR: LeakSanitizer", out)     # the configuration pools always leak: the report is there
+        for k, v in first.items():
+            with self.subTest(directive=k):
+                self.assertNotRegex(out, r"Direct leak of %d byte\(s\) in 1 object\(s\) allocated from:\n.* in strdup " % (len(v) + 1))

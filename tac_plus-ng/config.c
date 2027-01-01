@@ -824,7 +824,7 @@ static tac_realm *new_realm(char *name, tac_realm *parent)
 	parse_inline(r, "acl __internal__permit__ { permit }", __FILE__, __LINE__);
 	parse_inline(r, "acl __internal__deny__ { deny }", __FILE__, __LINE__);
 #ifdef WITH_SSL
-	r->tls_ciphers = // TLS1_2, OpenSSL names
+	r->tls_ciphers = strdup(	// TLS1_2, OpenSSL names; strdup(): the parser frees the value that it replaces
 	    "ECDHE-ECDSA-AES256-GCM-SHA384" //
 	    ":ECDHE-RSA-AES256-GCM-SHA384" //
 	    ":ECDHE-ECDSA-AES256-SHA384" //
@@ -835,11 +835,11 @@ static tac_realm *new_realm(char *name, tac_realm *parent)
 	    ":ECDHE-RSA-AES128-GCM-SHA256" //
 	    ":ECDHE-ECDSA-AES128-SHA256" //
 	    ":ECDHE-RSA-AES128-SHA256" //
-	    ":ECDHE-PSK-CHACHA20-POLY1305"; // for TLS 1.2 PSK without a certificate
-	r->tls_cipher_suites = // TLS1_3
+	    ":ECDHE-PSK-CHACHA20-POLY1305"); // for TLS 1.2 PSK without a certificate
+	r->tls_cipher_suites = strdup(	// TLS1_3
 	    "TLS_AES_256_GCM_SHA384" //
 	    ":TLS_CHACHA20_POLY1305_SHA256" //
-	    ":TLS_AES_128_GCM_SHA256";
+	    ":TLS_AES_128_GCM_SHA256");
 #endif
     }
 
@@ -2902,12 +2902,14 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    case S_ciphers:
 		sym_get(sym);
 		parse(sym, S_equal);
+		free(r->tls_ciphers);
 		r->tls_ciphers = strdup(sym->buf);
 		sym_get(sym);
 		continue;
 	    case S_cipher_suites:
 		sym_get(sym);
 		parse(sym, S_equal);
+		free(r->tls_cipher_suites);
 		r->tls_cipher_suites = strdup(sym->buf);
 		sym_get(sym);
 		continue;
