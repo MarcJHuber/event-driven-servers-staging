@@ -64,6 +64,8 @@
  *   pause-report: the next text with "not written at exit" on stderr creates "report-paused" and waits up to 60 s
  *       for "report-go" (stdio does not call write() through the PLT: the hook takes the fprintf() family; it reads
  *       the text only while "drain-poll" exists)
+ *   fail-read-count: while it exists, read() of a cache file "xx/<32 hex digits>" fails with EIO
+ *   fail-read-count-once: the next read() of such a file fails with EIO
  *   go-on-lock-busy: the next lock request that fails because another process holds the lock creates "go"
  * Without a file of the test, a lock request (F_SETLK, F_OFD_SETLK) that fails because another process holds the lock
  * writes the pid to "lock-busy"; the next write lock of that process on the same byte writes the pid to
@@ -929,5 +931,47 @@ int fcntl64(int fd, int cmd, ...)
     void *arg = va_arg(ap, void *);
     va_end(ap);
     return fcntl_hooked("fcntl64", fd, cmd, arg, 1);
+}
+#endif
+
+// fd is a cache file "xx/<32 hex digits>" (not a temporary file)
+static int cache_file(int fd)
+{
+    char fd_path[64], name[4096];
+    snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
+    ssize_t l = readlink(fd_path, name, sizeof(name) - 1);
+    if (l < 36)
+	return 0;
+    name[l] = 0;
+    const char *slash = name + l - 33;
+    return *slash == '/' && slash[-3] == '/' && strspn(slash + 1, "0123456789abcdef") == 32;
+}
+
+static int read_fails(int fd)
+{
+    if (getenv("TACTEST_SPAWND_HOOK") && cache_file(fd)
+	&& (armed("fail-read-count", NULL, 0) || take(getenv("TACTEST_SPAWND_HOOK"), "fail-read-count-once"))) {
+	errno = EIO;
+	return 1;
+    }
+    return 0;
+}
+
+ssize_t read(int fd, void *buf, size_t len)
+{
+    static ssize_t (*real)(int, void *, size_t);
+    if (!real)
+	real = (ssize_t (*)(int, void *, size_t)) dlsym(RTLD_NEXT, "read");
+    return read_fails(fd) ? -1 : real(fd, buf, len);
+}
+
+#ifdef __GLIBC__
+// _FORTIFY_SOURCE makes read() of the daemon a call of __read_chk()
+ssize_t __read_chk(int fd, void *buf, size_t len, size_t size)
+{
+    static ssize_t (*real)(int, void *, size_t, size_t);
+    if (!real)
+	real = (ssize_t (*)(int, void *, size_t, size_t)) dlsym(RTLD_NEXT, "__read_chk");
+    return read_fails(fd) ? -1 : real(fd, buf, len, size);
 }
 #endif

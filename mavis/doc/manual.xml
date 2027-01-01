@@ -1408,6 +1408,7 @@ session  required       pam_opendirectory.so</screen>
               the same combination of client IP and user will be rejected. Defaults: <literal>blacklist time = 900</literal>,
 	      <literal>blacklist count = 5</literal>.</para>
               <para>The interval starts again at each failed authentication. After the interval, the module does not use the count, and the next failed authentication starts a new count. A successful authentication removes the count.</para>
+              <para>If an error prevents the module from reading the failed-login count of a request, the request fails. Examples are a process without a free file descriptor, a count file without read permission, a read error, and a count file that does not start with the count (for example an empty file). The reply contains "try again later". The module writes a message to syslog. It does not send the request to the back-end, and it does not count the refusal as a failed authentication. If the count file is missing, or if it fails the checks of the directory section below, the module sends the request to the back-end. If the back-end answers with a failed authentication and the module then cannot read the count, the module writes a message to syslog and does not change the count file.</para>
             </listitem>
             <listitem>
               <para>
