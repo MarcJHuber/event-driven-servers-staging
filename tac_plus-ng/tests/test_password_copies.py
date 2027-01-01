@@ -16,12 +16,13 @@ import sys
 import time
 import unittest
 
-from tactest import LINUX, DaemonTestCase, Stub, features, needs_loopback_net, tacacs
+from tactest import LINUX, DaemonTestCase, Stub, features, needs_loopback_net, radius, tacacs, tls
 from tactest.daemon import sigstop
 from tactest.failing_alloc import FailingAlloc
 from test_mavis_refused_answer import BACKEND, Peer, built
 from test_radius import DICTIONARY, SECRET
 from test_shadowmavis import sha512
+from test_tls import TLS_REALM, TlsTestCase, wait_for
 
 PASSWORD = "Qx7mZp2Kd9LwR4tVy8NcB3hJ5gFe1sAa"
 # the password above, crypt(3) SHA-512: the configuration holds no copy of it
@@ -71,10 +72,14 @@ def scan(pid, pattern):
 class PasswordCopiesCase(DaemonTestCase):
     """Login helpers; a subclass has the configuration and the tests."""
 
-    def assert_no_copies(self, d=None, passwords=(PASSWORD, NEW_PASSWORD, WRONG_PASSWORD)):
-        """The worker erases each password when the session ends; the end of the session follows the close."""
+    def assert_no_copies(self, d=None, passwords=(PASSWORD, NEW_PASSWORD, WRONG_PASSWORD), timeout=SCAN_TIMEOUT):
+        """The worker erases each password when the session ends; the end of the session follows the close.
+
+        timeout=0: one scan, for a state that is final: after a final reply (the worker erases its own copies before it
+        sends the reply), or after the worker counts the connection no more.
+        """
         (pid,) = (d or self.daemon).workers()
-        deadline = time.monotonic() + SCAN_TIMEOUT
+        deadline = time.monotonic() + timeout
         while (found := copies(pid, *passwords)) and time.monotonic() < deadline:
             time.sleep(0.1)
         self.assertEqual(found, [])
@@ -414,6 +419,85 @@ class EchoBackend(PasswordCopiesCase):
 
     def test_remote(self):
         self.assert_login(Peer(self).module())
+
+
+class TlsRecordsCase(TlsTestCase, PasswordCopiesCase):
+    """OpenSSL decrypts each record in place in its read buffer; SSL_OP_CLEANSE_PLAINTEXT erases the plaintext after the read."""
+
+    BODY = TLS_REALM + """
+	include = "%s"
+	device certnas.tactest {
+	}
+	user alice {
+		password login = crypt %s
+		password pap = login
+	}
+	ruleset { rule { script { permit } } }
+""" % (DICTIONARY, PASSWORD_CRYPT)
+
+    def radius_pap(self, c):
+        """An Access-Accept for alice; returns the User-Password. RADIUS/1.0 over TLS and DTLS hides the password with a known secret."""
+        req = radius.Packet(radius.ACCESS_REQUEST)
+        hidden = radius.encrypt_password(PASSWORD, c.secret, req.authenticator)
+        req.attributes = [(radius.USER_NAME, b"alice"), (radius.USER_PASSWORD, hidden)]
+        self.assertEqual(c.exchange(req).code_name, "Access-Accept")
+        return hidden
+
+
+class TlsRecords(TlsRecordsCase):
+    LISTEN = {"tls": "tls = yes"}
+
+    def assert_no_copies_after_ssl_free(self, passwords):
+        """The worker counts the connection until after SSL_free() (main.c)."""
+        (pid,) = self.daemon.workers()
+        self.assertTrue(wait_for(lambda: self.daemon.users(pid) == 0, SCAN_TIMEOUT), "the worker keeps the connection")
+        self.assert_no_copies(passwords=passwords, timeout=0)
+
+    # the first scan comes with the connection open, before SSL_free(); the worker erases its own copies before the reply
+    def test_tacacs(self):
+        """RFC 9887: no obfuscation, the record has the password in clear text."""
+        with self.connect_tls() as c:
+            self.assertEqual(c.pap("alice", PASSWORD).status_name, "PASS")
+            self.assert_no_copies(passwords=(PASSWORD,), timeout=0)
+        self.assert_no_copies_after_ssl_free((PASSWORD,))
+
+    def test_radius(self):
+        with self.radius("radsec", listener="tls", tls=self.context("certnas")) as c:
+            hidden = self.radius_pap(c)
+            self.assert_no_copies(passwords=(PASSWORD, hidden), timeout=0)
+        self.assert_no_copies_after_ssl_free((PASSWORD, hidden))
+
+
+class DtlsRecords(TlsRecordsCase):
+    UDP = True
+    LISTEN = {"dtls": "protocol = UDP tls = yes aaa.protocol = radius.dtls"}
+    VERSION = "-dtls1_2"    # the s_client option
+
+    @classmethod
+    def setUpClass(cls):
+        if not tls.dtls_client_available(cls.VERSION):
+            raise unittest.SkipTest("openssl s_client has no %s or no -bind" % cls.VERSION)
+        super().setUpClass()
+
+    def test_radius_dtls(self):
+        """The session stays open: s_client ends without a close_notify. The erase follows the read of the record."""
+        sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports["dtls"]), self.ca.cert, self.certs["certnas"], timeout=10.0,
+                              version=self.VERSION)
+        with self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0) as c:
+            hidden = self.radius_pap(c)
+            self.assert_no_copies(passwords=(PASSWORD, hidden), timeout=0)
+
+
+class Dtls13Records(DtlsRecords):
+    """DTLS 1.3 (RFC 9147) has a record format of its own; OpenSSL has it from 4.1 on."""
+
+    VERSION = "-dtls1_3"
+
+    @classmethod
+    def setUpClass(cls):
+        if "dtls1.3" not in features():
+            raise unittest.SkipTest("tac_plus-ng built without DTLS 1.3 (OpenSSL 4.1 or later)")
+        super().setUpClass()
 
 
 class WipeRecordWithoutMemory(DaemonTestCase):
