@@ -444,6 +444,7 @@ void complete_realm(tac_realm *r)
 	RS(default_host->tls_peer_cert_san_validation, TRISTATE_DUNNO);
 	RS(default_host->tls_peer_cert_name_validation, TRISTATE_DUNNO);
 	RS(tls_psk_hint, NULL);
+	RS(tls_ciphers, NULL);
 	RS(tls_cipher_suites, NULL);
 	RS(tls_psk_dhe_groups, NULL);
 	RS(default_host->type6key, NULL);
@@ -799,22 +800,6 @@ static tac_realm *new_realm(char *name, tac_realm *parent)
 #if defined(WITH_SSL)
     r->tls_verify_depth = -1;
     r->tls_psk_key_exchange = S_unknown;
-    r->tls_ciphers = // TLS1_2, OpenSSL names
-	"ECDHE-ECDSA-AES256-GCM-SHA384" //
-	":ECDHE-RSA-AES256-GCM-SHA384" //
-	":ECDHE-ECDSA-AES256-SHA384" //
-	":ECDHE-RSA-AES256-SHA384" //
-	":ECDHE-ECDSA-CHACHA20-POLY1305" //
-	":ECDHE-RSA-CHACHA20-POLY1305" //
-	":ECDHE-ECDSA-AES128-GCM-SHA256" //
-	":ECDHE-RSA-AES128-GCM-SHA256" //
-	":ECDHE-ECDSA-AES128-SHA256" //
-	":ECDHE-RSA-AES128-SHA256" //
-	":ECDHE-PSK-CHACHA20-POLY1305"; // for TLS 1.2 PSK without a certificate
-    r->tls_cipher_suites = // TLS1_3
-	"TLS_AES_256_GCM_SHA384" //
-	":TLS_CHACHA20_POLY1305_SHA256" //
-	":TLS_AES_128_GCM_SHA256";
     r->tls_min_version = -1;	// by aaa.protocol of the listener, see tls_min_version() in main.c
     r->eap_verify_client = -1;
     r->eap_timeout = -1;
@@ -848,6 +833,24 @@ static tac_realm *new_realm(char *name, tac_realm *parent)
 	r->enable_user_acl = tac_acl_lookup("__internal__enable_user__", r);
 	parse_inline(r, "acl __internal__permit__ { permit }", __FILE__, __LINE__);
 	parse_inline(r, "acl __internal__deny__ { deny }", __FILE__, __LINE__);
+#ifdef WITH_SSL
+	r->tls_ciphers = // TLS1_2, OpenSSL names
+	    "ECDHE-ECDSA-AES256-GCM-SHA384" //
+	    ":ECDHE-RSA-AES256-GCM-SHA384" //
+	    ":ECDHE-ECDSA-AES256-SHA384" //
+	    ":ECDHE-RSA-AES256-SHA384" //
+	    ":ECDHE-ECDSA-CHACHA20-POLY1305" //
+	    ":ECDHE-RSA-CHACHA20-POLY1305" //
+	    ":ECDHE-ECDSA-AES128-GCM-SHA256" //
+	    ":ECDHE-RSA-AES128-GCM-SHA256" //
+	    ":ECDHE-ECDSA-AES128-SHA256" //
+	    ":ECDHE-RSA-AES128-SHA256" //
+	    ":ECDHE-PSK-CHACHA20-POLY1305"; // for TLS 1.2 PSK without a certificate
+	r->tls_cipher_suites = // TLS1_3
+	    "TLS_AES_256_GCM_SHA384" //
+	    ":TLS_CHACHA20_POLY1305_SHA256" //
+	    ":TLS_AES_128_GCM_SHA256";
+#endif
     }
 
     return r;
