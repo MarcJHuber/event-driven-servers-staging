@@ -2524,7 +2524,7 @@ static void eap_ttls_phase2_request(tac_session *session, struct eap_session *es
 		eap_ttls_phase2_fail(session, es, parsed->identifier, "out of memory storing inner Password");
 		return;
 	    }
-	    rd->type = S_eap_ttls_pap;
+	    rd->type = S_pap;
 	}
 
 	if ((rd->type == S_unknown) && (r->eap_inner_method_chap_ok == TRISTATE_YES) && chap_password && chap_challenge) {
@@ -2542,7 +2542,7 @@ static void eap_ttls_phase2_request(tac_session *session, struct eap_session *es
 		eap_ttls_phase2_fail(session, es, parsed->identifier, "out of memory storing inner CHAP data");
 		return;
 	    }
-	    rd->type = S_eap_ttls_chap;
+	    rd->type = S_chap;
 	}
 
 	if ((rd->type == S_unknown) && (r->eap_inner_method_mschap_ok == TRISTATE_YES) && ms_chap_challenge && ms_chap_response) {
@@ -2560,7 +2560,7 @@ static void eap_ttls_phase2_request(tac_session *session, struct eap_session *es
 		eap_ttls_phase2_fail(session, es, parsed->identifier, "out of memory storing inner MSCHAPv1 data");
 		return;
 	    }
-	    rd->type = S_eap_ttls_ms_chap;
+	    rd->type = S_mschap;
 	}
 
 	if ((rd->type == S_unknown) && (r->eap_inner_method_mschapv2_ok == TRISTATE_YES) && ms_chap_challenge && ms_chap2_response) {
@@ -2579,7 +2579,7 @@ static void eap_ttls_phase2_request(tac_session *session, struct eap_session *es
 		eap_ttls_phase2_fail(session, es, parsed->identifier, "out of memory storing inner MSCHAPv2 data");
 		return;
 	    }
-	    rd->type = S_eap_ttls_ms_chap;
+	    rd->type = S_mschapv2;
 	}
 
 	if (rd->type == S_unknown) {
@@ -2613,7 +2613,7 @@ static void eap_ttls_authorize_final(tac_session *session)
     es->flags &= ~EAP_F_AUTHZ_PENDING;
     if (session->mavisauth_res != S_permit) {
 	char info[80];
-	snprintf(info, sizeof(info), "inner %s authorization denied", codestring[session->radius_data->type].txt);
+	snprintf(info, sizeof(info), "inner eap-ttls %s authorization denied", codestring[session->radius_data->type].txt);
 	eap_ttls_phase2_fail(session, es, identifier, info);
 	return;
     }

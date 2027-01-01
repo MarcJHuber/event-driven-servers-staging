@@ -679,7 +679,3 @@ max-sessions		S_max_sessions
 ttls			S_ttls
 inner-identity		S_inner_identity
 eap-inner-method	S_eap_inner_method
-eap-ttls-pap		S_eap_ttls_pap
-eap-ttls-chap		S_eap_ttls_chap
-eap-ttls-ms_chap	S_eap_ttls_ms_chap
-#

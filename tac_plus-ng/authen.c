@@ -229,7 +229,7 @@ static int password_requirements_failed(tac_session *session, char *what, char *
 	    report(session, LOG_ERR, ~0, "password doesn't meet minimum requirements");
 	    report_auth(session, what, hint_weak_password, S_deny);
 	    char *msg = eval_log_format(session, session->ctx, NULL, li_password_minreq, io_now.tv_sec, NULL);
-	    if (!session->radius_data || session->radius_data->type != S_eap_ttls_pap) {
+	    if (!session->tls_data) {
 		if (session->ctx->aaa_protocol == S_tacacs_tcp || session->ctx->aaa_protocol == S_tacacs_tls)
 		    send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL, msg, 0, NULL, 0, 0);
 		else		// radius
@@ -756,11 +756,7 @@ static int refuse_rad_session(tac_session *session, char *info, enum pw_ix pw_ix
 {
     if (session->user && session->user->passwd[pw_ix] && session->user->passwd[pw_ix]->type == S_error) {
 	report_auth(session, info, hint_error, S_deny);
-	if ((session->radius_data->type != S_eap_md5) &&
-	    (session->radius_data->type != S_mab_eap) &&
-	    (session->radius_data->type != S_eap_ttls_pap) &&
-	    (session->radius_data->type != S_eap_ttls_chap) &&
-	    (session->radius_data->type != S_eap_ttls_ms_chap))
+	if (!session->tls_data)
 	    rad_send_error(session, RADIUS_V_ERROR_CAUSE_ADMINISTRATIVELY_PROHIBITED);
 	return -1;
     }
@@ -1415,7 +1411,7 @@ static void set_pwdat(tac_session *session, struct pwdat **pwdat, enum pw_ix *pw
 }
 
 static void mschap_helper(tac_session *session, enum token *res, enum hint_enum *hint, char **resp, u_char *nt_hash, int *nt_hash_set);
-static void set_mschap_attributes(tac_session *session, enum token res, int nt_hash_set, u_char nt_hash[MSCHAP_NT_HASH_LEN]);
+static void set_mschap_attributes(tac_session *session, enum token res, int nt_hash_set, u_char nt_hash[MSCHAP_NT_HASH_LEN], int eap);
 
 #ifdef WITH_SSL
 /*
@@ -1431,13 +1427,13 @@ static void set_mschap_attributes(tac_session *session, enum token res, int nt_h
 void eap_ttls_authorize(tac_session *session)
 {
     struct radius_data *rd = session->radius_data;
-    char info[codestring[session->radius_data->type].len + 16];
-    snprintf(info, codestring[rd->type].len + 16, "radius %s%s login", codestring[rd->type].txt, (session->mschap.version) == 1 ? "" : "v2");
+    char info[80];
+    snprintf(info, sizeof(info), "radius eap-ttls %s login", codestring[rd->type].txt);
 
     enum token res = S_deny;
 
     char *resp = NULL;
-    if (rd->type == S_eap_ttls_pap && password_requirements_failed(session, info, &resp))
+    if (rd->type == S_pap && password_requirements_failed(session, info, &resp))
 	goto done;
 
     if (S_deny == lookup_and_set_user(session, info))
@@ -1452,7 +1448,7 @@ void eap_ttls_authorize(tac_session *session)
 
     enum hint_enum hint = hint_nosuchuser;
 
-    if (rd->type == S_eap_ttls_pap) {
+    if (rd->type == S_pap) {
 	struct pwdat *pwdat = NULL;
 	enum pw_ix pw_ix = PW_PAP; // FIXME -- this is debatable, do_radius_login() uses PW_LOGIN here, but this breaks the curren tests
 	if (query_mavis_info_login(session, eap_ttls_authorize))
@@ -1464,7 +1460,7 @@ void eap_ttls_authorize(tac_session *session)
 	    return;
 	if (session->user)
 	    res = check_access(session, pwdat, session->password, &hint, &resp);
-    } else if (rd->type == S_eap_ttls_chap) {
+    } else if (rd->type == S_chap) {
 	if (query_mavis_info_chap(session, eap_ttls_authorize))
 	    return;
 	if (refuse_rad_session(session, info, PW_CHAP))
@@ -1472,7 +1468,7 @@ void eap_ttls_authorize(tac_session *session)
 	if (query_mavis_chap_login(session, eap_ttls_authorize, PW_CHAP))
 	    return;
 	chap_helper(session, &res, &hint, &resp);
-    } else if (rd->type == S_eap_ttls_ms_chap) {
+    } else if (rd->type == S_mschap || rd->type == S_mschapv2) {
 	if (query_mavis_info_mschap(session, eap_ttls_authorize))
 	    return;
 	if (refuse_rad_session(session, info, PW_MSCHAP))
@@ -1498,7 +1494,7 @@ void eap_ttls_authorize(tac_session *session)
     }
 
 #ifdef WITH_CRYPTO
-    set_mschap_attributes(session, res, nt_hash_set, nt_hash);
+    set_mschap_attributes(session, res, nt_hash_set, nt_hash, 1);
 #endif
 
     rad_accept_check(session, &res, &hint, &resp);
@@ -3253,10 +3249,10 @@ static void mppe_add_key(tac_session *session, u_char *masterkey, u_char attribu
     rad_add_mppe_key(session, key, 16, attribute);
 }
 
-static void set_mschap_attributes(tac_session *session, enum token res, int nt_hash_set, u_char nt_hash[MSCHAP_NT_HASH_LEN])
+static void set_mschap_attributes(tac_session *session, enum token res, int nt_hash_set, u_char nt_hash[MSCHAP_NT_HASH_LEN], int eap)
 {
     struct radius_data *rd = session->radius_data;
-    if ((rd->type == S_mschap || rd->type == S_eap_ttls_ms_chap) && session->mschap.version == 2 && res == S_permit && rd->key && nt_hash_set) {
+    if (rd->type == S_mschapv2 && res == S_permit && rd->key && nt_hash_set) {
 	size_t data_len = session->radius_data->data_len;
 	u_char *data = session->radius_data->data + data_len;
 	u_char *data_end = session->radius_data->data + sizeof(session->radius_data->data);
@@ -3270,7 +3266,6 @@ static void set_mschap_attributes(tac_session *session, enum token res, int nt_h
 	    MD4Update(&md4_ctx, nt_hash, MSCHAP_NT_HASH_LEN);
 	    MD4Final(nt_hashhash, &md4_ctx);
 	}
-
 
 	// MS-CHAP2-Success: 1 + 1 + 4 + 45 = 51
 	if ((size_t) (data_end - data) >= 51 + RADIUS_HDR_SIZE + rad_ma_reserve(session)) {
@@ -3313,6 +3308,11 @@ static void set_mschap_attributes(tac_session *session, enum token res, int nt_h
 	    data_len += 40;
 	    session->radius_data->data_len = data_len;
 	}
+
+	// don't add MS-MPPE-* attributes, these will interfere with EAP
+	if (eap)
+	    return;
+
 	// MS-MPPE-Encryption-Types: 1 + 1 + 4 + 6 = 12
 	if ((size_t) (data_end - data) >= 12 + RADIUS_HDR_SIZE + rad_ma_reserve(session)) {
 	    *data++ = RADIUS_A_VENDOR_SPECIFIC;
@@ -3466,7 +3466,7 @@ static void do_radius_login(tac_session *session)
 	    && (session->mschap.challenge_len == MSCHAPv2_CHALLENGE_LEN)
 	    && !rad_get(rd->pak_in, session->mem, RADIUS_VID_MICROSOFT, RADIUS_A_MS_CHAP2_RESPONSE, S_octets, &s,
 			&s_len) && (s_len == MSCHAP_RAD_RESPONSE_LEN)) {
-	    rd->type = S_mschap;
+	    rd->type = S_mschapv2;
 	    session->mschap.challenge_len = MSCHAPv1_CHALLENGE_LEN;
 	    session->mschap.version = 2;
 	    session->mschap.ident = s[0];
@@ -3484,7 +3484,9 @@ static void do_radius_login(tac_session *session)
     else if (rd->type == S_chap)
 	info = "radius chap login";
     else if (rd->type == S_mschap)
-	info = session->mschap.version == 1 ? "radius mschap login" : "radius mschapv2 login";
+	info = "radius mschap login";
+    else if (rd->type == S_mschapv2)
+	info = "radius mschapv2 login";
 
     if (rd->type == S_unknown) {
 	report_auth(session, info, hint, res);
@@ -3526,7 +3528,7 @@ static void do_radius_login(tac_session *session)
 	chap_helper(session, &res, &hint, &resp);
     }
 #ifdef WITH_CRYPTO
-    else if (rd->type == S_mschap) {
+    else if (rd->type == S_mschap || rd->type == S_mschapv2) {
 	if (query_mavis_info_mschap(session, do_radius_login))
 	    return;
 	if (refuse_rad_session(session, info, PW_MSCHAP))
@@ -3571,7 +3573,7 @@ static void do_radius_login(tac_session *session)
 	resp = session->user_msg.txt;
 
 #ifdef WITH_CRYPTO
-    set_mschap_attributes(session, res, nt_hash_set, nt_hash);
+    set_mschap_attributes(session, res, nt_hash_set, nt_hash, 0);
 #endif
 
     rad_accept_check(session, &res, &hint, &resp);
