@@ -122,7 +122,7 @@ ifeq ($(WITH_PCRE2),1)
 endif
 
 ifeq ($(WITH_SSL),1)
-	LIBMAVISOBJS += dtls.o
+	LIBMAVISOBJS += dtls.o tls_load.o
 	LIB_MAVIS_LIB += $(LIB_CRYPTO)
 endif
 
@@ -134,6 +134,7 @@ $(LIBMAVISOBJS): mavis.h
 ids.o libmavis_asciiftp.o libmavis_pam.o libmavis_system.o libmavis_tacauth_limit.o libmavis_tacinfo_cache.o libmavis_tee.o: ids.h
 syscred.o pammavis.o pammavis-mt.o libmavis_pam.o: syscred.h
 dtls.o: dtls.h
+tls_load.o: tls_load.h
 
 mavis_parse.o set_proctitle.o spawnd_accepted.o spawnd_conf.o spawnd_main.o spawnd_scm_spawn.o spawnd_signals.o: spawnd_headers.h
 

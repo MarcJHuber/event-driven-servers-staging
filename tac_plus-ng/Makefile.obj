@@ -43,6 +43,10 @@ endif
 
 main.o: main.c $(BASE)/misc/version.h
 
+main.o: $(BASE)/misc/tls_load.h
+
+config.o: $(BASE)/misc/tls_load.h
+
 #mysha1.o: $(BASE)/misc/mysha1.c
 
 $(OBJ): headers.h ../mavis/mavis.h protocol_tacacs.h protocol_radius.h config_radius.h $(BASE)/misc/dtls.h
