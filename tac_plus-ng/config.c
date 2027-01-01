@@ -222,6 +222,7 @@ static int psk_find_session_cb(SSL * ssl, const unsigned char *identity, size_t 
 static unsigned int psk_server_cb(SSL * ssl, const char *identity, unsigned char *psk, unsigned int max_psk_len);
 #endif
 static SSL_CTX *ssl_init(struct realm *, int dtls, int use_tls_psk);
+static void tls_settings_warnings(tac_realm *);
 static void tls_setup_error(tac_realm *, char *, ...) __attribute__((format(printf, 2, 3)));
 #endif
 
@@ -563,6 +564,7 @@ void complete_realm(tac_realm *r)
 	if (!has_key)		// a child without a certificate of its own takes the TLS setup error of its parent
 	    r->tls_failed |= rp->tls_failed;
     }
+    tls_settings_warnings(r);
     // without eap-method in this realm or a parent, EAP means EAP-TLS
     if (r->eap == TRISTATE_YES && r->eap_tls_ok == TRISTATE_DUNNO && r->eap_md5_ok == TRISTATE_DUNNO)
 	r->eap_tls_ok = TRISTATE_YES;
@@ -8848,6 +8850,42 @@ static int client_hello_cb(SSL *ssl, int *al, void *arg)
 #if !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL) && OPENSSL_VERSION_NUMBER >= 0x10101000L
 static int enable_server_record_size_limit(SSL_CTX *);
 #endif
+
+// settings that complete_realm() takes without an error, but that cannot work or have no effect
+static void tls_settings_warnings(tac_realm *r)
+{
+#if !defined(OPENSSL_NO_PSK) && !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
+    STACK_OF(SSL_CIPHER) *ciphers = r->tls_psk ? SSL_CTX_get_ciphers(r->tls_psk) : NULL;
+    int (*sec_cb)(const SSL *, const SSL_CTX *, int, int, int, void *, void *) = r->tls_psk ? SSL_CTX_get_security_callback(r->tls_psk) : NULL;
+    int psk_cipher = !r->tls_psk;
+    for (int i = 0; i < sk_SSL_CIPHER_num(ciphers) && !psk_cipher; i++) {
+	const SSL_CIPHER *c = sk_SSL_CIPHER_value(ciphers, i);
+	// DHE-PSK needs DH parameters, which the daemon does not set; the security level can refuse the others
+	psk_cipher = SSL_CIPHER_get_auth_nid(c) == NID_auth_psk && SSL_CIPHER_get_kx_nid(c) != NID_kx_dhe_psk
+	    && (!sec_cb || sec_cb(NULL, r->tls_psk, SSL_SECOP_CIPHER_SUPPORTED, SSL_CIPHER_get_bits(c, NULL), 0, (void *) c,
+				  SSL_CTX_get0_security_ex_data(r->tls_psk)));
+    }
+    if (!psk_cipher) {
+	tac_realm *from = r;	// the realm that sets the list
+	while (from->parent && from->parent->tls_ciphers == from->tls_ciphers)
+	    from = from->parent;
+	if (from == r)
+	    report_cfg_error(LOG_WARNING, ~0, "%s: realm %s: \"tls ciphers\" has no usable PSK cipher: TLS 1.2 and DTLS 1.2 PSK cannot work",
+			     common_data.conffile, r->name.txt);
+	else
+	    report_cfg_error(LOG_WARNING, ~0,
+			     "%s: realm %s: \"tls ciphers\" (inherited from realm %s) has no usable PSK cipher: TLS 1.2 and DTLS 1.2 PSK cannot work",
+			     common_data.conffile, r->name.txt, from->name.txt);
+    }
+#endif
+    if (r->parent && r->tls && r->tls == r->parent->tls && r->tls_verify_depth != r->parent->tls_verify_depth) {
+	tac_realm *owner = r->parent;	// the realm that made the contexts
+	while (owner->parent && owner->parent->tls == owner->tls)
+	    owner = owner->parent;
+	report_cfg_error(LOG_WARNING, ~0, "%s: realm %s: \"tls verify-depth\" has no effect: the realm uses the TLS contexts of realm %s",
+			 common_data.conffile, r->name.txt, owner->name.txt);
+    }
+}
 
 static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 {

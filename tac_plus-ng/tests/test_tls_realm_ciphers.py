@@ -1,4 +1,4 @@
-"""The realm inheritance of "tls ciphers" and "tls cipher-suites" (upstream PR 815).
+"""The realm inheritance of "tls ciphers" and "tls cipher-suites" (upstream PR 815), and the start-up warnings about them.
 
 PARENT_* and OTHER_* are parts of the built-in lists, so both work with the
 test certificates. TLS 1.2 goes through RADIUS over TLS (TACACS+ over TLS
@@ -11,14 +11,15 @@ import tempfile
 import unittest
 from unittest import mock
 
-from tactest import LINUX, radius, tls
+from tactest import LINUX, features, radius, tls
 from tactest.daemon import parse_only, sanitizers
 from test_eap import EAP_CHILD_REALM_POLICY, EapTlsPeer, EapTlsTestCase
-from test_tls import DEVICES, RADIUS_DEVICES, RADSEC, TLS_REALM, TlsTestCase, parse_realm
+from test_tls import DEVICES, PSK_KEY, RADIUS_DEVICES, RADSEC, TLS_REALM, TlsTestCase, parse_realm
 
 PARENT_CIPHER, OTHER_CIPHER = "ECDHE-ECDSA-AES128-GCM-SHA256", "ECDHE-ECDSA-AES256-GCM-SHA384"
 PARENT_SUITE, OTHER_SUITE = "TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384"
 REALMS = ("child", "grandchild", "own")
+DEBUG_NET = 1 << 14     # the messages of the start go to syslog, and with a debug mask also to stderr
 
 
 def lists(cipher, suite=None, indent="\t"):
@@ -194,3 +195,109 @@ class SecondCipherLine(unittest.TestCase):
         for k, v in first.items():
             with self.subTest(directive=k):
                 self.assertNotRegex(out, r"Direct leak of %d byte\(s\) in 1 object\(s\) allocated from:\n.* in strdup " % (len(v) + 1))
+
+
+NO_PSK_CIPHER = ' has no usable PSK cipher: TLS 1.2 and DTLS 1.2 PSK cannot work'
+PSK_REALM = '\ttls psk = yes\n\tdevice psknas {\n\t\ttls psk id = psknas\n\t\ttls psk key = hex %s\n\t}\n' % PSK_KEY
+# a child realm has the devices of its own only: the listener needs a device for the client address
+PSK_CHILD = PSK_REALM + '\tdevice loopback {\n\t\taddress = 127.0.0.0/8\n\t}\n'
+NO_DEPTH = '"tls verify-depth" has no effect: the realm uses the TLS contexts of realm '
+
+
+class TlsStartWarnings(TlsTestCase):
+    """complete_realm() warns about TLS settings that cannot work or have no effect; a normal configuration gives no warning."""
+
+    BODY = None
+    CLIENTS = {"certnas": "/CN=certnas.tactest"}
+
+    def parse(self, body):
+        code, out = parse_realm(self.ca, body)
+        self.assertEqual(code, 0, out[-800:])
+        return out
+
+    def log(self, d):
+        with d.connect() as c:  # a worker that answers has completed the realms
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        with open(d.stderr_path) as f:
+            return f.read()
+
+    def psk12(self, d, listener):
+        sock = tls.SClientSocket((d.address, d.ports[listener]), ["-tls1_2", "-psk_identity", "psknas", "-psk", PSK_KEY],
+                                 timeout=10.0)
+        try:
+            return self.radius("radsec", daemon=d, listener=listener, sock=sock, tcp=True, timeout=10.0).access_request(
+                "alice", "alicepw").code_name == "Access-Accept"
+        except (ConnectionError, TimeoutError, radius.ProtocolError):
+            return False
+
+    @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+    def test_inherited_list_without_psk_cipher(self):
+        """The list of the default realm has no PSK cipher, so the TLS 1.2 PSK handshake with the child fails."""
+        d = self.start_daemon(TLS_REALM % self.paths + lists(PARENT_CIPHER) + DEVICES + RADSEC
+                              + "\trealm pskchild {\n" + PSK_CHILD + "\t}\n", debug=DEBUG_NET,
+                              listen={"tls": "tls = yes", "psk": "tls = yes tls psk = yes aaa.protocol = radius.tls realm = pskchild"})
+        self.assertFalse(self.psk12(d, "psk"))
+        self.assertIn('realm pskchild: "tls ciphers" (inherited from realm default)' + NO_PSK_CIPHER, self.log(d))
+        self.assertIn("no shared cipher", self.log(d))
+        # the same configuration with a PSK cipher in the list: the handshake works, no warning
+        d = self.start_daemon(TLS_REALM % self.paths + lists(PARENT_CIPHER + ":ECDHE-PSK-CHACHA20-POLY1305") + DEVICES + RADSEC
+                              + "\trealm pskchild {\n" + PSK_CHILD + "\t}\n", debug=DEBUG_NET,
+                              listen={"tls": "tls = yes", "psk": "tls = yes tls psk = yes aaa.protocol = radius.tls realm = pskchild"})
+        self.assertTrue(self.psk12(d, "psk"))
+        self.assertNotIn(NO_PSK_CIPHER, self.log(d))
+
+    @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+    def test_psk_cipher_lists(self):
+        psk_cipher = lists(PARENT_CIPHER + ":ECDHE-PSK-CHACHA20-POLY1305")
+        for body, warning in ((lists(PARENT_CIPHER) + PSK_REALM, 'realm default: "tls ciphers"' + NO_PSK_CIPHER),
+                              (lists(PARENT_CIPHER) + "\trealm child {\n" + PSK_REALM + "\t}\n",
+                               'realm child: "tls ciphers" (inherited from realm default)' + NO_PSK_CIPHER),
+                              (PSK_REALM, None), (psk_cipher + PSK_REALM, None), (psk_cipher + "\trealm child {\n" + PSK_REALM + "\t}\n", None),
+                              (lists(PARENT_CIPHER) + "\trealm child {\n" + psk_cipher + PSK_REALM + "\t}\n", None),
+                              (lists(PARENT_CIPHER), None),
+                              # PSK ciphers that cannot work: no DH parameters, above the security level
+                              (lists("DHE-PSK-AES256-GCM-SHA384") + PSK_REALM, 'realm default: "tls ciphers"' + NO_PSK_CIPHER),
+                              (lists("PSK-AES256-GCM-SHA384:@SECLEVEL=3") + PSK_REALM, 'realm default: "tls ciphers"' + NO_PSK_CIPHER),
+                              (lists("PSK-AES256-GCM-SHA384") + PSK_REALM, None)):
+            with self.subTest(body=body):
+                out = self.parse(body)
+                if warning:
+                    self.assertIn(warning, out)
+                else:
+                    self.assertNotIn(NO_PSK_CIPHER, out)
+
+    def test_verify_depth_of_a_realm_without_contexts_of_its_own(self):
+        """child uses the contexts of its parent, which accept an intermediate CA; lists has contexts of its own."""
+        sub = self.ca.issue("depth-sub", "/O=tactest/CN=tactest depth sub", ca=True)
+        crt, key = self.ca.issue("depth-leaf", "/CN=certnas.tactest", issuer=sub)
+        chain = self.ca.path("depth-leaf-chain.crt")
+        with open(chain, "w") as f:
+            f.write(open(crt).read() + open(sub[0]).read())
+        d = self.start_daemon(TLS_REALM % self.paths + DEVICES + RADSEC + "\trealm child {\n\t\ttls verify-depth = 0\n\t}\n"
+                              + "\trealm lists {\n" + lists(OTHER_CIPHER, indent="\t\t") + "\t\ttls verify-depth = 0\n\t}\n",
+                              debug=DEBUG_NET, listen={"child": "tls = yes realm = child", "lists": "tls = yes realm = lists"})
+
+        def connect(listener):
+            return self.connect(daemon=d, listener=listener, tls=self.ca.context((chain, key)), server_hostname="localhost",
+                                timeout=10.0)
+        self.assertTrue(connect("child").pap("alice", "alicepw").ok)
+        self.assertRefused(lambda: connect("lists"))   # contexts of its own: the depth applies
+        log = self.log(d)
+        self.assertIn("realm child: " + NO_DEPTH + "default", log)
+        self.assertNotIn("realm lists: " + NO_DEPTH, log)
+
+    def test_verify_depth(self):
+        tls_realm = TLS_REALM % self.paths
+        for body, warning in (
+                (tls_realm + "\trealm mid {\n\t\trealm child {\n\t\t\ttls verify-depth = 0\n\t\t}\n\t}\n", "realm child: " + NO_DEPTH + "default"),
+                (tls_realm + "\ttls verify-depth = 0\n\trealm child {\n\t}\n", None),
+                (tls_realm + "\trealm child {\n" + tls_realm + "\t\ttls verify-depth = 0\n\t}\n", None),
+                (tls_realm + '\trealm child {\n\t\ttls ca-file = "%s"\n\t\ttls verify-depth = 0\n\t}\n' % self.ca.cert, None),
+                (tls_realm + "\trealm child {\n" + lists(OTHER_CIPHER, indent="\t\t") + "\t\ttls verify-depth = 0\n\t}\n", None),
+                ("\trealm child {\n\t\ttls verify-depth = 0\n\t}\n", None)):
+            with self.subTest(body=body):
+                out = self.parse(body)
+                if warning:
+                    self.assertIn(warning, out)
+                else:
+                    self.assertNotIn(NO_DEPTH, out)
