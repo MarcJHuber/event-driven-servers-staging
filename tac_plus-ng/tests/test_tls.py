@@ -63,7 +63,7 @@ from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, cpu_seconds, f
 from tactest.daemon import (alive, binary, candidate_ports, complete_lines, exiting, forked, free_udp_port, parse_only,
                             proc_stat, process_title, sigstop, spawnd_queue, udp_sockets, unix_diag_missing)
 from tactest.failing_alloc import FailingAlloc, cannot_fail_alloc
-from test_eap import CRL_PL_MODULE, CrlPerlModuleBasedir, chain_file, crl_perl_missing, revoke
+from test_eap import CRL_PL_MODULE, CrlPerlModuleBasedir, chain_file, crl_names, crl_perl_missing, revoke
 from test_process import DoneMessagesWaitForSpawnd, resume
 
 TACTEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest")
@@ -6626,6 +6626,62 @@ class CrlDirEmptyName(TlsTestCase):
         d = self.start()
         self.assertEqual(self.device_and_transport(self.connect_with(d, self.empty_subject)),
                          {"tactest-device": "certnas", "tactest-transport": "tls"})
+
+
+class CrlDirLookupError(TlsTestCase):
+    """tls crl-dir: only a missing <crl-dir>/<AKI>/<serial> file means "not listed".
+
+    Another error of the lookup (no search access, a path component that is
+    not a directory) refuses the certificate, and the daemon logs the file
+    name and the error.
+    """
+
+    LISTEN = {"tls": "tls = yes"}
+    BODY = None
+    REFUSED = "crl-dir lookup failed"
+
+    def start(self):
+        d = self.start_daemon(TLS_REALM % self.paths + '\ttls crl-dir = "$tmp/crl"\n' + POLICY,
+                              listen=self.LISTEN, debug=1 << 14)   # the refusal to stderr
+        aki, serial = crl_names(self.certs["certnas"])
+        os.makedirs(os.path.join(d.tmp, "crl"))
+        return d, os.path.join(d.tmp, "crl", aki), serial
+
+    def stderr(self, d):
+        with open(d.stderr_path, errors="replace") as f:
+            return f.read()
+
+    def assertLookupErrorRefused(self, d, crlfile, error):
+        self.assertRefused(lambda: self.connect_tls(daemon=d))
+        text = self.stderr(d)
+        self.assertIn("rejected (%s)" % self.REFUSED, text)
+        self.assertIn("%s: %s" % (crlfile, os.strerror(error)), text)
+
+    @unittest.skipIf(os.geteuid() == 0, "root has search access to a directory with mode 0")
+    def test_aki_directory_without_search_access_is_refused(self):
+        d, akidir, serial = self.start()
+        os.mkdir(akidir, 0)
+        self.addCleanup(os.chmod, akidir, 0o755)
+        self.assertLookupErrorRefused(d, os.path.join(akidir, serial), errno.EACCES)
+
+    def test_aki_path_that_is_a_file_is_refused(self):
+        d, akidir, serial = self.start()
+        open(akidir, "w").close()
+        self.assertLookupErrorRefused(d, os.path.join(akidir, serial), errno.ENOTDIR)
+
+    def test_listed_file_is_refused(self):
+        d, akidir, serial = self.start()
+        os.mkdir(akidir)
+        open(os.path.join(akidir, serial), "w").close()
+        self.assertRefused(lambda: self.connect_tls(daemon=d))
+        self.assertIn("rejected (peer cert revoked)", self.stderr(d))
+
+    def test_missing_file_passes(self):
+        d, akidir, _ = self.start()
+        os.mkdir(akidir)
+        self.assertEqual(self.device_and_transport(self.connect_tls(daemon=d)),
+                         {"tactest-device": "certnas", "tactest-transport": "tls"})
+        self.assertNotIn(self.REFUSED, self.stderr(d))
 
 
 def _hkdf_expand_label(secret, label, context, length=32):

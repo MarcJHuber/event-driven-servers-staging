@@ -6821,12 +6821,18 @@ def crl_perl_missing():
     return None
 
 
-def revoke(case, cert):
-    """Mark cert as revoked: an empty file <basedir>/<AKI>/<serial>, as "mavis_tacplus-ng_crl.pl --update" makes it."""
+def crl_names(cert):
+    """(AKI, serial) of cert in lower-case hex: the names of its <basedir>/<AKI>/<serial> file."""
     out = subprocess.run(["openssl", "x509", "-in", cert[0], "-noout", "-serial", "-ext", "authorityKeyIdentifier"],
                          capture_output=True, text=True, check=True).stdout
     serial = re.search(r"^serial=([0-9A-F]+)$", out, re.M).group(1).lower()
     aki = re.search(r"^\s+(?:keyid:)?([0-9A-F:]+)$", out, re.M).group(1).replace(":", "").lower()
+    return aki, serial
+
+
+def revoke(case, cert):
+    """Mark cert as revoked: an empty file <basedir>/<AKI>/<serial>, as "mavis_tacplus-ng_crl.pl --update" makes it."""
+    aki, serial = crl_names(cert)
     os.makedirs(os.path.join(case.daemon.tmp, "crl", aki), exist_ok=True)
     open(os.path.join(case.daemon.tmp, "crl", aki, serial), "w").close()
 
