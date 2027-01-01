@@ -222,6 +222,7 @@ static int psk_find_session_cb(SSL * ssl, const unsigned char *identity, size_t 
 static unsigned int psk_server_cb(SSL * ssl, const char *identity, unsigned char *psk, unsigned int max_psk_len);
 #endif
 static SSL_CTX *ssl_init(struct realm *, int dtls, int use_tls_psk);
+static void tls_settings_warnings(tac_realm *);
 static void tls_setup_error(tac_realm *, char *, ...) __attribute__((format(printf, 2, 3)));
 #endif
 
@@ -522,7 +523,10 @@ void complete_realm(tac_realm *r)
     }
     // a "tls ca-file" of its own: contexts of its own, with the certificate of the parent
     int own_ca = !has_key && !r->tls_failed && r->tls_cafile && rp && rp->tls && rp->dtls;
-    if ((has_key || own_ca) && !r->tls) {	// the DTLS context only after the TLS context, so an error is logged once
+    // cipher lists of its own: the same, with the CAs of the parent
+    int own_lists = !has_key && !r->tls_failed && rp && rp->tls && rp->dtls
+	&& (r->tls_ciphers != rp->tls_ciphers || r->tls_cipher_suites != rp->tls_cipher_suites);
+    if ((has_key || own_ca || own_lists) && !r->tls) {	// the DTLS context only after the TLS context, so an error is logged once
 	r->tls = ssl_init(r, 0, 0);
 	r->dtls = r->tls ? ssl_init(r, 1, 0) : NULL;
 	if (!r->dtls) {
@@ -560,6 +564,7 @@ void complete_realm(tac_realm *r)
 	if (!has_key)		// a child without a certificate of its own takes the TLS setup error of its parent
 	    r->tls_failed |= rp->tls_failed;
     }
+    tls_settings_warnings(r);
     // without eap-method in this realm or a parent, EAP means EAP-TLS
     if (r->eap == TRISTATE_YES && r->eap_tls_ok == TRISTATE_DUNNO && r->eap_md5_ok == TRISTATE_DUNNO)
 	r->eap_tls_ok = TRISTATE_YES;
@@ -821,7 +826,7 @@ static tac_realm *new_realm(char *name, tac_realm *parent)
 	parse_inline(r, "acl __internal__permit__ { permit }", __FILE__, __LINE__);
 	parse_inline(r, "acl __internal__deny__ { deny }", __FILE__, __LINE__);
 #ifdef WITH_SSL
-	r->tls_ciphers = // TLS1_2, OpenSSL names
+	r->tls_ciphers = strdup(	// TLS1_2, OpenSSL names; strdup(): the parser frees the value that it replaces
 	    "ECDHE-ECDSA-AES256-GCM-SHA384" //
 	    ":ECDHE-RSA-AES256-GCM-SHA384" //
 	    ":ECDHE-ECDSA-AES256-SHA384" //
@@ -832,11 +837,11 @@ static tac_realm *new_realm(char *name, tac_realm *parent)
 	    ":ECDHE-RSA-AES128-GCM-SHA256" //
 	    ":ECDHE-ECDSA-AES128-SHA256" //
 	    ":ECDHE-RSA-AES128-SHA256" //
-	    ":ECDHE-PSK-CHACHA20-POLY1305"; // for TLS 1.2 PSK without a certificate
-	r->tls_cipher_suites = // TLS1_3
+	    ":ECDHE-PSK-CHACHA20-POLY1305"); // for TLS 1.2 PSK without a certificate
+	r->tls_cipher_suites = strdup(	// TLS1_3
 	    "TLS_AES_256_GCM_SHA384" //
 	    ":TLS_CHACHA20_POLY1305_SHA256" //
-	    ":TLS_AES_128_GCM_SHA256";
+	    ":TLS_AES_128_GCM_SHA256");
 #endif
     }
 
@@ -2899,12 +2904,14 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    case S_ciphers:
 		sym_get(sym);
 		parse(sym, S_equal);
+		free(r->tls_ciphers);
 		r->tls_ciphers = strdup(sym->buf);
 		sym_get(sym);
 		continue;
 	    case S_cipher_suites:
 		sym_get(sym);
 		parse(sym, S_equal);
+		free(r->tls_cipher_suites);
 		r->tls_cipher_suites = strdup(sym->buf);
 		sym_get(sym);
 		continue;
@@ -8769,6 +8776,14 @@ static int alpn_missing(struct context *ctx, int *al)
 
 #endif
 
+// the SSL_CTX for realm r after SNI selected it, NULL for a realm with a TLS setup error
+static SSL_CTX *sni_ssl_ctx(tac_realm *r, int udp)
+{
+    while (r && !r->tls && !r->tls_failed)	// a realm with a TLS setup error refuses TLS
+	r = r->parent;
+    return r ? (udp ? r->dtls : r->tls) : NULL;	// the DTLS SSL_CTX has the cookie callbacks
+}
+
 static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 {
     struct context *ctx = SSL_get_app_data(ssl);
@@ -8784,9 +8799,7 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 	*al = SSL_AD_PROTOCOL_VERSION;
 	return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
-    while (r && !r->tls && !r->tls_failed)	// a realm with a TLS setup error refuses TLS
-	r = r->parent;
-    SSL_CTX *sni_ctx = r ? (ctx->udp ? r->dtls : r->tls) : NULL;	// the DTLS SSL_CTX has the cookie callbacks
+    SSL_CTX *sni_ctx = sni_ssl_ctx(r, ctx->udp);
     if (!sni_ctx || !SSL_set_SSL_CTX(ssl, sni_ctx))
 	goto fatal;
 
@@ -8811,7 +8824,7 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 }
 
 #if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
-// OpenSSL selects the version before sni_cb(), so select the SNI realm and apply its minimum here.
+// OpenSSL selects the version and the TLS 1.3 cipher suite before sni_cb(), so select the SNI realm, its SSL_CTX and its minimum here.
 static int client_hello_cb(SSL *ssl, int *al, void *arg)
 {
     struct context *ctx = SSL_get_app_data(ssl);
@@ -8822,7 +8835,7 @@ static int client_hello_cb(SSL *ssl, int *al, void *arg)
 	SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &ext, &ext_len) ? BISTATE_YES : BISTATE_NO;
     if (!arg)
 	return alpn_missing(ctx, al) ? SSL_CLIENT_HELLO_ERROR : SSL_CLIENT_HELLO_SUCCESS;
-    if (ctx->udp || !SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &ext, &ext_len))
+    if (!SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &ext, &ext_len))
 	return SSL_CLIENT_HELLO_SUCCESS;
     // RFC 6066 section 3: one host_name entry, as OpenSSL accepts it. sni_cb() refuses the others.
     if (ext_len < 5 || ((size_t) ext[0] << 8 | ext[1]) != ext_len - 2 || ext[2] != TLSEXT_NAMETYPE_host_name
@@ -8832,6 +8845,14 @@ static int client_hello_cb(SSL *ssl, int *al, void *arg)
     if (!r)
 	return SSL_CLIENT_HELLO_SUCCESS;
     ctx->realm = r;		// a refused version is logged in this realm
+    // the TLS 1.3 suite must come from the SSL_CTX that sni_cb() sets: after a HelloRetryRequest, OpenSSL checks it against that one
+    SSL_CTX *sni_ctx = sni_ssl_ctx(r, ctx->udp);
+    if (sni_ctx && !SSL_set_SSL_CTX(ssl, sni_ctx)) {
+	*al = SSL_AD_INTERNAL_ERROR;
+	return SSL_CLIENT_HELLO_ERROR;
+    }
+    if (ctx->udp)		// DTLS: the versions of the listener apply
+	return SSL_CLIENT_HELLO_SUCCESS;
     if (!SSL_set_min_proto_version(ssl, tls_lowest_version(ctx, r))) {
 	*al = SSL_AD_INTERNAL_ERROR;
 	return SSL_CLIENT_HELLO_ERROR;
@@ -8843,6 +8864,43 @@ static int client_hello_cb(SSL *ssl, int *al, void *arg)
 #if !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL) && OPENSSL_VERSION_NUMBER >= 0x10101000L
 static int enable_server_record_size_limit(SSL_CTX *);
 #endif
+
+// settings that complete_realm() takes without an error, but that cannot work or have no effect
+static void tls_settings_warnings(tac_realm *r)
+{
+#if !defined(OPENSSL_NO_PSK) && !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
+    STACK_OF(SSL_CIPHER) *ciphers = r->tls_psk ? SSL_CTX_get_ciphers(r->tls_psk) : NULL;
+    int (*sec_cb)(const SSL *, const SSL_CTX *, int, int, int, void *, void *) = r->tls_psk ? SSL_CTX_get_security_callback(r->tls_psk) : NULL;
+    int psk_cipher = !r->tls_psk;
+    for (int i = 0; i < sk_SSL_CIPHER_num(ciphers) && !psk_cipher; i++) {
+	const SSL_CIPHER *c = sk_SSL_CIPHER_value(ciphers, i);
+	// DHE-PSK needs DH parameters, which the daemon does not set; the security level can refuse the others
+	psk_cipher = SSL_CIPHER_get_auth_nid(c) == NID_auth_psk && SSL_CIPHER_get_kx_nid(c) != NID_kx_dhe_psk
+	    && (!sec_cb || sec_cb(NULL, r->tls_psk, SSL_SECOP_CIPHER_SUPPORTED, SSL_CIPHER_get_bits(c, NULL), 0, (void *) c,
+				  SSL_CTX_get0_security_ex_data(r->tls_psk)));
+    }
+    if (!psk_cipher) {
+	tac_realm *from = r;	// the realm that sets the list
+	while (from->parent && from->parent->tls_ciphers == from->tls_ciphers)
+	    from = from->parent;
+	if (from == r)
+	    report_cfg_error(LOG_WARNING, ~0, "%s: realm %s: \"tls ciphers\" has no usable PSK cipher: TLS 1.2 and DTLS 1.2 PSK cannot work",
+			     common_data.conffile, r->name.txt);
+	else
+	    report_cfg_error(LOG_WARNING, ~0,
+			     "%s: realm %s: \"tls ciphers\" (inherited from realm %s) has no usable PSK cipher: TLS 1.2 and DTLS 1.2 PSK cannot work",
+			     common_data.conffile, r->name.txt, from->name.txt);
+    }
+#endif
+    if (r->parent && r->tls && r->tls == r->parent->tls) {
+	tac_realm *owner = r->parent;	// the realm that made the contexts
+	while (owner->parent && owner->parent->tls == owner->tls)
+	    owner = owner->parent;
+	if (r->tls_verify_depth != owner->tls_verify_depth)	// ssl_init() applied the depth of owner
+	    report_cfg_error(LOG_WARNING, ~0, "%s: realm %s: \"tls verify-depth\" has no effect: the realm uses the TLS contexts of realm %s",
+			     common_data.conffile, r->name.txt, owner->name.txt);
+    }
+}
 
 static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 {
@@ -8906,6 +8964,8 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		kr = kr->parent;
 	    from.ctx = dtls ? kr->dtls : kr->tls;
 	    from.name = kr->name.txt;
+	    from.ca_ctx = dtls ? r->parent->dtls : r->parent->tls;
+	    from.ca_name = r->parent->name.txt;
 	    fromp = &from;
 	}
 #if OPENSSL_VERSION_NUMBER >= 0x30000000

@@ -2518,7 +2518,7 @@ mavis user filter = __internal__username_acl__ </screen>
             </para>
             <para>Specifies the public part of a TLS server certificate chain in PEM format.</para>
             <para>If you're using a PKCS#11 provider this is where you place the cert chain url (needs to start with <literal>pkcs11:</literal></para>
-            <para>Set it in the same realm as <literal>tls cert-file</literal>. A realm without a certificate uses the TLS context of its parent. A <literal>tls cert-chain</literal> in a realm without a certificate is a configuration error: <literal>-P</literal> reports it, and the running daemon has no certificate TLS for that realm.</para>
+            <para>Set it in the same realm as <literal>tls cert-file</literal>. A realm without a certificate uses the TLS context of its parent, or contexts of its own with the certificate of the parent (see <literal>tls ca-file</literal> and <literal>tls ciphers</literal>). A <literal>tls cert-chain</literal> in a realm without a certificate is a configuration error: <literal>-P</literal> reports it, and the running daemon has no certificate TLS for that realm.</para>
           </listitem>
           <listitem>
             <para>
@@ -2546,6 +2546,7 @@ mavis user filter = __internal__username_acl__ </screen>
               <emphasis>depth</emphasis>
             </para>
             <para>Sets TLS verification depth.</para>
+            <para>A realm that uses the TLS contexts of its parent (see <literal>tls ciphers</literal>) cannot apply a <literal>tls verify-depth</literal> of its own. The contexts have the depth of the realm that made them. If the depth of such a realm is a different value, the daemon logs a warning at start, and <literal>-P</literal> prints it, for example <literal>realm lab: "tls verify-depth" has no effect: the realm uses the TLS contexts of realm default</literal>.</para>
           </listitem>
           <listitem>
             <para>
@@ -2555,7 +2556,7 @@ mavis user filter = __internal__username_acl__ </screen>
             <para>Specifies a file with the CAs to use for client verification.</para>
             <para>Each CA in this file is a trust anchor, also an intermediate CA: the daemon accepts a client certificate chain that ends at any of these CAs (<literal>X509_V_FLAG_PARTIAL_CHAIN</literal>). The daemon does not need the root CA above an intermediate CA. To accept only the chains that end at one CA, put only that CA in the file. If the file also holds the root CA, the daemon accepts each certificate that chains to that root, also from other intermediate CAs. To accept only the certificates that this CA signed itself, also set <literal>tls verify-depth = 0</literal>.</para>
             <para>If you're using a PKCS#11 provider this is where you place the CA url (needs to start with <literal>pkcs11:</literal></para>
-            <para>A realm without a certificate of its own uses the TLS context of its parent. If such a realm has a <literal>tls ca-file</literal> of its own, it gets TLS contexts of its own: they have the certificate, the key and the chain of the parent, and the CAs of this file. The other TLS settings of these contexts come from the realm, as for a realm with a certificate of its own. For example, <literal>tls ciphers</literal> has the default value if the realm does not set it.</para>
+            <para>A realm without a certificate of its own uses the TLS context of its parent. If such a realm has a <literal>tls ca-file</literal> of its own, it gets TLS contexts of its own: they have the certificate, the key and the chain of the parent, and the CAs of this file. The other TLS settings of these contexts come from the realm, as for a realm with a certificate of its own. For example, a realm that does not set <literal>tls ciphers</literal> takes the list of its parent.</para>
           </listitem>
           <listitem>
             <para>
@@ -2611,9 +2612,22 @@ mavis user filter = __internal__username_acl__ </screen>
           </listitem>
           <listitem>
             <para>
+              <literal>tls ciphers = </literal>
+              <emphasis>string</emphasis>
+            </para>
+            <para>Sets the ciphers of TLS 1.2 and DTLS 1.2, as an OpenSSL cipher list (see <literal>openssl ciphers</literal>). TLS 1.3 uses <literal>tls cipher-suites</literal>. The list can set <literal>@SECLEVEL</literal>. Without it, the security level is 2. The default realm has this default list: <literal>ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-SHA384:ECDHE-RSA-AES256-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-SHA256:ECDHE-RSA-AES128-SHA256:ECDHE-PSK-CHACHA20-POLY1305</literal>. A realm that does not set <literal>tls ciphers</literal> takes the list of its parent. The TLS contexts of the realm and its EAP-TLS context use this list. A list that OpenSSL refuses is a TLS setup error of the realm.</para>
+            <para>A realm without a certificate of its own and without a <literal>tls ca-file</literal> of its own uses the TLS contexts of its parent. If such a realm sets <literal>tls ciphers</literal> or <literal>tls cipher-suites</literal>, it gets TLS contexts of its own. They have the certificate, the key and the chain of the parent, the CAs of the parent, and the lists of the realm. The other TLS settings of these contexts come from the realm, as for a realm with a certificate of its own.</para>
+            <para>This changes the behavior. In older versions, a realm that did not set a list had the default list, not the list of its parent. A realm with only lists of its own (no certificate and no <literal>tls ca-file</literal>) used the TLS contexts of its parent, so its lists had no effect.</para>
+            <para>TLS 1.2 PSK and DTLS 1.2 PSK need a PSK cipher in this list, for example <literal>ECDHE-PSK-CHACHA20-POLY1305</literal> of the default list. Thus a list of the parent without a PSK cipher stops TLS 1.2 PSK in a child realm that does not set its own list. The daemon sets no DH parameters, so a <literal>DHE-PSK</literal> cipher cannot work. The security level can also refuse a PSK cipher, for example level 3 refuses the PSK ciphers without forward secrecy. If the list of a realm with <literal>tls psk = yes</literal> has no PSK cipher that can work, the daemon logs a warning at start, and <literal>-P</literal> prints it, for example <literal>realm lab: "tls ciphers" (inherited from realm default) has no usable PSK cipher: TLS 1.2 and DTLS 1.2 PSK cannot work</literal>. TLS 1.3 PSK does not use this list.</para>
+          </listitem>
+          <listitem>
+            <para>
               <literal>tls cipher-suites = </literal>
               <emphasis>string</emphasis>
             </para>
+            <para>Sets the cipher suites of TLS 1.3 and DTLS 1.3, as an OpenSSL list of TLS 1.3 cipher suites. The default realm has this default list: <literal>TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256</literal>. A realm that does not set <literal>tls cipher-suites</literal> takes the list of its parent. A realm with a list of its own gets TLS contexts of its own, as for <literal>tls ciphers</literal>. The EAP-TLS context does not use this list, because EAP-TLS uses only TLS 1.2.</para>
+          </listitem>
+          <listitem>
             <para>
               <literal>tls key-exchange = </literal>
               <emphasis>string</emphasis>

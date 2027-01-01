@@ -1540,7 +1540,7 @@ class HarnessScans(unittest.TestCase):
                 ("tac_plus-ng version x/PCRE2/ARES 1.27.0/OpenSSL 3.0.13/CRYPTO",
                  {"pcre2", "openssl", "openssl3", "dtls-cookie", "ares", "crypto"}),
                 ("tac_plus-ng version x/PCRE2/LibreSSL 3.3.6/CRYPTO", {"pcre2", "openssl", "dtls-cookie", "libressl", "crypto"}),
-                ("tac_plus-ng version x/PCRE2/OpenSSL 1.1.1 (compatible; BoringSSL)/CRYPTO", {"pcre2", "openssl", "crypto"}),
+                ("tac_plus-ng version x/PCRE2/OpenSSL 1.1.1 (compatible; BoringSSL)/CRYPTO", {"pcre2", "openssl", "boringssl", "crypto"}),
                 ("tac_plus-ng version x", set())):
             with self.subTest(out=out):
                 self.assertEqual(features_from_output(out), expected)
