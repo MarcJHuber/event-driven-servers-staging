@@ -418,65 +418,251 @@ TERM_FILE = "import os, signal, sys, time; signal.signal(signal.SIGTERM, lambda 
     "os._exit(0))); open(sys.argv[1] + '.ready', 'w').close(); time.sleep(60)"
 
 
+# the scenarios of RetiredList in a process with one thread: the child of io_child_fork() runs Python code until its
+# exec, and that code waits for the GIL without end when another thread of the forking process asked for it
+# argv: libmavis.so, a directory, the scenario ("ended", "release", else "end"), TERM_FILE; exit 0: passed, else the
+# failure
+RETIRED_LIST = r"""
+import ctypes, os, signal, sys, time
+lib = ctypes.PyDLL(sys.argv[1])
+lib.io_child_fork.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+lib.mavis_child_retire.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+lib.mavis_child_retired_end.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+work, scenario, term_file = sys.argv[2:5]
+retired = ctypes.c_void_p()
+
+# struct mavis_retired of mavis/libmavis.c
+class Retired(ctypes.Structure):
+    _fields_ = [("next", ctypes.c_void_p), ("child", ctypes.c_void_p)]
+
+# the handles in the retired list, from its head
+def entries():
+    out, r = [], retired.value
+    while r:
+        out.append(Retired.from_address(r).child)
+        r = Retired.from_address(r).next
+    return out
+
+def expect(handles, failure):
+    if entries() != [h.value for h in handles]:
+        sys.exit("%s: %s, expected %s" % (failure, entries(), [h.value for h in handles]))
+
+def state(pid):
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return f.read().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+def wait_for(cond, failure):
+    deadline = time.monotonic() + 10
+    while not cond():
+        if time.monotonic() > deadline:
+            sys.exit(failure())
+        time.sleep(0.02)
+
+libc = ctypes.CDLL(None)
+pids = []
+
+# a child of io_child_fork() that runs TERM_FILE: (pid, handle, the file that SIGTERM creates)
+def start(name):
+    path = os.path.join(work, name)
+    handle = ctypes.c_void_p()
+    parent = os.getpid()
+    pid = lib.io_child_fork(ctypes.byref(handle))
+    if pid == 0:
+        try:
+            # PR_SET_PDEATHSIG: SIGKILL when the helper ends, also at an abrupt end or at the kill of the test
+            if libc.prctl(1, signal.SIGKILL) == 0 and os.getppid() == parent:
+                os.execv(sys.executable, [sys.executable, "-I", "-c", term_file, path])
+        finally:
+            os._exit(127)
+    if pid > 0:
+        pids.append(pid)
+    if pid < 0 or not handle.value:
+        sys.exit("io_child_fork: %d, handle %s" % (pid, handle.value))
+    wait_for(lambda: os.path.exists(path + ".ready"), lambda: "the child did not start")
+    return pid, handle, path
+
+try:
+    if scenario == "ended":
+        # all forks first: io_child_fork() reaps, and only the prune may reap in the checks
+        (a, ha, _), (b, hb, _), (c, hc, _), (d, hd, _), (e, he, _), (f, hf, _), (g, hg, _) = (
+            start(n) for n in "abcdefg")
+
+        def end(*children):
+            for pid in children:
+                os.kill(pid, signal.SIGKILL)
+                wait_for(lambda: state(pid) == "Z", lambda: "pid %d: %s" % (pid, state(pid)))
+
+        def reaped(*children):
+            if any(state(pid) for pid in children):
+                sys.exit("the prune did not reap: %s" % [pid for pid in children if state(pid)])
+
+        lib.mavis_child_retire(ha, ctypes.byref(retired))
+        lib.mavis_child_retire(None, ctypes.byref(retired))
+        expect([ha], "the list dropped the child that runs")
+        end(a)
+        lib.mavis_child_retire(None, ctypes.byref(retired))
+        expect([], "the list keeps the child that ended")
+        reaped(a)
+        # an entry that ended behind a child that runs: the prune goes past the child that runs
+        lib.mavis_child_retire(hb, ctypes.byref(retired))
+        end(b)
+        lib.mavis_child_retire(hc, ctypes.byref(retired))
+        expect([hc], "the retire of a child that runs keeps an older entry that ended")
+        reaped(b)
+        # two entries that ended: one prune takes both
+        lib.mavis_child_retire(hd, ctypes.byref(retired))
+        expect([hd, hc], "the list dropped a child that runs")
+        end(c, d)
+        lib.mavis_child_retire(None, ctypes.byref(retired))
+        expect([], "the prune keeps an entry that ended")
+        reaped(c, d)
+        # a child that ended before its retire, behind an entry that ended: the prune of that retire takes both
+        lib.mavis_child_retire(hf, ctypes.byref(retired))
+        end(e, f)
+        lib.mavis_child_retire(he, ctypes.byref(retired))
+        expect([], "the list keeps a retired child that ended")
+        reaped(e, f)
+        # a child that io_child_reap() reaped (at a fork or in periodics()): the prune takes its entry
+        lib.mavis_child_retire(hg, ctypes.byref(retired))
+        end(g)
+        lib.io_child_reap()
+        if state(g):
+            sys.exit("io_child_reap() did not reap %d" % g)
+        lib.mavis_child_retire(None, ctypes.byref(retired))
+        expect([], "the list keeps the entry of a reaped child")
+    elif scenario == "release":
+        # the prune and mavis_child_retired_end() free each handle and entry: 200 of each do not grow the heap
+        class MallInfo2(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_size_t) for n in ("arena", "ordblks", "smblks", "hblks", "hblkhd", "usmblks",
+                                                        "fsmblks", "uordblks", "fordblks", "keepcost")]
+        libc.mallinfo2.restype = MallInfo2
+
+        # a child without exec: it ends at once, or at a signal (SIGKILL when the helper ends); a child that runs is
+        # in the cleanup list until it ended
+        def fork_child(runs):
+            handle = ctypes.c_void_p()
+            parent = os.getpid()
+            pid = lib.io_child_fork(ctypes.byref(handle))
+            if pid == 0:
+                if runs and libc.prctl(1, signal.SIGKILL) == 0 and os.getppid() == parent:
+                    signal.pause()
+                os._exit(0)
+            if pid > 0 and runs:
+                pids.append(pid)
+            if pid < 0:
+                sys.exit("io_child_fork: %d" % pid)
+            return pid, handle
+
+        def kill(pid):
+            os.kill(pid, signal.SIGKILL)
+            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+            pids.remove(pid)
+
+        # the prunes free an entry that ended behind a child that runs, a child that ended before its retire, and
+        # an entry that ended at the head
+        def retire_ended():
+            older, first = fork_child(True)
+            lib.mavis_child_retire(first, ctypes.byref(retired))
+            kill(older)
+            runs, second = fork_child(True)
+            lib.mavis_child_retire(second, ctypes.byref(retired))
+            pid, handle = fork_child(False)
+            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+            lib.mavis_child_retire(handle, ctypes.byref(retired))
+            kill(runs)
+            lib.mavis_child_retire(None, ctypes.byref(retired))
+
+        # a child without SIGTERM: the finally block kills it, and the scenario fails
+        signal.signal(signal.SIGALRM, lambda *_: sys.exit("no SIGTERM for a retired child in 10 s"))
+
+        def end_running():
+            pid, handle = fork_child(True)
+            lib.mavis_child_retire(handle, ctypes.byref(retired))
+            lib.mavis_child_retired_end(ctypes.byref(retired))
+            signal.alarm(10)
+            os.waitpid(pid, 0)
+            signal.alarm(0)
+            pids.remove(pid)
+
+        def end_reaped():
+            pid, handle = fork_child(True)
+            lib.mavis_child_retire(handle, ctypes.byref(retired))
+            kill(pid)
+            lib.io_child_reap()
+            lib.mavis_child_retired_end(ctypes.byref(retired))
+
+        for cycle, what in ((retire_ended, "retires of children that ended"),
+                            (end_running, "ends of retired children that run"),
+                            (end_reaped, "ends of retired children that io_child_reap() reaped")):
+            for i in range(250):
+                if i == 50:
+                    before = libc.mallinfo2().uordblks
+                cycle()
+            expect([], "the list keeps an entry")
+            grown = libc.mallinfo2().uordblks - before
+            if grown >= 100 * 16:
+                sys.exit("the heap grew by %d bytes in 200 %s" % (grown, what))
+    else:
+        (p1, h1, f1), (p2, h2, f2), (p0, h0, _) = start("t1"), start("t2"), start("t0")
+        for h in (h1, h2, h0):
+            lib.mavis_child_retire(h, ctypes.byref(retired))
+        expect([h0, h2, h1], "the list dropped a child that runs")
+        # a reaped child at the head of the list: mavis_child_retired_end() goes on to the others
+        os.kill(p0, signal.SIGKILL)
+        wait_for(lambda: state(p0) == "Z", lambda: "pid %d: %s" % (p0, state(p0)))
+        lib.io_child_reap()
+        if state(p0):
+            sys.exit("io_child_reap() did not reap %d" % p0)
+        lib.mavis_child_retired_end(ctypes.byref(retired))
+        expect([], "the list keeps an entry")
+        for pid, path in ((p1, f1), (p2, f2)):
+            wait_for(lambda: os.path.exists(path), lambda: "no SIGTERM for the retired child %d" % pid)
+            wait_for(lambda: state(pid) == "Z", lambda: "pid %d: %s" % (pid, state(pid)))   # the cleanup reaps it
+finally:
+    lib.mavis_child_retired_end(ctypes.byref(retired))
+    lib.io_child_reap()
+    # a failed scenario can leave a child: kill and reap it
+    for pid in pids:
+        try:
+            if os.waitpid(pid, os.WNOHANG) == (0, 0):
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+"""
+
+
 @unittest.skipUnless(LINUX, "the state of a child through /proc")
 @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
 @unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers("lib/libmavis.so"),
                  "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; the daemon tests use it")
 class RetiredList(unittest.TestCase):
-    """The retired list of libmavis.so, with children of io_child_fork() in the test process: mavis_child_retire()
-    releases the handle of each retired child that ended, and mavis_child_retired_end() sends SIGTERM to the others."""
+    """The retired list of libmavis.so, with children of io_child_fork() in a Python process (RETIRED_LIST):
+    mavis_child_retire() releases the handle of each retired child that ended, and mavis_child_retired_end() sends
+    SIGTERM to the others and releases their handles."""
 
-    def setUp(self):
-        # PyDLL keeps the GIL in io_child_fork(); with CDLL, the child waits without end when another thread has it
-        self.lib = ctypes.PyDLL(LIBMAVIS)
-        self.lib.io_child_fork.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-        self.lib.mavis_child_retire.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
-        self.lib.mavis_child_retired_end.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-        self.retired = ctypes.c_void_p()
-        self.addCleanup(self.lib.io_child_reap)
-        self.addCleanup(self.lib.mavis_child_retired_end, ctypes.byref(self.retired))
-        self.work = tempfile.mkdtemp(prefix="tactest-retired-")
-        self.addCleanup(shutil.rmtree, self.work, True)
-
-    def child(self):
-        """A child of io_child_fork() that runs TERM_FILE; (pid, handle, the file that SIGTERM creates)."""
-        path = os.path.join(self.work, "term.%d" % len(os.listdir(self.work)))
-        handle = ctypes.c_void_p()
-        pid = self.lib.io_child_fork(ctypes.byref(handle))
-        if pid == 0:
-            try:
-                os.execv(sys.executable, [sys.executable, "-I", "-c", TERM_FILE, path])
-            finally:
-                os._exit(127)
-        self.assertGreater(pid, 0)
-        self.assertTrue(handle.value)
-        self.assertTrue(wait_for(path + ".ready"), "the child did not start")
-        return pid, handle, path
-
-    def wait_state(self, pid, states):
-        deadline = time.monotonic() + 10
-        while (proc_stat(pid) or ("gone",))[0] not in states:
-            self.assertLess(time.monotonic(), deadline, "pid %d: %s" % (pid, proc_stat(pid)))
-            time.sleep(0.02)
+    def scenario(self, name):
+        work = tempfile.mkdtemp(prefix="tactest-retired-")
+        self.addCleanup(shutil.rmtree, work, True)
+        # a file, not a pipe: a child that got no SIGTERM keeps its stdout open
+        with tempfile.TemporaryFile("w+") as out:
+            r = subprocess.run([sys.executable, "-I", "-c", RETIRED_LIST, LIBMAVIS, work, name, TERM_FILE], stdout=out,
+                               stderr=subprocess.STDOUT, timeout=60, check=False)
+            out.seek(0)
+            self.assertEqual(r.returncode, 0, out.read())
 
     def test_ended_child_leaves_the_list(self):
-        pid, handle, _ = self.child()
-        self.lib.mavis_child_retire(handle, ctypes.byref(self.retired))
-        self.lib.mavis_child_retire(None, ctypes.byref(self.retired))
-        self.assertTrue(self.retired.value, "the list dropped the child that runs")
-        os.kill(pid, signal.SIGKILL)
-        self.wait_state(pid, ("Z",))
-        self.lib.mavis_child_retire(None, ctypes.byref(self.retired))
-        self.assertIsNone(self.retired.value, "the list keeps the child that ended")
-        self.assertIsNone(proc_stat(pid), "the prune did not reap the child")
+        self.scenario("ended")
 
     def test_end_of_the_list(self):
-        pid, handle, path = self.child()
-        self.lib.mavis_child_retire(handle, ctypes.byref(self.retired))
-        self.lib.mavis_child_retired_end(ctypes.byref(self.retired))
-        self.assertIsNone(self.retired.value)
-        self.assertTrue(wait_for(path), "no SIGTERM for the retired child")
-        self.wait_state(pid, ("Z",))   # the cleanup reaps it
+        self.scenario("end")
+
+    @unittest.skipUnless(hasattr(ctypes.CDLL(None), "mallinfo2"), "no mallinfo2() in the C library (glibc 2.33)")
+    def test_prune_frees_the_handle(self):
+        self.scenario("release")
 
 
 class StderrToItsEnd(DaemonTestCase):
@@ -656,6 +842,8 @@ class MavisdTerm(DaemonTestCase):
         not check when the handler runs (see test_sigterm_during_a_request)."""
         p, work, path, child = self.mavisd(MAVISD_BACKEND)
         self.assertIn(b"\n6 ACK\n", b"\n" + self.request(path).recv(65536))
+        # with SIGCHLD ignored, the kernel reaps the back-end at its end, and its pid can go to another process
+        self.assertFalse(signal_masks(p.pid)["SigIgn"] & (1 << (signal.SIGCHLD - 1)), "mavisd ignores SIGCHLD")
         start = time.monotonic()
         p.terminate()
         out = p.communicate(timeout=10)[0].decode(errors="replace")
